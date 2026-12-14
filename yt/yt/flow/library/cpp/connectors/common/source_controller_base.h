@@ -19,23 +19,35 @@ public:
     TSourceSpecPtr GetSpec() const;
     TDynamicSourceSpecPtr GetDynamicSpec() const;
 
+    const TCancelableContextPtr& GetCancelableContext() const override;
+
     void Init(IInitContextPtr initContext) override;
     void Sync() override;
     void Commit() override;
 
-    std::string GetGroup(const TKey& key) override;
+    std::optional<TSourceObservation> ObservePartitions(const THashSet<TKey>& ownedKeys) override;
 
-    void ProcessPartitionStatuses(const THashMap<TKey, TExtendedSourcePartitionStatusPtr>& statuses) override;
-
-    std::optional<TStreamTraverseDataPtr> GetFutureKeysStreamTraverseData() override;
+    void UpdatePartitionStatuses(const THashMap<TKey, TExtendedSourcePartitionStatusPtr>& statuses) override;
 
 protected:
     const NLogging::TLogger Logger;
+
+    void OnReconfigureFail(const TError& error) override;
+
+    virtual std::optional<THashMap<TKey, NYTree::IMapNodePtr>> ListKeys();
+    virtual std::string GetGroup(const TKey& key);
+    virtual std::optional<TFutureStreamInflight> GetFutureInflight();
+
+    TSourceObservation BuildObservation(THashMap<TKey, NYTree::IMapNodePtr> specs, const THashSet<TKey>& ownedKeys);
+    THashMap<TKey, std::string> GetPartitionGroups(
+        const THashMap<TKey, NYTree::IMapNodePtr>& specs,
+        const THashSet<TKey>& ownedKeys);
 
     ISource::TParametersPtr GetParametersBase() const final;
     ISource::TDynamicParametersPtr GetDynamicParametersBase() const final;
 
 private:
+    const TCancelableContextPtr CancelableContext_ = New<TCancelableContext>();
     const TSourceControllerContextPtr Context_;
     const ISource::TParametersPtr Parameters_;
     TAtomicIntrusivePtr<TDynamicSourceControllerContext> DynamicContext_;

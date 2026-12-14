@@ -26,24 +26,35 @@ EPOCH_PART_COLORS = {
     # Waiting new data.
     "Input.Empty": "#00e500",
     "Input.Fetch": "#00ff00",
+    "Input.WaitForBatch": "#66cc00",
     "Input.InjectionDelay": "#b7e500",
     "Input.Throttle": "#4c9900",
-    "CheckDelayedMessages": "#8eb200",
+    "Input.WatermarkAlignment": "#996633",
 
     # Backpressure.
     "Distribute.Start": "#b266b2",
     "Distribute.OutputBufferOverflow": "#730073",
-    "Distribute.OutputStoreOverflow": "#993299",
+    "Distribute.BlockedByController": "#993399",
+    "Distribute.DrainingPartitionOutputMessages": "#cc99cc",
 
     # CPU-bound work + user work.
+    "Start": "#e67e22",
+    "Accounting": "#e5a000",
+    "GenerateGlobalUniqueSeqNo": "#cc8800",
+    "Input.ReadWindow": "#e5e500",
+    "Input.Timestamp": "#e68a00",
     "Process": "#ffa500",
     "Sync": "#ffb732",
     "Finish": "#ffc966",
+    "Cleanup": "#ffdb99",
 
     # System IO-bound work.
-    "DeduplicateInput": "#236bb2",
+    "Input.Deduplicate": "#1f5f99",
     "StartTransaction": "#d6eaff",
+    "PreSyncFlush": "#add6ff",
+    "FinalizeTransaction": "#5ca8ef",
     "Commit": "#84c1ff",
+    "PostCommit": "#367fc4",
 }
 
 
@@ -69,14 +80,12 @@ class ComputationCellGenerator:
                 **Input.InjectionDelay** - has input messages but waits for watermark to be advanced because of injection delay logic.
                 **Input.Throttle** - fetched the batch but waiting for distributed throttler quota (rows / bytes) before handing it off to user code.
                 **Input.WatermarkAlignment** - reading is stopped due to watermark misalignment (partition's watermark exceeds the group watermark + drift bound).
-                **CheckDelayedMessages** - checking delayed messages (little CPU-bound work).
                 **Distribute.Start** - scheduling distributing (little CPU-bound work).
                 **Distribute.OutputBufferOverflow** - waiting because of output buffer overflow.
-                **Distribute.OutputStoreOverflow** - waiting because of output store overflow.
                 **Process** - executing user logic (and may be state loading logic if this is a stateful computation).
                 **Sync** - writing to opened transaction (CPU-bound work).
                 **Finish** - finishing job (little CPU-bound work).
-                **DeduplicateInput** - deduplicating input messages (IO-bound work).
+                **Input.Deduplicate** - deduplicating input messages (IO-bound work).
                 **StartTransaction** - opening transaction (IO-bound work).
                 **Commit** - committing transaction (IO-bound work).
             """),
@@ -105,6 +114,32 @@ class ComputationCellGenerator:
                 .top(50)
                 .unit("UNIT_SECONDS")
                 .stack(False))
+
+    def add_epoch_duration_difference_cell(self, row, backend):
+        difference = (MonitoringExpr(FlowController("yt.flow.controller.computations.partition_epoch_duration.max")) -
+            MonitoringExpr(FlowController("yt.flow.controller.computations.batch_duration")))
+        if self._has_computation_id_tag:
+            difference = difference.value("computation_id", TemplateTag("computation_id"))
+            if backend == "monitoring":
+                difference = MonitoringExpr.conditional(
+                    "\"{{computation_id}}\" == '-'",
+                    difference.all("computation_id"),
+                    difference)
+        else:
+            difference = difference.all("computation_id")
+
+        return row.cell(
+            "Max per-job mean epoch duration - configured batch duration",
+            difference
+                .alias("{{computation_id}}")
+                .unit("UNIT_SECONDS")
+                .stack(False),
+            description="Maximum per-job mean nonempty epoch duration minus the configured batch duration, in seconds. "
+                "One line per computation; each job's mean covers its lifetime and includes waiting. "
+                "If no fresh observations qualify, the maximum resets to zero "
+                "and the difference equals the negative configured batch duration. "
+                "A negative value alone does not establish that observed epochs "
+                "were shorter than the configured batch duration.")
 
     def add_epoch_count_total_cell(self, row):
         return row.cell(
@@ -342,10 +377,12 @@ class ComputationCellGenerator:
 
     def build_partition_store_operations_rowset(self):
         host_alias = "{{computation_id}} - {{host}}" if not self._has_computation_id_tag else "{{host}}"
+        table_alias = "{{table}} - {{computation_id}}" if not self._has_computation_id_tag else "{{table}}"
         return (Rowset()
             .stack(False)
             .value("computation_id", TemplateTag("computation_id") if self._has_computation_id_tag else "!-")
             .row()
+                .apply_func(self.add_epoch_count_total_cell)
                 .cell(
                     "Transaction manager commit rate",
                     MultiSensor(
@@ -374,6 +411,7 @@ class ComputationCellGenerator:
                             .alias(host_alias)
                             .top(50))
                         .unit("UNIT_SECONDS"))
+            .row()
                 .cell(
                     "Input messages lookup time",
                     MultiSensor(
@@ -384,8 +422,8 @@ class ComputationCellGenerator:
                         MonitoringExpr(FlowWorker("yt.flow.worker.computation.tables.lookup_time.max"))
                             .value("table", "input_messages|compact_input_messages")
                             .aggr("tag")
-                            .all("host")
-                            .alias("{{table}} - " + host_alias)
+                            .aggr("host")
+                            .alias(table_alias)
                             .top(50))
                         .unit("UNIT_SECONDS"))
         )
@@ -487,13 +525,13 @@ class ComputationCellGenerator:
 GENERATOR = ComputationCellGenerator(has_computation_id_tag=True)
 
 
-def build_epoch_timings():
+def build_epoch_timings(backend="monitoring"):
     return (Rowset()
         .row()
             .apply_func(GENERATOR.add_epoch_parts_time_cell)
             .apply_func(GENERATOR.add_epoch_parts_max_time_cell)
             .apply_func(GENERATOR.add_epoch_duration_max_time_cell)
-            .apply_func(GENERATOR.add_epoch_count_total_cell)
+            .apply_func(lambda row: GENERATOR.add_epoch_duration_difference_cell(row, backend))
     )
 
 
@@ -512,7 +550,7 @@ def build_flow_computation(backend="monitoring"):
                 discover_values=PrometheusDiscoverValues("computation_id", "{cluster=~\"$cluster\", service=~\"worker\"}")),
             backends=["grafana"])
 
-        d.add(build_epoch_timings())
+        d.add(build_epoch_timings(backend))
         d.add(GENERATOR.build_message_rate_rowset())
         d.add(GENERATOR.build_event_lag_rowset(backend))
         d.add(GENERATOR.build_resources_rowset())

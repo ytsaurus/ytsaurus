@@ -330,6 +330,14 @@ private:
     {
         static_assert(CForkRecordType<TForkRecord>);
 
+        if constexpr (std::is_same_v<TForkRecord, NRecords::TChildFork>) {
+            // NB: on every modification of "child_nodes" Sequoia table the
+            // corresponding (parent_id, child_key, null_tx_id) must be locked.
+            auto key = MakeResolveRecordKey(forkRecord);
+            key.TransactionId = NullTransactionId;
+            SequoiaTransaction_->LockRow(key, ELockType::Exclusive);
+        }
+
         if (ParentCypressTransactionId_) {
             // Fork tables don't contain records for trunk versions of nodes.
             SequoiaTransaction_->WriteRow(UnderParentCypressTransaction(forkRecord));
@@ -969,7 +977,11 @@ protected:
         YT_ASSERT_INVOKER_AFFINITY(Invoker_);
 
         SequoiaTransaction_->AddBarrierTags({NNative::SequoiaCypressOrderingTag});
-        SequoiaTransaction_->AddStrongOrderingTags({NNative::SequoiaCypressOrderingTag});
+
+        const auto& options = SequoiaTransaction_->GetOptions();
+        if (options.Features.UseCoarseGrainedOrderingTags.value_or(true)) {
+            SequoiaTransaction_->AddStrongOrderingTags({NNative::SequoiaCypressOrderingTag});
+        }
 
         // NB: |CoordinatorCellId_| may be null here but it's OK.
         return SequoiaTransaction_->Commit({
@@ -1961,6 +1973,26 @@ private:
         YT_VERIFY(target);
 
         ValidateTransactionAncestors(*target);
+
+        /* Parent transaction tag is needed to avoid the following scenario:
+         *  |------------------------------+-------------------------------+-------------------------------------|
+         *  |          Coordinator         |           Participant         |           Dynamic table             |
+         *  |------------------------------+-------------------------------+-------------------------------------|
+         *  |       Send Abort Child       |                               | Child is present; Parent is present |
+         *  |                              |      Prepare Abort Child      | Child is present; Parent is present |
+         *  |      Commit Abort Child      |                               | Child is present; Parent is present |
+         *  |                              |                               |          Parent is present          |
+         *  |      Send Abort Parent       |                               |          Parent is present          |
+         *  |                              |      Prepare Abort Parent     |          Parent is present          |
+         *  |     Commit Abort Parent      |                               |          Parent is present          |
+         *  |                              |      Commit Abort Parent      |                                     |
+         *  |                              |      Commit Abort Child       |                                     |
+         *  |------------------------------+-------------------------------+-------------------------------------|
+         */
+        if (!target->AncestorIds.empty()) {
+            auto parentId = target->AncestorIds.back();
+            SequoiaTransaction_->AddStrongOrderingTags({ToString(parentId)});
+        }
 
         return CollectDependentAndNestedTransactionsAndFinishThem(std::move(*target));
     }

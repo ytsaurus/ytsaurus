@@ -4,11 +4,13 @@ from yt_commands import (
     authors, print_debug, wait, retry, wait_breakpoint, release_breakpoint, with_breakpoint, events_on_fs,
     create, get,
     set, remove, exists, create_tmpdir, create_user, make_ace, insert_rows, select_rows, lookup_rows,
-    read_table, write_table, map, reduce, map_reduce,
+    create_table, read_table, write_table, map, reduce, map_reduce,
     sort, list_jobs, get_job, get_job_input,
     get_job_stderr, get_job_stderr_paged, get_job_spec, get_job_input_paths,
     clean_operations, sync_create_cells, update_op_parameters, raises_yt_error,
     gc_collect, run_test_vanilla, wait_no_assert, update_controller_agent_config)
+
+from yt_type_helpers import make_schema
 
 import yt.environment.init_operations_archive as init_operations_archive
 from yt.wrapper.common import uuid_hash_pair
@@ -578,6 +580,48 @@ class TestGetJobInput(YTEnvSetup):
             # TODO(babenko): maybe stricter condition?
             wait(lambda: len(get_job_spec_rows_for_jobs(job_ids)) > 0)
 
+    @authors("dagorokhov")
+    def test_get_job_input_paths_input_query_use_system_columns(self):
+        schema = make_schema(
+            [{"name": "host", "type": "string", "sort_order": "ascending"}],
+            strict=True,
+        )
+        create_table("//tmp/in1", schema=schema)
+        create_table("//tmp/in2", schema=schema)
+        create_table("//tmp/out")
+
+        write_table("//tmp/in1", [{"host": "bb.ru"}])
+        write_table("//tmp/in2", [{"host": "cc.ru"}])
+
+        op = map_reduce(
+            in_=["//tmp/in1", "//tmp/in2"],
+            out="//tmp/out",
+            mapper_command="cat > /dev/null",
+            reducer_command="cat",
+            sort_by="host",
+            spec={
+                "input_query": "host WHERE `$table_index` = 0",
+                "input_query_options": {
+                    "use_system_columns": True,
+                },
+                "max_failed_job_count": 1,
+            },
+        )
+
+        def get_completed_mapper_ids():
+            job_ids = op.list_jobs(type="partition_map", state="completed")
+            assert len(job_ids) == 1
+            return job_ids
+
+        job_ids = retry(get_completed_mapper_ids, retry_timeout=datetime.timedelta(seconds=30))
+        wait_for_data_in_job_archive(op.id, job_ids)
+
+        paths = yson.loads(get_job_input_paths(job_ids[0]))
+        assert paths == yson.loads(b"""[
+            <ranges=[{lower_limit={row_index=0};upper_limit={row_index=1}}]>"//tmp/in1";
+            <ranges=[{lower_limit={row_index=0};upper_limit={row_index=1}}]>"//tmp/in2";
+        ]""")
+
 
 class TestGetJobStderr(YTEnvSetup):
     ENABLE_MULTIDAEMON = True
@@ -640,7 +684,7 @@ class TestGetJobStderr(YTEnvSetup):
             spec={"mapper": {"input_format": "json", "output_format": "json"}},
         )
 
-        job_id = wait_breakpoint()[0]
+        job_id = wait_breakpoint(op)[0]
 
         wait(lambda: retry(lambda: get_job_stderr(op.id, job_id)) == b"STDERR-OUTPUT\n")
         release_breakpoint()
@@ -673,7 +717,7 @@ class TestGetJobStderr(YTEnvSetup):
             spec={"mapper": {"input_format": "json", "output_format": "json", "max_stderr_size": 1000}},
         )
 
-        job_id = wait_breakpoint()[0]
+        job_id = wait_breakpoint(op)[0]
         wait(
             lambda: retry(lambda: get_job_stderr_paged(op.id, job_id))["data"].endswith(
                 b"STDERR-BREAKP\n"
@@ -857,7 +901,7 @@ class TestGetJobStderr(YTEnvSetup):
                 authenticated_user="u",
             )
 
-            job_ids = wait_breakpoint(job_count=3)
+            job_ids = wait_breakpoint(op, job_count=3)
             job_id = job_ids[0]
 
             # We should use 'wait' since job can be still in prepare phase in the opinion of the node.
@@ -912,7 +956,7 @@ class TestGetJobSpec(YTEnvSetup):
             command=with_breakpoint("BREAKPOINT; cat"),
         )
 
-        wait_breakpoint()
+        wait_breakpoint(op)
         jobs = list(op.get_running_jobs())
         assert len(jobs) == 1
         job_id = jobs[0]
@@ -962,7 +1006,7 @@ class TestGetJobSpec(YTEnvSetup):
             authenticated_user="u",
         )
 
-        wait_breakpoint()
+        wait_breakpoint(op)
         jobs = list(op.get_running_jobs())
         assert len(jobs) == 1
         job_id = jobs[0]
@@ -1034,10 +1078,8 @@ class TestGetJobStderrGpuChecker(YTEnvSetup, GpuCheckBase):
 
     def setup_method(self, method):
         super(TestGetJobStderrGpuChecker, self).setup_method(method)
-        sync_create_cells(1)
-        init_operations_archive.create_tables_latest_version(
-            self.Env.create_native_client(), override_tablet_cell_bundle="default"
-        )
+        self.setup_gpu_layer_and_reset_nodes()
+        self.init_operations_archive()
 
     def teardown_method(self, method):
         remove("//sys/operations_archive")
@@ -1045,7 +1087,6 @@ class TestGetJobStderrGpuChecker(YTEnvSetup, GpuCheckBase):
 
     @pytest.mark.timeout(180)
     def test_gpu_check_stderr_on_fail(self):
-        self.setup_gpu_layer_and_reset_nodes()
         self.setup_gpu_check_options(binary_path="/gpu_check/gpu_check_fail")
 
         op = run_test_vanilla(
@@ -1084,7 +1125,6 @@ class TestGetJobStderrGpuChecker(YTEnvSetup, GpuCheckBase):
     @authors("bystrovserg")
     @pytest.mark.timeout(180)
     def test_gpu_check_success_with_job_error(self):
-        self.setup_gpu_layer_and_reset_nodes()
         self.setup_gpu_check_options(binary_path="/gpu_check/gpu_check_success")
 
         op = run_test_vanilla(
@@ -1119,8 +1159,6 @@ class TestGetJobStderrGpuChecker(YTEnvSetup, GpuCheckBase):
     @authors("bystrovserg")
     @pytest.mark.timeout(180)
     def test_gpu_check_stderr_on_gpu_check_success(self):
-        self.setup_gpu_layer_and_reset_nodes()
-
         update_controller_agent_config(
             "vanilla_operation_options/gpu_check",
             {
@@ -1152,7 +1190,6 @@ class TestGetJobStderrGpuChecker(YTEnvSetup, GpuCheckBase):
     @authors("bystrovserg")
     @pytest.mark.timeout(180)
     def test_has_gpu_check_stderr_in_archive_features(self):
-        self.setup_gpu_layer_and_reset_nodes()
         self.setup_gpu_check_options(binary_path="/gpu_check/gpu_check_fail")
 
         op = run_test_vanilla(

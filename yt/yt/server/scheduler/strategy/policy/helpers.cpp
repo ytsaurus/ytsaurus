@@ -1,5 +1,7 @@
 #include "helpers.h"
 
+#include "scheduling_heartbeat_context.h"
+
 namespace NYT::NScheduler::NStrategy::NPolicy {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -11,6 +13,21 @@ THashSet<int> GetDiskQuotaMedia(const TDiskQuota& diskQuota)
         media.insert(index);
     }
     return media;
+}
+
+TDiskResources GetDiskResourcesForAllocation(
+    const ISchedulingHeartbeatContextPtr& schedulingHeartbeatContext,
+    bool considerDiskUsage)
+{
+    if (considerDiskUsage) {
+        return schedulingHeartbeatContext->GetNodeFreeDiskResourcesWithDiscount();
+    }
+
+    auto diskResources = schedulingHeartbeatContext->DiskResources();
+    for (auto& diskLocation : diskResources.DiskLocationResources) {
+        diskLocation.Usage = 0;
+    }
+    return diskResources;
 }
 
 std::optional<bool> IsAggressivePreemptionAllowed(const TPoolTreeElement* element)

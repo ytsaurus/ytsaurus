@@ -25,7 +25,8 @@ void TBlockedStreamComputer::AddInterruptingPartition(const TPartitionId& partit
 {
     const auto& executionSpec = FlowView_->State->ExecutionSpec;
     auto partition = GetOrCrash(executionSpec->Layout->Partitions, partitionId);
-    auto computationSpec = GetOrCrash(executionSpec->PipelineSpec->GetValue()->Computations, partition->ComputationId);
+    const auto& pipelineSpec = executionSpec->PipelineSpec->GetValue();
+    const auto& computationSpec = GetOrCrash(pipelineSpec->Computations, partition->ComputationId);
     if (computationSpec->DistributionOrdering == EDistributionOrdering::Relaxed || computationSpec->OutputStreamIds.empty()) {
         return;
     }
@@ -36,17 +37,26 @@ void TBlockedStreamComputer::AddInterruptingPartition(const TPartitionId& partit
         return;
     }
 
-    THashSet<TStreamId> blockingStreams;
-    const auto& currentPartitionJobStatuses = FlowView_->Feedback->PartitionJobStatuses;
-    if (auto it = currentPartitionJobStatuses.find(partitionId); it != currentPartitionJobStatuses.end() && it->second->LastTraverseData) {
-        const auto& traverseStreams = it->second->LastTraverseData->Node->Streams;
-        for (const auto& streamId : computationSpec->OutputStreamIds) {
-            if (auto streamIt = traverseStreams.find(streamId); streamIt == traverseStreams.end() || streamIt->second->State != EStreamState::Completed) {
-                blockingStreams.insert(streamId);
+    auto blockingStreams = computationSpec->OutputStreamIds;
+    const auto& statuses = FlowView_->Feedback->PartitionJobStatuses;
+    if (const auto* feedback = statuses.FindPtr(partitionId)) {
+        if (pipelineSpec->ExperimentalProgressMode == EProgressMode::InflightWindows) {
+            const auto& status = (*feedback)->CurrentJobStatus;
+            if (partition->CurrentJobId && (*feedback)->CurrentJobId == partition->CurrentJobId &&
+                status && status->Epoch == executionSpec->GetEpoch())
+            {
+                for (const auto& streamId : (*feedback)->LastCompletedOutputStreamIds) {
+                    blockingStreams.erase(streamId);
+                }
+            }
+        } else if (const auto& traverse = (*feedback)->LastTraverseData) {
+            for (const auto& streamId : computationSpec->OutputStreamIds) {
+                const auto* stream = traverse->Node->Streams.FindPtr(streamId);
+                if (stream && (*stream)->State == EStreamState::Completed) {
+                    blockingStreams.erase(streamId);
+                }
             }
         }
-    } else {
-        blockingStreams = computationSpec->OutputStreamIds;
     }
     if (blockingStreams.empty()) {
         return;
@@ -131,6 +141,53 @@ std::vector<std::pair<TPartitionId, TKeyRange>> GetSortedPartitionRanges(
         return std::tie(lhs.second, lhs.first) < std::tie(rhs.second, rhs.first);
     });
     return sortedRanges;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+THashMap<TComputationId, i64> ComputeResourceBalancingWorkerCounts(const TFlowViewPtr& flowView)
+{
+    const auto& executionSpec = flowView->State->ExecutionSpec;
+    const auto& jobManagerSpec = executionSpec->DynamicPipelineSpec->GetValue()->JobManager;
+    THashMap<TComputationId, THashSet<std::string>> workersByComputation;
+    for (const auto& [computationId, spec] : executionSpec->PipelineSpec->GetValue()->Computations) {
+        const auto& groupSpec = GetOrDefault(jobManagerSpec->WorkerGroupOverride, spec->WorkerGroup, jobManagerSpec);
+        if (groupSpec->BalancerType == EJobBalancerType::ResourceQueue) {
+            workersByComputation.emplace(computationId, THashSet<std::string>{});
+        }
+    }
+
+    if (workersByComputation.empty()) {
+        return {};
+    }
+
+    const auto& layout = executionSpec->Layout;
+    for (const auto& [jobId, job] : layout->Jobs) {
+        auto partitionIt = layout->Partitions.find(job->PartitionId);
+        if (partitionIt == layout->Partitions.end() ||
+            !partitionIt->second->IsWorking() || partitionIt->second->CurrentJobId != jobId)
+        {
+            continue;
+        }
+
+        auto workersIt = workersByComputation.find(partitionIt->second->ComputationId);
+        if (workersIt == workersByComputation.end()) {
+            continue;
+        }
+
+        if (auto workerIt = flowView->State->Workers.find(job->WorkerAddress);
+            workerIt != flowView->State->Workers.end() && workerIt->second->IncarnationId == job->WorkerIncarnationId)
+        {
+            workersIt->second.insert(job->WorkerAddress);
+        }
+    }
+
+    THashMap<TComputationId, i64> result;
+    for (const auto& [computationId, workers] : workersByComputation) {
+        result.emplace(computationId, std::ssize(workers));
+    }
+
+    return result;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

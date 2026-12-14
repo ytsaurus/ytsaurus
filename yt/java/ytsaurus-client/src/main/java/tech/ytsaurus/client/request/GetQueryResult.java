@@ -19,11 +19,13 @@ public class GetQueryResult extends QueryTrackerReq<GetQueryResult.Builder, GetQ
         implements HighLevelRequest<TReqGetQueryResult.Builder> {
     private final GUID queryId;
     private final long resultIndex;
+    private final boolean useRawResult;
 
     GetQueryResult(Builder builder) {
         super(builder);
         this.queryId = Objects.requireNonNull(builder.queryId);
         this.resultIndex = Objects.requireNonNull(builder.resultIndex);
+        this.useRawResult = builder.useRawResult;
     }
 
     /**
@@ -41,6 +43,7 @@ public class GetQueryResult extends QueryTrackerReq<GetQueryResult.Builder, GetQ
         return builder()
                 .setQueryId(queryId)
                 .setResultIndex(resultIndex)
+                .setUseRawResult(useRawResult)
                 .setQueryTrackerStage(queryTrackerStage)
                 .setTimeout(timeout)
                 .setRequestId(requestId)
@@ -63,6 +66,7 @@ public class GetQueryResult extends QueryTrackerReq<GetQueryResult.Builder, GetQ
         writeQueryTrackerDescriptionToProto(builder::setQueryTrackerStage);
         builder.setQueryId(RpcUtil.toProto(queryId));
         builder.setResultIndex(resultIndex);
+        builder.setUseRawResult(useRawResult);
     }
 
     /**
@@ -73,6 +77,7 @@ public class GetQueryResult extends QueryTrackerReq<GetQueryResult.Builder, GetQ
         private GUID queryId;
         @Nullable
         private Long resultIndex;
+        private boolean useRawResult;
 
         private Builder() {
         }
@@ -94,6 +99,16 @@ public class GetQueryResult extends QueryTrackerReq<GetQueryResult.Builder, GetQ
          */
         public Builder setResultIndex(long resultIndex) {
             this.resultIndex = resultIndex;
+            return self();
+        }
+
+        /**
+         * Request raw result metadata. Defaults to false.
+         *
+         * @return self
+         */
+        public Builder setUseRawResult(boolean useRawResult) {
+            this.useRawResult = useRawResult;
             return self();
         }
 

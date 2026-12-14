@@ -163,6 +163,8 @@ struct ISortedStoreManager
         TPartition* partition,
         const TSharedRange<TLegacyKey>& keys) = 0;
 
+    virtual std::vector<TUnversionedRow> GetSerializationStateKeysSample() const = 0;
+
     virtual void AddUnleashedBackingStore(TSortedDynamicStorePtr unleashedBackingStore) = 0;
     virtual void ReleaseUnleashedBackingStore(TDynamicStoreId backingStoreId, NHydra::TRevision expectedMountRevision) = 0;
 };

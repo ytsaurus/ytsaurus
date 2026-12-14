@@ -14,21 +14,25 @@
 
 """Tools for connecting to MongoDB.
 
-.. seealso:: `Read and Write Settings <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/crud/configure/#read-and-write-settings>`_ for examples of connecting
-   to replica sets or sets of mongos servers.
+.. seealso:: `Read and Write Settings
+   <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/crud/configure/#read-and-write-settings>`_
+   for examples of connecting to replica sets or sets of mongos servers.
 
 To get a :class:`~pymongo.asynchronous.database.AsyncDatabase` instance from a
 :class:`AsyncMongoClient` use either dictionary-style or attribute-style
 access:
 
 .. doctest::
+  :options: +NORMALIZE_WHITESPACE
 
   >>> from pymongo import AsyncMongoClient
   >>> c = AsyncMongoClient()
   >>> c.test_database
-  AsyncDatabase(AsyncMongoClient(host=['localhost:27017'], document_class=dict, tz_aware=False, connect=True), 'test_database')
+  AsyncDatabase(AsyncMongoClient(host=['localhost:27017'], document_class=dict, tz_aware=False,
+  connect=True), 'test_database')
   >>> c["test-database"]
-  AsyncDatabase(AsyncMongoClient(host=['localhost:27017'], document_class=dict, tz_aware=False, connect=True), 'test-database')
+  AsyncDatabase(AsyncMongoClient(host=['localhost:27017'], document_class=dict, tz_aware=False,
+  connect=True), 'test-database')
 """
 
 from __future__ import annotations
@@ -40,23 +44,27 @@ import time as time  # noqa: PLC0414 # needed in sync version
 import warnings
 import weakref
 from collections import defaultdict
-from collections.abc import AsyncGenerator, Collection, Coroutine, Mapping, MutableMapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    Callable,
+    Collection,
+    Coroutine,
+    Mapping,
+    MutableMapping,
+    Sequence,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
-    Callable,
     Generic,
     NoReturn,
     Optional,
     TypeVar,
-    Union,
     cast,
 )
 
 from bson.codec_options import DEFAULT_CODEC_OPTIONS, CodecOptions, TypeRegistry
-from bson.timestamp import Timestamp
 from pymongo import _csot, _op_id, common, helpers_shared, periodic_executor
-from pymongo._telemetry import _generate_op_id_or_none, log_command_retry
 from pymongo.asynchronous import client_session, database, uri_parser
 from pymongo.asynchronous.change_stream import AsyncChangeStream, AsyncClusterChangeStream
 from pymongo.asynchronous.client_bulk import _AsyncClientBulk
@@ -88,6 +96,7 @@ from pymongo.message import _CursorAddress, _GetMore, _Query
 from pymongo.mongo_client_shared import (
     _add_retryable_write_error,
     _after_fork_child,
+    _AgnosticClientConnectionRetryableBase,
     _detect_external_db,
 )
 from pymongo.monitoring import ConnectionClosedReason, _EventListeners
@@ -101,7 +110,6 @@ from pymongo.operations import (
     _Op,
 )
 from pymongo.read_preferences import ReadPreference, _ServerMode
-from pymongo.results import ClientBulkWriteResult
 from pymongo.server_description import ServerDescription
 from pymongo.server_selectors import writable_server_selector
 from pymongo.server_type import SERVER_TYPE
@@ -130,6 +138,7 @@ if TYPE_CHECKING:
     from types import TracebackType
 
     from bson.objectid import ObjectId
+    from bson.timestamp import Timestamp
     from pymongo.asynchronous.bulk import _AsyncBulk
     from pymongo.asynchronous.client_session import AsyncClientSession
     from pymongo.asynchronous.cursor_base import _ConnectionManager
@@ -139,6 +148,7 @@ if TYPE_CHECKING:
     from pymongo.client_session_shared import _ServerSession
     from pymongo.read_concern import ReadConcern
     from pymongo.response import Response
+    from pymongo.results import ClientBulkWriteResult
     from pymongo.server_selectors import Selection
 
 
@@ -154,14 +164,14 @@ _ReadCall = Callable[
 
 _IS_SYNC = False
 
-_WriteOp = Union[
-    InsertOne,  # type: ignore[type-arg]
-    DeleteOne,
-    DeleteMany,
-    ReplaceOne,  # type: ignore[type-arg]
-    UpdateOne,
-    UpdateMany,
-]
+_WriteOp = (
+    InsertOne  # type: ignore[type-arg]
+    | DeleteOne
+    | DeleteMany
+    | ReplaceOne  # type: ignore[type-arg]
+    | UpdateOne
+    | UpdateMany
+)
 
 
 class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
@@ -174,12 +184,12 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
 
     def __init__(
         self,
-        host: Optional[Union[str, Sequence[str]]] = None,
-        port: Optional[int] = None,
-        document_class: Optional[type[_DocumentType]] = None,
-        tz_aware: Optional[bool] = None,
-        connect: Optional[bool] = None,
-        type_registry: Optional[TypeRegistry] = None,
+        host: str | Sequence[str] | None = None,
+        port: int | None = None,
+        document_class: type[_DocumentType] | None = None,
+        tz_aware: bool | None = None,
+        connect: bool | None = None,
+        type_registry: TypeRegistry | None = None,
         **kwargs: Any,
     ) -> None:
         """Client for a MongoDB instance, a replica set, or a set of mongoses.
@@ -212,20 +222,22 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
 
             from urllib.parse import quote_plus
 
-            uri = "mongodb://%s:%s@%s" % (
-                quote_plus(user), quote_plus(password), host)
+            uri = "mongodb://%s:%s@%s" % (quote_plus(user), quote_plus(password), host)
             client = AsyncMongoClient(uri)
 
         Unix domain sockets are also supported. The socket path must be percent
         encoded in the URI::
 
             uri = "mongodb://%s:%s@%s" % (
-                quote_plus(user), quote_plus(password), quote_plus(socket_path))
+                quote_plus(user),
+                quote_plus(password),
+                quote_plus(socket_path),
+            )
             client = AsyncMongoClient(uri)
 
         But not when passed as a simple hostname::
 
-            client = AsyncMongoClient('/tmp/mongodb-27017.sock')
+            client = AsyncMongoClient("/tmp/mongodb-27017.sock")
 
         Starting with version 3.6, PyMongo supports mongodb+srv:// URIs. The
         URI must include one, and only one, hostname. The hostname will be
@@ -255,15 +267,18 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
           like this::
 
             from pymongo.errors import ConnectionFailure
+
             client = AsyncMongoClient()
             try:
                 # The ping command is cheap and does not require auth.
-                client.admin.command('ping')
+                client.admin.command("ping")
             except ConnectionFailure:
                 print("Server not available")
 
         .. warning:: When using PyMongo in a multiprocessing context, please
-          read `PyMongo multiprocessing <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/connect/mongoclient/#multiprocessing>`_ first.
+          read `PyMongo multiprocessing
+          <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/connect/mongoclient/#multiprocessing>`_
+          first.
 
         .. note:: Many of the following options can be passed using a MongoDB
           URI or keyword parameters. If the same option is passed in a URI and
@@ -296,7 +311,9 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
             return DatetimeMS objects when the underlying datetime is
             out-of-range and 'datetime_clamp' to clamp to the minimum and
             maximum possible datetimes. Defaults to 'datetime'. See
-            `handling out of range datetimes <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/dates-and-times/#handling-out-of-range-datetimes>`_ for details.
+            `handling out of range datetimes
+            <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/dates-and-times/#handling-out-of-range-datetimes>`_
+            for details.
           - `directConnection` (optional): if ``True``, forces this client to
              connect directly to the specified MongoDB host as a standalone.
              If ``false``, the client connects to the entire replica set of
@@ -420,7 +437,9 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
             Python before 3.14 zstd requires the `backports.zstd <https://pypi.org/project/backports.zstd/>`_
             package. By default no compression is used. Compression support
             must also be enabled on the server.
-            See `compress network traffic <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/connect/connection-options/network-compression/#compress-network-traffic>`_ for details.
+            See `compress network traffic
+            <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/connect/connection-options/network-compression/#compress-network-traffic>`_
+            for details.
           - `zlibCompressionLevel`: (int) The zlib compression level to use
             when zlib is used as the wire protocol compressor. Supported values
             are -1 through 9. -1 tells the zlib library to use its default
@@ -431,7 +450,9 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
             values are the strings: "standard", "pythonLegacy", "javaLegacy",
             "csharpLegacy", and "unspecified" (the default). New applications
             should consider setting this to "standard" for cross language
-            compatibility. See `handling UUID data <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/uuid/#unspecified>`_ for details.
+            compatibility. See `handling UUID data
+            <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/uuid/#unspecified>`_
+            for details.
           - `unicode_decode_error_handler`: The error handler to apply when
             a Unicode-related error occurs during BSON decoding that would
             otherwise raise :exc:`UnicodeDecodeError`. Valid options include
@@ -470,6 +491,34 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
                        srvAllowedHostsSuffix=".internal.example.com",
                    )
 
+          - `srv_host_validator`: (callable or None) A callback used in place of the
+            default parent-domain check for hosts returned by SRV DNS records. It is
+            called once per returned host with the lowercased hostname as its only
+            argument, and must return ``True`` to accept the host or ``False`` to
+            reject it. During initial DNS discovery, rejecting a host raises
+            :exc:`~pymongo.errors.ConfigurationError`, as does an exception raised by
+            the callback itself or a return value that is not a boolean. During SRV
+            polling, a rejection or a non-boolean return is treated as ``False`` and no
+            error is raised. Use this when the set of acceptable hosts cannot be
+            expressed as a single suffix::
+
+                def validator(host: str) -> bool:
+                    return host.endswith((".a.example.com", ".b.example.com"))
+
+
+                AsyncMongoClient(
+                    "mongodb+srv://cluster.example.com/",
+                    srv_host_validator=validator,
+                )
+
+            The callback must not block. It is mutually exclusive with
+            ``srvAllowedHostsSuffix``. Because this option is a callable, it can
+            only be passed in as a keyword argument, not through the connection string.
+
+            .. warning::
+
+               This option replaces the built-in DNS spoofing safeguards.
+               Please use with caution.
 
           | **Write Concern options:**
           | (Only set if passed. No default values.)
@@ -608,7 +657,9 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
             :class:`~pymongo.encryption_options.AutoEncryptionOpts` which
             configures this client to automatically encrypt collection commands
             and automatically decrypt results. See
-            `client-side field level encryption <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/security/in-use-encryption/#client-side-field-level-encryption>`_ for an example.
+            `client-side field level encryption
+            <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/security/in-use-encryption/#client-side-field-level-encryption>`_
+            for an example.
             If a :class:`AsyncMongoClient` is configured with
             ``auto_encryption_opts`` and a non-None ``maxPoolSize``, a
             separate internal ``AsyncMongoClient`` is created if any of the
@@ -624,21 +675,32 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
 
           - `server_api`: A
             :class:`~pymongo.server_api.ServerApi` which configures this
-            client to use Stable API. See `versioned API <https://www.mongodb.com/docs/manual/reference/stable-api/#what-is-the-stable-api--and-should-you-use-it->`_ for
-            details.
+            client to use Stable API. See `versioned API
+            <https://www.mongodb.com/docs/manual/reference/stable-api/#what-is-the-stable-api--and-should-you-use-it->`_
+            for details.
 
           | **Overload retry options:**
           | (Requires MongoDB server version 9.0+.)
 
-          - `max_adaptive_retries`: (int) How many retries to allow for overload errors. Defaults to ``2``.
-          - `enable_overload_retargeting`: (boolean) Whether overload retargeting is enabled for this client.
-            If enabled, server overload errors will cause retry attempts to select a server that has not yet returned an overload error, if possible.
+          - `max_adaptive_retries`: (int) How many retries to allow for overload errors. Defaults to
+            ``2``.
+          - `enable_overload_retargeting`: (boolean) Whether overload retargeting is enabled for
+            this client.
+            If enabled, server overload errors will cause retry attempts to select a server that
+            has not yet returned an overload error, if possible.
             Defaults to ``False``.
 
         .. seealso:: The MongoDB documentation on `connections <https://dochub.mongodb.org/core/connections>`_.
 
+        .. versionchanged:: 4.19
+           Added the ``srv_host_validator`` keyword argument.
+
+        .. versionchanged:: 4.18
+           Added the ``srvAllowedHostsSuffix`` URI and keyword argument.
+
         .. versionchanged:: 4.17
-           Added the ``max_adaptive_retries`` and ``enable_overload_retargeting`` URI and keyword arguments.
+           Added the ``max_adaptive_retries`` and ``enable_overload_retargeting`` URI and keyword
+           arguments.
 
         .. versionchanged:: 4.5
            Added the ``serverMonitoringMode`` keyword argument.
@@ -733,7 +795,7 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
            In PyMongo 2.x, :class:`~pymongo.asynchronous.AsyncMongoClient` accepted a list of
            standalone MongoDB servers and used the first it could connect to::
 
-               AsyncMongoClient(['host1.com:27017', 'host2.com:27017'])
+               AsyncMongoClient(["host1.com:27017", "host2.com:27017"])
 
            A list of multiple standalones is no longer supported; if multiple
            servers are listed they must be members of the same replica set, or
@@ -746,7 +808,9 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
            reconnect to one of them. In PyMongo 3, the client monitors its
            network latency to all the mongoses continuously, and distributes
            operations evenly among those with the lowest latency. See
-           `load balancing <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/connect/connection-targets/#replica-sets>`_ for more information.
+           `load balancing
+           <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/connect/connection-targets/#replica-sets>`_
+           for more information.
 
            The ``connect`` option is added.
 
@@ -754,7 +818,9 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
            are removed, as well as the ``auto_start_request`` option.
 
            The ``copy_database`` method is removed, see
-           `Copy and Clone Databases <https://www.mongodb.com/docs/database-tools/mongodump/mongodump-examples/#copy-and-clone-databases>`_ for alternatives.
+           `Copy and Clone Databases
+           <https://www.mongodb.com/docs/database-tools/mongodump/mongodump-examples/#copy-and-clone-databases>`_
+           for alternatives.
 
            The :meth:`AsyncMongoClient.disconnect` method is removed; it was a
            synonym for :meth:`~pymongo.asynchronous.AsyncMongoClient.close`.
@@ -763,7 +829,7 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
            instance of :class:`~pymongo.asynchronous.database.AsyncDatabase` for attribute names
            with leading underscores. You must use dict-style lookups instead::
 
-               client['__my_database__']
+               client["__my_database__"]
 
            Not::
 
@@ -823,6 +889,7 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
         srv_service_name = keyword_opts.get("srvservicename")
         srv_max_hosts = keyword_opts.get("srvmaxhosts")
         srv_allowed_hosts_suffix = keyword_opts.get("srvallowedhostssuffix")
+        srv_host_validator = keyword_opts.get("srv_host_validator")
         if len([h for h in self._host if "/" in h]) > 1:
             raise ConfigurationError("host must not contain multiple MongoDB URIs")
         for entity in self._host:
@@ -886,7 +953,7 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
         self._lock = _async_create_lock()
         self._kill_cursors_queue: list = []  # type: ignore[type-arg]
 
-        self._encrypter: Optional[_Encrypter] = None
+        self._encrypter: _Encrypter | None = None
 
         self._resolve_srv_info.update(
             {
@@ -915,12 +982,16 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
         )
 
         self._init_based_on_options(
-            self._seeds, srv_max_hosts, srv_service_name, srv_allowed_hosts_suffix
+            self._seeds,
+            srv_max_hosts,
+            srv_service_name,
+            srv_allowed_hosts_suffix,
+            srv_host_validator,
         )
 
         self._opened = False
         self._closed = False
-        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._loop: asyncio.AbstractEventLoop | None = None
 
         if not is_srv:
             self._init_background()
@@ -935,6 +1006,7 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
         srv_service_name = keyword_opts.get("srvservicename")
         srv_max_hosts = keyword_opts.get("srvmaxhosts")
         srv_allowed_hosts_suffix = keyword_opts.get("srvallowedhostssuffix")
+        srv_host_validator = keyword_opts.get("srv_host_validator")
         for entity in self._host:
             # A hostname can only include a-z, 0-9, '-' and '.'. If we find a '/'
             # it must be a URI,
@@ -956,6 +1028,7 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
                     srv_service_name=srv_service_name,
                     srv_max_hosts=srv_max_hosts,
                     srv_allowed_hosts_suffix=srv_allowed_hosts_suffix,
+                    srv_host_validator=srv_host_validator,
                 )
                 seeds.update(res["nodelist"])
                 opts = res["options"]
@@ -1000,7 +1073,11 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
             )
 
             self._init_based_on_options(
-                seeds, srv_max_hosts, srv_service_name, srv_allowed_hosts_suffix
+                seeds,
+                srv_max_hosts,
+                srv_service_name,
+                srv_allowed_hosts_suffix,
+                srv_host_validator,
             )
 
     def _init_based_on_options(
@@ -1009,7 +1086,17 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
         srv_max_hosts: Any,
         srv_service_name: Any,
         srv_allowed_hosts_suffix: Any,
+        srv_host_validator: Any = None,
     ) -> None:
+        if srv_host_validator is not None:
+            if srv_allowed_hosts_suffix is not None:
+                raise ConfigurationError(
+                    "Cannot specify both srv_host_validator and srvAllowedHostsSuffix"
+                )
+            if not self._resolve_srv_info["is_srv"]:
+                raise ConfigurationError(
+                    "The srv_host_validator option is only allowed with 'mongodb+srv://' URIs"
+                )
         self._event_listeners = self._options.pool_options._event_listeners
         self._topology_settings = TopologySettings(
             seeds=seeds,
@@ -1028,6 +1115,7 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
             srv_service_name=srv_service_name,
             srv_max_hosts=srv_max_hosts,
             srv_allowed_hosts_suffix=srv_allowed_hosts_suffix,
+            srv_host_validator=srv_host_validator,
             server_monitoring_mode=self._options.server_monitoring_mode,
             topology_id=self._topology_settings._topology_id if self._topology_settings else None,
         )
@@ -1066,7 +1154,7 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
         """Explicitly connect to MongoDB asynchronously instead of on the first operation."""
         await self._get_topology()
 
-    def _init_background(self, old_pid: Optional[int] = None) -> None:
+    def _init_background(self, old_pid: int | None = None) -> None:
         self._topology = Topology(self._topology_settings)
         if _HAS_REGISTER_AT_FORK:
             # Add this client to the list of weakly referenced items.
@@ -1097,24 +1185,23 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
         self._opened = False
 
     def append_metadata(self, driver_info: DriverInfo) -> None:
-        """Appends the given metadata to existing driver metadata.
+        """Append the given metadata to existing driver metadata.
 
         :param driver_info: a :class:`~pymongo.driver_info.DriverInfo`
 
         .. versionadded:: 4.14
         """
-
         if not isinstance(driver_info, DriverInfo):
             raise TypeError(
                 f"driver_info must be an instance of DriverInfo, not {type(driver_info)}"
             )
         self._options.pool_options._update_metadata(driver_info)
 
-    def _should_pin_cursor(self, session: Optional[AsyncClientSession]) -> Optional[bool]:
+    def _should_pin_cursor(self, session: AsyncClientSession | None) -> bool | None:
         return self._options.load_balanced and not (session and session.in_transaction)
 
     def _after_fork(self) -> None:
-        """Resets topology in a child after successfully forking."""
+        """Reset topology in a child after successfully forking."""
         self._init_background(self._topology._pid)
         # Reset the session pool to avoid duplicate sessions in the child process.
         self._topology._session_pool.reset()
@@ -1126,18 +1213,18 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
 
     async def watch(
         self,
-        pipeline: Optional[_Pipeline] = None,
-        full_document: Optional[str] = None,
-        resume_after: Optional[Mapping[str, Any]] = None,
-        max_await_time_ms: Optional[int] = None,
-        batch_size: Optional[int] = None,
-        collation: Optional[_CollationIn] = None,
-        start_at_operation_time: Optional[Timestamp] = None,
-        session: Optional[client_session.AsyncClientSession] = None,
-        start_after: Optional[Mapping[str, Any]] = None,
-        comment: Optional[Any] = None,
-        full_document_before_change: Optional[str] = None,
-        show_expanded_events: Optional[bool] = None,
+        pipeline: _Pipeline | None = None,
+        full_document: str | None = None,
+        resume_after: Mapping[str, Any] | None = None,
+        max_await_time_ms: int | None = None,
+        batch_size: int | None = None,
+        collation: _CollationIn | None = None,
+        start_at_operation_time: Timestamp | None = None,
+        session: client_session.AsyncClientSession | None = None,
+        start_after: Mapping[str, Any] | None = None,
+        comment: Any | None = None,
+        full_document_before_change: str | None = None,
+        show_expanded_events: bool | None = None,
     ) -> AsyncChangeStream[_DocumentType]:
         """Watch changes on this cluster.
 
@@ -1260,7 +1347,11 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
         """The description of the connected MongoDB deployment.
 
         >>> client.topology_description
-        <TopologyDescription id: 605a7b04e76489833a7c6113, topology_type: ReplicaSetWithPrimary, servers: [<ServerDescription ('localhost', 27017) server_type: RSPrimary, rtt: 0.0007973677999995488>, <ServerDescription ('localhost', 27018) server_type: RSSecondary, rtt: 0.0005540556000003249>, <ServerDescription ('localhost', 27019) server_type: RSSecondary, rtt: 0.0010367483999999649>]>
+        <TopologyDescription id: 605a7b04e76489833a7c6113, topology_type: ReplicaSetWithPrimary,
+        servers: [<ServerDescription ('localhost', 27017) server_type: RSPrimary, rtt:
+        0.0007973677999995488>, <ServerDescription ('localhost', 27018) server_type: RSSecondary,
+        rtt: 0.0005540556000003249>, <ServerDescription ('localhost', 27019) server_type:
+        RSSecondary, rtt: 0.0010367483999999649>]>
         >>> client.topology_description.topology_type_name
         'ReplicaSetWithPrimary'
 
@@ -1287,7 +1378,7 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
         return self._topology.description
 
     @property
-    def _topology_id(self) -> Optional[ObjectId]:
+    def _topology_id(self) -> ObjectId | None:
         return self._topology_settings._topology_id
 
     @property
@@ -1316,7 +1407,7 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
         """
         return self._options
 
-    def eq_props(self) -> tuple[tuple[_Address, ...], Optional[str], Optional[str], str]:
+    def eq_props(self) -> tuple[tuple[_Address, ...], str | None, str | None, str]:
         return (
             tuple(sorted(self._resolve_srv_info["seeds"])),
             self._options.replica_set_name,
@@ -1324,12 +1415,12 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
             self._resolve_srv_info["srv_service_name"],
         )
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         if isinstance(other, self.__class__):
             return self.eq_props() == other.eq_props()
         return NotImplemented
 
-    def __ne__(self, other: Any) -> bool:
+    def __ne__(self, other: object) -> bool:
         return not self == other
 
     def __hash__(self) -> int:
@@ -1345,6 +1436,8 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
                     return f"document_class={value.__module__}.{value.__name__}"
             if option == "authmechanismproperties":
                 value = common.redact_auth_mechanism_properties_for_repr(value)
+            if option in common.SENSITIVE_OPTIONS_FOR_REPR:
+                return f"{option}='<redacted>'"
             if option in common.TIMEOUT_OPTIONS and value is not None:
                 return f"{option}={int(value * 1000)}"
 
@@ -1370,7 +1463,7 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
         options.extend(
             option_repr(key, self._options._options[key])
             for key in self._options._options
-            if key not in set(self._constructor_args) and key != "username" and key != "password"
+            if key not in set(self._constructor_args) and key not in {"username", "password"}
         )
         return ", ".join(options)
 
@@ -1408,8 +1501,10 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
             if self._opened and not self._closed:
                 warnings.warn(
                     (
-                        f"Unclosed {type(self).__name__} opened at:\n{self._topology_settings._stack}"
-                        f"Call {type(self).__name__}.close() to safely shut down your client and free up resources."
+                        f"Unclosed {type(self).__name__} opened at:\n"
+                        f"{self._topology_settings._stack}"
+                        f"Call {type(self).__name__}.close() to safely shut down "
+                        f"your client and free up resources."
                     ),
                     ResourceWarning,
                     stacklevel=2,
@@ -1421,8 +1516,8 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
     def _close_cursor_soon(
         self,
         cursor_id: int,
-        address: Optional[_CursorAddress],
-        conn_mgr: Optional[_ConnectionManager] = None,
+        address: _CursorAddress | None,
+        conn_mgr: _ConnectionManager | None = None,
     ) -> None:
         """Request that a cursor and/or connection be cleaned up soon."""
         self._kill_cursors_queue.append((address, cursor_id, conn_mgr))
@@ -1434,9 +1529,9 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
 
     def start_session(
         self,
-        causal_consistency: Optional[bool] = None,
-        default_transaction_options: Optional[TransactionOptions] = None,
-        snapshot: Optional[bool] = False,
+        causal_consistency: bool | None = None,
+        default_transaction_options: TransactionOptions | None = None,
+        snapshot: bool | None = False,
     ) -> client_session.AsyncClientSession:
         """Start a logical session.
 
@@ -1462,8 +1557,8 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
         )
 
     def _ensure_session(
-        self, session: Optional[AsyncClientSession] = None
-    ) -> Optional[AsyncClientSession]:
+        self, session: AsyncClientSession | None = None
+    ) -> AsyncClientSession | None:
         """If provided session and bound session are None, lend a temporary session."""
         session = session or self._get_bound_session()
         if session:
@@ -1478,13 +1573,13 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
             return None
 
     def _send_cluster_time(
-        self, command: MutableMapping[str, Any], session: Optional[AsyncClientSession]
+        self, command: MutableMapping[str, Any], session: AsyncClientSession | None
     ) -> None:
         topology_time = self._topology.max_cluster_time()
         session_time = session.cluster_time if session else None
         if topology_time and session_time:
             if topology_time["clusterTime"] > session_time["clusterTime"]:
-                cluster_time: Optional[ClusterTime] = topology_time
+                cluster_time: ClusterTime | None = topology_time
             else:
                 cluster_time = session_time
         else:
@@ -1494,20 +1589,20 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
 
     def get_default_database(
         self,
-        default: Optional[str] = None,
-        codec_options: Optional[CodecOptions[_DocumentTypeArg]] = None,
-        read_preference: Optional[_ServerMode] = None,
-        write_concern: Optional[WriteConcern] = None,
-        read_concern: Optional[ReadConcern] = None,
+        default: str | None = None,
+        codec_options: CodecOptions[_DocumentTypeArg] | None = None,
+        read_preference: _ServerMode | None = None,
+        write_concern: WriteConcern | None = None,
+        read_concern: ReadConcern | None = None,
     ) -> database.AsyncDatabase[_DocumentType]:
         """Get the database named in the MongoDB connection URI.
 
-        >>> uri = 'mongodb://host/my_database'
+        >>> uri = "mongodb://host/my_database"
         >>> client = AsyncMongoClient(uri)
         >>> db = client.get_default_database()
-        >>> assert db.name == 'my_database'
+        >>> assert db.name == "my_database"
         >>> db = client.get_database()
-        >>> assert db.name == 'my_database'
+        >>> assert db.name == "my_database"
 
         Useful in scripts where you want to choose which database to use
         based only on the URI in a configuration file.
@@ -1547,25 +1642,24 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
         if self._default_database_name is None and default is None:
             raise ConfigurationError("No default database name defined or provided.")
 
-        name = cast(str, self._default_database_name or default)
+        name = cast("str", self._default_database_name or default)
         return database.AsyncDatabase(
             self, name, codec_options, read_preference, write_concern, read_concern
         )
 
     def get_database(
         self,
-        name: Optional[str] = None,
-        codec_options: Optional[CodecOptions[_DocumentTypeArg]] = None,
-        read_preference: Optional[_ServerMode] = None,
-        write_concern: Optional[WriteConcern] = None,
-        read_concern: Optional[ReadConcern] = None,
+        name: str | None = None,
+        codec_options: CodecOptions[_DocumentTypeArg] | None = None,
+        read_preference: _ServerMode | None = None,
+        write_concern: WriteConcern | None = None,
+        read_concern: ReadConcern | None = None,
     ) -> database.AsyncDatabase[_DocumentType]:
-        """Get a :class:`~pymongo.asynchronous.database.AsyncDatabase` with the given name and
-        options.
+        """Get a :class:`~pymongo.asynchronous.database.AsyncDatabase`.
 
-        Useful for creating a :class:`~pymongo.asynchronous.database.AsyncDatabase` with
-        different codec options, read preference, and/or write concern from
-        this :class:`AsyncMongoClient`.
+        The returned database uses the given name and options. Useful for creating a
+        :class:`~pymongo.asynchronous.database.AsyncDatabase` with different codec
+        options, read preference, and/or write concern from this :class:`AsyncMongoClient`.
 
           >>> client.read_preference
           Primary()
@@ -1573,8 +1667,7 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
           >>> db1.read_preference
           Primary()
           >>> from pymongo import ReadPreference
-          >>> db2 = client.get_database(
-          ...     'test', read_preference=ReadPreference.SECONDARY)
+          >>> db2 = client.get_database("test", read_preference=ReadPreference.SECONDARY)
           >>> db2.read_preference
           Secondary(tag_sets=None)
 
@@ -1623,7 +1716,12 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
     async def __aenter__(self) -> AsyncMongoClient[_DocumentType]:
         return self
 
-    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
         await self.close()
 
     # See PYTHON-3084.
@@ -1635,7 +1733,7 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
     next = __next__
 
     async def _server_property(self, attr_name: str) -> Any:
-        """An attribute of the current server's description.
+        """Get an attribute of the current server's description.
 
         If the client is not connected, this will block until a connection is
         established or raise ServerSelectionTimeoutError if no server is
@@ -1652,7 +1750,7 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
         return getattr(server.description, attr_name)
 
     @property
-    async def address(self) -> Optional[tuple[str, int]]:
+    async def address(self) -> tuple[str, int] | None:
         """(host, port) of the current standalone, primary, or mongos, or None.
 
         Accessing :attr:`address` raises :exc:`~.errors.InvalidOperation` if
@@ -1679,7 +1777,7 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
         return await self._server_property("address")
 
     @property
-    async def primary(self) -> Optional[tuple[str, int]]:
+    async def primary(self) -> tuple[str, int] | None:
         """The (host, port) of the current primary of the replica set.
 
         Returns ``None`` if this client is not connected to a replica set,
@@ -1733,9 +1831,11 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
 
     @property
     async def is_mongos(self) -> bool:
-        """If this client is connected to mongos. If the client is not
-        connected, this will block until a connection is established or raise
-        ServerSelectionTimeoutError if no server is available.
+        """Whether this client is connected to mongos.
+
+        If the client is not connected, this will block until a connection is
+        established or raise ServerSelectionTimeoutError if no server is
+        available.
         """
         return await self._server_property("server_type") == SERVER_TYPE.Mongos
 
@@ -1812,7 +1912,8 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
                 self._loop = asyncio.get_running_loop()
             elif self._loop != asyncio.get_running_loop():
                 raise RuntimeError(
-                    "Cannot use AsyncMongoClient in different event loop. AsyncMongoClient uses low-level asyncio APIs that bind it to the event loop it was created on."
+                    "Cannot use AsyncMongoClient in different event loop. AsyncMongoClient uses"
+                    " low-level asyncio APIs that bind it to the event loop it was created on."
                 )
         if not self._opened:
             if self._resolve_srv_info["is_srv"]:
@@ -1824,17 +1925,17 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
             self._opened = True
         return self._topology
 
-    def _checkout(self, server: Server, session: Optional[AsyncClientSession]) -> _ClientCheckout:
+    def _checkout(self, server: Server, session: AsyncClientSession | None) -> _ClientCheckout:
         return _ClientCheckout(self, server, session)
 
     async def _select_server(
         self,
         server_selector: Callable[[Selection], Selection],
-        session: Optional[AsyncClientSession],
+        session: AsyncClientSession | None,
         operation: str,
-        address: Optional[_Address] = None,
-        deprioritized_servers: Optional[list[Server]] = None,
-        operation_id: Optional[int] = None,
+        address: _Address | None = None,
+        deprioritized_servers: list[Server] | None = None,
+        operation_id: int | None = None,
     ) -> Server:
         """Select a server to run an operation on this client.
 
@@ -1877,13 +1978,13 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
             raise
 
     async def _conn_for_writes(
-        self, session: Optional[AsyncClientSession], operation: str
+        self, session: AsyncClientSession | None, operation: str
     ) -> _ClientCheckout:
         server = await self._select_server(writable_server_selector, session, operation)
         return self._checkout(server, session)
 
     def _conn_from_server(
-        self, read_preference: _ServerMode, server: Server, session: Optional[AsyncClientSession]
+        self, read_preference: _ServerMode, server: Server, session: AsyncClientSession | None
     ) -> _ClientReadCheckout:
         assert read_preference is not None, "read_preference must not be None"
         return _ClientReadCheckout(self, server, session, read_preference)
@@ -1891,7 +1992,7 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
     async def _conn_for_reads(
         self,
         read_preference: _ServerMode,
-        session: Optional[AsyncClientSession],
+        session: AsyncClientSession | None,
         operation: str,
     ) -> _ClientReadCheckout:
         assert read_preference is not None, "read_preference must not be None"
@@ -1901,39 +2002,22 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
     @_csot.apply
     async def _run_operation(
         self,
-        operation: Union[_Query, _GetMore],
+        operation: _Query | _GetMore,
         run_with_conn: Callable,  # type: ignore[type-arg]
-        address: Optional[_Address] = None,
+        address: _Address | None = None,
     ) -> Response:
         """Run a _Query/_GetMore operation and return a Response.
 
         :param operation: a _Query or _GetMore object.
-        :param run_with_conn: A callable ``(conn, operation, read_preference) -> Awaitable[Response]``
+        :param run_with_conn: A callable
+            ``(conn, operation, read_preference) -> Awaitable[Response]``
             that executes the operation on a given connection.
         :param address: Optional address when sending a message
             to a specific server, used for getMore.
         """
-        if operation.conn_mgr:
-            server = await self._select_server(
-                operation.read_preference,
-                operation.session,  # type: ignore[arg-type]
-                operation.name,
-                address=address,
-            )
-
-            async with operation.conn_mgr._lock:
-                async with _ClientCheckout.for_existing_conn(
-                    self,
-                    server,
-                    operation.session,  # type: ignore[arg-type]
-                    operation.conn_mgr.conn,
-                ):
-                    return await run_with_conn(
-                        operation.conn_mgr.conn, operation, operation.read_preference
-                    )
 
         async def _cmd(
-            _session: Optional[AsyncClientSession],
+            _session: AsyncClientSession | None,
             _server: Server,
             conn: AsyncConnection,
             read_preference: _ServerMode,
@@ -1948,18 +2032,19 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
             address=address,
             retryable=isinstance(operation, _Query),
             operation=operation.name,
+            conn_mgr=operation.conn_mgr,
         )
 
     async def _retry_with_session(
         self,
         retryable: bool,
         func: _WriteCall[T],
-        session: Optional[AsyncClientSession],
-        bulk: Optional[Union[_AsyncBulk, _AsyncClientBulk]],
+        session: AsyncClientSession | None,
+        bulk: _AsyncBulk | _AsyncClientBulk | None,
         operation: str,
-        operation_id: Optional[int] = None,
+        operation_id: int | None = None,
     ) -> T:
-        """Execute an operation with at most one consecutive retries
+        """Execute an operation with at most one consecutive retries.
 
         Returns func()'s return value on success. On error retries the same
         command.
@@ -1984,18 +2069,19 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
     async def _retry_internal(
         self,
         func: _WriteCall[T] | _ReadCall[T],
-        session: Optional[AsyncClientSession],
-        bulk: Optional[Union[_AsyncBulk, _AsyncClientBulk]],
+        session: AsyncClientSession | None,
+        bulk: _AsyncBulk | _AsyncClientBulk | None,
         operation: str,
         is_read: bool = False,
-        address: Optional[_Address] = None,
-        read_pref: Optional[_ServerMode] = None,
+        address: _Address | None = None,
+        read_pref: _ServerMode | None = None,
         retryable: bool = False,
-        operation_id: Optional[int] = None,
+        operation_id: int | None = None,
         is_run_command: bool = False,
         is_aggregate_write: bool = False,
+        conn_mgr: Any = None,
     ) -> T:
-        """Internal retryable helper for all client transactions.
+        """Run the internal retryable helper for all client transactions.
 
         :param func: Callback function we want to retry
         :param session: Client Session on which the transaction should occur
@@ -2008,6 +2094,7 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
         :param is_run_command: If this is a runCommand operation, defaults to False
         :param is_aggregate_write: If this is a aggregate operation with a write, defaults to False.
         :param operation_id: Stable operation id shared across retries, defaults to None
+        :param conn_mgr: Pinned connection manager, defaults to None
 
         :return: Output of the calling func()
         """
@@ -2024,21 +2111,23 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
             operation_id=operation_id,
             is_run_command=is_run_command,
             is_aggregate_write=is_aggregate_write,
+            conn_mgr=conn_mgr,
         ).run()
 
     async def _retryable_read(
         self,
         func: _ReadCall[T],
         read_pref: _ServerMode,
-        session: Optional[AsyncClientSession],
+        session: AsyncClientSession | None,
         operation: str,
-        address: Optional[_Address] = None,
+        address: _Address | None = None,
         retryable: bool = True,
-        operation_id: Optional[int] = None,
+        operation_id: int | None = None,
         is_run_command: bool = False,
         is_aggregate_write: bool = False,
+        conn_mgr: Any = None,
     ) -> T:
-        """Execute an operation with consecutive retries if possible
+        """Execute an operation with consecutive retries if possible.
 
         Returns func()'s return value on success. On error retries the same
         command.
@@ -2055,8 +2144,8 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
         :param is_run_command: If this is a runCommand operation, defaults to False.
         :param is_aggregate_write: If this is a aggregate operation with a write, defaults to False.
         :param operation_id: Stable operation id shared across retries, defaults to None
+        :param conn_mgr: Pinned connection manager, defaults to None
         """
-
         # Ensure that the client supports retrying on reads and there is no session in
         # transaction, otherwise, we will not support retry behavior for this call.
         retryable = bool(
@@ -2075,18 +2164,19 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
                 operation_id=operation_id,
                 is_run_command=is_run_command,
                 is_aggregate_write=is_aggregate_write,
+                conn_mgr=conn_mgr,
             )
 
     async def _retryable_write(
         self,
         retryable: bool,
         func: _WriteCall[T],
-        session: Optional[AsyncClientSession],
+        session: AsyncClientSession | None,
         operation: str,
-        bulk: Optional[Union[_AsyncBulk, _AsyncClientBulk]] = None,
-        operation_id: Optional[int] = None,
+        bulk: _AsyncBulk | _AsyncClientBulk | None = None,
+        operation_id: int | None = None,
     ) -> T:
-        """Execute an operation with consecutive retries if possible
+        """Execute an operation with consecutive retries if possible.
 
         Returns func()'s return value on success. On error retries the same
         command.
@@ -2106,9 +2196,9 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
     def _cleanup_cursor_no_lock(
         self,
         cursor_id: int,
-        address: Optional[_CursorAddress],
+        address: _CursorAddress | None,
         conn_mgr: _ConnectionManager,
-        session: Optional[AsyncClientSession],
+        session: AsyncClientSession | None,
     ) -> None:
         """Cleanup a cursor from __del__ without locking.
 
@@ -2129,9 +2219,9 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
     async def _cleanup_cursor_lock(
         self,
         cursor_id: int,
-        address: Optional[_CursorAddress],
+        address: _CursorAddress | None,
         conn_mgr: _ConnectionManager,
-        session: Optional[AsyncClientSession],
+        session: AsyncClientSession | None,
     ) -> None:
         """Cleanup a cursor from cursor.close() using a lock.
 
@@ -2161,9 +2251,9 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
     async def _close_cursor_now(
         self,
         cursor_id: int,
-        address: Optional[_CursorAddress],
-        session: Optional[AsyncClientSession] = None,
-        conn_mgr: Optional[_ConnectionManager] = None,
+        address: _CursorAddress | None,
+        session: AsyncClientSession | None = None,
+        conn_mgr: _ConnectionManager | None = None,
     ) -> None:
         """Send a kill cursors message with the given id.
 
@@ -2188,9 +2278,9 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
     async def _kill_cursors(
         self,
         cursor_ids: Sequence[int],
-        address: Optional[_CursorAddress],
+        address: _CursorAddress | None,
         topology: Topology,
-        session: Optional[AsyncClientSession],
+        session: AsyncClientSession | None,
     ) -> None:
         """Send a kill cursors message with the given ids."""
         if address:
@@ -2209,7 +2299,7 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
         self,
         cursor_ids: Sequence[int],
         address: _CursorAddress,
-        session: Optional[AsyncClientSession],
+        session: AsyncClientSession | None,
         conn: AsyncConnection,
     ) -> None:
         namespace = address.namespace
@@ -2259,9 +2349,7 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
 
     # This method is run periodically by a background thread.
     async def _process_periodic_tasks(self) -> None:
-        """Process any pending kill cursors requests and
-        maintain connection pool parameters.
-        """
+        """Process any pending kill cursors requests and maintain connection pool parameters."""
         try:
             await self._process_kill_cursors()
             await self._topology.update_pool()
@@ -2271,18 +2359,16 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
             else:
                 _log_client_error()
 
-    def _return_server_session(
-        self, server_session: Union[_ServerSession, _EmptyServerSession]
-    ) -> None:
-        """Internal: return a _ServerSession to the pool."""
+    def _return_server_session(self, server_session: _ServerSession | _EmptyServerSession) -> None:
+        """Return a _ServerSession to the pool."""
         if isinstance(server_session, _EmptyServerSession):
             return None
         return self._topology.return_server_session(server_session)
 
     @contextlib.asynccontextmanager
     async def _tmp_session(
-        self, session: Optional[client_session.AsyncClientSession]
-    ) -> AsyncGenerator[Optional[client_session.AsyncClientSession], None]:
+        self, session: client_session.AsyncClientSession | None
+    ) -> AsyncGenerator[client_session.AsyncClientSession | None, None]:
         """If provided session is None, lend a temporary session."""
         if session is not None and not isinstance(session, client_session.AsyncClientSession):
             raise ValueError(
@@ -2315,26 +2401,27 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
             yield None
 
     async def _process_response(
-        self, reply: Mapping[str, Any], session: Optional[AsyncClientSession]
+        self, reply: Mapping[str, Any], session: AsyncClientSession | None
     ) -> None:
         await self._topology.receive_cluster_time(reply.get("$clusterTime"))
         if session is not None:
             session._process_response(reply)
 
-    def _get_bound_session(self) -> Optional[AsyncClientSession]:
+    def _get_bound_session(self) -> AsyncClientSession | None:
         bound_session = _SESSION.get()
         if bound_session:
             if bound_session.client is self:
                 return bound_session
             else:
                 raise InvalidOperation(
-                    "Only the client that created the bound session can perform operations within its context block. See <PLACEHOLDER> for more information."
+                    "Only the client that created the bound session can perform operations within"
+                    " its context block. See <PLACEHOLDER> for more information."
                 )
         else:
             return None
 
     async def server_info(
-        self, session: Optional[client_session.AsyncClientSession] = None
+        self, session: client_session.AsyncClientSession | None = None
     ) -> dict[str, Any]:
         """Get information about the MongoDB server we're connected to.
 
@@ -2345,7 +2432,7 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
            Added ``session`` parameter.
         """
         return cast(  # type: ignore[redundant-cast]
-            dict[str, Any],
+            "dict[str, Any]",
             await self.admin.command(
                 "buildinfo", read_preference=ReadPreference.PRIMARY, session=session
             ),
@@ -2353,8 +2440,8 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
 
     async def _list_databases(
         self,
-        session: Optional[client_session.AsyncClientSession] = None,
-        comment: Optional[Any] = None,
+        session: client_session.AsyncClientSession | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
     ) -> AsyncCommandCursor[dict[str, Any]]:
         cmd = {"listDatabases": 1}
@@ -2375,15 +2462,18 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
 
     async def list_databases(
         self,
-        session: Optional[client_session.AsyncClientSession] = None,
-        comment: Optional[Any] = None,
+        session: client_session.AsyncClientSession | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
     ) -> AsyncCommandCursor[dict[str, Any]]:
         """Get a cursor over the databases of the connected server.
 
-        Cursors are closed automatically when they are exhausted (the last batch of data is retrieved from the database).
-        If a cursor is not exhausted, it will be closed automatically upon garbage collection, which leaves resources open but unused for a potentially long period of time.
-        To avoid this, best practice is to call :meth:`AsyncCursor.close` when the cursor is no longer needed,
+        Cursors are closed automatically when they are exhausted (the last batch of data is
+        retrieved from the database).
+        If a cursor is not exhausted, it will be closed automatically upon garbage collection,
+        which leaves resources open but unused for a potentially long period of time.
+        To avoid this, best practice is to call :meth:`AsyncCursor.close` when the cursor is no
+        longer needed,
         or use the cursor in a with statement::
 
             async with await client.list_databases() as cursor:
@@ -2409,8 +2499,8 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
 
     async def list_database_names(
         self,
-        session: Optional[client_session.AsyncClientSession] = None,
-        comment: Optional[Any] = None,
+        session: client_session.AsyncClientSession | None = None,
+        comment: Any | None = None,
     ) -> list[str]:
         """Get a list of the names of all databases on the connected server.
 
@@ -2430,9 +2520,9 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
     @_csot.apply
     async def drop_database(
         self,
-        name_or_database: Union[str, database.AsyncDatabase[_DocumentTypeArg]],
-        session: Optional[client_session.AsyncClientSession] = None,
-        comment: Optional[Any] = None,
+        name_or_database: str | database.AsyncDatabase[_DocumentTypeArg],
+        session: client_session.AsyncClientSession | None = None,
+        comment: Any | None = None,
     ) -> None:
         """Drop a database.
 
@@ -2482,13 +2572,13 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
     async def bulk_write(
         self,
         models: Sequence[_WriteOp],
-        session: Optional[AsyncClientSession] = None,
+        session: AsyncClientSession | None = None,
         ordered: bool = True,
         verbose_results: bool = False,
-        bypass_document_validation: Optional[bool] = None,
-        comment: Optional[Any] = None,
-        let: Optional[Mapping[str, Any]] = None,
-        write_concern: Optional[WriteConcern] = None,
+        bypass_document_validation: bool | None = None,
+        comment: Any | None = None,
+        let: Mapping[str, Any] | None = None,
+        write_concern: WriteConcern | None = None,
     ) -> ClientBulkWriteResult:
         """Send a batch of write operations, potentially across multiple namespaces, to the server.
 
@@ -2502,21 +2592,23 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
 
           >>> async for doc in db.test.find({}):
           ...     print(doc)
-          ...
           {'x': 1, '_id': ObjectId('54f62e60fba5226811f634ef')}
           {'x': 1, '_id': ObjectId('54f62e60fba5226811f634f0')}
           ...
           >>> async for doc in db.coll.find({}):
           ...     print(doc)
-          ...
           {'x': 2, '_id': ObjectId('507f1f77bcf86cd799439011')}
           ...
           >>> # DeleteMany, UpdateOne, and UpdateMany are also available.
           >>> from pymongo import InsertOne, DeleteOne, ReplaceOne
-          >>> models = [InsertOne(namespace="db.test", document={'y': 1}),
-          ...           DeleteOne(namespace="db.test", filter={'x': 1}),
-          ...           InsertOne(namespace="db.coll", document={'y': 2}),
-          ...           ReplaceOne(namespace="db.test", filter={'w': 1}, replacement={'z': 1}, upsert=True)]
+          >>> models = [
+          ...     InsertOne(namespace="db.test", document={"y": 1}),
+          ...     DeleteOne(namespace="db.test", filter={"x": 1}),
+          ...     InsertOne(namespace="db.coll", document={"y": 2}),
+          ...     ReplaceOne(
+          ...         namespace="db.test", filter={"w": 1}, replacement={"z": 1}, upsert=True
+          ...     ),
+          ... ]
           >>> result = await client.bulk_write(models=models)
           >>> result.inserted_count
           2
@@ -2528,14 +2620,12 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
           1
           >>> async for doc in db.test.find({}):
           ...     print(doc)
-          ...
           {'x': 1, '_id': ObjectId('54f62e60fba5226811f634f0')}
           {'y': 1, '_id': ObjectId('54f62ee2fba5226811f634f1')}
           {'z': 1, '_id': ObjectId('54f62ee28891e756a6e1abd5')}
           ...
           >>> async for doc in db.coll.find({}):
           ...     print(doc)
-          ...
           {'x': 2, '_id': ObjectId('507f1f77bcf86cd799439011')}
           {'y': 2, '_id': ObjectId('507f1f77bcf86cd799439012')}
 
@@ -2580,10 +2670,9 @@ class AsyncMongoClient(common.BaseObject, Generic[_DocumentType]):
             if write_concern:
                 raise InvalidOperation("Cannot set write concern after starting a transaction")
             write_concern = session._transaction.opts.write_concern  # type: ignore[union-attr]
-        else:
+        elif not write_concern:
             # Inherit the client's write concern if none is provided.
-            if not write_concern:
-                write_concern = self.write_concern
+            write_concern = self.write_concern
 
         if write_concern and not write_concern.acknowledged and verbose_results:
             raise InvalidOperation(
@@ -2636,7 +2725,7 @@ class _ClientCheckout:
         self,
         client: AsyncMongoClient,  # type: ignore[type-arg]
         server: Server,
-        session: Optional[AsyncClientSession],
+        session: AsyncClientSession | None,
     ):
         if not isinstance(client, AsyncMongoClient):
             # This is for compatibility with mocked and subclassed types, such as in Motor.
@@ -2653,10 +2742,10 @@ class _ClientCheckout:
         # of the pool at the time the connection attempt was started."
         self.sock_generation = server.pool.gen.get_overall()
         self.completed_handshake = False
-        self.service_id: Optional[ObjectId] = None
+        self.service_id: ObjectId | None = None
         self.handled = False
-        self._existing_conn: Optional[AsyncConnection] = None
-        self._pool_checkout: Optional[_PoolCheckout] = None
+        self._existing_conn: AsyncConnection | None = None
+        self._pool_checkout: _PoolCheckout | None = None
         self._server = server
 
     def contribute_socket(self, conn: AsyncConnection, completed_handshake: bool = True) -> None:
@@ -2667,7 +2756,7 @@ class _ClientCheckout:
         self.completed_handshake = completed_handshake
 
     async def handle(
-        self, exc_type: Optional[type[BaseException]], exc_val: Optional[BaseException]
+        self, exc_type: type[BaseException] | None, exc_val: BaseException | None
     ) -> None:
         if self.handled or exc_val is None:
             return
@@ -2744,23 +2833,25 @@ class _ClientCheckout:
 
     async def __aexit__(
         self,
-        exc_type: Optional[type[BaseException]],
-        exc_val: Optional[BaseException],
-        exc_tb: Optional[TracebackType],
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
     ) -> None:
         # Perform SDAM error handling while the connection is still checked out.
         try:
             await self.handle(exc_type, exc_val)
         finally:
-            if self._pool_checkout is not None:
-                await self._pool_checkout.__aexit__(exc_type, exc_val, exc_tb)
+            pool_checkout = self._pool_checkout
+            self._pool_checkout = None  # to break the reference cycle before cleanup can raise
+            if pool_checkout is not None:
+                await pool_checkout.__aexit__(exc_type, exc_val, exc_tb)
 
     @classmethod
     def for_existing_conn(
         cls,
         client: AsyncMongoClient,  # type: ignore[type-arg]
         server: Server,
-        session: Optional[AsyncClientSession],
+        session: AsyncClientSession | None,
         conn: AsyncConnection,
     ) -> _ClientCheckout:
         """Return a _ClientCheckout for an already-checked-out connection.
@@ -2787,7 +2878,7 @@ class _ClientReadCheckout(_ClientCheckout):
         self,
         client: AsyncMongoClient,  # type: ignore[type-arg]
         server: Server,
-        session: Optional[AsyncClientSession],
+        session: AsyncClientSession | None,
         read_preference: _ServerMode,
     ) -> None:
         super().__init__(client, server, session)
@@ -2809,79 +2900,18 @@ class _ClientReadCheckout(_ClientCheckout):
         return conn, read_pref
 
 
-class _ClientConnectionRetryable(Generic[T]):
-    """Responsible for executing retryable connections on read or write operations"""
+class _ClientConnectionRetryable(
+    _AgnosticClientConnectionRetryableBase[T, "Server", _WriteCall[T] | _ReadCall[T]]
+):
+    """Responsible for executing retryable connections on read or write operations."""
 
-    __slots__ = (
-        "_address",
-        "_always_retryable",
-        "_attempt_number",
-        "_base_backoff_ms",
-        "_bulk",
-        "_client",
-        "_deprioritized_servers",
-        "_func",
-        "_is_aggregate_write",
-        "_is_read",
-        "_is_run_command",
-        "_last_error",
-        "_max_retries",
-        "_operation",
-        "_operation_id",
-        "_read_pref",
-        "_retry_policy",
-        "_retryable",
-        "_retrying",
-        "_server",
-        "_server_selector",
-        "_session",
-    )
+    __slots__ = ()
 
-    def __init__(
-        self,
-        mongo_client: AsyncMongoClient,  # type: ignore[type-arg]
-        func: _WriteCall[T] | _ReadCall[T],
-        bulk: Optional[Union[_AsyncBulk, _AsyncClientBulk]],
-        operation: str,
-        is_read: bool = False,
-        session: Optional[AsyncClientSession] = None,
-        read_pref: Optional[_ServerMode] = None,
-        address: Optional[_Address] = None,
-        retryable: bool = False,
-        operation_id: Optional[int] = None,
-        is_run_command: bool = False,
-        is_aggregate_write: bool = False,
-    ):
-        self._last_error: Optional[Exception] = None
-        self._retrying = False
-        self._always_retryable = False
-        self._max_retries = float("inf") if _csot.get_timeout() is not None else 1
-        self._client = mongo_client
-        self._retry_policy = mongo_client._retry_policy
-        self._func = func
-        self._bulk = bulk
-        self._session = session
-        self._is_read = is_read
-        self._retryable = retryable
-        self._read_pref = read_pref
-        self._server_selector: Callable[[Selection], Selection] = (
-            read_pref if is_read else writable_server_selector  # type: ignore
-        )
-        self._address = address
-        self._server: Server = None  # type: ignore
-        self._deprioritized_servers: Optional[list[Server]] = None
-        self._operation = operation
-        # Only generate an operation id when APM/logging is enabled.
-        if operation_id is None:
-            operation_id = _generate_op_id_or_none(self._client._event_listeners)
-        self._operation_id = operation_id
-        self._attempt_number = 0
-        self._is_run_command = is_run_command
-        self._is_aggregate_write = is_aggregate_write
-        self._base_backoff_ms: Optional[float] = None
+    _client: AsyncMongoClient[Any]
+    _session: AsyncClientSession | None
 
     async def run(self) -> T:
-        """Runs the supplied func() and attempts a retry
+        """Run the supplied func() and attempt a retry.
 
         :raises: self._last_error: Last exception raised
 
@@ -2948,6 +2978,11 @@ class _ClientConnectionRetryable(Generic[T]):
                                 )
                             )
                         ):
+                            raise
+                        if self._conn_mgr is not None and self._conn_mgr.more_to_come:
+                            # A receive-only exhaust getMore has no request
+                            # in flight to retry: the error reply ends the
+                            # stream.
                             raise
                         self._retrying = True
                         self._last_error = exc_to_check
@@ -3034,40 +3069,8 @@ class _ClientConnectionRetryable(Generic[T]):
                             raise
                     await asyncio.sleep(delay)
 
-    def _is_not_eligible_for_retry(self) -> bool:
-        """Checks if the exchange is not eligible for retry"""
-        return not self._retryable or (
-            self._is_retrying() and self._attempt_number >= self._max_retries
-        )
-
-    def _is_retrying(self) -> bool:
-        """Checks if the exchange is currently undergoing a retry"""
-        return self._bulk.retrying if self._bulk else self._retrying
-
-    def _is_session_state_retryable(self) -> bool:
-        """Checks if provided session is eligible for retry
-
-        reads: Make sure there is no ongoing transaction (if provided a session)
-        writes: Make sure there is a session without an active transaction
-        """
-        if self._is_read:
-            return not (self._session and self._session.in_transaction)
-        return bool(self._session and not self._session.in_transaction)
-
-    def _check_last_error(self, check_csot: bool = False) -> None:
-        """Checks if the ongoing client exchange experienced a exception previously.
-        If so, raise last error
-
-        :param check_csot: Checks CSOT to ensure we are retrying with time remaining defaults to False
-        """
-        if self._is_retrying():
-            remaining = _csot.remaining()
-            if not check_csot or (remaining is not None and remaining <= 0):
-                assert self._last_error is not None
-                raise self._last_error
-
     async def _get_server(self) -> Server:
-        """Retrieves a server object based on provided object context
+        """Retrieve a server object based on provided object context.
 
         :return: Abstraction to connect to server
         """
@@ -3080,17 +3083,8 @@ class _ClientConnectionRetryable(Generic[T]):
             operation_id=self._operation_id,
         )
 
-    def _log_retry(self, is_write: bool) -> None:
-        log_command_retry(
-            self._client._topology_id,
-            self._operation,
-            self._operation_id,
-            self._attempt_number,
-            is_write,
-        )
-
     async def _write(self) -> T:
-        """Wrapper method for write-type retryable client executions
+        """Wrap write-type retryable client executions.
 
         :return: Output for func()'s call
         """
@@ -3122,25 +3116,36 @@ class _ClientConnectionRetryable(Generic[T]):
             raise
 
     async def _read(self) -> T:
-        """Wrapper method for read-type retryable client executions
+        """Wrap read-type retryable client executions.
 
         :return: Output for func()'s call
         """
         self._server = await self._get_server()
         assert self._read_pref is not None, "Read Preference required on read calls"
+        if self._conn_mgr is not None:
+            # The cursor is pinned to a connection (e.g. load-balanced mode):
+            # retry on that same connection.
+            async with self._conn_mgr._lock:
+                async with _ClientCheckout.for_existing_conn(
+                    self._client, self._server, self._session, self._conn_mgr.conn
+                ):
+                    return await self._run_read_func(self._conn_mgr.conn, self._read_pref)
         async with self._client._conn_from_server(self._read_pref, self._server, self._session) as (
             conn,
             read_pref,
         ):
-            if self._retrying and not self._retryable and not self._always_retryable:
-                self._check_last_error()
-            if self._retrying:
-                self._log_retry(is_write=False)
-            # One operation id across all attempts of this operation if APM/logging is enabled
-            if self._operation_id is None:
-                return await self._func(self._session, self._server, conn, read_pref)  # type: ignore
-            with _op_id._OpIdContext(self._operation_id):
-                return await self._func(self._session, self._server, conn, read_pref)  # type: ignore
+            return await self._run_read_func(conn, read_pref)
+
+    async def _run_read_func(self, conn: AsyncConnection, read_pref: _ServerMode) -> T:
+        if self._retrying and not self._retryable and not self._always_retryable:
+            self._check_last_error()
+        if self._retrying:
+            self._log_retry(is_write=False)
+        # One operation id across all attempts of this operation if APM/logging is enabled
+        if self._operation_id is None:
+            return await self._func(self._session, self._server, conn, read_pref)  # type: ignore
+        with _op_id._OpIdContext(self._operation_id):
+            return await self._func(self._session, self._server, conn, read_pref)  # type: ignore
 
 
 if _HAS_REGISTER_AT_FORK:

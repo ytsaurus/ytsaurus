@@ -1,17 +1,23 @@
 #include "bootstrap.h"
 
-#include "launcher_compatibility.h"
-#include "stack_size_checker.h"
-#include "host.h"
 #include "clickhouse_server.h"
 #include "clickhouse_service.h"
-#include "query_registry.h"
 #include "config.h"
+#include "dynamic_config_manager.h"
+#include "host.h"
+#include "launcher_compatibility.h"
+#include "query_registry.h"
 #include "query_service.h"
+#include "stack_size_checker.h"
 
 #include <yt/yt/server/lib/admin/admin_service.h>
 
 #include <yt/yt/ytlib/api/native/connection.h>
+#include <yt/yt/ytlib/api/native/helpers.h>
+
+#include <yt/yt/ytlib/hive/cluster_directory_synchronizer.h>
+
+#include <yt/yt/ytlib/node_tracker_client/node_directory_synchronizer.h>
 
 #include <yt/yt/library/coredumper/coredumper.h>
 
@@ -38,7 +44,11 @@
 
 #include <yt/yt/core/rpc/bus/server.h>
 
+#include <yt/yt/core/ytree/attributes.h>
+#include <yt/yt/core/ytree/fluent.h>
 #include <yt/yt/core/ytree/virtual.h>
+#include <yt/yt/core/ytree/ypath_client.h>
+#include <yt/yt/core/ytree/ypath_service.h>
 
 #include <contrib/clickhouse/src/Common/Exception.h>
 
@@ -115,12 +125,16 @@ void TBootstrap::DoRun()
     TSignalRegistry::Get()->PushCallback(AllCrashSignals, CrashSignalHandler);
     TSignalRegistry::Get()->PushDefaultSignalHandler(AllCrashSignals);
 
+    InitializeConnection();
+
     HttpServer_ = NHttp::CreateServer(Config_->CreateMonitoringHttpServerConfig());
+    SolomonExporter_ = New<NProfiling::TSolomonExporter>(Config_->SolomonExporter);
+    SolomonExporter_->Start();
 
     NYTree::IMapNodePtr orchidRoot;
     NMonitoring::Initialize(
         HttpServer_,
-        Config_->SolomonExporter,
+        SolomonExporter_,
         &MonitoringManager_,
         &orchidRoot);
 
@@ -129,6 +143,10 @@ void TBootstrap::DoRun()
             orchidRoot,
             "/config",
             ConfigNode_);
+        SetNodeByYPath(
+            orchidRoot,
+            "/cluster_connection",
+            CreateVirtualNode(Connection_->GetOrchidService()));
     }
     SetBuildAttributes(
         orchidRoot,
@@ -156,18 +174,9 @@ void TBootstrap::DoRun()
     {
         auto host = New<THost>(
             GetControlInvoker(),
+            Connection_,
             Config_->GetPorts(),
-            Config_->Yt,
-            Config_->ClusterConnection,
-            Config_->ClusterConnectionDynamicConfigPolicy,
-            ConfigNode_->AsMap()->GetChildOrThrow("cluster_connection"));
-
-        if (Config_->ExposeConfigInOrchid) {
-            SetNodeByYPath(
-                orchidRoot,
-                "/cluster_connection",
-                CreateVirtualNode(host->GetConnection()->GetOrchidService()));
-        }
+            Config_->Yt);
 
         ClickHouseServer_ = CreateClickHouseServer(host.Get(), Config_->ClickHouse);
         // We dont need this caches, but they must be initialized to read system.server_settings, delete this when it's fixed in upstream.
@@ -178,6 +187,7 @@ void TBootstrap::DoRun()
             context->setIndexMarkCache("", 0, 0);
             context->setIndexUncompressedCache("", 0, 0);
             context->setMMappedFileCache(0);
+            context->setQueryConditionCache(/*cache_policy*/ "", /*max_size_in_bytes*/ 0, /*size_ratio*/ 0);
         }
         host->InitSingletones();
 
@@ -188,14 +198,45 @@ void TBootstrap::DoRun()
     RpcServer_->RegisterService(CreateClickHouseService(Host_.Get()));
     RpcServer_->RegisterService(CreateQueryService(Host_.Get(), RpcQueryServiceThreadPool_->GetInvoker()));
 
+    if (Config_->DynamicConfigPath) {
+        DynamicConfigManager_ = New<TDynamicConfigManager>(
+            Config_,
+            Host_->GetRootClient(),
+            GetControlInvoker());
+        DynamicConfigManager_->SubscribeBeforeConfigChanged(BIND_NO_PROPAGATE(
+            &TBootstrap::OnDynamicConfigChanged,
+            Unretained(this)));
+
+        SetNodeByYPath(
+            orchidRoot,
+            "/dynamic_config",
+            CreateVirtualNode(DynamicConfigManager_->GetOrchidService()));
+    }
+
     SetNodeByYPath(
         orchidRoot,
         "/queries",
         CreateVirtualNode(Host_->GetQueryRegistry()->GetOrchidService()));
 
+    SetNodeByYPath(
+        orchidRoot,
+        "/clique_discovery",
+        CreateVirtualNode(IYPathService::FromProducer(BIND([host = Host_] (NYson::IYsonConsumer* consumer) {
+            BuildYsonFluently(consumer)
+                .BeginMap()
+                    .DoFor(host->GetDiscoveryNodes(), [] (TFluentMap fluent, const auto& member) {
+                        fluent.Item(member.first).Value(member.second->ToMap());
+                    })
+                .EndMap();
+        }))));
+
     YT_TLOG_INFO("Monitoring HTTP server set up")
         .With("Port", Config_->MonitoringPort);
     HttpServer_->Start();
+
+    if (DynamicConfigManager_) {
+        DynamicConfigManager_->Start();
+    }
 
     YT_TLOG_INFO("RPC server set up")
         .With("Port", Config_->RpcPort);
@@ -209,9 +250,65 @@ void TBootstrap::DoRun()
     TSignalRegistry::Get()->PushCallback(SIGINT, [this] { HandleSigint(); });
 }
 
+void TBootstrap::InitializeConnection()
+{
+    auto clusterConnectionNode = ConfigNode_->AsMap()->GetChildOrThrow("cluster_connection");
+
+    NNative::TConnectionOptions connectionOptions;
+    connectionOptions.RetryRequestQueueSizeLimitExceeded = true;
+    connectionOptions.CreateQueueConsumerRegistrationManager =
+        Config_->Yt->CypressObjectRepository && Config_->Yt->MaterializedViews;
+
+    Connection_ = CreateConnection(
+        Config_->ClusterConnection,
+        connectionOptions);
+
+    if (Config_->ClusterConnectionDynamicConfigPolicy != EClusterConnectionDynamicConfigPolicy::FromStaticConfig) {
+        // Cache sizes belong to the clique's memory budget, including overrides
+        // applied by the bootstrap config postprocessor.
+        auto cachePatch = BuildYsonNodeFluently()
+            .BeginMap()
+                .Item("block_cache").Value(Config_->ClusterConnection->Dynamic->BlockCache)
+                .Item("chunk_meta_cache").Value(Config_->ClusterConnection->Dynamic->ChunkMetaCache)
+            .EndMap();
+        auto staticPatch = Config_->ClusterConnectionDynamicConfigPolicy == EClusterConnectionDynamicConfigPolicy::FromClusterDirectory
+            ? cachePatch
+            : PatchNode(clusterConnectionNode, cachePatch);
+
+        SetupClusterConnectionDynamicConfigUpdate(
+            Connection_,
+            EClusterConnectionDynamicConfigPolicy::FromClusterDirectoryWithStaticPatch,
+            staticPatch,
+            Logger());
+        Connection_->GetClusterDirectorySynchronizer()->Start();
+    }
+
+    // Kick-start node directory synchronizing; otherwise it will start only with first query.
+    Connection_->GetNodeDirectorySynchronizer()->Start();
+}
+
 const IInvokerPtr& TBootstrap::GetControlInvoker() const
 {
     return ControlQueue_->GetInvoker();
+}
+
+void TBootstrap::OnDynamicConfigChanged(
+    const TClickHouseServerDynamicConfigPtr& /*oldConfig*/,
+    const TClickHouseServerDynamicConfigPtr& newConfig)
+{
+    TSingletonManager::Reconfigure(newConfig);
+
+    // Query settings precedence: query/session > explicit static/speclet >
+    // dynamic config > built-in defaults.
+    if (auto querySettingsNode = FindNodeByYPath(ConfigNode_, "/yt/query_settings")) {
+        newConfig->Yt->QuerySettings->Load(
+            querySettingsNode,
+            /*postprocess*/ true,
+            /*setDefaults*/ false);
+    }
+
+    Host_->Reconfigure(newConfig->Yt);
+    SolomonExporter_->Reconfigure(newConfig->SolomonExporter);
 }
 
 void TBootstrap::HandleCrashSignal()
@@ -244,14 +341,16 @@ void TBootstrap::HandleSigint()
         Config_->InterruptionTimeout,
         GetControlInvoker());
 
-    TFuture<void> discoveryStopFuture;
+    auto discoveryStopFuture = OKFuture;
+    auto electionStopFuture = OKFuture;
     if (Host_) {
         discoveryStopFuture = Host_->StopDiscovery();
+        electionStopFuture = Host_->StopElectionManager(Config_->InterruptionTimeout / 2);
     } else {
         YT_TLOG_INFO("Host is not set up");
-        discoveryStopFuture = OKFuture;
     }
-    YT_UNUSED_FUTURE(discoveryStopFuture.Apply(BIND([this] {
+
+    YT_UNUSED_FUTURE(discoveryStopFuture.Apply(BIND([this, electionStopFuture] {
         TDelayedExecutor::WaitForDuration(Config_->GracefulInterruptionDelay);
         if (Host_) {
             Y_UNUSED(WaitFor(Host_->GetIdleFuture()));
@@ -268,6 +367,15 @@ void TBootstrap::HandleSigint()
         if (HttpServer_) {
             HttpServer_->Stop();
         }
+
+        SolomonExporter_->Stop();
+
+        auto electionStopError = WaitFor(electionStopFuture);
+        if (!electionStopError.IsOK()) {
+            YT_TLOG_WARNING("Continuing shutdown before leader election stopped")
+                .With(electionStopError);
+        }
+
         NLogging::TLogManager::Get()->Shutdown();
         WriteToStderr("*** Server gracefully stopped ***\n");
         _exit(ToUnderlying(EServerExitCode::GracefulInterruption));

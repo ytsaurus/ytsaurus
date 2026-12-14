@@ -310,7 +310,7 @@ void TQueryHandlerBase::OnQueryThrottled()
 
 void TQueryHandlerBase::OnQueryCompleted(const std::vector<TErrorOr<TRowset>>& rowsetOrErrors)
 {
-    std::vector<TErrorOr<TWireRowset>> wireRowsetOrErrors;
+    std::vector<TQueryResultData> results;
     for (const auto& rowsetOrError : rowsetOrErrors) {
         if (rowsetOrError.IsOK()) {
             const auto& rowset = rowsetOrError.Value().Rowset;
@@ -319,24 +319,27 @@ void TQueryHandlerBase::OnQueryCompleted(const std::vector<TErrorOr<TRowset>>& r
             writer->WriteSchemafulRowset(rowset->GetRows());
             auto refs = writer->Finish();
             struct THandlerTag { };
-            auto result = MergeRefsToRef<THandlerTag>(refs);
-            wireRowsetOrErrors.push_back(TWireRowset{
-                .Rowset = std::move(result),
-                .IsTruncated = rowsetOrError.Value().IsTruncated,
-                .FullResult = rowsetOrError.Value().FullResult,
+            auto wireRowset = MergeRefsToRef<THandlerTag>(refs);
+            results.push_back({
+                .WireRowset = TWireRowset{
+                    .Rowset = std::move(wireRowset),
+                    .IsTruncated = rowsetOrError.Value().IsTruncated,
+                    .FullResult = rowsetOrError.Value().FullResult,
+                },
             });
         } else {
-            wireRowsetOrErrors.push_back(static_cast<TError>(rowsetOrError));
+            results.push_back({.WireRowset = static_cast<TError>(rowsetOrError)});
         }
     }
-    OnQueryCompletedWire(wireRowsetOrErrors);
+    OnQueryCompletedWire(results);
 }
 
-void TQueryHandlerBase::OnQueryCompletedWire(const std::vector<TErrorOr<TWireRowset>>& wireRowsetOrErrors)
+void TQueryHandlerBase::OnQueryCompletedWire(const std::vector<TQueryResultData>& results)
 {
     YT_TLOG_INFO("Query completed")
-        .With("ResultCount", wireRowsetOrErrors.size());
-    for (const auto& [index, wireRowsetOrError] : Enumerate(wireRowsetOrErrors)) {
+        .With("ResultCount", results.size());
+    for (const auto& [index, result] : Enumerate(results)) {
+        const auto& wireRowsetOrError = result.WireRowset;
         if (wireRowsetOrError.IsOK()) {
             YT_TLOG_DEBUG("Result rowset")
                 .With("Index", index)
@@ -349,7 +352,7 @@ void TQueryHandlerBase::OnQueryCompletedWire(const std::vector<TErrorOr<TWireRow
     }
 
     while (true) {
-        if (TryWriteQueryState(EQueryState::Completing, EQueryState::Running, {}, wireRowsetOrErrors)) {
+        if (TryWriteQueryState(EQueryState::Completing, EQueryState::Running, {}, results)) {
             break;
         }
         TDelayedExecutor::WaitForDuration(Config_->QueryStateWriteBackoff);
@@ -427,7 +430,11 @@ bool TQueryHandlerBase::OnProgressWriteFailed(const std::exception& ex)
     return false;
 }
 
-bool TQueryHandlerBase::TryWriteQueryState(EQueryState state, EQueryState previousState, const TError& error, const std::vector<TErrorOr<TWireRowset>>& wireRowsetOrErrors)
+bool TQueryHandlerBase::TryWriteQueryState(
+    EQueryState state,
+    EQueryState previousState,
+    const TError& error,
+    const std::vector<TQueryResultData>& results)
 {
     try {
         YT_TLOG_INFO("Writing query state")
@@ -448,7 +455,7 @@ bool TQueryHandlerBase::TryWriteQueryState(EQueryState state, EQueryState previo
             };
             if (state == EQueryState::Completing || state == EQueryState::Failing) {
                 newRecord.FinishTime = now;
-                newRecord.ResultCount = wireRowsetOrErrors.size();
+                newRecord.ResultCount = results.size();
             }
             if (state == EQueryState::Running) {
                 newRecord.ExecutionStartTime = now;
@@ -471,12 +478,14 @@ bool TQueryHandlerBase::TryWriteQueryState(EQueryState state, EQueryState previo
         }
         {
             std::vector<TUnversionedRow> newRows;
-            for (const auto& [index, wireRowsetOrError] : Enumerate(wireRowsetOrErrors)) {
+            for (const auto& [index, result] : Enumerate(results)) {
+                const auto& wireRowsetOrError = result.WireRowset;
                 TFinishedQueryResultPartial newRecord{
                     .Key = {
                         .QueryId = QueryId_,
                         .Index = i64(index),
                     },
+                    .IsRawTruncated = result.IsRawTruncated,
                 };
                 if (!record.IsIndexed) {
                     if (auto ttl = Config_->NotIndexedQueriesTtl) {
@@ -488,6 +497,9 @@ bool TQueryHandlerBase::TryWriteQueryState(EQueryState state, EQueryState previo
                 } else {
                     newRecord.Error = static_cast<TError>(wireRowsetOrError);
                     newRecord.DataStatistics = ConvertToYsonString(TDataStatistics());
+                }
+                if (result.RawResult) {
+                    newRecord.RawResult = result.RawResult.ToString();
                 }
                 YT_TLOG_DEBUG("Writing finished query result")
                     .With("Index", index)

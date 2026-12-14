@@ -1,4 +1,5 @@
 #include "describe_pipeline.h"
+#include "data_channels.h"
 #include "draw_pipeline_graph.h"
 #include "fill_graph_limits.h"
 
@@ -25,33 +26,8 @@ using namespace NYTree;
 
 namespace {
 
-TSinkId MakeGlobalSinkId(const TComputationId& computationId, const TSinkId& localSinkId)
-{
-    return TSinkId(Format("%v/%v", computationId, localSinkId));
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
-constexpr auto& VcsCommitUrlPrefix = NInternalUrls::VcsCommitUrlPrefix;
-constexpr auto& VcsRevisionUrlPrefix = NInternalUrls::VcsRevisionUrlPrefix;
 constexpr auto& VcsBranchUrlPrefix = NInternalUrls::VcsBranchUrlPrefix;
 constexpr auto& FlowCoreTargetDocUrl = NInternalUrls::FlowCoreTargetDocUrl;
-
-TString CommitUrl(const TFlowCoreBuildInfo& buildInfo)
-{
-    if (buildInfo.CommitHash.empty() || VcsCommitUrlPrefix.empty()) {
-        return {};
-    }
-    return Format("%v%v", VcsCommitUrlPrefix, buildInfo.CommitHash);
-}
-
-TString RevisionUrl(const TFlowCoreBuildInfo& buildInfo)
-{
-    if (buildInfo.SvnRevision <= 0 || VcsRevisionUrlPrefix.empty()) {
-        return {};
-    }
-    return Format("%v%v", VcsRevisionUrlPrefix, buildInfo.SvnRevision);
-}
 
 TString BranchUrl(const TFlowCoreBuildInfo& buildInfo)
 {
@@ -78,17 +54,14 @@ TString FormatMaybeLink(std::string_view text, std::string_view url)
 }
 
 //! Parses a `FlowCoreVersion` value and, when the value is a commit hash, returns {hash, commit-url}.
-std::pair<std::string_view, TString> ExtractCommit(std::string_view flowCoreVersion)
+std::pair<std::string_view, std::string> ExtractCommit(std::string_view flowCoreVersion)
 {
     constexpr std::string_view kSuffix = " (commit hash)";
     if (!flowCoreVersion.ends_with(kSuffix)) {
         return {};
     }
     auto hash = flowCoreVersion.substr(0, flowCoreVersion.size() - kSuffix.size());
-    auto url = VcsCommitUrlPrefix.empty()
-        ? TString{}
-        : Format("%v%v", VcsCommitUrlPrefix, hash);
-    return {hash, std::move(url)};
+    return {hash, NInternalUrls::CommitUrl(hash).value_or("")};
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -118,9 +91,9 @@ TString FormatControllerBuildInfo(std::string_view controllerFlowCoreVersion, co
         return out.Flush();
     }
     if (!buildInfo.CommitHash.empty()) {
-        out.AppendFormat("* Commit: %v", FormatMaybeLink(buildInfo.CommitHash, CommitUrl(buildInfo)));
+        out.AppendFormat("* Commit: %v", FormatMaybeLink(buildInfo.CommitHash, NInternalUrls::CommitUrl(buildInfo.CommitHash).value_or("")));
         if (buildInfo.SvnRevision > 0) {
-            out.AppendFormat(" (%v)", FormatMaybeLink(Format("r%v", buildInfo.SvnRevision), RevisionUrl(buildInfo)));
+            out.AppendFormat(" (%v)", FormatMaybeLink(Format("r%v", buildInfo.SvnRevision), NInternalUrls::RevisionUrl(buildInfo.SvnRevision).value_or("")));
         }
         out.AppendChar('\n');
     }
@@ -289,6 +262,18 @@ void TReadDelayEdge::Register(TRegistrar registrar)
         .Default();
 }
 
+void TGraphEdge::Register(TRegistrar registrar)
+{
+    registrar.Parameter("from", &TThis::From)
+        .Default();
+    registrar.Parameter("to", &TThis::To)
+        .Default();
+    registrar.Parameter("kind", &TThis::Kind)
+        .Default(EGraphEdgeKind::DataChannel);
+    registrar.Parameter("label", &TThis::Label)
+        .Default();
+}
+
 void TStreamEdge::Register(TRegistrar registrar)
 {
     registrar.Parameter("stream_graph_entity_id", &TThis::StreamGraphEntityId)
@@ -313,6 +298,8 @@ void TPipelineComputationDescription::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("source_streams", &TThis::SourceStreams)
         .Default();
+    registrar.Parameter("key_visitor_streams", &TThis::KeyVisitorStreams)
+        .Default();
     registrar.Parameter("extended_input_streams", &TThis::ExtendedInputStreams)
         .Default();
     registrar.Parameter("extended_output_streams", &TThis::ExtendedOutputStreams)
@@ -320,6 +307,8 @@ void TPipelineComputationDescription::Register(TRegistrar registrar)
     registrar.Parameter("extended_timer_streams", &TThis::ExtendedTimerStreams)
         .Default();
     registrar.Parameter("extended_source_streams", &TThis::ExtendedSourceStreams)
+        .Default();
+    registrar.Parameter("extended_key_visitor_streams", &TThis::ExtendedKeyVisitorStreams)
         .Default();
     registrar.Parameter("streams_dependency", &TThis::StreamsDependency)
         .Default();
@@ -369,6 +358,8 @@ void TSink::Register(TRegistrar registrar)
     // YSON key kept as "stream_id" for UI backward compatibility (value is a graph entity id).
     registrar.Parameter("stream_id", &TThis::StreamGraphEntityId)
         .Default();
+    registrar.Parameter("stream_ids", &TThis::StreamGraphEntityIds)
+        .Default();
 }
 
 void TPipelineDescription::Register(TRegistrar registrar)
@@ -383,6 +374,16 @@ void TPipelineDescription::Register(TRegistrar registrar)
         .Default(0);
     registrar.Parameter("current_resource_usage", &TThis::CurrentResourceUsage)
         .Default();
+    registrar.Parameter("flow_core_target", &TThis::FlowCoreTarget)
+        .Default();
+    registrar.Parameter("controller_build_info", &TThis::ControllerBuildInfo)
+        .Default();
+    registrar.Parameter("controller_node_info", &TThis::ControllerNodeInfo)
+        .Default();
+    registrar.Parameter("deploy_info", &TThis::DeployInfo)
+        .Default();
+    registrar.Parameter("partial", &TThis::Partial)
+        .Default(false);
 
     registrar.Parameter("streams", &TThis::Streams)
         .Default();
@@ -393,6 +394,8 @@ void TPipelineDescription::Register(TRegistrar registrar)
     registrar.Parameter("computations", &TThis::Computations)
         .Default();
     registrar.Parameter("read_delay_edges", &TThis::ReadDelayEdges)
+        .Default();
+    registrar.Parameter("edges", &TThis::Edges)
         .Default();
 }
 
@@ -427,6 +430,9 @@ void RegisterStreams(const TPipelineSpecPtr& pipelineSpec, const TComputationId&
             sinkDescription.Name = globalSinkId;
             sinkDescription.Description = spec->SinkClassName;
             sinkDescription.StreamGraphEntityId = MakeStreamGraphId(streamId);
+            auto& sinkInputStreams = sinkDescription.StreamGraphEntityIds;
+            auto streamGraphId = MakeStreamGraphId(streamId);
+            sinkInputStreams.insert(std::lower_bound(sinkInputStreams.begin(), sinkInputStreams.end(), streamGraphId), streamGraphId);
             auto& message = sinkDescription.Messages.emplace_back();
             message.Text = "Sink parameters";
             message.Yson = ConvertToYsonString(MakeSinkLinks(ConvertTo<IMapNodePtr>(spec->Parameters), spec->SinkClassName, describeTraitsContext));
@@ -453,6 +459,11 @@ void RegisterStreams(const TPipelineSpecPtr& pipelineSpec, const TComputationId&
     for (const auto& [localStreamId, spec] : computationSpec->TimerStreams) {
         auto globalStreamId = MakeGlobalStreamId(computationId, localStreamId, computationSpec);
         computationDescription.TimerStreams.emplace(MakeStreamGraphId(globalStreamId));
+        regStream(globalStreamId, localStreamId);
+    }
+    for (const auto& [localStreamId, spec] : computationSpec->KeyVisitorStreams) {
+        auto globalStreamId = MakeGlobalStreamId(computationId, localStreamId, computationSpec);
+        computationDescription.KeyVisitorStreams.emplace(MakeStreamGraphId(globalStreamId));
         regStream(globalStreamId, localStreamId);
     }
     for (const auto& [localStreamId, spec] : computationSpec->SourceStreams) {
@@ -489,11 +500,18 @@ void FillStreamTraverseData(const TFlowViewPtr& flowView, const TPipelineSpecPtr
         auto& streamDescription = pipeline.Streams[globalStreamId];
         streamDescription.Id = MakeStreamGraphId(globalStreamId);
         streamDescription.Name = localStreamId;
+        streamDescription.GlobalName = globalStreamId;
         return streamDescription;
     };
 
     for (const auto& [computationId, nodeTraverseData] : flowView->State->TraverseData->Computations) {
-        const auto& computationSpec = GetOrCrash(pipelineSpec->Computations, computationId);
+        // Traverse data may lag behind a replaced spec until a successful leader iteration syncs it.
+        const auto* computationSpecPtr = pipelineSpec->Computations.FindPtr(computationId);
+        if (!computationSpecPtr) {
+            continue;
+        }
+
+        const auto& computationSpec = *computationSpecPtr;
         for (const auto& [streamId, streamTraverseData] : nodeTraverseData->Streams) {
             if (computationSpec->InputStreamIds.contains(streamId)) {
                 // Use stream from corresponding output stream.
@@ -568,7 +586,13 @@ void FillStreamStateMessage(
     int drainedStreams = 0;
 
     for (const auto& [computationId, nodeTraverseData] : flowView->State->TraverseData->Computations) {
-        const auto& computationSpec = GetOrCrash(pipelineSpec->Computations, computationId);
+        // Traverse data may lag behind a replaced spec until a successful leader iteration syncs it.
+        const auto* computationSpecPtr = pipelineSpec->Computations.FindPtr(computationId);
+        if (!computationSpecPtr) {
+            continue;
+        }
+
+        const auto& computationSpec = *computationSpecPtr;
 
         for (const auto& [streamId, streamTraverseData] : nodeTraverseData->Streams) {
             // Skip input streams.
@@ -591,12 +615,17 @@ void FillStreamStateMessage(
             for (const auto& partitionDesc : GetOrDefault(intermediateDescriptions, computationId)) {
                 if (partitionDesc.PartitionJobStatus && partitionDesc.PartitionJobStatus->CurrentJobStatus) {
                     const auto& jobStatus = partitionDesc.PartitionJobStatus->CurrentJobStatus;
-                    if (jobStatus->FromPartitionTraverseData && jobStatus->FromPartitionTraverseData->Node) {
-                        const auto& nodeStreams = jobStatus->FromPartitionTraverseData->Node->Streams;
-                        if (nodeStreams.contains(streamId) && nodeStreams.at(streamId)->State == EStreamState::Active) {
-                            info.ExamplePartition = partitionDesc.Partition->PartitionId;
-                            break;
-                        }
+                    auto isActive = [&] (const auto& streams) {
+                        const auto* stream = streams.FindPtr(streamId);
+                        return stream && *stream && (*stream)->State == EStreamState::Active;
+                    };
+                    const auto& traverse = jobStatus->FromPartitionTraverseData;
+                    const bool active = pipelineSpec->ExperimentalProgressMode == EProgressMode::InflightWindows
+                        ? isActive(jobStatus->StreamReports)
+                        : traverse && traverse->Node && isActive(traverse->Node->Streams);
+                    if (active) {
+                        info.ExamplePartition = partitionDesc.Partition->PartitionId;
+                        break;
                     }
                 }
             }
@@ -654,10 +683,20 @@ TPipelineDescription DescribePipeline(const TDescribePipelineArguments& argument
         pipeline.Authentication = arguments.Authenticator->GetPipelineAuthenticationDescription();
     }
 
+    if (arguments.ControllerNodeInfo) {
+        pipeline.ControllerNodeInfo = CloneYsonStruct(arguments.ControllerNodeInfo);
+        // The certificate is bulky; its hash is enough for describe.
+        pipeline.ControllerNodeInfo->CertificatePem.reset();
+    }
+
+    pipeline.ControllerBuildInfo = arguments.ControllerBuildInfo;
+    pipeline.DeployInfo = arguments.DeployInfo;
+
     if (!flowView && arguments.StatusOnly) {
         auto& message = pipeline.Messages.emplace_back();
         message.Text = Format("Flow view is not available (probably uninitialized)");
         message.Level = ELogLevel::Warning;
+        pipeline.Partial = true;
 
         return pipeline;
     }
@@ -673,7 +712,8 @@ TPipelineDescription DescribePipeline(const TDescribePipelineArguments& argument
     const auto& pipelineSpec = executionSpec->PipelineSpec->GetValue();
     const auto& pipelineDynamicSpec = executionSpec->DynamicPipelineSpec->GetValue();
 
-    ValidateSpecs(pipelineSpec, pipelineDynamicSpec, pipeline.Messages);
+    TParsedPipelineParameters parsedParameters;
+    ValidateSpecs(pipelineSpec, pipelineDynamicSpec, pipeline.Messages, &parsedParameters);
 
     {
         auto& message = pipeline.Messages.emplace_back();
@@ -745,6 +785,19 @@ TPipelineDescription DescribePipeline(const TDescribePipelineArguments& argument
         arguments.ControllerFlowCoreVersion,
         *arguments.ControllerBuildInfo,
         pipeline.Messages);
+    pipeline.FlowCoreTarget = flowView->State->ExecutionSpec->FlowCoreTarget->GetValue();
+
+    const auto& buildInfo = *arguments.ControllerBuildInfo;
+    int revision = buildInfo.BaseSvnRevision;
+    if (revision > 0) {
+        auto& message = pipeline.Messages.emplace_back();
+        message.Text = "FlowCore library revision";
+        auto url = NInternalUrls::RevisionUrl(revision).value_or("");
+        TStringBuilder markdownText;
+        markdownText.AppendString(FormatMaybeLink(Format("r%v", revision), url));
+        markdownText.AppendString(" -- the base trunk revision of the FlowCore library, excluding commits from the user's branch.");
+        message.MarkdownText = markdownText.Flush();
+    }
 
     auto intermediateDescriptions = GetComputationPartitionIntermediateDescriptions(flowView);
     auto computationBaseDescriptions = MakeComputationDescriptions(
@@ -874,6 +927,18 @@ TPipelineDescription DescribePipeline(const TDescribePipelineArguments& argument
 
     FillGraphLimits(flowView, intermediateDescriptions, pipeline);
     FillReadDelayEdges(flowView, pipeline);
+
+    // The edges are dropped by the StatusOnly filter, but the mermaid graph below renders them.
+    if (!arguments.StatusOnly || pipelineDynamicSpec->EnableMermaidGraphDescribe) {
+        FillDataChannelEdges(
+            pipelineSpec,
+            parsedParameters,
+            flowView->State->JobManagerState,
+            TDescribeTraitsContext{.PipelinePath = flowView->EphemeralState->PipelinePath},
+            arguments.Logger,
+            pipeline);
+    }
+
     // Extended-streams output goes into per-computation fields, which are dropped
     // by the StatusOnly filter, so skip it in that mode.
     if (!arguments.StatusOnly) {
@@ -896,6 +961,10 @@ TPipelineDescription DescribePipeline(const TDescribePipelineArguments& argument
         filteredPipeline.Authentication = pipeline.Authentication;
         filteredPipeline.WorkerCount = pipeline.WorkerCount;
         filteredPipeline.CurrentResourceUsage = pipeline.CurrentResourceUsage;
+        filteredPipeline.FlowCoreTarget = pipeline.FlowCoreTarget;
+        filteredPipeline.ControllerBuildInfo = pipeline.ControllerBuildInfo;
+        filteredPipeline.ControllerNodeInfo = pipeline.ControllerNodeInfo;
+        filteredPipeline.DeployInfo = pipeline.DeployInfo;
         return filteredPipeline;
     }
 

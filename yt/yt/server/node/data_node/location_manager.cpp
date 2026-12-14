@@ -22,6 +22,8 @@
 
 #include <library/cpp/yt/string/string.h>
 
+#include <algorithm>
+
 namespace NYT::NDataNode {
 
 using namespace NClusterNode;
@@ -70,7 +72,7 @@ TFuture<void> TLocationManager::FailDiskByName(
                 {
                     // Try to fail not accessible disk.
                     return DiskInfoProvider_->FailDisk(
-                        diskInfo.DiskId,
+                        diskInfo,
                         error.GetMessage())
                         .Apply(BIND([=] (const TError& result) {
                             if (!result.IsOK()) {
@@ -125,6 +127,10 @@ std::vector<TLocationLivenessInfo> TLocationManager::MapLocationToLivenessInfo(
     THashSet<std::string> failedDisks;
 
     for (const auto& disk : disks) {
+        if (DiskInfoProvider_ && !DiskInfoProvider_->IsDiskInScope(disk)) {
+            continue;
+        }
+
         diskNameToDisk.emplace(disk.DeviceName, disk);
         if (disk.State == NDiskManager::EDiskState::Failed) {
             failedDisks.insert(disk.DeviceName);
@@ -136,10 +142,12 @@ std::vector<TLocationLivenessInfo> TLocationManager::MapLocationToLivenessInfo(
     locationLivenessInfos.reserve(locations.size());
 
     for (const auto& location : locations) {
-        auto it = diskNameToDisk.find(location->GetStaticConfig()->DeviceName);
+        const auto& deviceName = location->GetStaticConfig()->DeviceName;
+        auto it = diskNameToDisk.find(deviceName);
         if (it == diskNameToDisk.end()) {
-            YT_TLOG_WARNING("Unknown location disk")
-                .With("DeviceName", location->GetStaticConfig()->DeviceName);
+            const bool missingFromSnapshot = std::ranges::find(disks, deviceName, &TDiskInfo::DeviceName) == disks.end();
+            YT_TLOG_WARNING_IF(missingFromSnapshot, "Unknown location disk")
+                .With("DeviceName", deviceName);
             continue;
         }
 
@@ -147,12 +155,17 @@ std::vector<TLocationLivenessInfo> TLocationManager::MapLocationToLivenessInfo(
             .Location = location,
             .DiskId = it->second.DiskId,
             .LocationState = location->GetState(),
-            .IsDiskAlive = !failedDisks.contains(location->GetStaticConfig()->DeviceName),
+            .IsDiskAlive = !failedDisks.contains(deviceName),
             .DiskState = it->second.State,
         });
     }
 
     return locationLivenessInfos;
+}
+
+bool TLocationManager::IsDiskInScope(const TDiskInfo& diskInfo) const
+{
+    return DiskInfoProvider_ && DiskInfoProvider_->IsDiskInScope(diskInfo);
 }
 
 TFuture<bool> TLocationManager::GetHotSwapEnabled()
@@ -458,7 +471,13 @@ void TLocationHealthChecker::HandleHotSwap(std::vector<TDiskInfo> diskInfos)
     THashMap<std::string, TError> diskWaitingReplacementAlertsMap;
     std::vector<std::string> unlinkedDiskIds;
 
+    THashSet<std::string> foreignDiskIds;
     for (const auto& diskInfo : diskInfos) {
+        if (!LocationManager_->IsDiskInScope(diskInfo)) {
+            foreignDiskIds.insert(diskInfo.DiskId);
+            continue;
+        }
+
         if (diskInfo.State == NDiskManager::EDiskState::Failed) {
             diskFailedAlertsMap[diskInfo.DiskId] = TError(
                 NChunkClient::EErrorCode::DiskFailed,
@@ -498,6 +517,11 @@ void TLocationHealthChecker::HandleHotSwap(std::vector<TDiskInfo> diskInfos)
     LocationManager_->SetFailedDiskAlerts(GetValues(diskFailedAlertsMap));
     LocationManager_->SetWaitingReplacementDiskAlerts(GetValues(diskWaitingReplacementAlertsMap));
     LocationManager_->SetFailedUnlinkedDiskIds(unlinkedDiskIds);
+
+    // Skip location actions for disks outside the scope
+    std::erase_if(livenessInfos, [&] (const auto& livenessInfo) {
+        return foreignDiskIds.contains(livenessInfo.DiskId);
+    });
 
     THashSet<std::string> diskWithLivenessLocations;
     THashSet<std::string> diskWithNotDestroyingLocations;

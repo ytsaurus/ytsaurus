@@ -30,7 +30,7 @@ target_compile_options(unittester-client-hedging PRIVATE
 target_link_libraries(unittester-client-hedging PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   cpp-testing-gtest
   cpp-testing-gtest_main
   library-cpp-iterator

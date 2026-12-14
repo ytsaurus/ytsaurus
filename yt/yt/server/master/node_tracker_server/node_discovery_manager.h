@@ -6,6 +6,8 @@
 
 #include <yt/yt/core/concurrency/public.h>
 
+#include <yt/yt/core/phoenix/yson_decl.h>
+
 namespace NYT::NNodeTrackerServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -20,8 +22,12 @@ public:
     void UpdateAddresses();
     void Clear();
 
-    void Save(NCellMaster::TSaveContext& context) const;
-    void Load(NCellMaster::TLoadContext& context);
+private:
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    PHOENIX_DECLARE_TYPE(TNodeListForRole, 0x11e1da97);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TNodeListForRole);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

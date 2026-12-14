@@ -1,6 +1,6 @@
 #pragma once
 
-#include <yt/yt/flow/library/cpp/misc/public.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/flow/library/cpp/file_storage/file_storage.h>
 

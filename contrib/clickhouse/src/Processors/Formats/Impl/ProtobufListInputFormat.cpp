@@ -5,7 +5,7 @@
 #   include <Core/Block.h>
 #   include <Formats/FormatFactory.h>
 #   include <Formats/ProtobufReader.h>
-#   error #include <Formats/ProtobufSchemas.h>
+#   include <Formats/ProtobufSchemas.h>
 #   include <Formats/ProtobufSerializer.h>
 
 namespace DB

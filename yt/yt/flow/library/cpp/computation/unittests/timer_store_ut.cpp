@@ -9,10 +9,13 @@
 #include <yt/yt/flow/library/cpp/common/spec.h>
 #include <yt/yt/flow/library/cpp/common/timer.h>
 
+#include <yt/yt/core/misc/collection_helpers.h>
 #include <yt/yt/core/misc/guid.h>
 #include <yt/yt/core/test_framework/framework.h>
 
 #include <yt/yt/library/profiling/solomon/registry.h>
+
+#include <util/generic/size_literals.h>
 
 namespace NYT::NFlow {
 
@@ -100,6 +103,32 @@ protected:
         auto watermarkState = New<TWatermarkState>();
         watermarkState->Streams[InputStreamId] = watermarks;
         store->UpdateWatermarkState(watermarkState);
+    }
+
+    // Advances only the current timestamp; stream watermarks stay at zero.
+    void SetCurrentTimestamp(const ITimerStorePtr& store, ui64 timestamp)
+    {
+        auto watermarkState = New<TWatermarkState>();
+        watermarkState->CurrentTimestamp = TSystemTimestamp(timestamp);
+        store->UpdateWatermarkState(watermarkState);
+    }
+
+    TInflightStreamTraverseDataPtr GetInflight(const ITimerStorePtr& store)
+    {
+        return GetOrCrash(store->BuildInflight(), TimerStreamId);
+    }
+
+    std::vector<std::pair<NTables::ITimers::TTableKey, TTimer>> LoadAll(
+        const NTables::TInMemoryTimersPtr& table,
+        const TTimerStoreContextPtr& context)
+    {
+        return WaitFor(table->LoadAll({
+                .ComputationId = ComputationId,
+                .LowerKey = context->Partition->LowerKey,
+                .ExactKey = context->Partition->SourceKey,
+                .UpperKey = context->Partition->UpperKey,
+                       }))
+            .ValueOrThrow();
     }
 
     i64 ReadCounter(const NProfiling::TSolomonRegistryPtr& registry, TStringBuf name)
@@ -203,30 +232,36 @@ TEST(TTimerTriggerConditionsTest, ResolveConditions)
 {
     for (auto timeType : {ETimeType::SystemTime, ETimeType::EventTime, ETimeType::CurrentTime}) {
         auto context = New<TTimerStoreContext>();
-        for (const auto& name : {"default", "streams", "delays", "empty_streams", "empty_delays"}) {
+        for (const auto& name : {"default", "default_delay", "streams", "delays", "empty_streams", "empty_delays"}) {
             auto timerId = TStreamId(name);
             auto spec = New<TTimerSpec>();
             spec->TimeType = timeType;
             context->TimerSpecs[timerId] = spec;
             context->StreamsDependency[timerId] = {"default_input"};
         }
+        context->TimerSpecs["default_delay"]->Delay = TDuration::Seconds(3);
+        context->TimerSpecs["streams"]->Delay = TDuration::Seconds(3);
         context->TimerSpecs["streams"]->Streams = THashSet<TStreamId>{"a", "b"};
         auto delayedSpec = context->TimerSpecs["delays"];
+        delayedSpec->Delay = TDuration::Seconds(10);
         delayedSpec->Streams = THashSet<TStreamId>{"ignored"};
         delayedSpec->StreamsWithDelays = {{"c", TDuration::Seconds(2)}, {"d", TDuration::Seconds(5)}};
         context->TimerSpecs["empty_streams"]->Streams.emplace();
         auto emptyDelaysSpec = context->TimerSpecs["empty_delays"];
+        emptyDelaysSpec->Delay = TDuration::Seconds(10);
         emptyDelaysSpec->Streams = THashSet<TStreamId>{"ignored"};
         emptyDelaysSpec->StreamsWithDelays.emplace();
 
-        auto conditions = BuildTimerTriggerConditions(context);
-        ASSERT_EQ(conditions.size(), 5u);
+        auto conditions = BuildTimerTriggerConditions(context->TimerSpecs, context->StreamsDependency);
+        ASSERT_EQ(conditions.size(), 6u);
         for (const auto& [timerId, condition] : conditions) {
             EXPECT_EQ(condition.TimeType, timeType);
         }
         const THashMap<TStreamId, TDuration> defaultInputs = {{"default_input", {}}};
-        const THashMap<TStreamId, TDuration> explicitInputs = {{"a", {}}, {"b", {}}};
+        const THashMap<TStreamId, TDuration> defaultDelayedInputs = {{"default_input", TDuration::Seconds(3)}};
+        const THashMap<TStreamId, TDuration> explicitInputs = {{"a", TDuration::Seconds(3)}, {"b", TDuration::Seconds(3)}};
         EXPECT_EQ(GetOrCrash(conditions, "default").StreamsWithDelays, defaultInputs);
+        EXPECT_EQ(GetOrCrash(conditions, "default_delay").StreamsWithDelays, defaultDelayedInputs);
         EXPECT_EQ(GetOrCrash(conditions, "streams").StreamsWithDelays, explicitInputs);
         EXPECT_EQ(GetOrCrash(conditions, "delays").StreamsWithDelays, *delayedSpec->StreamsWithDelays);
         EXPECT_TRUE(GetOrCrash(conditions, "empty_streams").StreamsWithDelays.empty());
@@ -253,6 +288,24 @@ TEST_F(TTimerStoreTest, AllowedStreamsApplyTimerGroups)
     EXPECT_EQ(batch[0]->MessageId, TMessageId("timer"));
 }
 
+TEST_F(TTimerStoreTest, TakenTimerCountsInMinTriggerTimestampUntilUnregistered)
+{
+    auto context = MakeContext();
+    auto store = CreateTimerStore(context, MakeDynamicContext());
+    WaitFor(store->Init()).ThrowOnError();
+    store->Register({MakeTimer("taken", /*triggerTimestamp*/ 50), MakeTimer("pending", /*triggerTimestamp*/ 500)});
+    SetWatermark(store, /*timestamp*/ 100);
+
+    auto batch = store->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB);
+    ASSERT_EQ(std::ssize(batch), 1);
+    EXPECT_EQ(batch[0]->MessageId, TMessageId("taken"));
+    // A taken timer is still being processed.
+    EXPECT_EQ(GetInflight(store)->MinTriggerTimestamp, TSystemTimestamp(50));
+
+    store->Unregister({New<TInputTimer>(TTimer(*batch[0]))});
+    EXPECT_EQ(GetInflight(store)->MinTriggerTimestamp, TSystemTimestamp(500));
+}
+
 TEST_F(TTimerStoreTest, InitReturnsOK)
 {
     auto context = MakeContext();
@@ -268,7 +321,45 @@ TEST_F(TTimerStoreTest, InitialCountIsZero)
     auto store = CreateTimerStore(context, MakeDynamicContext());
     WaitFor(store->Init()).ThrowOnError();
 
-    EXPECT_EQ(store->GetCount(), 0);
+    EXPECT_EQ(store->GetInMemoryCount(), 0);
+    EXPECT_TRUE(store->IsEmpty());
+}
+
+TEST_F(TTimerStoreTest, EmptyBatchDoesNotReserveRowLimit)
+{
+    auto store = CreateTimerStore(MakeContext(), MakeDynamicContext());
+    WaitFor(store->Init())
+        .ThrowOnError();
+
+    auto batch = store->GetNextBatch({TimerStreamId}, /*maxRows*/ 80'000'000, /*maxByteSize*/ 1_MB);
+    EXPECT_TRUE(batch.empty());
+    EXPECT_EQ(batch.capacity(), 0u);
+}
+
+TEST_F(TTimerStoreTest, BatchReservesOnlyAllowedTriggeredTimersWithinRowLimit)
+{
+    for (i64 maxRows : {2, 80'000'000}) {
+        auto context = MakeContext();
+        const TStreamId otherStreamId("other-timer");
+        context->TimerSpecs[otherStreamId] = context->TimerSpecs[TimerStreamId];
+        context->StreamsDependency[otherStreamId].insert(InputStreamId);
+        auto store = CreateTimerStore(context, MakeDynamicContext());
+        WaitFor(store->Init())
+            .ThrowOnError();
+        auto otherTimer = MakeTimer("third");
+        otherTimer.StreamId = otherStreamId;
+        store->Register({MakeTimer("first"), MakeTimer("second"), otherTimer, MakeTimer("future", /*triggerTimestamp*/ 2000)});
+        SetWatermark(store, /*timestamp*/ 1000);
+
+        auto blockedBatch = store->GetNextBatch(/*allowedStreams*/ {}, maxRows, /*maxByteSize*/ 1_MB);
+        EXPECT_TRUE(blockedBatch.empty());
+        EXPECT_EQ(blockedBatch.capacity(), 0u);
+
+        auto batch = store->GetNextBatch({TimerStreamId, otherStreamId}, maxRows, /*maxByteSize*/ 1_MB);
+        auto expectedCount = std::min<i64>(maxRows, 3);
+        EXPECT_EQ(std::ssize(batch), expectedCount);
+        EXPECT_EQ(batch.capacity(), expectedCount);
+    }
 }
 
 TEST_F(TTimerStoreTest, RegisterIncreasesCount)
@@ -282,10 +373,27 @@ TEST_F(TTimerStoreTest, RegisterIncreasesCount)
     auto timer2 = MakeTimer("timer-2", /*triggerTimestamp*/ 200);
 
     store->Register({timer1});
-    EXPECT_EQ(store->GetCount(), 1);
+    EXPECT_EQ(store->GetInMemoryCount(), 1);
+    EXPECT_FALSE(store->IsEmpty());
 
     store->Register({timer2});
-    EXPECT_EQ(store->GetCount(), 2);
+    EXPECT_EQ(store->GetInMemoryCount(), 2);
+}
+
+TEST_F(TTimerStoreTest, RegisterSkipsRegisteredTimer)
+{
+    auto context = MakeContext();
+    auto store = CreateTimerStore(context, MakeDynamicContext());
+    WaitFor(store->Init()).ThrowOnError();
+
+    auto timer = MakeTimer("timer", /*triggerTimestamp*/ 100);
+    store->Register({timer});
+    // A replay of the input message of a Swift computation adds the timer with the same id once more.
+    store->Register({timer});
+    EXPECT_EQ(store->GetInMemoryCount(), 1);
+
+    store->Unregister({New<TInputTimer>(TTimer(timer))});
+    EXPECT_TRUE(store->IsEmpty());
 }
 
 TEST_F(TTimerStoreTest, UnregisterDecreasesCount)
@@ -299,13 +407,14 @@ TEST_F(TTimerStoreTest, UnregisterDecreasesCount)
     auto timer2 = MakeTimer("timer-2", /*triggerTimestamp*/ 200);
 
     store->Register({timer1, timer2});
-    EXPECT_EQ(store->GetCount(), 2);
+    EXPECT_EQ(store->GetInMemoryCount(), 2);
 
     store->Unregister({New<TInputTimer>(TTimer(timer1))});
-    EXPECT_EQ(store->GetCount(), 1);
+    EXPECT_EQ(store->GetInMemoryCount(), 1);
 
     store->Unregister({New<TInputTimer>(TTimer(timer2))});
-    EXPECT_EQ(store->GetCount(), 0);
+    EXPECT_EQ(store->GetInMemoryCount(), 0);
+    EXPECT_TRUE(store->IsEmpty());
 }
 
 TEST_F(TTimerStoreTest, RegisterAndSyncWritesToTable)
@@ -442,6 +551,36 @@ TEST_F(TTimerStoreTest, TracksReadyLifecycle)
     EXPECT_EQ(inflight->InflightMetrics->ReadyCount, 0);
 }
 
+TEST_F(TTimerStoreTest, ReportsMinTriggerTimestampAndReadyVolume)
+{
+    auto context = MakeContext();
+    auto store = CreateTimerStore(context, MakeDynamicContext());
+    WaitFor(store->Init())
+        .ThrowOnError();
+
+    store->Register({MakeTimer("timer-1", /*triggerTimestamp*/ 50, /*systemTimestamp*/ 10)});
+    auto inflight = GetInflight(store);
+    EXPECT_EQ(inflight->MinTriggerTimestamp, TSystemTimestamp(50));
+    EXPECT_EQ(inflight->InflightMetrics->ReadyCount, 0);
+    EXPECT_GT(inflight->InflightMetrics->ByteSize.value_or(0), 0);
+    EXPECT_EQ(inflight->InflightMetrics->ReadyByteSize, 0);
+
+    SetWatermark(store, /*timestamp*/ 100);
+    inflight = GetInflight(store);
+    EXPECT_EQ(inflight->MinTriggerTimestamp, TSystemTimestamp(50));
+    EXPECT_EQ(inflight->InflightMetrics->ReadyCount, 1);
+    EXPECT_EQ(inflight->InflightMetrics->ReadyByteSize, inflight->InflightMetrics->ByteSize);
+
+    auto batch = store->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB);
+    ASSERT_EQ(std::ssize(batch), 1);
+
+    store->Unregister(batch);
+    inflight = GetInflight(store);
+    EXPECT_FALSE(inflight->MinTriggerTimestamp);
+    EXPECT_EQ(inflight->InflightMetrics->ReadyCount, 0);
+    EXPECT_EQ(inflight->InflightMetrics->ReadyByteSize, 0);
+}
+
 TEST_F(TTimerStoreTest, RestoredTimerBecomesReadyOnlyAfterTrigger)
 {
     auto table = New<NTables::TInMemoryTimers>();
@@ -466,9 +605,10 @@ TEST_F(TTimerStoreTest, RestoredTimerBecomesReadyOnlyAfterTrigger)
 
     auto restoredStore = CreateTimerStore(context, MakeDynamicContext());
     WaitFor(restoredStore->Init()).ThrowOnError();
-    ASSERT_EQ(restoredStore->GetCount(), 1);
+    ASSERT_EQ(restoredStore->GetInMemoryCount(), 1);
     auto inflight = restoredStore->BuildInflight().at(TimerStreamId);
     EXPECT_EQ(inflight->InflightMetrics->ReadyCount, 0);
+    EXPECT_EQ(inflight->MinTriggerTimestamp, TSystemTimestamp(50));
 
     SetWatermark(restoredStore, /*timestamp*/ 100);
     inflight = restoredStore->BuildInflight().at(TimerStreamId);
@@ -542,6 +682,69 @@ TEST_F(TTimerStoreTest, EventTimeTypeTriggersOnEventWatermark)
     EXPECT_EQ(batchTriggered[0]->MessageId, TMessageId("timer-1"));
 }
 
+TEST_F(TTimerStoreTest, CommonDelayPostponesTimers)
+{
+    for (auto timeType : {ETimeType::EventTime, ETimeType::SystemTime}) {
+        for (bool explicitStreams : {false, true}) {
+            auto context = MakeContext();
+            auto spec = NYTree::ConvertTo<TTimerSpecPtr>(NYson::TYsonStringBuf("{delay = 30000;}"));
+            spec->TimeType = timeType;
+            if (explicitStreams) {
+                spec->Streams = THashSet<TStreamId>{InputStreamId};
+            }
+
+            context->TimerSpecs[TimerStreamId] = spec;
+            auto store = CreateTimerStore(context, MakeDynamicContext());
+            WaitFor(store->Init())
+                .ThrowOnError();
+            store->Register({MakeTimer("timer-1", /*triggerTimestamp*/ 50)});
+
+            SetWatermark(store, /*timestamp*/ 29);
+            EXPECT_TRUE(store->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB).empty());
+            SetWatermark(store, /*timestamp*/ 79);
+            EXPECT_TRUE(store->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB).empty());
+            SetWatermark(store, /*timestamp*/ 80);
+            auto batch = store->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB);
+            ASSERT_EQ(std::ssize(batch), 1);
+            EXPECT_EQ(batch[0]->MessageId, TMessageId("timer-1"));
+        }
+    }
+}
+
+TEST_F(TTimerStoreTest, CurrentTimeIgnoresStreamDelays)
+{
+    auto context = MakeContext(/*table*/ nullptr, ETimeType::CurrentTime);
+    context->TimerSpecs[TimerStreamId]->StreamsWithDelays = {{InputStreamId, TDuration::Seconds(30)}};
+    auto store = CreateTimerStore(context, MakeDynamicContext());
+    WaitFor(store->Init()).ThrowOnError();
+    store->Register({MakeTimer("timer-1", /*triggerTimestamp*/ 50)});
+
+    SetCurrentTimestamp(store, /*timestamp*/ 49);
+    EXPECT_TRUE(store->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB).empty());
+
+    SetCurrentTimestamp(store, /*timestamp*/ 50);
+    auto batch = store->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB);
+    ASSERT_EQ(std::ssize(batch), 1);
+    EXPECT_EQ(batch[0]->MessageId, TMessageId("timer-1"));
+}
+
+TEST_F(TTimerStoreTest, CurrentTimeWithoutStreamsWaitsForTriggerTimestamp)
+{
+    auto context = MakeContext(/*table*/ nullptr, ETimeType::CurrentTime);
+    context->TimerSpecs[TimerStreamId]->Streams.emplace();
+    auto store = CreateTimerStore(context, MakeDynamicContext());
+    WaitFor(store->Init()).ThrowOnError();
+    store->Register({MakeTimer("timer-1", /*triggerTimestamp*/ 50)});
+
+    SetCurrentTimestamp(store, /*timestamp*/ 49);
+    EXPECT_TRUE(store->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB).empty());
+
+    SetCurrentTimestamp(store, /*timestamp*/ 50);
+    auto batch = store->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB);
+    ASSERT_EQ(std::ssize(batch), 1);
+    EXPECT_EQ(batch[0]->MessageId, TMessageId("timer-1"));
+}
+
 // When multiple timers have the same TriggerTimestamp, GetNextBatch returns them
 // in ascending MessageId order (lexicographic).
 // DeduplicateEqualTimestamps=false so all three timers with the same (Key, TriggerTimestamp)
@@ -606,7 +809,7 @@ TEST_F(TTimerStoreTest, DeduplicateEqualTimestampsKeepsLowestEventTimestamp)
     store->Register({timerLate, timerEarly});
 
     // Only one timer must remain after deduplication.
-    EXPECT_EQ(store->GetCount(), 1);
+    EXPECT_EQ(store->GetInMemoryCount(), 1);
     EXPECT_EQ(ReadCounter(registry, "yt/test/timer_streams/registered_count"), 2);
     EXPECT_EQ(ReadCounter(registry, "yt/test/timer_streams/offered_count"), 0);
     EXPECT_EQ(ReadCounter(registry, "yt/test/timer_streams/unregistered_count"), 0);
@@ -639,7 +842,7 @@ TEST_F(TTimerStoreTest, UnregisterTriggeredTimerThenGetNextBatch)
 
     // Unregister the already-triggered timer.
     store->Unregister({New<TInputTimer>(TTimer(timer))});
-    EXPECT_EQ(store->GetCount(), 0);
+    EXPECT_EQ(store->GetInMemoryCount(), 0);
 
     // GetNextBatch must not crash and must return empty.
     auto batch = store->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1 << 20);
@@ -669,7 +872,7 @@ TEST_F(TTimerStoreTest, DeduplicateTriggeredTimerThenGetNextBatch)
         /*systemTimestamp*/ 100,
         /*eventTimestamp*/ 20);
     store->Register({timerOld});
-    EXPECT_EQ(store->GetCount(), 1);
+    EXPECT_EQ(store->GetInMemoryCount(), 1);
 
     // Step 2: Advance watermark — T1 moves to TriggeredTimers_.
     SetWatermark(store, /*timestamp*/ 100);
@@ -684,7 +887,11 @@ TEST_F(TTimerStoreTest, DeduplicateTriggeredTimerThenGetNextBatch)
     store->Register({timerNew});
 
     // After deduplication, only one timer must remain.
-    EXPECT_EQ(store->GetCount(), 1);
+    EXPECT_EQ(store->GetInMemoryCount(), 1);
+    // The evicted timer was triggered, so nothing is ready until the survivor triggers.
+    auto inflight = GetInflight(store);
+    EXPECT_EQ(inflight->InflightMetrics->ReadyCount, 0);
+    EXPECT_EQ(inflight->InflightMetrics->ReadyByteSize, 0);
 
     // Step 4: Re-trigger watermark so timerNew moves from SortedTimers_ to TriggeredTimers_.
     // (TriggerTimers() is only called inside UpdateWatermarkState.)
@@ -730,7 +937,7 @@ TEST_F(TTimerStoreTest, GetNextBatchThenRegisterDuplicateAndUnregisterOriginal)
     store->Unregister({New<TInputTimer>(TTimer(timer1))});
 
     // Timer2 must survive.
-    EXPECT_EQ(store->GetCount(), 1);
+    EXPECT_EQ(store->GetInMemoryCount(), 1);
 
     // Step 5: Timer2 is already triggered (watermark=100 >= triggerTimestamp=50),
     // so it should appear in the next GetNextBatch.
@@ -768,7 +975,7 @@ TEST_F(TTimerStoreTest, ExtractedTimerIsNotDeduplicated)
         /*systemTimestamp*/ 100,
         /*eventTimestamp*/ 20);
     store->Register({timer1});
-    EXPECT_EQ(store->GetCount(), 1);
+    EXPECT_EQ(store->GetInMemoryCount(), 1);
 
     // Step 2: Trigger and extract timer1 via GetNextBatch.
     SetWatermark(store, /*timestamp*/ 100);
@@ -787,7 +994,200 @@ TEST_F(TTimerStoreTest, ExtractedTimerIsNotDeduplicated)
     store->Register({timer2});
 
     // Step 4: Both timers must survive — timer1 was already extracted, timer2 is new.
-    EXPECT_EQ(store->GetCount(), 2);
+    EXPECT_EQ(store->GetInMemoryCount(), 2);
+}
+
+TEST_F(TTimerStoreTest, TimerHasSystemTimestampAsAlignmentBeforeAndAfterRestore)
+{
+    auto table = New<NTables::TInMemoryTimers>();
+    auto context = MakeContext(table);
+    context->Partition->LowerKey = MakeKey();
+    context->Partition->UpperKey = MaxKey();
+    context->Partition->SourceKey = MakeKey();
+    auto timer = MakeTimer("timer", /*triggerTimestamp*/ 50, /*systemTimestamp*/ 100);
+    timer.AlignmentTimestamp = TSystemTimestamp(95);
+
+    auto takeAlignmentTimestamp = [&] (const ITimerStorePtr& store) {
+        SetWatermark(store, /*timestamp*/ 100);
+        auto batch = store->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB);
+        YT_VERIFY(batch.size() == 1);
+        return batch[0]->AlignmentTimestamp;
+    };
+    {
+        auto store = CreateTimerStore(context, MakeDynamicContext());
+        WaitFor(store->Init()).ThrowOnError();
+        store->Register({timer});
+        store->Sync(/*tx*/ nullptr);
+        // The timers table does not keep the alignment timestamp.
+        EXPECT_EQ(takeAlignmentTimestamp(store), TSystemTimestamp(100));
+    }
+
+    auto restoredStore = CreateTimerStore(context, MakeDynamicContext());
+    WaitFor(restoredStore->Init()).ThrowOnError();
+    EXPECT_EQ(takeAlignmentTimestamp(restoredStore), TSystemTimestamp(100));
+}
+
+TEST_F(TTimerStoreTest, PersistedTimerUnregisteredAndRegisteredAgainInOneEpochIsKept)
+{
+    auto table = New<NTables::TInMemoryTimers>();
+    auto context = MakeContext(table);
+    context->Partition->LowerKey = MakeKey();
+    context->Partition->UpperKey = MaxKey();
+    context->Partition->SourceKey = MakeKey();
+    auto store = CreateTimerStore(context, MakeDynamicContext());
+    WaitFor(store->Init()).ThrowOnError();
+
+    store->Register({MakeTimer("timer", /*triggerTimestamp*/ 50)});
+    store->Sync(/*tx*/ nullptr);
+    ASSERT_EQ(std::ssize(LoadAll(table, context)), 1);
+
+    SetWatermark(store, /*timestamp*/ 100);
+    auto batch = store->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB);
+    ASSERT_EQ(std::ssize(batch), 1);
+    store->Unregister(batch);
+    // A replay of the input message of a Swift computation adds the timer again in the same epoch.
+    store->Register({MakeTimer("timer", /*triggerTimestamp*/ 50)});
+    store->Sync(/*tx*/ nullptr);
+
+    EXPECT_EQ(store->GetInMemoryCount(), 1);
+    EXPECT_EQ(std::ssize(LoadAll(table, context)), 1);
+}
+
+TEST_F(TTimerStoreTest, RestoreKeepsEqualTimersOneOfWhichWasTaken)
+{
+    for (bool bothTaken : {false, true}) {
+        SCOPED_TRACE(bothTaken ? "BothTaken" : "OneTaken");
+        auto table = New<NTables::TInMemoryTimers>();
+        auto context = MakeContext(table, ETimeType::SystemTime, /*deduplicateEqualTimestamps*/ true);
+        context->Partition->LowerKey = MakeKey();
+        context->Partition->UpperKey = MaxKey();
+        context->Partition->SourceKey = MakeKey();
+        {
+            auto store = CreateTimerStore(context, MakeDynamicContext());
+            WaitFor(store->Init()).ThrowOnError();
+            store->Register({MakeTimer("timer-1", /*triggerTimestamp*/ 50, /*systemTimestamp*/ 100, /*eventTimestamp*/ 20)});
+            SetWatermark(store, /*timestamp*/ 100);
+            // The taken timer stays registered: its caller acknowledges it later.
+            ASSERT_EQ(std::ssize(store->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB)), 1);
+            store->Register({MakeTimer("timer-2", /*triggerTimestamp*/ 50, /*systemTimestamp*/ 200, /*eventTimestamp*/ 10)});
+            if (bothTaken) {
+                SetWatermark(store, /*timestamp*/ 100);
+                ASSERT_EQ(std::ssize(store->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB)), 1);
+            }
+            store->Sync(/*tx*/ nullptr);
+        }
+        ASSERT_EQ(std::ssize(LoadAll(table, context)), 2);
+
+        // A restart forgets what the callers did with the taken timers, so both fire again.
+        auto restoredStore = CreateTimerStore(context, MakeDynamicContext());
+        WaitFor(restoredStore->Init()).ThrowOnError();
+        EXPECT_EQ(restoredStore->GetInMemoryCount(), 2);
+        SetWatermark(restoredStore, /*timestamp*/ 100);
+        auto batch = restoredStore->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB);
+        ASSERT_EQ(std::ssize(batch), 2);
+        restoredStore->Unregister(batch);
+        restoredStore->Sync(/*tx*/ nullptr);
+        EXPECT_TRUE(LoadAll(table, context).empty());
+    }
+}
+
+TEST_F(TTimerStoreTest, RestoredEqualTimerDeduplicatesNewTimerOnceTheOtherIsTaken)
+{
+    auto table = New<NTables::TInMemoryTimers>();
+    auto context = MakeContext(table, ETimeType::SystemTime, /*deduplicateEqualTimestamps*/ true);
+    context->Partition->LowerKey = MakeKey();
+    context->Partition->UpperKey = MaxKey();
+    context->Partition->SourceKey = MakeKey();
+    {
+        auto store = CreateTimerStore(context, MakeDynamicContext());
+        WaitFor(store->Init()).ThrowOnError();
+        store->Register({MakeTimer("timer-1", /*triggerTimestamp*/ 50, /*systemTimestamp*/ 100, /*eventTimestamp*/ 20)});
+        SetWatermark(store, /*timestamp*/ 100);
+        ASSERT_EQ(std::ssize(store->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB)), 1);
+        store->Register({MakeTimer("timer-2", /*triggerTimestamp*/ 50, /*systemTimestamp*/ 200, /*eventTimestamp*/ 10)});
+        store->Sync(/*tx*/ nullptr);
+    }
+
+    auto restoredStore = CreateTimerStore(context, MakeDynamicContext());
+    WaitFor(restoredStore->Init()).ThrowOnError();
+    SetWatermark(restoredStore, /*timestamp*/ 100);
+    auto takenBatch = restoredStore->GetNextBatch({TimerStreamId}, /*maxRows*/ 1, /*maxByteSize*/ 1_MB);
+    ASSERT_EQ(std::ssize(takenBatch), 1);
+
+    // The restored timer that is still pending gives way to a new equal timer with an earlier event
+    // timestamp, as a registered timer does.
+    restoredStore->Register({MakeTimer("timer-3", /*triggerTimestamp*/ 50, /*systemTimestamp*/ 300, /*eventTimestamp*/ 5)});
+    EXPECT_EQ(restoredStore->GetInMemoryCount(), 2);
+    SetWatermark(restoredStore, /*timestamp*/ 100);
+    auto batch = restoredStore->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB);
+    ASSERT_EQ(std::ssize(batch), 1);
+    EXPECT_EQ(batch[0]->MessageId, TMessageId("timer-3"));
+
+    restoredStore->Unregister(takenBatch);
+    restoredStore->Unregister(batch);
+    restoredStore->Sync(/*tx*/ nullptr);
+    EXPECT_TRUE(LoadAll(table, context).empty());
+}
+
+TEST_F(TTimerStoreTest, DeduplicatedTimerUnregisteredThroughAnotherObjectStaysUnregistered)
+{
+    auto context = MakeContext(/*table*/ nullptr, ETimeType::SystemTime, /*deduplicateEqualTimestamps*/ true);
+    auto store = CreateTimerStore(context, MakeDynamicContext());
+    WaitFor(store->Init()).ThrowOnError();
+    auto lateTimer = MakeTimer("timer-late", /*triggerTimestamp*/ 50, /*systemTimestamp*/ 100, /*eventTimestamp*/ 20);
+    auto earlyTimer = MakeTimer("timer-early", /*triggerTimestamp*/ 50, /*systemTimestamp*/ 100, /*eventTimestamp*/ 10);
+    store->Register({lateTimer, earlyTimer});
+
+    store->Unregister({New<TInputTimer>(TTimer(lateTimer))});
+
+    EXPECT_EQ(store->GetInMemoryCount(), 1);
+    SetWatermark(store, /*timestamp*/ 100);
+    auto batch = store->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB);
+    ASSERT_EQ(std::ssize(batch), 1);
+    EXPECT_EQ(batch[0]->MessageId, TMessageId("timer-early"));
+}
+
+TEST_F(TTimerStoreTest, RestoredTimerEvictedAndRegisteredAgainInOneEpochIsDeduplicated)
+{
+    for (bool registerAgainFirst : {false, true}) {
+        SCOPED_TRACE(registerAgainFirst ? "RegisterAgainFirst" : "EvictFirst");
+        auto table = New<NTables::TInMemoryTimers>();
+        auto context = MakeContext(table, ETimeType::SystemTime, /*deduplicateEqualTimestamps*/ true);
+        context->Partition->LowerKey = MakeKey();
+        context->Partition->UpperKey = MaxKey();
+        context->Partition->SourceKey = MakeKey();
+        auto makeLateTimer = [&] {
+            return MakeTimer("timer-late", /*triggerTimestamp*/ 50, /*systemTimestamp*/ 100, /*eventTimestamp*/ 20);
+        };
+        {
+            auto store = CreateTimerStore(context, MakeDynamicContext());
+            WaitFor(store->Init()).ThrowOnError();
+            store->Register({makeLateTimer()});
+            store->Sync(/*tx*/ nullptr);
+        }
+
+        auto restoredStore = CreateTimerStore(context, MakeDynamicContext());
+        WaitFor(restoredStore->Init()).ThrowOnError();
+        auto earlyTimer = MakeTimer("timer-early", /*triggerTimestamp*/ 50, /*systemTimestamp*/ 200, /*eventTimestamp*/ 10);
+        // A replayed input registers the restored timer again, before or after the equal timer that evicts it.
+        if (registerAgainFirst) {
+            restoredStore->Register({makeLateTimer()});
+            restoredStore->Register({earlyTimer});
+        } else {
+            restoredStore->Register({earlyTimer});
+            restoredStore->Register({makeLateTimer()});
+        }
+        restoredStore->Sync(/*tx*/ nullptr);
+
+        EXPECT_EQ(restoredStore->GetInMemoryCount(), 1);
+        auto persisted = LoadAll(table, context);
+        ASSERT_EQ(std::ssize(persisted), 1);
+        EXPECT_EQ(persisted[0].second.MessageId, TMessageId("timer-early"));
+        SetWatermark(restoredStore, /*timestamp*/ 100);
+        auto batch = restoredStore->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB);
+        ASSERT_EQ(std::ssize(batch), 1);
+        EXPECT_EQ(batch[0]->MessageId, TMessageId("timer-early"));
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

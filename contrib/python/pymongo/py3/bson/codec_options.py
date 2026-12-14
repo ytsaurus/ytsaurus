@@ -19,16 +19,14 @@ from __future__ import annotations
 import abc
 import datetime
 import enum
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from collections.abc import MutableMapping as _MutableMapping
 from typing import (
     TYPE_CHECKING,
     Any,
-    Callable,
     Generic,
     NamedTuple,
-    Optional,
-    Union,
+    Self,
     cast,
 )
 
@@ -37,7 +35,6 @@ from bson.binary import (
     UUID_REPRESENTATION_NAMES,
     UuidRepresentation,
 )
-from bson.typings import _DocumentType
 
 _RAW_BSON_DOCUMENT_MARKER = 101
 
@@ -53,13 +50,17 @@ def _raw_document_class(document_class: Any) -> bool:
 
 
 class TypeEncoder(abc.ABC):
-    """Base class for defining type codec classes which describe how a
-    custom type can be transformed to one of the types BSON understands.
+    """Base class for defining type codec classes.
+
+    A type codec describes how a custom type can be transformed to one of
+    the types BSON understands.
 
     Codec classes must implement the ``python_type`` attribute, and the
     ``transform_python`` method to support encoding.
 
-    See `encode data with type codecs <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/custom-types/type-codecs/#encode-data-with-type-codecs>`_ documentation for an example.
+    See `encode data with type codecs
+    <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/custom-types/type-codecs/#encode-data-with-type-codecs>`_
+    documentation for an example.
     """
 
     @abc.abstractproperty
@@ -72,13 +73,17 @@ class TypeEncoder(abc.ABC):
 
 
 class TypeDecoder(abc.ABC):
-    """Base class for defining type codec classes which describe how a
-    BSON type can be transformed to a custom type.
+    """Base class for defining type codec classes.
+
+    A type codec describes how a BSON type can be transformed to a custom
+    type.
 
     Codec classes must implement the ``bson_type`` attribute, and the
     ``transform_bson`` method to support decoding.
 
-    See `encode data with type codecs <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/custom-types/type-codecs/#encode-data-with-type-codecs>`_ documentation for an example.
+    See `encode data with type codecs
+    <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/custom-types/type-codecs/#encode-data-with-type-codecs>`_
+    documentation for an example.
     """
 
     @abc.abstractproperty
@@ -91,27 +96,31 @@ class TypeDecoder(abc.ABC):
 
 
 class TypeCodec(TypeEncoder, TypeDecoder):
-    """Base class for defining type codec classes which describe how a
-    custom type can be transformed to/from one of the types :mod:`bson`
-    can already encode/decode.
+    """Base class for defining type codec classes.
+
+    A type codec describes how a custom type can be transformed to/from one
+    of the types :mod:`bson` can already encode/decode.
 
     Codec classes must implement the ``python_type`` attribute, and the
     ``transform_python`` method to support encoding, as well as the
     ``bson_type`` attribute, and the ``transform_bson`` method to support
     decoding.
 
-    See `encode data with type codecs <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/custom-types/type-codecs/#encode-data-with-type-codecs>`_ documentation for an example.
+    See `encode data with type codecs
+    <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/custom-types/type-codecs/#encode-data-with-type-codecs>`_
+    documentation for an example.
     """
 
 
-_Codec = Union[TypeEncoder, TypeDecoder, TypeCodec]
+_Codec = TypeEncoder | TypeDecoder | TypeCodec
 _Fallback = Callable[[Any], Any]
 
 
 class TypeRegistry:
-    """Encapsulates type codecs used in encoding and / or decoding BSON, as
-    well as the fallback encoder. Type registries cannot be modified after
-    instantiation.
+    """Encapsulates type codecs used in encoding and / or decoding BSON.
+
+    The type registry also holds the fallback encoder. Type registries
+    cannot be modified after instantiation.
 
     ``TypeRegistry`` can be initialized with an iterable of type codecs, and
     a callable for the fallback encoder::
@@ -120,7 +129,9 @@ class TypeRegistry:
       >>> type_registry = TypeRegistry([Codec1, Codec2, Codec3, ...],
       ...                              fallback_encoder)
 
-    See `add codec to the type registry <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/custom-types/type-codecs/#add-codec-to-the-type-registry>`_ documentation for an example.
+    See `add codec to the type registry
+    <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/custom-types/type-codecs/#add-codec-to-the-type-registry>`_
+    documentation for an example.
 
     :param type_codecs: iterable of type codec instances. If
         ``type_codecs`` contains multiple codecs that transform a single
@@ -136,8 +147,8 @@ class TypeRegistry:
 
     def __init__(
         self,
-        type_codecs: Optional[Iterable[_Codec]] = None,
-        fallback_encoder: Optional[_Fallback] = None,
+        type_codecs: Iterable[_Codec] | None = None,
+        fallback_encoder: _Fallback | None = None,
     ) -> None:
         self.__type_codecs = list(type_codecs or [])
         self._fallback_encoder = fallback_encoder
@@ -159,7 +170,8 @@ class TypeRegistry:
                 self._decoder_map[codec.bson_type] = codec.transform_bson
             if not is_valid_codec:
                 raise TypeError(
-                    f"Expected an instance of {TypeEncoder.__name__}, {TypeDecoder.__name__}, or {TypeCodec.__name__}, got {codec!r} instead"
+                    f"Expected an instance of {TypeEncoder.__name__}, {TypeDecoder.__name__}, "
+                    f"or {TypeCodec.__name__}, got {codec!r} instead"
                 )
 
     @property
@@ -168,7 +180,7 @@ class TypeRegistry:
         return self.__type_codecs
 
     @property
-    def fallback_encoder(self) -> Optional[_Fallback]:
+    def fallback_encoder(self) -> _Fallback | None:
         """The fallback encoder in this registry."""
         return self._fallback_encoder
 
@@ -176,7 +188,7 @@ class TypeRegistry:
         from bson import _BUILT_IN_TYPES
 
         for pytype in _BUILT_IN_TYPES:
-            if issubclass(cast(TypeCodec, codec).python_type, pytype):
+            if issubclass(cast("TypeCodec", codec).python_type, pytype):
                 err_msg = (
                     "TypeEncoders cannot change how built-in types are "
                     f"encoded (encoder {codec} transforms type {pytype})"
@@ -184,9 +196,12 @@ class TypeRegistry:
                 raise TypeError(err_msg)
 
     def __repr__(self) -> str:
-        return f"{self.__class__.__name__}(type_codecs={self.__type_codecs!r}, fallback_encoder={self._fallback_encoder!r})"
+        return (
+            f"{self.__class__.__name__}(type_codecs={self.__type_codecs!r}, "
+            f"fallback_encoder={self._fallback_encoder!r})"
+        )
 
-    def __eq__(self, other: Any) -> Any:
+    def __eq__(self, other: object) -> Any:
         if not isinstance(other, type(self)):
             return NotImplemented
         return (
@@ -238,31 +253,32 @@ class _BaseCodecOptions(NamedTuple):
     tz_aware: bool
     uuid_representation: int
     unicode_decode_error_handler: str
-    tzinfo: Optional[datetime.tzinfo]
+    tzinfo: datetime.tzinfo | None
     type_registry: TypeRegistry
-    datetime_conversion: Optional[DatetimeConversion]
+    datetime_conversion: DatetimeConversion | None
 
 
 if TYPE_CHECKING:
+    from bson.typings import _DocumentType
 
     class CodecOptions(tuple[_DocumentType], Generic[_DocumentType]):
         document_class: type[_DocumentType]
         tz_aware: bool
         uuid_representation: int
-        unicode_decode_error_handler: Optional[str]
-        tzinfo: Optional[datetime.tzinfo]
+        unicode_decode_error_handler: str | None
+        tzinfo: datetime.tzinfo | None
         type_registry: TypeRegistry
-        datetime_conversion: Optional[int]
+        datetime_conversion: int | None
 
         def __new__(
             cls: type[CodecOptions[_DocumentType]],
-            document_class: Optional[type[_DocumentType]] = ...,
+            document_class: type[_DocumentType] | None = ...,
             tz_aware: bool = ...,
-            uuid_representation: Optional[int] = ...,
-            unicode_decode_error_handler: Optional[str] = ...,
-            tzinfo: Optional[datetime.tzinfo] = ...,
-            type_registry: Optional[TypeRegistry] = ...,
-            datetime_conversion: Optional[int] = ...,
+            uuid_representation: int | None = ...,
+            unicode_decode_error_handler: str | None = ...,
+            tzinfo: datetime.tzinfo | None = ...,
+            type_registry: TypeRegistry | None = ...,
+            datetime_conversion: int | None = ...,
         ) -> CodecOptions[_DocumentType]: ...
 
         # CodecOptions API
@@ -287,7 +303,7 @@ else:
         """Encapsulates options used encoding and / or decoding BSON."""
 
         def __init__(self, *args, **kwargs):
-            """Encapsulates options used encoding and / or decoding BSON.
+            r"""Encapsulate options used encoding and / or decoding BSON.
 
             The `document_class` option is used to define a custom type for use
             decoding BSON documents. Access to the underlying raw BSON bytes for
@@ -300,7 +316,7 @@ else:
               >>> coll = db.get_collection('test', codec_options=codec_options)
               >>> doc = coll.find_one()
               >>> doc.raw
-              '\\x16\\x00\\x00\\x00\\x07_id\\x00[0\\x165\\x91\\x10\\xea\\x14\\xe8\\xc5\\x8b\\x93\\x00'
+              '\x16\x00\x00\x00\x07_id\x00[0\x165\x91\x10\xea\x14\xe8\xc5\x8b\x93\x00'
 
             The document class can be any type that inherits from
             :class:`~collections.abc.MutableMapping`::
@@ -318,11 +334,13 @@ else:
               >>> doc._id
               ObjectId('5b3016359110ea14e8c58b93')
 
-            See `Dates and Times <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/dates-and-times/#dates-and-times>`_ for examples using the `tz_aware` and
-            `tzinfo` options.
+            See `Dates and Times
+            <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/dates-and-times/#dates-and-times>`_
+            for examples using the `tz_aware` and `tzinfo` options.
 
-            See `UUID <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/uuid/#universally-unique-ids--uuids->`_ for examples using the `uuid_representation`
-            option.
+            See `UUID
+            <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/uuid/#universally-unique-ids--uuids->`_
+            for examples using the `uuid_representation` option.
 
             :param document_class: BSON documents returned in queries will be decoded
                 to an instance of this class. Must be a subclass of
@@ -335,7 +353,9 @@ else:
                 :data:`~bson.binary.UuidRepresentation.UNSPECIFIED`. New
                 applications should consider setting this to
                 :data:`~bson.binary.UuidRepresentation.STANDARD` for cross language
-                compatibility. See `UUID representations <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/uuid/#universally-unique-ids--uuids->`_ for details.
+                compatibility. See `UUID representations
+                <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/uuid/#universally-unique-ids--uuids->`_
+                for details.
             :param unicode_decode_error_handler: The error handler to apply when
                 a Unicode-related error occurs during BSON decoding that would
                 otherwise raise :exc:`UnicodeDecodeError`. Valid options include
@@ -371,21 +391,20 @@ else:
             super().__init__()
 
         def __new__(
-            cls: type[CodecOptions],
-            document_class: Optional[type[Mapping[str, Any]]] = None,
+            cls,
+            document_class: type[Mapping[str, Any]] | None = None,
             tz_aware: bool = False,
-            uuid_representation: Optional[int] = UuidRepresentation.UNSPECIFIED,
+            uuid_representation: int | None = UuidRepresentation.UNSPECIFIED,
             unicode_decode_error_handler: str = "strict",
-            tzinfo: Optional[datetime.tzinfo] = None,
-            type_registry: Optional[TypeRegistry] = None,
-            datetime_conversion: Optional[DatetimeConversion] = DatetimeConversion.DATETIME,
-        ) -> CodecOptions:
+            tzinfo: datetime.tzinfo | None = None,
+            type_registry: TypeRegistry | None = None,
+            datetime_conversion: DatetimeConversion | None = DatetimeConversion.DATETIME,
+        ) -> Self:
             doc_class = document_class or dict
             # Generic aliases like SON[str, Any] or dict[str, Any] aren't classes, so
-            # resolve to their origin before the subclass check. Whether issubclass()
-            # raises TypeError or just returns False for such aliases is inconsistent
-            # across Python implementations (e.g. PyPy vs CPython), so check the
-            # origin proactively instead of relying on catching the error.
+            # resolve to their origin before the subclass check. issubclass() raises
+            # TypeError for such aliases, so check the origin proactively instead of
+            # relying on catching the error.
             check_class = getattr(doc_class, "__origin__", doc_class)
             try:
                 is_mapping = issubclass(check_class, _MutableMapping)
@@ -404,8 +423,9 @@ else:
                     "uuid_representation must be a value from bson.binary.UuidRepresentation"
                 )
             if not isinstance(unicode_decode_error_handler, str):
-                raise ValueError(
-                    f"unicode_decode_error_handler must be a string, not {type(unicode_decode_error_handler)}"
+                raise TypeError(
+                    f"unicode_decode_error_handler must be a string, "
+                    f"not {type(unicode_decode_error_handler)}"
                 )
             if tzinfo is not None:
                 if not isinstance(tzinfo, datetime.tzinfo):
@@ -446,16 +466,20 @@ else:
             )
 
             return (
-                f"document_class={document_class_repr}, tz_aware={self.tz_aware!r}, uuid_representation={uuid_rep_repr}, "
-                f"unicode_decode_error_handler={self.unicode_decode_error_handler!r}, tzinfo={self.tzinfo!r}, "
-                f"type_registry={self.type_registry!r}, datetime_conversion={self.datetime_conversion!s}"
+                f"document_class={document_class_repr}, tz_aware={self.tz_aware!r}, "
+                f"uuid_representation={uuid_rep_repr}, "
+                f"unicode_decode_error_handler={self.unicode_decode_error_handler!r}, "
+                f"tzinfo={self.tzinfo!r}, type_registry={self.type_registry!r}, "
+                f"datetime_conversion={self.datetime_conversion!s}"
             )
 
         def __repr__(self) -> str:
             return f"{self.__class__.__name__}({self._arguments_repr()})"
 
         def with_options(self, **kwargs: Any) -> CodecOptions:
-            """Make a copy of this CodecOptions, overriding some options::
+            """Make a copy of this CodecOptions, overriding some options.
+
+            For example::
 
                 >>> from bson.codec_options import DEFAULT_CODEC_OPTIONS
                 >>> DEFAULT_CODEC_OPTIONS.tz_aware

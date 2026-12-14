@@ -7,7 +7,6 @@
 #include <yt/yt/python/common/helpers.h>
 
 #include <yt/yt/core/ytree/convert.h>
-#include <yt/yt/core/ytree/fluent.h>
 
 namespace NYT::NPython {
 
@@ -41,6 +40,16 @@ NSkiff::EWireType GetSupportedWireTypeOrThrow(const NSkiff::TSkiffSchemaPtr& ski
             wireType);
     }
     return wireType;
+}
+
+TStripOptionalResult StripSupportedOptionalOrThrow(const NSkiff::TSkiffSchemaPtr& skiffSchema)
+{
+    auto result = StripOptional(skiffSchema);
+    if (result.OptionalKind == EOptionalKind::VariantVar) {
+        THROW_ERROR_EXCEPTION("Wire type %Qlv is not supported by the Python Skiff bindings",
+            skiffSchema->GetWireType());
+    }
+    return result;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -136,18 +145,22 @@ TSkiffSchemaPython::TSkiffSchemaPython(Py::PythonClassInstance* self, Py::Tuple&
 
         auto schemaNode = ConvertToNode(ExtractArgument(args, kwargs, "table_skiff_schema"))->AsList();
 
-        IMapNodePtr schemaRegistryNode;
+        IMapNodePtr skiffSchemaRegistryNode;
         if (HasArgument(args, kwargs, "skiff_schema_registry")) {
-            auto schemaRegistryArg = ExtractArgument(args, kwargs, "skiff_schema_registry");
-            schemaRegistryNode = ConvertToNode(schemaRegistryArg)->AsMap();
-        } else {
-            schemaRegistryNode = BuildYsonNodeFluently()
-                .BeginMap()
-                .EndMap()
-                ->AsMap();
+            auto skiffSchemaRegistryArg = ExtractArgument(args, kwargs, "skiff_schema_registry");
+            skiffSchemaRegistryNode = ConvertToNode(skiffSchemaRegistryArg)->AsMap();
         }
 
-        auto skiffSchemas = ParseSkiffSchemas(schemaRegistryNode, schemaNode);
+        IMapNodePtr avroSchemaRegistryNode;
+        if (kwargs.hasKey("avro_schema_registry")) {
+            auto avroSchemaRegistryArg = ExtractArgument(args, kwargs, "avro_schema_registry");
+            avroSchemaRegistryNode = ConvertToNode(avroSchemaRegistryArg)->AsMap();
+        }
+
+        auto skiffSchemas = ParseSkiffSchemas(
+            skiffSchemaRegistryNode,
+            avroSchemaRegistryNode,
+            schemaNode);
         if (skiffSchemas.size() != 1) {
             throw Py::ValueError("\"table_skiff_schema\" list should contain exactly one element");
         }

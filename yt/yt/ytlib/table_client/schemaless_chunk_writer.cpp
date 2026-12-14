@@ -48,6 +48,7 @@
 #include <yt/yt/client/table_client/helpers.h>
 #include <yt/yt/client/table_client/logical_type.h>
 #include <yt/yt/client/table_client/name_table.h>
+#include <yt/yt/client/table_client/row_batch.h>
 #include <yt/yt/client/table_client/row_buffer.h>
 #include <yt/yt/client/table_client/table_upload_options.h>
 #include <yt/yt/client/table_client/timestamped_schema_helpers.h>
@@ -1045,7 +1046,8 @@ public:
         TTrafficMeterPtr trafficMeter,
         IThroughputThrottlerPtr throttler,
         IBlockCachePtr blockCache,
-        TCallback<void(TKey, TKey)> boundaryKeysProcessor = {})
+        TCallback<void(TKey, TKey)> boundaryKeysProcessor = {},
+        TUnderlyingChunkWriterFactory underlyingChunkWriterFactory = {})
         : TNontemplateMultiChunkWriterBase(
             config,
             options,
@@ -1057,7 +1059,8 @@ public:
             parentChunkListId,
             std::move(trafficMeter),
             std::move(throttler),
-            std::move(blockCache))
+            std::move(blockCache),
+            std::move(underlyingChunkWriterFactory))
         , Config_(std::move(config))
         , Options_(std::move(options))
         , NameTable_(std::move(nameTable))
@@ -1097,6 +1100,13 @@ public:
                 Schema_->GetKeyColumnCount(),
                 Options_->TableSchema->IsUniqueKeys());
         }
+    }
+
+    TFuture<void> Close() override
+    {
+        return Error_.IsOK()
+            ? TNontemplateMultiChunkWriterBase::Close()
+            : MakeFuture(Error_);
     }
 
     TFuture<void> GetReadyEvent() override
@@ -1712,6 +1722,7 @@ ISchemalessMultiChunkWriterPtr CreatePartitionMultiChunkWriter(
 
 class TSchemalessMultiChunkWriter
     : public TSchemalessMultiChunkWriterBase
+    , public IColumnarUnversionedWriter
 {
 public:
     TSchemalessMultiChunkWriter(
@@ -1730,7 +1741,8 @@ public:
         TTrafficMeterPtr trafficMeter,
         IThroughputThrottlerPtr throttler,
         IBlockCachePtr blockCache,
-        TCallback<void(TKey, TKey)> boundaryKeysProcessor)
+        TCallback<void(TKey, TKey)> boundaryKeysProcessor,
+        TUnderlyingChunkWriterFactory underlyingChunkWriterFactory)
         : TSchemalessMultiChunkWriterBase(
             std::move(config),
             std::move(options),
@@ -1746,12 +1758,30 @@ public:
             std::move(trafficMeter),
             std::move(throttler),
             std::move(blockCache),
-            std::move(boundaryKeysProcessor))
+            std::move(boundaryKeysProcessor),
+            std::move(underlyingChunkWriterFactory))
         , CreateChunkWriter_(std::move(createChunkWriter))
     { }
 
+    bool Write(IUnversionedColumnarRowBatchPtr batch) override
+    {
+        if (!Error_.IsOK()) {
+            return false;
+        }
+        try {
+            auto rows = batch->MaterializeRows();
+            return Write(TRange<TUnversionedRow>(rows.Begin(), rows.Size()));
+        } catch (const std::exception& ex) {
+            Error_ = TError(ex);
+            return false;
+        }
+    }
+
     bool Write(TRange<TUnversionedRow> rows) override
     {
+        if (!Error_.IsOK()) {
+            return false;
+        }
         YT_VERIFY(!SwitchingSession_.load());
 
         try {
@@ -1810,7 +1840,8 @@ public:
         TTrafficMeterPtr trafficMeter,
         IThroughputThrottlerPtr throttler,
         IBlockCachePtr blockCache,
-        TCallback<void(TKey, TKey)> boundaryKeysProcessor)
+        TCallback<void(TKey, TKey)> boundaryKeysProcessor,
+        TUnderlyingChunkWriterFactory underlyingChunkWriterFactory)
         : TSchemalessMultiChunkWriterBase(
             std::move(config),
             std::move(options),
@@ -1826,7 +1857,8 @@ public:
             std::move(trafficMeter),
             std::move(throttler),
             std::move(blockCache),
-            std::move(boundaryKeysProcessor))
+            std::move(boundaryKeysProcessor),
+            std::move(underlyingChunkWriterFactory))
         , RowBuffer_(New<TRowBuffer>(
             TTag(),
             TChunkedMemoryPool::DefaultStartChunkSize,
@@ -1912,7 +1944,8 @@ public:
         TTrafficMeterPtr trafficMeter,
         IThroughputThrottlerPtr throttler,
         IBlockCachePtr blockCache,
-        TCallback<void(TKey, TKey)> boundaryKeysProcessor)
+        TCallback<void(TKey, TKey)> boundaryKeysProcessor,
+        TUnderlyingChunkWriterFactory underlyingChunkWriterFactory)
         : TVersionedSchemalessMultiChunkWriterBase<TUnversionedUpdateMultiChunkWriterTag>(
             std::move(config),
             std::move(options),
@@ -1930,7 +1963,8 @@ public:
             std::move(trafficMeter),
             std::move(throttler),
             std::move(blockCache),
-            std::move(boundaryKeysProcessor))
+            std::move(boundaryKeysProcessor),
+            std::move(underlyingChunkWriterFactory))
     { }
 
 private:
@@ -2121,7 +2155,8 @@ public:
         TTrafficMeterPtr trafficMeter,
         IThroughputThrottlerPtr throttler,
         IBlockCachePtr blockCache,
-        TCallback<void(TKey, TKey)> boundaryKeysProcessor)
+        TCallback<void(TKey, TKey)> boundaryKeysProcessor,
+        TUnderlyingChunkWriterFactory underlyingChunkWriterFactory)
         : TVersionedSchemalessMultiChunkWriterBase<TLatestTimestampMultiChunkWriterTag>(
             std::move(config),
             std::move(options),
@@ -2139,7 +2174,8 @@ public:
             std::move(trafficMeter),
             std::move(throttler),
             std::move(blockCache),
-            std::move(boundaryKeysProcessor))
+            std::move(boundaryKeysProcessor),
+            std::move(underlyingChunkWriterFactory))
     { }
 
 private:
@@ -2208,7 +2244,8 @@ ISchemalessMultiChunkWriterPtr CreateSchemalessMultiChunkWriter(
     TTrafficMeterPtr trafficMeter,
     IThroughputThrottlerPtr throttler,
     IBlockCachePtr blockCache,
-    TCallback<void(TKey, TKey)> boundaryKeysProcessor)
+    TCallback<void(TKey, TKey)> boundaryKeysProcessor,
+    TUnderlyingChunkWriterFactory underlyingChunkWriterFactory)
 {
     auto createSuitableSchemalessMultiChunkWriter = [&] <class TWriter> (auto createChunkWriter) {
         return New<TWriter>(
@@ -2227,7 +2264,8 @@ ISchemalessMultiChunkWriterPtr CreateSchemalessMultiChunkWriter(
             std::move(trafficMeter),
             std::move(throttler),
             std::move(blockCache),
-            std::move(boundaryKeysProcessor));
+            std::move(boundaryKeysProcessor),
+            std::move(underlyingChunkWriterFactory));
     };
 
     switch (options->VersionedWriteOptions.WriteMode) {

@@ -11,6 +11,7 @@ SRCS(
     method.go
     mutation_retrier.go
     object_type.go
+    read_table.go
     request.go
     retrier.go
     rpc_proxy.go

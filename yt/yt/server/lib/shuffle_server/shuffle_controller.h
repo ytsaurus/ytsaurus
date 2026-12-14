@@ -93,6 +93,7 @@ IPushBasedShuffleControllerPtr CreatePushBasedShuffleController(
     IInvokerPtr invoker,
     NApi::NNative::IClientPtr client,
     NApi::ITransactionPtr transaction,
+    TNonEmpty<NObjectClient::TCellTagList> cellTags,
     std::string account,
     std::string medium,
     int replicationFactor,

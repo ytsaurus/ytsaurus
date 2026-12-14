@@ -2,7 +2,7 @@ from yt_env_setup import YTEnvSetup
 
 from yt_commands import (
     authors, create, get, set, exists, copy, move, link, remove, wait,
-    start_transaction, commit_transaction, abort_all_transactions,
+    start_transaction, commit_transaction, abort_all_user_transactions,
     raises_yt_error, create_user, ls, lock, multicell_sleep,
 )
 
@@ -113,6 +113,14 @@ class TestGrafting(YTEnvSetup):
         assert select_rows_from_ground(f"* from [{DESCRIPTORS.node_id_to_path.get_default_path()}] where not is_substr('//sys', path)") == []
         assert not exists(f"#{rootstock_id}")
 
+    @authors("h0pless")
+    def test_scion_removal_lock_correctness(self):
+        create("rootstock", "//tmp/sequoia")
+        tx = start_transaction()
+        lock("//tmp", tx=tx, mode="shared", child_key="sequoia")
+        with raises_yt_error("Cannot take lock for child .* of node .* since this child is locked by concurrent transaction .*"):
+            remove("//tmp/sequoia")
+
     @authors("kvk1920")
     def test_sequoia_map_node_explicit_creation_is_forbidden(self):
         create("rootstock", "//tmp/sequoia")
@@ -130,6 +138,12 @@ class TestGrafting(YTEnvSetup):
         create("rootstock", "//tmp/sequoia2")
         with raises_yt_error("Scion cannot be cloned"):
             copy("//tmp/sequoia1", "//tmp/sequoia2")
+
+    @authors("h0pless")
+    def test_rootstock_removal(self):
+        create("rootstock", "//tmp/sequoia")
+        with raises_yt_error("Rootstock cannot be removed directly; remove the scion instead"):
+            remove("//tmp/sequoia&")
 
     @authors("kvk1920")
     def test_rootstock_removal_under_tx(self):
@@ -233,7 +247,7 @@ class TestSequoiaSymlinks(YTEnvSetup):
             force=True)
 
     def teardown_method(self, method):
-        abort_all_transactions()
+        abort_all_user_transactions()
         remove("//cypress", force=True)
         super().teardown_method(method)
 

@@ -23,12 +23,9 @@ from __future__ import annotations
 import re
 import sys
 import warnings
-from collections.abc import Mapping, MutableMapping, Sized
 from typing import (
     TYPE_CHECKING,
     Any,
-    Optional,
-    Union,
     cast,
 )
 from urllib.parse import unquote_plus
@@ -37,14 +34,17 @@ from pymongo.client_options import _parse_ssl_options
 from pymongo.common import (
     INTERNAL_URI_OPTION_NAME_MAP,
     URI_OPTIONS_DEPRECATION_MAP,
+    URI_OPTIONS_VALIDATOR_MAP,
     _CaseInsensitiveDictionary,
     get_validated_options,
 )
 from pymongo.errors import ConfigurationError, InvalidURI
-from pymongo.typings import _Address
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, MutableMapping, Sized
+
     from pymongo.pyopenssl_context import SSLContext
+    from pymongo.typings import _Address
 
 
 SCHEME = "mongodb://"
@@ -132,7 +132,8 @@ def _unquoted_percent(s: str) -> bool:
 
 
 def parse_userinfo(userinfo: str) -> tuple[str, str]:
-    """Validates the format of user information in a MongoDB URI.
+    """Validate the format of user information in a MongoDB URI.
+
     Reserved characters that are gen-delimiters (":", "/", "?", "#", "[",
     "]", "@") as per RFC 3986 must be escaped.
 
@@ -155,10 +156,8 @@ def parse_userinfo(userinfo: str) -> tuple[str, str]:
     return unquote_plus(user), unquote_plus(passwd)
 
 
-def parse_ipv6_literal_host(
-    entity: str, default_port: Optional[int]
-) -> tuple[str, Optional[Union[str, int]]]:
-    """Validates an IPv6 literal host:port string.
+def parse_ipv6_literal_host(entity: str, default_port: int | None) -> tuple[str, str | int | None]:
+    """Validate an IPv6 literal host:port string.
 
     Returns a 2-tuple of IPv6 literal followed by port where
     port is default_port if it wasn't specified in entity.
@@ -178,8 +177,8 @@ def parse_ipv6_literal_host(
     return entity[1:i], entity[i + 2 :]
 
 
-def parse_host(entity: str, default_port: Optional[int] = DEFAULT_PORT) -> _Address:
-    """Validates a host string
+def parse_host(entity: str, default_port: int | None = DEFAULT_PORT) -> _Address:
+    """Validate a host string.
 
     Returns a 2-tuple of host followed by port where port is default_port
     if it wasn't specified in the string.
@@ -190,7 +189,7 @@ def parse_host(entity: str, default_port: Optional[int] = DEFAULT_PORT) -> _Addr
                           specified in entity.
     """
     host = entity
-    port: Optional[Union[str, int]] = default_port
+    port: str | int | None = default_port
     if entity[0] == "[":
         host, port = parse_ipv6_literal_host(entity, default_port)
     elif entity.endswith(".sock"):
@@ -210,13 +209,13 @@ def parse_host(entity: str, default_port: Optional[int] = DEFAULT_PORT) -> _Addr
             if all(c.isspace() or c.isdigit() for c in port):
                 for c in port:
                     if c.isspace():
-                        raise ValueError(f"Port contains whitespace character: {c!r}")
+                        raise ValueError("Port contains whitespace character")
 
             # A non-digit port indicates that the URI is invalid, likely because the password
             # or username were not escaped.
             raise ValueError(
-                "Port contains non-digit characters. Hint: username and password must be escaped according to "
-                "RFC 3986, use urllib.parse.quote_plus"
+                "Port contains non-digit characters. Hint: username and password must be "
+                "escaped according to RFC 3986, use urllib.parse.quote_plus"
             )
         if int(port) > 65535 or int(port) <= 0:
             raise ValueError("Port must be an integer between 0 and 65535")
@@ -237,8 +236,9 @@ _IMPLICIT_TLSINSECURE_OPTS = {
 }
 
 
-def _parse_options(opts: str, delim: Optional[str]) -> _CaseInsensitiveDictionary:
-    """Helper method for split_options which creates the options dict.
+def _parse_options(opts: str, delim: str | None) -> _CaseInsensitiveDictionary:
+    """Create the options dict for split_options.
+
     Also handles the creation of a list for the URI tag_sets/
     readpreferencetags portion, and the use of a unicode options string.
     """
@@ -249,7 +249,12 @@ def _parse_options(opts: str, delim: Optional[str]) -> _CaseInsensitiveDictionar
             options.setdefault(key, []).append(value)
         else:
             if key in options:
-                warnings.warn(f"Duplicate URI option '{key}'.", stacklevel=2)
+                # An unrecognized key may be credential text and is not
+                # named.
+                if key.lower() in URI_OPTIONS_VALIDATOR_MAP:
+                    warnings.warn(f"Duplicate URI option '{key.lower()}'.", stacklevel=2)
+                else:
+                    warnings.warn("Duplicate URI option.", stacklevel=2)
             if key.lower() == "authmechanismproperties":
                 val = value
             else:
@@ -260,8 +265,7 @@ def _parse_options(opts: str, delim: Optional[str]) -> _CaseInsensitiveDictionar
 
 
 def _handle_security_options(options: _CaseInsensitiveDictionary) -> _CaseInsensitiveDictionary:
-    """Raise appropriate errors when conflicting TLS options are present in
-    the options dictionary.
+    """Raise errors when conflicting TLS options are present in the options dictionary.
 
     :param options: Instance of _CaseInsensitiveDictionary containing
           MongoDB URI options.
@@ -313,9 +317,10 @@ def _handle_security_options(options: _CaseInsensitiveDictionary) -> _CaseInsens
 
 
 def _handle_option_deprecations(options: _CaseInsensitiveDictionary) -> _CaseInsensitiveDictionary:
-    """Issue appropriate warnings when deprecated options are present in the
-    options dictionary. Removes deprecated option key, value pairs if the
-    options dictionary is found to also have the renamed option.
+    """Issue warnings for deprecated options present in the options dictionary.
+
+    Removes deprecated option key, value pairs if the options dictionary is
+    found to also have the renamed option.
 
     :param options: Instance of _CaseInsensitiveDictionary containing
           MongoDB URI options.
@@ -352,8 +357,9 @@ def _handle_option_deprecations(options: _CaseInsensitiveDictionary) -> _CaseIns
 
 
 def _normalize_options(options: _CaseInsensitiveDictionary) -> _CaseInsensitiveDictionary:
-    """Normalizes option names in the options dictionary by converting them to
-    their internally-used names.
+    """Normalize option names in the options dictionary.
+
+    Option names are converted to their internally-used names.
 
     :param options: Instance of _CaseInsensitiveDictionary containing
           MongoDB URI options.
@@ -373,8 +379,10 @@ def _normalize_options(options: _CaseInsensitiveDictionary) -> _CaseInsensitiveD
     return options
 
 
-def validate_options(opts: Mapping[str, Any], warn: bool = False) -> MutableMapping[str, Any]:
-    """Validates and normalizes options passed in a MongoDB URI.
+def validate_options(
+    opts: Mapping[str, Any], warn: bool = False, from_uri: bool = False
+) -> MutableMapping[str, Any]:
+    """Validate and normalizes options passed in a MongoDB URI.
 
     Returns a new dictionary of validated and normalized options. If warn is
     False then errors will be thrown for invalid options, otherwise they will
@@ -384,15 +392,20 @@ def validate_options(opts: Mapping[str, Any], warn: bool = False) -> MutableMapp
     :param warn: If ``True`` then warnings will be logged and
           invalid options will be ignored. Otherwise invalid options will
           cause errors.
+    :param from_uri: If ``True`` the options came from a connection string,
+          so an unrecognized key is not named in an error.
     """
-    return get_validated_options(opts, warn)
+    return get_validated_options(opts, warn, from_uri=from_uri)
 
 
 def split_options(
-    opts: str, validate: bool = True, warn: bool = False, normalize: bool = True
+    opts: str,
+    validate: bool = True,
+    warn: bool = False,
+    normalize: bool = True,
+    from_uri: bool = True,
 ) -> MutableMapping[str, Any]:
-    """Takes the options portion of a MongoDB URI, validates each option
-    and returns the options in a dictionary.
+    """Take the options portion of a MongoDB URI and return the options in a dictionary.
 
     :param opt: A string representing MongoDB URI options.
     :param validate: If ``True`` (the default), validate and normalize all
@@ -401,6 +414,10 @@ def split_options(
           during validation of options.
     :param normalize: If ``True`` (the default), renames all options to their
           internally-used names.
+    :param from_uri: If ``True`` (the default), the options came from a
+          connection string, so an unrecognized key is not named in an
+          error. Keys from DNS TXT records are named: they cannot be
+          credential text.
     """
     and_idx = opts.find("&")
     semi_idx = opts.find(";")
@@ -426,17 +443,19 @@ def split_options(
         options = _normalize_options(options)
 
     if validate:
-        options = cast(_CaseInsensitiveDictionary, validate_options(options, warn))
+        options = cast(
+            "_CaseInsensitiveDictionary", validate_options(options, warn, from_uri=from_uri)
+        )
         if options.get("authsource") == "":
             raise InvalidURI("the authSource database cannot be an empty string")
 
     return options
 
 
-def split_hosts(hosts: str, default_port: Optional[int] = DEFAULT_PORT) -> list[_Address]:
-    """Takes a string of the form host1[:port],host2[:port]... and
-    splits it into (host, port) tuples. If [:port] isn't present the
-    default_port is used.
+def split_hosts(hosts: str, default_port: int | None = DEFAULT_PORT) -> list[_Address]:
+    """Split a string of the form host1[:port],host2[:port]... into (host, port) tuples.
+
+    If [:port] isn't present the default_port is used.
 
     Returns a set of 2-tuples containing the host name (or IP) followed by
     port number.
@@ -450,10 +469,23 @@ def split_hosts(hosts: str, default_port: Optional[int] = DEFAULT_PORT) -> list[
         if not entity:
             raise ConfigurationError("Empty host (or extra comma in host list)")
         port = default_port
-        # Unix socket entities don't have ports
+        node = entity
+        # Decoding happens per entity, after splitting on ",".
         if entity.endswith(".sock"):
+            # Unix socket entities don't have ports. Socket paths are the
+            # only host identifiers permitted to contain reserved
+            # characters (e.g. "/") that require escaping.
+            node = unquote_plus(entity)
             port = None
-        nodes.append(parse_host(entity, port))
+        elif entity.startswith("["):
+            # An IPv6 zone index is escaped as "%25" (RFC 6874).
+            node = entity.replace("%25", "%")
+        elif "%" in entity:
+            raise InvalidURI(
+                "Percent-encoding is only allowed in Unix domain socket paths "
+                "and IPv6 zone indexes, not in hostnames"
+            )
+        nodes.append(parse_host(node, port))
     return nodes
 
 
@@ -481,7 +513,7 @@ def _check_options(nodes: Sized, options: Mapping[str, Any]) -> None:
 
 
 def _parse_kms_tls_options(
-    kms_tls_options: Optional[Mapping[str, Any]],
+    kms_tls_options: Mapping[str, Any] | None,
     is_sync: bool,
 ) -> dict[str, SSLContext]:
     """Parse KMS TLS connection options."""
@@ -497,7 +529,7 @@ def _parse_kms_tls_options(
         opts = _CaseInsensitiveDictionary(options)
         opts = _handle_security_options(opts)
         opts = _normalize_options(opts)
-        opts = cast(_CaseInsensitiveDictionary, validate_options(opts))
+        opts = cast("_CaseInsensitiveDictionary", validate_options(opts))
         ssl_context, allow_invalid_hostnames = _parse_ssl_options(opts, is_sync)
         if ssl_context is None:
             raise ConfigurationError("TLS is required for KMS providers")
@@ -518,11 +550,11 @@ def _parse_kms_tls_options(
 
 def _validate_uri(
     uri: str,
-    default_port: Optional[int] = DEFAULT_PORT,
+    default_port: int | None = DEFAULT_PORT,
     validate: bool = True,
     warn: bool = False,
     normalize: bool = True,
-    srv_max_hosts: Optional[int] = None,
+    srv_max_hosts: int | None = None,
 ) -> dict[str, Any]:
     if uri.startswith(SCHEME):
         is_srv = False
@@ -561,7 +593,7 @@ def _validate_uri(
         if "." in dbase:
             dbase, collection = dbase.split(".", 1)
         if _BAD_DB_CHARS.search(dbase):
-            raise InvalidURI(f'Bad database name "{dbase}"')
+            raise InvalidURI("Bad database name")
     else:
         dbase = None
 
@@ -574,9 +606,8 @@ def _validate_uri(
         hosts = host_part
 
     if "/" in hosts:
-        raise InvalidURI(f"Any '/' in a unix domain socket must be percent-encoded: {host_part}")
+        raise InvalidURI("Any '/' in a unix domain socket must be percent-encoded")
 
-    hosts = unquote_plus(hosts)
     fqdn = None
     srv_max_hosts = srv_max_hosts or options.get("srvMaxHosts")
     if is_srv:
@@ -622,6 +653,5 @@ def _make_options_case_sensitive(options: _CaseInsensitiveDictionary) -> dict[st
         if option.lower() in options:
             case_sensitive[option] = options[option]
             options.pop(option)
-    for k, v in options.items():
-        case_sensitive[k] = v
+    case_sensitive.update(options)
     return case_sensitive

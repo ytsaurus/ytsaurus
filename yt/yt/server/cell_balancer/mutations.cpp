@@ -1,5 +1,7 @@
 #include "mutations.h"
 
+#include "cypress_bindings.h"
+
 #include <yt/yt/core/actions/bind.h>
 
 #include <library/cpp/yt/mpl/type_traits.h>
@@ -61,6 +63,7 @@ void TSchedulerMutations::Log(const TLogger& Logger) const
 
     onIndexedEntries("new allocation", NewAllocations);
     onIndexedEntries("changed allocation", ChangedAllocations);
+    onIndexedEntries("new stuck allocation", NewStuckAllocations);
     onIndexedEntries("new deallocation", NewDeallocations);
     onIndexedEntries("change bundle state", ChangedStates);
     onIndexedEntries("change node annotations", ChangedNodeAnnotations);
@@ -112,6 +115,7 @@ int TSchedulerMutations::GetMutationCount() const
     return
         ssize(NewAllocations) +
         ssize(ChangedAllocations) +
+        ssize(NewStuckAllocations) +
         ssize(NewDeallocations) +
         ssize(ChangedStates) +
         ssize(ChangedNodeAnnotations) +

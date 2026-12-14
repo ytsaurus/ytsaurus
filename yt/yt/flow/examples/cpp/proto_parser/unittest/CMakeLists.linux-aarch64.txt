@@ -35,7 +35,7 @@ target_link_libraries(yt-flow-examples-cpp-proto_parser-unittest PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   cpp-testing-gtest
   cpp-testing-gtest_main
   cpp-proto_parser-lib

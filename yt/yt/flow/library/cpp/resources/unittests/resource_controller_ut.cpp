@@ -8,6 +8,10 @@
 #include <yt/yt/flow/library/cpp/common/resource_controller.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
+#include <yt/yt/flow/library/cpp/common/unittests/mock/time_provider.h>
+
+#include <yt/yt/core/concurrency/scheduler_api.h>
+
 #include <yt/yt/core/ytree/convert.h>
 
 #include <util/system/type_name.h>
@@ -44,9 +48,11 @@ public:
 
     using TResourceControllerBase::TResourceControllerBase;
 
+    INodePtr TargetSpec;
+
     INodePtr DoBuildTargetRevisionSpec() override
     {
-        return nullptr;
+        return TargetSpec;
     }
 
     void DoCollectStatuses(
@@ -97,6 +103,8 @@ TResourceControllerContextPtr MakeControllerContext(const TResourceSpecPtr& spec
     auto context = New<TResourceControllerContext>();
     context->ResourceId = TResourceId("TestResource");
     context->ResourceSpec = spec;
+    context->Invoker = GetSyncInvoker();
+    context->VersionProvider = TestVersionProvider();
     return context;
 }
 
@@ -132,6 +140,10 @@ TEST(TResourceControllerRegistryTest, PlainResourceGetsBaseController)
         MakeDynamicControllerContext());
     ASSERT_TRUE(controller);
     EXPECT_TRUE(DynamicPointerCast<TResourceControllerBase>(controller));
+    controller->Init(nullptr);
+    ASSERT_TRUE(controller->GetPreparingFuture().IsSet());
+    NConcurrency::WaitFor(controller->GetPreparingFuture())
+        .ThrowOnError();
     EXPECT_FALSE(controller->BuildTargetRevision());
     EXPECT_FALSE(controller->GetView());
 }
@@ -147,6 +159,139 @@ TEST(TResourceControllerRegistryTest, ControllableResourceCreatesController)
     auto typedController = DynamicPointerCast<TChannelController>(controller);
     ASSERT_TRUE(typedController);
     EXPECT_EQ(typedController->GetParameters()->Tag, "from-spec");
+}
+
+TEST(TResourceControllerRegistryTest, TargetRevisionIdentityFollowsContentAndReconfiguration)
+{
+    auto context = MakeControllerContext(MakeResourceSpec(TypeName<TChannelResource>(), "{}"));
+    auto dynamicContext = MakeDynamicControllerContext();
+    auto controller = New<TChannelController>(context, dynamicContext);
+    controller->TargetSpec = ConvertToNode("first");
+    controller->Init(nullptr);
+    auto build = [&] {
+        return controller->BuildTargetRevision();
+    };
+
+    auto first = build();
+    ASSERT_TRUE(first);
+    EXPECT_GT(first->RevisionId, 0);
+    EXPECT_EQ(build(), first);
+
+    controller->TargetSpec->AsString()->SetValue("second");
+    auto second = build();
+    EXPECT_GT(second->RevisionId, first->RevisionId);
+    EXPECT_EQ(ConvertTo<std::string>(first->Spec), "first");
+    EXPECT_EQ(build(), second);
+
+    auto changedContext = MakeDynamicControllerContext();
+    changedContext->DynamicResourceSpec->FileProviderDiscoverPeriod = TDuration::Seconds(31);
+    controller->Reconfigure(changedContext);
+    auto reconfigured = build();
+    EXPECT_GT(reconfigured->RevisionId, second->RevisionId);
+    EXPECT_TRUE(AreNodesEqual(reconfigured->Spec, second->Spec));
+    EXPECT_EQ(build(), reconfigured);
+
+    controller = New<TChannelController>(context, changedContext);
+    controller->TargetSpec = ConvertToNode("second");
+    controller->Init(nullptr);
+    EXPECT_GT(build()->RevisionId, reconfigured->RevisionId);
+}
+
+TEST(TResourceBaseTest, DestructionCancelsContextAndDependents)
+{
+    auto spec = MakeResourceSpec(TypeName<TPlainResource>(), "{}");
+    auto resource = New<TPlainResource>(MakeResourceContext(spec), MakeDynamicResourceContext());
+    auto context = resource->GetCancelableContext();
+    auto dependent = New<TCancelableContext>();
+    context->PropagateTo(dependent);
+    auto futureDestroyed = resource->GetDestroyedFuture();
+    auto weakResource = MakeWeak(resource);
+    int cancellationCount = 0;
+    context->SubscribeCanceled(BIND([&] (const TError& error) {
+        ++cancellationCount;
+        EXPECT_TRUE(error.FindMatching(NYT::EErrorCode::Canceled));
+        EXPECT_TRUE(weakResource.IsExpired());
+        EXPECT_FALSE(futureDestroyed.IsSet());
+    }));
+
+    resource.Reset();
+
+    EXPECT_EQ(cancellationCount, 1);
+    EXPECT_TRUE(context->IsCanceled());
+    EXPECT_TRUE(dependent->IsCanceled());
+    EXPECT_TRUE(futureDestroyed.IsSet());
+}
+
+TEST(TResourceBaseTest, StopPreservesFirstErrorThroughDestruction)
+{
+    auto spec = MakeResourceSpec(TypeName<TPlainResource>(), "{}");
+    auto dynamicContext = MakeDynamicResourceContext();
+    dynamicContext->TargetRevision = New<TResourceRevision>();
+    dynamicContext->TargetRevision->RevisionId = 7;
+    auto resource = New<TPlainResource>(MakeResourceContext(spec), dynamicContext);
+    auto context = resource->GetCancelableContext();
+    auto status = resource->GetStatus();
+    EXPECT_TRUE(status.Error.IsOK());
+    EXPECT_EQ(status.RevisionState.AppliedRevisionId, 7);
+
+    resource->Stop(TError(TErrorCode(12345), "Original failure"));
+    resource->Stop(TError(TErrorCode(12346), "Later failure"));
+
+    status = resource->GetStatus();
+    EXPECT_TRUE(status.Error.FindMatching(TErrorCode(12345)));
+    EXPECT_FALSE(status.RevisionState.AppliedRevisionId);
+    EXPECT_FALSE(status.RevisionState.TargetRevisionId);
+    resource.Reset();
+    ASSERT_TRUE(context->IsCanceled());
+    EXPECT_TRUE(context->GetCancelationError().FindMatching(TErrorCode(12345)));
+}
+
+TEST(TResourceBaseTest, ReconfigureStopsOnFailure)
+{
+    auto spec = MakeResourceSpec(TypeName<TPlainResource>(), "{}");
+    auto resource = New<TPlainResource>(MakeResourceContext(spec), MakeDynamicResourceContext());
+    auto stopped = NewPromise<void>();
+    resource->GetCancelableContext()->SubscribeCanceled(BIND([stopped] (const TError& error) {
+        stopped.TrySet(error);
+    }));
+    int reconfigureCount = 0;
+    resource->SubscribeReconfigured(BIND([&] (const TDynamicResourceContextPtr&) {
+        ++reconfigureCount;
+        THROW_ERROR_EXCEPTION(TErrorCode(12344 + reconfigureCount), "Failed to reconfigure resource");
+    }));
+    resource->SubscribeReconfigured(BIND([] (const TDynamicResourceContextPtr&) {
+        ADD_FAILURE() << "Reconfiguration continued after failure";
+    }));
+    EXPECT_NO_THROW(resource->Reconfigure(MakeDynamicResourceContext()));
+    EXPECT_NO_THROW(resource->Reconfigure(MakeDynamicResourceContext()));
+    EXPECT_EQ(reconfigureCount, 2);
+    EXPECT_TRUE(resource->GetStatus().Error.FindMatching(TErrorCode(12345)));
+    auto error = stopped.ToFuture().TryGet();
+    ASSERT_TRUE(error);
+    EXPECT_TRUE(error->FindMatching(TErrorCode(12345)));
+}
+
+TEST(TResourceControllerBaseTest, ReconfigureStopsOnEveryFailure)
+{
+    auto spec = MakeResourceSpec(TypeName<TPlainResource>(), "{}");
+    auto controller = TRegistry::Get()->CreateResourceController(
+        MakeControllerContext(spec),
+        MakeDynamicControllerContext());
+    int reconfigureCount = 0;
+    controller->SubscribeReconfigured(BIND([&] (const TDynamicResourceControllerContextPtr&) {
+        ++reconfigureCount;
+        THROW_ERROR_EXCEPTION(TErrorCode(12344 + reconfigureCount), "Failed to reconfigure controller");
+    }));
+    controller->SubscribeReconfigured(BIND([] (const TDynamicResourceControllerContextPtr&) {
+        ADD_FAILURE() << "Reconfiguration continued after failure";
+    }));
+
+    EXPECT_NO_THROW(controller->Reconfigure(MakeDynamicControllerContext()));
+    EXPECT_NO_THROW(controller->Reconfigure(MakeDynamicControllerContext()));
+    EXPECT_EQ(reconfigureCount, 2);
+    auto error = controller->GetStatus();
+    ASSERT_TRUE(error);
+    EXPECT_TRUE(error->FindMatching(TErrorCode(12345)));
 }
 
 TEST(TResourceBaseTest, RevisionStateFollowsDeliveredTarget)

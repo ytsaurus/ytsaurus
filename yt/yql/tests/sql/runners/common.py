@@ -1,16 +1,22 @@
 import codecs
 import os
 
-import pytest
 import yatest.common
 
-from yql_utils import get_gateway_cfg_suffix, get_gateway_cfg_patch, get_langver, get_table_clusters
-from test_utils import get_case_file
+from yql_utils import get_gateway_cfg_patch, get_langver, get_table_clusters, pytest_get_current_part
+from test_utils import get_case_file, pytest_generate_tests_for_run
 
 SUITES_PATH = 'yt/yql/tests/sql/suites'
 DATA_PATH = yatest.common.source_path(SUITES_PATH)
 
 DEFAULT_LANG_VER = '2025.01'
+
+
+def collect_tests(metafunc, test_file, suites=None):
+    current_part, part_count = pytest_get_current_part(test_file)
+    return pytest_generate_tests_for_run(
+        metafunc, currentPart=current_part, partsCount=part_count, data_path=DATA_PATH, suites=suites
+    )
 
 
 def table_attr_file(yqlrun_file):
@@ -41,11 +47,6 @@ def patch_cfg_file(data_path, suite, config):
     if patch_name:
         return os.path.join(data_path, suite, patch_name)
     return None
-
-
-def skip_if_non_trivial_gateway(what):
-    if get_gateway_cfg_suffix() != '' and what != 'Results':
-        pytest.skip('non-trivial gateways.conf')
 
 
 def iter_out_tables_for_canon(out_tables, tables_res):

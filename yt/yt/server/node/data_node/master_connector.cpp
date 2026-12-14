@@ -59,6 +59,8 @@
 
 #include <util/random/shuffle.h>
 
+#include <type_traits>
+
 namespace NYT::NDataNode {
 
 using namespace NCellMasterClient;
@@ -182,6 +184,9 @@ public:
         req->set_node_id(ToProto(nodeId));
 
         ComputeDataNodeStatistics(req->mutable_statistics());
+        if (cellTag == Bootstrap_->GetConnection()->GetPrimaryMasterCellTag()) {
+            Bootstrap_->GetMediumDirectoryManager()->PopulateMediumDirectoryFilter(req->mutable_medium_directory_filter());
+        }
 
         const auto& sessionManager = Bootstrap_->GetSessionManager();
         req->set_write_sessions_disabled(sessionManager->GetDisableWriteSessions());
@@ -273,6 +278,7 @@ public:
     TDataNodeTrackerServiceProxy::TReqFinalizeFullHeartbeatSessionPtr BuildFinalizeFullHeartbeatSessionRequest(
         TDataNodeTrackerServiceProxy proxy,
         TNodeId nodeId,
+        TCellTag cellTag,
         TRevision registrationRevision)
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
@@ -281,6 +287,9 @@ public:
         req->set_node_id(ToProto(nodeId));
 
         ComputeDataNodeStatistics(req->mutable_statistics());
+        if (cellTag == Bootstrap_->GetConnection()->GetPrimaryMasterCellTag()) {
+            Bootstrap_->GetMediumDirectoryManager()->PopulateMediumDirectoryFilter(req->mutable_medium_directory_filter());
+        }
 
         if (registrationRevision != NullRevision) {
             req->set_registration_revision(ToProto(registrationRevision));
@@ -306,6 +315,9 @@ public:
         ++SequenceNumber_;
 
         ComputeDataNodeStatistics(req->mutable_statistics());
+        if (cellTag == Bootstrap_->GetConnection()->GetPrimaryMasterCellTag()) {
+            Bootstrap_->GetMediumDirectoryManager()->PopulateMediumDirectoryFilter(req->mutable_medium_directory_filter());
+        }
 
         const auto& sessionManager = Bootstrap_->GetSessionManager();
         req->set_write_sessions_disabled(sessionManager->GetDisableWriteSessions());
@@ -449,6 +461,7 @@ public:
         const auto& connection = Bootstrap_->GetConnection();
         if (cellTag == connection->GetPrimaryMasterCellTag()) {
             ProcessHeartbeatResponseMediaInfo(response);
+            ProcessHeartbeatResponseWriteSessionRestrictions(response);
         }
     }
 
@@ -470,6 +483,8 @@ public:
         const auto& connection = Bootstrap_->GetConnection();
         if (cellTag == connection->GetPrimaryMasterCellTag()) {
             ProcessHeartbeatResponseMediaInfo(*result.FinalizeResponse);
+            ProcessHeartbeatResponseWriteSessionRestrictions(
+                static_cast<const TRspFinalizeFullHeartbeatSession&>(*result.FinalizeResponse));
         }
     }
 
@@ -583,9 +598,7 @@ public:
         const auto& connection = Bootstrap_->GetConnection();
         if (cellTag == connection->GetPrimaryMasterCellTag()) {
             ProcessHeartbeatResponseMediaInfo(response);
-
-            const auto& sessionManager = Bootstrap_->GetSessionManager();
-            sessionManager->SetDisableWriteSessions(response.disable_write_sessions() || Bootstrap_->IsDecommissioned());
+            ProcessHeartbeatResponseWriteSessionRestrictions(response);
         }
 
         if (response.schedule_validation_full_heartbeat_session()) {
@@ -1402,7 +1415,7 @@ private:
             .ValueOrThrow();
 
         // On the other hand, finalize request construction is lightweight.
-        auto finalizeRequest = BuildFinalizeFullHeartbeatSessionRequest(std::move(proxy), nodeId, registrationRevision);
+        auto finalizeRequest = BuildFinalizeFullHeartbeatSessionRequest(std::move(proxy), nodeId, cellTag, registrationRevision);
 
         BeforeFullHeartbeatInvoke();
 
@@ -1522,9 +1535,7 @@ private:
             registrationRevision);
 
         // For validation heartbeats chunk modifications can be enabled after request is built.
-        if (chunkMapGuard) {
-            chunkMapGuard.reset();
-        }
+        chunkMapGuard.reset();
 
         YT_TLOG_INFO("Sending incremental data node heartbeat to master")
             .With("CellTag", cellTag)
@@ -1938,6 +1949,45 @@ private:
 
         const auto& mediumUpdater = Bootstrap_->GetMediumUpdater();
         mediumUpdater->UpdateLocationMedia(response.medium_overrides());
+    }
+
+    template <class TResponse>
+    void ProcessHeartbeatResponseWriteSessionRestrictions(const TResponse& response)
+    {
+        YT_ASSERT_THREAD_AFFINITY(ControlThread);
+
+        static_assert(
+            std::is_same_v<TResponse, TRspFullHeartbeat> ||
+            std::is_same_v<TResponse, TRspFinalizeFullHeartbeatSession> ||
+            std::is_same_v<TResponse, TRspIncrementalHeartbeat>,
+            "TResponse must be either TRspFullHeartbeat, TRspFinalizeFullHeartbeatSession or TRspIncrementalHeartbeat");
+
+        const auto& sessionManager = Bootstrap_->GetSessionManager();
+        // COMPAT(evanevannnn)
+        if (!response.has_write_session_restrictions()) {
+            if constexpr (std::is_same_v<TResponse, TRspIncrementalHeartbeat>) {
+                sessionManager->SetDisableWriteSessions(
+                    response.disable_write_sessions() || Bootstrap_->IsDecommissioned());
+            }
+            return;
+        }
+
+        const auto& restrictions = response.write_session_restrictions();
+        sessionManager->SetDisableWriteSessions(
+            restrictions.disable_write_sessions() || Bootstrap_->IsDecommissioned());
+
+        if (Bootstrap_->IsDataNode()) {
+            THashSet<TChunkLocationUuid> restrictedLocationUuids;
+            for (const auto& protoUuid : restrictions.location_uuids_with_disabled_write_sessions()) {
+                restrictedLocationUuids.insert(FromProto<TChunkLocationUuid>(protoUuid));
+            }
+
+            const auto& chunkStore = Bootstrap_->GetChunkStore();
+            for (const auto& location : chunkStore->Locations()) {
+                location->SetWriteSessionsDisabled(
+                    restrictedLocationUuids.contains(location->GetUuid()));
+            }
+        }
     }
 
     TDataNodeDynamicConfigPtr GetNodeDynamicConfig() const

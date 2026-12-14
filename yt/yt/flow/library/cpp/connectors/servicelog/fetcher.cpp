@@ -3,7 +3,7 @@
 #include <yt/yt/flow/library/cpp/common/public.h>
 #include <yt/yt/flow/library/cpp/common/select_literals.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/ypath/rich.h>
 
@@ -144,8 +144,8 @@ public:
         , CurrentClient_(Clients_.begin())
         , ReadErrorState_(statusProfiler->ErrorState("/read"))
         , SupplementaryErrorState_(statusProfiler->ErrorState("/supplementary"))
-        , RowsCounter_(Profiler.Counter("/rows_fetched"))
-        , RetryableErrorsCounter_(Profiler.Counter("/retryable_errors"))
+        , RowsCounter_(Profiler.WithMemOnly().Counter("/rows_fetched"))
+        , RetryableErrorsCounter_(Profiler.WithMemOnly().Counter("/retryable_errors"))
     { }
 
     NTableClient::TTableSchemaPtr GetSchema() override

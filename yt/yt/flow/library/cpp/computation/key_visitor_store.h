@@ -79,6 +79,8 @@ public:
     {
         TKeyRange Range;
         std::vector<TIntervalSlot> Intervals;
+        bool EffectiveStarted = false;
+        bool InternalEffectiveStarted = false;
 
         //! Collapses Intervals to a single Pending interval over Range with the
         //! given FinalPass marker.
@@ -113,14 +115,16 @@ public:
     //! by the next Sync. PassStartedAt is preserved.
     void MarkCommitted(const TKeyRange& range);
 
-    //! Returns the next Pending sub-range to scan, or nullopt if every bucket is
-    //! fully covered. Round-robin across buckets, left-to-right inside each.
+    //! Returns an eligible Pending range, preferring existing scan fronts once
+    //! the configured target is met. Internal unfinished chunks take priority
+    //! over partition edges when their count meets the target. Buffered fronts
+    //! can temporarily leave no eligible range before the pass is committed.
     std::optional<TKeyRange> GetNextRange();
 
     //! Returns true if every interval in every bucket is Committed.
     bool IsAllCommitted() const;
 
-    //! Collapses every bucket to a single Pending interval (FinalPass=false).
+    //! Restores uniform Pending buckets (FinalPass=false).
     //! Test-only — production code uses StartNewPass.
     void Reset();
 
@@ -178,9 +182,14 @@ private:
     THashMap<std::pair<TKey, bool>, TKeyVisitorIntervalPtr> RemoteIntervals_;
 
     std::vector<TBucket> Buckets_;
+    int EffectiveStartedBucketCount_ = 0;
+    int InternalEffectiveStartedBucketCount_ = 0;
 
     //! Cursor for round-robin GetNextRange.
     int NextBucketIndex_ = 0;
+
+    void RefreshBucketState(TBucket* bucket);
+    void ResetBuckets(const std::vector<TKeyRange>& ranges, bool finalPass);
 
     //! Index of the first bucket whose Range contains |key|, or
     //! Buckets_.size() if |key| lies past every bucket.

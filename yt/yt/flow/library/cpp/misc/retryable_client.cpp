@@ -3,7 +3,7 @@
 
 #include "retryable_client_spec.h"
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/api/client.h>
 #include <yt/yt/client/api/rpc_proxy/helpers.h>
@@ -173,7 +173,7 @@ public:
     TRetryableClient(
         const NLogging::TLogger& logger,
         const TCommonStatePtr& state,
-        const std::string& component = "default")
+        const std::string& component = "/default")
         : IRetryableClient(state->UnderlyingClient)
         , Logger(logger)
         , Component_(component)

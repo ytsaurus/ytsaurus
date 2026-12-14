@@ -40,7 +40,10 @@ TProcessingMeter::TObservations TProcessingMeter::Collect(
     });
     TObservations result;
 
-    const auto& layout = committedState->ExecutionSpec->Layout;
+    const auto& execution = committedState->ExecutionSpec;
+    const auto& layout = execution->Layout;
+    const auto& pipelineSpec = execution->PipelineSpec->GetValue();
+    const bool windowMode = pipelineSpec->ExperimentalProgressMode == EProgressMode::InflightWindows;
     const auto& statuses = flowView->Feedback->PartitionJobStatuses;
     const auto observationNow = flowView->Feedback->UpdateTime;
     THashMap<TComputationId, TDuration> retentionPeriods;
@@ -135,20 +138,27 @@ TProcessingMeter::TObservations TProcessingMeter::Collect(
             accumulator.AllJobsHealthy = false;
             continue;
         }
-        if (!jobStatus->FromPartitionTraverseData || !jobStatus->FromPartitionTraverseData->Node) {
-            accumulator.AllJobsHealthy = false;
-            continue;
-        }
-
-        const auto& node = jobStatus->FromPartitionTraverseData->Node;
-        for (const auto& [streamId, stream] : node->Streams) {
-            if (!stream || !stream->InflightMetrics) {
-                continue;
+        auto addStreams = [&] (const auto& streams) {
+            for (const auto& [streamId, stream] : streams) {
+                if (!stream || !stream->InflightMetrics) {
+                    continue;
+                }
+                const auto& metrics = stream->InflightMetrics;
+                auto& streamAccumulator = accumulator.Streams[streamId];
+                streamAccumulator.ReadyCount.Add(metrics->ReadyCount);
+                streamAccumulator.OfferedCountRate.Add(metrics->OfferedCountPerSec);
             }
-            const auto& metrics = stream->InflightMetrics;
-            auto& streamAccumulator = accumulator.Streams[streamId];
-            streamAccumulator.ReadyCount.Add(metrics->ReadyCount);
-            streamAccumulator.OfferedCountRate.Add(metrics->OfferedCountPerSec);
+        };
+        if (windowMode) {
+            if (jobStatus->StreamReports.empty()) {
+                accumulator.AllJobsHealthy = false;
+            } else {
+                addStreams(jobStatus->StreamReports);
+            }
+        } else if (jobStatus->FromPartitionTraverseData && jobStatus->FromPartitionTraverseData->Node) {
+            addStreams(jobStatus->FromPartitionTraverseData->Node->Streams);
+        } else {
+            accumulator.AllJobsHealthy = false;
         }
     }
 

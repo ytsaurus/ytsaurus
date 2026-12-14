@@ -45,6 +45,10 @@ class ColumnSchema:
         aggregating function column name, for nonkey columns of dynamic tables
     :param expression:
         expression for computed column
+    :param max_inline_hunk_size:
+        maximum value size in bytes to store inline in this column
+    :param stable_name:
+        persistent column identity across renames, defaults to the column name
 
     See https://ytsaurus.tech/docs/en/user-guide/storage/static-schema
     """
@@ -58,6 +62,8 @@ class ColumnSchema:
         group: typing.Optional[str] = None,
         aggregate: typing.Optional[str] = None,
         expression: typing.Optional[str] = None,
+        max_inline_hunk_size: typing.Optional[int] = None,
+        stable_name: typing.Optional[str] = None,
     ):
 
         self.name = name
@@ -74,6 +80,8 @@ class ColumnSchema:
         self.expression = expression
         self.aggregate = aggregate
         self.lock = lock
+        self.max_inline_hunk_size = max_inline_hunk_size
+        self.stable_name = stable_name
 
     def to_yson_type(self):
         result = {
@@ -87,6 +95,8 @@ class ColumnSchema:
             ("lock", self.lock),
             ("aggregate", self.aggregate),
             ("expression", self.expression),
+            ("max_inline_hunk_size", self.max_inline_hunk_size),
+            ("stable_name", self.stable_name),
         ]:
             if v is not None:
                 result[k] = v
@@ -111,6 +121,8 @@ class ColumnSchema:
             group=obj.get("group"),
             aggregate=obj.get("aggregate"),
             expression=obj.get("expression"),
+            max_inline_hunk_size=obj.get("max_inline_hunk_size"),
+            stable_name=obj.get("stable_name"),
         )
 
     def __eq__(self, other):
@@ -126,6 +138,8 @@ class ColumnSchema:
                 schema.group,
                 schema.expression,
                 schema.aggregate,
+                schema.max_inline_hunk_size,
+                schema.stable_name if schema.stable_name is not None else schema.name,
             )
 
         return to_tuple(self) == to_tuple(other)
@@ -160,7 +174,9 @@ class TableSchema:
         columns: typing.Optional[typing.List[ColumnSchema]] = None,
         strict: typing.Optional[bool] = None,
         unique_keys: typing.Optional[bool] = None,
+        deleted_columns: typing.Optional[typing.List[str]] = None,
     ):
+        self.deleted_columns = list(deleted_columns or [])
         if columns is None:
             self.columns = []
         else:
@@ -254,12 +270,15 @@ class TableSchema:
             columns=new_columns,
             strict=self.strict,
             unique_keys=new_unique_keys,
+            deleted_columns=self.deleted_columns,
         )
 
     def to_yson_type(self):
         columns = yt.yson.to_yson_type([c.to_yson_type() for c in self.columns])
         columns.attributes["strict"] = self.strict
         columns.attributes["unique_keys"] = self.unique_keys
+        if self.deleted_columns:
+            columns.attributes["deleted_columns"] = [{"stable_name": name} for name in self.deleted_columns]
         return columns
 
     @classmethod
@@ -276,16 +295,26 @@ class TableSchema:
             kwargs["strict"] = attrs["strict"]
         if "unique_keys" in attrs:
             kwargs["unique_keys"] = attrs["unique_keys"]
+        if "deleted_columns" in attrs:
+            kwargs["deleted_columns"] = [column["stable_name"] for column in attrs["deleted_columns"]]
         return cls(columns, **kwargs)
 
     def is_empty_nonstrict(self):
-        return not self.strict and len(self.columns) == 0
+        return not self.strict and not self.columns and not self.deleted_columns
 
     def __eq__(self, other):
         if not isinstance(other, TableSchema):
             return False
-        return (self.columns, self.strict, self.unique_keys) == \
-            (other.columns, other.strict, other.unique_keys)
+        return (
+            self.columns == other.columns
+            and self.strict == other.strict
+            and self.unique_keys == other.unique_keys
+            and self.deleted_columns == other.deleted_columns
+        )
+
+    def __setstate__(self, state):
+        self.deleted_columns = []
+        self.__dict__.update(state)
 
     def __ne__(self, other):
         return not (self == other)

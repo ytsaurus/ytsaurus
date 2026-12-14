@@ -1146,7 +1146,8 @@ static int _write_element_to_buffer(PyObject* self, buffer_t buffer,
         {
             /* Binary */
             PyObject* subtype_object;
-            char subtype;
+            long subtype_long;
+            unsigned char subtype;
             const char* data;
             int size;
 
@@ -1155,11 +1156,13 @@ static int _write_element_to_buffer(PyObject* self, buffer_t buffer,
             if (!subtype_object) {
                 return 0;
             }
-            subtype = (char)PyLong_AsLong(subtype_object);
-            if (subtype == -1) {
+            subtype_long = PyLong_AsLong(subtype_object);
+            if (subtype_long == -1 && PyErr_Occurred()) {
                 Py_DECREF(subtype_object);
                 return 0;
             }
+            /* Subtype is 0-255, so a signed char would turn 255 into -1. */
+            subtype = (unsigned char)subtype_long;
             size = _downcast_and_check(PyBytes_Size(value), 0);
             if (size == -1) {
                 Py_DECREF(subtype_object);
@@ -1174,7 +1177,7 @@ static int _write_element_to_buffer(PyObject* self, buffer_t buffer,
                 if (!buffer_write_int32(buffer, other_size)) {
                     return 0;
                 }
-                if (!buffer_write_bytes(buffer, &subtype, 1)) {
+                if (!buffer_write_bytes(buffer, (const char*)&subtype, 1)) {
                     return 0;
                 }
             }
@@ -1182,7 +1185,7 @@ static int _write_element_to_buffer(PyObject* self, buffer_t buffer,
                 return 0;
             }
             if (subtype != 2) {
-                if (!buffer_write_bytes(buffer, &subtype, 1)) {
+                if (!buffer_write_bytes(buffer, (const char*)&subtype, 1)) {
                     return 0;
                 }
             }
@@ -2273,11 +2276,16 @@ static PyObject* get_value(PyObject* self, PyObject* name, const char* buffer,
 
                 unsigned char bson_type = (unsigned char)buffer[(*position)++];
 
-                size_t key_size = strlen(buffer + *position);
-                if (max < key_size) {
+                /* PYTHON-6256: Search for the key's NUL within the array's
+                 * remaining bytes rather than the outer document's, so keys
+                 * and values are bounded by the sub-document. */
+                const char* key = buffer + *position;
+                const char* key_end = memchr(key, 0, end - *position);
+                if (!key_end) {
                     Py_DECREF(value);
                     goto invalid;
                 }
+                size_t key_size = (size_t)(key_end - key);
                 /* just skip the key, they're in order. */
                 *position += (unsigned)key_size + 1;
                 if (Py_EnterRecursiveCall(" while decoding a list value")) {
@@ -2285,7 +2293,7 @@ static PyObject* get_value(PyObject* self, PyObject* name, const char* buffer,
                     goto invalid;
                 }
                 to_append = get_value(self, name, buffer, position, bson_type,
-                                      max - (unsigned)key_size, options, raw_array);
+                                      end - *position, options, raw_array);
                 Py_LeaveRecursiveCall();
                 if (!to_append) {
                     Py_DECREF(value);
@@ -2350,11 +2358,6 @@ static PyObject* get_value(PyObject* self, PyObject* name, const char* buffer,
             if (subtype == 3 || subtype == 4) {
                 PyObject* binary_value = NULL;
                 char uuid_rep = options->uuid_rep;
-
-                /* UUID should always be 16 bytes */
-                if (length != 16) {
-                    goto uuiderror;
-                }
 
                 PyObject* subtype_obj = PyLong_FromLong(subtype);
                 if (!subtype_obj) {
@@ -2432,6 +2435,9 @@ static PyObject* get_value(PyObject* self, PyObject* name, const char* buffer,
         }
     case 8:
         {
+            if (max < 1) {
+                goto invalid;
+            }
             char boolean_raw = buffer[(*position)++];
             if (0 == boolean_raw) {
                 value = Py_False;
@@ -2466,27 +2472,47 @@ static PyObject* get_value(PyObject* self, PyObject* name, const char* buffer,
             PyObject* pattern;
             int flags;
             size_t flags_length, i;
-            size_t pattern_length = strlen(buffer + *position);
-            if (pattern_length > BSON_MAX_SIZE || max < pattern_length) {
+            /* PYTHON-6110: Search for each NUL within the bytes remaining
+             * in the document rather than scanning the buffer. */
+            const char* start = buffer + *position;
+            const char* pattern_nul = memchr(start, 0, max);
+            if (!pattern_nul) {
+                goto invalid;
+            }
+            size_t pattern_length = (size_t)(pattern_nul - start);
+            if (pattern_length > BSON_MAX_SIZE) {
                 goto invalid;
             }
             pattern = PyUnicode_DecodeUTF8(
-                buffer + *position, pattern_length,
+                start, pattern_length,
                 options->unicode_decode_error_handler);
             if (!pattern) {
                 goto invalid;
             }
             *position += (unsigned)pattern_length + 1;
-            flags_length = strlen(buffer + *position);
+            start += pattern_length + 1;
+            /* PYTHON-6111: account for the pattern NUL consumed above so
+             * the flags terminator cannot overlap the document terminator. */
+            const char* flags_nul = memchr(start, 0, max - pattern_length - 1);
+            if (!flags_nul) {
+                Py_DECREF(pattern);
+                goto invalid;
+            }
+            flags_length = (size_t)(flags_nul - start);
             if (flags_length > BSON_MAX_SIZE ||
                     (BSON_MAX_SIZE - pattern_length) < flags_length) {
                 Py_DECREF(pattern);
                 goto invalid;
             }
-            if (max < pattern_length + flags_length) {
+            /* Validate the flags as UTF-8. */
+            PyObject* flags_str = PyUnicode_DecodeUTF8(
+                start, flags_length,
+                options->unicode_decode_error_handler);
+            if (!flags_str) {
                 Py_DECREF(pattern);
                 goto invalid;
             }
+            Py_DECREF(flags_str);
             flags = 0;
             for (i = 0; i < flags_length; i++) {
                 if (buffer[*position + i] == 'i') {

@@ -66,6 +66,83 @@ TEST(TFlowLayoutMutationTest, CreatePartition)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TEST(TFlowLayoutMutationTest, ResourceInstanceSnapshotsAndDeltas)
+{
+    auto state = New<TFlowState>();
+    auto control = New<TPersistedStateControl<std::string>>(New<TStorageHandler>());
+    state->AttachToControl(control);
+    control->Recover();
+    auto layout = state->ExecutionSpec->Layout;
+    auto follower = New<TFlowLayout>();
+    state->StartMutation();
+    auto instance = New<TResourceInstance>();
+    instance->ResourceInstanceId = TResourceInstanceId(TGuid::Create());
+    instance->ResourceId = TResourceId("resource");
+    instance->WorkerAddress = "worker";
+    instance->WorkerIncarnationId = TIncarnationId(TGuid::Create());
+    layout->ResourceInstances.emplace(instance->ResourceInstanceId, instance);
+    auto snapshot = layout->Clone();
+    snapshot->CreateSnapshot(false);
+    EXPECT_EQ(snapshot->ResourceInstances.size(), 1u);
+    state->CommitMutation();
+    follower->Apply(layout->Follow(TSequenceId(0)));
+    ASSERT_EQ(follower->ResourceInstances.size(), 1u);
+    EXPECT_EQ(follower->ResourceInstances.at(instance->ResourceInstanceId)->ResourceId, instance->ResourceId);
+    const auto additionVersion = layout->GetVersion();
+    state->StartMutation();
+    layout->ResourceInstances.erase(instance->ResourceInstanceId);
+    state->CommitMutation();
+    EXPECT_GT(layout->GetVersion(), additionVersion);
+    follower->Apply(layout->Follow(TSequenceId(additionVersion.Underlying())));
+    EXPECT_EQ(follower->ResourceInstances.size(), 0u);
+    EXPECT_EQ(snapshot->ResourceInstances.size(), 1u);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TFlowLayoutMutationTest, ExecutionSpecUpdateRejectsSupersededSnapshot)
+{
+    auto state = New<TFlowState>();
+    auto control = New<TPersistedStateControl<std::string>>(New<TStorageHandler>());
+    state->AttachToControl(control);
+    control->Recover();
+    auto layout = state->ExecutionSpec->Layout;
+    auto workerSpec = New<TExecutionSpec>();
+    auto instance = New<TResourceInstance>();
+    instance->ResourceInstanceId = TResourceInstanceId(TGuid::Create());
+    instance->ResourceId = TResourceId("resource");
+    instance->WorkerAddress = "worker";
+    instance->WorkerIncarnationId = TIncarnationId(TGuid::Create());
+    state->StartMutation();
+    layout->ResourceInstances.emplace(instance->ResourceInstanceId, instance);
+    state->CommitMutation();
+    auto snapshot = state->ExecutionSpec->Clone();
+    snapshot->CreateSnapshot();
+    const auto snapshotVersion = snapshot->Layout->GetVersion();
+
+    state->StartMutation();
+    layout->ResourceInstances.erase(instance->ResourceInstanceId);
+    auto replacement = CloneYsonStruct(instance);
+    replacement->ResourceInstanceId = TResourceInstanceId(TGuid::Create());
+    layout->ResourceInstances.emplace(replacement->ResourceInstanceId, replacement);
+    state->CommitMutation();
+
+    EXPECT_EQ(snapshot->Layout->GetVersion(), snapshotVersion);
+    EXPECT_TRUE(snapshot->Layout->ResourceInstances.contains(instance->ResourceInstanceId));
+    auto workerVersions = BuildExecutionSpecVersions(workerSpec);
+    EXPECT_THROW(PrepareExecutionSpecUpdate(snapshot, workerVersions), std::exception);
+
+    auto freshSnapshot = state->ExecutionSpec->Clone();
+    freshSnapshot->CreateSnapshot();
+    auto [update, rows] = PrepareExecutionSpecUpdate(freshSnapshot, workerVersions);
+    workerSpec = ApplyExecutionSpecUpdate(workerSpec, update, rows);
+    EXPECT_EQ(workerSpec->Layout->GetVersion(), freshSnapshot->Layout->GetVersion());
+    EXPECT_FALSE(workerSpec->Layout->ResourceInstances.contains(instance->ResourceInstanceId));
+    EXPECT_TRUE(workerSpec->Layout->ResourceInstances.contains(replacement->ResourceInstanceId));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 TEST(TFlowViewSerializeTest, RendersLayoutButKeepsDefaultEmpty)
 {
     auto flowState = New<TFlowState>();
@@ -384,6 +461,67 @@ TEST(TExecutionSpecEpochTest, RemainsPositivePastTheOld2038OverflowBoundary)
 TFlowViewPtr CreateSyncedFlowView()
 {
     return New<TFlowView>();
+}
+
+TEST(TFlowCoreTargetTest, FollowsExecutionSpecUpdates)
+{
+    auto controllerSpec = New<TExecutionSpec>();
+    auto workerSpec = New<TExecutionSpec>();
+    auto synchronize = [&] {
+        auto versions = ConvertTo<TExecutionSpecVersionsPtr>(ConvertToYsonString(BuildExecutionSpecVersions(workerSpec)));
+        auto [update, rows] = PrepareExecutionSpecUpdate(controllerSpec, versions);
+        update = ConvertTo<TExecutionSpecPtr>(ConvertToYsonString(update));
+        workerSpec = ApplyExecutionSpecUpdate(workerSpec, update, rows);
+    };
+
+    for (const auto& target : {"first-core-target", "second-core-target", ""}) {
+        controllerSpec->FlowCoreTarget->TrySetValue(TFlowCoreTarget(target), TestVersionProvider());
+        synchronize();
+        EXPECT_EQ(workerSpec->FlowCoreTarget->GetValue(), controllerSpec->FlowCoreTarget->GetValue());
+        EXPECT_EQ(workerSpec->FlowCoreTarget->GetVersion(), controllerSpec->FlowCoreTarget->GetVersion());
+
+        synchronize();
+        EXPECT_EQ(workerSpec->FlowCoreTarget->GetValue(), controllerSpec->FlowCoreTarget->GetValue());
+        EXPECT_EQ(workerSpec->FlowCoreTarget->GetVersion(), controllerSpec->FlowCoreTarget->GetVersion());
+    }
+}
+
+TEST(TExecutionSpecEpochTest, InputProgressFollowsHeartbeatsWithoutChangingEpoch)
+{
+    const TStreamId streamId("input");
+    auto controller = New<TExecutionSpec>();
+    auto worker = New<TExecutionSpec>();
+    const auto epoch = controller->GetEpoch();
+    auto heartbeat = [&] {
+        auto versions = ConvertTo<TExecutionSpecVersionsPtr>(ConvertToYsonString(BuildExecutionSpecVersions(worker)));
+        auto [update, rows] = PrepareExecutionSpecUpdate(controller, versions);
+        update = ConvertTo<TExecutionSpecPtr>(ConvertToYsonString(update));
+        worker = ApplyExecutionSpecUpdate(worker, update, rows);
+        EXPECT_EQ(controller->GetEpoch(), epoch);
+        EXPECT_EQ(worker->GetEpoch(), epoch);
+        EXPECT_EQ(BuildExecutionSpecVersions(worker)->GetEpoch(), epoch);
+        return update->InputStreamsProgress->GetVersion();
+    };
+
+    auto progress = New<TStreamProgress>();
+    progress->Epoch = epoch;
+    progress->State = EStreamState::Drained;
+    progress->SystemWatermark = TSystemTimestamp(10);
+    progress->EventWatermark = TSystemTimestamp(7);
+    ASSERT_TRUE(controller->InputStreamsProgress->TrySetValue({{streamId, progress}}, TestVersionProvider()));
+    EXPECT_EQ(heartbeat(), controller->InputStreamsProgress->GetVersion());
+    const auto& received = GetOrCrash(worker->InputStreamsProgress->GetValue(), streamId);
+    EXPECT_EQ(received->Epoch, epoch);
+    EXPECT_EQ(received->State, EStreamState::Drained);
+    EXPECT_EQ(received->SystemWatermark, TSystemTimestamp(10));
+    EXPECT_EQ(received->EventWatermark, TSystemTimestamp(7));
+
+    EXPECT_EQ(heartbeat(), TVersion(0));
+    EXPECT_TRUE(worker->InputStreamsProgress->GetValue().contains(streamId));
+
+    ASSERT_TRUE(controller->InputStreamsProgress->TrySetValue({}, TestVersionProvider()));
+    EXPECT_EQ(heartbeat(), controller->InputStreamsProgress->GetVersion());
+    EXPECT_TRUE(worker->InputStreamsProgress->GetValue().empty());
 }
 
 TEST(TFlowCoreTargetTest, EmptyTargetPasses)

@@ -21,13 +21,13 @@ public:
         const NStatisticPath::TStatisticPath& path) const;
 
     //! Returns space used in tmpfs volumes.
-    i64 GetAggregatedTmpfsUsage() const;
+    virtual i64 GetAggregatedTmpfsUsage() const;
 
     //! Returns |true| if |deviceId| is a device id of some tmpfs volume
     //! and |false| otherwise.
     bool IsTmpfsDevice(NFS::TDeviceId deviceId) const;
 
-    bool HasTmpfsVolumes() const;
+    virtual bool HasTmpfsVolumes() const;
 
 private:
     const TTmpfsManagerConfigPtr Config_;

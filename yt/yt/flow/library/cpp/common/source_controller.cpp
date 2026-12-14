@@ -1,7 +1,5 @@
 #include "source_controller.h"
 
-#include <yt/yt/flow/library/cpp/common/flow_view.h>
-
 namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////

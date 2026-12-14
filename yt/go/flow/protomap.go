@@ -71,6 +71,7 @@ func readProcessBatch(req *companion.TReqProcessBatch, job *Job) (*RequestRuntim
 
 	for _, watermark := range req.GetWatermarks() {
 		runtime.SetWatermark(watermark.GetStreamId(), watermark.GetWatermark())
+		runtime.SetSystemWatermark(watermark.GetStreamId(), watermark.GetSystemWatermark())
 	}
 
 	keySchema := job.GroupBySchema()
@@ -261,12 +262,14 @@ func visitFromProto(protoVisit *common.TVisit, keySchema Schema) (Visit, error) 
 		return Visit{}, xerrors.Errorf("visit %q key: %w", protoVisit.GetMessageId(), err)
 	}
 
-	return NewVisit(Meta{
+	visit := NewVisit(Meta{
 		ID:              protoVisit.GetMessageId(),
 		EventTimestamp:  protoVisit.GetEventTimestamp(),
 		SystemTimestamp: protoVisit.GetSystemTimestamp(),
 		StreamID:        string(protoVisit.GetStreamId()),
-	}, key), nil
+	}, key)
+	visit.TimestampUpperBound = protoVisit.TimestampUpperBound
+	return visit, nil
 }
 
 func groupToProto(result OutputGroup, streams StreamSpecs) (*companion.TResponseData_TGroup, error) {

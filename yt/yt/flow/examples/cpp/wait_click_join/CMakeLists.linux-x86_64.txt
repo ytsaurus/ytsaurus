@@ -38,7 +38,7 @@ target_link_libraries(yt-flow-examples-cpp-wait_click_join PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-wait_click_join-lib
   cpp-process_function-host

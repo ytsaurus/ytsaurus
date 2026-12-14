@@ -13,7 +13,7 @@ PEERDIR(
     yt/yt/core/https
     yt/yt/flow/library/cpp/common
     yt/yt/flow/library/cpp/connectors/common
-    yt/yt/flow/library/cpp/misc
+    yt/yt/flow/library/cpp/status_profiler
 )
 
 END()

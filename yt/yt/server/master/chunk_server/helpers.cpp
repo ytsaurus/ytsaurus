@@ -848,7 +848,6 @@ void AccumulateUniqueAncestorsStatistics(
     VisitUniqueAncestors(
         parent,
         [&] (TChunkTree* parent, TChunkTree* child) {
-            YT_VERIFY(parent->IsChunkList());
             auto* chunkList = parent->AsChunkList();
             ++mutableStatisticsDelta.Rank;
             chunkList->Statistics().Accumulate(mutableStatisticsDelta);
@@ -1089,7 +1088,6 @@ void VisitChunkTreeAndAncestors(TChunkTree* chunkTree, auto functor)
 
     while (!queue.Empty()) {
         chunkTree = queue.Pop();
-        functor(chunkTree);
 
         switch (chunkTree->GetType()) {
             case EObjectType::Chunk:
@@ -1650,9 +1648,11 @@ std::vector<TChunkReplicaDescriptor> GetChunkReplicaDescriptors(
 
 void SerializeMediumDirectory(
     NChunkClient::NProto::TMediumDirectory* protoMediumDirectory,
-    const IChunkManagerPtr& chunkManager)
+    const IChunkManagerPtr& chunkManager,
+    const NChunkClient::NProto::TMediumDirectoryFilter* filter,
+    const TNode* node)
 {
-    for (auto [mediumId, medium] : chunkManager->Media()) {
+    auto serializeMedium = [&] (TMedium* medium) {
         auto* protoMediumDescriptor = protoMediumDirectory->add_medium_descriptors();
 
         protoMediumDescriptor->set_index(medium->GetIndex());
@@ -1665,6 +1665,40 @@ void SerializeMediumDirectory(
             auto* s3Medium = medium->As<TS3Medium>();
             auto* s3MediumDescriptor = protoMediumDescriptor->mutable_s3_medium_descriptor();
             s3MediumDescriptor->set_config(ConvertToYsonString(s3Medium->Config()).AsStringBuf());
+        }
+    };
+
+    if (filter && !node) {
+        YT_TLOG_ALERT("Cannot filter medium directory without a node");
+    }
+
+    // COMPAT(aleksandra-zh): Older nodes do not provide a filter.
+    if (!filter || !node) {
+        for (auto [_, medium] : chunkManager->Media()) {
+            serializeMedium(medium);
+        }
+        return;
+    }
+
+    THashSet<int> mediumIndexes;
+    for (auto mediumIndex : filter->applied_medium_indexes()) {
+        mediumIndexes.insert(mediumIndex);
+    }
+    for (const auto& mediumName : filter->statically_initialized_media()) {
+        auto* medium = chunkManager->FindMediumByName(mediumName, /*throwOnInvalidId*/ false);
+        if (IsObjectAlive(medium)) {
+            mediumIndexes.insert(medium->GetIndex());
+        }
+    }
+    for (auto location : node->ChunkLocations()) {
+        if (const auto& mediumOverride = location->MediumOverride()) {
+            mediumIndexes.insert(mediumOverride->GetIndex());
+        }
+    }
+
+    for (auto mediumIndex : mediumIndexes) {
+        if (auto* medium = chunkManager->FindMediumByIndex(mediumIndex); IsObjectAlive(medium)) {
+            serializeMedium(medium);
         }
     }
 }
@@ -1697,7 +1731,7 @@ void SerializeLocationIndexes(
     }
 }
 
-i8 GetChunkShardIndex(TChunkId chunkId)
+int GetChunkShardIndex(TChunkId chunkId)
 {
     return GetShardIndex<ChunkShardCount>(chunkId);
 }
@@ -1706,7 +1740,7 @@ NRecords::TChunkReplicasKey BuildChunkReplicasRecordKey(TChunkId chunkId)
 {
     return NRecords::TChunkReplicasKey{
         .CellTag = CellTagFromId(chunkId),
-        .ShardIndex = GetChunkShardIndex(chunkId),
+        .ShardIndex = static_cast<i8>(GetChunkShardIndex(chunkId)),
         .ChunkId = chunkId,
     };
 }
@@ -1879,7 +1913,7 @@ int EncodeRepairQueueKey(int mediumIndex, int priority)
 
 std::pair<int, int> DecodeRepairQueueKey(int key)
 {
-    return std::make_pair(
+    return std::pair(
         key / RepairPriorityCount,      // mediumIndex
         key % RepairPriorityCount);     // priority
 }
@@ -1950,7 +1984,8 @@ TChunkSequoiaConfig GetChunkSequoiaConfig(TChunkId chunkId, const TDynamicSequoi
 
 bool IsReplicaDecommissioned(TChunkLocation* replica)
 {
-    return replica->GetNode()->IsDecommissioned();
+    return replica->IsDecommissioned() ||
+        replica->GetNode()->IsDecommissioned();
 }
 
 int ComputeReplicaDeficit(

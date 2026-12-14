@@ -7,7 +7,8 @@ from yt_commands import (
     sync_create_cells, sync_mount_table, sync_unmount_table, raises_yt_error,
     sync_reshard_table, insert_rows, lookup_rows, ls,
     build_snapshot, select_rows, update_nodes_dynamic_config,
-    create_area, start_transaction, commit_transaction, sync_flush_table, remount_table,
+    create_area, start_transaction, commit_transaction,
+    sync_flush_table, remount_table,
     get_singular_chunk_id, disable_tablet_cells_on_node, enable_tablet_cells_on_node,
     create_table_replica, alter_table_replica, mount_table, unmount_table,
     set_node_banned, trim_rows, generate_timestamp, exit_read_only,
@@ -1059,6 +1060,112 @@ class TestSmoothMovement(SmoothMovementBase):
         assert old_mount_revision < new_mount_revision
         assert old_mount_revision == old_logical_mount_revision
         assert old_logical_mount_revision == new_logical_mount_revision
+
+    @authors("sabdenovch")
+    def test_chunk_prolongation(self):
+        set("//sys/@config/chunk_manager/chunk_prolongator/enable", True)
+
+        sync_create_cells(2)
+        create("table", "//tmp/a", attributes={
+            "dynamic": True,
+            "schema": [
+                {"name": "key", "type": "int64", "sort_order": "ascending"},
+                {"name": "value", "type_v3": {"type_name": "list", "item": "int64"}},
+            ],
+            "mount_config": {
+                "enable_chunk_prolongation": True,
+            }
+        })
+        sync_mount_table("//tmp/a")
+        insert_rows("//tmp/a", [{"key": 0, "value": list(range(5))}])
+        sync_flush_table("//tmp/a")
+        initial_chunk_id = get("//tmp/a/@chunk_ids/0")
+        tablet_id = get("//tmp/a/@tablets/0/tablet_id")
+        source_cell_id = get(f"#{tablet_id}/@cell_id")
+
+        set("//tmp/a/@forced_compaction_revision", 1)
+        remount_table("//tmp/a")
+        wait(lambda: get("//tmp/a/@chunk_ids/0") != initial_chunk_id)
+
+        assert exists(f"#{initial_chunk_id}")
+
+        wait(lambda: [initial_chunk_id] == get(f"#{tablet_id}/orchid/prolonged_chunk_ids"))
+
+        target_cell_id = [c for c in ls("//sys/tablet_cells") if c != source_cell_id][0]
+        self._sync_move_tablet(tablet_id, target_cell_id)
+
+        prolonged_chunks_after = get(f"#{tablet_id}/orchid/prolonged_chunk_ids")
+        assert [initial_chunk_id] == prolonged_chunks_after
+
+        set("//tmp/a/@forced_compaction_revision", 1)
+        remount_table("//tmp/a")
+        wait(lambda: not exists(f"#{initial_chunk_id}"))
+        wait(lambda: initial_chunk_id not in get(f"#{tablet_id}/orchid/prolonged_chunk_ids"))
+
+    @authors("ifsmirnov")
+    @pytest.mark.parametrize("with_snapshot", [True, False])
+    @pytest.mark.parametrize("stage", [
+        "waiting_for_locks_before_activation",
+        "waiting_for_locks_before_switch",
+    ])
+    def test_abort_transactions_after_recovery(self, with_snapshot, stage):
+        source_cell_id, target_cell_id, blocker_cell_id = sync_create_cells(3)
+        update_nodes_dynamic_config({
+            "tablet_node": {
+                "smooth_movement_tracker": {
+                    "barrier_transaction_abort_delay": 600000,
+                },
+            },
+        })
+
+        self._create_sorted_table("//tmp/t")
+        self._create_sorted_table(
+            "//tmp/blocker",
+            mount_config={"testing": {"write_response_delay": 30000}},
+        )
+        sync_mount_table("//tmp/t", cell_id=source_cell_id)
+        sync_mount_table("//tmp/blocker", cell_id=blocker_cell_id)
+
+        source_address = get(f"#{source_cell_id}/@peers/0/address")
+        blocker_address = get(f"#{blocker_cell_id}/@peers/0/address")
+        assert source_address != blocker_address
+
+        helper = SmoothMovementHelper("//tmp/t", target_cell_id)
+        if stage == "waiting_for_locks_before_switch":
+            helper.start_forwarding_mutations()
+
+        tx_id = start_transaction(type="tablet", timeout=600000)
+        insert_rows("//tmp/t", [{"key": 1}], transaction_id=tx_id)
+        insert_rows("//tmp/blocker", [{"key": 1}], transaction_id=tx_id)
+        commit_rsp = commit_transaction(tx_id, return_response=True)
+
+        def _transaction_is_persistent(cell_id):
+            transaction = get(f"#{cell_id}/orchid/transactions").get(tx_id)
+            return (
+                transaction is not None and
+                not transaction["transient"] and
+                transaction["state"] == "active")
+
+        wait(lambda: _transaction_is_persistent(source_cell_id))
+        wait(lambda: _transaction_is_persistent(blocker_cell_id))
+
+        if stage == "waiting_for_locks_before_activation":
+            helper.start(stage)
+        else:
+            helper.advance_to_stage(stage)
+
+        assert helper.get_source_stage() == stage
+        assert _transaction_is_persistent(source_cell_id)
+        assert not commit_rsp.is_set()
+
+        self._restart_cell(source_cell_id, with_snapshot=with_snapshot)
+
+        wait(lambda: tx_id not in get(f"#{source_cell_id}/orchid/transactions"))
+        assert _transaction_is_persistent(blocker_cell_id)
+        assert not commit_rsp.is_set()
+
+        helper.finish()
+        assert lookup_rows("//tmp/t", [{"key": 1}]) == []
 
 
 ##################################################################

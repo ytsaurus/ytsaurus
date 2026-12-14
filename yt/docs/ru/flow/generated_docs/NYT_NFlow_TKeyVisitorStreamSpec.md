@@ -5,11 +5,20 @@
 
 #|
 || **Параметр** | **Описание** ||
-|| `names` | **Тип**: `std::optional<THashSet<std::string>>`
+|| `time_filter` | **Тип**: `NYT::TIntrusivePtr<`[NYT::NFlow::TKeyVisitorTimeFilterSpec](./all_yson_structs#NYT_NFlow_TKeyVisitorTimeFilterSpec)`>`
+Обходит состояния, чей timestamp в целых секундах не превышает выбранный watermark. Миллисекунды округляются вниз до целых секунд. Значение `null` эквивалентно нулю. Визитор вычисляет порог в начале обхода диапазона и применяет его ко всем страницам этого диапазона, в том числе при повторном чтении. По умолчанию учитываются входные потоки и источники computation независимо от `upstream_streams`.
+В финальном проходе визитор вычисляет порог по тому же правилу и завершает обход, не дожидаясь продвижения watermark.
+У каждого внешнего менеджера или joiner, который поставляет ключи, должна быть настроена `timestamp.column`. Необязательный `timestamp.format` поддерживает `seconds` (по умолчанию) и `milli_seconds`. Колонка должна иметь целый тип. Flow проверяет условие после чтения страницы. Лимит учитывает все прочитанные строки.
+Фильтрация внутренних состояний пока не поддерживается: state manager возвращает ошибку при их обходе с этим параметром. Задайте `names = []` и перечислите внешние источники в `external_names`.
+Например, `time_filter = {delay = "7d";}` выбирает состояния, чей timestamp отстаёт от минимального event watermark входов хотя бы на семь дней. ||
+|| `names` | **Тип**: `std::optional<THashSet<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`>>`
  ||
-|| `external_names` | **Тип**: `std::optional<THashSet<std::string>>`
+|| `external_names` | **Тип**: `std::optional<THashSet<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`>>`
  ||
-|| `upstream_streams` | **Тип**: `std::optional<THashSet<NYT::NFlow::TStrongIdentifierTypedef<NYT::NFlow::TStreamIdTag>>>`
+|| `weak_external_names` | **Тип**: `std::optional<THashSet<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`>>`
+Visitor-driven external-стейт-джойнеры, которые обходятся синхронно с visit-стримом, но ключей в него не поставляют: джойнер читается по тем же диапазонам, что и остальные источники, и его строка доступна в `ProcessVisit` для ключа визита, а ключ, который есть только в джойнере, визита не порождает (left join по ключам `names`/`external_names`).
+Не пересекается с `external_names`; ограничение «не более одного visit-стрима на джойнер» действует для обоих списков. ||
+|| `upstream_streams` | **Тип**: `std::optional<THashSet<`[NYT::NFlow::TStreamId](./all_yson_structs#NYT_NFlow_TStreamId)`>>`
 Перечисление входных и source-стримов компьютейшена, завершения которых ждёт визитор. Имеет смысл только при `finite=%true` (см. динамическую спеку): при `finite=%false` визитор не завершается никогда, и параметр ни на что не влияет.
 Если не задан — визитор ждёт все входные и source-стримы, то есть завершается вместе со всем входом компьютейшена.
 Сужать перечисление имеет смысл при циклической топологии: когда process function эмитит из `ProcessVisit` в output, который возвращается к тому же компьютейшену входным стримом. Такой стрим завершится только после того, как визитор перестанет обходить стейт, поэтому отслеживать его нельзя.

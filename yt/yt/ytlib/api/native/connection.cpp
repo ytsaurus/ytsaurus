@@ -31,6 +31,8 @@
 
 #include <yt/yt/ytlib/cypress_client/proto/rpc.pb.h>
 
+#include <yt/yt/ytlib/dynamic_table_access_log/access_logger.h>
+
 #include <yt/yt/ytlib/hive/config.h>
 #include <yt/yt/ytlib/hive/cell_directory.h>
 #include <yt/yt/ytlib/hive/cell_directory_synchronizer.h>
@@ -89,6 +91,8 @@
 
 #include <yt/yt/ytlib/sequoia_client/connection.h>
 
+#include <yt/yt/flow/library/cpp/client/controller_channel.h>
+
 #include <yt/yt/client/tablet_client/table_mount_cache.h>
 
 #include <yt/yt/client/api/sticky_transaction_pool.h>
@@ -137,6 +141,7 @@ using namespace NChaosClient;
 using namespace NChunkClient;
 using namespace NConcurrency;
 using namespace NDiscoveryClient;
+using namespace NDynamicTableAccessLog;
 using namespace NHiveClient;
 using namespace NHydra;
 using namespace NJobProberClient;
@@ -236,6 +241,12 @@ public:
         , TabletSyncReplicaCache_(New<TTabletSyncReplicaCache>())
         , BannedReplicaTrackerCache_(CreateBannedReplicaTrackerCache(StaticConfig_->BannedReplicaTrackerCache, Logger))
         , TableReplicaStatusCache_(CreateTableReplicaSynchronicityCache())
+        , FlowControllerChannelCache_(BIND([this] {
+            return New<NFlow::TControllerChannelCache>(
+                Config_.Acquire()->IdleChannelTtl,
+                GetInvoker(),
+                GetMemoryUsageTracker(EMemoryCategory::Rpc));
+        }))
         , QueryEvaluator_(BIND([this] {
             auto config = Config_.Acquire();
             return CreateEvaluator(config->QueryEvaluator);
@@ -256,6 +267,7 @@ public:
         , SignatureGenerator_(Options_.SignatureGenerator
             ? Options_.SignatureGenerator
             : GetDummySignatureGenerator())
+        , AccessLogger_(Options_.AccessLogger)
     { }
 
     void Initialize()
@@ -278,9 +290,7 @@ public:
             CreateCachingChannelFactory(
                 NRpc::NBus::CreateTcpBusChannelFactory(
                     config->BusClient,
-                    MemoryTracker_
-                        ? MemoryTracker_->WithCategory(EMemoryCategory::Rpc)
-                        : GetNullMemoryUsageTracker()),
+                    GetMemoryUsageTracker(EMemoryCategory::Rpc)),
                 config->IdleChannelTtl),
             config->TvmId,
             Options_.TvmService);
@@ -466,9 +476,7 @@ public:
         ChunkReplicaCache_ = CreateChunkReplicaCache(
             this,
             Profiler_.WithPrefix("/chunk_replica_cache"),
-            MemoryTracker_
-                ? MemoryTracker_->WithCategory(EMemoryCategory::ChunkReplicaCache)
-                : GetNullMemoryUsageTracker());
+            GetMemoryUsageTracker(EMemoryCategory::ChunkReplicaCache));
 
         SetupTvmIdSynchronization();
         SetupSequoiaConnectionSynchronization();
@@ -527,6 +535,11 @@ public:
         if (!ReplicationCardCache_) {
             THROW_ERROR_EXCEPTION("Replication card cache is not configured");
         }
+        return ReplicationCardCache_;
+    }
+
+    const IReplicationCardCachePtr& FindReplicationCardCache() override
+    {
         return ReplicationCardCache_;
     }
 
@@ -815,6 +828,18 @@ public:
     const IChannelFactoryPtr& GetChannelFactory() override
     {
         return ChannelFactory_;
+    }
+
+    IChannelPtr GetFlowControllerChannel(
+        const std::string& address,
+        const std::optional<std::string>& certificatePem) override
+    {
+        auto config = Config_.Acquire();
+        return FlowControllerChannelCache_->GetChannel(
+            address,
+            certificatePem,
+            config->BusClient,
+            config->IdleChannelTtl);
     }
 
     const IBlockCachePtr& GetBlockCache() override
@@ -1119,6 +1144,7 @@ private:
     const IBannedReplicaTrackerCachePtr BannedReplicaTrackerCache_;
     const ITableReplicaSynchronicityCachePtr TableReplicaStatusCache_;
 
+    const TLazyIntrusivePtr<NFlow::TControllerChannelCache> FlowControllerChannelCache_;
     const TLazyIntrusivePtr<IEvaluator> QueryEvaluator_;
     const TLazyIntrusivePtr<IColumnEvaluatorCache> ColumnEvaluatorCache_;
     const TLazyIntrusivePtr<IExpressionEvaluatorCache> ExpressionEvaluatorCache_;
@@ -1184,9 +1210,18 @@ private:
 
     TAtomicIntrusivePtr<ISignatureGenerator> SignatureGenerator_;
 
+    const IAccessLoggerPtr AccessLogger_;
+
     NSequoiaClient::ISequoiaConnectionPtr SequoiaConnection_;
 
     std::atomic<bool> Terminated_ = false;
+
+    IMemoryUsageTrackerPtr GetMemoryUsageTracker(EMemoryCategory category) const
+    {
+        return MemoryTracker_
+            ? MemoryTracker_->WithCategory(category)
+            : GetNullMemoryUsageTracker();
+    }
 
     IChannelPtr CreateCypressChannelOrThrow(
         const IChannelPtr& cypressProxyChannel,
@@ -1239,6 +1274,9 @@ private:
             .BeginMap()
                 .Item("static_config").Value(StaticConfig_)
                 .Item("dynamic_config").Value(Config_.Acquire())
+                .Item("clock_manager").Do([this] (TFluentAny fluent) {
+                    ClockManager_->BuildOrchid(fluent);
+                })
                 .Item("master_cache")
                     .BeginMap()
                         .Item("enabled").Value(hasMasterCache)
@@ -1450,7 +1488,7 @@ private:
         auto config = Config_.Acquire();
         auto tvmService = Options_.TvmService;
         if (!tvmService) {
-            tvmService = TNativeAuthenticationManager::Get()->GetTvmService();
+            tvmService = TNativeAuthenticationManager::Get()->TryGetTvmService();
         }
         if (!tvmService) {
             return;
@@ -1575,6 +1613,12 @@ private:
     void SetSignatureGenerator(ISignatureGeneratorPtr signatureGenerator) override
     {
         SignatureGenerator_.Store(signatureGenerator);
+    }
+
+    const IAccessLoggerPtr& TryGetAccessLoggerIfEnabled() override
+    {
+        static const IAccessLoggerPtr NullAccessLogger;
+        return AccessLogger_ && AccessLogger_->IsEnabled() ? AccessLogger_ : NullAccessLogger;
     }
 
     void SetupSequoiaConnectionSynchronization()
@@ -1756,9 +1800,14 @@ TFuture<IConnectionPtr> InsistentGetRemoteConnection(
     }();
 
     return waitDone.Apply(BIND([
-            connection = std::move(connection),
+            weakConnection = MakeWeak(connection),
             clusterName = std::move(clusterName)
         ] {
+            auto connection = weakConnection.Lock();
+            if (!connection) {
+                THROW_ERROR_EXCEPTION("Connection has been destroyed while resolving remote cluster %Qv",
+                    clusterName);
+            }
             return connection->GetClusterDirectory()->GetConnectionOrThrow(clusterName);
         }));
 }

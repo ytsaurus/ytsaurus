@@ -34,6 +34,8 @@
 
 #include <library/cpp/yt/memory/atomic_intrusive_ptr.h>
 
+#include <library/cpp/yt/system/atomic_object.h>
+
 namespace NYT::NJobProxy {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -167,7 +169,11 @@ private:
     NApi::NNative::IClientPtr Client_;
 
     NConcurrency::TPeriodicExecutorPtr HeartbeatExecutor_;
+    TFuture<void> LastHeartbeatFuture_ = OKFuture;
     NConcurrency::TPeriodicExecutorPtr MemoryWatchdogExecutor_;
+    TFuture<void> LastResourceUpdateFuture_ = OKFuture;
+
+    TAtomicObject<TFuture<void>> AbortFuture_;
 
     TDuration RefCountedTrackerLogPeriod_;
     TInstant LastRefCountedTrackerLogTime_;
@@ -244,7 +250,7 @@ private:
 
     IJobPtr CreateBuiltinJob();
 
-    void UpdateResourceUsage();
+    TFuture<void> UpdateResourceUsage();
 
     void OnSpawned();
     void OnArtifactsPrepared();
@@ -291,6 +297,7 @@ private:
     void FillStderrResult(NControllerAgent::NProto::TJobResult* jobResult);
 
     void Abort(EJobProxyExitCode exitCode);
+    void DoAbort(EJobProxyExitCode exitCode);
 
     void LogSystemStats() const;
 

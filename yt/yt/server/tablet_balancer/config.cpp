@@ -127,6 +127,9 @@ void TTabletBalancerDynamicConfig::Register(TRegistrar registrar)
             return throttler;
         });
 
+    registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
+        .DefaultNew();
+
     registrar.Postprocessor([] (TThis* config) {
         if (config->Schedule.IsEmpty()) {
             THROW_ERROR_EXCEPTION("Schedule cannot be empty");

@@ -57,6 +57,7 @@ target_sources(server-controller_agent-controllers PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/server/controller_agent/controllers/job_helpers.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/controller_agent/controllers/job_memory.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/controller_agent/controllers/job_splitter.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/controller_agent/controllers/journal_nbd_spec.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/controller_agent/controllers/helpers.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/controller_agent/controllers/input_transaction_manager.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/controller_agent/controllers/input_manager.cpp
@@ -69,6 +70,7 @@ target_sources(server-controller_agent-controllers PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/server/controller_agent/controllers/push_based_shuffle_job_spec.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/controller_agent/controllers/remote_copy_controller.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/controller_agent/controllers/sink.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/controller_agent/controllers/slow_start_manager.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/controller_agent/controllers/sort_controller.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/controller_agent/controllers/sorted_controller.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/controller_agent/controllers/spec_manager.cpp
@@ -77,5 +79,6 @@ target_sources(server-controller_agent-controllers PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/server/controller_agent/controllers/task.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/controller_agent/controllers/unordered_controller.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/controller_agent/controllers/vanilla_controller.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/controller_agent/controllers/journal_nbd_helpers_dummy.cpp
 )
 

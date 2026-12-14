@@ -37,7 +37,7 @@ public:
 
     bool ShouldDistributeFreeVolumeAmongChildren() const override;
 
-    bool ShouldComputePromisedGuaranteeFairShare() const override;
+    bool IsPromisedGuaranteeFairShareComputationEnabled() const override;
 
     bool IsPriorityStrongGuaranteeAdjustmentEnabled() const override;
 

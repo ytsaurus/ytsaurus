@@ -3,6 +3,7 @@
 #include <yql/essentials/utils/log/log_component.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <util/system/tempfile.h>
 
 
 using namespace NYql;
@@ -13,6 +14,8 @@ Y_UNIT_TEST_SUITE(TConfigTest)
         TVector<TString> args = {
             "w.User=jamel",
             "w.Inspector.Hosts=host1,host2,host3",
+            "w.Qt.CoreTaskHost=2001:db8::1",
+            "w.Qt.DqGrpcHost=2001:db8::2",
             "w.Server.PortStart=7001",
             "w.Server.PortFinish=8001",
             "w.Executor.LoadUdfsDir=/some/path/to/udfs",
@@ -43,6 +46,9 @@ Y_UNIT_TEST_SUITE(TConfigTest)
         UNIT_ASSERT_STRINGS_EQUAL(hosts.Get(1), "host2");
         UNIT_ASSERT_STRINGS_EQUAL(hosts.Get(2), "host3");
 
+        UNIT_ASSERT_STRINGS_EQUAL(w.GetQt().GetCoreTaskHost(), "2001:db8::1");
+        UNIT_ASSERT_STRINGS_EQUAL(w.GetQt().GetDqGrpcHost(), "2001:db8::2");
+
         UNIT_ASSERT_EQUAL(w.GetServer().GetPortStart(), 7001);
         UNIT_ASSERT_EQUAL(w.GetServer().GetPortFinish(), 8001);
 
@@ -67,6 +73,23 @@ Y_UNIT_TEST_SUITE(TConfigTest)
         const auto& g = config.Gateways;
 
         UNIT_ASSERT_STRINGS_EQUAL(g.GetYt().GetMrJobBin(), "");
+    }
+
+    Y_UNIT_TEST(WorkerAndResolverIdentitySurviveQtConfigParsing) {
+        TTempFileHandle file;
+        TMainConfig config(true);
+        const char* args[] = {"worker", "--cfg", file.Name().c_str(), "--role", "forker",
+            "w.User=yqlworker", "w.Group=yqlworker",
+            "w.Executor.UdfResolverUser=udfresolver",
+            "w.Executor.UdfResolverGroup=udfresolver", nullptr};
+        config.ParseFromCommandLineArgs(std::size(args) - 1, args);
+        for (int parse = 0; parse < 2; ++parse) {
+            UNIT_ASSERT_VALUES_EQUAL(config.Worker.GetUser(), "yqlworker");
+            UNIT_ASSERT_VALUES_EQUAL(config.Worker.GetGroup(), "yqlworker");
+            UNIT_ASSERT_VALUES_EQUAL(config.Worker.GetExecutor().GetUdfResolverUser(), "udfresolver");
+            UNIT_ASSERT_VALUES_EQUAL(config.Worker.GetExecutor().GetUdfResolverGroup(), "udfresolver");
+            config.ParseAgain();
+        }
     }
 
     Y_UNIT_TEST(Components) {

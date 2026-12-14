@@ -455,12 +455,12 @@ Two limits apply when viewing a table in the web UI:
 #|
 || **Limit** | **When it applies** | **Value** ||
 || Cell data loading limit | When opening a table, as the UI loads the values of all cells on the page | 1 KiB by default, up to 64 KiB. Can be [changed](*cell-size-limit-settings) ||
-|| Media preview limit | When clicking the preview button ![eye icon](../../../../images/table-cell-preview-icon.svg "preview" =16x), as the UI loads a single value in full | 16 MiB. Cannot be changed ||
+|| Media preview limit | When clicking the preview button ![eye icon](../../../../images/table-cell-preview-icon.svg "preview"){width=16}, as the UI loads a single value in full | 16 MiB. Cannot be changed ||
 |#
 
 **Cell data loading limit.** The web UI limits the amount of data downloaded from each table cell to avoid loading large values into memory along with the entire page. By default, this limit is 1 KiB and applies to all values, including Base64 strings.
 
-If the size of a Base64 string exceeds the current cell data loading limit, the UI receives only part of the value, marks it as incomplete, and displays a preview button ![eye icon](../../../../images/table-cell-preview-icon.svg "preview" =16x) in the cell. To view the image, click this button:
+If the size of a Base64 string exceeds the current cell data loading limit, the UI receives only part of the value, marks it as incomplete, and displays a preview button ![eye icon](../../../../images/table-cell-preview-icon.svg "preview"){width=16} in the cell. To view the image, click this button:
 
 {% if audience == "internal" %}
 
@@ -482,7 +482,7 @@ If there is no preview button, the absence of the image or audio is not caused b
 
 {% endnote %}
 
-Thus, media data within the cell limit (1 KiB by default, up to 64 KiB) is displayed immediately; data above the cell limit and up to 16 MiB is displayed after you click the preview button ![eye icon](../../../../images/table-cell-preview-icon.svg "preview" =16x); and data larger than 16 MiB is not displayed.
+Thus, media data within the cell limit (1 KiB by default, up to 64 KiB) is displayed immediately; data above the cell limit and up to 16 MiB is displayed after you click the preview button ![eye icon](../../../../images/table-cell-preview-icon.svg "preview"){width=16}; and data larger than 16 MiB is not displayed.
 
 #### Example {#schema_tagged_media_example}
 

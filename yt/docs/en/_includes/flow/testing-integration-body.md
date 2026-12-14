@@ -13,7 +13,7 @@ Use these principles when writing integration tests for pipelines:
 * Prepare the environment with the same code you use in production:
   * Test the same pipeline binary that will run in production.
   * Generate pipeline specs with the same code that generates them for production.
-{% if audience == "internal" %}  * Use the production binary [YtSync]({{yt-sync-docs}}/), which includes a dedicated stage for tests.{% endif %}
+{% if audience == "internal" %}  * Use the production binary [YtSync](../../../ru/pando/index.md), which includes a dedicated stage for tests.{% endif %}
   * If input/output data require non-trivial serialization/parsing, implement this logic with code shared with production.
 * Use the [shared test framework]({{source-root}}/yt/yt/flow/library/python/integration_test_base) (a `README.md` is available).
 * Implement a failover test.
@@ -29,7 +29,7 @@ Use these principles when writing integration tests for pipelines:
 
 ## YtSync in tests {#yt-sync}
 
-Run [YtSync]({{yt-sync-docs}}/) in user tests via the test framework’s `run_yt_sync_ensure` method, as shown in the [example]({{source-root}}/yt/yt/flow/examples/cpp/wait_click_join/test/test_wait_click_join.py#L142). This method starts the YtSync executable with parameters that improve YtSync’s efficiency and with the required environment variables. Running YtSync via `yatest.common.execute` is also allowed, but avoid this option unless necessary.
+Run [YtSync](../../../ru/pando/index.md) in user tests via the test framework’s `run_yt_sync_ensure` method, as shown in the [example]({{source-root}}/yt/yt/flow/examples/cpp/wait_click_join/test/test_wait_click_join.py#L142). This method starts the YtSync executable with parameters that improve YtSync’s efficiency and with the required environment variables. Running YtSync via `yatest.common.execute` is also allowed, but avoid this option unless necessary.
 
 If a pipeline exists solely for tests to validate some YT Flow functionality, use the _built-in_ YtSync, as shown in the [example]({{source-root}}/yt/yt/flow/tests/flow_execute/test_flow_execute.py#L33).
 

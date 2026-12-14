@@ -82,6 +82,7 @@ private:
 
     //! CLI flag: validate the spec and exit.
     bool ValidateOnly_ = false;
+    bool DumpConfig_ = false;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

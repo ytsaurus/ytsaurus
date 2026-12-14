@@ -42,6 +42,7 @@ target_sources(cpp-monlib-encode PRIVATE
   ${PROJECT_SOURCE_DIR}/library/cpp/monlib/encode/encoder.cpp
   ${PROJECT_SOURCE_DIR}/library/cpp/monlib/encode/encoder_state.cpp
   ${PROJECT_SOURCE_DIR}/library/cpp/monlib/encode/format.cpp
+  ${PROJECT_SOURCE_DIR}/library/cpp/monlib/encode/varint.cpp
   ${PROJECT_BINARY_DIR}/library/cpp/monlib/encode/encoder_state_enum.h_serialized.h
 )
 

@@ -653,7 +653,7 @@ private:
             ysonType = ParseEnum<NYson::EYsonType>(ConvertStringObjectToString(arg));
         }
 
-        int indent = NYson::TYsonWriter::DefaultIndent;
+        int indent = NYson::TBufferedYsonWriter::DefaultIndent;
         const int maxIndentValue = 128;
 
         if (HasArgument(args, kwargs, "indent")) {
@@ -778,9 +778,10 @@ private:
         } else {
             TString result;
             TStringOutput outputStream(result);
-            TYsonWriter writer(&outputStream, ysonFormat);
+            TBufferedYsonWriter writer(&outputStream, ysonFormat);
 
             ParseProtobuf(&writer, &inputStream, messageType, options);
+            writer.Flush();
             return Py::ConvertToPythonString(result);
         }
     }

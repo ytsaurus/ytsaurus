@@ -12,6 +12,7 @@ PEERDIR(
     yt/yt/flow/library/cpp/resources
     yt/yt/client/cache
     yt/yt/flow/library/cpp/file_storage
+    yt/yt/flow/library/cpp/status_profiler
     library/cpp/yt/memory
     library/cpp/yt/threading
 )

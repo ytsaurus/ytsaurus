@@ -4,12 +4,17 @@
 
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/resources/resource_base.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/core/concurrency/public.h>
 #include <yt/yt/core/misc/config.h>
 #include <yt/yt/core/ytree/yson_struct.h>
 
 #include <library/cpp/yt/system/spin_lock.h>
+
+#include <util/folder/fwd.h>
+
+#include <memory>
 
 namespace NYT::NFlow::NCompanion {
 
@@ -19,8 +24,16 @@ namespace NYT::NFlow::NCompanion {
 struct TCompanionManagerParameters
     : public NYTree::TYsonStruct
 {
-    //! Timeout for individual RPC calls to the companion process.
+    //! Timeout for a single control request.
     TDuration Timeout;
+
+    //! Timeout for a single ProcessBatch attempt.
+    TDuration ProcessBatchTimeout;
+
+    ECompanionTransport Transport = ECompanionTransport::Grpc;
+
+    //! Selects a Unix domain socket instead of TCP when Transport is YT RPC.
+    bool UseUnixDomainSocket = true;
 
     //! Exponential backoff options used when retrying failed companion requests.
     TExponentialBackoffOptions Backoff;
@@ -59,11 +72,6 @@ DEFINE_REFCOUNTED_TYPE(TCompanionManagerParameters);
 
 //! Resource that launches and supervises a companion process described by a
 //! language-agnostic entrypoint and exposes an RPC client to it.
-/*!
- *  Resolves the companion port from the singleton state, constructs a gRPC client
- *  bound to the local companion address, and launches and supervises the companion
- *  process with auto-restart and health-checks.
- */
 class TCompanionManager
     : public TResourceBase
 {
@@ -74,10 +82,12 @@ public:
 
     ~TCompanionManager() override;
 
-    //! Creates a new companion RPC client with the given status profiler.
-    ICompanionClientPtr CreateCompanionClient(IStatusProfilerPtr statusProfiler);
+    //! Creates a new companion RPC client reporting to |statusProfiler| and |profiler|.
+    ICompanionClientPtr CreateCompanionClient(
+        IStatusProfilerPtr statusProfiler,
+        NProfiling::TProfiler profiler);
 
-    //! Starts the companion process and waits for it to become ready.
+    //! Starts the companion process. Later calls reuse a pending or successful startup and retry a failed one.
     TFuture<void> Load(const THashMap<TResourceId, IResourcePtr>& dependencies) override;
 
     //! Returns the session of the most recently spawned companion process.
@@ -106,6 +116,8 @@ public:
      */
     void UnregisterLiveJob(const TJobId& jobId, const ICompanionClientPtr& client);
 
+    static TCompanionProxy CreateLoadedCompanionProxy(int port);
+
 protected:
     //! Creates the process manager responsible for spawning and supervising the companion.
     virtual TProcessManagerBasePtr CreateProcessManager();
@@ -114,13 +126,15 @@ protected:
     //! computation no longer exists in this worker process.
     void ReconcileJobs();
 
-    //! Companion config with port, monitoring port, cluster url and pipeline path.
+    const std::shared_ptr<TTempDir> SocketDirectory_;
+
+    //! Companion config with its RPC endpoint, monitoring port, cluster URL and pipeline path.
     const TCompanionExecutionConfigPtr CompanionConfig_;
 
     //! Full local address (host:port) used to connect to the companion process.
     const std::string CompanionAddress_;
 
-    //! gRPC client used to send requests to the companion process.
+    //! RPC client used to send requests to the companion process.
     ICompanionClientPtr CompanionClient_;
 
     //! Profiler scoped to this companion manager instance.
@@ -130,6 +144,11 @@ protected:
     TProcessManagerBasePtr ProcessManager_;
 
 private:
+    void ClaimPort();
+    void ReleasePort();
+
+    TFuture<void> LoadFuture_;
+
     struct TLiveJob
     {
         ICompanionClientPtr Client;

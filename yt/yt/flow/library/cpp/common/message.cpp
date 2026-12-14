@@ -72,13 +72,22 @@ void FromProto(
     const NProto::TMessage& protoMessage,
     const TStreamSpecsPtr& specStorage)
 {
+    FromProto(message, protoMessage, specStorage, protoMessage.payload());
+}
+
+void FromProto(
+    TMessage* message,
+    const NProto::TMessage& protoMessage,
+    const TStreamSpecsPtr& specStorage,
+    const TProtobufString& serializedPayload)
+{
     YT_VERIFY(specStorage);
 
     message->MessageId = TMessageId(protoMessage.message_id());
     message->SystemTimestamp = FromProto<TSystemTimestamp>(protoMessage.system_timestamp());
     message->AlignmentTimestamp = FromProto<TSystemTimestamp>(protoMessage.alignment_timestamp());
     message->EventTimestamp = FromProto<TSystemTimestamp>(protoMessage.event_timestamp());
-    message->Payload = FromProto<TPayload>(protoMessage.payload());
+    message->Payload = FromProto<TPayload>(serializedPayload);
 
     const auto streamSpecId = FromProto<TStreamSpecId>(protoMessage.stream_spec_id());
     auto info = specStorage->GetStreamIdAndSchema(streamSpecId);
@@ -201,10 +210,11 @@ TError DoValidateMessage(const TMessage& message, const TValidatePayloadOptions&
         return error;
     }
     if (options.ValidateValues) {
-        if (GetMessageByteSize(message) > NTableClient::MaxStringValueLength) {
+        const i64 limit = options.MaxLocalMessageByteSize.value_or(NTableClient::MaxStringValueLength);
+        if (GetMessageByteSize(message) > limit) {
             return TError("Message is too big: size %v, limit %v",
                 GetMessageByteSize(message),
-                NTableClient::MaxStringValueLength);
+                limit);
         }
     }
     return DoValidatePayload("message.Payload", message.Payload, "message.PayloadSchema", message.PayloadSchema, options);
@@ -282,12 +292,15 @@ const TMessageMeta& TOutputMessage::GetMeta() const
     return *this;
 }
 
-TOutputMessage::TOutputMessage(TMessage&& message, const TComputationStreamSpecStoragePtr& specStorage)
+TOutputMessage::TOutputMessage(
+    TMessage&& message,
+    const TComputationStreamSpecStoragePtr& specStorage,
+    std::optional<i64> maxLocalMessageByteSize)
     : TMessage(std::move(message))
     , ByteSize(GetMessageByteSize(*this))
 {
     YT_VERIFY(specStorage);
-    ValidateMessage(*this);
+    ValidateMessage(*this, {.MaxLocalMessageByteSize = maxLocalMessageByteSize});
     const auto expectedSchema = specStorage->GetSchema(StreamId);
     if (PayloadSchema.Get() != expectedSchema.Get() &&
         (!PayloadSchema || !expectedSchema || *PayloadSchema != *expectedSchema))

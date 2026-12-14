@@ -5,11 +5,20 @@ Source: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/librar
 
 #|
 || **Parameter** | **Description** ||
-|| `names` | **Type**: `std::optional<THashSet<std::string>>`
+|| `time_filter` | **Type**: `NYT::TIntrusivePtr<`[NYT::NFlow::TKeyVisitorTimeFilterSpec](./all_yson_structs#NYT_NFlow_TKeyVisitorTimeFilterSpec)`>`
+Visits states whose timestamp in whole seconds is at or below the selected watermark. Millisecond timestamps are rounded down to seconds. A `null` timestamp counts as zero. The visitor computes the cutoff when it starts scanning a range and reuses it for every page and retry in that range. By default the cutoff follows the computation's input and source streams, independently of `upstream_streams`.
+The final pass uses the same cutoff rule and completes without waiting for the watermark to advance.
+Each external manager or joiner that contributes keys must configure `timestamp.column`. The optional `timestamp.format` supports `seconds` (default) and `milli_seconds`. The column must have an integer type. Flow applies the filter after reading each page. The row limit counts all rows read.
+Filtering internal states is not supported yet: listing them with this option returns an error from the state manager. Set `names = []` and select external sources with `external_names`.
+For example, `time_filter = {delay = "7d";}` selects states at least seven days older than the minimum input event watermark. ||
+|| `names` | **Type**: `std::optional<THashSet<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`>>`
  ||
-|| `external_names` | **Type**: `std::optional<THashSet<std::string>>`
+|| `external_names` | **Type**: `std::optional<THashSet<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`>>`
  ||
-|| `upstream_streams` | **Type**: `std::optional<THashSet<NYT::NFlow::TStrongIdentifierTypedef<NYT::NFlow::TStreamIdTag>>>`
+|| `weak_external_names` | **Type**: `std::optional<THashSet<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`>>`
+Visitor-driven external-state joiners scanned in step with the visit stream without contributing keys: the joiner is read over the same key ranges as the other sources, so its row is available in `ProcessVisit` for the visit key, but a key present only in the joiner produces no visit (a left join against the keys of `names`/`external_names`).
+Must not overlap with `external_names`; the "at most one visit stream per joiner" rule covers both lists. ||
+|| `upstream_streams` | **Type**: `std::optional<THashSet<`[NYT::NFlow::TStreamId](./all_yson_structs#NYT_NFlow_TStreamId)`>>`
 List of the computation's input and source streams whose completion the visitor waits for. Only meaningful with `finite=%true` (see the dynamic spec): with `finite=%false` the visitor never finishes, so the parameter has no effect.
 When unset, the visitor waits for every input and source stream, that is, it finishes together with the whole input of the computation.
 Narrowing the list matters for a cyclic topology: when the process function emits from `ProcessVisit` into an output that comes back to the same computation as an input stream. Such a stream only ends once the visitor stops scanning the state, so it cannot be followed.

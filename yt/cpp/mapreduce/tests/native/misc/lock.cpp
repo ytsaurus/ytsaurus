@@ -4,12 +4,14 @@
 
 #include <library/cpp/testing/gtest/gtest.h>
 
+#include <atomic>
+
 using namespace NYT;
 using namespace NYT::NTesting;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST(Lock, TestNonwaitableLock)
+TEST(TLockTest, NonwaitableLock)
 {
     TTestFixture fixture;
     auto client = fixture.GetClient();
@@ -32,7 +34,7 @@ TEST(Lock, TestNonwaitableLock)
     );
 }
 
-TEST(Lock, TestWaitableOption)
+TEST(TLockTest, WaitableOption)
 {
     TTestFixture fixture;
     auto client = fixture.GetClient();
@@ -53,7 +55,7 @@ TEST(Lock, TestWaitableOption)
     EXPECT_EQ(getLockState(), "acquired");
 }
 
-TEST(Lock, TestWait)
+TEST(TLockTest, Wait)
 {
     TZeroWaitLockPollIntervalGuard g;
 
@@ -72,7 +74,7 @@ TEST(Lock, TestWait)
     lockAcquired.GetValue(TDuration::MilliSeconds(500));
 }
 
-TEST(Lock, TestBrokenWait)
+TEST(TLockTest, BrokenWait)
 {
     TZeroWaitLockPollIntervalGuard g;
 
@@ -93,7 +95,7 @@ TEST(Lock, TestBrokenWait)
     EXPECT_THROW(lockAcquired.GetValue(), TErrorResponse);
 }
 
-TEST(Lock, TestChildKey)
+TEST(TLockTest, ChildKey)
 {
     TTestFixture fixture;
     auto client = fixture.GetClient();
@@ -147,7 +149,7 @@ TEST(Lock, TestChildKey)
     tx2->Set(workingDir + "/map-node/child2", 22);
 }
 
-TEST(Lock, TestAttributeKey)
+TEST(TLockTest, AttributeKey)
 {
     TTestFixture fixture;
     auto client = fixture.GetClient();
@@ -187,21 +189,53 @@ TEST(Lock, TestAttributeKey)
         TErrorResponse);
 }
 
-TEST(Lock, TestGetLockedNodeId)
+TEST(TLockTest, GetLockedNodeId)
 {
-    TTestFixture fixture;
+    class TCountingRetryConfigProvider
+        : public IRetryConfigProvider
+    {
+    public:
+        std::atomic<int> RequestCount = 0;
+
+        TRetryConfig CreateRetryConfig() override
+        {
+            ++RequestCount;
+            return {};
+        }
+    };
+
+    auto counter = MakeIntrusive<TCountingRetryConfigProvider>();
+    TTestFixture fixture(TCreateClientOptions().RetryConfigProvider(counter));
     auto client = fixture.GetClient();
-    auto workingDir = fixture.GetWorkingDir();
+    auto path = fixture.GetWorkingDir() + "/node_for_lock";
+    auto batchPath = fixture.GetWorkingDir() + "/node_for_batch_lock";
+    auto nodeId = client->Create(path, NT_TABLE);
+    auto batchNodeId = client->Create(batchPath, NT_TABLE);
 
-    client->Create(workingDir + "/node_for_lock", NT_TABLE);
-    auto tx = client->StartTransaction();
-    auto lock = tx->Lock(workingDir + "/node_for_lock", ELockMode::LM_EXCLUSIVE, TLockOptions().Waitable(true));
-    auto expectedId = GetGuid(tx->Get(workingDir + "/node_for_lock/@id").AsString());
+    auto expectNodeId = [&] (const ILockPtr& lock, const TNodeId& expectedId, int expectedGetCount) {
+        EXPECT_NE(lock->GetId(), expectedId);
+        int before = counter->RequestCount.load();
+        EXPECT_EQ(lock->GetLockedNodeId(), expectedId);
+        EXPECT_EQ(counter->RequestCount.load() - before, expectedGetCount);
+    };
 
-    EXPECT_EQ(lock->GetLockedNodeId(), expectedId);
+    for (TStringBuf version : {"v3", "v4"}) {
+        SCOPED_TRACE(version.data());
+        auto tx = client->StartTransaction(TStartTransactionOptions().AutoPingable(false));
+        TConfigSaverGuard guard;
+        TConfig::Get()->ApiVersion = version;
+        auto lock = tx->Lock(path, LM_EXCLUSIVE, TLockOptions().Waitable(true));
+        auto batch = tx->CreateBatchRequest();
+        auto batchLock = batch->Lock(batchPath, LM_EXCLUSIVE);
+        batch->ExecuteBatch();
+
+        int expectedGetCount = version == "v3" && !UseRpcClient() ? 1 : 0;
+        expectNodeId(lock, nodeId, expectedGetCount);
+        expectNodeId(batchLock.GetValue(), batchNodeId, expectedGetCount);
+    }
 }
 
-TEST(Lock, TestUnlock)
+TEST(TLockTest, Unlock)
 {
     TTestFixture fixture;
     auto client = fixture.GetClient();

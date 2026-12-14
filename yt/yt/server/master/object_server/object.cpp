@@ -19,6 +19,9 @@
 
 #include <yt/yt/client/object_client/helpers.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
+
 #include <util/generic/algorithm.h>
 
 #include <library/cpp/yt/misc/tls.h>
@@ -44,6 +47,23 @@ constinit const auto Logger = ObjectServerLogger;
 ////////////////////////////////////////////////////////////////////////////////
 
 namespace NDetail {
+
+TVersionedObjectId GetVersionedObjectReferenceId(const TObject* object)
+{
+    return object && IsVersionedType(object->GetType())
+        ? object->As<TCypressNode>()->GetVersionedId()
+        : TVersionedObjectId(GetObjectId(object));
+}
+
+std::string FormatObjectId(const TObject* object)
+{
+    if (!object) {
+        return "<null>";
+    }
+    return IsVersionedType(object->GetType())
+        ? ToString(GetVersionedObjectReferenceId(object))
+        : ToString(object->GetId());
+}
 
 struct TThreadState
 {
@@ -245,13 +265,15 @@ int TEpochRefCounter::Increment(int delta)
     return result;
 }
 
-void TEpochRefCounter::Persist(const TStreamPersistenceContext& context)
+void TEpochRefCounter::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Persist;
-    Persist(context, ShardIndex_);
-    Persist(context, Value_);
-    Persist(context, Epoch_);
+    PHOENIX_REGISTER_FIELD(1, ShardIndex_);
+    PHOENIX_REGISTER_FIELD(2, Value_);
+    PHOENIX_REGISTER_FIELD(3, Epoch_);
 }
+
+PHOENIX_DEFINE_TYPE(TEpochRefCounter);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TEpochRefCounter);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -469,43 +491,32 @@ void TObject::CheckInvariants(TBootstrap* bootstrap) const
     }
 }
 
-void TObject::Save(NCellMaster::TSaveContext& context) const
+void TObject::RegisterMetadata(auto&& registrar)
 {
-    YT_VERIFY(!Flags_.Disposed);
-    using NYT::Save;
-    Save(context, RefCounter_);
-    Save(context, WeakRefCounter_);
-    Save(context, ImportRefCounter_);
-    Save(context, LifeStageVoteCount_);
-    Save(context, LifeStage_);
-    if (Attributes_) {
-        Save(context, true);
-        Save(context, *Attributes_);
-    } else {
-        Save(context, false);
-    }
-    Save(context, IsForeign());
-    Save(context, AttributeRevision_);
-    Save(context, ContentRevision_);
-}
+    registrar.BeforeSave([] (const TThis* this_, auto& /*context*/) {
+        YT_VERIFY(!this_->Flags_.Disposed);
+    });
 
-void TObject::Load(NCellMaster::TLoadContext& context)
-{
-    using NYT::Load;
-    Load(context, RefCounter_);
-    Load(context, WeakRefCounter_);
-    Load(context, ImportRefCounter_);
-    Load(context, LifeStageVoteCount_);
-    Load(context, LifeStage_);
-    if (Load<bool>(context)) {
-        Attributes_ = std::make_unique<TAttributeSet>();
-        Load(context, *Attributes_);
-    }
-    if (Load<bool>(context)) {
-        SetForeign();
-    }
-    Load(context, AttributeRevision_);
-    Load(context, ContentRevision_);
+    PHOENIX_REGISTER_FIELD(1, RefCounter_);
+    PHOENIX_REGISTER_FIELD(2, WeakRefCounter_);
+    PHOENIX_REGISTER_FIELD(3, ImportRefCounter_);
+    PHOENIX_REGISTER_FIELD(4, LifeStageVoteCount_);
+    PHOENIX_REGISTER_FIELD(5, LifeStage_);
+    PHOENIX_REGISTER_FIELD(6, Attributes_,
+        .template Serializer<TUniquePtrSerializer<>>());
+
+    registrar.PropertyField(
+        /*tag*/ 7,
+        "Foreign_",
+        &TThis::IsForeign,
+        [] (TThis* this_, bool foreign) {
+            if (foreign) {
+                this_->SetForeign();
+            }
+        })();
+
+    PHOENIX_REGISTER_FIELD(8, AttributeRevision_);
+    PHOENIX_REGISTER_FIELD(9, ContentRevision_);
 }
 
 void TObject::SaveEctoplasm(TStreamSaveContext& context) const
@@ -534,6 +545,9 @@ void TObject::LoadEctoplasm(TStreamLoadContext& context)
     Load(context, RopSanTag_);
 #endif
 }
+
+PHOENIX_DEFINE_TYPE(TObject);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TObject);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -657,7 +671,6 @@ NCellMaster::TBootstrap* GetBootstrap()
 void BeginEpoch()
 {
     VerifyAutomatonThreadAffinity();
-
 
     const auto* threadState = NDetail::GetThreadState();
     const auto& epochContext = threadState->EpochContext;

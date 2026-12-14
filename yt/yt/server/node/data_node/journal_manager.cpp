@@ -811,6 +811,9 @@ private:
             id,
             GetMultiplexedChangelogPath(id),
             /*meta*/ {},
+            // TODO(krock21): Propagate the actual multiplexed changelog workload
+            // descriptor instead of using the legacy UserBatch fallback.
+            TWorkloadDescriptor(EWorkloadCategory::UserBatch),
             config))
             .ValueOrThrow();
 
@@ -966,13 +969,11 @@ public:
         MultiplexedChangelogDispatcher_ = CreateFileChangelogDispatcher(
             Location_->GetIOEngine(),
             journalIndexMemoryTracker,
-            config->MultiplexedChangelog,
             "MFlush:" + Location_->GetId(),
             Location_->GetProfiler().WithPrefix("/multiplexed_changelogs"));
         SplitChangelogDispatcher_ = CreateFileChangelogDispatcher(
             Location_->GetIOEngine(),
             journalIndexMemoryTracker,
-            config->MultiplexedChangelog,
             "SFlush:" + Location_->GetId(),
             Location_->GetProfiler().WithPrefix("/split_changelogs"));
 
@@ -1005,9 +1006,6 @@ public:
 
     void Reconfigure(TJournalManagerConfigPtr config) override
     {
-        MultiplexedChangelogDispatcher_->Reconfigure(config->MultiplexedChangelog);
-        SplitChangelogDispatcher_->Reconfigure(config->MultiplexedChangelog);
-
         MultiplexedWriter_->Reconfigure(config->MultiplexedChangelog);
 
         Config_.Store(std::move(config));
@@ -1141,7 +1139,7 @@ private:
     IFileChangelogPtr DoCreateChangelog(
         TChunkId chunkId,
         bool enableMultiplexing,
-        const TWorkloadDescriptor& /*workloadDescriptor*/)
+        const TWorkloadDescriptor& workloadDescriptor)
     {
         IFileChangelogPtr changelog;
 
@@ -1155,6 +1153,7 @@ private:
                 /*id*/ -1,
                 fileName,
                 /*meta*/ {},
+                workloadDescriptor,
                 GetSplitChangelogConfig(enableMultiplexing)))
                 .ValueOrThrow();
         }

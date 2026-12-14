@@ -29,7 +29,9 @@ namespace NYql {
             ES_START_TRANSACTION,
             ES_START_TRANSACTION_RESPONSE,
 
-            ES_PRINT_JOB_STDERR
+            ES_PRINT_JOB_STDERR,
+            ES_MULTISET_ATTRIBUTES_NODE,
+            ES_MULTISET_ATTRIBUTES_NODE_RESPONSE
         };
     };
 } // namespace NYql

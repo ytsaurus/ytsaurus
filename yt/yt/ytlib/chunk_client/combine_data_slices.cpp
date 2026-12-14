@@ -102,7 +102,7 @@ std::vector<NYPath::TRichYPath> CombineDataSlices(
             });
 
         std::vector<TReadRange> ranges;
-        auto keyLength = dataSource->Schema()->ToComparator().GetLength();
+        auto keyLength = dataSource->Schema()->GetKeyColumnCount();
 
         int firstSlice = 0;
         while (firstSlice < std::ssize(tableSlices)) {

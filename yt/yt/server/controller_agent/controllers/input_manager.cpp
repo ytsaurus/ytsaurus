@@ -1181,6 +1181,11 @@ bool TInputManager::HasRowLevelAcl() const
     return AnyOf(InputTables_, [] (const auto& table) { return table->RowLevelAcl.has_value(); });
 }
 
+bool TInputManager::HasSkippedInputChunks() const
+{
+    return HasSkippedInputChunks_;
+}
+
 const std::vector<TInputTablePtr>& TInputManager::GetInputTables() const
 {
     return InputTables_;
@@ -1355,12 +1360,13 @@ void TInputManager::OnInputChunkUnavailable(TChunkId chunkId, TInputChunkDescrip
 
     switch (Host_->GetSpec()->UnavailableChunkTactics) {
         case EUnavailableChunkAction::Fail:
-            descriptor->State = EInputChunkState::Waiting;
+            MarkInputChunkWaiting(descriptor);
             Host_->OnOperationFailed(TError(NChunkClient::EErrorCode::ChunkUnavailable, "Input chunk %v is unavailable",
                 chunkId));
             break;
 
         case EUnavailableChunkAction::Skip: {
+            HasSkippedInputChunks_ = true;
             descriptor->State = EInputChunkState::Skipped;
             for (const auto& inputStripe : descriptor->InputStripes) {
                 auto& dataSlices = inputStripe->Stripe->DataSlices();
@@ -1368,15 +1374,16 @@ void TInputManager::OnInputChunkUnavailable(TChunkId chunkId, TInputChunkDescrip
                     std::remove_if(
                         dataSlices.begin(),
                         dataSlices.end(),
-                        [&] (TDataSlicePtr slice) {
-                            try {
+                        [&] (const TDataSlicePtr& slice) {
+                            if (slice->IsTrivial()) {
                                 return chunkId == slice->GetSingleUnversionedChunk()->GetChunkId();
-                            } catch (const std::exception& ex) {
-                                //FIXME(savrus) allow data slices to be unavailable.
-                                Host_->OnOperationFailed(TError(NChunkClient::EErrorCode::ChunkUnavailable, "Dynamic table chunk became unavailable")
-                                    .With(ex));
-                                return true;
                             }
+                            //FIXME(savrus) allow data slices to be unavailable.
+                            Host_->OnOperationFailed(TError(
+                                NChunkClient::EErrorCode::ChunkUnavailable,
+                                "Dynamic table chunk %v became unavailable",
+                                chunkId));
+                            return true;
                         }),
                     dataSlices.end());
 
@@ -1390,19 +1397,23 @@ void TInputManager::OnInputChunkUnavailable(TChunkId chunkId, TInputChunkDescrip
             break;
         }
 
-        case EUnavailableChunkAction::Wait: {
-            descriptor->State = EInputChunkState::Waiting;
-            for (auto& inputStripe : descriptor->InputStripes) {
-                if (inputStripe->WaitingChunkCount == 0) {
-                    inputStripe->Task->GetChunkPoolInput()->Suspend(inputStripe->Cookie);
-                }
-                ++inputStripe->WaitingChunkCount;
-            }
+        case EUnavailableChunkAction::Wait:
+            MarkInputChunkWaiting(descriptor);
             break;
-        }
 
         default:
             YT_ABORT();
+    }
+}
+
+void TInputManager::MarkInputChunkWaiting(TInputChunkDescriptor* descriptor)
+{
+    descriptor->State = EInputChunkState::Waiting;
+    for (const auto& inputStripe : descriptor->InputStripes) {
+        if (inputStripe->WaitingChunkCount == 0) {
+            inputStripe->Task->GetChunkPoolInput()->Suspend(inputStripe->Cookie);
+        }
+        ++inputStripe->WaitingChunkCount;
     }
 }
 
@@ -1683,6 +1694,8 @@ void TInputManager::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(6, InputHasOrderedDynamicStores_);
     PHOENIX_REGISTER_FIELD(7, Clusters_);
     PHOENIX_REGISTER_FIELD(8, ClusterResolver_);
+    PHOENIX_REGISTER_FIELD(9, HasSkippedInputChunks_,
+        .SinceVersion(ESnapshotVersion::PersistSkippedInputChunks));
 }
 
 PHOENIX_DEFINE_TYPE(TInputManager);

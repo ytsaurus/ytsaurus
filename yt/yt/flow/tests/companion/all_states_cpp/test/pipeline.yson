@@ -124,6 +124,7 @@
             "CompanionManager" = {
                 "resource_class_name" = "NYT::NFlow::NCompanion::TCompanionManager";
                 "parameters" = {
+                    "transport" = "yt_rpc";
                 };
                 "dependencies" = {};
             };

@@ -61,7 +61,7 @@ target_link_libraries(clickhouse_client_udf PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   essentials-public-udf
   public-udf-support
   contrib-libs-cctz
@@ -509,7 +509,7 @@ target_link_libraries(clickhouse_client_udf.global PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   essentials-public-udf
   public-udf-support
   contrib-libs-cctz

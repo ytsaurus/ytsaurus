@@ -13,16 +13,16 @@ The command supports three usage modes (determined by the set of filled fields):
 
 #|
 || **Parameter** | **Description** ||
-|| `computation_id` | **Type**: `std::optional<NYT::NFlow::TStrongIdentifierTypedef<NYT::NFlow::TComputationIdTag>>`
+|| `computation_id` | **Type**: `std::optional<`[NYT::NFlow::TComputationId](./all_yson_structs#NYT_NFlow_TComputationId)`>`
 ID of the Computation. Required for modes 1 and 2 (see the command description). ||
-|| `partition_id` | **Type**: `std::optional<NYT::TStrongTypedef<NYT::TGuid, NYT::NFlow::TPartitionIdTag, NYT::TStrongTypedefOptions{true}>>`
+|| `partition_id` | **Type**: `std::optional<`[NYT::NFlow::TPartitionId](./all_yson_structs#NYT_NFlow_TPartitionId)`>`
 Partition ID. Required for mode 3 (see the command description). ||
 || `key` | **Type**: `std::optional<NYT::NYson::TYsonString>`
 Key for point lookup (mode 2). Accepted in two forms:
 
 * **YSON Dict** `{column = value; ...}` &mdash; for each target table (`key_states` of the Computation and each table of the external_state_manager/joiner with its own `key_schema_override`) the dict is decomposed by its key schema; columns absent from the schema are ignored.
 * **YSON List** of positional values &mdash; passed to tables as-is, without adaptation to their schema. ||
-|| `name` | **Type**: `std::optional<std::string>`
+|| `name` | **Type**: `std::optional<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`>`
 Filter by exact state name; applies to all sections (key/partition/external). If set, only rows with this state name are returned in each section. ||
 || `target` | **Type**: [NYT::NFlow::EFlowStateTarget](./all_yson_structs#NYT_NFlow_EFlowStateTarget)
 **Default value**: `all`

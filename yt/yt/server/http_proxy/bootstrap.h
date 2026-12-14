@@ -12,6 +12,8 @@
 
 #include <yt/yt/ytlib/api/native/public.h>
 
+#include <yt/yt/ytlib/dynamic_table_access_log/public.h>
+
 #include <yt/yt/ytlib/misc/public.h>
 
 #include <yt/yt/client/driver/public.h>
@@ -104,6 +106,8 @@ private:
     const NConcurrency::IPollerPtr Poller_;
     const NConcurrency::IPollerPtr Acceptor_;
 
+    const NConcurrency::IThreadPoolPtr HeavyCommandThreadPool_;
+
     NMonitoring::IMonitoringManagerPtr MonitoringManager_;
     NHttp::IServerPtr MonitoringServer_;
     NHttp::IServerPtr MonitoringHttpsServer_;
@@ -146,6 +150,7 @@ private:
     NProfiling::TSolomonProxyPtr SolomonProxy_;
 
     IAccessCheckerPtr AccessChecker_;
+    NDynamicTableAccessLog::IAccessLoggerPtr AccessLogger_;
 
     INodeMemoryTrackerPtr MemoryUsageTracker_;
 

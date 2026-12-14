@@ -4,7 +4,7 @@
 
 #include <yt/yt/server/lib/hydra/public.h>
 
-#include <yt/yt/server/lib/rpc_proxy/public.h>
+#include <yt/yt/server/lib/api_service/public.h>
 
 #include <yt/yt/ytlib/sequoia_client/transaction_options.h>
 

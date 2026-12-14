@@ -9,6 +9,8 @@ PROTO_NAMESPACE(yt)
 
 SRCS(
     api/connection.cpp
+    api/internal_proxy/config.cpp
+    api/internal_proxy/export_queue.cpp
     api/native/backup_session.cpp
     api/native/bundle_controller_client_impl.cpp
     api/native/cell_commit_session.cpp
@@ -120,6 +122,7 @@ SRCS(
     chaos_client/banned_replica_tracker.cpp
     chaos_client/chaos_cell_channel_factory.cpp
     chaos_client/chaos_cell_directory_synchronizer.cpp
+    chaos_client/chaos_lease_pings_batcher.cpp
     chaos_client/chaos_lease_serialization.cpp
     chaos_client/chaos_leases_watcher.cpp
     chaos_client/chaos_leases_watcher_client.cpp
@@ -277,6 +280,9 @@ SRCS(
 
     driver/config.cpp
 
+    dynamic_table_access_log/access_logger.cpp
+    dynamic_table_access_log/config.cpp
+
     election/cell_manager.cpp
     election/config.cpp
     election/public.cpp
@@ -344,6 +350,7 @@ SRCS(
     journal_client/helpers.cpp
     journal_client/journal_chunk_writer.cpp
     journal_client/journal_hunk_chunk_writer.cpp
+    journal_client/journal_hunk_record.cpp
     journal_client/public.cpp
 
     journal_client/proto/format.proto
@@ -544,6 +551,7 @@ SRCS(
     table_client/sorting_reader.cpp
     table_client/table_columnar_statistics_cache.cpp
     table_client/table_read_spec.cpp
+    table_client/table_row_range_index.cpp
     table_client/timing_reader.cpp
     table_client/versioned_block_reader.cpp
     table_client/versioned_block_writer.cpp
@@ -845,6 +853,7 @@ PEERDIR(
     library/cpp/yt/backtrace/symbolizers/dwarf
     library/cpp/containers/absl
     yt/yt/library/erasure/impl
+    yt/yt/library/nbd
     yt/yt/library/containers
     yt/yt/library/discovery_client
     yt/yt/library/disk_manager

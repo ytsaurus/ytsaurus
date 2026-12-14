@@ -25,8 +25,9 @@
 
 #include <Processors/Sources/SourceFromSingleChunk.h>
 
-#include <Storages/VirtualColumnsDescription.h>
 #include <Storages/System/IStorageSystemOneBlock.h>
+
+#include <Storages/VirtualColumnsDescription.h>
 
 namespace NYT::NClickHouseServer {
 

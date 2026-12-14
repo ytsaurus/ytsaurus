@@ -1,6 +1,9 @@
 #pragma once
 
 #include "public.h"
+#include "window_progress_tracker.h"
+
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/client/ypath/rich.h>
 
@@ -35,13 +38,22 @@ DEFINE_REFCOUNTED_TYPE(TJobManagerContext);
 struct IJobManager
     : public TRefCounted
 {
+    //! Returns the first fatal resource or controller error, or nullopt if healthy.
+    virtual std::optional<TError> GetStatus() const = 0;
+
     virtual void BeginIteration(const TFlowViewPtr& committedFlowView) = 0;
 
     virtual void CheckCompletedPartitions(const TFlowViewPtr& flowView) = 0;
     virtual void RemoveFailedJobs(const TFlowViewPtr& flowView) = 0;
 
+    virtual void UpdatePartitionStatuses(const TFlowViewPtr& flowView) = 0;
+
     // modify |flowView| inplace
-    virtual void AggregateTraverseData(const TFlowViewPtr& flowView) = 0;
+    virtual void AggregateTraverseData(
+        const TFlowViewPtr& flowView,
+        const TJobInflightPoints& incoming = {},
+        const THashMap<TJobId, TJobStatusPtr>& jobReports = {},
+        const TFlowState* committedState = nullptr) = 0;
     virtual void UpdateInputStreamsTraverse(const TFlowViewPtr& flowView) = 0;
     virtual void UpdateWatermarkState(const TFlowViewPtr& flowView) = 0;
     //! Feeds worker statuses to the resource controllers, publishes the target revisions they

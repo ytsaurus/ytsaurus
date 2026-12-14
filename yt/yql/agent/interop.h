@@ -12,6 +12,10 @@ namespace NYT::NYqlAgent {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+std::optional<NYson::TYsonString> SanitizeQuerySettingsForLogging(const NYson::TYsonString& settings);
+
+////////////////////////////////////////////////////////////////////////////////
+
 bool ReorderAndSaveRows(
     NTableClient::TRowBufferPtr rowBuffer,
     NTableClient::TNameTablePtr sourceNameTable,
@@ -51,6 +55,9 @@ struct TWireYqlRowset
     TSharedRef WireRowset;
     bool Incomplete = false;
     TYqlRefPtr References;
+
+    NYson::TYsonString RawResult;
+    bool RawResultIncomplete = false;
 };
 
 std::vector<TWireYqlRowset> BuildRowsets(
@@ -59,7 +66,8 @@ std::vector<TWireYqlRowset> BuildRowsets(
     const TString& user,
     TExecutionId tokenExecutionId,
     const TString& yqlYsonResults,
-    i64 rowCountLimit);
+    i64 rowCountLimit,
+    bool buildRawResult);
 
 TWireYqlRowset BuildRawYsonResultRowset(const TString& yqlYsonResults);
 

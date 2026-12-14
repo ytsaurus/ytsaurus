@@ -121,6 +121,7 @@ TQueryResult TClient::DoGetQueryResult(TQueryId queryId, i64 resultIndex, const 
     req->SetUser(*Options_.User);
 
     auto* rpcRequest = req->mutable_rpc_proxy_request();
+    rpcRequest->set_use_raw_result(options.UseRawResult);
     rpcRequest->set_query_tracker_stage(options.QueryTrackerStage);
     ToProto(rpcRequest->mutable_query_id(), queryId);
     rpcRequest->set_result_index(resultIndex);
@@ -151,6 +152,7 @@ IUnversionedRowsetPtr TClient::DoReadQueryResult(TQueryId queryId, i64 resultInd
     req->SetUser(*Options_.User);
 
     auto* rpcRequest = req->mutable_rpc_proxy_request();
+    rpcRequest->set_use_raw_result(options.UseRawResult);
     rpcRequest->set_query_tracker_stage(options.QueryTrackerStage);
     ToProto(rpcRequest->mutable_query_id(), queryId);
     rpcRequest->set_result_index(resultIndex);
@@ -198,10 +200,8 @@ TQuery TClient::DoGetQuery(TQueryId queryId, const TGetQueryOptions& options)
         rpcRequest->set_timestamp(ToProto(options.Timestamp));
     }
 
-    ToProto(rpcRequest->mutable_progress_parts(), options.ProgressParts);
-
-    if (options.MinProgressRevision) {
-        rpcRequest->set_min_progress_revision(*options.MinProgressRevision);
+    if (options.ProgressOptions) {
+        rpcRequest->set_progress_options(ToProto(ConvertToYsonString(options.ProgressOptions)));
     }
 
     auto rsp = WaitFor(req->Invoke()).ValueOrThrow();
@@ -335,6 +335,7 @@ TGetQueryTrackerInfoResult TClient::DoGetQueryTrackerInfo(const TGetQueryTracker
             supportedFeraturesMap->AddChild("not_indexing_on_proxies", ConvertToNode(true));
             supportedFeraturesMap->AddChild("declare_params_on_proxies", ConvertToNode(true));
             supportedFeraturesMap->AddChild("tutorials_on_proxies", ConvertToNode(true));
+            supportedFeraturesMap->AddChild("progress_v2_on_proxies", ConvertToNode(true));
             mergedSupportedFeatures = ConvertToYsonString(supportedFeraturesMap);
         }
     }

@@ -1,3 +1,5 @@
+#pragma once
+
 #include "cypress_bindings.h"
 #include "public.h"
 #include "spare_instances.h"
@@ -27,7 +29,7 @@ public:
     // * Creates assignment/releasement operations for bundle nodes
     //   for own nodes in active/inactive data centers.
     // * Processes assignments/releasements of bundle nodes.
-    // * Creates spare node asignments/releasements if needed.
+    // * Creates spare node assignments/releasements if needed.
     // * Processes assignments/releasements of spare nodes.
     void SetNodeTags();
 

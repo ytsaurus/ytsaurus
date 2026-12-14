@@ -1,5 +1,5 @@
 from .helpers import (get_tests_location, get_tests_sandbox,
-                      wait, sync_create_cell, create_job_events, TEST_DIR, CUSTOM_MEDIUM)
+                      wait, sync_create_cell, create_job_events, get_job_events_directory, TEST_DIR, CUSTOM_MEDIUM)
 
 import yt.environment.init_operations_archive as init_operations_archive
 from yt.test_helpers.authors import pytest_configure, pytest_collection_modifyitems, pytest_itemcollected  # noqa
@@ -20,6 +20,7 @@ import os
 import re
 import socket
 import sys
+import tempfile
 import time
 import types
 from copy import deepcopy
@@ -386,12 +387,80 @@ def test_environment_job_archive(request):
     return environment
 
 
-@pytest.fixture(scope="class")
-def test_environment_job_archive_porto(request):
+def _init_porto_environment(request, mode, **kwargs):
+    layer_directory = "//layers"
+    layer_files = {
+        "system_layer_path": "exec.tar.gz",
+        "default_layer_path": "rootfs.tar.gz",
+    }
+    layer_paths = {key: f"{layer_directory}/{filename}" for key, filename in layer_files.items()}
+
+    job_events_directory = get_job_events_directory()
+    local_temp_directory = tempfile.mkdtemp(prefix="porto_job_files_", dir=os.path.abspath(get_tests_sandbox()))
+    os.chmod(local_temp_directory, 0o755)
+    python_executable = os.path.abspath(sys.executable)
+    yt_output = os.environ.get("YT_OUTPUT")
+    output_path = os.path.realpath(yt_output) if yt_output else None
+
+    def modify_configs(configs):
+        for node_config in configs["node"]:
+            # Jobs use absolute paths for breakpoints and locally supplied Python job files.
+            node_config["exec_node"].setdefault("root_fs_binds", []).extend([
+                {
+                    "internal_path": job_events_directory,
+                    "external_path": job_events_directory,
+                    "read_only": False,
+                },
+                {
+                    "internal_path": local_temp_directory,
+                    "external_path": local_temp_directory,
+                    "read_only": True,
+                },
+                {
+                    "internal_path": python_executable,
+                    "external_path": os.path.realpath(python_executable),
+                    "read_only": True,
+                },
+            ])
+
+            if output_path:
+                # Charge layer import to the test job when the layer location is in YT_OUTPUT's tmpfs.
+                for location in node_config["data_node"]["volume_manager"]["layer_locations"]:
+                    if os.path.commonpath((output_path, os.path.realpath(location["path"]))) == output_path:
+                        location.setdefault("resides_on_tmpfs", True)
+
     environment = init_environment_for_test_session(
         request,
+        mode,
+        env_options={
+            "use_porto_for_servers": True,
+        },
+        delta_controller_agent_config={
+            "controller_agent": layer_paths,
+        },
+        modify_configs_func=modify_configs,
+        need_suid=True,
+        **kwargs,
+    )
+    environment.config["local_temp_directory"] = local_temp_directory
+
+    yt.create("map_node", layer_directory)
+    for key, filename in layer_files.items():
+        cypress_path = layer_paths[key]
+        yt.create("file", cypress_path, attributes={
+            "replication_factor": 1,
+        })
+        with open(os.path.join("rootfs", filename), "rb") as layer:
+            yt.write_file(cypress_path, layer)
+
+    return environment
+
+
+@pytest.fixture(scope="class")
+def test_environment_job_archive_porto(request):
+    environment = _init_porto_environment(
+        request,
         "job_archive",
-        env_options={"use_porto_for_servers": True},
         delta_node_config={
             "exec_node": {
                 "slot_manager": {
@@ -419,7 +488,6 @@ def test_environment_job_archive_porto(request):
                 "enable_job_spec_reporter": True,
             },
         },
-        need_suid=True
     )
 
     sync_create_cell()
@@ -429,16 +497,16 @@ def test_environment_job_archive_porto(request):
 
 @pytest.fixture(scope="class")
 def test_environment_with_porto(request):
-    environment = init_environment_for_test_session(
+    return _init_porto_environment(
         request,
         mode="v4",
-        env_options={"use_porto_for_servers": True},
         delta_node_config={
             "exec_node": {
                 "slot_manager": {
                     "enforce_job_control": True,
                     "job_environment": {
                         "type": "porto",
+                        "use_short_container_names": True,
                     },
                 },
                 "job_proxy": {
@@ -446,10 +514,7 @@ def test_environment_with_porto(request):
                 },
             }
         },
-        need_suid=True
     )
-
-    return environment
 
 
 @pytest.fixture(scope="class", params=["v4", "rpc"])

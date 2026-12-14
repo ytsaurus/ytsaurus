@@ -806,7 +806,7 @@ class TestSchedulingSegments(YTEnvSetup):
             task_patch={"gpu_limit": 8, "enable_gpu_layers": False}
         )
 
-        wait_breakpoint()
+        wait_breakpoint(op)
         release_breakpoint()
 
         wait(lambda: len(self._get_nodes_for_segment_in_tree("large_gpu")) == 1)
@@ -1178,8 +1178,17 @@ class BaseTestSchedulingSegmentsMultiModule(YTEnvSetup):
             create_rack(r)
             set("//sys/racks/{}/@data_center".format(r), dc)
 
-        module_count = BaseTestSchedulingSegmentsMultiModule.NUM_NODES // 2
-        self._setup_node_modules([module_count, module_count])
+        modules = self._get_all_modules()
+        node_count_per_module = [self.NUM_NODES // len(modules)] * len(modules)
+        self._setup_node_modules(node_count_per_module)
+
+        gpu_count_per_node = self.DELTA_NODE_CONFIG["exec_node"]["gpu_manager"]["testing"]["test_gpu_count"]
+        wait(lambda: get(scheduler_orchid_pool_path("<Root>") + "/resource_limits/gpu", default=0)
+             == self.NUM_NODES * gpu_count_per_node)
+        profiler = profiler_factory().at_scheduler(fixed_tags={"tree": "default"})
+        for module, node_count in zip(modules, node_count_per_module):
+            capacity = profiler.gauge("scheduler/segments/module_capacity", fixed_tags={"module": module})
+            wait(lambda: capacity.get() == node_count * gpu_count_per_node)
 
     def _prepare_for_module_preemption_test(self):
         update_pool_tree_config_option("default", "scheduling_segments/module_assignment_heuristic", "min_remaining_feasible_capacity")

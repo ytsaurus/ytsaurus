@@ -19,25 +19,26 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping
 from random import sample
 from typing import (
+    TYPE_CHECKING,
     Any,
-    Callable,
     NamedTuple,
-    Optional,
     cast,
 )
 
 from bson.min_key import MinKey
-from bson.objectid import ObjectId
 from pymongo import common
 from pymongo.errors import ConfigurationError, PyMongoError
 from pymongo.read_preferences import Primary, ReadPreference, _AggWritePref, _ServerMode
 from pymongo.server_description import ServerDescription
 from pymongo.server_selectors import Selection
 from pymongo.server_type import SERVER_TYPE
-from pymongo.typings import _Address
+
+if TYPE_CHECKING:
+    from bson.objectid import ObjectId
+    from pymongo.typings import _Address
 
 
 # Enumeration for various kinds of MongoDB cluster topologies.
@@ -64,9 +65,9 @@ class TopologyDescription:
         self,
         topology_type: int,
         server_descriptions: dict[_Address, ServerDescription],
-        replica_set_name: Optional[str],
-        max_set_version: Optional[int],
-        max_election_id: Optional[ObjectId],
+        replica_set_name: str | None,
+        max_set_version: int | None,
+        max_election_id: ObjectId | None,
         topology_settings: Any,
     ) -> None:
         """Representation of a deployment of MongoDB servers.
@@ -112,7 +113,7 @@ class TopologyDescription:
             )
 
     def _init_incompatible_err(self) -> None:
-        """Internal compatibility check for non-load balanced topologies."""
+        """Check compatibility of non-load balanced topologies."""
         for s in self._server_descriptions.values():
             if not s.is_server_type_known:
                 continue
@@ -161,12 +162,12 @@ class TopologyDescription:
         return address in self._server_descriptions
 
     def reset_server(self, address: _Address) -> TopologyDescription:
-        """A copy of this description, with one server marked Unknown."""
+        """Return a copy of this description, with one server marked Unknown."""
         unknown_sd = self._server_descriptions[address].to_unknown()
         return updated_topology_description(self, unknown_sd)
 
     def reset(self) -> TopologyDescription:
-        """A copy of this description, with all servers marked Unknown."""
+        """Return a copy of this description, with all servers marked Unknown."""
         if self._topology_type == TOPOLOGY_TYPE.ReplicaSetWithPrimary:
             topology_type = TOPOLOGY_TYPE.ReplicaSetNoPrimary
         else:
@@ -185,9 +186,7 @@ class TopologyDescription:
         )
 
     def server_descriptions(self) -> dict[_Address, ServerDescription]:
-        """dict of (address,
-        :class:`~pymongo.server_description.ServerDescription`).
-        """
+        """Return a dict of (address, :class:`~pymongo.server_description.ServerDescription`)."""
         return self._server_descriptions.copy()
 
     @property
@@ -204,22 +203,22 @@ class TopologyDescription:
         return TOPOLOGY_TYPE._fields[self._topology_type]
 
     @property
-    def replica_set_name(self) -> Optional[str]:
+    def replica_set_name(self) -> str | None:
         """The replica set name."""
         return self._replica_set_name
 
     @property
-    def max_set_version(self) -> Optional[int]:
+    def max_set_version(self) -> int | None:
         """Greatest setVersion seen from a primary, or None."""
         return self._max_set_version
 
     @property
-    def max_election_id(self) -> Optional[ObjectId]:
+    def max_election_id(self) -> ObjectId | None:
         """Greatest electionId seen from a primary, or None."""
         return self._max_election_id
 
     @property
-    def logical_session_timeout_minutes(self) -> Optional[int]:
+    def logical_session_timeout_minutes(self) -> int | None:
         """Minimum logical session timeout, or None."""
         return self._ls_timeout_minutes
 
@@ -244,7 +243,7 @@ class TopologyDescription:
         return self._candidate_servers
 
     @property
-    def common_wire_version(self) -> Optional[int]:
+    def common_wire_version(self) -> int | None:
         """Minimum of all servers' max wire versions, or None."""
         servers = self.known_servers
         if servers:
@@ -260,13 +259,16 @@ class TopologyDescription:
     def srv_max_hosts(self) -> int:
         return self._topology_settings._srv_max_hosts
 
-    def _apply_local_threshold(self, selection: Optional[Selection]) -> list[ServerDescription]:
+    def _apply_local_threshold(self, selection: Selection | None) -> list[ServerDescription]:
         if not selection:
             return []
         round_trip_times: list[float] = []
         for server in selection.server_descriptions:
             if server.round_trip_time is None:
-                config_err_msg = f"round_trip_time for server {server.address} is unexpectedly None: {self}, servers: {selection.server_descriptions}"
+                config_err_msg = (
+                    f"round_trip_time for server {server.address} is unexpectedly None: "
+                    f"{self}, servers: {selection.server_descriptions}"
+                )
                 raise ConfigurationError(config_err_msg)
             round_trip_times.append(server.round_trip_time)
         # Round trip time in seconds.
@@ -275,12 +277,10 @@ class TopologyDescription:
         return [
             s
             for s in selection.server_descriptions
-            if (cast(float, s.round_trip_time) - fastest) <= threshold
+            if (cast("float", s.round_trip_time) - fastest) <= threshold
         ]
 
-    def _filter_servers(
-        self, deprioritized_servers: Optional[list[ServerDescription]] = None
-    ) -> None:
+    def _filter_servers(self, deprioritized_servers: list[ServerDescription] | None = None) -> None:
         """Filter out deprioritized servers from a list of server candidates."""
         if not deprioritized_servers:
             self._candidate_servers = self.known_servers
@@ -296,9 +296,9 @@ class TopologyDescription:
     def apply_selector(
         self,
         selector: Any,
-        address: Optional[_Address] = None,
-        custom_selector: Optional[_ServerSelector] = None,
-        deprioritized_servers: Optional[list[ServerDescription]] = None,
+        address: _Address | None = None,
+        custom_selector: _ServerSelector | None = None,
+        deprioritized_servers: list[ServerDescription] | None = None,
     ) -> list[ServerDescription]:
         """List of servers matching the provided selector(s).
 
@@ -373,8 +373,9 @@ class TopologyDescription:
         return self._apply_local_threshold(selection)
 
     def has_readable_server(self, read_preference: _ServerMode = ReadPreference.PRIMARY) -> bool:
-        """Does this topology have any readable servers available matching the
-        given read preference?
+        """Check if this topology has any readable servers available.
+
+        The servers must match the given read preference.
 
         :param read_preference: an instance of a read preference from
             :mod:`~pymongo.read_preferences`. Defaults to
@@ -389,7 +390,7 @@ class TopologyDescription:
         return any(self.apply_selector(read_preference))
 
     def has_writable_server(self) -> bool:
-        """Does this topology have a writable server available?
+        """Check if this topology has a writable server available.
 
         .. note:: When connected directly to a single server this method
           always returns ``True``.
@@ -401,7 +402,10 @@ class TopologyDescription:
     def __repr__(self) -> str:
         # Sort the servers by address.
         servers = sorted(self._server_descriptions.values(), key=lambda sd: sd.address)
-        return f"<{self.__class__.__name__} id: {self._topology_settings._topology_id}, topology_type: {self.topology_type_name}, servers: {servers!r}>"
+        return (
+            f"<{self.__class__.__name__} id: {self._topology_settings._topology_id}, "
+            f"topology_type: {self.topology_type_name}, servers: {servers!r}>"
+        )
 
 
 # If topology type is Unknown and we receive a hello response, what should
@@ -449,7 +453,8 @@ def updated_topology_description(
         if set_name is not None and set_name != server_description.replica_set_name:
             error = ConfigurationError(
                 "client is configured to connect to a replica set named "
-                f"'{set_name}' but this node belongs to a set named '{server_description.replica_set_name}'"
+                f"'{set_name}' but this node belongs to a set named "
+                f"'{server_description.replica_set_name}'"
             )
             sds[address] = server_description.to_unknown(error=error)
         # Single type never changes.
@@ -563,11 +568,11 @@ def _updated_topology_description_srv_polling(
 
 def _update_rs_from_primary(
     sds: MutableMapping[_Address, ServerDescription],
-    replica_set_name: Optional[str],
+    replica_set_name: str | None,
     server_description: ServerDescription,
-    max_set_version: Optional[int],
-    max_election_id: Optional[ObjectId],
-) -> tuple[int, Optional[str], Optional[int], Optional[ObjectId]]:
+    max_set_version: int | None,
+    max_election_id: ObjectId | None,
+) -> tuple[int, str | None, int | None, ObjectId | None]:
     """Update topology description from a primary's hello response.
 
     Pass in a dict of ServerDescriptions, current replica set name, the
@@ -594,7 +599,8 @@ def _update_rs_from_primary(
                 # Stale primary, set to type Unknown.
                 sds[server_description.address] = server_description.to_unknown(
                     PyMongoError(
-                        f"primary marked stale due to electionId/setVersion mismatch, {new_election_tuple} is stale compared to {max_election_tuple}"
+                        f"primary marked stale due to electionId/setVersion mismatch, "
+                        f"{new_election_tuple} is stale compared to {max_election_tuple}"
                     )
                 )
                 return _check_has_primary(sds), replica_set_name, max_set_version, max_election_id
@@ -613,7 +619,8 @@ def _update_rs_from_primary(
             # Stale primary, set to type Unknown.
             sds[server_description.address] = server_description.to_unknown(
                 PyMongoError(
-                    f"primary marked stale due to electionId/setVersion mismatch, {new_election_tuple} is stale compared to {max_election_tuple}"
+                    f"primary marked stale due to electionId/setVersion mismatch, "
+                    f"{new_election_tuple} is stale compared to {max_election_tuple}"
                 )
             )
             return _check_has_primary(sds), replica_set_name, max_set_version, max_election_id
@@ -651,7 +658,7 @@ def _update_rs_from_primary(
 
 def _update_rs_with_primary_from_member(
     sds: MutableMapping[_Address, ServerDescription],
-    replica_set_name: Optional[str],
+    replica_set_name: str | None,
     server_description: ServerDescription,
 ) -> int:
     """RS with known primary. Process a response from a non-primary.
@@ -674,9 +681,9 @@ def _update_rs_with_primary_from_member(
 
 def _update_rs_no_primary_from_member(
     sds: MutableMapping[_Address, ServerDescription],
-    replica_set_name: Optional[str],
+    replica_set_name: str | None,
     server_description: ServerDescription,
-) -> tuple[int, Optional[str]]:
+) -> tuple[int, str | None]:
     """RS without known primary. Update from a non-primary's response.
 
     Pass in a dict of ServerDescriptions, current replica set name, and the
@@ -705,7 +712,7 @@ def _update_rs_no_primary_from_member(
 
 
 def _check_has_primary(sds: Mapping[_Address, ServerDescription]) -> int:
-    """Current topology type is ReplicaSetWithPrimary. Is primary still known?
+    """Check if the primary is still known when the topology type is ReplicaSetWithPrimary.
 
     Pass in a dict of ServerDescriptions.
 

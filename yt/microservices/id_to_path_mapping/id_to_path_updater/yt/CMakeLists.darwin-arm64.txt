@@ -18,7 +18,7 @@ add_executable(id_to_path_updater)
 target_link_libraries(id_to_path_updater PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   cpp-roren-interface
   cpp-roren-yt
   id_to_path_mapping-id_to_path_updater-lib

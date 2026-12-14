@@ -18,7 +18,7 @@ add_executable(chaos_force_remove_coordinator)
 target_link_libraries(chaos_force_remove_coordinator PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   yt-yt-ytlib
 )

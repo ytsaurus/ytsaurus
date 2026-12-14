@@ -8,18 +8,101 @@
 #include <yt/yt/flow/library/cpp/companion/client/config.h>
 #include <yt/yt/flow/library/cpp/companion/client/private.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
+#include <yt/yt/core/concurrency/context_switch.h>
 #include <yt/yt/core/concurrency/periodic_executor.h>
+
+#include <library/cpp/yt/memory/leaky_singleton.h>
+
+#include <util/folder/dirut.h>
+#include <util/folder/tempdir.h>
+
+#include <util/system/fs.h>
 
 namespace NYT::NFlow::NCompanion {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+struct TLoadedManager
+{
+    TCompanionExecutionConfigPtr Config;
+    // Set when the owner has started shutting down.
+    TPromise<void> Released;
+};
+
+struct TLoadedManagerPorts
+{
+    YT_DECLARE_SPIN_LOCK(TSpinLock, Lock);
+    THashMap<int, TLoadedManager> Owners;
+};
+
+TLoadedManagerPorts& GetLoadedManagerPorts()
+{
+    // A child's exit callback may release a reservation during shutdown.
+    return *LeakySingleton<TLoadedManagerPorts>();
+}
+
+TCompanionExecutionConfigPtr GetLoadedCompanionConfigOrThrow(int port)
+{
+    auto& ports = GetLoadedManagerPorts();
+    auto guard = Guard(ports.Lock);
+    auto it = ports.Owners.find(port);
+
+    THROW_ERROR_EXCEPTION_UNLESS(it != ports.Owners.end(), "No loaded companion manager owns port %v", port);
+
+    return it->second.Config;
+}
+
+void ReleaseCompanionPort(const TCompanionExecutionConfigPtr& config, bool afterProcessExit)
+{
+    TPromise<void> released;
+    {
+        auto& ports = GetLoadedManagerPorts();
+        auto guard = Guard(ports.Lock);
+        auto it = ports.Owners.find(config->Port);
+        if (it != ports.Owners.end() && it->second.Config == config &&
+            (afterProcessExit || !it->second.Released))
+        {
+            released = std::move(it->second.Released);
+            ports.Owners.erase(it);
+        }
+    }
+    if (released) {
+        released.Set();
+    }
+}
+
+std::shared_ptr<TTempDir> CreateCompanionSocketDirectory(const TCompanionManagerParameters& parameters)
+{
+    if (parameters.Transport != ECompanionTransport::YTRpc || !parameters.UseUnixDomainSocket) {
+        return nullptr;
+    }
+
+    // In a vanilla job the working directory is its user sandbox. The existing
+    // temp directory helper uses mkdtemp to create a private directory there.
+    return std::make_shared<TTempDir>(TTempDir::NewTempDir(NFs::CurrentWorkingDirectory()));
+}
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TCompanionManagerParameters::Register(TRegistrar registrar)
 {
+    registrar.Parameter("transport", &TThis::Transport)
+        .Default(ECompanionTransport::Grpc)
+        .DontSerializeDefault();
+    registrar.Parameter("use_unix_domain_socket", &TThis::UseUnixDomainSocket)
+        .Default(true)
+        .DontSerializeDefault();
     registrar.Parameter("timeout", &TThis::Timeout)
         .Default(TDuration::Seconds(10));
+    registrar.Parameter("process_batch_timeout", &TThis::ProcessBatchTimeout)
+        .Default(TDuration::Minutes(10))
+        .GreaterThan(TDuration::Zero());
     registrar.Parameter("backoff", &TThis::Backoff)
         .Default(TExponentialBackoffOptions{
             .InvocationCount = 30,
@@ -53,9 +136,20 @@ void TCompanionManagerParameters::Register(TRegistrar registrar)
 
 TCompanionManager::TCompanionManager(TResourceContextPtr context, TDynamicResourceContextPtr dynamicContext)
     : TResourceBase(context, std::move(dynamicContext))
-    , CompanionConfig_(GetCompanionExecutionConfig())
-    , CompanionAddress_(Format("0.0.0.0:%v", CompanionConfig_->Port))
-    , CompanionClient_(CreateCompanionClient(GetContext()->StatusProfiler->WithPrefix("/common_companion_client")))
+    , SocketDirectory_(CreateCompanionSocketDirectory(*GetParameters()))
+    , CompanionConfig_([this] {
+        auto config = NYTree::CloneYsonStruct(GetCompanionExecutionConfig());
+        config->Transport = GetParameters()->Transport;
+        config->UnixDomainSocketPath.reset();
+        if (SocketDirectory_) {
+            config->UnixDomainSocketPath = (SocketDirectory_->Path() / "rpc.sock").GetPath();
+        }
+        return config;
+    }())
+    , CompanionAddress_(Format("%v:%v", CompanionConfig_->Transport == ECompanionTransport::YTRpc ? "localhost" : "0.0.0.0", CompanionConfig_->Port))
+    , CompanionClient_(CreateCompanionClient(
+        GetContext()->StatusProfiler->WithPrefix("/common_companion_client"),
+        context->Profiler))
     , Profiler_(context->Profiler.WithPrefix("/companion_manager"))
     , OrphanJobRemovalCounter_(Profiler_.Counter("/orphan_job_removals"))
     , JobRemovalFailureCounter_(Profiler_.Counter("/job_removal_failures"))
@@ -69,15 +163,22 @@ TCompanionManager::~TCompanionManager()
     if (ProcessManager_) {
         ProcessManager_->Shutdown();
     }
+    ReleasePort();
 }
 
-ICompanionClientPtr TCompanionManager::CreateCompanionClient(IStatusProfilerPtr statusProfiler)
+ICompanionClientPtr TCompanionManager::CreateCompanionClient(
+    IStatusProfilerPtr statusProfiler,
+    NProfiling::TProfiler profiler)
 {
+    const auto& parameters = GetParameters();
     return New<TCompanionClient>(
+        *CompanionConfig_,
         CompanionAddress_,
-        GetParameters()->Timeout,
-        GetParameters()->Backoff,
-        statusProfiler);
+        parameters->Timeout,
+        parameters->ProcessBatchTimeout,
+        parameters->Backoff,
+        statusProfiler,
+        std::move(profiler));
 }
 
 TProcessManagerBasePtr TCompanionManager::CreateProcessManager()
@@ -93,24 +194,99 @@ TProcessManagerBasePtr TCompanionManager::CreateProcessManager()
         Logger,
         Profiler_,
         GetContext()->StatusProfiler->WithPrefix("/companion_process_manager"),
-        GetParameters()->Entrypoint);
+        GetParameters()->Entrypoint,
+        CompanionConfig_,
+        SocketDirectory_);
 }
 
 TFuture<void> TCompanionManager::Load(const THashMap<TResourceId, IResourcePtr>& /*dependencies*/)
 {
+    if (LoadFuture_) {
+        auto result = LoadFuture_.TryGet();
+        if (!result || result->IsOK()) {
+            return LoadFuture_;
+        }
+    }
     ProcessManager_ = CreateProcessManager();
-    JobReconciliationExecutor_ = New<NConcurrency::TPeriodicExecutor>(
-        GetContext()->Invoker,
-        BIND(&TCompanionManager::ReconcileJobs, MakeWeak(this)),
-        GetParameters()->JobReconciliationPeriod);
-    return BIND([this, weakThis = MakeWeak(this)] () {
+    LoadFuture_ = BIND([this, weakThis = MakeWeak(this)] () {
         if (auto strongThis = weakThis.Lock()) {
-            ProcessManager_->Start();
-            JobReconciliationExecutor_->Start();
+            JobReconciliationExecutor_ = New<NConcurrency::TPeriodicExecutor>(
+                GetContext()->Invoker,
+                BIND(&TCompanionManager::ReconcileJobs, MakeWeak(this)),
+                GetParameters()->JobReconciliationPeriod);
+            // A replacement may be constructed while the previous manager is still loaded.
+            // Claim the port before Start(), whose zombie cleanup may kill its companion.
+            ClaimPort();
+            try {
+                ProcessManager_->Start();
+                JobReconciliationExecutor_->Start();
+            } catch (...) {
+                ProcessManager_->Shutdown();
+                ReleasePort();
+                throw;
+            }
         }
     })
         .AsyncVia(GetContext()->Invoker)
         .Run();
+    return LoadFuture_;
+}
+
+TCompanionProxy TCompanionManager::CreateLoadedCompanionProxy(int port)
+{
+    return CreateCompanionProxy(*GetLoadedCompanionConfigOrThrow(port), Format("localhost:%v", port));
+}
+
+void TCompanionManager::ClaimPort()
+{
+    auto& ports = GetLoadedManagerPorts();
+    while (true) {
+        TFuture<void> released;
+        {
+            auto guard = Guard(ports.Lock);
+            // Zero denotes the portless companion slot.
+            auto [it, inserted] = ports.Owners.try_emplace(
+                CompanionConfig_->Port,
+                TLoadedManager{CompanionConfig_, {}});
+            if (inserted) {
+                return;
+            }
+
+            THROW_ERROR_EXCEPTION_UNLESS(it->second.Released, "Another loaded companion manager owns this process-local port")
+                .With("port", CompanionConfig_->Port);
+            released = it->second.Released.ToFuture().ToImmediatelyCancelable(false);
+        }
+        // The child's exit future can carry a signal error and may become ready
+        // before the registry entry is removed.
+        NConcurrency::WaitFor(released)
+            .ThrowOnError();
+    }
+}
+
+void TCompanionManager::ReleasePort()
+{
+    if (CompanionConfig_->Transport == ECompanionTransport::YTRpc && ProcessManager_) {
+        // A replacement may use a new RPC socket but still shares the
+        // monitoring port. Release ownership only after the child exits.
+        if (auto exited = ProcessManager_->GetProcessExitFuture()) {
+            {
+                auto& ports = GetLoadedManagerPorts();
+                auto guard = Guard(ports.Lock);
+                auto it = ports.Owners.find(CompanionConfig_->Port);
+                if (it == ports.Owners.end() || it->second.Config != CompanionConfig_ || it->second.Released) {
+                    return;
+                }
+                it->second.Released = NewPromise<void>();
+            }
+
+            exited.Subscribe(BIND([config = CompanionConfig_] (const TError&) {
+                ReleaseCompanionPort(config, /*afterProcessExit*/ true);
+            }));
+            return;
+        }
+    }
+
+    ReleaseCompanionPort(CompanionConfig_, /*afterProcessExit*/ false);
 }
 
 std::string TCompanionManager::GetSessionId() const

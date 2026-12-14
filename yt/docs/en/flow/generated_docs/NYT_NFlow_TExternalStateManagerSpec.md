@@ -5,6 +5,8 @@ Source: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/librar
 
 #|
 || **Parameter** | **Description** ||
+|| `timestamp` | **Type**: `NYT::TIntrusivePtr<`[NYT::NFlow::TExternalStateTimestampSpec](./all_yson_structs#NYT_NFlow_TExternalStateTimestampSpec)`>`
+Location and units of the state timestamp in the external table. Optional; this declaration does not change state loading or writing. ||
 || `external_state_manager_class_name` | **Type**: `std::string`
 **Default value**: `NYT::NFlow::TSimpleExternalStateManager`
 Full class name of the external state manager. Must be registered with the `YT_FLOW_DEFINE_EXTERNAL_STATE_MANAGER` macro (or be a library implementation such as `NYT::NFlow::TSimpleExternalStateManager`). ||

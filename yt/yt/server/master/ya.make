@@ -104,6 +104,7 @@ SRCS(
     chunk_server/chunk_owner_node_proxy.cpp
     chunk_server/chunk_owner_type_handler.cpp
     chunk_server/chunk_placement.cpp
+    chunk_server/chunk_prolongator.cpp
     chunk_server/chunk_proxy.cpp
     chunk_server/chunk_reincarnator.cpp
     chunk_server/chunk_replacer.cpp
@@ -163,6 +164,7 @@ SRCS(
     chunk_server/sequoia_chunk_refresher.cpp
     chunk_server/sequoia_replicas_modifier.cpp
     chunk_server/stored_chunk_replica.cpp
+    chunk_server/used_medium_index_set.cpp
 
     cypress_server/access_control_object_namespace_type_handler.cpp
     cypress_server/access_control_object_namespace.cpp

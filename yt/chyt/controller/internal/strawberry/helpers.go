@@ -2,14 +2,14 @@ package strawberry
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"hash"
 	"reflect"
 	"regexp"
 	"text/template"
 
-	"golang.org/x/xerrors"
-
-	"go.ytsaurus.tech/yt/go/guid"
 	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yson"
 	"go.ytsaurus.tech/yt/go/yt"
@@ -17,10 +17,41 @@ import (
 )
 
 var (
-	noSuchOperationRE         = regexp.MustCompile("[Nn]o such operation")
-	aliasAlreadyUsedRE        = regexp.MustCompile("alias is already used by an operation")
-	prerequisiteCheckFailedRE = regexp.MustCompile("[Pp]rerequisite check failed")
+	unknownOperationAliasRE = regexp.MustCompile("^Operation alias is unknown$")
+	aliasAlreadyUsedRE      = regexp.MustCompile("alias is already used by an operation")
 )
+
+type YsonHashEncoder struct {
+	*yson.Encoder
+	hasher hash.Hash
+}
+
+func (encoder *YsonHashEncoder) Sum() string {
+	return hex.EncodeToString(encoder.hasher.Sum(nil))
+}
+
+func NewYsonHashEncoder() YsonHashEncoder {
+	hasher := sha256.New()
+	return YsonHashEncoder{
+		Encoder: yson.NewEncoderWriter(
+			yson.NewWriterConfig(
+				hasher,
+				yson.WriterConfig{
+					Format: yson.FormatBinary,
+					Kind:   yson.StreamListFragment,
+				},
+			),
+		),
+		hasher: hasher,
+	}
+}
+
+func containsNoSuchOperationError(err error) bool {
+	return yterrors.ContainsResolveError(err) ||
+		yterrors.ContainsErrorCode(err, yterrors.CodeNoSuchOperation) ||
+		yterrors.ContainsErrorCode(err, yterrors.CodeAPINoSuchOperation) ||
+		yterrors.ContainsMessageRE(err, unknownOperationAliasRE)
+}
 
 func containsAnyErrorCode(err error, brokenStateSignalErrorCodes []yterrors.ErrorCode) bool {
 	for _, code := range brokenStateSignalErrorCodes {
@@ -60,20 +91,6 @@ func toOperationACL(acl []yt.ACE) []yt.ACE {
 	}
 
 	return result
-}
-
-func extractOpID(err error) yt.OperationID {
-	var ytErr *yterrors.Error
-	if ok := xerrors.As(err, &ytErr); !ok {
-		panic(fmt.Errorf("cannot convert error to YT error: %v", err))
-	}
-	// TODO(max42): there must be a way better to do this...
-	ytErr = ytErr.InnerErrors[0].InnerErrors[0]
-	opID, parseErr := guid.ParseString(ytErr.Attributes["operation_id"].(string))
-	if parseErr != nil {
-		panic(fmt.Errorf("malformed YT operation ID in error attributes: %v", parseErr))
-	}
-	return yt.OperationID(opID)
 }
 
 type FieldDiff struct {
@@ -131,27 +148,27 @@ func getYSONTimePointerOrNil(t yson.Time) *yson.Time {
 	}
 }
 
-func ApplyControllerConfigOverrides(ctlCfgYson, overridesYson yson.RawValue) (yson.RawValue, error) {
-	if len(overridesYson) == 0 {
-		return ctlCfgYson, nil
+func MergeConfigYSON(baseYson, patchYson yson.RawValue) (yson.RawValue, error) {
+	if len(patchYson) == 0 {
+		return baseYson, nil
 	}
 
-	var ctlCfg map[string]any
-	if len(ctlCfgYson) > 0 {
-		if err := yson.Unmarshal(ctlCfgYson, &ctlCfg); err != nil {
-			return nil, fmt.Errorf("failed to parse controller config: %w", err)
+	var base map[string]any
+	if len(baseYson) > 0 {
+		if err := yson.Unmarshal(baseYson, &base); err != nil {
+			return nil, fmt.Errorf("failed to parse base config: %w", err)
 		}
 	}
-	if ctlCfg == nil {
-		ctlCfg = make(map[string]any)
+	if base == nil {
+		base = make(map[string]any)
 	}
 
-	var overrides map[string]any
-	if err := yson.Unmarshal(overridesYson, &overrides); err != nil {
-		return nil, fmt.Errorf("failed to parse controller overrides: %w", err)
+	var patch map[string]any
+	if err := yson.Unmarshal(patchYson, &patch); err != nil {
+		return nil, fmt.Errorf("failed to parse config overrides: %w", err)
 	}
-	mergeConfigMaps(ctlCfg, overrides)
-	return yson.Marshal(ctlCfg)
+	mergeConfigMaps(base, patch)
+	return yson.Marshal(base)
 }
 
 func mergeConfigMaps(config, overrides map[string]any) {

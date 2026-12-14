@@ -1,4 +1,5 @@
 #include "config.h"
+
 #include "private.h"
 
 #include <yt/yt/ytlib/journal_client/helpers.h>
@@ -51,6 +52,9 @@ void TDynamicCypressManagerConfig::Register(TRegistrar registrar)
     registrar.Parameter("max_attribute_size", &TThis::MaxAttributeSize)
         .GreaterThan(256)
         .Default(16_MB);
+    registrar.Parameter("max_document_fragment_size", &TThis::MaxDocumentFragmentSize)
+        .Default()
+        .GreaterThan(0);
     registrar.Parameter("max_map_node_key_length", &TThis::MaxMapNodeKeyLength)
         .GreaterThan(256)
         .Default(4096);
@@ -68,9 +72,6 @@ void TDynamicCypressManagerConfig::Register(TRegistrar registrar)
     registrar.Parameter("enable_authorized_expiration", &TThis::EnableAuthorizedExpiration)
         .Default(false);
 
-    registrar.Parameter("tree_serialization_codec", &TThis::TreeSerializationCodec)
-        .Default(NCompression::ECodec::Lz4);
-
     registrar.Parameter("recursive_resource_usage_cache_expiration_timeout", &TThis::RecursiveResourceUsageCacheExpirationTimeout)
         .Default(TDuration::Seconds(30));
 
@@ -81,6 +82,15 @@ void TDynamicCypressManagerConfig::Register(TRegistrar registrar)
     // COMPAT (h0pless)
     registrar.Parameter("enable_symlink_cyclicity_check", &TThis::EnableSymlinkCyclicityCheck)
         .Default(true);
+
+    registrar.Parameter("enable_symlink_backfill", &TThis::EnableSymlinkBackfill)
+        .Default(false)
+        .DontSerializeDefault();
+
+    registrar.Parameter("symlink_backfill_max_link_count", &TThis::SymlinkBackfillMaxLinkCount)
+        .Default(10'000)
+        .GreaterThan(0)
+        .DontSerializeDefault();
 
     registrar.Parameter("use_better_check_when_rewriting_path", &TThis::UseBetterCheckWhenRewritingPath)
         .Default(false)
@@ -132,6 +142,13 @@ void TDynamicCypressManagerConfig::Register(TRegistrar registrar)
         .Default(false)
         .DontSerializeDefault();
     registrar.Parameter("enable_even_more_efficient_conflict_check", &TThis::EnableEvenMoreEfficientConflictCheck)
+        .Default(false)
+        .DontSerializeDefault();
+
+    registrar.Parameter("check_pending_locks_after_prelock_release", &TThis::CheckPendingLocksAfterPrelockRelease)
+        .Default(true);
+
+    registrar.Parameter("enable_recursive_node_removal_locking", &TThis::EnableRecursiveNodeRemovalLocking)
         .Default(false)
         .DontSerializeDefault();
 

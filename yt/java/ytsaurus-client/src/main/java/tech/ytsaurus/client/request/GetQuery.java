@@ -5,11 +5,13 @@ import java.util.Objects;
 
 import javax.annotation.Nullable;
 
+import com.google.protobuf.ByteString;
 import tech.ytsaurus.client.rpc.RpcClientRequestBuilder;
 import tech.ytsaurus.client.rpc.RpcUtil;
 import tech.ytsaurus.core.GUID;
 import tech.ytsaurus.core.YtTimestamp;
 import tech.ytsaurus.rpcproxy.TReqGetQuery;
+import tech.ytsaurus.ysontree.YTreeMapNode;
 import tech.ytsaurus.ytree.TAttributeFilter;
 
 /**
@@ -26,17 +28,14 @@ public class GetQuery extends QueryTrackerReq<GetQuery.Builder, GetQuery>
     @Nullable
     private final YtTimestamp timestamp;
     @Nullable
-    private final List<String> progressParts;
-    @Nullable
-    private final Long minProgressRevision;
+    private final YTreeMapNode progressOptions;
 
     GetQuery(Builder builder) {
         super(builder);
         this.queryId = Objects.requireNonNull(builder.queryId);
         this.attributes = builder.attributes;
         this.timestamp = builder.timestamp;
-        this.progressParts = builder.progressParts == null ? null : List.copyOf(builder.progressParts);
-        this.minProgressRevision = builder.minProgressRevision;
+        this.progressOptions = builder.progressOptions;
     }
 
     /**
@@ -55,8 +54,7 @@ public class GetQuery extends QueryTrackerReq<GetQuery.Builder, GetQuery>
                 .setQueryId(queryId)
                 .setAttributes(attributes)
                 .setTimestamp(timestamp)
-                .setProgressParts(progressParts)
-                .setMinProgressRevision(minProgressRevision)
+                .setProgressOptions(progressOptions)
                 .setQueryTrackerStage(queryTrackerStage)
                 .setTimeout(timeout)
                 .setRequestId(requestId)
@@ -84,11 +82,8 @@ public class GetQuery extends QueryTrackerReq<GetQuery.Builder, GetQuery>
         if (timestamp != null) {
             builder.setTimestamp(timestamp.getValue());
         }
-        if (progressParts != null) {
-            builder.addAllProgressParts(progressParts);
-        }
-        if (minProgressRevision != null) {
-            builder.setMinProgressRevision(minProgressRevision.intValue());
+        if (progressOptions != null) {
+            builder.setProgressOptions(ByteString.copyFrom(progressOptions.toBinary()));
         }
     }
 
@@ -103,9 +98,7 @@ public class GetQuery extends QueryTrackerReq<GetQuery.Builder, GetQuery>
         @Nullable
         private YtTimestamp timestamp;
         @Nullable
-        private List<String> progressParts;
-        @Nullable
-        private Long minProgressRevision;
+        private YTreeMapNode progressOptions;
 
         private Builder() {
         }
@@ -142,21 +135,10 @@ public class GetQuery extends QueryTrackerReq<GetQuery.Builder, GetQuery>
         }
 
         /**
-         * Select query progress parts. An absent or empty list requests all parts.
+         * Set query progress options as a YSON map.
          */
-        public Builder setProgressParts(@Nullable List<String> progressParts) {
-            this.progressParts = progressParts;
-            return self();
-        }
-
-        /**
-         * Set the minimum progress revision, in the uint32 range.
-         */
-        public Builder setMinProgressRevision(@Nullable Long minProgressRevision) {
-            if (minProgressRevision != null && (minProgressRevision < 0 || minProgressRevision > 0xffff_ffffL)) {
-                throw new IllegalArgumentException("Minimum progress revision must fit uint32");
-            }
-            this.minProgressRevision = minProgressRevision;
+        public Builder setProgressOptions(@Nullable YTreeMapNode progressOptions) {
+            this.progressOptions = progressOptions;
             return self();
         }
 

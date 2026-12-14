@@ -1,9 +1,10 @@
 from yt_env_setup import YTEnvSetup, Restarter, CONTROLLER_AGENTS_SERVICE, NODES_SERVICE
 
 from yt_commands import (
-    abandon_job, abort_job, authors, create, create_account, create_tmpdir, get, ls,
-    map_reduce, raises_yt_error, read_table, release_breakpoint, set_account_disk_space_limit, set_nodes_banned,
-    sort, wait, wait_breakpoint, with_breakpoint, write_table)
+    abandon_job, abort_job, authors, create, create_account, create_tmpdir, get, get_cell_tag, ls,
+    map_reduce, raises_yt_error, read_table, release_breakpoint, remember_controller_agent_config,
+    set_account_disk_space_limit, set_nodes_banned, sort, update_controller_agent_config, wait, wait_breakpoint,
+    with_breakpoint, write_table)
 
 from yt_type_helpers import make_schema
 
@@ -23,6 +24,12 @@ class TestPushBasedShuffleBase(YTEnvSetup):
         "controller_agent": {
             "testing_options": {
                 "enable_snapshot_cycle_after_materialization": False,
+            },
+            "sort_operation_options": {
+                "push_based_shuffle": {"enable": True},
+            },
+            "map_reduce_operation_options": {
+                "push_based_shuffle": {"enable": True},
             },
         },
     }
@@ -299,6 +306,16 @@ class TestPushBasedShuffleValidation(TestPushBasedShuffleBase):
         assert read_table("//tmp/t_out") == [{"key": "a"}]
 
     @authors("apollo1321")
+    @pytest.mark.parametrize("operation", ["map_reduce", "sort"])
+    def test_disabled_by_controller_agent_options(self, operation):
+        with remember_controller_agent_config():
+            update_controller_agent_config(f"{operation}_operation_options/push_based_shuffle/enable", False)
+            with raises_yt_error("Push-based shuffle is disabled"):
+                getattr(self, f"_run_{operation}")()
+            getattr(self, f"_run_{operation}")(use_push_based_shuffle=False)
+            assert read_table("//tmp/t_out") == [{"key": "a"}]
+
+    @authors("apollo1321")
     def test_intermediate_stream_schema_must_be_strict(self):
         with raises_yt_error("requires a strict intermediate stream schema"):
             self._run_map_reduce(in_schema=None)
@@ -456,7 +473,7 @@ class TestPushBasedShuffleStreaming(TestPushBasedShuffleKeyValueBase):
         rows = self._make_rows()
         op = self._start_map_reduce(rows, "cat; BREAKPOINT")
 
-        wait_breakpoint(job_count=2)
+        wait_breakpoint(op, job_count=2)
         self._wait_for_intermediate_sort_job(op)
 
         release_breakpoint()
@@ -476,7 +493,7 @@ class TestPushBasedShuffleStreaming(TestPushBasedShuffleKeyValueBase):
             map_job_count=1,
             mapper_format="dsv")
 
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         def first_batch_sorted():
             job_counter = self._get_intermediate_sort_job_counter(op)
@@ -491,7 +508,7 @@ class TestPushBasedShuffleStreaming(TestPushBasedShuffleKeyValueBase):
         first_batch_job_count = self._get_intermediate_sort_job_counter(op)["completed"]["total"]
 
         release_breakpoint()
-        wait_breakpoint(breakpoint_name="second_batch")
+        wait_breakpoint(op, breakpoint_name="second_batch")
         wait(
             lambda: self._get_intermediate_sort_job_counter(op)["completed"]["total"] > first_batch_job_count,
             timeout=30)
@@ -506,7 +523,7 @@ class TestPushBasedShuffleStreaming(TestPushBasedShuffleKeyValueBase):
         rows = self._make_rows()
         op = self._start_map_reduce(rows, "cat; BREAKPOINT")
 
-        job_ids = wait_breakpoint(job_count=2)
+        job_ids = wait_breakpoint(op, job_count=2)
         self._wait_for_intermediate_sort_job(op)
 
         abort_job(job_ids[0])
@@ -529,7 +546,7 @@ class TestPushBasedShuffleStreaming(TestPushBasedShuffleKeyValueBase):
         input_dir = create_tmpdir("mapper_input")
         op = self._start_map_reduce(rows, "tee {}/$YT_JOB_ID; BREAKPOINT".format(input_dir))
 
-        job_ids = wait_breakpoint(job_count=2)
+        job_ids = wait_breakpoint(op, job_count=2)
         self._wait_for_intermediate_sort_job(op)
 
         abandon_job(job_ids[0])
@@ -600,7 +617,7 @@ class TestPushBasedShuffleSessionFailures(TestPushBasedShuffleKeyValueBase):
         self._create_tables()
         op = self._run_map_reduce(with_intermediate_sort=True)
 
-        job_ids = wait_breakpoint(job_count=3)
+        job_ids = wait_breakpoint(op, job_count=3)
         release_breakpoint(job_id=job_ids[0])
 
         journal_chunk_nodes = self._get_journal_chunk_nodes()
@@ -622,7 +639,7 @@ class TestPushBasedShuffleSessionFailures(TestPushBasedShuffleKeyValueBase):
         self._create_tables()
         op = self._run_map_reduce(with_intermediate_sort)
 
-        wait_breakpoint(job_count=3)
+        wait_breakpoint(op, job_count=3)
 
         with Restarter(self.Env, NODES_SERVICE):
             pass
@@ -679,7 +696,7 @@ class TestPushBasedShuffleRevival(TestPushBasedShuffleBase):
             track=False,
         )
 
-        wait_breakpoint()
+        wait_breakpoint(op)
         op.wait_for_fresh_snapshot()
 
         with Restarter(self.Env, CONTROLLER_AGENTS_SERVICE):
@@ -747,11 +764,80 @@ class TestPushBasedShuffleIntermediateAccountAndMedium(TestPushBasedShuffleBase)
             track=False,
         )
 
-        wait_breakpoint()
+        wait_breakpoint(op)
         wait(lambda: len(self._get_journal_chunk_requisitions()) >= 2)
 
         for requisition in self._get_journal_chunk_requisitions():
             assert [(entry["account"], entry["medium"]) for entry in requisition] == [(self.ACCOUNT, self.MEDIUM)]
+
+        release_breakpoint()
+        op.track()
+
+        assert read_table("//tmp/t_out") == [{"key": "a"}]
+
+
+##################################################################
+
+
+class TestPushBasedShuffleMulticell(TestPushBasedShuffleBase):
+    ENABLE_MULTIDAEMON = False
+    NUM_MASTERS = 1
+    NUM_SECONDARY_MASTER_CELLS = 2
+    NUM_NODES = 1
+    NUM_SCHEDULERS = 1
+
+    MASTER_CELL_DESCRIPTORS = {
+        "11": {"roles": ["chunk_host"]},
+        "12": {"roles": ["chunk_host"]},
+    }
+
+    SCHEMA = make_schema(
+        [{"name": "key", "type": "string", "sort_order": "ascending"}],
+        strict=True,
+        unique_keys=False,
+    )
+
+    @staticmethod
+    def _get_journal_chunks():
+        return [
+            str(chunk)
+            for chunk in ls("//sys/chunks", attributes=["type"])
+            if chunk.attributes["type"] == "journal_chunk"
+        ]
+
+    @authors("apollo1321")
+    @pytest.mark.parametrize("cell_count", [1, 2])
+    def test_shuffle_chunks_are_created_on_intermediate_data_cells(self, cell_count):
+        update_controller_agent_config("intermediate_output_master_cell_count", cell_count)
+
+        for path in ["//tmp/t_in", "//tmp/t_out"]:
+            create("table", path, attributes={"replication_factor": 1, "schema": self.SCHEMA})
+        write_table("//tmp/t_in", [{"key": "a"}])
+
+        partition_count = 32
+        op = map_reduce(
+            in_="//tmp/t_in",
+            out="//tmp/t_out",
+            sort_by=["key"],
+            reducer_command="cat",
+            mapper_command=with_breakpoint("cat; BREAKPOINT"),
+            spec={
+                "use_push_based_shuffle": True,
+                "enable_legacy_live_preview": False,
+                "partition_count": partition_count,
+                "mapper": {"output_streams": [{"schema": self.SCHEMA}]},
+            },
+            track=False,
+        )
+
+        wait_breakpoint(op)
+        wait(lambda: len(self._get_journal_chunks()) >= partition_count)
+
+        chunk_host_cell_tags = {11, 12}
+        assert get_cell_tag(get(op.get_path() + "/@output_transaction_id")) not in chunk_host_cell_tags
+        chunk_cell_tags = {get_cell_tag(chunk) for chunk in self._get_journal_chunks()}
+        assert len(chunk_cell_tags) == cell_count
+        assert chunk_cell_tags <= chunk_host_cell_tags
 
         release_breakpoint()
         op.track()

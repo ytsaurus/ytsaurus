@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"go.ytsaurus.tech/yt/go/guid"
+	"go.ytsaurus.tech/yt/go/yson"
 )
 
 func TestIDJSONRoundTrip(t *testing.T) {
@@ -36,6 +37,38 @@ func TestIDJSONRoundTrip(t *testing.T) {
 			decoded := test.newValue()
 			require.NoError(t, json.Unmarshal(data, decoded))
 			require.Equal(t, id.String(), decoded.(fmt.Stringer).String())
+		})
+	}
+}
+
+func TestACERowPredicateModeRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		wireMode string
+		want     InapplicableRowAccessPredicateMode
+	}{
+		{"omitted", "", ""},
+		{"ignore", "ignore", InapplicableRowAccessPredicateModeIgnore},
+		{"fail", "fail", InapplicableRowAccessPredicateModeFail},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fields := map[string]string{"row_access_predicate": "x = 1"}
+			if tc.wireMode != "" {
+				fields["inapplicable_row_access_predicate_mode"] = tc.wireMode
+			}
+			data, err := yson.Marshal(fields)
+			require.NoError(t, err)
+
+			var ace ACE
+			require.NoError(t, yson.Unmarshal(data, &ace))
+			require.Equal(t, tc.want, ace.InapplicableRowAccessPredicateMode)
+
+			data, err = yson.Marshal(ace)
+			require.NoError(t, err)
+
+			var got map[string]string
+			require.NoError(t, yson.Unmarshal(data, &got))
+			require.Equal(t, fields, got)
 		})
 	}
 }

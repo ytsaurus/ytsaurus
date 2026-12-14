@@ -37,10 +37,14 @@ target_link_libraries(cpp-companion-server PUBLIC
   cpp-companion-client
   library-cpp-computation
   cpp-process_function-host
+  library-cpp-status_profiler
   library-profiling-solomon
   yt-library-program
+  yt-yt-build
   yt-core-http
   yt-core-https
+  yt-library-ytprof
+  library-ytprof-http
 )
 
 target_sources(cpp-companion-server PRIVATE

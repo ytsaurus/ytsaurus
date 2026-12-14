@@ -25,6 +25,7 @@ target_link_libraries(public-udf-support PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
+  minikql-codegen-unwind
   essentials-public-udf
 )
 

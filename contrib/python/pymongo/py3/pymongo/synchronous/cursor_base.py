@@ -17,8 +17,7 @@
 from __future__ import annotations
 
 from abc import abstractmethod
-from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Any, cast
 
 from pymongo import _csot
 from pymongo.cursor_shared import _CURSOR_DOC_FIELDS, _AgnosticCursorBase, _split_message
@@ -30,6 +29,9 @@ from pymongo.synchronous.helpers import _handle_reauth
 from pymongo.typings import _DocumentOut, _DocumentType
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+    from types import TracebackType
+
     from pymongo.read_preferences import _ServerMode
     from pymongo.synchronous.client_session import ClientSession
     from pymongo.synchronous.pool import Connection
@@ -38,7 +40,7 @@ _IS_SYNC = True
 
 
 def _operation_to_command(
-    operation: Union[_Query, _GetMore],
+    operation: _Query | _GetMore,
     conn: Connection,
     apply_timeout: bool,
 ) -> tuple[dict[str, Any], str]:
@@ -55,7 +57,7 @@ class _ConnectionManager:
     """Used with exhaust cursors to ensure the connection is returned."""
 
     def __init__(self, conn: Connection, more_to_come: bool):
-        self.conn: Optional[Connection] = conn
+        self.conn: Connection | None = conn
         self.more_to_come = more_to_come
         self._lock = _create_lock()
 
@@ -73,26 +75,24 @@ class _CursorBase(_AgnosticCursorBase[_DocumentType]):
     """Synchronous cursor base class."""
 
     @property
-    def session(self) -> Optional[ClientSession]:
+    def session(self) -> ClientSession | None:
         """The cursor's :class:`~pymongo.client_session.ClientSession`, or None.
 
         .. versionadded:: 3.6
         """
-        if self._session and not self._session._implicit:
-            return self._session
-        return None
+        return cast("ClientSession | None", super().session)
 
     @abstractmethod
-    def _next_batch(self, result: list, total: Optional[int] = None) -> bool:  # type: ignore[type-arg]
+    def _next_batch(self, result: list, total: int | None = None) -> bool:  # type: ignore[type-arg]
         ...
 
     @abstractmethod
     def _unpack_response(
         self,
         response: _OpMsg,
-        cursor_id: Optional[int],
+        cursor_id: int | None,
         codec_options: Any,
-        user_fields: Optional[Mapping[str, Any]] = None,
+        user_fields: Mapping[str, Any] | None = None,
         legacy_response: bool = False,
     ) -> Sequence[_DocumentOut]: ...
 
@@ -100,7 +100,7 @@ class _CursorBase(_AgnosticCursorBase[_DocumentType]):
     def _run_with_conn(
         self,
         conn: Connection,
-        operation: Union[_Query, _GetMore],
+        operation: _Query | _GetMore,
         read_preference: _ServerMode,
     ) -> Response:
         """Execute a cursor operation on the given connection and return a Response.
@@ -166,7 +166,7 @@ class _CursorBase(_AgnosticCursorBase[_DocumentType]):
         )
 
     def _die_lock(self) -> None:
-        """Closes this cursor."""
+        """Close this cursor."""
         try:
             already_killed = self._killed
         except AttributeError:
@@ -189,12 +189,17 @@ class _CursorBase(_AgnosticCursorBase[_DocumentType]):
         """Explicitly close / kill this cursor."""
         self._die_lock()
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
         self.close()
 
     @_csot.apply
-    def to_list(self, length: Optional[int] = None) -> list[_DocumentType]:
-        """Converts the contents of this cursor to a list more efficiently than ``[doc for doc in cursor]``.
+    def to_list(self, length: int | None = None) -> list[_DocumentType]:
+        """Convert this cursor's contents to a list more efficiently than iterating over it.
 
         To use::
 

@@ -718,7 +718,9 @@ public:
 
         if (mode) {
             replica->SetMode(*mode);
-            FireUponTableReplicaUpdate(replica);
+            FireUponTableReplicaUpdate(
+                replica,
+                NRpc::GetCurrentAuthenticationIdentity().User == NSecurityClient::ReplicatedTableTrackerUserName);
         }
 
         if (atomicity) {
@@ -731,7 +733,9 @@ public:
 
         if (enableReplicatedTableTracker) {
             replica->SetEnableReplicatedTableTracker(*enableReplicatedTableTracker);
-            FireUponTableReplicaUpdate(replica);
+            FireUponTableReplicaUpdate(
+                replica,
+                /*initiatedByTracker*/ false);
         }
 
         if (enabled) {
@@ -2755,7 +2759,7 @@ public:
         for (auto* cellBase : cellManager->Cells(ECellarType::Tablet)) {
             YT_VERIFY(cellBase->GetType() == EObjectType::TabletCell);
             auto* cell = cellBase->As<TTabletCell>();
-            cell->GossipStatistics().Local() = NTabletServer::TTabletCellStatistics();
+            cell->GossipStatistics().Local() = TTabletCellStatistics();
             for (auto tablet : cell->Tablets()) {
                 if (tablet->Servant().GetCell() == cell) {
                     cell->GossipStatistics().Local() += tablet->GetTabletStatistics();
@@ -2872,7 +2876,9 @@ public:
         }
     }
 
-    void FireUponTableReplicaUpdate(TTableReplica* replica) override
+    void FireUponTableReplicaUpdate(
+        TTableReplica* replica,
+        bool initiatedByTracker) override
     {
         ReplicaCreated_.Fire(TReplicaData{
             .TableId = replica->GetTable()->GetId(),
@@ -2883,6 +2889,7 @@ public:
             .TablePath = replica->GetReplicaPath(),
             .TrackingEnabled = replica->GetEnableReplicatedTableTracker(),
             .ContentType = ETableReplicaContentType::Data,
+            .ModeChangeInitiatedByTracker = initiatedByTracker,
         });
     }
 
@@ -4507,6 +4514,7 @@ private:
         DefaultTabletCellBundle_ = nullptr;
         NonAvenueTabletCount_ = 0;
         MigrateLegacyBaseIOConfigs_ = false;
+        RecomputeAllTabletCellStatistics_ = false;
     }
 
     void SetZeroState() override
@@ -5173,6 +5181,24 @@ private:
             FromProto<std::vector<TStoreId>>(response->mount_hint().eden_store_ids()));
         DiscardDynamicStores(typedTablet);
 
+        const auto& chunkManager = Bootstrap_->GetChunkManager();
+        for (const auto& protoChunkId : response->prolonged_chunks_to_remove()) {
+            auto chunkId = FromProto<TChunkId>(protoChunkId);
+            chunkManager->ExpireProlongedChunk(chunkId, TChunkProlongationCookie(tabletId));
+            bool erased = typedTablet->ProlongedChunks().erase(chunkId);
+
+            YT_TLOG_DEBUG_UNLESS(erased, "Expired prolonged chunk missing from tablet")
+                .With("ChunkId", chunkId)
+                .With("TabletId", tabletId);
+        }
+        if (!typedTablet->ProlongedChunks().empty()) {
+            YT_TLOG_ALERT("Tablet contains prolonged chunks after unmount, clearing")
+                .With("TabletId", tabletId)
+                .With("ChunkIds", typedTablet->ProlongedChunks());
+
+            typedTablet->ProlongedChunks().clear();
+        }
+
         DoTabletServantUnmounted(tablet, servant, /*force*/ false);
 
         TabletActionManager_->OnTabletActionStateChanged(tablet->GetAction());
@@ -5697,7 +5723,9 @@ private:
                 YT_ABORT();
         }
 
-        FireUponTableReplicaUpdate(replica);
+        FireUponTableReplicaUpdate(
+            replica,
+            /*initiatedByTracker*/ false);
     }
 
     void DiscardDynamicStores(TTablet* tablet)
@@ -6637,6 +6665,14 @@ private:
         }
 
         DoUnmountTabletBase(tablet, force);
+
+        if (force) {
+            const auto& chunkManager = Bootstrap_->GetChunkManager();
+            for (const auto& chunkId : tablet->ProlongedChunks()) {
+                chunkManager->ExpireProlongedChunk(chunkId, TChunkProlongationCookie(tablet->GetId()));
+            }
+            tablet->ProlongedChunks().clear();
+        }
 
         YT_VERIFY(tablet->Servant());
 

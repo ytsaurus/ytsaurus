@@ -6,6 +6,8 @@ ALLOCATOR(TCMALLOC)
 
 SRCS(
     job_statistics_wire_ut.cpp
+    statistics_ut.cpp
+    structs_ut.cpp
 )
 
 INCLUDE(${ARCADIA_ROOT}/yt/opensource.inc)

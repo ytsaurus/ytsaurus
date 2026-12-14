@@ -19,11 +19,11 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any
 
 
 class ReadConcern:
-    """ReadConcern
+    """ReadConcern.
 
     :param level: (string) The read concern level specifies the level of
           isolation for read operations.  For example, a read operation using a
@@ -35,22 +35,20 @@ class ReadConcern:
 
     """
 
-    def __init__(self, level: Optional[str] = None) -> None:
+    def __init__(self, level: str | None = None) -> None:
         if level is None or isinstance(level, str):
             self.__level = level
         else:
             raise TypeError(f"level must be a string or None, not {type(level)}")
 
     @property
-    def level(self) -> Optional[str]:
+    def level(self) -> str | None:
         """The read concern level."""
         return self.__level
 
     @property
     def ok_for_legacy(self) -> bool:
-        """Return ``True`` if this read concern is compatible with
-        old wire protocol versions.
-        """
+        """Return ``True`` if this read concern is compatible with old wire protocol versions."""
         return self.level is None or self.level == "local"
 
     @property
@@ -66,7 +64,7 @@ class ReadConcern:
             doc["level"] = self.level
         return doc
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         if isinstance(other, ReadConcern):
             return self.document == other.document
         return NotImplemented

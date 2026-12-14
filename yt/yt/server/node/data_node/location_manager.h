@@ -69,6 +69,8 @@ public:
     std::vector<TLocationLivenessInfo> MapLocationToLivenessInfo(
         const std::vector<NDiskManager::TDiskInfo>& diskInfos);
 
+    bool IsDiskInScope(const NDiskManager::TDiskInfo& diskInfo) const;
+
 private:
     const NDiskManager::IDiskInfoProviderPtr DiskInfoProvider_;
     const TChunkStorePtr ChunkStore_;

@@ -1,12 +1,16 @@
 #pragma once
 
+#include "connector_controllers.h"
+#include "key_count_partitioning.h"
 #include "public.h"
 
+#include <yt/yt/flow/library/cpp/common/availability_group.h>
 #include <yt/yt/flow/library/cpp/common/computation_controller.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/init_context.h>
 #include <yt/yt/flow/library/cpp/common/state_client.h>
 
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 #include <yt/yt/flow/library/cpp/throughput_autoscaler/processing_meter.h>
 #include <yt/yt/flow/library/cpp/throughput_autoscaler/throughput_autoscaler.h>
 
@@ -16,15 +20,69 @@ namespace NYT::NFlow::NPartitioning {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TPartitioningDescription
+{
+    struct TRange
+    {
+        TPartitioningSpecPtr PartitioningSpec;
+        TDynamicPartitioningSpecPtr DynamicPartitioningSpec;
+        //! Widest last-known channel count among currently configured sinks, or null when none is available.
+        std::optional<i64> MaxSinkChannelCount;
+        //! Version of the accumulated last-known per-sink channel counts; zero means none were observed.
+        TVersion SinkTopologyVersion;
+    };
+
+    struct TSource
+    {
+        //! Desired source keys and worker specs, or null when enumeration is unavailable.
+        std::optional<THashMap<TKey, NYTree::IMapNodePtr>> ExpectedKeys;
+    };
+
+    std::variant<TRange, TSource> Value;
+};
+
+struct TPartitioningTopology
+{
+    struct TRange
+    { };
+
+    struct TSource
+    {
+        //! Expected source keys; null means enumeration is unavailable.
+        std::optional<THashSet<TKey>> ExpectedKeys;
+    };
+
+    std::variant<TRange, TSource> Value;
+};
+
+struct TSourceProgress
+{
+    THashSet<TKey> ReadAlignmentExcludedKeys;
+    THashMap<TKey, TAvailabilityGroupOrigin> Groups;
+    THashMap<TStreamId, TFutureStreamInflight> FuturePartitions;
+};
+
+struct TProgressSnapshot
+{
+    TPartitioningTopology Topology;
+    //! An unavailable source bound can coexist with a known topology.
+    TErrorOr<TSourceProgress> SourceProgress = TSourceProgress{};
+};
+
 //! Persisted coordinator state for one computation.
 struct TComputationPartitioningState
     : public NYTree::TYsonStruct
 {
+    TIntrusivePtr<TVersionedValue<THashMap<TSinkId, i64>>> SinkChannelCounts;
     std::optional<TVersion> LastAppliedSinkTopologyVersion;
+    std::optional<TSuppressedAvailabilityGroupsBySource> SuppressedGroups;
+    //! Flat legacy names awaiting a successful source listing.
+    THashSet<std::string> PendingLegacySuppressedGroups;
     //! Source partitions to remove after their key disappears and they finish draining.
     THashSet<TPartitionId> RetiringSourcePartitions;
     TThroughputFeedbackState ThroughputAutoscaler;
     NYson::TYsonString ThroughputDemandHistory;
+    TKeyCountPartitioningStatePtr KeyCountPartitioning;
 
     REGISTER_YSON_STRUCT(TComputationPartitioningState);
 
@@ -55,9 +113,10 @@ class TPartitioningCoordinator
     : public TRefCounted
 {
 public:
-    static constexpr int DefaultMinInputPartitionCount = TPartitioningSpec::DefaultMinPartitionCount;
-    static constexpr int DefaultMaxInputPartitionCount = TPartitioningSpec::DefaultMaxPartitionCount;
+    static constexpr int DefaultMinInputPartitionCount = TDynamicPartitioningSpec::DefaultMinPartitionCount;
+    static constexpr int DefaultMaxInputPartitionCount = TDynamicPartitioningSpec::DefaultMaxPartitionCount;
     static constexpr int DefaultSinkChannelMultiplier = 3;
+    static constexpr int DefaultResourceBalancingPartitionsPerWorker = 20;
     static constexpr double DefaultDesiredAveragePartitionCpuLoad = 0.1;
     static constexpr double DefaultDesiredAveragePartitionMemoryUsed = 300'000'000;
     static constexpr double DefaultDesiredAveragePartitionMessagesPerSecond = 10'000;
@@ -69,21 +128,29 @@ public:
 
     TPartitioningCoordinator(
         const THashMap<TComputationId, IComputationControllerPtr>& computationControllers,
+        const THashMap<TComputationId, TComputationConnectorControllers>& connectors,
         TPipelineSpecPtr pipelineSpec,
         IInitContextPtr initContext,
+        const THashMap<TComputationId, NYson::TYsonString>& legacyPartitioningStates,
+        IVersionProviderPtr versionProvider,
         NLogging::TLogger logger,
         NLogging::TLogger publicLogger,
         NProfiling::TProfiler profiler = {},
         IStatusProfilerPtr statusProfiler = {});
 
     void BeginIteration(const TFlowViewPtr& committedFlowView);
+    void UpdateSuppressedGroups(const TComputationId& computationId, const TSuppressedAvailabilityGroupsBySource& groups);
+    TProgressSnapshot ObserveProgress(
+        const TComputationId& computationId,
+        const std::vector<TPartitionId>& partitions,
+        const TFlowViewPtr& flowView);
     //! Returns whether the computation's current partitions cover its desired partitioning.
     bool IsFullCoverage(
-        const TComputationId& computationId,
+        const TPartitioningTopology& topology,
         const std::vector<TPartitionId>& computationPartitions,
         const TFlowViewPtr& flowView);
     void DoPartitioning(const TFlowViewPtr& flowView);
-    void Sync();
+    const THashMap<TComputationId, NYson::TYsonString>& Sync();
     void Commit();
 
     //! Peak-hold envelope follower used to damp partition-count reductions.
@@ -105,7 +172,7 @@ private:
     struct TPreparedComputationPartitioning
     {
         TGroupedPartitions Grouped;
-        IComputationController::TPartitioningDescription Description;
+        TPartitioningDescription Description;
     };
 
     struct TCriterionEmaState
@@ -156,7 +223,11 @@ private:
     struct TComputationState
     {
         IComputationControllerPtr Controller;
+        TComputationConnectorControllers Connectors;
+        std::optional<THashMap<TStreamId, std::optional<TSourceObservation>>> SourceObservations;
+        std::unique_ptr<TKeyCountPartitioning> KeyCount;
         TComputationSpecPtr Spec;
+        std::vector<TStreamId> TopologicalStreamOrder;
         NLogging::TLogger Logger;
         NLogging::TLogger PublicLogger;
 
@@ -167,10 +238,12 @@ private:
         THashMap<std::string, NProfiling::TCounter> RepartitionCounters;
 
         TInstant LastRepartitionTime = TInstant::Zero();
+        TInstant LastPartitionCountChangeTime = TInstant::Zero();
         TInstant LastObservedCommonRepartitioningInstant = TInstant::Zero();
         THashMap<EPartitioningCriterion, TCriterionEmaState> CriterionProposedCountEma;
         TComputationPartitioningStatePtr PersistedState;
         IStatusErrorStatePtr ThroughputErrorState;
+        TVersion SerializedSinkTopologyVersion{0};
         std::optional<TVersion> PendingAppliedSinkTopologyVersion;
         std::optional<TVersion> PreviousAppliedSinkTopologyVersion;
         std::optional<THashSet<TPartitionId>> PreviousRetiringSourcePartitions;
@@ -183,7 +256,7 @@ private:
     struct TRangePartitioningParameters
     {
         TComputationId ComputationId;
-        TPartitioningSpecPtr PartitioningSpec;
+        TDynamicPartitioningSpecPtr PartitioningSpec;
         THashSet<TStreamId> TimerStreamIds;
         bool FirstKeyIsUint = false;
         bool EnableNonUintKey = false;
@@ -195,9 +268,10 @@ private:
         const THashMap<TPartitionId, TKeyRange>& PartitionRanges;
 
         bool AllPartitionsHaveStatuses = false;
-        bool AllPartitionsHavePivots = false;
+        bool HasRequiredPivots = false;
         bool AnotherComputationRecentlyRepartitioned = false;
         TDuration NormalFlightDuration;
+        TDuration RebalanceFlightDuration;
 
         i64 ProposedCount = 0;
         bool RecreateNow = false;
@@ -206,6 +280,7 @@ private:
         THashMap<TPartitionId, double> Weights;
         std::optional<i64> MaxSinkChannelCount;
 
+        THashSet<TPartitionId> RetainedPartitions;
         std::vector<TKeyRange> NewRanges;
         std::vector<double> NewWeights;
 
@@ -223,31 +298,45 @@ private:
         std::string Reason;
     };
 
+    struct TPartitionSettings
+    {
+        NYTree::IMapNodePtr ActiveSource;
+        THashSet<TStreamId> BlockedOutputStreams;
+    };
+
+    using TPartitionSettingsMap = THashMap<TPartitionId, TPartitionSettings>;
+
+    void ObserveSources(
+        TComputationState* computation,
+        const std::vector<TPartitionId>& partitions,
+        const TFlowViewPtr& flowView);
+
+    TProgressSnapshot ObserveSourceProgress(
+        const TComputationState& computation,
+        const TFlowViewPtr& flowView) const;
+
+    TPartitioningDescription DescribePartitioning(
+        TComputationState& computation) const;
+
+    void ApplyDynamicPartitionSpecs(
+        const TFlowViewPtr& flowView,
+        const TPartitionSettingsMap& settings) const;
+
     void DoComputationPartitioning(
         const TComputationId& computationId,
         TComputationState& state,
         TPreparedComputationPartitioning prepared,
-        const TFlowViewPtr& flowView);
+        const TFlowViewPtr& flowView,
+        TPartitionSettingsMap* settings);
 
     static TGroupedPartitions GroupPartitions(
         const std::vector<TPartitionId>& computationPartitions,
         const TFlowViewPtr& flowView);
 
-    IComputationController::TPartitioningStatus BuildPartitioningStatus(
-        const TGroupedPartitions& grouped,
-        const TFlowViewPtr& flowView) const;
-
     TRangePartitioningParameters BuildRangePartitioningParameters(
-        TPartitioningSpecPtr partitioningSpec,
+        TDynamicPartitioningSpecPtr partitioningSpec,
         const TComputationId& computationId,
         const TFlowViewPtr& flowView) const;
-
-    static NYTree::IMapNodePtr BuildRangeDynamicPartitionSpec(
-        THashSet<TStreamId> blockedOutputStreams);
-    static NYTree::IMapNodePtr BuildSourceDynamicPartitionSpec(
-        NYTree::IMapNodePtr activeSourceSpec,
-        THashSet<TStreamId> blockedOutputStreams,
-        bool availabilityGroupUnavailable);
 
     void InputAutoPartitioningCollectData(
         TComputationState& state,
@@ -271,28 +360,22 @@ private:
     void CompletePartition(
         const TFlowViewPtr& flowView,
         const TPartitionId& partitionId) const;
-    void CreateSourcePartition(
+    TPartitionId CreateSourcePartition(
         const TComputationId& computationId,
         const TFlowViewPtr& flowView,
-        const TKey& sourceKey,
-        const NYTree::IMapNodePtr& dynamicComputationPartitionSpec,
-        const NLogging::TLogger& logger) const;
-    void CreateRangePartition(
+        const TKey& sourceKey) const;
+    TPartitionId CreateRangePartition(
         const TComputationId& computationId,
         const TFlowViewPtr& flowView,
         const TKey& lowerKey,
-        const TKey& upperKey,
-        const NYTree::IMapNodePtr& dynamicComputationPartitionSpec,
-        const NLogging::TLogger& logger) const;
-    void UpdateDynamicPartitionSpec(
-        const TFlowViewPtr& flowView,
-        const TPartitionId& partitionId,
-        const NYTree::IMapNodePtr& dynamicComputationPartitionSpec,
-        const NLogging::TLogger& logger) const;
+        const TKey& upperKey) const;
 
 private:
+    const IVersionProviderPtr VersionProvider_;
     TMutableStateClient<TPartitioningCoordinatorState> PersistedState_;
+    THashMap<TComputationId, NYson::TYsonString> LegacySinkStates_;
     THashMap<TComputationId, TComputationState> Computations_;
+    THashMap<TComputationId, i64> ResourceBalancingWorkerCounts_;
     std::vector<TComputationId> ComputationOrder_;
     TInstant LastRepartitioningInstant_ = TInstant::Zero();
     bool EnableThroughputAutoscaler_{};

@@ -2,6 +2,9 @@
 
 #include <yt/yt/core/misc/serialize.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
+
 namespace NYT::NChunkServer {
 
 using namespace NCellMaster;
@@ -23,21 +26,16 @@ TChunkMergerViolatedCriteriaStatistics& TChunkMergerViolatedCriteriaStatistics::
     return *this;
 }
 
-void TChunkMergerTraversalInfo::Save(TSaveContext& context) const
+void TChunkMergerTraversalInfo::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Save;
-
-    Save(context, ChunkCount);
-    Save(context, ConfigVersion);
+    PHOENIX_REGISTER_FIELD(1, ChunkCount);
+    PHOENIX_REGISTER_FIELD(2, ConfigVersion);
 }
 
-void TChunkMergerTraversalInfo::Load(TLoadContext& context)
-{
-    using NYT::Load;
+PHOENIX_DEFINE_TYPE(TChunkMergerTraversalInfo);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkMergerTraversalInfo);
 
-    Load(context, ChunkCount);
-    Load(context, ConfigVersion);
-}
+////////////////////////////////////////////////////////////////////////////////
 
 void FormatValue(TStringBuilderBase* builder, const TChunkMergerTraversalStatistics& traversalStatistics, TStringBuf /*spec*/)
 {
@@ -46,23 +44,15 @@ void FormatValue(TStringBuilderBase* builder, const TChunkMergerTraversalStatist
         traversalStatistics.ConfigVersion);
 }
 
-void TChunkMergerInfo::Save(TSaveContext& context) const
+void TChunkMergerInfo::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Save;
-
-    Save(context, TraversalInfo);
-    Save(context, UpdatedSinceLastMerge);
-    Save(context, Revision);
+    PHOENIX_REGISTER_FIELD(1, TraversalInfo);
+    PHOENIX_REGISTER_FIELD(2, UpdatedSinceLastMerge);
+    PHOENIX_REGISTER_FIELD(3, Revision);
 }
 
-void TChunkMergerInfo::Load(TLoadContext& context)
-{
-    using NYT::Load;
-
-    Load(context, TraversalInfo);
-    Load(context, UpdatedSinceLastMerge);
-    Load(context, Revision);
-}
+PHOENIX_DEFINE_TYPE(TChunkMergerInfo);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkMergerInfo);
 
 ////////////////////////////////////////////////////////////////////////////////
 

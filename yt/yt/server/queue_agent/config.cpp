@@ -266,6 +266,8 @@ void TQueueAgentComponentDynamicConfig::Register(TRegistrar registrar)
         .DefaultNew();
     registrar.Parameter("dynamic_state", &TThis::DynamicState)
         .DefaultNew();
+    registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
+        .DefaultNew();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

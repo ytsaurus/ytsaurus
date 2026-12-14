@@ -111,8 +111,13 @@ void TChunkLocationConfig::ApplyDynamicInplace(const TChunkLocationDynamicConfig
         UpdateYsonStructField(FairShareWorkloadCategoryWeights[category], dynamicConfig.FairShareWorkloadCategoryWeights[category]);
     }
 
+    UpdateYsonStructField(FairShareSystemWeight, dynamicConfig.FairShareSystemWeight);
+    UpdateYsonStructField(FairShareUserWeight, dynamicConfig.FairShareUserWeight);
+
     UpdateYsonStructField(WeightedRequestWeight, dynamicConfig.WeightedRequestWeight);
     UpdateYsonStructField(UnweightedRequestWeight, dynamicConfig.UnweightedRequestWeight);
+
+    UpdateYsonStructField(EnableIOFairShare, dynamicConfig.EnableIOFairShare);
 
     UpdateYsonStructField(MemoryLimitFractionForStartingNewSessions, dynamicConfig.MemoryLimitFractionForStartingNewSessions);
 }
@@ -131,12 +136,22 @@ void TChunkLocationConfig::Register(TRegistrar registrar)
     registrar.Parameter("fair_share_workload_category_weights", &TThis::FairShareWorkloadCategoryWeights)
         .Default();
 
+    registrar.Parameter("fair_share_system_weight", &TThis::FairShareSystemWeight)
+        .GreaterThan(0.0)
+        .Optional();
+    registrar.Parameter("fair_share_user_weight", &TThis::FairShareUserWeight)
+        .GreaterThan(0.0)
+        .Optional();
+
     registrar.Parameter("weighted_request_weight", &TThis::WeightedRequestWeight)
         .GreaterThanOrEqual(0.0)
         .Default(1.0);
     registrar.Parameter("unweighted_request_weight", &TThis::UnweightedRequestWeight)
         .GreaterThanOrEqual(0.0)
         .Default(1.0);
+
+    registrar.Parameter("enable_io_fair_share", &TThis::EnableIOFairShare)
+        .Default(false);
 
     registrar.Parameter("memory_limit_fraction_for_starting_new_sessions", &TThis::MemoryLimitFractionForStartingNewSessions)
         .GreaterThanOrEqual(0.0)
@@ -187,11 +202,21 @@ void TChunkLocationDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("fair_share_workload_category_weights", &TThis::FairShareWorkloadCategoryWeights)
         .Default();
 
+    registrar.Parameter("fair_share_system_weight", &TThis::FairShareSystemWeight)
+        .GreaterThan(0.0)
+        .Optional();
+    registrar.Parameter("fair_share_user_weight", &TThis::FairShareUserWeight)
+        .GreaterThan(0.0)
+        .Optional();
+
     registrar.Parameter("weighted_request_weight", &TThis::WeightedRequestWeight)
         .GreaterThanOrEqual(0.0)
         .Optional();
     registrar.Parameter("unweighted_request_weight", &TThis::UnweightedRequestWeight)
         .GreaterThanOrEqual(0.0)
+        .Optional();
+
+    registrar.Parameter("enable_io_fair_share", &TThis::EnableIOFairShare)
         .Optional();
 
     registrar.Parameter("memory_limit_fraction_for_starting_new_sessions", &TThis::MemoryLimitFractionForStartingNewSessions)
@@ -397,6 +422,11 @@ void TLayerLocationConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("resides_on_tmpfs", &TThis::ResidesOnTmpfs)
         .Default(false);
+
+    registrar.Parameter("layer_import_location_concurrency", &TThis::LayerImportLocationConcurrency)
+        .Default(1)
+        .GreaterThan(0)
+        .LessThanOrEqual(16);
 
     registrar.Parameter("disk_health_checker", &TThis::DiskHealthChecker)
         .DefaultNew();
@@ -649,6 +679,9 @@ void TIOThroughputMeterConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("testing_time_hard_limit", &TThis::TestingTimeHardLimit)
         .Default(TDuration::Minutes(120));
+
+    registrar.Parameter("use_device_io_stats", &TThis::UseDeviceIOStats)
+        .Default(true);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -832,7 +865,6 @@ void TJournalManagerConfig::Register(TRegistrar registrar)
             // Assumes journal placement on a fast medium (SSD, NVME), consider changing
             // these settings if you use HDD.
             auto multiplexedChangelog = New<TMultiplexedChangelogConfig>();
-            multiplexedChangelog->FlushQuantum = TDuration::MilliSeconds(1);
             multiplexedChangelog->FlushPeriod = TDuration::MilliSeconds(1);
 
             return multiplexedChangelog;
@@ -1238,6 +1270,7 @@ void TDataNodeDynamicConfig::Register(TRegistrar registrar)
         .Default();
 
     registrar.Parameter("io_statistics_update_timeout", &TThis::IOStatisticsUpdateTimeout)
+        .GreaterThanOrEqual(TDuration::MilliSeconds(1))
         .Default(TDuration::Seconds(10));
 
     registrar.Parameter("read_meta_timeout_fraction", &TThis::ReadMetaTimeoutFraction)

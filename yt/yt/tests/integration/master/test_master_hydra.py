@@ -321,19 +321,17 @@ class TestHydraLogicalVersion(YTEnvSetup):
         def wait_for_counter_to_change_2():
             wait(lambda: create("table", "//tmp/table_2", tx=tx2), ignore_exceptions=True)
 
-        first_request = self.spawn_additional_thread(name="create first table",
-                                                     target=wait_for_counter_to_change_1)
+        first_request = self.submit_additional_task(wait_for_counter_to_change_1)
 
-        second_request = self.spawn_additional_thread(name="create second table",
-                                                      target=wait_for_counter_to_change_2)
+        second_request = self.submit_additional_task(wait_for_counter_to_change_2)
 
         time.sleep(1)  # Let some more mutations accumulate.
 
         remove("//sys/@config/multicell_manager/testing/frozen_hive_edges",
                suppress_transaction_coordinator_sync=True)
 
-        first_request.join()
-        second_request.join()
+        first_request.result()
+        second_request.result()
 
         table_1_revision = get("//tmp/table_1/@revision", tx=tx1)
         table_2_revision = get("//tmp/table_2/@revision", tx=tx2)

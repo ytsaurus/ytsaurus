@@ -232,6 +232,8 @@ void TStoreFlusherDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("min_forced_flush_data_size", &TThis::MinForcedFlushDataSize)
         .GreaterThan(0)
         .Optional();
+    registrar.Parameter("use_query_pool", &TThis::UseQueryPool)
+        .Default(false);
     registrar.Parameter("orchid", &TThis::Orchid)
         .DefaultNew();
 }
@@ -287,6 +289,8 @@ void TStoreCompactorDynamicConfig::Register(TRegistrar registrar)
         .Optional();
     registrar.Parameter("partitioning_query_pool", &TThis::PartitioningFairSharePool)
         .Optional();
+    registrar.Parameter("use_query_pool", &TThis::UseQueryPool)
+        .Default(false);
 
     registrar.Parameter("reuse_compaction_invoker_for_writer_compression", &TThis::ReuseCompactionInvokerForWriterCompression)
         .Default(false);
@@ -314,6 +318,10 @@ void TStoreCompactorDynamicConfig::Register(TRegistrar registrar)
 void TGlobalStoresUpdateThrottlerConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("enable", &TThis::Enable)
+        .Default(false);
+    registrar.Parameter("enable_flush", &TThis::EnableFlush)
+        .Default(false);
+    registrar.Parameter("enable_sweep", &TThis::EnableSweep)
         .Default(false);
     registrar.Parameter("rpc_timeout", &TThis::RpcTimeout)
         .Default(TDuration::Minutes(1));
@@ -626,6 +634,9 @@ void TSmoothMovementTrackerDynamicConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("source_tablet_snapshot_eviction_timeout", &TThis::SourceTabletSnapshotEvictionTimeout)
         .Default(TDuration::Minutes(1));
+
+    registrar.Parameter("barrier_transaction_abort_delay", &TThis::BarrierTransactionAbortDelay)
+        .Default(TDuration::Zero());
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -633,7 +644,7 @@ void TSmoothMovementTrackerDynamicConfig::Register(TRegistrar registrar)
 void TRowCacheControllerDynamicConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("enabled", &TThis::Enabled)
-        .Default(false);
+        .Default(true);
     registrar.Parameter("period", &TThis::Period)
         .Default(TDuration::Minutes(2));
     registrar.Parameter("memory_limit_gap_in_bytes", &TThis::MemoryLimitGapInBytes)
@@ -799,6 +810,11 @@ void TTabletNodeDynamicConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("client_cache", &TThis::ClientCache)
         .DefaultNew();
+
+    registrar.Parameter("use_query_pool_for_bus_xfer", &TThis::UseQueryPoolForBusXfer)
+        .Default(false);
+    registrar.Parameter("use_query_pool_for_rpc", &TThis::UseQueryPoolForRpc)
+        .Default(false);
 
     registrar.Postprocessor([] (TThis* config) {
         // Instantiate default distributed throttler configs.

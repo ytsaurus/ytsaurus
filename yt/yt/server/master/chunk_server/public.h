@@ -10,11 +10,11 @@
 
 #include <yt/yt/client/tablet_client/public.h>
 
+#include <library/cpp/yt/compact_containers/compact_set.h>
 #include <library/cpp/yt/compact_containers/compact_vector.h>
 
 #include <library/cpp/yt/containers/enum_indexed_array.h>
 
-#include <bitset>
 #include <map>
 
 namespace NYT::NChunkServer {
@@ -31,8 +31,8 @@ using NChunkClient::NullChunkListId;
 using NChunkClient::NullChunkTreeId;
 using NChunkClient::EChunkType;
 using NChunkClient::TypicalReplicaCount;
-using NChunkClient::MaxMediumCount;
-using NChunkClient::MediumIndexBound;
+using NChunkClient::GetMaxMediumCount;
+using NChunkClient::MediumIndexFitsInto;
 using NChunkClient::DefaultStoreMediumIndex;
 using NChunkClient::MaxMediumPriority;
 using NChunkClient::TDataCenterName;
@@ -112,6 +112,7 @@ DECLARE_REFCOUNTED_STRUCT(TDynamicAllyReplicaManagerConfig)
 DECLARE_REFCOUNTED_STRUCT(TDynamicConsistentReplicaPlacementConfig)
 DECLARE_REFCOUNTED_STRUCT(TDynamicSequoiaChunkReplicasConfig)
 DECLARE_REFCOUNTED_STRUCT(TDynamicSequoiaChunkReplicasStoreConfig)
+DECLARE_REFCOUNTED_STRUCT(TDynamicChunkProlongatorConfig)
 DECLARE_REFCOUNTED_STRUCT(TDomesticMediumConfig)
 DECLARE_REFCOUNTED_STRUCT(TS3MediumConfig)
 
@@ -183,7 +184,8 @@ DEFINE_ENUM(EChunkMergerStatus,
 using TLoadFactorToNodeMap = std::multimap<double, NNodeTrackerServer::TNode*>;
 using TLoadFactorToNodeIterator = TLoadFactorToNodeMap::iterator;
 
-using TMediumSet = std::bitset<MaxMediumCount>;
+// NB: Remember that compact set iterators may be invalidated on any modification!
+using TMediumSet = TCompactSet<int, NChunkClient::TypicalMediumCount>;
 
 using TChunkLists = TEnumIndexedArray<EChunkListContentType, TChunkList*>;
 
@@ -206,6 +208,8 @@ constexpr int ChunkLocationShardCount = 256;
 // deprecated TableChunkFormat and TableChunkFormatStatistics attributes.
 // Keep in sync with NChunkClient::EChunkFormat.
 TStringBuf SerializeChunkFormatAsTableChunkFormat(NChunkClient::EChunkFormat chunkFormat);
+
+using TChunkProlongationCookie = TGuid;
 
 ////////////////////////////////////////////////////////////////////////////////
 

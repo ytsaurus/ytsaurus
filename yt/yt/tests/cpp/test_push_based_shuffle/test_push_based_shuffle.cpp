@@ -1,6 +1,10 @@
 #include <yt/yt/tests/cpp/test_base/api_test_base.h>
 
 #include <yt/yt/ytlib/api/native/client.h>
+#include <yt/yt/ytlib/api/native/connection.h>
+
+#include <yt/yt/ytlib/cell_master_client/cell_directory.h>
+#include <yt/yt/ytlib/cell_master_client/cell_directory_synchronizer.h>
 
 #include <yt/yt/ytlib/chunk_client/chunk_reader_host.h>
 #include <yt/yt/ytlib/chunk_client/chunk_reader_options.h>
@@ -249,6 +253,15 @@ protected:
         ActionQueue_->Shutdown(/*graceful*/ true);
     }
 
+    TNonEmpty<NObjectClient::TCellTagList> GetChunkHostCellTags() const
+    {
+        WaitFor(NativeConnection_->GetMasterCellDirectorySynchronizer()->RecentSync())
+            .ThrowOnError();
+        return TNonEmpty(NativeConnection_
+            ->GetMasterCellDirectory()
+            ->GetMasterCellTagsWithRole(NCellMasterClient::EMasterCellRole::ChunkHost));
+    }
+
     struct TWrittenRecord
     {
         i32 WriterId = 0;
@@ -279,6 +292,7 @@ protected:
             PoolConfig_,
             ControllerConfig_,
             Transaction_->GetId(),
+            GetChunkHostCellTags(),
             /*slotCount*/ 1,
             WriterOptions_,
             WriterConfig_,
@@ -331,6 +345,7 @@ protected:
             PoolConfig_,
             ControllerConfig_,
             Transaction_->GetId(),
+            GetChunkHostCellTags(),
             /*slotCount*/ 1,
             WriterOptions_,
             WriterConfig_,

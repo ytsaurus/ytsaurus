@@ -33,6 +33,8 @@
 
 #include <yt/yt/library/orchid/orchid_service.h>
 
+#include <yt/yt/library/profiling/solomon/exporter.h>
+
 #include <yt/yt/library/program/build_attributes.h>
 #include <yt/yt/library/program/config.h>
 #include <yt/yt/library/program/helpers.h>
@@ -290,14 +292,16 @@ private:
             NativeClient_,
             ComponentStateChecker_,
             Config_->Root,
-            Config_->MinRequiredStateVersion);
+            Config_->MinRequiredStateVersion,
+            Config_->AdminsGroup);
 
         QueryTrackerProxy_ = CreateQueryTrackerProxy(
             NativeClient_,
             Config_->Root,
             DynamicConfigManager_->GetConfig()->QueryTracker,
             QueryTracker_->GetEngineProviders(),
-            Config_->MinRequiredStateVersion);
+            Config_->MinRequiredStateVersion,
+            Config_->AdminsGroup);
 
         RpcServer_->RegisterService(CreateProxyService(
             ProxyInvoker_,
@@ -385,6 +389,8 @@ private:
         if (QueryTrackerProxy_) {
             QueryTrackerProxy_->Reconfigure(newConfig->QueryTracker);
         }
+
+        ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(newConfig->SolomonExporter);
 
         YT_TLOG_DEBUG("Updated query tracker server dynamic config")
             .With("OldConfig", ConvertToYsonString(oldConfig, EYsonFormat::Text))

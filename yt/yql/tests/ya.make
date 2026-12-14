@@ -11,6 +11,8 @@ RECURSE_FOR_TESTS(
 
 IF (NOT OPENSOURCE)
     RECURSE_FOR_TESTS(
+        clique
+        custom
         dq
     )
 ENDIF()

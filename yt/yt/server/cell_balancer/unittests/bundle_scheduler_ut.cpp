@@ -20,6 +20,9 @@
 #include <util/random/shuffle.h>
 
 namespace NYT::NCellBalancer {
+
+using namespace NYTree;
+
 namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -125,7 +128,7 @@ protected:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-class TNodeTagsFilterManager
+class TNodeTagsFilterManagerTest
     : public TBundleSchedulerTest
 { };
 
@@ -337,6 +340,156 @@ TEST_P(TBundleSchedulerTest, AllocationQuotaExceeded)
     EXPECT_EQ(5 * GetDataCenterCount(), std::ssize(mutations.ChangedStates["bigd"]->NodeAllocations));
 }
 
+TEST_P(TBundleSchedulerTest, AllocationQuotaPerDataCenter)
+{
+    int dataCenterCount = GetDataCenterCount();
+    // The remainder does not result in additional instances in any data center.
+    auto input = GenerateInputContext(
+        /*nodeCount*/ 3 * dataCenterCount - 1,
+        /*writeThreadCount*/ 0,
+        /*proxyCount*/ 2 * dataCenterCount - 1);
+    const auto& bundleInfo = input.Bundles["bigd"];
+    const auto& targetConfig = bundleInfo->TargetConfig;
+    targetConfig->TabletNodeResourceGuarantee->Vcpu = 10000;
+    targetConfig->RpcProxyResourceGuarantee->Vcpu = 2000;
+    targetConfig->RpcProxyResourceGuarantee->NetBytes = 1_GB / 16;
+
+    int targetVcpu = 22000;
+    i64 targetMemory = 194_GB;
+    i64 targetNetwork = 5_GB / 16;
+    const std::vector<std::optional<int>> quotaDataCenterCounts = {std::nullopt, 1, dataCenterCount + 1};
+    for (auto quotaDataCenterCount : quotaDataCenterCounts) {
+        input.Zones["default-zone"]->QuotaDataCenterCount = quotaDataCenterCount;
+        int divisor = quotaDataCenterCount.value_or(dataCenterCount);
+
+        for (int resourceIndex = 0; resourceIndex < 3; ++resourceIndex) {
+            SCOPED_TRACE(Format("QuotaDataCenterCount: %v, ResourceIndex: %v", quotaDataCenterCount, resourceIndex));
+
+            auto quota = New<TResourceQuota>();
+            quota->Cpu = targetVcpu * divisor / 1000;
+            quota->Memory = targetMemory * divisor;
+            quota->Network = targetNetwork * divisor;
+            bundleInfo->ResourceQuota = quota;
+
+            TSchedulerMutations mutations;
+            ScheduleBundles(input, &mutations);
+
+            EXPECT_TRUE(mutations.AlertsToFire.empty());
+            EXPECT_EQ(3 * dataCenterCount, std::ssize(mutations.NewAllocations));
+            const auto& state = GetOrCrash(mutations.ChangedStates, "bigd");
+            EXPECT_EQ(2 * dataCenterCount, std::ssize(state->NodeAllocations));
+            EXPECT_EQ(dataCenterCount, std::ssize(state->ProxyAllocations));
+
+            const auto& perDataCenterQuotas = GetOrCrash(input.BundleResourceQuotaPerDataCenter, "bigd");
+            const auto& perDataCenterTargets = GetOrCrash(input.BundleResourceTargetPerDataCenter, "bigd");
+            EXPECT_EQ(dataCenterCount, std::ssize(perDataCenterQuotas));
+            EXPECT_EQ(dataCenterCount, std::ssize(perDataCenterTargets));
+            for (const auto& dataCenter : GetDataCenters(input)) {
+                const auto& perDataCenterQuota = GetOrCrash(perDataCenterQuotas, dataCenter);
+                EXPECT_EQ(targetVcpu, perDataCenterQuota->Vcpu);
+                EXPECT_EQ(targetMemory, perDataCenterQuota->Memory);
+                EXPECT_EQ(targetNetwork, perDataCenterQuota->NetBytes);
+
+                const auto& perDataCenterTarget = GetOrCrash(perDataCenterTargets, dataCenter);
+                EXPECT_EQ(targetVcpu, perDataCenterTarget->Vcpu);
+                EXPECT_EQ(targetMemory, perDataCenterTarget->Memory);
+                EXPECT_EQ(targetNetwork, perDataCenterTarget->NetBytes);
+            }
+
+            auto orchidInfo = GetOrCrash(NOrchid::GetBundlesInfo(input, mutations), "bigd");
+            EXPECT_EQ(targetVcpu * divisor, orchidInfo->ResourceQuota->Vcpu);
+            EXPECT_EQ(targetMemory * divisor, orchidInfo->ResourceQuota->Memory);
+
+            if (resourceIndex == 0) {
+                --quota->Cpu;
+            } else if (resourceIndex == 1) {
+                --quota->Memory;
+            } else {
+                --quota->Network;
+            }
+
+            mutations = {};
+            ScheduleBundles(input, &mutations);
+
+            EXPECT_TRUE(mutations.NewAllocations.empty());
+            EXPECT_EQ(2 * dataCenterCount, std::ssize(mutations.AlertsToFire));
+            for (const auto& alert : mutations.AlertsToFire) {
+                EXPECT_EQ("bundle_resource_quota_exceeded", alert.Id);
+                ASSERT_TRUE(alert.DataCenter);
+                EXPECT_TRUE(input.Zones["default-zone"]->DataCenters.contains(*alert.DataCenter));
+            }
+        }
+    }
+}
+
+TEST_P(TBundleSchedulerTest, AllocationWithZeroResourceQuota)
+{
+    const std::string bundleName = "bigd";
+    auto input = GenerateInputContext(GetDataCenterCount());
+    for (bool hasQuota : {false, true, false}) {
+        SCOPED_TRACE(Format("HasQuota: %v", hasQuota));
+
+        if (hasQuota) {
+            input.Bundles[bundleName]->ResourceQuota = New<TResourceQuota>();
+        } else {
+            input.Bundles[bundleName]->ResourceQuota.Reset();
+        }
+
+        TSchedulerMutations mutations;
+        ScheduleBundles(input, &mutations);
+
+        if (hasQuota) {
+            EXPECT_TRUE(mutations.NewAllocations.empty());
+            EXPECT_EQ(GetDataCenterCount(), std::ssize(mutations.AlertsToFire));
+            for (const auto& alert : mutations.AlertsToFire) {
+                EXPECT_EQ("bundle_resource_quota_exceeded", alert.Id);
+                EXPECT_EQ(bundleName, alert.BundleName);
+                ASSERT_TRUE(alert.DataCenter);
+                EXPECT_TRUE(input.Zones["default-zone"]->DataCenters.contains(*alert.DataCenter));
+            }
+        } else {
+            EXPECT_TRUE(mutations.AlertsToFire.empty());
+            VerifyMultiDCNodeAllocationRequests(mutations, ForEachDataCenter(input, 1));
+        }
+    }
+}
+
+TEST_P(TBundleSchedulerTest, AllocationNetworkQuotaPerDataCenter)
+{
+    auto input = GenerateInputContext(GetDataCenterCount());
+    input.Zones["default-zone"]->QuotaDataCenterCount = GetDataCenterCount() + 1;
+    auto quota = New<TResourceQuota>();
+    quota->Cpu = 1000;
+    quota->Memory = 10_TB;
+    input.Bundles["bigd"]->ResourceQuota = quota;
+
+    for (i64 networkQuota : {0, 1}) {
+        quota->Network = networkQuota;
+
+        TSchedulerMutations mutations;
+        ScheduleBundles(input, &mutations);
+
+        if (networkQuota == 0) {
+            EXPECT_TRUE(mutations.AlertsToFire.empty());
+            EXPECT_EQ(GetDataCenterCount(), std::ssize(mutations.NewAllocations));
+        } else {
+            EXPECT_TRUE(mutations.NewAllocations.empty());
+            EXPECT_EQ(GetDataCenterCount(), std::ssize(mutations.AlertsToFire));
+        }
+
+        const auto& perDataCenterQuotas = GetOrCrash(input.BundleResourceQuotaPerDataCenter, "bigd");
+        EXPECT_EQ(GetDataCenterCount(), std::ssize(perDataCenterQuotas));
+        for (const auto& dataCenter : GetDataCenters(input)) {
+            const auto& perDataCenterQuota = GetOrCrash(perDataCenterQuotas, dataCenter);
+            if (networkQuota == 0) {
+                EXPECT_FALSE(perDataCenterQuota->NetBytes);
+            } else {
+                EXPECT_EQ(0, perDataCenterQuota->NetBytes);
+            }
+        }
+    }
+}
+
 TEST_P(TBundleSchedulerTest, AllocationProgressTrackCompleted)
 {
     auto input = GenerateInputContext(2 * GetDataCenterCount());
@@ -385,6 +538,7 @@ TEST_P(TBundleSchedulerTest, AllocationProgressTrackCompleted)
         const auto& annotations = GetOrCrash(mutations.ChangedNodeAnnotations, nodeId);
         EXPECT_EQ(annotations->YPCluster, Format("yp-%v", dataCenterName));
         EXPECT_EQ(annotations->DataCenter, dataCenterName);
+        EXPECT_EQ(annotations->Zone, input.Bundles["bigd"]->Zone);
         EXPECT_EQ(annotations->AllocatedForBundle, "bigd");
         EXPECT_EQ(annotations->DeallocationStrategy, DeallocationStrategyHulkRequest);
         EXPECT_EQ(annotations->NannyService, Format("nanny-tablet-nodes-%v", dataCenterName));
@@ -506,7 +660,10 @@ TEST_P(TBundleSchedulerTest, AllocationProgressTrackStaledAllocation)
 
     EXPECT_EQ(0, std::ssize(mutations.NewDeallocations));
     EXPECT_EQ(0, std::ssize(mutations.NewAllocations));
-    EXPECT_EQ(0u, mutations.ChangedStates.count("bigd"));
+
+    const auto& state = GetOrCrash(mutations.ChangedStates, bundleName);
+    EXPECT_TRUE(state->NodeAllocations.empty());
+    EXPECT_EQ(GetDataCenterCount(), std::ssize(mutations.NewStuckAllocations));
 
     EXPECT_EQ(GetDataCenterCount(), std::ssize(mutations.AlertsToFire));
     EXPECT_EQ(mutations.AlertsToFire.front().Id, "stuck_instance_allocation");
@@ -1026,7 +1183,7 @@ TEST_P(TBundleSchedulerTest, CreateNewCellsRemove)
     EXPECT_EQ(3, std::ssize(mutations.CellsToRemove));
 }
 
-TEST_P(TBundleSchedulerTest, TestSpareNodesAllocate)
+TEST_P(TBundleSchedulerTest, SpareNodesAllocate)
 {
     auto input = GenerateInputContext(0);
     auto zoneInfo = input.Zones["default-zone"];
@@ -1043,7 +1200,7 @@ TEST_P(TBundleSchedulerTest, TestSpareNodesAllocate)
     EXPECT_EQ(3 * GetDataCenterCount(), std::ssize(mutations.NewAllocations));
 }
 
-TEST_P(TBundleSchedulerTest, TestSpareNodesDeallocate)
+TEST_P(TBundleSchedulerTest, SpareNodesDeallocate)
 {
     auto input = GenerateInputContext(0);
     auto zoneInfo = input.Zones["default-zone"];
@@ -1301,6 +1458,7 @@ TEST_P(TBundleSchedulerTest, ProxyAllocationProgressTrackCompleted)
         EXPECT_EQ(1, std::ssize(mutations.ChangedProxyAnnotations));
         const auto& annotations = GetOrCrash(mutations.ChangedProxyAnnotations, proxyName);
         EXPECT_EQ(annotations->YPCluster, Format("yp-%v", dataCenterName));
+        EXPECT_EQ(annotations->Zone, input.Bundles["bigd"]->Zone);
         EXPECT_EQ(annotations->AllocatedForBundle, "bigd");
         EXPECT_EQ(annotations->DataCenter, dataCenterName);
         EXPECT_EQ(annotations->DeallocationStrategy, DeallocationStrategyHulkRequest);
@@ -1421,8 +1579,9 @@ TEST_P(TBundleSchedulerTest, ProxyAllocationProgressTrackStaledAllocation)
     EXPECT_EQ(GetDataCenterCount(), std::ssize(mutations.AlertsToFire));
     EXPECT_EQ(mutations.AlertsToFire.front().Id, "stuck_instance_allocation");
 
-    // BundleController state did not change
-    EXPECT_EQ(0u, mutations.ChangedStates.count("bigd"));
+    const auto& state = GetOrCrash(mutations.ChangedStates, "bigd");
+    EXPECT_TRUE(state->ProxyAllocations.empty());
+    EXPECT_EQ(GetDataCenterCount(), std::ssize(mutations.NewStuckAllocations));
 }
 
 TEST_P(TBundleSchedulerTest, ProxyCreateNewDeallocations)
@@ -1627,7 +1786,7 @@ TEST_P(TBundleSchedulerTest, ProxyDeallocationProgressTrackStaledAllocation)
     EXPECT_EQ(mutations.AlertsToFire.front().Id, "stuck_instance_deallocation");
 }
 
-TEST_P(TBundleSchedulerTest, TestSpareProxiesAllocate)
+TEST_P(TBundleSchedulerTest, SpareProxiesAllocate)
 {
     auto input = GenerateInputContext(0);
     auto zoneInfo = input.Zones["default-zone"];
@@ -1654,7 +1813,7 @@ TEST_P(TBundleSchedulerTest, TestSpareProxiesAllocate)
     EXPECT_EQ(0, std::ssize(index));
 }
 
-TEST_P(TBundleSchedulerTest, TestSpareProxyDeallocate)
+TEST_P(TBundleSchedulerTest, SpareProxyDeallocate)
 {
     auto input = GenerateInputContext(0);
 
@@ -1802,8 +1961,8 @@ TEST(TBundleSchedulerSimpleTest, CheckSystemAccountLimit)
         mutations.ChangedRootSystemAccountLimit);
 
     // Check nothing changed is limits are ok
-    input.SystemAccounts["default-bundle-account"]->ResourceLimits = NYTree::CloneYsonStruct(mutations.LiftedSystemAccountLimit["default-bundle-account"].Mutation);
-    input.RootSystemAccount->ResourceLimits = NYTree::CloneYsonStruct(mutations.ChangedRootSystemAccountLimit);
+    input.SystemAccounts["default-bundle-account"]->ResourceLimits = CloneYsonStruct(mutations.LiftedSystemAccountLimit["default-bundle-account"].Mutation);
+    input.RootSystemAccount->ResourceLimits = CloneYsonStruct(mutations.ChangedRootSystemAccountLimit);
     mutations = TSchedulerMutations{};
     ScheduleBundles(input, &mutations);
     EXPECT_EQ(0, std::ssize(mutations.LiftedSystemAccountLimit));
@@ -2474,6 +2633,38 @@ TEST_P(TBundleSchedulerTest, CheckBundleShortName)
 }
 
 
+TEST_P(TBundleSchedulerTest, CheckCollidingBundleShortNames)
+{
+    const std::string bundleName = "my_b";
+    const std::string baseShortName = "my-b";
+
+    for (int suffix : {1, 10}) {
+        SCOPED_TRACE(suffix);
+
+        auto input = GenerateSimpleInputContext(/*nodeCount*/ 0);
+        SetBundleInfo(input, baseShortName, /*nodeCount*/ 0)->ShortName = baseShortName;
+        for (int index = 1; index < suffix; ++index) {
+            auto shortName = Format("%v%v", baseShortName, index);
+            SetBundleInfo(input, shortName, /*nodeCount*/ 0)->ShortName = shortName;
+        }
+        SetBundleInfo(input, bundleName, /*nodeCount*/ 1);
+
+        TSchedulerMutations mutations;
+        ScheduleBundles(input, &mutations);
+
+        auto expectedShortName = Format("%v%v", baseShortName, suffix);
+        EXPECT_EQ(expectedShortName, GetOrCrash(input.BundleToShortName, bundleName));
+        EXPECT_EQ(1, std::ssize(mutations.ChangedBundleShortName));
+        EXPECT_EQ(expectedShortName, GetOrCrash(mutations.ChangedBundleShortName, bundleName));
+        EXPECT_EQ(0, std::ssize(mutations.AlertsToFire));
+
+        ASSERT_EQ(1, std::ssize(mutations.NewAllocations));
+        EXPECT_EQ(
+            GetInstancePodIdTemplate(input.Config->Cluster, expectedShortName, "tab", /*index*/ 1),
+            mutations.NewAllocations.begin()->second->Spec->PodIdTemplate);
+    }
+}
+
 TEST_P(TBundleSchedulerTest, CheckBundleAutoShorteningName)
 {
     const std::string LongBundleName = "m_looooooong_bundle-name";
@@ -3051,14 +3242,13 @@ TEST_P(TBundleSchedulerTest, DoNotAllocateNodesWithMaintenanceRequests)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-// TODO: rename just to TProxyRoleManagement
-class TProxyRoleManagement
+class TProxyRoleManagementTest
     : public TBundleSchedulerTest
 { };
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST_P(TProxyRoleManagement, TestBundleProxyRolesAssigned)
+TEST_P(TProxyRoleManagementTest, BundleProxyRolesAssigned)
 {
     auto input = GenerateInputContext(DefaultNodeCount, DefaultCellCount, 2 * GetDataCenterCount());
     input.Bundles["bigd"]->EnableRpcProxyManagement = true;
@@ -3093,7 +3283,7 @@ TEST_P(TProxyRoleManagement, TestBundleProxyRolesAssigned)
     EXPECT_EQ(0, std::ssize(mutations.ChangedProxyRole));
 }
 
-TEST_P(TProxyRoleManagement, TestCustomRedundantDataCenterCount)
+TEST_P(TProxyRoleManagementTest, CustomRedundantDataCenterCount)
 {
     if (GetDataCenterCount() == 1) {
         return;
@@ -3153,7 +3343,7 @@ TEST_P(TProxyRoleManagement, TestCustomRedundantDataCenterCount)
     EXPECT_EQ(0, std::ssize(mutations.ChangedProxyRole));
 }
 
-TEST_P(TProxyRoleManagement, TestBundleProxyCustomRolesAssigned)
+TEST_P(TProxyRoleManagementTest, BundleProxyCustomRolesAssigned)
 {
     auto input = GenerateInputContext(DefaultNodeCount, DefaultCellCount, 2 * GetDataCenterCount());
     input.Bundles["bigd"]->EnableRpcProxyManagement = true;
@@ -3189,7 +3379,7 @@ TEST_P(TProxyRoleManagement, TestBundleProxyCustomRolesAssigned)
     EXPECT_EQ(0, std::ssize(mutations.ChangedProxyRole));
 }
 
-TEST_P(TProxyRoleManagement, TestBundleProxyBanned)
+TEST_P(TProxyRoleManagementTest, BundleProxyBanned)
 {
     auto input = GenerateInputContext(DefaultNodeCount, DefaultCellCount, 3 * GetDataCenterCount());
     input.Bundles["bigd"]->EnableRpcProxyManagement = true;
@@ -3242,7 +3432,7 @@ TEST_P(TProxyRoleManagement, TestBundleProxyBanned)
     }
 }
 
-TEST_P(TProxyRoleManagement, TestBundleProxyRolesWithSpare)
+TEST_P(TProxyRoleManagementTest, BundleProxyRolesWithSpare)
 {
     auto input = GenerateInputContext(DefaultNodeCount, DefaultCellCount, 3 * GetDataCenterCount());
     input.Bundles["bigd"]->EnableRpcProxyManagement = true;
@@ -3317,7 +3507,7 @@ TEST_P(TProxyRoleManagement, TestBundleProxyRolesWithSpare)
     EXPECT_EQ(0, std::ssize(mutations.ChangedProxyRole));
 }
 
-TEST_P(TProxyRoleManagement, TestBundleProxyRolesWentOffline)
+TEST_P(TProxyRoleManagementTest, BundleProxyRolesWentOffline)
 {
     const auto OfflineInstanceGracePeriod = TDuration::Minutes(40);
 
@@ -3364,7 +3554,7 @@ TEST_P(TProxyRoleManagement, TestBundleProxyRolesWentOffline)
     EXPECT_EQ(2 * GetActiveDataCenterCount(), std::ssize(mutations.ChangedProxyRole));
 }
 
-TEST_P(TProxyRoleManagement, TestBundleProxyCustomRolesWithSpare)
+TEST_P(TProxyRoleManagementTest, BundleProxyCustomRolesWithSpare)
 {
     auto input = GenerateInputContext(DefaultNodeCount, DefaultCellCount, 3 * GetDataCenterCount());
     input.Bundles["bigd"]->EnableRpcProxyManagement = true;
@@ -3437,7 +3627,7 @@ TEST_P(TProxyRoleManagement, TestBundleProxyCustomRolesWithSpare)
     EXPECT_EQ(0, std::ssize(mutations.ChangedProxyRole));
 }
 
-TEST_P(TProxyRoleManagement, TestFreeSpareProxiesExhausted)
+TEST_P(TProxyRoleManagementTest, FreeSpareProxiesExhausted)
 {
     auto input = GenerateInputContext(DefaultNodeCount, DefaultCellCount, 4 * GetDataCenterCount());
     input.Bundles["bigd"]->EnableRpcProxyManagement = true;
@@ -3476,7 +3666,7 @@ TEST_P(TProxyRoleManagement, TestFreeSpareProxiesExhausted)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST_P(TNodeTagsFilterManager, TestBundleWithNoTagFilter)
+TEST_P(TNodeTagsFilterManagerTest, BundleWithNoTagFilter)
 {
     auto input = GenerateInputContext(2 * GetDataCenterCount(), 5);
     auto dataCenters = GetDataCenters(input);
@@ -3497,7 +3687,7 @@ TEST_P(TNodeTagsFilterManager, TestBundleWithNoTagFilter)
     EXPECT_EQ(mutations.ChangedNodeTagFilters["bigd"], "default-zone/bigd");
 }
 
-TEST_P(TNodeTagsFilterManager, TestBundleWithNoTagFilterIgnoreEmptyAreas)
+TEST_P(TNodeTagsFilterManagerTest, BundleWithNoTagFilterIgnoreEmptyAreas)
 {
     auto input = GenerateInputContext(2 * GetDataCenterCount(), 5);
     auto dataCenters = GetDataCenters(input);
@@ -3517,7 +3707,7 @@ TEST_P(TNodeTagsFilterManager, TestBundleWithNoTagFilterIgnoreEmptyAreas)
 }
 
 
-TEST_P(TNodeTagsFilterManager, TestDrillsMode)
+TEST_P(TNodeTagsFilterManagerTest, DrillsMode)
 {
     const int SlotCount = 10;
     auto input = GenerateInputContext(2 * GetDataCenterCount(), SlotCount);
@@ -3660,7 +3850,7 @@ TEST_P(TNodeTagsFilterManager, TestDrillsMode)
     EXPECT_FALSE(input.BundleStates["bigd"]->DrillsMode->TurningOn);
 }
 
-TEST_P(TNodeTagsFilterManager, TestBundlesWithHotfixEnabled)
+TEST_P(TNodeTagsFilterManagerTest, BundlesWithHotfixEnabled)
 {
     auto input = GenerateInputContext(2 * GetDataCenterCount(), 5);
     auto dataCenters = GetDataCenters(input);
@@ -3674,7 +3864,7 @@ TEST_P(TNodeTagsFilterManager, TestBundlesWithHotfixEnabled)
     EXPECT_EQ(mutations.AlertsToFire.front().Id, "hotfix_mode_is_enabled");
 }
 
-TEST_P(TNodeTagsFilterManager, TestDrillsModeOffToOn)
+TEST_P(TNodeTagsFilterManagerTest, DrillsModeOffToOn)
 {
     const int SlotCount = 10;
     auto input = GenerateInputContext(2 * GetDataCenterCount(), SlotCount);
@@ -3730,7 +3920,7 @@ TEST_P(TNodeTagsFilterManager, TestDrillsModeOffToOn)
     EXPECT_TRUE(input.BundleStates["bigd"]->DrillsMode->TurningOn);
 }
 
-TEST_P(TNodeTagsFilterManager, TestBundleNodeTagsAssigned)
+TEST_P(TNodeTagsFilterManagerTest, BundleNodeTagsAssigned)
 {
     auto input = GenerateInputContext(2 * GetDataCenterCount(), 11);
     auto dataCenters = GetDataCenters(input);
@@ -3832,7 +4022,7 @@ TEST_P(TNodeTagsFilterManager, TestBundleNodeTagsAssigned)
     EXPECT_EQ(0, std::ssize(mutations.ChangedStates));
 }
 
-TEST_P(TNodeTagsFilterManager, TestExtraBundleNodesReleasement)
+TEST_P(TNodeTagsFilterManagerTest, ExtraBundleNodesReleasement)
 {
     auto input = GenerateInputContext(2 * GetDataCenterCount(), 11);
     auto dataCenters = GetDataCenters(input);
@@ -3951,7 +4141,7 @@ TEST_P(TNodeTagsFilterManager, TestExtraBundleNodesReleasement)
     EXPECT_EQ(0, std::ssize(mutations.NewDeallocations));
 }
 
-TEST_P(TNodeTagsFilterManager, TestBundleNodesWithSpare)
+TEST_P(TNodeTagsFilterManagerTest, BundleNodesWithSpare)
 {
     const int SlotCount = 5;
     auto input = GenerateInputContext(2 * GetDataCenterCount(), SlotCount);
@@ -4255,7 +4445,7 @@ TEST_P(TNodeTagsFilterManager, TestBundleNodesWithSpare)
     EXPECT_TRUE(mutations.ChangedStates["bigd"]->BundleNodeAssignments.empty());
 }
 
-TEST_P(TNodeTagsFilterManager, TestSpareNodesAreReleasedProperly)
+TEST_P(TNodeTagsFilterManagerTest, SpareNodesAreReleasedProperly)
 {
     if (GetDataCenterCount() != 1) {
         GTEST_SKIP_("This feature is for 1-DC clusters only");
@@ -4281,7 +4471,51 @@ TEST_P(TNodeTagsFilterManager, TestSpareNodesAreReleasedProperly)
     EXPECT_EQ(1, std::ssize(mutations.ChangedStates["bigd"]->SpareNodeReleasements));
 }
 
-TEST_P(TNodeTagsFilterManager, TestSpareNodesAreNotAssignedDuringWriteThreadPoolSizeChange)
+TEST_P(TNodeTagsFilterManagerTest, SpareNodeOperationsForRemovedBundle)
+{
+    for (bool releasing : {false, true}) {
+        auto input = GenerateInputContext(DefaultNodeCount);
+        auto dataCenters = GetDataCenters(input);
+        input.Zones["default-zone"]->SpareTargetConfig->TabletNodeCount = GetDataCenterCount();
+        auto nodeTagFilter = input.Bundles["bigd"]->NodeTagFilter;
+        auto bundleState = New<TBundleControllerState>();
+        input.BundleStates["bigd"] = bundleState;
+        auto& operations = releasing
+            ? bundleState->SpareNodeReleasements
+            : bundleState->SpareNodeAssignments;
+
+        for (const auto& dataCenter : dataCenters) {
+            auto spareNodes = GenerateNodesForBundle(input, SpareBundleName, /*nodeCount*/ 1, {.DC = dataCenter});
+            const auto& nodeName = *spareNodes.begin();
+            input.TabletNodes[nodeName]->UserTags.insert(nodeTagFilter);
+            operations[nodeName] = New<TNodeTagFilterOperationState>();
+        }
+
+        EraseOrCrash(input.Bundles, "bigd");
+
+        TSchedulerMutations mutations;
+        ScheduleBundles(input, &mutations);
+
+        ASSERT_EQ(1, std::ssize(mutations.AlertsToFire));
+        EXPECT_EQ("spare_node_operations_for_missing_bundle", mutations.AlertsToFire.front().Id);
+        EXPECT_EQ("bigd", mutations.AlertsToFire.front().BundleName);
+
+        for (const auto& dataCenter : dataCenters) {
+            const auto& spareNodes = input.ZoneToSpareNodes.at("default-zone").at(dataCenter);
+            EXPECT_EQ(1, std::ssize(spareNodes.FreeNodes));
+            EXPECT_TRUE(spareNodes.UsedByBundle.empty());
+            EXPECT_TRUE(spareNodes.ReleasingByBundle.empty());
+        }
+
+        operations.clear();
+        mutations = {};
+        ScheduleBundles(input, &mutations);
+
+        CheckEmptyAlerts(mutations);
+    }
+}
+
+TEST_P(TNodeTagsFilterManagerTest, SpareNodesAreNotAssignedDuringWriteThreadPoolSizeChange)
 {
     const auto nodeCountPerDc = 7;
     const auto initialWriteThreadPoolSize = 6;
@@ -4331,7 +4565,7 @@ TEST_P(TNodeTagsFilterManager, TestSpareNodesAreNotAssignedDuringWriteThreadPool
     }
 }
 
-TEST_P(TNodeTagsFilterManager, TestSpareNodesAreNotAssignedWithOptionOff)
+TEST_P(TNodeTagsFilterManagerTest, SpareNodesAreNotAssignedWithOptionOff)
 {
     auto input = GenerateInputContext(3, 5);
     auto& bundleInfo = input.Bundles["bigd"];
@@ -4348,7 +4582,7 @@ TEST_P(TNodeTagsFilterManager, TestSpareNodesAreNotAssignedWithOptionOff)
     EXPECT_EQ(0, std::ssize(mutations.ChangedStates["bigd"]->SpareNodeAssignments));
 }
 
-TEST_P(TNodeTagsFilterManager, TestSeveralBundlesNodesLookingForSpare)
+TEST_P(TNodeTagsFilterManagerTest, SeveralBundlesNodesLookingForSpare)
 {
     auto input = GenerateInputContext(0, 5);
     auto& bundleInfo = input.Bundles["bigd"];
@@ -4429,7 +4663,7 @@ TEST_P(TNodeTagsFilterManager, TestSeveralBundlesNodesLookingForSpare)
     }
 }
 
-TEST_P(TNodeTagsFilterManager, TestBundleNodesGracePeriod)
+TEST_P(TNodeTagsFilterManagerTest, BundleNodesGracePeriod)
 {
     const bool SetNodeFilterTag = true;
     const int SlotCount = 5;
@@ -4471,7 +4705,7 @@ TEST_P(TNodeTagsFilterManager, TestBundleNodesGracePeriod)
     EXPECT_EQ(2 * GetActiveDataCenterCount(), std::ssize(mutations.ChangedNodeUserTags));
 }
 
-TEST_P(TNodeTagsFilterManager, TestBundleNodesDisabledTabletCells)
+TEST_P(TNodeTagsFilterManagerTest, BundleNodesDisabledTabletCells)
 {
     const bool SetNodeFilterTag = true;
     const int SlotCount = 5;
@@ -4510,7 +4744,7 @@ TEST_P(TNodeTagsFilterManager, TestBundleNodesDisabledTabletCells)
     EXPECT_EQ(2 * GetActiveDataCenterCount(), std::ssize(mutations.ChangedStates["bigd"]->SpareNodeAssignments));
 }
 
-TEST_P(TNodeTagsFilterManager, SpareNodesExhausted)
+TEST_P(TNodeTagsFilterManagerTest, SpareNodesExhausted)
 {
     const int SlotCount = 5;
     auto input = GenerateInputContext(0, SlotCount);
@@ -4547,7 +4781,7 @@ TEST_P(TNodeTagsFilterManager, SpareNodesExhausted)
     EXPECT_EQ(mutations.AlertsToFire.front().Id, "no_free_spare_nodes");
 }
 
-TEST_P(TNodeTagsFilterManager, SpareNodesOffline)
+TEST_P(TNodeTagsFilterManagerTest, SpareNodesOffline)
 {
     const int SlotCount = 5;
     auto input = GenerateInputContext(0, SlotCount);
@@ -4598,7 +4832,7 @@ TEST_P(TNodeTagsFilterManager, SpareNodesOffline)
     EXPECT_EQ(mutations.AlertsToFire.front().Id, "no_free_spare_nodes");
 }
 
-TEST_P(TNodeTagsFilterManager, SpareNodesWentOfflineAfterAssigning)
+TEST_P(TNodeTagsFilterManagerTest, SpareNodesWentOfflineAfterAssigning)
 {
     const int SlotCount = 5;
     auto input = GenerateInputContext(0, SlotCount);
@@ -4661,7 +4895,7 @@ TEST_P(TNodeTagsFilterManager, SpareNodesWentOfflineAfterAssigning)
     }
 }
 
-TEST_P(TNodeTagsFilterManager, SpareNodesDecommissionedAfterAssigning)
+TEST_P(TNodeTagsFilterManagerTest, SpareNodesDecommissionedAfterAssigning)
 {
     const int SlotCount = 5;
     auto input = GenerateInputContext(0, SlotCount);
@@ -4745,7 +4979,7 @@ TEST_P(TNodeTagsFilterManager, SpareNodesDecommissionedAfterAssigning)
     }
 }
 
-TEST_P(TNodeTagsFilterManager, SpareNodesWentOfflineDuringAssigning)
+TEST_P(TNodeTagsFilterManagerTest, SpareNodesWentOfflineDuringAssigning)
 {
     const int SlotCount = 5;
     auto input = GenerateInputContext(GetDataCenterCount(), SlotCount);
@@ -4851,7 +5085,7 @@ TEST_P(TNodeTagsFilterManager, SpareNodesWentOfflineDuringAssigning)
     EXPECT_TRUE(mutations.ChangedStates["bigd"]->SpareNodeReleasements.empty());
 }
 
-TEST_P(TNodeTagsFilterManager, SpareNodesWentOfflineDuringReleasing)
+TEST_P(TNodeTagsFilterManagerTest, SpareNodesWentOfflineDuringReleasing)
 {
     const int SlotCount = 5;
     auto input = GenerateInputContext(GetDataCenterCount(), SlotCount);
@@ -4965,7 +5199,7 @@ TEST_P(TNodeTagsFilterManager, SpareNodesWentOfflineDuringReleasing)
     EXPECT_EQ(0, std::ssize(mutations.ChangedStates["bigd"]->SpareNodeReleasements));
 }
 
-TEST_P(TNodeTagsFilterManager, TestMultiPeerBundleLookingForSpare)
+TEST_P(TNodeTagsFilterManagerTest, MultiPeerBundleLookingForSpare)
 {
     auto input = GenerateInputContext(0, 5);
     auto dataCenters = GetDataCenters(input);
@@ -5032,7 +5266,7 @@ TEST_P(TNodeTagsFilterManager, TestMultiPeerBundleLookingForSpare)
     }
 }
 
-TEST_P(TNodeTagsFilterManager, ReleasingExtraSpareNodes)
+TEST_P(TNodeTagsFilterManagerTest, ReleasingExtraSpareNodes)
 {
     const int SlotCount = 5;
     auto input = GenerateInputContext(GetDataCenterCount(), SlotCount);
@@ -5090,16 +5324,16 @@ INSTANTIATE_TEST_SUITE_P(
 );
 
 INSTANTIATE_TEST_SUITE_P(
-    TNodeTagsFilterManager,
-    TNodeTagsFilterManager,
+    TNodeTagsFilterManagerTest,
+    TNodeTagsFilterManagerTest,
     ::testing::Values(
         std::tuple(EZoneSetup::Simple, 1),
         std::tuple(EZoneSetup::MultiCluster, 3))
 );
 
 INSTANTIATE_TEST_SUITE_P(
-    TProxyRoleManagement,
-    TProxyRoleManagement,
+    TProxyRoleManagementTest,
+    TProxyRoleManagementTest,
     ::testing::Values(
         std::tuple(EZoneSetup::Simple, 1),
         std::tuple(EZoneSetup::MultiCluster, 3))
@@ -5677,6 +5911,131 @@ TEST(TDataCentersProxyPriorityTest, DisruptionMinimizing)
     dataCenters.erase(offlineDC);
     EXPECT_EQ(assigningDC, dataCenters);
 }
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TForbiddenDataCentersTest
+    : public ::testing::TestWithParam<std::tuple<bool, bool, bool, bool>>
+{ };
+
+TEST_P(TForbiddenDataCentersTest, IndependentComponentPlacement)
+{
+    const auto [perBundle, forbidden, nodesForbidden, rpcProxiesForbidden] = GetParam();
+    constexpr int SlotCount = 5;
+    constexpr int PerDataCenterCount = 3;
+    constexpr int InstanceCount = 3 * PerDataCenterCount;
+
+    auto input = GenerateMultiDCInputContext(InstanceCount, SlotCount, InstanceCount);
+    SetBundleInfo(input, "other", InstanceCount, SlotCount, InstanceCount);
+
+    auto& targetConfig = input.Bundles.at("bigd")->TargetConfig;
+    auto& zoneInfo = input.Zones.at("default-zone");
+    if (perBundle) {
+        if (forbidden) {
+            targetConfig->ForbiddenDataCenters.insert("dc-1");
+        }
+
+        if (nodesForbidden) {
+            targetConfig->NodesForbiddenDataCenters.insert("dc-1");
+        }
+
+        if (rpcProxiesForbidden) {
+            targetConfig->RpcProxiesForbiddenDataCenters.insert("dc-1");
+        }
+    } else {
+        auto& dataCenterInfo = zoneInfo->DataCenters.at("dc-1");
+        dataCenterInfo->Forbidden = forbidden;
+        dataCenterInfo->NodesForbidden = nodesForbidden;
+        dataCenterInfo->RpcProxiesForbidden = rpcProxiesForbidden;
+    }
+
+    targetConfig = CloneYsonStruct(targetConfig);
+    zoneInfo = CloneYsonStruct(zoneInfo);
+
+    for (const std::string bundleName : {"bigd", "other"}) {
+        const auto& bundleInfo = input.Bundles.at(bundleName);
+        bundleInfo->EnableNodeTagFilterManagement = true;
+        bundleInfo->EnableRpcProxyManagement = true;
+
+        for (const auto& [dataCenterName, _] : zoneInfo->DataCenters) {
+            GenerateNodesForBundle(
+                input,
+                bundleName,
+                PerDataCenterCount,
+                {
+                    .SlotCount = SlotCount,
+                    .DC = dataCenterName,
+                });
+            GenerateProxiesForBundle(
+                input,
+                bundleName,
+                PerDataCenterCount,
+                /*setRole*/ false,
+                dataCenterName);
+        }
+
+        GenerateTabletCellsForBundle(input, bundleName, SlotCount * PerDataCenterCount * 2);
+    }
+
+    TSchedulerMutations mutations;
+    ScheduleBundles(input, &mutations);
+
+    for (const std::string bundleName : {"bigd", "other"}) {
+        bool appliesToBundle = !perBundle || bundleName == "bigd";
+        bool effectiveNodesForbidden = appliesToBundle && (forbidden || nodesForbidden);
+        bool effectiveRpcProxiesForbidden = appliesToBundle && (forbidden || rpcProxiesForbidden);
+
+        const auto& nodeAssignments = mutations.ChangedStates.at(bundleName)->BundleNodeAssignments;
+        EXPECT_EQ(2 * PerDataCenterCount, std::ssize(nodeAssignments));
+
+        THashSet<std::string> nodeDataCenters;
+        for (const auto& [nodeName, _] : nodeAssignments) {
+            const auto& nodeInfo = GetOrCrash(input.TabletNodes, nodeName);
+            nodeDataCenters.insert(*nodeInfo->BundleControllerAnnotations->DataCenter);
+        }
+
+        auto expectedNodeDataCenters = THashSet<std::string>{
+            effectiveNodesForbidden ? "dc-3" : "dc-1",
+            "dc-2",
+        };
+        EXPECT_EQ(expectedNodeDataCenters, nodeDataCenters);
+
+        THashSet<std::string> proxyDataCenters;
+        int assignedProxyCount = 0;
+        for (const auto& [proxyName, role] : mutations.ChangedProxyRole) {
+            if (role != bundleName) {
+                continue;
+            }
+
+            const auto& proxyInfo = GetOrCrash(input.RpcProxies, proxyName);
+            proxyDataCenters.insert(*proxyInfo->BundleControllerAnnotations->DataCenter);
+            ++assignedProxyCount;
+        }
+
+        auto expectedProxyDataCenters = THashSet<std::string>{
+            effectiveRpcProxiesForbidden ? "dc-3" : "dc-1",
+            "dc-2",
+        };
+        EXPECT_EQ(expectedProxyDataCenters, proxyDataCenters);
+        EXPECT_EQ(2 * PerDataCenterCount, assignedProxyCount);
+    }
+
+    if (forbidden || nodesForbidden || rpcProxiesForbidden) {
+        ASSERT_EQ(1, std::ssize(mutations.AlertsToFire));
+
+        const auto& alert = mutations.AlertsToFire.front();
+        EXPECT_EQ(perBundle ? "bundle_has_forbidden_dc" : "dc_is_forbidden", alert.Id);
+        auto expectedBundleName = perBundle ? std::optional<std::string>("bigd") : std::nullopt;
+        EXPECT_EQ(expectedBundleName, alert.BundleName);
+    } else {
+        CheckEmptyAlerts(mutations);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    GlobalAndPerBundle,
+    TForbiddenDataCentersTest,
+    ::testing::Combine(::testing::Bool(), ::testing::Bool(), ::testing::Bool(), ::testing::Bool()));
 
 ////////////////////////////////////////////////////////////////////////////////
 

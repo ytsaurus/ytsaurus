@@ -38,6 +38,7 @@
 #include <yt/yt/client/api/dynamic_table_transaction_mixin.h>
 #include <yt/yt/client/api/queue_transaction_mixin.h>
 
+#include <yt/yt/client/chaos_client/chaos_lease.h>
 #include <yt/yt/client/chaos_client/replication_card_cache.h>
 
 #include <yt/yt/client/object_client/helpers.h>
@@ -615,10 +616,6 @@ public:
         TCellTag cellTag,
         const TExternalizeNodeOptions& options),
         (path, cellTag, options))
-    DELEGATE_TRANSACTIONAL_METHOD(TFuture<void>, InternalizeNode, (
-        const TYPath& path,
-        const TInternalizeNodeOptions& options),
-        (path, options))
     DELEGATE_TRANSACTIONAL_METHOD(TFuture<bool>, NodeExists, (
         const TYPath& path,
         const TNodeExistsOptions& options),
@@ -705,7 +702,10 @@ private:
     struct TNativeTransactionBufferTag
     { };
 
-    const TRowBufferPtr RowBuffer_ = New<TRowBuffer>(TNativeTransactionBufferTag());
+    const TRowBufferPtr RowBuffer_ = New<TRowBuffer>(
+        TNativeTransactionBufferTag(),
+        TChunkedMemoryPool::DefaultStartChunkSize,
+        Client_->GetHeavyRequestMemoryUsageTracker());
 
     const IInvokerPtr SerializedInvoker_;
 
@@ -720,6 +720,12 @@ private:
 
     class TTableCommitSession;
     using TTableCommitSessionPtr = TIntrusivePtr<TTableCommitSession>;
+
+    struct TPrerequisites
+    {
+        std::vector<TTransactionId> PrerequisiteIds;
+        std::vector<TChaosLeasePtr> ChaosLeases;
+    };
 
     class TTabletCommitSession;
     using TTabletCommitSessionPtr = TIntrusivePtr<TTabletCommitSession>;
@@ -781,6 +787,7 @@ private:
             }
 
             const auto& tableInfo = TableSession_->GetInfo();
+
             if (Options_.UpstreamReplicaId && tableInfo->IsReplicated()) {
                 THROW_ERROR_EXCEPTION(
                     NTabletClient::EErrorCode::TableMustNotBeReplicated,
@@ -1143,7 +1150,10 @@ private:
                     auto command = GetCommand(modification);
                     auto locks = GetLocks(modification);
 
-                    if (!tableInfo->Indices.empty()) {
+                    bool hasIndex = !tableInfo->Indices.empty() ||
+                        (Options_.ReplicationCard && !Options_.ReplicationCard->SecondaryIndices.empty());
+
+                    if (hasIndex) {
                         for (int index = 0; index < locks.GetSize(); ++index) {
                             THROW_ERROR_EXCEPTION_IF(locks.Get(index) == ELockType::SharedWrite,
                                 "Unsupported %Qlv lock for table %v with a secondary index",
@@ -1151,6 +1161,7 @@ private:
                                 tableInfo->Path);
                         }
                     }
+
                     if (tableInfo->IsPhysicallyLog() && command == EWireProtocolCommand::WriteAndLockRow) {
                         if (tableInfo->IsChaosReplica() &&
                             capturedRow.GetCount() == static_cast<ui32>(modificationSchema->GetKeyColumnCount()))
@@ -1162,7 +1173,11 @@ private:
                         locks = {};
                     }
 
-                    auto session = transaction->GetOrCreateTabletSession(tabletInfo, tableInfo, TableSession_);
+                    auto session = transaction->GetOrCreateTabletSession(
+                        tabletInfo,
+                        tableInfo,
+                        TableSession_,
+                        Options_.ReplicationStreamId);
                     if (modificationData.HunkCount != 0) {
                         PrepareHunks(
                             transaction.Get(),
@@ -1213,7 +1228,11 @@ private:
                             true);
                     }
 
-                    auto session = transaction->GetOrCreateTabletSession(tabletInfo, tableInfo, TableSession_);
+                    auto session = transaction->GetOrCreateTabletSession(
+                        tabletInfo,
+                        tableInfo,
+                        TableSession_,
+                        Options_.ReplicationStreamId);
                     if (modificationData.HunkCount != 0) {
                         PrepareHunks(
                             transaction.Get(),
@@ -1871,13 +1890,15 @@ private:
     ITabletCommitSessionPtr GetOrCreateTabletSession(
         const TTabletInfoPtr& tabletInfo,
         const TTableMountInfoPtr& tableInfo,
-        const TTableCommitSessionPtr& tableSession)
+        const TTableCommitSessionPtr& tableSession,
+        TReplicationStreamId replicationStreamId)
     {
         auto tabletId = tabletInfo->TabletId;
         auto it = TabletIdToSession_.find(tabletId);
         if (it == TabletIdToSession_.end()) {
             TTabletCommitOptions options{
                 .UpstreamReplicaId = tableSession->GetUpstreamReplicaId(),
+                .ReplicationStreamId = replicationStreamId,
                 .ReplicationCard = tableSession->GetReplicationCard(),
                 .PrerequisiteTransactionIds = CommitOptions_.PrerequisiteTransactionIds,
             };
@@ -1891,6 +1912,13 @@ private:
                     tabletInfo,
                     tableInfo,
                     Logger)).first;
+        } else if (it->second->GetReplicationStreamId() != replicationStreamId) {
+            THROW_ERROR_EXCEPTION(
+                "Cannot have two different replication streams in transaction %v",
+                Transaction_->GetId())
+                .With("tablet_id", tabletId)
+                .With("existing_replication_stream_id", it->second->GetReplicationStreamId())
+                .With("replication_stream_id", replicationStreamId);
         }
         return it->second;
     }
@@ -1984,7 +2012,10 @@ private:
         const std::vector<TSharedRef>& serializedRows,
         const TPushQueueProducerOptions& options)
     {
-        auto rowBuffer = New<TRowBuffer>(TNativeTransactionBufferTag());
+        auto rowBuffer = New<TRowBuffer>(
+            TNativeTransactionBufferTag(),
+            TChunkedMemoryPool::DefaultStartChunkSize,
+            Client_->GetHeavyRequestMemoryUsageTracker());
 
         auto data = MergeRefsToRef<TNativeTransactionBufferTag>(serializedRows);
         auto reader = CreateWireProtocolReader(data, std::move(rowBuffer));
@@ -2149,22 +2180,127 @@ private:
         THashMap<TTableId, TTableMountInfoPtr> mountInfosByTable;
         std::vector<TSharedRange<TUnversionedSubmittedRow>> holders;
 
+        struct TChaosIndexModifierData
+        {
+            TReplicationCardPtr ReplicationCard;
+            TTableMountInfoPtr MountInfo;
+            std::vector<TUnversionedSubmittedRow> MergedRows;
+            std::vector<TIndexInfo> IndexInfos;
+            std::vector<TYPath> IndexSyncReplicaPaths;
+        };
+
+        THashMap<TReplicationCardId, TChaosIndexModifierData> chaosIndexModifierDataByCardId;
+        THashSet<TReplicationCardId> indexlessCards;
+
         for (const auto& [tabletId, tabletSession] : TabletIdToSession_) {
             auto tableMountInfo = tabletSession->GetTableMountInfo();
-            if (tableMountInfo->Indices.empty()) {
-                continue;
+            if (auto cardId = tableMountInfo->ReplicationCardId) {
+                if (indexlessCards.contains(cardId)) {
+                    continue;
+                }
+                TReplicationCardPtr replicationCard;
+                if (auto it = chaosIndexModifierDataByCardId.find(cardId); it != chaosIndexModifierDataByCardId.end()) {
+                    replicationCard = it->second.ReplicationCard;
+                } else {
+                    replicationCard = WaitFor(Client_
+                        ->GetReplicationCardCache()
+                        ->GetReplicationCard({.CardId = cardId}))
+                        .ValueOrThrow();
+                }
+                if (replicationCard->SecondaryIndices.empty()) {
+                    indexlessCards.insert(cardId);
+                    continue;
+                }
+
+                auto [it, inserted] = chaosIndexModifierDataByCardId.insert({cardId, {}});
+                if (inserted) {
+                    // TODO(sabdenovch): Relax this condition if lookup will not be needed.
+                    if (!tableMountInfo->IsPhysicallyLog()) {
+                        it->second.MountInfo = tableMountInfo;
+                    }
+                    it->second.ReplicationCard = std::move(replicationCard);
+                    if (!it->second.MountInfo) {
+                        continue;
+                    }
+                } else if (!it->second.MountInfo && !tableMountInfo->IsPhysicallyLog()) {
+                    it->second.MountInfo = tableMountInfo;
+                } else if (!it->second.MountInfo || it->second.MountInfo->TableId != tableMountInfo->TableId) {
+                    continue;
+                }
+
+                auto sessionMergedRows = tabletSession->PrepareRequests();
+
+                it->second.MergedRows.insert(
+                    it->second.MergedRows.end(),
+                    sessionMergedRows.begin(),
+                    sessionMergedRows.end());
+                holders.push_back(std::move(sessionMergedRows));
+            } else {
+                if (tableMountInfo->Indices.empty()) {
+                    continue;
+                }
+
+                auto tableId = tableMountInfo->TableId;
+                auto sessionMergedRows = tabletSession->PrepareRequests();
+                auto& tableMergedRows = mergedRowsByTable[tableId];
+                mountInfosByTable.insert({tableId, std::move(tableMountInfo)});
+
+                tableMergedRows.insert(tableMergedRows.end(), sessionMergedRows.begin(), sessionMergedRows.end());
+                holders.push_back(std::move(sessionMergedRows));
             }
-
-            auto tableId = tableMountInfo->TableId;
-            auto sessionMergedRows = tabletSession->PrepareRequests();
-            auto& tableMergedRows = mergedRowsByTable[tableId];
-            mountInfosByTable.insert({tableId, std::move(tableMountInfo)});
-
-            tableMergedRows.insert(tableMergedRows.end(), sessionMergedRows.begin(), sessionMergedRows.end());
-            holders.push_back(std::move(sessionMergedRows));
         }
 
-        if (mergedRowsByTable.empty()) {
+        for (const auto& [cardId, chaosIndexModifierData] : chaosIndexModifierDataByCardId) {
+            if (!chaosIndexModifierData.MountInfo) {
+                THROW_ERROR_EXCEPTION(NTabletClient::EErrorCode::NoInSyncReplicas,
+                    "No in-sync data replicas found for replication card %v with secondary indices",
+                    cardId);
+            }
+        }
+
+        for (auto& [_, chaosIndexModifierData] : chaosIndexModifierDataByCardId) {
+            std::vector<TIndexInfo> indexInfos;
+            std::vector<TYPath> indexSyncReplicaPaths;
+            for (const auto& [indexReplicationCardId, indexInfo] :
+                chaosIndexModifierData.ReplicationCard->SecondaryIndices)
+            {
+                auto indexReplicationCard = WaitFor(Client_
+                    ->GetReplicationCardCache()
+                    ->GetReplicationCard({
+                        .CardId = indexReplicationCardId,
+                        .FetchOptions = MinimalFetchOptions,
+                    }))
+                    .ValueOrThrow();
+
+                TYPath indexSyncReplicaPath;
+                for (const auto& [_, replica] : indexReplicationCard->Replicas) {
+                    // Can filter by client's native cluster due to replication collocation of table and index.
+                    // Otherwise, modifier would have to allow for the clusters other than the native one.
+                    if (replica.ClusterName == Client_->GetNativeConnection()->GetClusterName() &&
+                        replica.ContentType == NTabletClient::ETableReplicaContentType::Data &&
+                        IsReplicaReallySync(replica.Mode, replica.State, replica.History))
+                    {
+                        indexSyncReplicaPath = replica.ReplicaPath;
+                        break;
+                    }
+                }
+
+                if (indexSyncReplicaPath.empty()) {
+                    THROW_ERROR_EXCEPTION(NTabletClient::EErrorCode::NoInSyncReplicas,
+                        "No in-sync replicas for index replication card %v",
+                        indexReplicationCardId);
+                }
+
+                indexSyncReplicaPaths.push_back(std::move(indexSyncReplicaPath));
+
+                indexInfos.push_back(indexInfo);
+            }
+
+            chaosIndexModifierData.IndexInfos = std::move(indexInfos);
+            chaosIndexModifierData.IndexSyncReplicaPaths = std::move(indexSyncReplicaPaths);
+        }
+
+        if (mergedRowsByTable.empty() && chaosIndexModifierDataByCardId.empty()) {
             return;
         }
 
@@ -2191,8 +2327,35 @@ private:
             auto indexModifier = CreateSecondaryIndexModifier(
                 this,
                 mountInfo,
+                mountInfo->Indices,
                 std::move(indexTableInfos),
                 mergedRows,
+                connection->GetColumnEvaluatorCache(),
+                Logger);
+
+            lookupRowsFutures.push_back(indexModifier->LookupRows());
+            indexModifiers.push_back(std::move(indexModifier));
+        }
+
+        for (const auto& [_, chaosIndexModifierData] : chaosIndexModifierDataByCardId) {
+            std::vector<TFuture<TTableMountInfoPtr>> indexMountInfoFutures;
+            indexMountInfoFutures.reserve(chaosIndexModifierData.IndexSyncReplicaPaths.size());
+            for (const auto& indexSyncReplicaPath : chaosIndexModifierData.IndexSyncReplicaPaths) {
+                indexMountInfoFutures.push_back(Client_
+                    ->GetNativeConnection()
+                    ->GetTableMountCache()
+                    ->GetTableInfo(indexSyncReplicaPath));
+            }
+
+            auto indexMountInfos = WaitFor(AllSucceeded(indexMountInfoFutures))
+                .ValueOrThrow();
+
+            auto indexModifier = CreateSecondaryIndexModifier(
+                this,
+                chaosIndexModifierData.MountInfo,
+                chaosIndexModifierData.IndexInfos,
+                std::move(indexMountInfos),
+                chaosIndexModifierData.MergedRows,
                 connection->GetColumnEvaluatorCache(),
                 Logger);
 
@@ -2310,22 +2473,81 @@ private:
             Counters_);
     }
 
-    void BuildAdjustedCommitOptions(const TTransactionCommitOptions& options)
+    std::vector<TTransactionId> GetPrerequisiteIds(const TTransactionCommitOptions& options) const
     {
-        CommitOptions_ = options;
-
         // NB: Include prerequisite ids which have been set during start_transaction call.
         std::vector<TTransactionId> prerequisiteIds;
         prerequisiteIds.reserve(
             Transaction_->GetPrerequisiteTransactionIds().size() +
-            CommitOptions_.PrerequisiteTransactionIds.size());
+            options.PrerequisiteTransactionIds.size());
         prerequisiteIds.insert(prerequisiteIds.end(),
             Transaction_->GetPrerequisiteTransactionIds().begin(),
             Transaction_->GetPrerequisiteTransactionIds().end());
         prerequisiteIds.insert(prerequisiteIds.end(),
-            CommitOptions_.PrerequisiteTransactionIds.begin(),
-            CommitOptions_.PrerequisiteTransactionIds.end());
+            options.PrerequisiteTransactionIds.begin(),
+            options.PrerequisiteTransactionIds.end());
         SortUnique(prerequisiteIds);
+
+        return prerequisiteIds;
+    }
+
+    bool IsChaosTableCommitSession(
+        const TTableCommitSessionPtr& session,
+        const TTransactionCommitOptions& options) const
+    {
+        return session->GetInfo()->ReplicationCardId &&
+            session->GetReplicationCard()->Era > InitialReplicationEra &&
+            !options.CoordinatorCellId;
+    }
+
+    TFuture<TPrerequisites> FetchPrerequisites(
+        const TTransactionCommitOptions& options,
+        bool enableChaosLeaseTransactionParticipants)
+    {
+        TPrerequisites prerequisites{
+            .PrerequisiteIds = GetPrerequisiteIds(options),
+        };
+
+        if (!enableChaosLeaseTransactionParticipants || prerequisites.PrerequisiteIds.empty()) {
+            return MakeFuture(std::move(prerequisites));
+        }
+
+        std::optional<TYPath> chaosTablePath;
+        for (const auto& [path, session] : TablePathToSession_) {
+            if (IsChaosTableCommitSession(session, options)) {
+                chaosTablePath = path;
+                break;
+            }
+        }
+
+        if (!chaosTablePath) {
+            return MakeFuture(std::move(prerequisites));
+        }
+
+        std::vector<TFuture<TChaosLeasePtr>> futures;
+        futures.reserve(prerequisites.PrerequisiteIds.size());
+        for (auto prerequisiteId : prerequisites.PrerequisiteIds) {
+            try {
+                ValidateChaosLeaseType(prerequisiteId, *chaosTablePath);
+            } catch (const std::exception& ex) {
+                return MakeFuture<TPrerequisites>(TError(ex));
+            }
+            futures.push_back(Client_->GetChaosLease(prerequisiteId));
+        }
+        return AllSucceeded(std::move(futures))
+            .AsUnique()
+            .Apply(BIND([prerequisites = std::move(prerequisites)] (std::vector<TChaosLeasePtr>&& chaosLeases) mutable {
+                prerequisites.ChaosLeases = std::move(chaosLeases);
+                return std::move(prerequisites);
+            }));
+    }
+
+    void BuildAdjustedCommitOptions(
+        const TTransactionCommitOptions& options,
+        TPrerequisites prerequisites,
+        bool enableChaosLeaseTransactionParticipants)
+    {
+        CommitOptions_ = options;
 
         THashSet<NObjectClient::TCellId> selectedCellIds;
         THashSet<NChaosClient::TReplicationCardId> requestedReplicationCardIds;
@@ -2340,10 +2562,7 @@ private:
 
             const auto& replicationCard = session->GetReplicationCard();
             auto replicationCardId = session->GetInfo()->ReplicationCardId;
-            if (replicationCardId &&
-                replicationCard->Era > InitialReplicationEra &&
-                !options.CoordinatorCellId)
-            {
+            if (IsChaosTableCommitSession(session, options)) {
                 affectsChaosTables = true;
                 if (!requestedReplicationCardIds.insert(replicationCardId).second) {
                     YT_TLOG_DEBUG("Coordinator for replication card already selected, skipping")
@@ -2392,11 +2611,14 @@ private:
                 }
 
                 NChaosClient::NProto::TReqReplicatedCommit request;
-                ToProto(request.mutable_replication_card_id(), replicationCardId);
-                request.set_replication_era(session->GetReplicationCard()->Era);
-                if (isNewCoordinator && !prerequisiteIds.empty()) {
-                    request.mutable_prerequisite_ids()->Reserve(prerequisiteIds.size());
-                    for (const auto& prerequisiteId : prerequisiteIds) {
+                ToProto(request.mutable_chaos_object_id(), replicationCardId);
+                request.set_chaos_object_era(session->GetReplicationCard()->Era);
+                if (!enableChaosLeaseTransactionParticipants &&
+                    isNewCoordinator &&
+                    !prerequisites.PrerequisiteIds.empty())
+                {
+                    request.mutable_prerequisite_ids()->Reserve(prerequisites.PrerequisiteIds.size());
+                    for (const auto& prerequisiteId : prerequisites.PrerequisiteIds) {
                         ValidateChaosLeaseType(prerequisiteId, path);
                         ToProto(request.add_prerequisite_ids(), prerequisiteId);
                     }
@@ -2420,11 +2642,53 @@ private:
         }
 
         if (affectsChaosTables) {
+            if (enableChaosLeaseTransactionParticipants) {
+                YT_VERIFY(prerequisites.ChaosLeases.size() == prerequisites.PrerequisiteIds.size());
+                for (int index = 0; index < std::ssize(prerequisites.PrerequisiteIds); ++index) {
+                    auto chaosLeaseId = prerequisites.PrerequisiteIds[index];
+                    const auto& coordinatorCellIds = prerequisites.ChaosLeases[index]->CoordinatorCellIds;
+
+                    YT_TLOG_DEBUG("Considering chaos lease")
+                        .With("ChaosLeaseId", chaosLeaseId)
+                        .With("CoordinatorCellIds", coordinatorCellIds);
+
+                    if (coordinatorCellIds.empty()) {
+                        THROW_ERROR_EXCEPTION(NTransactionClient::EErrorCode::ChaosCoordinatorsAreNotAvailable,
+                            "Coordinators are not available")
+                            .With("chaos_lease_id", chaosLeaseId);
+                    }
+
+                    NObjectClient::TCellId coordinatorCellId;
+                    for (auto candidate : coordinatorCellIds) {
+                        if (selectedCellIds.contains(candidate)) {
+                            coordinatorCellId = candidate;
+                            break;
+                        }
+                    }
+
+                    if (!coordinatorCellId) {
+                        const auto& downedCellTracker = Client_->GetNativeConnection()->GetDownedCellTracker();
+                        coordinatorCellId = downedCellTracker->ChooseOne(coordinatorCellIds);
+                        selectedCellIds.insert(coordinatorCellId);
+                        Transaction_->RegisterParticipant(coordinatorCellId);
+                    }
+
+                    NChaosClient::NProto::TReqReplicatedCommit request;
+                    ToProto(request.mutable_chaos_object_id(), chaosLeaseId);
+                    request.set_chaos_object_era(InitialReplicationEra);
+                    DoAddAction(coordinatorCellId, MakeTransactionActionData(request));
+
+                    YT_TLOG_DEBUG("Coordinator selected for chaos lease")
+                        .With("ChaosLeaseId", chaosLeaseId)
+                        .With("CoordinatorCellId", coordinatorCellId);
+                }
+            }
+
             // NB: If commit affects chaos tables, then the list of prerequisite ids can contain only chaos leases,
             // As the tab nodes can only handle master transactions as prerequisites, we send them only to chaos coordinators.
             CommitOptions_.PrerequisiteTransactionIds = {};
         } else {
-            CommitOptions_.PrerequisiteTransactionIds = std::move(prerequisiteIds);
+            CommitOptions_.PrerequisiteTransactionIds = std::move(prerequisites.PrerequisiteIds);
         }
     }
 
@@ -2454,6 +2718,9 @@ private:
 
     TFuture<TTransactionCommitResult> DoCommit(const TTransactionCommitOptions& options, bool needsFlush)
     {
+        bool enableChaosLeaseTransactionParticipants =
+            Client_->GetNativeConnection()->GetConfig()->EnableChaosLeaseTransactionParticipants;
+
         for (auto cellId : options.AdditionalParticipantCellIds) {
             Transaction_->RegisterParticipant(cellId);
         }
@@ -2466,8 +2733,15 @@ private:
             }()
             .Apply(
                 BIND([=, this, this_ = MakeStrong(this)] {
-                    BuildAdjustedCommitOptions(options);
-
+                    return FetchPrerequisites(options, enableChaosLeaseTransactionParticipants);
+                }).AsyncVia(SerializedInvoker_))
+            .AsUnique()
+            .Apply(
+                BIND([=, this, this_ = MakeStrong(this)] (TPrerequisites&& prerequisites) {
+                    BuildAdjustedCommitOptions(
+                        options,
+                        std::move(prerequisites),
+                        enableChaosLeaseTransactionParticipants);
                     return needsFlush ? PrepareRequests() : OKFuture;
                 }).AsyncVia(SerializedInvoker_))
             .Apply(

@@ -1,16 +1,38 @@
 #include <yt/yt/core/test_framework/framework.h>
 
 #include <yt/yt/core/actions/future.h>
+#include <yt/yt/core/actions/invoker_util.h>
 
+#include <yt/yt/core/bus/tcp/config.h>
+#include <yt/yt/core/bus/tcp/server.h>
+
+#include <yt/yt/core/concurrency/scheduler_api.h>
+
+#include <yt/yt/core/misc/finally.h>
+
+#include <yt/yt/core/rpc/bus/server.h>
+#include <yt/yt/core/rpc/server.h>
+#include <yt/yt/core/rpc/service_detail.h>
+
+#include <yt/yt/flow/library/cpp/companion/client/batch_codec.h>
 #include <yt/yt/flow/library/cpp/companion/client/companion_client.h>
 #include <yt/yt/flow/library/cpp/companion/client/companion_client_detail.h>
 #include <yt/yt/flow/library/cpp/companion/client/companion_model.h>
+#include <yt/yt/flow/library/cpp/companion/client/config.h>
 #include <yt/yt/flow/library/cpp/companion/proto/companion_service.pb.h>
 
+#include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/resource.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
+
 #include <yt/yt/core/ytree/convert.h>
+#include <yt/yt/core/ytree/fluent.h>
+
+#include <yt/yt/library/profiling/solomon/registry.h>
+
+#include <util/folder/tempdir.h>
 
 #include <library/cpp/yt/yson_string/convert.h>
 
@@ -22,7 +44,7 @@ using namespace NYson;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST(TCompanionClientTest, TestParseTCompanionStatus)
+TEST(TCompanionClientTest, ParseTCompanionStatus)
 {
     auto result = NYT::NYTree::ConvertTo<TCompanionInfoPtr>(TYsonString(TStringBuf(R""""(
         {
@@ -60,9 +82,12 @@ TEST(TCompanionClientTest, RemoveJobIsSingleAttempt)
 {
     // No companion behind the address: the single-attempt best-effort call
     // must resolve with an error instead of retrying or hanging.
+    auto config = New<TCompanionExecutionConfig>();
     auto client = New<TCompanionClient>(
+        *config,
         "localhost:1",
         /*timeout*/ TDuration::Seconds(5),
+        /*processBatchTimeout*/ TDuration::Seconds(5),
         TExponentialBackoffOptions{},
         /*statusProfiler*/ nullptr);
 
@@ -70,9 +95,196 @@ TEST(TCompanionClientTest, RemoveJobIsSingleAttempt)
     EXPECT_FALSE(error.IsOK());
 }
 
+TEST(TCompanionClientTest, RetriesAreCountedPerOperation)
+{
+    auto registry = New<NProfiling::TSolomonRegistry>();
+    registry->SetWindowSize(12);
+    // No companion behind the address: every attempt fails.
+    auto config = New<TCompanionExecutionConfig>();
+    auto client = New<TCompanionClient>(
+        *config,
+        "localhost:1",
+        /*timeout*/ TDuration::Seconds(5),
+        /*processBatchTimeout*/ TDuration::Seconds(5),
+        TExponentialBackoffOptions{
+            .InvocationCount = 2,
+            .MinBackoff = TDuration::MilliSeconds(1),
+            .MaxBackoff = TDuration::MilliSeconds(1),
+        },
+        CreateSyncStatusProfiler(),
+        NProfiling::TProfiler(registry, /*prefix*/ "", /*namespace*/ ""));
+
+    EXPECT_THROW(client->GetCompanionInfo(), std::exception);
+
+    registry->Collect();
+    auto value = BuildYsonNodeFluently()
+        .Do([&] (TFluentAny fluent) {
+            registry->ReadRecentSensorValues(
+                "/companion_client/retry_count",
+                {{"operation", "GetCompanionInfo"}},
+                NProfiling::TReadOptions{},
+                fluent);
+        });
+    EXPECT_EQ(ConvertTo<i64>(value), 2);
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST(TCompanionResourceModelTest, TestInitResourceCommandArgRoundTrip)
+class TBatchSizeLimitTestService
+    : public NRpc::TServiceBase
+{
+public:
+    TBatchSizeLimitTestService()
+        : TServiceBase(GetSyncInvoker(), TCompanionProxy::GetDescriptor(), NLogging::TLogger("BatchSizeLimitTest"))
+    {
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(ProcessBatch));
+    }
+
+    int GetAttemptCount() const
+    {
+        return AttemptCount_.load();
+    }
+
+private:
+    std::atomic<int> AttemptCount_ = 0;
+
+    DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, ProcessBatch)
+    {
+        ++AttemptCount_;
+        *response->mutable_request_id() = request->request_id();
+        response->Attachments().push_back(TSharedRef::FromString(std::string("payload")));
+        const auto bodySize = response->ByteSizeLong();
+        ValidateCompanionBatchRpcSize(bodySize, response->Attachments(), bodySize);
+        context->Reply();
+    }
+};
+
+TEST(TCompanionClientTest, AggregateRequestLimitAndRemoteBatchSizeLimitError)
+{
+    TTempDir socketDirectory;
+    const auto socketPath = (socketDirectory.Path() / "rpc.sock").GetPath();
+    auto server = NRpc::NBus::CreateBusServer(
+        NBus::NTcp::CreateBusServer(NBus::NTcp::TBusServerConfig::CreateUds(socketPath)));
+    auto service = New<TBatchSizeLimitTestService>();
+    server->RegisterService(service);
+    server->Start();
+    auto stopServer = Finally([&] {
+        NConcurrency::WaitFor(server->Stop()).ThrowOnError();
+    });
+
+    auto config = New<TCompanionExecutionConfig>();
+    config->Transport = ECompanionTransport::YTRpc;
+    config->UnixDomainSocketPath = socketPath;
+    const auto backoffOptions = TExponentialBackoffOptions{
+        .InvocationCount = 2,
+        .MinBackoff = TDuration::MilliSeconds(1),
+        .MaxBackoff = TDuration::MilliSeconds(1),
+    };
+    const auto statusProfiler = CreateSyncStatusProfiler();
+
+    auto request = New<TCompanionProcessRequest>();
+    request->ComputationId = TComputationId("test");
+    request->JobId = TJobId(TGuid::Create());
+    request->ComputationSpec = New<TComputationSpec>();
+
+    constexpr size_t SmallLimit = 512;
+    request->ExternalStates["state"] = {
+        .StateName = "state",
+        .StateItems = {{
+            .Key = MakeKey(ui64{1}),
+            .State = TSharedRef::FromString(std::string(SmallLimit, 'x')),
+        }},
+        .Format = EStateFormat::Proto,
+    };
+    auto limitedClient = New<TCompanionClient>(
+        *config,
+        /*address*/ "",
+        /*timeout*/ TDuration::Seconds(5),
+        /*processBatchTimeout*/ TDuration::Seconds(5),
+        backoffOptions,
+        statusProfiler,
+        NProfiling::TProfiler{},
+        SmallLimit);
+    EXPECT_THROW_WITH_ERROR_CODE(
+        limitedClient->DoProcessWithCompanionSync(request, nullptr),
+        EErrorCode::CompanionBatchTooLarge);
+    EXPECT_EQ(service->GetAttemptCount(), 0);
+
+    auto client = New<TCompanionClient>(
+        *config,
+        /*address*/ "",
+        /*timeout*/ TDuration::Seconds(5),
+        /*processBatchTimeout*/ TDuration::Seconds(5),
+        backoffOptions,
+        statusProfiler);
+    EXPECT_THROW_WITH_ERROR_CODE(
+        client->DoProcessWithCompanionSync(request, nullptr),
+        EErrorCode::CompanionBatchTooLarge);
+    EXPECT_EQ(service->GetAttemptCount(), 1);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TTimeoutTestService
+    : public NRpc::TServiceBase
+{
+public:
+    TTimeoutTestService()
+        : TServiceBase(GetSyncInvoker(), TCompanionProxy::GetDescriptor(), NLogging::TLogger("TimeoutTest"))
+    {
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(CompanionInfo));
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(ProcessBatch));
+    }
+
+private:
+    DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, CompanionInfo)
+    {
+        EXPECT_EQ(context->GetTimeout(), TDuration::Seconds(5));
+        response->set_status(NProto::NCompanion::RS_OK);
+        response->set_payload("{}");
+        context->Reply();
+    }
+
+    DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, ProcessBatch)
+    {
+        EXPECT_EQ(context->GetTimeout(), TDuration::Seconds(20));
+        context->Reply(TError("Batch received"));
+    }
+};
+
+TEST(TCompanionClientTest, ProcessBatchTimeoutDoesNotAffectControlRequests)
+{
+    TTempDir socketDirectory;
+    auto config = New<TCompanionExecutionConfig>();
+    config->Transport = ECompanionTransport::YTRpc;
+    config->UnixDomainSocketPath = (socketDirectory.Path() / "rpc.sock").GetPath();
+    auto server = NRpc::NBus::CreateBusServer(
+        NBus::NTcp::CreateBusServer(NBus::NTcp::TBusServerConfig::CreateUds(*config->UnixDomainSocketPath)));
+    server->RegisterService(New<TTimeoutTestService>());
+    server->Start();
+    auto stopServer = Finally([&] {
+        NConcurrency::WaitFor(server->Stop()).ThrowOnError();
+    });
+
+    auto client = New<TCompanionClient>(
+        *config,
+        /*address*/ "",
+        /*timeout*/ TDuration::Seconds(5),
+        /*processBatchTimeout*/ TDuration::Seconds(20),
+        TExponentialBackoffOptions{.InvocationCount = 0},
+        CreateSyncStatusProfiler());
+
+    auto request = New<TCompanionProcessRequest>();
+    request->ComputationId = TComputationId("test");
+    request->JobId = TJobId(TGuid::Create());
+    request->ComputationSpec = New<TComputationSpec>();
+    EXPECT_THROW_WITH_SUBSTRING(client->DoProcessWithCompanionSync(request, nullptr), "Batch received");
+    EXPECT_NO_THROW(client->GetCompanionInfo());
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TCompanionResourceModelTest, InitResourceCommandArgRoundTrip)
 {
     TInitResourceCommandArg arg;
     arg.IncarnationId = TResourceInstanceId(TGuid::Create());
@@ -127,7 +339,7 @@ TEST(TCompanionResourceModelTest, TestInitResourceCommandArgRoundTrip)
         parsed.ResourceRevision->Spec->AsMap()->GetChildValueOrThrow<std::string>("path"));
 }
 
-TEST(TCompanionResourceModelTest, TestInitResourceCommandArgThrowsOnUnrecognized)
+TEST(TCompanionResourceModelTest, InitResourceCommandArgThrowsOnUnrecognized)
 {
     EXPECT_THROW(
         ConvertTo<TInitResourceCommandArg>(TYsonString(TStringBuf(R""""(
@@ -140,7 +352,7 @@ TEST(TCompanionResourceModelTest, TestInitResourceCommandArgThrowsOnUnrecognized
         std::exception);
 }
 
-TEST(TCompanionResourceModelTest, TestLifecycleArgumentsUseRegisteredDefaults)
+TEST(TCompanionResourceModelTest, LifecycleArgumentsUseRegisteredDefaults)
 {
     auto init = ConvertTo<TInitResourceCommandArg>(TYsonString(TStringBuf(R""""(
         {
@@ -154,7 +366,7 @@ TEST(TCompanionResourceModelTest, TestLifecycleArgumentsUseRegisteredDefaults)
     EXPECT_FALSE(init.ResourceRevision);
 }
 
-TEST(TCompanionResourceModelTest, TestResourceReferenceProtoRoundTrip)
+TEST(TCompanionResourceModelTest, ResourceReferenceProtoRoundTrip)
 {
     TCompanionResourceInstanceReference reference;
     reference.ResourceId = "resource";
@@ -170,7 +382,7 @@ TEST(TCompanionResourceModelTest, TestResourceReferenceProtoRoundTrip)
     EXPECT_EQ(reference, parsed);
 }
 
-TEST(TCompanionResourceModelTest, TestUnloadResourceCommandArgRoundTrip)
+TEST(TCompanionResourceModelTest, UnloadResourceCommandArgRoundTrip)
 {
     TUnloadResourceCommandArg arg;
     arg.IncarnationId = TResourceInstanceId(TGuid::Create());
@@ -179,7 +391,7 @@ TEST(TCompanionResourceModelTest, TestUnloadResourceCommandArgRoundTrip)
     EXPECT_EQ(arg.IncarnationId, parsed.IncarnationId);
 }
 
-TEST(TCompanionResourceModelTest, TestResourceReferenceThrowsOnUnrecognized)
+TEST(TCompanionResourceModelTest, ResourceReferenceThrowsOnUnrecognized)
 {
     EXPECT_THROW(
         ConvertTo<TCompanionResourceInstanceReference>(TYsonString(TStringBuf(R""""(

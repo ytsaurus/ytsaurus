@@ -26,6 +26,9 @@
 
 #include <library/cpp/yt/misc/property.h>
 
+#include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
+
 #include <optional>
 
 namespace NYT::NChunkServer {
@@ -37,7 +40,11 @@ struct TChunkExportData
     ui32 RefCounter = 0;
     TChunkRequisitionIndex ChunkRequisitionIndex = EmptyChunkRequisitionIndex;
 
-    void Persist(const NCellMaster::TPersistenceContext& context);
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    PHOENIX_DECLARE_TYPE(TChunkExportData, 0xfd1d25f4);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TChunkExportData);
 };
 
 static_assert(sizeof(TChunkExportData) == 8, "sizeof(TChunkExportData) != 8");
@@ -71,8 +78,8 @@ struct TChunkDynamicData
     //! This is used to check whether chunk state in replicator is actual.
     TIncumbencyEpoch LastRefreshIncumbencyEpoch = NullIncumbencyEpoch;
 
-    //! For each medium, contains a valid iterator for those chunks belonging to the repair queue
-    //! and null (default iterator value) for others.
+    //! Maps encoded (mediumIndex, priority) keys to valid iterators for the repair queues containing this chunk.
+    //! Queues that do not contain this chunk have no entry.
     TRepairQueueIteratorMap RepairQueueIterators;
 
     //! Set of jobs that are currently scheduled for this chunk.
@@ -161,9 +168,6 @@ public:
     std::string GetCapitalizedObjectName() const override;
     NYPath::TYPath GetObjectPath() const override;
 
-    void Save(NCellMaster::TSaveContext& context) const;
-    void Load(NCellMaster::TLoadContext& context);
-
     void AddParent(TChunkTree* parent);
     void RemoveParent(TChunkTree* parent);
     int GetParentCount() const;
@@ -214,7 +218,7 @@ public:
 
     TChunkRepairQueueIterator GetRepairQueueIterator(int mediumIndex, int priority) const;
     void SetRepairQueueIterator(int mediumIndex, int priority, TChunkRepairQueueIterator value);
-    const TChunkDynamicData::TRepairQueueIteratorMap& SelectRepairQueueIteratorMap() const;
+    const TChunkDynamicData::TRepairQueueIteratorMap& GetRepairQueueIterators() const;
 
     const TChunkDynamicData::TJobSet& GetJobs() const;
 
@@ -232,12 +236,10 @@ public:
         const NObjectServer::IObjectManagerPtr& objectManager) const;
 
     TChunkRequisitionIndex GetLocalRequisitionIndex() const;
-    // COMPAT(theevilbird): Get rid of |force| after removing requisitions for chunk_wise_accounting_migration.
     void SetLocalRequisitionIndex(
         TChunkRequisitionIndex requisitionIndex,
         TChunkRequisitionRegistry* registry,
-        const NObjectServer::IObjectManagerPtr& objectManager,
-        bool forceAggregatedRequisitionUpdate = false);
+        const NObjectServer::IObjectManagerPtr& objectManager);
 
     //! Prerequisite: IsExportedToCell(cellTag).
     TChunkRequisitionIndex GetExternalRequisitionIndex(NObjectServer::TCellTag cellTag) const;
@@ -484,11 +486,9 @@ private:
     const TReplicasDataBase& ReplicasData() const;
     TReplicasDataBase* MutableReplicasData();
 
-    // COMPAT(theevilbird): Get rid of |force| after removing requisitions for chunk_wise_accounting_migration.
     void UpdateAggregatedRequisitionIndex(
         TChunkRequisitionRegistry* registry,
-        const NObjectServer::IObjectManagerPtr& objectManager,
-        bool forceAggregatedRequisitionUpdate = false);
+        const NObjectServer::IObjectManagerPtr& objectManager);
 
     void MaybeResetObsoleteEpochData();
 
@@ -496,6 +496,9 @@ private:
 
     using TEmptyChunkReplicasData = TReplicasData<0, 0, false>;
     static const TEmptyChunkReplicasData EmptyChunkReplicasData;
+
+    PHOENIX_DECLARE_TYPE(TChunk, 0x9e5b93e2);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TChunk);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TChunk)

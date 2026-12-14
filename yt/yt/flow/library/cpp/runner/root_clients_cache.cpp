@@ -2,12 +2,16 @@
 
 #include "private.h"
 
+#include <yt/yt/flow/library/cpp/common/rpc_clients_cache.h>
+
 #include <yt/yt/client/cache/config.h>
 #include <yt/yt/client/cache/rpc.h>
 
 #include <yt/yt/core/net/address.h>
 
 #include <library/cpp/yt/system/atomic_object.h>
+
+#include <util/system/env.h>
 
 namespace NYT::NFlow {
 
@@ -55,6 +59,7 @@ TClientsCacheConfigPtr ApplyProxyRole(const TRootClientsCacheOptions& options)
     return config;
 }
 
+
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -74,8 +79,11 @@ IClientsCachePtr CreateRootClientsCache(const TRootClientsCacheOptions& options)
         THROW_ERROR_EXCEPTION_IF(patchedOptions.Parameters,
             "Option \"clients_cache_factory\" is set, but no root clients cache factory is installed; "
             "the binary is not linked against an implementation calling SetRootClientsCacheFactory()");
-        return CreateClientsCache(patchedOptions.ClientsCacheConfig, patchedOptions.ClientOptions);
+        return NFlow::CreateClientsCache(patchedOptions.ClientsCacheConfig, patchedOptions.ClientOptions);
     }
+
+    THROW_ERROR_EXCEPTION_IF(!GetEnv("YT_FLOW_JOB_PROXY_CLUSTER").empty(),
+        "Job proxy routing is not supported with a custom root clients cache factory");
 
     YT_TLOG_INFO("Creating the root clients cache with a custom factory")
         .With("Pipeline", patchedOptions.PipelinePath)

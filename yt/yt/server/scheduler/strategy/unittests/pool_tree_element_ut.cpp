@@ -765,7 +765,7 @@ MATCHER_P2(ResourceVolumeNear, vec, absError, "") {
 
 // Preupdate and postupdate tests.
 
-TEST_F(TPoolTreeElementTest, TestSatisfactionRatio)
+TEST_F(TPoolTreeElementTest, SatisfactionRatio)
 {
     constexpr int OperationCount = 4;
 
@@ -878,7 +878,7 @@ TEST_F(TPoolTreeElementTest, TestSatisfactionRatio)
     }
 }
 
-TEST_F(TPoolTreeElementTest, TestFifoChildrenReorderingForGuaranteeUtilizationIsInherited)
+TEST_F(TPoolTreeElementTest, FifoChildrenReorderingForGuaranteeUtilizationIsInherited)
 {
     TJobResourcesWithQuota nodeResources;
     nodeResources.SetUserSlots(10);
@@ -929,7 +929,7 @@ TEST_F(TPoolTreeElementTest, TestFifoChildrenReorderingForGuaranteeUtilizationIs
     }
 }
 
-TEST_F(TPoolTreeElementTest, TestResourceLimits)
+TEST_F(TPoolTreeElementTest, ResourceLimits)
 {
     TJobResourcesWithQuota nodeResources;
     nodeResources.SetUserSlots(10);
@@ -982,7 +982,7 @@ TEST_F(TPoolTreeElementTest, TestResourceLimits)
     }
 }
 
-TEST_F(TPoolTreeElementTest, TestSchedulingTagFilterResourceLimits)
+TEST_F(TPoolTreeElementTest, SchedulingTagFilterResourceLimits)
 {
     TJobResourcesWithQuota nodeResources1;
     nodeResources1.SetUserSlots(2);
@@ -1078,7 +1078,7 @@ TEST_F(TPoolTreeElementTest, TestSchedulingTagFilterResourceLimits)
     }
 }
 
-TEST_F(TPoolTreeElementTest, TestBestAllocationShare)
+TEST_F(TPoolTreeElementTest, BestAllocationShare)
 {
     TJobResourcesWithQuota nodeResourcesA;
     nodeResourcesA.SetUserSlots(10);
@@ -1118,7 +1118,7 @@ TEST_F(TPoolTreeElementTest, TestBestAllocationShare)
     EXPECT_RV_NEAR(fairShare, operationElementX->Attributes().FairShare.Total);
 }
 
-TEST_F(TPoolTreeElementTest, TestOperationCountLimits)
+TEST_F(TPoolTreeElementTest, OperationCountLimits)
 {
     auto strategyHost = New<TSchedulerStrategyHostMock>();
     auto rootElement = CreateTestRootElement(strategyHost.Get());
@@ -1161,7 +1161,7 @@ TEST_F(TPoolTreeElementTest, TestOperationCountLimits)
     EXPECT_EQ(0, rootElement->LightweightRunningOperationCount());
 }
 
-TEST_F(TPoolTreeElementTest, TestIncorrectStatusDueToPrecisionError)
+TEST_F(TPoolTreeElementTest, IncorrectStatusDueToPrecisionError)
 {
     // Test is based on real circumstances, all resource amounts are not random.
     TJobResourcesWithQuota nodeResources;
@@ -1210,7 +1210,7 @@ TEST_F(TPoolTreeElementTest, TestIncorrectStatusDueToPrecisionError)
     EXPECT_EQ(ESchedulableStatus::Normal, pool->GetStatus());
 }
 
-TEST_F(TPoolTreeElementTest, TestBelowFairShareAbsoluteTolerance)
+TEST_F(TPoolTreeElementTest, BelowFairShareAbsoluteTolerance)
 {
     TJobResourcesWithQuota nodeResources;
     nodeResources.SetUserSlots(10);
@@ -1268,13 +1268,293 @@ TEST_F(TPoolTreeElementTest, TestBelowFairShareAbsoluteTolerance)
     TreeConfig_->EnableAbsoluteFairShareStarvationTolerance = true;
 
     EXPECT_EQ(ESchedulableStatus::Normal, operationElementB->GetStatus());
+    EXPECT_EQ(ESchedulableStatus::BelowFairShare, operationElementB->GetStatusWithoutTolerance());
+}
+
+TEST_F(TPoolTreeElementTest, BelowPromisedGuaranteeShareStatus)
+{
+    // Node: 10 slots, 20 CPU, 100 memory; each allocation is exactly 0.1 of every resource,
+    // so all shares are uniform across resources.
+    TJobResourcesWithQuota nodeResources;
+    nodeResources.SetUserSlots(10);
+    nodeResources.SetCpu(20);
+    nodeResources.SetMemory(100);
+    auto strategyHost = New<TSchedulerStrategyHostMock>(CreateTestExecNodeList(1, nodeResources));
+
+    auto rootElement = CreateTestRootElement(strategyHost.Get());
+
+    auto poolConfig = CreateSimplePoolConfig(/*strongGuaranteeCpu*/ 10.0);
+    poolConfig->ComputePromisedGuaranteeFairShare = true;
+    auto pool = CreateTestPool(strategyHost.Get(), "pool", poolConfig);
+    pool->AttachParent(rootElement.Get());
+
+    TJobResourcesWithQuota allocationResources;
+    allocationResources.SetUserSlots(1);
+    allocationResources.SetCpu(2);
+    allocationResources.SetMemory(10);
+
+    // Total demand is the whole cluster: usage of two allocations plus eight pending allocations.
+    auto operation = New<TOperationStrategyHostMock>(TJobResourcesWithQuotaList(8, allocationResources));
+    auto operationElement = CreateTestOperationElement(strategyHost.Get(), operation, pool.Get());
+    IncreaseOperationResourceUsage(operationElement, allocationResources.ToJobResources() * 2.0);
+
+    DoFairShareUpdate(strategyHost.Get(), rootElement);
+
+    // Promised guarantee fair share is 0.5, fair share is 1.0, usage is 0.2.
+    // The status is disabled by default.
+    EXPECT_EQ(ESchedulableStatus::BelowFairShare, operationElement->GetStatus());
+    EXPECT_EQ(ESchedulableStatus::BelowFairShare, pool->GetStatus());
+
+    TreeConfig_->UseBelowPromisedGuaranteeShareStatus = true;
+
+    EXPECT_EQ(ESchedulableStatus::BelowPromisedGuaranteeShare, operationElement->GetStatus());
+    EXPECT_EQ(ESchedulableStatus::BelowPromisedGuaranteeShare, pool->GetStatus());
+
+    IncreaseOperationResourceUsage(operationElement, allocationResources.ToJobResources() * 5.0);
+    DoFairShareUpdate(strategyHost.Get(), rootElement);
+
+    EXPECT_EQ(ESchedulableStatus::BelowFairShare, operationElement->GetStatus());
+
+    // Usage meets the demand.
+    IncreaseOperationResourceUsage(operationElement, allocationResources.ToJobResources() * 3.0);
+    DoFairShareUpdate(strategyHost.Get(), rootElement);
+
+    EXPECT_EQ(ESchedulableStatus::Normal, operationElement->GetStatus());
+}
+
+TEST_F(TPoolTreeElementTest, StatusWithoutTolerance)
+{
+    // Node: 20 slots, 20 CPU, 100 memory; each allocation is exactly 0.05 of every resource.
+    TJobResourcesWithQuota nodeResources;
+    nodeResources.SetUserSlots(20);
+    nodeResources.SetCpu(20);
+    nodeResources.SetMemory(100);
+    auto strategyHost = New<TSchedulerStrategyHostMock>(CreateTestExecNodeList(1, nodeResources));
+
+    auto rootElement = CreateTestRootElement(strategyHost.Get());
+
+    auto guaranteedPoolConfig = CreateSimplePoolConfig(/*strongGuaranteeCpu*/ 10.0);
+    guaranteedPoolConfig->ComputePromisedGuaranteeFairShare = true;
+    auto guaranteedPool = CreateTestPool(strategyHost.Get(), "guaranteedPool", guaranteedPoolConfig);
+    guaranteedPool->AttachParent(rootElement.Get());
+
+    auto otherPool = CreateTestPool(strategyHost.Get(), "otherPool", CreateSimplePoolConfig(/*strongGuaranteeCpu*/ 10.0));
+    otherPool->AttachParent(rootElement.Get());
+
+    TJobResourcesWithQuota allocationResources;
+    allocationResources.SetUserSlots(1);
+    allocationResources.SetCpu(1);
+    allocationResources.SetMemory(5);
+
+    // Both pools demand the whole cluster, so the fair share of each one is its strong guarantee.
+    auto operation = New<TOperationStrategyHostMock>(TJobResourcesWithQuotaList(11, allocationResources));
+    auto operationElement = CreateTestOperationElement(strategyHost.Get(), operation, guaranteedPool.Get());
+    IncreaseOperationResourceUsage(operationElement, allocationResources.ToJobResources() * 9.0);
+
+    auto otherOperation = New<TOperationStrategyHostMock>(TJobResourcesWithQuotaList(20, allocationResources));
+    CreateTestOperationElement(strategyHost.Get(), otherOperation, otherPool.Get());
+
+    auto firstCheckTime = TInstant::Seconds(100);
+    DoFairShareUpdate(strategyHost.Get(), rootElement, firstCheckTime);
+
+    // Promised guarantee fair share and fair share are 0.5, usage is 0.45: within the tolerance only.
+    EXPECT_EQ(ESchedulableStatus::Normal, operationElement->GetStatus());
+    EXPECT_EQ(ESchedulableStatus::BelowFairShare, operationElement->GetStatusWithoutTolerance());
+
+    TreeConfig_->UseBelowPromisedGuaranteeShareStatus = true;
+
+    EXPECT_EQ(ESchedulableStatus::Normal, operationElement->GetStatus());
+    EXPECT_EQ(ESchedulableStatus::BelowPromisedGuaranteeShare, operationElement->GetStatusWithoutTolerance());
+
+    // Only the timestamps without tolerance are set and the starvation is not affected.
+    rootElement->UpdateStarvationStatuses(firstCheckTime, /*enablePoolStarvation*/ true);
+    auto secondCheckTime = firstCheckTime + TreeConfig_->FairShareStarvationTimeout + TDuration::Seconds(1);
+    rootElement->UpdateStarvationStatuses(secondCheckTime, /*enablePoolStarvation*/ true);
+
+    EXPECT_EQ(std::nullopt, operationElement->GetBelowFairShareSince());
+    EXPECT_EQ(std::nullopt, operationElement->GetBelowPromisedGuaranteeShareSince());
+    EXPECT_EQ(firstCheckTime, operationElement->GetBelowFairShareWithoutToleranceSince());
+    EXPECT_EQ(firstCheckTime, operationElement->GetBelowPromisedGuaranteeShareWithoutToleranceSince());
+    EXPECT_EQ(EStarvationStatus::NonStarving, operationElement->GetStarvationStatus());
+
+    // Usage exactly meets the promised guarantee.
+    IncreaseOperationResourceUsage(operationElement, allocationResources.ToJobResources());
+    auto thirdCheckTime = secondCheckTime + TDuration::Seconds(1);
+    DoFairShareUpdate(strategyHost.Get(), rootElement, thirdCheckTime);
+    rootElement->UpdateStarvationStatuses(thirdCheckTime, /*enablePoolStarvation*/ true);
+
+    EXPECT_EQ(ESchedulableStatus::Normal, operationElement->GetStatusWithoutTolerance());
+    EXPECT_EQ(std::nullopt, operationElement->GetBelowFairShareWithoutToleranceSince());
+    EXPECT_EQ(std::nullopt, operationElement->GetBelowPromisedGuaranteeShareWithoutToleranceSince());
+}
+
+TEST_F(TPoolTreeElementTest, SchedulingStatusUsesAdaptiveEpsilon)
+{
+    TJobResourcesWithQuota nodeResources;
+    nodeResources.SetUserSlots(20);
+    nodeResources.SetCpu(20);
+    nodeResources.SetGpu(8);
+    nodeResources.SetMemory(100);
+    auto strategyHost = New<TSchedulerStrategyHostMock>(CreateTestExecNodeList(1, nodeResources));
+    auto rootElement = CreateTestRootElement(strategyHost.Get());
+    auto pool = CreateTestPool(strategyHost.Get(), "pool");
+    pool->AttachParent(rootElement.Get());
+
+    TJobResourcesWithQuota allocationResources;
+    allocationResources.SetUserSlots(1);
+    allocationResources.SetCpu(1);
+    allocationResources.SetGpu(1);
+    allocationResources.SetMemory(10);
+    auto operation = New<TOperationStrategyHostMock>(TJobResourcesWithQuotaList(2, allocationResources));
+    auto operationElement = CreateTestOperationElement(strategyHost.Get(), operation, pool.Get());
+
+    struct TTestCase
+    {
+        EJobResourceType Resource;
+        double Gap = 0.0;
+        bool Below = false;
+    };
+
+    // For these limits epsilon is 5e-7 CPU, 1.25e-4 GPU and 1e-5 memory share.
+    const std::vector<TTestCase> testCases = {
+        {EJobResourceType::Cpu, 0.0, false},
+        {EJobResourceType::Cpu, -1e-3, false},
+        {EJobResourceType::Cpu, 2.5e-7, false},
+        {EJobResourceType::Cpu, 1e-6, true},
+        {EJobResourceType::Gpu, 6.25e-5, false},
+        {EJobResourceType::Gpu, 2.5e-4, true},
+        {EJobResourceType::Memory, 5e-6, false},
+        {EJobResourceType::Memory, 2e-5, true},
+    };
+
+    for (bool allResourcesBlocked : {false, true}) {
+        TreeConfig_->FairShareStarvationTolerance = allResourcesBlocked ? 1.0 : 0.8;
+        DoFairShareUpdate(strategyHost.Get(), rootElement);
+
+        for (const auto& element : std::vector<TPoolTreeElementPtr>{pool, operationElement}) {
+            for (bool ignoreTolerance : {false, true}) {
+                for (bool usePromisedGuaranteeStatus : {false, true}) {
+                    TreeConfig_->UseBelowPromisedGuaranteeShareStatus = usePromisedGuaranteeStatus;
+                    for (const auto& testCase : testCases) {
+                        SCOPED_TRACE(Format(
+                            "Resource: %v, Gap: %v, IgnoreTolerance: %v, Promised: %v, AllBlocked: %v, IsOperation: %v",
+                            testCase.Resource,
+                            testCase.Gap,
+                            ignoreTolerance,
+                            usePromisedGuaranteeStatus,
+                            allResourcesBlocked,
+                            element->IsOperation()));
+
+                        auto& attributes = element->Attributes();
+                        attributes.FairShare.Total = TResourceVector::Zero();
+                        attributes.FairShare.Total[testCase.Resource] = 0.5;
+                        attributes.PromisedGuaranteeFairShare.Total = attributes.FairShare.Total;
+                        attributes.DemandShare = TResourceVector::Zero();
+                        attributes.DemandShare[testCase.Resource] = allResourcesBlocked ? 0.5 : 1.0;
+                        attributes.UsageShare = TResourceVector::Zero();
+                        double bound = ignoreTolerance || allResourcesBlocked ? 0.5 : 0.4;
+                        attributes.UsageShare[testCase.Resource] = bound - testCase.Gap;
+                        attributes.UsageShare[EJobResourceType::Network] = 1.0;
+
+                        auto expectedStatus = testCase.Below
+                            ? (usePromisedGuaranteeStatus ? ESchedulableStatus::BelowPromisedGuaranteeShare : ESchedulableStatus::BelowFairShare)
+                            : ESchedulableStatus::Normal;
+                        auto status = ignoreTolerance
+                            ? element->GetStatusWithoutTolerance()
+                            : element->GetStatus();
+                        EXPECT_EQ(expectedStatus, status);
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST_F(TPoolTreeElementTest, BelowFairShareWithoutPromisedGuarantee)
+{
+    TJobResourcesWithQuota nodeResources;
+    nodeResources.SetUserSlots(10);
+    nodeResources.SetCpu(20);
+    nodeResources.SetMemory(100);
+    auto strategyHost = New<TSchedulerStrategyHostMock>(CreateTestExecNodeList(1, nodeResources));
+
+    auto rootElement = CreateTestRootElement(strategyHost.Get());
+    auto pool = CreateTestPool(strategyHost.Get(), "pool", CreateSimplePoolConfig(/*strongGuaranteeCpu*/ 10.0));
+    pool->AttachParent(rootElement.Get());
+
+    TJobResourcesWithQuota allocationResources;
+    allocationResources.SetUserSlots(1);
+    allocationResources.SetCpu(2);
+    allocationResources.SetMemory(10);
+
+    auto operation = New<TOperationStrategyHostMock>(TJobResourcesWithQuotaList(8, allocationResources));
+    auto operationElement = CreateTestOperationElement(strategyHost.Get(), operation, pool.Get());
+    IncreaseOperationResourceUsage(operationElement, allocationResources.ToJobResources() * 2.0);
+
+    TreeConfig_->UseBelowPromisedGuaranteeShareStatus = true;
+
+    DoFairShareUpdate(strategyHost.Get(), rootElement);
+
+    EXPECT_EQ(ESchedulableStatus::BelowFairShare, operationElement->GetStatus());
+}
+
+TEST_F(TPoolTreeElementTest, BelowPromisedGuaranteeShareStarvation)
+{
+    TJobResourcesWithQuota nodeResources;
+    nodeResources.SetUserSlots(10);
+    nodeResources.SetCpu(20);
+    nodeResources.SetMemory(100);
+    auto strategyHost = New<TSchedulerStrategyHostMock>(CreateTestExecNodeList(1, nodeResources));
+
+    auto rootElement = CreateTestRootElement(strategyHost.Get());
+
+    auto poolConfig = CreateSimplePoolConfig(/*strongGuaranteeCpu*/ 10.0);
+    poolConfig->ComputePromisedGuaranteeFairShare = true;
+    auto pool = CreateTestPool(strategyHost.Get(), "pool", poolConfig);
+    pool->AttachParent(rootElement.Get());
+
+    TJobResourcesWithQuota allocationResources;
+    allocationResources.SetUserSlots(1);
+    allocationResources.SetCpu(2);
+    allocationResources.SetMemory(10);
+
+    auto operation = New<TOperationStrategyHostMock>(TJobResourcesWithQuotaList(8, allocationResources));
+    auto operationElement = CreateTestOperationElement(strategyHost.Get(), operation, pool.Get());
+    IncreaseOperationResourceUsage(operationElement, allocationResources.ToJobResources() * 2.0);
+
+    TreeConfig_->UseBelowPromisedGuaranteeShareStatus = true;
+
+    auto firstCheckTime = TInstant::Seconds(100);
+    DoFairShareUpdate(strategyHost.Get(), rootElement, firstCheckTime);
+    rootElement->UpdateStarvationStatuses(firstCheckTime, /*enablePoolStarvation*/ true);
+
+    EXPECT_EQ(firstCheckTime, operationElement->GetBelowFairShareSince());
+    EXPECT_EQ(firstCheckTime, operationElement->GetBelowPromisedGuaranteeShareSince());
+    EXPECT_EQ(EStarvationStatus::NonStarving, operationElement->GetStarvationStatus());
+
+    // The status drives the same starvation escalation as BelowFairShare.
+    auto secondCheckTime = firstCheckTime + TreeConfig_->FairShareStarvationTimeout + TDuration::Seconds(1);
+    rootElement->UpdateStarvationStatuses(secondCheckTime, /*enablePoolStarvation*/ true);
+
+    EXPECT_EQ(firstCheckTime, operationElement->GetBelowFairShareSince());
+    EXPECT_EQ(firstCheckTime, operationElement->GetBelowPromisedGuaranteeShareSince());
+    EXPECT_EQ(EStarvationStatus::Starving, operationElement->GetStarvationStatus());
+
+    IncreaseOperationResourceUsage(operationElement, allocationResources.ToJobResources() * 8.0);
+    auto thirdCheckTime = secondCheckTime + TDuration::Seconds(1);
+    DoFairShareUpdate(strategyHost.Get(), rootElement, thirdCheckTime);
+    rootElement->UpdateStarvationStatuses(thirdCheckTime, /*enablePoolStarvation*/ true);
+
+    EXPECT_EQ(std::nullopt, operationElement->GetBelowFairShareSince());
+    EXPECT_EQ(std::nullopt, operationElement->GetBelowPromisedGuaranteeShareSince());
+    EXPECT_EQ(EStarvationStatus::NonStarving, operationElement->GetStarvationStatus());
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 
 // Integral volume tests.
 
-TEST_F(TPoolTreeElementTest, TestVolumeOverflowDistributionSimple)
+TEST_F(TPoolTreeElementTest, VolumeOverflowDistributionSimple)
 {
     auto strategyHost = CreateHostWith10NodesAnd10Cpu();
     auto rootElement = CreateTestRootElement(strategyHost.Get());
@@ -1311,7 +1591,7 @@ TEST_F(TPoolTreeElementTest, TestVolumeOverflowDistributionSimple)
     }
 }
 
-TEST_F(TPoolTreeElementTest, TestVolumeOverflowDistributionWithMinimalVolumeShares)
+TEST_F(TPoolTreeElementTest, VolumeOverflowDistributionWithMinimalVolumeShares)
 {
     auto strategyHost = CreateHostWith10NodesAnd10Cpu();
     auto rootElement = CreateTestRootElement(strategyHost.Get());
@@ -1355,7 +1635,7 @@ TEST_F(TPoolTreeElementTest, TestVolumeOverflowDistributionWithMinimalVolumeShar
     }
 }
 
-TEST_F(TPoolTreeElementTest, TestVolumeOverflowDistributionIfPoolDoesNotAcceptIt)
+TEST_F(TPoolTreeElementTest, VolumeOverflowDistributionIfPoolDoesNotAcceptIt)
 {
     auto strategyHost = CreateHostWith10NodesAnd10Cpu();
     auto rootElement = CreateTestRootElement(strategyHost.Get());
@@ -1390,7 +1670,7 @@ TEST_F(TPoolTreeElementTest, TestVolumeOverflowDistributionIfPoolDoesNotAcceptIt
     }
 }
 
-TEST_F(TPoolTreeElementTest, TestVolumeOverflowDistributionWithLimitedAcceptablePool)
+TEST_F(TPoolTreeElementTest, VolumeOverflowDistributionWithLimitedAcceptablePool)
 {
     auto strategyHost = CreateHostWith10NodesAnd10Cpu();
     auto rootElement = CreateTestRootElement(strategyHost.Get());
@@ -1439,7 +1719,7 @@ TEST_F(TPoolTreeElementTest, TestVolumeOverflowDistributionWithLimitedAcceptable
     }
 }
 
-TEST_F(TPoolTreeElementTest, TestAccumulatedResourceVolumeRatioBeforeFairShareUpdate)
+TEST_F(TPoolTreeElementTest, AccumulatedResourceVolumeRatioBeforeFairShareUpdate)
 {
     auto strategyHost = CreateHostWith10NodesAnd10Cpu();
     auto rootElement = CreateTestRootElement(strategyHost.Get());
@@ -1449,7 +1729,7 @@ TEST_F(TPoolTreeElementTest, TestAccumulatedResourceVolumeRatioBeforeFairShareUp
     EXPECT_EQ(0.0, relaxedPool->GetAccumulatedResourceRatioVolume());
 }
 
-TEST_F(TPoolTreeElementTest, TestPoolCapacityDoesntDecreaseExistingAccumulatedVolume)
+TEST_F(TPoolTreeElementTest, PoolCapacityDoesntDecreaseExistingAccumulatedVolume)
 {
     auto strategyHost = CreateHostWith10NodesAnd10Cpu();
     auto rootElement = CreateTestRootElement(strategyHost.Get());
@@ -1481,7 +1761,7 @@ TEST_F(TPoolTreeElementTest, TestPoolCapacityDoesntDecreaseExistingAccumulatedVo
 
 // Other tests.
 
-TEST_F(TPoolTreeElementTest, TestGetPoolPath)
+TEST_F(TPoolTreeElementTest, GetPoolPath)
 {
     auto strategyHost = New<TSchedulerStrategyHostMock>();
     auto rootElement = CreateTestRootElement(strategyHost.Get());

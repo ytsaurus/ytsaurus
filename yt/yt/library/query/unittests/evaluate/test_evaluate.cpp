@@ -121,8 +121,11 @@ TQueryStatistics DoExecuteQuery(
 
     ssize_t batchSize = maxBatchSize;
 
-    if ((query->GetScanOrder(/*allowUnorderedGroupByWithLimit*/ true) != EScanOrder::Unordered) && query->Offset + query->Limit < batchSize) {
-        batchSize = query->Offset + query->Limit;
+    if (query->Limit &&
+        (query->ScanOrder != EScanOrder::Unordered) &&
+        query->Offset + *query->Limit < batchSize)
+    {
+        batchSize = query->Offset + *query->Limit;
     }
 
     bool isFirstRead = true;
@@ -134,8 +137,8 @@ TQueryStatistics DoExecuteQuery(
             owningSourceRows[index] = TOwningRow();
         }
 
-        if (isFirstRead && query->GetScanOrder(/*allowUnorderedGroupByWithLimit*/ true) != EScanOrder::Unordered) {
-            EXPECT_EQ(options.MaxRowsPerRead, std::min(DefaultRowsetProcessingBatchSize, query->Offset + query->Limit));
+        if (isFirstRead && query->ScanOrder != EScanOrder::Unordered) {
+            EXPECT_EQ(options.MaxRowsPerRead, std::min(DefaultRowsetProcessingBatchSize, query->Offset + query->Limit.value_or(std::numeric_limits<i64>::max())));
             isFirstRead = false;
         }
 
@@ -607,6 +610,7 @@ std::pair<TQueryPtr, TQueryStatistics> TQueryEvaluateTest::DoEvaluate(
             .BuilderVersion = DefaultExpressionBuilderVersion,
             // COMPAT(dtorilov): Remove after 26.2.
             .EnableScalarSubqueryOrderByAndLimit = evaluateOptions.EnableScalarSubqueryOrderByAndLimit,
+            .AllowUnorderedGroupByWithLimit = evaluateOptions.AllowUnorderedGroupByWithLimit,
         });
 
     TQueryOptions options;
@@ -616,6 +620,7 @@ std::pair<TQueryPtr, TQueryStatistics> TQueryEvaluateTest::DoEvaluate(
     options.ExecutionBackend = evaluateOptions.ExecutionBackend;
     options.AllowUnorderedGroupByWithLimit = evaluateOptions.AllowUnorderedGroupByWithLimit;
     options.MaxJoinBatchSize = evaluateOptions.MaxJoinBatchSize;
+    options.MaxJitStackFrameSize = evaluateOptions.MaxJitStackFrameSize;
 
     auto aggregatedStatistics = TQueryStatistics();
 
@@ -692,8 +697,7 @@ std::pair<TQueryPtr, TQueryStatistics> TQueryEvaluateTest::DoEvaluate(
             if (ShouldPrefetchJoinSource(
                 primaryQuery,
                 *joinClause,
-                evaluateOptions.MinKeyWidth,
-                primaryQuery->GetScanOrder(/*allowUnorderedGroupByWithLimit*/ true) != EScanOrder::Unordered))
+                evaluateOptions.MinKeyWidth))
             {
                 auto buffer = New<TRowBuffer>();
                 TRowRanges universalRange{{
@@ -840,7 +844,7 @@ TEvaluateCoordinatedGroupByResult TQueryEvaluateTest::EvaluateCoordinatedGroupBy
         return pipe->GetReader();
     };
 
-    auto frontReader = (frontQuery->GetScanOrder(/*allowUnorderedGroupByWithLimit*/ true) != EScanOrder::Unordered)
+    auto frontReader = (frontQuery->ScanOrder != EScanOrder::Unordered)
         ? CreateFullPrefetchingOrderedSchemafulReader(getNextReader)
         : CreateFullPrefetchingShufflingSchemafulReader(getNextReader);
 
@@ -884,7 +888,7 @@ TEvaluateCoordinatedGroupByResult TQueryEvaluateTest::EvaluateCoordinatedGroupBy
     return EvaluateCoordinatedGroupByImpl(query, dataSplit, owningSources, resultMatcher, EExecutionBackend::Native);
 }
 
-ISchemafulPipePtr TQueryEvaluateTest::RunOnNodeThread(
+std::pair<ISchemafulPipePtr, TQueryStatistics> TQueryEvaluateTest::RunOnNodeThread(
     TConstQueryPtr query,
     const TSource& rows,
     EExecutionBackend executionBackend)
@@ -919,7 +923,7 @@ ISchemafulPipePtr TQueryEvaluateTest::RunOnNodeThread(
 
     auto pipe = CreateSchemafulPipe(GetDefaultMemoryChunkProvider());
 
-    Evaluator_->Run(
+    auto statistics = Evaluator_->Run(
         query,
         readerMock,
         pipe->GetWriter(),
@@ -932,7 +936,7 @@ ISchemafulPipePtr TQueryEvaluateTest::RunOnNodeThread(
         MostFreshFeatureFlags(),
         MakeFuture(MostFreshFeatureFlags()));
 
-    return pipe;
+    return {std::move(pipe), std::move(statistics)};
 }
 
 ISchemafulPipePtr TQueryEvaluateTest::RunOnNode(
@@ -954,14 +958,14 @@ ISchemafulPipePtr TQueryEvaluateTest::RunOnNode(
         auto pipe = RunOnNodeThread(
             bottomQuery,
             tabletData[partIndex],
-            executionBackend);
+            executionBackend).first;
 
         ++partIndex;
 
         return pipe->GetReader();
     };
 
-    auto reader = (query->GetScanOrder(/*allowUnorderedGroupByWithLimit*/ true) != EScanOrder::Unordered)
+    auto reader = (query->ScanOrder != EScanOrder::Unordered)
         ? CreateFullPrefetchingOrderedSchemafulReader(nextReader)
         : CreateFullPrefetchingShufflingSchemafulReader(nextReader);
 
@@ -1001,9 +1005,9 @@ TRunOnCoordinatorResult TQueryEvaluateTest::RunOnCoordinator(
         NLogging::TLogger("Test"));
 
     TConstQueryPtr effectiveQuery = primary;
-    if (coordinatedQuery->IsReverseScan && !primary->IsReverseScan) {
+    if (coordinatedQuery->ScanOrder == EScanOrder::Reversed && primary->ScanOrder != EScanOrder::Reversed) {
         auto upgraded = New<TQuery>(*primary);
-        upgraded->IsReverseScan = true;
+        upgraded->ScanOrder = EScanOrder::Reversed;
         effectiveQuery = upgraded;
     }
 
@@ -1011,7 +1015,7 @@ TRunOnCoordinatorResult TQueryEvaluateTest::RunOnCoordinator(
 
     std::vector<int> tabletOrder(tabletCount);
     std::iota(tabletOrder.begin(), tabletOrder.end(), 0);
-    if (frontQuery->GetScanOrder(/*allowUnorderedGroupByWithLimit*/ true) == EScanOrder::Reversed) {
+    if (frontQuery->ScanOrder == EScanOrder::Reversed) {
         std::reverse(tabletOrder.begin(), tabletOrder.end());
     }
 
@@ -1033,7 +1037,7 @@ TRunOnCoordinatorResult TQueryEvaluateTest::RunOnCoordinator(
 
     // Use a lazy ordered reader for reversed scans so the front query can stop
     // early once LIMIT rows are collected, without opening all tablet readers.
-    auto scanOrder = frontQuery->GetScanOrder(/*allowUnorderedGroupByWithLimit*/ true);
+    auto scanOrder = frontQuery->ScanOrder;
     ISchemafulUnversionedReaderPtr reader;
     switch (scanOrder) {
         case EScanOrder::Reversed:

@@ -17,17 +17,17 @@ IYsonSerializable& AsSerializable(const IStateHolderPtr& state)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-bool TStateManagerMock::Contains(const std::string& name) const
+bool TStateManagerMock::Contains(const TStateName& name) const
 {
     return Storage_.contains(name);
 }
 
-NYson::TYsonString TStateManagerMock::Get(const std::string& name) const
+NYson::TYsonString TStateManagerMock::Get(const TStateName& name) const
 {
     return Storage_.at(name);
 }
 
-std::optional<NYson::TYsonString> TStateManagerMock::TryGet(const std::string& name) const
+std::optional<NYson::TYsonString> TStateManagerMock::TryGet(const TStateName& name) const
 {
     if (auto iter = Storage_.find(name); iter != Storage_.end()) {
         return iter->second;
@@ -35,32 +35,32 @@ std::optional<NYson::TYsonString> TStateManagerMock::TryGet(const std::string& n
     return std::nullopt;
 }
 
-void TStateManagerMock::Set(const std::string& name, const NYson::TYsonString& value)
+void TStateManagerMock::Set(const TStateName& name, const NYson::TYsonString& value)
 {
     Storage_[name] = value;
     States_.erase(name);
 }
 
-void TStateManagerMock::Erase(const std::string& name)
+void TStateManagerMock::Erase(const TStateName& name)
 {
     Storage_.erase(name);
     States_.erase(name);
 }
 
-THashMap<std::string, NYson::TYsonString> TStateManagerMock::GetStorage() const
+THashMap<TStateName, NYson::TYsonString> TStateManagerMock::GetStorage() const
 {
     return Storage_;
 }
 
-void TStateManagerMock::SetStorage(THashMap<std::string, NYson::TYsonString>&& storage)
+void TStateManagerMock::SetStorage(THashMap<TStateName, NYson::TYsonString>&& storage)
 {
     Storage_ = std::move(storage);
 }
 
-IInitContextPtr TStateManagerMock::CreateContext(std::string prefix)
+IInitContextPtr TStateManagerMock::CreateContext(TStateName prefix)
 {
-    if (!prefix.empty()) {
-        prefix = ExtendStateNamePrefix({}, prefix);
+    if (prefix != "") {
+        prefix = CanonicalizeStateName(prefix);
     }
     return New<TInitContextMock>(MakeStrong(this), std::move(prefix));
 }
@@ -81,7 +81,7 @@ void TStateManagerMock::Sync()
     }
 }
 
-IStateHolderPtr TStateManagerMock::CreateState(const std::string& name, std::function<IStateHolderPtr()> ctor)
+IStateHolderPtr TStateManagerMock::CreateState(const TStateName& name, std::function<IStateHolderPtr()> ctor)
 {
     YT_VERIFY(!States_.contains(name) || States_[name].IsExpired());
 
@@ -98,7 +98,7 @@ IStateHolderPtr TStateManagerMock::CreateState(const std::string& name, std::fun
 
 TMutableStateProviderMock::TMutableStateProviderMock(
     TStateManagerMockPtr storage,
-    std::string name,
+    TStateName name,
     std::function<IStateHolderPtr()> ctor)
     : State_(storage->CreateState(name, ctor))
 { }
@@ -112,7 +112,7 @@ IStateHolderPtr TMutableStateProviderMock::GetState()
 
 TInitContextMock::TInitContextMock(
     TStateManagerMockPtr storage,
-    std::string prefix)
+    TStateName prefix)
     : Storage_(std::move(storage))
     , Prefix_(std::move(prefix))
 { }
@@ -122,7 +122,7 @@ IInitContextPtr TInitContextMock::WithPrefix(TStringBuf prefix) const
     return New<TInitContextMock>(Storage_, ExtendStateNamePrefix(Prefix_, prefix));
 }
 
-const std::string& TInitContextMock::GetPrefix() const
+const TStateName& TInitContextMock::GetPrefix() const
 {
     return Prefix_;
 }

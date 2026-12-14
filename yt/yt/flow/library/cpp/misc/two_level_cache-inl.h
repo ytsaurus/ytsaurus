@@ -163,9 +163,12 @@ bool TTwoLevelCache<TKey, TCompressibleValue>::TCache::IsResurrectionSupported()
 }
 
 template <class TKey, class TCompressibleValue>
-TTwoLevelCache<TKey, TCompressibleValue>::TTwoLevelCache(NProfiling::TProfiler profiler)
-    : CompressedCache_(New<TCompressedCache>(New<TSlruCacheConfig>(), MakeWeak(this), profiler.WithTag("cache", "compressed")))
-    , Cache_(New<TCache>(New<TSlruCacheConfig>(), CompressedCache_, MakeWeak(this), profiler.WithTag("cache", "uncompressed")))
+TTwoLevelCache<TKey, TCompressibleValue>::TTwoLevelCache(
+    NProfiling::TProfiler profiler,
+    int uncompressedShardCount,
+    int compressedShardCount)
+    : CompressedCache_(New<TCompressedCache>(TSlruCacheConfig::CreateWithCapacity(0, compressedShardCount), MakeWeak(this), profiler.WithTag("cache", "compressed")))
+    , Cache_(New<TCache>(TSlruCacheConfig::CreateWithCapacity(0, uncompressedShardCount), CompressedCache_, MakeWeak(this), profiler.WithTag("cache", "uncompressed")))
 { }
 
 template <class TKey, class TCompressibleValue>

@@ -17,6 +17,7 @@
 
 #include <yt/yt/library/coredumper/public.h>
 
+#include <yt/yt/library/profiling/solomon/exporter.h>
 #include <yt/yt/library/profiling/solomon/public.h>
 
 #include <yt/yt/library/program/build_attributes.h>
@@ -271,8 +272,8 @@ void TBootstrap::Reconfigure(const TSchedulerConfigPtr& config)
     TSingletonManager::Reconfigure(config);
 
     RpcServer_->OnDynamicConfigChanged(config->RpcServer);
-
     Connection_->GetMasterCellDirectorySynchronizer()->ApplyDynamicConfigOverride(config->MasterCellDirectorySynchronizer);
+    ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(config->SolomonExporter);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

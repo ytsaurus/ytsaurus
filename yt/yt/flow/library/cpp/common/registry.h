@@ -53,6 +53,28 @@ struct TComputationInvokesProcessFunctionSync<T, std::void_t<decltype(T::Invokes
     : public std::bool_constant<T::InvokesProcessFunctionSync>
 { };
 
+//! Detects the optional `static constexpr bool ReplayStable` marker an ordered source sets when
+//! re-reading an offset range returns the same records (defaults to false).
+template <class T, class = void>
+struct TSourceIsReplayStable
+    : public std::false_type
+{ };
+
+template <class T>
+struct TSourceIsReplayStable<T, std::void_t<decltype(T::ReplayStable)>>
+    : public std::bool_constant<T::ReplayStable>
+{ };
+
+////////////////////////////////////////////////////////////////////////////////
+
+//! Parameters of sources and sinks parsed by #TRegistry::ValidatePipelineSpecParseability, keyed by
+//! (computation id, local stream or sink id). Entities that fail to parse are absent.
+struct TParsedPipelineParameters
+{
+    THashMap<std::pair<TComputationId, TStreamId>, NYTree::TYsonStructPtr> Sources;
+    THashMap<std::pair<TComputationId, TSinkId>, NYTree::TYsonStructPtr> Sinks;
+};
+
 ////////////////////////////////////////////////////////////////////////////////
 
 class TRegistry
@@ -90,6 +112,8 @@ public:
     IComputationPtr CreateComputation(
         const TComputationContextPtr& context,
         const TDynamicComputationContextPtr& dynamicContext);
+
+    EInputAcknowledgementPolicy GetInputAcknowledgementPolicy(TStringBuf typeName) const;
 
     //! Instantiates the process function registered under |name|. Throws if |name| is unknown.
     IProcessFunctionBasePtr CreateProcessFunction(
@@ -262,6 +286,9 @@ public:
 
     void ValidateComputationSpec(const TComputationSpecPtr& spec) const;
     void ValidateSourceSpec(const TSourceSpecPtr& spec) const;
+    //! Whether the registered source class |typeName| declares replay stability; false for an
+    //! unregistered class.
+    bool IsSourceReplayStable(TStringBuf typeName) const;
     void ValidateSinkSpec(const TSinkSpecPtr& spec) const;
     void ValidateResourceSpec(const TResourceSpecPtr& spec) const;
     void ValidateFileProviderSpec(const TFileProviderSpecPtr& spec) const;
@@ -275,14 +302,20 @@ public:
 
     //! Recursively walks the (already-parsed) parameters struct and collects every
     //! YT-path ownership claim declared on a path-typed field via
-    //! `.AddOption(EYTPathOwnership)`. Each claimed path is normalized.
-    std::vector<TYTPathClaim> CollectYTPathClaims(const NYTree::TYsonStructPtr& parameters) const;
+    //! `.AddOption(EYTPathOwnership)` or `.AddOption(TYTPathOwnershipResolver)`. Each claimed path is normalized.
+    //! A path yields one claim per cluster in the union of its `cluster` and `clusters` attributes, or a claim on
+    //! |pipelineCluster| if both are unset.
+    std::vector<TYTPathClaim> CollectYTPathClaims(
+        const NYTree::TYsonStructPtr& parameters,
+        const std::optional<std::string>& pipelineCluster = std::nullopt) const;
 
     void ValidateYsonMessageType(TStringBuf name, const TYsonMessagePtr& ysonMessage) const;
 
     // Validate spec and return list of errors.
     // Possible errors: failed parsing, unrecognized fields.
-    std::vector<TError> ValidatePipelineSpecParseability(const NYTree::IMapNodePtr& specNode) const;
+    std::vector<TError> ValidatePipelineSpecParseability(
+        const NYTree::IMapNodePtr& specNode,
+        TParsedPipelineParameters* parsedParameters = nullptr) const;
     std::vector<TError> ValidateDynamicPipelineSpecParseability(const TPipelineSpecPtr& spec, const NYTree::IMapNodePtr& dynamicSpecNode) const;
 
 protected:
@@ -303,6 +336,7 @@ private:
         bool RequiresProcessingFunction = false;
         //! The computation runs the hosted function's sync phase (validated at spec-parse time).
         bool InvokesProcessFunctionSync = false;
+        EInputAcknowledgementPolicy InputAcknowledgementPolicy = EInputAcknowledgementPolicy::Unknown;
     };
 
     struct TProcessFunctionDescriptor
@@ -324,6 +358,7 @@ private:
         TParametersFactory DynamicPartitionSpecFactory;
         TDescribeTraitsFactory DescribeTraitsFactory;
         std::function<void(const TSourceSpec&)> ValidateSpec;
+        bool ReplayStable = false;
     };
 
     struct TSinkDescriptor

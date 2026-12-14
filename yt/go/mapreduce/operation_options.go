@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/cenkalti/backoff/v4"
+
 	"go.ytsaurus.tech/yt/go/guid"
 	"go.ytsaurus.tech/yt/go/mapreduce/spec"
 	"go.ytsaurus.tech/yt/go/ypath"
@@ -23,61 +25,74 @@ type localFilesOption struct {
 
 func (l *localFilesOption) isOperationOption() {}
 
-func (l *localFilesOption) uploadLocalFiles(ctx context.Context, p *prepare) (err error) {
-	defer func() {
-		if err != nil {
-			err = fmt.Errorf("failed to upload local file: %w", err)
+type localFileReader struct {
+	file     io.Reader
+	consumed bool
+}
+
+func (r *localFileReader) Read(p []byte) (int, error) {
+	n, err := r.file.Read(p)
+	if n > 0 {
+		r.consumed = true
+	}
+	if err != nil && err != io.EOF {
+		return n, backoff.Permanent(err)
+	}
+	return n, err
+}
+
+func prepareLocalFileWrite(f *os.File) func() (func(io.Writer) error, error) {
+	r := &localFileReader{file: f}
+	write := func(w io.Writer) error {
+		_, err := io.Copy(w, r)
+		return err
+	}
+	return func() (func(io.Writer) error, error) {
+		if r.consumed {
+			if _, err := f.Seek(0, io.SeekStart); err != nil {
+				return nil, backoff.Permanent(err)
+			}
+			r.consumed = false
 		}
-	}()
+		return write, nil
+	}
+}
 
-	for _, filename := range l.paths {
-		st, err := os.Stat(filename)
-		if err != nil {
-			return err
-		}
+func (p *prepare) uploadLocalFile(ctx context.Context, path string) (spec.File, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return spec.File{}, err
+	}
+	defer f.Close()
 
-		f, err := os.Open(filename)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-
-		tmpPath := ypath.Path("//tmp").Child(guid.New().String())
-
-		_, err = p.mr.yc.CreateNode(ctx, tmpPath, yt.NodeFile, nil)
-		if err != nil {
-			return err
-		}
-
-		w, err := p.mr.yc.WriteFile(ctx, tmpPath, &yt.WriteFileOptions{})
-		if err != nil {
-			return err
-		}
-		defer w.Close()
-
-		if _, err = io.Copy(w, f); err != nil {
-			return err
-		}
-
-		if err := w.Close(); err != nil {
-			return err
-		}
-
-		p.spec.VisitUserScripts(func(script *spec.UserScript) {
-			script.FilePaths = append(script.FilePaths, spec.File{
-				CypressPath: tmpPath,
-				Executable:  st.Mode()&0100 != 0,
-				FileName:    filepath.Base(filename),
-			})
-		})
+	info, err := f.Stat()
+	if err != nil {
+		return spec.File{}, err
 	}
 
+	return p.uploadLockedFile(ctx, func() ypath.Path {
+		return ypath.Path("//tmp").Child(guid.New().String())
+	}, prepareLocalFileWrite(f), spec.File{
+		Executable: info.Mode()&0111 != 0,
+		FileName:   filepath.Base(path),
+	})
+}
+
+func (l *localFilesOption) uploadLocalFiles(ctx context.Context, p *prepare) error {
+	for _, path := range l.paths {
+		file, err := p.uploadLocalFile(ctx, path)
+		if err != nil {
+			return fmt.Errorf("upload local file %q: %w", path, err)
+		}
+		p.spec.VisitUserScripts(func(script *spec.UserScript) {
+			script.FilePaths = append(script.FilePaths, file)
+		})
+	}
 	return nil
 }
 
-// WithLocalFile makes local file available inside job sandbox directory.
-//
-// Filename and file permissions are preserved. All files are uploaded into job sandbox.
+// WithLocalFiles makes local files available in every job sandbox under their basenames.
+// A file is marked executable if any of its execute permission bits are set.
 func WithLocalFiles(paths []string) OperationOption {
 	return &localFilesOption{paths: paths}
 }

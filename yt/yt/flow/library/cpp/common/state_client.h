@@ -42,6 +42,7 @@ public:
 
     bool IsEmpty() const;
     bool IsInitialized() const noexcept;
+    TSystemTimestamp GetTimestamp() const;
 
 protected:
     TIntrusivePtr<TStateHolder<T>> State_;

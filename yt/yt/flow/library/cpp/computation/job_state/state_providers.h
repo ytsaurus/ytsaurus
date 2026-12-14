@@ -12,6 +12,8 @@
 
 #include <yt/yt/core/ytree/public.h>
 
+#include <atomic>
+
 namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -61,6 +63,7 @@ private:
     TDynamicStateFormatSpecPtr DesiredFormat_;
     bool FormatSynced_;
     bool DoCompress_;
+    std::atomic<i64> PublishedWeight_;
 };
 
 using TRemoteStatePtr = TIntrusivePtr<TRemoteState>;
@@ -102,7 +105,7 @@ public:
     TPartitionMutableStateProvider(
         TJobStateClientContextPtr context,
         TPartitionId partitionId,
-        std::string name,
+        TStateName name,
         std::function<IStateHolderPtr()> ctor);
 
     void Reconfigure(TDynamicStateSpecPtr dynamicSpec);
@@ -115,7 +118,7 @@ private:
     const TJobStateClientContextPtr Context_;
     const NLogging::TLogger Logger;
     const TPartitionId PartitionId_;
-    const std::string Name_;
+    const TStateName Name_;
     TDynamicStateSpecPtr DynamicSpec_;
     const NTables::IPartitionStatesPtr Table_;
     const std::function<IStateHolderPtr()> Ctor_;
@@ -135,7 +138,7 @@ public:
     TKeyMutableStateProvider(
         TJobStateClientContextPtr context,
         TKey key,
-        std::string name,
+        TStateName name,
         std::function<IStateHolderPtr()> ctor);
 
     void Reconfigure(TDynamicStateSpecPtr dynamicSpec);
@@ -148,7 +151,7 @@ private:
     const TJobStateClientContextPtr Context_;
     const NLogging::TLogger Logger;
     const TKey Key_;
-    const std::string Name_;
+    const TStateName Name_;
     TDynamicStateSpecPtr DynamicSpec_;
     const NTables::IKeyStatesPtr Table_;
     const std::function<IStateHolderPtr()> Ctor_;
@@ -167,7 +170,7 @@ class TJobMutableStateKeyProvider
 public:
     TJobMutableStateKeyProvider(
         TJobStateClientContextPtr context,
-        std::string name,
+        TStateName name,
         std::function<IStateHolderPtr()> ctor);
 
     void Reconfigure(TDynamicStateSpecPtr dynamicSpec);
@@ -183,7 +186,7 @@ public:
 private:
     const TJobStateClientContextPtr Context_;
     const NLogging::TLogger Logger;
-    const std::string Name_;
+    const TStateName Name_;
     TDynamicStateSpecPtr DynamicSpec_;
     const NTables::IKeyStatesPtr Table_;
     const std::function<IStateHolderPtr()> Ctor_;
@@ -211,7 +214,7 @@ class TJobJoinedStateKeyProvider
 public:
     TJobJoinedStateKeyProvider(
         TJobStateClientContextPtr context,
-        std::string name,
+        TStateName name,
         std::function<IStateHolderPtr()> ctor,
         IPayloadConverterCachePtr converterCache,
         std::optional<THashSet<TStreamId>> keyProviderStreams,
@@ -231,7 +234,7 @@ public:
 
 private:
     const TJobStateClientContextPtr Context_;
-    const std::string Name_;
+    const TStateName Name_;
     const NTables::IKeyStatesPtr Table_;
     const std::function<IStateHolderPtr()> Ctor_;
     const IPayloadConverterCachePtr ConverterCache_;

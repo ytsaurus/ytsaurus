@@ -36,6 +36,8 @@
 
 #include <yt/yt/library/orchid/orchid_service.h>
 
+#include <yt/yt/library/profiling/solomon/exporter.h>
+
 #include <yt/yt/library/program/build_attributes.h>
 #include <yt/yt/library/program/config.h>
 #include <yt/yt/library/program/helpers.h>
@@ -66,15 +68,16 @@ namespace NYT::NKafkaProxy {
 using namespace NAdmin;
 using namespace NApi;
 using namespace NAuth;
-using namespace NBus;
 using namespace NBus::NTcp;
+using namespace NBus;
 using namespace NConcurrency;
+using namespace NFusion;
 using namespace NKafka;
 using namespace NMonitoring;
 using namespace NOrchid;
-using namespace NYTree;
-using namespace NFusion;
+using namespace NProfiling;
 using namespace NServer;
+using namespace NYTree;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -324,6 +327,7 @@ private:
         Acceptor_->SetThreadCount(newConfig->AcceptorThreadCount);
 
         RequestHandler_->OnDynamicConfigChanged(newConfig);
+        ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(newConfig->SolomonExporter);
     }
 };
 

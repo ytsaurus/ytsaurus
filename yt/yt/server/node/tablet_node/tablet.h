@@ -2,6 +2,7 @@
 
 #include "lock_manager.h"
 #include "chaos_agent.h"
+#include "chunk_prolongator.h"
 #include "object_detail.h"
 #include "partition.h"
 #include "puller_replica_cache.h"
@@ -110,6 +111,7 @@ struct TChaosTabletData
     TAtomicObject<THashMap<TTabletId, i64>> CurrentReplicationRowIndexes;
     TAtomicObject<TTransactionId> PreparedWritePulledRowsTransactionId;
     TAtomicObject<TTransactionId> PreparedAdvanceReplicationProgressTransactionId;
+    std::atomic<TTimestamp> LastSuccessfulTrimTimestamp = MinTimestamp;
     std::atomic<bool> IsTrimInProgress = false;
     TAtomicIntrusivePtr<IPullerReplicaCache> PullerReplicaCache{GetDisabledPullerReplicaCache()};
 };
@@ -328,6 +330,8 @@ struct TTabletSnapshot
     std::vector<NTabletServer::TOriginatorTablet> OriginatorTablets;
 
     std::atomic<bool> Unregistered = false;
+
+    std::unique_ptr<TChunkProlongationGuard> ChunkProlongationGuard;
 
     //! Returns a range of partitions intersecting with the range |[lowerBound, upperBound)|.
     std::pair<TPartitionListIterator, TPartitionListIterator> GetIntersectingPartitions(
@@ -739,6 +743,8 @@ public:
 
     DEFINE_BYVAL_RW_PROPERTY(std::optional<TDuration>, SnapshotEvictionTimeout);
 
+    DEFINE_BYREF_RW_PROPERTY(IChunkProlongatorPtr, ChunkProlongator, CreateChunkProlongator());
+
 public:
     TTablet(
         TTabletId tabletId,
@@ -805,6 +811,7 @@ public:
     THunkChunkPtr GetHunkChunkOrThrow(NChunkClient::TChunkId id);
 
     void AttachCompressionDictionary(NTableClient::EDictionaryCompressionPolicy policy, NChunkClient::TChunkId id);
+    void ResetCompressionDictionary(NTableClient::EDictionaryCompressionPolicy policy);
 
     void UpdatePreparedStoreRefCount(const THunkChunkPtr& hunkChunk, int delta);
     void UpdateHunkChunkRef(const THunkChunkRef& ref, int delta);

@@ -17,3 +17,49 @@ message TRspRequestQuota
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+message TReqAdaptiveHandshake
+{
+    required string throttler_id = 1;
+    required string worker_id = 2;
+}
+
+message TRspAdaptiveHandshake
+{
+    required string session_id = 1;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+message TPartitionSample
+{
+    required string class_id = 1;
+    reserved 2; // Former input batch timestamp.
+    required int64 admitted = 3;
+    required string client_id = 4;
+    required string computation_id = 5;
+    required bool active = 6;
+    optional uint64 priority = 7;
+    // Without a pressure report the controller keeps the regular weighted share.
+    optional bool quota_limited = 8 [default = true];
+    optional bool needs_whole_token = 9;
+    optional int64 unmet_immediate_demand = 10;
+}
+
+message TReqAdaptiveHeartbeat
+{
+    required string throttler_id = 1;
+    required string worker_id = 2;
+    required uint64 sequence = 3;
+    repeated TPartitionSample samples = 4;
+    required string session_id = 5;
+}
+
+message TRspAdaptiveHeartbeat
+{
+    required double rate = 1;
+    map<string, double> class_weights = 2;
+    required uint64 lease_timeout = 3;
+    map<string, double> client_weights = 4;
+    optional bool handshake_required = 5;
+}

@@ -16,9 +16,13 @@ TSinkControllerBase::TSinkControllerBase(
     , DynamicContext_(dynamicContext)
     , DynamicParameters_(DynamicPointerCast<ISink::TDynamicParameters>(TRegistry::Get()->ParseDynamicSinkParameters(context->SinkSpec, dynamicContext->DynamicSinkSpec)))
 {
+    if (Context_->Invoker) {
+        Context_->Invoker = GetCancelableContext()->CreateInvoker(Context_->Invoker);
+    }
     SubscribeReconfigured(BIND([this] (const TDynamicSinkControllerContextPtr& dynamicContext) {
+        auto parameters = DynamicPointerCast<ISink::TDynamicParameters>(TRegistry::Get()->ParseDynamicSinkParameters(Context_->SinkSpec, dynamicContext->DynamicSinkSpec));
+        DynamicParameters_ = std::move(parameters);
         DynamicContext_ = dynamicContext;
-        DynamicParameters_ = DynamicPointerCast<ISink::TDynamicParameters>(TRegistry::Get()->ParseDynamicSinkParameters(Context_->SinkSpec, dynamicContext->DynamicSinkSpec));
     }));
 }
 
@@ -42,6 +46,16 @@ TDynamicSinkSpecPtr TSinkControllerBase::GetDynamicSpec() const
     return GetDynamicContext()->DynamicSinkSpec;
 }
 
+const TCancelableContextPtr& TSinkControllerBase::GetCancelableContext() const
+{
+    return CancelableContext_;
+}
+
+void TSinkControllerBase::OnReconfigureFail(const TError& error)
+{
+    Stop(error);
+}
+
 void TSinkControllerBase::Init(IInitContextPtr /*initContext*/)
 { }
 
@@ -55,6 +69,9 @@ void TSinkControllerBase::UpdateWatermarkState(TWatermarkStatePtr watermarkState
 {
     WatermarkState_ = std::move(watermarkState);
 }
+
+void TSinkControllerBase::UpdatePartitionStatuses(const TSinkPartitionStatuses& /*statuses*/)
+{ }
 
 TWatermarkStatePtr TSinkControllerBase::GetWatermarkState()
 {

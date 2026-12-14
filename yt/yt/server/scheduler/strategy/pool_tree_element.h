@@ -92,7 +92,11 @@ struct TPersistentAttributes
 {
     EStarvationStatus StarvationStatus;
     TInstant LastNonStarvingTime = TInstant::Now();
+    // TODO(yaishenka): YT-30660: Compute below timestamps without tolerance and remove the duplicate fields.
     std::optional<TInstant> BelowFairShareSince;
+    std::optional<TInstant> BelowPromisedGuaranteeShareSince;
+    std::optional<TInstant> BelowFairShareWithoutToleranceSince;
+    std::optional<TInstant> BelowPromisedGuaranteeShareWithoutToleranceSince;
     std::optional<TInstant> StarvingSince;
     std::optional<TResourceVector> FairShareOnStarvationStart;
     std::optional<TResourceVector> UsageOnStarvationStart;
@@ -150,6 +154,10 @@ struct TResourceDistributionInfo
 struct TPoolTreeElementPostUpdateAttributes
 {
     TJobResources UnschedulableOperationsResourceUsage;
+
+    //! For operations: the clamped gap between the promised guarantee fair share and the usage share.
+    //! For pools: the sum of these deficits over all operations in the subtree.
+    TResourceVector PromisedGuaranteeDeficitShare;
 
     double SatisfactionRatio = 0.0;
     double LocalSatisfactionRatio = 0.0;
@@ -271,7 +279,8 @@ public:
 
     virtual TJobResourcesConfigPtr GetSpecifiedNonPreemptibleResourceUsageThresholdConfig() const = 0;
 
-    virtual ESchedulableStatus GetStatus() const;
+    ESchedulableStatus GetStatus() const;
+    ESchedulableStatus GetStatusWithoutTolerance() const;
 
     virtual TJobResources GetSpecifiedStrongGuaranteeResources() const;
 
@@ -383,12 +392,14 @@ protected:
     TJobResources ComputeResourceLimits() const;
 
     //! Post update methods.
+    virtual ESchedulableStatus DoGetStatus(bool ignoreTolerance) const;
+
     virtual void UpdateRecursiveAttributes();
 
     virtual void SetStarvationStatus(EStarvationStatus starvationStatus, TInstant now);
     virtual void CheckForStarvation(TInstant now) = 0;
 
-    ESchedulableStatus GetStatusImpl(double defaultTolerance) const;
+    ESchedulableStatus GetStatusImpl(double tolerance) const;
     void CheckForStarvationImpl(
         TDuration fairShareStarvationTimeout,
         TDuration fairShareAggressiveStarvationTimeout,
@@ -650,8 +661,6 @@ public:
     void ChangeParent(TPoolTreeCompositeElement* newParent);
     void DetachParent();
 
-    ESchedulableStatus GetStatus() const override;
-
     //! Trunk node interface.
     TPoolConfigPtr GetConfig() const;
     void SetConfig(TPoolConfigPtr config);
@@ -702,7 +711,7 @@ public:
     bool IsStepFunctionForGangOperationsEnabled() const override;
     std::optional<bool> GetSpecifiedFifoChildrenReorderingForGuaranteeUtilizationEnabled() const override;
 
-    bool ShouldComputePromisedGuaranteeFairShare() const override;
+    bool IsPromisedGuaranteeFairShareComputationEnabled() const override;
 
     bool IsPriorityStrongGuaranteeAdjustmentEnabled() const override;
     bool IsPriorityStrongGuaranteeAdjustmentDonorshipEnabled() const override;
@@ -740,6 +749,8 @@ protected:
     TJobResourcesConfigPtr GetSpecifiedResourceLimitsOvercommitToleranceConfig() const override;
 
     //! Post fair share update methods.
+    ESchedulableStatus DoGetStatus(bool ignoreTolerance) const override;
+
     void SetStarvationStatus(EStarvationStatus starvationStatus, TInstant now) override;
     void CheckForStarvation(TInstant now) override;
 
@@ -859,8 +870,6 @@ public:
     NLogging::TLoggingTagList BuildLoggingTags() const override;
     bool AreDetailedLogsEnabled() const final;
 
-    ESchedulableStatus GetStatus() const override;
-
     void UpdateControllerConfig(const TStrategyOperationControllerConfigPtr& config);
 
     const NVectorHdrf::TJobResourcesConfig* GetStrongGuaranteeResourcesConfig() const override;
@@ -899,6 +908,10 @@ public:
 
     //! Post fair share update methods.
     std::optional<TInstant> GetStarvingSince() const;
+    std::optional<TInstant> GetBelowFairShareSince() const;
+    std::optional<TInstant> GetBelowPromisedGuaranteeShareSince() const;
+    std::optional<TInstant> GetBelowFairShareWithoutToleranceSince() const;
+    std::optional<TInstant> GetBelowPromisedGuaranteeShareWithoutToleranceSince() const;
 
     std::optional<double> GetSpecifiedFairShareStarvationTolerance() const override;
     std::optional<TDuration> GetSpecifiedFairShareStarvationTimeout() const override;
@@ -967,7 +980,6 @@ public:
 
     bool IsGang() const;
     bool IsSingleAllocationVanillaOperation() const;
-    bool IsDefaultGpuFullHost() const;
 
     TDuration GetEffectiveAllocationPreemptionTimeout() const;
     TDuration GetEffectiveAllocationGracefulPreemptionTimeout() const;
@@ -977,6 +989,8 @@ protected:
     void CollectResourceTreeOperationElements(std::vector<TResourceTreeElementPtr>* elements) const override;
 
     //! Post update methods.
+    ESchedulableStatus DoGetStatus(bool ignoreTolerance) const override;
+
     void SetStarvationStatus(EStarvationStatus starvationStatus, TInstant now) override;
     void CheckForStarvation(TInstant now) override;
 
@@ -1069,7 +1083,7 @@ public:
     double GetSpecifiedBurstRatio() const override;
     double GetSpecifiedResourceFlowRatio() const override;
 
-    bool ShouldComputePromisedGuaranteeFairShare() const override;
+    bool IsPromisedGuaranteeFairShareComputationEnabled() const override;
 
     bool IsPriorityStrongGuaranteeAdjustmentEnabled() const override;
     bool IsPriorityStrongGuaranteeAdjustmentDonorshipEnabled() const override;

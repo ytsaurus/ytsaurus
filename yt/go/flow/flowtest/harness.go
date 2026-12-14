@@ -27,6 +27,10 @@ type Options struct {
 	// Streams contains the computation streams.
 	Streams map[string]flow.Schema
 
+	// InputStreams lists the input streams of the static spec, which MinWatermark takes the
+	// minimum over. Nil leaves them out of the spec, and MinWatermark takes every watermark set.
+	InputStreams []string
+
 	// KeySchema describes grouping keys.
 	KeySchema flow.Schema
 
@@ -55,7 +59,8 @@ type Harness struct {
 	external  map[string]flow.Schema
 	joined    map[string]flow.Schema
 
-	watermarks map[string]uint64
+	watermarks       map[string]uint64
+	systemWatermarks map[string]uint64
 
 	internalStates map[string]*stateStore[flow.InternalState]
 	externalStates map[string]*stateStore[flow.ExternalState]
@@ -72,16 +77,17 @@ func New(tb testing.TB, computation *flow.Computation, opts Options) *Harness {
 	}
 
 	h := &Harness{
-		tb:             tb,
-		computation:    computation,
-		keySchema:      opts.KeySchema,
-		streams:        maps.Clone(opts.Streams),
-		external:       maps.Clone(opts.ExternalStates),
-		joined:         maps.Clone(opts.JoinedExternalStates),
-		watermarks:     map[string]uint64{},
-		internalStates: map[string]*stateStore[flow.InternalState]{},
-		externalStates: map[string]*stateStore[flow.ExternalState]{},
-		joinedStates:   map[string]*stateStore[flow.ExternalState]{},
+		tb:               tb,
+		computation:      computation,
+		keySchema:        opts.KeySchema,
+		streams:          maps.Clone(opts.Streams),
+		external:         maps.Clone(opts.ExternalStates),
+		joined:           maps.Clone(opts.JoinedExternalStates),
+		watermarks:       map[string]uint64{},
+		systemWatermarks: map[string]uint64{},
+		internalStates:   map[string]*stateStore[flow.InternalState]{},
+		externalStates:   map[string]*stateStore[flow.ExternalState]{},
+		joinedStates:     map[string]*stateStore[flow.ExternalState]{},
 	}
 
 	job, err := buildJob(computation.ID(), opts)
@@ -110,12 +116,21 @@ func buildJob(computationID string, opts Options) (*flow.Job, error) {
 		parameters["internal_states"] = opts.InternalStates
 	}
 
-	staticSpec, err := yson.Marshal(map[string]any{
+	spec := map[string]any{
 		"parameters":              parameters,
 		"group_by_schema":         opts.KeySchema.Table(),
 		"external_state_managers": stateSpecs(opts.ExternalStates),
 		"external_state_joiners":  stateSpecs(opts.JoinedExternalStates),
-	})
+	}
+	if opts.InputStreams != nil {
+		for _, streamID := range opts.InputStreams {
+			if _, ok := opts.Streams[streamID]; !ok {
+				return nil, xerrors.Errorf("input stream %q is not in Streams", streamID)
+			}
+		}
+		spec["input_stream_ids"] = opts.InputStreams
+	}
+	staticSpec, err := yson.Marshal(spec)
 	if err != nil {
 		return nil, xerrors.Errorf("rendering the static spec: %w", err)
 	}
@@ -192,15 +207,34 @@ func (h *Harness) Visit(key flow.Payload) flow.Visit {
 	return flow.NewVisit(flow.Meta{ID: guid.New().String()}, key)
 }
 
-// SetWatermark records a stream watermark for subsequent runs.
+// SetWatermark records a stream event watermark for subsequent runs.
 func (h *Harness) SetWatermark(streamID string, watermark uint64) {
+	h.tb.Helper()
+
+	if !h.requireStream(streamID) {
+		return
+	}
+	h.watermarks[streamID] = watermark
+}
+
+// SetSystemWatermark records a stream system watermark for subsequent runs.
+func (h *Harness) SetSystemWatermark(streamID string, watermark uint64) {
+	h.tb.Helper()
+
+	if !h.requireStream(streamID) {
+		return
+	}
+	h.systemWatermarks[streamID] = watermark
+}
+
+func (h *Harness) requireStream(streamID string) bool {
 	h.tb.Helper()
 
 	if _, ok := h.streams[streamID]; !ok {
 		h.tb.Fatalf("flowtest: unknown stream %q, declared: %v", streamID, slices.Sorted(maps.Keys(h.streams)))
-		return
+		return false
 	}
-	h.watermarks[streamID] = watermark
+	return true
 }
 
 // PutInternalState stores the bytes an internal state holds for a key before the run.
@@ -294,6 +328,9 @@ func (h *Harness) process(inputs []flow.Input) (*Response, error) {
 	runtime := flow.NewRequestRuntime(h.job)
 	for _, streamID := range slices.Sorted(maps.Keys(h.watermarks)) {
 		runtime.SetWatermark(streamID, h.watermarks[streamID])
+	}
+	for _, streamID := range slices.Sorted(maps.Keys(h.systemWatermarks)) {
+		runtime.SetSystemWatermark(streamID, h.systemWatermarks[streamID])
 	}
 	if err := h.loadStates(runtime, batch); err != nil {
 		return nil, err

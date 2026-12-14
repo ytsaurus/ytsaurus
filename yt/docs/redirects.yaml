@@ -4,6 +4,10 @@ common:
       to: /overview/about.md
       type: redirect
 
+    - from: /admin-guide/native-encryption.md
+      to: /admin-guide/native-encryption/index.md
+      type: redirect
+
     - from: /admin-guide/update/index.md
       to: /admin-guide/update/update_strategy.md
       type: redirect
@@ -26,6 +30,10 @@ common:
 
     - from: /api/python/index.md
       to: /api/python/start.md
+      type: redirect
+
+    - from: /flow/kotlin/index.md
+      to: /flow/kotlin/getting-started.md
       type: redirect
 
     - from: /user-guide/data-processing/index.md
@@ -1038,6 +1046,10 @@ ru:
 
     - from: /flow/extensions/solomon.md
       to: /flow/extensions/monium.md
+      type: redirect
+
+    - from: /flow/extensions/logbroker-static-table-export.md
+      to: /flow/extensions/static-table-export.md
       type: redirect
 
     - from: /flow/file-providers/sandbox.md

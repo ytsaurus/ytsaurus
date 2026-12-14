@@ -81,6 +81,21 @@ TEST(TProcessingMeterTest, SourceContributionsAreSummedWithoutExtrapolation)
     EXPECT_EQ(GetOrCrash(sample.Streams, second).Ready, 40);
     EXPECT_EQ(GetOrCrash(sample.Streams, first).Offered, 10);
 
+    flowView->State->ExecutionSpec->PipelineSpec->GetValue()->ExperimentalProgressMode = EProgressMode::InflightWindows;
+    for (const auto& job : jobs) {
+        for (const auto& [streamId, stream] : job->FromPartitionTraverseData->Node->Streams) {
+            auto report = New<TStreamProgressReport>();
+            report->InflightMetrics = stream->InflightMetrics;
+            job->StreamReports.emplace(streamId, std::move(report));
+        }
+        job->FromPartitionTraverseData.Reset();
+    }
+    sample = collect();
+    EXPECT_TRUE(sample.AllJobsHealthy);
+    EXPECT_FALSE(GetOrCrash(sample.Streams, second).Offered);
+    EXPECT_EQ(GetOrCrash(sample.Streams, second).Ready, 40);
+    EXPECT_EQ(GetOrCrash(sample.Streams, first).Offered, 10);
+
     flowView->Feedback->PartitionJobStatuses.erase(partitions[0]);
     sample = collect();
     EXPECT_FALSE(sample.AllJobsHealthy);

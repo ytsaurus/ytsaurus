@@ -1,9 +1,11 @@
 #include "io_engine.h"
 #include "io_engine_base.h"
 #include "io_engine_uring.h"
+#include "job_fair_share_state.h"
 #include "io_request_slicer.h"
 #include "huge_page_manager.h"
 #include "private.h"
+#include "read_request_combiner.h"
 
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/concurrency/two_level_fair_share_thread_pool.h>
@@ -19,6 +21,8 @@
 #include <yt/yt/core/misc/shutdown.h>
 
 #include <yt/yt/client/misc/workload.h>
+
+#include <library/cpp/yt/cpu_clock/clock.h>
 
 #include <library/cpp/yt/memory/atomic_intrusive_ptr.h>
 
@@ -66,6 +70,14 @@ void TIOEngineHandle::MarkOpenForDirectIO(EOpenMode* oMode)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+struct TPreparedReadRequests
+{
+    std::vector<TReadRequest> Requests;
+    std::vector<TSharedMutableRef> Buffers;
+    std::vector<TSharedRef> OutputBuffers;
+    i64 PaddedBytes = 0;
+};
 
 TWriteResponse DoWriteAligned(
     const TWriteRequest& request,
@@ -165,6 +177,53 @@ std::vector<TSharedMutableRef> AllocateReadBuffers(
     return results;
 }
 
+TPreparedReadRequests PrepareReadRequests(
+    std::vector<TReadRequest> requests,
+    TRefCountedTypeCookie tagCookie,
+    bool useDedicatedAllocations,
+    int directIoBlockSize)
+{
+    TPreparedReadRequests result;
+
+    bool shouldBeAligned = ShouldBeAligned(requests);
+    auto paddingAlignment = shouldBeAligned ? directIoBlockSize : GetPageSize();
+    for (const auto& request : requests) {
+        result.PaddedBytes += GetPaddedSize(request.Offset, request.Size, paddingAlignment);
+    }
+
+    if (requests.size() > 1 &&
+        !useDedicatedAllocations &&
+        (!shouldBeAligned || static_cast<size_t>(directIoBlockSize) == GetPageSize()))
+    {
+        auto requestCombiner = CreateReadRequestCombiner();
+        auto combinedRequests = requestCombiner->Combine(
+            std::move(requests),
+            directIoBlockSize,
+            tagCookie);
+
+        result.Requests.reserve(combinedRequests.size());
+        result.Buffers.reserve(combinedRequests.size());
+        for (auto& combinedRequest : combinedRequests) {
+            result.Requests.push_back(std::move(combinedRequest.ReadRequest));
+            result.Buffers.push_back(std::move(combinedRequest.ResultBuffer));
+        }
+
+        result.OutputBuffers = requestCombiner->ReleaseOutputBuffers();
+    } else {
+        result.Buffers = AllocateReadBuffers(requests, tagCookie, useDedicatedAllocations, directIoBlockSize);
+        result.OutputBuffers.reserve(result.Buffers.size());
+        for (int index = 0; index < std::ssize(requests); ++index) {
+            result.OutputBuffers.push_back(UnwrapAlignedBuffer(
+                requests[index],
+                result.Buffers[index],
+                directIoBlockSize));
+        }
+        result.Requests = std::move(requests);
+    }
+
+    return result;
+}
+
 // Request execution path.
 // 1. IOEngine receives read requests, each request is processed according to
 //    the same principle in the Read methods.
@@ -238,6 +297,7 @@ TInternalReadResponse DoRead(
     if (hugePageBlob) {
         YT_VERIFY(reinterpret_cast<i64>(hugePageBlob.Begin()) % blockSize == 0);
         YT_VERIFY(hugePageBlob.Size() % blockSize == 0);
+        maxBytesPerRead = Min<i64>(maxBytesPerRead, hugePageBlob.Size());
     }
 
     TInternalReadResponse response;
@@ -247,7 +307,7 @@ TInternalReadResponse DoRead(
             i64 toRead = AlignUp<i64>(Min<i64>(toReadRemaining, AlignDown<i64>(maxBytesPerRead, blockSize)), blockSize);
             i64 reallyRead = -1;
             bool hugePageAvailable = hugePageBlob && static_cast<i64>(hugePageBlob.Size()) >= toRead;
-            TRequestStatsGuard statsGuard(sensors->ReadSensors[category], hugePageAvailable);
+            TRequestStatsGuard statsGuard(sensors->ReadSensors[category]);
             NTracing::TNullTraceContextGuard nullTraceContextGuard;
 
             if (hugePageAvailable) {
@@ -417,7 +477,9 @@ TWriteResponse DoWriteAligned(
     auto fileOffset = request.Offset;
     YT_VERIFY(fileOffset % directIoBlockSize == 0);
 
-    maxBytesPerWrite = AlignDown<i64>(maxBytesPerWrite, directIoBlockSize);
+    maxBytesPerWrite = Min(
+        AlignDown<i64>(maxBytesPerWrite, directIoBlockSize),
+        AlignDown<i64>(hugePageBlob.Size(), directIoBlockSize));
 
     TWriteResponse response;
 
@@ -427,41 +489,61 @@ TWriteResponse DoWriteAligned(
         auto totalSize = static_cast<i64>(GetByteSize(request.Buffers));
 
         auto toWriteRemaining = AlignUp<i64>(totalSize, directIoBlockSize);
-        YT_VERIFY(static_cast<i64>(hugePageBlob.Size()) >= toWriteRemaining);
-        memset(hugePageBlob.Begin() + totalSize, 0, toWriteRemaining - totalSize);
-
-        i64 hugePageBlobBufferOffset = 0;
-        for (const auto& buffer : request.Buffers) {
-            memcpy(
-                hugePageBlob.Begin() + hugePageBlobBufferOffset,
-                buffer.Begin(),
-                buffer.Size());
-            hugePageBlobBufferOffset += buffer.Size();
-        }
-
+        int bufferIndex = 0;
         i64 bufferOffset = 0; // within current buffer
+        YT_VERIFY(maxBytesPerWrite > 0 || toWriteRemaining == 0);
 
         while (toWriteRemaining > 0) {
+            auto portionSize = Min(toWriteRemaining, maxBytesPerWrite);
+            i64 copiedSize = 0;
+            while (copiedSize < portionSize && bufferIndex < std::ssize(request.Buffers)) {
+                const auto& buffer = request.Buffers[bufferIndex];
+                if (std::ssize(buffer) == 0) {
+                    ++bufferIndex;
+                    continue;
+                }
+                auto size = Min<i64>(
+                    portionSize - copiedSize,
+                    std::ssize(buffer) - bufferOffset);
+                memcpy(
+                    hugePageBlob.Begin() + copiedSize,
+                    buffer.Begin() + bufferOffset,
+                    size);
+                copiedSize += size;
+                bufferOffset += size;
+                if (bufferOffset == std::ssize(buffer)) {
+                    ++bufferIndex;
+                    bufferOffset = 0;
+                }
+            }
+            memset(
+                hugePageBlob.Begin() + copiedSize,
+                0,
+                portionSize - copiedSize);
+
             const auto& buffer = hugePageBlob;
-            auto toWrite = static_cast<ui32>(Min(toWriteRemaining, maxBytesPerWrite, std::ssize(buffer) - bufferOffset));
+            i64 writeBufferOffset = 0;
+            while (writeBufferOffset < portionSize) {
+                auto toWrite = static_cast<ui32>(portionSize - writeBufferOffset);
 
-            i32 reallyWritten;
-            {
-                TRequestStatsGuard statsGuard(sensors->WriteSensors[category], /*usingHugePages*/ true);
-                NTracing::TNullTraceContextGuard nullTraceContextGuard;
-                reallyWritten = HandleEintr(::pwrite, *request.Handle, const_cast<char*>(buffer.Begin()) + bufferOffset, toWrite, fileOffset);
+                i32 reallyWritten;
+                {
+                    TRequestStatsGuard statsGuard(sensors->WriteSensors[category]);
+                    NTracing::TNullTraceContextGuard nullTraceContextGuard;
+                    reallyWritten = HandleEintr(::pwrite, *request.Handle, const_cast<char*>(buffer.Begin()) + writeBufferOffset, toWrite, fileOffset);
+                }
+
+                if (reallyWritten < 0) {
+                    ythrow TFileError();
+                }
+
+                sensors->RegisterWrittenBytes(reallyWritten, category);
+                fileOffset += reallyWritten;
+                writeBufferOffset += reallyWritten;
+                toWriteRemaining -= reallyWritten;
+
+                ++response.IOWriteRequests;
             }
-
-            if (reallyWritten < 0) {
-                ythrow TFileError();
-            }
-
-            sensors->RegisterWrittenBytes(reallyWritten, category);
-            fileOffset += reallyWritten;
-            bufferOffset += reallyWritten;
-            toWriteRemaining -= reallyWritten;
-
-            ++response.IOWriteRequests;
         }
     });
     response.WrittenBytes = fileOffset - request.Offset;
@@ -477,6 +559,10 @@ TWriteResponse DoWriteImpl(
     const TIOEngineSensorsPtr& sensors,
     bool enablePwritev)
 {
+#ifndef _linux_
+    Y_UNUSED(simulatedMaxBytesPerWrite);
+#endif
+
     sensors->UpdateKernelStatistics();
 
     YT_VERIFY(!request.Handle->IsOpenForDirectIO());
@@ -683,6 +769,7 @@ TFlushFileRangeResponse DoFlushFileRange(
     });
 #else
     Y_UNUSED(request);
+    Y_UNUSED(category);
 #endif
 
     return response;
@@ -738,6 +825,9 @@ struct TThreadPoolIOEngineConfig
     int FairShareThreadCount;
 
     bool EnableRequestWeighting;
+    //! The window of the job I/O consumption. Must match the window of the job I/O meter, i.e.
+    //! the minimum of io_consumed_report_window and job_io_meter_max_history_duration of the job proxy.
+    TDuration JobFairShareWindow;
 
     bool EnablePwritev;
     bool FlushAfterWrite;
@@ -771,6 +861,10 @@ struct TThreadPoolIOEngineConfig
 
         registrar.Parameter("enable_request_weighting", &TThis::EnableRequestWeighting)
             .Default(false);
+        registrar.Parameter("job_fair_share_window", &TThis::JobFairShareWindow)
+            .GreaterThan(TDuration::Zero())
+            .LessThanOrEqual(TDuration::Hours(1))
+            .Default(TDuration::Minutes(1));
 
         registrar.Parameter("min_request_size_to_use_huge_pages", &TThis::MinRequestSizeToUseHugePages)
             .GreaterThanOrEqual(0)
@@ -967,25 +1061,18 @@ public:
         auto invoker = ThreadPool_.GetReadInvoker(category, sessionId);
 
         auto config = Config_.Acquire();
+        auto preparedRequests = PrepareReadRequests(
+            std::move(requests),
+            tagCookie,
+            useDedicatedAllocations,
+            config->DirectIOBlockSize);
 
-        i64 paddedBytes = 0;
-        bool shouldBeAligned = ShouldBeAligned(requests);
-
-        for (const auto& request : requests) {
-            if (shouldBeAligned) {
-                paddedBytes += GetPaddedSize(request.Offset, request.Size, config->DirectIOBlockSize);
-            } else {
-                paddedBytes += GetPaddedSize(request.Offset, request.Size, GetPageSize());
-            }
-        }
-
-        auto buffers = AllocateReadBuffers(requests, tagCookie, useDedicatedAllocations, config->DirectIOBlockSize);
-
-        for (int index = 0; index < std::ssize(requests); ++index) {
-            auto requestBuffer = buffers[index];
-            buffers[index] = UnwrapAlignedBuffer(requests[index], buffers[index], config->DirectIOBlockSize);
-
-            for (auto& slice : GetRequestSlicer().Slice(std::move(requests[index]), requestBuffer, config->DirectIOBlockSize)) {
+        for (int index = 0; index < std::ssize(preparedRequests.Requests); ++index) {
+            for (auto& slice : GetRequestSlicer().Slice(
+                std::move(preparedRequests.Requests[index]),
+                preparedRequests.Buffers[index],
+                config->DirectIOBlockSize))
+            {
                 auto future = BIND([=, this, this_ = MakeStrong(this), category = category, sessionId = sessionId] (
                     const TReadRequest& request,
                     TSharedMutableRef buffer,
@@ -1027,9 +1114,9 @@ public:
         }
 
         TReadResponse response{
-            .PaddedBytes = paddedBytes,
+            .OutputBuffers = std::move(preparedRequests.OutputBuffers),
+            .PaddedBytes = preparedRequests.PaddedBytes,
         };
-        response.OutputBuffers.assign(buffers.begin(), buffers.end());
 
         return AllSucceeded(std::move(futures))
             .Apply(BIND([
@@ -1072,7 +1159,7 @@ public:
                 auto toWriteRemaining = static_cast<i64>(GetByteSize(request.Buffers));
                 TSharedMutableRef writeBlob;
                 if (request.Handle->IsOpenForDirectIO()) {
-                    writeBlob = AllocateWriteBlob(toWriteRemaining, config->DirectIOBlockSize);
+                    writeBlob = AllocateWriteStagingBlob(toWriteRemaining, config->DirectIOBlockSize);
                 }
                 return DoWrite(
                     request,
@@ -1183,33 +1270,10 @@ DEFINE_ENUM(EFairShareIOEngineRequestType,
     (FlushFileRange)
 );
 
-std::partial_ordering CompareIOFairShareStates(
-    const std::optional<TIOFairShareState>& lhs,
-    const std::optional<TIOFairShareState>& rhs)
-{
-    if (!lhs && !rhs) {
-        return std::partial_ordering::equivalent;
-    }
-
-    // Requests without fair-share statistics retain guaranteed priority.
-    if (!lhs) {
-        return std::partial_ordering::less;
-    }
-
-    if (!rhs) {
-        return std::partial_ordering::greater;
-    }
-
-    if (lhs->IOFairShareWeight == 0.0 || rhs->IOFairShareWeight == 0.0) {
-        return rhs->IOFairShareWeight <=> lhs->IOFairShareWeight;
-    }
-
-    return lhs->IOConsumed * rhs->IOFairShareWeight <=> rhs->IOConsumed * lhs->IOFairShareWeight;
-}
-
 std::optional<TIOFairShareState> MakeIOFairShareState(
     std::optional<i64> ioConsumed,
-    std::optional<double> ioFairShareWeight)
+    std::optional<double> ioFairShareWeight,
+    TGuid consumerId)
 {
     if (ioConsumed && ioFairShareWeight &&
         *ioConsumed >= 0 &&
@@ -1219,6 +1283,8 @@ std::optional<TIOFairShareState> MakeIOFairShareState(
         return TIOFairShareState{
             .IOConsumed = *ioConsumed,
             .IOFairShareWeight = *ioFairShareWeight,
+            .ConsumerId = consumerId,
+            .SnapshotAt = GetCpuInstant(),
         };
     }
 
@@ -1264,26 +1330,20 @@ public:
         futures.reserve(requests.size());
 
         auto config = Config_.Acquire();
+        auto preparedRequests = PrepareReadRequests(
+            std::move(requests),
+            tagCookie,
+            useDedicatedAllocations,
+            config->DirectIOBlockSize);
 
-        i64 paddedBytes = 0;
-        bool shouldBeAligned = ShouldBeAligned(requests);
-
-        for (const auto& request : requests) {
-            if (shouldBeAligned) {
-                paddedBytes += GetPaddedSize(request.Offset, request.Size, config->DirectIOBlockSize);
-            } else {
-                paddedBytes += GetPaddedSize(request.Offset, request.Size, GetPageSize());
-            }
-        }
-
-        auto buffers = AllocateReadBuffers(requests, tagCookie, useDedicatedAllocations, config->DirectIOBlockSize);
         auto guard = Guard(Lock_);
 
-        for (int index = 0; index < std::ssize(requests); ++index) {
-            auto requestBuffer = buffers[index];
-            buffers[index] = UnwrapAlignedBuffer(requests[index], buffers[index], config->DirectIOBlockSize);
-
-            for (auto& slice : GetRequestSlicer().Slice(std::move(requests[index]), requestBuffer, config->DirectIOBlockSize)) {
+        for (int index = 0; index < std::ssize(preparedRequests.Requests); ++index) {
+            for (auto& slice : GetRequestSlicer().Slice(
+                std::move(preparedRequests.Requests[index]),
+                preparedRequests.Buffers[index],
+                config->DirectIOBlockSize))
+            {
                 auto slotId = slice.Request.FairShareSlotId;
                 auto requestId = TGuid::Create();
                 auto promise = CreateRequestPromise<TInternalReadResponse>(
@@ -1335,21 +1395,22 @@ public:
                         .Callback = std::move(callback),
                         .Cost = requestSize,
                     });
-                SlotIds_.emplace(slotId);
-                SlotIdToRequestIds_[slotId].push_back({
-                    .RequestId = requestId,
-                    .RequestType = EFairShareIOEngineRequestType::Read,
-                    .FairShareState = fairShareState,
-                });
+                EnqueueRequest(
+                    slotId,
+                    {
+                        .RequestId = requestId,
+                        .RequestType = EFairShareIOEngineRequestType::Read,
+                    },
+                    fairShareState);
             }
         }
 
         guard.Release();
 
         TReadResponse response{
-            .PaddedBytes = paddedBytes,
+            .OutputBuffers = std::move(preparedRequests.OutputBuffers),
+            .PaddedBytes = preparedRequests.PaddedBytes,
         };
-        response.OutputBuffers.assign(buffers.begin(), buffers.end());
 
         EventCount_.NotifyAll();
 
@@ -1408,7 +1469,7 @@ public:
 
                 TSharedMutableRef writeBlob;
                 if (request.Handle->IsOpenForDirectIO()) {
-                    writeBlob = AllocateWriteBlob(toWriteRemaining, config->DirectIOBlockSize);
+                    writeBlob = AllocateWriteStagingBlob(toWriteRemaining, config->DirectIOBlockSize);
                 }
                 return DoWrite(
                     request,
@@ -1433,12 +1494,13 @@ public:
                     .Callback = std::move(callback),
                     .Cost = toWriteRemaining,
                 });
-            SlotIds_.emplace(slotId);
-            SlotIdToRequestIds_[slotId].push_back({
-                .RequestId = requestId,
-                .RequestType = EFairShareIOEngineRequestType::Write,
-                .FairShareState = fairShareState,
-            });
+            EnqueueRequest(
+                slotId,
+                {
+                    .RequestId = requestId,
+                    .RequestType = EFairShareIOEngineRequestType::Write,
+                },
+                fairShareState);
         }
 
         guard.Release();
@@ -1480,12 +1542,13 @@ public:
                 .Promise = std::move(promise),
                 .Callback = std::move(callback),
             });
-        SlotIds_.emplace(slotId);
-        SlotIdToRequestIds_[slotId].push_back({
-            .RequestId = requestId,
-            .RequestType = EFairShareIOEngineRequestType::Flush,
-            .FairShareState = fairShareState,
-        });
+        EnqueueRequest(
+            slotId,
+            {
+                .RequestId = requestId,
+                .RequestType = EFairShareIOEngineRequestType::Flush,
+            },
+            fairShareState);
 
         guard.Release();
         EventCount_.NotifyAll();
@@ -1523,12 +1586,13 @@ public:
                     .Promise = std::move(promise),
                     .Callback = std::move(callback),
                 });
-            SlotIds_.emplace(slotId);
-            SlotIdToRequestIds_[slotId].push_back({
-                .RequestId = requestId,
-                .RequestType = EFairShareIOEngineRequestType::FlushFileRange,
-                .FairShareState = fairShareState,
-            });
+            EnqueueRequest(
+                slotId,
+                {
+                    .RequestId = requestId,
+                    .RequestType = EFairShareIOEngineRequestType::FlushFileRange,
+                },
+                fairShareState);
         }
 
         guard.Release();
@@ -1568,6 +1632,7 @@ public:
             auto cookie = EventCount_.PrepareWait();
 
             auto guard = Guard(Lock_);
+            SweepExpiredJobStates();
             if (SlotIds_.empty()) {
                 finally(std::move(guard), std::move(cookie));
                 return;
@@ -1589,8 +1654,7 @@ public:
             auto& requests = requestsIt->second;
 
             YT_VERIFY(!requests.empty());
-            auto requestDescriptor = requests.front();
-            auto requestId = requestDescriptor.RequestId;
+            auto requestDescriptor = std::move(requests.front());
             auto requestType = requestDescriptor.RequestType;
 
             requests.pop_front();
@@ -1605,28 +1669,28 @@ public:
                     HandleNextRequest(
                         slot,
                         std::move(guard),
-                        requestId,
+                        requestDescriptor,
                         ReadRequestStorage_);
                     break;
                 case EFairShareIOEngineRequestType::Write:
                     HandleNextRequest(
                         slot,
                         std::move(guard),
-                        requestId,
+                        requestDescriptor,
                         WriteRequestStorage_);
                     break;
                 case EFairShareIOEngineRequestType::Flush:
                     HandleNextRequest(
                         slot,
                         std::move(guard),
-                        requestId,
+                        requestDescriptor,
                         FlushFileRequestStorage_);
                     break;
                 case EFairShareIOEngineRequestType::FlushFileRange:
                     HandleNextRequest(
                         slot,
                         std::move(guard),
-                        requestId,
+                        requestDescriptor,
                         FlushFileRangeRequestStorage_);
                     break;
                 default:
@@ -1639,6 +1703,18 @@ public:
     i64 GetBlockSize() const override
     {
         return Config_.Acquire()->DirectIOBlockSize;
+    }
+
+    TJobStateSnapshot GetJobStateSnapshotForTesting()
+    {
+        auto guard = Guard(Lock_);
+        TJobStateSnapshot snapshot;
+        snapshot.JobStateCount = std::ssize(JobStates_) + std::ssize(QueuedPrivateJobStates_);
+        snapshot.QueuedPrivateJobWindows.reserve(QueuedPrivateJobStates_.size());
+        for (const auto& [_, jobState] : QueuedPrivateJobStates_) {
+            snapshot.QueuedPrivateJobWindows.push_back(jobState->GetWindow());
+        }
+        return snapshot;
     }
 
 private:
@@ -1654,7 +1730,8 @@ private:
     {
         TGuid RequestId;
         EFairShareIOEngineRequestType RequestType;
-        std::optional<TIOFairShareState> FairShareState;
+        //! Null if statistics are absent.
+        TIOJobStatePtr JobState;
     };
 
     const TConfigPtr StaticConfig_;
@@ -1669,6 +1746,9 @@ private:
     YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
     THashMap<TFairShareSlotId, std::deque<TRequestDescriptor>> SlotIdToRequestIds_;
     THashSet<TFairShareSlotId> SlotIds_;
+    THashMap<TGuid, TIOJobStatePtr> JobStates_;
+    THashMap<TGuid, TIOJobStatePtr> QueuedPrivateJobStates_;
+    TCpuInstant LastJobStateSweepAt_ = 0;
 
     THashMap<TGuid, TRequestHandler<TInternalReadResponse>> ReadRequestStorage_;
     THashMap<TGuid, TRequestHandler<TWriteResponse>> WriteRequestStorage_;
@@ -1701,6 +1781,64 @@ private:
             config->EnableSlicing);
     }
 
+    void EnqueueRequest(
+        TFairShareSlotId slotId,
+        TRequestDescriptor requestDescriptor,
+        const std::optional<TIOFairShareState>& fairShareState)
+    {
+        YT_ASSERT_SPINLOCK_AFFINITY(Lock_);
+
+        if (fairShareState) {
+            requestDescriptor.JobState = AcquireJobState(fairShareState->ConsumerId, requestDescriptor.RequestId);
+            requestDescriptor.JobState->UpdateReport(
+                fairShareState->IOConsumed,
+                fairShareState->IOFairShareWeight,
+                fairShareState->SnapshotAt);
+        }
+
+        SlotIds_.insert(slotId);
+        SlotIdToRequestIds_[slotId].push_back(std::move(requestDescriptor));
+    }
+
+    void SweepExpiredJobStates()
+    {
+        YT_ASSERT_SPINLOCK_AFFINITY(Lock_);
+
+        auto now = GetCpuInstant();
+        if (now - LastJobStateSweepAt_ >= DurationToCpuDuration(TDuration::Seconds(1))) {
+            LastJobStateSweepAt_ = now;
+            for (auto it = JobStates_.begin(); it != JobStates_.end();) {
+                if (it->second->IsExpired(now)) {
+                    JobStates_.erase(it++);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
+
+    TIOJobStatePtr AcquireJobState(TGuid consumerId, TGuid requestId)
+    {
+        YT_ASSERT_SPINLOCK_AFFINITY(Lock_);
+
+        SweepExpiredJobStates();
+
+        auto& jobState = consumerId.IsEmpty() ? QueuedPrivateJobStates_[requestId] : JobStates_[consumerId];
+        if (!jobState) {
+            jobState = New<TIOJobState>(Config_.Acquire()->JobFairShareWindow);
+        }
+        jobState->AcquireRequest();
+        return jobState;
+    }
+
+    void ReleaseQueuedJobState(const TRequestDescriptor& request)
+    {
+        YT_ASSERT_SPINLOCK_AFFINITY(Lock_);
+
+        request.JobState->ReleaseRequest();
+        QueuedPrivateJobStates_.erase(request.RequestId);
+    }
+
     template <class TResponse>
     TPromise<TResponse> CreateRequestPromise(
         TFairShareSlotId slotId,
@@ -1713,11 +1851,13 @@ private:
             auto slotIt = SlotIds_.find(slotId);
             if (slotIt != SlotIds_.end()) {
                 auto& requests = SlotIdToRequestIds_[slotId];
-                std::erase_if(
-                    requests,
-                    [&] (const TRequestDescriptor& requestDescriptor) {
-                        return requestDescriptor.RequestId == requestId;
-                    });
+                auto requestIt = std::ranges::find(requests, requestId, &TRequestDescriptor::RequestId);
+                if (requestIt != requests.end()) {
+                    if (requestIt->JobState) {
+                        ReleaseQueuedJobState(*requestIt);
+                    }
+                    requests.erase(requestIt);
+                }
 
                 if (requests.empty()) {
                     SlotIds_.erase(slotIt);
@@ -1750,10 +1890,10 @@ private:
     void HandleNextRequest(
         const TFairShareHierarchicalSlotQueueSlotPtr<std::string>& slot,
         TGuard<TSpinLock> guard,
-        TGuid requestId,
+        const TRequestDescriptor& requestDescriptor,
         THashMap<TGuid, TRequestHandler<TResponse>>& requestStorage)
     {
-        auto requestHandlerIt = requestStorage.find(requestId);
+        auto requestHandlerIt = requestStorage.find(requestDescriptor.RequestId);
 
         YT_VERIFY(requestHandlerIt != requestStorage.end());
         auto& requestHandler = requestHandlerIt->second;
@@ -1763,35 +1903,80 @@ private:
 
         requestStorage.erase(requestHandlerIt);
 
-        if (promise.IsCanceled()) {
-            return;
-        } else {
-            guard.Release();
+        // The flag is read once: a reservation must be followed by a completion.
+        bool canceled = promise.IsCanceled();
 
-            if (cost > 0 && slot) {
-                FairShareQueue_->AccountSlot(slot, cost);
+        // The reservation is made under the engine lock and before the request reference
+        // is released, so that the state cannot expire in between.
+        const auto& jobState = requestDescriptor.JobState;
+        if (jobState) {
+            if (!canceled) {
+                jobState->Reserve(cost);
             }
-
-            try {
-                auto result = callback();
-                promise.TrySet(std::move(result));
-            } catch (const std::exception& ex) {
-                promise.TrySet(TError(ex));
-            }
+            ReleaseQueuedJobState(requestDescriptor);
         }
+
+        if (canceled) {
+            return;
+        }
+
+        // The reservation is completed even if the callback throws an unexpected exception.
+        bool completed = false;
+        auto completeGuard = Finally([&] {
+            if (jobState && !completed) {
+                jobState->Complete(cost);
+            }
+        });
+
+        guard.Release();
+
+        if (cost > 0 && slot) {
+            FairShareQueue_->AccountSlot(slot, cost);
+        }
+
+        TErrorOr<TResponse> resultOrError;
+        try {
+            resultOrError = callback();
+        } catch (const std::exception& ex) {
+            resultOrError = TError(ex);
+        }
+
+        if (jobState) {
+            // Use the same cost as AccountSlot even when Direct I/O adds padding.
+            jobState->Complete(cost);
+        }
+        completed = true;
+
+        promise.TrySet(std::move(resultOrError));
     }
 
     void DoReconfigure(const NYTree::INodePtr& node) override
     {
         auto config = UpdateYsonStruct(StaticConfig_, node);
         ThreadPool_->SetThreadCount(config->FairShareThreadCount);
-        Config_.Store(config);
+
+        {
+            auto guard = Guard(Lock_);
+            auto oldConfig = Config_.Exchange(config);
+            if (oldConfig->JobFairShareWindow != config->JobFairShareWindow) {
+                auto now = GetCpuInstant();
+                for (const auto& [_, jobState] : JobStates_) {
+                    jobState->SetWindow(config->JobFairShareWindow, now);
+                }
+                for (const auto& [_, jobState] : QueuedPrivateJobStates_) {
+                    jobState->SetWindow(config->JobFairShareWindow, now);
+                }
+            }
+        }
+
         RunActions();
     }
 
     std::partial_ordering CompareSlotsByRequests(
+        TCpuInstant now,
+        THashMap<TIOJobState*, TJobIOConsumption>* headJobConsumptions,
         const TFairShareHierarchicalSlotQueueSlotPtr<std::string>& lhs,
-        const TFairShareHierarchicalSlotQueueSlotPtr<std::string>& rhs) const
+        const TFairShareHierarchicalSlotQueueSlotPtr<std::string>& rhs)
     {
         YT_ASSERT_SPINLOCK_AFFINITY(Lock_);
 
@@ -1810,13 +1995,26 @@ private:
             return std::partial_ordering::less;
         }
 
-        auto comparisonResult = CompareIOFairShareStates(
-            requestsLhsIt->second.front().FairShareState,
-            requestsRhsIt->second.front().FairShareState);
+        const auto& lhsJobState = requestsLhsIt->second.front().JobState;
+        const auto& rhsJobState = requestsRhsIt->second.front().JobState;
+
+        if (lhsJobState && rhsJobState && lhsJobState != rhsJobState) {
+            for (auto* jobState : {lhsJobState.Get(), rhsJobState.Get()}) {
+                auto [it, inserted] = headJobConsumptions->try_emplace(jobState);
+                if (inserted) {
+                    it->second = jobState->ComputeConsumption(now);
+                }
+            }
+        }
+
+        auto comparisonResult = CompareHeadRequestJobs(
+            lhsJobState.Get(),
+            rhsJobState.Get(),
+            *headJobConsumptions);
         return std::is_eq(comparisonResult) ? CompareByEnqueueTime(lhs, rhs) : comparisonResult;
     }
 
-    TFairShareHierarchicalSlotQueueSlotPtr<std::string> PeekSlot() const
+    TFairShareHierarchicalSlotQueueSlotPtr<std::string> PeekSlot()
     {
         YT_ASSERT_SPINLOCK_AFFINITY(Lock_);
 
@@ -1828,9 +2026,18 @@ private:
             return FairShareQueue_->PeekSlot(SlotIds_);
         }
 
+        // One request is selected per pass, so the consumption of each job is computed once
+        // and stays consistent across the comparisons.
+        auto now = GetCpuInstant();
+        THashMap<TIOJobState*, TJobIOConsumption> headJobConsumptions;
+
         return FairShareQueue_->PeekSlot(
             SlotIds_,
-            std::bind_front(&TFairShareHierarchicalThreadPoolIOEngine::CompareSlotsByRequests, this));
+            std::bind_front(
+                &TFairShareHierarchicalThreadPoolIOEngine::CompareSlotsByRequests,
+                this,
+                now,
+                &headJobConsumptions));
     }
 
     void RunActions()
@@ -1896,6 +2103,13 @@ IIOEnginePtr CreateIOEngine(
             THROW_ERROR_EXCEPTION("Unknown IO engine %Qlv",
                 engineType);
     }
+}
+
+TJobStateSnapshot GetJobStateSnapshotForTesting(const IIOEnginePtr& engine)
+{
+    auto* fairShareEngine = dynamic_cast<TFairShareHierarchicalThreadPoolIOEngine*>(engine.Get());
+    YT_VERIFY(fairShareEngine);
+    return fairShareEngine->GetJobStateSnapshotForTesting();
 }
 
 std::vector<EIOEngineType> GetSupportedIOEngineTypes()

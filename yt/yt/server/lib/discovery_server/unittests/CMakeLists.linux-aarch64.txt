@@ -33,7 +33,7 @@ target_link_libraries(unittester-discovery-server PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   cpp-testing-gtest
   cpp-testing-gtest_main
   server-lib-discovery_server

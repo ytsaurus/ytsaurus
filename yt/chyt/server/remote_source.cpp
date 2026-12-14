@@ -20,10 +20,12 @@
 #include <Planner/PlannerContext.h>
 
 #include <Processors/Transforms/ExpressionTransform.h>
-#include <Processors/ResizeProcessor.h>
-#include <Processors/ISink.h>
-#include <Processors/ConcatProcessor.h>
+
 #include <Processors/Sources/RemoteSource.h>
+
+#include <Processors/ConcatProcessor.h>
+#include <Processors/ISink.h>
+#include <Processors/ResizeProcessor.h>
 
 #include <Interpreters/ExpressionActions.h>
 #include <Interpreters/InterpreterSelectQueryAnalyzer.h>
@@ -477,7 +479,7 @@ DB::Pipe TDistributedQueryExecutor::ExtractUnitedPipe()
 {
     auto pipe = DB::Pipe::unitePipes(std::move(Pipes_));
     // This concat only makes sense for `ORDER BY ... LIMIT N` queries: since pipes are concatenated,
-    // a step above the ReadFromYTRemote step will read one pipe after another and stop the ReadFromYTRemote step
+    // a step above ReadFromYTCoordinator will read one pipe after another and stop the coordinator step
     // execution as soon as its output reaches N rows, allowing to fire fewer secondary nodes and read less data.
     //
     // However, for `ORDER BY ...` queries without `LIMIT` this will prevent parallelization from happening and make

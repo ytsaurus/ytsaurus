@@ -15,6 +15,8 @@ struct TJobSpec
 {
     TComputationSpecPtr ComputationSpec;
     TExtendedComputationSpecPtr ExtendedComputationSpec;
+    bool FailureHandlerEnabled = false;
+    EProgressMode ProgressMode = EProgressMode::Traverse;
 
     TJobPtr Job;
     TPartitionPtr Partition;
@@ -33,9 +35,9 @@ struct TDynamicJobSpec
 {
     TDynamicComputationSpecPtr DynamicComputationSpec;
     TDynamicPartitionSpecPtr DynamicComputationPartitionSpec;
+    TDynamicFailureHandlerSpecPtr FailureHandler;
 
-    //! Snapshot of dynamic pipeline spec's throttlers. Not registered —
-    //! assigned by direct pointer-copy, never serialized.
+    //! Pipeline throttler specs visible to user computations.
     THashMap<TThrottlerId, TDynamicThrottlerSpecPtr> Throttlers;
 
     REGISTER_YSON_STRUCT(TDynamicJobSpec);

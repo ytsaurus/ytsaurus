@@ -26,11 +26,7 @@
 #include <yt/yt/server/lib/misc/address_helpers.h>
 
 #include <yt/yt/ytlib/api/native/client.h>
-#include <yt/yt/ytlib/api/native/helpers.h>
-
-#include <yt/yt/ytlib/hive/cluster_directory_synchronizer.h>
-
-#include <yt/yt/ytlib/node_tracker_client/node_directory_synchronizer.h>
+#include <yt/yt/ytlib/api/native/connection.h>
 
 #include <yt/yt/ytlib/table_client/table_columnar_statistics_cache.h>
 
@@ -63,6 +59,8 @@
 #include <yt/yt/core/ytree/fluent.h>
 #include <yt/yt/core/ytree/ypath_client.h>
 
+#include <library/cpp/yt/memory/atomic_intrusive_ptr.h>
+
 #include <Access/AccessControl.h>
 #include <Access/User.h>
 
@@ -71,13 +69,14 @@
 #include <Common/StringUtils.h>
 #include <Common/ThreadStatus.h>
 
-#include <Interpreters/ProcessList.h>
 #include <Interpreters/ExternalDictionariesLoader.h>
+#include <Interpreters/ProcessList.h>
 
 #include <IO/HTTPCommon.h>
 
 #include <util/system/env.h>
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <vector>
@@ -129,18 +128,14 @@ public:
     TImpl(
         THost* owner,
         IInvokerPtr controlInvoker,
-        TYtConfigPtr config,
-        TConnectionCompoundConfigPtr connectionConfig,
-        EClusterConnectionDynamicConfigPolicy connectionDynamicConfigPolicy,
-        NYTree::INodePtr clusterConnectionNode,
-        TPorts ports)
+        NNative::IConnectionPtr connection,
+        TPorts ports,
+        TYtConfigPtr config)
         : Owner_(owner)
         , ControlInvoker_(std::move(controlInvoker))
         , Config_(std::move(config))
+        , Connection_(std::move(connection))
         , Ports_(ports)
-        , ConnectionConfig_(std::move(connectionConfig))
-        , ConnectionDynamicConfigPolicy_(connectionDynamicConfigPolicy)
-        , ClusterConnectionNode_(std::move(clusterConnectionNode))
         , GossipExecutor_(New<TPeriodicExecutor>(
             ControlInvoker_,
             BIND(&TImpl::MakeGossip, MakeWeak(this)),
@@ -158,6 +153,7 @@ public:
         , TaskPullerThreadPool_(CreateThreadPool(Config_->TaskPullerThreadCount, "TaskPuller"))
         , ClickHouseTaskPullerInvoker_(CreateClickHouseInvoker(TaskPullerThreadPool_->GetInvoker()))
         , SystemLogTableExporterActionQueue_(New<TActionQueue>("SystemLogTableExporter"))
+        , EffectiveConfig_(Config_)
         , InstanceCookie_(std::stoi(GetEnv("YT_JOB_COOKIE", /*default =*/ "0")))
     {
         TableAttributesToFetch_ = TableAttributesToFetch;
@@ -187,7 +183,7 @@ public:
 
         if (Config_->CypressObjectRepository) {
             CypressObjectRepository_ = New<TCypressObjectRepository>(
-                DictionariesClient_,
+                SqlObjectsClient_,
                 Config_->CypressObjectRepository,
                 FetcherInvoker_);
         }
@@ -299,6 +295,18 @@ public:
         return getContext();
     }
 
+    void Reconfigure(const TYtDynamicConfigPtr& dynamicConfig)
+    {
+        YT_ASSERT_INVOKER_AFFINITY(GetControlInvoker());
+
+        auto config = CloneYsonStruct(Config_);
+        config->QuerySettings = dynamicConfig->QuerySettings;
+        if (dynamicConfig->ExportedErrorCodes) {
+            config->ExportedErrorCodes = *dynamicConfig->ExportedErrorCodes;
+        }
+        EffectiveConfig_.Store(std::move(config));
+    }
+
     void Start()
     {
         YT_ASSERT_INVOKER_AFFINITY(GetControlInvoker());
@@ -352,6 +360,17 @@ public:
     {
         GossipExecutor_->ScheduleOutOfBand();
         return Discovery_->Leave();
+    }
+
+    TFuture<void> StopElectionManager(TDuration timeout)
+    {
+        if (!ElectionManager_) {
+            return OKFuture;
+        }
+
+        return ElectionManager_->Stop()
+            .ToUncancelable()
+            .WithTimeout(std::min(Config_->ElectionManager->TransactionPingPeriod, timeout));
     }
 
     void ValidateCliquePermission(const std::string& user, EPermission permission) const
@@ -708,7 +727,7 @@ public:
         if (DB::CurrentThread::isInitialized()) {
             auto& status = DB::CurrentThread::get();
             const auto& context = status.getQueryContext();
-            if (context) {
+            if (context && context->getHostContext()) {
                 const auto* queryContext = GetQueryContext(context);
                 WriteToStderr("*** Current user: ");
                 WriteToStderr(queryContext->User);
@@ -780,9 +799,14 @@ public:
         return QueryRegistry_;
     }
 
-    TYtConfigPtr GetConfig() const
+    const TYtConfigPtr& GetConfig() const
     {
         return Config_;
+    }
+
+    TYtConfigPtr GetEffectiveConfig() const
+    {
+        return EffectiveConfig_.Acquire();
     }
 
     EInstanceState GetInstanceState() const
@@ -1021,10 +1045,8 @@ private:
     THost* const Owner_;
     const IInvokerPtr ControlInvoker_;
     const TYtConfigPtr Config_;
+    const NNative::IConnectionPtr Connection_;
     TPorts Ports_;
-    const TConnectionCompoundConfigPtr ConnectionConfig_;
-    const EClusterConnectionDynamicConfigPolicy ConnectionDynamicConfigPolicy_;
-    const NYTree::INodePtr ClusterConnectionNode_;
     THealthCheckerPtr HealthChecker_;
     TMemoryWatchdogPtr MemoryWatchdog_;
     TQueryRegistryPtr QueryRegistry_;
@@ -1040,13 +1062,13 @@ private:
     IInvokerPtr ClickHouseTaskPullerInvoker_;
     TActionQueuePtr SystemLogTableExporterActionQueue_;
 
-    NApi::NNative::IConnectionPtr Connection_;
-
     NApi::NNative::IClientPtr RootClient_;
     NApi::NNative::IClientPtr CacheClient_;
     NApi::NNative::IClientPtr DictionariesClient_;
     NApi::NNative::IClientPtr SqlObjectsClient_;
     NApi::NNative::TClientCachePtr ClientCache_;
+
+    TAtomicIntrusivePtr<TYtConfig> EffectiveConfig_;
 
     TPermissionCachePtr PermissionCache_;
     TObjectAttributeCachePtr TableAttributeCache_;
@@ -1080,38 +1102,7 @@ private:
 
     void InitializeClients()
     {
-        NApi::NNative::TConnectionOptions connectionOptions;
-        connectionOptions.RetryRequestQueueSizeLimitExceeded = true;
-        connectionOptions.CreateQueueConsumerRegistrationManager =
-            Config_->CypressObjectRepository && Config_->MaterializedViews;
-
-        Connection_ = NApi::NNative::CreateConnection(
-            ConnectionConfig_,
-            connectionOptions);
         ChannelFactory_ = Connection_->GetChannelFactory();
-
-        if (ConnectionDynamicConfigPolicy_ != EClusterConnectionDynamicConfigPolicy::FromStaticConfig) {
-            // Cache sizes belong to the clique's memory budget, including overrides
-            // applied by the bootstrap config postprocessor.
-            auto cachePatch = BuildYsonNodeFluently()
-                .BeginMap()
-                    .Item("block_cache").Value(ConnectionConfig_->Dynamic->BlockCache)
-                    .Item("chunk_meta_cache").Value(ConnectionConfig_->Dynamic->ChunkMetaCache)
-                .EndMap();
-            auto staticPatch = ConnectionDynamicConfigPolicy_ == EClusterConnectionDynamicConfigPolicy::FromClusterDirectory
-                ? cachePatch
-                : PatchNode(ClusterConnectionNode_, cachePatch);
-            NApi::NNative::SetupClusterConnectionDynamicConfigUpdate(
-                Connection_,
-                EClusterConnectionDynamicConfigPolicy::FromClusterDirectoryWithStaticPatch,
-                staticPatch,
-                Logger());
-            Connection_->GetClusterDirectorySynchronizer()->Start();
-        }
-
-        // Kick-start node directory synchronizing; otherwise it will start only with first query.
-        Connection_->GetNodeDirectorySynchronizer()->Start();
-
         ClientCache_ = New<NApi::NNative::TClientCache>(Config_->ClientCache, Connection_);
 
         auto getClientForUser = [&] (const std::string& user) {
@@ -1361,8 +1352,8 @@ private:
             GetRootClient(),
             SystemLogTableExporterActionQueue_->GetInvoker());
         RegisterDataTypeBoolean();
-        RegisterDataTypeTimestamp();
-        RegisterTzDataTypes();
+        // TODO(ivanzhukov): resurrect for custom tz functions
+        // RegisterTzDataTypes();
     }
 };
 
@@ -1370,20 +1361,21 @@ private:
 
 THost::THost(
     IInvokerPtr controlInvoker,
+    NNative::IConnectionPtr connection,
     TPorts ports,
-    TYtConfigPtr config,
-    TConnectionCompoundConfigPtr connectionConfig,
-    EClusterConnectionDynamicConfigPolicy connectionDynamicConfigPolicy,
-    NYTree::INodePtr clusterConnectionNode)
+    TYtConfigPtr config)
     : Impl_(New<TImpl>(
         this,
         std::move(controlInvoker),
-        std::move(config),
-        std::move(connectionConfig),
-        connectionDynamicConfigPolicy,
-        std::move(clusterConnectionNode),
-        ports))
+        std::move(connection),
+        ports,
+        std::move(config)))
 { }
+
+void THost::Reconfigure(const TYtDynamicConfigPtr& dynamicConfig)
+{
+    Impl_->Reconfigure(dynamicConfig);
+}
 
 void THost::Start()
 {
@@ -1398,6 +1390,11 @@ void THost::HandleIncomingGossip(const TString& instanceId, EInstanceState state
 TFuture<void> THost::StopDiscovery()
 {
     return Impl_->StopDiscovery();
+}
+
+TFuture<void> THost::StopElectionManager(TDuration timeout)
+{
+    return Impl_->StopElectionManager(timeout);
 }
 
 void THost::ValidateCliquePermission(const std::string& user, EPermission permission) const
@@ -1569,9 +1566,14 @@ TQueryRegistryPtr THost::GetQueryRegistry() const
     return Impl_->GetQueryRegistry();
 }
 
-TYtConfigPtr THost::GetConfig() const
+const TYtConfigPtr& THost::GetConfig() const
 {
     return Impl_->GetConfig();
+}
+
+TYtConfigPtr THost::GetEffectiveConfig() const
+{
+    return Impl_->GetEffectiveConfig();
 }
 
 EInstanceState THost::GetInstanceState() const

@@ -24,9 +24,9 @@
 
 #include <yt/yt/server/lib/job_proxy/events_on_fs.h>
 
-#include <yt/yt/server/lib/rpc_proxy/access_checker.h>
-#include <yt/yt/server/lib/rpc_proxy/api_service.h>
-#include <yt/yt/server/lib/rpc_proxy/proxy_coordinator.h>
+#include <yt/yt/server/lib/api_service/access_checker.h>
+#include <yt/yt/server/lib/api_service/api_service.h>
+#include <yt/yt/server/lib/api_service/proxy_coordinator.h>
 
 #include <yt/yt/server/lib/shuffle_server/shuffle_service.h>
 
@@ -111,6 +111,7 @@
 #include <yt/yt/core/bus/server.h>
 
 #include <yt/yt/core/concurrency/action_queue.h>
+#include <yt/yt/core/concurrency/delayed_executor.h>
 #include <yt/yt/core/concurrency/periodic_executor.h>
 #include <yt/yt/core/concurrency/thread_pool_poller.h>
 #include <yt/yt/core/concurrency/throughput_throttler.h>
@@ -398,6 +399,7 @@ void TJobProxy::SendHeartbeat()
 
     auto job = FindJob();
     if (!job) {
+        LastHeartbeatFuture_ = OKFuture;
         return;
     }
 
@@ -445,7 +447,9 @@ void TJobProxy::SendHeartbeat()
         }
     }
 
-    req->Invoke().Subscribe(BIND(&TJobProxy::OnHeartbeatResponse, MakeWeak(this)));
+    LastHeartbeatFuture_ = req->Invoke().AsVoid()
+        .Apply(BIND(&TJobProxy::OnHeartbeatResponse, MakeWeak(this)))
+        .ToImmediatelyCancelable(/*propagateCancelation*/ false);
 }
 
 void TJobProxy::OnHeartbeatResponse(const TError& error)
@@ -651,8 +655,15 @@ void TJobProxy::DoRun()
         YT_TLOG_INFO("CPU monitor stopped");
     }
 
+    if (auto abortFuture = AbortFuture_.Load()) {
+        WaitFor(abortFuture)
+            .ThrowOnError();
+    }
+
     if (GetJobSpecHelper()->HasSidecars()) {
-        FindJobProxyEnvironment()->ShutdownSidecars();
+        auto environment = FindJobProxyEnvironment();
+        YT_VERIFY(environment);
+        environment->ShutdownSidecars();
     }
 
     if (RpcServer_) {
@@ -688,6 +699,10 @@ void TJobProxy::DoRun()
             .WithTimeout(RpcServerShutdownTimeout));
         YT_TLOG_ERROR_UNLESS(error.IsOK(), "Error stopping public RPC server")
             .With(error);
+    }
+
+    if (auto delay = Config_->JobTestingOptions->DelayBeforeReportResult) {
+        TDelayedExecutor::WaitForDuration(*delay);
     }
 
     FillJobResult(&result);
@@ -935,13 +950,17 @@ TJobResult TJobProxy::RunJob()
         environment = CreateJobProxyEnvironment(
             Config_,
             JobThread_->GetInvoker(),
-            GetPreparationPath(),
             GetSlotPath(),
-            /*failedSidecarCallback*/ [this] (TError sidecarError) {
+            /*failedSidecarCallback*/ [this, weakThis = MakeWeak(this)] (TError sidecarError) {
+                auto this_ = weakThis.Lock();
+                if (!this_) {
+                    return;
+                }
+
                 auto job = FindJob();
                 if (!job) {
                     YT_TLOG_FATAL("Job is missing within sidecar failure")
-                        .With("SidecarError", sidecarError);
+                        .With(sidecarError);
                 }
                 job->Fail(std::move(sidecarError));
             });
@@ -953,8 +972,9 @@ TJobResult TJobProxy::RunJob()
         TrafficMeter_->Start();
 
         JobIoMeter_ = New<TJobIoMeter>(
-            Config_->JobIoMeterMaxHistoryDuration,
-            Config_->EnableJobIoStatistics);
+            std::min(Config_->IOConsumedReportWindow, Config_->JobIoMeterMaxHistoryDuration),
+            Config_->EnableJobIoStatistics,
+            JobId_.Underlying());
 
         YT_VERIFY(Config_->BusServer->UnixDomainSocketPath);
         YT_VERIFY(Config_->PrivateBusServer->UnixDomainSocketPath);
@@ -1194,15 +1214,43 @@ TJobResult TJobProxy::RunJob()
         Abort(EJobProxyExitCode::JobProxyPrepareFailed);
     }
 
+    bool accountTmpfsDuringPreparation =
+        GetJobSpecHelper()->GetJobSpecExt().has_user_job_spec() &&
+        GetJobSpecHelper()->GetJobSpecExt().user_job_spec().enable_tmpfs_reservation_overcommit() &&
+        !Config_->TmpfsManager->TmpfsPaths.empty();
+    if (accountTmpfsDuringPreparation) {
+        HeartbeatExecutor_->Start();
+        MemoryWatchdogExecutor_->Start();
+    }
+
     job->PrepareArtifacts();
+
+    if (accountTmpfsDuringPreparation) {
+        // Report end-of-preparation memory usage before transitioning out of artifact preparation.
+        auto executedEvent = MemoryWatchdogExecutor_->GetExecutedEvent();
+        MemoryWatchdogExecutor_->ScheduleOutOfBand();
+        auto error = WaitFor(executedEvent);
+        if (error.IsOK()) {
+            error = WaitFor(LastResourceUpdateFuture_);
+        }
+        if (!error.IsOK()) {
+            YT_TLOG_ERROR("Failed to report memory usage after artifact preparation")
+                .With(error);
+            Abort(EJobProxyExitCode::ResourcesUpdateFailed);
+        }
+    }
+
     OnArtifactsPrepared();
 
     if (GetJobSpecHelper()->GetJobTestingOptions()->FailBeforeJobStart) {
         THROW_ERROR_EXCEPTION("Fail before job started");
     }
 
-    MemoryWatchdogExecutor_->Start();
-    HeartbeatExecutor_->Start();
+    if (!accountTmpfsDuringPreparation) {
+        MemoryWatchdogExecutor_->Start();
+        HeartbeatExecutor_->Start();
+    }
+
     CpuMonitor_->Start();
 
     if (GetJobSpecHelper()->HasSidecars()) {
@@ -1832,17 +1880,18 @@ const IJobSpecHelperPtr& TJobProxy::GetJobSpecHelper() const
     return JobSpecHelper_;
 }
 
-void TJobProxy::UpdateResourceUsage()
+TFuture<void> TJobProxy::UpdateResourceUsage()
 {
-    // Fire-and-forget.
     auto req = SupervisorProxy_->UpdateResourceUsage();
     ToProto(req->mutable_job_id(), JobId_);
+    auto memoryReserve = RequestedMemoryReserve_.load();
     auto* resourceUsage = req->mutable_resource_usage();
     resourceUsage->set_cpu(CpuGuarantee_);
     resourceUsage->set_network(NetworkUsage_);
-    resourceUsage->set_memory(RequestedMemoryReserve_);
+    resourceUsage->set_memory(memoryReserve);
     // TODO(pogorelov): Looks like reordering could happen here. Fix it.
-    req->Invoke().Subscribe(BIND(&TJobProxy::OnResourcesUpdated, MakeWeak(this), RequestedMemoryReserve_.load()));
+    return req->Invoke().AsVoid().Apply(
+        BIND(&TJobProxy::OnResourcesUpdated, MakeWeak(this), memoryReserve));
 }
 
 void TJobProxy::OnSpawned()
@@ -1898,7 +1947,7 @@ void TJobProxy::ReleaseNetwork()
 {
     YT_TLOG_INFO("Releasing network");
     NetworkUsage_ = 0;
-    UpdateResourceUsage();
+    YT_UNUSED_FUTURE(UpdateResourceUsage());
 }
 
 void TJobProxy::OnPrepared()
@@ -2077,8 +2126,18 @@ void TJobProxy::CheckMemoryUsage()
         YT_TLOG_DEBUG("Requesting node for memory usage increase")
             .With("OldMemoryReserve", RequestedMemoryReserve_.load())
             .With("NewMemoryReserve", memoryReserve);
+        // The node may abort the job for overdraft on this request, reporting the statistics it has.
+        // Deliver fresh max_memory first; otherwise the controller agent cannot tell which process overdrafted.
+        auto executedEvent = HeartbeatExecutor_->GetExecutedEvent();
+        HeartbeatExecutor_->ScheduleOutOfBand();
+        auto error = WaitFor(executedEvent);
+        if (error.IsOK()) {
+            error = WaitFor(LastHeartbeatFuture_);
+        }
+        YT_TLOG_ERROR_UNLESS(error.IsOK(), "Failed to send heartbeat before memory reserve increase")
+            .With(error);
         RequestedMemoryReserve_ = memoryReserve;
-        UpdateResourceUsage();
+        LastResourceUpdateFuture_ = UpdateResourceUsage();
     }
 }
 
@@ -2112,8 +2171,7 @@ void TJobProxy::FillJobResult(TJobResult* jobResult)
     PatchInterruptDescriptor(ChunkIdToOriginalSpec_, interruptDescriptor);
 
     if (!interruptDescriptor.UnreadDataSliceDescriptors.empty()) {
-        auto inputStatistics = job->GetStatistics().TotalInputStatistics.DataStatistics;
-        if (inputStatistics.row_count() > 0) {
+        if (job->GetReadRowCount() > 0) {
             // NB(psushin): although we definitely have read some of the rows, the job may have made no progress,
             // since all of these row are from foreign tables, and therefor the ReadDataSliceDescriptors is empty.
             // Still we would like to treat such a job as interrupted, otherwise it may lead to an infinite sequence
@@ -2183,6 +2241,22 @@ void TJobProxy::FillStderrResult(TJobResult* jobResult)
 
 void TJobProxy::Abort(EJobProxyExitCode exitCode)
 {
+    auto abortFuture = AbortFuture_.Transform([&] (TFuture<void>& future) {
+        if (!future) {
+            future = BIND(&TJobProxy::DoAbort, MakeStrong(this), exitCode)
+                .AsyncVia(JobThread_->GetInvoker())
+                .Run()
+                .ToUncancelable();
+        }
+        return future;
+    });
+
+    WaitFor(abortFuture)
+        .ThrowOnError();
+}
+
+void TJobProxy::DoAbort(EJobProxyExitCode exitCode)
+{
     if (Config_->SendHeartbeatBeforeAbort) {
         auto error = WaitFor(HeartbeatExecutor_->GetExecutedEvent());
         YT_TLOG_ERROR_UNLESS(error.IsOK(), "Failed to send heartbeat before abort")
@@ -2212,7 +2286,7 @@ bool TJobProxy::TrySetCpuGuarantee(double cpuGuarantee)
             .With("OldCpuShare", CpuGuarantee_.load())
             .With("NewCpuShare", cpuGuarantee);
         SetCpuGuarantee(cpuGuarantee);
-        UpdateResourceUsage();
+        YT_UNUSED_FUTURE(UpdateResourceUsage());
         return true;
     } else {
         YT_TLOG_INFO("Unable to change CPU share: environment is not set");

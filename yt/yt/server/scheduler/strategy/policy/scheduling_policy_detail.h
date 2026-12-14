@@ -449,14 +449,11 @@ private:
 
     std::optional<EDeactivationReason> CheckBlocked(const TPoolTreeOperationElement* element) const;
 
+    bool IsDefaultGpuFullHostOperation(const TPoolTreeOperationElement* element) const;
     bool IsSchedulingSegmentCompatibleWithNode(const TPoolTreeOperationElement* element) const;
 
     bool IsOperationResourceUsageOutdated(const TPoolTreeOperationElement* element) const;
     void UpdateOperationResourceUsage(TPoolTreeOperationElement* element);
-
-    bool HasAllocationsSatisfyingResourceLimits(
-        const TPoolTreeOperationElement* element,
-        TEnumIndexedArray<EJobResourceWithDiskQuotaType, bool>* unsatisfiedResources) const;
 
     TStrategyPackingConfigPtr GetPackingConfig() const;
     bool CheckPacking(const TPoolTreeOperationElement* element, const TPackingHeartbeatSnapshot& heartbeatSnapshot) const;
@@ -634,6 +631,10 @@ public:
 
     TFuture<void> Stop();
 
+    static bool IsDefaultGpuFullHostOperation(
+        const TPoolTreeOperationElement* element,
+        const TOperationState& operationState);
+
 private:
     const std::string TreeId_;
     const NLogging::TLogger Logger;
@@ -684,7 +685,7 @@ private:
     // and we start building up-to-date persistent state.
     TInstant SchedulingSegmentsInitializationDeadline_;
     TPersistentStatePtr InitialPersistentState_ = New<TPersistentState>();
-    //! Updated once per scheduling segments management cycle and treated as immutable after publication.
+    // Treated as immutable after publication.
     NYTree::INodePtr CachedPersistentStateNode_;
 
     TPersistentNodeSchedulingSegmentStateMap InitialPersistentSchedulingSegmentNodeStates_;

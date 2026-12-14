@@ -16,12 +16,17 @@ In {{product-name}}, a *pipeline* is a special Cypress object of type `pipeline`
 | --- | --- |
 | `input_messages` | Index of input messages for [transform computations](../../../flow/concepts/computation.md#ttransformcomputation), used for deduplication. |
 | `compact_input_messages` | Compact index of input messages. It’s used by default for all computations, except when `experimental_enable_non_uint_key` is enabled; the behavior is overridden by the `use_compact_input_messages` parameter in [TComputationSpec](../../../flow/generated_docs/all_yson_structs.md#NYT_NFlow_TComputationSpec). |
+| `failed_messages` | Failed messages explicitly saved with [`AddFailedMessage`](../../../flow/concepts/failed-messages.md) so that processing can continue for other messages. |
 | `compact_output_messages` | Not used. |
 | `compact_partition_output_messages` | Output messages of transform computations, physically grouped by partitions and chunked by `stream_id` / `chunk_id` for optimal reading. |
 | `states` | User and service [states](../../../flow/concepts/stateful.md) stored by [key](../../../flow/concepts/glossary.md#key). |
 | `partition_states` | States stored by partition. |
 | `timers` | [Timers](../../../flow/concepts/glossary.md#timer) of the user code. |
 | `controller_logs` | Event logs of the [Controller](../../../flow/concepts/glossary.md#controller) in the PublicFlowController category. |
+| `logs/` | Controller log directory. |
+| `logs/sources_meta` | Log source metadata. |
+| `logs/logs_meta` | Log file metadata. |
+| `logs/logs` | Log lines. |
 | `flow_state` | Current Flow state. |
 | `flow_state_obsolete` | Flow KV storage for named objects (spec, dynamic_spec, etc.). |
 | `flow_control` | Published controller address; also the leader lease with the Dyntable election backend. |
@@ -30,7 +35,7 @@ In {{product-name}}, a *pipeline* is a special Cypress object of type `pipeline`
 | `leases` | Dyntable election backend: partition lease owners and the pipeline-wide lease deadline that fences stale workers. |
 | `leader_election_lock` | Controller election lock for the Chaos backend. |
 
-After you create a pipeline, these tables appear under the path `<pipeline_path>/<table_name>` and are automatically mounted.
+After you create a pipeline, the internal tables appear under the path `<pipeline_path>/<table_name>` and are automatically mounted.
 
 The table set, schemas, and base attributes for `create pipeline` are defined in [`definitions.yson`]({{source-root}}/yt/yt/flow/library/pipeline_tables/definitions.yson).
 
@@ -54,7 +59,7 @@ The internal tables are service tables, and their structure may change between F
 
 ### Via YtSync { #yt-sync }
 
-In the Yandex infrastructure, the only supported way to create a pipeline is [YtSync]({{yt-sync-docs}}/). It provides a declarative description, correct physical attributes, schema migrations, and uniform management of related entities (user tables, queues, consumers).
+In the Yandex infrastructure, the only supported way to create a pipeline is [YtSync](../../../../ru/pando/index.md). It provides a declarative description, correct physical attributes, schema migrations, and uniform management of related entities (user tables, queues, consumers).
 
 You just need to describe the pipeline in `pipelines.py` using the `builtin:pipeline_preset` preset, and run the `ensure` scenario:
 
@@ -123,7 +128,7 @@ auto nodeId = NYT::NFlow::CreatePipelineNode(client, pipelinePath, options);
 
 When the schema of the [internal tables](#internal_tables) changes in a new Flow version, the format upgrade is performed via a separate migration — see [Pipeline internal tables](../../../flow/concepts/glossary.md#inner-pipeline-tables) and [Basic rollout rules](../../../flow/devops/vanilla/releases.md#release-and-configure-basic-rules).
 
-If the pipeline uses [External State](../../../flow/concepts/stateful.md) (user tables outside the node), creating them and evolving their schemas is your responsibility. {% if audience == "internal" %}In the Yandex infrastructure, [YtSync]({{yt-sync-docs}}/) is used for this.{% else %}You perform the operations using standard commands like `yt create table ... --attributes '{dynamic=%true; schema=...}'` and `yt mount-table` — see examples in the [Create command](../../../user-guide/storage/cypress-example.md#create) section.{% endif %}
+If the pipeline uses [External State](../../../flow/concepts/stateful.md) (user tables outside the node), creating them and evolving their schemas is your responsibility. {% if audience == "internal" %}In the Yandex infrastructure, [YtSync](../../../../ru/pando/index.md) is used for this.{% else %}You perform the operations using standard commands like `yt create table ... --attributes '{dynamic=%true; schema=...}'` and `yt mount-table` — see examples in the [Create command](../../../user-guide/storage/cypress-example.md#create) section.{% endif %}
 
 ## See also { #see_also }
 

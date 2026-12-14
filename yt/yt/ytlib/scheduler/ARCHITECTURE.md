@@ -28,14 +28,14 @@ Namespace: `NYT::NScheduler` (with `NYT::NScheduler::NProto` for proto messages 
 **`helpers.h`** — Shared utilities.
 - **ID conversion:** `AllocationIdFromJobId(jobId)` derives the containing allocation's id from a job id.
 - **Cypress paths:** `GetOperationPath`, `GetJobsPath` / `GetJobPath`, `GetStderrPath`, `GetFailContextPath`, `GetSnapshotPath`, `GetSecureVaultPath`, `GetSchedulerOrchidOperationPath`, `GetSchedulerOrchidAliasPath`, `GetControllerAgentOrchidOperationPath`, `FindControllerAgentAddressFromCypress`, `GetPoolTreesLockPath`, `GetUserToDefaultPoolMapPath`, the `GetOperationsArchive*Path` family (operation id / ordered-by-id / ordered-by-start-time / aliases / jobs / job_specs / stderrs / profiles / fail_contexts / trace_events / traces / events / version), `GetOperationsAcoPrincipalPath`.
-- **State predicates:** `IsOperationFinished(state)`, `IsOperationFinishing(state)`, `IsOperationInProgress(state)`; `IsSchedulingReason(reason)` / `IsNonSchedulingReason` / `IsSentinelReason` classify `EAbortReason` by the `Scheduling*` numerical band.
+- **State predicates:** `IsOperationFinished(state)`, `IsOperationFinishing(state)`, `IsOperationInProgress(state)`; `IsSchedulingReason(reason)` / `IsSentinelReason` classify `EAbortReason` by the `Scheduling*` numerical band.
 - **Access control:** `TAccessControlRule` — a variant of a `TSerializableAccessControlList` or an ACO name; `GetOrLookupAcl` resolves to an ACL via the client when the rule is an ACO. `ValidateOperationAccess` / `CheckOperationAccess{ByAcl,ByAco}` perform permission checks (the `Validate*` family throws, `Check*` returns `TError`). `GetAclFromAcoName`, `TryGetAccessControlRuleFromOperation`, `GetAcrFromAllocationBriefInfo` are support helpers.
 - **Archive lookup:** `LookupOperationsInArchive(client, ids, columnFilter, timeout?)` reads operation rows from the archive.
 - **Pool name validation:** `CheckPoolName(name, regex)` / `ValidatePoolName(name, regex)`.
 - **Allocation brief info:** `TAllocationBriefInfo` (`AllocationId`, `OperationId`, ACL/ACO, controller-agent descriptor, node descriptor) and the companion `TAllocationInfoToRequest` (field selector). Used by `GetAllocationBriefInfo` RPC.
 - **Job shell:** `TJobShellInfo` wraps a `TJobShell` config + runtime parameters; `ApplyJobShellOptionsUpdate` merges an update map into the existing map.
 - **Transaction error builders:** `GetSchedulerTransactionsAbortedError`, `GetUserTransactionAbortedError`.
-- **Proto conversions:** `ToProto` / `FromProto` for the round-trip types `TAllocationBriefInfo`, `TAllocationInfoToRequest`, `TGracefulShutdownSpec`, `TSidecarJobSpec`, `TVolumeMount`. The write-only builders of the execution spec the controller agent ships to exec node live in `yt/yt/server/controller_agent/helpers.h`, their only user.
+- **Proto conversions:** `ToProto` / `FromProto` for the round-trip types `TAllocationBriefInfo`, `TAllocationInfoToRequest`, `TGracefulShutdownSpec`, `TSidecarJobSpec`, `TVolumeMount`. The write-only builders of the execution spec the controller agent ships to exec node (`BuildVolumeSpec`, `BuildTmpfsVolumeSpec`, the disk-request hierarchy, `IsDiskRequestTmpfs`) live in `yt/yt/server/controller_agent/helpers.h`, their only user.
 
 **`scheduler_channel.h`** — `CreateSchedulerChannel(config, channelFactory, masterChannel, networks)` returns an `IChannelPtr` that discovers the active scheduler via the master and wraps the discovered channel in retry logic per `TSchedulerConnectionConfig`. Consumers: the native client and the scheduler CLI.
 
@@ -68,7 +68,7 @@ Namespace: `NYT::NScheduler` (with `NYT::NScheduler::NProto` for proto messages 
 
 **`proto/`** — The wire schemas:
 - `scheduler_service.proto` — operation service RPCs (start/abort/suspend/resume/complete/update-parameters/patch-spec/allocation-brief-info).
-- `resources.proto` — `TJobResources`, `TDiskQuota`, `TDiskLocationQuota`, disk-request messages (`TDiskRequest`, `TLocalDiskRequest`, `TNbdDiskRequest`, `TTmpfsStorageRequest`, `TDeprecatedDiskRequest`, `TStorageRequestCommonParameters`), `TJobResourcesWithQuota`, `TAllocationAttributes`, `TChunkNbdDisk`.
+- `resources.proto` — `TJobResources`, `TDiskQuota`, `TDiskLocationQuota`, disk-request messages (`TDiskRequest`, `TLocalDiskRequest`, `TNbdDiskRequest`, `TTmpfsStorageRequest`, `TDeprecatedDiskRequest`, `TStorageRequestCommonParameters`), `TJobResourcesWithQuota`, `TAllocationAttributes`, `TChunkNbdDisk`, `TJournalNbdDisk`.
 - `allocation.proto` / `input_query.proto` / `rich_transaction_id.proto` / `pool_ypath.proto` — narrower message groups.
 
 **`records/`** — YAML record schemas (in `NYT::NScheduler::NRecords` namespace) for the operations archive tables the scheduler writes and clients read:

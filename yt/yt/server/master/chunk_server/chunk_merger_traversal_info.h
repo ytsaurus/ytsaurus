@@ -2,6 +2,9 @@
 
 #include <yt/yt/server/master/cell_master/serialize.h>
 
+#include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
+
 namespace NYT::NChunkServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -26,8 +29,11 @@ struct TChunkMergerTraversalInfo
     int ChunkCount = 0;
     int ConfigVersion = 0;
 
-    void Save(NCellMaster::TSaveContext& context) const;
-    void Load(NCellMaster::TLoadContext& context);
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    PHOENIX_DECLARE_TYPE(TChunkMergerTraversalInfo, 0xcff98c01);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TChunkMergerTraversalInfo);
 };
 
 struct TChunkMergerTraversalStatistics
@@ -49,8 +55,11 @@ struct TChunkMergerInfo
     bool UpdatedSinceLastMerge = false;
     i64 Revision = 0;
 
-    void Save(NCellMaster::TSaveContext& context) const;
-    void Load(NCellMaster::TLoadContext& context);
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    PHOENIX_DECLARE_TYPE(TChunkMergerInfo, 0x00d62e86);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TChunkMergerInfo);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -36,8 +36,9 @@ public:
     std::string GetLowercaseObjectName() const override;
     std::string GetCapitalizedObjectName() const override;
 
-    void Save(NCellMaster::TSaveContext& context) const;
-    void Load(NCellMaster::TLoadContext& context);
+private:
+    PHOENIX_DECLARE_TYPE(TTableCollocation, 0x8c7c13ef);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TTableCollocation);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TTableCollocation)

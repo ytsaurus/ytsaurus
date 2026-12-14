@@ -13,6 +13,7 @@ PEERDIR(
     yt/yt/client/cache
     yt/yt/flow/library/cpp/common
     yt/yt/flow/library/cpp/tables
+    yt/yt/flow/library/cpp/tables/tests/lib
 )
 
 TAG(ya:huge_logs)

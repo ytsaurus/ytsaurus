@@ -241,8 +241,14 @@ def get_operation_path(operation_id):
     return "//sys/operations/{:02x}/{}".format(int(operation_id.split("-")[-1], 16) % 256, operation_id)
 
 
+def get_job_events_directory():
+    directory = os.path.abspath(os.path.join(get_tests_sandbox(), "job_events"))
+    os.makedirs(directory, exist_ok=True)
+    return directory
+
+
 def create_job_events():
-    tmpdir = tempfile.mkdtemp(prefix="job_events", dir=get_tests_sandbox())
+    tmpdir = tempfile.mkdtemp(dir=get_job_events_directory())
     os.chmod(tmpdir, stat.S_IRWXU | stat.S_IRWXG | stat.S_IRWXO)
     return JobEvents(tmpdir)
 

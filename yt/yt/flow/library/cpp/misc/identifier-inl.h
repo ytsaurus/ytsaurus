@@ -11,7 +11,7 @@
 
 #include <yt/yt/core/yson/public.h>
 
-#include <yt/yt/core/ytree/public.h>
+#include <yt/yt/core/ytree/serialize.h>
 
 #include <library/cpp/yt/string/format_arg.h>
 #include <library/cpp/yt/yson/public.h>
@@ -87,7 +87,7 @@ void IdentifierToUnversionedValue(
     const NTableClient::TRowBufferPtr& rowBuffer,
     int id,
     NTableClient::EValueFlags flags);
-void IdentifierFromUnversionedValue(std::string& data, const NTableClient::TUnversionedValue& unversionedValue);
+std::string_view IdentifierFromUnversionedValue(const NTableClient::TUnversionedValue& unversionedValue);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -141,6 +141,12 @@ template <class TTag>
 void TStrongIdentifierTypedef<TTag>::Prefetch() const noexcept
 {
     Y_PREFETCH_READ(Value_.Get(), 3);
+}
+
+template <class TTag>
+bool TStrongIdentifierTypedef<TTag>::empty() const noexcept
+{
+    return !Value_;
 }
 
 template <class TTag>
@@ -260,12 +266,9 @@ void FromProto(TStrongIdentifierTypedef<TTag>* original, const TProtobufString& 
 
 namespace NYT::NYTree {
 
-// Forward declaration for specialization below.
-template <class T>
-struct TAssociativeContainerKeyHelper;
-
 template <class TTag>
-struct TAssociativeContainerKeyHelper<NYT::NFlow::TStrongIdentifierTypedef<TTag>>
+struct TAssociativeContainerKeyTraits<NFlow::TStrongIdentifierTypedef<TTag>>
+    : public TDefaultAssociativeContainerKeyTraits<NFlow::TStrongIdentifierTypedef<TTag>>
 {
     static std::string_view Serialize(const NYT::NFlow::TStrongIdentifierTypedef<TTag>& value)
     {
@@ -313,9 +316,7 @@ void ToUnversionedValue(
 template <class TTag>
 void FromUnversionedValue(NFlow::TStrongIdentifierTypedef<TTag>* value, const TUnversionedValue& unversionedValue)
 {
-    std::string tmp;
-    NFlow::NDetail::IdentifierFromUnversionedValue(tmp, unversionedValue);
-    *value = NFlow::TStrongIdentifierTypedef<TTag>(std::string_view(tmp));
+    *value = NFlow::TStrongIdentifierTypedef<TTag>(NFlow::NDetail::IdentifierFromUnversionedValue(unversionedValue));
 }
 
 } // namespace NYT::NTableClient

@@ -37,7 +37,7 @@ target_link_libraries(library-cpp-file_storage PUBLIC
   cpp-yt-misc
   cpp-yt-threading
   yt-yt-core
-  library-cpp-misc
+  library-cpp-status_profiler
   yt-library-profiling
 )
 

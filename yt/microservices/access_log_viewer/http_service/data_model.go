@@ -6,7 +6,6 @@ const (
 	AbortReshard       = "AbortReshard"
 	AbortUnmount       = "AbortUnmount"
 	Alter              = "Alter"
-	BeginCopy          = "BeginCopy"
 	BeginUpload        = "BeginUpload"
 	CheckPermission    = "CheckPermission"
 	CommitFreeze       = "CommitFreeze"
@@ -17,7 +16,6 @@ const (
 	CommitUnmount      = "CommitUnmount"
 	Copy               = "Copy"
 	Create             = "Create"
-	EndCopy            = "EndCopy"
 	EndUpload          = "EndUpload"
 	Exists             = "Exists"
 	Fetch              = "Fetch"
@@ -66,8 +64,6 @@ var methodGroups = map[string][]string{
 	},
 	"copy_move": []string{
 		Copy,
-		BeginCopy,
-		EndCopy,
 		Move,
 	},
 	"dynamic_table_commands": []string{
@@ -121,7 +117,25 @@ type CountAccessLogResponse struct {
 
 type ActionSelector map[string]bool
 type ScopeSelector map[string]bool
-type UserTypeSelector map[string]bool
+type UserTypeSelector map[UserType]bool
+
+type UserType string
+
+const (
+	UserTypeHuman  UserType = "human"
+	UserTypeRobot  UserType = "robot"
+	UserTypeSystem UserType = "system"
+)
+
+var systemUsers = []string{
+	"root",
+	"system",
+	"scheduler",
+	"table_mount_informer",
+	"yt-clickhouse-cache",
+}
+
+var robotUserPrefixes = []string{"robot-", "zomb-"}
 
 type AccessRecordFieldSelector struct {
 	OriginalPath    bool `json:"original_path"`
@@ -183,6 +197,14 @@ var reverseObjectTypes = map[string]string{
 	"list_node": "list",
 }
 
+type WhoamiRequest struct {
+	Cluster string `json:"cluster"`
+}
+
+type WhoamiResponse struct {
+	User string `json:"user"`
+}
+
 type VisibleTimeRangeRequest struct {
 	Cluster string `json:"cluster"`
 }
@@ -193,7 +215,24 @@ type VisibleTimeRangeResponse struct {
 }
 
 type ServedClustersResponse struct {
-	Clusters []string `json:"clusters"`
+	Clusters []string                 `json:"clusters"`
+	Statuses map[string]ClusterStatus `json:"statuses"`
+}
+
+type ClusterStatus struct {
+	AccessLog AccessLogClusterStatus `json:"access_log"`
+	Export    ExportClusterStatus    `json:"export"`
+}
+
+type AccessLogClusterStatus struct {
+	Available bool   `json:"available"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+type ExportClusterStatus struct {
+	Enabled              bool   `json:"enabled"`
+	InputTablesAvailable bool   `json:"input_tables_available"`
+	Reason               string `json:"reason,omitempty"`
 }
 
 type ClickHouseQueryResponse struct {

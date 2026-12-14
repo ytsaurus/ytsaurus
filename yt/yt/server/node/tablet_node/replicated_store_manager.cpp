@@ -336,6 +336,11 @@ void TReplicatedStoreManager::UpdatePartitionSampleKeys(
     YT_ABORT();
 }
 
+std::vector<TUnversionedRow> TReplicatedStoreManager::GetSerializationStateKeysSample() const
+{
+    YT_ABORT();
+}
+
 void TReplicatedStoreManager::AddUnleashedBackingStore(
     TSortedDynamicStorePtr /*unleashedBackingStore*/)
 {

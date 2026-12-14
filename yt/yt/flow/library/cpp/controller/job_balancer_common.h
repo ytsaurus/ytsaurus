@@ -8,6 +8,8 @@ namespace NYT::NFlow::NBalancer {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+double ComputePartitionWeight(const TPartition& partition, const IComputationController& controller);
+
 bool ComputationBelongsToGroup(const TComputationSpecPtr& computationSpec, const TWorkerGroupId& workerGroup);
 
 bool WorkerBelongsToGroup(const TWorkerPtr& worker, const TWorkerGroupId& workerGroup);

@@ -710,6 +710,7 @@ func writeStartTxOptions(w *yson.Writer, o *yt.StartTxOptions) {
 		w.Any(o.Attributes)
 	}
 	writeTransactionOptions(w, o.TransactionOptions)
+	writeMutatingOptions(w, o.MutatingOptions)
 	writeReadRetryOptions(w, o.ReadRetryOptions)
 }
 
@@ -737,6 +738,7 @@ func logStartTxOptions(o *yt.StartTxOptions) []log.Field {
 		fields = append(fields, log.Any("attributes", o.Attributes))
 	}
 	fields = append(fields, logTransactionOptions(o.TransactionOptions)...)
+	fields = append(fields, logMutatingOptions(o.MutatingOptions)...)
 	fields = append(fields, logReadRetryOptions(o.ReadRetryOptions)...)
 	return fields
 }
@@ -1069,6 +1071,54 @@ func logReadTablePartitionOptions(o *yt.ReadTablePartitionOptions) []log.Field {
 	}
 	fields = append(fields, logTransactionOptions(o.TransactionOptions)...)
 	fields = append(fields, logAccessTrackingOptions(o.AccessTrackingOptions)...)
+	return fields
+}
+
+func writeGetTableColumnarStatisticsOptions(w *yson.Writer, o *yt.GetTableColumnarStatisticsOptions) {
+	if o == nil {
+		return
+	}
+	if o.FetcherMode != nil {
+		w.MapKeyString("fetcher_mode")
+		w.Any(o.FetcherMode)
+	}
+	if o.MaxChunksPerNodeFetch != nil {
+		w.MapKeyString("max_chunks_per_node_fetch")
+		w.Any(o.MaxChunksPerNodeFetch)
+	}
+	if o.EnableEarlyFinish != nil {
+		w.MapKeyString("enable_early_finish")
+		w.Any(o.EnableEarlyFinish)
+	}
+	if o.EnableReadSizeEstimation != nil {
+		w.MapKeyString("enable_read_size_estimation")
+		w.Any(o.EnableReadSizeEstimation)
+	}
+	writeTransactionOptions(w, o.TransactionOptions)
+	writeTimeoutOptions(w, o.TimeoutOptions)
+	writeReadRetryOptions(w, o.ReadRetryOptions)
+}
+
+func logGetTableColumnarStatisticsOptions(o *yt.GetTableColumnarStatisticsOptions) []log.Field {
+	if o == nil {
+		return nil
+	}
+	fields := []log.Field{}
+	if o.FetcherMode != nil {
+		fields = append(fields, log.Any("fetcher_mode", o.FetcherMode))
+	}
+	if o.MaxChunksPerNodeFetch != nil {
+		fields = append(fields, log.Any("max_chunks_per_node_fetch", o.MaxChunksPerNodeFetch))
+	}
+	if o.EnableEarlyFinish != nil {
+		fields = append(fields, log.Any("enable_early_finish", o.EnableEarlyFinish))
+	}
+	if o.EnableReadSizeEstimation != nil {
+		fields = append(fields, log.Any("enable_read_size_estimation", o.EnableReadSizeEstimation))
+	}
+	fields = append(fields, logTransactionOptions(o.TransactionOptions)...)
+	fields = append(fields, logTimeoutOptions(o.TimeoutOptions)...)
+	fields = append(fields, logReadRetryOptions(o.ReadRetryOptions)...)
 	return fields
 }
 
@@ -2176,6 +2226,7 @@ func writeAlterTableReplicaOptions(w *yson.Writer, o *yt.AlterTableReplicaOption
 		w.MapKeyString("mode")
 		w.Any(o.Mode)
 	}
+	writeMutatingOptions(w, o.MutatingOptions)
 }
 
 func logAlterTableReplicaOptions(o *yt.AlterTableReplicaOptions) []log.Field {
@@ -2189,6 +2240,7 @@ func logAlterTableReplicaOptions(o *yt.AlterTableReplicaOptions) []log.Field {
 	if o.Mode != nil {
 		fields = append(fields, log.Any("mode", o.Mode))
 	}
+	fields = append(fields, logMutatingOptions(o.MutatingOptions)...)
 	return fields
 }
 
@@ -2220,6 +2272,10 @@ func writeLookupRowsOptions(w *yson.Writer, o *yt.LookupRowsOptions) {
 		w.MapKeyString("column_names")
 		w.Any(o.Columns)
 	}
+	if o.VersionedReadOptions != nil {
+		w.MapKeyString("versioned_read_options")
+		w.Any(o.VersionedReadOptions)
+	}
 	writeTransactionOptions(w, o.TransactionOptions)
 }
 
@@ -2236,6 +2292,9 @@ func logLookupRowsOptions(o *yt.LookupRowsOptions) []log.Field {
 	}
 	if o.Columns != nil {
 		fields = append(fields, log.Any("column_names", o.Columns))
+	}
+	if o.VersionedReadOptions != nil {
+		fields = append(fields, log.Any("versioned_read_options", o.VersionedReadOptions))
 	}
 	fields = append(fields, logTransactionOptions(o.TransactionOptions)...)
 	return fields
@@ -2426,6 +2485,10 @@ func writeSelectRowsOptions(w *yson.Writer, o *yt.SelectRowsOptions) {
 		w.MapKeyString("timestamp")
 		w.Any(o.Timestamp)
 	}
+	if o.VersionedReadOptions != nil {
+		w.MapKeyString("versioned_read_options")
+		w.Any(o.VersionedReadOptions)
+	}
 	if o.PlaceholderValues != nil {
 		w.MapKeyString("placeholder_values")
 		w.Any(o.PlaceholderValues)
@@ -2453,6 +2516,9 @@ func logSelectRowsOptions(o *yt.SelectRowsOptions) []log.Field {
 	}
 	if o.Timestamp != nil {
 		fields = append(fields, log.Any("timestamp", o.Timestamp))
+	}
+	if o.VersionedReadOptions != nil {
+		fields = append(fields, log.Any("versioned_read_options", o.VersionedReadOptions))
 	}
 	if o.PlaceholderValues != nil {
 		fields = append(fields, log.Any("placeholder_values", o.PlaceholderValues))
@@ -3961,6 +4027,10 @@ func (p *StartTxParams) TransactionOptions() **yt.TransactionOptions {
 	return &p.options.TransactionOptions
 }
 
+func (p *StartTxParams) MutatingOptions() **yt.MutatingOptions {
+	return &p.options.MutatingOptions
+}
+
 func (p *StartTxParams) ReadRetryOptions() **yt.ReadRetryOptions {
 	return &p.options.ReadRetryOptions
 }
@@ -4554,6 +4624,59 @@ func (p *ReadTablePartitionParams) TransactionOptions() **yt.TransactionOptions 
 
 func (p *ReadTablePartitionParams) AccessTrackingOptions() **yt.AccessTrackingOptions {
 	return &p.options.AccessTrackingOptions
+}
+
+type GetTableColumnarStatisticsParams struct {
+	verb    Verb
+	paths   []ypath.YPath
+	options *yt.GetTableColumnarStatisticsOptions
+}
+
+func NewGetTableColumnarStatisticsParams(
+	paths []ypath.YPath,
+	options *yt.GetTableColumnarStatisticsOptions,
+) *GetTableColumnarStatisticsParams {
+	if options == nil {
+		options = &yt.GetTableColumnarStatisticsOptions{}
+	}
+	optionsCopy := *options
+	return &GetTableColumnarStatisticsParams{
+		Verb("get_table_columnar_statistics"),
+		paths,
+		&optionsCopy,
+	}
+}
+
+func (p *GetTableColumnarStatisticsParams) HTTPVerb() Verb {
+	return p.verb
+}
+func (p *GetTableColumnarStatisticsParams) YPath() (ypath.YPath, bool) {
+	return nil, false
+}
+func (p *GetTableColumnarStatisticsParams) Log() []log.Field {
+	fields := []log.Field{
+		log.Any("paths", p.paths),
+	}
+	fields = append(fields, logGetTableColumnarStatisticsOptions(p.options)...)
+	return fields
+}
+
+func (p *GetTableColumnarStatisticsParams) MarshalHTTP(w *yson.Writer) {
+	w.MapKeyString("paths")
+	w.Any(p.paths)
+	writeGetTableColumnarStatisticsOptions(w, p.options)
+}
+
+func (p *GetTableColumnarStatisticsParams) TransactionOptions() **yt.TransactionOptions {
+	return &p.options.TransactionOptions
+}
+
+func (p *GetTableColumnarStatisticsParams) TimeoutOptions() **yt.TimeoutOptions {
+	return &p.options.TimeoutOptions
+}
+
+func (p *GetTableColumnarStatisticsParams) ReadRetryOptions() **yt.ReadRetryOptions {
+	return &p.options.ReadRetryOptions
 }
 
 type StartOperationParams struct {
@@ -7012,6 +7135,10 @@ func (p *AlterTableReplicaParams) MarshalHTTP(w *yson.Writer) {
 	w.MapKeyString("replica_id")
 	w.Any(p.id)
 	writeAlterTableReplicaOptions(w, p.options)
+}
+
+func (p *AlterTableReplicaParams) MutatingOptions() **yt.MutatingOptions {
+	return &p.options.MutatingOptions
 }
 
 type CreateTableBackupParams struct {

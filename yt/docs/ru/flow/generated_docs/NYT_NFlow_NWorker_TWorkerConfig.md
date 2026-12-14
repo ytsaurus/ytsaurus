@@ -10,8 +10,13 @@
  ||
 || `message_service_threads` | **Тип**: `int`
 **Значение по умолчанию**: `3`
- ||
+Число потоков для обработчиков RPC передачи сообщений и операций входных буферов. CPU, затраченный входным буфером, учитывается в потреблении его джобы. ||
 || `file_storage` | **Тип**: `NYT::TIntrusivePtr<`[NYT::NFlow::NFileStorage::TFileStorageConfig](./all_yson_structs#NYT_NFlow_NFileStorage_TFileStorageConfig)`>`
 Опциональный постоянный локальный кеш исходных данных файловых ресурсов. Он обязателен для воркера, загружающего файловый ресурс. ||
+|| `state_cache` | **Тип**: `NYT::TIntrusivePtr<`[NYT::NFlow::TStateCacheConfig](./all_yson_structs#NYT_NFlow_TStateCacheConfig)`>`
+**Значение по умолчанию**: `{}`
+Число шардов в каждом слое локального кеша состояний воркера. Применяется при запуске воркера. ||
+|| `initial_controller_connector` | **Тип**: `NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicControllerConnectorSpec](./all_yson_structs#NYT_NFlow_TDynamicControllerConnectorSpec)`>`
+ ||
 |#
 

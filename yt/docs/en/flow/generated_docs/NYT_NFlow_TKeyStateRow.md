@@ -7,13 +7,13 @@ A single row in the `key_states`, `external_key_states`, `joined_external_key_st
 
 #|
 || **Parameter** | **Description** ||
-|| `computation_id` | **Type**: `NYT::NFlow::TStrongIdentifierTypedef<NYT::NFlow::TComputationIdTag>`
+|| `computation_id` | **Type**: [NYT::NFlow::TComputationId](./all_yson_structs#NYT_NFlow_TComputationId)
 **Required parameter**
 ID of the Computation to which the key belongs. ||
-|| `key` | **Type**: `NYT::TStrongTypedef<NYT::NFlow::TCompactUnversionedOwningRow, NYT::NFlow::TKeyTag, NYT::TStrongTypedefOptions{true}>`
+|| `key` | **Type**: [NYT::NFlow::TKey](./all_yson_structs#NYT_NFlow_TKey)
 **Required parameter**
 Key value (YSON Dict `{column = value; ...}` by `key_schema`). ||
-|| `states` | **Type**: `THashMap<std::string, NYT::NYson::TYsonString>`
+|| `states` | **Type**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::NYson::TYsonString>`
 **Required parameter**
 Content of the states under this key: a dict `state_name → YSON value`. The YSON value here is the serialized user payload of the state (the type is determined by the specific `State`/`ExternalState` in the Computation code; for built-in types like counters it is just a number, for arbitrary user structs &mdash; a YSON dict with all their fields).
 

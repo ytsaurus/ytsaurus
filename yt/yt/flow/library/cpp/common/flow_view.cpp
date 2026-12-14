@@ -1,11 +1,13 @@
 #include "flow_view.h"
 
+#include "computation.h"
 #include "computation_statistics.h"
 
 #include "private.h"
 
 #include "checksum.h"
 #include "resource.h"
+#include "watermark_history.h"
 
 #include <yt/yt/core/ytree/convert.h>
 #include <yt/yt/core/ytree/ephemeral_node_factory.h>
@@ -44,6 +46,7 @@ using namespace NYson;
 
 static const TPersistedStateName FlowViewLayoutPartitionsStateName = "layout_partitions";
 static const TPersistedStateName FlowViewLayoutJobsStateName = "layout_jobs";
+static const TPersistedStateName FlowViewLayoutResourceInstancesStateName = "layout_resource_instances";
 static const TPersistedStateName FlowViewLayoutWorkerSpecsStateName = "layout_worker_specs";
 constinit const auto& Logger = FlowStateLogger;
 
@@ -233,6 +236,26 @@ void TJob::Register(TRegistrar registrar)
     registrar.Parameter("lease_id", &TThis::LeaseId);
 
     registrar.Parameter("dyntable_lease", &TThis::DyntableLease)
+        .Default(false);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TResourceInstance::Register(TRegistrar registrar)
+{
+    registrar.Parameter("resource_instance_id", &TThis::ResourceInstanceId);
+    registrar.Parameter("resource_id", &TThis::ResourceId);
+    registrar.Parameter("worker_address", &TThis::WorkerAddress);
+    registrar.Parameter("worker_incarnation_id", &TThis::WorkerIncarnationId);
+}
+
+void TResourceInstanceDynamicSpec::Register(TRegistrar registrar)
+{
+    registrar.Parameter("dynamic_resource_spec", &TThis::DynamicResourceSpec)
+        .DefaultNew();
+    registrar.Parameter("target_revision", &TThis::TargetRevision)
+        .Default();
+    registrar.Parameter("preload", &TThis::Preload)
         .Default(false);
 }
 
@@ -472,6 +495,11 @@ void TJobEntityLimitStatus::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TInflightPointPtr TJobStatus::GetLatestInflightPoint() const
+{
+    return InflightHistory.empty() ? nullptr : InflightHistory.back();
+}
+
 void TJobStatus::Register(TRegistrar registrar)
 {
     registrar.Parameter("job_id", &TThis::JobId);
@@ -502,6 +530,15 @@ void TJobStatus::Register(TRegistrar registrar)
 
     registrar.Parameter("from_partition_traverse_data", &TThis::FromPartitionTraverseData)
         .Default();
+    registrar.Parameter("stream_reports", &TThis::StreamReports)
+        .Default()
+        .DontSerializeDefault();
+    registrar.Parameter("inflight_history", &TThis::InflightHistory)
+        .Default()
+        .DontSerializeDefault();
+    registrar.Parameter("observed_keys", &TThis::ObservedKeys)
+        .Optional()
+        .DontSerializeDefault();
     registrar.Parameter("processing_observation", &TThis::ProcessingObservation)
         .DontSerializeDefault()
         .Default();
@@ -554,6 +591,12 @@ void TFileSnapshotStatus::Register(TRegistrar registrar)
 
 void TWorkerResourceStatus::Register(TRegistrar registrar)
 {
+    registrar.Parameter("resource_id", &TThis::ResourceId)
+        .Default();
+    registrar.Parameter("load_state", &TThis::LoadState)
+        .Default(EResourceLoadState::NotLoaded);
+    registrar.Parameter("load_error", &TThis::LoadError)
+        .Default();
     registrar.Parameter("queue_size_30s", &TThis::QueueSize30s)
         .Default();
     registrar.Parameter("queue_size_10m", &TThis::QueueSize10m)
@@ -598,6 +641,8 @@ void TWorkerStatistics::Register(TRegistrar registrar)
 
 void TWorkerStatus::Register(TRegistrar registrar)
 {
+    registrar.Parameter("resource_instance_statuses", &TThis::ResourceInstanceStatuses)
+        .Default();
     registrar.Parameter("worker_incarnation_id", &TThis::WorkerIncarnationId)
         .Default();
     registrar.Parameter("previous_crash_error", &TThis::PreviousCrashError)
@@ -637,8 +682,7 @@ void TFlowLayout::Register(TRegistrar registrar)
 
 TVersion TFlowLayout::GetVersion() const
 {
-    // Any state can be used.
-    return TVersion{CommittedPartitions_->GetControlSequenceId().Underlying()};
+    return TVersion{(SnapshotSequenceId_ ? *SnapshotSequenceId_ : CommittedPartitions_->GetControlSequenceId()).Underlying()};
 };
 
 template <class TKey, class TValue>
@@ -652,9 +696,11 @@ void TFlowLayout::AttachToControl(TPersistedStateControlPtr<std::string> control
     PersistedStateControl_ = std::move(control);
     CreateStateCommon(CommittedPartitions_, PersistedStateControl_, FlowViewLayoutPartitionsStateName);
     CreateStateCommon(CommittedJobs_, PersistedStateControl_, FlowViewLayoutJobsStateName);
+    CreateStateCommon(CommittedResourceInstances_, PersistedStateControl_, FlowViewLayoutResourceInstancesStateName);
     CreateStateCommon(CommittedWorkerSpecs_, PersistedStateControl_, FlowViewLayoutWorkerSpecsStateName);
     Partitions.SetState(CommittedPartitions_);
     Jobs.SetState(CommittedJobs_);
+    ResourceInstances.SetState(CommittedResourceInstances_);
     WorkerSpecs.SetState(CommittedWorkerSpecs_);
 }
 
@@ -669,9 +715,11 @@ TFlowLayoutPtr TFlowLayout::Clone() const
     result->PersistedStateControl_ = PersistedStateControl_;
     result->CommittedPartitions_ = CommittedPartitions_;
     result->CommittedJobs_ = CommittedJobs_;
+    result->CommittedResourceInstances_ = CommittedResourceInstances_;
     result->CommittedWorkerSpecs_ = CommittedWorkerSpecs_;
     result->Partitions.SetState(result->CommittedPartitions_);
     result->Jobs.SetState(result->CommittedJobs_);
+    result->ResourceInstances.SetState(result->CommittedResourceInstances_);
     result->WorkerSpecs.SetState(result->CommittedWorkerSpecs_);
     // Remember the source's live (write) transaction so a later CreateSnapshot(/*committed*/ false)
     // can seed the snapshot with its still-uncommitted changes. Null when cloned outside a mutation.
@@ -687,6 +735,13 @@ void TFlowLayout::SerializeAsYson(NYson::IYsonConsumer* consumer)
     consumer->OnKeyedItem("partitions");
     consumer->OnBeginMap();
     for (const auto& [key, value] : Partitions) {
+        consumer->OnKeyedItem(ToString(key));
+        Serialize(value, consumer);
+    }
+    consumer->OnEndMap();
+    consumer->OnKeyedItem("resource_instances");
+    consumer->OnBeginMap();
+    for (const auto& [key, value] : ResourceInstances) {
         consumer->OnKeyedItem(ToString(key));
         Serialize(value, consumer);
     }
@@ -708,15 +763,17 @@ void TFlowLayout::Apply(const std::vector<TPersistedStateStorageRow<std::string>
 
 std::vector<TPersistedStateStorageRow<std::string>> TFlowLayout::Follow(TSequenceId from) const
 {
-    return PersistedStateControl_->Follow(from);
+    return PersistedStateControl_->Follow(from, std::numeric_limits<ssize_t>::max(), SnapshotSequenceId_);
 }
 
 void TFlowLayout::StartMutation(TFlowStateMutationNotifierPtr notifier)
 {
     YT_ASSERT(MutationNotifier_ == nullptr);
     MutationNotifier_ = std::move(notifier);
+    SnapshotSequenceId_.reset();
     Txn_ = PersistedStateControl_->StartTransaction();
     Jobs.SetTransaction(Txn_);
+    ResourceInstances.SetTransaction(Txn_);
     Partitions.SetTransaction(Txn_);
     WorkerSpecs.SetTransaction(Txn_);
     Updated_ = 0;
@@ -733,7 +790,9 @@ void TFlowLayout::CreateSnapshot(bool committed)
         Txn_ = PersistedStateControl_->StartTransaction(/*readOnly*/ true);
     }
     SourceWriteTransaction_ = nullptr;
+    SnapshotSequenceId_ = Txn_->GetReadSequenceId();
     Jobs.SetTransaction(Txn_);
+    ResourceInstances.SetTransaction(Txn_);
     Partitions.SetTransaction(Txn_);
     WorkerSpecs.SetTransaction(Txn_);
     Updated_ = 0;
@@ -744,6 +803,7 @@ void TFlowLayout::CommitMutation(TPersistedStateCommitContext* context)
     Txn_->Commit(context);
     Txn_ = nullptr;
     Jobs.SetTransaction(Txn_);
+    ResourceInstances.SetTransaction(Txn_);
     Partitions.SetTransaction(Txn_);
     WorkerSpecs.SetTransaction(Txn_);
     MutationNotifier_ = nullptr;
@@ -1078,6 +1138,9 @@ void TExecutionSpec::Register(TRegistrar registrar)
     registrar.Parameter("input_streams_traverse", &TThis::InputStreamsTraverse)
         .DefaultNew();
 
+    registrar.Parameter("input_streams_progress", &TThis::InputStreamsProgress)
+        .DefaultNew();
+
     registrar.Parameter("watermark_state", &TThis::WatermarkState)
         .DefaultNew();
 
@@ -1145,10 +1208,16 @@ void TExecutionSpecVersions::Register(TRegistrar registrar)
     registrar.Parameter("layout_version", &TThis::LayoutVersion)
         .Default();
 
+    registrar.Parameter("flow_core_target_version", &TThis::FlowCoreTargetVersion)
+        .Default();
+
     registrar.Parameter("stream_spec_storage_state_version", &TThis::StreamSpecStorageStateVersion)
         .Default();
 
     registrar.Parameter("input_traverse_data_version", &TThis::InputStreamsTraverseVersion)
+        .Default();
+
+    registrar.Parameter("input_streams_progress_version", &TThis::InputStreamsProgressVersion)
         .Default();
 
     registrar.Parameter("watermark_state_version", &TThis::WatermarkStateVersion)
@@ -1166,8 +1235,10 @@ TExecutionSpecVersionsPtr BuildExecutionSpecVersions(const TExecutionSpecPtr& ex
     versions->ExtendedPipelineSpecVersion = executionSpec->ExtendedPipelineSpec->GetVersion();
     versions->DynamicPipelineSpecVersion = executionSpec->DynamicPipelineSpec->GetVersion();
     versions->LayoutVersion = executionSpec->Layout->GetVersion();
+    versions->FlowCoreTargetVersion = executionSpec->FlowCoreTarget->GetVersion();
     versions->StreamSpecStorageStateVersion = executionSpec->StreamSpecStorageState->GetVersion();
     versions->InputStreamsTraverseVersion = executionSpec->InputStreamsTraverse->GetVersion();
+    versions->InputStreamsProgressVersion = executionSpec->InputStreamsProgress->GetVersion();
     versions->WatermarkStateVersion = executionSpec->WatermarkState->GetVersion();
     versions->ResourceTargetRevisionsVersion = executionSpec->ResourceTargetRevisions->GetVersion();
     return versions;
@@ -1186,8 +1257,10 @@ std::pair<TExecutionSpecPtr, std::vector<TPersistedStateStorageRow<std::string>>
     FLOW_VIEW_PREPARE_UPDATE(PipelineSpec);
     FLOW_VIEW_PREPARE_UPDATE(ExtendedPipelineSpec);
     FLOW_VIEW_PREPARE_UPDATE(DynamicPipelineSpec);
+    FLOW_VIEW_PREPARE_UPDATE(FlowCoreTarget);
     FLOW_VIEW_PREPARE_UPDATE(StreamSpecStorageState);
     FLOW_VIEW_PREPARE_UPDATE(InputStreamsTraverse);
+    FLOW_VIEW_PREPARE_UPDATE(InputStreamsProgress);
     FLOW_VIEW_PREPARE_UPDATE(WatermarkState);
     FLOW_VIEW_PREPARE_UPDATE(ResourceTargetRevisions);
 
@@ -1216,8 +1289,10 @@ TExecutionSpecPtr ApplyExecutionSpecUpdate(const TExecutionSpecPtr& current, con
     FLOW_VIEW_APPLY_UPDATE(PipelineSpec);
     FLOW_VIEW_APPLY_UPDATE(ExtendedPipelineSpec);
     FLOW_VIEW_APPLY_UPDATE(DynamicPipelineSpec);
+    FLOW_VIEW_APPLY_UPDATE(FlowCoreTarget);
     FLOW_VIEW_APPLY_UPDATE(StreamSpecStorageState);
     FLOW_VIEW_APPLY_UPDATE(InputStreamsTraverse);
+    FLOW_VIEW_APPLY_UPDATE(InputStreamsProgress);
     FLOW_VIEW_APPLY_UPDATE(WatermarkState);
     FLOW_VIEW_APPLY_UPDATE(ResourceTargetRevisions);
 
@@ -1276,6 +1351,9 @@ void TJobManagerState::Register(TRegistrar registrar)
 {
     registrar.Parameter("computations", &TThis::Computations)
         .Default();
+    registrar.Parameter("projected_legacy_sink_states", &TThis::ProjectedLegacySinkStates)
+        .Default()
+        .DontSerializeDefault();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1284,6 +1362,9 @@ void TPartitionJobStatus::Register(TRegistrar registrar)
 {
     registrar.BaseClassParameter("last_traverse_data", &TThis::LastTraverseData)
         .Default();
+    registrar.BaseClassParameter("last_completed_output_stream_ids", &TThis::LastCompletedOutputStreamIds)
+        .Default()
+        .DontSerializeDefault();
     registrar.BaseClassParameter("last_partition_status", &TThis::LastPartitionStatus)
         .Default();
     registrar.BaseClassParameter("current_job_id", &TThis::CurrentJobId)
@@ -1358,11 +1439,23 @@ void TDynamicPartitionSpec::Register(TRegistrar registrar)
 {
     registrar.Parameter("finish_after_current_epoch", &TThis::FinishAfterCurrentEpoch)
         .Default(false);
+    registrar.Parameter("blocked_output_streams", &TThis::BlockedOutputStreams)
+        .Default();
+    registrar.Parameter("availability_group_unavailable", &TThis::AvailabilityGroupUnavailable)
+        .Default(false);
+    registrar.Parameter("active_source", &TThis::ActiveSource)
+        .Default();
     registrar.Parameter("computation_partition_spec", &TThis::ComputationPartitionSpec)
         .Default();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+void TPartitionEphemeralState::ClearGracefulRebalance()
+{
+    PendingGracefulRebalanceWorkerAddress.reset();
+    DynamicPartitionSpec->FinishAfterCurrentEpoch = false;
+}
 
 void TPartitionEphemeralState::Register(TRegistrar registrar)
 {
@@ -1441,6 +1534,10 @@ void TFlowEphemeralState::Register(TRegistrar registrar)
         .DefaultNew();
     registrar.Parameter("pipeline_path", &TThis::PipelinePath)
         .Default();
+    registrar.Parameter("key_count_partitioning_blocked_computations", &TThis::KeyCountPartitioningBlockedComputations)
+        .Default();
+    registrar.Parameter("key_count_partitioning", &TThis::KeyCountPartitioning)
+        .Default();
     registrar.Parameter("traverse_uncovered_computations", &TThis::TraverseUncoveredComputations)
         .Default();
     registrar.Parameter("lineage_ratios", &TThis::LineageRatios)
@@ -1509,6 +1606,9 @@ void TFlowState::Register(TRegistrar registrar)
 
     registrar.Parameter("traverse_data", &TThis::TraverseData)
         .DefaultNew();
+    registrar.Parameter("progress", &TThis::Progress)
+        .Default()
+        .DontSerializeDefault();
 
     registrar.Parameter("job_manager_state", &TThis::JobManagerState)
         .DefaultNew();
@@ -1518,6 +1618,9 @@ void TFlowState::Register(TRegistrar registrar)
 
     registrar.Parameter("speed_statistics", &TThis::SpeedStatistics)
         .Default();
+
+    registrar.Parameter("watermark_history", &TThis::WatermarkHistory)
+        .DefaultNew();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1554,7 +1657,8 @@ TFlowViewPtr TFlowView::LoadFromNode(const NYTree::INodePtr& node, TPersistedSta
     auto layoutMap = layoutNode->AsMap();
     auto partitionsNode = layoutMap->FindChild("partitions");
     auto jobsNode = layoutMap->FindChild("jobs");
-    if (!partitionsNode && !jobsNode) {
+    auto resourcesNode = layoutMap->FindChild("resource_instances");
+    if (!partitionsNode && !jobsNode && !resourcesNode) {
         return flowView;
     }
 
@@ -1572,6 +1676,11 @@ TFlowViewPtr TFlowView::LoadFromNode(const NYTree::INodePtr& node, TPersistedSta
             // CreatePartition() forbids a pre-linked job; CreateJob() below restores the link.
             partition->CurrentJobId.reset();
             layout->CreatePartition(std::move(partition));
+        }
+    }
+    if (resourcesNode) {
+        for (auto& [instanceId, instance] : ConvertTo<THashMap<TResourceInstanceId, TResourceInstancePtr>>(resourcesNode)) {
+            layout->ResourceInstances.emplace(instanceId, std::move(instance));
         }
     }
     if (jobsNode) {
@@ -1738,6 +1847,16 @@ void TFlowViewKeeper::SetSpecs(
         copy->Feedback = New<TFlowFeedback>();
     }
     std::swap(copy, FlowView_);
+}
+
+TFlowViewPtr TFlowViewKeeper::TryGetFlowView() const
+{
+    auto guard = Guard(Lock_);
+    if (!FlowView_ || !CachedYsonString_ || !CachedYsonIndex_ || !CachedCompressedFlowView_) {
+        return nullptr;
+    }
+
+    return FlowView_;
 }
 
 TFlowViewPtr TFlowViewKeeper::GetFlowView() const

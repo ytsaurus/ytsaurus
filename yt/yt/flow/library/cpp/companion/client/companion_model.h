@@ -85,7 +85,7 @@ struct TStateItem
 template <typename TStatePayload>
 struct TStateHolder
 {
-    std::string StateName;
+    TStateName StateName;
     std::vector<TStateItem<TStatePayload>> StateItems;
     NTableClient::TTableSchemaPtr Schema;
     //! Wire format of the item payloads; non-default formats are gated by the
@@ -98,7 +98,8 @@ struct TStateHolder
 struct TStreamWatermark
 {
     TStreamId StreamId;
-    TSystemTimestamp Watermark;
+    TSystemTimestamp EventWatermark;
+    TSystemTimestamp SystemWatermark;
 };
 
 struct TNewTimer
@@ -116,20 +117,27 @@ struct TCompanionProcessRequest
     std::vector<TInputMessageConstPtr> Messages;
     std::vector<TInputTimerConstPtr> Timers;
     std::vector<TInputVisitConstPtr> Visits;
-    THashMap<std::string, TStateHolder<std::string>> InternalStates;
+    THashMap<TStateName, TStateHolder<std::string>> InternalStates;
     //! External state payloads are pre-encoded by ICompanionStateAdapter; the wire
     //! carries them verbatim, and the ref travels uncopied to the serializer.
-    THashMap<std::string, TStateHolder<TSharedRef>> ExternalStates;
+    THashMap<TStateName, TStateHolder<TSharedRef>> ExternalStates;
     //! Read-only external state joined from another computation. Sent in the request only;
     //! never written back.
-    THashMap<std::string, TStateHolder<TSharedRef>> JoinedExternalStates;
+    THashMap<TStateName, TStateHolder<TSharedRef>> JoinedExternalStates;
     std::vector<TStreamWatermark> Watermarks;
+    //! The epoch snapshot used to serialize alignment group watermarks.
+    TWatermarkStatePtr WatermarkState;
     // Flag indicating that companion client should send JobInfo along with request.
     bool SendJobInfo{};
     TComputationSpecPtr ComputationSpec;
     TDynamicComputationSpecPtr DynamicComputationSpec;
     //! Exact direct and transitive resources hosted in the companion.
     std::vector<TCompanionResourceInstanceReference> CompanionResources;
+    //! Partition the job serves; travels in the job info.
+    std::optional<TPartitionId> PartitionId;
+    //! Epoch timestamp and sequence number exposed through the companion runtime context.
+    std::optional<TSystemTimestamp> CurrentTimestamp;
+    std::optional<TUniqueSeqNo> EpochUniqueSeqNo;
     // StreamSpecs for JobInfo publishing.
     TStreamSpecsPtr JobStreamSpecs;
     // StreamSpecs for streams overriding at source computations.
@@ -211,6 +219,8 @@ struct TCompanionPutJobRequest
     TStreamSpecsPtr JobStreamSpecs;
     //! Exact direct and transitive resources hosted in the companion.
     std::vector<TCompanionResourceInstanceReference> CompanionResources;
+    //! Partition the job serves.
+    std::optional<TPartitionId> PartitionId;
 };
 
 DEFINE_REFCOUNTED_TYPE(TCompanionPutJobRequest);

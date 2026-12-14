@@ -1,9 +1,11 @@
 #include "composite_node.h"
 
 #include "helpers.h"
+#include "serialize.h"
 
 #include <yt/yt/server/master/cell_master/config.h>
 #include <yt/yt/server/master/cell_master/config_manager.h>
+#include <yt/yt/server/master/cell_master/serialize.h>
 
 #include <yt/yt/server/master/chaos_server/chaos_cell_bundle.h>
 #include <yt/yt/server/master/chaos_server/chaos_manager.h>
@@ -15,6 +17,9 @@
 #include <yt/yt/server/master/chunk_server/config.h>
 
 #include <yt/yt/server/lib/misc/interned_attributes.h>
+
+#include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NCypressServer {
 
@@ -28,54 +33,43 @@ using namespace NYTree;
 ////////////////////////////////////////////////////////////////////////////////
 
 template <bool Transient>
-void TCompositeCypressNode::TAttributes<Transient>::Persist(const NCellMaster::TPersistenceContext& context)
-    requires (!Transient)
+void TCompositeCypressNode::TAttributes<Transient>::LoadOptimizeFor(NCellMaster::TLoadContext& context)
 {
-    using NCellMaster::EMasterReign;
-    using NYT::Persist;
-
-    Persist(context, CompressionCodec);
-    Persist(context, ErasureCodec);
-    Persist(context, HunkErasureCodec);
-    Persist(context, EnableStripedErasure);
-    Persist(context, ReplicationFactor);
-    Persist(context, Vital);
-    Persist(context, Atomicity);
-    Persist(context, CommitOrdering);
-    Persist(context, InMemoryMode);
-    // COMPAT(cherepashka)
-    if (context.IsLoad() && context.GetVersion() < NCellMaster::EMasterReign::ReduceSchemaModeAndOptimizeFor) {
-        auto compatOptimizeFor = Load<TVersionedBuiltinAttribute<NTableClient::ECompatOptimizeFor>>(context);
-        if (compatOptimizeFor.IsNull()) {
-            OptimizeFor.Reset();
-        } else if (compatOptimizeFor.IsTombstoned()) {
-            OptimizeFor.Remove();
-        } else if (compatOptimizeFor.IsSet()) {
-            auto optimizeFor = compatOptimizeFor.ToOptional();
-            YT_VERIFY(optimizeFor);
-            OptimizeFor.Set(CheckedEnumCast<NTableClient::EOptimizeFor>(*optimizeFor));
-        }
-    } else {
-        Persist(context, OptimizeFor);
+    if (context.GetVersion() >= EMasterReign::ReduceSchemaModeAndOptimizeFor) {
+        NYT::Load(context, OptimizeFor);
+        return;
     }
-    Persist(context, ProfilingMode);
-    Persist(context, ProfilingTag);
-    Persist(context, ChunkMergerMode);
-    Persist(context, PrimaryMediumIndex);
-    Persist(context, Media);
-    Persist(context, TabletCellBundle);
-    Persist(context, ChaosCellBundle);
-    Persist(context, HunkMedia);
-    Persist(context, HunkPrimaryMediumIndex);
+    auto compatOptimizeFor = NYT::Load<TVersionedBuiltinAttribute<NTableClient::ECompatOptimizeFor>>(context);
+    if (compatOptimizeFor.IsNull()) {
+        OptimizeFor.Reset();
+    } else if (compatOptimizeFor.IsTombstoned()) {
+        OptimizeFor.Remove();
+    } else if (compatOptimizeFor.IsSet()) {
+        auto optimizeFor = compatOptimizeFor.ToOptional();
+        YT_VERIFY(optimizeFor);
+        OptimizeFor.Set(CheckedEnumCast<NTableClient::EOptimizeFor>(*optimizeFor));
+    }
 }
 
 template <bool Transient>
-void TCompositeCypressNode::TAttributes<Transient>::Persist(const NCypressServer::TCopyPersistenceContext& context)
+void TCompositeCypressNode::TAttributes<Transient>::Save(TSerializeNodeContext& context) const
     requires Transient
 {
-    using NYT::Persist;
+    using NYT::Save;
 #define XX(FieldName, AttributeKey) \
-    Persist(context, FieldName);
+    Save(context, FieldName);
+
+    FOR_EACH_INHERITABLE_ATTRIBUTE(XX);
+#undef XX
+}
+
+template <bool Transient>
+void TCompositeCypressNode::TAttributes<Transient>::Load(TMaterializeNodeContext& context)
+    requires Transient
+{
+    using NYT::Load;
+#define XX(FieldName, AttributeKey) \
+    Load(context, FieldName);
 
     FOR_EACH_INHERITABLE_ATTRIBUTE(XX);
 #undef XX
@@ -127,33 +121,29 @@ TCompositeCypressNode::TAttributes<Transient>::Clone() const
     return result;
 }
 
+PHOENIX_DEFINE_TEMPLATE_TYPE(TCompositeCypressNode::TAttributes, (false));
+
+////////////////////////////////////////////////////////////////////////////////
+
 template struct TCompositeCypressNode::TAttributes<true>;
 template struct TCompositeCypressNode::TAttributes<false>;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TCompositeCypressNode::Save(NCellMaster::TSaveContext& context) const
+void TCompositeCypressNode::RegisterMetadata(auto&& registrar)
 {
-    TCypressNode::Save(context);
+    registrar.template BaseType<TCypressNode>();
 
-    using NYT::Save;
-    TUniquePtrSerializer<>::Save(context, Attributes_);
-}
-
-void TCompositeCypressNode::Load(NCellMaster::TLoadContext& context)
-{
-    TCypressNode::Load(context);
-
-    using NYT::Load;
-    TUniquePtrSerializer<>::Load(context, Attributes_);
+    PHOENIX_REGISTER_FIELD(1, InheritableAttributes_,
+        .template Serializer<TUniquePtrSerializer<>>());
 }
 
 bool TCompositeCypressNode::HasInheritableAttributes() const
 {
     auto* node = this;
     for (;;) {
-        if (node->Attributes_) {
-            YT_ASSERT(!node->Attributes_->AreEmpty());
+        if (node->InheritableAttributes_) {
+            YT_ASSERT(!node->InheritableAttributes_->AreEmpty());
             return true;
         }
         auto* originator = node->GetOriginator();
@@ -167,7 +157,7 @@ bool TCompositeCypressNode::HasInheritableAttributes() const
 
 const TCompositeCypressNode::TPersistentAttributes* TCompositeCypressNode::FindAttributes() const
 {
-    return Attributes_.get();
+    return InheritableAttributes_.get();
 }
 
 bool TCompositeCypressNode::CompareInheritableAttributes(
@@ -241,11 +231,11 @@ void TCompositeCypressNode::FillInheritableAttributes(TTransientAttributes* attr
 void TCompositeCypressNode::SetAttributes(const TPersistentAttributes* attributes)
 {
     if (!attributes || attributes->AreEmpty()) {
-        Attributes_.reset();
-    } else if (Attributes_) {
-        *Attributes_ = attributes->Clone();
+        InheritableAttributes_.reset();
+    } else if (InheritableAttributes_) {
+        *InheritableAttributes_ = attributes->Clone();
     } else {
-        Attributes_ = std::make_unique<TPersistentAttributes>(attributes->Clone());
+        InheritableAttributes_ = std::make_unique<TPersistentAttributes>(attributes->Clone());
     }
 }
 
@@ -262,22 +252,27 @@ void TCompositeCypressNode::MergeAttributesFrom(const TCompositeCypressNode* bra
         return;
     }
 
-    if (!Attributes_) {
+    if (!InheritableAttributes_) {
         SetAttributes(attributes);
         return;
     }
 
 #define XX(FieldName, AttributeKey) \
-    Attributes_->FieldName.Merge(attributes->FieldName, IsTrunk());
+    InheritableAttributes_->FieldName.Merge(attributes->FieldName, IsTrunk());
 
     FOR_EACH_INHERITABLE_ATTRIBUTE(XX)
 #undef XX
 }
 
+PHOENIX_DEFINE_TYPE(TCompositeCypressNode);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TCompositeCypressNode);
+
+////////////////////////////////////////////////////////////////////////////////
+
 #define XX(FieldName, AttributeKey) \
 const decltype(std::declval<TCompositeCypressNode::TPersistentAttributes>().FieldName)* TCompositeCypressNode::DoTryGet##FieldName() const \
 { \
-    return Attributes_ ? &Attributes_->FieldName : nullptr; \
+    return InheritableAttributes_ ? &InheritableAttributes_->FieldName : nullptr; \
 } \
 \
 auto TCompositeCypressNode::TryGet##FieldName() const -> std::optional<TRawVersionedBuiltinAttributeType<T##FieldName>> \
@@ -293,26 +288,26 @@ bool TCompositeCypressNode::Has##FieldName() const \
 \
 void TCompositeCypressNode::Set##FieldName(TCompositeCypressNode::T##FieldName value) \
 { \
-    if (!Attributes_) { \
-        Attributes_ = std::make_unique<TPersistentAttributes>(); \
+    if (!InheritableAttributes_) { \
+        InheritableAttributes_ = std::make_unique<TPersistentAttributes>(); \
     } \
-    Attributes_->FieldName.Set(std::move(value)); \
+    InheritableAttributes_->FieldName.Set(std::move(value)); \
 } \
 \
 void TCompositeCypressNode::Remove##FieldName() \
 { \
-    if (!Attributes_) { \
+    if (!InheritableAttributes_) { \
         return; \
     } \
 \
     if (IsTrunk()) { \
-        Attributes_->FieldName.Reset(); \
+        InheritableAttributes_->FieldName.Reset(); \
     } else { \
-        Attributes_->FieldName.Remove(); \
+        InheritableAttributes_->FieldName.Remove(); \
     } \
 \
-    if (Attributes_->AreEmpty()) { \
-        Attributes_.reset(); \
+    if (InheritableAttributes_->AreEmpty()) { \
+        InheritableAttributes_.reset(); \
     } \
 }
 
@@ -576,7 +571,6 @@ const TCompositeCypressNode::TTransientAttributes& TInheritedAttributeDictionary
 {
     return InheritedAttributes_;
 }
-
 
 TInheritedAttributeDictionaryPtr TInheritedAttributeDictionary::ToNonTransferableView() const
 {

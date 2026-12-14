@@ -123,6 +123,9 @@ def check_removed_account():
 
 # COMPAT(theevilbird): Remove after 25.4.
 def check_hierarchical_accounts_25_4():
+    accounts = ls("//sys/accounts")
+    assert "chunk_wise_accounting_migration" in accounts
+
     create_account("b1")
     create_account("b2")
     create_account("b11", "b1")
@@ -152,7 +155,6 @@ def check_hierarchical_accounts_25_4():
         "sys",
         "tmp",
         "intermediate",
-        "chunk_wise_accounting_migration",
         "b1",
         "b2",
     ]:
@@ -161,6 +163,9 @@ def check_hierarchical_accounts_25_4():
     for account in ["b11", "b21", "root"]:
         assert account in accounts
         assert account not in topmost_accounts
+
+    assert "chunk_wise_accounting_migration" not in accounts
+    assert "chunk_wise_accounting_migration" not in topmost_accounts
 
     # Check invariants in master will catch /sys/account_tree ref counter mismatch on load.
 
@@ -217,7 +222,6 @@ def check_hierarchical_accounts():
         "sys",
         "tmp",
         "intermediate",
-        "chunk_wise_accounting_migration",
         "b1",
         "b2",
     ]:
@@ -226,6 +230,9 @@ def check_hierarchical_accounts():
     for account in ["b11", "b21", "root"]:
         assert account in accounts
         assert account not in topmost_accounts
+
+    assert "chunk_wise_accounting_migration" not in accounts
+    assert "chunk_wise_accounting_migration" not in topmost_accounts
 
     # Check invariants in master will catch /sys/account_tree ref counter mismatch on load.
 

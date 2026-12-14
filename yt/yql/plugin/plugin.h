@@ -4,7 +4,9 @@
 
 #include <yt/yt/ytlib/yql_client/public.h>
 
-#include <yt/yt/core/ytree/public.h>
+#include <yt/yt/core/ytree/helpers.h>
+
+#include <yt/yt/library/profiling/sensor.h>
 
 #include <library/cpp/logger/log.h>
 
@@ -44,6 +46,8 @@ struct TYqlNativePluginOptions
 
     THolder<TLogBackend> LogBackend;
 
+    NProfiling::TProfiler DqProfiler;
+
     bool StartDqManager;
     bool EnableClique = false;
 };
@@ -64,10 +68,12 @@ struct TQueryResult
     std::optional<TString> Plan;
     std::optional<TString> Statistics;
     std::optional<TString> Progress;
+    std::optional<bool> ProgressTruncated;
     std::optional<TString> TaskInfo;
     std::optional<TString> Ast;
 
-    std::optional<ui32> Revision;
+    std::optional<ui32> MainRevision;
+    std::optional<ui32> ProgressRevision;
 
     //! YSON representation of a YT error.
     std::optional<TString> YsonError;
@@ -106,6 +112,22 @@ struct TGetDeclaredParametersInfoResult
     std::optional<TString> YsonParameters;
 };
 
+struct TProgressOptions
+{
+    std::optional<ui32> MainRevision;
+    std::optional<ui32> ProgressRevision;
+};
+
+struct TUserContext
+{
+    TString User;
+    std::vector<TString> Groups;
+    std::vector<TString> Tags;
+    NYTree::IAttributeDictionaryPtr Attributes = NYTree::CreateEphemeralAttributes();
+
+    bool IsExternal() const;
+    bool IsRobot() const;
+};
 
 //! This interface encapsulates YT <-> YQL integration.
 /*!
@@ -117,6 +139,7 @@ struct IYqlPlugin
 
     virtual TClustersResult GetUsedClusters(
         TQueryId queryId,
+        TUserContext userContext,
         TString queryText,
         NYson::TYsonString settings,
         std::vector<TQueryFile> files) = 0;
@@ -126,7 +149,7 @@ struct IYqlPlugin
 
     virtual TQueryResult Run(
         TQueryId queryId,
-        TString user,
+        TUserContext userContext,
         TString queryIdentityToken,
         NYson::TYsonString credentials,
         TString queryText,
@@ -135,7 +158,7 @@ struct IYqlPlugin
         int executeMode,
         NYqlClient::EQueryType queryType) = 0;
 
-    virtual TQueryResult GetProgress(TQueryId queryId, std::optional<ui32> revision) = 0;
+    virtual TQueryResult GetProgress(TQueryId queryId, TProgressOptions progressOptions) = 0;
 
     virtual TAbortResult Abort(TQueryId queryId) = 0;
 
@@ -145,7 +168,7 @@ struct IYqlPlugin
 
     virtual TGetDeclaredParametersInfoResult GetDeclaredParametersInfo(
         TQueryId queryId,
-        TString user,
+        TUserContext userContext,
         TString queryIdentityToken,
         TString queryText,
         NYson::TYsonString settings,

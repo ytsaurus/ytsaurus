@@ -3,6 +3,7 @@
 #include "public.h"
 
 #include "key.h"
+#include "spec.h"
 
 #include <yt/yt/flow/library/cpp/misc/two_level_cache.h>
 
@@ -12,15 +13,15 @@ namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-// Keep one namespace's immutable hash off another namespace's refcount cache line.
-struct alignas(CacheLineSize) TStateCacheNamespace
+struct TStateCacheNamespace
     : public TRefCounted
 {
     const TJobId JobId;
-    const std::string Name;
-    const size_t Hash;
+    const TStateName Name;
+    // Keep the immutable hash on a separate cache line from the refcount.
+    alignas(CacheLineSize) const size_t Hash;
 
-    TStateCacheNamespace(TJobId jobId, std::string name);
+    TStateCacheNamespace(TJobId jobId, TStateName name);
 };
 
 DEFINE_REFCOUNTED_TYPE(TStateCacheNamespace);
@@ -31,7 +32,7 @@ struct TStateCacheKey
     std::optional<TKey> Key;
 
     TStateCacheKey();
-    TStateCacheKey(TJobId jobId, std::optional<TKey> key, std::string name);
+    TStateCacheKey(TJobId jobId, std::optional<TKey> key, TStateName name);
     TStateCacheKey(TStateCacheNamespacePtr cacheNamespace, std::optional<TKey> key);
 
     bool operator==(const TStateCacheKey& other) const;
@@ -71,7 +72,10 @@ class TStateCache
     : public NCache::TTwoLevelCache<TStateCacheKey, IStateCacheValue>
 {
 public:
-    TStateCache(TDynamicStateCacheSpecPtr dynamicSpec, NProfiling::TProfiler profiler);
+    TStateCache(
+        TDynamicStateCacheSpecPtr dynamicSpec,
+        NProfiling::TProfiler profiler,
+        TStateCacheConfigPtr config = New<TStateCacheConfig>());
     using NCache::TTwoLevelCache<TStateCacheKey, IStateCacheValue>::Reconfigure;
 
     void Reconfigure(TDynamicStateCacheSpecPtr dynamicSpec);
@@ -131,13 +135,13 @@ public:
         bool Extracted_ = false;
     };
 
-    using TJobStateCacheKey = std::pair<std::optional<TKey>, std::string>;
+    using TJobStateCacheKey = std::pair<std::optional<TKey>, TStateName>;
 
     TJobStateCache(TJobId jobId, TStateCachePtr stateCache, NProfiling::TProfiler profiler);
 
     void Insert(const TJobStateCacheKey& key, IStateCacheValuePtr value);
     IStateCacheValuePtr Extract(const TJobStateCacheKey& key);
-    TJobNamedStateCachePtr WithName(const std::string& name);
+    TJobNamedStateCachePtr WithName(const TStateName& name);
     NProfiling::TProfiler GetProfiler() const;
 
 private:
@@ -153,10 +157,10 @@ private:
         TMetricsPtr Metrics;
     };
 
-    THashMap<std::string, TNamedContext> Contexts_;
+    THashMap<TStateName, TNamedContext> Contexts_;
 
 private:
-    const TNamedContext& GetContext(const std::string& name);
+    const TNamedContext& GetContext(const TStateName& name);
     void Insert(const std::optional<TKey>& key, const TNamedContext& context, IStateCacheValuePtr value);
     IStateCacheValuePtr Extract(const std::optional<TKey>& key, const TNamedContext& context);
 };
@@ -169,7 +173,7 @@ class TJobNamedStateCache
     : public TRefCounted
 {
 public:
-    TJobNamedStateCache(TJobStateCachePtr jobStateCache, std::string name);
+    TJobNamedStateCache(TJobStateCachePtr jobStateCache, TStateName name);
 
     void Insert(const std::optional<TKey>& key, IStateCacheValuePtr value);
     IStateCacheValuePtr Extract(const std::optional<TKey>& key);
@@ -222,6 +226,7 @@ public:
 
     std::optional<std::pair<IStateCacheValuePtr, TCookie>> Extract(const std::optional<TKey>& key);
 
+    bool IsEnabled() const;
     void Reconfigure(TDynamicExpiringJobNamedStateCacheSpecPtr dynamicSpec);
 
 private:

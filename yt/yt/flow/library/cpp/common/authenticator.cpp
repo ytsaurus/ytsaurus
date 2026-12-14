@@ -1,11 +1,13 @@
 #include "authenticator.h"
 #include "internal_urls.h"
+#include "job_proxy_client.h"
 #include "private.h"
 
 #include <yt/yt/flow/library/cpp/client/authentication.h>
 #include <yt/yt/flow/library/cpp/client/public.h>
 
 #include <yt/yt/library/tvm/service/config.h>
+#include <yt/yt/library/tvm/service/tvm_manager.h>
 #include <yt/yt/library/tvm/service/tvm_service.h>
 #include <yt/yt/library/tvm/tvm_base.h>
 
@@ -15,6 +17,7 @@
 #include <yt/yt/library/signature/validation/signature_validator.h>
 
 #include <yt/yt/client/api/client.h>
+#include <yt/yt/client/api/connection.h>
 #include <yt/yt/client/api/rpc_proxy/connection.h>
 #include <yt/yt/client/cache/cache.h>
 #include <yt/yt/client/cache/config.h>
@@ -497,16 +500,31 @@ public:
         , NodeInfo_(std::move(nodeInfo))
         , ClientsCacheConfig_(std::move(clientsCacheConfig))
     {
-        // Interpret missing TVM ID environment variable as just not configured TVM.
-        tvmConfig = CloneYsonStruct(tvmConfig);
-        if (tvmConfig->ClientSelfIdEnv.has_value() && GetEnv(std::string(*tvmConfig->ClientSelfIdEnv)).empty()) {
-            tvmConfig->ClientSelfIdEnv = std::nullopt;
+        if (!tvmConfig) {
+            TvmService_ = TTvmManager::Get()->TryGetDynamicTvmService();
         }
-        if (tvmConfig->GetClientSelfId()) {
-            TvmService_ = CreateDynamicTvmService(tvmConfig, TProfiler("", "yt.flow"));
-        } else {
-            YT_TLOG_INFO("TVM is not configured");
-            TvmService_ = nullptr;
+
+        if (!TvmService_) {
+            if (tvmConfig) {
+                tvmConfig = CloneYsonStruct(tvmConfig);
+            } else {
+                tvmConfig = New<TTvmServiceConfig>();
+                tvmConfig->ClientSelfIdEnv = "TVM_ID";
+                tvmConfig->ClientSelfSecretEnv = "TVM_SECRET";
+                tvmConfig->ClientEnableServiceTicketFetching = true;
+                tvmConfig->ClientEnableServiceTicketChecking = true;
+                tvmConfig->ClientDstMap = GetDefaultTvmAliases();
+                tvmConfig->EnableTicketParseCache = true;
+            }
+
+            if (tvmConfig->ClientSelfIdEnv && GetEnv(TString(*tvmConfig->ClientSelfIdEnv)).empty()) {
+                tvmConfig->ClientSelfIdEnv = std::nullopt;
+            }
+            if (tvmConfig->GetClientSelfId()) {
+                TvmService_ = CreateDynamicTvmService(tvmConfig, TProfiler("", "yt.flow"));
+            } else {
+                YT_TLOG_INFO("TVM is not configured");
+            }
         }
 
         ClientOptions_ = NApi::GetClientOptionsFromEnvStatic();
@@ -515,11 +533,12 @@ public:
             HmacTicketAuth_ = New<THmacTicketAuth>(Format("%v,%v", PipelinePath_, *ClientOptions_.Token));
         } else {
             THROW_ERROR_EXCEPTION_UNLESS(TvmService_, "TVM or OAUTH authentication must be configured");
+            tvmConfig = TvmService_->GetConfig();
             ClientOptions_ = NApi::TClientOptions::FromServiceTicketAuth(NAuth::CreateServiceTicketAuth(TvmService_, std::string{YTTvmAlias}));
             ClientOptions_.UserTag = Format("%v:%v", PipelinePath_.GetCluster().value(), PipelinePath_.GetPath());
             YT_TLOG_INFO("Using TVM for interacting with YT")
                 .With("SelfTvmId", TvmService_->TryGetSelfTvmId())
-                .With("YTTvmId", tvmConfig->ClientDstMap.at(std::string{YTTvmAlias}));
+                .With("YTTvmId", GetOrCrash(tvmConfig->ClientDstMap, std::string{YTTvmAlias}));
 
             HmacTicketAuth_ = New<THmacTicketAuth>(Format("%v,%v", PipelinePath_, tvmConfig->GetClientSelfSecret().value()));
         }
@@ -556,7 +575,13 @@ public:
     {
         YT_VERIFY(NodeInfo_);
 
-        Connection_ = NApi::NRpcProxy::CreateConnection(BuildConnectionConfig());
+        auto connection = NApi::NRpcProxy::CreateConnection(BuildConnectionConfig());
+        Connection_ = GetJobProxyClient(
+            connection->CreateClient(ClientOptions_),
+            *PipelinePath_.GetCluster(),
+            GetEnv("YT_FLOW_JOB_PROXY_CLUSTER"),
+            GetEnv("YT_JOB_PROXY_SOCKET_PATH"))
+            ->GetConnection();
         auto client = Connection_->CreateClient(ClientOptions_);
 
         auto pipelineObjectId = FetchPipelineObjectId(client);

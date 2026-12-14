@@ -29,6 +29,7 @@ public:
 
     bool IsEmpty() const;
     bool IsDowned(NElection::TCellId cellId) const;
+
 private:
     using TExpirationListType = std::list<std::pair<TInstant, NElection::TCellId>>;
 

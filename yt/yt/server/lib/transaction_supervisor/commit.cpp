@@ -57,7 +57,7 @@ TCommit::TCommit(
     bool inheritCommitTimestamp,
     NApi::ETransactionCoordinatorPrepareMode coordinatorPrepareMode,
     NApi::ETransactionCoordinatorCommitMode coordinatorCommitMode,
-    TStrongOrderingTagsMap strongOrderingTags,
+    TCellIdToStrongOrderingTagList strongOrderingTags,
     TTimestamp maxAllowedCommitTimestamp,
     NRpc::TAuthenticationIdentity identity)
     : TransactionId_(transactionId)
@@ -120,9 +120,9 @@ void TCommit::Save(TSaveContext& context) const
     Save(context, CoordinatorPrepareMode_);
     Save(context, CoordinatorCommitMode_);
     Save(context, MaxAllowedCommitTimestamp_);
-    Save(context, AuthenticationIdentity_.User);
-    Save(context, AuthenticationIdentity_.UserTag);
+    Save(context, AuthenticationIdentity_);
     Save(context, StrongOrderingTags_);
+    Save(context, CausalTime_);
 }
 
 void TCommit::Load(TLoadContext& context)
@@ -158,8 +158,7 @@ void TCommit::Load(TLoadContext& context)
     Load(context, CoordinatorPrepareMode_);
     Load(context, CoordinatorCommitMode_);
     Load(context, MaxAllowedCommitTimestamp_);
-    Load(context, AuthenticationIdentity_.User);
-    Load(context, AuthenticationIdentity_.UserTag);
+    Load(context, AuthenticationIdentity_);
 
     // COMPAT(h0pless): StrongOrderingTags.
     if (ETransactionSupervisorReign::Sequencer <= contextVersion && contextVersion < ETransactionSupervisorReign::StrongOrderingTags) {
@@ -169,6 +168,10 @@ void TCommit::Load(TLoadContext& context)
     // COMPAT(h0pless): StrongOrderingTags.
     if (contextVersion >= ETransactionSupervisorReign::StrongOrderingTags) {
         Load(context, StrongOrderingTags_);
+    }
+
+    if (contextVersion >= ETransactionSupervisorReign::CausalTimestamps) {
+        Load(context, CausalTime_);
     }
 }
 
@@ -205,6 +208,8 @@ void TCommit::BuildOrchidYson(IYsonConsumer* consumer) const
                 })
             .Item("transient_state").Value(TransientState_)
             .Item("persistent_state").Value(PersistentState_)
+            .Item("causal_time").Value(CausalTime_)
+            .Item("causal_dependency").Value(CausalDependency_)
             .Item("responded_cell_ids").Value(RespondedCellIds_)
             .Item("strong_ordering_tags").DoMapFor(
                 StrongOrderingTags_,
@@ -228,6 +233,18 @@ std::vector<std::string> TCommit::GetStrongOrderingTagsForCell(TCellId cellId) c
     }
 
     return it->second;
+}
+
+void TCommit::AddStrongOrderingTagsForCell(const THashSet<std::string>& tags, TCellId cellId)
+{
+    if (tags.empty()) {
+        return;
+    }
+
+    std::ranges::move(
+        tags,
+        std::back_inserter(StrongOrderingTags_[cellId]));
+    SortUnique(StrongOrderingTags_[cellId]);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

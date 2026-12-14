@@ -7,6 +7,9 @@
 
 #include <yt/yt/client/object_client/public.h>
 
+#include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
+
 namespace NYT::NCellMaster {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -39,10 +42,6 @@ public:
 
     void Clear();
 
-    void Load(TLoadContext& context);
-
-    void Save(TSaveContext& context) const;
-
     void HydraApplyMulticellStatisticsUpdate(NProto::TReqSetCellStatistics* request);
 
     void HydraApplyMulticellStatisticsUpdate(NProto::TReqSetMulticellStatistics* request);
@@ -64,6 +63,9 @@ private:
     NProto::TReqSetCellStatistics GetClusterCellStatistics();
 
     void RecomputeClusterCellStatistics();
+
+    PHOENIX_DECLARE_TYPE(TMulticellNodeStatistics, 0x063732b1);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TMulticellNodeStatistics);
 };
 
 static_assert(CMulticellStatisticsValue<TMulticellNodeStatistics>);

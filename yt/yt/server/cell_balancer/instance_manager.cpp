@@ -11,6 +11,7 @@
 namespace NYT::NCellBalancer {
 
 using namespace NBundleControllerClient;
+using namespace NYTree;
 using namespace NYson;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -131,19 +132,18 @@ void TInstanceManager::ManageInstances()
     }
 }
 
-bool TInstanceManager::IsResourceUsageExceeded(const TInstanceResourcesPtr& usage, const TResourceQuotaPtr& quota)
+bool TInstanceManager::IsResourceQuotaExceeded(const TInstanceResourcesPtr& usage, const TInstanceResourcesPtr& quota)
 {
-    if (!quota) {
-        return false;
-    }
+    YT_VERIFY(usage);
+    YT_VERIFY(quota);
 
     // In order to support clusters without network limits enabled
     // we check network quotas only if they are explicitly set for bundle.
-    if (quota->Network > 0 && usage->NetBytes.value_or(0) > quota->Network) {
+    if (quota->NetBytes && usage->NetBytes.value_or(0) > *quota->NetBytes) {
         return true;
     }
 
-    return usage->Vcpu > quota->Vcpu() || usage->Memory > quota->Memory;
+    return usage->Vcpu > quota->Vcpu || usage->Memory > quota->Memory;
 }
 
 int TInstanceManager::GetAllocationCountInDataCenter(
@@ -178,17 +178,34 @@ bool TInstanceManager::CheckInstanceCountLimitReached(
     return false;
 }
 
-bool TInstanceManager::CheckResourceUsageExceeded(const TResourceQuotaPtr& resourceQuota)
+bool TInstanceManager::CheckResourceQuotaExceeded(const std::string& dataCenterName)
 {
-    const auto& resourceUsage = GetOrCrash(Input_.BundleResourceTarget, BundleName_);
-    if (IsResourceUsageExceeded(resourceUsage, resourceQuota)) {
+    auto it = Input_.BundleResourceQuotaPerDataCenter.find(BundleName_);
+    if (it == Input_.BundleResourceQuotaPerDataCenter.end()) {
+        return false;
+    }
+
+    auto resourceQuota = GetOrDefault(it->second, dataCenterName);
+    if (!resourceQuota) {
+        resourceQuota = New<TInstanceResources>();
+        resourceQuota->Vcpu = 0;
+        resourceQuota->Memory = 0;
+        resourceQuota->NetBytes = 0;
+    }
+
+    const auto& resourceUsage = GetOrCrash(
+        GetOrCrash(Input_.BundleResourceTargetPerDataCenter, BundleName_),
+        dataCenterName);
+
+    if (IsResourceQuotaExceeded(resourceUsage, resourceQuota)) {
         YT_TLOG_WARNING("Bundle resource usage exceeded quota")
+            .With("DataCenter", dataCenterName)
             .WithFormat(
                 "ResourceQuota",
                 "{Vcpu: %v, Memory: %v, NetworkBytes: %v}",
-                resourceQuota->Vcpu(),
+                resourceQuota->Vcpu,
                 resourceQuota->Memory,
-                resourceQuota->Network)
+                resourceQuota->NetBytes)
             .WithFormat(
                 "ResourceUsage",
                 "{Vcpu: %v, Memory: %v, NetworkBytes: %v}",
@@ -199,14 +216,16 @@ bool TInstanceManager::CheckResourceUsageExceeded(const TResourceQuotaPtr& resou
         Mutations_->AlertsToFire.push_back(TAlert{
             .Id = "bundle_resource_quota_exceeded",
             .BundleName = BundleName_,
-            .Description = Format("Cannot allocate new %v instance for bundle %v. "
+            .DataCenter = dataCenterName,
+            .Description = Format("Cannot allocate new %v instance for bundle %v in data center %v. "
                 "ResourceQuota: {Vcpu: %v, Memory: %v, NetworkBytes: %v}, "
                 "ResourceUsage: {Vcpu: %v, Memory: %v, NetworkBytes: %v}",
                 Adapter_->GetInstanceType(),
                 BundleName_,
-                resourceQuota->Vcpu(),
+                dataCenterName,
+                resourceQuota->Vcpu,
                 resourceQuota->Memory,
-                resourceQuota->Network,
+                resourceQuota->NetBytes,
                 resourceUsage->Vcpu,
                 resourceUsage->Memory,
                 resourceUsage->NetBytes)
@@ -220,6 +239,7 @@ bool TInstanceManager::CheckResourceUsageExceeded(const TResourceQuotaPtr& resou
 TAllocationRequestStatePtr TInstanceManager::DoCreateAllocationRequest(
     const std::string& allocationId,
     const TBundleInfoPtr& bundleInfo,
+    const std::string& zoneName,
     const std::string& dataCenterName,
     const TDataCenterInfoPtr& dataCenterInfo,
     const TZoneInfoPtr& zoneInfo)
@@ -249,6 +269,7 @@ TAllocationRequestStatePtr TInstanceManager::DoCreateAllocationRequest(
     auto allocationState = New<TAllocationRequestState>();
     allocationState->CreationTime = TInstant::Now();
     allocationState->PodIdTemplate = spec->PodIdTemplate;
+    allocationState->Zone = zoneName;
     allocationState->DataCenter = dataCenterName;
 
     return allocationState;
@@ -296,7 +317,7 @@ void TInstanceManager::InitNewAllocations(
             return;
         }
 
-        if (CheckResourceUsageExceeded(bundleInfo->ResourceQuota)) {
+        if (CheckResourceQuotaExceeded(dataCenterName)) {
             return;
         }
 
@@ -332,6 +353,7 @@ void TInstanceManager::InitNewAllocations(
         auto allocation = DoCreateAllocationRequest(
             allocationId,
             bundleInfo,
+            zoneName,
             dataCenterName,
             dataCenterInfo,
             zoneInfo);
@@ -409,6 +431,20 @@ std::string TInstanceManager::GetPodIdTemplate(
         knownPodIds.push_back(state->PodIdTemplate);
     }
 
+    auto addStuckPodIds = [&] (const auto& stuckAllocations) {
+        for (const auto& [_, allocation] : stuckAllocations) {
+            if (allocation->BundleName == bundleName &&
+                allocation->InstanceType == adapter->GetInstanceType() &&
+                allocation->AllocationState->DataCenter.value_or(DefaultDataCenterName) == dataCenterName)
+            {
+                knownPodIds.push_back(allocation->AllocationState->PodIdTemplate);
+            }
+        }
+    };
+
+    addStuckPodIds(input.StuckAllocations);
+    addStuckPodIds(mutations->NewStuckAllocations);
+
     for (const auto& [id, state] : adapter->DeallocationsState()) {
         auto deallocationRequest = GetOrDefault(input.DeallocationRequests, id, nullptr);
         if (deallocationRequest) {
@@ -469,6 +505,8 @@ bool TInstanceManager::ProcessAllocation(
     }
 
     const auto& allocationInfo = it->second;
+    const auto& bundleInfo = GetOrCrash(Input_.Bundles, BundleName_);
+    auto zoneName = allocationState->Zone.value_or(bundleInfo->Zone);
 
     if (IsAllocationFailed(allocationInfo)) {
         YT_TLOG_WARNING("Allocation failed")
@@ -486,6 +524,43 @@ bool TInstanceManager::ProcessAllocation(
         return true;
     }
 
+    auto allocationAge = TInstant::Now() - allocationState->CreationTime;
+    if (allocationAge > Input_.Config->HulkRequestTimeout) {
+        YT_TLOG_WARNING("Allocation request is stuck")
+            .With("AllocationId", allocationId)
+            .With("AllocationAge", allocationAge)
+            .With("Threshold", Input_.Config->HulkRequestTimeout);
+
+        int stuckAllocationCount = std::ssize(Input_.StuckAllocations) + std::ssize(Mutations_->NewStuckAllocations);
+        bool shouldArchive = Input_.Config->HasInstanceAllocatorService &&
+            stuckAllocationCount < Input_.DynamicConfig->MaxStuckAllocationsToRetry;
+
+        Mutations_->AlertsToFire.push_back(TAlert{
+            .Id = "stuck_instance_allocation",
+            .BundleName = shouldArchive ? BundleName_ + ":archived" : BundleName_,
+            .DataCenter = allocationState->DataCenter,
+            .Description = Format("Found stuck allocation %v with age %v which is more than threshold %v",
+                allocationId,
+                allocationAge,
+                Input_.Config->HulkRequestTimeout),
+        });
+
+        if (shouldArchive) {
+            auto stuckAllocation = New<TStuckAllocation>();
+            stuckAllocation->BundleName = BundleName_;
+            stuckAllocation->InstanceType = Adapter_->GetInstanceType();
+            stuckAllocation->AllocationState = allocationState;
+            EmplaceOrCrash(Mutations_->NewStuckAllocations, allocationId, std::move(stuckAllocation));
+
+            YT_TLOG_INFO("Moved allocation to shared stuck allocations")
+                .With("AllocationId", allocationId)
+                .With("InstanceType", Adapter_->GetInstanceType())
+                .With("StuckAllocationCount", stuckAllocationCount + 1);
+
+            return false;
+        }
+    }
+
     auto instanceName = LocateAllocatedInstance(allocationInfo, Input_);
 
     if (!instanceName.empty()) {
@@ -494,6 +569,7 @@ bool TInstanceManager::ProcessAllocation(
         if (Adapter_->EnsureAllocatedInstanceTagsSet(
             instanceName,
             BundleName_,
+            zoneName,
             dataCenterName,
             allocationInfo,
             Input_,
@@ -518,24 +594,6 @@ bool TInstanceManager::ProcessAllocation(
                 .With("AllocationId", allocationId);
             allocationInfo->Status->NodeId.clear();
         }
-    }
-
-    auto allocationAge = TInstant::Now() - allocationState->CreationTime;
-    if (allocationAge > Input_.Config->HulkRequestTimeout) {
-        YT_TLOG_WARNING("Allocation request is stuck")
-            .With("AllocationId", allocationId)
-            .With("AllocationAge", allocationAge)
-            .With("Threshold", Input_.Config->HulkRequestTimeout);
-
-        Mutations_->AlertsToFire.push_back(TAlert{
-            .Id = "stuck_instance_allocation",
-            .BundleName = BundleName_,
-            .DataCenter = allocationState->DataCenter,
-            .Description = Format("Found stuck allocation %v with age %v which is more than threshold %v.",
-                allocationId,
-                allocationAge,
-                Input_.Config->HulkRequestTimeout),
-        });
     }
 
     if (!Input_.Config->HasInstanceAllocatorService && allocationInfo->Status->NodeId.empty()) {
@@ -664,7 +722,7 @@ void TInstanceManager::CompleteExistingAllocationWithoutInstanceAllocatorService
     const auto& instanceInfo = adapter->GetInstanceInfo(instanceName, input);
     const auto& currentAnnotations = instanceInfo->BundleControllerAnnotations;
     YT_VERIFY(currentAnnotations->AllocatedForBundle == spareBundleName);
-    auto newAnnotations = NYTree::CloneYsonStruct(currentAnnotations);
+    auto newAnnotations = CloneYsonStruct(currentAnnotations);
     newAnnotations->AllocatedForBundle = bundleName;
     adapter->SetInstanceAnnotations(instanceName, newAnnotations, mutations);
 
@@ -675,7 +733,7 @@ void TInstanceManager::CompleteExistingAllocationWithoutInstanceAllocatorService
 
     YT_VERIFY(newAllocationStatus->NodeId == instanceName);
 
-    auto newAllocationInfo = NYTree::CloneYsonStruct(allocationInfo);
+    auto newAllocationInfo = CloneYsonStruct(allocationInfo);
     newAllocationInfo->Status = newAllocationStatus;
     mutations->ChangedAllocations[allocationId] = newAllocationInfo;
 }
@@ -738,7 +796,7 @@ bool TInstanceManager::ReturnToSpareBundle(
     if (bundleControllerAnnotations->AllocatedForBundle != spareBundleName) {
         YT_VERIFY(bundleControllerAnnotations->AllocatedForBundle.empty());
 
-        auto newAnnotations = NYTree::CloneYsonStruct(bundleControllerAnnotations);
+        auto newAnnotations = CloneYsonStruct(bundleControllerAnnotations);
         newAnnotations->AllocatedForBundle = spareBundleName;
         adapter->SetInstanceAnnotations(instanceName, newAnnotations, mutations);
 
@@ -978,6 +1036,7 @@ void TInstanceManager::InitNewDeallocations(
         auto deallocationState = New<TDeallocationRequestState>();
         deallocationState->CreationTime = TInstant::Now();
         deallocationState->InstanceName = instanceName;
+        deallocationState->Zone = zoneName;
         deallocationState->DataCenter = dataCenterName;
         deallocationState->Strategy = instanceInfo->BundleControllerAnnotations->DeallocationStrategy;
 

@@ -2,7 +2,7 @@
 
 #include "public.h"
 
-#include <yt/yt/server/lib/rpc_proxy/public.h>
+#include <yt/yt/server/lib/api_service/public.h>
 
 #include <yt/yt/ytlib/api/native/public.h>
 

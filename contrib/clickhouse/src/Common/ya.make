@@ -32,6 +32,8 @@ PEERDIR(
     contrib/libs/lz4
     contrib/libs/lzma
     contrib/libs/miniselect
+    contrib/libs/protobuf
+    contrib/libs/protoc
     contrib/libs/re2
     contrib/libs/simdjson
     contrib/libs/snappy
@@ -76,6 +78,7 @@ ADDINCL(
     contrib/libs/libunwind/include
     contrib/libs/lz4
     contrib/libs/miniselect/include
+    contrib/libs/protobuf/src
     contrib/libs/simdjson/include
     contrib/libs/zstd/include
     contrib/restricted/cityhash-1.0.2

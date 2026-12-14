@@ -8,6 +8,8 @@
 
 #include <yt/yt/core/yson/string.h>
 
+#include <yt/yt/library/profiling/sensor.h>
+
 #include <library/cpp/yt/system/spin_lock.h>
 
 namespace NYT::NFlow::NCompanionServer {
@@ -36,10 +38,14 @@ public:
     //! |resourceClassNames| are the classes declared via
     //! #TPipeline::AddResource; only they may be instantiated by the "init"
     //! command. |invoker| must support fibers; per-resource-id lifecycle
-    //! commands are serialized on top of it.
+    //! commands are serialized on top of it. |profiler| is the base of every
+    //! hosted resource's #TResourceContext::Profiler.
     TResourceStore(
         THashSet<std::string> resourceClassNames,
-        IInvokerPtr invoker);
+        IInvokerPtr invoker,
+        NProfiling::TProfiler profiler = {});
+
+    ~TResourceStore() override;
 
     //! Dispatches one ResourceExecute command. The returned future carries
     //! user-code failures in-band and only fails on companion bugs.
@@ -52,10 +58,6 @@ public:
     //! Cheap and non-blocking; safe on the batch hot path.
     IResourcePtr FindInitializedResource(
         const NCompanion::TCompanionResourceInstanceReference& reference) const;
-
-    //! Returns the exact references that are not initialized in this process.
-    std::vector<NCompanion::TCompanionResourceInstanceReference> FindUninitialized(
-        const std::vector<NCompanion::TCompanionResourceInstanceReference>& references) const;
 
 private:
     enum class EState
@@ -132,6 +134,7 @@ private:
 
     const THashSet<std::string> ResourceClassNames_;
     const IInvokerPtr Invoker_;
+    const NProfiling::TProfiler Profiler_;
 
     YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
     THashMap<TResourceId, TEntryPtr> Entries_;

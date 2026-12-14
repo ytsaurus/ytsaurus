@@ -39,3 +39,13 @@ main:
   constraints:
     operator: ">=0.31.0 && main"
     ytsaurus: ">=25.4"
+0.6:
+  source: release
+  constraints:
+    operator: ">=0.31.0 && main"
+    ytsaurus: ">=25.4"
+0.7:
+  source: release
+  constraints:
+    operator: ">=0.31.0 && main"
+    ytsaurus: ">=25.4"

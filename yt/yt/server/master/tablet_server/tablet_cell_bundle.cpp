@@ -15,6 +15,9 @@
 
 #include <yt/yt/core/misc/maybe_inf.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
+
 namespace NYT::NTabletServer {
 
 using namespace NCellMaster;
@@ -179,37 +182,20 @@ TYPath TTabletCellBundle::GetObjectPath() const
     return Format("//sys/tablet_cell_bundles/%v", NYPath::ToYPathLiteral(GetName()));
 }
 
-void TTabletCellBundle::Save(NCellMaster::TSaveContext& context) const
+void TTabletCellBundle::RegisterMetadata(auto&& registrar)
 {
-    TCellBundle::Save(context);
+    registrar.template BaseType<TCellBundle>();
 
-    using NYT::Save;
-    Save(context, *TabletBalancerConfig_);
-    Save(context, ResourceLimits_);
-    Save(context, ResourceUsage_);
-    Save(context, AbcConfig_.operator bool());
-    if (AbcConfig_) {
-        Save(context, *AbcConfig_);
-    }
-    Save(context, FolderId_);
-    Save(context, BundleControllerTargetConfig_);
-}
+    PHOENIX_REGISTER_FIELD(1, TabletBalancerConfig_,
+        .template Serializer<TDerefSerializer<>>());
+    PHOENIX_REGISTER_FIELD(2, ResourceLimits_);
+    PHOENIX_REGISTER_FIELD(3, ResourceUsage_);
 
-void TTabletCellBundle::Load(NCellMaster::TLoadContext& context)
-{
-    TCellBundle::Load(context);
+    PHOENIX_REGISTER_FIELD(4, AbcConfig_,
+        .template Serializer<TNullableIntrusivePtrSerializer<>>());
 
-    using NYT::Load;
-
-    Load(context, *TabletBalancerConfig_);
-    Load(context, ResourceLimits_);
-    Load(context, ResourceUsage_);
-    if (Load<bool>(context)) {
-        AbcConfig_ = New<NObjectClient::TAbcConfig>();
-        Load(context, *AbcConfig_);
-    }
-    Load(context, FolderId_);
-    Load(context, BundleControllerTargetConfig_);
+    PHOENIX_REGISTER_FIELD(5, FolderId_);
+    PHOENIX_REGISTER_FIELD(6, BundleControllerTargetConfig_);
 }
 
 void TTabletCellBundle::OnProfiling(TTabletCellBundleProfilingCounters* counters)
@@ -219,6 +205,9 @@ void TTabletCellBundle::OnProfiling(TTabletCellBundleProfilingCounters* counters
     counters->TabletStaticMemoryLimit.Update(ResourceLimits_.GetTabletStaticMemory());
     counters->TabletStaticMemoryUsage.Update(ResourceUsage_.Cluster().GetTabletStaticMemory());
 }
+
+PHOENIX_DEFINE_TYPE(TTabletCellBundle);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTabletCellBundle);
 
 ////////////////////////////////////////////////////////////////////////////////
 

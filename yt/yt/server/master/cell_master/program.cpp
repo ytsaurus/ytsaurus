@@ -281,12 +281,13 @@ private:
     void DoPrintCompatibilityInfo() override
     {
         if (UseYson_) {
-            NYson::TYsonWriter writer(&Cout, NYson::EYsonFormat::Pretty);
+            NYson::TBufferedYsonWriter writer(&Cout, NYson::EYsonFormat::Pretty);
             auto info = NYTree::BuildYsonStringFluently()
                 .BeginMap()
                     .Item("current_reign").Value(NCellMaster::GetCurrentReign())
                 .EndMap();
             NYson::Serialize(info, &writer);
+            writer.Flush();
             Cout << Endl;
         } else {
             Cout << "Current Reign: " << NCellMaster::GetCurrentReign() << Endl;

@@ -5,6 +5,7 @@
 #include "spec.h"
 
 #include <yt/yt/flow/library/cpp/common/state.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/core/concurrency/public.h>
 

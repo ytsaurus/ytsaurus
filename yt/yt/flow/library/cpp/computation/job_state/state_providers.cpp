@@ -45,6 +45,7 @@ TRemoteState::TRemoteState(
     , DesiredFormat_(std::move(format))
     , FormatSynced_(false)
     , DoCompress_(InternalState_->Compressed.has_value() || (!InternalState_->State.has_value() && DesiredFormat_->Compress))
+    , PublishedWeight_(TableState_->GetSize())
 { }
 
 NYson::TYsonString TRemoteState::Get() const
@@ -104,12 +105,14 @@ NYsonSerializer::TStateMutation TRemoteState::FlushMutation()
         std::swap(InternalState_->Compressed, InternalState_->State);
     }
     TableState_->SetValue(InternalState_);
-    return TableState_->FlushMutation();
+    auto mutation = TableState_->FlushMutation();
+    PublishedWeight_.store(TableState_->GetSize(), std::memory_order_relaxed);
+    return mutation;
 }
 
 i64 TRemoteState::GetWeight() const
 {
-    return TableState_->GetSize();
+    return PublishedWeight_.load(std::memory_order_relaxed);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -124,7 +127,7 @@ void TJobStateCacheValue::Compress()
 TPartitionMutableStateProvider::TPartitionMutableStateProvider(
     TJobStateClientContextPtr context,
     TPartitionId partitionId,
-    std::string name,
+    TStateName name,
     std::function<IStateHolderPtr()> ctor)
     : Context_(std::move(context))
     , Logger(Context_->Logger)
@@ -196,7 +199,7 @@ void TPartitionMutableStateProvider::Sync(IRetryableTransactionPtr transaction)
 TKeyMutableStateProvider::TKeyMutableStateProvider(
     TJobStateClientContextPtr context,
     TKey key,
-    std::string name,
+    TStateName name,
     std::function<IStateHolderPtr()> ctor)
     : Context_(std::move(context))
     , Logger(Context_->Logger)
@@ -267,7 +270,7 @@ void TKeyMutableStateProvider::Sync(IRetryableTransactionPtr transaction)
 
 TJobMutableStateKeyProvider::TJobMutableStateKeyProvider(
     TJobStateClientContextPtr context,
-    std::string name,
+    TStateName name,
     std::function<IStateHolderPtr()> ctor)
     : Context_(std::move(context))
     , Logger(Context_->Logger)
@@ -393,7 +396,7 @@ void TJobMutableStateKeyProvider::Sync(IRetryableTransactionPtr transaction)
 
 TJobJoinedStateKeyProvider::TJobJoinedStateKeyProvider(
     TJobStateClientContextPtr context,
-    std::string name,
+    TStateName name,
     std::function<IStateHolderPtr()> ctor,
     IPayloadConverterCachePtr converterCache,
     std::optional<THashSet<TStreamId>> keyProviderStreams,
@@ -495,7 +498,7 @@ TFuture<void> TJobJoinedStateKeyProvider::Init()
 
 void TJobJoinedStateKeyProvider::Reset()
 {
-    if (StateCache_) {
+    if (StateCache_ && !RemoteStates_.empty() && StateCache_->IsEnabled()) {
         for (const auto& [key, remoteState] : RemoteStates_) {
             auto state = GetOrDefault(States_, key);
             std::optional<TExpiringJobNamedStateCache::TCookie> cookie;

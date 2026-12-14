@@ -2,25 +2,32 @@
 
 #include "time_parser.h"
 
-#include <library/cpp/streams/zstd/zstd.h>
+#include <yt/yt/library/log_parser/codec.h>
 
-#include <library/cpp/yt/assert/assert.h>
 #include <library/cpp/yt/error/error.h>
 
+#include <library/cpp/yt/assert/assert.h>
+
+#include <util/generic/size_literals.h>
 #include <util/generic/strbuf.h>
 #include <util/generic/string.h>
+
 #include <util/stream/file.h>
 #include <util/stream/str.h>
-#include <util/stream/zlib.h>
+
 #include <util/system/shellcommand.h>
 
 #include <algorithm>
+#include <exception>
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <vector>
 
 namespace NYT::NLogSlice {
+
+using namespace NLogParser;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -41,13 +48,26 @@ constexpr TStringBuf GzipMemberMagic = TStringBuf("\x1f\x8b", 2);
 //! within this prefix.
 constexpr i64 ProbeLimit = 1 << 20;
 
+//! Upper bound on how far past a position a plain-text probe looks for a timestamped line.
+constexpr i64 LineProbeLimit = 1_MB;
+
+//! Upper bound on how far past a position a compressed probe looks for a frame whose
+//! head is timestamped; a YT log frame holds at most a few megabytes of text.
+constexpr i64 FrameProbeLimit = 16_MB;
+
+//! Upper bound on how much decoded text we read from a block's head: enough for
+//! its leading "Logging started" lines and the timestamp of the line after them.
+constexpr i64 HeadProbeLimit = 4_KB;
+
+//! The message of the event a log writer puts first into a file it opens.
+constexpr TStringBuf LogStartMessage = "Logging started";
+constexpr TStringBuf JsonLogStartField = R"("message":"Logging started)";
+constexpr TStringBuf YsonLogStartField = R"("message"="Logging started)";
+
 //! Window used when scanning the file for a boundary marker.
 constexpr i64 ScanWindowSize = 1 << 20;
 
-//! Buffer size for the final decode pass.
-constexpr i64 DecodeChunkSize = 256 << 10;
-
-TString ReadFileRange(TFile& file, i64 offset, i64 size)
+TString ReadFileRange(const TFile& file, i64 offset, i64 size)
 {
     TString buffer;
     buffer.ReserveAndResize(size);
@@ -61,6 +81,19 @@ TString ReadFileRange(TFile& file, i64 offset, i64 size)
     }
     buffer.resize(done);
     return buffer;
+}
+
+bool IsLogStartLine(TStringBuf line)
+{
+    if (line.starts_with('{')) {
+        return line.contains(JsonLogStartField) || line.contains(YsonLogStartField);
+    }
+
+    TStringBuf message = line;
+    message.NextTok('\t');
+    message.NextTok('\t');
+    message.NextTok('\t');
+    return message.starts_with(LogStartMessage);
 }
 
 void EmitIfInRange(TStringBuf line, TInstant from, TInstant to, IOutputStream& output)
@@ -78,126 +111,211 @@ void EmitIfInRange(TStringBuf line, TInstant from, TInstant to, IOutputStream& o
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! An input stream over a fixed byte range [start, end) of a file.
-class TFileRangeInput
-    : public IInputStream
-{
-public:
-    TFileRangeInput(TFile& file, i64 start, i64 end)
-        : File_(file)
-        , Position_(start)
-        , End_(end)
-    { }
-
-private:
-    TFile& File_;
-    i64 Position_;
-    const i64 End_;
-
-    size_t DoRead(void* buf, size_t length) override
-    {
-        if (Position_ >= End_) {
-            return 0;
-        }
-        size_t toRead = std::min<i64>(length, End_ - Position_);
-        size_t read = File_.Pread(buf, toRead, Position_);
-        Position_ += static_cast<i64>(read);
-        return read;
-    }
-};
-
-//! A trivial pass-through used as the "decoder" for plain-text logs.
-class TPassThroughInput
-    : public IInputStream
-{
-public:
-    explicit TPassThroughInput(IInputStream* underlying)
-        : Underlying_(underlying)
-    { }
-
-private:
-    IInputStream* const Underlying_;
-
-    size_t DoRead(void* buf, size_t length) override
-    {
-        return Underlying_->Read(buf, length);
-    }
-};
-
-////////////////////////////////////////////////////////////////////////////////
-
 //! Base for all engines: binary-searches over format-specific block boundaries to
 //! locate the slice and then decodes only the overlapping byte range.
 /*!
- *  Subclasses provide just two format-specific operations:
- *    - FindCandidateAtOrAfter: the next potential block/line boundary;
- *    - MakeDecoder: how to turn a raw byte range into a decompressed stream.
+ *  Subclasses provide three format-specific operations:
+ *    - FindBlockAtOrAfter: the first timestamped block at or after a position;
+ *    - FindLastBlock: the last timestamped block before a position;
+ *    - GetCodec: format of the byte range.
  *
- *  Candidate boundaries are validated by decoding their first line and parsing its
- *  timestamp, which both rejects spurious magic-number matches inside compressed
- *  data and yields the per-block timestamp the binary search needs.
+ *  A compressed block is found by its magic number and validated by decoding its
+ *  head (see TryDecodeBlockInfo), which both rejects spurious matches inside
+ *  compressed data and yields the per-block timestamp the binary search needs.
+ *  A plain-text block is a line. A probe looks at most LineProbeLimit bytes ahead
+ *  for a line and FrameProbeLimit bytes for a frame. A probe that gives up that way
+ *  counts as older than any key, so a stretch without timestamps, such as lines of
+ *  an older format, is searched past. The end search first counts it as newer than
+ *  the key, so it finds a window's end before such a stretch.
  */
 class TBlockSliceEngine
     : public ILogSliceEngine
 {
 public:
-    void Slice(TFile& file, TInstant from, TInstant to, IOutputStream& output) final
+    void Slice(const TFile& file, TInstant from, TInstant to, TDuration seekMargin, IOutputStream& output) final
+    {
+        auto range = FindRange(file, from, to, seekMargin);
+        if (!range || range->second <= range->first) {
+            return;
+        }
+
+        DecodeAndFilter(file, range->first, range->second, from, to, output);
+    }
+
+    std::optional<std::pair<i64, i64>> FindRange(const TFile& file, TInstant from, TInstant to, TDuration seekMargin) final
     {
         i64 fileSize = file.GetLength();
         if (fileSize == 0) {
-            return;
+            return std::pair<i64, i64>(0, 0);
         }
 
-        auto startBlock = FindStartBlock(file, fileSize, from);
-        i64 startOffset = startBlock ? startBlock->Offset : 0;
-        i64 endOffset = FindEndOffset(file, fileSize, to);
-        if (endOffset <= startOffset) {
-            return;
+        auto firstBlock = FindBlockAtOrAfter(file, /*pos*/ 0, fileSize);
+        auto lastBlock = FindLastBlock(file, /*endPos*/ fileSize, fileSize);
+        if (!firstBlock && !lastBlock) {
+            return std::nullopt;
         }
 
-        DecodeAndFilter(file, startOffset, endOffset, from, to, output);
+        i64 startOffset = FindStartOffset(file, fileSize, from - seekMargin, to + seekMargin, firstBlock);
+        i64 endOffset = FindEndOffset(file, fileSize, startOffset, to + seekMargin, lastBlock);
+        return std::pair(startOffset, std::max(startOffset, endOffset));
     }
 
-    std::optional<std::pair<TInstant, TInstant>> GetTimeRange(TFile& file) final
+    void DecodeWhile(
+        const TFile& file,
+        i64 start,
+        i64 end,
+        const std::function<bool(TStringBuf)>& textConsumer,
+        const TDecodeOptions& options) final
+    {
+        DecodeRangeWhile(GetCodec(), file, start, end, textConsumer, options);
+    }
+
+    std::optional<std::pair<TInstant, TInstant>> GetTimeRange(const TFile& file) final
     {
         i64 fileSize = file.GetLength();
         if (fileSize == 0) {
             return std::nullopt;
         }
 
-        auto first = FindBlockAtOrAfter(file, 0, fileSize);
+        auto first = FindFirstBlock(file, fileSize);
         if (!first) {
             return std::nullopt;
         }
 
         // The last log line lives in the physically last decodable block. Find
         // that block directly by scanning backward from the end of the file for
-        // a boundary marker -- no need to walk the whole file or binary-search.
-        i64 lastOffset = FindLastBlockOffset(file, fileSize).value_or(first->Offset);
-        auto last = DecodeLastTime(file, lastOffset, fileSize);
+        // a boundary marker, one probe reach at a time -- no need to walk the
+        // whole file or binary-search.
+        std::optional<TBlockInfo> lastBlock;
+        for (i64 endPos = fileSize; !lastBlock && endPos > first->Offset; endPos -= GetProbeReach()) {
+            lastBlock = FindLastBlock(file, endPos, fileSize);
+        }
+        auto last = DecodeLastTime(file, lastBlock.value_or(*first).Offset, fileSize);
 
         return std::make_pair(first->FirstTime, last.value_or(first->FirstTime));
     }
 
+    std::optional<TInstant> FindFirstTime(const TFile& file) final
+    {
+        i64 fileSize = file.GetLength();
+        if (fileSize == 0) {
+            return std::nullopt;
+        }
+
+        auto first = FindFirstBlock(file, fileSize);
+        return first ? std::optional(first->FirstTime) : std::nullopt;
+    }
+
 protected:
-    //! Offset of the next block/line boundary at or after [pos], or null if none.
-    virtual std::optional<i64> FindCandidateAtOrAfter(TFile& file, i64 pos, i64 fileSize) = 0;
+    struct TBlockInfo
+    {
+        i64 Offset = 0;
+        TInstant FirstTime;
+        std::optional<TInstant> LogStartTime;
+    };
 
-    //! Offset of the block/line boundary nearest the end of the file but strictly
-    //! before [endPos], or null if none. Used to locate the last block without
-    //! scanning forward from the start of the file.
-    virtual std::optional<i64> FindCandidateAtOrBefore(TFile& file, i64 endPos, i64 fileSize) = 0;
+    //! The first timestamped block starting at or after [pos], or null if the probe finds none.
+    virtual std::optional<TBlockInfo> FindBlockAtOrAfter(const TFile& file, i64 pos, i64 fileSize) = 0;
 
-    //! Wraps a raw byte stream into a stream of decompressed log text.
-    virtual std::unique_ptr<IInputStream> MakeDecoder(IInputStream* raw) = 0;
+    //! The physically last timestamped block starting before [endPos], or null if the probe finds none.
+    virtual std::optional<TBlockInfo> FindLastBlock(const TFile& file, i64 endPos, i64 fileSize) = 0;
 
-    //! Scans the file for the next occurrence of [pattern] at or after [pos].
-    static std::optional<i64> FindBytes(TFile& file, i64 pos, i64 fileSize, TStringBuf pattern)
+    virtual EInputCodec GetCodec() const = 0;
+
+    //! How far past its position a probe looks for a block before it gives up.
+    virtual i64 GetProbeReach() const
+    {
+        return FrameProbeLimit;
+    }
+
+    //! The block of [head], the text starting at [offset]. Its first time is the
+    //! earlier of its leading "Logging started" line and the first line after it,
+    //! since lines queued before the log was opened follow that line but are
+    //! stamped earlier. Returns null if [head] does not start with a timestamped line.
+    static std::optional<TBlockInfo> ParseBlockHead(TStringBuf head, i64 offset)
+    {
+        std::optional<TInstant> logStartTime;
+        TStringBuf rest = head;
+        while (!rest.empty()) {
+            TStringBuf line = rest.NextTok('\n');
+            if (line.empty()) {
+                continue;
+            }
+
+            auto time = ParseLogLineTime(line);
+            if (IsLogStartLine(line)) [[unlikely]] {
+                if (!logStartTime) {
+                    logStartTime = time;
+                }
+            } else if (time) {
+                return TBlockInfo{
+                    .Offset = offset,
+                    .FirstTime = std::min(*time, logStartTime.value_or(*time)),
+                    .LogStartTime = logStartTime,
+                };
+            } else {
+                break;
+            }
+        }
+
+        if (logStartTime) {
+            return TBlockInfo{
+                .Offset = offset,
+                .FirstTime = *logStartTime,
+                .LogStartTime = logStartTime,
+            };
+        }
+
+        return std::nullopt;
+    }
+
+    //! The first block starting within the probe reach at or after [pos] that starts
+    //! with [magic] and decodes into a timestamped line, or null if none.
+    std::optional<TBlockInfo> FindFramedBlockAtOrAfter(const TFile& file, i64 pos, i64 fileSize, TStringBuf magic)
+    {
+        i64 cursor = std::max<i64>(pos, 0);
+        i64 scanEnd = std::min<i64>(cursor + GetProbeReach() + std::ssize(magic) - 1, fileSize);
+        while (cursor < scanEnd) {
+            auto candidate = FindBytes(file, cursor, scanEnd, magic);
+            if (!candidate) {
+                break;
+            }
+            if (auto block = TryDecodeBlockInfo(file, *candidate, fileSize)) {
+                return block;
+            }
+            cursor = *candidate + 1;
+        }
+        return std::nullopt;
+    }
+
+    //! The physically last block starting within the probe reach before [endPos] that
+    //! starts with [magic] and decodes into a timestamped line, located by scanning
+    //! backward. Returns null if none.
+    std::optional<TBlockInfo> FindLastFramedBlock(const TFile& file, i64 endPos, i64 fileSize, TStringBuf magic)
+    {
+        i64 begin = std::max<i64>(endPos - GetProbeReach(), 0);
+        while (endPos > begin) {
+            auto candidate = FindBytesBackward(file, begin, std::min<i64>(endPos + std::ssize(magic) - 1, fileSize), magic);
+            if (!candidate) {
+                break;
+            }
+            if (auto block = TryDecodeBlockInfo(file, *candidate, fileSize)) {
+                return block;
+            }
+            // Spurious marker (or undecodable tail): keep looking before it.
+            endPos = *candidate;
+        }
+        return std::nullopt;
+    }
+
+    //! Scans the file for the next occurrence of [pattern] at or after [pos] that
+    //! ends by [end].
+    static std::optional<i64> FindBytes(const TFile& file, i64 pos, i64 end, TStringBuf pattern)
     {
         i64 overlap = static_cast<i64>(pattern.size()) - 1;
         i64 scan = std::max<i64>(pos, 0);
-        while (scan < fileSize) {
-            i64 length = std::min<i64>(ScanWindowSize, fileSize - scan);
+        while (scan < end) {
+            i64 length = std::min<i64>(ScanWindowSize, end - scan);
             TString window = ReadFileRange(file, scan, length);
             size_t idx = TStringBuf(window).find(pattern);
             if (idx != TStringBuf::npos) {
@@ -211,22 +329,23 @@ protected:
         return std::nullopt;
     }
 
-    //! Scans the file for the last occurrence of [pattern] that starts strictly
-    //! before [endPos], i.e. the boundary nearest the end of the file. Mirrors
+    //! Scans the file for the last occurrence of [pattern] that lies within
+    //! [begin, endPos), i.e. the boundary nearest the end of that range. Mirrors
     //! FindBytes but walks the file backward window by window.
-    static std::optional<i64> FindBytesBackward(TFile& file, i64 endPos, TStringBuf pattern)
+    static std::optional<i64> FindBytesBackward(const TFile& file, i64 begin, i64 endPos, TStringBuf pattern)
     {
         i64 overlap = static_cast<i64>(pattern.size()) - 1;
-        i64 scanEnd = std::min<i64>(endPos, file.GetLength());
-        while (scanEnd > 0) {
-            i64 length = std::min<i64>(ScanWindowSize, scanEnd);
+        i64 scanEnd = endPos;
+        while (scanEnd > begin) {
+            i64 length = std::min<i64>(ScanWindowSize, scanEnd - begin);
             i64 scanStart = scanEnd - length;
             TString window = ReadFileRange(file, scanStart, length);
             size_t idx = TStringBuf(window).rfind(pattern);
             if (idx != TStringBuf::npos) {
                 return scanStart + static_cast<i64>(idx);
             }
-            if (scanStart == 0) {
+
+            if (scanStart == begin) {
                 break;
             }
             // Overlap with the just-scanned window so a pattern straddling the
@@ -237,36 +356,28 @@ protected:
     }
 
 private:
-    struct TBlockInfo
-    {
-        i64 Offset;
-        TInstant FirstTime;
-    };
-
-    //! Decodes the timestamp of the first log line of the block supposedly starting
-    //! at [offset]. Returns null if the bytes there do not decode into a timestamped
-    //! line (which is how spurious boundary matches are rejected).
-    std::optional<TInstant> TryDecodeFirstTime(TFile& file, i64 offset, i64 fileSize)
+    //! Decodes the head of the block supposedly starting at [offset] (see
+    //! ParseBlockHead). Returns null if the bytes there do not decode into a
+    //! timestamped line (which is how spurious boundary matches are rejected).
+    std::optional<TBlockInfo> TryDecodeBlockInfo(const TFile& file, i64 offset, i64 fileSize)
     {
         i64 end = std::min<i64>(offset + ProbeLimit, fileSize);
-        TFileRangeInput raw(file, offset, end);
 
         std::unique_ptr<IInputStream> decoder;
         try {
-            decoder = MakeDecoder(&raw);
+            decoder = OpenDecodedRange(GetCodec(), file, offset, end);
         } catch (const std::exception&) {
             return std::nullopt;
         }
 
-        // We only need the leading timestamp (26 bytes).
         TString head;
         char buffer[256];
-        while (std::ssize(head) < 64) {
+        while (std::ssize(head) < HeadProbeLimit) {
             size_t read = 0;
             try {
                 read = decoder->Read(buffer, sizeof(buffer));
             } catch (const std::exception&) {
-                return std::nullopt;
+                break;
             }
             if (read == 0) {
                 break;
@@ -274,153 +385,115 @@ private:
             head.append(buffer, read);
         }
 
-        return ParseLogLineTime(head);
+        return ParseBlockHead(head, offset);
     }
 
-    std::optional<TBlockInfo> FindBlockAtOrAfter(TFile& file, i64 pos, i64 fileSize)
+    //! The first block of the file. When the head has none within the probe reach but
+    //! the tail has one, the file starts with lines of another format, and the first
+    //! block is binary-searched for past them.
+    std::optional<TBlockInfo> FindFirstBlock(const TFile& file, i64 fileSize)
     {
-        i64 cursor = std::max<i64>(pos, 0);
-        while (cursor < fileSize) {
-            auto candidate = FindCandidateAtOrAfter(file, cursor, fileSize);
-            if (!candidate) {
-                break;
-            }
-            if (auto firstTime = TryDecodeFirstTime(file, *candidate, fileSize)) {
-                return TBlockInfo{*candidate, *firstTime};
-            }
-            cursor = *candidate + 1;
+        auto firstBlock = FindBlockAtOrAfter(file, /*pos*/ 0, fileSize);
+        if (firstBlock || GetProbeReach() >= fileSize) {
+            return firstBlock;
         }
-        return std::nullopt;
+
+        auto lastBlock = FindLastBlock(file, /*endPos*/ fileSize, fileSize);
+        if (!lastBlock) {
+            return std::nullopt;
+        }
+
+        if (auto block = FindBlockAtOrAfter(file, FindFirstPositionAfter(file, fileSize, TInstant::Zero()), fileSize)) {
+            return block;
+        }
+
+        return lastBlock;
     }
 
-    //! Largest block start whose first timestamp is <= [key], or null if none.
-    std::optional<TBlockInfo> FindStartBlock(TFile& file, i64 fileSize, TInstant key)
+    //! The first position whose probe finds a block with the first timestamp > [key],
+    //! or [fileSize] if none. A probe that finds no block counts as one finding a
+    //! block before every key when its reach ends before the end of the file, so a
+    //! stretch without timestamps is searched past, and as one after every key
+    //! otherwise, since no block follows it.
+    i64 FindFirstPositionAfter(const TFile& file, i64 fileSize, TInstant key)
     {
-        std::optional<TBlockInfo> result;
-        i64 lo = 0;
-        i64 hi = fileSize;
-        while (lo < hi) {
-            i64 mid = lo + (hi - lo) / 2;
-            auto block = FindBlockAtOrAfter(file, mid, fileSize);
-            if (block && block->FirstTime <= key) {
-                result = block;
-                lo = block->Offset + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        return result;
+        return *std::ranges::partition_point(std::views::iota(i64{0}, fileSize), [&] (i64 pos) {
+            auto block = FindBlockAtOrAfter(file, pos, fileSize);
+            return block ? block->FirstTime <= key : fileSize - pos > GetProbeReach();
+        });
     }
 
-    //! Offset of the physically last decodable block in the file, located by
-    //! scanning backward for a boundary marker and validating each candidate by
-    //! decoding its first timestamp. Returns null if no valid block is found.
-    std::optional<i64> FindLastBlockOffset(TFile& file, i64 fileSize)
+    //! Start of the last block before the first one stamped after [startKey], or of
+    //! the head block when it begins with a "Logging started" line within
+    //! [startKey, endKey]; 0 when the first block starts after [startKey], or that
+    //! last block is missing or is stamped after [startKey] too.
+    i64 FindStartOffset(
+        const TFile& file,
+        i64 fileSize,
+        TInstant startKey,
+        TInstant endKey,
+        const std::optional<TBlockInfo>& firstBlock)
     {
-        i64 endPos = fileSize;
-        while (endPos > 0) {
-            auto candidate = FindCandidateAtOrBefore(file, endPos, fileSize);
-            if (!candidate) {
-                break;
-            }
-            if (TryDecodeFirstTime(file, *candidate, fileSize)) {
-                return *candidate;
-            }
-            // Spurious marker (or undecodable tail): keep looking before it.
-            endPos = *candidate;
+        if (firstBlock && firstBlock->FirstTime > startKey) {
+            return 0;
         }
-        return std::nullopt;
+
+        auto startBlock = FindLastBlock(file, FindFirstPositionAfter(file, fileSize, startKey), fileSize);
+        if (!startBlock || startBlock->FirstTime > startKey) {
+            return 0;
+        }
+
+        bool startsLogInWindow = firstBlock &&
+            firstBlock->Offset < startBlock->Offset &&
+            firstBlock->LogStartTime &&
+            *firstBlock->LogStartTime >= startKey &&
+            *firstBlock->LogStartTime <= endKey;
+
+        return startsLogInWindow ? firstBlock->Offset : startBlock->Offset;
     }
 
-    //! Offset of the first block whose first timestamp is > [key], or [fileSize].
-    i64 FindEndOffset(TFile& file, i64 fileSize, TInstant key)
+    //! [fileSize] when the last block's first timestamp is <= [key]; otherwise the
+    //! offset of the first block whose first timestamp is > [key], or [fileSize].
+    i64 FindEndOffset(
+        const TFile& file,
+        i64 fileSize,
+        i64 startOffset,
+        TInstant key,
+        const std::optional<TBlockInfo>& lastBlock)
     {
-        i64 result = fileSize;
-        i64 lo = 0;
-        i64 hi = fileSize;
-        while (lo < hi) {
-            i64 mid = lo + (hi - lo) / 2;
-            auto block = FindBlockAtOrAfter(file, mid, fileSize);
-            if (block && block->FirstTime <= key) {
-                lo = block->Offset + 1;
-            } else {
-                if (block) {
-                    result = block->Offset;
-                }
-                hi = mid;
-            }
+        if (lastBlock && lastBlock->FirstTime <= key) {
+            return fileSize;
         }
-        return result;
+
+        if (auto block = FindBlockRightAfter(file, startOffset, fileSize, key)) {
+            return block->Offset;
+        }
+
+        auto block = FindBlockAtOrAfter(file, FindFirstPositionAfter(file, fileSize, key), fileSize);
+        return block ? block->Offset : fileSize;
     }
 
-    //! Decodes [startOffset, endOffset) and feeds the decoded bytes, in order, to
-    //! [sink] (invoked as sink(const char*, size_t)), recovering as much of a
-    //! truncated tail as possible. Shared by every decode path so they stay
-    //! byte-for-byte consistent.
-    /*!
-     *  The streaming decoders raise on a premature end (an actively written log
-     *  ends mid-block) and discard the output of the very read that hit it -- which
-     *  is exactly the final, most interesting line. To match what `zstd -dc` emits
-     *  we decode twice on truncation: the first pass delivers everything that
-     *  decodes cleanly, the second replays that prefix silently and then drains the
-     *  now-isolated final chunk one byte at a time so no decodable byte is lost. A
-     *  cleanly terminated range (the common case) finishes in the first pass.
-     */
-    template <class TSink>
-    void DecodeRange(TFile& file, i64 startOffset, i64 endOffset, const TSink& sink)
+    //! The first block at or after [begin] with the first timestamp > [key], found by
+    //! a search that stops at a stretch without timestamps; null unless the block
+    //! before it has the first timestamp <= [key], which makes it the first such block.
+    std::optional<TBlockInfo> FindBlockRightAfter(const TFile& file, i64 begin, i64 fileSize, TInstant key)
     {
-        i64 cleanBytes = 0;
-        bool truncated = false;
-        {
-            TFileRangeInput raw(file, startOffset, endOffset);
-            std::unique_ptr<IInputStream> decoder = MakeDecoder(&raw);
-            std::vector<char> buffer(DecodeChunkSize);
-            while (true) {
-                size_t read = 0;
-                try {
-                    read = decoder->Read(buffer.data(), buffer.size());
-                } catch (const std::exception&) {
-                    truncated = true;
-                    break;
-                }
-                if (read == 0) {
-                    break;
-                }
-                sink(buffer.data(), read);
-                cleanBytes += static_cast<i64>(read);
-            }
-        }
-        if (!truncated) {
-            return;
+        i64 position = *std::ranges::partition_point(std::views::iota(begin, fileSize), [&] (i64 pos) {
+            auto block = FindBlockAtOrAfter(file, pos, fileSize);
+            return block && block->FirstTime <= key;
+        });
+
+        auto block = FindBlockAtOrAfter(file, position, fileSize);
+        if (!block) {
+            return std::nullopt;
         }
 
-        // Recover the tail the throwing read discarded: replay the bytes already
-        // delivered (without re-delivering them), then read the remainder one byte
-        // at a time so the last decodable byte arrives before the decoder raises.
-        TFileRangeInput raw(file, startOffset, endOffset);
-        std::unique_ptr<IInputStream> decoder = MakeDecoder(&raw);
-        std::vector<char> buffer(DecodeChunkSize);
-        try {
-            i64 skipped = 0;
-            while (skipped < cleanBytes) {
-                i64 want = std::min<i64>(std::ssize(buffer), cleanBytes - skipped);
-                size_t read = decoder->Read(buffer.data(), want);
-                if (read == 0) {
-                    break;
-                }
-                skipped += static_cast<i64>(read);
-            }
-            char byte;
-            while (decoder->Read(&byte, 1) != 0) {
-                sink(&byte, 1);
-            }
-        } catch (const std::exception&) {
-            // Reached the premature end again: stop with what was recovered.
-        }
+        auto previousBlock = FindLastBlock(file, block->Offset, fileSize);
+        return previousBlock && previousBlock->FirstTime <= key ? block : std::nullopt;
     }
 
     void DecodeAndFilter(
-        TFile& file,
+        const TFile& file,
         i64 startOffset,
         i64 endOffset,
         TInstant from,
@@ -428,20 +501,19 @@ private:
         IOutputStream& output)
     {
         TString carry;
-        DecodeRange(file, startOffset, endOffset, [&] (const char* data, size_t size) {
-            carry.append(data, size);
-            size_t lineStart = 0;
+        DecodeRangeWhile(GetCodec(), file, startOffset, endOffset, [&] (TStringBuf chunk) {
             while (true) {
-                size_t newline = carry.find('\n', lineStart);
-                if (newline == TString::npos) {
+                size_t newline = chunk.find('\n');
+                auto room = static_cast<size_t>(MaxLineLength - std::ssize(carry));
+                carry.append(chunk.substr(0, std::min(newline, room)));
+                if (newline == TStringBuf::npos) {
                     break;
                 }
-                EmitIfInRange(TStringBuf(carry.data() + lineStart, newline - lineStart), from, to, output);
-                lineStart = newline + 1;
+                EmitIfInRange(TStringBuf(carry), from, to, output);
+                carry.clear();
+                chunk = chunk.substr(newline + 1);
             }
-            if (lineStart > 0) {
-                carry.remove(0, lineStart);
-            }
+            return true;
         });
 
         if (!carry.empty()) {
@@ -471,11 +543,12 @@ private:
 
     //! Decodes the last block and returns the timestamp of its last timestamped
     //! line, or null if there is none.
-    std::optional<TInstant> DecodeLastTime(TFile& file, i64 startOffset, i64 fileSize)
+    std::optional<TInstant> DecodeLastTime(const TFile& file, i64 startOffset, i64 fileSize)
     {
         TString text;
-        DecodeRange(file, startOffset, fileSize, [&] (const char* data, size_t size) {
-            text.append(data, size);
+        DecodeRangeWhile(GetCodec(), file, startOffset, fileSize, [&] (TStringBuf chunk) {
+            text.append(chunk);
+            return true;
         });
         return FindLastLineTime(text);
     }
@@ -487,19 +560,19 @@ class TZstdSliceEngine
     : public TBlockSliceEngine
 {
 protected:
-    std::optional<i64> FindCandidateAtOrAfter(TFile& file, i64 pos, i64 fileSize) override
+    std::optional<TBlockInfo> FindBlockAtOrAfter(const TFile& file, i64 pos, i64 fileSize) override
     {
-        return FindBytes(file, pos, fileSize, ZstdFrameMagic);
+        return FindFramedBlockAtOrAfter(file, pos, fileSize, ZstdFrameMagic);
     }
 
-    std::optional<i64> FindCandidateAtOrBefore(TFile& file, i64 endPos, i64 /*fileSize*/) override
+    std::optional<TBlockInfo> FindLastBlock(const TFile& file, i64 endPos, i64 fileSize) override
     {
-        return FindBytesBackward(file, endPos, ZstdFrameMagic);
+        return FindLastFramedBlock(file, endPos, fileSize, ZstdFrameMagic);
     }
 
-    std::unique_ptr<IInputStream> MakeDecoder(IInputStream* raw) override
+    EInputCodec GetCodec() const final
     {
-        return std::make_unique<TZstdDecompress>(raw);
+        return EInputCodec::Zstd;
     }
 };
 
@@ -507,19 +580,19 @@ class TGzipSliceEngine
     : public TBlockSliceEngine
 {
 protected:
-    std::optional<i64> FindCandidateAtOrAfter(TFile& file, i64 pos, i64 fileSize) override
+    std::optional<TBlockInfo> FindBlockAtOrAfter(const TFile& file, i64 pos, i64 fileSize) override
     {
-        return FindBytes(file, pos, fileSize, GzipMemberMagic);
+        return FindFramedBlockAtOrAfter(file, pos, fileSize, GzipMemberMagic);
     }
 
-    std::optional<i64> FindCandidateAtOrBefore(TFile& file, i64 endPos, i64 /*fileSize*/) override
+    std::optional<TBlockInfo> FindLastBlock(const TFile& file, i64 endPos, i64 fileSize) override
     {
-        return FindBytesBackward(file, endPos, GzipMemberMagic);
+        return FindLastFramedBlock(file, endPos, fileSize, GzipMemberMagic);
     }
 
-    std::unique_ptr<IInputStream> MakeDecoder(IInputStream* raw) override
+    EInputCodec GetCodec() const final
     {
-        return std::make_unique<TZLibDecompress>(raw, ZLib::GZip);
+        return EInputCodec::Gzip;
     }
 };
 
@@ -527,41 +600,84 @@ class TPlainTextSliceEngine
     : public TBlockSliceEngine
 {
 protected:
-    std::optional<i64> FindCandidateAtOrAfter(TFile& file, i64 pos, i64 fileSize) override
+    std::optional<TBlockInfo> FindBlockAtOrAfter(const TFile& file, i64 pos, i64 fileSize) override
     {
-        // Each line is a "block"; a probe rounds up to the next line start.
-        if (pos <= 0) {
-            return fileSize > 0 ? std::optional<i64>(0) : std::nullopt;
-        }
-        auto newline = FindBytes(file, pos, fileSize, TStringBuf("\n"));
-        if (!newline) {
-            return std::nullopt;
-        }
-        i64 lineStart = *newline + 1;
-        return lineStart < fileSize ? std::optional<i64>(lineStart) : std::nullopt;
-    }
-
-    std::optional<i64> FindCandidateAtOrBefore(TFile& file, i64 endPos, i64 /*fileSize*/) override
-    {
-        // Each line is a "block"; the candidate is the start of the last line
-        // beginning before [endPos]. Ignore a terminating newline at the very end
-        // of the range so "...\nLAST\n" yields the start of LAST, not the empty
-        // line after it.
-        i64 top = endPos;
-        if (top > 0) {
-            TString last = ReadFileRange(file, top - 1, 1);
-            if (!last.empty() && last[0] == '\n') {
-                --top;
+        i64 start = std::max<i64>(pos, 0);
+        for (i64 reach : {HeadProbeLimit, LineProbeLimit}) {
+            i64 end = std::min(start + reach + HeadProbeLimit, fileSize);
+            if (start >= end) {
+                break;
+            }
+            i64 limit = end == fileSize ? end - start : reach;
+            if (auto block = FindLineBlock(ReadFileRange(file, start, end - start), start, limit)) {
+                return block;
+            }
+            if (end == fileSize) {
+                break;
             }
         }
-        auto newline = FindBytesBackward(file, top, TStringBuf("\n"));
-        i64 lineStart = newline ? *newline + 1 : 0;
-        return lineStart < endPos ? std::optional<i64>(lineStart) : std::nullopt;
+        return std::nullopt;
     }
 
-    std::unique_ptr<IInputStream> MakeDecoder(IInputStream* raw) override
+    std::optional<TBlockInfo> FindLastBlock(const TFile& file, i64 endPos, i64 fileSize) override
     {
-        return std::make_unique<TPassThroughInput>(raw);
+        // Each line is a "block"; the candidates are the lines that start at most
+        // LineProbeLimit bytes before [endPos], latest first. The empty line after a
+        // terminating newline starts at the end of the file and is never one.
+        i64 start = std::max<i64>(endPos - LineProbeLimit, 0);
+        i64 readStart = std::max<i64>(start - 1, 0);
+        TString window = ReadFileRange(file, readStart, std::min(endPos + HeadProbeLimit, fileSize) - readStart);
+        TStringBuf text = window;
+        auto parseLineAt = [&] (i64 lineStart) {
+            return ParseBlockHead(text.substr(lineStart - readStart, HeadProbeLimit), lineStart);
+        };
+        for (auto searchEnd = static_cast<size_t>(endPos - 1 - readStart); searchEnd > 0;) {
+            size_t newline = text.rfind('\n', searchEnd);
+            if (newline == TStringBuf::npos) {
+                break;
+            }
+            if (auto block = parseLineAt(readStart + static_cast<i64>(newline) + 1)) {
+                return block;
+            }
+            searchEnd = newline;
+        }
+        return start == 0 ? parseLineAt(/*lineStart*/ 0) : std::nullopt;
+    }
+
+    EInputCodec GetCodec() const final
+    {
+        return EInputCodec::Uncompressed;
+    }
+
+    i64 GetProbeReach() const override
+    {
+        return LineProbeLimit;
+    }
+
+private:
+    //! The first timestamped line of [text], read from offset [start], that begins
+    //! less than [limit] bytes past [start]. A probe rounds up to the next line start.
+    static std::optional<TBlockInfo> FindLineBlock(TStringBuf text, i64 start, i64 limit)
+    {
+        size_t lineStart = 0;
+        if (start > 0) {
+            lineStart = text.find('\n');
+            if (lineStart == TStringBuf::npos) {
+                return std::nullopt;
+            }
+            ++lineStart;
+        }
+        while (lineStart < text.size() && static_cast<i64>(lineStart) < limit) {
+            if (auto block = ParseBlockHead(text.substr(lineStart, HeadProbeLimit), start + lineStart)) {
+                return block;
+            }
+            size_t newline = text.find('\n', lineStart);
+            if (newline == TStringBuf::npos) {
+                break;
+            }
+            lineStart = newline + 1;
+        }
+        return std::nullopt;
     }
 };
 
@@ -569,33 +685,22 @@ protected:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-ECompressionCodec ParseCompressionCodec(TStringBuf name)
+std::optional<EInputCodec> ParseCompressionCodec(TStringBuf name)
 {
     if (name == "auto") {
-        return ECompressionCodec::Auto;
+        return std::nullopt;
     }
     if (name == "zstd" || name == "zst") {
-        return ECompressionCodec::Zstd;
+        return EInputCodec::Zstd;
     }
     if (name == "gzip" || name == "gz") {
-        return ECompressionCodec::Gzip;
+        return EInputCodec::Gzip;
     }
     if (name == "plain" || name == "plaintext" || name == "text" || name == "none" || name == "raw") {
-        return ECompressionCodec::PlainText;
+        return EInputCodec::Uncompressed;
     }
     THROW_ERROR_EXCEPTION("Unknown compression codec %Qv (expected one of \"auto\", \"zstd\", \"gzip\", \"plain\")",
         name);
-}
-
-ECompressionCodec DetectCompressionCodec(TStringBuf fileName)
-{
-    if (fileName.EndsWith(".zst") || fileName.EndsWith(".zstd")) {
-        return ECompressionCodec::Zstd;
-    }
-    if (fileName.EndsWith(".gz")) {
-        return ECompressionCodec::Gzip;
-    }
-    return ECompressionCodec::PlainText;
 }
 
 std::vector<std::string> SplitCommandLine(TStringBuf line)
@@ -657,13 +762,13 @@ std::vector<std::string> SplitCommandLine(TStringBuf line)
 
 void FilterWithGrep(
     const std::vector<std::string>& grepArgs,
-    const std::function<void(IOutputStream&)>& produce,
+    const std::function<void(IOutputStream&)>& inputProducer,
     IOutputStream& output)
 {
     // TShellCommand requires TList<TString>; direct-init from std::string is fine.
     TList<TString> args(grepArgs.begin(), grepArgs.end());
 
-    // Stream grep's stdin from [produce] and grep's stdout into [output] rather
+    // Stream grep's stdin from |inputProducer| and grep's stdout into |output| rather
     // than buffering the whole slice in memory: a multi-gigabyte log would
     // otherwise be materialized several times over and get the process OOM-killed
     // (SIGKILL, exit code 137). Async mode lets us feed grep's stdin from this
@@ -680,7 +785,7 @@ void FilterWithGrep(
 
     {
         TFileOutput grepInput(TFile(command.GetInputHandle().Release()));
-        produce(grepInput);
+        inputProducer(grepInput);
         grepInput.Finish();
     }
 
@@ -696,20 +801,34 @@ void FilterWithGrep(
     }
 }
 
-ILogSliceEnginePtr CreateLogSliceEngine(ECompressionCodec codec, TStringBuf fileName)
+////////////////////////////////////////////////////////////////////////////////
+
+void ILogSliceEngine::Decode(
+    const TFile& file,
+    i64 start,
+    i64 end,
+    const std::function<void(TStringBuf)>& textConsumer,
+    const TDecodeOptions& options)
 {
-    if (codec == ECompressionCodec::Auto) {
-        codec = DetectCompressionCodec(fileName);
-    }
-    switch (codec) {
-        case ECompressionCodec::Zstd:
+    DecodeWhile(file, start, end, [&] (TStringBuf text) {
+        textConsumer(text);
+        return true;
+    }, options);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+ILogSliceEnginePtr CreateLogSliceEngine(
+    TStringBuf fileName,
+    std::optional<EInputCodec> codec)
+{
+    switch (codec.value_or(DetectInputCodec(fileName))) {
+        case EInputCodec::Zstd:
             return std::make_unique<TZstdSliceEngine>();
-        case ECompressionCodec::Gzip:
+        case EInputCodec::Gzip:
             return std::make_unique<TGzipSliceEngine>();
-        case ECompressionCodec::PlainText:
+        case EInputCodec::Uncompressed:
             return std::make_unique<TPlainTextSliceEngine>();
-        case ECompressionCodec::Auto:
-            break;
     }
     YT_ABORT();
 }

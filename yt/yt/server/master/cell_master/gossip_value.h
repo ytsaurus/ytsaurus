@@ -4,6 +4,9 @@
 
 #include <yt/yt/core/misc/serialize.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
+
 #include <util/generic/hash.h>
 
 namespace NYT::NCellMaster {
@@ -30,8 +33,14 @@ public:
         const NObjectClient::TCellTagSet& secondaryCellTags,
         bool allowMasterCellRemoval);
 
-    void Persist(const TPersistenceContext& context);
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    PHOENIX_DECLARE_TEMPLATE_TYPE(TGossipValue, 0xebb9de9d);
 };
+
+template <class TValue>
+void Serialize(const TGossipValue<TValue>& value, NYson::IYsonConsumer* consumer);
 
 ////////////////////////////////////////////////////////////////////////////////
 

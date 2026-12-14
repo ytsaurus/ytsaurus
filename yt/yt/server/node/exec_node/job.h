@@ -176,11 +176,12 @@ public:
 
     const NJobAgent::TArtifactStatistics& GetArtifactStatistics() const;
 
+    bool HasJobProxyStatistics() const;
     NYson::TYsonString GetStatistics() const;
-    NYson::TYsonString GetStatisticsForHeartbeat(bool omitDataStatisticsFromYson) const;
+    NYson::TYsonString GetStatisticsForHeartbeat(NControllerAgent::EJobStatisticsWireFlags wireFlags) const;
     void FillStatisticsForHeartbeat(
         TNonNullPtr<NControllerAgent::NProto::TJobStatus> status,
-        bool omitDataStatisticsFromYson) const;
+        NControllerAgent::EJobStatisticsWireFlags wireFlags) const;
     NChunkClient::NProto::TDataStatistics GetTotalInputDataStatistics() const;
     std::vector<NChunkClient::NProto::TDataStatistics> GetOutputDataStatistics() const;
 
@@ -346,6 +347,8 @@ private:
     std::optional<NJobAgent::TJobProfile> JobProxyPeakMemoryProfile_;
     NControllerAgent::TCoreInfos CoreInfos_;
 
+    bool FailRequested_ = false;
+
     bool InterruptionRequested_ = false;
     NConcurrency::TDelayedExecutorCookie InterruptionTimeoutCookie_;
     TInstant InterruptionDeadline_;
@@ -354,6 +357,8 @@ private:
 
     NYson::TYsonString StatisticsYson_ = NYson::TYsonString(TStringBuf("{}"));
     NYson::TYsonString StatisticsWithoutDataYson_ = NYson::TYsonString(TStringBuf("{}"));
+    mutable NYson::TYsonString CompactStatisticsYson_;
+    mutable NYson::TYsonString CompactStatisticsWithoutDataYson_;
     bool HasJobProxyStatistics_ = false;
     //! Data statistics included in the full StatisticsYson_.
     //! Output statistics cover the first FullYsonOutputTableCount_ tables.
@@ -589,7 +594,7 @@ private:
 
     TNetworkAttributes BuildNetworkAttributes(NControllerAgent::TNetworkProject networkProject) const;
 
-    TArtifactDownloadOptions MakeArtifactDownloadOptions();
+    TArtifactDownloadContext MakeArtifactDownloadContext();
 
     // Start async artifacts download.
     TFuture<std::vector<TArtifactPtr>> DownloadArtifacts();
@@ -614,10 +619,9 @@ private:
 
     void UpdateIOStatistics(const TStatistics& statistics);
 
-    void UpdateArtifactStatistics(
+    void UpdateFileArtifactStatistics(
         i64 compressedDataSize,
-        bool cacheHit,
-        bool isLayer);
+        ECacheEventType cacheEventType);
 
     std::vector<TShellCommandConfigPtr> GetSetupCommands();
 

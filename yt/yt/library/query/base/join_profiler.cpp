@@ -108,6 +108,43 @@ ISchemafulUnversionedReaderPtr ExecutePlanAndGetReader(
     return pipe->GetReader();
 }
 
+TConstOrderClausePtr MakeOrderByPrefixClause(const TJoinClause& joinClause)
+{
+    int foreignKeyPrefix = joinClause.ForeignKeyPrefix;
+    YT_VERIFY(foreignKeyPrefix > 0);
+
+    auto order = New<TOrderClause>();
+
+    if (joinClause.GroupClause) {
+        YT_VERIFY(std::ssize(joinClause.GroupClause->GroupItems) >= foreignKeyPrefix);
+
+        for (int index = 0; index < foreignKeyPrefix; ++index) {
+            const auto& item = joinClause.GroupClause->GroupItems[index];
+
+            YT_VERIFY(Compare(item.Expression, joinClause.ForeignEquations[index]));
+
+            order->OrderItems.push_back(TOrderItem{
+                .Expression = New<TReferenceExpression>(
+                    item.Expression->LogicalType,
+                    item.Name),
+                .Descending = false,
+            });
+        }
+    } else {
+        auto renamedSchema = joinClause.Schema.GetRenamedSchema();
+
+        for (int index = 0; index < foreignKeyPrefix; ++index) {
+            const auto& column = renamedSchema->Columns()[index];
+            order->OrderItems.push_back(TOrderItem{
+                .Expression = New<TReferenceExpression>(column.LogicalType(), column.Name()),
+                .Descending = false,
+            });
+        }
+    }
+
+    return order;
+}
+
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -125,7 +162,8 @@ public:
         , ForeignKeyPrefix_(foreignKeyPrefix)
     { }
 
-    ISchemafulUnversionedReaderPtr FetchJoinedRows(std::vector<TRow> keys, TRowBufferPtr /*permanentBuffer*/) override {
+    ISchemafulUnversionedReaderPtr FetchJoinedRows(std::vector<TRow> keys, TRowBufferPtr /*permanentBuffer*/) override
+    {
         if (keys.empty()) {
             return New<TBatchReader>(/*batch*/ nullptr);
         } else {
@@ -188,7 +226,8 @@ public:
             if (UseOrderByInJoinSubqueries_) {
                 joinSubquery->OrderClause = MakeOrderByPrefixClause(*JoinClause_);
             }
-            joinSubquery->Limit = OrderedReadWithPrefetchHint;
+            joinSubquery->ScanOrder = EScanOrder::Ordered;
+            joinSubquery->Prefetching = true;
 
             YT_TLOG_DEBUG("Evaluating remote subquery")
                 .With("SubqueryId", joinSubquery->Id);
@@ -419,8 +458,10 @@ private:
                 if (UseOrderByInJoinSubqueries_) {
                     newQuery->OrderClause = MakeOrderByPrefixClause(*JoinClause_);
                 }
-                // COMPAT(lukyan): Use ordered read without modification of protocol
-                newQuery->Limit = OrderedReadWithPrefetchHint;
+                newQuery->Prefetching = true;
+                newQuery->ScanOrder = EScanOrder::Ordered;
+            } else {
+                newQuery->ScanOrder = EScanOrder::Unordered;
             }
         } else {
             if (mode == EJoinSubqueryMode::Lookup) {
@@ -440,7 +481,9 @@ private:
             }
 
             newQuery->InferRanges = false;
-            newQuery->Limit = OrderedReadWithPrefetchHint;
+            newQuery->Prefetching = true;
+            newQuery->ScanOrder = EScanOrder::Ordered;
+
             if (UseOrderByInJoinSubqueries_) {
                 newQuery->OrderClause = MakeOrderByPrefixClause(*JoinClause_);
             }
@@ -484,42 +527,6 @@ private:
         }
 
         return true;
-    }
-
-    static TConstOrderClausePtr MakeOrderByPrefixClause(const TJoinClause& joinClause)
-    {
-        YT_VERIFY(joinClause.ForeignKeyPrefix > 0);
-
-        auto order = New<TOrderClause>();
-
-        if (joinClause.GroupClause) {
-            YT_VERIFY(joinClause.GroupClause->GroupItems.size() >= joinClause.ForeignKeyPrefix);
-
-            for (size_t index = 0; index < joinClause.ForeignKeyPrefix; ++index) {
-                const auto& item = joinClause.GroupClause->GroupItems[index];
-
-                YT_VERIFY(Compare(item.Expression, joinClause.ForeignEquations[index]));
-
-                order->OrderItems.push_back(TOrderItem{
-                    .Expression = New<TReferenceExpression>(
-                        item.Expression->LogicalType,
-                        item.Name),
-                    .Descending = false,
-                });
-            }
-        } else {
-            auto renamedSchema = joinClause.Schema.GetRenamedSchema();
-
-            for (size_t index = 0; index < joinClause.ForeignKeyPrefix; ++index) {
-                const auto& column = renamedSchema->Columns()[index];
-                order->OrderItems.push_back(TOrderItem{
-                    .Expression = New<TReferenceExpression>(column.LogicalType(), column.Name()),
-                    .Descending = false,
-                });
-            }
-        }
-
-        return order;
     }
 };
 

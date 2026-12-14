@@ -13,9 +13,13 @@ using namespace NTransactionClient;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TFuture<TCellTag> TTestChaosResidencyCache::GetChaosResidency(TObjectId /*objectId*/)
+TFuture<TCellTag> TTestChaosResidencyCache::GetChaosResidency(TObjectId objectId)
 {
-    return MakeFuture<TCellTag>(TError("Not implemented"));
+    auto guard = Guard(Lock_);
+    auto it = Residencies_.find(objectId);
+    return it == Residencies_.end()
+        ? MakeFuture<TCellTag>(TError("Chaos residency is not configured"))
+        : MakeFuture(it->second);
 }
 
 void TTestChaosResidencyCache::ForceRefresh(
@@ -28,12 +32,14 @@ void TTestChaosResidencyCache::UpdateChaosObjectResidency(
     TCellTag cellTag)
 {
     auto guard = Guard(Lock_);
+    Residencies_[objectId] = cellTag;
     LastUpdatedResidency_ = std::pair(objectId, cellTag);
 }
 
 void TTestChaosResidencyCache::RemoveChaosObjectResidency(TObjectId objectId)
 {
     auto guard = Guard(Lock_);
+    Residencies_.erase(objectId);
     LastRemovedObjectId_ = objectId;
 }
 
@@ -44,7 +50,10 @@ void TTestChaosResidencyCache::PingChaosObjectResidency(TObjectId objectId)
 }
 
 void TTestChaosResidencyCache::Clear()
-{ }
+{
+    auto guard = Guard(Lock_);
+    Residencies_.clear();
+}
 
 void TTestChaosResidencyCache::Reconfigure(TChaosResidencyCacheConfigPtr /*config*/)
 { }
@@ -109,6 +118,13 @@ TCellId TTestChaosConnection::GetMasterCellId(TCellTag /*cellTag*/) const
 
 IChannelPtr TTestChaosConnection::GetChaosChannelByObjectIdOrThrow(
     TChaosObjectId /*objectId*/,
+    NHydra::EPeerKind /*peerKind*/)
+{
+    return ChaosChannel_;
+}
+
+IChannelPtr TTestChaosConnection::GetChaosChannelByCellTag(
+    TCellTag /*cellTag*/,
     NHydra::EPeerKind /*peerKind*/)
 {
     return ChaosChannel_;

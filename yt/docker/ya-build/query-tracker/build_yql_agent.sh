@@ -47,7 +47,13 @@ mkdir -p $YQL_BUILD_PATH
 CORE_TARGETS=(
     # Build yql agent binary.
     "${YTSAURUS_SOURCE_PATH}/yt/yql/agent/bin"
-    
+
+    # Build qtworker and additional tools.
+    "${YTSAURUS_SOURCE_PATH}/yt/yql/tools/qtworker"
+    "${YTSAURUS_SOURCE_PATH}/yql/essentials/tools/udf_resolver"
+    "${YTSAURUS_SOURCE_PATH}/yql/essentials/tools/udf_dep_stub"
+    "${YTSAURUS_SOURCE_PATH}/yt/yql/tools/udf_admin"
+
     # Build mrjob binary.
     "${YTSAURUS_SOURCE_PATH}/yt/yql/tools/mrjob"
     
@@ -74,7 +80,6 @@ TRUSTED_UDF_NAMES=(
     hyperloglog
     hyperscan
     ip_base
-    json
     json2
     math
     pire
@@ -113,6 +118,7 @@ fi
 if [ "$build_python_udfs" == "yes" ]; then
   # Build yql system python udfs inside a docker container.
   # Extra docker mounts (e.g. the host ya cache/token) are provided by the caller via EXTRA_MOUNTS.
+  # YT_TOKEN, if set, lets ya use a YT cache from BUILD_FLAGS; docker skips it when unset.
   docker container run --rm --name yql-python-udfs-build \
     -v $YTSAURUS_SOURCE_PATH:/ytsaurus \
     -v $YQL_BUILD_PATH:/yql_build \
@@ -120,6 +126,7 @@ if [ "$build_python_udfs" == "yes" ]; then
     --env YTSAURUS_SOURCE_PATH=/ytsaurus \
     --env YQL_BUILD_PATH=/yql_build \
     --env "BUILD_FLAGS=$BUILD_FLAGS" \
+    --env YT_TOKEN \
     ghcr.io/ytsaurus/build-env:latest \
     /bin/bash -c \
     "/ytsaurus/yt/docker/ya-build/query-tracker/build_system_python_udfs.sh"
@@ -135,7 +142,8 @@ shared_libraries_dir=${YQL_BUILD_PATH}/yql_shared_libraries/yql
 trusted_udfs_dir=${shared_libraries_dir}/trusted_udfs
 mkdir -p "${trusted_udfs_dir}"
 if [[ "$BUILD_FLAGS" != *"--bazel-remote-put"* ]]; then
-    find "${YQL_BUILD_PATH}" -path "${shared_libraries_dir}" -prune -o -name 'lib*.so' -print0 \
+    find "${YQL_BUILD_PATH}" -path "${shared_libraries_dir}" -prune -o \
+        -name 'lib*.so' ! -name 'libyql_udf_dep_stub.so' -print0 \
         | xargs -0 -r -I '{}' cp -n '{}' "${shared_libraries_dir}"
 
     for udf_name in "${TRUSTED_UDF_NAMES[@]}"; do

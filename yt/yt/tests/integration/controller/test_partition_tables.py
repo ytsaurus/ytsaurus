@@ -1,8 +1,10 @@
+from yt_dynamic_tables_base import DynamicTablesBase
 from yt_env_setup import YTEnvSetup
 
 from yt_commands import (
     alter_table, authors, create, create_user, get, insert_rows, partition_tables, raises_yt_error, read_table, read_table_partition,
-    sorted_dicts, sync_create_cells, sync_flush_table, sync_mount_table, sync_reshard_table, write_table, make_rl_ace, set as yt_set)
+    sorted_dicts, sync_create_cells, sync_flush_table, sync_mount_table, sync_reshard_table, write_table, make_rl_ace,
+    ls, wait, set as yt_set)
 
 from yt.yson import dumps, to_yson_type
 
@@ -112,6 +114,7 @@ class TestPartitionTablesBase(YTEnvSetup):
 
 
 class TestPartitionTablesCommand(TestPartitionTablesBase):
+    NUM_TEST_PARTITIONS = 2
     ENABLE_MULTIDAEMON = True
     NUM_MASTERS = 1
     NUM_NODES = 1
@@ -186,6 +189,29 @@ class TestPartitionTablesCommand(TestPartitionTablesBase):
         self._create_table(dynamic_table, chunk_count=1, rows_per_chunk=1, row_weight=1, dynamic=True)
         with raises_yt_error("Partitioning versioned table by compressed data size is unimplemented"):
             partition_tables([dynamic_table], compressed_data_size_per_partition=1)
+
+    @authors("achains")
+    def test_row_range_partition_validation(self):
+        table = "//tmp/t"
+        self._create_table(table, chunk_count=1, rows_per_chunk=3, row_weight=1)
+
+        with raises_yt_error("Maximum partition count exceeded"):
+            partition_tables([f"{table}[#0,#0:#0]"], enable_cookies=True, max_partition_count=1)
+        with raises_yt_error("nonnegative row index"):
+            partition_tables([f"{table}[\"a\":\"b\"]"], enable_cookies=True)
+        with raises_yt_error("Row ranges for a single input path must form a contiguous interval"):
+            partition_tables([f"{table}[#2:,#1:#1,#0]"], enable_cookies=True)
+        with raises_yt_error("key guarantee"):
+            partition_tables([table], enable_cookies=True, enable_key_guarantee=True)
+        with raises_yt_error("requires ordered or unordered mode"):
+            partition_tables([table], enable_cookies=True, partition_mode="sorted")
+        dynamic_table = "//tmp/dynamic"
+        create("table", dynamic_table, attributes={"dynamic": True, "schema": [
+            {"name": "key", "type": "int64", "sort_order": "ascending"},
+            {"name": "value", "type": "string"},
+        ]})
+        with raises_yt_error("requires a static table"):
+            partition_tables([f"{dynamic_table}[#0,#2]"], enable_cookies=True)
 
     @authors("galtsev")
     @pytest.mark.parametrize("dynamic,sorted", [(False, False), (False, True), (True, False)])
@@ -781,10 +807,223 @@ class TestPartitionTablesCommand(TestPartitionTablesBase):
         assert actual_rows == expected_rows
 
 
+class PartitionTablesDistributionBase(YTEnvSetup):
+    ENABLE_MULTIDAEMON = True
+    NUM_MASTERS = 1
+    NUM_NODES = 1
+
+    @staticmethod
+    def _create_distribution_table(table):
+        chunk_count = 4
+        rows_per_chunk = 2
+        create("table", table, attributes={
+            "schema": [{"name": "value", "type": "int64"}],
+            "replication_factor": 1,
+        })
+        for chunk_index in range(chunk_count):
+            write_table(f"<append=%true>{table}", [
+                {"value": chunk_index * rows_per_chunk + row_index}
+                for row_index in range(rows_per_chunk)
+            ])
+
+        assert get(f"{table}/@chunk_count") == chunk_count
+        return chunk_count * rows_per_chunk
+
+    @authors("godgiven")
+    @pytest.mark.parametrize("partition_mode", ["ordered", "unordered"])
+    @pytest.mark.parametrize("include_empty_ranges", [False, True])
+    def test_adjusted_partition_distribution(self, partition_mode, include_empty_ranges):
+        table = "//tmp/partition-distribution"
+        row_count = self._create_distribution_table(table)
+        max_partition_count = 4
+        input_path = table
+        if include_empty_ranges:
+            # Empty ranges inside a chunk can still yield weighted chunk specs.
+            input_path = f"{table}[#0:#{row_count},#1:#1,#3:#3,#5:#5]"
+        options = {
+            "partition_mode": partition_mode,
+            "data_weight_per_partition": 1,
+            "max_partition_count": max_partition_count,
+        }
+        partitions = partition_tables(
+            [input_path],
+            adjust_data_weight_per_partition=True,
+            **options,
+        )
+
+        if include_empty_ranges:
+            assert 0 < len(partitions) <= max_partition_count
+        else:
+            assert len(partitions) == max_partition_count
+        weights = [partition["aggregate_statistics"]["data_weight"] for partition in partitions]
+        assert min(weights) > 0
+        assert 2 * max(weights) < sum(weights), weights
+
+        TestPartitionTablesBase.check_partitions(
+            [table],
+            partitions,
+            check_row_order=partition_mode == "ordered",
+        )
+
+        if not include_empty_ranges:
+            with raises_yt_error("Maximum partition count exceeded"):
+                partition_tables([table], adjust_data_weight_per_partition=False, **options)
+
+    @authors("godgiven")
+    @pytest.mark.parametrize("partition_mode", ["ordered", "unordered"])
+    def test_adjusted_partition_empty_input(self, partition_mode):
+        options = {
+            "partition_mode": partition_mode,
+            "data_weight_per_partition": 1,
+            "max_partition_count": 4,
+            "adjust_data_weight_per_partition": True,
+        }
+        assert partition_tables([], **options) == []
+
+        table = "//tmp/partition-empty"
+        create("table", table, attributes={"replication_factor": 1})
+        assert partition_tables([table], **options) == []
+
+        write_table(table, [{"value": 0}, {"value": 1}])
+        assert partition_tables([f"{table}[#1:#1]"], **options) == []
+
+
+class TestPartitionTablesDistributionNative(PartitionTablesDistributionBase):
+    DRIVER_BACKEND = "native"
+
+
+class TestPartitionTablesDistributionRpc(PartitionTablesDistributionBase):
+    DRIVER_BACKEND = "rpc"
+    ENABLE_RPC_PROXY = True
+    NUM_RPC_PROXIES = 1
+
+    @authors("godgiven")
+    def test_partition_distribution_dynamic_config(self):
+        table = "//tmp/partition-distribution-toggle"
+        self._create_distribution_table(table)
+        options = {
+            "data_weight_per_partition": 1,
+            "max_partition_count": 4,
+            "adjust_data_weight_per_partition": True,
+        }
+
+        def check_unordered_distribution(expect_skew):
+            partitions = partition_tables([table], partition_mode="unordered", **options)
+            assert len(partitions) == options["max_partition_count"]
+            statistics = [partition["aggregate_statistics"] for partition in partitions]
+            weights = [stats["data_weight"] for stats in statistics]
+            assert min(weights) > 0
+            if expect_skew:
+                assert 2 * max(weights) > sum(weights), weights
+                assert sorted(stats["row_count"] for stats in statistics) == [1, 1, 1, 5]
+            else:
+                assert 2 * max(weights) < sum(weights), weights
+                assert sorted(stats["row_count"] for stats in statistics) == [2, 2, 2, 2]
+            TestPartitionTablesBase.check_partitions([table], partitions)
+
+        check_unordered_distribution(expect_skew=False)
+
+        flag = "use_precomputed_input_size_in_partition_tables"
+        proxy, = ls("//sys/rpc_proxies")
+        orchid = f"//sys/rpc_proxies/{proxy}/orchid/cluster_connection/dynamic_config/{flag}"
+        with DynamicTablesBase.RpcProxyDynamicConfig(f"/cluster_connection/{flag}", False):
+            wait(lambda: not get(orchid))
+            check_unordered_distribution(expect_skew=True)
+
+            partitions = partition_tables([table], partition_mode="ordered", **options)
+            assert len(partitions) <= options["max_partition_count"]
+            TestPartitionTablesBase.check_partitions([table], partitions, check_row_order=True)
+
+            for mode in ("ordered", "unordered"):
+                assert partition_tables([f"{table}[#1:#1]"], partition_mode=mode, **options) == []
+
+        wait(lambda: get(orchid))
+        check_unordered_distribution(expect_skew=False)
+
+
+class TestTableRowRangePartitionBudget(YTEnvSetup):
+    ENABLE_MULTIDAEMON = True
+    NUM_MASTERS = 1
+    NUM_NODES = 1
+    DELTA_DRIVER_CONFIG = {"max_chunk_specs_per_table_row_range_partition_request": 5}
+
+    @authors("achains")
+    def test_chunk_spec_budget(self):
+        table = "//tmp/t"
+        create("table", table, attributes={
+            "schema": [{"name": "value", "type": "int64"}],
+            "replication_factor": 1,
+        })
+        rows = [{"value": i} for i in range(6)]
+        for row in rows:
+            write_table(f"<append=%true>{table}", [row])
+        assert get(f"{table}/@chunk_count") == 6
+
+        for paths in (
+            [f"{table}[#0:#6]"],
+            [f"{table}[#0:#3,#0:#3]"],
+            [f"{table}[#0:#3]", f"{table}[#0:#3]"],
+            [f"{table}{{value}}[#0:#3,#0:#3]"],
+        ):
+            with raises_yt_error(
+                "Total number of chunk specs in table partition cookies exceeds the limit"
+            ):
+                partition_tables(paths, enable_cookies=True)
+
+        partitions = partition_tables([f"{table}[#0:#2,#0:#3,#3:#3]"], enable_cookies=True)
+        partition_rows = [read_table_partition(part["cookie"]) for part in partitions]
+        assert partition_rows == [rows[:2], rows[:3], []]
+
+
 class OrderedPartitionSmallChunksBase(TestPartitionTablesBase):
     ENABLE_MULTIDAEMON = True
     NUM_NODES = 3
     ENABLE_RPC_PROXY = True
+
+    @authors("achains")
+    def test_ordered_row_range_cookies(self):
+        table = "//tmp/t"
+        other = "//tmp/u"
+        rows = [{"a": i, "b": str(i)} for i in range(6)]
+        create("table", table, attributes={"schema": [
+            {"name": "a", "type": "int64", "sort_order": "ascending"},
+            {"name": "b", "type": "string"},
+        ]})
+        write_table(table, rows[:3])
+        write_table(f"<append=%true>{table}", rows[3:])
+        create("table", other, attributes={"schema": [{"name": "c", "type": "int64"}]})
+        write_table(other, [{"c": 42}])
+
+        paths = [
+            f"{table}{{a}}[#2:#5,#1:#3,#20:#20,#0]",
+            other,
+            f"{table}{{b}}[#4:,#1:#5,#2:#3]",
+            f"{table}{{a}}[#2:#5]",
+            f"{table}{{a}}[#10:]",
+            to_yson_type(other, attributes={"ranges": []}),
+        ]
+        expected = [
+            (0, [{"a": 2}, {"a": 3}, {"a": 4}]),
+            (0, [{"a": 1}, {"a": 2}]),
+            (0, []),
+            (0, [{"a": 0}]),
+            (1, [{"c": 42}]),
+            (2, [{"b": "4"}, {"b": "5"}]),
+            (2, [{"b": "1"}, {"b": "2"}, {"b": "3"}, {"b": "4"}]),
+            (2, [{"b": "2"}]),
+            (3, [{"a": 2}, {"a": 3}, {"a": 4}]),
+            (4, []),
+        ]
+        partitions = partition_tables(paths, partition_mode="ordered", enable_cookies=True)
+        assert len(partitions) == len(expected)
+        for partition, (path_index, expected_rows) in zip(partitions, expected):
+            assert read_table_partition(partition["cookie"]) == expected_rows
+            assert partition["aggregate_statistics"]["row_count"] == len(expected_rows)
+            table_ranges = partition["table_ranges"]
+            assert len(table_ranges) == len(paths)
+            for index, path in enumerate(table_ranges):
+                assert len(path.attributes["ranges"]) == (1 if index == path_index else 0)
+            assert read_table(table_ranges[path_index]) == expected_rows
 
     @authors("achains")
     def test_ordered_partition_small_chunks(self):
@@ -848,7 +1087,11 @@ class PartitionTablesRlsBase(TestPartitionTablesBase):
 
     @authors("coteeq")
     @pytest.mark.parametrize("optimize_for", ["scan", "lookup"])
-    def test_read_partition_rls_authenticated_user(self, optimize_for):
+    @pytest.mark.parametrize("path, partition_options", [
+        ("//tmp/t{int}", {"data_weight_per_partition": 1}),
+        ("//tmp/t{int}[#1:#6,#6:#9]", {}),
+    ], ids=["by_weight", "by_row_ranges"])
+    def test_read_partition_rls_authenticated_user(self, optimize_for, path, partition_options):
         users = ["val_2", "val_7", "no_matching_rows"]
         for user in users:
             create_user(user)
@@ -870,11 +1113,11 @@ class PartitionTablesRlsBase(TestPartitionTablesBase):
 
         for user in users:
             partitions = partition_tables(
-                ["//tmp/t{int}"],
-                data_weight_per_partition=1,
+                [path],
                 enable_cookies=True,
                 omit_inaccessible_rows=True,
                 authenticated_user=user,
+                **partition_options,
             )
             assert len(partitions) > 1
 

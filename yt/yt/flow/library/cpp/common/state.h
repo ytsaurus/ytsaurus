@@ -10,20 +10,30 @@
 
 #include <yt/yt/flow/library/cpp/serializer/validate.h>
 
+#include <util/generic/strbuf.h>
+
 #include <util/stream/mem.h>
 
 namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void ValidateStateName(const std::string& name);
+void ValidateStateName(const TStateName& name);
+
+//! Returns the validated, slash-prefixed form of |name|.
+TStateName CanonicalizeStateName(const TStateName& name);
 
 //! Concatenates |prefix| with |segment| the way #WithPrefix() should work:
 //! if |segment| does not start with ``/`` then one ``/`` is prepended, then
 //! result is ``prefix + normalized_segment``. The result is validated via
 //! #ValidateStateName(). This lets callers pass either ``WithPrefix("state")``
 //! or ``WithPrefix("/state")`` uniformly.
-std::string ExtendStateNamePrefix(TStringBuf prefix, TStringBuf segment);
+TStateName ExtendStateNamePrefix(const TStateName& prefix, TStringBuf segment);
+
+//! Controller state name segments under which a computation controller nests the states of its sources and sinks:
+//! ``<segment>/<local stream or sink id>``.
+inline constexpr TStringBuf SourcesStateNameSegment = "sources";
+inline constexpr TStringBuf SinksStateNameSegment = "sinks";
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -47,6 +57,8 @@ struct IStateHolder
     virtual bool IsEmpty() const = 0;
     virtual void Clear() = 0;
     virtual NYson::TYsonString ToYsonView() const = 0;
+
+    virtual TSystemTimestamp GetTimestamp() const = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(IStateHolder);
@@ -145,6 +157,17 @@ public:
             return Get().ToYsonView();
         } else {
             return NYson::ConvertToYsonString(Get());
+        }
+    }
+
+    TSystemTimestamp GetTimestamp() const override
+    {
+        if constexpr (requires { { GetStateTimestamp(Get()) } -> std::convertible_to<TSystemTimestamp>; }) {
+            return GetStateTimestamp(Get());
+        } else if constexpr (requires { { Get().GetTimestamp() } -> std::convertible_to<TSystemTimestamp>; }) {
+            return Get().GetTimestamp();
+        } else {
+            THROW_ERROR_EXCEPTION("Reading a state timestamp is not supported");
         }
     }
 

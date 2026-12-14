@@ -1,10 +1,14 @@
 #include <yt/yt/core/test_framework/framework.h>
+
+#include <yt/yt/core/misc/collection_helpers.h>
+
 #include <yt/yt/flow/library/cpp/common/unittests/mock/time_provider.h>
 
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 #include <yt/yt/flow/library/cpp/controller/job_balancer_resource_queue.h>
 #include <yt/yt/flow/library/cpp/controller/job_balancer_result.h>
+#include <yt/yt/flow/library/cpp/controller/resource_instances.h>
 
 #include <yt/yt/flow/library/cpp/controller/unittests/mock/resource_balancer_helpers.h>
 
@@ -57,9 +61,537 @@ protected:
     {
         return CollectResourceContextForTesting(FlowView, MakeBalancerSpec(), Group);
     }
+
+    void SetUpExclusiveModels(const bool replacement)
+    {
+        auto donor = MakeComputationId("donor");
+        auto recipient = MakeComputationId("recipient");
+        auto oldModel = MakeResourceId("old");
+        auto newModel = MakeResourceId("new");
+        SetResourceSpec(oldModel, MakeResourceSpec({{"memory", 60}}, /*preloadRequired*/ true));
+        SetResourceSpec(newModel, MakeResourceSpec({{"memory", 60}, {"nvlink", 1}}, /*preloadRequired*/ true));
+        SetComputationSpec(donor, MakeComputationSpec(Group, {oldModel}));
+        SetComputationSpec(recipient, MakeComputationSpec(Group, {newModel}));
+        AddWorker(FlowView, "source", Group, {{"memory", 100}, {"nvlink", 1}});
+        AddWorker(FlowView, "remaining", Group, {{"memory", 100}});
+        AddWorker(FlowView, "busy", Group, {{"memory", 100}, {"nvlink", 1}});
+        AddPartition(FlowView, MakePartitionId(1), donor, /*rps*/ replacement ? 4.0 : 1.0, "source");
+        if (!replacement) {
+            AddPartition(FlowView, MakePartitionId(2), donor, /*rps*/ 1.0, "remaining");
+            SetPreloadIssued(FlowView, "remaining", oldModel);
+            SetPreloadCompleted(FlowView, "remaining", oldModel);
+            SetWorkerResourceStatus(FlowView, "remaining", oldModel, /*putRate*/ 1.0, /*fetchRate*/ 3.0, /*queueSize*/ 10.0, /*queueGrowthRate*/ -2.0);
+        }
+        for (int index = 10; index < 14; ++index) {
+            AddPartition(FlowView, MakePartitionId(index), recipient, /*rps*/ 1.0, "busy");
+        }
+        SetPreloadIssued(FlowView, "source", oldModel);
+        SetPreloadCompleted(FlowView, "source", oldModel);
+        SetPreloadIssued(FlowView, "busy", newModel);
+        SetPreloadCompleted(FlowView, "busy", newModel);
+        SetWorkerResourceStatus(
+            FlowView,
+            "source",
+            oldModel,
+            /*putRate*/ replacement ? 4.0 : 1.0,
+            /*fetchRate*/ replacement ? 4.0 : 3.0,
+            /*queueSize*/ 10.0,
+            /*queueGrowthRate*/ replacement ? 0.0 : -2.0);
+        SetWorkerResourceStatus(FlowView, "busy", newModel, /*putRate*/ 4.0, /*fetchRate*/ 1.0, /*queueSize*/ 100.0, /*queueGrowthRate*/ 3.0);
+    }
+
+    void SetUpMultipleVictims(const int donorCount, const int replacementMemory, const int replacementCount, const int sharedMemory = 0)
+    {
+        int donorMemory = sharedMemory > 0 ? 20 : 60;
+        int sourceMemory = donorCount * donorMemory + sharedMemory + 30;
+        auto shared = MakeResourceId("shared");
+        SetResourceSpec(shared, MakeResourceSpec({{"memory", sharedMemory}}));
+        AddWorker(FlowView, "source", Group, {{"memory", sourceMemory}, {"nvlink", 1}});
+        AddWorker(FlowView, "busy", Group, {{"memory", sourceMemory}, {"nvlink", 1}});
+        for (int index = 0; index < replacementCount; ++index) {
+            AddWorker(FlowView, "replacement" + std::to_string(index), Group, {{"memory", replacementMemory}});
+        }
+        for (int index = 0; index < donorCount; ++index) {
+            auto donor = MakeComputationId("donor" + std::to_string(index));
+            auto resource = MakeResourceId("old" + std::to_string(index));
+            auto resourceSpec = MakeResourceSpec({{"memory", donorMemory}}, /*preloadRequired*/ true);
+            resourceSpec->Dependencies.emplace(shared, New<TResourceDescription>());
+            SetResourceSpec(resource, resourceSpec);
+            SetComputationSpec(donor, MakeComputationSpec(Group, {resource}));
+            AddPartition(FlowView, MakePartitionId(index + 1), donor, /*rps*/ 2.0, "source");
+            SetPreloadIssued(FlowView, "source", resource);
+            SetPreloadCompleted(FlowView, "source", resource);
+            SetWorkerResourceStatus(
+                FlowView,
+                "source",
+                resource,
+                /*putRate*/ 2.0,
+                /*fetchRate*/ 2.0,
+                /*queueSize*/ 0.0,
+                /*queueGrowthRate*/ 0.0);
+        }
+        auto recipient = MakeComputationId("recipient");
+        auto newModel = MakeResourceId("new");
+        SetResourceSpec(newModel, MakeResourceSpec({{"memory", sourceMemory - 10}, {"nvlink", 1}}, /*preloadRequired*/ true));
+        SetComputationSpec(recipient, MakeComputationSpec(Group, {newModel}));
+        for (int index = 10; index < 14; ++index) {
+            AddPartition(FlowView, MakePartitionId(index), recipient, /*rps*/ 1.0, "busy");
+        }
+        SetPreloadIssued(FlowView, "busy", newModel);
+        SetPreloadCompleted(FlowView, "busy", newModel);
+        SetWorkerResourceStatus(
+            FlowView,
+            "busy",
+            newModel,
+            /*putRate*/ 4.0,
+            /*fetchRate*/ 1.0,
+            /*queueSize*/ 100.0,
+            /*queueGrowthRate*/ 3.0);
+    }
 };
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TEST_F(TResourceBalancerTest, Step3StartsJobsOnTheOnlyWorkerWithTheirModel)
+{
+    auto first = MakeResourceId("first");
+    auto second = MakeResourceId("second");
+    auto firstComputation = MakeComputationId("first");
+    auto secondComputation = MakeComputationId("second");
+    SetResourceSpec(first, MakeResourceSpec({{"memory", 60}}, /*preloadRequired*/ true));
+    SetResourceSpec(second, MakeResourceSpec({{"memory", 60}}, /*preloadRequired*/ true));
+    SetComputationSpec(firstComputation, MakeComputationSpec(Group, {first}));
+    SetComputationSpec(secondComputation, MakeComputationSpec(Group, {second}));
+    AddWorker(FlowView, "worker", Group, {{"memory", 100}});
+    AddPartition(FlowView, MakePartitionId(1), firstComputation);
+    AddPartition(FlowView, MakePartitionId(2), secondComputation);
+
+    for (const auto& loaded : {first, second}) {
+        SetPreloadIssued(FlowView, "worker", loaded);
+        SetPreloadCompleted(FlowView, "worker", loaded);
+
+        auto result = RunBalancer();
+        auto added = GetAddActions(result);
+        EXPECT_EQ(std::ssize(added), 1);
+        EXPECT_TRUE(added.contains(loaded == first ? MakePartitionId(1) : MakePartitionId(2)));
+        EXPECT_TRUE(GetPreloadAddActions(result).empty());
+        EXPECT_TRUE(GetPreloadDelActions(result).empty());
+
+        ClearPreloadIssued(FlowView, "worker", loaded);
+        GetOrCrash(FlowView->Feedback->WorkerStatuses, "worker")->PreloadedResourceStates.clear();
+    }
+}
+
+TEST_F(TResourceBalancerTest, EvictionPacksPartitionsOnRemainingModelCopy)
+{
+    SetUpExclusiveModels(/*replacement*/ false);
+    auto result = RunBalancer();
+    EXPECT_TRUE(GetDelActions(result).contains(MakePartitionId(1)));
+    auto adds = GetAddActions(result);
+    ASSERT_TRUE(adds.contains(MakePartitionId(1)));
+    EXPECT_EQ(GetOrCrash(adds, MakePartitionId(1)), "remaining");
+    auto preloads = GetPreloadAddActions(result);
+    ASSERT_EQ(std::ssize(preloads), 1);
+    EXPECT_EQ(preloads.front().WorkerAddress, "source");
+    EXPECT_EQ(preloads.front().ResourceId, MakeResourceId("new"));
+    auto unloads = GetPreloadDelActions(result);
+    ASSERT_EQ(std::ssize(unloads), 1);
+    EXPECT_EQ(unloads.front().WorkerAddress, "source");
+    EXPECT_EQ(unloads.front().ResourceId, MakeResourceId("old"));
+    for (const auto& [partitionId, worker] : adds) {
+        EXPECT_NE(worker, "source");
+    }
+}
+
+TEST_F(TResourceBalancerTest, EvictionStopsPartitionsBeforeReplacementPreloadCompletes)
+{
+    SetUpExclusiveModels(/*replacement*/ true);
+    auto result = RunBalancer();
+    EXPECT_TRUE(GetDelActions(result).contains(MakePartitionId(1)));
+    EXPECT_FALSE(GetAddActions(result).contains(MakePartitionId(1)));
+    THashMap<TResourceId, TWorkerId> preloads;
+    for (const auto& action : GetPreloadAddActions(result)) {
+        preloads.emplace(action.ResourceId, action.WorkerAddress);
+    }
+    ASSERT_EQ(std::ssize(preloads), 2);
+    EXPECT_EQ(GetOrCrash(preloads, MakeResourceId("old")), "remaining");
+    EXPECT_EQ(GetOrCrash(preloads, MakeResourceId("new")), "source");
+    auto unloads = GetPreloadDelActions(result);
+    ASSERT_EQ(std::ssize(unloads), 1);
+    EXPECT_EQ(unloads.front().WorkerAddress, "source");
+    EXPECT_EQ(unloads.front().ResourceId, MakeResourceId("old"));
+}
+
+TEST_F(TResourceBalancerTest, EvictionDoesNotReleaseSharedModel)
+{
+    SetUpExclusiveModels(/*replacement*/ false);
+    auto keeper = MakeComputationId("keeper");
+    SetComputationSpec(keeper, MakeComputationSpec(Group, {MakeResourceId("old")}));
+    AddPartition(FlowView, MakePartitionId(3), keeper, /*rps*/ 1.0, "source");
+    SetWorkerResourceStatus(FlowView, "source", MakeResourceId("old"), /*putRate*/ 2.0, /*fetchRate*/ 3.0, /*queueSize*/ 10.0, /*queueGrowthRate*/ -1.0);
+    auto result = RunBalancer();
+    EXPECT_TRUE(GetPreloadDelActions(result).empty());
+    for (const auto& action : GetPreloadAddActions(result)) {
+        EXPECT_FALSE(action.WorkerAddress == "source" && action.ResourceId == MakeResourceId("new"));
+    }
+    EXPECT_FALSE(GetDelActions(result).contains(MakePartitionId(1)));
+    EXPECT_FALSE(GetDelActions(result).contains(MakePartitionId(3)));
+}
+
+TEST_F(TResourceBalancerTest, Step4EvictsMultipleComputationsAtomically)
+{
+    SetUpMultipleVictims(/*donorCount*/ 2, /*replacementMemory*/ 100, /*replacementCount*/ 2);
+    auto result = RunBalancer();
+    auto dels = GetDelActions(result);
+    EXPECT_TRUE(dels.contains(MakePartitionId(1)));
+    EXPECT_TRUE(dels.contains(MakePartitionId(2)));
+    EXPECT_TRUE(GetAddActions(result).empty());
+    THashMap<TResourceId, TWorkerId> preloads;
+    for (const auto& action : GetPreloadAddActions(result)) {
+        preloads.emplace(action.ResourceId, action.WorkerAddress);
+    }
+    ASSERT_EQ(std::ssize(preloads), 3);
+    EXPECT_EQ(GetOrCrash(preloads, MakeResourceId("new")), "source");
+    EXPECT_NE(GetOrCrash(preloads, MakeResourceId("old0")), GetOrCrash(preloads, MakeResourceId("old1")));
+    EXPECT_EQ(std::ssize(GetPreloadDelActions(result)), 2);
+}
+
+TEST_F(TResourceBalancerTest, Step4KeepsVictimThatDoesNotNeedToMove)
+{
+    SetUpExclusiveModels(/*replacement*/ true);
+    auto cheap = MakeComputationId("cheap");
+    auto cheapModel = MakeResourceId("cheap");
+    SetResourceSpec(cheapModel, MakeResourceSpec({{"memory", 10}}, /*preloadRequired*/ true));
+    SetComputationSpec(cheap, MakeComputationSpec(Group, {cheapModel}));
+    AddPartition(FlowView, MakePartitionId(3), cheap, /*rps*/ 1.0, "source");
+    SetPreloadIssued(FlowView, "source", cheapModel);
+    SetPreloadCompleted(FlowView, "source", cheapModel);
+    SetWorkerResourceStatus(
+        FlowView,
+        "source",
+        cheapModel,
+        /*putRate*/ 1.0,
+        /*fetchRate*/ 1.0,
+        /*queueSize*/ 0.0,
+        /*queueGrowthRate*/ 0.0);
+
+    for (int memory : {100, 60}) {
+        GetOrCrash(FlowView->State->Workers, "remaining")->Capabilities["memory"] = memory;
+        GetOrCrash(FlowView->State->Workers, "busy")->Capabilities["memory"] = memory;
+
+        auto result = RunBalancer();
+        auto dels = GetDelActions(result);
+        EXPECT_TRUE(dels.contains(MakePartitionId(1)));
+        EXPECT_FALSE(dels.contains(MakePartitionId(3)));
+        auto unloads = GetPreloadDelActions(result);
+        ASSERT_EQ(std::ssize(unloads), 1);
+        EXPECT_EQ(unloads.front().WorkerAddress, "source");
+        EXPECT_EQ(unloads.front().ResourceId, MakeResourceId("old"));
+    }
+}
+
+TEST_F(TResourceBalancerTest, Step4DoesNotPartiallyEvictWhenReplacementMemoryRunsOut)
+{
+    SetUpMultipleVictims(/*donorCount*/ 2, /*replacementMemory*/ 100, /*replacementCount*/ 1);
+    auto result = RunBalancer();
+    EXPECT_TRUE(result.Actions.empty());
+    EXPECT_TRUE(result.PreloadResourceActions.empty());
+}
+
+TEST_F(TResourceBalancerTest, Step4ReleasesSharedDependencyAfterEvictingAllConsumers)
+{
+    SetUpMultipleVictims(/*donorCount*/ 2, /*replacementMemory*/ 120, /*replacementCount*/ 1, /*sharedMemory*/ 80);
+    auto result = RunBalancer();
+    EXPECT_TRUE(GetDelActions(result).contains(MakePartitionId(1)));
+    EXPECT_TRUE(GetDelActions(result).contains(MakePartitionId(2)));
+    THashMap<TResourceId, TWorkerId> preloads;
+    for (const auto& action : GetPreloadAddActions(result)) {
+        preloads.emplace(action.ResourceId, action.WorkerAddress);
+    }
+    ASSERT_EQ(std::ssize(preloads), 3);
+    EXPECT_EQ(GetOrCrash(preloads, MakeResourceId("new")), "source");
+    EXPECT_EQ(GetOrCrash(preloads, MakeResourceId("old0")), "replacement0");
+    EXPECT_EQ(GetOrCrash(preloads, MakeResourceId("old1")), "replacement0");
+}
+
+TEST_F(TResourceBalancerTest, Step4RetainsSharedDependencyOfAnotherGroup)
+{
+    SetUpMultipleVictims(/*donorCount*/ 2, /*replacementMemory*/ 120, /*replacementCount*/ 1, /*sharedMemory*/ 80);
+    auto otherGroup = MakeWorkerGroup("other");
+    GetOrCrash(FlowView->State->Workers, "source")->Groups.push_back(otherGroup);
+    auto keeper = MakeComputationId("keeper");
+    SetComputationSpec(keeper, MakeComputationSpec(otherGroup, {MakeResourceId("shared")}));
+    AddPartition(FlowView, MakePartitionId(20), keeper, /*rps*/ 1.0, "source");
+    auto result = RunBalancer();
+    EXPECT_TRUE(result.Actions.empty());
+    EXPECT_TRUE(result.PreloadResourceActions.empty());
+}
+
+TEST_F(TResourceBalancerTest, Step4CanEvictMoreComputationsThanWorkers)
+{
+    SetUpMultipleVictims(/*donorCount*/ 4, /*replacementMemory*/ 240, /*replacementCount*/ 1);
+    auto result = RunBalancer();
+    auto dels = GetDelActions(result);
+    for (int index = 1; index <= 4; ++index) {
+        EXPECT_TRUE(dels.contains(MakePartitionId(index)));
+    }
+    EXPECT_EQ(std::ssize(GetPreloadAddActions(result)), 5);
+    EXPECT_EQ(std::ssize(GetPreloadDelActions(result)), 4);
+}
+
+TEST_F(TResourceBalancerTest, EvictionPreservesGracefulDestinationWhileNewModelWaits)
+{
+    SetUpExclusiveModels(/*replacement*/ false);
+    PreloadingTimeout = TDuration::Minutes(30);
+    auto first = RunBalancer();
+    ASSERT_TRUE(GetDelActions(first).contains(MakePartitionId(1)));
+    ASSERT_EQ(GetOrCrash(GetAddActions(first), MakePartitionId(1)), "remaining");
+    FlowView->EphemeralState->GetPartitionState(MakePartitionId(1))->PendingGracefulRebalanceWorkerAddress = "remaining";
+    ClearPreloadIssued(FlowView, "source", MakeResourceId("old"));
+    SetPreloadIssued(FlowView, "source", MakeResourceId("new"), TInstant::Now());
+
+    auto next = RunBalancer();
+    EXPECT_FALSE(GetDelActions(next).contains(MakePartitionId(1)));
+    EXPECT_FALSE(GetAddActions(next).contains(MakePartitionId(1)));
+    for (const auto& action : GetPreloadAddActions(next)) {
+        EXPECT_FALSE(action.WorkerAddress == "source" && action.ResourceId == MakeResourceId("old"));
+    }
+    for (const auto& action : GetPreloadDelActions(next)) {
+        EXPECT_FALSE(action.WorkerAddress == "source" && action.ResourceId == MakeResourceId("new"));
+    }
+}
+
+TEST_F(TResourceBalancerTest, EvictionKeepsModelUsedByAnotherWorkerGroup)
+{
+    SetUpExclusiveModels(/*replacement*/ false);
+    auto otherGroup = MakeWorkerGroup("other");
+    auto keeper = MakeComputationId("keeper");
+    GetOrCrash(FlowView->State->Workers, "source")->Groups.push_back(otherGroup);
+    SetComputationSpec(keeper, MakeComputationSpec(otherGroup, {MakeResourceId("old")}));
+    AddPartition(FlowView, MakePartitionId(3), keeper, /*rps*/ 1.0, "source");
+    auto result = RunBalancer();
+    for (const auto& action : GetPreloadDelActions(result)) {
+        EXPECT_FALSE(action.WorkerAddress == "source" && action.ResourceId == MakeResourceId("old"));
+    }
+    for (const auto& action : GetPreloadAddActions(result)) {
+        EXPECT_FALSE(action.WorkerAddress == "source" && action.ResourceId == MakeResourceId("new"));
+    }
+}
+
+TEST_F(TResourceBalancerTest, EvictionKeepsModelAtPendingDestinationOfAnotherGroup)
+{
+    SetUpExclusiveModels(/*replacement*/ false);
+    auto otherGroup = MakeWorkerGroup("other");
+    auto keeper = MakeComputationId("keeper");
+    auto oldModel = MakeResourceId("old");
+    GetOrCrash(FlowView->State->Workers, "source")->Groups.push_back(otherGroup);
+    AddWorker(FlowView, "foreign", otherGroup, {{"memory", 100}});
+    SetComputationSpec(keeper, MakeComputationSpec(otherGroup, {oldModel}));
+    AddPartition(FlowView, MakePartitionId(3), keeper, /*rps*/ 1.0, "foreign");
+    FlowView->EphemeralState->GetPartitionState(MakePartitionId(3))->PendingGracefulRebalanceWorkerAddress = "source";
+
+    auto result = RunBalancer();
+    for (const auto& action : GetPreloadDelActions(result)) {
+        EXPECT_FALSE(action.WorkerAddress == "source" && action.ResourceId == oldModel);
+    }
+    for (const auto& action : GetPreloadAddActions(result)) {
+        EXPECT_FALSE(action.WorkerAddress == "source" && action.ResourceId == MakeResourceId("new"));
+    }
+    EXPECT_FALSE(GetDelActions(result).contains(MakePartitionId(1)));
+}
+
+TEST_F(TResourceBalancerTest, EvictionIgnoresControllerOnlyResourcesOfAnotherGroup)
+{
+    SetUpExclusiveModels(/*replacement*/ false);
+    auto otherGroup = MakeWorkerGroup("other");
+    auto keeper = MakeComputationId("keeper");
+    GetOrCrash(FlowView->State->Workers, "source")->Groups.push_back(otherGroup);
+    auto spec = MakeComputationSpec(otherGroup, {MakeResourceId("old")});
+    auto resource = GetOrCrash(spec->RequiredResourceIds, MakeResourceId("old"));
+    resource->Worker = false;
+    resource->Controller = true;
+    SetComputationSpec(keeper, spec);
+    AddPartition(FlowView, MakePartitionId(3), keeper, /*rps*/ 1.0, "source");
+    auto result = RunBalancer();
+    EXPECT_TRUE(GetDelActions(result).contains(MakePartitionId(1)));
+    auto unloads = GetPreloadDelActions(result);
+    ASSERT_EQ(std::ssize(unloads), 1);
+    EXPECT_EQ(unloads.front().WorkerAddress, "source");
+    EXPECT_EQ(unloads.front().ResourceId, MakeResourceId("old"));
+}
+
+TEST_F(TResourceBalancerTest, DependencyCapabilitiesPreventImpossiblePlacement)
+{
+    auto computation = MakeComputationId("computation");
+    auto root = MakeResourceId("root");
+    auto dependency = MakeResourceId("dependency");
+    auto rootSpec = MakeResourceSpec({{"memory", 60}});
+    rootSpec->Dependencies[dependency] = New<TResourceDescription>();
+    SetResourceSpec(root, rootSpec);
+    SetResourceSpec(dependency, MakeResourceSpec({{"memory", 50}}));
+    SetComputationSpec(computation, MakeComputationSpec(Group, {root}));
+    AddWorker(FlowView, "worker", Group, {{"memory", 100}});
+    AddPartition(FlowView, MakePartitionId(1), computation);
+
+    EXPECT_TRUE(GetAddActions(RunBalancer()).empty());
+}
+
+TEST_F(TResourceBalancerTest, AlwaysOnDependencyClosureConsumesCapabilitiesWithoutPartitions)
+{
+    auto alwaysOn = MakeResourceId("always_on");
+    auto dependency = MakeResourceId("dependency");
+    auto model = MakeResourceId("model");
+    auto alwaysOnSpec = MakeResourceSpec({{"memory", 20}});
+    alwaysOnSpec->AlwaysOn = true;
+    alwaysOnSpec->Dependencies.emplace(dependency, New<TResourceDescription>());
+    SetResourceSpec(alwaysOn, alwaysOnSpec);
+    SetResourceSpec(dependency, MakeResourceSpec({{"memory", 40}}));
+    SetResourceSpec(model, MakeResourceSpec({{"memory", 60}}));
+    SetComputationSpec(MakeComputationId("keeper"), MakeComputationSpec(Group, {alwaysOn}));
+    auto computation = MakeComputationId("computation");
+    SetComputationSpec(computation, MakeComputationSpec(Group, {model}));
+    AddWorker(FlowView, "worker", Group, {{"memory", 100}});
+    AddPartition(FlowView, MakePartitionId(1), computation);
+    FlowView->State->ExecutionSpec->PipelineState->TrySetValue(EPipelineState::Working, TestVersionProvider());
+    FlowView->State->StartMutation();
+    NController::EnsureResourceInstances(FlowView);
+    FlowView->State->CommitMutation();
+
+    EXPECT_TRUE(GetAddActions(RunBalancer()).empty());
+}
+
+TEST_F(TResourceBalancerTest, IdleAssignedResourceKeepsCapacityUntilRetired)
+{
+    auto resident = MakeResourceId("resident");
+    auto replacement = MakeResourceId("replacement");
+    auto computation = MakeComputationId("recipient");
+    SetResourceSpec(resident, MakeResourceSpec({{"memory", 60}}));
+    SetResourceSpec(replacement, MakeResourceSpec({{"memory", 60}}, /*preloadRequired*/ true));
+    SetComputationSpec(MakeComputationId("former"), MakeComputationSpec(Group, {resident}));
+    SetComputationSpec(computation, MakeComputationSpec(Group, {replacement}));
+    AddWorker(FlowView, "occupied", Group, {{"memory", 100}});
+    AddPartition(FlowView, MakePartitionId(1), computation);
+
+    FlowView->State->ExecutionSpec->PipelineState->TrySetValue(EPipelineState::Working, TestVersionProvider());
+    FlowView->State->StartMutation();
+    NController::EnsureResourceInstances(FlowView);
+    FlowView->State->CommitMutation();
+
+    auto& instances = FlowView->State->ExecutionSpec->Layout->ResourceInstances;
+    ASSERT_EQ(instances.size(), 1u);
+    const auto& [instanceId, instance] = *instances.begin();
+    ASSERT_EQ(instance->ResourceId, resident);
+
+    auto status = New<TWorkerStatus>();
+    status->WorkerIncarnationId = instance->WorkerIncarnationId;
+    FlowView->Feedback->WorkerStatuses.emplace("occupied", status);
+    auto reported = New<TWorkerResourceStatus>();
+    reported->ResourceId = resident;
+    status->ResourceInstanceStatuses.emplace(instanceId, reported);
+    EXPECT_EQ(std::ssize(GetPreloadAddActions(RunBalancer())), 1);
+
+    reported->LoadState = EResourceLoadState::Loading;
+    EXPECT_TRUE(GetPreloadAddActions(RunBalancer()).empty());
+    reported->LoadState = EResourceLoadState::Loaded;
+    EXPECT_TRUE(GetPreloadAddActions(RunBalancer()).empty());
+
+    status->WorkerIncarnationId = TIncarnationId(TGuid::Create());
+    EXPECT_EQ(std::ssize(GetPreloadAddActions(RunBalancer())), 1);
+    status->WorkerIncarnationId = instance->WorkerIncarnationId;
+    status->ResourceInstanceStatuses.erase(instanceId);
+    status->ResourceInstanceStatuses.emplace(TResourceInstanceId(TGuid::Create()), reported);
+    EXPECT_EQ(std::ssize(GetPreloadAddActions(RunBalancer())), 1);
+
+    status->ResourceInstanceStatuses.emplace(instanceId, reported);
+    AddWorker(FlowView, "free", Group, {{"memory", 100}});
+    auto preloads = GetPreloadAddActions(RunBalancer());
+    ASSERT_EQ(std::ssize(preloads), 1);
+    EXPECT_EQ(preloads.front().WorkerAddress, "free");
+    EXPECT_EQ(preloads.front().ResourceId, replacement);
+}
+
+TEST_F(TResourceBalancerTest, SharedDependencyConsumesCapabilitiesOnce)
+{
+    auto first = MakeComputationId("first");
+    auto second = MakeComputationId("second");
+    auto firstRoot = MakeResourceId("first_root");
+    auto secondRoot = MakeResourceId("second_root");
+    auto dependency = MakeResourceId("shared_dependency");
+    auto firstRootSpec = MakeResourceSpec({{"memory", 20}});
+    firstRootSpec->Dependencies[dependency] = New<TResourceDescription>();
+    SetResourceSpec(firstRoot, firstRootSpec);
+    auto secondRootSpec = MakeResourceSpec({{"memory", 20}});
+    secondRootSpec->Dependencies[dependency] = New<TResourceDescription>();
+    SetResourceSpec(secondRoot, secondRootSpec);
+    SetResourceSpec(dependency, MakeResourceSpec({{"memory", 60}}));
+    SetComputationSpec(first, MakeComputationSpec(Group, {firstRoot}));
+    SetComputationSpec(second, MakeComputationSpec(Group, {secondRoot}));
+    AddWorker(FlowView, "worker", Group, {{"memory", 100}});
+    AddPartition(FlowView, MakePartitionId(1), first);
+    AddPartition(FlowView, MakePartitionId(2), second);
+
+    auto adds = GetAddActions(RunBalancer());
+    EXPECT_EQ(std::ssize(adds), 2);
+}
+
+TEST_F(TResourceBalancerTest, EvictionFreesUnsharedNonPreloadableDependency)
+{
+    auto donor = MakeComputationId("donor");
+    auto recipient = MakeComputationId("recipient");
+    auto oldModel = MakeResourceId("old");
+    auto dependency = MakeResourceId("dependency");
+    auto newModel = MakeResourceId("new");
+    auto oldModelSpec = MakeResourceSpec(/*requiredCaps*/ {}, /*preloadRequired*/ true);
+    oldModelSpec->Dependencies[dependency] = New<TResourceDescription>();
+    SetResourceSpec(oldModel, oldModelSpec);
+    SetResourceSpec(dependency, MakeResourceSpec({{"memory", 60}}));
+    SetResourceSpec(newModel, MakeResourceSpec({{"memory", 60}, {"nvlink", 1}}, /*preloadRequired*/ true));
+    SetComputationSpec(donor, MakeComputationSpec(Group, {oldModel}));
+    SetComputationSpec(recipient, MakeComputationSpec(Group, {newModel}));
+    AddWorker(FlowView, "source", Group, {{"memory", 100}, {"nvlink", 1}});
+    AddWorker(FlowView, "remaining", Group, {{"memory", 100}});
+    AddWorker(FlowView, "busy", Group, {{"memory", 100}, {"nvlink", 1}});
+    AddPartition(FlowView, MakePartitionId(1), donor, /*rps*/ 1.0, "source");
+    AddPartition(FlowView, MakePartitionId(2), donor, /*rps*/ 1.0, "remaining");
+    for (int index = 10; index < 14; ++index) {
+        AddPartition(FlowView, MakePartitionId(index), recipient, /*rps*/ 1.0, "busy");
+    }
+    SetPreloadIssued(FlowView, "source", oldModel);
+    SetPreloadCompleted(FlowView, "source", oldModel);
+    SetPreloadIssued(FlowView, "remaining", oldModel);
+    SetPreloadCompleted(FlowView, "remaining", oldModel);
+    SetPreloadIssued(FlowView, "busy", newModel);
+    SetPreloadCompleted(FlowView, "busy", newModel);
+    SetWorkerResourceStatus(FlowView, "source", oldModel, /*putRate*/ 1.0, /*fetchRate*/ 3.0, /*queueSize*/ 10.0, /*queueGrowthRate*/ -2.0);
+    SetWorkerResourceStatus(FlowView, "remaining", oldModel, /*putRate*/ 1.0, /*fetchRate*/ 3.0, /*queueSize*/ 10.0, /*queueGrowthRate*/ -2.0);
+    SetWorkerResourceStatus(FlowView, "busy", newModel, /*putRate*/ 4.0, /*fetchRate*/ 1.0, /*queueSize*/ 100.0, /*queueGrowthRate*/ 3.0);
+
+    auto result = RunBalancer();
+    EXPECT_TRUE(GetDelActions(result).contains(MakePartitionId(1)));
+    EXPECT_EQ(GetOrCrash(GetAddActions(result), MakePartitionId(1)), "remaining");
+    bool addedNewModelOnSource = false;
+    for (const auto& action : GetPreloadAddActions(result)) {
+        addedNewModelOnSource |= action.ResourceId == newModel && action.WorkerAddress == "source";
+    }
+    EXPECT_TRUE(addedNewModelOnSource);
+}
+
+TEST_F(TResourceBalancerTest, EvictionKeepsAutoAssignedDependencyWithoutRunningPartitions)
+{
+    SetUpExclusiveModels(/*replacement*/ false);
+    auto dependency = MakeResourceId("dependency");
+    auto oldModelSpec = MakeResourceSpec(/*requiredCaps*/ {}, /*preloadRequired*/ true);
+    oldModelSpec->Dependencies.emplace(dependency, New<TResourceDescription>());
+    SetResourceSpec(MakeResourceId("old"), oldModelSpec);
+    SetResourceSpec(dependency, MakeResourceSpec({{"memory", 60}}));
+    SetComputationSpec(MakeComputationId("keeper"), MakeComputationSpec(Group, {dependency}));
+
+    auto result = RunBalancer();
+    for (const auto& action : GetPreloadAddActions(result)) {
+        EXPECT_FALSE(action.WorkerAddress == "source" && action.ResourceId == MakeResourceId("new"));
+    }
+    EXPECT_FALSE(GetDelActions(result).contains(MakePartitionId(1)));
+}
 
 //! Empty pipeline — no workers, no partitions.
 //! Expected: empty result, no crash.

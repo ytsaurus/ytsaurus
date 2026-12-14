@@ -816,7 +816,8 @@ void TYtGraphV2::LeaveIntermediateTables(NYT::IClientBasePtr client, NYT::ITrans
             client->Merge(
                 NYT::TMergeOperationSpec{}
                     .AddInput(NYT::TRichYPath(path).TransactionId(tx->GetId()))
-                    .Output(path + "_failed"));
+                    .Output(path + "_failed")
+                    .Pool(Config_.GetPool()));
         }
     }
 }

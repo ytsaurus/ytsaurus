@@ -60,7 +60,7 @@ class TTestTwoLevelCache
 {
 public:
     TTestTwoLevelCache()
-        : TTwoLevelCache(NProfiling::TProfiler{})
+        : TTwoLevelCache(NProfiling::TProfiler{}, /*uncompressedShardCount*/ 16, /*compressedShardCount*/ 16)
     { }
 
 protected:

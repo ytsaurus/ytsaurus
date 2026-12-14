@@ -32,6 +32,7 @@ TEST(TStateMock, TMutableStateClient)
         TMutableStateClient<std::string> state;
         manager->CreateContext()->InitClient<std::string>(state, "state");
         EXPECT_EQ(*state, "5");
+        EXPECT_THROW_WITH_SUBSTRING(state.GetAccessor().GetTimestamp(), "not supported");
         EXPECT_FALSE(state.IsEmpty());
         *state = "";
         manager->Sync();
@@ -65,6 +66,12 @@ struct TTestState
     : public NYTree::TYsonStruct
 {
     int Value{};
+    TSystemTimestamp Timestamp = ZeroSystemTimestamp;
+
+    TSystemTimestamp GetTimestamp() const
+    {
+        return Timestamp;
+    }
 
     REGISTER_YSON_STRUCT(TTestState);
 
@@ -86,6 +93,9 @@ TEST(TStateMock, TMutableStateClientYsonStruct)
         manager->CreateContext()->InitClient<TTestState>(state, "state");
         EXPECT_EQ(state->Value, 0);
         EXPECT_TRUE(state.IsEmpty());
+        EXPECT_EQ(state.GetAccessor().GetTimestamp(), ZeroSystemTimestamp);
+        state->Timestamp = TSystemTimestamp(123);
+        EXPECT_EQ(state.GetAccessor().GetTimestamp(), TSystemTimestamp(123));
         state->Value = 5;
         EXPECT_FALSE(state.IsEmpty());
         manager->Sync();

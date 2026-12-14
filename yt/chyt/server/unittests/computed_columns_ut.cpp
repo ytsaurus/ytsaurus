@@ -6,8 +6,9 @@
 #include <yt/chyt/server/config.h>
 
 #include <Interpreters/Context.h>
-#include <Parsers/parseQuery.h>
+
 #include <Parsers/ExpressionListParsers.h>
+#include <Parsers/parseQuery.h>
 
 #include <DBPoco/Util/AbstractConfiguration.h>
 #include <DBPoco/Util/XMLConfiguration.h>
@@ -34,7 +35,7 @@ protected:
     }
 };
 
-TEST_P(TComputedColumnPredicatePopulationTest, Test)
+TEST_P(TComputedColumnPredicatePopulationTest, PopulatePredicate)
 {
     const auto& [schema, originalPredicate, expectedPredicateWithIn, expectedPredicateWithDnf] = GetParam();
 

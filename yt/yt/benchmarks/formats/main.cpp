@@ -263,8 +263,9 @@ int main(int argc, char** argv)
 
         TBufferedOutput output(&Cout, 1024 * 1024);
         if (format == "yson") {
-            NYson::TYsonWriter consumer(&output, NYson::EYsonFormat::Binary, NYson::EYsonType::ListFragment);
+            NYson::TBufferedYsonWriter consumer(&output, NYson::EYsonFormat::Binary, NYson::EYsonType::ListFragment);
             BenchmarkConsume(keys, values, &consumer);
+            consumer.Flush();
         } else if (format == "json") {
             auto jsonConsumer = CreateJsonConsumer(&output, NYson::EYsonType::ListFragment, GetJsonConfig());
             BenchmarkConsume(keys, values, jsonConsumer.get());

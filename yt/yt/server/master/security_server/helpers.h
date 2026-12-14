@@ -59,11 +59,33 @@ void ValidateSuperuserOnAttributeModification(
     const ISecurityManagerPtr& securityManager,
     TStringBuf attribute);
 
+//! Validates access to those attributes which can be read only by superusers.
+void ValidateSuperuserOnAttributeAccess(
+    const ISecurityManagerPtr& securityManager,
+    TStringBuf attribute);
+
 ////////////////////////////////////////////////////////////////////////////////
 
 int GetAccountShardIndex(TAccountId accountId);
 
 int GetAccountProfilingBucketIndex(TAccountId accountId);
+
+////////////////////////////////////////////////////////////////////////////////
+
+//! Preserve the legacy attributes as a view of the universum group entry.
+//! Other groups are exposed under per_group, using their current names.
+template <class TSerializeGroup, class TIncludeGroup = decltype([] (auto) { return true; })>
+void SerializeAccountResources(
+    NYson::IYsonConsumer* consumer,
+    const NCellMaster::TBootstrap* bootstrap,
+    TSerializeGroup serializeGroup,
+    TIncludeGroup includeGroup = {});
+
+TCellGroupToResourceLimits DeserializeAccountResourceLimits(
+    NYTree::INodePtr node,
+    const NCellMaster::TBootstrap* bootstrap,
+    const TClusterResourceLimits& defaultUniversumGroupLimits,
+    const TClusterResourceLimits& defaultGroupLimits);
 
 ////////////////////////////////////////////////////////////////////////////////
 

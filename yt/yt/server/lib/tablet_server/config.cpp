@@ -35,6 +35,8 @@ void TDynamicReplicatedTableTrackerConfig::Register(TRegistrar registrar)
         .GreaterThanOrEqual(0);
     registrar.Parameter("client_expiration_time", &TThis::ClientExpirationTime)
         .Default(TDuration::Minutes(1));
+    registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
+        .DefaultNew();
 
     registrar.Preprocessor([] (TThis* config) {
         config->ClusterStateCache->ExpirationPeriod = config->CheckPeriod;

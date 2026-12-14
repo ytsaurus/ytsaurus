@@ -2,6 +2,8 @@
 
 #include "test_runtime_context.h"
 
+#include <yt/yt/flow/library/cpp/process_function/host/computation_runtime_context.h>
+
 #include <yt/yt/flow/library/cpp/computation/computation_base.h>
 #include <yt/yt/flow/library/cpp/computation/event_timestamp_assigner.h>
 #include <yt/yt/flow/library/cpp/computation/meta_setter.h>
@@ -12,6 +14,7 @@
 #include <yt/yt/flow/library/cpp/common/registry.h>
 
 #include <yt/yt/core/misc/collection_helpers.h>
+#include <yt/yt/core/misc/finally.h>
 
 #include <yt/yt/core/ytree/convert.h>
 
@@ -69,6 +72,10 @@ TProcessFunctionGraphTestHarness::TProcessFunctionGraphTestHarness(
 {
     THROW_ERROR_EXCEPTION_UNLESS(Computation_->ProcessFunctionGraph,
         "Computation spec of a process function graph test has no \"process_function_graph\"");
+    // A source keys messages by its partition, so its computation keeps its own `group_by_schema`.
+    if (GetProcessFunctionGraphHost(*Computation_) == EProcessFunctionGraphHost::SwiftSource) {
+        return;
+    }
     // An omitted `group_by_schema` parses as an empty schema.
     if (!Computation_->GroupBySchema || Computation_->GroupBySchema->Columns().empty()) {
         Computation_->GroupBySchema = KeySchema_;
@@ -148,7 +155,8 @@ void TProcessFunctionGraphTestHarness::RunEpoch(
     TRegistry::Get()->ValidateProcessFunctionGraphDynamicParameters(Computation_, ConvertTo<IMapNodePtr>(DynamicParameters_));
 
     auto seqNo = TUniqueSeqNo(NextEpochSeqNo_++);
-    const bool swift = Computation_->ComputationClassName == "NYT::NFlow::TProcessFunctionSwiftMapComputation";
+    auto host = GetProcessFunctionGraphHost(*Computation_);
+    const bool swift = host != EProcessFunctionGraphHost::Transform;
     TTestRuntimeContextBuilder builder;
     for (const auto& streamId : Computation_->InputStreamIds) {
         builder.RegisterStream(streamId, GetOrCrash(Streams_, streamId)->Schema);
@@ -160,7 +168,7 @@ void TProcessFunctionGraphTestHarness::RunEpoch(
         builder.SetWatermark(streamId, watermark);
     }
     if (!swift) {
-        builder.SetEpochUniqueSeqNo(seqNo);
+        builder.SetEpochUniqueSeqNo(seqNo).SetOutputSystemTimestamp(CurrentTimestamp_);
     }
     auto runtime = builder
         // The builder completes a spec without outputs in place, so it gets a copy.
@@ -172,14 +180,32 @@ void TProcessFunctionGraphTestHarness::RunEpoch(
 
     auto input = New<TInputContext>(std::move(messages), std::move(timers));
     auto assigner = CreateEventTimestampAssigner(/*spec*/ nullptr);
-    auto setter = swift
-        ? (ConvertTo<TSwiftMapComputation::TParametersPtr>(Computation_->Parameters)->AllowBatchingWithRelaxedGuarantees
+    // Each host sets the meta of the graph outputs as in production.
+    IMetaSetterPtr setter;
+    switch (host) {
+        case EProcessFunctionGraphHost::Transform:
+            setter = CreateUniqueMetaSetter(Computation_, seqNo, CurrentTimestamp_, assigner);
+            break;
+
+        case EProcessFunctionGraphHost::SwiftMap:
+            setter = ConvertTo<TSwiftMapComputation::TParametersPtr>(Computation_->Parameters)->AllowBatchingWithRelaxedGuarantees
                 ? CreateSwiftMergeMetaSetter(Computation_, seqNo, assigner)
-                : CreateDeterministicMetaSetter(Computation_, assigner))
-        : CreateUniqueMetaSetter(Computation_, seqNo, CurrentTimestamp_, assigner);
-    auto output = New<TRootOutputCollector>(Computation_, setter);
+                : CreateDeterministicMetaSetter(Computation_, assigner);
+            break;
+
+        case EProcessFunctionGraphHost::SwiftSource:
+            setter = CreateDeterministicMetaSetter(Computation_, assigner);
+            break;
+    }
+    auto output = New<TRootOutputCollector>(Computation_, setter, /*supportsDistribute*/ host == EProcessFunctionGraphHost::SwiftSource);
     Environment_.PreloadEpoch(input);
-    Function_->Process(input, output->SetParents(input->GetMessages(), input->GetTimers(), {}), runtime);
+    {
+        auto resetTimestamp = Finally([runtime] {
+            StaticPointerCast<TComputationRuntimeContext>(runtime)->SetOutputSystemTimestampProvider({});
+        });
+        Function_->Process(input, output->SetParents(input->GetMessages(), input->GetTimers(), {}), runtime);
+    }
+
     Environment_.CommitEpoch();
 
     auto result = output->CollectResult();
@@ -187,6 +213,8 @@ void TProcessFunctionGraphTestHarness::RunEpoch(
         Messages_.push_back({
             .Message = std::move(result.OutputMessages[index]),
             .ParentIds = GetParentIds(result.OutputMessagesParentMessageIds[index]),
+            // Only a source collects this flag.
+            .Distribute = result.OutputMessagesDistribute.empty() || result.OutputMessagesDistribute[index],
         });
     }
     for (int index = 0; index < std::ssize(result.OutputTimers); ++index) {
@@ -239,7 +267,10 @@ void TProcessFunctionGraphTestHarness::EnsureInitialized()
     auto computationId = Environment_.GetComputationId();
     auto pipeline = New<TPipelineSpec>();
     for (const auto& [streamId, spec] : Streams_) {
-        pipeline->Streams[streamId] = CloneYsonStruct(spec);
+        // The source defines the schema of its stream, which has no pipeline spec.
+        if (!Computation_->SourceStreams.contains(streamId)) {
+            pipeline->Streams[streamId] = CloneYsonStruct(spec);
+        }
     }
     pipeline->Computations[computationId] = Computation_;
     ResolveProcessFunctionGraphs(pipeline);

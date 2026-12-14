@@ -490,18 +490,19 @@ class TestOrderedDynamicTablesProfiling(TestOrderedDynamicTablesBase):
 
     @authors("nadya73")
     def test_detailed_pull_queue_profiling(self):
+        table_path = f"//tmp/{generate_uuid()}"
         sync_create_cells(1)
-        self._create_ordered_table("//tmp/t", enable_detailed_profiling=True)
-        sync_mount_table("//tmp/t")
+        self._create_ordered_table(table_path, enable_detailed_profiling=True)
+        sync_mount_table(table_path)
 
         rows = [{"key": 1, "value": "one"}]
-        insert_rows("//tmp/t", rows)
+        insert_rows(table_path, rows)
 
         rpc_proxy = ls("//sys/rpc_proxies")[0]
 
         proxy_pull_queue_duration_histogram = profiler_factory().at_rpc_proxy(rpc_proxy).histogram(
             name="rpc_proxy/detailed_table_statistics/pull_queue_duration",
-            fixed_tags={"table_path": "//tmp/t", "user": "root"})
+            fixed_tags={"table_path": table_path, "user": "root"})
 
         def _remove_system_columns(rows):
             return [{"key": row["key"], "value": row["value"]} for row in rows]
@@ -521,7 +522,7 @@ class TestOrderedDynamicTablesProfiling(TestOrderedDynamicTablesBase):
                         raise e
                     return False
 
-            assert _remove_system_columns(pull_queue("//tmp/t", offset=0, partition_index=0)) == rows
+            assert _remove_system_columns(pull_queue(table_path, offset=0, partition_index=0)) == rows
 
             try:
                 wait(lambda: _check_histogram(proxy_pull_queue_duration_histogram), iter=5, sleep_backoff=0.5)
@@ -532,7 +533,7 @@ class TestOrderedDynamicTablesProfiling(TestOrderedDynamicTablesBase):
         wait(lambda: _check())
         assert profiler_factory().at_rpc_proxy(rpc_proxy).get(
             name="rpc_proxy/detailed_table_statistics/pull_queue_mount_cache_wait_time",
-            tags={"table_path": "//tmp/t"},
+            tags={"table_path": table_path},
             postprocessor=lambda data: data.get('all_time_max'),
             summary_as_max_for_all_time=True,
             export_summary_as_max=True,
@@ -960,13 +961,14 @@ class TestStatisticsReporter(TestStatisticsReporterBase, TestSortedDynamicTables
     @pytest.mark.parametrize("optimize_for", ["scan", "lookup"])
     @pytest.mark.parametrize("lookup_cache", [True, False])
     def test_data_bytes_transmitted_sorted(self, optimize_for, lookup_cache):
+        table_path = f"//tmp/{generate_uuid()}"
         SCHEMA = [
             {"name": "key", "type": "int64", "sort_order": "ascending"},
             {"name": "value", "type": "string", "max_inline_hunk_size": 10},
         ]
 
         self._create_simple_table(
-            "//tmp/t",
+            table_path,
             schema=SCHEMA,
             optimize_for=optimize_for,
             pivot_keys=[[], [20]],
@@ -974,7 +976,7 @@ class TestStatisticsReporter(TestStatisticsReporterBase, TestSortedDynamicTables
                 "dynamic_store_auto_flush_period": YsonEntity(),
             })
         if lookup_cache:
-            set("//tmp/t/@mount_config/lookup_cache_rows_per_tablet", 50)
+            set(f"{table_path}/@mount_config/lookup_cache_rows_per_tablet", 50)
 
         update_nodes_dynamic_config({
             "data_node": {
@@ -992,28 +994,28 @@ class TestStatisticsReporter(TestStatisticsReporterBase, TestSortedDynamicTables
             }
         })
 
-        sync_mount_table("//tmp/t")
+        sync_mount_table(table_path)
 
-        table_id = get("//tmp/t/@id")
-        tablet_ids = [t["tablet_id"] for t in get("//tmp/t/@tablets")]
-        leader_address = get("//tmp/t/@tablets/0/cell_leader_address")
+        table_id = get(f"{table_path}/@id")
+        tablet_ids = [t["tablet_id"] for t in get(f"{table_path}/@tablets")]
+        leader_address = get(f"{table_path}/@tablets/0/cell_leader_address")
         disable_write_sessions_on_node(leader_address)
 
         # Insert two chunks into the first tablet and one chunk into the second tablet
         # to detect any double-counting.
-        insert_rows("//tmp/t", [{"key": i, "value": "value" + str(i)} for i in range(5)])
-        insert_rows("//tmp/t", [{"key": i, "value": "value" + str(i) + "x" * 20} for i in range(5, 10)])
-        sync_flush_table("//tmp/t")
-        insert_rows("//tmp/t", [{"key": i, "value": "value" + str(i)} for i in range(10, 15)])
-        insert_rows("//tmp/t", [{"key": i, "value": "value" + str(i) + "y" * 20} for i in range(15, 20)])
-        insert_rows("//tmp/t", [{"key": i, "value": "value" + str(i)} for i in range(20, 25)])
-        insert_rows("//tmp/t", [{"key": i, "value": "value" + str(i) + "z" * 20} for i in range(25, 30)])
-        sync_unmount_table("//tmp/t")
+        insert_rows(table_path, [{"key": i, "value": "value" + str(i)} for i in range(5)])
+        insert_rows(table_path, [{"key": i, "value": "value" + str(i) + "x" * 20} for i in range(5, 10)])
+        sync_flush_table(table_path)
+        insert_rows(table_path, [{"key": i, "value": "value" + str(i)} for i in range(10, 15)])
+        insert_rows(table_path, [{"key": i, "value": "value" + str(i) + "y" * 20} for i in range(15, 20)])
+        insert_rows(table_path, [{"key": i, "value": "value" + str(i)} for i in range(20, 25)])
+        insert_rows(table_path, [{"key": i, "value": "value" + str(i) + "z" * 20} for i in range(25, 30)])
+        sync_unmount_table(table_path)
 
-        sync_mount_table("//tmp/t")
+        sync_mount_table(table_path)
 
-        profiler = profiler_factory().at_tablet_node("//tmp/t", fixed_tags={
-            "table_path": "//tmp/t",
+        profiler = profiler_factory().at_tablet_node(table_path, fixed_tags={
+            "table_path": table_path,
         })
 
         # These values are hard-coded to test collection of data_bytes_transmitted as well.
@@ -1049,8 +1051,8 @@ class TestStatisticsReporter(TestStatisticsReporterBase, TestSortedDynamicTables
         select_transmitted = profiler.counter("select/chunk_reader_statistics/data_bytes_transmitted", tags)
         select_transmitted_hunks = profiler.counter("select/hunks/chunk_reader_statistics/data_bytes_transmitted", tags)
 
-        select_rows("* from [//tmp/t]")
-        lookup_rows("//tmp/t", [{"key": i} for i in range(0, 30, 5)], use_lookup_cache=True)
+        select_rows(f"* from [{table_path}]")
+        lookup_rows(table_path, [{"key": i} for i in range(0, 30, 5)], use_lookup_cache=True)
 
         wait(lambda: _in_range(lookup_transmitted.get_delta(), expected["lookup"]))
         wait(lambda: _in_range(lookup_transmitted_hunks.get_delta(), expected["lookup_hunks"]))
@@ -1078,7 +1080,7 @@ class TestStatisticsReporter(TestStatisticsReporterBase, TestSortedDynamicTables
         compaction = profiler.counter("chunk_reader_statistics/data_bytes_transmitted", tags)
         compaction_hunks = profiler.counter("chunk_reader/hunks/chunk_reader_statistics/data_bytes_transmitted", tags)
 
-        sync_compact_table("//tmp/t")
+        sync_compact_table(table_path)
         wait(lambda: _in_range(compaction.get_delta(), expected["compaction"]))
         wait(lambda: _in_range(compaction_hunks.get_delta(), expected["compaction_hunks"]))
 
@@ -1092,13 +1094,14 @@ class TestStatisticsReporter(TestStatisticsReporterBase, TestSortedDynamicTables
     @authors("ifsmirnov")
     @pytest.mark.parametrize("optimize_for", ["scan", "lookup"])
     def test_data_bytes_transmitted_ordered(self, optimize_for):
+        table_path = f"//tmp/{generate_uuid()}"
         SCHEMA = [
             {"name": "key", "type": "int64"},
             {"name": "value", "type": "string", "max_inline_hunk_size": 10},
         ]
 
         self._create_simple_table(
-            "//tmp/t",
+            table_path,
             schema=SCHEMA,
             optimize_for=optimize_for,
             tablet_count=2,
@@ -1122,28 +1125,28 @@ class TestStatisticsReporter(TestStatisticsReporterBase, TestSortedDynamicTables
             }
         })
 
-        sync_mount_table("//tmp/t")
+        sync_mount_table(table_path)
 
-        table_id = get("//tmp/t/@id")
-        tablet_ids = [t["tablet_id"] for t in get("//tmp/t/@tablets")]
-        leader_address = get("//tmp/t/@tablets/0/cell_leader_address")
+        table_id = get(f"{table_path}/@id")
+        tablet_ids = [t["tablet_id"] for t in get(f"{table_path}/@tablets")]
+        leader_address = get(f"{table_path}/@tablets/0/cell_leader_address")
         disable_write_sessions_on_node(leader_address)
 
         # Insert two chunks into the first tablet and one chunk into the second tablet
         # to detect any double-counting.
-        insert_rows("//tmp/t", [{"key": i, "value": "value" + str(i), "$tablet_index": 0} for i in range(5)])
-        insert_rows("//tmp/t", [{"key": i, "value": "value" + str(i) + "x" * 20, "$tablet_index": 0} for i in range(5, 10)])
-        sync_flush_table("//tmp/t")
-        insert_rows("//tmp/t", [{"key": i, "value": "value" + str(i), "$tablet_index": 0} for i in range(10, 15)])
-        insert_rows("//tmp/t", [{"key": i, "value": "value" + str(i) + "y" * 20, "$tablet_index": 0} for i in range(15, 20)])
-        insert_rows("//tmp/t", [{"key": i, "value": "value" + str(i), "$tablet_index": 1} for i in range(20, 25)])
-        insert_rows("//tmp/t", [{"key": i, "value": "value" + str(i) + "z" * 20, "$tablet_index": 1} for i in range(25, 30)])
-        sync_unmount_table("//tmp/t")
+        insert_rows(table_path, [{"key": i, "value": "value" + str(i), "$tablet_index": 0} for i in range(5)])
+        insert_rows(table_path, [{"key": i, "value": "value" + str(i) + "x" * 20, "$tablet_index": 0} for i in range(5, 10)])
+        sync_flush_table(table_path)
+        insert_rows(table_path, [{"key": i, "value": "value" + str(i), "$tablet_index": 0} for i in range(10, 15)])
+        insert_rows(table_path, [{"key": i, "value": "value" + str(i) + "y" * 20, "$tablet_index": 0} for i in range(15, 20)])
+        insert_rows(table_path, [{"key": i, "value": "value" + str(i), "$tablet_index": 1} for i in range(20, 25)])
+        insert_rows(table_path, [{"key": i, "value": "value" + str(i) + "z" * 20, "$tablet_index": 1} for i in range(25, 30)])
+        sync_unmount_table(table_path)
 
-        sync_mount_table("//tmp/t")
+        sync_mount_table(table_path)
 
-        profiler = profiler_factory().at_tablet_node("//tmp/t", fixed_tags={
-            "table_path": "//tmp/t",
+        profiler = profiler_factory().at_tablet_node(table_path, fixed_tags={
+            "table_path": table_path,
         })
 
         # These values are hard-coded to test collection of data_bytes_transmitted as well.
@@ -1178,7 +1181,7 @@ class TestStatisticsReporter(TestStatisticsReporterBase, TestSortedDynamicTables
         select_transmitted = profiler.counter("select/chunk_reader_statistics/data_bytes_transmitted", tags)
         select_transmitted_hunks = profiler.counter("select/hunks/chunk_reader_statistics/data_bytes_transmitted", tags)
 
-        select_rows("* from [//tmp/t]")
+        select_rows(f"* from [{table_path}]")
 
         wait(lambda: _in_range(select_transmitted.get_delta(), expected["select"]))
         wait(lambda: _in_range(select_transmitted_hunks.get_delta(), expected["select_hunks"]))

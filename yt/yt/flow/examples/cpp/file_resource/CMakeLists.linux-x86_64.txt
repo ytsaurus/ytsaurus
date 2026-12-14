@@ -37,7 +37,7 @@ target_link_libraries(yt-flow-examples-cpp-file_resource PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-file_resource-lib
   library-cpp-computation

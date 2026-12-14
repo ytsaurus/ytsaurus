@@ -20,6 +20,7 @@ spec:
       minisaurus
   image: ghcr.io/ytsaurus/chyt:{{chyt-version}}-relwithdebinfo
   makeDefault: true
+  createPublicClique: true
 ```
 
 Запушить спецификацию можно с помощью `kubectl`:
@@ -51,6 +52,6 @@ mychyt   Finished
 
 После успешного выполнения всех джобов, можно запускать клику `CHYT`. Подробнее про клики можно почитать [в отдельном разделе](../../user-guide/data-processing/chyt/cliques/overview.md).
 
-Если в спецификации `Chyt` был выставлен флаг `makeDefault` и на кластере запущен `strawberry controller`, то также будет поднята клика по умолчанию — `ch_public`.
+Флаг `makeDefault` делает образ из спецификации `Chyt` образом CHYT по умолчанию для клик. Если в спецификации указан `createPublicClique: true` и на кластере запущен `strawberry controller`, оператор также поднимет клику по умолчанию — `ch_public`.
 
 Инструкция по обновлению CHYT подробно описана в статье [Обновление CHYT](../../admin-guide/update/update-chyt.md).

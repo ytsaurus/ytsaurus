@@ -7,6 +7,8 @@
 
 #include <yt/yt/server/lib/misc/assert_sizeof.h>
 
+#include <yt/yt/core/phoenix/yson_decl.h>
+
 namespace NYT::NTabletServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -48,13 +50,15 @@ private:
         NHydra::TRevision SettingsUpdateRevision = NHydra::NullRevision;
         int RemountNeededTabletCount = 0;
 
-        void Save(NCellMaster::TSaveContext& context) const;
-        void Load(NCellMaster::TLoadContext& context);
-
         void CopyFrom(const TTabletOwnerAttributes* other);
         void SerializeNode(NCypressServer::TSerializeNodeContext* context) const;
         void MaterializeNode(NCypressServer::TMaterializeNodeContext* context);
+
+        PHOENIX_DECLARE_TYPE(TTabletOwnerAttributes, 0x845e811c);
+        PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TTabletOwnerAttributes);
     };
+
+    friend void Serialize(const TTabletOwnerAttributes& value, NYson::IYsonConsumer* consumer);
 
 public:
     DECLARE_EXTRA_PROPERTY_HOLDER(TTabletOwnerAttributes, TabletOwnerAttributes);
@@ -83,9 +87,6 @@ public:
     DEFINE_BYVAL_RW_EXTRA_PROPERTY(TabletOwnerAttributes, RemountNeededTabletCount);
 
     using TChunkOwnerBase::TChunkOwnerBase;
-
-    void Save(NCellMaster::TSaveContext& context) const override;
-    void Load(NCellMaster::TLoadContext& context) override;
 
     TTabletOwnerBase* GetTrunkNode();
     const TTabletOwnerBase* GetTrunkNode() const;
@@ -138,12 +139,15 @@ private:
     TTabletCellBundlePtr TabletCellBundle_;
 
     void ValidateExpectedTabletState(TStringBuf message, bool allowFrozen) const;
+
+    PHOENIX_DECLARE_POLYMORPHIC_TYPE(TTabletOwnerBase, 0xd1f3a7c2);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TTabletOwnerBase);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TTabletOwnerBase)
 
 // Think twice before increasing this.
-YT_STATIC_ASSERT_SIZEOF_SANITY(TTabletOwnerBase, 584);
+YT_STATIC_ASSERT_SIZEOF_SANITY(TTabletOwnerBase, 600);
 
 ////////////////////////////////////////////////////////////////////////////////
 

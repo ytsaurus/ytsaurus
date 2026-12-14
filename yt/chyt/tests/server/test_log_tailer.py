@@ -31,7 +31,7 @@ class TestLogTailer(YTEnvSetup):
     NUM_NODES = 3
     NUM_SCHEDULERS = 1
 
-    @authors("gritukan")
+    @authors("ivanzhukov", "gritukan")
     def test_log_rotation(self):
         log_tailer_config = get_log_tailer_config(mock_tvm_id=self.Env.configs["driver"].get("tvm_id"), inject_secret=True)
         log_path = os.path.join(self.path_to_run, "logs", "dummy_logger", "log")
@@ -192,7 +192,7 @@ class TestLogTailer(YTEnvSetup):
 
 
 class TestClickHouseWithLogTailer(ClickHouseTestBase):
-    @authors("gritukan")
+    @authors("ivanzhukov", "gritukan")
     def test_log_tailer(self):
         # Prepare log tailer config and upload it to Cypress.
         log_tailer_config = get_log_tailer_config(mock_tvm_id=self.Env.configs["driver"].get("tvm_id"))
@@ -263,7 +263,7 @@ class TestClickHouseWithLogTailer(ClickHouseTestBase):
             # Make some queries.
             create(
                 "table",
-                "//tmp/t",
+                f"{self.tmp_path}/t",
                 attributes={
                     "schema": [
                         {"name": "key1", "type": "string"},
@@ -274,13 +274,13 @@ class TestClickHouseWithLogTailer(ClickHouseTestBase):
             )
             for i in range(5):
                 write_table(
-                    "<append=%true>//tmp/t",
+                    f"<append=%true>{self.tmp_path}/t",
                     [{"key1": "dream", "key2": "theater", "value": i * 5 + j} for j in range(5)],
                 )
             total = 24 * 25 // 2
 
             for _ in range(10):
-                result = clique.make_query('select key1, key2, sum(value) from "//tmp/t" group by key1, key2')
+                result = clique.make_query(f'select key1, key2, sum(value) from "{self.tmp_path}/t" group by key1, key2')
                 assert result == [{"key1": "dream", "key2": "theater", "sum(value)": total}]
 
         # Freeze table to flush logs.

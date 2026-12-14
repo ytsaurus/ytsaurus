@@ -24,8 +24,6 @@
 #include <yt/yt/ytlib/query_tracker_client/records/query.record.h>
 #include <yt/yt/ytlib/query_tracker_client/helpers.h>
 
-#include <yt/yt/ytlib/yql_client/public.h>
-
 #include <yt/yt/client/query_client/query_builder.h>
 
 #include <yt/yt/client/table_client/record_helpers.h>
@@ -85,7 +83,8 @@ public:
         NApi::NNative::IClientPtr stateClient,
         IComponentStateCheckerPtr ComponentStateChecker,
         TYPath stateRoot,
-        int minRequiredStateVersion)
+        int minRequiredStateVersion,
+        std::optional<std::string> adminsGroup)
         : SelfAddress_(std::move(selfAddress))
         , ControlInvoker_(std::move(controlInvoker))
         , AlertCollector_(std::move(alertCollector))
@@ -100,11 +99,15 @@ public:
             ControlInvoker_,
             BIND(&TQueryTracker::OnHealthCheck, MakeWeak(this)),
             config->HealthCheckPeriod))
-        , TimeBasedIndex_(CreateTimeBasedIndex(StateClient_, StateRoot_))
+        , TimeBasedIndex_(CreateTimeBasedIndex(StateClient_, StateRoot_, adminsGroup))
     {
         Engines_[EQueryEngine::Mock] = CreateMockEngine(StateClient_, StateRoot_);
         Engines_[EQueryEngine::Ql] = CreateQLEngine(StateClient_, StateRoot_);
-        Engines_[EQueryEngine::Yql] = CreateYqlEngine(StateClient_, StateRoot_);
+        Engines_[EQueryEngine::Yql] = CreateYqlEngine(
+            StateClient_,
+            StateRoot_,
+            std::move(adminsGroup));
+
         Engines_[EQueryEngine::Chyt] = CreateChytEngine(StateClient_, StateRoot_);
         Engines_[EQueryEngine::Spyt] = CreateSpytEngine(StateClient_, StateRoot_);
         // This is a correct call, despite being virtual call in constructor.
@@ -226,16 +229,6 @@ private:
         auto traceContext = TTraceContext::NewRoot("QuerySelect");
         auto guard = TCurrentTraceContextGuard(traceContext);
 
-        if (!LeaseTransaction_) {
-            YT_TLOG_DEBUG("Skip active queries acquisition, since lease transaction is not started");
-            return;
-        }
-
-        if (ComponentStateChecker_->IsComponentBanned()) {
-            YT_TLOG_DEBUG("Skip active queries acquisition, since query tracker instance is banned");
-            return;
-        }
-
         YT_TLOG_DEBUG("Selecting active queries for potential acquisition");
 
         std::vector<TActiveQuery> queryRecords;
@@ -258,21 +251,6 @@ private:
         YT_TLOG_DEBUG("Active queries selected")
             .With("ActiveQueryCount", queryRecords.size());
 
-        THashSet<TTransactionId> leaseTransactionIds;
-        for (const auto& record : queryRecords) {
-            leaseTransactionIds.insert(record.LeaseTransactionId);
-        }
-
-        THashSet<TTransactionId> activeLeaseTransactionIds;
-        try {
-            activeLeaseTransactionIds = WaitFor(GetAliveTransactions(leaseTransactionIds))
-                .ValueOrThrow();
-        } catch (const std::exception& ex) {
-            YT_TLOG_ERROR("Error while getting alive lease transactions for active queries")
-                .With(ex);
-            return;
-        }
-
         // Save profile counters.
         THashMap<TProfilingTags, int> activeQueryCounts;
 
@@ -288,6 +266,31 @@ private:
                 QueryTrackerProfilerGlobal,
                 tags)->ActiveQueries;
             activeQueriesCounter.Update(count);
+        }
+
+        if (ComponentStateChecker_->IsComponentBanned()) {
+            YT_TLOG_DEBUG("Skip active queries acquisition, since query tracker instance is banned");
+            return;
+        }
+
+        if (!LeaseTransaction_) {
+            YT_TLOG_DEBUG("Skip active queries acquisition, since lease transaction is not started");
+            return;
+        }
+
+        THashSet<TTransactionId> leaseTransactionIds;
+        for (const auto& record : queryRecords) {
+            leaseTransactionIds.insert(record.LeaseTransactionId);
+        }
+
+        THashSet<TTransactionId> activeLeaseTransactionIds;
+        try {
+            activeLeaseTransactionIds = WaitFor(GetAliveTransactions(leaseTransactionIds))
+                .ValueOrThrow();
+        } catch (const std::exception& ex) {
+            YT_TLOG_ERROR("Error while getting alive lease transactions for active queries")
+                .With(ex);
+            return;
         }
 
         std::vector<TActiveQuery> orphanedQueries;
@@ -389,7 +392,7 @@ private:
         // in particular, it may be "failing" or "completing" if the previous incarnation succeeded in reaching pre-terminating state.
         auto newState = optionalRecord->State == EQueryState::Running ? EQueryState::Pending : optionalRecord->State;
         std::optional<TError> acquisitionError;
-        auto engine = Engines_[queryRecord.Engine];
+        const auto& engine = GetOrCrash(Engines_, queryRecord.Engine);
 
         bool hasPreviousNonFinishingRun =
             queryRecord.LeaseTransactionId != NullTransactionId &&
@@ -416,6 +419,8 @@ private:
             DetachQuery(queryId);
         }
 
+        // Only YTQL queries can be restarted, and they do not have progress,
+        // so there is no need to clear progress when acquiring a query.
         auto rowBuffer = New<TRowBuffer>();
         TActiveQueryPartial newRecord{
             .Key = queryRecord.Key,
@@ -423,7 +428,6 @@ private:
             .Incarnation = newIncarnation,
             .LeaseTransactionId = leaseTransactionId,
             .AssignedTracker = SelfAddress_,
-            .Progress = CompressedEmptyMap,
         };
 
         if (acquisitionError) {
@@ -438,9 +442,6 @@ private:
             StateRoot_ + "/active_queries",
             TActiveQueryDescriptor::Get()->GetNameTable(),
             MakeSharedRange(std::move(newRows), rowBuffer));
-        if (hasPreviousNonFinishingRun && queryRecord.Engine == EQueryEngine::Yql) {
-            DeleteProgressParts(queryId, transaction, rowBuffer);
-        }
         auto commitResultOrError = WaitFor(transaction->Commit());
         if (!commitResultOrError.IsOK()) {
             YT_TLOG_DEBUG("Failed to acquire query")
@@ -732,8 +733,8 @@ private:
                 }
             }
 
-            if (notIndexedQueryTtl && activeQueryRecord->Engine == EQueryEngine::Yql) {
-                SetQueryProgressTtl(queryId, *notIndexedQueryTtl, transaction, rowBuffer);
+            if (activeQueryRecord->Engine == EQueryEngine::Yql) {
+                FinishQueryProgress(queryId, notIndexedQueryTtl, transaction, rowBuffer);
             }
 
             auto commitResultOrError = WaitFor(transaction->Commit());
@@ -762,17 +763,20 @@ private:
         }
     }
 
-    void SetQueryProgressTtl(
+    void FinishQueryProgress(
         TQueryId queryId,
-        TDuration ttl,
+        std::optional<TDuration> ttl,
         const ITransactionPtr& transaction,
         const TRowBufferPtr& rowBuffer)
     {
         YT_ASSERT_INVOKER_AFFINITY(ControlInvoker_);
 
         NQueryClient::TQueryBuilder builder;
-        builder.SetSource(StateRoot_ + "/query_progresses");
+        builder.SetSource(StateRoot_ + "/active_query_progresses");
         builder.AddSelectExpression("[part_name]");
+        builder.AddSelectExpression("[subpart_name]");
+        builder.AddSelectExpression("[revision]");
+        builder.AddSelectExpression("[part_value]");
         builder.AddWhereConjunct("[query_id] = {QueryId}");
 
         TSelectRowsOptions options;
@@ -791,38 +795,36 @@ private:
 
         std::vector<TUnversionedRow> newRows;
         newRows.reserve(parts.size());
+        std::vector<TUnversionedRow> keysToDelete;
+        keysToDelete.reserve(parts.size());
         for (const auto& part : parts) {
             TQueryProgressPartial newRecord{
-                .Key = {.QueryId = queryId, .PartName = part.Key.PartName},
-                .Ttl = ttl.MilliSeconds(),
+                .Key = {
+                    .QueryId = queryId,
+                    .PartName = part.Key.PartName,
+                    .SubPartName = part.Key.SubPartName,
+                },
+                .Revision = part.Revision,
+                .PartValue = part.PartValue,
             };
+            if (ttl) {
+                newRecord.Ttl = ttl->MilliSeconds();
+            }
             newRows.push_back(newRecord.ToUnversionedRow(rowBuffer, TQueryProgressDescriptor::Get()->GetPartialIdMapping()));
-        }
-
-        transaction->WriteRows(
-            StateRoot_ + "/query_progresses",
-            TQueryProgressDescriptor::Get()->GetNameTable(),
-            MakeSharedRange(std::move(newRows), rowBuffer));
-    }
-
-    void DeleteProgressParts(
-        TQueryId queryId,
-        const ITransactionPtr& transaction,
-        const TRowBufferPtr& rowBuffer)
-    {
-        YT_ASSERT_INVOKER_AFFINITY(ControlInvoker_);
-
-        std::vector<TUnversionedRow> keysToDelete;
-        for (auto part : TEnumTraits<NYqlClient::EProgressPart>::GetDomainValues()) {
             TQueryProgressKey key{
                 .QueryId = queryId,
-                .PartName = FormatEnum(part),
+                .PartName = part.Key.PartName,
+                .SubPartName = part.Key.SubPartName,
             };
             keysToDelete.push_back(key.ToKey(rowBuffer));
         }
 
+        transaction->WriteRows(
+            StateRoot_ + "/finished_query_progresses",
+            TQueryProgressDescriptor::Get()->GetNameTable(),
+            MakeSharedRange(std::move(newRows), rowBuffer));
         transaction->DeleteRows(
-            StateRoot_ + "/query_progresses",
+            StateRoot_ + "/active_query_progresses",
             TQueryProgressDescriptor::Get()->GetNameTable(),
             MakeSharedRange(std::move(keysToDelete), rowBuffer));
     }
@@ -942,7 +944,8 @@ IQueryTrackerPtr CreateQueryTracker(
     NApi::NNative::IClientPtr stateClient,
     IComponentStateCheckerPtr ComponentStateChecker,
     TYPath stateRoot,
-    int minRequiredStateVersion)
+    int minRequiredStateVersion,
+    std::optional<std::string> adminsGroup)
 {
     return New<TQueryTracker>(
         std::move(config),
@@ -952,7 +955,8 @@ IQueryTrackerPtr CreateQueryTracker(
         std::move(stateClient),
         std::move(ComponentStateChecker),
         std::move(stateRoot),
-        minRequiredStateVersion);
+        minRequiredStateVersion,
+        std::move(adminsGroup));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -3,11 +3,15 @@ LIBRARY()
 INCLUDE(${ARCADIA_ROOT}/yt/yt/flow/flow.make.inc)
 
 SRCS(
+    async_processor_manager.cpp
+    key_count_observer.cpp
+    read_delay.cpp
     computation_base.cpp
     computation_tracer.cpp
     controller_base.cpp
     event_timestamp_assigner.cpp
     external_state_manager_base.cpp
+    external_state_timestamp.cpp
     key_visitor.cpp
     static_table_key_visitor_joiner.cpp
     key_visitor_store.cpp
@@ -23,6 +27,11 @@ SRCS(
     job_state/state_manager.cpp
     stores/compact_output_store.cpp
     stores/input_store.cpp
+    stores/paged_timer_store.cpp
+    stores/repair_reader.cpp
+    stores/timer_page_catalogue.cpp
+    stores/timer_page_data.cpp
+    stores/timer_store_conversion.cpp
     stores/timer_store.cpp
     swift_map_computation.cpp
     swift_ordered_source_computation.cpp
@@ -36,9 +45,11 @@ SRCS(
 
 PEERDIR(
     contrib/libs/pdqsort
+    yt/yt/flow/library/cpp/source_read_delay
     library/cpp/containers/absl
     library/cpp/containers/insert_only_concurrent_cache
     library/cpp/iterator
+    library/cpp/int128
     library/cpp/yt/misc
     yt/yt/flow/library/cpp/serializer
     yt/yt/library/query/base
@@ -46,6 +57,7 @@ PEERDIR(
     yt/yt/flow/library/cpp/common
     yt/yt/flow/library/cpp/distributed_throttler
     yt/yt/flow/library/cpp/resources
+    yt/yt/flow/library/cpp/status_profiler
     yt/yt/flow/library/cpp/tables
     yt/yt/flow/library/cpp/connectors/common
     yt/yt/flow/library/cpp/misc

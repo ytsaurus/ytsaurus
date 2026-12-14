@@ -16,12 +16,13 @@ static_assert(std::is_nothrow_move_constructible<TVisit>::value, "TVisit move co
 
 void FormatValue(TStringBuilderBase* builder, const TVisit& visit, TStringBuf /*spec*/)
 {
-    builder->AppendFormat("{MessageId: %v, SystemTimestamp: %v, EventTimestamp: %v, StreamId: %v, Key: %v}",
+    builder->AppendFormat("{MessageId: %v, SystemTimestamp: %v, EventTimestamp: %v, StreamId: %v, Key: %v, TimestampUpperBound: %v}",
         visit.MessageId,
         visit.SystemTimestamp,
         visit.EventTimestamp,
         visit.StreamId,
-        visit.Key);
+        visit.Key,
+        visit.TimestampUpperBound);
 }
 
 i64 GetVisitByteSize(const TVisit& visit)
@@ -76,6 +77,11 @@ void ToProto(NProto::TVisit* protoVisit, const TVisit& visit)
     protoVisit->set_stream_id(ToProto<TProtobufString>(visit.StreamId));
     // Visit fields.
     protoVisit->set_key(ToProto<TProtobufString>(visit.Key));
+    if (visit.TimestampUpperBound) {
+        protoVisit->set_timestamp_upper_bound(ToProto(*visit.TimestampUpperBound));
+    } else {
+        protoVisit->clear_timestamp_upper_bound();
+    }
 }
 
 void FromProto(TVisit* visit, const NProto::TVisit& protoVisit)
@@ -87,6 +93,9 @@ void FromProto(TVisit* visit, const NProto::TVisit& protoVisit)
     visit->StreamId = FromProto<TStreamId>(protoVisit.stream_id());
     // Visit fields.
     visit->Key = FromProto<TKey>(protoVisit.key());
+    visit->TimestampUpperBound = protoVisit.has_timestamp_upper_bound()
+        ? std::optional(FromProto<TSystemTimestamp>(protoVisit.timestamp_upper_bound()))
+        : std::nullopt;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

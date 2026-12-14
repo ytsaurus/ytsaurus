@@ -104,7 +104,7 @@ public:
     {
         RegisterMethod(RPC_SERVICE_METHOD_DESC(Execute)
             .SetQueueSizeLimit(10'000)
-            .SetConcurrencyLimit(10'000)
+            .SetConcurrencyLimit(100'000)
             .SetRequestQueueProvider(RequestQueueProvider_));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(Mount)
             .SetHeavy(true));
@@ -211,16 +211,18 @@ private:
             THashMap<TThrottlerId, std::optional<double>> newTotalLimits;
             for (const auto& [name, descriptor] : userDirectory->GetNameOrAliasToUserDescriptor()) {
                 auto readKey = GetRequestQueueNameForKey({name, EUserWorkloadType::Read});
+                auto readThrottlerId = GetDistributedWeightThrottlerId(readKey);
                 std::optional<double> limit = descriptor->ReadRequestRateLimit
                     ? std::optional(static_cast<double>(*descriptor->ReadRequestRateLimit))
                     : std::nullopt;
-                EmplaceOrCrash(newTotalLimits, std::move(readKey), limit);
+                EmplaceOrCrash(newTotalLimits, std::move(readThrottlerId), limit);
 
                 auto writeKey = GetRequestQueueNameForKey({name, EUserWorkloadType::Write});
+                auto writeThrottlerId = GetDistributedWeightThrottlerId(writeKey);
                 limit = descriptor->WriteRequestRateLimit
                     ? std::optional(static_cast<double>(*descriptor->WriteRequestRateLimit))
                     : std::nullopt;
-                EmplaceOrCrash(newTotalLimits, std::move(writeKey), limit);
+                EmplaceOrCrash(newTotalLimits, std::move(writeThrottlerId), limit);
             }
 
             Owner_->ThrottlerFactory_->UpdateTotalLimits(newTotalLimits);
@@ -555,23 +557,35 @@ private:
                 }
             }
 
-            // If this is a rootstock creation request then don't bother master
-            // with it.
-            if (subrequest.RequestHeader->method() != "Create") {
-                continue;
-            }
+            if (subrequest.RequestHeader->method() == "CreateObject") {
+                auto context = CreateSequoiaServiceContext(subrequest.RequestMessage);
+                auto reqCreateObject = TryParseReqCreateObject(context);
+                if (!reqCreateObject) {
+                    // Parse failure.
+                    subrequest.Target = ERequestTarget::None;
+                    ReplyOnSubrequest(index, context->GetResponseMessage());
+                    continue;
+                }
 
-            auto context = CreateSequoiaServiceContext(subrequest.RequestMessage);
-            auto reqCreate = TryParseReqCreate(context);
-            if (!reqCreate) {
-                // Parse failure.
-                subrequest.Target = ERequestTarget::None;
-                ReplyOnSubrequest(index, context->GetResponseMessage());
-                continue;
-            }
+                if (reqCreateObject->Type == EObjectType::SecondaryIndex) {
+                    auto tableId = reqCreateObject->ExplicitAttributes->Get<TObjectId>("table_id", NullObjectId);
+                    if (IsSequoiaId(tableId)) {
+                        subrequest.Target = ERequestTarget::Sequoia;
+                    }
+                }
+            } else if (subrequest.RequestHeader->method() == "Create") {
+                auto context = CreateSequoiaServiceContext(subrequest.RequestMessage);
+                auto reqCreate = TryParseReqCreate(context);
+                if (!reqCreate) {
+                    // Parse failure.
+                    subrequest.Target = ERequestTarget::None;
+                    ReplyOnSubrequest(index, context->GetResponseMessage());
+                    continue;
+                }
 
-            if (reqCreate->Type == EObjectType::Rootstock) {
-                subrequest.Target = ERequestTarget::Sequoia;
+                if (reqCreate->Type == EObjectType::Rootstock) {
+                    subrequest.Target = ERequestTarget::Sequoia;
+                }
             }
         }
     }
@@ -825,7 +839,8 @@ private:
         const auto& attributes = error.Attributes();
 
         auto rootstockPath = attributes.Find<NYPath::TYPath>("rootstock_path");
-        if (!rootstockPath.has_value()) {
+        // Keep "#id/@attr" intact when the master redirects at "#id".
+        if (!rootstockPath || rootstockPath->empty()) {
             return;
         }
 
@@ -907,9 +922,7 @@ private:
      *
      *  For Sequoia resolve result we have to rewrite target path because right
      *  now method resolution in YTree relies on request header containing
-     *  unresolved suffix as target path. Moreover, for the sake of futher
-     *  forwarding to master we are setting "allow_resolve_from_sequoia_object"
-     *  to |true|.
+     *  unresolved suffix as target path.
      */
     static void PatchRequestAfterResolve(
         TSubrequest* subrequest,
@@ -939,7 +952,6 @@ private:
                 newPath = "";
             });
 
-        SetAllowResolveFromSequoiaObject(&header, true);
         MaybeRewriteRequestTargetYPath(&header, newPath);
 
         // Otherwise there either were no prerequisite revisions,
@@ -970,7 +982,10 @@ private:
         YT_ASSERT(subrequest->RequestHeader.has_value());
 
         auto& header = *subrequest->RequestHeader;
-        SetAllowResolveFromSequoiaObject(&header, true);
+        const auto* cypressResolveResult = std::get_if<TCypressResolveResult>(&resolveResult);
+        SetAllowResolveFromSequoiaObject(
+            &header,
+            subrequest->IsResolved() || (cypressResolveResult && cypressResolveResult->LookupSequoiaObjectById));
         if (payload.EffectiveAcl.has_value()) {
             SetSequoiaNodeEffectiveAcl(&header, *payload.EffectiveAcl);
         }
@@ -1098,9 +1113,7 @@ private:
                 auto error = CheckPrerequisitesAfterRequestInvocation(
                     header,
                     session,
-                    Owner_->Bootstrap_
-                        ->GetSequoiaConnection()
-                        ->CreateClient(AuthenticationIdentity_),
+                    Owner_->Bootstrap_->GetOrCreateSequoiaClient(AuthenticationIdentity_),
                     originalTargetPath,
                     prerequisiteRevisions,
                     prerequisiteTransactionIds);
@@ -1265,22 +1278,23 @@ private:
 
         const auto& config = Owner_->Bootstrap_->GetConfig()->Testing;
         if (!config->EnableUserDirectoryPerRequestSync &&
-            !config->EnableGroundUpdateQueuesSync)
+            !config->EnableGroundUpdateQueuesSync &&
+            !hasSequoiaFallbackRequests)
         {
             return;
         }
 
         YT_TLOG_DEBUG("Synchronizing with master before Sequoia request invocation")
             .With("UserDirectoryPerRequestSync", config->EnableUserDirectoryPerRequestSync)
-            .With("GroundUpdateQueuesSync", config->EnableGroundUpdateQueuesSync);
+            .With("GroundUpdateQueuesSync", config->EnableGroundUpdateQueuesSync)
+            .With("HasSequoiaFallbackRequests", hasSequoiaFallbackRequests);
 
         std::vector<TFuture<void>> futures;
         if (config->EnableUserDirectoryPerRequestSync) {
             futures.push_back(userDirectorySynchronizer->NextSync(true));
         }
-        if (config->EnableGroundUpdateQueuesSync &&
-            (Owner_->GetDynamicConfig()->SyncGroundUpdateQueueOnEveryRequest || hasSequoiaFallbackRequests))
-        {
+        // TODO(aleksandra-zh): rename to ForceSync.
+        if (config->EnableGroundUpdateQueuesSync || hasSequoiaFallbackRequests) {
             futures.push_back(DoSyncWithGroundUpdateQueues());
         }
 

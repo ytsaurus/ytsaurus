@@ -794,8 +794,9 @@ private:
             {
                 Annotations_.clear();
                 TStdStringOutput output(Annotations_);
-                TYsonWriter writer(&output, EYsonFormat::Text);
+                TBufferedYsonWriter writer(&output, EYsonFormat::Text);
                 cursor->TransferComplexValue(&writer);
+                writer.Flush();
             }
             SearchSubstring(Annotations_);
         }

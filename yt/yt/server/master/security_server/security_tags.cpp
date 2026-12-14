@@ -2,7 +2,13 @@
 
 #include <yt/yt/client/security_client/helpers.h>
 
+#include <yt/yt/core/misc/intern_registry.h>
 #include <yt/yt/core/misc/serialize.h>
+
+#include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
+
+#include <yt/yt/core/ytree/serialize.h>
 
 #include <library/cpp/yt/misc/hash.h>
 
@@ -11,6 +17,8 @@
 namespace NYT::NSecurityServer {
 
 using namespace NSecurityClient;
+
+using NYTree::Serialize;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -28,11 +36,9 @@ TSecurityTags::operator size_t() const
     return result;
 }
 
-void TSecurityTags::Persist(const TStreamPersistenceContext& context)
+void TSecurityTags::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Persist;
-
-    Persist(context, Items);
+    PHOENIX_REGISTER_FIELD(1, Items);
 }
 
 void TSecurityTags::Normalize()
@@ -46,6 +52,11 @@ void TSecurityTags::Validate()
         ValidateSecurityTag(tag);
     }
 }
+
+PHOENIX_DEFINE_TYPE(TSecurityTags);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TSecurityTags);
+
+////////////////////////////////////////////////////////////////////////////////
 
 TSecurityTags operator+(const TSecurityTags& a, const TSecurityTags& b)
 {
@@ -61,6 +72,11 @@ TSecurityTags operator+(const TSecurityTags& a, const TSecurityTags& b)
     result.Items.insert(result.Items.end(), b.Items.begin(), b.Items.end());
     result.Normalize();
     return result;
+}
+
+void Serialize(const TInternedSecurityTags& tags, NYson::IYsonConsumer* consumer)
+{
+    Serialize(tags->Items, consumer);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

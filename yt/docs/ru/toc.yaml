@@ -247,6 +247,9 @@ items:
               href: user-guide/data-processing/operations/remote-copy.md
             - name: Vanilla
               href: user-guide/data-processing/operations/vanilla.md
+        - name: Джобы
+          when: audience == "public"
+          href: user-guide/data-processing/operations/jobs.md
         - name: Настройки операций
           when: audience == "public"
           href: user-guide/data-processing/operations/operations-options.md
@@ -682,7 +685,13 @@ items:
         when: audience == "public"
         href: admin-guide/yql-query-isolation.md
       - name: Шифрование в нативном протоколе
-        href: admin-guide/native-encryption.md
+        items:
+          - name: Как устроено шифрование
+            href: admin-guide/native-encryption/index.md
+          - name: Включить шифрование
+            href: admin-guide/native-encryption/enable.md
+          - name: Параметры и примеры настройки TLS
+            href: admin-guide/native-encryption/configuration.md
       - name: Квотирование межкластерной сетевой полосы
         href: admin-guide/cluster-throttlers.md
       - name: NBD на кластере

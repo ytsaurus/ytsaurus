@@ -1,5 +1,12 @@
 #include "companion_proxy.h"
 
+#include "config.h"
+
+#include <yt/yt/core/bus/tcp/client.h>
+#include <yt/yt/core/bus/tcp/config.h>
+
+#include <yt/yt/core/rpc/bus/channel.h>
+
 #include <contrib/libs/grpc/include/grpc/impl/grpc_types.h>
 
 namespace NYT::NFlow::NCompanion {
@@ -31,9 +38,38 @@ NRpc::NGrpc::TChannelConfigPtr BuildCompanionChannelConfig(const std::string& ad
 
 TCompanionProxy CreateCompanionProxy(const std::string& address)
 {
-    auto channel = NYT::NRpc::NGrpc::CreateGrpcChannel(BuildCompanionChannelConfig(address));
-    auto proxy = TCompanionProxy(std::move(channel));
-    return proxy;
+    return TCompanionProxy(NRpc::NGrpc::CreateGrpcChannel(BuildCompanionChannelConfig(address)));
+}
+
+TCompanionProxy CreateCompanionProxy(const std::string& address, ECompanionTransport transport)
+{
+    switch (transport) {
+        case ECompanionTransport::Grpc:
+            return CreateCompanionProxy(address);
+
+        case ECompanionTransport::YTRpc: {
+            auto busConfig = NBus::NTcp::TBusClientConfig::CreateTcp(address);
+            return TCompanionProxy(NRpc::NBus::CreateBusChannel(NBus::NTcp::CreateBusClient(std::move(busConfig))));
+        }
+    }
+
+    YT_ABORT();
+}
+
+TCompanionProxy CreateCompanionProxy(const TCompanionExecutionConfig& config, const std::string& address)
+{
+    if (config.Transport == ECompanionTransport::YTRpc && config.UnixDomainSocketPath) {
+        return CreateUnixSocketCompanionProxy(*config.UnixDomainSocketPath);
+    }
+
+    return CreateCompanionProxy(address, config.Transport);
+}
+
+TCompanionProxy CreateUnixSocketCompanionProxy(const std::string& socketPath)
+{
+    THROW_ERROR_EXCEPTION_IF(socketPath.empty(), "Companion Unix domain socket path is empty");
+    auto busConfig = NBus::NTcp::TBusClientConfig::CreateUds(socketPath);
+    return TCompanionProxy(NRpc::NBus::CreateBusChannel(NBus::NTcp::CreateBusClient(std::move(busConfig))));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -8,11 +8,14 @@
 #include "external_metrics_reporter.h"
 #include "flow_view.h"
 #include "job_lineage_tracker.h"
+#include "job_throttler_factory.h"
+#include "key.h"
 #include "partition_buffer_state.h"
 #include "spec_validation.h"
 #include "stream_inflight_limits.h"
 
 #include <yt/yt/flow/library/cpp/misc/public.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/client/api/public.h>
 #include <yt/yt/client/cache/cache.h>
@@ -36,9 +39,20 @@ namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! The worker's catalogue of timer pages as the context carries it; the implementation lives
+//! in the computation library and is shared by every job of the worker.
+struct ITimerPageCatalogue
+    : public TRefCounted
+{ };
+
+DEFINE_REFCOUNTED_TYPE(ITimerPageCatalogue);
+
 struct TComputationContextBase
 {
     TComputationSpecPtr ComputationSpec;
+    bool FailureHandlerEnabled = false;
+    EProgressMode ProgressMode = EProgressMode::Traverse;
+    TFlowCoreTarget FlowCoreTarget;
     NClient::NCache::IClientsCachePtr ClientsCache;
     NYPath::TRichYPath PipelinePath;
     TPartitionPtr Partition;
@@ -53,6 +67,8 @@ struct TComputationContextBase
     NQueryClient::IColumnEvaluatorCachePtr EvaluatorCache;
     IPayloadConverterCachePtr ConverterCache;
     TLoadThroughputThrottlerPtr LoadThroughputThrottler;
+    //! The worker's timer page catalogue; null outside a worker job.
+    ITimerPageCataloguePtr TimerPageCatalogue;
     //! Per-job view of the worker's buffer manager; null outside a worker job.
     IPartitionBufferStatePtr PartitionBufferState;
     TComputationStreamSpecStoragePtr StreamSpecStorage;
@@ -65,9 +81,9 @@ struct TComputationContextBase
 
     IJobLineageTrackerPtr JobLineageTracker;
 
-    //! Raw channel provider to the controller's distributed-throttler service.
-    //! TComputationBase uses it to build its IDistributedThrottlerFactory.
+    //! Controller channel for clients issuing their own quota requests.
     std::function<NRpc::IChannelPtr()> DistributedThrottlerControllerChannelProvider;
+    NDistributedThrottler::IJobThrottlerFactoryPtr ThrottlerFactory;
 
     NApi::IClientPtr GetClient() const;
 
@@ -90,6 +106,7 @@ struct TDynamicComputationContextBase
     i64 SpecGeneration = 0;
     TDynamicComputationSpecPtr DynamicComputationSpec;
     TDynamicPartitionSpecPtr DynamicPartitionSpec;
+    TDynamicFailureHandlerSpecPtr FailureHandler = New<TDynamicFailureHandlerSpec>();
     THashMap<TThrottlerId, TDynamicThrottlerSpecPtr> Throttlers;
 };
 
@@ -136,8 +153,8 @@ struct IComputationRunContext
 
     virtual void Commit() = 0;
 
-    //! Smallest stabilized event timestamp across pending input messages;
-    virtual TSystemTimestamp GetInputStabilizedEventTimestamp() const = 0;
+    //! Smallest ordering key (stale bit, priority, stabilized timestamp) across pending input messages.
+    virtual TSystemTimestamp GetInputOrderingKey() const = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(IComputationRunContext);
@@ -147,9 +164,13 @@ DEFINE_REFCOUNTED_TYPE(IComputationRunContext);
 struct TComputationStatus
     : public NYTree::TYsonStruct
 {
+    std::optional<THashMap<TKey, TInstant>> ObservedKeys;
     TNodeTraverseDataPtr NodeTraverse;
+    THashMap<TStreamId, TStreamProgressReportPtr> StreamReports;
+    //! Commit points in timestamp order, including the latest one on every heartbeat.
+    std::vector<TInflightPointPtr> InflightHistory;
     TProcessingObservationPtr ProcessingObservation;
-    NYTree::IMapNodePtr PartitionStatus;
+    TComputationPartitionStatusPtr PartitionStatus;
     //! Run iterations that had input to process; idle ones (no messages, timers or visits) do not count.
     i64 NonEmptyIterationCount{};
     THashMap<std::string, double> EpochPartTimes;
@@ -169,7 +190,9 @@ DEFINE_REFCOUNTED_TYPE(TComputationStatus);
 struct TComputationPartitionStatus
     : public NYTree::TYsonStruct
 {
+    NYTree::IMapNodePtr ComputationStatus;
     std::optional<NYTree::IMapNodePtr> ActiveSourceStatus;
+    THashMap<TSinkId, NYTree::IMapNodePtr> SinkStatuses;
 
     REGISTER_YSON_STRUCT(TComputationPartitionStatus);
 
@@ -214,12 +237,6 @@ private:
     struct TDynamicPartitionSpecBase
         : public virtual NYTree::TYsonStruct
     {
-        NYTree::IMapNodePtr ActiveSource;
-        THashSet<TStreamId> BlockedOutputStreams;
-        //! Every partition of this partition's availability group is unavailable, as decided by the last
-        //! traverse. Passed to the source so it can stop publishing errors, never to be acted upon otherwise.
-        bool AvailabilityGroupUnavailable{};
-
         REGISTER_YSON_STRUCT(TDynamicPartitionSpecBase);
 
         static void Register(TRegistrar registrar);
@@ -242,6 +259,9 @@ public:
     using TDescribeTraits = TDescribeTraitsBase;
 
     using TValidator = TNoopSpecValidator;
+
+public:
+    static constexpr auto InputAcknowledgementPolicy = EInputAcknowledgementPolicy::Unknown;
 
     //! Runs the computation logic.
     /*!
@@ -268,8 +288,12 @@ public:
 
     virtual void SetInputTraverse(
         THashMap<TStreamId, TStreamTraverseDataPtr> inputStreams) = 0;
+    //! Computations using InflightWindows implement this method to receive their input progress.
+    virtual void SetInputProgress(THashMap<TStreamId, TStreamProgressPtr> inputStreams);
 
     virtual TComputationStatusPtr GetStatus() = 0;
+    //! Discards pending commits through |timestamp|, inclusive.
+    virtual void TrimInflightHistory(NTransactionClient::TTimestamp timestamp);
 };
 
 DEFINE_REFCOUNTED_TYPE(IComputation);

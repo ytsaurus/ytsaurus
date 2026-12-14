@@ -660,7 +660,7 @@ private:
                     BIND([=, readTimeGuard = std::move(readTimeGuard), this, this_ = MakeStrong(this)] (const TErrorOr<TReadResponse>& result) mutable {
                         auto duration = readTimeGuard.GetElapsedTime();
                         {
-                            // Destroy readTimeGuard to finalize read time.
+                            // Exclude response handling from device read latency.
                             auto guard = std::move(readTimeGuard);
                         }
 
@@ -789,7 +789,7 @@ private:
                     BIND([=, writeTimeGuard = std::move(writeTimeGuard), this, this_ = MakeStrong(this)] (const TErrorOr<TWriteResponse>& result) mutable {
                         auto duration = writeTimeGuard.GetElapsedTime();
                         {
-                            // Destroy writeTimeGuard to finalize write time.
+                            // Exclude response handling from device write latency.
                             auto guard = std::move(writeTimeGuard);
                         }
 
@@ -1047,7 +1047,7 @@ private:
 
         TSharedRef ReadBuffer(size_t size)
         {
-            auto buffer = TSharedMutableRef::Allocate<TNbdNetworkBufferTag>(size);
+            auto buffer = TSharedMutableRef::Allocate<TNbdNetworkBufferTag>(size, {.InitializeStorage = false});
             for (size_t offset = 0; offset < size; ) {
                 auto readSize = WaitFor(Connection_->Read(buffer.Slice(offset, size)))
                     .ValueOrThrow();

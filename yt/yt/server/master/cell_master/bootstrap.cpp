@@ -1247,6 +1247,10 @@ void TBootstrap::DoStart()
         CreateVirtualNode(TransactionSupervisor_->GetOrchidService()));
     SetNodeByYPath(
         orchidRoot,
+        "/transaction_finisher",
+        CreateVirtualNode(TransactionFinisher_->GetOrchidService()));
+    SetNodeByYPath(
+        orchidRoot,
         "/discovery_server",
         CreateVirtualNode(DiscoveryServer_->GetYPathService()));
     SetNodeByYPath(
@@ -1342,7 +1346,6 @@ void TBootstrap::DoReplayChangelogs(const std::vector<std::string>& changelogFil
     auto dispatcher = CreateFileChangelogDispatcher(
         std::move(ioEngine),
         /*indexMemoryUsageTracker*/ nullptr,
-        changelogsConfig,
         "DryRunChangelogDispatcher",
         /*profiler*/ {});
 
@@ -1389,6 +1392,7 @@ void TBootstrap::OnDynamicConfigChanged(const TDynamicClusterConfigPtr& /*oldCon
     TSingletonManager::Reconfigure(config->CellMaster);
 
     HydraFacade_->Reconfigure(config->CellMaster);
+    ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(config->SolomonExporter);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

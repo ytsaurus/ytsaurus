@@ -59,13 +59,13 @@ using NTransactionClient::operator""_ts;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST_F(TApiTestBase, TestClusterConnection)
+TEST_F(TApiTestBase, ClusterConnection)
 {
     auto resOrError = Client_->GetNode(TYPath("/"));
     EXPECT_TRUE(WaitFor(resOrError).IsOK());
 }
 
-TEST_F(TApiTestBase, TestCreateInvalidNode)
+TEST_F(TApiTestBase, CreateInvalidNode)
 {
     auto resOrError = Client_->CreateNode(TYPath("//tmp/a"), EObjectType::SortedDynamicTabletStore);
     EXPECT_FALSE(WaitFor(resOrError).IsOK());
@@ -219,7 +219,7 @@ static auto v3 = "{name=v3;type=int64};";
 static auto v4 = "{name=v4;type=int64};";
 static auto v5 = "{name=v5;type=int64};";
 
-TEST_F(TLookupFilterTest, TestLookupAll)
+TEST_F(TLookupFilterTest, LookupAll)
 {
     auto preparedKey = PrepareUnversionedRow(
         {"k0", "k1", "k2"},
@@ -244,7 +244,7 @@ TEST_F(TLookupFilterTest, TestLookupAll)
     EXPECT_EQ(expectedSchema, actualSchema);
 }
 
-TEST_F(TLookupFilterTest, TestVersionedLookupAll)
+TEST_F(TLookupFilterTest, VersionedLookupAll)
 {
     auto preparedKey = PrepareUnversionedRow(
         {"k0", "k1", "k2"},
@@ -271,7 +271,7 @@ TEST_F(TLookupFilterTest, TestVersionedLookupAll)
     EXPECT_EQ(expectedSchema, actualSchema);
 }
 
-TEST_P(TLookupFilterTest, TestLookupFilter)
+TEST_P(TLookupFilterTest, LookupFilter)
 {
     const auto& param = GetParam();
     const auto& namedColumns = std::get<0>(param);
@@ -319,7 +319,7 @@ TEST_P(TLookupFilterTest, TestLookupFilter)
         << "expectedSchema: " << schemaString << std::endl;
 }
 
-TEST_P(TLookupFilterTest, TestVersionedLookupFilter)
+TEST_P(TLookupFilterTest, VersionedLookupFilter)
 {
     const auto& param = GetParam();
     const auto& namedColumns = std::get<0>(param);
@@ -438,7 +438,7 @@ INSTANTIATE_TEST_SUITE_P(
             su + "[" + ku2 + ku0 + v4 + v3 + "]")
 ));
 
-TEST_F(TLookupFilterTest, TestRetentionConfig)
+TEST_F(TLookupFilterTest, RetentionConfig)
 {
     WriteUnversionedRow(
         {"k0", "k1", "k2", "v3", "v4", "v5"},
@@ -541,7 +541,7 @@ TEST_F(TLookupFilterTest, TestRetentionConfig)
 //   versioned_lookup(key=k, column_filter=[value1])
 // the information about the presence of the second insertion is not lost,
 // although no versioned values are returned.
-TEST_F(TLookupFilterTest, TestFilteredOutTimestamps)
+TEST_F(TLookupFilterTest, FilteredOutTimestamps)
 {
     auto preparedKey = PrepareUnversionedRow(
         {"k0", "k1", "k2", "v3", "v4", "v5"},
@@ -641,7 +641,7 @@ TEST_F(TLookupFilterTest, TestFilteredOutTimestamps)
     EXPECT_EQ(expected, actual);
 }
 
-TEST_F(TLookupFilterTest, TestLookupDuplicateKeyColumns)
+TEST_F(TLookupFilterTest, LookupDuplicateKeyColumns)
 {
     auto preparedKey = PrepareUnversionedRow(
         {"k0", "k1", "k2"},
@@ -724,7 +724,7 @@ public:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST_F(TOrderedDynamicTablesTest, TestOrderedTableWrite)
+TEST_F(TOrderedDynamicTablesTest, OrderedTableWrite)
 {
     WriteUnversionedRow(
         {"v3", "v1", "v2"},
@@ -787,7 +787,7 @@ public:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST_P(TQueueApiTest, TestQueueApi)
+TEST_P(TQueueApiTest, QueueApi)
 {
     CreateTable(
         /*tablePath*/ Format("//tmp/test_queue_api_%v", GetParam()),
@@ -951,14 +951,78 @@ TEST_P(TQueueApiTest, PullQueueCanReadBigBatches)
 
     auto options = TQueueRowBatchReadOptions{
         .MaxRowCount = 10000,
-        .MaxDataWeight = 16_MB,
+        .MaxDataWeight = 64_MB,
     };
-    auto res = WaitFor(Client_->PullQueue(Table_, 0, 0, options, pullQueueOptions))
-        .ValueOrThrow().Rowset;
+    auto result = WaitFor(Client_->PullQueue(Table_, 0, 0, options, pullQueueOptions))
+        .ValueOrThrow();
+    auto res = result.Rowset;
     EXPECT_EQ(res->GetStartOffset(), 0);
     auto rows = res->GetRows();
     // This is at least 10MB.
     ASSERT_GE(rows.Size(), 10u);
+    if (GetParam()) {
+        EXPECT_EQ(result.ResponseSizeLimitReached, true);
+    } else {
+        EXPECT_FALSE(result.ResponseSizeLimitReached);
+    }
+}
+
+TEST_P(TQueueApiTest, PullQueueReportsResponseSizeLimitReached)
+{
+    CreateTable(
+        /*tablePath*/ Format("//tmp/pull_queue_reports_response_size_limit_reached_%v", GetParam()),
+        /*schema*/ TYsonString(R"([
+            {name=value;type=int64}
+        ])"_sb));
+
+    WriteUnversionedRow({"value"}, "<id=0> 1;");
+    WriteUnversionedRow({"value"}, "<id=0> 2;");
+    SyncFlushTable(Table_);
+
+    TPullQueueOptions pullQueueOptions;
+    pullQueueOptions.UseNativeTabletNodeApi = GetParam();
+
+    auto result = WaitFor(Client_->PullQueue(
+        Table_,
+        /*offset*/ 0,
+        /*partitionIndex*/ 0,
+        TQueueRowBatchReadOptions{.MaxRowCount = 1},
+        pullQueueOptions))
+        .ValueOrThrow();
+
+    if (GetParam()) {
+        EXPECT_EQ(result.ResponseSizeLimitReached, true);
+    } else {
+        EXPECT_FALSE(result.ResponseSizeLimitReached);
+    }
+
+    result = WaitFor(Client_->PullQueue(
+        Table_,
+        /*offset*/ 0,
+        /*partitionIndex*/ 0,
+        TQueueRowBatchReadOptions{.MaxRowCount = 10, .MaxDataWeight = 1},
+        pullQueueOptions))
+        .ValueOrThrow();
+
+    if (GetParam()) {
+        EXPECT_EQ(result.ResponseSizeLimitReached, true);
+    } else {
+        EXPECT_FALSE(result.ResponseSizeLimitReached);
+    }
+
+    result = WaitFor(Client_->PullQueue(
+        Table_,
+        /*offset*/ 0,
+        /*partitionIndex*/ 0,
+        TQueueRowBatchReadOptions{.MaxRowCount = 10},
+        pullQueueOptions))
+        .ValueOrThrow();
+
+    if (GetParam()) {
+        EXPECT_EQ(result.ResponseSizeLimitReached, false);
+    } else {
+        EXPECT_FALSE(result.ResponseSizeLimitReached);
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(

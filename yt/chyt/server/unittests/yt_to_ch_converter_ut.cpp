@@ -7,6 +7,7 @@
 #include <yt/chyt/server/yt_to_ch_column_converter.h>
 
 #include <yt/yt/ytlib/table_chunk_format/column_reader.h>
+#include <yt/yt/ytlib/table_chunk_format/column_reader_detail.h>
 #include <yt/yt/ytlib/table_chunk_format/column_writer.h>
 #include <yt/yt/ytlib/table_chunk_format/data_block_writer.h>
 
@@ -19,30 +20,38 @@
 
 #include <yt/yt/library/decimal/decimal.h>
 
+#include <yt/yt/core/misc/bit_packed_unsigned_vector.h>
+
 #include <yt/yt/core/yson/string.h>
 #include <yt/yt/core/ytree/convert.h>
 
+#include <library/cpp/yt/string/stream.h>
+
 #include <library/cpp/iterator/functools.h>
 
+#include <Columns/ColumnAggregateFunction.h>
+#include <Columns/ColumnArray.h>
+#include <Columns/ColumnsNumber.h>
+#include <Columns/IColumn.h>
+
+#include <Core/Field.h>
 #include <Core/Types.h>
-#include <DataTypes/IDataType.h>
-#include <DataTypes/DataTypeInterval.h>
-#include <DataTypes/DataTypeString.h>
-#include <DataTypes/DataTypesDecimal.h>
-#include <DataTypes/DataTypesNumber.h>
-#include <DataTypes/DataTypeNothing.h>
-#include <DataTypes/DataTypeNullable.h>
-#include <DataTypes/DataTypeLowCardinality.h>
+
 #include <DataTypes/DataTypeArray.h>
-#include <DataTypes/DataTypeTuple.h>
 #include <DataTypes/DataTypeDate.h>
 #include <DataTypes/DataTypeDate32.h>
 #include <DataTypes/DataTypeDateTime.h>
 #include <DataTypes/DataTypeDateTime64.h>
+#include <DataTypes/DataTypeInterval.h>
+#include <DataTypes/DataTypeLowCardinality.h>
 #include <DataTypes/DataTypeMap.h>
-#include <Columns/IColumn.h>
-#include <Columns/ColumnsNumber.h>
-#include <Core/Field.h>
+#include <DataTypes/DataTypeNothing.h>
+#include <DataTypes/DataTypeNullable.h>
+#include <DataTypes/DataTypesDecimal.h>
+#include <DataTypes/DataTypesNumber.h>
+#include <DataTypes/DataTypeString.h>
+#include <DataTypes/DataTypeTuple.h>
+#include <DataTypes/IDataType.h>
 
 #include <util/system/env.h>
 
@@ -57,6 +66,43 @@ using namespace NYson;
 using namespace NYTree;
 
 TLogger Logger("Test");
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TExtendedYsonWriterTest, UnescapedStrings)
+{
+    const std::string value = "a\t\x01\"\\\n\r";
+    const std::string expected = "\"a\t\x01\\\"\\\\\\n\\r\"";
+    for (auto format : {EExtendedYsonFormat::UnescapedText, EExtendedYsonFormat::UnescapedPretty}) {
+        EXPECT_EQ(expected, std::string(ConvertToYsonStringExtendedFormat(ConvertToYsonString(value), format).AsStringBuf()));
+    }
+}
+
+TEST(TExtendedYsonWriterTest, RawParsingAndPassThrough)
+{
+    for (bool enableRaw : {false, true}) {
+        std::string result;
+        TStdStringOutput output(result);
+        TExtendedYsonWriter writer(&output, EExtendedYsonFormat::UnescapedText, EYsonType::Node, enableRaw);
+        writer.OnRaw(TStringBuf("<a=1>[\"\\x01\";]"));
+        writer.Flush();
+        EXPECT_EQ(enableRaw ? "<a=1>[\"\\x01\";]" : "<\"a\"=1;>[\"\x01\";]", result);
+    }
+}
+
+TEST(TExtendedYsonWriterTest, ReuseAfterFlush)
+{
+    std::string result;
+    TStdStringOutput output(result);
+    TExtendedYsonWriter writer(&output, EExtendedYsonFormat::UnescapedText, EYsonType::ListFragment);
+    for (const auto& value : {std::string("x"), std::string(300, 'y'), std::string("z")}) {
+        result.clear();
+        writer.OnListItem();
+        writer.OnStringScalar(value);
+        writer.Flush();
+        EXPECT_EQ("\"" + value + "\";\n", result);
+    }
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -547,7 +593,7 @@ TEST_F(TYTToCHConversionTest, DateTime64Types)
         TComplexTypeFieldDescriptor descriptor(columnSchema);
         auto converter = TYTToCHColumnConverter(descriptor, Settings_, /*isReadConversions*/ false);
         auto dataType = converter.GetDataType();
-        ASSERT_EQ("YtTimestamp", dataType->getName());
+        ASSERT_EQ("DateTime64(6)", dataType->getName());
     }
 }
 
@@ -1304,11 +1350,61 @@ TEST_F(TYTToCHConversionTest, ReadOnlyConversions)
         TColumnSchema(
             /*name*/ "",
             DictLogicalType(OptionalLogicalType(SimpleLogicalType(ESimpleLogicalValueType::Int32)), SimpleLogicalType(ESimpleLogicalValueType::String))),
+        TColumnSchema(
+            /*name*/ "",
+            AggregateStateLogicalType(EAggregateFunction::Min, SimpleLogicalType(ESimpleLogicalValueType::Uuid))),
     };
     for (const auto& columnSchema : readOnlyColumnSchemas) {
         TComplexTypeFieldDescriptor descriptor(columnSchema);
         EXPECT_THROW(TYTToCHColumnConverter(descriptor, Settings_, /*isReadConversions*/ false), std::exception)
             << Format("Conversion of %v did not throw", *columnSchema.LogicalType());
+    }
+}
+
+TEST_F(TYTToCHConversionTest, RleDictionaryStringSlice)
+{
+    using TColumn = IUnversionedColumnarRowBatch::TColumn;
+
+    const std::string binary("a\0b", 3);
+    std::vector<ui32> offsets = {0, static_cast<ui32>(binary.size())};
+    auto avgLength = PrepareDiffFromExpected(&offsets).first;
+    TColumn dictionary;
+    ReadColumnarStringValues(
+        &dictionary,
+        /*startIndex*/ 0,
+        offsets.size(),
+        avgLength,
+        TRange(offsets),
+        TRef(binary.data(), binary.size()));
+
+    const std::vector<ui64> runStarts = {0, 3, 10, 12, 14};
+    const std::vector<ui32> runIds = {1, 2, 0, 1, 2};
+    auto logicalType = OptionalLogicalType(SimpleLogicalType(ESimpleLogicalValueType::String));
+    TColumn runs;
+    ReadColumnarDictionary(
+        &runs,
+        &dictionary,
+        IUnversionedColumnarRowBatch::GenerateDictionaryId(),
+        logicalType,
+        /*startIndex*/ 0,
+        runIds.size(),
+        TRange(runIds));
+
+    std::vector<DB::Field> expected(5, DB::Field(binary));
+    expected.insert(expected.end(), 2, DB::Field());
+    expected.insert(expected.end(), 2, DB::Field(""));
+    expected.insert(expected.end(), 5, DB::Field(binary));
+
+    TComplexTypeFieldDescriptor descriptor(logicalType);
+    for (int valueCount : {8, 14}) {
+        SCOPED_TRACE(valueCount);
+
+        TColumn column;
+        column.Type = logicalType;
+        ReadColumnarRle(&column, &runs, logicalType, /*startIndex*/ 5, valueCount, TRange(runStarts));
+
+        std::vector<DB::Field> expectedSlice(expected.begin(), expected.begin() + valueCount);
+        ExpectDataConversion(descriptor, &column, expectedSlice);
     }
 }
 
@@ -1381,9 +1477,396 @@ TEST_F(TYTToCHConversionTest, FilterHintTuple)
     ExpectDataConversion(descriptor, ytColumn, filterHint, expectedFields);
 }
 
+TEST_F(TYTToCHConversionTest, MinMaxAggregateStates)
+{
+    for (auto function : {EAggregateFunction::Min, EAggregateFunction::Max}) {
+        SCOPED_TRACE(Format("%v", function));
+        auto logicalType = AggregateStateLogicalType(function, SimpleLogicalType(ESimpleLogicalValueType::Int32));
+        TComplexTypeFieldDescriptor descriptor(logicalType);
+        std::vector<TString> ysons = {"#", "3"};
+        auto ysonBufs = ToYsonStringBufs(ysons);
+        auto [values, valuesOwner] = YsonStringBufsToVariadicUnversionedValues(ysonBufs);
+        auto [ytColumn, ytColumnOwner] = UnversionedValuesToYtColumn(values, TColumnSchema("state", logicalType));
+
+        auto checkColumn = [] (DB::ColumnPtr column) {
+            ASSERT_NE(dynamic_cast<const DB::ColumnAggregateFunction*>(column.get()), nullptr);
+            ASSERT_EQ(column->size(), 2);
+            auto emptyState = column->cloneEmpty();
+            emptyState->insertDefault();
+            EXPECT_EQ((*column)[0], (*emptyState)[0]);
+            auto finalized = DB::ColumnAggregateFunction::convertToValues(DB::IColumn::mutate(std::move(column)));
+            ExpectFields(*finalized, {DB::Field(0), DB::Field(3)});
+        };
+
+        auto check = [&] (const auto& input) {
+            TYTToCHColumnConverter converter(descriptor, Settings_);
+            EXPECT_EQ(converter.GetDataType()->getName(), Format("AggregateFunction(%lv, Int32)", function));
+            converter.InitColumn();
+            DoConsume(converter, input);
+            checkColumn(converter.FlushColumn());
+        };
+        check(ysonBufs);
+        check(values);
+        check(ytColumn);
+
+        auto listType = ListLogicalType(logicalType);
+        auto listYson = "[" + ysons[0] + ";" + ysons[1] + "]";
+        TYTToCHColumnConverter listReader(TComplexTypeFieldDescriptor(listType), Settings_);
+        listReader.InitColumn();
+        listReader.ConsumeYson(TYsonStringBuf(listYson));
+        auto listColumn = listReader.FlushColumn();
+        const auto* arrayColumn = dynamic_cast<const DB::ColumnArray*>(listColumn.get());
+        ASSERT_NE(arrayColumn, nullptr);
+        ASSERT_EQ(arrayColumn->size(), 1);
+        checkColumn(arrayColumn->getDataPtr());
+
+        auto optionalType = OptionalLogicalType(logicalType);
+        EXPECT_THROW(TYTToCHColumnConverter(TComplexTypeFieldDescriptor(optionalType), Settings_, /*isReadConversions*/ false), std::exception);
+        TYTToCHColumnConverter optionalReader(TComplexTypeFieldDescriptor(optionalType), Settings_);
+        optionalReader.InitColumn();
+        optionalReader.ConsumeYson(TYsonStringBuf("#"));
+        auto stateYson = "[" + ysons[1] + "]";
+        optionalReader.ConsumeYson(TYsonStringBuf(stateYson));
+        checkColumn(optionalReader.FlushColumn());
+    }
+}
+
+TEST_F(TYTToCHConversionTest, SumAndAvgAggregateStates)
+{
+    auto check = [&] (
+        EAggregateFunction function,
+        ESimpleLogicalValueType argumentType,
+        TStringBuf chArgumentType,
+        std::vector<TString> ysons,
+        const std::vector<DB::Field>& expectedValues,
+        const DB::Field& expectedMergedValue)
+    {
+        SCOPED_TRACE(Format("%v(%v)", function, argumentType));
+        auto logicalType = AggregateStateLogicalType(function, SimpleLogicalType(argumentType));
+        TComplexTypeFieldDescriptor descriptor(logicalType);
+        auto ysonBufs = ToYsonStringBufs(ysons);
+        auto [values, valuesOwner] = YsonStringBufsToVariadicUnversionedValues(ysonBufs);
+        auto [ytColumn, ytColumnOwner] = UnversionedValuesToYtColumn(values, TColumnSchema(/*name*/ "state", logicalType));
+
+        auto checkInput = [&] (const auto& input) {
+            TYTToCHColumnConverter converter(descriptor, Settings_);
+            EXPECT_EQ(converter.GetDataType()->getName(), Format("AggregateFunction(%lv, %v)", function, chArgumentType));
+            converter.InitColumn();
+            DoConsume(converter, input);
+            auto column = converter.FlushColumn();
+            auto mergedColumn = column->cloneEmpty();
+            auto& mergedState = dynamic_cast<DB::ColumnAggregateFunction&>(*mergedColumn);
+            mergedState.insertDefault();
+            for (i64 index = 0; index < std::ssize(*column); ++index) {
+                mergedState.insertMergeFrom(*column, index);
+            }
+            auto merged = DB::ColumnAggregateFunction::convertToValues(std::move(mergedColumn));
+            ExpectFields(*merged, {expectedMergedValue});
+
+            auto finalized = DB::ColumnAggregateFunction::convertToValues(DB::IColumn::mutate(std::move(column)));
+            ExpectFields(*finalized, expectedValues);
+        };
+
+        checkInput(ysonBufs);
+        checkInput(values);
+        checkInput(ytColumn);
+
+        TYTToCHColumnConverter converter(descriptor, Settings_);
+        converter.InitColumn();
+        std::vector<DB::UInt8> filterHint(ysons.size(), /*value*/ 1);
+        filterHint[0] = 0;
+        converter.ConsumeYtColumn(*ytColumn, filterHint);
+        auto filteredColumn = converter.FlushColumn();
+        ASSERT_EQ(filteredColumn->size(), ysons.size());
+        auto emptyState = filteredColumn->cloneEmpty();
+        emptyState->insertDefault();
+        EXPECT_EQ((*filteredColumn)[0], (*emptyState)[0]);
+
+        auto finalized = DB::ColumnAggregateFunction::convertToValues(DB::IColumn::mutate(std::move(filteredColumn)));
+        EXPECT_EQ((*finalized)[1], expectedValues[1]);
+    };
+
+    check(
+        EAggregateFunction::Sum,
+        ESimpleLogicalValueType::Int8,
+        "Int8",
+        {"300", "-500"},
+        {DB::Field(300), DB::Field(-500)},
+        DB::Field(-200));
+    check(
+        EAggregateFunction::Sum,
+        ESimpleLogicalValueType::Uint8,
+        "UInt8",
+        {"5u", "600u"},
+        {DB::Field(5u), DB::Field(600u)},
+        DB::Field(605u));
+    check(
+        EAggregateFunction::Sum,
+        ESimpleLogicalValueType::Float,
+        "Float32",
+        {"16777217.0", "0.5"},
+        {DB::Field(16'777'217.0), DB::Field(0.5)},
+        DB::Field(16'777'217.5));
+    check(
+        EAggregateFunction::Avg,
+        ESimpleLogicalValueType::Int8,
+        "Int8",
+        {"[300;3]", "[130;1]"},
+        {DB::Field(100.0), DB::Field(130.0)},
+        DB::Field(107.5));
+    check(
+        EAggregateFunction::Avg,
+        ESimpleLogicalValueType::Uint8,
+        "UInt8",
+        {"[600u;150]", "[155u;1]"},
+        {DB::Field(4.0), DB::Field(155.0)},
+        DB::Field(5.0));
+    check(
+        EAggregateFunction::Avg,
+        ESimpleLogicalValueType::Float,
+        "Float32",
+        {"[16777217.0;1]", "[0.5;1]"},
+        {DB::Field(16'777'217.0), DB::Field(0.5)},
+        DB::Field(8'388'608.75));
+
+    auto avgType = AggregateStateLogicalType(EAggregateFunction::Avg, SimpleLogicalType(ESimpleLogicalValueType::Int64));
+    TYTToCHColumnConverter converter(TComplexTypeFieldDescriptor(avgType), Settings_);
+    converter.InitColumn();
+    EXPECT_THROW_WITH_SUBSTRING(converter.ConsumeYson(TYsonStringBuf("0")), "Cannot parse \"average aggregate state\"");
+    EXPECT_THROW_WITH_SUBSTRING(converter.ConsumeYson(TYsonStringBuf("[0;1;2]")), "Cannot parse \"average aggregate state\"");
+    EXPECT_THROW_WITH_SUBSTRING(converter.ConsumeYson(TYsonStringBuf("[0u;1]")), "average aggregate state sum");
+    EXPECT_THROW_WITH_SUBSTRING(converter.ConsumeYson(TYsonStringBuf("[0;1u]")), "average aggregate state count");
+    EXPECT_THROW_WITH_SUBSTRING(converter.ConsumeYson(TYsonStringBuf("[0;-1]")), "Average aggregate state count -1 is negative");
+}
+
+TEST_F(TYTToCHConversionTest, SumAggregateStateRejectsMismatchedYsonTokens)
+{
+    auto check = [&] (ESimpleLogicalValueType argumentType, TStringBuf yson) {
+        SCOPED_TRACE(Format("%v", argumentType));
+        auto logicalType = AggregateStateLogicalType(EAggregateFunction::Sum, SimpleLogicalType(argumentType));
+        TYTToCHColumnConverter converter(TComplexTypeFieldDescriptor(logicalType), Settings_);
+        converter.InitColumn();
+        EXPECT_THROW_WITH_SUBSTRING(
+            converter.ConsumeYson(TYsonStringBuf(yson)),
+            "Cannot parse \"numeric aggregate state\"");
+    };
+
+    check(ESimpleLogicalValueType::Int8, "1u");
+    check(ESimpleLogicalValueType::Uint8, "1");
+    check(ESimpleLogicalValueType::Float, "1");
+}
+
+TEST_F(TYTToCHConversionTest, AggregateStateAvgColumnarNullBitmap)
+{
+    using TColumnarBatch = IUnversionedColumnarRowBatch;
+    auto logicalType = AggregateStateLogicalType(EAggregateFunction::Avg, SimpleLogicalType(ESimpleLogicalValueType::Int64));
+
+    const ui32 offsets[] = {0, 0};
+    const ui8 nullBitmap = 1;
+    TColumnarBatch::TColumn ytColumn{
+        .StartIndex = 0,
+        .ValueCount = 2,
+        .Type = logicalType,
+        .NullBitmap = TColumnarBatch::TBitmap{TRef::FromPod(nullBitmap)},
+        .Values = TColumnarBatch::TValueBuffer{
+            .BitWidth = 32,
+            .ZigZagEncoded = true,
+            .Data = TRef(offsets, sizeof(offsets)),
+        },
+        .Strings = TColumnarBatch::TStringBuffer{
+            .AvgLength = 7,
+            .Data = TRef::FromStringBuf("[300;3][130;1]"),
+        },
+    };
+
+    TYTToCHColumnConverter converter(TComplexTypeFieldDescriptor(logicalType), Settings_);
+    converter.InitColumn();
+    converter.ConsumeYtColumn(ytColumn);
+    auto column = converter.FlushColumn();
+    ASSERT_EQ(std::ssize(*column), ytColumn.ValueCount);
+
+    auto emptyState = column->cloneEmpty();
+    emptyState->insertDefault();
+    EXPECT_EQ((*column)[0], (*emptyState)[0]);
+
+    auto finalized = DB::ColumnAggregateFunction::convertToValues(DB::IColumn::mutate(std::move(column)));
+    EXPECT_EQ((*finalized)[1], DB::Field(130.0));
+}
+
+TEST_F(TYTToCHConversionTest, AggregateStateMinRleColumn)
+{
+    using TColumnarBatch = IUnversionedColumnarRowBatch;
+    auto logicalType = AggregateStateLogicalType(EAggregateFunction::Min, SimpleLogicalType(ESimpleLogicalValueType::String));
+
+    const ui64 runIndexes[] = {0, 750, 1500, 2250};
+    const ui32 offsets[] = {0, 5, 5, 5};
+    const ui8 nullBitmap = 4;
+    TColumnarBatch::TColumn rleValues{
+        .StartIndex = 0,
+        .ValueCount = 4,
+        .Type = logicalType,
+        .NullBitmap = TColumnarBatch::TBitmap{TRef::FromPod(nullBitmap)},
+        .Values = TColumnarBatch::TValueBuffer{
+            .BitWidth = 32,
+            .ZigZagEncoded = true,
+            .Data = TRef(offsets, sizeof(offsets)),
+        },
+        .Strings = TColumnarBatch::TStringBuffer{
+            .AvgLength = 3,
+            .Data = TRef::FromStringBuf("aaacccddd"),
+        },
+    };
+    TColumnarBatch::TColumn ytColumn{
+        .StartIndex = 50,
+        .ValueCount = 2500,
+        .Type = logicalType,
+        .Rle = TColumnarBatch::TRleEncoding{&rleValues},
+        .Values = TColumnarBatch::TValueBuffer{
+            .BitWidth = 64,
+            .Data = TRef(runIndexes, sizeof(runIndexes)),
+        },
+    };
+    std::vector<DB::UInt8> filterHint(ytColumn.ValueCount, 1);
+    const auto emptyStringIndex = static_cast<i64>(runIndexes[1]) - ytColumn.StartIndex;
+    const auto nullIndex = static_cast<i64>(runIndexes[2]) - ytColumn.StartIndex;
+    const int filteredIndex = 1;
+    filterHint[filteredIndex] = 0;
+
+    TYTToCHColumnConverter converter(TComplexTypeFieldDescriptor(logicalType), Settings_);
+    converter.InitColumn();
+    converter.ConsumeYtColumn(ytColumn, filterHint);
+    auto column = converter.FlushColumn();
+    ASSERT_EQ(std::ssize(*column), ytColumn.ValueCount);
+    auto emptyState = column->cloneEmpty();
+    emptyState->insertDefault();
+    EXPECT_NE((*column)[emptyStringIndex], (*emptyState)[0]);
+    EXPECT_EQ((*column)[nullIndex], (*emptyState)[0]);
+    EXPECT_EQ((*column)[filteredIndex], (*emptyState)[0]);
+
+    auto finalized = DB::ColumnAggregateFunction::convertToValues(DB::IColumn::mutate(std::move(column)));
+
+    std::vector<DB::Field> expected;
+    const char* values[] = {"aaa", "", "", "ddd"};
+    for (i64 index = 0; index < ytColumn.ValueCount; ++index) {
+        expected.push_back(DB::Field(filterHint[index] ? values[(ytColumn.StartIndex + index) / 750] : ""));
+    }
+    ExpectFields(*finalized, expected);
+}
+
+TEST_F(TYTToCHConversionTest, AggregateStateNullAndVoid)
+{
+    for (auto function : {EAggregateFunction::Min, EAggregateFunction::Max}) {
+        for (auto argumentType : {ESimpleLogicalValueType::Null, ESimpleLogicalValueType::Void}) {
+            SCOPED_TRACE(Format("%v(%v)", function, argumentType));
+            auto logicalType = AggregateStateLogicalType(function, SimpleLogicalType(argumentType));
+            std::vector<TString> ysons = {"#", "[#]"};
+            auto ysonBufs = ToYsonStringBufs(ysons);
+            auto [values, valuesOwner] = YsonStringBufsToVariadicUnversionedValues(ysonBufs);
+            auto [ytColumn, ytColumnOwner] = UnversionedValuesToYtColumn(values, TColumnSchema("state", logicalType));
+            auto check = [&] (const auto& input) {
+                TYTToCHColumnConverter converter(TComplexTypeFieldDescriptor(logicalType), Settings_);
+                converter.InitColumn();
+                DoConsume(converter, input);
+                auto column = converter.FlushColumn();
+                auto finalized = DB::ColumnAggregateFunction::convertToValues(DB::IColumn::mutate(std::move(column)));
+                ExpectFields(*finalized, {DB::Field(), DB::Field()});
+                converter.InitColumn();
+                EXPECT_EQ(converter.FlushColumn()->size(), 0);
+            };
+            check(ysonBufs);
+            check(values);
+            check(ytColumn);
+        }
+    }
+}
+
+TEST_F(TYTToCHConversionTest, AggregateStateArgumentTypes)
+{
+    auto check = [&] (const TLogicalTypePtr& logicalType, std::vector<TString> ysons, const std::vector<DB::Field>& expected) {
+        auto ysonBufs = ToYsonStringBufs(ysons);
+        auto [values, valuesOwner] = YsonStringBufsToVariadicUnversionedValues(ysonBufs);
+        auto [ytColumn, ytColumnOwner] = UnversionedValuesToYtColumn(values, TColumnSchema("state", logicalType));
+        auto checkInput = [&] (const auto& input) {
+            TYTToCHColumnConverter converter(TComplexTypeFieldDescriptor(logicalType), Settings_);
+            converter.InitColumn();
+            DoConsume(converter, input);
+            auto column = converter.FlushColumn();
+            ASSERT_EQ(column->size(), ysons.size());
+            auto emptyState = column->cloneEmpty();
+            emptyState->insertDefault();
+            for (i64 index = 0; index < std::ssize(ysons); ++index) {
+                EXPECT_EQ((*column)[index] == (*emptyState)[0], ysons[index] == "#");
+            }
+            auto finalized = DB::ColumnAggregateFunction::convertToValues(DB::IColumn::mutate(std::move(column)));
+            ExpectFields(*finalized, expected);
+        };
+        checkInput(ysonBufs);
+        checkInput(values);
+        checkInput(ytColumn);
+    };
+    check(
+        AggregateStateLogicalType(EAggregateFunction::Min, SimpleLogicalType(ESimpleLogicalValueType::String)),
+        {"foo", "#", "bar"},
+        {DB::Field("foo"), DB::Field(""), DB::Field("bar")});
+    check(
+        AggregateStateLogicalType(EAggregateFunction::Max, SimpleLogicalType(ESimpleLogicalValueType::Double)),
+        {"3.5", "#", "-1.25"},
+        {DB::Field(3.5), DB::Field(0.0), DB::Field(-1.25)});
+    check(
+        AggregateStateLogicalType(EAggregateFunction::Min, SimpleLogicalType(ESimpleLogicalValueType::Boolean)),
+        {"%true", "#", "%false"},
+        {DB::Field(1u), DB::Field(0u), DB::Field(0u)});
+    check(
+        AggregateStateLogicalType(EAggregateFunction::Min, SimpleLogicalType(ESimpleLogicalValueType::Float)),
+        {"3.5", "#", "-1.25"},
+        {DB::Field(3.5), DB::Field(0.0), DB::Field(-1.25)});
+}
+
+TEST_F(TYTToCHConversionTest, AggregateStateUuidAsYson)
+{
+    auto toYsonField = [this] (TYsonStringBuf yson) {
+        auto convertedYson = ConvertToYsonStringExtendedFormat(
+            yson,
+            Settings_->Composite->DefaultYsonFormat);
+        return DB::Field(std::string(convertedYson.AsStringBuf()));
+    };
+
+    for (auto function : {EAggregateFunction::Min, EAggregateFunction::Max}) {
+        SCOPED_TRACE(Format("%v", function));
+        auto logicalType = AggregateStateLogicalType(function, SimpleLogicalType(ESimpleLogicalValueType::Uuid));
+        TComplexTypeFieldDescriptor descriptor(logicalType);
+        std::vector<TString> ysons = {"\"0123456789abcdef\"", "#"};
+        auto ysonBufs = ToYsonStringBufs(ysons);
+        auto [values, valuesOwner] = YsonStringBufsToVariadicUnversionedValues(ysonBufs);
+        auto [ytColumn, ytColumnOwner] = UnversionedValuesToYtColumn(values, TColumnSchema("state", logicalType));
+        std::vector<DB::Field> expectedFields = {toYsonField(ysonBufs[0]), toYsonField(ysonBufs[1])};
+        ExpectTypeConversion(descriptor, std::make_shared<DB::DataTypeString>());
+        ExpectDataConversion(descriptor, ysonBufs, expectedFields);
+        ExpectDataConversion(descriptor, values, expectedFields);
+        ExpectDataConversion(descriptor, ytColumn, expectedFields);
+
+        auto optionalType = OptionalLogicalType(logicalType);
+        TComplexTypeFieldDescriptor optionalDescriptor(optionalType);
+        std::vector<TString> optionalYsons = {"#", "[#]", "[" + ysons[0] + "]"};
+        auto optionalYsonBufs = ToYsonStringBufs(optionalYsons);
+        auto [optionalValues, optionalValuesOwner] = YsonStringBufsToAnyUnversionedValues(optionalYsonBufs);
+        auto [optionalColumn, optionalColumnOwner] = UnversionedValuesToYtColumn(
+            optionalValues,
+            TColumnSchema("state", optionalType));
+        std::vector<DB::Field> optionalExpectedFields = {
+            DB::Field(),
+            toYsonField(optionalYsonBufs[1]),
+            toYsonField(optionalYsonBufs[2]),
+        };
+        ExpectDataConversion(optionalDescriptor, optionalYsonBufs, optionalExpectedFields);
+        ExpectDataConversion(optionalDescriptor, optionalValues, optionalExpectedFields);
+        ExpectDataConversion(optionalDescriptor, optionalColumn, optionalExpectedFields);
+    }
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
-class TBenchmarkYTToCHConversion
+class TBenchmarkYTToCHConversionTest
     : public ::testing::Test
 {
 public:
@@ -1398,7 +1881,7 @@ protected:
     TConversionSettingsPtr Settings_;
 };
 
-TEST_F(TBenchmarkYTToCHConversion, TestStringConversionSpeedSmall)
+TEST_F(TBenchmarkYTToCHConversionTest, StringConversionSpeedSmall)
 {
     std::vector<TString> ysons;
     for (int i = 0; i < 10000; i++) {
@@ -1420,7 +1903,7 @@ TEST_F(TBenchmarkYTToCHConversion, TestStringConversionSpeedSmall)
     }
 }
 
-TEST_F(TBenchmarkYTToCHConversion, TestStringConversionSpeedMedium)
+TEST_F(TBenchmarkYTToCHConversionTest, StringConversionSpeedMedium)
 {
     std::vector<TString> ysons;
     for (int i = 0; i < 10000; i++) {
@@ -1442,7 +1925,7 @@ TEST_F(TBenchmarkYTToCHConversion, TestStringConversionSpeedMedium)
     }
 }
 
-TEST_F(TBenchmarkYTToCHConversion, TestStringConversionSpeedBig)
+TEST_F(TBenchmarkYTToCHConversionTest, StringConversionSpeedBig)
 {
     std::vector<TString> ysons;
     for (int i = 0; i < 10000; i++) {
@@ -1521,7 +2004,7 @@ TTableSchema MakeDummySchema(const DB::DataTypes& types)
     return TTableSchema(std::move(columnSchemas));
 }
 
-TEST(TTestKeyConversion, TestBasic)
+TEST(TKeyConversionTest, Basic)
 {
     DB::DataTypes dataTypes = {
         std::make_shared<DB::DataTypeInt64>(),
@@ -1568,7 +2051,7 @@ TEST(TTestKeyConversion, TestBasic)
     EXPECT_EQ(chKeys.MaxKey, std::vector<DB::FieldRef>({10, "test2", 1u, std::numeric_limits<DB::Int64>::min()}));
 }
 
-TEST(TTestKeyConversion, TestNulls)
+TEST(TKeyConversionTest, Nulls)
 {
     DB::DataTypes dataTypes = {
         DB::makeNullable(std::make_shared<DB::DataTypeInt64>()),
@@ -1644,7 +2127,7 @@ TEST(TTestKeyConversion, TestNulls)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST(TTestKeyConversion, TestLowCardinality)
+TEST(TKeyConversionTest, LowCardinality)
 {
     TTableSchema schema;
 
@@ -1672,14 +2155,13 @@ TEST(TTestKeyConversion, TestLowCardinality)
         /*isUpper=*/false);
     auto upperBound = MakeUpperBound({MakeUnversionedInt64Value(10)});
 
-
     auto chKeys = ToClickHouseKeys(
         lowerBound,
         upperBound,
         schema,
         dataTypes,
         /*usedKeyColumnCount*/ 2,
-        /*tryMakeBoundsInclusive*/false);
+        /*tryMakeBoundsInclusive*/ false);
     YT_TLOG_DEBUG("Computed CH key bounds")
         .WithFormat("MinKey", "%v %v", chKeys.MinKey[0], chKeys.MinKey[1])
         .WithFormat("MaxKey", "%v %v", chKeys.MaxKey[0], chKeys.MaxKey[1]);

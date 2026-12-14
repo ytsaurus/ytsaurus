@@ -12,6 +12,7 @@ PEERDIR(
     yql/essentials/sql/pg_dummy
     yt/yql/plugin
     yt/yql/plugin/lib
+    yt/yql/providers/dq/config
     yt/yt/core/test_framework
 )
 

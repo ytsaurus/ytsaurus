@@ -31,7 +31,8 @@ void LogAccess(
     const ITransactionAccessLogInfo& transactionInfo,
     NRpc::TMutationId mutationId = {},
     const TAccessLogAttributes& additionalAttributes = {},
-    std::optional<std::string> methodOverride = {});
+    std::optional<std::string> methodOverride = {},
+    NYPath::TYPathBuf relativePath = {});
 
 void LogAccess(
     NObjectClient::TObjectId id,

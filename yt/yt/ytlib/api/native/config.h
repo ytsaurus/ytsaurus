@@ -288,6 +288,11 @@ struct TConnectionDynamicConfig
     //! Limits the number of chunk specs packed into a single file partition cookie.
     int MaxChunkSpecsPerFilePartition;
 
+    //! Limits the total number of row ranges accepted by a single PartitionTables call.
+    int MaxTableRowRangePartitionCount;
+    //! Limits the total number of chunk specs in cookies for one PartitionTables call with user-specified row ranges.
+    i64 MaxChunkSpecsPerTableRowRangePartitionRequest;
+
     NQueryClient::TExecutorConfigPtr QueryEvaluator;
     NQueryClient::TColumnEvaluatorCacheConfigPtr ColumnEvaluatorCache;
     NQueryClient::TExpressionEvaluatorCacheConfigPtr ExpressionEvaluatorCache;
@@ -468,6 +473,12 @@ struct TConnectionDynamicConfig
 
     // COMPAT(ifsmirnov)
     bool UseTwoPhaseDynamicityAlter;
+
+    // COMPAT(shamteev)
+    bool EnableChaosLeaseTransactionParticipants;
+
+    // COMPAT(godgiven)
+    bool UsePrecomputedInputSizeInPartitionTables;
 
     REGISTER_YSON_STRUCT(TConnectionDynamicConfig);
 

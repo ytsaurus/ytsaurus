@@ -121,7 +121,7 @@ class TestSchedulerExperiments(YTEnvSetup):
                  command=with_breakpoint("BREAKPOINT"),
                  track=False,
                  spec={"experiment_overrides": ["exp_a1.treatment"]})
-        wait_breakpoint()
+        wait_breakpoint(op)
         info = get_operation(op.id, attributes=["experiment_assignments", "experiment_assignment_names", "spec", "provided_spec"])
         assert info["experiment_assignment_names"] == ["exp_a1.treatment"]
         assert info["experiment_assignments"] == [{
@@ -228,6 +228,7 @@ class TestSchedulerExperiments(YTEnvSetup):
         # we mark all operations from this test with a unique random guid taken from created table id.
         guid = get("//tmp/t_in/@id")
         operation_count = 200
+        update_pool_tree_config("default", {"max_operation_count_per_pool": operation_count})
         for i in range(operation_count):
             map(in_=["//tmp/t_in"],
                 out=[],
@@ -244,7 +245,7 @@ class TestSchedulerExperiments(YTEnvSetup):
             include_archive=False,
         )["operations"]
 
-        assert len(operations) == 200
+        assert len(operations) == operation_count
 
         def extract_assignments(operation):
             assignment_names = operation["experiment_assignment_names"]
@@ -439,7 +440,7 @@ class TestSchedulerExperimentsArchivation(YTEnvSetup):
             return exists(op.get_path())
 
         wait(lambda: operation_present_in_cypress())
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         cypress_info = get_operation(
             op.id,

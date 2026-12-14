@@ -14,5 +14,8 @@ Save timeout in {{product-name}}. ||
 || `max_writes_per_transaction` | **Type**: `long`
 **Default value**: `10000`
  ||
+|| `additional_system_watermark_tables` | **Type**: `THashMap<TString, std::string>`
+**Default value**: `{}`
+Absolute paths of additional sorted dynamic tables on the pipeline cluster and their `uint64` column names. The controller publishes the persisted input system watermark to these tables. For `row_merger_type` configuration, see [Deleting rows using a watermark](../../user-guide/dynamic-tables/sorted-dynamic-tables.md#deleting-rows-using-a-watermark). ||
 |#
 

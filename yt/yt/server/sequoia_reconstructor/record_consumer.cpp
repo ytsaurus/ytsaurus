@@ -42,7 +42,7 @@ public:
     explicit TFileWriter(TFileOutputConfigPtr config)
         : FileToWrite_(config->FileName, EOpenModeFlag::CreateNew | EOpenModeFlag::WrOnly | EOpenModeFlag::ARW)
         , OutputFile_(FileToWrite_)
-        , Output_(std::make_unique<TYsonWriter>(
+        , Output_(std::make_unique<TBufferedYsonWriter>(
             &OutputFile_,
             config->TextYsonOutputFormat ? EYsonFormat::Text : EYsonFormat::Binary,
             EYsonType::Node))
@@ -53,6 +53,7 @@ public:
     ~TFileWriter() override
     {
         Output_->OnEndList();
+        Output_->Flush();
     }
 
     void Consume(const TRecord& record) override
@@ -77,7 +78,7 @@ public:
 private:
     TFile FileToWrite_;
     TFileOutput OutputFile_;
-    const std::unique_ptr<TYsonWriter> Output_;
+    const std::unique_ptr<TBufferedYsonWriter> Output_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

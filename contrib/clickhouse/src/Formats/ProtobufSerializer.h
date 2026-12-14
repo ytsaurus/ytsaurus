@@ -5,7 +5,7 @@
 #if USE_PROTOBUF
 #   include <Columns/IColumn_fwd.h>
 #   include <Core/NamesAndTypes.h>
-#   error #include <Formats/ProtobufSchemas.h>
+#   include <Formats/ProtobufSchemas.h>
 
 
 namespace google::protobuf { class Descriptor; }

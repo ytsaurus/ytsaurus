@@ -3,6 +3,7 @@ package flow
 import (
 	"bytes"
 	"iter"
+	"math"
 	"slices"
 
 	"google.golang.org/protobuf/proto"
@@ -19,9 +20,8 @@ type RequestRuntime struct {
 	job     *Job
 	streams StreamSpecs
 
-	watermarks   map[string]uint64
-	minWatermark uint64
-	watermarked  bool
+	watermarks       map[string]uint64
+	systemWatermarks map[string]uint64
 
 	internal map[string]*StatesHolder[InternalState]
 	external map[string]*StatesHolder[ExternalState]
@@ -36,13 +36,14 @@ var _ Runtime = (*RequestRuntime)(nil)
 // NewRequestRuntime returns an empty runtime for a job.
 func NewRequestRuntime(job *Job) *RequestRuntime {
 	return &RequestRuntime{
-		job:           job,
-		streams:       job.StreamSpecs(),
-		watermarks:    map[string]uint64{},
-		internal:      map[string]*StatesHolder[InternalState]{},
-		external:      map[string]*StatesHolder[ExternalState]{},
-		joined:        map[string]*StatesHolder[ExternalState]{},
-		trackedStates: map[trackedStateKey]trackedState{},
+		job:              job,
+		streams:          job.StreamSpecs(),
+		watermarks:       map[string]uint64{},
+		systemWatermarks: map[string]uint64{},
+		internal:         map[string]*StatesHolder[InternalState]{},
+		external:         map[string]*StatesHolder[ExternalState]{},
+		joined:           map[string]*StatesHolder[ExternalState]{},
+		trackedStates:    map[trackedStateKey]trackedState{},
 	}
 }
 
@@ -51,13 +52,14 @@ func (r *RequestRuntime) SetStreamSpecs(streams StreamSpecs) {
 	r.streams = streams
 }
 
-// SetWatermark records a stream watermark.
+// SetWatermark records a stream event watermark.
 func (r *RequestRuntime) SetWatermark(streamID string, watermark uint64) {
 	r.watermarks[streamID] = watermark
-	if !r.watermarked || watermark < r.minWatermark {
-		r.minWatermark = watermark
-		r.watermarked = true
-	}
+}
+
+// SetSystemWatermark records a stream system watermark.
+func (r *RequestRuntime) SetSystemWatermark(streamID string, watermark uint64) {
+	r.systemWatermarks[streamID] = watermark
 }
 
 // LoadInternalState loads an internal state entry.
@@ -126,14 +128,43 @@ func (r *RequestRuntime) MessageBuilder(streamID string) (*MessageBuilder, error
 	return newMessageBuilder(streamID, stream.Schema), nil
 }
 
-// MinWatermark returns the lowest watermark, or zero if none was reported.
+// MinWatermark returns the lowest event watermark across the input streams of the spec.
+//
+// As in the C++ runtime, an input stream without a watermark counts as zero, and a computation
+// without input streams gets math.MaxUint64. A spec that does not list input_stream_ids falls back
+// to the lowest watermark of the request, or zero if there is none.
 func (r *RequestRuntime) MinWatermark() uint64 {
-	return r.minWatermark
+	inputStreamIDs, ok := r.job.inputStreams()
+	if !ok {
+		return r.requestMinWatermark()
+	}
+	minWatermark := uint64(math.MaxUint64)
+	for _, streamID := range inputStreamIDs {
+		minWatermark = min(minWatermark, r.watermarks[streamID])
+	}
+	return minWatermark
+}
+
+func (r *RequestRuntime) requestMinWatermark() uint64 {
+	if len(r.watermarks) == 0 {
+		return 0
+	}
+	minWatermark := uint64(math.MaxUint64)
+	for _, watermark := range r.watermarks {
+		minWatermark = min(minWatermark, watermark)
+	}
+	return minWatermark
 }
 
 // Watermark returns the event watermark of one stream.
 func (r *RequestRuntime) Watermark(streamID string) (uint64, bool) {
 	watermark, ok := r.watermarks[streamID]
+	return watermark, ok
+}
+
+// SystemWatermark returns the system watermark of one stream.
+func (r *RequestRuntime) SystemWatermark(streamID string) (uint64, bool) {
+	watermark, ok := r.systemWatermarks[streamID]
 	return watermark, ok
 }
 

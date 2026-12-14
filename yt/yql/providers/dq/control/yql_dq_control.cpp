@@ -1,19 +1,18 @@
 #include "yql_dq_control.h"
 
+#include <yt/yql/providers/dq/common/grpc_endpoint.h>
 #include <contrib/ydb/library/yql/providers/dq/api/grpc/api.grpc.pb.h>
 #include <contrib/ydb/library/yql/providers/dq/common/yql_dq_common.h>
 #include <yt/yql/providers/dq/config/config.pb.h>
 #include <yql/essentials/utils/log/log.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
 
-#include <contrib/ydb/public/lib/yson_value/ydb_yson_value.h>
-
 #include <contrib/ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
 
 #include <library/cpp/svnversion/svnversion.h>
 
 #include <util/memory/blob.h>
-#include <util/string/builder.h>
+#include <util/string/cast.h>
 #include <util/system/file.h>
 
 namespace NYql {
@@ -100,14 +99,14 @@ public:
             const TFileStoragePtr& fileStorage
         )
         : Threads(threads)
-        , GrpcConf(TStringBuilder() << host << ":" << port)
+        , GrpcConf(MakeDqGrpcEndpoint(host, ToString(port)))
         , IndexedUdfFilter(filter)
         , EnableStrip(enableStrip)
         , FileStorage(fileStorage)
     {
         if (!vanillaLitePath.empty()) {
             TString path = vanillaLitePath;
-            TString objectId = GetProgramCommitId();
+            TString objectId = GetProgramHash();
 
             const auto preparedFile = PrepareFile(path, objectId, vanillaLiteMd5);
 
@@ -183,6 +182,7 @@ private:
 IDqControlFactoryPtr CreateDqControlFactory(const NProto::TDqConfig& config, const TMap<TString, TString>& udfs, const TFileStoragePtr& fileStorage) {
     THashSet<TString> indexedUdfFilter(config.GetControl().GetIndexedUdfsToWarmup().begin(), config.GetControl().GetIndexedUdfsToWarmup().end());
     return CreateDqControlFactory(
+        config.GetHost(),
         config.GetPort(),
         config.GetYtBackends()[0].GetVanillaJobLite(),
         config.GetYtBackends()[0].GetVanillaJobLiteMd5(),
@@ -194,6 +194,7 @@ IDqControlFactoryPtr CreateDqControlFactory(const NProto::TDqConfig& config, con
 }
 
 IDqControlFactoryPtr CreateDqControlFactory(
+    const TString& host,
     const uint32_t port,
     const TString& vanillaJobLite,
     const TString& vanillaJobLiteMd5,
@@ -203,7 +204,7 @@ IDqControlFactoryPtr CreateDqControlFactory(
     const TFileStoragePtr& fileStorage)
 {
     return new TDqControlFactory(
-        "localhost",
+        host,
         port,
         2,
         udfs,

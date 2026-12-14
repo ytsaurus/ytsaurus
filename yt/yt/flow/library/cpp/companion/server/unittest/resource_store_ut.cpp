@@ -1,3 +1,5 @@
+#include <yt/yt/flow/library/cpp/common/unittests/mock/resource.h>
+
 #include <yt/yt/core/test_framework/framework.h>
 
 #include <yt/yt/flow/library/cpp/companion/server/monitoring.h>
@@ -21,6 +23,8 @@
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/concurrency/delayed_executor.h>
 
+#include <yt/yt/core/misc/finally.h>
+
 #include <yt/yt/core/yson/protobuf_helpers.h>
 
 #include <yt/yt/core/ytree/convert.h>
@@ -32,6 +36,8 @@
 #include <library/cpp/json/yson/json2yson.h>
 
 #include <library/cpp/testing/common/network.h>
+
+#include <util/folder/tempdir.h>
 
 #include <util/generic/map.h>
 #include <util/system/type_name.h>
@@ -85,11 +91,27 @@ public:
 
     using TResourceBase::TResourceBase;
 
+    TFuture<void> StartBackgroundWork(TPromise<void> started, TFuture<void> gate)
+    {
+        return BIND([this_ = MakeStrong(this), started, gate] {
+            Y_UNUSED(this_);
+            started.Set();
+            NConcurrency::WaitFor(gate).ThrowOnError();
+        }).AsyncVia(GetBackgroundInvoker())
+            .Run();
+    }
+
     TFuture<void> Load(const THashMap<TResourceId, IResourcePtr>& /*dependencies*/) override
     {
         ++LoadCount;
+        LoadCounter_ = GetContext()->Profiler.Counter("/unittest/load_count");
+        LoadCounter_.Increment();
         return OKFuture;
     }
+
+private:
+    //! Kept alive with the resource: a dropped counter stops being exported.
+    NProfiling::TCounter LoadCounter_;
 };
 
 //! Counts reconfigurations and can fail after the base publishes new dynamic parameters.
@@ -252,13 +274,15 @@ public:
     static inline std::atomic<int> ProcessCount{0};
     static inline std::atomic<bool> ResourceIdWasVisible{false};
     static inline std::string ObservedPath;
+    static inline TWeakPtr<IResource> LastBoundResource;
     static inline TPromise<void> ProcessStarted;
     static inline TFuture<void> ProcessGate;
 
     void Init(const IRuntimeInitContextPtr& initContext) override
     {
-        auto resource = initContext->GetStaticResource(TResourceId("dictionary_alias"));
-        ObservedPath = resource->As<TUnittestDictionaryResource>()->GetParameters()->Path;
+        Resource_ = initContext->GetStaticResource(TResourceId("dictionary_alias"));
+        LastBoundResource = MakeWeak(Resource_);
+        ObservedPath = Resource_->As<TUnittestDictionaryResource>()->GetParameters()->Path;
         // WithPrefix must preserve the resource lookup.
         Y_UNUSED(initContext->WithPrefix("sub")->GetStaticResource(TResourceId("dictionary_alias")));
         try {
@@ -284,6 +308,9 @@ public:
         }
         output->AddMessage(context->ConvertToOutputMessage(*message));
     }
+
+private:
+    IResourcePtr Resource_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -571,6 +598,42 @@ TEST_F(TResourceStoreTest, UnloadBarsNewAcquisitionAndKeepsHeldReferences)
     EXPECT_EQ(
         Execute("dict", ECompanionResourceCommand::Unload, BuildUnloadArgument()).Status,
         ECompanionResourceExecuteStatus::Ok);
+}
+
+TEST_F(TResourceStoreTest, RetirementCancelsInstanceBackgroundWork)
+{
+    for (int retirement = 0; retirement < 3; ++retirement) {
+        SCOPED_TRACE(retirement);
+        auto incarnationId = MakeIncarnationId();
+        auto spec = BuildResourceSpec(TypeName<TUnittestDictionaryResource>());
+        ASSERT_EQ(Execute(
+            "resource",
+            ECompanionResourceCommand::Init,
+            BuildInitArgument(spec, BuildDynamicResourceSpec(), incarnationId, 1, 2 * retirement + 1))
+                .Status,
+            ECompanionResourceExecuteStatus::Ok);
+        auto resource = Find("resource")->As<TUnittestDictionaryResource>();
+        auto started = NewPromise<void>();
+        auto gate = NewPromise<void>();
+        auto work = resource->StartBackgroundWork(started, gate.ToFuture());
+        NConcurrency::WaitFor(started.ToFuture().WithTimeout(TDuration::Seconds(1))).ThrowOnError();
+        auto destroyed = resource->GetDestroyedFuture();
+
+        if (retirement == 0) {
+            EXPECT_EQ(Execute("resource", ECompanionResourceCommand::Unload, BuildUnloadArgument(incarnationId)).Status, ECompanionResourceExecuteStatus::Ok);
+        } else if (retirement == 1) {
+            EXPECT_EQ(Execute("resource", ECompanionResourceCommand::Init, BuildInitArgument(spec, BuildDynamicResourceSpec(), MakeIncarnationId(), 1, 2 * retirement + 2)).Status,
+                ECompanionResourceExecuteStatus::Ok);
+        } else {
+            Store_.Reset();
+        }
+        auto result = NConcurrency::WaitFor(work.WithTimeout(TDuration::Seconds(1)));
+        EXPECT_TRUE(result.FindMatching(NYT::EErrorCode::Canceled));
+        EXPECT_FALSE(destroyed.IsSet());
+        gate.TrySet();
+        resource.Reset();
+        EXPECT_TRUE(NConcurrency::WaitFor(destroyed.WithTimeout(TDuration::Seconds(1))).IsOK());
+    }
 }
 
 TEST_F(TResourceStoreTest, ReinitAfterUnloadCreatesFreshInstance)
@@ -966,6 +1029,101 @@ TEST_F(TResourceStoreTest, PendingReconfigureIsSupersededByNewerGeneration)
     EXPECT_TRUE(Store_->FindInitializedResource(MakeReference("resource", incarnationId, 3)));
 }
 
+TEST_F(TResourceStoreTest, StoppedResourceIsRecreatedOnInitRetry)
+{
+    auto argument = BuildInitArgument(
+        BuildResourceSpec(TypeName<TUnittestDictionaryResource>()),
+        BuildDynamicResourceSpec());
+    ASSERT_EQ(Execute("resource", ECompanionResourceCommand::Init, argument).Status,
+        ECompanionResourceExecuteStatus::Ok);
+    auto resource = Find("resource");
+    ASSERT_TRUE(resource);
+    resource->GetCancelableContext()->Cancel(TError(TErrorCode(12345), "Background failure"));
+
+    EXPECT_FALSE(Find("resource"));
+    auto failed = Execute("resource", ECompanionResourceCommand::Init, argument);
+    EXPECT_EQ(failed.Status, ECompanionResourceExecuteStatus::Error);
+    EXPECT_TRUE(failed.Error.FindMatching(TErrorCode(12345)));
+    EXPECT_EQ(Execute("resource", ECompanionResourceCommand::Init, argument).Status,
+        ECompanionResourceExecuteStatus::Ok);
+    EXPECT_NE(Find("resource"), resource);
+    EXPECT_EQ(TUnittestDictionaryResource::LoadCount, 2);
+}
+
+TEST_F(TResourceStoreTest, StoppedReconfiguringResourceIsRecreatedOnInitRetry)
+{
+    auto spec = BuildResourceSpec(TypeName<TUnittestSlowRevisionResource>());
+    auto initialArgument = BuildInitArgument(
+        spec,
+        BuildDynamicResourceSpec(),
+        DefaultIncarnationId,
+        1,
+        0,
+        {},
+        BuildResourceRevision(10, "/prepared/v1"));
+    ASSERT_EQ(Execute("resource", ECompanionResourceCommand::Init, initialArgument).Status,
+        ECompanionResourceExecuteStatus::Ok);
+    auto resource = Find("resource");
+    ASSERT_TRUE(resource);
+    auto reconfigureArgument = BuildInitArgument(
+        spec,
+        BuildDynamicResourceSpec("v2"),
+        DefaultIncarnationId,
+        2,
+        0,
+        {},
+        BuildResourceRevision(11, "/prepared/v2"));
+    ASSERT_EQ(Execute("resource", ECompanionResourceCommand::Init, reconfigureArgument).Status,
+        ECompanionResourceExecuteStatus::ResourceNotInitialized);
+    resource->GetCancelableContext()->Cancel(TError(TErrorCode(12345), "Asynchronous reconfigure failure"));
+
+    auto failed = Execute("resource", ECompanionResourceCommand::Init, reconfigureArgument);
+    EXPECT_EQ(failed.Status, ECompanionResourceExecuteStatus::Error);
+    EXPECT_TRUE(failed.Error.FindMatching(TErrorCode(12345)));
+    EXPECT_EQ(Execute("resource", ECompanionResourceCommand::Init, reconfigureArgument).Status,
+        ECompanionResourceExecuteStatus::Ok);
+    EXPECT_NE(Find("resource"), resource);
+    EXPECT_EQ(TUnittestSlowRevisionResource::LoadCount, 2);
+    auto replacement = Find("resource");
+    ASSERT_TRUE(replacement);
+    EXPECT_EQ(replacement->GetStatus().RevisionState.AppliedRevisionId, 11);
+}
+
+TEST_F(TResourceStoreTest, DependencyStopCompletesPendingLoad)
+{
+    ASSERT_EQ(Execute("dependency", ECompanionResourceCommand::Init, BuildInitArgument(BuildResourceSpec(TypeName<TUnittestDictionaryResource>()), BuildDynamicResourceSpec())).Status,
+        ECompanionResourceExecuteStatus::Ok);
+    auto dependency = Find("dependency");
+    ASSERT_TRUE(dependency);
+    auto gate = NewPromise<void>();
+    auto releaseGate = Finally([&] {
+        gate.TrySet();
+    });
+    auto loadStarted = NewPromise<void>();
+    TUnittestGatedResource::Gate = gate.ToFuture().ToUncancelable();
+    TUnittestGatedResource::LoadStarted = loadStarted;
+    auto argument = BuildInitArgument(
+        BuildResourceSpec(TypeName<TUnittestGatedResource>()),
+        BuildDynamicResourceSpec(),
+        DefaultIncarnationId,
+        1,
+        0,
+        {GetReference("dependency")});
+    auto futureInitialized = Store_->Execute(TResourceId("dependent"), ECompanionResourceCommand::Init, argument);
+    NConcurrency::WaitFor(loadStarted.ToFuture().WithTimeout(TDuration::Seconds(5)))
+        .ThrowOnError();
+    dependency->GetCancelableContext()->Cancel(TError(TErrorCode(12345), "Dependency failure"));
+
+    auto resultOrError = NConcurrency::WaitFor(futureInitialized.WithTimeout(TDuration::Seconds(5)));
+    ASSERT_TRUE(resultOrError.IsOK());
+    EXPECT_EQ(resultOrError.Value().Status, ECompanionResourceExecuteStatus::Error);
+    EXPECT_TRUE(resultOrError.Value().Error.FindMatching(TErrorCode(12345)));
+    auto unloadResultOrError = NConcurrency::WaitFor(Store_->Execute(TResourceId("dependent"), ECompanionResourceCommand::Unload, BuildUnloadArgument())
+            .WithTimeout(TDuration::Seconds(5)));
+    ASSERT_TRUE(unloadResultOrError.IsOK());
+    EXPECT_EQ(unloadResultOrError.Value().Status, ECompanionResourceExecuteStatus::Ok);
+}
+
 TEST_F(TResourceStoreTest, FailedReconfigureQuarantinesAndRecreatesResource)
 {
     auto incarnationId = MakeIncarnationId();
@@ -1146,6 +1304,24 @@ TEST_F(TResourceStoreTest, FailedLoadIsRetryable)
     TUnittestFlakyResource::FailLoad = false;
     EXPECT_EQ(Execute("flaky", ECompanionResourceCommand::Init, argument).Status, ECompanionResourceExecuteStatus::Ok);
     EXPECT_TRUE(Find("flaky"));
+}
+
+TEST_F(TResourceStoreTest, RetirementReleasesDependentCancellationContexts)
+{
+    auto spec = BuildResourceSpec(TypeName<TUnittestDictionaryResource>());
+    ASSERT_EQ(Execute("dependency", ECompanionResourceCommand::Init, BuildInitArgument(spec, BuildDynamicResourceSpec())).Status,
+        ECompanionResourceExecuteStatus::Ok);
+    auto dependency = Find("dependency")->As<TUnittestDictionaryResource>();
+    for (int iteration = 0; iteration < 3; ++iteration) {
+        auto incarnationId = MakeIncarnationId();
+        ASSERT_EQ(Execute("dependent", ECompanionResourceCommand::Init, BuildInitArgument(spec, BuildDynamicResourceSpec(), incarnationId, 1, iteration + 1, {GetReference("dependency")})).Status,
+            ECompanionResourceExecuteStatus::Ok);
+        auto weakContext = MakeWeak(Find("dependent")->GetCancelableContext());
+        ASSERT_EQ(Execute("dependent", ECompanionResourceCommand::Unload, BuildUnloadArgument(incarnationId)).Status,
+            ECompanionResourceExecuteStatus::Ok);
+        EXPECT_TRUE(weakContext.IsExpired());
+        EXPECT_TRUE(dependency->GetStatus().Error.IsOK());
+    }
 }
 
 TEST_F(TResourceStoreTest, DependencyAliasResolution)
@@ -1413,22 +1589,19 @@ TEST_F(TResourceStoreTest, ConcurrentInitLoadsOnce)
 TEST(TCompanionRuntimeInitContextResourcesTest, WithPrefixPreservesResourceLookup)
 {
     auto store = New<TCompanionStateStore>(
-        THashSet<std::string>{},
-        THashSet<std::string>{},
-        THashSet<std::string>{},
+        THashSet<TStateName>{},
+        THashSet<TStateName>{},
+        THashSet<TStateName>{},
         NTesting::DefaultTestKeySchema());
 
     class TBareResource
-        : public IResource
+        : public TResourceMockBase
     {
     public:
         TFuture<void> Load(const THashMap<TResourceId, IResourcePtr>& /*dependencies*/) override
         {
             return OKFuture;
         }
-
-        void Reconfigure(const TDynamicResourceContextPtr& /*dynamicContext*/) override
-        { }
 
         TResourceRevisionState GetRevisionState() const override
         {
@@ -1471,7 +1644,8 @@ class TResourceServiceTest
     : public ::testing::Test
 {
 protected:
-    ::NTesting::TPortHolder Port_;
+    TTempDir SocketDirectory_;
+    const std::string SocketPath_ = (SocketDirectory_.Path() / "rpc.sock").GetPath();
     ::NTesting::TPortHolder MonitoringPort_;
     NProfiling::TSolomonRegistryPtr Registry_ = New<NProfiling::TSolomonRegistry>();
     NProfiling::TGauge CollectionBarrier_;
@@ -1489,11 +1663,10 @@ protected:
 
     void SetUp() override
     {
-        Port_ = ::NTesting::GetFreePort();
         MonitoringPort_ = ::NTesting::GetFreePort();
 
         auto config = New<NCompanion::TCompanionExecutionConfig>();
-        config->Port = Port_;
+        config->UnixDomainSocketPath = SocketPath_;
         config->MonitoringPort = MonitoringPort_;
         config->Monitoring->GridStep = TDuration::Seconds(1);
 
@@ -1507,8 +1680,7 @@ protected:
 
         Server_ = New<TCompanionServer>(config, pipeline, Registry_);
         Server_->Start();
-        Proxy_.emplace(NCompanion::CreateCompanionProxy(
-            Format("localhost:%v", static_cast<int>(Port_))));
+        Proxy_.emplace(NCompanion::CreateUnixSocketCompanionProxy(SocketPath_));
 
         THashMap<TStreamId, TMap<TStreamSpecId, TStreamSpecPtr>> streamSpecMap;
         for (const auto& [streamId, specId, schema] : {
@@ -1526,6 +1698,7 @@ protected:
         TUnittestResourceConsumerFunction::ProcessCount = 0;
         TUnittestResourceConsumerFunction::ResourceIdWasVisible = false;
         TUnittestResourceConsumerFunction::ObservedPath.clear();
+        TUnittestResourceConsumerFunction::LastBoundResource.Reset();
         TUnittestResourceConsumerFunction::ProcessStarted = {};
         TUnittestResourceConsumerFunction::ProcessGate = {};
     }
@@ -1682,6 +1855,57 @@ TEST_F(TResourceServiceTest, ProcessBatchPreCheckAndHealing)
     }
 }
 
+TEST_F(TResourceServiceTest, PutJobWithRecreatedResourceRequiresHealing)
+{
+    auto initArgument = BuildInitArgument(
+        BuildResourceSpec(TypeName<TUnittestDictionaryResource>()),
+        BuildDynamicResourceSpec(),
+        ResourceIncarnationId_);
+    ASSERT_EQ(ResourceExecute(ECompanionResourceCommand::Init, initArgument)->status(),
+        NProto::NCompanion::RES_OK);
+    auto initialBatchOrError = BuildProcessBatchRequest()->Invoke().BlockingGet();
+    const auto& initialBatch = initialBatchOrError.ValueOrThrow();
+    ASSERT_EQ(initialBatch->status(), NProto::NCompanion::RS_OK);
+    auto originalResource = TUnittestResourceConsumerFunction::LastBoundResource.Lock();
+    ASSERT_TRUE(originalResource);
+    ASSERT_EQ(TUnittestResourceConsumerFunction::ProcessCount.load(), 1);
+    originalResource->GetCancelableContext()->Cancel(TError(TErrorCode(12345), "Background failure"));
+
+    ASSERT_EQ(ResourceExecute(ECompanionResourceCommand::Init, initArgument)->status(),
+        NProto::NCompanion::RES_ERROR);
+    ASSERT_EQ(ResourceExecute(ECompanionResourceCommand::Init, initArgument)->status(),
+        NProto::NCompanion::RES_OK);
+    ASSERT_EQ(TUnittestDictionaryResource::LoadCount.load(), 2);
+
+    auto cachedRequest = BuildProcessBatchRequest();
+    auto putJob = Proxy_->PutJob();
+    ToProto(putJob->mutable_request_id(), TGuid::Create());
+    *putJob->mutable_job_id() = cachedRequest->job_id();
+    putJob->set_computation_id(cachedRequest->computation_id());
+    *putJob->mutable_job_info() = cachedRequest->job_info();
+    putJob->mutable_job_info()->set_dynamic_spec("{empty_batch_backoff=500}");
+    auto putResponseOrError = putJob->Invoke().BlockingGet();
+    const auto& putResponse = putResponseOrError.ValueOrThrow();
+    ASSERT_EQ(putResponse->status(), NProto::NCompanion::RS_OK);
+
+    cachedRequest->clear_job_info();
+    auto rejectedBatchOrError = cachedRequest->Invoke().BlockingGet();
+    const auto& rejectedBatch = rejectedBatchOrError.ValueOrThrow();
+    EXPECT_EQ(rejectedBatch->status(), NProto::NCompanion::RS_RESOURCE_NOT_INITIALIZED);
+    EXPECT_EQ(TUnittestResourceConsumerFunction::ProcessCount.load(), 1);
+
+    auto healingRequest = BuildProcessBatchRequest();
+    *healingRequest->mutable_job_info() = putJob->job_info();
+    auto healedBatchOrError = healingRequest->Invoke().BlockingGet();
+    const auto& healedBatch = healedBatchOrError.ValueOrThrow();
+    ASSERT_EQ(healedBatch->status(), NProto::NCompanion::RS_OK);
+    auto currentResource = TUnittestResourceConsumerFunction::LastBoundResource.Lock();
+    ASSERT_TRUE(currentResource);
+    EXPECT_NE(currentResource, originalResource);
+    EXPECT_TRUE(currentResource->GetStatus().Error.IsOK());
+    EXPECT_EQ(TUnittestResourceConsumerFunction::ProcessCount.load(), 2);
+}
+
 TEST_F(TResourceServiceTest, StaleIncarnationStatusIsSerialized)
 {
     auto predecessorIncarnationId = MakeIncarnationId();
@@ -1735,6 +1959,42 @@ TEST_F(TResourceServiceTest, ResourceExecuteMetricsCarryCommandAndStatus)
     auto sensors = ReadSensors();
     EXPECT_TRUE(FindResourceMetric(sensors, ECompanionResourceExecuteStatus::Ok));
     EXPECT_TRUE(FindResourceMetric(sensors, ECompanionResourceExecuteStatus::StaleResourceIncarnation));
+}
+
+// Hosted resources keep worker metric names and are scoped by resource, not by job.
+TEST_F(TResourceServiceTest, ResourceSensorsAreExported)
+{
+    ASSERT_EQ(
+        ResourceExecute(
+            ECompanionResourceCommand::Init,
+            BuildInitArgument(
+                BuildResourceSpec(TypeName<TUnittestDictionaryResource>()),
+                BuildDynamicResourceSpec(),
+                ResourceIncarnationId_))
+            ->status(),
+        NProto::NCompanion::RES_OK);
+    ASSERT_EQ(
+        NConcurrency::WaitFor(BuildProcessBatchRequest()->Invoke()).ValueOrThrow()->status(),
+        NProto::NCompanion::RS_OK);
+
+    // The aggregate series without the resource tag shares the sensor name, so match the resource explicitly.
+    auto sensors = ReadSensors();
+    INodePtr loadCount;
+    for (const auto& sensor : sensors) {
+        auto labels = sensor->AsMap()->GetChildOrThrow("labels")->AsMap();
+        if (labels->GetChildValueOrThrow<std::string>("sensor") == "yt.flow.worker.resource.unittest.load_count" &&
+            labels->FindChildValue<std::string>("resource") == std::optional<std::string>("my_dictionary"))
+        {
+            loadCount = sensor;
+            break;
+        }
+    }
+    ASSERT_TRUE(loadCount);
+    auto labels = loadCount->AsMap()->GetChildOrThrow("labels")->AsMap();
+    EXPECT_EQ(
+        labels->FindChildValue<std::string>(std::string(CompanionProcessTag)),
+        std::optional<std::string>(CompanionProcessTagValue));
+    EXPECT_FALSE(labels->FindChild("computation_id"));
 }
 
 TEST_F(TResourceServiceTest, JobIsReboundAfterConfigurationGenerationChanges)

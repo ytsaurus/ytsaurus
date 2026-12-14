@@ -5,8 +5,11 @@ import (
 	"fmt"
 
 	"go.ytsaurus.tech/library/go/core/log"
+	logzap "go.ytsaurus.tech/library/go/core/log/zap"
+	"go.ytsaurus.tech/yt/chyt/controller/internal/agent"
 	"go.ytsaurus.tech/yt/chyt/controller/internal/strawberry"
 	"go.ytsaurus.tech/yt/go/ypath"
+	"go.ytsaurus.tech/yt/go/yson"
 	"go.ytsaurus.tech/yt/go/yt"
 	"go.ytsaurus.tech/yt/go/yt/ythttp"
 	"go.ytsaurus.tech/yt/go/yterrors"
@@ -19,11 +22,14 @@ type ClusterInitializerConfig struct {
 	RobotUsername string `yson:"robot_username"`
 
 	Families []string `yson:"families"`
+
+	// Controllers contains per-family configuration used during cluster initialization.
+	Controllers map[string]yson.RawValue `yson:"controllers"`
 }
 
 type ClusterInitializer struct {
 	ytc                 yt.Client
-	l                   log.Logger
+	l                   *logzap.Logger
 	config              ClusterInitializerConfig
 	familyToInitializer map[string]strawberry.ClusterInitializer
 }
@@ -52,7 +58,40 @@ func NewClusterInitializer(config *ClusterInitializerConfig, familyToInitializer
 	return
 }
 
-func (initializer *ClusterInitializer) checkRobotPermissions(ctx context.Context) error {
+func (initializer *ClusterInitializer) resolveNetworkProjects(ctx context.Context) ([]ypath.Path, error) {
+	var paths []ypath.Path
+	checked := make(map[ypath.Path]bool)
+	for _, family := range initializer.config.Families {
+		raw := initializer.config.Controllers[family]
+		if len(raw) == 0 {
+			continue
+		}
+		var config agent.Config
+		if err := yson.Unmarshal(raw, &config); err != nil {
+			return nil, fmt.Errorf("invalid init config for family %q: %w", family, err)
+		}
+		project := config.DefaultNetworkProject
+		if project == nil || *project == "" {
+			continue
+		}
+		path := ypath.Path("//sys/network_projects").Child(ypath.EscapeLiteral(*project))
+		if checked[path] {
+			continue
+		}
+		exists, err := initializer.ytc.NodeExists(ctx, path, nil)
+		if err != nil {
+			return nil, err
+		}
+		if !exists {
+			return nil, fmt.Errorf("network project %q for family %q does not exist", *project, family)
+		}
+		checked[path] = true
+		paths = append(paths, path)
+	}
+	return paths, nil
+}
+
+func (initializer *ClusterInitializer) setUpRobotPermissions(ctx context.Context, networkProjects []ypath.Path) error {
 	if initializer.config.RobotUsername == "" {
 		return nil
 	}
@@ -65,30 +104,29 @@ func (initializer *ClusterInitializer) checkRobotPermissions(ctx context.Context
 		return yterrors.Err(fmt.Sprintf("user %v does not exist", initializer.config.RobotUsername))
 	}
 
-	paths := []ypath.Path{
-		initializer.config.StrawberryRoot,
-		ypath.Path("//sys/schemas/access_control_object"),
+	commonPermissions := []yt.Permission{yt.PermissionRead, yt.PermissionWrite}
+	pathToPermissions := map[ypath.Path][]yt.Permission{
+		initializer.config.StrawberryRoot:                 commonPermissions,
+		ypath.Path("//sys/schemas/access_control_object"): {yt.PermissionCreate},
+	}
+	for _, path := range networkProjects {
+		pathToPermissions[path] = []yt.Permission{yt.PermissionUse}
+	}
+	for _, family := range initializer.config.Families {
+		pathToPermissions[initializer.config.StrawberryRoot.Child(family)] = []yt.Permission{
+			yt.PermissionRead, yt.PermissionWrite, yt.PermissionRemove, yt.PermissionAdminister,
+		}
 	}
 	for _, strawberryInitializer := range initializer.familyToInitializer {
-		paths = append(paths, ypath.Path("//sys/access_control_object_namespaces").Child(strawberryInitializer.ACONamespace()))
+		namespacePath := ypath.Path("//sys/access_control_object_namespaces").Child(strawberryInitializer.ACONamespace())
+		pathToPermissions[namespacePath] = append(pathToPermissions[namespacePath], yt.PermissionRead, yt.PermissionWrite, yt.PermissionRemove)
 	}
 
-	permissions := []yt.Permission{yt.PermissionCreate, yt.PermissionRead}
-
-	for _, path := range paths {
-		for _, permission := range permissions {
-			response, err := initializer.ytc.CheckPermission(
-				ctx,
-				initializer.config.RobotUsername,
-				permission,
-				path,
-				nil)
-			if err != nil {
-				return err
-			}
-			if response.Action != yt.ActionAllow {
-				return yterrors.Err(fmt.Sprintf("robot has no permission to %v in %v", permission, path))
-			}
+	for path, permissions := range pathToPermissions {
+		if err := strawberry.GrantMissingPermissions(
+			ctx, initializer.l, initializer.ytc, initializer.config.RobotUsername, path, permissions...,
+		); err != nil {
+			return err
 		}
 	}
 
@@ -135,7 +173,14 @@ func (initializer *ClusterInitializer) createACONamespaceIfNotExists(ctx context
 }
 
 func (initializer *ClusterInitializer) InitCluster() error {
+	// Flush asynchronous logs before the command exits, including on errors.
+	defer initializer.l.L.Sync()
+
 	ctx := context.Background()
+	networkProjects, err := initializer.resolveNetworkProjects(ctx)
+	if err != nil {
+		return err
+	}
 	if err := initializer.createRootsIfNotExists(ctx); err != nil {
 		return err
 	}
@@ -143,11 +188,11 @@ func (initializer *ClusterInitializer) InitCluster() error {
 		return err
 	}
 	for _, strawberryInitializer := range initializer.familyToInitializer {
-		if err := strawberryInitializer.InitializeCluster(); err != nil {
+		if err := strawberryInitializer.InitializeCluster(initializer.config.RobotUsername); err != nil {
 			return err
 		}
 	}
-	if err := initializer.checkRobotPermissions(ctx); err != nil {
+	if err := initializer.setUpRobotPermissions(ctx, networkProjects); err != nil {
 		return err
 	}
 	return nil

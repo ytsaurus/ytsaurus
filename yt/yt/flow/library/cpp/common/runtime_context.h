@@ -29,6 +29,10 @@ namespace NYT::NFlow {
 struct IRuntimeContext
     : public TRefCounted
 {
+    //! The owning computation's tracer, or null when the host provides none.
+    //! Create epoch parts only on the computation's serialized invoker during an active epoch.
+    virtual IComputationTracerPtr GetComputationTracer() const = 0;
+
     //! Event-time watermark of |streamId|.
     virtual TSystemTimestamp GetWatermark(const TStreamId& streamId) const = 0;
     //! Minimal event-time watermark across all input streams.
@@ -37,9 +41,11 @@ struct IRuntimeContext
     virtual TWatermarkStatePtr GetEpochWatermarkState() const = 0;
     //! YT timestamp the controller acquired for the current epoch; trails real time by controller/heartbeat lag.
     virtual TSystemTimestamp GetCurrentTimestamp() const = 0;
+    //! System timestamp assigned by the computation to outputs of the current Process call. Throws when unavailable.
+    virtual TSystemTimestamp GetOutputSystemTimestamp() const;
     //! Globally unique, strictly increasing number minted from the cluster clock for the current
-    //! epoch — physically a YT timestamp. Throws where none is published: in a companion process
-    //! and in Swift computations.
+    //! epoch — physically a YT timestamp. Throws where none is published: in Swift computations,
+    //! in process or in a companion.
     virtual TUniqueSeqNo GetEpochUniqueSeqNo() const = 0;
 
     virtual const TComputationSpecPtr& GetSpec() const = 0;
@@ -64,6 +70,17 @@ struct IRuntimeContext
     //! the dynamic pipeline spec's ``throttlers`` (a configuration error).
     virtual NConcurrency::IThroughputThrottlerPtr GetThrottlerOrThrow(const TThrottlerId& throttlerId) = 0;
     virtual NConcurrency::IThroughputThrottlerPtr TryGetThrottler(const TThrottlerId& throttlerId) = 0;
+
+    //! Raw static ``function_parameters`` map (never null; empty when absent).
+    virtual NYTree::IMapNodePtr GetParametersNode() const = 0;
+
+    //! Static function parameters parsed into the registered YSON struct, with defaults applied.
+    //! Null if the spec names no processing function (possible only under the test builder).
+    virtual NYTree::TYsonStructPtr GetParametersObject() const = 0;
+
+    //! Static function parameters as the registered type |T|. Throws on a type mismatch.
+    template <class T>
+    TIntrusivePtr<T> GetParameters() const;
 
     //! Raw ``function_parameters`` map from the dynamic computation spec (never null; an empty
     //! map when the block is absent), reflecting the latest reconfiguration. Prefer the typed

@@ -64,12 +64,9 @@ const (
 
 	DefaultGeodataPath = ypath.Path("//sys/clickhouse/geodata/geodata.tgz")
 
-	DefaultRuntimeDataPath              = ypath.Path("//sys/clickhouse/kolkhoz")
 	DefaultRuntimeDataExpirationTimeout = 12 * 7 * (24 * time.Hour)
 
 	DefaultQueryStickyGroupSize = 2
-
-	DefaultRestartOnVersionDrift = false
 )
 
 func (speclet *Speclet) ClusterConnectionDynamicConfigModeOrDefault(defaultValue ClusterConnectionDynamicConfigMode) ClusterConnectionDynamicConfigMode {
@@ -114,9 +111,9 @@ func (speclet *Speclet) EnableRuntimeDataOrDefault(defaultValue bool) bool {
 	return defaultValue
 }
 
-func (speclet *Speclet) RuntimeDataSpecOrDefault() runtimeDataSpec {
+func (speclet *Speclet) RuntimeDataSpecOrDefault(defaultPath ypath.Path) runtimeDataSpec {
 	spec := runtimeDataSpec{
-		RuntimeDataPath:              DefaultRuntimeDataPath,
+		RuntimeDataPath:              defaultPath,
 		RuntimeDataExpirationTimeout: uint64(DefaultRuntimeDataExpirationTimeout.Milliseconds()),
 	}
 
@@ -137,11 +134,11 @@ func (speclet *Speclet) ExportSystemLogTablesOrDefault(defaultValue bool) bool {
 	return defaultValue
 }
 
-func (speclet *Speclet) RestartOnVersionDriftOrDefault() bool {
+func (speclet *Speclet) RestartOnVersionDriftOrDefault(defaultValue bool) bool {
 	if speclet.RestartOnVersionDrift != nil {
 		return *speclet.RestartOnVersionDrift
 	}
-	return DefaultRestartOnVersionDrift
+	return defaultValue
 }
 
 func (speclet *Speclet) QueryStickyGroupSizeOrDefault() int {

@@ -30,6 +30,7 @@ target_link_libraries(cpp-process_function-host PUBLIC
   yutil
   library-cpp-process_function
   library-cpp-computation
+  library-cpp-status_profiler
 )
 
 target_sources(cpp-process_function-host PRIVATE
@@ -37,6 +38,7 @@ target_sources(cpp-process_function-host PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/process_function/host/computation_runtime_context.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/process_function/host/runtime_init_context.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/process_function/host/source_computation.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/process_function/host/swift_stable_batch_source_computation.cpp
 )
 
 
@@ -59,6 +61,7 @@ target_link_libraries(cpp-process_function-host.global PUBLIC
   yutil
   library-cpp-process_function
   library-cpp-computation
+  library-cpp-status_profiler
 )
 
 target_sources(cpp-process_function-host.global PRIVATE

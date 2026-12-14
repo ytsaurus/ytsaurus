@@ -1,7 +1,7 @@
 from yt.yt_sync.runner import StagesSpec, run_yt_sync_easy_mode
 
 
-def run_yt_sync(cluster, folder, queue_tablet_count):
+def run_yt_sync(cluster, folder, queue_tablet_count, *, output_columns=()):
     queues = {
         "input_queue": {
             "default": {
@@ -37,6 +37,7 @@ def run_yt_sync(cluster, folder, queue_tablet_count):
                 "schema": [
                     {"name": "word", "type": "string"},
                     {"name": "tag_weight", "type": "int64"},
+                    *output_columns,
                     {"name": "$timestamp", "type": "uint64"},
                     {"name": "$cumulative_data_weight", "type": "int64"},
                 ],

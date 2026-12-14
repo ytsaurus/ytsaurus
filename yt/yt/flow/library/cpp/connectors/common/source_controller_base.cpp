@@ -20,9 +20,13 @@ TSourceControllerBase::TSourceControllerBase(
     , DynamicContext_(dynamicContext)
     , DynamicParameters_(DynamicPointerCast<ISource::TDynamicParameters>(TRegistry::Get()->ParseDynamicSourceParameters(context->SourceSpec, dynamicContext->DynamicSourceSpec)))
 {
+    if (Context_->Invoker) {
+        Context_->Invoker = GetCancelableContext()->CreateInvoker(Context_->Invoker);
+    }
     SubscribeReconfigured(BIND([this] (const TDynamicSourceControllerContextPtr& dynamicContext) {
+        auto parameters = DynamicPointerCast<ISource::TDynamicParameters>(TRegistry::Get()->ParseDynamicSourceParameters(Context_->SourceSpec, dynamicContext->DynamicSourceSpec));
+        DynamicParameters_ = std::move(parameters);
         DynamicContext_ = dynamicContext;
-        DynamicParameters_ = DynamicPointerCast<ISource::TDynamicParameters>(TRegistry::Get()->ParseDynamicSourceParameters(Context_->SourceSpec, dynamicContext->DynamicSourceSpec));
     }));
 }
 
@@ -46,6 +50,16 @@ TDynamicSourceSpecPtr TSourceControllerBase::GetDynamicSpec() const
     return GetDynamicContext()->DynamicSourceSpec;
 }
 
+const TCancelableContextPtr& TSourceControllerBase::GetCancelableContext() const
+{
+    return CancelableContext_;
+}
+
+void TSourceControllerBase::OnReconfigureFail(const TError& error)
+{
+    Stop(error);
+}
+
 void TSourceControllerBase::Init(IInitContextPtr /*initContext*/)
 { }
 
@@ -57,14 +71,56 @@ void TSourceControllerBase::Commit()
 
 std::string TSourceControllerBase::GetGroup(const TKey& /*key*/)
 {
-    return "default-group";
+    return DefaultSourceAvailabilityGroup;
 }
 
-void TSourceControllerBase::ProcessPartitionStatuses(
+void TSourceControllerBase::UpdatePartitionStatuses(
     const THashMap<TKey, TExtendedSourcePartitionStatusPtr>& /*statuses*/)
 { }
 
-std::optional<TStreamTraverseDataPtr> TSourceControllerBase::GetFutureKeysStreamTraverseData()
+std::optional<TSourceObservation> TSourceControllerBase::ObservePartitions(const THashSet<TKey>& ownedKeys)
+{
+    auto keys = ListKeys();
+    if (!keys) {
+        return std::nullopt;
+    }
+    return BuildObservation(std::move(*keys), ownedKeys);
+}
+
+TSourceObservation TSourceControllerBase::BuildObservation(THashMap<TKey, NYTree::IMapNodePtr> specs, const THashSet<TKey>& ownedKeys)
+{
+    TSourceObservation result{.PartitionSpecs = std::move(specs)};
+    result.Groups = GetPartitionGroups(result.PartitionSpecs, ownedKeys);
+    try {
+        result.FutureInflight = GetFutureInflight();
+    } catch (const std::exception& ex) {
+        result.FutureInflight = TError(ex);
+    }
+    return result;
+}
+
+THashMap<TKey, std::string> TSourceControllerBase::GetPartitionGroups(
+    const THashMap<TKey, NYTree::IMapNodePtr>& specs,
+    const THashSet<TKey>& ownedKeys)
+{
+    THashMap<TKey, std::string> groups;
+    for (const auto& [key, _] : specs) {
+        groups.emplace(key, GetGroup(key));
+    }
+    for (const auto& key : ownedKeys) {
+        if (!groups.contains(key)) {
+            groups.emplace(key, GetGroup(key));
+        }
+    }
+    return groups;
+}
+
+std::optional<THashMap<TKey, NYTree::IMapNodePtr>> TSourceControllerBase::ListKeys()
+{
+    return std::nullopt;
+}
+
+std::optional<TFutureStreamInflight> TSourceControllerBase::GetFutureInflight()
 {
     return std::nullopt;
 }

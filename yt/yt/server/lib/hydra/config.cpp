@@ -30,14 +30,6 @@ void TFileChangelogConfig::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TFileChangelogDispatcherConfig::Register(TRegistrar registrar)
-{
-    registrar.Parameter("flush_quantum", &TThis::FlushQuantum)
-        .Default(TDuration::MilliSeconds(10));
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
 void TFileChangelogStoreConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("path", &TThis::Path);
@@ -222,6 +214,8 @@ void TDynamicDistributedHydraManagerConfig::Register(TRegistrar registrar)
         .Optional();
     registrar.Parameter("snapshot_build_splay", &TThis::SnapshotBuildSplay)
         .Optional();
+    registrar.Parameter("min_snapshot_rotation_period", &TThis::MinSnapshotRotationPeriod)
+        .Optional();
 
     registrar.Parameter("max_commit_batch_record_count", &TThis::MaxCommitBatchRecordCount)
         .Optional();
@@ -308,6 +302,16 @@ void TDynamicDistributedHydraManagerConfig::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TCausalStateRegistryConfig::Register(TRegistrar registrar)
+{
+    registrar.Parameter("eviction_period", &TThis::EvictionPeriod)
+        .Default(TDuration::Seconds(5));
+    registrar.Parameter("expiration_timeout", &TThis::ExpirationTimeout)
+        .Default(TDuration::Minutes(1));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 TDistributedHydraManagerConfigPtr TDistributedHydraManagerConfig::ApplyDynamic(
     const TDynamicDistributedHydraManagerConfigPtr& dynamicConfig) const
 {
@@ -328,6 +332,7 @@ void TDistributedHydraManagerConfig::ApplyDynamicInplace(const TDynamicDistribut
     UpdateYsonStructField(SnapshotForkTimeout, dynamicConfig.SnapshotForkTimeout);
     UpdateYsonStructField(SnapshotBuildPeriod, dynamicConfig.SnapshotBuildPeriod);
     UpdateYsonStructField(SnapshotBuildSplay, dynamicConfig.SnapshotBuildSplay);
+    UpdateYsonStructField(MinSnapshotRotationPeriod, dynamicConfig.MinSnapshotRotationPeriod);
 
     UpdateYsonStructField(MaxCommitBatchRecordCount, dynamicConfig.MaxCommitBatchRecordCount);
 
@@ -375,6 +380,9 @@ void TDistributedHydraManagerConfig::ApplyDynamicInplace(const TDynamicDistribut
 
 void TDistributedHydraManagerConfig::Register(TRegistrar registrar)
 {
+    registrar.Parameter("causal_state_registry", &TThis::CausalStateRegistry)
+        .DefaultNew();
+
     registrar.Parameter("control_rpc_timeout", &TThis::ControlRpcTimeout)
         .Default(TDuration::Seconds(5));
 
@@ -405,6 +413,8 @@ void TDistributedHydraManagerConfig::Register(TRegistrar registrar)
         .Default(TDuration::Minutes(60));
     registrar.Parameter("snapshot_build_splay", &TThis::SnapshotBuildSplay)
         .Default(TDuration::Minutes(5));
+    registrar.Parameter("min_snapshot_rotation_period", &TThis::MinSnapshotRotationPeriod)
+        .Default(TDuration::Minutes(0));
 
     registrar.Parameter("changelog_download_rpc_timeout", &TThis::ChangelogDownloadRpcTimeout)
         .Default(TDuration::Seconds(10));

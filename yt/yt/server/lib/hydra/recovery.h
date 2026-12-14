@@ -35,6 +35,7 @@ public:
         NRpc::IResponseKeeperPtr responseKeeper,
         TEpochContext* epochContext,
         TReachableState targetState,
+        i64 loggedSequenceNumber,
         bool isLeader,
         NLogging::TLogger logger);
 
@@ -51,6 +52,7 @@ private:
     const NRpc::IResponseKeeperPtr ResponseKeeper_;
     TEpochContext* const EpochContext_;
     const TReachableState TargetState_;
+    const i64 TargetLoggedSequenceNumber_;
     const bool IsLeader_;
     const NLogging::TLogger Logger;
 

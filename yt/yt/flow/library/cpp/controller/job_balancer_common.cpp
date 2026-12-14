@@ -2,6 +2,7 @@
 
 #include "job_balancer_common.h"
 
+#include <yt/yt/flow/library/cpp/common/computation_controller.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
 
 #include <yt/yt/core/misc/collection_helpers.h>
@@ -9,6 +10,18 @@
 namespace NYT::NFlow::NBalancer {
 
 ////////////////////////////////////////////////////////////////////////////////
+
+double ComputePartitionWeight(const TPartition& partition, const IComputationController& controller)
+{
+    auto parameters = controller.GetDynamicParameters();
+    if (partition.State == EPartitionState::Executing) {
+        return parameters->WeightMultiplier;
+    }
+    if (partition.State == EPartitionState::Completing || partition.State == EPartitionState::Interrupting) {
+        return parameters->InterruptingWeightMultiplier;
+    }
+    return 0.0;
+}
 
 bool ComputationBelongsToGroup(const TComputationSpecPtr& computationSpec, const TWorkerGroupId& workerGroup)
 {

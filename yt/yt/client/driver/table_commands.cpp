@@ -532,7 +532,7 @@ void TPartitionTablesCommand::Register(TRegistrar registrar)
     registrar.Parameter("omit_inaccessible_rows", &TThis::OmitInaccessibleRows)
         .Default(false);
     registrar.Postprocessor([] (TThis* command) {
-        if (!command->DataWeightPerPartition && !command->CompressedDataSizePerPartition) {
+        if (!command->EnableCookies && !command->DataWeightPerPartition && !command->CompressedDataSizePerPartition) {
             THROW_ERROR_EXCEPTION("Must specify either \"data_weight_per_partition\" or \"compressed_data_size_per_partition\"");
         }
     });
@@ -944,13 +944,6 @@ void TSelectRowsCommand::Register(TRegistrar registrar)
         "use_canonical_null_relations",
         [] (TThis* command) -> auto& {
             return command->Options.UseCanonicalNullRelations;
-        })
-        .Optional(/*init*/ false);
-
-    registrar.ParameterWithUniversalAccessor<bool>(
-        "merge_versioned_rows",
-        [] (TThis* command) -> auto& {
-            return command->Options.MergeVersionedRows;
         })
         .Optional(/*init*/ false);
 

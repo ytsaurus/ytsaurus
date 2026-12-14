@@ -1,5 +1,7 @@
 #include "dq_manager.h"
 
+#include "metrics/dynamic_counters.h"
+
 #include <yt/yql/providers/dq/actors/yt/resource_manager.h>
 #include <yt/yql/providers/dq/actors/dynamic_nameserver.h>
 #include <yt/yql/providers/dq/metrics/metrics_printer.h>
@@ -10,7 +12,7 @@
 #include <yt/yql/providers/dq/stats_collector/pool_stats_collector.h>
 #include <contrib/ydb/library/yql/providers/dq/worker_manager/interface/events.h>
 
-#include <contrib/ydb/library/yql/providers/yt/dq_task_preprocessor/yql_yt_dq_task_preprocessor.h>
+#include <yt/yql/providers/yt/dq_task_preprocessor/yql_yt_dq_task_preprocessor.h>
 
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 
@@ -59,8 +61,9 @@ void TDqManagerConfig::Register(TRegistrar registrar)
 
 //////////////////////////////////////////////////////////////////////////////
 
-TDqManager::TDqManager(const TDqManagerConfigPtr& config)
-    : Config_(config)
+TDqManager::TDqManager(const TDqManagerConfigPtr& config, const NProfiling::TProfiler& profiler)
+    : Profiler_(profiler)
+    , Config_(config)
 {
     YT_VERIFY(Config_->FileStorage);
 
@@ -232,6 +235,11 @@ void TDqManager::Start()
                   << ", grpc=" << serviceNodeConfig.GrpcHostname << ":" << serviceNodeConfig.GrpcPort;
 
     MetricsRegistry_ = CreateMetricsRegistry(GetSensorsGroupFor(NSensorComponent::kDq));
+    MetricsProducer_ = CreateDynamicCountersProducer(MetricsRegistry_->GetSensors());
+    Profiler_
+        .WithProjectionsDisabled()
+        .WithProducerRemoveSupport()
+        .AddProducer("", MetricsProducer_);
     ServiceNode_ = MakeHolder<TServiceNode>(serviceNodeConfig, threads, MetricsRegistry_);
 
     StatsCollector_ = CreateStatsCollector(5, *ServiceNode_->GetSetup(), MetricsRegistry_->GetSensors());
@@ -312,7 +320,7 @@ void TDqManager::Start()
 
         if (!rmOptions.Files.empty()) {
             // uploader
-            rmOptions.UploadPrefix = rmOptions.YtBackend.GetUploadPrefix() + "/bin/" + ToString(GetProgramCommitId());
+            rmOptions.UploadPrefix = rmOptions.YtBackend.GetUploadPrefix() + "/bin/" + GetProgramHash();
             rmOptions.LockName = TString("ytuploader.") + rmOptions.YtBackend.GetClusterName();
             rmOptions.Counters = MetricsRegistry_->GetSensors()->GetSubgroup("counters", "uploader");
             ActorSystem_->Register(CreateResourceUploader(rmOptions, Coordinator_));
@@ -347,7 +355,7 @@ void TDqManager::Start()
                 rmOptions.Files.pop_back(); // don't need lite version for operation start
             }
             rmOptions.LockName = TString("ytrm.") + rmOptions.YtBackend.GetClusterName();
-            rmOptions.UploadPrefix = rmOptions.YtBackend.GetUploadPrefix() + "/bin/" + ToString(GetProgramCommitId());
+            rmOptions.UploadPrefix = rmOptions.YtBackend.GetUploadPrefix() + "/bin/" + GetProgramHash();
             rmOptions.Counters = MetricsRegistry_->GetSensors()->GetSubgroup("counters", "ytrm")->GetSubgroup("ytname", rmOptions.YtBackend.GetClusterName());
             rmOptions.ForceIPv4 = Config_->UseIPv4;
             rmOptions.AddressResolverConfig = ConvertToYsonString(Config_->AddressResolver, EYsonFormat::Text);

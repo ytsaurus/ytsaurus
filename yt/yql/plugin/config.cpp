@@ -77,7 +77,7 @@ constexpr auto DefaultGatewaySettings = std::to_array<std::pair<TStringBuf, TStr
     {"UseAggPhases", "true"},
     {"EnforceJobUtc", "true"},
     {"_EnforceRegexpProbabilityFail", "0"},
-    {"_ForceJobSizeAdjuster", "true"},
+    {"ForceJobSizeAdjuster", "true"},
     {"_EnableWriteReorder", "true"},
     {"_EnableYtPartitioning", "true"},
     {"HybridDqExecution", "true"},
@@ -110,6 +110,9 @@ constexpr auto DefaultDQGatewaySettings = std::to_array<std::pair<TStringBuf, TS
     {"UseFastPickleTransport","true"},
     {"UseOOBTransport","true"},
     {"_MaxAttachmentsSize","3221225472"},
+    {"EnableDqReplicate", "true"},
+    {"UseFinalizeByKey", "true"},
+    {"ValuePackerVersion","V1"},
 });
 
 constexpr auto DefaultClusterSettings = std::to_array<std::pair<TStringBuf, TStringBuf>>({
@@ -122,7 +125,7 @@ constexpr auto DefaultYtflowGatewaySettings = std::to_array<std::pair<TStringBuf
     {"_MasterLockPingPeriod", "30s"},
     {"_FiniteStreams", "0"},
     {"_YtUseSourceWatermark", "0"},
-    {"EnableComputationPatternResources", "false"},
+    {"EnableComputationPatternResources", "true"},
     {"GracefulUpdate", "1"},
     {"UpdateTimeout", "600s"},
     {"ControllerCount", "1"},
@@ -252,6 +255,13 @@ void TDQYTBackend::Register(TRegistrar registrar)
         .Default(false);
     registrar.Parameter("scheduling_tag_filter", &TThis::SchedulingTagFilter)
         .Default({});
+    registrar.Parameter("dq_literal_reserve_percent", &TThis::DqLiteralReservePercent)
+        .Default(0)
+        .InRange(0, 100)
+        .DontSerializeDefault();
+    registrar.Parameter("dq_literal_reserve_min_slots", &TThis::DqLiteralReserveMinSlots)
+        .Default(0)
+        .DontSerializeDefault();
 
     registrar.Postprocessor([] (TThis* config) {
         if (config->ClusterName.empty()) {

@@ -234,13 +234,16 @@ void TThroughputAutoscaler::PropagateDemand(const TThroughputSpecPtr& config)
         const auto* parents = registered.Spec->StreamsDependency.FindPtr(outputStreamId);
         const auto* lineageRatios = computation.Observation.LineageRatios.FindPtr(outputStreamId);
         TStreamDemand forecast;
-        if (parents && lineageRatios) {
+        if (parents) {
             forecast.CatchUpDemand = 0.0;
             forecast.SteadyDemand = 0.0;
             for (const auto& parentStreamId : *parents) {
-                const auto* lineage = lineageRatios->FindPtr(parentStreamId);
+                const auto* lineage = lineageRatios ? lineageRatios->FindPtr(parentStreamId) : nullptr;
                 const auto parent = getTarget(*producer, parentStreamId);
                 auto convert = [&] (const std::optional<double>& demand) {
+                    if (demand == 0.0) {
+                        return demand;
+                    }
                     std::optional<double> result;
                     const auto ratio = lineage ? lineage->Count : std::nullopt;
                     if (ratio && ratio->Weight > 0 &&

@@ -156,8 +156,8 @@ Ping and finish responses carry the sequencer's progress. Both fields are option
 
 ## Session Lifecycle
 
-1. The caller creates a controller with journal writer options/config and a master transaction id.
-2. `StartSession()` creates the journal chunk on master.
+1. The caller creates a controller with journal writer options/config, a master transaction id and a non-empty list of master cell tags.
+2. `StartSession()` creates the journal chunk on a random master cell of that list; the cell need not be the one of the transaction.
 3. The controller allocates chunk replicas and chooses a sequencer node from that replica set.
 4. The controller sends `StartSession` to the chosen node.
 5. Writers send `WriteRecord` RPCs directly to that sequencer.

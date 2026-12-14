@@ -79,7 +79,10 @@ TFuture<TInMemoryKeyVisitorStates::TReadResult> TInMemoryKeyVisitorStates::Read(
             continue;
         }
         if (count >= limit) {
-            result.ContinuationOffsetExclusive = tableKey;
+            if (!result.Rows.empty()) {
+                result.ContinuationOffsetExclusive = result.Rows.back().first;
+            }
+
             break;
         }
         result.Rows.push_back({tableKey, value});

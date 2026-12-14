@@ -202,22 +202,64 @@ TFuture<void> TKeyVisitorStore::Init()
             RemoteIntervals_.emplace(std::pair(tableKey.Key, tableKey.IsLower), std::move(parsed));
         }
 
-        bool persistedPassFinal = false;
+        // A merge may mix final and ordinary coverage. Resume it as ordinary
+        // so a fresh full final pass can follow upstream completion.
+        const bool persistedPassFinal = !RemoteIntervals_.empty() && std::all_of(RemoteIntervals_.begin(), RemoteIntervals_.end(), [] (const auto& entry) {
+            return entry.second->FinalPass;
+        });
+
+        std::vector<TKey> boundaries{PartitionRange_.Lower, PartitionRange_.Upper};
+        std::vector<TKeyRange> committedRanges;
         for (const auto& [_, interval] : RemoteIntervals_) {
-            if (interval->FinalPass) {
-                persistedPassFinal = true;
-                break;
+            TKeyRange clipped{
+                .Lower = std::max(PartitionRange_.Lower, interval->Lower),
+                .Upper = std::min(PartitionRange_.Upper, interval->Upper),
+            };
+            if (clipped.Lower < clipped.Upper) {
+                committedRanges.push_back(std::move(clipped));
             }
         }
 
-        auto bucketRanges = SplitPartitionRangeIntoBuckets(PartitionRange_, BucketCount_);
-        Buckets_.reserve(bucketRanges.size());
-        for (auto& range : bucketRanges) {
-            TBucket bucket;
-            bucket.Range = range;
-            bucket.Reset(persistedPassFinal);
-            Buckets_.push_back(std::move(bucket));
+        auto islands = UniteRanges(std::move(committedRanges));
+        for (const auto& island : islands) {
+            boundaries.push_back(island.Lower);
         }
+
+        auto pendingRanges = SubtractRanges({PartitionRange_}, islands);
+        std::vector<TKeyRange> bucketRanges;
+        if (pendingRanges.empty()) {
+            bucketRanges = SplitPartitionRangeIntoBuckets(PartitionRange_, BucketCount_);
+        } else {
+            int startedCount = 0;
+            for (const auto& island : islands) {
+                startedCount += island.Upper < PartitionRange_.Upper;
+            }
+
+            int deficit = std::max(0, BucketCount_ - startedCount);
+            if (pendingRanges.front().Lower == PartitionRange_.Lower && deficit > 0) {
+                --deficit;
+            }
+
+            for (const auto& gap : pendingRanges) {
+                if (deficit == 0) {
+                    break;
+                }
+
+                auto splits = SplitPartitionRangeIntoBuckets(gap, deficit + 1);
+                for (int index = 1; index < std::ssize(splits); ++index) {
+                    boundaries.push_back(splits[index].Lower);
+                    --deficit;
+                }
+            }
+
+            std::sort(boundaries.begin(), boundaries.end());
+            boundaries.erase(std::unique(boundaries.begin(), boundaries.end()), boundaries.end());
+            for (int index = 1; index < std::ssize(boundaries); ++index) {
+                bucketRanges.push_back({boundaries[index - 1], boundaries[index]});
+            }
+        }
+
+        ResetBuckets(bucketRanges, persistedPassFinal);
 
         // Seed bucket geometry from the persisted snapshot. SeedCommitted is
         // idempotent on the same range (the two entries of a closed interval
@@ -232,9 +274,13 @@ TFuture<void> TKeyVisitorStore::Init()
                     .Lower = std::max(bucket.Range.Lower, intervalRange.Lower),
                     .Upper = std::min(bucket.Range.Upper, intervalRange.Upper),
                 };
-                bucket.SeedCommitted(slice, interval->PassStartedAt, interval->FinalPass);
+                bucket.SeedCommitted(slice, interval->PassStartedAt, persistedPassFinal);
                 ++index;
             }
+        }
+
+        for (auto& bucket : Buckets_) {
+            RefreshBucketState(&bucket);
         }
     })
         .AsyncVia(GetCurrentInvoker())
@@ -267,6 +313,8 @@ void TKeyVisitorStore::StampAcrossBuckets(const TKeyRange& range, EIntervalState
         } else {
             bucket.MarkBuffered(slice, when);
         }
+
+        RefreshBucketState(&bucket);
         ++index;
     }
 }
@@ -290,11 +338,34 @@ std::optional<TKeyRange> TKeyVisitorStore::GetNextRange()
     for (int probed = 0; probed < total; ++probed) {
         const int candidate = (NextBucketIndex_ + probed) % total;
         const auto& bucket = Buckets_[candidate];
+        if (InternalEffectiveStartedBucketCount_ >= BucketCount_ && !bucket.InternalEffectiveStarted) {
+            continue;
+        }
+
+        if (!bucket.EffectiveStarted && EffectiveStartedBucketCount_ >= BucketCount_) {
+            continue;
+        }
+
+        const TIntervalSlot* firstPending = nullptr;
+        bool seenStarted = false;
         for (const auto& slot : bucket.Intervals) {
-            if (slot.State == EIntervalState::Pending) {
-                NextBucketIndex_ = (candidate + 1) % total;
-                return TKeyRange{.Lower = slot.Interval->Lower, .Upper = slot.Interval->Upper};
+            if (slot.State != EIntervalState::Pending) {
+                seenStarted = true;
+            } else {
+                if (!firstPending) {
+                    firstPending = &slot;
+                }
+
+                if (seenStarted) {
+                    firstPending = &slot;
+                    break;
+                }
             }
+        }
+
+        if (firstPending) {
+            NextBucketIndex_ = (candidate + 1) % total;
+            return TKeyRange{.Lower = firstPending->Interval->Lower, .Upper = firstPending->Interval->Upper};
         }
     }
     return std::nullopt;
@@ -312,20 +383,59 @@ bool TKeyVisitorStore::IsAllCommitted() const
     return true;
 }
 
+void TKeyVisitorStore::RefreshBucketState(TBucket* bucket)
+{
+    EffectiveStartedBucketCount_ -= bucket->EffectiveStarted;
+    InternalEffectiveStartedBucketCount_ -= bucket->InternalEffectiveStarted;
+    std::optional<TKeyRange> unfinishedRange;
+    bool pending = false;
+    bool buffered = false;
+    bool started = false;
+    for (const auto& slot : bucket->Intervals) {
+        pending |= slot.State == EIntervalState::Pending;
+        buffered |= slot.State == EIntervalState::Buffered;
+        started |= slot.State != EIntervalState::Pending;
+        if (slot.State != EIntervalState::Committed) {
+            if (!unfinishedRange) {
+                unfinishedRange = TKeyRange{slot.Interval->Lower, slot.Interval->Upper};
+            } else {
+                unfinishedRange->Upper = slot.Interval->Upper;
+            }
+        }
+    }
+
+    bucket->EffectiveStarted = buffered || (started && pending);
+    bucket->InternalEffectiveStarted = bucket->EffectiveStarted &&
+        unfinishedRange->Lower > PartitionRange_.Lower &&
+        unfinishedRange->Upper < PartitionRange_.Upper;
+    EffectiveStartedBucketCount_ += bucket->EffectiveStarted;
+    InternalEffectiveStartedBucketCount_ += bucket->InternalEffectiveStarted;
+}
+
+void TKeyVisitorStore::ResetBuckets(const std::vector<TKeyRange>& ranges, bool finalPass)
+{
+    Buckets_.clear();
+    Buckets_.reserve(ranges.size());
+    for (const auto& range : ranges) {
+        TBucket bucket;
+        bucket.Range = range;
+        bucket.Reset(finalPass);
+        Buckets_.push_back(std::move(bucket));
+    }
+
+    EffectiveStartedBucketCount_ = 0;
+    InternalEffectiveStartedBucketCount_ = 0;
+    NextBucketIndex_ = 0;
+}
+
 void TKeyVisitorStore::Reset()
 {
-    for (auto& bucket : Buckets_) {
-        bucket.Reset(/*finalPass*/ false);
-    }
-    NextBucketIndex_ = 0;
+    StartNewPass(/*finalPass*/ false);
 }
 
 void TKeyVisitorStore::StartNewPass(bool finalPass)
 {
-    for (auto& bucket : Buckets_) {
-        bucket.Reset(finalPass);
-    }
-    NextBucketIndex_ = 0;
+    ResetBuckets(SplitPartitionRangeIntoBuckets(PartitionRange_, BucketCount_), finalPass);
 }
 
 bool TKeyVisitorStore::IsCurrentPassFinal() const
@@ -350,9 +460,7 @@ bool TKeyVisitorStore::HasCurrentPassSweptNothing() const
 
 void TKeyVisitorStore::MarkCurrentPassFinal()
 {
-    // Replace rather than mutate: RemoteIntervals_ holds the very objects the buckets hold,
-    // so Sync's value diff would compare an interval against itself and never write the
-    // marker out. Flipping every interval at once also keeps CoalesceInplace happy, which
+    // Flipping every interval at once also keeps CoalesceInplace happy, which
     // merges only neighbours that agree on FinalPass.
     for (auto& bucket : Buckets_) {
         for (auto& slot : bucket.Intervals) {
@@ -417,25 +525,64 @@ std::optional<TSystemTimestamp> TKeyVisitorStore::GetMinPassStartedAt() const
 
 void TKeyVisitorStore::Sync(NApi::IDynamicTableTransactionPtr transaction)
 {
-    // Build the desired remote snapshot: each Processed interval contributes
-    // two rows — {Lower, true} and {Upper, false}. Sentinel boundaries are
-    // skipped (they are not storable as `any` sort-keys). No cross-bucket
-    // merging: each bucket's intervals are persisted independently.
+    // Persist the current uniform grid so obsolete partition cuts can coalesce
+    // without removing the finite endpoints provided by the original geometry.
+    const auto persistenceRanges = SplitPartitionRangeIntoBuckets(PartitionRange_, BucketCount_);
     THashMap<std::pair<TKey, bool>, TKeyVisitorIntervalPtr> newRemote;
+    TKeyVisitorIntervalPtr pendingInterval;
+    int persistenceIndex = 0;
+    int pendingPersistenceIndex = -1;
+    auto flushInterval = [&] {
+        if (!pendingInterval) {
+            return;
+        }
+
+        if (pendingInterval->Lower != MinKey()) {
+            newRemote.emplace(std::pair(pendingInterval->Lower, true), pendingInterval);
+        }
+
+        if (pendingInterval->Upper != MaxKey()) {
+            newRemote.emplace(std::pair(pendingInterval->Upper, false), pendingInterval);
+        }
+    };
+
     for (const auto& bucket : Buckets_) {
         for (const auto& slot : bucket.Intervals) {
             if (slot.State != EIntervalState::Committed) {
                 continue;
             }
-            const auto& interval = slot.Interval;
-            if (interval->Lower != MinKey()) {
-                newRemote.emplace(std::pair(interval->Lower, true), interval);
-            }
-            if (interval->Upper != MaxKey()) {
-                newRemote.emplace(std::pair(interval->Upper, false), interval);
+
+            auto lower = slot.Interval->Lower;
+            while (lower < slot.Interval->Upper) {
+                while (persistenceRanges[persistenceIndex].Upper <= lower) {
+                    ++persistenceIndex;
+                }
+
+                auto upper = std::min(slot.Interval->Upper, persistenceRanges[persistenceIndex].Upper);
+                if (pendingInterval && pendingPersistenceIndex == persistenceIndex &&
+                    pendingInterval->Upper == lower && pendingInterval->FinalPass == slot.Interval->FinalPass)
+                {
+                    pendingInterval->Upper = upper;
+                    pendingInterval->PassStartedAt = std::min(
+                        pendingInterval->PassStartedAt,
+                        slot.Interval->PassStartedAt);
+                } else {
+                    flushInterval();
+                    // Later coalescing must not mutate the persisted snapshot.
+                    pendingInterval = New<TKeyVisitorInterval>();
+                    pendingInterval->Lower = lower;
+                    pendingInterval->Upper = upper;
+                    pendingInterval->PassStartedAt = slot.Interval->PassStartedAt;
+                    pendingInterval->FinalPass = slot.Interval->FinalPass;
+                    pendingPersistenceIndex = persistenceIndex;
+                }
+
+                lower = std::move(upper);
             }
         }
     }
+
+    flushInterval();
 
     std::vector<std::pair<NTables::IKeyVisitorStates::TTableKey, std::optional<NTables::IKeyVisitorStates::TValue>>> mutations;
 

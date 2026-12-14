@@ -2779,7 +2779,7 @@ void MakeNgrams(TExpressionContext* context, TValue* result, TValue* textVM, TVa
     const char* textEnd = textBegin + textAtHost->Length;
 
     NDetail::TContextStringOutput output(context);
-    NYson::TYsonWriter writer(&output);
+    NYson::TBufferedYsonWriter writer(&output);
 
     writer.OnBeginList();
 
@@ -2795,6 +2795,7 @@ void MakeNgrams(TExpressionContext* context, TValue* result, TValue* textVM, TVa
     }
 
     writer.OnEndList();
+    writer.Flush();
 
     *PtrFromVM(compartment, result) = MakeUnversionedStringLikeValue(EValueType::Composite, output.GetVMView());
 }
@@ -2878,7 +2879,7 @@ extern "C" void MakeMap(
     auto arguments = TRange(PtrFromVM(compartment, args, argCount), argCount);
 
     NDetail::TContextStringOutput output(context);
-    NYson::TYsonWriter writer(&output);
+    NYson::TBufferedYsonWriter writer(&output);
 
     writer.OnBeginMap();
     for (int index = 0; index < argCount / 2; ++index) {
@@ -2930,6 +2931,7 @@ extern "C" void MakeMap(
         }
     }
     writer.OnEndMap();
+    writer.Flush();
 
     *PtrFromVM(compartment, result) = MakeUnversionedStringLikeValue(EValueType::Any, output.GetVMView());
 }
@@ -2945,7 +2947,7 @@ extern "C" void MakeList(
     auto arguments = TRange(PtrFromVM(compartment, args, argCount), argCount);
 
     NDetail::TContextStringOutput output(context);
-    NYson::TYsonWriter writer(&output);
+    NYson::TBufferedYsonWriter writer(&output);
 
     writer.OnBeginList();
     for (int index = 0; index < argCount; ++index) {
@@ -2987,6 +2989,7 @@ extern "C" void MakeList(
         }
     }
     writer.OnEndList();
+    writer.Flush();
 
     *PtrFromVM(compartment, result) = MakeUnversionedStringLikeValue(EValueType::Any, output.GetVMView());
 }
@@ -3156,11 +3159,12 @@ void AnyToYsonString(
     // NB: TRowBuffer should be used with caution while executing via WebAssembly engine.
     auto output = TChunkedMemoryPoolOutput(context->GetRowBuffer()->GetPool(), textYsonLengthEstimate);
     {
-        TYsonWriter writer(&output, EYsonFormat::Text);
+        TBufferedYsonWriter writer(&output, EYsonFormat::Text);
         TMemoryInput input(PtrFromVM(compartment, any), anyLength);
         TYsonPullParser parser(&input, EYsonType::Node);
         TYsonPullParserCursor cursor(&parser);
         cursor.TransferComplexValue(&writer);
+        writer.Flush();
     }
     auto refs = output.Finish();
     if (!compartment && refs.size() == 1) {
@@ -3194,7 +3198,7 @@ extern "C" void NumericToString(
     }
 
     NDetail::TContextStringOutput output(context);
-    auto writer = TYsonWriter(&output, EYsonFormat::Text);
+    auto writer = TBufferedYsonWriter(&output, EYsonFormat::Text);
 
     switch (valueAtHost->Type) {
         case EValueType::Int64:
@@ -3209,6 +3213,7 @@ extern "C" void NumericToString(
         default:
             YT_ABORT();
     }
+    writer.Flush();
 
     *resultAtHost = MakeUnversionedStringLikeValue(EValueType::String, output.GetVMView());
 }
@@ -3243,7 +3248,7 @@ extern "C" void Split(
 
     auto resultYson = std::string();
     auto output = TStdStringOutput(resultYson);
-    auto writer = TYsonWriter(&output, EYsonFormat::Binary);
+    auto writer = TBufferedYsonWriter(&output, EYsonFormat::Binary);
 
     writer.OnBeginList();
 
@@ -3257,6 +3262,7 @@ extern "C" void Split(
 
     writer.OnStringScalar(stringView.SubString(from, stringView.size() - from));
     writer.OnEndList();
+    writer.Flush();
 
     NDetail::CopyStringLike(context, result, resultYson, EValueType::Any);
 }
@@ -3701,7 +3707,7 @@ void ArrayAggFinalize(TExpressionContext* context, TUnversionedValue* result, TU
     auto* stateAtHost = PtrFromVM(compartment, state);
 
     NDetail::TContextStringOutput output(context);
-    NYson::TYsonWriter writer(&output);
+    NYson::TBufferedYsonWriter writer(&output);
 
     writer.OnBeginList();
 
@@ -3761,6 +3767,7 @@ void ArrayAggFinalize(TExpressionContext* context, TUnversionedValue* result, TU
     }
 
     writer.OnEndList();
+    writer.Flush();
 
     *PtrFromVM(compartment, result) = MakeUnversionedStringLikeValue(EValueType::Any, output.GetVMView());
 }
@@ -3985,7 +3992,7 @@ void LikeOpHelper(
         if (!newRegex->ok()) {
             THROW_ERROR_EXCEPTION("Error parsing regular expression %Qv",
                 asRe2Pattern)
-                .With(TError(TRuntimeFormat(matcher->error().c_str())));
+                .With(TError(TRuntimeFormat(newRegex->error().c_str())));
         }
 
         matcher = newRegex.get();
@@ -4431,7 +4438,7 @@ bool SubqueryWriteRow(TNestedExecutionContext* context, TSubqueryWriteOpClosure*
 TUnversionedValue PackValues(TRange<TUnversionedValue> values, TExpressionContext* context)
 {
     NDetail::TContextStringOutput output(context);
-    NYson::TYsonWriter writer(&output);
+    NYson::TBufferedYsonWriter writer(&output);
 
     writer.OnBeginList();
     for (int index = 0; index < std::ssize(values); ++index) {
@@ -4470,6 +4477,7 @@ TUnversionedValue PackValues(TRange<TUnversionedValue> values, TExpressionContex
     }
 
     writer.OnEndList();
+    writer.Flush();
 
     return MakeUnversionedStringLikeValue(EValueType::Composite, output.GetVMView());
 }

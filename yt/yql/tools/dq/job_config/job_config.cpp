@@ -10,15 +10,19 @@ const TString CoordinatorConfigFile = "yt_coordinator.cfg";
 const TString BackendConfigFile = "yt_backend.cfg";
 const TString YtTokenVaultKey = "YT_TOKEN";
 
+TString ReadProtoConfigText(const TString& fileName) {
+    if (NFs::Exists(fileName)) {
+        return TFileInput(fileName).ReadAll();
+    }
+    return "";
+}
+
 TString ReadProtoConfigText(const TString& vaultKey, const TString& fileName) {
     TString fromVault = GetEnv(TString("YT_SECURE_VAULT_") + vaultKey, "");
     if (!fromVault.empty()) {
         return fromVault;
     }
-    if (NFs::Exists(fileName)) {
-        return TFileInput(fileName).ReadAll();
-    }
-    return "";
+    return ReadProtoConfigText(fileName);
 }
 
 void ApplyTokenFromVault(

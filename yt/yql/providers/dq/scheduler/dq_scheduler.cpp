@@ -6,14 +6,82 @@
 
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
+#include <util/generic/intrlist.h>
 
 #include <yql/essentials/utils/log/log.h>
 
 namespace NYql::NDq {
 
+namespace {
+
+THashMap<TString, size_t> CountRequiredSlotsPerCluster(const NYql::NDqProto::TAllocateWorkersRequest& request)
+{
+    if (!request.GetAllocationTimeoutMs()) {
+        return {};
+    }
+
+    THashMap<TString, size_t> requiredSlots;
+    for (const auto& filter : request.GetWorkerFilterPerTask()) {
+        if (!filter.GetClusterName().empty()) {
+            ++requiredSlots[filter.GetClusterName()];
+        }
+    }
+    return requiredSlots;
+}
+
+} // namespace
+
+const char* GetAllocationStatusName(EAllocationStatus status)
+{
+    switch (status) {
+        case EAllocationStatus::NotAllocatedNoFreeCapacity:
+            return "NotAllocatedNoFreeCapacity";
+        case EAllocationStatus::NotAllocatedUnclassified:
+            return "NotAllocatedUnclassified";
+    }
+    return "Unknown";
+}
+
 IScheduler::TWaitInfo::TWaitInfo(const NYql::NDqProto::TAllocateWorkersRequest& record, const NActors::TActorId& sender)
-    : Request(record), Sender(sender), StartTime(TInstant::Now())
+    : Request(record)
+    , Sender(sender)
+    , StartTime(TInstant::Now())
+    , RequiredSlotsPerCluster(CountRequiredSlotsPerCluster(record))
 { }
+
+void IScheduler::TWaitInfo::ApplyAllocationStatus(EAllocationStatus status, const NActors::TMonotonic& now) const
+{
+    AllocationStatus = status;
+    if (status == EAllocationStatus::NotAllocatedUnclassified) {
+        AllocationTimeoutCountdownStartedAt.Clear();
+    } else if (Request.GetAllocationTimeoutMs() && !AllocationTimeoutCountdownStartedAt) {
+        AllocationTimeoutCountdownStartedAt = now;
+    }
+}
+
+EAllocationStatus IScheduler::TWaitInfo::GetAllocationStatus() const
+{
+    return AllocationStatus;
+}
+
+bool IScheduler::TWaitInfo::IsAllocationTimeoutCountdownStarted() const
+{
+    return static_cast<bool>(AllocationTimeoutCountdownStartedAt);
+}
+
+TDuration IScheduler::TWaitInfo::GetAllocationTimeoutElapsed(const NActors::TMonotonic& now) const
+{
+    return AllocationTimeoutCountdownStartedAt
+        ? now - *AllocationTimeoutCountdownStartedAt
+        : TDuration::Zero();
+}
+
+bool IScheduler::TWaitInfo::IsAllocationTimeoutExpired(const NActors::TMonotonic& now) const
+{
+    return Request.GetAllocationTimeoutMs() > 0 &&
+        AllocationTimeoutCountdownStartedAt &&
+        GetAllocationTimeoutElapsed(now) >= TDuration::MilliSeconds(Request.GetAllocationTimeoutMs());
+}
 
 namespace {
 
@@ -247,12 +315,27 @@ private:
 
     using THistoryMap = THashMap<TString, TUserInfo>;
 
+    struct TAllocationTimeoutEntry;
+
     struct TFullWaitInfo : public TWaitInfo {
         TFullWaitInfo(TWaitInfo&& info, TUserInfo* userInfo)
             : TWaitInfo(std::move(info)), UserInfo(userInfo)
         {}
 
         TUserInfo* const UserInfo;
+        std::unique_ptr<TAllocationTimeoutEntry> TimeoutEntry;
+    };
+
+    using TWaitList = std::list<TFullWaitInfo>;
+
+    // Sorting a wait list preserves its iterators. Erasing a request destroys its
+    // timeout entry, which automatically unlinks from the round-robin list.
+    struct TAllocationTimeoutEntry : public TIntrusiveListItem<TAllocationTimeoutEntry> {
+        explicit TAllocationTimeoutEntry(TWaitList::iterator waitIterator)
+            : WaitIterator(waitIterator)
+        { }
+
+        const TWaitList::iterator WaitIterator;
     };
 
     bool IsRunningLimited(const TFullWaitInfo& info) const {
@@ -265,7 +348,8 @@ private:
         // Reuse the lookup context for insertion to avoid hashing a new user twice.
         THistoryMap::insert_ctx insertCtx = nullptr;
         auto userIt = AllocationsHistory.find(user, insertCtx);
-        if (info.Request.GetCount() > 1U) {
+        const bool large = info.Request.GetCount() > 1U;
+        if (large) {
             const auto userAwaitOperations = userIt == AllocationsHistory.end()
                 ? 0ULL
                 : userIt->second.GetAwaitOperations();
@@ -304,9 +388,12 @@ private:
         }
 
         userIt->second.Enqueue(info.Request.GetCount());
-        (info.Request.GetCount() > 1U ? LargeWaitList : SmallWaitList).emplace_back(
-            std::move(info),
-            &userIt->second);
+        auto& waitList = large ? LargeWaitList : SmallWaitList;
+        const auto wait = waitList.emplace(waitList.end(), std::move(info), &userIt->second);
+        if (wait->Request.GetAllocationTimeoutMs()) {
+            wait->TimeoutEntry = std::make_unique<TAllocationTimeoutEntry>(wait);
+            AllocationTimeoutWaitList.PushBack(wait->TimeoutEntry.get());
+        }
         return {};
     }
 
@@ -393,7 +480,11 @@ private:
         return SmallWaitList.size() + LargeWaitList.size();
     }
 
-    void Process(size_t total, size_t count, const TProcessor& processor, const TInstant& now) final {
+    void Process(
+        const TProcessLimits& limits,
+        const TProcessor& processor,
+        const TInstant& now) final
+    {
         const auto from = now - HistoryKeepingTime;
         EraseNodesIf(AllocationsHistory, [from] (auto& item) {
             auto& userInfo = item.second;
@@ -408,7 +499,7 @@ private:
         SmallWaitList.sort(sort);
         LargeWaitList.sort(sort);
 
-        const auto processWaitList = [&processor, &now, &total, this] (
+        const auto processWaitList = [&processor, &now, &limits, this] (
             size_t& quota,
             std::list<TFullWaitInfo>& list)
         {
@@ -424,7 +515,7 @@ private:
                     return false;
                 }
 
-                if (EnableLimiter && (info.UserInfo->GetAllocated() + count) > LimiterNumerator * total / LimiterDenumerator) {
+                if (EnableLimiter && (info.UserInfo->GetAllocated() + count) > LimiterNumerator * limits.TotalSlots / LimiterDenumerator) {
                     if (Counters) {
                         *Counters->UserLimited += 1;
                     }
@@ -444,29 +535,62 @@ private:
             return needsReserve;
         };
 
-        const auto full = count;
+        const size_t full = limits.FreeSlots;
         const auto half = full >> 1U;
+        const size_t largeSlotsBudget = std::min(limits.LargeSlotsBudget, full);
+        const size_t smallTarget = std::max(full - largeSlotsBudget, full - half);
+        size_t smallQuota = smallTarget;
+        const bool smallNeedsReserve = smallQuota
+            ? processWaitList(smallQuota, SmallWaitList)
+            : false;
+        const size_t freeAfterSmall = full - (smallTarget - smallQuota);
 
-        bool smallNeedsReserve = false;
-        if (count -= half) {
-            smallNeedsReserve = processWaitList(count, SmallWaitList);
-        }
-
+        size_t softLargeQuota;
         if (KeepReserveForLiteralRequests) {
-            count = !smallNeedsReserve && count + half >= total >> 2U
-                ? std::min(count + half, full - (half >> 1U))
-                : half;
+            softLargeQuota = !smallNeedsReserve && freeAfterSmall >= limits.TotalSlots >> 2U
+                ? std::min(freeAfterSmall, full - (half >> 1U))
+                : std::min(freeAfterSmall, half);
         } else {
-            count += half;
+            softLargeQuota = freeAfterSmall;
         }
 
+        size_t largeQuota = std::min(softLargeQuota, largeSlotsBudget);
         bool largeNeedsReserve = false;
-        if (count) {
-            largeNeedsReserve = processWaitList(count, LargeWaitList);
+        if (largeQuota) {
+            largeNeedsReserve = processWaitList(largeQuota, LargeWaitList);
         }
 
-        if (count && !largeNeedsReserve) {
-            processWaitList(count, SmallWaitList);
+        if (largeQuota && !largeNeedsReserve) {
+            processWaitList(largeQuota, SmallWaitList);
+        }
+    }
+
+    bool HasAllocationTimeoutRequests() const final {
+        return !AllocationTimeoutWaitList.Empty();
+    }
+
+    void ProcessAllocationTimeoutRequests(size_t limit, const TProcessor& processor) final {
+        if (AllocationTimeoutWaitList.Empty()) {
+            return;
+        }
+
+        const auto* last = AllocationTimeoutWaitList.Back();
+        for (size_t index = 0; index < limit; ++index) {
+            auto* entry = AllocationTimeoutWaitList.Front();
+            const bool finishedRound = entry == last;
+            const auto wait = entry->WaitIterator;
+            if (processor(*wait)) {
+                const auto count = wait->Request.GetCount();
+                wait->UserInfo->Dequeue(count);
+                auto& waitList = count > 1U ? LargeWaitList : SmallWaitList;
+                waitList.erase(wait);
+            } else {
+                AllocationTimeoutWaitList.PushBack(entry);
+            }
+
+            if (finishedRound) {
+                break;
+            }
         }
     }
 
@@ -501,7 +625,8 @@ private:
     const TMyCounters::TPtr Counters;
 
     THistoryMap AllocationsHistory;
-    std::list<TFullWaitInfo> SmallWaitList, LargeWaitList;
+    TIntrusiveList<TAllocationTimeoutEntry> AllocationTimeoutWaitList;
+    TWaitList SmallWaitList, LargeWaitList;
 
     bool EnableLimiter;
     ui32 LimiterNumerator;

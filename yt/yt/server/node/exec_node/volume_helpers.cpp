@@ -1,4 +1,5 @@
 #include "volume_helpers.h"
+#include "volume.h"
 
 namespace NYT::NExecNode {
 
@@ -20,6 +21,37 @@ void FormatValue(TStringBuilderBase* builder, const TChunkNbdVolumeSpec& volumeS
         volumeSpec.DataNodeNbdServiceMakeTimeout,
         volumeSpec.MasterRpcTimeout,
         volumeSpec.MultiplexingParallelism);
+}
+
+void FormatValue(TStringBuilderBase* builder, const TJournalNbdVolumeSpec& volumeSpec, TStringBuf /*spec*/)
+{
+    Format(
+        builder,
+        "{Kind: Journal, DeviceSize: %v, BlockSize: %v, MediumName: %v, Account: %v, "
+        "TransactionId: %v, ChunkListId: %v}",
+        volumeSpec.DeviceSize,
+        volumeSpec.BlockSize,
+        volumeSpec.MediumName,
+        volumeSpec.Account,
+        volumeSpec.TransactionId,
+        volumeSpec.ChunkListId);
+}
+
+bool TSandboxNbdRootVolumeSpec::IsStaticDescriptionEqualTo(const TSandboxNbdRootVolumeSpec& other) const
+{
+    auto clearJobParameters = [] (TSandboxNbdRootVolumeSpec* spec) {
+        spec->DeviceId.clear();
+        if (auto* journalSpec = std::get_if<TJournalNbdVolumeSpec>(&spec->BackendSpec)) {
+            journalSpec->TransactionId = {};
+            journalSpec->ChunkListId = {};
+        }
+    };
+
+    auto baseline = *this;
+    auto current = other;
+    clearJobParameters(&baseline);
+    clearJobParameters(&current);
+    return baseline == current;
 }
 
 void FormatValue(TStringBuilderBase* builder, const TSandboxNbdRootVolumeSpec& volumeSpec, TStringBuf /*spec*/)
@@ -111,31 +143,47 @@ TBaseVolumeParams::TBaseVolumeParams(std::string volumeId, EVolumeType volumeTyp
 
 bool TBaseVolumeParams::operator==(const TBaseVolumeParams& other) const
 {
-    // First compare all base class members.
+    if (!IsStaticDescriptionEqualTo(other)) {
+        return false;
+    }
+
+    return VolumeType != EVolumeType::Nbd ||
+        static_cast<const TNbdDiskVolumeParams&>(*this) == static_cast<const TNbdDiskVolumeParams&>(other);
+}
+
+bool TBaseVolumeParams::IsStaticDescriptionEqualTo(const TBaseVolumeParams& other) const
+{
     if (VolumeId != other.VolumeId ||
         VolumeType != other.VolumeType ||
         UserId != other.UserId ||
         Size != other.Size ||
         LayerArtifactKeys != other.LayerArtifactKeys ||
+        EnableNodeLayers != other.EnableNodeLayers ||
         AllowReusing != other.AllowReusing)
     {
         return false;
     }
 
-    // Then dispatch to derived class to compare derived-specific members.
     switch (VolumeType) {
         case EVolumeType::Tmpfs:
             return static_cast<const TTmpfsVolumeParams&>(*this) == static_cast<const TTmpfsVolumeParams&>(other);
         case EVolumeType::LocalDisk:
             return static_cast<const TLocalDiskVolumeParams&>(*this) == static_cast<const TLocalDiskVolumeParams&>(other);
         case EVolumeType::Nbd:
-            return static_cast<const TNbdDiskVolumeParams&>(*this) == static_cast<const TNbdDiskVolumeParams&>(other);
+            return static_cast<const TNbdDiskVolumeParams&>(*this).SandboxNbdRootVolumeSpec.IsStaticDescriptionEqualTo(
+                static_cast<const TNbdDiskVolumeParams&>(other).SandboxNbdRootVolumeSpec);
     }
 }
 
 void TBaseVolumeParams::Format(TStringBuilderBase* builder) const
 {
-    builder->AppendFormat("UserId: %v, VolumeId: %v, Size: %v, AllowReusing: %v", UserId, VolumeId, Size, AllowReusing);
+    builder->AppendFormat(
+        "UserId: %v, VolumeId: %v, Size: %v, EnableNodeLayers: %v, AllowReusing: %v",
+        UserId,
+        VolumeId,
+        Size,
+        EnableNodeLayers,
+        AllowReusing);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -152,9 +200,6 @@ void TTmpfsVolumeParams::Format(TStringBuilderBase* builder) const
 
 bool TTmpfsVolumeParams::operator==(const TTmpfsVolumeParams& other) const
 {
-    // NB: We only compare derived class members here.
-    // Base class members (VolumeId, Size, LayerArtifactKeys, AllowReusing) are compared
-    // by TBaseVolumeParams::operator== before dispatching to this method.
     return Index == other.Index;
 }
 
@@ -172,9 +217,6 @@ void TLocalDiskVolumeParams::Format(TStringBuilderBase* builder) const
 
 bool TLocalDiskVolumeParams::operator==(const TLocalDiskVolumeParams& other) const
 {
-    // NB: We only compare derived class members here.
-    // Base class members (VolumeId, Size, LayerArtifactKeys, AllowReusing) are compared
-    // by TBaseVolumeParams::operator== before dispatching to this method.
     return InodeLimit == other.InodeLimit;
 }
 

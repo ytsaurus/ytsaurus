@@ -15,6 +15,9 @@
 #include <yt/yt/client/table_client/name_table.h>
 #include <yt/yt/client/table_client/row_buffer.h>
 #include <yt/yt/client/table_client/unversioned_row.h>
+#include <yt/yt/client/table_client/versioned_io_options.h>
+
+#include <yt/yt/client/transaction_client/timestamp_provider.h>
 
 #include <yt/yt/core/actions/bind.h>
 #include <yt/yt/core/actions/future.h>
@@ -80,6 +83,7 @@ TInstant TTransactionManager::ComputeDeadlineWithJitter(TDuration duration)
 ITransactionPtr TTransactionManager::CreateOrdinaryTransactionSync(TDuration timeout)
 {
     TTransactionStartOptions startOptions;
+    startOptions.ClockClusterTag = Context_->ClockClusterTag;
     auto attributes = NYTree::CreateEphemeralAttributes();
     attributes->Set("title", Format("Flow: transaction manager transaction of partition %v", Context_->PartitionId));
     startOptions.Attributes = std::move(attributes);
@@ -188,18 +192,26 @@ TError TTransactionManager::DoCommitWithRetriesSync(TDynamicRetryableRequestSpec
     Y_UNREACHABLE();
 }
 
-TFuture<void> TTransactionManager::CommitTransactionImpl(IRetryableTransactionPtr retryableTransaction, TDynamicRetryableRequestSpecPtr spec)
+TFuture<std::optional<NTransactionClient::TTimestamp>> TTransactionManager::CommitTransactionImpl(
+    IRetryableTransactionPtr retryableTransaction,
+    TDynamicRetryableRequestSpecPtr spec,
+    EEmptyTransactionPolicy emptyTransactionPolicy)
 {
     YT_VERIFY(GetCurrentInvoker());
 
+    using TResult = std::optional<NTransactionClient::TTimestamp>;
+    TResult timestamp = NTransactionClient::NullTimestamp;
     bool emptyTransaction = retryableTransaction->IsEmpty();
 
     // Sometimes empty transaction is performed to check job lease.
-    if (emptyTransaction && TInstant::Now() < SkipEmptyTransactionsDeadline_.load()) {
+    if (emptyTransaction && emptyTransactionPolicy != EEmptyTransactionPolicy::ForceCommit && TInstant::Now() < SkipEmptyTransactionsDeadline_.load()) {
         CommitTotalCounter_.Increment();
         CommitSkippedEmptyCounter_.Increment();
         YT_TLOG_INFO("Skip committing because transaction is empty");
-        return OKFuture;
+        if (emptyTransactionPolicy == EEmptyTransactionPolicy::GenerateTimestamp) {
+            return Context_->Client->GetTimestampProvider()->GenerateTimestamps(/*count*/ 1, Context_->ClockClusterTag).As<TResult>();
+        }
+        return MakeFuture(TResult{});
     }
 
     if (!InitialEmptyTransactionCompleted_.load()) {
@@ -215,7 +227,7 @@ TFuture<void> TTransactionManager::CommitTransactionImpl(IRetryableTransactionPt
             return TError();
         };
         if (auto error = DoCommitWithRetriesSync(spec, committer); !error.IsOK()) {
-            return MakeFuture<void>(std::move(error));
+            return MakeFuture<TResult>(std::move(error));
         }
         InitialEmptyTransactionCompleted_.store(true);
         SkipEmptyTransactionsDeadline_.store(ComputeDeadlineWithJitter(spec->LeaseCheckPeriod));
@@ -228,14 +240,17 @@ TFuture<void> TTransactionManager::CommitTransactionImpl(IRetryableTransactionPt
 
             // Prevent double committing.
             // Transaction StartTimestamp is unique id of transaction.
-            if (!previousTransactionStartTimestamps.empty() && !emptyTransaction) {
-                auto lastSuccessTransactionStartTimestamp = WaitFor(LoadTransactionStartTimestamp(innerTimeout)).ValueOrThrow();
-                if (!lastSuccessTransactionStartTimestamp.has_value()) {
+            if (!previousTransactionStartTimestamps.empty()) {
+                auto lastCommit = LookupLastCommittedTransactionSync(innerTimeout);
+                if (!lastCommit) {
                     // It is a rare case because of commiting empty initial transaction.
                     return TError("Commit attempt failed, it impossible to verify if it really failed, so error is not retryable");
-                } else if (previousTransactionStartTimestamps.contains(*lastSuccessTransactionStartTimestamp)) {
+                }
+                if (previousTransactionStartTimestamps.contains(lastCommit->StartTimestamp)) {
+                    timestamp = lastCommit->CommitTimestamp;
                     YT_TLOG_INFO("Commit returned error, but transaction was committed")
-                        .With("TransactionStartTimestamp", *lastSuccessTransactionStartTimestamp);
+                        .With("TransactionStartTimestamp", lastCommit->StartTimestamp)
+                        .With("CommitTimestamp", lastCommit->CommitTimestamp);
                     return TError();
                 }
             }
@@ -249,6 +264,7 @@ TFuture<void> TTransactionManager::CommitTransactionImpl(IRetryableTransactionPt
                 .With("PreviousTransactionStartTimestamps", previousTransactionStartTimestamps);
             try {
                 auto commitResult = CommitOrdinaryTransactionSync(ordinaryTransaction, innerTimeout);
+                timestamp = commitResult.PrimaryCommitTimestamp;
                 retryableTransaction->OnAttemptResult(TCommitAttemptResult{
                     .Transaction = ordinaryTransaction,
                     .CommitResult = commitResult,
@@ -265,17 +281,24 @@ TFuture<void> TTransactionManager::CommitTransactionImpl(IRetryableTransactionPt
             }
         };
         if (auto error = DoCommitWithRetriesSync(spec, committer); !error.IsOK()) {
-            return MakeFuture<void>(std::move(error));
+            return MakeFuture<TResult>(std::move(error));
         }
         SkipEmptyTransactionsDeadline_.store(ComputeDeadlineWithJitter(spec->LeaseCheckPeriod));
     }
-    return OKFuture;
+    return MakeFuture(timestamp);
 }
 
 TFuture<void> TTransactionManager::CommitTransaction(IRetryableTransactionPtr transaction)
 {
+    return CommitTransactionWithTimestamp(std::move(transaction)).AsVoid();
+}
+
+TFuture<std::optional<NTransactionClient::TTimestamp>> TTransactionManager::CommitTransactionWithTimestamp(
+    IRetryableTransactionPtr transaction,
+    EEmptyTransactionPolicy emptyTransactionPolicy)
+{
     auto spec = Spec_.Acquire();
-    return BIND(&TTransactionManager::CommitTransactionImpl, MakeStrong(this), transaction, spec)
+    return BIND(&TTransactionManager::CommitTransactionImpl, MakeStrong(this), transaction, spec, emptyTransactionPolicy)
         .AsyncVia(GetCurrentInvoker())
         .Run()
         .WithTimeout(
@@ -285,7 +308,7 @@ TFuture<void> TTransactionManager::CommitTransaction(IRetryableTransactionPtr tr
             });
 }
 
-TFuture<std::optional<NTransactionClient::TTimestamp>> TTransactionManager::LoadTransactionStartTimestamp(TDuration timeout) const
+std::optional<TTransactionManager::TCommittedTransaction> TTransactionManager::LookupLastCommittedTransactionSync(TDuration timeout) const
 {
     YT_VERIFY(GetCurrentInvoker());
 
@@ -300,38 +323,32 @@ TFuture<std::optional<NTransactionClient::TTimestamp>> TTransactionManager::Load
     keysToLookup.push_back(keyToLookup);
 
     TLookupRowsOptions lookupRowsOptions;
+    lookupRowsOptions.VersionedReadOptions.ReadMode = EVersionedIOMode::LatestTimestamp;
     lookupRowsOptions.KeepMissingRows = true;
     lookupRowsOptions.Timeout = timeout;
     lookupRowsOptions.Timestamp = NTransactionClient::SyncLastCommittedTimestamp;
 
     auto range = MakeSharedRange(std::move(keysToLookup), std::move(rowBuffer));
 
-    auto extractTimestamp = [] (TUnversionedLookupRowsResult&& result) -> std::optional<NTransactionClient::TTimestamp> {
-        auto rowset = result.Rowset;
-        auto rows = rowset->GetRows();
-        YT_VERIFY(rows.size() == 1);
-        auto row = rows[0];
-        auto schema = rowset->GetSchema();
-        i32 timestampField = schema->GetColumnIndexOrThrow("last_transaction_start_timestamp");
-        if (row) {
-            return FromUnversionedValue<std::optional<NTransactionClient::TTimestamp>>(row[timestampField]);
-        }
+    auto lookupResultOrError = WaitFor(Context_->Client->LookupRows(PartitionTransactionsPath_.GetPath(), nameTable, range, lookupRowsOptions));
+    if (!lookupResultOrError.IsOK()) {
+        THROW_ERROR_EXCEPTION(lookupResultOrError.GetCode(), "Failed to look up the last committed transaction")
+            .With(lookupResultOrError);
+    }
+
+    const auto& rowset = lookupResultOrError.Value().Rowset;
+    auto rows = rowset->GetRows();
+    YT_VERIFY(rows.size() == 1);
+    if (!rows[0]) {
         return std::nullopt;
+    }
+    const auto& schema = rowset->GetSchema();
+    const auto startColumn = schema->GetColumnIndexOrThrow("last_transaction_start_timestamp");
+    const auto commitColumn = schema->GetColumnIndexOrThrow("$timestamp:last_transaction_start_timestamp");
+    return TCommittedTransaction{
+        .StartTimestamp = FromUnversionedValue<NTransactionClient::TTimestamp>(rows[0][startColumn]),
+        .CommitTimestamp = FromUnversionedValue<NTransactionClient::TTimestamp>(rows[0][commitColumn]),
     };
-
-    auto enrichError = [] (const TErrorOr<std::optional<NTransactionClient::TTimestamp>>& error) {
-        if (error.IsOK()) {
-            return MakeFuture(error.Value());
-        }
-        return MakeFuture<std::optional<NTransactionClient::TTimestamp>>(
-            TError(error.GetCode(), "Failed to load last success transaction start timestamp")
-                .With(error));
-    };
-
-    return Context_->Client->LookupRows(PartitionTransactionsPath_.GetPath(), nameTable, range, lookupRowsOptions)
-        .AsUnique()
-        .Apply(BIND(extractTimestamp).AsyncVia(GetCurrentInvoker()))
-        .Apply(BIND(enrichError));
 }
 
 void TTransactionManager::PersistTransactionStartTimestamp(ITransactionPtr transaction) const

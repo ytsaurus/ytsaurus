@@ -181,7 +181,7 @@ public:
             .WithFormat("Cookie", "%x", options.Cookie);
     }
 
-    TFuture<void> FlushDirtyBlocks()
+    TFuture<void> FlushDirtyBlocks(ui64 cookie)
     {
         while (!DirtyBlocks_.empty()) {
             std::map<i64, TSharedMutableRef> dirtyBlocks;
@@ -194,7 +194,7 @@ public:
                 dirtyBlocks.emplace(blockId, it->second);
             }
 
-            WriteBlocks(std::move(dirtyBlocks), true /*flush*/, {.Cookie = 0} /*options*/);
+            WriteBlocks(std::move(dirtyBlocks), /*flush*/ true, {.Cookie = cookie});
         }
 
         return OKFuture;
@@ -418,7 +418,7 @@ public:
             .With("TablePath", DeviceConfig_->TablePath)
             .WithFormat("Cookie", "%x", options.Cookie);
 
-        auto future = BlockCache_->FlushDirtyBlocks();
+        auto future = BlockCache_->FlushDirtyBlocks(options.Cookie);
         WaitFor(future).ThrowOnError();
 
         YT_TLOG_INFO("Finish flush")
@@ -462,7 +462,10 @@ public:
 
         // Initialize device and block sizes.
         i64 deviceSize = -1, blockSize = -1;
-        auto blocks = BlockCache_->ReadBlocks({{DeviceSizeBlockId, {}}, {BlockSizeBlockId, {}}}, false /*fillEmptyBlocksWithZeros*/, {.Cookie = 0} /*options*/);
+        auto blocks = BlockCache_->ReadBlocks(
+            {{DeviceSizeBlockId, {}}, {BlockSizeBlockId, {}}},
+            /*fillEmptyBlocksWithZeros*/ false,
+            /*options*/ {});
         for (auto& [blockId, blockPayload] : blocks) {
             YT_VERIFY(blockId == DeviceSizeBlockId || blockId == BlockSizeBlockId);
 
@@ -489,7 +492,7 @@ public:
 
             blocks[DeviceSizeBlockId] = TSharedMutableRef::MakeCopy<TDynamicTableBlockDeviceTag>(TSharedRef::FromString(ToString(DeviceConfig_->Size)));
             blocks[BlockSizeBlockId] = TSharedMutableRef::MakeCopy<TDynamicTableBlockDeviceTag>(TSharedRef::FromString(ToString(DeviceConfig_->BlockSize)));
-            BlockCache_->WriteBlocks(std::move(blocks), true /*flush*/, {.Cookie = 0} /*options*/);
+            BlockCache_->WriteBlocks(std::move(blocks), /*flush*/ true, /*options*/ {});
 
             YT_TLOG_INFO("Finish initialization of dynamic table block device")
                 .With("TablePath", DeviceConfig_->TablePath);

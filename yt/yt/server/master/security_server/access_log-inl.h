@@ -24,7 +24,7 @@ inline bool IsAccessLogEnabled(NCellMaster::TBootstrap* bootstrap)
     }
 
     if (bootstrap->GetHydraFacade()->GetHydraManager()->IsRecovery()) {
-        return false;
+        return bootstrap->GetConfig()->SecurityManager->EnableAccessLogInRecovery;
     }
 
     if (!bootstrap->GetHydraFacade()->GetHydraManager()->IsLeader()) {
@@ -36,6 +36,12 @@ inline bool IsAccessLogEnabled(NCellMaster::TBootstrap* bootstrap)
     }
 
     return false;
+}
+
+inline bool IsRecursiveCopyAccessLogEnabled(NCellMaster::TBootstrap* bootstrap)
+{
+    return IsAccessLogEnabled(bootstrap) &&
+        bootstrap->GetConfigManager()->GetConfig()->SecurityManager->EnableRecursiveCopyAccessLog;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -4,6 +4,8 @@
 
 #include <yt/yt/core/misc/protobuf_helpers.h>
 
+#include <yt/yt/core/ytree/fluent.h>
+
 namespace NYT::NTabletClient {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -15,6 +17,18 @@ void TTableReplicaBackupDescriptor::Persist(const TStreamPersistenceContext& con
     Persist(context, ReplicaId);
     Persist(context, Mode);
     Persist(context, ReplicaPath);
+}
+
+void Serialize(
+    const TTableReplicaBackupDescriptor& descriptor,
+    NYson::IYsonConsumer* consumer)
+{
+    NYTree::BuildYsonFluently(consumer)
+        .BeginMap()
+            .Item("replica_id").Value(descriptor.ReplicaId)
+            .Item("mode").Value(descriptor.Mode)
+            .Item("replica_path").Value(descriptor.ReplicaPath)
+        .EndMap();
 }
 
 void ToProto(

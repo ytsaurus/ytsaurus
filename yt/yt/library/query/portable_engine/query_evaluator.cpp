@@ -10,8 +10,12 @@ namespace NYT::NQueryClient {
 
 TQueryEvaluationContextPtr CreateQueryEvaluationContext(
     TConstExpressionPtr expression,
-    const TTableSchemaPtr& schema)
+    const TTableSchemaPtr& schema,
+    const TConstFunctionProfilerMapPtr& functionProfilers)
 {
+    THROW_ERROR_EXCEPTION_UNLESS(functionProfilers == GetBuiltinFunctionProfilers(),
+        "Custom function profilers are not supported by the portable query engine");
+
     auto context = New<TQueryEvaluationContext>();
     context->Expression = std::move(expression);
     context->Image = NPortable::CreateExpressionImage(NPortable::CompileExpression(

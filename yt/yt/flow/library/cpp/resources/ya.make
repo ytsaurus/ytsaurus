@@ -14,6 +14,7 @@ SRCS(
 PEERDIR(
     yt/yt/flow/library/cpp/common
     yt/yt/flow/library/cpp/misc
+    yt/yt/flow/library/cpp/status_profiler
     yt/yt/library/process
     yt/yt/client/cache
     yt/yt/client/hedging

@@ -40,7 +40,7 @@ target_link_libraries(unittester-fair-share-update PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   cpp-testing-gtest
   cpp-testing-gtest_main
   library-cpp-resource
@@ -66,6 +66,7 @@ target_link_options(unittester-fair-share-update PRIVATE
 
 target_sources(unittester-fair-share-update PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/library/vector_hdrf/unittests/fair_share_update_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/library/vector_hdrf/unittests/resource_vector_ut.cpp
   ${PROJECT_BINARY_DIR}/yt/yt/library/vector_hdrf/unittests/d630381fc6e0125d8980fd3b6c50ca39.cpp
 )
 

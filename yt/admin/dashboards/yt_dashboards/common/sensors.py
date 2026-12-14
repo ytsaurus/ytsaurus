@@ -126,7 +126,7 @@ MasterRpc =        ProjectSensor("master_rpc",        "yt-master")  # noqa: E222
 MasterRpcClient =  ProjectSensor("master_rpc_client", "yt-master", base=RpcBase)  # noqa: E222
 
 # Cypress Proxy.
-CypressProxy =           ProjectSensor("cypress_proxy",            "yt-cypress_proxy.*")  # noqa: E222
+CypressProxy =           ProjectSensor("cypress_proxy_default",    "yt-cypress_proxy.*")  # noqa: E222
 CypressProxyCpu =        ProjectSensor("cypress_proxy_cpu",        "yt-cypress_proxy.*")  # noqa: E222
 CypressProxyMemory =     ProjectSensor("cypress_proxy_memory",     "yt-cypress_proxy.*")  # noqa: E222
 CypressProxyRpc =        ProjectSensor("cypress_proxy_rpc",        "yt-cypress_proxy.*")  # noqa: E222

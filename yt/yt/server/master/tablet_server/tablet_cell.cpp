@@ -10,6 +10,9 @@
 
 #include <yt/yt/ytlib/tablet_client/config.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
+
 namespace NYT::NTabletServer {
 
 using namespace NCellMaster;
@@ -38,22 +41,12 @@ TYPath TTabletCell::GetObjectPath() const
     return Format("//sys/tablet_cells/%v", GetId());
 }
 
-void TTabletCell::Save(TSaveContext& context) const
+void TTabletCell::RegisterMetadata(auto&& registrar)
 {
-    TCellBase::Save(context);
+    registrar.template BaseType<TCellBase>();
 
-    using NYT::Save;
-    Save(context, Tablets_);
-    Save(context, GossipStatistics_);
-}
-
-void TTabletCell::Load(TLoadContext& context)
-{
-    TCellBase::Load(context);
-
-    using NYT::Load;
-    Load(context, Tablets_);
-    Load(context, GossipStatistics_);
+    PHOENIX_REGISTER_FIELD(1, Tablets_);
+    PHOENIX_REGISTER_FIELD(2, GossipStatistics_);
 }
 
 TTabletCellBundleRawPtr TTabletCell::GetTabletCellBundle() const
@@ -83,6 +76,13 @@ TCellDescriptor TTabletCell::GetDescriptor() const
     }
     return descriptor;
 }
+
+PHOENIX_DEFINE_TYPE(TTabletCell);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTabletCell);
+
+////////////////////////////////////////////////////////////////////////////////
+
+PHOENIX_DEFINE_TEMPLATE_TYPE(NCellMaster::TGossipValue, (TTabletCellStatistics));
 
 ////////////////////////////////////////////////////////////////////////////////
 

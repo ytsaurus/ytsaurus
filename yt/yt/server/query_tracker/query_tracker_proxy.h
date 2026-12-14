@@ -22,7 +22,8 @@ public:
         NYPath::TYPath stateRoot,
         TQueryTrackerDynamicConfigPtr config,
         std::unordered_map<EQueryEngine, IProxyEngineProviderPtr> engineProviders,
-        int expectedTablesVersion);
+        int expectedTablesVersion,
+        std::optional<std::string> adminsGroup);
 
     void Reconfigure(const TQueryTrackerDynamicConfigPtr& config);
 
@@ -41,6 +42,7 @@ public:
     NApi::TQueryResult GetQueryResult(
         const TQueryId queryId,
         const i64 resultIndex,
+        const NApi::TGetQueryResultOptions& options,
         const std::string& user);
 
     NApi::IUnversionedRowsetPtr ReadQueryResult(
@@ -72,6 +74,7 @@ public:
 private:
     const NApi::IClientPtr StateClient_;
     const NYPath::TYPath StateRoot_;
+    const std::optional<std::string> AdminsGroup_;
     TQueryTrackerDynamicConfigPtr DynamicConfig_;
     std::unordered_map<EQueryEngine, IProxyEngineProviderPtr> EngineProviders_;
     const int ExpectedTablesVersion_;
@@ -88,7 +91,8 @@ TQueryTrackerProxyPtr CreateQueryTrackerProxy(
     NYPath::TYPath stateRoot,
     TQueryTrackerDynamicConfigPtr config,
     std::unordered_map<EQueryEngine, IProxyEngineProviderPtr> engineProviders,
-    int expectedTablesVersion);
+    int expectedTablesVersion,
+    std::optional<std::string> adminsGroup);
 
 ////////////////////////////////////////////////////////////////////////////////
 

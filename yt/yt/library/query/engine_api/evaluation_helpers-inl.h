@@ -16,6 +16,9 @@ int TCGVariables::AddOpaque(TArgs&& ... args)
     int index = std::ssize(OpaquePointers_);
     OpaquePointers_.push_back(pointer);
     OpaquePointeeSizes_.push_back(std::is_trivially_copyable_v<T> ? sizeof(T) : 0);
+    if constexpr (std::is_same_v<T, TFunctionContext>) {
+        HasFunctionContext_ = true;
+    }
 
     return index;
 }

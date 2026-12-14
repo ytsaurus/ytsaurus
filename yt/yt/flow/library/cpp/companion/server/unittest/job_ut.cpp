@@ -58,13 +58,17 @@ TEST(TJobTest, ParsesJobInfo)
     auto jobId = TJobId(TGuid::Create());
     auto directIncarnationId = TResourceInstanceId(TGuid::Create());
     auto transitiveIncarnationId = TResourceInstanceId(TGuid::Create());
+    auto partitionId = TPartitionId(TGuid::Create());
+    auto jobInfo = BuildJobInfo(directIncarnationId, transitiveIncarnationId);
+    ToProto(jobInfo.mutable_partition_id(), partitionId.Underlying());
     auto job = New<TJob>(
         jobId,
         TComputationId("my_computation"),
-        BuildJobInfo(directIncarnationId, transitiveIncarnationId));
+        jobInfo);
 
     EXPECT_EQ(job->GetJobId(), jobId);
     EXPECT_EQ(job->GetComputationId(), TComputationId("my_computation"));
+    EXPECT_EQ(job->GetPartitionId(), partitionId);
 
     EXPECT_EQ(
         job->GetSpec()->ComputationClassName,
@@ -74,9 +78,9 @@ TEST(TJobTest, ParsesJobInfo)
 
     EXPECT_EQ(
         job->GetInternalStateNames(),
-        (THashSet<std::string>{"count_state", "sum_state"}));
-    EXPECT_EQ(job->GetExternalStateNames(), (THashSet<std::string>{"geo_dict"}));
-    EXPECT_EQ(job->GetJoinedStateNames(), (THashSet<std::string>{"user_profile"}));
+        (THashSet<TStateName>{"count_state", "sum_state"}));
+    EXPECT_EQ(job->GetExternalStateNames(), (THashSet<TStateName>{"geo_dict"}));
+    EXPECT_EQ(job->GetJoinedStateNames(), (THashSet<TStateName>{"user_profile"}));
 
     const auto& streamSpecs = job->GetStreamSpecs();
     EXPECT_EQ(streamSpecs->GetLastSpecId(TStreamId("input")), TStreamSpecId(5));
@@ -107,6 +111,8 @@ TEST(TJobTest, EmptyStateDeclarations)
     EXPECT_TRUE(job->GetInternalStateNames().empty());
     EXPECT_TRUE(job->GetExternalStateNames().empty());
     EXPECT_TRUE(job->GetJoinedStateNames().empty());
+    // The job info carries no partition id.
+    EXPECT_FALSE(job->GetPartitionId());
 }
 
 TEST(TStreamSpecCacheTest, ReusesSpecsAcrossBatches)

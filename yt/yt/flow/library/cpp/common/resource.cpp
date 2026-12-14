@@ -4,6 +4,13 @@ namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void IResource::Stop(const TError& error)
+{
+    GetCancelableContext()->Cancel(error);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TFileSnapshot::Register(TRegistrar registrar)
 {
     registrar.Parameter("id", &TThis::Id);

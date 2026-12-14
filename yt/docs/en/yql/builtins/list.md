@@ -1,6 +1,6 @@
 # Functions for lists
 
-## ListCreate {#list-create}
+## ListCreate {#list-create} {#listcreate}
 
 Construct an empty list. The only argument specifies a string describing the data type of the list cell, or the type itself obtained using [relevant functions](types.md). YQL doesn't support lists with an unknown cell type.
 
@@ -395,7 +395,7 @@ ListIndexOf(List<T>, T)->Uint64?
 ListIndexOf(List<T>?, T)->Uint64?
 ```
 
-## ListMap, ListFlatMap and ListFilter {#listmap}
+## ListMap, ListFlatMap and ListFilter {#listmap} {#listfilter}
 
 Apply the function specified as the second argument to each list element. The functions differ in their returned result:
 
@@ -726,7 +726,7 @@ Features:
 
 * *The end is not included, i.e. `ListFromRange(1,3) == AsList(1,2)`.
 *  The type for the resulting elements is selected as the broadest from the argument types. For example, `ListFromRange(1, 2, 0.5)` results in a `Double` list.
-* `Decimal` ranges are supported starting with language version [2026.02](../changelog/2026.02.md). In Query Tracker, select language version 2026.02 or later. The start, end, and explicit step must have exactly the same `Decimal(N, M)` type.
+* `Decimal` ranges are supported starting with language version [2026.02](../changelog/2026.02.md). In Query Tracker, select language version 2026.02 or later.
 * If start and end have one of the date types, the step must have the `Interval` type.
 * The list is "lazy", but if it's used incorrectly, it can still consume a lot of RAM.
 * If the step is positive and the end is less than or equal to the start, the result list is empty.

@@ -122,8 +122,9 @@ private:
                         resourceUsage += node->GetTotalResourceUsage();
 
                         TStringStream output;
-                        TYsonWriter writer(&output, EYsonFormat::Binary);
+                        TBufferedYsonWriter writer(&output, EYsonFormat::Binary);
                         SerializeClusterResources(resourceUsage, &writer, Bootstrap_);
+                        writer.Flush();
                         return TYsonString(output.Str());
                     }).AsyncVia(GetCurrentInvoker()));
             }

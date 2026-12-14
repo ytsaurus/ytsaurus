@@ -114,7 +114,8 @@ public:
     TWorkerInfo HandleWorkerHeartbeat(
         const std::string& rpcAddress,
         NWorker::TIncarnationId connectionIncarnationId,
-        ui64 heartbeatSeqNo) override
+        ui64 heartbeatSeqNo,
+        const std::function<void(const TWorkerInfo&)>& publishStatuses) override
     {
         Connector_->ValidateLeader();
 
@@ -175,6 +176,10 @@ public:
         TLeaseManager::RenewLease(worker->GetLease(), DynamicPipelineSpec_.Acquire()->JobManager->LostJobTimeout);
         worker->SetLastHeartbeatTime(TInstant::Now());
         worker->SetHeartbeatSeqNo(heartbeatSeqNo);
+        // Keep the handoff ordered across concurrent RPCs and connection replacements.
+        if (publishStatuses) {
+            publishStatuses(worker->GetInfo());
+        }
 
         return worker->GetInfo();
     }

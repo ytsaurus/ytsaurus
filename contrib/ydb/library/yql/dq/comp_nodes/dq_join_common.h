@@ -2,8 +2,11 @@
 #include "dq_hash_join_table.h"
 #include "dq_block_hash_join_settings.h"
 #include "dq_join_filters.h"
+#include "dq_mark_join.h"
 #include <algorithm>
 #include <numeric>
+#include <string>
+#include <unordered_map>
 #include <vector>
 #include <contrib/ydb/library/yql/dq/comp_nodes/hash_join_utils/alloc.h>
 #include <contrib/ydb/library/yql/dq/comp_nodes/hash_join_utils/layout_converter_common.h>
@@ -15,6 +18,7 @@
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <yql/essentials/minikql/mkql_program_builder.h>
 #include <yql/essentials/minikql/mkql_type_builder.h>
+#include <util/str_stl.h>
 
 namespace NKikimr::NMiniKQL {
 
@@ -23,11 +27,20 @@ namespace NKikimr::NMiniKQL {
 struct TPhysicalJoin {
     EJoinKind Kind;
     ESide Preserved = ESide::Probe;
+    // empty equality keys turn the hash lookup into a cartesian scan
+    bool IsGrid = Kind == EJoinKind::Cross;
+    bool Mark = false;
 
     constexpr ESide NullSupplying() const {
         return OtherSide(Preserved);
     }
+
+    constexpr bool OutputsPreservedSideOnly() const {
+        return LeftSemiOrOnly(Kind) && !Mark;
+    }
 };
+
+inline constexpr int MarkValuesCount = 3;
 
 struct TColumnsMetadata {
     TMKQLVector<ui32> KeyColumns;
@@ -39,6 +52,10 @@ struct TJoinMetadata {
     TColumnsMetadata Probe;
     TKeyTypes KeyTypes;
 };
+
+void EnsureNoPgTypes(TType* type);
+
+void EnsureNoResourceKeys(const TVector<TType*>& columnTypes, const TVector<ui32>& keyColumns);
 
 TKeyTypes KeyTypesFromColumns(const TMKQLVector<TType*>& types, const TMKQLVector<ui32>& keyIndexes);
 
@@ -248,7 +265,9 @@ TPackResult GetPage(TFuturePage&& future);
 
 using ProbeSpillingPage = std::optional<TPackResult>;
 
-struct TSpilledBucket : public TSides<TMKQLVector<ISpiller::TKey>> {};
+struct TSpilledBucket : public TSides<TMKQLVector<ISpiller::TKey>> {
+    TMKQLVector<ISpiller::TKey> ProbeMatchKeys;
+};
 
 using PairOfSpilledBuckets = TSides<TBucket>;
 
@@ -261,10 +280,19 @@ struct TFutureTableData {
     NThreading::TFuture<void> All;
 };
 
+struct TPendingProbeMatchWrite {
+    NThreading::TFuture<ISpiller::TKey> Write;
+    size_t GridProbeIndex;
+};
+
 struct TTableAndSomeData {
     NJoinTable::TNeumannJoinTable Table;
     TMKQLDeque<TFuturePage> Futures;
+    TMKQLDeque<TFuturePage> FutureMatchBits;
+    TMKQLDeque<size_t> FutureGridProbeIndices;
+    TMKQLVector<TPendingProbeMatchWrite> PendingMatchWrites;
     std::optional<TPackResult> CurrentProbePack;
+    TMKQLBitMap CurrentMatchBits;
     ui32 ProbeResumeIndex = 0;
     size_t BuildCursor = 0;
     size_t PreservedResumeIndex = 0;
@@ -382,6 +410,8 @@ template <typename Source> class TInMemoryHashJoin {
     size_t BuildCursor_ = 0;
 };
 
+constexpr size_t PrefetchBatchRows = 32;
+
 template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class THybridHashJoin {
     struct Logger {
         Logger(TComputationContext& ctx, TString name)
@@ -402,15 +432,21 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
 
     static constexpr bool FlushOnYield = false;
 
-    // Hash joins pair build bucket i with probe bucket i. Cross has no keys, so it spills as a grid
-    // instead: build rows go round robin into the buckets, probe rows stay one stream. A probe row is
-    // matched against every in-memory build table, then stored once and replayed against every spilled
-    // build bucket.
-    static constexpr bool IsGrid = Join.Kind == EJoinKind::Cross;
+    static constexpr bool IsGrid = Join.IsGrid;
 
     // Row-preserving side is hashed, so its rows are emitted by scanning the table after the probe is done
     static constexpr bool PreservedRowsInBuildTable() {
         return Join.Preserved == ESide::Build && (Join.Kind == EJoinKind::Left || LeftSemiOrOnly(Join.Kind));
+    }
+
+    static constexpr bool PreservedRowsInProbeStream() {
+        return Join.Preserved == ESide::Probe && (Join.Kind == EJoinKind::Left || LeftSemiOrOnly(Join.Kind));
+    }
+
+    // Keep the same per-row representation for keyed and grid joins. A keyed probe page is consumed
+    // once, while a grid probe page carries these bits through all spilled build partitions.
+    static constexpr bool TracksProbeMatches() {
+        return PreservedRowsInProbeStream();
     }
 
     struct Init {};
@@ -471,6 +507,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
         // Cursor of the post-probe scan over preserved rows left in the in-memory tables
         int PreservedBucketIndex = 0;
         size_t PreservedResumeIndex = 0;
+        bool ProbeRowMatched = false;
         // Grid only: build table the current probe row stopped at, and the bucket keeping the probe stream
         int GridBuildBucket = 0;
         std::optional<int> GridProbeBucket;
@@ -480,20 +517,40 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
 
     struct DumpRestOfPages {
         DumpRestOfPages(Self& self, std::unordered_map<int, TSpilledBucket>&& base,
-                        TMKQLVector<TValueAndLocation<NThreading::TFuture<ISpiller::TKey>>>&& futures)
+                        TMKQLVector<TSpillingPage>&& pages)
             : AlreadyDumped(std::move(base))
-            , Futures(std::move(futures))
+            , Pages(std::move(pages))
         {
+            const int pageCount = Pages.size();
+            StartNextBatch(*self.Spiller_);
+            self.Logger_.LogDebug(Sprintf("DumpRestOfPages stage started, page count: %i", pageCount));
+        }
+
+        void StartNextBatch(ISpiller& spiller) {
+            MKQL_ENSURE(Futures.empty(), "previous spilling batch is not finished");
+            MKQL_ENSURE(!Pages.empty(), "no pages to spill");
+
+            const int batchSize = std::min<int>(Settings.SpillingPagesAtTime, Pages.size());
+            Futures.reserve(batchSize);
+            for (int index = 0; index < batchSize; ++index) {
+                auto page = *GetBackOrNull(Pages);
+                page.StartSpilling(spiller);
+                Futures.push_back(std::move(page));
+            }
+
             NThreading::TWaitGroup<NThreading::TWaitPolicy::TAll> wg;
-            for (auto& future : Futures) {
-                wg.Add(future.Val);
+            for (auto& page : Futures) {
+                wg.Add(page.Write);
+                if (page.MatchWrite) {
+                    wg.Add(*page.MatchWrite);
+                }
             }
             All = std::move(wg).Finish();
-            self.Logger_.LogDebug(Sprintf("DumpRestOfPages stage started, page count: %i", Futures.size()));
         }
 
         DumpedBuckets AlreadyDumped;
-        TMKQLVector<TValueAndLocation<NThreading::TFuture<ISpiller::TKey>>> Futures;
+        TMKQLVector<TSpillingPage> Pages;
+        TMKQLVector<TSpillingPage> Futures;
         NThreading::TFuture<void> All;
     };
 
@@ -502,6 +559,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
         int BucketIndex;
         // Grid replays the probe stream for every build bucket, so only the last pass may drop the blobs
         bool IsLastPair = false;
+        size_t GridProbeCursor = 0;
         std::variant<TFutureTableData, TTableAndSomeData> Table = TFutureTableData{};
     };
 
@@ -510,11 +568,32 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
             : Pairs(std::move(pairs))
         {
             if constexpr (IsGrid) {
+                size_t probePages = 0;
+                for (const auto& [_, bucket] : Pairs) {
+                    probePages += bucket.Probe.size();
+                    if constexpr (TracksProbeMatches()) {
+                        MKQL_ENSURE(bucket.Probe.size() == bucket.ProbeMatchKeys.size(),
+                                    "probe pages and match keys are out of sync");
+                    }
+                }
+                GridProbeKeys.reserve(probePages);
+                if constexpr (TracksProbeMatches()) {
+                    GridProbeMatchKeys.reserve(probePages);
+                }
                 // The probe stream sits in one bucket, but that bucket is joined like any other, so
                 // move the keys out and share them with every pair.
                 for (auto& [_, bucket] : Pairs) {
                     GridProbeKeys.insert(GridProbeKeys.end(), bucket.Probe.begin(), bucket.Probe.end());
-                    bucket.Probe.clear();
+                    TMKQLVector<ISpiller::TKey>().swap(bucket.Probe);
+                    if constexpr (TracksProbeMatches()) {
+                        GridProbeMatchKeys.insert(GridProbeMatchKeys.end(), bucket.ProbeMatchKeys.begin(),
+                                                  bucket.ProbeMatchKeys.end());
+                        TMKQLVector<ISpiller::TKey>().swap(bucket.ProbeMatchKeys);
+                    }
+                }
+                if constexpr (TracksProbeMatches()) {
+                    MKQL_ENSURE(GridProbeKeys.size() == GridProbeMatchKeys.size(),
+                                "probe pages and match keys are out of sync");
                 }
             }
             self.Logger_.LogDebug(Sprintf("JoinPairsOfPartitions stage started, partitions count: %i",
@@ -524,6 +603,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
         std::unordered_map<int, TSpilledBucket> Pairs;
         std::optional<PairAndMetadata> SelectedPair;
         TMKQLVector<ISpiller::TKey> GridProbeKeys;
+        TMKQLVector<ISpiller::TKey> GridProbeMatchKeys;
     };
 
     class Sources {
@@ -549,15 +629,45 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
     };
 
     THybridHashJoin(TSides<Source> sources, TComputationContext& ctx, TString componentName,
-                    TSides<const NPackedTuple::TTupleLayout*> layouts)
+                    TSides<const NPackedTuple::TTupleLayout*> layouts,
+                    std::optional<TMarkJoinKeys> markKeys = std::nullopt)
         : Logger_(ctx, componentName)
         , Layouts_(layouts)
         , Spiller_(ctx.SpillerFactory ? ctx.SpillerFactory->CreateSpiller() : nullptr)
         , Sources_(std::move(sources))
     {
+        MKQL_ENSURE(Join.Mark == markKeys.has_value(), "mark keys must be set only for a mark join");
+        if constexpr (Join.Mark) {
+            Mark_.emplace(Spiller_, layouts, std::move(*markKeys));
+        }
     }
 
     struct Finish {};
+
+    bool SkipsProbeRow(TSingleTuple tuple) {
+        if constexpr (Join.Mark) {
+            return Mark_->SkipsProbeRow(tuple);
+        }
+        return false;
+    }
+
+    void PrepareRows(TPackResult& pack, ESide side) {
+        if constexpr (Join.Mark) {
+            Mark_->Prepare(pack, side);
+        }
+    }
+
+    void AddBuildTable(int bucket, const TTable& table) {
+        if constexpr (Join.Mark) {
+            Mark_->AddBuildTable(bucket, table);
+        }
+    }
+
+    void ReleaseMarkGroups() {
+        if constexpr (Join.Mark) {
+            Mark_->ReleaseGroups();
+        }
+    }
 
     TPackResult Flatten(TMKQLVector<TPackResult> tuples) {
         return Layouts_.Build->Flatten(tuples);
@@ -576,14 +686,15 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
     // Joins one probe row with every in-memory build table, then stores it for the spilled ones.
     // Returns false when the output filled up: GridBuildBucket and BuildCursor point at the table and
     // the build row to continue this probe row from.
-    bool MatchGridRowInMemory(Probing& state, TSingleTuple probeRow, auto lookupToTable, auto isFull) {
+    bool MatchGridRowInMemory(Probing& state, TSingleTuple probeRow, auto lookupToTable, auto finishProbeRow,
+                              auto isFull) {
         auto& buckets = state.Spiller.GetState().Buckets;
         for (; state.GridBuildBucket < std::ssize(buckets); ++state.GridBuildBucket) {
             TTable* table = std::get_if<TTable>(&buckets[state.GridBuildBucket]);
             if (!table || table->Empty()) {
                 continue;
             }
-            if (!lookupToTable(*table, probeRow, state.BuildCursor)) {
+            if (!lookupToTable(*table, probeRow, state.BuildCursor, state.ProbeRowMatched)) {
                 return false;
             }
             if (isFull()) {
@@ -593,7 +704,14 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
         }
         state.GridBuildBucket = 0;
         if (state.GridProbeBucket) {
-            state.Spiller.AddRow({.Val = probeRow, .Side = ESide::Probe, .BucketIndex = *state.GridProbeBucket});
+            if constexpr (TracksProbeMatches()) {
+                state.Spiller.AddRow({.Val = probeRow, .Side = ESide::Probe, .BucketIndex = *state.GridProbeBucket},
+                                     state.ProbeRowMatched);
+            } else {
+                state.Spiller.AddRow({.Val = probeRow, .Side = ESide::Probe, .BucketIndex = *state.GridProbeBucket});
+            }
+        } else {
+            finishProbeRow(probeRow, state.ProbeRowMatched);
         }
         return true;
     }
@@ -610,12 +728,34 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
         auto notEnoughMemory = [hasSpiller = !!Spiller_] {
             return hasSpiller && TlsAllocState->IsMemoryYellowZoneEnabled();
         };
-        auto lookupToTable = [&](TTable& table, TSingleTuple probeRow, size_t& buildCursor) {
+        auto finishProbeRow = [&](TSingleTuple probeRow, bool found) {
+            if constexpr (Join.Mark) {
+                if (found) {
+                    consume(probeRow, EMarkValue::True);
+                } else if (const std::optional<EMarkValue> mark = Mark_->Unmatched(probeRow)) {
+                    consume(probeRow, *mark);
+                }
+            } else if constexpr (PreservedRowsInProbeStream()) {
+                if constexpr (Join.Kind == EJoinKind::Left || Join.Kind == EJoinKind::LeftOnly) {
+                    if (!found) {
+                        consume(probeRow);
+                    }
+                } else if constexpr (Join.Kind == EJoinKind::LeftSemi) {
+                    if (found) {
+                        consume(probeRow);
+                    }
+                }
+            }
+        };
+        auto lookupToTable = [&](TTable& table, TSingleTuple probeRow, size_t& buildCursor, bool& found) {
+            if constexpr (Join.Mark) {
+                if (!Mark_->NeedsLookup(probeRow)) {
+                    return true;
+                }
+            }
             if constexpr (HasFilter) {
                 filter->StartProbeRow(probeRow);
             }
-            // A non-zero cursor means this probe already emitted a match on a previous call
-            [[maybe_unused]] bool found = buildCursor > 0;
             auto onMatch = [&](TSingleTuple tableMatch) {
                 if constexpr (HasFilter) {
                     if (!filter->PairPasses(tableMatch)) {
@@ -646,19 +786,13 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                     return false;
                 }
             }
-            if constexpr (!PreservedRowsInBuildTable()) {
-                if constexpr (Join.Kind == EJoinKind::Left || Join.Kind == EJoinKind::LeftOnly) {
-                    if (!found) {
-                        consume(probeRow);
-                    }
-                } else if constexpr (Join.Kind == EJoinKind::LeftSemi) {
-                    if (found) {
-                        consume(probeRow);
-                    }
-                }
-            }
             return true;
         };
+        if constexpr (Join.Mark) {
+            if (notEnoughMemory() && Mark_->SpillWhile(notEnoughMemory) == ESpillResult::Spilling) {
+                return WaitWhileSpilling();
+            }
+        }
         if (std::get_if<Init>(&State_)) {
             State_ = FetchingBuild{*this};
         } else if (auto* s = std::get_if<FetchingBuild>(&State_)) {
@@ -670,6 +804,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                     return EFetchResult::Yield;
                 } else if (status == NYql::NUdf::EFetchStatus::Ok) {
                     state.Pack = std::move(GetPayload(var));
+                    PrepareRows(*state.Pack, ESide::Build);
                 } else {
                     MKQL_ENSURE(status == NYql::NUdf::EFetchStatus::Finish, "unhandled status");
                     MKQL_ENSURE(state.Build.Finished(), "sanity check");
@@ -688,6 +823,9 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                 }
                 for (TSingleTuple tuple: *state.Pack) { 
                     state.Spiller.AddRow(tuple); 
+                    if constexpr (Join.Mark) {
+                        Mark_->AddBuildRow(tuple);
+                    }
                 }
                 state.Pack = std::nullopt;
             }
@@ -733,6 +871,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                 TBucket& buildBucket = state.Spiller.GetBuckets()[*smallestBucket];
 
                 table->BuildWith(Flatten(buildBucket.ReleaseInMemoryPages()));
+                AddBuildTable(*smallestBucket, *table);
                 MKQL_ENSURE(state.Spiller.GetBuckets()[*smallestBucket].Empty(), "this bucket should be empty now");
             }
 
@@ -745,8 +884,10 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                     return EFetchResult::Yield;
                 } else if (status == NYql::NUdf::EFetchStatus::Ok) {
                     state.FetchedPack = std::move(GetPayload(var));
+                    PrepareRows(*state.FetchedPack, ESide::Probe);
                 } else {
                     MKQL_ENSURE(status == NYql::NUdf::EFetchStatus::Finish, "unexpected enum");
+                    ReleaseMarkGroups();
                     if constexpr (PreservedRowsInBuildTable()) {
                         if (!EmitPreservedBuildRowsFromInMemoryBuckets(state.Spiller, state.PreservedBucketIndex,
                                                                        state.PreservedResumeIndex, consume, isFull)) {
@@ -754,32 +895,27 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                         }
                     }
                     std::unordered_map<int, TSpilledBucket> alreadyDumped;
-                    TMKQLVector<TValueAndLocation<NThreading::TFuture<ISpiller::TKey>>> futures;
+                    TMKQLVector<TSpillingPage> pages;
+                    state.Spiller.FlushBuildingPages();
                     for (int index = 0; index < std::ssize(state.Spiller.GetState().Buckets); ++index) {
                         if (state.Spiller.IsBucketSpilled(index)) {
-                            TSides<TBucket>& thisPair = *std::get_if<TSides<TBucket>>(&state.Spiller.GetState().Buckets[index]);
-                            for(ESide side: EachSide) {
-                                TBucket& thisBucket = thisPair.SelectSide(side);
-                                thisBucket.DetatchBuildingPage();
-                                for( TPackResult& page: thisBucket.DetatchPages()){
-
-                                    futures.push_back(TValueAndLocation<NThreading::TFuture<ISpiller::TKey>>{
-                                        .Val = SpillPage(*Spiller_, std::move(page)), .Side = side,
-                                        .BucketIndex = index});
-                                }
-                                alreadyDumped[index].SelectSide(side) = std::move(*thisBucket.SpilledPages);
-                                thisBucket.SpilledPages = std::nullopt;
+                            TSides<TBucket>& thisPair =
+                                *std::get_if<TSides<TBucket>>(&state.Spiller.GetState().Buckets[index]);
+                            for (ESide side : EachSide) {
+                                TBucket& bucket = thisPair.SelectSide(side);
+                                alreadyDumped[index].SelectSide(side) = std::move(*bucket.SpilledPages);
+                                bucket.SpilledPages = std::nullopt;
                             }
+                            alreadyDumped[index].ProbeMatchKeys =
+                                std::move(state.Spiller.GetState().ProbeMatchKeys[index]);
                         }
                     }
                     for (auto& page : state.Spiller.GetState().InMemoryPages) {
-                        futures.push_back(TValueAndLocation<NThreading::TFuture<ISpiller::TKey>>{
-                            .Val = SpillPage(*Spiller_, std::move(page.Val)), .Side = page.Side,
-                            .BucketIndex = page.BucketIndex});
+                        pages.push_back(std::move(page));
                     }
                     state.Spiller.GetState().InMemoryPages.clear();
                     state.Spiller.GetState().InMemoryPages.shrink_to_fit();
-                    if (futures.empty()) {
+                    if (pages.empty()) {
                         if (alreadyDumped.empty()) {
                             State_ = Finish{};
                         } else {
@@ -788,7 +924,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                     } else {
 
                         MKQL_ENSURE(!alreadyDumped.empty(), "0 dumped buckets but have some parts in memory?");
-                        State_ = DumpRestOfPages{*this, std::move(alreadyDumped), std::move(futures)};
+                        State_ = DumpRestOfPages{*this, std::move(alreadyDumped), std::move(pages)};
                     }
                 }
             } else {
@@ -804,29 +940,73 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                     MKQL_ENSURE(false, "unhandled ESpillResult case");
                 }
                 ui32 idx = 0;
-                for (TSingleTuple tuple : *state.FetchedPack) {
+                const TPackResult& fetchedPack = *state.FetchedPack;
+                const size_t packWidth = fetchedPack.NTuples ? fetchedPack.PackedTuples.size() / fetchedPack.NTuples : 0;
+                std::array<const TTable*, PrefetchBatchRows> batchTables;
+                ui32 batchEnd = 0;
+                auto prefetchBatch = [&](ui32 first) {
+                    const ui32 count = std::min<ui32>(PrefetchBatchRows, fetchedPack.NTuples - first);
+                    const ui8* rows[PrefetchBatchRows];
+                    for (ui32 i = 0; i < count; ++i) {
+                        const TSingleTuple ahead{fetchedPack.PackedTuples.data() + packWidth * (first + i),
+                                                 fetchedPack.Overflow.data()};
+                        rows[i] = ahead.PackedData;
+                        batchTables[i] = std::get_if<TTable>(&state.Spiller.GetState().Buckets[Settings.BucketIndex(ahead)]);
+                        if (batchTables[i]) {
+                            batchTables[i]->PrefetchDirectory(rows[i]);
+                        }
+                    }
+                    for (ui32 i = 0; i < count; ++i) {
+                        if (batchTables[i]) {
+                            batchTables[i]->PrefetchBuffer(rows[i]);
+                        }
+                    }
+                    for (ui32 i = 0; i < count; ++i) {
+                        if (batchTables[i]) {
+                            batchTables[i]->PrefetchTuple(rows[i]);
+                        }
+                    }
+                    batchEnd = first + count;
+                };
+                for (TSingleTuple tuple : fetchedPack) {
                     if (idx++ < state.ResumeIndex) {
                         continue;
                     }
+                    if constexpr (!IsGrid) {
+                        if (idx > batchEnd) {
+                            prefetchBatch(idx - 1);
+                        }
+                    }
                     if constexpr (IsGrid) {
-                        if (!MatchGridRowInMemory(state, tuple, lookupToTable, isFull)) {
+                        if (!MatchGridRowInMemory(state, tuple, lookupToTable, finishProbeRow, isFull)) {
                             state.ResumeIndex = idx - 1;
                             return EFetchResult::One;
                         }
+                    } else if (SkipsProbeRow(tuple)) {
+                        finishProbeRow(tuple, false);
                     } else {
                         int bucketIndex = Settings.BucketIndex(tuple);
                         bool thisBucketSpilled = state.Spiller.IsBucketSpilled(bucketIndex);
                         if (thisBucketSpilled) {
-                            state.Spiller.AddRow({.Val = tuple, .Side = ESide::Probe, .BucketIndex = bucketIndex});
+                            if constexpr (TracksProbeMatches()) {
+                                state.Spiller.AddRow(
+                                    {.Val = tuple, .Side = ESide::Probe, .BucketIndex = bucketIndex},
+                                    state.ProbeRowMatched);
+                            } else {
+                                state.Spiller.AddRow(
+                                    {.Val = tuple, .Side = ESide::Probe, .BucketIndex = bucketIndex});
+                            }
                         } else {
                             TTable* thisTable = std::get_if<TTable>(&state.Spiller.GetState().Buckets[bucketIndex]);
                             MKQL_ENSURE(thisTable, "sanity check");
-                            if (!lookupToTable(*thisTable, tuple, state.BuildCursor)) {
+                            if (!lookupToTable(*thisTable, tuple, state.BuildCursor, state.ProbeRowMatched)) {
                                 state.ResumeIndex = idx - 1;
                                 return EFetchResult::One;
                             }
+                            finishProbeRow(tuple, state.ProbeRowMatched);
                         }
                     }
+                    state.ProbeRowMatched = false;
                     if (isFull()) {
                         state.ResumeIndex = idx;
                         return EFetchResult::One;
@@ -838,12 +1018,22 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
         } else if (auto* s = std::get_if<DumpRestOfPages>(&State_)) {
             DumpRestOfPages& state = *s;
             if (state.All.IsReady()) {
-                for (auto& future : state.Futures) {
-                    auto it = state.AlreadyDumped.find(future.BucketIndex);
+                for (auto& page : state.Futures) {
+                    auto it = state.AlreadyDumped.find(page.BucketIndex);
                     MKQL_ENSURE(it != state.AlreadyDumped.end(), "bucket with this index is processed already");
-                    it->second.SelectSide(future.Side).push_back(ExtractReadyFuture(std::move(future.Val)));
+                    const ISpiller::TKey key = ExtractReadyFuture(std::move(page.Write));
+                    it->second.SelectSide(page.Side).push_back(key);
+                    if (page.MatchWrite) {
+                        MKQL_ENSURE(page.Side == ESide::Probe, "build page has probe match state");
+                        it->second.ProbeMatchKeys.push_back(ExtractReadyFuture(std::move(*page.MatchWrite)));
+                    }
                 }
-                State_ = JoinPairsOfPartitions{*this, std::move(state.AlreadyDumped)};
+                state.Futures.clear();
+                if (state.Pages.empty()) {
+                    State_ = JoinPairsOfPartitions{*this, std::move(state.AlreadyDumped)};
+                } else {
+                    state.StartNextBatch(*Spiller_);
+                }
 
             } else {
                 return WaitWhileSpilling();
@@ -858,7 +1048,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                         PairAndMetadata{.Buckets = std::move(bucket->second), .BucketIndex = bucket->first,
                                         .IsLastPair = state.Pairs.empty()};
                     if constexpr (IsGrid) {
-                        state.SelectedPair->Buckets.Probe = state.GridProbeKeys;
+                        state.SelectedPair->GridProbeCursor = state.GridProbeKeys.size();
                     }
                     TFutureTableData data;
                     for (ISpiller::TKey key : state.SelectedPair->Buckets.Build) {
@@ -871,6 +1061,11 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                 }
             } else {
                 TMKQLVector<ISpiller::TKey>& currentProbe = state.SelectedPair->Buckets.Probe;
+                TMKQLVector<ISpiller::TKey>& currentMatchKeys = state.SelectedPair->Buckets.ProbeMatchKeys;
+                if constexpr (TracksProbeMatches() && !IsGrid) {
+                    MKQL_ENSURE(currentProbe.size() == currentMatchKeys.size(),
+                                "probe pages and match keys are out of sync");
+                }
                 if (auto* tdata = std::get_if<TFutureTableData>(&state.SelectedPair->Table)) {
                     if (tdata->All.IsReady()) {
                         TMKQLVector<TPackResult> vec;
@@ -879,6 +1074,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                         }
                         NJoinTable::TNeumannJoinTable table{Layouts_.Build, PreservedRowsInBuildTable()};
                         table.BuildWith(Flatten(std::move(vec)));
+                        AddBuildTable(state.SelectedPair->BucketIndex, table);
                         state.SelectedPair->Table = TTableAndSomeData{.Table = std::move(table), .Futures = {}};
                     } else {
                         return WaitWhileSpilling();
@@ -887,10 +1083,50 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                     auto* table = std::get_if<TTableAndSomeData>(&state.SelectedPair->Table);
                     MKQL_ENSURE(table, "sanity check");
                     const bool keepProbeBlobs = IsGrid && !state.SelectedPair->IsLastPair;
+                    const bool lastProbePass = !IsGrid || state.SelectedPair->IsLastPair;
                     constexpr int MinFuturesInBuffer = 10;
-                    while (table->Futures.size() < MinFuturesInBuffer && !currentProbe.empty()) {
-                        const ISpiller::TKey key = *GetBackOrNull(currentProbe);
+                    if constexpr (TracksProbeMatches() && IsGrid) {
+                        for (auto it = table->PendingMatchWrites.begin();
+                             it != table->PendingMatchWrites.end();) {
+                            if (it->Write.IsReady()) {
+                                state.GridProbeMatchKeys[it->GridProbeIndex] =
+                                    ExtractReadyFuture(std::move(it->Write));
+                                it = table->PendingMatchWrites.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                        if (table->PendingMatchWrites.size() >= Settings.SpillingPagesAtTime) {
+                            return WaitWhileSpilling();
+                        }
+                    }
+                    const auto probePagesLeft = [&]() {
+                        if constexpr (IsGrid) {
+                            return state.SelectedPair->GridProbeCursor;
+                        } else {
+                            return currentProbe.size();
+                        }
+                    };
+                    while (table->Futures.size() < MinFuturesInBuffer && probePagesLeft() != 0) {
+                        ISpiller::TKey key;
+                        ISpiller::TKey matchKey = 0;
+                        if constexpr (IsGrid) {
+                            const size_t pageIndex = --state.SelectedPair->GridProbeCursor;
+                            key = state.GridProbeKeys[pageIndex];
+                            if constexpr (TracksProbeMatches()) {
+                                matchKey = state.GridProbeMatchKeys[pageIndex];
+                                table->FutureGridProbeIndices.push_back(pageIndex);
+                            }
+                        } else {
+                            key = *GetBackOrNull(currentProbe);
+                            if constexpr (TracksProbeMatches()) {
+                                matchKey = *GetBackOrNull(currentMatchKeys);
+                            }
+                        }
                         table->Futures.push_back(keepProbeBlobs ? Spiller_->Get(key) : Spiller_->Extract(key));
+                        if constexpr (TracksProbeMatches()) {
+                            table->FutureMatchBits.push_back(Spiller_->Extract(matchKey));
+                        }
                     }
                     if (table->CurrentProbePack.has_value()) {
                         ui32 idx = 0;
@@ -898,28 +1134,88 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                             if (idx++ < table->ProbeResumeIndex) {
                                 continue;
                             }
-                            if (!lookupToTable(table->Table, probeTuple, table->BuildCursor)) {
+                            bool matched = false;
+                            if constexpr (TracksProbeMatches()) {
+                                MKQL_ENSURE(!table->CurrentMatchBits.Empty(),
+                                            "missing current probe page match state");
+                                matched = table->CurrentMatchBits.Get(idx - 1);
+                            }
+                            if (!lookupToTable(table->Table, probeTuple, table->BuildCursor, matched)) {
+                                if constexpr (TracksProbeMatches()) {
+                                    table->CurrentMatchBits.Set(idx - 1, matched);
+                                }
                                 table->ProbeResumeIndex = idx - 1;
                                 return EFetchResult::One;
+                            }
+                            if (lastProbePass) {
+                                finishProbeRow(probeTuple, matched);
+                            }
+                            if constexpr (TracksProbeMatches()) {
+                                table->CurrentMatchBits.Set(idx - 1, matched);
                             }
                             if (isFull()) {
                                 table->ProbeResumeIndex = idx;
                                 return EFetchResult::One;
                             }
                         }
+                        if constexpr (TracksProbeMatches()) {
+                            MKQL_ENSURE(!table->CurrentMatchBits.Empty(),
+                                        "missing current probe page match state");
+                            if (!lastProbePass) {
+                                MKQL_ENSURE(IsGrid, "only grid joins replay probe match state");
+                                MKQL_ENSURE(!table->FutureGridProbeIndices.empty(),
+                                            "missing current grid probe page index");
+                                table->PendingMatchWrites.push_back(
+                                    {.Write = Spill(*Spiller_, table->CurrentMatchBits),
+                                     .GridProbeIndex = table->FutureGridProbeIndices.front()});
+                            }
+                            table->CurrentMatchBits.Reset();
+                            if constexpr (IsGrid) {
+                                table->FutureGridProbeIndices.pop_front();
+                            }
+                        }
                         table->CurrentProbePack = std::nullopt;
                         table->ProbeResumeIndex = 0;
                     } else if (table->Futures.empty()) {
-                        MKQL_ENSURE(currentProbe.empty(), "sanity check");
+                        MKQL_ENSURE(probePagesLeft() == 0, "sanity check");
+                        if constexpr (TracksProbeMatches()) {
+                            MKQL_ENSURE(table->FutureMatchBits.empty(), "unconsumed probe match reads");
+                            if constexpr (!IsGrid) {
+                                MKQL_ENSURE(currentMatchKeys.empty(), "unconsumed probe match keys");
+                            } else {
+                                MKQL_ENSURE(table->FutureGridProbeIndices.empty(),
+                                            "unconsumed grid probe page indices");
+                                if (!table->PendingMatchWrites.empty()) {
+                                    return WaitWhileSpilling();
+                                }
+                            }
+                        }
                         if constexpr (PreservedRowsInBuildTable()) {
                             if (!EmitPreservedBuildRows(table->Table, table->PreservedResumeIndex, consume, isFull)) {
                                 return EFetchResult::One;
                             }
                         }
+                        ReleaseMarkGroups();
                         state.SelectedPair = std::nullopt;
                     } else {
-                        if (table->Futures.front().IsReady()) {
+                        const bool matchBitsReady = [&]() {
+                            if constexpr (TracksProbeMatches()) {
+                                return !table->FutureMatchBits.empty() && table->FutureMatchBits.front().IsReady();
+                            } else {
+                                return true;
+                            }
+                        }();
+                        if (table->Futures.front().IsReady() && matchBitsReady) {
                             table->CurrentProbePack = GetPage(*GetFrontOrNull(table->Futures), ESide::Probe);
+                            if constexpr (TracksProbeMatches()) {
+                                std::optional<NYql::TChunkedBuffer> buffer =
+                                    ExtractReadyFuture(std::move(*GetFrontOrNull(table->FutureMatchBits)));
+                                MKQL_ENSURE(buffer, "missing queued probe page match state");
+                                Parse(std::move(*buffer), table->CurrentMatchBits);
+                                MKQL_ENSURE(table->CurrentMatchBits.Size() >=
+                                                static_cast<size_t>(table->CurrentProbePack->NTuples),
+                                            "probe page and match bitmap sizes differ");
+                            }
                             table->ProbeResumeIndex = 0;
                         } else {
                             return WaitWhileSpilling();
@@ -928,6 +1224,10 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                 }
             }
         } else if (std::get_if<Finish>(&State_)) {
+            if constexpr (Join.Mark) {
+                return Mark_->Refine([&](TSingleTuple row, EMarkValue mark) { consume(row, mark); }, isFull,
+                                     notEnoughMemory);
+            }
             return EFetchResult::Finish;
         } else {
             MKQL_ENSURE(false, "unreachable");
@@ -966,6 +1266,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
     TSides<const NPackedTuple::TTupleLayout*> Layouts_;
     ISpiller::TPtr Spiller_;
     Sources Sources_;
+    std::optional<TMarkJoin<Settings>> Mark_;
     std::variant<Init, FetchingBuild, BuildingInMemoryTable, Probing, DumpRestOfPages, JoinPairsOfPartitions, Finish>
         State_ = Init{};
 };
@@ -976,6 +1277,33 @@ struct TParsedHashJoinArgs {
     TSides<TVector<ui32>> KeyColumns;
     TDqUserRenames UserRenames;
 };
+
+inline TBlockHashJoinSettings ParseHashJoinSettingsTuple(TRuntimeNode node) {
+    TBlockHashJoinSettings settings;
+    const auto* settingsTuple = AS_VALUE(TTupleLiteral, node);
+    if (settingsTuple->GetValuesCount() >= 1) {
+        settings.BuildSide =
+            static_cast<EBuildSide>(AS_VALUE(TDataLiteral, settingsTuple->GetValue(0))->AsValue().Get<ui32>());
+    }
+    if (settingsTuple->GetValuesCount() >= 2) {
+        const auto* keys = AS_VALUE(TTupleLiteral, settingsTuple->GetValue(1));
+        settings.EqualNullsKeys.reserve(keys->GetValuesCount());
+        for (ui32 i = 0; i < keys->GetValuesCount(); ++i) {
+            settings.EqualNullsKeys.push_back(AS_VALUE(TDataLiteral, keys->GetValue(i))->AsValue().Get<ui32>());
+        }
+    }
+    if (settingsTuple->GetValuesCount() >= 3) {
+        settings.Mark = AS_VALUE(TDataLiteral, settingsTuple->GetValue(2))->AsValue().Get<bool>();
+    }
+    if (settingsTuple->GetValuesCount() >= 4) {
+        const auto* keys = AS_VALUE(TTupleLiteral, settingsTuple->GetValue(3));
+        settings.MarkKeys.reserve(keys->GetValuesCount());
+        for (ui32 i = 0; i < keys->GetValuesCount(); ++i) {
+            settings.MarkKeys.push_back(AS_VALUE(TDataLiteral, keys->GetValue(i))->AsValue().Get<ui32>());
+        }
+    }
+    return settings;
+}
 
 inline TParsedHashJoinArgs ParseCommonHashJoinArgs(TCallable& callable) {
     TParsedHashJoinArgs res;
@@ -994,8 +1322,10 @@ inline TParsedHashJoinArgs ParseCommonHashJoinArgs(TCallable& callable) {
     MKQL_ENSURE(res.KeyColumns.Build.size() == res.KeyColumns.Probe.size(), "Key columns mismatch");
     if (res.Kind == EJoinKind::Cross) {
         MKQL_ENSURE(res.KeyColumns.Build.empty(), "Specifying key columns is not allowed for cross join");
-    } else {
-        MKQL_ENSURE(!res.KeyColumns.Build.empty(), "At least one key column must be specified");
+    } else if (res.Kind == EJoinKind::Inner && res.KeyColumns.Build.empty()) {
+        // A keyless inner join has exactly cross-join semantics. Canonicalize it
+        // so block and scalar execution use the same physical specialization.
+        res.Kind = EJoinKind::Cross;
     }
 
     res.UserRenames = FromGraceFormat(TGraceJoinRenames::FromRuntimeNodes(callable.GetInput(5), callable.GetInput(6)));
@@ -1011,38 +1341,170 @@ inline TDqRenames<ESide> BuildImplRenames(const TDqUserRenames& userRenames) {
     return renames;
 }
 
-template <template <TPhysicalJoin> class Wrapper, typename TResult, EJoinKind Kind, typename... Args>
+template <bool IsGrid, template <TPhysicalJoin> class Wrapper, typename TResult, EJoinKind Kind, typename... Args>
 TResult* DispatchHashJoinByPreservedSide(ESide preservedSide, Args&&... args) {
     switch (preservedSide) {
     case ESide::Probe:
-        return new Wrapper<TPhysicalJoin{Kind, ESide::Probe}>(std::forward<Args>(args)...);
+        return new Wrapper<TPhysicalJoin{Kind, ESide::Probe, IsGrid}>(std::forward<Args>(args)...);
     case ESide::Build:
-        return new Wrapper<TPhysicalJoin{Kind, ESide::Build}>(std::forward<Args>(args)...);
+        return new Wrapper<TPhysicalJoin{Kind, ESide::Build, IsGrid}>(std::forward<Args>(args)...);
     }
     Y_UNREACHABLE();
 }
 
+template <template <TPhysicalJoin> class Wrapper, typename TResult, EJoinKind Kind, typename... Args>
+TResult* DispatchHashJoinByMode(ESide preservedSide, bool isGrid, Args&&... args) {
+    if (isGrid) {
+        return DispatchHashJoinByPreservedSide<true, Wrapper, TResult, Kind>(preservedSide,
+                                                                            std::forward<Args>(args)...);
+    }
+    return DispatchHashJoinByPreservedSide<false, Wrapper, TResult, Kind>(preservedSide,
+                                                                         std::forward<Args>(args)...);
+}
+
 template <template <TPhysicalJoin> class Wrapper, typename TResult, typename... Args>
-TResult* DispatchHashJoinByKind(EJoinKind kind, ESide preservedSide, TStringBuf unsupportedMessage, Args&&... args) {
+TResult* DispatchHashJoinByKind(EJoinKind kind, ESide preservedSide, bool isGrid, TStringBuf unsupportedMessage,
+                                Args&&... args) {
     using enum EJoinKind;
     switch (kind) {
     case Inner:
-        // Inner keeps no rows of its own, so there is nothing to instantiate per side
-        return new Wrapper<TPhysicalJoin{Inner}>(std::forward<Args>(args)...);
+        return DispatchHashJoinByMode<Wrapper, TResult, Inner>(preservedSide, isGrid,
+                                                               std::forward<Args>(args)...);
     case LeftOnly:
-        return DispatchHashJoinByPreservedSide<Wrapper, TResult, LeftOnly>(preservedSide, std::forward<Args>(args)...);
+        return DispatchHashJoinByMode<Wrapper, TResult, LeftOnly>(preservedSide, isGrid,
+                                                                  std::forward<Args>(args)...);
     case LeftSemi:
-        return DispatchHashJoinByPreservedSide<Wrapper, TResult, LeftSemi>(preservedSide, std::forward<Args>(args)...);
+        return DispatchHashJoinByMode<Wrapper, TResult, LeftSemi>(preservedSide, isGrid,
+                                                                  std::forward<Args>(args)...);
     case Left:
-        return DispatchHashJoinByPreservedSide<Wrapper, TResult, Left>(preservedSide, std::forward<Args>(args)...);
+        return DispatchHashJoinByMode<Wrapper, TResult, Left>(preservedSide, isGrid,
+                                                              std::forward<Args>(args)...);
     case Cross:
-        // Cross keeps no rows of its own, so there is nothing to instantiate per side
-        return new Wrapper<TPhysicalJoin{Cross}>(std::forward<Args>(args)...);
+        return DispatchHashJoinByMode<Wrapper, TResult, Cross>(preservedSide, isGrid,
+                                                               std::forward<Args>(args)...);
     default:
         break;
     }
     MKQL_ENSURE(false, unsupportedMessage);
     Y_UNREACHABLE();
+}
+
+inline void ResetMarkRenames(TDqRenames<ESide>& renames) {
+    for (auto& rename : renames) {
+        if (rename.Side == ESide::Build) {
+            rename.Index = 0;
+        }
+    }
+}
+
+template <template <TPhysicalJoin> class Wrapper, typename TResult, typename... Args>
+TResult* DispatchMarkHashJoin(Args&&... args) {
+    return new Wrapper<TPhysicalJoin{EJoinKind::LeftSemi, ESide::Probe, false, true}>(std::forward<Args>(args)...);
+}
+
+inline void ValidateMarkJoin(const TBlockHashJoinSettings& settings, EJoinKind kind, size_t keyCount,
+                             const TJoinFilters& filters) {
+    MKQL_ENSURE(kind == EJoinKind::LeftSemi, "mark join must be encoded as LeftSemi");
+    MKQL_ENSURE(!settings.LeftIsBuild(), "mark join requires the right side to be the build side");
+    MKQL_ENSURE(keyCount > 0, "mark join requires join keys");
+    MKQL_ENSURE(!filters, "mark join does not support join filters");
+    MKQL_ENSURE(settings.MarkKeys.size() <= MaxMarkKeys, "too many mark keys");
+    for (ui32 key : settings.MarkKeys) {
+        MKQL_ENSURE(key < keyCount, "mark key index is out of range");
+        MKQL_ENSURE(std::count(settings.MarkKeys.begin(), settings.MarkKeys.end(), key) == 1,
+                    "mark key index is duplicated");
+        MKQL_ENSURE(std::find(settings.EqualNullsKeys.begin(), settings.EqualNullsKeys.end(), key) ==
+                        settings.EqualNullsKeys.end(),
+                    "mark key must not use EqualNulls");
+    }
+}
+
+inline TVector<ui32> HashJoinEqualNullsKeys(const TBlockHashJoinSettings& settings) {
+    TVector<ui32> keys = settings.EqualNullsKeys;
+    if (settings.Mark) {
+        keys.insert(keys.end(), settings.MarkKeys.begin(), settings.MarkKeys.end());
+    }
+    return keys;
+}
+
+inline bool IsNullableKeyType(TType* type) {
+    while (type->IsTagged()) {
+        type = AS_TYPE(TTaggedType, type)->GetBaseType();
+    }
+    return type->IsOptional() || type->IsNull();
+}
+
+template <typename TConverter>
+TMarkJoinKeys MakeMarkJoinKeys(const TBlockHashJoinSettings& settings, TSides<TConverter*> converters,
+                               const TSides<TVector<TType*>>& userTypes) {
+    TMarkJoinKeys keys;
+    for (ui32 index = 0; index < settings.MarkKeys.size(); ++index) {
+        const ui32 inputColumn = settings.MarkKeys[index];
+        TSides<ui32> packedColumns;
+        for (ESide side : EachSide) {
+            const auto& innerColumns = converters.SelectSide(side)->GetInnerColumns(inputColumn);
+            MKQL_ENSURE(innerColumns.size() == 1, "mark key must be a single packed column");
+            const auto* layout = converters.SelectSide(side)->GetTupleLayout();
+            const auto it = std::find_if(layout->KeyColumns.begin(), layout->KeyColumns.end(),
+                                         [&](const auto& column) { return column.OriginalColumnIndex == innerColumns.front(); });
+            MKQL_ENSURE(it != layout->KeyColumns.end(), "mark key is not a packed key column");
+            packedColumns.SelectSide(side) = std::distance(layout->KeyColumns.begin(), it);
+        }
+        MKQL_ENSURE(packedColumns.Build == packedColumns.Probe,
+                    "mark key is packed differently on build and probe sides");
+        keys.Columns.push_back(packedColumns.Build);
+        if (IsNullableKeyType(userTypes.Probe[inputColumn])) {
+            keys.ProbeNullable |= 1u << index;
+        }
+        if (IsNullableKeyType(userTypes.Build[inputColumn])) {
+            keys.BuildNullable |= 1u << index;
+        }
+    }
+    return keys;
+}
+
+template <typename TInputTypes, typename TKeyCols>
+void ApplyLeftBuildSwap(bool leftIsBuild, TSides<TInputTypes>& inputTypes, TSides<TKeyCols>& keyColumns,
+                        TDqRenames<ESide>& renames) {
+    if (!leftIsBuild) {
+        return;
+    }
+    std::swap(inputTypes.Build, inputTypes.Probe);
+    std::swap(keyColumns.Build, keyColumns.Probe);
+    for (auto& rename : renames) {
+        rename.Side = OtherSide(rename.Side);
+    }
+}
+
+inline ESide PreservedSideForLeftBuild(bool leftIsBuild) {
+    return leftIsBuild ? ESide::Build : ESide::Probe;
+}
+
+template <typename T>
+TSides<T> SidesForLeftBuild(bool leftIsBuild, T left, T right) {
+    if (leftIsBuild) {
+        return {.Build = std::move(left), .Probe = std::move(right)};
+    }
+    return {.Build = std::move(right), .Probe = std::move(left)};
+}
+
+inline TJoinFilters ParseJoinFiltersForBuildSide(const TComputationNodeFactoryContext& ctx, TCallable& callable,
+                                                 ui32 firstInput, bool leftIsBuild) {
+    TJoinFilters filters = ParseJoinFilters(ctx, callable, firstInput);
+    if (leftIsBuild) {
+        filters.SwapSides();
+    }
+    return filters;
+}
+
+inline TVector<ui32> EqualNullsInputColumns(const TVector<ui32>& equalNullsKeys, const TVector<ui32>& keyColumns) {
+    TVector<ui32> columns;
+    columns.reserve(equalNullsKeys.size());
+    for (ui32 joinKeyIdx : equalNullsKeys) {
+        MKQL_ENSURE(joinKeyIdx < keyColumns.size(), "EqualNulls key index is out of range");
+        columns.push_back(keyColumns[joinKeyIdx]);
+    }
+    return columns;
 }
 
 template <typename TKeyCols, typename TInputTypes>
@@ -1108,7 +1570,7 @@ inline TSides<TVector<TType*>> ForceOptionalOnNullableSide(const TSides<TVector<
     TSides<TVector<TType*>> userTypes;
     for (ESide side : EachSide) {
         for (TType* thisType : itemTypes.SelectSide(side)) {
-            if (kind == EJoinKind::Left && side == nullableSide && !thisType->IsOptional()) {
+            if (kind == EJoinKind::Left && side == nullableSide && !thisType->IsOptional() && !thisType->IsNull()) {
                 userTypes.SelectSide(side).push_back(TOptionalType::Create(thisType, env));
             } else {
                 userTypes.SelectSide(side).push_back(thisType);
@@ -1122,6 +1584,7 @@ template <TPhysicalJoin Join, typename Converter>
 struct TPackedTupleOutputBase : NNonCopyable::TMoveOnly {
     struct Empty {};
     using BuildNullIfNeeded = std::conditional_t<Join.Kind == EJoinKind::Left, TPackResult, Empty>;
+    using MarksIfNeeded = std::conditional_t<Join.Mark, TPackResult, Empty>;
 
     TPackedTupleOutputBase(const TDqRenames<ESide>* renames, TSides<Converter*> converters)
         : Renames_(renames)
@@ -1165,19 +1628,32 @@ struct TPackedTupleOutputBase : NNonCopyable::TMoveOnly {
                         .AppendTuple(tuple, Self.Converters_.SelectSide(Join.Preserved)->GetTupleLayout());
                 }
             }
+
+            void operator()(TSingleTuple tuple, EMarkValue mark) {
+                if constexpr (Join.Mark) {
+                    const auto* layout = Self.Converters_.Build->GetTupleLayout();
+                    const TSingleTuple value{
+                        .PackedData = Self.Marks_.PackedTuples.data() + layout->TotalRowSize * static_cast<ui32>(mark),
+                        .OverflowBegin = Self.Marks_.Overflow.data()};
+                    (*this)(TSides<TSingleTuple>{.Build = value, .Probe = tuple});
+                } else {
+                    Y_UNUSED(tuple, mark);
+                    MKQL_ENSURE(false, "mark value in a join without a mark");
+                }
+            }
         };
         return ConsumeFn{*this};
     }
 
 protected:
     void AssertSizeIsSane() const {
-        if constexpr (LeftSemiOrOnly(Join.Kind)) {
+        if constexpr (Join.OutputsPreservedSideOnly()) {
             MKQL_ENSURE(Output_.SelectSide(Join.NullSupplying()).NTuples == 0,
                         "Left Only and Left Semi join types shouldn't collect any tuples on the non-output side");
         } else if constexpr (Join.Kind == EJoinKind::Left || Join.Kind == EJoinKind::Inner ||
-                             Join.Kind == EJoinKind::Cross) {
+                             Join.Kind == EJoinKind::Cross || Join.Mark) {
             MKQL_ENSURE(Output_.Build.NTuples == Output_.Probe.NTuples,
-                        "Inner, Left and Cross join types must collect same amount of tuples from build and probe");
+                        "Inner, Left, Cross and Mark join types must collect same amount of tuples from build and probe");
         }
     }
 
@@ -1185,6 +1661,7 @@ protected:
     TSides<Converter*> Converters_;
     TSides<TPackResult> Output_;
     BuildNullIfNeeded Nulls_;
+    MarksIfNeeded Marks_;
 };
 
 template <typename JoinType, typename OutputType, typename FlushSink>
@@ -1216,6 +1693,15 @@ EFetchResult RunPackedHashJoinBatch(TComputationContext& ctx, JoinType& join, Ou
     }
     onFlush(output.Flush());
     return EFetchResult::One;
+}
+
+inline NYql::NUdf::TCounter MakeJoinOutputRowsCounter(TComputationContext& ctx) {
+    if (!ctx.CountersProvider) {
+        return {};
+    }
+    // id will be assigned externally in future versions
+    const TString id = TString(Operator_Join) + "0";
+    return ctx.CountersProvider->GetCounter(id, Counter_OutputRows, /*deriv=*/false);
 }
 
 } // namespace NKikimr::NMiniKQL

@@ -2,26 +2,32 @@
 
 #include "yt_wrapper.h"
 
-#include <yql/essentials/utils/log/log.h>
+#include <yt/yql/providers/dq/actors/events/events.h>
+
+#include <yt/yql/providers/dq/common/attrs/attrs.h>
 
 #include <yt/yt/client/api/transaction.h>
-#include <yt/yt/core/ytree/public.h>
+
+#include <yt/yt/core/ytree/convert.h>
+
+#include <library/cpp/yt/string/guid.h>
 
 #include <contrib/ydb/library/actors/core/actor.h>
 #include <contrib/ydb/library/actors/core/actorsystem.h>
 #include <contrib/ydb/library/actors/core/hfunc.h>
 
-#include <library/cpp/yt/string/guid.h>
-#include <library/cpp/yson/node/node_io.h>
+#include <contrib/ydb/library/yql/providers/dq/actors/actor_helpers.h>
+
 #include <library/cpp/svnversion/svnversion.h>
 
-#include <contrib/ydb/library/yql/providers/dq/common/attrs.h>
-#include <contrib/ydb/library/yql/providers/dq/actors/actor_helpers.h>
-#include <contrib/ydb/library/yql/providers/dq/actors/events/events.h>
+#include <library/cpp/yson/node/node_io.h>
+
+#include <yql/essentials/utils/log/log.h>
 
 #include <util/string/builder.h>
-#include <util/system/hostname.h>
+
 #include <util/system/getpid.h>
+#include <util/system/hostname.h>
 
 namespace NYql {
 
@@ -46,7 +52,7 @@ struct TLockRequest: public TActor<TLockRequest> {
         , InfoNodePath(NodePath + "/@")
         , LockNodePath(NodePath + ".lock")
         , Attributes(attributes)
-        , Revision(GetProgramCommitId())
+        , Revision(GetProgramHash())
         , YtWrapper(ytWrapper)
     { }
 
@@ -74,7 +80,7 @@ private:
 
     STRICT_STFUNC(SetAttributesHandler, {
         cFunc(TEvents::TEvPoison::EventType, PassAway);
-        HFunc(TEvSetNodeResponse, OnSetAttribute);
+        HFunc(TEvMultisetAttributesNodeResponse, OnSetAttributes);
     });
 
     TAutoPtr<IEventHandle> AfterRegister(const TActorId& self, const TActorId& parentId) override {
@@ -160,34 +166,28 @@ private:
 
         auto prereqId = Transaction->GetId();
 
-        NYT::NApi::TSetNodeOptions setNodeOptions;
-        setNodeOptions.PrerequisiteTransactionIds.push_back(prereqId);
+        NYT::NApi::TMultisetAttributesNodeOptions options;
+        options.PrerequisiteTransactionIds.push_back(prereqId);
 
-        auto attributesMap = Attributes.AsMap();
-        attributesMap[NCommonAttrs::EPOCH_ATTR] = NYT::TNode(epoch);
-        attributesMap[NCommonAttrs::REVISION_ATTR] = NYT::TNode(Revision);
+        auto attributes = NYT::TNode(Attributes.AsMap());
+        attributes[NCommonAttrs::EPOCH_ATTR] = NYT::TNode(epoch);
+        attributes[NCommonAttrs::REVISION_ATTR] = NYT::TNode(Revision);
 
-        AttributesCount = attributesMap.size();
         Become(&TLockRequest::SetAttributesHandler);
 
-        for (const auto& [k, v]: attributesMap) {
-            Send(YtWrapper, new TEvSetNode(
-                InfoNodePath + k,
-                NYT::NYson::TYsonString(NYT::NodeToYsonString(v)),
-                setNodeOptions));
-        }
+        Send(YtWrapper, new TEvMultisetAttributesNode(
+            InfoNodePath,
+            NYT::NYTree::ConvertToNode(NYT::NYson::TYsonString(NYT::NodeToYsonString(attributes)))->AsMap(),
+            options));
     }
 
-    void OnSetAttribute(TEvSetNodeResponse::TPtr& ev, const TActorContext& ctx) {
+    void OnSetAttributes(TEvMultisetAttributesNodeResponse::TPtr& ev, const TActorContext& ctx)
+    {
         auto result = std::get<0>(*ev->Get());
         if (result.IsOK()) {
-            if (--AttributesCount == 0) {
-                SendBecomeLeader();
-                Finish(result, ctx);
-            }
-        } else {
-            Finish(result, ctx);
+            SendBecomeLeader();
         }
+        Finish(result, ctx);
     }
 
     void GetOrCreateEpoch()
@@ -297,7 +297,6 @@ private:
 
     const TString Revision;
     ui32 Epoch;
-    int AttributesCount = 0;
 
     TActorId YtWrapper;
 };
@@ -320,7 +319,6 @@ public:
         , InfoNodePath(NodePath + "/@")
         , Attributes(NYT::NodeFromYsonString(lockAttributes))
         , Temporary(temporary)
-        , Revision(GetProgramCommitId())
     {
         YQL_CLOG(DEBUG, ProviderDq) << "YT lock actor started"
             << " lock=" << lockName
@@ -364,8 +362,6 @@ private:
         options.Recursive = true;
         options.IgnoreExisting = true;
 
-        TimerCookieHolder.Reset(NActors::ISchedulerCookie::Make2Way());
-
         IEventBase* event = nullptr;
         if (!FollowingMode) {
             YQL_CLOG(DEBUG, ProviderDq) << "TryLock: creating prefix=" << Prefix
@@ -377,9 +373,15 @@ private:
             event = new TEvGetNode(InfoNodePath, NYT::NApi::TGetNodeOptions());
         }
 
-        TActivationContext::Schedule(
-            TDuration::Seconds(5),
-            new IEventHandle(YtWrapper, SelfId(), event, 0), TimerCookieHolder.Get());
+        if (FirstAttempt) {
+            FirstAttempt = false;
+            Send(YtWrapper, event);
+        } else {
+            TimerCookieHolder.Reset(NActors::ISchedulerCookie::Make2Way());
+            TActivationContext::Schedule(
+                TDuration::Seconds(5),
+                new IEventHandle(YtWrapper, SelfId(), event, 0), TimerCookieHolder.Get());
+        }
     }
 
     void OnFollowingForever() {
@@ -493,8 +495,8 @@ private:
     TActorId LockRequestActorId;
     const bool Temporary;
 
-    const TString Revision;
     NActors::TSchedulerCookieHolder TimerCookieHolder;
+    bool FirstAttempt = true;
     bool FollowingMode = false;
 };
 

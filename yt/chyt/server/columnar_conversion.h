@@ -10,9 +10,34 @@
 #include <Columns/ColumnsNumber.h>
 #include <Columns/ColumnString.h>
 
+#include <util/generic/function_ref.h>
+
+#include <optional>
+
 namespace NYT::NClickHouseServer {
 
 ////////////////////////////////////////////////////////////////////////////////
+
+void VisitNullableIntegerYTColumnValues(
+    const NTableClient::IUnversionedColumnarRowBatch::TColumn& ytColumn,
+    TRange<DB::UInt8> filterHint,
+    TFunctionRef<void(std::optional<ui64>)> visitor);
+void VisitNullableStringLikeYTColumnValues(
+    const NTableClient::IUnversionedColumnarRowBatch::TColumn& ytColumn,
+    TRange<DB::UInt8> filterHint,
+    TFunctionRef<void(std::optional<TStringBuf>)> visitor);
+void VisitNullableBooleanYTColumnValues(
+    const NTableClient::IUnversionedColumnarRowBatch::TColumn& ytColumn,
+    TRange<DB::UInt8> filterHint,
+    TFunctionRef<void(std::optional<bool>)> visitor);
+void VisitNullableFloatYTColumnValues(
+    const NTableClient::IUnversionedColumnarRowBatch::TColumn& ytColumn,
+    TRange<DB::UInt8> filterHint,
+    TFunctionRef<void(std::optional<float>)> visitor);
+void VisitNullableDoubleYTColumnValues(
+    const NTableClient::IUnversionedColumnarRowBatch::TColumn& ytColumn,
+    TRange<DB::UInt8> filterHint,
+    TFunctionRef<void(std::optional<double>)> visitor);
 
 DB::ColumnString::MutablePtr ConvertStringLikeYTColumnToCHColumn(
     const NTableClient::IUnversionedColumnarRowBatch::TColumn& ytColumn,

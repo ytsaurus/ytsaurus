@@ -45,8 +45,16 @@ int GetTargetDataCenterInstanceCount(
 }
 
 
+const std::string& GetAllocationYPCluster(const TAllocationRequestPtr& request)
+{
+    return request->Status->YPCluster.empty()
+        ? request->Spec->YPCluster
+        : request->Status->YPCluster;
+}
+
 TBundleControllerInstanceAnnotationsPtr GetBundleControllerInstanceAnnotationsToSet(
     const std::string& bundleName,
+    const std::string& zoneName,
     const std::string& dataCenterName,
     const TAllocationRequestPtr& allocationInfo,
     const TBundleControllerInstanceAnnotationsPtr& bundleControllerAnnotations)
@@ -55,9 +63,10 @@ TBundleControllerInstanceAnnotationsPtr GetBundleControllerInstanceAnnotationsTo
         return {};
     }
     auto result = NYTree::CloneYsonStruct(bundleControllerAnnotations);
-    result->YPCluster = allocationInfo->Spec->YPCluster;
+    result->YPCluster = GetAllocationYPCluster(allocationInfo);
     result->NannyService = allocationInfo->Spec->NannyService;
     result->AllocatedForBundle = bundleName;
+    result->Zone = zoneName;
     result->DataCenter = dataCenterName;
     result->Allocated = true;
     result->DeallocationStrategy = DeallocationStrategyHulkRequest;

@@ -729,14 +729,19 @@ class TestCypressLocks(YTEnvSetup):
         # Must not be crashed YT_LOG_ALERT.
         abort_transaction(tx)
 
-    @authors("babenko", "ignat")
+    @authors("danilalexeev")
     def test_remove_map_subtree_lock(self):
-        set("//tmp/a", {"b": 1})
+        set("//sys/@config/cypress_manager/enable_recursive_node_removal_locking", True)
+        set("//tmp/a", {"b": {"c": 1}})
         tx = start_transaction()
-        lock("//tmp/a/b", mode="exclusive", tx=tx)
-        with raises_yt_error("Cannot take \"exclusive\" lock for node //tmp/a/b since \"exclusive\""
+        lock("//tmp/a/b/c", mode="exclusive", tx=tx)
+        with raises_yt_error("Cannot take \"exclusive\" lock for node //tmp/a/b/c since \"exclusive\""
                              f" lock is taken by concurrent transaction {tx}"):
             remove("//tmp/a")
+        with raises_yt_error('Cannot take "exclusive" lock for node //tmp/a/b/c'):
+            remove("//tmp/a/*")
+        assert get("//tmp/a") == {"b": {"c": 1}}
+        abort_transaction(tx)
 
     @authors("babenko", "ignat")
     def test_exclusive_vs_snapshot_locks1(self):
@@ -1170,8 +1175,9 @@ class TestCypressLocks(YTEnvSetup):
 
         assert get("//tmp/t/@parent_id") == get("//tmp/@id")
 
-    @authors("babenko", "ignat")
+    @authors("danilalexeev")
     def test_remove_locks(self):
+        set("//sys/@config/cypress_manager/enable_recursive_node_removal_locking", True)
         set("//tmp/a", {"b": 1})
 
         tx1 = start_transaction()
@@ -1182,6 +1188,34 @@ class TestCypressLocks(YTEnvSetup):
                              " since \"exclusive\" lock is taken by concurrent "
                              f"transaction {tx1}"):
             remove("//tmp/a", tx=tx2)
+
+        abort_transaction(tx1)
+
+        # Removing an already locked root must still lock its descendants.
+        lock("//tmp/a", mode="exclusive", tx=tx2)
+        remove("//tmp/a", tx=tx2)
+        tx3 = start_transaction()
+        with raises_yt_error('Cannot take "exclusive" lock for node //tmp/a/b'):
+            set("//tmp/a/b", 3, tx=tx3)
+
+        abort_transaction(tx2)
+        set("//tmp/a/b", 3, tx=tx3)
+        commit_transaction(tx3)
+        assert get("//tmp/a/b") == 3
+
+        for remove_path, value in (("//tmp/a", 4), ("//tmp/a/*", 5)):
+            removing_tx = start_transaction()
+            lock("//tmp/a/b", mode="exclusive", tx=removing_tx)
+            remove(remove_path, tx=removing_tx)
+
+            writing_tx = start_transaction()
+            with raises_yt_error('Cannot take "exclusive" lock for node //tmp/a/b'):
+                set("//tmp/a/b", value, tx=writing_tx)
+
+            abort_transaction(removing_tx)
+            set("//tmp/a/b", value, tx=writing_tx)
+            commit_transaction(writing_tx)
+            assert get("//tmp/a/b") == value
 
     @authors("babenko", "ignat")
     def test_map_locks1(self):
@@ -1778,6 +1812,32 @@ class TestCypressLocks(YTEnvSetup):
         create("table", "//tmp/m/t", tx=tx)
 
         assert get("//tmp/m/@cow_cookie") != get("//tmp/m/@cow_cookie", tx=tx)
+
+    @authors("ivpiskarev")
+    def test_pending_locks_acquisition_after_prelock_release_0(self):
+        create("table", "//tmp/t")
+        cell_tag = get("//tmp/t/@native_cell_tag")
+        tx1, tx2 = [start_transaction(replicate_to_master_cell_tags=[cell_tag]) for i in range(2)]
+        set("//tmp/t/@acquire_prelock", {"owning_transaction": tx1, "locking_transaction": tx1, "lock_mode": "exclusive"})
+        lock_id = lock("//tmp/t", mode="exclusive", tx=tx2, waitable=True)["lock_id"]
+        assert get(f"#{lock_id}/@state") == "pending"
+        commit_transaction(tx1)
+        assert get(f"#{lock_id}/@state") == "acquired"
+        commit_transaction(tx2)
+
+    @authors("ivpiskarev")
+    def test_pending_locks_acquisition_after_prelock_release_1(self):
+        create("table", "//tmp/t")
+        cell_tag = get("//tmp/t/@native_cell_tag")
+        tx1, tx2, tx3 = [start_transaction(replicate_to_master_cell_tags=[cell_tag]) for i in range(3)]
+        lock_id1 = lock("//tmp/t", mode="shared", tx=tx2)["lock_id"]
+        lock_id2 = lock("//tmp/t", mode="exclusive", tx=tx1, waitable=True)["lock_id"]
+        assert [get(f"#{lock_id1}/@state"), get(f"#{lock_id2}/@state")] == ["acquired", "pending"]
+        set("//tmp/t/@acquire_prelock", {"owning_transaction": tx3, "locking_transaction": tx3, "lock_mode": "shared"})
+        commit_transaction(tx2)
+        assert get(f"#{lock_id2}/@state") == "pending"
+        commit_transaction(tx3)
+        assert get(f"#{lock_id2}/@state") == "acquired"
 
 
 ##################################################################

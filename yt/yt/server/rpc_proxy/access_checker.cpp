@@ -4,9 +4,9 @@
 #include "config.h"
 #include "dynamic_config_manager.h"
 
-#include <yt/yt/server/lib/rpc_proxy/access_checker.h>
-#include <yt/yt/server/lib/rpc_proxy/proxy_coordinator.h>
-#include <yt/yt/server/lib/rpc_proxy/private.h>
+#include <yt/yt/server/lib/api_service/access_checker.h>
+#include <yt/yt/server/lib/api_service/proxy_coordinator.h>
+#include <yt/yt/server/lib/api_service/private.h>
 
 #include <yt/yt/ytlib/security_client/permission_cache.h>
 

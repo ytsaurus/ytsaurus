@@ -677,10 +677,8 @@ func (e *Encoder) WriteTableRaw(
 	body *bytes.Buffer,
 ) (err error) {
 	call := e.newCall(NewWriteTableParams(path, options))
-	call.YSONValue = body.Bytes()
 	call.DisableRetries = true
-	err = e.do(ctx, call, noopResultDecoder)
-	return
+	return e.writeRaw(ctx, call, body)
 }
 
 func (e *Encoder) WriteFileRaw(
@@ -690,10 +688,20 @@ func (e *Encoder) WriteFileRaw(
 	body *bytes.Buffer,
 ) (err error) {
 	call := e.newCall(NewWriteFileParams(path, options))
-	call.YSONValue = body.Bytes()
 	call.DisableRetries = true
-	err = e.do(ctx, call, noopResultDecoder)
-	return
+	return e.writeRaw(ctx, call, body)
+}
+
+func (e *Encoder) writeRaw(ctx context.Context, call *Call, body *bytes.Buffer) error {
+	w, err := e.InvokeWrite(ctx, call)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(body.Bytes())
+	if closeErr := w.Close(); err == nil {
+		err = closeErr
+	}
+	return err
 }
 
 func (e *Encoder) WriteTable(
@@ -877,23 +885,46 @@ func (e *Encoder) ReadTable(
 	var tableSchema *schema.Schema
 	if options != nil && options.Format != nil {
 		format = options.Format
-		skiffFormat, ok := options.Format.(skiff.Format)
-		if !ok {
-			return nil, xerrors.Errorf("unexpected output format: %+v", format)
-		}
-		tableSchema, err = e.tableSchema(ctx, path)
+		path, tableSchema, err = PrepareSkiffRead(ctx, e, path, format)
 		if err != nil {
 			return nil, err
-		}
-		path, err = ypathWithSkiffColumns(path, skiffFormat)
-		if err != nil {
-			return
 		}
 	}
 	call := e.newCall(NewReadTableParams(path, options))
 	call.Format = format
 	call.TableSchema = tableSchema
 	return e.InvokeReadRow(ctx, call)
+}
+
+func (e *Encoder) ReadTableRaw(
+	ctx context.Context,
+	path ypath.YPath,
+	options *yt.ReadTableOptions,
+) (r io.ReadCloser, err error) {
+	call := e.newCall(NewReadTableParams(path, options))
+	rr := &readTableResponse{}
+	call.OnRspParams = func(params []byte) error {
+		return yson.Unmarshal(params, &rr.params)
+	}
+	rr.ReadCloser, err = e.InvokeRead(ctx, call)
+	if err != nil {
+		return nil, err
+	}
+	return rr, nil
+}
+
+type readTableResponse struct {
+	io.ReadCloser
+	params struct {
+		StartRowIndex *int64 `yson:"start_row_index"`
+	}
+}
+
+func (r *readTableResponse) StartRowIndex() (int64, bool) {
+	if r.params.StartRowIndex == nil {
+		return 0, false
+	}
+	return *r.params.StartRowIndex, true
 }
 
 func (e *Encoder) PartitionTables(
@@ -928,19 +959,45 @@ func (e *Encoder) ReadTablePartition(
 	return e.InvokeReadRow(ctx, call)
 }
 
-func (e *Encoder) tableSchema(ctx context.Context, path ypath.YPath) (*schema.Schema, error) {
+func (e *Encoder) GetTableColumnarStatistics(
+	ctx context.Context,
+	paths []ypath.YPath,
+	options *yt.GetTableColumnarStatisticsOptions,
+) (statistics []yt.ColumnarStatistics, err error) {
+	call := e.newCall(NewGetTableColumnarStatisticsParams(paths, options))
+	err = e.do(ctx, call, GetTableColumnarStatisticsResultDecoder(&statistics))
+	return statistics, err
+}
+
+func PrepareSkiffRead(
+	ctx context.Context,
+	yc yt.CypressClient,
+	path ypath.YPath,
+	format any,
+) (ypath.YPath, *schema.Schema, error) {
+	skiffFormat, ok := format.(skiff.Format)
+	if !ok {
+		return nil, nil, xerrors.Errorf("unexpected output format: %+v", format)
+	}
+
 	var attrs struct {
 		Schema     schema.Schema `yson:"schema"`
 		SchemaMode string        `yson:"schema_mode"`
 	}
-	err := e.GetNode(ctx, path.YPath().Attrs(), &attrs, &yt.GetNodeOptions{Attributes: []string{"schema", "schema_mode"}})
+	err := yc.GetNode(ctx, path.YPath().Attrs(), &attrs, &yt.GetNodeOptions{Attributes: []string{"schema", "schema_mode"}})
 	if err != nil {
-		return nil, xerrors.Errorf("failed to get table schema: %w", err)
+		return nil, nil, xerrors.Errorf("failed to get table schema: %w", err)
 	}
-	if attrs.SchemaMode == "weak" {
-		return nil, nil
+	var tableSchema *schema.Schema
+	if attrs.SchemaMode != "weak" {
+		tableSchema = &attrs.Schema
 	}
-	return &attrs.Schema, nil
+
+	path, err = ypathWithSkiffColumns(path, skiffFormat)
+	if err != nil {
+		return nil, nil, err
+	}
+	return path, tableSchema, nil
 }
 
 func ypathWithSkiffColumns(path ypath.YPath, skiffFormat skiff.Format) (ypath.YPath, error) {

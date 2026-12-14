@@ -3,6 +3,8 @@
 <!-- Before using doc generation tool check readme: yt/yt/flow/yandex/tools/generate_yson_struct_doc/README.md -->
 Source: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/library/cpp/common/spec.h)
 
+V2 can select a time window used to calculate buffer size for each stream. Set `min_duration` smaller than `max_duration` in the input or output buffer settings; those settings also describe the calculation and examples.
+
 #|
 || **Parameter** | **Description** ||
 || `manage_period` | **Type**: [TDuration](./all_yson_structs#TDuration)
@@ -19,7 +21,7 @@ Input buffer settings. ||
 Output buffer settings. ||
 || `enable_v2` | **Type**: `bool`
 **Default value**: `true`
-Enables the v2 buffer-sizing strategy: limit = peak usage + headroom, with a `v2_gain_epochs × demand × epoch` bandwidth-delay-product floor. The `demand × max_duration` cap is raised by announced input backlog or, for a producing output, to an equal share of half `fair_share_pool` because producer epochs do not reveal the downstream acknowledgement period. Demand-backed limits are allocated before speculative output probes. On both sides, Σ(limits) ≤ `fair_share_pool` including other streams' in-flight bytes; `job_limit` remains the per-stream bound. Streams with `job_overrides` remain fully outside the pool as in v1, so worker buffer memory should cover `fair_share_pool` plus the actual in-flight bytes of overridden streams. Enabled by default; set this option to `false` to use the previous v1 formula. ||
+Enables the v2 buffer-sizing strategy: limit = peak usage + headroom, with a `v2_gain_epochs × demand × epoch` bandwidth-delay-product floor. The `demand × buffer-sizing window` cap (`max_duration`, or the automatic window when enabled) is raised by announced input backlog or, for a producing output without automatic window selection, to an equal share of half `fair_share_pool` because producer epochs do not reveal the downstream acknowledgement period. Demand-backed limits are allocated before speculative output probes. On both sides, Σ(limits) ≤ `fair_share_pool` including other streams' in-flight bytes, plus the `job_guarantee` hard minimum of each stream; see `job_limit` for the per-stream bound. Streams with `job_overrides` remain fully outside the pool as in v1, so worker buffer memory should cover `fair_share_pool` plus the number of non-override streams on the side × `job_guarantee` plus the actual in-flight bytes of overridden streams. Enabled by default; set this option to `false` to use the previous v1 formula. ||
 |#
 
 
@@ -44,7 +46,7 @@ Minimum buffer target in units of job epochs, used as a bandwidth-delay-product 
 Whether announced backlog rate contributes to demand. Disable it when a producer systematically overstates its offered rate. Applies only when `enable_v2` is set. ||
 || `v2_floor` | **Type**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
 **Default value**: `2Mi`
-Minimum grant for a stream with backlog; it must fit the largest message. Applies only when `enable_v2` is set. ||
+Minimum grant for a stream with backlog; it must fit the largest message. An oversubscribed `fair_share_pool` may scale the grant down to `job_guarantee`. For a stream without `job_overrides` and without pool contention, the guaranteed minimum is min(max(`v2_floor`, `job_guarantee`), max(`job_limit`, `job_guarantee`)). Applies only when `enable_v2` is set. ||
 || `v2_headroom_growth_factor` | **Type**: `double`
 **Default value**: `2.0`
 Headroom growth factor per management tick while utilization is high. Applies only when `enable_v2` is set. ||
@@ -53,7 +55,10 @@ Headroom growth factor per management tick while utilization is high. Applies on
 Utilization threshold above which headroom grows; below half this value headroom decays. Applies only when `enable_v2` is set. ||
 || `v2_publish_threshold` | **Type**: `double`
 **Default value**: `0.25`
-Suppress a new limit when its relative increase is smaller than this value; decreases are always published. Applies only when `enable_v2` is set. ||
+Suppress a new limit when its relative increase is smaller than this value; decreases are always published. Increases are also published regardless of this value for an explicit `job_overrides` limit, for a limit below `job_guarantee`, and for a stream with backlog whose limit is below `v2_floor`. Applies only when `enable_v2` is set. ||
+|| `enable_orchid_diagnostics` | **Type**: `bool`
+**Default value**: `false`
+Collect per-job and per-stream buffer sizing details on every management tick and input buffer limit recalculation, and expose them in the worker Orchid under `job_tracker/buffer_diagnostics`. Intended for investigating buffer sizing on a live pipeline; disabled by default. ||
 |#
 
 

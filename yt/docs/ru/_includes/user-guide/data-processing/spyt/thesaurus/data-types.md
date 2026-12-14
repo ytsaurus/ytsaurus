@@ -55,7 +55,7 @@
 | boolean              | BooleanType          | BooleanType             |                                                            |
 | string               | StringType           | StringType              |                                                            |
 | binary               | BinaryType           | BinaryType              |                                                            |
-| any/yson             | BinaryType           | YsonType                | `YsonType` — кастомный тип SPYT (см. [раздел ниже](#yson-type)) |
+| any/yson | BinaryType или Variant | YsonType или Variant | Variant доступен при соответствующей настройке или указании типа; см. [YSON как Variant](#yson-as-variant). |
 | int8                 | ByteType             | ByteType                |                                                            |
 | uint8                | ShortType            | ShortType               |                                                            |
 | int16                | ShortType            | ShortType               |                                                            |
@@ -118,6 +118,7 @@
 | Interval64Type       | interval64                                                                    |                        |
 | UInt64Type           | uint64                                                                        |                        |
 | YsonType             | any                                                                           | `YsonType` — кастомный тип SPYT (см. [раздел ниже](#yson-type)) |
+| VariantType | any | Variant верхнего уровня; см. [YSON как Variant](#yson-as-variant). |
 
 ### Переопределение типа через schema_hint { #schema-hint }
 
@@ -154,6 +155,10 @@
 
 Подробнее про устройство временны́х типов в {{product-name}} см. в разделе [Временны́е типы](../../../../../user-guide/storage/data-types.md#temporal_types).
 
+### Приведение UInt64 к Decimal { #uint64-decimal }
+
+Начиная с SPYT 2.12.0 приведение `UInt64Type` к `DecimalType` учитывает беззнаковое значение, в том числе выше `2^63 - 1`. Выбирайте точность и масштаб Decimal так, чтобы результат помещался в целевой тип, и проверяйте границы на используемой версии Spark.
+
 ### YsonType { #yson-type }
 
 `YsonType` — кастомный UDT (User Defined Type), хранящий данные в виде YSON-байтов.
@@ -162,3 +167,18 @@
 - При записи в {{product-name}}: `YsonType` → тип `any`.
 
 Подробнее про работу с `YsonType` см. в разделах [Python API](../../../../../user-guide/data-processing/spyt/API/spyt-python.md) и [Scala API](../../../../../user-guide/data-processing/spyt/API/spyt-scala.md).
+
+### YSON как Spark Variant { #yson-as-variant }
+
+Начиная с Spark 4.0 в SPYT 2.12.0 колонки YSON верхнего уровня можно читать как Spark `Variant`. По умолчанию эта возможность выключена: установите `spark.yt.read.ysonAsVariant.enabled=true` до чтения таблицы. Явная схема или `schema_hint` определяет тип указанной колонки независимо от этой настройки.
+
+```python
+import spyt
+from pyspark.sql import functions as F
+
+spark.conf.set("spark.yt.read.ysonAsVariant.enabled", "true")
+df = spark.read.yt("//path/to/table")  # payload имеет тип YSON в YT
+df.select(F.expr("variant_get(payload, '$.name', 'string')").alias("name")).show()
+```
+
+Поддерживается чтение YSON как Variant через Arrow, если остальные условия Arrow-чтения выполнены. Variant верхнего уровня можно записывать в YT как YSON; запись Variant внутри Spark `struct` не поддерживается. При преобразовании учитывайте различия YSON и Variant, в том числе атрибуты, бинарные строки, NULL и повторяющиеся ключи. Политика повторяющихся ключей задаётся `spark.sql.variant.allowDuplicateKeys`. Проверьте результат на данных с такими значениями перед заменой существующего преобразования.

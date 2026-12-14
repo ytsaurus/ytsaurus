@@ -13,7 +13,11 @@ ENV(
     YT_TESTS_USE_RPC_CLIENT="yes"
 )
 
-SRCS(${MISC_SRCS})
+SRCS(
+    ${MISC_SRCS}
+    # NB(achains): Enable after r21543439
+    # table_reader_timing.cpp
+)
 
 PEERDIR(
     yt/cpp/mapreduce/client

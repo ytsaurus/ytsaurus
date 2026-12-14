@@ -17,7 +17,9 @@ TRuntimeInitContext::TRuntimeInitContext(
     THashMap<TResourceId, IResourcePtr> staticResources,
     NProfiling::TProfiler profiler,
     NHttp::IClientPtr httpClient,
-    NHttp::IClientPtr httpsClient)
+    NHttp::IClientPtr httpsClient,
+    TCallback<IRuntimeContextPtr()> resultHandlerContextProvider,
+    IComputationTracerPtr tracer)
     : Underlying_(std::move(underlying))
     , StateManager_(std::move(stateManager))
     , ComputationId_(std::move(computationId))
@@ -28,6 +30,8 @@ TRuntimeInitContext::TRuntimeInitContext(
     , Profiler_(std::move(profiler))
     , HttpClient_(std::move(httpClient))
     , HttpsClient_(std::move(httpsClient))
+    , Tracer_(std::move(tracer))
+    , ResultHandlerContextProvider_(std::move(resultHandlerContextProvider))
 { }
 
 TFuture<IMutableStateKeyProviderPtr> TRuntimeInitContext::CreateMutableStateKeyProvider(std::function<IStateHolderPtr()> ctor) const
@@ -62,10 +66,12 @@ IRuntimeInitContextPtr TRuntimeInitContext::WithPrefix(TStringBuf prefix) const
         StaticResources_,
         Profiler_,
         HttpClient_,
-        HttpsClient_);
+        HttpsClient_,
+        ResultHandlerContextProvider_,
+        Tracer_);
 }
 
-const std::string& TRuntimeInitContext::GetPrefix() const
+const TStateName& TRuntimeInitContext::GetPrefix() const
 {
     return Underlying_->GetPrefix();
 }
@@ -94,6 +100,11 @@ NProfiling::TProfiler TRuntimeInitContext::GetProfiler() const
     return Profiler_;
 }
 
+IComputationTracerPtr TRuntimeInitContext::GetComputationTracer() const
+{
+    return Tracer_;
+}
+
 NHttp::IClientPtr TRuntimeInitContext::GetHttpClient() const
 {
     if (!HttpClient_) {
@@ -120,12 +131,27 @@ TPartitionId TRuntimeInitContext::GetPartitionId() const
     return PartitionId_;
 }
 
-IExternalStateManagerPtr TRuntimeInitContext::GetExternalStateManagerOrThrow(const std::string& name) const
+void TRuntimeInitContext::RegisterAsyncProcessor(TAsyncProcessorDescriptorPtr descriptor) const
+{
+    // Without a provider the results would have no context, so the processor is rejected at Init.
+    if (!ResultHandlerContextProvider_) {
+        IRuntimeInitContext::RegisterAsyncProcessor(std::move(descriptor));
+        return;
+    }
+    Underlying_->RegisterAsyncProcessor(std::move(descriptor));
+}
+
+IRuntimeContextPtr TRuntimeInitContext::GetResultHandlerContext() const
+{
+    return ResultHandlerContextProvider_();
+}
+
+IExternalStateManagerPtr TRuntimeInitContext::GetExternalStateManagerOrThrow(const TStateName& name) const
 {
     return StateManager_->GetExternalStateManagerOrThrow(name);
 }
 
-IExternalStateJoinerPtr TRuntimeInitContext::GetExternalStateJoinerOrThrow(const std::string& name) const
+IExternalStateJoinerPtr TRuntimeInitContext::GetExternalStateJoinerOrThrow(const TStateName& name) const
 {
     return StateManager_->GetExternalStateJoinerOrThrow(name);
 }

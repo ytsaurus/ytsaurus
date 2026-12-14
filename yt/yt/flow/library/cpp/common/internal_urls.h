@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+#include <string>
 #include <string_view>
 
 namespace NYT::NFlow::NInternalUrls {
@@ -18,6 +20,9 @@ extern const std::string_view VcsCommitUrlPrefix;
 extern const std::string_view VcsRevisionUrlPrefix;
 extern const std::string_view VcsBranchUrlPrefix;
 extern const std::string_view FlowCoreTargetDocUrl;
+
+std::optional<std::string> CommitUrl(std::string_view commitHash);
+std::optional<std::string> RevisionUrl(std::optional<int> revision);
 
 ////////////////////////////////////////////////////////////////////////////////
 

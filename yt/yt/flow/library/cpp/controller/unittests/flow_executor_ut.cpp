@@ -5,14 +5,19 @@
 #include <yt/yt/flow/library/cpp/controller/unittests/mock/persisted_state_manager.h>
 #include <yt/yt/flow/library/cpp/controller/unittests/mock/yt_connector.h>
 
+#include <yt/yt/flow/library/cpp/common/flow_core_build_info.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
+#include <yt/yt/flow/library/cpp/common/internal_urls.h>
 #include <yt/yt/flow/library/cpp/common/process_function.h>
 #include <yt/yt/flow/library/cpp/common/process_function_graph.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
+#include <yt/yt/flow/library/cpp/common/stream_spec_storage_state.h>
 
 #include <yt/yt/flow/library/cpp/common/unittests/mock/time_provider.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
+
+#include <yt/yt/client/tablet_client/public.h>
 
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/concurrency/scheduler_api.h>
@@ -91,6 +96,7 @@ TPipelineSpecPtr MakeGraphPipelineSpec(bool includeRemovedNode)
         addNode("removed");
     }
     spec->Computations["graph"] = computation;
+    spec->Postprocess();
     ResolveProcessFunctionGraphs(spec);
     ValidatePipelineSpec(spec);
     return spec;
@@ -109,11 +115,13 @@ TDynamicPipelineSpecPtr MakeGraphDynamicSpec(TStringBuf nodeId)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-class TFlowExecutorSpecUpdateTest
-    : public ::testing::TestWithParam<bool>
+class TFlowExecutorTest
+    : public ::testing::Test
 {
 protected:
     TActionQueuePtr Queue_;
+    TControllerServiceConfigPtr Config_;
+    TIntrusivePtr<StrictMock<TMockYTConnector>> Connector_;
     const IVersionProviderPtr VersionProvider_ = New<TFakeVersionProvider>();
     const TFlowViewKeeperPtr Keeper_ = New<TFlowViewKeeper>();
     const TFlowStatePtr State_ = New<TFlowState>();
@@ -133,13 +141,14 @@ protected:
         SyncFlowView();
 
         auto controller = New<StrictMock<TSpecUpdateControllerMock>>();
+        EXPECT_CALL(*controller, EnsureIsLeader()).WillRepeatedly(Return());
         EXPECT_CALL(*controller, GetFlowViewKeeper()).WillRepeatedly(Return(Keeper_));
         EXPECT_CALL(*controller, GetNodeInfo()).WillRepeatedly(Return(New<TNodeInfo>()));
         EXPECT_CALL(*controller, GetVersionProvider()).WillRepeatedly(Return(VersionProvider_));
 
-        auto connector = New<StrictMock<TMockYTConnector>>();
-        EXPECT_CALL(*connector, GetClient()).WillRepeatedly(Return(NApi::IClientPtr{}));
-        EXPECT_CALL(*connector, GetPipelinePath()).WillRepeatedly(Return(NYPath::TRichYPath("//pipeline")));
+        Connector_ = New<StrictMock<TMockYTConnector>>();
+        EXPECT_CALL(*Connector_, GetClient()).WillRepeatedly(Return(NApi::IClientPtr{}));
+        EXPECT_CALL(*Connector_, GetPipelinePath()).WillRepeatedly(Return(NYPath::TRichYPath("//pipeline")));
 
         auto stateManager = New<StrictMock<TMockPersistedStateManager>>();
         EXPECT_CALL(*stateManager, RecoverSpec()).WillRepeatedly([this] {
@@ -147,6 +156,12 @@ protected:
         });
         EXPECT_CALL(*stateManager, RecoverDynamicSpec()).WillRepeatedly([this] {
             return CloneYsonStruct(DynamicSpec_);
+        });
+        EXPECT_CALL(*stateManager, RecoverSpecNode()).WillRepeatedly([this] {
+            return ConvertToNode(Spec_);
+        });
+        EXPECT_CALL(*stateManager, RecoverDynamicSpecNode()).WillRepeatedly([this] {
+            return ConvertToNode(DynamicSpec_);
         });
         EXPECT_CALL(*stateManager, RecoverFlowCoreTarget())
             .WillRepeatedly(Return(New<TVersionedFlowCoreTarget>()));
@@ -175,13 +190,13 @@ protected:
             ++PersistCount_;
         });
 
-        auto config = New<TControllerServiceConfig>();
-        config->SetSpecRetryCount = 1;
+        Config_ = New<TControllerServiceConfig>();
+        Config_->SetSpecRetryCount = 1;
         Executor_ = CreateFlowExecutor(
             controller,
             stateManager,
-            connector,
-            config,
+            Connector_,
+            Config_,
             /*orchidRoot*/ nullptr,
             CreateSyncStatusProfiler(),
             Queue_->GetInvoker());
@@ -198,7 +213,43 @@ protected:
         State_->ExecutionSpec->DynamicPipelineSpec = DynamicSpec_;
         Keeper_->Init(State_, New<TFlowEphemeralState>(), Spec_, DynamicSpec_);
     }
+};
 
+TEST_F(TFlowExecutorTest, PatchRecordsAuthenticatedUserAndControllerRevision)
+{
+    WaitFor(BIND([this] {
+        auto argument = ConvertToNode(TYsonStringBuf(R"({set_path="/x";set_value=1;comment=reason;})"));
+        argument->AsMap()->AddChild("expected_version", ConvertToNode(DynamicSpec_->GetVersion()));
+        auto result = ConvertTo<IMapNodePtr>(Executor_->Execute(
+            "patch-pipeline-dynamic-spec",
+            ConvertToYsonString(argument),
+            "alice"));
+
+        auto select = ConvertToNode(TYsonStringBuf("{}"));
+        select->AsMap()->AddChild("patch", ConvertToNode(result->GetChildValueOrThrow<TVersion>("patch_id")));
+        auto patches = ConvertTo<IMapNodePtr>(Executor_->Execute(
+            "get-pipeline-dynamic-spec-patches",
+            ConvertToYsonString(select),
+            "bob"));
+        auto records = patches->GetChildOrThrow("patches")->AsList();
+        ASSERT_EQ(records->GetChildCount(), 1);
+        auto patch = records->GetChildOrThrow(0)->AsMap();
+        EXPECT_EQ(patch->GetChildValueOrThrow<std::string>("author"), "alice");
+        EXPECT_EQ(patch->GetChildValueOrDefault<std::optional<std::string>>("commit_url", std::nullopt),
+            NInternalUrls::CommitUrl(GetFlowCoreBuildInfo()->CommitHash));
+        EXPECT_FALSE(patch->FindChild("revision"));
+        EXPECT_EQ(patch->GetChildValueOrDefault<std::optional<std::string>>("revision_url", std::nullopt),
+            NInternalUrls::RevisionUrl(GetFlowCoreBuildInfo()->BaseSvnRevision));
+    }).AsyncVia(Queue_->GetInvoker())
+            .Run())
+        .ThrowOnError();
+}
+
+class TFlowExecutorSpecUpdateTest
+    : public TFlowExecutorTest
+    , public ::testing::WithParamInterface<bool>
+{
+protected:
     void UpdateDynamicSpec(const TDynamicPipelineSpecPtr& spec)
     {
         if (GetParam()) {
@@ -267,14 +318,175 @@ protected:
     }
 };
 
+TEST_P(TFlowExecutorSpecUpdateTest, SupportedFeaturesWithoutFlowView)
+{
+    WaitFor(BIND([this] {
+        Keeper_->Reset();
+        const auto argument = TYsonString(TStringBuf("{}"));
+        auto commands = ConvertTo<std::vector<std::string>>(Executor_->Execute("list", argument, "alice"));
+        EXPECT_THAT(commands, ::testing::Contains("get-supported-features"));
+        auto features = ConvertTo<std::vector<std::string>>(Executor_->Execute("get-supported-features", argument, "alice"));
+        EXPECT_THAT(features, ::testing::ElementsAre("dynamic_spec_patches", "spec_update_without_stop"));
+        auto permission = ConvertTo<IMapNodePtr>(Executor_->Execute(
+            "get-command-required-permission",
+            TYsonString(TStringBuf("{command=get-supported-features;}")),
+            "alice"));
+        EXPECT_EQ(permission->GetChildValueOrThrow<EPermission>("permission"), EPermission::Read);
+        EXPECT_EQ(PersistCount_, 0);
+    }).AsyncVia(Queue_->GetInvoker())
+            .Run())
+        .ThrowOnError();
+}
+
+TEST_P(TFlowExecutorSpecUpdateTest, FailedMessageActionsUseExistingRetryBudget)
+{
+    WaitFor(BIND([this] {
+        Config_->SetSpecRetryCount = 2;
+        Config_->SetSpecRetryPeriod = TDuration::Zero();
+        EXPECT_CALL(*Connector_, StartTransaction(NTransactionClient::ETransactionType::Tablet, _))
+            .Times(2)
+            .WillRepeatedly(Return(MakeFuture<NApi::ITransactionPtr>(TError(
+                NTabletClient::EErrorCode::TransactionLockConflict,
+                "Row lock conflict"))));
+        EXPECT_THROW_THAT(
+            Executor_->Execute(
+                "discard-failed-message",
+                TYsonString(TStringBuf(R"({computation_id=capture;stream_id=input;key=[7u];message_id="id";})")),
+                "alice"),
+            HasSubstr("Row lock conflict"));
+    }).AsyncVia(Queue_->GetInvoker())
+            .Run()
+            .WithTimeout(TDuration::Seconds(20)))
+        .ThrowOnError();
+}
+
+TEST_P(TFlowExecutorSpecUpdateTest, FailedMessageActionsDoNotBlockDynamicSpecUpdate)
+{
+    WaitFor(BIND([this] {
+        UpdateStreamSpecStorageState(
+            State_->ExecutionSpec->StreamSpecStorageState,
+            *Spec_->GetValue(),
+            New<TFakeTimeProvider>(),
+            VersionProvider_);
+
+        for (bool repair : {true, false}) {
+            SyncFlowView();
+            const auto initialPersistCount = PersistCount_;
+            auto transactionStarted = NewPromise<void>();
+            auto transaction = NewPromise<NApi::ITransactionPtr>();
+            EXPECT_CALL(*Connector_, StartTransaction(NTransactionClient::ETransactionType::Tablet, _))
+                .WillOnce([&] (auto, const auto&) {
+                    transactionStarted.Set();
+                    return transaction.ToFuture();
+                });
+
+            auto action = BIND([this, repair] {
+                Executor_->Execute(
+                    repair ? "repair-failed-message" : "discard-failed-message",
+                    TYsonString(TStringBuf(repair
+                            ? R"({computation_id=graph;stream_id=input;key=[7u];message_id="id";payload={key=7u;};})"
+                            : R"({computation_id=graph;stream_id=input;key=[7u];message_id="id";})")),
+                    "alice");
+            }).AsyncVia(Queue_->GetInvoker())
+                .Run();
+            WaitFor(transactionStarted.ToFuture().WithTimeout(TDuration::Seconds(5)))
+                .ThrowOnError();
+
+            auto update = BIND([this, repair] {
+                UpdateDynamicSpec(MakeGraphDynamicSpec(repair ? "retained" : "removed"));
+            }).AsyncVia(Queue_->GetInvoker())
+                .Run();
+            auto updateError = WaitFor(update.WithTimeout(TDuration::Seconds(5)));
+            transaction.Set(TError("Test transaction stopped"));
+
+            EXPECT_TRUE(updateError.IsOK()) << ToString(updateError);
+            auto actionError = WaitFor(action.WithTimeout(TDuration::Seconds(5)));
+            EXPECT_THAT(ToString(actionError), HasSubstr("Test transaction stopped"));
+            EXPECT_EQ(PersistCount_, initialPersistCount + 1);
+        }
+    }).AsyncVia(Queue_->GetInvoker())
+            .Run()
+            .WithTimeout(TDuration::Seconds(20)))
+        .ThrowOnError();
+}
+
 TEST_P(TFlowExecutorSpecUpdateTest, DynamicUpdateRevalidatesAfterStaticUpdate)
 {
     RunConcurrentUpdates(/*staticFirst*/ true);
 }
 
+TEST_P(TFlowExecutorSpecUpdateTest, RemovePipelineSpecPreservesVersionAndStateGuards)
+{
+    WaitFor(BIND([this] {
+        State_->ExecutionSpec->PipelineState->TrySetValue(EPipelineState::Paused, VersionProvider_);
+        SyncFlowView();
+        auto version = Spec_->GetVersion();
+        TRemovePipelineSpecArg argument;
+        argument.Path = "/computations/graph/processing_function_parameters/graph/nodes/removed";
+        argument.ExpectedVersion = TVersion(version.Underlying() + 1);
+        argument.Force = true;
+        auto remove = [&] {
+            return ConvertTo<TSetPipelineSpecResult>(Executor_->Execute(
+                "remove-pipeline-spec",
+                ConvertToYsonString(argument),
+                "alice"));
+        };
+
+        EXPECT_THROW_THAT(remove(), HasSubstr("Spec version mismatch"));
+        argument.ExpectedVersion = version;
+        argument.Force = false;
+        EXPECT_THROW_THAT(remove(), HasSubstr("stop the pipeline"));
+        EXPECT_EQ(PersistCount_, 0);
+
+        argument.Force = true;
+        auto result = remove();
+        EXPECT_GT(result.Version, version);
+        EXPECT_EQ(result.Version, Spec_->GetVersion());
+        EXPECT_EQ(PersistCount_, 1);
+        EXPECT_TRUE(AreNodesEqual(
+            ConvertToNode(Spec_->GetValue()),
+            ConvertToNode(MakeGraphPipelineSpec(/*includeRemovedNode*/ false))));
+
+        argument.ExpectedVersion.reset();
+        EXPECT_THROW(remove(), TErrorException);
+        EXPECT_EQ(PersistCount_, 1);
+        EXPECT_EQ(Spec_->GetVersion(), result.Version);
+
+        auto permission = ConvertTo<IMapNodePtr>(Executor_->Execute(
+            "get-command-required-permission",
+            TYsonString(TStringBuf("{command=remove-pipeline-spec;}")),
+            "alice"));
+        EXPECT_EQ(permission->GetChildValueOrThrow<EPermission>("permission"), EPermission::Write);
+    }).AsyncVia(Queue_->GetInvoker())
+            .Run())
+        .ThrowOnError();
+}
+
 TEST_P(TFlowExecutorSpecUpdateTest, StaticUpdateRevalidatesAfterDynamicUpdate)
 {
     RunConcurrentUpdates(/*staticFirst*/ false);
+}
+
+TEST_P(TFlowExecutorSpecUpdateTest, PagedTimerStoreBackend)
+{
+    WaitFor(BIND([this] {
+        auto spec = MakeGraphPipelineSpec(/*includeRemovedNode*/ true);
+        spec->Computations["graph"]->TimerStoreBackend = ETimerStoreBackend::Paged;
+        if (GetParam()) {
+            TSetPipelineSpecsArg argument;
+            argument.Spec = ConvertToNode(spec);
+            Executor_->SetPipelineSpecs(argument);
+        } else {
+            TSetPipelineSpecArg argument;
+            argument.Spec = ConvertToNode(spec);
+            Executor_->SetPipelineSpec(argument);
+        }
+        EXPECT_EQ(PersistCount_, 1);
+        EXPECT_EQ(Spec_->GetValue()->Computations["graph"]->TimerStoreBackend, ETimerStoreBackend::Paged);
+    }).AsyncVia(Queue_->GetInvoker())
+            .Run()
+            .WithTimeout(TDuration::Seconds(20)))
+        .ThrowOnError();
 }
 
 INSTANTIATE_TEST_SUITE_P(

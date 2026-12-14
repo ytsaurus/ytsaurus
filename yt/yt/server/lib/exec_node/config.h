@@ -12,6 +12,8 @@
 
 #include <yt/yt/library/nbd/config.h>
 
+#include <yt/yt/library/nbd/chunk/public.h>
+
 #include <yt/yt/library/dns_over_rpc/client/config.h>
 
 #include <yt/yt/library/gpu/config.h>
@@ -248,6 +250,7 @@ struct TLayerCacheDynamicConfig
     //! For testing.
     std::optional<TDuration> DelayAfterLayerImported;
 
+    //! Node-wide limit on layer imports running concurrently across all locations.
     int LayerImportConcurrency;
 
     bool EnableAsyncLayerRemoval;
@@ -368,6 +371,7 @@ struct TControllerAgentConnectorDynamicConfig
     bool ResendFullJobInfo;
 
     bool OmitDataStatisticsFromYson;
+    bool CompactJobStatistics;
 
     REGISTER_YSON_STRUCT(TControllerAgentConnectorDynamicConfig);
 
@@ -397,7 +401,11 @@ struct TChunkCacheDynamicConfig
 {
     bool TestCacheLocationDisabling;
 
+    // TODO(dann239): Move these into exec node cache location config.
     bool TestDisableOnOutOfDiskSpace;
+    bool EnablePendingDownloadsTracker;
+    bool EnforceCacheQuota;
+    i64 DiskSpaceGapBytes;
 
     REGISTER_YSON_STRUCT(TChunkCacheDynamicConfig);
 
@@ -598,6 +606,9 @@ struct TJobCommonConfig
 
     std::optional<TDuration> JobPrepareTimeLimit;
 
+    //! Job container host name is <pattern>.<node address>; supports $(SlotIndex).
+    std::string JobHostNamePrefixPattern;
+
     //! This option is used for testing purposes only.
     //! Adds inner errors for failed jobs.
     bool TestJobErrorTruncation;
@@ -662,6 +673,22 @@ DEFINE_REFCOUNTED_TYPE(TAllocationConfig)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TJobControllerTestingConfig
+    : public NYTree::TYsonStruct
+{
+    std::optional<TDuration> ResourceAcquisitionDelay;
+
+    bool ReleaseJobCleanupDelays;
+
+    REGISTER_YSON_STRUCT(TJobControllerTestingConfig);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TJobControllerTestingConfig)
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct TJobControllerDynamicConfig
     : public NYTree::TYsonStruct
 {
@@ -695,9 +722,7 @@ struct TJobControllerDynamicConfig
 
     bool ProfileJobProxyProcessExit;
 
-    //! This option is used for testing purposes only.
-    //! Adds delay before starting a job.
-    std::optional<TDuration> TestResourceAcquisitionDelay;
+    TJobControllerTestingConfigPtr Testing;
 
     TAllocationConfigPtr Allocation;
 
@@ -734,6 +759,9 @@ struct TNbdConfig
     TNbdClientConfigPtr Client;
     NNbd::TNbdServerConfigPtr Server;
     i64 BlockCacheCompressedDataCapacity;
+
+    //! Optional write-back cache for each chunk-backed RW NBD device.
+    NNbd::NChunk::TPageCacheConfigPtr PageCache;
 
     REGISTER_YSON_STRUCT(TNbdConfig);
 

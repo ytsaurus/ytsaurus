@@ -8,9 +8,9 @@ namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-ICompanionStateAdapterPtr IJobInitContext::CreateCompanionStateAdapter(TStringBuf name) const
+ICompanionStateAdapterPtr IJobInitContext::CreateCompanionStateAdapter(const TStateName& name) const
 {
-    auto context = WithPrefix(name);
+    auto context = WithPrefix(name.Underlying());
     auto manager = context->GetExternalStateManagerOrThrow(context->GetPrefix());
     auto adapter = manager->CreateCompanionAdapter(context->GetPrefix());
     THROW_ERROR_EXCEPTION_UNLESS(adapter,
@@ -20,9 +20,9 @@ ICompanionStateAdapterPtr IJobInitContext::CreateCompanionStateAdapter(TStringBu
     return adapter;
 }
 
-ICompanionStateAdapterPtr IJobInitContext::CreateJoinedCompanionStateAdapter(TStringBuf name) const
+ICompanionStateAdapterPtr IJobInitContext::CreateJoinedCompanionStateAdapter(const TStateName& name) const
 {
-    auto context = WithPrefix(name);
+    auto context = WithPrefix(name.Underlying());
     auto joiner = context->GetExternalStateJoinerOrThrow(context->GetPrefix());
     auto adapter = joiner->CreateCompanionAdapter(context->GetPrefix());
     THROW_ERROR_EXCEPTION_UNLESS(adapter,
@@ -30,6 +30,12 @@ ICompanionStateAdapterPtr IJobInitContext::CreateJoinedCompanionStateAdapter(TSt
         context->GetPrefix())
         .With("joiner_class", TypeName(*joiner));
     return adapter;
+}
+
+void IJobInitContext::RegisterAsyncProcessor(TAsyncProcessorDescriptorPtr descriptor) const
+{
+    THROW_ERROR_EXCEPTION("Async processors are not supported by this computation")
+        .With("async_processor", descriptor->Name);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
