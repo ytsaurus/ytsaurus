@@ -305,6 +305,13 @@ There are a number of restrictions on changing the schema:
   yt.get("//home/tutorial/links_sorted_schematized/@schema")
   ```
 
+- C++
+
+  ```c++
+  auto schema = client->Get("//home/tutorial/links_sorted_schematized/@schema");
+  Cout << schema << Endl;
+  ```
+
 ### Creating a table with a schema
 
 
