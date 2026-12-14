@@ -4529,6 +4529,37 @@ class TestRootVolumeReuseInAllocation(_TestVolumeReuseInAllocationBase):
     }
 
     @authors("pogorelov")
+    @pytest.mark.parametrize("abort_operation", [False, True])
+    def test_porto_place_cleanup_at_allocation_finish(self, abort_operation):
+        op = run_test_vanilla(
+            with_breakpoint("BREAKPOINT"),
+            spec={
+                "enable_multiple_jobs_in_allocation": False,
+            },
+            task_patch={
+                "layer_paths": [ROOTFS_LAYER_PATH],
+            },
+        )
+        job_id, = wait_breakpoint(op, job_count=1)
+        allocation_id = get_allocation_id_from_job_id(job_id)
+        node, = ls("//sys/cluster_nodes")
+        holder_path = f"//sys/cluster_nodes/{node}/orchid/exec_node/job_resource_manager/resource_holders/{allocation_id}"
+        assert exists(holder_path)
+
+        location = self.Env.configs["node"][0]["exec_node"]["slot_manager"]["locations"][0]
+        marker = Path(location["path"]) / "0" / "porto_place" / "allocation_cleanup_marker"
+        marker.write_text("workspace data")
+
+        if abort_operation:
+            op.abort(wait_until_finished=True)
+        else:
+            release_breakpoint(job_id=job_id)
+            op.track()
+
+        wait(lambda: not exists(holder_path))
+        assert not marker.exists()
+
+    @authors("pogorelov")
     def test_root_volume_reused_with_allow_reusing(self):
         create("table", "//tmp/t_in", attributes={"replication_factor": 1})
         create("table", "//tmp/t_out", attributes={"replication_factor": 1})
