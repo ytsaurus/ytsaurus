@@ -305,6 +305,17 @@ template <class TBase>
 TCompanionResponsePtr TCompanionComputationBaseAdapter<TBase>::DoProcessWithCompanion(
     const TCompanionProcessRequestPtr& request)
 {
+    if (CompanionInfo_->SupportsThrottlerCallbacks) {
+        request->NoThrottlers = this->GetDynamicContext()->Throttlers.empty();
+        if (!request->NoThrottlers) {
+            request->OpenThrottlerAttempt = BIND(
+                &TCompanionManager::OpenThrottlerAttempt,
+                CompanionManager_,
+                this->GetJobId(),
+                CompanionClient_,
+                this->GetThrottlerFactory());
+        }
+    }
     auto response = ProcessWithCompanionHealing(
         CompanionClient_,
         request,

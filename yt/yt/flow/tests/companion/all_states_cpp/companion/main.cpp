@@ -15,6 +15,8 @@
 #include <yt/yt/library/profiling/sensor.h>
 
 #include <yt/yt/core/concurrency/delayed_executor.h>
+#include <yt/yt/core/concurrency/scheduler_api.h>
+#include <yt/yt/core/concurrency/throughput_throttler.h>
 
 #include <util/string/hex.h>
 
@@ -127,6 +129,73 @@ private:
     TMutableStateKeyClient<TSimpleExternalState> External_;
     TJoinedStateKeyClient<TSimpleExternalState> TagMetadata_;
     NProfiling::TCounter ProcessedMessages_;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TThrottledFunction
+    : public IProcessFunction
+{
+public:
+    void Init(const IRuntimeInitContextPtr& context) override
+    {
+        Source_ = context->GetComputationId() == TComputationId("quota-reader");
+    }
+
+    void ProcessMessage(
+        const TInputMessageConstPtr& message,
+        const IOutputCollectorPtr& output,
+        const IRuntimeContextPtr& context) override
+    {
+        ++InvocationCount_;
+        auto word = GetColumnValue<std::string>(message, "word");
+        if (!Shared_) {
+            Shared_ = context->GetThrottlerOrThrow(TThrottlerId("shared"));
+            Api_ = context->GetThrottlerOrThrow(TThrottlerId("api"));
+        }
+
+        // The worker has already charged one shared unit for this input row.
+        NConcurrency::WaitFor(Shared_->Throttle(1))
+            .ThrowOnError();
+
+        auto started = TInstant::Now();
+        auto current = context->TryGetThrottler(TThrottlerId("api"));
+        if (word == "removed") {
+            THROW_ERROR_EXCEPTION_IF(current, "Removed throttler is still visible");
+            auto error = NConcurrency::WaitFor(Api_->Throttle(1));
+            THROW_ERROR_EXCEPTION_IF(error.IsOK(), "Saved handle admitted a request after removal");
+        } else {
+            THROW_ERROR_EXCEPTION_UNLESS(current, "Missing configured throttler");
+            i64 amount = 1;
+            if (Source_ && word == "slow") {
+                amount = 14;
+            } else if (word == "restarted") {
+                // Make each recovered job's admission larger than all its earlier API requests combined.
+                amount = 100;
+            }
+            NConcurrency::WaitFor(Api_->Throttle(amount))
+                .ThrowOnError();
+        }
+
+        auto builder = context->MakeOutputMessageBuilder();
+        builder.Payload().Set<std::string>(word, "word");
+        if (Source_) {
+            builder.Payload().Set<i64>(InvocationCount_, "source_count");
+            builder.Payload().Set<i64>((TInstant::Now() - started).MilliSeconds(), "wait_ms");
+        } else {
+            builder.Payload().Set<i64>(GetColumnValue<i64>(message, "source_count"), "source_count");
+            builder.Payload().Set<i64>(GetColumnValue<i64>(message, "wait_ms"), "wait_ms");
+            builder.Payload().Set<i64>(InvocationCount_, "transform_count");
+            builder.Payload().Set<i64>(static_cast<i64>(GetPID()), "pid");
+        }
+        output->AddMessage(builder.Finish());
+    }
+
+private:
+    bool Source_ = false;
+    i64 InvocationCount_ = 0;
+    NConcurrency::IThroughputThrottlerPtr Shared_;
+    NConcurrency::IThroughputThrottlerPtr Api_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -300,6 +369,8 @@ int main(int argc, const char** argv)
     NYT::NFlow::NCompanionServer::TPipeline pipeline;
     pipeline.AddSource<TStatefulSourceFunction>("reader");
     pipeline.AddTransform<TWordCountAllStatesFunction>("counter");
+    pipeline.AddSource<TThrottledFunction>("quota-reader");
+    pipeline.AddTransform<TThrottledFunction>("quota-transform");
     pipeline.AddTransform<TAlignmentWatermarkProbeFunction>("probe");
     pipeline.AddTransform<TStateMigrationCounter>("state-migration-counter");
     pipeline.AddTransform<TStateMigrationMapCounter>("state-migration-map-counter");

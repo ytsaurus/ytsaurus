@@ -152,17 +152,24 @@ The ID must be declared in `dynamic_spec/throttlers`. Both fields may be set at 
 
 ### Manual: `GetThrottlerOrThrow(id)` from user code {#manual}
 
-If automatic throttling on the input batch isn’t enough — for example, if you need a rate limit for each external request — a process function gets the throttler from `IRuntimeContext`. `context->GetThrottlerOrThrow(id)` returns `IThroughputThrottlerPtr`, the standard YT throttler. Call `Throttle(amount)` on it and wait for the result. `GetThrottlerOrThrow` throws if the id isn’t declared in `throttlers`; `context->TryGetThrottler(id)` returns `nullptr` instead — useful when declaring a throttler in `dynamic_spec` enables throttling for the matching entity, such as one throttler per model or external service.
+Manual quota requests are available only in C++. During batch processing, request quota in the worker or in a [C++ companion](../../../flow/cpp/companion.md#throttlers). For example, before each external API call, request one unit from `external_api_quota` and wait for admission.
 
-The returned pointer stays stable for the entire life of the Job: the factory replaces the internal client during `Reconfigure`, so a process function can store it in `Init` and keep using it without re-fetching. This does not apply to a `nullptr` from `TryGetThrottler`: it only means "not declared right now", and once the throttler is added to `dynamic_spec` you have to query it again.
+```cpp
+auto throttler = context->GetThrottlerOrThrow(TThrottlerId("external_api_quota"));
+WaitFor(throttler->Throttle(1)).ThrowOnError();
+```
+
+In a C++ companion, each call accepts an `amount` from `0` to `UINT32_MAX` inclusive. The worker also checks the [balance limits](../../../flow/cpp/companion.md#throttlers) before applying the operation.
+
+If the same job also uses this name for automatic input throttling, both requests charge the same client and quota class. The manual call consumes additional quota.
+
+You can save the returned `IThroughputThrottlerPtr` across batches of the same job. It follows changes to the limit and mode. While the name is absent from `dynamic_spec/throttlers`, operations on a saved handle fail, `GetThrottlerOrThrow` throws and `TryGetThrottler` returns `nullptr`. After the name is added again, the saved handle works again. If you got `nullptr`, repeat the lookup.
 
 In Adaptive mode, `TryAcquire(amount)` charges the entire request when the queue is empty and the worker has any positive credit under a valid grant. With one unit available, `TryAcquire(100)` succeeds and leaves a debt of 99 units. `TryAcquireAvailable(amount)` takes up to the requested amount in whole units, so the same call would take one unit. Both methods yield to queued batches. The worker reports the unserved amount on its next heartbeat. Use `Throttle(amount)` to wait for quota and share it by class weight.
 
 `Acquire(amount)` charges the worker immediately, even before its first grant or at a zero rate. `Release(amount)` repays the shared debt and makes any remaining credit available up to the current bucket capacity. With no valid grant, a refund can only repay debt.
 
 `GetAvailable()` returns the worker’s signed balance in whole units, rounded toward zero. `IsOverdraft()` tests whether the balance is zero or negative, including fractional debt. `GetQueueTotalAmount()` counts the units queued by this job. `GetEstimatedOverdraftDuration()` divides that amount by the worker’s current rate. It returns zero for an empty queue with a positive rate and `TDuration::Max()` without a positive, valid grant. These queries do not initiate a quota request.
-
-Right now, this mechanism is supported only in C++.
 
 ## Monitoring {#monitoring}
 

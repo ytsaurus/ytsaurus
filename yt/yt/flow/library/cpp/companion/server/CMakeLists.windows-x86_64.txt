@@ -33,6 +33,7 @@ target_link_libraries(cpp-companion-server PUBLIC
 )
 
 target_sources(cpp-companion-server PRIVATE
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/companion/server/batch_callbacks.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/companion/server/codec.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/companion/server/companion_main.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/companion/server/companion_service.cpp

@@ -112,7 +112,8 @@ public:
         const TDynamicComputationSpecPtr& dynamicSpec,
         NProto::NCompanion::TResponseData* data,
         const std::vector<TSharedRef>& requestAttachments,
-        std::vector<TSharedRef>* responseAttachments);
+        std::vector<TSharedRef>* responseAttachments,
+        TBatchCallbacksPtr callbacks = {});
 
 private:
     friend class TJobRegistry;
@@ -158,10 +159,14 @@ private:
     IBatchProcessFunctionPtr BatchFunction_;
     //! Per-job runtime context, reused for batches without a stream override.
     TCompanionRuntimeContextPtr RuntimeContext_;
+    const TThrottlerBindingPtr ThrottlerBinding_ = std::make_shared<TAtomicObject<TThrottlerAttempt>>();
 
     bool CanReconfigure(const TJob& other) const;
 
     [[nodiscard]] bool EnsureInitialized();
+    TCompanionRuntimeContextPtr CreateRuntimeContext(
+        const TStreamSpecsPtr& streamSpecs,
+        NYTree::TYsonStructPtr parameters = nullptr) const;
     std::optional<THashMap<TResourceId, IResourcePtr>> AcquireRequiredResources() const;
     static void ProfileStates(
         const TStateMetricsMap& summaries,

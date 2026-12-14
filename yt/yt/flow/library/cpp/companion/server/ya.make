@@ -3,6 +3,7 @@ LIBRARY()
 INCLUDE(${ARCADIA_ROOT}/yt/yt/flow/flow.make.inc)
 
 SRCS(
+    batch_callbacks.cpp
     codec.cpp
     companion_main.cpp
     companion_service.cpp
