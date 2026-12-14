@@ -3158,10 +3158,6 @@ void TJob::Cleanup()
         }
     }
 
-    if (IsEvicted()) {
-        ResourceHolder_->ReleaseBaseResources();
-    }
-
     ResourceHolder_.Reset();
 
     if (UseJobInputCache_.load()) {

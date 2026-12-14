@@ -124,8 +124,6 @@ public:
         EResourcesConsumerType resourceConsumerType,
         const NClusterNode::TJobResources& jobResources);
 
-    void OnResourcesTransferred();
-
 protected:
     TResourceHolderPtr ResourceHolder_;
 };
