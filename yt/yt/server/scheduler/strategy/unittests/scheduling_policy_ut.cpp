@@ -718,14 +718,14 @@ TEST_P(TDefaultGpuFullHostTest, UsesEffectiveSchedulingSegment)
     resources.SetCpu(1);
     resources.SetMemory(1);
     resources.SetGpu(gpuDemand);
-    auto strategyHost = CreateTestStrategyHost(CreateTestExecNodeList(1, resources));
+    auto strategyHost = CreateTestStrategyHost(CreateTestExecNodeList(/*count*/ 1, resources));
     InitializeTestSchedulingPolicy(strategyHost);
     auto rootElement = CreateTestRootElement(strategyHost.Get());
     auto operation = New<TOperationStrategyHostMock>(TJobResourcesWithQuotaList{resources});
     auto spec = New<TStrategyOperationSpec>();
     spec->IsGang = true;
     spec->SchedulingSegment = specifiedSegment;
-    auto element = CreateTestOperationElement(strategyHost.Get(), operation, rootElement.Get(), nullptr, spec);
+    auto element = CreateTestOperationElement(strategyHost.Get(), operation, rootElement.Get(), /*runtimeParameters*/ nullptr, spec);
     DoFairShareUpdate(strategyHost.Get(), rootElement);
     SchedulingPolicy_->OnOperationMaterialized(element.Get(), /*revivedFromSnapshot*/ false)
         .ThrowOnError();
@@ -769,7 +769,7 @@ TEST_P(TFullHostDiskAccountingTest, UsesAllocationDemandForDiskAccounting)
     nodeResources.SetGpu(4);
     nodeResources.DiskQuota() = CreateDiskQuota(100_MB);
 
-    auto nodes = CreateTestExecNodeList(1, nodeResources);
+    auto nodes = CreateTestExecNodeList(/*count*/ 1, nodeResources);
     const auto& node = nodes.front();
     node->DiskResources().DiskLocationResources.front().Usage = 80_MB;
     auto strategyHost = CreateTestStrategyHost(nodes);
@@ -786,7 +786,6 @@ TEST_P(TFullHostDiskAccountingTest, UsesAllocationDemandForDiskAccounting)
     auto operationElement = CreateTestOperationElement(strategyHost.Get(), operation, rootElement.Get());
     auto treeSnapshot = DoFairShareUpdate(strategyHost.Get(), rootElement);
 
-    // Whole-host allocations ignore stale disk usage; smaller allocations must fit the free space.
     bool fullHost = allocationGpuCount == 4;
     bool canSchedule = fullHost || diskRequest <= static_cast<i64>(20_MB);
     auto& controller = operation->GetSchedulingOperationController();
