@@ -5,7 +5,8 @@ from yt_helpers import profiler_factory
 from yt_commands import (
     wait, ls, get, set, exists, create_dynamic_table, set_node_decommissioned,
     disable_tablet_cells_on_node, get_driver, get_cluster_drivers, print_debug,
-    remove, insert_rows, write_hunks, build_snapshot, enable_tablet_cells_on_node, alter_table
+    remove, insert_rows, write_hunks, build_snapshot, enable_tablet_cells_on_node, alter_table,
+    sync_mount_table, sync_unmount_table
 )
 
 # Used by SmoothMovementHelper by name lookup.
@@ -399,11 +400,11 @@ class DynamicTablesBase(YTEnvSetup):
         else:
             set("{}/@chunk_reader".format(path), {"prefer_local_replicas": False})
 
-    def _get_store_chunk_ids(self, path):
+    def _get_store_chunk_ids(self, path, driver=None):
         for _ in range(5):
             try:
-                chunk_ids = get(path + "/@chunk_ids")
-                return [chunk_id for chunk_id in chunk_ids if get("#{}/@chunk_type".format(chunk_id)) == "table"]
+                chunk_ids = get(path + "/@chunk_ids", driver=driver)
+                return [chunk_id for chunk_id in chunk_ids if get("#{}/@chunk_type".format(chunk_id), driver=driver) == "table"]
             except YtError as err:
                 if not err.is_resolve_error():
                     raise
@@ -541,16 +542,44 @@ class DynamicTablesBase(YTEnvSetup):
 
         return sensors[0]
 
-    def _insert_rows_with_hunk_storage(self, path, rows, tx=None, retry_count=100):
+    def _create_hunk_storage(self, name, driver=None, **attributes):
+        attributes.setdefault("store_rotation_period", 10000)
+        attributes.setdefault("store_removal_grace_period", 10000)
+        attributes.setdefault("scan_backoff_period", 1000)
+        return create("hunk_storage", name, attributes=attributes, driver=driver)
+
+    def _attach_hunk_storage(self, table_path, hunk_storage_path, driver=None, mount=True):
+        attributes = {"external": get(f"{table_path}/@external", driver=driver)}
+        if attributes["external"]:
+            attributes["external_cell_tag"] = get(f"{table_path}/@external_cell_tag", driver=driver)
+        hunk_storage_id = self._create_hunk_storage(hunk_storage_path, driver=driver, **attributes)
+        set(f"{table_path}/@hunk_storage_id", hunk_storage_id, driver=driver)
+        if mount:
+            sync_mount_table(hunk_storage_path, driver=driver)
+        return hunk_storage_id
+
+    def _flush_and_check_hunk_chunk_refs(self, path, payloads, driver=None):
+        sync_unmount_table(path, driver=driver)
+        chunk_ids = self._get_store_chunk_ids(path, driver=driver)
+        assert chunk_ids
+        refs = [ref for chunk_id in chunk_ids
+                for ref in get(f"#{chunk_id}/@hunk_chunk_refs", driver=driver)]
+        assert sum(ref["hunk_count"] for ref in refs) == len(payloads)
+        assert sum(ref["total_hunk_length"] for ref in refs) == sum(map(len, payloads))
+        assert all(get("#{}/@chunk_type".format(ref["chunk_id"]), driver=driver) == "journal" for ref in refs)
+        sync_mount_table(path, driver=driver)
+        return {ref["chunk_id"] for ref in refs}
+
+    def _insert_rows_with_hunk_storage(self, path, rows, tx=None, retry_count=100, driver=None):
         last_error = None
         iteration = 0
         while iteration < retry_count:
             iteration += 1
             try:
                 if tx is not None:
-                    insert_rows(path, rows, tx=tx)
+                    insert_rows(path, rows, tx=tx, driver=driver)
                 else:
-                    insert_rows(path, rows)
+                    insert_rows(path, rows, driver=driver)
                 return
             except YtError as e:
                 if not e.contains_code(yt_error_codes.HunkTabletStoreToggleConflict) and \

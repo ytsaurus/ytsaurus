@@ -1026,7 +1026,6 @@ class TestChaos(ChaosTestBase):
         replicas = [
             {"cluster_name": "primary", "content_type": "queue", "mode": "sync", "enabled": True, "replica_path": "//tmp/t"},
             {"cluster_name": "remote_0", "content_type": content_type, "mode": mode, "enabled": True, "replica_path": "//tmp/r"},
-            # Keep replication logs until their flushed hunk references have been checked.
             {"cluster_name": "primary", "content_type": "data", "mode": "async", "enabled": False, "replica_path": "//tmp/disabled"},
         ]
         schema = [
@@ -1035,22 +1034,29 @@ class TestChaos(ChaosTestBase):
             {"name": "value", "type": "string", "max_inline_hunk_size": 8},
             {"name": "extra_value", "type": "string", "max_inline_hunk_size": 8},
         ]
-        card_id, _ = self._create_chaos_tables(
+        card_id, replica_ids = self._create_chaos_tables(
             cell_id, replicas, ordered=True, schema=schema,
             mount_tables=False, sync_replication_era=False)
-        for replica in replicas[:2]:
-            path = replica["replica_path"]
-            driver = get_driver(cluster=replica["cluster_name"])
-            hunk_storage_attributes = {}
-            if get(f"{path}/@external", driver=driver):
-                hunk_storage_attributes["external_cell_tag"] = get(f"{path}/@external_cell_tag", driver=driver)
-            hunk_storage_id = create("hunk_storage", "//tmp/h", attributes=hunk_storage_attributes, driver=driver)
-            set(f"{path}/@hunk_storage_id", hunk_storage_id, driver=driver)
-            sync_mount_table("//tmp/h", driver=driver)
-            sync_mount_table(path, driver=driver)
-        self._sync_replication_era(card_id, replicas[:2])
+        self._mount_replicas_with_hunk_storage(replicas)
+        self._sync_replication_era(card_id, replicas)
 
-        # Exercise rows with zero, one, and two external hunks, including the inline-size boundary.
+        hunk_storage_id = get("//tmp/t/@hunk_storage_id")
+        with raises_yt_error("Hunk storage is not supported for chaos replicated tables"):
+            create("chaos_replicated_table", "//tmp/crt", attributes={
+                "replication_card_id": card_id, "chaos_cell_bundle": "c",
+                "schema": schema, "hunk_storage_id": hunk_storage_id,
+            })
+        assert exists(f"#{card_id}")
+
+        create("chaos_replicated_table", "//tmp/crt", attributes={
+            "replication_card_id": card_id, "chaos_cell_bundle": "c", "schema": schema,
+        })
+        with raises_yt_error("Hunk storage is not supported for chaos replicated tables"):
+            set("//tmp/crt/@hunk_storage_id", hunk_storage_id)
+
+        if mode == "async":
+            self._sync_alter_replica(card_id, replicas, replica_ids, 1, enabled=False)
+
         values = [
             ("", "short"),
             ("short", ""),
@@ -1060,31 +1066,76 @@ class TestChaos(ChaosTestBase):
         ]
         rows = [{"key": i, "value": value, "extra_value": extra_value}
                 for i, (value, extra_value) in enumerate(values)]
-        for batch in [rows[:2], rows[2:]]:
-            self._insert_rows_with_hunk_storage("//tmp/t", [dict(row, **{"$tablet_index": 0}) for row in batch])
-
         driver = get_driver(cluster="remote_0")
 
-        def check_rows():
-            return select_rows("key, value, extra_value from [//tmp/r]", driver=driver) == rows
+        def read_rows(path="//tmp/r", driver=driver, columns="key, value, extra_value"):
+            return select_rows(
+                f"{columns} from [{path}] order by [$tablet_index], [$row_index] limit 100",
+                replica_consistency="none", driver=driver)
 
-        wait(check_rows)
-        source_timestamps = select_rows("[$timestamp] from [//tmp/t]")
-        assert select_rows("[$timestamp] from [//tmp/r]", driver=driver) == source_timestamps
+        for path, batch in [("//tmp/t", rows[:3]), ("//tmp/crt", rows[3:])]:
+            self._insert_rows_with_hunk_storage(path, [dict(row, **{"$tablet_index": 0}) for row in batch])
+            if mode == "sync":
+                assert read_rows() == rows[:batch[-1]["key"] + 1]
 
-        sync_unmount_table("//tmp/r", driver=driver)
-        refs = [ref
-                for chunk_id in get("//tmp/r/@chunk_ids", driver=driver)
-                if get(f"#{chunk_id}/@chunk_type", driver=driver) == "table"
-                for ref in get(f"#{chunk_id}/@hunk_chunk_refs", driver=driver)]
         payloads = [value for row_values in values for value in row_values if len(value) >= 8]
-        assert sum(ref["hunk_count"] for ref in refs) == len(payloads)
-        assert sum(ref["total_hunk_length"] for ref in refs) == sum(len(value) for value in payloads)
-        assert all(get("#{}/@chunk_type".format(ref["chunk_id"]), driver=driver) == "journal" for ref in refs)
-        sync_mount_table("//tmp/r", driver=driver)
-        self._sync_replication_era(card_id, replicas[:2])
-        assert check_rows()
-        assert select_rows("[$timestamp] from [//tmp/r]", driver=driver) == source_timestamps
+        source_hunks = self._flush_and_check_hunk_chunk_refs("//tmp/t", payloads)
+        if mode == "async":
+            assert read_rows() == []
+            source_cell_id = get("//tmp/t/@tablets/0/cell_id")
+            build_snapshot(cell_id=source_cell_id)
+            peer = get(f"#{source_cell_id}/@peers/0/address")
+            set_node_banned(peer, True)
+            wait_for_cells([source_cell_id], decommissioned_addresses=[peer])
+            self._sync_alter_replica(card_id, replicas, replica_ids, 1, enabled=True)
+            wait(lambda: read_rows() == rows)
+
+        source_timestamps = read_rows("//tmp/t", driver=None, columns="[$timestamp]")
+        assert read_rows(columns="[$timestamp]") == source_timestamps
+
+        replica_hunks = self._flush_and_check_hunk_chunk_refs("//tmp/r", payloads, driver=driver)
+        assert source_hunks.isdisjoint(replica_hunks)
+        assert read_rows() == rows
+        assert read_rows(columns="[$timestamp]") == source_timestamps
+
+        def reshard_replica(replica):
+            replica_driver = get_driver(cluster=replica["cluster_name"])
+            path = replica["replica_path"]
+            sync_unmount_table(path, driver=replica_driver)
+            reshard_table(path, 2, driver=replica_driver)
+            sync_mount_table(path, driver=replica_driver)
+
+        map_in_parallel(reshard_replica, replicas)
+        self._sync_replication_era(card_id, replicas)
+
+        row = {"key": len(rows), "value": "resharded payload", "extra_value": "another payload"}
+        self._insert_rows_with_hunk_storage("//tmp/r", [dict(row, **{"$tablet_index": 1})], driver=driver)
+        rows.append(row)
+        assert read_rows("//tmp/t", driver=None) == rows
+        if mode == "sync":
+            assert read_rows() == rows
+        else:
+            wait(lambda: read_rows() == rows)
+
+        expected_tablets = [{"$tablet_index": 0}] * (len(rows) - 1) + [{"$tablet_index": 1}]
+        assert read_rows("//tmp/t", driver=None, columns="[$tablet_index]") == expected_tablets
+        assert read_rows(columns="[$tablet_index]") == expected_tablets
+
+        resharded_payloads = payloads + [row["value"], row["extra_value"]]
+        source_hunks, replica_hunks = map_in_parallel(
+            lambda replica: self._flush_and_check_hunk_chunk_refs(
+                replica["replica_path"], resharded_payloads, driver=get_driver(cluster=replica["cluster_name"])),
+            replicas[:2])
+        assert source_hunks.isdisjoint(replica_hunks)
+
+        if content_type == "queue":
+            self._sync_alter_replica(card_id, replicas, replica_ids, 1, mode="sync")
+            self._sync_alter_replica(card_id, replicas, replica_ids, 0, enabled=False)
+            self._sync_alter_replica(card_id, replicas, replica_ids, 2, enabled=True)
+            wait(lambda: read_rows("//tmp/disabled", driver=None) == rows)
+            assert read_rows("//tmp/disabled", driver=None, columns="[$tablet_index]") == expected_tablets
+            assert read_rows("//tmp/disabled", driver=None, columns="[$timestamp]") == read_rows(columns="[$timestamp]")
+            self._flush_and_check_hunk_chunk_refs("//tmp/disabled", resharded_payloads)
 
     @authors("savrus")
     @pytest.mark.parametrize("mode", ["sync", "async"])

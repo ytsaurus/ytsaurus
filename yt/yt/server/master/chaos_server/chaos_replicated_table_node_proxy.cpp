@@ -411,6 +411,17 @@ private:
         return TCypressNodeProxyBase::SetBuiltinAttribute(key, value, force);
     }
 
+    void ValidateCustomAttributeUpdate(
+        TStringBuf key,
+        const TYsonString& newValue) override
+    {
+        if (TInternedAttributeKey::Lookup(key) == EInternedAttributeKey::HunkStorageId) {
+            THROW_ERROR_EXCEPTION("Hunk storage is not supported for chaos replicated tables");
+        }
+
+        TBase::ValidateCustomAttributeUpdate(key, newValue);
+    }
+
     bool RemoveBuiltinAttribute(NYTree::TInternedAttributeKey key) override
     {
         switch (key) {
