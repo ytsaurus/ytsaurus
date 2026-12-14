@@ -548,6 +548,7 @@ SRCS(
     table_client/sorting_reader.cpp
     table_client/table_columnar_statistics_cache.cpp
     table_client/table_read_spec.cpp
+    table_client/table_row_range_index.cpp
     table_client/timing_reader.cpp
     table_client/versioned_block_reader.cpp
     table_client/versioned_block_writer.cpp

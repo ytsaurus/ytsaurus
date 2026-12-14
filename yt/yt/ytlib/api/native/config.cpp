@@ -265,6 +265,12 @@ void TConnectionDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("max_chunk_specs_per_file_partition", &TThis::MaxChunkSpecsPerFilePartition)
         .GreaterThan(0)
         .Default(100'000);
+    registrar.Parameter("max_table_row_range_partition_count", &TThis::MaxTableRowRangePartitionCount)
+        .GreaterThan(0)
+        .Default(10'000);
+    registrar.Parameter("max_chunk_specs_per_table_row_range_partition_request", &TThis::MaxChunkSpecsPerTableRowRangePartitionRequest)
+        .GreaterThan(0)
+        .Default(100'000);
     registrar.Parameter("chunk_slice_fetcher", &TThis::ChunkSliceFetcher)
         .DefaultNew();
     registrar.Parameter("discovery_connection", &TThis::DiscoveryConnection)
