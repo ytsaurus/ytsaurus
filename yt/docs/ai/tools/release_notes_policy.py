@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 from dataclasses import dataclass
 import re
@@ -209,7 +210,7 @@ def metadata(p, imported=False):
         {"documentation", "release-notes"} <= {x["name"] for x in p["labels"]},
         "Отсутствуют метки документации или release notes",
     )
-    require(p["changed_files"] == 1, "Ожидается ровно один файл")
+    require(1 <= p["changed_files"] <= len(FILES), "Неверное число файлов release notes")
     require(p["commits"] == 1, "Несколько коммитов нужно проверить вручную")
     require(imported or p["comments"] == p["review_comments"] == 0, "Есть обсуждение или следы импорта")
     sha = p["head"]["sha"]
@@ -217,10 +218,35 @@ def metadata(p, imported=False):
     return sha
 
 
-def single_block(files):
-    """Общая проверка формы вставки. Сама по себе не разрешает импорт."""
-    require(len(files) == 1, "Изменён не один файл")
-    f = files[0]
+def split_diff(raw, names):
+    """Каждому разрешённому файлу соответствует ровно одна секция полного diff."""
+    parts = re.split(r"(?m)(?=^diff --git )", raw)
+    require(not parts[0] and len(parts) == len(names) + 1, "Неполный или лишний diff")
+    patches = {}
+    for part in parts[1:]:
+        header = re.match(r"diff --git a/(\S+) b/\1\n", part)
+        require(header and header[1] in names and header[1] not in patches, "Состав diff отличается")
+        patches[header[1]] = part
+    return patches
+
+
+def numeric(version):
+    return tuple(map(int, version.lstrip("v").split(".")))
+
+
+def insertions(pr, files):
+    names = {f["filename"] for f in files}
+    require(len(names) == len(files) == pr["changed_files"] and names, "Список файлов неполный или содержит повторы")
+    require(names <= FILES.keys(), "Файл вне списка разрешённых release notes")
+    require(
+        pr["deletions"] == 0 and pr["additions"] == sum(f["additions"] for f in files),
+        "Статистика PR расходится с diff",
+    )
+    return {f["filename"]: blocks(f) for f in files}
+
+
+def blocks(f):
+    name = f["filename"]
     require(f["status"] == "modified" and "previous_filename" not in f, "Переименование, создание или удаление файла")
     require(f["deletions"] == 0 and f["additions"] > 0, "Есть удаления или отсутствуют добавления")
     lines = f["patch"].split("\n")
@@ -232,40 +258,79 @@ def single_block(files):
         and not any(line.startswith("-") for line in lines),
         "Ожидается одна полная вставка",
     )
-    block = "".join(lines[i][1:] + "\n" for i in plus)
-    match = re.match(r'{% cut "\*\*(v?' + VERSION + r')\*\*" %}\n', block)
+    return parse_entries(name, "".join(lines[i][1:] + "\n" for i in plus))
+
+
+def parse_entries(name, text):
+    component = FILES[name]
+    result = []
+    seen = set()
+    for block in re.split(r"(?m)(?=^{% cut )", text):
+        if not block:
+            continue
+        match = re.match(r'{% cut "\*\*(v?' + VERSION + r')\*\*" %}\n', block)
+        require(
+            match and block.count("{%") == 2 and block.endswith("{% endcut %}\n\n\n"),
+            f"{name}: неполный блок версии или посторонний текст",
+        )
+        version = match[1]
+        component.tag(version)
+        require(version not in seen, f"{name}: дубль версии {version} в PR")
+        seen.add(version)
+        result.append((version, block))
+    require(all(numeric(a[0]) > numeric(b[0]) for a, b in zip(result, result[1:])), f"{name}: версии не по убыванию")
+    return result
+
+
+def version_counts(text):
+    # Упоминание номера в ссылке сравнения или описании не создаёт вторую запись.
+    headings = re.findall(r'(?m)^[ \t]*{%[ \t]+cut[ \t]+"\*\*(v?' + VERSION + r')\*\*"[ \t]*%}', text)
+    return Counter(version.lstrip("v") for version in headings)
+
+
+def separate_existing(old, entries):
+    """Восстановить базу GitHub, если начало trunk уже содержит часть вставки."""
+    counts = version_counts(old)
+    existing = [(v, text) for v, text in entries if counts[v.lstrip("v")]]
+    if not existing:
+        return old, ""
+    require(old.count(MARKER) == 1, "Неизвестный шаблон файла")
+    before, previous = old.split(MARKER)
+    repeated = "".join(text for _, text in existing)
     require(
-        match and block.count("{%") == 2 and block.endswith("{% endcut %}\n\n\n"), "Нужен один законченный блок версии"
+        all(counts[v.lstrip("v")] == 1 for v, _ in existing)
+        and entries[-len(existing) :] == existing
+        and previous.startswith(repeated),
+        "Версия есть в trunk, но блоки различаются, повторяются или идут в другом порядке",
     )
-    return match[1], block
+    return before + MARKER + previous[len(repeated) :], repeated
 
 
-def insertion(files):
-    version, block = single_block(files)
-    filename = files[0]["filename"]
-    require(filename in FILES, "Файл вне списка разрешённых release notes")
-    FILES[filename].tag(version)
-    return version, block
+def exact_correction(imported, original, entries, repeated):
+    """Разрешён только переход от двух соседних копий блока к одной."""
+    prefix, previous = original.split(MARKER)
+    added = "".join(text for _, text in entries)
+    correct = prefix + MARKER + added + previous[len(repeated) :]
+    if imported == correct:
+        return None
+    require(repeated and imported == prefix + MARKER + added + previous, "Импорт расходится с ожидаемой вставкой")
+    return correct
 
 
-def contains_version(text, version):
-    return re.search(r"(?<![\d.])" + re.escape(version.lstrip("v")) + r"(?![\d.])", text) is not None
-
-
-def verify_files(old, version, block, file, base_sha, raw):
+def verify_file(old, entries, file, base_sha, raw):
     filename = file["filename"]
     require(filename in FILES, "Неизвестный компонент")
-    require(not contains_version(old, version), "Версия уже упоминается в trunk")
+    counts = version_counts(old)
+    for version, _ in entries:
+        require(not counts[version.lstrip("v")], f"{filename}: версия {version} уже есть в trunk")
     require(old.count(MARKER) == 1, "Неизвестный шаблон файла")
     before, previous = old.split(MARKER)
     first = re.match(r'{% cut "\*\*(v?' + VERSION + r')\*\*" %}', previous)
-
-    def numeric(v):
-        return tuple(map(int, v.lstrip("v").split(".")))
-
     require(
-        first and numeric(version) > numeric(first[1]), "Версия не новее первой записи в trunk или изменился формат"
+        first and numeric(entries[-1][0]) > numeric(first[1]),
+        "Версия не новее первой записи в trunk или изменился формат",
     )
+    block = "".join(text for _, text in entries)
     require(blob(old) == base_sha, "Файл в GitHub main расходится с trunk")
     new_sha = blob(before + MARKER + block + previous)
     require(new_sha == file["sha"], "Итоговый файл отличается от ожидаемого")

@@ -13,8 +13,10 @@ from urllib import error, parse, request
 
 if __package__:
     from . import release_notes_policy as policy
+    from . import release_notes_repair as repair
 else:
     import release_notes_policy as policy
+    import release_notes_repair as repair
 
 GITHUB = "https://api.github.com/repos/"
 ARCANUM = "https://agentproxy.yandex.net/arcanum-api/api"
@@ -170,21 +172,32 @@ def snapshot(number, source, sha):
     return iteration, meta["auto_merge"]
 
 
-def verify_import(number, iteration, file, old, result):
+def verify_import(number, iteration, files, originals, result):
     diff_id, base, head = iteration
-    name = file["filename"]
+    changed = arc("diff", "--name-status", base, head).splitlines()
     policy.require(
-        arc("diff", "--name-status", base, head).split() == ["M", name], "Состав изменений Arcanum отличается"
+        sorted(line.split() for line in changed) == [["M", name] for name in sorted(originals)],
+        "Состав изменений Arcanum отличается",
     )
-    patch = arc("diff", "--git", base, head)
-    policy.require(
-        patch.startswith(f"diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n@@ "),
-        "Изменился режим файла или заголовок diff",
-    )
-    policy.require(
-        arc("show", f"{base}:{name}") == old and policy.blob(arc("show", f"{head}:{name}")) == file["sha"],
-        "База или результат импорта отличается",
-    )
+    patches = policy.split_diff(arc("diff", "--git", base, head), originals)
+    for file in files:
+        name = file["filename"]
+        policy.require(
+            patches[name].startswith(f"diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n@@ "),
+            f"{name}: изменился режим файла или заголовок diff",
+        )
+        final = arc("show", f"{head}:{name}")
+        counts = policy.version_counts(final)
+        for entry in result["releases"]:
+            if entry["file"] == name:
+                version = entry["version"]
+                policy.require(
+                    counts[version.lstrip("v")] == 1, f"{name}: версия {version} пропущена или продублирована в Arcanum"
+                )
+        policy.require(
+            arc("show", f"{base}:{name}") == originals[name] and policy.blob(final) == file["sha"],
+            f"{name}: база или результат импорта отличается",
+        )
     checks = api(f"/v1/review-requests/{number}/diff-sets/{diff_id}/checks")
     required = [row for row in checks if row.get("required")]
     result["checks"] = {row["type"]: row["status"] for row in required if row["status"] != "success"}
@@ -241,7 +254,61 @@ def parse_verdict(reply):
     return {"ok": verdict["ok"], "reason": verdict["reason"][:1200]}
 
 
-def inspect(number, imports, rows, trunk, result):
+def check_duplicates(entries, originals, rows, imports, result):
+    def check(name, text, source):
+        counts = policy.version_counts(text)
+        for version, _ in entries[name]:
+            if counts[version.lstrip("v")]:
+                result["duplicates"].append(f"{Path(name).stem} {version} — {source}")
+
+    result["duplicates"] = []
+    for name in entries:
+        check(name, originals[name], "trunk")
+    in_trunk = result["duplicates"].copy()
+    for other in rows:
+        if other in imports:
+            continue
+        result["stage"] = f"Arcanum #{other}"
+        _, start, end = active(other)
+        for name in entries:
+            changes = arc("diff", start, end, name)
+            added = "\n".join(line[1:] for line in changes.splitlines() if line.startswith("+"))
+            check(name, added, f"Arcanum #{other}")
+    return in_trunk
+
+
+def check_releases(entries, result):
+    # В отчёт попадают только проверяемые версии, без исходных текстов.
+    releases = []
+    for name, blocks in entries.items():
+        component = policy.FILES[name]
+        for version, block in blocks:
+            entry = {"file": name, "version": version}
+            result["releases"].append(entry)
+            path = "releases/tags/" + component.tag(version)
+            repo = "ytsaurus/" + component.repo
+            result["stage"] = f"GitHub Release {Path(name).stem} {version}"
+            release = gh(path, repo)
+            try:
+                policy.require(
+                    policy.expected_release(release, version, component, block) == block, "Текст расходится с релизом"
+                )
+                entry["release"] = release["html_url"]
+            except policy.Review as exc:
+                entry["reason"] = str(exc)
+            releases.append((entry, block, path, repo, release))
+    return releases
+
+
+def recheck_sources(pr, path, releases, internal, result, iteration, auto):
+    policy.unchanged(pr, gh(path), imported=bool(internal))
+    for entry, _, release_path, repo, release in releases:
+        policy.require(gh(release_path, repo) == release, f"Релиз {entry['file']} {entry['version']} изменился")
+    if internal:
+        policy.require(snapshot(internal, result["github"], result["sha"]) == (iteration, auto), "Импорт изменился")
+
+
+def inspect(number, imports, rows, trunk, result, retry=None):
     result["stage"] = "GitHub PR"
     path = f"pulls/{number}"
     pr = gh(path)
@@ -253,7 +320,6 @@ def inspect(number, imports, rows, trunk, result):
     result["updated_last_day"] = datetime.fromisoformat(updated.replace("Z", "+00:00")) >= (
         datetime.now(timezone.utc) - timedelta(days=1)
     )
-    result["imports"] = [f"https://a.yandex-team.ru/review/{n}" for n in imports]
     policy.require(len(imports) <= 1, "Несколько импортов одного PR")
     if imports:
         result["stage"] = "Arcanum PR"
@@ -264,38 +330,91 @@ def inspect(number, imports, rows, trunk, result):
             not any(c["body"].strip() == "Shipped!" for c in comments), "Импорт уже запрошен, активная пара не найдена"
         )
     sha = policy.metadata(pr, bool(imports))
+    internal = iteration = auto = None
     if imports:
         internal = imports[0]
         iteration, auto = snapshot(internal, result["github"], sha)
         result.update(iteration=iteration[0], auto_merge=auto, preview="Не проверено")
+        if retry:
+            policy.require((internal, iteration) == retry, "Итерация импорта изменилась")
     result["stage"] = "GitHub files"
     files = gh(path + "/files?per_page=100")
-    version, block = policy.insertion(files)
-    file = files[0]
-    policy.require(pr["additions"] == file["additions"] and pr["deletions"] == 0, "Статистика PR расходится с diff")
-    name = file["filename"]
-    result.update(file=name, version=version)
-    component = policy.FILES[name]
-    tag = component.tag(version)
-    release_path = "releases/tags/" + tag
-    repo = "ytsaurus/" + component.repo
-    result["stage"] = "GitHub Release"
-    release = gh(release_path, repo)
-    policy.require(policy.expected_release(release, version, component, block) == block, "Текст расходится с релизом")
-    result["release"] = release["html_url"]
+    entries = policy.insertions(pr, files)
+    patches = policy.split_diff(gh(path, diff=True), entries)
     result["stage"] = "Arc trunk"
-    old = arc("show", f"{trunk}:{name}")
-    result["stage"] = "GitHub contents"
-    base = gh(f"contents/{name}?ref={revision(pr['base']['sha'])}")
-    policy.verify_files(old, version, block, file, base["sha"], gh(path, diff=True))
-    for other in rows:
-        if other in imports:
-            continue
-        result["stage"] = f"Arcanum #{other}"
-        _, start, end = active(other)
-        changes = arc("diff", start, end, name)
-        added = "\n".join(line for line in changes.splitlines() if line.startswith("+"))
-        policy.require(not policy.contains_version(added, version), f"Возможный дубль в Arcanum #{other}")
+    originals = {name: arc("show", f"{trunk}:{name}") for name in entries}
+    in_trunk = check_duplicates(entries, originals, rows, imports, result)
+    result["releases"] = []
+    releases = check_releases(entries, result)
+    if len(releases) == 1:
+        result.update({k: v for k, v in result["releases"][0].items() if k != "reason"})
+    problems = ["Найден дубль " + item for item in result["duplicates"][len(in_trunk) :]]
+    problems.extend(
+        f"{Path(entry['file']).stem} {entry['version']} — {entry['reason']}"
+        for entry in result["releases"]
+        if "reason" in entry
+    )
+    # GitHub мог отстать от trunk. Допускаем только уже подтверждённые в trunk
+    # блоки, которые после вычитания точно восстанавливают базу GitHub.
+    repeated = {}
+    if not (imports and in_trunk):
+        problems.extend("Найден дубль " + item for item in in_trunk)
+        policy.require(not problems, "\n".join(problems))
+    for file in files:
+        name = file["filename"]
+        result["stage"] = f"GitHub contents {name}"
+        old, repeated[name] = policy.separate_existing(originals[name], entries[name])
+        base = gh(f"contents/{name}?ref={revision(pr['base']['sha'])}")
+        policy.verify_file(old, entries[name], file, base["sha"], patches[name])
+    if imports and any(repeated.values()):
+        result["stage"] = "Проверка точного повтора"
+        imported, fixed = repair.prepare(arc, iteration, originals, entries, repeated)
+        if fixed:
+            result["duplicate_patch"] = repair.patch_text(imported, fixed)
+            event = retry or import_context(trunk)
+
+            def recheck():
+                policy.require(reviews() == rows, "Список импортов изменился")
+                recheck_sources(pr, path, releases, internal, result, iteration, auto)
+
+            try:
+                policy.require(auto == "disabled", "Включено автослияние. Исправление оставлено в отчёте")
+                policy.require((imported | fixed) != originals, "Весь импорт уже есть в trunk")
+                if not event:
+                    # Ежедневный запуск только сообщает о недостающем доступе.
+                    repair.target(api, internal)
+                elif os.environ.get("FIX_EXACT_DUPLICATES") == "true" and event == (internal, iteration):
+                    result["repair_commit"] = repair.publish(
+                        arc, api, internal, iteration, originals, imported, fixed, recheck, trunk
+                    )
+            except repair.WaitingForAccess as exc:
+                result["waiting_for_access"] = repair.ROBOT
+                problems.append(str(exc))
+            except policy.Review as exc:
+                problems.append(str(exc))
+            if result.get("repair_commit"):
+                result["stage"] = "Сверка опубликованной правки"
+                updated, current_auto = snapshot(internal, result["github"], sha)
+                policy.require(
+                    updated[0] != iteration[0] and current_auto == "disabled",
+                    "Коммит отправлен, новая итерация ещё не подтверждена",
+                )
+                repair.verify_tree(arc, updated[1], updated[2], originals, imported | fixed)
+                policy.require(active(internal) == updated, "Итерация после исправления изменилась")
+                result["repaired_iteration"] = updated[0]
+                result.pop("stage", None)
+                result["reason"] = "\n".join(
+                    ["Содержимое новой итерации проверено. Проверьте CI и предпросмотр.", *problems]
+                )
+                return "точный дубль удалён"
+            raise policy.Review("\n".join(["Найден дубль " + item for item in in_trunk] + problems))
+        # В новой итерации файлы, состоявшие только из дублей, исчезли из diff.
+        result["already_present"] = in_trunk
+        result["duplicates"] = result["duplicates"][len(in_trunk) :]
+        originals = {name: old for name, old in originals.items() if old != imported[name]}
+        files = [f for f in files if f["filename"] in originals]
+    policy.require(not retry, "Нет точного дубля для исправления")
+    policy.require(not problems, "\n".join(problems))
     result["stage"] = "GitHub build-docs"
     runs = gh(f"commits/{sha}/check-runs?per_page=100")
     policy.require(
@@ -310,17 +429,17 @@ def inspect(number, imports, rows, trunk, result):
     )
     if imports:
         result["stage"] = "Arcanum import"
-        verify_import(internal, iteration, file, old, result)
-    result["stage"] = "Eliza"
-    result["editorial"] = editorial(block, release)
+        verify_import(internal, iteration, files, originals, result)
+    for entry, block, _, _, release in releases:
+        result["stage"] = f"Eliza {Path(entry['file']).stem} {entry['version']}"
+        entry["editorial"] = editorial(block, release)
+    if len(releases) == 1:
+        result["editorial"] = result["releases"][0]["editorial"]
     result["stage"] = "Повторная сверка GitHub и Arcanum"
-    final = gh(path)
-    policy.unchanged(pr, final, imported=bool(imports))
-    policy.require(gh(release_path, repo) == release and reviews() == rows, "Релиз или список импортов изменился")
-    if imports:
-        policy.require(snapshot(internal, result["github"], sha) == (iteration, auto), "Импорт изменился")
+    policy.require(reviews() == rows, "Список импортов изменился")
+    recheck_sources(pr, path, releases, internal, result, iteration, auto)
     result.pop("stage", None)
-    policy.require(result["editorial"]["ok"], "Есть редакторские замечания")
+    policy.require(all(entry["editorial"]["ok"] for entry in result["releases"]), "Есть редакторские замечания")
     return "импорт сверен, требуется preview" if imports else "кандидат на импорт"
 
 
@@ -375,6 +494,20 @@ def import_context(trunk):
     return int(pr), (int(diff_set), trunk, merge)
 
 
+def retry_imports(rows):
+    # Состояние ожидания вычисляем по самой итерации. Не храним и не применяем старые патчи.
+    for number, row in rows.items():
+        if row["author"]["name"] != "robot-piglet":
+            continue
+        try:
+            repair.target(api, number)
+        except policy.Review:
+            continue
+        iteration = active(number)
+        if repair.has_new_duplicate(arc, iteration):
+            yield number, iteration
+
+
 def run(report):
     trunk = revision(os.environ["TARGET_REVISION"])
     report["revision"] = trunk
@@ -384,12 +517,34 @@ def run(report):
         or arc("status", "--short").strip()
     ):
         raise ServiceError("Рабочая копия не совпадает с ревизией CI")
+    retry = os.environ.get("WATCH_ACTION") == "release-notes-retry"
+    if retry:
+        if (
+            os.environ.get("FIX_EXACT_DUPLICATES") != "true"
+            or os.environ.get("IMPORT_PR")
+            or os.environ.get("IMPORT_DIFF_SET")
+            or os.environ.get("IMPORT_MERGE") != trunk
+        ):
+            raise ServiceError("Некорректный контекст проверки доступа")
+        rows = reviews()
+        for event in retry_imports(rows):
+            published = check_pairs(report, rows, trunk, event, retry=True)
+            # Успешная публикация переключила отдельную копию CI на ветку импорта.
+            # Перед следующим PR возвращаем её к проверенной ревизии без force.
+            if published:
+                arc("checkout", trunk)
+                rows = reviews()
+        return
     event = import_context(trunk)
-    rows = reviews()
+    check_pairs(report, reviews(), trunk, event)
+
+
+def check_pairs(report, rows, trunk, event, retry=False):
     import_pr = None
     if event:
         import_pr, iteration = event
-        report.update(import_pr=import_pr, diff_set=iteration[0])
+        if not retry:
+            report.update(import_pr=import_pr, diff_set=iteration[0])
         if import_pr not in rows or rows[import_pr]["author"]["name"] != "robot-piglet":
             report["skipped"] = "Нет открытого опубликованного импорта robot-piglet"
             return
@@ -397,22 +552,30 @@ def run(report):
             report["skipped"] = "Итерация импорта изменилась"
             return
     for number, imports in discover(rows, import_pr).items():
-        result = {"github": f"https://github.com/{policy.REPO}/pull/{number}"}
+        result = {
+            "github": f"https://github.com/{policy.REPO}/pull/{number}",
+            "imports": [f"https://a.yandex-team.ru/review/{n}" for n in sorted(imports)],
+        }
         try:
-            result["decision"] = inspect(number, imports, rows, trunk, result)
+            result["decision"] = inspect(number, imports, rows, trunk, result, retry=event if retry else None)
             if result["decision"] == "другая ветка":
                 continue
         except policy.Review as exc:
             result.pop("stage", None)
-            result.update(decision="ручная проверка", reason=str(exc))
+            if retry and result.get("waiting_for_access"):
+                return
+            decision = "ожидаю доступа" if result.get("waiting_for_access") else "ручная проверка"
+            result.update(decision=decision, reason=str(exc))
         except Exception as exc:
             result.update(decision="нет решения", reason=failure(exc))
             report["errors"] += 1
         # Даже при раннем выходе на ручную проверку не отправляем устаревшее решение.
-        if event and active(import_pr) != iteration:
+        if event and not result.get("repair_commit") and active(import_pr) != iteration:
             report["skipped"] = "Итерация импорта изменилась"
             return
         report["results"].append(result)
+        if result.get("repair_commit"):
+            return result["repair_commit"]
 
 
 def digest(value):
@@ -453,21 +616,33 @@ def notifications(report):
         number = row["github"].rsplit("/", 1)[1]
         decision = row["decision"]
         reason = row.get("reason", "")
-        subject = f"YTsaurus · PR #{number}"
-        if "file" in row:
-            subject += f" · {Path(row['file']).stem} {row['version']}"
-        lines = [subject, decision.capitalize(), row.get("stage", ""), reason]
+        imports = sorted(row.get("imports", []))
+        # Сохраняем старые ключи GitHub. Один импорт имеет общий ключ для запуска из PR и по расписанию.
+        item = number
+        subject = f"YTsaurus · GitHub PR #{number}"
+        if imports:
+            ids = [url.rsplit("/", 1)[1] for url in imports]
+            item = f"arc-{number}-" + "-".join(ids)
+            subject = "YTsaurus · Аркадия PR #" + ", #".join(ids)
+        if row.get("waiting_for_access"):
+            item += f"-access-{row['iteration']}"
+        entries = row.get("releases") or ([row] if "file" in row else [])
+        versions = [f"{Path(entry['file']).stem} {entry['version']}" for entry in entries]
+        lines = [subject, decision.capitalize(), row.get("stage", ""), reason, ", ".join(versions)]
         if reason == "Есть редакторские замечания":
-            # Комментарий модели — только пояснение. Ссылки формируем сами.
-            comment = re.sub(r"\S*(?:@|://|www\.|\.[a-zA-Z]{2,})\S*", "", row["editorial"]["reason"])
-            lines.append(" ".join(comment.split())[:350])
+            for label, entry in zip(versions, entries):
+                verdict = entry["editorial"]
+                if not verdict["ok"]:
+                    # Комментарий модели — только пояснение. Ссылки формируем сами.
+                    comment = re.sub(r"\S*(?:@|://|www\.|\.[a-zA-Z]{2,})\S*", "", verdict["reason"])
+                    lines.append(label + " — " + " ".join(comment.split())[:350])
         if decision == "кандидат на импорт":
             lines.append("Проверки пройдены. Можно запросить импорт из GitHub.")
         if decision == "импорт сверен, требуется preview":
             lines.append("Осталось проверить страницу и перевод в предпросмотре.")
         lines.extend([row["github"], *row.get("imports", [])])
         # Не учитываем перефразирование вывода модели, время обновления и ревизию trunk.
-        yield number, digest(decision + "\n" + reason), "\n".join(filter(None, lines))
+        yield item, digest(decision + "\n" + reason), "\n".join(filter(None, lines))
 
 
 def delivery_status(token, request_id):

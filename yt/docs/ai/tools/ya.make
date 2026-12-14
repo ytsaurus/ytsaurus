@@ -2,6 +2,7 @@ PY3TEST()
 
 PY_SRCS(
     release_notes_policy.py
+    release_notes_repair.py
     release_notes_watch.py
     yql_docs_validation_executor.py
 )
