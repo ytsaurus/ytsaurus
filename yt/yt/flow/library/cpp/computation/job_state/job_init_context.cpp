@@ -32,6 +32,17 @@ ICompanionStateAdapterPtr IJobInitContext::CreateJoinedCompanionStateAdapter(con
     return adapter;
 }
 
+TFuture<IMutableStateKeyProviderPtr> IJobInitContext::CreateMutableStateKeyProviderWithOptions(
+    std::function<IStateHolderPtr()> ctor,
+    TMutableStateKeyClientOptions options) const
+{
+    if (!options.AutoPreload) {
+        return MakeFuture<IMutableStateKeyProviderPtr>(TError("Manual preload for built-in keyed state is not supported by this host")
+                .With("state_name", GetPrefix()));
+    }
+    return CreateMutableStateKeyProvider(std::move(ctor));
+}
+
 void IJobInitContext::RegisterAsyncProcessor(TAsyncProcessorDescriptorPtr descriptor) const
 {
     THROW_ERROR_EXCEPTION("Async processors are not supported by this computation")

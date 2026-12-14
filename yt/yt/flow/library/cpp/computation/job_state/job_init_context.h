@@ -16,32 +16,27 @@ struct IJobInitContext
 {
 public:
     template <class TStateHolder>
-    TFuture<TMutableStateKeyClient<TStateHolder>> CreateMutableStateKeyClient(const TStateName& name) const
-    {
-        return WithPrefix(name.Underlying())->CreateMutableStateKeyClient<TStateHolder>();
-    }
+    TFuture<TMutableStateKeyClient<TStateHolder>> CreateMutableStateKeyClient(const TStateName& name) const;
 
     template <class TStateHolder>
-    TFuture<TMutableStateKeyClient<TStateHolder>> CreateMutableStateKeyClient() const
-    {
-        return CreateMutableStateKeyProvider(&New<TYsonSerializableStateHolder<TStateHolder>>)
-            .AsUnique()
-            .Apply(BIND([] (TErrorOr<IMutableStateKeyProviderPtr>&& result) {
-                return TMutableStateKeyClient<TStateHolder>(std::move(result.ValueOrThrow()));
-            }));
-    }
+    TFuture<TMutableStateKeyClient<TStateHolder>> CreateMutableStateKeyClient(
+        const TStateName& name,
+        TMutableStateKeyClientOptions options) const;
 
     template <class TStateHolder>
-    void InitClient(TMutableStateKeyClient<TStateHolder>& client) const
-    {
-        client = NConcurrency::WaitFor(CreateMutableStateKeyClient<TStateHolder>()).ValueOrThrow();
-    }
+    TFuture<TMutableStateKeyClient<TStateHolder>> CreateMutableStateKeyClient() const;
 
     template <class TStateHolder>
-    void InitClient(TMutableStateKeyClient<TStateHolder>& client, const TStateName& name) const
-    {
-        WithPrefix(name.Underlying())->InitClient<TStateHolder>(client);
-    }
+    void InitClient(TMutableStateKeyClient<TStateHolder>& client) const;
+
+    template <class TStateHolder>
+    void InitClient(TMutableStateKeyClient<TStateHolder>& client, const TStateName& name) const;
+
+    template <class TStateHolder>
+    void InitClient(
+        TMutableStateKeyClient<TStateHolder>& client,
+        const TStateName& name,
+        TMutableStateKeyClientOptions options) const;
 
     //! Read-only join over another computation's internal state, declared in
     //! ``TComputationSpec::StateJoiners[GetPrefix()]``. ``TStateHolder`` must match the target
@@ -126,6 +121,11 @@ public:
     virtual void RegisterAsyncProcessor(TAsyncProcessorDescriptorPtr descriptor) const;
 
     virtual TFuture<IMutableStateKeyProviderPtr> CreateMutableStateKeyProvider(std::function<IStateHolderPtr()> ctor) const = 0;
+
+    //! The default implementation supports automatic preload only.
+    virtual TFuture<IMutableStateKeyProviderPtr> CreateMutableStateKeyProviderWithOptions(
+        std::function<IStateHolderPtr()> ctor,
+        TMutableStateKeyClientOptions options) const;
     virtual TFuture<IJoinedStateKeyProviderPtr> CreateJoinedStateKeyProvider(std::function<IStateHolderPtr()> ctor) const = 0;
 
     virtual IInitContextPtr AsPartition() const = 0;
@@ -137,6 +137,10 @@ public:
 protected:
     virtual IExternalStateManagerPtr GetExternalStateManagerOrThrow(const TStateName& name) const = 0;
     virtual IExternalStateJoinerPtr GetExternalStateJoinerOrThrow(const TStateName& name) const = 0;
+
+private:
+    template <class TStateHolder>
+    TFuture<TMutableStateKeyClient<TStateHolder>> DoCreateMutableStateKeyClient(TMutableStateKeyClientOptions options) const;
 };
 
 DEFINE_REFCOUNTED_TYPE(IJobInitContext);

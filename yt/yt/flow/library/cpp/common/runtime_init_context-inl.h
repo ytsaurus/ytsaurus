@@ -15,9 +15,31 @@ TFuture<TMutableStateKeyClient<TStateHolder>> IRuntimeInitContext::CreateMutable
 }
 
 template <class TStateHolder>
+TFuture<TMutableStateKeyClient<TStateHolder>> IRuntimeInitContext::CreateMutableStateKeyClient(
+    const TStateName& name,
+    TMutableStateKeyClientOptions options) const
+{
+    try {
+        return WithPrefix(name.Underlying())->DoCreateMutableStateKeyClient<TStateHolder>(options);
+    } catch (const std::exception& ex) {
+        return MakeFuture<TMutableStateKeyClient<TStateHolder>>(TError(ex));
+    }
+}
+
+template <class TStateHolder>
 TFuture<TMutableStateKeyClient<TStateHolder>> IRuntimeInitContext::CreateMutableStateKeyClient() const
 {
-    return CreateMutableStateKeyProvider(&New<TYsonSerializableStateHolder<TStateHolder>>)
+    return DoCreateMutableStateKeyClient<TStateHolder>({});
+}
+
+template <class TStateHolder>
+TFuture<TMutableStateKeyClient<TStateHolder>> IRuntimeInitContext::DoCreateMutableStateKeyClient(
+    TMutableStateKeyClientOptions options) const
+{
+    auto futureProvider = options.AutoPreload
+        ? CreateMutableStateKeyProvider(&New<TYsonSerializableStateHolder<TStateHolder>>)
+        : CreateMutableStateKeyProviderWithOptions(&New<TYsonSerializableStateHolder<TStateHolder>>, options);
+    return std::move(futureProvider)
         .AsUnique()
         .Apply(BIND([] (TErrorOr<IMutableStateKeyProviderPtr>&& result) {
             return TMutableStateKeyClient<TStateHolder>(std::move(result.ValueOrThrow()));
@@ -34,6 +56,16 @@ template <class TStateHolder>
 void IRuntimeInitContext::InitClient(TMutableStateKeyClient<TStateHolder>& client, const TStateName& name) const
 {
     WithPrefix(name.Underlying())->InitClient<TStateHolder>(client);
+}
+
+template <class TStateHolder>
+void IRuntimeInitContext::InitClient(
+    TMutableStateKeyClient<TStateHolder>& client,
+    const TStateName& name,
+    TMutableStateKeyClientOptions options) const
+{
+    client = NConcurrency::WaitFor(CreateMutableStateKeyClient<TStateHolder>(name, options))
+        .ValueOrThrow();
 }
 
 template <class TStateHolder>

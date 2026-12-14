@@ -10,6 +10,66 @@ namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+template <class TStateHolder>
+TFuture<TMutableStateKeyClient<TStateHolder>> IJobInitContext::CreateMutableStateKeyClient(const TStateName& name) const
+{
+    return WithPrefix(name.Underlying())->CreateMutableStateKeyClient<TStateHolder>();
+}
+
+template <class TStateHolder>
+TFuture<TMutableStateKeyClient<TStateHolder>> IJobInitContext::CreateMutableStateKeyClient(
+    const TStateName& name,
+    TMutableStateKeyClientOptions options) const
+{
+    try {
+        return WithPrefix(name.Underlying())->DoCreateMutableStateKeyClient<TStateHolder>(options);
+    } catch (const std::exception& ex) {
+        return MakeFuture<TMutableStateKeyClient<TStateHolder>>(TError(ex));
+    }
+}
+
+template <class TStateHolder>
+TFuture<TMutableStateKeyClient<TStateHolder>> IJobInitContext::CreateMutableStateKeyClient() const
+{
+    return DoCreateMutableStateKeyClient<TStateHolder>({});
+}
+
+template <class TStateHolder>
+void IJobInitContext::InitClient(TMutableStateKeyClient<TStateHolder>& client) const
+{
+    client = NConcurrency::WaitFor(CreateMutableStateKeyClient<TStateHolder>())
+        .ValueOrThrow();
+}
+
+template <class TStateHolder>
+void IJobInitContext::InitClient(TMutableStateKeyClient<TStateHolder>& client, const TStateName& name) const
+{
+    WithPrefix(name.Underlying())->InitClient<TStateHolder>(client);
+}
+
+template <class TStateHolder>
+void IJobInitContext::InitClient(
+    TMutableStateKeyClient<TStateHolder>& client,
+    const TStateName& name,
+    TMutableStateKeyClientOptions options) const
+{
+    client = NConcurrency::WaitFor(CreateMutableStateKeyClient<TStateHolder>(name, options))
+        .ValueOrThrow();
+}
+
+template <class TStateHolder>
+TFuture<TMutableStateKeyClient<TStateHolder>> IJobInitContext::DoCreateMutableStateKeyClient(TMutableStateKeyClientOptions options) const
+{
+    auto futureProvider = options.AutoPreload
+        ? CreateMutableStateKeyProvider(&New<TYsonSerializableStateHolder<TStateHolder>>)
+        : CreateMutableStateKeyProviderWithOptions(&New<TYsonSerializableStateHolder<TStateHolder>>, options);
+    return std::move(futureProvider)
+        .AsUnique()
+        .Apply(BIND([] (TErrorOr<IMutableStateKeyProviderPtr>&& result) {
+            return TMutableStateKeyClient<TStateHolder>(std::move(result.ValueOrThrow()));
+        }));
+}
+
 template <CYsonMessage TTask, CYsonMessage TResult>
 void IJobInitContext::InitAsyncProcessor(
     TAsyncProcessorHandle<TTask, TResult>& handle,

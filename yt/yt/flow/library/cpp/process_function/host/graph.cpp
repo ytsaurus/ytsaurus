@@ -89,6 +89,13 @@ public:
         return Underlying_->CreateMutableStateKeyProvider(std::move(ctor));
     }
 
+    TFuture<IMutableStateKeyProviderPtr> CreateMutableStateKeyProviderWithOptions(
+        std::function<IStateHolderPtr()> ctor,
+        TMutableStateKeyClientOptions options) const override
+    {
+        return Underlying_->CreateMutableStateKeyProviderWithOptions(std::move(ctor), options);
+    }
+
     TFuture<IJoinedStateKeyProviderPtr> CreateJoinedStateKeyProvider(std::function<IStateHolderPtr()> /*ctor*/) const override
     {
         return MakeFuture<IJoinedStateKeyProviderPtr>(

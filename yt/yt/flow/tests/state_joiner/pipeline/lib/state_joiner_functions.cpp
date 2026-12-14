@@ -69,4 +69,68 @@ void TJoinerFunction::Process(
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TProfileKeeperFunction::Init(const IRuntimeInitContextPtr& initContext)
+{
+    initContext->InitClient(Profile_, "profile");
+}
+
+void TProfileKeeperFunction::ProcessMessage(
+    const TInputMessageConstPtr& message,
+    const IOutputCollectorPtr& output,
+    const IRuntimeContextPtr& context)
+{
+    *Profile_.GetState(message) = GetColumnValue<std::string>(message, "display_name");
+
+    auto builder = context->MakeOutputMessageBuilder();
+    builder.Payload().Set(GetColumnValue<i64>(message, "profile_id"), "profile_id");
+    builder.Payload().Set(GetColumnValue<bool>(message, "is_active"), "is_active");
+    output->AddMessage(builder.Finish());
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TActiveProfileJoinerFunction::Init(const IRuntimeInitContextPtr& initContext)
+{
+    initContext->InitClient(Profile_, "profile");
+    initContext->InitClient(ExportCount_, "export_count", {.AutoPreload = false});
+}
+
+void TActiveProfileJoinerFunction::Process(
+    const IInputContextPtr& input,
+    const IOutputCollectorPtr& output,
+    const IRuntimeContextPtr& context)
+{
+    THashSet<TKey> activeKeys;
+    for (const auto& message : input->GetMessages()) {
+        if (GetColumnValue<bool>(message, "is_active")) {
+            activeKeys.insert(message->Key);
+        }
+    }
+
+    if (activeKeys.empty()) {
+        return;
+    }
+
+    auto futurePreload = AllSucceeded<void>({
+        Profile_.PreloadKeyStates(activeKeys),
+        ExportCount_.PreloadKeyStates(activeKeys),
+    });
+    WaitFor(futurePreload)
+        .ThrowOnError();
+
+    for (const auto& message : input->GetMessages()) {
+        if (!GetColumnValue<bool>(message, "is_active")) {
+            continue;
+        }
+
+        auto builder = context->MakeOutputMessageBuilder();
+        builder.Payload().Set(GetColumnValue<i64>(message, "profile_id"), "profile_id");
+        builder.Payload().Set(*Profile_.GetState(message), "display_name");
+        builder.Payload().Set(++*ExportCount_.GetState(message), "export_count");
+        output->AddMessage(builder.Finish());
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 } // namespace NYT::NFlow::NStateJoinerTest
