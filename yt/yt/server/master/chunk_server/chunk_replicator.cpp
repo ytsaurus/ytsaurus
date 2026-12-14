@@ -2540,7 +2540,7 @@ void TChunkReplicator::OnProfiling(TSensorBuffer* buffer, TSensorBuffer* detaile
         TWithTagGuard tagGuard(buffer, "repair_queue_priority", ToString(priority));
 
         const auto& repairQueues = ChunkRepairQueues(priority);
-        for (auto [_, medium] : chunkManager->Media()) {
+        for (const auto& [_, medium] : chunkManager->Media()) {
             if (!IsObjectAlive(medium)) {
                 continue;
             }
