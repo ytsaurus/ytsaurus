@@ -116,6 +116,32 @@ TEST(TBatchRequestTest, Get)
     EXPECT_TRUE(fooAccountRes.GetValue().GetAttributes().HasKey("account"));
 }
 
+TEST(TBatchRequestTest, GetMapWithValueKey)
+{
+    SKIP_IF_RPC();
+
+    TTestFixture fixture;
+    auto client = fixture.GetClient();
+    auto path = fixture.GetWorkingDir() + "/map";
+    auto node = TNode()("value", "1-2-3-4");
+    client->Set(path, node);
+
+    TConfigSaverGuard guard;
+    for (const auto* version : {"v3", "v4"}) {
+        SCOPED_TRACE(version);
+        TConfig::Get()->ApiVersion = version;
+        EXPECT_EQ(client->Get(path), node);
+        EXPECT_EQ(client->Get(path + "/value"), node["value"]);
+
+        auto batch = client->CreateBatchRequest();
+        auto mapResult = batch->Get(path);
+        auto valueResult = batch->Get(path + "/value");
+        batch->ExecuteBatch();
+        EXPECT_EQ(mapResult.GetValue(), node);
+        EXPECT_EQ(valueResult.GetValue(), node["value"]);
+    }
+}
+
 TEST(TBatchRequestTest, Set)
 {
     TTestFixture fixture;
