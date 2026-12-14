@@ -199,6 +199,7 @@ struct TCypressObjectRepository::TObjectSnapshot
     {
         return {
             .CreateQuery = entry.TableCreateQuery ? entry.TableCreateQuery->clone() : ParseCreateStatement(entry.Value),
+            .ObjectId = entry.ObjectId,
             .Revision = entry.Revision,
         };
     }
