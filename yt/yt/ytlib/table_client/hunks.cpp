@@ -2021,7 +2021,7 @@ protected:
                 DictionaryCompressionFactory_,
                 Options_,
                 PerformanceCounters_,
-                MakeSharedRange(std::move(values), DecodableRows_))
+                MakeSharedRange(std::move(values), RowBuffer_, EncodedRows_))
             .AsUnique().Apply(
                 BIND(&TBatchHunkReader::OnHunksRead, MakeStrong(this)));
 
