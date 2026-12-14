@@ -6,6 +6,7 @@
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 #include <yt/yt/flow/library/cpp/common/traverse.h>
+#include <yt/yt/flow/library/cpp/common/trigger_condition.h>
 #include <yt/yt/flow/library/cpp/common/unittests/mock/time_provider.h>
 
 #include <yt/yt/flow/library/cpp/computation/computation_base.h>
@@ -1161,7 +1162,9 @@ TEST_F(TKeyVisitorTest, VisitKeepsTimestampUpperBoundAcrossPages)
         MakeStateManagerWithScriptedJoiner("/strong"),
         /*externalNames*/ THashSet<TStateName>{"/strong"});
     context->Spec->TimeFilter = New<TTimerCondition>();
-    context->TimeFilterCondition.TimeType = ETimeType::CurrentTime;
+    context->Spec->TimeFilter->TimeType = ETimeType::CurrentTime;
+    context->Spec->TimeFilter->Delay = TDuration::Seconds(3);
+    context->TimeFilterCondition = BuildTimerTriggerCondition(*context->Spec->TimeFilter, {});
     auto visitor = New<TKeyVisitor>(context, MakeDynamicContext(
         /*period*/ TDuration::MilliSeconds(1),
         /*bufferRowLimit*/ 1,
@@ -1204,7 +1207,7 @@ TEST_F(TKeyVisitorTest, VisitKeepsTimestampUpperBoundAcrossPages)
     StopOnQueue(visitor);
     ASSERT_EQ(std::ssize(visits), 1);
     EXPECT_EQ(visits.front().Key, key);
-    EXPECT_EQ(visits.front().TimestampUpperBound, TSystemTimestamp(10));
+    EXPECT_EQ(visits.front().TimestampUpperBound, TSystemTimestamp(7));
 }
 
 TEST_F(TKeyVisitorTest, EachPassEmitsEverySeededKeyWithoutDuplicates)

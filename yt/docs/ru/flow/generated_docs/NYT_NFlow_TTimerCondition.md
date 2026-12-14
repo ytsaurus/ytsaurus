@@ -12,10 +12,10 @@
 Источник времени: `event_time`, `system_time` или `current_time`. ||
 || `delay` | **Тип**: [TDuration](./all_yson_structs#TDuration)
 **Значение по умолчанию**: `0`
-Задержка, вычитаемая из watermark каждого отслеживаемого потока, если не задан `streams_with_delays`. Не применяется при `current_time`. ||
+При `current_time` Flow вычитает `delay` из текущего времени. При `event_time` и `system_time` Flow вычитает `delay` из вотермарка каждого потока, если не задан `streams_with_delays`. Результат ограничен снизу нулём. ||
 || `streams` | **Тип**: `std::optional<THashSet<`[NYT::NFlow::TStreamId](./all_yson_structs#NYT_NFlow_TStreamId)`>>`
 Отслеживаемые потоки. По умолчанию таймер использует свои зависимости по потокам, а key visitor — все входные потоки и источники computation. ||
 || `streams_with_delays` | **Тип**: `std::optional<THashMap<`[NYT::NFlow::TStreamId](./all_yson_structs#NYT_NFlow_TStreamId)`, `[TDuration](./all_yson_structs#TDuration)`>>`
-Отслеживаемые потоки с индивидуальными задержками. Заменяет `streams` и `delay`. Условие использует минимальный watermark после вычитания задержек; отсутствующий watermark считается нулевым. ||
+При `event_time` и `system_time` заменяет `streams` и `delay`. Flow берёт минимальный вотермарк после вычитания индивидуальных задержек. Если у потока нет вотермарка, Flow считает его равным нулю. При `current_time` параметр не действует. ||
 |#
 
