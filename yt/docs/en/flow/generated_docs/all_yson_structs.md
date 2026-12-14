@@ -72,8 +72,6 @@ This file contains descriptions of all specs and configs used for {{product-name
 
 {% include [_](./NYT_NFlow_EKafkaDeliveryGuarantee.md) %}
 
-{% include [_](./NYT_NFlow_EKeyVisitorMatchMode.md) %}
-
 {% include [_](./NYT_NFlow_EMalformedKafkaMessagePolicy.md) %}
 
 {% include [_](./NYT_NFlow_EMalformedYdbMessagePolicy.md) %}
@@ -326,8 +324,6 @@ This file contains descriptions of all specs and configs used for {{product-name
 
 {% include [_](./NYT_NFlow_TKeyVisitorStreamSpec.md) %}
 
-{% include [_](./NYT_NFlow_TKeyVisitorTimeFilterSpec.md) %}
-
 {% include [_](./NYT_NFlow_TLateDataPartitionsSpec.md) %}
 
 {% include [_](./NYT_NFlow_TLoadThroughputThrottlerSpec.md) %}
@@ -403,6 +399,8 @@ This file contains descriptions of all specs and configs used for {{product-name
 {% include [_](./NYT_NFlow_TThrottlerId.md) %}
 
 {% include [_](./NYT_NFlow_TThroughputSpec.md) %}
+
+{% include [_](./NYT_NFlow_TTimerCondition.md) %}
 
 {% include [_](./NYT_NFlow_TTimerSerializer.md) %}
 

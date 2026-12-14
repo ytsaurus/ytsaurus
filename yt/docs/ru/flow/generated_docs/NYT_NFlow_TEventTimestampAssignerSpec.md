@@ -9,7 +9,7 @@
 Колонка со временем ||
 || `format` | **Тип**: [NYT::NFlow::ETimestampFormat](./all_yson_structs#NYT_NFlow_ETimestampFormat)
 **Значение по умолчанию**: `seconds`
-Используемый формат времени (`seconds` и `milliseconds`) ||
+Формат времени (`seconds`, `milli_seconds`, `microseconds` или `iso8601`). ||
 || `limit_by_system_timestamp` | **Тип**: `bool`
 **Значение по умолчанию**: `false`
 Ограничить `EventTimestamp` значением `SystemTimestamp` для защиты от битых значений из будущего ||

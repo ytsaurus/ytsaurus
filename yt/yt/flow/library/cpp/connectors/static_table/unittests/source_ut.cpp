@@ -2557,6 +2557,9 @@ TEST(TStaticTableSourceTest, ExtractTimestamp)
 
         auto result = TSourceController::ExtractTimestamp(node, locator);
         EXPECT_EQ(result.Underlying(), 1609459200u);
+
+        locator->Format = ETimestampFormat::Microseconds;
+        EXPECT_EQ(TSourceController::ExtractTimestamp(node, locator).Underlying(), 1609459u);
     }
 
     {

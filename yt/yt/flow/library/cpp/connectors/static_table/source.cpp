@@ -1059,6 +1059,9 @@ TSystemTimestamp TSourceController::ExtractTimestamp(
             THROW_ERROR_EXCEPTION_UNLESS(timestampNode->GetType() == ENodeType::Uint64, "Expected ui64 for milliseconds timestamp, got %v", timestampNode->GetType());
             instant = TInstant::MilliSeconds(timestampNode->AsUint64()->GetValue());
             return TSystemTimestamp(instant.Seconds());
+        case ETimestampFormat::Microseconds:
+            THROW_ERROR_EXCEPTION_UNLESS(timestampNode->GetType() == ENodeType::Uint64, "Expected ui64 for microseconds timestamp, got %v", timestampNode->GetType());
+            return TSystemTimestamp(TInstant::MicroSeconds(timestampNode->AsUint64()->GetValue()).Seconds());
     }
 }
 

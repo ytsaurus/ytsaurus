@@ -22,10 +22,8 @@ class Test(KeyVisitorTestBase):
         return self.partition_states("reviser_like")
 
     @pytest.mark.authors(["mikari"])
-    @pytest.mark.parametrize(
-        "timestamp_format,match_mode", [("seconds", None), ("seconds", "any"), ("milli_seconds", "all")]
-    )
-    def test_external_timestamp_filter_on_final_pass(self, timestamp_format, match_mode):
+    @pytest.mark.parametrize("timestamp_format", ["seconds", "milli_seconds", "microseconds"])
+    def test_external_timestamp_filter_on_final_pass(self, timestamp_format):
         self.run_yt_sync(with_external_state=True)
         self.client.insert_rows(
             self.user_state,
@@ -91,8 +89,6 @@ class Test(KeyVisitorTestBase):
         visitor = computation["key_visitor_streams"]["visit_iter"]
         visitor["external_names"].extend(["/second", "/static"])
         visitor["time_filter"] = {"time_type": "current_time"}
-        if match_mode:
-            visitor["time_filter"]["match_mode"] = match_mode
         config["dynamic_spec"]["computations"]["reviser_like"]["key_visitor_streams"]["visit_iter"][
             "max_scan_rows_per_iteration"
         ] = 1
@@ -102,13 +98,20 @@ class Test(KeyVisitorTestBase):
             pipeline_binary_args={"--config": path},
         ):
             self.wait_pipeline_state("completed", timeout=240)
-            expected = {"old_negative", "both_old", "missing", "only_in_second"}
-            if match_mode == "any":
-                expected.update(["old_in_first", "old_in_second", "old_then_fresh", "fresh_then_old"])
+            expected = {
+                "old_negative",
+                "both_old",
+                "missing",
+                "only_in_second",
+                "old_in_first",
+                "old_in_second",
+                "old_then_fresh",
+                "fresh_then_old",
+            }
             assert sorted(row["key"] for row in self.get_output()) == sorted(expected)
 
     @pytest.mark.authors(["mikari"])
-    def test_all_skips_unreadable_source_on_final_pass(self):
+    def test_unreadable_source_keeps_matches_from_other_sources(self):
         self.run_yt_sync(with_external_state=True)
         self.seed_user_state([("old", "value")])
         config = get_yson_config(self.prepare_pipeline_keyvisitor_only_config(desired_partition_count=1))
@@ -123,13 +126,13 @@ class Test(KeyVisitorTestBase):
         }
         visitor = computation["key_visitor_streams"]["visit_iter"]
         visitor["external_names"].append("/unavailable")
-        visitor["time_filter"] = {"time_type": "current_time", "match_mode": "all"}
+        visitor["time_filter"] = {"time_type": "current_time"}
         with self.start_flow_process_federation(
             binary_path=pipeline_binary("pipeline_keyvisitor_only"),
             pipeline_binary_args={"--config": self.dump_config_to_log_dir(config, "unreadable_filter.yson")},
         ):
             self.wait_pipeline_state("completed", timeout=240)
-            assert self.get_output() == []
+            assert [row["key"] for row in self.get_output()] == ["old"]
 
     @pytest.mark.authors(["mikari"])
     def test_external_timestamp_filter_invalid_schema_fails_job(self):

@@ -335,6 +335,9 @@ TEST(TExternalStateTimestampTest, ParseToSystemTimestamp)
     EXPECT_EQ(ParseToSystemTimestamp(MakeUnversionedInt64Value(1999), format), TSystemTimestamp(1));
     EXPECT_THROW(ParseToSystemTimestamp(MakeUnversionedInt64Value(-1), format), std::exception);
     EXPECT_THROW(ParseToSystemTimestamp(MakeUnversionedStringValue("1"), format), std::exception);
+    format = ETimestampFormat::Microseconds;
+    EXPECT_EQ(ParseToSystemTimestamp(MakeUnversionedInt64Value(2'999'999), format), TSystemTimestamp(2));
+    EXPECT_EQ(ParseToSystemTimestamp(MakeUnversionedUint64Value(3'000'000), format), TSystemTimestamp(3));
 }
 
 TEST_F(TSimpleExternalStateManagerTest, ListFiltersTimestampsAndCachesSchema)

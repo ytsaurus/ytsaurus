@@ -3,15 +3,15 @@
 <!-- Before using doc generation tool check readme: yt/yt/flow/yandex/tools/generate_yson_struct_doc/README.md -->
 Source: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/library/cpp/common/spec.h)
 
-Maps the timestamp of an external state to an integer table column.
+Specifies how to read an external state timestamp.
 
 #|
 || **Parameter** | **Description** ||
 || `column` | **Type**: `std::string`
 **Required parameter**
-Name of the integer value column containing the state timestamp. Key columns are unsupported. ||
+Name of a non-key column stored as a signed or unsigned integer. ||
 || `format` | **Type**: [NYT::NFlow::ETimestampFormat](./all_yson_structs#NYT_NFlow_ETimestampFormat)
 **Default value**: `seconds`
-Timestamp representation: Unix time in `seconds` (default) or `milli_seconds`. Other formats are not supported. ||
+Flow interprets the raw number as Unix time in `seconds` (default), `milli_seconds`, or `microseconds`. The column type does not select the unit. For example, use `seconds` for `datetime` and `microseconds` for `timestamp`. ||
 |#
 

@@ -83,6 +83,7 @@ TFuture<TListStateKeysResult> SelectStateKeys(
             const auto timestampId = timeFilter ? resultSchema->GetColumnIndexOrThrow(timeFilter->Column) : -1;
             auto rows = rowset->GetRows();
             listed.Keys.reserve(rows.Size());
+            i64 scanned = 0;
             for (const auto& row : rows) {
                 TUnversionedOwningRowBuilder builder(keySchema->GetColumnCount());
                 for (int i = 0; i < keySchema->GetColumnCount(); ++i) {
@@ -94,12 +95,13 @@ TFuture<TListStateKeysResult> SelectStateKeys(
                     value.Id = i;
                     builder.AddValue(value);
                 }
-                auto& keys = timeFilter && !MatchesTimestampFilter(row[timestampId], *timeFilter)
-                    ? listed.NonMatchingKeys
-                    : listed.Keys;
-                keys.emplace_back(TKey::TUnderlying(builder.FinishRow()));
-                if (std::ssize(listed.Keys) + std::ssize(listed.NonMatchingKeys) == limit) {
-                    listed.OffsetExclusive = keys.back();
+                TKey key(TKey::TUnderlying(builder.FinishRow()));
+                if (++scanned == limit) {
+                    listed.OffsetExclusive = key;
+                    listed.LastScannedKey = key;
+                }
+                if (!timeFilter || MatchesTimestampFilter(row[timestampId], *timeFilter)) {
+                    listed.Keys.push_back(std::move(key));
                 }
             }
             return listed;
