@@ -11,14 +11,19 @@
 #include <yql/essentials/core/file_storage/impl/file_storage.h>
 #include <yql/essentials/core/services/mounts/yql_mounts.h>
 #include <yql/essentials/core/services/yql_transform_pipeline.h>
+#include <yql/essentials/core/services/yql_lineage.h>
 #include <yql/essentials/utils/string/trim_indent.h>
 
 #include <library/cpp/yson/node/node_io.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/algorithm.h>
+#include <util/string/printf.h>
 #include <util/system/user.h>
 #include <util/system/tempfile.h>
+
+#include <stdexcept>
 
 using namespace NYql;
 
@@ -57,6 +62,7 @@ struct TRunSettings {
     bool OptimizeOnly = false;
     THashMap<TString, TString> Tables;
     TMaybe<TString> ParametersYson;
+    TMaybe<TString> OperationAttrsYson;
     THashMap<TString, TString> StaticFiles, DynamicFiles;
     bool ChangeTime = false;
     TVector<std::pair<TString, TCredential>> Credentials;
@@ -141,6 +147,9 @@ bool RunProgram(bool replay, const TString& query, const TQContext& qContext, co
     TProgramPtr program = factory.Create("-stdin-", query, "", EHiddenMode::Disable, qContext);
     if (runSettings.Lineage || runSettings.OptimizeOnly) {
         program->SetEnableLineage();
+    }
+    if (runSettings.OperationAttrsYson) {
+        program->SetOperationAttrsYson(*runSettings.OperationAttrsYson);
     }
     if (!replay && runSettings.ParametersYson) {
         program->SetParametersYson(*runSettings.ParametersYson);
@@ -420,7 +429,8 @@ TRunSettings MakeLineageRunSettings(bool standalone, const TVector<TString>& fla
     return settings;
 }
 
-IQStoragePtr CopyLineageCapture(const IQStoragePtr& source, bool legacy, bool corrupt) {
+IQStoragePtr CopyLineageCapture(const IQStoragePtr& source, bool legacy, bool corrupt,
+                                const TMaybe<NYT::TNode>& readSchema) {
     auto storage = MakeMemoryQStorage();
     auto writer = storage->MakeWriter("foo", {});
     auto iterator = source->MakeIterator("foo", {});
@@ -430,10 +440,19 @@ IQStoragePtr CopyLineageCapture(const IQStoragePtr& source, bool legacy, bool co
                 if (legacy) {
                     continue;
                 }
-            } else if (corrupt) {
+            } else if (corrupt || readSchema) {
                 auto lineage = NYT::NodeFromYsonString(item->Value);
                 UNIT_ASSERT(!lineage["Reads"].AsList().empty());
-                lineage["Reads"][0]["Name"] = "different_table";
+                auto& read = lineage["Reads"][0];
+                if (corrupt) {
+                    read["Name"] = "different_table";
+                }
+                if (readSchema) {
+                    for (const TString field : {"Schema", "YtSchema"}) {
+                        read.AsMap().erase(field + "Ref");
+                        read[field] = (*readSchema)[field];
+                    }
+                }
                 item->Value = NYT::NodeToYsonString(lineage);
             }
         }
@@ -445,7 +464,8 @@ IQStoragePtr CopyLineageCapture(const IQStoragePtr& source, bool legacy, bool co
 
 void CheckLineageReplay(TRunSettings capture, const TRunSettings& replay, bool expected,
                         bool legacy = false, bool corrupt = true,
-                        const TString& query = "SELECT key FROM plato.Input") {
+                        const TString& query = "SELECT key FROM plato.Input",
+                        const TMaybe<NYT::TNode>& readSchema = {}) {
     WithTables([&](const auto& tables) {
         capture.Tables = tables;
         auto storage = MakeMemoryQStorage();
@@ -456,13 +476,134 @@ void CheckLineageReplay(TRunSettings capture, const TRunSettings& replay, bool e
         auto reader = storage->MakeReader("foo", {});
         UNIT_ASSERT(reader->Get({.Component = "Lineage", .Label = label}).GetValueSync());
         UNIT_ASSERT(reader->Get({.Component = "Lineage", .Label = "LineageFlags"}).GetValueSync());
-        auto replayStorage = CopyLineageCapture(storage, legacy, corrupt);
+        auto replayStorage = CopyLineageCapture(storage, legacy, corrupt, readSchema);
         TQContext loading(replayStorage->MakeReader("foo", {}));
         UNIT_ASSERT_VALUES_EQUAL(RunProgram(true, "", loading, replay), expected);
     });
 }
 
+NYT::TNode CaptureLineage(const TString& query, TRunSettings settings) {
+    NYT::TNode lineage;
+    WithTables([&](const auto& tables) {
+        settings.Tables = tables;
+        auto storage = MakeMemoryQStorage();
+        TQContext saving(storage->MakeWriter("foo", {}));
+        UNIT_ASSERT(RunProgram(false, query, saving, settings));
+        saving.GetWriter()->Commit().GetValueSync();
+        const TString label = settings.Lineage ? "StandaloneLineage" : "LineageResult";
+        const auto saved = storage->MakeReader("foo", {})->Get({.Component = "Lineage", .Label = label}).GetValueSync();
+        UNIT_ASSERT(saved);
+        lineage = NYT::NodeFromYsonString(saved->Value);
+    });
+    return lineage;
+}
+
+const NYT::TNode& ReadLineageSchema(const NYT::TNode& lineage, const NYT::TNode& table, const TString& field = "Schema") {
+    if (table.HasKey(field)) {
+        return table[field];
+    }
+    for (const auto& schema : lineage[field + "Sets"].AsList()) {
+        if (schema["Id"] == table[field + "Ref"]) {
+            return schema[field];
+        }
+    }
+    ythrow yexception() << "Missing table schema";
+}
+
+void CheckDistinctReadSchemas(const NYT::TNode& lineage) {
+    const auto& reads = lineage["Reads"].AsList();
+    UNIT_ASSERT_VALUES_EQUAL(reads.size(), 2);
+    UNIT_ASSERT(reads[0]["Name"] == reads[1]["Name"]);
+    UNIT_ASSERT(reads[0]["Id"] != reads[1]["Id"]);
+    UNIT_ASSERT(ReadLineageSchema(lineage, reads[0]) != ReadLineageSchema(lineage, reads[1]));
+    UNIT_ASSERT_VALUES_EQUAL(lineage["Writes"].Size(), 2);
+    for (const auto& write : lineage["Writes"].AsList()) {
+        for (const auto& [field, entries] : write["Lineage"].AsMap()) {
+            UNIT_ASSERT_VALUES_EQUAL(entries.Size(), 1);
+            const auto read = FindIf(reads, [&](const auto& candidate) {
+                return candidate["Id"] == entries[0]["Input"];
+            });
+            UNIT_ASSERT(read != reads.end());
+            UNIT_ASSERT(ReadLineageSchema(lineage, *read) == ReadLineageSchema(lineage, write));
+            UNIT_ASSERT_VALUES_EQUAL(entries[0]["Field"].AsString(), field);
+        }
+    }
+}
+
 Y_UNIT_TEST_SUITE(QPlayerLineageFlags) {
+    Y_UNIT_TEST(SavedYsonTypeFormatIgnoresCurrentAttributeType) {
+        for (ui32 version : {1U, 2U}) {
+            for (bool ysonTypeFormat : {false, true}) {
+                auto capture = MakeLineageRunSettings(true, {}, version);
+                capture.OperationAttrsYson = Sprintf("{lineage_yson_type=\"%s\";}", ysonTypeFormat ? "true" : "false");
+                for (const TStringBuf value : {"%true", "%false", "0", "0u", "0.0", "#", "[]", "{}", "\"invalid\""}) {
+                    auto replay = MakeLineageRunSettings(true, {}, version);
+                    replay.OperationAttrsYson = "{lineage_yson_type=" + TString(value) + ";}";
+                    CheckLineageReplay(capture, replay, true, false, false);
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(SavedYsonTypeFormat) {
+        for (ui32 version : {1U, 2U}) {
+            for (bool ysonTypeFormat : {false, true}) {
+                auto capture = MakeLineageRunSettings(true, {}, version);
+                capture.OperationAttrsYson = Sprintf("{lineage_yson_type=\"%s\";}", ysonTypeFormat ? "true" : "false");
+                auto replay = MakeLineageRunSettings(true, {}, version);
+                replay.OperationAttrsYson = Sprintf("{lineage_yson_type=\"%s\";}", ysonTypeFormat ? "false" : "true");
+                for (const TString query : {"SELECT 1 AS value", "SELECT * FROM plato.Input",
+                                            "SELECT * FROM AS_TABLE(AsList(AsStruct()))"}) {
+                    CheckLineageReplay(capture, replay, true, false, false, query);
+                }
+                CheckLineageReplay(capture, replay, true, true, false, "SELECT 1 AS value");
+                CheckLineageReplay(capture, replay, false);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(DistinctReadSchemas) {
+        const TString query = "USE plato; "
+                              "INSERT INTO @tmp SELECT * FROM Input WITH SCHEMA(name String, ip String); "
+                              "INSERT INTO @tmp2 SELECT * FROM Input WITH SCHEMA(name String, age Int64);";
+        for (bool standalone : {false, true}) {
+            for (ui32 version : {1U, 2U}) {
+                for (bool enabled : {false, true}) {
+                    const auto settings = MakeLineageRunSettings(standalone,
+                                                                 enabled ? TVector<TString>{"DistinctReadSchemas"} : TVector<TString>{}, version);
+                    const auto lineage = CaptureLineage(query, settings);
+                    UNIT_ASSERT_VALUES_EQUAL(lineage["Reads"].Size(), enabled ? 2 : 1);
+                    if (enabled) {
+                        CheckDistinctReadSchemas(lineage);
+                    }
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(EquivalentReadSchemasAreCombined) {
+        const TString query = "USE plato; INSERT INTO @tmp SELECT key FROM Input; "
+                              "INSERT INTO @tmp2 SELECT value FROM Input WITH SCHEMA Struct<key:String, subkey:String, value:String>;";
+        for (bool standalone : {false, true}) {
+            for (ui32 version : {1U, 2U}) {
+                for (bool enabled : {false, true}) {
+                    const auto settings = MakeLineageRunSettings(standalone,
+                                                                 enabled ? TVector<TString>{"DistinctReadSchemas"} : TVector<TString>{}, version);
+                    const auto lineage = CaptureLineage(query, settings);
+                    UNIT_ASSERT_VALUES_EQUAL_C(lineage["Reads"].Size(), 1, NYT::NodeToYsonString(lineage));
+                    UNIT_ASSERT_VALUES_EQUAL(lineage["Writes"].Size(), 2);
+                    for (const auto& write : lineage["Writes"].AsList()) {
+                        for (const auto& [field, entries] : write["Lineage"].AsMap()) {
+                            UNIT_ASSERT_VALUES_EQUAL(entries.Size(), 1);
+                            UNIT_ASSERT(entries[0]["Input"] == lineage["Reads"][0]["Id"]);
+                            UNIT_ASSERT_VALUES_EQUAL(entries[0]["Field"].AsString(), field);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Y_UNIT_TEST(SavedFlagsReplaceCurrentSet) {
         for (bool standalone : {false, true}) {
             for (ui32 version : {1U, 2U}) {
@@ -552,3 +693,189 @@ Y_UNIT_TEST_SUITE(QPlayerLineageFlags) {
         }
     }
 } // Y_UNIT_TEST_SUITE(QPlayerLineageFlags)
+
+NYT::TNode MakeSharedReadSetLineage(ui32 inputs, ui32 fields) {
+    auto lineage = NYT::NodeFromYsonString(R"({Version=2;Reads=[];
+        ReadSets=[{Id=0;Inputs=[]}];Writes=[{Id=1;Name="Output";Lineage={}}]})");
+    const auto readSetId = i64(inputs) + 1;
+    lineage["ReadSets"][0]["Id"] = readSetId;
+    for (ui64 input = 1; input <= inputs; ++input) {
+        auto read = NYT::NodeFromYsonString(R"({Id=0;Name=""})");
+        read["Id"] = i64(input);
+        read["Name"] = "Input" + ToString(input);
+        lineage["Reads"].Add(std::move(read));
+        lineage["ReadSets"][0]["Inputs"].Add(i64(input));
+    }
+    for (ui32 field = 0; field < fields; ++field) {
+        auto dependency = NYT::NodeFromYsonString(R"([{Input=0;Field="";Transforms="Copy"}])");
+        const auto name = "column" + ToString(field);
+        dependency[0]["Input"] = readSetId;
+        dependency[0]["Field"] = name;
+        lineage["Writes"][0]["Lineage"][name] = std::move(dependency);
+    }
+    return lineage;
+}
+
+Y_UNIT_TEST_SUITE(QPlayerLineageSchemas) {
+    Y_UNIT_TEST(SharedReadSetReferences) {
+        for (ui32 inputs : {0U, 1U, 1000U}) {
+            for (ui32 fields : {0U, 1U, 1000U}) {
+                auto lineage = MakeSharedReadSetLineage(inputs, fields);
+                const auto original = NYT::NodeToYsonString(lineage);
+                const auto readSetId = i64(inputs) + 2;
+                lineage["ReadSets"][0]["Id"] = readSetId;
+                for (auto& [field, entries] : lineage["Writes"][0]["Lineage"].AsMap()) {
+                    entries[0]["Input"] = readSetId;
+                }
+                CheckEquvalentLineages(original, NYT::NodeToYsonString(lineage), {}, 4 * 1024 * 1024);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(ComparisonMemoryLimit) {
+        const auto lineage = NYT::NodeToYsonString(MakeSharedReadSetLineage(1, 1));
+        UNIT_ASSERT_EXCEPTION_CONTAINS(CheckEquvalentLineages(lineage, lineage, {}, 0), std::runtime_error, "Out of memory");
+        CheckEquvalentLineages(lineage, lineage, {}, 64 * 1024);
+        CheckEquvalentLineages(R"({Reads=[];Writes=[]})", R"({Reads=[];Writes=[]})", {}, 0);
+    }
+
+    Y_UNIT_TEST(OverlappingReadSets) {
+        const TString original = R"({Version=2;Reads=[{Id=1;Name="Input"};{Id=2;Name="Input"};{Id=3;Name="OtherInput"}];
+            ReadSets=[{Id=4;Inputs=[1;2]};{Id=5;Inputs=[2;3]};{Id=6;Inputs=[]}];
+            Writes=[{Id=1;Name="Output";Lineage={key=[{Input=4;Field="";Transforms=#};
+                {Input=5;Field="";Transforms=#};{Input=1;Field="";Transforms="Copy"};
+                {Input=6;Field="unused";Transforms=#}]}}]})";
+        const TString expanded = R"({Version=2;Reads=[{Id=1;Name="Input"};{Id=2;Name="Input"};{Id=3;Name="OtherInput"}];
+            Writes=[{Id=1;Name="Output";Lineage={key=[{Input=3;Field="";Transforms=#};
+                {Input=1;Field="";Transforms="Copy"};{Input=2;Field="";Transforms=#};
+                {Input=1;Field="";Transforms=#}]}}]})";
+        CheckEquvalentLineages(original, expanded);
+        CheckEquvalentLineages(expanded, original);
+        auto changed = NYT::NodeFromYsonString(original);
+        changed["ReadSets"][1]["Inputs"].AsList().pop_back();
+        UNIT_ASSERT_EXCEPTION(CheckEquvalentLineages(NYT::NodeToYsonString(changed), expanded), yexception);
+        changed = NYT::NodeFromYsonString(expanded);
+        changed["Writes"][0]["Lineage"]["key"][0]["Transforms"] = "";
+        UNIT_ASSERT_EXCEPTION(CheckEquvalentLineages(original, NYT::NodeToYsonString(changed)), yexception);
+    }
+
+    Y_UNIT_TEST(SharedSchemaReferences) {
+        for (ui32 tables : {0U, 1U, 1000U}) {
+            for (ui32 fields : {0U, 1U, 1000U}) {
+                auto lineage = NYT::NodeFromYsonString(R"({Version=2;Reads=[];Writes=[];
+                    SchemaSets=[{Id=1;Schema={}}]})");
+                for (ui32 field = 0; field < fields; ++field) {
+                    lineage["SchemaSets"][0]["Schema"]["column" + ToString(field)] = "String";
+                }
+                for (ui32 table = 0; table < tables; ++table) {
+                    auto read = NYT::NodeFromYsonString(R"({Id=0;Name="";SchemaRef=1})");
+                    read["Id"] = i64(table) + 1;
+                    read["Name"] = "Input" + ToString(table);
+                    lineage["Reads"].Add(std::move(read));
+                }
+                auto changed = lineage;
+                changed["SchemaSets"][0]["Id"] = 42;
+                for (auto& read : changed["Reads"].AsList()) {
+                    read["SchemaRef"] = 42;
+                }
+                CheckEquvalentLineages(NYT::NodeToYsonString(lineage), NYT::NodeToYsonString(changed));
+            }
+        }
+    }
+
+    Y_UNIT_TEST(DistinctReadSchemasReplay) {
+        const TString query = "USE plato; "
+                              "INSERT INTO @tmp SELECT * FROM Input WITH SCHEMA(name String, ip String); "
+                              "INSERT INTO @tmp2 SELECT * FROM Input WITH SCHEMA(name String, age Int64);";
+        for (bool standalone : {false, true}) {
+            for (ui32 version : {1U, 2U}) {
+                const auto withFlag = MakeLineageRunSettings(standalone, {"DistinctReadSchemas"}, version);
+                const auto withoutFlag = MakeLineageRunSettings(standalone, {}, version);
+                CheckLineageReplay(withFlag, withoutFlag, true, false, false, query);
+                CheckLineageReplay(withFlag, withoutFlag, false, false, true, query);
+                const auto variants = CaptureLineage(query, withFlag);
+                for (const auto& read : variants["Reads"].AsList()) {
+                    auto schema = NYT::TNode::CreateMap();
+                    schema["Schema"] = ReadLineageSchema(variants, read);
+                    schema["YtSchema"] = ReadLineageSchema(variants, read, "YtSchema");
+                    CheckLineageReplay(withoutFlag, withFlag, true, true, false, query, schema);
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(UnambiguousReadSchemasAreChecked) {
+        const auto schema = NYT::NodeFromYsonString(R"({Schema={wrong="String"};YtSchema={wrong="string"}})");
+        for (bool standalone : {false, true}) {
+            for (ui32 version : {1U, 2U}) {
+                for (const auto& flags : {TVector<TString>{}, TVector<TString>{"DistinctReadSchemas"}}) {
+                    const auto settings = MakeLineageRunSettings(standalone, flags, version);
+                    CheckLineageReplay(settings, settings, false, false, false, "SELECT key FROM plato.Input", schema);
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(AmbiguousSchemasAreIgnored) {
+        const TString original = R"({Reads=[{Id=1;Name="Input";Schema={key="String"}};
+            {Id=2;Name="Input";Schema={key="Int32"}};{Id=3;Name="OtherInput";Schema={key="String"}}];Writes=[{Id=1;Name="Output";
+            Schema={key="String"};Lineage={key=[{Input=1;Field="key";Transforms="Copy"}]}}]})";
+        auto changed = NYT::NodeFromYsonString(original);
+        std::swap(changed["Reads"][0], changed["Reads"][1]);
+        changed["Reads"][0]["Schema"]["key"] = "Double";
+        changed["Writes"][0]["Lineage"]["key"][0]["Input"] = 2;
+        CheckEquvalentLineages(original, NYT::NodeToYsonString(changed));
+        for (const TString field : {"Field", "Transforms"}) {
+            auto invalid = changed;
+            invalid["Writes"][0]["Lineage"]["key"][0][field] = "different";
+            UNIT_ASSERT_EXCEPTION(CheckEquvalentLineages(original, NYT::NodeToYsonString(invalid)), yexception);
+        }
+        auto invalid = changed;
+        invalid["Reads"][2]["Schema"]["key"] = "Int32";
+        UNIT_ASSERT_EXCEPTION(CheckEquvalentLineages(original, NYT::NodeToYsonString(invalid)), yexception);
+        invalid = changed;
+        invalid["Reads"].AsList().pop_back();
+        UNIT_ASSERT_EXCEPTION(CheckEquvalentLineages(original, NYT::NodeToYsonString(invalid)), yexception);
+        changed["Writes"][0]["Schema"]["key"] = "Int32";
+        UNIT_ASSERT_EXCEPTION(CheckEquvalentLineages(original, NYT::NodeToYsonString(changed)), yexception);
+    }
+
+    Y_UNIT_TEST(RepeatedUnambiguousSchemaIsChecked) {
+        const TString original = R"({Reads=[{Id=1;Name="Input";Schema={key="String"}};
+            {Id=2;Name="Input";Schema={key="String"}}];Writes=[]})";
+        auto changed = NYT::NodeFromYsonString(original);
+        for (auto& read : changed["Reads"].AsList()) {
+            read["Schema"]["key"] = "Int32";
+        }
+        UNIT_ASSERT_EXCEPTION(CheckEquvalentLineages(original, NYT::NodeToYsonString(changed)), yexception);
+    }
+
+    Y_UNIT_TEST(VersionTwoReferencesAreResolved) {
+        const TString referenced = R"({Version=2;
+            SchemaSets=[{Id=10;Schema={key="String"}}];YtSchemaSets=[{Id=20;YtSchema={key="string"}}];
+            Reads=[{Id=4;Name="Input";SchemaRef=10;YtSchemaRef=20};
+                   {Id=5;Name="OtherInput";SchemaRef=10;YtSchemaRef=20}];
+            ReadSets=[{Id=6;Inputs=[4;5]}];
+            LineageSets=[{Id=30;Lineage=[{Input=6;Field="key";Transforms="Copy"}]}];
+            Writes=[{Id=2;Name="Output";SchemaRef=10;YtSchemaRef=20;Lineage={key=[{Ref=30}]}}]})";
+        const TString inlined = R"({Version=2;
+            Reads=[{Id=2;Name="Input";Schema={key="String"};YtSchema={key="string"}};
+                   {Id=1;Name="OtherInput";Schema={key="String"};YtSchema={key="string"}}];
+            Writes=[{Id=9;Name="Output";Schema={key="String"};YtSchema={key="string"};
+                Lineage={key=[{Input=2;Field="key";Transforms="Copy"};
+                              {Input=1;Field="key";Transforms="Copy"}]}}]})";
+        CheckEquvalentLineages(referenced, inlined);
+        CheckEquvalentLineages(inlined, referenced);
+        auto changed = NYT::NodeFromYsonString(referenced);
+        changed["SchemaSets"][0]["Schema"]["key"] = "Int64";
+        UNIT_ASSERT_EXCEPTION(CheckEquvalentLineages(inlined, NYT::NodeToYsonString(changed)), yexception);
+    }
+
+    Y_UNIT_TEST(EmptyAndUnknownLineage) {
+        for (const TString lineage : {R"({Reads=[];Writes=[]})", R"({Error="calculation failed"})",
+                                      R"({Reads=[];Writes=[{Id=1;Name="Output";Lineage=#}]})"}) {
+            CheckEquvalentLineages(lineage, lineage);
+        }
+        UNIT_ASSERT_EXCEPTION(CheckEquvalentLineages(R"({Reads=[];Writes=[]})", R"({Version=2;Reads=[];Writes=[]})"), yexception);
+    }
+} // Y_UNIT_TEST_SUITE(QPlayerLineageSchemas)
