@@ -3,6 +3,7 @@
 #include <yt/chyt/server/ch_to_yt_converter.h>
 #include <yt/chyt/server/custom_data_types.h>
 #include <yt/chyt/server/config.h>
+#include <yt/chyt/server/yt_to_ch_column_converter.h>
 
 #include <yt/yt/ytlib/table_client/helpers.h>
 
@@ -274,6 +275,53 @@ TEST_F(TCHToYTConversionTest, UsesFamilyNameForOversizedNativeTypeTag)
     EXPECT_EQ(
         *TaggedLogicalType("Enum16", SimpleLogicalType(ESimpleLogicalValueType::String)),
         *logicalType);
+}
+
+TEST_F(TCHToYTConversionTest, MinMaxAggregateStates)
+{
+    struct TCase
+    {
+        ESimpleLogicalValueType ArgumentType;
+        TStringBuf Default;
+        TStringBuf Value;
+    };
+
+    for (auto function : {EAggregateFunction::Min, EAggregateFunction::Max}) {
+        for (const auto& [argumentType, defaultValue, value] : {
+            TCase{ESimpleLogicalValueType::Int32, "0", "-50"},
+            TCase{ESimpleLogicalValueType::Boolean, "%false", "%true"},
+            TCase{ESimpleLogicalValueType::Float, "0.0", "1.5"},
+            TCase{ESimpleLogicalValueType::Utf8, "\"\"", "\"value\""},
+            TCase{ESimpleLogicalValueType::String, "\"\"", "\"a string long enough for an arena allocation, with a \\x00 in it\""},
+            TCase{ESimpleLogicalValueType::Date32, "0", "-10"},
+            TCase{ESimpleLogicalValueType::Interval, "0", "17"},
+        }) {
+            SCOPED_TRACE(Format("%v(%v)", function, argumentType));
+            auto logicalType = AggregateStateLogicalType(function, SimpleLogicalType(argumentType));
+            TYTToCHColumnConverter reader(TComplexTypeFieldDescriptor(logicalType), Settings_, /*isReadConversions*/ false);
+            reader.InitColumn();
+            reader.ConsumeYson(TYsonStringBuf(defaultValue));
+            reader.ConsumeNulls(/*count*/ 1);
+            reader.ConsumeYson(TYsonStringBuf(value));
+            Converter_.emplace(reader.GetDataType(), Settings_, logicalType);
+            ExpectConversion(reader.FlushColumn(), logicalType, {defaultValue, "#", value});
+        }
+    }
+}
+
+TEST_F(TCHToYTConversionTest, NullAndVoidAggregateStates)
+{
+    for (auto function : {EAggregateFunction::Min, EAggregateFunction::Max}) {
+        for (auto argumentType : {ESimpleLogicalValueType::Null, ESimpleLogicalValueType::Void}) {
+            SCOPED_TRACE(Format("%v(%v)", function, argumentType));
+            auto logicalType = AggregateStateLogicalType(function, SimpleLogicalType(argumentType));
+            TYTToCHColumnConverter reader(TComplexTypeFieldDescriptor(logicalType), Settings_, /*isReadConversions*/ false);
+            reader.InitColumn();
+            reader.ConsumeNulls(/*count*/ 1);
+            Converter_.emplace(reader.GetDataType(), Settings_, logicalType);
+            ExpectYsonConversion(reader.FlushColumn(), logicalType, {"#"});
+        }
+    }
 }
 
 TEST_F(TCHToYTConversionTest, Int16)

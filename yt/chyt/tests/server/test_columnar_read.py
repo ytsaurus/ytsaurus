@@ -1,6 +1,6 @@
 from base import ClickHouseTestBaseWithSharedClique, Clique, enable_sequoia
 
-from yt_commands import (write_table, authors, create, merge, sync_create_cells)
+from yt_commands import (write_table, authors, create, get, merge, read_table, sync_create_cells)
 
 from yt_type_helpers import aggregate_state_type, make_column
 
@@ -63,6 +63,41 @@ class TestColumnarRead(ClickHouseTestBaseWithSharedClique):
             f"from `{path}`",
             settings={"chyt.enable_columnar_read": int(enable_columnar_read)},
         ) == [{"minimum": "apple", "maximum": -1.25, "bool_minimum": 1, "float_minimum": 1.25}]
+
+    @authors("buyval01")
+    @pytest.mark.parametrize("annotate_native_types", [False, True])
+    def test_min_max_aggregate_state_write(self, clique, annotate_native_types):
+        path = f"{self.tmp_path}/states"
+        schema = [
+            make_column("min_state", aggregate_state_type("min", "string")),
+            make_column("max_state", aggregate_state_type("max", "double")),
+        ]
+        if annotate_native_types:
+            clique.make_query(
+                f"create table `{path}` (min_state AggregateFunction(min, String), "
+                "max_state AggregateFunction(max, Float64)) engine=YtTable()",
+                settings={"chyt.conversion.composite.annotate_result_schema_with_native_types": 1},
+            )
+            types = [column["type_v3"] for column in get(f"{path}/@schema")]
+            assert [(type_["type_name"], type_["tag"]) for type_ in types] == [
+                ("tagged", "AggregateFunction(min, String)"),
+                ("tagged", "AggregateFunction(max, Float64)"),
+            ]
+        else:
+            create("table", path, attributes={"schema": schema, "optimize_for": "scan"})
+        clique.make_query(
+            f"insert into `{path}` "
+            "select minState(''), maxState(toFloat64(0)) from numbers(3)"
+        )
+
+        rows = read_table(path, output_format=yson.loads(b"<complex_type_mode=positional>yson"))
+        assert list(yson.loads(rows, yson_type="list_fragment")) == [
+            {"min_state": "", "max_state": 0.0},
+        ]
+        assert clique.make_query(
+            "select minMerge(min_state) as minimum, maxMerge(max_state) as maximum"
+            f" from `{path}`"
+        ) == [{"minimum": "", "maximum": 0.0}]
 
     @authors("buyval01")
     @pytest.mark.parametrize("enable_columnar_read", [False, True])
