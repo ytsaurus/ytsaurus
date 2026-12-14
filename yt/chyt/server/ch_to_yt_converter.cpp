@@ -17,6 +17,9 @@
 #include <yt/yt/core/yson/token_writer.h>
 #include <yt/yt/core/yson/null_consumer.h>
 
+#include <AggregateFunctions/IAggregateFunction.h>
+
+#include <Columns/ColumnAggregateFunction.h>
 #include <Columns/ColumnArray.h>
 #include <Columns/ColumnDecimal.h>
 #include <Columns/ColumnLowCardinality.h>
@@ -34,12 +37,14 @@
 
 #include <Core/Types.h>
 
+#include <DataTypes/DataTypeAggregateFunction.h>
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeCustom.h>
 #include <DataTypes/DataTypeDate.h>
 #include <DataTypes/DataTypeDateTime.h>
 #include <DataTypes/DataTypeDateTime64.h>
 #include <DataTypes/DataTypeEnum.h>
+#include <DataTypes/DataTypeInterval.h>
 #include <DataTypes/DataTypeIPv4andIPv6.h>
 #include <DataTypes/DataTypeLowCardinality.h>
 #include <DataTypes/DataTypeMap.h>
@@ -52,6 +57,8 @@
 #include <DataTypes/IDataType.h>
 
 #include <Functions/FunctionHelpers.h>
+
+#include <IO/WriteBufferFromString.h>
 
 #include <library/cpp/iterator/functools.h>
 
@@ -388,6 +395,96 @@ private:
     std::vector<std::string> TzStringHolder_;
     DB::DataTypePtr DataType_;
     std::string_view Timezone_;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TMinMaxAggregateStateConverter
+    : public TConverterBase
+{
+public:
+    TMinMaxAggregateStateConverter(
+        const DB::DataTypePtr& dataType,
+        DB::DataTypePtr argumentType,
+        TConverterPtr argumentConverter,
+        TLogicalTypePtr logicalType)
+        : TConverterBase(dataType)
+        , Function_(static_cast<const DB::DataTypeAggregateFunction&>(*dataType).getFunction())
+        , ArgumentType_(std::move(argumentType))
+        , ArgumentConverter_(std::move(argumentConverter))
+        , LogicalType_(std::move(logicalType))
+        , EmptyState_(dataType->getDefault().safeGet<DB::AggregateFunctionStateData>().data)
+    { }
+
+    void InitColumn(const DB::IColumn* column) override
+    {
+        auto* stateColumn = DB::checkAndGetColumn<DB::ColumnAggregateFunction>(column);
+        YT_VERIFY(stateColumn);
+        States_ = &stateColumn->getData();
+        CurrentValueIndex_ = 0;
+        if (!ArgumentConverter_) {
+            return;
+        }
+
+        ArgumentColumn_ = ArgumentType_->createColumn();
+        ArgumentColumn_->reserve(States_->size());
+        for (auto state : *States_) {
+            Function_->insertResultInto(state, *ArgumentColumn_, /*arena*/ nullptr);
+        }
+        ArgumentConverter_->InitColumn(ArgumentColumn_.get());
+    }
+
+    void FillValueRange(TMutableRange<TUnversionedValue> values) override
+    {
+        YT_VERIFY(ArgumentConverter_);
+        ArgumentConverter_->FillValueRange(values);
+        for (i64 index = 0; index < std::ssize(values); ++index) {
+            if (IsEmpty(index)) {
+                values[index] = MakeUnversionedNullValue();
+            }
+        }
+    }
+
+    void ExtractNextValueYson(TCheckedInDebugYsonTokenWriter* writer) override
+    {
+        auto index = CurrentValueIndex_++;
+        if (writer && (!ArgumentConverter_ || IsEmpty(index))) {
+            writer->WriteEntity();
+            writer = nullptr;
+        }
+        if (ArgumentConverter_) {
+            ArgumentConverter_->ExtractNextValueYson(writer);
+        }
+    }
+
+private:
+    const DB::AggregateFunctionPtr Function_;
+    const DB::DataTypePtr ArgumentType_;
+    const TConverterPtr ArgumentConverter_;
+    const TLogicalTypePtr LogicalType_;
+    const std::string EmptyState_;
+
+    const DB::ColumnAggregateFunction::Container* States_ = nullptr;
+    DB::MutableColumnPtr ArgumentColumn_;
+    i64 CurrentValueIndex_ = 0;
+    DB::WriteBufferFromOwnString StateBuffer_;
+
+    bool IsEmpty(i64 index)
+    {
+        // Finalization maps empty states to the default value of the argument type.
+        if (!ArgumentColumn_->isDefaultAt(index)) {
+            return false;
+        }
+
+        StateBuffer_.restart();
+        Function_->serialize((*States_)[index], StateBuffer_, /*version*/ std::nullopt);
+        return StateBuffer_.stringView() == EmptyState_;
+    }
+
+    TLogicalTypePtr BuildLogicalType(bool /*annotateUnderlyingWithNativeType*/) const override
+    {
+        return LogicalType_;
+    }
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1360,6 +1457,91 @@ private:
             std::move(nestedConverter));
     }
 
+    TConverterPtr CreateMinMaxAggregateStateConverter(const DB::DataTypePtr& dataType, const TLogicalTypePtr& logicalTypeHint) const
+    {
+        const auto& stateType = static_cast<const DB::DataTypeAggregateFunction&>(*dataType);
+        auto function = stateType.getFunction();
+        auto argumentTypes = stateType.getArgumentsDataTypes();
+        if (!stateType.getParameters().empty() || argumentTypes.size() != 1) {
+            return nullptr;
+        }
+
+        const auto& argumentType = argumentTypes[0];
+        auto functionName = function->getName();
+        auto aggregateFunction = TryParseEnum<EAggregateFunction>(functionName);
+        const auto* typeHint = logicalTypeHint && logicalTypeHint->GetMetatype() == ELogicalMetatype::AggregateState
+            ? &logicalTypeHint->AsAggregateStateTypeRef()
+            : nullptr;
+
+        if (argumentType->onlyNull() && functionName == "nothingNull" && typeHint &&
+            (typeHint->GetFunction() == EAggregateFunction::Min || typeHint->GetFunction() == EAggregateFunction::Max))
+        {
+            auto logicalValueType = ExtractSimpleTypeHint(typeHint->GetArgumentType());
+            if (logicalValueType == ESimpleLogicalValueType::Null || logicalValueType == ESimpleLogicalValueType::Void) {
+                return std::make_unique<TMinMaxAggregateStateConverter>(
+                    dataType,
+                    argumentType,
+                    /*argumentConverter*/ nullptr,
+                    logicalTypeHint);
+            }
+            return nullptr;
+        }
+        if (!aggregateFunction ||
+            (*aggregateFunction != EAggregateFunction::Min && *aggregateFunction != EAggregateFunction::Max))
+        {
+            return nullptr;
+        }
+
+        auto argumentTypeId = argumentType->getTypeId();
+        TConverterPtr argumentConverter;
+        if (DB::isNativeNumber(argumentType)) {
+            argumentConverter = CreateSimpleValueConverter(argumentType, /*logicalTypeHint*/ nullptr);
+        } else if (argumentTypeId == DB::TypeIndex::String ||
+            argumentTypeId == DB::TypeIndex::Date ||
+            argumentTypeId == DB::TypeIndex::Date32 ||
+            argumentTypeId == DB::TypeIndex::DateTime ||
+            argumentTypeId == DB::TypeIndex::DateTime64 ||
+            argumentTypeId == DB::TypeIndex::Interval)
+        {
+            if (argumentTypeId == DB::TypeIndex::DateTime64 &&
+                DB::getDecimalScale(*argumentType) != 0 &&
+                DB::getDecimalScale(*argumentType) != 6)
+            {
+                return nullptr;
+            }
+            if (argumentTypeId == DB::TypeIndex::Interval &&
+                static_cast<const DB::DataTypeInterval&>(*argumentType).getKind() != DB::IntervalKind::Kind::Microsecond)
+            {
+                return nullptr;
+            }
+            argumentConverter = CreateSimpleValueConverter(argumentType, typeHint ? typeHint->GetArgumentType() : nullptr);
+        } else {
+            return nullptr;
+        }
+
+        auto logicalArgumentType = argumentConverter->GetLogicalType(/*annotateWithNativeType*/ false);
+        auto logicalValueType = logicalArgumentType->AsSimpleTypeRef().GetElement();
+        if (typeHint) {
+            auto hint = ExtractSimpleTypeHint(typeHint->GetArgumentType());
+            if ((logicalValueType == ESimpleLogicalValueType::String && hint == ESimpleLogicalValueType::Utf8) ||
+                (logicalValueType == ESimpleLogicalValueType::Interval64 && hint == ESimpleLogicalValueType::Interval))
+            {
+                logicalArgumentType = typeHint->GetArgumentType();
+            }
+        }
+        auto logicalType = AggregateStateLogicalType(*aggregateFunction, std::move(logicalArgumentType));
+        if (logicalTypeHint && *logicalTypeHint != *logicalType) {
+            THROW_ERROR_EXCEPTION("Cannot write ClickHouse aggregate state %Qv as YT type %Qv",
+                dataType->getName(),
+                *logicalTypeHint);
+        }
+        return std::make_unique<TMinMaxAggregateStateConverter>(
+            dataType,
+            argumentType,
+            std::move(argumentConverter),
+            std::move(logicalType));
+    }
+
     TConverterPtr CreateUnsupportedTypesToStringConverter(const DB::DataTypePtr& dataType, const TLogicalTypePtr& /*logicalTypeHint*/) const
     {
         return std::make_unique<TUnsupportedTypesToStringConverter>(dataType);
@@ -1411,6 +1593,11 @@ private:
                 return CreateLowCardinalityConverter(dataType, logicalTypeHint);
             case DB::TypeIndex::Map:
                 return CreateMapConverter(dataType, logicalTypeHint);
+            case DB::TypeIndex::AggregateFunction:
+                if (auto converter = CreateMinMaxAggregateStateConverter(dataType, logicalTypeHint)) {
+                    return converter;
+                }
+                [[fallthrough]];
             default:
                 if (Settings_->Composite->ConvertUnsupportedTypesToString) {
                     return CreateUnsupportedTypesToStringConverter(dataType, logicalTypeHint);
