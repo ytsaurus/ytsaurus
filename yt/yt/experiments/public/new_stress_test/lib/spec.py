@@ -263,15 +263,24 @@ spec_template = {
         # flushing and private storage relinking; queue-level copy/move/alter
         # and queue mount chaos skip them.
         "create_replicated_probability": 0.3,
+        # Disjoint from create_replicated_probability; their sum must be <= 1.
+        # Chaos uses ordered queue replicas and a permanent sync source, with
+        # mandatory $timestamp and strong commit ordering. The options below
+        # control its additional replicas and private hunk storages as well.
+        "create_chaos_probability": 0.0,
+        # Existing bundle with metadata chaos cells and a compatible clock.
+        # Tablet cells must also be configured for chaos replication.
+        "chaos_cell_bundle": None,
         "replicated_min_replicas": 1,
         # Also caps the replica count after additions during the run.
+        # With chaos enabled, at most 127 additional replicas are supported.
         "replicated_max_replicas": 3,
         "replicated_table_hunks_probability": 0.5,
         "replica_sync_probability": 0.5,
         "replica_hunks_probability": 0.5,
         "add_replica_probability": 0.1,
         "change_replica_mode_probability": 0.1,
-        "replica_timestamp_probability": 0.5,
+        "replica_timestamp_probability": 0.5,  # Regular replication only; chaos always has $timestamp.
         "create_probability": 0.2,
         # Bound live queues and static tables together; shadows and replicas belong
         # to their queue. Moves and conversions do not consume additional slots.
