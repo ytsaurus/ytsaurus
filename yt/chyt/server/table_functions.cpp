@@ -6,6 +6,7 @@ namespace NYT::NClickHouseServer {
 
 void RegisterTableFunctions()
 {
+    RegisterTableFunctionBrokerTopicRange();
     RegisterTableFunctionsConcat();
     RegisterTableFunctionsListDir();
     RegisterTableFunctionYtListLogTables();

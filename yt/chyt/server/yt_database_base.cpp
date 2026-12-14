@@ -439,6 +439,7 @@ DB::StoragePtr TYtDatabaseBase::DoGetChytObject(
             return CreateStorageBrokerTable(
                 storageId,
                 table->CreateQuery->as<DB::ASTCreateQuery&>(),
+                table->ObjectId,
                 context);
         }
     }

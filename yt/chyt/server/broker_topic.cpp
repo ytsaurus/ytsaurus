@@ -1,8 +1,10 @@
 #include "broker_topic.h"
 
 #include "config.h"
+#include "cypress_object_repository.h"
 #include "host.h"
 #include "query_context.h"
+#include "table_functions.h"
 #include "yt_database_base.h"
 
 #include <yt/yt/core/concurrency/delayed_executor.h>
@@ -10,6 +12,10 @@
 #include <yt/yt/core/misc/error.h>
 
 #include <yt/yt/core/profiling/timing.h>
+
+#include <yt/yt/core/ytree/convert.h>
+
+#include <Access/Common/AccessFlags.h>
 
 #include <Columns/IColumn.h>
 
@@ -31,6 +37,7 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/InterpreterCreateQuery.h>
+#include <Interpreters/evaluateConstantExpression.h>
 
 #include <IO/CompressionMethod.h>
 #include <IO/EmptyReadBuffer.h>
@@ -53,6 +60,9 @@
 #include <Storages/IStorage.h>
 #include <Storages/StorageFactory.h>
 
+#include <TableFunctions/ITableFunction.h>
+#include <TableFunctions/TableFunctionFactory.h>
+
 #include <DBPoco/Util/AbstractConfiguration.h>
 
 #include <cppkafka/consumer.h>
@@ -67,6 +77,8 @@
 #include <util/stream/file.h>
 
 #include <util/string/ascii.h>
+#include <util/string/join.h>
+#include <util/string/split.h>
 #include <util/string/strip.h>
 
 #include <util/system/env.h>
@@ -77,6 +89,7 @@
 #include <iterator>
 #include <limits>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 namespace DB::Setting {
@@ -190,13 +203,6 @@ void ValidateBrokerError(cppkafka::Error error, const std::string& topic)
         topic)
         .With("kafka_error", error.to_string());
 }
-
-struct TBrokerReadRange
-{
-    int PartitionIndex = 0;
-    i64 StartOffset = 0;
-    i64 EndOffset = 0;
-};
 
 std::vector<TBrokerReadRange> GetBrokerSnapshot(
     cppkafka::Consumer* consumer,
@@ -594,6 +600,43 @@ void ValidateBrokerColumns(const DB::ColumnsDescription& columns, bool hasPayloa
     }
 }
 
+struct TBrokerTableReadRange
+{
+    std::string SourceIdentity;
+    TBrokerReadRange Range;
+};
+
+using TSerializedBrokerTableReadRange = std::tuple<
+    NObjectClient::TObjectId,
+    std::string,
+    int,
+    i64,
+    i64
+>;
+
+// A named collection can change the broker source without changing the table object ID.
+std::string ComputeBrokerSourceIdentity(const TBrokerTopicConfiguration& topic)
+{
+    std::vector<std::string> brokers;
+    for (const auto& token : StringSplitter(topic.Brokers).Split(',')) {
+        auto broker = StripString(token.Token());
+        if (!broker.empty()) {
+            brokers.push_back(std::string(broker));
+        }
+    }
+    std::ranges::sort(brokers);
+    auto duplicates = std::ranges::unique(brokers);
+    brokers.erase(duplicates.begin(), duplicates.end());
+    auto user = topic.Collection && UsesSasl(topic.SecurityProtocol)
+        ? topic.Collection->getOrDefault<std::string>("kafka.sasl_username", "")
+        : "";
+    return Format("%Qv/%Qv/%Qv/%Qv",
+        topic.SecurityProtocol,
+        JoinSeq(",", brokers),
+        user,
+        topic.Topic);
+}
+
 class TStorageBrokerTopic
     : public DB::IStorage
 {
@@ -601,9 +644,13 @@ public:
     TStorageBrokerTopic(
         DB::StorageID tableId,
         TErrorOr<TBrokerTopicConfiguration> topic,
-        DB::ColumnsDescription columns)
+        DB::ColumnsDescription columns,
+        NObjectClient::TObjectId objectId = {},
+        std::optional<TBrokerReadRange> readRange = std::nullopt)
         : DB::IStorage(std::move(tableId))
         , Topic_(std::move(topic))
+        , ObjectId_(objectId)
+        , ReadRange_(std::move(readRange))
     {
         DB::VirtualColumnsDescription virtualColumns;
         for (const auto& column : GetRawBrokerColumns().getAllPhysical()) {
@@ -623,6 +670,17 @@ public:
         return BrokerTopicEngineName;
     }
 
+    std::optional<TPersistedBrokerTableSource> TryGetPersistedSource() const
+    {
+        if (!ObjectId_) {
+            return std::nullopt;
+        }
+        return TPersistedBrokerTableSource{
+            .ObjectId = ObjectId_,
+            .SourceIdentity = ComputeBrokerSourceIdentity(Topic_.ValueOrThrow()),
+        };
+    }
+
     DB::Pipe read(
         const DB::Names& columnNames,
         const DB::StorageSnapshotPtr& snapshot,
@@ -636,14 +694,17 @@ public:
         snapshot->check(columnNames);
         auto header = snapshot->getSampleBlockForColumns(columnNames);
         auto decoder = CreateDecoder(topic.PayloadFormat, header, snapshot, context, maxBlockSize);
+        auto* queryContext = GetQueryContext(context);
+        const auto& config = queryContext->Host->GetConfig()->BrokerReader;
         auto consumer = CreateBrokerConsumer(topic);
-        const auto& config = GetQueryContext(context)->Host->GetConfig()->BrokerReader;
         auto pollTimeout = topic.PollTimeout.value_or(config->PollTimeout);
         if (topic.PollTimeoutFromSql) {
             pollTimeout = std::min(pollTimeout, config->PollTimeout);
         }
 
-        auto ranges = GetBrokerSnapshot(consumer.get(), topic.Topic, config->MetadataRequestTimeout);
+        auto ranges = ReadRange_
+            ? std::vector{*ReadRange_}
+            : GetBrokerSnapshot(consumer.get(), topic.Topic, config->MetadataRequestTimeout);
         return DB::Pipe(std::make_shared<TBrokerSource>(
             std::move(header),
             topic.Topic,
@@ -658,6 +719,8 @@ public:
 
 private:
     const TErrorOr<TBrokerTopicConfiguration> Topic_;
+    const NObjectClient::TObjectId ObjectId_;
+    const std::optional<TBrokerReadRange> ReadRange_;
 
     static std::unique_ptr<TBrokerMessageDecoder> CreateDecoder(
         const std::optional<TBrokerPayloadFormat>& payloadFormat,
@@ -898,12 +961,12 @@ TBrokerTopicConfiguration GetBrokerTopicConfigurationOrThrow(
     };
 }
 
-} // namespace
-
-DB::StoragePtr CreateStorageBrokerTable(
+DB::StoragePtr CreateStorageBrokerTableImpl(
     const DB::StorageID& storageId,
     const DB::ASTCreateQuery& createQuery,
-    DB::ContextPtr context)
+    NObjectClient::TObjectId objectId,
+    const DB::ContextPtr& context,
+    const TBrokerTableReadRange* request)
 {
     DB::ColumnsDescription columns;
     TErrorOr<TBrokerTopicConfiguration> topic;
@@ -923,7 +986,149 @@ DB::StoragePtr CreateStorageBrokerTable(
             columns = GetRawBrokerColumns();
         }
     }
-    return std::make_shared<TStorageBrokerTopic>(storageId, std::move(topic), std::move(columns));
+    std::optional<TBrokerReadRange> range;
+    if (request) {
+        THROW_ERROR_EXCEPTION_IF(request->SourceIdentity != ComputeBrokerSourceIdentity(topic.ValueOrThrow()),
+            "Broker table %Qv changed after the materialized view was created",
+            storageId.getFullTableName());
+        range = request->Range;
+    }
+    return std::make_shared<TStorageBrokerTopic>(storageId, std::move(topic), std::move(columns), objectId, range);
+}
+
+DB::StoragePtr CreateStorageBrokerTopicRange(
+    const DB::StorageID& storageId,
+    const std::string& serializedRange,
+    const DB::ContextPtr& context)
+{
+    context->checkAccess(DB::AccessType::SELECT, storageId);
+
+    auto [objectId, sourceIdentity, partition, begin, end] =
+        NYTree::ConvertTo<TSerializedBrokerTableReadRange>(NYson::TYsonString(serializedRange));
+    THROW_ERROR_EXCEPTION_IF(!objectId || partition < 0 || begin < 0 || end <= begin,
+        "Invalid broker refresh offset range [%v, %v) for partition %v",
+        begin,
+        end,
+        partition);
+
+    auto table = GetQueryContext(context)->Host->GetCypressObjectRepository()->TryGetPersistedTable(storageId);
+    THROW_ERROR_EXCEPTION_IF(!table || table->ObjectId != objectId,
+        "Broker table %Qv changed after the materialized view was created",
+        storageId.getFullTableName());
+    TBrokerTableReadRange request{
+        .SourceIdentity = std::move(sourceIdentity),
+        .Range = {
+            .PartitionIndex = partition,
+            .StartOffset = begin,
+            .EndOffset = end,
+        },
+    };
+    return CreateStorageBrokerTableImpl(
+        storageId,
+        table->CreateQuery->as<DB::ASTCreateQuery&>(),
+        table->ObjectId,
+        context,
+        &request);
+}
+
+class TBrokerTopicRangeTableFunction
+    : public DB::ITableFunction
+{
+public:
+    static constexpr auto name = "brokerTopicRange";
+
+    std::string getName() const override
+    {
+        return name;
+    }
+
+    std::vector<size_t> skipAnalysisForArguments(const DB::QueryTreeNodePtr& /*functionNode*/, DB::ContextPtr /*context*/) const override
+    {
+        return {0};
+    }
+
+    void parseArguments(const DB::ASTPtr& functionAst, DB::ContextPtr context) override
+    {
+        const auto& arguments = functionAst->as<DB::ASTFunction&>().arguments;
+        THROW_ERROR_EXCEPTION_IF(!arguments || arguments->children.size() != 2,
+            "Table function %Qv requires a broker table name and a serialized range",
+            name);
+        const auto& args = arguments->children;
+        const auto* identifier = args[0]->as<DB::ASTIdentifier>();
+        auto table = identifier ? identifier->createTable() : nullptr;
+        THROW_ERROR_EXCEPTION_IF(!table, "Table function %Qv requires a broker table identifier", name);
+
+        auto storageId = table->getTableId();
+        if (!storageId.hasDatabase()) {
+            storageId.database_name = context->getCurrentDatabase();
+        }
+        auto range = DB::evaluateConstantExpression(args[1], context).first;
+        Storage_ = CreateStorageBrokerTopicRange(storageId, range.safeGet<std::string>(), context);
+    }
+
+    DB::ColumnsDescription getActualTableStructure(DB::ContextPtr /*context*/, bool /*isInsertQuery*/) const override
+    {
+        return Storage_->getInMemoryMetadata().getColumns();
+    }
+
+private:
+    DB::StoragePtr Storage_;
+
+    const char* getStorageTypeName() const override
+    {
+        return BrokerTopicEngineName;
+    }
+
+    DB::StoragePtr executeImpl(
+        const DB::ASTPtr& /*functionAst*/,
+        DB::ContextPtr /*context*/,
+        const std::string& /*tableName*/,
+        DB::ColumnsDescription /*cachedColumns*/,
+        bool /*isInsertQuery*/) const override
+    {
+        return Storage_;
+    }
+};
+
+} // namespace
+
+std::optional<TPersistedBrokerTableSource> TryGetPersistedBrokerTableSource(const DB::StoragePtr& storage)
+{
+    const auto* brokerStorage = dynamic_cast<const TStorageBrokerTopic*>(storage.get());
+    return brokerStorage ? brokerStorage->TryGetPersistedSource() : std::nullopt;
+}
+
+DB::ASTPtr BuildBrokerTopicRangeTableFunction(
+    const DB::StorageID& storageId,
+    NObjectClient::TObjectId objectId,
+    const std::string& sourceIdentity,
+    const TBrokerReadRange& range)
+{
+    std::string serializedRange = NYson::ConvertToYsonString(TSerializedBrokerTableReadRange{
+        objectId,
+        sourceIdentity,
+        range.PartitionIndex,
+        range.StartOffset,
+        range.EndOffset,
+    }, NYson::EYsonFormat::Text).ToString();
+    return DB::makeASTFunction(
+        TBrokerTopicRangeTableFunction::name,
+        std::make_shared<DB::ASTTableIdentifier>(storageId),
+        std::make_shared<DB::ASTLiteral>(std::move(serializedRange)));
+}
+
+DB::StoragePtr CreateStorageBrokerTable(
+    const DB::StorageID& storageId,
+    const DB::ASTCreateQuery& createQuery,
+    NObjectClient::TObjectId objectId,
+    DB::ContextPtr context)
+{
+    return CreateStorageBrokerTableImpl(storageId, createQuery, objectId, context, /*request*/ nullptr);
+}
+
+void RegisterTableFunctionBrokerTopicRange()
+{
+    DB::TableFunctionFactory::instance().registerFunction<TBrokerTopicRangeTableFunction>();
 }
 
 void RegisterStorageBrokerTopic(DB::StorageFactory& factory)

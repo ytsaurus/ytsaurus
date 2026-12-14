@@ -70,6 +70,7 @@ public:
     struct TPersistedTable
     {
         DB::ASTPtr CreateQuery;
+        NObjectClient::TObjectId ObjectId;
         NHydra::TRevision Revision;
     };
 
