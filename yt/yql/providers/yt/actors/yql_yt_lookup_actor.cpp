@@ -53,7 +53,7 @@ THashMap<TStringBuf, size_t> MemberToIndex(const NKikimr::NMiniKQL::TStructType*
 
 class TYtLookupActor
     : public NYql::NDq::IDqAsyncLookupSource,
-        public NActors::TActorBootstrapped<TYtLookupActor> 
+        public NActors::TActorBootstrapped<TYtLookupActor>
 {
     using TBase = NActors::TActorBootstrapped<TYtLookupActor>;
 public:
@@ -62,7 +62,6 @@ public:
         NActors::TActorId parentId,
         std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> alloc,
         std::shared_ptr<IDqAsyncLookupSource::TKeyTypeHelper> keyTypeHelper,
-        const NKikimr::NMiniKQL::IFunctionRegistry& functionRegistry,
         const NKikimr::NMiniKQL::TTypeEnvironment& typeEnv,
         NYql::NYt::NSource::TLookupSource&& lookupSource,
         const NKikimr::NMiniKQL::TStructType* keyType,
@@ -74,7 +73,6 @@ public:
         , ParentId(std::move(parentId))
         , Alloc(alloc)
         , KeyTypeHelper(keyTypeHelper)
-        , FunctionRegistry(functionRegistry)
         , LookupSource(std::move(lookupSource))
         , KeyType(keyType)
         , PayloadType(payloadType)
@@ -108,7 +106,7 @@ public:
         auto path = YtServices->GetTablePath(LookupSource.cluster(),  LookupSource.table(), false);
 
         auto guard = Guard(*Alloc);
-        NCommon::TCodecContext codecCtx(TypeEnv, FunctionRegistry, &HolderFactory);
+        NCommon::TCodecContext codecCtx(TypeEnv, &HolderFactory);
         const auto tableCodecSpec = LookupSource.GetRowSpec();
 
         const auto meta = TString("{\"") + YqlIOSpecTables + "\" = [" + tableCodecSpec + "]}";
@@ -216,7 +214,6 @@ private:
     const NActors::TActorId ParentId;
     std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> Alloc;
     std::shared_ptr<TKeyTypeHelper> KeyTypeHelper;
-    const NKikimr::NMiniKQL::IFunctionRegistry& FunctionRegistry;
     NYql::NYt::NSource::TLookupSource LookupSource;
     const NKikimr::NMiniKQL::TStructType* const KeyType;
     const NKikimr::NMiniKQL::TStructType* const PayloadType;
@@ -225,7 +222,7 @@ private:
     const size_t MaxKeysInRequest;
     const bool IsMultiMatches;
     std::atomic_bool InProgress;
-    
+
     IDqAsyncLookupSource::TUnboxedValueMap Data;
 };
 
@@ -234,7 +231,7 @@ std::pair<NYql::NDq::IDqAsyncLookupSource*, NActors::IActor*> CreateYtLookupActo
     NActors::TActorId parentId,
     std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> alloc,
     std::shared_ptr<IDqAsyncLookupSource::TKeyTypeHelper> keyTypeHelper,
-    const NKikimr::NMiniKQL::IFunctionRegistry& functionRegistry,
+    const NKikimr::NMiniKQL::IFunctionRegistry&,
     NYql::NYt::NSource::TLookupSource&& lookupSource,
     const NKikimr::NMiniKQL::TStructType* keyType,
     const NKikimr::NMiniKQL::TStructType* payloadType,
@@ -248,7 +245,6 @@ std::pair<NYql::NDq::IDqAsyncLookupSource*, NActors::IActor*> CreateYtLookupActo
         parentId,
         alloc,
         keyTypeHelper,
-        functionRegistry,
         typeEnv,
         std::move(lookupSource),
         keyType,

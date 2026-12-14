@@ -59,7 +59,7 @@ public:
         , TypeEnv(Alloc)
         , MemInfo("DqFullResultWriter")
         , HolderFactory(Alloc.Ref(), MemInfo, FuncRegistry_.Get())
-        , CodecContext(TypeEnv, *FuncRegistry_, &HolderFactory)
+        , CodecContext(TypeEnv, &HolderFactory)
         , Specs()
     {
         Specs.SetUseSkiff("");
@@ -151,7 +151,7 @@ public:
         , TypeEnv(Alloc)
         , MemInfo("DqFullResultWriter")
         , HolderFactory(Alloc.Ref(), MemInfo, FuncRegistry_.Get())
-        , CodecContext(TypeEnv, *FuncRegistry_, &HolderFactory)
+        , CodecContext(TypeEnv, &HolderFactory)
         , Specs()
     {
         Specs.Init(CodecContext, spec);
