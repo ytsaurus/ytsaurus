@@ -67,6 +67,8 @@ public:
     T* operator->() const;
     T* Get() const noexcept;
 
+    //! Writes Unix seconds in the state's configured timestamp format.
+    void SetTimestamp(TSystemTimestamp timestamp);
     void Clear();
 };
 

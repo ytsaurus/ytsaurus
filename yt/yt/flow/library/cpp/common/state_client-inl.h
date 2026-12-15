@@ -94,6 +94,12 @@ T* TStateAccessor<T>::Get() const noexcept
 }
 
 template <class T>
+void TStateAccessor<T>::SetTimestamp(TSystemTimestamp timestamp)
+{
+    this->EnsureState()->SetTimestamp(timestamp);
+}
+
+template <class T>
 void TStateAccessor<T>::Clear()
 {
     this->EnsureState()->Clear();
