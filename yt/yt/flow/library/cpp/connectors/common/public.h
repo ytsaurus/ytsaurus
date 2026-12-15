@@ -17,6 +17,8 @@ DECLARE_REFCOUNTED_STRUCT(TOrderedAsyncSinkState);
 
 DECLARE_REFCOUNTED_STRUCT(TOrderedBatchingAsyncSinkState);
 
+DECLARE_REFCOUNTED_CLASS(TOrderedDeliveryQueue);
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NFlow

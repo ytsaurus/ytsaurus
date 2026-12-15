@@ -12,6 +12,7 @@
 # Please refer to the build instructions in the repository for more information about manual
 # changes in this file.
 
+add_subdirectory(transport)
 add_subdirectory(unittests)
 
 add_library(flow-extensions-http)
@@ -22,6 +23,7 @@ target_link_libraries(flow-extensions-http PUBLIC
   yutil
   yt-yt-core
   yt-core-https
+  extensions-http-transport
   library-cpp-common
   cpp-connectors-common
   library-cpp-status_profiler
@@ -42,6 +44,7 @@ target_link_libraries(flow-extensions-http.global PUBLIC
   yutil
   yt-yt-core
   yt-core-https
+  extensions-http-transport
   library-cpp-common
   cpp-connectors-common
   library-cpp-status_profiler
