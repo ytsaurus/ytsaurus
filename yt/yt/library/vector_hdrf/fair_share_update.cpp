@@ -361,8 +361,14 @@ void TCompositeElement::DetermineImplicitInferredStrongGuaranteeResources(
                 ? childMainResourceGuarantee / parentMainResourceGuarantee
                 : 0.0;
 
+            // NB: An implicit guarantee above the child's limit is unusable. Moreover, it is harmful:
+            // |AdjustStrongGuarantees| scales the whole guarantee vector of a child to fit into the parent's guarantee,
+            // which is limited by the parent's |LimitsShare|, so an excessive implicit component
+            // would decrease all other components of the guarantee, including the explicit ones.
+            auto childResourceLimit = GetResource(child->GetResourceLimits(), resourceType);
+
             auto& childImplicitGuarantee = implicitGuarantees[childIndex];
-            childImplicitGuarantee = mainResourceRatio * parentResourceGuarantee;
+            childImplicitGuarantee = std::min(mainResourceRatio * parentResourceGuarantee, childResourceLimit);
             totalImplicitGuarantee += *childImplicitGuarantee;
         }
 
