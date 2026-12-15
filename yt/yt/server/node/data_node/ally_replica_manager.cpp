@@ -33,6 +33,10 @@
 
 #include <library/cpp/containers/concurrent_hash/concurrent_hash.h>
 
+#include <algorithm>
+#include <deque>
+#include <iterator>
+
 namespace NYT::NDataNode {
 
 using namespace NChunkClient;
@@ -380,9 +384,9 @@ private:
         // When node is scanned:
         //  - lazy announcements move to immediate if lazy announcements are enabled;
         //  - delayed announcements move to immediate as soon as the time has come;
-        //  - all immediate announcements are sent at once.
+        //  - immediate announcements are sent in bounded batches from the head.
         // Thus, only immediate announcements can be in-flight.
-        std::vector<TChunkReplicaAnnouncement> ImmediateAnnouncements;
+        std::deque<TChunkReplicaAnnouncement> ImmediateAnnouncements;
         std::vector<TChunkReplicaAnnouncement> LazyAnnouncements;
         std::multimap<TInstant, TChunkReplicaAnnouncement> DelayedAnnouncements;
 
@@ -530,16 +534,22 @@ private:
         }
     }
 
-    void FilterOutdatedAnnouncements(TNodeState* nodeState)
+    auto FilterOutdatedAnnouncements(TNodeState* nodeState, i64 maxAnnouncementCount)
     {
         YT_ASSERT_SPINLOCK_AFFINITY(nodeState->SpinLock);
 
         auto& announcements = nodeState->ImmediateAnnouncements;
-        EraseIf(
-            announcements,
+        auto end = announcements.begin() + std::min(ssize(announcements), maxAnnouncementCount);
+        auto filteredBegin = std::remove_if(
+            std::make_reverse_iterator(end),
+            announcements.rend(),
             [&] (const auto& announcement) {
                 return IsOutdated(announcement);
-            });
+            }).base();
+        auto parcelSize = end - filteredBegin;
+        // Removing the outdated prefix does not move surviving announcements.
+        auto parcelBegin = announcements.erase(announcements.begin(), filteredBegin);
+        return MakeIteratorRange(parcelBegin, parcelBegin + parcelSize);
     }
 
     void OnProfiling()
@@ -609,9 +619,13 @@ private:
                 auto nodeId = nodeState->NodeId;
 
                 PromoteLazyAndDelayedAnnouncements(nodeId, nodeState);
-                FilterOutdatedAnnouncements(nodeState);
 
                 if (nodeState->ImmediateAnnouncements.empty()) {
+                    return true;
+                }
+
+                auto parcel = FilterOutdatedAnnouncements(nodeState, config->MaxChunksPerAnnouncementRequest);
+                if (parcel.empty()) {
                     return true;
                 }
 
@@ -640,12 +654,6 @@ private:
                     return true;
                 }
 
-                i64 parcelSize = std::min(
-                    ssize(nodeState->ImmediateAnnouncements),
-                    config->MaxChunksPerAnnouncementRequest);
-                auto parcel = TRange(nodeState->ImmediateAnnouncements)
-                    .Slice(0, parcelSize);
-
                 TDataNodeServiceProxy proxy(channel);
 
                 auto req = proxy.AnnounceChunkReplicas();
@@ -653,14 +661,14 @@ private:
                 ToProto(req->mutable_announcements(), parcel);
                 req->SetTimeout(config->AnnouncementRequestTimeout);
 
-                nodeState->InFlightAnnouncementCount = parcel.Size();
+                nodeState->InFlightAnnouncementCount = parcel.size();
                 asyncRsps.push_back(req->Invoke());
                 processedNodes.push_back(nodeState);
-                announcementsSent += parcel.Size();
+                announcementsSent += parcel.size();
 
                 YT_TLOG_DEBUG("Sent chunk replica announcement request")
                     .With("Address", nodeDescriptor->GetDefaultAddress())
-                    .With("AnnouncementCount", parcel.Size());
+                    .With("AnnouncementCount", parcel.size());
 
                 return true;
             });
