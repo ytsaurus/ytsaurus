@@ -6,6 +6,7 @@ ALLOCATOR(TCMALLOC)
 
 SRCS(
     asan_warning_filter_ut.cpp
+    memory_tracker_ut.cpp
     stderr_writer_ut.cpp
 )
 
