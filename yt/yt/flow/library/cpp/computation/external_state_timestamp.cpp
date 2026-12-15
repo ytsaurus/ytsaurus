@@ -8,6 +8,8 @@
 
 #include <google/protobuf/message.h>
 
+#include <limits>
+
 namespace NYT::NFlow {
 
 using namespace NTableClient;
@@ -56,6 +58,60 @@ TSystemTimestamp ParseToSystemTimestamp(
             return ParseToSystemTimestamp(MakeUnversionedUint64Value(reflection->GetUInt32(message, field)), format);
         case TField::CPPTYPE_UINT64:
             return ParseToSystemTimestamp(MakeUnversionedUint64Value(reflection->GetUInt64(message, field)), format);
+        default:
+            THROW_ERROR_EXCEPTION("Expected an integer timestamp field, got %Qv",
+                field->full_name());
+    }
+}
+
+namespace {
+
+template <class T>
+T EncodeTimestamp(TSystemTimestamp timestamp, ETimestampFormat format)
+{
+    auto multiplier = GetTimestampUnitsPerSecond(format);
+    THROW_ERROR_EXCEPTION_IF(timestamp.Underlying() > static_cast<ui64>(std::numeric_limits<T>::max()) / multiplier,
+        "State timestamp %v is out of range for %v in %Qlv",
+        timestamp,
+        TypeName<T>(),
+        format);
+    return static_cast<T>(timestamp.Underlying() * multiplier);
+}
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
+TUnversionedValue MakeStateTimestampValue(TSystemTimestamp timestamp, ETimestampFormat format, EValueType type)
+{
+    switch (type) {
+        case EValueType::Int64:
+            return MakeUnversionedInt64Value(EncodeTimestamp<i64>(timestamp, format));
+        case EValueType::Uint64:
+            return MakeUnversionedUint64Value(EncodeTimestamp<ui64>(timestamp, format));
+        default:
+            THROW_ERROR_EXCEPTION("Expected an integer state timestamp, got %Qlv",
+                type);
+    }
+}
+
+void SetProtoStateTimestamp(
+    google::protobuf::Message* message,
+    const google::protobuf::FieldDescriptor* field,
+    TSystemTimestamp timestamp,
+    ETimestampFormat format)
+{
+    using TField = google::protobuf::FieldDescriptor;
+    const auto* reflection = message->GetReflection();
+    switch (field->cpp_type()) {
+        case TField::CPPTYPE_INT32:
+            return reflection->SetInt32(message, field, EncodeTimestamp<i32>(timestamp, format));
+        case TField::CPPTYPE_INT64:
+            return reflection->SetInt64(message, field, EncodeTimestamp<i64>(timestamp, format));
+        case TField::CPPTYPE_UINT32:
+            return reflection->SetUInt32(message, field, EncodeTimestamp<ui32>(timestamp, format));
+        case TField::CPPTYPE_UINT64:
+            return reflection->SetUInt64(message, field, EncodeTimestamp<ui64>(timestamp, format));
         default:
             THROW_ERROR_EXCEPTION("Expected an integer timestamp field, got %Qv",
                 field->full_name());

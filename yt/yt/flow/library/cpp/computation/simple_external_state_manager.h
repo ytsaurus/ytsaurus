@@ -36,6 +36,7 @@ public:
         const TExternalStateTimestampSpecPtr& timestampSpec);
 
     TSystemTimestamp GetTimestamp() const;
+    void SetTimestamp(TSystemTimestamp timestamp);
 
     template <class T>
     T GetColumnValue(TStringBuf columnName) const;

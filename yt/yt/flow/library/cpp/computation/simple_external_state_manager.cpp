@@ -70,6 +70,13 @@ TSystemTimestamp TSimpleExternalState::GetTimestamp() const
     return ParseToSystemTimestamp(GetColumn(TimestampColumnIndex_), *TimestampFormat_);
 }
 
+void TSimpleExternalState::SetTimestamp(TSystemTimestamp timestamp)
+{
+    THROW_ERROR_EXCEPTION_UNLESS(TimestampFormat_ && TimestampColumnIndex_ >= 0, "State timestamp is not configured");
+    const auto& column = Schema->Columns()[TimestampColumnIndex_];
+    SetColumn(TimestampColumnIndex_, MakeStateTimestampValue(timestamp, *TimestampFormat_, column.GetWireType()));
+}
+
 int TSimpleExternalState::GetColumnCount() const
 {
     return Overrides_.empty() ? Payload.Underlying().GetCount() : std::ssize(Overrides_);
