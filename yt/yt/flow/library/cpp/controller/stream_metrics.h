@@ -55,6 +55,7 @@ private:
     TLagGaugePtr ReadyTimeLagGauge_;
     NProfiling::TGauge ReadyCountLagGauge_;
     std::optional<NProfiling::TGauge> ReadyByteSizeLagGauge_;
+    std::optional<NProfiling::TGauge> OfferedCountPerSecGauge_;
 };
 
 void UpdateStreamMetrics(
