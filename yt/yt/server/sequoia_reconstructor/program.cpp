@@ -1,3 +1,5 @@
+#include "program.h"
+
 #include "config.h"
 #include "helpers.h"
 #include "mapper.h"
@@ -68,6 +70,8 @@ private:
         RunWithBootstrap(
             config->MasterConfigPath,
             config->SnapshotPath,
+            config->ChangelogPaths,
+            config->ConsistentState,
             [&] (NCellMaster::TBootstrap* bootstrap) {
                 auto consumer = CreateSingleCellRecordsConsumer(config);
 

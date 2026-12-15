@@ -227,6 +227,13 @@ private:
             .Force_ = true,
         });
 
+        TUserJobSpec mapperSpec;
+        std::vector<std::string> changelogFiles;
+        for (const auto& changelogYPath : cellConfig->ChangelogYPaths) {
+            const auto& fileName = changelogFiles.emplace_back(Format("changelog-%v.log", changelogFiles.size()));
+            mapperSpec.AddFile(TRichYPath(changelogYPath).FileName(TString(fileName)));
+        }
+
         auto jobConfigsTablePath = JoinYPaths(cellDir, "job_configs");
         Transaction_->Create(jobConfigsTablePath, ENodeType::NT_TABLE);
         auto writer = Transaction_->CreateTableWriter<TNode>(jobConfigsTablePath);
@@ -235,6 +242,8 @@ private:
             auto jobConfig = New<TYtMapJobConfig>();
             jobConfig->MasterConfigFile = "config";
             jobConfig->SnapshotFile = "snapshot";
+            jobConfig->ChangelogFiles = changelogFiles;
+            jobConfig->ConsistentState = cellConfig->ConsistentState;
             jobConfig->JobCount = Config_->MapperJobCount;
             jobConfig->JobIndex = jobIndex;
             jobConfig->TableIndexes = tableIndexes;
@@ -247,7 +256,7 @@ private:
         }
         writer->Finish();
 
-        auto mapperSpec = TUserJobSpec()
+        mapperSpec
             .AddFile(
                 TRichYPath(cellConfig->ConfigYPath)
                     .FileName("config")
@@ -280,10 +289,15 @@ private:
         YT_TLOG_INFO("Starting map operation")
             .With("CellTag", cellConfig->CellTag);
 
+        auto options = TOperationOptions().Wait(false);
+        if (!changelogFiles.empty()) {
+            // Hydra opens the staged files for writing while rebuilding their indexes.
+            options.Spec(TNode()("mapper", TNode()("copy_files", true)));
+        }
         return Transaction_->Map(
             operationSpec,
             CreateYtMapper(),
-            TOperationOptions().Wait(false));
+            options);
     }
 
     IOperationPtr SortTable(EOutputTableType tableType, TYPath outputPath)
