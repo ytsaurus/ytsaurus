@@ -7,19 +7,140 @@
 
 #include <yt/yt/flow/library/cpp/partitioning/partitioning_coordinator.h>
 
+#include <yt/yt/core/actions/bind.h>
+#include <yt/yt/core/actions/invoker.h>
+
+#include <yt/yt/core/concurrency/scheduler_api.h>
+
 #include <yt/yt/core/misc/collection_helpers.h>
+#include <yt/yt/core/misc/finally.h>
 
 #include <algorithm>
 #include <ranges>
+#include <utility>
 
 namespace NYT::NFlow::NController {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+// Each entry refers to the fixed computation schema for the duration of a scan.
+template <class TValue>
+class TWindowStreamOrder
+{
+public:
+    explicit TWindowStreamOrder(THashMap<TStreamId, TValue>* streams)
+        : Streams_(streams)
+        , Order_(streams->size())
+    { }
+
+    TValue* Find(i64 position, const TStreamId& streamId)
+    {
+        auto*& entry = Order_[position];
+        if (!entry || entry->first != streamId) {
+            auto it = Streams_->find(streamId);
+            if (it == Streams_->end()) {
+                return nullptr;
+            }
+            entry = &*it;
+        }
+        return &entry->second;
+    }
+
+private:
+    THashMap<TStreamId, TValue>* const Streams_;
+    std::vector<typename THashMap<TStreamId, TValue>::value_type*> Order_;
+};
+
+template <class TComputations, class TIsLarge>
+std::optional<TComputationId> FindConcurrentComputation(
+    const IInvokerPtr& invoker,
+    const TComputations& computations,
+    TIsLarge isLarge)
+{
+    if (!invoker || invoker->IsSerialized()) {
+        return std::nullopt;
+    }
+    bool sawLarge = false;
+    for (const auto& [computationId, spec] : computations) {
+        if (isLarge(computationId, spec)) {
+            if (sawLarge) {
+                // Offload the second large computation so the caller can process the first while it runs.
+                return computationId;
+            }
+            sawLarge = true;
+        }
+    }
+    return std::nullopt;
+}
+
+bool IsLargeWindowScan(const TPartitionProgressReports* nodes, size_t streamCount)
+{
+    constexpr size_t MinEntries = 128 * 1024;
+    return nodes && streamCount && nodes->Current.size() > (MinEntries - 1) / streamCount;
+}
+
+template <class TReports>
+std::optional<TStreamBoundsMap> CollectCurrentBounds(
+    const THashSet<TStreamId>& streamIds,
+    const TReports& reports,
+    bool background)
+{
+    const auto completed = MakeCompletedInflightBounds();
+    TStreamBoundsMap result;
+    result.reserve(streamIds.size());
+    for (const auto& streamId : streamIds) {
+        result.emplace(streamId, completed);
+    }
+    TWindowStreamOrder reportsOrder(&result);
+    TWindowStreamOrder boundsOrder(&result);
+    bool hasBounds = false;
+    i64 count = 0;
+    for (const auto& report : reports) {
+        if (background && ++count % 512 == 0) {
+            NConcurrency::Yield();
+        }
+        if (!report) {
+            continue;
+        }
+        const auto point = report->GetLatestInflightPoint();
+        if (report->StreamReports.size() != streamIds.size() ||
+            (point && (point->Epoch < 0 || point->Epoch > report->Epoch || point->Bounds.size() != streamIds.size())))
+        {
+            return std::nullopt;
+        }
+        i64 position = 0;
+        for (const auto& [streamId, stream] : report->StreamReports) {
+            if (!stream || !stream->InflightMetrics || !reportsOrder.Find(position++, streamId)) {
+                return std::nullopt;
+            }
+        }
+        if (point) {
+            position = 0;
+            for (const auto& [streamId, bounds] : point->Bounds) {
+                auto* aggregate = boundsOrder.Find(position++, streamId);
+                if (!aggregate) {
+                    return std::nullopt;
+                }
+                MergeInflightBounds(aggregate, bounds);
+            }
+            hasBounds |= !point->Bounds.empty();
+        }
+    }
+    if (!hasBounds) {
+        result.clear();
+    }
+    return result;
+}
+
+} // namespace
+
 TWindowObservations CollectWindowObservations(
     const TFlowViewPtr& view,
     NPartitioning::TPartitioningCoordinator* coordinator,
-    const THashMap<TJobId, TJobStatusPtr>& jobReports)
+    const THashMap<TJobId, TJobStatusPtr>& jobReports,
+    const IInvokerPtr& scanInvoker)
 {
     const auto& execution = view->State->ExecutionSpec;
     const auto& computations = execution->ExtendedPipelineSpec->GetValue()->Computations;
@@ -39,8 +160,7 @@ TWindowObservations CollectWindowObservations(
     TWindowObservations result;
     for (const auto& [partitionId, partition] : execution->Layout->Partitions) {
         const auto& computation = partition->ComputationId;
-        const auto* spec = computations.FindPtr(computation);
-        if (!spec || partition->State == EPartitionState::Interrupted) {
+        if (!computations.contains(computation) || partition->State == EPartitionState::Interrupted) {
             continue;
         }
         if (partition->State == EPartitionState::Completed) {
@@ -53,42 +173,59 @@ TWindowObservations CollectWindowObservations(
             uncovered.insert(computation);
             continue;
         }
-        const auto& report = GetOrDefault(jobReports, status->JobId, status);
+        const auto& report = GetOrDefaultReference(jobReports, status->JobId, status);
         if (!report || report->JobId != status->JobId || !report->Error.IsOK() || report->IsFinished || report->Epoch < 0 || report->Epoch > epoch) {
             uncovered.insert(computation);
             continue;
         }
         const auto point = report->GetLatestInflightPoint();
-        const auto& ids = (*spec)->AllStreamIds;
-        if (report->StreamReports.size() != ids.size() || (point && (point->Epoch < 0 || point->Epoch > report->Epoch || point->Bounds.size() != ids.size())) ||
-            std::ranges::any_of(ids, [&] (const auto& stream) {
-                const auto* feedback = report->StreamReports.FindPtr(stream);
-                return !feedback || !*feedback || !(*feedback)->InflightMetrics || (point && !point->Bounds.contains(stream));
-            }))
-        {
-            uncovered.insert(computation);
-            continue;
-        }
         if (status->Epoch != epoch || report->Epoch != epoch || (point && point->Epoch != epoch)) {
             olderReports.insert(computation);
         }
         auto& current = result.Computations[computation];
         current.HasCurrentPoints &= point && point->Epoch == epoch && report->Epoch == epoch;
         current.JobReports.emplace(status->JobId, report);
-        if (point) {
-            auto& local = result.LocalBounds[computation];
-            for (const auto& [streamId, bounds] : point->Bounds) {
-                auto& aggregate = local.try_emplace(streamId, completed).first->second;
-                MergeInflightBounds(&aggregate, bounds);
-            }
-        }
         result.PartitionReports[computation].Current.emplace(partitionId, report);
     }
+    const auto concurrent = FindConcurrentComputation(scanInvoker, computations, [&] (const auto& computationId, const auto& spec) {
+        return !uncovered.contains(computationId) && IsLargeWindowScan(result.PartitionReports.FindPtr(computationId), spec->AllStreamIds.size());
+    });
+    TFuture<std::optional<TStreamBoundsMap>> backgroundBounds;
+    if (concurrent) {
+        backgroundBounds = BIND_NO_PROPAGATE([
+            streamIds = GetOrCrash(computations, *concurrent)->AllStreamIds,
+            reports = GetValues(GetOrCrash(result.PartitionReports, *concurrent).Current)
+        ] {
+            return CollectCurrentBounds(streamIds, reports, /*background*/ true);
+        }).AsyncVia(scanInvoker)
+            .Run();
+    }
+    auto cancelScan = Finally([&] {
+        if (backgroundBounds && !backgroundBounds.IsSet()) {
+            backgroundBounds.Cancel(TError("The controller iteration ended"));
+        }
+    });
     for (const auto& [computationId, spec] : computations) {
         if (uncovered.contains(computationId)) {
             continue;
         }
         auto& nodes = result.PartitionReports[computationId];
+        auto localBounds = concurrent == computationId
+            ? NConcurrency::WaitFor(std::exchange(backgroundBounds, {}).AsUnique())
+                .ValueOrThrow()
+            : CollectCurrentBounds(spec->AllStreamIds, nodes.Current | std::views::values, /*background*/ false);
+        if (!localBounds) {
+            uncovered.insert(computationId);
+            continue;
+        }
+        if (!result.Computations[computationId].HasCurrentPoints) {
+            for (const auto& streamId : spec->AllStreamIds) {
+                (*localBounds)[streamId] = TStreamInflightBounds{};
+            }
+        }
+        if (!localBounds->empty()) {
+            result.LocalBounds.emplace(computationId, std::move(*localBounds));
+        }
         try {
             const auto partitions = GetKeys(nodes.Current);
             auto snapshot = coordinator->ObserveProgress(computationId, partitions, view);
@@ -97,11 +234,6 @@ TWindowObservations CollectWindowObservations(
                 continue;
             }
             auto& observation = result.Computations[computationId];
-            if (!observation.HasCurrentPoints) {
-                for (const auto& stream : spec->AllStreamIds) {
-                    result.LocalBounds[computationId][stream] = TStreamInflightBounds{};
-                }
-            }
             auto& source = snapshot.SourceProgress
                 .ValueOrThrow();
             observation.Groups = std::move(source.Groups);
@@ -167,7 +299,7 @@ std::optional<TSystemTimestamp> GetWindowReadAlignmentWatermark(
     const TComputationSpecPtr& spec,
     const TPartitionProgressReports& reports)
 {
-    if (!spec->WatermarkStrategy->WatermarkAlignment || spec->OutputStreamIds.empty()) {
+    if (!spec->WatermarkStrategy->WatermarkAlignment || spec->OutputStreamIds.empty() || reports.ReadAlignmentExcludedKeys.empty()) {
         return std::nullopt;
     }
 
@@ -225,6 +357,90 @@ struct TWatermarkRange
     }
 };
 
+void MergeMinTriggerTimestamp(std::optional<TSystemTimestamp>* current, std::optional<TSystemTimestamp> value)
+{
+    if (value) {
+        *current = std::min(current->value_or(*value), *value);
+    }
+}
+
+struct TLiveStreamMetrics
+{
+    TInflightMetricsPtr Metrics;
+    TWatermarkRange SystemWatermarks;
+    TWatermarkRange EventWatermarks;
+    std::optional<TSystemTimestamp> MinTriggerTimestamp;
+    TSystemTimestamp ReadyWatermark;
+    bool ReadyWatermarkUnknown = false;
+    const TTimerTriggerCondition* Condition = nullptr;
+
+    void Add(
+        const TStreamProgressReport& report,
+        const TPipelineWatermarkHistoryPtr& history,
+        TSystemTimestamp now)
+    {
+        SystemWatermarks.Add(report.SystemWatermark);
+        EventWatermarks.Add(report.EventWatermark);
+        MergeMinTriggerTimestamp(&MinTriggerTimestamp, report.MinTriggerTimestamp);
+        InPlaceMergeInflightMetrics(Metrics, report.InflightMetrics, EInflightMerge::Sum, /*allowPartial*/ true);
+        if (Condition && !ReadyWatermarkUnknown) {
+            auto candidate = ResolvePartitionReadyWatermark(
+                *Condition,
+                report.MinTriggerTimestamp,
+                report.SystemWatermark,
+                *history,
+                now);
+            if (candidate) {
+                ReadyWatermark = std::min(ReadyWatermark, *candidate);
+            } else {
+                ReadyWatermarkUnknown = true;
+            }
+        }
+    }
+};
+
+using TLiveStreamMetricsMap = THashMap<TStreamId, TLiveStreamMetrics>;
+
+template <class TReports>
+TLiveStreamMetricsMap CollectLiveStreamMetrics(
+    TLiveStreamMetricsMap result,
+    const TReports& reports,
+    const TPipelineWatermarkHistoryPtr& history,
+    const TInflightMetricsPtr& completedMetrics,
+    TSystemTimestamp now,
+    bool background)
+{
+    TWindowStreamOrder order(&result);
+    // Completed partitions have identical watermarks and zero lifecycle metrics.
+    bool sawCompleted = false;
+    i64 count = 0;
+    for (const auto& report : reports) {
+        if (background && ++count % 512 == 0) {
+            NConcurrency::Yield();
+        }
+        if (!report) {
+            if (!sawCompleted) {
+                for (auto& [streamId, stream] : result) {
+                    stream.SystemWatermarks.Add(now);
+                    stream.EventWatermarks.Add(now);
+                    InPlaceMergeInflightMetrics(stream.Metrics, completedMetrics, EInflightMerge::Sum, /*allowPartial*/ true);
+                }
+                sawCompleted = true;
+            }
+            continue;
+        }
+
+        YT_VERIFY(report->StreamReports.size() == result.size());
+        i64 position = 0;
+        for (const auto& [streamId, reportStream] : report->StreamReports) {
+            auto* stream = order.Find(position++, streamId);
+            YT_VERIFY(stream);
+            stream->Add(*reportStream, history, now);
+        }
+    }
+    return result;
+}
+
 TStreamTraverseDataPtr ProjectStreamStatus(const TStreamStatusPtr& status)
 {
     auto result = New<TStreamTraverseData>();
@@ -237,13 +453,6 @@ TStreamTraverseDataPtr ProjectStreamStatus(const TStreamStatusPtr& status)
     result->ReadyWatermark = status->ReadyWatermark;
     result->ReadyWatermarkUnknown = status->ReadyWatermarkUnknown;
     return result;
-}
-
-void MergeMinTriggerTimestamp(std::optional<TSystemTimestamp>* current, std::optional<TSystemTimestamp> value)
-{
-    if (value) {
-        *current = std::min(current->value_or(*value), *value);
-    }
 }
 
 TStreamStatusPtr MergeStatuses(const auto& streams, i64 epoch, TSystemTimestamp now)
@@ -283,7 +492,8 @@ void FinalizeWindowStatus(
     const TFlowViewPtr& view,
     const TWindowObservations& observations,
     const TWindowProgressResult& result,
-    const TPipelineStatusPtr& previous)
+    const TPipelineStatusPtr& previous,
+    const IInvokerPtr& scanInvoker)
 {
     const auto& execution = view->State->ExecutionSpec;
     const auto& projection = view->State->TraverseData;
@@ -300,10 +510,45 @@ void FinalizeWindowStatus(
     std::vector<TStreamStatusPtr> outputs;
     const auto completedMetrics = MakeCompletedInflightMetrics();
     const bool gcCovered = !execution->Layout->GetUpdated() && view->EphemeralState->TraverseUncoveredComputations.empty();
-    for (const auto& [computation, spec] : execution->PipelineSpec->GetValue()->Computations) {
+    const auto& computations = execution->PipelineSpec->GetValue()->Computations;
+    const auto& extended = execution->ExtendedPipelineSpec->GetValue()->Computations;
+    const auto concurrent = FindConcurrentComputation(scanInvoker, computations, [&] (const auto& computationId, const auto& spec) {
+        // Timer resolution needs the scheduler-owned watermark history.
+        return spec->TimerStreams.empty() && IsLargeWindowScan(observations.PartitionReports.FindPtr(computationId), GetOrCrash(extended, computationId)->AllStreamIds.size());
+    });
+    auto takeMetrics = [&] (const TComputationId& computation, const TTimerTriggerConditions& conditions) {
+        const auto& statuses = GetOrCrash(result.Streams, computation);
+        TLiveStreamMetricsMap metrics;
+        metrics.reserve(statuses.size());
+        for (const auto& [streamId, status] : statuses) {
+            auto& stream = metrics[streamId];
+            stream.Metrics = std::move(status->InflightMetrics);
+            stream.ReadyWatermark = now;
+            stream.Condition = conditions.FindPtr(streamId);
+        }
+        return metrics;
+    };
+    TFuture<TLiveStreamMetricsMap> backgroundMetrics;
+    if (concurrent) {
+        backgroundMetrics = BIND_NO_PROPAGATE([
+            metrics = takeMetrics(*concurrent, {}),
+            reports = GetValues(GetOrCrash(observations.PartitionReports, *concurrent).Current),
+            completedMetrics,
+            now
+        ] () mutable {
+            return CollectLiveStreamMetrics(std::move(metrics), reports, nullptr, completedMetrics, now, /*background*/ true);
+        }).AsyncVia(scanInvoker)
+            .Run();
+    }
+    auto cancelScan = Finally([&] {
+        if (backgroundMetrics && !backgroundMetrics.IsSet()) {
+            backgroundMetrics.Cancel(TError("The controller iteration ended"));
+        }
+    });
+    for (const auto& [computation, spec] : computations) {
         auto& node = projection->Computations[computation] = New<TNodeTraverseData>();
         const auto* nodes = observations.PartitionReports.FindPtr(computation);
-        const auto& streamIds = GetOrCrash(execution->ExtendedPipelineSpec->GetValue()->Computations, computation)->AllStreamIds;
+        const auto& streamIds = GetOrCrash(extended, computation)->AllStreamIds;
         if (nodes) {
             view->EphemeralState->StreamTraverseDataMetrics[computation].clear();
         }
@@ -312,54 +557,41 @@ void FinalizeWindowStatus(
         }
         const auto& statuses = GetOrCrash(result.Streams, computation);
         const auto conditions = BuildTimerTriggerConditions(spec->TimerStreams, spec->StreamsDependency);
+        TLiveStreamMetricsMap liveMetrics;
+        if (nodes) {
+            liveMetrics = concurrent == computation
+                ? NConcurrency::WaitFor(std::exchange(backgroundMetrics, {}).AsUnique())
+                    .ValueOrThrow()
+                : CollectLiveStreamMetrics(
+                    takeMetrics(computation, conditions),
+                    nodes->Current | std::views::values,
+                    view->State->WatermarkHistory,
+                    completedMetrics,
+                    now,
+                    /*background*/ false);
+        }
         for (const auto& streamId : streamIds) {
             const bool input = spec->InputStreamIds.contains(streamId);
             const auto globalId = MakeGlobalStreamId(computation, streamId, spec);
             const auto& status = GetOrCrash(statuses, streamId);
             const auto* condition = conditions.FindPtr(streamId);
-            auto ready = now;
             status->ReadyWatermarkUnknown = condition && !nodes;
             if (nodes) {
-                const auto& metrics = status->InflightMetrics;
-                TWatermarkRange systemWatermarks;
-                TWatermarkRange eventWatermarks;
-                for (const auto& [_, report] : nodes->Current) {
-                    if (!report) {
-                        systemWatermarks.Add(now);
-                        eventWatermarks.Add(now);
-                        InPlaceMergeInflightMetrics(metrics, completedMetrics, EInflightMerge::Sum, /*allowPartial*/ true);
-                        continue;
-                    }
-                    const auto& stream = GetOrCrash(report->StreamReports, streamId);
-                    systemWatermarks.Add(stream->SystemWatermark);
-                    eventWatermarks.Add(stream->EventWatermark);
-                    MergeMinTriggerTimestamp(&status->MinTriggerTimestamp, stream->MinTriggerTimestamp);
-                    InPlaceMergeInflightMetrics(metrics, stream->InflightMetrics, EInflightMerge::Sum, /*allowPartial*/ true);
-                    if (condition && !status->ReadyWatermarkUnknown) {
-                        auto candidate = ResolvePartitionReadyWatermark(
-                            *condition,
-                            stream->MinTriggerTimestamp,
-                            stream->SystemWatermark,
-                            *view->State->WatermarkHistory,
-                            now);
-                        if (candidate) {
-                            ready = std::min(ready, *candidate);
-                        } else {
-                            status->ReadyWatermarkUnknown = true;
-                        }
-                    }
+                auto& live = GetOrCrash(liveMetrics, streamId);
+                status->MinTriggerTimestamp = live.MinTriggerTimestamp;
+                status->ReadyWatermarkUnknown = live.ReadyWatermarkUnknown;
+                if (condition && !status->ReadyWatermarkUnknown) {
+                    status->ReadyWatermark = std::max(live.ReadyWatermark, status->Progress->SystemWatermark);
                 }
                 if (const auto* future = nodes->Future.FindPtr(streamId)) {
-                    systemWatermarks.Add(future->Bounds.MinSystemTimestamp.value_or(now));
-                    eventWatermarks.Add(future->Bounds.MinEventTimestamp.value_or(now));
-                    InPlaceMergeInflightMetrics(metrics, future->Metrics, EInflightMerge::Sum, /*allowPartial*/ true);
+                    live.SystemWatermarks.Add(future->Bounds.MinSystemTimestamp.value_or(now));
+                    live.EventWatermarks.Add(future->Bounds.MinEventTimestamp.value_or(now));
+                    InPlaceMergeInflightMetrics(live.Metrics, future->Metrics, EInflightMerge::Sum, /*allowPartial*/ true);
                 }
                 auto& spread = view->EphemeralState->StreamTraverseDataMetrics[computation][streamId] = New<TStreamTraverseDataMetrics>();
-                spread->SystemWatermarkMinMaxDifference = systemWatermarks.GetDifference();
-                spread->EventWatermarkMinMaxDifference = eventWatermarks.GetDifference();
-                if (condition && !status->ReadyWatermarkUnknown) {
-                    status->ReadyWatermark = std::max(ready, status->Progress->SystemWatermark);
-                }
+                spread->SystemWatermarkMinMaxDifference = live.SystemWatermarks.GetDifference();
+                spread->EventWatermarkMinMaxDifference = live.EventWatermarks.GetDifference();
+                status->InflightMetrics = std::move(live.Metrics);
             } else if (previous) {
                 const auto* oldStatuses = input ? previous->ConsumerInputs.FindPtr(computation) : &previous->Streams;
                 if (const auto* old = oldStatuses ? oldStatuses->FindPtr(globalId) : nullptr) {

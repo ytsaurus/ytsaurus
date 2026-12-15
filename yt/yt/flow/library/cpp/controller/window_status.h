@@ -29,7 +29,8 @@ struct TWindowObservations
 TWindowObservations CollectWindowObservations(
     const TFlowViewPtr& view,
     NPartitioning::TPartitioningCoordinator* coordinator,
-    const THashMap<TJobId, TJobStatusPtr>& jobReports);
+    const THashMap<TJobId, TJobStatusPtr>& jobReports,
+    const IInvokerPtr& scanInvoker = nullptr);
 
 bool HasSameProgressCoverage(
     const TComputationProgressObservation& sampled,
@@ -44,7 +45,8 @@ void FinalizeWindowStatus(
     const TFlowViewPtr& view,
     const TWindowObservations& observations,
     const TWindowProgressResult& result,
-    const TPipelineStatusPtr& previous);
+    const TPipelineStatusPtr& previous,
+    const IInvokerPtr& scanInvoker = nullptr);
 
 ////////////////////////////////////////////////////////////////////////////////
 

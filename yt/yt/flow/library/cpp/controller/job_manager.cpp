@@ -487,7 +487,7 @@ public:
 
         const auto& execution = flowView->State->ExecutionSpec;
         const bool replay = PendingProgressFacts_ && PendingProgressFacts_->Epoch == execution->GetEpoch();
-        auto observations = CollectWindowObservations(flowView, PartitioningCoordinator_.Get(), jobReports);
+        auto observations = CollectWindowObservations(flowView, PartitioningCoordinator_.Get(), jobReports, Context_->Invoker);
         if (replay) {
             // Keep fresh local bounds for drain. GC and suppression require the sampled reports.
             for (const auto& [computationId, fresh] : observations.Computations) {
@@ -524,7 +524,7 @@ public:
         if (!previous && committedState) {
             RestoreConsumerWatermarks(*committedState, &result);
         }
-        FinalizeWindowStatus(flowView, observations, result, previous);
+        FinalizeWindowStatus(flowView, observations, result, previous, Context_->Invoker);
 
         for (const auto& [computationId, reports] : observations.PartitionReports) {
             const auto& spec = GetOrCrash(Spec_->Computations, computationId);
