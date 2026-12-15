@@ -89,8 +89,12 @@ IThroughputThrottlerPtr TAdaptiveThrottlerWorker::CreateClient(
         std::move(priorityProvider),
         std::move(computationId),
         std::move(controlRpcErrorState));
+    auto client = New<TJobClient>(MakeStrong(this), std::move(state));
+    profiler.WithMemOnly().AddFuncGauge("/queue_size", client, [client = client.Get()] {
+        return client->GetQueueTotalAmount();
+    });
     return CreateLocalThrottler(
-        New<TJobClient>(MakeStrong(this), std::move(state)),
+        std::move(client),
         AdmissionPool_->GetFailureFuture(),
         std::move(profiler));
 }

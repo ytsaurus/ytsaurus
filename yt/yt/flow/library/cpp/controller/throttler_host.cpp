@@ -54,7 +54,7 @@ public:
         IInvokerPtr invoker,
         NLogging::TLogger logger,
         NProfiling::TProfiler profiler)
-        : AdaptiveController_(New<TAdaptiveThrottlerController>(invoker))
+        : AdaptiveController_(New<TAdaptiveThrottlerController>(invoker, profiler.WithPrefix("/adaptive")))
         , Service_(CreateDistributedThrottlerServiceWithAdaptiveController(
             New<TDistributedThrottlerServiceConfig>(),
             std::move(invoker),

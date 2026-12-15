@@ -1357,13 +1357,16 @@ void TDynamicThrottlerSpec::Register(TRegistrar registrar)
                 "use_class_weights_as_limit",
                 "classes");
         }
-        if (spec->Mode == EThrottlerMode::Adaptive) {
-            auto limit = spec->GetEffectiveLimit();
-            THROW_ERROR_EXCEPTION_IF(!limit, "Adaptive throttler requires a limit or use_class_weights_as_limit");
 
-            // GetAvailable returns the worker bucket's credit in signed quota units.
-            const auto capacity = *limit * spec->Adaptive->LocalBucketPeriod.SecondsFloat();
-            THROW_ERROR_EXCEPTION_IF(capacity >= std::ldexp(1.0, 63), "Adaptive throttler bucket capacity must fit in a signed 64-bit quota amount");
+        if (auto limit = spec->GetEffectiveLimit()) {
+            auto period = spec->Mode == EThrottlerMode::Adaptive
+                ? spec->Adaptive->LocalBucketPeriod
+                : spec->Period;
+            THROW_ERROR_EXCEPTION_IF(*limit * period.SecondsFloat() >= std::ldexp(1.0, 63),
+                "Throttler bucket capacity must fit in a signed 64-bit quota amount")
+                .With("mode", spec->Mode)
+                .With("limit", *limit)
+                .With("bucket_period", period);
         }
     });
 }

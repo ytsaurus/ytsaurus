@@ -56,11 +56,12 @@ protected:
         Queue_->Shutdown();
     }
 
-    void Reconfigure(double limit, TDuration bucketPeriod = TDuration::MilliSeconds(100))
+    void Reconfigure(std::optional<double> limit, TDuration bucketPeriod = TDuration::MilliSeconds(100))
     {
-        auto config = New<TAdaptiveThrottlerConfig>();
-        config->LocalBucketPeriod = bucketPeriod;
-        Pool_->Reconfigure(limit, std::move(config));
+        auto spec = New<TDynamicThrottlerSpec>();
+        spec->Limit = limit;
+        spec->Adaptive->LocalBucketPeriod = bucketPeriod;
+        Pool_->Reconfigure(std::move(spec));
     }
 
     std::vector<TPartitionSample> Sample()
@@ -70,7 +71,7 @@ protected:
     }
 
     bool Grant(
-        double rate,
+        std::optional<double> rate,
         TDuration validity = TDuration::Seconds(30),
         THashMap<TQuotaClassId, double> classWeights = {},
         THashMap<std::string, double> clientWeights = {})
@@ -107,6 +108,55 @@ protected:
             .ValueOrThrow();
     }
 };
+
+TEST_F(TInputAdmissionPoolTest, UnlimitedLeaseDrainsWaitersAndDoesNotCarryCreditOrDebt)
+{
+    auto client = Pool_->RegisterClient("partition", {}, {});
+    Pool_->Acquire(client, 500);
+    auto pending = Pool_->Throttle(client, 1000);
+    Reconfigure(std::nullopt);
+    EXPECT_FALSE(Grant(std::nullopt, TDuration::Zero()));
+    EXPECT_FALSE(pending.IsSet());
+    ASSERT_TRUE(Grant(std::nullopt));
+    EXPECT_EQ(0, Pool_->GetAllocatedRate());
+    EXPECT_TRUE(WaitFor(pending.WithTimeout(TDuration::Seconds(1))).IsOK());
+    EXPECT_EQ(0, Pool_->GetQueueTotalAmount(client));
+    EXPECT_FALSE(Pool_->IsOverdraft());
+    EXPECT_EQ(TDuration::Zero(), Pool_->GetEstimatedOverdraftDuration(client));
+    constexpr auto Max = std::numeric_limits<i64>::max();
+    EXPECT_EQ(Max, Pool_->GetAvailable());
+    EXPECT_TRUE(Pool_->TryAcquire(client, Max));
+    EXPECT_EQ(Max, Pool_->TryAcquireAvailable(client, Max));
+    Pool_->Acquire(client, Max);
+    Pool_->Release(1);
+    EXPECT_EQ(Max, Pool_->GetAvailable());
+
+    Reconfigure(0);
+    ASSERT_TRUE(Grant(std::nullopt));
+    EXPECT_TRUE(Pool_->IsOverdraft());
+    EXPECT_EQ(0, Pool_->GetAvailable());
+    EXPECT_FALSE(Pool_->TryAcquire(client, 1));
+    Reconfigure(10);
+    ASSERT_TRUE(Grant(std::nullopt));
+    EXPECT_EQ(0, Pool_->GetAllocatedRate());
+    EXPECT_FALSE(Pool_->TryAcquire(client, 1));
+    EXPECT_TRUE(Grant(100));
+    EXPECT_EQ(10, Pool_->GetAllocatedRate());
+}
+
+TEST_F(TInputAdmissionPoolTest, UnlimitedLeaseExpiresWithoutAnotherHeartbeat)
+{
+    auto client = Pool_->RegisterClient("partition", {}, {});
+    Reconfigure(std::nullopt);
+    ASSERT_TRUE(Grant(std::nullopt, TDuration::MilliSeconds(100)));
+    EXPECT_TRUE(Pool_->TryAcquire(client, 10));
+    Sleep(TDuration::MilliSeconds(150));
+    EXPECT_FALSE(Pool_->TryAcquire(client, 1));
+    EXPECT_EQ(0, Pool_->TryAcquireAvailable(client, 1));
+    EXPECT_EQ(0, Pool_->GetAvailable());
+    EXPECT_TRUE(Pool_->IsOverdraft());
+    EXPECT_EQ(TDuration::Max(), Pool_->GetEstimatedOverdraftDuration(client));
+}
 
 TEST_F(TInputAdmissionPoolTest, FullyBlockedDemandThenDrain)
 {

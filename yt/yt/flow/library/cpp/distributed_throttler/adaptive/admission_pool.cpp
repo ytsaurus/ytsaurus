@@ -74,12 +74,27 @@ struct TInputAdmissionPool::TClientState
 
 ////////////////////////////////////////////////////////////////////////////////
 
+bool TInputAdmissionPool::TRateGrant::IsUnlimitedAt(TDuration now) const
+{
+    return !Rate && now < Deadline;
+}
+
+double TInputAdmissionPool::TRateGrant::GetRefillRate() const
+{
+    return Rate.value_or(0);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 TInputAdmissionPool::TInputAdmissionPool(
     IInvokerPtr invoker,
     NLogging::TLogger logger,
-    TClosure onFirstDemand)
+    TClosure onFirstDemand,
+    NProfiling::TProfiler profiler)
     : Invoker_(std::move(invoker))
     , Logger(std::move(logger))
+    , ClassProfiler_(profiler.WithPrefix("/quota_class"))
+    , DefaultGranted_(ClassProfiler_.WithRequiredTag("quota_class", DefaultQuotaClassId).Counter("/granted"))
     , OnFirstDemand_(std::move(onFirstDemand))
 { }
 
@@ -182,14 +197,20 @@ i64 TInputAdmissionPool::TryAcquireImpl(const TClientStatePtr& client, i64 amoun
     if (amount == 0) {
         return 0;
     }
+    auto classId = client->GetClassId();
     auto guard = Guard(AdmissionLock_);
-    UpdateAvailableLocked(Uptime());
+    auto now = Uptime();
+    UpdateAvailableLocked(now);
     i64 acquired = 0;
-    if (PendingRequestCount_ == 0 && !Failure_.IsSet() && Available_ > 0) {
-        acquired = allowOverdraft || Available_ >= amount ? amount : static_cast<i64>(Available_);
-        Available_ -= acquired;
+    if (PendingRequestCount_ == 0 && !Failure_.IsSet()) {
+        if (Grant_.IsUnlimitedAt(now)) {
+            acquired = amount;
+        } else if (Available_ > 0) {
+            acquired = allowOverdraft || Available_ >= amount ? amount : static_cast<i64>(Available_);
+            Available_ -= acquired;
+        }
     }
-    client->AccountAdmission(acquired);
+    AccountAdmissionLocked(client, classId, acquired);
     client->UnmetImmediateDemand += std::min(amount - acquired, std::numeric_limits<i64>::max() - client->UnmetImmediateDemand);
     client->NeedsWholeToken |= !allowOverdraft;
     NotifyFirstDemand(std::move(guard));
@@ -202,10 +223,14 @@ void TInputAdmissionPool::Acquire(const TClientStatePtr& client, i64 amount)
     if (amount == 0) {
         return;
     }
+    auto classId = client->GetClassId();
     auto guard = Guard(AdmissionLock_);
-    UpdateAvailableLocked(Uptime());
-    Available_ -= amount;
-    client->AccountAdmission(amount);
+    auto now = Uptime();
+    UpdateAvailableLocked(now);
+    if (!Grant_.IsUnlimitedAt(now)) {
+        Available_ -= amount;
+    }
+    AccountAdmissionLocked(client, classId, amount);
     NotifyFirstDemand(std::move(guard));
 }
 
@@ -220,7 +245,7 @@ void TInputAdmissionPool::Release(i64 amount)
     UpdateAvailableLocked(now);
     auto capacity = now < Grant_.Deadline ? GetBucketCapacityLocked() : 0.0L;
     Available_ = std::min(capacity, Available_ + amount);
-    if (PendingRequestCount_ > 0 && now < Grant_.Deadline && Grant_.Rate > 0) {
+    if (PendingRequestCount_ > 0 && now < Grant_.Deadline && Grant_.GetRefillRate() > 0) {
         guard.Release();
         Invoker_->Invoke(BIND([this, this_ = MakeStrong(this)] {
             TDelayedExecutor::CancelAndClear(QuotaAvailableCookie_);
@@ -232,15 +257,17 @@ void TInputAdmissionPool::Release(i64 amount)
 bool TInputAdmissionPool::IsOverdraft() const
 {
     auto guard = Guard(AdmissionLock_);
-    UpdateAvailableLocked(Uptime());
-    return Available_ <= 0;
+    auto now = Uptime();
+    UpdateAvailableLocked(now);
+    return !Grant_.IsUnlimitedAt(now) && Available_ <= 0;
 }
 
 i64 TInputAdmissionPool::GetAvailable() const
 {
     auto guard = Guard(AdmissionLock_);
-    UpdateAvailableLocked(Uptime());
-    if (Available_ >= std::numeric_limits<i64>::max()) {
+    auto now = Uptime();
+    UpdateAvailableLocked(now);
+    if (Grant_.IsUnlimitedAt(now) || Available_ >= std::numeric_limits<i64>::max()) {
         return std::numeric_limits<i64>::max();
     }
     if (Available_ <= std::numeric_limits<i64>::min()) {
@@ -249,14 +276,24 @@ i64 TInputAdmissionPool::GetAvailable() const
     return static_cast<i64>(Available_);
 }
 
+double TInputAdmissionPool::GetAllocatedRate() const
+{
+    auto guard = Guard(AdmissionLock_);
+    return !Failure_.IsSet() && Uptime() < Grant_.Deadline ? Grant_.GetRefillRate() : 0;
+}
+
 TDuration TInputAdmissionPool::GetEstimatedOverdraftDuration(const TClientStatePtr& client) const
 {
     auto guard = Guard(AdmissionLock_);
-    if (Grant_.Rate == 0 || Uptime() >= Grant_.Deadline) {
+    auto now = Uptime();
+    if (now >= Grant_.Deadline || Grant_.Rate == 0) {
         return TDuration::Max();
     }
+    if (!Grant_.Rate) {
+        return TDuration::Zero();
+    }
     auto queued = std::ldexp(static_cast<long double>(GetHigh(client->QueueAmount)), 64) + GetLow(client->QueueAmount);
-    auto micros = queued * TDuration::Seconds(1).MicroSeconds() / Grant_.Rate;
+    auto micros = queued * TDuration::Seconds(1).MicroSeconds() / *Grant_.Rate;
     if (micros >= TDuration::Max().MicroSeconds()) {
         return TDuration::Max();
     }
@@ -271,7 +308,7 @@ i64 TInputAdmissionPool::GetQueueTotalAmount(const TClientStatePtr& client) cons
 
 bool TInputAdmissionPool::ApplyRate(
     TDuration deadline,
-    double rate,
+    std::optional<double> rate,
     const THashMap<TQuotaClassId, double>& classWeights,
     const THashMap<std::string, double>& clientWeights)
 {
@@ -281,7 +318,7 @@ bool TInputAdmissionPool::ApplyRate(
     if (Failure_.IsSet() || now >= deadline) {
         return false;
     }
-    THROW_ERROR_EXCEPTION_IF(!std::isfinite(rate) || rate < 0,
+    THROW_ERROR_EXCEPTION_IF(rate && (!std::isfinite(*rate) || *rate < 0),
         "Invalid adaptive rate %v",
         rate);
     for (const auto& [classId, weight] : classWeights) {
@@ -299,7 +336,7 @@ bool TInputAdmissionPool::ApplyRate(
     for (const auto& [id, _] : classWeights) {
         Classes_.try_emplace(id);
     }
-    SetGrant({std::min(rate, Limit_), deadline}, BucketPeriod_);
+    SetGrant({rate, deadline}, BucketPeriod_);
     ClassScheduler_.Reconfigure(classWeights);
     for (const auto& [id, client] : Clients_) {
         client->Weight = GetOrDefault(clientWeights, id, 1.0);
@@ -318,11 +355,20 @@ bool TInputAdmissionPool::ApplyRate(
     return true;
 }
 
-void TInputAdmissionPool::Reconfigure(double limit, TAdaptiveThrottlerConfigPtr config)
+void TInputAdmissionPool::Reconfigure(TDynamicThrottlerSpecPtr spec)
 {
-    Invoker_->Invoke(BIND([this, this_ = MakeStrong(this), limit, config = std::move(config)] {
-        Limit_ = limit;
-        SetGrant({std::min(Grant_.Rate, limit), Grant_.Deadline}, config->LocalBucketPeriod);
+    Invoker_->Invoke(BIND([this, this_ = MakeStrong(this), spec = std::move(spec)] {
+        THashMap<TQuotaClassId, NProfiling::TCounter> counters;
+        for (const auto& [id, _] : spec->Classes) {
+            auto* counter = GrantedByClass_.FindPtr(id.Underlying());
+            counters.emplace(id.Underlying(), counter ? *counter : ClassProfiler_.WithRequiredTag("quota_class", id.Underlying()).Counter("/granted"));
+        }
+        {
+            auto guard = Guard(AdmissionLock_);
+            GrantedByClass_.swap(counters);
+        }
+        Limit_ = spec->GetEffectiveLimit();
+        SetGrant(Grant_, spec->Adaptive->LocalBucketPeriod);
         Drain();
     }));
 }
@@ -403,6 +449,16 @@ std::vector<TPartitionSample> TInputAdmissionPool::SampleProgress()
         });
     }
     return samples;
+}
+
+void TInputAdmissionPool::AccountAdmissionLocked(const TClientStatePtr& client, const TQuotaClassId& classId, i64 amount)
+{
+    YT_ASSERT_SPINLOCK_AFFINITY(AdmissionLock_);
+
+    client->AccountAdmission(amount);
+    if (amount > 0) {
+        GetOrDefaultReference(GrantedByClass_, classId, DefaultGranted_).Increment(amount);
+    }
 }
 
 void TInputAdmissionPool::AccountDequeue(const TClientStatePtr& client, i64 amount)
@@ -504,6 +560,13 @@ void TInputAdmissionPool::SetGrant(TRateGrant grant, TDuration bucketPeriod)
     auto guard = Guard(AdmissionLock_);
     auto now = Uptime();
     UpdateAvailableLocked(now);
+    // A delayed unlimited reply must not revoke a local limit.
+    if (Limit_) {
+        grant.Rate = std::min(grant.GetRefillRate(), *Limit_);
+    }
+    if (!grant.Rate) {
+        Available_ = 0;
+    }
     Grant_ = grant;
     BucketPeriod_ = bucketPeriod;
     Available_ = std::min(Available_, GetBucketCapacityLocked());
@@ -519,7 +582,7 @@ long double TInputAdmissionPool::GetBucketCapacityLocked() const
 {
     YT_ASSERT_SPINLOCK_AFFINITY(AdmissionLock_);
 
-    return Grant_.Rate * static_cast<long double>(BucketPeriod_.SecondsFloat());
+    return Grant_.GetRefillRate() * static_cast<long double>(BucketPeriod_.SecondsFloat());
 }
 
 void TInputAdmissionPool::UpdateAvailableLocked(TDuration now) const
@@ -527,9 +590,10 @@ void TInputAdmissionPool::UpdateAvailableLocked(TDuration now) const
     YT_ASSERT_SPINLOCK_AFFINITY(AdmissionLock_);
 
     auto end = std::min(now, Grant_.Deadline);
-    if (Grant_.Rate > 0 && end > LastUpdated_) {
+    auto refillRate = Grant_.GetRefillRate();
+    if (refillRate > 0 && end > LastUpdated_) {
         Available_ = std::min(
-            Available_ + Grant_.Rate * static_cast<long double>((end - LastUpdated_).SecondsFloat()),
+            Available_ + refillRate * static_cast<long double>((end - LastUpdated_).SecondsFloat()),
             GetBucketCapacityLocked());
     }
     if (now >= Grant_.Deadline) {
@@ -551,7 +615,7 @@ void TInputAdmissionPool::OnQuotaAvailable(bool aborted)
 
 void TInputAdmissionPool::Drain()
 {
-    while (!Failure_.IsSet() && Grant_.Rate > 0) {
+    while (!Failure_.IsSet() && (!Grant_.Rate || *Grant_.Rate > 0)) {
         auto classId = ClassScheduler_.SelectClass();
         if (!classId) {
             return;
@@ -564,12 +628,12 @@ void TInputAdmissionPool::Drain()
             SetGrant({}, BucketPeriod_);
             return;
         }
-        if (Available_ <= 0) {
+        if (Grant_.Rate && Available_ <= 0) {
             if (QuotaAvailableCookie_) {
                 return;
             }
             auto delay = Grant_.Deadline - now;
-            auto secondsToQuota = -Available_ / Grant_.Rate;
+            auto secondsToQuota = -Available_ / *Grant_.Rate;
             if (secondsToQuota < delay.SecondsFloat()) {
                 delay = TDuration::Seconds(static_cast<double>(secondsToQuota));
             }
@@ -596,8 +660,10 @@ void TInputAdmissionPool::Drain()
         state.VirtualTime = client->Order.first;
         client->Order.first += request->Amount / client->Weight;
         ClassScheduler_.Charge(*classId, request->Amount, ClassScheduler_.GetWeight(*classId));
-        Available_ -= request->Amount;
-        client->AccountAdmission(request->Amount);
+        if (Grant_.Rate) {
+            Available_ -= request->Amount;
+        }
+        AccountAdmissionLocked(client, *classId, request->Amount);
         guard.Release();
         RefreshHead(client);
         request->Promise.TrySet();
