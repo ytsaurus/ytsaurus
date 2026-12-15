@@ -3,7 +3,6 @@
 #include <yt/yt/flow/library/cpp/common/runtime_context.h>
 #include <yt/yt/flow/library/cpp/common/runtime_init_context.h>
 
-#include <yt/yt/flow/library/cpp/common/payload.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
 #include <yt/yt/core/concurrency/scheduler_api.h>
@@ -141,11 +140,10 @@ void TExternalVisitTesterFunction::ProcessMessage(
 {
     auto ysonMessage = context->ConvertToYsonMessage<TKeyMessage>(message);
     auto state = StateClient_.GetState(message->Key);
-    const auto visitIndex = state->GetColumnValue<std::optional<i64>>("visit_index").value_or(0);
-    TPayloadBuilder builder(state->Schema);
-    builder.Set(ysonMessage->Payload, "payload");
-    builder.Set(visitIndex, "visit_index");
-    state->Payload = builder.Finish();
+    state->SetColumnValue("payload", ysonMessage->Payload);
+    if (!state->GetColumnValue<std::optional<i64>>("visit_index")) {
+        state->SetColumnValue("visit_index", i64{0});
+    }
 }
 
 void TExternalVisitTesterFunction::ProcessVisit(
@@ -157,17 +155,17 @@ void TExternalVisitTesterFunction::ProcessVisit(
     if (state.IsEmpty()) {
         return;
     }
-    const auto payload = state->GetColumnValue<std::optional<std::string>>("payload").value_or(std::string{});
+    auto payload = state->GetColumnValue<std::optional<std::string>>("payload");
+    if (!payload) {
+        state->SetColumnValue("payload", "");
+    }
     const auto newVisitIndex = state->GetColumnValue<std::optional<i64>>("visit_index").value_or(0) + 1;
-    TPayloadBuilder builder(state->Schema);
-    builder.Set(payload, "payload");
-    builder.Set(newVisitIndex, "visit_index");
-    state->Payload = builder.Finish();
+    state->SetColumnValue("visit_index", newVisitIndex);
 
     auto ysonKey = context->ConvertToYsonKey<TKeyMessage>(visit->Key);
     auto outputMessage = New<TVisitMessage>();
     outputMessage->Key = ysonKey->Key;
-    outputMessage->Payload = payload;
+    outputMessage->Payload = std::move(payload).value_or(std::string{});
     outputMessage->VisitIndex = newVisitIndex;
     output->AddMessage(context->ConvertToMessage(outputMessage));
 }
@@ -199,11 +197,10 @@ void TManualPreloadExternalVisitTesterFunction::ProcessMessage(
 {
     auto ysonMessage = context->ConvertToYsonMessage<TKeyMessage>(message);
     auto state = StateClient_.GetState(message->Key);
-    const auto visitIndex = state->GetColumnValue<std::optional<i64>>("visit_index").value_or(0);
-    TPayloadBuilder builder(state->Schema);
-    builder.Set(ysonMessage->Payload, "payload");
-    builder.Set(visitIndex, "visit_index");
-    state->Payload = builder.Finish();
+    state->SetColumnValue("payload", ysonMessage->Payload);
+    if (!state->GetColumnValue<std::optional<i64>>("visit_index")) {
+        state->SetColumnValue("visit_index", i64{0});
+    }
 }
 
 void TManualPreloadExternalVisitTesterFunction::ProcessVisit(
@@ -215,17 +212,17 @@ void TManualPreloadExternalVisitTesterFunction::ProcessVisit(
     if (state.IsEmpty()) {
         return;
     }
-    const auto payload = state->GetColumnValue<std::optional<std::string>>("payload").value_or(std::string{});
+    auto payload = state->GetColumnValue<std::optional<std::string>>("payload");
+    if (!payload) {
+        state->SetColumnValue("payload", "");
+    }
     const auto newVisitIndex = state->GetColumnValue<std::optional<i64>>("visit_index").value_or(0) + 1;
-    TPayloadBuilder builder(state->Schema);
-    builder.Set(payload, "payload");
-    builder.Set(newVisitIndex, "visit_index");
-    state->Payload = builder.Finish();
+    state->SetColumnValue("visit_index", newVisitIndex);
 
     auto ysonKey = context->ConvertToYsonKey<TKeyMessage>(visit->Key);
     auto outputMessage = New<TVisitMessage>();
     outputMessage->Key = ysonKey->Key;
-    outputMessage->Payload = payload;
+    outputMessage->Payload = std::move(payload).value_or(std::string{});
     outputMessage->VisitIndex = newVisitIndex;
     output->AddMessage(context->ConvertToMessage(outputMessage));
 }

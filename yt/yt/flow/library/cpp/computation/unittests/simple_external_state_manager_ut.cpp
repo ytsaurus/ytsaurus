@@ -317,10 +317,7 @@ protected:
 
     static void SetPayload(const TSimpleExternalStateManagerPtr& manager, const TKey& key, const std::string& payload)
     {
-        auto& state = GetTypedState(manager, key)->Get();
-        TPayloadBuilder builder(state.Schema);
-        builder.Set(payload, "payload");
-        state.Payload = builder.Finish();
+        GetTypedState(manager, key)->Get().SetColumnValue("payload", payload);
     }
 };
 
@@ -502,6 +499,18 @@ TEST_F(TSimpleExternalStateManagerTest, SecondPreloadKeepsMutatedState)
     Preload(manager, {key});
 
     EXPECT_EQ(GetPayload(manager, key), "mutated");
+
+    manager->Sync(New<TFakeRetryableTransaction>());
+    Preload(manager, {key});
+    auto& state = GetTypedState(manager, key)->Get();
+    EXPECT_EQ(state.GetColumnValue<std::string>("payload"), "mutated");
+    EXPECT_EQ(state.GetColumnValue<ui64>("updated_at"), 2345u);
+
+    state.SetColumn("updated_at", MakeUnversionedNullValue());
+    EXPECT_FALSE(state.IsEmpty());
+    state.SetColumnValue("payload", std::nullopt);
+    EXPECT_TRUE(state.IsEmpty());
+    ExpectSingleDelete(manager, 1, "k1");
 }
 
 TEST_F(TSimpleExternalStateManagerTest, EraseWithoutPreloadStagesDeleteRow)

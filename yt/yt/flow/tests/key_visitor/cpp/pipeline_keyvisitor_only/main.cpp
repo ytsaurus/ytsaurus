@@ -3,7 +3,6 @@
 #include <yt/yt/flow/library/cpp/computation/transform_computation.h>
 
 #include <yt/yt/flow/library/cpp/common/key.h>
-#include <yt/yt/flow/library/cpp/common/payload.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 #include <yt/yt/flow/library/cpp/common/yson_message.h>
@@ -79,12 +78,13 @@ public:
         outputMessage->Key = ConvertToYsonKey<TKeyMessage>(visit.Key)->Key;
         auto state = StateClient_.GetState(visit.Key);
         if (!state.IsEmpty()) {
-            outputMessage->Payload = state->GetColumnValue<std::optional<std::string>>("payload").value_or(std::string{});
+            auto payload = state->GetColumnValue<std::optional<std::string>>("payload");
+            if (!payload) {
+                state->SetColumnValue("payload", "");
+            }
+            outputMessage->Payload = std::move(payload).value_or(std::string{});
             outputMessage->VisitIndex = state->GetColumnValue<std::optional<i64>>("visit_index").value_or(0) + 1;
-            TPayloadBuilder builder(state->Schema);
-            builder.Set(outputMessage->Payload, "payload");
-            builder.Set(outputMessage->VisitIndex, "visit_index");
-            state->Payload = builder.Finish();
+            state->SetColumnValue("visit_index", outputMessage->VisitIndex);
         }
         output->AddMessage(ConvertToMessage(outputMessage));
     }

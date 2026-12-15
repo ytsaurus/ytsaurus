@@ -350,16 +350,8 @@ TEST(TCompanionStateStoreTest, ExternalStateLifecycle)
     EXPECT_EQ(client.GetState(key1)->template GetColumnValue<ui64>("key"), ui64{5});
 
     // Overwrite key1, create key2.
-    {
-        TPayloadBuilder update(stateSchema);
-        update.Set(ui64{6}, "key");
-        client.GetState(key1)->Payload = update.Finish();
-    }
-    {
-        TPayloadBuilder update(stateSchema);
-        update.Set(ui64{7}, "key");
-        client.GetState(key2)->Payload = update.Finish();
-    }
+    client.GetState(key1)->SetColumnValue("key", ui64{6});
+    client.GetState(key2)->SetColumn(0, NTableClient::MakeUnversionedUint64Value(7));
 
     std::vector<NCompanion::TStateHolder<std::string>> internalStates;
     std::vector<NCompanion::TStateHolder<TPayload>> externalStates;

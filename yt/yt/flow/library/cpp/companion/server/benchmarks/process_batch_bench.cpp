@@ -88,10 +88,8 @@ public:
         for (int index = 0; index < std::ssize(Internal_); ++index) {
             ++*Internal_[index].GetState(message);
             auto external = External_[index].GetState(message->Key);
-            TPayloadBuilder builder(external->Schema);
-            builder.Set(GetColumnValue<ui64>(*message, "key"), "key");
-            builder.Set(Payload_, "payload");
-            external->Payload = builder.Finish();
+            external->SetColumnValue("key", GetColumnValue<ui64>(*message, "key"));
+            external->SetColumnValue("payload", Payload_);
             auto joined = Joined_[index].GetState(message->Key);
             benchmark::DoNotOptimize(joined);
         }

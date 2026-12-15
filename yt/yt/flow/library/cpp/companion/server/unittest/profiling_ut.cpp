@@ -168,9 +168,7 @@ public:
         ++*Internal_.GetState(message);
 
         auto external = External_.GetState(message->Key);
-        TPayloadBuilder builder(external->Schema);
-        builder.Set(ui64{43}, "key");
-        external->Payload = builder.Finish();
+        external->SetColumnValue("key", ui64{43});
     }
 
 private:

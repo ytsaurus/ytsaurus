@@ -109,11 +109,7 @@ public:
         *count += 1;
 
         auto external = External_.GetState(message->Key);
-        {
-            TPayloadBuilder builder(external->Schema);
-            builder.Set(*count, "count");
-            external->Payload = builder.Finish();
-        }
+        external->SetColumnValue("count", *count);
 
         if (*count == 1) {
             auto tagMetadata = TagMetadata_.GetState(message);

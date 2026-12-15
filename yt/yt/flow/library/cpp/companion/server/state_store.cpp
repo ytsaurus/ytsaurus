@@ -177,13 +177,11 @@ IStateHolderPtr TCompanionExternalStateManager::GetState(const TKey& key)
         THROW_ERROR_EXCEPTION_UNLESS(StateSchema_,
             "External state %Qv schema is unknown: the batch carried no items of this state",
             Name_);
-        auto holder = New<TStateHolder<TSimpleExternalState>>();
-        holder->Get().Schema = StateSchema_;
-        if (auto incomingIt = Incoming_.find(key); incomingIt != Incoming_.end()) {
-            holder->Get().Payload = incomingIt->second;
-        } else {
-            holder->Get().Payload = TPayloadBuilder(StateSchema_).Finish();
-        }
+        auto incomingIt = Incoming_.find(key);
+        auto holder = New<TStateHolder<TSimpleExternalState>>(
+            incomingIt != Incoming_.end() ? incomingIt->second : TPayloadBuilder(StateSchema_).Finish(),
+            StateSchema_,
+            /*timestampSpec*/ nullptr);
         it = Holders_.emplace(key, std::move(holder)).first;
     }
     return it->second;
@@ -255,18 +253,18 @@ void TCompanionExternalStateManager::CollectModified(
         holder->StateItems.push_back({.Key = key, .Reset = true, .State = {}});
     }
     for (const auto& [key, stateHolder] : Holders_) {
-        const auto& state = stateHolder->Get();
+        const auto& payload = stateHolder->Get().ConstructPayload();
         auto incomingIt = Incoming_.find(key);
-        if (incomingIt != Incoming_.end() && incomingIt->second == state.Payload) {
+        if (incomingIt != Incoming_.end() && incomingIt->second == payload) {
             continue;
         }
-        if (state.IsEmpty()) {
+        if (IsEmpty(payload)) {
             if (incomingIt == Incoming_.end()) {
                 continue;
             }
             holder->StateItems.push_back({.Key = key, .Reset = true, .State = {}});
         } else {
-            holder->StateItems.push_back({.Key = key, .Reset = false, .State = state.Payload});
+            holder->StateItems.push_back({.Key = key, .Reset = false, .State = payload});
         }
     }
 }
@@ -363,9 +361,7 @@ void TCompanionExternalStateJoiner::LoadBatch(
         if (item.Reset) {
             continue;
         }
-        auto holder = New<TStateHolder<TSimpleExternalState>>();
-        holder->Get().Schema = incoming->Schema;
-        holder->Get().Payload = item.State;
+        auto holder = New<TStateHolder<TSimpleExternalState>>(item.State, incoming->Schema, /*timestampSpec*/ nullptr);
         // The converter addresses the row by the wire schema's column positions, so only re-lay out
         // a key that is actually laid out on it.
         if (keyConverter && item.Key.Underlying().GetCount() == WireKeySchema_->GetColumnCount()) {

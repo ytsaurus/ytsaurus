@@ -26,6 +26,8 @@
 
 #include <yt/yt/core/ytree/fluent.h>
 
+#include <library/cpp/yt/compact_containers/compact_vector.h>
+
 namespace NYT::NFlow {
 
 using namespace NTableClient;
@@ -62,50 +64,131 @@ TSimpleExternalState::TSimpleExternalState(
 TSystemTimestamp TSimpleExternalState::GetTimestamp() const
 {
     THROW_ERROR_EXCEPTION_UNLESS(TimestampFormat_, "State timestamp is not configured");
-    if (Payload.Underlying().GetCount() == 0) {
+    if (GetColumnCount() == 0) {
         return ZeroSystemTimestamp;
     }
     return ParseToSystemTimestamp(GetColumn(TimestampColumnIndex_), *TimestampFormat_);
 }
 
+int TSimpleExternalState::GetColumnCount() const
+{
+    return Overrides_.empty() ? Payload.Underlying().GetCount() : std::ssize(Overrides_);
+}
+
+int TSimpleExternalState::GetColumnIndex(TStringBuf columnName) const
+{
+    THROW_ERROR_EXCEPTION_UNLESS(Schema, "State schema is not configured");
+
+    return Schema->GetColumnIndexOrThrow(columnName);
+}
+
+void TSimpleExternalState::ValidateColumnId(int columnId) const
+{
+    // clang-format off
+    THROW_ERROR_EXCEPTION_UNLESS(Schema && columnId >= 0 && columnId < Schema->GetColumnCount(), "Invalid state column id %v",
+        columnId);
+    // clang-format on
+}
+
 TUnversionedValue TSimpleExternalState::GetColumn(TStringBuf columnName) const
 {
-    YT_ASSERT(Schema);
-    const auto columnId = Schema->GetColumnIndexOrThrow(columnName);
-    return Payload.Underlying()[columnId];
+    return GetColumn(GetColumnIndex(columnName));
 }
 
 TUnversionedValue TSimpleExternalState::GetColumn(int columnId) const
 {
-    return Payload.Underlying()[columnId];
+    if (columnId >= 0 && columnId < std::ssize(Overrides_) && Overrides_[columnId].Type() != EValueType::TheBottom) {
+        return Overrides_[columnId];
+    }
+
+    if (columnId >= 0 && columnId < Payload.Underlying().GetCount()) {
+        return Payload.Underlying()[columnId];
+    }
+
+    ValidateColumnId(columnId);
+    return MakeUnversionedNullValue(columnId);
+}
+
+void TSimpleExternalState::SetColumn(TStringBuf columnName, TUnversionedValue value)
+{
+    SetColumn(GetColumnIndex(columnName), value);
+}
+
+void TSimpleExternalState::SetColumn(int columnId, TUnversionedValue value)
+{
+    ValidateColumnId(columnId);
+    ValidateValueType(
+        value,
+        Schema->Columns()[columnId],
+        /*typeAnyAcceptsAllValues*/ false,
+        /*ignoreRequired*/ true,
+        /*validateAnyIsValidYson*/ true);
+
+    if (Overrides_.empty()) {
+        Overrides_.resize(Schema->GetColumnCount());
+    }
+
+    value.Id = columnId;
+    Overrides_[columnId] = TUnversionedOwningValue(value);
+}
+
+void TSimpleExternalState::SetPayload(TPayload payload)
+{
+    Payload = std::move(payload);
+    Overrides_.clear();
+}
+
+const TPayload& TSimpleExternalState::ConstructPayload()
+{
+    if (Overrides_.empty()) {
+        return Payload;
+    }
+
+    TCompactVector<TUnversionedValue, 16> values;
+    values.reserve(Overrides_.size());
+    for (int index = 0; index < std::ssize(Overrides_); ++index) {
+        values.push_back(GetColumn(index));
+    }
+
+    SetPayload(TPayload{TPayload::TUnderlying(TRange(values.data(), values.size()))});
+    return Payload;
 }
 
 void TSimpleExternalState::Clear()
 {
-    TPayloadBuilder builder(Schema);
-    Payload = builder.Finish();
+    SetPayload(TPayloadBuilder(Schema).Finish());
 }
 
 bool TSimpleExternalState::IsEmpty() const
 {
-    return NYT::NFlow::IsEmpty(Payload);
+    if (Overrides_.empty()) {
+        return NYT::NFlow::IsEmpty(Payload);
+    }
+
+    for (int index = 0; index < std::ssize(Overrides_); ++index) {
+        if (GetColumn(index).Type != EValueType::Null) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 NYson::TYsonString TSimpleExternalState::ToYsonView() const
 {
-    if (!Schema || Payload.Underlying().GetCount() == 0) {
+    if (!Schema || GetColumnCount() == 0) {
         return NYson::TYsonString(TStringBuf("#"));
     }
+
+    // clang-format off
     return NYTree::BuildYsonStringFluently().DoMap([this] (auto fluent) {
-        const auto count = std::min<int>(
-            Schema->GetColumnCount(),
-            Payload.Underlying().GetCount());
+        const auto count = std::min(Schema->GetColumnCount(), GetColumnCount());
         for (int i = 0; i < count; ++i) {
             const auto& column = Schema->Columns()[i];
-            const auto& value = Payload.Underlying()[i];
-            fluent.Item(column.Name()).Value(UnversionedValueToYson(value));
+            fluent.Item(column.Name()).Value(UnversionedValueToYson(GetColumn(i)));
         }
     });
+    // clang-format on
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -539,7 +622,7 @@ void TSimpleExternalStateManager::Sync(IRetryableTransactionPtr transaction)
     THashMap<TKey, TPayload> newPayloads;
     newPayloads.reserve(EpochState_->States.size());
     for (const auto& [key, state] : EpochState_->States) {
-        EmplaceOrCrash(newPayloads, key, state->Get().Payload);
+        EmplaceOrCrash(newPayloads, key, state->Get().ConstructPayload());
     }
 
     Operator_.Write(transaction, EpochState_->StateSchema, EpochState_->OldStates, newPayloads, EpochState_->Erased);
@@ -708,7 +791,7 @@ void TSimpleExternalStateJoiner::Reset()
             if (auto it = Cookies_.find(key); it != Cookies_.end()) {
                 cookie = it->second;
             }
-            UpdateCache(key, state->Get().Payload, state->Get().Schema, cookie);
+            UpdateCache(key, state->Get().ConstructPayload(), state->Get().Schema, cookie);
         }
     }
     States_.clear();
@@ -803,8 +886,8 @@ public:
 
     TSharedRef EncodeState(const TKey& key) final
     {
-        const auto& state = GetTypedState(key)->Get();
-        return TSharedRef::FromString(ToProto<TProtobufString>(state.Payload));
+        auto state = GetTypedState(key);
+        return TSharedRef::FromString(ToProto<TProtobufString>(state->Get().ConstructPayload()));
     }
 
     void ApplyState(const TKey& key, TSharedRef payload) final
@@ -814,7 +897,7 @@ public:
         // string first would double every returned payload.
         TCompactUnversionedOwningRow row;
         DeserializeFromBuffer(payload.Begin(), payload.End(), &row);
-        state->Get().Payload = TPayload(std::move(row));
+        state->Get().SetPayload(TPayload(std::move(row)));
     }
 
     void ResetState(const TKey& key) final
@@ -864,7 +947,7 @@ public:
     {
         auto state = DynamicPointerCast<TStateHolder>(Joiner_->GetState(key));
         YT_VERIFY(state);
-        return TSharedRef::FromString(ToProto<TProtobufString>(state->Get().Payload));
+        return TSharedRef::FromString(ToProto<TProtobufString>(state->Get().ConstructPayload()));
     }
 
     void ApplyState(const TKey& key, TSharedRef /*payload*/) final
