@@ -98,8 +98,8 @@ public class ProtoStateAccessor<T extends Message> implements StateAccessor<T> {
     /**
      * {@inheritDoc}
      *
-     * <p>{@code null} means the key has no state entry or the state was reset. A present
-     * message with all-default fields is a legitimate state distinct from an absent one.
+     * <p>Returns {@code null} for a missing or reset state. Within the current batch, reads
+     * see the last message passed to {@link #set}, even an empty one.
      */
     @Override
     public @Nullable T get() {
@@ -123,8 +123,9 @@ public class ProtoStateAccessor<T extends Message> implements StateAccessor<T> {
     /**
      * {@inheritDoc}
      *
-     * <p>An all-default message serializes to zero bytes and is still stored as a value: the
-     * proto wire format keeps such a payload distinct from an absent one.
+     * <p>Replaces all mapped profile fields. The worker applies the last operation in the
+     * batch. An empty or key-only message does not create a row. It deletes an existing row
+     * if the profile covers the table, or clears just the mapped fields otherwise.
      */
     @Override
     public void set(T value) {
@@ -133,7 +134,7 @@ public class ProtoStateAccessor<T extends Message> implements StateAccessor<T> {
     }
 
     /**
-     * {@inheritDoc}
+     * Deletes the entire profile row, including unmapped columns.
      */
     @Override
     public void clear() {
