@@ -287,7 +287,7 @@ private:
             }
             context.IterationTime().Record(timer.GetElapsedTime());
             context.ProcessedTabletCount().Increment(processedTabletCount);
-            context.FailedIterationCount().Increment(failedTabletCount);
+            context.FailedTabletCount().Increment(failedTabletCount);
 
             YT_TLOG_DEBUG("Finished tablet statistics processing iteration")
                 .With(context.LoggingTags())
@@ -388,14 +388,18 @@ private:
         TUnversionedRow row,
         const TStatisticsReporterConfigPtr& config,
         const NTableClient::TTableSchemaPtr& schema,
-        const TEmaCounterWindowDurations<WindowCount>& windowDurations)
+        const TEmaCounterWindowDurations<WindowCount>& windowDurations,
+        TInstant currentTimestamp)
     {
         if (!schema->FindColumn(name)) {
             THROW_ERROR_EXCEPTION("Table %Qv has no column %Qv", config->TablePath, name);
         }
 
         auto timestampColumnIndex = schema->GetColumnIndexOrThrow(TimestampColumnPrefix + name);
-        auto measuringTime = TimestampToInstant(NTransactionClient::TTimestamp(row[timestampColumnIndex].Data.Uint64)).first;
+        // NB(dave11ar): #std::min is needed for correct call of RestoreHistory.
+        auto measuringTime = std::min(
+            TimestampToInstant(NTransactionClient::TTimestamp(row[timestampColumnIndex].Data.Uint64)).first,
+            currentTimestamp);
 
         auto valueColumnIndex = schema->GetColumnIndexOrThrow(name);
 
@@ -407,7 +411,7 @@ private:
                     .With("TablePath", config->TablePath)
                     .With("ColumnName", name);
 
-                return TEmaCounter<i64>(windowDurations);
+                return TEmaCounter<i64, WindowCount>(windowDurations);
             }
 
             THROW_ERROR_EXCEPTION("Table %Qv column %Qv is not a list or entity, but %v",
@@ -422,10 +426,12 @@ private:
         static constexpr int Rate10mFieldIndex = 2;
         static constexpr int Rate1hFieldIndex = 3;
 
-        TEmaCounter<i64> oldCounter(windowDurations);
+        TEmaCounter<i64, WindowCount> oldCounter(windowDurations);
         oldCounter.Count = value->GetChildValueOrThrow<i64>(CountFieldIndex);
+        // The stored value has no observation start time; restart warm-up conservatively.
+        oldCounter.StartTimestamp = measuringTime;
         oldCounter.LastTimestamp = measuringTime;
-        oldCounter.WindowRates = TEmaCounterWindowRates<TypicalWindowCount>{
+        oldCounter.WindowRates = TEmaCounterWindowRates<WindowCount>{
             /*rate_10m*/ value->GetChildValueOrThrow<double>(Rate10mFieldIndex),
             /*rate_1h*/ value->GetChildValueOrThrow<double>(Rate1hFieldIndex),
         };
@@ -440,35 +446,23 @@ private:
         const TStatisticsReporterConfigPtr& config,
         const NTableClient::TTableSchemaPtr& schema,
         const TEmaCounterWindowDurations<WindowCount>& windowDurations,
-        const std::vector<TOriginatorTablet>& originatorTablets)
+        const std::vector<TOriginatorTablet>& originatorTablets,
+        TInstant currentTimestamp)
     {
-        std::vector<TEmaCounter<i64, WindowCount>> counters;
-        counters.reserve(originatorTablets.size());
+        TEmaCounter<i64, WindowCount> mergedCounter(windowDurations);
 
         for (const auto& [row, originatorTablet] : Zip(rows, originatorTablets)) {
             if (!row) {
                 continue;
             }
 
-            auto& counter = counters.emplace_back(LoadEmaCounter(name, row, config, schema, windowDurations));
+            auto scaleFactor = originatorTablet.OriginatorCompressedDataSize == 0.0
+                ? 0
+                : static_cast<double>(originatorTablet.InheritedCompressedDataSize) / originatorTablet.OriginatorCompressedDataSize;
 
-            counter.Scale(
-                originatorTablet.OriginatorCompressedDataSize == 0.0
-                    ? 1.0 / ssize(originatorTablets)
-                    : static_cast<double>(originatorTablet.InheritedCompressedDataSize) / originatorTablet.OriginatorCompressedDataSize);
-        }
-
-        // NB(dave11ar): For correct |Merge|.
-        std::sort(
-            counters.begin(),
-            counters.end(),
-            [] (const auto& lhs, const auto& rhs) {
-                return lhs.LastTimestamp > rhs.LastTimestamp;
-            });
-
-        TEmaCounter<i64> mergedCounter(windowDurations);
-        for (const auto& counter : counters) {
-            mergedCounter.Merge(counter);
+            auto counter = LoadEmaCounter(name, row, config, schema, windowDurations, currentTimestamp);
+            counter.Scale(scaleFactor);
+            mergedCounter.Merge(counter, currentTimestamp);
         }
 
         return mergedCounter;
@@ -487,35 +481,46 @@ private:
 
         const auto& schema = rowset->GetSchema();
 
-
         for (const auto& tablet : tablets) {
             const auto& performanceCounters = tablet->PerformanceCounters;
+            auto now = TInstant::Now();
+            TTabletPerformanceCounters loadedCounters;
 
             // Load after move.
             if (rows[rowIndex]) {
                 #define XX(name, Name) \
-                performanceCounters->Name.Merge( \
-                    LoadEmaCounter(#name, rows[rowIndex], config, schema, performanceCounters->Name.Ema.WindowDurations));
+                loadedCounters.Name = LoadEmaCounter( \
+                    #name, \
+                    rows[rowIndex], \
+                    config, \
+                    schema, \
+                    performanceCounters->Name.Ema.WindowDurations, \
+                    now);
                 ITERATE_TABLET_PERFORMANCE_COUNTERS(XX)
                 ITERATE_NODE_TABLET_PERFORMANCE_COUNTERS(XX)
                 #undef XX
             } else {
-                // Load after reshard.
-                auto originatorsBegin = rows.begin() + rowIndex + 1;
+                // Load after reshard. Always called for newly created tablets.
+                auto originatorsRange = TRange(rows.begin() + rowIndex + 1, tablet->OriginatorTablets.size());
 
                 #define XX(name, Name) \
-                performanceCounters->Name.Merge( \
-                    CalculateEmaCounterAfterReshard( \
-                        #name, \
-                        TRange(originatorsBegin, tablet->OriginatorTablets.size()), \
-                        config, \
-                        schema, \
-                        performanceCounters->Name.Ema.WindowDurations, \
-                        tablet->OriginatorTablets));
+                loadedCounters.Name = CalculateEmaCounterAfterReshard( \
+                    #name, \
+                    originatorsRange, \
+                    config, \
+                    schema, \
+                    performanceCounters->Name.Ema.WindowDurations, \
+                    tablet->OriginatorTablets, \
+                    now);
                 ITERATE_TABLET_PERFORMANCE_COUNTERS(XX)
                 ITERATE_NODE_TABLET_PERFORMANCE_COUNTERS(XX)
                 #undef XX
             }
+
+            #define XX(name, Name) performanceCounters->Name.RestoreHistory(loadedCounters.Name, now);
+            ITERATE_TABLET_PERFORMANCE_COUNTERS(XX)
+            ITERATE_NODE_TABLET_PERFORMANCE_COUNTERS(XX)
+            #undef XX
 
             performanceCounters->Initialized = true;
             rowIndex += 1 + tablet->OriginatorTablets.size();

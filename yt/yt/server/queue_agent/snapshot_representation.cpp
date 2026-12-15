@@ -21,13 +21,16 @@ using namespace std::placeholders;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void BuildEmaCounterYson(const TEmaCounter<i64, TPerformanceCounters::WindowCount>& counter, TFluentAny fluent)
+void BuildEmaCounterYson(
+    const TEmaCounter<i64, TPerformanceCounters::WindowCount>& counter,
+    double immediateRate,
+    TFluentAny fluent)
 {
-    auto immediateRate = counter.ImmediateRate;
+    auto now = TInstant::Now();
     auto oneMinuteRateRaw = counter.WindowRates[0];
-    auto oneMinuteRate = counter.GetRate(0).value_or(immediateRate);
-    auto oneHourRate = counter.GetRate(1).value_or(oneMinuteRate);
-    auto oneDayRate = counter.GetRate(2).value_or(oneHourRate);
+    auto oneMinuteRate = counter.GetDecayedRate(0, now).value_or(immediateRate);
+    auto oneHourRate = counter.GetDecayedRate(1, now).value_or(oneMinuteRate);
+    auto oneDayRate = counter.GetDecayedRate(2, now).value_or(oneHourRate);
 
     fluent.BeginMap()
         .Item("current").Value(immediateRate)
@@ -83,8 +86,16 @@ void BuildQueueStatusYson(
                 fluentMap.Item("registrations").DoListFor(snapshot->Registrations, BuildRegistrationYson);
                 fluentMap.Item("has_timestamp_column").Value(snapshot->HasTimestampColumn);
                 fluentMap.Item("has_cumulative_data_weight_column").Value(snapshot->HasCumulativeDataWeightColumn);
-                fluentMap.Item("write_row_count_rate").Do(std::bind(BuildEmaCounterYson, snapshot->WriteRate.RowCount, _1));
-                fluentMap.Item("write_data_weight_rate").Do(std::bind(BuildEmaCounterYson, snapshot->WriteRate.DataWeight, _1));
+                fluentMap.Item("write_row_count_rate").Do(std::bind(
+                    BuildEmaCounterYson,
+                    snapshot->WriteRate.RowCount,
+                    snapshot->WriteRate.GetRowCountRate(),
+                    _1));
+                fluentMap.Item("write_data_weight_rate").Do(std::bind(
+                    BuildEmaCounterYson,
+                    snapshot->WriteRate.DataWeight,
+                    snapshot->WriteRate.GetDataWeightRate(),
+                    _1));
             })
             .DoIf(!snapshot->Error.IsOK(), [&] (TFluentMap fluentMap) {
                 fluentMap.Item("error").Value(snapshot->Error);
@@ -112,8 +123,16 @@ void BuildQueuePartitionYson(const TQueuePartitionSnapshotPtr& snapshot, TFluent
             .Item("cumulative_data_weight").Value(snapshot->CumulativeDataWeight)
             .Item("trimmed_data_weight").Value(snapshot->TrimmedDataWeight)
             .Item("available_data_weight").Value(snapshot->AvailableDataWeight)
-            .Item("write_row_count_rate").Do(std::bind(BuildEmaCounterYson, snapshot->WriteRate.RowCount, _1))
-            .Item("write_data_weight_rate").Do(std::bind(BuildEmaCounterYson, snapshot->WriteRate.DataWeight, _1))
+            .Item("write_row_count_rate").Do(std::bind(
+                BuildEmaCounterYson,
+                snapshot->WriteRate.RowCount,
+                snapshot->WriteRate.GetRowCountRate(),
+                _1))
+            .Item("write_data_weight_rate").Do(std::bind(
+                BuildEmaCounterYson,
+                snapshot->WriteRate.DataWeight,
+                snapshot->WriteRate.GetDataWeightRate(),
+                _1))
             .Item("meta").Value(snapshot->Meta)
         .EndMap();
 }
@@ -151,8 +170,16 @@ void BuildSubConsumerStatusYson(const TSubConsumerSnapshotPtr& subSnapshot, TFlu
     fluent
         .BeginMap()
             .Item("partition_count").Value(subSnapshot->PartitionCount)
-            .Item("read_row_count_rate").Do(std::bind(BuildEmaCounterYson, subSnapshot->ReadRate.RowCount, _1))
-            .Item("read_data_weight_rate").Do(std::bind(BuildEmaCounterYson, subSnapshot->ReadRate.DataWeight, _1))
+            .Item("read_row_count_rate").Do(std::bind(
+                BuildEmaCounterYson,
+                subSnapshot->ReadRate.RowCount,
+                subSnapshot->ReadRate.GetRowCountRate(),
+                _1))
+            .Item("read_data_weight_rate").Do(std::bind(
+                BuildEmaCounterYson,
+                subSnapshot->ReadRate.DataWeight,
+                subSnapshot->ReadRate.GetDataWeightRate(),
+                _1))
         .EndMap();
 }
 
@@ -203,8 +230,16 @@ void BuildSubConsumerPartitionYson(const TConsumerPartitionSnapshotPtr& snapshot
             .Item("processing_lag").Value(snapshot->ProcessingLag)
             .Item("consume_idle_time").Value(snapshot->ConsumeIdleTime)
             .Item("cumulative_data_weight").Value(snapshot->CumulativeDataWeight)
-            .Item("read_row_count_rate").Do(std::bind(BuildEmaCounterYson, snapshot->ReadRate.RowCount, _1))
-            .Item("read_data_weight_rate").Do(std::bind(BuildEmaCounterYson, snapshot->ReadRate.DataWeight, _1))
+            .Item("read_row_count_rate").Do(std::bind(
+                BuildEmaCounterYson,
+                snapshot->ReadRate.RowCount,
+                snapshot->ReadRate.GetRowCountRate(),
+                _1))
+            .Item("read_data_weight_rate").Do(std::bind(
+                BuildEmaCounterYson,
+                snapshot->ReadRate.DataWeight,
+                snapshot->ReadRate.GetDataWeightRate(),
+                _1))
         .EndMap();
 }
 
