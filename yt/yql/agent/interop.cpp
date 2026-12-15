@@ -411,7 +411,10 @@ void TruncateRawResult(TWireYqlRowset* rowset)
 {
     auto resultNode = NodeFromYsonString(rowset->RawResult.AsStringBuf());
     for (auto& write : resultNode["Write"].AsList()) {
-        rowset->RawResultIncomplete |= write.AsMap().erase("Data") != 0;
+        if (write.AsMap().erase("Data") != 0) {
+            write["Truncated"] = true;
+            rowset->RawResultIncomplete = true;
+        }
     }
     rowset->RawResult = TYsonString(NodeToYsonString(resultNode, ::NYson::EYsonFormat::Binary));
 }
