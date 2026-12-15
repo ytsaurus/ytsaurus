@@ -33,6 +33,8 @@ PY_SRCS(
     action_builder.py
     actions.py
     app.py
+    backup.py
+    comparison.py
     config.py
     descriptors.py
     helpers.py
