@@ -28,15 +28,12 @@ void TSimpleEmaCounter::ResetRate(TInstant now)
 
 std::optional<double> TSimpleEmaCounter::GetLastRate() const
 {
-    if (!Counter_.LastTimestamp) {
-        return {};
-    }
-    return Counter_.GetRate(0, *Counter_.LastTimestamp);
+    return Counter_.GetLastRate(0);
 }
 
 std::optional<double> TSimpleEmaCounter::GetDecayedRate(TInstant now) const
 {
-    return Counter_.GetRate(0, now);
+    return Counter_.GetDecayedRate(0, now);
 }
 
 double TSimpleEmaCounter::GetTotal() const

@@ -19,6 +19,7 @@ SRCS(
     meta_aggregating_writer_ut.cpp
     min_hash_digest_builder_ut.cpp
     null_column_ut.cpp
+    performance_counters_ut.cpp
     rows_digest_ut.cpp
     samples_fetcher_ut.cpp
     schemaless_blocks_ut.cpp

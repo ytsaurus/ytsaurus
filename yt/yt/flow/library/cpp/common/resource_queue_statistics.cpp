@@ -37,10 +37,10 @@ TWorkerResourceStatusPtr TResourceQueueStatistics::Collect(TInstant now)
     status->QueueSize10m = QueueSize_.Average()[1];
     status->QueueGrowthRate30s = QueueSize_.GrowthRate()[0];
     status->QueueGrowthRate10m = QueueSize_.GrowthRate()[1];
-    status->QueuePushRate30s = QueuePushCount_.GetRate(0, now);
-    status->QueuePushRate10m = QueuePushCount_.GetRate(1, now);
-    status->QueueFetchRate30s = QueueFetchCount_.GetRate(0, now);
-    status->QueueFetchRate10m = QueueFetchCount_.GetRate(1, now);
+    status->QueuePushRate30s = QueuePushCount_.GetDecayedRate(0, now);
+    status->QueuePushRate10m = QueuePushCount_.GetDecayedRate(1, now);
+    status->QueueFetchRate30s = QueueFetchCount_.GetDecayedRate(0, now);
+    status->QueueFetchRate10m = QueueFetchCount_.GetDecayedRate(1, now);
     return status;
 }
 
