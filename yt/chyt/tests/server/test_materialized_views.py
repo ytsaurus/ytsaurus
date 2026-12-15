@@ -433,8 +433,8 @@ class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
             profiler = clique.get_profiler()
             tags = {"view": "YT.mv", "view_id": view_id}
             processed = profiler.counter(
-                "clickhouse/yt/materialized_views/processed_row_count", tags=tags)
-            lag = profiler.gauge("clickhouse/yt/materialized_views/lag_row_count", fixed_tags=tags)
+                "clickhouse/yt/materialized_views/processed_offset_count", tags=tags)
+            lag = profiler.gauge("clickhouse/yt/materialized_views/lag_offset_count", fixed_tags=tags)
 
             wait(lambda: refreshes.get(default=0) >= 3)
             wait(lambda: processed.get() == 0 and lag.get() == 0)
@@ -860,7 +860,7 @@ class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
             profiler = clique.get_profiler()
             tags = {"view": "YT.mv", "view_id": view_id}
             max_partition_lag = profiler.gauge(
-                "clickhouse/yt/materialized_views/max_partition_lag_row_count", fixed_tags=tags)
+                "clickhouse/yt/materialized_views/max_partition_lag_offset_count", fixed_tags=tags)
             pending_partitions = profiler.gauge(
                 "clickhouse/yt/materialized_views/pending_partition_count", fixed_tags=tags)
             failed_partitions = profiler.gauge(

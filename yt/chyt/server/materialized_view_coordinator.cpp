@@ -381,7 +381,7 @@ struct TPartitionInfo
 {
     TObjectId ObjectId;
     std::optional<int> PartitionIndex;
-    i64 RowCount = 0;
+    i64 EndOffset = 0;
 };
 
 std::vector<TPartitionInfo> FetchPartitionInfos(
@@ -424,7 +424,7 @@ std::vector<TPartitionInfo> FetchPartitionInfos(
                 .With("source_path", sourcePath);
             return {TPartitionInfo{
                 .ObjectId = objectId,
-                .RowCount = *rowCount,
+                .EndOffset = *rowCount,
             }};
         }
 
@@ -440,7 +440,7 @@ std::vector<TPartitionInfo> FetchPartitionInfos(
             partitions.push_back({
                 .ObjectId = objectId,
                 .PartitionIndex = index,
-                .RowCount = tabletInfos[index].TotalRowCount,
+                .EndOffset = tabletInfos[index].TotalRowCount,
             });
         }
         return partitions;
@@ -475,7 +475,7 @@ std::vector<TPartitionInfo> FetchPartitionInfos(
                 .With("object_id", objectId);
             partitions.push_back({
                 .ObjectId = objectId,
-                .RowCount = *rowCount,
+                .EndOffset = *rowCount,
             });
         }
         return partitions;
@@ -508,7 +508,7 @@ bool HaveSourcePartitionsChanged(
     return currentProgress->GetPartitions().size() != partitionInfos.size() ||
         std::ranges::any_of(partitionInfos, [&] (const auto& info) {
             auto partition = currentProgress->FindPartitionProgress(info.ObjectId, info.PartitionIndex);
-            return !partition || partition->TotalRowCount != info.RowCount;
+            return !partition || partition->TotalRowCount != info.EndOffset;
         });
 }
 
@@ -541,12 +541,12 @@ TMaterializedViewProgressPtr TryPrepareNextProgress(
             partition->PartitionIndex = info.PartitionIndex;
         }
 
-        THROW_ERROR_EXCEPTION_IF(info.RowCount < partition->TotalRowCount,
+        THROW_ERROR_EXCEPTION_IF(info.EndOffset < partition->TotalRowCount,
             "Partition is not append-only")
             .With("object_id", info.ObjectId)
             .With("partition_index", info.PartitionIndex);
 
-        partition->TotalRowCount = info.RowCount;
+        partition->TotalRowCount = info.EndOffset;
         progress->AddPartition(std::move(partition));
     }
 
@@ -627,7 +627,7 @@ TMaterializedViewProgressPtr ApplyRefreshResults(
     return progress;
 }
 
-struct TProcessedRowCounter
+struct TProcessedCounter
     : public TRefCounted
 {
     std::atomic<i64> Value = 0;
@@ -656,7 +656,7 @@ public:
         , RefreshCounter_(std::move(refreshCounter))
         , RefreshTransactionStartCounter_(std::move(refreshTransactionStartCounter))
         , ProfilingProducer_(New<NProfiling::TBufferedProducer>())
-        , ProcessedRowCounter_(New<TProcessedRowCounter>())
+        , ProcessedCounter_(New<TProcessedCounter>())
     {
         auto profiler = ClickHouseYtProfiler()
             .WithTag("view", view.ObjectName)
@@ -664,9 +664,9 @@ public:
         profiler.AddProducer("/materialized_views", ProfilingProducer_);
         // Keep the final counter value alive until its first collection after retirement.
         profiler.AddFuncCounter(
-            "/materialized_views/processed_row_count",
-            ProcessedRowCounter_,
-            [counter = ProcessedRowCounter_.Get(), keepAlive = ProcessedRowCounter_] () mutable {
+            "/materialized_views/processed_offset_count",
+            ProcessedCounter_,
+            [counter = ProcessedCounter_.Get(), keepAlive = ProcessedCounter_] () mutable {
                 bool retired = counter->Retired.load(std::memory_order::acquire);
                 auto value = counter->Value.load(std::memory_order::relaxed);
                 if (retired) {
@@ -682,7 +682,7 @@ public:
     ~TMaterializedViewRefreshHandler()
     {
         ProfilingProducer_->SetEnabled(false);
-        ProcessedRowCounter_->Retired.store(true, std::memory_order::release);
+        ProcessedCounter_->Retired.store(true, std::memory_order::release);
     }
 
     void Execute(const TCypressObjectRepository::TMaterializedView& view);
@@ -701,7 +701,7 @@ private:
     const NProfiling::TCounter RefreshCounter_;
     const NProfiling::TCounter RefreshTransactionStartCounter_;
     const NProfiling::TBufferedProducerPtr ProfilingProducer_;
-    const TIntrusivePtr<TProcessedRowCounter> ProcessedRowCounter_;
+    const TIntrusivePtr<TProcessedCounter> ProcessedCounter_;
 
     TMaterializedViewProgressPtr CachedProgress_;
 
@@ -709,29 +709,29 @@ private:
         const TMaterializedViewProgressPtr& progress,
         std::span<const TRefreshResult> committedResults = {})
     {
-        i64 processedRowCount = 0;
+        i64 processedCount = 0;
         for (const auto& result : committedResults) {
             if (result.Result.IsOK()) {
-                processedRowCount += result.Result.Value() - result.OldOffset;
+                processedCount += result.Result.Value() - result.OldOffset;
             }
         }
-        ProcessedRowCounter_->Value.fetch_add(processedRowCount, std::memory_order::relaxed);
+        ProcessedCounter_->Value.fetch_add(processedCount, std::memory_order::relaxed);
 
-        i64 lagRowCount = 0;
-        i64 maxPartitionLagRowCount = 0;
+        i64 lag = 0;
+        i64 maxPartitionLag = 0;
         int pendingPartitionCount = 0;
         int failedPartitionCount = 0;
         for (const auto& partition : progress->GetPartitions()) {
-            auto partitionLagRowCount = partition->TotalRowCount - partition->NextRowIndex;
-            lagRowCount += partitionLagRowCount;
-            maxPartitionLagRowCount = std::max(maxPartitionLagRowCount, partitionLagRowCount);
-            pendingPartitionCount += partitionLagRowCount > 0;
+            auto partitionLag = partition->TotalRowCount - partition->NextRowIndex;
+            lag += partitionLag;
+            maxPartitionLag = std::max(maxPartitionLag, partitionLag);
+            pendingPartitionCount += partitionLag > 0;
             failedPartitionCount += !partition->LastError.empty();
         }
 
         NProfiling::TSensorBuffer buffer;
-        buffer.AddGauge("/lag_row_count", lagRowCount);
-        buffer.AddGauge("/max_partition_lag_row_count", maxPartitionLagRowCount);
+        buffer.AddGauge("/lag_offset_count", lag);
+        buffer.AddGauge("/max_partition_lag_offset_count", maxPartitionLag);
         buffer.AddGauge("/pending_partition_count", pendingPartitionCount);
         buffer.AddGauge("/failed_partition_count", failedPartitionCount);
         ProfilingProducer_->Update(std::move(buffer));
@@ -1495,8 +1495,8 @@ public:
             auto partition = New<TMaterializedViewPartitionProgress>();
             partition->ObjectId = info.ObjectId;
             partition->PartitionIndex = info.PartitionIndex;
-            partition->NextRowIndex = config.Populate ? 0 : info.RowCount;
-            partition->TotalRowCount = info.RowCount;
+            partition->NextRowIndex = config.Populate ? 0 : info.EndOffset;
+            partition->TotalRowCount = info.EndOffset;
             progress->AddPartition(std::move(partition));
         }
 
