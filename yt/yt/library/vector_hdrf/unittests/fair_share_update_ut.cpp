@@ -2881,6 +2881,36 @@ TEST_F(TFairShareUpdateTest, ImplicitCpuGuaranteesRespectExplicitCpu)
     EXPECT_NEAR(0.5, implicitChild->Attributes().StrongGuaranteeShare[EJobResourceType::Gpu], 1e-12);
 }
 
+TEST_F(TFairShareUpdateTest, ImplicitGuaranteesAreLimitedByResourceLimits)
+{
+    TJobResources totalResourceLimits;
+    totalResourceLimits.SetUserSlots(3311);
+    totalResourceLimits.SetCpu(2421.19);
+    totalResourceLimits.SetMemory(14575463462747);
+    auto rootElement = CreateRootElement();
+
+    TJobResources poolResourceLimits = TJobResources::Infinite();
+    poolResourceLimits.SetUserSlots(600);
+
+    auto parent = CreateSimplePool("Parent", /*strongGuaranteeCpu*/ 1000.0);
+    parent->SetResourceLimits(poolResourceLimits);
+    parent->AttachParent(rootElement.Get());
+    auto child = CreateSimplePool("Child", /*strongGuaranteeCpu*/ 1000.0);
+    child->SetResourceLimits(poolResourceLimits);
+    child->AttachParent(parent.Get());
+
+    DoFairShareUpdate(totalResourceLimits, rootElement);
+
+    for (const auto& pool : {parent, child}) {
+        SCOPED_TRACE(pool->GetId());
+        const auto& attributes = pool->Attributes();
+        EXPECT_EQ(600, attributes.InferredStrongGuaranteeResources.GetUserSlots());
+        EXPECT_DOUBLE_EQ(1000.0, static_cast<double>(attributes.InferredStrongGuaranteeResources.GetCpu()));
+        EXPECT_NEAR(600.0 / 3311.0, attributes.StrongGuaranteeShare[EJobResourceType::UserSlots], 1e-9);
+        EXPECT_NEAR(1000.0 / 2421.19, attributes.StrongGuaranteeShare[EJobResourceType::Cpu], 1e-9);
+    }
+}
+
 TEST_P(TFairShareUpdateParametrizedTest, FifoGangReceivesFullGpuGuaranteeAfterCpuInference)
 {
     TJobResources totalResourceLimits;
