@@ -13,6 +13,9 @@ const (
 	NodeMap NodeType = "map_node"
 	// NodeLink is symbolic link.
 	NodeLink NodeType = "link"
+	// NodeUserLink selects a path from the current user's user_links map.
+	// Its user_links attribute selects the key; target_path provides the fallback.
+	NodeUserLink NodeType = "user_link"
 	// NodeFile is regular file. Used for artifacts and opaque blobs.
 	NodeFile NodeType = "file"
 	// NodeTable is table.

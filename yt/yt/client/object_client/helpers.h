@@ -99,7 +99,7 @@ bool IsExternalizedTransactionType(EObjectType type);
 //! Checks if node with the given type can contain other nodes.
 bool IsCompositeNodeType(EObjectType type);
 
-//! Checks if the given type is either Link or SequoiaLink.
+//! Checks if the given type is Link, UserLink, or SequoiaLink.
 bool IsLinkType(EObjectType);
 
 //! Extracts the type component from #id.

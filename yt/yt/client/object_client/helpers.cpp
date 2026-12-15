@@ -111,6 +111,7 @@ bool IsVersionedType(EObjectType type)
         case EObjectType::AccountResourceUsageLeaseMap:
         case EObjectType::SchedulerPoolTreeMap:
         case EObjectType::Link:
+        case EObjectType::UserLink:
         case EObjectType::SequoiaLink:
         case EObjectType::Document:
         case EObjectType::LockMap:
@@ -209,6 +210,7 @@ bool IsUserType(EObjectType type)
         type == EObjectType::TabletAction ||
         type == EObjectType::Journal ||
         type == EObjectType::Link ||
+        type == EObjectType::UserLink ||
         type == EObjectType::AccessControlObject ||
         type == EObjectType::Document ||
         type == EObjectType::Account ||
@@ -370,7 +372,7 @@ bool IsCompositeNodeType(EObjectType type)
 
 bool IsLinkType(EObjectType type)
 {
-    return type == EObjectType::Link || type == EObjectType::SequoiaLink;
+    return type == EObjectType::Link || type == EObjectType::UserLink || type == EObjectType::SequoiaLink;
 }
 
 bool HasSchema(EObjectType type)

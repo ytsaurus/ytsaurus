@@ -209,7 +209,7 @@ TPathResolver::TResolveResult TPathResolver::Resolve(const TPathResolverOptions&
             Tokenizer_.Advance();
 
             currentObject = childNode;
-        } else if (currentNode->GetType() == EObjectType::Link) {
+        } else if (currentNode->GetType() == EObjectType::Link || currentNode->GetType() == EObjectType::UserLink) {
             ++symlinksPassed;
 
             if (ampersandSkipped) {

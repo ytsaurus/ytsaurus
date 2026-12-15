@@ -26,6 +26,8 @@ void TLinkNode::RegisterMetadata(auto&& registrar)
     registrar.template BaseType<TCypressNode>();
 
     PHOENIX_REGISTER_FIELD(1, TargetPath_);
+    PHOENIX_REGISTER_FIELD(2, UserLinks_,
+        .SinceVersion(NCellMaster::EMasterReign::UserLinks));
 }
 
 PHOENIX_DEFINE_TYPE(TLinkNode);
