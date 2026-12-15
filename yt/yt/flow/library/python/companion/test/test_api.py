@@ -262,6 +262,7 @@ class TestProtoStateDeclarations:
     def test_run_passes_declarations_to_runner(self, monkeypatch):
         from yt.yt.flow.library.python import runner
 
+        monkeypatch.delenv("YT_FLOW_MODE", raising=False)
         monkeypatch.delenv("YT_FLOW_COMPANION_CONFIG", raising=False)
         monkeypatch.setattr(runner.sys, "argv", ["pipeline", "--config", "pipeline.yson", "--flow-bin", "/flow_server"])
         calls = []
@@ -284,9 +285,37 @@ class TestProtoStateDeclarations:
             )
         ]
 
-    def test_companion_mode_does_not_launch_runner(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "mode, config, missing_variable",
+        [
+            ("Worker", None, "YT_FLOW_COMPANION_CONFIG"),
+            ("Controller", None, "YT_FLOW_COMPANION_CONFIG"),
+            ("Controller", "", "YT_FLOW_COMPANION_CONFIG"),
+            (None, "{}", "YT_FLOW_MODE"),
+            (None, "", "YT_FLOW_MODE"),
+        ],
+    )
+    def test_run_rejects_incomplete_companion_environment(self, monkeypatch, mode, config, missing_variable):
+        from yt.yt.flow.library.python import runner
+
+        for variable, value in (("YT_FLOW_MODE", mode), ("YT_FLOW_COMPANION_CONFIG", config)):
+            if value is None:
+                monkeypatch.delenv(variable, raising=False)
+            else:
+                monkeypatch.setenv(variable, value)
+
+        def unexpected_launch(*args, **kwargs):
+            pytest.fail("Incomplete companion environment was dispatched to the launcher")
+
+        monkeypatch.setattr(runner, "launch", unexpected_launch)
+        with pytest.raises(ValueError, match=f"{missing_variable} environment variable is not set"):
+            Pipeline().run()
+
+    @pytest.mark.parametrize("mode", ["Worker", "Controller"])
+    def test_companion_mode_does_not_launch_runner(self, monkeypatch, mode):
         from yt.yt.flow.library.python.companion import _api
 
+        monkeypatch.setenv("YT_FLOW_MODE", mode)
         monkeypatch.setenv("YT_FLOW_COMPANION_CONFIG", "{}")
         executions = []
 

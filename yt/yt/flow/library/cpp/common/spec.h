@@ -1732,6 +1732,9 @@ void ValidateIsDirectedAcyclicGraph(const THashMap<TStreamId, std::vector<TStrea
 void ValidatePipelineSpec(const TPipelineSpecPtr& spec, const TSpecValidationContext& context);
 void ValidateDynamicPipelineSpec(const TDynamicPipelineSpecPtr& spec);
 
+//! Resources required on the controller, including their transitive dependencies.
+THashSet<TResourceId> GetControllerResourceIds(const TPipelineSpecPtr& spec);
+
 //! Throws unless |id| is a valid ID of a user-defined entity of kind |entityKind|, such as a stream or a timer.
 void ValidateUserDefinedEntityId(TStringBuf entityKind, TStringBuf id);
 

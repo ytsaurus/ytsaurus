@@ -29,12 +29,13 @@ import tech.ytsaurus.flow.stream.FlowStream;
  * The {@link PipelineContext} is created in both modes; what surrounds it depends on
  * {@code YT_FLOW_MODE}, so one {@code @SpringBootApplication} main serves both roles:
  * <ul>
- *     <li><b>{@code Worker}</b> — the companion beans: the {@link CompanionExecutionConfig} read
- *     from the environment, the gRPC server that answers computation requests from YT Flow workers,
+ *     <li><b>{@code Worker} or {@code Controller}</b> — the companion beans: the
+ *     {@link CompanionExecutionConfig} read from the environment, the gRPC server that answers requests
+ *     from the host Flow node,
  *     and its {@link FlowCompanionLifecycle}.</li>
  *     <li><b>unset</b> — the runner: {@link FlowRunnerBootstrap}, which submits the pipeline and
  *     exits. Neither the gRPC server nor the monitoring HTTP server is started; their configuration
- *     comes from the worker and does not exist here.</li>
+ *     comes from the host node and does not exist here.</li>
  * </ul>
  * <p>
  * To use this autoconfiguration, annotate your process functions with
@@ -131,7 +132,7 @@ public class FlowAutoConfiguration {
      */
     @Bean
     @ConditionalOnMissingBean
-    @Conditional(OnFlowWorkerModeCondition.class)
+    @Conditional(OnFlowCompanionModeCondition.class)
     public CompanionExecutionConfig companionExecutionConfig(FlowProperties properties) {
         CompanionExecutionConfig config = CompanionExecutionConfig.fromEnvironment();
         Integer portOverride = properties.getServer().getPort();
@@ -152,7 +153,7 @@ public class FlowAutoConfiguration {
      */
     @Bean
     @ConditionalOnMissingBean
-    @Conditional(OnFlowWorkerModeCondition.class)
+    @Conditional(OnFlowCompanionModeCondition.class)
     public CompanionExecution grpcServerExecution(
             PipelineContext pipelineContext,
             CompanionExecutionConfig config
@@ -171,7 +172,7 @@ public class FlowAutoConfiguration {
      */
     @Bean
     @ConditionalOnMissingBean
-    @Conditional(OnFlowWorkerModeCondition.class)
+    @Conditional(OnFlowCompanionModeCondition.class)
     public FlowCompanionLifecycle flowCompanionLifecycle(CompanionExecution companionExecution) {
         return new FlowCompanionLifecycle(companionExecution);
     }

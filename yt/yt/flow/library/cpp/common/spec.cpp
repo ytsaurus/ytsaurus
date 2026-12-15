@@ -2135,36 +2135,13 @@ void CollectAndValidateYTPaths(const TPipelineSpecPtr& spec, const std::optional
 
 void ValidateControllerResourceFileProviders(const TPipelineSpecPtr& spec)
 {
-    THashSet<TResourceId> visited;
-    std::vector<TResourceId> pending;
-    for (const auto& [_, computationSpec] : spec->Computations) {
-        for (const auto& [resourceId, description] : computationSpec->RequiredResourceIds) {
-            if (description->Controller) {
-                pending.push_back(resourceId);
-            }
-        }
-    }
-
-    while (!pending.empty()) {
-        auto resourceId = pending.back();
-        pending.pop_back();
-        if (!visited.insert(resourceId).second) {
-            continue;
-        }
-
-        auto resourceIt = spec->Resources.find(resourceId);
-        if (resourceIt == spec->Resources.end()) {
-            continue;
-        }
-        const auto& resourceSpec = resourceIt->second;
+    for (const auto& resourceId : GetControllerResourceIds(spec)) {
+        const auto& resourceSpec = GetOrCrash(spec->Resources, resourceId);
         THROW_ERROR_EXCEPTION_IF(
             !resourceSpec->FileProviders.empty(),
             "File-provider-backed resource %Qv cannot be loaded on the controller; "
             "named file providers are worker-only",
             resourceId);
-        for (const auto& [dependencyId, _] : resourceSpec->Dependencies) {
-            pending.push_back(dependencyId);
-        }
     }
 }
 
@@ -2196,6 +2173,33 @@ void ValidateSwiftTimerStreamGroups(const TComputationId& computationId, const T
 }
 
 } // namespace
+
+THashSet<TResourceId> GetControllerResourceIds(const TPipelineSpecPtr& spec)
+{
+    THashSet<TResourceId> visited;
+    std::vector<TResourceId> pending;
+    for (const auto& [_, computationSpec] : spec->Computations) {
+        for (const auto& [resourceId, description] : computationSpec->RequiredResourceIds) {
+            if (description->Controller) {
+                pending.push_back(resourceId);
+            }
+        }
+    }
+
+    while (!pending.empty()) {
+        auto resourceId = pending.back();
+        pending.pop_back();
+        auto resourceIt = spec->Resources.find(resourceId);
+        if (resourceIt == spec->Resources.end() || !visited.insert(resourceId).second) {
+            continue;
+        }
+        const auto& resourceSpec = resourceIt->second;
+        for (const auto& [dependencyId, _] : resourceSpec->Dependencies) {
+            pending.push_back(dependencyId);
+        }
+    }
+    return visited;
+}
 
 std::vector<TYTPathClaim> CollectPipelineYTPaths(const TPipelineSpecPtr& spec)
 {

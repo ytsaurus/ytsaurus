@@ -51,11 +51,9 @@ GRACEFUL_STOP_TIMEOUT_SECONDS = 40
 
 
 def find_companion_pids(cmdline_marker, companion_port, expected_count=1):
-    """PIDs of this test worker's companion processes, identified by |cmdline_marker|
-    and the unique configured port.
+    """PIDs of companion processes identified by |cmdline_marker| and the configured port.
 
-    |expected_count| is asserted when set; pass None for a companion that serves
-    one port from several processes (the Python companion pre-forks).
+    |expected_count| is asserted when set. Pass None to require at least one process.
     """
     marker = cmdline_marker.encode("utf-8") if isinstance(cmdline_marker, str) else cmdline_marker
     pids = []
@@ -83,12 +81,22 @@ def find_companion_pids(cmdline_marker, companion_port, expected_count=1):
         port = config.get("port", config.get(b"port"))
         if port == companion_port:
             pids.append(int(entry))
-    assert pids, f"expected at least one companion on port {companion_port}"
-    if expected_count is not None:
+    if expected_count is None:
+        assert pids, f"expected at least one companion on port {companion_port}"
+    else:
         assert (
             len(pids) == expected_count
         ), f"expected {expected_count} companion(s) on port {companion_port}, found {pids}"
     return pids
+
+
+def greeting_resources_initialized(log):
+    """Check for successful initialization of both resource IDs in one host's log."""
+    initialized = [line for line in log.splitlines() if b"Companion resource initialized in companion" in line]
+    return all(
+        any(resource_tag in line for line in initialized)
+        for resource_tag in (b"ResourceId: greeting,", b"ResourceId: greeting_dependency,")
+    )
 
 
 def alive_pids(pids):
@@ -124,7 +132,7 @@ class CompanionResourceTestBase:
         self.input_consumer = self.work_yt_path + "/consumer"
         self.output_queue = self.work_yt_path + "/output_queue"
 
-    def prepare_pipeline_config(self):
+    def prepare_pipeline_config(self, load_greeting_on_controller=False):
         pipeline_config = get_yson_config(self.PIPELINE_CONFIG_PATH)
 
         source_params = pipeline_config["spec"]["computations"]["reader"]["source_streams"]["queue"]["parameters"]
@@ -136,8 +144,11 @@ class CompanionResourceTestBase:
             }
         )
 
-        sink_params = pipeline_config["spec"]["computations"]["mapper"]["sinks"]["queue"]["parameters"]
+        mapper = pipeline_config["spec"]["computations"]["mapper"]
+        sink_params = mapper["sinks"]["queue"]["parameters"]
         sink_params.update({"queue_path": f"<cluster=primary>{self.output_queue}"})
+        if load_greeting_on_controller:
+            mapper["required_resource_ids"]["greeting"]["controller"] = True
 
         self.patch_config(pipeline_config)
         return self.dump_config_to_log_dir(pipeline_config, "pipeline.yson")
@@ -182,8 +193,7 @@ class CompanionResourceTestBase:
         ] = dependency_value
         self.client.set_pipeline_dynamic_spec(self.pipeline_path, spec, expected_version=dynamic_spec["version"])
 
-    @pytest.mark.authors(["sergeypozdeev"])
-    def test_resource_lifecycle(self):
+    def prepare_queues(self):
         run_yt_sync(
             self.primary_cluster_name,
             self.work_yt_path,
@@ -195,6 +205,9 @@ class CompanionResourceTestBase:
             output_queue_schema=OUTPUT_QUEUE_SCHEMA,
         )
 
+    @pytest.mark.authors(["sergeypozdeev"])
+    def test_resource_lifecycle(self):
+        self.prepare_queues()
         pipeline_config_path = self.prepare_pipeline_config()
         with self.start_flow_process_federation(
             pipeline_binary_args={"--config": pipeline_config_path},
@@ -205,7 +218,9 @@ class CompanionResourceTestBase:
             assert row["suffix"] == "v1"
             assert row["dependency_value"] == "dependency-v1"
             assert row["pid"] > 0
-            logging.info("Phase 1 passed: resource initialized (row=%s)", row)
+            for controller in federation.controllers:
+                find_companion_pids(self.COMPANION_CMDLINE_MARKER, controller.companion_port, expected_count=0)
+            logging.info("Phase 1 passed: worker-only resource initialized (row=%s)", row)
 
             # Phase 2: a dynamic-spec update reaches the companion resource via reconfigure;
             # the dependency value propagates through the dependent's re-init with the

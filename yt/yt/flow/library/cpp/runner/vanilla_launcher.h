@@ -50,8 +50,9 @@ struct TVanillaTaskConfig
     //! When positive, the task requests this many YT-allocated ports (exposed as YT_PORT_<i>),
     //! overriding the fixed ports from the node config. Needed on a shared-network host
     //! (e.g. local tests) where fixed ports of co-located jobs would collide, so when the
-    //! launch has no network project it defaults to 2 (controller) / 3 (worker); an explicit
-    //! 0 keeps the fixed ports.
+    //! launch has no network project it defaults to 2 (controller) / 4 (worker). A controller
+    //! hosting a companion gets 3 ports when only 1 or 2 were requested. An explicit 0 keeps
+    //! the fixed ports.
     std::optional<int> PortCount;
 
     //! Extra files delivered into the task sandbox: sandbox file name -> path.
@@ -137,13 +138,12 @@ DEFINE_REFCOUNTED_TYPE(TVanillaConfig)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! Builds a TFlowNodeConfig with defaults appropriate for ephemeral
-//! vanilla jobs: stderr logging, OS-picked ports, lenient option parsing.
-//! |workerPortCount| is the worker task's `port_count`.
+//! Builds the default config for vanilla jobs. A positive |portCount| omits
+//! fixed companion ports so jobs sharing a network do not collide.
 TFlowNodeConfigPtr BuildDefaultVanillaNodeConfig(
     const NYPath::TRichYPath& pipelinePath,
     std::optional<std::string> proxyRole,
-    std::optional<int> workerPortCount);
+    std::optional<int> portCount);
 
 //! Applies a node config |patch| to |nodeConfig|.
 //!
@@ -229,6 +229,25 @@ std::string StartFlowVanillaOperation(const TFlowVanillaOptions& options);
 
 namespace NDetail {
 
+////////////////////////////////////////////////////////////////////////////////
+
+void ApplyVanillaPortsFromEnvironment(TFlowNodeConfig* config);
+
+std::optional<int> GetVanillaControllerPortCount(
+    std::optional<int> portCount,
+    const TPipelineSpecPtr& pipelineSpec);
+
+struct TVanillaNodeConfigs
+{
+    TFlowNodeConfigPtr Common;
+    std::optional<std::string> FixedTaskOverride;
+};
+
+TVanillaNodeConfigs BuildVanillaNodeConfigs(
+    const NYPath::TRichYPath& pipelinePath,
+    const std::optional<std::string>& proxyRole,
+    const TVanillaConfigPtr& vanillaConfig);
+
 struct TJobSharedLibrary
 {
     std::string FileName;
@@ -250,6 +269,8 @@ TVanillaTaskSpec BuildVanillaTaskSpec(
     const TResolveJobFile& resolveFile);
 
 NYTree::IMapNodePtr BuildFlowVanillaOperationSpec(const TFlowVanillaOptions& options, std::vector<TVanillaTaskSpec> tasks);
+
+////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NDetail
 
