@@ -2,6 +2,7 @@
 
 #include <queue>
 #include <list>
+#include <limits>
 #include <tuple>
 
 #include <util/generic/algorithm.h>
@@ -9,6 +10,8 @@
 #include <util/generic/intrlist.h>
 
 #include <yql/essentials/utils/log/log.h>
+
+#include <yql/essentials/utils/yql_panic.h>
 
 namespace NYql::NDq {
 
@@ -144,17 +147,61 @@ size_t CalculateRunningTasksPerUserLimit(size_t targetCapacity, ui32 percent)
     return quotient * percent + (remainder * percent + 99) / 100;
 }
 
+size_t CalculateMaxLargeQuota(size_t freeSlots)
+{
+    return freeSlots - freeSlots / 4;
+}
+
+size_t CalculateWindowTaskLimit(size_t capacity, ui32 numerator, ui32 denominator)
+{
+    YQL_ENSURE(denominator > 0, "DQ window limiter denominator must be positive");
+
+    const auto maximum = std::numeric_limits<size_t>::max();
+    const auto quotient = capacity / denominator;
+    const auto remainderBudget = static_cast<ui64>(capacity % denominator) * numerator / denominator;
+    if (numerator > 0 && quotient > (maximum - remainderBudget) / numerator) {
+        return maximum;
+    }
+    return quotient * numerator + remainderBudget;
+}
+
+IScheduler::TGraphTaskLimit CalculateGraphTaskLimit(
+    size_t targetCapacity,
+    size_t targetReservedSlots,
+    const NProto::TDqConfig::TScheduler& config)
+{
+    YQL_ENSURE(targetReservedSlots <= targetCapacity, "DQ target literal reserve exceeds target capacity");
+    IScheduler::TGraphTaskLimit limit{targetCapacity, "target capacity"};
+    const auto tighten = [&limit] (size_t value, const char* source) {
+        if (value < limit.Value) {
+            limit = {value, source};
+        }
+    };
+    if (config.GetKeepReserveForLiteralRequests()) {
+        tighten(CalculateMaxLargeQuota(targetCapacity), "KeepReserveForLiteralRequests");
+    }
+    // Single-task graphs can use slots protected by the hard reserve.
+    tighten(std::max<size_t>(1, targetCapacity - targetReservedSlots), "literal hard reserve");
+    if (config.GetLimitTasksPerWindow()) {
+        tighten(CalculateWindowTaskLimit(targetCapacity, config.GetLimiterNumerator(), config.GetLimiterDenumerator()),
+            "LimitTasksPerWindow");
+    }
+    return limit;
+}
+
 class TScheduler : public IScheduler {
 public:
     TScheduler(
         IMetricsRegistryPtr metricsRegistry,
         const NProto::TDqConfig::TScheduler& config,
-        size_t targetCapacity)
+        size_t targetCapacity,
+        size_t targetReservedSlots)
         : KeepReserveForLiteralRequests(config.GetKeepReserveForLiteralRequests())
         , HistoryKeepingTime(TDuration::Minutes(config.GetHistoryKeepingTime()))
         , MaxOperations(config.GetMaxOperations())
         , MaxOperationsPerUser(config.GetMaxOperationsPerUser())
         , EnablePerUserMetrics(config.GetEnablePerUserMetrics())
+        , GraphTaskLimit(CalculateGraphTaskLimit(targetCapacity, targetReservedSlots, config))
         , RunningTasksPerUserLimit(CalculateRunningTasksPerUserLimit(
             targetCapacity,
             config.GetLimitRunningTasksPerUserPercent()))
@@ -397,6 +444,11 @@ private:
         return {};
     }
 
+    TGraphTaskLimit GetGraphTaskLimit() const final
+    {
+        return GraphTaskLimit;
+    }
+
     size_t GetRunningTasksPerUserLimit() const final {
         return RunningTasksPerUserLimit;
     }
@@ -499,7 +551,10 @@ private:
         SmallWaitList.sort(sort);
         LargeWaitList.sort(sort);
 
-        const auto processWaitList = [&processor, &now, &limits, this] (
+        const auto windowTaskLimit = EnableLimiter
+            ? CalculateWindowTaskLimit(limits.TotalSlots, LimiterNumerator, LimiterDenumerator)
+            : 0;
+        const auto processWaitList = [&processor, &now, windowTaskLimit, this] (
             size_t& quota,
             std::list<TFullWaitInfo>& list)
         {
@@ -515,7 +570,10 @@ private:
                     return false;
                 }
 
-                if (EnableLimiter && (info.UserInfo->GetAllocated() + count) > LimiterNumerator * limits.TotalSlots / LimiterDenumerator) {
+                const auto allocated = info.UserInfo->GetAllocated();
+                if (EnableLimiter &&
+                    (allocated > windowTaskLimit || count > windowTaskLimit - allocated))
+                {
                     if (Counters) {
                         *Counters->UserLimited += 1;
                     }
@@ -548,7 +606,7 @@ private:
         size_t softLargeQuota;
         if (KeepReserveForLiteralRequests) {
             softLargeQuota = !smallNeedsReserve && freeAfterSmall >= limits.TotalSlots >> 2U
-                ? std::min(freeAfterSmall, full - (half >> 1U))
+                ? std::min(freeAfterSmall, CalculateMaxLargeQuota(full))
                 : std::min(freeAfterSmall, half);
         } else {
             softLargeQuota = freeAfterSmall;
@@ -617,6 +675,7 @@ private:
     const size_t MaxOperations;
     const size_t MaxOperationsPerUser;
     const bool EnablePerUserMetrics;
+    const TGraphTaskLimit GraphTaskLimit;
     const size_t RunningTasksPerUserLimit;
 
     i64 AllocatedTotal = 0;
@@ -638,9 +697,10 @@ private:
 IScheduler::TPtr IScheduler::Make(
     const NProto::TDqConfig::TScheduler& config,
     IMetricsRegistryPtr metricsRegistry,
-    size_t targetCapacity)
+    size_t targetCapacity,
+    size_t targetReservedSlots)
 {
-    return std::make_unique<TScheduler>(metricsRegistry, config, targetCapacity);
+    return std::make_unique<TScheduler>(metricsRegistry, config, targetCapacity, targetReservedSlots);
 }
 
 }

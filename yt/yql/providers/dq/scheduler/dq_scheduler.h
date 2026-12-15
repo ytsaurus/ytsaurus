@@ -27,7 +27,8 @@ public:
     static TPtr Make(
         const NProto::TDqConfig::TScheduler& schedulerConfig = {},
         IMetricsRegistryPtr metricsRegistry = {},
-        size_t targetCapacity = 0);
+        size_t targetCapacity = 0,
+        size_t targetReservedSlots = 0);
 
     virtual ~IScheduler() = default;
 
@@ -68,6 +69,14 @@ public:
     };
 
     virtual TSuspendResult Suspend(TWaitInfo&& info) = 0;
+
+    struct TGraphTaskLimit
+    {
+        size_t Value = 0;
+        const char* Source = nullptr;
+    };
+
+    virtual TGraphTaskLimit GetGraphTaskLimit() const = 0;
 
     virtual size_t GetRunningTasksPerUserLimit() const = 0;
 

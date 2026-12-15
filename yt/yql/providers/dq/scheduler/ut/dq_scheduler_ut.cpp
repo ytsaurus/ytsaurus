@@ -1,9 +1,13 @@
 #include "../dq_scheduler.h"
 
 #include <library/cpp/testing/unittest/registar.h>
+
 #include <yql/essentials/providers/common/metrics/metrics_registry.h>
 
 #include <util/generic/hash_set.h>
+#include <util/generic/yexception.h>
+
+#include <limits>
 
 using namespace NYql::NDq;
 using ESuspendStatus = IScheduler::ESuspendStatus;
@@ -63,6 +67,32 @@ TProcessedTasks RunHardReserveScenario(
         return true;
     });
     return {small, large, scheduler->UpdateMetrics()};
+}
+
+void CheckGraphLimit(
+    const NYql::NProto::TDqConfig::TScheduler& config,
+    ui32 targetCapacity,
+    size_t expectedLimit,
+    const char* expectedSource = nullptr,
+    size_t targetReservedSlots = 0)
+{
+    const auto scheduler = IScheduler::Make(config, /*metricsRegistry*/ {}, targetCapacity, targetReservedSlots);
+    UNIT_ASSERT_VALUES_EQUAL(scheduler->GetGraphTaskLimit().Value, expectedLimit);
+    if (expectedSource) {
+        UNIT_ASSERT_VALUES_EQUAL(TString(scheduler->GetGraphTaskLimit().Source), expectedSource);
+    }
+
+    for (ui32 count = 1; count <= targetCapacity + 1; ++count) {
+        const auto trial = IScheduler::Make(config, /*metricsRegistry*/ {}, targetCapacity, targetReservedSlots);
+        UNIT_ASSERT(trial->Suspend({MakeRequest(count, "user"), {}}).Status == ESuspendStatus::Accepted);
+        bool allocated = false;
+        const IScheduler::TProcessLimits limits{targetCapacity, targetCapacity, targetCapacity - targetReservedSlots};
+        trial->Process(limits, [&] (const IScheduler::TWaitInfo&) {
+            allocated = true;
+            return true;
+        });
+        UNIT_ASSERT_VALUES_EQUAL(allocated, count <= expectedLimit);
+    }
 }
 
 }
@@ -183,6 +213,151 @@ Y_UNIT_TEST_SUITE(TSchedulerTest) {
 
         UNIT_ASSERT_VALUES_EQUAL(allocated, 8);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->UpdateMetrics(), 1);
+    }
+
+    Y_UNIT_TEST(GraphLimitMatchesLiteralReserveQuota) {
+        const TVector<size_t> reservedLimits = {0, 1, 2, 3, 3, 4, 5, 6, 6};
+        for (ui32 targetCapacity = 0; targetCapacity < reservedLimits.size(); ++targetCapacity) {
+            for (const bool reserve : {false, true}) {
+                NYql::NProto::TDqConfig::TScheduler config;
+                config.SetKeepReserveForLiteralRequests(reserve);
+                CheckGraphLimit(config, targetCapacity, reserve ? reservedLimits[targetCapacity] : targetCapacity);
+            }
+        }
+
+        NYql::NProto::TDqConfig::TScheduler config;
+        CheckGraphLimit(config, /*targetCapacity*/ 100, /*expectedLimit*/ 75, "KeepReserveForLiteralRequests");
+        config.SetKeepReserveForLiteralRequests(false);
+        CheckGraphLimit(config, /*targetCapacity*/ 100, /*expectedLimit*/ 100, "target capacity");
+    }
+
+    Y_UNIT_TEST(GraphLimitIncludesWindowBudget) {
+        NYql::NProto::TDqConfig::TScheduler config;
+        config.SetKeepReserveForLiteralRequests(false);
+        config.SetLimitTasksPerWindow(true);
+
+        config.SetLimiterNumerator(0);
+        config.SetLimiterDenumerator(1);
+        CheckGraphLimit(config, /*targetCapacity*/ 10, /*expectedLimit*/ 0, "LimitTasksPerWindow");
+
+        config.SetLimiterNumerator(1);
+        config.SetLimiterDenumerator(2);
+        CheckGraphLimit(config, /*targetCapacity*/ 1, /*expectedLimit*/ 0);
+        CheckGraphLimit(config, /*targetCapacity*/ 10, /*expectedLimit*/ 5, "LimitTasksPerWindow");
+
+        config.SetLimiterDenumerator(1);
+        CheckGraphLimit(config, /*targetCapacity*/ 10, /*expectedLimit*/ 10, "target capacity");
+        config.SetLimiterNumerator(2);
+        CheckGraphLimit(config, /*targetCapacity*/ 10, /*expectedLimit*/ 10, "target capacity");
+
+        config.SetKeepReserveForLiteralRequests(true);
+        CheckGraphLimit(config, /*targetCapacity*/ 10, /*expectedLimit*/ 8, "KeepReserveForLiteralRequests");
+        config.SetLimiterNumerator(1);
+        config.SetLimiterDenumerator(2);
+        CheckGraphLimit(config, /*targetCapacity*/ 100, /*expectedLimit*/ 50, "LimitTasksPerWindow");
+
+        config.SetLimiterNumerator(3);
+        config.SetLimiterDenumerator(4);
+        CheckGraphLimit(config, /*targetCapacity*/ 100, /*expectedLimit*/ 75, "KeepReserveForLiteralRequests");
+    }
+
+    Y_UNIT_TEST(GraphLimitIncludesHardReserve) {
+        NYql::NProto::TDqConfig::TScheduler config;
+        CheckGraphLimit(config, 100, 70, "literal hard reserve", 30);
+        CheckGraphLimit(config, 100, 75, "KeepReserveForLiteralRequests", 10);
+        CheckGraphLimit(config, 10, 1, "literal hard reserve", 10);
+
+        config.SetLimitTasksPerWindow(true);
+        config.SetLimiterNumerator(1);
+        config.SetLimiterDenumerator(2);
+        CheckGraphLimit(config, 100, 50, "LimitTasksPerWindow", 30);
+        config.SetLimiterNumerator(0);
+        CheckGraphLimit(config, 10, 0, "LimitTasksPerWindow", 10);
+    }
+
+    Y_UNIT_TEST(GraphLimitKeepsPerUserPercentOfRawTarget) {
+        auto config = MakeRunningLimiterConfig();
+        const auto scheduler = IScheduler::Make(config, /*metricsRegistry*/ {}, /*targetCapacity*/ 100, /*targetReservedSlots*/ 30);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetGraphTaskLimit().Value, 70);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetRunningTasksPerUserLimit(), 50);
+    }
+
+    Y_UNIT_TEST(WindowBudgetCanExceedCurrentCapacity) {
+        NYql::NProto::TDqConfig::TScheduler config;
+        config.SetKeepReserveForLiteralRequests(false);
+        config.SetLimitTasksPerWindow(true);
+        config.SetLimiterNumerator(2);
+        config.SetLimiterDenumerator(1);
+        config.SetHistoryKeepingTime(1);
+        const auto scheduler = IScheduler::Make(config, /*metricsRegistry*/ {}, /*targetCapacity*/ 10);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetGraphTaskLimit().Value, 10);
+
+        const auto now = TInstant::Now();
+        ui32 allocatedCount = 0;
+        const auto allocate = [&] (const IScheduler::TWaitInfo& info) {
+            allocatedCount += info.Request.GetCount();
+            return true;
+        };
+        for (const ui32 count : {8, 8, 4}) {
+            UNIT_ASSERT(scheduler->Suspend({MakeRequest(count, "user"), {}}).Status == ESuspendStatus::Accepted);
+            scheduler->Process(/*totalWorkersCount*/ 10, /*freeWorkersCount*/ 10, allocate, now);
+            UNIT_ASSERT_VALUES_EQUAL(scheduler->UpdateMetrics(), 0);
+            scheduler->ReleaseRunningTasks("user", count);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(allocatedCount, 20);
+
+        UNIT_ASSERT(scheduler->Suspend({MakeRequest(1, "user"), {}}).Status == ESuspendStatus::Accepted);
+        scheduler->Process(/*totalWorkersCount*/ 10, /*freeWorkersCount*/ 10, allocate, now);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->UpdateMetrics(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(allocatedCount, 20);
+
+        scheduler->Process(
+            /*totalWorkersCount*/ 10,
+            /*freeWorkersCount*/ 10,
+            allocate,
+            now + TDuration::Minutes(1));
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->UpdateMetrics(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(allocatedCount, 21);
+    }
+
+    Y_UNIT_TEST(WindowBudgetValidatesOnlyEnabledDenominator) {
+        NYql::NProto::TDqConfig::TScheduler config;
+        config.SetLimiterDenumerator(0);
+        CheckGraphLimit(config, /*targetCapacity*/ 8, /*expectedLimit*/ 6);
+
+        config.SetLimitTasksPerWindow(true);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            IScheduler::Make(config),
+            yexception,
+            "DQ window limiter denominator must be positive");
+    }
+
+    Y_UNIT_TEST(WindowBudgetDoesNotOverflow) {
+        NYql::NProto::TDqConfig::TScheduler config;
+        config.SetKeepReserveForLiteralRequests(false);
+        config.SetLimitTasksPerWindow(true);
+        config.SetLimiterNumerator(2);
+        config.SetLimiterDenumerator(2);
+        const auto targetCapacity = std::numeric_limits<size_t>::max() / 2 + 1;
+        const auto scheduler = IScheduler::Make(config, /*metricsRegistry*/ {}, targetCapacity);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetGraphTaskLimit().Value, targetCapacity);
+        UNIT_ASSERT(scheduler->Suspend({MakeRequest(1, "user"), {}}).Status == ESuspendStatus::Accepted);
+        bool allocated = false;
+        scheduler->Process(targetCapacity, targetCapacity, [&] (const IScheduler::TWaitInfo&) {
+            allocated = true;
+            return true;
+        });
+        UNIT_ASSERT(allocated);
+
+        config.SetLimiterNumerator(std::numeric_limits<ui32>::max());
+        config.SetLimiterDenumerator(1);
+        const auto maximumTarget = std::numeric_limits<size_t>::max();
+        const auto saturatedScheduler = IScheduler::Make(config, /*metricsRegistry*/ {}, maximumTarget);
+        UNIT_ASSERT_VALUES_EQUAL(saturatedScheduler->GetGraphTaskLimit().Value, maximumTarget);
+
+        config.SetLimiterDenumerator(std::numeric_limits<ui32>::max());
+        const auto remainderScheduler = IScheduler::Make(config, /*metricsRegistry*/ {}, maximumTarget - 1);
+        UNIT_ASSERT_VALUES_EQUAL(remainderScheduler->GetGraphTaskLimit().Value, maximumTarget - 1);
     }
 
     Y_UNIT_TEST(SimpleFifo) {

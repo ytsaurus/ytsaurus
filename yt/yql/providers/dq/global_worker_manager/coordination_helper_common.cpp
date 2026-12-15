@@ -1,5 +1,7 @@
 #include "coordination_helper.h"
 
+#include "global_worker_manager.h"
+
 namespace NYql {
 
 TString ICoordinationHelper::GetGrpcHost() const
@@ -9,6 +11,18 @@ TString ICoordinationHelper::GetGrpcHost() const
         return GetHostname();
     }
     return ip.Contains(':') ? "[" + ip + "]" : ip;
+}
+
+void ICoordinationHelper::StartGlobalWorker(
+    NActors::TActorSystem* actorSystem,
+    const TVector<TResourceManagerOptions>& resourceUploaderOptions,
+    IMetricsRegistryPtr metricsRegistry)
+{
+    StartGlobalWorker(
+        actorSystem,
+        resourceUploaderOptions,
+        std::move(metricsRegistry),
+        {.TargetCapacity = ComputeTargetCapacity(resourceUploaderOptions)});
 }
 
 } // namespace NYql
