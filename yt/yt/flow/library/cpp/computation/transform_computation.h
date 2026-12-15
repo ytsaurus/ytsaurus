@@ -62,6 +62,10 @@ protected:
     void DoPrepare(const IComputationRunContextPtr& context) override;
 
 private:
+    const NTables::TFailedMessagesStorePtr FailedMessagesStore_;
+
+    NTables::TFailedMessagesStore* GetFailedMessagesStore() const final;
+
     void DoExecute(const IComputationRunContextPtr& context, NTracing::TTraceContextGuard&& initTraceContextGuard) override;
 
     void ProcessDistributedMessages(const IComputationRunContextPtr& context, std::deque<TOutputMessageConstPtr>&& messages) override;

@@ -72,7 +72,13 @@ TTransformComputation::TTransformComputation(
     TComputationContextPtr context,
     TDynamicComputationContextPtr dynamicContext)
     : TUniversalComputationBase(std::move(context), std::move(dynamicContext))
+    , FailedMessagesStore_(CreateFailedMessagesStore())
 { }
+
+NTables::TFailedMessagesStore* TTransformComputation::GetFailedMessagesStore() const
+{
+    return FailedMessagesStore_.Get();
+}
 
 void TTransformComputation::DoPrepare(const IComputationRunContextPtr& context)
 {
@@ -160,7 +166,6 @@ void ValidateSwiftTimerTriggers(const TComputationSpec& spec, const std::vector<
 void TTransformComputation::DoExecute(const IComputationRunContextPtr& context, TTraceContextGuard&& initTraceContextGuard)
 {
     YT_TLOG_INFO("Started DoExecute");
-    const auto failedMessages = CreateFailedMessagesStore();
     const auto repairStore = CreateRepairedMessagesStore();
     const auto repairReader = CreateRepairReader(repairStore);
     YT_VERIFY(TimerStore_);
@@ -366,7 +371,7 @@ void TTransformComputation::DoExecute(const IComputationRunContextPtr& context, 
             DoSync(tx);
             std::vector<TFailedMessage> ordinaryFailures;
             std::vector<TFailedMessage> replayFailures;
-            const auto* failuresToWrite = &processResult.FailedMessages;
+            auto* failuresToRegister = &processResult.FailedMessages;
             if (repairedInputs.size() > 0 && processResult.FailedMessages.size() > 0) {
                 // In at_least_once_consistent mode, an original redelivery and its repair can share a batch.
                 // Match by input object so the redelivery's failure does not overwrite the repair outcome.
@@ -380,28 +385,19 @@ void TTransformComputation::DoExecute(const IComputationRunContextPtr& context, 
                     auto& destination = isRepaired ? replayFailures : ordinaryFailures;
                     destination.push_back(failure);
                 }
-                failuresToWrite = &ordinaryFailures;
+                failuresToRegister = &ordinaryFailures;
             }
             if (repairStore) {
                 std::vector<NTables::TPreparedFailedMessage> preparedFailures;
                 if (replayFailures.size() > 0) {
-                    preparedFailures = failedMessages->Prepare(
+                    preparedFailures = FailedMessagesStore_->Prepare(
                         GetContext()->Partition->PartitionId,
                         now,
                         replayFailures);
                 }
                 repairStore->Confirm(tx, repairedInputs, TInstant::Seconds(now.Underlying()), preparedFailures);
             }
-            if (failuresToWrite->size() > 0) {
-                YT_VERIFY(failedMessages);
-
-                failedMessages->Write(
-                    tx,
-                    GetContext()->Partition->ComputationId,
-                    GetContext()->Partition->PartitionId,
-                    now,
-                    *failuresToWrite);
-            }
+            RegisterFailedMessages(now, std::move(*failuresToRegister));
             YT_TLOG_INFO("Transaction prepared");
         }
         Commit(context, tx);

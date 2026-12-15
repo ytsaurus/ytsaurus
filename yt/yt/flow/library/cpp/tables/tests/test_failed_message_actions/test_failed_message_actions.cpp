@@ -131,7 +131,8 @@ protected:
         builder.Payload().Set(ui64(7), 0);
         builder.Payload().Set(std::string("broken"), 1);
         auto batch = CreateRetryableTransaction();
-        FailureWriter_->Write(batch, Argument_.ComputationId, TPartitionId(TGuid::Create()), TSystemTimestamp(13), {{New<TInputMessage>(builder.Finish(), *Argument_.Key), TError("broken")}});
+        FailureWriter_->Register(Argument_.ComputationId, TPartitionId(TGuid::Create()), TSystemTimestamp(13), {{New<TInputMessage>(builder.Finish(), *Argument_.Key), TError("broken")}});
+        FailureWriter_->Sync(batch);
         auto transaction = Begin();
         batch->DoAttempt(transaction);
         WaitFor(transaction->Commit())
@@ -627,7 +628,8 @@ TEST_W(TFailedMessageActionsTest, MixedRepairOutcomesAndOrdinaryCaptureCommitTog
     auto batch = CreateRetryableTransaction();
     const auto replayAt = TInstant::MilliSeconds(123456);
     reader->Confirm(batch, messages, replayAt, failures);
-    FailureWriter_->Write(batch, Argument_.ComputationId, TPartitionId(TGuid::Create()), TSystemTimestamp(100), {{ordinary, TError("Ordinary failure")}});
+    FailureWriter_->Register(Argument_.ComputationId, TPartitionId(TGuid::Create()), TSystemTimestamp(100), {{ordinary, TError("Ordinary failure")}});
+    FailureWriter_->Sync(batch);
     auto before = Snapshot("failed_messages");
     auto requests = Snapshot("repaired_messages");
     auto transaction = Begin();

@@ -33,11 +33,14 @@ private:
         std::vector<TSourceMessageBatchCookie> BatchCookies;
         std::vector<TMessage> OutputMessages;
         std::vector<bool> OutputMessagesDistribute;
+        std::vector<TFailedMessage> FailedMessages;
         TSystemTimestamp EventTimestamp;
     };
 
+    const NTables::TFailedMessagesStorePtr FailedMessagesStore_ = CreateFailedMessagesStore();
     std::optional<THeldRead> HeldRead_;
 
+    NTables::TFailedMessagesStore* GetFailedMessagesStore() const final;
     void DoExecute(const IComputationRunContextPtr& context, NTracing::TTraceContextGuard&& initTraceContextGuard) override;
     void ProcessDistributedMessages(const IComputationRunContextPtr& context, std::deque<TOutputMessageConstPtr>&& messages) override;
 };

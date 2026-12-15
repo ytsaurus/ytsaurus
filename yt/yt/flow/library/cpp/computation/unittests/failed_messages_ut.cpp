@@ -1106,7 +1106,7 @@ TEST_P(TFailedMessageCaptureTest, SwiftRejectsCaptureRegardlessOfPipelineFlag)
         TCaptureProbe probe;
         probe.ProgressMode = GetParam();
         const auto error = RunCapture(&probe, /*swift*/ true, enabled);
-        EXPECT_THAT(ToString(error), HasSubstr("supported only by transform computations"));
+        EXPECT_THAT(ToString(error), HasSubstr("supported only by transform and materialized source computations"));
         EXPECT_EQ(probe.CaptureAttempts, 0);
         EXPECT_EQ(probe.Acknowledged, 0);
     }

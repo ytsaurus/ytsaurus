@@ -7,6 +7,6 @@
 || **Параметр** | **Описание** ||
 || `enabled` | **Тип**: `bool`
 **Значение по умолчанию**: `false`
-Разрешает AddFailedMessage только в нативных C++ узлах TTransformComputation и соответствующих адаптерах process function. По умолчанию выключено. Swift, Source, графы process function и companions не поддерживаются. Запись атомарна с коммитом эпохи; повторная обработка и автоматический перехват исключений не включаются. ||
+Разрешает AddFailedMessage в нативных C++ узлах TTransformComputation и TTransformOrderedSourceComputation и соответствующих адаптерах process function. По умолчанию выключено. Swift, графы process function и companions не поддерживаются. Запись атомарна с коммитом эпохи. Исправление и повторная обработка Source пока не поддерживаются. Автоматического перехвата исключений нет. ||
 |#
 
