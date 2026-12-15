@@ -39,7 +39,7 @@ class TSwiftOrderedSourceComputation
     : public TOrderedSourceComputationBase
 {
 private:
-    static void ValidateSpec(const TComputationSpec& spec);
+    static void ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& context);
 
     struct TExtendedParameters
         : public virtual TUniversalComputationBase::TParameters

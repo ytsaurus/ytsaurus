@@ -755,7 +755,7 @@ private:
     THashMap<TStreamId, TKeyVisitorPtr> CreateKeyVisitors() const;
     TJobStateManagerPtr CreateStateManager() const;
     bool ComputeHasVisitorDrivenJoiners() const;
-    static void ValidateSpec(const TComputationSpec& spec);
+    static void ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& context);
 
     static THashMap<TStreamId, TStreamMessageCounters> CreateStreamMessageCounters(const NProfiling::TProfiler& profiler, const TComputationSpecPtr& spec);
 

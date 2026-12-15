@@ -2617,7 +2617,7 @@ bool IsKeyVisitorUpstreamCompleted(
     return true;
 }
 
-void TUniversalComputationBase::ValidateSpec(const TComputationSpec& spec)
+void TUniversalComputationBase::ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& /*context*/)
 {
     ValidateKeyVisitorJoinerBindings(spec);
 }

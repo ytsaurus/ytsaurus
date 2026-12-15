@@ -12,7 +12,7 @@ class TTransformOrderedSourceComputation
     : public TOrderedSourceComputationBase
 {
 private:
-    static void ValidateSpec(const TComputationSpec& spec);
+    static void ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& context);
 
 public:
     YT_FLOW_EXTEND_SPEC_VALIDATION(ValidateSpec);

@@ -86,7 +86,7 @@ private:
         static void Register(TRegistrar registrar);
     };
 
-    static void ValidateSpec(const TComputationSpec& spec);
+    static void ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& context);
 
 public:
     static constexpr bool RequiresProcessingFunction = true;

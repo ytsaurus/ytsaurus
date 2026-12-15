@@ -31,6 +31,7 @@ SRCS(
     schema_ut.cpp
     select_literals_ut.cpp
     spec_ut.cpp
+    spec_validation_ut.cpp
     state_ut.cpp
     state_cache_ut.cpp
     stream_buffer_duration_ut.cpp
@@ -65,4 +66,5 @@ RECURSE(
     binary_checksum_override
     mock
     output_collector
+    spec_validation_no_engine
 )

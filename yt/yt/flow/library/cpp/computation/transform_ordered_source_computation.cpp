@@ -105,7 +105,7 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TTransformOrderedSourceComputation::ValidateSpec(const TComputationSpec& spec)
+void TTransformOrderedSourceComputation::ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& /*context*/)
 {
     ValidateOrderedSourceSpec(spec, "TTransformOrderedSourceComputation");
     if (spec.GroupBySchema && spec.GroupBySchema->GetColumnCount() != 0) {

@@ -3,6 +3,7 @@
 #include "describe_traits.h"
 #include "external_state_manager.h"
 #include "public.h"
+#include "spec_validation.h"
 #include "yt_path_option.h"
 
 #include <library/cpp/yt/misc/preprocessor.h>
@@ -284,17 +285,17 @@ public:
     IDescribeTraitsPtr CreateExternalStateManagerDescribeTraits(TStringBuf typeName, const TDescribeTraitsContext& context) const;
     IDescribeTraitsPtr CreateExternalStateJoinerDescribeTraits(TStringBuf typeName, const TDescribeTraitsContext& context) const;
 
-    void ValidateComputationSpec(const TComputationSpecPtr& spec) const;
-    void ValidateSourceSpec(const TSourceSpecPtr& spec) const;
+    void ValidateComputationSpec(const TComputationSpecPtr& spec, const TSpecValidationContext& context = {}) const;
+    void ValidateSourceSpec(const TSourceSpecPtr& spec, const TSpecValidationContext& context = {}) const;
     //! Whether the registered source class |typeName| declares replay stability; false for an
     //! unregistered class.
     bool IsSourceReplayStable(TStringBuf typeName) const;
-    void ValidateSinkSpec(const TSinkSpecPtr& spec) const;
-    void ValidateResourceSpec(const TResourceSpecPtr& spec) const;
-    void ValidateFileProviderSpec(const TFileProviderSpecPtr& spec) const;
+    void ValidateSinkSpec(const TSinkSpecPtr& spec, const TSpecValidationContext& context = {}) const;
+    void ValidateResourceSpec(const TResourceSpecPtr& spec, const TSpecValidationContext& context = {}) const;
+    void ValidateFileProviderSpec(const TFileProviderSpecPtr& spec, const TSpecValidationContext& context = {}) const;
     void ValidateStreamSpec(const TStreamSpecPtr& spec) const;
-    void ValidateExternalStateManagerSpec(const TExternalStateManagerSpecPtr& spec) const;
-    void ValidateExternalStateJoinerSpec(const TExternalStateJoinerSpecPtr& spec) const;
+    void ValidateExternalStateManagerSpec(const TExternalStateManagerSpecPtr& spec, const TSpecValidationContext& context = {}) const;
+    void ValidateExternalStateJoinerSpec(const TExternalStateJoinerSpecPtr& spec, const TSpecValidationContext& context = {}) const;
 
     //! Whether the registered joiner class |typeName| is visitor-driven; ``false`` for an
     //! unregistered class (its existence is reported by #ValidateComputationSpec separately).
@@ -315,7 +316,8 @@ public:
     // Possible errors: failed parsing, unrecognized fields.
     std::vector<TError> ValidatePipelineSpecParseability(
         const NYTree::IMapNodePtr& specNode,
-        TParsedPipelineParameters* parsedParameters = nullptr) const;
+        TParsedPipelineParameters* parsedParameters = nullptr,
+        const TSpecValidationContext& context = {}) const;
     std::vector<TError> ValidateDynamicPipelineSpecParseability(const TPipelineSpecPtr& spec, const NYTree::IMapNodePtr& dynamicSpecNode) const;
 
 protected:
@@ -330,7 +332,7 @@ private:
         TParametersFactory DynamicParametersFactory;
         TParametersFactory DynamicPartitionSpecFactory;
         TDescribeTraitsFactory DescribeTraitsFactory;
-        std::function<void(const TComputationSpec&)> ValidateSpec;
+        std::function<void(const TComputationSpec&, const TSpecValidationContext&)> ValidateSpec;
         //! The computation hosts a process function, so its spec must name a registered
         //! `processing_function` (validated at spec-parse time).
         bool RequiresProcessingFunction = false;
@@ -357,7 +359,7 @@ private:
         TParametersFactory DynamicParametersFactory;
         TParametersFactory DynamicPartitionSpecFactory;
         TDescribeTraitsFactory DescribeTraitsFactory;
-        std::function<void(const TSourceSpec&)> ValidateSpec;
+        std::function<void(const TSourceSpec&, const TSpecValidationContext&)> ValidateSpec;
         bool ReplayStable = false;
     };
 
@@ -368,7 +370,7 @@ private:
         TParametersFactory ParametersFactory;
         TParametersFactory DynamicParametersFactory;
         TDescribeTraitsFactory DescribeTraitsFactory;
-        std::function<void(const TSinkSpec&)> ValidateSpec;
+        std::function<void(const TSinkSpec&, const TSpecValidationContext&)> ValidateSpec;
     };
 
     struct TResourceDescriptor
@@ -377,7 +379,7 @@ private:
         std::function<IResourceControllerPtr(const TResourceControllerContextPtr& context, const TDynamicResourceControllerContextPtr& dynamicContext)> ControllerFactory;
         TParametersFactory ParametersFactory;
         TParametersFactory DynamicParametersFactory;
-        std::function<void(const TResourceSpec&)> ValidateSpec;
+        std::function<void(const TResourceSpec&, const TSpecValidationContext&)> ValidateSpec;
         bool SupportsFileProviderDiscovery = false;
     };
 
@@ -389,7 +391,7 @@ private:
             Factory;
         TParametersFactory ParametersFactory;
         TParametersFactory DynamicParametersFactory;
-        std::function<void(const TFileProviderSpec&)> ValidateSpec;
+        std::function<void(const TFileProviderSpec&, const TSpecValidationContext&)> ValidateSpec;
     };
 
     struct TExternalStateManagerDescriptor
@@ -401,7 +403,7 @@ private:
         TParametersFactory ParametersFactory;
         TParametersFactory DynamicParametersFactory;
         TDescribeTraitsFactory DescribeTraitsFactory;
-        std::function<void(const TExternalStateManagerSpec&)> ValidateSpec;
+        std::function<void(const TExternalStateManagerSpec&, const TSpecValidationContext&)> ValidateSpec;
     };
 
     struct TExternalStateJoinerDescriptor
@@ -413,7 +415,7 @@ private:
         TParametersFactory ParametersFactory;
         TParametersFactory DynamicParametersFactory;
         TDescribeTraitsFactory DescribeTraitsFactory;
-        std::function<void(const TExternalStateJoinerSpec&)> ValidateSpec;
+        std::function<void(const TExternalStateJoinerSpec&, const TSpecValidationContext&)> ValidateSpec;
         bool VisitorDriven = false;
     };
 

@@ -1070,8 +1070,9 @@ TSetPipelineSpecsResult TLiveFlowExecutorRuntime::SetPipelineSpecs(const TSetPip
                 expectedDynamicSpecVersion,
                 originalDynamicSpecVersion);
 
+            const TSpecValidationContext validationContext(YTConnector_->GetPipelinePath().GetCluster());
             if (argument.Spec) {
-                ValidatePipelineSpec(spec->GetValue(), YTConnector_->GetPipelinePath().GetCluster());
+                ValidatePipelineSpec(spec->GetValue(), validationContext);
             }
             if (argument.DynamicSpec) {
                 dynamicSpec = UpdateDynamicSpecBase(dynamicSpec, *argument.DynamicSpec, Controller_->GetVersionProvider());
@@ -1098,7 +1099,7 @@ TSetPipelineSpecsResult TLiveFlowExecutorRuntime::SetPipelineSpecs(const TSetPip
                 std::vector<TError> errors;
                 if (argument.Spec) {
                     auto specNode = argument.Spec.value()->AsMap();
-                    auto specErrors = NFlow::TRegistry::Get()->ValidatePipelineSpecParseability(specNode);
+                    auto specErrors = NFlow::TRegistry::Get()->ValidatePipelineSpecParseability(specNode, /*parsedParameters*/ nullptr, validationContext);
                     if (!specErrors.empty()) {
                         errors.push_back(TError("Strict validation failed for Spec").With(specErrors));
                     }

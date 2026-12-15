@@ -25,7 +25,7 @@ void TCommonMapParameters::Register(TRegistrar registrar)
         .Default(ESourceType::Yt);
 }
 
-void ValidateMapSpec(const NYT::NFlow::TComputationSpec& spec)
+void ValidateMapSpec(const NYT::NFlow::TComputationSpec& spec, const NYT::NFlow::TSpecValidationContext& /*context*/)
 {
     THROW_ERROR_EXCEPTION_IF(
         spec.InputStreamIds.size() > 1 &&

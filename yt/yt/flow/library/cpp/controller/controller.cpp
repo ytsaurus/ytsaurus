@@ -748,7 +748,7 @@ private:
         TError error;
         try {
             if (spec->GetVersion() != TVersion(0)) {
-                ValidatePipelineSpec(spec->GetValue());
+                ValidatePipelineSpec(spec->GetValue(), {});
             }
 
             if (dynamicSpec->GetVersion() != TVersion(0)) {

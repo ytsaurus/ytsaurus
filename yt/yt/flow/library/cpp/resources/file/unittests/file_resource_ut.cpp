@@ -1201,7 +1201,7 @@ TEST_F(TFileResourceTest, RegistryValidatesNamedProviders)
     auto invalidPipelineSpec = New<TPipelineSpec>();
     invalidPipelineSpec->Resources[TResourceId("resource")] = invalidName;
     EXPECT_THROW_WITH_SUBSTRING(
-        ValidatePipelineSpec(invalidPipelineSpec),
+        ValidatePipelineSpec(invalidPipelineSpec, {}),
         "Invalid file provider ID");
 
     EXPECT_THROW_WITH_SUBSTRING(

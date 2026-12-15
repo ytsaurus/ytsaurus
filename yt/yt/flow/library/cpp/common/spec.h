@@ -3,6 +3,7 @@
 #include "dynamic_spec.h"
 #include "file_provider.h"
 #include "public.h"
+#include "spec_validation.h"
 #include "yt_path_option.h"
 
 #include <yt/yt/flow/library/cpp/misc/retryable_client_spec.h>
@@ -1727,8 +1728,7 @@ DEFINE_REFCOUNTED_TYPE(TVersionedDynamicPipelineSpec);
 
 THashMap<TStreamId, std::vector<TStreamId>> BuildStreamGraph(const TPipelineSpecPtr& spec, bool addReadDelayEdges = false);
 void ValidateIsDirectedAcyclicGraph(const THashMap<TStreamId, std::vector<TStreamId>>& streamGraph);
-//! |pipelineCluster| is the cluster of YT paths with neither `cluster` nor `clusters` in the writer-conflict check.
-void ValidatePipelineSpec(const TPipelineSpecPtr& spec, const std::optional<std::string>& pipelineCluster = std::nullopt);
+void ValidatePipelineSpec(const TPipelineSpecPtr& spec, const TSpecValidationContext& context);
 void ValidateDynamicPipelineSpec(const TDynamicPipelineSpecPtr& spec);
 
 //! Throws unless |id| is a valid ID of a user-defined entity of kind |entityKind|, such as a stream or a timer.

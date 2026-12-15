@@ -71,7 +71,7 @@ void TSwiftOrderedSourceComputation::TExtendedDynamicParameters::Register(TRegis
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TSwiftOrderedSourceComputation::ValidateSpec(const TComputationSpec& spec)
+void TSwiftOrderedSourceComputation::ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& /*context*/)
 {
     ValidateOrderedSourceSpec(spec, "TSwiftOrderedSourceComputation");
 }
