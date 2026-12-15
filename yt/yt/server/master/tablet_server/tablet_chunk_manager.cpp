@@ -598,11 +598,17 @@ public:
                 auto lowerPivot = newTablet->GetPivotKeyBound();
 
                 // COMPAT(dave11ar)
-                int upperPivotTabletIndex = distributeChunkSize
-                    ? newTablet->GetIndex()
-                    : relativeNewTabletIndex;
+                int upperPivotTabletIndex;
+                int tabletsSize;
+                if (distributeChunkSize) {
+                    upperPivotTabletIndex = newTablet->GetIndex();
+                    tabletsSize = std::ssize(tablets);
+                } else {
+                    upperPivotTabletIndex = relativeNewTabletIndex;
+                    tabletsSize = std::ssize(newTablets);
+                }
 
-                auto upperPivot = upperPivotTabletIndex == std::ssize(tablets) - 1
+                auto upperPivot = upperPivotTabletIndex == tabletsSize - 1
                     ? TOwningKeyBound::MakeEmpty(/*isUpper*/ false)
                     : tablets[upperPivotTabletIndex + 1]->As<TTablet>()->GetPivotKeyBound();
 
