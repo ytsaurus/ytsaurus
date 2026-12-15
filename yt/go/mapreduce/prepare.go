@@ -54,32 +54,54 @@ func isRetriableUploadError(err error) bool {
 		xerrors.Is(err, io.ErrUnexpectedEOF)
 }
 
-func classifyBinaryError(err error) error {
+func classifyCacheUploadError(err error, afterCreate bool) error {
 	var permanent *backoff.PermanentError
-	if err != nil && !xerrors.As(err, &permanent) &&
-		!yterrors.ContainsErrorCode(err, yterrors.CodeConcurrentTransactionLockConflict) &&
-		!isRetriableUploadError(err) {
-		return backoff.Permanent(err)
+	if err == nil || xerrors.As(err, &permanent) {
+		return err
 	}
-	return err
+	if !yterrors.ContainsErrorCode(err, yterrors.CodeAuthorizationError) &&
+		!yterrors.ContainsErrorCode(err, yterrors.CodeNoSuchTransaction) &&
+		(isRetriableUploadError(err) || yterrors.ContainsErrorCode(err, yterrors.CodeConcurrentTransactionLockConflict) ||
+			(afterCreate && yterrors.ContainsResolveError(err))) {
+		return err
+	}
+	return backoff.Permanent(err)
 }
 
-func (p *prepare) uploadSelf(ctx context.Context) (file spec.File, err error) {
-	err = p.fileLocks.retry(ctx, p.mr.config.UploadSelfBackoff, func() error {
+func (p *prepare) uploadSelf(ctx context.Context) (spec.File, error) {
+	file := spec.File{FileName: "go-binary", Executable: true}
+	return p.uploadCachedFile(ctx, p.mr.config.UploadSelfBackoff, file, p.mr.uploadSelf)
+}
+
+func (p *prepare) uploadCachedFile(
+	ctx context.Context,
+	b backoff.BackOff,
+	file spec.File,
+	upload func(context.Context) (ypath.Path, error),
+) (spec.File, error) {
+	var lockedFile spec.File
+	err := p.fileLocks.retry(ctx, b, func() error {
 		if err := p.fileLocks.begin(ctx); err != nil {
 			return err
 		}
 		uploadCtx, cancel := p.fileLocks.contextUntilFinished(ctx)
 		defer cancel()
 
-		path, err := p.mr.uploadSelf(uploadCtx)
-		if err != nil {
-			return classifyBinaryError(err)
+		var err error
+		if file.CypressPath == "" {
+			file.CypressPath, err = upload(uploadCtx)
+			if err != nil {
+				return err
+			}
 		}
-		file, err = p.fileLocks.lock(uploadCtx, spec.File{FileName: "go-binary", CypressPath: path, Executable: true})
+		lockedFile, err = p.fileLocks.lock(uploadCtx, file)
+		if yterrors.ContainsResolveError(err) {
+			// A missing file needs a fresh lookup. Other retries can reuse the upload.
+			file.CypressPath = ""
+		}
 		return err
 	})
-	return
+	return lockedFile, err
 }
 
 func (p *prepare) uploadJobState(userScript *spec.UserScript, state *jobState) prepareAction {
