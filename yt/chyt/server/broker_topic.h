@@ -10,6 +10,9 @@
 
 #include <Storages/IStorage_fwd.h>
 
+#include <memory>
+#include <optional>
+
 namespace NYT::NClickHouseServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -21,6 +24,12 @@ struct TBrokerReadRange
     int PartitionIndex = 0;
     i64 StartOffset = 0;
     i64 EndOffset = 0;
+};
+
+struct TBrokerTopicSnapshot
+{
+    std::optional<std::string> TopicId;
+    std::vector<TBrokerReadRange> Ranges;
 };
 
 struct TPersistedBrokerTableSource
@@ -36,6 +45,23 @@ DB::StoragePtr CreateStorageBrokerTable(
     const DB::ASTCreateQuery& createQuery,
     NObjectClient::TObjectId objectId,
     DB::ContextPtr context);
+
+class TBrokerMetadataFetcher
+    : public TRefCounted
+{
+public:
+    TBrokerMetadataFetcher();
+    ~TBrokerMetadataFetcher();
+
+    TBrokerTopicSnapshot FetchSnapshot(const DB::StoragePtr& storage, TDuration timeout);
+    std::optional<std::string> FetchTopicId(const DB::StoragePtr& storage, TDuration timeout);
+
+private:
+    class TImpl;
+    const std::unique_ptr<TImpl> Impl_;
+};
+
+DEFINE_REFCOUNTED_TYPE(TBrokerMetadataFetcher)
 
 std::optional<TPersistedBrokerTableSource> TryGetPersistedBrokerTableSource(const DB::StoragePtr& storage);
 
