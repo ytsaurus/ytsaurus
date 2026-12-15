@@ -1,12 +1,13 @@
 from yt_commands import (
     alter_table, exists, get, get_driver, set, ls, create_pool_tree, print_debug,
-    master_exit_read_only, prepare_path, remember_controller_agent_config, update_controller_agent_config)
+    master_exit_read_only, prepare_path, remember_controller_agent_config, update_controller_agent_config,
+    execute_batch, make_batch_request, get_batch_output)
 from yt.test_helpers import wait
 from yt.test_helpers.profiler import ProfilerFactory
 
 import yt.yson as yson
 
-from yt.wrapper import YtClient
+from yt.wrapper import YtClient, YtResponseError
 
 import builtins
 from collections import defaultdict
@@ -280,14 +281,23 @@ def read_structured_log_single_entry(path, row_filter, from_barrier=None, to_bar
 
 def wait_no_peers_in_read_only(driver=None, secondary_cell_tags=None):
     def no_peers_in_read_only(monitoring_prefix, master_list):
-        for master in master_list:
-            monitoring = get(
-                "{}/{}/orchid/monitoring/hydra".format(monitoring_prefix, master),
-                default=None,
+        requests = [
+            make_batch_request(
+                "get",
+                path="{}/{}/orchid/monitoring/hydra".format(monitoring_prefix, master),
+                return_only_value=True,
                 suppress_transaction_coordinator_sync=True,
                 suppress_upstream_sync=True,
-                driver=driver,
             )
+            for master in master_list
+        ]
+        for response in execute_batch(requests, driver=driver):
+            try:
+                monitoring = get_batch_output(response)
+            except YtResponseError as error:
+                if error.is_resolve_error():
+                    return False
+                raise
             if monitoring is None or monitoring["read_only"]:
                 return False
 

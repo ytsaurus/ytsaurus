@@ -66,7 +66,7 @@ import math
 
 from time import sleep, time
 from threading import Thread
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as wait_for_futures
 
 OUTPUT_PATH = None
 SANDBOX_ROOTDIR = None
@@ -1131,6 +1131,8 @@ class YTEnvSetup(object):
         # TODO(ignat): Rename Env to env
         cls.Env = None
         cls.remote_envs = []
+        cls._remote_start_executor = None
+        cls._remote_start_futures = []
 
         if test_name is None:
             # Classes in different modules may share a name; their working directories must not.
@@ -1316,9 +1318,18 @@ class YTEnvSetup(object):
 
         cls.Env.start(on_masters_started_func=lambda client: on_masters_started(0, client))
 
-        for cluster_index in range(1, cls.NUM_REMOTE_CLUSTERS + 1):
+        def start_remote_env(cluster_index):
             env = cls.combined_envs[cluster_index]
             env.start(on_masters_started_func=lambda client: on_masters_started(cluster_index, client))
+
+        if cls.remote_envs:
+            # Parent-death signals follow the spawning thread, whose lifetime must cover the servers.
+            cls._remote_start_executor = ThreadPoolExecutor(max_workers=cls.NUM_REMOTE_CLUSTERS)
+            for cluster_index in range(1, cls.NUM_REMOTE_CLUSTERS + 1):
+                cls._remote_start_futures.append(cls._remote_start_executor.submit(start_remote_env, cluster_index))
+            wait_for_futures(cls._remote_start_futures)
+            for future in cls._remote_start_futures:
+                future.result()
 
         yt_commands.wait_drivers()
 
@@ -1401,21 +1412,20 @@ class YTEnvSetup(object):
         ground_reign = app.try_get_target_reign()
         assert ground_reign is not None
 
-        with log_level_override(yt.logger.LOGGER, logging.ERROR):
-            for bundle in ("sequoia-cypress", "sequoia-chunks"):
-                yt_commands.create_tablet_cell_bundle(
-                    bundle,
-                    attributes=copy.deepcopy(yt_sequoia_helpers.CELL_BUNDLE_CONFIG),
-                    driver=ground_driver)
-            ground_index = cluster_index + cls.get_ground_index_offset()
-            cls._restore_sequoia_bundles_options(ground_index)
-            yt_sequoia.initialization.initialize_ground(app, ground_reign)
-            for bundle in ("sequoia-cypress", "sequoia-chunks"):
-                yt_commands.sync_create_cells(
-                    1,
-                    tablet_cell_bundle=bundle,
-                    driver=ground_driver)
-            yt_sequoia.initialization.mount_tables(app, ground_reign)
+        for bundle in ("sequoia-cypress", "sequoia-chunks"):
+            yt_commands.create_tablet_cell_bundle(
+                bundle,
+                attributes=copy.deepcopy(yt_sequoia_helpers.CELL_BUNDLE_CONFIG),
+                driver=ground_driver)
+        ground_index = cluster_index + cls.get_ground_index_offset()
+        cls._restore_sequoia_bundles_options(ground_index)
+        yt_sequoia.initialization.initialize_ground(app, ground_reign)
+        for bundle in ("sequoia-cypress", "sequoia-chunks"):
+            yt_commands.sync_create_cells(
+                1,
+                tablet_cell_bundle=bundle,
+                driver=ground_driver)
+        yt_sequoia.initialization.mount_tables(app, ground_reign)
 
     @classmethod
     def apply_node_dynamic_config_patches(cls, config, ytserver_version, cluster_index):
@@ -1785,11 +1795,18 @@ class YTEnvSetup(object):
             for checker in cls.liveness_checkers:
                 checker.stop()
 
-        for env in cls.ground_envs + [cls.Env] + cls.remote_envs:
-            if env is None:
-                continue
-            env.stop()
-            env.remove_runtime_data()
+        wait_for_futures(cls._remote_start_futures)
+        try:
+            for env in cls.ground_envs + [cls.Env] + cls.remote_envs:
+                if env is None:
+                    continue
+                env.stop()
+                env.remove_runtime_data()
+
+        finally:
+            if cls._remote_start_executor is not None:
+                cls._remote_start_executor.shutdown()
+                cls._remote_start_executor = None
 
         yt_commands.terminate_drivers()
         gc.collect()
