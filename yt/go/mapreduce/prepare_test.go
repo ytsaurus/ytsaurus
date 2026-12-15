@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -493,67 +494,124 @@ func TestUploadSelfLocksCachedPathPerOperation(t *testing.T) {
 	require.NotSame(t, transactions[0], transactions[1])
 }
 
-func TestLocalFilesRetryAndCleanup(t *testing.T) {
-	localPath := filepath.Join(t.TempDir(), "local")
-	require.NoError(t, os.WriteFile(localPath, []byte("contents"), 0700))
+func TestHashReaderStopsWhenFileTransactionFinishes(t *testing.T) {
 	tx := &fileTestTx{finished: make(chan struct{})}
-	localLocks := 0
-	localID := yt.NodeID(guid.New())
-	tx.lockNode = func(_ context.Context, _ ypath.YPath, mode yt.LockMode, _ *yt.LockNodeOptions) (yt.LockResult, error) {
-		require.Equal(t, yt.LockSnapshot, mode)
-		localLocks++
-		if localLocks == 1 {
-			return yt.LockResult{}, yterrors.Err(yterrors.CodeResolveError)
-		}
-		return yt.LockResult{NodeID: localID}, nil
-	}
-	var created, removed []ypath.Path
-	var writers []*happyWriter
+	source := strings.NewReader("ab")
+	r := contextFileReader{ctx: context.Background(), file: source, locks: &operationFileLocks{tx: tx}}
+	var b [1]byte
+	_, err := io.ReadFull(&r, b[:])
+	require.NoError(t, err)
+	close(tx.finished)
+	n, err := r.Read(b[:])
+	require.ErrorIs(t, err, errFileTransactionFinished)
+	require.Zero(t, n)
+	require.Equal(t, 1, source.Len())
+}
+
+func TestLocalFilesRetryAndCleanup(t *testing.T) {
+	const checksum = "900150983cd24fb0d6963f7d28e17f72" // MD5 of "abc".
+	const cacheDir ypath.Path = "//cache"
+	localPath := filepath.Join(t.TempDir(), "local")
+	require.NoError(t, os.WriteFile(localPath, []byte("abc"), 0600))
+
+	nodeID := yt.NodeID(guid.New())
+	path := cacheDir.Child(checksum)
+	var cached ypath.YPath = path
+	var staging, removed []ypath.Path
+	var writer *happyWriter
+	var tx *fileTestTx
+	var lookups, writes int
 	startErr := errors.New("start failed")
+	var file spec.File
 	yc := &fileTestClient{
-		beginTx: func(context.Context, *yt.StartTxOptions) (yt.Tx, error) { return tx, nil },
-		createNode: func(_ context.Context, path ypath.YPath, _ yt.NodeType, _ *yt.CreateNodeOptions) (yt.NodeID, error) {
-			created = append(created, path.YPath())
+		beginTx: func(context.Context, *yt.StartTxOptions) (yt.Tx, error) {
+			tx = &fileTestTx{finished: make(chan struct{})}
+			tx.lockNode = func(_ context.Context, locked ypath.YPath, mode yt.LockMode, _ *yt.LockNodeOptions) (yt.LockResult, error) {
+				require.Equal(t, cached, locked.YPath(), "cannot lock a missing cache entry")
+				require.Equal(t, yt.LockSnapshot, mode)
+				if lookups == 1 {
+					// The initial cache hit disappears before its snapshot lock.
+					cached = nil
+					return yt.LockResult{}, yterrors.Err(yterrors.CodeResolveError)
+				}
+				return yt.LockResult{NodeID: nodeID}, nil
+			}
+			return tx, nil
+		},
+		getFileFromCache: func(_ context.Context, sum string, opts *yt.GetFileFromCacheOptions) (ypath.YPath, error) {
+			require.Equal(t, checksum, sum)
+			require.Equal(t, cacheDir, opts.CachePath.YPath())
+			lookups++
+			return cached, nil
+		},
+		createNode: func(_ context.Context, path ypath.YPath, typ yt.NodeType, _ *yt.CreateNodeOptions) (yt.NodeID, error) {
+			require.Nil(t, cached, "cache hits must not create nodes")
+			if typ == yt.NodeFile {
+				staging = append(staging, path.YPath())
+			}
 			return yt.NodeID{}, nil
 		},
-		writeFile: func(context.Context, ypath.YPath, *yt.WriteFileOptions) (io.WriteCloser, error) {
-			w := &happyWriter{}
-			writers = append(writers, w)
-			return w, nil
+		writeFile: func(_ context.Context, path ypath.YPath, opts *yt.WriteFileOptions) (io.WriteCloser, error) {
+			require.Equal(t, staging[len(staging)-1], path.YPath())
+			require.True(t, opts.ComputeMD5)
+			writes++
+			writer = &happyWriter{}
+			return writer, nil
 		},
-		startOperation: func(_ context.Context, _ yt.OperationType, raw any, _ *yt.StartOperationOptions) (yt.OperationID, error) {
-			require.Len(t, created, 2)
-			require.NotEqual(t, created[0], created[1])
-			require.Equal(t, []ypath.Path{created[0]}, removed)
-			files := raw.(*spec.Spec).Tasks["test"].FilePaths
-			require.Len(t, files, 2)
-			require.Equal(t, spec.File{CypressPath: "//user/file", FileName: "user"}, files[0])
-			require.Equal(t, "local", files[1].FileName)
-			require.True(t, files[1].Executable)
-			require.Equal(t, created[1], files[1].OriginalPath)
-			require.Equal(t, localID.YPath(), files[1].CypressPath)
-			return yt.OperationID{}, startErr
+		putFileToCache: func(_ context.Context, src ypath.YPath, sum string, opts *yt.PutFileToCacheOptions) (ypath.YPath, error) {
+			require.Equal(t, staging[len(staging)-1], src.YPath())
+			require.Equal(t, checksum, sum)
+			require.Equal(t, cacheDir, opts.CachePath.YPath())
+			require.True(t, writer.closed)
+			require.Equal(t, "abc", string(writer.written))
+			if len(staging) == 1 {
+				return nil, yterrors.Err(yterrors.CodeResolveError)
+			}
+			cached = path
+			return cached, nil
 		},
 		removeNode: func(_ context.Context, path ypath.YPath, opts *yt.RemoveNodeOptions) error {
-			require.True(t, opts.Force)
+			if opts == nil || !opts.Force {
+				return errors.New("staging file removal must set force")
+			}
 			removed = append(removed, path.YPath())
 			return nil
 		},
+		startOperation: func(_ context.Context, _ yt.OperationType, raw any, _ *yt.StartOperationOptions) (yt.OperationID, error) {
+			files := raw.(*spec.Spec).Tasks["test"].FilePaths
+			require.Len(t, files, 2)
+			require.Equal(t, spec.File{CypressPath: "//user/file", FileName: "user"}, files[0])
+			file = files[1]
+			return yt.OperationID{}, startErr
+		},
 	}
+	config := DefaultConfig()
+	config.CacheDirPath = cacheDir
+	mr := New(yc, WithConfig(config)).(*client)
 	s := spec.Vanilla().AddVanillaTask("test", 1)
 	s.Tasks["test"].FilePaths = []spec.File{{CypressPath: "//user/file", FileName: "user"}}
-	p := New(yc).(*client).prepare(s)
-	_, err := p.start([]OperationOption{SkipSelfUpload(), WithLocalFiles([]string{localPath})})
-	require.ErrorIs(t, err, startErr)
-	require.Equal(t, 2, localLocks)
-	require.Len(t, writers, 2)
-	require.Equal(t, []ypath.Path{created[0], created[0], created[1]}, removed)
-	require.NotContains(t, removed, ypath.Path("//user/file"))
-	require.True(t, tx.aborted)
-	for _, w := range writers {
-		require.Equal(t, "contents", string(w.written))
-		require.True(t, w.closed)
+	want := spec.File{FileName: "local", OriginalPath: path, CypressPath: nodeID.YPath()}
+	for i, opt := range []OperationOption{
+		WithLocalFiles([]string{localPath}),
+		WithLocalFiles([]string{localPath}),
+		WithLocalFile(localPath, LocalFileOptions{PathInJob: "alias", MD5CheckSum: checksum, BypassArtifactCache: true}),
+	} {
+		if i == 2 {
+			// A supplied checksum identifies the cached contents without rereading the file.
+			require.NoError(t, os.WriteFile(localPath, []byte("changed"), 0600))
+			want.FileName = "alias"
+			want.BypassArtifactCache = true
+		}
+		_, err := mr.prepare(s).start([]OperationOption{SkipSelfUpload(), opt})
+		require.ErrorIs(t, err, startErr)
+		require.Equal(t, want, file)
+		require.Equal(t, 3+i, lookups)
+		require.Equal(t, 2, writes)
+		require.True(t, tx.aborted)
+		require.Len(t, staging, 2)
+		require.Equal(t, staging, removed)
 	}
+	require.NotEqual(t, staging[0], staging[1])
 }
 
 func TestUploadSelfRetriesAfterCachedFileRemoval(t *testing.T) {
