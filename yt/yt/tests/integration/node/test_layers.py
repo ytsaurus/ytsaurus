@@ -523,6 +523,52 @@ class TestLayers(TestPortoLayersBase):
         for node in ls("//sys/cluster_nodes"):
             assert len(get("//sys/cluster_nodes/{}/@alerts".format(node))) == 0
 
+    @authors("krasovav")
+    @pytest.mark.parametrize("disk_space", [0, 1, 4 * 1024], ids=["0B", "1B", "4KiB"])
+    def test_too_small_local_disk_volume_does_not_disable_location(self, disk_space):
+        update_nodes_dynamic_config(
+            True,
+            path="exec_node/slot_manager/volume_manager/layer_cache/abort_on_operation_with_volume_failed",
+        )
+        create("table", "//tmp/t_in")
+        create("table", "//tmp/t_out")
+        write_table("//tmp/t_in", [{"k": 0, "u": 1, "v": 2}])
+
+        op = map(
+            in_="//tmp/t_in",
+            out="//tmp/t_out",
+            command="cat",
+            track=False,
+            spec={
+                "max_failed_job_count": 3,
+                "mapper": {
+                    "volumes": {
+                        "1": {
+                            "disk_request": {
+                                "type": "local_disk",
+                                "disk_space": disk_space,
+                            }
+                        }
+                    },
+                    "job_volumes_mounts": [
+                        {
+                            "volume_id": "1",
+                            "mount_path": "/sandbox",
+                        }
+                    ],
+                },
+            },
+        )
+        with raises_yt_error("Job failed with fatal error", code=yt_error_codes.VolumeSizeLimitExceeded):
+            op.track()
+        assert op.get_job_count("failed") == 1
+
+        for node_config in self.Env.configs["node"]:
+            for location in node_config["data_node"]["volume_manager"]["layer_locations"]:
+                location_path = Path(location["path"])
+                assert location_path.is_dir()
+                assert not (location_path / "disabled").exists()
+
     @authors("psushin")
     @pytest.mark.parametrize("layer_compression", ["", ".gz", ".xz"])
     @pytest.mark.parametrize("volume_type", ["root", "local_disk", "tmpfs"])
