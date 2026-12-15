@@ -768,6 +768,37 @@ class TestSchedulerVanillaCommands(YTEnvSetup):
             )
 
     @authors("coteeq")
+    @pytest.mark.parametrize("job_state", ["running", "completed"])
+    def test_job_proxy_memory_reserve_statistics(self, job_state):
+        job_count = 2
+        op = run_test_vanilla(with_breakpoint("BREAKPOINT"), job_count=job_count)
+        wait_breakpoint(op, job_count=job_count)
+        wait(lambda: exists(op.get_path() + "/@progress/job_statistics_v2"))
+
+        if job_state == "completed":
+            release_breakpoint()
+            op.track()
+
+        if job_state == "running":
+            wait(lambda: extract_statistic_v2(
+                op.get_statistics(),
+                key="user_job.memory_limit",
+                job_state=job_state,
+                job_type="task",
+                summary_type="count") == job_count)
+
+        wait(lambda: extract_statistic_v2(
+            op.get_statistics(),
+            key="job_proxy.memory_reserve",
+            job_state=job_state,
+            job_type="task",
+            summary_type="count") == job_count)
+
+        if job_state == "running":
+            release_breakpoint()
+            op.track()
+
+    @authors("coteeq")
     def test_job_proxy_memory(self):
         skip_if_component_old(self.Env, (25, 2), "controller-agent")
         update_controller_agent_config("footprint_memory", 42 * 1024 ** 2)
