@@ -1425,6 +1425,37 @@ select key, value from `{input_table_path}`;
         self._assert_yt_table_key_columns(out_table_path, ["key"])
         self._assert_yt_table_content(out_table_path, input_data)
 
+    @authors("ngc224")
+    @pytest.mark.timeout(180)
+    def test_replace_into_sorted_table_with_ttl_column(self, query_tracker, yql_agent, run_query):
+        input_table_path = self._create_yt_table(dict(
+            schema=self._make_queue_schema([
+                {"name": "key", "type": "string"},
+                {"name": "ttl", "type": "uint64"},
+            ]),
+        ))
+
+        ttl = yson.YsonUint64(3_600_000)
+        self._write_yt_table(input_table_path, [
+            {"key": "with_ttl", "ttl": ttl},
+            {"key": "without_ttl"},
+        ])
+
+        out_table_path = self._create_yt_table(dict(schema=[
+            {"name": "key", "type": "string", "sort_order": "ascending"},
+            {"name": "$ttl", "type": "uint64"},
+        ]))
+
+        run_query(f"""
+replace into `{out_table_path}` with primary_key = "[key]"
+select key, ttl as `$ttl` from `{input_table_path}`;
+""")
+
+        self._assert_yt_table_content(out_table_path, [
+            {"key": "with_ttl", "$ttl": ttl},
+            {"key": "without_ttl", "$ttl": yson.YsonEntity()},
+        ])
+
     @authors("artemmashin")
     @pytest.mark.timeout(180)
     @pytest.mark.parametrize("key_columns", [("key_a", "key_b"), ("key_b", "key_a")])
