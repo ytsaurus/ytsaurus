@@ -27,7 +27,7 @@ from yt_dashboard_generator.taggable import NotEquals, SystemFields
 from yt_dashboard_generator.specific_tags.tags import TemplateTag
 
 from yt_dashboard_generator.backends.grafana import GrafanaTextboxDashboardParameter
-from yt_dashboard_generator.backends.monitoring import MonitoringLabelDashboardParameter, MonitoringExpr, PlainMonitoringExpr
+from yt_dashboard_generator.backends.monitoring import MonitoringLabelDashboardParameter, MonitoringExpr
 
 from functools import partial
 
@@ -61,22 +61,44 @@ def _make_percentile_sensor(backend, sensor, percentiles=None):
 
 def _make_throttling_ratio(backend, throttled_name, throttled_sensor, total_name, total_sensor, ratio_name):
     if backend == "monitoring":
+        throttled = MonitoringExpr(MonitoringExpr.NodeType.Terminal, throttled_name)
+        successful = MonitoringExpr(MonitoringExpr.NodeType.Terminal, total_name)
+        # Multiplying by zero preserves the medium
+        # label of each successful series, so media without throttling get a zero
+        # numerator. Otherwise Monitoring can broadcast one medium's throttling
+        # to all other media during division.
+        numerator = throttled.flatten(0 * successful).series_sum("medium").drop_label("disk_family")
+        denominator = throttled.flatten(successful).series_sum("medium").drop_label("disk_family")
         return MultiSensor(
             _build_sensor(throttled_name, throttled_sensor)
                 .hidden(True)
                 .name(throttled_name),
             _build_sensor(total_name, total_sensor)
+                .aggr("category")
                 .hidden(True)
                 .name(total_name),
-            (MonitoringExpr(MonitoringExpr.NodeType.Terminal, 100) * MonitoringExpr(MonitoringExpr.NodeType.Terminal, throttled_name).series_sum("medium") /
-                (MonitoringExpr(MonitoringExpr.NodeType.Terminal, throttled_name).series_sum("medium") + MonitoringExpr(MonitoringExpr.NodeType.Terminal, total_name).series_sum("medium")))
-                .name(ratio_name)
+            (100 * numerator / denominator).name(ratio_name)
         )
 
     throttled = MonitoringExpr(_build_sensor(throttled_name, throttled_sensor)).series_sum("medium")
     total = MonitoringExpr(_build_sensor(total_name, total_sensor)).series_sum("medium")
     return (MonitoringExpr(MonitoringExpr.NodeType.Terminal, 100) * throttled / (throttled + total)) \
         .legend_format("{{medium}}")
+
+
+def _disk_value_rate(backend, name, direction):
+    # Match the direction suffix.
+    pattern = f"*_{direction}*" if backend == "monitoring" else f"*{direction}*"
+    sensor = _build_sensor(name, f"yt.location.disk_throttler.{pattern}.value.rate")
+    rate = MonitoringExpr(sensor).series_sum("medium", "sensor")
+    if backend == "monitoring":
+        rate = rate.drop_label("disk_family")
+    return rate.stack(True)
+
+
+def _disk_byte_rate(name, byte_sensor):
+    sensor = _build_sensor(name, byte_sensor).aggr("category")
+    return MonitoringExpr(sensor).series_sum("medium").drop_label("disk_family").stack(True)
 
 
 def _make_memory_category(backend, name, category):
@@ -508,7 +530,7 @@ def _build_versions(d, backend):
             )
     )
 
-    d.add(Rowset()
+    io = (Rowset()
         .all("medium")
         .value("location_type", "store")
         .stack(False)
@@ -516,15 +538,24 @@ def _build_versions(d, backend):
             .aggr("location_id")
             .all("disk_family")
             .cell("Disk in value rate",
-                MonitoringExpr(_build_sensor("DiskInValueRate", "yt.location.disk_throttler.*in*.value.rate"))
-                    .series_sum("medium", "sensor")
-                    .stack(True)
+                _disk_value_rate(backend, "DiskInValueRate", "in")
             )
             .cell("Disk out value rate",
-                MonitoringExpr(_build_sensor("DiskOutValueRate", "yt.location.disk_throttler.*out*.value.rate"))
-                    .series_sum("medium", "sensor")
-                    .stack(True)
+                _disk_value_rate(backend, "DiskOutValueRate", "out")
             )
+    )
+    if backend == "monitoring":
+        io = (io.row()
+            .aggr("location_id")
+            .all("disk_family")
+            .cell("Medium written bytes rate",
+                _disk_byte_rate("MediumWrittenBytes", "yt.location.written_bytes.rate")
+            )
+            .cell("Medium read bytes rate",
+                _disk_byte_rate("MediumReadBytes", "yt.location.read_bytes.rate")
+            )
+        )
+    d.add(io
         .row()
             .all("category")
             .cell("Used memory for writes",
