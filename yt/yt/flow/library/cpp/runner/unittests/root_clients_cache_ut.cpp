@@ -129,9 +129,9 @@ TEST_F(TRootClientsCacheTest, PipelineClusterOfFullUrlMatchesShortName)
             t = { schema = [ { name = key; type = string; } ]; };
         };
     })""""));
-    ValidatePipelineSpec(spec);
+    ValidatePipelineSpec(spec, {});
     EXPECT_THROW_WITH_SUBSTRING(
-        ValidatePipelineSpec(spec, clusterName),
+        ValidatePipelineSpec(spec, TSpecValidationContext(clusterName)),
         "claimed for writing");
 }
 

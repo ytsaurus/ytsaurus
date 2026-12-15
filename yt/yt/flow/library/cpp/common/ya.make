@@ -59,6 +59,7 @@ SRCS(
     source_controller.cpp
     source.cpp
     spec.cpp
+    spec_validation.cpp
     state_cache.cpp
     state.cpp
     state_provider.cpp

@@ -147,18 +147,6 @@ void TSimpleRunnerProgram::DoRun()
         return;
     }
 
-    {
-        auto specErrors = TRegistry::Get()->ValidatePipelineSpecParseability(ConvertTo<IMapNodePtr>(config->Spec));
-        auto dynamicSpecErrors = TRegistry::Get()->ValidateDynamicPipelineSpecParseability(config->Spec, ConvertTo<IMapNodePtr>(config->DynamicSpec));
-        for (const auto& error : Concatenate(specErrors, dynamicSpecErrors)) {
-            YT_TLOG_ERROR("Found specs parseability error")
-                .With(error);
-        }
-        if (config->AbortOnSpecsParseabilityErrors && specErrors.size() + dynamicSpecErrors.size() > 0) {
-            YT_ABORT(Format("Found specs parseability errors (ErrorCount: %v)", specErrors.size() + dynamicSpecErrors.size()));
-        }
-    }
-
     NYPath::TRichYPath pipelinePath(config->Path);
     pipelinePath.SetCluster(config->ClusterUrl);
 
@@ -175,12 +163,28 @@ void TSimpleRunnerProgram::DoRun()
         "Root clients cache returned no client for cluster %Qv",
         config->ClusterUrl);
 
-    // Validate the full spec before any side effects (vanilla operation submission, prior-op
-    // shutdown, pipeline spec update) so an invalid spec fails fast with nothing changed.
-    // The pipeline cluster is the one #RunPipeline() validates with: the client's cluster name.
-    ValidatePipelineSpec(config->Spec, client->GetConnection()->GetClusterName());
-    ValidateDynamicPipelineSpec(config->DynamicSpec);
-    ValidateProcessFunctionGraphDynamicSpec(config->Spec, config->DynamicSpec);
+    {
+        const TSpecValidationContext validationContext(client->GetConnection()->GetClusterName());
+
+        {
+            auto specErrors = TRegistry::Get()->ValidatePipelineSpecParseability(ConvertTo<IMapNodePtr>(config->Spec), /*parsedParameters*/ nullptr, validationContext);
+            auto dynamicSpecErrors = TRegistry::Get()->ValidateDynamicPipelineSpecParseability(config->Spec, ConvertTo<IMapNodePtr>(config->DynamicSpec));
+            for (const auto& error : Concatenate(specErrors, dynamicSpecErrors)) {
+                YT_TLOG_ERROR("Found specs parseability error")
+                    .With(error);
+            }
+            if (config->AbortOnSpecsParseabilityErrors && specErrors.size() + dynamicSpecErrors.size() > 0) {
+                YT_ABORT(Format("Found specs parseability errors (ErrorCount: %v)", specErrors.size() + dynamicSpecErrors.size()));
+            }
+        }
+
+        // Validate the full spec before any side effects (vanilla operation submission, prior-op
+        // shutdown, pipeline spec update) so an invalid spec fails fast with nothing changed.
+        // The pipeline cluster is the one #RunPipeline() validates with: the client's cluster name.
+        ValidatePipelineSpec(config->Spec, validationContext);
+        ValidateDynamicPipelineSpec(config->DynamicSpec);
+        ValidateProcessFunctionGraphDynamicSpec(config->Spec, config->DynamicSpec);
+    }
 
     if (ValidateOnly_) {
         YT_TLOG_INFO("Pipeline spec is valid; exiting without side effects because run with --validate-only");

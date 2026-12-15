@@ -641,7 +641,7 @@ TEST_F(TJobManagerTest, PipelineSpecRejectsControllerRequiredNamedFileProviders)
     spec->Computations[TComputationId("computation")] = computationSpec;
 
     EXPECT_THROW_WITH_SUBSTRING(
-        ValidatePipelineSpec(spec),
+        ValidatePipelineSpec(spec, {}),
         "named file providers are worker-only");
 }
 
@@ -663,7 +663,7 @@ TEST_F(TJobManagerTest, PipelineSpecRejectsControllerRequiredNamedFileProviderDe
     spec->Computations[TComputationId("computation")] = computationSpec;
 
     EXPECT_THROW_WITH_SUBSTRING(
-        ValidatePipelineSpec(spec),
+        ValidatePipelineSpec(spec, {}),
         "named file providers are worker-only");
 }
 

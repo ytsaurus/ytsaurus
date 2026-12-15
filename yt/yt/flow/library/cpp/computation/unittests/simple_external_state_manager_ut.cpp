@@ -619,7 +619,7 @@ TPipelineSpecPtr MakeTwoStateManagersSpec(TStringBuf firstPath, TStringBuf secon
 TEST(TSimpleExternalStateManagerSpecTest, ExplicitAndImplicitPipelineClusterPathsConflict)
 {
     EXPECT_THROW_WITH_SUBSTRING(
-        ValidatePipelineSpec(MakeTwoStateManagersSpec("<cluster=c>//tmp/state", "//tmp/state"), "c"),
+        ValidatePipelineSpec(MakeTwoStateManagersSpec("<cluster=c>//tmp/state", "//tmp/state"), TSpecValidationContext("c")),
         "claimed for writing");
 }
 

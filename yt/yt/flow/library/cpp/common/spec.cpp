@@ -2208,7 +2208,11 @@ std::vector<TYTPathClaim> CollectPipelineYTPaths(const TPipelineSpecPtr& spec)
     return claims;
 }
 
-void ValidatePipelineSpec(const TPipelineSpecPtr& spec, const std::optional<std::string>& pipelineCluster)
+////////////////////////////////////////////////////////////////////////////////
+
+void ValidatePipelineSpec(
+    const TPipelineSpecPtr& spec,
+    const TSpecValidationContext& context)
 {
     ValidatePipelineDeclarationIds(spec.Get());
 
@@ -2233,7 +2237,7 @@ void ValidatePipelineSpec(const TPipelineSpecPtr& spec, const std::optional<std:
                     computationSpec->WatermarkStrategy->WatermarkGenerator,
                 "\"watermark_generator\" requires at least one source stream");
 
-            ValidateGroupBySchema(computationSpec->GroupBySchema);
+            ValidateGroupBySchema(computationSpec->GroupBySchema, context.ColumnEvaluatorCache);
             if (!computationSpec->KeyVisitorStreams.empty()) {
                 const auto& columns = computationSpec->GroupBySchema->Columns();
                 if (columns.empty() ||
@@ -2347,7 +2351,7 @@ void ValidatePipelineSpec(const TPipelineSpecPtr& spec, const std::optional<std:
                 THROW_ERROR_EXCEPTION_IF(delay > MaxStreamDelay, "input_ordering.stream_delays[%Qv] = %v exceeds the maximum of %v", streamId, delay, MaxStreamDelay);
             }
 
-            TRegistry::Get()->ValidateComputationSpec(computationSpec);
+            TRegistry::Get()->ValidateComputationSpec(computationSpec, context);
             for (const auto& [streamId, timerSpec] : computationSpec->TimerStreams) {
                 if (!timerSpec->Swift) {
                     continue;
@@ -2401,7 +2405,7 @@ void ValidatePipelineSpec(const TPipelineSpecPtr& spec, const std::optional<std:
                 validateExternalStateKey("external_state_joiners", name);
                 if (joinerSpec->JoinOn->KeySchemaOverride) {
                     try {
-                        ValidateSchemaExpressions(joinerSpec->JoinOn->KeySchemaOverride);
+                        ValidateSchemaExpressions(joinerSpec->JoinOn->KeySchemaOverride, context.ColumnEvaluatorCache);
                     } catch (const std::exception& ex) {
                         THROW_ERROR_EXCEPTION(
                             "Invalid \"key_schema_override\" of external state joiner %Qv",
@@ -2420,7 +2424,7 @@ void ValidatePipelineSpec(const TPipelineSpecPtr& spec, const std::optional<std:
                 }
                 if (joinerSpec->JoinOn->KeySchemaOverride) {
                     try {
-                        ValidateSchemaExpressions(joinerSpec->JoinOn->KeySchemaOverride);
+                        ValidateSchemaExpressions(joinerSpec->JoinOn->KeySchemaOverride, context.ColumnEvaluatorCache);
                     } catch (const std::exception& ex) {
                         THROW_ERROR_EXCEPTION(
                             "Invalid \"key_schema_override\" of state joiner %Qv",
@@ -2739,17 +2743,19 @@ void ValidatePipelineSpec(const TPipelineSpecPtr& spec, const std::optional<std:
             for (const auto& [fileProviderId, _] : resourceSpec->FileProviders) {
                 ValidateFileProviderName(fileProviderId.Underlying());
             }
-            TRegistry::Get()->ValidateResourceSpec(resourceSpec);
+            TRegistry::Get()->ValidateResourceSpec(resourceSpec, context);
         } catch (const std::exception& ex) {
             THROW_ERROR_EXCEPTION(ex)
                 .With("resource_id", resourceId);
         }
     }
 
-    CollectAndValidateYTPaths(spec, pipelineCluster);
+    CollectAndValidateYTPaths(spec, context.PipelineCluster);
 
     ValidateIsDirectedAcyclicGraph(BuildStreamGraph(spec, /*addReadDelayEdges*/ true));
 }
+
+////////////////////////////////////////////////////////////////////////////////
 
 void ValidateQuotaClassName(TStringBuf className)
 {

@@ -50,7 +50,7 @@ void TTransformComputation::TDynamicParameters::Register(TRegistrar /*registrar*
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TTransformComputation::ValidateSpec(const TComputationSpec& spec)
+void TTransformComputation::ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& /*context*/)
 {
     if (spec.InputStreamIds.empty() && spec.KeyVisitorStreams.empty()) {
         THROW_ERROR_EXCEPTION("TTransformComputation requires at least one input stream or a key_visitor_streams entry");

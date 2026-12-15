@@ -98,7 +98,7 @@ TPipelineSpecPtr MakeGraphPipelineSpec(bool includeRemovedNode)
     spec->Computations["graph"] = computation;
     spec->Postprocess();
     ResolveProcessFunctionGraphs(spec);
-    ValidatePipelineSpec(spec);
+    ValidatePipelineSpec(spec, {});
     return spec;
 }
 

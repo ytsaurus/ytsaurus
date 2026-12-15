@@ -5,6 +5,8 @@
 
 #include <library/cpp/containers/insert_only_concurrent_cache/cache.h>
 
+#include <mutex>
+
 namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -18,31 +20,37 @@ class TFastColumnEvaluatorCache
     : public IColumnEvaluatorCache
 {
 public:
-    explicit TFastColumnEvaluatorCache(IColumnEvaluatorCachePtr underlying)
-        : Underlying_(std::move(underlying))
-    { }
-
     TColumnEvaluatorPtr Find(const TTableSchemaPtr& schema) override
     {
         return Cache_.FindOrInsert(schema, [&] {
-            return Underlying_->Find(schema);
+            return GetUnderlying()->Find(schema);
         });
     }
 
     void Configure(const TColumnEvaluatorCacheDynamicConfigPtr& config) override
     {
-        Underlying_->Configure(config);
+        GetUnderlying()->Configure(config);
     }
 
     i64 GetSize() const override
     {
-        return Underlying_->GetSize();
+        return GetUnderlying()->GetSize();
     }
 
 private:
-    const IColumnEvaluatorCachePtr Underlying_;
+    mutable std::once_flag InitializeUnderlyingOnce_;
+    mutable IColumnEvaluatorCachePtr Underlying_;
 
     TInsertOnlyConcurrentCache<TTableSchemaPtr, TColumnEvaluatorPtr> Cache_;
+
+    const IColumnEvaluatorCachePtr& GetUnderlying() const
+    {
+        // Expression-free validation must also work in binaries without the query engine.
+        std::call_once(InitializeUnderlyingOnce_, [this] {
+            Underlying_ = CreateColumnEvaluatorCache(New<TColumnEvaluatorCacheConfig>());
+        });
+        return Underlying_;
+    }
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -66,8 +74,7 @@ IColumnEvaluatorCachePtr CreateFastColumnEvaluatorCache()
         }
     }
 
-    IColumnEvaluatorCachePtr cache = New<TFastColumnEvaluatorCache>(
-        CreateColumnEvaluatorCache(New<TColumnEvaluatorCacheConfig>()));
+    IColumnEvaluatorCachePtr cache = New<TFastColumnEvaluatorCache>();
 
     {
         auto guard = Guard(Holder.Lock);

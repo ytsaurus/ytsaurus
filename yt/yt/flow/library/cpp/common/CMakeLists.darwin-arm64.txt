@@ -123,6 +123,7 @@ target_sources(library-cpp-common PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/source_controller.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/source.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/spec.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/spec_validation.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/state_cache.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/state.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/state_provider.cpp

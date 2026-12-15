@@ -35,17 +35,19 @@ TComputationSpecPtr MakeSpecWithExternalManager(bool autoPreload)
 TEST(TCompanionSpecValidationTest, RejectsManualPreloadExternalManager)
 {
     auto spec = MakeSpecWithExternalManager(/*autoPreload*/ false);
+    const TSpecValidationContext context;
 
     EXPECT_THROW_WITH_SUBSTRING(
-        TTransformCompanionComputation::TValidator::Validate(*spec),
+        TTransformCompanionComputation::TValidator::Validate(*spec, context),
         "\"/ext\" has auto_preload disabled");
 }
 
 TEST(TCompanionSpecValidationTest, AcceptsAutoPreloadExternalManager)
 {
     auto spec = MakeSpecWithExternalManager(/*autoPreload*/ true);
+    const TSpecValidationContext context;
 
-    EXPECT_NO_THROW(TTransformCompanionComputation::TValidator::Validate(*spec));
+    EXPECT_NO_THROW(TTransformCompanionComputation::TValidator::Validate(*spec, context));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -997,7 +997,7 @@ TEST(TComputationPatternResourcePlanning, TransformMapGetsSharedRegistryAndOwnPa
         pipelineSpec->Computations.emplace(
             NYT::NFlow::TComputationId(computationName),
             computationSpec);
-        NYT::NFlow::ValidatePipelineSpec(pipelineSpec);
+        NYT::NFlow::ValidatePipelineSpec(pipelineSpec, {});
     });
 }
 

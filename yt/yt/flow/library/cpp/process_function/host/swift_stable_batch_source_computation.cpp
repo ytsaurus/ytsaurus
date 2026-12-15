@@ -115,7 +115,7 @@ void ValidateSwiftStableBatchSourceSpecSpecifics(const TComputationSpec& spec)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TSwiftStableBatchSourceComputation::ValidateSpec(const TComputationSpec& spec)
+void TSwiftStableBatchSourceComputation::ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& /*context*/)
 {
     ValidateOrderedSourceSpec(spec, "TSwiftStableBatchSourceComputation");
     ValidateSwiftStableBatchSourceSpecSpecifics(spec);
