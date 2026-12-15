@@ -931,48 +931,49 @@ TEST_F(TResourceStoreTest, ReconfigureWaitsForTheAppliedTargetRevision)
 {
     auto incarnationId = MakeIncarnationId();
     auto spec = BuildResourceSpec(TypeName<TUnittestSlowRevisionResource>());
+    auto makeArgument = [&] (int generation) {
+        return BuildInitArgument(
+            spec,
+            BuildDynamicResourceSpec(Format("v%v", generation)),
+            incarnationId,
+            generation,
+            /*incarnationGeneration*/ 0,
+            {},
+            BuildResourceRevision(9 + generation, Format("/prepared/v%v", generation)));
+    };
     EXPECT_EQ(
-        Execute(
-            "resource",
-            ECompanionResourceCommand::Init,
-            BuildInitArgument(
-                spec,
-                BuildDynamicResourceSpec("v1"),
-                incarnationId,
-                1,
-                0,
-                {},
-                BuildResourceRevision(10, "/prepared/v1")))
-            .Status,
+        Execute("resource", ECompanionResourceCommand::Init, makeArgument(1)).Status,
         ECompanionResourceExecuteStatus::Ok);
     auto resource = Find("resource");
     ASSERT_TRUE(resource);
 
     // Reconfigure only hands the target over; the switch is still in flight.
-    auto reconfigureArgument = BuildInitArgument(
-        spec,
-        BuildDynamicResourceSpec("v2"),
-        incarnationId,
-        2,
-        0,
-        {},
-        BuildResourceRevision(11, "/prepared/v2"));
+    auto reconfigureArgument = makeArgument(3);
     auto outcome = Execute("resource", ECompanionResourceCommand::Init, reconfigureArgument);
     EXPECT_EQ(outcome.Status, ECompanionResourceExecuteStatus::ResourceNotInitialized);
     EXPECT_THAT(outcome.Error.GetMessage(), testing::HasSubstr("has not applied target revision"));
     EXPECT_EQ(1, TUnittestSlowRevisionResource::ReconfigureCount);
     // The new generation must not run batches while user code still sees the old revision.
-    EXPECT_FALSE(Store_->FindInitializedResource(MakeReference("resource", incarnationId, 2)));
+    EXPECT_FALSE(Store_->FindInitializedResource(MakeReference("resource", incarnationId, 3)));
+
+    // Both a replay of the applied generation and a delayed intermediate init can arrive.
+    for (int generation : {1, 2}) {
+        auto replay = Execute("resource", ECompanionResourceCommand::Init, makeArgument(generation));
+        EXPECT_EQ(replay.Status, ECompanionResourceExecuteStatus::ResourceNotInitialized);
+        EXPECT_THAT(replay.Error.GetMessage(), testing::HasSubstr(Format("generation %v while generation 3 is pending", generation)));
+        EXPECT_FALSE(Store_->FindInitializedResource(MakeReference("resource", incarnationId, generation)));
+        EXPECT_FALSE(resource->GetCancelableContext()->IsCanceled());
+    }
 
     // A retry of the same init converges in place once the switch lands.
-    TUnittestSlowRevisionResource::AppliedRevisionId = 11;
+    TUnittestSlowRevisionResource::AppliedRevisionId = 12;
     EXPECT_EQ(
         Execute("resource", ECompanionResourceCommand::Init, reconfigureArgument).Status,
         ECompanionResourceExecuteStatus::Ok);
     EXPECT_EQ(1, TUnittestSlowRevisionResource::ReconfigureCount);
     EXPECT_EQ(1, TUnittestSlowRevisionResource::LoadCount);
     EXPECT_EQ(Find("resource"), resource);
-    EXPECT_TRUE(Store_->FindInitializedResource(MakeReference("resource", incarnationId, 2)));
+    EXPECT_TRUE(Store_->FindInitializedResource(MakeReference("resource", incarnationId, 3)));
 }
 
 TEST_F(TResourceStoreTest, PendingReconfigureIsSupersededByNewerGeneration)

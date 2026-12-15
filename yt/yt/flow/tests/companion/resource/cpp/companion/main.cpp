@@ -45,12 +45,12 @@ struct TGreetingDynamicParameters
 
 ////////////////////////////////////////////////////////////////////////////////
 
-struct TGreetingDependencyDynamicParameters
+struct TGreetingValueDynamicParameters
     : public NYTree::TYsonStruct
 {
     std::string Value;
 
-    REGISTER_YSON_STRUCT(TGreetingDependencyDynamicParameters);
+    REGISTER_YSON_STRUCT(TGreetingValueDynamicParameters);
 
     static void Register(TRegistrar registrar)
     {
@@ -61,11 +61,11 @@ struct TGreetingDependencyDynamicParameters
 
 ////////////////////////////////////////////////////////////////////////////////
 
-class TGreetingDependencyResource
+class TGreetingValueResource
     : public TResourceBase
 {
 public:
-    YT_FLOW_EXTEND_DYNAMIC_PARAMETERS(TGreetingDependencyDynamicParameters);
+    YT_FLOW_EXTEND_DYNAMIC_PARAMETERS(TGreetingValueDynamicParameters);
 
     using TResourceBase::TResourceBase;
 
@@ -73,6 +73,33 @@ public:
     {
         return GetDynamicParameters()->Value;
     }
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TGreetingDependencyResource
+    : public TResourceBase
+{
+public:
+    using TResourceBase::TResourceBase;
+
+    TFuture<void> Load(const THashMap<TResourceId, IResourcePtr>& dependencies) override
+    {
+        auto source = GetOrCrash(dependencies, TResourceId("source"))->TryAs<TGreetingValueResource>();
+        if (!source) {
+            return MakeFuture(TError("Unexpected type of greeting source resource"));
+        }
+        Value_ = source->GetValue();
+        return OKFuture;
+    }
+
+    const std::string& GetValue() const
+    {
+        return Value_;
+    }
+
+private:
+    std::string Value_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -92,9 +119,11 @@ public:
 
     TFuture<void> Load(const THashMap<TResourceId, IResourcePtr>& dependencies) override
     {
-        DependencyValue_ = GetOrCrash(dependencies, TResourceId("dependency"))
-            ->As<TGreetingDependencyResource>()
-            ->GetValue();
+        auto dependency = GetOrCrash(dependencies, TResourceId("dependency"))->TryAs<TGreetingDependencyResource>();
+        if (!dependency) {
+            return MakeFuture(TError("Unexpected type of greeting dependency resource"));
+        }
+        DependencyValue_ = dependency->GetValue();
         InitPid_ = static_cast<i64>(GetPID());
         YT_TLOG_INFO("Greeting resource loaded")
             .With("Greeting", GetGreeting())
@@ -171,6 +200,7 @@ int main(int argc, const char** argv)
 {
     NYT::NFlow::NCompanionServer::TPipeline pipeline;
     pipeline.AddTransform<NYT::NFlow::NCompanionTest::TGreetingMapperFunction>("mapper");
+    pipeline.AddResource<NYT::NFlow::NCompanionTest::TGreetingValueResource>();
     pipeline.AddResource<NYT::NFlow::NCompanionTest::TGreetingDependencyResource>();
     pipeline.AddResource<NYT::NFlow::NCompanionTest::TGreetingResource>();
     return NYT::NFlow::NCompanionServer::RunCompanionMain(argc, argv, std::move(pipeline));
