@@ -1,11 +1,16 @@
 #include "window_progress_tracker.h"
+#include "window_status.h"
 
 #include <yt/yt/client/transaction_client/helpers.h>
 
 #include <yt/yt/core/misc/collection_helpers.h>
 
+#include <util/generic/mapfindptr.h>
+
+#include <algorithm>
 #include <deque>
 #include <functional>
+#include <ranges>
 #include <set>
 #include <utility>
 
@@ -55,11 +60,14 @@ struct TMembership
     }
 };
 
-struct TFutureBounds
+template <class T>
+struct TTimedValue
 {
-    TTimestamp Time;
-    THashMap<TStreamId, TStreamInflightBounds> Bounds;
+    TTimestamp Time = NullTimestamp;
+    T Value{};
 };
+
+using TFutureBounds = TTimedValue<TStreamBoundsMap>;
 
 struct TEventObservation
 {
@@ -90,27 +98,6 @@ TSystemTimestamp CappedTimestamp(std::optional<TSystemTimestamp> value, TSystemT
     return std::min(value.value_or(cap), cap);
 }
 
-struct TLocalAggregate
-{
-    TStreamInflightBounds Bounds;
-    // Some owners may be empty and others suspended, with neither flag true for all.
-    bool EmptyOrSuspended = true;
-
-    TLocalAggregate()
-    {
-        Bounds.Empty = true;
-        Bounds.Suspended = true;
-    }
-
-    void Merge(const TStreamInflightBounds& bounds)
-    {
-        MergeInflightBounds(&Bounds, bounds);
-        EmptyOrSuspended &= bounds.Empty || bounds.Suspended;
-    }
-
-    bool operator==(const TLocalAggregate&) const = default;
-};
-
 void UpdateTimestamp(std::multiset<TSystemTimestamp>* times, TSystemTimestamp value, bool add)
 {
     if (add) {
@@ -125,9 +112,8 @@ struct TStreamBoundsIndex
 {
     std::multiset<TSystemTimestamp> SystemTimes;
     std::multiset<TSystemTimestamp> EventTimes;
-    int Nonempty = 0;
-    int Running = 0;
-    int NonemptyAndRunning = 0;
+    int NonemptyPartitionCount = 0;
+    int RunningPartitionCount = 0;
 
     void Update(const TStreamInflightBounds& bounds, bool add, bool trackEvent)
     {
@@ -139,32 +125,55 @@ struct TStreamBoundsIndex
             UpdateTimestamp(&EventTimes, *bounds.MinEventTimestamp, add);
         }
         const auto delta = add ? 1 : -1;
-        Nonempty += delta * !bounds.Empty;
-        Running += delta * !bounds.Suspended;
-        NonemptyAndRunning += delta * (!bounds.Empty && !bounds.Suspended);
+        NonemptyPartitionCount += delta * !bounds.Empty;
+        RunningPartitionCount += delta * !bounds.Suspended;
     }
 
-    TLocalAggregate Get() const
+    TStreamInflightBounds Get() const
     {
-        TLocalAggregate result;
-        result.Bounds.Empty = Nonempty == 0;
-        result.Bounds.Suspended = Running == 0;
-        result.EmptyOrSuspended = NonemptyAndRunning == 0;
+        TStreamInflightBounds result;
+        result.Empty = NonemptyPartitionCount == 0;
+        result.Suspended = RunningPartitionCount == 0;
         if (!SystemTimes.empty()) {
-            result.Bounds.MinSystemTimestamp = *SystemTimes.begin();
+            result.MinSystemTimestamp = *SystemTimes.begin();
         }
         if (!EventTimes.empty()) {
-            result.Bounds.MinEventTimestamp = *EventTimes.begin();
+            result.MinEventTimestamp = *EventTimes.begin();
         }
         return result;
     }
 };
+
+void MergeBounds(auto* target, const TStreamId& streamId, const TStreamInflightBounds& bounds)
+{
+    if (auto* existing = MapFindPtr(*target, streamId)) {
+        MergeInflightBounds(existing, bounds);
+    } else {
+        target->emplace(streamId, bounds);
+    }
+}
+
+void MergeBounds(auto* target, const auto& streams)
+{
+    auto it = target->begin();
+    for (const auto& [streamId, bounds] : streams) {
+        // Consecutive points often enumerate streams in the same order.
+        if (it != target->end() && it->first == streamId) {
+            MergeInflightBounds(&it->second, bounds);
+            ++it;
+        } else {
+            MergeBounds(target, streamId, bounds);
+            it = target->end();
+        }
+    }
+}
 
 struct TAggregateMetadata
 {
     i64 Epoch = -1;
     TTimestamp LatestCommit = NullTimestamp;
     TTimestamp ParentLimit = MaxTimestamp;
+    TTimestamp ParentUpper = NullTimestamp;
     TTimestamp MembershipTime = NullTimestamp;
     TTimestamp CoverageSince = NullTimestamp;
     // Store the common commit limit once so advancing it needs no per-stream archive entries.
@@ -180,14 +189,85 @@ struct TSnapshot
     : public TAggregateMetadata
 {
     bool MatchesCurrentReports = false;
-    THashMap<TStreamId, TLocalAggregate> Streams = {};
+    TStreamBoundsMap Streams = {};
+};
 
-    void MergeBounds(const auto& streams)
-    {
-        for (const auto& [streamId, bounds] : streams) {
-            Streams[streamId].Merge(bounds);
+std::vector<TSnapshot> CollectDenseSnapshots(
+    const auto& owners,
+    const std::vector<TTimestamp>& cuts,
+    TTimestamp end,
+    i64 epoch)
+{
+    THashMap<std::pair<i64, i64>, decltype(TInflightPoint::Bounds)> intervals;
+    std::vector<TSnapshot> snapshots(cuts.size());
+    for (auto& snapshot : snapshots) {
+        snapshot.Epoch = epoch;
+        snapshot.ParentUpper = MaxTimestamp;
+    }
+    auto flushIntervals = [&] {
+        for (const auto& [range, bounds] : intervals) {
+            for (i64 cutIndex = range.first; cutIndex <= range.second; ++cutIndex) {
+                MergeBounds(&snapshots[cutIndex].Streams, bounds);
+            }
+        }
+        intervals.clear();
+    };
+    // Flush partial minima to keep temporary stream state proportional to the number of cuts.
+    const i64 maxIntervals = 2 * std::ssize(cuts);
+    for (const auto& owner : owners) {
+        auto point = owner.begin();
+        while (point + 1 != owner.end() && (*(point + 1))->CommitTimestamp <= cuts.front()) {
+            ++point;
+        }
+        i64 first = 0;
+        while (true) {
+            const auto& sample = **point;
+            ++point;
+            const auto until = point == owner.end() ? end : std::min(end, (*point)->CommitTimestamp);
+            auto last = first;
+            while (last + 1 < std::ssize(cuts) && cuts[last + 1] < until) {
+                ++last;
+            }
+            // Group equal cut ranges before touching stream aggregates for each cut.
+            const std::pair range(first, last);
+            if (std::ssize(intervals) >= maxIntervals && !intervals.contains(range)) {
+                flushIntervals();
+            }
+            auto [it, inserted] = intervals.try_emplace(range, sample.Bounds);
+            if (!inserted) {
+                MergeBounds(&it->second, sample.Bounds);
+            }
+            // Within an owner's span the selected commit is constant.
+            for (auto cutIndex = first; cutIndex <= last; ++cutIndex) {
+                auto& snapshot = snapshots[cutIndex];
+                snapshot.Epoch = std::min(snapshot.Epoch, sample.Epoch);
+                if (sample.CommitTimestamp <= cuts[cutIndex]) {
+                    snapshot.ParentLimit = std::min(snapshot.ParentLimit, sample.CommitTimestamp);
+                    snapshot.LatestCommit = std::max(snapshot.LatestCommit, sample.CommitTimestamp);
+                }
+                if ((cutIndex + 1 < std::ssize(cuts) ? cuts[cutIndex + 1] : end) <= until) {
+                    snapshot.ParentUpper = std::min(snapshot.ParentUpper, sample.CommitTimestamp);
+                }
+            }
+            if (until == end) {
+                break;
+            }
+            first = last + (last + 1 < std::ssize(cuts) && cuts[last + 1] == until);
         }
     }
+    flushIntervals();
+    return snapshots;
+}
+
+class TSourceWatermarkIndex;
+
+struct TIndexedJob
+{
+    TInflightPointPtr Point;
+    TSourceWatermarkIndex* Source = nullptr;
+    int SourceIndex = 0;
+    TSystemTimestamp Witness{};
+    TSystemTimestamp Floor{};
 };
 
 // A stable source layout fixes both percentile membership and the partition-id order for idle ties.
@@ -199,38 +279,37 @@ public:
         , Source_(std::move(source))
     { }
 
-    int AddOwner(const TOwner& owner)
+    void AddOwner(const TOwner& owner, TIndexedJob* job)
     {
-        const int index = std::ssize(Points_);
-        Points_.emplace_back();
+        job->Source = this;
+        job->SourceIndex = std::ssize(Jobs_);
+        Jobs_.push_back(job);
         // Starting at zero isolates the floor contributed by idle and unavailable rules.
         Health_.push_back({.PartitionId = owner.Id, .Origin = *owner.Origin, .EventWatermark = {}});
-        return index;
     }
 
-    void Select(int index, const TInflightPoint& point, const TEventObservation* event)
+    void Select(TIndexedJob* job, TInflightPointPtr point, const TEventObservation* event)
     {
-        auto& current = Points_[index];
-        const auto observation = GetSourceObservation(point, event);
+        const auto observation = GetSourceObservation(*point, event);
         const auto witness = PhysicalTime(observation.Time);
         const auto& generator = Spec_->WatermarkStrategy->WatermarkGenerator;
-        const auto idle = generator->IdlePartitions ? point.IdleTimestamp : std::nullopt;
+        const auto idle = generator->IdlePartitions ? point->IdleTimestamp : std::nullopt;
         const auto unavailable = generator->UnavailablePartitionGroups ? observation.Unavailable : std::nullopt;
-        auto& health = Health_[index];
+        auto& health = Health_[job->SourceIndex];
         if (health.IdleTimestamp != idle || health.UnavailableTimestamp != unavailable) {
             health.IdleTimestamp = idle;
             health.UnavailableTimestamp = unavailable;
             HealthChanged_ = true;
         }
-        if (current.Point == &point && current.Witness == witness) {
+        if (job->Point == point && job->Witness == witness) {
             return;
         }
-        if (current.Point) {
-            Update(current, /*add*/ false);
+        if (job->Point) {
+            Update(*job, /*add*/ false);
         }
-        current.Point = &point;
-        current.Witness = witness;
-        Update(current, /*add*/ true);
+        job->Point = std::move(point);
+        job->Witness = witness;
+        Update(*job, /*add*/ true);
     }
 
     void MergeEventsInto(TSnapshot* snapshot)
@@ -239,21 +318,21 @@ public:
         if (HealthChanged_) {
             TSourceWatermarkPolicyResult healthStatistics;
             const auto floors = ComputePartitionHealthWatermarks(Source_, Health_, generator, &healthStatistics);
-            for (int index = 0; index < std::ssize(Points_); ++index) {
-                auto& current = Points_[index];
-                if (current.HealthFloor != floors[index]) {
+            for (int index = 0; index < std::ssize(Jobs_); ++index) {
+                auto& current = *Jobs_[index];
+                if (current.Floor != floors[index]) {
                     Update(current, /*add*/ false);
-                    current.HealthFloor = floors[index];
+                    current.Floor = floors[index];
                     Update(current, /*add*/ true);
                 }
             }
             HealthChanged_ = false;
         }
         const auto rank = generator->LateDataPartitions
-            ? GetLateDataPartitionRank(*generator->LateDataPartitions, std::ssize(Points_))
-            : std::ssize(Points_);
+            ? GetLateDataPartitionRank(*generator->LateDataPartitions, std::ssize(Jobs_))
+            : std::ssize(Jobs_);
         TSystemTimestamp floor{};
-        if (rank < std::ssize(Points_)) {
+        if (rank < std::ssize(Jobs_)) {
             while (std::ssize(Lower_) > rank) {
                 Upper_.insert(Lower_.extract(std::prev(Lower_.end())));
             }
@@ -269,22 +348,16 @@ public:
             if (IsAffectedBySourceWatermarkRules(Spec_, Source_, streamId)) {
                 event = std::max(event, floor);
             }
-            auto& target = GetOrCrash(snapshot->Streams, streamId).Bounds.MinEventTimestamp;
+            auto& target = GetOrCrash(snapshot->Streams, streamId).MinEventTimestamp;
             target = CappedTimestamp(target, event);
         }
     }
 
 private:
-    struct TPoint
-    {
-        const TInflightPoint* Point = nullptr;
-        TSystemTimestamp Witness{};
-        TSystemTimestamp HealthFloor{};
-    };
-
     const TComputationSpecPtr Spec_;
     const TStreamId Source_;
-    std::vector<TPoint> Points_;
+    // The archive index owns these jobs for the lifetime of the layout.
+    std::vector<TIndexedJob*> Jobs_;
     std::vector<TSourceWatermarkPartition> Health_;
     bool HealthChanged_ = false;
     std::multiset<TSystemTimestamp> Lower_;
@@ -292,7 +365,7 @@ private:
     std::multiset<TSystemTimestamp> Witnesses_;
     THashMap<TStreamId, std::multiset<TSystemTimestamp>> Events_;
 
-    void Update(const TPoint& current, bool add)
+    void Update(const TIndexedJob& current, bool add)
     {
         const auto physical = PhysicalTime(current.Point->CommitTimestamp);
         auto watermark = InfinitySystemTimestamp;
@@ -300,14 +373,14 @@ private:
             auto event = CappedTimestamp(bounds.MinEventTimestamp, physical);
             if (IsAffectedBySourceWatermarkRules(Spec_, Source_, streamId)) {
                 watermark = std::min(watermark, event);
-                event = std::max(event, std::min(current.HealthFloor, current.Witness));
+                event = std::max(event, std::min(current.Floor, current.Witness));
             }
             UpdateTimestamp(&Events_[streamId], event, add);
         }
         if (!Spec_->WatermarkStrategy->WatermarkGenerator->LateDataPartitions) {
             return;
         }
-        watermark = std::max(watermark, current.HealthFloor);
+        watermark = std::max(watermark, current.Floor);
         auto& ranks = !Lower_.empty() && watermark <= *Lower_.rbegin() ? Lower_ : Upper_;
         UpdateTimestamp(&ranks, watermark, add);
         UpdateTimestamp(&Witnesses_, current.Witness, add);
@@ -339,10 +412,20 @@ void TrimBefore(C* entries, TTimestamp time, TProjection projection)
 class TAggregateArchive
 {
 public:
-    void Begin()
+    void Rollback()
     {
+        if (PreparedPoints_.empty()) {
+            return;
+        }
+        const auto first = PreparedPoints_.front().Time;
+        EraseNodesIf(Streams_, [&] (auto& entry) {
+            auto& changes = entry.second;
+            while (!changes.empty() && changes.back().Time >= first) {
+                changes.pop_back();
+            }
+            return changes.empty();
+        });
         PreparedPoints_.clear();
-        PreparedStreams_.clear();
     }
 
     void StartPoint(TTimestamp time, TAggregateMetadata metadata)
@@ -351,6 +434,7 @@ public:
         auto& current = PreparedPoints_.emplace_back();
         current.Time = time;
         current.Metadata = metadata;
+        HasStreamChanges_ = false;
         const auto* previous = PreviousPoint();
 
         YT_VERIFY(!previous || time > previous->Time);
@@ -360,47 +444,61 @@ public:
                 metadata.PhysicalCap < previous->Metadata.PhysicalCap);
     }
 
-    void SetStream(const TStreamId& streamId, std::optional<TLocalAggregate> aggregate)
+    void SetStream(const TStreamId& streamId, std::optional<TStreamInflightBounds> bounds)
     {
         YT_VERIFY(!PreparedPoints_.empty());
 
         auto& current = PreparedPoints_.back();
-        const auto* previous = FindLatestStream(streamId);
-        if ((!previous && !aggregate) || (previous && previous->Aggregate == aggregate)) {
+        auto& changes = Streams_[streamId];
+        if (changes.empty() ? !bounds : changes.back().Value == bounds) {
             return;
         }
-        if (previous && previous->Aggregate) {
+        if (!changes.empty() && changes.back().Value) {
+            const auto& previous = *changes.back().Value;
             const auto* previousPoint = PreviousPoint();
             const auto previousEvent = previousPoint
-                ? CappedTimestamp(previous->Aggregate->Bounds.MinEventTimestamp, previousPoint->Metadata.PhysicalCap)
+                ? CappedTimestamp(previous.MinEventTimestamp, previousPoint->Metadata.PhysicalCap)
                 : ZeroSystemTimestamp;
-            if (!aggregate || CappedTimestamp(aggregate->Bounds.MinEventTimestamp, current.Metadata.PhysicalCap) < previousEvent) {
+            if (!bounds || (previous.Empty && !bounds->Empty) || (previous.Suspended && !bounds->Suspended) ||
+                CappedTimestamp(bounds->MinEventTimestamp, current.Metadata.PhysicalCap) < previousEvent)
+            {
                 current.BreaksWitness = true;
             }
         }
-        current.HasStreamChanges = true;
-        auto& changes = PreparedStreams_[streamId];
+        HasStreamChanges_ = true;
 
         YT_VERIFY(changes.empty() || changes.back().Time < current.Time);
 
-        changes.push_back({current.Time, std::move(aggregate)});
+        changes.push_back({current.Time, std::move(bounds)});
     }
 
     void AddSnapshot(TTimestamp time, const TSnapshot& snapshot)
     {
         StartPoint(time, snapshot);
         // Missing streams must not inherit bounds from the preceding complete snapshot.
-        auto removeMissing = [&] (const auto& streams) {
-            for (const auto& [streamId, _] : streams) {
-                if (!snapshot.Streams.contains(streamId)) {
-                    SetStream(streamId, std::nullopt);
-                }
+        for (const auto& [streamId, _] : Streams_) {
+            if (!snapshot.Streams.contains(streamId)) {
+                SetStream(streamId, std::nullopt);
             }
-        };
-        removeMissing(Streams_);
-        removeMissing(PreparedStreams_);
+        }
         for (const auto& [streamId, aggregate] : snapshot.Streams) {
             SetStream(streamId, aggregate);
+        }
+    }
+
+    void AddCuts(std::vector<TTimestamp>* times, TTimestamp lo, TTimestamp hi) const
+    {
+        auto it = After(Points_, lo, &TPoint::Time);
+        if (it != Points_.begin()) {
+            --it;
+        }
+        for (; it != Points_.end() && it->Time <= hi; ++it) {
+            if (it->Time > lo) {
+                times->push_back(it->Time);
+            }
+            if (it->ValidBefore > lo && it->ValidBefore <= hi) {
+                times->push_back(it->ValidBefore);
+            }
         }
     }
 
@@ -413,8 +511,8 @@ public:
         TSnapshot result{point->Metadata};
         for (const auto& [streamId, changes] : Streams_) {
             const auto* change = At(changes, point->Time);
-            if (change && change->Aggregate) {
-                result.Streams.emplace(streamId, *change->Aggregate);
+            if (change && change->Value) {
+                result.Streams.emplace(streamId, *change->Value);
             }
         }
         return result;
@@ -423,12 +521,6 @@ public:
     void Commit(TTimestamp retainedFrom)
     {
         FinishPoint();
-        for (auto& [streamId, prepared] : PreparedStreams_) {
-            auto& changes = Streams_[streamId];
-            for (auto& change : prepared) {
-                changes.push_back(std::move(change));
-            }
-        }
         for (const auto& point : PreparedPoints_) {
             if (!Points_.empty() && point.BreaksWitness) {
                 Points_.back().ValidBefore = std::min(Points_.back().ValidBefore, point.Time);
@@ -442,6 +534,10 @@ public:
                 }
                 auto& first = Points_[oldest];
                 const auto& second = Points_[oldest + 1];
+                if (first.Metadata.ParentUpper != NullTimestamp || second.Metadata.ParentUpper != NullTimestamp) {
+                    first.Metadata.ParentUpper = std::max({first.Metadata.ParentLimit, first.Metadata.ParentUpper, second.Metadata.ParentLimit, second.Metadata.ParentUpper});
+                    first.Metadata.ParentLimit = std::min(first.Metadata.ParentLimit, second.Metadata.ParentLimit);
+                }
                 if (second.Metadata.Epoch < 0 || !first.Metadata.HasSameCoverage(second.Metadata)) {
                     first.ValidBefore = std::min(first.ValidBefore, second.Time);
                 } else {
@@ -453,7 +549,7 @@ public:
                 ++DiscardedPoints_;
             }
         }
-        Begin();
+        PreparedPoints_.clear();
         const auto oldSize = std::ssize(Points_);
         TrimBefore(&Points_, retainedFrom, &TPoint::Time);
         DiscardedPoints_ += oldSize - std::ssize(Points_);
@@ -477,21 +573,17 @@ private:
         int Level = 0;
         TTimestamp ValidBefore = MaxTimestamp;
         bool BreaksWitness = false;
-        bool HasStreamChanges = false;
     };
 
-    struct TStreamChange
-    {
-        TTimestamp Time = NullTimestamp;
-        std::optional<TLocalAggregate> Aggregate;
-    };
+    using TStreamHistory = std::deque<TTimedValue<std::optional<TStreamInflightBounds>>>;
 
     std::deque<TPoint> Points_;
-    THashMap<TStreamId, std::deque<TStreamChange>> Streams_;
+    // Collect reads stream changes only up to the selected committed point.
+    THashMap<TStreamId, TStreamHistory> Streams_;
     i64 DiscardedPoints_ = 0;
 
     std::vector<TPoint> PreparedPoints_;
-    THashMap<TStreamId, std::vector<TStreamChange>> PreparedStreams_;
+    bool HasStreamChanges_ = false;
 
     const TPoint* PreviousPoint() const
     {
@@ -513,25 +605,16 @@ private:
             PreparedPoints_.pop_back();
             return;
         }
-        if (previous && !current.HasStreamChanges && previous->ValidBefore == MaxTimestamp &&
+        if (previous && !HasStreamChanges_ && previous->ValidBefore == MaxTimestamp &&
             previous->Metadata.Epoch == current.Metadata.Epoch &&
             previous->Metadata.HasSameCoverage(current.Metadata) &&
             previous->Metadata.ParentLimit == current.Metadata.ParentLimit &&
+            std::max(previous->Metadata.ParentLimit, previous->Metadata.ParentUpper) ==
+                std::max(current.Metadata.ParentLimit, current.Metadata.ParentUpper) &&
             previous->Metadata.PhysicalCap == current.Metadata.PhysicalCap)
         {
             PreparedPoints_.pop_back();
         }
-    }
-
-    const TStreamChange* FindLatestStream(const TStreamId& streamId) const
-    {
-        if (const auto* changes = PreparedStreams_.FindPtr(streamId); changes && !changes->empty()) {
-            return &changes->back();
-        }
-        if (const auto* changes = Streams_.FindPtr(streamId); changes && !changes->empty()) {
-            return &changes->back();
-        }
-        return nullptr;
     }
 
     void PruneStreams()
@@ -562,18 +645,21 @@ public:
         : MembershipTime_(members.Time)
         , Epoch_(members.Epoch)
     {
+        Jobs_.reserve(members.Owners.size());
         const bool usePolicy = members.UsesSourceRules(spec);
         for (const auto& owner : members.Owners) {
             auto& job = Jobs_[owner.Job];
             if (usePolicy) {
                 const auto& source = owner.Origin->StreamId;
                 auto& index = Sources_.try_emplace(source, spec, source).first->second;
-                job.Source = &index;
-                job.SourceIndex = index.AddOwner(owner);
+                index.AddOwner(owner, &job);
             }
             Pending_.insert(owner.Job);
         }
     }
+
+    TArchiveIndex(const TArchiveIndex&) = delete;
+    TArchiveIndex& operator=(const TArchiveIndex&) = delete;
 
     TTimestamp GetMembershipTime() const
     {
@@ -598,7 +684,7 @@ public:
         struct TChange
         {
             TTimestamp Time;
-            TJob* Job = nullptr;
+            TIndexedJob* Job = nullptr;
             TInflightPointPtr Point;
             const TEventObservation* Event = nullptr;
         };
@@ -647,7 +733,15 @@ public:
                 ++future;
             }
             for (; next != changes.end() && next->Time == time; ++next) {
-                Select(next->Job, next->Point, next->Event, &dirty);
+                auto* job = next->Job;
+                if (job->Point != next->Point) {
+                    UpdateBounds(*job, *next->Point, &dirty);
+                }
+                if (job->Source) {
+                    job->Source->Select(job, std::move(next->Point), next->Event);
+                } else {
+                    job->Point = std::move(next->Point);
+                }
             }
             Write(time, *std::prev(future), dirty, archive);
             dirty.clear();
@@ -658,16 +752,9 @@ public:
     }
 
 private:
-    struct TJob
-    {
-        TInflightPointPtr Point;
-        TSourceWatermarkIndex* Source = nullptr;
-        int SourceIndex = 0;
-    };
-
     const TTimestamp MembershipTime_;
     const i64 Epoch_;
-    THashMap<TJobId, TJob> Jobs_;
+    THashMap<TJobId, TIndexedJob> Jobs_;
     THashSet<TJobId> Pending_;
     THashMap<TStreamId, TSourceWatermarkIndex> Sources_;
     THashMap<TStreamId, TStreamBoundsIndex> Streams_;
@@ -675,46 +762,30 @@ private:
     std::multiset<i64> OlderEpochs_;
     std::optional<TTimestamp> LastFutureTime_;
 
-    void Select(
-        TJob* job,
-        const TInflightPointPtr& point,
-        const TEventObservation* event,
-        THashSet<TStreamId>* dirty)
+    void UpdateBounds(const TIndexedJob& job, const TInflightPoint& point, THashSet<TStreamId>* dirty)
     {
-        if (job->Source) {
-            job->Source->Select(job->SourceIndex, *point, event);
-        }
-        if (job->Point == point) {
-            return;
-        }
-        if (job->Point) {
-            CommitTimes_.erase(CommitTimes_.find(job->Point->CommitTimestamp));
-            if (job->Point->Epoch < Epoch_) {
-                OlderEpochs_.erase(OlderEpochs_.find(job->Point->Epoch));
+        if (job.Point) {
+            CommitTimes_.erase(CommitTimes_.find(job.Point->CommitTimestamp));
+            if (job.Point->Epoch < Epoch_) {
+                OlderEpochs_.erase(OlderEpochs_.find(job.Point->Epoch));
             }
         }
-        CommitTimes_.insert(point->CommitTimestamp);
-        if (point->Epoch < Epoch_) {
-            OlderEpochs_.insert(point->Epoch);
+        CommitTimes_.insert(point.CommitTimestamp);
+        if (point.Epoch < Epoch_) {
+            OlderEpochs_.insert(point.Epoch);
         }
-        for (const auto& [streamId, bounds] : point->Bounds) {
-            const TStreamInflightBounds* old = nullptr;
-            if (job->Point) {
-                if (auto it = job->Point->Bounds.find(streamId); it != job->Point->Bounds.end()) {
-                    old = &it->second;
-                }
-            }
+        for (const auto& [streamId, bounds] : point.Bounds) {
+            const auto* old = job.Point ? MapFindPtr(job.Point->Bounds, streamId) : nullptr;
             if (old && *old == bounds) {
                 continue;
             }
             auto& stream = Streams_[streamId];
             if (old) {
-                stream.Update(*old, /*add*/ false, /*trackEvent*/ !job->Source);
+                stream.Update(*old, /*add*/ false, /*trackEvent*/ !job.Source);
             }
-            stream.Update(bounds, /*add*/ true, /*trackEvent*/ !job->Source);
+            stream.Update(bounds, /*add*/ true, /*trackEvent*/ !job.Source);
             dirty->insert(streamId);
         }
-        job->Point = point;
     }
 
     void Write(TTimestamp time, const TFutureBounds& future, const THashSet<TStreamId>& dirty, TAggregateArchive* archive)
@@ -739,7 +810,7 @@ private:
             for (const auto& [streamId, index] : Streams_) {
                 auto aggregate = index.Get();
                 if (!Sources_.empty()) {
-                    auto& system = aggregate.Bounds.MinSystemTimestamp;
+                    auto& system = aggregate.MinSystemTimestamp;
                     system = CappedTimestamp(system, physical);
                 }
                 snapshot.Streams.emplace(streamId, std::move(aggregate));
@@ -747,7 +818,7 @@ private:
             for (auto& [_, source] : Sources_) {
                 source.MergeEventsInto(&snapshot);
             }
-            snapshot.MergeBounds(future.Bounds);
+            MergeBounds(&snapshot.Streams, future.Value);
             archive->AddSnapshot(time, snapshot);
             LastFutureTime_ = future.Time;
             return;
@@ -755,8 +826,8 @@ private:
         archive->StartPoint(time, metadata);
         for (const auto& streamId : dirty) {
             auto aggregate = GetOrCrash(Streams_, streamId).Get();
-            if (const auto* bounds = future.Bounds.FindPtr(streamId)) {
-                aggregate.Merge(*bounds);
+            if (const auto* bounds = future.Value.FindPtr(streamId)) {
+                MergeInflightBounds(&aggregate, *bounds);
             }
             archive->SetStream(streamId, std::move(aggregate));
         }
@@ -766,6 +837,29 @@ private:
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace
+
+TStreamInflightBounds MakeCompletedInflightBounds()
+{
+    TStreamInflightBounds bounds;
+    bounds.Empty = true;
+    bounds.Suspended = true;
+    return bounds;
+}
+
+EStreamState TWindowProgressTracker::TStream::ResolveState(EStreamState parentState, const TStreamInflightBounds& bounds) const
+{
+    // An empty source must still acknowledge suspension.
+    if (IsSource && !bounds.Suspended) {
+        return EStreamState::Active;
+    }
+    if (bounds.Empty && parentState == EStreamState::Completed) {
+        return EStreamState::Completed;
+    }
+    if (bounds.Suspended || (bounds.Empty && parentState >= EStreamState::Drained)) {
+        return EStreamState::Drained;
+    }
+    return EStreamState::Active;
+}
 
 void AppendPendingInflightPoints(
     TPendingInflightPoints* pending,
@@ -800,6 +894,8 @@ struct TWindowProgressTracker::TComputationHistory
     THashSet<TStreamId> StreamIds;
     TTimestamp AggregateBarrierTimestamp = NullTimestamp;
     TTimestamp PreparedBarrier = NullTimestamp;
+    std::vector<TTimestamp> AcceptedTimes;
+    i64 PartitionCount = 0;
     TAggregateArchive Archive;
     std::optional<TArchiveIndex> Index;
 
@@ -823,7 +919,7 @@ struct TWindowProgressTracker::TComputationHistory
             GetOrCrash(Jobs, job).Events.pop_back();
         }
         AddedEvents.clear();
-        Archive.Begin();
+        Archive.Rollback();
         if (PreparedBarrier != AggregateBarrierTimestamp) {
             // A retry replaces staged observations. Replay the index from the last committed cut.
             Index.reset();
@@ -860,7 +956,7 @@ struct TWindowProgressTracker::TComputationHistory
                     owner.Origin = *origin;
                 }
             }
-            if (!observation || !owner.Job || !owner.Origin) {
+            if (!owner.Job || !owner.Origin) {
                 continue;
             }
             const auto* report = observation->JobReports.FindPtr(owner.Job);
@@ -889,7 +985,7 @@ struct TWindowProgressTracker::TComputationHistory
         std::ranges::sort(members.Owners, {}, &TOwner::Id);
         // Range jobs identify their partition throughout the first immutable layout epoch.
         // Dynamic source keys and partition completion only become known at their observation.
-        if (Membership.empty() && spec->SourceStreams.empty() && !members.HasCompletedPartition && members.Epoch >= 0) {
+        if (Membership.empty() && spec->SourceStreams.empty() && !members.HasCompletedPartition) {
             members.Time = NullTimestamp;
         }
         const auto time = members.Time;
@@ -897,7 +993,7 @@ struct TWindowProgressTracker::TComputationHistory
             Membership.push_back(std::move(members));
             AddedMembership = true;
         }
-        if (observation && (Future.empty() || Future.back().Bounds != observation->FutureBounds)) {
+        if (observation && (Future.empty() || Future.back().Value != observation->FutureBounds)) {
             Future.push_back({time, observation->FutureBounds});
             AddedFuture = true;
         }
@@ -912,27 +1008,24 @@ struct TWindowProgressTracker::TComputationHistory
         if (time < RetainedFrom) {
             return {};
         }
-        if (time < AggregateBarrierTimestamp) {
+        if (!observation && time < AggregateBarrierTimestamp) {
             return Archive.Collect(time);
         }
         const auto* members = At(Membership, time);
         const auto* future = At(Future, time);
         if (!members || members->Epoch < 0 || !future ||
-            (members->Owners.empty() && !members->HasCompletedPartition && future->Bounds.empty()))
+            (members->Owners.empty() && !members->HasCompletedPartition && future->Value.empty()))
         {
             return {};
         }
 
-        struct TSelected
-        {
-            const TOwner* Owner = nullptr;
-            const TInflightPoint* Point = nullptr;
-            TSystemTimestamp Witness{};
-        };
-
-        std::vector<TSelected> selected;
+        std::vector<TTimedValue<const TInflightPoint*>> selected;
         std::vector<TSourceWatermarkPartition> policyPartitions;
         const bool useSourceRules = members->UsesSourceRules(spec);
+        if (useSourceRules) {
+            selected.reserve(members->Owners.size());
+            policyPartitions.reserve(members->Owners.size());
+        }
         TSnapshot result;
         result.Epoch = members->Epoch;
         result.MembershipTime = members->Time;
@@ -959,7 +1052,7 @@ struct TWindowProgressTracker::TComputationHistory
             result.ParentLimit = std::min(result.ParentLimit, point->CommitTimestamp);
             if (useSourceRules) {
                 const auto event = GetSourceObservation(*point, At(job->Events, time));
-                selected.push_back({&owner, point.Get(), PhysicalTime(event.Time)});
+                selected.push_back({event.Time, point.Get()});
                 const auto physical = PhysicalTime(point->CommitTimestamp);
                 auto eventBound = InfinitySystemTimestamp;
                 for (const auto& [streamId, bounds] : point->Bounds) {
@@ -975,7 +1068,7 @@ struct TWindowProgressTracker::TComputationHistory
                     .UnavailableTimestamp = event.Unavailable,
                 });
             } else {
-                result.MergeBounds(point->Bounds);
+                MergeBounds(&result.Streams, point->Bounds);
             }
         }
 
@@ -986,26 +1079,29 @@ struct TWindowProgressTracker::TComputationHistory
         if (!useSourceRules && !members->Owners.empty()) {
             result.PhysicalCap = PhysicalTime(result.ParentLimit);
         }
-        for (const auto& row : selected) {
-            // Source rules can advance an event past the commit of its owner.
-            const auto physical = PhysicalTime(row.Point->CommitTimestamp);
-            const auto* lowerBound = policy.AdvancedEventWatermarks.FindPtr(row.Owner->Id);
-            for (const auto& [streamId, bounds] : row.Point->Bounds) {
+        for (int index = 0; index < std::ssize(selected); ++index) {
+            const auto& [witnessTime, point] = selected[index];
+            const auto& owner = members->Owners[index];
+            const auto floor = GetOrDefault(policy.AdvancedEventWatermarks, owner.Id, ZeroSystemTimestamp);
+            const auto witness = PhysicalTime(witnessTime);
+            const auto physical = PhysicalTime(point->CommitTimestamp);
+            for (const auto& [streamId, bounds] : point->Bounds) {
                 auto adjusted = bounds;
                 adjusted.MinSystemTimestamp = CappedTimestamp(bounds.MinSystemTimestamp, physical);
                 auto event = CappedTimestamp(bounds.MinEventTimestamp, physical);
-                if (lowerBound && IsAffectedBySourceWatermarkRules(spec, row.Owner->Origin->StreamId, streamId)) {
-                    event = std::max(event, std::min(*lowerBound, row.Witness));
+                if (floor != ZeroSystemTimestamp && IsAffectedBySourceWatermarkRules(spec, owner.Origin->StreamId, streamId)) {
+                    event = std::max(event, std::min(floor, witness));
                 }
                 adjusted.MinEventTimestamp = event;
-                result.Streams[streamId].Merge(adjusted);
+                MergeBounds(&result.Streams, streamId, adjusted);
             }
         }
         // Future partitions have no commit of their own.
-        result.MergeBounds(future->Bounds);
+        MergeBounds(&result.Streams, future->Value);
         if (members->Owners.empty() && members->HasCompletedPartition) {
+            const auto completed = MakeCompletedInflightBounds();
             for (const auto& stream : StreamIds) {
-                result.Streams.try_emplace(stream);
+                result.Streams.try_emplace(stream, completed);
             }
         }
         if (currentPolicy) {
@@ -1014,21 +1110,157 @@ struct TWindowProgressTracker::TComputationHistory
         return result;
     }
 
-    bool TryPrepareIndexedAggregates(TTimestamp begin, TTimestamp end, const TComputationSpecPtr& spec)
+    std::vector<TTimestamp> QueryCuts(TTimestamp lo, TTimestamp hi) const
     {
-        const auto* members = At(Membership, begin);
+        std::vector<TTimestamp> times{lo};
+        if (lo == hi) {
+            return times;
+        }
+        if (lo < AggregateBarrierTimestamp) {
+            Archive.AddCuts(&times, lo, std::min(hi, AggregateBarrierTimestamp));
+        }
+        auto boundary = [&] (TTimestamp time) {
+            if (lo < time && time <= hi) {
+                times.push_back(time);
+            }
+        };
+        boundary(RetainedFrom);
+        boundary(AggregateBarrierTimestamp);
+        if (hi >= AggregateBarrierTimestamp) {
+            auto append = [&] (const auto& entries, auto projection) {
+                for (auto it = After(entries, std::max(lo, AggregateBarrierTimestamp), projection); it != entries.end(); ++it) {
+                    const auto time = std::invoke(projection, *it);
+                    if (time > hi) {
+                        break;
+                    }
+                    times.push_back(time);
+                }
+            };
+            append(Membership, &TMembership::Time);
+            append(Future, &TFutureBounds::Time);
+            for (const auto& [_, job] : Jobs) {
+                append(job.Points, &TInflightPoint::CommitTimestamp);
+                append(job.Events, &TEventObservation::Time);
+            }
+        }
+        std::ranges::sort(times);
+        times.erase(std::unique(times.begin(), times.end()), times.end());
+        return times;
+    }
+
+    bool TryPrepareStableAggregates(TTimestamp begin, TTimestamp end, const TComputationSpecPtr& spec)
+    {
         const auto nextLayout = After(Membership, begin, &TMembership::Time);
-        if (!members || members->Epoch < 0 || members->Owners.empty() || !At(Future, begin) ||
+        const auto nextFuture = After(Future, begin, &TFutureBounds::Time);
+        if (nextLayout == Membership.begin() || nextFuture == Future.begin() ||
             (nextLayout != Membership.end() && nextLayout->Time < end))
         {
             Index.reset();
             return false;
         }
-        if (!Index || Index->GetMembershipTime() != members->Time) {
-            Index.emplace(*members, spec);
+        const auto& members = *std::prev(nextLayout);
+        if (members.Epoch < 0 || members.Owners.empty()) {
+            Index.reset();
+            return false;
         }
-        Index->Update(begin, end, Jobs, Future, &Archive);
+
+        const auto& generator = spec->WatermarkStrategy->WatermarkGenerator;
+        const bool sourceRules = !spec->SourceStreams.empty() && generator && HasSourceWatermarkRules(generator);
+        if (sourceRules || (nextFuture != Future.end() && nextFuture->Time < end)) {
+            if (!Index || Index->GetMembershipTime() != members.Time) {
+                Index.emplace(members, spec);
+            }
+            Index->Update(begin, end, Jobs, Future, &Archive);
+        } else {
+            Index.reset();
+            PrepareDenseBuckets(begin, end, members, *std::prev(nextFuture));
+        }
         return true;
+    }
+
+    void PrepareDenseBuckets(
+        TTimestamp begin,
+        TTimestamp end,
+        const TMembership& members,
+        const TFutureBounds& futureBounds)
+    {
+        using TOwnerPoints = std::ranges::subrange<std::deque<TInflightPointPtr>::const_iterator>;
+        std::vector<TOwnerPoints> owners;
+        owners.reserve(members.Owners.size());
+        auto complete = begin;
+        for (const auto& owner : members.Owners) {
+            const auto* job = Jobs.FindPtr(owner.Job);
+            if (!job || job->Points.empty() || job->Points.front()->CommitTimestamp >= end) {
+                Archive.StartPoint(begin, {});
+                return;
+            }
+            complete = std::max(complete, job->Points.front()->CommitTimestamp);
+            auto first = After(job->Points, begin, &TInflightPoint::CommitTimestamp);
+            if (first != job->Points.begin()) {
+                --first;
+            }
+            owners.push_back({first, job->Points.end()});
+        }
+
+        // Only the last timestamp of each stride and the overall maximum are needed.
+        const i64 stride = std::max<i64>(1, (PartitionCount + 1) / 2);
+        std::vector<TTimestamp> merges;
+        auto addRank = [&] (TTimestamp time) {
+            time = std::max(time, AggregateBarrierTimestamp);
+            if (complete <= time && time < end && (merges.empty() || time != merges.back())) {
+                merges.push_back(time);
+            }
+        };
+        auto selectRanks = [&] (auto& self, i64 first, i64 last, i64 rankLo, i64 rankHi) -> void {
+            if (rankLo == rankHi) {
+                return;
+            }
+            const auto mid = rankLo + (rankHi - rankLo) / 2;
+            const i64 pivot = (mid + 1) * stride - 1;
+            auto at = AcceptedTimes.begin() + pivot;
+            std::nth_element(AcceptedTimes.begin() + first, at, AcceptedTimes.begin() + last);
+            self(self, first, pivot, rankLo, mid);
+            addRank(*at);
+            self(self, pivot + 1, last, mid + 1, rankHi);
+        };
+        selectRanks(selectRanks, 0, std::ssize(AcceptedTimes), 0, std::ssize(AcceptedTimes) / stride);
+        if (std::ssize(AcceptedTimes) % stride != 0) {
+            addRank(*std::max_element(AcceptedTimes.end() - std::ssize(AcceptedTimes) % stride, AcceptedTimes.end()));
+        }
+
+        // Keep the first real transition after each selected rank as a separate cut.
+        std::vector<TTimestamp> successors(merges.size(), end);
+        for (const auto& owner : owners) {
+            auto it = owner.begin();
+            for (i64 mergeIndex = 0; mergeIndex < std::ssize(merges); ++mergeIndex) {
+                while (it != owner.end() && (*it)->CommitTimestamp <= merges[mergeIndex]) {
+                    ++it;
+                }
+                if (it == owner.end()) {
+                    break;
+                }
+                successors[mergeIndex] = std::min(successors[mergeIndex], (*it)->CommitTimestamp);
+            }
+        }
+        std::vector<TTimestamp> cuts{complete};
+        std::merge(merges.begin(), merges.end(), successors.begin(), successors.end(), std::back_inserter(cuts));
+        cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+        if (cuts.back() == end) {
+            cuts.pop_back();
+        }
+
+        auto snapshots = CollectDenseSnapshots(owners, cuts, end, members.Epoch);
+        if (begin < complete) {
+            Archive.StartPoint(begin, {});
+        }
+        for (i64 cutIndex = 0; cutIndex < std::ssize(snapshots); ++cutIndex) {
+            auto& snapshot = snapshots[cutIndex];
+            snapshot.MembershipTime = members.Time;
+            snapshot.CoverageSince = std::max(members.Time, futureBounds.Time);
+            snapshot.PhysicalCap = PhysicalTime(snapshot.ParentLimit);
+            MergeBounds(&snapshot.Streams, futureBounds.Value);
+            Archive.AddSnapshot(cuts[cutIndex], snapshot);
+        }
     }
 
     void PrepareAggregates(const TComputationSpecPtr& spec, TTimestamp now, const TSnapshot& current)
@@ -1038,6 +1270,13 @@ struct TWindowProgressTracker::TComputationHistory
         const auto ageLimit = TimestampFromUnixTime(seconds - std::min(seconds, RawHistorySeconds));
         const auto last = current.Epoch >= 0 && current.ParentLimit != MaxTimestamp ? current.ParentLimit : NullTimestamp;
         PreparedBarrier = std::max({AggregateBarrierTimestamp, ageLimit, last});
+        if (!AcceptedTimes.empty()) {
+            const auto newest = std::min(now, *std::max_element(AcceptedTimes.begin(), AcceptedTimes.end()));
+            const auto openCut = std::max(AggregateBarrierTimestamp, newest);
+            if (openCut <= now && openCut < MaxTimestamp) {
+                PreparedBarrier = std::max(PreparedBarrier, TTimestamp(openCut.Underlying() + 1));
+            }
+        }
         const auto begin = std::max(AggregateBarrierTimestamp, std::min(KeepFrom, PreparedBarrier));
         if (begin >= PreparedBarrier) {
             return;
@@ -1052,29 +1291,11 @@ struct TWindowProgressTracker::TComputationHistory
             return;
         }
 
-        if (TryPrepareIndexedAggregates(begin, PreparedBarrier, spec)) {
+        if (TryPrepareStableAggregates(begin, PreparedBarrier, spec)) {
             return;
         }
 
-        std::vector<TTimestamp> times{begin};
-        auto addChanges = [&] (const auto& entries, auto projection) {
-            for (auto it = After(entries, begin, projection); it != entries.end(); ++it) {
-                const auto time = std::invoke(projection, *it);
-                if (time >= PreparedBarrier) {
-                    break;
-                }
-                times.push_back(time);
-            }
-        };
-        addChanges(Membership, &TMembership::Time);
-        addChanges(Future, &TFutureBounds::Time);
-        for (const auto& [_, job] : Jobs) {
-            addChanges(job.Points, &TInflightPoint::CommitTimestamp);
-            addChanges(job.Events, &TEventObservation::Time);
-        }
-        std::ranges::sort(times);
-        times.erase(std::unique(times.begin(), times.end()), times.end());
-        for (const auto time : times) {
+        for (auto time : QueryCuts(begin, TTimestamp(PreparedBarrier.Underlying() - 1))) {
             Archive.AddSnapshot(time, Collect(time, spec));
         }
     }
@@ -1089,6 +1310,7 @@ struct TWindowProgressTracker::TComputationHistory
             }
         }
         AggregateBarrierTimestamp = PreparedBarrier;
+        AcceptedTimes.clear();
         if (!Membership.empty()) {
             const auto keepFrom = std::min(KeepFrom, AggregateBarrierTimestamp);
             RetainedFrom = std::max(RetainedFrom, keepFrom);
@@ -1144,7 +1366,7 @@ TWindowProgressTracker::TWindowProgressTracker(const TPipelineSpec& spec, const 
             parents.push_back(self(self, computationId, parent));
         }
         const int index = std::ssize(Streams_);
-        Streams_.push_back({computationId, local, std::move(parents)});
+        Streams_.push_back({computationId, local, std::move(parents), computation->SourceStreams.contains(local)});
         indices.emplace(std::move(key), index);
         return index;
     };
@@ -1187,7 +1409,7 @@ TWindowProgressResult TWindowProgressTracker::Process(
             history->StreamIds = GetOrCrash(execution->ExtendedPipelineSpec->GetValue()->Computations, computationId)->AllStreamIds;
         }
         history->Begin(observedAt);
-        const auto& streamIds = history->StreamIds;
+        history->PartitionCount = std::ssize(partitions[computationId]);
         for (const auto& partition : partitions[computationId]) {
             const auto* batch = partition->CurrentJobId ? incoming.FindPtr(*partition->CurrentJobId) : nullptr;
             if (!batch) {
@@ -1200,14 +1422,11 @@ TWindowProgressResult TWindowProgressTracker::Process(
                 {
                     continue;
                 }
-                if (point->Epoch < 0 || point->Epoch > epoch || point->Bounds.size() != streamIds.size() ||
-                    std::ranges::any_of(streamIds, [&] (const auto& streamId) {
-                        return !point->Bounds.contains(streamId);
-                    }))
-                {
+                if (point->Epoch < 0 || point->Epoch > epoch) {
                     continue;
                 }
                 points.push_back(point);
+                history->AcceptedTimes.push_back(point->CommitTimestamp);
                 if (history->Index) {
                     history->Index->MarkPending(*partition->CurrentJobId);
                 }
@@ -1230,11 +1449,22 @@ TWindowProgressResult TWindowProgressTracker::Process(
         i64 Epoch = -1;
     };
 
-    std::vector<THashMap<TTimestamp, std::optional<TResolution>>> resolved(Streams_.size());
+    using TRange = std::pair<TTimestamp, TTimestamp>;
+    THashMap<TComputationId, THashMap<TRange, std::vector<TTimestamp>>> cutCache;
+    std::vector<THashMap<TRange, std::optional<TResolution>>> resolved(Streams_.size());
     THashMap<TComputationId, THashMap<TTimestamp, TSnapshot>> snapshots;
     auto snapshotAt = [&] (const TComputationId& computationId, TTimestamp limit) -> const TSnapshot& {
         if (limit == observedAt) {
             return GetOrCrash(current, computationId);
+        }
+        const auto& latest = GetOrCrash(current, computationId);
+        const auto& history = *GetOrCrash(histories, computationId);
+        if (GetOrCrash(Specs_, computationId)->SourceStreams.empty() &&
+            latest.Epoch >= 0 && latest.LatestCommit != NullTimestamp &&
+            limit >= latest.LatestCommit && limit >= latest.CoverageSince &&
+            limit >= history.AggregateBarrierTimestamp && limit <= observedAt)
+        {
+            return latest;
         }
         auto& cache = snapshots[computationId];
         auto [it, inserted] = cache.try_emplace(limit);
@@ -1244,53 +1474,73 @@ TWindowProgressResult TWindowProgressTracker::Process(
         return it->second;
     };
 
-    auto resolve = [&] (auto& self, int index, TTimestamp limit) -> std::optional<TResolution> {
+    auto resolve = [&] (auto& self, int index, TTimestamp lo, TTimestamp hi) -> std::optional<TResolution> {
+        const TRange key{lo, hi};
         auto& cache = resolved[index];
-        if (const auto* result = cache.FindPtr(limit)) {
+        if (const auto* result = cache.FindPtr(key)) {
             return *result;
         }
-        const auto& [computationId, localId, parents] = Streams_[index];
-        const auto& snapshot = snapshotAt(computationId, limit);
-        const auto* stream = snapshot.Streams.FindPtr(localId);
-        if (snapshot.Epoch < 0 || !stream) {
-            cache.emplace(limit, std::nullopt);
-            return std::nullopt;
-        }
+        const auto& stream = Streams_[index];
+        const auto& computationId = stream.ComputationId;
         auto& history = *GetOrCrash(histories, computationId);
-        history.KeepFrom = std::min(history.KeepFrom, limit);
-        const auto& latest = GetOrCrash(current, computationId);
-        const auto event = CappedTimestamp(stream->Bounds.MinEventTimestamp, snapshot.PhysicalCap);
-        TResolution result{
-            .Event = snapshot.Epoch == epoch ? std::min(PhysicalTime(limit), event) : ZeroSystemTimestamp,
-            .Epoch = latest.Epoch >= 0 && snapshot.MembershipTime == latest.MembershipTime ? snapshot.Epoch : -1,
-        };
-        const auto parentLimit = snapshot.ParentLimit;
-        const auto& bounds = stream->Bounds;
-        const bool emptyOrSuspended = stream->EmptyOrSuspended;
-        auto parentState = EStreamState::Completed;
-        for (int parent : parents) {
-            const bool local = Streams_[parent].ComputationId == computationId;
-            const auto prior = self(self, parent, local ? limit : std::min(limit, parentLimit));
-            if (!prior) {
-                cache.emplace(limit, std::nullopt);
+        auto evaluate = [&] (TTimestamp start, TTimestamp last) -> std::optional<TResolution> {
+            const auto& snapshot = snapshotAt(computationId, start);
+            const auto* bounds = snapshot.Streams.FindPtr(stream.StreamId);
+            if (snapshot.Epoch < 0 || !bounds) {
                 return std::nullopt;
             }
-            result.Event = std::min(result.Event, prior->Event);
-            parentState = std::min(parentState, prior->State);
-            result.Epoch = std::min(result.Epoch, prior->Epoch);
+            history.KeepFrom = std::min(history.KeepFrom, start);
+            const auto& latest = GetOrCrash(current, computationId);
+            const auto event = CappedTimestamp(bounds->MinEventTimestamp, snapshot.PhysicalCap);
+            TResolution result{
+                .Event = snapshot.Epoch == epoch ? std::min(PhysicalTime(start), event) : ZeroSystemTimestamp,
+                .Epoch = latest.Epoch >= 0 && snapshot.MembershipTime == latest.MembershipTime ? snapshot.Epoch : -1,
+            };
+            const auto lower = std::min(start, snapshot.ParentLimit);
+            const auto upper = std::min(last, std::max(snapshot.ParentLimit, snapshot.ParentUpper));
+            auto parentState = EStreamState::Completed;
+            for (int parent : stream.Parents) {
+                const bool local = Streams_[parent].ComputationId == computationId;
+                const auto prior = self(self, parent, local ? start : lower, local ? last : upper);
+                if (!prior) {
+                    return std::nullopt;
+                }
+                result.Event = std::min(result.Event, prior->Event);
+                parentState = std::min(parentState, prior->State);
+                result.Epoch = std::min(result.Epoch, prior->Epoch);
+            }
+            result.State = stream.ResolveState(parentState, *bounds);
+            return result;
+        };
+        if (lo == hi) {
+            auto result = evaluate(lo, hi);
+            cache.emplace(key, result);
+            return result;
         }
-        if (bounds.Empty && parentState == EStreamState::Completed) {
-            result.State = EStreamState::Completed;
-        } else if (bounds.Suspended || (emptyOrSuspended && parentState >= EStreamState::Drained)) {
-            result.State = EStreamState::Drained;
+        auto [it, inserted] = cutCache[computationId].try_emplace(key);
+        if (inserted) {
+            it->second = history.QueryCuts(lo, hi);
         }
-        cache.emplace(limit, result);
+        const auto& cuts = it->second;
+        TResolution result{InfinitySystemTimestamp, EStreamState::Completed, std::numeric_limits<i64>::max()};
+        for (int cutIndex = 0; cutIndex < std::ssize(cuts); ++cutIndex) {
+            const auto last = cutIndex + 1 == std::ssize(cuts) ? hi : TTimestamp(cuts[cutIndex + 1].Underlying() - 1);
+            const auto part = evaluate(cuts[cutIndex], last);
+            if (!part) {
+                cache.emplace(key, std::nullopt);
+                return std::nullopt;
+            }
+            result.Event = std::min(result.Event, part->Event);
+            result.Epoch = std::min(result.Epoch, part->Epoch);
+            result.State = std::min(result.State, part->State);
+        }
+        cache.emplace(key, result);
         return result;
     };
 
     std::vector<i64> streamEpochs(Streams_.size());
     for (int index = 0; index < std::ssize(Streams_); ++index) {
-        const auto progress = resolve(resolve, index, observedAt);
+        const auto progress = resolve(resolve, index, observedAt, observedAt);
         auto& streamEpoch = streamEpochs[index];
         streamEpoch = progress ? progress->Epoch : -1;
         for (int parent : Streams_[index].Parents) {
@@ -1325,7 +1575,7 @@ TWindowProgressResult TWindowProgressTracker::Process(
         if (local) {
             status->Time = snapshot.LatestCommit == NullTimestamp ? observedAt : snapshot.LatestCommit;
             auto& bounds = status->Bounds;
-            bounds = local->Bounds;
+            bounds = *local;
             if (snapshot.PhysicalCap != InfinitySystemTimestamp) {
                 bounds.MinSystemTimestamp = CappedTimestamp(bounds.MinSystemTimestamp, snapshot.PhysicalCap);
                 bounds.MinEventTimestamp = CappedTimestamp(bounds.MinEventTimestamp, snapshot.PhysicalCap);
@@ -1366,6 +1616,28 @@ TWindowProgressResult TWindowProgressTracker::Process(
         history->PrepareAggregates(GetOrCrash(Specs_, computationId), observedAt, GetOrCrash(current, computationId));
     }
     return result;
+}
+
+void TWindowProgressTracker::ConfirmStreamStates(const TWindowObservations& observations, TWindowProgressResult* result) const
+{
+    const auto completed = MakeCompletedInflightBounds();
+    std::vector<EStreamState> states;
+    states.reserve(Streams_.size());
+    for (const auto& stream : Streams_) {
+        auto& state = GetOrCrash(GetOrCrash(result->Streams, stream.ComputationId), stream.StreamId)->Progress->State;
+        const auto* local = observations.LocalBounds.FindPtr(stream.ComputationId);
+        if (!local && !observations.PartitionReports.contains(stream.ComputationId)) {
+            state = EStreamState::Active;
+        } else {
+            auto upstream = EStreamState::Completed;
+            for (int parent : stream.Parents) {
+                upstream = std::min(upstream, states[parent]);
+            }
+            const auto* bounds = local ? local->FindPtr(stream.StreamId) : nullptr;
+            state = std::min(state, stream.ResolveState(upstream, bounds ? *bounds : completed));
+        }
+        states.push_back(state);
+    }
 }
 
 void TWindowProgressTracker::Commit()
