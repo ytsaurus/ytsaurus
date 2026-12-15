@@ -1,4 +1,5 @@
 #include <yt/yt/flow/library/cpp/common/unittests/mock/resource.h>
+#include <yt/yt/flow/library/cpp/common/unittests/mock/state.h>
 
 #include <yt/yt/core/test_framework/framework.h>
 #include <yt/yt/flow/library/cpp/common/unittests/mock/time_provider.h>
@@ -18,20 +19,30 @@
 #include <yt/yt/flow/library/cpp/controller/resource_instances.h>
 #include <yt/yt/flow/library/cpp/controller/window_status.h>
 
+#include <yt/yt/flow/library/cpp/partitioning/partitioning_coordinator.h>
+
 #include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/flow/library/cpp/client/public.h>
 
 #include <yt/yt/client/table_client/schema.h>
+
+#include <yt/yt/core/actions/invoker_detail.h>
+#include <yt/yt/core/actions/invoker_util.h>
+
 #include <yt/yt/core/concurrency/fair_share_thread_pool.h>
+#include <yt/yt/core/concurrency/scheduler_api.h>
 
 #include <yt/yt/core/misc/collection_helpers.h>
 
 #include <util/system/type_name.h>
 
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <functional>
 #include <initializer_list>
+#include <tuple>
 
 namespace NYT::NFlow::NController {
 namespace {
@@ -2219,6 +2230,173 @@ TEST_F(TInputSystemWatermarkTest, PublishesCommitPointsWithIndependentPartitionT
     EXPECT_EQ(GetOrCrash(FlowView->State->Progress->Streams, TStreamId("stream"))->Progress->State, EStreamState::Active);
 }
 
+class TWindowScanTestInvoker
+    : public TInvokerWrapper<false>
+{
+public:
+    std::atomic<int> Executed = 0;
+
+    explicit TWindowScanTestInvoker(IInvokerPtr invoker)
+        : TInvokerWrapper<false>(std::move(invoker))
+    { }
+
+    using TInvokerWrapper<false>::Invoke;
+
+    void Invoke(TClosure callback) override
+    {
+        auto caller = NConcurrency::GetCurrentFiberId();
+        UnderlyingInvoker_->Invoke(BIND([this, this_ = MakeStrong(this), caller, callback = std::move(callback)] {
+            EXPECT_EQ(GetCurrentInvoker(), UnderlyingInvoker_.Get());
+            EXPECT_NE(NConcurrency::GetCurrentFiberId(), caller);
+            ++Executed;
+            callback.Run();
+        }));
+    }
+};
+
+TEST_F(TJobManagerTest, ParallelWindowScansMatchSerialObservationsAndPublishedStatus)
+{
+    constexpr int PartitionCount = 512;
+    constexpr int StreamCount = 256;
+    auto spec = New<TPipelineSpec>();
+    for (const auto& computationId : {TComputationId("left"), TComputationId("right")}) {
+        auto computation = CreateGenericComputationSpec<TSimpleComputation>();
+        computation->InputStreamIds.clear();
+        computation->KeyVisitorStreams["visitor"] = New<TKeyVisitorStreamSpec>();
+        for (int stream = 1; stream < StreamCount; ++stream) {
+            computation->OutputStreamIds.insert(TStreamId(Format("%v_%v", computationId, stream)));
+        }
+        spec->Computations.emplace(computationId, std::move(computation));
+    }
+    Prepare(spec, New<TDynamicPipelineSpec>());
+    const auto& execution = FlowView->State->ExecutionSpec;
+    const auto& extended = execution->ExtendedPipelineSpec->GetValue()->Computations;
+    FlowView->State->CurrentTimestamp = TSystemTimestamp(1000);
+    FlowView->State->StartMutation();
+
+    // Completed owners retain their layout ranges but allocate no job report or per-stream data.
+    const auto ranges = SplitPartitionRangeIntoBuckets(UniversalKeyRange(), PartitionCount);
+    ASSERT_EQ(PartitionCount, std::ssize(ranges));
+    for (const auto& [computationId, computation] : extended) {
+        ASSERT_EQ(StreamCount, std::ssize(computation->AllStreamIds));
+        for (int owner = 0; owner < PartitionCount; ++owner) {
+            auto partition = New<TPartition>();
+            partition->PartitionId = TPartitionId(TGuid::Create());
+            partition->ComputationId = computationId;
+            partition->State = owner < 2 ? EPartitionState::Executing : EPartitionState::Completed;
+            partition->StateEpoch = execution->GetEpoch();
+            partition->StateTimestamp = TInstant::Now();
+            partition->LowerKey = ranges[owner].Lower;
+            partition->UpperKey = ranges[owner].Upper;
+            execution->Layout->Partitions.emplace(partition->PartitionId, partition);
+            if (owner >= 2) {
+                continue;
+            }
+
+            auto job = New<TJob>();
+            job->PartitionId = partition->PartitionId;
+            job->JobId = TJobId(TGuid::Create());
+            execution->Layout->CreateJob(job);
+            auto& feedback = FlowView->Feedback->PartitionJobStatuses[job->PartitionId] = New<TPartitionJobStatus>();
+            auto& report = feedback->CurrentJobStatus = New<TJobStatus>();
+            feedback->CurrentJobId = job->JobId;
+            report->JobId = job->JobId;
+            auto point = New<TInflightPoint>();
+            point->CommitTimestamp = NTransactionClient::TimestampFromUnixTime(10 + owner);
+            point->Bounds.reserve(owner == 0 ? StreamCount : StreamCount * 8);
+            report->StreamReports.reserve(owner == 0 ? StreamCount * 8 : StreamCount);
+            int streamIndex = computationId == TComputationId("left") ? 1 : 7;
+            for (const auto& stream : computation->AllStreamIds) {
+                auto& bounds = point->Bounds[stream];
+                bounds.Empty = owner == 0 || streamIndex % 2 == 0;
+                bounds.Suspended = owner == 1 || streamIndex % 3 == 0;
+                auto& live = report->StreamReports[stream] = New<TStreamProgressReport>();
+                live->SystemWatermark = TSystemTimestamp(streamIndex + owner);
+                live->EventWatermark = TSystemTimestamp(streamIndex + 2 * owner);
+                live->InflightMetrics->Count = streamIndex + owner;
+                ++streamIndex;
+            }
+            report->InflightHistory.push_back(std::move(point));
+        }
+    }
+    FlowView->State->CommitMutation();
+    FlowView->State->StartMutation();
+
+    const auto epoch = execution->GetEpoch();
+    for (const auto& [_, status] : FlowView->Feedback->PartitionJobStatuses) {
+        status->CurrentJobStatusUpdateTime = TInstant::Max();
+        status->CurrentJobStatus->Epoch = epoch;
+        status->CurrentJobStatus->InflightHistory.back()->Epoch = epoch;
+    }
+    auto storage = New<TStateManagerMock>();
+    auto coordinator = New<NPartitioning::TPartitioningCoordinator>(
+        JobManager->GetComputationControllers(),
+        THashMap<TComputationId, NPartitioning::TComputationConnectorControllers>{},
+        spec,
+        storage->CreateContext(),
+        THashMap<TComputationId, NYson::TYsonString>{},
+        TestVersionProvider(),
+        NLogging::TLogger("Test"),
+        NLogging::TLogger("Test"));
+    auto scan = New<TWindowScanTestInvoker>(ThreadPool->GetInvoker("WindowScans"));
+    auto checked = BIND([&] {
+        auto serial = CollectWindowObservations(FlowView, coordinator.Get(), {});
+        ASSERT_TRUE(FlowView->EphemeralState->TraverseUncoveredComputations.empty());
+        auto parallel = CollectWindowObservations(FlowView, coordinator.Get(), {}, scan);
+        EXPECT_EQ(scan->Executed.load(), 1);
+        ASSERT_TRUE(FlowView->EphemeralState->TraverseUncoveredComputations.empty());
+        for (const auto& [computationId, computation] : extended) {
+            const auto& current = GetOrCrash(parallel.PartitionReports, computationId).Current;
+            ASSERT_EQ(std::ssize(current), PartitionCount);
+            EXPECT_EQ(current, GetOrCrash(serial.PartitionReports, computationId).Current);
+            const auto& jobs = GetOrCrash(parallel.Computations, computationId).JobReports;
+            EXPECT_EQ(std::ssize(jobs), 2);
+            EXPECT_EQ(jobs, GetOrCrash(serial.Computations, computationId).JobReports);
+            for (const auto& stream : computation->AllStreamIds) {
+                EXPECT_EQ(
+                    GetOrCrash(GetOrCrash(serial.LocalBounds, computationId), stream),
+                    GetOrCrash(GetOrCrash(parallel.LocalBounds, computationId), stream));
+            }
+        }
+
+        auto publish = [&] (const TWindowObservations& observations, const IInvokerPtr& invoker) {
+            FlowView->State->TraverseData = New<TPipelineTraverseData>();
+            FlowView->State->TraverseData->InputSystemWatermark = TSystemTimestamp(17);
+            FlowView->EphemeralState->StreamTraverseDataMetrics.clear();
+            FinalizeWindowStatus(FlowView, observations, MakeWindowProgress(), /*previous*/ nullptr, invoker);
+            return std::array{
+                NYTree::ConvertToNode(FlowView->State->Progress),
+                NYTree::ConvertToNode(FlowView->State->TraverseData),
+                NYTree::ConvertToNode(FlowView->EphemeralState->StreamTraverseDataMetrics),
+            };
+        };
+        auto expected = publish(serial, nullptr);
+        auto actual = publish(parallel, scan);
+        EXPECT_EQ(scan->Executed.load(), 2);
+        for (int index = 0; index < std::ssize(expected); ++index) {
+            EXPECT_TRUE(NYTree::AreNodesEqual(expected[index], actual[index]));
+        }
+
+        const auto& [partitionId, feedback] = *FlowView->Feedback->PartitionJobStatuses.begin();
+        const auto& computationId = GetOrCrash(execution->Layout->Partitions, partitionId)->ComputationId;
+        feedback->CurrentJobStatus->StreamReports.erase(TStreamId("visitor"));
+        const auto incomplete = CollectWindowObservations(FlowView, coordinator.Get(), {});
+        EXPECT_FALSE(incomplete.PartitionReports.contains(computationId));
+        EXPECT_EQ(std::ssize(incomplete.PartitionReports), 1);
+
+        execution->Layout->UpdatePartition(partitionId, EPartitionState::Completed, epoch, TInstant::Now());
+        const auto changed = CollectWindowObservations(FlowView, coordinator.Get(), {}, scan);
+        EXPECT_TRUE(changed.Computations.empty());
+        EXPECT_TRUE(changed.PartitionReports.empty());
+        EXPECT_TRUE(changed.LocalBounds.empty());
+        EXPECT_EQ(FlowView->EphemeralState->TraverseUncoveredComputations, GetKeySet(extended));
+        EXPECT_EQ(scan->Executed.load(), 2);
+    }).AsyncVia(JobManagerContext->Invoker)
+        .Run();
+    NConcurrency::WaitFor(checked)
+        .ThrowOnError();
+}
+
 TEST_F(TInputSystemWatermarkTest, AddsWorkInFuturePartitionsToPublishedMetrics)
 {
     PreparePipeline(/*windowWatermarks*/ true);
@@ -3722,6 +3900,87 @@ TEST_F(TTimerReadyWatermarkTest, WindowReportsResolveEachPartitionBeforeMergingT
     EXPECT_FALSE(timer->ReadyWatermarkUnknown);
     EXPECT_EQ(GetStream(TimerStreamId)->ReadyWatermark, timer->ReadyWatermark);
     EXPECT_EQ(GetOrCrash(FlowView->EphemeralState->StreamTraverseDataMetrics[ConsumerId], TimerStreamId)->SystemWatermarkMinMaxDifference, 400);
+}
+
+TEST_F(TTimerReadyWatermarkTest, WindowMetricsMatchTheStreamMajorFold)
+{
+    PreparePipeline();
+    FlowView->State->Progress = New<TPipelineStatus>();
+    const auto now = FlowView->State->CurrentTimestamp;
+    const auto& execution = FlowView->State->ExecutionSpec;
+    const auto& streamIds = GetOrCrash(execution->ExtendedPipelineSpec->GetValue()->Computations, ConsumerId)->AllStreamIds;
+    TWindowObservations observations;
+    auto& nodes = observations.PartitionReports[ConsumerId];
+    for (int partitionIndex = 0; partitionIndex < 10; ++partitionIndex) {
+        auto& report = nodes.Current[TPartitionId(TGuid::Create())];
+        if (partitionIndex % 3 == 0) {
+            continue;
+        }
+        report = New<TJobStatus>();
+        report->StreamReports.reserve(partitionIndex % 2 == 0 ? 17 : 127);
+        for (const auto& streamId : streamIds) {
+            const auto offset = streamId == TimerStreamId ? 5 : 45;
+            auto& stream = report->StreamReports[streamId] = New<TStreamProgressReport>();
+            stream->SystemWatermark = TSystemTimestamp(offset + partitionIndex);
+            stream->EventWatermark = TSystemTimestamp(offset - 1 + partitionIndex);
+            stream->MinTriggerTimestamp = TSystemTimestamp(offset + 2 * partitionIndex);
+            if (partitionIndex % 2 == 0) {
+                stream->InflightMetrics->Count = partitionIndex;
+                stream->InflightMetrics->ByteSize = offset;
+                stream->InflightMetrics->UnavailableTimestamp = TSystemTimestamp(partitionIndex);
+            } else {
+                stream->InflightMetrics->ReadyCount = partitionIndex;
+                stream->InflightMetrics->IdleDuration = TDuration::Seconds(partitionIndex);
+                stream->InflightMetrics->LastIdleTimestamp = TSystemTimestamp(offset + partitionIndex);
+            }
+            stream->InflightMetrics->ProcessedBytesPerSec = partitionIndex == 1 ? 1e17 : offset;
+        }
+    }
+    auto& future = nodes.Future[TimerStreamId];
+    future.Metrics = New<TInflightMetrics>();
+    future.Metrics->Count = 17;
+    future.Metrics->ByteSize = 30;
+    future.Bounds.MinEventTimestamp = TSystemTimestamp(801);
+    future.Bounds.MinSystemTimestamp = TSystemTimestamp(853);
+
+    auto expected = New<TInflightMetrics>();
+    auto completed = MakeCompletedInflightMetrics();
+    for (const auto& [_, report] : nodes.Current) {
+        const auto& other = report ? GetOrCrash(report->StreamReports, TimerStreamId)->InflightMetrics : completed;
+        InPlaceMergeInflightMetrics(expected, other, EInflightMerge::Sum, /*allowPartial*/ true);
+    }
+    InPlaceMergeInflightMetrics(expected, future.Metrics, EInflightMerge::Sum, /*allowPartial*/ true);
+    auto publish = [&] {
+        FinalizeWindowStatus(FlowView, observations, MakeWindowProgress(), FlowView->State->Progress);
+        return GetOrCrash(FlowView->State->Progress->Streams, TStreamId("timers/timer"));
+    };
+    const auto timer = publish();
+    EXPECT_TRUE(NYTree::AreNodesEqual(NYTree::ConvertToNode(expected), NYTree::ConvertToNode(timer->InflightMetrics)));
+    EXPECT_EQ(timer->MinTriggerTimestamp, TSystemTimestamp(7));
+    EXPECT_EQ(timer->ReadyWatermark, TSystemTimestamp(7));
+    EXPECT_FALSE(timer->ReadyWatermarkUnknown);
+    const auto& spread = GetOrCrash(GetOrCrash(FlowView->EphemeralState->StreamTraverseDataMetrics, ConsumerId), TimerStreamId);
+    EXPECT_EQ(spread->SystemWatermarkMinMaxDifference, now.Underlying() - 6);
+    EXPECT_EQ(spread->EventWatermarkMinMaxDifference, now.Underlying() - 5);
+
+    nodes.Current.clear();
+    nodes.Future.clear();
+    const auto empty = publish();
+    EXPECT_TRUE(NYTree::AreNodesEqual(NYTree::ConvertToNode(New<TInflightMetrics>()), NYTree::ConvertToNode(empty->InflightMetrics)));
+    EXPECT_FALSE(empty->MinTriggerTimestamp);
+    EXPECT_EQ(empty->ReadyWatermark, now);
+    EXPECT_FALSE(empty->ReadyWatermarkUnknown);
+    EXPECT_EQ(timer->MinTriggerTimestamp, TSystemTimestamp(7));
+    EXPECT_EQ(timer->ReadyWatermark, TSystemTimestamp(7));
+
+    observations.PartitionReports.erase(ConsumerId);
+    FlowView->EphemeralState->TraverseUncoveredComputations.insert(ConsumerId);
+    FlowView->State->Progress->InputSystemWatermark = TSystemTimestamp(17);
+    const auto uncovered = publish();
+    EXPECT_EQ(uncovered->InflightMetrics, empty->InflightMetrics);
+    EXPECT_FALSE(uncovered->ReadyWatermark);
+    EXPECT_TRUE(uncovered->ReadyWatermarkUnknown);
+    EXPECT_EQ(FlowView->State->Progress->InputSystemWatermark, TSystemTimestamp(17));
 }
 
 TEST_F(TTimerReadyWatermarkTest, PartitionWithoutTriggerTimestampUsesSystemWatermark)
