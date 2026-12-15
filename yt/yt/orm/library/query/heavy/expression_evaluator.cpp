@@ -324,6 +324,7 @@ private:
             THROW_ERROR_EXCEPTION_UNLESS(rowBuffer, "A row buffer is required for string-like query results");
             rowBuffer->CaptureValue(&result);
         }
+
         return result;
     }
 

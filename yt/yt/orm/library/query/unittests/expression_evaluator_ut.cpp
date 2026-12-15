@@ -203,16 +203,16 @@ TEST(TExpressionEvaluatorTest, ThreadLocalFunctionState)
         EXPECT_EQ(result.Value().Data.Int64, expected);
     };
 
-    expectSum(evaluator, 1, 1);
+    expectSum(evaluator, /*input*/ 1, /*expected*/ 1);
     for (int iteration = 0; iteration < 2; ++iteration) {
         std::jthread thread([&] {
-            expectSum(evaluator, 10, 10);
-            expectSum(evaluator, 2, 12);
-            expectSum(otherEvaluator, 4, 4);
+            expectSum(evaluator, /*input*/ 10, /*expected*/ 10);
+            expectSum(evaluator, /*input*/ 2, /*expected*/ 12);
+            expectSum(otherEvaluator, /*input*/ 4, /*expected*/ 4);
         });
     }
-    expectSum(evaluator, 2, 3);
-    expectSum(otherEvaluator, 1, 1);
+    expectSum(evaluator, /*input*/ 2, /*expected*/ 3);
+    expectSum(otherEvaluator, /*input*/ 1, /*expected*/ 1);
 }
 
 TEST(TExpressionEvaluatorTest, ThreadLocalStringResultOutlivesWorker)
