@@ -475,6 +475,29 @@ func TestTestService(t *testing.T) {
 			require.Equal(t, io.EOF, err)
 		})
 
+		t.Run("Compression", func(t *testing.T) {
+			for _, codec := range []compression.CodecID{
+				compression.CodecIDSnappy,
+				compression.CodecIDZstd3,
+				compression.CodecIDBrotli6,
+			} {
+				t.Run(codec.String(), func(t *testing.T) {
+					stream := NewResponseStream(context.Background(), func(ctx context.Context, opt SendOption) error {
+						req := &testservice.TReqServerNotWriting{Sleep: ptr.Bool(false)}
+						return c.send(ctx, "ServerNotWriting", req, &testservice.TRspServerNotWriting{}, opt, WithResponseCodec(codec))
+					})
+					defer stream.Close()
+
+					block, err := stream.Next()
+					require.NoError(t, err)
+					require.Equal(t, "abacaba", string(block))
+
+					_, err = stream.Next()
+					require.Equal(t, io.EOF, err)
+				})
+			}
+		})
+
 		t.Run("Close", func(t *testing.T) {
 			stream := newStream("StreamingStatistics")
 
