@@ -828,9 +828,7 @@ public:
     void SetStatus(ui64 offerId, i64 status)
     {
         auto holder = GetMutableState(MakeKey(Format("offer_%v", offerId)));
-        TPayloadBuilder builder(holder->Get().Schema);
-        builder.Set(status, "status");
-        holder->Get().Payload = builder.Finish();
+        holder->Get().SetColumnValue("status", status);
     }
 
 private:

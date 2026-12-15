@@ -6,7 +6,6 @@
 #include <yt/yt/flow/library/cpp/common/input_context.h>
 #include <yt/yt/flow/library/cpp/common/message.h>
 #include <yt/yt/flow/library/cpp/common/output_collector.h>
-#include <yt/yt/flow/library/cpp/common/payload.h>
 
 #include <yt/yt/core/logging/log.h>
 
@@ -150,10 +149,7 @@ void TStateKeeper::ProcessMessage(
             .With("RequestId", response->RequestId);
         auto state = StateClient_.GetState(message->Key);
         i64 totalLength = state->GetColumnValue<std::optional<i64>>("total_length").value_or(0);
-        totalLength += response->Length;
-        TPayloadBuilder builder(state->Schema);
-        builder.Set(totalLength, "total_length");
-        state->Payload = builder.Finish();
+        state->SetColumnValue("total_length", totalLength + response->Length);
     } else {
         THROW_ERROR_EXCEPTION("Unexpected stream_id")
             .With("stream_id", message->StreamId);

@@ -137,9 +137,7 @@ public:
     {
         auto state = StateClient_.GetState(message->Key);
         i64 count = state->GetColumnValue<std::optional<i64>>("count").value_or(0);
-        TPayloadBuilder builder(state->Schema);
-        builder.Set(count + 1, "count");
-        state->Payload = builder.Finish();
+        state->SetColumnValue("count", count + 1);
     }
 
 private:
@@ -191,7 +189,13 @@ for (const auto& visit : input->GetVisits()) {
 
 ### TSimpleExternalStateManager
 
-`TSimpleExternalStateManager` is the standard implementation of an external state manager. It works with a single dynamic table whose keys match the `group_by_schema`. `GetState` returns an accessor over `TSimpleExternalState` with `Payload` and `Schema` fields; columns are retrieved and written via `GetColumn[Value]<T>` / `TPayloadBuilder` by name or index. State caching happens automatically via the shared [StateCache](#state-cache).
+`TSimpleExternalStateManager` works with a single dynamic table whose keys match `group_by_schema`. `GetState` returns an accessor to a `TSimpleExternalState` object. Flow automatically caches states in the shared [StateCache](#state-cache).
+
+Calling `state->SetColumnValue("count", count + 1)` increments the counter by one. All other columns retain their values. If you already have a `TUnversionedValue`, pass it to `state->SetColumn("count", value)`. You can specify a column by name or by its index in `state->Schema`. Both `GetColumnValue<T>` and `GetColumn` immediately return the new value.
+
+Use either the column methods or direct assignment to `state->Payload` to update the state. `Payload` holds the original row until you call `state->ConstructPayload()`. This method applies the pending changes to `Payload` and returns a reference to the updated row. Calling it again without further changes returns the same row.
+
+Flow calls `ConstructPayload()` automatically when saving the state. Calling `state->Clear()` clears both the row and any pending updates.
 
 You don’t need to register `TSimpleExternalStateManager` in `register.cpp` — it’s already registered in the Flow library itself.
 
