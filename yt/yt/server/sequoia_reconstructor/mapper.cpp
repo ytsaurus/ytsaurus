@@ -563,6 +563,8 @@ public:
         RunWithBootstrap(
             config->MasterConfigFile,
             config->SnapshotFile,
+            config->ChangelogFiles,
+            config->ConsistentState,
             [&] (TBootstrap* bootstrap) {
                 for (auto& cursor : *reader) {
                     auto jobConfig = getJobConfig(&cursor);

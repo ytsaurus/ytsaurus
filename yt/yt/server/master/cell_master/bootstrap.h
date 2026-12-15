@@ -64,6 +64,8 @@
 
 #include <yt/yt/ytlib/sequoia_client/public.h>
 
+#include <yt/yt/client/hydra/version.h>
+
 #include <yt/yt/core/concurrency/action_queue.h>
 
 #include <yt/yt/core/rpc/public.h>
@@ -185,7 +187,9 @@ public:
         ESerializationDumpMode dumpMode,
         TSerializationDumpScopeFilter dumpScopeFilter,
         bool checkInvariants);
-    void ReplayChangelogs(std::vector<std::string> changelogFileNames);
+    void ReplayChangelogs(
+        std::vector<std::string> changelogFileNames,
+        std::optional<NHydra::TReachableState> targetState = {});
     void FinishRecoveryDryRun();
     void BuildSnapshot();
     void FinishDryRun();
@@ -297,7 +301,9 @@ protected:
         ESerializationDumpMode dumpMode,
         TSerializationDumpScopeFilter dumpScopeFilter,
         bool checkInvariants);
-    void DoReplayChangelogs(const std::vector<std::string>& changelogFileNames);
+    void DoReplayChangelogs(
+        const std::vector<std::string>& changelogFileNames,
+        std::optional<NHydra::TReachableState> targetState);
     void DoFinishRecoveryDryRun();
     void DoBuildSnapshot();
     void DoFinishDryRun();
