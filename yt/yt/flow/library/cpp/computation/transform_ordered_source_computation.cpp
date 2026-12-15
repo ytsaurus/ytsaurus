@@ -117,6 +117,11 @@ void TTransformOrderedSourceComputation::ValidateSpec(const TComputationSpec& sp
     }
 }
 
+NTables::TFailedMessagesStore* TTransformOrderedSourceComputation::GetFailedMessagesStore() const
+{
+    return FailedMessagesStore_.Get();
+}
+
 TMessageId TTransformOrderedSourceComputation::GetMaxPersistedMessageIdExclusive()
 {
     return OrderedSource_->GetMaxPersistedMessageIdExclusive();
@@ -130,6 +135,7 @@ bool TTransformOrderedSourceComputation::HasPersistedKeyedOutput() const
 void TTransformOrderedSourceComputation::DoExecute(const IComputationRunContextPtr& context, TTraceContextGuard&& initTraceContextGuard)
 {
     YT_TLOG_INFO("Started DoExecute");
+
     YT_VERIFY(TimerStore_);
     YT_VERIFY(InputStore_);
     YT_VERIFY(OrderedSource_);
@@ -235,7 +241,10 @@ void TTransformOrderedSourceComputation::DoExecute(const IComputationRunContextP
         if (!sourceMessages.empty()) {
             TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Process"));
             auto metaSetter = CreateUniqueMetaSetter(GetSpec(), uniqueSeqNo, now, EventTimestampAssigner_);
-            auto outputCollector = New<TRootOutputCollector>(GetSpec(), metaSetter, /*supportsDistribute*/ true);
+            auto failureHandlerMode = GetContext()->FailureHandlerEnabled
+                ? TRootOutputCollector::EFailureHandlerMode::Enabled
+                : TRootOutputCollector::EFailureHandlerMode::Disabled;
+            auto outputCollector = New<TRootOutputCollector>(GetSpec(), metaSetter, /*supportsDistribute*/ true, failureHandlerMode);
             PreloadKeyStates(inputContext);
             OutputSystemTimestampProvider_ = HasReadDelays() ? TOutputSystemTimestampProvider{} : now;
             DoProcess(inputContext, outputCollector->SetParents(inputContext->GetMessages(), inputContext->GetTimers(), {}));
@@ -252,6 +261,7 @@ void TTransformOrderedSourceComputation::DoExecute(const IComputationRunContextP
                 heldRead.BatchCookies.push_back(std::move(sourceBatch.Cookie));
             }
 
+            heldRead.FailedMessages = std::move(processResult.FailedMessages);
             heldRead.EventTimestamp = GetReadDelayBatchTimestamp(processResult.OutputMessages);
             heldRead.OutputMessages = std::move(processResult.OutputMessages);
             heldRead.OutputMessagesDistribute = std::move(processResult.OutputMessagesDistribute);
@@ -285,6 +295,7 @@ void TTransformOrderedSourceComputation::DoExecute(const IComputationRunContextP
 
             OutputStore_->TryRegisterKeyedBatch(outputMessages, *GetContext()->Partition->SourceKey, /*persist*/ true);
             RegisterOutputMessages(context, outputMessages, *GetContext()->Partition->SourceKey);
+            RegisterFailedMessages(now, std::move(HeldRead_->FailedMessages));
 
             for (const auto& cookie : HeldRead_->BatchCookies) {
                 OrderedSource_->MarkPublished(cookie);

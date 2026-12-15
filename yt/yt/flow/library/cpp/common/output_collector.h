@@ -81,7 +81,7 @@ struct IOutputCollector
     void AddMessage(TMessage&& message, bool distribute);
 
     //! Saves the selected input message and its failure in the current epoch.
-    //! Requires an enabled failure handler and a native transform computation host.
+    //! Requires an enabled failure handler and a native transform or materialized source host.
     //! Does not undo previously emitted output, timers, or state changes.
     void AddFailedMessage(const TInputMessageConstPtr& message, const TError& reason);
 

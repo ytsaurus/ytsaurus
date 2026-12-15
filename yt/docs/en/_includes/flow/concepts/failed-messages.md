@@ -2,7 +2,7 @@
 
 If a message cannot be processed now and your application allows deferring its processing, save it with `output->AddFailedMessage(message, error)` and return from its handler. Flow writes it to the `<pipeline_path>/failed_messages` system table and continues processing other messages. This avoids repeated job failures caused by the same invalid data.
 
-The mechanism is available for C++ functions running under the `NYT::NFlow::TProcessFunctionComputation` adapter inside the worker. Source, Swift, [process function graphs](../../../flow/cpp/process-functions.md#function-graph), and companions are not supported yet.
+The mechanism is available for C++ functions running under the `NYT::NFlow::TProcessFunctionComputation` or materialized-source `NYT::NFlow::TProcessFunctionTransformOrderedSourceComputation` adapter inside the worker. Swift, [process function graphs](../../../flow/cpp/process-functions.md#function-graph), and companions are not supported yet.
 
 1. Enable failed-message capture at the root of the pipeline's [static spec](../../../flow/concepts/spec.md). It is disabled by default:
 
@@ -33,7 +33,7 @@ The mechanism is available for C++ functions running under the `NYT::NFlow::TPro
 
 Pass the original `message` received by `ProcessMessage`. Exceptions are not caught automatically: an unhandled exception still fails the epoch.
 
-Writes to `failed_messages` commit atomically with the epoch's state and outputs. After a successful commit, the failed input is considered processed; if the write fails, the epoch does not commit. The table stores the payload, stream spec version ID (`stream_spec_id`), key, message and stream IDs, event timestamp, and the supplied error in `diagnostic`. The payload schema is stored in the pipeline's persistent stream spec history and is identified by `stream_spec_id`. The `failed_at` field contains the batch time in milliseconds.
+Writes to `failed_messages` commit atomically with the epoch's state and outputs. After a successful commit, the failed input is considered processed; if the write fails, the epoch does not commit. The table stores the payload, key, message and stream IDs, event timestamp, and the supplied error in `diagnostic`. For Transform, `stream_spec_id` contains the stream spec version ID. For Source, this field is `null`. The `failed_at` field contains the time of the epoch in which Flow writes the failure, in milliseconds.
 
 `AddFailedMessage` does not undo earlier state changes, emitted messages, or timers. Validate the input before these actions if you need to defer them for a failed message.
 
@@ -41,7 +41,7 @@ Writes to `failed_messages` commit atomically with the epoch's state and outputs
 
 Before using either command on an existing pipeline, [migrate its internal tables](../../../flow/devops/vanilla/releases.md#yt-sync) to the current definitions, including creating and mounting `<pipeline_path>/repaired_messages`. This table is required for both repair and discard.
 
-The `yt flow repair-failed-message` and `yt flow discard-failed-message` commands repair and discard failed messages, respectively. For repair, the stream must still be an input of the specified computation in the currently applied spec. Discard also works for errors whose computation or stream has since been removed.
+The `yt flow repair-failed-message` and `yt flow discard-failed-message` commands repair and discard failed messages, respectively. For repair, the stream must still be an input of the specified computation in the currently applied spec. Discard also works for errors whose computation or stream has since been removed. In this version, repair is available for Transform messages. Use discard for Source messages.
 
 Replay is currently supported only for unbounded input streams. Do not submit repair requests for finite inputs: replay is not yet coordinated with downstream completion or the final KeyVisitor pass. After an input completes, a request may remain `Queued`. If the job is still processing another input, a repair may be marked `Repaired` even though the completed downstream branch will not process its output.
 
