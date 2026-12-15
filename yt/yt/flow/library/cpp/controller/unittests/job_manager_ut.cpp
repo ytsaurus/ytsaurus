@@ -350,6 +350,21 @@ public:
         JobManager = CreateJobManager(JobManagerContext, spec, dynamicSpec, FlowView->State->JobManagerState, /*authenticator*/ nullptr);
     }
 
+    TWindowProgressResult MakeWindowProgress() const
+    {
+        const auto& execution = FlowView->State->ExecutionSpec;
+        TWindowProgressResult result;
+        result.InputSystemWatermark = ZeroSystemTimestamp;
+        for (const auto& [computationId, spec] : execution->ExtendedPipelineSpec->GetValue()->Computations) {
+            for (const auto& streamId : spec->AllStreamIds) {
+                auto& status = result.Streams[computationId][streamId] = New<TStreamStatus>();
+                status->Progress->Epoch = execution->GetEpoch();
+                status->Progress->State = EStreamState::Completed;
+            }
+        }
+        return result;
+    }
+
     void SetUp() override
     {
         TCapturingResourceController::Reset();
@@ -1760,6 +1775,7 @@ public:
         producerSpec->InputStreamIds.clear();
         producerSpec->KeyVisitorStreams["source"] = New<TKeyVisitorStreamSpec>();
         producerSpec->OutputStreamIds.insert("stream");
+        producerSpec->StreamsDependency["stream"] = {"source"};
         spec->Computations["producer"] = std::move(producerSpec);
 
         auto consumerSpec = CreateGenericComputationSpec<TSimpleComputation>();
@@ -1789,6 +1805,24 @@ public:
         FlowView->State->CurrentTimestamp = TSystemTimestamp(1000);
         FlowView->State->StartMutation();
         JobManager->DoPartitioning(FlowView);
+    }
+
+    std::vector<TPartitionId> CreateJobsForPartitions()
+    {
+        const auto& layout = FlowView->State->ExecutionSpec->Layout;
+        std::vector<TPartitionId> ids;
+        for (const auto& [partitionId, _] : layout->Partitions) {
+            ids.push_back(partitionId);
+        }
+        for (const auto& partitionId : ids) {
+            auto job = New<TJob>();
+            job->JobId = TJobId(TGuid::Create());
+            job->PartitionId = partitionId;
+            layout->CreateJob(job);
+        }
+        FlowView->State->CommitMutation();
+        FlowView->State->StartMutation();
+        return ids;
     }
 
     void SetPartitionTraverseData(
@@ -1885,23 +1919,90 @@ TEST_F(TInputSystemWatermarkTest, RestoresConsumerWatermarksFromTraverseBeforeFi
     EXPECT_EQ(state->Progress->InputSystemWatermark, TSystemTimestamp(100));
 }
 
+TEST_F(TInputSystemWatermarkTest, DrainRequiresEverySourceToSuspendAndEveryOutputToEmpty)
+{
+    auto spec = New<TPipelineSpec>();
+    spec->ExperimentalProgressMode = EProgressMode::InflightWindows;
+    auto& producer = spec->Computations["producer"] = CreateGenericComputationSpec<TSimpleComputation>();
+    producer->InputStreamIds.clear();
+    producer->SourceStreams["input"] = New<TSourceSpec>();
+    producer->SourceStreams["input"]->SourceClassName = TypeName<TFailingFutureSource>();
+    producer->OutputStreamIds = {"output"};
+    producer->StreamsDependency["output"] = {"input"};
+    auto dynamicSpec = New<TDynamicPipelineSpec>();
+    dynamicSpec->JobManager->AsyncBalancing = false;
+    dynamicSpec->Computations["producer"] = New<TDynamicComputationSpec>();
+    dynamicSpec->Computations["producer"]->Parameters->AddChild("desired_partition_count", NYTree::ConvertToNode(2u));
+    Prepare(spec, dynamicSpec);
+
+    // A future source partition can be suspended while it still has unread data.
+    TFutureStreamInflight future;
+    future.Bounds.Suspended = true;
+    TFailingFutureSourceController::LastInitialized.Lock()->FutureInflight = std::move(future);
+    FlowView->State->CurrentTimestamp = TSystemTimestamp(1000);
+    FlowView->State->StartMutation();
+    JobManager->DoPartitioning(FlowView);
+    const auto& execution = FlowView->State->ExecutionSpec;
+    const auto& layout = execution->Layout;
+    const auto ids = CreateJobsForPartitions();
+    ASSERT_GT(ids.size(), 1u);
+    const auto first = ids.front();
+    auto publish = [&] (bool suspended, bool empty) {
+        TJobInflightPoints batch;
+        for (const auto& [partitionId, partition] : layout->Partitions) {
+            if (partition->State == EPartitionState::Completed) {
+                continue;
+            }
+            auto& feedback = FlowView->Feedback->PartitionJobStatuses[partitionId] = New<TPartitionJobStatus>();
+            feedback->CurrentJobId = partition->CurrentJobId;
+            feedback->CurrentJobStatusUpdateTime = TInstant::Now();
+            auto& report = feedback->CurrentJobStatus = New<TJobStatus>();
+            report->JobId = *partition->CurrentJobId;
+            report->Epoch = execution->GetEpoch();
+            auto& input = report->StreamReports["input"] = New<TStreamProgressReport>();
+            input->SystemWatermark = TSystemTimestamp(900);
+            input->EventWatermark = TSystemTimestamp(800);
+            report->StreamReports["output"] = New<TStreamProgressReport>();
+            auto point = New<TInflightPoint>();
+            point->Epoch = report->Epoch;
+            point->CommitTimestamp = NTransactionClient::TTimestamp(JobManagerContext->TimeProvider->GenerateSeqNo());
+            point->Bounds["input"].Empty = partitionId == first;
+            point->Bounds["input"].Suspended = partitionId != first || suspended;
+            point->Bounds["output"].Empty = partitionId != first || empty;
+            report->InflightHistory = {point};
+            AppendPendingInflightPoints(&batch[report->JobId], {point});
+        }
+        JobManager->AggregateTraverseData(FlowView, batch);
+        JobManager->Commit(FlowView);
+        return JobManager->CheckPipelineStopped(FlowView);
+    };
+
+    EXPECT_FALSE(publish(/*suspended*/ false, /*empty*/ true));
+    EXPECT_TRUE(publish(/*suspended*/ true, /*empty*/ true));
+    EXPECT_FALSE(publish(/*suspended*/ true, /*empty*/ false));
+    EXPECT_TRUE(publish(/*suspended*/ true, /*empty*/ true));
+
+    // A future partition with no timestamp contributes the current time, as in Traverse.
+    const auto& spread = GetOrCrash(FlowView->EphemeralState->StreamTraverseDataMetrics["producer"], TStreamId("input"));
+    EXPECT_EQ(spread->SystemWatermarkMinMaxDifference, 100);
+    EXPECT_EQ(spread->EventWatermarkMinMaxDifference, 200);
+
+    for (const auto& partitionId : ids) {
+        layout->UpdatePartition(partitionId, EPartitionState::Completed, execution->GetEpoch(), TInstant::Now());
+    }
+    FlowView->State->CommitMutation();
+    FlowView->State->StartMutation();
+    EXPECT_TRUE(publish(/*suspended*/ true, /*empty*/ true));
+    EXPECT_EQ(FlowView->State->Progress->UnitedSourceStream->Progress->State, EStreamState::Drained);
+    EXPECT_FALSE(FlowView->State->Progress->UnitedSourceStream->Bounds.Empty);
+}
+
 TEST_F(TInputSystemWatermarkTest, PublishesCommitPointsWithIndependentPartitionTimes)
 {
     PreparePipeline(/*windowWatermarks*/ true);
     const auto& execution = FlowView->State->ExecutionSpec;
     const auto& layout = execution->Layout;
-    std::vector<TPartitionId> ids;
-    for (const auto& [partitionId, _] : layout->Partitions) {
-        ids.push_back(partitionId);
-    }
-    for (const auto& partitionId : ids) {
-        auto job = New<TJob>();
-        job->JobId = TJobId(TGuid::Create());
-        job->PartitionId = partitionId;
-        layout->CreateJob(job);
-    }
-    FlowView->State->CommitMutation();
-    FlowView->State->StartMutation();
+    const auto ids = CreateJobsForPartitions();
     const auto epoch = execution->GetEpoch();
     for (const auto& [partitionId, partition] : layout->Partitions) {
         auto feedback = New<TPartitionJobStatus>();
@@ -1955,8 +2056,8 @@ TEST_F(TInputSystemWatermarkTest, PublishesCommitPointsWithIndependentPartitionT
         for (const auto& localId : GetOrCrash(execution->ExtendedPipelineSpec->GetValue()->Computations, computation)->AllStreamIds) {
             auto& bounds = point->Bounds[localId];
             bounds.MinEventTimestamp = TSystemTimestamp(event);
-            bounds.Empty = streamState == EStreamState::Completed;
-            bounds.Suspended = streamState == EStreamState::Drained;
+            bounds.Empty = streamState == EStreamState::Completed || (streamState == EStreamState::Drained && localId == TStreamId("stream"));
+            bounds.Suspended = streamState >= EStreamState::Drained && localId == TStreamId("source");
         }
         batch[*GetOrCrash(layout->Partitions, partitionId)->CurrentJobId].push_back({std::move(point)});
     };
@@ -2044,6 +2145,14 @@ TEST_F(TInputSystemWatermarkTest, PublishesCommitPointsWithIndependentPartitionT
     clock->Now = 1300;
     add("slow", 1, 40, 200);
     EXPECT_EQ(publish()->GetEventWatermark("slow_result"), TSystemTimestamp(15));
+    EXPECT_EQ(FlowView->State->Progress->UnitedOutputStream->Time, timestamp(40, 17));
+    EXPECT_EQ(FlowView->State->Progress->UnitedTimerStream->Time, NTransactionClient::NullTimestamp);
+    const auto& nodes = FlowView->State->TraverseData->Computations;
+    auto inputWatermark = [&] (const TComputationId& id) {
+        return GetOrCrash(GetOrCrash(nodes, id)->Streams, TStreamId("stream"))->EventWatermark;
+    };
+    EXPECT_EQ(inputWatermark("consumer"), TSystemTimestamp(101));
+    EXPECT_EQ(inputWatermark("slow"), TSystemTimestamp(15));
     EXPECT_EQ(FlowView->State->Progress->InputSystemWatermark, TSystemTimestamp(40));
 
     add("slow", 0, 110, 200);
@@ -2057,16 +2166,49 @@ TEST_F(TInputSystemWatermarkTest, PublishesCommitPointsWithIndependentPartitionT
     EXPECT_EQ(FlowView->State->Progress->InputSystemWatermark, TSystemTimestamp(110));
 
     // On a persistence retry the same owner reports another empty commit in the same epoch.
-    auto retryView = FlowView->CopyPtr();
-    retryView->State = FlowView->State->Clone();
-    retryView->State->StartMutation();
-    JobManager->AggregateTraverseData(retryView, {});
+    auto prepareRetry = [&] {
+        auto retryView = FlowView->CopyPtr();
+        retryView->State = FlowView->State->Clone();
+        retryView->State->StartMutation();
+        JobManager->AggregateTraverseData(retryView, {});
+    };
+    prepareRetry();
     auto& fresh = GetOrCrash(FlowView->Feedback->PartitionJobStatuses, firstProducer)->CurrentJobStatus;
     fresh = CloneYsonStruct(fresh);
     fresh->InflightHistory.back()->CommitTimestamp = timestamp(112, 17);
     publish();
     EXPECT_EQ(GetOrCrash(FlowView->State->Progress->Streams, TStreamId("result"))->Progress->State, EStreamState::Drained);
     EXPECT_EQ(FlowView->State->Progress->InputSystemWatermark, TSystemTimestamp(110));
+
+    add("slow", 0, 115, 200, EStreamState::Completed);
+    add("slow", 1, 115, 200, EStreamState::Completed);
+    publish();
+    ASSERT_TRUE(JobManager->CheckPipelineStopped(FlowView));
+
+    // A new record revokes the old empty output all the way through the consumer input.
+    prepareRetry();
+    fresh = CloneYsonStruct(fresh);
+    fresh->InflightHistory.back()->CommitTimestamp = timestamp(116, 17);
+    fresh->InflightHistory.back()->Bounds["stream"].Empty = false;
+    publish();
+    EXPECT_FALSE(JobManager->CheckPipelineStopped(FlowView));
+    EXPECT_EQ(GetOrCrash(FlowView->State->Progress->Streams, TStreamId("result"))->Progress->State, EStreamState::Active);
+
+    add("producer", 0, 117, 101, EStreamState::Completed);
+    publish();
+    ASSERT_TRUE(JobManager->CheckPipelineStopped(FlowView));
+
+    // A fresh report without a point revokes drain even if the attempt being retried had complete coverage.
+    prepareRetry();
+    auto withPoint = fresh;
+    fresh = CloneYsonStruct(fresh);
+    fresh->InflightHistory.clear();
+    publish();
+    EXPECT_FALSE(JobManager->CheckPipelineStopped(FlowView));
+
+    fresh = std::move(withPoint);
+    publish();
+    EXPECT_TRUE(JobManager->CheckPipelineStopped(FlowView));
 
     const auto& completed = GetOrCrash(partitions, TComputationId("producer")).front();
     layout->UpdatePartition(completed, EPartitionState::Completed, epoch, TInstant::Now());
@@ -2100,16 +2242,28 @@ TEST_F(TInputSystemWatermarkTest, AddsWorkInFuturePartitionsToPublishedMetrics)
     future.Metrics->ByteSize = 180;
 
     auto publish = [&] {
-        FinalizeWindowStatus(FlowView, observations, ZeroSystemTimestamp);
-        return GetOrCrash(FlowView->State->Progress->Streams, stream)->InflightMetrics;
+        auto result = MakeWindowProgress();
+        const auto metrics = GetOrCrash(GetOrCrash(result.Streams, producer), stream)->InflightMetrics;
+        FinalizeWindowStatus(FlowView, observations, result, FlowView->State->Progress);
+        EXPECT_EQ(GetOrCrash(FlowView->State->Progress->Streams, stream)->InflightMetrics, metrics);
+        return metrics;
     };
-    auto metrics = publish();
+    const auto metrics = publish();
     EXPECT_EQ(metrics->Count, 8);
     EXPECT_EQ(metrics->ByteSize, 300);
+    EXPECT_EQ(FlowView->State->Progress->UnitedStream->InflightMetrics->Count, 8);
+    for (const auto& id : {TComputationId("consumer"), TComputationId("slow")}) {
+        const auto& node = GetOrCrash(FlowView->State->TraverseData->Computations, id);
+        const auto& input = GetOrCrash(node->Streams, stream)->InflightMetrics;
+        EXPECT_EQ(input->Count, 8);
+        EXPECT_EQ(input->ByteSize, 300);
+    }
     reports.Future.clear();
-    metrics = publish();
-    EXPECT_EQ(metrics->Count, 3);
-    EXPECT_EQ(metrics->ByteSize, 120);
+    const auto updated = publish();
+    EXPECT_EQ(updated->Count, 3);
+    EXPECT_EQ(updated->ByteSize, 120);
+    EXPECT_EQ(metrics->Count, 8);
+    EXPECT_EQ(metrics->ByteSize, 300);
 }
 
 class TWindowHistoryTest
@@ -2156,6 +2310,25 @@ protected:
                 point->Bounds[stream].MinEventTimestamp = TSystemTimestamp(second);
             }
             AppendPendingInflightPoints(&Batch_[job], {point});
+        }
+    }
+
+    void GrowProducer(int count)
+    {
+        const auto& layout = FlowView->State->ExecutionSpec->Layout;
+        auto& jobs = GetOrCrash(Jobs_, TComputationId("producer"));
+        while (std::ssize(jobs) < count) {
+            auto partition = New<TPartition>();
+            partition->PartitionId = TPartitionId(TGuid::Create());
+            partition->ComputationId = TComputationId("producer");
+            partition->State = EPartitionState::Executing;
+            partition->StateTimestamp = TInstant::Seconds(1);
+            layout->CreatePartition(partition);
+            auto job = New<TJob>();
+            job->JobId = TJobId(TGuid::Create());
+            job->PartitionId = partition->PartitionId;
+            layout->CreateJob(job);
+            jobs.push_back(job->JobId);
         }
     }
 
@@ -2567,6 +2740,82 @@ TEST_F(TWindowHistoryTest, ReplacesOnlyTheCommittingPartitionInHistoricalMinima)
     // A missing event bound is capped by that owner's physical commit time.
     EXPECT_EQ(QueryProducerFromSlowSubscriber(25)->EventWatermark, TSystemTimestamp(20));
     EXPECT_EQ(QueryProducerFromSlowSubscriber(40)->EventWatermark, TSystemTimestamp(40));
+}
+
+TEST_F(TWindowHistoryTest, DenseArchiveMatchesStreamBoundsAcrossMapLayouts)
+{
+    const TComputationId producer("producer");
+    const auto& jobs = GetOrCrash(Jobs_, producer);
+    ASSERT_EQ(2u, jobs.size());
+
+    for (ui64 second : {20, 40, 60}) {
+        AddCommit(producer, second);
+        for (int owner = 0; owner < std::ssize(jobs); ++owner) {
+            auto& bounds = Batch_[jobs[owner]].back().Point->Bounds;
+            if (owner == 1) {
+                bounds.reserve(128);
+            }
+            GetOrCrash(bounds, TStreamId("stream")).MinEventTimestamp =
+                TSystemTimestamp(second - (owner == 1 ? 7 : 3));
+        }
+    }
+    Process(65);
+    EXPECT_EQ(TSystemTimestamp(13), QueryProducerFromSlowSubscriber(20)->EventWatermark);
+    EXPECT_EQ(TSystemTimestamp(33), QueryProducerFromSlowSubscriber(40)->EventWatermark);
+    EXPECT_EQ(TSystemTimestamp(53), QueryProducerFromSlowSubscriber(60)->EventWatermark);
+}
+
+TEST_F(TWindowHistoryTest, DenseArchiveRetainsMinimaFromDifferentOwners)
+{
+    const TComputationId producer("producer");
+    const auto& execution = FlowView->State->ExecutionSpec;
+    auto spec = CloneYsonStruct(execution->PipelineSpec->GetValue());
+    GetOrCrash(spec->Computations, producer)->OutputStreamIds.insert("output0");
+    const auto extended = BuildExtendedPipelineSpec(spec);
+    execution->PipelineSpec->TrySetValue(spec, TestVersionProvider());
+    execution->ExtendedPipelineSpec->TrySetValue(extended, TestVersionProvider());
+    Tracker_.emplace(*spec, *extended);
+
+    const auto& jobs = GetOrCrash(Jobs_, producer);
+    ASSERT_EQ(2u, jobs.size());
+    auto lastBounds = [&] (TJobId jobId, const TStreamId& streamId) -> TStreamInflightBounds& {
+        return GetOrCrash(GetOrCrash(Batch_, jobId).back().Point->Bounds, streamId);
+    };
+
+    AddCommit(producer, 20);
+    lastBounds(jobs.front(), "stream").MinEventTimestamp = TSystemTimestamp(13);
+    AddCommit(producer, 40);
+    lastBounds(jobs.back(), "stream").MinEventTimestamp = TSystemTimestamp(31);
+    lastBounds(jobs.front(), "stream").MinSystemTimestamp = TSystemTimestamp(17);
+    lastBounds(jobs.back(), "stream").MinSystemTimestamp = TSystemTimestamp(11);
+    lastBounds(jobs.front(), "output0").MinSystemTimestamp = TSystemTimestamp(10);
+    lastBounds(jobs.back(), "output0").MinSystemTimestamp = TSystemTimestamp(18);
+
+    const auto current = Process(45);
+    const auto& streams = GetOrCrash(current.Streams, producer);
+    EXPECT_EQ(TSystemTimestamp(11), GetOrCrash(streams, TStreamId("stream"))->Progress->SystemWatermark);
+    EXPECT_EQ(TSystemTimestamp(10), GetOrCrash(streams, TStreamId("output0"))->Progress->SystemWatermark);
+    EXPECT_EQ(TSystemTimestamp(13), QueryProducerFromSlowSubscriber(20)->EventWatermark);
+    EXPECT_EQ(TSystemTimestamp(31), QueryProducerFromSlowSubscriber(40)->EventWatermark);
+}
+
+TEST_F(TWindowHistoryTest, DenseArchiveIncludesTheLastCommitInAPartialGroup)
+{
+    const TComputationId producer("producer");
+    GrowProducer(7);
+    const auto& jobs = GetOrCrash(Jobs_, producer);
+    AddCommit(producer, 100);
+    AddCommit("slow", 100);
+    Process(101);
+
+    AddCommit(producer, 200);
+    for (int index = 0; index < std::ssize(jobs); ++index) {
+        Batch_[jobs[index]].back().Point->CommitTimestamp = NTransactionClient::TimestampFromUnixTime(200 + index);
+    }
+    Process(207);
+
+    EXPECT_EQ(QueryProducerFromSlowSubscriber(205)->EventWatermark, TSystemTimestamp(100));
+    EXPECT_EQ(QueryProducerFromSlowSubscriber(206)->EventWatermark, TSystemTimestamp(200));
 }
 
 TEST_F(TWindowHistoryTest, KeepsHistoricalBoundsWhenResumingIndexedUpdates)
@@ -3158,6 +3407,16 @@ TEST_F(TInputSystemWatermarkTest, SourceCoverageAfterOwnerChangeAndKeyDiscovery)
     changed = process(110);
     EXPECT_EQ(GetOrCrash(changed, queue)->Progress->EventWatermark, TSystemTimestamp(65));
     EXPECT_EQ(GetOrCrash(changed, output)->Progress->EventWatermark, TSystemTimestamp(65));
+
+    // Even an entirely empty source must acknowledge suspension in this epoch.
+    observed.FutureBounds.clear();
+    for (auto job : {replacement, secondJob}) {
+        addPoint(job, 115);
+        auto& bounds = GetOrCrash(observed.JobReports, job)->InflightHistory.back()->Bounds;
+        bounds[queue].Empty = true;
+        bounds[output].Empty = true;
+    }
+    EXPECT_EQ(GetOrCrash(process(120), output)->Progress->State, EStreamState::Active);
 }
 
 TEST_F(TInputSystemWatermarkTest, AdvancesWithMixedOlderEpochs)
@@ -3456,7 +3715,7 @@ TEST_F(TTimerReadyWatermarkTest, WindowReportsResolveEachPartitionBeforeMergingT
     add(100, 2000);
     add(500, 700);
 
-    FinalizeWindowStatus(FlowView, observations, ZeroSystemTimestamp);
+    FinalizeWindowStatus(FlowView, observations, MakeWindowProgress(), FlowView->State->Progress);
     const auto& timer = GetOrCrash(FlowView->State->Progress->Streams, TStreamId("timers/timer"));
     EXPECT_EQ(timer->ReadyWatermark, TSystemTimestamp(700));
     EXPECT_EQ(timer->MinTriggerTimestamp, TSystemTimestamp(700));

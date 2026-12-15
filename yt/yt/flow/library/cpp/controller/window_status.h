@@ -10,15 +10,6 @@ namespace NYT::NFlow::NController {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-struct TCurrentStreamState
-{
-    bool Empty = true;
-    bool Suspended = true;
-    bool EmptyOrSuspended = true;
-
-    void Add(const TStreamInflightBounds& bounds);
-};
-
 struct TPartitionProgressReports
 {
     //! A completed partition is present with a null report.
@@ -31,7 +22,8 @@ struct TWindowObservations
 {
     THashMap<TComputationId, TComputationProgressObservation> Computations;
     THashMap<TComputationId, TPartitionProgressReports> PartitionReports;
-    THashMap<TComputationId, THashMap<TStreamId, TCurrentStreamState>> LocalStates;
+    //! Fresh bounds still constrain drain when the sampled reports are reused on retry.
+    THashMap<TComputationId, TStreamBoundsMap> LocalBounds;
 };
 
 TWindowObservations CollectWindowObservations(
@@ -51,7 +43,8 @@ std::optional<TSystemTimestamp> GetWindowReadAlignmentWatermark(
 void FinalizeWindowStatus(
     const TFlowViewPtr& view,
     const TWindowObservations& observations,
-    TSystemTimestamp previousInputWatermark);
+    const TWindowProgressResult& result,
+    const TPipelineStatusPtr& previous);
 
 ////////////////////////////////////////////////////////////////////////////////
 

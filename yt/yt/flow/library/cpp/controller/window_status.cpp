@@ -10,17 +10,9 @@
 #include <yt/yt/core/misc/collection_helpers.h>
 
 #include <algorithm>
+#include <ranges>
 
 namespace NYT::NFlow::NController {
-
-////////////////////////////////////////////////////////////////////////////////
-
-void TCurrentStreamState::Add(const TStreamInflightBounds& bounds)
-{
-    Empty &= bounds.Empty;
-    Suspended &= bounds.Suspended;
-    EmptyOrSuspended &= bounds.Empty || bounds.Suspended;
-}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -35,7 +27,15 @@ TWindowObservations CollectWindowObservations(
     const auto minUpdate = TInstant::Now() - execution->DynamicPipelineSpec->GetValue()->JobManager->LostJobTimeout;
     auto& uncovered = view->EphemeralState->TraverseUncoveredComputations;
     uncovered.clear();
+    if (execution->Layout->GetUpdated()) {
+        for (const auto& [computationId, _] : computations) {
+            uncovered.insert(computationId);
+        }
+        return {};
+    }
+
     THashSet<TComputationId> olderReports;
+    const auto completed = MakeCompletedInflightBounds();
     TWindowObservations result;
     for (const auto& [partitionId, partition] : execution->Layout->Partitions) {
         const auto& computation = partition->ComputationId;
@@ -72,20 +72,23 @@ TWindowObservations CollectWindowObservations(
         if (status->Epoch != epoch || report->Epoch != epoch || (point && point->Epoch != epoch)) {
             olderReports.insert(computation);
         }
-        result.Computations[computation].JobReports.emplace(status->JobId, report);
+        auto& current = result.Computations[computation];
+        current.HasCurrentPoints &= point && point->Epoch == epoch && report->Epoch == epoch;
+        current.JobReports.emplace(status->JobId, report);
         if (point) {
+            auto& local = result.LocalBounds[computation];
             for (const auto& [streamId, bounds] : point->Bounds) {
-                result.LocalStates[computation][streamId].Add(bounds);
+                auto& aggregate = local.try_emplace(streamId, completed).first->second;
+                MergeInflightBounds(&aggregate, bounds);
             }
         }
         result.PartitionReports[computation].Current.emplace(partitionId, report);
     }
-    for (const auto& [computationId, _] : computations) {
-        auto& nodes = result.PartitionReports[computationId];
-        if (execution->Layout->GetUpdated() || uncovered.contains(computationId)) {
-            uncovered.insert(computationId);
+    for (const auto& [computationId, spec] : computations) {
+        if (uncovered.contains(computationId)) {
             continue;
         }
+        auto& nodes = result.PartitionReports[computationId];
         try {
             const auto partitions = GetKeys(nodes.Current);
             auto snapshot = coordinator->ObserveProgress(computationId, partitions, view);
@@ -94,14 +97,25 @@ TWindowObservations CollectWindowObservations(
                 continue;
             }
             auto& observation = result.Computations[computationId];
+            if (!observation.HasCurrentPoints) {
+                for (const auto& stream : spec->AllStreamIds) {
+                    result.LocalBounds[computationId][stream] = TStreamInflightBounds{};
+                }
+            }
             auto& source = snapshot.SourceProgress
                 .ValueOrThrow();
             observation.Groups = std::move(source.Groups);
             nodes.Future = std::move(source.FuturePartitions);
             nodes.ReadAlignmentExcludedKeys = std::move(source.ReadAlignmentExcludedKeys);
+            const auto& sources = GetOrCrash(execution->PipelineSpec->GetValue()->Computations, computationId)->SourceStreams;
             for (const auto& [streamId, future] : nodes.Future) {
+                // Use the coordinator's output projection only in the absence of local reports.
+                if (!observation.JobReports.empty() && !sources.contains(streamId)) {
+                    continue;
+                }
                 observation.FutureBounds.emplace(streamId, future.Bounds);
-                result.LocalStates[computationId][streamId].Add(future.Bounds);
+                auto& aggregate = result.LocalBounds[computationId].try_emplace(streamId, completed).first->second;
+                MergeInflightBounds(&aggregate, future.Bounds);
             }
         } catch (const std::exception& ex) {
             YT_TLOG_EVENT(PublicControllerLogger, NLogging::ELogLevel::Warning, "Failed to collect progress coverage")
@@ -117,7 +131,7 @@ TWindowObservations CollectWindowObservations(
     uncovered.insert(olderReports.begin(), olderReports.end());
     for (const auto& computationId : uncovered) {
         result.PartitionReports.erase(computationId);
-        result.LocalStates.erase(computationId);
+        result.LocalBounds.erase(computationId);
     }
     return result;
 }
@@ -211,79 +225,6 @@ struct TWatermarkRange
     }
 };
 
-void ClampWindowStates(const TFlowViewPtr& view, const TWindowObservations& observations)
-{
-    struct TNode
-    {
-        TCurrentStreamState Local;
-        std::vector<TStreamStatus*> Parents;
-        bool Resolved = false;
-    };
-
-    const auto& execution = view->State->ExecutionSpec;
-    const auto& pipeline = view->State->Progress;
-    const auto& extended = execution->ExtendedPipelineSpec->GetValue();
-    THashMap<TStreamStatus*, TNode> nodes;
-    for (const auto& [computationId, spec] : execution->PipelineSpec->GetValue()->Computations) {
-        auto getStatus = [&] (const TStreamId& localId) {
-            auto& status = spec->InputStreamIds.contains(localId)
-                ? pipeline->ConsumerInputs[computationId][localId]
-                : pipeline->Streams[MakeGlobalStreamId(computationId, localId, spec)];
-            if (!status) {
-                status = New<TStreamStatus>();
-            }
-            return status.Get();
-        };
-        for (const auto& localId : GetOrCrash(extended->Computations, computationId)->AllStreamIds) {
-            auto* status = getStatus(localId);
-            auto& node = nodes[status];
-            if (status->Progress->Epoch != execution->GetEpoch() ||
-                (!observations.PartitionReports.contains(computationId) && !observations.LocalStates.contains(computationId)))
-            {
-                status->Progress->State = EStreamState::Active;
-            } else if (const auto* states = observations.LocalStates.FindPtr(computationId)) {
-                node.Local = GetOrDefault(*states, localId, TCurrentStreamState{});
-            }
-            if (spec->InputStreamIds.contains(localId)) {
-                auto& producer = pipeline->Streams[localId];
-                if (!producer) {
-                    producer = New<TStreamStatus>();
-                }
-                node.Parents.push_back(producer.Get());
-            }
-            for (const auto& parentId : GetOrDefault(spec->StreamsDependency, localId, {})) {
-                if (parentId == localId && spec->AllowTimerSelfDependency && spec->TimerStreams.contains(localId)) {
-                    continue;
-                }
-                node.Parents.push_back(getStatus(parentId));
-            }
-        }
-    }
-
-    auto resolve = [&] (auto& self, TStreamStatus* status) -> EStreamState {
-        auto& node = GetOrCrash(nodes, status);
-        auto& state = status->Progress->State;
-        if (!node.Resolved) {
-            auto upstream = EStreamState::Completed;
-            for (auto* parent : node.Parents) {
-                upstream = std::min(upstream, self(self, parent));
-            }
-            auto limit = EStreamState::Active;
-            if (node.Local.Empty && upstream == EStreamState::Completed) {
-                limit = EStreamState::Completed;
-            } else if (node.Local.Suspended || (node.Local.EmptyOrSuspended && upstream >= EStreamState::Drained)) {
-                limit = EStreamState::Drained;
-            }
-            state = std::min(state, limit);
-            node.Resolved = true;
-        }
-        return state;
-    };
-    for (const auto& [status, _] : nodes) {
-        resolve(resolve, status);
-    }
-}
-
 TStreamTraverseDataPtr ProjectStreamStatus(const TStreamStatusPtr& status)
 {
     auto result = New<TStreamTraverseData>();
@@ -305,18 +246,19 @@ void MergeMinTriggerTimestamp(std::optional<TSystemTimestamp>* current, std::opt
     }
 }
 
-TStreamStatusPtr MergeStatuses(const std::vector<TStreamStatusPtr>& streams, i64 epoch, TSystemTimestamp now)
+TStreamStatusPtr MergeStatuses(const auto& streams, i64 epoch, TSystemTimestamp now)
 {
     auto result = New<TStreamStatus>();
     result->Progress->Epoch = epoch;
     result->Progress->State = EStreamState::Completed;
     result->Progress->SystemWatermark = now;
     result->Progress->EventWatermark = now;
-    result->Bounds.Empty = true;
-    result->Bounds.Suspended = true;
+    result->Bounds = MakeCompletedInflightBounds();
+    result->Time = streams.empty() ? NTransactionClient::NullTimestamp : (*streams.begin())->Time;
     auto ready = now;
     bool hasReady = false;
     for (const auto& stream : streams) {
+        result->Time = std::min(result->Time, stream->Time);
         const auto& progress = stream->Progress;
         result->Progress->Epoch = std::min(result->Progress->Epoch, progress->Epoch);
         result->Progress->State = std::min(result->Progress->State, progress->State);
@@ -329,11 +271,6 @@ TStreamStatusPtr MergeStatuses(const std::vector<TStreamStatusPtr>& streams, i64
         hasReady |= stream->ReadyWatermark.has_value();
         result->ReadyWatermarkUnknown |= stream->ReadyWatermarkUnknown;
     }
-    if (!streams.empty()) {
-        result->Time = (*std::ranges::min_element(streams, {}, [] (const auto& stream) {
-            return stream->Time;
-        }))->Time;
-    }
     if (hasReady && !result->ReadyWatermarkUnknown) {
         result->ReadyWatermark = ready;
     }
@@ -345,13 +282,17 @@ TStreamStatusPtr MergeStatuses(const std::vector<TStreamStatusPtr>& streams, i64
 void FinalizeWindowStatus(
     const TFlowViewPtr& view,
     const TWindowObservations& observations,
-    TSystemTimestamp previousInputWatermark)
+    const TWindowProgressResult& result,
+    const TPipelineStatusPtr& previous)
 {
     const auto& execution = view->State->ExecutionSpec;
-    const auto& pipeline = view->State->Progress;
     const auto& projection = view->State->TraverseData;
+    const auto previousInputWatermark = previous ? previous->InputSystemWatermark : projection->InputSystemWatermark;
     const auto epoch = execution->GetEpoch();
     const auto now = view->State->CurrentTimestamp;
+
+    auto pipeline = New<TPipelineStatus>();
+    pipeline->Epoch = epoch;
 
     std::vector<TStreamStatusPtr> sources;
     std::vector<TStreamStatusPtr> timers;
@@ -359,30 +300,27 @@ void FinalizeWindowStatus(
     std::vector<TStreamStatusPtr> outputs;
     const auto completedMetrics = MakeCompletedInflightMetrics();
     const bool gcCovered = !execution->Layout->GetUpdated() && view->EphemeralState->TraverseUncoveredComputations.empty();
-    ClampWindowStates(view, observations);
-    auto consumerState = EStreamState::Completed;
-    auto consumerEpoch = epoch;
     for (const auto& [computation, spec] : execution->PipelineSpec->GetValue()->Computations) {
+        auto& node = projection->Computations[computation] = New<TNodeTraverseData>();
         const auto* nodes = observations.PartitionReports.FindPtr(computation);
         const auto& streamIds = GetOrCrash(execution->ExtendedPipelineSpec->GetValue()->Computations, computation)->AllStreamIds;
         if (nodes) {
             view->EphemeralState->StreamTraverseDataMetrics[computation].clear();
         }
-        auto conditions = BuildTimerTriggerConditions(spec->TimerStreams, spec->StreamsDependency);
+        if (streamIds.empty()) {
+            continue;
+        }
+        const auto& statuses = GetOrCrash(result.Streams, computation);
+        const auto conditions = BuildTimerTriggerConditions(spec->TimerStreams, spec->StreamsDependency);
         for (const auto& streamId : streamIds) {
             const bool input = spec->InputStreamIds.contains(streamId);
             const auto globalId = MakeGlobalStreamId(computation, streamId, spec);
-            auto& status = input ? pipeline->ConsumerInputs[computation][streamId] : pipeline->Streams[globalId];
-            if (!status) {
-                status = New<TStreamStatus>();
-            }
+            const auto& status = GetOrCrash(statuses, streamId);
             const auto* condition = conditions.FindPtr(streamId);
-            auto metrics = New<TInflightMetrics>();
             auto ready = now;
-            status->ReadyWatermark.reset();
             status->ReadyWatermarkUnknown = condition && !nodes;
             if (nodes) {
-                status->MinTriggerTimestamp.reset();
+                const auto& metrics = status->InflightMetrics;
                 TWatermarkRange systemWatermarks;
                 TWatermarkRange eventWatermarks;
                 for (const auto& [_, report] : nodes->Current) {
@@ -412,23 +350,29 @@ void FinalizeWindowStatus(
                     }
                 }
                 if (const auto* future = nodes->Future.FindPtr(streamId)) {
-                    systemWatermarks.Add(future->Bounds.MinSystemTimestamp.value_or(InfinitySystemTimestamp));
-                    eventWatermarks.Add(future->Bounds.MinEventTimestamp.value_or(InfinitySystemTimestamp));
+                    systemWatermarks.Add(future->Bounds.MinSystemTimestamp.value_or(now));
+                    eventWatermarks.Add(future->Bounds.MinEventTimestamp.value_or(now));
                     InPlaceMergeInflightMetrics(metrics, future->Metrics, EInflightMerge::Sum, /*allowPartial*/ true);
                 }
                 auto& spread = view->EphemeralState->StreamTraverseDataMetrics[computation][streamId] = New<TStreamTraverseDataMetrics>();
                 spread->SystemWatermarkMinMaxDifference = systemWatermarks.GetDifference();
                 spread->EventWatermarkMinMaxDifference = eventWatermarks.GetDifference();
-                status->InflightMetrics = std::move(metrics);
-            }
-            if (condition && !status->ReadyWatermarkUnknown) {
-                status->ReadyWatermark = std::max(ready, status->Progress->SystemWatermark);
+                if (condition && !status->ReadyWatermarkUnknown) {
+                    status->ReadyWatermark = std::max(ready, status->Progress->SystemWatermark);
+                }
+            } else if (previous) {
+                const auto* oldStatuses = input ? previous->ConsumerInputs.FindPtr(computation) : &previous->Streams;
+                if (const auto* old = oldStatuses ? oldStatuses->FindPtr(globalId) : nullptr) {
+                    status->InflightMetrics = (*old)->InflightMetrics;
+                    status->MinTriggerTimestamp = (*old)->MinTriggerTimestamp;
+                }
             }
             if (input) {
-                consumerState = std::min(consumerState, status->Progress->State);
-                consumerEpoch = std::min(consumerEpoch, status->Progress->Epoch);
+                pipeline->ConsumerInputs[computation].emplace(streamId, status);
                 continue;
             }
+            pipeline->Streams.emplace(globalId, status);
+            node->Streams[streamId] = projection->Streams[globalId] = ProjectStreamStatus(status);
             auto* group = &outputs;
             if (spec->SourceStreams.contains(streamId)) {
                 group = &sources;
@@ -444,24 +388,18 @@ void FinalizeWindowStatus(
     pipeline->UnitedTimerStream = MergeStatuses(timers, epoch, now);
     pipeline->UnitedKeyVisitorStream = MergeStatuses(visitors, epoch, now);
     pipeline->UnitedOutputStream = MergeStatuses(outputs, epoch, now);
-    pipeline->UnitedStream = MergeStatuses(GetValues(pipeline->Streams), epoch, now);
-    pipeline->UnitedStream->Progress->State = std::min(pipeline->UnitedStream->Progress->State, consumerState);
-    pipeline->UnitedStream->Progress->Epoch = std::min(pipeline->UnitedStream->Progress->Epoch, consumerEpoch);
-    pipeline->InputSystemWatermark = gcCovered ? std::max(previousInputWatermark, pipeline->InputSystemWatermark) : previousInputWatermark;
+    pipeline->UnitedStream = MergeStatuses(pipeline->Streams | std::views::values, epoch, now);
+    pipeline->InputSystemWatermark = gcCovered ? std::max(previousInputWatermark, result.InputSystemWatermark) : previousInputWatermark;
 
-    // Keep the legacy FlowView readable for clients that consume TraverseData.
-    for (const auto& [computation, spec] : execution->PipelineSpec->GetValue()->Computations) {
-        auto& node = projection->Computations[computation] = New<TNodeTraverseData>();
-        const auto& ids = GetOrCrash(execution->ExtendedPipelineSpec->GetValue()->Computations, computation)->AllStreamIds;
-        for (const auto& streamId : ids) {
-            if (spec->InputStreamIds.contains(streamId)) {
-                const auto& consumer = GetOrCrash(GetOrCrash(pipeline->ConsumerInputs, computation), streamId);
-                const auto& producer = GetOrCrash(pipeline->Streams, streamId);
-                node->Streams[streamId] = BuildConsumerStreamTraverseData(ProjectStreamStatus(consumer), ProjectStreamStatus(producer));
-            } else {
-                const auto globalId = MakeGlobalStreamId(computation, streamId, spec);
-                node->Streams[streamId] = projection->Streams[globalId] = ProjectStreamStatus(GetOrCrash(pipeline->Streams, globalId));
-            }
+    // Consumers constrain drain but must not count the producer's backlog twice.
+    const auto& united = pipeline->UnitedStream->Progress;
+    for (const auto& [computation, inputs] : pipeline->ConsumerInputs) {
+        const auto& node = GetOrCrash(projection->Computations, computation);
+        for (const auto& [streamId, consumer] : inputs) {
+            united->State = std::min(united->State, consumer->Progress->State);
+            united->Epoch = std::min(united->Epoch, consumer->Progress->Epoch);
+            const auto& producer = GetOrCrash(projection->Streams, streamId);
+            node->Streams[streamId] = BuildConsumerStreamTraverseData(ProjectStreamStatus(consumer), producer);
         }
     }
     projection->UnitedSourceStream = ProjectStreamStatus(pipeline->UnitedSourceStream);
@@ -470,6 +408,7 @@ void FinalizeWindowStatus(
     projection->UnitedOutputStream = ProjectStreamStatus(pipeline->UnitedOutputStream);
     projection->UnitedStream = ProjectStreamStatus(pipeline->UnitedStream);
     projection->InputSystemWatermark = pipeline->InputSystemWatermark;
+    view->State->Progress = std::move(pipeline);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

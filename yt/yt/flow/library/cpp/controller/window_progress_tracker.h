@@ -11,16 +11,22 @@ namespace NYT::NFlow::NController {
 
 using TPendingInflightPoints = std::vector<TInflightSample>;
 using TJobInflightPoints = THashMap<TJobId, TPendingInflightPoints>;
+using TStreamBoundsMap = THashMap<TStreamId, TStreamInflightBounds>;
 
 void AppendPendingInflightPoints(
     TPendingInflightPoints* pending,
     const std::vector<TInflightPointPtr>& history);
 
+TStreamInflightBounds MakeCompletedInflightBounds();
+
+struct TWindowObservations;
+
 struct TComputationProgressObservation
 {
     THashMap<TKey, TAvailabilityGroupOrigin> Groups;
-    THashMap<TStreamId, TStreamInflightBounds> FutureBounds;
+    TStreamBoundsMap FutureBounds;
     THashMap<TJobId, TJobStatusPtr> JobReports;
+    bool HasCurrentPoints = true;
 };
 
 struct TWindowProgressResult
@@ -45,6 +51,9 @@ public:
         const THashMap<TComputationId, TComputationProgressObservation>& observations,
         NTransactionClient::TTimestamp observedAt);
 
+    //! Confirms terminal states against fresh reports, including on persistence retries.
+    void ConfirmStreamStates(const TWindowObservations& observations, TWindowProgressResult* result) const;
+
     //! Accepts the prepared observations and releases history after the flow state is persisted.
     void Commit();
 
@@ -60,6 +69,9 @@ private:
         TComputationId ComputationId;
         TStreamId StreamId;
         std::vector<int> Parents;
+        bool IsSource;
+
+        EStreamState ResolveState(EStreamState parentState, const TStreamInflightBounds& bounds) const;
     };
 
     const THashMap<TComputationId, TComputationSpecPtr> Specs_;
