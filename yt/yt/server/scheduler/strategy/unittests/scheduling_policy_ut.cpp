@@ -808,6 +808,38 @@ INSTANTIATE_TEST_SUITE_P(
     TFullHostDiskAccountingTest,
     testing::Values(std::pair{4, 50_MB}, std::pair{1, 50_MB}, std::pair{1, 10_MB}));
 
+TEST(TSchedulingHeartbeatContextTest, EmptyDiskQuotaRequiresNonnegativeSpaceOnSingleLocation)
+{
+    auto node = New<TExecNode>(
+        NNodeTrackerClient::TNodeId(1),
+        NNodeTrackerClient::TNodeDescriptor(),
+        ENodeState::Online);
+    auto config = New<TSchedulerConfig>();
+    config->ConsiderDiskQuotaInPreemptiveSchedulingDiscount = true;
+
+    for (auto diskUsage : {101, 100}) {
+        node->DiskResources().DiskLocationResources = {{
+            .Usage = diskUsage,
+            .Limit = 100,
+            .MediumIndex = node->DiskResources().DefaultMediumIndex,
+        }};
+        auto context = CreateSchedulingHeartbeatContext(
+            /*nodeShardId*/ 0,
+            config,
+            node,
+            GetSyncInvoker(),
+            /*runningAllocations*/ {},
+            /*mediumDirectory*/ nullptr,
+            /*defaultMinSpareAllocationResources*/ {});
+
+        TEnumIndexedArray<EJobResourceWithDiskQuotaType, bool> unsatisfiedResources{};
+        EXPECT_EQ(
+            diskUsage == 100,
+            context->CanStartAllocation(TJobResourcesWithQuota{}, /*considerDiskUsage*/ true, &unsatisfiedResources));
+        EXPECT_EQ(diskUsage > 100, unsatisfiedResources[EJobResourceWithDiskQuotaType::DiskQuota]);
+    }
+}
+
 TEST_F(TSchedulingPolicyTest, UpdatePreemptibleAllocationsList)
 {
     TJobResourcesWithQuota nodeResources;
