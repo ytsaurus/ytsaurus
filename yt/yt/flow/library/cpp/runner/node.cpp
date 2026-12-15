@@ -654,7 +654,8 @@ private:
         jobTrackerContext->ControllerChannel = ControllerConnector_->GetControllerChannel();
         jobTrackerContext->ThrottlerFactory = NDistributedThrottler::CreateWorkerThrottlerFactory(
             New<TDynamicPipelineSpec>()->Throttlers,
-            jobTrackerContext->ControllerChannel);
+            jobTrackerContext->ControllerChannel,
+            NWorker::WorkerProfiler().WithPrefix("/distributed_throttler").WithMemOnly());
         JobTracker_ = NWorker::CreateJobTracker(jobTrackerContext);
         ControllerConnector_->Initialize(JobTracker_);
 

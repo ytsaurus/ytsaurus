@@ -14,7 +14,7 @@ Throttler implementation. Defaults to prefetching. Adaptive divides each quota c
 **Default value**: `{}`
 Settings for the Adaptive throttler. ||
 || `limit` | **Type**: `std::optional<double>`
-Average quota rate in units per second. An unset limit disables throttling in Prefetching mode. In Adaptive mode, set a finite nonnegative `limit` or enable `use_class_weights_as_limit` to use the sum of the declared class weights. In either case, the rate multiplied by `adaptive.local_bucket_period` in seconds must be less than `2^63`. Zero blocks admissions. ||
+Average quota rate in units per second. Zero stops quota accrual. If you omit `limit`, the rate is unlimited unless `use_class_weights_as_limit = %true` sets it to the sum of the declared class weights. For a finite rate, the bucket capacity must be less than `2^63` quota units. To calculate it, multiply the effective rate by the bucket period in seconds. Use `period` for Prefetching and `adaptive.local_bucket_period` for Adaptive. ||
 || `period` | **Type**: [TDuration](./all_yson_structs#TDuration)
 **Default value**: `10s`
 Prefetching server bucket period. Its capacity is the rate multiplied by this period. Defaults to ten seconds. ||
