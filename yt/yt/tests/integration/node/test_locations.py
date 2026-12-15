@@ -86,6 +86,33 @@ class TestDisabledStoreLocationOnStartup(YTEnvSetup):
                     os.remove(lock_path)
 
 
+class TestStoreLocationScan(YTEnvSetup):
+    ENABLE_MULTIDAEMON = False
+    NUM_MASTERS = 1
+    NUM_NODES = 1
+    NUM_SCHEDULERS = 0
+
+    @authors("jmvssnovikov")
+    def test_removes_temporary_files_on_restart(self):
+        create("table", "//tmp/t", attributes={"replication_factor": 1})
+        rows = [{"value": "persistent"}]
+        write_table("//tmp/t", rows)
+
+        store = self.Env.configs["node"][0]["data_node"]["store_locations"][0]["path"]
+        temporary_paths = [
+            os.path.join(store, "00", "leftover~"),
+            os.path.join(store, "trash", "00", "leftover~"),
+            os.path.join(store, "multiplexed", "leftover~"),
+        ]
+        with Restarter(self.Env, NODES_SERVICE):
+            for path in temporary_paths:
+                with open(path, "x"):
+                    pass
+
+        assert all(not os.path.exists(path) for path in temporary_paths)
+        assert read_table("//tmp/t") == rows
+
+
 class TestDisableCacheLocation(YTEnvSetup):
     NUM_MASTERS = 1
     NUM_NODES = 1
