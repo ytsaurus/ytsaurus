@@ -133,6 +133,7 @@ jobs:
           fi
           docker tag ghcr.io/ytsaurus/ytsaurus:${{ steps.vars.outputs.IMAGE_TAG }} ghcr.io/ytsaurus/ytsaurus-nightly:${{ steps.vars.outputs.NIGHTLY_IMAGE_TAG }}
           retry docker push ghcr.io/ytsaurus/ytsaurus-nightly:${{ steps.vars.outputs.NIGHTLY_IMAGE_TAG }}
+          rm -rf -- "$output_path"
 
       - name: Query tracker image (${{ inputs.cpp-build-system }}, ${{ matrix.build-type }})
         if: ${{ inputs.publish-query-tracker }}
@@ -148,6 +149,7 @@ jobs:
           fi
           docker tag ghcr.io/ytsaurus/query-tracker:${{ steps.vars.outputs.IMAGE_TAG }} ghcr.io/ytsaurus/query-tracker-nightly:${{ steps.vars.outputs.NIGHTLY_IMAGE_TAG }}
           retry docker push ghcr.io/ytsaurus/query-tracker-nightly:${{ steps.vars.outputs.NIGHTLY_IMAGE_TAG }}
+          rm -rf -- "$output_path"
 
       - name: CHYT image (${{ inputs.cpp-build-system }}, ${{ matrix.build-type }})
         if: ${{ inputs.publish-chyt }}
@@ -163,6 +165,7 @@ jobs:
           fi
           docker tag ghcr.io/ytsaurus/chyt:${{ steps.vars.outputs.IMAGE_TAG }} ghcr.io/ytsaurus/chyt-nightly:${{ steps.vars.outputs.NIGHTLY_IMAGE_TAG }}
           retry docker push ghcr.io/ytsaurus/chyt-nightly:${{ steps.vars.outputs.NIGHTLY_IMAGE_TAG }}
+          rm -rf -- "$output_path"
 
       - name: Flow images (${{ inputs.cpp-build-system }}, ${{ matrix.build-type }})
         if: ${{ inputs.publish-flow }}
@@ -181,6 +184,7 @@ jobs:
             fi
             docker tag ghcr.io/ytsaurus/${component}:${{ steps.vars.outputs.IMAGE_TAG }} ghcr.io/ytsaurus/${component}-nightly:${{ steps.vars.outputs.NIGHTLY_IMAGE_TAG }}
             retry docker push ghcr.io/ytsaurus/${component}-nightly:${{ steps.vars.outputs.NIGHTLY_IMAGE_TAG }}
+            rm -rf -- "$output_path"
           done
 
       - name: Local image (${{ inputs.cpp-build-system }}, ${{ matrix.build-type }})
@@ -195,6 +199,7 @@ jobs:
           retry docker push ghcr.io/ytsaurus/local:${{ steps.vars.outputs.IMAGE_TAG }}
           docker tag ghcr.io/ytsaurus/local:${{ steps.vars.outputs.IMAGE_TAG }} ghcr.io/ytsaurus/local-nightly:${{ steps.vars.outputs.NIGHTLY_IMAGE_TAG }}
           retry docker push ghcr.io/ytsaurus/local-nightly:${{ steps.vars.outputs.NIGHTLY_IMAGE_TAG }}
+          rm -rf -- "$output_path"
 
       - name: Job environment
         if: ${{ inputs.publish-job-environment && matrix.build-type == 'release' }}
@@ -206,6 +211,7 @@ jobs:
           retry ./ytsaurus/yt/docker/ytsaurus/build.sh --component job-environment --ytsaurus-source-path $(pwd)/ytsaurus --ytsaurus-build-path ${{ steps.vars.outputs.YTSAURUS_BUILD_PATH }} --yql-build-path ${{ steps.vars.outputs.YQL_BUILD_PATH }} --output-path $output_path --image-tag ${{ steps.vars.outputs.IMAGE_TAG }} --image-cr ghcr.io/ --build-cache-repository ghcr.io/ytsaurus/ytsaurus-build-cache
 
           retry docker push ghcr.io/ytsaurus/job-environment:${{ steps.vars.outputs.IMAGE_TAG }}
+          rm -rf -- "$output_path"
 
       - name: Clear workspace
         if: ${{ always() }}
@@ -213,6 +219,7 @@ jobs:
           rm -rf ../docker-ytsaurus-${{ inputs.cpp-build-system }}-${{ matrix.build-type }}
           rm -rf ../docker-query-tracker-${{ inputs.cpp-build-system }}-${{ matrix.build-type }}
           rm -rf ../docker-chyt-${{ inputs.cpp-build-system }}-${{ matrix.build-type }}
+          rm -rf ../docker-flow-${{ inputs.cpp-build-system }}-${{ matrix.build-type }}
           rm -rf ../docker-strawberry-${{ inputs.cpp-build-system }}-${{ matrix.build-type }}
           rm -rf ../docker-local-${{ inputs.cpp-build-system }}-${{ matrix.build-type }}
           rm -rf ../docker-job-environment
