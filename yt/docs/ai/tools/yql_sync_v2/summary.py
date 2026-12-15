@@ -4,8 +4,12 @@ import json
 import os
 import re
 from collections import Counter
+from datetime import date
 from pathlib import PurePosixPath
 
+from .discover import moscow_day
+
+MONTHS = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
 ACTIONS = {"transfer": "перенести", "adapt": "адаптировать", "skip": "пропустить", "manual": "нужно уточнить"}
 OUTCOMES = {
     "empty": "За выбранный период новых правок нет.",
@@ -37,6 +41,67 @@ def source(item):
     return f"PR {item['pr_id']}" if item.get("pr_id") else "Коммит " + item["commit"][:12]
 
 
+def day_label(day, *, omit_year=False):
+    label = f"{day.day} {MONTHS[day.month - 1]}"
+    return label if omit_year else f"{label} {day.year} года"
+
+
+def changes(count):
+    if 11 <= count % 100 <= 14:
+        return f"{count} изменений"
+    if count % 10 == 1:
+        return f"{count} изменение"
+    if 2 <= count % 10 <= 4:
+        return f"{count} изменения"
+    return f"{count} изменений"
+
+
+def period_lines(batch):
+    period = batch["period"]
+    start, end = date.fromisoformat(period["date_from"]), date.fromisoformat(period["date_to"])
+    if start == end:
+        when = f"За {day_label(end)}"
+    else:
+        first = day_label(start, omit_year=start.year == end.year)
+        if (start.year, start.month) == (end.year, end.month):
+            first = start.day
+        when = f"С {first} по {day_label(end)}"
+
+    earlier = period["earlier_changes"]
+    automatic = period["automatic"]
+    within = len(batch["items"]) - (earlier if automatic else 0)
+    if within:
+        yield f"{when} (МСК) флоу выбрал {changes(within)}."
+    else:
+        yield f"{when} (МСК) новых правок нет."
+    if automatic and earlier:
+        yield f"В этот запуск флоу включил {changes(earlier)} за предыдущие дни."
+
+    outside = batch["remaining_source_changes"]
+    if not outside:
+        return
+    if outside == 1:
+        selected = {item["commit"] for item in batch["items"]}
+        item = next(row for row in batch["source_queue"] if row["commit"] not in selected)
+        day = moscow_day(item["landed_at"])
+        landed = f"{source(item)} влили {day_label(day, omit_year=day.year == end.year)}"
+        if automatic:
+            yield f"{landed}. Он попадёт в следующий ежедневный запуск."
+        else:
+            boundary = "до начала" if day < start else "после окончания"
+            yield f"{landed}, {boundary} выбранного периода."
+    elif automatic:
+        yield f"После {day_label(end)} внесли ещё {changes(outside)}. Они попадут в следующий ежедневный запуск."
+    else:
+        later = outside - earlier
+        parts = []
+        if earlier:
+            parts.append(f"{changes(earlier)} до его начала")
+        if later:
+            parts.append(f"{changes(later)} после окончания")
+        yield f"За пределами периода — {' и '.join(parts)}."
+
+
 def short_fact(row):
     snippet = row.get("short")
     if isinstance(snippet, str) and snippet.strip() and len(snippet) <= 120:
@@ -57,20 +122,16 @@ def stage_lines(stage, state):
             for row in state["decisions"]:
                 yield f"{row['path']} — {row['reason']}"
     elif stage == "discover":
-        period = batch.get("period")
-        if period:
-            dates = " — ".join(dict.fromkeys([period["date_from"], period["date_to"]]))
-            yield f"{dates} (МСК). Выбрано изменений — {len(items)}. Осталось в очереди — {batch['remaining_source_changes']}."
-            if period["earlier_changes"] and period["automatic"]:
-                yield f"Включены более ранние правки — {period['earlier_changes']}."
-            elif period["earlier_changes"]:
-                yield f"До начала периода осталось необработанных изменений — {period['earlier_changes']}."
+        if batch.get("period"):
+            yield from period_lines(batch)
         for item in items:
             yield f"{source(item)} — {brief(item['title'], 110)}"
         if not items:
-            yield "Новых изменений за период нет. Остальные этапы пропущены."
+            yield (
+                "Остальные этапы пропущены." if batch.get("period") else "Новых правок нет. Остальные этапы пропущены."
+            )
         elif not batch["contiguous"]:
-            yield "Есть пропуск в очереди. Только отчёт, без публикации и комментариев."
+            yield "Сначала нужно разобрать более ранние правки. Флоу подготовит только отчёт, без PR и комментариев."
     elif stage == "analyze":
         claims = state["claims"] + deferred.get("analyzed_claims", [])
         if claims:

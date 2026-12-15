@@ -16,6 +16,13 @@ HASH = re.compile(r"[0-9a-f]{40}")
 MOSCOW = timezone(timedelta(hours=3))
 
 
+def moscow_day(timestamp):
+    stamp = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=MOSCOW)
+    return stamp.astimezone(MOSCOW).date()
+
+
 def select_period(entries, date_from="", date_to="", *, today=None):
     """Московские календарные даты включительно. Порядок всегда задаёт ревизия."""
     today = today or datetime.now(MOSCOW).date()
@@ -36,10 +43,7 @@ def select_period(entries, date_from="", date_to="", *, today=None):
     selected = []
     older = 0
     for entry in entries:
-        stamp = datetime.fromisoformat(entry["date"].replace("Z", "+00:00"))
-        if stamp.tzinfo is None:
-            stamp = stamp.replace(tzinfo=MOSCOW)
-        day = stamp.astimezone(MOSCOW).date()
+        day = moscow_day(entry["date"])
         if day < start:
             older += 1
         if day <= end and (automatic or day >= start):

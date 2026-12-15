@@ -3,10 +3,12 @@ import json
 import tempfile
 import unittest
 from datetime import date
+from functools import partial
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from yt.docs.ai.tools.yql_sync_v2.discover import CHECKPOINT, SOURCE, discover, select_period
+from yt.docs.ai.tools.yql_sync_v2.summary import write_summary
 
 BASE = "1" * 40
 SNAPSHOT = "f" * 40
@@ -42,6 +44,49 @@ class DiscoverTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.output = Path(temp.name) / "batch"
+
+    def summary(self, rows, **dates):
+        _, arc = reader(rows)
+        select = partial(select_period, today=date(2026, 9, 10))
+        with patch("yt.docs.ai.tools.yql_sync_v2.discover.select_period", select):
+            batch = discover(arc, SNAPSHOT, None, self.output, **dates)
+        with patch("builtins.print"):
+            write_summary(self.output, "discover", dict(status="passed"), dict(batch=batch))
+        return (self.output / "summary.txt").read_text()
+
+    def test_daily_summary_names_the_pr_that_landed_after_midnight_in_moscow(self):
+        text = self.summary([dict(landing(10, "42"), date="2026-09-09T21:00:00Z")])
+        self.assertIn("За 9 сентября 2026 года (МСК) новых правок нет.", text)
+        reason = "PR 42 влили 10 сентября. Он попадёт в следующий ежедневный запуск."
+        self.assertIn(reason, text)
+        self.assertIn(reason, json.loads((self.output / "badges.jsonl").read_text())["text"])
+        self.assertIn("Остальные этапы пропущены", text)
+        self.assertNotIn("очеред", text)
+
+    def test_daily_summary_distinguishes_catchup_and_later_changes(self):
+        rows = [dict(landing(n, str(n)), date=f"2026-09-{n:02d}") for n in (8, 9)]
+        text = self.summary([*rows, landing(10, "10"), landing(11, "11")])
+        self.assertIn("флоу выбрал 1 изменение.", text)
+        self.assertIn("включил 1 изменение за предыдущие дни", text)
+        self.assertIn("внесли ещё 2 изменения", text)
+        self.assertIn("PR 8 —", text)
+        self.assertIn("PR 9 —", text)
+        self.assertNotIn("PR 10 —", text)
+
+    def test_manual_summary_splits_changes_before_and_after_the_period(self):
+        rows = [dict(landing(1), date="2026-09-05"), dict(landing(2), date="2026-09-07")]
+        text = self.summary([*rows, *[landing(n) for n in range(3, 14)]], date_from="2026-09-06", date_to="2026-09-09")
+        self.assertIn("С 6 по 9 сентября 2026 года", text)
+        self.assertIn("1 изменение до его начала и 11 изменений после окончания", text)
+        self.assertIn("только отчёт", text)
+        self.assertNotIn("следующий ежедневный запуск", text)
+        self.assertNotIn("очеред", text)
+
+    def test_empty_summary_has_no_spurious_remaining_count(self):
+        text = self.summary([])
+        self.assertIn("новых правок нет", text)
+        self.assertNotIn("следующий", text)
+        self.assertNotIn("очеред", text)
 
     def test_calendar_window_in_moscow_and_automatic_catchup(self):
         days = [

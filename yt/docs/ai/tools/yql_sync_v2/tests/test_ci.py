@@ -55,7 +55,10 @@ class CIContractTest(unittest.TestCase):
             result = json.loads((Path(tmp) / "result.json").read_bytes())
             self.assertEqual(result["stages"], [event])
             self.assertEqual(result["state"]["batch"]["remaining_source_changes"], 1)
-            self.assertIn("Остальные этапы пропущены", (Path(tmp) / "summary.txt").read_text())
+            text = (Path(tmp) / "summary.txt").read_text()
+            self.assertIn("PR 42 влили 10 сентября, после окончания выбранного периода.", text)
+            self.assertNotIn("следующий ежедневный запуск", text)
+            self.assertIn("Остальные этапы пропущены", text)
 
     def test_repair_needs_following_jobs_even_without_source_changes(self):
         repo = ExampleRepository()
