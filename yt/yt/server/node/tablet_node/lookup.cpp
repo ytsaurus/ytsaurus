@@ -2720,9 +2720,13 @@ ISchemafulUnversionedReaderPtr CreateLookupSessionReader(
         }
     });
 
+    auto physicalColumnFilter = NRowMerger::EnrichColumnFilter(
+        columnFilter,
+        NRowMerger::GetNestedColumnsSchema(*tabletSnapshot->PhysicalSchema),
+        /*requiredKeyColumnCount*/ 0);
     auto columnMappingInfo = TEnrichedColumnMappingInfo(
         std::move(latestTimestampColumnFilter),
-        std::move(columnFilter),
+        std::move(physicalColumnFilter),
         std::move(timestampReadOptions));
 
     auto runLookupSession = [&] <class TPipeline> (bool produceAllVersions) {
