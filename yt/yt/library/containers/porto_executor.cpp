@@ -363,13 +363,17 @@ public:
             container);
     }
 
-    TFuture<std::string> ConvertPath(const std::string& path, const std::string& container) override
+    TFuture<std::string> ConvertPath(
+        const std::string& path,
+        const std::string& sourceContainer,
+        const std::string& destinationContainer) override
     {
         return ExecutePortoApiAction(
             &TPortoExecutor::DoConvertPath,
             "ConvertPath",
             path,
-            container);
+            sourceContainer,
+            destinationContainer);
     }
 
     TFuture<void> KillContainer(const std::string& container, int signal) override
@@ -863,12 +867,17 @@ private:
             /*idempotent*/ false);
     }
 
-    std::string DoConvertPath(const std::string& path, const std::string& container)
+    std::string DoConvertPath(
+        const std::string& path,
+        const std::string& sourceContainer,
+        const std::string& destinationContainer)
     {
         // TODO(babenko): drop cast once Porto API accepts std::string.
         TString result;
         ExecuteApiCall(
-            [&] (Porto::TPortoApi* api) { return api->ConvertPath(TString(path), TString(container), "self", result); },
+            [&] (Porto::TPortoApi* api) {
+                return api->ConvertPath(TString(path), TString(sourceContainer), TString(destinationContainer), result);
+            },
             "ConvertPath",
             /*idempotent*/ true);
         return result;

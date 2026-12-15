@@ -83,11 +83,7 @@ TLayerLocation::TLayerLocation(
     , VolumesMetaPath_(NFS::CombinePaths(Config_->Path, VolumesMetaName))
     , LayersPath_(NFS::CombinePaths(Config_->Path, LayersName))
     , LayersMetaPath_(NFS::CombinePaths(Config_->Path, LayersMetaName))
-    // If true, location is placed on a YT-specific drive, bound into container from dom0 host,
-    // so it has absolute path relative to dom0 root.
-    // Otherwise, location is placed inside a persistent volume, and should be treated differently.
-    // More details here: PORTO-460.
-    , PlacePath_((Config_->LocationIsAbsolute ? "" : "//") + Config_->Path)
+    , PlacePath_(MakePortoPlacePath(NFS::GetRealPath(Config_->Path)))
 {
     auto profiler = ExecNodeProfiler()
         .WithPrefix("/layer")
@@ -228,6 +224,7 @@ TFuture<IVolumePtr> TLayerLocation::RbindRootVolume(
 
     THashMap<std::string, std::string> volumeProperties {
         {"backend", "rbind"},
+        {"place", PlacePath_},
         {"storage", slotPath},
     };
 
@@ -1311,6 +1308,7 @@ TVolumeMeta TLayerLocation::DoCreateSquashFSVolume(
 
     THashMap<std::string, std::string> volumeProperties {
         {"backend", "squash"},
+        {"place", PlacePath_},
         {"read_only", "true"},
         {"layers", squashFSFilePath}
     };
