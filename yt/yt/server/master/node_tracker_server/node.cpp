@@ -755,6 +755,7 @@ void TNode::RegisterMetadata(auto&& registrar)
     registrar.AfterLoad([] (TThis* this_, auto& /*context*/) {
         this_->ComputeDefaultAddress();
         this_->ComputeFillFactorsAndTotalSpace();
+        this_->ComputeSessionCount();
     });
 }
 
