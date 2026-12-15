@@ -104,6 +104,8 @@ ci:
           <<: *job
           title: Разобрать изменения по исходным PR
           needs: discover
+          # Пропущенный кубик считается успешным, поэтому каждый этап проверяет результат discover.
+          if: &has-work ${to_json(single(tasks.discover.result_output.status.strings)).has_work}
           input:
             config:
               prepare:
@@ -130,6 +132,7 @@ ci:
           <<: *job
           title: Проверить применимость к YQL over YT по коду и тестам
           needs: analyze
+          if: *has-work
           input:
             config:
               prepare:
@@ -156,6 +159,7 @@ ci:
           <<: *job
           title: Подготовить правки по статьям и функциям
           needs: research
+          if: *has-work
           input:
             config:
               prepare:
@@ -182,6 +186,7 @@ ci:
           <<: *job
           title: Отредактировать текст по infradocs-yfm-writer
           needs: edit
+          if: *has-work
           input:
             config:
               prepare:
@@ -208,6 +213,7 @@ ci:
           <<: *job
           title: Независимо проверить текст и патч
           needs: writer
+          if: *has-work
           input:
             config:
               prepare:
@@ -235,6 +241,7 @@ ci:
           <<: *job
           title: Открыть импортный PR на ревью и сохранить отчёт
           needs: verify
+          if: *has-work
           input:
             config:
               prepare:

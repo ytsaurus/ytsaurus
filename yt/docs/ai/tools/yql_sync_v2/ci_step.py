@@ -243,6 +243,11 @@ def main():
         if failures:
             event["analysis_errors"] = failures
         state = result["state"]
+        if stage == "discover":
+            batch = state["batch"]
+            event["has_work"] = bool(batch["items"] or batch.get("repair"))
+            if not event["has_work"]:
+                event["outcome"] = "empty"
         research_errors = []
         for part in (state, state["batch"].get("deferred", {})):
             for claim, row in zip(part.get("claims", []), part.get("decisions", [])):

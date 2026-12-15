@@ -1,12 +1,15 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import yaml
 
+from yt.docs.ai.tools.yql_sync_v2 import ci_step, example
 from yt.docs.ai.tools.yql_sync_v2.pipeline import STAGES
 from yt.docs.ai.tools.yql_sync_v2.doc_checks import check_links
 from yt.docs.ai.tools.yql_sync_v2.example import BASE, PAGE, ExampleRepository
@@ -27,6 +30,57 @@ else:
 
 
 class CIContractTest(unittest.TestCase):
+    def test_all_following_jobs_use_discover_status(self):
+        jobs = yaml.safe_load((ROOT / "ci/flow.a.yaml").read_text())["ci"]["flows"]["yql-docs-sync-v2"]["jobs"]
+        self.assertNotIn("if", jobs["discover"])
+        result = jobs["discover"]["input"]["config"]["result"]
+        label = result["output"]["files"]["status"]["label"]
+        self.assertEqual(result["files"][label]["path"], "status.json")
+        for stage in STAGES[1:]:
+            with self.subTest(stage=stage):
+                self.assertEqual(
+                    jobs[stage]["if"], "${to_json(single(tasks.discover.result_output.status.strings)).has_work}"
+                )
+
+    def test_empty_period_finishes_at_discover_even_with_changes_outside_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(SYNC_PROFILE="example", TASKLET_RESULT_PATH=tmp, SYNC_DATE_FROM="2026-09-09")
+            subprocess.run([*COMMAND, "discover"], cwd=COMMAND_CWD, env=env, check=True, capture_output=True)
+            lines = (Path(tmp) / "status.json").read_text().splitlines()
+            self.assertEqual(len(lines), 1)
+            event = json.loads(lines[0])
+            self.assertEqual(event["status"], "passed")
+            self.assertIs(event["has_work"], False)
+            self.assertEqual(event["outcome"], "empty")
+            result = json.loads((Path(tmp) / "result.json").read_bytes())
+            self.assertEqual(result["stages"], [event])
+            self.assertEqual(result["state"]["batch"]["remaining_source_changes"], 1)
+            self.assertIn("Остальные этапы пропущены", (Path(tmp) / "summary.txt").read_text())
+
+    def test_repair_needs_following_jobs_even_without_source_changes(self):
+        repo = ExampleRepository()
+        repo.rows = []
+        repo.open_stack = [dict(id=17, start=BASE, base=BASE, head=example.PARENT)]
+        repo.stack_conflicts = lambda *_: [PAGE]
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            os.environ, dict(SYNC_PROFILE="example", TASKLET_RESULT_PATH=tmp), clear=True
+        ), patch.object(example, "ExampleRepository", return_value=repo), patch.object(
+            sys, "argv", ["ci", "discover"]
+        ):
+            self.assertEqual(ci_step.main(), 0)
+            self.assertIs(json.loads((Path(tmp) / "status.json").read_bytes())["has_work"], True)
+            self.assertIn("Исправление конфликта в PR 17", (Path(tmp) / "summary.txt").read_text())
+
+    def test_discovery_error_is_not_an_empty_period(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(SYNC_PROFILE="example", TASKLET_RESULT_PATH=tmp, SYNC_DATE_FROM="invalid")
+            proc = subprocess.run([*COMMAND, "discover"], cwd=COMMAND_CWD, env=env, capture_output=True)
+            self.assertNotEqual(proc.returncode, 0)
+            event = json.loads((Path(tmp) / "status.json").read_bytes())
+            self.assertEqual(event["status"], "failed")
+            self.assertNotIn("has_work", event)
+            self.assertNotEqual(event.get("outcome"), "empty")
+
     def test_graph_executes_seven_independent_processes(self):
         flow = yaml.safe_load((ROOT / "ci/flow.a.yaml").read_text())["ci"]["flows"]["yql-docs-sync-v2"]
         self.assertEqual(list(flow["jobs"]), list(STAGES))
@@ -70,6 +124,7 @@ class CIContractTest(unittest.TestCase):
                 self.assertEqual(badges[0]["status"], "SUCCESSFUL")
                 self.assertTrue(badges[0]["text"])
                 if stage == "discover":
+                    self.assertIs(json.loads((output / "status.json").read_bytes())["has_work"], True)
                     self.assertIn("PR 42", summary)
                     self.assertEqual(badges[1]["url"], "https://a.yandex-team.ru/review/42")
                 elif stage == "analyze":

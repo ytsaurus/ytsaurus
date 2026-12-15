@@ -68,7 +68,7 @@ def stage_lines(stage, state):
         for item in items:
             yield f"{source(item)} — {brief(item['title'], 110)}"
         if not items:
-            yield "Новых изменений за период нет."
+            yield "Новых изменений за период нет. Остальные этапы пропущены."
         elif not batch["contiguous"]:
             yield "Есть пропуск в очереди. Только отчёт, без публикации и комментариев."
     elif stage == "analyze":
