@@ -16,6 +16,8 @@
 
 namespace NYql {
 
+size_t ComputeTargetCapacity(const TVector<TResourceManagerOptions>& resourceUploaderOptions);
+
 NActors::IActor* CreateGlobalWorkerManager(
         const ICoordinationHelper::TPtr& coordinator,
         const TVector<TResourceManagerOptions>& resourceUploaderOptions,

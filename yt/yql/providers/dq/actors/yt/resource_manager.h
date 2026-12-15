@@ -97,6 +97,8 @@ namespace NYql {
         TMaybe<TString> AnnounceClusterName;
 
         TDuration TickInterval = TDuration::Seconds(5);
+
+        size_t GetTargetCapacity() const;
     };
 
     NActors::IActor* CreateResourceManager(const TResourceManagerOptions& options, const TIntrusivePtr<ICoordinationHelper>& coordinator);
