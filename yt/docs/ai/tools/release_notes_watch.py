@@ -1,4 +1,4 @@
-"""Daily YTsaurus release notes check and private notifications for common/misc/run_command/v2."""
+"""Scheduled and PR-based YTsaurus release notes checks and private notifications for common/misc/run_command/v2."""
 
 import hashlib
 import json
@@ -107,7 +107,7 @@ def revision(value):
 def reviews():
     query = f"open();published(true);path(/{policy.DIRECTORY});to_branch(trunk)"
     params = parse.urlencode(
-        {"limit": 100, "query": query, "fields": "review_requests(id,author(name),updated_at),total_count"}
+        {"limit": 100, "query": query, "fields": "review_requests(id,author(name),updated_at,description),total_count"}
     )
     response = api("/v1/review-requests?" + params)
     items = {int(row["id"]): row for row in response["review_requests"]}
@@ -133,7 +133,7 @@ def discover(rows, import_pr=None):
     for number, row in rows.items():
         if row["author"]["name"] != "robot-piglet":
             continue
-        description = details(number)["description"]
+        description = row.get("description") or details(number)["description"]
         ids = re.findall(r"^GitHub-Pr-Id: https://github\.com/ytsaurus/ytsaurus/pull/([0-9]+)$", description, re.M)
         if len(ids) == 1:
             pairs.setdefault(int(ids[0]), []).append(number)
@@ -172,7 +172,17 @@ def snapshot(number, source, sha):
     return iteration, meta["auto_merge"]
 
 
+def manual_ci_available(number, diff_id):
+    # pending и unknown бывают и у уже запущенных проверок.
+    data = api(f"/v1/review-requests/{number}?fields=active_diff_set(id,status),ci_checks_button")
+    current = data["active_diff_set"]
+    policy.require(current["id"] == diff_id and current["status"] == "published", "Итерация импорта изменилась")
+    button = data.get("ci_checks_button") or {}
+    return button.get("status") == "available" and "last_launch" in button and button["last_launch"] is None
+
+
 def verify_import(number, iteration, files, originals, result):
+    """Проверить файлы и обязательные проверки. True означает, что нужен ручной запуск CI."""
     diff_id, base, head = iteration
     changed = arc("diff", "--name-status", base, head).splitlines()
     policy.require(
@@ -198,13 +208,22 @@ def verify_import(number, iteration, files, originals, result):
             arc("show", f"{base}:{name}") == originals[name] and policy.blob(final) == file["sha"],
             f"{name}: база или результат импорта отличается",
         )
+    result["content_verified"] = True
     checks = api(f"/v1/review-requests/{number}/diff-sets/{diff_id}/checks")
     required = [row for row in checks if row.get("required")]
     result["checks"] = {row["type"]: row["status"] for row in required if row["status"] != "success"}
     comments = api(f"/v2/public/pull-request/{number}/comment?fields=id,issue_status")
     result["issues"] = [c["id"] for c in comments if c.get("issue_status") == "open"]
     result["preview"] = "Требуется проверка страницы и перевода"
-    policy.require(required and not result["checks"] and not result["issues"], "Проверьте CI и замечания в Arcanum")
+    policy.require(required and not result["issues"], "Проверьте CI и замечания в Arcanum")
+    if result["checks"]:
+        policy.require(
+            all(state in ("unknown", "pending", "not_started") for state in result["checks"].values())
+            and manual_ci_available(number, diff_id),
+            "Проверьте CI и замечания в Arcanum",
+        )
+        return True
+    return False
 
 
 def editorial(block, release):
@@ -308,6 +327,10 @@ def recheck_sources(pr, path, releases, internal, result, iteration, auto):
         policy.require(snapshot(internal, result["github"], result["sha"]) == (iteration, auto), "Импорт изменился")
 
 
+def updated_last_day(timestamp):
+    return datetime.fromisoformat(timestamp.replace("Z", "+00:00")) >= datetime.now(timezone.utc) - timedelta(days=1)
+
+
 def inspect(number, imports, rows, trunk, result, retry=None):
     result["stage"] = "GitHub PR"
     path = f"pulls/{number}"
@@ -317,9 +340,7 @@ def inspect(number, imports, rows, trunk, result, retry=None):
     result["sha"] = pr["head"]["sha"]
     updated = max([pr["updated_at"]] + [rows[i]["updated_at"] for i in imports])
     result["updated_at"] = updated
-    result["updated_last_day"] = datetime.fromisoformat(updated.replace("Z", "+00:00")) >= (
-        datetime.now(timezone.utc) - timedelta(days=1)
-    )
+    result["updated_last_day"] = updated_last_day(updated)
     policy.require(len(imports) <= 1, "Несколько импортов одного PR")
     if imports:
         result["stage"] = "Arcanum PR"
@@ -384,6 +405,9 @@ def inspect(number, imports, rows, trunk, result, retry=None):
                     # Ежедневный запуск только сообщает о недостающем доступе.
                     repair.target(api, internal)
                 elif os.environ.get("FIX_EXACT_DUPLICATES") == "true" and event == (internal, iteration):
+                    if retry:
+                        policy.require(repair.has_new_duplicate(arc, iteration), "Нет точного дубля для исправления")
+                        repair.target(api, internal)
                     result["repair_commit"] = repair.publish(
                         arc, api, internal, iteration, originals, imported, fixed, recheck, trunk
                     )
@@ -413,7 +437,6 @@ def inspect(number, imports, rows, trunk, result, retry=None):
         result["duplicates"] = result["duplicates"][len(in_trunk) :]
         originals = {name: old for name, old in originals.items() if old != imported[name]}
         files = [f for f in files if f["filename"] in originals]
-    policy.require(not retry, "Нет точного дубля для исправления")
     policy.require(not problems, "\n".join(problems))
     result["stage"] = "GitHub build-docs"
     runs = gh(f"commits/{sha}/check-runs?per_page=100")
@@ -429,7 +452,20 @@ def inspect(number, imports, rows, trunk, result, retry=None):
     )
     if imports:
         result["stage"] = "Arcanum import"
-        verify_import(internal, iteration, files, originals, result)
+        if verify_import(internal, iteration, files, originals, result):
+            policy.require(reviews() == rows, "Список импортов изменился")
+            recheck_sources(pr, path, releases, internal, result, iteration, auto)
+            policy.require(manual_ci_available(internal, iteration[0]), "Статус запуска CI изменился")
+            result.pop("stage", None)
+            result["reason"] = (
+                "Содержимое импорта совпадает с GitHub. В Аркануме откройте Merge checks → Check settings, "
+                "выберите All и нажмите Run now. После завершения CI я проверю результаты."
+            )
+            return "нужно запустить CI"
+        if retry and editorial_notified(result):
+            result.pop("stage", None)
+            result["already_notified"] = True
+            return "результат редакторской проверки уже отправлен"
     for entry, block, _, _, release in releases:
         result["stage"] = f"Eliza {Path(entry['file']).stem} {entry['version']}"
         entry["editorial"] = editorial(block, release)
@@ -494,11 +530,15 @@ def import_context(trunk):
     return int(pr), (int(diff_set), trunk, merge)
 
 
-def retry_imports(rows):
-    # Состояние ожидания вычисляем по самой итерации. Не храним и не применяем старые патчи.
+def scheduled_imports(rows):
+    # Доступ нужен только для публикации исправления. Для сверки достаточно чтения.
     for number, row in rows.items():
         if row["author"]["name"] != "robot-piglet":
             continue
+        if updated_last_day(row["updated_at"]):
+            yield number, active(number)
+            continue
+        # Для старых импортов сохраняем повторную попытку исправить дубль после выдачи доступа.
         try:
             repair.target(api, number)
         except policy.Review:
@@ -527,7 +567,7 @@ def run(report):
         ):
             raise ServiceError("Некорректный контекст проверки доступа")
         rows = reviews()
-        for event in retry_imports(rows):
+        for event in scheduled_imports(rows):
             published = check_pairs(report, rows, trunk, event, retry=True)
             # Успешная публикация переключила отдельную копию CI на ветку импорта.
             # Перед следующим PR возвращаем её к проверенной ревизии без force.
@@ -562,8 +602,6 @@ def check_pairs(report, rows, trunk, event, retry=False):
                 continue
         except policy.Review as exc:
             result.pop("stage", None)
-            if retry and result.get("waiting_for_access"):
-                return
             decision = "ожидаю доступа" if result.get("waiting_for_access") else "ручная проверка"
             result.update(decision=decision, reason=str(exc))
         except Exception as exc:
@@ -609,6 +647,32 @@ def notification_history(token):
     raise ServiceError("Неполная история JNS")
 
 
+def notification_item(row):
+    number = row["github"].rsplit("/", 1)[1]
+    ids = [url.rsplit("/", 1)[1] for url in sorted(row.get("imports", []))]
+    if not ids:
+        return number
+    item = f"arc-{number}-" + "-".join(ids)
+    if row.get("waiting_for_access"):
+        return item + f"-access-{row['iteration']}"
+    if row.get("iteration"):
+        item += f"-ds-{row['iteration']}"
+    return item
+
+
+def editorial_notified(row):
+    # Не тратим запросы к модели каждые 15 минут после подтверждения доставки.
+    # Чужое решение не переиспользуем: перед этим уже сверены файлы, релизы и CI.
+    token = os.environ.get("JNS_TOKEN")
+    if not token:
+        return False
+    item = notification_item(row) + "-editorial"
+    return any(
+        pending_request(token, item, digest(state)) is None
+        for state in ("импорт сверен, требуется preview\n", "ручная проверка\nЕсть редакторские замечания")
+    )
+
+
 def notifications(report):
     if "error" in report:
         yield "flow", digest(report["error"]), "YTsaurus · Не удалось проверить release notes\n" + report["error"]
@@ -617,18 +681,18 @@ def notifications(report):
         decision = row["decision"]
         reason = row.get("reason", "")
         imports = sorted(row.get("imports", []))
-        # Сохраняем старые ключи GitHub. Один импорт имеет общий ключ для запуска из PR и по расписанию.
-        item = number
+        if row.get("already_notified"):
+            continue
+        item = notification_item(row)
         subject = f"YTsaurus · GitHub PR #{number}"
         if imports:
             ids = [url.rsplit("/", 1)[1] for url in imports]
-            item = f"arc-{number}-" + "-".join(ids)
             subject = "YTsaurus · Аркадия PR #" + ", #".join(ids)
-        if row.get("waiting_for_access"):
-            item += f"-access-{row['iteration']}"
+        if imports and (decision == "импорт сверен, требуется preview" or reason == "Есть редакторские замечания"):
+            item += "-editorial"
         entries = row.get("releases") or ([row] if "file" in row else [])
         versions = [f"{Path(entry['file']).stem} {entry['version']}" for entry in entries]
-        lines = [subject, decision.capitalize(), row.get("stage", ""), reason, ", ".join(versions)]
+        lines = [subject, decision[:1].upper() + decision[1:], row.get("stage", ""), reason, ", ".join(versions)]
         if reason == "Есть редакторские замечания":
             for label, entry in zip(versions, entries):
                 verdict = entry["editorial"]

@@ -140,7 +140,9 @@ class PilotTests(TestCase):
         base, merge, trunk = "b" * 40, "c" * 40, "d" * 40
         iteration = (123, base, merge)
         updated = (124, trunk, "e" * 40)
-        rows = {42: {"author": {"name": "robot-piglet"}, "updated_at": self.pr["updated_at"]}}
+        rows = {
+            42: {"author": {"name": "robot-piglet"}, "updated_at": watch.datetime.now(watch.timezone.utc).isoformat()}
+        }
         old = {name: self.old for name in self.texts}
         old[c.FILE] = self.old.replace(c.MARKER, c.MARKER + self.block)
         imported = {name: old[name].replace(c.MARKER, c.MARKER + text) for name, text in self.texts.items()}
@@ -220,6 +222,106 @@ class PilotTests(TestCase):
             self.assertEqual(fixed["decision"], "точный дубль удалён")
             self.assertEqual(publish.call_args.args[6], {c.FILE: self.final[c.FILE]})
             self.assertEqual(publish.call_args.args[-1], trunk)
+
+    def test_scheduled_import_waiting_for_ci_without_write_access(self):
+        base, merge = "b" * 40, "c" * 40
+        iteration = (123, base, merge)
+        self.pr.update(additions=self.file["additions"], deletions=0, updated_at="2026-12-15T11:32:33Z")
+        rows = {
+            42: {"author": {"name": "robot-piglet"}, "updated_at": watch.datetime.now(watch.timezone.utc).isoformat()}
+        }
+        github = [
+            self.pr,
+            [self.file],
+            self.raw,
+            self.release,
+            {"sha": self.base},
+            {
+                "total_count": 1,
+                "check_runs": [
+                    {
+                        "name": "build-docs",
+                        "app": {"slug": "github-actions"},
+                        "head_sha": self.pr["head"]["sha"],
+                        "conclusion": "success",
+                    }
+                ],
+            },
+            self.pr,
+            self.release,
+        ]
+
+        def arc(*args):
+            if args[0] == "root":
+                return "/arcadia"
+            if args[0] == "info":
+                return json.dumps({"hash": base})
+            if args[0] == "status":
+                return ""
+            if args[:2] == ("diff", "--name-status"):
+                return f"M {c.FILE}\n"
+            if args[:2] == ("diff", "--git"):
+                return re.sub(r"^index .*\n", "", self.raw, flags=re.M)
+            if args[0] == "show":
+                return self.old if args[1].startswith(base) else self.old.replace(c.MARKER, c.MARKER + self.block)
+            self.fail(args)
+
+        details = {
+            "description": "GitHub-Pr-Id: https://github.com/ytsaurus/ytsaurus/pull/1953",
+            "auto_merge": "disabled",
+        }
+        pending = [
+            {"type": "build", "required": True, "status": "unknown"},
+            {"type": "services_configured", "required": True, "status": "pending"},
+        ]
+        state = {
+            "active_diff_set": {"id": 123, "status": "published"},
+            "ci_checks_button": {"status": "available", "last_launch": None},
+        }
+        env = dict(
+            WATCH_ACTION="release-notes-retry",
+            TARGET_REVISION=base,
+            IMPORT_MERGE=base,
+            IMPORT_PR="",
+            IMPORT_DIFF_SET="",
+            FIX_EXACT_DUPLICATES="true",
+            ARCADIA_PATH="/arcadia",
+        )
+        with patch.dict(watch.os.environ, env), patch.object(watch, "reviews", return_value=rows), patch.object(
+            watch, "details", return_value=details
+        ), patch.object(watch, "active", return_value=iteration), patch.object(
+            watch, "snapshot", return_value=(iteration, "disabled")
+        ), patch.object(
+            watch, "api"
+        ) as api, patch.object(
+            watch, "arc", side_effect=arc
+        ), patch.object(
+            watch, "gh"
+        ) as gh, patch.object(
+            watch.repair, "target"
+        ) as target, patch.object(
+            watch.repair, "publish"
+        ) as publish, patch.object(
+            watch, "editorial"
+        ) as model:
+            for checks, final, expected in [
+                (pending, state, "нужно запустить CI"),
+                (pending, state | {"ci_checks_button": {"status": "started"}}, "ручная проверка"),
+                (pending, state | {"active_diff_set": {"id": 124, "status": "published"}}, "ручная проверка"),
+                ([pending[0] | {"status": "skipped"}], state, "ручная проверка"),
+                ([pending[0] | {"status": "failure"}], state, "ручная проверка"),
+            ]:
+                report = {"results": [], "errors": 0}
+                api.side_effect = [checks, [], state, final]
+                gh.side_effect = github
+                watch.run(report)
+                row = report["results"][0]
+                self.assertEqual(row["decision"], expected)
+                self.assertTrue(row["content_verified"])
+                self.assertEqual("All" in next(watch.notifications(report))[2], expected == "нужно запустить CI")
+            target.assert_not_called()
+            publish.assert_not_called()
+            model.assert_not_called()
 
     def test_batch_candidate(self):
         self.batch()
@@ -574,29 +676,42 @@ class DuplicateRepairTests(TestCase):
         self.assertIn(("recheck",), self.calls)
         self.assertNotIn("push", [x[0] for x in self.calls])
 
-    def test_retry_ignores_non_targets_and_already_fixed_imports(self):
-        rows = {42: self.meta, 99: {"author": {"name": "other"}}}
-        with patch.object(watch, "api") as api, patch.object(
-            watch, "active", return_value=self.it
-        ) as active, patch.object(watch, "arc", side_effect=self.fake_arc):
-            for delta in [
-                {"shared_users": []},
-                {"shared_type": "for_all"},
-                {"status": "merged"},
-                {"auto_merge": "on_satisfied_requirements"},
-            ]:
-                api.return_value = self.meta | delta
-                self.assertEqual(list(watch.retry_imports(rows)), [])
+    def test_access_does_not_limit_discovery_or_authorize_unrelated_writes(self):
+        rows = {
+            42: self.meta | {"updated_at": watch.datetime.now(watch.timezone.utc).isoformat()},
+            99: {"author": {"name": "other"}},
+        }
+        with patch.object(watch, "active", return_value=self.it) as active:
+            self.assertEqual(list(watch.scheduled_imports(rows)), [(42, self.it)])
+            active.assert_called_once_with(42)
+        for delta in [
+            {"shared_users": []},
+            {"shared_type": "for_all"},
+            {"status": "merged"},
+            {"auto_merge": "on_satisfied_requirements"},
+        ]:
+            self.assertRaises(c.Review, watch.repair.target, Mock(return_value=self.meta | delta), 42)
+        self.assertTrue(watch.repair.has_new_duplicate(self.fake_arc, self.it))
+        for text in [
+            self.fixed[c.FILE],
+            self.imported[c.FILE].replace("Some text", "Edited", 2),
+            self.old + self.block,
+        ]:
+            self.imported[c.FILE] = text
+            self.assertFalse(watch.repair.has_new_duplicate(self.fake_arc, self.it))
+
+    def test_old_imports_only_retried_for_authorized_duplicates(self):
+        rows = {42: self.meta | {"updated_at": "2025-01-01T00:00:00Z"}}
+        with patch.object(watch, "active", return_value=self.it) as active, patch.object(
+            watch, "api"
+        ) as api, patch.object(watch, "arc", side_effect=self.fake_arc):
+            api.return_value = self.meta | {"shared_users": []}
+            self.assertEqual(list(watch.scheduled_imports(rows)), [])
             active.assert_not_called()
             api.return_value = self.meta
-            self.assertEqual(list(watch.retry_imports(rows)), [(42, self.it)])
-            for text in [
-                self.fixed[c.FILE],
-                self.imported[c.FILE].replace("Some text", "Edited", 2),
-                self.old + self.block,
-            ]:
-                self.imported[c.FILE] = text
-                self.assertEqual(list(watch.retry_imports(rows)), [])
+            self.assertEqual(list(watch.scheduled_imports(rows)), [(42, self.it)])
+            self.imported = self.fixed
+            self.assertEqual(list(watch.scheduled_imports(rows)), [])
 
     def test_new_trunk_and_revoked_access(self):
         self.current = "e" * 40
@@ -662,7 +777,7 @@ class ImportTriggerTests(TestCase):
             github.assert_not_called()
         return report, inspect
 
-    def test_retry_without_access_does_not_run_daily_scan_or_send(self):
+    def test_schedule_with_no_piglet_import_does_not_scan_github(self):
         env = self.env | {
             "WATCH_ACTION": "release-notes-retry",
             "IMPORT_PR": "",
@@ -673,9 +788,7 @@ class ImportTriggerTests(TestCase):
         report = {"results": [], "errors": 0}
         with patch.dict(watch.os.environ, env), patch.object(
             watch, "arc", side_effect=["/arcadia", json.dumps({"hash": self.base}), ""] * 3
-        ), patch.object(watch, "reviews", return_value=self.rows), patch.object(
-            watch.repair, "target", side_effect=watch.repair.WaitingForAccess("Нет доступа")
-        ), patch.object(
+        ), patch.object(watch, "reviews", return_value={42: {"author": {"name": "other"}}}), patch.object(
             watch, "gh"
         ) as github:
             watch.run(report)
@@ -929,6 +1042,29 @@ class NotificationTests(TestCase):
                 self.assertIn("GitHub PR #1932", self.sent[0]["params"]["message"]["string_value"])
                 self.assertIn("Аркадия PR #42", self.sent[1]["params"]["message"]["string_value"])
                 self.assertIn(self.row["imports"][0], self.sent[1]["params"]["message"]["string_value"])
+
+    def test_ci_prompt_once_per_import_iteration(self):
+        self.row.update(
+            imports=["https://a.yandex-team.ru/review/42"],
+            iteration=123,
+            decision="нужно запустить CI",
+            reason="All → Run now",
+        )
+        with patch.object(watch, "fetch", side_effect=self.status_only), patch.object(watch.time, "sleep"), patch.dict(
+            watch.os.environ, JNS_TOKEN="fake"
+        ):
+            for _ in range(2):
+                watch.notify(self.report, "fake")
+            self.assertEqual(len(self.sent), 1)
+            self.assertIn("Нужно запустить CI", self.sent[0]["params"]["message"]["string_value"])
+            self.assertFalse(watch.editorial_notified(self.row))
+            self.row.update(decision="импорт сверен, требуется preview", reason="")
+            watch.notify(self.report, "fake")
+            self.assertTrue(watch.editorial_notified(self.row))
+            self.row.update(iteration=124, decision="нужно запустить CI", reason="All → Run now")
+            self.assertFalse(watch.editorial_notified(self.row))
+            watch.notify(self.report, "fake")
+            self.assertEqual(len(self.sent), 3)
 
     def test_status_only_delivery(self):
         with patch.object(watch, "fetch", side_effect=self.status_only), patch.object(watch.time, "sleep"):
