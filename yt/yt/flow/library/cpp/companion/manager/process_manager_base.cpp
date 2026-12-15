@@ -16,6 +16,7 @@
 
 #include <library/cpp/yt/misc/guid.h>
 
+#include <util/string/ascii.h>
 #include <util/string/strip.h>
 #include <util/system/env.h>
 #include <util/system/getpid.h>
@@ -200,6 +201,14 @@ TIntrusivePtr<TProcessBase> TProcessManagerBase::CreateProcessWithEnvironment(
     IterateEnv([&] (TStringBuf name, TStringBuf value) {
         environment.emplace(std::string(name), std::string(value));
     });
+    // Flow nodes accept case-insensitive roles, while companion SDKs expect canonical names.
+    if (auto it = environment.find("YT_FLOW_MODE"); it != environment.end()) {
+        if (AsciiEqualsIgnoreCase(it->second, "Worker")) {
+            it->second = "Worker";
+        } else if (AsciiEqualsIgnoreCase(it->second, "Controller")) {
+            it->second = "Controller";
+        }
+    }
     environment["YT_FLOW_COMPANION_CONFIG"] = NYson::ConvertToYsonString(config, NYson::EYsonFormat::Text).ToString();
     // Do not log environment values: they may contain credentials.
     for (const auto& [name, value] : environment) {

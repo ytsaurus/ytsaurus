@@ -13,6 +13,7 @@
 #include "private.h"
 #include "queue_log_writer.h"
 #include "root_clients_cache.h"
+#include "vanilla_launcher.h"
 
 #include <yt/yt/flow/library/cpp/companion/client/companion_proxy.h>
 #include <yt/yt/flow/library/cpp/companion/client/companion_singleton_state.h>
@@ -296,29 +297,7 @@ private:
             config = PatchNode(config, ConvertToNode(NYson::TYsonString(TStringBuf(overridesEnvValue))));
         }
         Config_ = ConvertTo<TFlowNodeConfigPtr>(config);
-        // YT ports override fixed ports on shared-network hosts: 0/1 serve the node and 2/3
-        // serve companion RPC/monitoring. Missing port 3 disables only companion metrics and profiling.
-        if (const char* port0Env = std::getenv("YT_PORT_0")) {
-            int rpcPort = FromString<int>(port0Env);
-            Config_->RpcPort = rpcPort;
-            Config_->BusServer->Port = rpcPort;
-        }
-        if (const char* port1Env = std::getenv("YT_PORT_1")) {
-            Config_->MonitoringPort = FromString<int>(port1Env);
-        }
-        if (const char* port2Env = std::getenv("YT_PORT_2")) {
-            // Companion is optional in YSON, so create it on demand.
-            if (!Config_->Companion) {
-                Config_->Companion = New<NCompanion::TCompanionConfig>();
-            }
-            Config_->Companion->Port = FromString<int>(port2Env);
-        }
-        if (const char* port3Env = std::getenv("YT_PORT_3")) {
-            if (!Config_->Companion) {
-                Config_->Companion = New<NCompanion::TCompanionConfig>();
-            }
-            Config_->Companion->MonitoringPort = FromString<int>(port3Env);
-        }
+        NDetail::ApplyVanillaPortsFromEnvironment(Config_.Get());
         ConfigNode_ = ConvertToNode(Config_);
 
         SetupCrashRecording(Format("port%v", Config_->RpcPort));
@@ -375,6 +354,7 @@ private:
     void DoRunNodeInFiber()
     {
         Prepare();
+        PrepareCompanion();
 
         if (Any(Mode_ & EFlowRunMode::Worker)) {
             PrepareWorker();
@@ -603,8 +583,6 @@ private:
 
         InputManager_ = NWorker::CreateInputManager();
 
-        PrepareCompanion();
-
         MessageDistributor_ = NWorker::CreateMessageDistributor(
             JobDirectory_,
             PipelineAuthenticator_->CreateSelfCredentialsInjectingChannelFactory(ChannelFactory_),
@@ -744,7 +722,7 @@ private:
     }
 
     //! Publishes companion parameters into the companion singleton state.
-    //! Must be called before CreateJobTracker().
+    //! Must be called before either role can load companion resources.
     void PrepareCompanion()
     {
         auto config = Config_->Companion ? Config_->Companion : New<NCompanion::TCompanionConfig>();

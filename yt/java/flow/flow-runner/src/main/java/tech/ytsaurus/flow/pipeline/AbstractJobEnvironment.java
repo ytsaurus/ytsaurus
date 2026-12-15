@@ -26,11 +26,11 @@ abstract class AbstractJobEnvironment implements JobEnvironment {
     }
 
     @Override
-    public final String resolveJdkBinPath(@Nullable String handWrittenBinPath) {
+    public final String resolveJdkBinPath(@Nullable String handWrittenBinPath, YTreeMapNode task) {
         String envBinPath = envReader.getVarOptional(ENV_VAR_JDK_BIN_PATH)
                 .filter(path -> !path.isBlank())
                 .orElse(null);
-        return doResolveJdkBinPath(nonBlankOrNull(handWrittenBinPath), envBinPath);
+        return doResolveJdkBinPath(nonBlankOrNull(handWrittenBinPath), envBinPath, task);
     }
 
     /** Patches one vanilla task config for this environment. */
@@ -40,7 +40,8 @@ abstract class AbstractJobEnvironment implements JobEnvironment {
      * Resolves the java binary from the non-blank hand-written path and env value, each null
      * when not set; see #resolveJdkBinPath.
      */
-    protected abstract String doResolveJdkBinPath(@Nullable String handWrittenBinPath, @Nullable String envBinPath);
+    protected abstract String doResolveJdkBinPath(
+            @Nullable String handWrittenBinPath, @Nullable String envBinPath, YTreeMapNode task);
 
     private static @Nullable String nonBlankOrNull(@Nullable String path) {
         return path == null || path.isBlank() ? null : path;

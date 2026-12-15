@@ -7,10 +7,10 @@ import org.springframework.core.type.AnnotatedTypeMetadata;
 /**
  * Matches when the process launches a pipeline, i.e. {@code YT_FLOW_MODE} is not set.
  * <p>
- * The worker exports {@code YT_FLOW_MODE=Worker} to the companion it spawns, so an unset variable
+ * The host node exports {@code YT_FLOW_MODE} to the companion it spawns, so an unset variable
  * means the application was started by a user to submit the pipeline spec.
  *
- * @see OnFlowWorkerModeCondition
+ * @see OnFlowCompanionModeCondition
  * @see FlowRunnerBootstrap
  */
 public class OnFlowRunnerModeCondition implements Condition {

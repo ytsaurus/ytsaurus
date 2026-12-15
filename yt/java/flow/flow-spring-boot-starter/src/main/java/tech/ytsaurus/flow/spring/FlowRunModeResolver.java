@@ -10,7 +10,7 @@ import tech.ytsaurus.flow.config.FlowRunMode;
 /**
  * Resolves the Flow run mode a Spring application runs in.
  *
- * <p>The mode comes from {@code YT_FLOW_MODE}, which the worker exports to the companion it spawns.
+ * <p>The mode comes from {@code YT_FLOW_MODE}, which the Flow node exports to its companion.
  * The {@code flow.run-mode} property applies only when the variable is unset, which is how a test
  * selects a mode its JVM cannot express.
  *
@@ -33,21 +33,19 @@ final class FlowRunModeResolver {
      * @param environment the Spring environment carrying the {@code flow.run-mode} override.
      * @return the declared mode, or an empty optional in runner mode.
      * @throws IllegalArgumentException if either source holds an unknown mode name.
-     * @throws IllegalStateException    if the property contradicts a set {@code YT_FLOW_MODE}, or
-     *                                  either source selects Controller.
+     * @throws IllegalStateException    if the property contradicts a set {@code YT_FLOW_MODE}.
      */
     static Optional<FlowRunMode> resolve(Environment environment) {
         return resolve(environment, new EnvironmentReader());
     }
 
     static Optional<FlowRunMode> resolve(Environment environment, EnvironmentReader envReader) {
-        Optional<FlowRunMode> environmentMode =
-                FlowRunMode.fromEnvironment(envReader).map(FlowRunModeResolver::rejectController);
+        Optional<FlowRunMode> environmentMode = FlowRunMode.fromEnvironment(envReader);
         Optional<FlowRunMode> propertyMode = resolveProperty(environment);
 
         if (environmentMode.isPresent()) {
             // The environment wins, and a contradicting property is loud rather than ignored: a
-            // stale one must not re-role a worker-spawned companion.
+            // stale one must not change the host role of a companion.
             if (propertyMode != null && !propertyMode.equals(environmentMode)) {
                 throw new IllegalStateException(
                         "%s=%s contradicts %s=%s; remove the property outside tests".formatted(
@@ -74,23 +72,12 @@ final class FlowRunModeResolver {
         }
         for (FlowRunMode mode : FlowRunMode.values()) {
             if (mode.name().equalsIgnoreCase(value)) {
-                return Optional.of(rejectController(mode));
+                return Optional.of(mode);
             }
         }
         throw new IllegalArgumentException(
                 "%s has unknown value \"%s\"; expected Worker, Controller or %s (case-insensitive)".formatted(
                         RUN_MODE_PROPERTY, property, RUNNER_MODE));
-    }
-
-    /**
-     * Controller mode has no role here — no launch, no companion — so it fails startup rather than
-     * idling forever under keep-alive.
-     */
-    static FlowRunMode rejectController(FlowRunMode mode) {
-        if (mode == FlowRunMode.Controller) {
-            throw new IllegalStateException("Controller mode is not supported yet, got %s".formatted(mode));
-        }
-        return mode;
     }
 
     /**

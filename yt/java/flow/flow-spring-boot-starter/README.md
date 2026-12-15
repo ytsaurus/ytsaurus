@@ -30,7 +30,7 @@ public class WordCountApplication {
 }
 ```
 
-4. In Worker mode, the gRPC server starts when the Spring application context is ready.
+4. In `Worker` or `Controller` mode, the gRPC server starts when the Spring application context is ready.
 
 ## Companion resource classes
 

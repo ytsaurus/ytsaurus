@@ -107,6 +107,16 @@ class PipelineRunnerConfigTest {
     }
 
     @Test
+    public void testWorkerCanReadConfig() {
+        var reader = new MockEnvironmentReader();
+        reader.setVar(EnvironmentReader.ENV_VAR_FLOW_MODE, "Worker");
+
+        var config = new PipelineRunnerConfig(pipelinePath, reader);
+
+        assertEquals(FlowRunMode.Worker, config.getRunMode());
+    }
+
+    @Test
     public void testFailedValidation() {
         EnvironmentReader reader = Mockito.mock(EnvironmentReader.class);
         Mockito.when(reader.getVarOptional(EnvironmentReader.ENV_VAR_FLOW_MODE))

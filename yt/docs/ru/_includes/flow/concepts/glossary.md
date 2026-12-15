@@ -202,7 +202,9 @@ Flow взаимодействует с внешними системами (оч
 
 ### Companion (компаньон) {#companion}
 
-Отдельный процесс, запускаемый на одном хосте с [воркером](#worker) и выполняющий пользовательский код на [Python](../../../flow/python/getting-started.md), [Go](../../../flow/go/getting-started.md), [Java или Kotlin](../../../flow/java/getting-started.md) либо C++. Выполняет [компьютейшены](#computation) вне процесса воркера: как на языках, отличных от C++, так и с помощью [C++-компаньона](../../../flow/concepts/companion.md#cpp-companion). C++-компаньоны общаются с воркером по YT RPC и по умолчанию используют Unix-сокет. Компаньоны на Python, Go и JVM используют gRPC.
+Отдельный процесс, который выполняет пользовательский код на одном хосте с [воркером](#worker) или [контроллером](#controller). Компаньоны воркеров выполняют [компьютейшены](#computation). В компаньонах на [Python](../../../flow/python/getting-started.md), [Java или Kotlin](../../../flow/java/getting-started.md) и [C++](../../../flow/concepts/companion.md#cpp-companion) также можно размещать [ресурсы](#resource) воркера или контроллера. Компаньоны на [Go](../../../flow/go/getting-started.md) запускаются только на воркерах.
+
+C++-компаньоны общаются с воркером или контроллером по YT RPC и по умолчанию используют Unix-сокет. Компаньоны на Python, Go и JVM используют gRPC.
 
 Подробнее в разделе [Companion](../../../flow/concepts/companion.md).
 

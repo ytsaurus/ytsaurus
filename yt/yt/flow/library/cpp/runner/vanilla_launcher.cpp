@@ -4,6 +4,10 @@
 
 #include "config.h"
 
+#include <yt/yt/flow/library/cpp/common/spec.h>
+
+#include <yt/yt/flow/library/cpp/companion/client/config.h>
+
 #include <yt/yt/flow/library/cpp/controller/config.h>
 
 #include <yt/yt/flow/library/cpp/vanilla/current_operation.h>
@@ -31,6 +35,8 @@
 #include <yt/yt/core/logging/config.h>
 #include <yt/yt/core/logging/log.h>
 
+#include <yt/yt/core/misc/collection_helpers.h>
+
 #include <yt/yt/core/ytree/convert.h>
 #include <yt/yt/core/ytree/ephemeral_node_factory.h>
 #include <yt/yt/core/ytree/fluent.h>
@@ -38,7 +44,11 @@
 
 #include <yt/yt/library/auth/auth.h>
 
+#include <library/cpp/yt/containers/enum_indexed_array.h>
+
 #include <util/generic/size_literals.h>
+
+#include <util/string/cast.h>
 
 #include <util/system/env.h>
 #include <util/system/execpath.h>
@@ -55,6 +65,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <set>
 
 namespace NYT::NFlow {
@@ -68,17 +79,70 @@ using namespace NYson;
 
 namespace {
 
-// Fixed ports inside a vanilla job. Network-isolated jobs (own IP) don't collide, and
-// the monitoring resolver can target a known port. Chosen outside the privileged (<1024)
-// and ephemeral (>=32768) ranges. The user can still override them via the node_config patch.
-constexpr int DefaultRpcPort = 10080;
-constexpr int DefaultMonitoringPort = 10081;
-constexpr int DefaultCompanionPort = 10082;
-constexpr int DefaultCompanionMonitoringPort = 10083;
+////////////////////////////////////////////////////////////////////////////////
 
-// Default port counts include RPC and monitoring endpoints for each task.
-constexpr int DefaultControllerPortCount = 2;
-constexpr int DefaultWorkerPortCount = 4;
+// Values are the documented YT_PORT_<i> indices. New ports must be appended.
+DEFINE_ENUM(EVanillaPort,
+    ((NodeRpc)             (0))
+    ((NodeMonitoring)      (1))
+    ((CompanionRpc)        (2))
+    ((CompanionMonitoring) (3))
+);
+
+struct TVanillaPortDescriptor
+{
+    int DefaultPort;
+    void (*SetPort)(TFlowNodeConfig* config, int port);
+};
+
+NCompanion::TCompanionConfig* GetOrCreateCompanionConfig(TFlowNodeConfig* config)
+{
+    if (!config->Companion) {
+        config->Companion = New<NCompanion::TCompanionConfig>();
+    }
+    return config->Companion.Get();
+}
+
+// Network-isolated jobs use fixed ports outside the privileged and ephemeral ranges.
+// The monitoring resolver can target a known port there.
+// clang-format off
+constexpr TEnumIndexedArray<EVanillaPort, TVanillaPortDescriptor> VanillaPorts = {
+    {EVanillaPort::NodeRpc, {10080, [] (TFlowNodeConfig* config, int port) {
+        config->RpcPort = port;
+        config->BusServer->Port = port;
+    }}},
+    {EVanillaPort::NodeMonitoring, {10081, [] (TFlowNodeConfig* config, int port) {
+        config->MonitoringPort = port;
+    }}},
+    {EVanillaPort::CompanionRpc, {10082, [] (TFlowNodeConfig* config, int port) {
+        GetOrCreateCompanionConfig(config)->Port = port;
+    }}},
+    {EVanillaPort::CompanionMonitoring, {10083, [] (TFlowNodeConfig* config, int port) {
+        GetOrCreateCompanionConfig(config)->MonitoringPort = port;
+    }}},
+};
+// clang-format on
+
+constexpr int GetPortCountThrough(EVanillaPort port)
+{
+    return ToUnderlying(port) + 1;
+}
+
+// Respect explicitly configured ports, including a zero monitoring port.
+THashMap<std::string, int> BuildFixedCompanionPorts(const NCompanion::TCompanionConfigPtr& companion = nullptr)
+{
+    THashMap<std::string, int> ports;
+    auto addDefault = [&] (const std::string& key, EVanillaPort port) {
+        if (!companion || !companion->IsSet(key)) {
+            ports.emplace(key, VanillaPorts[port].DefaultPort);
+        }
+    };
+    addDefault("port", EVanillaPort::CompanionRpc);
+    addDefault("monitoring_port", EVanillaPort::CompanionMonitoring);
+    return ports;
+}
+
+////////////////////////////////////////////////////////////////////////////////
 
 // In-job file names for the binary and the node config; also the keys under vanilla/files.
 constexpr TStringBuf BinaryFileName = "flow_server";
@@ -547,11 +611,18 @@ void TVanillaConfig::Register(TRegistrar registrar)
         // An explicit `port_count = 0` keeps the fixed ports.
         if (!config->NetworkProject) {
             if (!config->Controller->PortCount) {
-                config->Controller->PortCount = DefaultControllerPortCount;
+                config->Controller->PortCount = GetPortCountThrough(EVanillaPort::NodeMonitoring);
             }
             if (!config->Worker->PortCount) {
-                config->Worker->PortCount = DefaultWorkerPortCount;
+                config->Worker->PortCount = GetPortCountThrough(EVanillaPort::CompanionMonitoring);
             }
+        }
+        // Both tasks persist local files under the same name in vanilla/files.
+        for (const auto& [name, path] : config->Controller->LocalFiles) {
+            auto it = config->Worker->LocalFiles.find(name);
+            THROW_ERROR_EXCEPTION_IF(it != config->Worker->LocalFiles.end() && it->second != path,
+                "Controller and worker specify different local files for %Qv",
+                name);
         }
         if (config->Acl) {
             ValidateVanillaOperationAcl(*config->Acl);
@@ -564,11 +635,11 @@ void TVanillaConfig::Register(TRegistrar registrar)
 TFlowNodeConfigPtr BuildDefaultVanillaNodeConfig(
     const NYPath::TRichYPath& pipelinePath,
     std::optional<std::string> proxyRole,
-    std::optional<int> workerPortCount)
+    std::optional<int> portCount)
 {
     // YT-allocated ports imply a shared-network host, where a fixed companion port may belong
     // to another job. Omit fixed companion ports there rather than risk cross-wiring.
-    bool useFixedCompanionPort = workerPortCount.value_or(0) == 0;
+    bool useFixedCompanionPorts = portCount.value_or(0) == 0;
 
     // clang-format off
     auto node = BuildYsonNodeFluently()
@@ -578,13 +649,10 @@ TFlowNodeConfigPtr BuildDefaultVanillaNodeConfig(
             .DoIf(proxyRole.has_value(), [&] (auto fluent) {
                 fluent.Item("proxy_role").Value(*proxyRole);
             })
-            .Item("rpc_port").Value(DefaultRpcPort)
-            .Item("monitoring_port").Value(DefaultMonitoringPort)
-            .DoIf(useFixedCompanionPort, [&] (auto fluent) {
-                fluent.Item("companion").BeginMap()
-                    .Item("port").Value(DefaultCompanionPort)
-                    .Item("monitoring_port").Value(DefaultCompanionMonitoringPort)
-                .EndMap();
+            .Item("rpc_port").Value(VanillaPorts[EVanillaPort::NodeRpc].DefaultPort)
+            .Item("monitoring_port").Value(VanillaPorts[EVanillaPort::NodeMonitoring].DefaultPort)
+            .DoIf(useFixedCompanionPorts, [&] (auto fluent) {
+                fluent.Item("companion").Value(BuildFixedCompanionPorts());
             })
             .Item("abort_on_unrecognized_options").Value(false)
         .EndMap();
@@ -626,6 +694,79 @@ TFlowNodeConfigPtr PatchVanillaNodeConfig(
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace NDetail {
+
+////////////////////////////////////////////////////////////////////////////////
+
+void ApplyVanillaPortsFromEnvironment(TFlowNodeConfig* config)
+{
+    for (auto port : TEnumTraits<EVanillaPort>::GetDomainValues()) {
+        auto name = Format("YT_PORT_%v", ToUnderlying(port));
+        if (const char* value = std::getenv(name.c_str())) {
+            VanillaPorts[port].SetPort(config, FromString<int>(value));
+        }
+    }
+}
+
+std::optional<int> GetVanillaControllerPortCount(
+    std::optional<int> portCount,
+    const TPipelineSpecPtr& pipelineSpec)
+{
+    constexpr int CompanionRpcPortCount = GetPortCountThrough(EVanillaPort::CompanionRpc);
+    int requestedPortCount = portCount.value_or(0);
+    if (requestedPortCount == 0 || requestedPortCount >= CompanionRpcPortCount) {
+        return portCount;
+    }
+
+    for (const auto& resourceId : GetControllerResourceIds(pipelineSpec)) {
+        const auto& className = GetOrCrash(pipelineSpec->Resources, resourceId)->ResourceClassName;
+        if (className == "NYT::NFlow::NCompanion::TCompanionManager" ||
+            className == "NYT::NFlow::NCompanion::TJavaCompanionManager")
+        {
+            return CompanionRpcPortCount;
+        }
+    }
+    return portCount;
+}
+
+TVanillaNodeConfigs BuildVanillaNodeConfigs(
+    const NYPath::TRichYPath& pipelinePath,
+    const std::optional<std::string>& proxyRole,
+    const TVanillaConfigPtr& vanillaConfig)
+{
+    int controllerPortCount = vanillaConfig->Controller->PortCount.value_or(0);
+    int workerPortCount = vanillaConfig->Worker->PortCount.value_or(0);
+    // Shared defaults must be safe for both tasks. A task using YT ports must not
+    // inherit fixed companion ports for slots it did not request.
+    auto common = BuildDefaultVanillaNodeConfig(pipelinePath, proxyRole, std::max(controllerPortCount, workerPortCount));
+    const auto& patch = vanillaConfig->NodeConfigPatch;
+    TVanillaNodeConfigs configs{
+        .Common = patch ? PatchVanillaNodeConfig(common, patch) : common,
+        .FixedTaskOverride = std::nullopt,
+    };
+
+    if ((controllerPortCount == 0) == (workerPortCount == 0)) {
+        return configs;
+    }
+
+    if (auto ports = BuildFixedCompanionPorts(configs.Common->Companion); !ports.empty()) {
+        // clang-format off
+        auto overrides = BuildYsonStringFluently(EYsonFormat::Text)
+            .BeginMap()
+                .Item("companion").Value(ports)
+            .EndMap();
+        // clang-format on
+        configs.FixedTaskOverride = std::string(overrides.ToString());
+    }
+    return configs;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace NDetail
+
+////////////////////////////////////////////////////////////////////////////////
+
 TVanillaOperationHandle LaunchInVanillaJob(
     const NYPath::TRichYPath& pipelinePath,
     const std::optional<std::string>& proxyRole,
@@ -641,10 +782,7 @@ TVanillaOperationHandle LaunchInVanillaJob(
     // uploaded; checking the names up front makes a missing variable fail before any of that.
     ValidateSecretEnv(vanillaConfig->SecretEnv);
 
-    auto nodeConfig = BuildDefaultVanillaNodeConfig(pipelinePath, proxyRole, vanillaConfig->Worker->PortCount);
-    if (vanillaConfig->NodeConfigPatch) {
-        nodeConfig = PatchVanillaNodeConfig(nodeConfig, vanillaConfig->NodeConfigPatch);
-    }
+    auto nodeConfigs = NDetail::BuildVanillaNodeConfigs(pipelinePath, proxyRole, vanillaConfig);
 
     auto pipelineCluster = pipelinePath.GetCluster().value();
     auto runtimeCluster = vanillaConfig->RuntimeCluster.value_or(pipelineCluster);
@@ -656,7 +794,7 @@ TVanillaOperationHandle LaunchInVanillaJob(
     auto nodeConfigFile = std::make_shared<TTempFile>(MakeTempName(/*wrkDir*/ nullptr, "config"));
     {
         TFileOutput output(nodeConfigFile->Name());
-        output << ConvertToYsonString(nodeConfig).ToString();
+        output << ConvertToYsonString(nodeConfigs.Common).ToString();
     }
 
     auto pipelineClient = GetClusterClient(clientsCache, pipelineCluster, proxyRole);
@@ -698,6 +836,9 @@ TVanillaOperationHandle LaunchInVanillaJob(
             task.Environment["YT_FLOW_JOB_PROXY_CLUSTER"] = runtimeCluster;
         }
         task.PortCount = config->PortCount.value_or(0);
+        if (task.PortCount == 0 && nodeConfigs.FixedTaskOverride) {
+            task.Environment["YT_FLOW_CONFIG"] = *nodeConfigs.FixedTaskOverride;
+        }
         task.LocalFiles = config->LocalFiles;
         task.CypressFiles = config->CypressFiles;
         task.Layers = config->Layers;
@@ -749,7 +890,7 @@ TVanillaOperationHandle LaunchInVanillaJob(
         spec.MaxFailedJobCount = static_cast<int>(vanillaConfig->MaxFailedJobCount);
         spec.MaxStderrCount = vanillaConfig->MaxStderrCount;
         spec.SolomonResolverTag = vanillaConfig->SolomonResolverTag;
-        spec.MonitoringPort = nodeConfig->MonitoringPort;
+        spec.MonitoringPort = nodeConfigs.Common->MonitoringPort;
         // Layers require porto nodes.
         spec.UsePorto = !vanillaConfig->Controller->Layers.empty() || !vanillaConfig->Worker->Layers.empty();
         spec.SecretEnv = vanillaConfig->SecretEnv;

@@ -18,22 +18,22 @@ The computation id must match the spec. The spec's `processing_function` still s
 
 Pass the populated pipeline to `NYT::NFlow::NCompanionServer::RunCompanionMain(argc, argv, std::move(pipeline))`, declared in `companion_main.h`. The executable's `ya.make` must depend on `yt/yt/flow/library/cpp/companion/server`; add the dependencies required by your functions and resources. The maintained build file above contains the complete dependency list for its example.
 
-## Connect the executable to the worker {#wiring}
+## Connect the executable to Flow {#wiring}
 
-The steps below use an executable installed at an absolute path. If Vanilla ships the executable through `vanilla.worker.local_files`, use the job-local path in step 2, for example `./word_count_companion`.
-
-1. Make the companion executable and its runtime dependencies available in the worker job environment. Use the existing [deployment instructions](../devops/vanilla/initial-deploy.md) for the worker; a path in the spec does not upload the executable by itself.
-1. Declare a `NYT::NFlow::NCompanion::TCompanionManager` resource and set `parameters.transport` to `yt_rpc`. In `parameters.entrypoint`, set `executable` to the executable's absolute path in that environment. `args` supplies command-line arguments and `env` supplies additional environment variables.
+1. Make the executable and its runtime dependencies available in each job environment that starts the companion. For a [Vanilla launch](../devops/vanilla/initial-deploy.md), use `vanilla.worker.local_files` or `vanilla.controller.local_files` to upload a local executable to the task sandbox.
+1. Declare a `NYT::NFlow::NCompanion::TCompanionManager` resource and set `parameters.transport` to `yt_rpc`. In its `parameters.entrypoint`, set `executable` to its absolute path in the job environment or to `./<file>` for an executable delivered to the sandbox. `args` supplies command-line arguments and `env` supplies additional environment variables.
 1. For each hosted computation, select a [companion computation class](../concepts/companion.md#computation-types) in `computation_class_name`, set `processing_function`, and require the manager on the worker under alias `CompanionManager` (`worker = %true`, `controller = %false`). Keep the computation id consistent with `AddTransform` or `AddSource`.
 1. When using the standard `flow_server` runner with function types registered only in the companion, set the runner configuration's `abort_on_specs_parseability_error` to `%false`. The runner cannot parse a function type absent from its own registry. The companion executable must still register the selected function and parameter schemas correctly.
 
-The manager uses a Unix domain socket by default. For YT RPC over TCP, set `parameters.use_unix_domain_socket` to `%false` in the static spec. Set `companion.port` in the node config or allocate at least three worker ports in Vanilla to receive the RPC port through `YT_PORT_2`. Stop the worker jobs before applying a change to this setting.
+For a controller-hosted resource, follow [Companion resource wiring](../concepts/companion.md#companion-resources) and set `controller = %true` on the resource requirement.
+
+The manager uses a Unix domain socket by default. For YT RPC over TCP, set `parameters.use_unix_domain_socket` to `%false` in the static spec. Set `companion.port` in the node config or allocate at least three ports for the task in Vanilla to receive the RPC port through `YT_PORT_2`. Stop the pipeline jobs before applying a change to this setting.
 
 The [C++ companion test harness]({{source-root}}/yt/yt/flow/library/python/integration_test_base/yt_flow_cpp_base.py) shows this separation: `flow_server` acts as the runner, while the manager entrypoint points to the C++ executable. Its integration test checks output that includes values loaded in the serving companion process.
 
 ## Startup and execution boundaries {#execution}
 
-`RunCompanionMain` starts the companion server. It requires worker-supplied `YT_FLOW_MODE=Worker` and `YT_FLOW_COMPANION_CONFIG` containing `transport = "yt_rpc"`. In Unix-socket mode, the worker supplies an absolute `unix_domain_socket_path` inside the job sandbox. For shell wrappers in this mode, use `exec` so the companion runs as a direct child of the worker. In TCP mode, the worker supplies a positive `port`. Use the runner to launch the pipeline; the companion entry point does not implement the runner's pipeline-launch command.
+`RunCompanionMain` starts the companion server. The standalone Flow worker or controller sets `YT_FLOW_MODE` to `Worker` or `Controller` and supplies `YT_FLOW_COMPANION_CONFIG` with `transport = "yt_rpc"`. In Unix-socket mode, the node supplies an absolute `unix_domain_socket_path` inside the job sandbox. In shell wrappers, use `exec` so the companion runs as a direct child of the node. In TCP mode, the node supplies a positive `port`. The worker sends computation batches to its companion. The controller uses its companion for hosted resources. Use the Flow runner to launch the pipeline; the companion entry point does not implement the runner's pipeline-launch command.
 
 The C++ companion uses one multithreaded process. Make shared objects safe for concurrent use.
 
@@ -41,7 +41,7 @@ The supported interfaces and their boundaries are described in [C++ companion li
 
 ## Companion-hosted resources and HTTP clients {#resources-and-http}
 
-Register hosted resource classes with `AddResource<TResource>()` and connect worker proxies using [Companion resource wiring](../concepts/companion.md#companion-resources). In a process function's `Init`, `IRuntimeInitContext::GetStaticResource(alias)` returns the bound companion-side resource. The [maintained mapper]({{source-root}}/yt/yt/flow/tests/companion/resource/cpp/companion/main.cpp) demonstrates this path. A resource that exists only in the worker is not transferred into the companion automatically.
+Register hosted resource classes with `AddResource<TResource>()` and connect proxies on the worker or controller using [Companion resource wiring](../concepts/companion.md#companion-resources). In a process function's `Init`, `IRuntimeInitContext::GetStaticResource(alias)` returns the bound companion-side resource. The [maintained mapper]({{source-root}}/yt/yt/flow/tests/companion/resource/cpp/companion/main.cpp) demonstrates this path. A resource that exists only in the worker is not transferred into the companion automatically.
 
 `IRuntimeInitContext::GetHttpClient()` and `GetHttpsClient()` provide shared HTTP clients. Configure them through `http_client_config`, `https_client_config` and `http_poller_threads` in the worker's `companion` block; see [TCompanionConfig](../generated_docs/all_yson_structs.md#NYT_NFlow_NCompanion_TCompanionConfig).
 
