@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"go.ytsaurus.tech/library/go/ptr"
+	"go.ytsaurus.tech/yt/go/compression"
 	"go.ytsaurus.tech/yt/go/proto/core/misc"
 	"go.ytsaurus.tech/yt/go/proto/core/rpc"
 	"go.ytsaurus.tech/yt/go/yterrors"
@@ -92,7 +93,7 @@ func (s *ResponseStream) Next() ([]byte, error) {
 
 		if attachment, ok := s.pop(); ok {
 			if attachment != nil {
-				return attachment, nil
+				return compression.NewCodec(compression.CodecID(s.reqHeader.GetResponseCodec())).Decompress(attachment)
 			}
 			s.closed = true
 		}
@@ -147,7 +148,7 @@ func (s *ResponseStream) pop() ([]byte, bool) {
 	s.queue = s.queue[1:]
 	s.mu.Unlock()
 
-	// The server counts a null or an empty attachment as one byte.
+	// The server counts the compressed size of an attachment, and a null or an empty attachment as one byte.
 	s.readPosition += max(int64(len(attachment)), 1)
 
 	select {

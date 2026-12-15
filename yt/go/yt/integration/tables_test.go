@@ -2,6 +2,8 @@ package integration
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"strings"
@@ -729,10 +731,12 @@ func TestReadTable(t *testing.T) {
 }
 
 func (s *Suite) TestReadTable(ctx context.Context, t *testing.T, yc yt.Client) {
-	// The table is larger than the window of a response stream in the rpc client.
+	// Random values keep the compressed table larger than the window of a response stream in the rpc client.
 	rows := make([]testRow, 12000)
 	for i := range rows {
-		rows[i] = testRow{Key: fmt.Sprintf("%09d", i), Value: strings.Repeat("v", 2048)}
+		value := make([]byte, 1536)
+		_, _ = rand.Read(value)
+		rows[i] = testRow{Key: fmt.Sprintf("%09d", i), Value: base64.StdEncoding.EncodeToString(value)}
 	}
 	path := s.TmpPath()
 	require.NoError(t, s.UploadSlice(path, rows))

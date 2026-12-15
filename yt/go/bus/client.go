@@ -526,10 +526,6 @@ func (c *ClientConn) handleStreamPayload(msg [][]byte) error {
 		return err
 	}
 
-	if header.GetCodec() != codecNone {
-		return fmt.Errorf("bus: stream payload codec %d is not supported", header.GetCodec())
-	}
-
 	reqID := misc.NewGUIDFromProto(header.RequestId)
 
 	c.l.Lock()
@@ -539,6 +535,11 @@ func (c *ClientConn) handleStreamPayload(msg [][]byte) error {
 	if !ok || req.stream == nil {
 		c.log.Debug("stream not found; ignoring payload", log.String("request_id", reqID.String()))
 		return nil
+	}
+
+	if header.GetCodec() != req.reqHeader.GetResponseCodec() {
+		return fmt.Errorf("bus: stream payload codec %d differs from response codec %d",
+			header.GetCodec(), req.reqHeader.GetResponseCodec())
 	}
 
 	req.stream.push(header.GetSequenceNumber(), msg[1:])

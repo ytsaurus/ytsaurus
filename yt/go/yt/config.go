@@ -215,6 +215,8 @@ type Config struct {
 
 	// CompressionCodec specifies codec used for compression of client requests and server responses.
 	//
+	// The RPC client applies it only to streamed responses; ClientCodecGZIP leaves them uncompressed.
+	//
 	// NOTE: this codec has nothing to do with codec used for storing table chunks.
 	CompressionCodec ClientCompressionCodec
 
