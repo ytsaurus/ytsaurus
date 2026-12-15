@@ -340,7 +340,10 @@ struct TConnectionDynamicConfig
     TDuration DefaultGetTabletInfosTimeout;
     TDuration DefaultTrimTableTimeout;
     TDuration DefaultGetOperationTimeout;
+
+    // TODO(bystrovserg): Remove in 27.1
     TDuration DefaultGetOperationRetryInterval;
+
     TDuration DefaultListJobsTimeout;
     TDuration DefaultGetJobTimeout;
     TDuration DefaultGetJobTraceTimeout;
