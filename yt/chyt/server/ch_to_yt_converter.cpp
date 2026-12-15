@@ -72,15 +72,14 @@
 
 #include <util/stream/buffer.h>
 
+#include <memory>
+
 namespace NYT::NClickHouseServer {
 
 using namespace NDecimal;
 using namespace NLogging;
 using namespace NTableClient;
 using namespace NYson;
-
-// Used only for YT_TLOG_FATAL below.
-static const TLogger Logger("CHToYTConverter");
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -90,11 +89,16 @@ namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+// Used only for YT_TLOG_FATAL below.
+static const TLogger Logger("CHToYTConverter");
+
+////////////////////////////////////////////////////////////////////////////////
+
 ui64 ConvertDateTime64ToYTTimestamp(i64 value)
 {
     if (value < 0) {
         THROW_ERROR_EXCEPTION("Negative value of type \"DateTime64\" is not convertible to YT timestamp");
-    } else if (value >= static_cast<i64>(NTableClient::TimestampUpperBound)) {
+    } else if (value >= static_cast<i64>(TimestampUpperBound)) {
         THROW_ERROR_EXCEPTION("Value of type \"DateTime64\" is greater than the max value of YT timestamp");
     }
 
@@ -630,6 +634,167 @@ private:
     {
         return LogicalType_;
     }
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+template <DB::TypeIndex TypeId, ESimpleLogicalValueType LogicalType, bool isNullable = true>
+class TTzTupleConverter
+    : public TConverterBase
+{
+public:
+    explicit TTzTupleConverter(DB::DataTypePtr dataType)
+        : TConverterBase(dataType)
+        , DataType_(std::move(dataType))
+    { }
+
+    void InitColumn(const DB::IColumn* column) override
+    {
+        auto* columnTuple = DB::checkAndGetColumn<DB::ColumnTuple>(column);
+        YT_VERIFY(columnTuple);
+        YT_VERIFY(columnTuple->getColumns().size() == 2);
+
+        auto* valueColumn = &*(columnTuple->getColumns()[0]);
+        auto* tzColumn = &*(columnTuple->getColumns()[1]);
+        if constexpr (isNullable) {
+            if (valueColumn->isNullable()) {
+                YT_VERIFY(tzColumn->isNullable());
+                auto* valueColumnNullable = DB::checkAndGetColumn<DB::ColumnNullable>(valueColumn);
+                YT_VERIFY(valueColumnNullable);
+                NullColumn_ = &valueColumnNullable->getNullMapColumn();
+                NullData_ = &NullColumn_->getData();
+
+                auto* tzColumnNullable = DB::checkAndGetColumn<DB::ColumnNullable>(tzColumn);
+                valueColumn = &valueColumnNullable->getNestedColumn();
+                tzColumn = &tzColumnNullable->getNestedColumn();
+            }
+        }
+        ValueColumn_ = valueColumn;
+        ValueData_ = ValueColumn_->size() > 0 ? ValueColumn_->getDataAt(0).data : nullptr;
+        TzColumn_ = tzColumn;
+        TzData_ = TzColumn_->size() > 0 ? reinterpret_cast<const DB::UInt16*>(TzColumn_->getDataAt(0).data) : nullptr;
+
+        TzStringHolder_.clear();
+        TzStringHolder_.reserve(ValueColumn_->size());
+
+        CurrentValueIndex_ = 0;
+    }
+
+    void FillValueRange(TMutableRange<TUnversionedValue> values) override
+    {
+        YT_VERIFY(values.size() == ValueColumn_->size());
+
+        for (int index = 0; index < static_cast<int>(values.size()); ++index) {
+            ui16 timezone = TzData_[index];
+            values[index].Type = EValueType::String;
+
+            #define TZ_XX(typeId, TChType) \
+                if constexpr (TypeId == DB::TypeIndex::typeId) { \
+                    auto* typedData = reinterpret_cast<const DB::TChType*>(ValueData_); \
+                    if constexpr (LogicalType == ESimpleLogicalValueType::TzTimestamp) { \
+                        auto val = ConvertDateTime64ToYTTimestamp(typedData[index]); \
+                        TzStringHolder_.push_back(NTzTypes::MakeTzString<TTzIntegerType<LogicalType>>(val, timezone)); \
+                    } else { \
+                        TzStringHolder_.push_back(NTzTypes::MakeTzString<TTzIntegerType<LogicalType>>(typedData[index], timezone)); \
+                    } \
+                    values[index].Data.String = TzStringHolder_.back().c_str(); \
+                    values[index].Length = TzStringHolder_.back().size(); \
+                } else
+
+            TZ_XX(Date, UInt16)
+            TZ_XX(Date32, Int32)
+            TZ_XX(DateTime, UInt32)
+            TZ_XX(DateTime64, DateTime64)
+            /* else */ {
+                THROW_ERROR_EXCEPTION(
+                    "Conversion of ClickHouse type %Qv to YT type system is not supported",
+                    DataType_->getName());
+            }
+
+            #undef TZ_XX
+        }
+
+        if constexpr (isNullable) {
+            YT_VERIFY(NullData_->size() == values.size());
+
+            for (int index = 0; index < static_cast<int>(NullData_->size()); ++index) {
+                if ((*NullData_)[index]) {
+                    values[index] = MakeUnversionedNullValue();
+                }
+            }
+        }
+    }
+
+    void ExtractNextValueYson(TCheckedInDebugYsonTokenWriter* writer) override
+    {
+        YT_ASSERT(CurrentValueIndex_ < std::ssize(*ValueColumn_));
+
+        if (!writer) {
+            ++CurrentValueIndex_;
+            return;
+        }
+
+        auto writeValue = [&] {
+            ui16 timezone = TzData_[CurrentValueIndex_];
+
+            #define TZ_XX(typeId, TChType) \
+                if constexpr (TypeId == DB::TypeIndex::typeId) { \
+                    auto* typedData = reinterpret_cast<const DB::TChType*>(ValueData_); \
+                    if constexpr (LogicalType == ESimpleLogicalValueType::TzTimestamp) { \
+                        auto val = ConvertDateTime64ToYTTimestamp(typedData[CurrentValueIndex_]); \
+                        writer->WriteBinaryString(NTzTypes::MakeTzString<TTzIntegerType<LogicalType>>(val, timezone)); \
+                    } else { \
+                        writer->WriteBinaryString(NTzTypes::MakeTzString<TTzIntegerType<LogicalType>>(typedData[CurrentValueIndex_], timezone)); \
+                    } \
+                } else
+
+            TZ_XX(Date, UInt16)
+            TZ_XX(Date32, Int32)
+            TZ_XX(DateTime, UInt32)
+            TZ_XX(DateTime64, DateTime64)
+            /* else */ {
+                THROW_ERROR_EXCEPTION(
+                    "Conversion of ClickHouse type %Qv to YT type system is not supported",
+                    DataType_->getName());
+            }
+
+            #undef TZ_XX
+        };
+
+        if constexpr (isNullable) {
+            if ((*NullData_)[CurrentValueIndex_]) {
+                writer->WriteEntity();
+            } else {
+                writeValue();
+            }
+        } else {
+            writeValue();
+        }
+
+        ++CurrentValueIndex_;
+    }
+
+    TLogicalTypePtr BuildLogicalType(bool /*annotateUnderlyingWithNativeType*/) const override
+    {
+        auto logicalType = SimpleLogicalType(LogicalType);
+        if constexpr (isNullable) {
+            return OptionalLogicalType(std::move(logicalType));
+        } else {
+            return logicalType;
+        }
+    }
+
+private:
+    const DB::ColumnUInt8* NullColumn_ = nullptr;
+    const DB::ColumnUInt8::Container* NullData_ = nullptr;
+    const DB::IColumn* ValueColumn_ = nullptr;
+    const DB::IColumn* TzColumn_ = nullptr;
+    const char* ValueData_ = nullptr;
+    const DB::UInt16* TzData_ = nullptr;
+    i64 CurrentValueIndex_ = 0;
+    std::vector<std::string> TzStringHolder_;
+
+    DB::DataTypePtr DataType_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1401,12 +1566,12 @@ private:
                 if (scale != 0 && scale != 6) {
                     if (Settings_->Composite->ConvertUnsupportedTypesToString) {
                         return CreateUnsupportedTypesToStringConverter(dataType, logicalTypeHint);
-                    } else {
-                        THROW_ERROR_EXCEPTION("ClickHouse type %Qv with scale %v is not representable as YT type: "
-                            "possible scales are 0 for YT Datetime64 and 6 for YT Timestamp64",
-                            DataType_->getName(),
-                            scale);
                     }
+
+                    THROW_ERROR_EXCEPTION("ClickHouse type %Qv with scale %v is not representable as YT type: "
+                        "possible scales are 0 for YT Datetime64 and 6 for YT Timestamp64",
+                        DataType_->getName(),
+                        scale);
                 }
 
                 if (auto elementType = ExtractSimpleTypeHint(logicalTypeHint); elementType.has_value()) {
@@ -1481,6 +1646,81 @@ private:
         }
         auto underlyingConverter = CreateConverter(dataTypeArray->getNestedType(), nestedLogicalTypeHint);
         return std::make_unique<TArrayConverter>(dataType, std::move(underlyingConverter));
+    }
+
+    template <DB::TypeIndex TypeId, ESimpleLogicalValueType LogicalType>
+    TConverterPtr DoCreateTzTupleConverter(const DB::DataTypePtr& dataType, bool isNullable) const
+    {
+        if (isNullable) {
+            return std::make_unique<TTzTupleConverter<TypeId, LogicalType, true>>(dataType);
+        } else {
+            return std::make_unique<TTzTupleConverter<TypeId, LogicalType, false>>(dataType);
+        }
+    }
+    TConverterPtr CreateTzTupleConverter(const DB::DataTypePtr& dataType, const TLogicalTypePtr& logicalTypeHint) const
+    {
+        auto dataTypeTuple = dynamic_pointer_cast<const DB::DataTypeTuple>(dataType);
+        YT_VERIFY(dataTypeTuple);
+        const auto& elements = dataTypeTuple->getElements();
+
+        auto notRepresentableError = [&] () {
+            return NYT::TError("ClickHouse type %Qv is not representable as YT type %Qlv",
+                DataType_->getName(),
+                *ExtractSimpleTypeHint(logicalTypeHint))
+                    .With("docs", "https://ytsaurus.tech/docs/en/user-guide/storage/data-types#time_zones");
+        };
+        if (elements.size() != 2) {
+            THROW_ERROR notRepresentableError();
+        }
+
+        auto valueType = elements[0]->getTypeId();
+        auto tzType = elements[1]->getTypeId();
+        bool isValueNullable = valueType == DB::TypeIndex::Nullable;
+        bool isTzNulable = tzType == DB::TypeIndex::Nullable;
+        if (isValueNullable ^ isTzNulable) {
+            THROW_ERROR notRepresentableError();
+        }
+
+        auto tzNestedType = tzType == DB::TypeIndex::Nullable
+            ? dynamic_pointer_cast<const DB::DataTypeNullable>(elements[1])->getNestedType()
+            : elements[1];
+        if (tzNestedType->getTypeId() != DB::TypeIndex::UInt16) {
+            THROW_ERROR notRepresentableError();
+        }
+
+        auto valueNestedType = valueType == DB::TypeIndex::Nullable
+            ? dynamic_pointer_cast<const DB::DataTypeNullable>(elements[0])->getNestedType()
+            : elements[0];
+        switch (valueNestedType->getTypeId()) {
+            case DB::TypeIndex::Date:
+                return DoCreateTzTupleConverter<DB::TypeIndex::Date, ESimpleLogicalValueType::TzDate>(dataType, isValueNullable);
+            case DB::TypeIndex::Date32:
+                return DoCreateTzTupleConverter<DB::TypeIndex::Date32, ESimpleLogicalValueType::TzDate32>(dataType, isValueNullable);
+            case DB::TypeIndex::DateTime:
+                return DoCreateTzTupleConverter<DB::TypeIndex::DateTime, ESimpleLogicalValueType::TzDatetime>(dataType, isValueNullable);
+            case DB::TypeIndex::DateTime64: {
+                int scale = DB::getDecimalScale(*valueNestedType);
+                if (scale != 0 && scale != 6) {
+                    THROW_ERROR_EXCEPTION("ClickHouse type %Qv with scale %v is not representable as YT type: "
+                        "possible scales are 0 for YT Datetime64 and 6 for YT Timestamp64",
+                        DataType_->getName(),
+                        scale);
+                }
+
+                switch (*ExtractSimpleTypeHint(logicalTypeHint)) {
+                    case ESimpleLogicalValueType::TzDatetime64:
+                        return DoCreateTzTupleConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::TzDatetime64>(dataType, isValueNullable);
+                    case ESimpleLogicalValueType::TzTimestamp64:
+                        return DoCreateTzTupleConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::TzTimestamp64>(dataType, isValueNullable);
+                    case ESimpleLogicalValueType::TzTimestamp:
+                        return DoCreateTzTupleConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::TzTimestamp>(dataType, isValueNullable);
+                    default:
+                        THROW_ERROR notRepresentableError();
+                }
+            }
+            default:
+                THROW_ERROR notRepresentableError();
+        }
     }
 
     TConverterPtr CreateTupleConverter(const DB::DataTypePtr& dataType, const TLogicalTypePtr& logicalTypeHint) const
@@ -1801,7 +2041,9 @@ private:
             case DB::TypeIndex::Array:
                 return CreateArrayConverter(dataType, logicalTypeHint);
             case DB::TypeIndex::Tuple:
-                return CreateTupleConverter(dataType, logicalTypeHint);
+                return logicalTypeHint && IsTzOrOptionalTzType(logicalTypeHint, /*checkForOptional*/ true)
+                    ? CreateTzTupleConverter(dataType, logicalTypeHint)
+                    : CreateTupleConverter(dataType, logicalTypeHint);
             case DB::TypeIndex::Decimal32:
             case DB::TypeIndex::Decimal64:
             case DB::TypeIndex::Decimal128:

@@ -10,6 +10,8 @@ from decimal_helpers import encode_decimal
 
 from yt.test_helpers import assert_items_equal
 
+import struct
+
 import yt.yson as yson
 
 import pytest
@@ -17,6 +19,113 @@ import pytest
 
 class TestComposite(ClickHouseTestBaseWithSharedClique):
     NUM_TEST_PARTITIONS = 2
+
+    @authors("ivanzhukov")
+    @pytest.mark.parametrize("as_tuple", [False, True])
+    @pytest.mark.parametrize("optimize_for", ["lookup", "scan"])
+    def test_tz_round_trip(self, clique, as_tuple, optimize_for):
+        types = {
+            "tz_date": ("Date", "H", 42),
+            "tz_datetime": ("DateTime", "I", 43),
+            "tz_timestamp": ("DateTime64(6)", "Q", 44_123_456),
+            "tz_date32": ("Date32", "I", -42 + (1 << 31)),
+            "tz_datetime64": ("DateTime64(0)", "Q", -43 + (1 << 63)),
+            "tz_timestamp64": ("DateTime64(6)", "Q", -44_123_456 + (1 << 63)),
+        }
+        source = f"{self.tmp_path}/tz_source"
+        target = f"{self.tmp_path}/tz_target"
+        schema = [{"name": "id", "type_v3": "int64"}]
+        schema += [{"name": name, "type_v3": name} for name in types]
+        schema += [
+            {"name": "maybe", "type_v3": optional_type("tz_timestamp64")},
+            {"name": "items", "type_v3": list_type(optional_type("tz_timestamp64"))},
+        ]
+        create("table", source, attributes={"schema": schema, "optimize_for": optimize_for})
+        create("table", target, attributes={"schema": schema, "optimize_for": optimize_for})
+
+        # GMT and Europe/Moscow have stable registry IDs 0 and 1.
+        rows = [{"id": zone, **{
+            name: struct.pack(f">{wire_type}H", encoded_time, zone)
+            for name, (_, wire_type, encoded_time) in types.items()
+        }} for zone in (0, 1)]
+        rows[0]["maybe"] = rows[0]["tz_timestamp64"]
+        rows[0]["items"] = [rows[1]["tz_timestamp64"], yson.YsonEntity(), rows[0]["tz_timestamp64"]]
+        rows[1]["maybe"] = yson.YsonEntity()
+        rows[1]["items"] = []
+        write_table(source, rows[:1])
+        write_table(f"<append=%true>{source}", rows[1:])
+
+        settings = {"chyt.conversion.tz_types_as_tuples": int(as_tuple)}
+        actual_types = get_schema_from_description(clique.make_query(
+            f'describe "{source}"', settings={**settings, "print_pretty_type_names": 0}))
+        expected_types = [{"name": "id", "type": "Int64"}]
+        expected_types += [
+            {"name": name, "type": f"Tuple(value {plain_type}, tz UInt16)" if as_tuple else plain_type}
+            for name, (plain_type, _, _) in types.items()
+        ]
+        optional = "Tuple(value Nullable(DateTime64(6)), tz Nullable(UInt16))" if as_tuple else "Nullable(DateTime64(6))"
+        expected_types += [
+            {"name": "maybe", "type": optional},
+            {"name": "items", "type": f"Array({optional})"},
+        ]
+        assert actual_types == expected_types
+        clique.make_query(f'insert into "{target}" select * from "{source}"', settings=settings)
+        actual_rows = list(yson.loads(
+            read_table(target, output_format="yson"), yson_type="list_fragment", encoding=None))
+        actual_rows.sort(key=lambda row: row[b"id"])
+        assert len(actual_rows) == len(rows)
+
+        default_zone = actual_rows[0][b"tz_timestamp64"][-2:]
+
+        def expected_value(value):
+            return value if as_tuple else value[:-2] + default_zone
+
+        for actual, expected in zip(actual_rows, rows):
+            assert actual[b"id"] == expected["id"]
+            for name in types:
+                assert actual[name.encode()] == expected_value(expected[name])
+            if expected["id"] == 0:
+                assert actual[b"maybe"] == expected_value(expected["maybe"])
+                assert actual[b"items"] == [
+                    expected_value(expected["items"][0]), yson.YsonEntity(), expected_value(expected["items"][2])]
+            else:
+                assert actual.get(b"maybe", yson.YsonEntity()) == yson.YsonEntity()
+                assert actual[b"items"] == []
+
+    @authors("ivanzhukov")
+    @pytest.mark.parametrize("as_tuple", [False, True])
+    def test_tz_sorted_predicates(self, clique, as_tuple):
+        table = f"{self.tmp_path}/tz_sorted"
+        create("table", table, attributes={"optimize_for": "scan", "schema": [
+            {"name": "k", "type_v3": optional_type("tz_timestamp64"), "sort_order": "ascending"},
+            {"name": "id", "type_v3": "int64", "sort_order": "ascending"},
+        ]})
+        write_table(table, [{"id": 0}])
+        for time, zone, row_id in [(42, 0, 1), (42, 1, 2), (43, 0, 3)]:
+            write_table(f"<append=%true>{table}", [
+                {"k": struct.pack(">QH", (1 << 63) + time * 1_000_000, zone), "id": row_id},
+            ])
+
+        settings = {"chyt.conversion.tz_types_as_tuples": int(as_tuple)}
+        unoptimized = {
+            **settings,
+            "chyt.execution.enable_read_range_inferring": 0,
+            "chyt.execution.enable_min_max_filtering": 0,
+            "chyt.execution.enable_min_max_optimization": 0,
+        }
+        target = "(toDateTime64(42, 6), toUInt16(1))" if as_tuple else "toDateTime64(42, 6)"
+        null_check = "isNull(k.value)" if as_tuple else "isNull(k)"
+        for op, tuple_ids, plain_ids in [
+                ("=", [2], [1, 2]), ("<", [1], []), ("<=", [1, 2], [1, 2]),
+                (">", [3], [3]), (">=", [2, 3], [1, 2, 3]), ("!=", [1, 3], [3])]:
+            query = f'select id from "{table}" where id > 0 and k {op} {target} order by id'
+            expected = [{"id": row_id} for row_id in (tuple_ids if as_tuple else plain_ids)]
+            assert clique.make_query(query, settings=unoptimized) == expected
+            assert clique.make_query(query, settings=settings) == expected
+
+        assert clique.make_query(f'select id from "{table}" where {null_check}', settings=settings) == [{"id": 0}]
+        query = f'select min(k) as minimum, max(k) as maximum from "{table}"'
+        assert clique.make_query(query, settings=settings) == clique.make_query(query, settings=unoptimized)
 
     @authors("ivanzhukov", "max42", "buyval01")
     def test_dict(self, clique):

@@ -300,8 +300,8 @@ std::optional<TExpressionConvertionResult> ConnverterImpl(
                     GetDataTypeBoolean(),
                     SimpleLogicalType(ESimpleLogicalValueType::Boolean),
                     context,
-                    !negated)
-                ) {
+                    !negated))
+                {
                     result.emplace();
                     result->Expression = New<TUnaryOpExpression>(
                         EValueType::Boolean,
@@ -314,8 +314,8 @@ std::optional<TExpressionConvertionResult> ConnverterImpl(
                     desiredDataType,
                     desiredLogicalType,
                     context,
-                    negated)
-                ) {
+                    negated))
+                {
                     TConstExpressionPtr expr = New<TFunctionExpression>(
                         EValueType::Boolean,
                         "is_null",

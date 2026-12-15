@@ -64,7 +64,11 @@ extern const std::string TableSchemaIdAttribute;
 
 extern const std::string ParamTransactionId;
 
-extern const TString LowCardinalityTag;
+extern const std::string LowCardinalityTag;
+
+//! Columns with the YT tz_* types tagged with this tag are represented in CH as
+//! `Tuple(value <datetime type>, tz UInt16)` instead of a plain datetime type.
+extern const std::string TzAsTupleTag;
 
 ////////////////////////////////////////////////////////////////////////////////
 
