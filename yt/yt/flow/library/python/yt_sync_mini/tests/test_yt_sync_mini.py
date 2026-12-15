@@ -8,7 +8,7 @@ This test creates a pipeline via ``client.create("pipeline", ...)``
 catalogue and cpp agree on:
 
 * The set of inner table paths, recursively below intermediate directories.
-  The known prebuilt ytserver resources 13574877676 and 14153084700 lack
+  The known prebuilt ytserver resources 13574877676 and 14543415812 lack
   the log tables and failed_messages, respectively. Both lack repaired_messages;
   only those resources are exempt from checking the corresponding tables' presence.
 * The column schema of each table, including canonical logical types.
@@ -47,7 +47,7 @@ LOG_TABLE_PATHS = {
 }
 TABLE_NODE_TYPES = {"table", "replicated_table", "chaos_replicated_table"}
 PREBUILT_YTSERVER_WITHOUT_LOG_TABLES = "13574877676"
-PREBUILT_YTSERVER_WITHOUT_FAILED_MESSAGES = "14153084700"
+PREBUILT_YTSERVER_WITHOUT_FAILED_MESSAGES = "14543415812"
 COMPACT_OUTPUT_DATA_SIZE_COLUMNS = {
     "compact_output_messages": {"data_size"},
     "compact_partition_output_messages": {"data_size"},
