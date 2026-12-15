@@ -4,7 +4,7 @@
 
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/misc/collection_helpers.h>
 
@@ -34,24 +34,6 @@ void TKeyCountPartitioningState::Register(TRegistrar registrar)
 {
     registrar.Parameter("observed_keys", &TThis::ObservedKeys).Default();
     registrar.Parameter("expired_before", &TThis::ExpiredBefore).Default();
-}
-
-i64 CountExecutableKeyCountOwners(const TFlowViewPtr& flowView, const TComputationId& computationId)
-{
-    const auto& layout = flowView->State->ExecutionSpec->Layout;
-    i64 count = 0;
-    for (const auto& [jobId, job] : layout->Jobs) {
-        const auto& partition = GetOrCrash(layout->Partitions, job->PartitionId);
-        if (partition->ComputationId != computationId) {
-            continue;
-        }
-        const auto* feedback = flowView->Feedback->PartitionJobStatuses.FindPtr(job->PartitionId);
-        const auto status = feedback ? (*feedback)->CurrentJobStatus : nullptr;
-        if (!status || status->JobId != jobId || !status->IsFinished) {
-            ++count;
-        }
-    }
-    return count;
 }
 
 void IngestObservedKeys(
@@ -175,9 +157,7 @@ TErrorOr<TKeyCountPartitioning::TResult> TKeyCountPartitioning::Partition(
     const i64 neededPartitions = State_->ObservedKeys.empty()
         ? 1
         : 1 + (std::ssize(State_->ObservedKeys) - 1) / maxKeys;
-    if (neededPartitions > maximum ||
-        CountExecutableKeyCountOwners(flowView, computationId) > maximum)
-    {
+    if (neededPartitions > maximum) {
         return block();
     }
 

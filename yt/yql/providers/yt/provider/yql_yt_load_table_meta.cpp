@@ -190,6 +190,7 @@ public:
         auto config = loadEpoch ? State_->Configuration->GetSettingsVer(settingsVer) : State_->Configuration->Snapshot();
         opts.Config(config)
             .ReadOnly(State_->Types->IsReadOnly || State_->Types->EngineType == EEngineType::Ytflow)
+            .PassiveExecution(State_->PassiveExecution)
             .Epoch(loadEpoch);
 
         auto future = State_->Gateway->GetTableInfo(std::move(opts));
@@ -250,7 +251,12 @@ public:
                     if (!rowSpec->Parse(tableDesc.Meta->Attrs, parseExpressionColumns, ctx)) {
                         return TStatus::Error;
                     }
-                    if (!State_->Configuration->UseNativeDescSort.Get().GetOrElse(false) && rowSpec->ClearNativeDescendingSort(ctx)) {
+                    // Schema changes and their predicted epochs must retain the physical sort order.
+                    if (!(tableDesc.Intents & TYtTableIntent::Alter)
+                        && !(tableDesc.RowSpec && tableDesc.RowSpec->IsSorted())
+                        && !State_->Configuration->UseNativeDescSort.Get().GetOrElse(false)
+                        && rowSpec->ClearNativeDescendingSort(ctx))
+                    {
                         if (!ctx.AddWarning(YqlIssue(TPosition(), EYqlIssueCode::TIssuesIds_EIssueCode_YT_NATIVE_DESC_SORT_IGNORED, "Native descending sort is ignored"))) {
                             return TStatus::Error;
                         }

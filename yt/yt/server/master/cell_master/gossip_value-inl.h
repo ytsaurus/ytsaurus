@@ -4,6 +4,9 @@
 #include "gossip_value.h"
 #endif
 
+#include <yt/yt/core/ytree/fluent.h>
+#include <yt/yt/core/ytree/serialize.h>
+
 namespace NYT::NCellMaster {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -67,6 +70,17 @@ void TGossipValue<TValue>::RegisterMetadata(auto&& registrar)
 {
     PHOENIX_REGISTER_FIELD(1, Cluster_);
     PHOENIX_REGISTER_FIELD(2, Multicell_);
+}
+
+template <class TValue>
+void Serialize(const TGossipValue<TValue>& value, NYson::IYsonConsumer* consumer)
+{
+    NYTree::BuildYsonFluently(consumer)
+        .BeginMap()
+            .Item("local").Value(value.GetLocalPtr())
+            .Item("cluster").Value(value.Cluster())
+            .Item("multicell").Value(value.Multicell())
+        .EndMap();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -94,7 +94,7 @@ template TQuery PartialRecordToQuery<TFinishedQueryPartial>(const TFinishedQuery
 
 ////////////////////////////////////////////////////////////////////////////////
 
-THashSet<std::string> GetUserSubjects(const std::string& user, const IClientPtr& client)
+std::optional<THashSet<std::string>> TryGetUserSubjects(const std::string& user, const IClientPtr& client)
 {
     // Get all subjects for the user.
     TGetNodeOptions options;
@@ -104,12 +104,25 @@ THashSet<std::string> GetUserSubjects(const std::string& user, const IClientPtr&
     auto userSubjectsOrError = WaitFor(client->GetNode(path, options));
     if (!userSubjectsOrError.IsOK()) {
         if (userSubjectsOrError.FindMatching(NYTree::EErrorCode::ResolveError)) {
-            return {};
+            return std::nullopt;
         }
         THROW_ERROR_EXCEPTION("Error while fetching user membership for the user %Qv", user)
             .With(userSubjectsOrError);
     }
     return ConvertTo<THashSet<std::string>>(userSubjectsOrError.Value());
+}
+
+THashSet<std::string> GetUserSubjectsOrThrow(const std::string& user, const IClientPtr& client)
+{
+    if (auto userSubjects = TryGetUserSubjects(user, client)) {
+        return std::move(*userSubjects);
+    }
+
+    THROW_ERROR_EXCEPTION(NSecurityClient::EErrorCode::AuthorizationError,
+        "User %Qv does not exist on the Query Tracker cluster; "
+        "request access to an access control object (ACO) to provision the user before using ACOs",
+        user)
+        .With("user", user);
 }
 
 bool HasQueryTrackerAdminAccess(
@@ -140,12 +153,14 @@ ESecurityAction CheckAccessControl(
     EPermission permission,
     const std::optional<std::string>& adminsGroup)
 {
-    auto userSubjects = GetUserSubjects(user, client);
+    auto accessControlObjectList = ConvertTo<std::optional<std::vector<std::string>>>(accessControlObjects);
+    auto userSubjects = accessControlObjectList && !accessControlObjectList->empty()
+        ? GetUserSubjectsOrThrow(user, client)
+        : TryGetUserSubjects(user, client).value_or(THashSet<std::string>{});
     if (HasQueryTrackerAdminAccess(userSubjects, adminsGroup)) {
         return ESecurityAction::Allow;
     }
 
-    auto accessControlObjectList = ConvertTo<std::optional<std::vector<std::string>>>(accessControlObjects);
     if (!accessControlObjectList) {
         return ESecurityAction::Deny;
     }

@@ -25,6 +25,9 @@ struct TDynamicSpecPatch
     TVersion Version;
     std::vector<TDynamicSpecPatchChange> Changes;
     std::optional<std::string> Comment;
+    std::optional<std::string> Author;
+    std::string CommitHash;
+    std::optional<int> Revision;
     TInstant Timestamp;
     std::optional<bool> ZeroDiff;
 
@@ -50,6 +53,7 @@ struct TDynamicSpecPatchRequest
     std::vector<TDynamicSpecPatchChange> Changes;
     std::optional<TVersion> PatchVersion;
     std::optional<std::string> Comment;
+    std::optional<std::string> Author;
     std::optional<TVersion> ExpectedVersion;
 };
 

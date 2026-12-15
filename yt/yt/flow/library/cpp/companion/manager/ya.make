@@ -19,7 +19,7 @@ PEERDIR(
     yt/yt/library/process
 
     yt/yt/flow/library/cpp/common
-    yt/yt/flow/library/cpp/misc
+    yt/yt/flow/library/cpp/status_profiler
     yt/yt/flow/library/cpp/resources
 )
 

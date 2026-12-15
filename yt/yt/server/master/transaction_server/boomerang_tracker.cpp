@@ -21,6 +21,7 @@
 #include <yt/yt/core/concurrency/periodic_executor.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 #include <yt/yt/core/rpc/response_keeper.h>
 
@@ -54,6 +55,7 @@ void TBoomerangTracker::TBoomerangWaveDescriptor::RegisterMetadata(auto&& regist
 }
 
 PHOENIX_DEFINE_TYPE(TBoomerangTracker::TBoomerangWaveDescriptor);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TBoomerangTracker::TBoomerangWaveDescriptor);
 
 ////////////////////////////////////////////////////////////////////////////////
 

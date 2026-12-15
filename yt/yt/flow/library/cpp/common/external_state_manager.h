@@ -10,6 +10,7 @@
 
 #include <yt/yt/flow/library/cpp/misc/public.h>
 #include <yt/yt/flow/library/cpp/misc/reconfigurable.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/client/api/public.h>
 #include <yt/yt/client/cache/public.h>
@@ -120,7 +121,7 @@ public:
     //! |stateName| is the name the state is declared under in the spec.
     //! Null (the default) means the manager cannot serve companion
     //! computations; using it on one is a spec-validation error.
-    virtual ICompanionStateAdapterPtr CreateCompanionAdapter(std::string stateName);
+    virtual ICompanionStateAdapterPtr CreateCompanionAdapter(TStateName stateName);
 
     struct TFilter
     {
@@ -246,7 +247,7 @@ public:
     //! |stateName| is the name the state is declared under in the spec.
     //! Null (the default) means the joiner cannot serve companion
     //! computations; using it on one is a spec-validation error.
-    virtual ICompanionStateAdapterPtr CreateCompanionAdapter(std::string stateName);
+    virtual ICompanionStateAdapterPtr CreateCompanionAdapter(TStateName stateName);
 
     struct TFilter
     {
@@ -269,9 +270,7 @@ public:
 
     virtual TFuture<TListResult> List(TFilter filter, i64 limit, std::optional<TKey> offsetExclusive = std::nullopt);
 
-    //! Called by a key visitor that sweeps the joiner as a weak source, once per read: the rows
-    //! the joiner listed over |range| whose keys are not in |visitKeys| get no visit, so a joiner
-    //! that keeps listed rows until a visit consumes them must drop those. Default: no-op.
+    //! Drops cached rows in |range| for which the key visitor will not produce a visit.
     virtual void RetainListed(const TKeyRange& range, const std::set<TKey>& visitKeys);
 };
 

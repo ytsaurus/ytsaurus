@@ -2,7 +2,7 @@
 
 #include "writer_storage.h"
 
-#include <yt/yt/flow/library/cpp/misc/public.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/core/concurrency/public.h>
 

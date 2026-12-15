@@ -120,6 +120,7 @@ static const ui32 ISSUE_TAIL_LEVELS = 3;
 
 const TString GeneralInfoComponent = "GeneralInfo";
 const TString UsernameLabel = "Username";
+const TString TaskProducerLabel = "TaskProducer";
 const TString UserIsRobotLabel = "UserIsRobot";
 const TString ExcludeFromQPlayerLabel = "ExcludeFromQPlayer";
 const TString EndTimeLabel = "EndTime";
@@ -608,6 +609,7 @@ public:
         if (TaskData->HasUsername()) {
             QContext_.GetWriter()->Put({GeneralInfoComponent, UsernameLabel}, TaskData->GetUsername()).GetValueSync();
         }
+        QContext_.GetWriter()->Put({GeneralInfoComponent, TaskProducerLabel}, NProto::TTaskData::ETaskProducer_Name(TaskData->GetTaskProducer())).GetValueSync();
         QContext_.GetWriter()->Put({GeneralInfoComponent, UserIsRobotLabel}, isRobot ? "1" : "0").GetValueSync();
         bool excludeFromQPlayer = status == TProgram::TStatus::Ok && isRobot && !EnableQPlayerForRobot_;
         QContext_.GetWriter()->Put({GeneralInfoComponent, ExcludeFromQPlayerLabel}, excludeFromQPlayer ? "1" : "0").GetValueSync();
@@ -1162,17 +1164,14 @@ private:
     void DoInit() {
         UserMetrics->IncCounter("action", NProto::ETaskAction_Name(Action));
         UserMetrics->IncCounter("syntax", NProto::ESyntax_Name(TaskData->GetSyntax()));
-        const auto projectLangVersion = ProjectSettingsFromProto(TaskData->GetProject().GetSettings()).LangVer;
-        TLangVersion langVersion = projectLangVersion.GetOrElse(MinLangVersion);
-        TStringBuf langVersionSource = projectLangVersion ? "project settings" : "default";
+        TLangVersion langVersion = MinLangVersion;
         if (TaskData->HasLangVer()) {
             if (!ParseLangVersion(TaskData->GetLangVer(), langVersion)) {
                 throw TTaskProcessingException() << "Can't parse LangVer";
             }
-            langVersionSource = "task";
         }
         YQL_LOG(INFO) << "Effective LangVer: " << FormatLangVersion(langVersion).GetOrElse("unknown")
-            << ", source: " << langVersionSource;
+            << ", source: " << (TaskData->HasLangVer() ? "task" : "default");
         ProgramFactory->SetLanguageVersion(langVersion);
 
         if (TaskData->HasMaxLangVer()) {
@@ -1642,6 +1641,11 @@ private:
 
     TTaskResultChanges::TMask FillErrorsWithFinal(NProto::TTaskResult* taskResultDelta) {
         if (!Program) {
+            // Initialization can record issues directly on the task before a program exists.
+            if (TaskResult->ErrorsSize() || TaskResult->IssuesSize()) {
+                TTaskResultChanges::Copy(taskResultDelta, *TaskResult, TTaskResultChanges::ERRORS);
+                return TTaskResultChanges::ERRORS;
+            }
             return 0;
         }
         Program->GetPrimary()->FinalizeIssues();
@@ -2418,14 +2422,14 @@ struct TYqlRunnableTaskFactory::TImpl {
         MetricsDecorator = std::move(decorator);
     }
 
-    TProgramFactoryPtr NewProgramFactory(const TString& runner) {
+    TProgramFactoryPtr NewProgramFactory(const TString& runner, NProto::TTaskData::ETaskProducer taskProducer) {
         // TODO (jamel): make TProgramFactory thread-safe
         auto progFactory = MakeIntrusive<TProgramFactory>(
                     !!GetEnv("YQL_DETERMINISTIC_MODE"),
                     FuncRegistry.Get(), LibrariesContext.NextUniqueId,
                     DataProvidersInit, runner);
 
-        progFactory->SetIssueReportTarget(" to YQL (st/YQLSUPPORT)");
+        progFactory->SetIssueReportTarget(ExtGetIssueReportTarget(taskProducer));
         progFactory->SetUdfIndex(UdfIndex, UdfIndexPackageSet);
         progFactory->SetGatewaysConfig(&GatewaysConfig);
         progFactory->AddUserDataTable(UserData);
@@ -2462,7 +2466,7 @@ struct TYqlRunnableTaskFactory::TImpl {
                 return CreateSqlLibraryMetaTask(std::move(data), std::move(watcher), std::move(userMetrics), ModuleResolver);
             default:
                 return MakeIntrusive<TYqlRunnableTask>(
-                    NewProgramFactory(runner),
+                    NewProgramFactory(runner, data->GetTaskProducer()),
                     Clusters,
                     ClusterPathPrefixes,
                     DefaultTranslationCluster,

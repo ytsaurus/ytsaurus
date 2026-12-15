@@ -20,6 +20,16 @@ constexpr double MaxOrderingKeyLowPart = static_cast<double>(1ULL << OrderingKey
 
 } // namespace NDetail
 
+inline ui64 GetOrderingKeyClass(TSystemTimestamp key)
+{
+    return key.Underlying() >> NDetail::OrderingKeyPriorityShift;
+}
+
+inline ui64 GetOrderingKeyTimestamp(TSystemTimestamp key)
+{
+    return key.Underlying() & ((ui64{1} << NDetail::OrderingKeyPriorityShift) - 1);
+}
+
 inline TSystemTimestamp MakeOrderingKey(
     TSystemTimestamp alignmentTimestamp,
     TSystemTimestamp systemTimestamp,

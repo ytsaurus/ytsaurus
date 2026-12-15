@@ -89,6 +89,7 @@ class FlowExecuteTestBase(FlowTestBase):
     TEST_FLOW_CORE_TARGET = _env_flag("FLOW_EXECUTE_TEST_FLOW_CORE_TARGET")
     TEST_LEGACY_SPEC_RECOVERY = _env_flag("FLOW_EXECUTE_TEST_LEGACY_SPEC_RECOVERY")
     CHECK_PIPELINE_MARKER_ERRORS = _env_flag("FLOW_EXECUTE_CHECK_PIPELINE_MARKER_ERRORS")
+    CHECK_CONTROLLER_CERTIFICATE_PINNING = _env_flag("FLOW_EXECUTE_CHECK_CONTROLLER_CERTIFICATE_PINNING")
 
     def setup_method(self, method):
         super(FlowExecuteTestBase, self).setup_method(method)
@@ -998,8 +999,13 @@ class FlowExecuteTestBase(FlowTestBase):
             pipeline_binary_args={"--config": pipeline_config_path},
             workers_count=1,
             controllers_count=1,
-            problems=False,
+            additional_env={"YT_FLOW_WAIT": "0"},
         ) as federation:
+            # The fixture and the runner poll for Working independently. If we pause before the runner
+            # sees Working, the controller restart below can make it retry startup and resubmit the
+            # original dynamic spec over our edits. With YT_FLOW_WAIT=0 the runner exits after it sees
+            # Working, so waiting for its exit closes this race.
+            federation.wait(timeout=180)
             self.client.pause_pipeline(self.pipeline_path)
             self.wait_pipeline_state("paused")
 
@@ -1021,6 +1027,7 @@ class FlowExecuteTestBase(FlowTestBase):
             assert pin_id == get_spec()["version"]
             patch = get_patches(pin_id)["patches"][0]
             assert patch["patch_id"] == pin_id
+            assert patch["author"] == self.client.get_current_user()["user"]
             assert patch["comment"] == "Pin period / причина"
             assert patch["changes"] == [{"path": period_path, "value": 1001}]
             assert patch["zero_diff"]
@@ -1477,6 +1484,53 @@ class FlowExecuteTestBase(FlowTestBase):
         assert len(rows) == 1
         return rows[0]["value"]
 
+    def _check_proxy_certificate_pinning(self, leader, foreign_certificate):
+        bus_config = self.client.get("//sys/@cluster_connection/bus_client")
+        assert bus_config["encryption_mode"] == "required"
+        assert bus_config["verification_mode"] == "full"
+        assert foreign_certificate != leader["certificate_pem"]
+
+        proxy_url = self.client.config["proxy"]["url"]
+        clients = {
+            backend: yt_wrapper.YtClient(
+                proxy=proxy_url,
+                token="",
+                config={
+                    "backend": backend,
+                    "proxy": {"request_timeout": 5000, "retries": {"count": 1}},
+                    "driver_config": {
+                        "connection_type": "rpc",
+                        "cluster_url": proxy_url,
+                        "proxy_role": self.RPC_PROXY_ROLE,
+                        "rpc_timeout": 5000,
+                    },
+                },
+            )
+            for backend in ("http", "rpc")
+        }
+        argument = {"path": "/node_info/certificate_sha256"}
+        for backend, client in clients.items():
+            result = client.flow_execute(self.pipeline_path, "get-controller-orchid", argument)
+            assert result["value"] == leader["certificate_sha256"], backend
+
+        foreign_leader = deepcopy(leader)
+        foreign_leader["certificate_pem"] = foreign_certificate
+        try:
+            self.client.insert_rows(
+                f"{self.pipeline_path}/flow_control", [{"key": "leader_controller", "value": foreign_leader}]
+            )
+            for backend, client in clients.items():
+                with pytest.raises(YtResponseError) as error:
+                    client.flow_execute(self.pipeline_path, "get-controller-orchid", argument)
+                assert error.value.contains_text("Failed to establish TLS/SSL session"), (backend, str(error.value))
+        finally:
+            self.client.insert_rows(
+                f"{self.pipeline_path}/flow_control", [{"key": "leader_controller", "value": leader}]
+            )
+        for backend, client in clients.items():
+            result = client.flow_execute(self.pipeline_path, "get-controller-orchid", argument)
+            assert result["value"] == leader["certificate_sha256"], backend
+
     @pytest.mark.authors(["timoninmaxim"])
     def test_controller_certificate_published(self):
         self.prepare_environment()
@@ -1539,6 +1593,9 @@ class FlowExecuteTestBase(FlowTestBase):
                 new_leader["certificate_sha256"]
                 == hashlib.sha256(ssl.PEM_cert_to_DER_cert(new_leader["certificate_pem"])).hexdigest().upper()
             )
+
+            if self.CHECK_CONTROLLER_CERTIFICATE_PINNING and self.external_yt_config is None:
+                self._check_proxy_certificate_pinning(new_leader, pem)
 
     @pytest.mark.authors(["pechatnov"])
     def test_legacy_spec_recovery_without_flow_view(self):

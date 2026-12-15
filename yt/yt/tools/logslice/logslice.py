@@ -438,7 +438,7 @@ def resolve_logslice(explicit_path):
             need_build = False
         else:
             eprint("Existing logslice is too large to be a release build "
-                   "({:.0f} MiB); rebuilding with -r.".format(size / 1024 / 1024))
+                   "({:.0f} MiB); rebuilding with -r".format(size / 1024 / 1024))
 
     if need_build:
         ya = os.path.join(arcadia_root, "ya")
@@ -622,7 +622,7 @@ class Ssh:
                        "(non-fatal): {}".format(
                            " ".join(argv), result.returncode, attempts, error))
         elif retry_on_empty and warn_on_error:
-            eprint("Warning: ssh {} returned empty output after {} attempt(s)."
+            eprint("Warning: ssh {} returned empty output after {} attempt(s)"
                    .format(" ".join(argv), attempts))
         return result.stdout
 
@@ -836,7 +836,7 @@ class Ssh:
         if remote_md5 == local_md5:
             if self.verbose:
                 eprint("Remote {} already matches local binary (md5={}); "
-                       "skipping copy.".format(remote_path, local_md5[:8]))
+                       "skipping copy".format(remote_path, local_md5[:8]))
             return
         self._copy_via_ssh(local_path, remote_path)
 
@@ -873,7 +873,7 @@ class Ssh:
                     or "timed out" in err):
                 hint = ("\n  This usually means the ssh control socket expired "
                         "(ControlPersist) or the host needs a Yubikey/TouchID "
-                        "touch. Re-run, or open a long-lived socket once with: "
+                        "touch; re-run, or open a long-lived socket once with: "
                         "ssh -M -S <path> -o ControlPersist={} {} true "
                         "and pass --control-socket <path>.".format(
                             self._control_persist, self.host))
@@ -1965,10 +1965,10 @@ def _run_main(context):
             parser.error("IOTracker logs require a valid finite -t/-e window in ascending order")
     if args.start and start_time is None:
         eprint("Warning: could not parse start time {!r}; "
-               "scanning all files.".format(args.start))
+               "scanning all files".format(args.start))
     if args.end and end_time is None:
         eprint("Warning: could not parse end time {!r}; "
-               "scanning all files.".format(args.end))
+               "scanning all files".format(args.end))
     if cron_job and (
             start_time is None or end_time is None or start_time > end_time):
         parser.error("Cron jobs require a valid finite -t/-e window in ascending order")
@@ -2006,11 +2006,11 @@ def _run_main(context):
         parser.error("could not normalize IOTracker window to the server timezone")
     if args.start and start_time is None:
         eprint("Warning: could not normalize start time {!r} to remote "
-               "timezone {}; log coverage remains unresolved."
+               "timezone {}; log coverage remains unresolved"
                .format(args.start, server_timezone))
     if args.end and end_time is None:
         eprint("Warning: could not normalize end time {!r} to remote "
-               "timezone {}; log coverage remains unresolved."
+               "timezone {}; log coverage remains unresolved"
                .format(args.end, server_timezone))
 
     # The archive (older, time-named files) is searched alongside the live logs;

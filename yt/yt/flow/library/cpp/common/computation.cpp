@@ -75,6 +75,12 @@ void TComputationStatus::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("node_traverse", &TThis::NodeTraverse)
         .Default();
+    registrar.Parameter("stream_reports", &TThis::StreamReports)
+        .Default()
+        .DontSerializeDefault();
+    registrar.Parameter("inflight_history", &TThis::InflightHistory)
+        .Default()
+        .DontSerializeDefault();
     registrar.Parameter("processing_observation", &TThis::ProcessingObservation)
         .DontSerializeDefault()
         .Default();
@@ -102,6 +108,16 @@ void TComputationPartitionStatus::Register(TRegistrar registrar)
     registrar.Parameter("sink_statuses", &TThis::SinkStatuses)
         .Default();
 }
+
+////////////////////////////////////////////////////////////////////////////////
+
+void IComputation::SetInputProgress(THashMap<TStreamId, TStreamProgressPtr> /*inputStreams*/)
+{
+    THROW_ERROR_EXCEPTION("Computation does not support the InflightWindows progress mode");
+}
+
+void IComputation::TrimInflightHistory(NTransactionClient::TTimestamp /*timestamp*/)
+{ }
 
 ////////////////////////////////////////////////////////////////////////////////
 

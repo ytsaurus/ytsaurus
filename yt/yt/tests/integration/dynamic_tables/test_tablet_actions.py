@@ -1704,6 +1704,13 @@ class TabletBalancerBase(TabletActionsBase):
         with raises_yt_error(".* must be less than or equal to .*"):
             set("//tmp/t/@tablet_balancer_config/min_tablet_size", 5)
 
+        set("//tmp/t/@tablet_balancer_config/min_tablet_count", 4)
+        for attribute in ("desired_tablet_count", "tablet_balancer_config/desired_tablet_count"):
+            with raises_yt_error(".* must be less than or equal to .*"):
+                set(f"//tmp/t/@{attribute}", 3)
+        assert get("//tmp/t/@desired_tablet_count") == 4
+        remove("//tmp/t/@tablet_balancer_config/min_tablet_count")
+
         remove("//tmp/t/@min_tablet_size")
         remove("//tmp/t/@desired_tablet_size")
         remove("//tmp/t/@max_tablet_size")

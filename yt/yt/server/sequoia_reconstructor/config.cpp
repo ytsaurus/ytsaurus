@@ -60,6 +60,9 @@ void TMulticellMapReduceSequoiaReconstructorConfig::Register(TRegistrar registra
     registrar.Parameter("table_paths", &TThis::TablePaths)
         .NonEmpty();
 
+    registrar.Parameter("require_unique_keys", &TThis::RequireUniqueKeys)
+        .Default(true);
+
     registrar.Parameter("mapper_job_count", &TThis::MapperJobCount)
         .Default(10)
         .GreaterThan(0);

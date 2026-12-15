@@ -4,6 +4,7 @@
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
 #include <yt/yt/flow/library/cpp/misc/retryable_transaction.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/api/client.h>
 #include <yt/yt/client/api/transaction.h>
@@ -200,7 +201,7 @@ TControllerExternalStateBundle BuildControllerExternalStateBundle(
         context->PipelinePath = pipelinePath;
         context->SerializedInvoker = perRequestInvoker;
         context->StatusProfiler = statusProfiler;
-        context->Profiler = profiler.WithTag("external_state_manager", name);
+        context->Profiler = profiler.WithTag("external_state_manager", name.Underlying());
         context->Logger = logger.WithTag("ExternalStateManager", name);
 
         auto dynamicContext = New<TDynamicExternalStateManagerContext>();
@@ -266,12 +267,14 @@ TErrorOr<std::optional<TKey>> ResolveExactKey(
 {
     if (argument.KeyAsYson) {
         try {
-            return std::optional<TKey>(BuildKeyFromYson(
+            auto key = BuildKeyFromYson(
                 *argument.KeyAsYson,
                 targetSchema,
                 evaluatorCache,
                 logger,
-                /*ignoreUnknownColumns*/ true));
+                /*ignoreUnknownColumns*/ true);
+            ValidateKey(key, targetSchema);
+            return std::optional<TKey>(std::move(key));
         } catch (const std::exception& ex) {
             return TError(ex);
         }
@@ -286,11 +289,13 @@ TErrorOr<std::optional<TKey>> ResolveExactKey(
             return std::optional<TKey>{};
         }
         try {
-            return std::optional<TKey>(ConvertKeyToSchema(
+            auto key = ConvertKeyToSchema(
                 *it->second->SourceKey,
                 computationKeySchema,
                 targetSchema,
-                converterCache));
+                converterCache);
+            ValidateKey(key, targetSchema);
+            return std::optional<TKey>(std::move(key));
         } catch (const std::exception& ex) {
             return TError(ex);
         }
@@ -315,7 +320,7 @@ std::vector<TExternalStateFilter> BuildExternalStateFilters(
     std::vector<TExternalStateFilter> filters;
     const bool hasExactKeyRequest = argument.KeyAsYson || argument.PartitionId;
 
-    auto addFilter = [&] (const std::string& name, const NTableClient::TTableSchemaPtr& keySchema) {
+    auto addFilter = [&] (const TStateName& name, const NTableClient::TTableSchemaPtr& keySchema) {
         if (argument.Name && *argument.Name != name) {
             return;
         }
@@ -362,9 +367,9 @@ namespace {
 template <class TExternal>
 void FetchExternalKeys(
     const TExternal& external,
-    const std::string& name,
+    const TStateName& name,
     const std::vector<TKey>& keys,
-    std::map<TKey, THashMap<std::string, NYson::TYsonString>>& grouped,
+    std::map<TKey, THashMap<TStateName, NYson::TYsonString>>& grouped,
     std::vector<std::string>& errors)
 {
     if (keys.empty()) {
@@ -401,8 +406,8 @@ TReadExternalStatesResult ReadExternalStates(
     TReadExternalStatesResult result;
 
     // Group rendered states by realized TKey; multiple externals with the same key share one row.
-    std::map<TKey, THashMap<std::string, NYson::TYsonString>> managerGrouped;
-    std::map<TKey, THashMap<std::string, NYson::TYsonString>> joinerGrouped;
+    std::map<TKey, THashMap<TStateName, NYson::TYsonString>> managerGrouped;
+    std::map<TKey, THashMap<TStateName, NYson::TYsonString>> joinerGrouped;
 
     // Mode-3 limit fairness: managers and joiners each get their own |limit| budget,
     // split across the range filters within their own section.
@@ -424,7 +429,7 @@ TReadExternalStatesResult ReadExternalStates(
     auto handle = [&] (
         const auto& external,
         const TExternalStateFilter& filter,
-        std::map<TKey, THashMap<std::string, NYson::TYsonString>>& grouped,
+        std::map<TKey, THashMap<TStateName, NYson::TYsonString>>& grouped,
         i64 perFilterLimit) {
         using TExternalType = std::decay_t<decltype(*external)>;
         using TExternalFilter = typename TExternalType::TFilter;
@@ -513,7 +518,7 @@ TDeleteExternalStatesResult DeleteExternalStates(
 {
     TDeleteExternalStatesResult result;
 
-    auto countMatch = [&] (const std::string& name) {
+    auto countMatch = [&] (const TStateName& name) {
         result.Matched.Total += 1;
         result.Matched.Details[computationId][name] += 1;
     };

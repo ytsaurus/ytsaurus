@@ -9,15 +9,37 @@ namespace NYT::NFlow {
 ////////////////////////////////////////////////////////////////////////////////
 
 template <class TStateHolder>
-TFuture<TMutableStateKeyClient<TStateHolder>> IRuntimeInitContext::CreateMutableStateKeyClient(TStringBuf name) const
+TFuture<TMutableStateKeyClient<TStateHolder>> IRuntimeInitContext::CreateMutableStateKeyClient(const TStateName& name) const
 {
-    return WithPrefix(name)->CreateMutableStateKeyClient<TStateHolder>();
+    return WithPrefix(name.Underlying())->CreateMutableStateKeyClient<TStateHolder>();
+}
+
+template <class TStateHolder>
+TFuture<TMutableStateKeyClient<TStateHolder>> IRuntimeInitContext::CreateMutableStateKeyClient(
+    const TStateName& name,
+    TMutableStateKeyClientOptions options) const
+{
+    try {
+        return WithPrefix(name.Underlying())->DoCreateMutableStateKeyClient<TStateHolder>(options);
+    } catch (const std::exception& ex) {
+        return MakeFuture<TMutableStateKeyClient<TStateHolder>>(TError(ex));
+    }
 }
 
 template <class TStateHolder>
 TFuture<TMutableStateKeyClient<TStateHolder>> IRuntimeInitContext::CreateMutableStateKeyClient() const
 {
-    return CreateMutableStateKeyProvider(&New<TYsonSerializableStateHolder<TStateHolder>>)
+    return DoCreateMutableStateKeyClient<TStateHolder>({});
+}
+
+template <class TStateHolder>
+TFuture<TMutableStateKeyClient<TStateHolder>> IRuntimeInitContext::DoCreateMutableStateKeyClient(
+    TMutableStateKeyClientOptions options) const
+{
+    auto futureProvider = options.AutoPreload
+        ? CreateMutableStateKeyProvider(&New<TYsonSerializableStateHolder<TStateHolder>>)
+        : CreateMutableStateKeyProviderWithOptions(&New<TYsonSerializableStateHolder<TStateHolder>>, options);
+    return std::move(futureProvider)
         .AsUnique()
         .Apply(BIND([] (TErrorOr<IMutableStateKeyProviderPtr>&& result) {
             return TMutableStateKeyClient<TStateHolder>(std::move(result.ValueOrThrow()));
@@ -31,9 +53,19 @@ void IRuntimeInitContext::InitClient(TMutableStateKeyClient<TStateHolder>& clien
 }
 
 template <class TStateHolder>
-void IRuntimeInitContext::InitClient(TMutableStateKeyClient<TStateHolder>& client, TStringBuf name) const
+void IRuntimeInitContext::InitClient(TMutableStateKeyClient<TStateHolder>& client, const TStateName& name) const
 {
-    WithPrefix(name)->InitClient<TStateHolder>(client);
+    WithPrefix(name.Underlying())->InitClient<TStateHolder>(client);
+}
+
+template <class TStateHolder>
+void IRuntimeInitContext::InitClient(
+    TMutableStateKeyClient<TStateHolder>& client,
+    const TStateName& name,
+    TMutableStateKeyClientOptions options) const
+{
+    client = NConcurrency::WaitFor(CreateMutableStateKeyClient<TStateHolder>(name, options))
+        .ValueOrThrow();
 }
 
 template <class TStateHolder>
@@ -53,9 +85,9 @@ void IRuntimeInitContext::InitClient(TJoinedStateKeyClient<TStateHolder>& client
 }
 
 template <class TStateHolder>
-void IRuntimeInitContext::InitClient(TJoinedStateKeyClient<TStateHolder>& client, TStringBuf name) const
+void IRuntimeInitContext::InitClient(TJoinedStateKeyClient<TStateHolder>& client, const TStateName& name) const
 {
-    WithPrefix(name)->InitClient<TStateHolder>(client);
+    WithPrefix(name.Underlying())->InitClient<TStateHolder>(client);
 }
 
 template <class TStateHolder>
@@ -75,15 +107,15 @@ void IRuntimeInitContext::InitExternalStateClient(TJoinedStateKeyClient<TStateHo
 }
 
 template <class TStateHolder>
-void IRuntimeInitContext::InitExternalStateClient(TMutableStateKeyClient<TStateHolder>& client, TStringBuf name) const
+void IRuntimeInitContext::InitExternalStateClient(TMutableStateKeyClient<TStateHolder>& client, const TStateName& name) const
 {
-    WithPrefix(name)->InitExternalStateClient<TStateHolder>(client);
+    WithPrefix(name.Underlying())->InitExternalStateClient<TStateHolder>(client);
 }
 
 template <class TStateHolder>
-void IRuntimeInitContext::InitExternalStateClient(TJoinedStateKeyClient<TStateHolder>& client, TStringBuf name) const
+void IRuntimeInitContext::InitExternalStateClient(TJoinedStateKeyClient<TStateHolder>& client, const TStateName& name) const
 {
-    WithPrefix(name)->InitExternalStateClient<TStateHolder>(client);
+    WithPrefix(name.Underlying())->InitExternalStateClient<TStateHolder>(client);
 }
 
 template <class T>

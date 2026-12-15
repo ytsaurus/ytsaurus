@@ -3,6 +3,7 @@
 #include "block_builder.h"
 
 #include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/concurrency/delayed_executor.h>
 

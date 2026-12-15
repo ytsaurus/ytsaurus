@@ -1706,7 +1706,7 @@ class TestReadInOrder(ClickHouseTestBase):
                 def format_expected(sort_description):
                     return self._format_sort_description(sort_description) if sort_description else None
 
-                coordinator_sort_descriptions = self._get_step_sort_descriptions(explain, "ReadFromYTRemote")
+                coordinator_sort_descriptions = self._get_step_sort_descriptions(explain, "ReadFromYTCoordinator")
                 assert coordinator_sort_descriptions == [format_expected(coordinator_sort_description)], \
                     f"Coordinator sort description {coordinator_sort_descriptions} differs from expected {explain_message}"
 
@@ -2909,8 +2909,15 @@ class TestInputFetchingSharedClique(ClickHouseTestBaseWithSharedClique):
         output_last_line_no_dist = output_no_dist[-1]["explain"].strip()
         output_last_line_dist = output_dist[-1]["explain"].strip()
 
-        assert output_last_line_no_dist.endswith(f"ReadFromYTRemote (Tables: [{self.tmp_path}/t, ] )")
-        assert output_last_line_dist.endswith("ReadFromPreparedSource (Read from NullSource)")
+        assert output_last_line_no_dist.endswith(f"ReadFromYTCoordinator (Tables: [{self.tmp_path}/t, ] )")
+        assert output_last_line_dist.endswith("ReadFromYTExecutor (Read from NullSource)")
+
+        query = f"SELECT a FROM `{table_path}` PREWHERE a = 1"
+        plan = clique.make_query("EXPLAIN PLAN actions=1, distributed=1 " + query)
+        lines = [row["explain"].strip() for row in plan]
+        source_index = lines.index("ReadFromYTExecutor (Read from NullSource)")
+        assert lines[source_index + 1] == "Prewhere info"
+        assert clique.make_query(query) == []
 
 
 @enable_sequoia

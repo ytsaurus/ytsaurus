@@ -462,6 +462,10 @@ func (c *Controller) ParseSpeclet(specletYson yson.RawValue) (any, error) {
 }
 
 func (c *Controller) needsRestart(ctx context.Context, oplet *strawberry.Oplet) (bool, error) {
+	if !oplet.Active() {
+		return false, nil
+	}
+
 	speclet := oplet.ControllerSpeclet().(Speclet)
 	if !speclet.RestartOnVersionDriftOrDefault(c.config.DefaultRestartOnVersionDrift) {
 		return false, nil

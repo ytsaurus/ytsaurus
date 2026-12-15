@@ -179,6 +179,7 @@ struct TCypressProxyDynamicConfig
     THashMap<ETreeScope, int> VectorizedSubbatchSizeOverrides;
 
     bool EnableAccessLog;
+    bool EnableRecursiveCopyAccessLog;
 
     NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
 

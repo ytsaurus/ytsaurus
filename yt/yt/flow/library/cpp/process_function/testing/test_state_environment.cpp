@@ -11,7 +11,7 @@
 
 #include <yt/yt/flow/library/cpp/misc/retryable_client.h>
 #include <yt/yt/flow/library/cpp/misc/retryable_transaction.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/cache/cache.h>
 #include <yt/yt/client/unittests/mock/client.h>
@@ -31,8 +31,8 @@ class TExternalAwareInitContext
     : public IRuntimeInitContext
 {
 public:
-    using TExternalManagerMap = THashMap<std::string, IExternalStateManagerPtr>;
-    using TExternalJoinerMap = THashMap<std::string, IExternalStateJoinerPtr>;
+    using TExternalManagerMap = THashMap<TStateName, IExternalStateManagerPtr>;
+    using TExternalJoinerMap = THashMap<TStateName, IExternalStateJoinerPtr>;
     using TStaticResourceMap = THashMap<TResourceId, IResourcePtr>;
 
     TExternalAwareInitContext(
@@ -53,6 +53,13 @@ public:
     TFuture<IMutableStateKeyProviderPtr> CreateMutableStateKeyProvider(std::function<IStateHolderPtr()> ctor) const override
     {
         return Underlying_->CreateMutableStateKeyProvider(std::move(ctor));
+    }
+
+    TFuture<IMutableStateKeyProviderPtr> CreateMutableStateKeyProviderWithOptions(
+        std::function<IStateHolderPtr()> ctor,
+        TMutableStateKeyClientOptions options) const override
+    {
+        return Underlying_->CreateMutableStateKeyProviderWithOptions(std::move(ctor), options);
     }
 
     TFuture<IJoinedStateKeyProviderPtr> CreateJoinedStateKeyProvider(std::function<IStateHolderPtr()> ctor) const override
@@ -81,7 +88,7 @@ public:
             ResultHandlerContext_);
     }
 
-    const std::string& GetPrefix() const override
+    const TStateName& GetPrefix() const override
     {
         return Underlying_->GetPrefix();
     }
@@ -151,7 +158,7 @@ protected:
         return *ResultHandlerContext_;
     }
 
-    IExternalStateManagerPtr GetExternalStateManagerOrThrow(const std::string& name) const override
+    IExternalStateManagerPtr GetExternalStateManagerOrThrow(const TStateName& name) const override
     {
         auto it = ExternalManagers_->find(name);
         if (it == ExternalManagers_->end()) {
@@ -160,7 +167,7 @@ protected:
         return it->second;
     }
 
-    IExternalStateJoinerPtr GetExternalStateJoinerOrThrow(const std::string& name) const override
+    IExternalStateJoinerPtr GetExternalStateJoinerOrThrow(const TStateName& name) const override
     {
         auto it = ExternalJoiners_->find(name);
         if (it == ExternalJoiners_->end()) {
@@ -452,16 +459,16 @@ void TTestStateEnvironment::RegisterStaticResource(const TResourceId& resourceId
     EmplaceOrCrash(*StaticResources_, resourceId, std::move(resource));
 }
 
-void TTestStateEnvironment::RegisterExternalState(TStringBuf name, IExternalStateManagerPtr manager)
+void TTestStateEnvironment::RegisterExternalState(const TStateName& name, IExternalStateManagerPtr manager)
 {
     // The init context resolves managers by GetPrefix(), which equals the prefix the
     // function reaches via WithPrefix(name) from the root (empty) prefix.
-    auto prefix = ExtendStateNamePrefix(/*prefix*/ {}, name);
+    auto prefix = CanonicalizeStateName(name);
     EmplaceOrCrash(*ExternalManagers_, prefix, std::move(manager));
 }
 
 TInMemorySimpleExternalStateManagerPtr TTestStateEnvironment::RegisterExternalState(
-    TStringBuf name,
+    const TStateName& name,
     NTableClient::TTableSchemaPtr stateSchema,
     NTableClient::TTableSchemaPtr keySchema)
 {
@@ -469,7 +476,7 @@ TInMemorySimpleExternalStateManagerPtr TTestStateEnvironment::RegisterExternalSt
 }
 
 TInMemorySimpleExternalStateManagerPtr TTestStateEnvironment::RegisterExternalState(
-    TStringBuf name,
+    const TStateName& name,
     NTableClient::TTableSchemaPtr stateSchema,
     NTableClient::TTableSchemaPtr keySchema,
     TExternalStateTimestampSpecPtr timestampSpec)
@@ -483,14 +490,14 @@ TInMemorySimpleExternalStateManagerPtr TTestStateEnvironment::RegisterExternalSt
     return manager;
 }
 
-void TTestStateEnvironment::RegisterExternalStateJoiner(TStringBuf name, IExternalStateJoinerPtr joiner)
+void TTestStateEnvironment::RegisterExternalStateJoiner(const TStateName& name, IExternalStateJoinerPtr joiner)
 {
-    auto prefix = ExtendStateNamePrefix(/*prefix*/ {}, name);
+    auto prefix = CanonicalizeStateName(name);
     EmplaceOrCrash(*ExternalJoiners_, prefix, std::move(joiner));
 }
 
 TInMemorySimpleExternalStateJoinerPtr TTestStateEnvironment::RegisterExternalStateJoiner(
-    TStringBuf name,
+    const TStateName& name,
     NTableClient::TTableSchemaPtr stateSchema,
     NTableClient::TTableSchemaPtr keySchema)
 {
@@ -498,7 +505,7 @@ TInMemorySimpleExternalStateJoinerPtr TTestStateEnvironment::RegisterExternalSta
 }
 
 TInMemorySimpleExternalStateJoinerPtr TTestStateEnvironment::RegisterExternalStateJoiner(
-    TStringBuf name,
+    const TStateName& name,
     NTableClient::TTableSchemaPtr stateSchema,
     NTableClient::TTableSchemaPtr keySchema,
     TExternalStateTimestampSpecPtr timestampSpec)
@@ -509,19 +516,19 @@ TInMemorySimpleExternalStateJoinerPtr TTestStateEnvironment::RegisterExternalSta
 }
 
 TStateJoinerSpecPtr TTestStateEnvironment::RegisterStateJoiner(
-    TStringBuf name,
-    TStringBuf stateName,
+    const TStateName& name,
+    const TStateName& stateName,
     NTableClient::TTableSchemaPtr keySchemaOverride)
 {
     auto spec = New<TStateJoinerSpec>();
     // Read this environment's own computation's state, so the producing function (run against
     // the same environment) writes exactly what the joiner reads back.
     spec->ComputationId = ManagerContext_->ComputationId;
-    spec->StateName = std::string(stateName);
+    spec->StateName = stateName;
     spec->JoinOn = New<TStateJoinSpec>();
     spec->JoinOn->KeySchemaOverride = std::move(keySchemaOverride);
     spec->AutoPreload = false;
-    EmplaceOrCrash(ManagerContext_->StateJoiners, ExtendStateNamePrefix(/*prefix*/ {}, name), spec);
+    EmplaceOrCrash(ManagerContext_->StateJoiners, CanonicalizeStateName(name), spec);
     return spec;
 }
 

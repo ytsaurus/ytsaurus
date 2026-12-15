@@ -5,9 +5,10 @@
 #include <yt/yt/client/table_client/public.h>
 
 #include <Storages/MergeTree/KeyCondition.h>
-#include <Core/NamesAndTypes.h>
+
 #include <Core/Block.h>
 #include <Core/Field.h>
+#include <Core/NamesAndTypes.h>
 
 namespace NYT::NClickHouseServer {
 
@@ -74,6 +75,7 @@ void ToUnversionedValue(const DB::Field& field, NTableClient::TUnversionedValue*
 NTableClient::TUnversionedOwningValue ToUnversionedOwningValue(
     const DB::Field& field,
     const DB::DataTypePtr& dataType,
+    const NTableClient::TLogicalTypePtr& logicalTypeHint,
     const TConversionSettingsPtr& settings);
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -84,14 +86,20 @@ std::vector<int> GetColumnIndexToId(
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TBlockWithConversionSchema
+{
+    const DB::Block& Block;
+    NTableClient::TTableSchemaPtr SchemaHint{nullptr};
+};
+
 TSharedRange<NTableClient::TUnversionedRow> ToRowRange(
-    const DB::Block& block,
+    TBlockWithConversionSchema blockAndSchemaHint,
     const std::vector<DB::DataTypePtr>& dataTypes,
     const std::vector<int>& columnIndexToId,
     const TConversionSettingsPtr& settings);
 
 TSharedMutableRange<NTableClient::TMutableUnversionedRow> ToMutableRowRange(
-    const DB::Block& block,
+    TBlockWithConversionSchema blockAndSchemaHint,
     const std::vector<DB::DataTypePtr>& dataTypes,
     const std::vector<int>& columnIndexItId,
     const TConversionSettingsPtr& settings,

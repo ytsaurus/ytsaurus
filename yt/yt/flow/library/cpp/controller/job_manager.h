@@ -1,6 +1,9 @@
 #pragma once
 
 #include "public.h"
+#include "window_progress_tracker.h"
+
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/client/ypath/rich.h>
 
@@ -46,7 +49,11 @@ struct IJobManager
     virtual void UpdatePartitionStatuses(const TFlowViewPtr& flowView) = 0;
 
     // modify |flowView| inplace
-    virtual void AggregateTraverseData(const TFlowViewPtr& flowView) = 0;
+    virtual void AggregateTraverseData(
+        const TFlowViewPtr& flowView,
+        const TJobInflightPoints& incoming = {},
+        const THashMap<TJobId, TJobStatusPtr>& jobReports = {},
+        const TFlowState* committedState = nullptr) = 0;
     virtual void UpdateInputStreamsTraverse(const TFlowViewPtr& flowView) = 0;
     virtual void UpdateWatermarkState(const TFlowViewPtr& flowView) = 0;
     //! Feeds worker statuses to the resource controllers, publishes the target revisions they

@@ -29,9 +29,9 @@ using namespace NYTree;
 TCompanionStateStorePtr MakeStore()
 {
     return New<TCompanionStateStore>(
-        THashSet<std::string>{"counter"},
-        THashSet<std::string>{"profile"},
-        THashSet<std::string>{"joined"},
+        THashSet<TStateName>{"counter"},
+        THashSet<TStateName>{"profile"},
+        THashSet<TStateName>{"joined"},
         NTesting::DefaultTestKeySchema());
 }
 
@@ -92,11 +92,11 @@ TCompanionStateStorePtr MakeJoinedStore(
     bool hasKeySchemaOverride)
 {
     return New<TCompanionStateStore>(
-        THashSet<std::string>{},
-        THashSet<std::string>{},
-        THashSet<std::string>{"joined"},
+        THashSet<TStateName>{},
+        THashSet<TStateName>{},
+        THashSet<TStateName>{"joined"},
         New<NTableClient::TTableSchema>(),
-        THashMap<std::string, TCompanionExternalStateJoinerConfig>{
+        THashMap<TStateName, TCompanionExternalStateJoinerConfig>{
             {"joined", {
                     .KeySchema = keySchema,
                     .ConverterCache = CreatePayloadConverterCache(/*evaluatorCache*/ nullptr),
@@ -271,9 +271,9 @@ TEST(TCompanionStateStoreTest, ConflictingCanonicalNamesThrow)
 {
     EXPECT_THROW_WITH_SUBSTRING(
         Y_UNUSED(New<TCompanionStateStore>(
-            THashSet<std::string>{"counter", "/counter"},
-            THashSet<std::string>{},
-            THashSet<std::string>{},
+            THashSet<TStateName>{"counter", "/counter"},
+            THashSet<TStateName>{},
+            THashSet<TStateName>{},
             NTesting::DefaultTestKeySchema())),
         "canonicalize to the same name");
 }
@@ -350,16 +350,8 @@ TEST(TCompanionStateStoreTest, ExternalStateLifecycle)
     EXPECT_EQ(client.GetState(key1)->template GetColumnValue<ui64>("key"), ui64{5});
 
     // Overwrite key1, create key2.
-    {
-        TPayloadBuilder update(stateSchema);
-        update.Set(ui64{6}, "key");
-        client.GetState(key1)->Payload = update.Finish();
-    }
-    {
-        TPayloadBuilder update(stateSchema);
-        update.Set(ui64{7}, "key");
-        client.GetState(key2)->Payload = update.Finish();
-    }
+    client.GetState(key1)->SetColumnValue("key", ui64{6});
+    client.GetState(key2)->SetColumn(0, NTableClient::MakeUnversionedUint64Value(7));
 
     std::vector<NCompanion::TStateHolder<std::string>> internalStates;
     std::vector<NCompanion::TStateHolder<TPayload>> externalStates;
@@ -620,7 +612,7 @@ TEST(TCompanionRuntimeInitContextTest, ServerContextAndJobIdentity)
         /*parametersNode*/ nullptr,
         /*parametersObject*/ nullptr,
         THashMap<TResourceId, IResourcePtr>{},
-        /*prefix*/ std::string(),
+        /*prefix*/ TStateName(),
         /*profiler*/ NProfiling::TProfiler(),
         context,
         /*computationId*/ TComputationId("the-computation"),

@@ -59,6 +59,9 @@ bool IsPlainMemberOverArg(const TExprNode& expr, TStringBuf& memberName);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+// Reserve the first free columnN starting at the item's position in the SELECT list.
+TString AllocateSqlColumnName(size_t position, THashSet<TString>& usedNames);
+
 TString MakeAliasedColumn(TStringBuf alias, TStringBuf column);
 
 const TItemExprType* AddAlias(const TString& alias, const TItemExprType* item, TExprContext& ctx);
@@ -88,6 +91,7 @@ IGraphTransformer::TStatus SqlSelfWrapper(const TExprNode::TPtr& input, TExprNod
 IGraphTransformer::TStatus SqlIterateWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx);
 
 IGraphTransformer::TStatus SqlStarWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx);
+IGraphTransformer::TStatus SqlRegexStarWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx);
 
 IGraphTransformer::TStatus SqlQualifiedStarWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx);
 

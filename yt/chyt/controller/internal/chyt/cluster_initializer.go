@@ -52,6 +52,7 @@ func (initializer *ClusterInitializer) setUpIDMRoles(ctx context.Context) error 
 				yt.PermissionRead,
 				yt.PermissionUse,
 			},
+			"agent_delegation_safety": "safe",
 		},
 	}
 	path := ypath.Path("//sys/access_control_object_namespaces").

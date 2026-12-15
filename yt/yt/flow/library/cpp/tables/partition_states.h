@@ -16,7 +16,7 @@ struct IPartitionStates
     struct TTableKey
     {
         TPartitionId PartitionId;
-        std::string Name;
+        TStateName Name;
 
         bool operator==(const TTableKey& other) const = default;
     };
@@ -24,7 +24,7 @@ struct IPartitionStates
     struct TTableKeyFilter
     {
         std::optional<TPartitionId> PartitionId;
-        std::optional<std::string> Name;
+        std::optional<TStateName> Name;
     };
 
     struct TListResult

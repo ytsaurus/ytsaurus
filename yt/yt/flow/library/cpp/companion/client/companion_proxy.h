@@ -21,6 +21,13 @@ public:
 
     DEFINE_RPC_PROXY_METHOD(NProto::NCompanion, ProcessBatch);
 
+    // YT RPC only. The gRPC companion protocol has no attachment streams.
+    DEFINE_RPC_PROXY_METHOD_GENERIC(
+        ProcessBatchWithCallbacks,
+        NProto::NCompanion::TReqProcessBatch,
+        NProto::NCompanion::TRspProcessBatch,
+        .SetStreamingEnabled(true));
+
     DEFINE_RPC_PROXY_METHOD(NProto::NCompanion, CompanionInfo);
 
     DEFINE_RPC_PROXY_METHOD(NProto::NCompanion, PutJob);
@@ -48,6 +55,8 @@ NRpc::NGrpc::TChannelConfigPtr BuildCompanionChannelConfig(const std::string& ad
 
 TCompanionProxy CreateCompanionProxy(const std::string& address);
 TCompanionProxy CreateCompanionProxy(const std::string& address, ECompanionTransport transport);
+TCompanionProxy CreateCompanionProxy(const TCompanionExecutionConfig& config, const std::string& address);
+TCompanionProxy CreateUnixSocketCompanionProxy(const std::string& socketPath);
 
 ////////////////////////////////////////////////////////////////////////////////
 

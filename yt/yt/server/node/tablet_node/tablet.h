@@ -111,6 +111,7 @@ struct TChaosTabletData
     TAtomicObject<THashMap<TTabletId, i64>> CurrentReplicationRowIndexes;
     TAtomicObject<TTransactionId> PreparedWritePulledRowsTransactionId;
     TAtomicObject<TTransactionId> PreparedAdvanceReplicationProgressTransactionId;
+    std::atomic<TTimestamp> LastSuccessfulTrimTimestamp = MinTimestamp;
     std::atomic<bool> IsTrimInProgress = false;
     TAtomicIntrusivePtr<IPullerReplicaCache> PullerReplicaCache{GetDisabledPullerReplicaCache()};
 };
@@ -810,6 +811,7 @@ public:
     THunkChunkPtr GetHunkChunkOrThrow(NChunkClient::TChunkId id);
 
     void AttachCompressionDictionary(NTableClient::EDictionaryCompressionPolicy policy, NChunkClient::TChunkId id);
+    void ResetCompressionDictionary(NTableClient::EDictionaryCompressionPolicy policy);
 
     void UpdatePreparedStoreRefCount(const THunkChunkPtr& hunkChunk, int delta);
     void UpdateHunkChunkRef(const THunkChunkRef& ref, int delta);

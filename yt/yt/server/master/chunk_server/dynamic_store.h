@@ -54,6 +54,7 @@ private:
     bool Flushed_ = false;
 
     PHOENIX_DECLARE_TYPE(TDynamicStore, 0x1f5dd091);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TDynamicStore);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TDynamicStore)

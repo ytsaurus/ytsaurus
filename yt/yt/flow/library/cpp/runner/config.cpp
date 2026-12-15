@@ -21,6 +21,37 @@ using NYT::NYPath::YPathJoin;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+void ApplyFlowTvmDefaults(const TTvmServiceConfigPtr& config)
+{
+    if (!config) {
+        return;
+    }
+
+    if (!config->IsSet("client_enable_service_ticket_fetching")) {
+        config->ClientEnableServiceTicketFetching = true;
+    }
+
+    if (!config->IsSet("client_enable_service_ticket_checking")) {
+        config->ClientEnableServiceTicketChecking = true;
+    }
+
+    if (!config->IsSet("enable_ticket_parse_cache")) {
+        config->EnableTicketParseCache = true;
+    }
+
+    for (const auto& [alias, tvmId] : GetDefaultTvmAliases()) {
+        config->ClientDstMap.try_emplace(alias, tvmId);
+    }
+
+    config->Postprocess();
+}
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TFlowNodeConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("cluster_url", &TThis::ClusterUrl)
@@ -56,7 +87,7 @@ void TFlowNodeConfig::Register(TRegistrar registrar)
     registrar.Parameter("authenticator", &TThis::Authenticator)
         .DefaultNew();
     registrar.Parameter("tvm", &TThis::Tvm)
-        .DefaultNew();
+        .Default();
     registrar.Parameter("bus_server", &TThis::BusServer)
         .DefaultNew();
     registrar.Parameter("rpc_server", &TThis::RpcServer)
@@ -91,13 +122,6 @@ void TFlowNodeConfig::Register(TRegistrar registrar)
         .Default(true);
 
     registrar.Preprocessor([] (TThis* config) {
-        config->Tvm->ClientSelfIdEnv = "TVM_ID";
-        config->Tvm->ClientSelfSecretEnv = "TVM_SECRET";
-        config->Tvm->ClientEnableServiceTicketFetching = true;
-        config->Tvm->ClientEnableServiceTicketChecking = true;
-        config->Tvm->ClientDstMap = GetDefaultTvmAliases();
-        config->Tvm->EnableTicketParseCache = true;
-
         // Emit per-sensor yt_aggr=<rule> aggregation labels instead of the legacy yt_aggr=1.
         config->SolomonExporter->EnableSolomonAggregates = true;
 
@@ -113,10 +137,18 @@ void TFlowNodeConfig::Register(TRegistrar registrar)
             config->BusServer->Port = config->RpcPort;
         }
 
-        // Set defaults in case that ClientDstMap is overwritten.
-        for (const auto& [alias, tvmId] : GetDefaultTvmAliases()) {
-            config->Tvm->ClientDstMap.try_emplace(alias, tvmId);
+        if (config->Tvm) {
+            if (!config->Tvm->IsSet("client_self_id_env")) {
+                config->Tvm->ClientSelfIdEnv = "TVM_ID";
+            }
+
+            if (!config->Tvm->IsSet("client_self_secret_env")) {
+                config->Tvm->ClientSelfSecretEnv = "TVM_SECRET";
+            }
         }
+
+        ApplyFlowTvmDefaults(config->Tvm);
+        ApplyFlowTvmDefaults(config->TryGetSingletonConfig<TTvmManagerConfig>());
 
         THROW_ERROR_EXCEPTION_IF(config->TryGetSingletonConfig<TJaegerTracerConfig>()->TvmService, "TVM for jaeger tracer must be configured via \"tvm\" parameter");
     });

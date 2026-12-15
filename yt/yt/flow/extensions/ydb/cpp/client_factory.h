@@ -4,7 +4,7 @@
 
 #include "options.h"
 
-#include <yt/yt/flow/library/cpp/misc/public.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/core/actions/public.h>
 #include <yt/yt/core/logging/log.h>

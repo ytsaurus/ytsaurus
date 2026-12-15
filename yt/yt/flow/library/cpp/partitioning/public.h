@@ -8,6 +8,7 @@ namespace NYT::NFlow::NPartitioning {
 
 DEFINE_ENUM(EPartitioningCriterion,
     (SinkChannels)
+    (ResourceBalancing)
     (Cpu)
     (Memory)
     (Messages)

@@ -127,8 +127,6 @@ private:
             .With("Worker", workerAddress)
             .With("ConnectionIncarnationId", connectionIncarnationId);
 
-        const auto workerInfo = WorkerTracker_->HandleWorkerHeartbeat(workerAddress, connectionIncarnationId, heartbeatSeqNo);
-
         TFlowViewPtr flowView;
         try {
             flowView = Controller_->GetFlowViewKeeper()->GetFlowView();
@@ -137,6 +135,7 @@ private:
             if (error.FindMatching(NFlow::EErrorCode::FlowViewKeeperIsNotInitialized)) {
                 YT_TLOG_WARNING("Sending empty heartbeat response since flow view keeper is not initialized yet")
                     .With(ex);
+                WorkerTracker_->HandleWorkerHeartbeat(workerAddress, connectionIncarnationId, heartbeatSeqNo, {});
                 context->Reply();
                 return;
             } else {
@@ -144,6 +143,59 @@ private:
             }
         }
 
+        const auto flowWorker = GetOrDefault(flowView->State->Workers, workerAddress, nullptr);
+        TInstant gatherStatusesStart = TInstant::Now();
+        THashMap<TJobId, TJobStatusPtr> statuses;
+        TWorkerStatusPtr workerStatus;
+        if (flowWorker) {
+            for (const auto& job : request->running_jobs()) {
+                TJobId jobId;
+                FromProto(&jobId, job.job_id());
+                try {
+                    auto jobStatus = ConvertTo<TJobStatusPtr>(TYsonStringBuf(job.job_status()));
+                    statuses[jobId] = jobStatus;
+                } catch (const std::exception& ex) {
+                    // Job would be dropped anyway after LostJobTimeout.
+                    YT_TLOG_EVENT(PublicControllerLogger, NLogging::ELogLevel::Error, "Job sent invalid status, ignored")
+                        .With("WorkerAddress", workerAddress)
+                        .With("JobId", jobId)
+                        .With(ex);
+                }
+            }
+            workerStatus = ConvertTo<TWorkerStatusPtr>(TYsonStringBuf(request->worker_status()));
+        }
+        const auto gatherStatusesDuration = TInstant::Now() - gatherStatusesStart;
+        const auto statusesSize = statuses.size();
+
+        const auto registerStatusesStart = TInstant::Now();
+        const auto workerInfo = WorkerTracker_->HandleWorkerHeartbeat(
+            workerAddress,
+            connectionIncarnationId,
+            heartbeatSeqNo,
+            [&] (const TWorkerInfo& worker) {
+                if (flowWorker && flowWorker->IncarnationId == worker.IncarnationId) {
+                    for (auto& [jobId, status] : statuses) {
+                        try {
+                            Controller_->RegisterJobStatus(jobId, std::move(status));
+                        } catch (const std::exception& ex) {
+                            Controller_->EnsureIsLeader();
+                            YT_TLOG_EVENT(PublicControllerLogger, NLogging::ELogLevel::Error, "Failed to register job status")
+                                .With("WorkerAddress", workerAddress)
+                                .With("JobId", jobId)
+                                .With(ex);
+                        }
+                    }
+                    try {
+                        Controller_->RegisterWorkerStatus(workerAddress, std::move(workerStatus));
+                    } catch (const std::exception& ex) {
+                        Controller_->EnsureIsLeader();
+                        YT_TLOG_EVENT(PublicControllerLogger, NLogging::ELogLevel::Error, "Failed to register worker status")
+                            .With("WorkerAddress", workerAddress)
+                            .With(ex);
+                    }
+                }
+            });
+        const auto registerStatusesDuration = TInstant::Now() - registerStatusesStart;
         TDuration prepareDuration = TInstant::Now() - prepareStart;
 
         const auto& flowCoreTarget = flowView->State->ExecutionSpec->FlowCoreTarget->GetValue().Underlying();
@@ -151,7 +203,7 @@ private:
             response->set_flow_core_target_mismatch(flowCoreTarget);
         }
 
-        if (auto flowWorker = GetOrDefault(flowView->State->Workers, workerAddress, nullptr); flowWorker && flowWorker->IncarnationId == workerInfo.IncarnationId) {
+        if (flowWorker && flowWorker->IncarnationId == workerInfo.IncarnationId) {
             TInstant collectSpecUpdateStart = TInstant::Now();
             auto executionSpecVersions = ConvertTo<TExecutionSpecVersionsPtr>(TYsonStringBuf(request->execution_spec_versions()));
             TExecutionSpecPtr executionSpecUpdate;
@@ -178,25 +230,6 @@ private:
             }
             TDuration collectSpecUpdateDuration = TInstant::Now() - collectSpecUpdateStart;
             ssize_t stateUpdateSize = stateUpdate.size();
-
-            TInstant gatherStatusesStart = TInstant::Now();
-            THashMap<TJobId, TJobStatusPtr> statuses;
-            for (const auto& job : request->running_jobs()) {
-                TJobId jobId;
-                FromProto(&jobId, job.job_id());
-                try {
-                    auto jobStatus = ConvertTo<TJobStatusPtr>(TYsonStringBuf(job.job_status()));
-                    statuses[jobId] = jobStatus;
-                } catch (const std::exception& ex) {
-                    // Job would be dropped anyway after LostJobTimeout.
-                    YT_TLOG_EVENT(PublicControllerLogger, NLogging::ELogLevel::Error, "Job sent invalid status, ignored")
-                        .With("WorkerIdentifyingString", workerInfo.GetIdentifyingString())
-                        .With("JobId", jobId)
-                        .With(ex);
-                }
-            }
-            TDuration gatherStatusesDuration = TInstant::Now() - gatherStatusesStart;
-            ssize_t statusesSize = statuses.size();
 
             TInstant setDynamicSpec = TInstant::Now();
             if (const auto* jobIds = flowView->EphemeralState->WorkerIncarnationsJobs.FindPtr(flowWorker->IncarnationId)) {
@@ -233,21 +266,7 @@ private:
 
             response->set_message_transfering_info(ToProto(ConvertToYsonString(flowView->EphemeralState->MessageTransferingInfo)));
 
-            auto workerStatus = ConvertTo<TWorkerStatusPtr>(TYsonStringBuf(request->worker_status()));
-
             context->Reply();
-
-            TInstant registerStatusesStart = TInstant::Now();
-            try {
-                for (const auto& [jobId, jobStatus] : statuses) {
-                    Controller_->RegisterJobStatus(jobId, jobStatus);
-                }
-            } catch (const std::exception& ex) {
-                YT_TLOG_ERROR("Failed to register job statuses after responding to worker heartbeat")
-                    .With("WorkerAddress", workerAddress)
-                    .With(ex);
-            }
-            TDuration registerStatusesDuration = TInstant::Now() - registerStatusesStart;
 
             YT_TLOG_INFO("Worker heartbeat timings")
                 .With("PrepareDuration", prepareDuration)
@@ -257,14 +276,6 @@ private:
                 .With("StatusesSize", statusesSize)
                 .With("SetDynamicSpecDuration", setDynamicSpecDuration)
                 .With("RegisterStatusesDuration", registerStatusesDuration);
-
-            try {
-                Controller_->RegisterWorkerStatus(workerAddress, workerStatus);
-            } catch (const std::exception& ex) {
-                YT_TLOG_ERROR("Failed to register worker status after responding to worker heartbeat")
-                    .With("WorkerAddress", workerAddress)
-                    .With(ex);
-            }
         } else {
             context->Reply();
         }

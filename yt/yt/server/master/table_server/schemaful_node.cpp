@@ -5,6 +5,7 @@
 #include <yt/yt/core/misc/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NTableServer {
 
@@ -41,25 +42,34 @@ void TSchemafulNode::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(1, Schema_);
 
     // COMPAT(cherepashka)
-    registrar.template VirtualField<2>("SchemaMode_", [] (TThis* this_, auto& context) {
-        if (context.GetVersion() < NCellMaster::EMasterReign::ReduceSchemaModeAndOptimizeFor) {
-            this_->SchemaMode_ = CheckedEnumCast<NTableClient::ETableSchemaMode>(NYT::Load<ECompatTableSchemaMode>(context));
-        } else {
-            NYT::Load(context, this_->SchemaMode_);
-        }
-    }, [] (const TThis* this_, auto& context) {
-        NYT::Save(context, this_->SchemaMode_);
-    })();
+    registrar.VirtualField(
+        /*tag*/ 2,
+        "SchemaMode_",
+        [] (TThis* this_, auto& context) {
+            if (context.GetVersion() < NCellMaster::EMasterReign::ReduceSchemaModeAndOptimizeFor) {
+                this_->SchemaMode_ = CheckedEnumCast<NTableClient::ETableSchemaMode>(NYT::Load<ECompatTableSchemaMode>(context));
+            } else {
+                NYT::Load(context, this_->SchemaMode_);
+            }
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->SchemaMode_);
+        })();
 
     // COMPAT(theevilbird)
     PHOENIX_REGISTER_DELETED_FIELD(3, NHydra::TRevision, SchemaRevision_, NCellMaster::EMasterReign::RemoveSchemaRevision);
 
     // COMPAT(cherepashka)
-    registrar.template PropertyField<4, &TThis::GetConstraints, &TThis::SetConstraints>("Constraints_")
+    registrar.PropertyField(
+        /*tag*/ 4,
+        "Constraints_",
+        &TThis::GetConstraints,
+        &TThis::SetConstraints)
         .SinceVersion(NCellMaster::EMasterReign::AddConstraintsIntoMasterSnapshot)();
 }
 
 PHOENIX_DEFINE_TYPE(TSchemafulNode);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TSchemafulNode);
 
 ////////////////////////////////////////////////////////////////////////////////
 

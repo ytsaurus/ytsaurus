@@ -14,8 +14,9 @@ struct TJobSpec
     : public NYTree::TYsonStruct
 {
     TComputationSpecPtr ComputationSpec;
-    bool FailureHandlerEnabled = false;
     TExtendedComputationSpecPtr ExtendedComputationSpec;
+    bool FailureHandlerEnabled = false;
+    EProgressMode ProgressMode = EProgressMode::Traverse;
 
     TJobPtr Job;
     TPartitionPtr Partition;
@@ -34,6 +35,7 @@ struct TDynamicJobSpec
 {
     TDynamicComputationSpecPtr DynamicComputationSpec;
     TDynamicPartitionSpecPtr DynamicComputationPartitionSpec;
+    TDynamicFailureHandlerSpecPtr FailureHandler;
 
     //! Pipeline throttler specs visible to user computations.
     THashMap<TThrottlerId, TDynamicThrottlerSpecPtr> Throttlers;

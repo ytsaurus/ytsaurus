@@ -5,7 +5,16 @@
 namespace NYql::NDqs {
 
 TSession::~TSession() {
+    Close();
+}
+
+void TSession::Close()
+{
     TGuard<TMutex> lock(Mutex);
+    if (Closed) {
+        return;
+    }
+    Closed = true;
     for (auto [actorId, _] : ActorId2QueryNo) {
         ActorSystem->Send(actorId, new NActors::TEvents::TEvPoison());
     }
@@ -26,6 +35,10 @@ void TSession::DeleteRequest(const NActors::TActorId& actorId)
 void TSession::AddRequest(const NActors::TActorId& actorId, uint64_t querySeqNo)
 {
     TGuard<TMutex> lock(Mutex);
+    if (Closed) {
+        ActorSystem->Send(actorId, new NActors::TEvents::TEvPoison());
+        return;
+    }
     ActorId2QueryNo[actorId] = querySeqNo;
     if (querySeqNo) {
         QueryNo2ActorId[querySeqNo] = actorId;
@@ -56,6 +69,7 @@ void TSessionStorage::CloseSession(const TString& sessionId)
         return;
     }
     SessionsByLastUpdate.erase(it->second.Iterator);
+    it->second.Session->Close();
     Sessions.erase(it);
     *SessionsCounter = Sessions.size();
 }
@@ -104,6 +118,7 @@ void TSessionStorage::Clean(TInstant before) {
     {
         if (it->LastUpdate < before) {
             YQL_CLOG(INFO, ProviderDq) << "Drop session by timeout " << it->SessionId;
+            Sessions.at(it->SessionId).Session->Close();
             Sessions.erase(it->SessionId);
             it = SessionsByLastUpdate.erase(it);
         } else {

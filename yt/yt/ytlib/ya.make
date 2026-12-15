@@ -122,6 +122,7 @@ SRCS(
     chaos_client/banned_replica_tracker.cpp
     chaos_client/chaos_cell_channel_factory.cpp
     chaos_client/chaos_cell_directory_synchronizer.cpp
+    chaos_client/chaos_lease_pings_batcher.cpp
     chaos_client/chaos_lease_serialization.cpp
     chaos_client/chaos_leases_watcher.cpp
     chaos_client/chaos_leases_watcher_client.cpp
@@ -349,6 +350,7 @@ SRCS(
     journal_client/helpers.cpp
     journal_client/journal_chunk_writer.cpp
     journal_client/journal_hunk_chunk_writer.cpp
+    journal_client/journal_hunk_record.cpp
     journal_client/public.cpp
 
     journal_client/proto/format.proto
@@ -549,6 +551,7 @@ SRCS(
     table_client/sorting_reader.cpp
     table_client/table_columnar_statistics_cache.cpp
     table_client/table_read_spec.cpp
+    table_client/table_row_range_index.cpp
     table_client/timing_reader.cpp
     table_client/versioned_block_reader.cpp
     table_client/versioned_block_writer.cpp

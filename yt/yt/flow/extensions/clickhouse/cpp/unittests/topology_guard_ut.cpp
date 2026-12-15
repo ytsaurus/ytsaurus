@@ -10,7 +10,7 @@
 #include <yt/yt/flow/library/cpp/common/unittests/mock/state.h>
 
 #include <yt/yt/flow/library/cpp/misc/lexicographically_serialize.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/table_client/schema.h>
 
@@ -111,9 +111,9 @@ public:
     void ForgetTopologyState() const
     {
         auto storage = StateManager_->GetStorage();
-        THashMap<std::string, NYson::TYsonString> kept;
+        THashMap<TStateName, NYson::TYsonString> kept;
         for (auto& [name, value] : storage) {
-            if (name.find("shard_topology") == std::string::npos) {
+            if (name.Underlying().find("shard_topology") == std::string_view::npos) {
                 kept.emplace(name, value);
             }
         }

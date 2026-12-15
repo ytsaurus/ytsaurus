@@ -12,6 +12,7 @@
 #include <yt/yt/flow/library/cpp/misc/counter.h>
 #include <yt/yt/flow/library/cpp/misc/lexicographically_serialize.h>
 #include <yt/yt/flow/library/cpp/misc/ordered_memory.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/core/yson/string.h>
 
@@ -20,7 +21,6 @@
 
 #include <library/cpp/yt/system/spin_lock.h>
 
-#include <functional>
 #include <list>
 #include <map>
 
@@ -92,8 +92,6 @@ struct TOrderedSourcePartitionState
 
     void EnsureInvariants() const;
 
-    void NormalizeOffsets(const std::function<TOffset(const TOffset&)>& normalizeOffset);
-
     REGISTER_YSON_STRUCT(TOrderedSourcePartitionState);
 
     static void Register(TRegistrar registrar);
@@ -163,6 +161,7 @@ public:
     TFuture<std::vector<TMessageBatch>> GetNextBatch(const TMessageBatcherSettingsPtr& settings) final;
 
     TInflightStreamTraverseDataPtr BuildInflight() final;
+    void RefreshUnavailableTimestamp(std::optional<TSystemTimestamp>* timestamp) final;
 
     std::optional<TSystemTimestamp> GetPersistedEventWatermark() final;
     std::optional<TSystemTimestamp> GetReadEventWatermark() final;
@@ -201,7 +200,6 @@ protected:
     // To implement.
 
     virtual TOffset GetNextOffset(const TOffset& offset) const = 0;
-    virtual TOffset NormalizeOffset(const TOffset& offset) const;
     virtual std::string ConvertOffsetToLexicographicallyComparableString(const TOffset& offset) const = 0;
     virtual bool AreOffsetsConsecutive() const = 0;
     virtual bool CanCommittedOffsetExceedNextReadOffset() const = 0;
@@ -392,7 +390,8 @@ private:
     void CleanUpInflightOffsets();
     //! |trimmed| is false for a deliberate skip, which is not worth the trimming error.
     void MarkMissingMessagesPersisted(bool trimmed = true);
-    void UpdateUnavailability();
+    void ObserveUnavailability(TInstant* lastUnavailableInstant, TDuration* observedDuration) const;
+    std::optional<TSystemTimestamp> GetUnavailableTimestamp(TInstant lastUnavailableInstant, TDuration observedDuration) const;
     void UpdateStatusProfilerMute();
 };
 

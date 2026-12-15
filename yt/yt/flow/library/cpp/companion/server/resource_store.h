@@ -59,10 +59,6 @@ public:
     IResourcePtr FindInitializedResource(
         const NCompanion::TCompanionResourceInstanceReference& reference) const;
 
-    //! Returns the exact references that are not initialized in this process.
-    std::vector<NCompanion::TCompanionResourceInstanceReference> FindUninitialized(
-        const std::vector<NCompanion::TCompanionResourceInstanceReference>& references) const;
-
 private:
     enum class EState
     {

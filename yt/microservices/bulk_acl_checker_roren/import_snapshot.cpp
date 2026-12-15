@@ -434,6 +434,16 @@ class TAclRowExtractor
 public:
     void Do(const TInputMessage& row, TOutput<TRowAfterMap>& output)
     {
+        // The master exports an object ID for a node unreachable from the root in the view of the row's transaction,
+        // so the row has no Cypress path to place its ACL at.
+        if (row.GetPath().StartsWith('#')) {
+            return;
+        }
+        if (!row.GetPath().StartsWith('/')) {
+            THROW_ERROR_EXCEPTION("Path %Qv in the snapshot export is neither a Cypress path nor an object ID",
+                row.GetPath());
+        }
+
         TNode aclNode = NodeFromYsonString(row.GetAcl());
         if (!row.GetInheritAcl() || (aclNode.IsList() && !aclNode.AsList().empty())) {
             TRowAfterMap result;

@@ -1163,6 +1163,7 @@ private:
     IClientPtr OperationsArchiveClient_;
     NNodeTrackerClient::INodeChannelFactoryPtr ChannelFactory_;
     NTransactionClient::TTransactionManagerPtr TransactionManager_;
+    NRpc::IChannelPtr ChaosCacheChannel_;
     TLazyIntrusivePtr<NQueryClient::TFunctionImplCache> FunctionImplCache_;
     TLazyIntrusivePtr<NQueryClient::IFunctionRegistry> FunctionRegistry_;
     std::unique_ptr<NScheduler::TOperationServiceProxy> SchedulerOperationProxy_;
@@ -1692,6 +1693,7 @@ private:
     {
         std::string Address;
         NObjectClient::TObjectId PipelineObjectId;
+        std::optional<std::string> CertificatePem;
     };
 
     TPipelineLeaderDescriptor DiscoverPipelineControllerLeader(const NYPath::TYPath& pipelinePath);

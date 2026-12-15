@@ -4,6 +4,8 @@
 
 #include <yt/yt/core/ypath/public.h>
 
+#include <library/cpp/yt/yson/public.h>
+
 namespace NYT::NTabletClient {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -81,6 +83,10 @@ struct TTableReplicaBackupDescriptor
 
     void Persist(const TStreamPersistenceContext& context);
 };
+
+void Serialize(
+    const TTableReplicaBackupDescriptor& descriptor,
+    NYson::IYsonConsumer* consumer);
 
 void ToProto(
     NProto::TTableReplicaBackupDescriptor* protoDescriptor,

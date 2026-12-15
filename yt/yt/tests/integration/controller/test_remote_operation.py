@@ -330,7 +330,6 @@ class TestSchedulerRemoteOperationCommands(TestSchedulerRemoteOperationCommandsB
         assert get("//tmp/out/@sorted")
 
     @authors("coteeq")
-    @pytest.mark.timeout(30)
     def test_revive_map(self):
         create("table", "//tmp/t1", driver=self.remote_driver)
         create("table", "//tmp/t2")
@@ -350,10 +349,14 @@ class TestSchedulerRemoteOperationCommands(TestSchedulerRemoteOperationCommandsB
             track=False,
         )
 
-        wait_breakpoint(op)
+        job_id, = wait_breakpoint(op)
+        op.wait_for_fresh_snapshot()
 
         with Restarter(self.Env, [CONTROLLER_AGENTS_SERVICE]):
             pass
+
+        op.wait_for_job_revival_finished()
+        assert list(op.get_running_jobs()) == [job_id]
 
         release_breakpoint()
 

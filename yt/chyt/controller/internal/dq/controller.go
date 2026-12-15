@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"strings"
 	"sync"
 
 	"go.ytsaurus.tech/library/go/core/log"
@@ -204,6 +205,9 @@ func (c *Controller) buildTaskSpec(speclet Speclet, strawberrySpeclet strawberry
 	if enabled, _ := speclet.needsRPCProxy(); enabled {
 		extraSpec["enable_rpc_proxy_in_job_proxy"] = true
 	}
+	if speclet.RPCProxyWorkerThreadPoolSize != nil {
+		extraSpec["rpc_proxy_worker_thread_pool_size"] = *speclet.RPCProxyWorkerThreadPoolSize
+	}
 	if speclet.EnablePorto != nil {
 		extraSpec["enable_porto"] = *speclet.EnablePorto
 	}
@@ -370,8 +374,16 @@ func (c *Controller) ListDiscoveryInstances(ctx context.Context, alias string) (
 func (c *Controller) DescribeOptions(parsedSpeclet any) []strawberry.OptionGroupDescriptor {
 	speclet := parsedSpeclet.(Speclet)
 	defaults, _ := c.parseSpecletWithDefaults(nil) // Validated when loading the controller config.
+	current := speclet.RawConfig
+	// Application defaults mirror dq_service_process and its protobuf config.
+	applicationDefault := func(section map[string]any, name string, fallback any) any {
+		if value, ok := section[name]; ok && value != nil {
+			return value
+		}
+		return fallback
+	}
 
-	return []strawberry.OptionGroupDescriptor{
+	groups := []strawberry.OptionGroupDescriptor{
 		{
 			Title: "Resources",
 			Options: []strawberry.OptionDescriptor{
@@ -379,7 +391,6 @@ func (c *Controller) DescribeOptions(parsedSpeclet any) []strawberry.OptionGroup
 					Title:        "Instance count",
 					Name:         "instance_count",
 					Type:         strawberry.TypeInt64,
-					CurrentValue: speclet.InstanceCount,
 					DefaultValue: defaults.InstanceCountOrDefault(),
 					MinValue:     1,
 					MaxValue:     100,
@@ -389,15 +400,22 @@ func (c *Controller) DescribeOptions(parsedSpeclet any) []strawberry.OptionGroup
 					Title:        "CPU limit",
 					Name:         "cpu_limit",
 					Type:         strawberry.TypeInt64,
-					CurrentValue: speclet.CPULimit,
 					DefaultValue: defaults.CPULimitOrDefault(),
+					MinValue:     1,
 					Description:  "CPU limit per instance.",
+				},
+				{
+					Title:        "Worker capacity",
+					Name:         "worker_capacity", // Keep the name recognized by the existing DQ UI adapter.
+					Type:         strawberry.TypeInt64,
+					DefaultValue: applicationDefault(defaults.Backend, "worker_capacity", 1),
+					MinValue:     1,
+					Description:  "Number of task slots per instance, independent of its CPU limit.",
 				},
 				{
 					Title:        "Memory limit",
 					Name:         "memory_limit",
 					Type:         strawberry.TypeByteCount,
-					CurrentValue: speclet.MemoryLimit,
 					DefaultValue: defaults.MemoryLimitOrDefault(),
 					MinValue:     1 * gib,
 					MaxValue:     300 * gib,
@@ -406,40 +424,184 @@ func (c *Controller) DescribeOptions(parsedSpeclet any) []strawberry.OptionGroup
 			},
 		},
 		{
-			Title: "DQ runtime",
+			Title:  "DQ runtime",
+			Hidden: true,
 			Options: []strawberry.OptionDescriptor{
 				{
 					Title:        "Binary Cypress path",
 					Name:         "binary_cypress_path",
 					Type:         strawberry.TypePath,
-					CurrentValue: speclet.BinaryCypressPath,
 					DefaultValue: defaults.BinaryCypressPathOrDefault(c.config.DefaultBinaryCypressPathOrDefault().String()),
 				},
 				{
-					Title:        "YT prefix",
-					Name:         "yt_prefix",
-					Type:         strawberry.TypePath,
-					CurrentValue: speclet.YTPrefix,
-					DefaultValue: defaults.YTPrefixOrDefault(c.config.DefaultYTPrefixOrDefault().String()),
-					Description:  "Fallback artifact upload root. Empty by default; clients supply their own upload paths.",
-				},
-				{
-					Title:        "Interconnect port",
-					Name:         "interconnect_port",
+					Title:        "RPC proxy worker thread pool size",
+					Name:         "rpc_proxy_worker_thread_pool_size",
 					Type:         strawberry.TypeInt64,
-					CurrentValue: speclet.InterconnectPort,
-					DefaultValue: defaults.InterconnectPortOrDefault(),
+					DefaultValue: defaults.RPCProxyWorkerThreadPoolSize,
+					MinValue:     1,
+					Description:  "RPC proxy worker threads per job proxy. Omit to use the YT default; does not enable the RPC proxy.",
 				},
 				{
-					Title:        "Same actor ports",
-					Name:         "same_actor_ports",
+					Title:        "Set container CPU limit",
+					Name:         "set_container_cpu_limit",
 					Type:         strawberry.TypeBool,
-					CurrentValue: speclet.SameActorPorts,
-					DefaultValue: defaults.SameActorPortsOrDefault(),
+					DefaultValue: defaults.ContainerCPULimit,
+					Description:  "Apply the job CPU limit to its container. Omit to use the YT default.",
+				},
+				{
+					Title:        "Use tmpfs",
+					Name:         "use_tmpfs",
+					Type:         strawberry.TypeBool,
+					DefaultValue: defaults.UseTmpfs != nil && *defaults.UseTmpfs,
+					Description:  "Store the file cache in tmpfs, using the instance's memory.",
+				},
+				{
+					Title:        "Tmpfs size",
+					Name:         "tmpfs_size",
+					Type:         strawberry.TypeByteCount,
+					DefaultValue: defaults.TmpfsSize,
+					MinValue:     0,
+					Description:  "Tmpfs size per instance in bytes. Applies when use_tmpfs is enabled.",
+				},
+				{
+					Title:        "File cache size",
+					Name:         "backend/cache_size",
+					Type:         strawberry.TypeByteCount,
+					DefaultValue: applicationDefault(defaults.Backend, "cache_size", int64(16_000_000_000)),
+					MinValue:     0,
+					Description:  "File cache limit per instance in bytes. Account for tmpfs size when using a memory-backed cache.",
+				},
+			},
+		},
+		{
+			Title:  "Service",
+			Hidden: true,
+			Options: []strawberry.OptionDescriptor{
+				{
+					Title:        "Log level",
+					Name:         "service/log_level",
+					Type:         strawberry.TypeString,
+					DefaultValue: applicationDefault(defaults.Service, "log_level", "INFO"),
+					Choices:      []any{"ERROR", "WARN", "INFO", "DEBUG", "TRACE"},
+					Description:  "Logging verbosity of dq_service_process.",
+				},
+				{
+					Title:        "Service config",
+					Name:         "service",
+					Type:         strawberry.TypeYson,
+					DefaultValue: defaults.Service,
+					Description:  "Service settings. Missing fields inherit controller defaults.",
+				},
+			},
+		},
+		{
+			Title:  "Coordinator",
+			Hidden: true,
+			Options: []strawberry.OptionDescriptor{
+				{
+					Title:        "Coordinator config",
+					Name:         "coordinator",
+					Type:         strawberry.TypeYson,
+					DefaultValue: defaults.Coordinator,
+					Description:  "Coordinator settings. The controller supplies credentials and the coordination prefix.",
+				},
+			},
+		},
+		{
+			Title:  "Backend",
+			Hidden: true,
+			Options: []strawberry.OptionDescriptor{
+				{
+					Title:        "Use local job proxy for table reads",
+					Name:         "backend/use_local_job_proxy_for_table_reads",
+					Type:         strawberry.TypeBool,
+					DefaultValue: applicationDefault(defaults.Backend, "use_local_job_proxy_for_table_reads", false),
+					Description:  "Read tables through the local job proxy. Enables the RPC proxy in job proxy.",
+				},
+				{
+					Title:        "Use local job proxy for table writes",
+					Name:         "backend/use_local_job_proxy_for_table_writes",
+					Type:         strawberry.TypeBool,
+					DefaultValue: applicationDefault(defaults.Backend, "use_local_job_proxy_for_table_writes", false),
+					Description:  "Write tables through the local job proxy. Enables the RPC proxy in job proxy.",
+				},
+				{
+					Title:        "Use local job proxy for resource downloads",
+					Name:         "backend/use_local_job_proxy_for_resource_downloads",
+					Type:         strawberry.TypeBool,
+					DefaultValue: applicationDefault(defaults.Backend, "use_local_job_proxy_for_resource_downloads", false),
+					Description:  "Download task resources through the local job proxy. Enables the RPC proxy in job proxy.",
+				},
+				{
+					Title:        "Backend config",
+					Name:         "backend",
+					Type:         strawberry.TypeYson,
+					DefaultValue: defaults.Backend,
+					Description:  "YT backend settings. Missing fields inherit controller defaults; credentials are supplied by the controller.",
+				},
+			},
+		},
+		{
+			Title:  "Scheduler",
+			Hidden: true,
+			Options: []strawberry.OptionDescriptor{
+				{
+					Title:        "Keep reserve for literal requests",
+					Name:         "scheduler/keep_reserve_for_literal_requests",
+					Type:         strawberry.TypeBool,
+					DefaultValue: applicationDefault(defaults.Scheduler, "keep_reserve_for_literal_requests", true),
+					Description:  "Reserve free slots for small requests when scheduling larger requests.",
+				},
+				{
+					Title:        "Max queued operations",
+					Name:         "scheduler/max_operations",
+					Type:         strawberry.TypeInt64,
+					DefaultValue: applicationDefault(defaults.Scheduler, "max_operations", 1000),
+					MinValue:     0,
+					Description:  "Maximum number of queued requests for more than one worker. Does not limit running queries.",
+				},
+				{
+					Title:        "Max queued operations per user",
+					Name:         "scheduler/max_operations_per_user",
+					Type:         strawberry.TypeInt64,
+					DefaultValue: applicationDefault(defaults.Scheduler, "max_operations_per_user", 100),
+					MinValue:     0,
+					Description:  "Maximum number of queued requests for more than one worker per user. Does not limit running queries.",
+				},
+				{
+					Title:        "Enable per-user metrics",
+					Name:         "scheduler/enable_per_user_metrics",
+					Type:         strawberry.TypeBool,
+					DefaultValue: applicationDefault(defaults.Scheduler, "enable_per_user_metrics", false),
+					Description:  "Export scheduler metrics for individual users.",
+				},
+				{
+					Title:        "Scheduler config",
+					Name:         "scheduler",
+					Type:         strawberry.TypeYson,
+					DefaultValue: defaults.Scheduler,
+					Description:  "Scheduler settings. Missing fields inherit controller defaults.",
 				},
 			},
 		},
 	}
+	for i := range groups {
+		for j := range groups[i].Options {
+			option := &groups[i].Options[j]
+			optionPath := option.Name
+			if optionPath == "worker_capacity" {
+				optionPath = "backend/worker_capacity"
+			}
+			section, name, nested := strings.Cut(optionPath, "/")
+			if nested {
+				values, _ := current[section].(map[string]any)
+				option.CurrentValue = values[name]
+			} else {
+				option.CurrentValue = current[optionPath]
+			}
+		}
+	}
+	return groups
 }
 
 func (c *Controller) GetOpBriefAttributes(parsedSpeclet any, opletInfo yson.RawValue) map[string]any {

@@ -3,8 +3,11 @@
 #include <yt/yt/flow/library/cpp/companion/server/monitoring.h>
 #include <yt/yt/flow/library/cpp/companion/server/server.h>
 
+#include <yt/yt/flow/library/cpp/companion/client/companion_client_detail.h>
 #include <yt/yt/flow/library/cpp/companion/client/companion_model.h>
 #include <yt/yt/flow/library/cpp/companion/client/companion_proxy.h>
+
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/ytree/convert.h>
 
@@ -14,6 +17,8 @@
 #include <yt/yt/core/misc/finally.h>
 
 #include <library/cpp/testing/common/network.h>
+
+#include <util/folder/tempdir.h>
 
 namespace NYT::NFlow::NCompanionServer {
 namespace {
@@ -35,10 +40,9 @@ public:
 
 TEST(TCompanionServerTest, CompanionInfoAndGetJfr)
 {
-    auto port = NTesting::GetFreePort();
-
+    TTempDir socketDirectory;
     auto config = New<NCompanion::TCompanionExecutionConfig>();
-    config->Port = port;
+    config->UnixDomainSocketPath = (socketDirectory.Path() / "rpc.sock").GetPath();
 
     TPipeline pipeline;
     pipeline.AddTransform<TServerUnittestFunction>("my_transform");
@@ -47,7 +51,7 @@ TEST(TCompanionServerTest, CompanionInfoAndGetJfr)
     auto server = New<TCompanionServer>(config, pipeline);
     server->Start();
 
-    auto proxy = NCompanion::CreateCompanionProxy(Format("localhost:%v", static_cast<int>(port)), NCompanion::ECompanionTransport::YTRpc);
+    auto proxy = NCompanion::CreateUnixSocketCompanionProxy(*config->UnixDomainSocketPath);
 
     {
         auto req = proxy.CompanionInfo();
@@ -74,9 +78,34 @@ TEST(TCompanionServerTest, CompanionInfoAndGetJfr)
     server->Stop();
 }
 
+TEST(TCompanionServerTest, LegacyTcpClientConnectsWithPortOnly)
+{
+    auto port = NTesting::GetFreePort();
+    auto config = New<NCompanion::TCompanionExecutionConfig>();
+    config->Port = port;
+    config->Transport = NCompanion::ECompanionTransport::YTRpc;
+
+    TPipeline pipeline;
+    pipeline.AddTransform<TServerUnittestFunction>("my_transform");
+    auto server = New<TCompanionServer>(config, pipeline);
+    server->Start();
+    auto serverGuard = Finally([&] {
+        server->Stop();
+    });
+
+    auto client = New<NCompanion::TCompanionClient>(
+        *config,
+        Format("localhost:%v", static_cast<int>(port)),
+        /*timeout*/ TDuration::Seconds(5),
+        /*processBatchTimeout*/ TDuration::Seconds(5),
+        TExponentialBackoffOptions{},
+        CreateSyncStatusProfiler());
+    EXPECT_TRUE(client->GetCompanionInfo()->Computations.contains("my_transform"));
+}
+
 TEST(TCompanionServerTest, MonitoringBindFailureDoesNotStopRpc)
 {
-    auto rpcPort = NTesting::GetFreePort();
+    TTempDir socketDirectory;
     auto monitoringPort = NTesting::GetFreePort();
 
     auto blockerConfig = New<NHttp::TServerConfig>();
@@ -89,7 +118,9 @@ TEST(TCompanionServerTest, MonitoringBindFailureDoesNotStopRpc)
     });
 
     auto config = New<NCompanion::TCompanionExecutionConfig>();
-    config->Port = rpcPort;
+    // A configured TCP port must not be used by the RPC server.
+    config->Port = monitoringPort;
+    config->UnixDomainSocketPath = (socketDirectory.Path() / "rpc.sock").GetPath();
     config->MonitoringPort = monitoringPort;
 
     TPipeline pipeline;
@@ -99,7 +130,7 @@ TEST(TCompanionServerTest, MonitoringBindFailureDoesNotStopRpc)
     server->Start();
     EXPECT_FALSE(server->GetMonitoring()->GetSolomonExporter());
 
-    auto proxy = NCompanion::CreateCompanionProxy(Format("localhost:%v", static_cast<int>(rpcPort)), NCompanion::ECompanionTransport::YTRpc);
+    auto proxy = NCompanion::CreateUnixSocketCompanionProxy(*config->UnixDomainSocketPath);
     auto rsp = proxy.CompanionInfo()->Invoke().BlockingGet().ValueOrThrow();
     EXPECT_EQ(rsp->status(), NProto::NCompanion::RS_OK);
 
@@ -108,10 +139,9 @@ TEST(TCompanionServerTest, MonitoringBindFailureDoesNotStopRpc)
 
 TEST(TCompanionServerTest, PutJob)
 {
-    auto port = NTesting::GetFreePort();
-
+    TTempDir socketDirectory;
     auto config = New<NCompanion::TCompanionExecutionConfig>();
-    config->Port = port;
+    config->UnixDomainSocketPath = (socketDirectory.Path() / "rpc.sock").GetPath();
 
     TPipeline pipeline;
     pipeline.AddTransform<TServerUnittestFunction>("my_transform");
@@ -119,7 +149,7 @@ TEST(TCompanionServerTest, PutJob)
     auto server = New<TCompanionServer>(config, pipeline);
     server->Start();
 
-    auto proxy = NCompanion::CreateCompanionProxy(Format("localhost:%v", static_cast<int>(port)), NCompanion::ECompanionTransport::YTRpc);
+    auto proxy = NCompanion::CreateUnixSocketCompanionProxy(*config->UnixDomainSocketPath);
 
     auto buildRequest = [&] (const std::string& computationId) {
         auto req = proxy.PutJob();

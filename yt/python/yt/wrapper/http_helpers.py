@@ -3,7 +3,8 @@ from .common import require, get_value, total_seconds, generate_uuid, generate_t
 from .constants import OAUTH_URL, FEEDBACK_URL
 from .retries import Retrier, default_chaos_monkey
 from .errors import (YtError, YtTokenError, YtProxyUnavailable, YtIncorrectResponse, YtHttpResponseError,
-                     YtRequestQueueSizeLimitExceeded, YtRpcUnavailable, YtConcurrentOperationsLimitExceeded,
+                     YtRequestQueueSizeLimitExceeded, YtRequestMemoryPressure, YtRpcUnavailable,
+                     YtConcurrentOperationsLimitExceeded,
                      YtRequestTimedOut, YtRetriableError, YtTransportError, YtNoSuchTransaction, YtProxyBanned,
                      YtFlowViewKeeperNotInitialized, create_http_response_error)
 from .framing import unframed_iter_content
@@ -110,7 +111,7 @@ def get_retriable_errors():
     return (HTTPError, ConnectTimeoutError, ConnectionError, ReadTimeout, Timeout, IncompleteRead, BadStatusLine,
             SocketError, ChunkedEncodingError, ReadTimeoutError,
             YtIncorrectResponse, YtProxyUnavailable, YtProxyBanned,
-            YtRequestQueueSizeLimitExceeded, YtRpcUnavailable,
+            YtRequestQueueSizeLimitExceeded, YtRequestMemoryPressure, YtRpcUnavailable,
             YtRequestTimedOut, YtRetriableError, YtTransportError,
             YtFlowViewKeeperNotInitialized)
 

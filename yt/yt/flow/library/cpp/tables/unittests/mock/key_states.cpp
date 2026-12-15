@@ -100,7 +100,9 @@ TFuture<IKeyStates::TListResult> TInMemoryKeyStates::List(
     }
 
     TListResult result;
-    i64 count = 0;
+    if (limit <= 0) {
+        return MakeFuture(std::move(result));
+    }
 
     for (const auto& [tableKey, storedRow] : Storage_) {
         if (filter.ComputationId && tableKey.ComputationId != *filter.ComputationId) {
@@ -128,12 +130,11 @@ TFuture<IKeyStates::TListResult> TInMemoryKeyStates::List(
                 continue;
             }
         }
-        if (count >= limit) {
+        result.Keys.push_back(tableKey);
+        if (std::ssize(result.Keys) == limit) {
             result.ContinuationOffsetExclusive = tableKey;
             break;
         }
-        result.Keys.push_back(tableKey);
-        ++count;
     }
 
     return MakeFuture(std::move(result));

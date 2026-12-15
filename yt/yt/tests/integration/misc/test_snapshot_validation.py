@@ -183,6 +183,7 @@ class TestSnapshotValidation(YTEnvSetup):
             "sequence_number",
             "state_hash",
             "logical_time",
+            "causal_time",
             "last_logical_record_id",
         ])
 
@@ -221,8 +222,10 @@ class TestSnapshotValidation(YTEnvSetup):
             "sequence_number",
             "state_hash",
             "logical_time",
+            "causal_time",
             "last_logical_record_id",
         ])
+        assert 0 < snapshot_meta["causal_time"] <= next_snapshot_meta["causal_time"]
 
         assert self._run_validation(
             binary,

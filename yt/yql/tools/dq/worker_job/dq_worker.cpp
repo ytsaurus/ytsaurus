@@ -11,6 +11,7 @@
 #include <yt/yql/providers/dq/global_worker_manager/coordination_helper.h>
 
 #include <yt/yql/providers/dq/runtime/file_cache.h>
+#include <yt/yql/providers/dq/runtime/pipe_factory_options.h>
 #include <yt/yql/providers/dq/runtime/porto.h>
 #include <yt/yql/providers/dq/runtime/task_runner_invoker_factory.h>
 
@@ -184,7 +185,7 @@ namespace NYql::NDq::NWorker {
                 ? backendConfig.GetWorkerCapacity()
                 : 1;
 
-        NYql::NTaskRunnerProxy::TPipeFactoryOptions pfOptions;
+        auto pfOptions = NDq::MakePipeFactoryOptions(backendConfig);
         pfOptions.ExecPath = GetExecPath();
         pfOptions.FileCache = fileCache;
 
@@ -221,9 +222,17 @@ namespace NYql::NDq::NWorker {
         if (auto certFile = TryGetEnv("SSL_CERT_FILE")) {
             pfOptions.Env["SSL_CERT_FILE"] = *certFile;
         }
+        const bool useLocalReads = backendConfig.GetUseLocalJobProxyForTableReads();
+        const bool useLocalWrites = backendConfig.GetUseLocalJobProxyForTableWrites();
+        pfOptions.Env["YQL_YT_USE_LOCAL_JOB_PROXY_FOR_TABLE_READS"] = useLocalReads ? "true" : "false";
+        pfOptions.Env["YQL_YT_USE_LOCAL_JOB_PROXY_FOR_TABLE_WRITES"] = useLocalWrites ? "true" : "false";
+
+        if (useLocalReads || useLocalWrites) {
+            pfOptions.Env["YQL_YT_JOB_PROXY_ADDRESS"] = backendConfig.GetProxyAddress();
+        }
         pfOptions.LocalJobProxy = NTaskRunnerProxy::ConfigureChildLocalJobProxy(
             &pfOptions.Env,
-            backendConfig.GetUseLocalJobProxyForTableReads(),
+            useLocalReads || useLocalWrites,
             backendConfig.GetProxyAddress(),
             GetEnv("YT_JOB_PROXY_SOCKET_PATH"));
         if (backendConfig.GetEnforceJobYtIsolation()) {

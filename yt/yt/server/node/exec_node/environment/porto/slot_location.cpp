@@ -1,9 +1,11 @@
 #include "slot_location.h"
 
+#include "job_fs_secretary.h"
 #include "volume_manager.h"
 
 #include <yt/yt/server/node/exec_node/private.h>
 #include <yt/yt/server/node/exec_node/slot_location.h>
+#include <yt/yt/server/node/exec_node/volume_helpers.h>
 
 #include <yt/yt/server/lib/exec_node/config.h>
 #include <yt/yt/server/lib/exec_node/helpers.h>
@@ -140,6 +142,55 @@ void CleanPortoSlotResources(
 }
 
 #ifdef _linux_
+
+TFuture<void> PreparePortoRootVolumeDirectories(
+    const TVolumesPreparationResult& result,
+    const TPortoJobFSSecretaryPtr& fsSecretary,
+    const IInvokerPtr& jobInvoker,
+    const TCallback<TFuture<void>(const IVolumePtr&)>& createDirectories)
+{
+    std::vector<TError> errors;
+    if (!result.Error.IsOK()) {
+        errors.push_back(result.Error);
+    }
+
+    auto preparation = MakeFuture(std::move(errors));
+    for (const auto& volume : result.Volumes) {
+        preparation = preparation.AsUnique().Apply(BIND(
+            [createDirectories, volume, fsSecretary, jobInvoker] (std::vector<TError>&& errors) {
+                auto onDirectoriesCreated = BIND([
+                    fsSecretary,
+                    volumeId = volume->VolumeId,
+                    errors = std::move(errors)
+                ] (const TError& error) mutable {
+                    if (error.IsOK()) {
+                        fsSecretary->MarkRootVolumeReady(volumeId);
+                    } else {
+                        errors.push_back(TError("Failed to prepare job root volume directories")
+                            .With("volume_id", volumeId)
+                            .With(error));
+                    }
+                    return std::move(errors);
+                }).AsyncVia(jobInvoker);
+
+                return OKFuture
+                    .Apply(BIND(createDirectories, volume->Volume))
+                    .Apply(BIND([onDirectoriesCreated] (const TError& error) {
+                        return onDirectoriesCreated.Run(error).ToUncancelable();
+                    }))
+                    .AsUnique();
+            }).AsyncVia(jobInvoker));
+    }
+
+    return preparation.AsUnique().Apply(BIND([] (std::vector<TError>&& errors) {
+        if (!errors.empty()) {
+            THROW_ERROR_EXCEPTION(
+                NExecNode::EErrorCode::RootVolumePreparationFailed,
+                "Failed to prepare root volumes")
+                .With(std::move(errors));
+        }
+    }));
+}
 
 TFuture<void> CreatePortoRootVolumeDirectories(
     TNonNullPtr<TSlotLocation> location,

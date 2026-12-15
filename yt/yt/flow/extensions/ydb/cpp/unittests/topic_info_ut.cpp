@@ -4,7 +4,7 @@
 #include <yt/yt/flow/extensions/ydb/cpp/state.h>
 #include <yt/yt/flow/extensions/ydb/cpp/topic_info.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/actions/invoker_util.h>
 #include <yt/yt/core/concurrency/action_queue.h>

@@ -38,10 +38,19 @@ void TGlobalStoresUpdateThrottler::Reconfigure(TGlobalStoresUpdateThrottlerConfi
     Config_.Store(std::move(newConfig));
 }
 
-bool TGlobalStoresUpdateThrottler::IsEnabled() const
+bool TGlobalStoresUpdateThrottler::IsEnabled(ETabletStoresUpdateReason updateReason) const
 {
     auto config = Config_.Acquire();
-    return config && config->Enable;
+    bool enable = config && config->Enable;
+
+    switch (updateReason) {
+        case ETabletStoresUpdateReason::Flush:
+            return enable && config->EnableFlush;
+        case ETabletStoresUpdateReason::Sweep:
+            return enable && config->EnableSweep;
+        default:
+            return enable;
+    }
 }
 
 TFuture<void> TGlobalStoresUpdateThrottler::InvokeMasterRequest(
@@ -79,7 +88,7 @@ std::vector<bool> TGlobalStoresUpdateThrottler::Throttle(
         return {};
     }
 
-    if (!IsEnabled()) {
+    if (!IsEnabled(updateReason)) {
         return std::vector<bool>(requests.size(), true);
     }
 

@@ -7,6 +7,7 @@ SRCS(
     async_processor_ut.cpp
     output_system_timestamp_ut.cpp
     graph_ut.cpp
+    manual_keyed_state_preload_ut.cpp
     process_function_ut.cpp
     registry_ut.cpp
     source_adapter_ut.cpp
@@ -22,6 +23,7 @@ PEERDIR(
     yt/yt/flow/library/cpp/process_function
     yt/yt/flow/library/cpp/process_function/host
     yt/yt/flow/library/cpp/process_function/testing
+    yt/yt/flow/library/cpp/status_profiler
     yt/yt/flow/library/cpp/tables/unittests/mock
     yt/yt/flow/library/cpp/common
     yt/yt/flow/library/cpp/misc

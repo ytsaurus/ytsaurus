@@ -57,7 +57,7 @@ TEST(TSwiftTimerSpecValidationTest, RejectsDeduplicateEqualTimestamps)
 {
     auto spec = MakePipelineSpec("{ swift = %true; deduplicate_equal_timestamps = %true; }");
     EXPECT_THROW_THAT(
-        ValidatePipelineSpec(spec),
+        ValidatePipelineSpec(spec, {}),
         testing::AllOf(HasSubstr("Swift timer stream \"fetch_timer\""), HasSubstr("deduplicate_equal_timestamps")));
 }
 
@@ -67,7 +67,7 @@ TEST(TSwiftTimerSpecValidationTest, RejectsPagedTimerStore)
         "{ swift = %true; deduplicate_equal_timestamps = %false; }",
         "timer_store_backend = paged;");
     EXPECT_THROW_THAT(
-        ValidatePipelineSpec(spec),
+        ValidatePipelineSpec(spec, {}),
         testing::AllOf(HasSubstr("Swift timer stream \"fetch_timer\""), HasSubstr("paged")));
 }
 
@@ -79,7 +79,7 @@ TEST(TSwiftTimerSpecValidationTest, RejectsTimerStreamInGroupOfSwiftStream)
         /*computationOptions*/ "",
         "plain_timer = {};");
     EXPECT_THROW_THAT(
-        ValidatePipelineSpec(spec),
+        ValidatePipelineSpec(spec, {}),
         testing::AllOf(HasSubstr("Swift timer stream \"fetch_timer\""), HasSubstr("plain_timer")));
 }
 
@@ -90,7 +90,7 @@ TEST(TSwiftTimerSpecValidationTest, RejectsCurrentTimeStreamAlongWithCurrentTime
         /*computationOptions*/ "",
         "plain_timer = { time_type = current_time; };");
     EXPECT_THROW_THAT(
-        ValidatePipelineSpec(spec),
+        ValidatePipelineSpec(spec, {}),
         testing::AllOf(HasSubstr("Swift timer stream \"fetch_timer\""), HasSubstr("plain_timer")));
 }
 
@@ -100,14 +100,14 @@ TEST(TSwiftTimerSpecValidationTest, AcceptsTimerStreamOutOfGroupOfSwiftStream)
         "{ swift = %true; deduplicate_equal_timestamps = %false; time_type = current_time; }",
         /*computationOptions*/ "",
         "plain_timer = {};");
-    EXPECT_NO_THROW(ValidatePipelineSpec(spec));
+    EXPECT_NO_THROW(ValidatePipelineSpec(spec, {}));
 }
 
 TEST(TSwiftTimerSpecValidationTest, AcceptsTransformWithSwiftTimerStream)
 {
     auto spec = MakePipelineSpec("{ swift = %true; deduplicate_equal_timestamps = %false; }");
     EXPECT_TRUE(GetOrCrash(GetOrCrash(spec->Computations, "fetcher")->TimerStreams, TStreamId("fetch_timer"))->Swift);
-    EXPECT_NO_THROW(ValidatePipelineSpec(spec));
+    EXPECT_NO_THROW(ValidatePipelineSpec(spec, {}));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

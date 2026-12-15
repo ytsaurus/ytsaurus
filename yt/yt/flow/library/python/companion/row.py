@@ -250,6 +250,7 @@ class Visit:
     system_timestamp: int = 0
     stream_id: str = ""
     key: Optional[Payload] = None
+    timestamp_upper_bound: Optional[int] = None
 
 
 class MessageBuilder:

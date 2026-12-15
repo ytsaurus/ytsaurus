@@ -4,6 +4,7 @@
 #include <yt/yt/server/master/cell_master/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 #include <yt/yt/server/master/cell_server/area.h>
 
@@ -35,8 +36,6 @@ void TChaosCell::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(1, AlienConfigVersions_);
     PHOENIX_REGISTER_FIELD(2, CumulativeAlienConfigVersion_);
 }
-
-PHOENIX_DEFINE_TYPE(TChaosCell);
 
 TChaosCellBundle* TChaosCell::GetChaosCellBundle() const
 {
@@ -120,6 +119,9 @@ bool TChaosCell::IsAlienCell() const
 
     return true;
 }
+
+PHOENIX_DEFINE_TYPE(TChaosCell);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChaosCell);
 
 ////////////////////////////////////////////////////////////////////////////////
 

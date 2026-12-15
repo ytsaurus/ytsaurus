@@ -15,6 +15,9 @@ DEFINE_ENUM(ELinkType,
 
 INodeTypeHandlerPtr CreateLinkNodeTypeHandler(NCellMaster::TBootstrap* bootstrap, ELinkType type);
 
+//! Only the primary root shard and portal shards contribute Cypress links to Sequoia.
+bool ShouldMirrorCypressLink(NCellMaster::TBootstrap* bootstrap, const TLinkNode* node);
+
 //! Requires a mutation context and immutable Sequoia properties initialized.
 void EnqueueCypressLinkResolveRows(NCellMaster::TBootstrap* bootstrap, TLinkNode* node);
 

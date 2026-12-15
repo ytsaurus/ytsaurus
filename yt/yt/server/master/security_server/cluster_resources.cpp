@@ -13,6 +13,7 @@
 #include <yt/yt/server/lib/security_server/proto/security_manager.pb.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 #include <yt/yt/core/ytree/fluent.h>
 
@@ -28,7 +29,6 @@ using namespace NYTree;
 using namespace NTabletServer;
 using namespace NChunkServer;
 
-using NChunkClient::MaxMediumCount;
 using NYT::FromProto;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -168,16 +168,16 @@ void TClusterResources::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(4, TabletCount_);
     PHOENIX_REGISTER_FIELD(5, TabletStaticMemory_);
     PHOENIX_REGISTER_FIELD(6, ChunkHostCellMasterMemory_);
-    registrar.template PropertyField<7,
+    registrar.PropertyField(
+        /*tag*/ 7,
+        "DetailedMasterMemory_",
         [] (const TThis* this_) -> const auto& {
             return this_->DetailedMasterMemory_.MasterMemoryArray();
         },
         [] (TThis* this_, TDetailedMasterMemory::TMasterMemoryArray memory) {
             this_->DetailedMasterMemory_.MasterMemoryArray() = std::move(memory);
-        }>("DetailedMasterMemory_")();
+        })();
 }
-
-PHOENIX_DEFINE_TYPE(TClusterResources);
 
 void TClusterResources::Save(NCypressServer::TSerializeNodeContext& context) const
 {
@@ -338,6 +338,9 @@ bool TClusterResources::operator==(const TClusterResources& other) const
     }
     return true;
 }
+
+PHOENIX_DEFINE_TYPE(TClusterResources);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TClusterResources);
 
 ////////////////////////////////////////////////////////////////////////////////
 

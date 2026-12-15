@@ -12,7 +12,7 @@ TCompanionRuntimeInitContext::TCompanionRuntimeInitContext(
     NYTree::IMapNodePtr parametersNode,
     NYTree::TYsonStructPtr parametersObject,
     THashMap<TResourceId, IResourcePtr> resources,
-    std::string prefix,
+    TStateName prefix,
     NProfiling::TProfiler profiler,
     TCompanionServerContextPtr serverContext,
     TComputationId computationId,
@@ -66,7 +66,7 @@ IRuntimeInitContextPtr TCompanionRuntimeInitContext::WithPrefix(TStringBuf prefi
         PartitionId_);
 }
 
-const std::string& TCompanionRuntimeInitContext::GetPrefix() const
+const TStateName& TCompanionRuntimeInitContext::GetPrefix() const
 {
     return Prefix_;
 }
@@ -128,13 +128,13 @@ TPartitionId TCompanionRuntimeInitContext::GetPartitionId() const
 }
 
 IExternalStateManagerPtr TCompanionRuntimeInitContext::GetExternalStateManagerOrThrow(
-    const std::string& name) const
+    const TStateName& name) const
 {
     return StateStore_->GetExternalStateManager(name);
 }
 
 IExternalStateJoinerPtr TCompanionRuntimeInitContext::GetExternalStateJoinerOrThrow(
-    const std::string& name) const
+    const TStateName& name) const
 {
     return StateStore_->GetExternalStateJoiner(name);
 }

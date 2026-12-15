@@ -277,6 +277,7 @@ func TestProcessBatchFromProtoDecodesTimersAndVisits(t *testing.T) {
 
 	require.Len(t, batch.Visits, 1)
 	visit := batch.Visits[0]
+	require.Nil(t, visit.TimestampUpperBound)
 	require.Equal(t, "v-1", visit.ID)
 	require.Equal(t, uint64(1750), visit.SystemTimestamp)
 	require.Zero(t, visit.EventTimestamp)
@@ -285,6 +286,15 @@ func TestProcessBatchFromProtoDecodesTimersAndVisits(t *testing.T) {
 	userID, err := visit.Key.String("user_id")
 	require.NoError(t, err)
 	require.Equal(t, "user-1", userID)
+}
+
+func TestVisitTimestampUpperBound(t *testing.T) {
+	key := encodeRow(t, batchKey(t, 17, "user-1"))
+	for _, bound := range []uint64{0, ^uint64(0)} {
+		visit, err := visitFromProto(&common.TVisit{Key: key, TimestampUpperBound: proto.Uint64(bound)}, batchKeySchema())
+		require.NoError(t, err)
+		require.Equal(t, proto.Uint64(bound), visit.TimestampUpperBound)
+	}
 }
 
 func TestProcessBatchFromProtoComputesMinWatermark(t *testing.T) {
@@ -791,6 +801,41 @@ func TestResponseDataToProtoWritesExternalStateRows(t *testing.T) {
 	count, err := NewPayload(row, externalStateSchema()).Int64("count")
 	require.NoError(t, err)
 	require.Equal(t, int64(6), count)
+}
+
+func TestResponseDataToProtoUsesExternalStateTypeV3(t *testing.T) {
+	key := batchKey(t, 17, "user-1")
+	runtime, batch := processBatch(t, &companion.TReqProcessBatch{
+		Messages: []*companion.TReqProcessBatch_TExtendedMessage{clickMessage(t, "m-1", "http://a", key)},
+		ExternalStates: []*companion.TState{{
+			Name: proto.String("/state"),
+			Schema: []byte(`[
+				{name=tags;type=any;required=%true;type_v3={type_name=list;item=utf8}};
+				{name=labels;type=any;type_v3={type_name=optional;item={type_name=list;item=utf8}}};
+				{name=extra;type=any;type_v3={type_name=optional;item=yson}};
+			]`),
+			StateItems: []*companion.TStateItem{protoStateItem(t, key, nil, false)},
+		}},
+	})
+
+	state, err := OpenExternalState(runtime, "/state", batch.Messages[0])
+	require.NoError(t, err)
+	values := []string{"a", "b"}
+	require.NoError(t, state.ConvertFrom(struct {
+		Tags   []string `yson:"tags"`
+		Labels []string `yson:"labels"`
+		Extra  []string `yson:"extra"`
+	}{values, values, values}))
+
+	data, err := ResponseDataToProto(runtime, nil)
+	require.NoError(t, err)
+	item := data.GetExternalStates()[0].GetStateItems()[0]
+	row, err := wire.UnmarshalRowProto(item.GetState())
+	require.NoError(t, err)
+	require.Len(t, row, 3)
+	require.Equal(t, wire.TypeComposite, row[0].Type)
+	require.Equal(t, wire.TypeComposite, row[1].Type)
+	require.Equal(t, wire.TypeAny, row[2].Type)
 }
 
 func TestProcessBatchResponseSerializes(t *testing.T) {

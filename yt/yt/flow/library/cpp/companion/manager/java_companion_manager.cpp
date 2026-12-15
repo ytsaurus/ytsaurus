@@ -2,7 +2,7 @@
 #include "companion_entrypoint.h"
 #include "java_process_manager.h"
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 namespace NYT::NFlow::NCompanion {
 

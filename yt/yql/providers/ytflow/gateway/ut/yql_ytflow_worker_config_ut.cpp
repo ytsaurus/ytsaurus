@@ -139,6 +139,7 @@ TEST(TPreviousOperationDiscoveryTest, MatchesCanonicalPipelineIdentity)
 
     ASSERT_EQ("//prefix/pipelines/test", description["yql_pipeline_path"].AsString());
     ASSERT_EQ("control-real-name", description["yql_pipeline_cluster"].AsString());
+    EXPECT_FALSE(description.HasKey("yql_pipeline_url"));
 
     auto descriptionMap = ConvertDescriptionToMap(description);
     EXPECT_TRUE(DoesOperationDescriptionMatchPipeline(

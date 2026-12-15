@@ -53,7 +53,6 @@ import yt.yson as yson
 
 import pytest
 
-import inspect
 import copy
 import gc
 import os
@@ -67,7 +66,7 @@ import math
 
 from time import sleep, time
 from threading import Thread
-from typing import Optional
+from concurrent.futures import ThreadPoolExecutor
 
 OUTPUT_PATH = None
 SANDBOX_ROOTDIR = None
@@ -101,49 +100,29 @@ def update_inplace(object, patch):
 ##################################################################
 
 
-class AdditionalThread:
-    def __init__(self, target, name=None):
-        self.name = inspect.getsourcelines(target) if name is None else name
-        self._result = None
-        self._exception = None
-        self._target = target
-        self._thread = Thread(name=name, target=self._run)
-
-    def _run(self):
-        try:
-            self._result = self._target()
-        except Exception as ex:
-            self._exception = ex
-
-    def start(self):
-        self._thread.start()
-
-    def wait(self):
-        yt_commands.print_debug(f"Waiting for additional thread {self.name}")
-        self._thread.join()
-        yt_commands.print_debug(f"Additional thread {self.name} finished")
-
-    def join(self):
-        self.wait()
-        if self._exception is not None:
-            raise self._exception
-        return self._result
-
-
 def with_portals_dir(func):
     """Asks the environment for a //portals map node for the duration of the test."""
     func.requires_portals_dir = True
     return func
 
 
-def with_additional_threads(func):
+def with_additional_threads(func=None, *, max_workers=None):
+    if func is None:
+        return lambda func: with_additional_threads(func, max_workers=max_workers)
+
     def wrapper(func, self, *args, **kwargs):
-        self._additional_threads = []
+        executor = ThreadPoolExecutor(max_workers=max_workers)
+        self._additional_executor = executor
+        self._additional_futures = []
         try:
-            return func(self, *args, **kwargs)
+            with executor:
+                result = func(self, *args, **kwargs)
+                for future in self._additional_futures:
+                    future.result()
+                return result
         finally:
-            for t in self._additional_threads:
-                t.join()
+            del self._additional_executor
+            del self._additional_futures
 
     return decorator.decorate(func, wrapper)
 
@@ -151,7 +130,7 @@ def with_additional_threads(func):
 ##################################################################
 
 
-def prepare_yatest_environment(need_suid, artifact_components=None, force_create_environment=False, extra_artifact_components=None, copy_ytserver=None):
+def prepare_yatest_environment(need_suid, artifact_components=None, force_create_environment=False, extra_artifact_components=None):
     yt.logger.LOGGER.setLevel(logging.DEBUG)
     artifact_components = artifact_components or {}
 
@@ -160,9 +139,6 @@ def prepare_yatest_environment(need_suid, artifact_components=None, force_create
 
     # This env var is used for determining if we are in Devtools' ytexec environment or not.
     ytrecipe = os.environ.get("YT_OUTPUT") is not None
-
-    if copy_ytserver is None:
-        copy_ytserver = not ytrecipe
 
     bin_paths = []
     for path_suffix, components in (("", artifact_components), ("extra", extra_artifact_components)):
@@ -187,7 +163,6 @@ def prepare_yatest_environment(need_suid, artifact_components=None, force_create
             path = arcadia_interop.prepare_yt_environment(
                 destination,
                 binary_root=get_build_root(),
-                copy_ytserver_all=copy_ytserver,
                 need_suid=need_suid and not ytrecipe,
                 artifact_components=components,
             )
@@ -514,13 +489,6 @@ class YTEnvSetup(object):
     ENABLE_MULTIDAEMON = False
 
     ENABLE_LOG_COMPRESSION = True
-
-    # In most cases copying of ytserver is not necessary and slows down tests (COPY_YTSERVER = True makes tests faster).
-    # But in some cases it prevent some problems.
-    # https://ytsaurus.tech/internal/uhTGXN0x7MtRVT
-    # Option can be removed after repairing yt/yt/tests/integration/node.
-    # If COPY_YTSERVER is None, ytrecipe uses symlinks and local tests copy ytserver.
-    COPY_YTSERVER: Optional[bool] = None
 
     @classmethod
     def is_multicell(cls):
@@ -1182,7 +1150,6 @@ class YTEnvSetup(object):
             artifact_components=cls.ARTIFACT_COMPONENTS,
             force_create_environment=cls.FORCE_CREATE_ENVIRONMENT,
             extra_artifact_components=cls.EXTRA_ARTIFACT_COMPONENTS,
-            copy_ytserver=cls.COPY_YTSERVER,
         )
         cls.path_to_test = os.path.join(SANDBOX_ROOTDIR, test_name)
 
@@ -1472,6 +1439,8 @@ class YTEnvSetup(object):
             yt_commands.print_debug("Resend full job info is enabled")
             config["%true"]["exec_node"]["controller_agent_connector"]["resend_full_job_info"] = True
 
+        config["%true"]["exec_node"].setdefault("chunk_cache", {})["disk_space_gap_bytes"] = 0
+
         cls._apply_effective_config_patch(config, "DELTA_DYNAMIC_NODE_CONFIG", cluster_index)
 
         if cls._is_ground_cluster(cluster_index):
@@ -1610,8 +1579,8 @@ class YTEnvSetup(object):
                     })
 
             # COMPAT(kvk1920)
-            if (controller_agent_version == "trunk" or controller_agent_version >= "26_3") and \
-                    (master_version == "trunk" or master_version >= "26_3"):
+            if (controller_agent_version == "trunk" or controller_agent_version >= "26_1") and \
+                    (master_version == "trunk" or master_version >= "26_1"):
                 yt_commands.print_debug("Using lazy trasaction externalization in CA")
                 update_inplace(config, {"controller_agent": {
                     "use_lazy_transaction_externalization": True,
@@ -1650,11 +1619,17 @@ class YTEnvSetup(object):
             shared_dir = os.path.join(cluster_path, "tmp")
             if not os.path.exists(shared_dir):
                 os.mkdir(shared_dir)
-            config["exec_node"].setdefault("root_fs_binds", []).append({
+            test_bind = {
                 "internal_path": shared_dir,
                 "external_path": shared_dir,
                 "read_only": False,
-            })
+            }
+            config["exec_node"].setdefault("root_fs_binds", []).append(test_bind)
+            if cls._get_effective_job_environment_type() == "porto":
+                config["exec_node"]["slot_manager"]["job_environment"].setdefault(
+                    "test_sidecar_binds",
+                    [],
+                ).append(test_bind)
 
             if node_flavors_length != 0:
                 config["flavors"] = cls.DELTA_NODE_FLAVORS[index]
@@ -2110,8 +2085,6 @@ class YTEnvSetup(object):
             wait(self._has_bundle_controller_transaction)
 
     def teardown_method(self, method, wait_for_nodes=True):
-        self._maybe_cleanup_additional_threads()
-
         yt_commands._zombie_responses[:] = []
 
         envs = [self.Env] + self.remote_envs + self.ground_envs
@@ -2673,7 +2646,7 @@ class YTEnvSetup(object):
             if "master" in components:
                 master_version = version
                 break
-        if master_version == "trunk" or master_version >= "26_3":
+        if master_version == "trunk" or master_version >= "26_1":
             config.setdefault("transaction_manager", {})["enable_lazy_transaction_externalization"] = True
             config.setdefault("chunk_service", {})["use_lazy_transaction_externalization"] = True
 
@@ -3017,22 +2990,12 @@ class YTEnvSetup(object):
             assert not nonzero, "\n".join(
                 f"Node {node} has non-zero {type}: {value}" for node, type, value in nonzero)
 
-    def spawn_additional_thread(self, target, name=None):
-        assert \
-            hasattr(self, "_additional_threads"), \
-            "@with_additional_threads is required to use additional threads"
-        t = AdditionalThread(name=name, target=target)
-        t.start()
-        self._additional_threads.append(t)
-        return t
-
-    def _maybe_cleanup_additional_threads(self):
-        if not hasattr(self, "_additional_threads"):
-            return
-
-        for t in self._additional_threads:
-            t.wait()
-        del self._additional_threads
+    def submit_additional_task(self, target):
+        assert hasattr(self, "_additional_executor"), \
+            "@with_additional_threads is required to submit additional tasks"
+        future = self._additional_executor.submit(target)
+        self._additional_futures.append(future)
+        return future
 
     def _update_specific_nodes_dynamic_config(self, nodes, config):
         new_config = yt_commands.get("//sys/cluster_nodes/@config")

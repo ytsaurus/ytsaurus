@@ -24,6 +24,7 @@ target_link_libraries(cpp-companion-server PUBLIC
   cpp-companion-client
   library-cpp-computation
   cpp-process_function-host
+  library-cpp-status_profiler
   library-profiling-solomon
   yt-library-program
   yt-yt-build
@@ -32,6 +33,7 @@ target_link_libraries(cpp-companion-server PUBLIC
 )
 
 target_sources(cpp-companion-server PRIVATE
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/companion/server/batch_callbacks.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/companion/server/codec.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/companion/server/companion_main.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/companion/server/companion_service.cpp

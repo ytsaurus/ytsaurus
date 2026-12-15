@@ -56,6 +56,7 @@ TInferredQuery InferQueryRanges(
     queryOptions.NewRangeInference = options.NewRangeInference;
     queryOptions.MaxSubqueries = options.MaxSubqueries;
     queryOptions.MinRowCountPerSubquery = options.MinRowCountPerSubquery;
+    queryOptions.MergeVersionedRows = options.MergeVersionedRows;
     queryOptions.AllowReverseScanForOrderBy = allowReverseScanForOrderBy;
 
     auto Logger = MakeQueryLogger(query);

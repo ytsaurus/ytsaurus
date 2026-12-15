@@ -42,8 +42,8 @@ struct TDynamicCypressManagerConfig
     //! This limit concerns the binary YSON representation of attributes.
     int MaxAttributeSize;
 
-    //! Maximum allowed of a fragment being written to a document.
-    //! This limit concerns the binary YSON representation of attributes.
+    //! Maximum allowed size of a document fragment in bytes.
+    //! This limit concerns the serialized YSON representation of the submitted fragment.
     std::optional<int> MaxDocumentFragmentSize;
 
     //! Maximum allowed length of keys in map nodes.
@@ -69,9 +69,6 @@ struct TDynamicCypressManagerConfig
 
     //! Maximum number of candidate link versions allowed in a backfill.
     int SymlinkBackfillMaxLinkCount;
-
-    // COMPAT(h0pless): YT-26842. Remove in 25.4.
-    bool UseBetterCheckWhenRewritingPath;
 
     TDuration ScionRemovalPeriod;
 

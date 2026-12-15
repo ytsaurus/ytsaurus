@@ -3,7 +3,7 @@ import re
 import pytest
 
 from yql_utils import KSV_ATTR, execute_sql, get_supported_providers, log, is_xfail, \
-    yql_binary_path, get_tables, \
+    yql_binary_path, get_tables, normalize_result, is_unordered_result_bytes, dump_table_yson, \
     get_files, get_http_files, get_yt_files, get_pragmas, skip_test_if_required
 
 from yqlrun import YQLRun
@@ -13,10 +13,17 @@ from test_utils import get_config, get_parameters_json, get_case_file, replace_v
 from yt.yql.tests.common.test_framework.test_utils import infer_yt_schema
 
 from yt.yql.tests.sql.runners.common import DATA_PATH, resolve_langver
-from yt.yql.tests.sql.runners.compare import compare_file_run_with_reference
 from yt.yql.tests.sql.runners.yt_setup import upload_yt_files
 
 DQRUN_PATH = yql_binary_path('yt/yql/tools/dqrun_light/dqrun_light')
+
+
+def _create_tables(yql_api, yt_client, tables):
+    for t in tables:
+        table = '//' + t.name
+        if yt_client.exists(table):
+            yt_client.remove(table)
+    yql_api.write_tables(tables)
 
 
 def run_test(provider, prepare, suite, case, cfg, tmpdir, tmpdir_module, mongo, yt, yql_api):
@@ -32,18 +39,15 @@ def run_test(provider, prepare, suite, case, cfg, tmpdir, tmpdir_module, mongo, 
         pytest.skip('TODO: some suites are not supported yet')
 
     exclude_tests = [
-        'column_order-insert',  # in Output output.txt
+        'ddl_symlink-insert_after_commit',  # Error: Symlink "Link" already exists
+        'ddl_symlink-read_after_commit',  # Error: Symlink "Link" already exists
         'dq-pool_trees_whitelist',  # Error: Pool tree "cloud" not found
         'key_filter-in_over_tmp_yql_21277',  # Fatal: An abnormal situation found
         'limit-empty_read_after_limit',  # Fatal: An abnormal situation found
         'optimizers-bypass_merge_with_rename',  # Fatal: An abnormal situation found
         'optimizers-yql-20556',  # Invalid type: expected "int64", actual "string"
-        'pg-insert',  # Error: Failed to convert 'key': pgtext to String (flaky)
         'schema-limit_directread',  # Fatal: An abnormal situation found
         'schema-user_schema_directread',  # Fatal: An abnormal situation found
-        'simple_columns-simple_columns_union_all_qualified_star',  # INSERT INTO @A
-        'type_v3-float',  # in Output output.txt
-        'type_v3-uuid',  # in Output output.txt
         'ypath-direct_read_from_dynamic',  # Fatal: An abnormal situation found
     ]
     testname = suite + '-' + case
@@ -101,7 +105,7 @@ def run_test(provider, prepare, suite, case, cfg, tmpdir, tmpdir_module, mongo, 
     if not in_tables:
         pytest.skip('No input tables - nothing altering to dynamic tables')
 
-    yql_api.write_tables(in_tables + out_tables)
+    _create_tables(yql_api, yt.yt_client, in_tables + out_tables)
 
     yqlrun = YQLRun(
         prov='yt',
@@ -121,11 +125,7 @@ def run_test(provider, prepare, suite, case, cfg, tmpdir, tmpdir_module, mongo, 
         verbose=True,
         parameters=parameters)
 
-    for out_table in out_tables:
-        output_table = '//' + out_table.name
-        if yt.yt_client.exists(output_table):
-            yt.yt_client.remove(output_table)
-    yql_api.write_tables(out_tables)
+    _create_tables(yql_api, yt.yt_client, in_tables + out_tables)
 
     for in_table in in_tables:
         input_table = '//' + in_table.name
@@ -152,7 +152,16 @@ def run_test(provider, prepare, suite, case, cfg, tmpdir, tmpdir_module, mongo, 
         verbose=True,
         parameters=parameters)
 
-    compare_file_run_with_reference(
-        dqs_res, dqs_tables_res, dqd_res, dqd_tables_res,
-        "DQ_with_static_tables", "DQ_with_dynamic_tables"
-    )
+    dqs_norm = normalize_result(dqs_res.results, is_unordered_result_bytes(dqs_res.results))
+    dqd_norm = normalize_result(dqd_res.results, is_unordered_result_bytes(dqd_res.results))
+    assert dqs_norm == dqd_norm, 'DQ over static != DQ over dynamic'
+
+    assert len(dqs_tables_res) == len(dqd_tables_res)
+    for table in dqs_tables_res:
+        assert table in dqd_tables_res
+        dqs_table_yson = dump_table_yson(dqs_tables_res[table].content)
+        dqd_table_yson = dump_table_yson(dqd_tables_res[table].content)
+        assert dqs_table_yson == dqd_table_yson, \
+            'OUT_TABLE_DIFFER: %(table)s\n' \
+            'DQ over static :\n %(dqs_table_yson)s\n\n' \
+            'DQ over dynamic:\n %(dqd_table_yson)s\n' % locals()

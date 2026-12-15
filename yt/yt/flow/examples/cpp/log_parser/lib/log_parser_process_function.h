@@ -51,7 +51,7 @@ struct TWorstSeverityState
 
 ////////////////////////////////////////////////////////////////////////////////
 
-inline constexpr TStringBuf WorstSeverityStateName = "worst_severity";
+inline const TStateName WorstSeverityStateName("worst_severity");
 
 class TLogParserProcessFunction
     : public IProcessFunction

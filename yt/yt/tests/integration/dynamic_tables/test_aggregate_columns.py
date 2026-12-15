@@ -4,7 +4,7 @@ from yt_dynamic_tables_base import map_in_parallel
 from yt_commands import (
     authors,
     create, create_dynamic_table, alter_table, read_table,
-    start_transaction, commit_transaction,
+    start_transaction, commit_transaction, abort_transaction, lock,
     lookup_rows, select_rows, insert_rows, delete_rows,
     sync_create_cells, sync_mount_table, sync_flush_table, sync_compact_table, sync_unmount_table, raises_yt_error)
 
@@ -59,8 +59,15 @@ class TestAggregateColumns(TestSortedDynamicTablesBase):
             verify_row(row["key"], [expected])
 
         def verify_after_flush(row):
+            # Keep flushed chunks alive across concurrent background compaction.
+            tx = start_transaction()
+            try:
+                lock("//tmp/t", mode="snapshot", tx=tx)
+                assert_items_equal(read_table("//tmp/t", tx=tx), [row])
+            finally:
+                abort_transaction(tx)
+
             verify_row(row["key"], [row])
-            assert_items_equal(read_table("//tmp/t"), [row])
 
         test_row(
             {"key": 1, "time": 1, "value": 10},
@@ -79,8 +86,8 @@ class TestAggregateColumns(TestSortedDynamicTablesBase):
         )
 
         sync_flush_table("//tmp/t")
-
         verify_after_flush({"key": 1, "time": 3, "value": 30})
+
         test_row(
             {"key": 1, "time": 4, "value": 10},
             {"key": 1, "time": 4, "value": 40},
@@ -98,8 +105,8 @@ class TestAggregateColumns(TestSortedDynamicTablesBase):
         )
 
         sync_flush_table("//tmp/t")
-
         verify_after_flush({"key": 1, "time": 6, "value": 60})
+
         test_row(
             {"key": 1, "time": 7, "value": 10},
             {"key": 1, "time": 7, "value": 70},
@@ -135,8 +142,8 @@ class TestAggregateColumns(TestSortedDynamicTablesBase):
         )
 
         sync_flush_table("//tmp/t")
-
         verify_after_flush({"key": 1, "time": 12, "value": 30})
+
         test_row(
             {"key": 1, "time": 13, "value": 10},
             {"key": 1, "time": 13, "value": 40},
@@ -154,8 +161,8 @@ class TestAggregateColumns(TestSortedDynamicTablesBase):
         )
 
         sync_flush_table("//tmp/t")
-
         verify_after_flush({"key": 1, "time": 15, "value": 60})
+
         delete_rows("//tmp/t", [{"key": 1}])
         verify_row(1, [])
         test_row(
@@ -176,8 +183,8 @@ class TestAggregateColumns(TestSortedDynamicTablesBase):
 
         sync_flush_table("//tmp/t")
         sync_compact_table("//tmp/t")
-
         verify_after_flush({"key": 1, "time": 18, "value": 30})
+
         test_row({"key": 1, "time": 19, "value": 10}, {"key": 1, "time": 19, "value": 10})
         test_row(
             {"key": 1, "time": 20, "value": 10},
@@ -188,7 +195,6 @@ class TestAggregateColumns(TestSortedDynamicTablesBase):
 
         sync_flush_table("//tmp/t")
         sync_compact_table("//tmp/t")
-
         verify_after_flush({"key": 1, "time": 21, "value": 10})
 
     @authors("savrus")

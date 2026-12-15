@@ -6,6 +6,7 @@
 #include "state.h"
 
 #include <yt/yt/flow/library/cpp/misc/reconfigurable.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/client/api/public.h>
 #include <yt/yt/client/cache/cache.h>

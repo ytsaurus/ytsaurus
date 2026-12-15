@@ -73,6 +73,7 @@ target_include_directories(contrib-clickhouse-src PRIVATE
   ${PROJECT_SOURCE_DIR}/contrib/libs/miniselect/include
   ${PROJECT_SOURCE_DIR}/contrib/libs/msgpack/include
   ${PROJECT_SOURCE_DIR}/contrib/libs/pocketfft
+  ${PROJECT_SOURCE_DIR}/contrib/libs/protobuf/src
   ${PROJECT_SOURCE_DIR}/contrib/libs/rapidjson/include
   ${PROJECT_SOURCE_DIR}/contrib/libs/simdjson/include
   ${PROJECT_SOURCE_DIR}/contrib/libs/sparsehash/src
@@ -117,6 +118,8 @@ target_link_libraries(contrib-clickhouse-src PUBLIC
   contrib-libs-miniselect
   contrib-libs-msgpack
   contrib-libs-pocketfft
+  contrib-libs-protobuf
+  contrib-libs-protoc
   contrib-libs-rapidjson
   contrib-libs-re2
   contrib-libs-simdjson
@@ -2078,6 +2081,7 @@ target_include_directories(contrib-clickhouse-src.global PRIVATE
   ${PROJECT_SOURCE_DIR}/contrib/libs/miniselect/include
   ${PROJECT_SOURCE_DIR}/contrib/libs/msgpack/include
   ${PROJECT_SOURCE_DIR}/contrib/libs/pocketfft
+  ${PROJECT_SOURCE_DIR}/contrib/libs/protobuf/src
   ${PROJECT_SOURCE_DIR}/contrib/libs/rapidjson/include
   ${PROJECT_SOURCE_DIR}/contrib/libs/simdjson/include
   ${PROJECT_SOURCE_DIR}/contrib/libs/sparsehash/src
@@ -2122,6 +2126,8 @@ target_link_libraries(contrib-clickhouse-src.global PUBLIC
   contrib-libs-miniselect
   contrib-libs-msgpack
   contrib-libs-pocketfft
+  contrib-libs-protobuf
+  contrib-libs-protoc
   contrib-libs-rapidjson
   contrib-libs-re2
   contrib-libs-simdjson

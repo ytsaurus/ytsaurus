@@ -11,12 +11,13 @@
 #include <yt/yt/flow/library/cpp/source_read_delay/estimator.h>
 
 #include <yt/yt/flow/library/cpp/misc/ordered_memory.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-inline constexpr TStringBuf TimestampMemoryStateName = "$timestamp_memory";
+inline const TStateName TimestampMemoryStateName("$timestamp_memory");
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -38,7 +39,7 @@ class TSwiftOrderedSourceComputation
     : public TOrderedSourceComputationBase
 {
 private:
-    static void ValidateSpec(const TComputationSpec& spec);
+    static void ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& context);
 
     struct TExtendedParameters
         : public virtual TUniversalComputationBase::TParameters

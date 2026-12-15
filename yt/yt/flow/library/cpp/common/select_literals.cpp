@@ -51,18 +51,23 @@ std::string BuildLiteralTuple(const TKey& key, const TTableSchema& schema)
     return Format("(%v)", JoinSeq(",", literals));
 }
 
+std::string FormatSelectColumnNames(TRange<TColumnSchema> columns)
+{
+    std::vector<std::string> names;
+    names.reserve(columns.Size());
+    for (const auto& column : columns) {
+        names.push_back(NQueryClient::NAst::FormatId(column.Name()));
+    }
+    return JoinSeq(",", names);
+}
+
 std::string BuildColumnTuple(const TTableSchema& schema, int count)
 {
     THROW_ERROR_EXCEPTION_UNLESS(count > 0 && count <= schema.GetColumnCount(),
         "Column tuple length %v is not a valid prefix of the schema (column count: %v)",
         count,
         schema.GetColumnCount());
-    std::vector<std::string> names;
-    names.reserve(count);
-    for (int i = 0; i < count; ++i) {
-        names.push_back(NQueryClient::NAst::FormatId(schema.Columns()[i].Name()));
-    }
-    return Format("(%v)", JoinSeq(",", names));
+    return Format("(%v)", FormatSelectColumnNames(TRange(schema.Columns()).Slice(0, count)));
 }
 
 std::string BuildColumnTuple(const TTableSchema& schema)

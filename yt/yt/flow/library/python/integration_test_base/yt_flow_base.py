@@ -532,12 +532,9 @@ class FlowTestBase:
             self.patch_config(node_config)
 
         if leader_wait_timeout is None:
-            # A vanilla controller pays the operation-startup latency (binary upload + cold
-            # flow_server boot) before it elects a leader; a host-launched controller comes up
-            # immediately. Mirror the java base's allowance.
-            leader_wait_timeout = 120 if use_vanilla_jobs else 30
-        if yatest.common.context.sanitize is not None:
-            # A sanitizer-instrumented flow_server boots much slower; give it the vanilla allowance.
+            # A cold start on a CI host can take over 30 seconds before the leader publishes its address.
+            leader_wait_timeout = 120
+        elif yatest.common.context.sanitize is not None:
             leader_wait_timeout = max(leader_wait_timeout, 120)
 
         if use_vanilla_jobs:

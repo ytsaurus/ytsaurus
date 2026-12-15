@@ -178,7 +178,7 @@ public:
 
         GetRpcServer()->RegisterService(CreateSupervisorService(this));
 
-        if (auto tvmService = NAuth::TNativeAuthenticationManager::Get()->GetTvmService()) {
+        if (auto tvmService = NAuth::TNativeAuthenticationManager::Get()->TryGetTvmService()) {
             // TODO(gepardo): Allow this service only for local requests from job proxy. See YT-17806 for details.
             GetRpcServer()->RegisterService(CreateTvmBridgeService(
                 tvmService,
@@ -559,7 +559,7 @@ private:
         newJobProxyConfigTemplate->ForwardAllEnvironmentVariables = GetConfig()->ExecNode->JobProxy->ForwardAllEnvironmentVariables;
         newJobProxyConfigTemplate->EnvironmentVariables = GetConfig()->ExecNode->JobProxy->EnvironmentVariables;
 
-        if (auto tvmService = NAuth::TNativeAuthenticationManager::Get()->GetTvmService()) {
+        if (auto tvmService = NAuth::TNativeAuthenticationManager::Get()->TryGetTvmService()) {
             newJobProxyConfigTemplate->TvmBridgeConnection = New<NYT::NBus::NTcp::TBusClientConfig>();
             newJobProxyConfigTemplate->TvmBridgeConnection->Address = localAddress;
 

@@ -16,6 +16,8 @@
 
 #include <yt/yt/server/lib/chunk_pools/helpers.h>
 
+#include <yt/yt/server/lib/controller_agent/statistics.h>
+
 #include <yt/yt/server/lib/scheduler/helpers.h>
 
 #include <yt/yt/ytlib/chunk_client/data_slice.h>
@@ -2179,7 +2181,7 @@ void TTask::UpdateMaximumUsedTmpfsSizes(const TStatistics& statistics)
         return;
     }
 
-    for (const auto& [name, volume] : userJobSpec->Volumes) {
+    for (const auto& [volumeId, volume] : userJobSpec->Volumes) {
         if (!volume->DiskRequest) {
             continue;
         }
@@ -2190,14 +2192,12 @@ void TTask::UpdateMaximumUsedTmpfsSizes(const TStatistics& statistics)
         }
 
         YT_VERIFY(tmpfsDiskRequest->TmpfsIndex);
-        auto maxUsedTmpfsSize = FindNumericValue(
-            statistics,
-            SlashedStatisticPath(Format("/user_job/tmpfs_volumes/%v/max_size", tmpfsDiskRequest->TmpfsIndex)).ValueOrThrow()); // COMPAT
+        auto maxUsedTmpfsSize = FindMaxUsedTmpfsSize(statistics, volumeId, *tmpfsDiskRequest->TmpfsIndex);
         if (!maxUsedTmpfsSize) {
             continue;
         }
 
-        auto& maxTmpfsSize = MaximumUsedTmpfsSizes_[name];
+        auto& maxTmpfsSize = MaximumUsedTmpfsSizes_[volumeId];
         if (!maxTmpfsSize || *maxTmpfsSize < *maxUsedTmpfsSize) {
             maxTmpfsSize = maxUsedTmpfsSize;
         }

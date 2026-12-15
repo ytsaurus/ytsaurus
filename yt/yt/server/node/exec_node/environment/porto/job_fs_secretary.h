@@ -26,16 +26,33 @@ public:
     void AddPreparedLayers(TPreparedLayers layers);
     bool HasPreparedLayer(const TArtifactKey& key) const;
 
-    std::vector<TOverlayData> GetPreparedRootVolumeOverlayData() const;
-    std::vector<TOverlayData> GetPreparedGpuCheckVolumeOverlayData() const;
-    std::vector<TOverlayData> GetPreparedNonRootVolumeOverlayData(const TBaseVolumeParams& params) const;
+    //! Includes the virtual sandbox layer for the configured main job root.
+    std::vector<TOverlayData> GetPreparedOverlayData(const TBaseVolumeParams& params) const;
+
+    //! Register the first physical volume on the job invoker so cleanup can release it if preparation fails.
+    void RegisterUnfinishedRootVolume(const TVolumeResultPtr& volume);
+    void RegisterUnfinishedNonRootVolume(const TVolumeResultPtr& volume);
+    void MarkRootVolumeReady(const std::string& volumeId);
+    void MarkNonRootVolumeReady(const std::string& volumeId);
+
+    THashSet<std::string> GetOwnedVolumePaths() const;
+    THashMap<std::string, std::string> GetSidecarRootPaths() const override;
 
     void ReleaseWorkspaceResources() override;
 
 private:
-    TPreparedLayers PreparedLayers_;
+    void OnNewJobStarted(TJobId jobId) override;
+    THashMap<std::string, TVolumeResultPtr> ReleaseUnfinishedRootVolumes() override;
+    THashMap<std::string, TVolumeResultPtr> ReleaseUnfinishedNonRootVolumes() override;
 
-    std::vector<TOverlayData> GetPreparedOverlayData(const TBaseVolumeParams& params) const;
+    void ConfigureVolumes(
+        TNonNullPtr<TJobFSDescription> description,
+        const NControllerAgent::NProto::TUserJobSpec* userJobSpec,
+        int userId) override;
+
+    TPreparedLayers PreparedLayers_;
+    THashMap<std::string, TVolumeResultPtr> UnfinishedRootVolumes_;
+    THashMap<std::string, TVolumeResultPtr> UnfinishedNonRootVolumes_;
 };
 
 DEFINE_REFCOUNTED_TYPE(TPortoJobFSSecretary)

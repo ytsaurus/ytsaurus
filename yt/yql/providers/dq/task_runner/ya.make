@@ -19,10 +19,13 @@ PEERDIR(
     yql/essentials/utils/backtrace
     yql/essentials/utils/failure_injector
     yql/essentials/utils/log
+    yt/yt/core
 )
 
 SRCS(
     file_cache.cpp
+    proportional_runner_executable.cpp
+    proportional_runner_policy.cpp
     tasks_runner_pipe.cpp
 )
 

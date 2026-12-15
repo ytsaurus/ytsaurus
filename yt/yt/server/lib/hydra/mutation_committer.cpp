@@ -901,6 +901,7 @@ void TLeaderCommitter::MaybeCheckpoint()
     }
 
     auto config = Config_->Get();
+    auto currentTime = TInstant::Now();
     if (NextLoggedVersion_.RecordId >= config->MaxChangelogRecordCount) {
         YT_TLOG_INFO("Requesting checkpoint due to record count limit")
             .With("RecordCountSinceLastCheckpoint", NextLoggedVersion_.RecordId)
@@ -909,12 +910,20 @@ void TLeaderCommitter::MaybeCheckpoint()
         YT_TLOG_INFO("Requesting checkpoint due to data size limit")
             .With("DataSizeSinceLastCheckpoint", Changelog_->GetDataSize())
             .With("MaxChangelogDataSize", config->MaxChangelogDataSize);
-    } else if (!EpochContext_->ReadOnly && TInstant::Now() > SnapshotBuildDeadline_) {
+    } else if (!EpochContext_->ReadOnly && currentTime > SnapshotBuildDeadline_) {
         YT_TLOG_INFO("Requesting periodic snapshot")
             .With("SnapshotBuildPeriod", config->SnapshotBuildPeriod)
             .With("SnapshotBuildSplay", config->SnapshotBuildSplay);
     } else {
         return;
+    }
+
+    if (currentTime - PreviousChangelogAcquireTime_ < config->MinSnapshotRotationPeriod)
+    {
+        YT_TLOG_ALERT("Snapshot rotation period is too low")
+            .With("PreviousChangelogAcquireTime", PreviousChangelogAcquireTime_)
+            .With("CurrentTime", currentTime)
+            .With("MinSnapshotRotationPeriod", config->MinSnapshotRotationPeriod);
     }
 
     Checkpoint();
@@ -1124,6 +1133,7 @@ void TLeaderCommitter::OnChangelogAcquired(const TErrorOr<IChangelogPtr>& change
         .With("SnapshotId", changelogId)
         .With("SequenceNumber", snapshotSequenceNumber);
 
+    PreviousChangelogAcquireTime_ = TInstant::Now();
     UpdateSnapshotBuildDeadline();
 
     LastSnapshotInfo_->SequenceNumber = snapshotSequenceNumber;

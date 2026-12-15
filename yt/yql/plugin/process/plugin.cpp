@@ -84,12 +84,12 @@ public:
         , StartProcessesThreadPool_(CreateThreadPool(64, "YqlProcessPluginStart"))
         , StartProcessInvoker_(StartProcessesThreadPool_->GetInvoker())
         , StandbyProcessesQueue_(Config_->ProcessPluginConfig->SlotCount)
-        , StandbyProcessesGauge_(profiler.Gauge("/standby_processes"))
-        , ActiveProcessesGauge_(profiler.Gauge("/active_processes"))
-        , ProcessesLimitGauge_(profiler.Gauge("/processes_limit"))
+        , StandbyProcessesGauge_(profiler.WithPrefix("/process_yql_plugin").Gauge("/standby_processes"))
+        , ActiveProcessesGauge_(profiler.WithPrefix("/process_yql_plugin").Gauge("/active_processes"))
+        , ProcessesLimitGauge_(profiler.WithPrefix("/process_yql_plugin").Gauge("/processes_limit"))
     {
         if (Config_->EnableDQ) {
-            InitializeDqControllerYqlPlugin(singletonsConfig);
+            InitializeDqControllerYqlPlugin(singletonsConfig, profiler);
         }
         ProcessesLimitGauge_.Update(Config_->ProcessPluginConfig->SlotCount);
         InitializeProcessPool();
@@ -681,7 +681,7 @@ private:
         return result;
     }
 
-    void InitializeDqControllerYqlPlugin(TSingletonsConfigPtr singletonsConfig)
+    void InitializeDqControllerYqlPlugin(TSingletonsConfigPtr singletonsConfig, const NProfiling::TProfiler& profiler)
     {
         const bool startDqManager = Config_->EnableDQ
             && !Config_->DQManagerConfig->YTBackends.empty();
@@ -694,6 +694,7 @@ private:
             /*enableClique*/ false,
             ConfigTemplate_->UseTokenResolver,
             ConfigTemplate_->TokenServiceSocketPath);
+        options.DqProfiler = profiler.WithPrefix("/dq");
         DqControllerYqlPlugin_ = CreateYqlPlugin(std::move(options));
     }
 };

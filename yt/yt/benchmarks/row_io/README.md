@@ -17,6 +17,20 @@ production multi-writer's row normalization and validation. The output-only
 schema-ordering wrapper is no longer needed; dataset preparation still uses it
 because its source chunk is written directly by a single-chunk writer.
 
+## Columnar Arrow input
+
+`ArrowColumnar` uses
+`<use_columnar_batch=%true;enable_integral_type_conversion=%false>arrow`.
+It converts referenced dictionary entries directly into batch-owned buffers.
+
+Columnar parsing requires a strict, unsorted schema without computed or hunk columns.
+Disable consumer type conversions and `enable_complex_types`; nested values must
+arrive as opaque YSON.
+
+The multi-writer still materializes each batch into rows and does not use the
+producer-computed weights. Different flush boundaries can change output bytes
+and block counts without changing the rows.
+
 ## Offline multi-chunk helper
 
 `dataset/multi_chunk_writer.h` provides the shared output stack for every format:
@@ -61,7 +75,7 @@ benchmarks/row_io/import_table/import_table \
 
 ya make -r benchmarks/row_io
 ROW_IO_DATASET=/tmp/row_io_data benchmarks/row_io/row_io \
-    --benchmark_filter='^Arrow/' --benchmark_min_time=10x
+    --benchmark_filter='^Arrow(Columnar)?/' --benchmark_min_time=10x
 ```
 
 Add `--clamp-integers` to the importer to clamp int64 to [-2^53, 2^53] and uint64

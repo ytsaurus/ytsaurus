@@ -680,6 +680,5 @@ class TestTaskDataFlavors(test_simple.TestQueriesYqlSimpleBase):
 
     @authors("mpereskokova")
     def test_unknown_flavor(self, query_tracker, yql_agent):
-        with raises_yt_error("No task data builder registered for flavor 'unknown-flavor'") as err:
+        with raises_yt_error("No gateways config is present for flavor 'unknown-flavor'"):
             self._run_simple_query("select 1", settings={"yql_flavor": "unknown-flavor"})
-        assert err[0].contains_text("default")

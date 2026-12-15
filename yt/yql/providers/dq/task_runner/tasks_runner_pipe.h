@@ -33,6 +33,8 @@ struct TPipeFactoryOptions {
     TString PortoCtlPath = "/usr/bin/porto";
     TMaybe<TString> Revision; // revision override for tests
     NMonitoring::TDynamicCounterPtr Counters;
+    bool EnableProportionalRunnerPool = false;
+    ui32 ProportionalRunnerPoolWindowSize = 500;
 };
 
 IProxyFactory::TPtr CreatePipeFactory(const TPipeFactoryOptions& options);

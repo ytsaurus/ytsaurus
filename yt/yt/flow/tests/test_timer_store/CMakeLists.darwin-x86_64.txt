@@ -42,6 +42,7 @@ target_link_libraries(yt-flow-tests-test_timer_store PUBLIC
   library-cpp-computation
   library-cpp-native_client
   library-cpp-pipeline_tables
+  library-cpp-status_profiler
 )
 
 target_allocator(yt-flow-tests-test_timer_store

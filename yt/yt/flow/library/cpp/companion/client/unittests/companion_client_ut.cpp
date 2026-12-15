@@ -1,11 +1,13 @@
 #include <yt/yt/core/test_framework/framework.h>
 
+#include <yt/yt/core/actions/cancelable_context.h>
 #include <yt/yt/core/actions/future.h>
 #include <yt/yt/core/actions/invoker_util.h>
 
 #include <yt/yt/core/bus/tcp/config.h>
 #include <yt/yt/core/bus/tcp/server.h>
 
+#include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/concurrency/scheduler_api.h>
 
 #include <yt/yt/core/misc/finally.h>
@@ -14,24 +16,27 @@
 #include <yt/yt/core/rpc/server.h>
 #include <yt/yt/core/rpc/service_detail.h>
 
+#include <yt/yt/flow/library/cpp/companion/client/batch_callbacks.h>
 #include <yt/yt/flow/library/cpp/companion/client/batch_codec.h>
 #include <yt/yt/flow/library/cpp/companion/client/companion_client.h>
 #include <yt/yt/flow/library/cpp/companion/client/companion_client_detail.h>
 #include <yt/yt/flow/library/cpp/companion/client/companion_model.h>
+#include <yt/yt/flow/library/cpp/companion/client/config.h>
 #include <yt/yt/flow/library/cpp/companion/proto/companion_service.pb.h>
 
+#include <yt/yt/flow/library/cpp/common/external_metrics_reporter.h>
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/resource.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/ytree/convert.h>
 #include <yt/yt/core/ytree/fluent.h>
 
 #include <yt/yt/library/profiling/solomon/registry.h>
 
-#include <library/cpp/testing/common/network.h>
+#include <util/folder/tempdir.h>
 
 #include <library/cpp/yt/yson_string/convert.h>
 
@@ -67,6 +72,7 @@ TEST(TCompanionClientTest, ParseTCompanionStatus)
             };
         }
     )"""")));
+    EXPECT_FALSE(result->SupportsThrottlerCallbacks);
     auto computation1 = result->Computations[TComputationId("computation_id_1")];
     EXPECT_EQ(ECompanionComputationType::Source, computation1->CompanionComputationType);
     auto computation2 = result->Computations[TComputationId("computation_id_2")];
@@ -81,9 +87,12 @@ TEST(TCompanionClientTest, RemoveJobIsSingleAttempt)
 {
     // No companion behind the address: the single-attempt best-effort call
     // must resolve with an error instead of retrying or hanging.
+    auto config = New<TCompanionExecutionConfig>();
     auto client = New<TCompanionClient>(
+        *config,
         "localhost:1",
         /*timeout*/ TDuration::Seconds(5),
+        /*processBatchTimeout*/ TDuration::Seconds(5),
         TExponentialBackoffOptions{},
         /*statusProfiler*/ nullptr);
 
@@ -96,9 +105,12 @@ TEST(TCompanionClientTest, RetriesAreCountedPerOperation)
     auto registry = New<NProfiling::TSolomonRegistry>();
     registry->SetWindowSize(12);
     // No companion behind the address: every attempt fails.
+    auto config = New<TCompanionExecutionConfig>();
     auto client = New<TCompanionClient>(
+        *config,
         "localhost:1",
         /*timeout*/ TDuration::Seconds(5),
+        /*processBatchTimeout*/ TDuration::Seconds(5),
         TExponentialBackoffOptions{
             .InvocationCount = 2,
             .MinBackoff = TDuration::MilliSeconds(1),
@@ -119,6 +131,289 @@ TEST(TCompanionClientTest, RetriesAreCountedPerOperation)
                 fluent);
         });
     EXPECT_EQ(ConvertTo<i64>(value), 2);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TAttemptTestService
+    : public NRpc::TServiceBase
+{
+public:
+    const TPromise<TDuration> Started = NewPromise<TDuration>();
+    const TPromise<void> Blocked = NewPromise<void>();
+
+    TAttemptTestService()
+        : TServiceBase(GetSyncInvoker(), TCompanionProxy::GetDescriptor(), NLogging::TLogger("AttemptTest"))
+    {
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(CompanionInfo));
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(ProcessBatch));
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(ProcessBatchWithCallbacks)
+                .SetStreamingEnabled(true)
+                .SetCancelable(true));
+    }
+
+private:
+    std::atomic<int> AttemptCount_ = 0;
+
+    DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, CompanionInfo)
+    {
+        EXPECT_EQ(context->GetTimeout(), TDuration::Seconds(5));
+        response->set_status(NProto::NCompanion::RS_OK);
+        response->set_payload("{supports_throttler_callbacks=%true;}");
+        context->Reply();
+    }
+
+    DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, ProcessBatch)
+    {
+        EXPECT_TRUE(request->no_throttlers());
+        Reply(context);
+    }
+
+    DECLARE_RPC_SERVICE_METHOD_VIA_MESSAGES(
+        NProto::NCompanion::TReqProcessBatch,
+        NProto::NCompanion::TRspProcessBatch,
+        ProcessBatchWithCallbacks)
+    {
+        EXPECT_FALSE(request->no_throttlers());
+        Reply(context);
+    }
+
+    void Reply(const TCtxProcessBatchPtr& context)
+    {
+        auto* request = &context->Request();
+        auto* response = &context->Response();
+        if (request->computation_id() == "blocked") {
+            context->ReplyFrom(Blocked.ToFuture());
+            Started.Set(context->GetTimeout().value_or(TDuration::Zero()));
+            return;
+        }
+
+        const auto index = ++AttemptCount_;
+        EXPECT_GT(context->GetTimeout(), TDuration::Seconds(5));
+        EXPECT_LE(context->GetTimeout(), TDuration::Seconds(20));
+        EXPECT_EQ(request->Attachments().size(), 1u);
+        EXPECT_EQ(request->has_job_info(), index == 3);
+        EXPECT_EQ(context->GetMethod() == "ProcessBatchWithCallbacks", index <= 3);
+        EXPECT_EQ(request->Attachments().front().ToStringBuf(), "payload");
+        if (index == 1) {
+            context->Reply(TError(NRpc::EErrorCode::Unavailable, "Simulated transport failure"));
+            return;
+        }
+
+        *response->mutable_request_id() = request->request_id();
+        *response->mutable_job_id() = request->job_id();
+        response->mutable_metrics()->set_allocated_bytes(0);
+        response->mutable_metrics()->set_cpu_time_ns(0);
+        response->set_status(index == 2 ? NProto::NCompanion::RS_JOB_NOT_FOUND : NProto::NCompanion::RS_OK);
+        context->Reply();
+    }
+};
+
+class TCompanionAttemptTest
+    : public ::testing::Test
+{
+protected:
+    const TIntrusivePtr<TAttemptTestService> Service_ = New<TAttemptTestService>();
+    const TPromise<void> Closed_ = NewPromise<void>();
+    const TCancelableContextPtr Cancellation_ = New<TCancelableContext>();
+    TFuture<void> Batch_;
+
+    void SetUp() override
+    {
+        Server_->RegisterService(Service_);
+        Server_->Start();
+    }
+
+    void TearDown() override
+    {
+        Service_->Blocked.TrySet(TError("Test finished"));
+        NConcurrency::WaitFor(Server_->Stop())
+            .ThrowOnError();
+    }
+
+    TCompanionClientPtr CreateClient(int retries, TDuration processBatchTimeout)
+    {
+        auto config = New<TCompanionExecutionConfig>();
+        config->Transport = ECompanionTransport::YTRpc;
+        config->UnixDomainSocketPath = SocketPath_;
+        return New<TCompanionClient>(
+            *config,
+            /*address*/ "",
+            /*timeout*/ TDuration::Seconds(5),
+            processBatchTimeout,
+            TExponentialBackoffOptions{
+                .InvocationCount = retries,
+                .MinBackoff = TDuration::MilliSeconds(1),
+                .MaxBackoff = TDuration::MilliSeconds(1),
+            },
+            CreateSyncStatusProfiler(),
+            NProfiling::TProfiler{});
+    }
+
+    TCompanionClientPtr StartBlockedBatch(TDuration timeout)
+    {
+        auto client = CreateClient(/*retries*/ 0, timeout);
+        auto request = New<TCompanionProcessRequest>();
+        request->ComputationId = TComputationId("blocked");
+        request->JobId = TJobId(TGuid::Create());
+        request->ComputationSpec = New<TComputationSpec>();
+        request->OpenThrottlerAttempt = BIND([closed = Closed_, cancellation = Cancellation_, timeout] (TInstant deadline) {
+            EXPECT_LE(deadline, TInstant::Now() + timeout);
+            return TCompanionThrottlerAttempt{
+                .Deadline = deadline,
+                .Cancellation = cancellation,
+                .Close = BIND([closed] {
+                    closed.Set();
+                }),
+            };
+        });
+        Batch_ = BIND([client, request] {
+            client->DoProcessWithCompanionSync(request, nullptr);
+        }).AsyncVia(Queue_->GetInvoker())
+            .Run();
+
+        auto rpcTimeout = NConcurrency::WaitFor(Service_->Started.ToFuture().WithTimeout(TDuration::Seconds(5)))
+            .ValueOrThrow();
+        EXPECT_GT(rpcTimeout, TDuration::Zero());
+        EXPECT_LE(rpcTimeout, timeout);
+        return client;
+    }
+
+private:
+    const NConcurrency::TActionQueuePtr Queue_ = New<NConcurrency::TActionQueue>("BlockedBatch");
+    TTempDir SocketDirectory_;
+    const std::string SocketPath_ = (SocketDirectory_.Path() / "rpc.sock").GetPath();
+    const NRpc::IServerPtr Server_ = NRpc::NBus::CreateBusServer(
+        NBus::NTcp::CreateBusServer(NBus::NTcp::TBusServerConfig::CreateUds(SocketPath_)));
+};
+
+TEST_F(TCompanionAttemptTest, ControlRequestsRemainLiveWhileBatchIsBlocked)
+{
+    auto client = StartBlockedBatch(TDuration::Minutes(1));
+    EXPECT_TRUE(client->GetCompanionInfo()->SupportsThrottlerCallbacks);
+    EXPECT_FALSE(Batch_.IsSet());
+    EXPECT_FALSE(Closed_.IsSet());
+    Service_->Blocked.TrySet(TError("Batch released"));
+    auto error = NConcurrency::WaitFor(Batch_.WithTimeout(TDuration::Seconds(5)));
+    EXPECT_THROW_WITH_SUBSTRING(error.ThrowOnError(), "Batch released");
+    EXPECT_TRUE(Closed_.IsSet());
+}
+
+TEST_F(TCompanionAttemptTest, RevokingAttemptCancelsBlockedBatch)
+{
+    StartBlockedBatch(TDuration::Minutes(1));
+    Cancellation_->Cancel(TError(NYT::EErrorCode::Canceled, "Attempt revoked"));
+
+    auto error = NConcurrency::WaitFor(Batch_.ToUncancelable().WithTimeout(TDuration::Seconds(5)));
+    EXPECT_TRUE(error.FindMatching(NYT::EErrorCode::Canceled)) << ToString(error);
+    EXPECT_FALSE(error.FindMatching(NYT::EErrorCode::Timeout)) << ToString(error);
+    EXPECT_TRUE(Closed_.IsSet());
+}
+
+TEST_F(TCompanionAttemptTest, BatchDeadlineClosesAttempt)
+{
+    StartBlockedBatch(TDuration::Seconds(1));
+    auto error = NConcurrency::WaitFor(Batch_);
+    EXPECT_TRUE(error.FindMatching(NYT::EErrorCode::Timeout)) << ToString(error);
+    EXPECT_TRUE(Closed_.IsSet());
+}
+
+TEST(TCompanionClientTest, StreamingRetryPreservesRequestForLateSerialization)
+{
+    TTempDir directory;
+    auto proxy = CreateUnixSocketCompanionProxy((directory.Path() / "rpc.sock").GetPath());
+    auto first = proxy.ProcessBatchWithCallbacks();
+    NYT::ToProto(first->mutable_request_id(), TGuid::Create());
+    NYT::ToProto(first->mutable_job_id(), TGuid::Create());
+    first->set_computation_id("compute");
+    first->Attachments().push_back(TSharedRef::FromString(std::string("payload")));
+    auto retry = CreateCallbackBatchRetry(proxy, *first);
+    EXPECT_NE(retry->GetRequestId(), first->GetRequestId());
+    ASSERT_TRUE(first->IsInitialized());
+    ASSERT_TRUE(retry->IsInitialized());
+    EXPECT_EQ(first->SerializeAsString(), retry->SerializeAsString());
+    ASSERT_EQ(first->Attachments().size(), 1u);
+    ASSERT_EQ(retry->Attachments().size(), 1u);
+    EXPECT_EQ(first->Attachments()[0].Begin(), retry->Attachments()[0].Begin());
+
+    // The bus can become ready for the timed-out request after sending its retry.
+    for (const auto& request : {retry, first}) {
+        auto parts = request->Serialize();
+        ASSERT_EQ(parts.Size(), 3u);
+        EXPECT_EQ(parts[2].ToStringBuf(), "payload");
+    }
+}
+
+TEST_F(TCompanionAttemptTest, BindsEachRetryAndJobRecoverySeparately)
+{
+    auto client = CreateClient(/*retries*/ 2, TDuration::Seconds(20));
+    EXPECT_TRUE(client->GetCompanionInfo()->SupportsThrottlerCallbacks);
+
+    class TMetricsReporter
+        : public IExternalPerformanceMetricsReporter
+    {
+    public:
+        void SetMemoryUsage(size_t /*memoryUsage*/) override
+        { }
+
+        void AddCpuTime(TDuration /*cpuTime*/) override
+        { }
+    };
+
+    auto reporter = New<TMetricsReporter>();
+    auto request = New<TCompanionProcessRequest>();
+    request->ComputationId = TComputationId("test");
+    request->JobId = TJobId(TGuid::Create());
+    request->ComputationSpec = New<TComputationSpec>();
+    request->DynamicComputationSpec = New<TDynamicComputationSpec>();
+    request->ExternalStates["state"] = {
+        .StateName = "state",
+        .StateItems = {{
+            .Key = MakeKey(ui64{1}),
+            .State = TSharedRef::FromString(std::string("payload")),
+        }},
+        .Format = EStateFormat::Proto,
+    };
+
+    int opened = 0;
+    int closed = 0;
+    bool restarting = true;
+    request->OpenThrottlerAttempt = BIND([&] (TInstant deadline) {
+        if (std::exchange(restarting, false)) {
+            THROW_ERROR_EXCEPTION(NRpc::EErrorCode::Unavailable, "Waiting for companion to restart");
+        }
+        EXPECT_EQ(opened, closed);
+        EXPECT_GT(deadline, TInstant::Now() + TDuration::Seconds(5));
+        ++opened;
+        return TCompanionThrottlerAttempt{
+            .Deadline = deadline,
+            .Cancellation = New<TCancelableContext>(),
+            .Close = BIND([&] {
+                ++closed;
+            }),
+        };
+    });
+    EXPECT_EQ(client->DoProcessWithCompanionSync(request, reporter)->Status, ECompanionResponseStatus::JobNotFound);
+    EXPECT_EQ(2, closed);
+
+    request->SendJobInfo = true;
+    EXPECT_EQ(client->DoProcessWithCompanionSync(request, reporter)->Status, ECompanionResponseStatus::Ok);
+    EXPECT_EQ(3, closed);
+
+    request->SendJobInfo = false;
+    request->NoThrottlers = true;
+    request->OpenThrottlerAttempt = {};
+    EXPECT_EQ(client->DoProcessWithCompanionSync(request, reporter)->Status, ECompanionResponseStatus::Ok);
+    EXPECT_EQ(3, closed);
+
+    request->NoThrottlers = false;
+    int failed = 0;
+    request->OpenThrottlerAttempt = BIND([&] (TInstant) -> TCompanionThrottlerAttempt {
+        ++failed;
+        THROW_ERROR_EXCEPTION("Job was removed");
+    });
+    EXPECT_THROW_WITH_SUBSTRING(client->DoProcessWithCompanionSync(request, reporter), "Job was removed");
+    EXPECT_EQ(1, failed);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -154,9 +449,10 @@ private:
 
 TEST(TCompanionClientTest, AggregateRequestLimitAndRemoteBatchSizeLimitError)
 {
-    auto port = ::NTesting::GetFreePort();
+    TTempDir socketDirectory;
+    const auto socketPath = (socketDirectory.Path() / "rpc.sock").GetPath();
     auto server = NRpc::NBus::CreateBusServer(
-        NBus::NTcp::CreateBusServer(NBus::NTcp::TBusServerConfig::CreateTcp(port)));
+        NBus::NTcp::CreateBusServer(NBus::NTcp::TBusServerConfig::CreateUds(socketPath)));
     auto service = New<TBatchSizeLimitTestService>();
     server->RegisterService(service);
     server->Start();
@@ -164,7 +460,9 @@ TEST(TCompanionClientTest, AggregateRequestLimitAndRemoteBatchSizeLimitError)
         NConcurrency::WaitFor(server->Stop()).ThrowOnError();
     });
 
-    const auto address = Format("localhost:%v", static_cast<int>(port));
+    auto config = New<TCompanionExecutionConfig>();
+    config->Transport = ECompanionTransport::YTRpc;
+    config->UnixDomainSocketPath = socketPath;
     const auto backoffOptions = TExponentialBackoffOptions{
         .InvocationCount = 2,
         .MinBackoff = TDuration::MilliSeconds(1),
@@ -182,14 +480,15 @@ TEST(TCompanionClientTest, AggregateRequestLimitAndRemoteBatchSizeLimitError)
         .StateName = "state",
         .StateItems = {{
             .Key = MakeKey(ui64{1}),
-            .State = TSharedRef::FromString(std::string(SmallLimit, 'x')),
+            .State = TSharedRef::FromString(std::string(SmallLimit - 1, 'x')),
         }},
         .Format = EStateFormat::Proto,
     };
     auto limitedClient = New<TCompanionClient>(
-        address,
-        ECompanionTransport::YTRpc,
-        TDuration::Seconds(5),
+        *config,
+        /*address*/ "",
+        /*timeout*/ TDuration::Seconds(5),
+        /*processBatchTimeout*/ TDuration::Seconds(5),
         backoffOptions,
         statusProfiler,
         NProfiling::TProfiler{},
@@ -199,16 +498,88 @@ TEST(TCompanionClientTest, AggregateRequestLimitAndRemoteBatchSizeLimitError)
         EErrorCode::CompanionBatchTooLarge);
     EXPECT_EQ(service->GetAttemptCount(), 0);
 
+    int opened = 0;
+    request->OpenThrottlerAttempt = BIND([&] (TInstant) -> TCompanionThrottlerAttempt {
+        ++opened;
+        THROW_ERROR_EXCEPTION(NRpc::EErrorCode::Unavailable, "Waiting for companion to restart");
+    });
+    EXPECT_THROW_WITH_ERROR_CODE(
+        limitedClient->DoProcessWithCompanionSync(request, nullptr),
+        EErrorCode::CompanionBatchTooLarge);
+    EXPECT_EQ(opened, 0);
+    EXPECT_EQ(service->GetAttemptCount(), 0);
+
+    request->OpenThrottlerAttempt = {};
     auto client = New<TCompanionClient>(
-        address,
-        ECompanionTransport::YTRpc,
-        TDuration::Seconds(5),
+        *config,
+        /*address*/ "",
+        /*timeout*/ TDuration::Seconds(5),
+        /*processBatchTimeout*/ TDuration::Seconds(5),
         backoffOptions,
         statusProfiler);
     EXPECT_THROW_WITH_ERROR_CODE(
         client->DoProcessWithCompanionSync(request, nullptr),
         EErrorCode::CompanionBatchTooLarge);
     EXPECT_EQ(service->GetAttemptCount(), 1);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TTimeoutTestService
+    : public NRpc::TServiceBase
+{
+public:
+    TTimeoutTestService()
+        : TServiceBase(GetSyncInvoker(), TCompanionProxy::GetDescriptor(), NLogging::TLogger("TimeoutTest"))
+    {
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(CompanionInfo));
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(ProcessBatch));
+    }
+
+private:
+    DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, CompanionInfo)
+    {
+        EXPECT_EQ(context->GetTimeout(), TDuration::Seconds(5));
+        response->set_status(NProto::NCompanion::RS_OK);
+        response->set_payload("{}");
+        context->Reply();
+    }
+
+    DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, ProcessBatch)
+    {
+        EXPECT_EQ(context->GetTimeout(), TDuration::Seconds(20));
+        context->Reply(TError("Batch received"));
+    }
+};
+
+TEST(TCompanionClientTest, ProcessBatchTimeoutDoesNotAffectControlRequests)
+{
+    TTempDir socketDirectory;
+    auto config = New<TCompanionExecutionConfig>();
+    config->Transport = ECompanionTransport::YTRpc;
+    config->UnixDomainSocketPath = (socketDirectory.Path() / "rpc.sock").GetPath();
+    auto server = NRpc::NBus::CreateBusServer(
+        NBus::NTcp::CreateBusServer(NBus::NTcp::TBusServerConfig::CreateUds(*config->UnixDomainSocketPath)));
+    server->RegisterService(New<TTimeoutTestService>());
+    server->Start();
+    auto stopServer = Finally([&] {
+        NConcurrency::WaitFor(server->Stop()).ThrowOnError();
+    });
+
+    auto client = New<TCompanionClient>(
+        *config,
+        /*address*/ "",
+        /*timeout*/ TDuration::Seconds(5),
+        /*processBatchTimeout*/ TDuration::Seconds(20),
+        TExponentialBackoffOptions{.InvocationCount = 0},
+        CreateSyncStatusProfiler());
+
+    auto request = New<TCompanionProcessRequest>();
+    request->ComputationId = TComputationId("test");
+    request->JobId = TJobId(TGuid::Create());
+    request->ComputationSpec = New<TComputationSpec>();
+    EXPECT_THROW_WITH_SUBSTRING(client->DoProcessWithCompanionSync(request, nullptr), "Batch received");
+    EXPECT_NO_THROW(client->GetCompanionInfo());
 }
 
 ////////////////////////////////////////////////////////////////////////////////

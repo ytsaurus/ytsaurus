@@ -11,6 +11,7 @@
 #include <yt/yt/flow/library/cpp/common/registry.h>
 
 #include <yt/yt/flow/library/cpp/resources/yt_client_factory.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/client/api/table_reader.h>
 #include <yt/yt/client/ypath/rich.h>

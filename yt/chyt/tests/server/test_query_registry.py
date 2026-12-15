@@ -10,6 +10,8 @@ import yt.packages.requests as requests
 import pytest
 import pprint
 
+from concurrent.futures import ThreadPoolExecutor
+
 
 class TestQueryRegistry(ClickHouseTestBase):
     @authors("ivanzhukov", "max42")
@@ -51,6 +53,35 @@ class TestQueryRegistry(ClickHouseTestBase):
             finally:
                 release_breakpoint("query_registry")
                 t.join()
+
+    @authors("buyval01")
+    def test_duplicate_active_query_id(self):
+        table = f"{self.tmp_path}/t"
+        create("table", table, attributes={"schema": [{"name": "a", "type": "int64"}]})
+        write_table(table, [{"a": 42}])
+
+        with Clique(1) as clique, ThreadPoolExecutor(max_workers=1) as executor:
+            instance = clique.get_active_instances()[0]
+            query_id = "1-2-3-4"
+            breakpoint_name = "duplicate_active_query_id"
+            original = executor.submit(
+                clique.make_direct_query,
+                instance,
+                f"select * from `{table}`",
+                query_id=query_id,
+                settings={"chyt.testing.source_generate_call_breakpoint": get_breakpoint_node(breakpoint_name)},
+                timeout=60,
+            )
+            wait_breakpoint(breakpoint_name)
+            try:
+                duplicate = clique.make_direct_query(
+                    instance, "select 1", query_id=query_id, full_response=True, timeout=30)
+                assert duplicate.headers.get("X-ClickHouse-Exception-Code") == "216", duplicate.text
+                assert query_id in clique.get_orchid(instance, "/queries/running_queries")
+            finally:
+                release_breakpoint(breakpoint_name)
+
+            assert original.result() == [{"a": 42}]
 
     @authors("ivanzhukov", "max42")
     def test_codicils(self):

@@ -772,7 +772,11 @@ void InferLimitsFromBoundaryKeys(
     }
 }
 
-void ToProto(NProto::TChunkSpec* chunkSpec, const TInputChunkSlicePtr& inputSlice, TComparator comparator, EDataSourceType dataSourceType)
+void ToProto(
+    NProto::TChunkSpec* chunkSpec,
+    const TInputChunkSlicePtr& inputSlice,
+    const TComparator& comparator,
+    EDataSourceType dataSourceType)
 {
     // The chunk spec in the slice has arrived from master, so it can't possibly contain any extensions
     // except misc and boundary keys (in sorted merge or reduce). Jobs request boundary keys

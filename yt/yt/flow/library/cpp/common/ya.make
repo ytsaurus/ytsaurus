@@ -26,8 +26,10 @@ SRCS(
     flow_core_build_info.cpp
     flow_core_version.cpp
     flow_view.cpp
+    progress.cpp
     inflight_tracker.cpp
     input_context.cpp
+    internal_urls.cpp
     job_directory.cpp
     key.cpp
     key_column_names.cpp
@@ -57,10 +59,12 @@ SRCS(
     source_controller.cpp
     source.cpp
     spec.cpp
+    spec_validation.cpp
     state_cache.cpp
     state.cpp
     state_provider.cpp
     stream_buffer_duration.cpp
+    stream_inflight.cpp
     stream_inflight_limits.cpp
     stream_spec_storage_state.cpp
     stream_spec_storage.cpp
@@ -97,6 +101,7 @@ PEERDIR(
     yt/yt/library/formats
     yt/yt/library/heavy_schema_validation
     yt/yt/flow/library/cpp/file_storage
+    yt/yt/flow/library/cpp/status_profiler
     yt/yt/library/query/base
     yt/yt/library/query/engine_api
     yt/yt/library/tvm/service

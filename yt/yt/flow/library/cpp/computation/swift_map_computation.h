@@ -12,7 +12,7 @@ class TSwiftMapComputation
     : public TUniversalComputationBase
 {
 private:
-    static void ValidateSpec(const TComputationSpec& spec);
+    static void ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& context);
 
     struct TExtendedParameters
         : public virtual TUniversalComputationBase::TParameters
@@ -65,7 +65,6 @@ public:
 private:
     void DoPrepare(const IComputationRunContextPtr& context) final;
     void DoExecute(const IComputationRunContextPtr& context, NTracing::TTraceContextGuard&& initTraceContextGuard) override;
-    TSystemTimestamp GetInputSystemWatermark();
     //! Marks |messageId|, an input of epoch |epochIndex|, persisted.
     void PersistInput(const TMessageId& messageId, i64 epochIndex);
 

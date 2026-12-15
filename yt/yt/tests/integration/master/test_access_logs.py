@@ -7,16 +7,18 @@ from yt_commands import (
     remove, link, commit_transaction,
     exists, start_transaction, abort_transaction, alter_table, write_table, sort, remount_table, generate_timestamp,
     sync_create_cells, sync_mount_table, sync_unmount_table,
-    sync_freeze_table, sync_unfreeze_table, sync_reshard_table, create_dynamic_table)
+    sync_freeze_table, sync_unfreeze_table, sync_reshard_table, create_dynamic_table, raises_yt_error)
 
-from yt_helpers import get_current_time
+from yt_helpers import get_current_time, write_log_barrier
 from yt_type_helpers import make_schema
 
 import yt.yson as yson
+from yt.wrapper.ypath import escape_ypath_literal
 
 from copy import deepcopy
 import json
 import os
+import pytest
 from time import sleep
 
 ##################################################################
@@ -30,6 +32,7 @@ class TestAccessLog(YTEnvSetup):
     NUM_NODES = 3
     USE_DYNAMIC_TABLES = True
 
+    ACCESS_LOG_CONFIG_PATH = "//sys/@config/security_manager"
     CELL_TAG_TO_LOG_FILTER = {10: {"prefix_path": "//tmp/access_log", "tx_methods": False}}
     TRANSACTION_METHODS = {"StartTransaction", "CommitTransaction", "AbortTransaction"}
 
@@ -38,8 +41,13 @@ class TestAccessLog(YTEnvSetup):
 
     @classmethod
     def teardown_class(cls):
-        for path, log in cls.OPENED_LOG_FILES.items():
-            log.close()
+        try:
+            for log in cls.OPENED_LOG_FILES.values():
+                log.close()
+        finally:
+            cls.OPENED_LOG_FILES.clear()
+            cls.LOADED_LOGS.clear()
+            super().teardown_class()
 
     @classmethod
     def _get_access_log_path(cls, cluster_index, cell_index, peer_index):
@@ -97,7 +105,13 @@ class TestAccessLog(YTEnvSetup):
                 if filter_predicate(line):
                     yield line
 
-    def _validate_entries_against_log(self, present_entries, missing_entries=[], cell_tag_to_log_filter=None):
+    def _validate_entries_against_log(
+        self,
+        present_entries,
+        missing_entries=(),
+        cell_tag_to_log_filter=None,
+        expected_entry_count=None,
+    ):
         if cell_tag_to_log_filter is None:
             cell_tag_to_log_filter = self.CELL_TAG_TO_LOG_FILTER
 
@@ -132,10 +146,54 @@ class TestAccessLog(YTEnvSetup):
             # First of all, that would necessitate distinguishing read and write requests.
             # Second of all, some flags (e.g. "existing") are explicitly logged when true but are omitted when false.
             # Thus, an entry without such a flag will match both the true and the false cases.
-            return all(entry_count != 0 for entry_count in present_entry_counts) and \
-                all(entry_count == 0 for entry_count in missing_entry_counts)
+            if expected_entry_count is None:
+                present_entries_found = all(count > 0 for count in present_entry_counts)
+            else:
+                present_entries_found = all(count == expected_entry_count for count in present_entry_counts)
+            return present_entries_found and all(count == 0 for count in missing_entry_counts)
 
         wait(check_lines, iter=30, sleep_backoff=1.0, timeout=30)
+
+    def _set_access_log_config(self, key, value):
+        path = f"{self.ACCESS_LOG_CONFIG_PATH}/{key}"
+        set(path, value)
+        wait(lambda: all(
+            get(path, driver=get_driver(cell_index)) == value
+            for cell_index in range(self.NUM_SECONDARY_MASTER_CELLS + 1)))
+
+    def _validate_copy_log(self, path_prefix, present_entries, missing_entries=()):
+        cell_tag = get(f"{path_prefix}/@native_cell_tag")
+        marker_id = create("map_node", f"{path_prefix}/log_barrier_{generate_timestamp()}")
+
+        # A later mutation on the same cell makes absence checks meaningful once its
+        # Create event is visible in the followers' logs.
+        self._validate_entries_against_log(
+            present_entries=[*present_entries, {"method": "Create", "id": marker_id}],
+            missing_entries=missing_entries,
+            cell_tag_to_log_filter={cell_tag: {"prefix_path": path_prefix, "tx_methods": False}},
+            expected_entry_count=self.NUM_MASTERS - 1,
+        )
+
+    def _create_copy_source(self, path, table_attributes=None):
+        node_types = {
+            "": "map_node",
+            "/nested": "map_node",
+            "/nested/table": "table",
+            "/nested/document": "document",
+            "/nested/scalar": "string_node",
+        }
+        node_ids = {}
+        for suffix, node_type in node_types.items():
+            attributes = {}
+            if node_type == "table":
+                attributes = table_attributes or {}
+            node_ids[suffix] = create(
+                node_type,
+                path + suffix,
+                recursive=True,
+                attributes=attributes,
+            )
+        return node_types, node_ids
 
     @classmethod
     def modify_master_config(cls, config, multidaemon_config, cell_index, cell_tag, peer_index, cluster_index):
@@ -424,6 +482,117 @@ class TestAccessLog(YTEnvSetup):
         )
 
         self._validate_entries_against_log(log_list)
+
+    @authors("evanevannnn")
+    @pytest.mark.parametrize("mode", ["copy", "move"])
+    def test_recursive_copy_logs(self, mode):
+        self._set_access_log_config("enable_recursive_copy_access_log", True)
+        source = "//tmp/access_log/source"
+        destination = "//tmp/access_log/destination"
+        node_types, source_ids = self._create_copy_source(source)
+
+        destination_id = (copy if mode == "copy" else move)(source, destination)
+        assert get(destination + "/@id") == destination_id
+        assert exists(source) == (mode == "copy")
+
+        expected = []
+        for suffix, node_type in node_types.items():
+            cloned_id = get(destination + suffix + "/@id")
+            assert cloned_id != source_ids[suffix]
+            if node_type == "string_node":
+                continue
+            expected.append({
+                "method": mode.capitalize(),
+                "type": node_type,
+                "id": source_ids[suffix],
+                "path": source + suffix,
+                "destination_id": cloned_id,
+                "destination_path": destination + suffix,
+            })
+
+        self._validate_copy_log("//tmp/access_log", expected, missing_entries=[{
+            "method": mode.capitalize(),
+            "id": source_ids["/nested/scalar"],
+        }])
+
+    @authors("evanevannnn")
+    @pytest.mark.parametrize("mode", ["copy", "move"])
+    def test_recursive_copy_original_paths(self, mode):
+        self._set_access_log_config("enable_recursive_copy_access_log", True)
+
+        source_parent = "//tmp/access_log/source_parent"
+        source_alias = "//tmp/access_log/source_alias"
+
+        destination_parent = "//tmp/access_log/destination_parent"
+        destination_alias = "//tmp/access_log/destination_alias"
+
+        source = source_parent + "/source"
+        requested_source = source_alias + "/source"
+        destination = destination_parent + "/destination"
+        requested_destination = destination_alias + "/destination"
+
+        child_suffix = "/nested/" + escape_ypath_literal("абвг/@&")
+        source_ids = {
+            "": create("map_node", source, recursive=True),
+            "/nested": create("map_node", source + "/nested"),
+            child_suffix: create("document", source + child_suffix),
+        }
+        create("map_node", destination_parent)
+        link(source_parent, source_alias)
+        link(destination_parent, destination_alias)
+
+        (copy if mode == "copy" else move)(requested_source, requested_destination)
+
+        expected = []
+        for suffix, source_id in source_ids.items():
+            expected.append({
+                "method": mode.capitalize(),
+                "id": source_id,
+                "path": source + suffix,
+                "original_path": requested_source + suffix,
+                "destination_id": get(destination + suffix + "/@id"),
+                "destination_path": destination + suffix,
+                "original_destination_path": requested_destination + suffix,
+            })
+        self._validate_copy_log("//tmp/access_log", expected)
+
+    @authors("evanevannnn")
+    @pytest.mark.parametrize("mode", ["copy", "move"])
+    def test_recursive_copy_failure_logs(self, mode):
+        self._set_access_log_config("enable_recursive_copy_access_log", True)
+        source = "//tmp/access_log/source"
+        _, source_ids = self._create_copy_source(source)
+        destination = "//tmp/access_log/missing/destination"
+
+        with raises_yt_error("Node .* has no child with key .*"):
+            (copy if mode == "copy" else move)(source, destination, recursive=False)
+
+        assert not exists(destination)
+        for suffix, source_id in source_ids.items():
+            assert get(source + suffix + "/@id") == source_id
+        missing_entries = [{"method": mode.capitalize(), "id": source_id} for source_id in source_ids.values()]
+        self._validate_copy_log("//tmp/access_log", present_entries=[], missing_entries=missing_entries)
+
+    @authors("evanevannnn")
+    def test_recursive_copy_ignore_existing_logs(self):
+        self._set_access_log_config("enable_recursive_copy_access_log", True)
+        source = "//tmp/access_log/source"
+        destination = "//tmp/access_log/destination"
+        _, source_ids = self._create_copy_source(source)
+        destination_id = create("map_node", destination)
+        child_id = create("document", destination + "/existing")
+
+        copy(source, destination, ignore_existing=True)
+
+        assert get(destination + "/@id") == destination_id
+        assert get(destination + "/existing/@id") == child_id
+        assert ls(destination) == ["existing"]
+        missing_entries = [{"method": "Copy", "id": source_id} for suffix, source_id in source_ids.items() if suffix]
+        self._validate_copy_log("//tmp/access_log", [{
+            "method": "Copy",
+            "id": source_ids[""],
+            "path": source,
+        }], missing_entries=missing_entries)
 
     def test_table_logs(self):
         sync_create_cells(1)
@@ -815,6 +984,53 @@ class TestAccessLogPortal(TestAccessLog):
             11: {"prefix_path": "//tmp/access_log", "tx_methods": False},
             12: {"prefix_path": "//portals/p1", "tx_methods": False}})
 
+    @authors("evanevannnn")
+    @pytest.mark.parametrize("mode", ["copy", "move"])
+    @with_portals_dir
+    def test_recursive_copy_logs_portal(self, mode):
+        self._set_access_log_config("enable_recursive_copy_access_log", True)
+        source = "//tmp/access_log/source"
+        destination = "//portals/p1/destination"
+        node_types, source_ids = self._create_copy_source(source, table_attributes={"external_cell_tag": 13})
+        create("portal_entrance", "//portals/p1", attributes={"exit_cell_tag": 12})
+        assert get(source + "/@native_cell_tag") == 11
+
+        destination_id = (copy if mode == "copy" else move)(source, destination)
+        assert get(destination + "/@id") == destination_id
+        assert get(destination + "/@native_cell_tag") == 12
+        assert exists(source) == (mode == "copy")
+
+        source_entries = []
+        destination_entries = []
+        destination_ids = {}
+        for suffix, node_type in node_types.items():
+            cloned_id = get(destination + suffix + "/@id")
+            destination_ids[suffix] = cloned_id
+            assert cloned_id != source_ids[suffix]
+            if node_type == "string_node":
+                continue
+            source_entries.append({
+                "method": "LockCopySource",
+                "type": node_type,
+                "id": source_ids[suffix],
+                "path": source + suffix,
+            })
+            destination_entries.append({
+                "method": "AssembleTreeCopy",
+                "type": node_type,
+                "id": cloned_id,
+                "path": destination + suffix,
+            })
+
+        self._validate_copy_log("//tmp/access_log", source_entries, missing_entries=[{
+            "method": "LockCopySource",
+            "id": source_ids["/nested/scalar"],
+        }])
+        self._validate_copy_log("//portals/p1", destination_entries, missing_entries=[{
+            "method": "AssembleTreeCopy",
+            "id": destination_ids["/nested/scalar"],
+        }])
+
 
 ##################################################################
 
@@ -826,7 +1042,10 @@ class TestAccessLogSequoia(TestAccessLog):
     ENABLE_CYPRESS_TRANSACTIONS_IN_SEQUOIA = True
     ENABLE_TMP_ROOTSTOCK = True
     NUM_NODES = 3
+    NUM_CYPRESS_PROXIES = 1
     NUM_SECONDARY_MASTER_CELLS = 2
+
+    ACCESS_LOG_CONFIG_PATH = "//sys/cypress_proxies/@config"
 
     MASTER_CELL_DESCRIPTORS = {
         "11": {"roles": ["sequoia_node_host"]},
@@ -888,6 +1107,25 @@ class TestAccessLogSequoia(TestAccessLog):
             for line in self.LOADED_LOGS[proxy_log_path].get("lines", []):
                 if filter_predicate(line):
                     yield line
+
+    def _set_access_log_config(self, key, value):
+        set(f"{self.ACCESS_LOG_CONFIG_PATH}/{key}", value)
+        proxies_path = "//sys/cypress_proxies"
+        self._wait_for_dynamic_config(
+            proxies_path,
+            get(self.ACCESS_LOG_CONFIG_PATH),
+            ls(proxies_path),
+        )
+
+    def _validate_copy_log(self, path_prefix, present_entries, missing_entries=()):
+        proxy_address = ls("//sys/cypress_proxies")[0]
+        write_log_barrier(proxy_address, category="Access")
+        self._validate_entries_against_log(
+            present_entries=present_entries,
+            missing_entries=missing_entries,
+            cell_tag_to_log_filter={10: {"prefix_path": path_prefix, "tx_methods": False}},
+            expected_entry_count=1,
+        )
 
     def test_mutation_id(self):
         pass  # Proxy emits a random mutation_id per entry; master-peer dedup semantics do not apply.

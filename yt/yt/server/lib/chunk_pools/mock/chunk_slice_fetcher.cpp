@@ -20,13 +20,15 @@ IChunkSliceFetcherPtr TMockChunkSliceFetcherFactory::CreateChunkSliceFetcher()
 void TMockChunkSliceFetcherFactory::RegisterMetadata(auto&& registrar)
 {
     // NB: This is a very bad way to persist pointers, but it is ok for unittests.
-    registrar.template PropertyField<1,
+    registrar.PropertyField(
+        /*tag*/ 1,
+        "FetchersAddress_",
         [] (const TThis* this_) {
             return reinterpret_cast<intptr_t>(this_->Fetchers_);
         },
         [] (TThis* this_, intptr_t fetchersAddress) {
             this_->Fetchers_ = reinterpret_cast<std::vector<TStrictMockChunkSliceFetcherPtr>*>(fetchersAddress);
-        }>("FetchersAddress_")();
+        })();
     PHOENIX_REGISTER_FIELD(2, CurrentIndex_);
 }
 

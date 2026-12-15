@@ -118,6 +118,7 @@ public:
         return {
             .SupportsVolumeReuse = true,
             .SupportsGpuLayers = true,
+            .SupportsSidecars = true,
             .SupportsSidecarDockerImages = false,
         };
     }

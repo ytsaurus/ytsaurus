@@ -6,6 +6,7 @@
 #include "transactional_writer.h"
 
 #include <yt/yt/flow/library/cpp/common/message.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/table_client/helpers.h>
 #include <yt/yt/client/table_client/unversioned_row.h>

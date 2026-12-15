@@ -24,6 +24,7 @@ RECURSE(
     partitioning
     pipeline_tables
     process_function
+    status_profiler
     tables
     throughput_autoscaler
     vanilla

@@ -13,7 +13,8 @@ namespace NYT::NFlow::NTables {
 ////////////////////////////////////////////////////////////////////////////////
 
 DECLARE_REFCOUNTED_STRUCT(TInternalState);
-DECLARE_REFCOUNTED_CLASS(TFailedMessages);
+DECLARE_REFCOUNTED_CLASS(TFailedMessagesStore);
+DECLARE_REFCOUNTED_CLASS(TRepairedMessagesStore);
 DECLARE_REFCOUNTED_STRUCT(TContext);
 
 DECLARE_REFCOUNTED_STRUCT(IPartitionStates);

@@ -34,6 +34,7 @@ target_allocator(unittester-library-erasure
 target_sources(unittester-library-erasure PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/library/erasure/impl/unittests/erasure_stability_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/library/erasure/impl/unittests/reed_solomon_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/library/erasure/impl/unittests/xor_codec_ut.cpp
 )
 
 

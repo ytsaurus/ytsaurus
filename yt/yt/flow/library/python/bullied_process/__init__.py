@@ -101,6 +101,12 @@ class BulliedProcess(object):
     def injected_problems_count(self):
         return self._injected_problems_count
 
+    @property
+    def pid(self) -> int | None:
+        """Return the PID of the current process, or None if there is no process."""
+        with self._lock:
+            return self._proc.process.pid if self._proc is not None else None
+
     def is_running(self):
         with self._lock:
             return self._proc and self._proc.running

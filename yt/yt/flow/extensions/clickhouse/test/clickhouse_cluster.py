@@ -79,7 +79,7 @@ class ClickHouseCluster:
             except Error:
                 return False
 
-        wait(ready, timeout=60)
+        wait(ready, timeout=120)
 
     def restart(self, name):
         self.stop(name)

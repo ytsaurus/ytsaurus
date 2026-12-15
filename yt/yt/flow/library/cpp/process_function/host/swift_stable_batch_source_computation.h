@@ -15,7 +15,7 @@ namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-inline constexpr TStringBuf StableBatchSourceStateName = "$stable_batch_source";
+inline const TStateName StableBatchSourceStateName("$stable_batch_source");
 
 //! `skip_if_expression` per read group, keyed as the publication times.
 using TSkipIfMemory = TOrderedMemory<TMessageId, std::optional<std::string>>;
@@ -86,7 +86,7 @@ private:
         static void Register(TRegistrar registrar);
     };
 
-    static void ValidateSpec(const TComputationSpec& spec);
+    static void ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& context);
 
 public:
     static constexpr bool RequiresProcessingFunction = true;

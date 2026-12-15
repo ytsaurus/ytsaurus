@@ -228,6 +228,7 @@
                 {"name"="data";"type"="string";"group"="default";"max_inline_hunk_size"=128;};
                 {"name"="data_codec";"type"="int64";"group"="default";};
                 {"name"="processed_mask";"type"="string";"group"="default";};
+                {"name"="data_size";"type"="int64";"group"="default";};
             ];
             "attributes" = {
                 "dynamic" = %true;
@@ -248,6 +249,7 @@
                 {"name"="data";"type"="string";"group"="default";"max_inline_hunk_size"=128;};
                 {"name"="data_codec";"type"="int64";"group"="default";};
                 {"name"="processed_mask";"type"="string";"group"="default";};
+                {"name"="data_size";"type"="int64";"group"="default";};
             ];
             "attributes" = {
                 "dynamic" = %true;

@@ -2044,6 +2044,41 @@ TRANSFORMS[24] = [
 ]
 
 
+FINISHED_QUERY_RESULTS_V25 = TableInfo(
+    [
+        ("query_id", "string"),
+        ("result_index", "int64"),
+    ],
+    [
+        ("error", "any"),
+        ("schema", "any"),
+        ("data_statistics", "any"),
+        ("rowset", "string"),
+        ("raw_result", "string"),
+        ("is_truncated", "boolean"),
+        ("is_raw_truncated", "boolean"),
+        ("full_result", "any"),
+        ("$ttl", "uint64"),
+    ],
+    optimize_for="lookup",
+    attributes={
+        "tablet_cell_bundle": SYS_BUNDLE_NAME,
+        "min_data_ttl": 60000,
+        "merge_rows_on_flush": True,
+        "auto_compaction_period": 3600000,
+        "min_data_versions": 0,
+        "max_data_ttl": 18446744073709551615,
+    },
+)
+
+TRANSFORMS[25] = [
+    Conversion(
+        "finished_query_results",
+        table_info=FINISHED_QUERY_RESULTS_V25,
+    ),
+]
+
+
 # NB(mpereskokova): don't forget to update min_required_state_version at yt/yt/server/query_tracker/config.cpp and state at yt/yt/ytlib/query_tracker_client/records/query.yaml
 
 

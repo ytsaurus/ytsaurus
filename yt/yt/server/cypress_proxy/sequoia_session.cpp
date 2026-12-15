@@ -1224,7 +1224,8 @@ TNodeId TSequoiaSession::CopySubtree(
     TNodeId destinationSubtreeRootParentId,
     const IAttributeDictionary* destinationInheritedAttributes,
     const std::vector<TResolvedPrerequisiteRevision>& prerequisiteRevisions,
-    const TCopyOptions& options)
+    const TCopyOptions& options,
+    std::vector<TNodeId>* clonedNodeIds)
 {
     // To copy simlinks properly we have to fetch their target paths.
 
@@ -1251,7 +1252,8 @@ TNodeId TSequoiaSession::CopySubtree(
         options,
         links,
         ProgenitorTransactionCache_,
-        SequoiaTransaction_);
+        SequoiaTransaction_,
+        clonedNodeIds);
 
     AttachChild(
         {destinationSubtreeRootParentId, GetCurrentCypressTransactionId()},

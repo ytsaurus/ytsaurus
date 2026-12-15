@@ -286,10 +286,10 @@ void TCompanionComputationBaseAdapter<TBase>::InitCompanionJob()
 }
 
 template <class TBase>
-THashMap<std::string, ICompanionStateAdapterPtr> TCompanionComputationBaseAdapter<TBase>::CreateJoinedStateAdapters(
+THashMap<TStateName, ICompanionStateAdapterPtr> TCompanionComputationBaseAdapter<TBase>::CreateJoinedStateAdapters(
     const IJobInitContextPtr& initContext)
 {
-    THashMap<std::string, ICompanionStateAdapterPtr> adapters;
+    THashMap<TStateName, ICompanionStateAdapterPtr> adapters;
     for (const auto& [stateName, _] : this->GetSpec()->ExternalStateJoiners) {
         YT_TLOG_EVENT(this->Logger, NLogging::ELogLevel::Debug, "Initializing JoinedStateAdapter")
             .With("StateName", stateName);
@@ -305,6 +305,17 @@ template <class TBase>
 TCompanionResponsePtr TCompanionComputationBaseAdapter<TBase>::DoProcessWithCompanion(
     const TCompanionProcessRequestPtr& request)
 {
+    if (CompanionInfo_->SupportsThrottlerCallbacks) {
+        request->NoThrottlers = this->GetDynamicContext()->Throttlers.empty();
+        if (!request->NoThrottlers) {
+            request->OpenThrottlerAttempt = BIND(
+                &TCompanionManager::OpenThrottlerAttempt,
+                CompanionManager_,
+                this->GetJobId(),
+                CompanionClient_,
+                this->GetThrottlerFactory());
+        }
+    }
     auto response = ProcessWithCompanionHealing(
         CompanionClient_,
         request,
@@ -339,7 +350,8 @@ TIntrusivePtr<TRequestType> TCompanionComputationBaseAdapter<TBase>::CreateCompa
     request->JobStreamSpecs = this->GetContext()->StreamSpecStorage->GetStreamSpecs();
     request->PartitionId = this->GetPartitionId();
     // The same epoch state the in-process host exposes through its runtime context.
-    request->CurrentTimestamp = this->GetWatermarkState()->GetCurrentTimestamp();
+    request->WatermarkState = this->GetWatermarkState();
+    request->CurrentTimestamp = request->WatermarkState->GetCurrentTimestamp();
     request->EpochUniqueSeqNo = this->GetEpochUniqueSeqNo();
     if (companionResources != PublishedCompanionResourceReferences_)
     {

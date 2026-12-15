@@ -8,6 +8,8 @@
 #include "serialize.h"
 #include "config.h"
 
+#include <yt/yt/server/master/chunk_server/config.h>
+
 #include <yt/yt/server/lib/hydra/local_hydra_janitor.h>
 
 #include <yt/yt/core/misc/serialize.h>
@@ -148,6 +150,16 @@ private:
         auto newConfig = New<TDynamicClusterConfig>();
         newConfig->SetUnrecognizedStrategy(EUnrecognizedStrategy::KeepRecursive);
         Load(context, *newConfig);
+
+        // COMPAT(babenko)
+        if (context.GetVersion() < EMasterReign::XorAndEvenOddErasureCodecs_26_3 ||
+            (context.GetVersion() >= EMasterReign::Start_27_1 && context.GetVersion() < EMasterReign::XorAndEvenOddErasureCodecs))
+        {
+            auto& forbiddenCodecs = newConfig->ChunkManager->ForbiddenErasureCodecs;
+            forbiddenCodecs.insert(NErasure::ECodec::Xor_2_1);
+            forbiddenCodecs.insert(NErasure::ECodec::EvenOdd_4_2);
+        }
+
         DoSetConfig(std::move(newConfig));
     }
 

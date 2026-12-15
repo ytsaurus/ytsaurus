@@ -24,6 +24,7 @@ target_link_libraries(extensions-static_table_export-group_by_system_timestamp P
   library-cpp-common
   cpp-connectors-common
   library-cpp-resources
+  library-cpp-status_profiler
   yt-library-erasure
 )
 
@@ -47,6 +48,7 @@ target_link_libraries(extensions-static_table_export-group_by_system_timestamp.g
   library-cpp-common
   cpp-connectors-common
   library-cpp-resources
+  library-cpp-status_profiler
   yt-library-erasure
 )
 

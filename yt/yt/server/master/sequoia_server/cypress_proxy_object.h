@@ -28,6 +28,7 @@ public:
 
 private:
     PHOENIX_DECLARE_TYPE(TCypressProxyObject, 0xffcb6a34);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TCypressProxyObject);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -236,6 +236,9 @@ void TPortoJobEnvironmentConfig::Register(TRegistrar registrar)
     registrar.Parameter("external_binds", &TThis::ExternalBinds)
         .Default();
 
+    registrar.Parameter("test_sidecar_binds", &TThis::TestSidecarBinds)
+        .Default();
+
     registrar.Parameter("jobs_io_weight", &TThis::JobsIOWeight)
         .Default(0.05);
     registrar.Parameter("job_proxy_cpu_weight", &TThis::JobProxyCpuWeight)
@@ -315,6 +318,9 @@ void TJobProxyInternalConfig::Register(TRegistrar registrar)
         .DefaultNew();
 
     registrar.Parameter("root_path", &TThis::RootPath)
+        .Default();
+
+    registrar.Parameter("sidecar_root_paths", &TThis::SidecarRootPaths)
         .Default();
 
     registrar.Parameter("stderr_path", &TThis::StderrPath)

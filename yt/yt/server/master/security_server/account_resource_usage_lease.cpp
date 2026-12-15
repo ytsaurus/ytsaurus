@@ -9,6 +9,7 @@
 #include <yt/yt/core/misc/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NSecurityServer {
 
@@ -53,6 +54,7 @@ void TAccountResourceUsageLease::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TAccountResourceUsageLease);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TAccountResourceUsageLease);
 
 ////////////////////////////////////////////////////////////////////////////////
 

@@ -9,6 +9,7 @@
 #include <yt/yt/server/master/cell_master/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NTabletServer {
 
@@ -90,12 +91,13 @@ void TTabletAction::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(16, SavedTabletIds_);
 }
 
-PHOENIX_DEFINE_TYPE(TTabletAction);
-
 bool TTabletAction::IsFinished() const
 {
     return State_ == ETabletActionState::Completed || State_ == ETabletActionState::Failed;
 }
+
+PHOENIX_DEFINE_TYPE(TTabletAction);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTabletAction);
 
 ////////////////////////////////////////////////////////////////////////////////
 

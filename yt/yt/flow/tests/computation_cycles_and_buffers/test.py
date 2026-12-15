@@ -108,10 +108,12 @@ class Test(TestBase):
             automatic_duration=True,
         )
         with self.start_flow_process_federation(pipeline_binary_args={"--config": pipeline_config_path}):
+            buffer_floor_bytes = 1024
 
             def output_is_backlogged():
                 output = self._get_transform_a_output_buffers().get("ta1", {})
-                return output.get("limit", 0) > 8 * 1024 and output.get("used", 0) > 8 * 1024
+                # The automatic limit depends on throughput. It only needs room to shrink to the floor.
+                return output.get("limit", 0) > buffer_floor_bytes and output.get("used", 0) > 8 * 1024
 
             wait(output_is_backlogged, timeout=180)
             job_id = self._get_transform_a_job_status()["job_id"]
@@ -129,7 +131,7 @@ class Test(TestBase):
                 output = outputs.get("ta1", {})
                 independent_output = outputs.get("ta2", {})
                 return (
-                    0 < output.get("limit", 0) <= 1024
+                    0 < output.get("limit", 0) <= buffer_floor_bytes
                     and output.get("used", 0) > output.get("limit", 0)
                     and independent_output.get("limit", 0) > independent_output.get("used", 0)
                 )

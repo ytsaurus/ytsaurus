@@ -482,14 +482,13 @@ class TestChunkTeleportation(YTEnvSetup):
         yt_set("//sys/@config/multicell_manager/testing/frozen_hive_edges", [[src_cell_tag, dst_cell_tag]])
         multicell_sleep()
 
-        concat_thread = self.spawn_additional_thread(
-            target=lambda: concatenate(["//tmp/table1"], "//tmp/output"))
+        concat_future = self.submit_additional_task(lambda: concatenate(["//tmp/table1"], "//tmp/output"))
 
         # Hive edge shouldn't be unfrozen immediately.
         time.sleep(1)
         remove("//sys/@config/multicell_manager/testing/frozen_hive_edges")
 
-        concat_thread.join()
+        concat_future.result()
 
         assert read_table("//tmp/output") == content
 

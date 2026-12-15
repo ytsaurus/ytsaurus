@@ -23,9 +23,9 @@ import copy
 import os
 import platform
 import sys
-from collections.abc import MutableMapping
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any
 
 import bson
 from pymongo import __version__
@@ -37,8 +37,11 @@ from pymongo.common import (
     WAIT_QUEUE_TIMEOUT,
     has_c,
 )
+from pymongo.lock import _create_lock
 
 if TYPE_CHECKING:
+    from collections.abc import MutableMapping
+
     from pymongo.auth_shared import MongoCredential
     from pymongo.compression_support import CompressionSettings
     from pymongo.driver_info import DriverInfo
@@ -91,18 +94,9 @@ else:
         "version": _aliased[2],
     }
 
-if platform.python_implementation().startswith("PyPy"):
-    _METADATA["platform"] = " ".join(
-        (
-            platform.python_implementation(),
-            ".".join(map(str, sys.pypy_version_info)),  # type: ignore
-            "(Python {})".format(".".join(map(str, sys.version_info))),
-        )
-    )
-else:
-    _METADATA["platform"] = " ".join(
-        (platform.python_implementation(), ".".join(map(str, sys.version_info)))
-    )
+_METADATA["platform"] = " ".join(
+    (platform.python_implementation(), ".".join(map(str, sys.version_info)))
+)
 
 DOCKER_ENV_PATH = "/.dockerenv"
 ENV_VAR_K8S = "KUBERNETES_SERVICE_HOST"
@@ -112,8 +106,10 @@ ORCHESTRATOR_NAME_K8S = "kubernetes"
 
 
 def get_container_env_info() -> dict[str, str]:
-    """Returns the runtime and orchestrator of a container.
-    If neither value is present, the metadata client.env.container field will be omitted."""
+    """Return the runtime and orchestrator of a container.
+
+    If neither value is present, the metadata client.env.container field will be omitted.
+    """
     container = {}
 
     if Path(DOCKER_ENV_PATH).exists():
@@ -149,7 +145,46 @@ def _is_faas() -> bool:
     return _is_lambda() or _is_azure_func() or _is_gcp_func() or _is_vercel()
 
 
-def _getenv_int(key: str) -> Optional[int]:
+# Ordered per the handshake spec: the first populated variable
+# gives client.env.agent, whatever its value.
+_AGENT_ENV_VARS = [
+    ("CLAUDECODE", "claude_code"),
+    ("CLAUDE_CODE_ENTRYPOINT", "claude_code"),
+    ("CURSOR_AGENT", "cursor"),
+    ("CODEX_SANDBOX", "codex_cli"),
+    ("CLINE_ACTIVE", "cline"),
+    ("GEMINI_CLI", "gemini_cli"),
+    ("AUGMENT_AGENT", "auggie_cli"),
+    ("OPENCODE", "opencode_client"),
+    ("OPENCODE_CLIENT", "opencode_client"),
+    ("TRAE_AI_SHELL_ID", "trae_ai"),
+    ("GOOSE_TERMINAL", "goose"),
+    ("GOOSE_AGENT", "goose"),
+]
+
+# Evaluated last so a known agent keeps its fixed name.
+_GENERIC_AGENT_ENV_VAR = "AI_AGENT"
+
+_MAX_AGENT_SIZE = 64
+
+
+def _metadata_agent() -> str | None:
+    """Detect a coding agent from the environment for client.env.agent."""
+    for var, name in _AGENT_ENV_VARS:
+        if (os.getenv(var) or "").strip():
+            return name
+    agent = (os.getenv(_GENERIC_AGENT_ENV_VAR) or "").strip().lower()
+    if not agent:
+        return None
+    if agent in ("1", "true"):
+        return "ai_agent"
+    # Largest valid UTF-8 prefix of _MAX_AGENT_SIZE bytes. "ignore" drops a
+    # character split by the byte limit and surrogate-escaped bytes from a
+    # malformed value so detection never raises.
+    return agent.encode(errors="ignore")[:_MAX_AGENT_SIZE].decode(errors="ignore")
+
+
+def _getenv_int(key: str) -> int | None:
     """Like os.getenv but returns an int, or None if the value is missing/malformed."""
     val = os.getenv(key)
     if not val:
@@ -165,6 +200,9 @@ def _metadata_env() -> dict[str, Any]:
     container = get_container_env_info()
     if container:
         env["container"] = container
+    agent = _metadata_agent()
+    if agent:
+        env["agent"] = agent
     # Skip if multiple (or no) envs are matched.
     if (_is_lambda(), _is_azure_func(), _is_gcp_func(), _is_vercel()).count(True) != 1:
         return env
@@ -200,60 +238,131 @@ def _metadata_env() -> dict[str, Any]:
 _MAX_METADATA_SIZE = 512
 
 
+def _truncate_utf8(content: str, overflow: int) -> str:
+    """Trim `overflow` UTF-8 bytes from the end of content, keeping a valid prefix."""
+    if overflow <= 0:
+        return content
+    data = content.encode("utf-8")
+    if len(data) <= overflow:
+        return ""
+    return data[: len(data) - overflow].decode("utf-8", errors="ignore")
+
+
+def _normalize_driver(driver: DriverInfo) -> DriverInfo:
+    """Treat None and "" as equivalent unset fields for deduplication."""
+    return driver._replace(
+        name=driver.name or "",
+        version=driver.version or "",
+        platform=driver.platform or "",
+    )
+
+
+def _element_size(key: str, value: Any) -> int:
+    """Size in bytes of the BSON element for ``key``, excluding doc overhead."""
+    # bson.encode({key: value}) is 4 bytes of document header plus 1 byte of
+    # document terminator on top of the element itself.
+    return len(bson.encode({key: value})) - 5
+
+
 # See: https://github.com/mongodb/specifications/blob/master/source/mongodb-handshake/handshake.md#limitations
 def _truncate_metadata(metadata: MutableMapping[str, Any]) -> None:
     """Perform metadata truncation."""
-    if len(bson.encode(metadata)) <= _MAX_METADATA_SIZE:
+    # The only full encode is the initial size check; each step then shrinks
+    # the tracked size by the exact bytes its change removes.
+    size = len(bson.encode(metadata))
+    if size <= _MAX_METADATA_SIZE:
         return
-    # 1. Omit fields from env except env.name.
-    env_name = metadata.get("env", {}).get("name")
-    if env_name:
-        metadata["env"] = {"name": env_name}
-    if len(bson.encode(metadata)) <= _MAX_METADATA_SIZE:
+    # 1. Omit fields from env except env.name and env.agent.
+    env = metadata.get("env", {})
+    trimmed_env = {k: env[k] for k in ("name", "agent") if k in env}
+    if trimmed_env:
+        size += _element_size("env", trimmed_env) - _element_size("env", env)
+        metadata["env"] = trimmed_env
+    if size <= _MAX_METADATA_SIZE:
         return
-    # 2. Omit fields from os except os.type.
+    # 2. Omit env.agent. env.agent is omitted before env.name because drivers
+    # have reported env.name since before env.agent existed.
+    env = metadata.get("env")
+    if env is not None and "agent" in env:
+        old_size = _element_size("env", env)
+        new_env = {k: v for k, v in env.items() if k != "agent"}
+        if new_env:
+            size += _element_size("env", new_env) - old_size
+            metadata["env"] = new_env
+        else:
+            size -= old_size
+            del metadata["env"]
+    if size <= _MAX_METADATA_SIZE:
+        return
+    # 3. Omit fields from os except os.type.
     os_type = metadata.get("os", {}).get("type")
     if os_type:
-        metadata["os"] = {"type": os_type}
-    if len(bson.encode(metadata)) <= _MAX_METADATA_SIZE:
+        old_os = metadata["os"]
+        new_os = {"type": os_type}
+        size += _element_size("os", new_os) - _element_size("os", old_os)
+        metadata["os"] = new_os
+    if size <= _MAX_METADATA_SIZE:
         return
-    # 3. Omit the env document entirely.
-    metadata.pop("env", None)
-    encoded_size = len(bson.encode(metadata))
-    if encoded_size <= _MAX_METADATA_SIZE:
+    # 4. Omit the env document entirely.
+    env = metadata.pop("env", None)
+    if env is not None:
+        size -= _element_size("env", env)
+    if size <= _MAX_METADATA_SIZE:
         return
-    # 4. Truncate platform.
-    overflow = encoded_size - _MAX_METADATA_SIZE
+    # 5. Truncate platform.
+    overflow = size - _MAX_METADATA_SIZE
     plat = metadata.get("platform", "")
     if plat:
-        plat = plat[:-overflow]
-    if plat:
-        metadata["platform"] = plat
+        truncated = _truncate_utf8(plat, overflow)
+        if truncated:
+            size += _element_size("platform", truncated) - _element_size("platform", plat)
+        else:
+            size -= _element_size("platform", plat)
+        if truncated:
+            metadata["platform"] = truncated
+        else:
+            del metadata["platform"]
     else:
-        metadata.pop("platform", None)
-    encoded_size = len(bson.encode(metadata))
-    if encoded_size <= _MAX_METADATA_SIZE:
-        return
-    # 5. Truncate driver info.
-    overflow = encoded_size - _MAX_METADATA_SIZE
+        # The platform field may be present but empty.
+        plat = metadata.pop("platform", None)
+        if plat is not None:
+            size -= _element_size("platform", plat)
+    # 6. Truncate driver info, keeping name and version 1:1 index-aligned.
     driver = metadata.get("driver", {})
     if driver:
-        # Truncate driver version.
-        driver_version = driver.get("version")[:-overflow]
-        if len(driver_version) >= len(_METADATA["driver"]["version"]):
-            metadata["driver"]["version"] = driver_version
-        else:
-            metadata["driver"]["version"] = _METADATA["driver"]["version"]
-        encoded_size = len(bson.encode(metadata))
-        if encoded_size <= _MAX_METADATA_SIZE:
-            return
-        # Truncate driver name.
-        overflow = encoded_size - _MAX_METADATA_SIZE
-        driver_name = driver.get("name")[:-overflow]
-        if len(driver_name) >= len(_METADATA["driver"]["name"]):
-            metadata["driver"]["name"] = driver_name
-        else:
-            metadata["driver"]["name"] = _METADATA["driver"]["name"]
+        # Keep the name and version segments paired so they stay 1:1 aligned,
+        # trimming wrapper content and dropping paired segments only as a
+        # last resort. Blank pairs (for example from a platform-only appended
+        # driver) are dropped first since they cost nothing.
+        name_str = driver.get("name", "")
+        version_str = driver.get("version", "")
+        raw_pairs = list(zip(name_str.split("|"), version_str.split("|"), strict=True))
+        pairs = [(name, version) for name, version in raw_pairs if name or version]
+        new_name = "|".join(name for name, _ in pairs)
+        new_version = "|".join(version for _, version in pairs)
+        size += (len(new_name.encode("utf-8")) - len(name_str.encode("utf-8"))) + (
+            len(new_version.encode("utf-8")) - len(version_str.encode("utf-8"))
+        )
+        driver["name"] = new_name
+        driver["version"] = new_version
+        overflow = size - _MAX_METADATA_SIZE
+        while overflow > 0 and len(pairs) > 1:
+            # A single remaining pair never exceeds the limit: it is the base
+            # driver pair, which steps 1-5 left small enough to fit.
+            last_name, last_version = pairs[-1]
+            if last_version:
+                new_version = _truncate_utf8(last_version, overflow)
+                overflow -= len(last_version.encode("utf-8")) - len(new_version.encode("utf-8"))
+                pairs[-1] = (last_name, new_version)
+            elif last_name:
+                new_name = _truncate_utf8(last_name, overflow)
+                overflow -= len(last_name.encode("utf-8")) - len(new_name.encode("utf-8"))
+                pairs[-1] = (new_name, last_version)
+            else:
+                pairs.pop()
+                overflow -= len(f"|{last_name}|{last_version}".encode())
+        driver["name"] = "|".join(name for name, _ in pairs)
+        driver["version"] = "|".join(version for _, version in pairs)
 
 
 # If the first getaddrinfo call of this interpreter's life is on a thread,
@@ -277,6 +386,7 @@ class PoolOptions:
     """
 
     __slots__ = (
+        "__appended_drivers",
         "__appname",
         "__compression_settings",
         "__connect_timeout",
@@ -288,6 +398,7 @@ class PoolOptions:
         "__max_idle_time_seconds",
         "__max_pool_size",
         "__metadata",
+        "__metadata_lock",
         "__min_pool_size",
         "__pause_enabled",
         "__server_api",
@@ -301,22 +412,22 @@ class PoolOptions:
         self,
         max_pool_size: int = MAX_POOL_SIZE,
         min_pool_size: int = MIN_POOL_SIZE,
-        max_idle_time_seconds: Optional[int] = MAX_IDLE_TIME_SEC,
-        connect_timeout: Optional[float] = None,
-        socket_timeout: Optional[float] = None,
-        wait_queue_timeout: Optional[int] = WAIT_QUEUE_TIMEOUT,
-        ssl_context: Optional[SSLContext] = None,
+        max_idle_time_seconds: int | None = MAX_IDLE_TIME_SEC,
+        connect_timeout: float | None = None,
+        socket_timeout: float | None = None,
+        wait_queue_timeout: int | None = WAIT_QUEUE_TIMEOUT,
+        ssl_context: SSLContext | None = None,
         tls_allow_invalid_hostnames: bool = False,
-        event_listeners: Optional[_EventListeners] = None,
-        appname: Optional[str] = None,
-        driver: Optional[DriverInfo] = None,
-        compression_settings: Optional[CompressionSettings] = None,
+        event_listeners: _EventListeners | None = None,
+        appname: str | None = None,
+        driver: DriverInfo | None = None,
+        compression_settings: CompressionSettings | None = None,
         max_connecting: int = MAX_CONNECTING,
         pause_enabled: bool = True,
-        server_api: Optional[ServerApi] = None,
-        load_balanced: Optional[bool] = None,
-        credentials: Optional[MongoCredential] = None,
-        is_sync: Optional[bool] = True,
+        server_api: ServerApi | None = None,
+        load_balanced: bool | None = None,
+        credentials: MongoCredential | None = None,
+        is_sync: bool | None = True,
     ):
         self.__max_pool_size = max_pool_size
         self.__min_pool_size = min_pool_size
@@ -336,6 +447,11 @@ class PoolOptions:
         self.__load_balanced = load_balanced
         self.__credentials = credentials
         self.__metadata = copy.deepcopy(_METADATA)
+        self.__appended_drivers: set[DriverInfo] = set()
+        # Only the synchronous client can append metadata from multiple threads.
+        self.__metadata_lock: AbstractContextManager[bool | None] = (
+            _create_lock() if is_sync else nullcontext()
+        )
 
         if appname:
             self.__metadata["application"] = {"name": appname}
@@ -353,10 +469,18 @@ class PoolOptions:
                 self.__metadata["driver"]["name"],
                 "c",
             )
+            self.__metadata["driver"]["version"] = "{}|{}".format(
+                self.__metadata["driver"]["version"],
+                "",
+            )
         if not is_sync:
             self.__metadata["driver"]["name"] = "{}|{}".format(
                 self.__metadata["driver"]["name"],
                 "async",
+            )
+            self.__metadata["driver"]["version"] = "{}|{}".format(
+                self.__metadata["driver"]["version"],
+                "",
             )
         if driver:
             self._update_metadata(driver)
@@ -368,31 +492,42 @@ class PoolOptions:
         _truncate_metadata(self.__metadata)
 
     def _update_metadata(self, driver: DriverInfo) -> None:
-        """Updates the client's metadata"""
-        if driver.name and driver.name.lower() in self.__metadata["driver"]["name"].lower().split(
-            "|"
-        ):
-            return
+        """Update the client's metadata."""
+        with self.__metadata_lock:
+            driver = _normalize_driver(driver)
+            if driver in self.__appended_drivers:
+                return
 
-        metadata = copy.deepcopy(self.__metadata)
+            # Only the top-level keys and the "driver" document are mutated,
+            # so shallow copies of those two are enough.
+            metadata = {**self.__metadata, "driver": dict(self.__metadata["driver"])}
 
-        if driver.name:
-            metadata["driver"]["name"] = "{}|{}".format(
-                metadata["driver"]["name"],
-                driver.name,
-            )
-        if driver.version:
+            metadata["driver"]["name"] = "{}|{}".format(metadata["driver"]["name"], driver.name)
             metadata["driver"]["version"] = "{}|{}".format(
-                metadata["driver"]["version"],
-                driver.version,
+                metadata["driver"]["version"], driver.version
             )
-        if driver.platform:
-            metadata["platform"] = "{}|{}".format(metadata["platform"], driver.platform)
+            if driver.platform:
+                if "platform" in metadata:
+                    metadata["platform"] = "{}|{}".format(metadata["platform"], driver.platform)
+                else:
+                    metadata["platform"] = driver.platform
 
-        self.__metadata = metadata
+            _truncate_metadata(metadata)
+
+            self.__metadata = metadata
+
+            # Only track drivers whose appended name/version pair survived
+            # truncation, so __appended_drivers stays bounded. Truncation
+            # keeps name and version index-aligned, so strict=True never
+            # raises.
+            names = metadata["driver"]["name"].split("|")
+            versions = metadata["driver"]["version"].split("|")
+            pairs = zip(names, versions, strict=True)
+            if (driver.name, driver.version) in pairs:
+                self.__appended_drivers.add(driver)
 
     @property
-    def _credentials(self) -> Optional[MongoCredential]:
+    def _credentials(self) -> MongoCredential | None:
         """A :class:`~pymongo.auth.MongoCredentials` instance or None."""
         return self.__credentials
 
@@ -419,10 +554,11 @@ class PoolOptions:
 
     @property
     def max_pool_size(self) -> float:
-        """The maximum allowable number of concurrent connections to each
-        connected server. Requests to a server will block if there are
+        """The maximum allowable number of concurrent connections to each connected server.
+
+        Requests to a server will block if there are
         `maxPoolSize` outstanding connections to the requested server.
-        Defaults to 100. Cannot be 0.
+        Defaults to 100. A value of 0 or ``None`` means no limit.
 
         When a server's pool has reached `max_pool_size`, operations for that
         server block waiting for a socket to be returned to the pool. If
@@ -434,16 +570,16 @@ class PoolOptions:
 
     @property
     def min_pool_size(self) -> int:
-        """The minimum required number of concurrent connections that the pool
-        will maintain to each connected server. Default is 0.
+        """The minimum required number of concurrent connections to each connected server.
+
+        The pool will maintain at least this many connections to each
+        connected server. Default is 0.
         """
         return self.__min_pool_size
 
     @property
     def max_connecting(self) -> int:
-        """The maximum number of concurrent connection creation attempts per
-        pool. Defaults to 2.
-        """
+        """The maximum number of concurrent connection creation attempts per pool. Defaults to 2."""
         return self.__max_connecting
 
     @property
@@ -451,32 +587,34 @@ class PoolOptions:
         return self.__pause_enabled
 
     @property
-    def max_idle_time_seconds(self) -> Optional[int]:
-        """The maximum number of seconds that a connection can remain
-        idle in the pool before being removed and replaced. Defaults to
+    def max_idle_time_seconds(self) -> int | None:
+        """The maximum number of seconds that a connection can remain idle in the pool.
+
+        The connection is removed and replaced after this time. Defaults to
         `None` (no limit).
         """
         return self.__max_idle_time_seconds
 
     @property
-    def connect_timeout(self) -> Optional[float]:
+    def connect_timeout(self) -> float | None:
         """How long a connection can take to be opened before timing out."""
         return self.__connect_timeout
 
     @property
-    def socket_timeout(self) -> Optional[float]:
+    def socket_timeout(self) -> float | None:
         """How long a send or receive on a socket can take before timing out."""
         return self.__socket_timeout
 
     @property
-    def wait_queue_timeout(self) -> Optional[int]:
-        """How long a thread will wait for a socket from the pool if the pool
-        has no free sockets.
+    def wait_queue_timeout(self) -> int | None:
+        """How long a thread will wait for a socket from the pool.
+
+        This only applies if the pool has no free sockets.
         """
         return self.__wait_queue_timeout
 
     @property
-    def _ssl_context(self) -> Optional[SSLContext]:
+    def _ssl_context(self) -> SSLContext | None:
         """An SSLContext instance or None."""
         return self.__ssl_context
 
@@ -486,22 +624,22 @@ class PoolOptions:
         return self.__tls_allow_invalid_hostnames
 
     @property
-    def _event_listeners(self) -> Optional[_EventListeners]:
+    def _event_listeners(self) -> _EventListeners | None:
         """An instance of pymongo.monitoring._EventListeners."""
         return self.__event_listeners
 
     @property
-    def appname(self) -> Optional[str]:
+    def appname(self) -> str | None:
         """The application name, for sending with hello in server handshake."""
         return self.__appname
 
     @property
-    def driver(self) -> Optional[DriverInfo]:
+    def driver(self) -> DriverInfo | None:
         """Driver name and version, for sending with hello in handshake."""
         return self.__driver
 
     @property
-    def _compression_settings(self) -> Optional[CompressionSettings]:
+    def _compression_settings(self) -> CompressionSettings | None:
         return self.__compression_settings
 
     @property
@@ -510,11 +648,11 @@ class PoolOptions:
         return self.__metadata.copy()
 
     @property
-    def server_api(self) -> Optional[ServerApi]:
+    def server_api(self) -> ServerApi | None:
         """A pymongo.server_api.ServerApi or None."""
         return self.__server_api
 
     @property
-    def load_balanced(self) -> Optional[bool]:
+    def load_balanced(self) -> bool | None:
         """True if this Pool is configured in load balanced mode."""
         return self.__load_balanced

@@ -3,6 +3,8 @@
 #include "helpers.h"
 #include "private.h"
 
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
+
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/concurrency/scheduler_api.h>
 

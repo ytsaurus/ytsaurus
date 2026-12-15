@@ -142,6 +142,7 @@ private:
     using TSaveContext = NCellMaster::TSaveContext;
     using TLoadContext = NCellMaster::TLoadContext;
     PHOENIX_DECLARE_TYPE(TChunkLocation, 0xc0838bf2);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TChunkLocation);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TChunkLocation)

@@ -20,6 +20,7 @@
 #include <yt/yt/core/ytree/attributes.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NChunkServer {
 
@@ -125,8 +126,6 @@ void TChunksSamples::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(5, QuorumMissingChunksSample_);
     PHOENIX_REGISTER_FIELD(6, InconsistentlyPlacedChunksSample_);
 }
-
-PHOENIX_DEFINE_TYPE(TChunksSamples);
 
 void TChunksSamples::HydraApplyMulticellStatisticsUpdate(NProto::TReqChunksSamples* request)
 {
@@ -354,6 +353,9 @@ std::optional<TDuration> TChunksSamples::GetUpdatePeriod()
     const auto& dynamicConfig = Bootstrap_->GetConfigManager()->GetConfig()->ChunkManager;
     return dynamicConfig->ChunkSamplesUpdatePeriod;
 }
+
+PHOENIX_DEFINE_TYPE(TChunksSamples);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunksSamples);
 
 ////////////////////////////////////////////////////////////////////////////////
 

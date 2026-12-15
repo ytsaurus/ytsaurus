@@ -11,7 +11,7 @@
 
 #include <yt/yt/library/query/engine_api/public.h>
 
-#include <yt/yt/core/actions/public.h>
+#include <yt/yt/core/actions/callback.h>
 
 #include <yt/yt/core/concurrency/public.h>
 
@@ -20,6 +20,8 @@
 #include <yt/yt/core/rpc/public.h>
 
 #include <yt/yt/core/ytree/yson_struct.h>
+
+#include <variant>
 
 namespace NYT::NFlow::NWorker {
 
@@ -91,13 +93,15 @@ DEFINE_REFCOUNTED_TYPE(TJobRuntimeCounters);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+using TJobInputProgress = std::variant<TToPartitionTraverseDataPtr, TInputProgress>;
+
 struct IJob
     : public TRefCounted
 {
     virtual TFuture<void> Start() = 0;
     virtual TFuture<void> Reconfigure(i64 specGeneration, TDynamicJobSpecPtr dynamicSpec) = 0;
     virtual TFuture<void> UpdateWatermarkState(TWatermarkStatePtr watermarkState) = 0;
-    virtual TFuture<void> UpdateTraverseData(TToPartitionTraverseDataPtr traverse) = 0;
+    virtual TFuture<void> UpdateInputProgress(TJobInputProgress progress) = 0;
     virtual void UpdateMessageTransferingInfo(TMessageTransferingInfoPtr messageTransferingInfo) = 0;
     virtual void Stop() = 0;
     virtual const TCancelableContextPtr& GetCancelableContext() const = 0;
@@ -121,7 +125,7 @@ IJobPtr CreateJob(
     i64 specGeneration,
     TJobSpecPtr jobSpec,
     TDynamicJobSpecPtr dynamicJobSpec,
-    TToPartitionTraverseDataPtr traverseData,
+    TJobInputProgress inputProgress,
     TWatermarkStatePtr watermarkState);
 
 ////////////////////////////////////////////////////////////////////////////////

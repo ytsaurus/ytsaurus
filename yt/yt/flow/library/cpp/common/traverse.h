@@ -42,6 +42,8 @@ struct TInflightMetrics
 
 DEFINE_REFCOUNTED_TYPE(TInflightMetrics);
 
+TInflightMetricsPtr MakeCompletedInflightMetrics();
+
 void InPlaceMergeInflightMetrics(
     const TInflightMetricsPtr& current,
     const TInflightMetricsPtr& other,

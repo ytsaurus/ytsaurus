@@ -58,45 +58,41 @@ func prepareLocalFileWrite(f *os.File) func() (func(io.Writer) error, error) {
 	}
 }
 
-func (l *localFilesOption) uploadLocalFiles(ctx context.Context, p *prepare) (err error) {
-	defer func() {
-		if err != nil {
-			err = fmt.Errorf("failed to upload local file: %w", err)
-		}
-	}()
+func (p *prepare) uploadLocalFile(ctx context.Context, path string) (spec.File, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return spec.File{}, err
+	}
+	defer f.Close()
 
-	for _, filename := range l.paths {
-		st, err := os.Stat(filename)
-		if err != nil {
-			return err
-		}
+	info, err := f.Stat()
+	if err != nil {
+		return spec.File{}, err
+	}
 
-		f, err := os.Open(filename)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
+	return p.uploadLockedFile(ctx, func() ypath.Path {
+		return ypath.Path("//tmp").Child(guid.New().String())
+	}, prepareLocalFileWrite(f), spec.File{
+		Executable: info.Mode()&0111 != 0,
+		FileName:   filepath.Base(path),
+	})
+}
 
-		file, err := p.uploadLockedFile(ctx, func() ypath.Path {
-			return ypath.Path("//tmp").Child(guid.New().String())
-		}, prepareLocalFileWrite(f), spec.File{
-			Executable: st.Mode()&0100 != 0,
-			FileName:   filepath.Base(filename),
-		})
+func (l *localFilesOption) uploadLocalFiles(ctx context.Context, p *prepare) error {
+	for _, path := range l.paths {
+		file, err := p.uploadLocalFile(ctx, path)
 		if err != nil {
-			return err
+			return fmt.Errorf("upload local file %q: %w", path, err)
 		}
 		p.spec.VisitUserScripts(func(script *spec.UserScript) {
 			script.FilePaths = append(script.FilePaths, file)
 		})
 	}
-
 	return nil
 }
 
-// WithLocalFile makes local file available inside job sandbox directory.
-//
-// Filename and file permissions are preserved. All files are uploaded into job sandbox.
+// WithLocalFiles makes local files available in every job sandbox under their basenames.
+// A file is marked executable if any of its execute permission bits are set.
 func WithLocalFiles(paths []string) OperationOption {
 	return &localFilesOption{paths: paths}
 }

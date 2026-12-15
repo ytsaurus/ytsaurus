@@ -31,6 +31,34 @@ We recommend creating and consuming linear types within the [`Block`](../builtin
 * A `linear` type can't be returned by a `lambda`.
 * A `linear` type can be used either by itself or within a `Struct/Tuple` field (without nesting). In this case, if possible, the optimizer monitors individual usage of `Struct/Tuple` fields via the field access operator (dot).
 
+#### Linear values in conditional expressions {#linear-in-if}
+
+The same value of a `Linear` type must be passed to both mutually exclusive branches of [`IF`](../builtins/basic.md#if). Only one branch is evaluated at runtime, so the value is consumed exactly once on each execution path. The same rule applies to `IF_STRICT`.
+
+The static check requires that both branches contain the same set of linear values.
+
+If symmetric usage of linear values cannot be guaranteed statically, use `DynamicLinear<T>`.
+
+In the following example, both branches contain the same set of linear values, but in a different order:
+
+```yql
+SELECT Block(
+    ($arg) -> {
+        $x = ToMutDict({'foo': 1}, $arg);
+        $y = ToMutDict({'bar': 2}, $arg);
+        $swap = Random($arg) < 0.5;
+        $left, $right = IF($swap, ($x, $y), ($y, $x));
+        RETURN (FromMutDict($left), FromMutDict($right));
+    }
+);
+```
+
+If different branches return different linear values directly, the static check fails:
+
+```yql
+$result = IF($condition, $x, $y); -- $x and $y are different values of the Linear<T> type
+```
+
 To use values of linear types within other container types, such as lists, use a `DynamicLinear` type.
 
 ### Validation of dynamic linear types (`DynamicLinear<T>`)

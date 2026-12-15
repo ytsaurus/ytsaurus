@@ -13,6 +13,7 @@
 #include <yt/yt/server/lib/security_server/detailed_master_memory.h>
 
 #include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
 
 #include <library/cpp/yt/yson/public.h>
 
@@ -55,7 +56,6 @@ public:
     const NChunkClient::TCompactMediumMap<i64>& DiskSpace() const;
 
     i64 GetTotalMasterMemory() const;
-
 
     using TMediumDiskSpace = std::pair<const NChunkServer::TMedium*, i64>;
     using TMediaDiskSpace = TCompactVector<TMediumDiskSpace, 4>;
@@ -111,6 +111,7 @@ private:
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TClusterResources, 0xf332ba79);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TClusterResources);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -12,6 +12,7 @@ func defaultSpecletConfig() Config {
 	return parseConfig(yson.RawValue(`{
 		default_speclet = {
 			enable_porto = "isolate";
+			rpc_proxy_worker_thread_pool_size = 16;
 			backend = {
 				use_local_job_proxy_for_table_reads = %true;
 				use_local_job_proxy_for_resource_downloads = %true;
@@ -44,6 +45,7 @@ func TestDefaultSpeclet(t *testing.T) {
 	}
 	require.Equal(t, 3, optionDefaults["instance_count"])
 	require.Equal(t, "//bin/dq_service_process", optionDefaults["binary_cypress_path"])
+	require.Equal(t, 16, *optionDefaults["rpc_proxy_worker_thread_pool_size"].(*int))
 
 	parsed, err = controller.ParseSpeclet(yson.RawValue(`{
 		service = {monitoring_port = 0;};
@@ -164,6 +166,7 @@ func TestDefaultCoordinatorPrefix(t *testing.T) {
 func TestDefaultSpecletValidation(t *testing.T) {
 	for _, raw := range []string{
 		`{cpu_limit=0;}`,
+		`{rpc_proxy_worker_thread_pool_size=0;}`,
 		`{backend={token="secret";};}`,
 	} {
 		require.Panics(t, func() { parseConfig(yson.RawValue(`{default_speclet=` + raw + `;}`)) }, raw)

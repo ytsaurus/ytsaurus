@@ -202,6 +202,524 @@
                 "y": 20
             },
             "options": {
+                "content": "<h2>GPU Utilization</h2>",
+                "mode": "markdown"
+            },
+            "title": "",
+            "type": "text"
+        },
+        {
+            "datasource": null,
+            "fieldConfig": {
+                "defaults": {
+                    "custom": {
+                        "axisLabel": "GPU",
+                        "hideFrom": {
+                            "legend": false
+                        }
+                    },
+                    "unit": "short"
+                },
+                "overrides": [
+                    {
+                        "matcher": {
+                            "id": "byFrameRefID",
+                            "options": "A"
+                        },
+                        "properties": [
+                            {
+                                "id": "min",
+                                "value": 0
+                            }
+                        ]
+                    },
+                    {
+                        "matcher": {
+                            "id": "byFrameRefID",
+                            "options": "B"
+                        },
+                        "properties": [
+                            {
+                                "id": "min",
+                                "value": 0
+                            }
+                        ]
+                    },
+                    {
+                        "matcher": {
+                            "id": "byFrameRefID",
+                            "options": "C"
+                        },
+                        "properties": [
+                            {
+                                "id": "min",
+                                "value": 0
+                            }
+                        ]
+                    }
+                ]
+            },
+            "gridPos": {
+                "h": 6,
+                "w": 12,
+                "x": 0,
+                "y": 22
+            },
+            "targets": [
+                {
+                    "datasource": null,
+                    "expr": "max by() ({cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_pools_resource_limits_gpu\", pool=~\"<Root>\", tree=~\"$tree\"})",
+                    "legendFormat": "GPU limit",
+                    "refId": "A"
+                },
+                {
+                    "datasource": null,
+                    "expr": "max by() ({cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_assigned_gpu_count\", tree=~\"$tree\"})",
+                    "legendFormat": "Assigned GPU",
+                    "refId": "B"
+                },
+                {
+                    "datasource": null,
+                    "expr": "max by() ({cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_pools_resource_demand_gpu\", pool=~\"<Root>\", tree=~\"$tree\"})",
+                    "legendFormat": "GPU demand",
+                    "refId": "C"
+                }
+            ],
+            "title": "GPU capacity, assignments and demand",
+            "type": "timeseries"
+        },
+        {
+            "datasource": null,
+            "fieldConfig": {
+                "defaults": {
+                    "custom": {
+                        "axisLabel": "GPU",
+                        "hideFrom": {
+                            "legend": false
+                        }
+                    },
+                    "unit": "short"
+                },
+                "overrides": [
+                    {
+                        "matcher": {
+                            "id": "byFrameRefID",
+                            "options": "A"
+                        },
+                        "properties": [
+                            {
+                                "id": "min",
+                                "value": 0
+                            }
+                        ]
+                    }
+                ]
+            },
+            "gridPos": {
+                "h": 6,
+                "w": 12,
+                "x": 12,
+                "y": 22
+            },
+            "targets": [
+                {
+                    "datasource": null,
+                    "expr": "rate({cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_unutilized_node_resources_gpu\", reason!~\"utilized\", tree=~\"$tree\", withinHeartbeat=~\"\"}[$__rate_interval])",
+                    "legendFormat": "{{reason}}",
+                    "refId": "A"
+                }
+            ],
+            "title": "Unutilized GPU by reason",
+            "type": "timeseries"
+        },
+        {
+            "gridPos": {
+                "h": 2,
+                "w": 24,
+                "x": 0,
+                "y": 28
+            },
+            "options": {
+                "content": "<h2>Assigned Resources and Usage</h2>",
+                "mode": "markdown"
+            },
+            "title": "",
+            "type": "text"
+        },
+        {
+            "datasource": null,
+            "fieldConfig": {
+                "defaults": {
+                    "custom": {
+                        "hideFrom": {
+                            "legend": true
+                        }
+                    },
+                    "unit": "short"
+                },
+                "overrides": [
+                    {
+                        "matcher": {
+                            "id": "byFrameRefID",
+                            "options": "A"
+                        },
+                        "properties": [
+                            {
+                                "id": "min",
+                                "value": 0
+                            }
+                        ]
+                    },
+                    {
+                        "matcher": {
+                            "id": "byFrameRefID",
+                            "options": "B"
+                        },
+                        "properties": [
+                            {
+                                "id": "min",
+                                "value": 0
+                            }
+                        ]
+                    }
+                ]
+            },
+            "gridPos": {
+                "h": 6,
+                "w": 12,
+                "x": 0,
+                "y": 30
+            },
+            "targets": [
+                {
+                    "datasource": null,
+                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_assignments_count\", tree=~\"$tree\"}",
+                    "legendFormat": "gpu_policy.assignments_count",
+                    "refId": "A"
+                },
+                {
+                    "datasource": null,
+                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_pools_resource_usage_user_slots\", pool=~\"<Root>\", tree=~\"$tree\"}",
+                    "legendFormat": "pools.resource_usage.user_slots",
+                    "refId": "B"
+                }
+            ],
+            "title": "Assignments vs running jobs",
+            "type": "timeseries"
+        },
+        {
+            "datasource": null,
+            "fieldConfig": {
+                "defaults": {
+                    "custom": {
+                        "hideFrom": {
+                            "legend": true
+                        }
+                    },
+                    "unit": "short"
+                },
+                "overrides": [
+                    {
+                        "matcher": {
+                            "id": "byFrameRefID",
+                            "options": "A"
+                        },
+                        "properties": [
+                            {
+                                "id": "min",
+                                "value": 0
+                            }
+                        ]
+                    },
+                    {
+                        "matcher": {
+                            "id": "byFrameRefID",
+                            "options": "B"
+                        },
+                        "properties": [
+                            {
+                                "id": "min",
+                                "value": 0
+                            }
+                        ]
+                    }
+                ]
+            },
+            "gridPos": {
+                "h": 6,
+                "w": 12,
+                "x": 12,
+                "y": 30
+            },
+            "targets": [
+                {
+                    "datasource": null,
+                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_enabled_operations_count\", tree=~\"$tree\"}",
+                    "legendFormat": "gpu_policy.enabled_operations_count",
+                    "refId": "A"
+                },
+                {
+                    "datasource": null,
+                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_pools_total_operation_count\", pool=~\"<Root>\", tree=~\"$tree\"}",
+                    "legendFormat": "pools.total_operation_count",
+                    "refId": "B"
+                }
+            ],
+            "title": "Enabled vs total operations",
+            "type": "timeseries"
+        },
+        {
+            "datasource": null,
+            "fieldConfig": {
+                "defaults": {
+                    "custom": {
+                        "hideFrom": {
+                            "legend": true
+                        }
+                    },
+                    "unit": "short"
+                },
+                "overrides": [
+                    {
+                        "matcher": {
+                            "id": "byFrameRefID",
+                            "options": "A"
+                        },
+                        "properties": [
+                            {
+                                "id": "min",
+                                "value": 0
+                            }
+                        ]
+                    },
+                    {
+                        "matcher": {
+                            "id": "byFrameRefID",
+                            "options": "B"
+                        },
+                        "properties": [
+                            {
+                                "id": "min",
+                                "value": 0
+                            }
+                        ]
+                    }
+                ]
+            },
+            "gridPos": {
+                "h": 6,
+                "w": 12,
+                "x": 0,
+                "y": 36
+            },
+            "targets": [
+                {
+                    "datasource": null,
+                    "expr": "sum by() ({cluster=~\"$cluster\", service=~\"yt-gpu-scheduler-monitor\", __name__=~\"gpu_scheduler_nodes_assigned_resource_usage_cpu\", pool_tree=~\"$tree\"})",
+                    "legendFormat": "gpu_scheduler.nodes.cpu",
+                    "refId": "A"
+                },
+                {
+                    "datasource": null,
+                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_pools_resource_usage_cpu\", pool=~\"<Root>\", tree=~\"$tree\"}",
+                    "legendFormat": "pools.resource_usage.cpu",
+                    "refId": "B"
+                }
+            ],
+            "title": "CPU assigned vs used",
+            "type": "timeseries"
+        },
+        {
+            "datasource": null,
+            "fieldConfig": {
+                "defaults": {
+                    "custom": {
+                        "hideFrom": {
+                            "legend": true
+                        }
+                    },
+                    "unit": "short"
+                },
+                "overrides": [
+                    {
+                        "matcher": {
+                            "id": "byFrameRefID",
+                            "options": "A"
+                        },
+                        "properties": [
+                            {
+                                "id": "min",
+                                "value": 0
+                            }
+                        ]
+                    },
+                    {
+                        "matcher": {
+                            "id": "byFrameRefID",
+                            "options": "B"
+                        },
+                        "properties": [
+                            {
+                                "id": "min",
+                                "value": 0
+                            }
+                        ]
+                    }
+                ]
+            },
+            "gridPos": {
+                "h": 6,
+                "w": 12,
+                "x": 12,
+                "y": 36
+            },
+            "targets": [
+                {
+                    "datasource": null,
+                    "expr": "sum by() ({cluster=~\"$cluster\", service=~\"yt-gpu-scheduler-monitor\", __name__=~\"gpu_scheduler_nodes_assigned_resource_usage_gpu\", pool_tree=~\"$tree\"})",
+                    "legendFormat": "gpu_scheduler.nodes.gpu",
+                    "refId": "A"
+                },
+                {
+                    "datasource": null,
+                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_pools_resource_usage_gpu\", pool=~\"<Root>\", tree=~\"$tree\"}",
+                    "legendFormat": "pools.resource_usage.gpu",
+                    "refId": "B"
+                }
+            ],
+            "title": "GPU assigned vs used",
+            "type": "timeseries"
+        },
+        {
+            "datasource": null,
+            "fieldConfig": {
+                "defaults": {
+                    "custom": {
+                        "hideFrom": {
+                            "legend": true
+                        }
+                    },
+                    "unit": "short"
+                },
+                "overrides": [
+                    {
+                        "matcher": {
+                            "id": "byFrameRefID",
+                            "options": "A"
+                        },
+                        "properties": [
+                            {
+                                "id": "min",
+                                "value": 0
+                            }
+                        ]
+                    },
+                    {
+                        "matcher": {
+                            "id": "byFrameRefID",
+                            "options": "B"
+                        },
+                        "properties": [
+                            {
+                                "id": "min",
+                                "value": 0
+                            }
+                        ]
+                    }
+                ]
+            },
+            "gridPos": {
+                "h": 6,
+                "w": 12,
+                "x": 0,
+                "y": 42
+            },
+            "targets": [
+                {
+                    "datasource": null,
+                    "expr": "sum by() ({cluster=~\"$cluster\", service=~\"yt-gpu-scheduler-monitor\", __name__=~\"gpu_scheduler_nodes_assigned_resource_usage_user_memory\", pool_tree=~\"$tree\"})",
+                    "legendFormat": "gpu_scheduler.nodes.user_memory",
+                    "refId": "A"
+                },
+                {
+                    "datasource": null,
+                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_pools_resource_usage_user_memory\", pool=~\"<Root>\", tree=~\"$tree\"}",
+                    "legendFormat": "pools.resource_usage.user_memory",
+                    "refId": "B"
+                }
+            ],
+            "title": "Memory assigned vs used",
+            "type": "timeseries"
+        },
+        {
+            "datasource": null,
+            "fieldConfig": {
+                "defaults": {
+                    "custom": {
+                        "hideFrom": {
+                            "legend": true
+                        }
+                    },
+                    "unit": "short"
+                },
+                "overrides": [
+                    {
+                        "matcher": {
+                            "id": "byFrameRefID",
+                            "options": "A"
+                        },
+                        "properties": [
+                            {
+                                "id": "min",
+                                "value": 0
+                            }
+                        ]
+                    },
+                    {
+                        "matcher": {
+                            "id": "byFrameRefID",
+                            "options": "B"
+                        },
+                        "properties": [
+                            {
+                                "id": "min",
+                                "value": 0
+                            }
+                        ]
+                    }
+                ]
+            },
+            "gridPos": {
+                "h": 6,
+                "w": 12,
+                "x": 12,
+                "y": 42
+            },
+            "targets": [
+                {
+                    "datasource": null,
+                    "expr": "sum by() ({cluster=~\"$cluster\", service=~\"yt-gpu-scheduler-monitor\", __name__=~\"gpu_scheduler_nodes_assigned_resource_usage_network\", pool_tree=~\"$tree\"})",
+                    "legendFormat": "gpu_scheduler.nodes.network",
+                    "refId": "A"
+                },
+                {
+                    "datasource": null,
+                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_pools_resource_usage_network\", pool=~\"<Root>\", tree=~\"$tree\"}",
+                    "legendFormat": "pools.resource_usage.network",
+                    "refId": "B"
+                }
+            ],
+            "title": "Network assigned vs used",
+            "type": "timeseries"
+        },
+        {
+            "gridPos": {
+                "h": 2,
+                "w": 24,
+                "x": 0,
+                "y": 48
+            },
+            "options": {
                 "content": "<h2>GPU Scheduling Statistics</h2>",
                 "mode": "markdown"
             },
@@ -238,12 +756,12 @@
                 "h": 6,
                 "w": 12,
                 "x": 0,
-                "y": 22
+                "y": 50
             },
             "targets": [
                 {
                     "datasource": null,
-                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_assignments_count\", tree=~\"{{tree}}\"}",
+                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_assignments_count\", tree=~\"$tree\"}",
                     "refId": "A"
                 }
             ],
@@ -280,12 +798,12 @@
                 "h": 6,
                 "w": 12,
                 "x": 12,
-                "y": 22
+                "y": 50
             },
             "targets": [
                 {
                     "datasource": null,
-                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_assigned_gpu_count\", tree=~\"{{tree}}\"}",
+                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_assigned_gpu_count\", tree=~\"$tree\"}",
                     "refId": "A"
                 }
             ],
@@ -322,12 +840,12 @@
                 "h": 6,
                 "w": 12,
                 "x": 0,
-                "y": 28
+                "y": 56
             },
             "targets": [
                 {
                     "datasource": null,
-                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_enabled_operations_count\", tree=~\"{{tree}}\"}",
+                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_enabled_operations_count\", tree=~\"$tree\"}",
                     "refId": "A"
                 }
             ],
@@ -364,12 +882,12 @@
                 "h": 6,
                 "w": 12,
                 "x": 12,
-                "y": 28
+                "y": 56
             },
             "targets": [
                 {
                     "datasource": null,
-                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_full_host_module_bound_operations_count\", tree=~\"{{tree}}\"}",
+                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_full_host_module_bound_operations_count\", tree=~\"$tree\"}",
                     "refId": "A"
                 }
             ],
@@ -411,12 +929,12 @@
                 "h": 6,
                 "w": 12,
                 "x": 0,
-                "y": 34
+                "y": 62
             },
             "targets": [
                 {
                     "datasource": null,
-                    "expr": "rate({cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_planned_assignments_count\", tree=~\"{{tree}}\"}[$__rate_interval])",
+                    "expr": "rate({cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_planned_assignments_count\", tree=~\"$tree\"}[$__rate_interval])",
                     "refId": "A"
                 }
             ],
@@ -458,12 +976,12 @@
                 "h": 6,
                 "w": 12,
                 "x": 12,
-                "y": 34
+                "y": 62
             },
             "targets": [
                 {
                     "datasource": null,
-                    "expr": "rate({cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_preempted_assignments_count\", tree=~\"{{tree}}\"}[$__rate_interval])",
+                    "expr": "rate({cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_preempted_assignments_count\", tree=~\"$tree\"}[$__rate_interval])",
                     "refId": "A"
                 }
             ],
@@ -500,12 +1018,12 @@
                 "h": 6,
                 "w": 12,
                 "x": 0,
-                "y": 40
+                "y": 68
             },
             "targets": [
                 {
                     "datasource": null,
-                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_total_planning_time_avg\", tree=~\"{{tree}}\"}",
+                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_total_planning_time_avg\", tree=~\"$tree\"}",
                     "refId": "A"
                 }
             ],
@@ -595,36 +1113,36 @@
                 "h": 6,
                 "w": 12,
                 "x": 12,
-                "y": 40
+                "y": 68
             },
             "targets": [
                 {
                     "datasource": null,
-                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_operation_resources_update_time_avg\", tree=~\"{{tree}}\"}",
+                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_operation_resources_update_time_avg\", tree=~\"$tree\"}",
                     "legendFormat": "operation_resources_update",
                     "refId": "A"
                 },
                 {
                     "datasource": null,
-                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_full_host_module_bound_planning_time_avg\", tree=~\"{{tree}}\"}",
+                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_full_host_module_bound_planning_time_avg\", tree=~\"$tree\"}",
                     "legendFormat": "full_host_module_bound",
                     "refId": "B"
                 },
                 {
                     "datasource": null,
-                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_full_host_non_gang_planning_time_avg\", tree=~\"{{tree}}\"}",
+                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_full_host_non_gang_planning_time_avg\", tree=~\"$tree\"}",
                     "legendFormat": "full_host_non_gang",
                     "refId": "C"
                 },
                 {
                     "datasource": null,
-                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_regular_planning_time_avg\", tree=~\"{{tree}}\"}",
+                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_regular_planning_time_avg\", tree=~\"$tree\"}",
                     "legendFormat": "regular",
                     "refId": "D"
                 },
                 {
                     "datasource": null,
-                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_extra_planning_time_avg\", tree=~\"{{tree}}\"}",
+                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_extra_planning_time_avg\", tree=~\"$tree\"}",
                     "legendFormat": "extra",
                     "refId": "E"
                 }
@@ -662,12 +1180,12 @@
                 "h": 6,
                 "w": 12,
                 "x": 0,
-                "y": 46
+                "y": 74
             },
             "targets": [
                 {
                     "datasource": null,
-                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_module_total_nodes_count\", module=~\".+\", tree=~\"{{tree}}\"}",
+                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_module_total_nodes_count\", module=~\".+\", tree=~\"$tree\"}",
                     "legendFormat": "{{module}}",
                     "refId": "A"
                 }
@@ -705,12 +1223,12 @@
                 "h": 6,
                 "w": 12,
                 "x": 12,
-                "y": 46
+                "y": 74
             },
             "targets": [
                 {
                     "datasource": null,
-                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_module_unreserved_nodes_count\", module=~\".+\", tree=~\"{{tree}}\"}",
+                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_module_unreserved_nodes_count\", module=~\".+\", tree=~\"$tree\"}",
                     "legendFormat": "{{module}}",
                     "refId": "A"
                 }
@@ -748,12 +1266,12 @@
                 "h": 6,
                 "w": 12,
                 "x": 0,
-                "y": 52
+                "y": 80
             },
             "targets": [
                 {
                     "datasource": null,
-                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_module_full_host_module_bound_operations_count\", module=~\".+\", tree=~\"{{tree}}\"}",
+                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_module_full_host_module_bound_operations_count\", module=~\".+\", tree=~\"$tree\"}",
                     "legendFormat": "{{module}}",
                     "refId": "A"
                 }
@@ -791,500 +1309,17 @@
                 "h": 6,
                 "w": 12,
                 "x": 12,
-                "y": 52
+                "y": 80
             },
             "targets": [
                 {
                     "datasource": null,
-                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_module_full_host_non_gang_assignments_count\", module=~\".+\", tree=~\"{{tree}}\"}",
+                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_module_full_host_non_gang_assignments_count\", module=~\".+\", tree=~\"$tree\"}",
                     "legendFormat": "{{module}}",
                     "refId": "A"
                 }
             ],
             "title": "Full-host non-gang assignments per module",
-            "type": "timeseries"
-        },
-        {
-            "gridPos": {
-                "h": 2,
-                "w": 24,
-                "x": 0,
-                "y": 58
-            },
-            "options": {
-                "content": "<h2>FS vs GPU Dry-Run Comparison</h2>",
-                "mode": "markdown"
-            },
-            "title": "",
-            "type": "text"
-        },
-        {
-            "datasource": null,
-            "fieldConfig": {
-                "defaults": {
-                    "custom": {
-                        "hideFrom": {
-                            "legend": true
-                        }
-                    },
-                    "unit": "short"
-                },
-                "overrides": [
-                    {
-                        "matcher": {
-                            "id": "byFrameRefID",
-                            "options": "A"
-                        },
-                        "properties": [
-                            {
-                                "id": "min",
-                                "value": 0
-                            }
-                        ]
-                    },
-                    {
-                        "matcher": {
-                            "id": "byFrameRefID",
-                            "options": "B"
-                        },
-                        "properties": [
-                            {
-                                "id": "min",
-                                "value": 0
-                            }
-                        ]
-                    }
-                ]
-            },
-            "gridPos": {
-                "h": 6,
-                "w": 12,
-                "x": 0,
-                "y": 60
-            },
-            "targets": [
-                {
-                    "datasource": null,
-                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_assignments_count\", tree=~\"{{tree}}\"}",
-                    "legendFormat": "gpu_policy.assignments_count",
-                    "refId": "A"
-                },
-                {
-                    "datasource": null,
-                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_pools_resource_usage_user_slots\", pool=~\"<Root>\", tree=~\"{{tree}}\"}",
-                    "legendFormat": "pools.resource_usage.user_slots",
-                    "refId": "B"
-                }
-            ],
-            "title": "AssignedVsUsage",
-            "type": "timeseries"
-        },
-        {
-            "datasource": null,
-            "fieldConfig": {
-                "defaults": {
-                    "custom": {
-                        "hideFrom": {
-                            "legend": true
-                        }
-                    },
-                    "unit": "short"
-                },
-                "overrides": [
-                    {
-                        "matcher": {
-                            "id": "byFrameRefID",
-                            "options": "A"
-                        },
-                        "properties": [
-                            {
-                                "id": "min",
-                                "value": 0
-                            }
-                        ]
-                    },
-                    {
-                        "matcher": {
-                            "id": "byFrameRefID",
-                            "options": "B"
-                        },
-                        "properties": [
-                            {
-                                "id": "min",
-                                "value": 0
-                            }
-                        ]
-                    }
-                ]
-            },
-            "gridPos": {
-                "h": 6,
-                "w": 12,
-                "x": 12,
-                "y": 60
-            },
-            "targets": [
-                {
-                    "datasource": null,
-                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_enabled_operations_count\", tree=~\"{{tree}}\"}",
-                    "legendFormat": "gpu_policy.enabled_operations_count",
-                    "refId": "A"
-                },
-                {
-                    "datasource": null,
-                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_pools_total_operation_count\", pool=~\"<Root>\", tree=~\"{{tree}}\"}",
-                    "legendFormat": "pools.total_operation_count",
-                    "refId": "B"
-                }
-            ],
-            "title": "Operations",
-            "type": "timeseries"
-        },
-        {
-            "datasource": null,
-            "fieldConfig": {
-                "defaults": {
-                    "custom": {
-                        "hideFrom": {
-                            "legend": true
-                        }
-                    },
-                    "unit": "short"
-                },
-                "overrides": [
-                    {
-                        "matcher": {
-                            "id": "byFrameRefID",
-                            "options": "A"
-                        },
-                        "properties": [
-                            {
-                                "id": "min",
-                                "value": 0
-                            }
-                        ]
-                    },
-                    {
-                        "matcher": {
-                            "id": "byFrameRefID",
-                            "options": "B"
-                        },
-                        "properties": [
-                            {
-                                "id": "min",
-                                "value": 0
-                            }
-                        ]
-                    }
-                ]
-            },
-            "gridPos": {
-                "h": 6,
-                "w": 12,
-                "x": 0,
-                "y": 66
-            },
-            "targets": [
-                {
-                    "datasource": null,
-                    "expr": "rate({cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_planned_assignments_count\", tree=~\"{{tree}}\"}[$__rate_interval])",
-                    "legendFormat": "planned",
-                    "refId": "A"
-                },
-                {
-                    "datasource": null,
-                    "expr": "rate({cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_preempted_assignments_count\", tree=~\"{{tree}}\"}[$__rate_interval])",
-                    "legendFormat": "preempted",
-                    "refId": "B"
-                }
-            ],
-            "title": "PlannedVsPreempted",
-            "type": "timeseries"
-        },
-        {
-            "datasource": null,
-            "fieldConfig": {
-                "defaults": {
-                    "custom": {
-                        "hideFrom": {
-                            "legend": true
-                        }
-                    },
-                    "unit": "short"
-                },
-                "overrides": [
-                    {
-                        "matcher": {
-                            "id": "byFrameRefID",
-                            "options": "A"
-                        },
-                        "properties": [
-                            {
-                                "id": "min",
-                                "value": 0
-                            }
-                        ]
-                    }
-                ]
-            },
-            "gridPos": {
-                "h": 6,
-                "w": 12,
-                "x": 12,
-                "y": 66
-            },
-            "targets": [
-                {
-                    "datasource": null,
-                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_gpu_policy_total_planning_time_avg\", tree=~\"{{tree}}\"}",
-                    "refId": "A"
-                }
-            ],
-            "title": "PlanningTime",
-            "type": "timeseries"
-        },
-        {
-            "datasource": null,
-            "fieldConfig": {
-                "defaults": {
-                    "custom": {
-                        "hideFrom": {
-                            "legend": true
-                        }
-                    },
-                    "unit": "short"
-                },
-                "overrides": [
-                    {
-                        "matcher": {
-                            "id": "byFrameRefID",
-                            "options": "A"
-                        },
-                        "properties": [
-                            {
-                                "id": "min",
-                                "value": 0
-                            }
-                        ]
-                    },
-                    {
-                        "matcher": {
-                            "id": "byFrameRefID",
-                            "options": "B"
-                        },
-                        "properties": [
-                            {
-                                "id": "min",
-                                "value": 0
-                            }
-                        ]
-                    }
-                ]
-            },
-            "gridPos": {
-                "h": 6,
-                "w": 12,
-                "x": 0,
-                "y": 72
-            },
-            "targets": [
-                {
-                    "datasource": null,
-                    "expr": "series_sum({cluster=~\"$cluster\", service=~\"yt-gpu-scheduler-monitor\", __name__=~\"gpu_scheduler_nodes_assigned_resource_usage_cpu\", pool_tree=~\"{{tree}}\"})",
-                    "legendFormat": "gpu_scheduler.nodes.cpu",
-                    "refId": "A"
-                },
-                {
-                    "datasource": null,
-                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_pools_resource_usage_cpu\", pool=~\"<Root>\", tree=~\"{{tree}}\"}",
-                    "legendFormat": "pools.resource_usage.cpu",
-                    "refId": "B"
-                }
-            ],
-            "title": "AssignedCpu",
-            "type": "timeseries"
-        },
-        {
-            "datasource": null,
-            "fieldConfig": {
-                "defaults": {
-                    "custom": {
-                        "hideFrom": {
-                            "legend": true
-                        }
-                    },
-                    "unit": "short"
-                },
-                "overrides": [
-                    {
-                        "matcher": {
-                            "id": "byFrameRefID",
-                            "options": "A"
-                        },
-                        "properties": [
-                            {
-                                "id": "min",
-                                "value": 0
-                            }
-                        ]
-                    },
-                    {
-                        "matcher": {
-                            "id": "byFrameRefID",
-                            "options": "B"
-                        },
-                        "properties": [
-                            {
-                                "id": "min",
-                                "value": 0
-                            }
-                        ]
-                    }
-                ]
-            },
-            "gridPos": {
-                "h": 6,
-                "w": 12,
-                "x": 12,
-                "y": 72
-            },
-            "targets": [
-                {
-                    "datasource": null,
-                    "expr": "series_sum({cluster=~\"$cluster\", service=~\"yt-gpu-scheduler-monitor\", __name__=~\"gpu_scheduler_nodes_assigned_resource_usage_gpu\", pool_tree=~\"{{tree}}\"})",
-                    "legendFormat": "gpu_scheduler.nodes.gpu",
-                    "refId": "A"
-                },
-                {
-                    "datasource": null,
-                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_pools_resource_usage_gpu\", pool=~\"<Root>\", tree=~\"{{tree}}\"}",
-                    "legendFormat": "pools.resource_usage.gpu",
-                    "refId": "B"
-                }
-            ],
-            "title": "AssignedGpu",
-            "type": "timeseries"
-        },
-        {
-            "datasource": null,
-            "fieldConfig": {
-                "defaults": {
-                    "custom": {
-                        "hideFrom": {
-                            "legend": true
-                        }
-                    },
-                    "unit": "short"
-                },
-                "overrides": [
-                    {
-                        "matcher": {
-                            "id": "byFrameRefID",
-                            "options": "A"
-                        },
-                        "properties": [
-                            {
-                                "id": "min",
-                                "value": 0
-                            }
-                        ]
-                    },
-                    {
-                        "matcher": {
-                            "id": "byFrameRefID",
-                            "options": "B"
-                        },
-                        "properties": [
-                            {
-                                "id": "min",
-                                "value": 0
-                            }
-                        ]
-                    }
-                ]
-            },
-            "gridPos": {
-                "h": 6,
-                "w": 12,
-                "x": 0,
-                "y": 78
-            },
-            "targets": [
-                {
-                    "datasource": null,
-                    "expr": "series_sum({cluster=~\"$cluster\", service=~\"yt-gpu-scheduler-monitor\", __name__=~\"gpu_scheduler_nodes_assigned_resource_usage_user_memory\", pool_tree=~\"{{tree}}\"})",
-                    "legendFormat": "gpu_scheduler.nodes.user_memory",
-                    "refId": "A"
-                },
-                {
-                    "datasource": null,
-                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_pools_resource_usage_user_memory\", pool=~\"<Root>\", tree=~\"{{tree}}\"}",
-                    "legendFormat": "pools.resource_usage.user_memory",
-                    "refId": "B"
-                }
-            ],
-            "title": "AssignedMemory",
-            "type": "timeseries"
-        },
-        {
-            "datasource": null,
-            "fieldConfig": {
-                "defaults": {
-                    "custom": {
-                        "hideFrom": {
-                            "legend": true
-                        }
-                    },
-                    "unit": "short"
-                },
-                "overrides": [
-                    {
-                        "matcher": {
-                            "id": "byFrameRefID",
-                            "options": "A"
-                        },
-                        "properties": [
-                            {
-                                "id": "min",
-                                "value": 0
-                            }
-                        ]
-                    },
-                    {
-                        "matcher": {
-                            "id": "byFrameRefID",
-                            "options": "B"
-                        },
-                        "properties": [
-                            {
-                                "id": "min",
-                                "value": 0
-                            }
-                        ]
-                    }
-                ]
-            },
-            "gridPos": {
-                "h": 6,
-                "w": 12,
-                "x": 12,
-                "y": 78
-            },
-            "targets": [
-                {
-                    "datasource": null,
-                    "expr": "series_sum({cluster=~\"$cluster\", service=~\"yt-gpu-scheduler-monitor\", __name__=~\"gpu_scheduler_nodes_assigned_resource_usage_network\", pool_tree=~\"{{tree}}\"})",
-                    "legendFormat": "gpu_scheduler.nodes.network",
-                    "refId": "A"
-                },
-                {
-                    "datasource": null,
-                    "expr": "{cluster=~\"$cluster\", service=~\"yt-scheduler\", __name__=~\"yt_scheduler_pools_resource_usage_network\", pool=~\"<Root>\", tree=~\"{{tree}}\"}",
-                    "legendFormat": "pools.resource_usage.network",
-                    "refId": "B"
-                }
-            ],
-            "title": "AssignedNetwork",
             "type": "timeseries"
         }
     ],

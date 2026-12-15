@@ -30,36 +30,48 @@
 #include <yt/yt/library/profiling/producer.h>
 
 #include <Server/HTTP/HTTPServer.h>
-#include <Server/TCPServer.h>
+
 #include <Server/IServer.h>
+#include <Server/TCPServer.h>
 
 #include <Access/AccessControl.h>
 #include <Access/Credentials.h>
 #include <Access/MemoryAccessStorage.h>
+
 #include <Common/ClickHouseRevision.h>
+#include <Common/ErrorCodes.h>
 #include <Common/MemoryTracker.h>
 #include <Common/SensitiveDataMasker.h>
+
 #include <Databases/DatabaseMemory.h>
+
 #include <IO/SharedThreadPools.h>
+
 #include <Interpreters/Context.h>
 #include <Interpreters/ExternalDictionariesLoader.h>
 #include <Interpreters/ProcessList.h>
 #include <Interpreters/QueryLog.h>
 #include <Interpreters/ServerAsynchronousMetrics.h>
+
 #include <Loggers/OwnSplitChannel.h>
-#include <Storages/StorageMemory.h>
+
+#include <Storages/System/attachSystemTables.h>
+#include <Storages/System/attachSystemTablesImpl.h>
 #include <Storages/System/StorageSystemAsynchronousMetrics.h>
 #include <Storages/System/StorageSystemDictionaries.h>
 #include <Storages/System/StorageSystemMetrics.h>
 #include <Storages/System/StorageSystemProcesses.h>
-#include <Storages/System/attachSystemTables.h>
-#include <Storages/System/attachSystemTablesImpl.h>
+
+#include <Storages/StorageMemory.h>
+
+#include <DBPoco/Util/LayeredConfiguration.h>
+#include <DBPoco/Util/ServerApplication.h>
 
 #include <DBPoco/DirectoryIterator.h>
 #include <DBPoco/String.h>
 #include <DBPoco/ThreadPool.h>
-#include <DBPoco/Util/LayeredConfiguration.h>
-#include <DBPoco/Util/ServerApplication.h>
+
+#include <library/cpp/yt/string/string.h>
 
 #include <util/system/env.h>
 
@@ -139,7 +151,7 @@ private:
             THROW_ERROR_EXCEPTION("TVM service ticket is missing");
         }
 
-        auto tvmService = NAuth::TNativeAuthenticationManager::Get()->GetTvmService();
+        auto tvmService = NAuth::TNativeAuthenticationManager::Get()->TryGetTvmService();
         if (!tvmService || !tvmService->GetConfig()->ClientEnableServiceTicketChecking) {
             THROW_ERROR_EXCEPTION("HTTP TVM authentication is unavailable");
         }
@@ -154,6 +166,30 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+class TErrorCodeSensorProducer
+    : public NProfiling::ISensorProducer
+{
+public:
+    explicit TErrorCodeSensorProducer(THostPtr host)
+        : Host_(std::move(host))
+    { }
+
+    void CollectSensors(NProfiling::ISensorWriter* writer) override
+    {
+        auto config = Host_->GetEffectiveConfig();
+        for (int code : config->ExportedErrorCodes) {
+            auto name = DB::ErrorCodes::getName(code);
+            auto errors = DB::ErrorCodes::values[code].get();
+            writer->AddCounter("/" + AsciiStringToLower(name), errors.local.count);
+        }
+    }
+
+private:
+    const THostPtr Host_;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 class TClickHouseServer
     : public DB::IServer
     , public IClickHouseServer
@@ -163,8 +199,9 @@ public:
     TClickHouseServer(
         THost* host,
         TClickHouseConfigPtr config)
-        : Host_(std::move(host))
+        : Host_(host)
         , Config_(config)
+        , ErrorCodeSensorProducer_(New<TErrorCodeSensorProducer>(MakeStrong(host)))
         , SharedContext_(DB::Context::createShared())
         , ServerContext_(DB::Context::createGlobal(SharedContext_.get()))
         , LayeredConfig_(ConvertToLayeredConfig(ConvertToNode(Config_)))
@@ -197,6 +234,9 @@ public:
         SetupServers();
 
         ClickHouseNativeProfiler().AddProducer("", MakeStrong(this));
+        ClickHouseNativeProfiler()
+            .WithProducerRemoveSupport()
+            .AddProducer("/errors", ErrorCodeSensorProducer_);
 
         for (const auto& server : Servers_) {
             server->start();
@@ -247,6 +287,8 @@ public:
 private:
     THost* Host_;
     const TClickHouseConfigPtr Config_;
+    const NProfiling::ISensorProducerPtr ErrorCodeSensorProducer_;
+
     DB::SharedContextHolder SharedContext_;
     DB::ContextMutablePtr ServerContext_;
 
@@ -300,6 +342,7 @@ private:
         ServerContext_->makeGlobalContext();
         ServerContext_->setApplicationType(DB::Context::ApplicationType::SERVER);
         ServerContext_->setConfig(LayeredConfig_);
+        ServerContext_->setFormatSchemaPath(LayeredConfig_->getString("format_schema_path", "./extra_files"));
 
         YT_TLOG_DEBUG("Setting up access manager");
 

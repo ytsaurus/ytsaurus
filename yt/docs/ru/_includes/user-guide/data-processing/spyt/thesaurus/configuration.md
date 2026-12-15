@@ -23,6 +23,12 @@
 | `spark.yt.read.typeV3.enabled` (`spark.yt.read.parsingTypeV3.enabled` до 1.75.2) | `true` | Чтение таблиц со схемой в формате [type_v3](../../../../../user-guide/storage/data-types.md) вместо `type_v1` | 1.75.3 |
 | `spark.yt.read.keyColumnsFilterPushdown.enabled` | `true` | Использовать фильтры Spark-запроса для выборочного чтения из {{product-name}} | - |
 | `spark.yt.read.keyColumnsFilterPushdown.union.enabled` | `false` | Объединять все фильтры в непрерывный диапазон при выборочном чтении | - |
+| `spark.yt.read.keyColumnsFilterPushdown.unionBroadcastPruning.enabled` | `false` | Читать в ветвях `UNION ALL` диапазоны статических таблиц {{product-name}} по ключам, которые Spark разослал экзекьюторам для внутреннего соединения. Доступно для Spark 4.2 и новее. Настройки `spark.yt.read.keyColumnsFilterPushdown.enabled=true` и `spark.sql.optimizer.dynamicPartitionPruning.enabled=true` должны быть включены | 2.12.0 |
+| `spark.yt.read.keyColumnsFilterPushdown.directBroadcastPruning.enabled` | `false` | Ограничивать чтение статической таблицы {{product-name}} ключами рассылки при внутреннем соединении. Требует Spark 4.2+ и фильтра Блума, построенного на разосланной стороне во время выполнения. Настройки `spark.yt.read.keyColumnsFilterPushdown.enabled=true` и `spark.sql.optimizer.dynamicPartitionPruning.enabled=true` должны быть включены | 2.12.0 |
+| `spark.yt.read.earlyAggregateReuse.enabled` | `false` | Объединять совместимые агрегации над одними данными {{product-name}} до передачи условий фильтрации в источник. Доступно для Spark 4.2 и новее | 2.12.0 |
+| `spark.yt.read.sharedAggregateCte.enabled` | `false` | Повторно использовать результат подзапроса `WITH`, который соединяет таблицы и вычисляет агрегаты, если к нему обращаются несколько раз и хотя бы одна агрегация без группировки использует все его строки. Доступно для Spark 4.2 и новее при `spark.sql.exchange.reuse=true` | 2.12.0 |
+| `spark.yt.read.keyOnlyBroadcastMaxBytes` | `0` | Задать верхнюю границу оценочного размера в байтах для рассылки стороны соединения, которая содержит только одну колонку-ключ типа `BIGINT`. Для расширения обычного порога укажите значение больше `spark.sql.autoBroadcastJoinThreshold`. Нужны неотрицательный порог и фиксированное число экзекьюторов. `0` выключает это правило | 2.12.0 |
+| `spark.yt.read.compositeBroadcastMaxBytes` | `0` | Задать верхнюю границу оценочного размера в байтах для рассылки отфильтрованной стороны внутреннего соединения по нескольким целочисленным ключам. Укажите значение больше неотрицательного `spark.sql.autoBroadcastJoinThreshold` и задайте фиксированное число экзекьюторов. Нужны оценки числа строк обеих сторон. Для их получения можно включить `spark.sql.cbo.enabled=true`. `0` выключает это правило | 2.12.0 |
 | `spark.yt.read.keyColumnsFilterPushdown.mergeAdjacent.enabled` | `false` | Объединять диапазоны по соседним целочисленным значениям ключа в один диапазон | 2.12.0 |
 | `spark.yt.read.keyColumnsFilterPushdown.ytPathCount.limit` | `100` | Максимальное количество диапазонов таблицы при выборочном чтении | - |
 | `spark.yt.transaction.timeout` | `5 minutes` | Таймаут на транзакцию записывающей операции | - |
@@ -68,6 +74,7 @@
 | `spark.ytsaurus.driver.maxFailures` | 5 | Максимально допустимое количество падений драйвера перед тем, как операция будет считаться неуспешной | 1.76.0 |
 | `spark.ytsaurus.executor.maxFailures` | 10 | Максимально допустимое количество падений экзекьютора перед тем, как операция будет считаться неуспешной | 1.76.0 |
 | `spark.ytsaurus.executor.operation.shutdown.delay` | 10000 | Максимально допустимое время в миллисекундах для ожидания завершения экзекьюторов при остановке приложения перед принудительной остановкой операции с экзекьюторами | 1.76.0 |
+| `spark.ytsaurus.executor.appIdCheck.enabled` | `true` | При `true` драйвер регистрирует экзекьютор, только если переданный им `appId` совпадает с идентификатором текущего Spark-приложения[*](*executor-app-id) | 2.12.0 |
 | `spark.ytsaurus.pool` | - | Пул планировщика, в котором необходимо запускать операции драйвера и экзекьютора | 1.78.0 |
 | `spark.ytsaurus.python.binary.entry.point` | - | Функция, используемая в качестве точки входа при использовании скомпилированных Python задач | 2.4.0 |
 | `spark.ytsaurus.python.executable` | - | Путь к интерпретатору python, используемый в драйвере и экзекьюторах | 1.78.0 |
@@ -142,3 +149,5 @@
 Для запуска задач во внутреннем кластере используется обёртка `spark-submit-yt`. Её параметры соответствуют параметрам команды `spark-submit` из дистрибутива Spark, за следующим исключением:
 
 - Вместо параметра `--master` используются параметры `--proxy` и `--discovery-path`. Они определяют, какой {{product-name}} кластер будет использоваться для запуска вычислений, и в какой внутренний Spark кластер на этом {{product-name}} кластере будет отправлена задача, соответственно.
+
+[*executor-app-id]: После сбоя {{product-name}} может перезапустить драйвер на том же хосте и порту. У нового Spark-приложения будет другой `appId`. Если экзекьютор от предыдущего запуска обратится по прежнему адресу со старым `appId`, драйвер отклонит его регистрацию.

@@ -7,7 +7,7 @@
 
 #include <yt/yt/flow/library/cpp/common/source_controller.h>
 
-#include <yt/yt/flow/library/cpp/misc/public.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/core/actions/signal.h>
 #include <yt/yt/core/concurrency/public.h>

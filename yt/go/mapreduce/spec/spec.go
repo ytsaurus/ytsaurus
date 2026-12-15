@@ -40,6 +40,30 @@ type NBDDisk struct {
 	MultiplexingParallelism       int           `yson:"multiplexing_parallelism,omitempty"`
 }
 
+type VolumeLayer struct {
+	Path ypath.Path `yson:"path"`
+}
+
+type VolumeDiskRequest struct {
+	Type       string   `yson:"type"`
+	DiskSpace  int64    `yson:"disk_space"`
+	InodeCount int64    `yson:"inode_count,omitempty"`
+	Account    string   `yson:"account,omitempty"`
+	MediumName string   `yson:"medium_name,omitempty"`
+	NBDDisk    *NBDDisk `yson:"nbd_disk,omitempty"`
+}
+
+type Volume struct {
+	DiskRequest *VolumeDiskRequest `yson:"disk_request,omitempty"`
+	Layers      []VolumeLayer      `yson:"layers,omitempty"`
+}
+
+type VolumeMount struct {
+	VolumeID string `yson:"volume_id"`
+	Path     string `yson:"mount_path"`
+	ReadOnly bool   `yson:"is_read_only,omitempty"`
+}
+
 type UserScript struct {
 	// Command specifies shell command that would be executed inside job.
 	//
@@ -52,6 +76,8 @@ type UserScript struct {
 	Environment        map[string]string `yson:"environment,omitempty"`
 	FilePaths          []File            `yson:"file_paths,omitempty"`
 	LayerPaths         []ypath.Path      `yson:"layer_paths,omitempty"`
+	Volumes            map[string]Volume `yson:"volumes,omitempty"`
+	JobVolumeMounts    []VolumeMount     `yson:"job_volume_mounts,omitempty"`
 	MakeRootFSWritable bool              `yson:"make_rootfs_writable,omitempty"`
 
 	TmpfsPath string `yson:"tmpfs_path,omitempty"`

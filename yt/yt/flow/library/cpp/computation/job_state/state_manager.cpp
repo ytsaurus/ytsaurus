@@ -12,7 +12,7 @@
 #include <yt/yt/flow/library/cpp/common/state_cache.h>
 
 #include <yt/yt/flow/library/cpp/misc/retryable_transaction.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/flow/library/cpp/tables/key_states.h>
 #include <yt/yt/flow/library/cpp/tables/partition_states.h>
@@ -45,20 +45,21 @@ TJobStateManager::TJobStateManager(
 TFuture<NTables::IKeyStates::TListResult> TJobStateManager::ListKeyStates(
     NTables::IKeyStates::TTableKeyFilter filter,
     i64 limit,
-    std::optional<TSystemTimestamp> timestampUpperBound) const
+    std::optional<TSystemTimestamp> timestampUpperBound,
+    std::optional<NTables::IKeyStates::TTableKey> offsetExclusive) const
 {
     if (timestampUpperBound) {
         return MakeFuture<NTables::IKeyStates::TListResult>(TError(
             "Timestamp filtering of internal states is not supported"));
     }
-    return Context_->KeyStates->List(std::move(filter), limit, std::nullopt);
+    return Context_->KeyStates->List(std::move(filter), limit, std::move(offsetExclusive));
 }
 
-THashMap<std::string, IExternalStateManagerPtr> TJobStateManager::CreateExternalStateManagers(
+THashMap<TStateName, IExternalStateManagerPtr> TJobStateManager::CreateExternalStateManagers(
     const TJobStateManagerContextPtr& context,
     const TDynamicJobStateManagerContextPtr& dynamicContext)
 {
-    THashMap<std::string, IExternalStateManagerPtr> result;
+    THashMap<TStateName, IExternalStateManagerPtr> result;
     for (const auto& [name, externalStateSpec] : context->ExternalStateManagers) {
         auto perManagerContext = CreateExternalStateManagerContext(context, name, externalStateSpec);
         auto perManagerDynamicContext = New<TDynamicExternalStateManagerContext>();
@@ -76,11 +77,11 @@ THashMap<std::string, IExternalStateManagerPtr> TJobStateManager::CreateExternal
     return result;
 }
 
-THashMap<std::string, IExternalStateJoinerPtr> TJobStateManager::CreateExternalStateJoiners(
+THashMap<TStateName, IExternalStateJoinerPtr> TJobStateManager::CreateExternalStateJoiners(
     const TJobStateManagerContextPtr& context,
     const TDynamicJobStateManagerContextPtr& dynamicContext)
 {
-    THashMap<std::string, IExternalStateJoinerPtr> result;
+    THashMap<TStateName, IExternalStateJoinerPtr> result;
     for (const auto& [name, externalStateSpec] : context->ExternalStateJoiners) {
         auto perJoinerContext = CreateExternalStateJoinerContext(context, name, externalStateSpec);
         auto perJoinerDynamicContext = New<TDynamicExternalStateJoinerContext>();
@@ -111,10 +112,10 @@ void TJobStateManager::Reconfigure(TDynamicJobStateManagerContextPtr dynamicCont
             }
         }
     };
-    auto identity = [] (const std::string& s) -> const std::string& {
+    auto identity = [] (const TStateName& s) -> const TStateName& {
         return s;
     };
-    auto pairSecond = [] (const std::pair<TKey, std::string>& p) -> const std::string& {
+    auto pairSecond = [] (const std::pair<TKey, TStateName>& p) -> const TStateName& {
         return p.second;
     };
     doReconfigure(PartitionMutableStateProviders_, identity);
@@ -155,8 +156,10 @@ void TJobStateManager::Reconfigure(TDynamicJobStateManagerContextPtr dynamicCont
 
 bool TJobStateManager::HasPreloadCallbacks() const
 {
-    if (!MutableStateKeyProviders_.empty()) {
-        return true;
+    for (const auto& [_, weakProvider] : MutableStateKeyProviders_) {
+        if (auto provider = weakProvider.Lock(); provider && provider->GetAutoPreload()) {
+            return true;
+        }
     }
     for (const auto& [name, _] : ExternalStateManagers_) {
         if (GetOrCrash(Context_->ExternalStateManagers, name)->AutoPreload) {
@@ -180,9 +183,9 @@ TFuture<void> TJobStateManager::PreloadKeyStates(const IInputContextPtr& inputCo
 {
     std::vector<TFuture<void>> futures;
     auto defaultKeys = ExtractKeys(inputContext);
-    for (const auto& [name, provider] : MutableStateKeyProviders_) {
-        if (auto strongProvider = provider.Lock()) {
-            futures.push_back(strongProvider->PreloadKeyStates(defaultKeys));
+    for (const auto& [_, weakProvider] : MutableStateKeyProviders_) {
+        if (auto provider = weakProvider.Lock(); provider && provider->GetAutoPreload()) {
+            futures.push_back(provider->PreloadKeyStates(defaultKeys));
         }
     }
     for (const auto& [name, manager] : ExternalStateManagers_) {
@@ -279,7 +282,7 @@ void TJobStateManager::Sync(IRetryableTransactionPtr transaction)
 
 void TJobStateManager::ErasePartitionState(
     IRetryableTransactionPtr transaction,
-    const std::string& name)
+    const TStateName& name)
 {
     YT_VERIFY(transaction);
     Context_->PartitionStates->Erase(
@@ -287,15 +290,15 @@ void TJobStateManager::ErasePartitionState(
         std::vector<NTables::IPartitionStates::TTableKey>{{Context_->PartitionId, name}});
 }
 
-IJobInitContextPtr TJobStateManager::CreateContext(std::string prefix, TAsyncProcessorManagerPtr asyncProcessorManager)
+IJobInitContextPtr TJobStateManager::CreateContext(TStateName prefix, TAsyncProcessorManagerPtr asyncProcessorManager)
 {
-    if (!prefix.empty()) {
-        prefix = ExtendStateNamePrefix({}, prefix);
+    if (prefix != "") {
+        prefix = CanonicalizeStateName(prefix);
     }
     return New<TJobInitContext>(MakeStrong(this), std::move(prefix), std::move(asyncProcessorManager));
 }
 
-IExternalStateManagerPtr TJobStateManager::GetExternalStateManagerOrThrow(const std::string& name) const
+IExternalStateManagerPtr TJobStateManager::GetExternalStateManagerOrThrow(const TStateName& name) const
 {
     auto it = ExternalStateManagers_.find(name);
     if (it == ExternalStateManagers_.end()) {
@@ -304,7 +307,7 @@ IExternalStateManagerPtr TJobStateManager::GetExternalStateManagerOrThrow(const 
     return it->second;
 }
 
-IExternalStateJoinerPtr TJobStateManager::GetExternalStateJoinerOrThrow(const std::string& name) const
+IExternalStateJoinerPtr TJobStateManager::GetExternalStateJoinerOrThrow(const TStateName& name) const
 {
     auto it = ExternalStateJoiners_.find(name);
     if (it == ExternalStateJoiners_.end()) {
@@ -313,17 +316,17 @@ IExternalStateJoinerPtr TJobStateManager::GetExternalStateJoinerOrThrow(const st
     return it->second;
 }
 
-const THashMap<std::string, IExternalStateManagerPtr>& TJobStateManager::GetExternalStateManagers() const
+const THashMap<TStateName, IExternalStateManagerPtr>& TJobStateManager::GetExternalStateManagers() const
 {
     return ExternalStateManagers_;
 }
 
-const THashMap<std::string, IExternalStateJoinerPtr>& TJobStateManager::GetExternalStateJoiners() const
+const THashMap<TStateName, IExternalStateJoinerPtr>& TJobStateManager::GetExternalStateJoiners() const
 {
     return ExternalStateJoiners_;
 }
 
-TFuture<void> TJobStateManager::PreloadVisitorDrivenJoiners(const THashMap<std::string, THashSet<TKey>>& joinerKeys)
+TFuture<void> TJobStateManager::PreloadVisitorDrivenJoiners(const THashMap<TStateName, THashSet<TKey>>& joinerKeys)
 {
     std::vector<TFuture<void>> futures;
     for (const auto& [name, keys] : joinerKeys) {
@@ -336,7 +339,7 @@ TFuture<void> TJobStateManager::PreloadVisitorDrivenJoiners(const THashMap<std::
 
 TExternalStateManagerContextPtr TJobStateManager::CreateExternalStateManagerContext(
     const TJobStateManagerContextPtr& context,
-    const std::string& name,
+    const TStateName& name,
     const TExternalStateManagerSpecPtr& spec)
 {
     auto result = New<TExternalStateManagerContext>();
@@ -349,14 +352,14 @@ TExternalStateManagerContextPtr TJobStateManager::CreateExternalStateManagerCont
     result->PipelinePath = context->PipelinePath;
     result->SerializedInvoker = context->SerializedInvoker;
     result->StatusProfiler = context->StatusProfiler;
-    result->Profiler = context->Profiler.WithTag("external_state_manager", name);
+    result->Profiler = context->Profiler.WithTag("external_state_manager", name.Underlying());
     result->Logger = context->Logger.WithTag("ExternalStateManager", name);
     return result;
 }
 
 TExternalStateJoinerContextPtr TJobStateManager::CreateExternalStateJoinerContext(
     const TJobStateManagerContextPtr& context,
-    const std::string& name,
+    const TStateName& name,
     const TExternalStateJoinerSpecPtr& spec)
 {
     auto result = New<TExternalStateJoinerContext>();
@@ -372,12 +375,12 @@ TExternalStateJoinerContextPtr TJobStateManager::CreateExternalStateJoinerContex
     result->PipelinePath = context->PipelinePath;
     result->SerializedInvoker = context->SerializedInvoker;
     result->StatusProfiler = context->StatusProfiler->WithPrefix(Format("/external_state_joiner/%v", name));
-    result->Profiler = context->Profiler.WithTag("external_state_joiner", name);
+    result->Profiler = context->Profiler.WithTag("external_state_joiner", name.Underlying());
     result->Logger = context->Logger.WithTag("ExternalStateJoiner", name);
     return result;
 }
 
-TFuture<IMutableStateProviderPtr> TJobStateManager::CreatePartitionMutableStateProvider(std::string path, std::function<IStateHolderPtr()> ctor)
+TFuture<IMutableStateProviderPtr> TJobStateManager::CreatePartitionMutableStateProvider(TStateName path, std::function<IStateHolderPtr()> ctor)
 {
     YT_VERIFY(!PartitionMutableStateProviders_.contains(path));
     auto provider = New<TPartitionMutableStateProvider>(
@@ -394,7 +397,7 @@ TFuture<IMutableStateProviderPtr> TJobStateManager::CreatePartitionMutableStateP
         }));
 }
 
-TFuture<IMutableStateProviderPtr> TJobStateManager::CreateKeyMutableStateProvider(TKey key, std::string path, std::function<IStateHolderPtr()> ctor)
+TFuture<IMutableStateProviderPtr> TJobStateManager::CreateKeyMutableStateProvider(TKey key, TStateName path, std::function<IStateHolderPtr()> ctor)
 {
     // Forbid duplicate (key, name) pairs within KeyMutableStateProviders_.
     // Cross-type: same name may be used for partition and key clients (different tables).
@@ -414,13 +417,17 @@ TFuture<IMutableStateProviderPtr> TJobStateManager::CreateKeyMutableStateProvide
         }));
 }
 
-TFuture<IMutableStateKeyProviderPtr> TJobStateManager::CreateMutableStateKeyProvider(std::string path, std::function<IStateHolderPtr()> ctor)
+TFuture<IMutableStateKeyProviderPtr> TJobStateManager::CreateMutableStateKeyProvider(
+    TStateName path,
+    std::function<IStateHolderPtr()> ctor,
+    TMutableStateKeyClientOptions options)
 {
     YT_VERIFY(!MutableStateKeyProviders_.contains(path));
     auto provider = New<TJobMutableStateKeyProvider>(
         CreateStateClientContext(path),
         path,
-        std::move(ctor));
+        std::move(ctor),
+        options.AutoPreload);
     provider->Reconfigure(GetDynamicSpec(path));
     MutableStateKeyProviders_[path] = MakeWeak(provider);
     return provider->Init()
@@ -430,7 +437,7 @@ TFuture<IMutableStateKeyProviderPtr> TJobStateManager::CreateMutableStateKeyProv
         }));
 }
 
-TFuture<IJoinedStateKeyProviderPtr> TJobStateManager::CreateJoinedStateKeyProvider(std::string name, std::function<IStateHolderPtr()> ctor)
+TFuture<IJoinedStateKeyProviderPtr> TJobStateManager::CreateJoinedStateKeyProvider(TStateName name, std::function<IStateHolderPtr()> ctor)
 {
     auto it = Context_->StateJoiners.find(name);
     if (it == Context_->StateJoiners.end()) {
@@ -459,7 +466,7 @@ TFuture<IJoinedStateKeyProviderPtr> TJobStateManager::CreateJoinedStateKeyProvid
 }
 
 TJobStateClientContextPtr TJobStateManager::CreateStateJoinerClientContext(
-    const std::string& name,
+    const TStateName& name,
     const TStateJoinerSpecPtr& spec) const
 {
     auto context = New<TJobStateClientContext>();
@@ -468,7 +475,7 @@ TJobStateClientContextPtr TJobStateManager::CreateStateJoinerClientContext(
     // which of our own columns carry it (defaulting to our own group-by key when omitted).
     context->KeySchema = spec->JoinOn->KeySchemaOverride ? spec->JoinOn->KeySchemaOverride : Context_->KeySchema;
     context->Logger = Context_->Logger.WithTag("StateJoiner", name);
-    context->Profiler = Context_->Profiler.WithTag("state_joiner", name);
+    context->Profiler = Context_->Profiler.WithTag("state_joiner", name.Underlying());
     // The joiner's TTL cache is keyed by this client name, so it never collides with the
     // owning computation's own state cache.
     if (Context_->StateCache) {
@@ -480,13 +487,13 @@ TJobStateClientContextPtr TJobStateManager::CreateStateJoinerClientContext(
     return context;
 }
 
-TJobStateClientContextPtr TJobStateManager::CreateStateClientContext(const std::string& name) const
+TJobStateClientContextPtr TJobStateManager::CreateStateClientContext(const TStateName& name) const
 {
     auto context = New<TJobStateClientContext>();
     context->ComputationId = Context_->ComputationId;
     context->KeySchema = Context_->KeySchema;
     context->Logger = Context_->Logger.WithTag("State", name);
-    context->Profiler = Context_->Profiler.WithTag("state", name);
+    context->Profiler = Context_->Profiler.WithTag("state", name.Underlying());
     if (Context_->StateCache) {
         context->StateCache = Context_->StateCache->WithName(name);
     }
@@ -497,7 +504,7 @@ TJobStateClientContextPtr TJobStateManager::CreateStateClientContext(const std::
     return context;
 }
 
-TDynamicStateSpecPtr TJobStateManager::GetDynamicSpec(const std::string& path) const
+TDynamicStateSpecPtr TJobStateManager::GetDynamicSpec(const TStateName& path) const
 {
     auto it = DynamicSpec_->FormatOverrides.find(path);
     if (it == DynamicSpec_->FormatOverrides.end()) {
@@ -513,7 +520,7 @@ TDynamicStateSpecPtr TJobStateManager::GetDynamicSpec(const std::string& path) c
 
 TJobInitContext::TJobInitContext(
     TJobStateManagerPtr stateManager,
-    std::string prefix,
+    TStateName prefix,
     TAsyncProcessorManagerPtr asyncProcessorManager)
     : StateManager_(std::move(stateManager))
     , Prefix_(std::move(prefix))
@@ -523,6 +530,13 @@ TJobInitContext::TJobInitContext(
 TFuture<IMutableStateKeyProviderPtr> TJobInitContext::CreateMutableStateKeyProvider(std::function<IStateHolderPtr()> ctor) const
 {
     return StateManager_->CreateMutableStateKeyProvider(GetPrefix(), std::move(ctor));
+}
+
+TFuture<IMutableStateKeyProviderPtr> TJobInitContext::CreateMutableStateKeyProviderWithOptions(
+    std::function<IStateHolderPtr()> ctor,
+    TMutableStateKeyClientOptions options) const
+{
+    return StateManager_->CreateMutableStateKeyProvider(GetPrefix(), std::move(ctor), options);
 }
 
 TFuture<IJoinedStateKeyProviderPtr> TJobInitContext::CreateJoinedStateKeyProvider(std::function<IStateHolderPtr()> ctor) const
@@ -554,17 +568,17 @@ void TJobInitContext::RegisterAsyncProcessor(TAsyncProcessorDescriptorPtr descri
     AsyncProcessorManager_->Register(std::move(descriptor));
 }
 
-const std::string& TJobInitContext::GetPrefix() const
+const TStateName& TJobInitContext::GetPrefix() const
 {
     return Prefix_;
 }
 
-IExternalStateManagerPtr TJobInitContext::GetExternalStateManagerOrThrow(const std::string& name) const
+IExternalStateManagerPtr TJobInitContext::GetExternalStateManagerOrThrow(const TStateName& name) const
 {
     return StateManager_->GetExternalStateManagerOrThrow(name);
 }
 
-IExternalStateJoinerPtr TJobInitContext::GetExternalStateJoinerOrThrow(const std::string& name) const
+IExternalStateJoinerPtr TJobInitContext::GetExternalStateJoinerOrThrow(const TStateName& name) const
 {
     return StateManager_->GetExternalStateJoinerOrThrow(name);
 }
@@ -573,7 +587,7 @@ IExternalStateJoinerPtr TJobInitContext::GetExternalStateJoinerOrThrow(const std
 
 TKeyInitContext::TKeyInitContext(
     TJobStateManagerPtr stateManager,
-    std::string prefix,
+    TStateName prefix,
     TKey key)
     : StateManager_(std::move(stateManager))
     , Prefix_(std::move(prefix))
@@ -590,7 +604,7 @@ IInitContextPtr TKeyInitContext::WithPrefix(TStringBuf prefix) const
     return New<TKeyInitContext>(StateManager_, ExtendStateNamePrefix(Prefix_, prefix), Key_);
 }
 
-const std::string& TKeyInitContext::GetPrefix() const
+const TStateName& TKeyInitContext::GetPrefix() const
 {
     return Prefix_;
 }
@@ -599,7 +613,7 @@ const std::string& TKeyInitContext::GetPrefix() const
 
 TPartitionInitContext::TPartitionInitContext(
     TJobStateManagerPtr stateManager,
-    std::string prefix)
+    TStateName prefix)
     : StateManager_(std::move(stateManager))
     , Prefix_(std::move(prefix))
 { }
@@ -614,7 +628,7 @@ IInitContextPtr TPartitionInitContext::WithPrefix(TStringBuf prefix) const
     return New<TPartitionInitContext>(StateManager_, ExtendStateNamePrefix(Prefix_, prefix));
 }
 
-const std::string& TPartitionInitContext::GetPrefix() const
+const TStateName& TPartitionInitContext::GetPrefix() const
 {
     return Prefix_;
 }

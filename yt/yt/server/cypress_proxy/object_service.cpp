@@ -211,16 +211,18 @@ private:
             THashMap<TThrottlerId, std::optional<double>> newTotalLimits;
             for (const auto& [name, descriptor] : userDirectory->GetNameOrAliasToUserDescriptor()) {
                 auto readKey = GetRequestQueueNameForKey({name, EUserWorkloadType::Read});
+                auto readThrottlerId = GetDistributedWeightThrottlerId(readKey);
                 std::optional<double> limit = descriptor->ReadRequestRateLimit
                     ? std::optional(static_cast<double>(*descriptor->ReadRequestRateLimit))
                     : std::nullopt;
-                EmplaceOrCrash(newTotalLimits, std::move(readKey), limit);
+                EmplaceOrCrash(newTotalLimits, std::move(readThrottlerId), limit);
 
                 auto writeKey = GetRequestQueueNameForKey({name, EUserWorkloadType::Write});
+                auto writeThrottlerId = GetDistributedWeightThrottlerId(writeKey);
                 limit = descriptor->WriteRequestRateLimit
                     ? std::optional(static_cast<double>(*descriptor->WriteRequestRateLimit))
                     : std::nullopt;
-                EmplaceOrCrash(newTotalLimits, std::move(writeKey), limit);
+                EmplaceOrCrash(newTotalLimits, std::move(writeThrottlerId), limit);
             }
 
             Owner_->ThrottlerFactory_->UpdateTotalLimits(newTotalLimits);
@@ -837,7 +839,8 @@ private:
         const auto& attributes = error.Attributes();
 
         auto rootstockPath = attributes.Find<NYPath::TYPath>("rootstock_path");
-        if (!rootstockPath.has_value()) {
+        // Keep "#id/@attr" intact when the master redirects at "#id".
+        if (!rootstockPath || rootstockPath->empty()) {
             return;
         }
 
@@ -919,9 +922,7 @@ private:
      *
      *  For Sequoia resolve result we have to rewrite target path because right
      *  now method resolution in YTree relies on request header containing
-     *  unresolved suffix as target path. Moreover, for the sake of futher
-     *  forwarding to master we are setting "allow_resolve_from_sequoia_object"
-     *  to |true|.
+     *  unresolved suffix as target path.
      */
     static void PatchRequestAfterResolve(
         TSubrequest* subrequest,
@@ -951,7 +952,6 @@ private:
                 newPath = "";
             });
 
-        SetAllowResolveFromSequoiaObject(&header, true);
         MaybeRewriteRequestTargetYPath(&header, newPath);
 
         // Otherwise there either were no prerequisite revisions,
@@ -982,7 +982,10 @@ private:
         YT_ASSERT(subrequest->RequestHeader.has_value());
 
         auto& header = *subrequest->RequestHeader;
-        SetAllowResolveFromSequoiaObject(&header, true);
+        const auto* cypressResolveResult = std::get_if<TCypressResolveResult>(&resolveResult);
+        SetAllowResolveFromSequoiaObject(
+            &header,
+            subrequest->IsResolved() || (cypressResolveResult && cypressResolveResult->LookupSequoiaObjectById));
         if (payload.EffectiveAcl.has_value()) {
             SetSequoiaNodeEffectiveAcl(&header, *payload.EffectiveAcl);
         }

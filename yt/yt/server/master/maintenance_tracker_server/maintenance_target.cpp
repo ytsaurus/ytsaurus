@@ -3,6 +3,7 @@
 #include <yt/yt/server/master/cell_master/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NMaintenanceTrackerServer {
 
@@ -82,6 +83,7 @@ void TNontemplateMaintenanceTargetBase::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TNontemplateMaintenanceTargetBase);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TNontemplateMaintenanceTargetBase);
 
 ////////////////////////////////////////////////////////////////////////////////
 

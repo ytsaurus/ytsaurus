@@ -217,6 +217,15 @@ void MergeMin(std::optional<T>* current, const std::optional<T>& other)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TInflightMetricsPtr MakeCompletedInflightMetrics()
+{
+    auto metrics = New<TInflightMetrics>();
+    ForEachLifecycleMetric(metrics.Get(), [] (auto& metric) {
+        metric = 0;
+    });
+    return metrics;
+}
+
 TStreamTraverseDataPtr MakeCompletedStreamTraverseData(
     i64 epoch,
     TSystemTimestamp systemWatermark,
@@ -227,10 +236,7 @@ TStreamTraverseDataPtr MakeCompletedStreamTraverseData(
     streamTraverseData->State = EStreamState::Completed;
     streamTraverseData->SystemWatermark = systemWatermark;
     streamTraverseData->EventWatermark = eventWatermark;
-    streamTraverseData->InflightMetrics->Count = 0;
-    ForEachLifecycleMetric(streamTraverseData->InflightMetrics.Get(), [] (auto& metric) {
-        metric = 0;
-    });
+    streamTraverseData->InflightMetrics = MakeCompletedInflightMetrics();
     return streamTraverseData;
 }
 

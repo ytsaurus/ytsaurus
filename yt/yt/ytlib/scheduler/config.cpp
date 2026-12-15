@@ -1571,7 +1571,10 @@ void TUserJobSpec::Register(TRegistrar registrar)
         }
 
         for (const auto& [variableName, _] : spec->Environment) {
-            NControllerAgent::ValidateEnvironmentVariableName(variableName);
+            // User job environments accept empty names because some clients emit them for unset options.
+            if (!variableName.empty()) {
+                NControllerAgent::ValidateEnvironmentVariableName(variableName);
+            }
         }
 
         for (const auto& [sidecarName, _] : spec->Sidecars) {
@@ -3277,6 +3280,22 @@ bool TOperationRuntimeParametersUpdate::IsAllowedForPoolManagers() const
     }
 
     return true;
+}
+
+std::optional<THashSet<std::string>> TOperationRuntimeParametersUpdate::ComputePoolTreeIdsForPermissionValidation() const
+{
+    YT_VERIFY(IsAllowedForPoolManagers());
+
+    if (Weight || SchedulingTagFilter || ControllerAgentTag || SchedulingOptionsPerPoolTree.empty()) {
+        return std::nullopt;
+    }
+
+    THashSet<std::string> treeIds;
+    treeIds.reserve(SchedulingOptionsPerPoolTree.size());
+    for (const auto& [treeId, _] : SchedulingOptionsPerPoolTree) {
+        treeIds.insert(treeId);
+    }
+    return treeIds;
 }
 
 EPermissionSet TOperationRuntimeParametersUpdate::GetRequiredPermissions() const

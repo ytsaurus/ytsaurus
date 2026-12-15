@@ -5,6 +5,7 @@
 #include <yt/yt/flow/extensions/ydb/cpp/writer.h>
 
 #include <yt/yt/flow/library/cpp/resources/resource_base.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/library/profiling/solomon/registry.h>
 

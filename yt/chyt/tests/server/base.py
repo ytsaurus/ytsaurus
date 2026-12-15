@@ -369,14 +369,18 @@ class Clique(object):
         assert len(self.discovery_servers) > 0
         discovery_server = self.discovery_servers[0]
         group_id = self.get_group_id()
+        clique_id = self.get_clique_id()
         try:
             instances = ls(
                 "//sys/discovery_servers/{}/orchid/discovery_server/chyt/{}/@members"
                 .format(discovery_server, group_id),
-                attributes=["host", "http_port", "monitoring_port", "job_cookie", "pid"],
+                attributes=["host", "http_port", "monitoring_port", "job_cookie", "pid", "clique_id"],
                 verbose=False,
             )
-            return [instance for instance in instances if instance.attributes]
+            return [
+                instance for instance in instances
+                if instance.attributes.get("clique_id") == clique_id
+            ]
         except YtResponseError:
             return []
 
@@ -649,6 +653,7 @@ class Clique(object):
             full_response=False,
             timeout=None,
             headers=None,
+            query_id=None,
     ):
         host = instance.attributes["host"]
         port = instance.attributes["http_port"]
@@ -657,8 +662,9 @@ class Clique(object):
             host = "[::1]"
             proxies = {"no_proxy": "::1"}
 
-        query_id = parts_to_uuid(random.randint(0, 2 ** 64 - 1), (Clique.clique_index << 32) | Clique.query_index)
-        Clique.query_index += 1
+        if query_id is None:
+            query_id = parts_to_uuid(random.randint(0, 2 ** 64 - 1), (Clique.clique_index << 32) | Clique.query_index)
+            Clique.query_index += 1
 
         if headers is None:
             headers = {}
@@ -1057,6 +1063,15 @@ class ClickHouseTestBase(YTEnvSetup):
 
         # We need to inject cluster_connection into yson config.
         Clique.base_config = get_clickhouse_server_config()
+        trace_writer = Clique.base_config["logging"]["writers"].get("trace")
+        if trace_writer is not None:
+            trace_writer.update(
+                file_name=trace_writer["file_name"] + ".zst",
+                enable_compression=True,
+                compression_method="zstd",
+                compression_level=1,
+            )
+
         # COMPAT(max42): see get_clickhouse_server_config() compats.
         Clique.base_config["clickhouse"] = Clique.base_config["engine"]
         del Clique.base_config["engine"]

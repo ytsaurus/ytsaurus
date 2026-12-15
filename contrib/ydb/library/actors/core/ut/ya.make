@@ -12,6 +12,7 @@ ELSE()
 ENDIF()
 
 PEERDIR(
+    contrib/ydb/library/actors/async
     contrib/ydb/library/actors/interconnect
     contrib/ydb/library/actors/struct_log
     contrib/ydb/library/actors/testlib

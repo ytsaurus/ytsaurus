@@ -37,6 +37,8 @@
 
 #include <yt/yt/core/logging/log_manager.h>
 
+#include <yt/yt/core/misc/absolute_normalized_path.h>
+#include <yt/yt/core/misc/collection_helpers.h>
 #include <yt/yt/core/misc/fs.h>
 #include <yt/yt/core/misc/proc.h>
 
@@ -616,14 +618,15 @@ public:
         TWeakPtr<IJobProxyEnvironment> jobProxy,
         std::function<void(TError)> failedSidecarCallback,
         IPortoExecutorPtr portoExecutor,
-        std::string jobProxyContainerPath)
+        const TRootFS& rootFS)
         : TSidecarEnvironmentBase(std::move(name), std::move(spec), std::move(jobProxy), std::move(failedSidecarCallback))
         , Invoker_(GetCurrentInvoker())
-        , CurrentWorkDirectory_(jobProxyContainerPath + "/" + GetSandboxRelPath(ESandboxKind::User))
         , Launcher_(CreatePortoInstanceLauncher(Name_, std::move(portoExecutor)))
     {
-        Launcher_->SetCwd(CurrentWorkDirectory_);
-        Launcher_->SetBinds(MakePrivateDirectoryMaskBinds(jobProxyContainerPath));
+        YT_VERIFY(!rootFS.RootPath.empty());
+        Launcher_->SetRoot(rootFS);
+        Launcher_->SetBinds(MakePrivateDirectoryMaskBinds("/slot"));
+        Launcher_->SetCwd(NFS::CombinePaths("/slot", GetSandboxRelPath(ESandboxKind::User)));
     }
 
     TFuture<void> StartSidecar() final
@@ -680,7 +683,6 @@ private:
     TAsyncReaderWriterLock InstanceLock_;
     bool ShutdownStarted_ = false;
     IInstancePtr Instance_;
-    std::string CurrentWorkDirectory_;
     IInstanceLauncherPtr Launcher_;
     TFuture<void> SidecarFinished_;
     TFutureCallbackCookie FutureSidecarFinishedCallbackCookie_;
@@ -753,7 +755,7 @@ public:
     TPortoJobProxyEnvironment(
         TPortoJobEnvironmentConfigPtr config,
         IInvokerPtr invoker,
-        std::string jobProxyContainerPath,
+        THashMap<std::string, TAbsoluteNormalizedPath> sidecarRootPaths,
         std::function<void(TError)> failedSidecarCallback)
         : Config_(std::move(config))
         , PortoExecutor_(CreatePortoExecutor(Config_->PortoExecutor, "environ"))
@@ -761,7 +763,7 @@ public:
         , ResourceTracker_(New<TPortoResourceTracker>(Self_, ResourceUsageUpdatePeriod))
         , SlotContainerName_(*Self_->GetParentName())
         , Invoker_(std::move(invoker))
-        , JobProxyContainerPath_(jobProxyContainerPath)
+        , SidecarRootPaths_(std::move(sidecarRootPaths))
         , FailedSidecarCallback_(std::move(failedSidecarCallback))
     {
         PortoExecutor_->SubscribeFailed(BIND_NO_PROPAGATE(&TPortoJobProxyEnvironment::OnFatalError, MakeWeak(this)));
@@ -847,13 +849,25 @@ public:
             auto sidecarSpec = New<TSidecarJobSpec>();
             FromProto(sidecarSpec.Get(), sidecar);
 
+            TRootFS rootFS{
+                .RootPath = GetOrCrash(SidecarRootPaths_, name).Path().string(),
+                .IsRootReadOnly = false,
+            };
+            for (const auto& bind : Config_->TestSidecarBinds) {
+                rootFS.Binds.push_back(TBind{
+                    .SourcePath = bind->ExternalPath,
+                    .TargetPath = bind->InternalPath,
+                    .ReadOnly = bind->ReadOnly,
+                });
+            }
+
             auto newSidecar = New<TPortoSidecarEnvironment>(
                 Format("%v/sd-%v-%v", SlotContainerName_, RunningSidecars_.size(), name),
                 sidecarSpec,
                 MakeWeak(this),
                 FailedSidecarCallback_,
                 PortoExecutor_,
-                JobProxyContainerPath_);
+                rootFS);
 
             futures.push_back(std::move(newSidecar->StartSidecar()));
             RunningSidecars_.push_back(std::move(newSidecar));
@@ -896,7 +910,7 @@ private:
     const TPortoResourceTrackerPtr ResourceTracker_;
     const std::string SlotContainerName_;
     const IInvokerPtr Invoker_;
-    const std::string JobProxyContainerPath_;
+    const THashMap<std::string, TAbsoluteNormalizedPath> SidecarRootPaths_;
 
     std::function<void(TError)> FailedSidecarCallback_;
 
@@ -1714,20 +1728,23 @@ DEFINE_REFCOUNTED_TYPE(TCriJobProxyEnvironment)
 IJobProxyEnvironmentPtr CreateJobProxyEnvironment(
     const TJobProxyInternalConfigPtr& config,
     IInvokerPtr invoker,
-    const std::string& jobProxyPreparationPath,
     const std::string& jobProxySlotPath,
     std::function<void(TError)> failedSidecarCallback)
 {
-    Y_UNUSED(jobProxyPreparationPath);
-
     switch (config->JobEnvironment.GetType()) {
 #ifdef _linux_
-        case EJobEnvironmentType::Porto:
+        case EJobEnvironmentType::Porto: {
+            THashMap<std::string, TAbsoluteNormalizedPath> sidecarRootPaths;
+            sidecarRootPaths.reserve(config->SidecarRootPaths.size());
+            for (const auto& [name, path] : config->SidecarRootPaths) {
+                EmplaceOrCrash(sidecarRootPaths, name, TAbsoluteNormalizedPath(path));
+            }
             return New<TPortoJobProxyEnvironment>(
                 config->JobEnvironment.GetConcrete<TPortoJobEnvironmentConfig>(),
                 invoker,
-                jobProxyPreparationPath,
+                std::move(sidecarRootPaths),
                 failedSidecarCallback);
+        }
 #endif
 
         case EJobEnvironmentType::Simple:

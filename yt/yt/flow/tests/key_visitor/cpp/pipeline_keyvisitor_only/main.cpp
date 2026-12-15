@@ -3,7 +3,6 @@
 #include <yt/yt/flow/library/cpp/computation/transform_computation.h>
 
 #include <yt/yt/flow/library/cpp/common/key.h>
-#include <yt/yt/flow/library/cpp/common/payload.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 #include <yt/yt/flow/library/cpp/common/yson_message.h>
@@ -75,22 +74,18 @@ public:
         const TVisit& visit,
         IOutputCollectorPtr output) override
     {
-        auto state = StateClient_.GetState(visit.Key);
-        if (state.IsEmpty()) {
-            return;
-        }
-        const auto payload = state->GetColumnValue<std::optional<std::string>>("payload").value_or(std::string{});
-        const auto newVisitIndex = state->GetColumnValue<std::optional<i64>>("visit_index").value_or(0) + 1;
-        TPayloadBuilder builder(state->Schema);
-        builder.Set(payload, "payload");
-        builder.Set(newVisitIndex, "visit_index");
-        state->Payload = builder.Finish();
-
-        auto ysonKey = ConvertToYsonKey<TKeyMessage>(visit.Key);
         auto outputMessage = New<TVisitMessage>();
-        outputMessage->Key = ysonKey->Key;
-        outputMessage->Payload = payload;
-        outputMessage->VisitIndex = newVisitIndex;
+        outputMessage->Key = ConvertToYsonKey<TKeyMessage>(visit.Key)->Key;
+        auto state = StateClient_.GetState(visit.Key);
+        if (!state.IsEmpty()) {
+            auto payload = state->GetColumnValue<std::optional<std::string>>("payload");
+            if (!payload) {
+                state->SetColumnValue("payload", "");
+            }
+            outputMessage->Payload = std::move(payload).value_or(std::string{});
+            outputMessage->VisitIndex = state->GetColumnValue<std::optional<i64>>("visit_index").value_or(0) + 1;
+            state->SetColumnValue("visit_index", outputMessage->VisitIndex);
+        }
         output->AddMessage(ConvertToMessage(outputMessage));
     }
 

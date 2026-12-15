@@ -45,7 +45,9 @@ target_link_libraries(yt-flow-tests-test_compact_output_store PUBLIC
   common-unittests-mock
   library-cpp-computation
   library-cpp-misc
+  library-cpp-pipeline_tables
   library-cpp-tables
+  tables-tests-lib
 )
 
 target_allocator(yt-flow-tests-test_compact_output_store

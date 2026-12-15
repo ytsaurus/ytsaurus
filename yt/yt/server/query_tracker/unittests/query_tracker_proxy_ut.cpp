@@ -133,6 +133,12 @@ public:
             .WillOnce(Return(MakeFuture((ITransactionPtr)MockTransaction)));
     }
 
+    void ExpectUserExists()
+    {
+        EXPECT_CALL(*MockClient, GetNode(TYPath("//sys/users/user/@member_of_closure"), _))
+            .WillOnce(Return(MakeFuture(EmptyList)));
+    }
+
     void ExpectAcosExist(const std::vector<std::string>& acos)
     {
         for (const auto& aco : acos) {
@@ -146,6 +152,19 @@ public:
     TIntrusivePtr<TStrictMockTransaction> MockTransaction;
     TQueryTrackerProxyPtr Proxy;
 };
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TQueryTrackerAccessControlTest, MissingUserWithAco)
+{
+    auto client = New<TStrictMockClient>();
+    EXPECT_CALL(*client, GetNode(TYPath("//sys/users/user/@member_of_closure"), _))
+        .WillOnce(Return(MakeFuture<TYsonString>(TError(NYTree::EErrorCode::ResolveError, "No such user"))));
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        CheckAccessControl("user", ConvertToYsonString(std::vector<std::string>{"aco"}), client, EPermission::Use, AdminsGroup),
+        "request access to an access control object (ACO)");
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -224,6 +243,7 @@ TEST_F(TQueryTrackerProxyTest, StartDraftQuery)
     EXPECT_CALL(*MockTransaction, WriteRows(TYPath("//sys/query_tracker/search_meta"), _, _, _, _));
     EXPECT_CALL(*MockTransaction, Commit(_)).WillOnce(Return(MakeFuture(TTransactionCommitResult{})));
 
+    ExpectUserExists();
     ExpectAcosExist({"aco1", "aco2"});
 
     auto queryId = TQueryId::Create();
@@ -236,6 +256,30 @@ TEST_F(TQueryTrackerProxyTest, StartDraftQuery)
             .AccessControlObjects = std::vector<std::string>{"aco1", "aco2"},
         },
         "user");
+}
+
+TEST_F(TQueryTrackerProxyTest, StartQueryWithoutAcoDoesNotRequireUser)
+{
+    EXPECT_CALL(*MockTransaction, WriteRows(_, _, _, _, _)).Times(AnyNumber());
+    EXPECT_CALL(*MockTransaction, Commit(_)).WillOnce(Return(MakeFuture(TTransactionCommitResult{})));
+
+    auto queryId = TQueryId::Create();
+    EXPECT_EQ(Proxy->StartQuery(queryId, EQueryEngine::Mock, "query", TStartQueryOptions{}, "missing_user"), queryId);
+}
+
+TEST_F(TQueryTrackerProxyTest, StartQueryWithAcoRequiresUser)
+{
+    EXPECT_CALL(*MockClient, GetNode(TYPath("//sys/users/user/@member_of_closure"), _))
+        .WillOnce(Return(MakeFuture<TYsonString>(TError(NYTree::EErrorCode::ResolveError, "No such user"))));
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        Proxy->StartQuery(
+            TQueryId::Create(),
+            EQueryEngine::Mock,
+            "query",
+            TStartQueryOptions{.AccessControlObjects = std::vector<std::string>{"aco"}},
+            "user"),
+        "request access to an access control object (ACO)");
 }
 
 TEST_F(TQueryTrackerProxyTest, StartQueryWithMutationId)
@@ -334,6 +378,7 @@ TEST_F(TQueryTrackerProxyTest, AlterAnnotationAndAcoInFinishedQuery)
     EXPECT_CALL(*MockTransaction, WriteRows(TYPath("//sys/query_tracker/search_meta"), _, _, _, _));
     EXPECT_CALL(*MockTransaction, Commit(_)).WillOnce(Return(MakeFuture(TTransactionCommitResult{})));
 
+    ExpectUserExists();
     ExpectAcosExist({"aco2", "aco3"});
 
     Proxy->AlterQuery(
@@ -423,6 +468,7 @@ TEST_F(TQueryTrackerProxyTest, AlterAcoInFinishedQuery)
     EXPECT_CALL(*MockTransaction, WriteRows(TYPath("//sys/query_tracker/search_meta"), _, _, _, _));
     EXPECT_CALL(*MockTransaction, Commit(_)).WillOnce(Return(MakeFuture(TTransactionCommitResult{})));
 
+    ExpectUserExists();
     ExpectAcosExist({"aco2", "aco3"});
 
     Proxy->AlterQuery(
@@ -550,9 +596,10 @@ TEST_F(TListQueryTrackerProxyTest, ListQueries)
     ASSERT_TRUE(result.Incomplete);
 }
 
-TEST_F(TListQueryTrackerProxyTest, ListQueriesWithoutAco)
+TEST_F(TListQueryTrackerProxyTest, ListQueriesWithoutUser)
 {
-    ExpectListQueriesGetAcoCalls(/*everyoneAcoExists*/ false);
+    EXPECT_CALL(*MockClient, GetNode(TYPath("//sys/users/user/@member_of_closure"), _))
+        .WillOnce(Return(MakeFuture<TYsonString>(TError(NYTree::EErrorCode::ResolveError, "No such user"))));
 
     TQueryId queryId[4];
     i64 startTime[4];

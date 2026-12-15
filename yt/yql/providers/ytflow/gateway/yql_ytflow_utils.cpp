@@ -196,14 +196,6 @@ NYT::TNode MakeOperationDescription(
     description["yql_pipeline_path"] = absolutePipelinePath;
     description["yql_pipeline_cluster"] = clusterRealName;
 
-    NYT::TNode& pipelineUrlNode = description["yql_pipeline_url"];
-    pipelineUrlNode = NYT::Format(
-        "/%v/flows/graph?path=%v",
-        clusterRealName,
-        config.GetPipelinePath());
-
-    pipelineUrlNode.Attributes()["_type_tag"] = "url";
-
     // TODO(ngc224): rewrite into pure Url option, for now it's not supported by UI
     if (auto url = operationOptions.Url;
         url && operationOptions.Id

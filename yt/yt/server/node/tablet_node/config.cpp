@@ -319,6 +319,10 @@ void TGlobalStoresUpdateThrottlerConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("enable", &TThis::Enable)
         .Default(false);
+    registrar.Parameter("enable_flush", &TThis::EnableFlush)
+        .Default(false);
+    registrar.Parameter("enable_sweep", &TThis::EnableSweep)
+        .Default(false);
     registrar.Parameter("rpc_timeout", &TThis::RpcTimeout)
         .Default(TDuration::Minutes(1));
     registrar.Parameter("no_such_method_backoff_time", &TThis::NoSuchMethodBackoffTime)
@@ -640,7 +644,7 @@ void TSmoothMovementTrackerDynamicConfig::Register(TRegistrar registrar)
 void TRowCacheControllerDynamicConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("enabled", &TThis::Enabled)
-        .Default(false);
+        .Default(true);
     registrar.Parameter("period", &TThis::Period)
         .Default(TDuration::Minutes(2));
     registrar.Parameter("memory_limit_gap_in_bytes", &TThis::MemoryLimitGapInBytes)

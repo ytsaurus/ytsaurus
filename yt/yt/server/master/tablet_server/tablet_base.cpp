@@ -15,6 +15,7 @@
 #include <yt/yt/server/master/cell_master/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NTabletServer {
 
@@ -87,6 +88,7 @@ void TTabletServant::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TTabletServant);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTabletServant);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -109,8 +111,6 @@ void TTabletBase::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(13, TabletErrorCount_);
     PHOENIX_REGISTER_FIELD(14, NodeAvenueEndpointId_);
 }
-
-PHOENIX_DEFINE_TYPE(TTabletBase);
 
 ETabletState TTabletBase::GetState() const
 {
@@ -473,6 +473,9 @@ void TTabletBase::CheckInvariants(NCellMaster::TBootstrap* bootstrap) const
         YT_VERIFY(AuxiliaryServant().GetState() == ETabletState::Unmounted);
     }
 }
+
+PHOENIX_DEFINE_TYPE(TTabletBase);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTabletBase);
 
 ////////////////////////////////////////////////////////////////////////////////
 

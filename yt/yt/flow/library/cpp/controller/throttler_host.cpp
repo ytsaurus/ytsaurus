@@ -4,12 +4,12 @@
 
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
+#include <yt/yt/flow/library/cpp/distributed_throttler/adaptive/controller.h>
+
 #include <yt/yt/flow/library/cpp/distributed_throttler/config.h>
 #include <yt/yt/flow/library/cpp/distributed_throttler/server.h>
 
-#include <yt/yt/core/concurrency/config.h>
-
-#include <yt/yt/client/ypath/rich.h>
+#include <mutex>
 
 namespace NYT::NFlow::NController {
 
@@ -20,10 +20,15 @@ using namespace NDistributedThrottler;
 namespace {
 
 TDistributedThrottlerServiceConfigPtr BuildServiceConfig(
-    const TDynamicPipelineSpecPtr& dynamicSpec)
+    const TDynamicPipelineSpecPtr& dynamicSpec,
+    THashMap<NDistributedThrottler::TThrottlerId, TDynamicThrottlerSpecPtr>* adaptiveSpecs)
 {
     auto config = New<TDistributedThrottlerServiceConfig>();
     for (const auto& [name, throttlerSpec] : dynamicSpec->Throttlers) {
+        if (throttlerSpec->Mode == EThrottlerMode::Adaptive) {
+            adaptiveSpecs->emplace(name.Underlying(), throttlerSpec);
+            continue;
+        }
         auto bucketConfig = New<TDistributedThrottlerBucketConfig>();
         bucketConfig->Throttler = throttlerSpec->BuildThroughputConfig();
         bucketConfig->ClassWeights = throttlerSpec->BuildClassWeights();
@@ -49,16 +54,22 @@ public:
         IInvokerPtr invoker,
         NLogging::TLogger logger,
         NProfiling::TProfiler profiler)
-        : Service_(CreateDistributedThrottlerService(
+        : AdaptiveController_(New<TAdaptiveThrottlerController>(invoker))
+        , Service_(CreateDistributedThrottlerServiceWithAdaptiveController(
             New<TDistributedThrottlerServiceConfig>(),
             std::move(invoker),
             std::move(logger),
-            std::move(profiler)))
+            std::move(profiler),
+            AdaptiveController_))
     { }
 
     void Reconfigure(const TDynamicPipelineSpecPtr& dynamicSpec) override
     {
-        Service_->Reconfigure(BuildServiceConfig(dynamicSpec));
+        THashMap<NDistributedThrottler::TThrottlerId, TDynamicThrottlerSpecPtr> adaptiveSpecs;
+        auto config = BuildServiceConfig(dynamicSpec, &adaptiveSpecs);
+        std::lock_guard guard(Mutex_);
+        AdaptiveController_->Reconfigure(adaptiveSpecs);
+        Service_->Reconfigure(std::move(config));
     }
 
     NRpc::IServicePtr GetRpcService() override
@@ -67,7 +78,10 @@ public:
     }
 
 private:
+    const TAdaptiveThrottlerControllerPtr AdaptiveController_;
     const IDistributedThrottlerServicePtr Service_;
+
+    std::mutex Mutex_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

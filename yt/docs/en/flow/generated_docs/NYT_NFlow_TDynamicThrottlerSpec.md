@@ -9,15 +9,18 @@ Dynamic settings of a named distributed throttler.
 || **Parameter** | **Description** ||
 || `mode` | **Type**: [NYT::NFlow::EThrottlerMode](./all_yson_structs#NYT_NFlow_EThrottlerMode)
 **Default value**: `prefetching`
-Throttler implementation. Defaults to prefetching. ||
+Throttler implementation. Defaults to prefetching. Adaptive divides each quota class’s rate among active partitions according to the quota used per second of job priority progress and their relative lag. ||
+|| `adaptive` | **Type**: `NYT::TIntrusivePtr<`[NYT::NFlow::TAdaptiveThrottlerConfig](./all_yson_structs#NYT_NFlow_TAdaptiveThrottlerConfig)`>`
+**Default value**: `{}`
+Settings for the Adaptive throttler. ||
 || `limit` | **Type**: `std::optional<double>`
-Average quota issuance rate in units per second. `none` means `unlimited`. ||
+Average quota rate in units per second. An unset limit disables throttling in Prefetching mode. In Adaptive mode, set a finite nonnegative `limit` or enable `use_class_weights_as_limit` to use the sum of the declared class weights. In either case, the rate multiplied by `adaptive.local_bucket_period` in seconds must be less than `2^63`. Zero blocks admissions. ||
 || `period` | **Type**: [TDuration](./all_yson_structs#TDuration)
 **Default value**: `10s`
-Averaging period for the average rate in the [token bucket](https://en.wikipedia.org/wiki/Token_bucket) algorithm: over `period`, the bucket is replenished to the volume of `limit * period` units. The same volume is the maximum possible burst. ||
+Prefetching server bucket period. Its capacity is the rate multiplied by this period. Defaults to ten seconds. ||
 || `request_period` | **Type**: [TDuration](./all_yson_structs#TDuration)
 **Default value**: `5s`
-Target interval between client requests to the controller (the prefetch size adjusts to this interval). ||
+`prefetching` only: target interval between client quota-prefetch requests. ||
 || `retrying_channel` | **Type**: `NYT::TIntrusivePtr<`[NYT::NRpc::TRetryingChannelConfig](./all_yson_structs#NYT_NRpc_TRetryingChannelConfig)`>`
 **Default value**:
 
@@ -28,20 +31,20 @@ Target interval between client requests to the controller (the prefetch size adj
     "retry_timeout" = 600000;
 }
 ```
-Retry parameters for requests to the throttler service. The defaults are designed to survive a controller leader change even if it takes a long time. ||
+RPC retry settings for transient errors and controller failover. ||
 || `rpc_timeout` | **Type**: [TDuration](./all_yson_structs#TDuration)
 **Default value**: `30s`
-Timeout for a single `RequestQuota` request. ||
+Timeout for a Prefetching quota request or an Adaptive heartbeat. ||
 || `throttle_timeout` | **Type**: [TDuration](./all_yson_structs#TDuration)
 **Default value**: `5m`
-Maximum quota wait for a Throttle call. Changes apply to subsequent calls. ||
+Maximum quota wait for a Throttle call in either mode. Changes apply to subsequent calls. ||
 || `classes` | **Type**: `THashMap<`[NYT::NFlow::TQuotaClassId](./all_yson_structs#NYT_NFlow_TQuotaClassId)`, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicThrottlerClassSpec](./all_yson_structs#NYT_NFlow_TDynamicThrottlerClassSpec)`>>`
 **Default value**: `{}`
-Named weighted quota classes. Keys must match `[0-9A-Za-z_-]+`. Backlogged classes share bandwidth in proportion to their weights and idle shares are redistributed. ||
+Named weighted quota classes. Keys must match `[0-9A-Za-z_-]+`. Active classes share the total rate by weight. In Adaptive mode, a worker’s spare capacity becomes available to other workers when its grant decreases or expires. Computations without a class use the reserved `default` class with weight 1. ||
 || `max_grant_amount` | **Type**: `std::optional<long>`
-Maximum server scheduling chunk in absolute quota units. It bounds the delay before active classes are reconsidered. If unset, a single request is granted whole, so it holds the token bucket for its entire prefetch window and delays every other class by that long. ||
+`prefetching` only: maximum quota chunk granted by the server in one scheduler step. ||
 || `use_class_weights_as_limit` | **Type**: `bool`
 **Default value**: `false`
-Reads the class weights as absolute rates: the issuance rate becomes the sum of the declared class weights, so a backlogged class is served at its weight in units per second. Requires at least one class and is mutually exclusive with `limit`. The reserved `default` class is not part of the sum. ||
+Sets the issuance rate to the sum of the declared class weights. Requires at least one class and is mutually exclusive with `limit`. The reserved `default` class is not part of the sum. ||
 |#
 

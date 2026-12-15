@@ -7,6 +7,7 @@
 #include "stores/compact_output_store.h"
 #include "stores/input_store.h"
 #include "stores/output_store.h"
+#include "stores/repair_reader.h"
 #include "stores/timer_page_catalogue.h"
 #include "stores/timer_store.h"
 
@@ -23,12 +24,14 @@
 #include <yt/yt/flow/library/cpp/misc/prefetch.h>
 #include <yt/yt/flow/library/cpp/misc/retryable_client.h>
 #include <yt/yt/flow/library/cpp/misc/retryable_transaction.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/flow/library/cpp/tables/compact_output_messages.h>
 #include <yt/yt/flow/library/cpp/tables/compact_partition_output_messages.h>
 #include <yt/yt/flow/library/cpp/tables/context.h>
+#include <yt/yt/flow/library/cpp/tables/failed_messages.h>
 #include <yt/yt/flow/library/cpp/tables/input_messages.h>
+#include <yt/yt/flow/library/cpp/tables/repaired_messages.h>
 #include <yt/yt/flow/library/cpp/tables/timer_pages.h>
 #include <yt/yt/flow/library/cpp/tables/timers.h>
 #include <yt/yt/flow/library/cpp/tables/transaction_manager.h>
@@ -56,6 +59,8 @@
 #include <yt/yt/flow/library/cpp/tables/partition_states.h>
 
 #include <yt/yt/flow/library/cpp/client/public.h>
+
+#include <yt/yt/core/concurrency/context_switch.h>
 
 #include <yt/yt/core/ytree/convert.h>
 
@@ -111,11 +116,12 @@ TComputationBase::TComputationBase(
         StandaloneThrottlerFactory_ = NDistributedThrottler::CreateWorkerThrottlerFactory(
             DynamicContext_->Throttlers,
             NRpc::CreateRoamingChannel(New<TControllerChannelProvider>(Context_->DistributedThrottlerControllerChannelProvider)));
-        JobThrottlerFactory_ = StandaloneThrottlerFactory_->CreateFactory(
+        JobThrottlerFactory_ = StandaloneThrottlerFactory_->CreateFactoryForComputation(
             ToString(Context_->Job->JobId),
             Context_->StatusProfiler->WithPrefix("/throttlers"),
             Logger.WithTag("Factory", "Throttler"),
-            Context_->Profiler.WithPrefix("/throttlers"));
+            Context_->Profiler.WithPrefix("/throttlers"),
+            std::string(Context_->Partition->ComputationId.Underlying()));
         JobThrottlerFactory_->SetQuotaClasses(GetDynamicSpec()->GetThrottlerQuotaClasses());
     }
 
@@ -153,7 +159,14 @@ void TComputationBase::SetInputTraverse(THashMap<TStreamId, TStreamTraverseDataP
 {
     YT_ASSERT_THREAD_AFFINITY_ANY();
 
-    PendingInputStreams_.Store(std::optional(std::move(inputStreams)));
+    PendingInputTraverse_.Store(std::move(inputStreams));
+}
+
+void TComputationBase::SetInputProgress(THashMap<TStreamId, TStreamProgressPtr> inputStreams)
+{
+    YT_ASSERT_THREAD_AFFINITY_ANY();
+
+    PendingInputProgress_.Store(std::move(inputStreams));
 }
 
 const TComputationContextPtr& TComputationBase::GetContext() const
@@ -235,11 +248,52 @@ NConcurrency::IThroughputThrottlerPtr TComputationBase::TryGetThrottler(const TT
     return JobThrottlerFactory_->TryGetClient(throttlerId.Underlying());
 }
 
-const THashMap<TStreamId, TStreamTraverseDataPtr>& TComputationBase::GetInputTraverse() const
+EStreamState TComputationBase::GetInputStreamState(const TStreamId& streamId) const
 {
     YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(GetContext()->SerializedInvoker);
-    YT_VERIFY(InputStreams_);
-    return *InputStreams_;
+    if (GetContext()->ProgressMode == EProgressMode::InflightWindows) {
+        const auto* input = InputProgress_.FindPtr(streamId);
+        return input && (*input)->Epoch == GetSpecGeneration() ? (*input)->State : EStreamState::Active;
+    }
+    const auto* input = InputTraverse_.FindPtr(streamId);
+    return input ? (*input)->State : EStreamState::Active;
+}
+
+TSystemTimestamp TComputationBase::GetInputStreamSystemWatermark(const TStreamId& streamId) const
+{
+    YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(GetContext()->SerializedInvoker);
+    if (GetContext()->ProgressMode == EProgressMode::InflightWindows) {
+        const auto* input = InputProgress_.FindPtr(streamId);
+        return input ? (*input)->SystemWatermark : ZeroSystemTimestamp;
+    }
+    const auto* input = InputTraverse_.FindPtr(streamId);
+    return input ? (*input)->SystemWatermark : ZeroSystemTimestamp;
+}
+
+TSystemTimestamp TComputationBase::GetInputSystemWatermark() const
+{
+    YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(GetContext()->SerializedInvoker);
+    auto watermark = InfinitySystemTimestamp;
+    const auto& inputs = GetSpec()->InputStreamIds;
+    for (const auto& streamId : inputs) {
+        watermark = std::min(watermark, GetInputStreamSystemWatermark(streamId));
+    }
+    return inputs.empty() ? ZeroSystemTimestamp : watermark;
+}
+
+bool TComputationBase::IsFinished(const THashMap<TStreamId, TInflightStreamTraverseDataPtr>& inflights) const
+{
+    for (const auto& streamId : GetSpec()->InputStreamIds) {
+        if (GetInputStreamState(streamId) != EStreamState::Completed) {
+            return false;
+        }
+    }
+    for (const auto& [_, inflight] : inflights) {
+        if (!inflight->Empty) {
+            return false;
+        }
+    }
+    return true;
 }
 
 EPartitionState TComputationBase::GetPartitionState() const
@@ -342,8 +396,11 @@ void TComputationBase::ApplyPendingStates()
     if (auto pending = PendingWatermarkState_.Exchange(nullptr)) {
         WatermarkState_ = std::move(pending);
     }
-    if (auto pending = PendingInputStreams_.Exchange(std::nullopt)) {
-        InputStreams_ = std::move(*pending);
+    if (auto pending = PendingInputTraverse_.Exchange(std::nullopt)) {
+        InputTraverse_ = std::move(*pending);
+    }
+    if (auto pending = PendingInputProgress_.Exchange(std::nullopt)) {
+        InputProgress_ = std::move(*pending);
     }
     if (auto pending = PendingDynamicContext_.Exchange(nullptr)) {
         EWatchReconfigure mask = EWatchReconfigure::Never;
@@ -390,7 +447,8 @@ bool TComputationBase::UpdateTraverse(
     TSystemTimestamp reportTime,
     TSystemTimestamp systemWatermark,
     const THashMap<TStreamId, TInflightStreamTraverseDataPtr>& inflights,
-    i64 iterationCycle)
+    i64 iterationCycle,
+    THashMap<TStreamId, TStreamProgressReportPtr>* streamReports)
 {
     YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(GetContext()->SerializedInvoker);
 
@@ -403,9 +461,23 @@ bool TComputationBase::UpdateTraverse(
     traverseData->ReportTime = reportTime;
     traverseData->IterationCycle = iterationCycle;
 
-    // Deep copy because traverseData->Streams will be mutated.
-    for (const auto& [streamId, streamTraverseData] : GetInputTraverse()) {
-        traverseData->Streams[streamId] = CloneYsonStruct(streamTraverseData);
+    if (GetContext()->ProgressMode == EProgressMode::InflightWindows) {
+        for (const auto& streamId : GetSpec()->InputStreamIds) {
+            auto stream = New<TStreamTraverseData>();
+            if (auto it = InputProgress_.find(streamId); it != InputProgress_.end()) {
+                const auto& progress = it->second;
+                stream->Epoch = progress->Epoch;
+                stream->State = progress->State;
+                stream->SystemWatermark = progress->SystemWatermark;
+                stream->EventWatermark = progress->EventWatermark;
+            }
+            traverseData->Streams.emplace(streamId, std::move(stream));
+        }
+    } else {
+        for (const auto& streamId : GetSpec()->InputStreamIds) {
+            const auto* input = InputTraverse_.FindPtr(streamId);
+            traverseData->Streams.emplace(streamId, input ? CloneYsonStruct(*input) : New<TStreamTraverseData>());
+        }
     }
 
     for (const auto& streamId : TopologicalStreamOrder_) {
@@ -446,8 +518,17 @@ bool TComputationBase::UpdateTraverse(
     }
 
     bool isFinished = true;
-    for (const auto& [streamId, streamTraverse] : traverseData->Streams) {
-        isFinished &= streamTraverse->State == EStreamState::Completed;
+    for (const auto& [streamId, stream] : traverseData->Streams) {
+        isFinished &= stream->State == EStreamState::Completed;
+        if (streamReports) {
+            auto report = New<TStreamProgressReport>();
+            report->State = stream->State;
+            report->SystemWatermark = stream->SystemWatermark;
+            report->EventWatermark = stream->EventWatermark;
+            report->InflightMetrics = stream->InflightMetrics;
+            report->MinTriggerTimestamp = stream->MinTriggerTimestamp;
+            streamReports->emplace(streamId, std::move(report));
+        }
     }
 
     YT_TLOG_INFO("Built traverse")
@@ -469,6 +550,7 @@ NTables::TTransactionManagerPtr TComputationBase::CreateTransactionManager() con
     transactionContext->Profiler = GetContext()->Profiler;
     transactionContext->LeaseId = Context_->Job->LeaseId;
     transactionContext->PartitionId = Context_->Partition->PartitionId;
+    transactionContext->ClockClusterTag = Context_->ClockClusterTag;
     transactionContext->DyntableLease = Context_->Job->DyntableLease;
     transactionContext->JobId = Context_->Job->JobId;
     transactionContext->StatusProfiler = Context_->StatusProfiler;
@@ -771,7 +853,23 @@ TComputationStatusPtr TUniversalComputationBase::GetStatus()
     if (GetParameters()->KeyCountPartitioning->Enable) {
         status->ObservedKeys = KeyCountObserver_.GetKeys();
     }
-    status->NodeTraverse = GetNodeTraverse();
+    bool refreshSourceHealth = false;
+    {
+        auto guard = Guard(InflightHistoryLock_);
+        status->InflightHistory.reserve(InflightHistory_.size());
+        for (const auto& sample : InflightHistory_) {
+            status->InflightHistory.push_back(sample.Point);
+        }
+        if (InflightHistory_.empty() && LatestInflightPoint_) {
+            status->InflightHistory.push_back(LatestInflightPoint_);
+        }
+        status->NodeTraverse = PublishedNodeTraverse_;
+        status->StreamReports = PublishedStreamReports_;
+        refreshSourceHealth = SourceHealthRefreshEnabled_ && !std::exchange(SourceHealthRefreshPending_, true);
+    }
+    if (refreshSourceHealth) {
+        GetContext()->SerializedInvoker->Invoke(BIND(&TUniversalComputationBase::RefreshSourceHealth, MakeWeak(this)));
+    }
     status->ProcessingObservation = ProcessingObservation_.Acquire();
     status->NonEmptyIterationCount = NonEmptyRunIterations_.load();
 
@@ -872,6 +970,132 @@ double TBlockedTimeAccountant::GetShare(const TSimpleEmaCounter& blocked) const
         : 0.0;
 }
 
+void TUniversalComputationBase::TrimInflightHistory(NTransactionClient::TTimestamp timestamp)
+{
+    auto guard = Guard(InflightHistoryLock_);
+    auto end = std::ranges::partition_point(InflightHistory_, [&] (const TInflightSample& sample) {
+        return sample.Point->CommitTimestamp <= timestamp;
+    });
+    InflightHistory_.erase(InflightHistory_.begin(), end);
+}
+
+void TUniversalComputationBase::RefreshSourceHealth()
+{
+    YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(GetContext()->SerializedInvoker);
+    NConcurrency::TForbidContextSwitchGuard noSwitch;
+    TStreamProgressReportPtr report;
+    TNodeTraverseDataPtr node;
+    {
+        auto guard = Guard(InflightHistoryLock_);
+        SourceHealthRefreshPending_ = false;
+        if (!SourceHealthRefreshEnabled_) {
+            return;
+        }
+        report = GetOrCrash(PublishedStreamReports_, *ActiveSourceStreamId_);
+        node = PublishedNodeTraverse_;
+    }
+
+    auto unavailableTimestamp = report->InflightMetrics->UnavailableTimestamp;
+    try {
+        ActiveSource_->RefreshUnavailableTimestamp(&unavailableTimestamp);
+    } catch (const std::exception& ex) {
+        YT_TLOG_WARNING("Failed to refresh source availability")
+            .With(TError(ex));
+
+        return;
+    }
+    if (report->InflightMetrics->UnavailableTimestamp == unavailableTimestamp) {
+        return;
+    }
+    auto updatedReport = CloneYsonStruct(report);
+    updatedReport->InflightMetrics->UnavailableTimestamp = unavailableTimestamp;
+
+    if (node) {
+        auto updatedNode = New<TNodeTraverseData>();
+        updatedNode->ReportTime = node->ReportTime;
+        updatedNode->IterationCycle = node->IterationCycle;
+        updatedNode->Streams = node->Streams;
+        auto& source = GetOrCrash(updatedNode->Streams, *ActiveSourceStreamId_);
+        source = CloneYsonStruct(source);
+        source->InflightMetrics = updatedReport->InflightMetrics;
+        node = std::move(updatedNode);
+    }
+
+    auto guard = Guard(InflightHistoryLock_);
+    GetOrCrash(PublishedStreamReports_, *ActiveSourceStreamId_) = std::move(updatedReport);
+    PublishedNodeTraverse_ = std::move(node);
+}
+
+void TUniversalComputationBase::CommitInitialSourceProgress()
+{
+    const auto& generator = GetSpec()->WatermarkStrategy->WatermarkGenerator;
+    if (GetContext()->ProgressMode == EProgressMode::InflightWindows && generator && generator->UnavailablePartitionGroups) {
+        // Fence the restored position before the first read can block.
+        const auto& manager = GetTransactionManager();
+        CommitTimestamp_ = WaitFor(manager->CommitTransactionWithTimestamp(manager->CreateTransaction(), NTables::EEmptyTransactionPolicy::ForceCommit))
+            .ValueOrThrow();
+    }
+}
+
+void TUniversalComputationBase::RecordInflightPoint(
+    THashMap<TStreamId, TStreamProgressReportPtr> streamReports,
+    TSystemTimestamp reportTime,
+    TSystemTimestamp outputSystemWatermark,
+    const THashMap<TStreamId, TInflightStreamTraverseDataPtr>& inflights)
+{
+    YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(GetContext()->SerializedInvoker);
+
+    auto node = GetNodeTraverse();
+    const auto commitTimestamp = std::exchange(CommitTimestamp_, std::nullopt);
+    TInflightPointPtr point;
+    if (commitTimestamp && *commitTimestamp != NTransactionClient::NullTimestamp) {
+        point = New<TInflightPoint>();
+        point->Epoch = GetSpecGeneration();
+        point->CommitTimestamp = *commitTimestamp;
+        for (const auto& [streamId, inflight] : inflights) {
+            auto& bounds = point->Bounds[streamId];
+            bounds.Empty = inflight->Empty;
+            bounds.Suspended = inflight->Suspended;
+            bounds.MinEventTimestamp = inflight->MinEventTimestamp;
+            auto systemLimit = reportTime;
+            if (GetSpec()->InputStreamIds.contains(streamId)) {
+                systemLimit = GetInputStreamSystemWatermark(streamId);
+                if (InputStore_) {
+                    systemLimit = std::min(systemLimit, InputStore_->GetSystemWatermark());
+                }
+            } else if (GetSpec()->OutputStreamIds.contains(streamId)) {
+                systemLimit = outputSystemWatermark;
+            }
+            bounds.MinSystemTimestamp = std::min(inflight->MinSystemTimestamp.value_or(systemLimit), systemLimit);
+        }
+
+        const auto& generator = GetSpec()->WatermarkStrategy->WatermarkGenerator;
+        if (ActiveSourceStreamId_ && generator) {
+            if (generator->IdlePartitions) {
+                point->IdleTimestamp = GetPartitionLastIdleTimestamp(node, GetSpec(), *ActiveSourceStreamId_);
+            }
+            point->UnavailableTimestamp = GetOrCrash(inflights, *ActiveSourceStreamId_)->InflightMetrics->UnavailableTimestamp;
+        }
+    }
+
+    auto guard = Guard(InflightHistoryLock_);
+    PublishedNodeTraverse_ = std::move(node);
+    PublishedStreamReports_ = std::move(streamReports);
+    const auto& generator = GetSpec()->WatermarkStrategy->WatermarkGenerator;
+    SourceHealthRefreshEnabled_ = point && ActiveSource_ && generator && generator->UnavailablePartitionGroups &&
+        GetContext()->ProgressMode == EProgressMode::InflightWindows;
+    const bool windowMode = GetContext()->ProgressMode == EProgressMode::InflightWindows;
+    if (commitTimestamp) {
+        if (!point || (windowMode && LatestInflightPoint_ && LatestInflightPoint_->Epoch != point->Epoch)) {
+            InflightHistory_.clear();
+        }
+        LatestInflightPoint_ = point;
+    }
+    if (point) {
+        AppendInflightSample(&InflightHistory_, std::move(point), /*thin*/ windowMode);
+    }
+}
+
 bool TUniversalComputationBase::UpdateStatus(
     TSystemTimestamp reportTime,
     TSystemTimestamp systemWatermark,
@@ -881,11 +1105,15 @@ bool TUniversalComputationBase::UpdateStatus(
 
     NTracing::TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Accounting"));
 
-    const bool isFinished = UpdateTraverse(
+    const bool windowMode = GetContext()->ProgressMode == EProgressMode::InflightWindows;
+    THashMap<TStreamId, TStreamProgressReportPtr> streamReports;
+    const bool traverseFinished = UpdateTraverse(
         reportTime,
         systemWatermark,
         inflights,
-        RunIteration_);
+        RunIteration_,
+        windowMode ? &streamReports : nullptr);
+    RecordInflightPoint(std::move(streamReports), reportTime, systemWatermark, inflights);
 
     auto inputLimits = GetExtraInputLimits();
     InputBlockedTimeAccountant_.FillShares(&inputLimits);
@@ -898,7 +1126,7 @@ bool TUniversalComputationBase::UpdateStatus(
         OutputLimits_ = std::move(outputLimits);
     }
 
-    return isFinished;
+    return windowMode ? IsFinished(inflights) : traverseFinished;
 }
 
 void TUniversalComputationBase::ObserveKeyCountInput(
@@ -1070,6 +1298,52 @@ ISourcePtr TUniversalComputationBase::CreateActiveSource()
         return TRegistry::Get()->CreateSource(context, dynamicSourceContext);
     }
     return nullptr;
+}
+
+NTables::TFailedMessagesStorePtr TUniversalComputationBase::CreateFailedMessagesStore()
+{
+    if (!GetContext()->FailureHandlerEnabled) {
+        return nullptr;
+    }
+
+    auto tableContext = New<NTables::TContext>();
+    tableContext->Client = GetRetryableClient()->WithErrorComponent(Format("/%v", FailedMessagesTableName));
+    tableContext->PipelinePath = GetContext()->PipelinePath;
+    tableContext->LoadThroughputThrottler = GetContext()->LoadThroughputThrottler;
+    tableContext->Logger = Logger;
+    tableContext->Profiler = GetContext()->Profiler.WithPrefix("/tables");
+    tableContext->Tag = Format("%s:%s", GetContext()->Partition->ComputationId, FailedMessagesTableName);
+    return New<NTables::TFailedMessagesStore>(
+        std::move(tableContext),
+        GetContext()->StreamSpecStorage->GetStreamSpecs(),
+        GetContext()->Job->WorkerAddress,
+        GetContext()->FlowCoreTarget,
+        GetThrottlerOrThrow(FailedMessagesThrottlerId),
+        GetContext()->StatusProfiler->ErrorState("/failed_messages/write_quota"));
+}
+
+NTables::TRepairedMessagesStorePtr TUniversalComputationBase::CreateRepairedMessagesStore()
+{
+    // A transform with only key visitors has no input messages to repair.
+    if (!GetContext()->FailureHandlerEnabled || GetSpec()->InputStreamIds.empty()) {
+        return nullptr;
+    }
+    auto tableContext = New<NTables::TContext>();
+    tableContext->Client = GetRetryableClient()->WithErrorComponent("/repaired_messages");
+    tableContext->PipelinePath = GetContext()->PipelinePath;
+    tableContext->LoadThroughputThrottler = GetContext()->LoadThroughputThrottler;
+    tableContext->Logger = Logger;
+    tableContext->Profiler = GetContext()->Profiler.WithPrefix("/tables");
+    tableContext->Tag = Format("%s:%s", GetContext()->Partition->ComputationId, RepairedMessagesTableName);
+    return New<NTables::TRepairedMessagesStore>(tableContext, GetContext()->Partition, GetContext()->StreamSpecStorage, GetSpec()->InputStreamIds);
+}
+
+TRepairReaderPtr TUniversalComputationBase::CreateRepairReader(const NTables::TRepairedMessagesStorePtr& repairStore)
+{
+    if (!repairStore) {
+        return nullptr;
+    }
+    return New<TRepairReader>(repairStore, GetSpec()->InputStreamIds);
 }
 
 IInputStorePtr TUniversalComputationBase::CreateInputStore()
@@ -1305,8 +1579,8 @@ THashMap<TStreamId, TInflightStreamTraverseDataPtr> TUniversalComputationBase::B
     if (ActiveSource_ && inflights[*ActiveSourceStreamId_]->Empty) {
         completedUpstreamStreams.insert(*ActiveSourceStreamId_);
     }
-    for (const auto& [streamId, streamData] : GetInputTraverse()) {
-        if (streamData->State >= EStreamState::Completed) {
+    for (const auto& streamId : GetSpec()->InputStreamIds) {
+        if (GetInputStreamState(streamId) == EStreamState::Completed) {
             completedUpstreamStreams.insert(streamId);
         }
     }
@@ -1559,7 +1833,7 @@ TUniversalComputationBase::TRunIterationGuard TUniversalComputationBase::StartRu
         sink->UpdateWatermarkState(GetWatermarkState());
     }
     if (InputStore_) {
-        InputStore_->AdvanceSystemWatermark(MergeStreamTraverseData(GetValues(GetInputTraverse()), EInflightMerge::None)->SystemWatermark);
+        InputStore_->AdvanceSystemWatermark(GetInputSystemWatermark());
     }
     promise.Set();
     YT_TLOG_INFO("Run iteration started");
@@ -1678,7 +1952,11 @@ void TUniversalComputationBase::Commit(
     }
     {
         TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Commit"));
-        WaitFor(GetTransactionManager()->CommitTransaction(transaction)).ThrowOnError();
+        const auto emptyTransactionPolicy = GetContext()->ProgressMode == EProgressMode::InflightWindows
+            ? NTables::EEmptyTransactionPolicy::GenerateTimestamp
+            : NTables::EEmptyTransactionPolicy::Skip;
+        CommitTimestamp_ = WaitFor(GetTransactionManager()->CommitTransactionWithTimestamp(transaction, emptyTransactionPolicy))
+            .ValueOrThrow();
         LegacyBufferWarmupCleanupPending_ = false;
         committed = true;
     }
@@ -2202,6 +2480,10 @@ void TUniversalComputationBase::DoCleanup(const IComputationRunContextPtr& conte
 
 void TUniversalComputationBase::ClearStateOwners()
 {
+    {
+        auto guard = Guard(InflightHistoryLock_);
+        SourceHealthRefreshEnabled_ = false;
+    }
     SinkSnapshot_.Store(nullptr);
     for (const auto& [_, sink] : Sinks_) {
         sink->Terminate();
@@ -2235,9 +2517,9 @@ namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-std::vector<std::string> GetSweptJoinerNames(const TKeyVisitorStreamSpec& streamSpec)
+std::vector<TStateName> GetSweptJoinerNames(const TKeyVisitorStreamSpec& streamSpec)
 {
-    std::vector<std::string> names;
+    std::vector<TStateName> names;
     for (const auto* list : {&streamSpec.ExternalNames, &streamSpec.WeakExternalNames}) {
         if (*list) {
             names.insert(names.end(), (*list)->begin(), (*list)->end());
@@ -2252,14 +2534,14 @@ std::vector<std::string> GetSweptJoinerNames(const TKeyVisitorStreamSpec& stream
 
 ////////////////////////////////////////////////////////////////////////////////
 
-THashMap<std::string, THashSet<TKey>> TUniversalComputationBase::CollectVisitorDrivenJoinerKeys(
+THashMap<TStateName, THashSet<TKey>> TUniversalComputationBase::CollectVisitorDrivenJoinerKeys(
     const IInputContextPtr& inputContext) const
 {
     if (inputContext->GetVisits().empty()) {
         return {};
     }
     const auto& joiners = StateManager_->GetExternalStateJoiners();
-    THashMap<TStreamId, std::vector<std::string>> boundJoinersByStream;
+    THashMap<TStreamId, std::vector<TStateName>> boundJoinersByStream;
     for (const auto& [streamId, streamSpec] : GetSpec()->KeyVisitorStreams) {
         for (const auto& name : GetSweptJoinerNames(*streamSpec)) {
             auto it = joiners.find(name);
@@ -2271,7 +2553,7 @@ THashMap<std::string, THashSet<TKey>> TUniversalComputationBase::CollectVisitorD
     if (boundJoinersByStream.empty()) {
         return {};
     }
-    THashMap<std::string, THashSet<TKey>> result;
+    THashMap<TStateName, THashSet<TKey>> result;
     for (const auto& visit : inputContext->GetVisits()) {
         auto it = boundJoinersByStream.find(visit->StreamId);
         if (it == boundJoinersByStream.end()) {
@@ -2300,7 +2582,7 @@ bool TUniversalComputationBase::ComputeHasVisitorDrivenJoiners() const
 
 void ValidateKeyVisitorJoinerBindings(const TComputationSpec& spec)
 {
-    THashMap<std::string, TStreamId> bindingStream;
+    THashMap<TStateName, TStreamId> bindingStream;
     for (const auto& [streamId, streamSpec] : spec.KeyVisitorStreams) {
         for (const auto& name : GetSweptJoinerNames(*streamSpec)) {
             auto it = spec.ExternalStateJoiners.find(name);
@@ -2335,20 +2617,21 @@ bool IsKeyVisitorUpstreamCompleted(
     return true;
 }
 
-void TUniversalComputationBase::ValidateSpec(const TComputationSpec& spec)
+void TUniversalComputationBase::ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& /*context*/)
 {
     ValidateKeyVisitorJoinerBindings(spec);
 }
 
 void TUniversalComputationBase::PreloadKeyStates(const IInputContextPtr& inputContext)
 {
-    if (!StateManager_->HasPreloadCallbacks() && !HasVisitorDrivenJoiners_) {
+    const bool hasPreloadCallbacks = StateManager_->HasPreloadCallbacks();
+    if (!hasPreloadCallbacks && !HasVisitorDrivenJoiners_) {
         return;
     }
 
     auto visitorDrivenJoinerKeys = CollectVisitorDrivenJoinerKeys(inputContext);
 
-    if (!StateManager_->HasPreloadCallbacks() && visitorDrivenJoinerKeys.empty()) {
+    if (!hasPreloadCallbacks && visitorDrivenJoinerKeys.empty()) {
         return;
     }
 

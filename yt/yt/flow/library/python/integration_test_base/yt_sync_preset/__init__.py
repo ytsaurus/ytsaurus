@@ -15,10 +15,11 @@ def run_yt_sync(
     output_queues=None,
     producer_names=None,
     extra_consumers=None,
+    pipeline_name="pipeline",
 ):
     """Run yt_sync that bootstraps Cypress nodes for a flow integration test.
 
-    Always creates a single pipeline named ``pipeline``.
+    Creates a single pipeline named ``pipeline_name`` (``pipeline`` by default).
 
     If ``add_input_queue_and_consumer`` is set, additionally creates a queue
     named ``input_queue`` and a consumer named ``consumer`` attached to it.
@@ -31,7 +32,7 @@ def run_yt_sync(
     ``extra_consumers``: a dict from a consumer name to the names of the queues it is attached to.
     """
     pipelines = {
-        "pipeline": {
+        pipeline_name: {
             "default": {
                 "$merge_presets": ["builtin:pipeline_preset"],
                 "monitoring_project": "",

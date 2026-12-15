@@ -1375,6 +1375,9 @@ class TestClickHouseCommon(ClickHouseTestBase):
             assert "Optimized trivial count" in clique.make_query(f'explain {query}')[-1]["explain"]
             assert clique.make_query(query) == [{"cnt": 2}]
 
+            query = f'select count() as cnt from "{self.tmp_path}/st1[#0:#1]"'
+            assert clique.make_query(query) == [{"cnt": 1}]
+
             query = f'select count() as cnt from concatYtTables("{self.tmp_path}/st1", "{self.tmp_path}/st2")'
             assert "Optimized trivial count" in clique.make_query(f'explain {query}')[-1]["explain"]
             assert clique.make_query(query) == [{"cnt": 3}]

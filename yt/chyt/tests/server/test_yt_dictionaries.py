@@ -315,6 +315,14 @@ class TestYtDictionaries(ClickHouseTestBase):
         create("table", f"{self.tmp_path}/t", attributes={"schema": schema})
         write_table(f"{self.tmp_path}/t", [{"a": i, "b": 2 * i} for i in range(3)])
         with Clique(2, alias="test_alias") as clique:
+            for name, object_type in [
+                ("future_object", "future_object"),
+                ("future_numeric_object", 1_000),
+            ]:
+                create("document", clique.storage_artifacts_path + "/YT." + name, attributes={
+                    "chyt_object_type": object_type,
+                    "value": "future object definition",
+                })
             clique.make_query(f"CREATE DICTIONARY t_dict (`a` Int64, `b` Int64) PRIMARY KEY a SOURCE(Yt(Path '{self.tmp_path}/t')) LAYOUT(FLAT()) LIFETIME(MIN 300 MAX 600);")
             test_query = "Select dictGetInt64('t_dict', 'b', CAST(1 as Int64)) as value"
             instances = clique.get_active_instances()

@@ -5,6 +5,7 @@ RECURSE(
     auth
     chyt
     discovery
+    dq
     httpserver
     jupyt
     livy
@@ -12,9 +13,3 @@ RECURSE(
     sleep
     strawberry
 )
-
-IF (NOT OPENSOURCE)
-    RECURSE(
-        dq
-    )
-ENDIF()

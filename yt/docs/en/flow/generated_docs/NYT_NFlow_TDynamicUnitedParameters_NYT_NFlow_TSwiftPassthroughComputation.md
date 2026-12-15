@@ -21,6 +21,8 @@ Multiplier limiting Throughput growth without a confirmed increase in Processed.
  ||
 || `sink_channel_multiplier` | **Type**: `std::optional<int>`
  ||
+|| `resource_balancing_partitions_per_worker` | **Type**: `std::optional<int>`
+Number of partitions proposed per occupied worker for computations balanced by ResourceQueue. The default is 20. Set 0 to disable this criterion. The proposal competes with other partition-count criteria in both legacy partitioning and throughput autoscaling. The legacy downscale reserve still applies. When this criterion wins, pivot weights follow input messages per second. ||
 || `desired_average_partition_cpu_load` | **Type**: `std::optional<double>`
  ||
 || `desired_average_partition_memory_used` | **Type**: `std::optional<double>`

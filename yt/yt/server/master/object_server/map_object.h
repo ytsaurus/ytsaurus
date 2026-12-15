@@ -10,6 +10,7 @@
 #include <yt/yt/server/master/transaction_server/transaction.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NObjectServer {
 
@@ -74,6 +75,7 @@ private:
     const TSelf* GetSelf() const;
 
     PHOENIX_DECLARE_TEMPLATE_TYPE(TNonversionedMapObjectBase, 0x7ef27abd);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_TEMPLATE_MIXIN(TNonversionedMapObjectBase);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

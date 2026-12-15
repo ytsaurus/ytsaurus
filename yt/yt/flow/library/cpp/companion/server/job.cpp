@@ -12,13 +12,19 @@
 #include <yt/yt/flow/library/cpp/common/process_function_graph.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/flow/library/cpp/process_function/host/computation.h>
+
+#include <yt/yt/core/actions/current_invoker.h>
+
+#include <yt/yt/core/misc/finally.h>
 
 #include <yt/yt/core/ytree/convert.h>
 
 #include <util/generic/map.h>
+
+#include <ranges>
 
 namespace NYT::NFlow::NCompanionServer {
 
@@ -65,14 +71,14 @@ TStreamSpecsPtr TStreamSpecCache::Resolve(
 
 namespace {
 
-THashSet<std::string> ExtractInternalStateNames(const TComputationSpecPtr& spec)
+THashSet<TStateName> ExtractInternalStateNames(const TComputationSpecPtr& spec)
 {
-    THashSet<std::string> result;
+    THashSet<TStateName> result;
     if (!spec->Parameters) {
         return result;
     }
     if (auto child = spec->Parameters->FindChild("internal_states")) {
-        for (const auto& name : ConvertTo<std::vector<std::string>>(child)) {
+        for (const auto& name : ConvertTo<std::vector<TStateName>>(child)) {
             result.insert(name);
         }
     }
@@ -80,9 +86,9 @@ THashSet<std::string> ExtractInternalStateNames(const TComputationSpecPtr& spec)
 }
 
 template <typename TSpecMap>
-THashSet<std::string> ExtractKeys(const TSpecMap& specMap)
+THashSet<TStateName> ExtractKeys(const TSpecMap& specMap)
 {
-    THashSet<std::string> result;
+    THashSet<TStateName> result;
     for (const auto& [name, spec] : specMap) {
         result.insert(name);
     }
@@ -105,6 +111,7 @@ TJob::TJob(
     , Profiler_(std::move(profiler))
     , Counters_(std::move(counters))
     , ServerContext_(std::move(serverContext))
+    , SpecYson_(jobInfo.spec())
     // A companion never evaluates expression columns: stream schemas cannot have them, keys arrive
     // on the wire, and joined-state keys are stripped by TCompanionExternalStateJoiner. This keeps
     // the query engine out of every binary users ship, at the price of ComputeKey() on a computed
@@ -112,7 +119,7 @@ TJob::TJob(
     , ConverterCache_(CreatePayloadConverterCache(/*evaluatorCache*/ nullptr))
 {
     try {
-        Spec_ = ConvertTo<TComputationSpecPtr>(NYson::TYsonStringBuf(jobInfo.spec()));
+        Spec_ = ConvertTo<TComputationSpecPtr>(NYson::TYsonStringBuf(SpecYson_));
         DynamicSpec_ = ConvertTo<TDynamicComputationSpecPtr>(
             NYson::TYsonStringBuf(jobInfo.dynamic_spec()));
     } catch (const std::exception& ex) {
@@ -128,6 +135,15 @@ TJob::TJob(
         FromProto(&reference, protoReference);
         CompanionResources_.push_back(std::move(reference));
     }
+    // The last reference for an alias supplies the binding. Earlier references
+    // still participate in readiness checks.
+    THashSet<TResourceId> boundAliases;
+    for (auto& reference : CompanionResources_ | std::views::reverse) {
+        if (reference.Alias && !boundAliases.insert(*reference.Alias).second) {
+            reference.Alias.reset();
+        }
+    }
+
     if (jobInfo.has_partition_id()) {
         PartitionId_ = NYT::FromProto<TPartitionId>(jobInfo.partition_id());
     }
@@ -138,12 +154,12 @@ TJob::TJob(
 
     if (Counters_) {
         auto addSummaries = [&] (
-            const THashSet<std::string>& names,
+            const THashSet<TStateName>& names,
             TStringBuf direction,
             TStringBuf stateType,
             TStateMetricsMap* summaries) {
             for (const auto& name : names) {
-                summaries->emplace(name, Counters_->GetStateMetrics(direction, stateType, name));
+                summaries->emplace(name.Underlying(), Counters_->GetStateMetrics(direction, stateType, name));
             }
         };
         addSummaries(InternalStateNames_, "request", "internal", &RequestInternalStateMetrics_);
@@ -174,11 +190,6 @@ const TComputationSpecPtr& TJob::GetSpec() const
     return Spec_;
 }
 
-const TDynamicComputationSpecPtr& TJob::GetDynamicSpec() const
-{
-    return DynamicSpec_;
-}
-
 const TStreamSpecsPtr& TJob::GetStreamSpecs() const
 {
     return StreamSpecs_;
@@ -189,17 +200,17 @@ const TComputationCountersPtr& TJob::GetCounters() const
     return Counters_;
 }
 
-const THashSet<std::string>& TJob::GetInternalStateNames() const
+const THashSet<TStateName>& TJob::GetInternalStateNames() const
 {
     return InternalStateNames_;
 }
 
-const THashSet<std::string>& TJob::GetExternalStateNames() const
+const THashSet<TStateName>& TJob::GetExternalStateNames() const
 {
     return ExternalStateNames_;
 }
 
-const THashSet<std::string>& TJob::GetJoinedStateNames() const
+const THashSet<TStateName>& TJob::GetJoinedStateNames() const
 {
     return JoinedStateNames_;
 }
@@ -242,9 +253,34 @@ const std::vector<TCompanionResourceInstanceReference>& TJob::GetCompanionResour
 
 ////////////////////////////////////////////////////////////////////////////////
 
+std::vector<TResourceId> TJob::FindUnavailableResources() const
+{
+    std::vector<TResourceId> unavailableResources;
+    for (const auto& reference : CompanionResources_) {
+        auto resource = ResourceStore_->FindInitializedResource(reference);
+        // Recovery can install a new object under the same wire reference.
+        // The worker must resend job info so Init binds the replacement.
+        if (!resource ||
+            (InitContext_ && reference.Alias && InitContext_->GetStaticResource(*reference.Alias) != resource))
+        {
+            unavailableResources.push_back(reference.ResourceId);
+        }
+    }
+    return unavailableResources;
+}
+
+bool TJob::CanReconfigure(const TJob& other) const
+{
+    return ComputationId_ == other.ComputationId_ &&
+        PartitionId_ == other.PartitionId_ &&
+        CompanionResources_ == other.CompanionResources_ &&
+        SpecYson_ == other.SpecYson_ &&
+        *StreamSpecs_ == *other.StreamSpecs_;
+}
+
 bool TJob::EnsureInitialized()
 {
-    if (Initialized_) {
+    if (InitContext_) {
         return true;
     }
 
@@ -271,7 +307,7 @@ bool TJob::EnsureInitialized()
         "process function graphs are not supported in companions",
         ComputationId_);
 
-    THashMap<std::string, TCompanionExternalStateJoinerConfig> joinedStateConfigs;
+    THashMap<TStateName, TCompanionExternalStateJoinerConfig> joinedStateConfigs;
     for (const auto& [name, joinerSpec] : Spec_->ExternalStateJoiners) {
         const auto& joinOn = joinerSpec->JoinOn;
         joinedStateConfigs.emplace(name, TCompanionExternalStateJoinerConfig{
@@ -289,22 +325,14 @@ bool TJob::EnsureInitialized()
         Spec_->GroupBySchema,
         std::move(joinedStateConfigs));
 
-    RuntimeContext_ = New<TCompanionRuntimeContext>(
-        Spec_,
-        New<TComputationStreamSpecStorage>(
-            StreamSpecs_,
-            Spec_->GroupBySchema,
-            ConverterCache_),
-        Spec_->GroupBySchema,
-        ConverterCache_,
-        /*throttlerFactory*/ nullptr);
+    RuntimeContext_ = CreateRuntimeContext(StreamSpecs_);
 
     auto initContext = New<TCompanionRuntimeInitContext>(
         StateStore_,
         RuntimeContext_->GetParametersNode(),
         RuntimeContext_->GetParametersObject(),
         std::move(*resources),
-        /*prefix*/ std::string(),
+        /*prefix*/ TStateName(),
         Profiler_,
         ServerContext_,
         ComputationId_,
@@ -312,6 +340,7 @@ bool TJob::EnsureInitialized()
     auto context = New<TProcessFunctionContext>();
     context->InitContext = initContext;
     context->ComputationSpec = Spec_;
+    context->Invoker = GetCurrentInvoker();
     context->Logger = CompanionServerLogger()
         .WithTag("JobId", JobId_)
         .WithTag("ComputationId", ComputationId_)
@@ -327,8 +356,26 @@ bool TJob::EnsureInitialized()
     function->Init(context->InitContext);
 
     BatchFunction_ = WrapAsBatch(function);
-    Initialized_ = true;
+    InitContext_ = std::move(initContext);
     return true;
+}
+
+TCompanionRuntimeContextPtr TJob::CreateRuntimeContext(
+    const TStreamSpecsPtr& streamSpecs,
+    TYsonStructPtr parameters) const
+{
+    auto runtimeContext = New<TCompanionRuntimeContext>(
+        Spec_,
+        New<TComputationStreamSpecStorage>(
+            streamSpecs,
+            Spec_->GroupBySchema,
+            ConverterCache_),
+        Spec_->GroupBySchema,
+        ConverterCache_,
+        /*throttlerFactory*/ nullptr,
+        std::move(parameters));
+    runtimeContext->SetThrottlerBinding(ThrottlerBinding_);
+    return runtimeContext;
 }
 
 std::optional<THashMap<TResourceId, IResourcePtr>> TJob::AcquireRequiredResources() const
@@ -353,9 +400,11 @@ std::optional<THashMap<TResourceId, IResourcePtr>> TJob::AcquireRequiredResource
 
 bool TJob::ProcessBatch(
     const NProto::NCompanion::TReqProcessBatch& request,
+    const TDynamicComputationSpecPtr& dynamicSpec,
     NProto::NCompanion::TResponseData* data,
     const std::vector<TSharedRef>& requestAttachments,
-    std::vector<TSharedRef>* responseAttachments)
+    std::vector<TSharedRef>* responseAttachments,
+    TBatchCallbacksPtr callbacks)
 {
     if (!EnsureInitialized()) {
         return false;
@@ -372,18 +421,9 @@ bool TJob::ProcessBatch(
     StateStore_->LoadBatch(input);
 
     auto runtimeContext = hasStreamOverride
-        ? New<TCompanionRuntimeContext>(
-            Spec_,
-            New<TComputationStreamSpecStorage>(
-                messageStreamSpecs,
-                Spec_->GroupBySchema,
-                ConverterCache_),
-            Spec_->GroupBySchema,
-            ConverterCache_,
-            /*throttlerFactory*/ nullptr,
-            RuntimeContext_->GetParametersObject())
+        ? CreateRuntimeContext(messageStreamSpecs, RuntimeContext_->GetParametersObject())
         : RuntimeContext_;
-    runtimeContext->RefreshBatchState(input, DynamicSpec_->ProcessingFunctionParameters);
+    runtimeContext->RefreshBatchState(input, dynamicSpec->ProcessingFunctionParameters);
 
     auto outputCollector = TGroupingOutputCollector::CreateRoot(
         input.Messages,
@@ -391,7 +431,16 @@ bool TJob::ProcessBatch(
         input.Visits);
 
     auto inputContext = New<TInputContext>(input.Messages, input.Timers, input.Visits);
-    BatchFunction_->Process(inputContext, outputCollector, runtimeContext);
+    {
+        ThrottlerBinding_->Store(TThrottlerAttempt{
+            .Callbacks = std::move(callbacks),
+            .NoThrottlers = request.no_throttlers(),
+        });
+        auto guard = Finally([&] {
+            ThrottlerBinding_->Store(TThrottlerAttempt{});
+        });
+        BatchFunction_->Process(inputContext, outputCollector, runtimeContext);
+    }
 
     std::vector<NCompanion::TStateHolder<std::string>> internalStates;
     std::vector<NCompanion::TStateHolder<TPayload>> externalStates;

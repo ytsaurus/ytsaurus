@@ -8,6 +8,7 @@
 #include <yt/yt/server/lib/hydra/mutation_context.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NTabletServer {
 
@@ -42,8 +43,6 @@ void TTabletOwnerBase::TTabletOwnerAttributes::RegisterMetadata(auto&& registrar
     PHOENIX_REGISTER_FIELD(16, RemountNeededTabletCount);
 }
 
-PHOENIX_DEFINE_TYPE(TTabletOwnerBase::TTabletOwnerAttributes);
-
 void TTabletOwnerBase::TTabletOwnerAttributes::CopyFrom(const TTabletOwnerAttributes* other)
 {
     InMemoryMode = other->InMemoryMode;
@@ -63,6 +62,9 @@ void TTabletOwnerBase::TTabletOwnerAttributes::MaterializeNode(NCypressServer::T
     Load(*context, InMemoryMode);
 }
 
+PHOENIX_DEFINE_TYPE(TTabletOwnerBase::TTabletOwnerAttributes);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTabletOwnerBase::TTabletOwnerAttributes);
+
 ////////////////////////////////////////////////////////////////////////////////
 
 void TTabletOwnerBase::RegisterMetadata(auto&& registrar)
@@ -73,8 +75,6 @@ void TTabletOwnerBase::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(2, TabletOwnerAttributes_,
         .template Serializer<TUniquePtrSerializer<>>());
 }
-
-PHOENIX_DEFINE_TYPE(TTabletOwnerBase);
 
 TTabletOwnerBase* TTabletOwnerBase::GetTrunkNode()
 {
@@ -287,6 +287,9 @@ void TTabletOwnerBase::OnRemountNeeded()
 }
 
 DEFINE_EXTRA_PROPERTY_HOLDER(TTabletOwnerBase, TTabletOwnerBase::TTabletOwnerAttributes, TabletOwnerAttributes);
+
+PHOENIX_DEFINE_TYPE(TTabletOwnerBase);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTabletOwnerBase);
 
 ////////////////////////////////////////////////////////////////////////////////
 

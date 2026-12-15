@@ -12,7 +12,7 @@
 || `partition_id` | **Тип**: [NYT::NFlow::TPartitionId](./all_yson_structs#NYT_NFlow_TPartitionId)
 **Обязательный параметр**
 Идентификатор партиции. ||
-|| `states` | **Тип**: `THashMap<std::string, NYT::NYson::TYsonString>`
+|| `states` | **Тип**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::NYson::TYsonString>`
 **Обязательный параметр**
 Содержимое partition-стейтов: мапа `имя_стейта → YSON-значение`. ||
 |#

@@ -356,6 +356,12 @@ public:
             }
         }
 
+        for (auto& [streamId, stream] : Streams_) {
+            for (auto& [familyId, family] : stream.Families) {
+                TrimFirstPage(&family, stream.Spec->DeduplicateEqualTimestamps);
+            }
+        }
+
         // Erasures go first: a slot fired and re-registered in one iteration is deleted and
         // written within one transaction.
         std::vector<TTimerPageRowKey> erases;
@@ -2253,6 +2259,40 @@ private:
         return true;
     }
 
+    void TrimFirstPage(TFamilyState* family, bool dedupSlots)
+    {
+        auto it = family->Pages.begin();
+        auto& page = it->second;
+        if (!page.IsOwned() || page.Meta.Flags.OnceShared ||
+            page.PendingFlags.DedupSlots || page.Meta.Flags.DedupSlots != dedupSlots)
+        {
+            return;
+        }
+
+        YT_VERIFY(page.Resident);
+
+        if (!page.Resident->Count) {
+            return;
+        }
+
+        auto begin = family->Data.GetEntries(page.Meta.Begin, page.Meta.End).begin()->GetTimestamp();
+        if (begin == page.Meta.Begin) {
+            return;
+        }
+
+        // An inherited family must expose its actual lower bound to the preload planner.
+        if (!page.Created) {
+            Pending_.DeletedPages.push_back(page.Meta);
+        }
+
+        auto node = family->Pages.extract(it);
+        node.key() = begin;
+        node.mapped().Meta.Begin = begin;
+        node.mapped().Created = true;
+
+        YT_VERIFY(family->Pages.insert(std::move(node)).inserted);
+    }
+
     void PruneEmptyPages(TStreamState* stream)
     {
         for (auto familyIt = stream->Families.begin(); familyIt != stream->Families.end();) {
@@ -2269,6 +2309,13 @@ private:
                     }
                     continue;
                 }
+
+                if (it == family.Pages.begin() && !page.Resident &&
+                    !page.PendingFlags.DedupSlots && page.Meta.Flags.DedupSlots == stream->Spec->DeduplicateEqualTimestamps)
+                {
+                    LoadPage(&family, &page);
+                }
+
                 if (page.Meta.Count) {
                     ++it;
                     continue;
@@ -2301,13 +2348,13 @@ private:
                         it = first;
                         continue;
                     }
-                    // Trim mixed-class empty edges; keep interior coverage and pending conversions.
+                    // Keep interior coverage and pending conversions; a resident empty head can be dropped.
                     if (previous != family.Pages.end() && next != family.Pages.end()) {
                         ++it;
                         continue;
                     }
                     auto neighbor = previous == family.Pages.end() ? next : previous;
-                    if (neighbor->second.Class == page.Class) {
+                    if (neighbor->second.Class == page.Class && (previous != family.Pages.end() || !page.Resident)) {
                         ++it;
                         continue;
                     }

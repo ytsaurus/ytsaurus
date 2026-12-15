@@ -147,6 +147,8 @@ void TCypressProxyDynamicConfig::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("enable_access_log", &TThis::EnableAccessLog)
         .Default(false);
+    registrar.Parameter("enable_recursive_copy_access_log", &TThis::EnableRecursiveCopyAccessLog)
+        .Default(false);
     registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
         .DefaultNew();
 }

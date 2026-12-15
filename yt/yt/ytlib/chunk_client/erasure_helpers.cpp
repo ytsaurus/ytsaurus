@@ -641,6 +641,7 @@ TErasurePlacementExt GetPlacementExtOrThrow(
     if (!placementExt) {
         THROW_ERROR_EXCEPTION("Chunk %v has no erasure placement extension", chunkId);
     }
+
     return std::move(*placementExt);
 }
 

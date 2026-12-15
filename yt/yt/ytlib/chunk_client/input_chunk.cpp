@@ -275,11 +275,15 @@ TInputChunk::TInputChunk(
 
 void TInputChunk::RegisterMetadata(auto&& registrar)
 {
-    registrar.template VirtualField<1>("input_chunk_base", [] (TThis* this_, auto& context) {
-        NYT::Load<TInputChunkBase>(context, *static_cast<TInputChunkBase*>(this_));
-    }, [] (const TThis* this_, auto& context) {
-        NYT::Save(context, *static_cast<const TInputChunkBase*>(this_));
-    })();
+    registrar.VirtualField(
+        /*tag*/ 1,
+        "input_chunk_base",
+        [] (TThis* this_, auto& context) {
+            NYT::Load<TInputChunkBase>(context, *static_cast<TInputChunkBase*>(this_));
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, *static_cast<const TInputChunkBase*>(this_));
+        })();
 
     PHOENIX_REGISTER_FIELD(2, LowerLimit_,
         .template Serializer<TUniquePtrSerializer<>>());

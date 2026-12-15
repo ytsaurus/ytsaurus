@@ -10,6 +10,7 @@
 #include <yt/yt/flow/library/cpp/connectors/common/sync_sink_base.h>
 
 #include <yt/yt/flow/library/cpp/common/state_client.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/client/api/queue_client.h>
 

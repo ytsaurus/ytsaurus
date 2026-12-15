@@ -4,6 +4,7 @@
 
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <span>
 
@@ -23,8 +24,6 @@ struct TKeyCountPartitioningState
 };
 
 DEFINE_REFCOUNTED_TYPE(TKeyCountPartitioningState);
-
-i64 CountExecutableKeyCountOwners(const TFlowViewPtr& flowView, const TComputationId& computationId);
 
 void IngestObservedKeys(
     const TKeyCountPartitioningStatePtr& state,

@@ -807,7 +807,7 @@ bool TSlotManager::Disable(TError error)
     auto dynamicConfig = DynamicConfig_.Acquire();
     auto timeout = dynamicConfig->SlotReleaseTimeout;
 
-    auto jobsAbortionError = TError("Job aborted due to fatal alert")
+    auto abortError = TError("Job aborted due to fatal alert")
         .With("abort_reason", EAbortReason::NodeWithDisabledJobs);
 
     constexpr auto abortDramatically = [] (const char* error) {
@@ -817,7 +817,7 @@ bool TSlotManager::Disable(TError error)
 
     const auto& jobController = Bootstrap_->GetJobController();
 
-    if (auto syncResult = WaitFor(jobController->AbortAllJobs(jobsAbortionError).WithTimeout(timeout));
+    if (auto syncResult = WaitFor(jobController->AbortAllAllocations(abortError).WithTimeout(timeout));
         !syncResult.IsOK())
     {
         YT_TLOG_ERROR("Free slot synchronization failed")
@@ -1196,7 +1196,7 @@ void TSlotManager::AsyncInitialize()
 
     auto dynamicConfig = DynamicConfig_.Acquire();
     auto timeout = dynamicConfig->SlotReleaseTimeout;
-    auto slotSync = WaitFor(Bootstrap_->GetJobController()->GetAllJobsCleanupFinishedFuture()
+    auto slotSync = WaitFor(Bootstrap_->GetJobController()->GetAllAllocationCleanupFinishedFuture()
         .WithTimeout(timeout));
 
     YT_TLOG_FATAL_IF(!slotSync.IsOK(), "Slot synchronization failed")

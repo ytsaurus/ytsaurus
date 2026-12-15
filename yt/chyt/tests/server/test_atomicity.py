@@ -3,7 +3,8 @@ from helpers import get_breakpoint_node, release_breakpoint, wait_breakpoint
 import yt_commands
 from yt_commands import (authors, raises_yt_error, create, write_table, remove, read_table,
                          get, link, insert_rows, sync_mount_table, sync_unmount_table, lock,
-                         start_transaction, abort_transaction, exists)
+                         start_transaction, abort_transaction, exists, create_dynamic_table,
+                         select_rows)
 
 from yt.common import wait, update as config_update
 
@@ -246,6 +247,57 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
             assert clique.make_query(query, settings=settings) == [{"a": 0}, {"a": 1}]
 
             thread.join()
+
+    @with_tablet_cell
+    @authors("buyval01")
+    @pytest.mark.parametrize("use_single_transaction", [False, True])
+    def test_dynamic_insert_write_transaction(self, use_single_transaction):
+        source = f"{self.tmp_path}/source"
+        target = f"{self.tmp_path}/target"
+        rows = [{"key": key, "value": key * 2} for key in range(6)]
+        schema = [
+            {"name": "key", "type": "int64"},
+            {"name": "value", "type": "int64"},
+        ]
+        create("table", source, attributes={"schema": schema})
+        write_table(source, rows[:3])
+        write_table(f"<append=%true>{source}", rows[3:])
+        create_dynamic_table(target, schema=[dict(schema[0], sort_order="ascending"), schema[1]])
+        sync_mount_table(target)
+
+        settings = {
+            "max_insert_threads": 1,
+            "parallel_distributed_insert_select": int(use_single_transaction),
+            "chyt.dynamic_table.max_rows_per_write": 2,
+        }
+        if use_single_transaction:
+            settings["chyt.dynamic_table.use_single_transaction"] = 1
+
+        config_patch = {"yt": {"subquery": {"min_data_weight_per_subquery": 1}}}
+        with Clique(2, config_patch=config_patch) as clique:
+            if use_single_transaction:
+                with raises_yt_error("A single write transaction requires full atomicity"):
+                    clique.make_query(
+                        f"insert into `{target}` values (1, 2)",
+                        settings={**settings, "chyt.dynamic_table.transaction_atomicity": "none"},
+                    )
+                assert select_rows(f"* from [{target}]") == []
+
+            clique.make_query(
+                f"insert into `{target}` select * from `{source}`", settings=settings
+            )
+            assert_items_equal(select_rows(f"* from [{target}]"), rows)
+
+            with raises_yt_error("Testing exception in writer finish"):
+                clique.make_query(
+                    f"insert into `{target}` select key + 10, value from `{source}`",
+                    settings={**settings, "chyt.testing.throw_exception_in_writer_finish": 1},
+                )
+
+            expected_rows = rows if use_single_transaction else rows + [
+                {**row, "key": row["key"] + 10} for row in rows
+            ]
+            assert_items_equal(select_rows(f"* from [{target}]"), expected_rows)
 
     @with_tablet_cell
     @authors("ivanzhukov", "gudqeit")

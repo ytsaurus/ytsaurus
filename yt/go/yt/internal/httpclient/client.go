@@ -641,7 +641,7 @@ func (c *httpClient) doReadRow(ctx context.Context, call *internal.Call) (r yt.T
 		panic("call.OnRspParams is already set")
 	}
 
-	var rspParams *tableReaderRspParams
+	var rspParams *internal.TableReaderRspParams
 	call.OnRspParams = func(ys []byte) (err error) {
 		rspParams, err = decodeRspParams(ys)
 		return
@@ -653,18 +653,10 @@ func (c *httpClient) doReadRow(ctx context.Context, call *internal.Call) (r yt.T
 		return
 	}
 
-	tr, err := newTableReader(rr, call.Format, call.TableSchema)
+	r, err = internal.NewTableReader(rr, call.Format, call.TableSchema, rspParams)
 	if err != nil {
 		return nil, xerrors.Errorf("failed to create table reader: %w", err)
 	}
-
-	if rspParams != nil {
-		if err := tr.setRspParams(rspParams); err != nil {
-			return nil, xerrors.Errorf("invalid rsp params: %w", err)
-		}
-	}
-
-	r = tr
 	return
 }
 

@@ -8,6 +8,8 @@
 
 #include <yt/yt/library/re2/re2.h>
 
+#include <Common/ErrorCodes.h>
+
 namespace NYT::NClickHouseServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -51,12 +53,11 @@ void TLowCardinalitySettings::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TConversionSettingsPtr TConversionSettings::Create(TCompositeSettingsPtr compositeSettings, TLowCardinalitySettingsPtr lowCardinalitySettings, bool adjustTimezoneForDateTypes)
+TConversionSettingsPtr TConversionSettings::Create(TCompositeSettingsPtr compositeSettings, TLowCardinalitySettingsPtr lowCardinalitySettings)
 {
     auto settings = New<TConversionSettings>();
     settings->Composite = std::move(compositeSettings);
     settings->LowCardinality = std::move(lowCardinalitySettings);
-    settings->AdjustTimezoneForDateTypes = adjustTimezoneForDateTypes;
     return settings;
 }
 
@@ -67,9 +68,6 @@ void TConversionSettings::Register(TRegistrar registrar)
 
     registrar.Parameter("low_cardinality", &TThis::LowCardinality)
         .DefaultNew();
-
-    registrar.Parameter("adjust_timezone_for_date_types", &TThis::AdjustTimezoneForDateTypes)
-        .Default(false);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -90,6 +88,9 @@ void TDynamicTableSettings::Register(TRegistrar registrar)
 
     registrar.Parameter("transaction_atomicity", &TThis::TransactionAtomicity)
         .Default(NTransactionClient::EAtomicity::Full);
+
+    registrar.Parameter("use_single_transaction", &TThis::UseSingleTransaction)
+        .Default(false);
 
     registrar.Parameter("fetch_from_tablets", &TThis::FetchFromTablets)
         .Default(false);
@@ -564,6 +565,28 @@ void TCypressObjectRepositoryConfig::Register(TRegistrar registrar)
         .Default(TDuration::Seconds(30));
 }
 
+////////////////////////////////////////////////////////////////////////////////
+
+void TBrokerReaderConfig::Register(TRegistrar registrar)
+{
+    registrar.Parameter("metadata_request_timeout", &TThis::MetadataRequestTimeout)
+        .Default(TDuration::Seconds(10))
+        .GreaterThan(TDuration::Zero());
+    registrar.Parameter("poll_timeout", &TThis::PollTimeout)
+        .Default(TDuration::Seconds(10))
+        .GreaterThan(TDuration::Zero());
+    registrar.Parameter("poll_retry_count", &TThis::PollRetryCount)
+        .Default(1)
+        .GreaterThanOrEqual(0);
+    registrar.Parameter("poll_retry_backoff", &TThis::PollRetryBackoff)
+        .Default(TDuration::MilliSeconds(100));
+    registrar.Parameter("max_poll_batch_size", &TThis::MaxPollBatchSize)
+        .Default(64)
+        .GreaterThan(0);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TMaterializedViewsConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("root_path", &TThis::RootPath)
@@ -661,10 +684,33 @@ void TExecutionProfilingConfig::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+void ValidateExportedErrorCodes(const THashSet<int>& errorCodes)
+{
+    for (int code : errorCodes) {
+        if (DB::ErrorCodes::getName(code).empty()) {
+            THROW_ERROR_EXCEPTION("Unknown ClickHouse error code %v", code);
+        }
+    }
+}
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TYtDynamicConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("query_settings", &TThis::QuerySettings)
         .DefaultNew();
+
+    registrar.Parameter("exported_error_codes", &TThis::ExportedErrorCodes)
+        .Default()
+        .CheckThat([] (const std::optional<THashSet<int>>& errorCodes) {
+            if (errorCodes) {
+                ValidateExportedErrorCodes(*errorCodes);
+            }
+        });
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -797,6 +843,9 @@ void TYtConfig::Register(TRegistrar registrar)
         .Alias("dictionary_repository")
         .Default();
 
+    registrar.Parameter("broker_reader", &TThis::BrokerReader)
+        .DefaultNew();
+
     registrar.Parameter("materialized_views", &TThis::MaterializedViews)
         .Default();
 
@@ -808,6 +857,10 @@ void TYtConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("enable_schema_id_fetching", &TThis::EnableSchemaIdFetching)
         .Default(false);
+
+    registrar.Parameter("exported_error_codes", &TThis::ExportedErrorCodes)
+        .Default({DB::ErrorCodes::LOGICAL_ERROR})
+        .CheckThat(&ValidateExportedErrorCodes);
 
     registrar.Parameter("execution_profiling", &TThis::ExecutionProfiling)
         .DefaultNew();

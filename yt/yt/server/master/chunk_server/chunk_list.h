@@ -12,6 +12,8 @@
 
 #include <yt/yt/core/misc/indexed_vector.h>
 
+#include <yt/yt/core/phoenix/yson_decl.h>
+
 #include <library/cpp/yt/memory/range.h>
 #include <library/cpp/yt/memory/ref_tracked.h>
 
@@ -152,7 +154,10 @@ private:
         using TLoadContext = NCellMaster::TLoadContext;
 
         PHOENIX_DECLARE_TYPE(TMainTreeChunkListTraits, 0xe6ac51b2);
+        PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TMainTreeChunkListTraits);
     };
+
+    friend void Serialize(const TMainTreeChunkListTraits& value, NYson::IYsonConsumer* consumer);
 
     struct THunkTreeChunkListTraits
     {
@@ -162,7 +167,10 @@ private:
         using TLoadContext = NCellMaster::TLoadContext;
 
         PHOENIX_DECLARE_TYPE(THunkTreeChunkListTraits, 0xc239e1f4);
+        PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(THunkTreeChunkListTraits);
     };
+
+    friend void Serialize(const THunkTreeChunkListTraits& value, NYson::IYsonConsumer* consumer);
 
     TIndexedVector<TChunkTreeRawPtr> Parents_;
     TIndexedVector<TChunkOwnerBaseRawPtr> TrunkOwningNodes_;
@@ -173,6 +181,7 @@ private:
         THunkTreeChunkListTraits> ChunkListTraits_;
 
     PHOENIX_DECLARE_TYPE(TChunkList, 0x393e2ed3);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TChunkList);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TChunkList)

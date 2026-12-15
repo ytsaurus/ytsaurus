@@ -9,6 +9,7 @@ namespace NYT::NFlow::NController {
 
 struct TSourceWatermarkPartition
 {
+    TPartitionId PartitionId;
     TAvailabilityGroupOrigin Origin;
     TSystemTimestamp EventWatermark;
     std::optional<TSystemTimestamp> IdleTimestamp;
@@ -29,12 +30,19 @@ struct TAvailabilityGroupStatistics
 
 struct TSourceWatermarkPolicyResult
 {
+    THashMap<TPartitionId, TSystemTimestamp> AdvancedEventWatermarks;
     TSuppressedAvailabilityGroupsBySource SuppressedGroups;
     THashMap<TStreamId, THashMap<std::string, TAvailabilityGroupStatistics>> Groups;
     TPartitionRuleCounters Idle;
     TPartitionRuleCounters IdleStall;
     i64 StalledPartitions = 0;
     TPartitionRuleCounters LateData;
+};
+
+struct TLateDataCutoff
+{
+    TSystemTimestamp Threshold;
+    TSystemTimestamp LowerBound;
 };
 
 bool HasSourceWatermarkRules(const TWatermarkGeneratorSpecPtr& spec);
@@ -45,12 +53,29 @@ bool IsAffectedBySourceWatermarkRules(
     const TStreamId& sourceStreamId,
     const TStreamId& streamId);
 
+i64 GetLateDataPartitionRank(const TLateDataPartitionsSpec& rule, i64 count);
+
+TLateDataCutoff GetLateDataCutoff(TSystemTimestamp percentile, const TWatermarkGeneratorSpec& generator);
+
+//! Returns watermarks in input order after applying unavailable-group and idle rules.
+//! Pass partitions in partition-id order to break idle ties by id.
+std::vector<TSystemTimestamp> ComputePartitionHealthWatermarks(
+    const TStreamId& sourceStreamId,
+    const std::vector<TSourceWatermarkPartition>& partitions,
+    const TWatermarkGeneratorSpecPtr& spec,
+    TSourceWatermarkPolicyResult* result);
+
 //! Returns effective event watermarks in partition order. That order also breaks idle ties.
 std::vector<TSystemTimestamp> ComputePartitionEventWatermarks(
     const TStreamId& sourceStreamId,
     const std::vector<TSourceWatermarkPartition>& partitions,
     const TWatermarkGeneratorSpecPtr& spec,
     TSourceWatermarkPolicyResult* result);
+
+//! Reports event watermarks raised by source rules, breaking idle ties by partition id.
+TSourceWatermarkPolicyResult ComputeSourceWatermarkPolicy(
+    std::vector<TSourceWatermarkPartition> partitions,
+    const TWatermarkGeneratorSpecPtr& spec);
 
 ////////////////////////////////////////////////////////////////////////////////
 

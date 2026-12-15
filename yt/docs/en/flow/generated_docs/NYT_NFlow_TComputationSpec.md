@@ -69,13 +69,13 @@ Settings for all `source` streams. Keys must match `[0-9A-Za-z_-]+`. ||
 || `sinks` | **Type**: `THashMap<`[NYT::NFlow::TSinkId](./all_yson_structs#NYT_NFlow_TSinkId)`, NYT::TIntrusivePtr<`[NYT::NFlow::TSinkSpec](./all_yson_structs#NYT_NFlow_TSinkSpec)`>>`
 **Default value**: `{}`
 Settings for all sinks. Keys must match `[0-9A-Za-z_-]+`. ||
-|| `external_state_managers` | **Type**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TExternalStateManagerSpec](./all_yson_structs#NYT_NFlow_TExternalStateManagerSpec)`>>`
+|| `external_state_managers` | **Type**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::TIntrusivePtr<`[NYT::NFlow::TExternalStateManagerSpec](./all_yson_structs#NYT_NFlow_TExternalStateManagerSpec)`>>`
 **Default value**: `{}`
 A declarative declaration of [external state](../cpp/state.md#external-state) managers for this `Computation`. The key is the client name that the process function passes to `InitExternalStateClient` (must start with `/`, for example `/state`); the value contains the manager class name and its parameters. ||
-|| `external_state_joiners` | **Type**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TExternalStateJoinerSpec](./all_yson_structs#NYT_NFlow_TExternalStateJoinerSpec)`>>`
+|| `external_state_joiners` | **Type**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::TIntrusivePtr<`[NYT::NFlow::TExternalStateJoinerSpec](./all_yson_structs#NYT_NFlow_TExternalStateJoinerSpec)`>>`
 **Default value**: `{}`
 A declarative declaration of [external state](../cpp/state.md#external-state-joiner) joiners (read-only access to external states via key join) for this `Computation`. The key is the client name that the process function passes to `InitExternalStateClient` (must start with `/`, for example `/state`); the value contains the joiner class name and its parameters. ||
-|| `state_joiners` | **Type**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TStateJoinerSpec](./all_yson_structs#NYT_NFlow_TStateJoinerSpec)`>>`
+|| `state_joiners` | **Type**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::TIntrusivePtr<`[NYT::NFlow::TStateJoinerSpec](./all_yson_structs#NYT_NFlow_TStateJoinerSpec)`>>`
 **Default value**: `{}`
 A declarative declaration of [state](../cpp/state.md#state-joiner) joiners (read-only access to the internal state of another `Computation` via key join) for this `Computation`. The key is the client name that the process function passes to `InitClient` (must start with `/`); the value specifies the target `computation_id`, its `state_name`, and `join_on`. ||
 || `heavy_hitters` | **Type**: [NYT::NFlow::THeavyHittersSpec](./all_yson_structs#NYT_NFlow_THeavyHittersSpec)
@@ -104,7 +104,9 @@ An optional parameter. If not set, the table is chosen automatically: the compac
 **Default value**: `in_memory`
 Timer store of this `Computation`: `in_memory` (all timers of a partition are resident in worker memory and persisted in the `timers` table) or `paged` (timers live in pages of a dynamic table, only the pages needed for firing are resident).
 
-Static: a change means a stop and a conversion of the timers at the next start. The `paged` store does not support a `watermark_percentile` below 100 on a `Computation` with timer streams yet. ||
+Static: a change means a stop and a conversion of the timers at the next start. The `paged` store does not support a `watermark_percentile` below 100 on a `Computation` with timer streams yet.
+
+With `paged` storage, automatic partitioning ignores `desired_average_partition_timer_count`. ||
 || `timer_page_size` | **Type**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
 **Default value**: `4Ki`
 Timer page size (number of timers) for the `paged` store. At least 16. Pages are split and merged gradually under the maintenance budget. Timer rows stay in their family. ||

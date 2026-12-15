@@ -39,7 +39,7 @@ class TCompanionInternalStateProvider
 {
 public:
     TCompanionInternalStateProvider(
-        std::string name,
+        TStateName name,
         std::function<IStateHolderPtr()> ctor,
         NTableClient::TTableSchemaPtr keySchema,
         std::shared_ptr<const THashSet<TKey>> batchKeys);
@@ -55,7 +55,7 @@ public:
     void CollectModified(std::vector<NCompanion::TStateItem<std::string>>* items) const;
 
 private:
-    const std::string Name_;
+    const TStateName Name_;
     const std::function<IStateHolderPtr()> Ctor_;
     const NTableClient::TTableSchemaPtr KeySchema_;
     const std::shared_ptr<const THashSet<TKey>> BatchKeys_;
@@ -76,7 +76,7 @@ class TCompanionExternalStateManager
 {
 public:
     TCompanionExternalStateManager(
-        std::string name,
+        TStateName name,
         NTableClient::TTableSchemaPtr keySchema,
         std::shared_ptr<const THashSet<TKey>> batchKeys);
 
@@ -96,7 +96,7 @@ public:
     void CollectModified(NCompanion::TStateHolder<TPayload>* holder) const;
 
 private:
-    const std::string Name_;
+    const TStateName Name_;
     const NTableClient::TTableSchemaPtr KeySchema_;
     const std::shared_ptr<const THashSet<TKey>> BatchKeys_;
 
@@ -120,7 +120,7 @@ class TCompanionExternalStateJoiner
 {
 public:
     TCompanionExternalStateJoiner(
-        std::string name,
+        TStateName name,
         TCompanionExternalStateJoinerConfig config);
 
     IStateHolderPtr GetState(const TKey& key) override;
@@ -139,7 +139,7 @@ public:
     void LoadBatch(const NCompanion::TStateHolder<TPayload>* incoming);
 
 private:
-    const std::string Name_;
+    const TStateName Name_;
     //! The key schema as the worker sends it, expression columns included.
     const NTableClient::TTableSchemaPtr WireKeySchema_;
     //! Under a key schema override, #WireKeySchema_ without its expression columns.
@@ -163,21 +163,21 @@ class TCompanionStateStore
 {
 public:
     TCompanionStateStore(
-        THashSet<std::string> internalStateNames,
-        THashSet<std::string> externalStateNames,
-        THashSet<std::string> joinedStateNames,
+        THashSet<TStateName> internalStateNames,
+        THashSet<TStateName> externalStateNames,
+        THashSet<TStateName> joinedStateNames,
         NTableClient::TTableSchemaPtr keySchema,
-        THashMap<std::string, TCompanionExternalStateJoinerConfig> joinedStateConfigs = {});
+        THashMap<TStateName, TCompanionExternalStateJoinerConfig> joinedStateConfigs = {});
 
     //! Called during function Init; |name| must be declared in the computation's
     //! |internal_states| parameter.
     IMutableStateKeyProviderPtr RegisterInternalState(
-        const std::string& name,
+        const TStateName& name,
         std::function<IStateHolderPtr()> ctor);
     //! Called during function Init; |name| must be a declared external state manager.
-    IExternalStateManagerPtr GetExternalStateManager(const std::string& name);
+    IExternalStateManagerPtr GetExternalStateManager(const TStateName& name);
     //! Called during function Init; |name| must be a declared external state joiner.
-    IExternalStateJoinerPtr GetExternalStateJoiner(const std::string& name);
+    IExternalStateJoinerPtr GetExternalStateJoiner(const TStateName& name);
 
     //! Drops per-key state of the previous batch and loads the new batch content.
     void LoadBatch(const TBatchInput& input);
@@ -191,15 +191,15 @@ public:
 private:
     //! Canonical (slash-prefixed) name -> the verbatim declared name, which is
     //! what travels on the wire.
-    const THashMap<std::string, std::string> InternalStateNames_;
-    const THashMap<std::string, std::string> ExternalStateNames_;
-    const THashMap<std::string, std::string> JoinedStateNames_;
+    const THashMap<TStateName, TStateName> InternalStateNames_;
+    const THashMap<TStateName, TStateName> ExternalStateNames_;
+    const THashMap<TStateName, TStateName> JoinedStateNames_;
     const NTableClient::TTableSchemaPtr KeySchema_;
-    const THashMap<std::string, TCompanionExternalStateJoinerConfig> JoinedStateConfigs_;
+    const THashMap<TStateName, TCompanionExternalStateJoinerConfig> JoinedStateConfigs_;
 
-    THashMap<std::string, TCompanionInternalStateProviderPtr> InternalStates_;
-    THashMap<std::string, TCompanionExternalStateManagerPtr> ExternalStates_;
-    THashMap<std::string, TCompanionExternalStateJoinerPtr> JoinedStates_;
+    THashMap<TStateName, TCompanionInternalStateProviderPtr> InternalStates_;
+    THashMap<TStateName, TCompanionExternalStateManagerPtr> ExternalStates_;
+    THashMap<TStateName, TCompanionExternalStateJoinerPtr> JoinedStates_;
 
     const std::shared_ptr<THashSet<TKey>> BatchKeys_ = std::make_shared<THashSet<TKey>>();
 };

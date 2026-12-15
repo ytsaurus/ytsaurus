@@ -10,6 +10,7 @@
 
 #include <yt/yt/flow/library/cpp/common/authenticator.h>
 #include <yt/yt/flow/library/cpp/common/checksum.h>
+#include <yt/yt/flow/library/cpp/common/flow_core_build_info.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/payload_converter.h>
@@ -30,7 +31,7 @@
 #include <util/random/random.h>
 #include <util/system/type_name.h>
 #include <yt/yt/flow/library/cpp/misc/load_throughput_throttler.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/flow/library/cpp/tables/context.h>
 #include <yt/yt/flow/library/cpp/tables/failed_message_actions.h>
@@ -276,10 +277,11 @@ public:
 
 private:
     using TExecuteHandler = std::function<TYsonString(const TYsonString& argument)>;
+    using TUserExecuteHandler = std::function<TYsonString(const TYsonString& argument, const std::string& user)>;
 
     struct TCommandDescriptor
     {
-        TExecuteHandler Handler;
+        TUserExecuteHandler Handler;
         EPermission RequiredPermission = EPermission::Write;
     };
 
@@ -291,6 +293,10 @@ private:
         std::string command,
         EPermission requiredPermission,
         TExecuteHandler handler);
+    void RegisterCommand(
+        std::string command,
+        EPermission requiredPermission,
+        TUserExecuteHandler handler);
 
     EPermission GetCommandRequiredPermission(const std::string& command) const;
     [[noreturn]] void ThrowCommandNotFound(const std::string& command) const;
@@ -356,7 +362,7 @@ TFlowExecutor::TFlowExecutor(IFlowExecutorRuntimePtr runtime)
             ReadDynamicSpecMetadata(Runtime_->GetPipelineDynamicSpecNode()),
             arg.Patch));
     });
-    RegisterCommand("patch-pipeline-dynamic-spec", EPermission::Write, [this] (const auto& argument) {
+    RegisterCommand("patch-pipeline-dynamic-spec", EPermission::Write, [this] (const auto& argument, const auto& user) {
         auto arg = ConvertTo<TPatchPipelineDynamicSpecArg>(argument);
         auto result = Runtime_->PatchPipelineDynamicSpec({
             .Operation = arg.SetPath || arg.SetChanges ? EDynamicSpecPatchAction::Set : EDynamicSpecPatchAction::UpdateComment,
@@ -365,6 +371,7 @@ TFlowExecutor::TFlowExecutor(IFlowExecutorRuntimePtr runtime)
             .Changes = arg.SetChanges.value_or(std::vector<TDynamicSpecPatchChange>{}),
             .PatchVersion = arg.Patch,
             .Comment = arg.Comment,
+            .Author = user,
             .ExpectedVersion = arg.ExpectedVersion,
         });
         // clang-format off
@@ -488,7 +495,7 @@ TYsonString TFlowExecutor::Execute(
 {
     return Runtime_->RunCommand(command, argument, user, [&] {
         if (auto it = CommandDescriptors_.find(command); it != CommandDescriptors_.end()) {
-            return it->second.Handler(argument);
+            return it->second.Handler(argument, user);
         }
         ThrowCommandNotFound(command);
     });
@@ -623,6 +630,19 @@ void TFlowExecutor::RegisterCommand(
     std::string command,
     EPermission requiredPermission,
     TExecuteHandler handler)
+{
+    RegisterCommand(
+        std::move(command),
+        requiredPermission,
+        [handler = std::move(handler)] (const TYsonString& argument, const std::string&) {
+            return handler(argument);
+        });
+}
+
+void TFlowExecutor::RegisterCommand(
+    std::string command,
+    EPermission requiredPermission,
+    TUserExecuteHandler handler)
 {
     auto inserted = CommandDescriptors_.emplace(
         command,
@@ -1050,8 +1070,9 @@ TSetPipelineSpecsResult TLiveFlowExecutorRuntime::SetPipelineSpecs(const TSetPip
                 expectedDynamicSpecVersion,
                 originalDynamicSpecVersion);
 
+            const TSpecValidationContext validationContext(YTConnector_->GetPipelinePath().GetCluster());
             if (argument.Spec) {
-                ValidatePipelineSpec(spec->GetValue(), YTConnector_->GetPipelinePath().GetCluster());
+                ValidatePipelineSpec(spec->GetValue(), validationContext);
             }
             if (argument.DynamicSpec) {
                 dynamicSpec = UpdateDynamicSpecBase(dynamicSpec, *argument.DynamicSpec, Controller_->GetVersionProvider());
@@ -1078,7 +1099,7 @@ TSetPipelineSpecsResult TLiveFlowExecutorRuntime::SetPipelineSpecs(const TSetPip
                 std::vector<TError> errors;
                 if (argument.Spec) {
                     auto specNode = argument.Spec.value()->AsMap();
-                    auto specErrors = NFlow::TRegistry::Get()->ValidatePipelineSpecParseability(specNode);
+                    auto specErrors = NFlow::TRegistry::Get()->ValidatePipelineSpecParseability(specNode, /*parsedParameters*/ nullptr, validationContext);
                     if (!specErrors.empty()) {
                         errors.push_back(TError("Strict validation failed for Spec").With(specErrors));
                     }
@@ -1698,7 +1719,7 @@ TYsonString TLiveFlowExecutorRuntime::ReadStates(const TYsonString& serializedAr
         THashSet<NTables::IPartitionStates::TTableKey>(partitionStateKeys.begin(), partitionStateKeys.end())))
         .ValueOrThrow();
 
-    std::map<std::pair<TComputationId, TKey>, THashMap<std::string, TYsonString>> keyGrouped;
+    std::map<std::pair<TComputationId, TKey>, THashMap<TStateName, TYsonString>> keyGrouped;
     for (const auto& tableKey : keyStateKeys) {
         if (auto value = FlattenState(GetOrDefault(keyValues, tableKey, {}))) {
             keyGrouped[{tableKey.ComputationId, tableKey.Key}].emplace(tableKey.Name, std::move(value));
@@ -1706,7 +1727,7 @@ TYsonString TLiveFlowExecutorRuntime::ReadStates(const TYsonString& serializedAr
     }
     // partition_states has no computation_id column; recover it from the layout so the
     // output is uniformly typed with key_states / external_key_states.
-    std::map<TPartitionId, std::pair<std::optional<TComputationId>, THashMap<std::string, TYsonString>>> partitionGrouped;
+    std::map<TPartitionId, std::pair<std::optional<TComputationId>, THashMap<TStateName, TYsonString>>> partitionGrouped;
     const auto& layout = flowView->State->ExecutionSpec->Layout;
     for (const auto& tableKey : partitionStateKeys) {
         if (auto value = FlattenState(GetOrDefault(partitionValues, tableKey, {}))) {

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "literal_requests_hard_reserve.h"
+
 #include <contrib/ydb/library/actors/core/actorsystem.h>
 
 #include <yql/essentials/providers/common/metrics/metrics_registry.h>
@@ -21,6 +23,11 @@ struct TGlobalWorkerManagerActorIdOptions {
     // Address GWM nodes by MakeGlobalWorkerManagerActorID. Keep false until every
     // possible target has the dedicated id registered.
     bool UseGlobalActorId = false;
+};
+
+struct TGlobalWorkerManagerSchedulingOptions {
+    TMaybe<size_t> TargetCapacity;
+    TMaybe<TLiteralRequestsHardReserveSettings> LiteralHardReserve;
 };
 
 enum class EGwmHostAddress {
@@ -63,7 +70,8 @@ public:
     virtual void StartGlobalWorker(
         NActors::TActorSystem* actorSystem,
         const TVector<TResourceManagerOptions>& resourceUploaderOptions,
-        IMetricsRegistryPtr metricsRegistry) = 0;
+        IMetricsRegistryPtr metricsRegistry,
+        TGlobalWorkerManagerSchedulingOptions schedulingOptions = {}) = 0;
 
     virtual void StartCleaner(NActors::TActorSystem* actorSystem, const TMaybe<TString>& role) = 0;
 

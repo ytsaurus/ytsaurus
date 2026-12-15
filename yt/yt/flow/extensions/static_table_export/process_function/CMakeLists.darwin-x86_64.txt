@@ -32,6 +32,7 @@ target_link_libraries(extensions-static_table_export-process_function PUBLIC
   library-cpp-computation
   cpp-connectors-queue
   cpp-process_function-host
+  library-cpp-status_profiler
 )
 
 target_sources(extensions-static_table_export-process_function PRIVATE
@@ -60,6 +61,7 @@ target_link_libraries(extensions-static_table_export-process_function.global PUB
   library-cpp-computation
   cpp-connectors-queue
   cpp-process_function-host
+  library-cpp-status_profiler
 )
 
 target_sources(extensions-static_table_export-process_function.global PRIVATE

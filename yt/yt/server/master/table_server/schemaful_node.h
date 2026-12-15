@@ -11,6 +11,7 @@
 #include <yt/yt/client/table_client/constrained_schema.h>
 
 #include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
 
 #include <library/cpp/yt/misc/property.h>
 
@@ -41,6 +42,7 @@ private:
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TSchemafulNode, 0xaa6a56e6);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TSchemafulNode);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

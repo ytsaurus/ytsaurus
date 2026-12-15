@@ -121,6 +121,8 @@
 
 #include <yt/yt/client/chunk_client/data_statistics.h>
 
+#include <yt/yt/core/actions/callback.h>
+
 #include <yt/yt/core/misc/sync_expiring_cache.h>
 
 #include <yt/yt/core/ytree/ephemeral_node_factory.h>
@@ -668,6 +670,8 @@ public:
             });
         }
 
+        NodeCloned_.Fire(sourceNode, clonedNode);
+
         return clonedNode;
     }
 
@@ -784,6 +788,8 @@ public:
                 /*skipIsAlreadyIndexCheck*/ true);
         }
     }
+
+    DEFINE_SIGNAL_OVERRIDE(void(TCypressNode*, TCypressNode*), NodeCloned);
 
 private:
     NCellMaster::TBootstrap* const Bootstrap_;
@@ -3684,23 +3690,14 @@ private:
 
     void ComputeNodeRefCountersFromTableNodes(THashMap<TCypressNode*, int>& nodeToRefCounter) const
     {
-        auto tryAddRefForHunkStorageNode = [&] (THunkStorageNode* hunkStorageNode) {
-            if (hunkStorageNode) {
-                ++nodeToRefCounter[hunkStorageNode->GetTrunkNode()];
-            }
-        };
-
         for (auto [nodeId, node] : NodeMap_) {
-            if (node->GetType() == EObjectType::Table) {
-                auto* tableNode = node->As<TTableNode>();
-
-                tryAddRefForHunkStorageNode(tableNode->GetHunkStorage());
+            if (!IsTableType(node->GetType())) {
+                continue;
             }
 
-            if (node->GetType() == EObjectType::ReplicatedTable) {
-                auto* replicatedTableNode = node->As<TReplicatedTableNode>();
-
-                tryAddRefForHunkStorageNode(replicatedTableNode->GetHunkStorage());
+            auto* tableNode = node->As<TTableNode>();
+            if (auto* hunkStorageNode = tableNode->GetHunkStorage()) {
+                ++nodeToRefCounter[hunkStorageNode->GetTrunkNode()];
             }
         }
     }
@@ -5202,7 +5199,8 @@ private:
             if (node->GetType() != EObjectType::Link ||
                 !IsObjectAlive(node->GetTrunkNode()) ||
                 !node->GetReachable() ||
-                node->GetLockMode() == ELockMode::Snapshot)
+                node->GetLockMode() == ELockMode::Snapshot ||
+                !ShouldMirrorCypressLink(Bootstrap_, node->As<TLinkNode>()))
             {
                 continue;
             }

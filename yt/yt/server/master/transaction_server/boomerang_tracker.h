@@ -9,6 +9,7 @@
 #include <yt/yt/server/master/cell_master/public.h>
 
 #include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
 
 namespace NYT::NTransactionServer {
 
@@ -67,7 +68,10 @@ private:
         using TLoadContext = NCellMaster::TLoadContext;
 
         PHOENIX_DECLARE_TYPE(TBoomerangWaveDescriptor, 0x657fdb55);
+        PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TBoomerangWaveDescriptor);
     };
+
+    friend void Serialize(const TBoomerangWaveDescriptor& value, NYson::IYsonConsumer* consumer);
 
     NCellMaster::TBootstrap* const Bootstrap_;
     THashMap<TBoomerangWaveId, TBoomerangWaveDescriptor> InFlightBoomerangWaves_;

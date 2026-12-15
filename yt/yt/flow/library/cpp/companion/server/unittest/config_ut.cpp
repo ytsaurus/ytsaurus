@@ -21,10 +21,11 @@ TEST_F(TCompanionEnvConfigTest, ParsesFullConfig)
     SetEnv("YT_FLOW_MODE", "Worker");
     SetEnv(
         "YT_FLOW_COMPANION_CONFIG",
-        R"({port=12345;cluster_url="localhost:1234";pipeline_path="//tmp/pipeline"})");
+        R"({transport="yt_rpc";unix_domain_socket_path="/tmp/companion.sock";cluster_url="localhost:1234";pipeline_path="//tmp/pipeline"})");
 
     auto config = LoadCompanionExecutionConfigFromEnv();
-    EXPECT_EQ(config->Port, 12345);
+    EXPECT_EQ(config->Port, 0);
+    EXPECT_EQ(config->UnixDomainSocketPath, "/tmp/companion.sock");
     EXPECT_EQ(config->CompanionProcessCount, 0);
     EXPECT_EQ(config->ClusterUrl, "localhost:1234");
     EXPECT_EQ(config->PipelinePath, "//tmp/pipeline");
@@ -38,7 +39,7 @@ TEST_F(TCompanionEnvConfigTest, ParsesHttpSettings)
     SetEnv("YT_FLOW_MODE", "Worker");
     SetEnv(
         "YT_FLOW_COMPANION_CONFIG",
-        R"({port=12345;http_poller_threads=2;https_client_config={allow_http=%true}})");
+        R"({transport="yt_rpc";unix_domain_socket_path="/tmp/companion.sock";http_poller_threads=2;https_client_config={allow_http=%true}})");
 
     auto config = LoadCompanionExecutionConfigFromEnv();
     EXPECT_EQ(config->HttpPollerThreads, 2);
@@ -72,26 +73,53 @@ TEST_F(TCompanionEnvConfigTest, MissingConfigThrows)
         "YT_FLOW_COMPANION_CONFIG");
 }
 
-TEST_F(TCompanionEnvConfigTest, ZeroPortThrows)
+TEST_F(TCompanionEnvConfigTest, ParsesTcpConfig)
 {
     SetEnv("YT_FLOW_MODE", "Worker");
-    SetEnv("YT_FLOW_COMPANION_CONFIG", "{}");
+    SetEnv("YT_FLOW_COMPANION_CONFIG", R"({transport="yt_rpc";port=12345})");
+    auto config = LoadCompanionExecutionConfigFromEnv();
+    EXPECT_EQ(config->Port, 12345);
+    EXPECT_FALSE(config->UnixDomainSocketPath);
+}
+
+TEST_F(TCompanionEnvConfigTest, MissingEndpointThrows)
+{
+    SetEnv("YT_FLOW_MODE", "Worker");
+    SetEnv("YT_FLOW_COMPANION_CONFIG", R"({transport="yt_rpc"})");
     EXPECT_THROW_WITH_SUBSTRING(
         LoadCompanionExecutionConfigFromEnv(),
-        "positive port");
+        "TCP RPC requires a port");
+}
+
+TEST_F(TCompanionEnvConfigTest, InvalidUnixSocketPathDoesNotFallBackToTcp)
+{
+    SetEnv("YT_FLOW_MODE", "Worker");
+    SetEnv("YT_FLOW_COMPANION_CONFIG", R"({transport="yt_rpc";port=12345;unix_domain_socket_path="relative.sock"})");
+    EXPECT_THROW_WITH_SUBSTRING(
+        LoadCompanionExecutionConfigFromEnv(),
+        "unix_domain_socket_path must be absolute");
+}
+
+TEST_F(TCompanionEnvConfigTest, GrpcTransportThrows)
+{
+    SetEnv("YT_FLOW_MODE", "Worker");
+    SetEnv("YT_FLOW_COMPANION_CONFIG", R"({transport="grpc";unix_domain_socket_path="/tmp/companion.sock"})");
+    EXPECT_THROW_WITH_SUBSTRING(
+        LoadCompanionExecutionConfigFromEnv(),
+        "requires transport yt_rpc");
 }
 
 TEST_F(TCompanionEnvConfigTest, ExplicitSingleProcessAllowed)
 {
     SetEnv("YT_FLOW_MODE", "Worker");
-    SetEnv("YT_FLOW_COMPANION_CONFIG", "{port=12345;companion_process_count=1}");
+    SetEnv("YT_FLOW_COMPANION_CONFIG", R"({transport="yt_rpc";unix_domain_socket_path="/tmp/companion.sock";companion_process_count=1})");
     EXPECT_EQ(LoadCompanionExecutionConfigFromEnv()->CompanionProcessCount, 1);
 }
 
 TEST_F(TCompanionEnvConfigTest, PreForkCountThrows)
 {
     SetEnv("YT_FLOW_MODE", "Worker");
-    SetEnv("YT_FLOW_COMPANION_CONFIG", "{port=12345;companion_process_count=4}");
+    SetEnv("YT_FLOW_COMPANION_CONFIG", R"({transport="yt_rpc";unix_domain_socket_path="/tmp/companion.sock";companion_process_count=4})");
     EXPECT_THROW_WITH_SUBSTRING(
         LoadCompanionExecutionConfigFromEnv(),
         "companion_process_count");

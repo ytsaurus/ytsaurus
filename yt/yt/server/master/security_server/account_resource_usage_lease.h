@@ -44,6 +44,7 @@ public:
 
 private:
     PHOENIX_DECLARE_TYPE(TAccountResourceUsageLease, 0xdfce7522);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TAccountResourceUsageLease);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TAccountResourceUsageLease)

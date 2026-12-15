@@ -11,6 +11,7 @@
 #include <yt/yt/server/lib/hydra/hydra_context.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 #include <yt/yt/core/concurrency/config.h>
 
@@ -326,7 +327,6 @@ TUserReadRequestComplexityLimitsOptionsPtr TSerializableUserReadRequestComplexit
 
 ////////////////////////////////////////////////////////////////////////////////
 
-
 void TSerializableUserRequestLimitsConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("read_request_rate", &TThis::ReadRequestRateLimits_)
@@ -403,6 +403,9 @@ void TUser::TActiveTransactionCountLimitsOverride::RegisterMetadata(auto&& regis
 }
 
 PHOENIX_DEFINE_TYPE(TUser::TActiveTransactionCountLimitsOverride);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TUser::TActiveTransactionCountLimitsOverride);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void TUser::RegisterMetadata(auto&& registrar)
 {
@@ -451,8 +454,6 @@ void TUser::RegisterMetadata(auto&& registrar)
         this_->InitializeCounters();
     });
 }
-
-PHOENIX_DEFINE_TYPE(TUser);
 
 void TUser::InitializeCounters()
 {
@@ -645,6 +646,9 @@ TUserRequestLimitsOptions& TUser::RequestRateLimitsForWorkloadType(EUserWorkload
             YT_ABORT();
     }
 }
+
+PHOENIX_DEFINE_TYPE(TUser);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TUser);
 
 ////////////////////////////////////////////////////////////////////////////////
 

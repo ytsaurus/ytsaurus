@@ -19,6 +19,7 @@
 #include <yt/yt/server/master/cypress_server/cypress_manager.h>
 #include <yt/yt/server/master/cypress_server/lock.h>
 
+#include <yt/yt/server/master/node_tracker_server/node.h>
 #include <yt/yt/server/master/node_tracker_server/node_directory_builder.h>
 
 #include <yt/yt/server/master/table_server/helpers.h>
@@ -1346,7 +1347,7 @@ private:
         }
     }
 
-    void TryScheduleJob(TJobInfo jobInfo, IJobSchedulingContext* context)
+    void TryScheduleJob(TJobInfo jobInfo, IJobSchedulingContext* context, NHydra::TRevision nodeRegistrationRevision)
     {
         const auto& chunkManager = Bootstrap_->GetChunkManager();
         const auto& chunkReplicaFetcher = chunkManager->GetChunkReplicaFetcher();
@@ -1364,6 +1365,36 @@ private:
             OnReincarnationFinished(EReincarnationResult::Transient);
             RescheduleReincarnation(oldChunk, jobInfo.Options);
             return;
+        }
+
+        auto ephemeralOldChunk = TEphemeralObjectPtr<TChunk>(oldChunk);
+        auto ephemeralNewChunk = TEphemeralObjectPtr<TChunk>(newChunk);
+
+        // This may be a context switch, chunk or node may die.
+        auto replicasOrError = chunkReplicaFetcher->GetChunkReplicas(ephemeralOldChunk, /*includeUnapproved*/ true);
+        if (!replicasOrError.IsOK()) {
+            return;
+        }
+
+        // Make sure chunks and node are still alive.
+        if (!IsObjectAlive(ephemeralOldChunk) ||
+            !IsObjectAlive(ephemeralNewChunk) ||
+            !context->GetNode()->CheckDataNodeIsAliveAndUnchanged(nodeRegistrationRevision))
+        {
+            return;
+        }
+
+        auto replicas = replicasOrError.Value();
+
+        TNodePtrWithReplicaAndMediumIndexList sourceReplicas;
+        sourceReplicas.reserve(replicas.size());
+        for (auto replica : replicas) {
+            auto* locationReplica = replica.As<EStoredReplicaType::ChunkLocation>();
+            if (!locationReplica) {
+                continue;
+            }
+            const auto* location = locationReplica->AsChunkLocationPtr();
+            sourceReplicas.emplace_back(location->GetNode(), replica.GetReplicaIndex(), location->GetEffectiveMediumIndex());
         }
 
         int mediumIndex = jobInfo.MediumIndex;
@@ -1402,36 +1433,6 @@ private:
         if (targetNodes.empty()) {
             OnReincarnationFinished(EReincarnationResult::Transient);
             return;
-        }
-
-        auto ephemeralChunk = TEphemeralObjectPtr<TChunk>(oldChunk);
-        TNodePtrWithReplicaAndMediumIndexList sourceReplicas;
-        // This is context switch, chunk may die.
-        auto replicasOrError = chunkReplicaFetcher->GetChunkReplicas(ephemeralChunk, /*includeUnapproved*/ true);
-        if (!replicasOrError.IsOK()) {
-            return;
-        }
-
-        if (!IsObjectAlive(ephemeralChunk)) {
-            return;
-        }
-
-        auto replicas = replicasOrError.Value();
-
-        // Make sure chunk is still alive.
-        oldChunk = chunkManager->FindChunk(oldChunkId);
-        if (!IsObjectAlive(oldChunk)) {
-            return;
-        }
-
-        sourceReplicas.reserve(replicas.size());
-        for (auto replica : replicas) {
-            auto* locationReplica = replica.As<EStoredReplicaType::ChunkLocation>();
-            if (!locationReplica) {
-                continue;
-            }
-            const auto* location = locationReplica->AsChunkLocationPtr();
-            sourceReplicas.emplace_back(location->GetNode(), replica.GetReplicaIndex(), location->GetEffectiveMediumIndex());
         }
 
         TNodePtrWithReplicaAndMediumIndexList targetReplicas;
@@ -1495,10 +1496,17 @@ private:
                 context->GetJobRegistry()->GetJobCount(EJobType::ReincarnateChunk) < config->MaxRunningJobCount;
         };
 
+        auto node = TEphemeralObjectPtr<TNode>(context->GetNode());
+        auto nodeRegistrationRevision = node->GetRegistrationRevision();
+
         while (!ScheduledJobs_.empty() && hasSpareResources()) {
             auto job = std::move(ScheduledJobs_.front());
             ScheduledJobs_.pop();
-            TryScheduleJob(std::move(job), context);
+            TryScheduleJob(std::move(job), context, nodeRegistrationRevision);
+
+            if (!node->CheckDataNodeIsAliveAndUnchanged(nodeRegistrationRevision)) {
+                break;
+            }
         }
     }
 

@@ -8,6 +8,7 @@ SRCS(
 )
 
 PEERDIR(
+    contrib/libs/ydb-cpp-sdk/src/client/impl/observability
     contrib/ydb/public/api/grpc
     contrib/ydb/public/api/protos
     contrib/libs/ydb-cpp-sdk/src/client/impl/internal/db_driver_state

@@ -22,6 +22,7 @@ NActors::IActor* CreateGlobalWorkerManager(
         IMetricsRegistryPtr metricsRegistry,
         const NProto::TDqConfig::TScheduler& schedulerConfig,
         TDuration scheduleInterval = TDuration::MilliSeconds(100),
-        TGlobalWorkerManagerActorIdOptions actorIdOptions = {});
+        TGlobalWorkerManagerActorIdOptions actorIdOptions = {},
+        TGlobalWorkerManagerSchedulingOptions schedulingOptions = {});
 
 } // namespace NYql

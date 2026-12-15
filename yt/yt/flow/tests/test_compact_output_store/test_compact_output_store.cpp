@@ -11,6 +11,10 @@
 #include <yt/yt/flow/library/cpp/tables/compact_partition_output_messages.h>
 #include <yt/yt/flow/library/cpp/tables/context.h>
 
+#include <yt/yt/flow/library/cpp/tables/tests/lib/helpers.h>
+
+#include <yt/yt/flow/library/cpp/pipeline_tables/public.h>
+
 #include <yt/yt/flow/library/cpp/common/unittests/mock/time_provider.h>
 
 #include <yt/yt/flow/library/cpp/misc/load_throughput_throttler.h>
@@ -26,7 +30,6 @@
 
 #include <yt/yt/core/ypath/helpers.h>
 
-#include <yt/yt/core/ytree/convert.h>
 #include <yt/yt/core/ytree/size.h>
 
 #include <yt/yt/client/api/client.h>
@@ -58,21 +61,26 @@ protected:
 
     void SetUp() override
     {
-        // Connect through the RPC proxy using YT_PROXY (exported by the Flow recipe), so the
-        // pipeline node type handler that bootstraps a pipeline's child tables runs from the
-        // package binaries rather than from the code linked into this test binary.
         Client_ = NClient::NCache::CreateClient();
 
-        WaitFor(Client_->CreateNode(GetPipelinePath(), EObjectType::Pipeline))
+        WaitFor(Client_->CreateNode(GetPipelinePath(), EObjectType::MapNode))
             .ThrowOnError();
-        WaitUntilTableMounted(YPathJoin(GetPipelinePath(), "compact_partition_output_messages"));
-        WaitUntilTableMounted(YPathJoin(GetPipelinePath(), "compact_output_messages"));
+        const auto& definitions = GetPipelineTableDefinitions();
+        for (const auto& name : {CompactPartitionOutputMessagesTableName, CompactOutputMessagesTableName}) {
+            NTables::NTesting::CreatePipelineTable(Client_, GetPipelinePath(), name, GetOrCrash(definitions.Tables, std::string(name)));
+        }
+
+        for (const auto& name : {CompactPartitionOutputMessagesTableName, CompactOutputMessagesTableName}) {
+            NTables::NTesting::WaitUntilTableMounted(Client_, YPathJoin(GetPipelinePath(), name));
+        }
     }
 
     void TearDown() override
     {
         auto tryRemove = [&] {
-            return WaitFor(Client_->RemoveNode(GetPipelinePath())).IsOK();
+            TRemoveNodeOptions options;
+            options.Recursive = true;
+            return WaitFor(Client_->RemoveNode(GetPipelinePath(), options)).IsOK();
         };
         WaitForPredicate(tryRemove, /*iterationCount*/ 100, /*period*/ TDuration::MilliSeconds(200));
     }
@@ -80,17 +88,6 @@ protected:
     static TYPath GetPipelinePath()
     {
         return "//pipeline_compact_output_store";
-    }
-
-    void WaitUntilTableMounted(const TYPath& tablePath)
-    {
-        WaitForPredicate(
-            [&] {
-                auto state = WaitFor(Client_->GetNode(tablePath + "/@tablet_state")).ValueOrThrow();
-                return NYTree::ConvertTo<std::string>(state) == "mounted";
-            },
-            /*iterationCount*/ 100,
-            /*period*/ TDuration::MilliSeconds(500));
     }
 
     // Builds a minimal TComputationStreamSpecStorage for the given stream/schema.

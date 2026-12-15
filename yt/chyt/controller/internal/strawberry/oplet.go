@@ -184,7 +184,8 @@ type Oplet struct {
 	// left to reread), so the agent forgets such an oplet instead of keeping it broken forever.
 	nodeDeleted bool
 
-	acl []yt.ACE
+	acl        []yt.ACE
+	cypressACL []yt.ACE
 
 	// pendingScaling indicates whether oplet should be scaled during next `pass`.
 	pendingScaling bool
@@ -817,7 +818,9 @@ func (oplet *Oplet) updateFromCypressNode(ctx context.Context) error {
 
 	var node yson.RawValue
 
-	err := oplet.systemClient.GetNode(ctx, oplet.cypressNode, &node, &yt.GetNodeOptions{Attributes: CypressStateAttributes})
+	err := oplet.systemClient.GetNode(ctx, oplet.cypressNode, &node, &yt.GetNodeOptions{
+		Attributes: append(CypressStateAttributes, "acl"),
+	})
 
 	if yterrors.ContainsResolveError(err) {
 		oplet.nodeDeleted = true
@@ -838,6 +841,7 @@ func (oplet *Oplet) updateFromYsonNode(nodeValue yson.RawValue) error {
 	var node struct {
 		PersistentState  PersistentState `yson:"strawberry_persistent_state,attr"`
 		InfoState        InfoState       `yson:"strawberry_info_state,attr"`
+		ACL              []yt.ACE        `yson:"acl,attr"`
 		Revision         yt.Revision     `yson:"revision,attr"`
 		CreationTime     yson.Time       `yson:"creation_time,attr"`
 		ModificationTime yson.Time       `yson:"modification_time,attr"`
@@ -937,6 +941,7 @@ func (oplet *Oplet) updateFromYsonNode(nodeValue yson.RawValue) error {
 	oplet.infoState = node.InfoState
 	oplet.flushedInfoState = node.InfoState
 	oplet.flushedStateRevision = node.Revision
+	oplet.cypressACL = node.ACL
 
 	oplet.specletYson = node.Speclet.Value
 	oplet.persistentState.SpecletRevision = node.Speclet.Revision
@@ -990,6 +995,32 @@ func (oplet *Oplet) UpdateACLFromNode(ctx context.Context) error {
 	oplet.l.Info("acl updated from access node")
 
 	return nil
+}
+
+func (oplet *Oplet) reconcileCypressACL(ctx context.Context) {
+	if oplet.pendingUpdateFromCypressNode {
+		if err := oplet.updateFromCypressNode(ctx); err != nil || oplet.Inappropriate() {
+			return
+		}
+		if reflect.DeepEqual(oplet.cypressACL, oplet.acl) {
+			return
+		}
+	}
+
+	oplet.pendingUpdateFromCypressNode = true
+	err := oplet.systemClient.SetNode(ctx, oplet.cypressNode.Attr("acl"), oplet.acl, &yt.SetNodeOptions{
+		PrerequisiteOptions: &yt.PrerequisiteOptions{
+			Revisions: []yt.PrerequisiteRevision{
+				{
+					Path:     oplet.cypressNode,
+					Revision: oplet.flushedStateRevision,
+				},
+			},
+		},
+	})
+	if err != nil {
+		oplet.l.Error("error updating strawberry acl", log.Error(err))
+	}
 }
 
 func (oplet *Oplet) abortOp(ctx context.Context, reason string) error {
@@ -1387,13 +1418,6 @@ func (oplet *Oplet) updateOpParameters(ctx context.Context, reason string) error
 		return err
 	}
 
-	if !reflect.DeepEqual(oplet.getOpACL(), oplet.persistentState.YTOpACL) {
-		err := oplet.systemClient.SetNode(ctx, oplet.cypressNode.Attr("acl"), oplet.acl, nil)
-		if err != nil {
-			oplet.l.Error("error updating strawberry acl", log.Error(err))
-		}
-	}
-
 	oplet.l.Info("operation parameters updated")
 
 	oplet.persistentState.YTOpACL = opACL
@@ -1472,8 +1496,21 @@ func (oplet *Oplet) Pass(ctx context.Context, checkOpLiveness bool) error {
 		oplet.resetBackoff()
 	}
 
-	// Skip further processing if the oplet does not belong to the controller or is broken.
-	if oplet.Broken() || oplet.Inappropriate() || oplet.needsBackoff() {
+	if oplet.Inappropriate() {
+		return err
+	}
+
+	var flushErr error
+	// Flush state before updating the ACL because both writes change the root revision.
+	if err == nil && !reflect.DeepEqual(oplet.cypressACL, oplet.acl) {
+		defer func() {
+			if flushErr == nil {
+				oplet.reconcileCypressACL(ctx)
+			}
+		}()
+	}
+
+	if oplet.Broken() || oplet.needsBackoff() {
 		return err
 	}
 
@@ -1493,7 +1530,7 @@ func (oplet *Oplet) Pass(ctx context.Context, checkOpLiveness bool) error {
 
 	// We always try to flush the state, even if the error has occurred,
 	// because we want to persist this error in cypress.
-	flushErr := oplet.EnsurePersistentStateFlushed(ctx)
+	flushErr = oplet.EnsurePersistentStateFlushed(ctx)
 
 	if err != nil {
 		if flushErr != nil {

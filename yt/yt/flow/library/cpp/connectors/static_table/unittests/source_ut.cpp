@@ -5,7 +5,7 @@
 #include <yt/yt/flow/library/cpp/common/unittests/mock/state.h>
 #include <yt/yt/flow/library/cpp/common/unittests/mock/time_provider.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/complex_types/yson_format_conversion.h>
 
@@ -223,7 +223,7 @@ protected:
 
         auto source = New<TSource>(std::move(context), MakeDynamicContext(readTimeout, 0, plannedTimestamp));
         RunInInvoker([&] {
-            source->Init(StateManager_->CreateContext(Format("source_%v", Sources_.size())));
+            source->Init(StateManager_->CreateContext(TStateName(Format("source_%v", Sources_.size()))));
         });
         Sources_.push_back(source);
         return source;
@@ -2557,6 +2557,9 @@ TEST(TStaticTableSourceTest, ExtractTimestamp)
 
         auto result = TSourceController::ExtractTimestamp(node, locator);
         EXPECT_EQ(result.Underlying(), 1609459200u);
+
+        locator->Format = ETimestampFormat::Microseconds;
+        EXPECT_EQ(TSourceController::ExtractTimestamp(node, locator).Underlying(), 1609459u);
     }
 
     {

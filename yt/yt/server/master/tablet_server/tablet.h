@@ -31,6 +31,7 @@
 #include <yt/yt/core/misc/aggregate_property.h>
 
 #include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
 
 #include <library/cpp/yt/misc/enum.h>
 #include <library/cpp/yt/misc/property.h>
@@ -60,6 +61,7 @@ private:
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TTableReplicaInfo, 0x67ef0fd7);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TTableReplicaInfo);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -77,6 +79,7 @@ struct TBackupCutoffDescriptor
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TBackupCutoffDescriptor, 0x62f44159);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TBackupCutoffDescriptor);
 };
 
 void FormatValue(TStringBuilderBase* builder, const TBackupCutoffDescriptor& descriptor, TStringBuf spec);
@@ -176,6 +179,7 @@ private:
     ETabletBackupState BackupState_ = ETabletBackupState::None;
 
     PHOENIX_DECLARE_POLYMORPHIC_TYPE(TTablet, 0x4148f61b);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TTablet);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TTablet)

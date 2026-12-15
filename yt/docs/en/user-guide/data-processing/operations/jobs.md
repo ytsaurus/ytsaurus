@@ -12,7 +12,7 @@ A job consists of one or more processes. Every job has a system process called `
 
 `JobProxy` retrieves input data from cluster nodes and passes it to the user process through file descriptors. It also receives processing results through file descriptors. In addition, `JobProxy` tracks the user process's resource consumption and reports it to the node that runs the job.
 
-![JobProxy transfers data between cluster nodes and the UserJob process](../../../../_images/job_anatomy_en.svg =800x)
+![JobProxy transfers data between cluster nodes and the UserJob process](../../../../_images/job_anatomy_en.svg){width=800}
 
 ## Job environment {#job-environment}
 

@@ -329,7 +329,7 @@ You register the external state in the `external_state_managers` section of `Com
 
 The `external_state_manager_class_name` field specifies the registered external state manager class. For a typical scenario, this is `"NYT::NFlow::TSimpleExternalStateManager"`. For more details on available managers, see the [C++ documentation](../../../flow/cpp/state.md#external-state).
 
-You need to create the state table in advance{% if audience == "internal" %}, for example, using [YtSync]({{yt-sync-docs}}/){% endif %}.
+You need to create the state table in advance{% if audience == "internal" %}, for example, using [YtSync](../../../../ru/pando/index.md){% endif %}.
 
 ## See also
 

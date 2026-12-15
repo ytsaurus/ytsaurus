@@ -14,6 +14,8 @@
 
 #include <yt/yt/core/concurrency/public.h>
 
+#include <yt/yt/core/phoenix/yson_decl.h>
+
 #include <library/cpp/yt/misc/property.h>
 
 namespace NYT::NSecurityServer {
@@ -250,7 +252,9 @@ public:
         using TLoadContext = NCellMaster::TLoadContext;
 
         PHOENIX_DECLARE_TYPE(TActiveTransactionCountLimitsOverride, 0x531e6e87);
+        PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TActiveTransactionCountLimitsOverride);
     };
+
     DEFINE_BYVAL_RW_PROPERTY(std::optional<TActiveTransactionCountLimitsOverride>, ActiveTransactionCountAlertThresholdAndLimitOverride);
 
     //! Hashed password used for authentication. If equals to |std::nullopt|,
@@ -334,6 +338,7 @@ private:
     TUserRequestLimitsOptions& RequestRateLimitsForWorkloadType(EUserWorkloadType type);
 
     PHOENIX_DECLARE_TYPE(TUser, 0x933eca39);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TUser);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TUser)

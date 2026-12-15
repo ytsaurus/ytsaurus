@@ -6,6 +6,8 @@
 
 #include <yt/yt/core/concurrency/serialized_invoker.h>
 
+#include <yt/yt/core/misc/memory_usage_tracker.h>
+
 #include <deque>
 #include <limits>
 
@@ -25,11 +27,13 @@ TPageCache::TPageCache(
     TPageCacheConfigPtr config,
     IChunkHandlerPtr chunkHandler,
     IInvokerPtr invoker,
+    IMemoryUsageTrackerPtr memoryUsageTracker,
     TLogger logger)
     : Config_(std::move(config))
     , ChunkHandler_(std::move(chunkHandler))
     , Invoker_(std::move(invoker))
     , SerializedInvoker_(CreateSerializedInvoker(Invoker_))
+    , MemoryUsageTracker_(std::move(memoryUsageTracker))
     , PageSize_(Config_->PageSize)
     , MaxPages_(Config_->Capacity / PageSize_)
     , DirtyDataSoftLimit_(static_cast<i64>(Config_->DirtyDataSoftLimitCapacityFraction * Config_->Capacity) / PageSize_ * PageSize_)
@@ -165,9 +169,7 @@ TFuture<void> TPageCache::ScheduleDirtyDataWriteback(std::optional<i64> maxDirty
             auto guard = Guard(Lock_);
             for (i64 pageIndex : DirtyPagesList_) {
                 auto& page = Pages_.at(pageIndex);
-                auto snapshot = TSharedMutableRef::Allocate<TPageCacheBufferTag>(
-                    PageSize_,
-                    {.InitializeStorage = false});
+                auto snapshot = AllocateBuffer(PageSize_);
                 std::copy(page.Data.Begin(), page.Data.End(), snapshot.Begin());
                 dirtyPages.push_back({
                     pageIndex,
@@ -237,9 +239,7 @@ TFuture<void> TPageCache::ScheduleDirtyDataWriteback(std::optional<i64> maxDirty
                 } else {
                     // Multiple adjacent pages — allocate a merged buffer and copy all pages into it.
                     i64 rangeBytes = numPagesInRange * PageSize_;
-                    auto merged = TSharedMutableRef::Allocate<TPageCacheBufferTag>(
-                        rangeBytes,
-                        {.InitializeStorage = false});
+                    auto merged = AllocateBuffer(rangeBytes);
                     for (i64 i = rangeStart; i < rangeEnd; ++i) {
                         const auto& page = dirtyPages[i];
                         i64 offsetInMerged = (i - rangeStart) * PageSize_;
@@ -356,17 +356,10 @@ TFuture<TReadResponse> TPageCache::Read(i64 offset, i64 length, const TReadOptio
         .With("Length", length)
         .WithFormat("Cookie", "%x", options.Cookie);
 
+    auto result = AllocateBuffer(length);
     if (length == 0) {
-        auto result = TSharedMutableRef::Allocate<TPageCacheBufferTag>(
-            0,
-            {.InitializeStorage = false});
         return MakeFuture<TReadResponse>(TReadResponse(std::move(result), /*shouldStopUsingDevice*/ false));
     }
-
-    // Allocate result buffer.
-    auto result = TSharedMutableRef::Allocate<TPageCacheBufferTag>(
-        length,
-        {.InitializeStorage = false});
 
     const i64 firstPageIndex = offset / PageSize_;
     const i64 lastPageIndex = (offset + length - 1) / PageSize_;
@@ -452,9 +445,7 @@ TFuture<TReadResponse> TPageCache::Read(i64 offset, i64 length, const TReadOptio
             // Allocate full-page buffers and fill them OUTSIDE the spinlock.
             for (auto& info : missingPages) {
                 i64 rpcPageOffset = info.PageIndex * PageSize_ - rangeBegin;
-                info.Data = TSharedMutableRef::Allocate<TPageCacheBufferTag>(
-                    PageSize_,
-                    {.InitializeStorage = false});
+                info.Data = AllocateBuffer(PageSize_);
                 std::copy(
                     rpcResponse.Data.Begin() + rpcPageOffset,
                     rpcResponse.Data.Begin() + rpcPageOffset + PageSize_,
@@ -581,9 +572,7 @@ TFuture<TWriteResponse> TPageCache::Write(i64 offset, const TSharedRef& data, co
                 auto [newIt, inserted] = Pages_.try_emplace(pageIndex);
                 YT_VERIFY(inserted);
                 auto& page = newIt->second;
-                page.Data = TSharedMutableRef::Allocate<TPageCacheBufferTag>(
-                    PageSize_,
-                    {.InitializeStorage = false});
+                page.Data = AllocateBuffer(PageSize_);
                 // New page starts clean — add to CleanPagesList_.
                 CleanPagesList_.push_back(pageIndex);
                 page.LruIter = std::prev(CleanPagesList_.end());
@@ -637,9 +626,7 @@ TFuture<TWriteResponse> TPageCache::Write(i64 offset, const TSharedRef& data, co
                 if (inserted) {
                     // New page — initialize from RPC data, then overlay our bytes.
                     YT_VERIFY(std::ssize(rpcResponse.Data) == PageSize_);
-                    page.Data = TSharedMutableRef::Allocate<TPageCacheBufferTag>(
-                        PageSize_,
-                        {.InitializeStorage = false});
+                    page.Data = AllocateBuffer(PageSize_);
                     std::copy(
                         rpcResponse.Data.Begin(),
                         rpcResponse.Data.Begin() + PageSize_,
@@ -766,6 +753,17 @@ TFuture<TWriteResponse> TPageCache::WriteBatch(
     // must use Write() to go through the cache.
     return MakeFuture<TWriteResponse>(
         TError("WriteBatch is not supported by page cache"));
+}
+
+TSharedMutableRef TPageCache::AllocateBuffer(i64 size) const
+{
+    auto buffer = TSharedMutableRef::Allocate<TPageCacheBufferTag>(size, {.InitializeStorage = false});
+    if (!MemoryUsageTracker_) {
+        return buffer;
+    }
+
+    auto tracked = MemoryUsageTracker_->Track(buffer);
+    return TSharedMutableRef(buffer, tracked.GetHolder());
 }
 
 void TPageCache::Start()

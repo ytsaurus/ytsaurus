@@ -86,13 +86,18 @@ protected:
             });
     }
 
-    void CheckRuntimeData(const TYsonString& data, const TSetNodeOptions& options, ui64 watermark = 100)
+    void CheckWatermark(const IMapNodePtr& value, const TSetNodeOptions& options, ui64 watermark, TStringBuf column)
     {
-        auto value = ConvertTo<IMapNodePtr>(data)->GetChildOrThrow("watermark")->AsMap();
-        EXPECT_EQ(value->GetChildValueOrThrow<std::string>("column_name"), "system_timestamp");
+        EXPECT_EQ(value->GetChildValueOrThrow<std::string>("column_name"), column);
         EXPECT_EQ(value->GetChildValueOrThrow<ui64>("watermark"), watermark);
         EXPECT_EQ(value->GetChildValueOrThrow<std::string>("comparison_operator"), "less");
         EXPECT_EQ(options.Timeout, Config_->Timeout);
+    }
+
+    void CheckRuntimeData(const TYsonString& data, const TSetNodeOptions& options, ui64 watermark = 100)
+    {
+        auto value = ConvertTo<IMapNodePtr>(data)->GetChildOrThrow("watermark")->AsMap();
+        CheckWatermark(value, options, watermark, /*column*/ "system_timestamp");
     }
 
     static TYsonString BuildChaosTable(TStringBuf replicas)
@@ -120,6 +125,22 @@ TEST_W(TInputMessagesWatermarkTest, PlainTables)
                 return OKFuture;
             });
     }
+    Advance();
+}
+
+TEST_W(TInputMessagesWatermarkTest, AdditionalTable)
+{
+    Config_->AdditionalSystemWatermarkTables["//application/reader_state"] = "published_at";
+    ExpectPlainTable("//pipeline/input_messages");
+    ExpectMissingCompactTable();
+    ExpectPlainTable("//application/reader_state");
+    EXPECT_CALL(*Client_, SetNode("//pipeline/input_messages/@custom_runtime_data", _, _))
+        .WillOnce(Return(OKFuture));
+    EXPECT_CALL(*Client_, SetNode("//application/reader_state/@custom_runtime_data/watermark", _, _))
+        .WillOnce([this] (const TYPath& /*path*/, const TYsonString& data, const TSetNodeOptions& options) {
+            EXPECT_NO_THROW(CheckWatermark(ConvertTo<IMapNodePtr>(data), options, /*watermark*/ 100, /*column*/ "published_at"));
+            return OKFuture;
+        });
     Advance();
 }
 

@@ -6,6 +6,8 @@
 
 #include <yt/yt/server/master/object_server/object.h>
 
+#include <yt/yt/core/phoenix/yson_decl.h>
+
 namespace NYT::NTransactionServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -54,6 +56,7 @@ private:
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TTransactionRotator, 0x694003a8);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TTransactionRotator);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

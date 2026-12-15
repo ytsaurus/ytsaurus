@@ -24,6 +24,8 @@ class TSimpleExternalState
     , public ICustomYsonView
 {
 public:
+    //! Base row. Use either direct access or the column API. Pending column updates
+    //! take precedence until #ConstructPayload() or #Clear().
     TPayload Payload;
     NTableClient::TTableSchemaPtr Schema;
 
@@ -43,14 +45,36 @@ public:
     NTableClient::TUnversionedValue GetColumn(TStringBuf columnName) const;
     NTableClient::TUnversionedValue GetColumn(int columnId) const;
 
+    template <class T>
+    void SetColumnValue(TStringBuf columnName, const T& value);
+    template <class T>
+    void SetColumnValue(int columnId, const T& value);
+
+    //! Replaces a single column. Subsequent reads see the new value immediately.
+    void SetColumn(TStringBuf columnName, NTableClient::TUnversionedValue value);
+    void SetColumn(int columnId, NTableClient::TUnversionedValue value);
+
+    //! Applies pending column updates to #Payload. Reuses the row if there are no updates.
+    const TPayload& ConstructPayload();
+
     void Clear() override;
     bool IsEmpty() const override;
 
     NYson::TYsonString ToYsonView() const override;
 
 private:
+    friend class TSimpleExternalStateManager;
+
     std::optional<ETimestampFormat> TimestampFormat_;
     int TimestampColumnIndex_ = -1;
+
+    // A default-constructed value is TheBottom. Null is an explicit update.
+    std::vector<NTableClient::TUnversionedOwningValue> Overrides_;
+
+    int GetColumnCount() const;
+    int GetColumnIndex(TStringBuf columnName) const;
+    void ValidateColumnId(int columnId) const;
+    void SetPayload(TPayload payload);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -176,7 +200,7 @@ public:
     void ValidateTimestampFilter() const final;
     TFuture<TListResult> List(TFilter filter, i64 limit, std::optional<TKey> offsetExclusive) final;
 
-    ICompanionStateAdapterPtr CreateCompanionAdapter(std::string stateName) final;
+    ICompanionStateAdapterPtr CreateCompanionAdapter(TStateName stateName) final;
 
 private:
     class TCompanionAdapter;
@@ -258,7 +282,7 @@ public:
     void ValidateTimestampFilter() const final;
     TFuture<TListResult> List(TFilter filter, i64 limit, std::optional<TKey> offsetExclusive) final;
 
-    ICompanionStateAdapterPtr CreateCompanionAdapter(std::string stateName) final;
+    ICompanionStateAdapterPtr CreateCompanionAdapter(TStateName stateName) final;
 
 private:
     class TCompanionAdapter;

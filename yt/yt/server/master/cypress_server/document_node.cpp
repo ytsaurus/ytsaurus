@@ -5,6 +5,7 @@
 #include <yt/yt/core/ytree/ephemeral_node_factory.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NCypressServer {
 
@@ -27,16 +28,19 @@ void TDocumentNode::RegisterMetadata(auto&& registrar)
 {
     registrar.template BaseType<TCypressNode>();
 
-    registrar.template PropertyField<1,
+    registrar.PropertyField(
+        /*tag*/ 1,
+        "Value_",
         [] (const TThis* this_) {
             return std::string(ConvertToYsonString(this_->Value_).AsStringBuf());
         },
         [] (TThis* this_, std::string serializedValue) {
             this_->Value_ = ConvertToNode(TYsonString(serializedValue));
-        }>("Value_")();
+        })();
 }
 
 PHOENIX_DEFINE_TYPE(TDocumentNode);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TDocumentNode);
 
 ////////////////////////////////////////////////////////////////////////////////
 

@@ -5,6 +5,7 @@
 #include <yt/yt/server/master/cell_master/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NChunkServer {
 
@@ -113,6 +114,9 @@ void TChunkViewModifier::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TChunkViewModifier);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkViewModifier);
+
+////////////////////////////////////////////////////////////////////////////////
 
 int CompareButForReadRange(const TChunkViewModifier& lhs, const TChunkViewModifier& rhs)
 {
@@ -193,8 +197,6 @@ void TChunkView::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(3, Modifier_);
 }
 
-PHOENIX_DEFINE_TYPE(TChunkView);
-
 TReadRange TChunkView::GetCompleteReadRange(TComparator comparator)
 {
     auto lowerKeyBound = GetLowerKeyBoundOrThrow(UnderlyingTree_, comparator.GetLength());
@@ -228,6 +230,11 @@ THunkChunkTreeStatistics TChunkView::GetHunkStatistics() const
 {
     return GetHunkChunkTreeStatistics(UnderlyingTree_);
 }
+
+PHOENIX_DEFINE_TYPE(TChunkView);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkView);
+
+////////////////////////////////////////////////////////////////////////////////
 
 int CompareButForReadRange(const TChunkView* lhs, const TChunkView* rhs)
 {

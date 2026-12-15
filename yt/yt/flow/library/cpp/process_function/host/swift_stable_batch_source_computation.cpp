@@ -21,7 +21,7 @@
 #include <yt/yt/flow/library/cpp/connectors/common/ordered_source_base.h>
 
 #include <yt/yt/flow/library/cpp/misc/prefetch.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <contrib/libs/pdqsort/pdqsort.h>
 
@@ -115,7 +115,7 @@ void ValidateSwiftStableBatchSourceSpecSpecifics(const TComputationSpec& spec)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TSwiftStableBatchSourceComputation::ValidateSpec(const TComputationSpec& spec)
+void TSwiftStableBatchSourceComputation::ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& /*context*/)
 {
     ValidateOrderedSourceSpec(spec, "TSwiftStableBatchSourceComputation");
     ValidateSwiftStableBatchSourceSpecSpecifics(spec);
@@ -198,6 +198,7 @@ void TSwiftStableBatchSourceComputation::DoExecute(const IComputationRunContextP
         auto iterGuard = StartRunIteration(context);
         const auto [now, uniqueSeqNo] = GenerateGlobalUniqueSeqNo();
         DoInit(StateManager_->CreateContext());
+        CommitInitialSourceProgress();
         isFinished = UpdateStatus(/*reportTime*/ now, /*systemWatermark*/ now, prepareInflights(WatermarkGenerator_->Apply(BuildInflights(context, now), {*ActiveSourceStreamId_})));
         FinishRunIteration();
     }

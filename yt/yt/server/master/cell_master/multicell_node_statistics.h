@@ -8,6 +8,7 @@
 #include <yt/yt/client/object_client/public.h>
 
 #include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
 
 namespace NYT::NCellMaster {
 
@@ -64,6 +65,7 @@ private:
     void RecomputeClusterCellStatistics();
 
     PHOENIX_DECLARE_TYPE(TMulticellNodeStatistics, 0x063732b1);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TMulticellNodeStatistics);
 };
 
 static_assert(CMulticellStatisticsValue<TMulticellNodeStatistics>);

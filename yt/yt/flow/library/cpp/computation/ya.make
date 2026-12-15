@@ -28,6 +28,7 @@ SRCS(
     stores/compact_output_store.cpp
     stores/input_store.cpp
     stores/paged_timer_store.cpp
+    stores/repair_reader.cpp
     stores/timer_page_catalogue.cpp
     stores/timer_page_data.cpp
     stores/timer_store_conversion.cpp
@@ -56,6 +57,7 @@ PEERDIR(
     yt/yt/flow/library/cpp/common
     yt/yt/flow/library/cpp/distributed_throttler
     yt/yt/flow/library/cpp/resources
+    yt/yt/flow/library/cpp/status_profiler
     yt/yt/flow/library/cpp/tables
     yt/yt/flow/library/cpp/connectors/common
     yt/yt/flow/library/cpp/misc

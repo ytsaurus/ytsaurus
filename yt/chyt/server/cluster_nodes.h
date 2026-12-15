@@ -3,6 +3,7 @@
 #include "private.h"
 
 #include <Client/ConnectionPoolWithFailover.h>
+
 #include <Interpreters/Cluster.h>
 #include <Interpreters/Context.h>
 

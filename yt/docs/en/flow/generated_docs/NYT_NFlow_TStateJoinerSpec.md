@@ -8,7 +8,7 @@ Source: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/librar
 || `computation_id` | **Type**: [NYT::NFlow::TComputationId](./all_yson_structs#NYT_NFlow_TComputationId)
 **Required parameter**
 The `Computation` whose internal state is read by this joiner. ||
-|| `state_name` | **Type**: `std::string`
+|| `state_name` | **Type**: [NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)
 **Required parameter**
 The state client name of the target `Computation` — the prefix passed to `InitClient` (starts with `/`). ||
 || `join_on` | **Type**: `NYT::TIntrusivePtr<`[NYT::NFlow::TStateJoinSpec](./all_yson_structs#NYT_NFlow_TStateJoinSpec)`>`

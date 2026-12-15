@@ -7,6 +7,7 @@
 #include <yt/yt/server/lib/tablet_server/proto/tablet_manager.pb.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NTabletServer {
 
@@ -23,6 +24,8 @@ void TTabletResources::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TTabletResources);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void Serialize(const TTabletResources& tabletResources, NYTree::TFluentMap& fluent)
 {
@@ -61,6 +64,8 @@ void TTabletCellBundleQuota::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TTabletCellBundleQuota);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void Serialize(const TTabletCellBundleQuota& resources, NYTree::TFluentMap& fluent)
 {
@@ -115,6 +120,8 @@ void TTabletCellBundleResources::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TTabletCellBundleResources);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void Serialize(const TTabletCellBundleResources& resources, NYTree::TFluentMap& fluent)
 {

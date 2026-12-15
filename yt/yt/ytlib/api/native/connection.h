@@ -140,6 +140,10 @@ struct IConnection
 
     virtual const NRpc::IChannelFactoryPtr& GetChannelFactory() = 0;
 
+    virtual NRpc::IChannelPtr GetFlowControllerChannel(
+        const std::string& address,
+        const std::optional<std::string>& certificatePem) = 0;
+
     virtual NRpc::IChannelPtr GetChaosChannelByCellId(
         NObjectClient::TCellId cellId,
         NHydra::EPeerKind peerKind = NHydra::EPeerKind::Leader) = 0;

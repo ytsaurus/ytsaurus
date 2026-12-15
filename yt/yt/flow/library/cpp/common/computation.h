@@ -15,6 +15,7 @@
 #include "stream_inflight_limits.h"
 
 #include <yt/yt/flow/library/cpp/misc/public.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/client/api/public.h>
 #include <yt/yt/client/cache/cache.h>
@@ -50,6 +51,7 @@ struct TComputationContextBase
 {
     TComputationSpecPtr ComputationSpec;
     bool FailureHandlerEnabled = false;
+    EProgressMode ProgressMode = EProgressMode::Traverse;
     TFlowCoreTarget FlowCoreTarget;
     NClient::NCache::IClientsCachePtr ClientsCache;
     NYPath::TRichYPath PipelinePath;
@@ -104,6 +106,7 @@ struct TDynamicComputationContextBase
     i64 SpecGeneration = 0;
     TDynamicComputationSpecPtr DynamicComputationSpec;
     TDynamicPartitionSpecPtr DynamicPartitionSpec;
+    TDynamicFailureHandlerSpecPtr FailureHandler = New<TDynamicFailureHandlerSpec>();
     THashMap<TThrottlerId, TDynamicThrottlerSpecPtr> Throttlers;
 };
 
@@ -163,6 +166,9 @@ struct TComputationStatus
 {
     std::optional<THashMap<TKey, TInstant>> ObservedKeys;
     TNodeTraverseDataPtr NodeTraverse;
+    THashMap<TStreamId, TStreamProgressReportPtr> StreamReports;
+    //! Commit points in timestamp order, including the latest one on every heartbeat.
+    std::vector<TInflightPointPtr> InflightHistory;
     TProcessingObservationPtr ProcessingObservation;
     TComputationPartitionStatusPtr PartitionStatus;
     //! Run iterations that had input to process; idle ones (no messages, timers or visits) do not count.
@@ -282,8 +288,12 @@ public:
 
     virtual void SetInputTraverse(
         THashMap<TStreamId, TStreamTraverseDataPtr> inputStreams) = 0;
+    //! Computations using InflightWindows implement this method to receive their input progress.
+    virtual void SetInputProgress(THashMap<TStreamId, TStreamProgressPtr> inputStreams);
 
     virtual TComputationStatusPtr GetStatus() = 0;
+    //! Discards pending commits through |timestamp|, inclusive.
+    virtual void TrimInflightHistory(NTransactionClient::TTimestamp timestamp);
 };
 
 DEFINE_REFCOUNTED_TYPE(IComputation);

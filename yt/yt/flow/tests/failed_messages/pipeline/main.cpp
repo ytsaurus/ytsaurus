@@ -2,6 +2,7 @@
 #include <yt/yt/flow/library/cpp/common/process_function.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/runtime_context.h>
+#include <yt/yt/flow/library/cpp/common/runtime_init_context.h>
 
 #include <yt/yt/flow/library/cpp/runner/init.h>
 #include <yt/yt/flow/library/cpp/runner/simple_runner_program.h>
@@ -14,6 +15,11 @@ class TCaptureFunction
     : public IProcessFunction
 {
 public:
+    void Init(const IRuntimeInitContextPtr& context) override
+    {
+        context->InitClient<i64>(SuccessCount_, "success_count");
+    }
+
     void ProcessMessage(
         const TInputMessageConstPtr& message,
         const IOutputCollectorPtr& output,
@@ -27,8 +33,13 @@ public:
             return;
         }
 
+        auto count = SuccessCount_.GetState(message->Key);
+        ++*count;
         output->AddMessage(context->ConvertToOutputMessage(*message, TStreamId("output")));
     }
+
+private:
+    TMutableStateKeyClient<i64> SuccessCount_;
 };
 
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TCaptureFunction);

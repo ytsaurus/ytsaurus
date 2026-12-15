@@ -72,7 +72,7 @@ void TTransformOrderedSourceCompanionComputation::DoProcess(
 
     THashMap<TMessageId, TInputMessageConstPtr> messageMap;
     THashMap<TStreamId, NTableClient::TTableSchemaPtr> sourceStreamsSchemas;
-    THashMap<std::string, THashMap<TKey, TStateAccessor<TCompanionState>>> internalStateMap;
+    THashMap<TStateName, THashMap<TKey, TStateAccessor<TCompanionState>>> internalStateMap;
 
     auto addInternalStatesForKey = [&] (const TKey& key) {
         for (const auto& [stateName, stateClient] : InternalStateClients_) {

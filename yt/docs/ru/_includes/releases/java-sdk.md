@@ -8,6 +8,43 @@
 
 **Релизы:**
 
+{% cut "**1.2.18**" %}
+
+**Дата релиза:** 2026-12-03
+
+
+**Страница релиза:** [1.2.18](https://github.com/ytsaurus/ytsaurus/releases/tag/java-sdk/1.2.18)
+
+
+**Maven Central:** [1.2.18](https://central.sonatype.com/artifact/tech.ytsaurus/ytsaurus-client/1.2.18)
+
+
+#### Возможности:
+- Добавлены временные метки барьеров таблетов в `getTabletInfos`: `TabletInfo.getBarrierTimestamp()` [fbc31ea5a24d97eb9030ca68408ea7885851cbde]
+- Добавлена поддержка параметров прогресса Query Tracker в `GetQuery`: `GetQuery.Builder.setProgressOptions` [d7e3b8eb27f7227d43afc1634412f60eb70a21c3]
+- Добавлены дайджесты столбцов HyperLogLog: `ColumnarStatistics.getColumnHyperLogLogDigests()` и `HyperLogLogDigest` [0183c80660c5e3b89909e37dcf7d251417856287]
+- Добавлен `getColumnarStatistics` с весами данных и минимальными и максимальными значениями для каждого столбца [a9596c94995d5f36ff591eba42b69b74b1fb76e3]
+- В `ReshardTable` добавлен параметр `setCumulativeDataWeights` [7cbe51b5495d705c6ae6473d9a9d295d5c6b74c3]
+- В `RpcRequestDescriptor` добавлены адрес RPC-прокси и идентификатор исходного запроса [418efa1ff0cdcf27a87a4c2f4e8c95fd05f6a61a]
+- Таблицы в Arrow теперь читаются через универсальный формат наборов строк `Format.arrow()` вместо `RF_ARROW` [e5335aed35140a27731b25266786156bcb77db41]
+- SDK теперь собирается с JDK 21; опубликованные артефакты остаются совместимыми с Java 11 [76dd5ff6ba661c731ab8f9517da01727a5e870ab]
+- Добавлена поддержка доступа к YTsaurus через прямой прокси HTTP CONNECT: `ClientBuilder.setHttpConnectProxy(host, port)` направляет через прокси как обнаружение HTTP-прокси, так и RPC-трафик [c3198b2e6d29bf860a3942da1b0ff414f5b599b4]
+
+#### Исправления:
+- Исправлена утечка потока обнаружения HTTP-прокси при закрытии `YTsaurusClient`: в Java 21 и более поздних версиях поток останавливается при закрытии, а в Java 11–20 — после удаления клиента сборщиком мусора [0a66f47a98179fc9de82c4a68482bab25b1336d3]
+- Средство записи таблиц с `needRetries` теперь повторно отправляет неудачные пакеты согласно собственной политике (до 10 попыток), а не `RetryPolicy` из `RpcOptions` [8923d9e62ba50dea80cd9a012baa1794e5c18813]
+- Исправлено сравнение составных значений на равенство в `UnversionedValue` [64d040b59d0b6953e888ecfba971f88df2e306cc]
+- По умолчанию в операциях для Focal используется канонический путь базового слоя Porto без расширения `app_latest` [16f2e76ec5a655443366d93edc6a21f78cf4d602]
+- В `RichYPath` добавлена поддержка путей `&#<id>` [f17ad9b1412893e8230a7b3cafb9f2bf00bf024b]
+- Исправлено сжатие shuffle: теперь кодек задаётся один раз с помощью `StartShuffle.Builder.setCodec`; push-based shuffle приводил к повреждению данных при чтении, если кодеки чтения и записи различались, а pull-based shuffle игнорировал сжатие [d02ecae3e533bc7a58f3de445f17730aca80a866]
+- Максимальная точность десятичных чисел увеличена с 35 до 76; `Decimal.binaryToText` теперь выбрасывает исключение, если длина двоичного представления не соответствует точности [9f61f1be62c831a52939509afae8dba0ff36177c]
+- Несовместимое изменение: конфигурации чтения и записи shuffle теперь задаются один раз с помощью `StartShuffle.Builder.setConfig`, который принимает всю конфигурацию shuffle и заменяет `setPushConfig` (прежняя push-конфигурация перемещена в ключ `push`); `setConfig` удалён из `CreateShuffleReader` и `CreateShuffleWriter`. Чтение shuffle теперь выполняется в категории нагрузки `user_batch` вместо `idle` [6aee6745e5c601d4b3b7df18dd4708fa9a0940d7]
+- Исправлены гонки в средствах чтения таблиц, партиций и потоков shuffle [1c33b92a5eed5066826711b4ded9e4fc9b6997d4]
+
+
+{% endcut %}
+
+
 {% cut "**1.2.17**" %}
 
 **Дата релиза:** 2026-07-30

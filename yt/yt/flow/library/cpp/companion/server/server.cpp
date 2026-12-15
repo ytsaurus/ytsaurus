@@ -1,6 +1,7 @@
 #include "server.h"
 
 #include "companion_service.h"
+#include "config.h"
 #include "monitoring.h"
 
 #include "private.h"
@@ -35,14 +36,17 @@ TCompanionServer::TCompanionServer(
     : Config_(std::move(config))
     , Monitoring_(New<TCompanionMonitoring>(Config_, registry))
 {
+    ValidateCompanionRpcEndpoint(*Config_);
     ThreadPool_ = CreateThreadPool(
         static_cast<int>(NSystemInfo::CachedNumberOfCpus()),
         "Companion");
     YT_VERIFY(maxBatchRpcSize > 0 && maxBatchRpcSize <= NCompanion::MaxCompanionBatchRpcSize);
     Context_ = CreateCompanionServerContext(Config_, ThreadPool_->GetInvoker());
     Context_->MaxBatchRpcSize = maxBatchRpcSize;
-    RpcServer_ = NRpc::NBus::CreateBusServer(
-        NBus::NTcp::CreateBusServer(NBus::NTcp::TBusServerConfig::CreateTcp(Config_->Port)));
+    auto busConfig = Config_->UnixDomainSocketPath
+        ? NBus::NTcp::TBusServerConfig::CreateUds(*Config_->UnixDomainSocketPath)
+        : NBus::NTcp::TBusServerConfig::CreateTcp(Config_->Port);
+    RpcServer_ = NRpc::NBus::CreateBusServer(NBus::NTcp::CreateBusServer(std::move(busConfig)));
     RpcServer_->RegisterService(CreateCompanionService(
         std::move(pipeline),
         Context_,
@@ -52,7 +56,8 @@ TCompanionServer::TCompanionServer(
 void TCompanionServer::Start()
 {
     YT_TLOG_INFO("Starting companion server")
-        .With("Port", Config_->Port);
+        .With("Port", Config_->Port)
+        .With("UnixDomainSocketPath", Config_->UnixDomainSocketPath);
     RpcServer_->Start();
     Monitoring_->Start();
 }

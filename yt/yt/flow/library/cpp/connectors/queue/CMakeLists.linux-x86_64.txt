@@ -37,6 +37,7 @@ target_link_libraries(cpp-connectors-queue PUBLIC
   library-cpp-common
   cpp-connectors-common
   library-cpp-resources
+  library-cpp-status_profiler
   yt-yt-core
   yt-yt-client
   library-query-engine_api
@@ -73,6 +74,7 @@ target_link_libraries(cpp-connectors-queue.global PUBLIC
   library-cpp-common
   cpp-connectors-common
   library-cpp-resources
+  library-cpp-status_profiler
   yt-yt-core
   yt-yt-client
   library-query-engine_api

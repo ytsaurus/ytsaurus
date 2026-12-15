@@ -7,6 +7,7 @@
 #include <yt/yt/server/master/cell_master/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NTabletServer {
 
@@ -34,8 +35,6 @@ void THunkStorageNode::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(2, WriteQuorum_);
     PHOENIX_REGISTER_FIELD(3, AssociatedNodeIds_);
 }
-
-PHOENIX_DEFINE_TYPE(THunkStorageNode);
 
 void THunkStorageNode::ValidateRemount() const
 {
@@ -78,6 +77,9 @@ void THunkStorageNode::ValidateReshard(
         THROW_ERROR_EXCEPTION("Cannot reshard hunk storage node with \"cumulative_data_weights\"");
     }
 }
+
+PHOENIX_DEFINE_TYPE(THunkStorageNode);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(THunkStorageNode);
 
 ////////////////////////////////////////////////////////////////////////////////
 

@@ -443,6 +443,9 @@ public:
                 }
 
                 auto referencedHunkChunks = GetReferencedHunkChunks(chunk);
+                i64 chunkSize = chunk->GetCompressedDataSize();
+
+                TCompactFlatMap<int, TCompactVector<int, 2>, 2> descendantsByOldTablet;
 
                 auto tabletsRange = GetIntersectingTablets(newTablets, readRange, comparator);
                 for (auto it = tabletsRange.Begin(); it != tabletsRange.End(); ++it) {
@@ -481,7 +484,7 @@ public:
                         relativeOldTabletIndex < endRelativeOldTabletIndex;
                         ++relativeOldTabletIndex)
                     {
-                        inheritedTabletSizes[relativeNewTabletIndex][relativeOldTabletIndex] += chunk->GetCompressedDataSize();
+                        descendantsByOldTablet[relativeOldTabletIndex].push_back(relativeNewTabletIndex);
                     }
 
                     // Chunks or chunk views created directly from chunks may be attached to tablets as is.
@@ -520,6 +523,16 @@ public:
                         }
                     } else {
                         YT_ABORT();
+                    }
+                }
+
+                for (const auto& [oldTabletIndex, descendants] : descendantsByOldTablet) {
+                    i64 share = chunkSize / std::ssize(descendants);
+                    i64 remainder = chunkSize % std::ssize(descendants);
+
+                    // Give the first descendants one extra byte each to preserve the chunk size.
+                    for (int index = 0; index < std::ssize(descendants); ++index) {
+                        inheritedTabletSizes[descendants[index]][oldTabletIndex] += share + (index < remainder);
                     }
                 }
             }
@@ -570,9 +583,9 @@ public:
                 originatorTablets.reserve(inheritedTabletSizes[relativeNewTabletIndex].size());
 
                 auto lowerPivot = newTablet->GetPivotKeyBound();
-                auto upperPivot = relativeNewTabletIndex == std::ssize(newTablets) - 1
+                auto upperPivot = newTablet->GetIndex() == std::ssize(tablets) - 1
                     ? TOwningKeyBound::MakeEmpty(/*isUpper*/ false)
-                    : tablets[relativeNewTabletIndex + 1]->As<TTablet>()->GetPivotKeyBound();
+                    : tablets[newTablet->GetIndex() + 1]->As<TTablet>()->GetPivotKeyBound();
 
                 auto [relativeOldTabletIndex, endRelativeOldTabletIndex] = GetIntersectingTablets(
                     TRange(oldPivotKeyBounds.begin(), std::prev(oldPivotKeyBounds.end())),

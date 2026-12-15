@@ -97,6 +97,7 @@ private:
     void InitializeProfilingCounters();
 
     PHOENIX_DECLARE_VIRTUAL_TYPE(TCellBundle, 0x3cc00dcd);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TCellBundle);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TCellBundle)

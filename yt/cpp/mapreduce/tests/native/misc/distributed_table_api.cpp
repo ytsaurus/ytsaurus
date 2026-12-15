@@ -2,6 +2,8 @@
 
 #include <library/cpp/testing/gtest/gtest.h>
 
+#include <util/generic/size_literals.h>
+
 using namespace NYT;
 using namespace NYT::NTesting;
 
@@ -69,6 +71,33 @@ TEST(DistributedWriteTable, WriteNode)
     auto reader = client->CreateTableReader<TNode>(path);
 
     EXPECT_EQ(reader->GetRow(), row);
+}
+
+TEST(DistributedWriteTable, WriteCompositeRows)
+{
+    TTestDistributedWriteTableFixture fixture;
+    auto client = fixture.GetClient();
+    auto path = fixture.GetTablePath();
+    auto session = client->StartDistributedWriteTableSession(path, /*cookieCount*/ 1);
+    auto writer = client->CreateTableFragmentWriter<TNode>(session.Cookies_.front());
+
+    TNode row;
+    row["values"] = TNode::CreateList({1.0, 2.0});
+    row["strings"] = TNode::CreateList({"abc", "def"});
+    row["payload"] = TString(40_KB, 'x');
+    for (int index = 0; index < 3; ++index) {
+        writer->AddRow(row);
+    }
+    writer->Finish();
+    client->FinishDistributedWriteTableSession(session.Session_, {writer->GetWriteFragmentResult()});
+
+    auto reader = client->CreateTableReader<TNode>(path);
+    for (int index = 0; index < 3; ++index) {
+        ASSERT_TRUE(reader->IsValid());
+        EXPECT_EQ(reader->GetRow(), row);
+        reader->Next();
+    }
+    EXPECT_FALSE(reader->IsValid());
 }
 
 TEST(DistributedWriteTable, WriteYaMR)

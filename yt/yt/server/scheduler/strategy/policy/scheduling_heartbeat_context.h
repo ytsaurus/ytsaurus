@@ -66,7 +66,7 @@ struct ISchedulingHeartbeatContext
     virtual TJobResources GetNodeFreeResourcesWithoutDiscount() const = 0;
 
     virtual TJobResources GetNodeFreeResourcesWithDiscount() const = 0;
-    virtual TDiskResources GetNodeFreeDiskResourcesWithDiscount(const TJobResources& allocationResources) const = 0;
+    virtual TDiskResources GetNodeFreeDiskResourcesWithDiscount() const = 0;
 
     virtual const std::vector<TStartedAllocation>& StartedAllocations() const = 0;
     virtual const std::vector<TAllocationPtr>& RunningAllocations() const = 0;
@@ -75,6 +75,7 @@ struct ISchedulingHeartbeatContext
     //! Returns |true| if node has enough resources to start allocation with given limits.
     virtual bool CanStartAllocation(
         const TJobResourcesWithQuota& allocationResources,
+        bool considerDiskUsage,
         TEnumIndexedArray<EJobResourceWithDiskQuotaType, bool>* unsatisfiedResources) const = 0;
     //! Returns |true| if any more new allocations can be scheduled at this node.
     virtual bool CanStartMoreAllocations(

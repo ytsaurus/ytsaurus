@@ -30,6 +30,9 @@ struct TPersistedStateManagerConfig
     // Maximal number of modified rows of dynamic table in one transaction.
     ssize_t MaxWritesPerTransaction{};
 
+    // Absolute table paths on the pipeline cluster and their system timestamp columns.
+    THashMap<NYPath::TYPath, std::string> AdditionalSystemWatermarkTables;
+
     REGISTER_YSON_STRUCT(TPersistedStateManagerConfig);
 
     static void Register(TRegistrar registrar);

@@ -106,7 +106,8 @@ public:
 
     TError InitOrUpdateOperationSchedulingSegment(
         TOperationId operationId,
-        const TOperationStatePtr& operationState) const;
+        const TOperationStatePtr& operationState,
+        int fullHostAllocationGpuDemand) const;
 
     void UpdateConfig(TStrategySchedulingSegmentsConfigPtr config);
 

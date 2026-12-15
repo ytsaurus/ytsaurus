@@ -11,6 +11,7 @@ SRCS(
     destruction_context.cpp
     deploy_info.cpp
     deploy_url_provider.cpp
+    hash_range_throttler.cpp
     identifier.cpp
     crash_recorder.cpp
     cpu_accounting.cpp
@@ -28,7 +29,6 @@ SRCS(
     retryable_client.cpp
     retryable_transaction.cpp
     self_signed_certificate.cpp
-    status_profiler.cpp
     weighted_random.cpp
 )
 
@@ -44,6 +44,7 @@ PEERDIR(
     yt/yt/core
     yt/yt/flow/library/cpp/misc/proto
     yt/yt/flow/library/cpp/client
+    yt/yt/flow/library/cpp/status_profiler
     yt/yt/library/backtrace_introspector
 )
 

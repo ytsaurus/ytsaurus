@@ -395,7 +395,7 @@ TEST(TAddJoinedExternalStatesTest, UsesExtractDerivedKeys)
     provider->States[MakeKey("def")] = New<NFlow::TStateHolder<TSimpleExternalState>>();
 
     auto request = New<TCompanionProcessRequest>();
-    THashMap<std::string, ICompanionStateAdapterPtr> joiners;
+    THashMap<TStateName, ICompanionStateAdapterPtr> joiners;
     joiners.emplace("/j", New<TFakeJoinedStateAdapter>(provider, TCompanionStateDescriptor{.StateName = "/j"}));
 
     AddJoinedExternalStates(request, joiners, input);

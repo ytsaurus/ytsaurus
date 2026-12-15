@@ -11,6 +11,7 @@
 #include <yt/yt/core/actions/signal.h>
 
 #include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
 
 #include <library/cpp/yt/memory/ref_tracked.h>
 
@@ -34,6 +35,7 @@ struct TLockKey
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TLockKey, 0x8ca942f3);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TLockKey);
 };
 
 void FormatValue(TStringBuilderBase* builder, const TLockKey& key, TStringBuf format);
@@ -61,6 +63,7 @@ struct TLockRequest
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TLockRequest, 0xc5d3731a);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TLockRequest);
 };
 
 void FormatValue(TStringBuilderBase* builder, const TLockRequest& lockRequest, TStringBuf /*spec*/);
@@ -191,6 +194,7 @@ struct TCypressNodeLockingState
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TCypressNodeLockingState, 0x56dd65e1);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TCypressNodeLockingState);
 };
 
 YT_STATIC_ASSERT_SIZEOF_SANITY(TCypressNodeLockingState, 144);
@@ -235,6 +239,7 @@ public:
 
 private:
     PHOENIX_DECLARE_TYPE(TLock, 0xb0f289d1);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TLock);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TLock)

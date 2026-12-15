@@ -4,6 +4,8 @@
 #include <yt/yt/flow/library/cpp/tables/context.h>
 #include <yt/yt/flow/library/cpp/tables/input_messages.h>
 
+#include <yt/yt/flow/library/cpp/tables/tests/lib/helpers.h>
+
 #include <yt/yt/flow/library/cpp/misc/load_throughput_throttler.h>
 
 #include <yt/yt/core/test_framework/framework.h>
@@ -52,8 +54,8 @@ protected:
 
         WaitFor(Client_->CreateNode(GetPipelinePath(), EObjectType::Pipeline))
             .ThrowOnError();
-        WaitUntilTableMounted(YPathJoin(GetPipelinePath(), "input_messages"));
-        WaitUntilTableMounted(YPathJoin(GetPipelinePath(), "compact_input_messages"));
+        NTables::NTesting::WaitUntilTableMounted(Client_, YPathJoin(GetPipelinePath(), "input_messages"));
+        NTables::NTesting::WaitUntilTableMounted(Client_, YPathJoin(GetPipelinePath(), "compact_input_messages"));
     }
 
     void TearDown() override
@@ -67,17 +69,6 @@ protected:
     static TYPath GetPipelinePath()
     {
         return "//pipeline_input_messages";
-    }
-
-    void WaitUntilTableMounted(const TYPath& tablePath)
-    {
-        WaitForPredicate(
-            [&] {
-                auto state = WaitFor(Client_->GetNode(tablePath + "/@tablet_state")).ValueOrThrow();
-                return NYTree::ConvertTo<std::string>(state) == "mounted";
-            },
-            /*iterationCount*/ 100,
-            /*period*/ TDuration::MilliSeconds(500));
     }
 
     NTables::TContextPtr PrepareTablesContext()
@@ -126,10 +117,9 @@ protected:
         const TComputationId& computationId,
         const std::vector<NTables::TInputMessages::TMessage>& messages)
     {
-        auto tx = WaitFor(Client_->StartTransaction(NTransactionClient::ETransactionType::Tablet))
-            .ValueOrThrow();
-        table->Write(tx, computationId, messages);
-        WaitFor(tx->Commit()).ThrowOnError();
+        NTables::NTesting::CommitTabletTransaction(Client_, [&] (const auto& tx) {
+            table->Write(tx, computationId, messages);
+        });
     }
 };
 

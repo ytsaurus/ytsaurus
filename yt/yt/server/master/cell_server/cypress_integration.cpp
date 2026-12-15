@@ -26,6 +26,9 @@
 
 #include <yt/yt/core/ytree/ypath_proxy.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
+
 namespace NYT::NCellServer {
 
 using namespace NApi;
@@ -325,7 +328,18 @@ class TCellOrchidNode
     {
         return ENodeType::Entity;
     }
+
+    PHOENIX_DECLARE_POLYMORPHIC_TYPE(TCellOrchidNode, 0x27aa427e);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TCellOrchidNode);
 };
+
+void TCellOrchidNode::RegisterMetadata(auto&& registrar)
+{
+    registrar.template BaseType<TCypressNode>();
+}
+
+PHOENIX_DEFINE_TYPE(TCellOrchidNode);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TCellOrchidNode);
 
 ////////////////////////////////////////////////////////////////////////////////
 

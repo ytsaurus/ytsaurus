@@ -453,14 +453,14 @@ private:
 
         auto ioConsumed = YT_OPTIONAL_FROM_PROTO(*request, io_consumed);
         auto ioFairShareWeight = YT_OPTIONAL_FROM_PROTO(*request, io_fair_share_weight);
-        auto fairShareState = GetRequestIOFairShareState(*request);
+        auto fairShareState = MakeIOFairShareState(ioConsumed, ioFairShareWeight, GetRequestIOConsumerId(*request));
 
         context->AnnotateRequest()
             .With("ChunkId", chunkId)
             .With("BlockCount", blockCount)
             .With("IgnoreMissingSession", ignoreMissingSession)
-            .With("IOConsumed", ioConsumed)
-            .With("IOFairShareWeight", ioFairShareWeight);
+            .With("IoConsumed", ioConsumed)
+            .With("IoFairShareWeight", ioFairShareWeight);
 
         ValidateOnline();
 
@@ -600,13 +600,13 @@ private:
     {
         auto ioConsumed = YT_OPTIONAL_FROM_PROTO(*request, io_consumed);
         auto ioFairShareWeight = YT_OPTIONAL_FROM_PROTO(*request, io_fair_share_weight);
-        auto fairShareState = GetRequestIOFairShareState(*request);
+        auto fairShareState = MakeIOFairShareState(ioConsumed, ioFairShareWeight, GetRequestIOConsumerId(*request));
 
         context->AnnotateRequest()
             .With("SessionId", request->session_id())
             .With("CumulativeBlockSize", request->cumulative_block_size())
-            .With("IOConsumed", ioConsumed)
-            .With("IOFairShareWeight", ioFairShareWeight);
+            .With("IoConsumed", ioConsumed)
+            .With("IoFairShareWeight", ioFairShareWeight);
 
         const auto chunkId = FromProto<TSessionId>(request->session_id()).ChunkId;
         const auto cumulativeBlockSize = request->cumulative_block_size();
@@ -639,7 +639,7 @@ private:
         i64 cumulativeBlockSize = request->cumulative_block_size();
         auto ioConsumed = YT_OPTIONAL_FROM_PROTO(*request, io_consumed);
         auto ioFairShareWeight = YT_OPTIONAL_FROM_PROTO(*request, io_fair_share_weight);
-        auto fairShareState = GetRequestIOFairShareState(*request);
+        auto fairShareState = MakeIOFairShareState(ioConsumed, ioFairShareWeight, GetRequestIOConsumerId(*request));
 
         ValidateOnline();
 
@@ -744,7 +744,7 @@ private:
         auto targetDescriptor = FromProto<TNodeDescriptor>(request->target_descriptor());
         auto ioConsumed = YT_OPTIONAL_FROM_PROTO(*request, io_consumed);
         auto ioFairShareWeight = YT_OPTIONAL_FROM_PROTO(*request, io_fair_share_weight);
-        auto fairShareState = GetRequestIOFairShareState(*request);
+        auto fairShareState = MakeIOFairShareState(ioConsumed, ioFairShareWeight, GetRequestIOConsumerId(*request));
 
         context->AnnotateRequest()
             .With("ChunkId", chunkId)
@@ -979,7 +979,8 @@ private:
 
     void FillNodeDirectory(
         NNodeTrackerClient::NProto::TNodeDirectory* protoDirectory,
-        const std::vector<TP2PSuggestion>& blockPeers)
+        const std::vector<TP2PSuggestion>& blockPeers,
+        const NChunkClient::NProto::TAllyReplicasInfo& allyReplicas)
     {
         TNodeDirectoryBuilder nodeDirectoryBuilder(Bootstrap_->GetNodeDirectory(), protoDirectory);
 
@@ -988,11 +989,16 @@ private:
                 nodeDirectoryBuilder.Add(peer);
             }
         }
+
+        for (auto protoReplica : allyReplicas.replicas()) {
+            nodeDirectoryBuilder.Add(FromProto<TChunkReplicaWithMedium>(protoReplica).GetNodeId());
+        }
     }
 
     DECLARE_RPC_SERVICE_METHOD(NChunkClient::NProto, ProbeChunkSet)
     {
         auto workloadDescriptor = GetRequestWorkloadDescriptor(context);
+        bool fetchNodeDescriptors = request->fetch_node_descriptors();
 
         auto chunkCount = request->chunk_ids_size();
         context->AnnotateRequest()
@@ -1006,6 +1012,7 @@ private:
             request->ally_replicas_revisions_size() == request->chunk_ids_size());
 
         const auto& chunkRegistry = Bootstrap_->GetChunkRegistry();
+        std::optional<TNodeDirectoryBuilder> nodeDirectoryBuilder;
 
         int completeChunkCount = 0;
         for (int chunkIndex = 0; chunkIndex < request->chunk_ids_size(); ++chunkIndex) {
@@ -1045,6 +1052,19 @@ private:
                         : std::make_optional(FromProto<NHydra::TRevision>(request->ally_replicas_revisions(chunkIndex)));
 
                     ToProto(subresponse->mutable_ally_replicas(), allyReplicas);
+
+                    if (fetchNodeDescriptors) {
+                        if (!nodeDirectoryBuilder) {
+                            nodeDirectoryBuilder.emplace(
+                                Bootstrap_->GetNodeDirectory(),
+                                response->mutable_node_directory());
+                        }
+
+                        for (auto replica : allyReplicas.Replicas) {
+                            nodeDirectoryBuilder->Add(replica.GetNodeId());
+                        }
+                    }
+
                     YT_TLOG_DEBUG("Ally replicas suggested")
                         .With("ChunkId", chunkId)
                         .With("AllyReplicas", allyReplicas)
@@ -1121,14 +1141,19 @@ private:
 
         SuggestAllyReplicas(context);
 
+        std::vector<TP2PSuggestion> blockPeers;
         if (enableP2P) {
             const auto& p2pSnooper = Bootstrap_->GetP2PSnooper();
-            auto blockPeers = p2pSnooper->OnBlockProbe(chunkId, blockIndexes);
+            blockPeers = p2pSnooper->OnBlockProbe(chunkId, blockIndexes);
 
             AddBlockPeers(response->mutable_peer_descriptors(), blockPeers);
-            if (fetchNodeDescriptors) {
-                FillNodeDirectory(response->mutable_node_directory(), blockPeers);
-            }
+        }
+
+        if (fetchNodeDescriptors && (!blockPeers.empty() || response->has_ally_replicas())) {
+            FillNodeDirectory(
+                response->mutable_node_directory(),
+                blockPeers,
+                response->ally_replicas());
         }
 
         auto cachedBlockSize = 0L;
@@ -1166,12 +1191,18 @@ private:
     }
 
     template <class TRequest>
+    static TGuid GetRequestIOConsumerId(const TRequest& request)
+    {
+        return YT_OPTIONAL_FROM_PROTO(request, io_consumer_id, TGuid).value_or(TGuid());
+    }
+
+    template <class TRequest>
     static std::optional<TIOFairShareState> GetRequestIOFairShareState(const TRequest& request)
     {
         return MakeIOFairShareState(
             YT_OPTIONAL_FROM_PROTO(request, io_consumed),
             YT_OPTIONAL_FROM_PROTO(request, io_fair_share_weight),
-            YT_OPTIONAL_FROM_PROTO(request, io_consumer_id, TGuid).value_or(TGuid()));
+            GetRequestIOConsumerId(request));
     }
 
     template <class TContext, class TRequest>
@@ -1388,7 +1419,9 @@ private:
 
     DECLARE_RPC_SERVICE_METHOD(NChunkClient::NProto, GetBlockSet)
     {
-        auto fairShareState = GetRequestIOFairShareState(*request);
+        auto ioConsumed = YT_OPTIONAL_FROM_PROTO(*request, io_consumed);
+        auto ioFairShareWeight = YT_OPTIONAL_FROM_PROTO(*request, io_fair_share_weight);
+        auto fairShareState = MakeIOFairShareState(ioConsumed, ioFairShareWeight, GetRequestIOConsumerId(*request));
         auto chunkId = FromProto<TChunkId>(request->chunk_id());
         auto blockIndexes = FromProto<std::vector<int>>(request->block_indexes());
         auto workloadDescriptor = GetRequestWorkloadDescriptor(context);
@@ -1405,8 +1438,8 @@ private:
             .With("FetchFromCache", fetchFromCache)
             .With("FetchFromDisk", fetchFromDisk)
             .With("Workload", workloadDescriptor)
-            .With("IoConsumed", YT_OPTIONAL_FROM_PROTO(*request, io_consumed))
-            .With("IoFairShareWeight", YT_OPTIONAL_FROM_PROTO(*request, io_fair_share_weight));
+            .With("IoConsumed", ioConsumed)
+            .With("IoFairShareWeight", ioFairShareWeight);
 
         ValidateOnline();
 
@@ -1500,19 +1533,24 @@ private:
 
             bool throttledLargeBlock = false;
 
+            std::vector<TP2PSuggestion> blockPeers;
             if (enableP2P) {
                 // NB: P2P manager might steal blocks and assign null values.
                 const auto& p2pSnooper = Bootstrap_->GetP2PSnooper();
-                auto blockPeers = p2pSnooper->OnBlockRead(
+                blockPeers = p2pSnooper->OnBlockRead(
                     chunkId,
                     blockIndexes,
                     &blocks,
                     &throttledLargeBlock,
                     readFromP2P);
                 AddBlockPeers(response->mutable_peer_descriptors(), blockPeers);
-                if (fetchNodeDescriptors) {
-                    FillNodeDirectory(response->mutable_node_directory(), blockPeers);
-                }
+            }
+
+            if (fetchNodeDescriptors && (!blockPeers.empty() || response->has_ally_replicas())) {
+                FillNodeDirectory(
+                    response->mutable_node_directory(),
+                    blockPeers,
+                    response->ally_replicas());
             }
 
             return PrepareGetBlocksResponse(
@@ -1538,7 +1576,9 @@ private:
 
     DECLARE_RPC_SERVICE_METHOD(NChunkClient::NProto, GetBlockRange)
     {
-        auto fairShareState = GetRequestIOFairShareState(*request);
+        auto ioConsumed = YT_OPTIONAL_FROM_PROTO(*request, io_consumed);
+        auto ioFairShareWeight = YT_OPTIONAL_FROM_PROTO(*request, io_fair_share_weight);
+        auto fairShareState = MakeIOFairShareState(ioConsumed, ioFairShareWeight, GetRequestIOConsumerId(*request));
         auto chunkId = FromProto<TChunkId>(request->chunk_id());
         auto workloadDescriptor = GetRequestWorkloadDescriptor(context);
         int firstBlockIndex = request->first_block_index();
@@ -1550,8 +1590,8 @@ private:
             .With("Blocks", FormatBlockIndexRange(firstBlockIndex, firstBlockIndex + blockCount - 1))
             .With("PopulateCache", populateCache)
             .With("Workload", workloadDescriptor)
-            .With("IoConsumed", YT_OPTIONAL_FROM_PROTO(*request, io_consumed))
-            .With("IoFairShareWeight", YT_OPTIONAL_FROM_PROTO(*request, io_fair_share_weight));
+            .With("IoConsumed", ioConsumed)
+            .With("IoFairShareWeight", ioFairShareWeight);
 
         ValidateOnline();
 
@@ -1801,6 +1841,7 @@ private:
         auto useDirectIO = request->use_direct_io();
         bool readAndCacheWholeBlocks = request->read_and_cache_whole_blocks();
         int blockCountToPrecache = request->block_count_to_precache();
+        bool fetchNodeDescriptors = request->fetch_node_descriptors();
 
         if (blockCountToPrecache < 0) {
             THROW_ERROR_EXCEPTION("BlockCountToPrecache cannot be negative");
@@ -1864,6 +1905,7 @@ private:
         }
 
         const auto& chunkRegistry = Bootstrap_->GetChunkRegistry();
+        std::optional<TNodeDirectoryBuilder> nodeDirectoryBuilder;
         for (const auto& subrequest : request->subrequests()) {
             auto chunkId = FromProto<TChunkId>(subrequest.chunk_id());
             auto chunk = chunkRegistry->FindChunk(chunkId);
@@ -1875,6 +1917,19 @@ private:
                 auto allyReplicasRevision = FromProto<NHydra::TRevision>(subrequest.ally_replicas_revision());
                 if (allyReplicas.Revision > allyReplicasRevision) {
                     ToProto(subresponse->mutable_ally_replicas(), allyReplicas);
+
+                    if (fetchNodeDescriptors) {
+                        if (!nodeDirectoryBuilder) {
+                            nodeDirectoryBuilder.emplace(
+                                Bootstrap_->GetNodeDirectory(),
+                                response->mutable_node_directory());
+                        }
+
+                        for (auto replica : allyReplicas.Replicas) {
+                            nodeDirectoryBuilder->Add(replica.GetNodeId());
+                        }
+                    }
+
                     YT_TLOG_DEBUG("Ally replicas suggested")
                         .With("ChunkId", chunkId)
                         .With("AllyReplicas", allyReplicas)

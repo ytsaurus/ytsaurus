@@ -69,13 +69,13 @@
 || `sinks` | **Тип**: `THashMap<`[NYT::NFlow::TSinkId](./all_yson_structs#NYT_NFlow_TSinkId)`, NYT::TIntrusivePtr<`[NYT::NFlow::TSinkSpec](./all_yson_structs#NYT_NFlow_TSinkSpec)`>>`
 **Значение по умолчанию**: `{}`
 Настройки всех `sink`. Ключи должны соответствовать `[0-9A-Za-z_-]+`. ||
-|| `external_state_managers` | **Тип**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TExternalStateManagerSpec](./all_yson_structs#NYT_NFlow_TExternalStateManagerSpec)`>>`
+|| `external_state_managers` | **Тип**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::TIntrusivePtr<`[NYT::NFlow::TExternalStateManagerSpec](./all_yson_structs#NYT_NFlow_TExternalStateManagerSpec)`>>`
 **Значение по умолчанию**: `{}`
 Декларативное объявление [external state](../cpp/state.md#external-state) менеджеров для этого `Computation`. Ключ — имя клиента, которое process function передаёт в `InitExternalStateClient` (должен начинаться с `/`, например `/state`); значение содержит имя класса менеджера и его параметры. ||
-|| `external_state_joiners` | **Тип**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TExternalStateJoinerSpec](./all_yson_structs#NYT_NFlow_TExternalStateJoinerSpec)`>>`
+|| `external_state_joiners` | **Тип**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::TIntrusivePtr<`[NYT::NFlow::TExternalStateJoinerSpec](./all_yson_structs#NYT_NFlow_TExternalStateJoinerSpec)`>>`
 **Значение по умолчанию**: `{}`
 Декларативное объявление [external state](../cpp/state.md#external-state-joiner) joiner'ов (read-only-доступ к внешним стейтам через join по ключу) для этого `Computation`. Ключ — имя клиента, которое process function передаёт в `InitExternalStateClient` (должен начинаться с `/`, например `/state`); значение содержит имя класса joiner'а и его параметры. ||
-|| `state_joiners` | **Тип**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TStateJoinerSpec](./all_yson_structs#NYT_NFlow_TStateJoinerSpec)`>>`
+|| `state_joiners` | **Тип**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::TIntrusivePtr<`[NYT::NFlow::TStateJoinerSpec](./all_yson_structs#NYT_NFlow_TStateJoinerSpec)`>>`
 **Значение по умолчанию**: `{}`
 Декларативное объявление [state](../cpp/state.md#state-joiner) joiner'ов (read-only-доступ к внутреннему стейту другого `Computation` через join по ключу) для этого `Computation`. Ключ — имя клиента, которое process function передаёт в `InitClient` (должен начинаться с `/`); значение указывает целевой `computation_id`, его `state_name` и `join_on`. ||
 || `heavy_hitters` | **Тип**: [NYT::NFlow::THeavyHittersSpec](./all_yson_structs#NYT_NFlow_THeavyHittersSpec)
@@ -104,7 +104,9 @@
 **Значение по умолчанию**: `in_memory`
 Хранилище таймеров этого `Computation`: `in_memory` (все таймеры партиции резидентны в памяти воркера, персистятся в таблице `timers`) или `paged` (таймеры лежат страницами в динамической таблице, в памяти только страницы, нужные для срабатывания).
 
-Статический: смена значения означает остановку и конвертацию таймеров при следующем старте. Хранилище `paged` пока не поддерживает `watermark_percentile` меньше 100 у `Computation` с таймерными потоками. ||
+Статический: смена значения означает остановку и конвертацию таймеров при следующем старте. Хранилище `paged` пока не поддерживает `watermark_percentile` меньше 100 у `Computation` с таймерными потоками.
+
+При хранилище `paged` автоматическое партиционирование игнорирует `desired_average_partition_timer_count`. ||
 || `timer_page_size` | **Тип**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
 **Значение по умолчанию**: `4Ki`
 Размер страницы таймеров (число таймеров) для хранилища `paged`. Минимум 16. Страницы постепенно режутся и сливаются под бюджетом обслуживания. Строки таймеров остаются в своём семействе. ||

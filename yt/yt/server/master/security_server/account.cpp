@@ -18,6 +18,7 @@
 #include <yt/yt/core/concurrency/throughput_throttler.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 #include <yt/yt/core/ypath/tokenizer.h>
 
@@ -59,12 +60,15 @@ void TAccountStatistics::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(2, CommittedResourceUsage);
 }
 
-PHOENIX_DEFINE_TYPE(TAccountStatistics);
-
 bool TAccountStatistics::IsPersistentlyEmpty() const
 {
     return ResourceUsage.IsPersistentlyEmpty() && CommittedResourceUsage.IsPersistentlyEmpty();
 }
+
+PHOENIX_DEFINE_TYPE(TAccountStatistics);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TAccountStatistics);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void ToProto(NProto::TAccountStatistics* protoStatistics, const TAccountStatistics& statistics)
 {
@@ -230,6 +234,8 @@ void TChunkMergerCriteria::RegisterMetadata(auto&& registrar)
 
 PHOENIX_DEFINE_TYPE(TChunkMergerCriteria);
 
+////////////////////////////////////////////////////////////////////////////////
+
 void Serialize(const TChunkMergerCriteria& criteria, NYson::IYsonConsumer* consumer)
 {
 #define XX(type, camelCaseName, snakeCaseName, reign) \
@@ -301,6 +307,9 @@ void TAccountBackupConfig::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TAccountBackupConfig);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TAccountBackupConfig);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void SerializeAccountBackupConfig(
     const TAccountBackupConfig& config,
@@ -390,25 +399,33 @@ void TAccount::RegisterMetadata(auto&& registrar)
 {
     registrar.template BaseType<TNonversionedMapObjectBase<TAccount>>();
 
-    registrar.template VirtualField<1>("CellGroupToStatistics_", [] (TThis* this_, auto& context) {
-        if (context.GetVersion() >= EMasterReign::AccountMasterCellGroupLimits) {
-            NYT::Load(context, this_->CellGroupToStatistics_);
-        } else {
-            NYT::Load(context, this_->CellGroupToStatistics_[this_->GetUniversumGroupId()]);
-        }
-    }, [] (const TThis* this_, auto& context) {
-        NYT::Save(context, this_->CellGroupToStatistics_);
-    })();
+    registrar.VirtualField(
+        /*tag*/ 1,
+        "CellGroupToStatistics_",
+        [] (TThis* this_, auto& context) {
+            if (context.GetVersion() >= EMasterReign::AccountMasterCellGroupLimits) {
+                NYT::Load(context, this_->CellGroupToStatistics_);
+            } else {
+                NYT::Load(context, this_->CellGroupToStatistics_[this_->GetUniversumGroupId()]);
+            }
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->CellGroupToStatistics_);
+        })();
     PHOENIX_REGISTER_FIELD(2, CellToStatistics_);
-    registrar.template VirtualField<3>("CellGroupToResourceLimits_", [] (TThis* this_, auto& context) {
-        if (context.GetVersion() >= EMasterReign::AccountMasterCellGroupLimits) {
-            NYT::Load(context, this_->CellGroupToResourceLimits_);
-        } else {
-            NYT::Load(context, GetOrCrash(this_->CellGroupToResourceLimits_, this_->GetUniversumGroupId()));
-        }
-    }, [] (const TThis* this_, auto& context) {
-        NYT::Save(context, this_->CellGroupToResourceLimits_);
-    })();
+    registrar.VirtualField(
+        /*tag*/ 3,
+        "CellGroupToResourceLimits_",
+        [] (TThis* this_, auto& context) {
+            if (context.GetVersion() >= EMasterReign::AccountMasterCellGroupLimits) {
+                NYT::Load(context, this_->CellGroupToResourceLimits_);
+            } else {
+                NYT::Load(context, GetOrCrash(this_->CellGroupToResourceLimits_, this_->GetUniversumGroupId()));
+            }
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->CellGroupToResourceLimits_);
+        })();
     PHOENIX_REGISTER_FIELD(4, AllowChildrenLimitOvercommit_);
     PHOENIX_REGISTER_FIELD(5, MergeJobRateLimit_);
     PHOENIX_REGISTER_FIELD(6, AbcConfig_,
@@ -439,8 +456,6 @@ void TAccount::RegisterMetadata(auto&& registrar)
         this_->MergeJobThrottler_->SetLimit(this_->MergeJobRateLimit_);
     });
 }
-
-PHOENIX_DEFINE_TYPE(TAccount);
 
 TMasterCellGroupId TAccount::GetUniversumGroupId() const
 {
@@ -839,6 +854,9 @@ void TAccount::DecrementChunkMergerNodeTraversals()
 {
     ChunkMergerNodeTraversals_.Increment(-1);
 }
+
+PHOENIX_DEFINE_TYPE(TAccount);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TAccount);
 
 ////////////////////////////////////////////////////////////////////////////////
 

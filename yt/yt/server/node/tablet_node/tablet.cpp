@@ -2015,6 +2015,12 @@ void TTablet::AttachCompressionDictionary(
     }
 }
 
+void TTablet::ResetCompressionDictionary(NTableClient::EDictionaryCompressionPolicy policy)
+{
+    AttachCompressionDictionary(policy, NullChunkId);
+    SetCompressionDictionaryRebuildBackoffTime(policy, TInstant::Zero());
+}
+
 void TTablet::UpdatePreparedStoreRefCount(const THunkChunkPtr& hunkChunk, int delta)
 {
     hunkChunk->SetPreparedStoreRefCount(hunkChunk->GetPreparedStoreRefCount() + delta);
@@ -2201,6 +2207,7 @@ void TTablet::StopEpoch()
         CancelableContext_.Reset();
     }
 
+    ChaosData_->LastSuccessfulTrimTimestamp.store(MinTimestamp);
     ChaosData_->IsTrimInProgress.store(false);
 
     std::fill(EpochAutomatonInvokers_.begin(), EpochAutomatonInvokers_.end(), GetNullInvoker());
@@ -2533,14 +2540,12 @@ void TTablet::ReconfigureCompressionDictionaries()
             if (CompressionDictionaryInfos_[policy].ChunkId &&
                 !Settings_.MountConfig->ValueDictionaryCompression->AppliedPolicies.contains(policy))
             {
-                AttachCompressionDictionary(policy, NullChunkId);
-                CompressionDictionaryInfos_[policy].RebuildBackoffTime = TInstant::Zero();
+                ResetCompressionDictionary(policy);
             }
         }
     } else {
         for (auto policy : TEnumTraits<EDictionaryCompressionPolicy>::GetDomainValues()) {
-            AttachCompressionDictionary(policy, NullChunkId);
-            CompressionDictionaryInfos_[policy].RebuildBackoffTime = TInstant::Zero();
+            ResetCompressionDictionary(policy);
         }
     }
 }

@@ -53,6 +53,7 @@ YT_DEFINE_STRONG_TYPEDEF(TPartitionData, std::string);
 YT_DEFINE_STRONG_TYPEDEF(TWatermarkAlignmentGroup, std::string);
 
 YT_FLOW_DEFINE_IDENTIFIER_TYPEDEF(TStreamId);
+YT_FLOW_DEFINE_IDENTIFIER_TYPEDEF(TStateName);
 YT_FLOW_DEFINE_IDENTIFIER_TYPEDEF(TResourceId);
 YT_DEFINE_STRONG_TYPEDEF(TFileProviderId, std::string);
 YT_DEFINE_STRONG_TYPEDEF(TFileSnapshotId, i64);
@@ -63,6 +64,7 @@ YT_FLOW_DEFINE_IDENTIFIER_TYPEDEF(TQuotaClassId);
 
 DEFINE_ENUM(EThrottlerMode,
     (Prefetching)
+    (Adaptive)
 );
 
 //! Reserved quota class: requests without a declared class fall into it;
@@ -166,6 +168,11 @@ DEFINE_ENUM(EBufferManagementStrategy,
     ((FairShare)      (1))
 );
 
+DEFINE_ENUM(EProgressMode,
+    (Traverse)
+    (InflightWindows)
+);
+
 DEFINE_ENUM(EStreamState,
     ((Active)         (0))
     ((Drained)        (1))
@@ -188,6 +195,7 @@ DEFINE_ENUM(ETimestampFormat,
     ((Seconds)      (0))
     ((MilliSeconds) (1))
     ((Iso8601)      (2))
+    ((Microseconds) (3))
 );
 
 DEFINE_ENUM(EJobFinishReason,
@@ -226,6 +234,11 @@ DECLARE_REFCOUNTED_TYPE(TVersionedPipelineState);
 
 DECLARE_REFCOUNTED_STRUCT(TInflightMetrics);
 DECLARE_REFCOUNTED_STRUCT(TStreamTraverseData);
+DECLARE_REFCOUNTED_STRUCT(TInflightPoint);
+DECLARE_REFCOUNTED_STRUCT(TStreamProgress);
+DECLARE_REFCOUNTED_STRUCT(TStreamProgressReport);
+DECLARE_REFCOUNTED_STRUCT(TStreamStatus);
+DECLARE_REFCOUNTED_STRUCT(TPipelineStatus);
 DECLARE_REFCOUNTED_STRUCT(TInflightStreamTraverseData);
 DECLARE_REFCOUNTED_STRUCT(TNodeTraverseData);
 DECLARE_REFCOUNTED_STRUCT(TFromPartitionTraverseData);
@@ -338,6 +351,7 @@ DECLARE_REFCOUNTED_STRUCT(TDynamicComputationSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicPartitionTracerSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicFileProviderSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicResourceSpec);
+DECLARE_REFCOUNTED_STRUCT(TAdaptiveThrottlerConfig);
 DECLARE_REFCOUNTED_STRUCT(TDynamicThrottlerSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicThrottlerClassSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicJobBalancerSpec);
@@ -351,6 +365,7 @@ DECLARE_REFCOUNTED_STRUCT(TStateCacheConfig);
 DECLARE_REFCOUNTED_STRUCT(TDynamicStateCacheSpec);
 DECLARE_REFCOUNTED_STRUCT(TThroughputSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicPartitioningCoordinatorSpec);
+DECLARE_REFCOUNTED_STRUCT(TDynamicFailureHandlerSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicPipelineSpec);
 
 using TVersionedPipelineSpec = TVersionedValue<TPipelineSpecPtr>;
@@ -363,6 +378,10 @@ DECLARE_REFCOUNTED_STRUCT(TDynamicSpecPatch);
 using TStreamsTraverse = THashMap<TStreamId, TStreamTraverseDataPtr>;
 using TVersionedStreamsTraverse = TVersionedValue<TStreamsTraverse>;
 DECLARE_REFCOUNTED_TYPE(TVersionedStreamsTraverse);
+
+using TInputProgress = THashMap<TStreamId, TStreamProgressPtr>;
+using TVersionedInputProgress = TVersionedValue<TInputProgress>;
+DECLARE_REFCOUNTED_TYPE(TVersionedInputProgress);
 
 DECLARE_REFCOUNTED_STRUCT(TExecutionSpec);
 DECLARE_REFCOUNTED_STRUCT(TExecutionSpecVersions);

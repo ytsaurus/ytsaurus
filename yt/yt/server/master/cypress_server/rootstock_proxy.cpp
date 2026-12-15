@@ -68,6 +68,18 @@ private:
 
         return TBase::SetBuiltinAttribute(key, value, force);
     }
+
+    void RemoveSelf(
+        TReqRemove* /*request*/,
+        TRspRemove* /*response*/,
+        const TCtxRemovePtr& /*context*/) override
+    {
+        // TODO(h0pless): expiration currently calls remove on the rootstock,
+        // thus it cannot ever go through. Fix that.
+        THROW_ERROR_EXCEPTION("Rootstock cannot be removed directly; remove the scion instead")
+            .With("node_id", VersionedId_.ObjectId)
+            .With("transaction_id", VersionedId_.TransactionId);
+    }
 };
 
 ////////////////////////////////////////////////////////////////////////////////

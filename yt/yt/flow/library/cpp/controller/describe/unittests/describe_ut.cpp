@@ -36,7 +36,7 @@
 #include <yt/yt/flow/library/cpp/computation/transform_computation.h>
 
 #include <yt/yt/flow/library/cpp/misc/debug_build_warning.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/test_framework/framework.h>
 
@@ -1058,7 +1058,7 @@ TEST_W(TDescribeTest, DescribePipelineExposesKeyVisitorStreams)
     // Visits joiners: one reads the state table of Computation_1, one reads what a sink writes, one is unknown.
     // A lookup joiner of the same table is not visitor-driven, so the key-visitor stream does not sweep it.
     auto& visitor = Spec->Computations["Computation_2"];
-    auto addJoiner = [&] (const std::string& name, const std::string& className, TStringBuf path) {
+    auto addJoiner = [&] (const TStateName& name, const std::string& className, TStringBuf path) {
         auto& joiner = visitor->ExternalStateJoiners[name] = New<TExternalStateJoinerSpec>();
         joiner->ExternalStateJoinerClassName = className;
         joiner->Parameters = parameters(Format("{path=%Qv}", path));
@@ -2826,7 +2826,7 @@ TEST_W(TDescribeTest, DescribePipelineShowsFlowCoreRevision)
     auto expectedMarkdown = [] (int revision) {
         auto revisionLink = NInternalUrls::VcsRevisionUrlPrefix.empty()
             ? Format("`r%v`", revision)
-            : Format("[r%v](https://a.yandex-team.ru/arcadia?rev=r%v)", revision, revision);
+            : Format("[r%v](https://a.yandex-team.ru/arcadia/commit/r%v)", revision, revision);
         return revisionLink + " -- the base trunk revision of the FlowCore library, excluding commits from the user's branch.";
     };
 

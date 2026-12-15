@@ -49,6 +49,8 @@
 #include <Parsers/ASTSelectWithUnionQuery.h>
 #include <Parsers/ASTTablesInSelectQuery.h>
 
+#include <Storages/MaterializedView/RefreshSchedule.h>
+
 #include <util/random/random.h>
 
 #include <algorithm>
@@ -74,24 +76,29 @@ constinit const auto Logger = ClickHouseYtLogger;
 
 namespace {
 
+NTabletClient::ETabletState GetConsumerTabletState(
+    const NNative::IClientPtr& client,
+    const TYPath& consumerPath)
+{
+    return ConvertTo<NTabletClient::ETabletState>(
+        WaitFor(client->GetNode(consumerPath + "/@tablet_state"))
+            .ValueOrThrow());
+}
+
 void MountConsumerAndWait(
     const NNative::IClientPtr& client,
     const TYPath& consumerPath,
     TDuration timeout)
 {
     auto deadline = TInstant::Now() + timeout;
-    auto getTabletState = [&] {
-        return ConvertTo<NTabletClient::ETabletState>(
-            WaitFor(client->GetNode(consumerPath + "/@tablet_state")).ValueOrThrow());
-    };
 
-    if (getTabletState() == NTabletClient::ETabletState::Mounted) {
+    if (GetConsumerTabletState(client, consumerPath) == NTabletClient::ETabletState::Mounted) {
         return;
     }
 
     WaitFor(client->MountTable(consumerPath)).ThrowOnError();
 
-    while (getTabletState() != NTabletClient::ETabletState::Mounted) {
+    while (GetConsumerTabletState(client, consumerPath) != NTabletClient::ETabletState::Mounted) {
         THROW_ERROR_EXCEPTION_IF(TInstant::Now() >= deadline,
             "Timed out waiting for materialized view queue consumer to become mounted")
             .With("consumer_path", consumerPath)
@@ -99,6 +106,17 @@ void MountConsumerAndWait(
 
         TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(100));
     }
+}
+
+TInstant ToInstant(std::chrono::sys_seconds timepoint)
+{
+    return TInstant::MicroSeconds(
+        std::chrono::duration_cast<std::chrono::microseconds>(timepoint.time_since_epoch()).count());
+}
+
+std::chrono::sys_seconds ToChrono(TInstant timepoint)
+{
+    return std::chrono::sys_seconds(std::chrono::seconds(timepoint.Seconds()));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -131,22 +149,60 @@ struct TMaterializedViewPartitionProgress
     }
 };
 
-DECLARE_REFCOUNTED_STRUCT(TMaterializedViewPartitionProgress);
+using TMaterializedViewPartitionProgressPtr = TIntrusivePtr<TMaterializedViewPartitionProgress>;
 DEFINE_REFCOUNTED_TYPE(TMaterializedViewPartitionProgress)
 
-struct TMaterializedViewProgress
+class TMaterializedViewProgress
     : public TYsonStruct
 {
-    std::vector<TMaterializedViewPartitionProgressPtr> Partitions;
+public:
     std::string LastError;
     bool QueueConsumerInitialized = false;
     int NextPartitionIndex = 0;
 
+    std::optional<TInstant> NextRefreshTime;
+    std::optional<TInstant> LastCompletedTimeslot;
+
+    const std::vector<TMaterializedViewPartitionProgressPtr>& GetPartitions() const
+    {
+        return Partitions_;
+    }
+
+    void AddPartition(TMaterializedViewPartitionProgressPtr partition)
+    {
+        Partitions_.push_back(std::move(partition));
+        IndexPartition(Partitions_.back());
+    }
+
+    TMaterializedViewPartitionProgressPtr FindPartitionProgress(
+        TObjectId objectId,
+        std::optional<int> partitionIndex) const
+    {
+        auto partitionIt = PartitionsByKey_.find(std::pair(objectId, partitionIndex));
+        return partitionIt != PartitionsByKey_.end() ? partitionIt->second : nullptr;
+    }
+
+    bool HasPendingRows() const
+    {
+        return std::ranges::any_of(Partitions_, [] (const auto& partition) {
+            return partition->NextRowIndex < partition->TotalRowCount;
+        });
+    }
+
     REGISTER_YSON_STRUCT(TMaterializedViewProgress);
+
+private:
+    std::vector<TMaterializedViewPartitionProgressPtr> Partitions_;
+    THashMap<std::pair<TObjectId, std::optional<int>>, TMaterializedViewPartitionProgressPtr> PartitionsByKey_;
+
+    void IndexPartition(const TMaterializedViewPartitionProgressPtr& partition)
+    {
+        PartitionsByKey_.emplace(std::pair(partition->ObjectId, partition->PartitionIndex), partition);
+    }
 
     static void Register(TRegistrar registrar)
     {
-        registrar.Parameter("partitions", &TThis::Partitions);
+        registrar.Parameter("partitions", &TThis::Partitions_);
         registrar.Parameter("last_error", &TThis::LastError)
             .Default();
         registrar.Parameter("queue_consumer_initialized", &TThis::QueueConsumerInitialized)
@@ -154,10 +210,22 @@ struct TMaterializedViewProgress
         registrar.Parameter("next_partition_index", &TThis::NextPartitionIndex)
             .GreaterThanOrEqual(0)
             .Default(0);
+        registrar.Parameter("next_refresh_time", &TThis::NextRefreshTime)
+            .Default();
+        registrar.Parameter("last_completed_timeslot", &TThis::LastCompletedTimeslot)
+            .Default();
+
+        registrar.Postprocessor([] (TThis* progress) {
+            progress->PartitionsByKey_.clear();
+            progress->PartitionsByKey_.reserve(progress->Partitions_.size());
+            for (const auto& partition : progress->Partitions_) {
+                progress->IndexPartition(partition);
+            }
+        });
     }
 };
 
-DECLARE_REFCOUNTED_STRUCT(TMaterializedViewProgress)
+DECLARE_REFCOUNTED_CLASS(TMaterializedViewProgress)
 DEFINE_REFCOUNTED_TYPE(TMaterializedViewProgress)
 
 NSecurityClient::TSerializableAccessControlList BuildCreatorAcl(
@@ -294,16 +362,16 @@ public:
         return ProgressRootPath_ + "/" + ToYPathLiteral(ToString(viewId));
     }
 
+    TYPath GetConsumerPath(TObjectId viewId) const
+    {
+        return ConsumerRootPath_ + "/" + ToYPathLiteral(ToString(viewId));
+    }
+
 private:
     const TYPath ProgressRootPath_;
     const TYPath ConsumerRootPath_;
     const NProfiling::TCounter ReadCounter_;
     const NProfiling::TCounter WriteCounter_;
-
-    TYPath GetConsumerPath(TObjectId viewId) const
-    {
-        return ConsumerRootPath_ + "/" + ToYPathLiteral(ToString(viewId));
-    }
 };
 
 DECLARE_REFCOUNTED_CLASS(TMaterializedViewProgressStore)
@@ -316,7 +384,6 @@ struct TPartitionInfo
     i64 RowCount = 0;
 };
 
-
 std::vector<TPartitionInfo> FetchPartitionInfos(
     const NNative::IClientPtr& client,
     TTransactionId transactionId,
@@ -324,6 +391,10 @@ std::vector<TPartitionInfo> FetchPartitionInfos(
     const TYPath& sourcePath,
     const TMasterReadOptions& masterReadOptions)
 {
+    if (sourceType == EMaterializedViewSourceType::Query) {
+        return {};
+    }
+
     if (sourceType == EMaterializedViewSourceType::StaticTable ||
         sourceType == EMaterializedViewSourceType::Queue)
     {
@@ -392,7 +463,8 @@ std::vector<TPartitionInfo> FetchPartitionInfos(
             }
             auto objectId = attributes.Get<TObjectId>("id");
             THROW_ERROR_EXCEPTION_IF(attributes.Find<bool>("dynamic").value_or(false),
-                "Materialized view source partition %v must be static", objectId)
+                "Materialized view source partition %v must be static",
+                objectId)
                 .With("source_path", sourcePath)
                 .With("child_object_id", objectId);
             auto rowCount = attributes.Find<i64>("row_count");
@@ -415,6 +487,7 @@ std::vector<TPartitionInfo> FetchPartitionInfos(
 struct TRefreshTask
 {
     TObjectId ObjectId;
+    int ProgressIndex = -1;
     int PartitionIndex = -1;
     i64 LowerRowIndex = 0;
     i64 UpperRowIndex = 0;
@@ -422,46 +495,46 @@ struct TRefreshTask
 
 struct TRefreshResult
 {
+    int ProgressIndex = -1;
     int PartitionIndex = -1;
     i64 OldOffset = 0;
     TErrorOr<i64> Result;
 };
+
+bool HaveSourcePartitionsChanged(
+    const TMaterializedViewProgressPtr& currentProgress,
+    const std::vector<TPartitionInfo>& partitionInfos)
+{
+    return currentProgress->GetPartitions().size() != partitionInfos.size() ||
+        std::ranges::any_of(partitionInfos, [&] (const auto& info) {
+            auto partition = currentProgress->FindPartitionProgress(info.ObjectId, info.PartitionIndex);
+            return !partition || partition->TotalRowCount != info.RowCount;
+        });
+}
 
 TMaterializedViewProgressPtr TryPrepareNextProgress(
     const TMaterializedViewProgressPtr& currentProgress,
     const std::vector<TPartitionInfo>& partitionInfos,
     bool initializeQueueConsumer)
 {
-    THashMap<std::pair<TObjectId, std::optional<int>>, TMaterializedViewPartitionProgressPtr> partitionProgresses;
-    bool hasPendingRows = false;
-    for (const auto& partition : currentProgress->Partitions) {
-        hasPendingRows |= partition->NextRowIndex < partition->TotalRowCount;
-        partitionProgresses.emplace(
-            std::pair(partition->ObjectId, partition->PartitionIndex),
-            partition);
-    }
-
     bool sourceChanged = initializeQueueConsumer ||
-        currentProgress->Partitions.size() != partitionInfos.size() ||
-        std::ranges::any_of(partitionInfos, [&] (const auto& info) {
-            auto it = partitionProgresses.find(std::pair(info.ObjectId, info.PartitionIndex));
-            return it == partitionProgresses.end() || it->second->TotalRowCount != info.RowCount;
-        });
-    if (!hasPendingRows && !sourceChanged && currentProgress->LastError.empty()) {
+        HaveSourcePartitionsChanged(currentProgress, partitionInfos);
+
+    if (!sourceChanged && currentProgress->LastError.empty() && !currentProgress->HasPendingRows()) {
         return nullptr;
     }
     if (!sourceChanged) {
         return CloneYsonStruct(currentProgress);
     }
 
-    std::vector<TMaterializedViewPartitionProgressPtr> partitions;
-    partitions.reserve(partitionInfos.size());
+    auto progress = New<TMaterializedViewProgress>();
+    progress->LastError = currentProgress->LastError;
+    progress->QueueConsumerInitialized = true;
+    progress->NextPartitionIndex = currentProgress->NextPartitionIndex;
     for (const auto& info : partitionInfos) {
-        TMaterializedViewPartitionProgressPtr partition;
-        auto key = std::pair(info.ObjectId, info.PartitionIndex);
-        auto it = partitionProgresses.find(key);
-        if (it != partitionProgresses.end()) {
-            partition = CloneYsonStruct(it->second);
+        auto partition = currentProgress->FindPartitionProgress(info.ObjectId, info.PartitionIndex);
+        if (partition) {
+            partition = CloneYsonStruct(partition);
         } else {
             partition = New<TMaterializedViewPartitionProgress>();
             partition->ObjectId = info.ObjectId;
@@ -474,14 +547,8 @@ TMaterializedViewProgressPtr TryPrepareNextProgress(
             .With("partition_index", info.PartitionIndex);
 
         partition->TotalRowCount = info.RowCount;
-        partitions.push_back(std::move(partition));
+        progress->AddPartition(std::move(partition));
     }
-
-    auto progress = New<TMaterializedViewProgress>();
-    progress->LastError = currentProgress->LastError;
-    progress->QueueConsumerInitialized = true;
-    progress->NextPartitionIndex = currentProgress->NextPartitionIndex;
-    progress->Partitions = std::move(partitions);
 
     return progress;
 }
@@ -492,7 +559,8 @@ std::vector<TRefreshTask> BuildTasks(
     i64 maxRows)
 {
     std::vector<TRefreshTask> tasks;
-    int partitionCount = std::ssize(nextProgress->Partitions);
+    const auto& partitions = nextProgress->GetPartitions();
+    int partitionCount = std::ssize(partitions);
     int maxTaskCount = maxPartitions > 0
         ? std::min(partitionCount, maxPartitions)
         : partitionCount;
@@ -500,7 +568,7 @@ std::vector<TRefreshTask> BuildTasks(
     int startIndex = nextProgress->NextPartitionIndex;
     for (int offset = 0; offset < partitionCount && std::ssize(tasks) < maxTaskCount; ++offset) {
         int index = (startIndex + offset) % partitionCount;
-        const auto& progress = nextProgress->Partitions[index];
+        const auto& progress = partitions[index];
         if (progress->NextRowIndex == progress->TotalRowCount) {
             continue;
         }
@@ -513,6 +581,7 @@ std::vector<TRefreshTask> BuildTasks(
 
         tasks.push_back({
             .ObjectId = progress->ObjectId,
+            .ProgressIndex = index,
             .PartitionIndex = progress->PartitionIndex.value_or(index),
             .LowerRowIndex = lowerRowIndex,
             .UpperRowIndex = upperRowIndex,
@@ -528,8 +597,9 @@ TMaterializedViewProgressPtr ApplyRefreshResults(
     const std::vector<TRefreshResult>& results,
     TInstant now)
 {
+    const auto& partitions = progress->GetPartitions();
     for (const auto& result : results) {
-        auto& partition = progress->Partitions[result.PartitionIndex];
+        const auto& partition = partitions[result.ProgressIndex];
         if (!result.Result.IsOK()) {
             partition->LastError = result.Result.GetMessage();
             continue;
@@ -541,16 +611,13 @@ TMaterializedViewProgressPtr ApplyRefreshResults(
     }
 
     if (!results.empty()) {
-        progress->NextPartitionIndex = (results.back().PartitionIndex + 1) % std::ssize(progress->Partitions);
+        progress->NextPartitionIndex = (results.back().ProgressIndex + 1) % std::ssize(partitions);
     }
 
-    bool allPartitionsFailed = !progress->Partitions.empty();
-    for (const auto& partition : progress->Partitions) {
-        if (partition->LastError.empty()) {
-            allPartitionsFailed = false;
-            break;
-        }
-    }
+    bool allPartitionsFailed = !partitions.empty() &&
+        std::ranges::all_of(partitions, [] (const auto& partition) {
+            return !partition->LastError.empty();
+        });
 
     progress->LastError = allPartitionsFailed ? "All materialized view partitions are in a failed state" : "";
 
@@ -578,6 +645,7 @@ public:
         TMasterReadOptions masterReadOptions,
         TTransactionId leadershipTransactionId,
         NProfiling::TCounter refreshCounter,
+        NProfiling::TCounter refreshTransactionStartCounter,
         const TCypressObjectRepository::TMaterializedView& view)
         : Host_(host)
         , ChannelFactory_(std::move(channelFactory))
@@ -586,6 +654,7 @@ public:
         , MasterReadOptions_(std::move(masterReadOptions))
         , LeadershipTransactionId_(leadershipTransactionId)
         , RefreshCounter_(std::move(refreshCounter))
+        , RefreshTransactionStartCounter_(std::move(refreshTransactionStartCounter))
         , ProfilingProducer_(New<NProfiling::TBufferedProducer>())
         , ProcessedRowCounter_(New<TProcessedRowCounter>())
     {
@@ -620,6 +689,8 @@ public:
 
 private:
     class TRefreshAttempt;
+    class TScheduledRefreshAttempt;
+    class TIncrementalRefreshAttempt;
 
     THost* const Host_;
     const NRpc::IChannelFactoryPtr ChannelFactory_;
@@ -628,6 +699,7 @@ private:
     const TMasterReadOptions MasterReadOptions_;
     const TTransactionId LeadershipTransactionId_;
     const NProfiling::TCounter RefreshCounter_;
+    const NProfiling::TCounter RefreshTransactionStartCounter_;
     const NProfiling::TBufferedProducerPtr ProfilingProducer_;
     const TIntrusivePtr<TProcessedRowCounter> ProcessedRowCounter_;
 
@@ -649,7 +721,7 @@ private:
         i64 maxPartitionLagRowCount = 0;
         int pendingPartitionCount = 0;
         int failedPartitionCount = 0;
-        for (const auto& partition : progress->Partitions) {
+        for (const auto& partition : progress->GetPartitions()) {
             auto partitionLagRowCount = partition->TotalRowCount - partition->NextRowIndex;
             lagRowCount += partitionLagRowCount;
             maxPartitionLagRowCount = std::max(maxPartitionLagRowCount, partitionLagRowCount);
@@ -674,7 +746,6 @@ public:
         const TCypressObjectRepository::TMaterializedView& view)
         : Handler_(handler)
         , View_(view)
-        , CurrentProgress_(handler->CachedProgress_)
     { }
 
     void Execute()
@@ -687,9 +758,6 @@ public:
         }
 
         auto error = FinishRefresh();
-        if (error.IsOK() && !RefreshResults_.empty()) {
-            error = FinishRefreshTasks();
-        }
         if (!error.IsOK()) {
             Handler_->CachedProgress_.Reset();
             YT_TLOG_WARNING("Failed to finish materialized view refresh")
@@ -698,16 +766,90 @@ public:
         }
     }
 
-private:
+protected:
     TMaterializedViewRefreshHandler* const Handler_;
     const TCypressObjectRepository::TMaterializedView& View_;
-    const TMaterializedViewProgressPtr CurrentProgress_;
 
     NNative::IClientPtr Client_;
     NApi::ITransactionPtr Transaction_;
+
+    ~TRefreshAttempt() = default;
+
+    virtual bool CanSkipRefresh() const = 0;
+    virtual TMaterializedViewProgressPtr RunWithProgressLock() = 0;
+    virtual TError OnCommitted() = 0;
+
+    std::shared_ptr<DB::ASTInsertQuery> LockTargetAndBuildInsert(
+        ELockMode lockMode,
+        bool skipOnConflict)
+    {
+        auto targetLock = WaitFor(Transaction_->LockNode(View_.TargetPath, lockMode));
+        if (skipOnConflict && targetLock.FindMatching(NCypressClient::EErrorCode::ConcurrentTransactionLockConflict)) {
+            return {};
+        }
+        auto targetObjectId = targetLock
+            .ValueOrThrow().NodeId;
+        ValidateTarget(targetObjectId);
+
+        const auto& create = View_.CreateQuery->as<const DB::ASTCreateQuery&>();
+        auto insertQuery = std::make_shared<DB::ASTInsertQuery>();
+        insertQuery->table_id.table_name = FromObjectId(targetObjectId);
+        insertQuery->select = create.select->clone();
+        insertQuery->children.push_back(insertQuery->select);
+        return insertQuery;
+    }
+
+    TFuture<void> ExecuteRefreshQuery(
+        std::string query,
+        int partitionIndex,
+        TTransactionId transactionId,
+        THashMap<std::string, std::string> settings)
+    {
+        const auto& testingConfig = Handler_->Host_->GetConfig()->QuerySettings->Testing;
+        bool failResponse = testingConfig->FailMaterializedViewRefreshQueryResponseForPartition == partitionIndex;
+        return OKFuture
+            .Apply(BIND([this, query = std::move(query), transactionId, settings = std::move(settings)] {
+                return CreateRefreshQueryRequest(query, transactionId, settings)->Invoke();
+            }))
+            .Apply(BIND([failResponse] (const TQueryServiceProxy::TRspExecuteQueryPtr& response) {
+                FromProto<TError>(response->error())
+                    .ThrowOnError();
+                THROW_ERROR_EXCEPTION_IF(failResponse, "Testing lost materialized view refresh query response");
+            }));
+    }
+
+    void CheckRefreshQueryFailpoint() const
+    {
+        THROW_ERROR_EXCEPTION_IF(Handler_->Host_->GetConfig()->QuerySettings->Testing->ThrowExceptionAfterRefreshQuery,
+            "Testing exception after materialized view refresh query");
+    }
+
+    TError PublishCommittedProgress(std::span<const TRefreshResult> results = {})
+    {
+        Handler_->ReportProgress(NextProgress_, results);
+        if (Handler_->Host_->GetConfig()->QuerySettings->Testing->ThrowExceptionAfterRefreshCommit) {
+            return TError("Testing exception after materialized view refresh transaction commit");
+        }
+
+        Handler_->CachedProgress_ = std::move(NextProgress_);
+        return {};
+    }
+
+private:
     TMaterializedViewProgressPtr NextProgress_;
-    NQueueClient::ISubConsumerClientPtr SubConsumerClient_;
-    std::vector<TRefreshResult> RefreshResults_;
+
+    void DoExecute()
+    {
+        Client_ = Handler_->Host_->CreateClient(View_.Creator);
+        if (CanSkipRefresh() || !StartRefresh()) {
+            return;
+        }
+
+        NextProgress_ = RunWithProgressLock();
+        if (NextProgress_) {
+            Handler_->ProgressStore_->SetProgress(Transaction_, View_.ObjectId, NextProgress_);
+        }
+    }
 
     void OnRefreshError(const TError& error)
     {
@@ -740,8 +882,33 @@ private:
         }
     }
 
+    bool StartRefresh()
+    {
+        TTransactionStartOptions options;
+        options.Timeout = Handler_->Config_->TransactionTimeout;
+        if (Handler_->LeadershipTransactionId_) {
+            options.PrerequisiteTransactionIds.push_back(Handler_->LeadershipTransactionId_);
+        }
+        Handler_->RefreshTransactionStartCounter_.Increment();
+        Transaction_ = WaitFor(Client_->StartTransaction(ETransactionType::Master, options))
+            .ValueOrThrow();
+
+        auto refreshLockPath = Handler_->ProgressStore_->GetProgressNodePath(View_.ObjectId);
+        auto refreshLockOrError = WaitFor(Transaction_->LockNode(refreshLockPath, ELockMode::Exclusive));
+        if (refreshLockOrError.FindMatching(NCypressClient::EErrorCode::ConcurrentTransactionLockConflict)) {
+            return false;
+        }
+        refreshLockOrError.ThrowOnError();
+
+        return true;
+    }
+
     TError FinishRefresh()
     {
+        if (!Transaction_) {
+            return {};
+        }
+
         if (!NextProgress_) {
             return WaitFor(Transaction_->Abort());
         }
@@ -756,69 +923,252 @@ private:
             }
             return error;
         }
-        Handler_->ReportProgress(NextProgress_, RefreshResults_);
-        if (Handler_->Host_->GetConfig()->QuerySettings->Testing->ThrowExceptionAfterRefreshCommit) {
-            return TError("Testing exception after materialized view refresh transaction commit");
-        }
 
-        Handler_->CachedProgress_ = std::move(NextProgress_);
-        return {};
+        return OnCommitted();
     }
 
-    TError FinishRefreshTasks()
+    void ValidateTarget(TObjectId targetId) const
     {
-        const auto& testingConfig = Handler_->Host_->GetConfig()->QuerySettings->Testing;
-        try {
-            if (auto breakpointFilename = testingConfig->MaterializedViewConsumerCommitBreakpoint) {
-                HandleBreakpoint(*breakpointFilename, Handler_->Host_->GetRootClient());
-            }
-        } catch (const std::exception& ex) {
-            return TError(ex);
+        TGetNodeOptions options;
+        static_cast<TMasterReadOptions&>(options) = Handler_->MasterReadOptions_;
+        options.Attributes = {"type", "dynamic"};
+        auto node = ConvertToNode(WaitFor(Transaction_->GetNode(FromObjectId(targetId) + "/@", options))
+            .ValueOrThrow())->AsMap();
+
+        if (node->GetChildValueOrThrow<EObjectType>("type") != EObjectType::Table) {
+            THROW_ERROR_EXCEPTION("Materialized view target %v must be a table", View_.TargetPath)
+                .With("target_path", View_.TargetPath);
         }
 
-        auto error = CommitConsumerPersistedOffsets();
-        if (!error.IsOK()) {
-            return error;
+        if (node->GetChildValueOrDefault<bool>("dynamic", false)) {
+            THROW_ERROR_EXCEPTION("Materialized view target table must be static")
+                .With("target_path", View_.TargetPath);
+        }
+    }
+
+    TQueryServiceProxy::TReqExecuteQueryPtr CreateRefreshQueryRequest(
+        const std::string& query,
+        TTransactionId transactionId,
+        const THashMap<std::string, std::string>& settings)
+    {
+        auto instances = Handler_->Host_->GetDiscoveryNodes();
+        if (instances.empty()) {
+            THROW_ERROR_EXCEPTION("Cannot execute query since there are no active clique instances");
         }
 
-        auto successCount = std::count_if(RefreshResults_.begin(), RefreshResults_.end(), [] (const auto& result) {
-            return result.Result.IsOK();
-        });
-        YT_TLOG_INFO("Materialized view refresh completed")
+        auto instanceIt = instances.begin();
+        std::advance(instanceIt, RandomNumber<size_t>(instances.size()));
+        const auto& [instanceId, attributes] = *instanceIt;
+        auto instanceCookie = attributes->Get<int>("job_cookie");
+        auto endpoint = NNet::BuildServiceAddress(
+            attributes->Get<TString>("host"),
+            attributes->Get<int>("rpc_port"));
+
+        YT_TLOG_INFO("Executing materialized view refresh query on clique instance")
             .With("View", View_.ObjectName)
-            .With("SuccessfulPartitionCount", successCount)
-            .With("FailedPartitionCount", std::ssize(RefreshResults_) - successCount);
-        return {};
+            .With("InstanceId", instanceId)
+            .With("InstanceCookie", instanceCookie)
+            .With("Endpoint", endpoint);
+
+        TQueryServiceProxy proxy(Handler_->ChannelFactory_->CreateChannel(endpoint));
+        proxy.SetDefaultTimeout(Handler_->Config_->QueryTimeout);
+
+        auto req = proxy.ExecuteQuery();
+        NRpc::SetAuthenticationIdentity(req, NRpc::TAuthenticationIdentity(View_.Creator));
+        ToProto(req->mutable_query_id(), TQueryId::Create());
+        ToProto(req->mutable_parent_transaction_id(), transactionId);
+        auto* chytRequest = req->mutable_chyt_request();
+        chytRequest->set_query(query);
+        for (const auto& [key, value] : settings) {
+            (*chytRequest->mutable_settings())[key] = value;
+        }
+
+        return req;
+    }
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TMaterializedViewRefreshHandler::TScheduledRefreshAttempt final
+    : public TRefreshAttempt
+{
+public:
+    using TRefreshAttempt::TRefreshAttempt;
+
+private:
+    bool CanSkipRefresh() const override
+    {
+        // Retry failed refreshes on every scan so recovery can happen between scheduled timeslots.
+        // TODO(buyval01): Support ClickHouse REFRESH SETTINGS for retry limits and backoff.
+        const auto& nextRefreshTime = Handler_->CachedProgress_->NextRefreshTime;
+        return nextRefreshTime && TInstant::Now() < *nextRefreshTime;
     }
 
-    bool StartRefresh()
+    TMaterializedViewProgressPtr RunWithProgressLock() override
     {
-        Client_ = Handler_->Host_->CreateClient(View_.Creator);
-
-        TTransactionStartOptions options;
-        options.Timeout = Handler_->Config_->TransactionTimeout;
-        if (Handler_->LeadershipTransactionId_) {
-            options.PrerequisiteTransactionIds.push_back(Handler_->LeadershipTransactionId_);
-        }
-        Transaction_ = WaitFor(Client_->StartTransaction(ETransactionType::Master, options))
+        auto progress = Handler_->ProgressStore_->GetProgress(Transaction_, View_.ObjectId)
             .ValueOrThrow();
+        auto startTime = TInstant::Now();
+        if (progress->NextRefreshTime && startTime < *progress->NextRefreshTime) {
+            return {};
+        }
 
-        auto refreshLockPath = Handler_->ProgressStore_->GetProgressNodePath(View_.ObjectId);
-        auto refreshLockOrError = WaitFor(Transaction_->LockNode(refreshLockPath, ELockMode::Exclusive));
-        if (refreshLockOrError.FindMatching(NCypressClient::EErrorCode::ConcurrentTransactionLockConflict)) {
+        const auto& create = View_.CreateQuery->as<const DB::ASTCreateQuery&>();
+        YT_VERIFY(create.refresh_strategy);
+        const auto& strategy = *create.refresh_strategy;
+
+        auto insertQuery = LockTargetAndBuildInsert(ELockMode::Exclusive, /*skipOnConflict*/ false);
+        TRichYPath targetPath(TYPath(insertQuery->table_id.table_name));
+        targetPath.SetAppend(strategy.append);
+        insertQuery->table_id = DB::StorageID("YT", ToString(targetPath));
+
+        // Local overwrite inserts (e.g. aggregates and UNION) reject parallel writers.
+        WaitFor(ExecuteRefreshQuery(
+            insertQuery->formatWithSecretsOneLine(),
+            /*partitionIndex*/ -1,
+            Transaction_->GetId(),
+            {{"max_insert_threads", "1"}}))
+            .ThrowOnError();
+        CheckRefreshQueryFailpoint();
+
+        DB::RefreshSchedule schedule(strategy);
+        auto timeslotChrono = schedule.timeslotForCompletedRefresh(
+            ToChrono(progress->LastCompletedTimeslot.value_or(startTime)),
+            ToChrono(startTime),
+            ToChrono(TInstant::Now()),
+            /*out_of_schedule*/ !progress->LastCompletedTimeslot);
+        progress->NextRefreshTime = ComputeNextRefreshTime(schedule, timeslotChrono);
+        progress->LastCompletedTimeslot = ToInstant(timeslotChrono);
+        progress->LastError.clear();
+        return progress;
+    }
+
+    TError OnCommitted() override
+    {
+        // The refresh query skips invalidation while its parent transaction is open.
+        InvalidateTargetAttributes();
+        return PublishCommittedProgress();
+    }
+
+    void InvalidateTargetAttributes() const
+    {
+        try {
+            Handler_->Host_->InvalidateCachedObjectAttributesGlobally(
+                {{View_.TargetPath, NHydra::NullRevision}},
+                EInvalidateCacheMode::Sync,
+                Handler_->Host_->GetConfig()->QuerySettings->Caching->InvalidateRequestTimeout);
+        } catch (const std::exception& ex) {
+            YT_TLOG_WARNING("Failed to invalidate materialized view target attributes after refresh commit")
+                .With("View", View_.ObjectName)
+                .With("TargetPath", View_.TargetPath)
+                .With(TError(ex));
+        }
+    }
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TMaterializedViewRefreshHandler::TIncrementalRefreshAttempt final
+    : public TRefreshAttempt
+{
+public:
+    TIncrementalRefreshAttempt(
+        TMaterializedViewRefreshHandler* handler,
+        const TCypressObjectRepository::TMaterializedView& view)
+        : TRefreshAttempt(handler, view)
+        , CurrentProgress_(handler->CachedProgress_)
+    { }
+
+private:
+    const TMaterializedViewProgressPtr CurrentProgress_;
+
+    NQueueClient::ISubConsumerClientPtr SubConsumerClient_;
+    std::vector<TRefreshResult> RefreshResults_;
+
+    bool CanSkipRefresh() const override
+    {
+        const auto& partitions = CurrentProgress_->GetPartitions();
+        bool isQueue = View_.SourceType == EMaterializedViewSourceType::Queue;
+        if ((isQueue && !CurrentProgress_->QueueConsumerInitialized) ||
+            !CurrentProgress_->LastError.empty() ||
+            CurrentProgress_->HasPendingRows())
+        {
             return false;
         }
-        refreshLockOrError.ThrowOnError();
 
-        return true;
+        try {
+            // The source may change before the refresh takes its snapshot lock.
+            auto partitionInfos = FetchPartitionInfos(
+                Client_,
+                /*transactionId*/ {},
+                View_.SourceType,
+                View_.SourcePath,
+                Handler_->MasterReadOptions_);
+            if (HaveSourcePartitionsChanged(CurrentProgress_, partitionInfos)) {
+                return false;
+            }
+
+            if (!isQueue) {
+                return true;
+            }
+
+            auto consumerPath = Handler_->ProgressStore_->GetConsumerPath(View_.ObjectId);
+            if (GetConsumerTabletState(Client_, consumerPath) != NTabletClient::ETabletState::Mounted) {
+                return false;
+            }
+
+            auto subConsumerClient = NQueueClient::CreateSubConsumerClient(
+                /*consumerClusterClient*/ Client_,
+                /*queueClusterClient*/ Client_,
+                std::move(consumerPath),
+                View_.SourcePath);
+            auto offsets = WaitFor(subConsumerClient->CollectPartitions(std::ssize(partitions)))
+                .ValueOrThrow();
+            return std::ranges::none_of(offsets, [&] (const auto& offset) {
+                auto partition = CurrentProgress_->FindPartitionProgress(
+                    partitionInfos.front().ObjectId,
+                    offset.PartitionIndex);
+                return !partition || offset.NextRowIndex < partition->NextRowIndex;
+            });
+        } catch (const std::exception&) {
+            // The locked path reports errors and repairs queue consumers.
+            return false;
+        }
     }
 
-    void DoExecute()
+    TMaterializedViewProgressPtr RunWithProgressLock() override
     {
-        if (!StartRefresh()) {
-            return;
+        auto progress = PrepareIncrementalRefresh();
+        if (!progress) {
+            return {};
         }
 
+        auto tasks = PreparePartitionTasks(progress);
+        if (!tasks.empty()) {
+            if (auto insertQuery = LockTargetAndBuildInsert(ELockMode::Shared, /*skipOnConflict*/ true)) {
+                RunPartitionQueries(tasks, BuildPartitionQueries(insertQuery.get(), tasks));
+                CheckRefreshQueryFailpoint();
+            }
+        }
+
+        return ApplyRefreshResults(
+            CurrentProgress_,
+            std::move(progress),
+            RefreshResults_,
+            TInstant::Now());
+    }
+
+    TError OnCommitted() override
+    {
+        auto error = PublishCommittedProgress(RefreshResults_);
+        if (!error.IsOK() || RefreshResults_.empty()) {
+            return error;
+        }
+        return FinishRefreshTasks();
+    }
+
+    TMaterializedViewProgressPtr PrepareIncrementalRefresh()
+    {
         auto sourceObjectId = WaitFor(Transaction_->LockNode(View_.SourcePath, ELockMode::Snapshot))
             .ValueOrThrow().NodeId;
 
@@ -849,14 +1199,15 @@ private:
                 Client_,
                 std::move(*consumerPath),
                 View_.SourcePath);
-            RecoverConsumerOffsetsIfNeeded(nextProgress ? nextProgress : CurrentProgress_);
+            RecoverConsumerOffsetsIfNeeded(sourceObjectId, nextProgress ? nextProgress : CurrentProgress_);
         }
-        if (!nextProgress) {
-            return;
-        }
+        return nextProgress;
+    }
 
+    std::vector<TRefreshTask> PreparePartitionTasks(const TMaterializedViewProgressPtr& progress)
+    {
         auto tasks = BuildTasks(
-            nextProgress,
+            progress,
             Handler_->Config_->MaxPartitionsPerRefresh,
             Handler_->Config_->MaxRowsPerRefresh);
 
@@ -871,47 +1222,7 @@ private:
                 .ThrowOnError();
         }
 
-        RefreshResults_ = RunRefreshTasks(tasks);
-
-        for (const auto& result : RefreshResults_) {
-            if (!result.Result.IsOK()) {
-                YT_TLOG_WARNING("Materialized view partition refresh failed")
-                    .With("View", View_.ObjectName)
-                    .With("PartitionIndex", result.PartitionIndex)
-                    .With(result.Result);
-            }
-        }
-        NextProgress_ = ApplyRefreshResults(
-            CurrentProgress_,
-            std::move(nextProgress),
-            RefreshResults_,
-            TInstant::Now());
-
-        if (NextProgress_) {
-            Handler_->ProgressStore_->SetProgress(
-                Transaction_,
-                View_.ObjectId,
-                NextProgress_);
-        }
-    }
-
-    void ValidateTarget(TObjectId targetId) const
-    {
-        TGetNodeOptions options;
-        static_cast<TMasterReadOptions&>(options) = Handler_->MasterReadOptions_;
-        options.Attributes = {"type", "dynamic"};
-        auto node = ConvertToNode(WaitFor(Transaction_->GetNode(FromObjectId(targetId) + "/@", options))
-            .ValueOrThrow())->AsMap();
-
-        if (node->GetChildValueOrThrow<EObjectType>("type") != EObjectType::Table) {
-            THROW_ERROR_EXCEPTION("Materialized view target %v must be a table", View_.TargetPath)
-                .With("target_path", View_.TargetPath);
-        }
-
-        if (node->GetChildValueOrDefault<bool>("dynamic", false)) {
-            THROW_ERROR_EXCEPTION("Materialized view target table must be static")
-                .With("target_path", View_.TargetPath);
-        }
+        return tasks;
     }
 
     DB::ASTPtr BuildTaskSource(const TRefreshTask& task, const std::string& alias) const
@@ -935,15 +1246,10 @@ private:
         return table;
     }
 
-    std::vector<std::string> BuildRefreshQueries(
-        TObjectId targetObjectId,
+    std::vector<std::string> BuildPartitionQueries(
+        DB::ASTInsertQuery* insertQuery,
         const std::vector<TRefreshTask>& tasks) const
     {
-        auto insertQuery = std::make_shared<DB::ASTInsertQuery>();
-        insertQuery->table_id.table_name = FromObjectId(targetObjectId);
-        insertQuery->select = View_.CreateQuery->as<const DB::ASTCreateQuery&>().select->clone();
-        insertQuery->children.push_back(insertQuery->select);
-
         auto& selectWithUnion = insertQuery->select->as<DB::ASTSelectWithUnionQuery&>();
         if (!selectWithUnion.list_of_selects || selectWithUnion.list_of_selects->children.size() != 1) {
             THROW_ERROR_EXCEPTION("Materialized view SELECT must contain a single query");
@@ -965,37 +1271,41 @@ private:
         return queries;
     }
 
-    std::vector<TRefreshResult> RunRefreshTasks(const std::vector<TRefreshTask>& tasks)
+    void RunPartitionQueries(const std::vector<TRefreshTask>& tasks, std::vector<std::string> queries)
     {
-        if (tasks.empty()) {
-            return {};
+        THashMap<std::string, std::string> settings;
+        if (View_.SourceType == EMaterializedViewSourceType::Queue) {
+            settings.emplace("chyt.dynamic_table.enable_dynamic_store_read", "1");
         }
 
-        auto targetLock = WaitFor(Transaction_->LockNode(View_.TargetPath, ELockMode::Shared));
-        if (targetLock.FindMatching(NCypressClient::EErrorCode::ConcurrentTransactionLockConflict)) {
-            return {};
-        }
-        auto targetObjectId = targetLock.ValueOrThrow().NodeId;
-        ValidateTarget(targetObjectId);
-
-        auto queries = BuildRefreshQueries(targetObjectId, tasks);
         std::vector<TFuture<TRefreshResult>> taskFutures;
         taskFutures.reserve(tasks.size());
         for (int index = 0; index < std::ssize(tasks); ++index) {
-            taskFutures.push_back(BIND([this, task = tasks[index], query = std::move(queries[index])] () mutable {
-                TTransactionStartOptions options;
-                options.ParentId = Transaction_->GetId();
-                options.Timeout = Handler_->Config_->TransactionTimeout;
+            taskFutures.push_back(BIND([
+                this,
+                task = tasks[index],
+                query = std::move(queries[index]),
+                settings
+            ] () mutable {
+                TTransactionStartOptions options{
+                    .Timeout = Handler_->Config_->TransactionTimeout,
+                    .ParentId = Transaction_->GetId(),
+                };
                 auto transaction = WaitFor(Client_->StartTransaction(ETransactionType::Master, options))
                     .ValueOrThrow();
 
                 TRefreshResult result{
+                    .ProgressIndex = task.ProgressIndex,
                     .PartitionIndex = task.PartitionIndex,
                     .OldOffset = task.LowerRowIndex,
                     .Result = task.UpperRowIndex,
                 };
 
-                auto error = WaitFor(ExecuteRefreshQuery(std::move(query), task.PartitionIndex, transaction->GetId()));
+                auto error = WaitFor(ExecuteRefreshQuery(
+                    std::move(query),
+                    task.PartitionIndex,
+                    transaction->GetId(),
+                    std::move(settings)));
                 if (!error.IsOK()) {
                     // Parent commit aborts any nested transaction whose explicit abort did not succeed.
                     YT_UNUSED_FUTURE(transaction->Abort());
@@ -1010,82 +1320,60 @@ private:
 
         auto taskResults = WaitFor(AllSet(std::move(taskFutures)))
             .ValueOrThrow();
-        std::vector<TRefreshResult> results;
-        results.reserve(taskResults.size());
-        for (const auto& result : taskResults) {
-            results.push_back(result.ValueOrThrow());
+        RefreshResults_.reserve(taskResults.size());
+        for (auto& resultOrError : taskResults) {
+            auto& result = resultOrError
+                .ValueOrThrow();
+            if (!result.Result.IsOK()) {
+                YT_TLOG_WARNING("Materialized view partition refresh failed")
+                    .With("View", View_.ObjectName)
+                    .With("PartitionIndex", result.PartitionIndex)
+                    .With(result.Result);
+            }
+            RefreshResults_.push_back(std::move(result));
         }
-
-        THROW_ERROR_EXCEPTION_IF(Handler_->Host_->GetConfig()->QuerySettings->Testing->ThrowExceptionAfterRefreshQuery,
-            "Testing exception after materialized view refresh query");
-
-        return results;
     }
 
-    TQueryServiceProxy::TReqExecuteQueryPtr CreateRefreshQueryRequest(
-        const std::string& query,
-        TTransactionId transactionId)
-    {
-        auto instances = Handler_->Host_->GetDiscoveryNodes();
-        if (instances.empty()) {
-            THROW_ERROR_EXCEPTION("Cannot execute query since there are no active clique instances");
-        }
-
-        auto instanceIt = instances.begin();
-        std::advance(instanceIt, RandomNumber<size_t>(instances.size()));
-        const auto& [instanceId, attributes] = *instanceIt;
-        auto instanceCookie = attributes->Get<int>("job_cookie");
-        auto endpoint = NNet::BuildServiceAddress(
-            attributes->Get<TString>("host"),
-            attributes->Get<int>("rpc_port"));
-
-        YT_TLOG_INFO("Executing materialized view refresh query on clique instance")
-            .With("View", View_.ObjectName)
-            .With("InstanceId", instanceId)
-            .With("InstanceCookie", instanceCookie)
-            .With("Endpoint", endpoint);
-
-        TQueryServiceProxy proxy(Handler_->ChannelFactory_->CreateChannel(endpoint));
-        proxy.SetDefaultTimeout(Handler_->Config_->QueryTimeout);
-
-        auto req = proxy.ExecuteQuery();
-        NRpc::SetAuthenticationIdentity(req, NRpc::TAuthenticationIdentity(View_.Creator));
-        ToProto(req->mutable_query_id(), TQueryId::Create());
-        ToProto(req->mutable_parent_transaction_id(), transactionId);
-        auto* chytRequest = req->mutable_chyt_request();
-        chytRequest->set_query(query);
-        if (View_.SourceType == EMaterializedViewSourceType::Queue) {
-            (*chytRequest->mutable_settings())["chyt.dynamic_table.enable_dynamic_store_read"] = "1";
-        }
-
-        return req;
-    }
-
-    TFuture<void> ExecuteRefreshQuery(
-        std::string query,
-        int partitionIndex,
-        TTransactionId transactionId)
+    TError FinishRefreshTasks()
     {
         const auto& testingConfig = Handler_->Host_->GetConfig()->QuerySettings->Testing;
-        bool failResponse = testingConfig->FailMaterializedViewRefreshQueryResponseForPartition == partitionIndex;
-        return OKFuture
-            .Apply(BIND([this, query = std::move(query), transactionId] {
-                return CreateRefreshQueryRequest(query, transactionId)->Invoke();
-            }))
-            .Apply(BIND([failResponse] (const TQueryServiceProxy::TRspExecuteQueryPtr& response) {
-                FromProto<TError>(response->error()).ThrowOnError();
-                THROW_ERROR_EXCEPTION_IF(failResponse, "Testing lost materialized view refresh query response");
-            }));
+        try {
+            if (auto breakpointFilename = testingConfig->MaterializedViewConsumerCommitBreakpoint) {
+                HandleBreakpoint(*breakpointFilename, Handler_->Host_->GetRootClient());
+            }
+        } catch (const std::exception& ex) {
+            return TError(ex);
+        }
+
+        auto error = CommitConsumerPersistedOffsets();
+        if (!error.IsOK()) {
+            return error;
+        }
+
+        auto successCount = std::count_if(RefreshResults_.begin(), RefreshResults_.end(), [] (const auto& result) {
+            return result.Result.IsOK();
+        });
+        YT_TLOG_INFO("Materialized view refresh completed")
+            .With("View", View_.ObjectName)
+            .With("SuccessfulPartitionCount", successCount)
+            .With("FailedPartitionCount", std::ssize(RefreshResults_) - successCount);
+        return {};
     }
 
-    void RecoverConsumerOffsetsIfNeeded(const TMaterializedViewProgressPtr& progress)
+    void RecoverConsumerOffsetsIfNeeded(TObjectId sourceObjectId, const TMaterializedViewProgressPtr& progress)
     {
-        auto partitionCount = std::ssize(progress->Partitions);
+        const auto& partitions = progress->GetPartitions();
+        auto partitionCount = std::ssize(partitions);
         auto partitionInfos = WaitFor(SubConsumerClient_->CollectPartitions(partitionCount))
             .ValueOrThrow();
         NApi::ITransactionPtr transaction;
         for (const auto& info : partitionInfos) {
-            auto nextRowIndex = progress->Partitions[info.PartitionIndex]->NextRowIndex;
+            auto partition = progress->FindPartitionProgress(sourceObjectId, info.PartitionIndex);
+            THROW_ERROR_EXCEPTION_IF(!partition,
+                "Materialized view has no progress for queue partition %v",
+                info.PartitionIndex)
+                .With("source_object_id", sourceObjectId);
+            auto nextRowIndex = partition->NextRowIndex;
             if (info.NextRowIndex >= nextRowIndex) {
                 continue;
             }
@@ -1126,6 +1414,8 @@ private:
     }
 };
 
+////////////////////////////////////////////////////////////////////////////////
+
 void TMaterializedViewRefreshHandler::Execute(const TCypressObjectRepository::TMaterializedView& view)
 {
     if (!CachedProgress_) {
@@ -1140,7 +1430,11 @@ void TMaterializedViewRefreshHandler::Execute(const TCypressObjectRepository::TM
         ReportProgress(CachedProgress_);
     }
 
-    TRefreshAttempt(this, view).Execute();
+    if (view.SourceType == EMaterializedViewSourceType::Query) {
+        TScheduledRefreshAttempt(this, view).Execute();
+    } else {
+        TIncrementalRefreshAttempt(this, view).Execute();
+    }
     RefreshCounter_.Increment();
 }
 
@@ -1170,6 +1464,7 @@ public:
             BIND(&TImpl::ScanNonThrowing, MakeWeak(this)),
             Config_->ScanPeriod))
         , RefreshCounter_(ClickHouseYtProfiler().Counter("/materialized_views/refresh_count"))
+        , RefreshTransactionStartCounter_(ClickHouseYtProfiler().Counter("/materialized_views/refresh_transaction_start_count"))
     { }
 
     void Start()
@@ -1194,13 +1489,15 @@ public:
             MasterReadOptions_);
 
         auto progress = New<TMaterializedViewProgress>();
+        progress->NextRefreshTime = config.NextRefreshTime;
+        progress->LastCompletedTimeslot = config.LastCompletedTimeslot;
         for (const auto& info : partitionInfos) {
             auto partition = New<TMaterializedViewPartitionProgress>();
             partition->ObjectId = info.ObjectId;
             partition->PartitionIndex = info.PartitionIndex;
             partition->NextRowIndex = config.Populate ? 0 : info.RowCount;
             partition->TotalRowCount = info.RowCount;
-            progress->Partitions.push_back(std::move(partition));
+            progress->AddPartition(std::move(partition));
         }
 
         ProgressStore_->CreateProgress(transaction, viewId, config.Creator, std::move(progress));
@@ -1220,6 +1517,7 @@ private:
     const IInvokerPtr Invoker_;
     const TPeriodicExecutorPtr PeriodicExecutor_;
     const NProfiling::TCounter RefreshCounter_;
+    const NProfiling::TCounter RefreshTransactionStartCounter_;
 
     std::optional<TTransactionId> LeadershipTransactionId_;
     THashMap<TObjectId, TMaterializedViewRefreshHandler> RefreshHandlers_;
@@ -1264,6 +1562,7 @@ private:
                 MasterReadOptions_,
                 *leadershipTransactionId,
                 RefreshCounter_,
+                RefreshTransactionStartCounter_,
                 view);
             it->second.Execute(view);
         }

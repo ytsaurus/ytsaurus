@@ -342,6 +342,7 @@ public:
             /*enableClique*/ Config_->UseQtWorkerYqlPlugin,
             Config_->UseTokenResolver,
             tokenServiceSocketPath);
+        options.DqProfiler = YqlAgentProfiler().WithPrefix("/dq");
 
         if (Config_->UseQtWorkerYqlPlugin) {
             auto qtOptions = ConvertToQtWorkerPluginOptions(
@@ -372,7 +373,7 @@ public:
                             singletonsConfigDefaultLogging,
                             pluginInitialDynamicConfig,
                             bootstrap->GetClusterConnectionConfig(),
-                            YqlAgentProfiler().WithPrefix("/process_yql_plugin"),
+                            YqlAgentProfiler(),
                             self->Config_->UseTokenResolver,
                             tokenServiceSocketPath)
                         : CreateYqlPlugin(std::move(options));
@@ -710,7 +711,7 @@ private:
         YT_TLOG_INFO("Running query via YQL plugin")
             .With("QueryType", queryType);
 
-        std::vector<TSharedRef> wireRowsets;
+        std::vector<TSharedRef> attachments;
 
         auto queryState = TQueryState{
             .QueryId = queryId,
@@ -890,7 +891,6 @@ private:
             }
 
             TYqlResponse yqlResponse;
-            ValidateAndFillYqlResponseField(yqlResponse, result.YsonResult, &TYqlResponse::mutable_result);
             ValidateAndFillYqlResponseField(yqlResponse, result.Plan, &TYqlResponse::mutable_plan);
             ValidateAndFillYqlResponseField(yqlResponse, result.Statistics, &TYqlResponse::mutable_statistics);
             ValidateAndFillYqlResponseField(yqlResponse, result.Progress, &TYqlResponse::mutable_progress);
@@ -906,7 +906,7 @@ private:
             if (result.ProgressRevision) {
                 yqlResponse.set_progress_revision(*result.ProgressRevision);
             }
-            if (request.build_rowsets() && result.YsonResult && !result.YsonError) {
+            if (result.YsonResult && !result.YsonError) {
                 std::vector<TWireYqlRowset> rowsets;
                 switch (queryType) {
                 case EQueryType::Regular:
@@ -916,7 +916,8 @@ private:
                         user,
                         queryState.QueryIdentity->ExecutionId,
                         *result.YsonResult,
-                        request.row_count_limit());
+                        request.row_count_limit(),
+                        request.build_raw_result());
                     break;
 
                 case EQueryType::UdfMeta:
@@ -925,10 +926,10 @@ private:
                 }
 
                 for (const auto& rowset : rowsets) {
+                    response.add_incomplete(rowset.Incomplete);
                     if (rowset.Error.IsOK()) {
-                        wireRowsets.push_back(rowset.WireRowset);
+                        attachments.push_back(rowset.WireRowset);
                         response.add_rowset_errors();
-                        response.add_incomplete(rowset.Incomplete);
 
                         if (!rowset.References || rowset.References->Reference.size() != 3 || rowset.References->Reference[0] != "yt") {
                             response.add_full_result();
@@ -943,10 +944,15 @@ private:
                             ToProto(response.add_full_result(), fullResult.AsStringBuf());
                         }
                     } else {
-                        wireRowsets.push_back(TSharedRef());
+                        attachments.push_back(TSharedRef());
                         ToProto(response.add_rowset_errors(), rowset.Error);
-                        response.add_incomplete(false);
                         response.add_full_result();
+                    }
+                }
+                if (request.build_raw_result()) {
+                    for (const auto& rowset : rowsets) {
+                        response.add_raw_result_incomplete(rowset.RawResultIncomplete);
+                        attachments.push_back(rowset.RawResult ? rowset.RawResult.ToSharedRef() : TSharedRef());
                     }
                 }
             }
@@ -976,7 +982,7 @@ private:
             THROW_ERROR queryState.Error;
         }
 
-        return {response, wireRowsets};
+        return {response, attachments};
     }
 
     TRspGetDeclaredParametersInfo DoGetDeclaredParametersInfo(const TString& user, const TString& query, const TYsonString& settings)

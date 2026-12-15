@@ -1,5 +1,7 @@
 #include "global_worker_manager.h"
 
+#include "literal_requests_hard_reserve.h"
+
 #include <yt/yql/providers/dq/actors/dynamic_nameserver.h>
 
 #include <yt/yql/providers/dq/actors/events/events.h>
@@ -2798,7 +2800,8 @@ protected:
 
     void Initialize(
         const NProto::TDqConfig::TScheduler& schedulerConfig,
-        TVector<TResourceManagerOptions> backendOptions = {})
+        TVector<TResourceManagerOptions> backendOptions = {},
+        TGlobalWorkerManagerSchedulingOptions schedulingOptions = {})
     {
         Runtime_.Reset(new NActors::TTestActorRuntimeBase(2, false));
         GwmNodeId_ = Runtime_->GetNodeId(0);
@@ -2823,7 +2826,9 @@ protected:
             backendOptions,
             CreateMetricsRegistry(Sensors_),
             schedulerConfig,
-            TDuration::Seconds(60)));
+            TDuration::Seconds(60),
+            {},
+            std::move(schedulingOptions)));
         Runtime_->SetScheduledEventsSelectorFunc(NActors::TTestActorRuntimeBase::DroppingScheduledEventsSelector);
 
         NActors::TDispatchOptions bootOpts;
@@ -2945,6 +2950,7 @@ class TGlobalWorkerManagerHardReserveTest: public TGlobalWorkerManagerRuntimeFix
 public:
     UNIT_TEST_SUITE(TGlobalWorkerManagerHardReserveTest);
     UNIT_TEST(TestHardReserveLifecycle)
+    UNIT_TEST(TestHardReserveLifecycleWithEmptyUploader)
     UNIT_TEST(TestLeaderTransitionResetsCurrentEpochAccounting)
     UNIT_TEST(TestCapacityShrinkKeepsLargeAccounting)
     UNIT_TEST(TestExplicitZeroDisablesHardReserve)
@@ -2956,6 +2962,17 @@ public:
     }
 
     void TestHardReserveLifecycle() {
+        CheckHardReserveLifecycle();
+    }
+
+    void TestHardReserveLifecycleWithEmptyUploader() {
+        Initialize({}, {
+            .LiteralHardReserve = TLiteralRequestsHardReserveSettings({MakeBackend("plato", 20)}),
+        });
+        CheckHardReserveLifecycle();
+    }
+
+    void CheckHardReserveLifecycle() {
         const auto largeSender = Runtime_->AllocateEdgeActor(1);
         auto largeResponse = Allocate(7, largeSender, "large-7");
         const ui64 largeResourceId = largeResponse->Get()->Record.GetNodes().GetResourceId();
@@ -3149,10 +3166,16 @@ public:
     }
 
 private:
-    void Initialize(TVector<TResourceManagerOptions> backendOptions) {
+    void Initialize(
+        TVector<TResourceManagerOptions> backendOptions,
+        TGlobalWorkerManagerSchedulingOptions schedulingOptions = {})
+    {
         NProto::TDqConfig::TScheduler schedulerConfig;
         schedulerConfig.SetKeepReserveForLiteralRequests(false);
-        TGlobalWorkerManagerRuntimeFixture::Initialize(schedulerConfig, std::move(backendOptions));
+        TGlobalWorkerManagerRuntimeFixture::Initialize(
+            schedulerConfig,
+            std::move(backendOptions),
+            std::move(schedulingOptions));
         WorkerId1_ = RegisterWorker(GwmNodeId_ + 1, 1);
         WorkerId2_ = RegisterWorker(GwmNodeId_ + 2, 2);
     }

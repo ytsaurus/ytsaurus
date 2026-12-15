@@ -22,13 +22,13 @@ You develop all business logic in the chosen programming language on the compani
 
 {% endnote %}
 
-The Computation on the Worker side collects a batch of messages, enriches it with all the information needed for processing (states, parameters, watermark values, and so on), and sends it to the companion on the same host. C++ companions use YT RPC. Python, Go, and JVM companions use gRPC.
+The Computation on the Worker side collects a batch of messages, enriches it with all the information needed for processing (states, parameters, watermark values, and so on), and sends it to the companion on the same host. C++ companions use YT RPC over a Unix domain socket by default. The C++ companion manager also supports YT RPC over TCP. Python, Go, and JVM companions use gRPC.
 
 The batch is formed without regard to [keys](../../../flow/concepts/glossary.md#key) — one request may contain messages with different keys; this is how the worker collects batches for all computations. There is no per-key grouping in the companion protocol: if the business logic needs per-key processing, it is done in the companion code — see the [Python](../../../flow/python/computation.md#batch-function) example.
 
 The companion returns its output in groups; each group carries [lineage](../../../flow/concepts/lineage.md) — the list of ids of the input messages of the batch its output was derived from (lineage is unrelated to keys). For when lineage must be set explicitly and what exactly to pass, see [When to set lineage explicitly](../../../flow/concepts/lineage.md#explicit-lineage).
 
-In the future, you’ll also be able to use Unix sockets.
+In Unix-socket mode, the worker creates the socket in a directory with permissions `0700` inside the job sandbox. The socket isolates jobs that run under different UIDs or have separate filesystem views. Jobs that share a UID and can see the same filesystem can access each other’s sockets.
 
 ![](../../../flow/_images/companion_v1.svg)
 
@@ -43,6 +43,7 @@ Here’s an example of declaring the resource in a static spec for Java:
     "resource_class_name" = "NYT::NFlow::NCompanion::TJavaCompanionManager";
     "parameters" = {
         "timeout" = "10s";
+        "process_batch_timeout" = "10m";
         "jdk_bin_path" = "/app/ytflow/jdk/bin/java";
         "main_class" = "tech.ytsaurus.flow.examples.wordcount.WordCountApplication";
         "classpath" = "/app/ytflow/lib/*";
@@ -82,6 +83,15 @@ Here’s an example of declaring a Computation in a static spec:
 
 The key point in this example is using the `CompanionManager` resource to launch the companion process and the specialized Computation class `NYT::NFlow::NCompanion::TTransformCompanionComputation`.
 
+### Companion request timeouts {#timeouts}
+
+In the static spec, set the following fields in the `parameters` of the `CompanionManager` resource for any companion SDK.
+
+- `timeout` limits each control request, including `CompanionInfo`. The default is `10s`.
+- `process_batch_timeout` limits one attempt to process the entire batch, including all sequential waits. The default is `10m`.
+
+If your pipeline previously used `timeout` to limit batch processing, set `process_batch_timeout` to the same value.
+
 ### C++ companion {#cpp-companion}
 
 You can move user C++ code out of the worker into a separate process as well. The SDK is located in `yt/yt/flow/library/cpp/companion/server`: you declare the served Computations in `TPipeline`, specifying the process function type (this typed declaration replaces `YT_FLOW_DEFINE_PROCESS_FUNCTION`), and build a separate binary with the `RunCompanionMain` entry point:
@@ -112,27 +122,31 @@ The function is selected by the name from the `processing_function` field of the
 
 A process function in a companion can take the HTTP clients from `IRuntimeInitContext` in `Init` (`GetHttpClient()`, `GetHttpsClient()`). The clients are configured by the `http_client_config`, `https_client_config` and `http_poller_threads` fields of the `companion` block of the worker node config ([TCompanionConfig](../../../flow/generated_docs/all_yson_structs.md#NYT_NFlow_NCompanion_TCompanionConfig)).
 
+During batch processing, a C++ process function can [request quota from a distributed throttler](../../../flow/cpp/companion.md#throttlers) through `IRuntimeContext`. Updating `dynamic_spec/throttlers` alone preserves the running job and its cached throttler handles.
+
 Limitations of the C++ companion:
 
 - sync process functions aren’t supported (the companion protocol has no Sync phase): a function that overrides `Sync` is rejected during initialization;
 - process function graphs aren’t supported;
-- distributed throttlers (`GetThrottlerOrThrow`, `TryGetThrottler`) aren’t available;
 - `AsPartition()` and `AsKey()` of the init context, as well as joins by internal state (`CreateJoinedStateKeyProvider`), aren’t supported and throw an exception;
 - `AddFailedMessage` isn’t supported;
-- `TProcessFunctionContext` has only `InitContext`, `ComputationSpec`, `Logger` and `StatusProfiler` set. `ClientsCache`, `Invoker` and `RetryableClient` are `nullptr`;
+- `TProcessFunctionContext` has `InitContext`, `ComputationSpec`, `Logger`, `StatusProfiler` and `Invoker` set. A function can schedule callbacks on the serialized job invoker and wait for them with `WaitFor`. `ClientsCache` and `RetryableClient` are `nullptr`.
 - an internal state must be declared in the computation's `internal_states` parameter, and its holder must support YSON serialization;
 - mutable internal and external state is accessible only for keys of messages, timers, and visits in the current batch. Reading or erasing another key raises an error. The worker sends state with the batch. `PreloadKeyStates` only checks the requested keys and returns a completed future. The future succeeds for a batch key even if it has no stored value, and fails if any requested key is outside the batch;
 - `GetStreamSpecs()->ComputeKey()` can’t compute a key when `group_by_schema` has computed columns: a companion doesn’t evaluate expressions. The key arrives with the message — use `message->Key`;
 - external states are supported only as `TSimpleExternalState`;
 - output timers can only reference the key of one of the parent entities of the batch;
-- when the dynamic spec changes, the companion creates the process function anew and calls `Init` again, so data held in the function's memory isn't preserved;
 - the companion runs as a single multithreaded process.
 
-For `ProcessBatch` over YT RPC, the request and response each have a 1 GiB limit for the protobuf body and attachments combined. The companion checks the response size after processing the batch. If the response exceeds the limit, the worker’s companion client reports `CompanionBatchTooLarge` without retrying the RPC.
+For `ProcessBatch` and `ProcessBatchWithCallbacks` over YT RPC, the request and response each have a 1 GiB limit for the protobuf body and static attachments combined. The companion checks the response size after processing the batch. If the response exceeds the limit, the worker’s companion client reports `CompanionBatchTooLarge` without retrying the RPC.
 
 For an example, see `yt/yt/flow/examples/cpp/companion_word_count`.
 
 For registration, build dependencies and worker wiring, see [Running C++ process functions in a companion](../../../flow/cpp/companion.md). [Companion-hosted resources](#companion-resources) are available through `GetStaticResource`; resources that exist only in the worker are not transferred automatically.
+
+#### Migrating persisted internal state {#internal-state-migration}
+
+To move an existing computation into a C++ companion, follow the [step-by-step guide](../../../flow/cpp/move-to-companion.md). It covers moving the function, checking existing values, and rolling back.
 
 ### Companion resource wiring {#companion-resources}
 

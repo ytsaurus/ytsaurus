@@ -2,7 +2,9 @@
 
 #include "process_manager_base.h"
 #include "public.h"
+
 #include <yt/yt/core/misc/config.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 namespace NYT::NFlow::NCompanion {
 

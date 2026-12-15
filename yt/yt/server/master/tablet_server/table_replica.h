@@ -49,6 +49,7 @@ public:
 
 private:
     PHOENIX_DECLARE_TYPE(TTableReplica, 0xf294e276);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TTableReplica);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TTableReplica)

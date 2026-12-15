@@ -32,7 +32,7 @@
  ||
 || `retryable_request` | **Тип**: `NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicRetryableRequestSpec](./all_yson_structs#NYT_NFlow_TDynamicRetryableRequestSpec)`>`
 **Значение по умолчанию**: `{}`
- ||
+Политика повторов основного YT-клиента вычисления и менеджера транзакций. Отдельные клиенты, создаваемые расширениями, могут использовать собственные настройки повторов. ||
 || `tracer` | **Тип**: `NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicPartitionTracerSpec](./all_yson_structs#NYT_NFlow_TDynamicPartitionTracerSpec)`>`
 **Значение по умолчанию**: `{}`
  ||
@@ -50,13 +50,13 @@
 || `sinks` | **Тип**: `THashMap<`[NYT::NFlow::TSinkId](./all_yson_structs#NYT_NFlow_TSinkId)`, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicSinkSpec](./all_yson_structs#NYT_NFlow_TDynamicSinkSpec)`>>`
 **Значение по умолчанию**: `{}`
 Динамические параметры всех `Sinks`. ||
-|| `external_state_managers` | **Тип**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicExternalStateManagerSpec](./all_yson_structs#NYT_NFlow_TDynamicExternalStateManagerSpec)`>>`
+|| `external_state_managers` | **Тип**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicExternalStateManagerSpec](./all_yson_structs#NYT_NFlow_TDynamicExternalStateManagerSpec)`>>`
 **Значение по умолчанию**: `{}`
  ||
-|| `external_state_joiners` | **Тип**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicExternalStateJoinerSpec](./all_yson_structs#NYT_NFlow_TDynamicExternalStateJoinerSpec)`>>`
+|| `external_state_joiners` | **Тип**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicExternalStateJoinerSpec](./all_yson_structs#NYT_NFlow_TDynamicExternalStateJoinerSpec)`>>`
 **Значение по умолчанию**: `{}`
  ||
-|| `state_joiners` | **Тип**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicStateJoinerSpec](./all_yson_structs#NYT_NFlow_TDynamicStateJoinerSpec)`>>`
+|| `state_joiners` | **Тип**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicStateJoinerSpec](./all_yson_structs#NYT_NFlow_TDynamicStateJoinerSpec)`>>`
 **Значение по умолчанию**: `{}`
  ||
 || `async_processors` | **Тип**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicAsyncProcessorSpec](./all_yson_structs#NYT_NFlow_TDynamicAsyncProcessorSpec)`>>`

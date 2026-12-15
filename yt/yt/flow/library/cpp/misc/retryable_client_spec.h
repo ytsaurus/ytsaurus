@@ -15,6 +15,7 @@ struct TDynamicRetryableClientSpec
     TDuration MinInnerTimeout; // Timeout for one request.
     TDuration Timeout;         // Global timeout for stopping retries.
     TExponentialBackoffOptions Backoff;
+    bool RetryUnknownErrors = true;
 
     REGISTER_YSON_STRUCT(TDynamicRetryableClientSpec);
 

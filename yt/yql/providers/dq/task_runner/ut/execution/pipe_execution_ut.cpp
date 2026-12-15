@@ -28,18 +28,24 @@
 
 #include <util/string/cast.h>
 
+#include <util/system/fs.h>
 #include <util/system/shellcommand.h>
+#include <util/system/sysstat.h>
 #include <util/system/thread.h>
 
 #include <atomic>
 #include <cerrno>
 #include <csignal>
+#include <stdexcept>
 #include <sys/wait.h>
 
 namespace NYql::NTaskRunnerProxy {
 namespace {
 
 using namespace NKikimr::NMiniKQL;
+
+const TString AliasedFileId = "shared";
+constexpr const char* FileAliases[] = {"first", "second"};
 
 NDqProto::TDqTask BuildTask(bool fail, bool block)
 {
@@ -78,23 +84,41 @@ NDqProto::TDqTask BuildTask(bool fail, bool block)
     return task;
 }
 
+NDqProto::TDqTask BuildTaskWithFileAliases()
+{
+    auto task = BuildTask(/*fail*/ false, /*block*/ false);
+    Yql::DqsProto::TTaskMeta meta;
+    for (const auto* name : FileAliases) {
+        auto* file = meta.AddFiles();
+        file->SetObjectType(Yql::DqsProto::TFile::EUSER_FILE);
+        file->SetObjectId(AliasedFileId);
+        file->SetName(name);
+    }
+    task.MutableMeta()->PackFrom(meta);
+    return task;
+}
+
 class TPipeExecutionTest
 {
 public:
     const TTempDir Directory;
-    const TString PortoContainer = GetTestParam("porto-container", "");
-    const TString PidFile = Directory.Name() + "/cache/Slot-1/child.pid";
-    const TString RunningFile = Directory.Name() + "/cache/Slot-1/running";
+    const TString PortoContainer;
+    const TFsPath WorkDir = Directory.Path() / "cache/Slot-1";
+    const TString PidFile = (WorkDir / "child.pid").GetPath();
+    const TString RunningFile = (WorkDir / "running").GetPath();
+    const IFileCache::TPtr FileCache;
     const IProxyFactory::TPtr Factory;
     const std::shared_ptr<TScopedAlloc> Alloc = std::make_shared<TScopedAlloc>(
         __LOCATION__,
         NKikimr::TAlignedPagePoolCounters(),
         /*initiallyAcquired*/ false);
 
-    TPipeExecutionTest()
-        : Factory(CreatePipeFactory(TPipeFactoryOptions{
+    explicit TPipeExecutionTest(i64 cacheSize = 1_MB, TString portoContainer = GetTestParam("porto-container", ""))
+        : PortoContainer(std::move(portoContainer))
+        , FileCache(new TFileCache(Directory.Name() + "/cache", cacheSize))
+        , Factory(CreatePipeFactory(TPipeFactoryOptions{
             .ExecPath = BinaryPath("yt/yql/providers/dq/task_runner/ut/execution/child/pipe_smoke_child"),
-            .FileCache = new TFileCache(Directory.Name() + "/cache", /*size*/ 1_MB),
+            .FileCache = FileCache,
             .Env = {
                 {"DQ_PIPE_SMOKE_PID_FILE", PortoContainer.empty() ? PidFile : "/mnt/work/child.pid"},
                 {"DQ_PIPE_SMOKE_RUNNING_FILE", PortoContainer.empty() ? RunningFile : "/mnt/work/running"},
@@ -106,17 +130,29 @@ public:
         }))
     { }
 
-    ITaskRunner::TPtr CreateRunner(bool fail = false, bool block = false)
+    ITaskRunner::TPtr CreateRunner(NDqProto::TDqTask task)
     {
-        auto task = BuildTask(fail, block);
         if (!PortoContainer.empty()) {
             Yql::DqsProto::TTaskMeta meta;
+            task.GetMeta().UnpackTo(&meta);
             auto* setting = meta.AddSettings();
             setting->SetName("_EnablePorto");
             setting->SetValue("true");
             task.MutableMeta()->PackFrom(meta);
         }
         return Factory->GetOld(Alloc, NDq::TDqTaskSettings(&task));
+    }
+
+    ITaskRunner::TPtr CreateRunner(bool fail = false, bool block = false)
+    {
+        return CreateRunner(BuildTask(fail, block));
+    }
+
+    void AddCachedFile(const TString& id) const
+    {
+        const auto path = Directory.Path() / "download";
+        TFileOutput(path).Write("x");
+        FileCache->AddFile(path.GetPath(), id);
     }
 
     int ReadPid() const
@@ -147,10 +183,266 @@ public:
     }
 };
 
+void CheckRunnerReleasesAliasedFileReferences(bool keepExternalReference)
+{
+    TPipeExecutionTest test(/*cacheSize*/ 2);
+    test.AddCachedFile(AliasedFileId);
+    auto runner = test.CreateRunner(BuildTaskWithFileAliases());
+    if (!test.PortoContainer.empty()) {
+        runner->GetProtocolVersion();
+    }
+
+    if (keepExternalReference) {
+        UNIT_ASSERT(test.FileCache->AcquireFile(AliasedFileId));
+    }
+    test.AddCachedFile("other");
+    test.AddCachedFile("last");
+    UNIT_ASSERT(!test.FileCache->Contains(AliasedFileId));
+    UNIT_ASSERT_VALUES_EQUAL(test.FileCache->UsedDiskSize(), 3);
+    for (const auto* name : FileAliases) {
+        const auto path = test.WorkDir / name;
+        UNIT_ASSERT_VALUES_EQUAL(TFileInput(path.GetPath()).ReadAll(), "x");
+    }
+    runner.Reset();
+    if (keepExternalReference) {
+        UNIT_ASSERT_VALUES_EQUAL(test.FileCache->UsedDiskSize(), 3);
+        test.FileCache->ReleaseFile(AliasedFileId);
+    }
+    UNIT_ASSERT_VALUES_EQUAL(test.FileCache->UsedDiskSize(), 2);
+}
+
+void CheckRetiredTaskFileCharge(bool missingSecondFile)
+{
+    const TTempDir directory = TTempDir::NewTempDir(NFs::CurrentWorkingDirectory());
+    const auto previousDirectory = NFs::CurrentWorkingDirectory();
+    Y_DEFER { NFs::SetCurrentWorkingDirectory(previousDirectory); };
+    NFs::SetCurrentWorkingDirectory(directory.Name());
+
+    const auto cache = MakeIntrusive<TFileCache>("cache", /*size*/ 4);
+    TFileOutput("upload").Write("data", 4);
+    cache->AddFile("upload", "payload");
+    const TFsPath linkedFile("cache/Slot-1/data");
+
+    const auto portoCtl = directory.Path() / "portoctl";
+    TFileOutput(portoCtl).Write(
+        "#!/bin/sh\n"
+        "[ \"$1\" = destroy ] || exit 0\n"
+        "i=0\n"
+        "while [ -f hold-destroy ] && [ \"$i\" -lt 600 ]; do sleep 0.1; i=$((i + 1)); done\n");
+    UNIT_ASSERT_VALUES_EQUAL(Chmod(portoCtl.c_str(), 0755), 0);
+    {
+        auto factory = CreatePipeFactory({
+            .ExecPath = "/bin/true",
+            .FileCache = cache,
+            .EnablePorto = true,
+            .MaxProcesses = 0,
+            .PortoCtlPath = portoCtl.GetPath(),
+            .Revision = "builtin",
+            .EnableProportionalRunnerPool = true,
+        });
+        TFileOutput("hold-destroy").Finish();
+        Y_DEFER { NFs::Remove("hold-destroy"); };
+
+        auto task = BuildTask(/*fail*/ false, /*block*/ false);
+        Yql::DqsProto::TTaskMeta meta;
+        auto* setting = meta.AddSettings();
+        setting->SetName("_EnablePorto");
+        setting->SetValue("true");
+        auto* file = meta.AddFiles();
+        file->SetObjectType(Yql::DqsProto::TFile::EUSER_FILE);
+        file->SetName("data");
+        file->SetObjectId("payload");
+        if (missingSecondFile) {
+            auto* missing = meta.AddFiles();
+            missing->SetObjectType(Yql::DqsProto::TFile::EUSER_FILE);
+            missing->SetObjectId("missing");
+        } else {
+            // The program returns a single stream. InitTaskMeta requires one output.
+            task.ClearOutputs();
+        }
+        task.MutableMeta()->PackFrom(meta);
+        const auto alloc = std::make_shared<TScopedAlloc>(__LOCATION__, NKikimr::TAlignedPagePoolCounters(), false);
+        if (missingSecondFile) {
+            UNIT_ASSERT_EXCEPTION_CONTAINS(factory->GetOld(alloc, NDq::TDqTaskSettings(&task)),
+                std::runtime_error, "Cannot find object `missing`");
+        } else {
+            UNIT_ASSERT_EXCEPTION_CONTAINS(factory->Get(alloc, NDq::TDqTaskSettings(&task), NDqProto::DQ_STATS_MODE_NONE),
+                yexception, "Task.OutputsSize() == 1");
+        }
+
+        // Two newer files evict the canonical name; Slot-1 still owns the data.
+        for (const TString id : {"aa", "bb"}) {
+            TFileOutput("upload").Write("x", 1);
+            cache->AddFile("upload", id);
+        }
+        UNIT_ASSERT(!cache->FindFile("payload"));
+        UNIT_ASSERT_VALUES_EQUAL(TFileInput(linkedFile).ReadAll(), "data");
+        UNIT_ASSERT_VALUES_EQUAL(cache->UsedDiskSize(), 4 + 2);
+    }
+    // Factory destruction joins the pool after the destroy gate opens.
+    UNIT_ASSERT(!linkedFile.Exists());
+    UNIT_ASSERT_VALUES_EQUAL(cache->UsedDiskSize(), 2);
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(PipeExecution)
 {
+    Y_UNIT_TEST(PartialPrepareKeepsTaskFileChargedUntilRetiredSlotIsRemoved)
+    {
+        CheckRetiredTaskFileCharge(/*missingSecondFile*/ true);
+    }
+
+    Y_UNIT_TEST(ConstructorFailureKeepsTaskFileChargedUntilRetiredSlotIsRemoved)
+    {
+        CheckRetiredTaskFileCharge(/*missingSecondFile*/ false);
+    }
+
+    Y_UNIT_TEST(ProportionalPortoBindsCachedExecutableWithoutLeavingASlotLink)
+    {
+        for (const bool useJobRoot : {false, true}) {
+            TTempDir directory;
+            const auto cacheDir = directory.Path() / "cache";
+            const auto portoCtl = directory.Path() / "portoctl";
+            const auto argsPath = directory.Path() / "args";
+            TFileOutput(portoCtl).Write("#!/bin/sh\nprintf '%s\\n' \"$@\" > args\n");
+            UNIT_ASSERT_VALUES_EQUAL(Chmod(portoCtl.c_str(), 0755), 0);
+
+            const int worker = fork();
+            UNIT_ASSERT(worker >= 0);
+            if (worker == 0) {
+                alarm(10);
+                // The fake may exit before GetStatus writes its stop request.
+                signal(SIGPIPE, SIG_IGN);
+                try {
+                    NFs::SetCurrentWorkingDirectory(directory.Name());
+                    auto cache = MakeIntrusive<TFileCache>(cacheDir.GetPath(), 1024);
+                    TFileOutput("upload").Write("data", 4);
+                    cache->AddFile("upload", "1234exec");
+                    auto factory = CreatePipeFactory({
+                        .FileCache = cache,
+                        .EnablePorto = true,
+                        .UseJobRoot = useJobRoot,
+                        .MaxProcesses = 0,
+                        .PortoCtlPath = portoCtl.GetPath(),
+                        .Revision = "builtin",
+                        .EnableProportionalRunnerPool = true,
+                    });
+                    auto task = BuildTask(/*fail*/ false, /*block*/ false);
+                    Yql::DqsProto::TTaskMeta meta;
+                    auto* file = meta.AddFiles();
+                    file->SetObjectType(Yql::DqsProto::TFile::EEXE_FILE);
+                    file->SetObjectId("1234exec");
+                    auto* setting = meta.AddSettings();
+                    setting->SetName("_EnablePorto");
+                    setting->SetValue("true");
+                    task.MutableMeta()->PackFrom(meta);
+                    auto alloc = std::make_shared<TScopedAlloc>(__LOCATION__, NKikimr::TAlignedPagePoolCounters(), false);
+                    auto runner = factory->GetOld(alloc, NDq::TDqTaskSettings(&task));
+
+                    // Reap fake portoctl, then crash with the issued lease still held.
+                    if (runner->GetStatus().ExitCode == 0) {
+                        raise(SIGKILL);
+                    }
+                } catch (...) {
+                    Cerr << CurrentExceptionMessage() << Endl;
+                }
+                _exit(1);
+            }
+
+            int status;
+            while (waitpid(worker, &status, 0) < 0) {
+                UNIT_ASSERT_VALUES_EQUAL(errno, EINTR);
+            }
+            UNIT_ASSERT(WIFSIGNALED(status));
+            UNIT_ASSERT_VALUES_EQUAL(WTERMSIG(status), SIGKILL);
+            TVector<TFsPath> dirs;
+            (cacheDir / ".runner-pool-leases-locked").List(dirs);
+            UNIT_ASSERT_VALUES_EQUAL(dirs.size(), 1);
+            const auto executable = dirs.front() / "exec";
+            UNIT_ASSERT_VALUES_EQUAL(TFileInput(executable).ReadAll(), "data");
+            const auto args = TFileInput(argsPath).ReadAll();
+            const auto expectedBind = useJobRoot ? executable.GetPath() + " usr/local/bin/exec ro;"
+                : dirs.front().GetPath() + " usr/local/bin ro;";
+            UNIT_ASSERT_STRING_CONTAINS(args, expectedBind);
+            UNIT_ASSERT(!(cacheDir / "Slot-1/exec").Exists());
+
+            TFileCache reopened(cacheDir.GetPath(), 1_MB);
+            UNIT_ASSERT(!executable.Exists());
+            UNIT_ASSERT(reopened.Contains("1234exec"));
+            UNIT_ASSERT(!reopened.Contains("Slot-1exec"));
+            UNIT_ASSERT_VALUES_EQUAL(reopened.UsedDiskSize(), 4);
+        }
+    }
+
+    Y_UNIT_TEST(ProportionalWarmHitAndRefillSurviveCacheEviction)
+    {
+        TTempDir directory;
+        IFileCache::TPtr cache = new TFileCache(directory.Name() + "/cache", /*size*/ 1);
+        const auto upload = directory.Path() / "upload";
+        const TString objectId = "cached-executor";
+        {
+            TFileOutput script(upload);
+            script << "#!/bin/sh\nexec \"$SMOKE_CHILD\"\n";
+        }
+        cache->AddFile(upload.GetPath(), objectId);
+        const auto child = BinaryPath("yt/yql/providers/dq/task_runner/ut/execution/child/pipe_smoke_child");
+        const auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        auto factory = CreatePipeFactory({
+            .ExecPath = child,
+            .FileCache = cache,
+            .Env = {
+                {"SMOKE_CHILD", child},
+                {"DQ_PIPE_SMOKE_PID_FILE", "/dev/null"},
+            },
+            .MaxProcesses = 1,
+            .Revision = "builtin",
+            .Counters = counters,
+            .EnableProportionalRunnerPool = true,
+            .ProportionalRunnerPoolWindowSize = 3,
+        });
+        auto task = BuildTask(/*fail*/ false, /*block*/ false);
+        Yql::DqsProto::TTaskMeta meta;
+        auto* executable = meta.AddFiles();
+        executable->SetObjectType(Yql::DqsProto::TFile::EEXE_FILE);
+        executable->SetObjectId(objectId);
+        task.MutableMeta()->PackFrom(meta);
+        const auto alloc = std::make_shared<TScopedAlloc>(__LOCATION__, NKikimr::TAlignedPagePoolCounters(), false);
+        const NDq::TDqTaskSettings settings(&task);
+        const auto acquire = [&] { return factory->GetOld(alloc, settings); };
+        const auto waitForRefill = [&] {
+            const auto deadline = TInstant::Now() + TDuration::Seconds(10);
+            while (counters->FindCounter("ProcessesInPool")->Val() != 1) {
+                UNIT_ASSERT_C(TInstant::Now() < deadline, "Cached executable was not replenished");
+                Sleep(TDuration::MilliSeconds(10));
+            }
+        };
+
+        // Three observations replace the builtin bootstrap target with the cached executable.
+        for (int i = 0; i < 3; ++i) {
+            auto runner = acquire();
+            UNIT_ASSERT_VALUES_EQUAL(runner->GetProtocolVersion(), 6);
+            runner->Kill();
+        }
+        waitForRefill();
+        for (const TString id : {"aa", "bb"}) {
+            TFileOutput(upload).Write("x", 1);
+            cache->AddFile(upload.GetPath(), id);
+        }
+        UNIT_ASSERT(!cache->FindFile(objectId));
+
+        const auto hits = counters->FindCounter("PoolAcquireHits")->Val();
+        auto first = acquire();
+        waitForRefill();
+        auto second = acquire();
+        UNIT_ASSERT_VALUES_EQUAL(counters->FindCounter("PoolAcquireHits")->Val(), hits + 2);
+        first->Kill();
+        factory.Reset();
+        UNIT_ASSERT(second->Prepare().GetResult());
+        UNIT_ASSERT_VALUES_EQUAL(second->Run().GetResult(), static_cast<int>(NDq::ERunStatus::Finished));
+        second->Kill();
+    }
+
     Y_UNIT_TEST(ExecutesTaskAndTransfersOutput)
     {
         TPipeExecutionTest test;
@@ -195,6 +487,31 @@ Y_UNIT_TEST_SUITE(PipeExecution)
         const int pid = test.ReadPid();
         runner.Reset();
         test.VerifyReaped(pid);
+    }
+
+    Y_UNIT_TEST(ReleasesCacheEntriesSharedByFileAliases)
+    {
+        CheckRunnerReleasesAliasedFileReferences(/*keepExternalReference*/ false);
+    }
+
+    Y_UNIT_TEST(ReleasesOnlyRunnerReferencesToAliasedFile)
+    {
+        CheckRunnerReleasesAliasedFileReferences(/*keepExternalReference*/ true);
+    }
+
+    Y_UNIT_TEST(ReleasesAliasedFileReferencesOnConstructorFailure)
+    {
+        TPipeExecutionTest test(/*cacheSize*/ 2, /*portoContainer*/ {});
+        test.AddCachedFile(AliasedFileId);
+
+        auto task = BuildTaskWithFileAliases();
+        task.ClearOutputs();
+        UNIT_ASSERT_EXCEPTION_CONTAINS(test.CreateRunner(std::move(task)), yexception, "Task.OutputsSize() == 1");
+
+        test.AddCachedFile("other");
+        test.AddCachedFile("last");
+        UNIT_ASSERT(!test.FileCache->Contains(AliasedFileId));
+        UNIT_ASSERT_VALUES_EQUAL(test.FileCache->UsedDiskSize(), 2);
     }
 
     Y_UNIT_TEST(ReportsChildComputationFailure)

@@ -659,7 +659,13 @@ items:
          when: audience == "public"
          href: admin-guide/yql-query-isolation.md
        - name: Encryption in the native protocol
-         href: admin-guide/native-encryption.md
+         items:
+           - name: How encryption works
+             href: admin-guide/native-encryption/index.md
+           - name: Enable encryption
+             href: admin-guide/native-encryption/enable.md
+           - name: TLS settings and configuration examples
+             href: admin-guide/native-encryption/configuration.md
        - name: Inter-cluster network bandwidth throttling
          href: admin-guide/cluster-throttlers.md
        - name: NBD on cluster

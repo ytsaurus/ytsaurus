@@ -7,6 +7,7 @@
 #include <yt/yt/core/misc/serialize.h>
 
 #include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
 
 #include <optional>
 
@@ -35,6 +36,7 @@ private:
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TAlienClusterRegistry, 0x86e42af5);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TAlienClusterRegistry);
 };
 
 DEFINE_REFCOUNTED_TYPE(TAlienClusterRegistry)

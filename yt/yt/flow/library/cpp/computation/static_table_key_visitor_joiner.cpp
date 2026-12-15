@@ -11,7 +11,9 @@
 #include <yt/yt/client/api/client.h>
 #include <yt/yt/client/api/table_reader.h>
 
+#include <yt/yt/client/table_client/config.h>
 #include <yt/yt/client/table_client/helpers.h>
+#include <yt/yt/client/table_client/key_bound.h>
 #include <yt/yt/client/table_client/logical_type.h>
 #include <yt/yt/client/table_client/name_table.h>
 #include <yt/yt/client/table_client/schema.h>
@@ -52,6 +54,8 @@ void TDynamicStaticTableKeyVisitorJoinerSpec::Register(TRegistrar registrar)
         .Default(3);
     registrar.Parameter("unavailable_source_backoff", &TThis::UnavailableSourceBackoff)
         .Default(TDuration::Minutes(5));
+    registrar.Parameter("table_reader_config", &TThis::TableReaderConfig)
+        .Optional();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -84,6 +88,20 @@ bool TStaticTableKeyVisitorJoiner::IsVisitorDriven() const
 namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TKey ComputeKeySuccessor(const TKey& key)
+{
+    return TKey(TKey::TUnderlying(GetKeySuccessor(key.Underlying())));
+}
+
+bool AreTableReaderConfigsEqual(const TTableReaderConfigPtr& lhs, const TTableReaderConfigPtr& rhs)
+{
+    if (!lhs || !rhs) {
+        return lhs == rhs;
+    }
+
+    return *lhs == *rhs;
+}
 
 //! Validates that |tableSchema|'s key prefix matches |keySchema| by names and types only.
 //! Computed-column expressions are deliberately not compared: a static source stores the
@@ -168,19 +186,27 @@ TStaticTableKeyVisitorJoiner::TSchemaBundle TStaticTableKeyVisitorJoiner::FetchS
     };
 }
 
-NApi::ITableReaderPtr TStaticTableKeyVisitorJoiner::OpenForwardReader(const TKey& lower, const TSchemaBundle& bundle)
+NApi::ITableReaderPtr TStaticTableKeyVisitorJoiner::OpenForwardReader(
+    const TKey& lower,
+    std::optional<i64> rowIndex,
+    const TSchemaBundle& bundle,
+    const TTableReaderConfigPtr& config)
 {
     auto path = Path_;
     NChunkClient::TReadRange readerRange;
-    if (lower != MinKey()) {
-        readerRange.LowerLimit().KeyBound() =
-            TOwningKeyBound::FromRow() >= TUnversionedOwningRow(lower.Underlying());
+    if (rowIndex) {
+        readerRange.LowerLimit().SetRowIndex(*rowIndex);
+    } else if (lower != MinKey()) {
+        readerRange.LowerLimit().KeyBound() = KeyBoundFromLegacyRow(lower.Underlying(), /*isUpper*/ false, bundle.KeyCount);
     }
     path.SetRanges({readerRange});
     path.SetColumns(bundle.ColumnNames);
 
+    NApi::TTableReaderOptions options{.EnableRowIndex = true};
+    options.Config = config;
+
     ReaderOpensCounter_.Increment();
-    return WaitFor(Client_->CreateTableReader(path, /*options*/ {}))
+    return WaitFor(Client_->CreateTableReader(path, options))
         .ValueOrThrow();
 }
 
@@ -194,8 +220,14 @@ TStaticTableKeyVisitorJoiner::TBufferedRow TStaticTableKeyVisitorJoiner::DecodeR
         keyValues[i] = MakeUnversionedNullValue(i);
     }
     TPayloadBuilder payloadBuilder(bundle.StateSchema);
+    std::optional<i64> rowIndex;
     for (const auto& value : row) {
-        auto it = bundle.TargetByColumnName.find(std::string(nameTable->GetName(value.Id)));
+        auto name = nameTable->GetName(value.Id);
+        if (name == RowIndexColumnName) {
+            rowIndex = FromUnversionedValue<i64>(value);
+            continue;
+        }
+        auto it = bundle.TargetByColumnName.find(std::string(name));
         if (it == bundle.TargetByColumnName.end()) {
             continue;
         }
@@ -214,7 +246,9 @@ TStaticTableKeyVisitorJoiner::TBufferedRow TStaticTableKeyVisitorJoiner::DecodeR
         keyBuilder.AddValue(keyValue);
     }
 
+    THROW_ERROR_EXCEPTION_UNLESS(rowIndex, "Static table reader did not return the row index");
     return TBufferedRow{
+        .RowIndex = *rowIndex,
         .Key = TKey(TKey::TUnderlying(keyBuilder.FinishRow())),
         .Payload = payloadBuilder.Finish(),
     };
@@ -222,7 +256,8 @@ TStaticTableKeyVisitorJoiner::TBufferedRow TStaticTableKeyVisitorJoiner::DecodeR
 
 TFuture<TStaticTableKeyVisitorJoiner::TListedStates> TStaticTableKeyVisitorJoiner::DoListStates(
     TFilter filter,
-    i64 limit)
+    i64 limit,
+    std::optional<i64> rowIndex)
 {
     return BIND([
         =,
@@ -236,9 +271,21 @@ TFuture<TStaticTableKeyVisitorJoiner::TListedStates> TStaticTableKeyVisitorJoine
         auto upper = upperKey.value_or(MaxKey());
 
         // Detach the reader state into locals so a read that throws leaves the members cleared and
-        // the next List reopens cleanly. Reopen only on a backward jump: the reader spans the sweep.
+        // the next List reopens cleanly. Seek across gaps beyond the buffered rows.
         auto previousServableFrom = ServableFrom_;
-        bool reopen = !Reader_ || !ServableFrom_ || lower < *ServableFrom_ || (lower == *ServableFrom_ && !ServableInclusive_);
+        bool reopen = !Reader_ || !ServableFrom_ || lower < *ServableFrom_ ||
+            (lower == *ServableFrom_ && NextRowIndex_) ||
+            (lower > *ServableFrom_ && !ReaderExhausted_ && (Overshoot_.empty() || Overshoot_.back().Key < lower));
+
+        if (rowIndex) {
+            reopen = !Reader_ || ServableFrom_ != lower || rowIndex != NextRowIndex_;
+        }
+
+        // A reconfigure re-parses the dynamic spec into fresh objects, so compare by content.
+        auto readerConfig = GetDynamicParameters()->TableReaderConfig;
+        if (!AreTableReaderConfigsEqual(readerConfig, ReaderConfig_)) {
+            reopen = true;
+        }
 
         auto bundle = std::move(SchemaBundle_);
         auto reader = std::move(Reader_);
@@ -270,7 +317,7 @@ TFuture<TStaticTableKeyVisitorJoiner::TListedStates> TStaticTableKeyVisitorJoine
         }
 
         if (reopen) {
-            reader = OpenForwardReader(lower, *bundle);
+            reader = OpenForwardReader(lower, rowIndex, *bundle, readerConfig);
         }
 
         TListedStates listed;
@@ -284,7 +331,7 @@ TFuture<TStaticTableKeyVisitorJoiner::TListedStates> TStaticTableKeyVisitorJoine
                 return false;
             }
             while (true) {
-                auto batch = ReadRowBatch(reader, TRowBatchReadOptions{.MaxRowsPerRead = limit});
+                auto batch = ReadRowBatch(reader, TRowBatchReadOptions{.MaxRowsPerRead = limit - std::ssize(listed.Keys)});
                 if (!batch) {
                     readerExhausted = true;
                     return false;
@@ -303,7 +350,6 @@ TFuture<TStaticTableKeyVisitorJoiner::TListedStates> TStaticTableKeyVisitorJoine
         };
 
         std::optional<TKey> newServableFrom;
-        bool newServableInclusive = true;
         while (std::ssize(listed.Keys) < limit) {
             if (!ensureBuffered()) {
                 newServableFrom = upper;
@@ -320,27 +366,25 @@ TFuture<TStaticTableKeyVisitorJoiner::TListedStates> TStaticTableKeyVisitorJoine
             }
             if (timeFilter) {
                 const auto& timestamp = row.Payload.Underlying()[timestampColumnIndex];
-                if (!MatchesTimestampFilter(timestamp, *timeFilter)) {
-                    overshoot.pop_front();
-                    continue;
-                }
+                listed.MatchesTimeFilter.push_back(MatchesTimestampFilter(timestamp, *timeFilter));
             }
             listed.Keys.push_back(row.Key);
             listed.Payloads.push_back(std::move(row.Payload));
+            listed.NextRowIndex = row.RowIndex + 1;
             overshoot.pop_front();
         }
         if (std::ssize(listed.Keys) == limit) {
             newServableFrom = listed.Keys.back();
-            newServableInclusive = false;
         }
 
         YT_ASSERT(reopen || !previousServableFrom || !newServableFrom || !(*newServableFrom < *previousServableFrom));
         SchemaBundle_ = std::move(bundle);
         Reader_ = std::move(reader);
+        ReaderConfig_ = std::move(readerConfig);
         Overshoot_ = std::move(overshoot);
+        NextRowIndex_ = std::ssize(listed.Keys) == limit ? std::optional(listed.NextRowIndex) : std::nullopt;
         ReaderExhausted_ = readerExhausted;
         ServableFrom_ = std::move(newServableFrom);
-        ServableInclusive_ = newServableInclusive;
         return listed;
     })
         .AsyncVia(GetContext()->SerializedInvoker)
@@ -358,10 +402,23 @@ TFuture<IExternalStateJoiner::TListResult> TStaticTableKeyVisitorJoiner::List(
         return MakeFuture<TListResult>(TError(ex));
     }
 
-    // The visitor always lists each throttled range from scratch, never continuing from an offset;
-    // the covered-range bookkeeping below relies on this.
-    YT_VERIFY(!offsetExclusive);
+    std::optional<i64> rowIndex;
     auto lower = filter.LowerKey.value_or(MinKey());
+    if (offsetExclusive) {
+        const auto& cursor = offsetExclusive->Underlying();
+        const int keySize = KeySchema_->GetColumnCount();
+        if (cursor.GetCount() == keySize + 1) {
+            // A page may end inside a group of rows sharing the computation key.
+            auto lastKey = TKey(TKey::TUnderlying(cursor.FirstNElements(keySize)));
+            if (lower <= lastKey) {
+                lower = std::move(lastKey);
+                rowIndex = FromUnversionedValue<i64>(cursor[keySize]);
+            }
+        } else {
+            lower = std::max(lower, ComputeKeySuccessor(*offsetExclusive));
+        }
+        filter.LowerKey = lower;
+    }
     auto upper = filter.UpperKey.value_or(MaxKey());
 
     // While the source is marked unavailable, resolve immediately instead of paying the read
@@ -379,7 +436,7 @@ TFuture<IExternalStateJoiner::TListResult> TStaticTableKeyVisitorJoiner::List(
         if (UnavailableSourcePolicy_ == EUnavailableSourcePolicy::Retry) {
             return MakeFuture<TListResult>(std::move(unavailableError));
         }
-        return MakeFuture(HandleFailedList(std::move(unavailableError), lower, upper));
+        return MakeFuture(HandleFailedList(std::move(unavailableError), lower, upper, rowIndex.has_value()));
     }
 
     // Cap the client's retry schedule by the attempt budget so an unavailable source fails this
@@ -389,7 +446,7 @@ TFuture<IExternalStateJoiner::TListResult> TStaticTableKeyVisitorJoiner::List(
         clientSpec->Backoff.InvocationCount = GetDynamicParameters()->ReadAttempts;
         DynamicPointerCast<IRetryableClient>(Client_)->Reconfigure(clientSpec);
     }
-    return DoListStates(std::move(filter), limit)
+    return DoListStates(std::move(filter), limit, rowIndex)
         .AsUnique()
         .Apply(BIND([this, strongThis = MakeStrong(this), lower, upper, limit] (TListedStates&& listed) {
             auto guard = Guard(Lock_);
@@ -405,18 +462,29 @@ TFuture<IExternalStateJoiner::TListResult> TStaticTableKeyVisitorJoiner::List(
             }
             // On a cap-hit read only the prefix up to the last returned key was covered; a key
             // beyond it stays "unreadable" rather than being mistaken for "absent".
-            auto covered = (std::ssize(listed.Keys) == limit && !listed.Keys.empty())
-                ? listed.Keys.back()
-                : upper;
-            AddListedRange(TKeyRange{.Lower = lower, .Upper = covered});
+            TListResult result;
+            auto coveredUpper = upper;
+            if (!listed.Keys.empty() && std::ssize(listed.Keys) == limit) {
+                coveredUpper = listed.Keys.back();
+                result.OffsetExclusive = ConcatenateKeys(coveredUpper, MakeKey(listed.NextRowIndex));
+                result.LastScannedKey = coveredUpper;
+            }
+            AddListedRange(TKeyRange{.Lower = lower, .Upper = std::move(coveredUpper)});
             YT_TLOG_DEBUG("Listed states")
                 .With("Count", listed.Keys.size())
                 .With("ListedSize", Listed_.size());
-            return TListResult{
-                .Keys = std::move(listed.Keys),
-            };
+            if (listed.MatchesTimeFilter.empty()) {
+                result.Keys = std::move(listed.Keys);
+            } else {
+                for (int rowIndex = 0; rowIndex < std::ssize(listed.Keys); ++rowIndex) {
+                    if (listed.MatchesTimeFilter[rowIndex]) {
+                        result.Keys.push_back(std::move(listed.Keys[rowIndex]));
+                    }
+                }
+            }
+            return result;
         }))
-        .Apply(BIND([this, strongThis = MakeStrong(this), lower, upper] (const TErrorOr<TListResult>& result) {
+        .Apply(BIND([this, strongThis = MakeStrong(this), lower, upper, hasPartialKey = rowIndex.has_value()] (const TErrorOr<TListResult>& result) {
             if (result.IsOK()) {
                 return result.Value();
             }
@@ -435,14 +503,15 @@ TFuture<IExternalStateJoiner::TListResult> TStaticTableKeyVisitorJoiner::List(
             YT_TLOG_WARNING("Failed to list states; source marked unavailable")
                 .With("Backoff", backoff)
                 .With(result);
-            return HandleFailedList(TError(result), lower, upper);
+            return HandleFailedList(TError(result), lower, upper, hasPartialKey);
         }));
 }
 
 IExternalStateJoiner::TListResult TStaticTableKeyVisitorJoiner::HandleFailedList(
     TError error,
     const TKey& lower,
-    const TKey& upper)
+    const TKey& upper,
+    bool hasPartialKey)
 {
     if (UnavailableSourcePolicy_ == EUnavailableSourcePolicy::Retry) {
         THROW_ERROR std::move(error);
@@ -450,6 +519,10 @@ IExternalStateJoiner::TListResult TStaticTableKeyVisitorJoiner::HandleFailedList
     // The most recent list attempt over this range failed: retract its coverage so the range's
     // keys resolve as unreadable rather than absent.
     auto guard = Guard(Lock_);
+    if (hasPartialKey) {
+        // The preceding page may have cached only part of this key group.
+        Listed_.erase(lower);
+    }
     ListedRanges_ = SubtractRanges(
         std::move(ListedRanges_),
         {TKeyRange{.Lower = lower, .Upper = upper}});
@@ -460,11 +533,8 @@ void TStaticTableKeyVisitorJoiner::RetainListed(const TKeyRange& range, const st
 {
     std::vector<TListedRows::node_type> dropped;
     auto guard = Guard(Lock_);
-    dropped.reserve(Listed_.size());
-    // A full scan: with the unvisited rows dropped on every read, the map holds only the rows
-    // of visits still waiting in the visitor's buffer.
-    for (auto it = Listed_.begin(); it != Listed_.end();) {
-        if (range.Contains(it->first) && !visitKeys.contains(it->first)) {
+    for (auto it = Listed_.lower_bound(range.Lower); it != Listed_.end() && it->first < range.Upper;) {
+        if (!visitKeys.contains(it->first)) {
             dropped.push_back(Listed_.extract(it++));
         } else {
             ++it;

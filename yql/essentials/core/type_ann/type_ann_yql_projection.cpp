@@ -1,4 +1,5 @@
 #include "type_ann_yql_projection.h"
+#include "type_ann_sql.h"
 #include "type_ann_yql_without.h"
 
 #include <yql/essentials/core/yql_opt_utils.h>
@@ -9,6 +10,25 @@
 namespace NYql::NTypeAnnImpl {
 
 namespace {
+
+TMaybe<TString> BoundStarAlias(const TExprNode& item, bool explicitMetadata) {
+    if (explicitMetadata && item.ChildrenSize() == 4) {
+        if (const auto star = GetSetting(*item.Child(2), "star")) {
+            return star->ChildrenSize() == 2 ? TMaybe<TString>(star->Tail().Content()) : Nothing();
+        }
+    }
+    const auto& lambda = item.Tail();
+    const auto& row = lambda.Head().Head();
+    if (&lambda.Tail() == &row) {
+        return Nothing();
+    }
+    const auto& rowType = *row.GetTypeAnn()->Cast<TStructExprType>();
+    TString alias;
+    if (rowType.GetSize()) {
+        RemoveAlias(rowType.GetItems().front()->GetName(), alias);
+    }
+    return alias;
+}
 
 void AddInputColumns(const TInput& input, const TUsingColumns& keys, TProjectionInputs& scope) {
     const auto add = [&](TStringBuf name, TStringBuf physicalName) {
@@ -53,20 +73,13 @@ TProjectionInputs CollectProjectionInputs(const TInputs& inputs, const TUsingCol
     return scope;
 }
 
-TStarProjection CollectStarProjection(const TExprNode& item, const TProjectionInputs& scope) {
+TStarProjection CollectStarProjection(const TExprNode& item, const TProjectionInputs& scope, bool explicitMetadata) {
     const auto& lambda = item.Tail();
     const auto& row = lambda.Head().Head();
     const auto& rowType = *row.GetTypeAnn()->Cast<TStructExprType>();
 
     TStarProjection star;
-    if (&lambda.Tail() != &row) {
-        TString alias;
-        if (rowType.GetSize()) {
-            RemoveAlias(rowType.GetItems().front()->GetName(), alias);
-        }
-
-        star.SourceAlias = std::move(alias);
-    }
+    star.SourceAlias = BoundStarAlias(item, explicitMetadata);
 
     const auto resolve = [&](TStringBuf member, TMaybe<TStringBuf>) -> TString {
         if (!star.SourceAlias && !rowType.FindItem(member)) {
@@ -307,14 +320,16 @@ TExprNode::TPtr BuildProjectionSettings(const TExprNode& settings, const TExprNo
 struct TStarInfo {
     size_t Count = 0;
     bool HasBareStar = false;
+    bool HasSynthetic = false;
 };
 
 // Read aliases before binding, when even an empty qualified star still carries its source name.
-TMaybe<TStarInfo> InspectStarItems(const TExprNode& result, bool allowDuplicates, TExprContext& ctx) {
+TMaybe<TStarInfo> InspectStarItems(const TExprNode& result, bool allowDuplicates, bool explicitMetadata, TExprContext& ctx) {
     THashSet<TStringBuf> aliases;
     bool unbound = false;
     TStarInfo info;
     for (const auto& item : result.Children()) {
+        info.HasSynthetic |= IsYqlSyntheticResultItem(*item);
         const auto& lambda = item->Tail();
         if (item->Child(1)->IsCallable("Void")) {
             unbound = true;
@@ -326,7 +341,7 @@ TMaybe<TStarInfo> InspectStarItems(const TExprNode& result, bool allowDuplicates
             }
         } else if (item->Head().IsList()) {
             ++info.Count;
-            info.HasBareStar |= &lambda.Tail() == &lambda.Head().Head();
+            info.HasBareStar |= !BoundStarAlias(*item, explicitMetadata);
         }
     }
 
@@ -335,6 +350,35 @@ TMaybe<TStarInfo> InspectStarItems(const TExprNode& result, bool allowDuplicates
 
 } // namespace
 
+bool IsYqlSyntheticResultItem(const TExprNode& item) {
+    return item.ChildrenSize() > 3 && HasSetting(*item.Child(2), "synthetic");
+}
+
+TExprNode::TPtr AssignYqlSyntheticNames(const TExprNode& result, THashSet<TString> used, TExprContext& ctx) {
+    TVector<ui32> unnamed;
+    for (ui32 i = 0; i < result.ChildrenSize(); ++i) {
+        const auto& item = *result.Child(i);
+        if (IsYqlSyntheticResultItem(item)) {
+            unnamed.push_back(i);
+        } else if (item.Head().IsAtom()) {
+            used.emplace(item.Head().Content());
+        }
+    }
+
+    TExprNode::TListType renamed;
+    for (const auto i : unnamed) {
+        const auto& item = *result.Child(i);
+        const auto name = AllocateSqlColumnName(i, used);
+        if (item.Head().Content() != name) {
+            if (renamed.empty()) {
+                renamed = result.ChildrenList();
+            }
+            renamed[i] = ctx.ChangeChild(item, 0, ctx.NewAtom(item.Head().Pos(), name));
+        }
+    }
+    return renamed.empty() ? nullptr : ctx.ChangeChildren(result, std::move(renamed));
+}
+
 TMaybe<TExprNode::TPtr> RewriteYqlProjection(
     const TExprNode& settings,
     const TExprNode& result,
@@ -342,7 +386,8 @@ TMaybe<TExprNode::TPtr> RewriteYqlProjection(
     const TUsingColumns& usingColumns,
     TExprContext& ctx)
 {
-    const auto info = InspectStarItems(result, HasSetting(settings, "allow_duplicate_columns"), ctx);
+    const bool explicitMetadata = HasSetting(settings, "explicit_star_metadata");
+    const auto info = InspectStarItems(result, HasSetting(settings, "allow_duplicate_columns"), explicitMetadata, ctx);
     if (!info) {
         return Nothing();
     }
@@ -357,7 +402,7 @@ TMaybe<TExprNode::TPtr> RewriteYqlProjection(
 
     // ANSI JOIN keeps the source-specific keys of qualified stars.
     const bool canCoalesceQualifiedStars = info->Count > 1 && !usingColumns.empty() && !ansiJoins;
-    if (!without && !canCoalesceQualifiedStars && !hasExternalInput && !(info->HasBareStar && !usingColumns.empty())) {
+    if (!info->HasSynthetic && !without && !canCoalesceQualifiedStars && !hasExternalInput && !(info->HasBareStar && !usingColumns.empty())) {
         return TExprNode::TPtr{};
     }
 
@@ -365,7 +410,7 @@ TMaybe<TExprNode::TPtr> RewriteYqlProjection(
     TVector<TStarProjection> stars(Reserve(info->Count));
     for (const auto& item : result.Children()) {
         if (item->Head().IsList()) {
-            stars.push_back(CollectStarProjection(*item, projectionInputs));
+            stars.push_back(CollectStarProjection(*item, projectionInputs, explicitMetadata));
         }
     }
 
@@ -376,7 +421,21 @@ TMaybe<TExprNode::TPtr> RewriteYqlProjection(
 
     const bool changed = RewriteStarColumns(stars, projectionInputs, *excluded, canCoalesceQualifiedStars);
 
-    // Rebuild projection settings only when a planned field or key has changed.
+    // WITHOUT and USING can change the names reserved during the initial projection scan.
+    if (info->HasSynthetic) {
+        THashSet<TString> starNames;
+        for (const auto& star : stars) {
+            for (const auto& field : star.Expansion) {
+                if (!field.Coalesce.empty()) {
+                    starNames.insert(field.LogicalName);
+                }
+            }
+        }
+        if (auto renamed = AssignYqlSyntheticNames(result, std::move(starNames), ctx)) {
+            return BuildProjectionSettings(settings, *renamed, stars, projectionInputs, ctx);
+        }
+    }
+
     if (changed || hasExternalInput) {
         return BuildProjectionSettings(settings, result, stars, projectionInputs, ctx);
     }

@@ -11,6 +11,7 @@
 #include <yt/yt/client/object_client/helpers.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 #include <yt/yt/core/ytree/fluent.h>
 
@@ -37,6 +38,7 @@ void TSchemaObject::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TSchemaObject);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TSchemaObject);
 
 ////////////////////////////////////////////////////////////////////////////////
 

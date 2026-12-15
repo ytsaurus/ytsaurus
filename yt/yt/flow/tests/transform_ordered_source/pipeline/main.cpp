@@ -181,7 +181,7 @@ struct TCounterState
 
 ////////////////////////////////////////////////////////////////////////////////
 
-inline constexpr TStringBuf CounterStateName = "$state";
+inline const TStateName CounterStateName("$state");
 
 struct TCountingTransformParameters
     : public TTransformOrderedSourceComputation::TParameters

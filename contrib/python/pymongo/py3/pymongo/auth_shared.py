@@ -17,15 +17,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import typing
 from base64 import standard_b64encode
 from collections import namedtuple
-from collections.abc import Mapping
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, cast
 
 from bson import Binary
 from pymongo.auth_oidc_shared import (
+    _get_authenticator,
     _OIDCAzureCallback,
     _OIDCGCPCallback,
     _OIDCK8SCallback,
@@ -33,6 +34,11 @@ from pymongo.auth_oidc_shared import (
     _OIDCTestCallback,
 )
 from pymongo.errors import ConfigurationError
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping, MutableMapping
+
+    from pymongo.hello import Hello
 
 MECHANISMS = frozenset(
     [
@@ -95,17 +101,17 @@ def _validate_canonicalize_host_name(value: str | bool) -> str | bool:
         return value in ["true", True]
 
     if value not in valid_names:
-        raise ValueError(f"CANONICALIZE_HOST_NAME '{value}' not in valid options: {valid_names}")
+        raise ValueError(f"CANONICALIZE_HOST_NAME not in valid options: {valid_names}")
     return value
 
 
 def _build_credentials_tuple(
     mech: str,
-    source: Optional[str],
-    user: Optional[str],
-    passwd: Optional[str],
+    source: str | None,
+    user: str | None,
+    passwd: str | None,
     extra: Mapping[str, Any],
-    database: Optional[str],
+    database: str | None,
 ) -> MongoCredential:
     """Build and return a mechanism specific credentials tuple."""
     if mech not in ("MONGODB-X509", "MONGODB-AWS", "MONGODB-OIDC") and user is None:
@@ -188,14 +194,16 @@ def _build_credentials_tuple(
                 passwd = None
                 if not token_resource:
                     raise ConfigurationError(
-                        "Azure environment for MONGODB-OIDC requires a TOKEN_RESOURCE auth mechanism property"
+                        "Azure environment for MONGODB-OIDC requires a "
+                        "TOKEN_RESOURCE auth mechanism property"
                     )
                 callback = _OIDCAzureCallback(token_resource)
             elif environ == "gcp":
                 passwd = None
                 if not token_resource:
                     raise ConfigurationError(
-                        "GCP provider for MONGODB-OIDC requires a TOKEN_RESOURCE auth mechanism property"
+                        "GCP provider for MONGODB-OIDC requires a "
+                        "TOKEN_RESOURCE auth mechanism property"
                     )
                 callback = _OIDCGCPCallback(token_resource)
             elif environ == "k8s":
@@ -218,6 +226,8 @@ def _build_credentials_tuple(
 
     elif mech == "PLAIN":
         source_database = source or database or "$external"
+        if (user and "\x00" in user) or (passwd and "\x00" in passwd):
+            raise ConfigurationError("PLAIN credentials cannot contain NUL characters.")
         return MongoCredential(mech, source_database, user, passwd, None, None)
     else:
         source_database = source or database or "admin"
@@ -228,13 +238,13 @@ def _build_credentials_tuple(
 
 def _xor(fir: bytes, sec: bytes) -> bytes:
     """XOR two byte strings together."""
-    return b"".join([bytes([x ^ y]) for x, y in zip(fir, sec)])
+    return b"".join([bytes([x ^ y]) for x, y in zip(fir, sec, strict=True)])
 
 
 def _parse_scram_response(response: bytes) -> dict[bytes, bytes]:
     """Split a scram response into key, value pairs."""
     return dict(
-        typing.cast(typing.Tuple[bytes, bytes], item.split(b"=", 1))
+        typing.cast("typing.Tuple[bytes, bytes]", item.split(b"=", 1))
         for item in response.split(b",")
     )
 
@@ -255,3 +265,87 @@ def _authenticate_scram_start(
         "options": {"skipEmptyExchange": True},
     }
     return nonce, first_bare, cmd
+
+
+def _password_digest(username: str, password: str) -> str:
+    """Get a password digest to use for authentication."""
+    if not isinstance(password, str):
+        raise TypeError("password must be an instance of str")
+    if len(password) == 0:
+        raise ValueError("password can't be empty")
+    if not isinstance(username, str):
+        raise TypeError(f"username must be an instance of str, not {type(username)}")
+
+    md5hash = hashlib.md5()  # noqa: S324
+    data = f"{username}:mongo:{password}"
+    md5hash.update(data.encode("utf-8"))
+    return md5hash.hexdigest()
+
+
+class _AuthContext:
+    def __init__(self, credentials: MongoCredential, address: tuple[str, int]) -> None:
+        self.credentials = credentials
+        self.speculative_authenticate: Mapping[str, Any] | None = None
+        self.address = address
+
+    @staticmethod
+    def from_credentials(
+        creds: MongoCredential, address: tuple[str, int], spec_auth_map: Mapping[str, Any]
+    ) -> _AuthContext | None:
+        spec_cls = spec_auth_map.get(creds.mechanism)
+        if spec_cls:
+            return cast("_AuthContext", spec_cls(creds, address))
+        return None
+
+    def speculate_command(self) -> MutableMapping[str, Any] | None:
+        raise NotImplementedError
+
+    def parse_response(self, hello: Hello[Mapping[str, Any]]) -> None:
+        self.speculative_authenticate = hello.speculative_authenticate
+
+    def speculate_succeeded(self) -> bool:
+        return bool(self.speculative_authenticate)
+
+
+class _ScramContext(_AuthContext):
+    def __init__(
+        self, credentials: MongoCredential, address: tuple[str, int], mechanism: str
+    ) -> None:
+        super().__init__(credentials, address)
+        self.scram_data: tuple[bytes, bytes] | None = None
+        self.mechanism = mechanism
+
+    def speculate_command(self) -> MutableMapping[str, Any] | None:
+        nonce, first_bare, cmd = _authenticate_scram_start(self.credentials, self.mechanism)
+        # The 'db' field is included only on the speculative command.
+        cmd["db"] = self.credentials.source
+        # Save for later use.
+        self.scram_data = (nonce, first_bare)
+        return cmd
+
+
+class _X509Context(_AuthContext):
+    def speculate_command(self) -> MutableMapping[str, Any]:
+        cmd = {"authenticate": 1, "mechanism": "MONGODB-X509"}
+        if self.credentials.username is not None:
+            cmd["user"] = self.credentials.username
+        return cmd
+
+
+class _OIDCContext(_AuthContext):
+    def __init__(
+        self,
+        credentials: MongoCredential,
+        address: tuple[str, int],
+        authenticator_cls: Callable[..., Any],
+    ) -> None:
+        super().__init__(credentials, address)
+        self.authenticator_cls = authenticator_cls
+
+    def speculate_command(self) -> MutableMapping[str, Any] | None:
+        authenticator = _get_authenticator(self.credentials, self.address, self.authenticator_cls)
+        cmd = authenticator.get_spec_auth_cmd()
+        if cmd is None:
+            return None
+        cmd["db"] = self.credentials.source
+        return cmd

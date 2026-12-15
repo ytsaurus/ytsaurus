@@ -7,6 +7,7 @@
 #include <yt/yt/server/master/cell_master/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NTabletServer {
 
@@ -37,6 +38,7 @@ void TTabletCellStatisticsBase::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TTabletCellStatisticsBase);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTabletCellStatisticsBase);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -46,6 +48,7 @@ void TTabletCellStatistics::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TTabletCellStatistics);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTabletCellStatistics);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -55,6 +58,7 @@ void TTabletStatisticsBase::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TTabletStatisticsBase);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTabletStatisticsBase);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -65,6 +69,7 @@ void TTabletStatistics::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TTabletStatistics);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTabletStatistics);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -107,6 +112,13 @@ void TTabletStatisticsAggregate::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TTabletStatisticsAggregate);
+
+////////////////////////////////////////////////////////////////////////////////
+
+void Serialize(const TTabletStatisticsAggregate& statistics, NYson::IYsonConsumer* consumer)
+{
+    Serialize(statistics.Get(), consumer);
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -371,6 +383,34 @@ TSerializableTabletStatistics::TSerializableTabletStatistics(
     , TSerializableTabletStatisticsBase(statistics)
 {
     NYTree::TYsonStructRegistry::Get()->InitializeStruct(this);
+}
+
+void Serialize(
+    const TSerializableTabletCellStatisticsBase& statistics,
+    NYson::IYsonConsumer* consumer)
+{
+    NYTree::Serialize(static_cast<const NYTree::TYsonStructBase&>(statistics), consumer);
+}
+
+void Serialize(
+    const TSerializableTabletStatisticsBase& statistics,
+    NYson::IYsonConsumer* consumer)
+{
+    NYTree::Serialize(static_cast<const NYTree::TYsonStructBase&>(statistics), consumer);
+}
+
+void Serialize(
+    const TSerializableTabletCellStatistics& statistics,
+    NYson::IYsonConsumer* consumer)
+{
+    NYTree::Serialize(static_cast<const NYTree::TYsonStructBase&>(statistics), consumer);
+}
+
+void Serialize(
+    const TSerializableTabletStatistics& statistics,
+    NYson::IYsonConsumer* consumer)
+{
+    NYTree::Serialize(static_cast<const NYTree::TYsonStructBase&>(statistics), consumer);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

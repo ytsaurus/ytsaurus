@@ -62,12 +62,18 @@ void TCompanionExecutionConfig::Register(TRegistrar registrar)
     registrar.Parameter("transport", &TThis::Transport)
         .Default(ECompanionTransport::Grpc)
         .DontSerializeDefault();
+    registrar.Parameter("unix_domain_socket_path", &TThis::UnixDomainSocketPath)
+        .Default()
+        .DontSerializeDefault();
     registrar.Parameter("cluster_url", &TThis::ClusterUrl)
         .Default();
     registrar.Parameter("pipeline_path", &TThis::PipelinePath)
         .Default();
     registrar.Parameter("monitoring", &TThis::Monitoring)
         .DefaultNew();
+    registrar.Parameter("worker_pid", &TThis::WorkerPid)
+        .Default()
+        .DontSerializeDefault();
     registrar.Parameter("session_id", &TThis::SessionId)
         .Default()
         .DontSerializeDefault();

@@ -20,6 +20,8 @@
 
 #include <yt/yt/library/profiling/sensor.h>
 
+#include <string>
+
 namespace NYT::NFlow::NCompanionServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -81,17 +83,20 @@ public:
     const std::vector<NCompanion::TCompanionResourceInstanceReference>& GetCompanionResources() const;
 
     const TComputationSpecPtr& GetSpec() const;
-    const TDynamicComputationSpecPtr& GetDynamicSpec() const;
     const TStreamSpecsPtr& GetStreamSpecs() const;
     const TComputationCountersPtr& GetCounters() const;
 
     //! Internal state names come from the transform shim parameters
     //! (|internal_states| inside the computation's parameters map).
-    const THashSet<std::string>& GetInternalStateNames() const;
+    const THashSet<TStateName>& GetInternalStateNames() const;
     //! Keys of |external_state_managers| from the static spec.
-    const THashSet<std::string>& GetExternalStateNames() const;
+    const THashSet<TStateName>& GetExternalStateNames() const;
     //! Keys of |external_state_joiners| from the static spec.
-    const THashSet<std::string>& GetJoinedStateNames() const;
+    const THashSet<TStateName>& GetJoinedStateNames() const;
+
+    //! Finds missing resources and replaced instances before user code runs.
+    //! Call on the same per-job invoker as ProcessBatch.
+    std::vector<TResourceId> FindUnavailableResources() const;
 
     void ProfileRequestStates(const NProto::NCompanion::TReqProcessBatch& request) const;
     void ProfileResponseStates(const NProto::NCompanion::TResponseData& response) const;
@@ -104,11 +109,15 @@ public:
     //! service runs batches of one job id on the registry's per-job invoker.
     [[nodiscard]] bool ProcessBatch(
         const NProto::NCompanion::TReqProcessBatch& request,
+        const TDynamicComputationSpecPtr& dynamicSpec,
         NProto::NCompanion::TResponseData* data,
         const std::vector<TSharedRef>& requestAttachments,
-        std::vector<TSharedRef>* responseAttachments);
+        std::vector<TSharedRef>* responseAttachments,
+        TBatchCallbacksPtr callbacks = {});
 
 private:
+    friend class TJobRegistry;
+
     const TJobId JobId_;
     const TComputationId ComputationId_;
     const TResourceStorePtr ResourceStore_;
@@ -118,17 +127,20 @@ private:
     //! constructs the job directly.
     const TCompanionServerContextPtr ServerContext_;
 
+    const std::string SpecYson_;
     TComputationSpecPtr Spec_;
+    // Updated under the registry lock and snapshotted when acquiring a batch lease.
     TDynamicComputationSpecPtr DynamicSpec_;
     TStreamSpecsPtr StreamSpecs_;
     std::vector<NCompanion::TCompanionResourceInstanceReference> CompanionResources_;
     std::optional<TPartitionId> PartitionId_;
 
-    THashSet<std::string> InternalStateNames_;
-    THashSet<std::string> ExternalStateNames_;
-    THashSet<std::string> JoinedStateNames_;
+    THashSet<TStateName> InternalStateNames_;
+    THashSet<TStateName> ExternalStateNames_;
+    THashSet<TStateName> JoinedStateNames_;
 
-    using TStateMetricsMap = THashMap<std::string, TStateMetrics>;
+    // The declaration sets above own the names used for wire lookups.
+    using TStateMetricsMap = THashMap<std::string_view, TStateMetrics>;
     TStateMetricsMap RequestInternalStateMetrics_;
     TStateMetricsMap RequestExternalStateMetrics_;
     TStateMetricsMap RequestJoinedStateMetrics_;
@@ -142,13 +154,19 @@ private:
     //! Memoizes per-batch stream overrides so their schema pointers repeat.
     TStreamSpecCache OverrideSpecCache_;
 
-    bool Initialized_ = false;
+    IRuntimeInitContextPtr InitContext_;
     TCompanionStateStorePtr StateStore_;
     IBatchProcessFunctionPtr BatchFunction_;
     //! Per-job runtime context, reused for batches without a stream override.
     TCompanionRuntimeContextPtr RuntimeContext_;
+    const TThrottlerBindingPtr ThrottlerBinding_ = std::make_shared<TAtomicObject<TThrottlerAttempt>>();
+
+    bool CanReconfigure(const TJob& other) const;
 
     [[nodiscard]] bool EnsureInitialized();
+    TCompanionRuntimeContextPtr CreateRuntimeContext(
+        const TStreamSpecsPtr& streamSpecs,
+        NYTree::TYsonStructPtr parameters = nullptr) const;
     std::optional<THashMap<TResourceId, IResourcePtr>> AcquireRequiredResources() const;
     static void ProfileStates(
         const TStateMetricsMap& summaries,

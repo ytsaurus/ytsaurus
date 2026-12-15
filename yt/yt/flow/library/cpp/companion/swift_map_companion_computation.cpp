@@ -14,7 +14,7 @@ TSwiftMapCompanionComputation::TSwiftMapCompanionComputation(
     : TCompanionComputationBaseAdapter<TSwiftMapComputation>(std::move(context), std::move(dynamicContext))
 { }
 
-void TSwiftMapCompanionComputation::ValidateSpec(const TComputationSpec& spec)
+void TSwiftMapCompanionComputation::ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& /*context*/)
 {
     THROW_ERROR_EXCEPTION_UNLESS(spec.TimerStreams.empty(),
         "TSwiftMapCompanionComputation does not support \"timer_streams\"");

@@ -14,6 +14,7 @@ PEERDIR(
     yt/yt/flow/library/cpp/common/unittests/mock
     yt/yt/flow/library/cpp/computation
     yt/yt/flow/library/cpp/connectors/queue
+    yt/yt/flow/library/cpp/status_profiler
     yt/yt/library/query/engine
 )
 

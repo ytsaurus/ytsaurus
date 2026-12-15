@@ -194,6 +194,7 @@ public:
     // Transactionality
 
     void InitializeQueryWriteTransaction();
+    NApi::ITransactionPtr GetOrStartDynamicTableWriteTransaction();
     void CommitWriteTransaction();
 
     //! If the transaction is created asynchronously, waits for its future and
@@ -306,6 +307,7 @@ private:
     NApi::NNative::ITransactionPtr InitialQueryReadTransaction_;
     THashMap<std::string, NApi::NNative::ITransactionPtr> InitialRemoteReadTransactions_;
     NApi::NNative::ITransactionPtr InitialQueryWriteTransaction_;
+    NApi::ITransactionPtr DynamicTableWriteTransaction_;
 
     struct TTransactionWithTimestamp
     {

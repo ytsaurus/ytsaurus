@@ -28,7 +28,7 @@ To change query behavior, override the default parameter values using:
 
     1. In the [{{clickhouse}} documentation](https://clickhouse.com/docs/ru/operations/settings/settings), find the required settings and copy their names.
     1. Open the clique interface as described in [How to open the clique interface](../../../../../user-guide/data-processing/chyt/cliques/ui.md#where).
-    1. Click ![edit speclet](../../../../../../_images/edit-btn.png =24x24) in the upper-right corner, in the [Action buttons](../../../../../user-guide/data-processing/chyt/cliques/ui.md#action-menu) section, or click **Edit speclet** on the **Speclet** tab of the [Tab panel](../../../../../user-guide/data-processing/chyt/cliques/ui.md#tabs).
+    1. Click ![edit speclet](../../../../../../_images/edit-btn.png){width=24 height=24} in the upper-right corner, in the [Action buttons](../../../../../user-guide/data-processing/chyt/cliques/ui.md#action-menu) section, or click **Edit speclet** on the **Speclet** tab of the [Tab panel](../../../../../user-guide/data-processing/chyt/cliques/ui.md#tabs).
     1. Select **Advanced** on the left.
     1. Find the **Query settings** section.
     1. In the *Use JSON syntax* field, enter the parameters and their values using JSON syntax as `key: value` pairs enclosed in curly braces `{ }`. For example:
@@ -152,7 +152,7 @@ The {{clickhouse}} configuration also has a `settings` option containing the set
 - Web interface
 
     1. Open the clique UI as described in [How to access the clique UI](../../../../../user-guide/data-processing/chyt/cliques/ui.md#where).
-    1. Click ![edit speclet](../../../../../../_images/edit-btn.png =24x24) in the upper-right corner, in the [Action buttons](../../../../../user-guide/data-processing/chyt/cliques/ui.md#action-menu) section, or click **Edit speclet** on the **Speclet** tab in the [Tab panel](../../../../../user-guide/data-processing/chyt/cliques/ui.md#tabs).
+    1. Click ![edit speclet](../../../../../../_images/edit-btn.png){width=24 height=24} in the upper-right corner, in the [Action buttons](../../../../../user-guide/data-processing/chyt/cliques/ui.md#action-menu) section, or click **Edit speclet** on the **Speclet** tab in the [Tab panel](../../../../../user-guide/data-processing/chyt/cliques/ui.md#tabs).
     1. Select **Advanced** on the left.
     1. Find the **Clickhouse config** section.
     1. In the *Use JSON syntax* field, enter the parameters and their values as a JSON configuration.
@@ -234,7 +234,7 @@ For a list of available YT configuration parameters, see [Instance configuration
 - Web interface
 
     1. Open the clique interface as described in [How to access the clique interface](../../../../../user-guide/data-processing/chyt/cliques/ui.md#where).
-    1. Click ![edit speclet](../../../../../../_images/edit-btn.png =24x24) in the upper-right corner, in the [Action buttons](../../../../../user-guide/data-processing/chyt/cliques/ui.md#action-menu) section, or click **Edit speclet** on the **Speclet** tab in the [Tab panel](../../../../../user-guide/data-processing/chyt/cliques/ui.md#tabs).
+    1. Click ![edit speclet](../../../../../../_images/edit-btn.png){width=24 height=24} in the upper-right corner, in the [Action buttons](../../../../../user-guide/data-processing/chyt/cliques/ui.md#action-menu) section, or click **Edit speclet** on the **Speclet** tab in the [Tab panel](../../../../../user-guide/data-processing/chyt/cliques/ui.md#tabs).
     1. Select **Advanced** on the left.
     1. Find the **YT config** section.
     1. In the *Use JSON syntax* field, enter the parameters and their values as a JSON configuration, for example:
@@ -349,7 +349,7 @@ If the process's physical RAM usage reaches the following range:
 We recommend using the web interface:
 
 1. Open the clique interface as described in [How to access the clique interface](../../../../../user-guide/data-processing/chyt/cliques/ui.md#where).
-1. Click ![edit speclet](../../../../../../_images/edit-btn.png =24x24) in the upper-right corner, in the [Action buttons](../../../../../user-guide/data-processing/chyt/cliques/ui.md#action-menu) section, or click **Edit speclet** on the **Speclet** tab of the [Tab bar](../../../../../user-guide/data-processing/chyt/cliques/ui.md#tabs).
+1. Click ![edit speclet](../../../../../../_images/edit-btn.png){width=24 height=24} in the upper-right corner, in the [Action buttons](../../../../../user-guide/data-processing/chyt/cliques/ui.md#action-menu) section, or click **Edit speclet** on the **Speclet** tab of the [Tab bar](../../../../../user-guide/data-processing/chyt/cliques/ui.md#tabs).
 1. Select **Advanced** on the left.
 1. Find the **Instance memory** section.
 1. In the *Use JSON syntax* field, enter the parameters and their values as a JSON configuration. You can use the following configuration example as a template:
@@ -382,7 +382,7 @@ Use the following settings to cache queries:
 To enable caching, use the web interface:
 
 1. Open the clique interface as described in [How to open the clique interface](../../../../../user-guide/data-processing/chyt/cliques/ui.md#where).
-1. Click ![edit speclet](../../../../../../_images/edit-btn.png =24x24) in the upper-right corner, in the [Action buttons](../../../../../user-guide/data-processing/chyt/cliques/ui.md#action-menu) section, or click **Edit speclet** on the **Speclet** tab in the [Tab panel](../../../../../user-guide/data-processing/chyt/cliques/ui.md#tabs).
+1. Click ![edit speclet](../../../../../../_images/edit-btn.png){width=24 height=24} in the upper-right corner, in the [Action buttons](../../../../../user-guide/data-processing/chyt/cliques/ui.md#action-menu) section, or click **Edit speclet** on the **Speclet** tab in the [Tab panel](../../../../../user-guide/data-processing/chyt/cliques/ui.md#tabs).
 1. On the left side of the dialog, select **Advanced**.
 1. Enable **Enable sticky query distribution**.
 1. Set **Query sticky group size** to `1`.

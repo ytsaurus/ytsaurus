@@ -9,6 +9,8 @@
 
 #include <yt/yt/client/transaction_client/public.h>
 
+#include <yt/yt/library/query/base/ast.h>
+
 #include <util/string/join.h>
 
 namespace NYT::NFlow {
@@ -29,7 +31,15 @@ TFuture<TListStateKeysResult> SelectStateKeys(
     const std::optional<TTimestampFilter>& timeFilter,
     const TTableSchemaPtr& tableSchema)
 {
-    auto columnTuple = JoinSeq(",", keySchema->GetColumnNames());
+    auto keyColumns = FormatSelectColumnNames(keySchema->Columns());
+    auto selectedColumns = keyColumns;
+    if (timeFilter) {
+        ValidateTimestampFilterColumn(*timeFilter, *tableSchema);
+        if (!selectedColumns.empty()) {
+            selectedColumns += ',';
+        }
+        selectedColumns += NQueryClient::NAst::FormatId(timeFilter->Column);
+    }
 
     TSelectPlaceholders placeholders;
     std::vector<std::string> conditions;
@@ -45,19 +55,15 @@ TFuture<TListStateKeysResult> SelectStateKeys(
         conditions.push_back(placeholders.BindKeyBound(*keySchema, ">", "offset", *offsetExclusive));
     }
 
-    if (timeFilter) {
-        conditions.push_back(BuildTimestampFilterPredicate(*timeFilter, *tableSchema, &placeholders));
-    }
-
     std::string where;
     if (!conditions.empty()) {
         where = Format(" WHERE %v", JoinSeq(" AND ", conditions));
     }
     auto query = Format("%v FROM [%v]%v ORDER BY %v LIMIT %v",
-        columnTuple,
+        selectedColumns,
         path,
         where,
-        columnTuple,
+        keyColumns,
         placeholders.Bind("limit", MakeUnversionedInt64Value(limit)));
 
     TSelectRowsOptions options;
@@ -65,7 +71,7 @@ TFuture<TListStateKeysResult> SelectStateKeys(
     options.PlaceholderValues = placeholders.Build();
     return client->SelectRows(query, options)
         .AsUnique()
-        .Apply(BIND([keySchema, limit] (TSelectRowsResult&& result) {
+        .Apply(BIND([keySchema, limit, timeFilter] (TSelectRowsResult&& result) {
             TListStateKeysResult listed;
             const auto& rowset = result.Rowset;
             const auto& resultSchema = rowset->GetSchema();
@@ -74,19 +80,29 @@ TFuture<TListStateKeysResult> SelectStateKeys(
             for (const auto& column : keySchema->Columns()) {
                 resultColumnIds.push_back(resultSchema->GetColumnIndexOrThrow(column.Name()));
             }
+            const auto timestampId = timeFilter ? resultSchema->GetColumnIndexOrThrow(timeFilter->Column) : -1;
             auto rows = rowset->GetRows();
             listed.Keys.reserve(rows.Size());
+            i64 scanned = 0;
             for (const auto& row : rows) {
                 TUnversionedOwningRowBuilder builder(keySchema->GetColumnCount());
                 for (int i = 0; i < keySchema->GetColumnCount(); ++i) {
                     auto value = row[resultColumnIds[i]];
+                    if (value.Type == EValueType::Null && keySchema->Columns()[i].Required()) {
+                        THROW_ERROR_EXCEPTION("A table row holds null in a required computation key column")
+                            .With("column_name", keySchema->Columns()[i].Name());
+                    }
                     value.Id = i;
                     builder.AddValue(value);
                 }
-                listed.Keys.push_back(TKey(TKey::TUnderlying(builder.FinishRow())));
-            }
-            if (!listed.Keys.empty() && std::ssize(listed.Keys) == limit) {
-                listed.OffsetExclusive = listed.Keys.back();
+                TKey key(TKey::TUnderlying(builder.FinishRow()));
+                if (++scanned == limit) {
+                    listed.OffsetExclusive = key;
+                    listed.LastScannedKey = key;
+                }
+                if (!timeFilter || MatchesTimestampFilter(row[timestampId], *timeFilter)) {
+                    listed.Keys.push_back(std::move(key));
+                }
             }
             return listed;
         }));
@@ -108,7 +124,7 @@ TFuture<IExternalStateManager::TListResult> IExternalStateManager::List(TFilter 
             .With("type", TypeName(*this)));
 }
 
-ICompanionStateAdapterPtr IExternalStateManager::CreateCompanionAdapter(std::string /*stateName*/)
+ICompanionStateAdapterPtr IExternalStateManager::CreateCompanionAdapter(TStateName /*stateName*/)
 {
     return nullptr;
 }
@@ -139,7 +155,7 @@ TFuture<IExternalStateJoiner::TListResult> IExternalStateJoiner::List(TFilter /*
 void IExternalStateJoiner::RetainListed(const TKeyRange& /*range*/, const std::set<TKey>& /*visitKeys*/)
 { }
 
-ICompanionStateAdapterPtr IExternalStateJoiner::CreateCompanionAdapter(std::string /*stateName*/)
+ICompanionStateAdapterPtr IExternalStateJoiner::CreateCompanionAdapter(TStateName /*stateName*/)
 {
     return nullptr;
 }

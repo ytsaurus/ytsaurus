@@ -1713,13 +1713,6 @@ TResourceOwner::TResourceOwner(
     ResourceHolder_->ResetOwner(MakeWeak(this));
 }
 
-void TResourceOwner::OnResourcesTransferred()
-{
-
-    ResourceHolder_->ResetOwner({});
-    ResourceHolder_.Reset();
-}
-
 TResourceHolderPtr TResourceHolder::CreateResourceHolder(
     TGuid id,
     TJobResourceManager* jobResourceManager,
@@ -1826,16 +1819,21 @@ void TResourceHolder::ReleaseNonSlotResources()
     usedSlotResources.UserSlots = BaseResourceUsage_.UserSlots;
     usedSlotResources.Gpu = BaseResourceUsage_.Gpu;
 
+    if (usedSlotResources == BaseResourceUsage_) {
+        return;
+    }
+
     DoSetResourceUsage(
         usedSlotResources,
         "NewResourceUsage",
         [&] (const TJobResources& newResourceUsage) {
-            auto resourcesDelta = newResourceUsage - TotalResourceUsage();
+            auto resourcesDelta = newResourceUsage - BaseResourceUsage_;
 
             BaseResourceUsage_ = newResourceUsage;
 
             return resourcesDelta;
-        });
+        },
+        /*isReleasing*/ true);
 }
 
 void TResourceHolder::ReleaseBaseResources()

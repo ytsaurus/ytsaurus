@@ -296,6 +296,10 @@ void TGpuSchedulingPolicyConfig::Register(TRegistrar registrar)
     registrar.Parameter("mode", &TThis::Mode)
         .Default(EGpuSchedulingPolicyMode::Noop);
 
+    registrar.Parameter("full_host_allocation_gpu_demand", &TThis::FullHostAllocationGpuDemand)
+        .Default(8)
+        .GreaterThan(0);
+
     registrar.Parameter("plan_update_period", &TThis::PlanUpdatePeriod)
         .Default(TDuration::Seconds(10));
 
@@ -937,6 +941,12 @@ void TStrategyConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("scheduler_tree_alerts_update_period", &TThis::SchedulerTreeAlertsUpdatePeriod)
         .Default(TDuration::Seconds(1));
+
+    registrar.Parameter(
+        "static_pool_tree_config_mismatch_alert_grace_period",
+        &TThis::StaticPoolTreeConfigMismatchAlertGracePeriod)
+        .Default(TDuration::Minutes(5))
+        .GreaterThanOrEqual(TDuration::Zero());
 
     registrar.Parameter("enable_optimized_operation_orchid", &TThis::EnableOptimizedOperationOrchid)
         .Default(false);

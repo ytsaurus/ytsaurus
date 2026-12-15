@@ -25,12 +25,16 @@ target_link_libraries(library-cpp-vanilla PUBLIC
   yt-client-cache
   yt-library-auth
   yt-yt-core
+  yt-core-http
   cpp-digest-md5
+  cpp-string_utils-quote
 )
 
 target_sources(library-cpp-vanilla PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/vanilla/current_operation.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/vanilla/files.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/vanilla/pipeline_ui_link_provider.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/vanilla/spec.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/vanilla/pipeline_ui_link_provider_opensource.cpp
 )
 

@@ -122,6 +122,13 @@ message TWatermark
     optional uint64 system_watermark = 3;
 }
 
+message TAlignmentGroupWatermark
+{
+    required string group_name = 1;
+    required uint64 event_watermark = 2;
+    required uint64 system_watermark = 3;
+}
+
 message TNewTimer
 {
     required uint64 trigger_timestamp = 1;
@@ -173,6 +180,80 @@ message TReqProcessBatch
     // Globally unique, strictly increasing number of the current epoch. Absent for
     // computations that publish none (Swift).
     optional uint64 epoch_unique_seq_no = 14;
+    // Alignment groups of the current epoch, computed by the controller.
+    repeated TAlignmentGroupWatermark alignment_group_watermarks = 15;
+    // A callback-capable worker explicitly confirmed that no throttlers are configured.
+    optional bool no_throttlers = 16;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+// Commands travel in response attachments of ProcessBatchWithCallbacks.
+// Call ids increase strictly within one physical batch attempt.
+message TCallbackCommand
+{
+    required uint64 call_id = 1;
+    oneof command {
+        TCallbackCall call = 2;
+        TCallbackCancel cancel = 3;
+    }
+}
+
+message TCallbackCall
+{
+    oneof operation {
+        TReqExecuteThrottler throttler = 1;
+    }
+}
+
+message TCallbackCancel
+{ }
+
+// Results travel in request attachments and may arrive out of order.
+message TCallbackResult
+{
+    required uint64 call_id = 1;
+    oneof result {
+        TRspExecuteThrottler throttler = 2;
+        NYT.NProto.TError error = 3;
+    }
+}
+
+// Never retry a balance change after an ambiguous RPC result.
+enum EThrottlerOperation
+{
+    TO_LOOKUP = 0;
+    TO_THROTTLE = 1;
+    TO_TRY_ACQUIRE = 2;
+    TO_TRY_ACQUIRE_AVAILABLE = 3;
+    TO_ACQUIRE = 4;
+    TO_RELEASE = 5;
+    TO_IS_OVERDRAFT = 6;
+    TO_GET_AVAILABLE = 7;
+    TO_GET_QUEUE_TOTAL_AMOUNT = 8;
+    TO_GET_ESTIMATED_OVERDRAFT_DURATION = 9;
+}
+
+message TReqExecuteThrottler
+{
+    required string throttler_id = 1;
+    required EThrottlerOperation operation = 2;
+    // Required for Throttle, TryAcquire, TryAcquireAvailable, Acquire and Release.
+    // The per-call range is [0, UINT32_MAX]. Zero is forwarded unchanged.
+    // For positive amounts the worker checks the full request against GetAvailable().
+    // Release must leave balance + amount <= INT64_MAX / 2. The other four operations
+    // require balance - amount >= -(INT64_MAX / 2). Only the indicated bound applies.
+    optional int64 amount = 3;
+}
+
+message TRspExecuteThrottler
+{
+    // Lookup (false only for an unknown name), TryAcquire or IsOverdraft.
+    optional bool bool_result = 1;
+    // TryAcquireAvailable, GetAvailable (possibly negative) or GetQueueTotalAmount.
+    optional int64 amount = 2;
+    // GetEstimatedOverdraftDuration, with UINT64_MAX for an infinite duration.
+    optional uint64 duration_us = 3;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

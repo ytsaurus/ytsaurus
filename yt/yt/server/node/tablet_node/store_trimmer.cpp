@@ -239,13 +239,15 @@ private:
         auto logger = TabletNodeLogger()
             .WithTags(tablet->GetLoggingTags());
         auto finallyGuard = TChaosDataTrimProgressGuard(
-            nullptr,
+            /*chaosTabletData*/ nullptr,
             tablet->GetCancelableContext(),
             logger);
         CommitTrimRowsMutation(
-            std::move(slot),
+            slot,
             tablet->GetId(),
+            tablet->GetMountRevision(),
             trimmedRowCount,
+            /*minTimestamp*/ MinTimestamp,
             std::move(finallyGuard),
             std::move(logger));
     }
@@ -268,10 +270,14 @@ private:
             return;
         }
 
+        auto Logger = TabletNodeLogger().WithTags(tablet->GetLoggingTags());
+        if (replicationCard->Replicas.empty()) {
+            YT_TLOG_DEBUG("Skipping replication log trimming because replication card has no replicas");
+            return;
+        }
+
         auto tabletId = tablet->GetId();
         auto tabletChaosData = tablet->ChaosData();
-
-        auto Logger = TabletNodeLogger().WithTags(tablet->GetLoggingTags());
 
         if (tabletChaosData->IsTrimInProgress.load()) {
             YT_TLOG_DEBUG("Skipping replication log trimming because previous iteration is not finished yet");
@@ -290,6 +296,10 @@ private:
             minTimestamp = std::min(minTimestamp, replicaMinTimestamp);
         }
 
+        if (minTimestamp <= tabletChaosData->LastSuccessfulTrimTimestamp.load()) {
+            return;
+        }
+
         auto finallyGuard = TChaosDataTrimProgressGuard(
             std::move(tabletChaosData),
             tablet->GetCancelableContext(),
@@ -299,11 +309,12 @@ private:
 
         YT_TLOG_DEBUG("Replication log trimming started");
 
+        auto mountRevision = tablet->GetMountRevision();
         auto startRowIndexFuture = BIND(
             &TStoreTrimmer::ComputeReplicationLogTrimRowIndex,
             MakeStrong(this),
             tabletId,
-            tablet->GetMountRevision(),
+            mountRevision,
             minTimestamp,
             Logger)
             .AsyncVia(Bootstrap_->GetTableReplicatorPoolInvoker())
@@ -313,8 +324,10 @@ private:
         startRowIndexFuture.AsUnique().Subscribe(
             BIND([
                 tabletId,
-                slot = std::move(slot),
+                slot = slot,
                 tabletInvoker = std::move(tabletInvoker),
+                mountRevision,
+                minTimestamp,
                 finallyGuard = std::move(finallyGuard),
                 Logger
             ] (TErrorOr<std::optional<i64>>&& errorOrStartRowIndex) mutable {
@@ -333,7 +346,9 @@ private:
                     &TStoreTrimmer::CommitTrimRowsMutation,
                     std::move(slot),
                     tabletId,
+                    mountRevision,
                     *errorOrStartRowIndex.Value(),
+                    minTimestamp,
                     Passed(std::move(finallyGuard)),
                     Logger));
             }));
@@ -394,7 +409,9 @@ private:
     static void CommitTrimRowsMutation(
         ITabletSlotPtr slot,
         TTabletId tabletId,
+        TRevision mountRevision,
         i64 trimmedRowCount,
+        TTimestamp minTimestamp,
         TChaosDataTrimProgressGuard&& finallyGuard,
         TLogger Logger)
     {
@@ -404,14 +421,24 @@ private:
             return;
         }
 
-        if (trimmedRowCount <= tablet->GetTrimmedRowCount()) {
+        if (!tablet->IsActiveServant() || mountRevision != tablet->GetActiveServantMountRevision()) {
+            return;
+        }
+
+        if (trimmedRowCount <= tablet->GetTrimmedRowCount() &&
+            minTimestamp <= tablet->ChaosData()->LastSuccessfulTrimTimestamp.load())
+        {
             return;
         }
 
         NProto::TReqTrimRows hydraRequest;
-        ToProto(hydraRequest.mutable_tablet_id(), tablet->GetId());
-        hydraRequest.set_mount_revision(ToProto(tablet->GetMountRevision()));
+        ToProto(hydraRequest.mutable_tablet_id(), tabletId);
+        hydraRequest.set_mount_revision(ToProto(mountRevision));
         hydraRequest.set_trimmed_row_count(trimmedRowCount);
+        if (minTimestamp != MinTimestamp) {
+            hydraRequest.set_min_timestamp(ToProto(minTimestamp));
+        }
+
         auto mutation = CreateMutation(slot->GetHydraManager(), hydraRequest);
         mutation->SetCurrentTraceContext();
         YT_UNUSED_FUTURE(mutation->CommitAndLog(Logger));

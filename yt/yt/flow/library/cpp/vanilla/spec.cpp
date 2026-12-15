@@ -1,8 +1,13 @@
 #include "spec.h"
 
+#include "pipeline_ui_link_provider.h"
+
+#include <yt/yt/core/logging/log.h>
+
 #include <yt/yt/core/ytree/convert.h>
 #include <yt/yt/core/ytree/ephemeral_node_factory.h>
 #include <yt/yt/core/ytree/fluent.h>
+#include <yt/yt/core/ytree/ypath_client.h>
 
 #include <yt/yt/core/yson/string.h>
 
@@ -18,6 +23,8 @@ using namespace NYTree;
 using namespace NYson;
 
 ////////////////////////////////////////////////////////////////////////////////
+
+static const NLogging::TLogger Logger("FlowVanillaSpec");
 
 void ValidateVanillaOperationAcl(const TSerializableAccessControlList& acl)
 {
@@ -130,6 +137,24 @@ IMapNodePtr BuildVanillaOperationSpec(const TVanillaSpec& spec)
 
 namespace {
 
+constexpr TStringBuf FlowUiDescriptionKey = "Flow UI";
+constexpr TStringBuf FlowUiLinkTitle = "Open pipeline graph";
+
+INodePtr BuildFlowUiLinkNode(const TPipelineUiLink& link, const NYPath::TYPath& pipelinePath)
+{
+    auto node = GetEphemeralNodeFactory()->CreateMap();
+    node->AddChild("href", ConvertToNode(link.Href));
+    node->AddChild("text", ConvertToNode(Format("%v:%v", link.Cluster, pipelinePath)));
+    node->AddChild("title", ConvertToNode(FlowUiLinkTitle));
+    node->MutableAttributes()->Set("_type_tag", "url");
+    return node;
+}
+
+bool IsSupportedDescription(const INodePtr& description)
+{
+    return description->GetType() == ENodeType::Map && !description->Attributes().Contains("_type_tag");
+}
+
 TString GetSecretEnvOrThrow(const std::string& name)
 {
     auto value = GetEnv(TString(name));
@@ -140,6 +165,46 @@ TString GetSecretEnvOrThrow(const std::string& name)
 }
 
 } // namespace
+
+IMapNodePtr WithFlowPipelineUiLink(
+    const IMapNodePtr& operationSpec,
+    const std::string& pipelineCluster,
+    const NYPath::TYPath& pipelinePath) noexcept
+{
+    try {
+        auto configuredLinkProvider = GetConfiguredPipelineUiLinkProvider();
+        const auto& linkProvider = configuredLinkProvider ? configuredLinkProvider : GetPipelineUiLinkProvider();
+        if (!linkProvider) {
+            return operationSpec;
+        }
+
+        auto description = operationSpec->FindChild("description");
+        if (description && !IsSupportedDescription(description)) {
+            return operationSpec;
+        }
+
+        auto link = linkProvider(pipelineCluster, pipelinePath);
+        bool hasFlowUiEntry = description && description->AsMap()->FindChild(std::string(FlowUiDescriptionKey));
+        if (!link && !hasFlowUiEntry) {
+            return operationSpec;
+        }
+
+        auto linkedSpec = CloneNode(operationSpec)->AsMap();
+        auto linkedDescription = linkedSpec->FindChild("description");
+        if (!linkedDescription) {
+            linkedDescription = GetEphemeralNodeFactory()->CreateMap();
+            linkedSpec->AddChild("description", linkedDescription);
+        }
+        linkedDescription->AsMap()->RemoveChild(std::string(FlowUiDescriptionKey));
+        if (link) {
+            linkedDescription->AsMap()->AddChild(std::string(FlowUiDescriptionKey), BuildFlowUiLinkNode(*link, pipelinePath));
+        }
+        return linkedSpec;
+    } catch (const std::exception& ex) {
+        YT_LOG_WARNING(ex, "Failed to add the Flow UI link to the vanilla operation description");
+        return operationSpec;
+    }
+}
 
 void ValidateSecretEnv(const std::vector<std::string>& secretEnv)
 {

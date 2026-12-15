@@ -370,8 +370,6 @@ Filter-specific metrics:
 
 #### Common metrics
 
-Also, to evaluate the filter's performance, we recommend considering the following ratio:
-- yt.tablet_node.lookup.unmerged_missing_row_count.rate / yt.tablet_node.lookup.row_count.rate
+Before enabling key filtering, compare `yt.tablet_node.lookup.missing_row_count.rate` with `yt.tablet_node.lookup.row_count.rate`. These metrics count missing and found rows, respectively, after merging data from stores. A high number of missing rows relative to found rows is a reason to evaluate key filtering.
 
-
-In the numerator, this value corresponds to the number of (unmerged) rows that were requested when reading separately from each chunk but were not found in the chunk. In the denominator, it's the final number of (already merged) rows read. The `xor filter` usually works effectively if this ratio is greater than three.
+This comparison is only a preliminary estimate. A low number of missing rows does not rule out a benefit: a key found in one chunk can still be absent from other chunks. After enabling the filter, evaluate its benefit using the filter-specific metrics and the number of bytes read from disk or the block cache.

@@ -12,6 +12,7 @@ SRCS(
 PEERDIR(
     library/cpp/iterator
     yt/yt/flow/library/cpp/common
+    yt/yt/flow/library/cpp/status_profiler
     yt/yt/flow/library/cpp/throughput_autoscaler
 )
 

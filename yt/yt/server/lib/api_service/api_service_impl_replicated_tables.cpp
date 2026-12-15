@@ -151,9 +151,11 @@ DEFINE_RPC_SERVICE_METHOD(TApiService, PingChaosLease)
     TChaosLeasePingOptions options;
     SetTimeoutOptions(&options, context.Get());
     options.PingAncestors = request->ping_ancestors();
+    options.UseChaosCache = Config_.Acquire()->EnableChaosLeasePingViaChaosCache;
 
     context->AnnotateRequest()
-        .With("ChaosLeaseId", chaosLeaseId);
+        .With("ChaosLeaseId", chaosLeaseId)
+        .With("UseChaosCache", options.UseChaosCache);
 
     ExecuteCall(
         context,

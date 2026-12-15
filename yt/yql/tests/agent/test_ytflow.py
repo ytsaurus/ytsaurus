@@ -5,6 +5,7 @@ import os
 import os.path
 import resource
 import shutil
+import urllib.parse
 import urllib.request
 
 import pytest
@@ -203,8 +204,6 @@ class TestYtflowBase(TestQueueAgentBase):
     DELTA_DRIVER_CONFIG = {
         "cluster_connection_dynamic_config_policy": "from_cluster_directory",
     }
-
-    COPY_YTSERVER = False
 
     MAX_YQL_VERSION = '2025.05'
     DEFAULT_YQL_UI_VERSION = '2025.01'
@@ -1591,7 +1590,7 @@ select DateTime::Format('{datetime_format}')(DateTime::FromSeconds(value)) as ti
         self._assert_yt_table_content(out_table_path, expected_data)
 
 
-class TestYtflowRemoteCluster(TestYtflowBase):
+class _YtflowRemoteClusterBase(TestYtflowBase):
     NUM_REMOTE_CLUSTERS = 2
     NUM_TEST_PARTITIONS = 4
 
@@ -1614,6 +1613,62 @@ class TestYtflowRemoteCluster(TestYtflowBase):
                 proxy_url=remote_env.get_http_proxy_address(),
             ))
 
+
+class TestYtflowUiLink(_YtflowRemoteClusterBase):
+    NUM_REMOTE_CLUSTERS = 1
+    FLOW_UI_BASE_URL = "https://flow-ui.example.test"
+
+    @pytest.fixture(scope="class", autouse=True)
+    def setup_flow_ui_base_url(self):
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv("YT_FLOW_UI_BASE_URL", self.FLOW_UI_BASE_URL)
+            yield
+
+    @authors("ngc224")
+    @pytest.mark.timeout(180)
+    def test_remote_runtime_flow_ui_link(self, query_tracker, yql_agent, run_query):
+        schema = self._make_queue_schema([{"name": "value", "type": "string"}])
+        rows = [{"value": "foo"}]
+
+        input_table_path = self._create_yt_table(dict(schema=schema))
+        self._write_yt_table(input_table_path, rows)
+        output_table_path = self._create_yt_table(dict(schema=schema))
+
+        client = run_query(f"""
+pragma Ytflow.RuntimeCluster = "remote_0";
+
+insert into `{output_table_path}`
+select * from `{input_table_path}`;
+""")
+
+        self._assert_yt_table_content(output_table_path, rows)
+
+        vanilla_info = client.get(f"{self.PIPELINE_PATH}/@_yql_ytflow_vanilla_info")
+        remote_env = self.remote_envs[0]
+        assert vanilla_info["runtime_cluster"] == remote_env.id
+        operation = remote_env.create_client().get_operation(
+            vanilla_info["operation_id"],
+            attributes=["runtime_parameters", "spec"],
+            include_runtime=True,
+        )
+        runtime_description = operation.get("runtime_parameters", {}).get("annotations", {}).get("description")
+        description = runtime_description if runtime_description is not None else operation["spec"]["description"]
+        pipeline_cluster = self.Env.id
+        assert pipeline_cluster != remote_env.id
+        assert description["yql_pipeline_cluster"] == pipeline_cluster
+        assert description["yql_pipeline_path"] == self.PIPELINE_PATH
+        assert "yql_pipeline_url" not in description
+        link = description["Flow UI"]
+        assert dict(link.attributes) == {"_type_tag": "url"}
+        encoded_path = urllib.parse.quote(self.PIPELINE_PATH, safe="")
+        assert dict(link) == {
+            "href": f"{self.FLOW_UI_BASE_URL}/{pipeline_cluster}/flows/graph?path={encoded_path}",
+            "text": f"{pipeline_cluster}:{self.PIPELINE_PATH}",
+            "title": "Open pipeline graph",
+        }
+
+
+class TestYtflowRemoteCluster(_YtflowRemoteClusterBase):
     @authors("ngc224")
     @pytest.mark.timeout(180)
     @pytest.mark.parametrize("consumer_cluster", ["primary", "remote_1"])

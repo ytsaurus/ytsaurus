@@ -130,7 +130,7 @@ return state.Clear()
 
 {% if audience == "internal" %}
 
-Для создания таблицы рекомендуется использовать [YtSync]({{yt-sync-docs}}/). Описание таблицы стейта из [Shuffle](examples/shuffle.md), чей компьютейшен `reducer` группирует сообщения по `farm_hash(value), value`:
+Для создания таблицы рекомендуется использовать [YtSync](../../pando/index.md). Описание таблицы стейта из [Shuffle](examples/shuffle.md), чей компьютейшен `reducer` группирует сообщения по `farm_hash(value), value`:
 
 {% code '/yt/yt/flow/examples/go/shuffle/test/yt_sync.py' lang='python' lines='[BEGIN yt_sync_tables]-[END yt_sync_tables]' %}
 

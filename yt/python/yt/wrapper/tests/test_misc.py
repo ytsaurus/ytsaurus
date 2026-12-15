@@ -9,6 +9,7 @@ from .helpers import (TEST_DIR, CUSTOM_MEDIUM, wait, get_default_resource_limits
                       get_python, get_binary_path, get_environment_for_binary_test)
 
 from yt.subprocess_wrapper import Popen, PIPE
+from yt.wrapper.config_remote_patch import RemotePatchableValueBase
 from yt.wrapper.errors import YtRetriableError, YtConfigError, YtResponseError, YtResolveError
 from yt.wrapper.exceptions_catcher import KeyboardInterruptsCatcher
 from yt.wrapper.mappings import VerifiedDict, FrozenDict
@@ -21,12 +22,13 @@ from yt.wrapper.stream import _ChunkStream
 from yt.wrapper.default_config import retries_config as get_default_retries_config, get_default_config, \
     _ConfigFSLoader, _update_from_file, default_config
 from yt.wrapper.format import SkiffFormat
+from yt.yson import to_yson_type, dumps
 
 import yt.environment.arcadia_interop as arcadia_interop
 
-from yt.yson import to_yson_type, dumps
-import yt.yson as yson
 import yt.json_wrapper as json
+import yt.logger as yt_logger
+import yt.yson as yson
 
 import yt.wrapper as yt
 
@@ -1948,6 +1950,83 @@ class TestClientConfigFromCluster(object):
         assert attrs["_some_attr_2"] == {"some_key": "some_str_val_2"}
         assert "some_bad_attr" not in attrs["_some_attr"]
         assert "_some_attr" not in attrs["_some_attr"]
+
+    @authors("denvr")  # author: https://github.com/a-pap
+    def test_config_remote_patch_misconfiguration_warnings(self, monkeypatch):
+        monkeypatch.delenv("YT_APPLY_REMOTE_PATCH_AT_START", raising=False)
+        monkeypatch.setattr(yt_logger, "MAX_BUFF_LEN", 0)
+
+        def _document(value):
+            node = yson.YsonEntity()
+            node.attributes["type"] = "document"
+            node.attributes["value"] = yson.YsonMap(value)
+            return node
+
+        def _map_node(children):
+            node = yson.YsonMap(children)
+            node.attributes["type"] = "map_node"
+            return node
+
+        def _fetch_remote_patch(data):
+            client = mock.Mock()
+            client.config = {
+                "apply_remote_patch_at_start": True,
+                "config_remote_patch_path": "//sys/client_config",
+                "proxy": {"url": "test_cluster"},
+            }
+            if isinstance(data, Exception):
+                client.get.side_effect = data
+            else:
+                client.get.return_value = data
+            with mock.patch.object(RemotePatchableValueBase, "_REMOTE_CACHE", {}), \
+                    mock.patch.object(yt_logger.LOGGER, "log") as log_mock:
+                patch = RemotePatchableValueBase._get_remote_patch(client)
+            assert client.get.call_count == 1, "misconfiguration checks should not add requests"
+            assert client.get.call_args.kwargs["attributes"] == ["value", "type"]
+            warnings = [call.args[1] % tuple(call.args[2:]) for call in log_mock.call_args_list if call.args[0] == yt_logger.logging.WARNING]
+            # warnings = [call.args[0] % tuple(call.args[1:]) for call in warning_mock.call_args_list]
+            return patch, warnings
+
+        # Healthy configuration: no warnings, patch is applied.
+        healthy_data = _map_node({"default": _document({"remote_option": 1})})
+        patch, warnings = _fetch_remote_patch(healthy_data)
+        assert warnings == []
+        assert patch == {"remote_option": 1}
+
+        # //sys/client_config exists, but is not a map_node (scalar node).
+        string_node = yson.YsonString(b"garbage")
+        string_node.attributes["type"] = "string_node"
+        patch, warnings = _fetch_remote_patch(string_node)
+        assert not patch
+        assert len(warnings) == 1
+        assert "\"//sys/client_config\" exists, but has type \"string_node\" instead of \"map_node\"" \
+            in warnings[0]
+
+        # //sys/client_config exists, but is a document (its content is returned by get).
+        document_content = _map_node({"default": yson.YsonMap({"remote_option": 1})})
+        document_content.attributes["type"] = "document"
+        patch, warnings = _fetch_remote_patch(document_content)
+        assert not patch
+        assert len(warnings) == 1
+        assert "has type \"document\" instead of \"map_node\"" in warnings[0]
+
+        # //sys/client_config/default exists, but is not a document.
+        patch, warnings = _fetch_remote_patch(_map_node({"default": _map_node({"remote_option": 1})}))
+        assert not patch
+        assert len(warnings) == 1
+        assert "\"//sys/client_config/default\" exists, but has type \"map_node\" " \
+            "instead of \"document\"" in warnings[0]
+
+        # //sys/client_config exists, but the required config //sys/client_config/default is absent.
+        patch, warnings = _fetch_remote_patch(_map_node({}))
+        assert not patch
+        assert len(warnings) == 1
+        assert "node \"//sys/client_config\" exists, but required document \"//sys/client_config/default\" is absent" in warnings[0]
+
+        # No warnings when the cluster does not have //sys/client_config at all.
+        patch, warnings = _fetch_remote_patch(YtResolveError({"code": 500, "message": "resolve error"}))
+        assert not patch
+        assert warnings == []
 
 
 class _ConfigFile:

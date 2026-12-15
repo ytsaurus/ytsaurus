@@ -41,6 +41,8 @@
 
 #include <yt/yt/client/object_client/helpers.h>
 
+#include <yt/yt/client/security_client/public.h>
+
 #include <yt/yt/client/tablet_client/helpers.h>
 
 #include <yt/yt/client/transaction_client/timestamp_provider.h>
@@ -335,12 +337,7 @@ public:
 
     TFuture<void> ExecuteAlterTableReplica(const NChaosClient::NProto::TReqAlterTableReplica& request) override
     {
-        auto mutation = CreateMutation(
-            HydraManager_,
-            request,
-            &TChaosManager::HydraExecuteAlterTableReplica,
-            this);
-        return mutation
+        return CreateMutation(HydraManager_, request)
             ->CommitAndLog(Logger)
             .AsVoid();
     }
@@ -1397,15 +1394,13 @@ private:
     }
 
     void HydraAlterTableReplica(
-        const TCtxAlterTableReplicaPtr& /*context*/,
+        const TCtxAlterTableReplicaPtr& context,
         NChaosClient::NProto::TReqAlterTableReplica* request,
         NChaosClient::NProto::TRspAlterTableReplica* /*response*/)
     {
-        HydraExecuteAlterTableReplica(request);
-    }
+        auto initiatedByTracker = !context ||
+            context->GetAuthenticationIdentity().User == NSecurityClient::ReplicatedTableTrackerUserName;
 
-    void HydraExecuteAlterTableReplica(NChaosClient::NProto::TReqAlterTableReplica* request)
-    {
         auto replicationCardId = FromProto<TReplicationCardId>(request->replication_card_id());
         auto replicaId = FromProto<TReplicaId>(request->replica_id());
         auto mode = request->has_mode()
@@ -1499,7 +1494,11 @@ private:
             }
 
             revoke = true;
-            FireTableReplicaCreatedOrUpdated(replicationCardId, replicaId, *replicaInfo);
+            FireTableReplicaCreatedOrUpdated(
+                replicationCardId,
+                replicaId,
+                *replicaInfo,
+                initiatedByTracker);
         }
 
         bool currentlyEnabled = replicaInfo->State == ETableReplicaState::Enabled;
@@ -3676,7 +3675,8 @@ private:
     void FireTableReplicaCreatedOrUpdated(
         TReplicationCardId replicationCardId,
         TReplicaId replicaId,
-        const TReplicaInfo& replicaInfo)
+        const TReplicaInfo& replicaInfo,
+        bool initiatedByTracker = false)
     {
         ReplicaCreated_.Fire(TReplicaData{
             .TableId = replicationCardId,
@@ -3687,6 +3687,7 @@ private:
             .TablePath = replicaInfo.ReplicaPath,
             .TrackingEnabled = replicaInfo.EnableReplicatedTableTracker,
             .ContentType = replicaInfo.ContentType,
+            .ModeChangeInitiatedByTracker = initiatedByTracker,
         });
     }
 

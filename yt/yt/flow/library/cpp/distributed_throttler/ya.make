@@ -3,6 +3,11 @@ LIBRARY()
 INCLUDE(${ARCADIA_ROOT}/yt/yt/flow/flow.make.inc)
 
 SRCS(
+    adaptive/admission_pool.cpp
+    adaptive/class_limits.cpp
+    adaptive/client.cpp
+    adaptive/controller.cpp
+    adaptive/worker.cpp
     config.cpp
     factory.cpp
     local_throttler.cpp
@@ -15,9 +20,10 @@ SRCS(
 )
 
 PEERDIR(
+    library/cpp/int128
     yt/yt/flow/library/cpp/common
     yt/yt/flow/library/cpp/distributed_throttler/proto
-    yt/yt/flow/library/cpp/misc
+    yt/yt/flow/library/cpp/status_profiler
     yt/yt/core
 )
 

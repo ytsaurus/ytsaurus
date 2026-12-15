@@ -14,6 +14,7 @@
 #include <yt/yt/core/misc/collection_helpers.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 #include <yt/yt/core/ytree/fluent.h>
 
@@ -141,21 +142,23 @@ bool TClusterResourceLimits::IsZeroDelta() const
 
 void TClusterResourceLimits::RegisterMetadata(auto&& registrar)
 {
-    registrar.template VirtualField<1>("DiskSpace_", [] (TThis* this_, auto& context) {
-        this_->DiskSpace_ = TDiskSpaceLimits(NYT::Load<TLimit64>(context));
-        NYT::Load(context, this_->DiskSpace_.AsUnderlying());
-    }, [] (const TThis* this_, auto& context) {
-        NYT::Save(context, this_->DiskSpace_.DefaultValue());
-        NYT::Save(context, this_->DiskSpace_.AsUnderlying());
-    })();
+    registrar.VirtualField(
+        /*tag*/ 1,
+        "DiskSpace_",
+        [] (TThis* this_, auto& context) {
+            this_->DiskSpace_ = TDiskSpaceLimits(NYT::Load<TLimit64>(context));
+            NYT::Load(context, this_->DiskSpace_.AsUnderlying());
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->DiskSpace_.DefaultValue());
+            NYT::Save(context, this_->DiskSpace_.AsUnderlying());
+        })();
     PHOENIX_REGISTER_FIELD(2, NodeCount_);
     PHOENIX_REGISTER_FIELD(3, ChunkCount_);
     PHOENIX_REGISTER_FIELD(4, TabletCount_);
     PHOENIX_REGISTER_FIELD(5, TabletStaticMemory_);
     PHOENIX_REGISTER_FIELD(6, MasterMemory_);
 }
-
-PHOENIX_DEFINE_TYPE(TClusterResourceLimits);
 
 void TClusterResourceLimits::Save(NCypressServer::TSerializeNodeContext& context) const
 {
@@ -391,6 +394,9 @@ void TClusterResourceLimits::IncreaseWithInfinityAllowed(
         &TMasterMemoryLimits::IncreaseWithInfinityAllowed,
         /*UseUnderlyingValue*/ false>(*this, that, diskSpaceDefault);
 }
+
+PHOENIX_DEFINE_TYPE(TClusterResourceLimits);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TClusterResourceLimits);
 
 ////////////////////////////////////////////////////////////////////////////////
 

@@ -5,7 +5,7 @@
 
 #include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
 #include <yt/yt/flow/library/cpp/common/unittests/mock/state.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/cache/cache.h>
 #include <yt/yt/client/table_client/schema.h>
@@ -879,11 +879,11 @@ TEST(TAsyncQueueSinkTest, RestoresProducerAndFiltersReplayAfterExternalCommit)
         .Times(2)
         .WillRepeatedly(Return(MakeFuture(TTransactionCommitResult{})));
 
-    THashMap<std::string, TYsonString> checkpoint;
+    THashMap<TStateName, TYsonString> checkpoint;
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (attempt == 1) {
             test.StateManager = New<TStateManagerMock>();
-            test.StateManager->SetStorage(THashMap<std::string, TYsonString>(checkpoint));
+            test.StateManager->SetStorage(THashMap<TStateName, TYsonString>(checkpoint));
         }
         auto sink = New<TAsyncQueueSink>(test.Context, dynamicContext);
         sink->Init(test.StateManager->CreateContext());

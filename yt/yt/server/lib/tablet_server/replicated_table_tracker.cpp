@@ -61,6 +61,64 @@ void FormatValue(
         command.TargetMode);
 }
 
+DEFINE_ENUM(EReplicaModeChangeInitiator,
+    (Tracker)
+    (User)
+);
+
+struct TChangeReplicaModeInfo
+    : public TChangeReplicaModeCommand
+{
+    EReplicaModeChangeInitiator ChangeInitiator = EReplicaModeChangeInitiator::Tracker;
+    std::optional<ETableReplicaMode> PreviousMode;
+    std::optional<TInstant> RequestedAt;
+    std::string Reason;
+    TError HealthError;
+
+    TChangeReplicaModeInfo(TTableReplicaId replicaId, ETableReplicaMode targetMode)
+        : TChangeReplicaModeCommand{
+            .ReplicaId = replicaId,
+            .TargetMode = targetMode,
+        }
+    { }
+
+    friend void Serialize(const TChangeReplicaModeInfo& change, IYsonConsumer* consumer)
+    {
+        BuildYsonFluently(consumer)
+            .BeginMap()
+                .Item("initiator").Value(change.ChangeInitiator)
+                .Item("previous_mode").Value(change.PreviousMode)
+                .Item("target_mode").Value(change.TargetMode)
+                .Item("requested_at").Value(change.RequestedAt)
+                .Item("reason").Value(change.Reason)
+                .Item("health_error").Value(change.HealthError)
+            .EndMap();
+    }
+};
+
+struct TReplicaDiagnostics
+{
+    TError CurrentError = TError("Not initialized yet");
+    std::optional<TChangeReplicaModeInfo> LastModeChange;
+};
+
+struct TReplicaFamilyDiagnostics
+{
+    THashSet<std::string> Clusters;
+    THashSet<std::string> GoodClusters;
+
+    int TrackedReplicaCount = 0;
+    int GoodReplicaCount = 0;
+};
+
+template <class TTable, class TReplicaList>
+struct TTableDiagnostics
+{
+    const TTable* Table = nullptr;
+    TReplicaList TrackedReplicas;
+    TEnumIndexedArray<ETableReplicaContentType, std::optional<TReplicaFamilyDiagnostics>> ReplicaFamilies;
+};
+
 ////////////////////////////////////////////////////////////////////////////////
 
 void ToProto(
@@ -91,6 +149,7 @@ void ToProto(
     protoReplicaData->set_table_path(replicaData.TablePath);
     protoReplicaData->set_tracking_enabled(replicaData.TrackingEnabled);
     protoReplicaData->set_content_type(ToProto(replicaData.ContentType));
+    protoReplicaData->set_last_mode_change_initiated_by_tracker(replicaData.ModeChangeInitiatedByTracker);
 }
 
 void FromProto(
@@ -105,6 +164,7 @@ void FromProto(
     replicaData->TablePath = protoReplicaData.table_path();
     replicaData->TrackingEnabled = protoReplicaData.tracking_enabled();
     replicaData->ContentType = FromProto<ETableReplicaContentType>(protoReplicaData.content_type());
+    replicaData->ModeChangeInitiatedByTracker = protoReplicaData.last_mode_change_initiated_by_tracker();
 }
 
 void ToProto(
@@ -680,6 +740,7 @@ public:
             , TrackingEnabled_(data.TrackingEnabled)
         {
             YT_VERIFY(ReplicatedTable_);
+
             State_ = data.Mode == ETableReplicaMode::Sync
                 ? EReplicaState::BadSync
                 : EReplicaState::BadAsync;
@@ -707,13 +768,17 @@ public:
                 return;
             }
 
-            if ((!ReplicaLagTime_ || *ReplicaLagTime_ > ReplicatedTable_->GetOptions()->SyncReplicaLagThreshold) &&
-                !WarmingUp_)
-            {
-                OnCheckFailed(TError("Replica lag time threshold exceeded: %v > %v",
-                    ReplicaLagTime_,
-                    ReplicatedTable_->GetOptions()->SyncReplicaLagThreshold));
-                return;
+            if (!WarmingUp_) {
+                if (!ReplicaLagTime_) {
+                    OnCheckFailed(TError("Replica lag time is unknown"));
+                    return;
+                }
+                if (*ReplicaLagTime_ > ReplicatedTable_->GetOptions()->SyncReplicaLagThreshold) {
+                    OnCheckFailed(TError("Replica lag time %v exceeds threshold %v",
+                        *ReplicaLagTime_,
+                        ReplicatedTable_->GetOptions()->SyncReplicaLagThreshold));
+                    return;
+                }
             }
 
             if (auto error = CheckBundleHealth(client);
@@ -767,9 +832,28 @@ public:
             TablePath_ = std::move(tablePath);
         }
 
-        void SetMode(ETableReplicaMode mode)
+        void SetMode(ETableReplicaMode mode, bool initiatedByTracker)
         {
             auto oldState = State_;
+            auto oldMode = GetReplicaModeFromState(oldState);
+            if (mode != oldMode) {
+                auto& lastModeChange = Diagnostics_.LastModeChange;
+
+                // NB: When user explicitly changes replica modes, we reset the historical
+                // data kept for diagnostics as it becomes uninformative.
+                if (!initiatedByTracker ||
+                    !lastModeChange ||
+                    lastModeChange->ChangeInitiator != EReplicaModeChangeInitiator::Tracker)
+                {
+                    lastModeChange.emplace(Id_, mode);
+                    lastModeChange->PreviousMode = oldMode;
+                }
+
+                lastModeChange->ChangeInitiator = initiatedByTracker
+                    ? EReplicaModeChangeInitiator::Tracker
+                    : EReplicaModeChangeInitiator::User;
+            }
+
             ChangeState(IsReplicaStateGood(oldState), mode);
         }
 
@@ -825,6 +909,58 @@ public:
             return ReplicaModeSwitchCounter_;
         }
 
+        const TChangeReplicaModeInfo& OnModeChangeRequested(
+            ETableReplicaMode targetMode,
+            bool inducedByPreferredList)
+        {
+            bool healthFailure = targetMode == ETableReplicaMode::Async && !IsReplicaStateGood(State_);
+
+            TChangeReplicaModeInfo changeModeInfo(Id_, targetMode);
+
+            changeModeInfo.PreviousMode = GetReplicaModeFromState(State_);
+            changeModeInfo.RequestedAt = TInstant::Now();
+            changeModeInfo.Reason = healthFailure
+                ? "Replica health check failed"
+                : inducedByPreferredList
+                    ? "Selecting replicas from preferred sync replica clusters"
+                    : "Adjusting the set of synchronous replicas";
+            changeModeInfo.HealthError = healthFailure ? Diagnostics_.CurrentError : TError();
+
+            Diagnostics_.LastModeChange = std::move(changeModeInfo);
+
+            return *Diagnostics_.LastModeChange;
+        }
+
+        std::vector<TError> GetReplicaAlerts() const
+        {
+            std::vector<TError> alerts;
+            if (TableTracker_->IsTrackingEnabled() && !Diagnostics_.CurrentError.IsOK()) {
+                alerts.push_back(TError("Replica tracking failed")
+                    .With(Diagnostics_.CurrentError)
+                    .With("replica_id", Id_));
+            }
+
+            return alerts;
+        }
+
+        void BuildOrchid(IYsonConsumer* consumer, const std::vector<TError>& alerts) const
+        {
+            BuildYsonFluently(consumer)
+                .BeginMap()
+                    .Item("table_id").Value(ReplicatedTable_->GetId())
+                    .Item("cluster_name").Value(ClusterName_)
+                    .Item("table_path").Value(TablePath_)
+                    .Item("content_type").Value(ContentType_)
+                    .Item("state").Value(State_)
+                    .Item("warming_up").Value(WarmingUp_)
+                    .Item("lag_time").Value(ReplicaLagTime_)
+                    .Item("last_lag_time_update").Value(LastReplicaLagTimeUpdate_)
+                    .Item("current_error").Value(Diagnostics_.CurrentError)
+                    .Item("last_mode_change").Value(Diagnostics_.LastModeChange)
+                    .Item("alerts").Value(alerts)
+                .EndMap();
+        }
+
     private:
         TNewReplicatedTableTracker* const TableTracker_;
 
@@ -855,6 +991,8 @@ public:
         TInstant LastCompletePreloadTime_ = TInstant::Zero();
 
         bool WarmingUp_ = true;
+
+        TReplicaDiagnostics Diagnostics_;
 
         TCounter ReplicaModeSwitchCounter_;
 
@@ -963,6 +1101,8 @@ public:
 
         void OnCheckFailed(const TError& error)
         {
+            Diagnostics_.CurrentError = error.Truncate();
+
             auto oldState = State_;
             ChangeState(/*good*/ false, GetReplicaModeFromState(oldState));
 
@@ -975,6 +1115,8 @@ public:
 
         void OnCheckSucceeded()
         {
+            Diagnostics_.CurrentError = TError();
+
             auto oldState = State_;
             ChangeState(/*good*/ true, GetReplicaModeFromState(oldState));
 
@@ -1113,7 +1255,12 @@ public:
 
         bool IsPreferredSyncReplicaSwitchAllowed(ETableReplicaContentType contentType, TInstant now) const
         {
-            return now - LastPreferredSyncReplicaSwitchTimes_[contentType] >=
+            return now >= GetPreferredSyncReplicaSwitchAllowedAt(contentType);
+        }
+
+        TInstant GetPreferredSyncReplicaSwitchAllowedAt(ETableReplicaContentType contentType) const
+        {
+            return LastPreferredSyncReplicaSwitchTimes_[contentType] +
                 TableTracker_->GetConfig()->PreferredSyncReplicaSwitchCooldown;
         }
 
@@ -1142,27 +1289,36 @@ public:
             CollocationId_ = collocationId;
         }
 
-        TReplicasByState GroupReplicasByTargetState(ETableReplicaContentType contentType)
+        TReplicaList GetTrackedReplicas(std::optional<ETableReplicaContentType> contentType) const
         {
-            TReplicasByState replicasByState;
-            int trackedReplicaCount = 0;
+            TReplicaList replicas;
             for (auto replicaId : ReplicaIds_) {
                 auto* replica = TableTracker_->GetReplica(replicaId);
-                if (replica->ShouldTrack() && contentType == replica->GetContentType()) {
-                    ++trackedReplicaCount;
-                    replicasByState[replica->GetState()].push_back(replica);
+                if (replica->ShouldTrack() && (!contentType || contentType == replica->GetContentType())) {
+                    replicas.push_back(replica);
                 }
             }
 
-            if (trackedReplicaCount == 0) {
-                return replicasByState;
+            return replicas;
+        }
+
+        TReplicasByState GroupReplicasByTargetState(ETableReplicaContentType contentType)
+        {
+            auto trackedReplicas = GetTrackedReplicas(contentType);
+            if (trackedReplicas.empty()) {
+                return {};
+            }
+
+            TReplicasByState replicasByState;
+            for (auto* replica : trackedReplicas) {
+                replicasByState[replica->GetState()].push_back(replica);
             }
 
             i64 minSyncReplicaCount;
             i64 maxSyncReplicaCount;
             std::tie(minSyncReplicaCount, maxSyncReplicaCount) = Options_->GetEffectiveMinMaxReplicaCount(
                 contentType,
-                trackedReplicaCount);
+                std::ssize(trackedReplicas));
 
             // Replicas with larger lag go first.
             Sort(
@@ -1236,6 +1392,95 @@ public:
     };
 
 private:
+    using TTableDiagnostics = NTabletServer::TTableDiagnostics<TReplicatedTable, TReplicaList>;
+
+    struct TTrackedTableOrchidTraits
+    {
+        using TId = TTableId;
+
+        static auto GetBuilder()
+        {
+            return &TNewReplicatedTableTracker::BuildTableOrchid;
+        }
+
+        static const auto& GetMap(const TNewReplicatedTableTracker& owner)
+        {
+            return owner.IdToTable_;
+        }
+    };
+
+    struct TTrackedCollocationOrchidTraits
+    {
+        using TId = TTableCollocationId;
+
+        static auto GetBuilder()
+        {
+            return &TNewReplicatedTableTracker::BuildCollocationOrchid;
+        }
+
+        static const auto& GetMap(const TNewReplicatedTableTracker& owner)
+        {
+            return owner.IdToCollocation_;
+        }
+    };
+
+    template <class TTraits>
+    class TTrackedObjectOrchidService
+        : public TVirtualMapBase
+    {
+    public:
+        explicit TTrackedObjectOrchidService(TWeakPtr<TNewReplicatedTableTracker> owner)
+            : Owner_(std::move(owner))
+        { }
+
+        std::vector<std::string> GetKeys(i64 limit) const override
+        {
+            std::vector<std::string> keys;
+            if (auto owner = Owner_.Lock()) {
+                const auto& map = TTraits::GetMap(*owner);
+
+                keys.reserve(std::min(limit, std::ssize(map)));
+                for (const auto& [id, _] : map) {
+                    if (std::ssize(keys) >= limit) {
+                        break;
+                    }
+
+                    keys.push_back(ToString(id));
+                }
+            }
+
+            return keys;
+        }
+
+        i64 GetSize() const override
+        {
+            if (auto owner = Owner_.Lock()) {
+                return std::ssize(TTraits::GetMap(*owner));
+            }
+
+            return 0;
+        }
+
+        IYPathServicePtr FindItemService(const std::string& key) const override
+        {
+            if (auto owner = Owner_.Lock()) {
+                typename TTraits::TId id;
+                if (!TTraits::TId::FromString(key, &id)) {
+                    return nullptr;
+                }
+
+                if (TTraits::GetMap(*owner).contains(id)) {
+                    return ConvertToNode(BIND(TTraits::GetBuilder(), owner, id));
+                }
+            }
+
+            return nullptr;
+        }
+
+    private:
+        const TWeakPtr<TNewReplicatedTableTracker> Owner_;
+    };
+
     const IReplicatedTableTrackerHostPtr Host_;
 
     const TActionQueuePtr RttThread_;
@@ -1319,6 +1564,8 @@ private:
     TFuture<TReplicaLagTimes> ReplicaLagTimesFuture_ = MakeFuture<TReplicaLagTimes>(TError("No result yet"));
     TErrorOr<TReplicaLagTimes> ReplicaLagTimesOrError_;
 
+    TError ModeChangeError_;
+
 
     void ScheduleTrackerIteration()
     {
@@ -1348,9 +1595,7 @@ private:
             try {
                 DrainActionQueue();
 
-                if (TrackingEnabled_.load() &&
-                    Config_->EnableReplicatedTableTracker)
-                {
+                if (IsTrackingEnabled()) {
                     UpdateReplicaLagTimes();
                     UpdateReplicaStates();
                     UpdateReplicaModes();
@@ -1490,21 +1735,7 @@ private:
                             tableGoodReplicaClusters.insert(replica->GetClusterName());
                         }
 
-                        if (!goodReplicaClusters) {
-                            goodReplicaClusters = tableGoodReplicaClusters;
-                        } else {
-                            auto filterReplicaClusters = [] (auto* result, const auto& mask) {
-                                for (auto it = result->begin(); it != result->end();) {
-                                    auto nextIt = std::next(it);
-                                    if (!mask.contains(*it)) {
-                                        result->erase(it);
-                                    }
-                                    it = nextIt;
-                                }
-                            };
-
-                            filterReplicaClusters(&*goodReplicaClusters, tableGoodReplicaClusters);
-                        }
+                        UpdateCommonReplicaClusters(&goodReplicaClusters, tableGoodReplicaClusters);
                     }
                 }
 
@@ -1597,40 +1828,60 @@ private:
             .With("UpdateCommandCount", commands.size());
 
         if (commands.empty()) {
+            ModeChangeError_ = TError();
             return;
+        }
+
+        std::vector<TTableReplicaId> replicaIds;
+        replicaIds.reserve(commands.size());
+        for (const auto& command : commands) {
+            replicaIds.push_back(command.ReplicaId);
         }
 
         Host_->ApplyChangeReplicaModeCommands(std::move(commands)).Subscribe(BIND(
             &TNewReplicatedTableTracker::OnReplicaModeChangeCommandsApplied,
             MakeStrong(this),
+            std::move(replicaIds),
             std::move(replicaFamiliesWithSwitchInducesByPreferredList))
             .Via(RttInvoker_));
     }
 
     void OnReplicaModeChangeCommandsApplied(
+        const std::vector<TTableReplicaId>& replicaIds,
         const THashSet<TReplicaFamily>& replicaFamiliesWithSwitchInducesByPreferredList,
         const TErrorOr<TApplyChangeReplicaCommandResults>& resultsOrError)
     {
+        if (resultsOrError.IsOK()) {
+            YT_VERIFY(resultsOrError.Value().size() == replicaIds.size());
+        }
+
+        TError modeChangeError(resultsOrError);
         if (!resultsOrError.IsOK()) {
             YT_TLOG_ERROR("Failed to apply change replica mode commands")
                 .With(resultsOrError);
-            return;
-        }
+        } else {
+            std::vector<TError> errors;
+            const auto& results = resultsOrError.Value();
+            for (int index = 0; index < std::ssize(results); ++index) {
+                const auto& commandResultOrError = results[index];
+                if (!commandResultOrError.IsOK()) {
+                    YT_TLOG_ERROR("Failed to apply change replica mode command")
+                        .With("CommandIndex", index)
+                        .With(commandResultOrError);
+                    errors.push_back(TError(commandResultOrError)
+                        .With("replica_id", replicaIds[index]));
+                }
+            }
 
-        const auto& results = resultsOrError.Value();
-
-        bool failed = false;
-        for (int index = 0; index < std::ssize(results); ++index) {
-            const auto& commandResultOrError = results[index];
-            if (!commandResultOrError.IsOK()) {
-                YT_TLOG_ERROR("Failed to apply change replica mode command")
-                    .With("CommandIndex", index)
-                    .With(commandResultOrError);
-                failed = true;
+            if (!errors.empty()) {
+                modeChangeError = TError("Some replica mode changes failed")
+                    .With(std::move(errors));
             }
         }
 
-        if (failed) {
+        ModeChangeError_ = modeChangeError.Truncate();
+
+        if (!modeChangeError.IsOK()) {
             return;
         }
 
@@ -1748,15 +1999,18 @@ private:
                 auto currentMode = GetReplicaModeFromState(replica->GetState());
                 auto targetMode = GetReplicaModeFromState(state);
                 if (currentMode != targetMode) {
-                    result.Commands.push_back(TChangeReplicaModeCommand{
-                        .ReplicaId = replica->GetId(),
-                        .TargetMode = targetMode,
-                    });
-
                     // Look for any replica with mode switched due to any reason except preferred.
-                    if (syncReplicaIds.contains(replica->GetId()) == syncReplicaIdsWithoutPreferred.contains(replica->GetId())) {
+                    bool inducedByPreferredList =
+                        syncReplicaIds.contains(replica->GetId()) !=
+                        syncReplicaIdsWithoutPreferred.contains(replica->GetId());
+
+                    if (!inducedByPreferredList) {
                         result.IsSwitchInducedByPreferredList = false;
                     }
+
+                    result.Commands.push_back(replica->OnModeChangeRequested(
+                        targetMode,
+                        inducedByPreferredList));
 
                     replica->GetReplicaModeSwitchCounter().Increment();
                 }
@@ -1942,7 +2196,7 @@ private:
                 YT_TLOG_DEBUG("Table replica updated")
                     .With(replicaTags);
 
-                it->second.SetMode(data.Mode);
+                it->second.SetMode(data.Mode, data.ModeChangeInitiatedByTracker);
                 it->second.SetEnabled(data.Enabled);
                 it->second.SetTrackingPolicy(data.TrackingEnabled);
                 it->second.SetTablePath(std::move(data.TablePath));
@@ -2050,6 +2304,8 @@ private:
 
     void DoLoadFromSnapshot(TReplicatedTableTrackerSnapshot snapshot)
     {
+        ModeChangeError_ = TError();
+
         IdToTable_.clear();
         IdToReplica_.clear();
         IdToCollocation_.clear();
@@ -2097,29 +2353,345 @@ private:
         return Host_->AlwaysUseNewReplicatedTableTracker() || config->UseNewReplicatedTableTracker;
     }
 
+    bool IsTrackingEnabled() const
+    {
+        return Initialized_.load() &&
+            TrackingEnabled_.load() &&
+            UseNewReplicatedTableTracker(Config_) &&
+            Config_->EnableReplicatedTableTracker;
+    }
+
     IYPathServicePtr GetOrchidService() const override
     {
         return OrchidService_;
     }
 
+    static void UpdateCommonReplicaClusters(
+        std::optional<THashSet<std::string>>* commonClusters,
+        const THashSet<std::string>& clusters)
+    {
+        if (!*commonClusters) {
+            *commonClusters = clusters;
+            return;
+        }
+
+        auto& result = **commonClusters;
+        for (auto it = result.begin(); it != result.end();) {
+            auto nextIt = std::next(it);
+            if (!clusters.contains(*it)) {
+                result.erase(it);
+            }
+            it = nextIt;
+        }
+    }
+
+    TTableDiagnostics CollectTableDiagnostics(const TReplicatedTable& table) const
+    {
+        TTableDiagnostics result{ .Table = &table };
+        if (!table.GetOptions()->EnableReplicatedTableTracker) {
+            return result;
+        }
+
+        // NB: Ordinary replicated tables always have a data family. Chaos tables may be queue-only.
+        if (TypeFromId(table.GetId()) == EObjectType::ReplicatedTable) {
+            result.ReplicaFamilies[ETableReplicaContentType::Data].emplace();
+        }
+
+        result.TrackedReplicas = table.GetTrackedReplicas(/*contentType*/ std::nullopt);
+        for (auto* replica : result.TrackedReplicas) {
+            auto& family = result.ReplicaFamilies[replica->GetContentType()];
+            if (!family) {
+                family.emplace();
+            }
+
+            family->Clusters.insert(replica->GetClusterName());
+            ++family->TrackedReplicaCount;
+
+            if (IsReplicaStateGood(replica->GetState())) {
+                family->GoodClusters.insert(replica->GetClusterName());
+                ++family->GoodReplicaCount;
+            }
+        }
+
+        return result;
+    }
+
+    std::vector<TTableDiagnostics> CollectCollocationDiagnostics(TTableCollocationId collocationId) const
+    {
+        const auto& collocation = GetOrCrash(IdToCollocation_, collocationId);
+
+        std::vector<TTableDiagnostics> tables;
+        tables.reserve(collocation.TableIds.size());
+        for (auto tableId : collocation.TableIds) {
+            if (auto it = IdToTable_.find(tableId); it != IdToTable_.end()) {
+                tables.push_back(CollectTableDiagnostics(it->second));
+            }
+        }
+
+        SortBy(tables, [] (const auto& diagnostics) { return diagnostics.Table->GetId(); });
+
+        return tables;
+    }
+
+    std::vector<TError> ConstructCollocationAlerts(
+        TTableCollocationId collocationId,
+        const std::vector<TTableDiagnostics>& tables) const
+    {
+        if (!IsTrackingEnabled() || tables.empty()) {
+            return {};
+        }
+
+        auto* referenceTable = tables.front().Table;
+        auto preferredClusters = referenceTable->GetPreferredSyncReplicaClusters();
+        auto trackingEnabled = referenceTable->GetOptions()->EnableReplicatedTableTracker;
+
+        std::vector<TTableId> preferredClustersMismatchTableIds;
+        std::vector<TTableId> trackingEnablementMismatchTableIds;
+        for (const auto& diagnostics : tables) {
+            auto* table = diagnostics.Table;
+            if (table->GetPreferredSyncReplicaClusters() != preferredClusters) {
+                preferredClustersMismatchTableIds.push_back(table->GetId());
+            }
+            if (table->GetOptions()->EnableReplicatedTableTracker != trackingEnabled) {
+                trackingEnablementMismatchTableIds.push_back(table->GetId());
+            }
+        }
+
+        std::vector<TError> alerts;
+        if (!preferredClustersMismatchTableIds.empty()) {
+            alerts.push_back(TError("Collocated tables have different effective preferred sync replica clusters")
+                .With("collocation_id", collocationId)
+                .With("reference_table_id", referenceTable->GetId())
+                .With("reference_preferred_sync_replica_clusters", preferredClusters)
+                .With("mismatching_table_ids", preferredClustersMismatchTableIds));
+        }
+        if (!trackingEnablementMismatchTableIds.empty()) {
+            alerts.push_back(TError("Collocated tables have different replicated table tracker enablement")
+                .With("collocation_id", collocationId)
+                .With("reference_table_id", referenceTable->GetId())
+                .With("reference_tracking_enabled", trackingEnabled)
+                .With("mismatching_table_ids", trackingEnablementMismatchTableIds));
+        }
+
+        for (auto contentType : TEnumTraits<ETableReplicaContentType>::GetDomainValues()) {
+            THashSet<std::string> clusters;
+            std::optional<THashSet<std::string>> commonGoodClusters;
+            std::vector<TTableId> participatingTableIds;
+            for (const auto& diagnostics : tables) {
+                const auto& family = diagnostics.ReplicaFamilies[contentType];
+                if (!family) {
+                    continue;
+                }
+
+                clusters.insert(family->Clusters.begin(), family->Clusters.end());
+                if (family->TrackedReplicaCount > 0) {
+                    UpdateCommonReplicaClusters(&commonGoodClusters, family->GoodClusters);
+                    participatingTableIds.push_back(diagnostics.Table->GetId());
+                }
+            }
+
+            if (participatingTableIds.size() > 1 && commonGoodClusters->empty()) {
+                alerts.push_back(TError("Collocated tables have no common healthy replica cluster")
+                    .With("collocation_id", collocationId)
+                    .With("content_type", contentType)
+                    .With("table_ids", participatingTableIds));
+            }
+
+            for (const auto& cluster : clusters) {
+                std::vector<TTableId> missingTableIds;
+                for (const auto& diagnostics : tables) {
+                    const auto& family = diagnostics.ReplicaFamilies[contentType];
+                    if (family && !family->Clusters.contains(cluster)) {
+                        missingTableIds.push_back(diagnostics.Table->GetId());
+                    }
+                }
+
+                if (!missingTableIds.empty()) {
+                    alerts.push_back(TError(
+                        "Replica cluster does not cover all participating collocated tables")
+                        .With("collocation_id", collocationId)
+                        .With("content_type", contentType)
+                        .With("cluster_name", cluster)
+                        .With("missing_table_ids", missingTableIds));
+                }
+            }
+        }
+
+        return alerts;
+    }
+
+    std::vector<TError> ConstructTableAlerts(const TTableDiagnostics& diagnostics) const
+    {
+        const auto& table = *diagnostics.Table;
+        if (!IsTrackingEnabled() || !table.GetOptions()->EnableReplicatedTableTracker) {
+            return {};
+        }
+
+        std::vector<TError> alerts;
+
+        if (diagnostics.TrackedReplicas.empty()) {
+            alerts.push_back(TError("Replicated table tracker is enabled but the table has no tracked replicas")
+                .With("table_id", table.GetId()));
+        }
+
+        auto preferredClusters = table.GetPreferredSyncReplicaClusters();
+        for (auto contentType : TEnumTraits<ETableReplicaContentType>::GetDomainValues()) {
+            const auto& family = diagnostics.ReplicaFamilies[contentType];
+            if (!family) {
+                continue;
+            }
+
+            if (family->TrackedReplicaCount > 0) {
+                auto minCount = std::get<0>(table.GetOptions()->GetEffectiveMinMaxReplicaCount(
+                    contentType,
+                    family->TrackedReplicaCount));
+                if (minCount > family->TrackedReplicaCount) {
+                    alerts.push_back(TError("Too few tracked replicas to satisfy the minimum sync replica count")
+                        .With("table_id", table.GetId())
+                        .With("content_type", contentType)
+                        .With("min_sync_replica_count", minCount)
+                        .With("tracked_replica_count", family->TrackedReplicaCount));
+                } else if (minCount > family->GoodReplicaCount) {
+                    alerts.push_back(TError("Too few healthy replicas to satisfy the minimum sync replica count")
+                        .With("table_id", table.GetId())
+                        .With("content_type", contentType)
+                        .With("min_sync_replica_count", minCount)
+                        .With("healthy_replica_count", family->GoodReplicaCount));
+                }
+            }
+
+            std::vector<std::string> clustersWithoutActiveReplicas;
+            clustersWithoutActiveReplicas.reserve(preferredClusters.size());
+            for (const auto& cluster : preferredClusters) {
+                if (!family->Clusters.contains(cluster)) {
+                    clustersWithoutActiveReplicas.push_back(cluster);
+                }
+            }
+
+            if (!clustersWithoutActiveReplicas.empty()) {
+                alerts.push_back(TError("Preferred sync replica clusters have no active replicas")
+                    .With("table_id", table.GetId())
+                    .With("content_type", contentType)
+                    .With("preferred_sync_replica_clusters", preferredClusters)
+                    .With("clusters_without_active_replicas", clustersWithoutActiveReplicas));
+            }
+        }
+
+        return alerts;
+    }
+
+    std::vector<TError> ConstructTrackerAlerts() const
+    {
+        if (!IsTrackingEnabled()) {
+            return {};
+        }
+
+        std::vector<TError> alerts;
+
+        if (!ReplicaLagTimesOrError_.IsOK()) {
+            alerts.push_back(TError("Failed to refresh replica lag times")
+                .With(TError(ReplicaLagTimesOrError_).Truncate()));
+        }
+        if (!ModeChangeError_.IsOK()) {
+            alerts.push_back(TError("Failed to apply replica mode changes")
+                .With(ModeChangeError_));
+        }
+
+        return alerts;
+    }
+
+    void BuildTableOrchid(TTableId tableId, IYsonConsumer* consumer) const
+    {
+        const auto& table = GetOrCrash(IdToTable_, tableId);
+
+        auto collocationId = table.GetCollocationId();
+        auto tables = collocationId == NullObjectId
+            ? std::vector<TTableDiagnostics>{CollectTableDiagnostics(table)}
+            : CollectCollocationDiagnostics(collocationId);
+
+        auto it = std::find_if(tables.begin(), tables.end(), [&] (const auto& diagnostics) {
+            return diagnostics.Table->GetId() == tableId;
+        });
+        YT_VERIFY(it != tables.end());
+        const auto& diagnostics = *it;
+
+        auto alerts = ConstructTableAlerts(diagnostics);
+        if (collocationId != NullObjectId) {
+            auto collocationAlerts = ConstructCollocationAlerts(collocationId, tables);
+            alerts.insert(alerts.end(), collocationAlerts.begin(), collocationAlerts.end());
+        }
+
+        BuildYsonFluently(consumer)
+            .BeginMap()
+                .Item("options").Value(table.GetOptions())
+                .Item("collocation_id").Value(collocationId)
+                .Item("tracked_replicas").DoMap([&] (TFluentMap fluent) {
+                    for (auto* replica : diagnostics.TrackedReplicas) {
+                        auto replicaAlerts = replica->GetReplicaAlerts();
+                        fluent.Item(ToString(replica->GetId())).Do([&] (TFluentAny fluent) {
+                            replica->BuildOrchid(fluent.GetConsumer(), replicaAlerts);
+                        });
+
+                        alerts.insert(alerts.end(), replicaAlerts.begin(), replicaAlerts.end());
+                    }
+                })
+                .Item("effective_preferred_sync_replica_clusters").Value(table.GetPreferredSyncReplicaClusters())
+                .Item("preferred_sync_replica_switch").DoMap([&] (TFluentMap fluent) {
+                    auto now = TInstant::Now();
+                    for (auto contentType : TEnumTraits<ETableReplicaContentType>::GetDomainValues()) {
+                        const auto& family = diagnostics.ReplicaFamilies[contentType];
+                        if (!family || family->TrackedReplicaCount == 0) {
+                            continue;
+                        }
+
+                        fluent.Item(FormatEnum(contentType)).BeginMap()
+                            .Item("cooldown_active").Value(
+                                !table.IsPreferredSyncReplicaSwitchAllowed(contentType, now))
+                            .Item("allowed_at").Value(
+                                table.GetPreferredSyncReplicaSwitchAllowedAt(contentType))
+                        .EndMap();
+                    }
+                })
+                .Item("alerts").Value(alerts)
+            .EndMap();
+    }
+
+    void BuildCollocationOrchid(TTableCollocationId collocationId, IYsonConsumer* consumer) const
+    {
+        const auto& collocation = GetOrCrash(IdToCollocation_, collocationId);
+        auto tables = CollectCollocationDiagnostics(collocationId);
+
+        BuildYsonFluently(consumer)
+            .BeginMap()
+                .Item("table_ids").Value(collocation.TableIds)
+                .Item("options").Value(collocation.Options)
+                .Item("alerts").Value(ConstructCollocationAlerts(collocationId, tables))
+            .EndMap();
+    }
+
     ICompositeMapServicePtr CreateOrchidService()
     {
         return CreateCompositeMapService()
-            ->AddAttribute(EInternedAttributeKey::Opaque, BIND([] (IYsonConsumer* consumer) {
-                    BuildYsonFluently(consumer)
-                        .Value(true);
-                }))
-            ->AddChild("internal", IYPathService::FromMethod(
-                &TNewReplicatedTableTracker::BuildInternalOrchid,
+            ->SetOpaque(true)
+            ->AddChild("tracker", IYPathService::FromMethod(&TNewReplicatedTableTracker::BuildTrackerOrchid,
+                MakeWeak(this))
+                ->Via(RttInvoker_))
+            ->AddChild("tables", New<TTrackedObjectOrchidService<TTrackedTableOrchidTraits>>(
+                MakeWeak(this))
+                ->Via(RttInvoker_))
+            ->AddChild("collocations", New<TTrackedObjectOrchidService<TTrackedCollocationOrchidTraits>>(
                 MakeWeak(this))
                 ->Via(RttInvoker_));
     }
 
-    void BuildInternalOrchid(IYsonConsumer* consumer) const
+    void BuildTrackerOrchid(IYsonConsumer* consumer) const
     {
         BuildYsonFluently(consumer)
             .BeginMap()
+                .Item("leading").Value(TrackingEnabled_.load())
                 .Item("iteration_count").Value(IterationCount_)
+                .Item("tracking_enabled").Value(IsTrackingEnabled())
+                .Item("alerts").Value(ConstructTrackerAlerts())
             .EndMap();
     }
 };

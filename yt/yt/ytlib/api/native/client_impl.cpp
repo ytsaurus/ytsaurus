@@ -20,6 +20,8 @@
 
 #include <yt/yt/ytlib/cell_master_client/cell_directory.h>
 
+#include <yt/yt/ytlib/chaos_client/master_cache_channel.h>
+
 #include <yt/yt/ytlib/chunk_client/chunk_service_proxy.h>
 
 #include <yt/yt/ytlib/api/native/tablet_helpers.h>
@@ -187,6 +189,10 @@ TClient::TClient(
     TransactionManager_ = New<TTransactionManager>(
         Connection_,
         Options_.GetAuthenticatedUser());
+
+    if (const auto& chaosCacheConfig = Connection_->GetStaticConfig()->ReplicationCardCache) {
+        ChaosCacheChannel_ = NChaosClient::CreateChaosCacheChannel(Connection_, chaosCacheConfig);
+    }
 }
 
 NApi::IConnectionPtr TClient::GetConnection()

@@ -92,6 +92,40 @@ struct TFairShareUpdateResult
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TError CheckStaticConfigOptions(
+    const std::string& treeId,
+    const TStrategyTreeConfigPtr& runtimeConfig,
+    const TStrategyTreeConfigPtr& configuredConfig)
+{
+    std::vector<TError> errors;
+
+    auto checkOption = [&] (TStringBuf option, const auto& runtimeValue, const auto& configuredValue) {
+        if (runtimeValue != configuredValue) {
+            errors.push_back(TError("Static pool tree config option %Qv cannot be changed dynamically", option)
+                .With("option", option)
+                .With("runtime_value", runtimeValue)
+                .With("configured_value", configuredValue));
+        }
+    };
+
+    checkOption("policy_kind", runtimeConfig->PolicyKind, configuredConfig->PolicyKind);
+    checkOption(
+        "gpu_scheduling_policy/mode",
+        runtimeConfig->GpuSchedulingPolicy->Mode,
+        configuredConfig->GpuSchedulingPolicy->Mode);
+    checkOption(
+        "gpu_scheduling_policy/full_host_allocation_gpu_demand",
+        runtimeConfig->GpuSchedulingPolicy->FullHostAllocationGpuDemand,
+        configuredConfig->GpuSchedulingPolicy->FullHostAllocationGpuDemand);
+
+    return errors.empty()
+        ? TError()
+        : TError("Static config options of pool tree %Qv differ from their runtime values", treeId)
+            .With(std::move(errors));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 class TResourceDistributionAccumulator
 {
 public:
@@ -396,7 +430,22 @@ public:
             ESchedulerAlertType::UnrecognizedPoolTreeConfigOptions,
             unrecognizedConfgOptionsError);
 
-        auto configNode = ConvertToNode(config);
+        auto staticConfigOptionsError = CheckStaticConfigOptions(TreeId_, Config_, config);
+        Host_->SetSchedulerTreeAlert(
+            TreeId_,
+            ESchedulerAlertType::StaticPoolTreeConfigMismatch,
+            staticConfigOptionsError);
+
+        auto effectiveConfig = config;
+        if (!staticConfigOptionsError.IsOK()) {
+            effectiveConfig = CloneYsonStruct(config);
+            effectiveConfig->PolicyKind = Config_->PolicyKind;
+            effectiveConfig->GpuSchedulingPolicy->Mode = Config_->GpuSchedulingPolicy->Mode;
+            effectiveConfig->GpuSchedulingPolicy->FullHostAllocationGpuDemand =
+                Config_->GpuSchedulingPolicy->FullHostAllocationGpuDemand;
+        }
+
+        auto configNode = ConvertToNode(effectiveConfig);
         if (AreNodesEqual(configNode, ConfigNode_)) {
             // Offload destroying config node.
             StrategyHost_->GetBackgroundInvoker()->Invoke(BIND([configNode = std::move(configNode)] { }));
@@ -405,7 +454,7 @@ public:
 
         auto oldConfig = Config_;
 
-        Config_ = config;
+        Config_ = std::move(effectiveConfig);
         ConfigNode_ = std::move(configNode);
         RootElement_->UpdateTreeConfig(Config_);
         ResourceTree_->UpdateConfig(Config_);

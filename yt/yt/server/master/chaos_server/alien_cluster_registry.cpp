@@ -3,6 +3,7 @@
 #include <yt/yt/server/master/cell_master/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NChaosServer {
 
@@ -44,10 +45,12 @@ void TAlienClusterRegistry::Clear()
 
 void TAlienClusterRegistry::RegisterMetadata(auto&& registrar)
 {
-    registrar.template PropertyField<1, &TThis::GetIndexToName, &TThis::SetIndexToName>("IndexToName_")();
+    registrar.PropertyField(
+        /*tag*/ 1,
+        "IndexToName_",
+        &TThis::GetIndexToName,
+        &TThis::SetIndexToName)();
 }
-
-PHOENIX_DEFINE_TYPE(TAlienClusterRegistry);
 
 const std::vector<std::string>& TAlienClusterRegistry::GetIndexToName() const
 {
@@ -62,6 +65,9 @@ void TAlienClusterRegistry::SetIndexToName(std::vector<std::string> indexToName)
         YT_VERIFY(NameToIndex_.emplace(IndexToName_[alienClusterIndex], alienClusterIndex).second);
     }
 }
+
+PHOENIX_DEFINE_TYPE(TAlienClusterRegistry);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TAlienClusterRegistry);
 
 ////////////////////////////////////////////////////////////////////////////////
 

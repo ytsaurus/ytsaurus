@@ -87,7 +87,7 @@ int main(int argc, char** argv)
         }
 
         auto codec = ParseCompressionCodec(codecString);
-        auto engine = CreateLogSliceEngine(codec, logFileName);
+        auto engine = CreateLogSliceEngine(logFileName, codec);
         TFile file(logFileName, OpenExisting | RdOnly);
 
         if (infoMode) {

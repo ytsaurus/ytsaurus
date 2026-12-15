@@ -17,6 +17,7 @@ PEERDIR(
     yt/yql/providers/yt/codec
     yt/yql/providers/yt/gateway/lib
     yt/yql/providers/yt/lib/yson_helpers
+    yt/yql/providers/yt/lib/yt_rpc_helpers
     yt/yql/providers/yt/provider
 )
 

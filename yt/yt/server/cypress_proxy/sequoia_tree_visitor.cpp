@@ -69,7 +69,8 @@ void TraverseSequoiaTree(
 {
     const auto& children = GetOrCrash(nodeIdToChildren, rootId);
     for (const auto& child : children) {
-        if (!visitor->ShouldVisit(child)) {
+        // If read access is denied, the child's ID is absent from nodeIdToChildren.
+        if (!nodeIdToChildren.contains(child.ChildId) || !visitor->ShouldVisit(child)) {
             continue;
         }
         visitor->OnNodeEntered(child);
@@ -148,13 +149,17 @@ private:
                 return; // Omit the node.
             }
 
-            if (CalculateOpaqueness_ && IsSequoiaCompositeNodeType(nodeType)) {
+            if (CalculateOpaqueness_) {
                 auto opaque = OpaqueNodeIds_->contains(nodeId);
                 attributes->Set(EInternedAttributeKey::Opaque.Unintern(), opaque);
             }
 
             maybeWriteKey();
             WriteAttributeDictionary(Consumer_, *attributes, AttributeFilter_, /*stable*/ true);
+        } else if (IsScalarType(nodeType) &&
+            std::holds_alternative<TMissingNodeTag>(GetOrCrash(*NodesWithAttributes_, nodeId)))
+        {
+            return; // Omit the missing scalar before writing its key.
         }
 
         maybeWriteKey();

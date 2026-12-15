@@ -41,7 +41,7 @@
 #define USE_PARQUET 0
 #define USE_ORC 0
 #define USE_ARROW 0
-#define USE_PROTOBUF 0
+#define USE_PROTOBUF 1
 #define USE_MSGPACK 1
 #define USE_ICU 1
 #define USE_MYSQL 0

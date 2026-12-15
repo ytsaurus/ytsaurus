@@ -69,8 +69,8 @@
 #include <Common/StringUtils.h>
 #include <Common/ThreadStatus.h>
 
-#include <Interpreters/ProcessList.h>
 #include <Interpreters/ExternalDictionariesLoader.h>
+#include <Interpreters/ProcessList.h>
 
 #include <IO/HTTPCommon.h>
 
@@ -368,6 +368,9 @@ public:
 
         auto config = CloneYsonStruct(Config_);
         config->QuerySettings = dynamicConfig->QuerySettings;
+        if (dynamicConfig->ExportedErrorCodes) {
+            config->ExportedErrorCodes = *dynamicConfig->ExportedErrorCodes;
+        }
         EffectiveConfig_.Store(std::move(config));
     }
 
@@ -1519,8 +1522,8 @@ private:
             GetRootClient(),
             SystemLogTableExporterActionQueue_->GetInvoker());
         RegisterDataTypeBoolean();
-        RegisterDataTypeTimestamp();
-        RegisterTzDataTypes();
+        // TODO(ivanzhukov): resurrect for custom tz functions
+        // RegisterTzDataTypes();
     }
 };
 

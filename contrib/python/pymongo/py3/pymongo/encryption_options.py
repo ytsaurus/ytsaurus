@@ -19,9 +19,7 @@
 
 from __future__ import annotations
 
-import warnings
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Optional, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from pymongo.uri_parser_shared import _parse_kms_tls_options
 
@@ -35,10 +33,19 @@ try:
 except ImportError:
     _HAVE_PYMONGOCRYPT = False
 from bson import int64
+from pymongo._kms_connect_shared import (  # noqa: F401
+    AsyncHTTPProxyKMSConnect,
+    AsyncKMSConnectCallback,
+    HTTPProxyKMSConnect,
+    KMSConnectCallback,
+    KMSConnectContext,  # noqa: TC001
+)
 from pymongo.common import check_for_min_version, validate_is_mapping
 from pymongo.errors import ConfigurationError
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
     from pymongo.pyopenssl_context import SSLContext
     from pymongo.typings import _AgnosticMongoClient
 
@@ -62,19 +69,20 @@ class AutoEncryptionOpts:
         self,
         kms_providers: Mapping[str, Any],
         key_vault_namespace: str,
-        key_vault_client: Optional[_AgnosticMongoClient] = None,
-        schema_map: Optional[Mapping[str, Any]] = None,
+        key_vault_client: _AgnosticMongoClient | None = None,
+        schema_map: Mapping[str, Any] | None = None,
         bypass_auto_encryption: bool = False,
         mongocryptd_uri: str = "mongodb://localhost:27020",
         mongocryptd_bypass_spawn: bool = False,
         mongocryptd_spawn_path: str = "mongocryptd",
-        mongocryptd_spawn_args: Optional[list[str]] = None,
-        kms_tls_options: Optional[Mapping[str, Any]] = None,
-        crypt_shared_lib_path: Optional[str] = None,
+        mongocryptd_spawn_args: list[str] | None = None,
+        kms_tls_options: Mapping[str, Any] | None = None,
+        crypt_shared_lib_path: str | None = None,
         crypt_shared_lib_required: bool = False,
         bypass_query_analysis: bool = False,
-        encrypted_fields_map: Optional[Mapping[str, Any]] = None,
-        key_expiration_ms: Optional[int] = None,
+        encrypted_fields_map: Mapping[str, Any] | None = None,
+        key_expiration_ms: int | None = None,
+        kms_connect_callback: Callable[[KMSConnectContext], Any] | None = None,
     ) -> None:
         """Options to configure automatic client-side field level encryption.
 
@@ -88,9 +96,12 @@ class AutoEncryptionOpts:
         users. To configure automatic *decryption* without automatic
         *encryption* set ``bypass_auto_encryption=True``. Explicit
         encryption and explicit decryption is also supported for all users
-        with the :class:`~pymongo.asynchronous.encryption.AsyncClientEncryption` and :class:`~pymongo.encryption.ClientEncryption` classes.
+        with the :class:`~pymongo.asynchronous.encryption.AsyncClientEncryption` and
+        :class:`~pymongo.encryption.ClientEncryption` classes.
 
-        See `client-side field level encryption <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/security/in-use-encryption/#client-side-field-level-encryption>`_ for an example.
+        See `client-side field level encryption
+        <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/security/in-use-encryption/#client-side-field-level-encryption>`_
+        for an example.
 
         :param kms_providers: Map of KMS provider options. The `kms_providers`
             map values differ by provider:
@@ -124,8 +135,8 @@ class AutoEncryptionOpts:
             For example, to configure multiple local KMS providers::
 
               kms_providers = {
-                  "local": {"key": local_kek1},        # Unnamed KMS provider.
-                  "local:myname": {"key": local_kek2}, # Named KMS provider with name "myname".
+                  "local": {"key": local_kek1},  # Unnamed KMS provider.
+                  "local:myname": {"key": local_kek2},  # Named KMS provider with name "myname".
               }
 
         :param key_vault_namespace: The namespace for the key vault collection.
@@ -172,10 +183,11 @@ class AutoEncryptionOpts:
         :param kms_tls_options:  A map of KMS provider names to TLS
             options to use when creating secure connections to KMS providers.
             Accepts the same TLS options as
-            :class:`pymongo.mongo_client.AsyncMongoClient` and :class:`pymongo.mongo_client.MongoClient`. For example, to
+            :class:`pymongo.mongo_client.AsyncMongoClient` and
+            :class:`pymongo.mongo_client.MongoClient`. For example, to
             override the system default CA file::
 
-              kms_tls_options={'kmip': {'tlsCAFile': certifi.where()}}
+              kms_tls_options = {"kmip": {"tlsCAFile": certifi.where()}}
 
             Or to supply a client certificate::
 
@@ -197,13 +209,15 @@ class AutoEncryptionOpts:
                       "fields": [
                           {
                               "path": "firstName",
-                              "keyId": Binary.from_uuid(UUID('00000000-0000-0000-0000-000000000000')),
+                              "keyId": Binary.from_uuid(
+                                  UUID('00000000-0000-0000-0000-000000000000')),
                               "bsonType": "string",
                               "queries": {"queryType": "equality"}
                           },
                           {
                               "path": "ssn",
-                              "keyId": Binary.from_uuid(UUID('04104104-1041-0410-4104-104104104104')),
+                              "keyId": Binary.from_uuid(
+                                  UUID('04104104-1041-0410-4104-104104104104')),
                               "bsonType": "string"
                           }
                       ]
@@ -212,7 +226,18 @@ class AutoEncryptionOpts:
         :param key_expiration_ms: The cache expiration time for data encryption keys.
             Defaults to ``None`` which defers to libmongocrypt's default which is currently 60000.
             Set to 0 to disable key expiration.
+        :param kms_connect_callback: A callable that opens the connection to a
+            KMS host, used to route KMS requests through an HTTP proxy. It
+            receives a :class:`KMSConnectContext` and returns a connected,
+            unwrapped :class:`socket.socket`, over which the driver performs
+            the KMS TLS handshake. Must be a coroutine function for
+            :class:`~pymongo.asynchronous.mongo_client.AsyncMongoClient` and a
+            regular function for
+            :class:`~pymongo.synchronous.mongo_client.MongoClient`. Defaults
+            to ``None``, meaning the driver connects to KMS hosts directly.
 
+        .. versionchanged:: 4.19
+           Added the `kms_connect_callback` parameter.
         .. versionchanged:: 4.12
            Added the `key_expiration_ms` parameter.
         .. versionchanged:: 4.2
@@ -255,10 +280,15 @@ class AutoEncryptionOpts:
             self._mongocryptd_spawn_args.append("--idleShutdownTimeoutSecs=60")
         # Maps KMS provider name to a SSLContext.
         self._kms_tls_options = kms_tls_options
-        self._sync_kms_ssl_contexts: Optional[dict[str, SSLContext]] = None
-        self._async_kms_ssl_contexts: Optional[dict[str, SSLContext]] = None
+        self._sync_kms_ssl_contexts: dict[str, SSLContext] | None = None
+        self._async_kms_ssl_contexts: dict[str, SSLContext] | None = None
         self._bypass_query_analysis = bypass_query_analysis
         self._key_expiration_ms = key_expiration_ms
+        if kms_connect_callback is not None and not callable(kms_connect_callback):
+            raise TypeError(
+                f"kms_connect_callback must be callable, not {type(kms_connect_callback)}"
+            )
+        self._kms_connect_callback = kms_connect_callback
 
     def _kms_ssl_contexts(self, is_sync: bool) -> dict[str, SSLContext]:
         if is_sync:
@@ -276,11 +306,11 @@ class RangeOpts:
 
     def __init__(
         self,
-        sparsity: Optional[int] = None,
-        trim_factor: Optional[int] = None,
-        min: Optional[Any] = None,
-        max: Optional[Any] = None,
-        precision: Optional[int] = None,
+        sparsity: int | None = None,
+        trim_factor: int | None = None,
+        min: Any | None = None,
+        max: Any | None = None,
+        precision: int | None = None,
     ) -> None:
         """Options to configure encrypted queries using the range algorithm.
 
@@ -300,17 +330,17 @@ class RangeOpts:
 
     @property
     def document(self) -> dict[str, Any]:
-        doc = {}
-        for k, v in [
-            ("sparsity", int64.Int64(self.sparsity) if self.sparsity else None),
-            ("trimFactor", self.trim_factor),
-            ("precision", self.precision),
-            ("min", self.min),
-            ("max", self.max),
-        ]:
-            if v is not None:
-                doc[k] = v
-        return doc
+        return {
+            k: v
+            for k, v in [
+                ("sparsity", int64.Int64(self.sparsity) if self.sparsity else None),
+                ("trimFactor", self.trim_factor),
+                ("precision", self.precision),
+                ("min", self.min),
+                ("max", self.max),
+            ]
+            if v is not None
+        }
 
 
 class StringOpts:
@@ -318,11 +348,11 @@ class StringOpts:
 
     def __init__(
         self,
-        substring: Optional[SubstringOpts] = None,
-        prefix: Optional[PrefixOpts] = None,
-        suffix: Optional[SuffixOpts] = None,
-        case_sensitive: Optional[bool] = None,
-        diacritic_sensitive: Optional[bool] = None,
+        substring: SubstringOpts | None = None,
+        prefix: PrefixOpts | None = None,
+        suffix: SuffixOpts | None = None,
+        case_sensitive: bool | None = None,
+        diacritic_sensitive: bool | None = None,
     ) -> None:
         """Options to configure encrypted queries using the string algorithm.
 
@@ -333,7 +363,6 @@ class StringOpts:
         :param diacritic_sensitive: Whether string indexes for this field are diacritic sensitive.
 
         .. versionadded:: 4.18
-           ``StringOpts`` replaces ``TextOpts``, which is deprecated.
         """
         self.substring = substring
         self.prefix = prefix
@@ -343,17 +372,17 @@ class StringOpts:
 
     @property
     def document(self) -> dict[str, Any]:
-        doc = {}
-        for k, v in [
-            ("substring", self.substring),
-            ("prefix", self.prefix),
-            ("suffix", self.suffix),
-            ("caseSensitive", self.case_sensitive),
-            ("diacriticSensitive", self.diacritic_sensitive),
-        ]:
-            if v is not None:
-                doc[k] = v
-        return doc
+        return {
+            k: v
+            for k, v in [
+                ("substring", self.substring),
+                ("prefix", self.prefix),
+                ("suffix", self.suffix),
+                ("caseSensitive", self.case_sensitive),
+                ("diacriticSensitive", self.diacritic_sensitive),
+            ]
+            if v is not None
+        }
 
 
 class SubstringOpts(TypedDict):
@@ -364,9 +393,11 @@ class SubstringOpts(TypedDict):
 
     # strMaxLength is the maximum allowed length to insert. Inserting longer strings will error.
     strMaxLength: int
-    # strMinQueryLength is the minimum allowed query length. Querying with a shorter string will error.
+    # strMinQueryLength is the minimum allowed query length. Querying with a shorter string will
+    # error.
     strMinQueryLength: int
-    # strMaxQueryLength is the maximum allowed query length. Querying with a longer string will error.
+    # strMaxQueryLength is the maximum allowed query length. Querying with a longer string will
+    # error.
     strMaxQueryLength: int
 
 
@@ -376,9 +407,11 @@ class PrefixOpts(TypedDict):
     .. versionadded:: 4.15
     """
 
-    # strMinQueryLength is the minimum allowed query length. Querying with a shorter string will error.
+    # strMinQueryLength is the minimum allowed query length. Querying with a shorter string will
+    # error.
     strMinQueryLength: int
-    # strMaxQueryLength is the maximum allowed query length. Querying with a longer string will error.
+    # strMaxQueryLength is the maximum allowed query length. Querying with a longer string will
+    # error.
     strMaxQueryLength: int
 
 
@@ -388,33 +421,9 @@ class SuffixOpts(TypedDict):
     .. versionadded:: 4.15
     """
 
-    # strMinQueryLength is the minimum allowed query length. Querying with a shorter string will error.
+    # strMinQueryLength is the minimum allowed query length. Querying with a shorter string will
+    # error.
     strMinQueryLength: int
-    # strMaxQueryLength is the maximum allowed query length. Querying with a longer string will error.
+    # strMaxQueryLength is the maximum allowed query length. Querying with a longer string will
+    # error.
     strMaxQueryLength: int
-
-
-class TextOpts(StringOpts):
-    """**DEPRECATED** Options to configure encrypted queries using the text algorithm.
-
-    .. note:: ``TextOpts`` is deprecated. Use :class:`StringOpts` instead.
-       ``TextOpts`` corresponds to the ``text_opts`` parameter of
-       :meth:`~pymongo.encryption.ClientEncryption.encrypt`, which pymongocrypt
-       added in 1.16 and renamed to ``string_opts`` in 1.19. Passing
-       ``TextOpts`` as ``text_opts`` therefore only works with pymongocrypt
-       1.16 through 1.18; with pymongocrypt 1.19 or later, pass
-       :class:`StringOpts` as ``string_opts``.
-
-    .. versionadded:: 4.15
-
-    .. versionchanged:: 4.18
-       Deprecated in favor of :class:`StringOpts`.
-    """
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        warnings.warn(
-            "TextOpts is deprecated. Use StringOpts instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        super().__init__(*args, **kwargs)

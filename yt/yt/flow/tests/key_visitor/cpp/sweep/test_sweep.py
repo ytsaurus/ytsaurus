@@ -86,8 +86,8 @@ class Test(KeyVisitorTestBase):
             binary_path=pipeline_binary("pipeline_external"),
             pipeline_binary_args={"--config": path},
         ):
-            wait(lambda: self.max_visit_index_per_key().get("data_old", 0) >= 100, timeout=180)
-            assert {key for key in self.max_visit_index_per_key() if key.startswith("data_")} == {"data_old"}
+            wait(lambda: {"data_old", "data_equal"} <= self.max_visit_index_per_key().keys(), timeout=180)
+            assert "data_later" not in self.max_visit_index_per_key()
             self.send_keys([("clock", "1970-01-01T00:03:20Z")])
             expected = {"data_old", "data_equal", "data_later"}
             wait(

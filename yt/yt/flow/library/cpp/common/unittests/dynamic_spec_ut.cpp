@@ -12,6 +12,8 @@
 #include <yt/yt/core/ytree/fluent.h>
 #include <yt/yt/core/ytree/ypath_client.h>
 
+#include <util/generic/size_literals.h>
+
 namespace NYT::NFlow {
 namespace {
 
@@ -113,6 +115,56 @@ TDynamicSpecPatchChange MakeChange(std::string path, int value)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TEST_F(TDynamicSpecPatchTest, RepairedMessagesPollPeriodIsGlobalAndValidated)
+{
+    SetBase("{}");
+    EXPECT_EQ(State_->GetValue()->FailureHandler->RepairedMessagesPollPeriod, TDuration::Minutes(1));
+
+    Set("/failure_handler/repaired_messages_poll_period", "\"5s\"");
+    EXPECT_EQ(State_->GetValue()->FailureHandler->RepairedMessagesPollPeriod, TDuration::Seconds(5));
+    auto restored = ConvertTo<TDynamicPipelineSpecPtr>(ConvertToYsonString(State_->GetValue()));
+    EXPECT_EQ(restored->FailureHandler->RepairedMessagesPollPeriod, TDuration::Seconds(5));
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        Set("/failure_handler/repaired_messages_poll_period", "\"0s\""),
+        "repaired_messages_poll_period");
+    EXPECT_EQ(State_->GetValue()->FailureHandler->RepairedMessagesPollPeriod, TDuration::Seconds(5));
+}
+
+TEST_F(TDynamicSpecPatchTest, RepairedMessagesReadLimitIsGlobalAndValidated)
+{
+    SetBase("{}");
+    EXPECT_EQ(State_->GetValue()->FailureHandler->RepairedMessagesMaxRowsPerRead, 1);
+    for (auto limit : {100, 2}) {
+        Set("/failure_handler/repaired_messages_max_rows_per_read", ToString(limit));
+        EXPECT_EQ(State_->GetValue()->FailureHandler->RepairedMessagesMaxRowsPerRead, limit);
+        auto restored = ConvertTo<TDynamicPipelineSpecPtr>(ConvertToYsonString(State_->GetValue()));
+        EXPECT_EQ(restored->FailureHandler->RepairedMessagesMaxRowsPerRead, limit);
+    }
+    for (auto invalid : {"0", "-1"}) {
+        EXPECT_THROW_WITH_SUBSTRING(
+            Set("/failure_handler/repaired_messages_max_rows_per_read", invalid),
+            "repaired_messages_max_rows_per_read");
+        EXPECT_EQ(State_->GetValue()->FailureHandler->RepairedMessagesMaxRowsPerRead, 2);
+    }
+}
+
+TEST_F(TDynamicSpecPatchTest, ComputationBatchLimitsAreIndependent)
+{
+    SetBase("{computations={first={};second={};};}");
+    for (auto limit : {100, 2}) {
+        Set("/computations/first/max_rows_per_batch", ToString(limit));
+        Set("/computations/first/max_bytes_per_batch", ToString(limit * 1024));
+        auto restored = ConvertTo<TDynamicPipelineSpecPtr>(ConvertToYsonString(State_->GetValue()));
+        const auto& first = restored->Computations.at(TComputationId("first"));
+        const auto& second = restored->Computations.at(TComputationId("second"));
+        EXPECT_EQ(first->MaxRowsPerBatch, limit);
+        EXPECT_EQ(first->MaxBytesPerBatch, limit * 1024);
+        EXPECT_EQ(second->MaxRowsPerBatch, 1'000);
+        EXPECT_EQ(second->MaxBytesPerBatch, 10_MB);
+    }
+}
 
 TEST_F(TDynamicSpecPatchTest, EqualBaseValueIsPinnedAcrossRelease)
 {
@@ -493,6 +545,86 @@ TEST_F(TDynamicSpecPatchTest, UpdatingCommentKeepsPatchIdAndTimestampAndBumpsSta
     EXPECT_EQ(State_->Patches[0]->Version, patchId);
     EXPECT_EQ(State_->Patches[0]->Comment, "Updated reason");
     EXPECT_EQ(State_->Patches[0]->Timestamp, timestamp);
+}
+
+TEST_F(TDynamicSpecPatchTest, PatchKeepsCreationRevisionAndTracksLastValueAuthor)
+{
+    SetBase("{x=1;}");
+    Patch({
+        .Operation = EDynamicSpecPatchAction::Set,
+        .Path = "/x",
+        .Value = ConvertToNode(2),
+        .Comment = "Initial reason",
+        .Author = "alice",
+    });
+    auto patchId = State_->GetVersion();
+    auto timestamp = State_->Patches[0]->Timestamp;
+    // Simulate a patch created by an earlier controller build.
+    State_->Patches[0]->CommitHash = "a1b2c3";
+    State_->Patches[0]->Revision = 100;
+    Patch({
+        .Operation = EDynamicSpecPatchAction::UpdateComment,
+        .PatchVersion = patchId,
+        .Comment = "Updated reason",
+        .Author = "bob",
+    });
+    EXPECT_EQ(State_->Patches[0]->Author, "alice");
+    EXPECT_EQ(State_->Patches[0]->Revision, 100);
+    State_ = ConvertTo<TVersionedDynamicPipelineSpecPtr>(ConvertToYsonString(State_));
+    EXPECT_EQ(State_->Patches[0]->Timestamp, timestamp);
+    Patch({
+        .Operation = EDynamicSpecPatchAction::Set,
+        .Path = "/x",
+        .Value = ConvertToNode(3),
+        .PatchVersion = patchId,
+        .Author = "carol",
+    });
+    ASSERT_EQ(State_->Patches.size(), 1u);
+    EXPECT_EQ(State_->Patches[0]->Version, patchId);
+    EXPECT_EQ(State_->Patches[0]->Author, "carol");
+    EXPECT_EQ(State_->Patches[0]->CommitHash, "a1b2c3");
+    EXPECT_EQ(State_->Patches[0]->Revision, 100);
+    EXPECT_EQ(State_->Patches[0]->Timestamp, State_->GetLastUpdate());
+    auto blame = BuildDynamicSpecBlameSnapshot(State_)->AsMap()->GetChildOrThrow("/x")->AsMap();
+    EXPECT_EQ(blame->GetChildValueOrThrow<std::string>("author"), "carol");
+    EXPECT_FALSE(blame->FindChild("commit_hash"));
+    EXPECT_FALSE(blame->FindChild("revision"));
+    auto patch = GetNodeByYPath(BuildDynamicSpecPatchesResponse(State_), "/patches/0")->AsMap();
+    EXPECT_EQ(patch->GetChildValueOrThrow<std::string>("author"), "carol");
+    EXPECT_FALSE(patch->FindChild("revision"));
+    EXPECT_FALSE(patch->FindChild("commit_hash"));
+#ifdef YT_INTERNAL_FLOW
+    EXPECT_EQ(patch->GetChildValueOrThrow<std::string>("commit_url"), "https://a.yandex-team.ru/arcadia/commit/a1b2c3");
+    EXPECT_EQ(blame->GetChildValueOrThrow<std::string>("commit_url"), "https://a.yandex-team.ru/arcadia/commit/a1b2c3");
+    EXPECT_EQ(patch->GetChildValueOrThrow<std::string>("revision_url"), "https://a.yandex-team.ru/arcadia/commit/r100");
+    EXPECT_EQ(blame->GetChildValueOrThrow<std::string>("revision_url"), "https://a.yandex-team.ru/arcadia/commit/r100");
+#else
+    EXPECT_FALSE(patch->FindChild("commit_url"));
+    EXPECT_FALSE(blame->FindChild("commit_url"));
+    EXPECT_FALSE(patch->FindChild("revision_url"));
+    EXPECT_FALSE(blame->FindChild("revision_url"));
+#endif
+    EXPECT_FALSE(GetNodeByYPath(ConvertToNode(State_), "/patches/0")->AsMap()->FindChild("revision_url"));
+}
+
+TEST_F(TDynamicSpecPatchTest, EditingLegacyPatchKeepsCreationRevisionUnknown)
+{
+    SetBase("{x=1;}");
+    Set("/x", "2");
+    auto serialized = ConvertToNode(State_);
+    auto patch = GetNodeByYPath(serialized, "/patches/0")->AsMap();
+    patch->RemoveChild("commit_hash");
+    patch->RemoveChild("revision");
+    State_ = ConvertTo<TVersionedDynamicPipelineSpecPtr>(serialized);
+    Patch({
+        .Operation = EDynamicSpecPatchAction::Set,
+        .Path = "/x",
+        .Value = ConvertToNode(3),
+        .PatchVersion = State_->Patches[0]->Version,
+    });
+    EXPECT_TRUE(State_->Patches[0]->CommitHash.empty());
+    EXPECT_FALSE(State_->Patches[0]->Revision);
+    EXPECT_FALSE(GetNodeByYPath(BuildDynamicSpecPatchesResponse(State_), "/patches/0")->AsMap()->FindChild("revision_url"));
 }
 
 TEST_F(TDynamicSpecPatchTest, CancelNewerPatchRestoresOlderPatch)

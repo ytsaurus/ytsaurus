@@ -47,6 +47,7 @@ from typing import Any
 class TestRpcProxy(YTEnvSetup):
     DRIVER_BACKEND = "rpc"
     ENABLE_RPC_PROXY = True
+    USE_DYNAMIC_TABLES = True
 
     NUM_RPC_PROXIES = 1
 
@@ -68,6 +69,51 @@ class TestRpcProxy(YTEnvSetup):
         tx = start_transaction(timeout=1000)
         wait(lambda: not exists("//sys/transactions/" + tx))
 
+    @authors("atalmenev")
+    @pytest.mark.parametrize(
+        "response_delay, expected_tag",
+        [(0, "true"), (3000, "false")],
+        ids=["recognized", "unrecognized"],
+    )
+    def test_rpc_client_server_remote_wait_time_profiling(self, response_delay, expected_tag):
+        sync_create_cells(1)
+        create_dynamic_table(
+            "//tmp/t",
+            schema=[
+                {"name": "key", "type": "int64", "sort_order": "ascending"},
+                {"name": "value", "type": "int64"},
+            ],
+            mount_config={"testing": {"write_response_delay": response_delay}},
+        )
+        sync_mount_table("//tmp/t")
+
+        proxy_name = ls("//sys/rpc_proxies")[0]
+        profiler = profiler_factory().at_rpc_proxy(proxy_name)
+        remote_wait_time = profiler.summary(
+            "rpc/client/request_time/server_remote_wait",
+            fixed_tags={
+                "yt_service": "TabletService",
+                "method": "Write",
+                "recognized": expected_tag,
+            },
+        )
+
+        rows = [{"key": 0, "value": 1}]
+        if response_delay:
+            timeout_path = "cluster_connection/write_rows_timeout"
+            write_timeout_ms = 500
+            set(f"//sys/rpc_proxies/@config/{timeout_path}", write_timeout_ms, recursive=True)
+            config_manager = f"//sys/rpc_proxies/{proxy_name}/orchid/dynamic_config_manager"
+            effective_timeout_path = f"{config_manager}/effective_config/{timeout_path}"
+            wait(lambda: get(effective_timeout_path) == write_timeout_ms)
+
+            with raises_yt_error(code=yt_error_codes.Timeout):
+                insert_rows("//tmp/t", rows)
+        else:
+            insert_rows("//tmp/t", rows)
+
+        wait(lambda: remote_wait_time.get_max(default=0) > 0)
+
     @authors("prime")
     def test_dynamic_config(self):
         proxy_name = ls("//sys/rpc_proxies")[0]
@@ -88,8 +134,9 @@ class TestRpcProxy(YTEnvSetup):
 
         wait(config_updated, ignore_exceptions=True)
 
-        wait(lambda: get("//sys/rpc_proxies/" + proxy_name + "/orchid/bus_server/encryption_mode") == "disabled")
-        wait(lambda: get("//sys/rpc_proxies/" + proxy_name + "/orchid/bus_server/verification_mode") == "none")
+        bus_server_path = "//sys/rpc_proxies/" + proxy_name + "/orchid/bus_server"
+        wait(lambda: get(bus_server_path + "/encryption_mode", default=None) == "disabled")
+        wait(lambda: get(bus_server_path + "/verification_mode", default=None) == "none")
 
 
 class TestRpcProxyAuthentication(YTEnvSetup):

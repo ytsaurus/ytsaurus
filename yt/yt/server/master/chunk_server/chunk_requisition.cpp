@@ -21,6 +21,7 @@
 #include <yt/yt/core/misc/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NChunkServer {
 
@@ -50,23 +51,29 @@ TReplicationPolicy& TReplicationPolicy::operator|=(TReplicationPolicy rhs)
 void TReplicationPolicy::RegisterMetadata(auto&& registrar)
 {
     // NB: Bit fields cannot be bound by reference.
-    registrar.template PropertyField<1,
+    registrar.PropertyField(
+        /*tag*/ 1,
+        "ReplicationFactor_",
         [] (const TThis* this_) -> ui8 {
             return this_->ReplicationFactor_;
         },
         [] (TThis* this_, ui8 replicationFactor) {
             this_->ReplicationFactor_ = replicationFactor;
-        }>("ReplicationFactor_")();
-    registrar.template PropertyField<2,
+        })();
+    registrar.PropertyField(
+        /*tag*/ 2,
+        "DataPartsOnly_",
         [] (const TThis* this_) -> bool {
             return this_->DataPartsOnly_;
         },
         [] (TThis* this_, bool dataPartsOnly) {
             this_->DataPartsOnly_ = dataPartsOnly;
-        }>("DataPartsOnly_")();
+        })();
 }
 
 PHOENIX_DEFINE_TYPE(TReplicationPolicy);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void FormatValue(TStringBuilderBase* builder, TReplicationPolicy policy, TStringBuf /*spec*/)
 {
@@ -110,17 +117,36 @@ void Deserialize(TReplicationPolicy& policy, NYTree::INodePtr node)
 ////////////////////////////////////////////////////////////////////////////////
 
 TChunkReplication::TEntry::TEntry(int mediumIndex, TReplicationPolicy policy)
-    : MediumIndex_(static_cast<ui8>(mediumIndex))
+    : MediumIndex_(static_cast<ui16>(mediumIndex))
     , Policy_(policy)
-{ }
+{
+    YT_VERIFY(MediumIndex_ == mediumIndex);
+}
 
 void TChunkReplication::TEntry::RegisterMetadata(auto&& registrar)
 {
-    PHOENIX_REGISTER_FIELD(1, MediumIndex_);
+    registrar.VirtualField(
+        1,
+        "MediumIndex_",
+        [] (TThis* this_, auto& context) {
+            // COMPAT(achulkov2)
+            // Copy contexts are unversioned and use the current medium index format.
+            if (auto version = context.GetVersion();
+                version != 0 && version < ToUnderlying(NCellMaster::EMasterReign::IncreaseMaxMediumCount))
+            {
+                this_->MediumIndex_ = NYT::Load<ui8>(context);
+            } else {
+                NYT::Load(context, this_->MediumIndex_);
+            }
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->MediumIndex_);
+        })();
     PHOENIX_REGISTER_FIELD(2, Policy_);
 }
 
 PHOENIX_DEFINE_TYPE(TChunkReplication::TEntry);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkReplication::TEntry);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -129,8 +155,6 @@ void TChunkReplication::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(1, Entries_);
     PHOENIX_REGISTER_FIELD(2, Vital_);
 }
-
-PHOENIX_DEFINE_TYPE(TChunkReplication);
 
 void TChunkReplication::ClearEntries()
 {
@@ -180,6 +204,11 @@ bool TChunkReplication::IsDurabilityRequired(const IChunkManagerPtr& chunkManage
 {
     return GetVital() && IsDurable(chunkManager, isErasureChunk);
 }
+
+PHOENIX_DEFINE_TYPE(TChunkReplication);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkReplication);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void FormatValue(TStringBuilderBase* builder, const TChunkReplication& replication, TStringBuf /*spec*/)
 {
@@ -310,6 +339,9 @@ void TRequisitionEntry::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TRequisitionEntry);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TRequisitionEntry);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void FormatValue(TStringBuilderBase* builder, const TRequisitionEntry& entry, TStringBuf /*spec*/)
 {
@@ -443,8 +475,6 @@ void TChunkRequisition::RegisterMetadata(auto&& registrar)
         this_->AssertEntriesSorted();
     });
 }
-
-PHOENIX_DEFINE_TYPE(TChunkRequisition);
 
 void TChunkRequisition::AssertEntriesSorted() const
 {
@@ -598,6 +628,11 @@ void TChunkRequisition::AddEntry(
     Entries_.emplace_back(account, mediumIndex, replicationPolicy, committed);
 }
 
+PHOENIX_DEFINE_TYPE(TChunkRequisition);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkRequisition);
+
+////////////////////////////////////////////////////////////////////////////////
+
 void FormatValue(TStringBuilderBase* builder, const TChunkRequisition& requisition, TStringBuf /*spec*/)
 {
     builder->AppendFormat(
@@ -611,7 +646,6 @@ void FormatValue(TStringBuilderBase* builder, const TChunkRequisition& requisiti
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-
 
 TSerializableChunkRequisition::TSerializableChunkRequisition(
     const TChunkRequisition& requisition,
@@ -684,6 +718,7 @@ void TChunkRequisitionRegistry::TIndexedItem::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TChunkRequisitionRegistry::TIndexedItem);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkRequisitionRegistry::TIndexedItem);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -727,38 +762,42 @@ void TChunkRequisitionRegistry::RegisterMetadata(auto&& registrar)
     using TSortedIndexItem = std::pair<TChunkRequisitionIndex, TIndexedItem>;
 
     // NB: Ref counts are persisted as part of indexed items; the reverse index is restored on load.
-    registrar.template VirtualField<1>("IndexToItem_", [] (TThis* this_, auto& context) {
-        auto sortedIndex = NYT::Load<std::vector<TSortedIndexItem>>(context);
+    registrar.VirtualField(
+        /*tag*/ 1,
+        "IndexToItem_",
+        [] (TThis* this_, auto& context) {
+            auto sortedIndex = NYT::Load<std::vector<TSortedIndexItem>>(context);
 
-        this_->IndexToItem_.reserve(sortedIndex.size());
-        this_->RequisitionToIndex_.reserve(sortedIndex.size());
+            this_->IndexToItem_.reserve(sortedIndex.size());
+            this_->RequisitionToIndex_.reserve(sortedIndex.size());
 
-        auto version = context.GetVersion();
-        for (const auto& [requisitionIndex, indexedItem] : sortedIndex) {
-            // COMPAT(theevilbird)
-            if ((version < NCellMaster::EMasterReign::RemoveChunkWiseAccountingMigrationAccount ||
-                (NCellMaster::EMasterReign::Start_27_1 <= version && version < NCellMaster::EMasterReign::RemoveChunkWiseAccountingMigrationAccount_27_1)) &&
-                MigrationChunkRequisitionIndex <= requisitionIndex && requisitionIndex <= MigrationErasureChunkRequisitionIndex)
-            {
-                YT_VERIFY(indexedItem.RefCount == 1);
-                continue;
+            auto version = context.GetVersion();
+            for (const auto& [requisitionIndex, indexedItem] : sortedIndex) {
+                // COMPAT(theevilbird)
+                if ((version < NCellMaster::EMasterReign::RemoveChunkWiseAccountingMigrationAccount ||
+                    (NCellMaster::EMasterReign::Start_27_1 <= version && version < NCellMaster::EMasterReign::RemoveChunkWiseAccountingMigrationAccount_27_1)) &&
+                    MigrationChunkRequisitionIndex <= requisitionIndex && requisitionIndex <= MigrationErasureChunkRequisitionIndex)
+                {
+                    YT_VERIFY(indexedItem.RefCount == 1);
+                    continue;
+                }
+
+                this_->IndexToItem_.emplace(requisitionIndex, indexedItem);
+                this_->RequisitionToIndex_.emplace(indexedItem.Requisition, requisitionIndex);
             }
 
-            this_->IndexToItem_.emplace(requisitionIndex, indexedItem);
-            this_->RequisitionToIndex_.emplace(indexedItem.Requisition, requisitionIndex);
-        }
-
-        YT_VERIFY(this_->IndexToItem_.contains(EmptyChunkRequisitionIndex));
-    }, [] (const TThis* this_, auto& context) {
-        std::vector<TSortedIndexItem> sortedIndex(this_->IndexToItem_.begin(), this_->IndexToItem_.end());
-        std::sort(
-            sortedIndex.begin(),
-            sortedIndex.end(),
-            [] (const TSortedIndexItem& lhs, const TSortedIndexItem& rhs) {
-                return lhs.first < rhs.first;
-            });
-        NYT::Save(context, sortedIndex);
-    })();
+            YT_VERIFY(this_->IndexToItem_.contains(EmptyChunkRequisitionIndex));
+        },
+        [] (const TThis* this_, auto& context) {
+            std::vector<TSortedIndexItem> sortedIndex(this_->IndexToItem_.begin(), this_->IndexToItem_.end());
+            std::sort(
+                sortedIndex.begin(),
+                sortedIndex.end(),
+                [] (const TSortedIndexItem& lhs, const TSortedIndexItem& rhs) {
+                    return lhs.first < rhs.first;
+                });
+            NYT::Save(context, sortedIndex);
+        })();
 
     PHOENIX_REGISTER_FIELD(2, NextIndex_);
 
@@ -766,8 +805,6 @@ void TChunkRequisitionRegistry::RegisterMetadata(auto&& registrar)
         YT_VERIFY(!this_->IndexToItem_.contains(this_->NextIndex_));
     });
 }
-
-PHOENIX_DEFINE_TYPE(TChunkRequisitionRegistry);
 
 TChunkRequisitionIndex TChunkRequisitionRegistry::GetOrCreate(
     const TChunkRequisition& requisition,
@@ -788,7 +825,6 @@ std::optional<TChunkRequisitionIndex> TChunkRequisitionRegistry::Find(
     auto it = RequisitionToIndex_.find(requisition);
     return it != RequisitionToIndex_.end() ? it->second : std::optional<TChunkRequisitionIndex>();
 }
-
 
 TChunkRequisitionIndex TChunkRequisitionRegistry::Insert(
     const TChunkRequisition& requisition,
@@ -898,6 +934,9 @@ void TChunkRequisitionRegistry::Serialize(
                 .EndMap();
         });
 }
+
+PHOENIX_DEFINE_TYPE(TChunkRequisitionRegistry);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkRequisitionRegistry);
 
 ////////////////////////////////////////////////////////////////////////////////
 

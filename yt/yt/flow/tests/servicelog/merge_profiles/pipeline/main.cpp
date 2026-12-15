@@ -55,7 +55,6 @@ public:
     {
         auto state = StateClient_.GetState(message->Key);
 
-        TPayloadBuilder builder(state->Schema);
         i64 key = GetColumnValue<i64>(message, "key");
         i64 value = GetColumnValue<i64>(message, "value");
         i64 secondValue = GetColumnValue<i64>(message, "second_value");
@@ -75,11 +74,10 @@ public:
         }
 
         i64 prevCount = state->GetColumnValue<std::optional<i64>>("count").value_or(0);
-        builder.Set(prevCount + 1, "count");
         YT_TLOG_INFO("Setting count")
             .With("Count", prevCount + 1)
             .With("Key", key);
-        state->Payload = builder.Finish();
+        state->SetColumnValue("count", prevCount + 1);
     }
 
 private:

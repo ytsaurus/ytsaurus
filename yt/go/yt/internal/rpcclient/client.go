@@ -198,6 +198,13 @@ func newClient(conf *yt.Config, getLocalHostName func() (string, error)) (*clien
 	c.Encoder.InvokeInTx = c.Encoder.InvokeInTx.
 		Wrap(readRetrier.InterceptInTx)
 
+	// A stream is neither retried nor limited by the light request timeout.
+	c.Encoder.InvokeStream = CallInvoker(c.invoke).
+		Wrap(proxyBouncer.Intercept).
+		Wrap(requestLogger.Intercept).
+		Wrap(requestTracer.Intercept).
+		Wrap(errorWrapper.Intercept)
+
 	if conf.RPCProxyPriorityStrategy == yt.RPCProxyPriorityStrategyPreferLocal {
 		c.log.Info("RPC proxy priority configured",
 			log.String("hostname", localHostName),

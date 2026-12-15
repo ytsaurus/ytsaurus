@@ -23,11 +23,14 @@
 
 #include <yt/yt/client/transaction_client/helpers.h>
 
+#include <yt/yt/client/chaos_client/replication_card_serialization.h>
+
 #include <yt/yt/core/misc/protobuf_helpers.h>
 
 #include <yt/yt/core/ytree/fluent.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NTabletServer {
 
@@ -58,8 +61,6 @@ void TTableReplicaInfo::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(4, HasError_);
 }
 
-PHOENIX_DEFINE_TYPE(TTableReplicaInfo);
-
 void TTableReplicaInfo::Populate(
     NTabletClient::NProto::TTableReplicaStatistics* statistics) const
 {
@@ -79,6 +80,9 @@ void TTableReplicaInfo::MergeFrom(
         FromProto<NTransactionClient::TTimestamp>(statistics.current_replication_timestamp())));
 }
 
+PHOENIX_DEFINE_TYPE(TTableReplicaInfo);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTableReplicaInfo);
+
 ////////////////////////////////////////////////////////////////////////////////
 
 void TBackupCutoffDescriptor::RegisterMetadata(auto&& registrar)
@@ -89,6 +93,9 @@ void TBackupCutoffDescriptor::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TBackupCutoffDescriptor);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TBackupCutoffDescriptor);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void FormatValue(TStringBuilderBase* builder, const TBackupCutoffDescriptor& descriptor, TStringBuf spec)
 {
@@ -173,8 +180,6 @@ void TTablet::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(17, ProlongedChunks_,
         .SinceVersion(EMasterReign::DynamicTableChunkProlongation));
 }
-
-PHOENIX_DEFINE_TYPE(TTablet);
 
 TTableNode* TTablet::GetTable() const
 {
@@ -404,6 +409,9 @@ TOwningKeyBound TTablet::GetPivotKeyBound() const
 {
     return TOwningKeyBound::FromRow() >= PivotKey_;
 }
+
+PHOENIX_DEFINE_TYPE(TTablet);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTablet);
 
 ////////////////////////////////////////////////////////////////////////////////
 

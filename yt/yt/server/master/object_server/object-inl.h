@@ -6,11 +6,18 @@
 
 #include <yt/yt/client/object_client/helpers.h>
 
+#include <yt/yt/core/ytree/serialize.h>
+
+#include <library/cpp/yt/yson/consumer.h>
+
 namespace NYT::NObjectServer {
 
 ////////////////////////////////////////////////////////////////////////////////
 
 namespace NDetail {
+
+TVersionedObjectId GetVersionedObjectReferenceId(const TObject* object);
+std::string FormatObjectId(const TObject* object);
 
 #ifdef YT_ROPSAN_ENABLE_LEAK_DETECTION
 
@@ -759,6 +766,31 @@ inline TObjectId GetObjectId(const TObjectPtr<T, C>& ptr)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+template <class T>
+    requires std::derived_from<T, TObject>
+void Serialize(T* object, NYson::IYsonConsumer* consumer)
+{
+    if (object) {
+        consumer->OnStringScalar(NDetail::FormatObjectId(object));
+    } else {
+        consumer->OnEntity();
+    }
+}
+
+template <class T>
+void Serialize(TRawObjectPtr<T> object, NYson::IYsonConsumer* consumer)
+{
+    Serialize(object.Get(), consumer);
+}
+
+template <class T, class C>
+void Serialize(const TObjectPtr<T, C>& object, NYson::IYsonConsumer* consumer)
+{
+    Serialize(object.Get(), consumer);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 YT_ATTRIBUTE_USED Y_FORCE_INLINE TObject* ToObject(TObject* obj)
 {
     return obj;
@@ -777,6 +809,37 @@ YT_ATTRIBUTE_USED Y_FORCE_INLINE TObject* ToTrunkObject(TObject* obj)
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NObjectServer
+
+namespace NYT::NYTree {
+
+////////////////////////////////////////////////////////////////////////////////
+
+template <class T, class C>
+struct TAssociativeContainerKeyTraits<NObjectServer::TObjectPtr<T, C>>
+    : public TDefaultAssociativeContainerKeyTraits<NObjectServer::TObjectPtr<T, C>>
+{
+    using TKey = NObjectServer::TObjectPtr<T, C>;
+
+    static std::string Serialize(const TKey& key);
+    static bool Compare(const TKey& lhs, const TKey& rhs);
+};
+
+template <class T, class C>
+std::string TAssociativeContainerKeyTraits<NObjectServer::TObjectPtr<T, C>>::Serialize(const TKey& key)
+{
+    return NObjectServer::NDetail::FormatObjectId(key.Get());
+}
+
+template <class T, class C>
+bool TAssociativeContainerKeyTraits<NObjectServer::TObjectPtr<T, C>>::Compare(const TKey& lhs, const TKey& rhs)
+{
+    return NObjectServer::NDetail::GetVersionedObjectReferenceId(lhs.Get()) <
+        NObjectServer::NDetail::GetVersionedObjectReferenceId(rhs.Get());
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace NYT::NYTree
 
 //! Hasher for TObjectPtr.
 template <class T, class C>

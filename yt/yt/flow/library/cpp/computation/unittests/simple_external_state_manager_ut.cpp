@@ -10,7 +10,7 @@
 #include <yt/yt/flow/library/cpp/computation/simple_external_state_manager.h>
 
 #include <yt/yt/flow/library/cpp/misc/retryable_transaction.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/api/rowset.h>
 #include <yt/yt/client/cache/cache.h>
@@ -19,6 +19,8 @@
 
 #include <yt/yt/client/table_client/schema.h>
 #include <yt/yt/client/table_client/unversioned_row.h>
+
+#include <yt/yt/library/query/base/query_preparer.h>
 
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/ytree/convert.h>
@@ -315,10 +317,7 @@ protected:
 
     static void SetPayload(const TSimpleExternalStateManagerPtr& manager, const TKey& key, const std::string& payload)
     {
-        auto& state = GetTypedState(manager, key)->Get();
-        TPayloadBuilder builder(state.Schema);
-        builder.Set(payload, "payload");
-        state.Payload = builder.Finish();
+        GetTypedState(manager, key)->Get().SetColumnValue("payload", payload);
     }
 };
 
@@ -333,25 +332,28 @@ TEST(TExternalStateTimestampTest, ParseToSystemTimestamp)
     EXPECT_EQ(ParseToSystemTimestamp(MakeUnversionedInt64Value(1999), format), TSystemTimestamp(1));
     EXPECT_THROW(ParseToSystemTimestamp(MakeUnversionedInt64Value(-1), format), std::exception);
     EXPECT_THROW(ParseToSystemTimestamp(MakeUnversionedStringValue("1"), format), std::exception);
+    format = ETimestampFormat::Microseconds;
+    EXPECT_EQ(ParseToSystemTimestamp(MakeUnversionedInt64Value(2'999'999), format), TSystemTimestamp(2));
+    EXPECT_EQ(ParseToSystemTimestamp(MakeUnversionedUint64Value(3'000'000), format), TSystemTimestamp(3));
 }
 
 TEST_F(TSimpleExternalStateManagerTest, ListFiltersTimestampsAndCachesSchema)
 {
     Timestamp_ = New<TExternalStateTimestampSpec>();
-    Timestamp_->Column = "timestamp";
+    Timestamp_->Column = "event-time";
     auto manager = MakeManager();
     auto schema = New<TTableSchema>(std::vector<TColumnSchema>{
         TColumnSchema("hash", EValueType::Uint64, ESortOrder::Ascending),
         TColumnSchema("key", EValueType::String, ESortOrder::Ascending),
-        TColumnSchema("timestamp", EValueType::Int64),
+        TColumnSchema("event-time", EValueType::Int64),
     });
     EXPECT_CALL(*Client_, GetNode(NYPath::TYPath("//table/@schema"), _))
         .WillOnce(testing::Return(MakeFuture(NYson::ConvertToYsonString(schema))));
-    EXPECT_CALL(*Client_, SelectRows(testing::HasSubstr("is_null(timestamp) or timestamp < {time_filter_bound}"), _))
+    EXPECT_CALL(*Client_, SelectRows("hash,key,`event-time` FROM [//table] ORDER BY hash,key LIMIT {limit}", _))
         .Times(2)
-        .WillRepeatedly([this] (const auto&, const auto&) {
+        .WillRepeatedly([schema] (const auto&, const auto&) {
             return MakeFuture(NApi::TSelectRowsResult{
-                .Rowset = NApi::CreateRowset(KeySchema_, TSharedRange<TUnversionedRow>{}),
+                .Rowset = NApi::CreateRowset(schema, TSharedRange<TUnversionedRow>{}),
             });
         });
     manager->ValidateTimestampFilter();
@@ -423,6 +425,30 @@ TEST_F(TSimpleExternalStateManagerTest, FailedTimestampBindingLeavesKeyUnloaded)
     EXPECT_THROW_WITH_SUBSTRING(Preload(manager, {key}), "integer");
 }
 
+TEST_F(TSimpleExternalStateManagerTest, ListsKeysWithQuotedColumnNames)
+{
+    auto schema = New<TTableSchema>(std::vector<TColumnSchema>{
+        TColumnSchema("offer-first", EValueType::Uint64, ESortOrder::Ascending),
+        TColumnSchema("part", EValueType::String, ESortOrder::Ascending),
+    });
+    NSimpleExternalState::TOperator table(schema, Client_, "//tmp/index");
+    EXPECT_CALL(*Client_, SelectRows(_, _))
+        .WillOnce([&] (const std::string& query, const NApi::TSelectRowsOptions& options) {
+            EXPECT_NO_THROW(NQueryClient::ParseSource(query, NQueryClient::EParseMode::Query, options.PlaceholderValues));
+            EXPECT_EQ(
+                query,
+                "`offer-first`,part FROM [//tmp/index] "
+                "ORDER BY `offer-first`,part LIMIT {limit}");
+            return MakeFuture(NApi::TSelectRowsResult{
+                .Rowset = NApi::CreateRowset(schema, MakeSharedRange(std::vector<TUnversionedRow>{})),
+            });
+        });
+
+    auto result = WaitFor(table.ListKeys(/*lowerKey*/ {}, /*upperKey*/ {}, /*offsetExclusive*/ {}, 10))
+        .ValueOrThrow();
+    EXPECT_TRUE(result.Keys.empty());
+}
+
 TEST_F(TSimpleExternalStateManagerTest, GetStateThrowsWithoutPreload)
 {
     auto manager = MakeManager();
@@ -473,6 +499,18 @@ TEST_F(TSimpleExternalStateManagerTest, SecondPreloadKeepsMutatedState)
     Preload(manager, {key});
 
     EXPECT_EQ(GetPayload(manager, key), "mutated");
+
+    manager->Sync(New<TFakeRetryableTransaction>());
+    Preload(manager, {key});
+    auto& state = GetTypedState(manager, key)->Get();
+    EXPECT_EQ(state.GetColumnValue<std::string>("payload"), "mutated");
+    EXPECT_EQ(state.GetColumnValue<ui64>("updated_at"), 2345u);
+
+    state.SetColumn("updated_at", MakeUnversionedNullValue());
+    EXPECT_FALSE(state.IsEmpty());
+    state.SetColumnValue("payload", std::nullopt);
+    EXPECT_TRUE(state.IsEmpty());
+    ExpectSingleDelete(manager, 1, "k1");
 }
 
 TEST_F(TSimpleExternalStateManagerTest, EraseWithoutPreloadStagesDeleteRow)
@@ -534,6 +572,17 @@ TEST_F(TSimpleExternalStateManagerTest, EraseEvictsCachedState)
     EXPECT_EQ(LookedUp_[1], std::vector<std::string>{"k1"});
 }
 
+TEST_F(TSimpleExternalStateManagerTest, SyncWithUnchangedStateDoesNotStageRows)
+{
+    auto manager = MakeManager();
+    ExpectLookups(1);
+    Preload(manager, {MakeKey(1ul, "k1")});
+
+    auto transaction = New<TFakeRetryableTransaction>();
+    manager->Sync(transaction);
+    EXPECT_TRUE(transaction->Staged.empty());
+}
+
 TEST_F(TSimpleExternalStateManagerTest, SyncWithoutPreloadIsNoOp)
 {
     auto manager = MakeManager();
@@ -579,7 +628,7 @@ TPipelineSpecPtr MakeTwoStateManagersSpec(TStringBuf firstPath, TStringBuf secon
 TEST(TSimpleExternalStateManagerSpecTest, ExplicitAndImplicitPipelineClusterPathsConflict)
 {
     EXPECT_THROW_WITH_SUBSTRING(
-        ValidatePipelineSpec(MakeTwoStateManagersSpec("<cluster=c>//tmp/state", "//tmp/state"), "c"),
+        ValidatePipelineSpec(MakeTwoStateManagersSpec("<cluster=c>//tmp/state", "//tmp/state"), TSpecValidationContext("c")),
         "claimed for writing");
 }
 

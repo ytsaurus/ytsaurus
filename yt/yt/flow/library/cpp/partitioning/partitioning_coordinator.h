@@ -10,6 +10,7 @@
 #include <yt/yt/flow/library/cpp/common/init_context.h>
 #include <yt/yt/flow/library/cpp/common/state_client.h>
 
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 #include <yt/yt/flow/library/cpp/throughput_autoscaler/processing_meter.h>
 #include <yt/yt/flow/library/cpp/throughput_autoscaler/throughput_autoscaler.h>
 
@@ -115,6 +116,7 @@ public:
     static constexpr int DefaultMinInputPartitionCount = TDynamicPartitioningSpec::DefaultMinPartitionCount;
     static constexpr int DefaultMaxInputPartitionCount = TDynamicPartitioningSpec::DefaultMaxPartitionCount;
     static constexpr int DefaultSinkChannelMultiplier = 3;
+    static constexpr int DefaultResourceBalancingPartitionsPerWorker = 20;
     static constexpr double DefaultDesiredAveragePartitionCpuLoad = 0.1;
     static constexpr double DefaultDesiredAveragePartitionMemoryUsed = 300'000'000;
     static constexpr double DefaultDesiredAveragePartitionMessagesPerSecond = 10'000;
@@ -373,6 +375,7 @@ private:
     TMutableStateClient<TPartitioningCoordinatorState> PersistedState_;
     THashMap<TComputationId, NYson::TYsonString> LegacySinkStates_;
     THashMap<TComputationId, TComputationState> Computations_;
+    THashMap<TComputationId, i64> ResourceBalancingWorkerCounts_;
     std::vector<TComputationId> ComputationOrder_;
     TInstant LastRepartitioningInstant_ = TInstant::Zero();
     bool EnableThroughputAutoscaler_{};

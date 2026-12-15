@@ -609,7 +609,7 @@ TChunkStatistics TChunkStatisticsCalculator::ComputeRegularChunkStatistics(
         if (chunk->IsJournal() && replica.GetReplicaState() != EChunkReplicaState::Sealed) {
             totallySealed = false;
         } else {
-            hasSealedReplica[mediumIndex] = true;
+            hasSealedReplica.insert(mediumIndex);
             hasSealedReplicas = true;
         }
 
@@ -674,7 +674,7 @@ TChunkStatistics TChunkStatisticsCalculator::ComputeRegularChunkStatistics(
 
     auto precarious = true;
     auto allMediaTransient = true;
-    TCompactVector<int, MaxMediumCount> mediaOnWhichLost;
+    TMediumSet mediaOnWhichLost;
     auto hasMediumOnWhichPresent = false;
     auto hasMediumOnWhichUnderreplicated = false;
     auto hasMediumOnWhichSealedMissing = false;
@@ -724,7 +724,7 @@ TChunkStatistics TChunkStatisticsCalculator::ComputeRegularChunkStatistics(
             mediumDecommissionedReplicaCount,
             mediumTemporarilyUnavailableReplicaCount,
             decommissionedReplicas[mediumIndex],
-            hasSealedReplica[mediumIndex],
+            hasSealedReplica.contains(mediumIndex),
             totallySealed,
             unsafelyPlacedReplicas[mediumIndex],
             inconsistentlyPlacedReplica[mediumIndex],
@@ -741,7 +741,7 @@ TChunkStatistics TChunkStatisticsCalculator::ComputeRegularChunkStatistics(
         }
 
         if (Any(mediumStatistics.Status & EChunkStatus::Lost)) {
-            mediaOnWhichLost.push_back(mediumIndex);
+            mediaOnWhichLost.insert(mediumIndex);
         } else {
             hasMediumOnWhichPresent = true;
             precarious = precarious && mediumTransient;
@@ -866,7 +866,7 @@ void TChunkStatisticsCalculator::ComputeRegularChunkStatisticsCrossMedia(
     bool hasSealedReplicas,
     bool precarious,
     bool allMediaTransient,
-    const TCompactVector<int, MaxMediumCount>& mediaOnWhichLost,
+    const TMediumSet& mediaOnWhichLost,
     bool hasMediumOnWhichPresent,
     bool hasMediumOnWhichUnderreplicated,
     bool hasMediumOnWhichSealedMissing)

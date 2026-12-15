@@ -231,6 +231,9 @@ def visit_from_proto(proto_visit, key_schema) -> Visit:
             WireProtocolReader(proto_visit.key).read_unversioned_row(),
             key_schema,
         ),
+        timestamp_upper_bound=(
+            proto_visit.timestamp_upper_bound if proto_visit.HasField("timestamp_upper_bound") else None
+        ),
     )
 
 

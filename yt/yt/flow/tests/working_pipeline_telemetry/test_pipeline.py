@@ -1247,6 +1247,57 @@ class Test(FlowTestBase):
             assert after == before
 
     @pytest.mark.authors(["mikari"])
+    @pytest.mark.parametrize(
+        "reader_class", ["TReader", "TTransformReader", "NYT::NFlow::TSwiftStableBatchSourceComputation"]
+    )
+    def test_unavailable_first_read_advances_window_watermark(self, reader_class):
+        run_yt_sync("primary", self.work_yt_path)
+        config = get_yson_config(PIPELINE_CONFIG_PATH)
+        config["spec"]["experimental_progress_mode"] = "inflight_windows"
+        reader = config["spec"]["computations"]["reader"]
+        reader["computation_class_name"] = reader_class
+        if reader_class == "NYT::NFlow::TSwiftStableBatchSourceComputation":
+            reader["processing_function"] = "TDiscardTelemetryInput"
+        reader["source_streams"]["random"]["source_class_name"] = "TUnavailableFirstReadSource"
+        reader["watermark_strategy"] = {
+            "watermark_generator": {"unavailable_partition_groups": {"min_available_groups": 0}}
+        }
+        config["dynamic_spec"]["computations"]["reader"]["source_streams"]["random"]["parameters"][
+            "unavailable_threshold"
+        ] = "1s"
+        self.patch_config(config)
+        config_path = self.dump_config_to_log_dir(config, "pipeline.yson")
+        with self.start_flow_process_federation(
+            node_config={"enable_porto_resource_tracker": False},
+            pipeline_binary_args={"--config": config_path},
+            workers_count=1,
+            controllers_count=1,
+            problems=False,
+        ):
+
+            def confirmed_unavailable():
+                for _, status in self.get_computation_job_statuses("reader"):
+                    source = status.get("stream_reports", {}).get("random", {})
+                    if source.get("inflight_metrics", {}).get("unavailable_instant"):
+                        return status
+                return None
+
+            wait(confirmed_unavailable, timeout=180)
+            status = confirmed_unavailable()
+            (point,) = status["inflight_history"]
+            assert point["commit_timestamp"] > 0
+            assert point["epoch"] == status["epoch"]
+            assert not point.get("unavailable_timestamp")
+            confirmation = status["stream_reports"]["random"]["inflight_metrics"]["unavailable_instant"]
+
+            def advanced():
+                view = self.client.get_flow_view(self.pipeline_path, cache=False)
+                stream = view["state"]["progress"]["streams"]["data"]
+                return stream["progress"]["event_watermark"] >= confirmation
+
+            wait(advanced, timeout=180)
+
+    @pytest.mark.authors(["mikari"])
     @pytest.mark.parametrize("reader_class", ["TReader", "TTransformReader"])
     @pytest.mark.parametrize("slow_phase", ["fetch", "user_processing"])
     def test_source_work_limits_capacity(self, reader_class, slow_phase):

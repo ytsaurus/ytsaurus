@@ -213,6 +213,15 @@ class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
             with raises_yt_error(message_pattern="does not exist"):
                 clique.make_query(f'CREATE MATERIALIZED VIEW mv TO "{self.tmp_path}/no_such_target" AS SELECT key, value FROM "{self.tmp_path}/source"')
 
+            for clause, error in [
+                ("EVERY 1 SECOND DEPENDS ON other", "DEPENDS ON is not supported"),
+                ("EVERY 1 SECOND SETTINGS refresh_retries = 1", "SETTINGS are not supported"),
+            ]:
+                with raises_yt_error(message_pattern=error):
+                    clique.make_query(
+                        f'CREATE MATERIALIZED VIEW mv REFRESH {clause} TO "{self.tmp_path}/target" '
+                        f'AS SELECT key, value FROM "{self.tmp_path}/source"')
+
             # An explicit definer matching the query user is allowed.
             clique.make_query(
                 f'CREATE MATERIALIZED VIEW mv TO "{self.tmp_path}/target" '
@@ -419,6 +428,8 @@ class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
                 "clickhouse/yt/materialized_views/progress_write_count")
             refreshes = clique.get_profiler_counter(
                 "clickhouse/yt/materialized_views/refresh_count")
+            transaction_starts = clique.get_profiler_counter(
+                "clickhouse/yt/materialized_views/refresh_transaction_start_count")
             profiler = clique.get_profiler()
             tags = {"view": "YT.mv", "view_id": view_id}
             processed = profiler.counter(
@@ -434,6 +445,7 @@ class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
             assert get(progress_path + "/@revision") == revision
             assert reads.get(default=0) == 1
             assert writes.get(default=0) == 0
+            assert transaction_starts.get(default=0) == 0
 
             write_table(f"<append=%true>{self.tmp_path}/source", expected_rows)
             wait_breakpoint("refresh_progress")
@@ -444,10 +456,13 @@ class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
             wait(lambda: read_table(f"{self.tmp_path}/target") == expected_rows)
             wait(lambda: processed.get() == len(expected_rows) and lag.get() == 0)
 
+            wait(lambda: transaction_starts.get(default=0) >= len(expected_rows))
+            transaction_start_count = transaction_starts.get()
             refresh_count = refreshes.get(default=0)
             wait(lambda: refreshes.get(default=0) >= refresh_count + 3)
             assert reads.get(default=0) == 1
             assert writes.get(default=0) == len(expected_rows)
+            assert transaction_starts.get() == transaction_start_count
 
             assert ls(progress_root) == [view_id]
             assert get(progress_path + "/@type") == "document"
@@ -1011,6 +1026,215 @@ class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
             assert persisted_config["target_path"] == f"{self.tmp_path}/target2"
 
 
+class TestRefreshableMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
+    NUM_TEST_PARTITIONS = 2
+
+    @authors("buyval01")
+    def test_full_refresh(self):
+        source = f"{self.tmp_path}/source"
+        target = f"{self.tmp_path}/target"
+
+        old_rows = [{"key": 0, "value": "old"}]
+        initial_rows = [{"key": 1, "value": "initial"}]
+        replacement_rows = [{"key": 2, "value": "new"}, {"key": 3, "value": "newer"}]
+        write_table(target, old_rows)
+        write_table(source, initial_rows)
+        config_patch = {
+            "yt": {
+                "materialized_views": {"scan_period": 100, "max_rows_per_refresh": 1},
+                "table_attribute_cache": {
+                    "expire_after_access_time": 600000,
+                    "expire_after_successful_update_time": 600000,
+                    "refresh_time": 300000,
+                },
+            },
+        }
+        with self._make_clique(2, config_patch=config_patch) as clique:
+            instances = clique.get_active_instances()
+            select_target = f'SELECT key, value FROM "{target}" ORDER BY key'
+            for instance in instances:
+                assert clique.make_direct_query(instance, select_target) == old_rows
+
+            transaction_id = start_transaction(timeout=60000)
+            try:
+                lock(target, mode="exclusive", tx=transaction_id)
+                clique.make_query(
+                    "CREATE MATERIALIZED VIEW mv "
+                    "REFRESH EVERY 2 SECOND OFFSET 1 SECOND RANDOMIZE FOR 1 SECOND "
+                    f'TO "{target}" AS SELECT key, value FROM "{source}"')
+                statement_path = self._statement_path(clique)
+                view_id = get(statement_path + "/@id")
+                progress_path = clique.materialized_views_path + "/progress/" + view_id
+                assert not get(progress_path).get("last_completed_timeslot")
+                assert read_table(target) == old_rows
+            finally:
+                abort_transaction(transaction_id)
+
+            persisted_config = yson.loads(yson.get_bytes(get(statement_path + "/@value")))
+            assert persisted_config["source_type"] == "query"
+            wait(lambda: read_table(target) == initial_rows)
+            progress = get(progress_path)
+            assert progress["last_completed_timeslot"]
+            assert progress["next_refresh_time"] > progress["last_completed_timeslot"]
+
+            write_table(source, replacement_rows)
+            for instance in instances:
+                wait(lambda: clique.make_direct_query(instance, select_target) == replacement_rows)
+            wait(lambda: clique.make_query(self.SELECT_MV_QUERY) == replacement_rows)
+
+            write_table(source, [])
+            wait(lambda: read_table(target) == [])
+
+    @authors("buyval01")
+    def test_full_refresh_query(self):
+        source = f"{self.tmp_path}/source"
+        other = f"{self.tmp_path}/other"
+        target = f"{self.tmp_path}/target"
+
+        write_table(source, [{"key": 1, "value": "a"}, {"key": 2, "value": "a"}])
+        create("table", other, attributes={"schema": self.SCHEMA})
+        write_table(other, [{"key": 1, "value": "b"}, {"key": 2, "value": "b"}])
+        config_patch = {
+            "yt": {"materialized_views": {"scan_period": 100, "max_rows_per_refresh": 1}},
+            "clickhouse": {"settings": {"max_insert_threads": 4}},
+        }
+        with self._make_clique(1, config_patch=config_patch) as clique:
+            clique.make_query(
+                f'CREATE MATERIALIZED VIEW mv REFRESH AFTER 1 SECOND TO "{target}" AS '
+                'SELECT sum(s.key) AS key, any(o.value) AS value '
+                f'FROM (SELECT * FROM "{source}") s '
+                f'INNER JOIN (SELECT * FROM "{other}") o ON s.key = o.key')
+            wait(lambda: read_table(target) == [{"key": 3, "value": "b"}])
+            write_table(other, [{"key": 1, "value": "c"}])
+            wait(lambda: read_table(target) == [{"key": 1, "value": "c"}])
+
+    @authors("buyval01")
+    def test_full_refresh_append(self):
+        target = f"{self.tmp_path}/target"
+
+        config_patch = {"yt": {"materialized_views": {"scan_period": 100}}}
+        with self._make_clique(1, config_patch=config_patch) as clique:
+            clique.make_query(
+                f'CREATE MATERIALIZED VIEW mv REFRESH AFTER 1 SECOND APPEND TO "{target}" AS '
+                "SELECT toInt64(1) AS key, 'a' AS value "
+                "UNION ALL SELECT toInt64(2) AS key, 'b' AS value")
+            wait(lambda: len(read_table(target)) >= 4)
+            rows = read_table(target)
+            assert rows.count({"key": 1, "value": "a"}) == rows.count({"key": 2, "value": "b"})
+
+    @authors("buyval01")
+    def test_full_refresh_rollback_and_restart(self):
+        target = f"{self.tmp_path}/target"
+        source = f"{self.tmp_path}/source"
+        canary = f"{self.tmp_path}/canary"
+
+        old_rows = [{"key": 0, "value": "old"}]
+        new_rows = [{"key": 1, "value": "new"}]
+        write_table(target, old_rows)
+        write_table(source, new_rows)
+        config_patch = {
+            "yt": {
+                "materialized_views": {"scan_period": 100, "transaction_timeout": 5000},
+                "settings": {"testing": {"throw_exception_after_refresh_query": True}},
+            },
+        }
+        alias = "full_refresh_restart"
+        config_patch["yt"]["election_manager"] = {
+            "transaction_timeout": 5000,
+            "transaction_ping_period": 1000,
+        }
+        with self._make_clique(
+                1,
+                alias=alias,
+                config_patch=config_patch,
+                remove_storage_artifacts_on_exit=False) as clique:
+            clique.make_query(
+                f'CREATE MATERIALIZED VIEW mv REFRESH AFTER 1 DAY TO "{target}" '
+                f'AS SELECT key, value FROM "{source}"')
+            view_id = get(self._statement_path(clique) + "/@id")
+            progress_path = clique.materialized_views_path + "/progress/" + view_id
+            wait(lambda: "Testing exception after materialized view refresh query" in
+                 get(progress_path)["last_error"])
+            assert read_table(target) == old_rows
+            assert not get(progress_path).get("last_completed_timeslot")
+            assert not get(progress_path).get("next_refresh_time")
+
+        config_patch["yt"]["settings"]["testing"]["throw_exception_after_refresh_query"] = False
+        with self._make_clique(
+                1,
+                alias=alias,
+                config_patch=config_patch,
+                remove_storage_artifacts_on_exit=False) as clique:
+            wait(lambda: read_table(target) == new_rows)
+            progress = get(progress_path)
+            assert not progress["last_error"]
+            assert progress["next_refresh_time"] > progress["last_completed_timeslot"]
+
+        with self._make_clique(1, alias=alias, config_patch=config_patch) as clique:
+            assert clique.make_query(self.SELECT_MV_QUERY) == new_rows
+            assert get(progress_path) == progress
+            create("table", canary, attributes={"schema": self.SCHEMA})
+            clique.make_query(
+                f'CREATE MATERIALIZED VIEW canary REFRESH AFTER 1 DAY TO "{canary}" '
+                f'AS SELECT key, value FROM "{source}"')
+            wait(lambda: read_table(canary) == new_rows)
+            assert read_table(target) == new_rows
+            assert get(progress_path) == progress
+
+    @authors("buyval01")
+    def test_full_refresh_query_failure(self):
+        source = f"{self.tmp_path}/source"
+        target = f"{self.tmp_path}/target"
+
+        write_table(source, [{"key": 0, "value": "1"}])
+        config_patch = {"yt": {"materialized_views": {"scan_period": 100}}}
+        with self._make_clique(1, config_patch=config_patch) as clique:
+            clique.make_query(
+                f'CREATE MATERIALIZED VIEW mv REFRESH AFTER 1 SECOND TO "{target}" '
+                f"AS SELECT accurateCast(value, 'Int64') AS key, value FROM \"{source}\"")
+            view_id = get(self._statement_path(clique) + "/@id")
+            progress_path = clique.materialized_views_path + "/progress/" + view_id
+            wait(lambda: read_table(target) == [{"key": 1, "value": "1"}])
+            write_table(source, [{"key": 0, "value": "invalid"}])
+            wait(lambda: bool(get(progress_path)["last_error"]))
+            assert read_table(target) == [{"key": 1, "value": "1"}]
+            failed_progress = get(progress_path)
+            refreshes = clique.get_profiler_counter("clickhouse/yt/materialized_views/refresh_count")
+            refresh_count = refreshes.get(default=0)
+            wait(lambda: refreshes.get(default=0) >= refresh_count + 3)
+            progress = get(progress_path)
+            assert progress["last_completed_timeslot"] == failed_progress["last_completed_timeslot"]
+            assert progress["next_refresh_time"] == failed_progress["next_refresh_time"]
+            write_table(source, [{"key": 0, "value": "2"}])
+            wait(lambda: read_table(target) == [{"key": 2, "value": "2"}])
+            assert not get(progress_path)["last_error"]
+
+    @authors("buyval01")
+    def test_full_refresh_empty(self):
+        source = f"{self.tmp_path}/source"
+        target = f"{self.tmp_path}/target"
+
+        rows = [{"key": 1, "value": "new"}]
+        write_table(source, rows)
+        config_patch = {"yt": {"materialized_views": {"scan_period": 100}}}
+        with self._make_clique(1, config_patch=config_patch) as clique:
+            clique.make_query(
+                f'CREATE MATERIALIZED VIEW mv REFRESH AFTER 4 SECOND TO "{target}" '
+                f'EMPTY AS SELECT key, value FROM "{source}"')
+            view_id = get(self._statement_path(clique) + "/@id")
+            progress_path = clique.materialized_views_path + "/progress/" + view_id
+            progress = get(progress_path)
+            assert progress["last_completed_timeslot"]
+            assert progress["next_refresh_time"]
+            assert read_table(target) == []
+            wait(lambda: read_table(target) == rows)
+
+            refreshes = clique.get_profiler_counter("clickhouse/yt/materialized_views/refresh_count")
+            transaction_starts = clique.get_profiler_counter(
+                "clickhouse/yt/materialized_views/refresh_transaction_start_count")
+            wait(lambda: refreshes.get(default=0) > transaction_starts.get(default=0))
+
+
 class TestMaterializedViewsQueue(MaterializedViewsTestBase, ClickHouseTestBase, ClickHouseQueueAgentTestBase):
     NUM_TEST_PARTITIONS = 3
 
@@ -1133,7 +1357,6 @@ class TestMaterializedViewsQueue(MaterializedViewsTestBase, ClickHouseTestBase, 
 
             wait(lambda: get(progress_path + "/queue_consumer_initialized"), timeout=10)
             unregister_queue_consumer(f"{self.tmp_path}/source", consumer_path)
-            sync_unmount_table(consumer_path)
             remove(consumer_path)
 
             rows = [{"key": 1, "value": "new"}]
@@ -1231,6 +1454,10 @@ class TestMaterializedViewsQueue(MaterializedViewsTestBase, ClickHouseTestBase, 
             ])
 
             wait(lambda: read_table(f"{self.tmp_path}/int_target") == [{"key": 2, "value": 42}], timeout=10)
+            wait(lambda: any(
+                partition["partition_index"] == 0 and partition["last_error"]
+                for partition in get(progress_path)["partitions"]
+            ), timeout=10)
             progress = get(progress_path)
             partitions = {
                 partition["partition_index"]: partition
@@ -1334,6 +1561,18 @@ class TestMaterializedViewsQueue(MaterializedViewsTestBase, ClickHouseTestBase, 
                 return [row["offset"] for row in offsets] == [1]
 
             wait(offset_is_restored)
+            refreshes = clique.get_profiler_counter("clickhouse/yt/materialized_views/refresh_count")
+            transaction_starts = clique.get_profiler_counter(
+                "clickhouse/yt/materialized_views/refresh_transaction_start_count")
+            refresh_count = refreshes.get(default=0)
+            wait(lambda: refreshes.get(default=0) > refresh_count)
+            transaction_start_count = transaction_starts.get(default=0)
+            assert transaction_start_count > 0
+
+            refresh_count = refreshes.get(default=0)
+            wait(lambda: refreshes.get(default=0) >= refresh_count + 3)
+            assert transaction_starts.get() == transaction_start_count
+
             advance_consumer(
                 consumer_path, f"{self.tmp_path}/source", partition_index=0, old_offset=1, new_offset=0)
             wait(offset_is_restored)

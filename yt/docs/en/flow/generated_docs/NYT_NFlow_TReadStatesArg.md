@@ -22,7 +22,7 @@ Key for point lookup (mode 2). Accepted in two forms:
 
 * **YSON Dict** `{column = value; ...}` &mdash; for each target table (`key_states` of the Computation and each table of the external_state_manager/joiner with its own `key_schema_override`) the dict is decomposed by its key schema; columns absent from the schema are ignored.
 * **YSON List** of positional values &mdash; passed to tables as-is, without adaptation to their schema. ||
-|| `name` | **Type**: `std::optional<std::string>`
+|| `name` | **Type**: `std::optional<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`>`
 Filter by exact state name; applies to all sections (key/partition/external). If set, only rows with this state name are returned in each section. ||
 || `target` | **Type**: [NYT::NFlow::EFlowStateTarget](./all_yson_structs#NYT_NFlow_EFlowStateTarget)
 **Default value**: `all`

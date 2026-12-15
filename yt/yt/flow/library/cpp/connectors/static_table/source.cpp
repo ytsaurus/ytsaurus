@@ -4,7 +4,7 @@
 #include <yt/yt/flow/library/cpp/common/schema.h>
 #include <yt/yt/flow/library/cpp/common/time_provider.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/api/client.h>
 #include <yt/yt/client/api/options.h>
@@ -1059,6 +1059,9 @@ TSystemTimestamp TSourceController::ExtractTimestamp(
             THROW_ERROR_EXCEPTION_UNLESS(timestampNode->GetType() == ENodeType::Uint64, "Expected ui64 for milliseconds timestamp, got %v", timestampNode->GetType());
             instant = TInstant::MilliSeconds(timestampNode->AsUint64()->GetValue());
             return TSystemTimestamp(instant.Seconds());
+        case ETimestampFormat::Microseconds:
+            THROW_ERROR_EXCEPTION_UNLESS(timestampNode->GetType() == ENodeType::Uint64, "Expected ui64 for microseconds timestamp, got %v", timestampNode->GetType());
+            return TSystemTimestamp(TInstant::MicroSeconds(timestampNode->AsUint64()->GetValue()).Seconds());
     }
 }
 

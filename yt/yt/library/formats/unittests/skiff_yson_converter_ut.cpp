@@ -18,9 +18,13 @@
 #include <library/cpp/yt/string/stream.h>
 #include <library/cpp/yt/string/string.h>
 
+#include <util/string/cast.h>
 #include <util/string/hex.h>
 
 #include <util/stream/mem.h>
+
+#include <cmath>
+#include <limits>
 
 namespace NYT::NFormats {
 namespace {
@@ -227,6 +231,85 @@ TEST(TYsonSkiffConverterTest, SimpleTypes)
         ConvertHexToTextYson(Date32(), CreateSimpleTypeSchema(EWireType::String32), "00000000"),
         "Unexpected wire type: expected one of \"int8\", \"int16\", \"int32\", \"int64\", "
         "\"var_int32\", \"var_int64\", \"yson32\", got \"string32\"");
+}
+
+TEST(TYsonSkiffConverterTest, RejectsWrongLengthTzDatetimePayloads)
+{
+    const auto logicalType = TzDatetime();
+    const auto schema = CreateTupleSchema({
+        CreateSimpleTypeSchema(EWireType::Uint32),
+        CreateSimpleTypeSchema(EWireType::Uint16),
+    });
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        ConvertYsonHex(logicalType, schema, R"("abcde")"),
+        "Invalid length of TzType<unsigned int>: 5");
+    EXPECT_THROW_WITH_SUBSTRING(
+        ConvertYsonHex(logicalType, schema, R"("abcdefg")"),
+        "Invalid length of TzType<unsigned int>: 7");
+
+    for (auto hex : {"000000", "00000000", "0000000001"}) {
+        SCOPED_TRACE(hex);
+        EXPECT_THROW_WITH_SUBSTRING(
+            ConvertHexToTextYson(logicalType, schema, hex),
+            "Premature end of stream while parsing Skiff");
+    }
+}
+
+TEST(TYsonSkiffConverterTest, RejectsInvalidTzTupleChildren)
+{
+    const TComplexTypeFieldDescriptor field("datetime", TzDatetime());
+    const auto timeValueSchema = CreateSimpleTypeSchema(EWireType::Uint32);
+    const auto tzIdSchema = CreateSimpleTypeSchema(EWireType::Uint16);
+    const auto signedTzIdSchema = CreateSimpleTypeSchema(EWireType::Int16);
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        CreateYsonToSkiffConverter(field, CreateTupleSchema({timeValueSchema})),
+        R"(Wire type "tuple" must have two children, got 1)");
+    EXPECT_THROW_WITH_SUBSTRING(
+        CreateYsonToSkiffConverter(field, CreateTupleSchema({timeValueSchema, tzIdSchema, tzIdSchema})),
+        R"(Wire type "tuple" must have two children, got 3)");
+    EXPECT_THROW_WITH_SUBSTRING(
+        CreateYsonToSkiffConverter(field, CreateTupleSchema({timeValueSchema, signedTzIdSchema})),
+        R"(Second child must have wire type "uint16", got "int16")");
+}
+
+TEST(TYsonSkiffConverterTest, DoubleRejectsFloatWireType)
+{
+    const auto floatSchema = CreateSimpleTypeSchema(EWireType::Float);
+    const auto expectedError = R"(Unexpected wire type: expected one of "double", "yson32", got "float")";
+    EXPECT_THROW_WITH_SUBSTRING(ConvertYsonHex(Double(), floatSchema, "1."), expectedError);
+    EXPECT_THROW_WITH_SUBSTRING(ConvertHexToTextYson(Double(), floatSchema, "0000803f"), expectedError);
+
+    const auto listSchema = CreateRepeatedVariant8Schema({floatSchema});
+    EXPECT_THROW_WITH_SUBSTRING(ConvertYsonHex(List(Double()), listSchema, "[]"), expectedError);
+    EXPECT_THROW_WITH_SUBSTRING(ConvertHexToTextYson(List(Double()), listSchema, "ff"), expectedError);
+}
+
+TEST(TYsonSkiffConverterTest, FloatWireTypeRejectsFiniteOverflow)
+{
+    const auto logicalType = Optional(Yson());
+    const auto schema = SkiffOptional(CreateSimpleTypeSchema(EWireType::Float));
+    constexpr double maxFiniteFloat = std::numeric_limits<float>::max();
+    const double nextDoubleAboveMaxFloat = std::nextafter(maxFiniteFloat, std::numeric_limits<double>::infinity());
+
+    EXPECT_EQ(ConvertYsonHex(logicalType, schema, FloatToString(maxFiniteFloat)), "01" "ffff7f7f");
+    EXPECT_EQ(ConvertYsonHex(logicalType, schema, FloatToString(-maxFiniteFloat)), "01" "ffff7fff");
+    EXPECT_THROW_WITH_SUBSTRING(
+        ConvertYsonHex(logicalType, schema, FloatToString(nextDoubleAboveMaxFloat)),
+        R"(Value 3.402823466385289e+38 is out of range of wire type "float")");
+    EXPECT_THROW_WITH_SUBSTRING(
+        ConvertYsonHex(logicalType, schema, FloatToString(-nextDoubleAboveMaxFloat)),
+        R"(Value -3.402823466385289e+38 is out of range of wire type "float")");
+}
+
+TEST(TYsonSkiffConverterTest, NonFiniteValuesRoundTripAsFloat)
+{
+    const auto logicalType = Optional(Yson());
+    const auto schema = SkiffOptional(CreateSimpleTypeSchema(EWireType::Float));
+    for (const auto* value : {"%nan", "%inf", "%-inf"}) {
+        EXPECT_EQ(ConvertHexToTextYson(logicalType, schema, ConvertYsonHex(logicalType, schema, value)), value);
+    }
 }
 
 TEST(TYsonSkiffConverterTest, Yson32)

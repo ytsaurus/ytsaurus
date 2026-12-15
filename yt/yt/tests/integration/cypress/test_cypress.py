@@ -2586,8 +2586,7 @@ class TestCypress(YTEnvSetup):
 
         def wait_for_counter_to_change():
             wait(lambda: gauge.get() > 0, ignore_exceptions=True)
-        checker = self.spawn_additional_thread(name="wait for profiling counter to change",
-                                               target=wait_for_counter_to_change)
+        checker = self.submit_additional_task(wait_for_counter_to_change)
 
         # Both tables should exceed it's expiration time by now, and only 1 table processed at a time,
         # the other one should be lagging behind.
@@ -2595,7 +2594,7 @@ class TestCypress(YTEnvSetup):
         assert exists("//tmp/table")
         assert exists("//tmp/other_table")
 
-        checker.join()
+        checker.result()
 
     @authors("babenko")
     def test_copy_preserve_expiration_time(self):
@@ -5063,6 +5062,25 @@ class TestCypress(YTEnvSetup):
             "path": "//tmp/m",
             "revision": get("//tmp/m/@revision"),
         }])
+
+    @authors("h0pless")
+    @pytest.mark.parametrize("detach_child", [True, False])
+    def test_remove_snapshot_by_id(self, detach_child):
+        table_id = create("table", "//tmp/table")
+        tx = start_transaction()
+        lock("//tmp/table", mode="snapshot", tx=tx)
+        if detach_child:
+            remove("//tmp/table")
+
+        if self.ENABLE_TMP_ROOTSTOCK:
+            expected_error = "Cannot remove snapshot-locked node .*"
+        elif detach_child:
+            expected_error = "Node is not a child"
+        else:
+            expected_error = "Cannot take .* lock for node .* since .* lock is already taken by same transaction .*"
+        assert exists(f"#{table_id}", tx=tx)
+        with raises_yt_error(expected_error):
+            remove(f"#{table_id}", tx=tx)
 
 
 ##################################################################

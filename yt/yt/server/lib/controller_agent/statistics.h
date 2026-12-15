@@ -16,6 +16,11 @@ std::vector<NChunkClient::NProto::TDataStatistics> GetOutputDataStatistics(const
 
 THashMap<int, i64> GetOutputPipeIdleTimes(const TStatistics& jobStatistics);
 
+std::optional<i64> FindMaxUsedTmpfsSize(
+    const TStatistics& jobStatistics,
+    const std::string& volumeId,
+    int tmpfsIndex);
+
 void FillTrafficStatistics(
     const NStatisticPath::TStatisticPath& namePrefix,
     TStatistics& statistics,

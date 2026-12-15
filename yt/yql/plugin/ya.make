@@ -16,6 +16,7 @@ ENDIF()
 
 PEERDIR(
     yt/yt/core
+    yt/yt/library/profiling
     yt/yt/ytlib
 )
 

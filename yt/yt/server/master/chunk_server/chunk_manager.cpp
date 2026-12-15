@@ -38,6 +38,7 @@
 #include "s3_medium_type_handler.h"
 #include "sequoia_chunk_refresher.h"
 #include "sequoia_replicas_modifier.h"
+#include "used_medium_index_set.h"
 
 #include <yt/yt/server/master/cell_master/alert_manager.h>
 #include <yt/yt/server/master/cell_master/bootstrap.h>
@@ -159,8 +160,6 @@
 #include <yt/yt/core/rpc/retrying_channel.h>
 
 #include <yt/yt/core/logging/log.h>
-
-#include <yt/yt/core/misc/mex_set.h>
 
 #include <yt/yt/core/yson/string.h>
 
@@ -2030,6 +2029,9 @@ public:
 
         const auto& address = node->GetDefaultAddress();
 
+        auto nodeHolder = TEphemeralObjectPtr<TNode>(node);
+        auto nodeRegistrationRevision = node->GetRegistrationRevision();
+
         // Node resource usage and limits should be changed inside a mutation,
         // so we store them at the beginning of the job heartbeat processing, then work
         // with local copies and update real values via mutation at the end.
@@ -2229,6 +2231,10 @@ public:
                 }
 
                 JobController_->ScheduleJobs(jobType, &schedulingContext);
+                // Scheduling may switch context, allowing the node to be unregistered or removed.
+                if (!node->CheckDataNodeIsAliveAndUnchanged(nodeRegistrationRevision)) {
+                    return;
+                }
             }
         }
 
@@ -2236,7 +2242,14 @@ public:
             NProto::TJobSpec jobSpec;
             jobSpec.set_type(ToProto(scheduledJob->GetType()));
 
-            if (!scheduledJob->FillJobSpec(Bootstrap_, &jobSpec)) {
+            auto fillJobSpecResult = scheduledJob->FillJobSpec(Bootstrap_, &jobSpec);
+
+            // FillJobSpec may switch context, allowing the node to be unregistered or removed.
+            if (!node->CheckDataNodeIsAliveAndUnchanged(nodeRegistrationRevision)) {
+                return;
+            }
+
+            if (!fillJobSpecResult) {
                 continue;
             }
 
@@ -2451,7 +2464,7 @@ public:
         return chunkList;
     }
 
-    void CreateMediumPrologue(const std::string& name)
+    void ValidateMediumCreation(const std::string& name, std::optional<int> hintIndex)
     {
         ValidateMediumName(name);
 
@@ -2462,9 +2475,31 @@ public:
                 name);
         }
 
-        if (MediumMap_.GetSize() >= MaxMediumCount) {
+        if (MediumMap_.GetSize() >= GetMaxMediumCount()) {
             THROW_ERROR_EXCEPTION("Medium count limit %v is reached",
-                MaxMediumCount);
+                GetMaxMediumCount());
+        }
+
+        if (hintIndex && !IsValidRealMediumIndex(*hintIndex)) {
+            YT_TLOG_ALERT_IF(
+                Bootstrap_->IsSecondaryMaster(),
+                "Invalid medium index hint")
+                .With("MediumName", name)
+                .With("MediumIndex", *hintIndex);
+            THROW_ERROR_EXCEPTION("Requested medium index %v is not allowed for real media objects",
+                *hintIndex);
+        }
+
+        if (hintIndex && FindMediumByIndex(*hintIndex)) {
+            YT_TLOG_ALERT_IF(
+                Bootstrap_->IsSecondaryMaster(),
+                "Medium index hint is already in use")
+                .With("MediumName", name)
+                .With("MediumIndex", *hintIndex);
+            THROW_ERROR_EXCEPTION(
+                NYTree::EErrorCode::AlreadyExists,
+                "Medium with requested index %v already exists",
+                *hintIndex);
         }
     }
 
@@ -2475,7 +2510,7 @@ public:
         std::optional<int> hintIndex,
         TObjectId hintId) override
     {
-        CreateMediumPrologue(name);
+        ValidateMediumCreation(name, hintIndex);
 
         auto objectManager = Bootstrap_->GetObjectManager();
         auto id = objectManager->GenerateId(EObjectType::DomesticMedium, hintId);
@@ -2499,7 +2534,7 @@ public:
             THROW_ERROR_EXCEPTION("S3 media creation is not allowed");
         }
 
-        CreateMediumPrologue(name);
+        ValidateMediumCreation(name, hintIndex);
 
         auto objectManager = Bootstrap_->GetObjectManager();
         auto id = objectManager->GenerateId(EObjectType::S3Medium, hintId);
@@ -2630,9 +2665,7 @@ public:
 
     TMedium* FindMediumByIndex(int index) const override
     {
-        return index >= 0 && index < MaxMediumCount
-            ? IndexToMediumMap_[index]
-            : nullptr;
+        return GetOrDefault(IndexToMediumMap_, index, nullptr);
     }
 
     TMedium* GetMediumByIndexOrThrow(int index) const override
@@ -3031,8 +3064,8 @@ private:
 
     NHydra::TEntityMap<TMedium, TEntityMapTypeTraits<TMedium>> MediumMap_;
     THashMap<std::string, TMedium*> NameToMediumMap_;
-    std::vector<TMedium*> IndexToMediumMap_;
-    TMexIntSet UsedMediumIndexes_;
+    TMediumMap<TMedium*> IndexToMediumMap_;
+    TUsedMediumIndexSet UsedMediumIndexes_;
 
     TMediumId DefaultStoreMediumId_;
     TMedium* DefaultStoreMedium_ = nullptr;
@@ -6934,7 +6967,7 @@ private:
 
         MediumMap_.Clear();
         NameToMediumMap_.clear();
-        IndexToMediumMap_ = std::vector<TMedium*>(MaxMediumCount, nullptr);
+        IndexToMediumMap_.clear();
         UsedMediumIndexes_.Clear();
 
         ChunksCreated_ = 0;
@@ -8169,8 +8202,11 @@ private:
 
     int GetFreeMediumIndex()
     {
+        YT_VERIFY(std::ssize(IndexToMediumMap_) < GetMaxMediumCount());
+
         auto mediumIndex = UsedMediumIndexes_.GetMex();
-        YT_VERIFY(mediumIndex < MaxMediumCount);
+        YT_VERIFY(IsValidRealMediumIndex(mediumIndex));
+
         return mediumIndex;
     }
 
@@ -8235,11 +8271,9 @@ private:
         EmplaceOrCrash(NameToMediumMap_, medium->GetName(), medium);
 
         auto mediumIndex = medium->GetIndex();
-        YT_VERIFY(mediumIndex >= 0 && mediumIndex < MaxMediumCount);
+        YT_VERIFY(IsValidRealMediumIndex(mediumIndex));
+        EmplaceOrCrash(IndexToMediumMap_, mediumIndex, medium);
         YT_VERIFY(UsedMediumIndexes_.Insert(mediumIndex));
-
-        YT_VERIFY(!IndexToMediumMap_[mediumIndex]);
-        IndexToMediumMap_[mediumIndex] = medium;
 
         YT_TLOG_INFO("Medium created")
             .With("Id", medium->GetId())
@@ -8252,10 +8286,10 @@ private:
         EraseOrCrash(NameToMediumMap_, medium->GetName());
 
         auto mediumIndex = medium->GetIndex();
-        YT_VERIFY(UsedMediumIndexes_.Erase(mediumIndex));
 
-        YT_VERIFY(IndexToMediumMap_[mediumIndex] == medium);
-        IndexToMediumMap_[mediumIndex] = nullptr;
+        YT_VERIFY(FindMediumByIndex(mediumIndex) == medium);
+        EraseOrCrash(IndexToMediumMap_, mediumIndex);
+        YT_VERIFY(UsedMediumIndexes_.Erase(mediumIndex));
     }
 
     void InitializeMediumConfig(TDomesticMedium* medium)

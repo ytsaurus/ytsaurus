@@ -139,6 +139,25 @@ void TCacheLocation::InitializePendingDownloadsTracker()
 {
     try {
         PendingDownloadsTracker_->InitializeStats(GetAvailableSpaceForDownloads());
+
+        auto profiler = Profiler_.WithPrefix("/pending_downloads");
+
+        profiler.AddFuncGauge("/remaining_space_last_observed", MakeStrong(this), [this] {
+            return PendingDownloadsTracker_->GetStats().RemainingSpaceLastObserved;
+        });
+        profiler.AddFuncGauge("/remaining_space_estimate_low", MakeStrong(this), [this] {
+            return PendingDownloadsTracker_->GetStats().RemainingSpaceEstimateLow;
+        });
+        profiler.AddFuncGauge("/remaining_space_estimate_high", MakeStrong(this), [this] {
+            return PendingDownloadsTracker_->GetStats().RemainingSpaceEstimateHigh;
+        });
+        profiler.AddFuncGauge("/modifications_in_progress", MakeStrong(this), [this] {
+            return PendingDownloadsTracker_->GetStats().ModificationsInProgress;
+        });
+        profiler.AddFuncGauge("/seconds_since_last_observation", MakeStrong(this), [this] {
+            auto lastObservedAt = PendingDownloadsTracker_->GetStats().LastObservedAt;
+            return (TInstant::Now() - lastObservedAt).SecondsFloat();
+        });
     } catch (const std::exception& ex) {
         Crash(TError("Failed to initialize pending downloads tracker")
             .With(ex));
@@ -353,10 +372,8 @@ i64 TCacheLocation::GetAvailableSpaceForDownloads() const
 
     auto config = Bootstrap_->GetDynamicConfigManager()->GetConfig();
 
-    auto statistics = NFS::GetDiskSpaceStatistics(GetPath());
-
-    auto availableSpace = statistics.AvailableSpace;
-    availableSpace -= statistics.TotalSpace * config->ExecNode->ChunkCache->DiskSpaceGapRatio;
+    auto availableSpace = NFS::GetDiskSpaceStatistics(GetPath()).AvailableSpace;
+    availableSpace -= config->ExecNode->ChunkCache->DiskSpaceGapBytes;
 
     if (config->ExecNode->ChunkCache->EnforceCacheQuota) {
         availableSpace = std::min(availableSpace, GetQuota() - GetUsedSpace());

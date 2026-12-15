@@ -39,7 +39,6 @@ public:
     {
         auto state = StateClient_.GetState(message->Key);
 
-        TPayloadBuilder builder(state->Schema);
         i64 key = GetColumnValue<i64>(message, "key");
         auto textKey = GetColumnValue<std::string>(message, "text_key");
         i64 value = GetColumnValue<i64>(message, "value");

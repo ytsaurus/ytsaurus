@@ -5,6 +5,7 @@
 #include <yt/yt/server/lib/misc/interned_attributes.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NMaintenanceTrackerServer {
 
@@ -21,6 +22,7 @@ void TClusterProxyNode::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TClusterProxyNode);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TClusterProxyNode);
 
 ////////////////////////////////////////////////////////////////////////////////
 

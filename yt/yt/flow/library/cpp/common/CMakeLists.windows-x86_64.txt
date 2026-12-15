@@ -43,6 +43,7 @@ target_link_libraries(library-cpp-common PUBLIC
   yt-library-formats
   yt-library-heavy_schema_validation
   library-cpp-file_storage
+  library-cpp-status_profiler
   library-query-base
   library-query-engine_api
   library-tvm-service
@@ -79,8 +80,10 @@ target_sources(library-cpp-common PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/flow_core_build_info.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/flow_core_version.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/flow_view.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/progress.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/inflight_tracker.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/input_context.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/internal_urls.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/job_directory.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/key.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/key_column_names.cpp
@@ -110,10 +113,12 @@ target_sources(library-cpp-common PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/source_controller.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/source.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/spec.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/spec_validation.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/state_cache.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/state.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/state_provider.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/stream_buffer_duration.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/stream_inflight.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/stream_inflight_limits.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/stream_spec_storage_state.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/stream_spec_storage.cpp

@@ -5,6 +5,7 @@
 #include <yt/yt/server/master/cell_master/public.h>
 
 #include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
 
 #include <yt/yt/core/yson/string.h>
 
@@ -32,6 +33,7 @@ private:
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TAttributeSet, 0x2cd16d2b);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TAttributeSet);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

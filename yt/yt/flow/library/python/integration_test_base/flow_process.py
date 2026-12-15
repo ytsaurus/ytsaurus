@@ -13,6 +13,7 @@ from typing import Callable
 
 import yatest.common
 
+from yt.common import wait
 from yt.wrapper import yson
 from yt.yt.flow.library.python.bullied_process import BulliedProcess, ProblemsConfig
 
@@ -306,7 +307,7 @@ class FlowSimpleProcessFederation:
         self._pipeline.start()
 
     def wait(self, **kwargs):
-        self._pipeline.wait(**kwargs)
+        wait(lambda: not self._pipeline.is_running(), **kwargs)
 
     def stop(self):
         for process in self.controllers + self.workers:

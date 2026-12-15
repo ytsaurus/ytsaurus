@@ -5,6 +5,7 @@
 #include <yt/yt/core/misc/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
 
 #include <util/generic/hash.h>
 
@@ -37,6 +38,9 @@ public:
 
     PHOENIX_DECLARE_TEMPLATE_TYPE(TGossipValue, 0xebb9de9d);
 };
+
+template <class TValue>
+void Serialize(const TGossipValue<TValue>& value, NYson::IYsonConsumer* consumer);
 
 ////////////////////////////////////////////////////////////////////////////////
 

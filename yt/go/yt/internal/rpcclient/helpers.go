@@ -15,6 +15,7 @@ import (
 	"go.ytsaurus.tech/yt/go/proto/client/table_client"
 	"go.ytsaurus.tech/yt/go/proto/core/misc"
 	"go.ytsaurus.tech/yt/go/proto/core/ytree"
+	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yson"
 	"go.ytsaurus.tech/yt/go/yt"
 	"go.ytsaurus.tech/yt/go/yt/internal"
@@ -173,6 +174,31 @@ func makeAttributeFilter(f *ytree.TAttributeFilter) []string {
 		return nil
 	}
 	return f.GetKeys()
+}
+
+// convertRichPath serializes path the way TRichYPath::Parse reads it: attributes followed by the unquoted path.
+func convertRichPath(path ypath.YPath) ([]byte, error) {
+	var rich ypath.Rich
+	switch p := path.(type) {
+	case ypath.Path:
+		return []byte(p), nil
+	case *ypath.Path:
+		return []byte(*p), nil
+	case ypath.Rich:
+		rich = p
+	case *ypath.Rich:
+		rich = *p
+	default:
+		return []byte(path.YPath()), nil
+	}
+
+	rawPath := rich.Path
+	rich.Path = ""
+	attrs, err := yson.Marshal(rich)
+	if err != nil {
+		return nil, err
+	}
+	return append(bytes.TrimSuffix(attrs, []byte(`""`)), rawPath...), nil
 }
 
 func convertTransactionOptions(opts *yt.TransactionOptions) *rpc_proxy.TTransactionalOptions {

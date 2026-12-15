@@ -360,7 +360,7 @@ void TComputationCounters::ProfileResponse(NProto::NCompanion::EResponseStatus s
 TStateMetrics TComputationCounters::GetStateMetrics(
     TStringBuf direction,
     TStringBuf stateType,
-    const std::string& stateName)
+    const TStateName& stateName)
 {
     auto key = Format("%v/%v/%v", direction, stateType, stateName);
 
@@ -370,7 +370,7 @@ TStateMetrics TComputationCounters::GetStateMetrics(
         auto profiler = Profiler_
             .WithTag("direction", std::string(direction))
             .WithTag("state_type", std::string(stateType))
-            .WithTag("state_name", stateName);
+            .WithTag("state_name", stateName.Underlying());
         it = StateMetrics_.emplace(key, TStateMetrics{
                 .Size = profiler.Summary("/state/size"),
                 .ItemCount = profiler.Summary("/state/item_count"),

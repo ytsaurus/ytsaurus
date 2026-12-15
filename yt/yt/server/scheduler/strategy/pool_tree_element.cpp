@@ -2320,12 +2320,6 @@ bool TPoolTreeOperationElement::IsGang() const
     return Spec_->IsGang;
 }
 
-bool TPoolTreeOperationElement::IsDefaultGpuFullHost() const
-{
-    return Spec_->SchedulingSegment.value_or(ESchedulingSegment::Default) == ESchedulingSegment::Default &&
-        AggregatedInitialMinNeededAllocationResources_.GetGpu() == FullHostGpuAllocationGpuDemand;
-}
-
 
 void TPoolTreeOperationElement::BuildElementMapping(TFairSharePostUpdateContext* context)
 {

@@ -21,7 +21,7 @@ class TNativeAuthenticator
 public:
     explicit TNativeAuthenticator(std::function<TError(TTvmId)> sourceValidator)
         : AuthenticationManager_(TNativeAuthenticationManager::Get())
-        , TvmService_(AuthenticationManager_->GetTvmService())
+        , TvmService_(AuthenticationManager_->TryGetTvmService())
         , SourceValidator_(std::move(sourceValidator))
     { }
 

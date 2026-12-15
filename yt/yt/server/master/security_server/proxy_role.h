@@ -28,6 +28,7 @@ public:
 
 private:
     PHOENIX_DECLARE_TYPE(TProxyRole, 0x9846be23);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TProxyRole);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -536,7 +536,7 @@ class Queue(TableBase):
         self.with_timestamp = with_timestamp
 
         # replicas_plan is None for plain queues, or a list of {"mode", "hunks", "preserve_timestamps"} plans.
-        # For replicated queues, self.path is the replicated_table receiving writes;
+        # For replicated queues, self.path is the source receiving writes;
         # self.replicas describes the ordered tables serving reads. The source and hunk
         # replicas own their storages independently of the shared hunk_storages registry.
         self.replicas_plan = replicas_plan
@@ -569,9 +569,6 @@ class Queue(TableBase):
 
     def _replica_path(self, index):
         return f"{self.base_path}/{self.name}.replica_{index}"
-
-    def _replica_hunk_storage_path(self, index):
-        return f"{self.base_path}/{self.name}.replica_{index}.hunk_storage"
 
     def _create_table_hunk_storage(self, table_path, hunk_storage_path, *, erasure):
         attributes = {"tablet_count": random.randint(1, 5)}
@@ -633,10 +630,27 @@ class Queue(TableBase):
         self.mount_state.mount(tablet_index=None)
 
     def _create_replica(self, plan, erasure, start_row_indexes, cumulative_data_weights):
-        assert self.cluster_name is not None
         index = len(self.replicas)
         replica_path = self._replica_path(index)
-        replica_id = master_client.create("table_replica", attributes={
+        replica_id = self._create_replica_id(plan, replica_path, start_row_indexes)
+        hunk_storage_name = self._create_replica_table(
+            plan, replica_path, replica_id, erasure, start_row_indexes, cumulative_data_weights)
+        master_client.alter_table_replica(replica_id, enabled=True)
+
+        self.replicas.append({
+            "index": index,
+            "path": replica_path,
+            "replica_id": replica_id,
+            "mode": plan["mode"],
+            "hunks": plan["hunks"],
+            "erasure": erasure,
+            "hunk_storage_name": hunk_storage_name,
+            "trimmed_row_counts": list(start_row_indexes),
+        })
+
+    def _create_replica_id(self, plan, replica_path, start_row_indexes):
+        assert self.cluster_name is not None
+        return master_client.create("table_replica", attributes={
             "table_path": self.path,
             "cluster_name": self.cluster_name,
             "replica_path": replica_path,
@@ -646,6 +660,9 @@ class Queue(TableBase):
             "preserve_timestamps": plan.get("preserve_timestamps", True),
         })
 
+    def _create_replica_table(
+        self, plan, replica_path, replica_id, erasure, start_row_indexes, cumulative_data_weights,
+    ):
         replica_attributes = copy.deepcopy(self.replica_attributes)
         schema = copy.deepcopy(QUEUE_SCHEMA if plan["hunks"] else QUEUE_SCHEMA_NO_HUNKS)
         if self.with_timestamp:
@@ -665,25 +682,14 @@ class Queue(TableBase):
         master_client.create("table", replica_path, attributes=replica_attributes)
         hunk_storage_name = None
         if plan["hunks"]:
-            hunk_storage_path = self._replica_hunk_storage_path(index)
+            hunk_storage_path = f"{replica_path}.hunk_storage"
             hunk_storage_name = hunk_storage_path.rsplit("/", 1)[-1]
             hunk_storage_id = self._create_table_hunk_storage(
                 replica_path, hunk_storage_path, erasure=erasure)
             master_client.set(f"{replica_path}/@hunk_storage_id", hunk_storage_id)
 
         master_client.mount_table(replica_path, sync=True)
-        master_client.alter_table_replica(replica_id, enabled=True)
-
-        self.replicas.append({
-            "index": index,
-            "path": replica_path,
-            "replica_id": replica_id,
-            "mode": plan["mode"],
-            "hunks": plan["hunks"],
-            "erasure": erasure,
-            "hunk_storage_name": hunk_storage_name,
-            "trimmed_row_counts": list(start_row_indexes),
-        })
+        return hunk_storage_name
 
     def add_replica(self, plan):
         assert self.replicated
@@ -711,7 +717,10 @@ class Queue(TableBase):
         self._wait_for_written_rows(replica["path"], list(range(self.tablet_count)))
         logger.info(f"Setting replica {replica['path']} mode={mode}")
         master_client.alter_table_replica(replica["replica_id"], mode=mode)
+        self._wait_for_replica_mode(replica, mode)
+        replica["mode"] = mode
 
+    def _wait_for_replica_mode(self, replica, mode):
         def applied():
             tablets = master_client.get(f"{self.path}/@tablets")
             return all(
@@ -725,7 +734,16 @@ class Queue(TableBase):
             error_message=f"Replica {replica['path']} did not switch to {mode}",
             client=master_client,
         )
-        replica["mode"] = mode
+
+    def _sync_replica_paths(self):
+        if not self.replicated:
+            return [self.path]
+        return [replica["path"] for replica in self.replicas if replica["mode"] == "sync"]
+
+    def _read_paths(self):
+        if not self.replicated:
+            return [self.path]
+        return [replica["path"] for replica in self.replicas]
 
     def _get_trimmed_row_counts(self, path):
         for replica in self.replicas:
@@ -937,8 +955,7 @@ class Queue(TableBase):
         # inside the caller's transaction to limit Python-side payload buffering.
         chunk_bytes = cfg.write_insert_chunk_bytes
         # The default rejects replicated-table writes when no sync replica exists.
-        require_sync_replica = not self.replicated or any(
-            replica["mode"] == "sync" for replica in self.replicas)
+        require_sync_replica = bool(self._sync_replica_paths())
 
         written_row_count = list(self.written_row_count)
         cumulative_data_weights = list(self.cumulative_data_weights)
@@ -1078,7 +1095,7 @@ class Queue(TableBase):
                 tablet_client.trim_rows(path, tablet_index, trimmed_row_count)
                 return True
             except YtError as err:
-                if not (err.is_tablet_not_mounted() or err.is_tablet_in_intermediate_state()):
+                if not self._is_retriable_trim_error(err):
                     raise
                 return False
 
@@ -1087,6 +1104,9 @@ class Queue(TableBase):
             error_message=f"Tablet {tablet_index} of {path} did not become ready for trimming",
             client=tablet_client,
         )
+
+    def _is_retriable_trim_error(self, err):
+        return err.is_tablet_not_mounted() or err.is_tablet_in_intermediate_state()
 
     def _select_data_rows(self, tablet_index, start_row_index, limit):
         return list(tablet_client.select_rows(
@@ -1272,6 +1292,140 @@ class Queue(TableBase):
                 raise YtError(
                     f"Read up to row index {next_row_index} in {path}, tablet {tablet_index}, "
                     f"but expected {written_row_count}")
+
+
+class ChaosQueue(Queue):
+    def __init__(self, *args, chaos_cell_bundle, **kwargs):
+        # Ordered chaos replicas require timestamps and strong commit ordering.
+        kwargs["with_timestamp"] = True
+        super().__init__(*args, **kwargs)
+        assert self.replicated
+        self.chaos_cell_bundle = chaos_cell_bundle
+        self.chaos_table_path = f"{self.path}.chaos"
+        self.path = super()._replica_path(0)
+        self.replication_source["path"] = self.path
+
+    def _replica_path(self, index):
+        # self.replicas contains only the additional replicas; the sync source is replica_0.
+        return super()._replica_path(index + 1)
+
+    def _create_replicated(self, attributes, erasure):
+        logger.info(f"Creating chaos queue {self.path} with replicas {self.replicas_plan}, erasure: {erasure}")
+        # Give the card a Cypress owner under the run directory, so expiration and
+        # recursive cleanup also remove the card and its replica objects.
+        master_client.create("chaos_replicated_table", self.chaos_table_path, attributes={
+            "chaos_cell_bundle": self.chaos_cell_bundle,
+            "schema": QUEUE_SCHEMA_NO_HUNKS + [{"name": "$timestamp", "type": "uint64"}],
+            "owns_replication_card": True,
+            "replicated_table_options": {"enable_replicated_table_tracker": False},
+        })
+        self.replication_card_id = master_client.get(f"{self.chaos_table_path}/@replication_card_id")
+        self.replica_attributes = copy.deepcopy(attributes)
+        self.replica_attributes["commit_ordering"] = "strong"
+        self.replica_attributes.setdefault("mount_config", {})["validate_row_index_in_chaos_replication"] = True
+
+        # A permanent sync queue replica keeps writes possible even when all of
+        # the randomly configured replicas are async. All tables are ordered.
+        source = self.replication_source
+        source.update(mode="sync", erasure=erasure, trimmed_row_counts=[0] * self.tablet_count)
+        source["replica_id"] = self._create_replica_id(source, self.path, [0] * self.tablet_count)
+        source["hunk_storage_name"] = self._create_replica_table(
+            source, self.path, source["replica_id"], erasure,
+            [0] * self.tablet_count, [0] * self.tablet_count)
+        master_client.alter_table_replica(source["replica_id"], enabled=True)
+        cell_tag = _get_external_cell_tag(self.path)
+        if cell_tag is not None:
+            self.replica_attributes["external_cell_tag"] = cell_tag
+        for plan in self.replicas_plan:
+            self._create_replica(plan, erasure, [0] * self.tablet_count, [0] * self.tablet_count)
+        self._wait_for_replication_era()
+        self.mount_state.mount(tablet_index=None)
+
+    def _create_replica_id(self, plan, replica_path, start_row_indexes):
+        assert self.cluster_name is not None
+        return master_client.create("chaos_table_replica", attributes={
+            "replication_card_id": self.replication_card_id,
+            "cluster_name": self.cluster_name,
+            "replica_path": replica_path,
+            "content_type": "queue",
+            "mode": plan["mode"],
+            "enabled": False,
+            "enable_replicated_table_tracker": False,
+            # There are no concurrent writes during creation. Starting at the
+            # next era avoids replaying the prefix omitted from a new replica.
+            "catchup": False,
+        })
+
+    def _wait_for_replication_era(self, expected_modes=None):
+        tables = [self.replication_source, *self.replicas]
+        modes = {table["replica_id"]: table["mode"] for table in tables}
+        modes.update(expected_modes or {})
+
+        def applied():
+            card = master_client.get(f"#{self.replication_card_id}/@")
+            if not card["coordinator_cell_ids"]:
+                return False
+            for replica_id, mode in modes.items():
+                replica = card["replicas"].get(replica_id, {})
+                if replica.get("mode") != mode or replica.get("state") != "enabled":
+                    return False
+            for table in tables:
+                tablets = master_client.get(f"{table['path']}/@tablets")
+                if len(tablets) != self.tablet_count:
+                    return False
+                for tablet in tablets:
+                    orchid = master_client.get(f"//sys/tablets/{tablet['tablet_id']}/orchid")
+                    tablet_card = orchid.get("replication_card")
+                    if not tablet_card or tablet_card["era"] != card["era"]:
+                        return False
+                    # The card is cached before the tablet applies its era.
+                    if orchid.get("replication_era") != card["era"]:
+                        return False
+                    if modes[table["replica_id"]] == "sync" and orchid.get("write_mode") != "direct":
+                        return False
+            return True
+
+        wait_for_tablet_condition(
+            applied,
+            error_message=f"Chaos replicas of {self.path} did not apply the replication era",
+            client=master_client,
+        )
+
+    def _wait_for_replica_mode(self, replica, mode):
+        self._wait_for_replication_era({replica["replica_id"]: mode})
+
+    def _sync_replica_paths(self):
+        return [self.path, *super()._sync_replica_paths()]
+
+    def _read_paths(self):
+        # The permanent sync source is also an ordered replica with readable data.
+        return [self.path, *super()._read_paths()]
+
+    def add_replica(self, plan):
+        # Ordered writes serialize after commit; wait before seeding the new
+        # replica's row indexes and cumulative weights at the current tail.
+        self._wait_for_written_rows(self.path, list(range(self.tablet_count)))
+        super().add_replica(plan)
+        self._wait_for_replication_era()
+
+    def trim(self, tablet_index, trimmed_row_count):
+        # Row arrival precedes progress propagation to the card and other tablets.
+        # The trim retry below waits for that propagation before removing logs.
+        super().trim(tablet_index, trimmed_row_count)
+        self._trim_rows(self.path, tablet_index, trimmed_row_count)
+        self.replication_source["trimmed_row_counts"][tablet_index] = trimmed_row_count
+
+    def _is_retriable_trim_error(self, err):
+        return super()._is_retriable_trim_error(err) or err.contains_text(
+            "Could not trim tablet since some replicas may not be replicated up to this point")
+
+    def relink_table_hunk_storage(self, table):
+        super().relink_table_hunk_storage(table)
+        self._wait_for_replication_era()
+
+    def _remove_replicated(self):
+        super()._remove_replicated()
+        master_client.remove(self.chaos_table_path)
 
 
 class StaticTable(TableBase):
@@ -1537,7 +1691,15 @@ def write_queues_under_transaction(writes, spec, retry_count, expected_unmounted
                 1722,  # SyncReplicaIsNotKnown
                 1723,  # SyncReplicaIsNotInSyncMode
                 1724,  # SyncReplicaIsNotWritten
+                1728,  # UserWriteBlockedByReplicator
                 1732,  # SyncReplicaNotInSync
+                1742,  # TabletReplicationEraMismatch
+                1750,  # TabletReplicationEraIsUnknown
+                # Chaos coordinators reject these during transaction prepare.
+                3206,  # ShortcutNotFound
+                3207,  # ShortcutHasDifferentEra
+                3208,  # ShortcutRevoked
+                11016,  # ChaosCoordinatorsAreNotAvailable (before distributed commit)
             )))
         if commit_started and not rejected_before_commit:
             raise UnknownWriteCommitOutcome(
@@ -1555,13 +1717,7 @@ def write_queues_under_transaction(writes, spec, retry_count, expected_unmounted
         except_action=on_write_error)
 
     for queue, tablet_plan in writes:
-        paths = [queue.path]
-        if queue.replicated:
-            paths = [
-                replica["path"] for replica in queue.replicas
-                if replica["mode"] == "sync"
-            ]
-        for path in paths:
+        for path in queue._sync_replica_paths():
             queue._wait_for_written_rows(path, sorted(set(tablet_plan)))
 
 
@@ -1634,6 +1790,18 @@ def test_queue_and_hunk_storage(base_path, spec, attributes, args):
     cfg = spec.queue_and_hunk_storage
     if cfg.max_table_count < 1:
         raise YtError("queue_and_hunk_storage.max_table_count must be positive")
+    if not (0 <= cfg.create_replicated_probability <= 1 and
+            0 <= cfg.create_chaos_probability <= 1 and
+            cfg.create_replicated_probability + cfg.create_chaos_probability <= 1):
+        raise YtError("Queue replication creation probabilities must be in [0, 1] and sum to at most 1")
+    if cfg.create_replicated_probability or cfg.create_chaos_probability:
+        if not 1 <= cfg.replicated_min_replicas <= cfg.replicated_max_replicas:
+            raise YtError("Expected 1 <= replicated_min_replicas <= replicated_max_replicas")
+    # A chaos card allows 128 replicas, including the permanent sync source.
+    if cfg.create_chaos_probability and cfg.replicated_max_replicas >= 128:
+        raise YtError("Chaos queues support at most 127 additional replicas")
+    if cfg.create_chaos_probability and not cfg.chaos_cell_bundle:
+        raise YtError("queue_and_hunk_storage.chaos_cell_bundle is required for chaos replication")
 
     logging.getLogger('Yt').setLevel(logging.DEBUG)
 
@@ -1684,11 +1852,14 @@ def test_queue_and_hunk_storage(base_path, spec, attributes, args):
         tablet_count = random.choice(range(1, 6))
         replicas_plan = None
         replicated_table_hunks = False
-        if random.random() < spec.queue_and_hunk_storage.create_replicated_probability:
+        kind = random.random()
+        chaos = kind < cfg.create_chaos_probability
+        if kind < cfg.create_chaos_probability + cfg.create_replicated_probability:
             replicas_plan = _make_replicas_plan()
             replicated_table_hunks = (
                 random.random() < spec.queue_and_hunk_storage.replicated_table_hunks_probability)
-        queue = Queue(
+        queue_class = ChaosQueue if chaos else Queue
+        queue = queue_class(
             base_path,
             queue_name,
             tablet_count=tablet_count,
@@ -1696,6 +1867,7 @@ def test_queue_and_hunk_storage(base_path, spec, attributes, args):
             cluster_name=cluster_name,
             replicated_table_hunks=replicated_table_hunks,
             with_timestamp=replicas_plan is not None and random.random() < cfg.replica_timestamp_probability,
+            **({"chaos_cell_bundle": cfg.chaos_cell_bundle} if chaos else {}),
         )
         queue.create(attributes, erasure=random.choice([True, False]))
         queues[queue_name] = queue
@@ -1898,11 +2070,7 @@ def test_queue_and_hunk_storage(base_path, spec, attributes, args):
             if not need_to_read:
                 continue
 
-            paths = (
-                [replica["path"] for replica in queue.replicas]
-                if queue.replicated else [queue.path]
-            )
-            for path in paths:
+            for path in queue._read_paths():
                 if queue.replicated:
                     queue._wait_for_written_rows(path, list(range(queue.tablet_count)))
                 queue._read_table_and_check(path, spec)

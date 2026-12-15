@@ -4,6 +4,7 @@
 #include <yt/yt/server/master/cell_master/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NCypressServer {
 
@@ -26,6 +27,7 @@ void TAccessControlObject::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TAccessControlObject);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TAccessControlObject);
 
 ////////////////////////////////////////////////////////////////////////////////
 

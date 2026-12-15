@@ -32,6 +32,7 @@
 #include <yt/yt/core/misc/collection_helpers.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NChunkServer {
 
@@ -75,6 +76,7 @@ void TChunkExportData::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TChunkExportData);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkExportData);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -231,8 +233,12 @@ void TChunk::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(8, Schema_);
     PHOENIX_REGISTER_FIELD(9, ErasureCodec_);
 
-#define XX(tag, flag) \
-    registrar.template PropertyField<tag, &TThis::Get##flag, &TThis::Set##flag>(#flag)();
+#define XX(tag, flag)        \
+    registrar.PropertyField( \
+        tag,                 \
+        #flag,               \
+        &TThis::Get##flag,   \
+        &TThis::Set##flag)();
 
     XX(10, Movable)
     XX(11, Overlayed)
@@ -242,36 +248,44 @@ void TChunk::RegisterMetadata(auto&& registrar)
 
 #undef XX
 
-    registrar.template VirtualField<15>("Parents_", [] (TThis* this_, auto& context) {
-        auto parents = NYT::Load<TCompactVector<TChunkTreeRawPtr, TypicalChunkParentCount>>(context);
-        for (auto parent : parents) {
-            ++this_->Parents_[parent];
-        }
-    }, [] (const TThis* this_, auto& context) {
-        // COMPAT(shakurov)
-        TCompactVector<TChunkTreeRawPtr, TypicalChunkParentCount> parents;
-        for (auto [chunkTree, refCount] : this_->Parents_) {
-            for (auto i = 0; i < refCount; ++i) {
-                parents.push_back(chunkTree);
+    registrar.VirtualField(
+        /*tag*/ 15,
+        "Parents_",
+        [] (TThis* this_, auto& context) {
+            auto parents = NYT::Load<TCompactVector<TChunkTreeRawPtr, TypicalChunkParentCount>>(context);
+            for (auto parent : parents) {
+                ++this_->Parents_[parent];
             }
-        }
-        std::sort(parents.begin(), parents.end(), TObjectIdComparer());
-        NYT::Save(context, parents);
-    })();
+        },
+        [] (const TThis* this_, auto& context) {
+            // COMPAT(shakurov)
+            TCompactVector<TChunkTreeRawPtr, TypicalChunkParentCount> parents;
+            for (auto [chunkTree, refCount] : this_->Parents_) {
+                for (auto i = 0; i < refCount; ++i) {
+                    parents.push_back(chunkTree);
+                }
+            }
+            std::sort(parents.begin(), parents.end(), TObjectIdComparer());
+            NYT::Save(context, parents);
+        })();
 
-    registrar.template VirtualField<16>("ReplicasData_", [] (TThis* this_, auto& context) {
-        // NB: Replicas data type depends on ErasureCodec_, which is loaded above.
-        if (NYT::Load<bool>(context)) {
-            this_->MutableReplicasData()->Load(context);
-        }
-    }, [] (const TThis* this_, auto& context) {
-        if (this_->ReplicasData_) {
-            NYT::Save(context, true);
-            this_->ReplicasData_->Save(context);
-        } else {
-            NYT::Save(context, false);
-        }
-    })();
+    registrar.VirtualField(
+        /*tag*/ 16,
+        "ReplicasData_",
+        [] (TThis* this_, auto& context) {
+            // NB: Replicas data type depends on ErasureCodec_, which is loaded above.
+            if (NYT::Load<bool>(context)) {
+                this_->MutableReplicasData()->Load(context);
+            }
+        },
+        [] (const TThis* this_, auto& context) {
+            if (this_->ReplicasData_) {
+                NYT::Save(context, true);
+                this_->ReplicasData_->Save(context);
+            } else {
+                NYT::Save(context, false);
+            }
+        })();
 
     PHOENIX_REGISTER_FIELD(17, PerCellExportData_,
         .template Serializer<TUniquePtrSerializer<>>());
@@ -326,8 +340,6 @@ void TChunk::RegisterMetadata(auto&& registrar)
         }
     });
 }
-
-PHOENIX_DEFINE_TYPE(TChunk);
 
 void TChunk::AddParent(TChunkTree* parent)
 {
@@ -1046,6 +1058,9 @@ TStoredChunkReplicaList TChunk::GetStoredReplicaList(bool includeNonOnlineReplic
     }
     return replicas;
 }
+
+PHOENIX_DEFINE_TYPE(TChunk);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunk);
 
 ////////////////////////////////////////////////////////////////////////////////
 

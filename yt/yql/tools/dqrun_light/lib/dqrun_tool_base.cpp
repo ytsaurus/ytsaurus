@@ -190,8 +190,10 @@ TDqRunToolBase::TDqRunToolBase(TString name)
             dqGateway = CreateRemoteDqGateway();
         } else {
             std::function<NActors::IActor*(void)> metricsPusherFactory = {};
-            dqGateway = CreateLocalDqGateway(GetFuncRegistry().Get(), compFactory, CreateDqTaskTransformFactory(), CreateDqTaskPreprocessorFactories(),
-                 EnableSpilling_, CreateAsyncIoFactory(), DqThreads_, GetMetricsRegistry(), metricsPusherFactory);
+            dqGateway = CreateLocalDqGateway(
+                GetFuncRegistry().Get(), compFactory, CreateDqTaskTransformFactory(),
+                CreateDqTaskPreprocessorFactories(),
+                EnableSpilling_, CreateAsyncIoFactory(), DqThreads_, GetMetricsRegistry(), metricsPusherFactory);
         }
 
         return GetDqDataProviderInitializer(&CreateDqExecTransformer, dqGateway, compFactory, /*metrics=*/{}, GetFileStorage(), /*externalUser=*/false, GetDqCliqueValidator());

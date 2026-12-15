@@ -77,6 +77,10 @@ private:
             .With("Targets", targets)
             .With("SessionTimeout", sessionTimeout);
 
+        if (options->ErasureCodec != NErasure::ECodec::None) {
+            THROW_ERROR_EXCEPTION("Distributed chunk sessions require replicated journal chunks");
+        }
+
         NodeDirectory_->MergeFrom(request->node_directory());
 
         // The targets are not confirmed on master until the journal writer opens.

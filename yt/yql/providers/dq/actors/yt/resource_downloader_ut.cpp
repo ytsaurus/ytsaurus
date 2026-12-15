@@ -37,14 +37,7 @@ namespace NYql {
             const NActors::TActorId Wrapper;
         };
 
-        void CheckAlternativeSource(bool firstSucceeds) {
-            using namespace NActors;
-            TTempDir tempDir;
-            TTestActorRuntimeBase runtime;
-            runtime.Initialize();
-            const auto wrapper = runtime.AllocateEdgeActor();
-            const auto parent = runtime.AllocateEdgeActor();
-            auto coordinator = MakeIntrusive<TDownloadCoordinator>(runtime.GetNodeId(0), wrapper);
+        TResourceManagerOptions MakeDownloadOptions(const TTempDir& tempDir) {
             TResourceManagerOptions options;
             options.UploadClusterAddress = "cluster.yt";
             options.YtBackend.SetUser("worker-user");
@@ -53,10 +46,22 @@ namespace NYql {
             options.TmpDir = tempDir.Name() + "/download";
             options.FileCache = MakeIntrusive<TFileCache>(tempDir.Name() + "/cache", 1024);
             TResourceFile file;
-            file.LocalFileName = "shared-file";
+            file.LocalFileName = "ab";
             file.RemoteFileName = "udfs/shared-file";
             options.Files.push_back(file);
+            return options;
+        }
 
+        void CheckAlternativeSource(bool firstSucceeds) {
+            using namespace NActors;
+            TTempDir tempDir;
+            TTestActorRuntimeBase runtime;
+            runtime.Initialize();
+            const auto wrapper = runtime.AllocateEdgeActor();
+            const auto parent = runtime.AllocateEdgeActor();
+            auto coordinator = MakeIntrusive<TDownloadCoordinator>(runtime.GetNodeId(0), wrapper);
+            auto options = MakeDownloadOptions(tempDir);
+            const auto& file = options.Files.front();
             const auto first = runtime.Register(CreateResourceDownloader(options, coordinator),
                                                 0, 0, TMailboxType::Simple, 0, parent);
             const auto readA = runtime.GrabEdgeEvent<TEvReadFile>(wrapper, TDuration::Seconds(5));
@@ -117,6 +122,54 @@ namespace NYql {
 
         Y_UNIT_TEST(ConcurrentSourcesUseSeparateFilesAndOneCacheEntry) {
             CheckAlternativeSource(true);
+        }
+
+        Y_UNIT_TEST(RetriesAfterCacheRenameFails) {
+            using namespace NActors;
+            TTempDir tempDir;
+            TTestActorRuntimeBase runtime;
+            runtime.Initialize();
+            const auto wrapper = runtime.AllocateEdgeActor();
+            const auto parent = runtime.AllocateEdgeActor();
+            auto coordinator = MakeIntrusive<TDownloadCoordinator>(runtime.GetNodeId(0), wrapper);
+            auto options = MakeDownloadOptions(tempDir);
+            options.MaxRetries = 2;
+            const auto downloader = runtime.Register(CreateResourceDownloader(options, coordinator),
+                                                     0, 0, TMailboxType::Simple, 0, parent);
+            runtime.SetScheduledEventFilter([downloader] (auto&, auto& event, auto, auto&) {
+                return event->GetRecipientRewrite() != downloader || event->GetTypeRewrite() != TEvTick::EventType;
+            });
+            runtime.SetDispatchTimeout(TDuration::Seconds(5));
+
+            const auto first = runtime.GrabEdgeEvent<TEvReadFile>(wrapper, TDuration::Seconds(5));
+            UNIT_ASSERT(first);
+            const auto& staging = std::get<1>(*first->Get());
+            TFsPath(staging).Parent().MkDirs();
+            TFileOutput(staging).Write("first", 5);
+            // A directory at the canonical file path forces rename to fail after a successful read.
+            const auto destination = TFsPath(options.FileCache->GetDir()) / "a" / "b";
+            destination.MkDirs();
+            const auto beforeFailure = runtime.GetCurrentTime();
+            runtime.Send(new IEventHandle(downloader, wrapper,
+                new TEvReadFileResponse(first->Get()->RequestId, NYT::TErrorOr<void>())));
+
+            const auto retry = runtime.GrabEdgeEvent<TEvReadFile>(wrapper, TDuration::Seconds(10));
+            UNIT_ASSERT(retry && retry->Sender == downloader);
+            UNIT_ASSERT(runtime.GetCurrentTime() > beforeFailure);
+            UNIT_ASSERT(!options.FileCache->Contains("ab"));
+            UNIT_ASSERT_VALUES_EQUAL(TFileInput(staging).ReadAll(), "first");
+            UNIT_ASSERT(NFs::Remove(destination.GetPath()));
+            TFileOutput(std::get<1>(*retry->Get())).Write("second", 6);
+            runtime.Send(new IEventHandle(downloader, wrapper,
+                new TEvReadFileResponse(retry->Get()->RequestId, NYT::TErrorOr<void>())));
+
+            TAutoPtr<IEventHandle> completion;
+            const auto* complete = runtime.GrabEdgeEvent<TEvDownloadComplete>(completion, TDuration::Seconds(5));
+            UNIT_ASSERT(complete && completion->Sender == downloader);
+            UNIT_ASSERT(complete->FailedObjectIds.empty());
+            const auto cached = options.FileCache->FindFile("ab");
+            UNIT_ASSERT(cached);
+            UNIT_ASSERT_VALUES_EQUAL(TFileInput(*cached).ReadAll(), "second");
         }
     } // Y_UNIT_TEST_SUITE(TResourceDownloaderTest)
 

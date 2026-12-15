@@ -73,18 +73,18 @@ public:
         return New<TReadDelayJobInitContext>(StateManager_, Underlying_->WithPrefix(prefix));
     }
 
-    const std::string& GetPrefix() const override
+    const TStateName& GetPrefix() const override
     {
         return Underlying_->GetPrefix();
     }
 
 protected:
-    IExternalStateManagerPtr GetExternalStateManagerOrThrow(const std::string& /*name*/) const override
+    IExternalStateManagerPtr GetExternalStateManagerOrThrow(const TStateName& /*name*/) const override
     {
         THROW_ERROR MakeError();
     }
 
-    IExternalStateJoinerPtr GetExternalStateJoinerOrThrow(const std::string& name) const override
+    IExternalStateJoinerPtr GetExternalStateJoinerOrThrow(const TStateName& name) const override
     {
         return StateManager_->GetExternalStateJoinerOrThrow(name);
     }
@@ -105,7 +105,7 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TTransformOrderedSourceComputation::ValidateSpec(const TComputationSpec& spec)
+void TTransformOrderedSourceComputation::ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& /*context*/)
 {
     ValidateOrderedSourceSpec(spec, "TTransformOrderedSourceComputation");
     if (spec.GroupBySchema && spec.GroupBySchema->GetColumnCount() != 0) {
@@ -163,6 +163,7 @@ void TTransformOrderedSourceComputation::DoExecute(const IComputationRunContextP
         }
 
         DoInit(std::move(initContext));
+        CommitInitialSourceProgress();
         isFinished = UpdateStatus(/*reportTime*/ now, /*systemWatermark*/ now, WatermarkGenerator_->Apply(BuildInflights(context, now), {*ActiveSourceStreamId_}));
         FinishRunIteration();
     }

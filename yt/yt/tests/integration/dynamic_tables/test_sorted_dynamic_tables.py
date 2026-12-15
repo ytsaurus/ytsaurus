@@ -8,7 +8,7 @@ from yt_commands import (
     create_tablet_cell_bundle, start_transaction, abort_transaction, commit_transaction, lock,
     insert_rows, select_rows, lookup_rows, delete_rows,
     lock_rows, alter_table, read_table, write_table, remount_table,
-    generate_timestamp, wait_for_cells, sync_create_cells,
+    generate_timestamp, generate_uuid, wait_for_cells, sync_create_cells,
     sync_mount_table, sync_unmount_table, sync_freeze_table,
     sync_unfreeze_table, sorted_dicts, mount_table, update_nodes_dynamic_config,
     sync_reshard_table, sync_flush_table, sync_compact_table,
@@ -1553,7 +1553,7 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
 
     @authors("avmatrosov")
     def test_chunk_profiling(self):
-        path = "//tmp/t"
+        path = f"//tmp/{generate_uuid()}"
         sync_create_cells(1)
         self._create_simple_table(path)
         sync_mount_table(path)
@@ -1929,10 +1929,11 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
 
     @authors("lukyan")
     def test_filter_ranges_by_chunk_boundaries(self):
+        table_path = f"//tmp/{generate_uuid()}"
         sync_create_cells(1)
         create(
             "table",
-            "//tmp/t",
+            table_path,
             attributes={
                 "dynamic": True,
                 "optimize_for": "scan",
@@ -1941,45 +1942,46 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
                     {"name": "value", "type": "string", "group": "b"}]
             })
 
-        sync_mount_table("//tmp/t")
+        sync_mount_table(table_path)
 
         rows = [{"key": i, "value": 'V'} for i in range(5, 10)]
-        insert_rows("//tmp/t", rows)
+        insert_rows(table_path, rows)
 
         # flush table
-        sync_unmount_table("//tmp/t")
-        sync_mount_table("//tmp/t")
+        sync_unmount_table(table_path)
+        sync_mount_table(table_path)
 
-        res = select_rows("* from [//tmp/t]")
+        res = select_rows(f"* from [{table_path}]")
         print_debug(res)
         assert_items_equal(res, rows)
 
         # wait more than update_sensor_service_tree_period
         time.sleep(3)
 
-        profiler = profiler_factory().at_tablet_node("//tmp/t", fixed_tags={
-            "table_path": "//tmp/t",
+        profiler = profiler_factory().at_tablet_node(table_path, fixed_tags={
+            "table_path": table_path,
             "medium": "default",
         })
 
         data_bytes_counter = profiler.counter("select/chunk_reader_statistics/data_bytes_read_from_cache")
-        assert_items_equal(select_rows("* from [//tmp/t]"), rows)
+        assert_items_equal(select_rows(f"* from [{table_path}]"), rows)
         wait(lambda: data_bytes_counter.get_delta() > 0)
         saved_size = data_bytes_counter.get_delta()
 
         data_bytes_counter2 = profiler.counter("select/chunk_reader_statistics/data_bytes_read_from_cache")
-        assert_items_equal(select_rows("* from [//tmp/t]"), rows)
-        assert_items_equal(select_rows("* from [//tmp/t] where key between 1 and 3"), [])
+        assert_items_equal(select_rows(f"* from [{table_path}]"), rows)
+        assert_items_equal(select_rows(f"* from [{table_path}] where key between 1 and 3"), [])
         wait(lambda: data_bytes_counter2.get_delta() > 0)
 
         assert saved_size == data_bytes_counter2.get_delta()
 
     @authors("lukyan")
     def test_skip_value_blocks_for_missing_keys(self):
+        table_path = f"//tmp/{generate_uuid()}"
         sync_create_cells(1)
         create(
             "table",
-            "//tmp/t",
+            table_path,
             attributes={
                 "dynamic": True,
                 "optimize_for": "scan",
@@ -1988,46 +1990,46 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
                     {"name": "value", "type": "string", "group": "b"}]
             })
 
-        set("//tmp/t/@mount_config/skip_value_blocks_for_missing_keys", True)
+        set(f"{table_path}/@mount_config/skip_value_blocks_for_missing_keys", True)
 
-        sync_mount_table("//tmp/t")
+        sync_mount_table(table_path)
 
         rows = [{"key": i, "value": 'V' * 10000} for i in range(1, 30, 10)]
-        insert_rows("//tmp/t", rows)
+        insert_rows(table_path, rows)
 
         # flush table
-        sync_unmount_table("//tmp/t")
-        sync_mount_table("//tmp/t")
+        sync_unmount_table(table_path)
+        sync_mount_table(table_path)
 
-        res = select_rows("* from [//tmp/t]")
+        res = select_rows(f"* from [{table_path}]")
         print_debug(res)
         assert_items_equal(res, rows)
 
         # wait more than update_sensor_service_tree_period
         time.sleep(3)
 
-        profiler = profiler_factory().at_tablet_node("//tmp/t", fixed_tags={
-            "table_path": "//tmp/t",
+        profiler = profiler_factory().at_tablet_node(table_path, fixed_tags={
+            "table_path": table_path,
             "medium": "default",
         })
 
         data_bytes_counter = profiler.counter("select/chunk_reader_statistics/data_bytes_read_from_cache")
 
-        assert_items_equal(select_rows("* from [//tmp/t] where key between 2 and 8"), [])
+        assert_items_equal(select_rows(f"* from [{table_path}] where key between 2 and 8"), [])
         wait(lambda: data_bytes_counter.get_delta() > 0)
         metric_value = data_bytes_counter.get_delta()
         assert metric_value < 10000
 
-        assert_items_equal(select_rows("* from [//tmp/t] where key between 10 and 12"), [{"key": 11, "value": 'V' * 10000}])
+        assert_items_equal(select_rows(f"* from [{table_path}] where key between 10 and 12"), [{"key": 11, "value": 'V' * 10000}])
         wait(lambda: data_bytes_counter.get_delta() > metric_value)
         metric_value2 = data_bytes_counter.get_delta()
         assert metric_value2 > 10000
 
-        set("//tmp/t/@mount_config/skip_value_blocks_for_missing_keys", False)
+        set(f"{table_path}/@mount_config/skip_value_blocks_for_missing_keys", False)
 
-        remount_table("//tmp/t")
+        remount_table(table_path)
 
-        assert_items_equal(select_rows("* from [//tmp/t] where key between 2 and 8"), [])
+        assert_items_equal(select_rows(f"* from [{table_path}] where key between 2 and 8"), [])
         wait(lambda: data_bytes_counter.get_delta() > metric_value2)
         metric_value3 = data_bytes_counter.get_delta()
         assert metric_value3 > 10000

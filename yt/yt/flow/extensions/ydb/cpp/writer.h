@@ -3,7 +3,7 @@
 #include "attributes.h"
 #include "public.h"
 
-#include <yt/yt/flow/library/cpp/misc/public.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/core/concurrency/nonblocking_queue.h>
 #include <yt/yt/core/logging/log.h>

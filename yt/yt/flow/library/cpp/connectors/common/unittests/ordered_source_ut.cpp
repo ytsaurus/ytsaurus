@@ -8,7 +8,7 @@
 #include <yt/yt/flow/library/cpp/common/unittests/mock/source_context.h>
 #include <yt/yt/flow/library/cpp/common/unittests/mock/state.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/concurrency/delayed_executor.h>
@@ -322,7 +322,7 @@ private:
         return ReadConfig->TrimAtCall && ReadConfig->ReadCallCount >= ReadConfig->TrimAtCall->first;
     }
 
-    void DoReportPersistedOffset(TOffset offsetExclusive) override
+    void DoReportPersistedOffset(TOffset offsetExclusive) final
     {
         UpdatePartitionInfo(TPartitionInfoUpdate{.CommittedOffsetExclusive = offsetExclusive});
     }
@@ -378,44 +378,6 @@ YT_FLOW_DEFINE_SOURCE(TUndeclaredTestSource);
 
 static_assert(TSourceIsReplayStable<TTestSource>::value);
 static_assert(!TSourceIsReplayStable<TUndeclaredTestSource>::value);
-
-////////////////////////////////////////////////////////////////////////////////
-
-DECLARE_REFCOUNTED_CLASS(TCanonicalizingTestSource);
-
-class TCanonicalizingTestSource
-    : public TTestSource
-{
-public:
-    using TTestSource::TTestSource;
-
-    const std::optional<TOffset>& GetReportedPersistedOffset() const
-    {
-        return ReportedPersistedOffset_;
-    }
-
-private:
-    TOffset NormalizeOffset(const TOffset& offset) const override
-    {
-        if (offset.Underlying().GetCount() == 0) {
-            return offset;
-        }
-        YT_VERIFY(offset.Underlying().GetCount() == 2 || offset.Underlying().GetCount() == 4);
-        return MakeKey(
-            FromUnversionedValue<i64>(offset.Underlying()[0]),
-            FromUnversionedValue<i64>(offset.Underlying()[1]));
-    }
-
-    void DoReportPersistedOffset(TOffset offsetExclusive) override
-    {
-        ReportedPersistedOffset_ = std::move(offsetExclusive);
-    }
-
-private:
-    std::optional<TOffset> ReportedPersistedOffset_;
-};
-
-DEFINE_REFCOUNTED_TYPE(TCanonicalizingTestSource);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -634,43 +596,6 @@ TEST_F(TOrderedSourceTest, Simple)
         ASSERT_EQ(OffsetToInt(persistedState->PersistedOffsetExclusive), 3LL);
         ASSERT_EQ(OffsetToInt(persistedState->PublishedOffsetExclusive), 3LL);
     }
-}
-
-TEST_F(TOrderedSourceTest, LegacyBoundariesAreNormalizedDuringInit)
-{
-    RunInInvoker([&] {
-        Source->Terminate();
-    });
-    Source.Reset();
-
-    const auto legacyBoundary = MakeKey(10, 2, -1, -1);
-    auto legacyState = New<TOrderedSourcePartitionState>();
-    legacyState->CommittedOffsetExclusive = legacyBoundary;
-    legacyState->PersistedOffsetExclusive = legacyBoundary;
-    legacyState->PublishedOffsetExclusive = legacyBoundary;
-    legacyState->MaxOffsetExclusive = legacyBoundary;
-    legacyState->OffsetMemory->clear();
-    StateManager->Set("/source/v0", ConvertToYsonString(legacyState));
-
-    const auto canonicalizingSource = New<TCanonicalizingTestSource>(SourceContext, MakeDynamicSourceContext());
-    Source = canonicalizingSource;
-    const auto [state, reportedPersistedOffset] = RunInInvoker([&] {
-        canonicalizingSource->Init(StateManager->CreateContext()->WithPrefix("source"));
-        StateManager->Sync();
-        return std::pair(
-            ConvertTo<TOrderedSourcePartitionStatePtr>(StateManager->Get("/source/v0")),
-            canonicalizingSource->GetReportedPersistedOffset());
-    });
-
-    const auto canonicalBoundary = MakeKey(10, 2);
-    EXPECT_EQ(state->CommittedOffsetExclusive, canonicalBoundary);
-    EXPECT_EQ(state->PersistedOffsetExclusive, canonicalBoundary);
-    EXPECT_EQ(state->PublishedOffsetExclusive, canonicalBoundary);
-    EXPECT_EQ(state->MaxOffsetExclusive, canonicalBoundary);
-    ASSERT_TRUE(reportedPersistedOffset);
-    EXPECT_EQ(*reportedPersistedOffset, canonicalBoundary);
-
-    Reset();
 }
 
 TEST_F(TOrderedSourceTest, ObsoleteOffsetsAreDropped)
@@ -1212,22 +1137,19 @@ TEST_F(TOrderedSourceTest, ExtraAvailabilityErrorStateOutvotesHealthyRead)
         return Source->BuildInflight();
     });
     TDelayedExecutor::WaitForDuration(TDuration::Seconds(1));
-    {
-        const auto inflight = RunInInvoker([&] () {
-            return Source->BuildInflight();
-        });
-        ASSERT_TRUE(inflight->InflightMetrics->UnavailableTimestamp);
-    }
+    std::optional<TSystemTimestamp> observation;
+    RunInInvoker([&] {
+        Source->RefreshUnavailableTimestamp(&observation);
+    });
+    ASSERT_TRUE(observation);
 
     RunInInvoker([&] () {
         Source->SetExtraError(TError());
     });
-    {
-        const auto inflight = RunInInvoker([&] () {
-            return Source->BuildInflight();
-        });
-        ASSERT_FALSE(inflight->InflightMetrics->UnavailableTimestamp);
-    }
+    RunInInvoker([&] {
+        Source->RefreshUnavailableTimestamp(&observation);
+    });
+    ASSERT_FALSE(observation);
 }
 
 TEST_F(TOrderedSourceTest, HealthyStateDoesNotVouchForABrokenOne)
@@ -1593,7 +1515,7 @@ TEST_F(TOrderedSourceTest, ArrivalRateExcludesInitialBacklogAndIgnoresLowerMaxim
                 auto state = New<TOrderedSourcePartitionState>();
                 state->MaxOffsetExclusive = IntToOffset(testCase.RestoredMaximum);
                 state->MaxOffsetIsConfirmed = true;
-                StateManager->Set("/" + prefix + "/v0", ConvertToYsonString(state));
+                StateManager->Set(TStateName("/" + prefix + "/v0"), ConvertToYsonString(state));
             }
             testCase.Source = MakeTestSource(spec, 100, testCase.CommittedOffset);
             testCase.Source->Init(StateManager->CreateContext()->WithPrefix(prefix));

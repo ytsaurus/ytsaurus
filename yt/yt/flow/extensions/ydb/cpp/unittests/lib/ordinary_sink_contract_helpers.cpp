@@ -3,6 +3,7 @@
 #include <yt/yt/flow/library/cpp/common/sink.h>
 
 #include <yt/yt/flow/library/cpp/misc/lexicographically_serialize.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/ytree/convert.h>
 
@@ -407,7 +408,7 @@ IInitContextPtr TFailingInitContext::WithPrefix(TStringBuf /*prefix*/) const
     return New<TFailingInitContext>();
 }
 
-const std::string& TFailingInitContext::GetPrefix() const
+const TStateName& TFailingInitContext::GetPrefix() const
 {
     return Prefix_;
 }

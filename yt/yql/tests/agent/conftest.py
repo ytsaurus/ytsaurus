@@ -43,18 +43,18 @@ class YqlAgent():
 
         initial_dynamic_config = config.get("initial_dynamic_config")
         if initial_dynamic_config is not None:
-            self.apply_dynamic_config(initial_dynamic_config)
+            self.apply_dynamic_config(initial_dynamic_config, flavor=config["initial_dynamic_config_flavor"])
 
     def render_gateways_conf(self, env):
         gateways_text = self.yql_agent.render_gateways_conf()
         return Parse(gateways_text, gateways_config_pb2.TGatewaysConfig())
 
-    def apply_dynamic_config(self, dynconfig):
+    def apply_dynamic_config(self, dynconfig, flavor="default"):
         if self.yql_agent.config.get("enable_qtworker", False) and "gateways" in dynconfig:
             config = self.render_gateways_conf(self.yql_agent.env)
 
             merge_old_dynconfig_into_new_static(config, dynconfig["gateways"])
-            filename = "//sys/yql_agent/proto_gateways/default.conf"
+            filename = f"//sys/yql_agent/proto_gateways/{flavor}.conf"
             create("file", filename, recursive=True, force=True)
             write_file(filename, MessageToString(config).encode('utf-8'))
 
@@ -148,6 +148,7 @@ def build_yql_agent_config(cls):
     config["subprocess_count"] = getattr(cls, "YQL_SUBPROCESS_COUNT", None)
     config["dynamic_config_update_period"] = getattr(cls, "DYNAMIC_CONFIG_UPDATE_PERIOD", "1s")
     config["initial_dynamic_config"] = getattr(cls, "YQL_AGENT_INITIAL_DYNAMIC_CONFIG", None)
+    config["initial_dynamic_config_flavor"] = getattr(cls, "INITIAL_DYNAMIC_CONFIG_FLAVOR", "default")
     config["use_token_resolver"] = getattr(cls, "YQL_USE_TOKEN_RESOLVER", False)
 
     if getattr(cls, "YQL_QTWORKER", False):

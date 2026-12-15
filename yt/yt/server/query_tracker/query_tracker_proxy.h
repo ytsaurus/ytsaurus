@@ -42,6 +42,7 @@ public:
     NApi::TQueryResult GetQueryResult(
         const TQueryId queryId,
         const i64 resultIndex,
+        const NApi::TGetQueryResultOptions& options,
         const std::string& user);
 
     NApi::IUnversionedRowsetPtr ReadQueryResult(

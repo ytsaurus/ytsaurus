@@ -7,6 +7,7 @@
 #include <yt/yt/server/master/tablet_server/tablet_cell_bundle.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NCypressServer {
 
@@ -39,8 +40,6 @@ void TPortalExitNode::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(8, DirectAcd_);
 }
 
-PHOENIX_DEFINE_TYPE(TPortalExitNode);
-
 void TPortalExitNode::FillInheritableAttributes(TTransientAttributes *attributes, ENodeMaterializationReason reason) const
 {
     TCompositeCypressNode::FillInheritableAttributes(attributes, reason);
@@ -58,6 +57,9 @@ void TPortalExitNode::FillInheritableAttributes(TTransientAttributes *attributes
 #undef XX
     }
 }
+
+PHOENIX_DEFINE_TYPE(TPortalExitNode);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TPortalExitNode);
 
 ////////////////////////////////////////////////////////////////////////////////
 

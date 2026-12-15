@@ -13,8 +13,6 @@
 #include "table.h"
 #include "virtual_column.h"
 
-#include <cmath>
-
 #include <yt/yt/server/lib/chunk_pools/helpers.h>
 #include <yt/yt/server/lib/chunk_pools/unordered_chunk_pool.h>
 #include <yt/yt/server/lib/chunk_pools/sorted_chunk_pool.h>
@@ -84,7 +82,10 @@
 #include <DataTypes/DataTypeNullable.h>
 
 #include <Storages/MergeTree/KeyCondition.h>
+
 #include <Storages/VirtualColumnsDescription.h>
+
+#include <cmath>
 
 namespace NYT::NClickHouseServer {
 
@@ -369,14 +370,11 @@ private:
             .With("StripeListStatistics", stripeListStatistics)
             .With("TotalFilteredRowCount", totalFilteredRowCount);
 
-        if (totalFilteredRowCount > 0) {
-            IndexStats_.push_back(CreateKeyConditionIndexStat(
-                stripeListStatistics.RowCount,
-                stripeListStatistics.DataWeight,
-                totalFilteredRowCount,
-                totalFilteredDataWeight
-            ));
-        }
+        IndexStats_.push_back(CreateKeyConditionIndexStat(
+            stripeListStatistics.RowCount,
+            stripeListStatistics.DataWeight,
+            totalFilteredRowCount,
+            totalFilteredDataWeight));
     }
 
     //! Create set index for present virtual columns.
@@ -985,6 +983,15 @@ private:
             .With("UpperBound", upperBound)
             .With("MinKey", toFormattable(chKeys.MinKey.data(), usedKeyColumnCount))
             .With("MaxKey", toFormattable(chKeys.MaxKey.data(), usedKeyColumnCount));
+
+        if (keyCondition->getKeyOrder().compareTuples(
+                chKeys.MinKey.data(),
+                chKeys.MaxKey.data(),
+                usedKeyColumnCount) > 0)
+        {
+            // Bound conversion is approximate, so keep ranges with crossed bounds.
+            return BoolMask(true, true);
+        }
 
         YT_TLOG_TRACE("Checking if predicate can be true in range")
             .With("Scale", scale)

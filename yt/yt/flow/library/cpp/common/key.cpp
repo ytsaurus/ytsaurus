@@ -452,12 +452,12 @@ namespace NYT::NYTree {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-std::string TAssociativeContainerKeyHelper<NFlow::TKey>::Serialize(const NFlow::TKey& key)
+std::string TAssociativeContainerKeyTraits<NFlow::TKey>::Serialize(const NFlow::TKey& key)
 {
     return NYson::ConvertToYsonString(key, NYson::EYsonFormat::Binary).ToString();
 }
 
-NFlow::TKey TAssociativeContainerKeyHelper<NFlow::TKey>::Deserialize(TStringBuf key)
+NFlow::TKey TAssociativeContainerKeyTraits<NFlow::TKey>::Deserialize(TStringBuf key)
 {
     return ConvertTo<NFlow::TKey>(NYson::TYsonStringBuf(key));
 }

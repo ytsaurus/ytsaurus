@@ -1,6 +1,8 @@
-from base import ClickHouseTestBaseWithSharedClique, enable_sequoia
+from base import ClickHouseTestBaseWithSharedClique, Clique, enable_sequoia
 
-from yt_commands import (write_table, authors, create, merge)
+from yt_commands import (write_table, authors, create, get, merge, read_table, sync_create_cells)
+
+from yt_type_helpers import aggregate_state_type, make_column
 
 import yt.yson as yson
 
@@ -16,6 +18,12 @@ class TestColumnarRead(ClickHouseTestBaseWithSharedClique):
         }
     }
 
+    @pytest.fixture(scope="class")
+    def clique_with_query_log(self, _shared_clique_environment):
+        sync_create_cells(1)
+        with Clique(1, export_query_log=True) as clique:
+            yield clique
+
     def _check_single_column(self, clique, type, required, values):
         create(
             "table",
@@ -27,6 +35,131 @@ class TestColumnarRead(ClickHouseTestBaseWithSharedClique):
 
         data = [row["x"] for row in clique.make_query(f"select * from `{self.tmp_path}/t`")]
         assert data == values
+
+    @authors("buyval01")
+    @pytest.mark.parametrize("enable_columnar_read", [False, True])
+    def test_min_max_aggregate_state_read(self, clique, enable_columnar_read):
+        path = f"{self.tmp_path}/states"
+        schema = [
+            make_column("min_state", aggregate_state_type("min", "string")),
+            make_column("max_state", aggregate_state_type("max", "double")),
+            make_column("bool_state", aggregate_state_type("min", "bool")),
+            make_column("float_state", aggregate_state_type("min", "float")),
+        ]
+        create("table", path, attributes={"schema": schema, "optimize_for": "scan"})
+        write_table(
+            path,
+            [
+                {"min_state": "pear", "max_state": -1.25, "bool_state": True, "float_state": 3.5},
+                {"min_state": "apple", "max_state": -3.5, "bool_state": True, "float_state": 1.25},
+                {"min_state": None, "max_state": None, "bool_state": None, "float_state": None},
+            ],
+            input_format=yson.loads(b"<complex_type_mode=positional>yson"),
+        )
+
+        assert clique.make_query(
+            "select minMerge(min_state) as minimum, maxMerge(max_state) as maximum, "
+            "toUInt8(minMerge(bool_state)) as bool_minimum, minMerge(float_state) as float_minimum "
+            f"from `{path}`",
+            settings={"chyt.enable_columnar_read": int(enable_columnar_read)},
+        ) == [{"minimum": "apple", "maximum": -1.25, "bool_minimum": 1, "float_minimum": 1.25}]
+
+    @authors("buyval01")
+    @pytest.mark.parametrize("annotate_native_types", [False, True])
+    def test_min_max_aggregate_state_write(self, clique, annotate_native_types):
+        path = f"{self.tmp_path}/states"
+        schema = [
+            make_column("min_state", aggregate_state_type("min", "string")),
+            make_column("max_state", aggregate_state_type("max", "double")),
+        ]
+        if annotate_native_types:
+            clique.make_query(
+                f"create table `{path}` (min_state AggregateFunction(min, String), "
+                "max_state AggregateFunction(max, Float64)) engine=YtTable()",
+                settings={"chyt.conversion.composite.annotate_result_schema_with_native_types": 1},
+            )
+            types = [column["type_v3"] for column in get(f"{path}/@schema")]
+            assert [(type_["type_name"], type_["tag"]) for type_ in types] == [
+                ("tagged", "AggregateFunction(min, String)"),
+                ("tagged", "AggregateFunction(max, Float64)"),
+            ]
+        else:
+            create("table", path, attributes={"schema": schema, "optimize_for": "scan"})
+        clique.make_query(
+            f"insert into `{path}` "
+            "select minState(''), maxState(toFloat64(0)) from numbers(3)"
+        )
+
+        rows = read_table(path, output_format=yson.loads(b"<complex_type_mode=positional>yson"))
+        assert list(yson.loads(rows, yson_type="list_fragment")) == [
+            {"min_state": "", "max_state": 0.0},
+        ]
+        assert clique.make_query(
+            "select minMerge(min_state) as minimum, maxMerge(max_state) as maximum"
+            f" from `{path}`"
+        ) == [{"minimum": "", "maximum": 0.0}]
+
+    @authors("buyval01")
+    @pytest.mark.parametrize("enable_columnar_read", [False, True])
+    def test_sum_avg_aggregate_state_read(self, clique_with_query_log, enable_columnar_read):
+        path = f"{self.tmp_path}/states"
+        schema = [
+            make_column("sum_state", aggregate_state_type("sum", "int8")),
+            make_column("avg_state", aggregate_state_type("avg", "int8")),
+        ]
+        create("table", path, attributes={"schema": schema, "optimize_for": "scan"})
+        write_table(
+            path,
+            [
+                {"sum_state": 300, "avg_state": [300, 3]},
+                {"sum_state": -20, "avg_state": [130, 1]},
+                {"sum_state": 0, "avg_state": [0, 0]},
+            ],
+            input_format=yson.loads(b"<complex_type_mode=positional>yson"),
+        )
+
+        response = clique_with_query_log.make_query(
+            f"select sumMerge(sum_state) as total, avgMerge(avg_state) as mean from `{path}`",
+            settings={"chyt.enable_columnar_read": int(enable_columnar_read)},
+            full_response=True,
+        )
+        assert response.json()["data"] == [{"total": 280, "mean": 107.5}]
+
+        query_log_rows = clique_with_query_log.wait_and_get_query_log_rows(response.headers["X-ClickHouse-Query-Id"])
+        for columnar, metric in [
+            (True, "columnar_conversion_cpu_time_us"),
+            (False, "non_columnar_conversion_cpu_time_us"),
+        ]:
+            count = sum(
+                row.get("chyt_query_statistics", {})
+                .get("secondary_query_source", {})
+                .get(metric, {})
+                .get("count", 0)
+                for row in query_log_rows
+            )
+            assert (count > 0) == (columnar == enable_columnar_read), f"{metric}: {count} batches"
+
+    @authors("buyval01")
+    def test_sum_avg_aggregate_state_write(self, clique):
+        path = f"{self.tmp_path}/states"
+        schema = [
+            make_column("sum_state", aggregate_state_type("sum", "int8")),
+            make_column("avg_state", aggregate_state_type("avg", "int8")),
+        ]
+        create("table", path, attributes={"schema": schema, "optimize_for": "scan"})
+        clique.make_query(
+            f"insert into `{path}` "
+            "select sumState(toInt8(100)), avgState(toInt8(number)) from numbers(3)"
+        )
+
+        rows = read_table(path, output_format=yson.loads(b"<complex_type_mode=positional>yson"))
+        assert list(yson.loads(rows, yson_type="list_fragment")) == [
+            {"sum_state": 300, "avg_state": [3, 3]},
+        ]
+        assert clique.make_query(
+            "select "
+            f"sumMerge(sum_state) as total, avgMerge(avg_state) as mean from `{path}`"
+        ) == [{"total": 300, "mean": 1.0}]
 
     @authors("ivanzhukov", "babenko")
     @pytest.mark.timeout(240)

@@ -46,6 +46,7 @@ type Encoder struct {
 
 	Invoke            CallInvoker
 	InvokeInTx        CallInvoker
+	InvokeStream      CallInvoker
 	InvokeReadRow     ReadRowInvoker
 	InvokeMultiLookup MultiLookupInvoker
 }
@@ -541,14 +542,6 @@ func (e *Encoder) WriteTable(
 	return nil, xerrors.New("implement me")
 }
 
-func (e *Encoder) ReadTable(
-	ctx context.Context,
-	path ypath.YPath,
-	opts *yt.ReadTableOptions,
-) (r yt.TableReader, err error) {
-	return nil, xerrors.New("implement me")
-}
-
 func (e *Encoder) PartitionTables(
 	ctx context.Context,
 	paths []ypath.YPath,
@@ -562,6 +555,14 @@ func (e *Encoder) ReadTablePartition(
 	cookie []byte,
 	options *yt.ReadTablePartitionOptions,
 ) (r yt.TablePartitionReader, err error) {
+	return nil, xerrors.New("implement me")
+}
+
+func (e *Encoder) GetTableColumnarStatistics(
+	ctx context.Context,
+	paths []ypath.YPath,
+	options *yt.GetTableColumnarStatisticsOptions,
+) (statistics []yt.ColumnarStatistics, err error) {
 	return nil, xerrors.New("implement me")
 }
 

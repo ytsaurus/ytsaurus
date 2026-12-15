@@ -3,6 +3,7 @@ LIBRARY()
 INCLUDE(${ARCADIA_ROOT}/yt/yt/flow/flow.make.inc)
 
 SRCS(
+    computation_duration_metrics.cpp
     config.cpp
     controller.cpp
     controller_service.cpp
@@ -29,6 +30,8 @@ SRCS(
     worker_coef_estimator.cpp
     worker_tracker_service.cpp
     worker_tracker.cpp
+    window_status.cpp
+    window_progress_tracker.cpp
     worker.cpp
     yt_connector.cpp
 )
@@ -46,6 +49,7 @@ PEERDIR(
     yt/yt/flow/library/cpp/distributed_throttler
     yt/yt/flow/library/cpp/misc
     yt/yt/flow/library/cpp/partitioning
+    yt/yt/flow/library/cpp/status_profiler
     yt/yt/flow/library/cpp/tables
     yt/yt/flow/library/cpp/client
     yt/yt/library/cypress_election

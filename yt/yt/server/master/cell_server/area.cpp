@@ -6,6 +6,7 @@
 #include <yt/yt/server/lib/chaos_server/config.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NCellServer {
 
@@ -41,6 +42,7 @@ void TArea::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TArea);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TArea);
 
 ////////////////////////////////////////////////////////////////////////////////
 

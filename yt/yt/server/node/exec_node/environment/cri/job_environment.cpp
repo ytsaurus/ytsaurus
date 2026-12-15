@@ -80,6 +80,7 @@ public:
     TJobEnvironmentCapabilities GetCapabilities() const override
     {
         return {
+            .SupportsSidecars = true,
             .SupportsSidecarVolumeMounts = false,
             .UseJobUserForPrivateSandbox = true,
             .PrivateSandboxPermissions = 0711,
@@ -199,7 +200,7 @@ public:
         YT_ASSERT_THREAD_AFFINITY(JobThread);
 
         // Inject default docker image for job workspace.
-        if (!context.FSSecretary->GetDockerImage() && !context.FSSecretary->GetRootVolumeParams()) {
+        if (!context.FSSecretary->GetDockerImage() && !context.FSSecretary->GetJobRootVolumeParams()) {
             context.FSSecretary->SetDockerImage(ConcreteConfig_->JobProxyImage);
         }
 

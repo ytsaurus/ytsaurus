@@ -5,6 +5,7 @@
 #include <yt/yt/server/master/chunk_server/chunk_list.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NJournalServer {
 
@@ -22,8 +23,6 @@ void TJournalNode::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(2, WriteQuorum_);
     PHOENIX_REGISTER_FIELD(3, Sealed_);
 }
-
-PHOENIX_DEFINE_TYPE(TJournalNode);
 
 void TJournalNode::BeginUpload(const TBeginUploadContext& context)
 {
@@ -72,6 +71,9 @@ TClusterResources TJournalNode::GetTotalResourceUsage() const
         return trunkNode->GetTotalResourceUsage(); // Recurse once.
     }
 }
+
+PHOENIX_DEFINE_TYPE(TJournalNode);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TJournalNode);
 
 ////////////////////////////////////////////////////////////////////////////////
 

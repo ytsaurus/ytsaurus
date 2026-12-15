@@ -6,7 +6,7 @@
 #include <yt/yt/flow/library/cpp/common/sink_controller.h>
 #include <yt/yt/flow/library/cpp/common/source_controller.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/table_client/logical_type.h>
 
@@ -482,6 +482,7 @@ void TPartitioningCoordinator::Commit()
 
 void TPartitioningCoordinator::DoPartitioning(const TFlowViewPtr& flowView)
 {
+    ResourceBalancingWorkerCounts_ = ComputeResourceBalancingWorkerCounts(flowView);
     EnableThroughputAutoscaler_ = flowView->State->ExecutionSpec->DynamicPipelineSpec->GetValue()->JobManager->Partitioning->EnableThroughputAutoscaler;
 
     const auto& layout = flowView->State->ExecutionSpec->Layout;
@@ -1304,6 +1305,8 @@ void TPartitioningCoordinator::InputAutoPartitioningCalculateOptimalCount(
     }
 
     if (!context.PartitionRanges.empty()) {
+        const auto& pipelineSpec = context.FlowView->State->ExecutionSpec->PipelineSpec->GetValue();
+        const bool windowMode = pipelineSpec->ExperimentalProgressMode == EProgressMode::InflightWindows;
         const auto& partitionStatuses = context.FlowView->Feedback->PartitionJobStatuses;
         TAverage<double> averageCpuUsage(desiredAveragePartitionCpuLoad, EPartitioningCriterion::Cpu);
         TAverage<double> averageMemoryUsage(desiredAveragePartitionMemoryUsed, EPartitioningCriterion::Memory);
@@ -1313,7 +1316,10 @@ void TPartitioningCoordinator::InputAutoPartitioningCalculateOptimalCount(
         TAverage<double> averageBytesPerSecond(
             EnableThroughputAutoscaler_ ? 0 : desiredAveragePartitionBytesPerSecond,
             EPartitioningCriterion::Bytes);
-        TAverage<double> averageTimerCount(desiredAveragePartitionTimerCount, EPartitioningCriterion::Timers);
+        const auto& computationSpec = GetOrCrash(pipelineSpec->Computations, parameters.ComputationId);
+        TAverage<double> averageTimerCount(
+            computationSpec->TimerStoreBackend == ETimerStoreBackend::Paged ? 0 : desiredAveragePartitionTimerCount,
+            EPartitioningCriterion::Timers);
         for (const auto& [partitionId, keyRange] : context.PartitionRanges) {
             auto it = partitionStatuses.find(partitionId);
             if (it == partitionStatuses.end() || !it->second->CurrentJobStatus) {
@@ -1336,16 +1342,22 @@ void TPartitioningCoordinator::InputAutoPartitioningCalculateOptimalCount(
                 averageMessagesPerSecond.Add(partitionId, status->InputMetrics->Global.MessagesPerSecond);
                 averageBytesPerSecond.Add(partitionId, status->InputMetrics->Global.BytesPerSecond);
             }
-            if (status->FromPartitionTraverseData && status->FromPartitionTraverseData->Node) {
+            auto addTimerCount = [&] (const auto& streams) {
                 ssize_t timerCount = 0;
-                const auto& nodeStreams = status->FromPartitionTraverseData->Node->Streams;
                 for (const auto& streamId : parameters.TimerStreamIds) {
-                    auto streamIt = nodeStreams.find(streamId);
-                    if (streamIt != nodeStreams.end() && streamIt->second->InflightMetrics) {
-                        timerCount += streamIt->second->InflightMetrics->Count;
+                    const auto* stream = streams.FindPtr(streamId);
+                    if (stream && *stream && (*stream)->InflightMetrics) {
+                        timerCount += (*stream)->InflightMetrics->Count;
                     }
                 }
                 averageTimerCount.Add(partitionId, timerCount);
+            };
+            if (windowMode) {
+                if (!status->StreamReports.empty()) {
+                    addTimerCount(status->StreamReports);
+                }
+            } else if (status->FromPartitionTraverseData && status->FromPartitionTraverseData->Node) {
+                addTimerCount(status->FromPartitionTraverseData->Node->Streams);
             }
         }
 
@@ -1355,6 +1367,16 @@ void TPartitioningCoordinator::InputAutoPartitioningCalculateOptimalCount(
             .With("AverageMessagesPerSecond", averageMessagesPerSecond.Get())
             .With("AverageBytesPerSecond", averageBytesPerSecond.Get())
             .With("AverageTimerCount", averageTimerCount.Get());
+
+        const i64 resourceBalancingWorkerCount = GetOrDefault(ResourceBalancingWorkerCounts_, parameters.ComputationId, 0);
+        const i64 resourceBalancingPartitionsPerWorker = spec->ResourceBalancingPartitionsPerWorker.value_or(
+            DefaultResourceBalancingPartitionsPerWorker);
+        if (resourceBalancingWorkerCount > 0 && resourceBalancingPartitionsPerWorker > 0) {
+            suggestions.emplace_back(
+                resourceBalancingWorkerCount * resourceBalancingPartitionsPerWorker,
+                EPartitioningCriterion::ResourceBalancing,
+                averageMessagesPerSecond.Weights);
+        }
 
         const ssize_t minStatusCount =
             static_cast<ssize_t>(currentPartitionCount / allowedPartitionCountDeviation);
@@ -1547,7 +1569,8 @@ void TPartitioningCoordinator::InputAutoPartitioningCalculateOptimalCount(
     }
     ssize_t weightsSuggestionIndex = maxSuggestionIndex;
     for (ssize_t index = 0; index < std::ssize(suggestions); ++index) {
-        if (!suggestions[index].Weights.empty() &&
+        if (suggestions[maxSuggestionIndex].Criterion != EPartitioningCriterion::ResourceBalancing &&
+            !suggestions[index].Weights.empty() &&
             (suggestions[weightsSuggestionIndex].Weights.empty() ||
                 suggestions[index].ResourcePressure > suggestions[weightsSuggestionIndex].ResourcePressure))
         {

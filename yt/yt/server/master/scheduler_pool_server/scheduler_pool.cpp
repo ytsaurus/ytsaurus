@@ -14,6 +14,7 @@
 #include <yt/yt/core/ytree/convert.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NSchedulerPoolServer {
 
@@ -170,11 +171,15 @@ void TSchedulerPool::RegisterMetadata(auto&& registrar)
 {
     registrar.template BaseType<TBase>();
 
-    registrar.template VirtualField<1>("SpecifiedAttributes_", [] (TThis* this_, auto& context) {
-        this_->LoadSpecifiedAttributes(context);
-    }, [] (const TThis* this_, auto& context) {
-        NYT::Save(context, this_->SpecifiedAttributes_);
-    })();
+    registrar.VirtualField(
+        /*tag*/ 1,
+        "SpecifiedAttributes_",
+        [] (TThis* this_, auto& context) {
+            this_->LoadSpecifiedAttributes(context);
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->SpecifiedAttributes_);
+        })();
 
     PHOENIX_REGISTER_FIELD(2, MaybePoolTree_);
 
@@ -182,8 +187,6 @@ void TSchedulerPool::RegisterMetadata(auto&& registrar)
         this_->OnAfterLoad(context);
     });
 }
-
-PHOENIX_DEFINE_TYPE(TSchedulerPool);
 
 void TSchedulerPool::LoadSpecifiedAttributes(NCellMaster::TLoadContext& context)
 {
@@ -333,6 +336,9 @@ void TSchedulerPool::AddResourcesToConfig(const TPoolResourcesPtr& poolResources
     }
 }
 
+PHOENIX_DEFINE_TYPE(TSchedulerPool);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TSchedulerPool);
+
 ////////////////////////////////////////////////////////////////////////////////
 
 TSchedulerPoolTree::TSchedulerPoolTree(NCypressClient::TObjectId id)
@@ -364,8 +370,6 @@ void TSchedulerPoolTree::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(3, SpecifiedConfig_);
 }
 
-PHOENIX_DEFINE_TYPE(TSchedulerPoolTree);
-
 void TSchedulerPoolTree::UpdateSpecifiedConfig(TYsonString newConfig)
 {
     SpecifiedConfig_ = std::move(newConfig);
@@ -386,6 +390,9 @@ TStrategyTreeConfigPtr TSchedulerPoolTree::GetDeserializedConfigOrThrow() const
 
     return MemoizedDeserializedPoolTreeConfig_;
 }
+
+PHOENIX_DEFINE_TYPE(TSchedulerPoolTree);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TSchedulerPoolTree);
 
 ////////////////////////////////////////////////////////////////////////////////
 

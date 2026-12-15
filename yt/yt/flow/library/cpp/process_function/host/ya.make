@@ -15,6 +15,7 @@ SRCS(
 PEERDIR(
     yt/yt/flow/library/cpp/process_function
     yt/yt/flow/library/cpp/computation
+    yt/yt/flow/library/cpp/status_profiler
 )
 
 END()

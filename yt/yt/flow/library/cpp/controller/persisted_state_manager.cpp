@@ -60,6 +60,52 @@ static const std::string SystemTimestampColumnName = "system_timestamp";
 
 namespace {
 
+//! Reads all |names| in one lookup. Only lookups in a transaction read one snapshot across tablets;
+//! outside one, each tablet answers at its own last committed timestamp.
+std::vector<std::optional<TYsonString>> ReadObsoleteStateRowsAsYson(
+    const NApi::IClientBasePtr& client,
+    const TYPath& pipelinePath,
+    const std::vector<std::string>& names,
+    TDuration timeout)
+{
+    auto nameTable = New<TNameTable>();
+    i32 keyField = nameTable->GetIdOrRegisterName("key");
+    i32 valueField = nameTable->GetIdOrRegisterName("value");
+    TYPath path = YPathJoin(pipelinePath, FlowStateObsoleteTableName);
+
+    auto rowBuffer = New<TRowBuffer>();
+    std::vector<TLegacyKey> keysToLookup;
+    for (const auto& name : names) {
+        auto keyToLookup = rowBuffer->AllocateUnversioned(1);
+        keyToLookup[0] = rowBuffer->CaptureValue(MakeUnversionedStringValue(name, keyField));
+        keysToLookup.push_back(keyToLookup);
+    }
+
+    auto range = MakeSharedRange(std::move(keysToLookup), std::move(rowBuffer));
+
+    NApi::TLookupRowsOptions lookupRowsOptions;
+    lookupRowsOptions.ColumnFilter = TColumnFilter({valueField});
+    lookupRowsOptions.KeepMissingRows = true;
+    lookupRowsOptions.Timeout = timeout;
+    lookupRowsOptions.Timestamp = NTransactionClient::SyncLastCommittedTimestamp;
+
+    auto future = client->LookupRows(path, nameTable, range, lookupRowsOptions);
+    auto result = WaitFor(std::move(future)).ValueOrThrow();
+    const auto& rowset = result.Rowset;
+    const auto& rows = rowset->GetRows();
+    auto schema = rowset->GetSchema();
+    valueField = schema->GetColumnIndexOrThrow("value");
+
+    std::vector<std::optional<TYsonString>> values(names.size());
+    for (int index = 0; index < std::ssize(names) && index < std::ssize(rows); ++index) {
+        if (const auto& row = rows[index]) {
+            values[index] = FromUnversionedValue<std::optional<TYsonString>>(row[valueField]);
+        }
+    }
+
+    return values;
+}
+
 //! Reads the pipeline state from a raw FlowState node, so the rest of FlowState may be unparsable.
 TVersionedPipelineStatePtr ReadRawPipelineState(const INodePtr& flowStateNode)
 {
@@ -250,55 +296,11 @@ public:
     }
 
 private:
-    //! Reads all |names| in one lookup. Only lookups in a transaction read one snapshot across tablets;
-    //! outside one, each tablet answers at its own last committed timestamp.
-    std::vector<std::optional<TYsonString>> ReadObsoleteObjectsYsonCommon(
-        const NApi::IClientBasePtr& client,
-        const std::vector<std::string>& names)
-    {
-        auto nameTable = New<TNameTable>();
-        i32 keyField = nameTable->GetIdOrRegisterName("key");
-        i32 valueField = nameTable->GetIdOrRegisterName("value");
-        TYPath path = YPathJoin(Connector_->GetPipelinePath().GetPath(), FlowStateObsoleteTableName);
-
-        auto rowBuffer = New<TRowBuffer>();
-        std::vector<TLegacyKey> keysToLookup;
-        for (const auto& name : names) {
-            auto keyToLookup = rowBuffer->AllocateUnversioned(1);
-            keyToLookup[0] = rowBuffer->CaptureValue(MakeUnversionedStringValue(name, keyField));
-            keysToLookup.push_back(keyToLookup);
-        }
-
-        auto range = MakeSharedRange(std::move(keysToLookup), std::move(rowBuffer));
-
-        NApi::TLookupRowsOptions lookupRowsOptions;
-        lookupRowsOptions.ColumnFilter = TColumnFilter({valueField});
-        lookupRowsOptions.KeepMissingRows = true;
-        lookupRowsOptions.Timeout = Config_->Timeout;
-        lookupRowsOptions.Timestamp = NTransactionClient::SyncLastCommittedTimestamp;
-
-        auto future = client->LookupRows(path, nameTable, range, lookupRowsOptions);
-        auto result = WaitFor(std::move(future)).ValueOrThrow();
-        const auto& rowset = result.Rowset;
-        const auto& rows = rowset->GetRows();
-        auto schema = rowset->GetSchema();
-        valueField = schema->GetColumnIndexOrThrow("value");
-
-        std::vector<std::optional<TYsonString>> values(names.size());
-        for (int index = 0; index < std::ssize(names) && index < std::ssize(rows); ++index) {
-            if (const auto& row = rows[index]) {
-                values[index] = FromUnversionedValue<std::optional<TYsonString>>(row[valueField]);
-            }
-        }
-
-        return values;
-    }
-
     std::optional<TYsonString> ReadObsoleteObjectYsonCommon(
         const NApi::IClientBasePtr& client,
         const std::string& name)
     {
-        return std::move(ReadObsoleteObjectsYsonCommon(client, {name})[0]);
+        return std::move(ReadObsoleteStateRowsAsYson(client, Connector_->GetPipelinePath().GetPath(), {name}, Config_->Timeout)[0]);
     }
 
     template <typename T>
@@ -348,7 +350,7 @@ public:
         const NApi::ITransactionPtr& transaction,
         const std::vector<std::string>& names)
     {
-        return ReadObsoleteObjectsYsonCommon(transaction, names);
+        return ReadObsoleteStateRowsAsYson(transaction, Connector_->GetPipelinePath().GetPath(), names, Config_->Timeout);
     }
 
     //! Starts a tablet transaction for reading only: its lookups read one snapshot at its start timestamp.
@@ -688,24 +690,41 @@ public:
         // clang-format on
 
         std::vector<TFuture<void>> updates;
-        for (const auto& tableName : {InputMessagesTableName, CompactInputMessagesTableName}) {
+        auto schedule = [&] (const TYPath& path, const TYPath& attributeSuffix, const TYsonString& data, bool optional) {
             updates.push_back(BIND(
                 &TPersistedStateManager::AdvanceTableWatermark,
                 MakeStrong(this),
-                tableName,
-                runtimeData)
+                path,
+                attributeSuffix,
+                data,
+                optional)
                     .AsyncVia(GetCurrentInvoker())
-                    .Run());
+                    .Run()
+                    .Apply(BIND([path, watermark] (const TError& error) {
+                        if (!error.IsOK()) {
+                            YT_TLOG_EVENT(PublicControllerLogger, NLogging::ELogLevel::Warning, "Failed to advance table watermark")
+                                .With("TablePath", path)
+                                .With("Watermark", watermark)
+                                .With(error);
+                        }
+                    })));
+        };
+
+        auto pipelinePath = Connector_->GetPipelinePath().GetPath();
+        auto runtimeDataSuffix = Format("/@%v", CustomRuntimeDataAttribute);
+        for (const auto& name : {InputMessagesTableName, CompactInputMessagesTableName}) {
+            schedule(YPathJoin(pipelinePath, name), runtimeDataSuffix, runtimeData, name == CompactInputMessagesTableName);
         }
-        auto results = WaitFor(AllSet(updates))
-            .ValueOrThrow();
-        for (const auto& error : results) {
-            if (!error.IsOK()) {
-                YT_TLOG_EVENT(PublicControllerLogger, NLogging::ELogLevel::Warning, "Failed to advance input messages watermark")
-                    .With("Watermark", watermark)
-                    .With(error);
-            }
+
+        auto watermarkSuffix = YPathJoin(runtimeDataSuffix, CustomRuntimeDataWatermarkKey);
+        auto additionalTableWatermarkRuntimeData = watermarkRuntimeData;
+        for (const auto& [path, column] : Config_->AdditionalSystemWatermarkTables) {
+            additionalTableWatermarkRuntimeData.ColumnName = column;
+            schedule(path, watermarkSuffix, ConvertToYsonString(additionalTableWatermarkRuntimeData), /*optional*/ false);
         }
+
+        WaitFor(AllSucceeded(updates))
+            .ThrowOnError();
     }
 
     void PersistFlowCoreTarget(
@@ -749,15 +768,18 @@ private:
     const TPersistedStateManagerConfigPtr Config_;
     const TIntrusivePtr<TPersistedStateStorageHandler> PersistedStateStorageHandler_;
 
-    void AdvanceTableWatermark(TStringBuf tableName, const TYsonString& runtimeData)
+    void AdvanceTableWatermark(
+        const TYPath& tablePath,
+        const TYPath& attributeSuffix,
+        const TYsonString& runtimeData,
+        bool optional)
     {
-        auto tablePath = YPathJoin(Connector_->GetPipelinePath().GetPath(), tableName);
         auto client = Connector_->GetClient();
         TGetNodeOptions getOptions;
         getOptions.Timeout = Config_->Timeout;
         getOptions.Attributes = {"type", "replicas"};
         auto tableResult = WaitFor(client->GetNode(tablePath, getOptions));
-        if (tableName == CompactInputMessagesTableName && tableResult.FindMatching(NYTree::EErrorCode::ResolveError)) {
+        if (optional && tableResult.FindMatching(NYTree::EErrorCode::ResolveError)) {
             // Pipelines without compact deduplication can work without this table.
             return;
         }
@@ -767,7 +789,7 @@ private:
         setOptions.Timeout = Config_->Timeout;
         if (table->Attributes().Get<NObjectClient::EObjectType>("type") != NObjectClient::EObjectType::ChaosReplicatedTable) {
             WaitFor(client->SetNode(
-                Format("%v/@%v", tablePath, CustomRuntimeDataAttribute),
+                tablePath + attributeSuffix,
                 runtimeData,
                 setOptions))
                 .ThrowOnError();
@@ -787,10 +809,10 @@ private:
             }
             auto cluster = replica->GetChildValueOrThrow<std::string>("cluster_name");
             auto path = replica->GetChildValueOrThrow<TYPath>("replica_path");
-            updates.push_back(BIND([clientsCache, cluster, path, runtimeData, setOptions] {
+            updates.push_back(BIND([clientsCache, cluster, path, attributeSuffix, runtimeData, setOptions] {
                 auto replicaClient = clientsCache->GetClient(cluster);
                 WaitFor(replicaClient->SetNode(
-                    Format("%v/@%v", path, CustomRuntimeDataAttribute),
+                    path + attributeSuffix,
                     runtimeData,
                     setOptions))
                     .ThrowOnError();
@@ -811,7 +833,7 @@ private:
             .ValueOrThrow();
         for (const auto& error : results) {
             if (!error.IsOK()) {
-                YT_TLOG_EVENT(PublicControllerLogger, NLogging::ELogLevel::Warning, "Failed to advance input messages replica watermark")
+                YT_TLOG_EVENT(PublicControllerLogger, NLogging::ELogLevel::Warning, "Failed to advance replica watermark")
                     .With("TablePath", tablePath)
                     .With(error);
             }
@@ -849,6 +871,19 @@ IPersistedStateManagerPtr CreatePersistedStateManager(
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+EPipelineState ReadPersistedPipelineState(const NApi::IClientPtr& client, const TYPath& pipelinePath)
+{
+    auto transaction = WaitFor(client->StartTransaction(NTransactionClient::ETransactionType::Tablet))
+        .ValueOrThrow();
+    auto abortTransaction = Finally([&] {
+        YT_UNUSED_FUTURE(transaction->Abort());
+    });
+
+    return ResolvePipelineState([&] (const std::vector<std::string>& keys) {
+        return ReadObsoleteStateRowsAsYson(transaction, pipelinePath, keys, TDuration::Seconds(30));
+    }).State;
+}
 
 TPipelineImportantVersionsPtr MakePipelineImportantVersions(const TFlowStatePtr& flowState, const TVersionedPipelineSpecPtr& spec)
 {

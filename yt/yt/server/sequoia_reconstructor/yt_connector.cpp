@@ -152,14 +152,14 @@ private:
         }
     }
 
-    TRichYPath CreateOutputWithSchema(TYPath path, EOutputTableType tableType, bool strict)
+    TRichYPath CreateOutputWithSchema(TYPath path, EOutputTableType tableType, bool sorted)
     {
         if (tableType == EOutputTableType::PathToNodeChanges) {
             return path;
         }
         auto tableClientSchema = GetTableClientSchema(tableType);
 
-        if (!strict) {
+        if (!sorted) {
             std::vector<NTableClient::TColumnSchema> columns;
             for (auto column : tableClientSchema->Columns()) {
                 if (!column.Expression()) {
@@ -174,9 +174,7 @@ private:
         auto schemaYson = NYson::ConvertToYsonString(tableClientSchema);
         auto clientSchema = TTableSchema::FromNode(NodeFromYsonString(schemaYson.ToString()));
 
-        if (strict) {
-            clientSchema.UniqueKeys(true);
-        }
+        clientSchema.UniqueKeys(sorted && Config_->RequireUniqueKeys);
 
         return TRichYPath(path).Schema(clientSchema);
     }
@@ -273,7 +271,7 @@ private:
         for (auto mapperOutputTable : MapperOutputTables_) {
             auto tablePath = JoinYPaths(cellDir, ToString(mapperOutputTable));
             operationSpec.AddOutput<TNode>(
-                CreateOutputWithSchema(tablePath, mapperOutputTable, /*strict*/ false));
+                CreateOutputWithSchema(tablePath, mapperOutputTable, /*sorted*/ false));
             TablesToSort_[mapperOutputTable].push_back(tablePath);
         }
 
@@ -324,7 +322,7 @@ private:
             }
             spec.SortBy(sortColumns);
 
-            spec.Output(CreateOutputWithSchema(outputPath, tableType, /*strict*/ true));
+            spec.Output(CreateOutputWithSchema(outputPath, tableType, /*sorted*/ true));
         }
 
         return Transaction_->Sort(spec, TOperationOptions().Wait(false));
@@ -384,7 +382,7 @@ private:
             }
             auto tablePath = JoinYPaths(reduceWorkDir, ToString(tableType));
 
-            spec.AddOutput<TNode>(CreateOutputWithSchema(tablePath, tableType, /*strict*/ false));
+            spec.AddOutput<TNode>(CreateOutputWithSchema(tablePath, tableType, /*sorted*/ false));
             TablesToSort_[tableType].push_back(tablePath);
             sortProducers.push_back([=, this] {
                 return SortTable(tableType, GetOrCrash(Config_->TablePaths, tableType));

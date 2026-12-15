@@ -151,6 +151,7 @@ public abstract class RetryPolicy {
                 YTsaurusErrorCode.TooManyRequests.getCode(),
                 YTsaurusErrorCode.RequestQueueSizeLimitExceeded.getCode(),
                 YTsaurusErrorCode.RpcRequestQueueSizeLimitExceeded.getCode(),
+                YTsaurusErrorCode.RequestMemoryPressure.getCode(),
                 YTsaurusErrorCode.TooManyOperations.getCode(),
                 YTsaurusErrorCode.TransportError.getCode(),
                 YTsaurusErrorCode.OperationProgressOutdated.getCode(),
@@ -216,6 +217,7 @@ public abstract class RetryPolicy {
                 YTsaurusErrorCode.TransportError.getCode(),
                 YTsaurusErrorCode.Unavailable.getCode(),
                 YTsaurusErrorCode.TransientFailure.getCode(),
+                YTsaurusErrorCode.RequestMemoryPressure.getCode(),
                 YTsaurusErrorCode.Canceled.getCode(),
                 YTsaurusErrorCode.Timeout.getCode()
         );

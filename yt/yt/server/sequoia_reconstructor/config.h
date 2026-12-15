@@ -82,6 +82,8 @@ struct TMulticellMapReduceSequoiaReconstructorConfig
     TYPath WorkdirYPath;
     THashMap<EOutputTableType, TYPath> TablePaths;
 
+    bool RequireUniqueKeys;
+
     int MapperJobCount;
     double MapperCpuLimit;
     TDuration MapperTimeLimit;

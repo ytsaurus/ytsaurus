@@ -8,6 +8,7 @@
 #include "table.h"
 #include "host.h"
 #include "cypress_object_repository.h"
+#include "broker_topic.h"
 
 #include <yt/yt/ytlib/api/native/client.h>
 #include <yt/yt/ytlib/api/native/rpc_helpers.h>
@@ -35,8 +36,8 @@
 #include <Storages/StorageDictionary.h>
 
 #include <Parsers/ASTCreateQuery.h>
-#include <Parsers/ParserCreateQuery.h>
 #include <Parsers/parseQuery.h>
+#include <Parsers/ParserCreateQuery.h>
 
 #include <DBPoco/Util/XMLConfiguration.h>
 
@@ -81,8 +82,12 @@ void TYtDatabaseBase::createTable(
             table->getStorageID(),
             config);
 
+    } else if (table->getName() == BrokerTopicEngineName) {
+        Host_->GetCypressObjectRepository()->WritePersistedTable(context, table->getStorageID(), query);
+
     } else if (table->getName() != "StorageDistributor") {
-        THROW_ERROR_EXCEPTION("Table engine %Qv may not be stored in YT database: only YtTable, Dictionary and MaterializedView engines are supported",
+        THROW_ERROR_EXCEPTION("Table engine %Qv may not be stored in YT database: "
+            "only YtTable, Dictionary, MaterializedView and BrokerTopic engines are supported",
             table->getName());
     }
     // Table already created, nothing to do here.
@@ -118,6 +123,11 @@ bool TYtDatabaseBase::canContainMergeTreeTables() const
 bool TYtDatabaseBase::canContainDistributedTables() const
 {
     return false;
+}
+
+bool TYtDatabaseBase::supportsAtomicTableReplacement() const
+{
+    return true;
 }
 
 DB::ASTPtr TYtDatabaseBase::getCreateDatabaseQuery() const
@@ -228,8 +238,9 @@ void TYtDatabaseBase::renameTable(
             WaitFor(transaction->Commit())
                 .ThrowOnError();
         } catch (const std::exception&) {
-            auto abortError = WaitFor(transaction->Abort()
-                .ToImmediatelyCancelable(/*propagateCancelation*/ false));
+            auto abortError = WaitFor(
+                transaction->Abort()
+                    .ToImmediatelyCancelable(/*propagateCancelation*/ false));
             if (!abortError.IsOK()) {
                 YT_TLOG_WARNING("Failed to abort table exchange transaction")
                     .With("TransactionId", transaction->GetId())
@@ -261,13 +272,23 @@ DB::ASTPtr TYtDatabaseBase::getCreateTableQueryImpl(const String& name, DB::Cont
     auto* queryContext = GetQueryContext(context);
 
     if (Host_->GetConfig()->CypressObjectRepository) {
-        if (auto materializedView = Host_->GetCypressObjectRepository()->TryGetMaterializedView(DB::StorageID(getDatabaseName(), name))) {
-            auto ast = std::move(materializedView->CreateQuery);
-            auto& create = ast->as<DB::ASTCreateQuery&>();
-            create.attach = false;
-            create.setDatabase(getDatabaseName());
-            create.setTable(name);
-            return ast;
+        auto repository = Host_->GetCypressObjectRepository();
+        DB::StorageID storageId(getDatabaseName(), name);
+        DB::ASTPtr ast;
+        if (auto view = repository->TryGetMaterializedView(storageId)) {
+            ast = std::move(view->CreateQuery);
+        } else if (auto table = repository->TryGetPersistedTable(storageId)) {
+            ast = std::move(table->CreateQuery);
+        }
+        if (ast) {
+            auto selected = DoGetTable(context, name);
+            if (selected && (selected->getName() == BrokerTopicEngineName || selected->getName() == "MaterializedView")) {
+                auto& create = ast->as<DB::ASTCreateQuery&>();
+                create.attach = false;
+                create.setDatabase(getDatabaseName());
+                create.setTable(name);
+                return ast;
+            }
         }
     }
 
@@ -410,6 +431,23 @@ DB::StoragePtr TYtDatabaseBase::DoGetChytObject(
             };
         }
         return storage;
+    }
+
+    if (Host_->GetConfig()->CypressObjectRepository) {
+        if (auto table = Host_->GetCypressObjectRepository()->TryGetPersistedTable(storageId)) {
+            if (resolvedObject) {
+                *resolvedObject = TRepositoryObjectDescriptor{
+                    .StorageId = storageId,
+                    .Type = ERepositoryObjectType::Table,
+                    .Revision = table->Revision,
+                };
+            }
+            return CreateStorageBrokerTable(
+                storageId,
+                table->CreateQuery->as<DB::ASTCreateQuery&>(),
+                table->ObjectId,
+                context);
+        }
     }
 
     auto storage = DoGetDictionary(context, queryContext, storageId);

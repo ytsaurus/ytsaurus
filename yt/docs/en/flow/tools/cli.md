@@ -24,7 +24,7 @@ Use the standard `yt` CLI tool with the `flow` mode to work with Flow [Pipeline]
 
 The controller stores the DynamicSpec from each release as the base and keeps user patches separately. The effective DynamicSpec applies patches to the current base in order and accounts for the runtime target state. A release updates the base without dropping patches. The old `set-pipeline-dynamic-spec` and `remove-pipeline-dynamic-spec` commands modify only the base, so those changes can be replaced by the next release.
 
-Read any layer and its shared version with `get-pipeline-dynamic-spec`. The default view is `effective`. Use `--view base` to read the base and `get-pipeline-dynamic-spec-patches` to list patches. `--blame` includes a map from paths to patch IDs, comments, and timestamps. A field uses its nearest ancestor entry; a later parent patch hides attribution from earlier child patches. Reading patches requires pipeline `read` permission; changing them requires `write`.
+Read any layer and its shared version with `get-pipeline-dynamic-spec`. The default view is `effective`. Use `--view base` to read the base and `get-pipeline-dynamic-spec-patches` to list patches. `--blame` includes a map from paths to patch IDs, authors, build commit and revision links, comments, and timestamps. A field uses its nearest ancestor entry; a later parent patch hides attribution from earlier child patches. Reading patches requires pipeline `read` permission; changing them requires `write`.
 
 ```bash
 yt flow get-pipeline-dynamic-spec //home/project/pipeline --view base
@@ -32,8 +32,6 @@ yt flow get-pipeline-dynamic-spec //home/project/pipeline --view effective --bla
 yt flow get-pipeline-dynamic-spec-patches //home/project/pipeline
 yt flow get-pipeline-dynamic-spec-patches //home/project/pipeline --patch PATCH_ID
 ```
-
-The patch listing returns `version` and active `patches` in application order. A patch has a generated `patch_id`, a comment, a timestamp, a `zero_diff` flag indicating no changes relative to the base specification, and one or more path/value changes. Changes are always listed in `changes=[{path,value},...]`, including patches with a single path. Each change replaces the value at its path. Patches at overlapping paths remain independent, including patches hidden by later ones. A new request creates a new patch even when it changes a path used by an earlier patch. Pass its `patch_id` to replace the complete set of changes in an existing patch. Updating values moves the patch to the end of the application order and updates its timestamp; updating only a comment preserves both timestamp and order. Equal values are still pinned: a later release may change the base.
 
 Use the version you just read as `CURRENT_VERSION`. A nonempty comment is required when creating a patch. Every patch mutation checks `--expected-version` and fails atomically if the state has changed.
 

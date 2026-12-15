@@ -90,7 +90,7 @@ public:
 
     //! Reads state |name| of node |nodeId| for |key|.
     template <class TState>
-    TState ReadNodeState(TStringBuf nodeId, TStringBuf name, const TKey& key);
+    TState ReadNodeState(TStringBuf nodeId, const TStateName& name, const TKey& key);
 
     //! The computation spec after resolution; available after the first epoch.
     const TComputationSpecPtr& GetComputationSpec() const;

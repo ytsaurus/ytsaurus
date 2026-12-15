@@ -17,6 +17,14 @@ Read the [controller log](vanilla/diagnostics/logs.md) for state changes and job
 
 If your installation provides a UI or metrics, compare job status, input and output buffer sizes, lag, and epoch phase time. Specific dashboards depend on the deployment. The commands above and logs remain the diagnostic path when a dashboard is unavailable. Rising lag with working jobs leads to [slow-processing troubleshooting](troubleshooting.md#slow-processing).
 
+The controller exports these duration metrics with a `computation_id` tag. All values are in seconds:
+
+- `yt.flow.controller.computations.batch_duration`: the configured `batch_duration`, including its default value when no dynamic override exists.
+- `yt.flow.controller.computations.partition_epoch_duration.avg`: the unweighted average of the mean nonempty epoch durations reported for executing partitions.
+- `yt.flow.controller.computations.partition_epoch_duration.max`: the maximum of those per-job means.
+
+Each job's mean covers its entire lifetime, including processing and waiting within nonempty epochs. It is not a recent-window average; `.max` is not the longest individual epoch. Only fresh status snapshots with a positive nonempty epoch count and a reported duration contribute. If none qualify, both epoch duration metrics are zero. The epoch duration dashboard panel shows the maximum per-job mean minus the configured `batch_duration`, in seconds. With no qualifying fresh observations, the panel shows `-batch_duration`, so a negative value alone does not imply that observed epochs were shorter than the configured batch duration.
+
 ## Next step {#next-step}
 
 Match the observed status or error to the [troubleshooting guide](troubleshooting.md). For a hang, capture [backtraces and Orchid data](profiling.md) before restarting: that evidence can disappear with the job. Do not delete state as a diagnostic step.

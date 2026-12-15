@@ -936,7 +936,7 @@ LIMIT 30;
 - **В DataLens**
   Здесь собраны примеры чартов, собранных из {{product-name}} таблиц.
 
-  ![](../../../_images/try-yt-jupyter.png =500x400)
+  ![](../../../_images/try-yt-jupyter.png){width=500 height=400}
 
 
 

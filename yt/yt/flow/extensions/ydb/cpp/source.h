@@ -11,6 +11,7 @@
 #include <yt/yt/flow/library/cpp/connectors/common/source_controller_base.h>
 
 #include <yt/yt/flow/library/cpp/common/registry.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 namespace NYT::NFlow {
 

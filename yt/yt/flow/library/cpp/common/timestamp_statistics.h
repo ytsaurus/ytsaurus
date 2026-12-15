@@ -60,6 +60,12 @@ TSystemTimestamp MakeOrderingKey(
     const TStreamOrderingParams& params,
     TSystemTimestamp staleBound);
 
+//! Orders keys by staleness and stream priority. A smaller class takes precedence.
+ui64 GetOrderingKeyClass(TSystemTimestamp key);
+
+//! Returns the stabilized timestamp encoded in an ordering key.
+ui64 GetOrderingKeyTimestamp(TSystemTimestamp key);
+
 //! Throttler priority from the input ordering key and the raw source read timestamp.
 TSystemTimestamp ComputeThrottlerPriority(TSystemTimestamp inputKey, TSystemTimestamp sourceTimestamp);
 

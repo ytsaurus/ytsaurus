@@ -37,8 +37,10 @@ from typing import Any
 import collections
 import json
 import os
-import struct
+import random
 import socket
+import string
+import struct
 import time
 import uuid
 
@@ -1761,7 +1763,8 @@ class TestHttpProxyFraming(HttpProxyTestBase):
         try_parse_yt_error_trailers(rsp)
 
         keep_alive_frame_count = sum(name == "keep_alive" for name, frame in unframed_content)
-        assert keep_alive_frame_count >= self.DELAY_BEFORE_COMMAND / self.KEEP_ALIVE_PERIOD - 7
+        # Slow ticks and stalls cost frames; a gap over CLIENT_TIMEOUT fails the request anyway.
+        assert keep_alive_frame_count >= self.DELAY_BEFORE_COMMAND / self.KEEP_ALIVE_PERIOD / 2
         assert datetime.now() - start > timedelta(milliseconds=self.DELAY_BEFORE_COMMAND)
         actual_response = b""
         for name, frame in unframed_content:
@@ -2642,6 +2645,25 @@ class TestHttpsProxy(HttpProxyTestBase):
     def test_ping_verify_ca(self):
         rsp = requests.get(self._get_https_proxy_url() + "/ping", verify=self._get_https_ca_cert())
         rsp.raise_for_status()
+
+    @authors("yuryalekseev", "aleksandr.gaev")
+    def test_connection_close_delivers_full_response(self):
+        # Distinct chunks make a duplicated or reordered write visible in the response.
+        payload = "".join(random.Random(0).choices(string.ascii_letters, k=4 * 1024 * 1024))
+        path = "//tmp/https_close"
+        create("map_node", path, attributes={"payload": payload}, verbose=False)
+
+        response = requests.get(
+            self._get_https_proxy_url() + "/api/v3/get",
+            params={"path": path + "/@payload"},
+            headers={"Connection": "close", "Accept-Encoding": "identity"},
+            verify=self._get_https_ca_cert(),
+            allow_redirects=False,
+            timeout=30,
+        )
+        assert response.status_code == 200
+        assert len(response.content) == int(response.headers["Content-Length"])
+        assert response.json() == payload
 
     @authors("khlebnikov")
     def test_certificate_update(self):

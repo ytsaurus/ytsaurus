@@ -37,6 +37,7 @@ target_link_libraries(yt-flow-library-cpp-vanilla-unittests PUBLIC
   cpp-testing-gtest_main
   yt-core-test_framework
   library-cpp-vanilla
+  library-cpp-cgiparam
 )
 
 target_allocator(yt-flow-library-cpp-vanilla-unittests
@@ -52,6 +53,7 @@ target_link_options(yt-flow-library-cpp-vanilla-unittests PRIVATE
 )
 
 target_sources(yt-flow-library-cpp-vanilla-unittests PRIVATE
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/vanilla/unittests/pipeline_ui_link_provider_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/vanilla/unittests/spec_ut.cpp
 )
 

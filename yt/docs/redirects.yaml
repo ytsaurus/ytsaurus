@@ -4,6 +4,10 @@ common:
       to: /overview/about.md
       type: redirect
 
+    - from: /admin-guide/native-encryption.md
+      to: /admin-guide/native-encryption/index.md
+      type: redirect
+
     - from: /admin-guide/update/index.md
       to: /admin-guide/update/update_strategy.md
       type: redirect

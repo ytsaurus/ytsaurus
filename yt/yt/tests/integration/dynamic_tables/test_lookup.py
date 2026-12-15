@@ -701,27 +701,24 @@ class TestLookup(TestSortedDynamicTablesBase):
         wait(lambda: request_counter.get_delta() > 0)
 
     @authors("akozhikhov")
-    def test_lookup_row_count_sensors(self):
-        table_path = "//tmp/very_unique_t"
+    @pytest.mark.parametrize("query_type", ["lookup", "select"])
+    def test_lookup_row_count_sensors(self, query_type):
+        table_path = f"//tmp/{generate_uuid()}"
         sync_create_cells(1)
         self._create_simple_table(table_path)
         sync_mount_table(table_path)
 
         row_count_sensor = self._init_tablet_sensor(
             table_path,
-            "lookup/row_count",
+            f"{query_type}/row_count",
             fixed_tags={"table_path": table_path})
         missing_row_count_sensor = self._init_tablet_sensor(
             table_path,
-            "lookup/missing_row_count",
+            f"{query_type}/missing_row_count",
             fixed_tags={"table_path": table_path})
         unmerged_row_count_sensor = self._init_tablet_sensor(
             table_path,
-            "lookup/unmerged_row_count",
-            fixed_tags={"table_path": table_path})
-        unmerged_missing_row_count_sensor = self._init_tablet_sensor(
-            table_path,
-            "lookup/unmerged_missing_row_count",
+            f"{query_type}/unmerged_row_count",
             fixed_tags={"table_path": table_path})
 
         insert_rows(table_path, [{"key": 0, "value": "0"}, {"key": 2, "value": "2"}])
@@ -729,13 +726,27 @@ class TestLookup(TestSortedDynamicTablesBase):
 
         insert_rows(table_path, [{"key": 1, "value": "1"}, {"key": 2, "value": "22"}])
 
-        assert lookup_rows(table_path, [{"key": 0}, {"key": 1}, {"key": 2}, {"key": 3}]) == \
-            [{"key": 0, "value": "0"}, {"key": 1, "value": "1"}, {"key": 2, "value": "22"}]
+        if query_type == "lookup":
+            rows = lookup_rows(table_path, [{"key": 0}, {"key": 1}, {"key": 2}, {"key": 3}])
+        else:
+            rows = select_rows(f"* from [{table_path}] where key in (0, 1, 2, 3)")
+        assert_items_equal(rows, [
+            {"key": 0, "value": "0"},
+            {"key": 1, "value": "1"},
+            {"key": 2, "value": "22"}
+        ])
 
         wait(lambda: row_count_sensor.get_delta() == 3)
         wait(lambda: missing_row_count_sensor.get_delta() == 1)
         wait(lambda: unmerged_row_count_sensor.get_delta() == 4)
-        wait(lambda: unmerged_missing_row_count_sensor.get_delta() == 4)
+
+        profiling = self._get_table_profiling(table_path)
+        wait(lambda: profiling.get_counter(f"{query_type}/unmerged_data_weight") == 101)
+        if query_type == "lookup":
+            for store_type, data_weight in [("dynamic", 51), ("chunk", 50)]:
+                tags = {"store_type": store_type}
+                wait(lambda: profiling.get_counter("lookup/unmerged_row_count", tags) == 2)
+                wait(lambda: profiling.get_counter("lookup/unmerged_data_weight", tags) == data_weight)
 
     @authors("akozhikhov")
     def test_lookup_overflow(self):
@@ -2109,6 +2120,36 @@ class TestLookupCache(TestSortedDynamicTablesBase):
         create_tablet_cell_bundle(self.TABLET_CELL_BUNDLE, attributes={"options": {"peer_count": peer_count}})
         return sync_create_cells(1, tablet_cell_bundle=self.TABLET_CELL_BUNDLE)[0]
 
+    @authors("savrus")
+    @pytest.mark.parametrize("flushed", [False, True])
+    def test_nested_value_select_without_key_columns(self, flushed):
+        self._setup_cell(peer_count=1)
+        list_type = {"type_name": "list", "item": "int64"}
+        create_dynamic_table(
+            "//tmp/t",
+            tablet_cell_bundle=self.TABLET_CELL_BUNDLE,
+            lookup_cache_rows_per_tablet=16,
+            mount_config={"row_merger_type": "new"},
+            schema=[
+                {"name": "key", "type": "int64", "sort_order": "ascending"},
+                {"name": "nk", "type_v3": list_type, "aggregate": "nested_key(n)", "lock": "nested"},
+                {"name": "nv", "type_v3": list_type, "aggregate": "nested_value(n, sum)", "lock": "nested"},
+            ],
+        )
+
+        sync_mount_table("//tmp/t")
+        insert_rows("//tmp/t", [{"key": 1, "nk": [1, 3], "nv": [10, 30]}])
+        insert_rows("//tmp/t", [{"key": 1, "nk": [2, 3], "nv": [20, 5]}], update=True, aggregate=True)
+        if flushed:
+            sync_flush_table("//tmp/t")
+
+        for use_lookup_cache in [False, True]:
+            for _ in range(2):
+                assert select_rows(
+                    "nv from [//tmp/t] where key = 1",
+                    use_lookup_cache=use_lookup_cache,
+                ) == [{"nv": [10, 20, 35]}]
+
     @authors("lukyan")
     @pytest.mark.parametrize("hunks", [False, True])
     @pytest.mark.parametrize("peer_count", [1, 2])
@@ -2629,15 +2670,16 @@ class TestLookupRpcProxy(TestLookup):
 
     @authors("akozhikhov", "alexelexa")
     def test_detailed_lookup_profiling(self):
+        table_path = f"//tmp/{generate_uuid()}"
         sync_create_cells(1)
-        self._create_simple_table("//tmp/t")
-        set("//tmp/t/@enable_detailed_profiling", True)
-        sync_mount_table("//tmp/t")
+        self._create_simple_table(table_path)
+        set(f"{table_path}/@enable_detailed_profiling", True)
+        sync_mount_table(table_path)
 
         rows = [{"key": 1, "value": "one"}]
-        insert_rows("//tmp/t", rows)
+        insert_rows(table_path, rows)
 
-        node_lookup_duration_histogram = profiler_factory().at_tablet_node("//tmp/t").histogram(
+        node_lookup_duration_histogram = profiler_factory().at_tablet_node(table_path).histogram(
             name="lookup/duration")
 
         rpc_proxy = ls("//sys/rpc_proxies")[0]
@@ -2649,7 +2691,7 @@ class TestLookupRpcProxy(TestLookup):
 
         proxy_lookup_duration_histogram = profiler_factory().at_rpc_proxy(rpc_proxy).histogram(
             name="rpc_proxy/detailed_table_statistics/lookup_duration",
-            fixed_tags={"table_path": "//tmp/t", "user": "root"})
+            fixed_tags={"table_path": table_path, "user": "root"})
 
         def _check():
             def _check(lookup_duration_histogram):
@@ -2666,7 +2708,7 @@ class TestLookupRpcProxy(TestLookup):
                     if "No sensors have been collected so far" not in str(e):
                         raise e
 
-            assert lookup_rows("//tmp/t", [{"key": 1}], driver=rpc_driver) == rows
+            assert lookup_rows(table_path, [{"key": 1}], driver=rpc_driver) == rows
 
             try:
                 wait(lambda: _check(node_lookup_duration_histogram), iter=5, sleep_backoff=0.5)
@@ -2678,7 +2720,7 @@ class TestLookupRpcProxy(TestLookup):
         wait(lambda: _check())
         assert profiler_factory().at_rpc_proxy(rpc_proxy).get(
             name="rpc_proxy/detailed_table_statistics/lookup_mount_cache_wait_time",
-            tags={"table_path": "//tmp/t"},
+            tags={"table_path": table_path},
             postprocessor=lambda data: data.get('all_time_max'),
             summary_as_max_for_all_time=True,
             export_summary_as_max=True,

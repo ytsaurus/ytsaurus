@@ -212,9 +212,7 @@ void TChunkPlacement::Clear()
     BannedStorageDataCenters_.clear();
     TemporarilyUnavailableStorageDataCenters_.clear();
     FaultyStorageDataCenters_.clear();
-    for (auto& dataCenters : PerMediumAliveStorageDataCenters_) {
-        dataCenters.clear();
-    }
+    PerMediumAliveStorageDataCenters_.clear();
     DataCenterSetErrors_.clear();
     DataCenterFaultErrors_.clear();
 }
@@ -314,8 +312,10 @@ void TChunkPlacement::OnMediumCreated(TDomesticMedium* medium)
     // No node has an IOWeights entry for the new medium yet: RecomputeMediumStatistics skips unknown media.
     // Heartbeats reporting the new medium will populate IOWeights and call OnNodeUpdated,
     // adding placement targets even for empty locations. There is no need to revisit nodes here.
-    auto mediumIndex = medium->GetIndex();
-    PerMediumAliveStorageDataCenters_[mediumIndex] = ComputeAliveStorageDataCenters(mediumIndex);
+    auto aliveDataCenters = ComputeAliveStorageDataCenters(medium->GetIndex());
+    if (!aliveDataCenters.empty()) {
+        EmplaceOrCrash(PerMediumAliveStorageDataCenters_, medium->GetIndex(), std::move(aliveDataCenters));
+    }
 }
 
 void TChunkPlacement::OnMediumChanged()
@@ -325,7 +325,14 @@ void TChunkPlacement::OnMediumChanged()
 
 bool TChunkPlacement::IsDataCenterFeasible(const TDataCenter* dataCenter, int mediumIndex) const
 {
-    return PerMediumAliveStorageDataCenters_[mediumIndex].contains(dataCenter);
+    auto it = PerMediumAliveStorageDataCenters_.find(mediumIndex);
+    return it != PerMediumAliveStorageDataCenters_.end() && it->second.contains(dataCenter);
+}
+
+int TChunkPlacement::GetAliveStorageDataCenterCount(int mediumIndex) const
+{
+    auto it = PerMediumAliveStorageDataCenters_.find(mediumIndex);
+    return it != PerMediumAliveStorageDataCenters_.end() ? std::ssize(it->second) : 0;
 }
 
 const THashSet<std::string>& TChunkPlacement::GetStorageDataCenterNames(int mediumIndex) const
@@ -1068,20 +1075,25 @@ void TChunkPlacement::RecomputeDataCenterSets()
         }
 
         auto mediumIndex = medium->GetIndex();
-        PerMediumAliveStorageDataCenters_[mediumIndex] = ComputeAliveStorageDataCenters(mediumIndex);
+        auto aliveDataCenters = ComputeAliveStorageDataCenters(mediumIndex);
+        if (!aliveDataCenters.empty()) {
+            PerMediumAliveStorageDataCenters_.emplace(mediumIndex, std::move(aliveDataCenters));
+        }
     }
 
     THashSet<const TDataCenter*> livenessChangedDataCenters;
-    for (int mediumIndex = 0; mediumIndex < MaxMediumCount; ++mediumIndex) {
-        const auto& oldDataCenters = oldPerMediumAliveStorageDataCenters[mediumIndex];
-        const auto& newDataCenters = PerMediumAliveStorageDataCenters_[mediumIndex];
+    for (const auto& [mediumIndex, newDataCenters] : PerMediumAliveStorageDataCenters_) {
+        auto it = oldPerMediumAliveStorageDataCenters.find(mediumIndex);
         for (auto* dataCenter : newDataCenters) {
-            if (!oldDataCenters.contains(dataCenter)) {
+            if (it == oldPerMediumAliveStorageDataCenters.end() || !it->second.contains(dataCenter)) {
                 livenessChangedDataCenters.insert(dataCenter);
             }
         }
+    }
+    for (const auto& [mediumIndex, oldDataCenters] : oldPerMediumAliveStorageDataCenters) {
+        auto it = PerMediumAliveStorageDataCenters_.find(mediumIndex);
         for (auto* dataCenter : oldDataCenters) {
-            if (!newDataCenters.contains(dataCenter)) {
+            if (it == PerMediumAliveStorageDataCenters_.end() || !it->second.contains(dataCenter)) {
                 livenessChangedDataCenters.insert(dataCenter);
             }
         }

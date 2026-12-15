@@ -13,6 +13,7 @@
 #include <yt/yt/server/lib/hydra/mutation_context.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NCellMaster {
 
@@ -82,8 +83,6 @@ void TMulticellNodeStatistics::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(2, ClusterCellStatisics_);
     PHOENIX_REGISTER_FIELD(3, MasterCellStatistics_);
 }
-
-PHOENIX_DEFINE_TYPE(TMulticellNodeStatistics);
 
 void TMulticellNodeStatistics::HydraApplyMulticellStatisticsUpdate(NProto::TReqSetCellStatistics* request)
 {
@@ -247,6 +246,9 @@ void TMulticellNodeStatistics::RecomputeClusterCellStatistics()
         addCellStatistics(cellTag, statistics);
     }
 }
+
+PHOENIX_DEFINE_TYPE(TMulticellNodeStatistics);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TMulticellNodeStatistics);
 
 ////////////////////////////////////////////////////////////////////////////////
 

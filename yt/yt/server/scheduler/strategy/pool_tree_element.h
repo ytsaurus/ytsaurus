@@ -980,7 +980,6 @@ public:
 
     bool IsGang() const;
     bool IsSingleAllocationVanillaOperation() const;
-    bool IsDefaultGpuFullHost() const;
 
     TDuration GetEffectiveAllocationPreemptionTimeout() const;
     TDuration GetEffectiveAllocationGracefulPreemptionTimeout() const;

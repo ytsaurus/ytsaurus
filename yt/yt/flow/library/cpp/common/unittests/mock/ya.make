@@ -13,6 +13,7 @@ SRCS(
 PEERDIR(
     library/cpp/testing/gtest_extensions
     yt/yt/flow/library/cpp/common
+    yt/yt/flow/library/cpp/status_profiler
 )
 
 END()

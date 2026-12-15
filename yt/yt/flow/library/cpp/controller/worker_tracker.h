@@ -10,6 +10,8 @@
 
 #include "worker.h"
 
+#include <functional>
+
 namespace NYT::NFlow::NController {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -29,7 +31,8 @@ struct IWorkerTracker
     virtual TWorkerInfo HandleWorkerHeartbeat(
         const std::string& rpcAddress,
         NWorker::TIncarnationId connectionIncarnationId,
-        ui64 heartbeatSeqNo) = 0;
+        ui64 heartbeatSeqNo,
+        const std::function<void(const TWorkerInfo&)>& publishStatuses) = 0;
 
     virtual void Reconfigure(const TDynamicPipelineSpecPtr& dynamicSpec) = 0;
 };

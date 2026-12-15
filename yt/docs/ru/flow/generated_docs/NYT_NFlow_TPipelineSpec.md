@@ -17,5 +17,8 @@
 || `failure_handler` | **Тип**: `NYT::TIntrusivePtr<`[NYT::NFlow::TFailureHandlerSpec](./all_yson_structs#NYT_NFlow_TFailureHandlerSpec)`>`
 **Значение по умолчанию**: `{}`
 Явное сохранение проблемных сообщений в таблицу failed_messages пайплайна. ||
+|| `experimental_progress_mode` | **Тип**: [NYT::NFlow::EProgressMode](./all_yson_structs#NYT_NFlow_EProgressMode)
+**Значение по умолчанию**: `traverse`
+Алгоритм расчёта вотермарок и остановки пайплайна. При `inflight_windows` контроллер использует снимки партиций на момент коммита, при `traverse` — Traverse. ||
 |#
 

@@ -15,20 +15,20 @@ namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-class TSelectPlaceholders;
-
 struct TTimestampFilter
 {
     std::string Column;
-    // An absent bound is greater than every representable integer timestamp.
+    // Inclusive bound in column units. An absent bound matches every integer timestamp.
     std::optional<ui64> UpperBound;
 };
+
+ui32 GetTimestampUnitsPerSecond(ETimestampFormat format);
 
 std::optional<TTimestampFilter> BuildTimestampFilter(
     const TExternalStateTimestampSpecPtr& spec,
     std::optional<TSystemTimestamp> upperBound);
 
-NTableClient::EValueType ValidateTimestampFilterColumn(
+void ValidateTimestampFilterColumn(
     const TTimestampFilter& filter,
     const NTableClient::TTableSchema& schema);
 
@@ -41,11 +41,6 @@ void ValidateTimestampFilterSchema(
 bool MatchesTimestampFilter(
     const NTableClient::TUnversionedValue& value,
     const TTimestampFilter& filter);
-
-std::string BuildTimestampFilterPredicate(
-    const TTimestampFilter& filter,
-    const NTableClient::TTableSchema& schema,
-    TSelectPlaceholders* placeholders);
 
 //! With |cachedSchema|, stores the result of a single request, including errors.
 TFuture<NTableClient::TTableSchemaPtr> GetOrFetchListingSchema(

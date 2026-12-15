@@ -19,6 +19,7 @@ PEERDIR(
     yt/yt/flow/extensions/ydb/cpp/unittests/lib
     yt/yt/flow/extensions/ydb/sdk
     yt/yt/core/test_framework
+    yt/yt/flow/library/cpp/status_profiler
 )
 
 DATA(

@@ -173,6 +173,11 @@ message TTaskData {
         SPYT = 10;
     }
 
+    enum ETaskProducer {
+        YQLSERVICE = 0;
+        QT = 1;
+    }
+
     optional string Id = 1;
     optional ESyntax Syntax = 2;
     optional string Program = 3;
@@ -210,6 +215,8 @@ message TTaskData {
     optional string Runner = 32;
     optional string Host = 33;
     optional bool StrictConfigValidation = 34 [default = false];
+
+    optional ETaskProducer TaskProducer = 35 [default = YQLSERVICE];
 }
 
 message TTaskError {

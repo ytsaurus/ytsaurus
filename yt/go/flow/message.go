@@ -48,6 +48,8 @@ func (t Timer) PartitionKey() Payload {
 type Visit struct {
 	Meta
 	Key Payload
+	// TimestampUpperBound is the inclusive scan cutoff in Unix seconds, or nil for an unfiltered visit.
+	TimestampUpperBound *uint64
 }
 
 // NewVisit builds a Visit.

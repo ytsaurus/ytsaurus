@@ -26,6 +26,9 @@ TABLE_EXPIRATION_TIME_DELTA_MINUTES = 60
 BANNED_REPLICATION_TIMESTAMP_PATH = "//sys/admin/odin/dynamic_table_replication/@replication_banned_at"
 BANNED_REPLICATION_GRACE_PERIOD = 3600 * 3  # 3h
 
+# TODO(smalltownboy): Remove once hahn, seneca-sas, arnold are consigned to oblivion.
+DEAD_REPLICA_CLUSTERS = {"arnold", "hahn", "seneca-sas"}
+
 PREFERRED_SYNC_REPLICA_CLUSTERS_TIMESTAMP_PATH = (
     "//sys/admin/odin/dynamic_table_replication/@preferred_sync_replica_clusters_set_at"
 )
@@ -359,8 +362,14 @@ def run_check(yt_client, logger, options, states):
 
         has_banned_at_mark = yt_client.exists(BANNED_REPLICATION_TIMESTAMP_PATH)
 
-        banned_replica_clusters = yt_client.get("//sys/@config/tablet_manager/replicated_table_tracker/replicator_hint/banned_replica_clusters")
-        if len(banned_replica_clusters) == 0:
+        banned_replica_clusters = set(yt_client.get(f"{REPLICATOR_HINT_PATH}/banned_replica_clusters"))
+
+        ignored_clusters = DEAD_REPLICA_CLUSTERS.intersection(banned_replica_clusters)
+
+        if ignored_clusters:
+            logger.warning("Odin ignores replication bans for dead clusters: {}".format(", ".join(sorted(ignored_clusters))))
+
+        if banned_replica_clusters.issubset(DEAD_REPLICA_CLUSTERS):
             if has_banned_at_mark:
                 logger.info("Removing banned replication timestamp attribute {}".format(BANNED_REPLICATION_TIMESTAMP_PATH))
                 yt_client.remove(BANNED_REPLICATION_TIMESTAMP_PATH)

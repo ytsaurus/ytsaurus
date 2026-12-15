@@ -73,7 +73,7 @@ public:
 
     TSecondaryQuery CreateSecondaryQuery(
         const TRange<TSubquery>& subqueries,
-        const THashMap<NChunkClient::TChunkId, NChunkClient::TRefCountedMiscExtPtr>& miscExtMap,
+        const TQueryInput& queryInput,
         int subqueryIndex,
         i64 inputStreamCount,
         bool isCompleteSubquery = false,

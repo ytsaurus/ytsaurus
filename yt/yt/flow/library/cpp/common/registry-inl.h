@@ -162,8 +162,8 @@ void TRegistry::RegisterComputation()
             .DescribeTraitsFactory = [] (const TDescribeTraitsContext& context) -> IDescribeTraitsPtr {
                 return New<typename T::TDescribeTraits>(context);
             },
-            .ValidateSpec = [] (const TComputationSpec& spec) {
-                T::TValidator::Validate(spec);
+            .ValidateSpec = [] (const TComputationSpec& spec, const TSpecValidationContext& context) {
+                T::TValidator::Validate(spec, context);
             },
             .RequiresProcessingFunction = TComputationRequiresProcessingFunction<T>::value,
             .InvokesProcessFunctionSync = TComputationInvokesProcessFunctionSync<T>::value,
@@ -235,8 +235,8 @@ void TRegistry::RegisterSource()
             .DescribeTraitsFactory = [] (const TDescribeTraitsContext& context) -> IDescribeTraitsPtr {
                 return New<typename T::TDescribeTraits>(context);
             },
-            .ValidateSpec = [] (const TSourceSpec& spec) {
-                T::TValidator::Validate(spec);
+            .ValidateSpec = [] (const TSourceSpec& spec, const TSpecValidationContext& context) {
+                T::TValidator::Validate(spec, context);
             },
             .ReplayStable = TSourceIsReplayStable<T>::value,
         });
@@ -260,8 +260,8 @@ void TRegistry::RegisterSink()
             .DescribeTraitsFactory = [] (const TDescribeTraitsContext& context) -> IDescribeTraitsPtr {
                 return New<typename T::TDescribeTraits>(context);
             },
-            .ValidateSpec = [] (const TSinkSpec& spec) {
-                T::TValidator::Validate(spec);
+            .ValidateSpec = [] (const TSinkSpec& spec, const TSpecValidationContext& context) {
+                T::TValidator::Validate(spec, context);
             },
         });
 }
@@ -286,8 +286,8 @@ void TRegistry::RegisterResource()
             .ControllerFactory = &New<typename T::TController, const TResourceControllerContextPtr&, const TDynamicResourceControllerContextPtr&>,
             .ParametersFactory = &New<TUnitedParameters<T>>,
             .DynamicParametersFactory = &New<TDynamicUnitedParameters<T>>,
-            .ValidateSpec = [] (const TResourceSpec& spec) {
-                T::TValidator::Validate(spec);
+            .ValidateSpec = [] (const TResourceSpec& spec, const TSpecValidationContext& context) {
+                T::TValidator::Validate(spec, context);
             },
             .SupportsFileProviderDiscovery = T::TController::SupportsFileProviderDiscovery,
         });
@@ -306,8 +306,8 @@ void TRegistry::RegisterFileProvider()
             .Factory = &New<T, const TFileProviderContextPtr&, const TDynamicFileProviderContextPtr&>,
             .ParametersFactory = &New<TFileProviderUnitedParameters<T>>,
             .DynamicParametersFactory = &New<TDynamicFileProviderUnitedParameters<T>>,
-            .ValidateSpec = [] (const TFileProviderSpec& spec) {
-                T::TValidator::Validate(spec);
+            .ValidateSpec = [] (const TFileProviderSpec& spec, const TSpecValidationContext& context) {
+                T::TValidator::Validate(spec, context);
             },
         });
 }
@@ -328,8 +328,8 @@ void TRegistry::RegisterExternalStateManager()
             .DescribeTraitsFactory = [] (const TDescribeTraitsContext& context) -> IDescribeTraitsPtr {
                 return New<typename T::TDescribeTraits>(context);
             },
-            .ValidateSpec = [] (const TExternalStateManagerSpec& spec) {
-                T::TValidator::Validate(spec);
+            .ValidateSpec = [] (const TExternalStateManagerSpec& spec, const TSpecValidationContext& context) {
+                T::TValidator::Validate(spec, context);
             },
         });
 }
@@ -350,8 +350,8 @@ void TRegistry::RegisterExternalStateJoiner()
             .DescribeTraitsFactory = [] (const TDescribeTraitsContext& context) -> IDescribeTraitsPtr {
                 return New<typename T::TDescribeTraits>(context);
             },
-            .ValidateSpec = [] (const TExternalStateJoinerSpec& spec) {
-                T::TValidator::Validate(spec);
+            .ValidateSpec = [] (const TExternalStateJoinerSpec& spec, const TSpecValidationContext& context) {
+                T::TValidator::Validate(spec, context);
             },
             .VisitorDriven = T::VisitorDriven,
         });

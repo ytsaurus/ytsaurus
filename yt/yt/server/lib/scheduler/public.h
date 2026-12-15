@@ -67,6 +67,7 @@ DEFINE_ENUM(ESchedulerAlertType,
     ((NodesWithInsufficientResourceLimits)          (21))
     ((OperationStuckInRemoval)                      (22))
     ((InvalidDefaultParentPool)                     (23))
+    ((StaticPoolTreeConfigMismatch)                 (24))
 );
 
 DEFINE_ENUM(EOperationAlertType,

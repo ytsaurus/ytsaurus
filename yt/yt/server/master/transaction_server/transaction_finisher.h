@@ -5,6 +5,7 @@
 #include <yt/yt/server/master/cell_master/public.h>
 
 #include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
 
 #include <yt/yt/core/rpc/authentication_identity.h>
 
@@ -23,6 +24,7 @@ struct TTransactionFinishRequestBase
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TTransactionFinishRequestBase, 0xcdcf15e5);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TTransactionFinishRequestBase);
 };
 
 struct TTransactionCommitRequest
@@ -31,6 +33,7 @@ struct TTransactionCommitRequest
     std::vector<TTransactionId> PrerequisiteTransactionIds;
 
     PHOENIX_DECLARE_TYPE(TTransactionCommitRequest, 0xae48a82b);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TTransactionCommitRequest);
 };
 
 struct TTransactionAbortRequest
@@ -39,6 +42,7 @@ struct TTransactionAbortRequest
     bool Force = false;
 
     PHOENIX_DECLARE_TYPE(TTransactionAbortRequest, 0xab72ad24);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TTransactionAbortRequest);
 };
 
 struct TTransactionExpirationRequest
@@ -47,6 +51,7 @@ struct TTransactionExpirationRequest
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TTransactionExpirationRequest, 0xd8c2e675);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TTransactionExpirationRequest);
 };
 
 using TTransactionFinishRequest = std::variant<

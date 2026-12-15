@@ -35,6 +35,7 @@ target_link_libraries(unittester-exec-node PUBLIC
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main
+  lib-nbd-memory
   yt-server-node
   yt-server-tools
   yt-ytlib-test_framework

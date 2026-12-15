@@ -15,6 +15,7 @@ PEERDIR(
     yt/yt/flow/library/cpp/file_providers
     yt/yt/flow/library/cpp/file_storage
     yt/yt/flow/library/cpp/resources/file
+    yt/yt/flow/library/cpp/status_profiler
 )
 
 END()

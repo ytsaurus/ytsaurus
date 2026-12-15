@@ -12,11 +12,12 @@ class THostUserSlot
 public:
     explicit THostUserSlot(TUserSlotContext context);
 
-    TFuture<std::vector<TVolumeResultPtr>> PrepareNonRootVolumes(
+    TFuture<TVolumesPreparationResult> PrepareNonRootVolumes(
         TJobId jobId,
         const IVolumePtr& rootVolume,
         const std::vector<TBaseVolumeParamsPtr>& volumeParams,
-        const std::vector<TVolumeMountPtr>& volumeMounts);
+        const std::vector<TVolumeMountPtr>& volumeMounts,
+        const TJobFSSecretaryPtr& fsSecretary);
 };
 
 DEFINE_REFCOUNTED_TYPE(THostUserSlot)

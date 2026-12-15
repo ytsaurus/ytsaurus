@@ -84,7 +84,7 @@ TStreamWatermark MakeStreamWatermark(const TWatermarkStatePtr& watermarkState, c
 
 void AddJoinedExternalStates(
     const TCompanionProcessRequestPtr& request,
-    const THashMap<std::string, ICompanionStateAdapterPtr>& joiners,
+    const THashMap<TStateName, ICompanionStateAdapterPtr>& joiners,
     const IInputContextPtr& input)
 {
     for (const auto& [stateName, adapter] : joiners) {

@@ -32,7 +32,7 @@ If the epoch is empty, the `Computation` sleeps for the specified additional tim
  ||
 || `retryable_request` | **Type**: `NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicRetryableRequestSpec](./all_yson_structs#NYT_NFlow_TDynamicRetryableRequestSpec)`>`
 **Default value**: `{}`
- ||
+Retry policy for the main computation YT client and transaction manager. Separate clients created by extensions may use their own retry settings. ||
 || `tracer` | **Type**: `NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicPartitionTracerSpec](./all_yson_structs#NYT_NFlow_TDynamicPartitionTracerSpec)`>`
 **Default value**: `{}`
  ||
@@ -50,13 +50,13 @@ Dynamic parameters of all `Sources`. ||
 || `sinks` | **Type**: `THashMap<`[NYT::NFlow::TSinkId](./all_yson_structs#NYT_NFlow_TSinkId)`, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicSinkSpec](./all_yson_structs#NYT_NFlow_TDynamicSinkSpec)`>>`
 **Default value**: `{}`
 Dynamic parameters of all `Sinks`. ||
-|| `external_state_managers` | **Type**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicExternalStateManagerSpec](./all_yson_structs#NYT_NFlow_TDynamicExternalStateManagerSpec)`>>`
+|| `external_state_managers` | **Type**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicExternalStateManagerSpec](./all_yson_structs#NYT_NFlow_TDynamicExternalStateManagerSpec)`>>`
 **Default value**: `{}`
  ||
-|| `external_state_joiners` | **Type**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicExternalStateJoinerSpec](./all_yson_structs#NYT_NFlow_TDynamicExternalStateJoinerSpec)`>>`
+|| `external_state_joiners` | **Type**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicExternalStateJoinerSpec](./all_yson_structs#NYT_NFlow_TDynamicExternalStateJoinerSpec)`>>`
 **Default value**: `{}`
  ||
-|| `state_joiners` | **Type**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicStateJoinerSpec](./all_yson_structs#NYT_NFlow_TDynamicStateJoinerSpec)`>>`
+|| `state_joiners` | **Type**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicStateJoinerSpec](./all_yson_structs#NYT_NFlow_TDynamicStateJoinerSpec)`>>`
 **Default value**: `{}`
  ||
 || `async_processors` | **Type**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicAsyncProcessorSpec](./all_yson_structs#NYT_NFlow_TDynamicAsyncProcessorSpec)`>>`

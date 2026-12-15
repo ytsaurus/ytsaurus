@@ -224,6 +224,29 @@ class TestSandboxTmpfs(YTEnvSetup):
         assert len(tmpfs_volumes) == 1
         assert tmpfs_volumes[0]["disk_request"]["tmpfs_index"] == 0
 
+    @authors("krasovav")
+    def test_legacy_tmpfs_index_order(self):
+        op = run_test_vanilla(
+            with_breakpoint("test -d z_tmpfs && test -d a_tmpfs && BREAKPOINT"),
+            task_patch={
+                "tmpfs_volumes": [
+                    {"path": "z_tmpfs", "size": 1024 * 1024},
+                    {"path": "a_tmpfs", "size": 1024 * 1024},
+                ],
+            },
+        )
+        wait_breakpoint(op)
+        task_spec = get_operation(op.id, attributes=["full_spec"])["full_spec"]["tasks"]["task"]
+        volumes = task_spec["volumes"]
+        indices = {
+            mount["mount_path"]: volumes[mount["volume_id"]]["disk_request"]["tmpfs_index"]
+            for mount in task_spec["job_volume_mounts"]
+            if mount["mount_path"] != "/"
+        }
+        assert indices == {"z_tmpfs": 0, "a_tmpfs": 1}
+        release_breakpoint()
+        op.track()
+
     @authors("ignat")
     def test_tmpfs_profiling(self):
         create("table", "//tmp/t_input")
@@ -4575,6 +4598,23 @@ class TestJobCleanup(YTEnvSetup):
             },
         },
     }
+
+    @authors("dann239")
+    @pytest.mark.parametrize("delay_stage", ["before", "after"])
+    def test_abort_cancels_job_proxy_preparation(self, delay_stage):
+        op = run_test_vanilla(
+            with_breakpoint("BREAKPOINT"),
+            spec={"job_testing_options": {f"delay_{delay_stage}_run_job_proxy": 120000}},
+        )
+        wait(lambda: op.list_jobs())
+        job_id, = op.list_jobs()
+        job_phase = "spawning_job_proxy" if delay_stage == "before" else "running"
+        wait(lambda: op.get_job_phase(job_id) == job_phase, ignore_exceptions=True)
+        node_orchid_path = op.get_job_node_orchid_path(job_id)
+
+        op.abort()
+        wait(lambda: get(f"{node_orchid_path}/exec_node/slot_manager/free_slot_count") == 2)
+        assert not any(container.endswith("/jp") for container in self.Env.list_node_subcontainers(0))
 
     @authors("dann239")
     @pytest.mark.parametrize("job_phase", ["running", "preparing_artifacts"])

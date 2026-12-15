@@ -56,7 +56,7 @@ TCompanionResponsePtr ProcessWithCompanionHealing(
 //! batch rather than from a single message key.
 void AddJoinedExternalStates(
     const TCompanionProcessRequestPtr& request,
-    const THashMap<std::string, ICompanionStateAdapterPtr>& joiners,
+    const THashMap<TStateName, ICompanionStateAdapterPtr>& joiners,
     const IInputContextPtr& input);
 
 //! The epoch event and system watermarks of |streamId|, as an in-process host exposes them.
@@ -148,7 +148,7 @@ protected:
     void InitCompanionJob();
 
     //! Creates and validates the adapters for the job's joined external states.
-    THashMap<std::string, ICompanionStateAdapterPtr> CreateJoinedStateAdapters(
+    THashMap<TStateName, ICompanionStateAdapterPtr> CreateJoinedStateAdapters(
         const IJobInitContextPtr& initContext);
 
     //! Processes a request with the companion.

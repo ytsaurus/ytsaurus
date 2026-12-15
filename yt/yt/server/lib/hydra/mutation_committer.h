@@ -187,6 +187,7 @@ private:
     bool RotatingChangelog_ = false;
 
     TInstant SnapshotBuildDeadline_ = TInstant::Max();
+    TInstant PreviousChangelogAcquireTime_ = TInstant::Zero();
 
     struct TSnapshotInfo
     {

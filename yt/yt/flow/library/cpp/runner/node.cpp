@@ -55,7 +55,7 @@
 #include <yt/yt/flow/library/cpp/misc/backtrace_ypath_service.h>
 #include <yt/yt/flow/library/cpp/misc/crash_recorder.h>
 #include <yt/yt/flow/library/cpp/misc/node_info.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/flow/library/cpp/native_client/public.h>
 
@@ -78,6 +78,9 @@
 #include <yt/yt/library/program/program_setsid_mixin.h>
 
 #include <yt/yt/library/tracing/jaeger/config.h>
+
+#include <yt/yt/library/tvm/service/tvm_manager.h>
+#include <yt/yt/library/tvm/service/tvm_service.h>
 
 #include <yt/yt/core/bus/server.h>
 
@@ -453,17 +456,15 @@ private:
             "/backtraces",
             CreateVirtualNode(CreateBacktraceYPathService()));
 
-        if (Config_->Companion) {
+        if (Config_->Companion || Any(Mode_ & EFlowRunMode::Worker)) {
             ForceYPath(OrchidRoot_, "/companion/jfr");
             SetNodeByYPath(
                 OrchidRoot_,
                 "/companion/jfr",
                 CreateVirtualNode(
                     IYPathService::FromProducer(
-                        BIND([port = Config_->Companion->Port] (IYsonConsumer* consumer) {
-                            auto proxy = NCompanion::CreateCompanionProxy(
-                                Format("localhost:%v", port),
-                                NCompanion::TCompanionManager::GetLoadedTransport(port));
+                        BIND([port = Config_->Companion ? Config_->Companion->Port : 0] (IYsonConsumer* consumer) {
+                            auto proxy = NCompanion::TCompanionManager::CreateLoadedCompanionProxy(port);
                             auto req = proxy.GetJfr();
                             auto rsp = WaitFor(req->Invoke()).ValueOrThrow();
 
@@ -745,14 +746,13 @@ private:
     //! Must be called before CreateJobTracker().
     void PrepareCompanion()
     {
-        if (Config_->Companion) {
-            NCompanion::SetCompanionExecutionConfig(
-                NCompanion::BuildCompanionExecutionConfig(
-                    Config_->Companion,
-                    Config_->ClusterUrl,
-                    Config_->Path,
-                    Config_->SolomonExporter));
-        }
+        auto config = Config_->Companion ? Config_->Companion : New<NCompanion::TCompanionConfig>();
+        NCompanion::SetCompanionExecutionConfig(
+            NCompanion::BuildCompanionExecutionConfig(
+                config,
+                Config_->ClusterUrl,
+                Config_->Path,
+                Config_->SolomonExporter));
     }
 
     EFlowRunMode ParseMode()
@@ -870,7 +870,13 @@ private:
 
     TJaegerTracerConfigPtr GetTracerConfig(TFlowNodeConfigPtr config, IPipelineAuthenticatorPtr authenticator, ICommonYTConnectorPtr ytConnector)
     {
-        if (!authenticator->GetTvmService()) {
+        auto globalTvmService = NAuth::TTvmManager::Get()->TryGetTvmService();
+        NAuth::ITvmServicePtr tvmService = globalTvmService;
+        if (!tvmService) {
+            tvmService = authenticator->GetTvmService();
+        }
+
+        if (!tvmService) {
             YT_TLOG_INFO("Tracing can not be automatically configured, because TVM is not configured");
             return nullptr; // If tvm is not configured, tracer can not be initialized.
         }
@@ -881,7 +887,10 @@ private:
 
         YT_VERIFY(!tracerConfig->TvmService, "Must be nullptr. It is checked in TFlowNodeConfig postprocessor");
 
-        tracerConfig->TvmService = CloneYsonStruct(config->Tvm);
+        if (!globalTvmService) {
+            tracerConfig->TvmService = CloneYsonStruct(tvmService->GetConfig());
+        }
+
         if (!tracerConfig->ServiceName.has_value() && !pipelineYTAttributes.MonitoringCluster.empty()) {
             tracerConfig->ServiceName = pipelineYTAttributes.MonitoringCluster;
         }

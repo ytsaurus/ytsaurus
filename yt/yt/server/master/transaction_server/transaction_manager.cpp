@@ -110,6 +110,7 @@
 #include <yt/yt/core/misc/protobuf_helpers.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 #include <yt/yt/core/rpc/response_keeper.h>
 #include <yt/yt/core/rpc/authentication_identity.h>
@@ -748,7 +749,6 @@ public:
             EmptyAttributes());
     }
 
-
     TTransaction* StartTransaction(
         ETransactionType transactionType,
         TTransaction* parent,
@@ -873,27 +873,24 @@ public:
             bool(parent),
             hintId);
 
-        // COMPAT(h0pless): Replace this with ThrowErrorException when CTxS will be used by all clients.
         // NB: Upload transaction can be nested to both system and Cypress transaction.
         if (parent && !IsUploadTransactionType(transactionObjectType)) {
             auto parentType = TypeFromId(parent->GetId());
 
             if (IsSystemTransactionType(transactionObjectType) && !IsSystemTransactionType(parentType)) {
-                YT_TLOG_ALERT("An attempt to create a system transaction nested inside of non-system parent was made")
+                THROW_ERROR_EXCEPTION("Cannot create a system transaction nested inside of non-system parent")
                     .With("ParentId", parent->GetId())
                     .With("ParentType", parentType)
                     .With("RequestedChildType", transactionObjectType)
                     .With("HintId", hintId);
-                transactionObjectType = EObjectType::NestedTransaction;
             }
 
             if (!IsSystemTransactionType(transactionObjectType) && IsSystemTransactionType(parentType)) {
-                YT_TLOG_ALERT("An attempt to create a non-system transaction nested inside of system parent was made")
+                THROW_ERROR_EXCEPTION("Cannot create a non-system transaction nested inside of system parent")
                     .With("ParentId", parent->GetId())
                     .With("ParentType", parentType)
                     .With("RequestedChildType", transactionObjectType)
                     .With("HintId", hintId);
-                transactionObjectType = EObjectType::SystemNestedTransaction;
             }
         }
 
@@ -2164,8 +2161,6 @@ public:
         for (const auto& protoId : context->Request().prerequisite_transaction_ids()) {
             auto transactionId = FromProto<TTransactionId>(protoId);
             if (IsSystemTransactionType(TypeFromId(transactionId))) {
-                YT_TLOG_ALERT("Attempt to use system transaction as a prerequisite for Cypress one")
-                    .With("SystemTransactionId", transactionId);
                 THROW_ERROR_EXCEPTION("System transactions cannot be prerequisites for Cypress ones")
                     .With("system_transaction_id", transactionId);
             } else {
@@ -2176,8 +2171,6 @@ public:
         auto parentId = FromProto<TTransactionId>(context->Request().parent_id());
         if (parentId) {
             if (IsSystemTransactionType(TypeFromId(parentId))) {
-                YT_TLOG_ALERT("Attempt to use system transaction as parent for Cypress one")
-                    .With("SystemTransactionId", parentId);
                 THROW_ERROR_EXCEPTION("System transactions cannot be parent for Cypress ones")
                     .With("system_transaction_id", parentId);
             } else {
@@ -2722,12 +2715,11 @@ private:
         using TSaveContext = NCellMaster::TSaveContext;
         using TLoadContext = NCellMaster::TLoadContext;
 
-        PHOENIX_DECLARE_TYPE(TTimestampHolder, 0x743671ec)
-        {
-            PHOENIX_REGISTER_FIELD(1, Timestamp);
-            PHOENIX_REGISTER_FIELD(2, RefCount);
-        }
+        PHOENIX_DECLARE_TYPE(TTimestampHolder, 0x743671ec);
+        PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TTimestampHolder);
     };
+
+    friend void Serialize(const TTimestampHolder& value, NYson::IYsonConsumer* consumer);
 
     using TCtxCommitCypressTransaction = NRpc::TTypedServiceContext<
         NProto::TReqCommitCypressTransaction,
@@ -5116,7 +5108,14 @@ DEFINE_ENTITY_MAP_ACCESSORS(TTransactionManager, Transaction, TTransaction, Tran
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TTransactionManager::TTimestampHolder::RegisterMetadata(auto&& registrar)
+{
+    PHOENIX_REGISTER_FIELD(1, Timestamp);
+    PHOENIX_REGISTER_FIELD(2, RefCount);
+}
+
 PHOENIX_DEFINE_TYPE(TTransactionManager::TTimestampHolder);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTransactionManager::TTimestampHolder);
 
 ////////////////////////////////////////////////////////////////////////////////
 

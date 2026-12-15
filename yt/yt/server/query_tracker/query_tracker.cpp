@@ -590,13 +590,14 @@ private:
     {
         YT_ASSERT_INVOKER_AFFINITY(ControlInvoker_);
         if (auto it = AcquiredQueries_.find(queryId); it != AcquiredQueries_.end()) {
-            const auto& [queryId, query] = *it;
             YT_TLOG_INFO("Query detached")
                 .With("QueryId", queryId);
-            if (query.Handler) {
-                query.Handler->Detach();
-            }
+            // Detaching the handler can yield while lease abort handling clears the map.
+            auto handler = std::move(it->second.Handler);
             AcquiredQueries_.erase(it);
+            if (handler) {
+                handler->Detach();
+            }
         }
     }
 

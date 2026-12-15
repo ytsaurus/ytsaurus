@@ -150,13 +150,13 @@ def build_lags():
     )
 
 
-def build_epoch_timings():
+def build_epoch_timings(backend="monitoring"):
     return (Rowset()
         .row()
             .apply_func(COMPUTATION_CELL_GENERATOR.add_epoch_parts_time_cell)
             .apply_func(COMPUTATION_CELL_GENERATOR.add_epoch_parts_max_time_cell)
             .apply_func(COMPUTATION_CELL_GENERATOR.add_epoch_duration_max_time_cell)
-            .apply_func(COMPUTATION_CELL_GENERATOR.add_epoch_count_total_cell)
+            .apply_func(lambda row: COMPUTATION_CELL_GENERATOR.add_epoch_duration_difference_cell(row, backend))
     )
 
 
@@ -211,7 +211,7 @@ def build_flow_general(backend="monitoring"):
         d.add(build_flow_status(backend))
         d.add(build_status_profiler())
         d.add(COMPUTATION_CELL_GENERATOR.build_message_rate_rowset())
-        d.add(build_epoch_timings())
+        d.add(build_epoch_timings(backend))
         d.add(COMPUTATION_CELL_GENERATOR.build_resources_rowset())
         d.add(COMPUTATION_CELL_GENERATOR.build_partition_aggregates_rowset(backend))
         d.add(COMPUTATION_CELL_GENERATOR.build_partition_store_operations_rowset())

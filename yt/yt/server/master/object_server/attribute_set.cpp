@@ -6,6 +6,7 @@
 #include <yt/yt/core/misc/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NObjectServer {
 
@@ -30,8 +31,6 @@ void TAttributeSet::RegisterMetadata(auto&& registrar)
         }
     });
 }
-
-PHOENIX_DEFINE_TYPE(TAttributeSet);
 
 void TAttributeSet::Set(TStringBuf key, const NYson::TYsonString& value)
 {
@@ -84,6 +83,9 @@ NYson::TYsonString TAttributeSet::Find(TStringBuf key) const
         return it->second;
     }
 }
+
+PHOENIX_DEFINE_TYPE(TAttributeSet);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TAttributeSet);
 
 ////////////////////////////////////////////////////////////////////////////////
 

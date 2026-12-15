@@ -4,7 +4,7 @@
 #include <yt/yt/flow/library/cpp/companion/manager/companion_entrypoint.h>
 #include <yt/yt/flow/library/cpp/companion/manager/companion_process_manager.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/actions/invoker_util.h>
 #include <yt/yt/core/concurrency/scheduler.h>

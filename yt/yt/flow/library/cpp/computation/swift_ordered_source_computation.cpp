@@ -18,7 +18,7 @@
 #include <yt/yt/flow/library/cpp/connectors/common/ordered_source.h>
 #include <yt/yt/flow/library/cpp/misc/ordered_memory.h>
 #include <yt/yt/flow/library/cpp/misc/prefetch.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/ytree/ephemeral_node_factory.h>
 
@@ -71,7 +71,7 @@ void TSwiftOrderedSourceComputation::TExtendedDynamicParameters::Register(TRegis
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TSwiftOrderedSourceComputation::ValidateSpec(const TComputationSpec& spec)
+void TSwiftOrderedSourceComputation::ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& /*context*/)
 {
     ValidateOrderedSourceSpec(spec, "TSwiftOrderedSourceComputation");
 }
@@ -130,6 +130,7 @@ void TSwiftOrderedSourceComputation::DoExecute(const IComputationRunContextPtr& 
         auto iterGuard = StartRunIteration(context);
         const auto [now, uniqueSeqNo] = GenerateGlobalUniqueSeqNo();
         DoInit(StateManager_->CreateContext());
+        CommitInitialSourceProgress();
         isFinished = UpdateStatus(/*reportTime*/ now, /*systemWatermark*/ now, prepareInflights(WatermarkGenerator_->Apply(BuildInflights(context, now), {*ActiveSourceStreamId_}), now));
         FinishRunIteration();
     }

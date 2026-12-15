@@ -226,7 +226,7 @@ void InferLimitsFromBoundaryKeys(
 void ToProto(
     NProto::TChunkSpec* chunkSpec,
     const TInputChunkSlicePtr& inputSlice,
-    NTableClient::TComparator comparator,
+    const NTableClient::TComparator& comparator,
     EDataSourceType dataSourceType);
 
 ////////////////////////////////////////////////////////////////////////////////

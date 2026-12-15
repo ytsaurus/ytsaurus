@@ -8,6 +8,7 @@
 #include <yt/yt/server/master/cell_master/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NTableServer {
 
@@ -32,8 +33,6 @@ void TReplicatedTableNode::RegisterMetadata(auto&& registrar)
         .template Serializer<TDerefSerializer<>>());
 }
 
-PHOENIX_DEFINE_TYPE(TReplicatedTableNode);
-
 const TReplicatedTableNode::TReplicaSet& TReplicatedTableNode::Replicas() const
 {
     return const_cast<TReplicatedTableNode*>(this)->Replicas();
@@ -46,6 +45,9 @@ TReplicatedTableNode::TReplicaSet& TReplicatedTableNode::Replicas()
     }
     return Replicas_;
 }
+
+PHOENIX_DEFINE_TYPE(TReplicatedTableNode);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TReplicatedTableNode);
 
 ////////////////////////////////////////////////////////////////////////////////
 

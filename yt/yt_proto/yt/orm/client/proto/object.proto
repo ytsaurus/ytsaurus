@@ -1030,6 +1030,9 @@ message TProtobufStorageRawAliasOptions
     optional int32 number = 2;
     // Standard protobuf deprecation marker for the public raw alias field.
     optional bool deprecated = 3;
+    // Whether the alias is omitted when its parent is read; overrides the owner's opaque option.
+    // Unset: the alias inherits the owner's visibility.
+    optional bool opaque = 4;
 }
 
 enum EMessageStorageFormat
@@ -1044,7 +1047,8 @@ extend google.protobuf.FieldOptions
 {
     optional bool column = 31001;
 
-    // Create a reference to this foreign type with this field as the key.
+    // COMPAT(dgolear): ORM codegen edition 14. Review the legacy foreign_key options.
+    // Remove their declarations together with the field and database option checks in codegen.
     optional string foreign_key = 31002;
     // Generate new-style reference in codegen output.
     optional bool convert_to_new_reference = 31057;
@@ -1213,8 +1217,10 @@ extend google.protobuf.FieldOptions
     // Single-field form of |raw_protobuf|: the storage column is not visible in the client proto.
     optional bool protobuf_storage = 31066;
 
-    // Expose a bytes (or repeated bytes) alias of a protobuf_storage field.
+    // Expose a bytes (or repeated bytes) alias of a protobuf_storage field; each alias element
+    // is one serialized message. The alias may have any name: it always uses the owner's column.
     // The alias shares its owner's storage and uses the owner's write mode.
+    // Not supported in messages that are not generated, e.g. from inplace packages.
     optional TProtobufStorageRawAliasOptions protobuf_storage_raw_alias = 31067;
 
     // Write format for singular/repeated message columns of type Any, at codegen edition 12+.

@@ -10,6 +10,7 @@
 #include <yt/yt/server/master/cypress_server/cypress_manager.h>
 #include <yt/yt/server/master/cypress_server/helpers.h>
 #include <yt/yt/server/master/cypress_server/link_node.h>
+#include <yt/yt/server/master/cypress_server/link_node_type_handler.h>
 #include <yt/yt/server/master/cypress_server/node_detail.h>
 #include <yt/yt/server/master/cypress_server/node.h>
 
@@ -103,7 +104,10 @@ private:
 
     void ProcessCypressLinkNode(const TLinkNode* node)
     {
-        if (!node->GetReachable() || !node->ImmutableSequoiaProperties()) {
+        if (!node->GetReachable() ||
+            !node->ImmutableSequoiaProperties() ||
+            !ShouldMirrorCypressLink(Bootstrap_, node))
+        {
             return;
         }
 
@@ -624,7 +628,8 @@ void ExecuteSequoiaReconstructorMap(
         ProcessObjects(
             bootstrap->GetTransactionManager()->Transactions(),
             /*shouldProcessObject*/ [] (const auto* transaction) {
-                return IsObjectAlive(transaction) && transaction->IsCypressTransaction();
+                return IsObjectAlive(transaction) &&
+                    IsCypressTransactionMirroredToSequoia(transaction->GetId());
             },
             /*processObject*/ [&mapper] (const auto* transaction) {
                 mapper.ProcessTransaction(transaction);

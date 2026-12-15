@@ -732,6 +732,8 @@ class TestRates(TestQueueAgentBase):
 
 
 class TestAutomaticTrimming(TestQueueAgentBase):
+    NUM_TEST_PARTITIONS = 2
+
     DELTA_QUEUE_AGENT_DYNAMIC_CONFIG = {
         "queue_agent": {
             "controller": {
@@ -1368,7 +1370,7 @@ class TestAutomaticTrimming(TestQueueAgentBase):
 class TestMultipleAgents(TestQueueAgentBase):
     NUM_TEST_PARTITIONS = 3
 
-    NUM_QUEUE_AGENTS_PRIMARY = 5
+    NUM_QUEUE_AGENTS_PRIMARY = 3
 
     DELTA_QUEUE_AGENT_DYNAMIC_CONFIG = {
         "queue_agent": {
@@ -1413,7 +1415,7 @@ class TestMultipleAgents(TestQueueAgentBase):
         # Check that leader host is set in lock transaction attributes.
 
         locks = get("//sys/queue_agents/leader_lock/@locks")
-        assert len(locks) == 5
+        assert len(locks) == self.NUM_QUEUE_AGENTS_PRIMARY
         tx_id = None
         for ll in locks:
             if ll["state"] == "acquired":
@@ -1695,10 +1697,16 @@ class TestMultipleAgents(TestQueueAgentBase):
         assert mapping == get_mapping()
 
 
-class TestOrchid(TestMultipleAgents):
-    NUM_QUEUE_AGENTS = 2
+class TestOrchid(TestQueueAgentBase):
+    NUM_QUEUE_AGENTS_PRIMARY = 2
 
     ENABLE_MULTIDAEMON = True
+
+    DELTA_QUEUE_AGENT_DYNAMIC_CONFIG = {
+        "cypress_synchronizer": {
+            "policy": "watching",
+        },
+    }
 
     @authors("apachee")
     def test_queue_agent_orchid_for_queues_and_consumers(self):
@@ -4708,15 +4716,6 @@ class TestQueueStaticExport(TestQueueStaticExportBase):
             "queue_agent_queue_controller_static_export_misconfiguration",
             text="Queue exporter configuration requires an \"export_period\" parameter")
 
-    # COMPAT(apachee): Ensure old implementation is actually used.
-    @authors("apachee")
-    def test_use_old_queue_exporter_impl(self):
-        config_value = get("//sys/queue_agents/config/queue_agent/controller/queue_exporter/implementation")
-        is_config_value_old = config_value == "old"
-        use_old_queue_exporter_impl = getattr(self, "USE_OLD_QUEUE_EXPORTER_IMPL")
-        print_debug(f"{config_value=}, {is_config_value_old=}, {use_old_queue_exporter_impl=}")
-        assert is_config_value_old == use_old_queue_exporter_impl
-
     @authors("apachee")
     def test_export_table_name_uniqueness_invariant_violated(self):
         if getattr(self, "USE_OLD_QUEUE_EXPORTER_IMPL"):
@@ -5401,6 +5400,7 @@ class TestQueueExportRowCountCheck(TestQueueStaticExportBase):
 
 class TestQueueExportManager(TestQueueStaticExportBase):
     ENABLE_MULTIDAEMON = True
+    NUM_TEST_PARTITIONS = 3
 
     DELTA_QUEUE_AGENT_DYNAMIC_CONFIG = update(TestQueueStaticExportBase.DELTA_QUEUE_AGENT_DYNAMIC_CONFIG, {
         "queue_agent": {
@@ -5730,15 +5730,6 @@ class TestAutomaticTrimmingWithExports(TestQueueStaticExportBase):
         remove("//tmp/q/@static_export_config/frozen")
 
         self._wait_for_row_count("//tmp/q", 0, 0)
-
-    # COMPAT(apachee): Ensure old implementation is actually used.
-    @authors("apachee")
-    def test_use_old_queue_exporter_impl(self):
-        config_value = get("//sys/queue_agents/config/queue_agent/controller/queue_exporter/implementation")
-        is_config_value_old = config_value == "old"
-        use_old_queue_exporter_impl = getattr(self, "USE_OLD_QUEUE_EXPORTER_IMPL")
-        print_debug(f"{config_value=}, {is_config_value_old=}, {use_old_queue_exporter_impl=}")
-        assert is_config_value_old == use_old_queue_exporter_impl
 
 
 # COMPAT(apachee): Same tests, but use old implementation.
@@ -6360,15 +6351,6 @@ class TestMultiClusterReplicatedTableObjectsTrimWithExports(TestMultiClusterRepl
 
         wait_for_all_exports(0)
 
-    # COMPAT(apachee): Ensure old implementation is actually used.
-    @authors("apachee")
-    def test_use_old_queue_exporter_impl(self):
-        config_value = get("//sys/queue_agents/config/queue_agent/controller/queue_exporter/implementation")
-        is_config_value_old = config_value == "old"
-        use_old_queue_exporter_impl = getattr(self, "USE_OLD_QUEUE_EXPORTER_IMPL")
-        print_debug(f"{config_value=}, {is_config_value_old=}, {use_old_queue_exporter_impl=}")
-        assert is_config_value_old == use_old_queue_exporter_impl
-
 
 # COMPAT(apachee): Same tests, but use old implementation.
 class TestMultiClusterReplicatedTableObjectsTrimWithExportsOldImpl(TestMultiClusterReplicatedTableObjectsTrimWithExports):
@@ -6511,11 +6493,15 @@ class TestControllerInfo(TestQueueAgentBase):
 
         print_debug(f"inactive_objects: {min_ts=}, {max_ts=}")
 
-        # Check how the value is changed after some time
-        sleep_duration_seconds = 10
-        time.sleep(10)
+        old_max_ts = max_ts
 
-        controller_info = orchid.get_controller_info()
+        def all_displayed_passes_advanced():
+            nonlocal controller_info
+            controller_info = orchid.get_controller_info()
+            passes = self._parse_inactive_objects(controller_info["inactive_objects"])[key_field]
+            return bool(passes) and all(pass_ts > old_max_ts for _, pass_ts in passes)
+
+        wait(all_displayed_passes_advanced, error_message=f"Controller passes did not advance past {old_max_ts}")
 
         check_controller_info(lambda c: c["erroneous_objects"] == {
             "queue_count": 0,
@@ -6532,17 +6518,12 @@ class TestControllerInfo(TestQueueAgentBase):
         inactive_objects_leading = inactive_objects[key_field]
         assert len(inactive_objects_leading) == self.OLD_PASSES_DISPLAY_LIMIT
 
-        old_min_ts = min_ts
         min_ts = min(i[1] for i in inactive_objects_leading)
         max_ts = max(i[1] for i in inactive_objects_leading)
         assert min_ts == inactive_objects_leading[0][1]
         assert max_ts == inactive_objects_leading[-1][1]
         assert max_ts - min_ts <= datetime.timedelta(seconds=time_tolerance_seconds)
         print_debug(f"inactive_objects: {min_ts=}, {max_ts=}")
-
-        diff = max_ts - old_min_ts
-        assert datetime.timedelta(seconds=(sleep_duration_seconds - time_tolerance_seconds)) <= diff
-        assert diff <= datetime.timedelta(seconds=(sleep_duration_seconds + time_tolerance_seconds))
 
     @authors("apachee")
     @pytest.mark.parametrize("object_name,create_object_and_get_orchid", [

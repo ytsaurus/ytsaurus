@@ -3,8 +3,11 @@
 #include "public.h"
 
 #include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
 
 #include <library/cpp/yt/compact_containers/compact_vector.h>
+
+#include <library/cpp/yt/yson/public.h>
 
 namespace NYT::NSecurityServer {
 
@@ -28,9 +31,12 @@ struct TSecurityTags
     using TLoadContext = TStreamLoadContext;
 
     PHOENIX_DECLARE_TYPE(TSecurityTags, 0xfb482e6c);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TSecurityTags);
 };
 
 TSecurityTags operator+(const TSecurityTags& a, const TSecurityTags& b);
+
+void Serialize(const TInternedSecurityTags& tags, NYson::IYsonConsumer* consumer);
 
 ////////////////////////////////////////////////////////////////////////////////
 

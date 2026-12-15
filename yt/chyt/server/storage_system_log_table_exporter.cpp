@@ -24,7 +24,9 @@
 #include <yt/yt/library/profiling/sensor.h>
 
 #include <Processors/Sinks/SinkToStorage.h>
+
 #include <Processors/Sources/SourceFromChunks.h>
+
 #include <Storages/IStorage.h>
 #include <Storages/StorageFactory.h>
 
@@ -394,7 +396,7 @@ public:
             try {
                 auto block = header.cloneWithColumns(chunk.getColumns());
                 auto rowRange = ToMutableRowRange(
-                    block,
+                    {block},
                     block.getDataTypes(),
                     ColumnIndexToId_,
                     ConversionSettings_,
@@ -433,6 +435,7 @@ private:
 
     const NProfiling::TProfiler Profiler_;
     const NProfiling::TCounter MountRetryCount_;
+
     const TLogger Logger;
 
     TFuture<void> TablePreparationFuture_;

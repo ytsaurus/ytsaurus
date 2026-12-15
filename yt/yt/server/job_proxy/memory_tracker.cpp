@@ -47,10 +47,12 @@ void TProcessMemoryStatistics::Register(TRegistrar registrar)
 TMemoryTracker::TMemoryTracker(
     TMemoryTrackerConfigPtr config,
     IUserJobEnvironmentPtr environment,
-    TTmpfsManagerPtr tmpfsManager)
+    TTmpfsManagerPtr tmpfsManager,
+    bool trackTmpfsVolumeUsage)
     : Config_(std::move(config))
     , Environment_(std::move(environment))
     , TmpfsManager_(std::move(tmpfsManager))
+    , TrackTmpfsVolumeUsage_(trackTmpfsVolumeUsage)
 {
     YT_VERIFY(Environment_);
 }
@@ -59,18 +61,27 @@ void TMemoryTracker::DumpMemoryUsageStatistics(TStatistics* statistics, const TS
 {
     statistics->AddSample(prefixPath / "current_memory"_L, GetMemoryStatistics()->Total);
     statistics->AddSample(prefixPath / "max_memory"_L, MaxMemoryUsage_);
+
+    if (TrackTmpfsVolumeUsage_) {
+        statistics->AddSample(prefixPath / "max_memory_including_tmpfs"_L, MaxMemoryUsageIncludingTmpfs_);
+    }
+
     statistics->AddSample(prefixPath / "cumulative_memory_mb_sec"_L, CumulativeMemoryUsageMBSec_);
     statistics->AddSample(prefixPath / "peak_resident_anon"_L, PeakResidentAnon_);
 }
 
 i64 TMemoryTracker::GetMemoryUsage()
 {
-    auto memoryStatistics = GetMemoryStatistics();
+    return GetMemoryUsage(GetMemoryStatistics()->Total);
+}
 
-    auto memoryUsage = memoryStatistics->Total.ResidentAnon + memoryStatistics->Total.TmpfsUsage;
+i64 TMemoryTracker::GetMemoryUsage(const TJobEnvironmentMemoryStatistics& statistics) const
+{
+    auto memoryUsage = statistics.ResidentAnon + statistics.TmpfsUsage;
     if (Config_->IncludeMemoryMappedFiles) {
-        memoryUsage += memoryStatistics->Total.MappedFile;
+        memoryUsage += statistics.MappedFile;
     }
+
     return memoryUsage;
 }
 
@@ -80,18 +91,30 @@ TJobMemoryStatisticsPtr TMemoryTracker::GetMemoryStatistics()
 
     auto now = TInstant::Now();
 
-    if (LastMemoryMeasureTime_ + Config_->MemoryStatisticsCachePeriod >= now &&
+    if (Config_->MemoryStatisticsCachePeriod > TDuration::Zero() &&
+        LastMemoryMeasureTime_ + Config_->MemoryStatisticsCachePeriod >= now &&
         CachedMemoryStatistics_)
     {
         return CachedMemoryStatistics_;
     }
 
 #ifdef _linux_
+    bool trackTmpfsVolumeUsage = TrackTmpfsVolumeUsage_ && TmpfsManager_->HasTmpfsVolumes();
+
     auto jobMemoryStatistics = New<TJobMemoryStatistics>();
+    bool hasProcessMemorySample = true;
     if (auto environmentMemoryStatistics = Environment_->GetMemoryStatistics();
         environmentMemoryStatistics.IsOK() && environmentMemoryStatistics.Value())
     {
         jobMemoryStatistics->Total = *environmentMemoryStatistics.Value();
+        if (trackTmpfsVolumeUsage) {
+            // Porto container counters omit files copied into tmpfs by the job proxy.
+            // Measure tmpfs volumes directly; mapped tmpfs pages may be overcounted
+            // when include_memory_mapped_files is enabled.
+            jobMemoryStatistics->Total.TmpfsUsage = std::max(
+                jobMemoryStatistics->Total.TmpfsUsage,
+                TmpfsManager_->GetAggregatedTmpfsUsage());
+        }
     } else {
         std::vector<int> pids;
 
@@ -102,13 +125,25 @@ TJobMemoryStatisticsPtr TMemoryTracker::GetMemoryStatistics()
             {
                 pids.push_back(*pid);
             }
+
             YT_TLOG_DEBUG("Job process pids collected")
                 .With("Pids", pids);
         } catch (const std::exception& ex) {
             YT_TLOG_WARNING("Failed to get list of user job processes")
                 .With(ex);
-            return New<TJobMemoryStatistics>();
+
+            if (trackTmpfsVolumeUsage) {
+                // The user process may not exist yet while artifacts are copied into tmpfs.
+                jobMemoryStatistics->Total.TmpfsUsage = TmpfsManager_->GetAggregatedTmpfsUsage();
+                MaxMemoryUsageIncludingTmpfs_ = std::max<i64>(
+                    MaxMemoryUsageIncludingTmpfs_,
+                    GetMemoryUsage(jobMemoryStatistics->Total));
+            }
+
+            return jobMemoryStatistics;
         }
+
+        hasProcessMemorySample = !pids.empty();
 
         if (Config_->UseSMapsMemoryTracker && TmpfsManager_->HasTmpfsVolumes()) {
             TMemoryMappingStatistics memoryMappingStatistics;
@@ -211,6 +246,9 @@ TJobMemoryStatisticsPtr TMemoryTracker::GetMemoryStatistics()
     // NB: TmpfsUsage is not accounted into "max_memory" for historical reasons.
     auto memoryUsage = jobMemoryStatistics->Total.ResidentAnon + jobMemoryStatistics->Total.MappedFile;
     MaxMemoryUsage_ = std::max<i64>(MaxMemoryUsage_, memoryUsage);
+    MaxMemoryUsageIncludingTmpfs_ = std::max<i64>(
+        MaxMemoryUsageIncludingTmpfs_,
+        GetMemoryUsage(jobMemoryStatistics->Total));
 
     if (now > LastMemoryMeasureTime_) {
         CumulativeMemoryUsageMBSec_ += memoryUsage * (now - LastMemoryMeasureTime_).SecondsFloat() / 1_MB;
@@ -222,7 +260,13 @@ TJobMemoryStatisticsPtr TMemoryTracker::GetMemoryStatistics()
         .With("TmpfsUsage", jobMemoryStatistics->Total.TmpfsUsage);
 
     LastMemoryMeasureTime_ = now;
-    CachedMemoryStatistics_ = jobMemoryStatistics;
+    // Do not cache preparation-era samples taken before any user process exists,
+    // so tmpfs growth during preparation and process startup are observed immediately.
+    if (!TrackTmpfsVolumeUsage_ || hasProcessMemorySample) {
+        CachedMemoryStatistics_ = jobMemoryStatistics;
+    } else {
+        CachedMemoryStatistics_.Reset();
+    }
 
     return jobMemoryStatistics;
 

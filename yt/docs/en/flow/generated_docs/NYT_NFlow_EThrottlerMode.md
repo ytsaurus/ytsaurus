@@ -5,5 +5,6 @@
 #|
 || Possible values | **Description** ||
 || `prefetching` |  ||
+|| `adaptive` |  ||
 |#
 

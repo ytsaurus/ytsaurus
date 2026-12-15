@@ -367,7 +367,7 @@ public:
             TStringInput input(protoConfig);
             ParseFromTextFormat(input, protoGatewaysConfig, EParseFromTextFormatOption::AllowUnknownField);
 
-            if (YqlPluginForGetUsedClusters_ && flavor == "default") {
+            if (YqlPluginForGetUsedClusters_ && flavor == DefaultFlavor) {
                 auto defaultConfig = CloneYsonStruct(config);
                 defaultConfig->GatewaysConfig = SerializeProtoToYson(protoGatewaysConfig);
                 YqlPluginForGetUsedClusters_->OnDynamicConfigChanged(std::move(defaultConfig));
@@ -533,8 +533,11 @@ private:
             snapshot != GatewaysConfigSnapshotByFlavor_.end())
         {
             return snapshot->second;
+        } else if (flavor == DefaultFlavor) {
+            return StaticGatewaysSnapshot_;
         }
-        return StaticGatewaysSnapshot_;
+
+        ythrow yexception() << "No gateways config is present for flavor '" << flavor << "'";
     }
 
     TConstActiveQueryConfigPtr GetQueryConfig(TQueryId queryId)

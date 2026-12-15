@@ -3,15 +3,15 @@
 <!-- Before using doc generation tool check readme: yt/yt/flow/yandex/tools/generate_yson_struct_doc/README.md -->
 Источник: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/library/cpp/common/spec.h)
 
-Задаёт целочисленную колонку таблицы, в которой хранится timestamp внешнего состояния.
+Задаёт способ чтения времени внешнего состояния.
 
 #|
 || **Параметр** | **Описание** ||
 || `column` | **Тип**: `std::string`
 **Обязательный параметр**
-Имя целочисленной колонки со значением timestamp. Колонка должна находиться вне ключа таблицы. ||
+Имя неключевой колонки, значение которой хранится как целое число со знаком или без знака. ||
 || `format` | **Тип**: [NYT::NFlow::ETimestampFormat](./all_yson_structs#NYT_NFlow_ETimestampFormat)
 **Значение по умолчанию**: `seconds`
-Формат timestamp: время Unix в секундах (`seconds`, по умолчанию) или миллисекундах (`milli_seconds`). Другие форматы не поддерживаются. ||
+Flow читает число как время Unix в секундах (`seconds`, по умолчанию), миллисекундах (`milli_seconds`) или микросекундах (`microseconds`). Flow не определяет единицы по типу колонки. Например, для `datetime` укажите `seconds`, а для `timestamp` — `microseconds`. ||
 |#
 

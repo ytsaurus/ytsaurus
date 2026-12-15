@@ -155,11 +155,11 @@ stateDiagram-v2
 ```mermaid
 flowchart TD
     A[PrepareLayers\ndownload and import overlay layers] --> A2[BuildSlotRootDirectory\nrebuild slot root directory]
-    A2 --> C[PrepareRootVolume\noverlayfs from layers]
+    A2 --> C[PrepareRootVolumes\njob and sidecar root volumes]
     C --> D[PrepareNonRootVolumes\nprepare tmpfs or disk volumes]
-    D --> F[BindRootVolume]
+    D --> F[BindJobRootVolume]
     F --> G[LinkVolumes\nlink into job filesystem]
-    G --> H[ValidateRootFS]
+    G --> H[ValidateJobRootFS]
     H --> I[PrepareSandboxDirectories\nset disk quotas and place artifacts]
     I --> J{Has setup commands?}
     J -->|Yes| K[RunSetupCommand\nin container]
@@ -176,7 +176,7 @@ flowchart TD
     A[PrepareLayers] --> A2[BuildSlotRootDirectory] --> B[ApplyNetworkPriority\nbefore the GPU check, which may use RDMA]
     B --> C[Root chain\nowns all job phase transitions]
     B --> D[GPU chain\nsets no job phases]
-    C --> C1[PrepareRootVolume] --> C2[PrepareNonRootVolumes] --> C3[BindRootVolume] --> C4[LinkVolumes] --> C5[ValidateRootFS] --> C6[PrepareSandboxDirectories] --> C7[RunSetupCommand] --> C8[RunCustomPreparations]
+    C --> C1[PrepareRootVolumes\njob and sidecar root volumes] --> C2[PrepareNonRootVolumes] --> C3[BindJobRootVolume] --> C4[LinkVolumes] --> C5[ValidateJobRootFS] --> C6[PrepareSandboxDirectories] --> C7[RunSetupCommand] --> C8[RunCustomPreparations]
     D --> D1[PrepareGpuCheckVolume] --> D2[RunGpuCheckCommand\npreliminary GPU check]
     C8 --> E[AllSet\nwait for both chains, collect all errors]
     D2 --> E
@@ -185,9 +185,15 @@ flowchart TD
 
 - Network priority is applied before both chains so that the GPU check (which may use RDMA) runs with the correct network settings.
 - Only the root chain drives job phases; the GPU chain performs no phase transitions, so the reported phase timeline stays monotonic.
-- The chains are joined with `AllSet`, so both always run to completion: every volume they create reaches `TJobFSSecretary` for cleanup. All errors from both chains are reported (a failure in the shared prefix is reported once).
+- The chains are joined with `AllSet`, so the builder waits for both and reports errors from both. A failure in the shared prefix is reported once.
 
 During `PreparingLayers`, overlay layers for root, GPU check and non-root volumes are downloaded and imported in parallel; the resulting `TOverlayData` is stored in `TPortoJobFSSecretary` and consumed by subsequent volume-preparation steps. The secretary is owned by `TAllocation`, so prepared layers live for the whole allocation: subsequent jobs in the same allocation skip the layer-import step for keys that are already present (only new keys go through the Porto slot's `PrepareLayers`). The strong `TLayerPtr` references stored inside each `TOverlayData` keep the underlying `TLayer` alive even if the SLRU `TLayerCache` decides to evict the entry, which both prevents redundant re-imports and keeps the on-disk layer files until the allocation finishes.
+
+The Porto volume manager registers each new job or sidecar volume with the allocation's filesystem secretary as soon as it creates the first physical volume. For a layered tmpfs, loop or NBD volume, the registered entry initially owns the upper volume. On successful overlay creation the same entry owns the overlay, which in turn owns its upper volume.
+
+Each newly prepared root volume gets `/slot/sandbox` and `/slot/tmp`. Porto sidecars start with `/slot/sandbox` in their own root filesystem as the working directory. Reused roots retain their directories. When a job is canceled, cleanup waits for the active directory operation to stop before removing unfinished roots.
+
+The secretary moves each root to its ready collection after directory creation succeeds. It moves a non-root volume there when its backing volume and any requested overlay are ready. The workspace builder looks up ready volumes in the secretary for linking. Job cleanup removes all unfinished volumes and ready volumes with reuse disabled. Ready reusable volumes stay with the allocation even if another volume failed.
 
 Non-root volumes opt into node-selected layers with `volumes.<id>.enable_node_layers` (default `false`). For Porto GPU jobs, this prepends the node's GPU driver layers to the volume's user layers, subject to the job-level `enable_gpu_layers` flag. A non-root volume may contain only these node-selected layers. Driver layer keys are volatile and are refreshed per job; the opt-in flag is part of the filesystem description checked across sequential jobs in an allocation.
 
@@ -341,7 +347,7 @@ Key RPC methods:
 2. **Thread affinity**: All job and allocation state mutations run on `JobThread`. Do not mutate job/allocation state from other threads without going through the job invoker.
 3. **Slot count is fixed at startup**: `TSlotManager::SlotCount_` is set from config and does not change at runtime. Slot resurrection re-initializes existing slots, it does not add new ones.
 4. **Alert-based disabling is sticky**: Once a persistent alert is set, job scheduling stays disabled until the alert is explicitly reset (via RPC or restart). Do not silently swallow errors that should set alerts.
-5. **Cleanup must complete**: `TJob::Cleanup()` must always run, even on abnormal termination. It releases the slot, GPU slots, and resources. Failure to clean up leaks slots permanently.
+5. **Cleanup must complete**: `TJob::Cleanup()` must always run, even on abnormal termination. Allocation cleanup waits for the last attached job's cleanup, cleans the allocation workspace, and releases the slot and GPU slots. Slot manager synchronization waits for allocation cleanup.
 6. **Supervisor channel loss is fatal for job_proxy**: If job_proxy cannot reach `SupervisorService`, it exits. exec_node detects this via `OnJobProxyFinished` callback and transitions the job to failed state.
 7. **`TJobFSSecretary` is shared across sequential jobs**: It is owned by `TAllocation`, not `TJob`. When a new job starts in the same allocation, `OnNewJobStarted` is called to reset per-job state while preserving allocation-level state.
 
@@ -354,7 +360,7 @@ Key RPC methods:
 - **Do NOT** add environment-specific logic directly to `TJob` — extend `IJobEnvironment` or `TJobWorkspaceBuilder` instead.
 - **Do NOT** launch preparation actions or processes for a finished job after `CleanProcesses()`. Filesystem cleanup remains valid until the resource holder resets and releases the slot.
 - **Do NOT** forget to release allocation-scoped `TJobFSSecretary` resources on allocation cleanup — reusable volumes, prepared layers, and artifact cache entries are all kept across sequential jobs in the same allocation.
-- **Do NOT** call `TJobFSSecretary::ReleaseVolumes()`, `ReleaseWorkspaceResources()`, or `ReleaseArtifacts()` from `OnNewJobStarted` or `TJob::Cleanup`. Reusable volumes and prepared layers must live for the lifetime of the allocation; they are released once in `TAllocation::OnAllocationFinished`.
+- **Do NOT** call `TJobFSSecretary::ReleaseVolumes()`, `ReleaseWorkspaceResources()`, or `ReleaseArtifacts()` from `OnNewJobStarted` or `TJob::Cleanup`. Reusable volumes and prepared layers live for the lifetime of the allocation and are released once in `TAllocation::Cleanup`.
 
 ## Extension Points
 

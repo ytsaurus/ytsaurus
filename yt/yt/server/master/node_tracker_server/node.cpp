@@ -43,6 +43,7 @@
 #include <yt/yt/core/ypath/token.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 #include <atomic>
 
@@ -94,8 +95,6 @@ void TCellSlot::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(6, PreloadFailedStoreCount);
 }
 
-PHOENIX_DEFINE_TYPE(TCellSlot);
-
 ////////////////////////////////////////////////////////////////////////////////
 
 bool TNode::TCellNodeDescriptor::IsReliable() const
@@ -112,6 +111,7 @@ void TNode::TCellNodeDescriptor::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TNode::TCellNodeDescriptor);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TNode::TCellNodeDescriptor);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -714,17 +714,21 @@ void TNode::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(17, Host_);
     PHOENIX_REGISTER_FIELD(18, LeaseTransaction_);
 
-    registrar.template VirtualField<19>("LeaseTransactionTimeoutBeforeExtension_", [] (TThis* this_, auto& context) {
-        NYT::Load(context, this_->LeaseTransactionTimeoutBeforeExtension_);
-        // COMPAT(danilalexeev)
-        if (context.GetVersion() < EMasterReign::PersistNodeLeaseTimeoutBeforeExtension &&
-            !this_->IsPendingRestart())
-        {
-            this_->LeaseTransactionTimeoutBeforeExtension_.reset();
-        }
-    }, [] (const TThis* this_, auto& context) {
-        NYT::Save(context, this_->LeaseTransactionTimeoutBeforeExtension_);
-    })();
+    registrar.VirtualField(
+        /*tag*/ 19,
+        "LeaseTransactionTimeoutBeforeExtension_",
+        [] (TThis* this_, auto& context) {
+            NYT::Load(context, this_->LeaseTransactionTimeoutBeforeExtension_);
+            // COMPAT(danilalexeev)
+            if (context.GetVersion() < EMasterReign::PersistNodeLeaseTimeoutBeforeExtension &&
+                !this_->IsPendingRestart())
+            {
+                this_->LeaseTransactionTimeoutBeforeExtension_.reset();
+            }
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->LeaseTransactionTimeoutBeforeExtension_);
+        })();
 
     PHOENIX_REGISTER_FIELD(20, Cellars_);
     PHOENIX_REGISTER_FIELD(21, Annotations_);
@@ -751,10 +755,9 @@ void TNode::RegisterMetadata(auto&& registrar)
     registrar.AfterLoad([] (TThis* this_, auto& /*context*/) {
         this_->ComputeDefaultAddress();
         this_->ComputeFillFactorsAndTotalSpace();
+        this_->ComputeSessionCount();
     });
 }
-
-PHOENIX_DEFINE_TYPE(TNode);
 
 TChunkPtrWithReplicaInfo TNode::PickRandomReplica(int mediumIndex)
 {
@@ -1115,6 +1118,16 @@ bool TNode::HasMedium(int mediumIndex) const
     return it != locations.end();
 }
 
+TMediumSet TNode::GetMediumSet() const
+{
+    TMediumSet mediumSet;
+    const auto& locations = DataNodeStatistics_.chunk_locations();
+    for (const auto& location : locations) {
+        mediumSet.insert(location.medium_index());
+    }
+    return mediumSet;
+}
+
 std::optional<double> TNode::GetFillFactor(int mediumIndex) const
 {
     return GetOrDefault(FillFactors_, mediumIndex);
@@ -1423,6 +1436,11 @@ bool TCellSlot::IsWarmedUp() const
         (PeerState == EPeerState::Leading || PeerState == EPeerState::Following);
 }
 
+PHOENIX_DEFINE_TYPE(TCellSlot);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TCellSlot);
+
+////////////////////////////////////////////////////////////////////////////////
+
 i64 TNode::ComputeTotalChunkRemovalQueuesSize() const
 {
     return std::transform_reduce(
@@ -1446,6 +1464,17 @@ i64 TNode::ComputeTotalDestroyedReplicaCount() const
             return location->GetDestroyedReplicasCount();
         });
 }
+
+bool TNode::CheckDataNodeIsAliveAndUnchanged(NHydra::TRevision revision) const
+{
+    return IsObjectAlive(this) &&
+        HasAliveLocalState() &&
+        ReportedDataNodeHeartbeat() &&
+        RegistrationRevision_ == revision;
+}
+
+PHOENIX_DEFINE_TYPE(TNode);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TNode);
 
 ////////////////////////////////////////////////////////////////////////////////
 

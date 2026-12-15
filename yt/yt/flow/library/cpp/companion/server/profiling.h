@@ -51,7 +51,7 @@ public:
     TStateMetrics GetStateMetrics(
         TStringBuf direction,
         TStringBuf stateType,
-        const std::string& stateName);
+        const TStateName& stateName);
 
 private:
     const NProfiling::TProfiler Profiler_;

@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -68,6 +71,9 @@ const (
 	// Similar to MaxMessagePartCount in yt/yt/core/bus/public.h.
 	maxPartCount  = 1 << 28
 	fixHeaderSize = 36
+
+	// Similar to MaxBatchWriteSize in yt/yt/core/bus/tcp/connection.cpp.
+	writeChunkSize = 64 * 1024
 )
 
 type fixedHeader struct {
@@ -174,6 +180,23 @@ func newMessagePacket(id guid.GUID, data [][]byte, flags packetFlags, computeCRC
 	}
 }
 
+func newAckPacket(id guid.GUID) busMsg {
+	hdr := fixedHeader{
+		typ:       packetAck,
+		flags:     packetFlagsNone,
+		partCount: 0,
+		packetID:  id,
+		checksum:  0,
+		signature: packetSignature,
+	}
+
+	return busMsg{
+		fixHeader: hdr,
+		varHeader: variableHeader{},
+		parts:     nil,
+	}
+}
+
 func newSSLAckPacket(id guid.GUID) busMsg {
 	hdr := fixedHeader{
 		typ:       packetSSLAck,
@@ -226,6 +249,16 @@ type Bus struct {
 	logger  log.Logger
 	once    sync.Once
 	closed  atomic.Bool
+
+	// connMu guards replacing conn with a TLS connection against a
+	// concurrent Close. Other accesses are not concurrent with the replacement.
+	connMu sync.Mutex
+
+	// isServer marks the bus of an accepted connection; a peer disconnect
+	// is a normal event there and is not logged as an error.
+	isServer bool
+
+	writeStallTimeout time.Duration
 }
 
 func NewBus(conn net.Conn, options Options) *Bus {
@@ -251,8 +284,13 @@ func (c *Bus) setLogger(l log.Logger) {
 func (c *Bus) Close() {
 	c.once.Do(func() {
 		c.closed.Store(true)
-		if err := c.conn.Close(); err != nil {
-			c.logger.Error("Connection close error", log.Error(err))
+
+		c.connMu.Lock()
+		conn := c.conn
+		c.connMu.Unlock()
+
+		if err := conn.Close(); err != nil {
+			c.logError("Connection close error", err)
 		}
 
 		c.logger.Trace("Bus closed")
@@ -278,9 +316,9 @@ func (c *Bus) Send(packetID guid.GUID, packetData [][]byte, opts *busSendOptions
 	}
 
 	packet := newMessagePacket(packetID, packetData, flags, true)
-	l, err := packet.writeTo(c.conn)
+	l, err := packet.writeTo(c.writer())
 	if err != nil {
-		c.logger.Error("Unable to send packet", log.Error(err))
+		c.logError("Unable to send packet", err)
 		return err
 	}
 
@@ -291,13 +329,90 @@ func (c *Bus) Send(packetID guid.GUID, packetData [][]byte, opts *busSendOptions
 	return nil
 }
 
+func (c *Bus) sendAck(packetID guid.GUID) error {
+	packet := newAckPacket(packetID)
+	l, err := packet.writeTo(c.writer())
+	if err != nil {
+		c.logError("Unable to send ack", err)
+		return err
+	}
+
+	c.logger.Trace("Ack sent",
+		log.String("id", packetID.String()),
+		log.Any("bytes", l))
+
+	return nil
+}
+
+func (c *Bus) writer() io.Writer {
+	if c.writeStallTimeout <= 0 {
+		return c.conn
+	}
+	return &stallWriter{conn: c.conn, timeout: c.writeStallTimeout}
+}
+
+// stallWriter fails a write that makes no progress for the timeout, similar to
+// write_stall_timeout of the C++ bus. The deadline is extended before each
+// chunk, because a TLS connection cannot be written to after a write times out.
+//
+// NOTE: The deadline is left set after the write. Clearing it could race with
+// tls.Conn.Close, which sets its own deadline for sending close_notify.
+type stallWriter struct {
+	conn    net.Conn
+	timeout time.Duration
+}
+
+func (w *stallWriter) Write(p []byte) (int, error) {
+	n := 0
+	for n < len(p) {
+		if err := w.conn.SetWriteDeadline(time.Now().Add(w.timeout)); err != nil {
+			return n, err
+		}
+
+		m, err := w.conn.Write(p[n:min(n+writeChunkSize, len(p))])
+		n += m
+		if err != nil {
+			return n, err
+		}
+	}
+	return n, nil
+}
+
+// logError logs an I/O error. An error caused by Close and, on a server, a peer
+// disconnect or a stalled write are not logged as errors.
+func (c *Bus) logError(msg string, err error) {
+	switch {
+	case c.closed.Load() && errors.Is(err, net.ErrClosed):
+		c.logger.Trace(msg, log.Error(err))
+	case c.isServer && (isPeerDisconnect(err) || errors.Is(err, os.ErrDeadlineExceeded)):
+		c.logger.Debug(msg, log.Error(err))
+	default:
+		c.logger.Error(msg, log.Error(err))
+	}
+}
+
+// isPeerDisconnect reports whether err means that the peer has closed or reset
+// the connection or has become unreachable.
+func isPeerDisconnect(err error) bool {
+	return errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ETIMEDOUT) ||
+		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETUNREACH)
+}
+
 func (c *Bus) Receive() (busMsg, error) {
 	packet, err := c.receive()
 	if err != nil {
-		if !c.closed.Load() || !errors.Is(err, net.ErrClosed) {
-			c.logger.Error("Receive error", log.Error(err))
-		} else {
+		switch {
+		case c.closed.Load() && errors.Is(err, net.ErrClosed):
 			c.logger.Trace("Unable to receive from closed connection", log.Error(err))
+		case c.isServer && isPeerDisconnect(err):
+			c.logger.Debug("Connection closed by peer", log.Error(err))
+		default:
+			c.logger.Error("Receive error", log.Error(err))
 		}
 		return busMsg{}, err
 	}
@@ -539,6 +654,11 @@ func (c *Bus) establishEncryption(isServer bool) error {
 		return err
 	}
 
+	// NOTE: tls.Server panics on a nil config.
+	if c.options.TLSConfig == nil {
+		return errors.New("bus: TLS config is not set")
+	}
+
 	var conn *tls.Conn
 	if isServer {
 		conn = tls.Server(c.conn, c.options.TLSConfig)
@@ -549,7 +669,10 @@ func (c *Bus) establishEncryption(isServer bool) error {
 		return fmt.Errorf("bus: error performing SSL handshake: %w", err)
 	}
 
+	c.connMu.Lock()
 	c.conn = conn
+	c.connMu.Unlock()
+
 	return nil
 }
 

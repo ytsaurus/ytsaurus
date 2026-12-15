@@ -8,6 +8,8 @@
 #include <yt/yt/flow/library/cpp/tables/context.h>
 #include <yt/yt/flow/library/cpp/tables/timer_pages.h>
 
+#include <yt/yt/flow/library/cpp/tables/tests/lib/helpers.h>
+
 #include <yt/yt/flow/library/cpp/native_client/public.h>
 
 #include <yt/yt/flow/library/cpp/misc/load_throughput_throttler.h>
@@ -169,11 +171,11 @@ protected:
         WaitFor(Client_->CreateNode(GetPipelinePath(), EObjectType::MapNode)).ThrowOnError();
         const auto& definitions = GetPipelineTableDefinitions();
         for (const auto& name : {TimerPagesTableName, TimerPageMetaTableName}) {
-            CreateTable(name, GetOrCrash(definitions.Tables, std::string(name)));
+            NTables::NTesting::CreatePipelineTable(Client_, GetPipelinePath(), name, GetOrCrash(definitions.Tables, std::string(name)));
         }
-        CreateTable(TimerPageJournalTableName, GetOrCrash(definitions.Queues, std::string(TimerPageJournalTableName)));
+        NTables::NTesting::CreatePipelineTable(Client_, GetPipelinePath(), TimerPageJournalTableName, GetOrCrash(definitions.Queues, std::string(TimerPageJournalTableName)));
         for (const auto& name : {TimerPagesTableName, TimerPageMetaTableName, TimerPageJournalTableName}) {
-            WaitUntilTableMounted(YPathJoin(GetPipelinePath(), name));
+            NTables::NTesting::WaitUntilTableMounted(Client_, YPathJoin(GetPipelinePath(), name));
         }
 
         Table_ = CreateTimerPages(Client_);
@@ -223,32 +225,10 @@ protected:
         return New<NTables::TTimerPages>(context, requestSpec);
     }
 
-    void CreateTable(TStringBuf name, const TPipelineTableDefinition& definition)
-    {
-        TCreateNodeOptions options;
-        options.Attributes = BuildPipelineTableAttributes(definition);
-        auto path = YPathJoin(GetPipelinePath(), name);
-        WaitFor(Client_->CreateNode(path, EObjectType::Table, options)).ThrowOnError();
-        WaitFor(Client_->MountTable(path)).ThrowOnError();
-    }
-
-    void WaitUntilTableMounted(const TYPath& tablePath)
-    {
-        WaitForPredicate(
-            [&] {
-                auto state = WaitFor(Client_->GetNode(tablePath + "/@tablet_state")).ValueOrThrow();
-                return NYTree::ConvertTo<std::string>(state) == "mounted";
-            },
-            /*iterationCount*/ 100,
-            /*period*/ TDuration::MilliSeconds(500));
-    }
-
     template <class TAction>
     void Commit(TAction&& action)
     {
-        auto tx = WaitFor(Client_->StartTransaction(NTransactionClient::ETransactionType::Tablet)).ValueOrThrow();
-        action(tx);
-        WaitFor(tx->Commit()).ThrowOnError();
+        NTables::NTesting::CommitTabletTransaction(Client_, std::forward<TAction>(action));
     }
 
     static TTimer MakeTimer(ui64 key, ui64 trigger, ui64 event, ui64 system, TStringBuf messageId)
