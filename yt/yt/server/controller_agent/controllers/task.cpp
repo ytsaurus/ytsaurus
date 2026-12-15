@@ -1660,11 +1660,11 @@ void TTask::OnJobRunning(TJobletPtr joblet, const TRunningJobSummary& jobSummary
 
 void TTask::OnJobLost(TCompletedJobPtr completedJob, TChunkId chunkId)
 {
-    auto cookieAndPoll = TCookieAndPool(completedJob->OutputCookie, completedJob->DestinationPool);
+    auto cookieAndPool = TCookieAndPool(completedJob->OutputCookie, completedJob->DestinationPool);
     YT_VERIFY(LostJobCookieMap_.emplace(
-        cookieAndPoll,
+        cookieAndPool,
         completedJob->InputCookie).second);
-    LostIntermediateChunkCookieMap_.emplace(cookieAndPoll, chunkId);
+    LostIntermediateChunkCookieMap_.emplace(cookieAndPool, chunkId);
     for (auto* jobManager : JobManagers_) {
         jobManager->OnJobLost(completedJob->OutputCookie);
     }
