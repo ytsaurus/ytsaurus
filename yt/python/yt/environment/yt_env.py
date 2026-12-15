@@ -7,7 +7,7 @@ from .default_config import get_dynamic_master_config, get_dynamic_queue_agent_c
 from .helpers import (
     read_config, write_config, is_dead, OpenPortIterator,
     wait_for_removing_file_lock, get_value_from_config, WaitFailed,
-    is_port_opened, push_front_env_path, wait_for_dynamic_config_update, gdb_binary)
+    is_port_opened, wait_for_dynamic_config_update, gdb_binary)
 from .porto_helpers import PortoSubprocess, porto_available
 from .watcher import ProcessWatcher
 from .init_cluster import _initialize_world_for_local_cluster
@@ -35,7 +35,6 @@ import yt.packages.requests as requests
 
 import logging
 import os
-import copy
 import datetime
 import errno
 import itertools
@@ -223,7 +222,11 @@ class YTInstance(object):
         self.path = os.path.realpath(os.path.abspath(path))
         self.yt_config = yt_config
         self.modify_dynamic_configs_func = modify_dynamic_configs_func
-        self.modify_master_dynamic_configs_func = modify_master_dynamic_configs_func
+        self.modify_master_dynamic_configs_func = (
+            modify_master_dynamic_configs_func
+            if modify_master_dynamic_configs_func is not None
+            else lambda config, abi_version: None
+        )
         self.modify_rpc_proxy_dynamic_configs_func = modify_rpc_proxy_dynamic_configs_func
 
         self.id = yt_config.cluster_name
@@ -281,8 +284,7 @@ class YTInstance(object):
         else:
             self.custom_paths = None
 
-        with push_front_env_path(self.bin_path):
-            self._binary_to_version = _get_yt_versions(custom_paths=self.custom_paths)
+        self._binary_to_version = _get_yt_versions(custom_paths=self.custom_paths)
 
         if "ytserver-master" not in self._binary_to_version:
             raise YtError("Failed to find YT binaries; specify ytserver-all path using "
@@ -1459,11 +1461,11 @@ class YTInstance(object):
                     args += ["--pdeathsig", str(int(signal.SIGTERM))]
                 args += ["--setsid"]
 
-            if env is None:
-                env = copy.copy(os.environ)
-                if "YT_LOG_LEVEL" in env:
-                    del env["YT_LOG_LEVEL"]
-            env = update(env, {"YT_ALLOC_CONFIG": "{enable_eager_memory_release=%true}"})
+            env = (os.environ if env is None else env).copy()
+            env.pop("YT_LOG_LEVEL", None)
+            path = env.get("PATH")
+            env["PATH"] = self.bin_path if path is None else os.pathsep.join([self.bin_path, path])
+            env["YT_ALLOC_CONFIG"] = "{enable_eager_memory_release=%true}"
 
             with open(os.devnull, "w") as stdout, open(stderr_path, "w") as stderr:
                 p = self._subprocess_module.Popen(args, shell=False, close_fds=True, cwd=self.runtime_data_path,
@@ -1557,12 +1559,11 @@ class YTInstance(object):
 
     def run_external_component(self, name, args, index=None):
         logger.info("Starting external component %s", name)
-        with push_front_env_path(self.bin_path):
-            run_result = self._run(args, name, number=index, update_args=False)
-            if run_result is None:
-                raise YtError("Could not start external component '{}'".format(name))
+        run_result = self._run(args, name, number=index, update_args=False)
+        if run_result is None:
+            raise YtError("Could not start external component '{}'".format(name))
 
-            return run_result.pid
+        return run_result.pid
 
     def run_yt_component(self, component, config_paths, name=None, indexes=None, config_option=None, custom_paths=None):
         if config_option is None:
@@ -1581,23 +1582,21 @@ class YTInstance(object):
             if indexes is not None and index not in indexes:
                 continue
 
-            with push_front_env_path(self.bin_path):
-                binary_path = _get_yt_binary_path("ytserver-" + component, custom_paths=custom_paths)
-                if binary_path is None:
-                    logger.error("Could not start component {}, path env = {}, custom_paths = {}".format(
-                        component, os.environ.get("PATH"), custom_paths))
-                    raise YtError("Could not start component '{}', make sure it is available in PATH".format(component),
-                                  attributes={"path_env": os.environ.get("PATH").split(":")})
-                args = [binary_path]
+            binary_path = _get_yt_binary_path("ytserver-" + component, custom_paths=custom_paths)
+            if binary_path is None:
+                logger.error("Could not start component {}, path env = {}, custom_paths = {}".format(
+                    component, os.environ.get("PATH"), custom_paths))
+                raise YtError("Could not start component '{}', make sure it is available in PATH".format(component),
+                              attributes={"path_env": os.environ.get("PATH", "").split(os.pathsep)})
+            args = [binary_path]
             if self._kill_child_processes:
                 args.extend(["--pdeathsig", str(int(signal.SIGKILL))])
             args.extend([config_option, config_paths[index]])
 
             number = None if len(config_paths) == 1 else index
-            with push_front_env_path(self.bin_path):
-                run_result = self._run(args, name, number=number)
-                if run_result is not None:
-                    pids.append(run_result.pid)
+            run_result = self._run(args, name, number=number)
+            if run_result is not None:
+                pids.append(run_result.pid)
         return pids
 
     def _run_builtin_yt_component(self, component, name=None, indexes=None, config_option=None, custom_paths=None):
@@ -1676,13 +1675,9 @@ class YTInstance(object):
         def quorum_ready():
             self._validate_processes_are_running(master_name)
 
-            logger = logging.getLogger("Yt")
-            old_level = logger.level
-            logger.setLevel(logging.ERROR)
             try:
-                # XXX(asaitgalin): Once we're able to execute set("//sys/@config") then quorum is ready
-                # and the world is initialized. Secondary masters can only be checked with native
-                # driver so it is requirement to have driver bindings if secondary cells are started.
+                # Config access requires a ready quorum and initialized world.
+                # Secondary cells require a native client.
                 client = None
                 if not secondary:
                     client = self._create_cluster_client()
@@ -1693,18 +1688,9 @@ class YTInstance(object):
                 # `suppress_transaction_coordinator_sync` and `suppress_upstream_sync`
                 # are set True due to possibly enabled read-only mode.
                 if set_config:
-                    # COMPAT(cherepashka): YT-27231, drop after enable_location_indexes_in_data_node_heartbeats will be enabled by default.
                     dynamic_config = get_dynamic_master_config()
-                    if self.yt_config.enable_multidaemon:
-                        dynamic_config["chunk_manager"]["data_node_tracker"]["use_location_indexes_in_sequoia_chunk_confirmation"] = False
-                        dynamic_config["chunk_manager"]["data_node_tracker"]["use_location_indexes_to_search_location_on_confirmation"] = False
-                        dynamic_config["chunk_manager"]["data_node_tracker"]["check_location_convergence_by_index_and_uuid_on_confirmation"] = False
                     patched_dynamic_master_config = get_patched_dynamic_master_config(dynamic_config)
-                    # TODO(kvk1920): there are many optional callbacks which
-                    # leads to "if some_func is not None: some_func()". It's
-                    # better use no-op callbacks instead of None.
-                    if self.modify_master_dynamic_configs_func is not None:
-                        self.modify_master_dynamic_configs_func(patched_dynamic_master_config, self.abi_version)
+                    self.modify_master_dynamic_configs_func(patched_dynamic_master_config, self.abi_version)
 
                     client.set("//sys/@config", patched_dynamic_master_config,
                                suppress_transaction_coordinator_sync=True,
@@ -1717,8 +1703,6 @@ class YTInstance(object):
                 return True
             except (requests.RequestException, YtError) as err:
                 return False, err
-            finally:
-                logger.setLevel(old_level)
 
         cell_ready = quorum_ready
 
@@ -2905,17 +2889,17 @@ class YTInstance(object):
 
         self._service_processes["watcher"].append(None)
 
-        with push_front_env_path(self.bin_path):
-            self._watcher = ProcessWatcher(
-                self._watcher_binary,
-                self._pid_to_process.keys(),
-                log_paths,
-                lock_path=os.path.join(self.path, "lock_file"),
-                config_dir=self.configs_path,
-                logs_dir=self.logs_path,
-                runtime_dir=self.runtime_data_path,
-                process_runner=lambda args, env=None: self._run(args, "watcher", env=env),
-                config=self.watcher_config)
+        self._watcher = ProcessWatcher(
+            self._watcher_binary,
+            self._pid_to_process.keys(),
+            log_paths,
+            lock_path=os.path.join(self.path, "lock_file"),
+            config_dir=self.configs_path,
+            logs_dir=self.logs_path,
+            runtime_dir=self.runtime_data_path,
+            process_runner=lambda args, env=None: self._run(args, "watcher", env=env),
+            config=self.watcher_config,
+            custom_paths=self.custom_paths)
 
         try:
             self._watcher.start()
