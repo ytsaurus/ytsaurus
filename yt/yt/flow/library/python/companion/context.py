@@ -359,8 +359,8 @@ class ReadOnlyExternalStateAccessor(ExternalStateAccessor):
 class ProtoExternalStateAccessor:
     """External protobuf state with explicit snapshot writes through set().
 
-    get() returns an independent message or None. Editing it has no effect until set();
-    set() replaces the whole profile, including clearing fields absent from the message.
+    get() returns an independent message or None. Editing it has no effect until set().
+    Within the batch, get() sees the last snapshot passed to set(), even an empty one.
     """
 
     def __init__(self, states_holder: StatesHolder, key: Payload, proto_class, *, read_only: bool = False):
@@ -401,7 +401,12 @@ class ProtoExternalStateAccessor:
         return message if message is not None else self._proto_class()
 
     def set(self, value):
-        """Save a snapshot of value; subsequent edits to value are independent."""
+        """Replace all mapped profile fields with a snapshot of value.
+
+        The worker applies the last operation in the batch. An empty or key-only
+        message never creates a row. It deletes an existing row if the profile
+        covers the table, or clears just the mapped fields otherwise.
+        """
         self._validate_writable()
         if not isinstance(value, self._proto_class):
             raise TypeError(
@@ -415,7 +420,7 @@ class ProtoExternalStateAccessor:
         self._states_holder.set(self._row_key, ProtoExternalState(state=payload))
 
     def clear(self):
-        """Reset the profile, distinct from storing an empty message."""
+        """Delete the entire profile row, including unmapped columns."""
         self._validate_writable()
         self._states_holder.set(self._row_key, ProtoExternalState(reset=True))
 
