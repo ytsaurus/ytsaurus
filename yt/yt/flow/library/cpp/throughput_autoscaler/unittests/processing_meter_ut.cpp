@@ -42,6 +42,8 @@ TEST(TProcessingMeterTest, SourceContributionsAreSummedWithoutExtrapolation)
             const bool active = (streamId == first) == (index == 0);
             stream->InflightMetrics->ReadyCount = active ? 20 : 0;
             stream->InflightMetrics->OfferedCountPerSec = active ? 10 : 0;
+            stream->InflightMetrics->ReadRateLimit = active ? 12 : 0;
+            stream->InflightMetrics->ProcessedCountPerSec = active ? 9 : 0;
             job->FromPartitionTraverseData->Node->Streams[streamId] = stream;
         }
         auto status = New<TPartitionJobStatus>();
@@ -74,7 +76,10 @@ TEST(TProcessingMeterTest, SourceContributionsAreSummedWithoutExtrapolation)
     EXPECT_EQ(GetOrCrash(sample.Streams, first).Offered, 10);
     EXPECT_EQ(GetOrCrash(sample.Streams, second).Offered, 20);
     EXPECT_EQ(GetOrCrash(sample.Streams, second).Ready, 40);
+    EXPECT_EQ(GetOrCrash(sample.Streams, second).ReadRateLimit, 24);
+    EXPECT_EQ(GetOrCrash(sample.Streams, second).Processed, 18);
 
+    jobs[1]->FromPartitionTraverseData->Node->Streams[second]->InflightMetrics->ReadRateLimit.reset();
     jobs[1]->FromPartitionTraverseData->Node->Streams[second]->InflightMetrics->OfferedCountPerSec.reset();
     sample = collect();
     EXPECT_FALSE(GetOrCrash(sample.Streams, second).Offered);
@@ -92,9 +97,16 @@ TEST(TProcessingMeterTest, SourceContributionsAreSummedWithoutExtrapolation)
     }
     sample = collect();
     EXPECT_TRUE(sample.AllJobsHealthy);
+    EXPECT_EQ(GetOrCrash(sample.Streams, first).ReadRateLimit, 12);
+    EXPECT_EQ(GetOrCrash(sample.Streams, first).Processed, 9);
+    EXPECT_FALSE(GetOrCrash(sample.Streams, second).ReadRateLimit);
     EXPECT_FALSE(GetOrCrash(sample.Streams, second).Offered);
     EXPECT_EQ(GetOrCrash(sample.Streams, second).Ready, 40);
     EXPECT_EQ(GetOrCrash(sample.Streams, first).Offered, 10);
+
+    jobs[0]->StreamReports.erase(first);
+    sample = collect();
+    EXPECT_FALSE(GetOrCrash(sample.Streams, first).ReadRateLimit);
 
     flowView->Feedback->PartitionJobStatuses.erase(partitions[0]);
     sample = collect();

@@ -32,6 +32,8 @@ struct TInflightMetrics
     std::optional<i64> ReadyByteSize;
     std::optional<double> OfferedCountPerSec;
     std::optional<double> OfferedBytesPerSec;
+    //! Estimated maximum read rate in rows per second, when the stream has a read limit.
+    std::optional<double> ReadRateLimit;
     std::optional<double> ProcessedCountPerSec;
     std::optional<double> ProcessedBytesPerSec;
 

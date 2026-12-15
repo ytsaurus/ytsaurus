@@ -1388,6 +1388,7 @@ struct TThroughputSpec
 
     TDuration CatchUpPeriod;
     double NormalBacklogBatchCount{};
+    double ReadRateLimitThreshold{};
     double MinimumGrowthFactor{};
     double MaximumSteadyGrowthFactor{};
     double MaximumCatchUpGrowthFactor{};
