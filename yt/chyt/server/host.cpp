@@ -1352,8 +1352,6 @@ private:
             GetRootClient(),
             SystemLogTableExporterActionQueue_->GetInvoker());
         RegisterDataTypeBoolean();
-        // TODO(ivanzhukov): resurrect for custom tz functions
-        // RegisterTzDataTypes();
     }
 };
 

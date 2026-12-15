@@ -6,6 +6,7 @@
 #include "storage_distributor.h"
 
 #include <yt/yt/client/table_client/logical_type.h>
+#include <yt/yt/client/table_client/row_base.h>
 
 #include <yt/yt/ytlib/api/native/client.h>
 
@@ -637,10 +638,24 @@ bool IsTzTypeReadAsPlainValue(const TLogicalTypePtr& type)
         case ELogicalMetatype::Optional:
             return IsTzTypeReadAsPlainValue(type->AsOptionalTypeRef().GetElement());
         case ELogicalMetatype::Tagged:
-            return IsTzTypeReadAsPlainValue(type->AsTaggedTypeRef().GetElement());
+            return type->AsTaggedTypeRef().GetTag() != TzAsTupleTag &&
+                IsTzTypeReadAsPlainValue(type->AsTaggedTypeRef().GetElement());
         default:
             return false;
     }
+}
+
+bool IsOptionalTzTypeReadAsTuple(const TLogicalTypePtr& type)
+{
+    auto current = type;
+    while (current->GetMetatype() == ELogicalMetatype::Tagged) {
+        const auto& tagged = current->AsTaggedTypeRef();
+        if (tagged.GetTag() == TzAsTupleTag) {
+            return HasTzType(current, /*checkForOptional*/ true);
+        }
+        current = tagged.GetElement();
+    }
+    return false;
 }
 
 std::string MakeTzStringBound(std::string_view tzString, bool upper)
@@ -652,11 +667,13 @@ std::string MakeTzStringBound(std::string_view tzString, bool upper)
     return result;
 }
 
-bool HasTzType(const TLogicalTypePtr& logicalType)
+bool HasTzType(const TLogicalTypePtr& logicalType, bool checkForOptional, const TLogicalTypePtr& parent)
 {
     switch (logicalType->GetMetatype()) {
         case ELogicalMetatype::Simple:
-            return IsTzType(logicalType->AsSimpleTypeRef().GetElement());
+            return IsTzType(logicalType->AsSimpleTypeRef().GetElement()) &&
+                // Need to check in the 'tz_types_as_tuples' case: optional(tz_*) becomes Tuple(Nullable(Type), Nullable(UInt16)).
+                (!checkForOptional || (parent && parent->GetMetatype() == ELogicalMetatype::Optional));
 
         case ELogicalMetatype::Decimal:
         case ELogicalMetatype::AggregateState:
@@ -664,27 +681,41 @@ bool HasTzType(const TLogicalTypePtr& logicalType)
 
         case ELogicalMetatype::Optional:
         case ELogicalMetatype::List:
+            return HasTzType(logicalType->GetElement(), checkForOptional, logicalType);
         case ELogicalMetatype::Tagged:
-            return HasTzType(logicalType->GetElement());
+            return HasTzType(logicalType->GetElement(), checkForOptional, parent);
 
         case ELogicalMetatype::Struct:
         case ELogicalMetatype::VariantStruct:
-            return std::any_of(logicalType->GetFields().begin(), logicalType->GetFields().end(), [] (const auto& field) {
-                return HasTzType(field.Type);
+            return std::any_of(logicalType->GetFields().begin(), logicalType->GetFields().end(), [&] (const auto& field) {
+                return HasTzType(field.Type, checkForOptional, logicalType);
             });
 
         case ELogicalMetatype::Tuple:
         case ELogicalMetatype::VariantTuple:
-            return std::any_of(logicalType->GetElements().begin(), logicalType->GetElements().end(), [] (const auto& element) {
-                return HasTzType(element);
+            return std::any_of(logicalType->GetElements().begin(), logicalType->GetElements().end(), [&] (const auto& element) {
+                return HasTzType(element, checkForOptional, logicalType);
             });
 
         case ELogicalMetatype::Dict:
-            return HasTzType(logicalType->AsDictTypeRef().GetKey()) ||
-                HasTzType(logicalType->AsDictTypeRef().GetValue());
+            return HasTzType(logicalType->AsDictTypeRef().GetKey(), checkForOptional, logicalType) ||
+                HasTzType(logicalType->AsDictTypeRef().GetValue(), checkForOptional, logicalType);
     }
 
     YT_ABORT();
+}
+
+bool IsTzOrOptionalTzType(const NTableClient::TLogicalTypePtr& logicalType, bool checkForOptional)
+{
+    if (checkForOptional) {
+        if (logicalType->GetMetatype() == ELogicalMetatype::Optional) {
+            return IsTzOrOptionalTzType(logicalType->AsOptionalTypeRef().GetElement(), false);
+        }
+    }
+    if (logicalType->GetMetatype() != ELogicalMetatype::Simple) {
+        return false;
+    }
+    return IsTzType(logicalType->AsSimpleTypeRef().GetElement());
 }
 
 ////////////////////////////////////////////////////////////////////////////////

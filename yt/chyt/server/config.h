@@ -107,9 +107,15 @@ struct TConversionSettings
 
     TLowCardinalitySettingsPtr LowCardinality;
 
+    //! If |true|, tz columns are declared in CH as `Tuple(value <datetime type>, tz UInt16)`,
+    //! which allows to read and write timezones of the values.
+    //! Otherwise, they are declared as plain datetime types and timezones are dropped on reading.
+    bool TzTypesAsTuples;
+
     static TConversionSettingsPtr Create(
         TCompositeSettingsPtr compositeSettings = New<TCompositeSettings>(),
-        TLowCardinalitySettingsPtr lowCardinalitySettings = New<TLowCardinalitySettings>());
+        TLowCardinalitySettingsPtr lowCardinalitySettings = New<TLowCardinalitySettings>(),
+        bool tzTypesAsTuples = false);
 
     REGISTER_YSON_STRUCT(TConversionSettings);
 

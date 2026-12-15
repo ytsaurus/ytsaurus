@@ -89,7 +89,7 @@ std::vector<int> GetColumnIndexToId(
 struct TBlockWithConversionSchema
 {
     const DB::Block& Block;
-    NTableClient::TTableSchemaPtr SchemaHint{nullptr};
+    NTableClient::TTableSchemaPtr SchemaHint{};
 };
 
 TSharedRange<NTableClient::TUnversionedRow> ToRowRange(
