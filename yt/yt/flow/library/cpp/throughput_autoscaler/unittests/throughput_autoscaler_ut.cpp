@@ -415,6 +415,94 @@ TEST_F(TThroughputAutoscalerTest, IdleSourceWithoutLineageAllowsDownstreamScaleU
     EXPECT_FALSE(Autoscaler_.FindTelemetry(sink)->Demand);
 }
 
+TEST_F(TThroughputAutoscalerTest, VisitReadRateLimitsUpstreamForecastAndWriterAddsItsOwnBacklog)
+{
+    const TComputationId visitor("visitor");
+    const TComputationId writer("writer");
+    const TStreamId visit("visit");
+    const TStreamId output("output");
+    auto spec = New<TComputationSpec>();
+    spec->KeyVisitorStreams[visit] = New<TKeyVisitorStreamSpec>();
+    spec->OutputStreamIds.insert(output);
+    spec->StreamsDependency[output].insert(visit);
+    AddComputation(visitor, spec);
+    AddComputation(writer, {output});
+
+    auto visits = MakeStream(100, 1'440'200);
+    visits.ReadRateLimit = 120;
+    auto sample = MakePipeline(StartTime, {
+            {visitor, MakeComputation(1, {{visit, visits}}, {{output, {{visit, MakeLineageRatio(100)}}}})},
+            {writer, MakeComputation(4, {{output, MakeStream(100, 180'200)}})},
+                                          });
+    Evaluate(sample);
+    EXPECT_EQ(Autoscaler_.FindTelemetry(visitor)->Demand, 120);
+    // Summing fractional per-partition rates can round down at the threshold.
+    MeasureThroughWarmup(sample, {{visitor, 114 - 1e-12}});
+    EXPECT_FALSE(Decision(visitor));
+    EXPECT_LT(*Autoscaler_.FindTelemetry(visitor)->Demand, 120);
+    EXPECT_EQ(Autoscaler_.FindTelemetry(writer)->Demand, 220);
+    EXPECT_EQ(Autoscaler_.FindTelemetry(writer)->SteadyDemand, 100);
+}
+
+TEST_F(TThroughputAutoscalerTest, ReadLimitIsNotAMinimumRate)
+{
+    const TComputationId id("visitor");
+    const TStreamId visit("visit");
+    AddComputation(id, {visit});
+    auto visits = MakeStream(100);
+    visits.ReadRateLimit = 120;
+    auto sample = MakePipeline(StartTime, {{id, MakeComputation(10, {{visit, visits}})}});
+    MeasureThroughWarmup(sample, {{id, 100}});
+    EXPECT_EQ(Autoscaler_.FindTelemetry(id)->Demand, 100);
+    EXPECT_FALSE(Decision(id));
+
+    sample.Now += sample.Config->WarmupPeriod;
+    sample.Computations[id].Streams[visit].Ready = 18'200;
+    MeasureThroughWarmup(sample, {{id, 108}});
+    EXPECT_EQ(Autoscaler_.FindTelemetry(id)->Demand, 110);
+    ASSERT_TRUE(Decision(id));
+    EXPECT_GT(Decision(id)->TargetPartitionCount, 10);
+}
+
+TEST_F(TThroughputAutoscalerTest, AtReadLimitOnlyTheLimitedStreamMayIgnoreLag)
+{
+    const TComputationId id("visitor");
+    const TStreamId input("input");
+    const TStreamId visit("visit");
+    auto spec = New<TComputationSpec>();
+    spec->InputStreamIds.insert(input);
+    spec->KeyVisitorStreams[visit] = New<TKeyVisitorStreamSpec>();
+    AddComputation(id, spec);
+
+    auto observe = [&] (int minute, std::optional<double> processed, double inputReady, double threshold) {
+        auto visits = MakeStream(100, 1'440'200);
+        visits.ReadRateLimit = 120;
+        visits.Processed = processed;
+        auto computation = MakeComputation(10, {{visit, visits}, {input, MakeStream(200, inputReady)}});
+        auto now = StartTime + TDuration::Minutes(minute);
+        computation.Measurement = TThroughputProcessingMeasurement{
+            .Begin = now - TDuration::Minutes(3),
+            .End = now,
+            .Processed = 314,
+            .Capacity = 1'000,
+        };
+        auto sample = MakePipeline(now, {{id, std::move(computation)}});
+        sample.Config->ScaleDownInterval = TDuration::Zero();
+        sample.Config->ReadRateLimitThreshold = threshold;
+        Evaluate(std::move(sample));
+    };
+    observe(0, std::nullopt, 0, 0.95);
+    observe(3, std::nullopt, 0, 0.95);
+    EXPECT_FALSE(Decision(id));
+    observe(6, 108, 0, 0.95);
+    EXPECT_FALSE(Decision(id));
+    observe(9, 108, 900, 0.90);
+    EXPECT_FALSE(Decision(id));
+    observe(12, 108, 0, 0.90);
+    ASSERT_TRUE(Decision(id));
+    EXPECT_EQ(Decision(id)->TargetPartitionCount, 7);
+}
+
 TEST_F(TThroughputAutoscalerTest, MissingLineageHoldsOnlyDependentDemand)
 {
     const TComputationId sourceId("source");

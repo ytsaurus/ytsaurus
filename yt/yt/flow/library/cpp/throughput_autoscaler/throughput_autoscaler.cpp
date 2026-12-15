@@ -2,6 +2,8 @@
 
 #include <yt/yt/core/misc/collection_helpers.h>
 
+#include <util/generic/ymath.h>
+
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -17,6 +19,25 @@ const NLogging::TLogger Logger("FlowThroughput");
 std::optional<double> FilterInvalidValue(std::optional<double> value)
 {
     return value && std::isfinite(*value) && *value >= 0 ? value : std::nullopt;
+}
+
+void AdjustLocalDemandForReadLimit(
+    const TThroughputSpecPtr& config,
+    TThroughputDemand* demand,
+    std::optional<double> readRateLimit,
+    std::optional<double> processed)
+{
+    if (!readRateLimit || !processed || !demand->CatchUpDemand) {
+        return;
+    }
+
+    double threshold = config->ReadRateLimitThreshold * *readRateLimit;
+    if (*processed >= threshold || FuzzyEquals(*processed, threshold, 1e-9)) {
+        // More partitions cannot drain this backlog faster. Keep the forecast for downstream consumers.
+        demand->CatchUpDemand = std::min(*demand->CatchUpDemand, *processed);
+        demand->NormalBacklog = 0;
+        demand->ExcessBacklog = 0;
+    }
 }
 
 } // namespace
@@ -213,7 +234,8 @@ void TThroughputAutoscaler::PropagateDemand(const TThroughputSpecPtr& config)
                 stream->Offered,
                 stream->Ready,
                 computation.Observation.ActualBatchDuration,
-                fromUpstream ? &upstream : nullptr);
+                fromUpstream ? &upstream : nullptr,
+                stream->ReadRateLimit);
         }
         activeTargets[computationId].erase(streamId);
         targets[computationId][streamId] = result;
@@ -275,7 +297,17 @@ void TThroughputAutoscaler::PropagateDemand(const TThroughputSpecPtr& config)
         }
         auto& computation = GetOrCrash(Prepared_, computationId);
         for (const auto& streamId : workStreams) {
-            const auto demand = getTarget(computationId, streamId);
+            auto demand = getTarget(computationId, streamId);
+            const auto* stream = computation.Observation.Streams.FindPtr(streamId);
+            if (stream && stream->ReadRateLimit) {
+                auto limit = FilterInvalidValue(stream->ReadRateLimit);
+                // Only a single stream can use the full computation measurement window.
+                if (workStreams.size() == 1) {
+                    computation.SingleStreamReadRateLimit = limit;
+                } else {
+                    AdjustLocalDemandForReadLimit(config, &demand, limit, FilterInvalidValue(stream->Processed));
+                }
+            }
             add(&computation.Demand.CatchUpDemand, demand.CatchUpDemand);
             add(&computation.Demand.SteadyDemand, demand.SteadyDemand);
             add(&computation.Demand.NormalBacklog, demand.NormalBacklog);
@@ -381,6 +413,8 @@ void TThroughputAutoscaler::EvaluateComputation(
     }
     const auto [minPartitionCount, maxPartitionCount] = registered.PartitioningSpec->GetPartitionCountBounds();
     auto makeObservation = [&] (const TThroughputProcessingMeasurement& measured) {
+        auto demand = prepared.Demand;
+        AdjustLocalDemandForReadLimit(config, &demand, prepared.SingleStreamReadRateLimit, measured.Processed);
         return TThroughputPartitioningObservation{
             .PartitionCount = current.PartitionCount,
             .MinPartitionCount = minPartitionCount,
@@ -389,11 +423,11 @@ void TThroughputAutoscaler::EvaluateComputation(
             .Processed = *measured.Processed,
             .ProcessedCredit = measured.ProcessedCredit,
             .BusyPartitionShare = measured.BusyPartitionShare,
-            .SteadyDemand = *prepared.Demand.SteadyDemand,
+            .SteadyDemand = *demand.SteadyDemand,
             .PeakSteadyDemand = prepared.PeakSteadyDemand,
-            .Demand = *prepared.Demand.CatchUpDemand,
-            .NormalBacklog = *prepared.Demand.NormalBacklog,
-            .ExcessBacklog = *prepared.Demand.ExcessBacklog,
+            .Demand = *demand.CatchUpDemand,
+            .NormalBacklog = *demand.NormalBacklog,
+            .ExcessBacklog = *demand.ExcessBacklog,
         };
     };
     auto observation = makeObservation(*measurement);
@@ -433,6 +467,7 @@ void TThroughputAutoscaler::EvaluateComputation(
             }
         }
     }
+    prepared.Demand.CatchUpDemand = observation.Demand;
     observation.AllowScaleUp = runtime.ShortageSince && measurement->End >= *runtime.ShortageSince + period;
     if (runtime.ScaleDownRecommendation &&
         std::abs(observation.Capacity - runtime.ScaleDownRecommendation->Capacity) >

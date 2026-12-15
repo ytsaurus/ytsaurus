@@ -1815,6 +1815,11 @@ void TThroughputSpec::Register(TRegistrar registrar)
     registrar.Parameter("normal_backlog_batch_count", &TThis::NormalBacklogBatchCount)
         .Default(2)
         .GreaterThanOrEqual(0);
+    registrar.Parameter("read_rate_limit_threshold", &TThis::ReadRateLimitThreshold)
+        .Default(0.95)
+        .DontSerializeDefault()
+        .GreaterThan(0.0)
+        .LessThanOrEqual(1.0);
     registrar.Parameter("minimum_busy_time_share", &TThis::MinimumBusyTimeShare)
         .Default(0.75)
         .GreaterThan(0.0)

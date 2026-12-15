@@ -23,6 +23,9 @@ struct TStreamAccumulator
 {
     TRateAccumulator ReadyCount;
     TRateAccumulator OfferedCountRate;
+    TRateAccumulator ReadRateLimit;
+    TRateAccumulator ProcessedCountRate;
+    i64 ReportCount = 0;
 };
 
 } // namespace
@@ -147,6 +150,9 @@ TProcessingMeter::TObservations TProcessingMeter::Collect(
                 auto& streamAccumulator = accumulator.Streams[streamId];
                 streamAccumulator.ReadyCount.Add(metrics->ReadyCount);
                 streamAccumulator.OfferedCountRate.Add(metrics->OfferedCountPerSec);
+                streamAccumulator.ReadRateLimit.Add(metrics->ReadRateLimit);
+                streamAccumulator.ProcessedCountRate.Add(metrics->ProcessedCountPerSec);
+                ++streamAccumulator.ReportCount;
             }
         };
         if (windowMode) {
@@ -207,6 +213,10 @@ TProcessingMeter::TObservations TProcessingMeter::Collect(
             auto& stream = sample.Streams[streamId];
             stream.Ready = sample.AllJobsHealthy ? streamAccumulator.ReadyCount.Sum : std::nullopt;
             stream.Offered = sample.AllJobsHealthy ? streamAccumulator.OfferedCountRate.Sum : std::nullopt;
+            if (sample.AllJobsHealthy && streamAccumulator.ReportCount == sample.PartitionCount) {
+                stream.ReadRateLimit = streamAccumulator.ReadRateLimit.Sum;
+                stream.Processed = streamAccumulator.ProcessedCountRate.Sum;
+            }
         }
 
         if (sample.PartitionCount == 0 && !sample.Repartitioning && accumulator.CompletedPartitionCount > 0) {

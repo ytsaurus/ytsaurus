@@ -2144,12 +2144,14 @@ TEST_F(TKeyVisitorTest, ReadyIncludesUnscannedWorkOnlyFromTheCurrentPass)
         keys.push_back(MakeKey(static_cast<ui64>(10 * keyIndex)));
     }
     SeedKeys(keys, "/state");
+    auto context = MakeDynamicContext(
+        /*period*/ TDuration::MilliSeconds(10),
+        /*bufferRowLimit*/ 1,
+        /*maxScanRowsPerIteration*/ 3);
+    context->DynamicSpec->CatchupSpeedupMultiplier = 1.1;
     auto visitor = New<TKeyVisitor>(
         MakeContext(MakeUintKeyRange(0, 100), /*names*/ std::nullopt, /*bucketCount*/ 1),
-        MakeDynamicContext(
-            /*period*/ TDuration::MilliSeconds(10),
-            /*bufferRowLimit*/ 1,
-            /*maxScanRowsPerIteration*/ 3));
+        context);
     WaitFor(visitor->Init(/*upstreamCompleted*/ true))
         .ThrowOnError();
     WaitForOffered(visitor, /*readyCount*/ 0, /*rate*/ 1000);
@@ -2161,17 +2163,22 @@ TEST_F(TKeyVisitorTest, ReadyIncludesUnscannedWorkOnlyFromTheCurrentPass)
     const auto metrics = ReadMetricsOnQueue(visitor, TSystemTimestamp(10));
     EXPECT_EQ(metrics->ReadyCount, 9);
     EXPECT_EQ(metrics->Count, 9);
+    EXPECT_DOUBLE_EQ(metrics->ReadRateLimit.value_or(-1), 1'100);
 
-    ReconfigureOnQueue(visitor, MakeDynamicContext(
+    auto slowContext = MakeDynamicContext(
         /*period*/ TDuration::Seconds(100),
         /*bufferRowLimit*/ 1,
-        /*maxScanRowsPerIteration*/ 3));
+        /*maxScanRowsPerIteration*/ 3);
+    slowContext->DynamicSpec->CatchupSpeedupMultiplier = 1.5;
+    ReconfigureOnQueue(visitor, slowContext);
     EXPECT_EQ(ReadMetricsOnQueue(visitor, TSystemTimestamp(1))->ReadyCount, 0);
     EXPECT_EQ(ReadMetricsOnQueue(visitor, TSystemTimestamp(11))->ReadyCount, 0);
     EXPECT_EQ(ReadMetricsOnQueue(visitor, TSystemTimestamp(56))->ReadyCount, 4);
     EXPECT_EQ(ReadMetricsOnQueue(visitor, TSystemTimestamp(110))->ReadyCount, 9);
     EXPECT_EQ(ReadMetricsOnQueue(visitor, TSystemTimestamp(1000))->ReadyCount, 9);
-    EXPECT_DOUBLE_EQ(ReadMetricsOnQueue(visitor, TSystemTimestamp(1000))->OfferedCountPerSec.value_or(-1), 0.1);
+    const auto slowMetrics = ReadMetricsOnQueue(visitor, TSystemTimestamp(1000));
+    EXPECT_DOUBLE_EQ(slowMetrics->OfferedCountPerSec.value_or(-1), 0.1);
+    EXPECT_DOUBLE_EQ(slowMetrics->ReadRateLimit.value_or(-1), 0.12);
     ReconfigureOnQueue(visitor, MakeDynamicContext(
         /*period*/ TDuration::MilliSeconds(10),
         /*bufferRowLimit*/ 1,
@@ -2181,7 +2188,9 @@ TEST_F(TKeyVisitorTest, ReadyIncludesUnscannedWorkOnlyFromTheCurrentPass)
     SyncOnQueue(visitor);
     EXPECT_EQ(ToSet(drained), ToSet(keys));
     EXPECT_TRUE(IsEmptyOnQueue(visitor));
-    EXPECT_EQ(ReadMetricsOnQueue(visitor, TSystemTimestamp(1000))->ReadyCount, 0);
+    const auto finalMetrics = ReadMetricsOnQueue(visitor, TSystemTimestamp(1000));
+    EXPECT_EQ(finalMetrics->ReadyCount, 0);
+    EXPECT_DOUBLE_EQ(finalMetrics->ReadRateLimit.value_or(-1), 0.0);
     StopOnQueue(visitor);
 }
 

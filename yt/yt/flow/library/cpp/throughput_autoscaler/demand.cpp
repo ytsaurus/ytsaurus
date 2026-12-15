@@ -20,7 +20,8 @@ TThroughputDemand BuildThroughputDemand(
     std::optional<double> offered,
     std::optional<double> ready,
     TDuration actualBatchDuration,
-    const TThroughputDemand* upstream)
+    const TThroughputDemand* upstream,
+    std::optional<double> readRateLimit)
 {
     offered = FilterInvalidValue(offered);
     ready = FilterInvalidValue(ready);
@@ -37,7 +38,11 @@ TThroughputDemand BuildThroughputDemand(
     }
     double catchUp = *result.ExcessBacklog / config->CatchUpPeriod.SecondsFloat();
     if (auto incoming = upstream ? FilterInvalidValue(upstream->CatchUpDemand) : offered) {
-        result.CatchUpDemand = FilterInvalidValue(*incoming + catchUp);
+        double demand = *incoming + catchUp;
+        if (auto limit = FilterInvalidValue(readRateLimit)) {
+            demand = std::min(demand, *limit);
+        }
+        result.CatchUpDemand = FilterInvalidValue(demand);
     }
     return result;
 }

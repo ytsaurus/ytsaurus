@@ -26,6 +26,7 @@ constexpr std::array RateLifecycleMetricMembers = {
     &TInflightMetrics::NewBytesPerSec,
     &TInflightMetrics::OfferedCountPerSec,
     &TInflightMetrics::OfferedBytesPerSec,
+    &TInflightMetrics::ReadRateLimit,
     &TInflightMetrics::ProcessedCountPerSec,
     &TInflightMetrics::ProcessedBytesPerSec,
 };
@@ -84,6 +85,9 @@ void TInflightMetrics::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("offered_bytes_per_sec", &TThis::OfferedBytesPerSec)
         .Default();
+    registrar.Parameter("read_rate_limit", &TThis::ReadRateLimit)
+        .Default()
+        .DontSerializeDefault();
     registrar.Parameter("processed_count_per_sec", &TThis::ProcessedCountPerSec)
         .Default();
     registrar.Parameter("processed_bytes_per_sec", &TThis::ProcessedBytesPerSec)

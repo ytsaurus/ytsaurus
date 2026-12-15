@@ -324,6 +324,9 @@ THashMap<TStreamId, TInflightStreamTraverseDataPtr> TKeyVisitor::BuildInflight(T
     metrics->ReadyCount = metrics->Count;
     metrics->NewCountPerSec = FinalPassCommitted_ ? std::optional(0.0) : GetDesiredVisitRate();
     metrics->OfferedCountPerSec = metrics->NewCountPerSec;
+    if (auto offered = metrics->OfferedCountPerSec) {
+        metrics->ReadRateLimit = *offered * GetCatchupSpeedup();
+    }
     metrics->ProcessedCountPerSec = ProcessedRate_.GetDecayedRate();
     if (!inflight->Empty) {
         auto timestamp = EstimateEventTimestamp(now, metrics->Count, metrics->NewCountPerSec)
@@ -378,11 +381,15 @@ void TKeyVisitor::Commit()
     PendingJoinerKeys_.clear();
 }
 
+double TKeyVisitor::GetCatchupSpeedup() const
+{
+    return std::min(MaxCatchupSpeedup, DynamicContext_->DynamicSpec->CatchupSpeedupMultiplier);
+}
+
 long double TKeyVisitor::ComputeMaxScanRate() const
 {
-    const auto& spec = DynamicContext_->DynamicSpec;
     return static_cast<long double>(GetRangeHashSpan(Context_->PartitionRange)) *
-        std::min(MaxCatchupSpeedup, spec->CatchupSpeedupMultiplier) / spec->Period.SecondsFloat();
+        GetCatchupSpeedup() / DynamicContext_->DynamicSpec->Period.SecondsFloat();
 }
 
 void TKeyVisitor::RefillScanBudget(TInstant now)

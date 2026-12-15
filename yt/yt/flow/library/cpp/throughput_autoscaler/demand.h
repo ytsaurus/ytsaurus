@@ -22,7 +22,8 @@ TThroughputDemand BuildThroughputDemand(
     std::optional<double> offered,
     std::optional<double> ready,
     TDuration actualBatchDuration,
-    const TThroughputDemand* upstream = nullptr);
+    const TThroughputDemand* upstream = nullptr,
+    std::optional<double> readRateLimit = std::nullopt);
 
 ////////////////////////////////////////////////////////////////////////////////
 
