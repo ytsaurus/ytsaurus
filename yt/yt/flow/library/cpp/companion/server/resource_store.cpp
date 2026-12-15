@@ -221,15 +221,22 @@ TResourceCommandOutcome TResourceStore::DoInit(
             return InitializeCleanInstance(resourceId, entry, arg, incomingSpecs);
         }
 
-        if (arg.ConfigurationGeneration < entry->ConfigurationGeneration) {
+        // Replaying an older dependency snapshot must not cancel an in-flight
+        // revision switch by rebuilding the last applied generation.
+        const auto latestGeneration = entry->PendingSpecs
+            ? entry->PendingConfigurationGeneration
+            : entry->ConfigurationGeneration;
+        if (arg.ConfigurationGeneration < latestGeneration) {
             return entry->State == EState::Initialized
                 ? TResourceCommandOutcome{}
                 : TResourceCommandOutcome{
                     .Status = ECompanionResourceExecuteStatus::ResourceNotInitialized,
                     .Error = TError(
-                        "Resource %Qv is not initialized at configuration generation %v",
+                        "Cannot initialize resource %Qv at generation %v while generation %v is %v",
                         resourceId,
-                        entry->ConfigurationGeneration),
+                        arg.ConfigurationGeneration,
+                        latestGeneration,
+                        entry->PendingSpecs ? "pending" : "unavailable"),
                   };
         }
 

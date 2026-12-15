@@ -833,6 +833,7 @@ private:
         computationContext->PipelinePath = jobContext->PipelinePath;
         computationContext->Partition = jobSpec->Partition;
         computationContext->Job = jobSpec->Job;
+        computationContext->JobCancelableContext = CancelableContext_;
         computationContext->SerializedInvoker = jobSerializedInvoker;
         computationContext->PoolInvoker = jobPoolInvoker;
         computationContext->Logger = logger;

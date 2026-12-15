@@ -8,6 +8,8 @@
 
 #include <yt/yt/flow/library/cpp/computation/job_state/job_init_context.h>
 
+#include <yt/yt/core/actions/cancelable_context.h>
+
 #include <algorithm>
 
 namespace NYT::NFlow::NCompanion {
@@ -85,85 +87,63 @@ TCompanionComputationBaseAdapter<TBase>::GetRequiredCompanionResources()
 }
 
 template <class TBase>
-std::vector<TCompanionResourcePtr>
-TCompanionComputationBaseAdapter<TBase>::CollectCompanionResourceGraph(
-    const std::vector<TRequiredCompanionResource>& requiredResources)
-{
-    std::vector<TCompanionResourcePtr> result;
-    THashSet<TResourceInstanceId> resourceInstanceIds;
-    for (const auto& requiredResource : requiredResources) {
-        for (auto resource : requiredResource.Resource->GetCompanionResourceGraph()) {
-            if (resourceInstanceIds.insert(resource->GetContext()->ResourceInstanceId).second) {
-                result.push_back(std::move(resource));
-            }
-        }
-    }
-    return result;
-}
-
-template <class TBase>
 std::vector<TCompanionResourceInstanceReference>
-TCompanionComputationBaseAdapter<TBase>::GetRequiredCompanionResourceReferences()
+TCompanionComputationBaseAdapter<TBase>::EnsureRequiredCompanionResources(
+    bool forceInit,
+    bool refreshSubscriptions)
 {
     auto requiredResources = GetRequiredCompanionResources();
+    if (refreshSubscriptions) {
+        RefreshRequiredCompanionResourceSubscriptions(requiredResources);
+    }
+    if (requiredResources.empty()) {
+        return {};
+    }
+
+    std::vector<TCompanionResourcePtr> roots;
+    roots.reserve(requiredResources.size());
     THashMap<TResourceInstanceId, TResourceId> aliases;
     for (const auto& requiredResource : requiredResources) {
+        roots.push_back(requiredResource.Resource);
         aliases[requiredResource.Resource->GetContext()->ResourceInstanceId] = requiredResource.Alias;
     }
 
-    auto resources = CollectCompanionResourceGraph(requiredResources);
-    std::vector<TCompanionResourceInstanceReference> references;
-    references.reserve(resources.size());
-    for (const auto& resource : resources) {
-        auto aliasIt = aliases.find(resource->GetContext()->ResourceInstanceId);
-        references.push_back(resource->GetReference(
-            aliasIt != aliases.end()
-                ? std::make_optional(aliasIt->second)
-                : std::nullopt));
+    auto snapshot = TCompanionResource::CaptureGraph(roots);
+    auto getReferences = [&] {
+        auto references = snapshot.GetReferences(aliases);
+        std::ranges::sort(references, {}, &TCompanionResourceInstanceReference::ResourceId);
+        return references;
+    };
+    if (!forceInit) {
+        auto references = getReferences();
+        if (references == PublishedCompanionResourceReferences_) {
+            return references;
+        }
     }
-    std::sort(
-        references.begin(),
-        references.end(),
-        [] (const TCompanionResourceInstanceReference& lhs, const TCompanionResourceInstanceReference& rhs) {
-            return lhs.ResourceId < rhs.ResourceId;
-        });
-    return references;
-}
-
-template <class TBase>
-std::vector<TCompanionResourcePtr>
-TCompanionComputationBaseAdapter<TBase>::GetRequiredCompanionResourceGraph()
-{
-    return CollectCompanionResourceGraph(GetRequiredCompanionResources());
+    snapshot.InitForJob(CompanionClient_, CompanionInfo_->ProcessId, this->GetContext()->StatusProfiler);
+    return getReferences();
 }
 
 template <class TBase>
 void TCompanionComputationBaseAdapter<TBase>::PutRequiredCompanionResourcesToCompanion()
 {
-    for (const auto& requiredResource : GetRequiredCompanionResources()) {
-        // Initialize the resource in the companion process pinned to this
-        // computation's own channel.
-        requiredResource.Resource->InitInCompanion(CompanionClient_, CompanionInfo_->ProcessId);
-    }
+    EnsureRequiredCompanionResources(/*forceInit*/ true, /*refreshSubscriptions*/ false);
 }
 
 template <class TBase>
 void TCompanionComputationBaseAdapter<TBase>::PutRequiredCompanionResourcesToCompanionWithReconfigure()
 {
-    // Initial delivery: the process pinned to this computation's channel is
-    // initialized up front.
-    PutRequiredCompanionResourcesToCompanion();
-    RefreshRequiredCompanionResourceSubscriptions();
+    EnsureRequiredCompanionResources(/*forceInit*/ true);
 }
 
 template <class TBase>
-void TCompanionComputationBaseAdapter<TBase>::RefreshRequiredCompanionResourceSubscriptions()
+void TCompanionComputationBaseAdapter<TBase>::RefreshRequiredCompanionResourceSubscriptions(
+    const std::vector<TRequiredCompanionResource>& requiredResources)
 {
-    auto resources = GetRequiredCompanionResourceGraph();
-    bool unchanged = resources.size() == ResourceStateChangedSubscriptions_.size();
+    bool unchanged = requiredResources.size() == ResourceStateChangedSubscriptions_.size();
     if (unchanged) {
-        for (size_t index = 0; index < resources.size(); ++index) {
-            if (resources[index] != ResourceStateChangedSubscriptions_[index].first) {
+        for (int index = 0; index < std::ssize(requiredResources); ++index) {
+            if (requiredResources[index].Resource != ResourceStateChangedSubscriptions_[index].first) {
                 unchanged = false;
                 break;
             }
@@ -178,33 +158,27 @@ void TCompanionComputationBaseAdapter<TBase>::RefreshRequiredCompanionResourceSu
     }
     ResourceStateChangedSubscriptions_.clear();
 
-    // Re-send init only after the primary companion has accepted a prepared
-    // generation. Target delivery alone must not expose unprepared state.
-    for (const auto& resource : resources) {
-        auto callback = BIND(
-            [weakThis = MakeWeak(this), weakResource = MakeWeak(resource.Get())] {
-                auto this_ = weakThis.Lock();
-                auto lockedResource = weakResource.Lock();
-                if (!this_ || !lockedResource) {
-                    return;
-                }
-                this_->GetContext()->SerializedInvoker->Invoke(BIND(
-                    &TCompanionComputationBaseAdapter::OnRequiredCompanionResourceStateChanged,
-                    MakeWeak(this_.Get()),
-                    std::move(lockedResource)));
-            });
-        resource->SubscribeCompanionStateChanged(callback);
-        ResourceStateChangedSubscriptions_.emplace_back(resource, std::move(callback));
+    // Notifications run in their own fibers, outside the job executor's future.
+    const auto& context = this->GetContext();
+    auto invoker = context->JobCancelableContext
+        ? context->JobCancelableContext->CreateInvoker(context->SerializedInvoker)
+        : context->SerializedInvoker;
+
+    // Each direct resource propagates changes in its own dependencies once
+    // the primary companion has accepted the prepared generation.
+    for (const auto& requiredResource : requiredResources) {
+        auto callback = BIND(&TCompanionComputationBaseAdapter::OnRequiredCompanionResourceStateChanged, MakeWeak(this))
+            .Via(invoker);
+        requiredResource.Resource->SubscribeCompanionStateChanged(callback);
+        ResourceStateChangedSubscriptions_.emplace_back(requiredResource.Resource, std::move(callback));
     }
 }
 
 template <class TBase>
-void TCompanionComputationBaseAdapter<TBase>::OnRequiredCompanionResourceStateChanged(
-    const TCompanionResourcePtr& /*resource*/)
+void TCompanionComputationBaseAdapter<TBase>::OnRequiredCompanionResourceStateChanged()
 {
     const auto& Logger = this->GetContext()->Logger;
     try {
-        PutRequiredCompanionResourcesToCompanion();
         PutJobInfoToCompanion();
     } catch (const std::exception& ex) {
         // Healed in-band later: ProcessBatch returns ResourceNotInitialized and
@@ -240,14 +214,20 @@ void TCompanionComputationBaseAdapter<TBase>::ValidateCompanionStateFormat(const
 template <class TBase>
 void TCompanionComputationBaseAdapter<TBase>::PutJobInfoToCompanion()
 {
-    RefreshRequiredCompanionResourceSubscriptions();
+    // Resource delivery can yield to a job reconfiguration on the same invoker.
+    auto companionResources = EnsureRequiredCompanionResources(/*forceInit*/ false);
+    const auto& jobContext = this->GetContext()->JobCancelableContext;
+    if (jobContext && jobContext->IsCanceled()) {
+        jobContext->GetCancelationError()
+            .ThrowOnError();
+    }
     auto putJobRequest = New<TCompanionPutJobRequest>();
     putJobRequest->JobId = this->GetJobId();
     putJobRequest->ComputationId = this->GetComputationId();
     putJobRequest->ComputationSpec = this->GetSpec();
     putJobRequest->DynamicComputationSpec = this->GetDynamicSpec();
     putJobRequest->JobStreamSpecs = this->GetContext()->StreamSpecStorage->GetStreamSpecs();
-    putJobRequest->CompanionResources = GetRequiredCompanionResourceReferences();
+    putJobRequest->CompanionResources = std::move(companionResources);
     putJobRequest->PartitionId = this->GetPartitionId();
 
     auto putJobResponse = CompanionClient_->PutJob(
@@ -277,10 +257,6 @@ template <class TBase>
 void TCompanionComputationBaseAdapter<TBase>::InitCompanionJob()
 {
     FetchAndValidateCompanionInfo();
-
-    // Strictly before the job info: it carries the exact references, and the
-    // companion rejects a batch whose references are not initialized yet.
-    PutRequiredCompanionResourcesToCompanionWithReconfigure();
 
     PutJobInfoToCompanionWithReconfigure();
 }
@@ -321,8 +297,7 @@ TCompanionResponsePtr TCompanionComputationBaseAdapter<TBase>::DoProcessWithComp
         request,
         this->GetContext()->ExternalMetricsReporter,
         [this] {
-            PutRequiredCompanionResourcesToCompanion();
-            return GetRequiredCompanionResourceReferences();
+            return EnsureRequiredCompanionResources(/*forceInit*/ true);
         });
 
     if (response->Status != ECompanionResponseStatus::Ok) {
@@ -340,8 +315,7 @@ template <class TBase>
 template <class TRequestType>
 TIntrusivePtr<TRequestType> TCompanionComputationBaseAdapter<TBase>::CreateCompanionRequest()
 {
-    RefreshRequiredCompanionResourceSubscriptions();
-    auto companionResources = GetRequiredCompanionResourceReferences();
+    auto companionResources = EnsureRequiredCompanionResources(/*forceInit*/ false);
     auto request = New<TRequestType>();
     request->JobId = this->GetJobId();
     request->ComputationId = this->GetComputationId();
@@ -353,12 +327,8 @@ TIntrusivePtr<TRequestType> TCompanionComputationBaseAdapter<TBase>::CreateCompa
     request->WatermarkState = this->GetWatermarkState();
     request->CurrentTimestamp = request->WatermarkState->GetCurrentTimestamp();
     request->EpochUniqueSeqNo = this->GetEpochUniqueSeqNo();
-    if (companionResources != PublishedCompanionResourceReferences_)
-    {
-        // A resource-manager recreation has replaced at least one object.
-        // Initialize the current graph on this channel and atomically replace
-        // the companion job through the embedded job info before user code.
-        PutRequiredCompanionResourcesToCompanion();
+    if (companionResources != PublishedCompanionResourceReferences_) {
+        // Rebind the job before user code observes a new generation or incarnation.
         request->SendJobInfo = true;
     }
     request->CompanionResources = std::move(companionResources);

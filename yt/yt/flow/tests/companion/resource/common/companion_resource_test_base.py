@@ -1,13 +1,12 @@
 """Shared body of the per-language companion-resource end-to-end tests.
 
-Every companion SDK (C++, Java, Python, Go) hosts the same two resources: a
-greeting resource that consumes a dependency resource through a resource-local
-alias, and a mapper that copies the resource state into every output row, so
-the dependency value, the dynamic greeting suffix and the serving process are
-observable from the output queue. The scenario asserts that:
+The C++, Java and Python companions host the same three-resource chain.
+Both the greeting and its dependency copy their input value only at load time.
+The mapper exposes the result, the dynamic suffix and the serving process in
+every output row. The scenario asserts that:
 
 1. dependencies initialize before the greeting and aliases resolve correctly;
-2. a dynamic-spec update reaches the dependency and dependent;
+2. changing only the leaf refreshes both dependents in the running process;
 3. after the companion processes are killed the complete graph and job bindings
    recover in-band with the latest configuration.
 
@@ -184,13 +183,13 @@ class CompanionResourceTestBase:
         wait(check, timeout=timeout, sleep_backoff=2)
         return state["matched"]
 
-    def set_dynamic_parameters(self, suffix, dependency_value):
+    def set_dynamic_parameters(self, dependency_value, suffix=None):
         dynamic_spec = self.client.get_pipeline_dynamic_spec(self.pipeline_path)
         spec = dynamic_spec["spec"]
-        spec.setdefault("resources", {}).setdefault("greeting", {}).setdefault("parameters", {})["suffix"] = suffix
-        (spec.setdefault("resources", {}).setdefault("greeting_dependency", {}).setdefault("parameters", {}))[
-            "value"
-        ] = dependency_value
+        resources = spec.setdefault("resources", {})
+        resources.setdefault("greeting_value", {}).setdefault("parameters", {})["value"] = dependency_value
+        if suffix is not None:
+            resources.setdefault("greeting", {}).setdefault("parameters", {})["suffix"] = suffix
         self.client.set_pipeline_dynamic_spec(self.pipeline_path, spec, expected_version=dynamic_spec["version"])
 
     def prepare_queues(self):
@@ -222,10 +221,19 @@ class CompanionResourceTestBase:
                 find_companion_pids(self.COMPANION_CMDLINE_MARKER, controller.companion_port, expected_count=0)
             logging.info("Phase 1 passed: worker-only resource initialized (row=%s)", row)
 
-            # Phase 2: a dynamic-spec update reaches the companion resource via reconfigure;
-            # the dependency value propagates through the dependent's re-init with the
-            # advanced dependency reference.
-            self.set_dynamic_parameters("v2", "dependency-v2")
+            # A restart or a change to the greeting itself could mask a stale dependency.
+            initial_pid = row["pid"]
+            self.set_dynamic_parameters("leaf-only")
+            row = self.insert_until_output(
+                "leaf-only",
+                lambda r: r["pid"] == initial_pid and r["dependency_value"] == "leaf-only",
+                timeout=180,
+            )
+            assert row["suffix"] == "v1"
+            assert row["greeting"] == "hello"
+
+            # Phase 2: update the greeting and its transitive dependency together.
+            self.set_dynamic_parameters("dependency-v2", suffix="v2")
             row = self.insert_until_output(
                 "phase2",
                 lambda r: r["suffix"] == "v2" and r["dependency_value"] == "dependency-v2",

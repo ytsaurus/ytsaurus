@@ -21,6 +21,8 @@
 #include <yt/yt/client/cache/cache.h>
 #include <yt/yt/client/ypath/rich.h>
 
+#include <yt/yt/core/actions/public.h>
+
 #include <yt/yt/core/ytree/yson_struct.h>
 
 #include <yt/yt/core/logging/log.h>
@@ -95,6 +97,8 @@ struct TComputationContext
     : public TRefCounted
     , public TComputationContextBase
 {
+    //! Cancels background work when the worker job stops. Null outside a worker job.
+    TCancelableContextPtr JobCancelableContext;
 };
 
 DEFINE_REFCOUNTED_TYPE(TComputationContext);
