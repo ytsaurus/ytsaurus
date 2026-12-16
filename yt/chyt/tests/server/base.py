@@ -374,7 +374,7 @@ class Clique(object):
             instances = ls(
                 "//sys/discovery_servers/{}/orchid/discovery_server/chyt/{}/@members"
                 .format(discovery_server, group_id),
-                attributes=["host", "http_port", "monitoring_port", "job_cookie", "pid", "clique_id"],
+                attributes=["host", "http_port", "tcp_port", "monitoring_port", "job_cookie", "pid", "clique_id"],
                 verbose=False,
             )
             return [

@@ -75,6 +75,7 @@ IClusterNodePtr CreateClusterNode(
     TClusterNodeName name,
     int cookie,
     const DB::Settings& settings,
+    const std::string& clusterSecret,
     bool isLocal)
 {
     if (!name.Host.empty() && name.Host.front() == '[' && name.Host.back() == ']') {
@@ -97,8 +98,8 @@ IClusterNodePtr CreateClusterNode(
         "notchunked" /*proto_send_chunked*/,
         "notchunked" /*proto_recv_chunked*/,
         "" /*quota_key*/,
-        "" /*cluster*/,
-        "" /*cluster_secret*/,
+        InternalClusterName,
+        clusterSecret,
         "server" /*client_name*/,
         Protocol::Compression::Enable,
         Protocol::Secure::Disable));

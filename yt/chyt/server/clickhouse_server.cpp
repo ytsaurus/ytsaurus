@@ -117,6 +117,22 @@ private:
         bool allowNoPassword,
         bool allowPlaintextPassword) const override
     {
+        // This is the session's interface, assigned by TCPHandler, not the
+        // ClientInfo supplied in a query packet. Throw instead of falling back
+        // to another access storage (including users from the configuration).
+        if (clientInfo.interface == DB::ClientInfo::Interface::TCP) {
+            THROW_ERROR_EXCEPTION("Direct native TCP authentication is disabled; use authenticated CHYT entry points");
+        }
+
+        if (clientInfo.interface == DB::ClientInfo::Interface::TCP_INTERSERVER) {
+            // TCPHandler supplies these credentials only after checking the
+            // cluster secret. Prepare users before ClickHouse authorization.
+            if (!dynamic_cast<const DB::AlwaysAllowCredentials*>(&credentials)) {
+                THROW_ERROR_EXCEPTION("Native interserver authentication is required");
+            }
+            Host_->PrepareClickHouseUser(credentials.getUserName());
+        }
+
         if (clientInfo.interface == DB::ClientInfo::Interface::HTTP) {
             if (Host_->GetConfig()->EnableHttpTvmAuthentication) {
                 ValidateServiceTicket(clientInfo);
@@ -356,6 +372,24 @@ private:
         accessControl.addStorage(std::move(accessStorage));
 
         ServerContext_->setUsersConfig(ConvertToPocoConfig(ConvertToNode(Config_->Users)));
+
+        // Discovery supplies the actual peers. This empty cluster is used only
+        // by TCPHandler to resolve the secret for incoming interserver queries.
+        const std::string emptyPassword;
+        DB::ClusterConnectionParameters clusterParameters{
+            .username = InternalRemoteUserName,
+            .password = emptyPassword,
+            .clickhouse_port = 0,
+            .treat_local_as_remote = true,
+            .treat_local_port_as_remote = false,
+            .cluster_name = InternalClusterName,
+            .cluster_secret = Host_->GetClusterSecret(),
+        };
+        ServerContext_->setClustersConfig(LayeredConfig_);
+        ServerContext_->setCluster(InternalClusterName, std::make_shared<DB::Cluster>(
+            ServerContext_->getSettingsRef(),
+            std::vector<std::vector<std::string>>{},
+            clusterParameters));
 
         Host_->SetContext(ServerContext_);
         // NB: There is a weird dependency between THost and TClickHouseServer initializations.

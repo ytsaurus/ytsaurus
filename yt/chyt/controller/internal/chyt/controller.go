@@ -3,6 +3,8 @@ package chyt
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"maps"
 	"math"
@@ -418,6 +420,14 @@ func (c *Controller) Prepare(ctx context.Context, oplet *strawberry.Oplet) (*str
 	for secret, value := range c.secrets {
 		oplet.SetSecret(secret, value)
 	}
+
+	// A new operation gets a new secret shared by all its jobs. Generate it after
+	// configurable secrets so they cannot override interserver authentication.
+	var clusterSecret [32]byte
+	if _, err := rand.Read(clusterSecret[:]); err != nil {
+		return nil, fmt.Errorf("generate CHYT cluster secret: %w", err)
+	}
+	oplet.SetSecret("CHYT_CLUSTER_SECRET", hex.EncodeToString(clusterSecret[:]))
 
 	// Prepare runtime stuff if need: stderr/core-table, etc.
 	if speclet.EnableRuntimeDataOrDefault(c.config.EnableRuntimeDataOrDefault()) {

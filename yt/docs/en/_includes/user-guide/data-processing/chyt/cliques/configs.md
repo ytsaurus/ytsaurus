@@ -2,6 +2,15 @@
 
 This article describes clique [options](#options) and how to manage them: how to view and change the configuration via Cypress, CLI, or web interface. The article will be useful for anyone who wants to configure a clique or change its behavior.
 
+## Native interserver authentication
+
+CHYT instances in one clique authenticate native TCP queries using a shared ClickHouse cluster secret. The controller generates a new random secret for each operation and passes it to all jobs through `secure_vault/CHYT_CLUSTER_SECRET`. A restarted job uses the same operation secret; restarting the operation rotates it. The Python clique launcher also generates this secret automatically.
+
+When upgrading, update the CHYT controller before restarting cliques with the new CHYT server. Custom launchers must supply the same cryptographically random secret to all jobs of an operation through `YT_SECURE_VAULT_CHYT_CLUSTER_SECRET` (at least 32 bytes). Without it, the server refuses to start. Keep the secret out of speclets, discovery attributes and ordinary configuration files.
+
+Ordinary ClickHouse native TCP clients are rejected. Use the supported HTTP or YT RPC entry points. The interserver secret authenticates queries and their originating users. It does not encrypt native TCP traffic.
+
+
 ## Speclet { #speclet }
 
 A clique’s configuration is described by a single [YSON document](../../../../../user-guide/storage/yson-docs.md), called a *speclet*.
