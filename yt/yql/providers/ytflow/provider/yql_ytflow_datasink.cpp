@@ -119,6 +119,7 @@ public:
 
     void GetRequiredChildren(const TExprNode& node, TExprNode::TListType& children) override {
         if (auto persistentSink = TMaybeNode<TYtflowPersistentSink>(&node)) {
+            children.push_back(persistentSink.Cast().World().Ptr());
             children.push_back(persistentSink.Cast().Output().Ptr());
             return;
         }

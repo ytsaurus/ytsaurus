@@ -13,8 +13,6 @@
 
 #include <yt/yql/providers/ytflow/expr_nodes/yql_ytflow_expr_nodes.h>
 
-#include <memory>
-
 namespace NYql {
 
 using namespace NNodes;
@@ -70,7 +68,7 @@ public:
         AddHandler({TYtflowOutput::CallableName()}, RequireFirst(), Pass());
         AddHandler(
             {TYtflowPersistentSink::CallableName()},
-            RequireAllOf({TYtflowPersistentSink::idx_Output}),
+            RequireAllOf({TYtflowPersistentSink::idx_World, TYtflowPersistentSink::idx_Output}),
             Pass());
         AddHandler(
             {
@@ -159,7 +157,8 @@ private:
         auto options = IYtflowGateway::TRunOptions()
             .SessionId(State->SessionId)
             .PublicId(State->Types->TranslateOperationId(node->UniqueId()))
-            .Config(std::make_shared<const TYtflowSettings>(*State->Configuration))
+            .Config(State->Configuration->Snapshot())
+            .VersionedConfig(State->Configuration)
             .Types(State->Types)
             .UserDataBlocks(std::move(files));
 
