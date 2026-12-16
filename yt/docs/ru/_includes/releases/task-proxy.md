@@ -8,6 +8,61 @@
 
 **Релизы:**
 
+{% cut "**0.7.1**" %}
+
+**Дата релиза:** 2026-12-04
+
+
+**Страница релиза:** [0.7.1](https://github.com/ytsaurus/ytsaurus-task-proxy/releases/tag/release/0.7.1)
+
+
+**Helm-чарт:** [0.7.1](https://github.com/orgs/ytsaurus/packages/container/task-proxy-chart/1699057489?tag=0.7.1)
+
+
+#### YTsaurus Task-прокси 0.7.1
+
+В этом релизе обновлены инструменты Go и зависимости сервера для устранения уязвимостей.
+
+- Сервер собирается с помощью Go `1.27.4`. В модуле Go минимальной версией Go теперь указана `1.26.0`.
+- gRPC обновлён до версии `1.83.2`. Также обновлены зависимости `golang.org/x`, зависимости управляющего компонента Envoy на Go и Protobuf.
+
+[Обновление зависимостей и инструментов (#21)](https://github.com/ytsaurus/ytsaurus-task-proxy/pull/21) · [Полный список изменений](https://github.com/ytsaurus/ytsaurus-task-proxy/compare/release/0.7.0...release/0.7.1)
+
+
+{% endcut %}
+
+
+{% cut "**0.7.0**" %}
+
+**Дата релиза:** 2026-12-04
+
+
+**Страница релиза:** [0.7.0](https://github.com/ytsaurus/ytsaurus-task-proxy/releases/tag/release/0.7.0)
+
+
+**Helm-чарт:** [0.7.0](https://github.com/orgs/ytsaurus/packages/container/task-proxy-chart/1697605742?tag=0.7.0)
+
+
+#### YTsaurus Task-прокси 0.7.0
+
+#### Что изменилось
+
+- Задайте предельное время всей проверки авторизации Envoy с помощью `timeouts.authCheckTimeout` (по умолчанию `800ms`). Для каждого лёгкого вызова SDK YTsaurus, включая повторные попытки, задайте таймаут с помощью `timeouts.ytLightRequestTimeout` (по умолчанию `10s`). Значения по умолчанию применяются и при обновлении с помощью `helm upgrade --reuse-values`.
+- Метрики запросов на авторизацию по пользователям по умолчанию отключены. Чтобы включить их, используйте `monitoring.userRequestMetricsEnabled`. Счётчик `yt_task_proxy_user_requests_total` учитывает запросы с подтверждённым логином YTsaurus и группирует их по статусу кеша и результату авторизации, включая отказы. По умолчанию неактивные временные ряды удаляются через 24 часа. Чтобы ограничить число отслеживаемых логинов на реплику, задайте `monitoring.userRequestMaxUsers`. Пока лимит исчерпан, запросы с других логинов учитываются в счётчике `yt_task_proxy_user_requests_overflow_total`.
+
+#### Рекомендации по обновлению
+
+- Если задан параметр `monitoring.enabled`, ServiceMonitor или VMServiceScrape из чарта теперь собирает метрики с внутреннего сервиса `<release>-metrics` типа ClusterIP. Для выбора имени Helm-релиза используйте метку Prometheus `job`. Обновите собственные цели сбора метрик и запросы, которые используют прежнюю метку `service`.
+- Перед включением метрик по пользователям разрешите прямой доступ к порту `9102` пода только доверенным сборщикам метрик и ограничьте доступ к системе мониторинга. На этом порту сервис выдаёт логины YTsaurus и принимает запросы без аутентификации.
+
+[Полный список изменений](https://github.com/ytsaurus/ytsaurus-task-proxy/compare/release/0.6.0...release/0.7.0)
+
+[Таймауты авторизации (#17)](https://github.com/ytsaurus/ytsaurus-task-proxy/pull/17) · [Метрики по пользователям (#20)](https://github.com/ytsaurus/ytsaurus-task-proxy/pull/20)
+
+
+{% endcut %}
+
+
 {% cut "**0.6.0**" %}
 
 **Дата релиза:** 2026-10-13
