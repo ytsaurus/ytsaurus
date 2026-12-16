@@ -57,6 +57,23 @@ def get_dashboards_meta():
 
 DASHBOARDS_META = get_dashboards_meta()
 
+# Keep in sync with CUSTOM_FLOW_DASHBOARDS in the YT UI flow-dashboards-config.ts.
+YT_UI_DASHBOARD_TABS = {
+    "general",
+    "diagnostics",
+    "event-time",
+    "controller",
+    "worker",
+    "computation",
+    "key-visitor",
+    "one-worker",
+    "message-transfering",
+    "state-cache",
+    "companion-manager",
+    "distributed-throttler",
+    "failed-messages",
+}
+
 
 def build_dashboard_links(dashboard_short_name: str):
     assert dashboard_short_name in DASHBOARDS_META, f"Unknown dashboard {dashboard_short_name}"
@@ -148,6 +165,7 @@ def build_versions(worker_host_aggr: bool = True, backend: str = "monitoring"):
     description_rows = ["&#128196; [Diagnosis and problem solving documentation](https://yt.yandex-team.ru/docs/flow/release/problems)"] + [
         f"&#128200; [{dashboard_meta.title} dashboard]({url(dashboard_meta.name)})"
         for dashboard_meta in DASHBOARDS_META.values()
+        if backend != "monitoring" or dashboard_meta.short_name not in YT_UI_DASHBOARD_TABS
     ]
     description_text = "\n".join(description_rows)
 
