@@ -8,6 +8,8 @@
 
 #include <library/cpp/yt/yson_string/public.h>
 
+#include <util/digest/multi.h>
+
 namespace NYT::NQueueClient {
 
 using namespace NYPath;
@@ -173,11 +175,11 @@ IAttributeDictionaryPtr MakeConsumerAttributes(const std::string& cluster, const
 size_t THash<NYT::NQueueClient::TTablePath>::operator()(
     const NYT::NQueueClient::TTablePath& path) const
 {
-    return ComputeHash(ToString(path));
+    return MultiHash(path.GetPath(), *path.GetCluster());
 }
 
 size_t THash<NYT::NQueueClient::TGenericObjectReference>::operator()(
     const NYT::NQueueClient::TGenericObjectReference& path) const
 {
-    return ComputeHash(ToString(path));
+    return MultiHash(path.GetPath(), *path.GetCluster(), path.GetQueueConsumerName().value_or(""));
 }
