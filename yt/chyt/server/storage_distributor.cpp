@@ -526,9 +526,10 @@ private:
     bool SuitableForPullInputSpecsMode() const
     {
         YT_VERIFY(QueryAnalyzer_);
-        // In the case of a right or full join, we need to filter the joined query by the sort key,
-        // which is not possible when pulling input specs.
-        return StorageContext_->Settings->Execution->EnableInputSpecsPulling && !QueryAnalyzer_->HasRightOrFullJoin();
+        // Join sort-key bounds require the complete input specification.
+        return StorageContext_->Settings->Execution->EnableInputSpecsPulling &&
+            !QueryAnalyzer_->HasRightOrFullJoin() &&
+            !QueryAnalyzer_->ShouldFilterJoinedSubqueryBySortKey();
     }
 
     void PrepareInput()

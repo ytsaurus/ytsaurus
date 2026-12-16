@@ -130,6 +130,7 @@ public:
     bool NeedOnlyDistinct() const;
 
     bool IsJoinedByKeyColumns() const;
+    bool ShouldFilterJoinedSubqueryBySortKey() const;
 
 private:
     const TStorageContext* StorageContext_;
