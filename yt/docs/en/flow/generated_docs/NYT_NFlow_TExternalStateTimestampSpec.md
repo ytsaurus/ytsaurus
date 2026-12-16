@@ -3,7 +3,7 @@
 <!-- Before using doc generation tool check readme: yt/yt/flow/yandex/tools/generate_yson_struct_doc/README.md -->
 Source: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/library/cpp/common/spec.h)
 
-Specifies how to read an external state timestamp.
+`GetTimestamp()` and `SetTimestamp()` read and update the column named by `column` or the corresponding profile field. Flow stores no separate copy of the timestamp. On reads, Flow converts the value to whole Unix seconds. On writes, it converts seconds to the units specified by `format`.
 
 #|
 || **Parameter** | **Description** ||
