@@ -2036,7 +2036,7 @@ TTabletLookupSession<TPipeline>::TTabletLookupSession(
         counters->UnmergedRowCount.Increment(DataStatistics_.row_count());
         counters->UnmergedDataWeight.Increment(DataStatistics_.data_weight());
         counters->DecompressionCpuTime.Add(DecompressionStatistics_.GetTotalDuration());
-        if (auto errorOrOK = ResultPromise_.TryGet(); !errorOrOK || !errorOrOK->IsOK()) {
+        if (!ResultPromise_.IsSetOK()) {
             counters->WastedUnmergedDataWeight.Increment(DataStatistics_.data_weight());
         }
     })
@@ -2395,7 +2395,7 @@ bool TTabletLookupSession<TPipeline>::DoLookupInCurrentPartition()
                         auto future = session.GetReadyEvent();
                         // TODO(akozhikhov): Proper block fetcher:
                         // make scenario of empty batch and set future here impossible.
-                        if (!future.IsSet() || !future.GetOrCrash().IsOK()) {
+                        if (!future.IsSetOK()) {
                             // NB: In case of error AllSucceeded below will terminate this session
                             // and cancel its other block fetchers.
                             futures.push_back(std::move(future));

@@ -191,8 +191,8 @@ TQuery LookupQuery(
             queryId)
             .With(error);
     }
-    bool isActive = asyncActiveRecord.IsSet() && asyncActiveRecord.GetOrCrash().IsOK();
-    bool isFinished = asyncFinishedRecord.IsSet() && asyncFinishedRecord.GetOrCrash().IsOK();
+    bool isActive = asyncActiveRecord.IsSetOK();
+    bool isFinished = asyncFinishedRecord.IsSetOK();
     YT_VERIFY(isActive || isFinished);
     if (isActive && isFinished) {
         const auto& Logger = logger;

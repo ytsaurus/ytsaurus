@@ -386,7 +386,7 @@ private:
 
         for (int index = 0; index < std::ssize(Writers_); ++index) {
             auto readyEvent = WriterReadyEvents_[index];
-            if (!readyEvent.IsSet() || !readyEvent.GetOrCrash().IsOK()) {
+            if (!readyEvent.IsSetOK()) {
                 WaitFor(readyEvent)
                     .ThrowOnError();
             }

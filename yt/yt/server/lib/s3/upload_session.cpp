@@ -56,7 +56,7 @@ TFuture<void> TS3UploadSessionBase::Abort(TError error)
 bool TS3UploadSessionBase::IsUploadCompleted() const
 {
     auto completionFuture = GetCompletionFuture();
-    return completionFuture.IsSet() && completionFuture.GetOrCrash().IsOK();
+    return completionFuture.IsSetOK();
 }
 
 TFuture<void> TS3UploadSessionBase::AbortCompletedUpload()

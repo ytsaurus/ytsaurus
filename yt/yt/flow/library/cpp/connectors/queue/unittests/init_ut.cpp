@@ -632,7 +632,7 @@ TEST(TAsyncQueueSinkTest, AtMostOnceDropsEpochWhenQueueLimitIsZero)
         sink->Reconfigure(dynamicContext);
 
         auto dropped = test.Distribute(sink, "m1");
-        EXPECT_TRUE(dropped.IsSet() && dropped.GetOrCrash().IsOK());
+        EXPECT_TRUE(dropped.IsSetOK());
         sink->Sync(nullptr);
         test.StateManager->Sync();
         sink->Commit();
@@ -643,7 +643,7 @@ TEST(TAsyncQueueSinkTest, AtMostOnceDropsEpochWhenQueueLimitIsZero)
         sink->Reconfigure(dynamicContext);
 
         auto control = test.Distribute(sink, "m2");
-        EXPECT_TRUE(control.IsSet() && control.GetOrCrash().IsOK());
+        EXPECT_TRUE(control.IsSetOK());
         sink->Sync(nullptr);
         test.StateManager->Sync();
         sink->Commit();

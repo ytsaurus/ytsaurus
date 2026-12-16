@@ -49,7 +49,7 @@ public:
 
         YT_VERIFY(options.MaxRowsPerRead > 0);
 
-        if (!ReadyEvent_.IsSet() || !ReadyEvent_.GetOrCrash().IsOK()) {
+        if (!ReadyEvent_.IsSetOK()) {
             return CreateEmptyVersionedRowBatch();
         }
 
