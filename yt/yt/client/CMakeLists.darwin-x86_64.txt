@@ -221,6 +221,7 @@ target_sources(yt-yt-client PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/client/table_client/versioned_io_options.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/client/table_client/composite_compare.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/client/table_client/columnar.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/client/table_client/columnar_data_weight.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/client/table_client/record_codegen_cpp.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/client/table_client/record_helpers.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/client/tablet_client/config.cpp

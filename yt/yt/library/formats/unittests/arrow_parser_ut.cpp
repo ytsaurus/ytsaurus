@@ -1445,6 +1445,41 @@ TEST(TArrowColumnarParserTest, TemporalConversions)
     CheckColumnarParsing(schema, MakeDateArrow({0, 1}, {0, 1'000}, {0, 1'000'001}));
 }
 
+TEST(TArrowColumnarParserTest, XFAIL_OutOfRangeMillisecondDatetime)
+{
+    i64 invalidDatetime = DatetimeUpperBound + 1;
+    arrow20::TimestampBuilder builder(
+        arrow20::timestamp(arrow20::TimeUnit::MILLI),
+        arrow20::default_memory_pool());
+    Verify(builder.Append(invalidDatetime * 1'000));
+    auto array = builder.Finish().ValueOrDie();
+    auto arrowSchema = arrow20::schema({arrow20::field("value", array->type())});
+    auto data = MakeOutputFromRecordBatch(
+        arrow20::RecordBatch::Make(arrowSchema, /*num_rows*/ 1, {array}));
+    auto schema = New<TTableSchema>(std::vector{
+        TColumnSchema("value", ESimpleLogicalValueType::Datetime),
+    });
+
+    // Known bug: both parsers accept this out-of-range datetime instead of rejecting it.
+    TCollectingValueConsumer scalarConsumer(schema);
+    auto scalarParser = CreateParserForArrow(&scalarConsumer);
+    scalarParser->Read(data);
+    scalarParser->Finish();
+    ASSERT_EQ(scalarConsumer.Size(), 1);
+    EXPECT_EQ(GetUint64(scalarConsumer.GetRowValue(0, "value")), invalidDatetime);
+
+    TArrowColumnarBatchCollector columnarConsumer(schema);
+    auto columnarParser = CreateParserForArrow(&columnarConsumer, {.UseColumnarBatch = true});
+    columnarParser->Read(data);
+    columnarParser->Finish();
+    ASSERT_EQ(columnarConsumer.Batches.size(), 1u);
+    const auto& batch = columnarConsumer.Batches.front();
+    ASSERT_EQ(batch->GetRowCount(), 1);
+    auto columns = batch->MaterializeColumns();
+    ASSERT_EQ(columns.Size(), 1u);
+    EXPECT_EQ(GetUint64(ReadColumnarValue(*columns[0], /*index*/ 0)), invalidDatetime);
+}
+
 TEST(TArrowColumnarParserTest, FullWidthNumbers)
 {
     arrow20::Int64Builder signedBuilder;
@@ -1850,7 +1885,8 @@ TEST(TArrowColumnarParserTest, ZeroColumnsAndMissingWeights)
     for (const auto& schema : {
         New<TTableSchema>(std::vector<TColumnSchema>{}),
         New<TTableSchema>(std::vector{TColumnSchema("missing", EValueType::String)}),
-    }) {
+    })
+    {
         for (int rowCount : {0, 3}) {
             auto batch = arrow20::RecordBatch::Make(arrowSchema, rowCount, arrow20::ArrayVector{});
             for (bool materializeRows : {false, true}) {
@@ -1912,7 +1948,8 @@ TEST(TArrowColumnarParserTest, TemporalUnitParity)
         arrow20::TimeUnit::MILLI,
         arrow20::TimeUnit::MICRO,
         arrow20::TimeUnit::NANO,
-    }) {
+    })
+    {
         arrow20::TimestampBuilder builder(arrow20::timestamp(unit), arrow20::default_memory_pool());
         Verify(builder.Append(0));
         Verify(builder.Append(1));
@@ -1924,7 +1961,8 @@ TEST(TArrowColumnarParserTest, TemporalUnitParity)
             ESimpleLogicalValueType::Timestamp64,
             ESimpleLogicalValueType::Datetime,
             ESimpleLogicalValueType::Datetime64,
-        }) {
+        })
+        {
             CheckDirectColumnarArray(array, SimpleLogicalType(type));
         }
     }

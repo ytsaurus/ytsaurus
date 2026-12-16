@@ -45,6 +45,7 @@
 #include <yt/yt/client/signature/signature.h>
 
 #include <yt/yt/client/table_client/check_schema_compatibility.h>
+#include <yt/yt/client/table_client/columnar_data_weight.h>
 #include <yt/yt/client/table_client/helpers.h>
 #include <yt/yt/client/table_client/logical_type.h>
 #include <yt/yt/client/table_client/name_table.h>
@@ -126,6 +127,30 @@ void ValidateKeyWeight(i64 weight, const TChunkWriterConfigPtr& config, const TC
         .With("key_weight", weight)
         .With("key_weight_limit", config->MaxKeyWeight);
 }
+
+////////////////////////////////////////////////////////////////////////////////
+
+namespace {
+
+////////////////////////////////////////////////////////////////////////////////
+
+void ValidateColumnarWriteSchema(
+    const TTableSchemaPtr& schema,
+    const TChunkWriterOptionsPtr& options)
+{
+    if (!schema->IsStrict() || schema->IsSorted() || schema->HasComputedColumns() ||
+        schema->HasHunkColumns() || options->EnableSkynetSharing ||
+        options->SchemaModification != ETableSchemaModification::None ||
+        options->VersionedWriteOptions.WriteMode != EVersionedIOMode::Default ||
+        options->GetEffectiveChunkFormat(/*versioned*/ false) != EChunkFormat::TableUnversionedColumnar)
+    {
+        THROW_ERROR_EXCEPTION("Unsupported schema or mode for columnar writes");
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -336,6 +361,68 @@ protected:
         ColumnarStatistics_.Update(rows);
     }
 
+    TRange<i64> GetOrComputeColumnarRowWeights(
+        const IUnversionedColumnarRowBatchPtr& batch,
+        TRange<const IUnversionedColumnarRowBatch::TColumn*> columns,
+        std::vector<i64>* fallbackWeights)
+    {
+        auto rowCount = batch->GetRowCount();
+        if (rowCount > 0) {
+            ValidateKeyWeight(/*weight*/ 1, Config_, Options_);
+        }
+
+        if (const auto* weights = batch->FindDataWeights()) {
+            if (weights->MaxValueWeight > MaxStringValueLength) {
+                IsCompatibleWithDynamicTableConstraints_ = false;
+            }
+            return weights->RowWeights;
+        }
+
+        fallbackWeights->assign(rowCount, 1);
+        auto weights = TMutableRange(*fallbackWeights);
+        for (const auto* column : columns) {
+            i64 maxWeight;
+            AccumulateColumnarDataWeights(*column, weights, &maxWeight);
+            if (maxWeight > MaxStringValueLength) {
+                IsCompatibleWithDynamicTableConstraints_ = false;
+            }
+        }
+        return weights;
+    }
+
+    TColumnarStatisticsAccumulator CreateColumnarStatisticsAccumulator()
+    {
+        return TColumnarStatisticsAccumulator(&ColumnarStatistics_);
+    }
+
+    void EmitColumnarSamples(
+        TRange<const IUnversionedColumnarRowBatch::TColumn*> columns,
+        int rowCount)
+    {
+        if (rowCount == 0) {
+            return;
+        }
+        TUnversionedRowBuilder builder(columns.Size());
+        auto makeSample = [&] (int rowIndex) -> TUnversionedRow {
+            builder.Reset();
+            for (const auto* column : columns) {
+                builder.AddValue(ReadColumnarValue(*column, rowIndex));
+            }
+            return builder.GetRow();
+        };
+        for (int rowIndex = 0; rowIndex < rowCount; ++rowIndex) {
+            if (RandomGenerator_.Generate<ui64>() < SamplingThreshold_) {
+                EmitSample(makeSample(rowIndex));
+            }
+        }
+        if (SamplesExtSize_ == 0 && !Sample_) {
+            Sample_ = TUnversionedOwningRow(makeSample(0));
+        }
+        if (SamplesExtSize_ > 0 && Sample_) {
+            Sample_ = TUnversionedOwningRow();
+        }
+    }
+
     virtual void PrepareChunkMeta()
     {
         auto& miscExt = EncodingChunkWriter_->MiscExt();
@@ -457,6 +544,11 @@ protected:
             }
             weight += valueWeight;
         }
+        return UpdateDataWeight(weight);
+    }
+
+    i64 UpdateDataWeight(i64 weight)
+    {
         ValidateRowWeight(weight, Config_, Options_);
 
         if (weight > MaxClientVersionedRowDataWeight) {
@@ -648,6 +740,7 @@ private:
 
 class TColumnUnversionedChunkWriter
     : public TUnversionedChunkWriterBase
+    , public IColumnarUnversionedWriter
 {
 public:
     TColumnUnversionedChunkWriter(
@@ -725,6 +818,34 @@ public:
         YT_VERIFY(BlockWriters_.size() > 0);
     }
 
+    bool Write(IUnversionedColumnarRowBatchPtr batch) override
+    {
+        TCurrentTraceContextGuard traceGuard(TraceContext_);
+        auto columns = batch->MaterializeColumns();
+        auto rowCount = batch->GetRowCount();
+        ValidateColumnarBatch(columns, rowCount);
+        auto statistics = CreateColumnarStatisticsAccumulator();
+        std::vector<i64> fallbackWeights;
+        auto weights = GetOrComputeColumnarRowWeights(batch, columns, &fallbackWeights);
+
+        int startIndex = 0;
+        while (startIndex < rowCount) {
+            i64 weight = 0;
+            int endIndex = startIndex;
+            while (endIndex < rowCount && weight < DataToBlockFlush_) {
+                weight += UpdateDataWeight(weights[endIndex++]);
+            }
+
+            WriteColumnarRange(columns, startIndex, endIndex - startIndex, &statistics);
+            RowCount_.fetch_add(endIndex - startIndex, std::memory_order::relaxed);
+            startIndex = endIndex;
+            TryFlushBlock(TUnversionedRow());
+        }
+        statistics.Finish(rowCount);
+        EmitColumnarSamples(columns, rowCount);
+        return EncodingChunkWriter_->IsReady();
+    }
+
     bool Write(TRange<TUnversionedRow> rows) override
     {
         TCurrentTraceContextGuard traceGuard(TraceContext_);
@@ -778,6 +899,60 @@ private:
     std::vector<std::unique_ptr<IValueColumnWriter>> ValueColumnWriters_;
 
     i64 DataToBlockFlush_;
+
+    void ValidateColumnarBatch(
+        TRange<const IUnversionedColumnarRowBatch::TColumn*> columns,
+        int rowCount) const
+    {
+        ValidateColumnarWriteSchema(Schema_, Options_);
+        YT_VERIFY(rowCount >= 0);
+        YT_VERIFY(std::ssize(columns) == Schema_->GetColumnCount());
+        for (int columnIndex = 0; columnIndex < std::ssize(columns); ++columnIndex) {
+            YT_VERIFY(columns[columnIndex]);
+            YT_VERIFY(columns[columnIndex]->Id == columnIndex);
+            ValidateColumnForWrite(*columns[columnIndex], rowCount);
+        }
+    }
+
+    void WriteColumnarRange(
+        TRange<const IUnversionedColumnarRowBatch::TColumn*> columns,
+        i64 startIndex,
+        i64 valueCount,
+        TColumnarStatisticsAccumulator* statistics)
+    {
+        if (columns.Empty()) {
+            // The constructor creates a schemaless writer for an empty strict schema.
+            // Write empty rows to it so the chunk retains its row count.
+            YT_VERIFY(ValueColumnWriters_.size() == 1);
+            ValueColumnWriters_.front()->WriteColumnarValues(
+                IUnversionedColumnarRowBatch::TColumn{},
+                startIndex,
+                valueCount,
+                [] (TUnversionedValue) { YT_ABORT(); });
+            return;
+        }
+
+        const auto& schemaColumns = Schema_->Columns();
+        auto validateAnyIsValidYson = Options_->ValidateAnyIsValidYson;
+        for (int columnIndex = 0; columnIndex < std::ssize(columns); ++columnIndex) {
+            const auto& columnSchema = schemaColumns[columnIndex];
+            auto onValue = [&] (TUnversionedValue value) {
+                ValidateStaticValue(value);
+                ValidateValueType(
+                    value,
+                    columnSchema,
+                    /*typeAnyAcceptsAllValues*/ true,
+                    /*ignoreRequired*/ false,
+                    validateAnyIsValidYson);
+                statistics->Update(value);
+            };
+            ValueColumnWriters_[columnIndex]->WriteColumnarValues(
+                *columns[columnIndex],
+                startIndex,
+                valueCount,
+                onValue);
+        }
+    }
 
     EChunkFormat GetChunkFormat() const override
     {
@@ -1024,6 +1199,92 @@ DEFINE_REFCOUNTED_TYPE(TPartitionChunkWriter)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TReorderedColumnarRowBatch
+    : public IUnversionedColumnarRowBatch
+{
+public:
+    TReorderedColumnarRowBatch(
+        IUnversionedColumnarRowBatchPtr input,
+        const TTableSchemaPtr& schema,
+        TRange<const TColumn*> orderedColumns,
+        bool castAnyToComposite,
+        bool castCompositeToAny)
+        : Input_(std::move(input))
+        , Columns_(orderedColumns.size())
+        , Dictionaries_(orderedColumns.size())
+    {
+        ColumnPointers_.reserve(orderedColumns.size());
+
+        for (int index = 0; index < std::ssize(Columns_); ++index) {
+            auto& column = Columns_[index];
+            const auto& columnSchema = schema->Columns()[index];
+            if (orderedColumns[index]) {
+                column = *orderedColumns[index];
+                auto type = GetWireType(column.Type);
+                if ((castAnyToComposite && type == EValueType::Any &&
+                     IsV3Composite(columnSchema.LogicalType())) ||
+                    (castCompositeToAny && type == EValueType::Composite &&
+                     columnSchema.GetWireType() == EValueType::Any))
+                {
+                    column.Type = columnSchema.LogicalType();
+                    if (column.Dictionary) {
+                        Dictionaries_[index] = *column.Dictionary->ValueColumn;
+                        Dictionaries_[index].Type = column.Type;
+                        column.Dictionary->ValueColumn = &Dictionaries_[index];
+                    }
+                }
+            } else {
+                column.StartIndex = 0;
+                column.ValueCount = Input_->GetRowCount();
+                column.Type = columnSchema.LogicalType();
+            }
+            column.Id = index;
+            ColumnPointers_.push_back(&column);
+        }
+    }
+
+    int GetRowCount() const override
+    {
+        return Input_->GetRowCount();
+    }
+
+    const TRowBatchDataWeights* FindDataWeights() const override
+    {
+        return Input_->FindDataWeights();
+    }
+
+    TRange<const TColumn*> MaterializeColumns() override
+    {
+        return ColumnPointers_;
+    }
+
+    TSharedRange<TUnversionedRow> MaterializeRows() override
+    {
+        THROW_ERROR_EXCEPTION("Reordered columnar batches cannot be materialized as rows");
+    }
+
+    TRange<TDictionaryId> GetRetiringDictionaryIds() const override
+    {
+        return Input_->GetRetiringDictionaryIds();
+    }
+
+private:
+    const IUnversionedColumnarRowBatchPtr Input_;
+    std::vector<TColumn> Columns_;
+    std::vector<TColumn> Dictionaries_;
+    std::vector<const TColumn*> ColumnPointers_;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct TSchemalessChunkWriterTag {};
 
 class TSchemalessMultiChunkWriterBase
@@ -1142,6 +1403,46 @@ protected:
     void ResetIdMapping()
     {
         IdMapping_.clear();
+    }
+
+    // Even schema-ordered Arrow batches use consumer name-table IDs and may omit columns.
+    // Map IDs through stable names to chunk-schema order; the wrapper fills missing columns
+    // with nulls and applies the enabled Any/Composite casts.
+    IUnversionedColumnarRowBatchPtr ReorderColumns(IUnversionedColumnarRowBatchPtr batch)
+    {
+        ValidateColumnarWriteSchema(Schema_, Options_);
+        if (Options_->ComputeDigest) {
+            THROW_ERROR_EXCEPTION("Row digests are not supported for columnar writes");
+        }
+        ValidateColumnCount(Schema_->GetColumnCount());
+
+        auto rowCount = batch->GetRowCount();
+        YT_VERIFY(rowCount >= 0);
+
+        std::vector<const IUnversionedColumnarRowBatch::TColumn*> ordered(
+            Schema_->GetColumnCount());
+        for (const auto* column : batch->MaterializeColumns()) {
+            YT_VERIFY(column);
+            ValidateColumnForWrite(*column, rowCount);
+            const auto& name = NameTable_->GetNameOrThrow(column->Id);
+            auto stableName = Schema_->GetNameMapping().NameToStableName(name);
+            auto id = GetChunkNameTable()->GetIdOrRegisterName(stableName.Underlying());
+            if (id >= std::ssize(ordered)) {
+                THROW_ERROR_EXCEPTION("Unknown column in strict schema")
+                    .With("column", name);
+            }
+            if (ordered[id]) {
+                THROW_ERROR_EXCEPTION("Duplicate column in columnar batch")
+                    .With("column", name);
+            }
+            ordered[id] = column;
+        }
+        return New<TReorderedColumnarRowBatch>(
+            std::move(batch),
+            Schema_,
+            ordered,
+            Options_->CastAnyToComposite,
+            Options_->CastCompositeToAny);
     }
 
     std::vector<TUnversionedRow> ReorderAndValidateRows(TRange<TUnversionedRow> rows)
@@ -1768,9 +2069,15 @@ public:
         if (!Error_.IsOK()) {
             return false;
         }
+        YT_VERIFY(!SwitchingSession_.load());
+
         try {
-            auto rows = batch->MaterializeRows();
-            return Write(TRange<TUnversionedRow>(rows.Begin(), rows.Size()));
+            auto reorderedBatch = ReorderColumns(std::move(batch));
+            auto* columnarWriter = VerifyDynamicCast<IColumnarUnversionedWriter*>(
+                CurrentWriter_.Get());
+            bool readyForMore = columnarWriter->Write(std::move(reorderedBatch));
+            bool switched = TrySwitchSession();
+            return readyForMore && !switched;
         } catch (const std::exception& ex) {
             Error_ = TError(ex);
             return false;

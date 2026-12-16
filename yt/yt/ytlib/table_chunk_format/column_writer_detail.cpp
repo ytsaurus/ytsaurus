@@ -30,6 +30,15 @@ TColumnWriterBase::TColumnWriterBase(
     BlockWriter_->RegisterColumnWriter(this);
 }
 
+void TColumnWriterBase::WriteColumnarValues(
+    const IUnversionedColumnarRowBatch::TColumn& /*column*/,
+    i64 /*startIndex*/,
+    i64 /*valueCount*/,
+    TFunctionRef<void(TUnversionedValue)> /*onValue*/)
+{
+    THROW_ERROR_EXCEPTION("Columnar input is not supported by this column writer");
+}
+
 TSharedRef TColumnWriterBase::FinishBlock(int blockIndex)
 {
     FinishCurrentSegment();
