@@ -149,7 +149,7 @@ Process function в компаньоне может брать в `Init` HTTP-к
 
 ### Подключение ресурсов companion {#companion-resources}
 
-Ресурс создаётся в процессе-компаньоне. Воркер или контроллер хранит прокси ресурса и передаёт ему команды жизненного цикла. API ресурсов описаны для [Python](../../../flow/python/resources.md), [Java и Kotlin](../../../flow/java/resources.md) и [C++](../../../flow/cpp/companion.md#resources-and-http).
+Ресурс создаётся в процессе-компаньоне. Воркер или контроллер хранит прокси ресурса и передаёт ему команды жизненного цикла. API ресурсов описаны для [Go](../../../flow/go/computation.md#companion-resources), [Python](../../../flow/python/resources.md), [Java и Kotlin](../../../flow/java/resources.md) и [C++](../../../flow/cpp/companion.md#resources-and-http).
 
 Три имени выполняют разные задачи:
 
@@ -169,7 +169,7 @@ Process function в компаньоне может брать в `Init` HTTP-к
 1. В `required_resource_ids` компьютейшена укажите флаги `worker` и `controller` для ресурса, размещённого в компаньоне. Они определяют, где загружается ресурс, и по умолчанию равны `%true`. Если компьютейшен работает в компаньоне воркера, добавьте также требование менеджера на воркере под псевдонимом `CompanionManager`. Пользовательский код обращается к размещённому ресурсу по его псевдониму.
 1. Динамические параметры ресурса задайте в `dynamic_spec.resources.<resource_id>.parameters`. Flow передаёт обновления методам жизненного цикла. При изменении статической конфигурации соблюдайте [правила настройки пайплайна](../../../flow/devops/vanilla/releases.md#release-and-configure-basic-rules).
 
-См. поддерживаемые спецификации [Python]({{source-root}}/yt/yt/flow/tests/companion/resource/python/pipeline.yson), [JVM]({{source-root}}/yt/yt/flow/tests/companion/resource/java/companion/src/main/resources/pipeline.yson) и [C++]({{source-root}}/yt/yt/flow/tests/companion/resource/cpp/pipeline.yson). В них различаются идентификатор ресурса `greeting`, псевдоним компьютейшена `greeting_view` и локальный псевдоним зависимости `dependency`.
+См. поддерживаемые спецификации [Go]({{source-root}}/yt/yt/flow/tests/companion/resource/go/pipeline/pipeline.yson), [Python]({{source-root}}/yt/yt/flow/tests/companion/resource/python/pipeline.yson), [JVM]({{source-root}}/yt/yt/flow/tests/companion/resource/java/companion/src/main/resources/pipeline.yson) и [C++]({{source-root}}/yt/yt/flow/tests/companion/resource/cpp/pipeline.yson). В них различаются идентификатор ресурса `greeting`, псевдоним компьютейшена `greeting_view` и локальный псевдоним зависимости `dependency`.
 
 #### Инициализация и восстановление {#companion-resource-failures}
 

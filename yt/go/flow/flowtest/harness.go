@@ -46,6 +46,10 @@ type Options struct {
 	Parameters map[string]any
 
 	DynamicParameters map[string]any
+
+	// Resources contains companion-hosted resources by the alias the
+	// computation reads them under via Runtime.GetResource.
+	Resources map[string]flow.Resource
 }
 
 // Harness runs one computation and preserves state between batches.
@@ -58,6 +62,7 @@ type Harness struct {
 	streams   map[string]flow.Schema
 	external  map[string]flow.Schema
 	joined    map[string]flow.Schema
+	resources map[string]flow.Resource
 
 	watermarks       map[string]uint64
 	systemWatermarks map[string]uint64
@@ -83,6 +88,7 @@ func New(tb testing.TB, computation *flow.Computation, opts Options) *Harness {
 		streams:          maps.Clone(opts.Streams),
 		external:         maps.Clone(opts.ExternalStates),
 		joined:           maps.Clone(opts.JoinedExternalStates),
+		resources:        maps.Clone(opts.Resources),
 		watermarks:       map[string]uint64{},
 		systemWatermarks: map[string]uint64{},
 		internalStates:   map[string]*stateStore[flow.InternalState]{},
@@ -326,6 +332,7 @@ func (h *Harness) process(inputs []flow.Input) (*Response, error) {
 	batch := h.batch(inputs)
 
 	runtime := flow.NewRequestRuntime(h.job)
+	runtime.SetResources(h.resources)
 	for _, streamID := range slices.Sorted(maps.Keys(h.watermarks)) {
 		runtime.SetWatermark(streamID, h.watermarks[streamID])
 	}

@@ -358,6 +358,7 @@ close(results)
 | Метод | Описание |
 | --- | --- |
 | `rt.MessageBuilder(streamID)` | Создать `MessageBuilder` для указанного output-[стрима](../../flow/concepts/glossary.md#stream-and-computation) |
+| `rt.GetResource(alias)` | [Ресурс компаньона](#companion-resources) по псевдониму или идентификатору |
 | `rt.Parameters()` | Параметры компьютейшена из статической спеки |
 | `rt.DynamicParameters()` | Параметры компьютейшена из динамической спеки |
 | `rt.KeySchema()` | Схема [ключа](../../flow/concepts/glossary.md#key), по которому сгруппирован батч |
@@ -535,14 +536,28 @@ out.AddMessage(keyedMessage, flow.AddMessageOptions{
 
 Задайте `parameters.process_batch_timeout`, чтобы настроить [таймаут батча](../concepts/companion.md#timeouts) независимо от таймаута служебных запросов `parameters.timeout`.
 
-Параметр `resource_class_name` указывает на класс ресурса, который будет осуществлять запуск компаньона.
-В случае Go-компаньона `resource_class_name` всегда должен быть `NYT::NFlow::NCompanion::TCompanionManager`.
+Для запуска Go-компаньона укажите в поле `resource_class_name` менеджера значение `NYT::NFlow::NCompanion::TCompanionManager`.
 
 Процесс компаньона описывается параметром `entrypoint` (`executable`, `args`, `env`); воркер сам запускает компаньон и следит за его жизненным циклом. При [запуске пайплайна с хоста](getting-started.md#launch) через `pipeline.Run()` заполнять `entrypoint` вручную не нужно: Go-бинарь сам прописывает `entrypoint = {"executable" = "./go_companion"}`, а `flow_server` доставляет бинарь в джобу под этим именем.
 
 Параметр `companion_process_count` Go-компаньоном принимается и валидируется, но ничего не задаёт: пре-форк нужен Python из-за GIL, а Go-компаньон обслуживает запросы конкурентно горутинами. Подробнее — [Параллелизм компаньона](getting-started.md#companion-process-count).
 
 Подробнее про спеку в разделе [Spec, DynamicSpec и Config](../../flow/concepts/spec.md).
+
+## Ресурсы компаньона {#companion-resources}
+
+Если нескольким джобам нужен один словарь или пул соединений, разместите его в процессе Go-компаньона. Экземпляр общий для джобов процесса, поэтому он должен поддерживать одновременные обращения из разных горутин.
+
+1. Реализуйте `flow.Resource` с методом `Load(context.Context, *flow.ResourceContext) error`. В `ResourceContext` доступны идентификатор ресурса `ResourceID`, статические и динамические параметры (`Parameters` и `DynamicParameters`) и зависимости по локальным псевдонимам (`Dependencies`).
+1. До вызова `pipeline.Run()` зарегистрируйте тип: `flow.AddResource[Dictionary](pipeline)`. SDK создаёт экземпляры через `new(Dictionary)`. Имя реализации состоит из пути пакета и имени типа, например `main.Dictionary`. Чтобы задать имя и фабрику явно, вызовите `pipeline.AddResource("Dictionary", func() flow.Resource { return &Dictionary{} })`. Фабрика должна при каждом вызове возвращать новый экземпляр. Предыдущий экземпляр может ещё использоваться в батче, и SDK вызовет для него `Unload` отдельно.
+1. [Подключите ресурс в спецификации](../concepts/companion.md#companion-resources). В `parameters.companion_resource_class` укажите зарегистрированное имя. Go-компаньон запускается только на воркере. В `required_resource_ids` каждого компьютейшена задайте `worker = %true` и `controller = %false` для Go-ресурса, его менеджера и всех ресурсов, которые прямо или косвенно зависят от них. Флаги в `dependencies` не ограничивают загрузку на контроллере.
+1. В обработчике получите ресурс по псевдониму из `required_resource_ids`, например `dict, err := flow.UseResource[*Dictionary](rt, "dict")`. Если псевдонима нет, используйте идентификатор ресурса. Проверяйте ошибку: тип может не совпасть, а для недоступного ресурса SDK возвращает ошибку, которую можно проверить через `errors.Is(err, flow.ErrResourceNotAvailable)`. Запрашивайте ресурс заново для каждого батча.
+
+Чтобы применять новые динамические параметры, реализуйте `Reconfigure(context.Context, *flow.ResourceContext) error`. Без этого метода изменение собственных динамических параметров не меняет объект. Если меняется ссылка на зависимость, SDK создаёт новый экземпляр зависимого ресурса и вызывает `Load`. Уже запущенные батчи могут обращаться к объекту во время `Reconfigure`: синхронизируйте доступ к изменяемым данным.
+
+Для освобождения внешних ресурсов реализуйте `Unload()`. SDK вызывает его после освобождения последней ссылки на выведенный из обращения экземпляр, а также при ошибке `Load`. Учитывайте, что инициализация могла завершиться частично.
+
+См. [пример с цепочкой зависимостей]({{source-root}}/yt/yt/flow/tests/companion/resource/go/pipeline/main.go) и [его спецификацию]({{source-root}}/yt/yt/flow/tests/companion/resource/go/pipeline/pipeline.yson). В тестах компьютейшена передайте готовые экземпляры по псевдонимам в `flowtest.Options.Resources`.
 
 ## См. также
 

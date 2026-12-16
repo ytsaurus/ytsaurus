@@ -150,7 +150,7 @@ To move an existing computation into a C++ companion, follow the [step-by-step g
 
 ### Companion resource wiring {#companion-resources}
 
-A companion-hosted resource is created inside the companion process. The worker or controller holds a proxy and sends lifecycle commands to it. Resource APIs are documented for [Python](../../../flow/python/resources.md), [Java and Kotlin](../../../flow/java/resources.md), and [C++](../../../flow/cpp/companion.md#resources-and-http).
+A companion-hosted resource is created inside the companion process. The worker or controller holds a proxy and sends lifecycle commands to it. Resource APIs are documented for [Go](../../../flow/go/computation.md#companion-resources), [Python](../../../flow/python/resources.md), [Java and Kotlin](../../../flow/java/resources.md), and [C++](../../../flow/cpp/companion.md#resources-and-http).
 
 Three names serve different purposes:
 
@@ -170,7 +170,7 @@ After registering the implementation in your language SDK, connect it in the spe
 1. In the computation's `required_resource_ids`, set the hosted resource's `worker` and `controller` flags to select where it loads. Both flags default to `%true`. For a computation that runs in the worker's companion, also require the manager on the worker under the alias `CompanionManager`. User code looks up the hosted resource by its alias.
 1. Put dynamic resource parameters in `dynamic_spec.resources.<resource_id>.parameters`. Flow delivers updates to the resource lifecycle; changing static configuration follows the [pipeline configuration rules](../../../flow/devops/vanilla/releases.md#release-and-configure-basic-rules).
 
-See the maintained [Python]({{source-root}}/yt/yt/flow/tests/companion/resource/python/pipeline.yson), [JVM]({{source-root}}/yt/yt/flow/tests/companion/resource/java/companion/src/main/resources/pipeline.yson) and [C++]({{source-root}}/yt/yt/flow/tests/companion/resource/cpp/pipeline.yson) specs. They distinguish the resource id `greeting`, computation alias `greeting_view`, and dependency-local alias `dependency`.
+See the maintained [Go]({{source-root}}/yt/yt/flow/tests/companion/resource/go/pipeline/pipeline.yson), [Python]({{source-root}}/yt/yt/flow/tests/companion/resource/python/pipeline.yson), [JVM]({{source-root}}/yt/yt/flow/tests/companion/resource/java/companion/src/main/resources/pipeline.yson) and [C++]({{source-root}}/yt/yt/flow/tests/companion/resource/cpp/pipeline.yson) specs. They distinguish the resource id `greeting`, computation alias `greeting_view`, and dependency-local alias `dependency`.
 
 #### Initialization and recovery {#companion-resource-failures}
 

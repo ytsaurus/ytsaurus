@@ -74,6 +74,8 @@ type Job struct {
 
 	inputStreamIDs    []string
 	hasInputStreamIDs bool
+
+	companionResources []CompanionResourceReference
 }
 
 // NewJob parses the static and dynamic computation specs.
@@ -163,6 +165,12 @@ func (j *Job) ExternalStateNames() []string {
 // JoinedExternalStateNames returns sorted joined state names; callers must not modify the slice.
 func (j *Job) JoinedExternalStateNames() []string {
 	return j.joinedExternalStates
+}
+
+// CompanionResources returns the exact companion resource instances this job
+// requires; callers must not modify the slice.
+func (j *Job) CompanionResources() []CompanionResourceReference {
+	return j.companionResources
 }
 
 // ValidateInternalStateName checks that an internal state is declared.
