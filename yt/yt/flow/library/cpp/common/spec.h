@@ -1513,11 +1513,8 @@ struct TDynamicBufferStateManagerSpec
     //! Include the announced-backlog offered rate in the demand estimate. Can be
     //! disabled if a producer's announced backlog over-reports the sustainable rate.
     bool V2UseOfferedRate{};
-    //! Minimal grant for a stream with pending backlog; must fit the largest message.
-    //! An oversubscribed pool may scale it down to the side's JobGuarantee, which is
-    //! the hard minimum. For a stream without an override and without pool
-    //! contention, the guaranteed minimum is
-    //! min(max(V2Floor, JobGuarantee), max(JobLimit, JobGuarantee)).
+    //! Upper bound on fast buffer discovery. For streams without an override,
+    //! #JobGuarantee sets the minimum limit.
     NYTree::TSize V2Floor;
     //! Headroom multiplies by this factor per manage tick while utilization is high.
     double V2HeadroomGrowthFactor{};
