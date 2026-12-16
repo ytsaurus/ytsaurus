@@ -49,6 +49,22 @@ public:
         }
     }
 
+    void WriteColumnarValues(
+        const IUnversionedColumnarRowBatch::TColumn& /*column*/,
+        i64 /*startIndex*/,
+        i64 valueCount,
+        TFunctionRef<void(TUnversionedValue)> /*onValue*/) override
+    {
+        YT_VERIFY(SchemaColumnCount_ == 0);
+        Offsets_.insert(Offsets_.end(), valueCount, DataBuffer_->GetSize());
+        ValueCounts_.insert(ValueCounts_.end(), valueCount, 0);
+        RowCount_ += valueCount;
+        MemoryGuard_.SetSize(GetUntrackedMemoryUsage());
+        if (Offsets_.size() > MaxRowCount) {
+            FinishCurrentSegment();
+        }
+    }
+
     i64 GetUntrackedMemoryUsage() const
     {
         return GetVectorMemoryUsage(Offsets_) + GetVectorMemoryUsage(ValueCounts_);
