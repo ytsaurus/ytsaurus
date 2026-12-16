@@ -109,6 +109,24 @@ func (r *RequestRuntime) LoadJoinedExternalState(name string, stateSchema Schema
 	return holder.Load(key, value)
 }
 
+// LoadExternalStateTimestamp configures an owned state even if the request contains no rows.
+func (r *RequestRuntime) LoadExternalStateTimestamp(name string, stateSchema Schema, ts StateTimestamp) error {
+	holder, err := r.loadExternalHolder(r.external, name, stateSchema, r.job.ValidateExternalStateName)
+	if err != nil {
+		return err
+	}
+	return ts.bind(holder)
+}
+
+// LoadJoinedExternalStateTimestamp configures a joined state even if the request contains no rows.
+func (r *RequestRuntime) LoadJoinedExternalStateTimestamp(name string, stateSchema Schema, ts StateTimestamp) error {
+	holder, err := r.loadExternalHolder(r.joined, name, stateSchema, r.job.ValidateJoinedExternalStateName)
+	if err != nil {
+		return err
+	}
+	return ts.bind(holder)
+}
+
 // ModifiedInternalStates iterates over modified internal states by name.
 func (r *RequestRuntime) ModifiedInternalStates() iter.Seq[*StatesHolder[InternalState]] {
 	return modifiedHolders(r.internal)
@@ -660,6 +678,55 @@ func (a ExternalStateAccessor) Get() (Payload, bool) {
 	return state.Value, true
 }
 
+// GetTimestamp reads the configured state column in Unix seconds. A missing value yields zero.
+func (a ExternalStateAccessor) GetTimestamp() (uint64, error) {
+	ts := a.holder.timestamp
+	if ts == nil {
+		return 0, xerrors.Errorf("flow: timestamp is not configured for state %q", a.holder.Name())
+	}
+	row, ok := a.Get()
+	if !ok || !row.Has(ts.column) {
+		return 0, nil
+	}
+	if ts.signed {
+		value, err := row.Int64(ts.column)
+		if err != nil {
+			return 0, err
+		}
+		if value < 0 {
+			return 0, xerrors.Errorf("flow: negative timestamp in state %q", a.holder.Name())
+		}
+		return uint64(value) / ts.unitsPerSecond, nil
+	}
+	value, err := row.Uint64(ts.column)
+	return value / ts.unitsPerSecond, err
+}
+
+// SetTimestamp writes Unix seconds to the configured column, preserving other columns.
+func (a ExternalStateAccessor) SetTimestamp(seconds uint64) error {
+	ts := a.holder.timestamp
+	if ts == nil {
+		return xerrors.Errorf("flow: timestamp is not configured for state %q", a.holder.Name())
+	}
+	limit := uint64(math.MaxUint64)
+	if ts.signed {
+		limit = math.MaxInt64
+	}
+	if seconds > limit/ts.unitsPerSecond {
+		return xerrors.Errorf("flow: timestamp out of range for state %q", a.holder.Name())
+	}
+	raw := seconds * ts.unitsPerSecond
+	var value any = raw
+	if ts.signed {
+		value = int64(raw)
+	}
+	row, err := a.Builder().Set(ts.column, value).Finish()
+	if err != nil {
+		return err
+	}
+	return a.Set(row)
+}
+
 // Or returns the row stored for the key, or fallback if it has none.
 func (a ExternalStateAccessor) Or(fallback Payload) Payload {
 	if row, ok := a.Get(); ok {
@@ -734,6 +801,11 @@ func (a JoinedExternalStateAccessor) Schema() Schema {
 // Get returns the row joined for the key.
 func (a JoinedExternalStateAccessor) Get() (Payload, bool) {
 	return a.state.Get()
+}
+
+// GetTimestamp reads the joined state's configured column in Unix seconds.
+func (a JoinedExternalStateAccessor) GetTimestamp() (uint64, error) {
+	return a.state.GetTimestamp()
 }
 
 // Or returns the row joined for the key, or fallback if none was joined.

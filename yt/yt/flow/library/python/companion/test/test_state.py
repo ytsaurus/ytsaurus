@@ -51,6 +51,9 @@ class _FakeState:
         self.proto_type = ""
         self.stateItems = []
 
+    def HasField(self, name):
+        return False
+
 
 def test_load_does_not_mark_modified():
     holder = StatesHolder("s", _KEY_SCHEMA, None)

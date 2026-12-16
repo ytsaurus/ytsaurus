@@ -128,6 +128,7 @@ void TTransformCompanionComputation::DoProcess(
             .Schema = descriptor.Schema,
             .Format = descriptor.Format,
             .ProtoType = descriptor.ProtoType,
+            .Timestamp = descriptor.Timestamp,
         };
         request->ExternalStates.emplace(stateName, std::move(holder));
     }

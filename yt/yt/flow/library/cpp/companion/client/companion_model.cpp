@@ -5,6 +5,7 @@
 #include <yt/yt/flow/library/cpp/common/resource.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 #include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
+#include <yt/yt/flow/library/cpp/common/timestamp_filter.h>
 
 #include <yt/yt/core/yson/protobuf_helpers.h>
 
@@ -14,6 +15,42 @@ namespace NYT::NFlow::NCompanion {
 
 using NYT::FromProto;
 using NYT::ToProto;
+
+////////////////////////////////////////////////////////////////////////////////
+
+void ToProto(
+    NProto::NCompanion::TStateTimestamp* protoTimestamp,
+    const TCompanionStateTimestamp& timestamp)
+{
+    protoTimestamp->set_column(ToProto<TProtobufString>(timestamp.Spec->Column));
+    protoTimestamp->set_units_per_second(GetTimestampUnitsPerSecond(timestamp.Spec->Format));
+    if (timestamp.ProtoFieldNumber) {
+        protoTimestamp->set_proto_field_number(timestamp.ProtoFieldNumber);
+    }
+
+    if (timestamp.ReadOnly) {
+        protoTimestamp->set_read_only(true);
+    }
+}
+
+void FromProto(
+    TCompanionStateTimestamp* timestamp,
+    const NProto::NCompanion::TStateTimestamp& protoTimestamp)
+{
+    for (auto format : {ETimestampFormat::Seconds, ETimestampFormat::MilliSeconds, ETimestampFormat::Microseconds}) {
+        if (GetTimestampUnitsPerSecond(format) == protoTimestamp.units_per_second()) {
+            timestamp->Spec = New<TExternalStateTimestampSpec>();
+            timestamp->Spec->Column = FromProto<std::string>(protoTimestamp.column());
+            timestamp->Spec->Format = format;
+            timestamp->ProtoFieldNumber = protoTimestamp.proto_field_number();
+            timestamp->ReadOnly = protoTimestamp.read_only();
+            return;
+        }
+    }
+
+    THROW_ERROR_EXCEPTION("Unsupported number of state timestamp units per second %v",
+        protoTimestamp.units_per_second());
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 

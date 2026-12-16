@@ -117,6 +117,11 @@ void SerializeStateHolder(
     if (!state.ProtoType.empty()) {
         protoState->set_proto_type(NYT::ToProto<TProtobufString>(state.ProtoType));
     }
+
+    if (direction == EStateDirection::Request && state.Timestamp.Spec) {
+        ToProto(protoState->mutable_timestamp(), state.Timestamp);
+    }
+
     for (const auto& item : state.StateItems) {
         // An empty payload is legitimate for a proto state: a message whose
         // fields are all defaults serializes to zero bytes.
@@ -165,6 +170,10 @@ TStateHolder<TStatePayload> ParseStateHolder(
     holder.StateName = NYT::FromProto<TStateName>(protoState.name());
     holder.Format = CheckedEnumCast<EStateFormat>(protoState.format());
     holder.ProtoType = NYT::FromProto<std::string>(protoState.proto_type());
+    if (direction == EStateDirection::Request && protoState.has_timestamp()) {
+        FromProto(&holder.Timestamp, protoState.timestamp());
+    }
+
     if (direction == EStateDirection::Request &&
         protoState.has_schema() &&
         !protoState.schema().empty())

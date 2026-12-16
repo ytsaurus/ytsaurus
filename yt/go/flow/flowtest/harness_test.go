@@ -51,6 +51,36 @@ var (
 	countSchema = Schema("word:string", "count:int64")
 )
 
+func TestExternalStateTimestamps(t *testing.T) {
+	computation := flow.NewRowComputation("timestamps", flow.RowFunc(
+		func(_ context.Context, rt flow.Runtime, msg flow.ExtendedMessage, _ flow.OutputCollector) error {
+			state, err := flow.OpenExternalState(rt, "/state", msg)
+			require.NoError(t, err)
+			seconds, err := state.GetTimestamp()
+			require.NoError(t, err)
+			require.Equal(t, uint64(5), seconds)
+			joined, err := flow.OpenJoinedExternalState(rt, "/joined", msg)
+			require.NoError(t, err)
+			joinedSeconds, err := joined.GetTimestamp()
+			require.NoError(t, err)
+			require.Zero(t, joinedSeconds)
+			return state.SetTimestamp(seconds + 1)
+		}))
+
+	h := New(t, computation, Options{
+		Streams:                       map[string]flow.Schema{"words": wordSchema},
+		KeySchema:                     wordSchema,
+		ExternalStates:                map[string]flow.Schema{"/state": Schema("ts:int64")},
+		JoinedExternalStates:          map[string]flow.Schema{"/joined": Schema("last:uint64")},
+		ExternalStateTimestamps:       map[string]flow.StateTimestamp{"/state": {Column: "ts", UnitsPerSecond: 1000}},
+		JoinedExternalStateTimestamps: map[string]flow.StateTimestamp{"/joined": {Column: "last", UnitsPerSecond: 1}},
+	})
+	key := h.Key(Row{"word": "one"})
+	h.PutExternalState("/state", key, Row{"ts": int64(5999)})
+	response := h.Process(h.KeyedMessage("words", key, Row{"word": "one"}))
+	require.Equal(t, Row{"ts": int64(6000)}, response.ExternalStateRow("/state", key))
+}
+
 type counter struct{}
 
 type counterState struct {

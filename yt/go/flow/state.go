@@ -50,11 +50,38 @@ type stateEntry[T any] struct {
 	modified bool
 }
 
+// StateTimestamp binds a state column to a number of storage units per Unix second.
+type StateTimestamp struct {
+	Column         string
+	UnitsPerSecond uint32
+}
+
+func (ts StateTimestamp) bind(holder *StatesHolder[ExternalState]) error {
+	id, found := holder.stateSchema.FindColumn(ts.Column)
+	kind, _ := holder.stateSchema.ColumnType(id)
+	if !found || (kind != wire.TypeInt64 && kind != wire.TypeUint64) || ts.UnitsPerSecond == 0 {
+		return xerrors.Errorf("flow: invalid timestamp column %q in state %q", ts.Column, holder.Name())
+	}
+	holder.timestamp = &stateTimestamp{
+		column:         ts.Column,
+		unitsPerSecond: uint64(ts.UnitsPerSecond),
+		signed:         kind == wire.TypeInt64,
+	}
+	return nil
+}
+
+type stateTimestamp struct {
+	column         string
+	unitsPerSecond uint64
+	signed         bool
+}
+
 // StatesHolder holds one keyed state for a request.
 // Modified returns only entries changed after loading.
 type StatesHolder[T StateValue[T]] struct {
 	name        string
 	stateSchema Schema
+	timestamp   *stateTimestamp
 
 	index   map[string]int
 	entries []stateEntry[T]
