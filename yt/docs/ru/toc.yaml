@@ -457,7 +457,15 @@ items:
             - name: Обзор
               href: user-guide/data-processing/flyt/overview.md
             - name: Apache Flink Connector {{product-name}}
-              href: user-guide/data-processing/flyt/flink-connector-ytsaurus.md
+              items:
+                - name: Обзор
+                  href: user-guide/data-processing/flyt/flink-connector-ytsaurus.md
+                - name: Быстрый старт
+                  href: user-guide/data-processing/flyt/flink-connector-ytsaurus-quickstart.md
+                - name: Примеры
+                  href: user-guide/data-processing/flyt/flink-connector-ytsaurus-examples.md
+                - name: Справочник
+                  href: user-guide/data-processing/flyt/flink-connector-ytsaurus-reference.md
             - name: Apache Flink YSON Formatter
               href: user-guide/data-processing/flyt/flink-yson.md
         - name: YQL
