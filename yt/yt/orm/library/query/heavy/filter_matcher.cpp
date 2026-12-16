@@ -6,6 +6,8 @@
 #include <yt/yt/client/table_client/row_buffer.h>
 #include <yt/yt/client/table_client/schema.h>
 
+#include <yt/yt/core/actions/future.h>
+
 #include <yt/yt/core/ypath/tokenizer.h>
 #include <yt/yt/core/yson/string.h>
 
@@ -53,6 +55,11 @@ public:
         return Match(std::vector<TNonOwningAttributePayload>{attributePayload}, std::move(rowBuffer));
     }
 
+    TFuture<void> GenerateCode(const IInvokerPtr& invoker) const override
+    {
+        return Evaluator_->GenerateCode(invoker);
+    }
+
 private:
     struct TRowBufferTag
     { };
@@ -82,6 +89,11 @@ public:
         TRowBufferPtr /*rowBuffer*/) const override
     {
         return Constant_;
+    }
+
+    TFuture<void> GenerateCode(const IInvokerPtr& /*invoker*/) const override
+    {
+        return OKFuture;
     }
 
 private:
