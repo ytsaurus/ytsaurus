@@ -355,173 +355,7 @@ TSourceControllerTablePtr MakeTable(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST(TStaticTableMigrationTest, DetectsStateOrigin)
-{
-    auto freshNativeV2 = New<TSourceControllerState>();
-    TSourceController::InitializeMigrationState(freshNativeV2.Get(), true);
-    EXPECT_EQ(freshNativeV2->Mode, EMigrationMode::V2);
-
-    auto freshLegacy = New<TSourceControllerState>();
-    TSourceController::InitializeMigrationState(freshLegacy.Get(), false);
-    EXPECT_EQ(freshLegacy->Mode, EMigrationMode::V1);
-
-    auto progressedV1 = New<TSourceControllerState>();
-    progressedV1->Inited = true;
-    progressedV1->DistributingTable = MakeTable("cluster", "v1", "#v1", 100);
-    TSourceController::InitializeMigrationState(progressedV1.Get(), true);
-    EXPECT_EQ(progressedV1->Mode, EMigrationMode::V1);
-
-    auto existingV2 = New<TSourceControllerState>();
-    existingV2->EventNameOrder = New<TEventNameOrder>();
-    existingV2->ClusterProgress = New<TClusterProgress>();
-    TSourceController::InitializeMigrationState(existingV2.Get(), false);
-    EXPECT_EQ(existingV2->Mode, EMigrationMode::V2);
-
-    auto persisted = New<TSourceControllerState>();
-    persisted->Mode = EMigrationMode::Draining;
-    persisted->CutoverEra = 7;
-    persisted->CutoverEventTimestamp = TSystemTimestamp(100);
-    TSourceController::InitializeMigrationState(persisted.Get(), false);
-    EXPECT_EQ(persisted->Mode, EMigrationMode::Draining);
-    EXPECT_EQ(persisted->CutoverEra, 7);
-    EXPECT_EQ(persisted->CutoverEventTimestamp, TSystemTimestamp(100));
-
-    auto persistedV2 = New<TSourceControllerState>();
-    persistedV2->Mode = EMigrationMode::V2;
-    TSourceController::InitializeMigrationState(persistedV2.Get(), false);
-    EXPECT_EQ(persistedV2->Mode, EMigrationMode::V2);
-}
-
-TEST(TStaticTableMigrationTest, LatchesAndFinishesDraining)
-{
-    auto state = New<TSourceControllerState>();
-    state->Mode = EMigrationMode::V1;
-    state->Inited = true;
-    state->Era = 3;
-    state->DistributingTable = MakeTable("cluster", "current", "#20", 100, 10, 3);
-    state->DistributingTable->SystemTimestamp = TSystemTimestamp(20);
-
-    auto later = MakeTable("cluster", "later", "#30", 100, 10, 3);
-    later->SystemTimestamp = TSystemTimestamp(30);
-    auto earlier = MakeTable("cluster", "earlier", "#10", 100, 10, 3);
-    earlier->SystemTimestamp = TSystemTimestamp(10);
-    auto greater = MakeTable("cluster", "greater", "#01", 200, 10, 3);
-
-    TSourceController::UpdateMigrationState(
-        state.Get(),
-        false,
-        {earlier, state->DistributingTable, later, greater},
-        NLogging::TLogger());
-    EXPECT_EQ(state->Mode, EMigrationMode::V1);
-
-    TSourceController::UpdateMigrationState(
-        state.Get(),
-        true,
-        {earlier, state->DistributingTable, later, greater},
-        NLogging::TLogger());
-    EXPECT_EQ(state->Mode, EMigrationMode::Draining);
-    EXPECT_EQ(state->CutoverEra, 3);
-    EXPECT_EQ(state->CutoverEventTimestamp, TSystemTimestamp(100));
-    EXPECT_THAT(state->CutoverProcessedTableNames, UnorderedElementsAre("earlier", "current"));
-
-    TSourceController::UpdateMigrationState(
-        state.Get(),
-        false,
-        {earlier, state->DistributingTable, later, greater},
-        NLogging::TLogger());
-    EXPECT_EQ(state->Mode, EMigrationMode::Draining);
-
-    state->DistributionFinished = true;
-    TSourceController::UpdateMigrationState(
-        state.Get(),
-        false,
-        {earlier, state->DistributingTable, later, greater},
-        NLogging::TLogger());
-    EXPECT_EQ(state->Mode, EMigrationMode::Draining);
-
-    state->DistributingTable = later;
-    TSourceController::UpdateMigrationState(
-        state.Get(),
-        false,
-        {earlier, state->DistributingTable, greater},
-        NLogging::TLogger());
-    EXPECT_EQ(state->Mode, EMigrationMode::V2);
-    EXPECT_EQ(state->CutoverEra, 3);
-    EXPECT_EQ(state->CutoverEventTimestamp, TSystemTimestamp(100));
-    EXPECT_THAT(state->CutoverProcessedTableNames, UnorderedElementsAre("earlier", "current", "later"));
-
-    auto late = MakeTable("cluster", "late", "#40", 100, 10, 3);
-    late->SystemTimestamp = TSystemTimestamp(40);
-    auto listed = std::vector<TSourceControllerTablePtr>{earlier, state->DistributingTable, late, greater};
-    TSourceController::FilterTables(
-        listed,
-        New<TDynamicTableSourceParameters>(),
-        state->DistributingTable,
-        state->EventNameOrder,
-        EMigrationMode::V2,
-        state->CutoverEra,
-        state->CutoverEventTimestamp,
-        state->CutoverProcessedTableNames);
-    TSourceController::AssignEventOrdinals(listed, state.Get());
-    TSourceController::SortTables(listed, EMigrationMode::V2);
-    ASSERT_THAT(listed, ElementsAre(late, greater));
-    EXPECT_GT(late->EventOrdinal, state->DistributingTable->EventOrdinal);
-}
-
-TEST(TStaticTableMigrationTest, EnablesV2DirectlyBeforeFirstTable)
-{
-    auto state = New<TSourceControllerState>();
-    state->Mode = EMigrationMode::V1;
-
-    TSourceController::UpdateMigrationState(state.Get(), true, {}, NLogging::TLogger());
-
-    EXPECT_EQ(state->Mode, EMigrationMode::V2);
-    EXPECT_FALSE(state->CutoverEra.has_value());
-    EXPECT_FALSE(state->CutoverEventTimestamp.has_value());
-}
-
-TEST(TStaticTableMigrationTest, V1OrderingMatchesSourceV1)
-{
-    auto current = MakeTable("cluster", "current", "#20", 100);
-    current->SystemTimestamp = TSystemTimestamp(20);
-    auto behind = MakeTable("cluster", "z-behind", "#10", 100);
-    behind->SystemTimestamp = TSystemTimestamp(10);
-    auto later = MakeTable("cluster", "a-later", "#30", 100);
-    later->SystemTimestamp = TSystemTimestamp(30);
-    auto greater = MakeTable("cluster", "greater", "#01", 200);
-
-    std::vector<TSourceControllerTablePtr> tables{greater, later, behind, current};
-    TSourceController::FilterTables(
-        tables,
-        New<TDynamicTableSourceParameters>(),
-        current,
-        {},
-        EMigrationMode::Draining);
-    TSourceController::SortTables(tables, EMigrationMode::Draining);
-
-    ASSERT_EQ(std::ssize(tables), 4);
-    EXPECT_EQ(tables[0]->Path.GetPath(), "#10");
-    EXPECT_EQ(tables[1]->Path.GetPath(), "#20");
-    EXPECT_EQ(tables[2]->Path.GetPath(), "#30");
-    EXPECT_EQ(tables[3]->EventTimestamp, TSystemTimestamp(200));
-}
-
-TEST(TStaticTableMigrationTest, V1ObjectIdOrderCanOpposeV2NameOrder)
-{
-    auto firstById = MakeTable("cluster", "z-name", "#10", 100);
-    auto firstByName = MakeTable("cluster", "a-name", "#20", 100);
-    std::vector<TSourceControllerTablePtr> v1{firstByName, firstById};
-    TSourceController::SortTables(v1, EMigrationMode::V1);
-    EXPECT_EQ(v1[0]->GetName(), "z-name");
-
-    auto state = New<TSourceControllerState>();
-    std::vector<TSourceControllerTablePtr> v2{firstById, firstByName};
-    TSourceController::AssignEventOrdinals(v2, state.Get());
-    TSourceController::SortTables(v2, EMigrationMode::V2);
-    EXPECT_EQ(v2[0]->GetName(), "a-name");
-}
-
-TEST(TStaticTableMigrationTest, CutoverExclusionIsEraScoped)
+TEST(TStaticTableSourceTest, CutoverExclusionIsEraScoped)
 {
     auto current = New<TSourceControllerTable>();
     current->Era = 1;
@@ -537,7 +371,6 @@ TEST(TStaticTableMigrationTest, CutoverExclusionIsEraScoped)
         New<TDynamicTableSourceParameters>(),
         current,
         {},
-        EMigrationMode::V2,
         1,
         TSystemTimestamp(100),
         {"old"});
@@ -545,7 +378,44 @@ TEST(TStaticTableMigrationTest, CutoverExclusionIsEraScoped)
     ASSERT_THAT(tables, ElementsAre(late, greater, replay));
 }
 
-TEST(TStaticTableMigrationTest, RestartAdvancesEraOnce)
+TEST(TStaticTableSourceTest, DropsCutoverExclusionsAfterAdvancingBeyondBoundary)
+{
+    for (const auto& [era, eventTimestamp] : {std::pair<i64, ui64>{1, 100}, {1, 101}, {2, 90}}) {
+        auto state = New<TSourceControllerState>();
+        auto current = MakeTable(/*cluster*/ "cluster", /*name*/ "current", /*objectId*/ "#20", /*eventTimestamp*/ 100);
+        SetDistributedRows(current, current->RowCount);
+        state->DistributingTable = current;
+        state->DistributionFinished = true;
+        state->Era = era;
+        state->CutoverEra = 1;
+        state->CutoverEventTimestamp = TSystemTimestamp(100);
+        state->CutoverProcessedTableNames = {"old", "current"};
+
+        auto next = MakeTable(/*cluster*/ "cluster", /*name*/ "next", /*objectId*/ "#30", eventTimestamp, /*rowCount*/ 10, era);
+        next->EventOrdinal = 1;
+        TSourceController::UpdateControllerState(state.Get(), {current, next}, NLogging::TLogger());
+        ASSERT_EQ(state->DistributingTable, next);
+
+        bool sameTimestamp = era == 1 && eventTimestamp == 100;
+        EXPECT_EQ(state->CutoverEra.has_value(), sameTimestamp);
+        EXPECT_EQ(state->CutoverEventTimestamp.has_value(), sameTimestamp);
+        EXPECT_EQ(state->CutoverProcessedTableNames.empty(), !sameTimestamp);
+
+        auto old = MakeTable(/*cluster*/ "cluster", /*name*/ "old", /*objectId*/ "#10", /*eventTimestamp*/ 100);
+        std::vector<TSourceControllerTablePtr> tables{old, next};
+        TSourceController::FilterTables(
+            tables,
+            New<TDynamicTableSourceParameters>(),
+            next,
+            /*nameOrder*/ {},
+            state->CutoverEra,
+            state->CutoverEventTimestamp,
+            state->CutoverProcessedTableNames);
+        EXPECT_THAT(tables, ElementsAre(next));
+    }
+}
+
+TEST(TStaticTableSourceTest, RestartAdvancesEraOnce)
 {
     auto state = New<TSourceControllerState>();
     state->Era = 4;
@@ -563,7 +433,7 @@ TEST(TStaticTableMigrationTest, RestartAdvancesEraOnce)
         NLogging::TLogger()));
 }
 
-TEST(TStaticTableMigrationTest, FutureRestartDoesNotAdvanceEra)
+TEST(TStaticTableSourceTest, FutureRestartDoesNotAdvanceEra)
 {
     auto state = New<TSourceControllerState>();
     state->Era = 4;
@@ -709,7 +579,6 @@ public:
         i64 /*era*/,
         const TSourceControllerTablePtr& lastProcessingTable,
         const TEventNameOrderPtr& /*nameOrder*/,
-        EMigrationMode /*mode*/,
         std::optional<i64> /*cutoverEra*/,
         std::optional<TSystemTimestamp> /*cutoverEventTimestamp*/,
         std::vector<std::string> /*cutoverProcessedTableNames*/) override

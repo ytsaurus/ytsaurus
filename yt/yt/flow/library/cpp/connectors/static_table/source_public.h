@@ -2,7 +2,6 @@
 
 #include <library/cpp/yt/memory/ref_counted.h>
 
-#include <library/cpp/yt/misc/enum.h>
 #include <library/cpp/yt/misc/strong_typedef.h>
 
 namespace NYT::NFlow::NStaticTableConnector {
@@ -12,12 +11,6 @@ namespace NYT::NFlow::NStaticTableConnector {
 class TSourceController;
 
 DECLARE_REFCOUNTED_STRUCT(TTableReadState);
-
-DEFINE_ENUM(EMigrationMode,
-    ((V1)       (0))
-    ((Draining) (1))
-    ((V2)       (2))
-);
 
 DECLARE_REFCOUNTED_STRUCT(TTableTimestampLocatorSpec);
 DECLARE_REFCOUNTED_STRUCT(TTableSourceParameters);
