@@ -3,7 +3,7 @@
 <!-- Before using doc generation tool check readme: yt/yt/flow/yandex/tools/generate_yson_struct_doc/README.md -->
 Источник: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/library/cpp/common/spec.h)
 
-Задаёт способ чтения времени внешнего состояния.
+Методы `GetTimestamp()` и `SetTimestamp()` читают и обновляют значение в колонке, указанной в `column`, или в соответствующем поле профиля. Flow не хранит отдельную копию метки. При чтении Flow переводит значение в целые секунды Unix, а при записи — в единицы, которые задаёт `format`.
 
 #|
 || **Параметр** | **Описание** ||

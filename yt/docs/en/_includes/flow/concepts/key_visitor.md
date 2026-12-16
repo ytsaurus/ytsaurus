@@ -12,6 +12,8 @@ Standard timers (see [Timers](../../../flow/concepts/timers.md)) aren’t suitab
 
 A key-visitor stream solves this problem. A background task in the worker periodically scans the entire state of a partition and emits a `TVisit` message for each key into a special internal stream. The process function subscribes to this stream via `ProcessVisit` (C++) or `on_visit` / `OnVisit` / `onVisit` (Python / Go / Java) and decides how to handle its state, just like it would for a regular incoming message.
 
+To delete expired rows based on the last event time, [set up state retention](../../../flow/concepts/state-retention.md).
+
 ## How it works {#how-it-works}
 
 ### Pass lifecycle {#pass-lifecycle}
