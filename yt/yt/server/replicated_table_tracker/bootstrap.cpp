@@ -175,7 +175,7 @@ private:
         NativeAuthenticator_ = NApi::NNative::CreateNativeAuthenticator(NativeConnection_);
 
         NativeClient_ = NativeConnection_->CreateNativeClient(
-            NApi::NNative::TClientOptions::FromUser(NSecurityClient::RootUserName));
+            NApi::NNative::TClientOptions::FromUser(NSecurityClient::ReplicatedTableTrackerUserName));
 
         NLogging::GetDynamicTableLogWriterFactory()->SetClient(NativeClient_);
 
