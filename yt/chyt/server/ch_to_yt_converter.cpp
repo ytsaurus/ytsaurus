@@ -683,8 +683,18 @@ public:
     void FillValueRange(TMutableRange<TUnversionedValue> values) override
     {
         YT_VERIFY(values.size() == ValueColumn_->size());
+        if constexpr (isNullable) {
+            YT_VERIFY(NullData_->size() == values.size());
+        }
 
         for (int index = 0; index < static_cast<int>(values.size()); ++index) {
+            if constexpr (isNullable) {
+                if ((*NullData_)[index]) {
+                    values[index] = MakeUnversionedNullValue();
+                    continue;
+                }
+            }
+
             ui16 timezone = TzData_[index];
             values[index].Type = EValueType::String;
 
@@ -712,16 +722,6 @@ public:
             }
 
             #undef TZ_XX
-        }
-
-        if constexpr (isNullable) {
-            YT_VERIFY(NullData_->size() == values.size());
-
-            for (int index = 0; index < static_cast<int>(NullData_->size()); ++index) {
-                if ((*NullData_)[index]) {
-                    values[index] = MakeUnversionedNullValue();
-                }
-            }
         }
     }
 
@@ -785,6 +785,8 @@ public:
     }
 
 private:
+    const DB::DataTypePtr DataType_;
+
     const DB::ColumnUInt8* NullColumn_ = nullptr;
     const DB::ColumnUInt8::Container* NullData_ = nullptr;
     const DB::IColumn* ValueColumn_ = nullptr;
@@ -793,8 +795,6 @@ private:
     const DB::UInt16* TzData_ = nullptr;
     i64 CurrentValueIndex_ = 0;
     std::vector<std::string> TzStringHolder_;
-
-    DB::DataTypePtr DataType_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1657,6 +1657,7 @@ private:
             return std::make_unique<TTzTupleConverter<TypeId, LogicalType, false>>(dataType);
         }
     }
+
     TConverterPtr CreateTzTupleConverter(const DB::DataTypePtr& dataType, const TLogicalTypePtr& logicalTypeHint) const
     {
         auto dataTypeTuple = dynamic_pointer_cast<const DB::DataTypeTuple>(dataType);
@@ -1664,7 +1665,7 @@ private:
         const auto& elements = dataTypeTuple->getElements();
 
         auto notRepresentableError = [&] () {
-            return NYT::TError("ClickHouse type %Qv is not representable as YT type %Qlv",
+            return TError("ClickHouse type %Qv is not representable as YT type %Qlv",
                 DataType_->getName(),
                 *ExtractSimpleTypeHint(logicalTypeHint))
                     .With("docs", "https://ytsaurus.tech/docs/en/user-guide/storage/data-types#time_zones");
@@ -1676,8 +1677,8 @@ private:
         auto valueType = elements[0]->getTypeId();
         auto tzType = elements[1]->getTypeId();
         bool isValueNullable = valueType == DB::TypeIndex::Nullable;
-        bool isTzNulable = tzType == DB::TypeIndex::Nullable;
-        if (isValueNullable ^ isTzNulable) {
+        bool isTzNullable = tzType == DB::TypeIndex::Nullable;
+        if (isValueNullable ^ isTzNullable) {
             THROW_ERROR notRepresentableError();
         }
 
@@ -1707,12 +1708,27 @@ private:
                         scale);
                 }
 
+                auto validateTargetScale = [&] (int targetScale) {
+                    if (scale != targetScale) {
+                        THROW_ERROR_EXCEPTION("ClickHouse type %Qv (inside %Qv) with scale %v is not representable as "
+                            "YT type %Qlv with scale %v",
+                            valueNestedType->getName(),
+                            DataType_->getName(),
+                            scale,
+                            *logicalTypeHint,
+                            targetScale);
+                    }
+                };
+
                 switch (*ExtractSimpleTypeHint(logicalTypeHint)) {
                     case ESimpleLogicalValueType::TzDatetime64:
+                        validateTargetScale(/*targetScale*/ 0);
                         return DoCreateTzTupleConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::TzDatetime64>(dataType, isValueNullable);
                     case ESimpleLogicalValueType::TzTimestamp64:
+                        validateTargetScale(/*targetScale*/ 6);
                         return DoCreateTzTupleConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::TzTimestamp64>(dataType, isValueNullable);
                     case ESimpleLogicalValueType::TzTimestamp:
+                        validateTargetScale(/*targetScale*/ 6);
                         return DoCreateTzTupleConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::TzTimestamp>(dataType, isValueNullable);
                     default:
                         THROW_ERROR notRepresentableError();

@@ -13,6 +13,8 @@
 #include <yt/yt/library/decimal/decimal.h>
 #include <yt/yt/library/tz_types/tz_types.h>
 
+#include <Columns/ColumnNullable.h>
+#include <Columns/ColumnTuple.h>
 #include <Columns/ColumnsNumber.h>
 #include <Columns/IColumn.h>
 
@@ -93,7 +95,7 @@ public:
     }
 
 private:
-    std::string DefaultTimezone_;
+    const std::string DefaultTimezone_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -841,7 +843,7 @@ TEST_F(TCHToYTConversionTest, DateTimeValuesWithLogicalTypeHints)
 
 TEST_F(TCHToYTConversionTest, DateTime64TuplesWithTzTypeHints)
 {
-    auto testAsType = [&]<class T> (int scale, ESimpleLogicalValueType logicalValueType, T secondValue) {
+    auto testAsType = [&] <class T> (int scale, ESimpleLogicalValueType logicalValueType, T secondValue) {
         SCOPED_TRACE(Format("%lv", logicalValueType));
 
         auto dataType = std::make_shared<DB::DataTypeTuple>(DB::DataTypes{
@@ -903,6 +905,30 @@ TEST_F(TCHToYTConversionTest, NullableDateTime64TupleWithTzTypeHint)
         {arrayYson.AsStringBuf()});
 }
 
+TEST_F(TCHToYTConversionTest, NullableTzTimestampTupleSkipsNegativePayload)
+{
+    auto dateTimeType = std::make_shared<DB::DataTypeDateTime64>(/*scale*/ 6);
+    auto timezoneType = std::make_shared<DB::DataTypeUInt16>();
+    auto dataType = std::make_shared<DB::DataTypeTuple>(DB::DataTypes{
+        DB::makeNullable(dateTimeType),
+        DB::makeNullable(timezoneType),
+    });
+    auto logicalType = OptionalLogicalType(SimpleLogicalType(ESimpleLogicalValueType::TzTimestamp));
+
+    DB::ColumnUInt8::Ptr nullMap = DB::ColumnUInt8::create(/*n*/ 1, /*x*/ 1);
+    auto column = DB::ColumnTuple::create(DB::Columns{
+        DB::ColumnNullable::create(
+            MakeColumn(dateTimeType, {DB::DecimalField(DB::DateTime64(-1), /*scale*/ 6)}),
+            nullMap),
+        DB::ColumnNullable::create(
+            MakeColumn(timezoneType, {DB::UInt16(0)}),
+            nullMap),
+    });
+
+    Converter_.emplace(dataType, Settings_, logicalType);
+    ExpectConversion(column, logicalType, {"#"});
+}
+
 TEST_F(TCHToYTConversionTest, DateTime64TuplesInArrayWithTzTypeHint)
 {
     auto dataType = DB::DataTypeFactory::instance().get("Array(Tuple(DateTime64(6), UInt16))");
@@ -941,15 +967,13 @@ TEST_F(TCHToYTConversionTest, TzTupleRejectsIncompatibleShapes)
 
 TEST_F(TCHToYTConversionTest, TzTimestamp64TupleRejectsMismatchedDateTime64Scale)
 {
-    auto dataType = DB::DataTypeFactory::instance().get("Tuple(DateTime64(3), UInt16)");
+    auto dataType = DB::DataTypeFactory::instance().get("Tuple(DateTime64(0), UInt16)");
     auto logicalType = SimpleLogicalType(ESimpleLogicalValueType::TzTimestamp64);
     const auto timezone = static_cast<ui16>(NTzTypes::GetTzIndex("Europe/Moscow"));
     auto column = MakeColumn(dataType, {
         DB::Tuple{DB::DecimalField(DB::DateTime64(42'123), 3), DB::UInt16(timezone)},
     });
 
-    // This direct converter call bypasses the ClickHouse cast to DateTime64(6).
-    // The current code interprets 42,123 milliseconds as 42,123 microseconds.
     EXPECT_THROW({
         TCHToYTConverter converter(dataType, Settings_, logicalType);
         converter.ConvertColumnToUnversionedValues(column);
