@@ -1260,6 +1260,7 @@ TEST(TScalarAttributeEqualityTest, RepeatedYsonString)
             NYson::TYsonString(TStringBuf("[2;3;]")),
         };
     };
+
     const auto lhs = makeValues();
     const auto equal = makeValues();
     auto different = makeValues();
