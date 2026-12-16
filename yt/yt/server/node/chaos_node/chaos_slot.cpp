@@ -447,9 +447,9 @@ public:
 
         const auto& clusterDirectory = Bootstrap_->GetClusterConnection()->GetClusterDirectory();
         auto connection = clusterDirectory->FindConnection(clusterName);
-        // TODO(savrus): Consider employing specific user.
+        // TODO(akozhikhov): Switch to ChaosReplicatedTableTrackerUserName in the next version.
         return connection
-            ? connection->CreateClient(NApi::TClientOptions::FromUser(NSecurityClient::RootUserName))
+            ? connection->CreateClient(NApi::TClientOptions::FromUser(NSecurityClient::ReplicatedTableTrackerUserName))
             : nullptr;
     }
 
