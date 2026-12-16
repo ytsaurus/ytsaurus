@@ -4,6 +4,8 @@
 
 #include <yt/yt/client/object_client/public.h>
 
+#include <yt/yt/core/actions/public.h>
+
 #include <Interpreters/Context_fwd.h>
 
 #include <Parsers/IAST_fwd.h>
@@ -50,13 +52,16 @@ class TBrokerMetadataFetcher
     : public TRefCounted
 {
 public:
-    TBrokerMetadataFetcher();
+    TBrokerMetadataFetcher(IInvokerPtr invoker, TDuration timeout);
     ~TBrokerMetadataFetcher();
 
-    TBrokerTopicSnapshot FetchSnapshot(const DB::StoragePtr& storage, TDuration timeout);
-    std::optional<std::string> FetchTopicId(const DB::StoragePtr& storage, TDuration timeout);
+    TFuture<TBrokerTopicSnapshot> FetchSnapshot(const DB::StoragePtr& storage);
+    TFuture<std::optional<std::string>> FetchTopicId(const DB::StoragePtr& storage);
 
 private:
+    const IInvokerPtr Invoker_;
+    const TDuration Timeout_;
+
     class TImpl;
     const std::unique_ptr<TImpl> Impl_;
 };

@@ -7,7 +7,9 @@
 #include "table_functions.h"
 #include "yt_database_base.h"
 
+#include <yt/yt/core/actions/bind.h>
 #include <yt/yt/core/actions/future.h>
+#include <yt/yt/core/actions/invoker.h>
 
 #include <yt/yt/core/concurrency/delayed_executor.h>
 #include <yt/yt/core/concurrency/scheduler_api.h>
@@ -849,11 +851,16 @@ std::string ComputeBrokerSourceIdentity(const TBrokerTopicConfiguration& topic)
     auto user = topic.Collection && UsesSasl(topic.SecurityProtocol)
         ? topic.Collection->getOrDefault<std::string>("kafka.sasl_username", "")
         : "";
-    return Format("%Qv/%Qv/%Qv/%Qv",
+    auto identity = Format("%Qv/%Qv/%Qv/%Qv",
         topic.SecurityProtocol,
         JoinSeq(",", brokers),
         user,
         topic.Topic);
+    if (const auto& payload = topic.PayloadFormat) {
+        auto codec = payload->FixedCompression ? DB::toContentEncodingName(*payload->FixedCompression) : "auto";
+        identity += Format("/%Qv/%Qv/%Qv", payload->Format, payload->Schema, codec);
+    }
+    return identity;
 }
 
 class TStorageBrokerTopic
@@ -1461,20 +1468,30 @@ private:
     }
 };
 
-TBrokerMetadataFetcher::TBrokerMetadataFetcher()
-    : Impl_(std::make_unique<TImpl>())
+TBrokerMetadataFetcher::TBrokerMetadataFetcher(IInvokerPtr invoker, TDuration timeout)
+    : Invoker_(std::move(invoker))
+    , Timeout_(timeout)
+    , Impl_(std::make_unique<TImpl>())
 { }
 
 TBrokerMetadataFetcher::~TBrokerMetadataFetcher() = default;
 
-TBrokerTopicSnapshot TBrokerMetadataFetcher::FetchSnapshot(const DB::StoragePtr& storage, TDuration timeout)
+TFuture<TBrokerTopicSnapshot> TBrokerMetadataFetcher::FetchSnapshot(const DB::StoragePtr& storage)
 {
-    return Impl_->CreateRequest(storage, timeout).FetchSnapshot();
+    return BIND([this, this_ = MakeStrong(this), storage] {
+        return Impl_->CreateRequest(storage, Timeout_).FetchSnapshot();
+    })
+        .AsyncVia(Invoker_)
+        .Run();
 }
 
-std::optional<std::string> TBrokerMetadataFetcher::FetchTopicId(const DB::StoragePtr& storage, TDuration timeout)
+TFuture<std::optional<std::string>> TBrokerMetadataFetcher::FetchTopicId(const DB::StoragePtr& storage)
 {
-    return Impl_->CreateRequest(storage, timeout).FetchTopicId();
+    return BIND([this, this_ = MakeStrong(this), storage] {
+        return Impl_->CreateRequest(storage, Timeout_).FetchTopicId();
+    })
+        .AsyncVia(Invoker_)
+        .Run();
 }
 
 DB::StoragePtr CreateStorageBrokerTable(

@@ -75,12 +75,7 @@ void TYtDatabaseBase::createTable(
             dynamic_pointer_cast<DB::StorageDictionary>(table)->getConfiguration());
 
     } else if (table->getName() == "MaterializedView") {
-        auto objectRepository = Host_->GetCypressObjectRepository();
-        auto config = BuildMaterializedViewConfiguration(context, table, query);
-        objectRepository->WriteMaterializedView(
-            context,
-            table->getStorageID(),
-            config);
+        Host_->GetCypressObjectRepository()->WriteMaterializedView(context, table, query);
 
     } else if (table->getName() == BrokerTopicEngineName) {
         Host_->GetCypressObjectRepository()->WritePersistedTable(context, table->getStorageID(), query);
