@@ -714,6 +714,23 @@ Y_UNIT_TEST_SUITE(TYqlRunnableTasksTest)
     }
 
 
+    Y_UNIT_TEST(ExtractParamsFromProjectSettings) {
+        auto data = MakeStrictConfigValidationTaskData(true);
+        data->SetProgram("DECLARE $query AS Int32; SELECT $query, $project;");
+        data->MutableProject()->MutableSettings()->SetParameters(
+            R"({"$project"={Type=["OptionalType";["DataType";"String"]];Data=["value"]}})");
+        data->SetResultFormat(NProto::EDataFormat::YSON_TEXT);
+
+        TTestYqlRunnableTaskFactory factory;
+        auto runnable = RunTask(factory, NProto::ETaskAction::EXTRACT_PARAMS_META, data);
+        const auto& result = runnable->GetResult();
+        UNIT_ASSERT_C(result.GetStatus() == NProto::ETaskStatus::COMPLETED, result.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(result.ResultsSize(), 1);
+        const auto expected = NYT::NodeFromYsonString(
+            R"({"$query"=["DataType";"Int32"];"$project"=["OptionalType";["DataType";"String"]]})");
+        UNIT_ASSERT(NYT::NodeFromYsonString(result.GetResults(0)) == expected);
+    }
+
     Y_UNIT_TEST(ExtractParamsFromGoodYQL) {
         TTaskDataPtr data = std::make_shared<NProto::TTaskData>();
         data->SetId("some-id");
