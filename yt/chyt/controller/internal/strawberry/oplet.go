@@ -1250,6 +1250,10 @@ func (oplet *Oplet) restartOp(ctx context.Context, reason string) (err error) {
 		networkProject = oplet.strawberrySpeclet.NetworkProject
 	}
 
+	layerPaths := oplet.strawberrySpeclet.LayerPaths
+	if prepared.LayerPaths != nil {
+		layerPaths = *prepared.LayerPaths
+	}
 	var jobCount *int
 	if _, ok := spec["tasks"]; ok {
 		tasks, ok := spec["tasks"].(map[string]any)
@@ -1277,8 +1281,8 @@ func (oplet *Oplet) restartOp(ctx context.Context, reason string) (err error) {
 			if networkProject != nil {
 				task["network_project"] = *networkProject
 			}
-			if oplet.strawberrySpeclet.LayerPaths != nil {
-				task["layer_paths"] = oplet.strawberrySpeclet.LayerPaths
+			if layerPaths != nil {
+				task["layer_paths"] = layerPaths
 			}
 		}
 		jobCount = &totalJobCount

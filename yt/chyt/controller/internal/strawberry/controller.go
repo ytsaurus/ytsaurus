@@ -15,6 +15,9 @@ type PrepareResult struct {
 	Annotations map[string]any
 	OpletInfo   yson.RawValue
 	RunAsUser   bool
+	// LayerPaths overrides the common speclet layers when the controller has
+	// resolved and validated them. Nil preserves the common speclet behavior.
+	LayerPaths *[]ypath.Path
 }
 
 // Controller encapsulates particular application business logic, in particular:

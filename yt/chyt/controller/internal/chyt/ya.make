@@ -8,12 +8,14 @@ SRCS(
     fancy.go
     jdbc.go
     odbc.go
+    paths.go
     resources.go
     runtime.go
     speclet.go
 )
 
 GO_TEST_SRCS(
+    paths_test.go
     controller_test.go
     resources_test.go
 )

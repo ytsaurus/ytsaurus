@@ -37,6 +37,30 @@ Clique permissions are stored at `//sys/access_control_object_namespaces/chyt/<a
 - `remove`: Remove the clique.
 
 
+## Artifact access { #artifact-access }
+
+CHYT operations download their artifacts using the controller's service account.
+Administrators must restrict the directories available for these downloads with
+`allowed_artifact_path_prefixes` in the CHYT controller configuration, not in a clique's speclet.
+The restriction covers binaries, geodata, ODBC/JDBC files, and `layer_paths`.
+
+When the setting is omitted, the allowed directories are
+`//sys/bin/ytserver-clickhouse`, `//sys/bin/clickhouse-trampoline`, and
+`//sys/clickhouse/geodata`. An explicit list replaces these defaults; an empty
+list denies all externally supplied artifacts. Include any required layer
+directories explicitly.
+
+Every file under an allowed prefix must be suitable for disclosure to clique
+managers. Only trusted administrators should be able to modify these files or
+directories. Files available only to the controller must be stored outside the
+allowed directories. The controller resolves symbolic links, checks the target
+path, and pins the resulting file ID before submitting the operation.
+Special YPath syntax and relative path components are not accepted.
+
+Controller-generated configuration files are handled separately and do not need
+to be added to the allowlist. Keep the controller service account's permissions
+limited to the resources it needs; the allowlist does not change the operation's identity.
+
 ## Commands { #commands }
 
 ### Create { #create }
