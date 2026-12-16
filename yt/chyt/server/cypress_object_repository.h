@@ -21,6 +21,8 @@
 
 #include <Parsers/IAST_fwd.h>
 
+#include <Storages/IStorage_fwd.h>
+
 #include <functional>
 
 namespace NYT::NClickHouseServer {
@@ -65,6 +67,9 @@ public:
         NObjectClient::TObjectId ObjectId;
         NObjectClient::TObjectId SourceObjectId;
         NHydra::TRevision Revision;
+
+        std::string BrokerSourceIdentity;
+        std::optional<std::string> BrokerTopicId;
     };
 
     struct TPersistedTable
@@ -105,8 +110,8 @@ public:
 
     void WriteMaterializedView(
         const DB::ContextPtr& context,
-        const DB::StorageID& storageId,
-        const TMaterializedViewConfiguration& config);
+        const DB::StoragePtr& table,
+        const DB::ASTPtr& query);
 
     void WritePersistedTable(
         const DB::ContextPtr& context,

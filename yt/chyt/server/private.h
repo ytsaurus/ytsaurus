@@ -288,6 +288,7 @@ DEFINE_ENUM(EMaterializedViewSourceType,
     (TableRange)
     (Queue)
     (Query)
+    (BrokerTopic)
 );
 
 ////////////////////////////////////////////////////////////////////////////////

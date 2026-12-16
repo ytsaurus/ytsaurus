@@ -741,6 +741,9 @@ struct TMaterializedViewsConfig
     TDuration TableMountTimeout;
     TDuration TransactionTimeout;
 
+    // Without a topic ID, a recreated topic can inherit the previous checkpoint.
+    bool AllowBrokerTopicsWithoutId;
+
     REGISTER_YSON_STRUCT(TMaterializedViewsConfig);
 
     static void Register(TRegistrar registrar);

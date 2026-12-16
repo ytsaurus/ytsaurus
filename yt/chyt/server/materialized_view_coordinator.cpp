@@ -1,5 +1,6 @@
 #include "materialized_view_coordinator.h"
 
+#include "broker_topic.h"
 #include "config.h"
 #include "cypress_object_repository.h"
 #include "helpers.h"
@@ -382,7 +383,26 @@ struct TPartitionInfo
     TObjectId ObjectId;
     std::optional<int> PartitionIndex;
     i64 EndOffset = 0;
+    i64 FirstOffset = 0;
 };
+
+std::vector<TPartitionInfo> BuildBrokerPartitionInfos(
+    const TBrokerTopicSnapshot& snapshot,
+    TObjectId sourceObjectId)
+{
+    const auto& offsets = snapshot.Ranges;
+    std::vector<TPartitionInfo> result;
+    result.reserve(offsets.size());
+    for (const auto& partition : offsets) {
+        result.push_back({
+            .ObjectId = sourceObjectId,
+            .PartitionIndex = partition.PartitionIndex,
+            .EndOffset = partition.EndOffset,
+            .FirstOffset = partition.StartOffset,
+        });
+    }
+    return result;
+}
 
 std::vector<TPartitionInfo> FetchPartitionInfos(
     const NNative::IClientPtr& client,
@@ -1481,21 +1501,26 @@ public:
     {
         ProgressStore_->EnsureReady(transaction);
 
-        auto partitionInfos = FetchPartitionInfos(
-            client,
-            transaction->GetId(),
-            config.SourceType,
-            FromObjectId(config.SourceObjectId),
-            MasterReadOptions_);
-
         auto progress = New<TMaterializedViewProgress>();
+        std::vector<TPartitionInfo> partitionInfos;
+        if (config.SourceType == EMaterializedViewSourceType::BrokerTopic) {
+            partitionInfos = BuildBrokerPartitionInfos(config.BrokerSnapshot, config.SourceObjectId);
+        } else {
+            partitionInfos = FetchPartitionInfos(
+                client,
+                transaction->GetId(),
+                config.SourceType,
+                FromObjectId(config.SourceObjectId),
+                MasterReadOptions_);
+        }
+
         progress->NextRefreshTime = config.NextRefreshTime;
         progress->LastCompletedTimeslot = config.LastCompletedTimeslot;
         for (const auto& info : partitionInfos) {
             auto partition = New<TMaterializedViewPartitionProgress>();
             partition->ObjectId = info.ObjectId;
             partition->PartitionIndex = info.PartitionIndex;
-            partition->NextRowIndex = config.Populate ? 0 : info.EndOffset;
+            partition->NextRowIndex = config.Populate ? info.FirstOffset : info.EndOffset;
             partition->TotalRowCount = info.EndOffset;
             progress->AddPartition(std::move(partition));
         }
@@ -1550,6 +1575,9 @@ private:
                 RefreshHandlers_.clear();
                 LeadershipTransactionId_.reset();
                 return;
+            }
+            if (view.SourceType == EMaterializedViewSourceType::BrokerTopic) {
+                continue;
             }
             viewIds.insert(view.ObjectId);
 

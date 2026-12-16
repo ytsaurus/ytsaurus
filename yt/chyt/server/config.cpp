@@ -603,6 +603,8 @@ void TMaterializedViewsConfig::Register(TRegistrar registrar)
         .Default(TDuration::Seconds(30));
     registrar.Parameter("transaction_timeout", &TThis::TransactionTimeout)
         .Default(TDuration::Minutes(30));
+    registrar.Parameter("allow_broker_topics_without_id", &TThis::AllowBrokerTopicsWithoutId)
+        .Default(false);
 }
 
 void TDictionaryAccessControlConfig::Register(TRegistrar registrar)
