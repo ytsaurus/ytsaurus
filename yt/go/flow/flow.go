@@ -1,7 +1,12 @@
 package flow
 
 import (
+	"context"
 	"os"
+	"os/signal"
+	"reflect"
+	"syscall"
+	"time"
 
 	"go.ytsaurus.tech/yt/go/flow/runner"
 	"go.ytsaurus.tech/yt/go/schema"
@@ -11,6 +16,12 @@ import (
 type Pipeline struct {
 	computations []*Computation
 	streams      []Stream
+	resources    []resourceRegistration
+}
+
+type resourceRegistration struct {
+	className string
+	factory   func() Resource
 }
 
 // NewPipeline returns a pipeline with no computations.
@@ -21,6 +32,26 @@ func NewPipeline() *Pipeline {
 // Add registers computations to serve. Duplicate ids are reported when the server is built.
 func (p *Pipeline) Add(computations ...*Computation) {
 	p.computations = append(p.computations, computations...)
+}
+
+// AddResource declares a companion-hosted resource class this pipeline can
+// build. The factory must return a fresh instance on every call: an earlier
+// instance may still be in use and will be unloaded independently.
+// Duplicate class names are reported when the server is built.
+func (p *Pipeline) AddResource(className string, factory func() Resource) {
+	p.resources = append(p.resources, resourceRegistration{className: className, factory: factory})
+}
+
+// AddResource declares a companion-hosted resource class named by its derived
+// class name — the package path joined with the type name — with instances
+// built as new(T). Use Pipeline.AddResource to pick the name and the factory
+// explicitly.
+func AddResource[T any, PT interface {
+	*T
+	Resource
+}](p *Pipeline) {
+	t := reflect.TypeFor[T]()
+	p.AddResource(t.PkgPath()+"."+t.Name(), func() Resource { return PT(new(T)) })
 }
 
 // AddStreams registers schemas that the runner adds to the pipeline spec.
@@ -43,6 +74,11 @@ func (p *Pipeline) Server(opts ...ServerOption) (*Server, error) {
 	server := NewServer(config, opts...)
 	if err := server.Register(p.computations...); err != nil {
 		return nil, err
+	}
+	for _, registration := range p.resources {
+		if err := server.RegisterResource(registration.className, registration.factory); err != nil {
+			return nil, err
+		}
 	}
 	return server, nil
 }
@@ -68,5 +104,13 @@ func (p *Pipeline) Run(opts ...ServerOption) error {
 	if err != nil {
 		return err
 	}
-	return server.Start()
+	if len(p.resources) == 0 {
+		return server.Start()
+	}
+
+	// Only the companion entry point owns signal handling. Embedded servers
+	// are stopped explicitly by their callers.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+	defer stop()
+	return server.runUntilShutdown(ctx, 20*time.Second)
 }

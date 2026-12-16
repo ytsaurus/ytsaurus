@@ -27,6 +27,8 @@ type RequestRuntime struct {
 	external map[string]*StatesHolder[ExternalState]
 	joined   map[string]*StatesHolder[ExternalState]
 
+	resources map[string]Resource
+
 	trackedStates     map[trackedStateKey]trackedState
 	trackedStateOrder []trackedState
 }
@@ -50,6 +52,24 @@ func NewRequestRuntime(job *Job) *RequestRuntime {
 // SetStreamSpecs replaces the streams for this request.
 func (r *RequestRuntime) SetStreamSpecs(streams StreamSpecs) {
 	r.streams = streams
+}
+
+// SetResources supplies the companion-hosted resources of this request by alias.
+func (r *RequestRuntime) SetResources(resources map[string]Resource) {
+	r.resources = resources
+}
+
+// GetResource returns a companion-hosted resource by the alias from the
+// computation's required_resource_ids entry (the resource id when no alias is
+// set).
+func (r *RequestRuntime) GetResource(alias string) (Resource, error) {
+	resource, ok := r.resources[alias]
+	if !ok {
+		return nil, xerrors.Errorf(
+			"flow: %w: %q; companion-hosted resources must be listed in the computation's required_resource_ids",
+			ErrResourceNotAvailable, alias)
+	}
+	return resource, nil
 }
 
 // SetWatermark records a stream event watermark.

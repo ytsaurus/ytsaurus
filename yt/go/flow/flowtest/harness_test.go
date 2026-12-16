@@ -429,6 +429,70 @@ func TestHarnessRejectsUnknownInputStream(t *testing.T) {
 	require.Contains(t, reported, `input stream "clicks" is not in Streams`)
 }
 
+type stubResource struct{}
+
+func (stubResource) Load(context.Context, *flow.ResourceContext) error { return nil }
+
+func TestHarnessHandsResourcesToUserCode(t *testing.T) {
+	view := stubResource{}
+	var observed flow.Resource
+	var missingErr error
+	computation := flow.NewRowComputation("reader", flow.RowFunc(
+		func(_ context.Context, rt flow.Runtime, _ flow.ExtendedMessage, _ flow.OutputCollector) error {
+			var err error
+			if observed, err = rt.GetResource("view"); err != nil {
+				return err
+			}
+			_, missingErr = rt.GetResource("absent")
+			return nil
+		}))
+
+	h := New(t, computation, Options{
+		Streams:   map[string]flow.Schema{"words": wordSchema},
+		Resources: map[string]flow.Resource{"view": view},
+	})
+
+	h.Process(h.Message("words", Row{"word": "hello"}))
+
+	require.Equal(t, view, observed)
+	require.ErrorIs(t, missingErr, flow.ErrResourceNotAvailable)
+}
+
+func TestUseResourceTypesTheLookup(t *testing.T) {
+	type dictionary interface {
+		flow.Resource
+		Lookup(string) string
+	}
+	var typed stubResource
+	var typedErr, wrongTypeErr, interfaceErr, missingErr error
+	computation := flow.NewRowComputation("reader", flow.RowFunc(
+		func(_ context.Context, rt flow.Runtime, _ flow.ExtendedMessage, _ flow.OutputCollector) error {
+			typed, typedErr = flow.UseResource[stubResource](rt, "view")
+			_, wrongTypeErr = flow.UseResource[*otherResource](rt, "view")
+			_, interfaceErr = flow.UseResource[dictionary](rt, "view")
+			_, missingErr = flow.UseResource[stubResource](rt, "absent")
+			return nil
+		}))
+
+	h := New(t, computation, Options{
+		Streams:   map[string]flow.Schema{"words": wordSchema},
+		Resources: map[string]flow.Resource{"view": stubResource{}},
+	})
+
+	h.Process(h.Message("words", Row{"word": "hello"}))
+
+	require.NoError(t, typedErr)
+	require.Equal(t, stubResource{}, typed)
+	// A wrong binding names the alias and both types instead of panicking.
+	require.ErrorContains(t, wrongTypeErr, `"view"`)
+	require.ErrorContains(t, wrongTypeErr, "stubResource")
+	require.ErrorContains(t, wrongTypeErr, "want *flowtest.otherResource")
+	require.ErrorContains(t, interfaceErr, "want flowtest.dictionary")
+	require.ErrorIs(t, missingErr, flow.ErrResourceNotAvailable)
+}
+
+type otherResource struct{ stubResource }
+
 type failing struct{}
 
 func (failing) OnMessage(context.Context, flow.Runtime, flow.ExtendedMessage, flow.OutputCollector) error {

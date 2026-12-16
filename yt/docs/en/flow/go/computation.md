@@ -358,6 +358,7 @@ close(results)
 | Method | Description |
 | --- | --- |
 | `rt.MessageBuilder(streamID)` | Create a `MessageBuilder` for the given output [stream](../../flow/concepts/glossary.md#stream-and-computation) |
+| `rt.GetResource(alias)` | A [companion resource](#companion-resources) by alias or ID |
 | `rt.Parameters()` | Computation parameters from the static spec |
 | `rt.DynamicParameters()` | Computation parameters from the dynamic spec |
 | `rt.KeySchema()` | The schema of the [key](../../flow/concepts/glossary.md#key) the batch is grouped by |
@@ -535,14 +536,28 @@ To start a Go companion, declare the `CompanionManager` resource in the static s
 
 Use `parameters.process_batch_timeout` to set the [batch timeout](../concepts/companion.md#timeouts) independently of `parameters.timeout` for control requests.
 
-The `resource_class_name` parameter points to the resource class that will start the companion.
-For a Go companion, `resource_class_name` must always be `NYT::NFlow::NCompanion::TCompanionManager`.
+To start a Go companion, set the manager’s `resource_class_name` to `NYT::NFlow::NCompanion::TCompanionManager`.
 
 The companion process is described by the `entrypoint` parameter (`executable`, `args`, `env`); the worker starts the companion itself and monitors its lifecycle. When [starting a pipeline from a host](getting-started.md#launch) through `pipeline.Run()`, you don’t need to fill in `entrypoint` manually: the Go binary writes `entrypoint = {"executable" = "./go_companion"}` itself, and `flow_server` delivers the binary to the job under that name.
 
 The `companion_process_count` parameter is accepted and validated by a Go companion but sets nothing: pre-forking is needed by Python because of the GIL, whereas a Go companion serves requests concurrently with goroutines. For details, see [Companion parallelism](getting-started.md#companion-process-count).
 
 For more on specs, see the [Spec, DynamicSpec, and Config](../../flow/concepts/spec.md) section.
+
+## Companion resources {#companion-resources}
+
+If several jobs need the same dictionary or connection pool, host it in the Go companion process. Jobs in that process share the instance, so it must support concurrent access from multiple goroutines.
+
+1. Implement `flow.Resource` with the method `Load(context.Context, *flow.ResourceContext) error`. The context provides the resource ID (`ResourceID`), static and dynamic parameters (`Parameters` and `DynamicParameters`), and dependencies by local alias (`Dependencies`).
+1. Before calling `pipeline.Run()`, register the type with `flow.AddResource[Dictionary](pipeline)`. The SDK creates instances with `new(Dictionary)`. The implementation name combines the package path and type name, for example, `main.Dictionary`. To set the name and factory explicitly, call `pipeline.AddResource("Dictionary", func() flow.Resource { return &Dictionary{} })`. The factory must return a fresh instance on every call. An earlier batch may still use the previous instance, and the SDK unloads it independently.
+1. [Wire the resource into the spec](../concepts/companion.md#companion-resources). Set `parameters.companion_resource_class` to the registered name. Go companions run only on workers. In each computation’s `required_resource_ids`, set `worker = %true` and `controller = %false` for the Go resource, its manager, and any resource that depends on either of them directly or indirectly. Flags in `dependencies` do not prevent the controller from loading a dependency.
+1. In the handler, look up the resource by its alias in `required_resource_ids`, for example, `dict, err := flow.UseResource[*Dictionary](rt, "dict")`. If you omit the alias, use the resource ID. Check the error: the type might not match, and you can detect an unavailable resource with `errors.Is(err, flow.ErrResourceNotAvailable)`. Look up the resource again for every batch.
+
+To apply new dynamic parameters, implement `Reconfigure(context.Context, *flow.ResourceContext) error`. Without this method, changes to the resource's own dynamic parameters leave the object unchanged. When a dependency reference changes, the SDK creates a new instance of the dependent resource and calls `Load`. Batches already in progress can access the object during `Reconfigure`, so synchronize access to mutable data.
+
+To release external resources, implement `Unload()`. The SDK calls it after the last holder releases a retired instance and also when `Load` fails. Handle partially initialized objects.
+
+See the [dependency chain example]({{source-root}}/yt/yt/flow/tests/companion/resource/go/pipeline/main.go) and [its spec]({{source-root}}/yt/yt/flow/tests/companion/resource/go/pipeline/pipeline.yson). In computation tests, pass ready-to-use instances by alias in `flowtest.Options.Resources`.
 
 ## See also
 

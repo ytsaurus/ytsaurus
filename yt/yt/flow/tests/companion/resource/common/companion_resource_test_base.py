@@ -1,6 +1,6 @@
 """Shared body of the per-language companion-resource end-to-end tests.
 
-The C++, Java and Python companions host the same three-resource chain.
+The C++, Go, Java and Python companions host the same three-resource chain.
 Both the greeting and its dependency copy their input value only at load time.
 The mapper exposes the result, the dynamic suffix and the serving process in
 every output row. The scenario asserts that:

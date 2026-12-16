@@ -1,15 +1,19 @@
 package flow
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime/pprof"
 	"slices"
 	"strconv"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -611,6 +615,367 @@ func TestGetJfrIsJavaOnly(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, companion.EResponseStatus_RS_ERROR, rsp.GetStatus())
 	require.Contains(t, rsp.GetErrorMessage(), "Java")
+}
+
+func TestProcessBatchRejectsUninitializedResourceInBand(t *testing.T) {
+	_, client := startResourceTestServer(t, resourceReadingComputation(nil))
+
+	req := resourceProcessBatchRequest(t, 0)
+	rsp, err := client.ProcessBatch(context.Background(), req)
+	require.NoError(t, err)
+	require.Equal(t, companion.EResponseStatus_RS_RESOURCE_NOT_INITIALIZED, rsp.GetStatus())
+}
+
+func TestProcessBatchSeesInitializedResource(t *testing.T) {
+	observed := make(chan Resource, 1)
+	_, client := startResourceTestServer(t, resourceReadingComputation(observed))
+	ctx := context.Background()
+
+	initRsp, err := client.ResourceExecute(ctx, &companion.TReqResourceExecute{
+		RequestId:  misc.NewProtoFromGUID(testRequestID),
+		ResourceId: proto.String("r"),
+		Command:    companion.EResourceCommand_RC_INIT.Enum(),
+		Argument:   initArg(t, defaultInitSpec()),
+	})
+	require.NoError(t, err)
+	require.Equal(t, companion.EResourceExecuteStatus_RES_OK, initRsp.GetStatus())
+
+	rsp, err := client.ProcessBatch(ctx, resourceProcessBatchRequest(t, 0))
+	require.NoError(t, err)
+	require.Equal(t, companion.EResponseStatus_RS_OK, rsp.GetStatus())
+
+	resource := <-observed
+	tracking, ok := resource.(*trackingResource)
+	require.True(t, ok)
+	require.True(t, tracking.loaded)
+
+	// A reference at a stale configuration generation rejects the batch in-band.
+	rsp, err = client.ProcessBatch(ctx, resourceProcessBatchRequest(t, 3))
+	require.NoError(t, err)
+	require.Equal(t, companion.EResponseStatus_RS_RESOURCE_NOT_INITIALIZED, rsp.GetStatus())
+}
+
+func TestProcessBatchKeepsResourceAliveUntilItFinishes(t *testing.T) {
+	observed := make(chan Resource, 1)
+	proceed := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(proceed) })
+	defer resume()
+	computation := NewRowComputation("counter", RowFunc(
+		func(_ context.Context, rt Runtime, _ ExtendedMessage, _ OutputCollector) error {
+			resource, err := rt.GetResource("view")
+			if err != nil {
+				return err
+			}
+			observed <- resource
+			<-proceed
+			return nil
+		}))
+
+	_, client := startResourceTestServer(t, computation)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	initRsp, err := client.ResourceExecute(ctx, &companion.TReqResourceExecute{
+		RequestId:  misc.NewProtoFromGUID(testRequestID),
+		ResourceId: proto.String("r"),
+		Command:    companion.EResourceCommand_RC_INIT.Enum(),
+		Argument:   initArg(t, defaultInitSpec()),
+	})
+	require.NoError(t, err)
+	require.Equal(t, companion.EResourceExecuteStatus_RES_OK, initRsp.GetStatus())
+
+	type batchResult struct {
+		rsp *companion.TRspProcessBatch
+		err error
+	}
+	results := make(chan batchResult, 1)
+	request := resourceProcessBatchRequest(t, 0)
+	go func() {
+		rsp, err := client.ProcessBatch(ctx, request)
+		results <- batchResult{rsp: rsp, err: err}
+	}()
+
+	var resource *trackingResource
+	select {
+	case value := <-observed:
+		require.IsType(t, resource, value)
+		resource = value.(*trackingResource)
+	case result := <-results:
+		t.Fatalf("batch returned before resource lookup: response=%v, error=%v", result.rsp, result.err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+
+	// Retiring the resource under the running batch must not tear down the
+	// instance the computation is still holding.
+	unloadRsp, err := client.ResourceExecute(ctx, &companion.TReqResourceExecute{
+		RequestId:  misc.NewProtoFromGUID(testRequestID),
+		ResourceId: proto.String("r"),
+		Command:    companion.EResourceCommand_RC_UNLOAD.Enum(),
+		Argument:   unloadArg(t, incarnationA),
+	})
+	require.NoError(t, err)
+	require.Equal(t, companion.EResourceExecuteStatus_RES_OK, unloadRsp.GetStatus())
+	require.False(t, resource.unloaded)
+
+	resume()
+	result := <-results
+	require.NoError(t, result.err)
+	require.Equal(t, companion.EResponseStatus_RS_OK, result.rsp.GetStatus())
+
+	// The batch released the last reference, so the hook has run by now.
+	require.True(t, resource.unloaded)
+}
+
+func TestResourceExecuteReportsUnknownClass(t *testing.T) {
+	_, client := startResourceTestServer(t, resourceReadingComputation(nil))
+
+	spec := defaultInitSpec()
+	spec.resourceClass = "Unknown"
+	rsp, err := client.ResourceExecute(context.Background(), &companion.TReqResourceExecute{
+		RequestId:  misc.NewProtoFromGUID(testRequestID),
+		ResourceId: proto.String("r"),
+		Command:    companion.EResourceCommand_RC_INIT.Enum(),
+		Argument:   initArg(t, spec),
+	})
+	require.NoError(t, err)
+	require.Equal(t, companion.EResourceExecuteStatus_RES_RESOURCE_NOT_FOUND, rsp.GetStatus())
+	require.Contains(t, rsp.GetError().GetMessage(), "no factory")
+}
+
+func TestCompanionShutdownDrainsBatchBeforeResourceUnload(t *testing.T) {
+	t.Run("graceful", func(t *testing.T) { testCompanionShutdown(t, false) })
+	t.Run("forced", func(t *testing.T) { testCompanionShutdown(t, true) })
+}
+
+func testCompanionShutdown(t *testing.T, force bool) {
+	ctx, shutdown := context.WithCancel(context.Background())
+	defer shutdown()
+	inBatch := make(chan struct{})
+	canceled := make(chan struct{})
+	proceed := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(proceed) })
+	defer resume()
+	resource := &trackingResource{}
+	s := NewServer(Config{}, withoutCPUAccounting(), withoutMemoryAccounting())
+	require.NoError(t, s.RegisterResource("TrackingResource", func() Resource { return resource }))
+	require.NoError(t, s.Register(NewRowComputation("counter", RowFunc(
+		func(ctx context.Context, rt Runtime, _ ExtendedMessage, _ OutputCollector) error {
+			if _, err := rt.GetResource("view"); err != nil {
+				return err
+			}
+			close(inBatch)
+			select {
+			case <-proceed:
+				return nil
+			case <-ctx.Done():
+				close(canceled)
+				<-proceed
+				return ctx.Err()
+			}
+		}))))
+
+	done := make(chan error, 1)
+	gracePeriod := 20 * time.Second
+	if force {
+		gracePeriod = 0
+	}
+	go func() { done <- s.runUntilShutdown(ctx, gracePeriod) }()
+	require.Eventually(t, s.Running, 5*time.Second, time.Millisecond)
+	port := s.Port()
+	client := dial(t, port)
+	rpcCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	initRsp, err := client.ResourceExecute(rpcCtx, &companion.TReqResourceExecute{
+		RequestId:  misc.NewProtoFromGUID(testRequestID),
+		ResourceId: proto.String("r"),
+		Command:    commandInit.Enum(),
+		Argument:   initArg(t, defaultInitSpec()),
+	})
+	require.NoError(t, err)
+	require.Equal(t, resOK, initRsp.GetStatus())
+
+	request := resourceProcessBatchRequest(t, 0)
+	result := make(chan error, 1)
+	go func() {
+		_, err := client.ProcessBatch(rpcCtx, request)
+		result <- err
+	}()
+	select {
+	case <-inBatch:
+	case err := <-result:
+		t.Fatalf("batch returned before entering user code: %v", err)
+	}
+
+	shutdown()
+	if force {
+		select {
+		case <-canceled:
+		case <-rpcCtx.Done():
+			t.Fatal("forced stop did not cancel the handler")
+		}
+		require.Error(t, <-result)
+		select {
+		case err := <-done:
+			t.Fatalf("shutdown returned while the canceled handler held the resource: %v", err)
+		case <-time.After(100 * time.Millisecond):
+		}
+		resume()
+	} else {
+		// GracefulStop closes the listener before it waits for this batch.
+		require.Eventually(t, func() bool {
+			conn, err := net.DialTimeout("tcp", net.JoinHostPort("localhost", strconv.Itoa(port)), time.Second)
+			if err != nil {
+				return true
+			}
+			_ = conn.Close()
+			return false
+		}, 5*time.Second, time.Millisecond)
+		resume()
+		require.NoError(t, <-result)
+	}
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-rpcCtx.Done():
+		t.Fatal("shutdown did not finish after releasing the handler")
+	}
+	require.Equal(t, 1, resource.unloadCount)
+}
+
+// The subprocess uses the real signal handler installed by Pipeline.Run.
+func TestPipelineRunUnloadsResourceOnSIGTERM(t *testing.T) {
+	const readyEnv = "FLOW_TEST_COMPANION_READY"
+	if ready := os.Getenv(readyEnv); ready != "" {
+		p := NewPipeline()
+		resource := &trackingResource{}
+		p.AddResource("TrackingResource", func() Resource { return resource })
+		server := make(chan *Server, 1)
+		done := make(chan error, 1)
+		go func() {
+			done <- p.Run(withoutCPUAccounting(), withoutMemoryAccounting(), func(s *Server) { server <- s })
+		}()
+		s := <-server
+		require.Eventually(t, s.Running, 5*time.Second, time.Millisecond)
+		require.NoError(t, os.WriteFile(ready, []byte(strconv.Itoa(s.Port())), 0600))
+		require.NoError(t, <-done)
+		require.Equal(t, 1, resource.unloadCount)
+		require.Equal(t, "sigterm-resource", resource.rctx.ResourceID)
+		fmt.Println("unloaded", resource.rctx.ResourceID)
+		return
+	}
+
+	ready := filepath.Join(t.TempDir(), "port")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), readyEnv+"="+ready, ModeEnvVar+"="+WorkerMode, ConfigEnvVar+"={port=0;}")
+	var output bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &output, &output
+	require.NoError(t, cmd.Start())
+	defer func() {
+		if cmd.ProcessState == nil {
+			cancel()
+			_ = cmd.Wait()
+		}
+		if t.Failed() {
+			t.Log(output.String())
+		}
+	}()
+	var port int
+	require.Eventually(t, func() bool {
+		raw, err := os.ReadFile(ready)
+		if err != nil {
+			return false
+		}
+		port, err = strconv.Atoi(string(raw))
+		return err == nil && port > 0
+	}, 10*time.Second, 10*time.Millisecond)
+	rsp, err := dial(t, port).ResourceExecute(ctx, &companion.TReqResourceExecute{
+		RequestId:  misc.NewProtoFromGUID(testRequestID),
+		ResourceId: proto.String("sigterm-resource"),
+		Command:    commandInit.Enum(),
+		Argument:   initArg(t, defaultInitSpec()),
+	})
+	require.NoError(t, err)
+	require.Equal(t, resOK, rsp.GetStatus())
+	require.NoError(t, cmd.Process.Signal(syscall.SIGTERM))
+	require.NoError(t, cmd.Wait())
+	require.Contains(t, output.String(), "unloaded sigterm-resource")
+}
+
+func TestServerStopUnloadsHostedResources(t *testing.T) {
+	instances := make(chan *trackingResource, 1)
+	s := NewServer(Config{}, withoutCPUAccounting(), withoutMemoryAccounting())
+	require.NoError(t, s.Register(resourceReadingComputation(nil)))
+	require.NoError(t, s.RegisterResource("TrackingResource", func() Resource {
+		resource := &trackingResource{}
+		instances <- resource
+		return resource
+	}))
+	require.NoError(t, s.StartAsync())
+	t.Cleanup(s.Stop)
+	client := dial(t, s.Port())
+
+	initRsp, err := client.ResourceExecute(context.Background(), &companion.TReqResourceExecute{
+		RequestId:  misc.NewProtoFromGUID(testRequestID),
+		ResourceId: proto.String("r"),
+		Command:    companion.EResourceCommand_RC_INIT.Enum(),
+		Argument:   initArg(t, defaultInitSpec()),
+	})
+	require.NoError(t, err)
+	require.Equal(t, companion.EResourceExecuteStatus_RES_OK, initRsp.GetStatus())
+	resource := <-instances
+
+	// The generation that stops takes its hosted instances with it, instead of
+	// leaving their pools and goroutines running beside a restart's.
+	s.Stop()
+	require.Equal(t, 1, resource.unloadCount)
+
+	s.Stop()
+	require.Equal(t, 1, resource.unloadCount)
+}
+
+func startResourceTestServer(
+	t *testing.T,
+	computation *Computation,
+) (*Server, companion.CompanionServiceClient) {
+	t.Helper()
+
+	s := NewServer(Config{}, withoutCPUAccounting(), withoutMemoryAccounting())
+	require.NoError(t, s.Register(computation))
+	require.NoError(t, s.RegisterResource("TrackingResource", func() Resource { return &trackingResource{} }))
+	require.NoError(t, s.StartAsync())
+	t.Cleanup(s.Stop)
+
+	return s, dial(t, s.Port())
+}
+
+func resourceReadingComputation(observed chan Resource) *Computation {
+	return NewRowComputation("counter", RowFunc(
+		func(_ context.Context, rt Runtime, _ ExtendedMessage, _ OutputCollector) error {
+			resource, err := rt.GetResource("view")
+			if err != nil {
+				return err
+			}
+			if observed != nil {
+				observed <- resource
+			}
+			return nil
+		}))
+}
+
+func resourceProcessBatchRequest(t *testing.T, configurationGeneration uint64) *companion.TReqProcessBatch {
+	t.Helper()
+
+	req := processBatchRequest(t, protoJobInfo(t))
+	req.JobInfo.CompanionResources = []*companion.TCompanionResourceInstanceReference{{
+		ResourceId:              proto.String("r"),
+		IncarnationId:           misc.NewProtoFromGUID(mustParseGUID(t, incarnationA)),
+		ConfigurationGeneration: proto.Uint64(configurationGeneration),
+		Alias:                   proto.String("view"),
+	}}
+	return req
 }
 
 func startTestServer(t *testing.T, computations ...*Computation) (*Server, companion.CompanionServiceClient) {

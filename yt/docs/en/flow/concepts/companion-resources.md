@@ -2,7 +2,7 @@
 
 A companion resource is a heavyweight object managed by Flow that lives in a companion process and is available to user process functions. Examples include an unpacked dictionary, model, or connection pool. The resource belongs to the whole companion process rather than a single job, so it must not hold mutable job state and must support concurrent use.
 
-The C++, Java/Kotlin, and Python companions support resources. In Go, `ResourceExecute` returns `Unsupported`.
+The C++, Go, Java/Kotlin, and Python companions support resources.
 
 ## Components {#components}
 

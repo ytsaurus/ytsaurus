@@ -12,6 +12,8 @@ SRCS(
     output.go
     protomap.go
     payload.go
+    resource.go
+    resource_store.go
     server.go
     state.go
     stream.go
@@ -28,6 +30,7 @@ GO_TEST_SRCS(
     output_test.go
     protomap_test.go
     payload_test.go
+    resource_store_test.go
     server_test.go
     state_test.go
     stream_test.go

@@ -41,7 +41,34 @@ func jobFromProto(id guid.GUID, computationID string, info *companion.TJobInfo) 
 	if err != nil {
 		return nil, xerrors.Errorf("flow: job %v: %w", id, err)
 	}
-	return NewJob(id, computationID, streams, info.GetSpec(), info.GetDynamicSpec())
+	job, err := NewJob(id, computationID, streams, info.GetSpec(), info.GetDynamicSpec())
+	if err != nil {
+		return nil, err
+	}
+	job.companionResources = companionResourcesFromProto(info.GetCompanionResources())
+	return job, nil
+}
+
+func companionResourcesFromProto(
+	protoReferences []*companion.TCompanionResourceInstanceReference,
+) []CompanionResourceReference {
+	if len(protoReferences) == 0 {
+		return nil
+	}
+	references := make([]CompanionResourceReference, 0, len(protoReferences))
+	for _, protoReference := range protoReferences {
+		reference := CompanionResourceReference{
+			ResourceID:              protoReference.GetResourceId(),
+			IncarnationID:           misc.NewGUIDFromProto(protoReference.GetIncarnationId()),
+			ConfigurationGeneration: protoReference.GetConfigurationGeneration(),
+		}
+		if protoReference.Alias != nil {
+			reference.Alias = protoReference.GetAlias()
+			reference.HasAlias = true
+		}
+		references = append(references, reference)
+	}
+	return references
 }
 
 func putJobFromProto(req *companion.TReqPutJob) (*Job, error) {
