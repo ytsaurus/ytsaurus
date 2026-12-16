@@ -709,7 +709,7 @@ bool IsTzOrOptionalTzType(const NTableClient::TLogicalTypePtr& logicalType, bool
 {
     if (checkForOptional) {
         if (logicalType->GetMetatype() == ELogicalMetatype::Optional) {
-            return IsTzOrOptionalTzType(logicalType->AsOptionalTypeRef().GetElement(), false);
+            return IsTzOrOptionalTzType(logicalType->AsOptionalTypeRef().GetElement(), /*checkForOptional*/ false);
         }
     }
     if (logicalType->GetMetatype() != ELogicalMetatype::Simple) {

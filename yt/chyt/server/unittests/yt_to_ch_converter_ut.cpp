@@ -31,8 +31,9 @@
 
 #include <yt/yt/core/ytree/convert.h>
 
-#include <library/cpp/yt/string/stream.h>
 #include <library/cpp/yt/coding/zig_zag.h>
+
+#include <library/cpp/yt/string/stream.h>
 
 #include <library/cpp/iterator/functools.h>
 
@@ -941,8 +942,11 @@ TEST_F(TYTToCHConversionTest, TzColumnarEncodings)
                     filteredValue = DB::Tuple{filteredValue, DB::UInt64(0)};
                 }
                 ExpectDataConversion(descriptor, &column, {firstValue, firstValue, nullValue, nullValue, secondValue});
-                ExpectDataConversion(descriptor, &column, filterHint, {
-                    rle ? firstValue : filteredValue, firstValue, nullValue, nullValue, secondValue});
+                ExpectDataConversion(
+                    descriptor,
+                    &column,
+                    filterHint,
+                    {rle ? firstValue : filteredValue, firstValue, nullValue, nullValue, secondValue});
             }
         }
     }
@@ -958,7 +962,7 @@ TEST_F(TYTToCHConversionTest, TzRejectsWrongPayloadLength)
     };
     for (bool asTuple : {false, true}) {
         TComplexTypeFieldDescriptor descriptor(asTuple ? TaggedLogicalType(TzAsTupleTag, type) : type);
-        for (auto& payload : encoded) {
+        for (const auto& payload : encoded) {
             auto yson = TYsonStringBufs{TYsonStringBuf(payload)};
             auto [rows, rowsOwner] = YsonStringBufsToVariadicUnversionedValues(yson);
             auto [column, columnOwner] = UnversionedValuesToYtColumn(rows, TColumnSchema("tz", type));
