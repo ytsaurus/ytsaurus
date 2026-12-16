@@ -1,5 +1,7 @@
 #include "computation.h"
 
+#include "private.h"
+
 #include <yt/yt/flow/library/cpp/computation/swift_ordered_source_computation.h>
 
 #include <yt/yt/flow/library/cpp/common/registry.h>
@@ -97,6 +99,7 @@ void TProcessFunctionComputationBase<TBase>::DoProcess(IInputContextPtr input, I
     auto resetTimestamp = Finally([runtimeContext = RuntimeContext_] {
         runtimeContext->SetOutputSystemTimestampProvider({});
     });
+    auto traceGuard = NDetail::CreateUserCodeTraceContextGuard();
     Batch_->Process(input, output, RuntimeContext_);
 }
 

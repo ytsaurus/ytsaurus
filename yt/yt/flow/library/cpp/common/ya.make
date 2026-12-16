@@ -38,6 +38,7 @@ SRCS(
     message_batcher.cpp
     message_migration.cpp
     message.cpp
+    message_trace_context.cpp
     output_collector.cpp
     payload_converter.cpp
     payload_validation.cpp
