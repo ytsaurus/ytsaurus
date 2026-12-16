@@ -34,10 +34,12 @@
 #include <yt/yql/providers/ytflow/job/yql_ytflow_source_transformer.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/queue.h>
 #include <util/generic/yexception.h>
 #include <util/stream/str.h>
 #include <util/string/builder.h>
 #include <util/string/cast.h>
+#include <util/string/join.h>
 
 #include <google/protobuf/any.pb.h>
 
@@ -115,9 +117,101 @@ void AddLambdaFiles(
     });
 }
 
-} // anonymous namespace
+THashMap<const TExprNode*, TString> ResolveComputationNamePrefixes(
+    const TVector<TYtflowOpBase>& operations,
+    const THashMap<const TExprNode*, TVector<TYtflowPersistentSink>>& sinks,
+    TBuildPipelineSpecContext& buildCtx)
+{
+    auto& ctx = buildCtx.ExprContext;
+    const auto& configuration = buildCtx.RunOptions.VersionedConfig();
+    const auto& types = *buildCtx.RunOptions.Types();
 
-namespace {
+    THashMap<const TExprNode*, TVector<const TExprNode*>> adjacentNodes;
+    for (const auto& operation : operations) {
+        for (const auto& source : operation.Sources()) {
+            if (auto output = source.Maybe<TYtflowOutput>()) {
+                const auto* producer = output.Cast().Operation().Raw();
+                adjacentNodes[operation.Raw()].push_back(producer);
+                adjacentNodes[producer].push_back(operation.Raw());
+            }
+        }
+    }
+
+    THashMap<const TExprNode*, TString> result;
+    for (const auto& operation : operations) {
+        if (!result.emplace(operation.Raw(), TString()).second) {
+            continue;
+        }
+
+        TQueue<const TExprNode*> component;
+        component.push(operation.Raw());
+
+        TVector<const TExprNode*> members;
+        TVector<TString> prefixes;
+
+        const auto addPrefix = [&] (const TExprNode::TPtr& world) {
+            YQL_ENSURE(configuration);
+            const auto config = configuration->GetSettingsForNode(*world);
+            const auto prefix = config->ComputationNamePrefix.Get(NCommon::ALL_CLUSTERS).GetOrElse(TString());
+            prefixes.push_back(prefix);
+        };
+
+        while (!component.empty()) {
+            const auto* member = component.front();
+            component.pop();
+            members.push_back(member);
+
+            for (const auto& source : TYtflowOpBase(member).Sources()) {
+                if (auto persistentSource = source.Maybe<TYtflowPersistentSource>()) {
+                    const auto read = persistentSource.Cast().Input()
+                        .Cast<TYtflowReadWrap>().Input();
+                    auto* integration = GetYtflowIntegration(read.Ref(), types);
+                    YQL_ENSURE(integration);
+                    addPrefix(integration->GetReadWorld(read.Ref(), ctx));
+                }
+            }
+
+            if (const auto* persistentSinks = sinks.FindPtr(member)) {
+                for (const auto& sink : *persistentSinks) {
+                    const auto write = sink.Write().Cast<TYtflowWriteWrap>().Input();
+                    auto* integration = GetYtflowIntegration(write.Ref(), types);
+                    YQL_ENSURE(integration);
+                    addPrefix(integration->GetWriteWorld(write.Ref(), ctx));
+                }
+            }
+
+            if (const auto* adjacent = adjacentNodes.FindPtr(member)) {
+                for (const auto* neighbour : *adjacent) {
+                    if (result.emplace(neighbour, TString()).second) {
+                        component.push(neighbour);
+                    }
+                }
+            }
+        }
+
+        SortUnique(prefixes);
+
+        if (prefixes.size() > 1) {
+            TVector<TString> quotedPrefixes;
+            for (const auto& prefix : prefixes) {
+                quotedPrefixes.push_back(prefix.Quote());
+            }
+            throw TErrorException(TIssuesIds::DEFAULT_ERROR)
+                << "Conflicting ComputationNamePrefix values in one connected component: "
+                << JoinSeq(", ", quotedPrefixes);
+        }
+
+        const auto prefix = prefixes.empty()
+            ? TString()
+            : prefixes.front();
+
+        for (const auto* member : members) {
+            result[member] = prefix;
+        }
+    }
+
+    return result;
+}
 
 void EnsureFunctionRegistryResource(
     NYT::NFlow::TComputationSpecPtr computationSpec,
@@ -1252,7 +1346,7 @@ using namespace NNodes;
 
 TBuildPipelineSpecContext::TBuildPipelineSpecContext(
     NPrepare::TContext& prepareCtx,
-    THashMap<TStringBuf, ui32>& computationCounters,
+    TComputationCounters& computationCounters,
     const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry,
     const TUserDataTable& userDataBlocks,
     const THashMap<TString, TString>& secureParams)
@@ -1290,6 +1384,11 @@ TBuildPipelineSpecResult BuildPipelineSpec(
         return true;
     });
 
+    const auto computationNamePrefixes = NPrivate::ResolveComputationNamePrefixes(
+        operations,
+        persistentSinksByOperation,
+        ctx);
+
     auto pipelineSpec = NYT::New<NYT::NFlow::TPipelineSpec>();
 
     auto resourceSpec = NYT::New<NYT::NFlow::TResourceSpec>();
@@ -1324,9 +1423,14 @@ TBuildPipelineSpecResult BuildPipelineSpec(
         operationType.ChopSuffix("!");
 
         auto computationSpec = NYT::New<NYT::NFlow::TComputationSpec>();
+        const auto* computationNamePrefix = computationNamePrefixes.FindPtr(operation.Raw());
+        YQL_ENSURE(computationNamePrefix);
+
         auto computationName = TStringBuilder()
+            << *computationNamePrefix
+            << (computationNamePrefix->empty() ? "" : "_")
             << "computation_" << operationType
-            << "_" << ctx.ComputationCounters[operationType]++;
+            << "_" << ctx.ComputationCounters[{*computationNamePrefix, operationType}]++;
 
         for (const auto& source : persistentSources) {
             NPrivate::ProcessSource(

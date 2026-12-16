@@ -420,7 +420,7 @@ private:
         return Build<TYtflowPersistentSink>(ctx, node.Pos())
             .InitFrom(persistentSink)
             .World<TCoSync>()
-                .Add({transformMap.World(), persistentSink.Write()})
+                .Add({transformMap.World(), persistentSink.World()})
                 .Build()
             .Output<TYtflowOutput>()
                 .Operation(std::move(transformMap))
