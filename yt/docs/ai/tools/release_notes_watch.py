@@ -760,6 +760,10 @@ def check_delivery(token, request_id):
 
 
 def notify(report, token):
+    notify_items(report, token, notifications(report))
+
+
+def notify_items(report, token, items):
     if not token:
         raise ServiceError("Нет токена JNS")
     report["notifications"] = []
@@ -769,7 +773,7 @@ def notify(report, token):
         delivered, attempted = None, {}
         report["notification_mode"] = "status_only"
     failures = []
-    for item, state, message in notifications(report):
+    for item, state, message in items:
         if delivered is None:
             key = pending_request(token, item, state)
             if key is None:
