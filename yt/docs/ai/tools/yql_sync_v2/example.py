@@ -2,8 +2,7 @@
 
 import json
 
-from .agent import WRITER_DIR
-from .writer import REFERENCES
+from .agent import WRITER_DIR, WRITER_REFERENCES
 from .discover import CHECKPOINT, SOURCE
 from .pipeline import RULES, sha
 from .repository import TARGET, EN
@@ -39,7 +38,7 @@ class ExampleRepository:
             EN_PAGE: "# Feature\n",
             SOURCE_PAGE: "# Источник\n",
             CHECKPOINT: BASE + ";" + SOURCE + "\n",
-            **{WRITER_DIR + "/" + p: "Инструкция " + p for p in REFERENCES},
+            **{WRITER_DIR + "/" + p: "Инструкция " + p for p in WRITER_REFERENCES},
             **{p: "Правила и карта." for p in RULES},
             **{p: "enable_x();" for p in CODE.values()},
         }
@@ -117,8 +116,6 @@ class ExampleAgent:
                     }
                 ],
             }
-        elif stage == "writer":
-            answer = dict(replacements=[], summary="Формулировки и условия проверены.")
         elif stage == "summarize":
             answer = dict(pr_title="Функции YQL", pr_summary="Уточнили описание функций.")
         elif stage == "question":

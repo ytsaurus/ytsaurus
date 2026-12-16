@@ -15,7 +15,13 @@ from .discover import SOURCE
 from .repository import safe_path
 
 WRITER_DIR = "ai/artifacts/skills/infra/infradocs-yfm-writer"
+WRITER_REFERENCES = ("SKILL.md", "references/style-guide.md", "references/content-design.md", "references/verification.md")
 ARTICLE_GUIDES = ("concepts", "guides", "api-reference", "cli-sdk-reference", "interface-reference")
+
+
+def writing_skill(repo, snapshot):
+    return {path: repo.read(snapshot, f"{WRITER_DIR}/{path}") for path in WRITER_REFERENCES}
+
 
 RESEARCH = """Исследуй каждое продуктовое утверждение на закреплённой ревизии. Найди реализацию и тесты,
 проследи доступность именно для YQL over YT, существенные настройки, версии, условия и ограничения.
@@ -32,7 +38,14 @@ RECLASSIFY = """
 для двух аудиторий вернуть {"reclassify":"почему изменился только текст","quotes":["цитата из изменённой строки"]}.
 В группе сохрани id пункта. Независимый агент проверит эту оценку. Если изменились поведение, условие,
 способ использования или результат примера, исследуй их по коду. Отсутствие доказательств не означает редактуру."""
-WRITING = """Пиши для пользователя по выданным правилам и глоссарию. Объясни задачу, действие, результат,
+WRITING = """
+Примени infradocs-yfm-writer из skill. Правила YT из rules имеют приоритет.
+Для подходящего типа статьи запроси руководство через {"tool":{"op":"article_guide","name":"guides"}}.
+Доступны concepts, guides, api-reference, cli-sdk-reference, interface-reference. Для changelog
+сохрани формат соседних записей и кратко укажи изменение и условия его применимости.
+Прочти раздел в контексте. Сохрани точные формулировки, если они уже понятны. Убери канцелярит,
+повторы и двусмысленность в новом тексте. Ставь условие перед действием, исключение рядом с правилом.
+Пиши для пользователя по выданным правилам и глоссарию. Объясни задачу, действие, результат,
 укажи существенные условия. Для новой возможности или изменённого поведения добавь или обнови
 минимальный рабочий пример и поясни ожидаемый результат, если подходящего примера ещё нет.
 Переноси только смысл исходного изменения в подходящий раздел YT. Сохраняй полезные местные сведения,
@@ -150,22 +163,6 @@ product_change, отклони неподтверждённое изменени
 Если русский текст уже актуален и меняешь только EN, в path оставь русскую страницу, в paths
 перечисли изменённые файлы и добавь точную quote из RU. При already укажи существующую
 русскую страницу, точную цитату quote и для Public также en_quote из EN. Не пропускай принятый transfer.""",
-    "writer": """Ты выпускающий редактор документации YQL over YT. Примени infradocs-yfm-writer из skill
-к черновику после фактчекинга. Общий стайлгайд дополняют правила YT из rules, они приоритетны.
-В этом процессе твоя задача — только текст. Уже проверенные факты и решения переданы в facts.
-Сборку, проверку источников и публикацию выполняют другие этапы. Не запускай команды и не меняй решения.
-Определи тип статьи и обязательно запроси его правила через {"tool":{"op":"article_guide","name":"guides"}}.
-Доступны concepts, guides, api-reference, cli-sdk-reference, interface-reference. Для нескольких типов прочти каждый.
-Прочти раздел целиком. В read/find по пути страницы доступен черновик. Смотри на соседние пояснения.
-Сформулируй, в какой ситуации читателю нужна эта возможность, что сделать и что получится, если это
-подтверждено. Убери канцелярит, описание процесса разработки, повторы и двусмысленность. Выбери
-естественный порядок: условие до действия, исключение рядом с правилом. Не превращай справочник в инструкцию.
-Сохрани все факты, оговорки YT, модальность, числа, названия, формулы, код, ссылки и конструкции YFM.
-Согласуй Public RU и EN. Не меняй языка страницы. Нельзя добавлять новые сведения или удалять пример.
-Меняй только выданные в passages фрагменты прозы, каждый по его id. before — точная уникальная
-цитата внутри этого фрагмента, after — готовый текст. Замены не должны пересекаться. В summary
-кратко напиши по-русски, что улучшено. Если менять нечего, обоснуй это и верни пустой список.
-Ответ {"replacements":[{"id":"p1","before":"...","after":"..."}],"summary":"..."}.""",
     "summarize": """Напиши по-русски заголовок и один абзац описания общего PR по итогам редактуры.
 Кратко назови основные темы и изменения документации для пользователя. Не приписывай их продукту.
 Без разметки, ссылок, номеров PR и служебных данных. Верни {"pr_title":"до 80 знаков без префикса",
@@ -502,7 +499,6 @@ read_id — метка прочитанного файла, line — номер 
             payload = map_claim_ids(payload, keys)
         messages = [{"role": "system", "content": prompt}, {"role": "user", "content": encoded(payload).decode()}]
         reads = {}
-        guides = set()
         corrections = 0
         for turn in range(35):
             if turn == 32:
@@ -533,8 +529,6 @@ read_id — метка прочитанного файла, line — номер 
             reply = json.loads(response_text)
             if "tool" not in reply:
                 try:
-                    if stage == "writer" and not guides:
-                        raise ValueError("Сначала запроси article_guide для типа этой статьи")
                     if keys:
                         reply = map_claim_ids(reply, {v: k for k, v in keys.items()})
                     materialize_references(reply, reads)
@@ -558,13 +552,12 @@ read_id — метка прочитанного файла, line — номер 
                     )
                     continue
             try:
-                if stage == "writer" and reply["tool"]["op"] == "article_guide":
+                if stage in ("edit", "resolve_conflict") and reply["tool"]["op"] == "article_guide":
                     name = reply["tool"]["name"]
                     if name not in ARTICLE_GUIDES:
                         raise ValueError("Неизвестный тип статьи")
                     path = f"{WRITER_DIR}/references/article-types/{name}.md"
                     observation = {"guide": self.repo.read(identity["snapshot"], path)}
-                    guides.add(name)
                 else:
                     observation = read_tool(
                         self.repo,

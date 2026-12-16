@@ -14,8 +14,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 
-from . import conflicts, grouping, writer
-from .agent import Calls, CODE_PREFIX, DOC_PREFIX, Eliza, Offline, code_file, digest, proof_format, write_json
+from . import conflicts, grouping
+from .agent import Calls, CODE_PREFIX, DOC_PREFIX, Eliza, Offline, code_file, digest, proof_format, write_json, writing_skill
 from .doc_checks import (
     ReviewFormatError,
     YQL_STAND,
@@ -29,7 +29,7 @@ from .discover import CHECKPOINT, HASH, SOURCE, discover
 from .labels import outcome_field
 from .repository import Repository, TARGET, EN, INTERNAL, editable, safe_path
 
-STAGES = ("discover", "analyze", "research", "edit", "writer", "verify", "publish")
+STAGES = ("discover", "analyze", "research", "edit", "verify", "publish")
 SYNC_RULES = "yt/docs/ai/tools/yql_sync_v2/sync_rules.md"
 RULES = (
     "yt/docs/AGENTS.md",
@@ -651,7 +651,8 @@ def unresolved_decisions(state, selected, issues):
 def edit(repo, state, calls, feedback=None):
     for attempt in range(3):
         try:
-            return draft_once(repo, state, calls, feedback)
+            draft = draft_once(repo, state, calls, feedback)
+            break
         except ReviewRejected as error:
             feedback = {**error.answer, "revision_attempt": attempt + 1}
             selected = set(feedback["research_again"])
@@ -659,7 +660,14 @@ def edit(repo, state, calls, feedback=None):
                 state["decisions"] = research(repo, state, calls, feedback, selected)
                 continue
             state["decisions"] = unresolved_decisions(state, selected, feedback["issues"])
-            return draft_once(repo, state, calls, feedback)
+            draft = draft_once(repo, state, calls, feedback)
+            break
+    topics = [{"title": g["title"], "summary": g["summary"]} for g in draft.get("groups", []) if g["paths"]]
+    if len(topics) > 1:
+        answer = calls.ask("summarize", "topics", {"topics": topics}, check_description)
+        draft.update(pr_title=answer["pr_title"].strip(), pr_summary=answer["pr_summary"].strip())
+    draft["files_hash"] = digest(draft["files"])
+    return draft
 
 
 def draft_once(repo, state, calls, feedback):
@@ -714,21 +722,6 @@ def check_description(answer):
         and not re.search(r"https?://|<!--|-->|YQL_DOC_SYNC_", summary, re.I),
         "В pr_summary нужен короткий абзац о сути правок без ссылок и служебных данных (до 450 знаков)",
     )
-
-
-def finish_text(repo, state, calls):
-    if not state["batch"].get("repair"):
-        require(sha(patch_text(state["draft"]["files"])) == state["draft"]["patch_sha256"], "Черновик изменился")
-    draft, editing = writer.polish(repo, state, calls, RULES[:5])
-    if not state["batch"].get("repair"):
-        draft["patch_sha256"] = sha(patch_text(draft["files"]))
-        topics = [{"title": g["title"], "summary": g["summary"]} for g in draft.get("groups", []) if g["paths"]]
-        if len(topics) > 1:
-            answer = calls.ask("summarize", "topics", {"topics": topics}, check_description)
-            draft.update(pr_title=answer["pr_title"].strip(), pr_summary=answer["pr_summary"].strip())
-    state["draft"] = draft
-    state["editing"] = editing
-    return editing
 
 
 def draft_group(repo, state, calls, feedback):
@@ -882,6 +875,7 @@ def draft_group(repo, state, calls, feedback):
             "claims": claims,
             "decisions": decisions,
             "pages": pages,
+            "skill": writing_skill(repo, batch["snapshot"]),
             "rules": {p: repo.read(batch["snapshot"], p) for p in RULES[:-1]},
         }
         if feedback:
@@ -1032,7 +1026,6 @@ def verified_state(repo, state, calls):
                 require(selected <= {c["id"] for c in state["claims"]}, "Чужой id исследования")
                 state["decisions"] = research(repo, state, calls, feedback, selected)
             state["draft"] = edit(repo, state, calls, feedback)
-            finish_text(repo, state, calls)
 
 
 def pr_description(items, draft):
@@ -1154,7 +1147,6 @@ OUTPUTS = {
     "analyze": "claims",
     "research": "decisions",
     "edit": "draft",
-    "writer": "editing",
     "verify": "verification",
     "publish": "proposal",
 }
@@ -1175,13 +1167,8 @@ def run_stage(
             identity["preimport"] = batch["repair"]["base"]
         calls = Calls(work, backend, identity)
         if stage == "verify":
-            require(
-                state["editing"]["files_hash"] == digest(state["draft"]["files"]), "После редактуры текст изменился"
-            )
-        if stage == "writer":
-            state = dict(state)
-            result = finish_text(repo, state, calls)
-        elif batch.get("repair"):
+            require(state["draft"]["files_hash"] == digest(state["draft"]["files"]), "Черновик изменился")
+        if batch.get("repair"):
             if stage == "analyze":
                 result = conflicts.inspect_files(repo, batch)
             elif stage == "research":
@@ -1189,7 +1176,7 @@ def run_stage(
             elif stage == "edit":
                 result = conflicts.draft(repo, state)
             elif stage == "verify":
-                result = conflicts.review(repo, state, calls, RULES, check_evidence, finish_text)
+                result = conflicts.review(repo, state, calls, RULES, check_evidence)
             else:
                 result = conflicts.proposal(repo, state, patch_text)
         elif stage == "publish":

@@ -173,7 +173,7 @@ class QualityTest(unittest.TestCase):
                 self.assertIn("Internal", payload["feedback"]["issues"][0])
 
         self.assertEqual(self.flow(change)["proposal"]["status"], "ready")
-        self.assertEqual(stages, ["analyze", "research", "edit", "research", "edit", "writer", "writer", "verify"])
+        self.assertEqual(stages, ["analyze", "research", "edit", "research", "edit", "verify"])
 
     def test_repeated_disagreement_leaves_question_instead_of_public_edit(self):
         def change(stage, a, payload):
@@ -303,7 +303,7 @@ class QualityTest(unittest.TestCase):
                 answer["local_review"] = [row]
 
         state = self.flow(change)
-        self.assertEqual(calls, ["analyze", "research", "edit", "writer", "writer", "verify", "verify"])
+        self.assertEqual(calls, ["analyze", "research", "edit", "verify", "verify"])
         self.assertEqual(state["proposal"]["review_evidence"][0]["quote"], "enable_x();")
 
     def test_title_is_short_and_cannot_inject_metadata(self):

@@ -6,7 +6,7 @@ import json
 import re
 from concurrent.futures import ThreadPoolExecutor
 
-from .agent import Calls, digest
+from .agent import Calls, digest, writing_skill
 from .discover import SOURCE
 from .doc_checks import check_links, check_markup, changes_to_review, check_preservation
 from .repository import TARGET, EN, ROOTS, editable
@@ -197,6 +197,7 @@ def reviewed_paths(items):
 def solve(repo, state, calls, rules, check_proof, feedback=None):
     batch = state["batch"]
     style = {p: repo.read(batch["snapshot"], p) for p in rules}
+    skill = writing_skill(repo, batch["snapshot"])
 
     def one(case):
         def validate(a):
@@ -219,7 +220,13 @@ def solve(repo, state, calls, rules, check_proof, feedback=None):
             if a["product_change"] and not a["evidence"]:
                 raise ValueError("Подтвердите продуктовую правку кодом или тестами")
 
-        payload = {"case": case, "rules": style, "versions": batch["repair"], "code_revision": batch["snapshot"]}
+        payload = {
+            "case": case,
+            "rules": style,
+            "skill": skill,
+            "versions": batch["repair"],
+            "code_revision": batch["snapshot"],
+        }
         payload["local_sides"] = {
             str(b["id"]): b["matches_in_preimport_yt"][0]
             for b in case["blocks"]
@@ -258,7 +265,7 @@ def draft(repo, state):
             translated = translation(repo, batch, case["path"], answer)
             if translated:
                 files.append(translated)
-    return {"files": files}
+    return {"files": files, "files_hash": digest(files)}
 
 
 def review_files(repo, state, calls, rules, check_proof):
@@ -334,7 +341,7 @@ def review_files(repo, state, calls, rules, check_proof):
     return {"files_hash": digest(state["draft"]["files"]), "items": rows}
 
 
-def review(repo, state, calls, rules, check_proof, finish_text):
+def review(repo, state, calls, rules, check_proof):
     current = state
     history = []
     for attempt in range(3):
@@ -353,13 +360,11 @@ def review(repo, state, calls, rules, check_proof, finish_text):
         previous.update({r["path"]: r for r in corrected})
         current = {**current, "decisions": list(previous.values())}
         current["draft"] = draft(repo, current)
-        finish_text(repo, current, calls)
     if history:
         result.update(
             first_review=history[0],
             history=history,
             revised_files=current["draft"]["files"],
-            revised_editing=current["editing"],
             revised_decisions=current["decisions"],
             original_draft_hash=digest(state["draft"]),
         )

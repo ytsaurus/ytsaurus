@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from yt.docs.ai.tools.yql_sync_v2.agent import Eliza, WRITER_DIR, digest
+from yt.docs.ai.tools.yql_sync_v2.agent import Eliza, WRITER_DIR, WRITER_REFERENCES, digest
 from yt.docs.ai.tools.yql_sync_v2.ci_step import run_job
 from yt.docs.ai.tools.yql_sync_v2.discover import CHECKPOINT, SOURCE
 from yt.docs.ai.tools.yql_sync_v2.example import PAGE, SNAP, ExampleAgent, ExampleRepository
@@ -13,7 +13,6 @@ from yt.docs.ai.tools.yql_sync_v2.grouping import feature_key
 from yt.docs.ai.tools.yql_sync_v2.pipeline import STAGES, SYNC_RULES, run_stage
 from yt.docs.ai.tools.yql_sync_v2.repository import EN, TARGET
 from yt.docs.ai.tools.yql_sync_v2.summary import write_summary
-from yt.docs.ai.tools.yql_sync_v2.writer import REFERENCES, apply_prose, passages
 
 
 class Articles(ExampleRepository):
@@ -53,7 +52,7 @@ class TopicAgent(ExampleAgent):
                 original = item["hunks"][0]["target"]
                 path = TARGET + "/joint.md" if self.collide else original
                 en = EN + path[len(TARGET) :]
-                for name, text in [(path, "Была добавлена функция."), (en, "Use the function.")]:
+                for name, text in [(path, "Используйте функцию."), (en, "Use the function.")]:
                     files[name] = dict(path=name, after=text, before_sha256=None)
                 outcomes.append(
                     dict(
@@ -78,11 +77,6 @@ class TopicAgent(ExampleAgent):
         if stage == "analyze":
             if "Decimal" in payload["hunks"][0]["diff"]:
                 answer["claims"][0]["feature"] = "Decimal"
-        if stage == "writer" and key.startswith(TARGET + "/"):
-            answer.update(
-                replacements=[dict(id="p1", before="Была добавлена функция.", after="Используйте функцию.")],
-                summary="Начали с действия читателя.",
-            )
         if stage == "verify":
             self.checked.append(([c["pr_id"] for c in payload["claims"]], payload["draft"]["diff"]))
         return answer, usage
@@ -113,8 +107,8 @@ class TopicTest(unittest.TestCase):
         self.assertEqual(state["proposal"]["status"], "ready")
         self.assertEqual(state["proposal"]["files"][-1]["after"], "7" * 40 + ";" + SOURCE + "\n")
         self.assertEqual(len(state["proposal"]["files"]), 9)
-        self.assertEqual(state["editing"]["files_hash"], digest(state["draft"]["files"]))
-        self.assertEqual(len(state["editing"]["pages"]), 8)
+        self.assertEqual(state["draft"]["files_hash"], digest(state["draft"]["files"]))
+        self.assertNotIn("editing", state)
         self.assertEqual(self.model.calls.count("summarize"), 1)
         self.assertEqual(state["proposal"]["title"], "[YQL → YT] Функции YQL")
 
@@ -180,13 +174,13 @@ class TopicTest(unittest.TestCase):
         self.assertNotIn("Feature X", text)
         self.assertEqual(state["claims"][0]["claim"], "Feature X")
 
-    def test_writer_cannot_approve_a_modified_draft(self):
+    def test_verify_cannot_approve_a_modified_draft(self):
         state = {}
-        for stage in STAGES[: STAGES.index("writer")]:
+        for stage in STAGES[: STAGES.index("verify")]:
             state = run_stage(stage, state, self.repo, self.model, self.work, SNAP)
         state["draft"]["files"][0]["after"] += "Вне черновика."
         with self.assertRaisesRegex(ValueError, "Черновик изменился"):
-            run_stage("writer", state, self.repo, self.model, self.work, SNAP)
+            run_stage("verify", state, self.repo, self.model, self.work, SNAP)
 
     def test_empty_day_has_no_model_calls_and_no_import(self):
         state = self.flow(date_from="2026-09-09")
@@ -195,48 +189,12 @@ class TopicTest(unittest.TestCase):
         self.assertEqual(self.model.edited, [])
 
 
-class WriterTest(unittest.TestCase):
-    def setUp(self):
-        self.file = dict(
-            path=PAGE,
-            before="Оговорка YT.\n",
-            after="Оговорка YT.\nПример для `List` из 42 строк [здесь](page.md).\n```yql\nSELECT 42;\n```\n",
-        )
-
-    def test_only_new_prose_is_editable(self):
-        parts = passages(self.file)
-        self.assertEqual(len(parts), 1)
-        self.assertNotIn("SELECT", parts[0]["text"])
-        self.assertNotIn("Оговорка", parts[0]["text"])
-        for old, new in (
-            ("Оговорка", "Условие"),
-            ("SELECT 42", "SELECT 12"),
-            ("42", "10"),
-            ("`List`", "`Foo`"),
-            ("page.md", "url.md"),
-            ("Пример", "Пример {{internal}}"),
-            ("Пример", "```bash"),
-        ):
-            with self.subTest(old=old), self.assertRaises(ValueError):
-                apply_prose(
-                    self.file, parts, dict(summary="Проверка.", replacements=[dict(id="p1", before=old, after=new)])
-                )
-
-    def test_deleted_page_toc_and_code_only_skip_model(self):
-        for file in (
-            dict(self.file, after=None),
-            dict(self.file, path=TARGET + "/toc.yaml"),
-            dict(self.file, after="```yql\nSELECT 1;\n```\n"),
-            dict(self.file, after="---\ntitle: x\n---\n"),
-        ):
-            self.assertEqual(passages(file), [])
-
+class EditorTest(unittest.TestCase):
     def test_read_article_guide_on_snapshot_before_accepting_text(self):
         repo = ExampleRepository()
         guide = WRITER_DIR + "/references/article-types/guides.md"
         repo.data[guide] = "Как писать руководство"
         answers = [
-            dict(summary="Пропущен обязательный шаг", replacements=[]),
             dict(tool=dict(op="article_guide", name="../../other")),
             dict(tool=dict(op="article_guide", name="guides")),
             dict(summary="Проверено", replacements=[]),
@@ -246,23 +204,24 @@ class WriterTest(unittest.TestCase):
         with patch.dict(os.environ, ELIZA_TOKEN="fake"), patch.object(
             model, "request", side_effect=replies
         ), patch.object(repo, "read", wraps=repo.read) as read:
-            answer, _ = model("writer", PAGE, {}, dict(snapshot=SNAP, target_revision="1" * 40))
+            answer, _ = model("edit", PAGE, {}, dict(snapshot=SNAP, target_revision="1" * 40))
             self.assertEqual(answer["summary"], "Проверено")
             read.assert_called_once_with(SNAP, guide)
 
-    def test_writer_gets_pinned_skill_and_current_draft_on_retry(self):
+    def test_edit_gets_pinned_skill_and_current_draft_on_retry(self):
         class Retry(ExampleAgent):
             def __call__(model, stage, key, payload, identity):
                 answer, usage = super().__call__(stage, key, payload, identity)
-                if stage == "writer":
-                    self.assertEqual(set(payload["skill"]), set(REFERENCES))
+                if stage == "edit":
+                    self.assertEqual(set(payload["skill"]), set(WRITER_REFERENCES))
                     self.assertIn(SYNC_RULES, payload["rules"])
-                    self.assertEqual(payload["page"], identity["reviewed_pages"][key])
-                    self.assertTrue(payload["facts"])
-                    if key == PAGE:
-                        answer["replacements"] = [
-                            dict(id="p1", before="Добавлена возможность X.", after="Используйте X.")
-                        ]
+                    self.assertTrue(payload["decisions"])
+                    if model.calls.count("edit") == 2:
+                        self.assertIn("Используйте X.", payload["previous_draft"]["diff"])
+                        self.assertIn("Поясните пример ещё раз.", payload["feedback"]["issues"])
+                        answer["files"][0]["after"] += "Используйте X. Второй пример.\n"
+                    else:
+                        answer["files"][0]["after"] += "Используйте X.\n"
                 if stage == "verify":
                     self.assertIn("Используйте X.", payload["draft"]["diff"])
                     if model.calls.count("verify") == 1:
@@ -275,14 +234,14 @@ class WriterTest(unittest.TestCase):
                 state = run_stage(stage, state, repo, model, Path(work), SNAP)
         self.assertEqual(len(state["verification"]["history"]), 1)
         self.assertIn("Используйте X.", state["proposal"]["patch"])
-        self.assertEqual(state["editing"]["revision"], SNAP)
-        self.assertEqual(state["editing"]["files_hash"], digest(state["draft"]["files"]))
+        self.assertIn("Второй пример.", state["proposal"]["patch"])
+        self.assertEqual(state["draft"]["files_hash"], digest(state["draft"]["files"]))
 
     def test_summary_does_not_expose_secrets_on_failure(self):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, ELIZA_TOKEN="secret-test"), patch(
             "builtins.print"
         ):
-            write_summary(Path(root), "writer", dict(status="failed", error="Ошибка secret-test OAuth abc"), {})
+            write_summary(Path(root), "edit", dict(status="failed", error="Ошибка secret-test OAuth abc"), {})
             for name in ("badges.jsonl", "summary.txt"):
                 text = (Path(root) / name).read_text()
                 self.assertNotIn("abc", text)

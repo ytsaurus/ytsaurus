@@ -182,9 +182,9 @@ ci:
                     ELIZA_TOKEN: *model-token
               run: *run
               result: *result
-        writer:
+        verify:
           <<: *job
-          title: Отредактировать текст по infradocs-yfm-writer
+          title: Независимо проверить текст и патч
           needs: edit
           if: *has-work
           input:
@@ -199,33 +199,6 @@ ci:
                     input:
                       filter:
                         id: ${tasks.edit.resources[?type == 'OTHER_RESOURCE'].id | single(@)}
-                environment:
-                  values:
-                    <<: *parameters
-                    SYNC_STAGE: writer
-                  sources:
-                    ARC_TOKEN: *arc-token
-                    SYNC_INPUT: *input-resource
-                    ELIZA_TOKEN: *model-token
-              run: *run
-              result: *result
-        verify:
-          <<: *job
-          title: Независимо проверить текст и патч
-          needs: writer
-          if: *has-work
-          input:
-            config:
-              prepare:
-                arc: *arc
-                secrets:
-                  reader: *reader
-                  model: *model
-                sandbox:
-                  resources:
-                    input:
-                      filter:
-                        id: ${tasks.writer.resources[?type == 'OTHER_RESOURCE'].id | single(@)}
                 environment:
                   values:
                     <<: *parameters

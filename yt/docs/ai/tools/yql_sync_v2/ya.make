@@ -15,7 +15,6 @@ PY_SRCS(
     report.py
     repository.py
     summary.py
-    writer.py
 )
 
 PEERDIR(contrib/python/PyYAML)

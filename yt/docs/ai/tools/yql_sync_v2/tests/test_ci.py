@@ -86,6 +86,7 @@ class CIContractTest(unittest.TestCase):
 
     def test_graph_executes_seven_independent_processes(self):
         flow = yaml.safe_load((ROOT / "ci/flow.a.yaml").read_text())["ci"]["flows"]["yql-docs-sync-v2"]
+        self.assertEqual(STAGES, ("discover", "analyze", "research", "edit", "verify", "publish"))
         self.assertEqual(list(flow["jobs"]), list(STAGES))
         with tempfile.TemporaryDirectory() as tmp:
             previous = None
@@ -134,13 +135,13 @@ class CIContractTest(unittest.TestCase):
                     self.assertIn("PR 42 — Feature X", summary)
                 elif stage == "research":
                     self.assertIn("Public — перенести · Internal — перенести", summary)
-                elif stage == "writer":
-                    self.assertIn("infradocs-yfm-writer", summary)
+                elif stage == "edit":
+                    self.assertIn("Подготовлено файлов — 2", summary)
                 self.assertEqual(json.loads((output / "status.json").read_bytes())["status"], "passed")
                 previous = output / config["result"]["files"]["data"]["path"]
             result = json.loads(previous.read_bytes())
             self.assertEqual(result["state"]["proposal"]["status"], "ready")
-            self.assertEqual(len(result["attempts"]), 6)
+            self.assertEqual(len(result["attempts"]), 4)
             self.assertNotIn("publication", result["state"])
             self.assertIn("Локальная оговорка", (previous.parent / "proposal.diff").read_text())
             preview = config["result"]["files"]["preview"]["path"]

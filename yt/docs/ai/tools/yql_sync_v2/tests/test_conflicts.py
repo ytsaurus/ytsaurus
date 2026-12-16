@@ -39,8 +39,6 @@ class RepairAgent:
                 ),
                 [],
             )
-        if stage == "writer":
-            return dict(replacements=[], summary="Оговорка YT сохранена."), []
         if stage == "review_conflict":
             return (
                 dict(

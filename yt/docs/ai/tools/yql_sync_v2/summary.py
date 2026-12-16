@@ -5,7 +5,6 @@ import os
 import re
 from collections import Counter
 from datetime import date
-from pathlib import PurePosixPath
 
 from .discover import moscow_day
 
@@ -185,14 +184,6 @@ def stage_lines(stage, state):
             yield f"Изменено — {counts['edited']}, уже описано — {counts['already']}, пропущено — {counts['skipped']}."
         if draft.get("pending"):
             yield "Редактура отложена до уточнения фактов."
-    elif stage == "writer":
-        result = state["editing"]
-        if result["pages"]:
-            yield f"infradocs-yfm-writer · Проверено страниц — {len(result['pages'])}."
-            for row in result["pages"]:
-                yield f"{PurePosixPath(row['path']).relative_to('yt/docs')} — {row['summary']}"
-        else:
-            yield "Нет нового текста для редактуры."
     elif stage == "verify":
         check = state["verification"]
         if check.get("questions"):
