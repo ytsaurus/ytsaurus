@@ -377,6 +377,7 @@ public:
         , ComputationCountGauge_(Profiler_.Gauge("/computation_count"))
         , WorkerCountGauges_()
         , FlowCoreTargetMismatchWorkerCountGauge_(Profiler_.Gauge("/version_mismatch_worker_count"))
+        , FlowCoreTargetSelfMismatchGauge_(Profiler_.Gauge("/flow_core_target_self_mismatch"))
         , SpecVersion_(Profiler_.Gauge("/spec_version"))
         , DynamicSpecVersion_(Profiler_.Gauge("/dynamic_spec_version"))
         , StatusProfiler_(std::move(statusProfiler))
@@ -519,6 +520,7 @@ public:
             }
 
             bool flowCoreTargetMatched = CheckFlowCoreTarget(flowView, NodeInfo_->FlowCoreVersion);
+            FlowCoreTargetSelfMismatchGauge_.Update(flowCoreTargetMatched ? 0 : 1);
             if (flowCoreTargetMatched != FlowCoreTargetMatched_) {
                 const auto& flowCoreTarget = flowView->State->ExecutionSpec->FlowCoreTarget->GetValue();
                 if (flowCoreTargetMatched) {
@@ -716,6 +718,7 @@ private:
     TGauge ComputationCountGauge_;
     THashMap<EWorkerState, TGauge> WorkerCountGauges_;
     TGauge FlowCoreTargetMismatchWorkerCountGauge_;
+    TGauge FlowCoreTargetSelfMismatchGauge_;
     THashMap<TComputationId, TComputationPartitionCountMetrics> PartitionCountMetrics_;       // Updated from UpdateMetrics.
     THashMap<TComputationId, TComputationJobStatusMetrics> JobStatusMetrics_;                 // Updated from UpdateMetrics -> UpdateJobStatusMetrics.
     THashMap<TComputationId, TComputationFinishedPartitionMetrics> FinishedPartitionMetrics_; // Updated from DoIteration.
