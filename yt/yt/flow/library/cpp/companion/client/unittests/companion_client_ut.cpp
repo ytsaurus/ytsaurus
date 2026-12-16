@@ -26,8 +26,10 @@
 
 #include <yt/yt/flow/library/cpp/common/external_metrics_reporter.h>
 #include <yt/yt/flow/library/cpp/common/key.h>
+#include <yt/yt/flow/library/cpp/common/message.h>
 #include <yt/yt/flow/library/cpp/common/resource.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
+#include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
 
 #include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
@@ -141,6 +143,10 @@ class TAttemptTestService
 public:
     const TPromise<TDuration> Started = NewPromise<TDuration>();
     const TPromise<void> Blocked = NewPromise<void>();
+    const TStreamSpecsPtr StreamSpecs = CreateLocalStreamSpecs(
+        {{TStreamId("input"), ConvertTo<NTableClient::TTableSchemaPtr>(TYsonStringBuf("[{name=key;type=uint64}]"))}},
+        /*outputStreamIds*/ {},
+        /*streamSpecs*/ nullptr);
 
     TAttemptTestService()
         : TServiceBase(GetSyncInvoker(), TCompanionProxy::GetDescriptor(), NLogging::TLogger("AttemptTest"))
@@ -178,6 +184,22 @@ private:
         Reply(context);
     }
 
+    void CheckBatchAttachments(const auto& request) const
+    {
+        ASSERT_EQ(request.Attachments().size(), 1u);
+        ASSERT_EQ(request.messages_size(), 1);
+        const auto& input = request.messages(0);
+        ASSERT_TRUE(input.has_payload_attachment());
+        auto message = DecodeBatchMessage(input.message(), StreamSpecs, request.Attachments(), &input.payload_attachment());
+        EXPECT_EQ(GetColumnValue<ui64>(message, "key"), 1u);
+
+        ASSERT_EQ(request.external_states_size(), 1);
+        ASSERT_EQ(request.external_states(0).stateitems_size(), 1);
+        const auto& item = request.external_states(0).stateitems(0);
+        ASSERT_TRUE(item.has_state_attachment());
+        EXPECT_EQ(GetBatchAttachment(request.Attachments(), item.state_attachment()).ToStringBuf(), "payload");
+    }
+
     void Reply(const TCtxProcessBatchPtr& context)
     {
         auto* request = &context->Request();
@@ -191,10 +213,9 @@ private:
         const auto index = ++AttemptCount_;
         EXPECT_GT(context->GetTimeout(), TDuration::Seconds(5));
         EXPECT_LE(context->GetTimeout(), TDuration::Seconds(20));
-        EXPECT_EQ(request->Attachments().size(), 1u);
         EXPECT_EQ(request->has_job_info(), index == 3);
         EXPECT_EQ(context->GetMethod() == "ProcessBatchWithCallbacks", index <= 3);
-        EXPECT_EQ(request->Attachments().front().ToStringBuf(), "payload");
+        CheckBatchAttachments(*request);
         if (index == 1) {
             context->Reply(TError(NRpc::EErrorCode::Unavailable, "Simulated transport failure"));
             return;
@@ -366,6 +387,17 @@ TEST_F(TCompanionAttemptTest, BindsEachRetryAndJobRecoverySeparately)
     request->JobId = TJobId(TGuid::Create());
     request->ComputationSpec = New<TComputationSpec>();
     request->DynamicComputationSpec = New<TDynamicComputationSpec>();
+    const auto streamId = TStreamId("input");
+    request->ComputationSpec->InputStreamIds = {streamId};
+    request->JobStreamSpecs = Service_->StreamSpecs;
+    TMessageBuilder builder(streamId, request->JobStreamSpecs->GetSchema(streamId));
+    builder.SetMessageId(TMessageId("message"));
+    builder.SetSystemTimestamp(TSystemTimestamp(1));
+    builder.SetAlignmentTimestamp(TSystemTimestamp(1));
+    builder.SetEventTimestamp(TSystemTimestamp(1));
+    builder.Payload().Set(ui64{1}, "key");
+    request->Messages.push_back(New<TInputMessage>(builder.Finish(), MakeKey(ui64{1})));
+
     request->ExternalStates["state"] = {
         .StateName = "state",
         .StateItems = {{
