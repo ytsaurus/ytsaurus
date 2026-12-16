@@ -447,6 +447,13 @@
             "uri": "https://{canondata_backend}/1781765/6d9243fc5f0b7d1bf9f1b4fcfc89f302e8e9ef59/resource.tar.gz#test.test_order_by-order_by_expr_simple--Plan_/plan.txt"
         }
     ],
+    "test.TestDqFile_order_by-order_by_hidden_digest-.test[Plan]": [
+        {
+            "checksum": "391e96b398030cb86f30ac7ac5aaa7cb",
+            "size": 5980,
+            "uri": "https://{canondata_backend}/1942525/30f5a9d72a7d1a5748c34cf95c5d1cd40303d965/resource.tar.gz#test.TestDqFile_order_by-order_by_hidden_digest-.test_Plan_/plan.txt"
+        }
+    ],
     "test.TestDqFile_order_by-yql-19598-.test[Plan]": [
         {
             "checksum": "bc9484e938d30005dc88c4b202f0ae16",
