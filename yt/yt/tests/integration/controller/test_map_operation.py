@@ -3421,14 +3421,12 @@ class TestWriteBufferEstimation(YTEnvSetup):
 
         statistics = get(op.get_path() + "/controller_orchid/progress/job_statistics_v2")
 
-        old_memory_reserve_statistics = extract_statistic_v2(
+        memory_with_fixed_buffers = extract_statistic_v2(
             statistics,
-            key="job_proxy.memory_reserve",
+            key="job_proxy.estimated_memory",
             summary_type="sum")
-        # GetInputIOMemorySize + GetFinalOutputIOMemorySize.
-        # base + 10 job, fixed buffer with 16 megabytes.
-        print_debug("Memory reserve with fixed wrtie buffers {}".format(old_memory_reserve_statistics))
-        assert old_memory_reserve_statistics >= 1751063386 + 16 * 10 * 1024**2
+        print_debug("Estimated memory with fixed write buffers {}".format(memory_with_fixed_buffers))
+        assert memory_with_fixed_buffers >= 16 * 10 * 1024**2
 
         op = map(
             in_="//tmp/t_input",
@@ -3451,15 +3449,14 @@ class TestWriteBufferEstimation(YTEnvSetup):
 
         statistics = get(op.get_path() + "/controller_orchid/progress/job_statistics_v2")
 
-        memory_reserve_statistics = extract_statistic_v2(
+        memory_with_estimated_buffers = extract_statistic_v2(
             statistics,
-            key="job_proxy.memory_reserve",
+            key="job_proxy.estimated_memory",
             summary_type="sum")
-        # GetInputIOMemorySize + GetFinalOutputIOMemorySize.
-        # This diff is due to a change in the size of the write buffer
-        # base + 10 job, 32 columns, 2 megabytes.
-        print_debug("Memory reserve with estimated wrtie buffers {}".format(memory_reserve_statistics))
-        assert memory_reserve_statistics >= 1751063386 + 10 * 32 * 2 * 1024**2
+        print_debug("Estimated memory with estimated write buffers {}".format(
+            memory_with_estimated_buffers))
+        # Each of the 10 jobs replaces a 16 MiB buffer with 32 buffers of 2 MiB each.
+        assert memory_with_estimated_buffers - memory_with_fixed_buffers == 10 * (32 * 2 - 16) * 1024**2
 
         alerts = op.get_alerts()
         assert "write_buffer_memory_overrun" in alerts
