@@ -268,7 +268,7 @@ protected:
 
         YT_VERIFY(RowsFuture_);
 
-        if (RowsFuture_.IsSet() && RowsFuture_.GetOrCrash().IsOK()) {
+        if (RowsFuture_.IsSetOK()) {
             const auto& loadedRows = RowsFuture_.GetOrCrash().Value();
             if (loadedRows.Empty()) {
                 YT_TLOG_DEBUG("Got empty streaming response, closing reader");

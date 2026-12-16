@@ -54,7 +54,7 @@ public:
         const TBlock& block) override
     {
         Sink->WriteBlock(options, workload, block);
-        return ReadyResult.IsSet() && ReadyResult.GetOrCrash().IsOK();
+        return ReadyResult.IsSetOK();
     }
 
     bool WriteBlocks(
@@ -63,7 +63,7 @@ public:
         const std::vector<TBlock>& blocks) override
     {
         Sink->WriteBlocks(options, workload, blocks);
-        return ReadyResult.IsSet() && ReadyResult.GetOrCrash().IsOK();
+        return ReadyResult.IsSetOK();
     }
 
     TFuture<void> GetReadyEvent() override

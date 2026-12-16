@@ -2308,7 +2308,7 @@ public:
 
         TFuture<TSharedRefArray> responseFuture;
         // Fast path.
-        if (readyEvent.IsSet() && readyEvent.GetOrCrash().IsOK()) {
+        if (readyEvent.IsSetOK()) {
             responseFuture = DoCommitTransaction(
                 transactionId,
                 prerequisiteTransactionIds,
@@ -2380,7 +2380,7 @@ public:
 
         TFuture<TSharedRefArray> responseFuture;
         // Fast path.
-        if (readyEvent.IsSet() && readyEvent.GetOrCrash().IsOK()) {
+        if (readyEvent.IsSetOK()) {
             responseFuture = DoCommitTransaction(
                 transactionId,
                 prerequisiteTransactionIds,

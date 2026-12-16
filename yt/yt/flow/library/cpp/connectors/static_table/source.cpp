@@ -438,7 +438,7 @@ void TSource::CancelReader(const TError& error)
     // is still seen by the check below.
     auto readerFuture = std::exchange(ReaderFuture_, {});
     readerFuture.Cancel(error);
-    if (readerFuture.IsSet() && readerFuture.GetOrCrash().IsOK()) {
+    if (readerFuture.IsSetOK()) {
         readerFuture.GetOrCrash().Value()->GetReadyEvent().Cancel(error);
     }
 }

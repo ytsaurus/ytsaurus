@@ -1074,8 +1074,7 @@ std::optional<TFileSnapshotId> GetActiveSnapshotId(const IResourceControllerPtr&
 
 bool HasDiscovered(const IResourceControllerPtr& controller)
 {
-    auto result = controller->GetPreparingFuture().TryGet();
-    return result && result->IsOK();
+    return controller->GetPreparingFuture().IsSetOK();
 }
 
 class TFileResourceTest

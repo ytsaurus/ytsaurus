@@ -1573,7 +1573,7 @@ private:
             // Note also that this is not a compat. The key here requests "write"
             // permission, so it should never receive row-level acl in the response.
             auto future = permissionCache->Get(permissionKey).AsVoid();
-            if (auto result = future.TryGet(); result && result->IsOK()) {
+            if (future.IsSetOK()) {
                 return;
             }
             if (UpstreamReplicaId_) {

@@ -139,7 +139,7 @@ private:
                     // with another value consumer waiting writer to become ready.
                     while (true) {
                         auto readyEvent = writer->GetReadyEvent();
-                        if (auto readyResult = readyEvent.TryGet(); readyResult && readyResult->IsOK()) {
+                        if (readyEvent.IsSetOK()) {
                             break;
                         }
                         WaitFor(readyEvent)

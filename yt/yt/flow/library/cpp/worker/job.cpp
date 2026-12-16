@@ -416,9 +416,7 @@ public:
 
         status->Epoch = SpecGeneration_;
 
-        if (auto initializationResult = InitializePromise_.TryGet();
-            initializationResult && initializationResult->IsOK())
-        {
+        if (InitializePromise_.IsSetOK()) {
             try {
                 auto computationStatus = Computation_->GetStatus();
                 if (!computationStatus->InflightHistory.empty()) {

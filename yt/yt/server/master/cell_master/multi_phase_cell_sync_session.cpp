@@ -66,7 +66,7 @@ TFuture<void> TMultiPhaseCellSyncSession::Sync(const TCellTagList& cellTags, std
         + (SyncWithSequoiaTransactions_ == ESyncRequest::Need ? 1 : 0));
 
     auto addAsyncResult = [&] (TFuture<void> future) {
-        if (!future.IsSet() || !future.GetOrCrash().IsOK()) {
+        if (!future.IsSetOK()) {
             syncFutures.push_back(std::move(future));
         }
     };

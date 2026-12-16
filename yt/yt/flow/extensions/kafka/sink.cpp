@@ -560,7 +560,7 @@ void TKafkaSink::Sync(NApi::IDynamicTableTransactionPtr /*transaction*/)
     State_->MaxPersistedMessageId = AcknowledgedMessageId_;
     if (!TransactionalWriter_) {
         ReleaseMessageId_ = LastMessageId_;
-    } else if (auto started = TransactionalWriter_->GetStarted().TryGet(); started && started->IsOK()) {
+    } else if (TransactionalWriter_->GetStarted().IsSetOK()) {
         // Startup establishes the marker; only a successful checkpoint may then release this bound.
         ReleaseMessageId_ = std::max(TransactionalState_->MaxDistributedMessageId.value_or(TMessageId()), LastMessageId_);
         TransactionalState_->MaxDistributedMessageId = ReleaseMessageId_;
