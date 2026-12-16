@@ -59,12 +59,14 @@ THttpAuthenticator::THttpAuthenticator(
     const IAuthenticationManagerPtr& authManager)
     : Bootstrap_(bootstrap)
     , Config_(authManagerConfig)
+    , CsrfSecret_([&] {
+        YT_VERIFY(Config_);
+        return Config_->LoadCsrfSecret();
+    }())
     , AuthenticationManager_(authManager)
     , TokenAuthenticator_(authManager->GetTokenAuthenticator())
     , CookieAuthenticator_(authManager->GetCookieAuthenticator())
-{
-    YT_VERIFY(Config_);
-}
+{ }
 
 void THttpAuthenticator::HandleRequest(const IRequestPtr& req, const IResponseWriterPtr& rsp)
 {
@@ -73,8 +75,7 @@ void THttpAuthenticator::HandleRequest(const IRequestPtr& req, const IResponseWr
         rsp->SetStatus(EStatusCode::OK);
         ProtectCsrfToken(rsp);
 
-        auto csrfSecret = Config_->GetCsrfSecret();
-        auto csrfToken = SignCsrfToken(result.Value().Result.Login, csrfSecret, TInstant::Now());
+        auto csrfToken = SignCsrfToken(result.Value().Result.Login, CsrfSecret_, TInstant::Now());
 
         ReplyJson(rsp, [&] (NYson::IYsonConsumer* consumer) {
             BuildYsonFluently(consumer)
@@ -225,7 +226,7 @@ TErrorOr<TAuthenticationResultAndToken> THttpAuthenticator::Authenticate(
                 auto error = CheckCsrfToken(
                     Strip(TString(*csrfTokenHeader)),
                     authResult.Value().Login,
-                    Config_->GetCsrfSecret(),
+                    CsrfSecret_,
                     Config_->GetCsrfTokenExpirationTime());
 
                 auto dynamicConfig = Bootstrap_->GetDynamicConfig();

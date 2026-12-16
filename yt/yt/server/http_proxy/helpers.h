@@ -22,6 +22,8 @@ void FixupNodesWithAttributes(const NYTree::IMapNodePtr& node);
 
 NYTree::IMapNodePtr HideSecretParameters(const std::string& commandName, NYTree::IMapNodePtr parameters);
 
+NYTree::INodePtr HideCsrfSecret(const NYTree::INodePtr& config);
+
 struct TPythonWrapperVersion
 {
     int Major = 0;

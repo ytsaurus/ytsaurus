@@ -7,6 +7,9 @@
 #include <yt/yt/core/https/config.h>
 
 #include <util/stream/file.h>
+
+#include <util/string/strip.h>
+
 #include <util/system/env.h>
 
 namespace NYT::NAuth {
@@ -159,6 +162,8 @@ void TBlackboxCookieAuthenticatorConfig::Register(TRegistrar registrar)
         .Default("yt.yandex-team.ru");
 
     registrar.Parameter("csrf_secret", &TThis::CsrfSecret)
+        .Default();
+    registrar.Parameter("csrf_secret_path", &TThis::CsrfSecretPath)
         .Default();
     registrar.Parameter("csrf_token_ttl", &TThis::CsrfTokenTtl)
         .Default(DefaultCsrfTokenTtl);
@@ -516,15 +521,26 @@ void TYCAuthenticatorConfig::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-std::string TAuthenticationManagerConfig::GetCsrfSecret() const
+std::string TAuthenticationManagerConfig::LoadCsrfSecret() const
 {
-    if (BlackboxCookieAuthenticator &&
-        BlackboxCookieAuthenticator->CsrfSecret)
-    {
-        return *BlackboxCookieAuthenticator->CsrfSecret;
+    if (!BlackboxCookieAuthenticator) {
+        return {};
     }
 
-    return std::string();
+    const auto& config = *BlackboxCookieAuthenticator;
+    if (!config.CsrfSecretPath) {
+        return config.CsrfSecret.value_or("");
+    }
+
+    TFileInput input(*config.CsrfSecretPath);
+    auto secret = StripString(input.ReadAll());
+    if (secret.empty()) {
+        THROW_ERROR_EXCEPTION("CSRF secret file %Qv is empty", *config.CsrfSecretPath);
+    }
+    if (config.CsrfSecret && *config.CsrfSecret != secret) {
+        THROW_ERROR_EXCEPTION("CSRF secret file %Qv does not match csrf_secret", *config.CsrfSecretPath);
+    }
+    return secret;
 }
 
 TInstant TAuthenticationManagerConfig::GetCsrfTokenExpirationTime() const
