@@ -1624,11 +1624,8 @@ std::shared_ptr<TSecondaryQueryBuilder> TQueryAnalyzer::GetSecondaryQueryBuilder
         .With("QueryTree", queryTreeToDistribute->formatConvertedASTForErrorMessage());
 
     TBoundJoinOptions boundJoinOptions{};
-    const auto& executionSettings = StorageContext_->Settings->Execution;
-    if (!TwoYTTableJoin_ &&
-        (executionSettings->FilterJoinedSubqueryBySortKey || RightOrFullJoin_) &&
-        JoinedByKeyColumns_)
-    {
+    if (ShouldFilterJoinedSubqueryBySortKey()) {
+        const auto& executionSettings = StorageContext_->Settings->Execution;
         auto newTableExpressions = extractTableExpressionSequentially(queryTreeToDistribute->as<DB::QueryNode>()->getJoinTree());
 
         boundJoinOptions.FilterJoinedSubqueryBySortKey = true;
@@ -1674,6 +1671,14 @@ bool TQueryAnalyzer::IsJoinedByKeyColumns() const
             "this is a bug; please, file an issue in CHYT queue");
     }
     return JoinedByKeyColumns_;
+}
+
+bool TQueryAnalyzer::ShouldFilterJoinedSubqueryBySortKey() const
+{
+    const bool joinedByKeyColumns = IsJoinedByKeyColumns();
+    return !TwoYTTableJoin_ &&
+        (StorageContext_->Settings->Execution->FilterJoinedSubqueryBySortKey || RightOrFullJoin_) &&
+        joinedByKeyColumns;
 }
 
 bool TQueryAnalyzer::NeedOnlyDistinct() const
