@@ -307,6 +307,158 @@ class TestResourceStore:
         assert len(TrackingResource.instances) == 2
         assert _acquired_resource(store, _reference("r", configuration_generation=1)) is not None
 
+    def test_parent_update_after_same_generation_recovery_loads_a_new_parent(self):
+        store = _make_store()
+        dependencies = [_dependency_node("leaf")]
+        assert store.execute("leaf", COMMAND_INIT, _init_arg()).status == RES_OK
+        assert store.execute("parent", COMMAND_INIT, _init_arg(dependencies=dependencies)).status == RES_OK
+        broken, previous = TrackingResource.instances
+        broken.fail_reconfigure = True
+        assert store.execute("leaf", COMMAND_INIT, _init_arg(configuration_generation=1)).status == RES_ERROR
+        assert store.execute("leaf", COMMAND_INIT, _init_arg()).status == RES_OK
+        recovered = _acquired_resource(store, _reference("leaf"))
+        assert recovered is not broken
+
+        # The first parent INIT after recovery can already carry its next generation.
+        update = _init_arg(configuration_generation=1, dependencies=dependencies)
+        assert store.execute("parent", COMMAND_INIT, update).status == RES_OK
+        assert previous.reconfigure_count == 0
+        current = _acquired_resource(store, _reference("parent", configuration_generation=1))
+        assert current is not previous
+        assert current.loaded
+        assert current.context.dependencies["leaf"] is recovered
+        store.shutdown()
+
+    def test_stale_transitive_dependency_blocks_acquire_and_init(self):
+        store = _make_store()
+        middle = _init_arg(dependencies=[_dependency_node("leaf")])
+        root = _init_arg(dependencies=[_dependency_node("middle")])
+        assert store.execute("leaf", COMMAND_INIT, _init_arg()).status == RES_OK
+        assert store.execute("middle", COMMAND_INIT, middle).status == RES_OK
+        assert store.execute("root", COMMAND_INIT, root).status == RES_OK
+        assert _acquired_resource(store, _reference("root")) is TrackingResource.instances[2]
+        TrackingResource.instances[0].fail_reconfigure = True
+        assert store.execute("leaf", COMMAND_INIT, _init_arg(configuration_generation=1)).status == RES_ERROR
+        assert store.execute("leaf", COMMAND_INIT, _init_arg()).status == RES_OK
+
+        # The direct dependency is still published but holds the failed leaf.
+        assert store.acquire([_reference("root")]) is None
+        assert store.execute("root", COMMAND_INIT, root).status == RES_RESOURCE_NOT_INITIALIZED
+        assert store.execute("new", COMMAND_INIT, root).status == RES_RESOURCE_NOT_INITIALIZED
+        assert len(TrackingResource.instances) == 4
+        assert store.execute("middle", COMMAND_INIT, middle).status == RES_OK
+        assert store.execute("root", COMMAND_INIT, root).status == RES_OK
+        assert _acquired_resource(store, _reference("root")) is TrackingResource.instances[-1]
+        store.shutdown()
+        assert all(instance.unloaded for instance in TrackingResource.instances)
+
+    def test_leaf_recovery_between_decision_and_reconfigure_invalidates_the_root(self, monkeypatch):
+        store = _make_store()
+        middle = _init_arg(dependencies=[_dependency_node("leaf")])
+        dependencies = [_dependency_node("middle")]
+        assert store.execute("leaf", COMMAND_INIT, _init_arg()).status == RES_OK
+        assert store.execute("middle", COMMAND_INIT, middle).status == RES_OK
+        assert store.execute("root", COMMAND_INIT, _init_arg(dependencies=dependencies)).status == RES_OK
+        broken, _, previous = TrackingResource.instances
+        broken.fail_reconfigure = True
+        update = _init_arg(configuration_generation=1, dependencies=dependencies)
+        entry = store._entries["root"]
+        classify = entry.classify_init
+
+        # Complete the leaf recovery after classification, before the root begins its update.
+        def classify_then_recover(*args):
+            decision = classify(*args)
+            assert store.execute("leaf", COMMAND_INIT, _init_arg(configuration_generation=1)).status == RES_ERROR
+            assert store.execute("leaf", COMMAND_INIT, _init_arg()).status == RES_OK
+            return decision
+
+        with monkeypatch.context() as patch:
+            patch.setattr(entry, "classify_init", classify_then_recover)
+            outcome = store.execute("root", COMMAND_INIT, update)
+        assert previous.reconfigure_count == 0
+        assert outcome.status == RES_RESOURCE_NOT_INITIALIZED
+        assert store.execute("middle", COMMAND_INIT, middle).status == RES_OK
+        assert store.execute("root", COMMAND_INIT, update).status == RES_OK
+        assert _acquired_resource(store, _reference("root", configuration_generation=1)) is not None
+        store.shutdown()
+        assert all(instance.unloaded for instance in TrackingResource.instances)
+
+    def test_acquire_rejects_resources_that_were_never_ready_together(self):
+        store = _make_store()
+        root = _init_arg(dependencies=[_dependency_node("leaf")])
+        assert store.execute("leaf", COMMAND_INIT, _init_arg()).status == RES_OK
+        assert store.execute("root", COMMAND_INIT, root).status == RES_OK
+        TrackingResource.instances[0].fail_reconfigure = True
+
+        # Force the switch between the first and second request without relying on timing.
+        class Requests(list):
+            def __iter__(self):
+                refs = super().__iter__()
+                yield next(refs)
+                assert store.execute("leaf", COMMAND_INIT, _init_arg(configuration_generation=1)).status == RES_ERROR
+                assert store.execute("other", COMMAND_INIT, _init_arg()).status == RES_OK
+                yield from refs
+
+        refs = Requests([_reference("leaf"), _reference("other"), _reference("root")])
+        assert store.acquire(refs) is None
+        store.shutdown()
+        assert all(instance.unloaded for instance in TrackingResource.instances)
+
+    def test_same_generation_recovery_rebuilds_both_branches_of_a_diamond(self):
+        unloaded = []
+
+        class Resource(TrackingResource):
+            def unload(self):
+                unloaded.append(self)
+
+        store = _make_store({"TrackingResource": Resource})
+        leaf = _init_arg()
+        branch = _init_arg(dependencies=[_dependency_node("leaf", alias="source")])
+        root = _init_arg(dependencies=[_dependency_node("left"), _dependency_node("right")])
+        graph = {"leaf": leaf, "left": branch, "right": branch, "root": root}
+        refs = [
+            _reference("root", alias="view"),
+            _reference("left"),
+            _reference("leaf", alias="direct"),
+            _reference("right"),
+        ]
+
+        def replay():
+            for name, argument in graph.items():
+                assert store.execute(name, COMMAND_INIT, argument).status == RES_OK
+
+        replay()
+        original = list(TrackingResource.instances)
+        assert _acquired_resource(store, _reference("left")) is original[1]
+        with store.acquire(refs) as old:
+            broken = old.resources["direct"]
+            broken.fail_reconfigure = True
+            assert store.execute("leaf", COMMAND_INIT, _init_arg(configuration_generation=1)).status == RES_ERROR
+
+            # The worker can replay the last applied generation. None of the references change.
+            assert store.execute("leaf", COMMAND_INIT, leaf).status == RES_OK
+            assert store.acquire(refs) is None
+            assert _acquired_resource(store, _reference("left")) is None
+            for name in ("left", "right"):
+                assert store.execute(name, COMMAND_INIT, graph[name]).status == RES_OK
+                assert store.acquire(refs) is None
+            assert store.execute("root", COMMAND_INIT, root).status == RES_OK
+            replay()
+            assert len(TrackingResource.instances) == 2 * len(graph)
+            with store.acquire(refs) as current:
+                recovered = current.resources["direct"]
+                assert recovered is not broken
+                for name in ("left", "right"):
+                    previous = old.resources["view"].context.dependencies[name]
+                    replacement = current.resources["view"].context.dependencies[name]
+                    assert previous.context.dependencies["source"] is broken
+                    assert replacement.context.dependencies["source"] is recovered
+            assert unloaded == []
+
+        assert len(unloaded) == len(original)
+        assert set(unloaded) == set(original)
+        store.shutdown()
+
     def test_unknown_class(self):
         store = _make_store()
         outcome = store.execute("r", COMMAND_INIT, _init_arg(resource_class="Unknown"))
@@ -865,6 +1017,35 @@ class TestProcessBatchResourceFence:
         # The batch must reach user code: a message-less batch would pass the
         # status check without ever calling get_resource.
         assert self.function.seen == [TrackingResource.instances[0]] * 2
+
+    def test_batch_waits_for_same_generation_recovery_of_the_full_chain(self):
+        proto = _get_proto_module()
+        processor = self._make_processor()
+        store = processor.resource_store
+        request = self._make_request(proto, messages=1)
+        refs = request.job_info.companion_resources
+        for name in ("middle", "leaf"):
+            ref = refs.add()
+            ref.resource_id = name
+            ref.incarnation_id.CopyFrom(refs[0].incarnation_id)
+            ref.configuration_generation = 0
+
+        leaf = _init_arg()
+        middle = _init_arg(dependencies=[_dependency_node("leaf")])
+        root = _init_arg(dependencies=[_dependency_node("middle")])
+        for name, arg in (("leaf", leaf), ("middle", middle), ("r", root)):
+            assert store.execute(name, COMMAND_INIT, arg).status == RES_OK
+        TrackingResource.instances[0].fail_reconfigure = True
+        assert store.execute("leaf", COMMAND_INIT, _init_arg(configuration_generation=1)).status == RES_ERROR
+        for name, arg in (("leaf", leaf), ("middle", middle)):
+            assert store.execute(name, COMMAND_INIT, arg).status == RES_OK
+            assert processor.process_batch(request, proto)["status"] == "RS_RESOURCE_NOT_INITIALIZED"
+        assert self.function.seen == []
+
+        assert store.execute("r", COMMAND_INIT, root).status == RES_OK
+        assert processor.process_batch(request, proto)["status"] == "RS_OK"
+        assert self.function.seen == [TrackingResource.instances[-1]]
+        store.shutdown()
 
     def test_stale_reference_rejects_batch_in_band(self):
         proto = _get_proto_module()

@@ -44,6 +44,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.mockito.Mockito.mockConstruction;
 
 /**
  * Tests for {@link ResourceStore}; mirrors the C++ resource_store_ut and the Python
@@ -384,6 +385,148 @@ public class ResourceStoreTest {
         assertEquals(EResourceExecuteStatus.RES_OK, outcome.status());
         assertEquals(2, TrackingResource.INSTANCES.size());
         assertNotNull(acquiredResource(store, reference("r", INCARNATION_A, 1, null)));
+    }
+
+    @Test
+    void staleTransitiveDependencyBlocksAcquireAndInit() {
+        var store = makeStore(Map.of("TrackingResource", () -> new TrackingResource(false, true)));
+        var middle = initArg().setDependencies(List.of(dependencyNode("leaf")));
+        var root = initArg().setDependencies(List.of(dependencyNode("middle")));
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "leaf", initArg()).status());
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "middle", middle).status());
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "root", root).status());
+        assertSame(TrackingResource.INSTANCES.get(2), acquiredResource(store, reference("root")));
+        assertEquals(EResourceExecuteStatus.RES_ERROR,
+                execute(store, "leaf", initArg().setConfigurationGeneration(1)).status());
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "leaf", initArg()).status());
+
+        // The direct dependency is still published but holds the failed leaf.
+        assertNull(store.acquire(List.of(reference("root"))));
+        assertEquals(EResourceExecuteStatus.RES_RESOURCE_NOT_INITIALIZED, execute(store, "root", root).status());
+        assertEquals(EResourceExecuteStatus.RES_RESOURCE_NOT_INITIALIZED, execute(store, "new", root).status());
+        assertEquals(4, TrackingResource.INSTANCES.size());
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "middle", middle).status());
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "root", root).status());
+        assertNotNull(acquiredResource(store, reference("root")));
+        assertTrue(store.shutdown());
+    }
+
+    @Test
+    void leafRecoveryBetweenDecisionAndReconfigureInvalidatesTheRoot() {
+        var store = makeStore(Map.of(
+                "Leaf", () -> new TrackingResource(false, true),
+                "TrackingResource", TrackingResource::new));
+        var leaf = initArg().setResourceClass("Leaf");
+        var middle = initArg().setDependencies(List.of(dependencyNode("leaf")));
+        var root = initArg().setDependencies(List.of(dependencyNode("middle")));
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "leaf", leaf).status());
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "middle", middle).status());
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "root", root).status());
+        var previous = TrackingResource.INSTANCES.get(2);
+        var update = root.setConfigurationGeneration(1);
+
+        // Pause the root after the protocol selects an in-place update, before the store withdraws it.
+        var executor = Executors.newSingleThreadExecutor();
+        try (var decisions = mockConstruction(ResourceProtocol.Reconfigure.class, (decision, context) -> {
+            executor.submit(() -> {
+                var failed = initArg().setResourceClass("Leaf").setConfigurationGeneration(1);
+                assertEquals(EResourceExecuteStatus.RES_ERROR, execute(store, "leaf", failed).status());
+                assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "leaf", leaf).status());
+            }).get(5, TimeUnit.SECONDS);
+        })) {
+            var outcome = execute(store, "root", update);
+            assertEquals(1, decisions.constructed().size());
+            assertEquals(0, previous.reconfigureCount);
+            assertEquals(EResourceExecuteStatus.RES_RESOURCE_NOT_INITIALIZED, outcome.status());
+        } finally {
+            executor.shutdownNow();
+        }
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "middle", middle).status());
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "root", update).status());
+        assertNotNull(acquiredResource(store, reference("root", INCARNATION_A, 1, null)));
+        assertTrue(store.shutdown());
+    }
+
+    @Test
+    void sameGenerationRecoveryOfOnlyTheSecondDependencyRebuildsTheRoot() {
+        var store = makeStore(Map.of("TrackingResource", () -> new TrackingResource(false, true)));
+        var branch = initArg().setDependencies(List.of(dependencyNode("leaf")));
+        var root = initArg().setDependencies(List.of(dependencyNode("left"), dependencyNode("right")));
+        var refs = List.of(reference("root", INCARNATION_A, 0, "view"), reference("left"),
+                reference("right"), reference("leaf"));
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "leaf", initArg()).status());
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "left", branch).status());
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "right", branch).status());
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "root", root).status());
+        var left = acquiredResource(store, reference("left"));
+        var right = acquiredResource(store, reference("right"));
+        var update = initArg().setDependencies(List.of(dependencyNode("leaf"))).setConfigurationGeneration(1);
+        assertEquals(EResourceExecuteStatus.RES_ERROR, execute(store, "right", update).status());
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "right", branch).status());
+        var replacement = acquiredResource(store, reference("right"));
+        assertNotSame(right, replacement);
+        assertNull(store.acquire(refs));
+
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "root", root).status());
+        try (var lease = store.acquire(refs)) {
+            assertNotNull(lease);
+            var current = (TrackingResource) lease.resources().get("view");
+            var dependencies = Objects.requireNonNull(current.context).dependencies();
+            assertSame(left, dependencies.get("left"));
+            assertSame(replacement, dependencies.get("right"));
+        }
+        assertTrue(store.shutdown());
+    }
+
+    @Test
+    void sameGenerationRecoveryRebuildsBothBranchesOfADiamond() {
+        var store = makeStore(Map.of("TrackingResource", () -> new TrackingResource(false, true)));
+        var leaf = initArg();
+        var branch = initArg().setDependencies(List.of(dependencyNode("leaf", INCARNATION_A, 0, "source")));
+        var root = initArg().setDependencies(List.of(dependencyNode("left"), dependencyNode("right")));
+        var refs = List.of(reference("root", INCARNATION_A, 0, "view"), reference("left"),
+                reference("leaf", INCARNATION_A, 0, "direct"), reference("right"));
+        Runnable replay = () -> {
+            assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "leaf", leaf).status());
+            assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "left", branch).status());
+            assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "right", branch).status());
+            assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "root", root).status());
+        };
+        replay.run();
+        var original = List.copyOf(TrackingResource.INSTANCES);
+        try (var old = store.acquire(refs)) {
+            assertNotNull(old);
+            var broken = old.resources().get("direct");
+            assertEquals(EResourceExecuteStatus.RES_ERROR,
+                    execute(store, "leaf", initArg().setConfigurationGeneration(1)).status());
+
+            // The worker can replay the last applied generation. None of the references change.
+            assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "leaf", leaf).status());
+            assertNull(store.acquire(refs));
+            for (String id : List.of("left", "right")) {
+                assertEquals(EResourceExecuteStatus.RES_OK, execute(store, id, branch).status());
+                assertNull(store.acquire(refs));
+            }
+            assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "root", root).status());
+            replay.run();
+            assertEquals(2 * original.size(), TrackingResource.INSTANCES.size());
+            try (var current = store.acquire(refs)) {
+                assertNotNull(current);
+                var recovered = current.resources().get("direct");
+                assertNotSame(broken, recovered);
+                var oldRoot = (TrackingResource) old.resources().get("view");
+                var newRoot = (TrackingResource) current.resources().get("view");
+                for (String id : List.of("left", "right")) {
+                    var previous = Objects.requireNonNull(oldRoot.context).dependency(id, TrackingResource.class);
+                    var replacement = Objects.requireNonNull(newRoot.context).dependency(id, TrackingResource.class);
+                    assertSame(broken, Objects.requireNonNull(previous.context).dependencies().get("source"));
+                    assertSame(recovered, Objects.requireNonNull(replacement.context).dependencies().get("source"));
+                }
+            }
+            original.forEach(instance -> assertEquals(0, instance.unloadCount.get()));
+        }
+        original.forEach(instance -> assertEquals(1, instance.unloadCount.get()));
+        assertTrue(store.shutdown());
     }
 
     @Test
