@@ -343,7 +343,6 @@ private:
             subConsumerPartitionSnapshot->ProcessingLag = subConsumerPartitionSnapshot->NextRowCommitTime
                 ? TInstant::Now() - *subConsumerPartitionSnapshot->NextRowCommitTime
                 : TDuration::Zero();
-            subSnapshot->ReadRate += subConsumerPartitionSnapshot->ReadRate;
 
             if (enableVerboseLogging) {
                 YT_TLOG_DEBUG("New subconsumer snapshot")
@@ -357,6 +356,11 @@ private:
                     .With("NextRowCommitTime", subConsumerPartitionSnapshot->NextRowCommitTime.value_or(TInstant()))
                     .With("ProcessingLag", subConsumerPartitionSnapshot->ProcessingLag);
             }
+        }
+
+        auto aggregationTime = TInstant::Now();
+        for (const auto& partitionSnapshot : subSnapshot->PartitionSnapshots) {
+            subSnapshot->ReadRate.Merge(partitionSnapshot->ReadRate, aggregationTime);
         }
 
         return subSnapshot;

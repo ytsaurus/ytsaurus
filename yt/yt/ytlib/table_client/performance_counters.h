@@ -21,14 +21,20 @@ DEFINE_ENUM(EDataSource,
 
 struct TPerformanceCountersEma
 {
-    std::atomic<i64> Counter;
+    // Heartbeats report live events without restored history.
+    std::atomic<i64> Counter = 0;
+    i64 RestoredCount = 0;
     TEmaCounter<i64> Ema{TEmaCounterWindowDurations<>{
         TDuration::Minutes(10),
         TDuration::Hours(1),
     }};
 
-    void UpdateEma();
-    void Merge(const TEmaCounter<i64>& other);
+    void UpdateEma(TInstant currentTimestamp = TInstant::Now());
+
+    // Adds independent history; repeated calls accumulate it again.
+    // Empty history leaves live observations unchanged.
+    // History must not be newer than |currentTimestamp|.
+    void RestoreHistory(const TEmaCounter<i64>& other, TInstant currentTimestamp = TInstant::Now());
 };
 
 static_assert(sizeof(TEmaCounter<i64>) >= 64 - 8, "Consider adding alignment in TPerformanceCountersEma to avoid false sharing.");
@@ -96,4 +102,3 @@ ISchemafulUnversionedReaderPtr CreateSchemafulPerformanceCountingReader(
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NTableClient
-

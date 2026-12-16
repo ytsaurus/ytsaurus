@@ -691,10 +691,11 @@ class TestRates(TestQueueAgentBase):
         # Check total write rate.
 
         status, partitions = orchid.get_queue_orchid("primary://tmp/q").get_queue()
-        assert abs(status["write_row_count_rate"]["1m_raw"] -
-                   3 * partitions[1]["write_row_count_rate"]["1m_raw"]) < eps
-        assert abs(status["write_data_weight_rate"]["1m_raw"] -
-                   3 * partitions[1]["write_data_weight_rate"]["1m_raw"]) < eps
+        for rate_name in ("write_row_count_rate", "write_data_weight_rate"):
+            current_sum = sum(partition[rate_name]["current"] for partition in partitions)
+            assert status[rate_name]["current"] == pytest.approx(current_sum)
+            raw_sum = sum(partition[rate_name]["1m_raw"] for partition in partitions)
+            assert 0 < status[rate_name]["1m_raw"] <= raw_sum + eps
 
         # Test consumer read rate. Again, initially rates are zero.
 
@@ -725,10 +726,11 @@ class TestRates(TestQueueAgentBase):
         # Check total read rate.
 
         status, partitions = orchid.get_consumer_orchid("primary://tmp/c").get_subconsumer("primary://tmp/q")
-        assert abs(status["read_row_count_rate"]["1m_raw"] -
-                   3 * partitions[1]["read_row_count_rate"]["1m_raw"]) < eps
-        assert abs(status["read_data_weight_rate"]["1m_raw"] -
-                   3 * partitions[1]["read_data_weight_rate"]["1m_raw"]) < eps * 10
+        for rate_name in ("read_row_count_rate", "read_data_weight_rate"):
+            current_sum = sum(partition[rate_name]["current"] for partition in partitions)
+            assert status[rate_name]["current"] == pytest.approx(current_sum)
+            raw_sum = sum(partition[rate_name]["1m_raw"] for partition in partitions)
+            assert 0 < status[rate_name]["1m_raw"] <= raw_sum + eps
 
 
 class TestAutomaticTrimming(TestQueueAgentBase):
