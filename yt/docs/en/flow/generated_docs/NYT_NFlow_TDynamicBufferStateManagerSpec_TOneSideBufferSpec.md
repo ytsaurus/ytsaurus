@@ -3,9 +3,7 @@
 <!-- Before using doc generation tool check readme: yt/yt/flow/yandex/tools/generate_yson_struct_doc/README.md -->
 Source: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/library/cpp/common/spec.h)
 
-Input or output buffer settings. The default window is `max_duration`. In V2 ([`enable_v2`](./all_yson_structs#NYT_NFlow_TDynamicBufferStateManagerSpec)), set `min_duration` below `max_duration` to select a window automatically for each stream within these bounds. Input buffers use the reading computation’s configured [`batch_duration`](./all_yson_structs#NYT_NFlow_TDynamicComputationSpec). Output buffers use an estimate of how long a message needs to wait in the buffer, based on the computations’ `batch_duration`. This time is multiplied by `duration_multiplier`. An omitted `min_duration` follows the current `max_duration`; an equal or larger value also uses `max_duration`. V1 always uses `max_duration`.
-
-Configure input and output buffers independently in the pipeline dynamic spec:
+In V2 ([`enable_v2`](./all_yson_structs#NYT_NFlow_TDynamicBufferStateManagerSpec)), set `min_duration` below `max_duration` to let the worker select a sizing window for each stream. For example, the following dynamic spec allows windows from 1 to 15 minutes for both input and output buffers.
 
 ```yson
 job_tracker = {
@@ -16,7 +14,9 @@ job_tracker = {
 };
 ```
 
-Changes to these settings and `batch_duration` apply to running jobs on the next buffer-management tick. The window is a sizing estimate, not a waiting-time guarantee or a hard bound on resident memory. Upgrade the controller, workers and configuration-writing tools before using the new fields. Remove `min_duration` and `duration_multiplier` before downgrading binaries or tools; binary releases require a completed pipeline drain.
+Changes to these settings and [`batch_duration`](./all_yson_structs#NYT_NFlow_TDynamicComputationSpec) take effect at the next recalculation. The window does not guarantee a maximum waiting time.
+
+Upgrade the controller, workers and configuration tools before using `min_duration` and `duration_multiplier`. Remove both fields before downgrading. Drain the pipeline before changing binary versions.
 
 ### Parameters {#one-side-buffer-parameters}
 
@@ -24,26 +24,26 @@ Changes to these settings and `batch_duration` apply to running jobs on the next
 || **Parameter** | **Description** ||
 || `fair_share_pool` | **Type**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
 **Default value**: `3Gi`
-Pool size for distribution using the FairShare algorithm based on utilization. ||
+Buffer pool size per worker for this side. Allow extra memory for guarantees, overrides and batches already admitted. ||
 || `worker_group_fair_share_pool_overrides` | **Type**: `THashMap<`[NYT::NFlow::TWorkerGroupId](./all_yson_structs#NYT_NFlow_TWorkerGroupId)`, `[NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)`>`
 **Default value**: `{}`
-Replaces `fair_share_pool` for workers in the listed [worker groups](../concepts/worker_groups.md), for installations where some workers have substantially more memory. A worker in several listed groups uses the maximum value, so the pool reflects the memory actually available to that worker. ||
+Replaces `fair_share_pool` for the specified [worker groups](../concepts/worker_groups.md). If a worker belongs to several listed groups, it uses the largest override. ||
 || `job_guarantee` | **Type**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
 **Default value**: `5Mi`
-Minimum buffer limit of each stream of a job. In V2 it is a hard minimum of every stream limit except `job_overrides`, idle streams included, granted on top of `fair_share_pool` even when the pool is exhausted. A value above [`v2_floor`](./all_yson_structs#NYT_NFlow_TDynamicBufferStateManagerSpec) raises the minimum limit of low-rate streams to `job_guarantee`. Per side, the limits of non-override streams on a worker sum to at most `fair_share_pool` + their number × `job_guarantee`; lower `job_guarantee` for pipelines with many streams per worker. A value of 0 allows deadlocks in the computation graph. ||
+Minimum buffer limit per stream of each job, including idle streams, unless `job_overrides` applies. Guarantees can raise the total above `fair_share_pool`. With a zero input guarantee, a full input pool can stall even an acyclic pipeline. This can happen without shrinking the pool if admitted data fills it exactly. ||
 || `job_limit` | **Type**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
 **Default value**: `500Mi`
-Maximum buffer limit of each stream of a job. The effective cap is the larger of `job_limit` and `job_guarantee`; explicit `job_overrides` may exceed both. ||
+Maximum buffer limit per stream of each job. A higher `job_guarantee` takes precedence. ||
 || `max_duration` | **Type**: [TDuration](./all_yson_structs#TDuration)
 **Default value**: `1m`
-Upper bound of the time window used to calculate buffer size, also used by V1. Increase it explicitly when long batches need larger windows. ||
+Upper bound on the sizing window. V1 always uses this value. ||
 || `min_duration` | **Type**: `std::optional<`[TDuration](./all_yson_structs#TDuration)`>`
-Lower bound of the time window used to calculate buffer size in V2. If omitted, follows the current `max_duration`. A positive value smaller than `max_duration` selects automatic per-stream sizing; equality or a larger value uses the configured `max_duration`. ||
+Positive lower bound on the sizing window in V2. If omitted or set to `max_duration` or higher, the window stays at `max_duration`. ||
 || `duration_multiplier` | **Type**: `double`
 **Default value**: `3.0`
-Positive finite multiplier of the estimated message waiting time in the buffer in V2. Does not activate automatic sizing by itself. ||
+Positive finite multiplier for the estimated waiting time when V2 selects the window automatically. ||
 || `job_overrides` | **Type**: `THashMap<`[NYT::NFlow::TComputationId](./all_yson_structs#NYT_NFlow_TComputationId)`, THashMap<`[NYT::NFlow::TStreamId](./all_yson_structs#NYT_NFlow_TStreamId)`, `[NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)`>>`
 **Default value**: `{}`
-Ability to manually override the buffer size for a computation stream. ||
+Fixed limits by computation and stream. These buffers are outside the pool and ignore `job_limit` and `job_guarantee`. ||
 |#
 
