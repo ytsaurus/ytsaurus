@@ -30,6 +30,19 @@ DEFINE_REFCOUNTED_TYPE(TFileOutputConfig);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TCellReplayState
+    : public NYTree::TYsonStructLite
+{
+    int SegmentId;
+    i64 SequenceNumber;
+
+    REGISTER_YSON_STRUCT_LITE(TCellReplayState);
+
+    static void Register(TRegistrar registrar);
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 DECLARE_REFCOUNTED_STRUCT(TSingleCellSequoiaReconstructorConfig);
 
 struct TSingleCellSequoiaReconstructorConfig
@@ -37,6 +50,8 @@ struct TSingleCellSequoiaReconstructorConfig
 {
     std::string MasterConfigPath;
     std::string SnapshotPath;
+    std::vector<std::string> ChangelogPaths;
+    std::optional<TCellReplayState> ConsistentState;
 
     THashMap<EOutputTableType, TFileOutputConfigPtr> TablesOutput;
 
@@ -58,6 +73,8 @@ struct TCellConfig
 
     TYPath SnapshotYPath;
     TYPath ConfigYPath;
+    std::vector<TYPath> ChangelogYPaths;
+    std::optional<TCellReplayState> ConsistentState;
 
     REGISTER_YSON_STRUCT(TCellConfig);
 
@@ -104,6 +121,8 @@ struct TYtMapJobConfig
 {
     std::string MasterConfigFile;
     std::string SnapshotFile;
+    std::vector<std::string> ChangelogFiles;
+    std::optional<TCellReplayState> ConsistentState;
 
     int JobCount;
     int JobIndex;
