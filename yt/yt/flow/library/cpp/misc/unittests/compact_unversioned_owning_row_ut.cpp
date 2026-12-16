@@ -329,6 +329,46 @@ TEST(TCompactUnversionedOwningRowWireTest, RoundTrip)
     EXPECT_EQ(GetDiff(parsed.Get(), original), "");
 }
 
+TEST(TCompactUnversionedOwningRowWireTest, ReadsOneRowFromConcatenatedBuffer)
+{
+    auto original = MakeTestRow();
+    TCompactUnversionedOwningRow first(original.Elements());
+    TCompactUnversionedOwningRow second;
+    std::vector<char> buffer(GetWireByteSize(first) + GetWireByteSize(second));
+    auto* boundary = SerializeToBuffer(buffer.data(), first);
+    auto* end = SerializeToBuffer(boundary, second);
+
+    TCompactUnversionedOwningRow parsed;
+    const auto* next = DeserializeFromBuffer(buffer.data(), end, &parsed);
+    ASSERT_EQ(next, boundary);
+    EXPECT_EQ(GetDiff(parsed.Get(), original), "");
+    EXPECT_EQ(DeserializeFromBuffer(next, end, &parsed), end);
+    EXPECT_EQ(parsed.GetCount(), 0);
+}
+
+TEST(TCompactUnversionedOwningRowWireTest, RejectsTruncatedRowsAndUnknownVersion)
+{
+    TUnversionedOwningRowBuilder builder;
+    builder.AddValue(MakeUnversionedUint64Value(300, 0));
+    builder.AddValue(MakeUnversionedBooleanValue(true, 1));
+    builder.AddValue(MakeUnversionedDoubleValue(0.5, 2));
+    builder.AddValue(MakeUnversionedStringValue("abc", 3));
+    TCompactUnversionedOwningRow row(builder.FinishRow());
+    std::vector<char> buffer(GetWireByteSize(row));
+    auto* end = SerializeToBuffer(buffer.data(), row);
+
+    EXPECT_NO_THROW(ValidateSerializedRow(buffer.data(), end, row.GetCount()));
+    EXPECT_THROW(ValidateSerializedRow(buffer.data(), end, row.GetCount() - 1), std::exception);
+    for (auto* limit = buffer.data(); limit < end; ++limit) {
+        EXPECT_THROW(ValidateSerializedRow(buffer.data(), limit, row.GetCount()), std::exception);
+    }
+    buffer.push_back(0);
+    EXPECT_THROW(ValidateSerializedRow(buffer.data(), buffer.data() + buffer.size(), row.GetCount()), std::exception);
+    buffer.pop_back();
+    buffer[0] = 1;
+    EXPECT_THROW(ValidateSerializedRow(buffer.data(), buffer.data() + buffer.size(), row.GetCount()), std::exception);
+}
+
 TEST(TCompactUnversionedOwningRowWireTest, ByteEqualityWithProto)
 {
     auto original = MakeTestRow();

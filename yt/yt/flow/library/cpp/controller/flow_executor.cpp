@@ -1857,9 +1857,7 @@ TYsonString TLiveFlowExecutorRuntime::ActOnFailedMessage(const TYsonString& seri
                 YTConnector_->GetPipelinePath().GetPath(),
                 resolvedArgument,
                 repair,
-                streamSpecs,
-                ColumnEvaluatorCache_,
-                Logger);
+                streamSpecs);
             WaitFor(transaction->Commit())
                 .ThrowOnError();
 

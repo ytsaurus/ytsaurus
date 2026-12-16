@@ -45,17 +45,17 @@ The `yt flow repair-failed-message` and `yt flow discard-failed-message` command
 
 Replay is currently supported only for unbounded input streams. Do not submit repair requests for finite inputs: replay is not yet coordinated with downstream completion or the final KeyVisitor pass. After an input completes, a request may remain `Queued`. If the job is still processing another input, a repair may be marked `Repaired` even though the completed downstream branch will not process its output.
 
-`repair` takes the **complete** replacement payload as a YSON map with column names or a YSON list in stored schema order. In map form, specify every non-computed column, using `#` for absent optional values.
+Pass the complete serialized Flow row in the same binary format as `failed_messages.payload`. Pass the bytes to `--payload` as a quoted YSON string, or pass a byte string in the `payload` field of `flow_execute`. To retry the original message unchanged, pass its stored payload directly. The controller validates the row against the stored stream schema, checks its grouping key and size, and writes the supplied bytes to `repaired_messages.payload`.
 
-For example, for a payload schema `{key: uint64, value: int64}` and grouping key `[7u]`:
+For a row with a `uint64` column containing `7u` and a `string` column containing `"abc"`:
 
 ```bash
 yt flow repair-failed-message //home/example/pipeline \
   --computation-id transform --message-id '"original-id"' \
-  --payload '{key=7u;value=42;}'
+  --payload '"\x00\x02\x00\x04\x07\x01\x10\x03abc"'
 ```
 
-`message_id` is an opaque byte string; copy it from `failed_messages` without changes. `--message-id` accepts a **YSON-encoded** string, including quotation marks. If `--computation-id` and `--message-id` match multiple rows, add `--stream-id`, `--key`, or both filters to select one row. This applies to both repair and discard. `--key` is the original positional YSON list from the table; keep computed key components. Binary payload strings use the same YSON escaping. `--event-timestamp <seconds>` changes the event timestamp; omitting it preserves the original value.
+`message_id` is an opaque byte string; copy it from `failed_messages` without changes. `--message-id` accepts a **YSON-encoded** string, including quotation marks. If `--computation-id` and `--message-id` match multiple rows, add `--stream-id`, `--key`, or both filters to select one row. This applies to both repair and discard. `--key` is the original positional YSON list from the table; keep computed key components. `--event-timestamp <seconds>` changes the event timestamp; omitting it preserves the original value.
 
 To permanently discard a message that has not been repaired:
 

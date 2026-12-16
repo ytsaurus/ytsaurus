@@ -17,6 +17,8 @@
 
 #include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
+#include <yt/yt/client/table_client/unversioned_row.h>
+
 #include <yt/yt/client/tablet_client/public.h>
 
 #include <yt/yt/core/concurrency/action_queue.h>
@@ -381,11 +383,14 @@ TEST_P(TFlowExecutorSpecUpdateTest, FailedMessageActionsDoNotBlockDynamicSpecUpd
                 });
 
             auto action = BIND([this, repair] {
+                auto argument = ConvertTo<IMapNodePtr>(TYsonStringBuf(R"({computation_id=graph;stream_id=input;key=[7u];message_id="id";})"));
+                if (repair) {
+                    auto payload = NTableClient::SerializeToString(NTableClient::TUnversionedValueRange{NTableClient::MakeUnversionedUint64Value(7)});
+                    argument->AddChild("payload", ConvertToNode(payload));
+                }
                 Executor_->Execute(
                     repair ? "repair-failed-message" : "discard-failed-message",
-                    TYsonString(TStringBuf(repair
-                            ? R"({computation_id=graph;stream_id=input;key=[7u];message_id="id";payload={key=7u;};})"
-                            : R"({computation_id=graph;stream_id=input;key=[7u];message_id="id";})")),
+                    ConvertToYsonString(argument),
                     "alice");
             }).AsyncVia(Queue_->GetInvoker())
                 .Run();

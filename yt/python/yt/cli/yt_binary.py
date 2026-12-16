@@ -2835,7 +2835,10 @@ def show_flow_failed_message_result(
     if key is not None:
         argument["key"] = yson.loads(key.encode("utf-8"), encoding=None)
     if payload is not None:
-        argument["payload"] = yson.loads(payload.encode("utf-8"), encoding=None)
+        data = yson.loads(payload.encode("utf-8"), encoding=None)
+        if not isinstance(data, bytes):
+            raise yt.YtError("--payload expects a quoted YSON string containing serialized Flow payload bytes")
+        argument["payload"] = data
     if event_timestamp is not None:
         argument["event_timestamp"] = yson.YsonUint64(event_timestamp)
     result = yt.flow_execute(pipeline_path, flow_command=action + "-failed-message", flow_argument=argument)
@@ -2858,11 +2861,7 @@ def add_flow_failed_messages_parser(add_parser):
             help="Original message ID as a quoted YSON string; use YSON escapes for binary bytes",
         )
         if action == "repair":
-            command.add_argument(
-                "--payload",
-                required=True,
-                help="Complete replacement payload as a YSON map or positional list in the stored stream schema",
-            )
+            command.add_argument("--payload", required=True, help="Serialized Flow payload bytes as a quoted YSON string")
             command.add_argument("--event-timestamp", type=int, help="Optional replacement event timestamp, in seconds")
 
 
