@@ -60,6 +60,29 @@ class ProtoStateAccessorTest {
     }
 
     @Test
+    void timestampUsesTheMappedFieldAndPreservesOtherFields() {
+        var binding = new StateTimestamp("updated_at", 1_000_000, TTestMessage.TIME_FIELD_NUMBER, false);
+        var holder = new StatesHolder(STATE_NAME, KEY_SCHEMA, null, StateFormat.PROTO, PROTO_TYPE, binding);
+        var state = accessor(holder);
+        assertEquals(0, state.getTimestamp());
+        state.set(message(7));
+        state.setTimestamp(42);
+        assertEquals(message(7).toBuilder().setTime(42_000_000).build(), state.get());
+        assertThrows(ArithmeticException.class, () -> state.setTimestamp(Long.MAX_VALUE));
+        assertEquals(42, state.getTimestamp());
+    }
+
+    @Test
+    void revisionTimestampIsReadOnly() {
+        var binding = new StateTimestamp("revision", 1, TTestMessage.TIME_FIELD_NUMBER, true);
+        var holder = new StatesHolder(STATE_NAME, KEY_SCHEMA, null, StateFormat.PROTO, PROTO_TYPE, binding);
+        holder.load(key().getRow(), state(message(7)));
+        assertEquals(1, accessor(holder).getTimestamp());
+        assertThrows(UnsupportedOperationException.class, () -> accessor(holder).setTimestamp(3));
+        assertTrue(holder.collectModifiedStates().isEmpty());
+    }
+
+    @Test
     void getParsesReceivedBytes() {
         var holder = protoHolder();
         holder.load(key().getRow(), state(message(7)));

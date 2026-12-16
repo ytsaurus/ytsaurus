@@ -15,6 +15,7 @@ namespace NYT::NFlow::NProto::NCompanion {
 
 class TCompanionResourceInstanceReference;
 class TMessageIdSuffix;
+class TStateTimestamp;
 
 } // namespace NYT::NFlow::NProto::NCompanion
 
@@ -52,6 +53,16 @@ void ToProto(
 
 TOutputMessageIdSuffix FromProto(
     const NProto::NCompanion::TMessageIdSuffix& protoSuffix);
+
+////////////////////////////////////////////////////////////////////////////////
+
+void ToProto(
+    NProto::NCompanion::TStateTimestamp* protoTimestamp,
+    const TCompanionStateTimestamp& timestamp);
+
+void FromProto(
+    TCompanionStateTimestamp* timestamp,
+    const NProto::NCompanion::TStateTimestamp& protoTimestamp);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -94,6 +105,7 @@ struct TStateHolder
     EStateFormat Format = EStateFormat::SimpleRow;
     //! Fully qualified proto message name of the payloads; set for #EStateFormat::Proto.
     std::string ProtoType;
+    TCompanionStateTimestamp Timestamp;
 };
 
 struct TStreamWatermark

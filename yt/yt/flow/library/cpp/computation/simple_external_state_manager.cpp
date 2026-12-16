@@ -888,6 +888,7 @@ public:
             .StateName = StateName_,
             .Format = EStateFormat::SimpleRow,
             .Schema = Manager_->EpochState_ ? Manager_->EpochState_->StateSchema : nullptr,
+            .Timestamp = {.Spec = Manager_->GetSpec()->Timestamp},
         };
     }
 
@@ -947,6 +948,7 @@ public:
             .StateName = StateName_,
             .Format = EStateFormat::SimpleRow,
             .Schema = Joiner_->StateSchema_,
+            .Timestamp = {.Spec = Joiner_->GetSpec()->Timestamp},
         };
     }
 

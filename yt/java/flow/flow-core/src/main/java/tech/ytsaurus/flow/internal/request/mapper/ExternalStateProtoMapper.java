@@ -8,6 +8,7 @@ import tech.ytsaurus.core.tables.TableSchema;
 import tech.ytsaurus.flow.row.codec.KeyCodec;
 import tech.ytsaurus.flow.rpc.TState;
 import tech.ytsaurus.flow.state.StateFormat;
+import tech.ytsaurus.flow.state.StateTimestamp;
 import tech.ytsaurus.flow.state.StatesHolder;
 import tech.ytsaurus.flow.utils.YsonUtils;
 
@@ -28,12 +29,20 @@ public class ExternalStateProtoMapper extends StateProtoMapper {
         TableSchema stateSchema = protoState.getSchema().isEmpty()
                 ? null
                 : TableSchema.fromYTree(YsonUtils.yTreeFromProto(protoState.getSchema()));
+        var timestamp = protoState.getTimestamp();
         return new StatesHolder(
                 protoState.getName(),
                 keySchema,
                 stateSchema,
                 StateFormat.fromWireValue(protoState.getFormat()),
-                protoState.getProtoType());
+                protoState.getProtoType(),
+                protoState.hasTimestamp() ? new StateTimestamp(
+                        timestamp.getColumn(),
+                        timestamp.getUnitsPerSecond(),
+                        timestamp.getProtoFieldNumber(),
+                        timestamp.getReadOnly()
+                ) : null
+        );
     }
 
     @Override

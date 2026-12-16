@@ -364,22 +364,36 @@ func loadStates(runtime *RequestRuntime, req *companion.TReqProcessBatch, keySch
 		}
 	}
 
-	if err := loadExternalStates(req.GetExternalStates(), keySchema, runtime.LoadExternalState); err != nil {
+	if err := runtime.loadExternalStates(req.GetExternalStates(), keySchema, runtime.external, runtime.job.ValidateExternalStateName); err != nil {
 		return err
 	}
 
-	return loadExternalStates(req.GetJoinedExternalStates(), keySchema, runtime.LoadJoinedExternalState)
+	return runtime.loadExternalStates(req.GetJoinedExternalStates(), keySchema, runtime.joined, runtime.job.ValidateJoinedExternalStateName)
 }
 
-func loadExternalStates(
+func (r *RequestRuntime) loadExternalStates(
 	protoStates []*companion.TState,
 	keySchema Schema,
-	load func(name string, stateSchema Schema, key Payload, value ExternalState) error,
+	holders map[string]*StatesHolder[ExternalState],
+	validate func(string) error,
 ) error {
 	for _, protoState := range protoStates {
 		stateSchema, err := schemaFromProto(protoState.GetSchema())
 		if err != nil {
 			return xerrors.Errorf("external state %q: %w", protoState.GetName(), err)
+		}
+		if len(protoState.GetStateItems()) == 0 && protoState.GetTimestamp() == nil {
+			continue
+		}
+		holder, err := r.loadExternalHolder(holders, protoState.GetName(), stateSchema, validate)
+		if err != nil {
+			return err
+		}
+		if ts := protoState.GetTimestamp(); ts != nil {
+			binding := StateTimestamp{Column: ts.GetColumn(), UnitsPerSecond: ts.GetUnitsPerSecond()}
+			if err := binding.bind(holder); err != nil {
+				return err
+			}
 		}
 
 		for _, item := range protoState.GetStateItems() {
@@ -395,7 +409,7 @@ func loadExternalStates(
 				}
 			}
 
-			if err := load(protoState.GetName(), stateSchema, key, value); err != nil {
+			if err := holder.Load(key, value); err != nil {
 				return err
 			}
 		}

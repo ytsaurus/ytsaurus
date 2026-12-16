@@ -30,6 +30,7 @@ from .state import (
     StatesHolder,
 )
 from .stream import FlowStream, FlowStreamsContext, StreamSpecs
+from .wire_protocol import ColumnValueType
 
 if TYPE_CHECKING:
     from .http_client import HttpClient
@@ -329,6 +330,28 @@ class ExternalStateAccessor(Payload):
 
         return PayloadBuilder(self._states_holder.state_schema).finish()
 
+    def get_timestamp(self) -> int:
+        """Read the configured column in Unix seconds, or zero for an absent value."""
+        timestamp = self._states_holder.require_timestamp()
+        return timestamp.decode(self._resolve().get(timestamp.column))
+
+    def set_timestamp(self, seconds: int) -> None:
+        """Write Unix seconds to the configured column, preserving other columns."""
+        timestamp = self._states_holder.require_timestamp()
+        value = timestamp.encode(seconds)
+        row = self._resolve()
+        index = row.schema.find_column(timestamp.column)
+        if index is None:
+            raise ValueError(f"State timestamp column not found: {timestamp.column}")
+        kind = row.schema.get_column_type(index)
+        if kind not in (ColumnValueType.INT64, ColumnValueType.UINT64):
+            raise ValueError(f"Expected an integer state timestamp column: {timestamp.column}")
+        if value >= 1 << (63 if kind == ColumnValueType.INT64 else 64):
+            raise OverflowError(f"State timestamp out of range for {timestamp.column}")
+        updated = row.to_builder().set(timestamp.column, value).finish()
+        self.set(updated)
+        self.row = updated.row
+
     def set(self, value: Payload):
         self._states_holder.set(self._row_key, ExternalState(reset=False, state=value))
 
@@ -348,6 +371,10 @@ class ReadOnlyExternalStateAccessor(ExternalStateAccessor):
     ``get_or_default``, returning an empty Payload with the joined schema when
     no row was joined), but any write is rejected: joiners never write back.
     """
+
+    def set_timestamp(self, seconds: int) -> None:
+        """Always raise ReadOnlyExternalStateError because joined states cannot be updated."""
+        raise ReadOnlyExternalStateError("joined external state is read-only; joiners never write back")
 
     def set(self, value: Payload):
         raise ReadOnlyExternalStateError("joined external state is read-only; joiners never write back")
@@ -399,6 +426,35 @@ class ProtoExternalStateAccessor:
         """Return a message snapshot, or a fresh empty message without creating a state."""
         message = self.get()
         return message if message is not None else self._proto_class()
+
+    def _timestamp_field(self):
+        timestamp = self._states_holder.require_timestamp()
+        field = self._proto_class.DESCRIPTOR.fields_by_number.get(timestamp.proto_field_number)
+        if (
+            field is None
+            or (field.is_repeated if hasattr(field, "is_repeated") else field.label == field.LABEL_REPEATED)
+            or field.cpp_type
+            not in (field.CPPTYPE_INT32, field.CPPTYPE_UINT32, field.CPPTYPE_INT64, field.CPPTYPE_UINT64)
+        ):
+            raise ValueError(f"Expected an integer timestamp field for {timestamp.column}")
+        return timestamp, field
+
+    def get_timestamp(self) -> int:
+        """Read the configured profile field in Unix seconds, or zero if absent."""
+        timestamp, field = self._timestamp_field()
+        message = self.get()
+        if message is None or (field.has_default_value and not message.HasField(field.name)):
+            return 0
+        return timestamp.decode(getattr(message, field.name))
+
+    def set_timestamp(self, seconds: int) -> None:
+        """Write Unix seconds to the configured field, preserving the rest of the profile."""
+        self._validate_writable()
+        timestamp, field = self._timestamp_field()
+        value = timestamp.encode(seconds)
+        message = self.get_or_default()
+        setattr(message, field.name, value)
+        self.set(message)
 
     def set(self, value):
         """Replace all mapped profile fields with a snapshot of value.

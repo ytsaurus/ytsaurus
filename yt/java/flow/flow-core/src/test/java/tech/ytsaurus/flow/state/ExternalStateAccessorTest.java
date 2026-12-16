@@ -40,6 +40,46 @@ class ExternalStateAccessorTest {
     }
 
     @Test
+    void timestampIsAnAliasForOneColumn() {
+        var schema = TableSchema.builder()
+                .addValue("count", TiType.int64())
+                .addValue("updated", TiType.uint64())
+                .build();
+        var binding = new StateTimestamp("updated", 1000, 0, false);
+        var holder = new StatesHolder(STATE_NAME, KEY_SCHEMA, schema, StateFormat.SIMPLE_ROW, null, binding);
+        var state = accessor(holder);
+        assertEquals(0, state.getTimestamp());
+        assertTrue(holder.collectModifiedStates().isEmpty());
+        state.set(new PayloadBuilder(schema).set("count", 7L).set("updated", 1999L).finish());
+        assertEquals(1, state.getTimestamp());
+        state.setTimestamp(5);
+        state.setTimestamp(6);
+        assertEquals(6000L, state.getOrDefault().get("updated", Long.class));
+        assertEquals(7L, state.getOrDefault().get("count", Long.class));
+        assertThrows(ArithmeticException.class, () -> state.setTimestamp(Long.MAX_VALUE));
+        var joined = new ReadOnlyExternalStateAccessor(key(), holder);
+        assertEquals(6, joined.getTimestamp());
+        assertThrows(UnsupportedOperationException.class, () -> joined.setTimestamp(7));
+        state.clear();
+        assertEquals(0, state.getTimestamp());
+        state.setTimestamp(3);
+        assertEquals(3, state.getTimestamp());
+    }
+
+    @Test
+    void timestampChecksSignedRangeAndConfiguration() {
+        var binding = new StateTimestamp("count", 1, 0, false);
+        var state = accessor(new StatesHolder(
+                STATE_NAME, KEY_SCHEMA, STATE_SCHEMA, StateFormat.SIMPLE_ROW, null, binding));
+        state.set(value(-1));
+        assertThrows(IllegalArgumentException.class, state::getTimestamp);
+        assertThrows(ArithmeticException.class, () -> state.setTimestamp(-1));
+        var unconfigured = accessor(new StatesHolder(STATE_NAME, KEY_SCHEMA, STATE_SCHEMA));
+        assertThrows(IllegalStateException.class, unconfigured::getTimestamp);
+        assertThrows(IllegalStateException.class, () -> unconfigured.setTimestamp(0));
+    }
+
+    @Test
     void getReturnsEmptyOnSchemalessHolderWhenAbsent() {
         var holder = new StatesHolder(STATE_NAME, KEY_SCHEMA, null);
         var acc = accessor(holder);

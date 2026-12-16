@@ -48,6 +48,20 @@ public class ExternalStateAccessor implements StateAccessor<Payload> {
     }
 
     /**
+     * Reads the configured timestamp in Unix seconds, or zero for an absent value.
+     */
+    public long getTimestamp() {
+        return statesHolder.requireTimestamp().read(getOrDefault());
+    }
+
+    /**
+     * Writes Unix seconds to the configured timestamp, preserving other fields.
+     */
+    public void setTimestamp(long seconds) {
+        set(statesHolder.requireTimestamp().write(getOrDefault(), seconds));
+    }
+
+    /**
      * {@inheritDoc}
      *
      * @throws UnsupportedOperationException if the holder has no schema.
