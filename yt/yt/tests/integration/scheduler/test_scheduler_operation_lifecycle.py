@@ -23,7 +23,9 @@ from yt_scheduler_helpers import (
     scheduler_orchid_pool_path,
     scheduler_orchid_default_pool_tree_path)
 
-from yt_helpers import JobCountProfiler, get_current_time, parse_yt_time, profiler_factory, get_job_count_profiling
+from yt_helpers import (
+    JobCountProfiler, get_current_time, parse_yt_time, profiler_factory, get_job_count_profiling,
+    create_custom_pool_tree_with_one_node)
 
 import yt_error_codes
 
@@ -2257,7 +2259,7 @@ class TestSuccessfulScheduleJobDurationEstimate(YTEnvSetup):
 class TestSchedulerPoolManageAcls(YTEnvSetup):
     ENABLE_MULTIDAEMON = True
     NUM_MASTERS = 1
-    NUM_NODES = 1
+    NUM_NODES = 2
     NUM_SCHEDULERS = 1
 
     @authors("ignat")
@@ -2331,6 +2333,66 @@ class TestSchedulerPoolManageAcls(YTEnvSetup):
         update_scheduler_config("operation_actions_allowed_for_pool_managers", ["abort"])
 
         abort_op(op.id, authenticated_user="manager")
+
+    @authors("bystrovserg")
+    def test_update_parameters_for_partial_pool_manager(self):
+        update_scheduler_config("operation_actions_allowed_for_pool_managers", ["update_parameters"])
+
+        create_custom_pool_tree_with_one_node("other")
+        create_pool("my_pool")
+        create_pool("other_pool", pool_tree="other")
+
+        create_user("author")
+        create_user("default_manager")
+
+        set(
+            "//sys/pool_trees/default/my_pool/@acl",
+            [make_ace("allow", "default_manager", ["manage"])],
+        )
+
+        op = run_sleeping_vanilla(
+            spec={
+                "pool_trees": ["default", "other"],
+                "scheduling_options_per_pool_tree": {
+                    "default": {"pool": "my_pool"},
+                    "other": {"pool": "other_pool"},
+                },
+            },
+            authenticated_user="author",
+        )
+        op.wait_for_state("running")
+
+        update_op_parameters(
+            op.id,
+            parameters={
+                "scheduling_options_per_pool_tree": {"default": {"weight": 1000}},
+            },
+            authenticated_user="default_manager",
+        )
+        wait(lambda: get(op.get_path() + "/@runtime_parameters/scheduling_options_per_pool_tree/default/weight") == 1000.0)
+
+        pool_access_denied = 'has been denied access to pool "other_pool" in pool tree "other"'
+
+        with raises_yt_error(pool_access_denied):
+            update_op_parameters(
+                op.id,
+                parameters={
+                    "scheduling_options_per_pool_tree": {"other": {"weight": 1000}},
+                },
+                authenticated_user="default_manager",
+            )
+
+        with raises_yt_error(pool_access_denied):
+            update_op_parameters(
+                op.id,
+                parameters={
+                    "scheduling_options_per_pool_tree": {
+                        "default": {"weight": 500},
+                        "other": {"weight": 500},
+                    },
+                },
+                authenticated_user="default_manager",
+            )
 
     @authors("eshcherbin")
     def test_race_with_operation_deregistration(self):

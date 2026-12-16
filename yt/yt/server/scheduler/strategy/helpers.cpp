@@ -1,6 +1,7 @@
 #include "helpers.h"
 
 #include "operation.h"
+#include "pool_tree.h"
 
 #include <yt/yt/server/lib/scheduler/config.h>
 
@@ -13,6 +14,21 @@ namespace NYT::NScheduler::NStrategy {
 TOperationPoolTreeRuntimeParametersPtr GetSchedulingOptionsPerPoolTree(const IOperationPtr& operation, const std::string& treeId)
 {
     return GetOrCrash(operation->GetRuntimeParameters()->SchedulingOptionsPerPoolTree, treeId);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TPoolPermissionValidationFilter::TPoolPermissionValidationFilter(
+    const TOperationRuntimeParametersUpdate& update)
+    : AllowedTreeIds_(update.ComputePoolTreeIdsForPermissionValidation())
+{ }
+
+bool TPoolPermissionValidationFilter::Matches(const IPoolTreePtr& tree) const
+{
+    if (!tree) {
+        return false;
+    }
+    return !AllowedTreeIds_ || AllowedTreeIds_->contains(tree->GetId());
 }
 
 ////////////////////////////////////////////////////////////////////////////////
