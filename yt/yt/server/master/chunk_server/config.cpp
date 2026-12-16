@@ -1141,6 +1141,10 @@ void TDynamicChunkManagerConfig::Register(TRegistrar registrar)
     registrar.Parameter("chunk_prolongator", &TThis::ChunkProlongator)
         .DefaultNew();
 
+    registrar.Parameter("enable_permission_validation_during_upload", &TThis::EnablePermissionValidationDuringUpload)
+        .Default(false)
+        .DontSerializeDefault();
+
     registrar.Postprocessor([] (TThis* config) {
         for (const auto& dataCenter : config->BannedStorageDataCenters) {
             if (config->TemporarilyUnavailableStorageDataCenters.contains(dataCenter)) {
