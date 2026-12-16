@@ -65,6 +65,10 @@ final class ResourceInstance {
         return resource;
     }
 
+    ResourceInstance dependencyAt(int index) {
+        return dependencies.instanceAt(index);
+    }
+
     void reconfigure(InitCommandArg arg) throws Exception {
         resource.reconfigure(new ResourceContext(resourceId, parameters, arg.dynamicSpecParameters(),
                 dependencies.resources()));
