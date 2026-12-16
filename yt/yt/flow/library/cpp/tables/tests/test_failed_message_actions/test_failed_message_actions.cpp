@@ -58,6 +58,19 @@ namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+std::string SerializePayload(std::vector<TUnversionedValue> values)
+{
+    for (int index = 0; index < std::ssize(values); ++index) {
+        values[index].Id = index;
+    }
+    return SerializeToString(TRange(values));
+}
+
+std::string MakeRepairPayload(ui64 key, TStringBuf value)
+{
+    return SerializePayload({MakeUnversionedUint64Value(key), MakeUnversionedStringValue(value)});
+}
+
 class TFailedMessageActionsTest
     : public testing::Test
 {
@@ -111,7 +124,7 @@ protected:
         Argument_.StreamId = TStreamId("input");
         Argument_.Key = MakeKey(ui64(7));
         Argument_.MessageId = TMessageId(std::string("id\0\xff", 4));
-        Argument_.Payload = TYsonString(TStringBuf("{key=7u;value=\"fixed\";}"));
+        Argument_.Payload = MakeRepairPayload(7, "fixed");
 
         auto context = New<TContext>();
         context->PipelinePath = Path_;
@@ -155,7 +168,7 @@ protected:
 
     std::string Apply(const ITransactionPtr& transaction, bool repair = true)
     {
-        return ApplyFailedMessageAction(transaction, Path_, ResolveFailedMessageActionArg(transaction, Path_, Argument_), repair, Storage_, Evaluator_, Logger);
+        return ApplyFailedMessageAction(transaction, Path_, ResolveFailedMessageActionArg(transaction, Path_, Argument_), repair, Storage_);
     }
 
     IUnversionedRowsetPtr Read(const std::string& table)
@@ -351,13 +364,7 @@ TEST_W(TFailedMessageActionsTest, RepairReaderReadsAcrossKeysAndBinaryIds)
             CloneFailure(TStreamId("input"), MakeKey(key), messageId, /*resetAction*/ true);
             Argument_.Key = MakeKey(key);
             Argument_.MessageId = messageId;
-            // clang-format off
-            Argument_.Payload = BuildYsonStringFluently()
-                .BeginMap()
-                    .Item("key").Value(key)
-                    .Item("value").Value("fixed")
-                .EndMap();
-            // clang-format on
+            Argument_.Payload = MakeRepairPayload(key, "fixed");
             QueueRepair();
             expected.emplace_back(*Argument_.Key, messageId);
         }
@@ -379,13 +386,7 @@ TEST_W(TFailedMessageActionsTest, RepairReaderReadsAcrossKeysAndBinaryIds)
 
 TEST_W(TFailedMessageActionsTest, RepairReaderLeavesByteLimitedSuffixForNextRead)
 {
-    // clang-format off
-    Argument_.Payload = BuildYsonStringFluently()
-        .BeginMap()
-            .Item("key").Value(ui64(7))
-            .Item("value").Value(std::string(4_KB, 'x'))
-        .EndMap();
-    // clang-format on
+    Argument_.Payload = MakeRepairPayload(7, std::string(4_KB, 'x'));
     for (auto messageId : {"a", "b", "c"}) {
         CloneFailure(*Argument_.StreamId, *Argument_.Key, TMessageId(messageId), /*resetAction*/ true);
         Argument_.MessageId = TMessageId(messageId);
@@ -444,7 +445,7 @@ TEST_W(TFailedMessageActionsTest, RepairReaderSeparatesComputationsWithTheSameMe
     PatchRow("failed_messages", "computation_id", MakeUnversionedStringValue("another_computation"));
     QueueRepair();
     Argument_.ComputationId = TComputationId("another_computation");
-    Argument_.Payload = TYsonString(TStringBuf("{key=7u;value=\"another\";}"));
+    Argument_.Payload = MakeRepairPayload(7, "another");
     QueueRepair();
     ASSERT_EQ(Read("repaired_messages")->GetRows().Size(), 2u);
 
@@ -771,7 +772,7 @@ TEST_W(TFailedMessageActionsTest, ConflictingRepairDoesNotLeaveAnOrphan)
         .ThrowOnError();
     EXPECT_FALSE(WaitFor(repair->Commit()).IsOK());
     EXPECT_TRUE(Read("repaired_messages")->GetRows().Empty());
-    Argument_.Payload = TYsonString(TStringBuf("{key=7u;value=\"fixed\";}"));
+    Argument_.Payload = MakeRepairPayload(7, "fixed");
     EXPECT_THROW(Apply(Begin()), TErrorException);
     EXPECT_TRUE(Read("repaired_messages")->GetRows().Empty());
 }
@@ -794,23 +795,45 @@ TEST_W(TFailedMessageActionsTest, IdenticalRepairPreservesAuditAndRejectsChanges
     Argument_.EventTimestamp = 100;
     EXPECT_THROW(Apply(Begin()), TErrorException);
     Argument_.EventTimestamp = 99;
-    Argument_.Payload = TYsonString(TStringBuf("{key=7u;value=\"different\";}"));
+    Argument_.Payload = MakeRepairPayload(7, "different");
     EXPECT_THROW(Apply(Begin()), TErrorException);
     EXPECT_EQ(Snapshot("failed_messages"), audit);
     EXPECT_EQ(Snapshot("repaired_messages"), request);
 }
 
+TEST_W(TFailedMessageActionsTest, QueuesCapturedBytesUnchanged)
+{
+    auto failures = Read("failed_messages");
+    auto payloadColumn = failures->GetSchema()->GetColumnIndexOrThrow("payload");
+    Argument_.Payload = FromUnversionedValue<std::string>(failures->GetRows()[0][payloadColumn]);
+    QueueRepair();
+
+    auto repairs = Read("repaired_messages");
+    ASSERT_EQ(repairs->GetRows().Size(), 1u);
+    EXPECT_EQ(FromUnversionedValue<std::string>(repairs->GetRows()[0][repairs->GetSchema()->GetColumnIndexOrThrow("payload")]), *Argument_.Payload);
+}
+
 TEST_W(TFailedMessageActionsTest, InvalidPayloadAndKeyDoNotChangeEitherTable)
 {
     auto before = Snapshot("failed_messages");
-    for (auto payload : {"{key=8u;value=\"fixed\";}", "{key=7u;value=42;}", "{key=7u;value=\"fixed\";unknown=1;}", "[7u;]", "[7u;\"fixed\";1;]"}) {
-        Argument_.Payload = TYsonString(TStringBuf(payload));
+    auto key = MakeUnversionedUint64Value(7);
+    auto value = MakeUnversionedStringValue("fixed");
+    for (const auto& payload : {
+            MakeRepairPayload(8, "fixed"),
+            SerializePayload({key, MakeUnversionedInt64Value(42)}),
+            SerializePayload({key, value, value}),
+            SerializePayload({key}),
+            MakeRepairPayload(7, "fixed") + "trailing",
+            MakeRepairPayload(7, "fixed").substr(0, 6),
+            std::string(1, static_cast<char>(0xff)),
+         }) {
+        Argument_.Payload = payload;
         auto transaction = Begin();
-        EXPECT_THROW(Apply(transaction), TErrorException);
+        EXPECT_THROW(Apply(transaction), std::exception);
         WaitFor(transaction->Abort())
             .ThrowOnError();
     }
-    Argument_.Payload = TYsonString(TStringBuf("{key=7u;value=\"fixed\";}"));
+    Argument_.Payload = MakeRepairPayload(7, "fixed");
     Argument_.EventTimestamp = 0;
     EXPECT_THROW(Apply(Begin()), TErrorException);
     Argument_.EventTimestamp = MaxAdequateTimestamp.Underlying() + 1;
@@ -836,13 +859,7 @@ TEST_W(TFailedMessageActionsTest, OversizedRepairDoesNotChangeEitherTable)
     ASSERT_GT(GetMessageByteSize(message), MaxStringValueLength);
 
     auto setPayload = [&] {
-        // clang-format off
-        Argument_.Payload = BuildYsonStringFluently()
-            .BeginMap()
-                .Item("key").Value(ui64(7))
-                .Item("value").Value(value)
-            .EndMap();
-        // clang-format on
+        Argument_.Payload = MakeRepairPayload(7, value);
     };
     setPayload();
     auto failed = Snapshot("failed_messages");
@@ -866,22 +883,22 @@ TEST_W(TFailedMessageActionsTest, OversizedRepairDoesNotChangeEitherTable)
 TEST_W(TFailedMessageActionsTest, MissingNullableColumnRequiresExplicitNull)
 {
     auto before = Snapshot("failed_messages");
-    Argument_.Payload = TYsonString(TStringBuf("{key=7u;}"));
+    Argument_.Payload = SerializePayload({MakeUnversionedUint64Value(7)});
     auto transaction = Begin();
-    EXPECT_THROW_THAT(Apply(transaction), testing::HasSubstr("Missing column \"value\" in payload"));
+    EXPECT_THROW_THAT(Apply(transaction), testing::HasSubstr("column count mismatch"));
     WaitFor(transaction->Abort())
         .ThrowOnError();
     EXPECT_EQ(Snapshot("failed_messages"), before);
     EXPECT_TRUE(Read("repaired_messages")->GetRows().Empty());
 
-    Argument_.Payload = TYsonString(TStringBuf("{key=7u;value=#;}"));
+    Argument_.Payload = SerializePayload({MakeUnversionedUint64Value(7), MakeUnversionedNullValue()});
     transaction = Begin();
     EXPECT_EQ(Apply(transaction), "Queued");
     WaitFor(transaction->Commit())
         .ThrowOnError();
     auto queued = Snapshot("repaired_messages");
     auto audit = Snapshot("failed_messages");
-    Argument_.Payload = TYsonString(TStringBuf("[7u;#;]"));
+    Argument_.Payload = SerializePayload({MakeUnversionedUint64Value(7), MakeUnversionedNullValue()});
     transaction = Begin();
     EXPECT_EQ(Apply(transaction), "Queued");
     WaitFor(transaction->Commit())
@@ -905,9 +922,14 @@ protected:
     }
 };
 
-TEST_W(TFailedMessageActionsComplexPayloadTest, PositionalPayloadMatchesNamedPayload)
+TEST_W(TFailedMessageActionsComplexPayloadTest, RepeatedComplexPayloadIsStoredVerbatim)
 {
-    Argument_.Payload = TYsonString(TStringBuf(R"({key=7u;value="fixed";tags=["x";];metadata={z=1;a=2;};})"));
+    Argument_.Payload = SerializePayload({
+        MakeUnversionedUint64Value(7),
+        MakeUnversionedStringValue("fixed"),
+        MakeUnversionedCompositeValue(R"(["x";])"),
+        MakeUnversionedAnyValue("{z=1;a=2;}"),
+    });
     auto transaction = Begin();
     EXPECT_EQ(Apply(transaction), "Queued");
     WaitFor(transaction->Commit())
@@ -915,7 +937,8 @@ TEST_W(TFailedMessageActionsComplexPayloadTest, PositionalPayloadMatchesNamedPay
     auto queued = Snapshot("repaired_messages");
     auto audit = Snapshot("failed_messages");
 
-    Argument_.Payload = TYsonString(TStringBuf(R"([7u;"fixed";["x";];{a=2;z=1;};])"));
+    auto rows = Read("repaired_messages");
+    EXPECT_EQ(FromUnversionedValue<std::string>(rows->GetRows()[0][rows->GetSchema()->GetColumnIndexOrThrow("payload")]), *Argument_.Payload);
     transaction = Begin();
     EXPECT_EQ(Apply(transaction), "Queued");
     WaitFor(transaction->Commit())
@@ -1056,7 +1079,7 @@ TEST_W(TFailedMessageActionsTest, DiscardIsIdempotentAndPreventsRepair)
     WaitFor(transaction->Commit())
         .ThrowOnError();
     EXPECT_EQ(Snapshot("failed_messages"), audit);
-    Argument_.Payload = TYsonString(TStringBuf("{key=7u;value=\"fixed\";}"));
+    Argument_.Payload = MakeRepairPayload(7, "fixed");
     EXPECT_THROW(Apply(Begin()), TErrorException);
     EXPECT_TRUE(Read("repaired_messages")->GetRows().Empty());
 }

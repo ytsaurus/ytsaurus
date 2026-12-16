@@ -26,6 +26,24 @@ EVENT_TIMESTAMP = 1700000000
 TABLET_COUNT = 3
 
 
+def serialize_test_payload(event_id, key, value):
+    # Serialized unversioned row for the four integer columns of SCHEMA.
+    def varuint(number):
+        result = bytearray()
+        while number >= 128:
+            result.append((number & 127) | 128)
+            number >>= 7
+        result.append(number)
+        return result
+
+    row = bytearray([0, len(SCHEMA)])
+    for index, (column, number) in enumerate(zip(SCHEMA, (event_id, key, value, EVENT_TIMESTAMP + event_id))):
+        signed = column["type"] == "int64"
+        row.extend((index, 3 if signed else 4))
+        row.extend(varuint(((number << 1) ^ (number >> 63)) if signed else number))
+    return bytes(row)
+
+
 def input_rows(begin, end):
     return [
         {
@@ -149,14 +167,9 @@ class TestFailedMessages(FlowTestBase):
         first, second = available[:2]
         event_id = first[b"diagnostic"][b"error"][b"attributes"][b"event_id"]
         repair = argument(first)
-        repair["payload"] = {
-            "event_id": event_id,
-            "key": yson.YsonUint64(event_id % 5),
-            "value": 42,
-            "event_timestamp": yson.YsonUint64(EVENT_TIMESTAMP + event_id),
-        }
+        repair["payload"] = serialize_test_payload(event_id, event_id % 5, 42)
         repair["event_timestamp"] = yson.YsonUint64(EVENT_TIMESTAMP + 1000)
-        invalid = dict(repair, payload=dict(repair["payload"], key=yson.YsonUint64((event_id + 1) % 5)))
+        invalid = dict(repair, payload=serialize_test_payload(event_id, (event_id + 1) % 5, 42))
         with pytest.raises(yt.wrapper.YtError, match="preserve the grouping key"):
             execute("repair", invalid)
         for changed_identity in ({"stream_id": b"missing"}, {"computation_id": b"missing"}, {"message_id": b"missing"}):
@@ -176,6 +189,7 @@ class TestFailedMessages(FlowTestBase):
         for name in (b"computation_id", b"stream_id", b"key", b"message_id", b"stream_spec_id"):
             assert repaired[0][name] == first[name]
         assert repaired[0][b"event_timestamp"] == EVENT_TIMESTAMP + 1000
+        assert repaired[0][b"payload"] == repair["payload"]
         assert repaired[0][b"payload"] != first[b"payload"]
         with pytest.raises(yt.wrapper.YtError):
             execute("discard", argument(first))
@@ -252,12 +266,7 @@ class TestFailedMessages(FlowTestBase):
         import yt.yson as yson
 
         event_id = original[b"diagnostic"][b"error"][b"attributes"][b"event_id"]
-        payload = {
-            "event_id": event_id,
-            "key": yson.YsonUint64(event_id % 5),
-            "value": 42,
-            "event_timestamp": yson.YsonUint64(EVENT_TIMESTAMP + event_id),
-        }
+        payload = serialize_test_payload(event_id, event_id % 5, 42)
         repaired_path = f"{self.pipeline_path}/repaired_messages"
         for action in ("repair", "discard"):
             for selector in ("short", "stream", "key", "full"):
@@ -297,7 +306,7 @@ class TestFailedMessages(FlowTestBase):
                     for name in (b"computation_id", b"stream_id", b"key", b"stream_spec_id"):
                         assert repaired[0][name] == original[name]
                     assert repaired[0][b"event_timestamp"] == EVENT_TIMESTAMP + 1000
-                    assert repaired[0][b"payload"] == failed[b"repair_payload"]
+                    assert repaired[0][b"payload"] == failed[b"repair_payload"] == payload
                     assert repaired[0][b"payload"] != original[b"payload"]
                 else:
                     assert repaired == []
@@ -315,12 +324,7 @@ class TestFailedMessages(FlowTestBase):
                 flow_argument={
                     "computation_id": row[b"computation_id"],
                     "message_id": row[b"message_id"],
-                    "payload": {
-                        "event_id": event_id,
-                        "key": yson.YsonUint64(event_id % 5),
-                        "value": value,
-                        "event_timestamp": yson.YsonUint64(EVENT_TIMESTAMP + event_id),
-                    },
+                    "payload": serialize_test_payload(event_id, event_id % 5, value),
                     "event_timestamp": yson.YsonUint64(EVENT_TIMESTAMP + 1000),
                 },
             )
@@ -402,8 +406,6 @@ class TestFailedMessages(FlowTestBase):
         assert sum(row["states"]["/success_count"] for row in states["key_states"]) == len(expected)
 
     def check_batched_replay(self):
-        import yt.yson as yson
-
         def wait_dynamic_spec_sync(version):
             wait(
                 lambda: self.client.get_flow_view(
@@ -444,12 +446,7 @@ class TestFailedMessages(FlowTestBase):
                     flow_argument={
                         "computation_id": row[b"computation_id"],
                         "message_id": row[b"message_id"],
-                        "payload": {
-                            "event_id": event_id,
-                            "key": yson.YsonUint64(0),
-                            "value": 44,
-                            "event_timestamp": yson.YsonUint64(EVENT_TIMESTAMP + event_id),
-                        },
+                        "payload": serialize_test_payload(event_id, 0, 44),
                     },
                 ) == {"replay_status": "Queued"}
             ids = {row[b"message_id"] for row in batch}
@@ -486,7 +483,7 @@ class TestFailedMessages(FlowTestBase):
         selector = {name: failures[0][name.encode()] for name in ("computation_id", "message_id")}
         with pytest.raises(yt.wrapper.YtError, match="Repair of source messages is not supported yet"):
             self.client.flow_execute(
-                self.pipeline_path, "repair-failed-message", flow_argument=dict(selector, payload={})
+                self.pipeline_path, "repair-failed-message", flow_argument=dict(selector, payload=failures[0][b"payload"])
             )
         assert self.read_failures() == failures
         for _ in range(2):
@@ -739,7 +736,7 @@ def test_failed_message_cli_preserves_binary_values(monkeypatch, action, selecto
     if selector in ("key", "full"):
         arguments += ["--key", r'["key\x00\xff";7u;]']
     if action == "repair":
-        arguments += ["--payload", r'{key="key\x00\xff";value=7u;}', "--event-timestamp", "123"]
+        arguments += ["--payload", r'"key\x00\xff"', "--event-timestamp", "123"]
     args = yt_binary._prepare_parser().parse_args(arguments)
     kwargs = {
         name: getattr(args, name)
@@ -768,6 +765,6 @@ def test_failed_message_cli_preserves_binary_values(monkeypatch, action, selecto
     else:
         assert "stream_id" not in result
     if action == "repair":
-        assert result["payload"][b"key"] == b"key\0\xff"
+        assert result["payload"] == b"key\0\xff"
         assert result["event_timestamp"] == 123
         assert isinstance(result["event_timestamp"], yson.YsonUint64)
