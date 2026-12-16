@@ -25,9 +25,6 @@ The time to read one input table. The main parameter for controlling read speed.
 || `restart_instant` | **Type**: `TInstant`
 **Default value**: `1970-01-01T00:00:00.000000Z`
 Set this parameter to the current time in ISO 8601 to forget the current progress and start reading static tables from scratch. You can safely decrease the parameter value without triggering an additional read restart. A restart happens only if the current restart_instant is greater than the last restart_instant that the source saved internally. This parameter does not correlate with static table timestamps and does not filter them for the read restart. ||
-|| `allow_v1_migration` | **Type**: `bool`
-**Default value**: `true`
-Controls departure from V1-compatible ordering. The default is `true`. A V1-shaped checkpoint is detected as `V1`, and a source with this flag enabled advances it one way through `V1` &rarr; `Draining` &rarr; `V2`, or directly to `V2` when no V1 table is in progress. Set the flag to `false` to postpone the initial cutover. Persisted `Draining` and `V2` are authoritative and are never downgraded by changing this flag to `false`. ||
 |#
 
 
@@ -40,6 +37,9 @@ Controls departure from V1-compatible ordering. The default is `true`. A V1-shap
 How long the source must be continuously unavailable for the partition to count as stably unavailable. Only time during which the job was running and seeing the failure counts: a gap between restarts is not charged, and any successful answer from the source resets the total. ||
 || `min_event_timestamp` | **Type**: `std::optional<unsigned long>`
 Tables whose EventTimestamp is less than MinEventTimestamp are not processed. ||
+|| `allow_v1_migration` | **Type**: `bool`
+**Default value**: `true`
+Ignored legacy parameter retained for compatibility with saved dynamic specs. Before upgrading, complete migration of static table sources to V2. Recovery from V1 or Draining checkpoints is unsupported. ||
 || `max_partition_count` | **Type**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
 **Default value**: `10K`
 Not recommended to change. An upper limit on the number of concurrently active partitions. ||

@@ -25,10 +25,6 @@ if yatest.common.context.sanitize is not None:
 else:
     EVENT_COUNT = 1000
 
-MIGRATION_EVENT_COUNT = EVENT_COUNT
-V1_SOURCE_CLASS = "NYT::NFlow::NStaticTableConnector::TSource"
-V2_SOURCE_CLASS = "NYT::NFlow::NStaticTableConnectorV2::TSource"
-
 
 class TableInfo:
     def __init__(self, alias, create_time, event_count, input_dir):
@@ -45,15 +41,6 @@ class TableInfo:
             )
 
         self.expected_output = [{"data": row["data"], "event_time": create_time} for row in self.input_data]
-
-
-class MigrationTableInfo:
-    def __init__(self, alias, event_timestamp, path):
-        self.alias = alias
-        self.event_timestamp = event_timestamp
-        self.path = path
-        self.input_data = [{"data": f"{alias}_{index:03}"} for index in range(MIGRATION_EVENT_COUNT)]
-        self.expected_output = [{"data": row["data"], "event_time": event_timestamp} for row in self.input_data]
 
 
 @yt.wrapper.yt_dataclass
@@ -196,6 +183,13 @@ class Test(FlowTestBase):
     def get_output(self):
         return sorted(self.client.select_rows(f"data, event_time from [{self.output_queue}]"), key=lambda x: x["data"])
 
+    def get_ordered_output(self):
+        return list(
+            self.client.select_rows(
+                f"data, event_time FROM [{self.output_queue}] ORDER BY [$tablet_index], [$row_index] LIMIT 1000000"
+            )
+        )
+
     def prepare_input_table(self, input_table):
         self.prepare_input_table_on(self.client, input_table)
 
@@ -236,10 +230,7 @@ class Test(FlowTestBase):
         desired_table_process_time: datetime.timedelta = datetime.timedelta(seconds=1),
         add_bad_source: bool = False,
         clusters: list[str] | None = None,
-        source_class_name: str | None = None,
-        use_migration_timestamps: bool = False,
         use_planned_timestamps: bool = False,
-        allow_v1_migration: bool | None = None,
     ):
         config_path, sink_computation = {
             "swift": (PIPELINE_SWIFT_CONFIG_PATH, "reader"),
@@ -248,18 +239,8 @@ class Test(FlowTestBase):
         pipeline_config = get_yson_config(config_path)
 
         source_parameters = pipeline_config["spec"]["computations"]["reader"]["source_streams"]["table"]["parameters"]
-        source_spec = pipeline_config["spec"]["computations"]["reader"]["source_streams"]["table"]
-        if source_class_name is not None:
-            source_spec["source_class_name"] = source_class_name
         source_parameters["finite"] = finite
         source_parameters["use_planned_timestamps"] = use_planned_timestamps
-        if use_migration_timestamps:
-            source_parameters.update(
-                {
-                    "event_timestamp_locator": {"attribute": "event_timestamp", "format": "iso8601"},
-                    "system_timestamp_locator": {"attribute": "system_timestamp", "format": "iso8601"},
-                }
-            )
         if clusters is not None:
             clusters_str = ";".join(clusters)
             source_parameters["tables_path"] = f"<clusters=[{clusters_str}]>{self.input_dir}"
@@ -280,8 +261,6 @@ class Test(FlowTestBase):
         dynamic_parameters = {
             "desired_table_process_time": desired_table_process_time.total_seconds() * 1000,
         }
-        if allow_v1_migration is not None:
-            dynamic_parameters["allow_v1_migration"] = allow_v1_migration
         pipeline_config["dynamic_spec"]["computations"]["reader"]["source_streams"]["table"]["parameters"].update(
             dynamic_parameters
         )
@@ -298,74 +277,6 @@ class Test(FlowTestBase):
         self.patch_config(pipeline_config)
 
         return self.dump_config_to_log_dir(pipeline_config, "pipeline.yson")
-
-    def prepare_migration_tables(self, include_t3=False):
-        event_t1 = int(1.5e9)
-        event_t2 = int(1.6e9)
-        event_t3 = int(1.7e9)
-
-        def prepare(table, system_timestamp):
-            timestamp_attributes = {
-                "event_timestamp": datetime.datetime.fromtimestamp(table.event_timestamp, datetime.UTC).isoformat(),
-                "system_timestamp": datetime.datetime.fromtimestamp(system_timestamp, datetime.UTC).isoformat(),
-            }
-            self.client.create("table", table.path, attributes=timestamp_attributes)
-            self.client.write_table(table.path, table.input_data)
-
-        first = MigrationTableInfo("object_first", event_t1, self.input_dir + "/temporary_first")
-        second = MigrationTableInfo("object_second", event_t1, self.input_dir + "/temporary_second")
-        prepare(first, event_t1)
-        prepare(second, event_t1)
-
-        initial_by_object_id = sorted([first, second], key=lambda table: self.client.get(table.path + "/@id"))
-        for table, name in zip(initial_by_object_id, ["z_t1", "a_t1"]):
-            new_path = self.input_dir + "/" + name
-            self.client.move(table.path, new_path)
-            table.path = new_path
-
-        by_object_id = sorted([first, second], key=lambda table: self.client.get(table.path + "/@id"))
-        by_name = sorted([first, second], key=lambda table: table.path.rsplit("/", 1)[-1])
-
-        t2 = MigrationTableInfo("t2", event_t2, self.input_dir + "/m_t2")
-        prepare(t2, event_t2)
-        t3 = None
-        if include_t3:
-            t3 = MigrationTableInfo("t3", event_t3, self.input_dir + "/n_t3")
-            prepare(t3, event_t3)
-
-        return {
-            "t1_v1": by_object_id,
-            "t1_v2": by_name,
-            "t2": t2,
-            "t3": t3,
-        }
-
-    def prepare_migration_pipeline_config(self, allow_v1_migration=False):
-        return self.prepare_pipeline_config(
-            pipeline_type="swift",
-            process_directory=True,
-            finite=False,
-            desired_table_process_time=datetime.timedelta(minutes=5),
-            source_class_name=V1_SOURCE_CLASS,
-            use_migration_timestamps=True,
-            allow_v1_migration=allow_v1_migration,
-        )
-
-    def get_ordered_output(self):
-        return list(
-            self.client.select_rows(
-                f"data, event_time FROM [{self.output_queue}] " "ORDER BY [$tablet_index], [$row_index] LIMIT 1000000"
-            )
-        )
-
-    def set_source_class(self, source_class_name):
-        spec = self.client.get_pipeline_spec(self.pipeline_path)
-        spec["spec"]["computations"]["reader"]["source_streams"]["table"]["source_class_name"] = source_class_name
-        self.client.set_pipeline_spec(
-            self.pipeline_path,
-            spec["spec"],
-            expected_version=spec["version"],
-        )
 
     def update_source_dynamic_parameters(self, **updates):
         dynamic_spec = self.client.get_pipeline_dynamic_spec(self.pipeline_path)
@@ -392,11 +303,6 @@ class Test(FlowTestBase):
             return yt.yson.loads(state)
         return state
 
-    @staticmethod
-    def get_migration_mode(state):
-        mode = state["mode"]
-        return (mode.decode() if isinstance(mode, bytes) else str(mode)).lower()
-
     def wait_source_state(self, predicate):
         result = {}
 
@@ -409,175 +315,6 @@ class Test(FlowTestBase):
 
         wait(check, timeout=180, ignore_exceptions=True)
         return result["state"]
-
-    def wait_source_mode(self, expected_mode):
-        return self.wait_source_state(lambda state: self.get_migration_mode(state) == expected_mode)
-
-    def stop_pipeline(self):
-        self.client.stop_pipeline(self.pipeline_path)
-        self.wait_pipeline_state(["stopped", "completed"], timeout=180)
-
-    def stage_committed_draining(self, tables):
-        t1_expected = sum((table.expected_output for table in tables["t1_v1"]), [])
-        full_expected = t1_expected + tables["t2"].expected_output
-        if tables["t3"] is not None:
-            full_expected += tables["t3"].expected_output
-
-        wait(
-            lambda: 0 < len(self.get_ordered_output()) < MIGRATION_EVENT_COUNT,
-            timeout=180,
-        )
-        self.stop_pipeline()
-        stopped_output = self.get_ordered_output()
-        assert stopped_output == full_expected[: len(stopped_output)]
-        assert len(stopped_output) < MIGRATION_EVENT_COUNT
-
-        self.update_source_dynamic_parameters(
-            allow_v1_migration=False,
-            desired_table_process_time="2m",
-        )
-        self.client.start_pipeline(self.pipeline_path)
-        self.wait_pipeline_state("working", timeout=180)
-
-        self.wait_source_mode("v1")
-        wait(
-            lambda: len(stopped_output) < len(self.get_ordered_output()) < MIGRATION_EVENT_COUNT,
-            timeout=180,
-        )
-        v1_output = self.get_ordered_output()
-        assert v1_output == full_expected[: len(v1_output)]
-
-        self.update_source_dynamic_parameters(allow_v1_migration=True)
-        draining = self.wait_source_mode("draining")
-
-        self.stop_pipeline()
-        self.update_source_dynamic_parameters(allow_v1_migration=False)
-        self.client.start_pipeline(self.pipeline_path)
-        self.wait_pipeline_state("working", timeout=180)
-        reloaded = self.wait_source_mode("draining")
-        assert reloaded["cutover_era"] == draining["cutover_era"]
-        assert reloaded["cutover_event_timestamp"] == draining["cutover_event_timestamp"]
-        return full_expected, draining
-
-    @pytest.mark.authors(["pechatnov"])
-    def test_v1_migration_enabled_by_default(self):
-        run_yt_sync("primary", self.work_yt_path)
-        pipeline_config_path = self.prepare_migration_pipeline_config(allow_v1_migration=None)
-
-        with self.start_flow_process_federation(pipeline_binary_args={"--config": pipeline_config_path}):
-            self.wait_source_mode("v2")
-
-    @pytest.mark.authors(["pechatnov"])
-    def test_v1_to_v2_migration(self):
-        run_yt_sync("primary", self.work_yt_path)
-        tables = self.prepare_migration_tables()
-        pipeline_config_path = self.prepare_migration_pipeline_config()
-
-        with self.start_flow_process_federation(pipeline_binary_args={"--config": pipeline_config_path}):
-            full_expected, _ = self.stage_committed_draining(tables)
-            self.update_source_dynamic_parameters(desired_table_process_time="1s")
-            self.wait_source_mode("v2")
-            wait(lambda: len(self.get_ordered_output()) == len(full_expected), timeout=180)
-            output = self.get_ordered_output()
-            assert output == full_expected
-            for table in tables["t1_v1"]:
-                for row in table.expected_output:
-                    assert sum(item["data"] == row["data"] for item in output) == 1
-
-    @pytest.mark.authors(["pechatnov"])
-    def test_v2_disabled_rolls_back_to_v1(self):
-        run_yt_sync("primary", self.work_yt_path)
-        tables = self.prepare_migration_tables()
-        full_expected = sum((table.expected_output for table in tables["t1_v1"]), []) + tables["t2"].expected_output
-        pipeline_config_path = self.prepare_migration_pipeline_config()
-
-        with self.start_flow_process_federation(pipeline_binary_args={"--config": pipeline_config_path}):
-            self.wait_source_mode("v1")
-            wait(
-                lambda: 0 < len(self.get_ordered_output()) < MIGRATION_EVENT_COUNT,
-                timeout=180,
-            )
-            self.stop_pipeline()
-            stopped_output = self.get_ordered_output()
-            assert stopped_output == full_expected[: len(stopped_output)]
-
-            self.set_source_class(V2_SOURCE_CLASS)
-            self.update_source_dynamic_parameters(
-                desired_table_process_time="2m",
-            )
-            self.client.start_pipeline(self.pipeline_path)
-            self.wait_pipeline_state("working", timeout=180)
-            self.wait_source_mode("v1")
-            wait(
-                lambda: len(stopped_output) < len(self.get_ordered_output()) < 2 * MIGRATION_EVENT_COUNT,
-                timeout=180,
-            )
-            self.stop_pipeline()
-
-            self.set_source_class(V1_SOURCE_CLASS)
-            self.update_source_dynamic_parameters(
-                desired_table_process_time="1s",
-            )
-            self.client.start_pipeline(self.pipeline_path)
-            self.wait_pipeline_state("working", timeout=180)
-            self.wait_source_mode("v1")
-            wait(lambda: len(self.get_ordered_output()) == len(full_expected), timeout=180)
-            assert self.get_ordered_output() == full_expected
-
-    @pytest.mark.authors(["pechatnov"])
-    def test_restart_instant_replays_before_visible_greater_table(self):
-        run_yt_sync("primary", self.work_yt_path)
-        tables = self.prepare_migration_tables(include_t3=True)
-        deferred_input_dir = self.work_yt_path + "/deferred_input"
-        self.client.create("map_node", deferred_input_dir)
-        for table in [tables["t2"], tables["t3"]]:
-            deferred_path = deferred_input_dir + "/" + table.path.rsplit("/", 1)[-1]
-            self.client.move(table.path, deferred_path)
-            table.path = deferred_path
-        pipeline_config_path = self.prepare_migration_pipeline_config()
-
-        with self.start_flow_process_federation(pipeline_binary_args={"--config": pipeline_config_path}):
-            self.stage_committed_draining(tables)
-            self.update_source_dynamic_parameters(desired_table_process_time="1s")
-            self.wait_source_mode("v2")
-            self.update_source_dynamic_parameters(desired_table_process_time="5m")
-            for table in [tables["t2"], tables["t3"]]:
-                visible_path = self.input_dir + "/" + table.path.rsplit("/", 1)[-1]
-                self.client.move(table.path, visible_path)
-                table.path = visible_path
-            wait(
-                lambda: 2 * MIGRATION_EVENT_COUNT < len(self.get_ordered_output()) < 3 * MIGRATION_EVENT_COUNT,
-                timeout=180,
-            )
-            before_restart = self.get_source_controller_state()
-            assert before_restart["distributing_table"]["event_timestamp"] == tables["t2"].event_timestamp
-            old_era = before_restart["era"]
-
-            self.update_source_dynamic_parameters(restart_instant=datetime.datetime.now(datetime.UTC).isoformat())
-            restarted = self.wait_source_state(lambda state: state["era"] > old_era)
-            new_era = restarted["era"]
-            self.wait_source_state(
-                lambda state: state["distributing_table"]["era"] == new_era
-                and state["distributing_table"]["event_timestamp"] == tables["t1_v1"][0].event_timestamp
-            )
-            self.update_source_dynamic_parameters(desired_table_process_time="5s")
-            self.wait_source_state(
-                lambda state: state["distributing_table"]["era"] == new_era
-                and state["distributing_table"]["event_timestamp"] == tables["t2"].event_timestamp
-            )
-
-            output = self.get_ordered_output()
-            for table in tables["t1_v1"]:
-                for row in table.expected_output:
-                    assert sum(item["data"] == row["data"] for item in output) == 2
-            assert not any(item["data"].startswith("t3_") for item in output)
-
-            self.update_source_dynamic_parameters(desired_table_process_time="1s")
-            wait(
-                lambda: sum(item["data"].startswith("t3_") for item in self.get_ordered_output())
-                == MIGRATION_EVENT_COUNT,
-                timeout=180,
-            )
 
     @pytest.mark.authors(["pechatnov"])
     @pytest.mark.parametrize(
@@ -727,6 +464,48 @@ class Test(FlowTestBase):
 
             assert len(self.get_output()) > EVENT_COUNT
             assert len(list(self.client.select_rows(f"* FROM [{self.pipeline_path}/states] LIMIT 10000"))) == 0
+
+    @pytest.mark.authors(["pechatnov"])
+    def test_restart_instant_replays_before_visible_greater_table(self):
+        run_yt_sync("primary", self.work_yt_path)
+        self.prepare_input_table(self.first_input_table)
+        third_input_table = TableInfo("third", int(1.7e9), EVENT_COUNT, self.input_dir)
+        pipeline_config_path = self.prepare_pipeline_config(
+            pipeline_type="swift",
+            process_directory=True,
+            finite=False,
+            desired_table_process_time=datetime.timedelta(minutes=1),
+        )
+        with self.start_flow_process_federation(pipeline_binary_args={"--config": pipeline_config_path}):
+            wait(lambda: self.get_output() == self.first_input_table.expected_output, timeout=180)
+            self.prepare_input_table(self.second_input_table)
+            self.prepare_input_table(third_input_table)
+            wait(lambda: EVENT_COUNT < len(self.get_output()) < 2 * EVENT_COUNT, timeout=180)
+            before_restart = self.get_source_controller_state()
+            assert before_restart["distributing_table"]["event_timestamp"] == self.second_input_table.create_time
+            old_era = before_restart["era"]
+
+            self.update_source_dynamic_parameters(restart_instant=datetime.datetime.now(datetime.UTC).isoformat())
+            self.wait_source_state(lambda state: state["era"] > old_era)
+            self.update_source_dynamic_parameters(desired_table_process_time="1s")
+            wait(
+                lambda: sum(row["data"].startswith("payload_third_") for row in self.get_output()) == EVENT_COUNT,
+                timeout=180,
+            )
+
+            output = self.get_ordered_output()
+            first_row = self.first_input_table.expected_output[0]
+            replay_starts = [index for index, row in enumerate(output) if row == first_row]
+            assert len(replay_starts) == 2
+            assert output[:EVENT_COUNT] == self.first_input_table.expected_output
+            assert output[replay_starts[1] :] == (
+                self.first_input_table.expected_output
+                + self.second_input_table.expected_output
+                + third_input_table.expected_output
+            )
+            assert [
+                row for row in output if row["data"].startswith("payload_third_")
+            ] == third_input_table.expected_output
 
     @pytest.mark.authors(["pechatnov"])
     def test_extra_bad_source(self):
