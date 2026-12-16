@@ -8,6 +8,7 @@ SRCS(
 
 GO_TEST_SRCS(
     data_integrity_test.go
+    hotswap_test.go
     types_test.go
 )
 
