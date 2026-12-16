@@ -419,6 +419,7 @@ struct TJobProxyInternalConfig
     // Job-specific parameters.
     int SlotIndex = -1;
 
+    //! Absolute path to the slot on the container runtime host.
     std::string SlotPath;
 
     TTmpfsManagerConfigPtr TmpfsManager;

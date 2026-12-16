@@ -1301,6 +1301,7 @@ def _build_node_configs(multidaemon_config_output,
 
         layer_location_config = {
             "low_watermark": 1,
+            # COMPAT(krasovav): Older nodes need the layer path relative to the container root.
             "location_is_absolute": False,
         }
 

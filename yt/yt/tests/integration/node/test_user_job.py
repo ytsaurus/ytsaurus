@@ -2012,16 +2012,27 @@ class TestUserJobIsolation(YTEnvSetup):
     @authors("yuryalekseev")
     @pytest.mark.parametrize("restrict_porto_place", [False, True])
     def test_create_volume_with_default_place(self, restrict_porto_place):
+        from porto import Connection
+
         op = run_test_vanilla(
-            # Here default place (no place) is used.
-            command=with_breakpoint("portoctl vcreate -A 1>&2; BREAKPOINT"),
+            command=with_breakpoint(
+                'portoctl get self place >&2; '
+                'volume=$(portoctl vcreate -A) && portoctl vlist -v "$volume" >&2; BREAKPOINT'
+            ),
             task_patch={"enable_porto": "isolate", "restrict_porto_place": restrict_porto_place},
         )
 
         job_id = wait_breakpoint(op)[0]
+        node_index = self.Env.get_node_index_by_address(op.get_node(job_id))
+        node = self.Env.get_node_container(node_index)
+        location, = self.Env.configs["node"][node_index]["exec_node"]["slot_manager"]["locations"]
+        slot = op.get_job_node_orchid(job_id)["slot_index"]
+        place = os.path.join(os.path.realpath(location["path"]), str(slot), "porto_place")
+        expected_place = Connection().ConvertPath(place, node.name, "/")
 
-        assert b"porto" in get_job_stderr(op.id, job_id)
-        assert b"volume" in get_job_stderr(op.id, job_id)
+        policy, volume_info = get_job_stderr(op.id, job_id).decode().split("\n", 1)
+        assert policy.split(";") == ([expected_place] if restrict_porto_place else [expected_place, "***"])
+        assert ["place", expected_place] in [line.split(maxsplit=1) for line in volume_info.splitlines()]
 
         release_breakpoint()
         op.track()

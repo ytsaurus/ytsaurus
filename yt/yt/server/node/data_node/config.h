@@ -341,8 +341,6 @@ struct TLayerLocationConfig
     //! (If not initialized then indicates to occupy all available space on drive).
     std::optional<i64> Quota;
 
-    bool LocationIsAbsolute;
-
     bool ResidesOnTmpfs;
 
     //! Number of concurrent layer imports served by this location's dedicated Porto

@@ -51,6 +51,7 @@
 #include <yt/yt/core/net/connection.h>
 
 #include <yt/yt/core/misc/collection_helpers.h>
+#include <yt/yt/core/misc/fs.h>
 #include <yt/yt/core/misc/proc.h>
 
 #include <library/cpp/yt/string/string.h>
@@ -342,6 +343,7 @@ private:
     NProfiling::TCounter ContainerDestroyFailureCounter_;
 
     IInstancePtr SelfInstance_;
+    std::string RootPathOnHost_;
     IInstancePtr MetaInstance_;
     IInstancePtr MetaIdleInstance_;
 
@@ -421,6 +423,8 @@ private:
 
         PortoExecutor_->SubscribeFailed(portoFatalErrorHandler);
         SelfInstance_ = GetSelfPortoInstance(PortoExecutor_);
+        RootPathOnHost_ = WaitFor(PortoExecutor_->ConvertPath("/", "self", "/"))
+            .ValueOrThrow("Failed to resolve exec node root on the Porto host");
 
         CpuLimit_ = cpuLimit;
         IdleCpuFraction_ = idleCpuFraction;
@@ -646,8 +650,11 @@ private:
         return SelfInstance_->GetMajorPageFaultCount();
     }
 
-    void EnrichJobEnvironmentConfig(int /*slotIndex*/, TNonNullPtr<NJobProxy::TJobProxyInternalConfig> /*jobProxyConfig*/) const override
-    { }
+    void EnrichJobEnvironmentConfig(int /*slotIndex*/, TNonNullPtr<NJobProxy::TJobProxyInternalConfig> jobProxyConfig) const override
+    {
+        // Porto uses the first entry in the job's place policy verbatim for volumes with no explicit place.
+        jobProxyConfig->SlotPath = NFS::JoinPaths(RootPathOnHost_, jobProxyConfig->SlotPath);
+    }
 
     TJobWorkspaceBuilderPtr CreateJobWorkspaceBuilder(
         IInvokerPtr invoker,
