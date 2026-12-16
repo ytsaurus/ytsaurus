@@ -73,7 +73,7 @@ TCellId TDownedCellTracker::ChooseOne(const std::vector<TCellId>& candidates, TI
                 notBannedCandidates.push_back(candidateCellId);
             } else if (notBannedCandidates.empty()) {
                 auto expirationInstant = it->second->first;
-                if (expirationInstant < firstToExpireCandidateExpiration) {
+                if (expirationInstant < firstToExpireCandidateExpiration || firstToExpireCandidate == NullCellId) {
                     firstToExpireCandidate = candidateCellId;
                     firstToExpireCandidateExpiration = expirationInstant;
                 }
