@@ -1,5 +1,7 @@
 #include "static_table_export.h"
 
+#include "private.h"
+
 #include <yt/yt/flow/library/cpp/common/process_function.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/runtime_init_context.h>
@@ -10,6 +12,8 @@
 #include <yt/yt/flow/library/cpp/computation/universal_controller.h>
 
 #include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
+
+#include <yt/yt/flow/library/cpp/process_function/host/private.h>
 
 #include <yt/yt/flow/library/cpp/process_function/host/computation_runtime_context.h>
 
@@ -348,7 +352,10 @@ private:
     {
         auto input = New<TInputMessage>(TMessage(*message), TKey());
         instance.Collector->Messages.clear();
-        instance.Function->ProcessMessage(input, instance.Collector, instance.RuntimeContext);
+        {
+            auto traceGuard = NFlow::NDetail::CreateUserCodeTraceContextGuard();
+            instance.Function->ProcessMessage(input, instance.Collector, instance.RuntimeContext);
+        }
         auto messages = std::exchange(instance.Collector->Messages, {});
 
         std::vector<int> ids;
@@ -409,6 +416,37 @@ TStaticTableExportParsedRows ProjectRow(const TTableSchemaPtr& schema, const TOu
 }
 
 } // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
+namespace NDetail {
+
+TStaticTableExportRowParser CreateStaticTableExportRowParser(
+    const TSinkContextPtr& context,
+    const TProcessFunctionStaticTableExportParametersPtr& parameters,
+    const IStaticTableExportPartitionSourcePtr& source)
+{
+    if (parameters->ProcessingFunction) {
+        return [source, pool = std::make_shared<TFunctionPool>(context, parameters)] (
+            const TOutputMessageConstPtr& message,
+            const TNameTablePtr& nameTable,
+            int /*partition*/) {
+            if (source->IsRejected(*message)) {
+                return TStaticTableExportParsedRows{.RejectedRecords = 1};
+            }
+            return pool->Parse(message, nameTable);
+        };
+    }
+
+    return [source, schema = parameters->Schema] (const TOutputMessageConstPtr& message, const TNameTablePtr& nameTable, int /*partition*/) {
+        if (source->IsRejected(*message)) {
+            return TStaticTableExportParsedRows{.RejectedRecords = 1};
+        }
+        return ProjectRow(schema, message, nameTable);
+    };
+}
+
+} // namespace NDetail
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -477,25 +515,7 @@ void TProcessFunctionStaticTableExportSink::ValidateDynamicSpec() const
 TStaticTableExportBinding TProcessFunctionStaticTableExportSink::MakeBinding()
 {
     const auto& parameters = GetParameters();
-    TStaticTableExportRowParser parseRows;
-    if (parameters->ProcessingFunction) {
-        parseRows = [source = Source_, pool = std::make_shared<TFunctionPool>(GetContext(), parameters)] (
-            const TOutputMessageConstPtr& message,
-            const TNameTablePtr& nameTable,
-            int /*partition*/) {
-            if (source->IsRejected(*message)) {
-                return TStaticTableExportParsedRows{.RejectedRecords = 1};
-            }
-            return pool->Parse(message, nameTable);
-        };
-    } else {
-        parseRows = [source = Source_, schema = parameters->Schema] (const TOutputMessageConstPtr& message, const TNameTablePtr& nameTable, int /*partition*/) {
-            if (source->IsRejected(*message)) {
-                return TStaticTableExportParsedRows{.RejectedRecords = 1};
-            }
-            return ProjectRow(schema, message, nameTable);
-        };
-    }
+    auto parseRows = NDetail::CreateStaticTableExportRowParser(GetContext(), parameters, Source_);
     return {
         .Schema = parameters->Schema,
         .Owner = MakeStaticTableExportOwner(GetContext()->PipelinePath.GetPath(), GetContext()->Partition->ComputationId, parameters, SourceInfo_.Owner),
