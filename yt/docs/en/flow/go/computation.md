@@ -553,7 +553,11 @@ If several jobs need the same dictionary or connection pool, host it in the Go c
 1. [Wire the resource into the spec](../concepts/companion.md#companion-resources). Set `parameters.companion_resource_class` to the registered name. Go companions run only on workers. In each computation’s `required_resource_ids`, set `worker = %true` and `controller = %false` for the Go resource, its manager, and any resource that depends on either of them directly or indirectly. Flags in `dependencies` do not prevent the controller from loading a dependency.
 1. In the handler, look up the resource by its alias in `required_resource_ids`, for example, `dict, err := flow.UseResource[*Dictionary](rt, "dict")`. If you omit the alias, use the resource ID. Check the error: the type might not match, and you can detect an unavailable resource with `errors.Is(err, flow.ErrResourceNotAvailable)`. Look up the resource again for every batch.
 
-To apply new dynamic parameters, implement `Reconfigure(context.Context, *flow.ResourceContext) error`. Without this method, changes to the resource's own dynamic parameters leave the object unchanged. When a dependency reference changes, the SDK creates a new instance of the dependent resource and calls `Load`. Batches already in progress can access the object during `Reconfigure`, so synchronize access to mutable data.
+In `ResourceContext`, `IncarnationID` identifies the resource proxy on the worker. `IncarnationGeneration` orders incarnations of this resource within the worker’s resource manager. After recovery, a new object in the companion can have the same values.
+
+If the worker supplies a target revision, `TargetRevision` contains its `RevisionID` and an optional `Spec` of type `yson.RawValue`. Otherwise, `TargetRevision` is `nil`. The worker can change the spec when preparing the revision. If your resource uses revisions, apply the target before `Load` or `Reconfigure` returns successfully.
+
+To update the dynamic parameters or revision in place, implement `Reconfigure(context.Context, *flow.ResourceContext) error`. Without this method, such updates leave the object unchanged. When a dependency reference changes, the SDK creates a new instance of the dependent resource and calls `Load`. Batches already in progress can access the object during `Reconfigure`, so synchronize access to mutable data.
 
 To release external resources, implement `Unload()`. The SDK calls it after the last holder releases a retired instance and also when `Load` fails. Handle partially initialized objects.
 

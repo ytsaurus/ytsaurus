@@ -2,7 +2,7 @@
 
 A companion resource holds an object shared by the jobs served by one JVM process, such as a client or reference data. Flow manages its creation, configuration and cleanup. Java and Kotlin use the same API from `tech.ytsaurus.flow.resource`.
 
-Configure the [JVM companion](getting-started.md) first. The [common wiring reference](../concepts/companion.md#companion-resources) describes the worker proxy, resource dependencies and computation bindings.
+Configure the [JVM companion](getting-started.md) first. The [common wiring reference](../concepts/companion.md#companion-resources) describes the resource proxy, resource dependencies and computation bindings.
 
 ## Register a factory {#registration}
 
@@ -30,6 +30,12 @@ The implementation name is distinct from the id in `spec.resources` and the alia
 
 The dependency map uses each dependency's alias, or its resource id when no alias is set. `context.dependency(alias, ResourceType.class)` checks the expected type; a missing alias or wrong type raises `IllegalStateException`. Dependencies remain held while the dependent instance lives.
 
+`context.incarnationId()` identifies the resource proxy on the worker or controller. `context.incarnationGeneration()` orders incarnations of this resource within the local resource manager. After recovery, a new object in the companion can have the same values.
+
+`context.targetRevision()` returns the target `ResourceRevision` or `null` if the proxy supplied no target. Call `revisionId()` for the revision ID. If your resource uses revisions, apply the target before `load` or `reconfigure` returns successfully.
+
+Use `spec()` to read the spec as a `YTreeNode` or `specYson()` to read binary YSON as a `ByteString`. Both return `null` if the spec is absent. If a map or attribute key is not valid UTF-8, `spec()` throws `IllegalStateException`. Use `specYson()` to preserve the key bytes.
+
 ## Read a resource in user code {#access}
 
 Call `ctx.getResource(alias)` or `ctx.getResource(alias, ResourceType.class)` from your processing callback. The alias comes from the computation's `required_resource_ids`; without an alias, use the resource id. A serving context raises `IllegalStateException` for a missing binding or a type mismatch. Other `RuntimeContext` implementations can leave resource lookup unsupported.
@@ -42,7 +48,7 @@ The same instance can serve multiple jobs and threads concurrently. Synchronize 
 
 Flow attempts cleanup when `load` fails after construction. A failed `reconfigure` removes the instance from service; a subsequent initialization rebuilds it with `load`. Existing holders postpone cleanup until they release it. An `Exception` from `unload` is logged and swallowed; other failures propagate.
 
-The worker [retries initialization](../concepts/companion.md#companion-resource-failures). Keep initialization safe to repeat and cleanup safe after partial initialization. Resource lifecycle handling does not make external effects transactional.
+The proxy [retries initialization](../concepts/companion.md#companion-resource-failures). Keep initialization safe to repeat and cleanup safe after partial initialization. Resource lifecycle handling does not make external effects transactional.
 
 ## Spring Boot and Kotlin {#spring-and-kotlin}
 

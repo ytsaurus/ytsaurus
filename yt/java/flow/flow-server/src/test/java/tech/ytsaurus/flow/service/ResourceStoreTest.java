@@ -20,6 +20,8 @@ import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import tech.ytsaurus.core.GUID;
 import tech.ytsaurus.flow.context.PipelineContext;
 import tech.ytsaurus.flow.context.PipelineContextSnapshot;
@@ -27,9 +29,11 @@ import tech.ytsaurus.flow.internal.resource.CompanionResourceInstanceReference;
 import tech.ytsaurus.flow.resource.FlowResource;
 import tech.ytsaurus.flow.resource.ResourceContext;
 import tech.ytsaurus.flow.resource.ResourceLoadException;
+import tech.ytsaurus.flow.resource.ResourceRevision;
 import tech.ytsaurus.flow.rpc.EResourceCommand;
 import tech.ytsaurus.flow.rpc.EResourceExecuteStatus;
 import tech.ytsaurus.flow.utils.YsonUtils;
+import tech.ytsaurus.yson.YsonBinaryWriter;
 import tech.ytsaurus.ysontree.YTree;
 import tech.ytsaurus.ysontree.YTreeBuilder;
 import tech.ytsaurus.ysontree.YTreeNode;
@@ -69,8 +73,8 @@ public class ResourceStoreTest {
         return new ResourceStore(factories);
     }
 
-    private static InitArg initArg() {
-        return new InitArg();
+    private static ResourceInitArgBuilder initArg() {
+        return new ResourceInitArgBuilder(INCARNATION_A);
     }
 
     private static ByteString unloadArg(GUID incarnationId) {
@@ -218,8 +222,96 @@ public class ResourceStoreTest {
         ResourceContext context = TrackingResource.INSTANCES.get(0).context;
         assertNotNull(context);
         assertEquals("r", context.resourceId());
+        assertNull(context.targetRevision());
         assertEquals("hello", context.parameters().asMap().get("greeting").stringValue());
         assertEquals("v1", context.dynamicParameters().asMap().get("suffix").stringValue());
+    }
+
+    @Test
+    void deliversIncarnationAndTargetRevision() {
+        var store = makeStore();
+        var names = YTree.listBuilder().beginAttributes().key("язык").value("ru").endAttributes()
+                .beginMap().key("имя").value("a").endMap().value("b").buildList();
+        var initial = initArg().setIncarnationGeneration(7).setRevision(YTree.mapBuilder()
+                .key("revision_id").value(0).key("spec").value(names).buildMap());
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "r", initial).status());
+        var resource = TrackingResource.INSTANCES.get(0);
+        var loaded = resource.context;
+        assertEquals(INCARNATION_A, loaded.incarnationId());
+        assertEquals(7, loaded.incarnationGeneration());
+        assertEquals(0, loaded.targetRevision().revisionId());
+        assertEquals(names, loaded.targetRevision().spec());
+
+        // Only the target changed. A duplicate delivery must not run the hook again.
+        long revisionId = (1L << 40) + 3;
+        var revision = YTree.mapBuilder().key("revision_id").value(revisionId).key("spec").value("new")
+                .key("active_file_snapshot").beginMap().key("id").value(41).endMap().buildMap();
+        var update = initArg().setIncarnationGeneration(7).setConfigurationGeneration(1).setRevision(revision);
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "r", update).status());
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "r", update).status());
+        assertSame(resource, acquiredResource(store, reference("r", INCARNATION_A, 1, null)));
+        assertEquals(1, resource.reconfigureCount);
+        assertEquals(loaded.incarnationId(), resource.context.incarnationId());
+        assertEquals(loaded.incarnationGeneration(), resource.context.incarnationGeneration());
+        assertEquals(revisionId, resource.context.targetRevision().revisionId());
+        assertEquals(YTree.stringNode("new"), resource.context.targetRevision().spec());
+
+        revision.put("active_file_snapshot", YTree.mapBuilder().key("id").value(42).buildMap());
+        var conflict = execute(store, "r", update);
+        assertEquals(EResourceExecuteStatus.RES_ERROR, conflict.status());
+        assertTrue(conflict.errorMessage().contains("conflicting revisions"));
+        assertEquals(1, resource.reconfigureCount);
+        var clear = initArg().setIncarnationGeneration(7).setConfigurationGeneration(2);
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "r", clear).status());
+        assertNull(resource.context.targetRevision());
+    }
+
+    @Test
+    void preservesBinaryRevisionKeys() {
+        var store = makeStore();
+        var prefix = ByteString.copyFromUtf8("{resource_revision={spec=");
+        var suffix = ByteString.copyFromUtf8("};spec={parameters={companion_resource_class=TrackingResource;"
+                + "\"ключ\"=1}};dynamic_spec={};incarnation_id=\"1-2-3-4\"}");
+        var spec = binarySpec(1);
+        var update = prefix.concat(spec).concat(suffix);
+        int init = EResourceCommand.RC_INIT_VALUE;
+        assertEquals(EResourceExecuteStatus.RES_OK, store.execute("r", init, update).status());
+        assertEquals(EResourceExecuteStatus.RES_OK, store.execute("r", init, update).status());
+        var resource = TrackingResource.INSTANCES.get(0);
+        assertEquals(1, resource.context.parameters().asMap().get("ключ").longValue());
+        var revision = resource.context.targetRevision();
+        assertEquals(spec, revision.specYson());
+        assertThrows(IllegalStateException.class, revision::spec);
+        var conflict = store.execute("r", init, prefix.concat(binarySpec(3)).concat(suffix));
+        assertEquals(EResourceExecuteStatus.RES_ERROR, conflict.status());
+        assertTrue(conflict.errorMessage().contains("conflicting revisions"));
+        assertEquals(0, resource.reconfigureCount);
+    }
+
+    private static ByteString binarySpec(int firstValue) {
+        var output = ByteString.newOutput();
+        try (var writer = new YsonBinaryWriter(output)) {
+            writer.onBeginMap();
+            writer.onKeyedItem(new byte[]{(byte) 0xfe}, 0, 1);
+            writer.onInteger(firstValue);
+            writer.onKeyedItem(new byte[]{(byte) 0xff}, 0, 1);
+            writer.onInteger(2);
+            writer.onEndMap();
+        }
+        return output.toByteString();
+    }
+
+    @Test
+    void invalidRevisionIdDoesNotStartReconfigure() {
+        var store = makeStore();
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "r", initArg()).status());
+        for (var id : List.of(YTree.doubleNode(1.5), YTree.unsignedIntegerNode(Long.MIN_VALUE))) {
+            var update = initArg().setConfigurationGeneration(1)
+                    .setRevision(YTree.mapBuilder().key("revision_id").value(id).buildMap());
+            assertEquals(EResourceExecuteStatus.RES_ERROR, execute(store, "r", update).status());
+        }
+        assertEquals(0, TrackingResource.INSTANCES.get(0).reconfigureCount);
+        assertSame(TrackingResource.INSTANCES.get(0), acquiredResource(store, reference("r")));
     }
 
     @Test
@@ -368,23 +460,27 @@ public class ResourceStoreTest {
         assertEquals(1, TrackingResource.INSTANCES.size());
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     @DisplayName("A failed reconfigure quarantines the instance; the retry rebuilds it")
-    void failedReconfigureQuarantinesAndRecreatesResource() {
+    void failedReconfigureQuarantinesAndRecreatesResource(boolean replayPrevious) {
         var store = makeStore(Map.of("TrackingResource", () -> new TrackingResource(false, true)));
-        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "r", initArg()).status());
-        var outcome = execute(store, "r", initArg()
-                .setConfigurationGeneration(1)
-                .setDynamicParameters(Map.of("v", "2")));
+        var initial = initArg().setRevision(YTree.mapBuilder().key("revision_id").value(17).buildMap());
+        var update = initArg().setConfigurationGeneration(1).setDynamicParameters(Map.of("v", "2"))
+                .setRevision(YTree.mapBuilder().key("revision_id").value(18).buildMap());
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "r", initial).status());
+        var outcome = execute(store, "r", update);
         assertEquals(EResourceExecuteStatus.RES_ERROR, outcome.status());
         assertNull(acquiredResource(store, reference("r")));
-        // The retry of the same init rebuilds a fresh instance.
-        outcome = execute(store, "r", initArg()
-                .setConfigurationGeneration(1)
-                .setDynamicParameters(Map.of("v", "2")));
-        assertEquals(EResourceExecuteStatus.RES_OK, outcome.status());
+        // A batch may restore generation 0, or keep-alive may retry generation 1 first.
+        assertEquals(EResourceExecuteStatus.RES_OK, execute(store, "r", replayPrevious ? initial : update).status());
         assertEquals(2, TrackingResource.INSTANCES.size());
-        assertNotNull(acquiredResource(store, reference("r", INCARNATION_A, 1, null)));
+        var recovered = (TrackingResource) acquiredResource(store,
+                reference("r", INCARNATION_A, replayPrevious ? 0 : 1, null));
+        assertNotNull(recovered);
+        assertNotSame(TrackingResource.INSTANCES.get(0), recovered);
+        assertEquals(INCARNATION_A, recovered.context.incarnationId());
+        assertEquals(new ResourceRevision(replayPrevious ? 17 : 18, null), recovered.context.targetRevision());
     }
 
     @Test
@@ -1804,7 +1900,7 @@ public class ResourceStoreTest {
         fail("%s is still reachable from the store".formatted(what));
     }
 
-    private static ExecuteOutcome execute(ResourceStore store, String resourceId, InitArg argument) {
+    private static ExecuteOutcome execute(ResourceStore store, String resourceId, ResourceInitArgBuilder argument) {
         return store.execute(resourceId, EResourceCommand.RC_INIT_VALUE, argument.build());
     }
 
@@ -1893,80 +1989,6 @@ public class ResourceStoreTest {
         public void unload() {
             unloadCount.incrementAndGet();
             unloaded = true;
-        }
-    }
-
-    /**
-     * Fluent builder of the init command YSON argument.
-     */
-    private static final class InitArg {
-        private GUID incarnationId = INCARNATION_A;
-        private long incarnationGeneration = 1;
-        private long configurationGeneration = 0;
-        private Map<String, String> parameters = Map.of();
-        private Map<String, String> dynamicParameters = Map.of();
-        private List<YTreeNode> dependencies = List.of();
-        private String resourceClass = "TrackingResource";
-
-        InitArg setIncarnationId(GUID incarnationId) {
-            this.incarnationId = incarnationId;
-            return this;
-        }
-
-        InitArg setIncarnationGeneration(long incarnationGeneration) {
-            this.incarnationGeneration = incarnationGeneration;
-            return this;
-        }
-
-        InitArg setConfigurationGeneration(long configurationGeneration) {
-            this.configurationGeneration = configurationGeneration;
-            return this;
-        }
-
-        InitArg setParameters(Map<String, String> parameters) {
-            this.parameters = parameters;
-            return this;
-        }
-
-        InitArg setDynamicParameters(Map<String, String> dynamicParameters) {
-            this.dynamicParameters = dynamicParameters;
-            return this;
-        }
-
-        InitArg setDependencies(List<YTreeNode> dependencies) {
-            this.dependencies = dependencies;
-            return this;
-        }
-
-        InitArg setResourceClass(String resourceClass) {
-            this.resourceClass = resourceClass;
-            return this;
-        }
-
-        ByteString build() {
-            YTreeBuilder specParameters = YTree.builder().beginMap()
-                    .key("companion_resource_class").value(resourceClass);
-            parameters.forEach((key, value) -> specParameters.key(key).value(value));
-
-            YTreeBuilder dynamicSpecParameters = YTree.builder().beginMap();
-            dynamicParameters.forEach((key, value) -> dynamicSpecParameters.key(key).value(value));
-
-            YTreeBuilder dependenciesList = YTree.builder().beginList();
-            dependencies.forEach(dependenciesList::value);
-
-            return YsonUtils.protoFromYTree(YTree.builder().beginMap()
-                    .key("spec").beginMap()
-                    .key("resource_class_name").value("WorkerProxy")
-                    .key("parameters").value(specParameters.endMap().build())
-                    .endMap()
-                    .key("dynamic_spec").beginMap()
-                    .key("parameters").value(dynamicSpecParameters.endMap().build())
-                    .endMap()
-                    .key("incarnation_id").value(incarnationId.toString())
-                    .key("incarnation_generation").value(incarnationGeneration)
-                    .key("configuration_generation").value(configurationGeneration)
-                    .key("dependencies").value(dependenciesList.endList().build())
-                    .endMap().build());
         }
     }
 }
