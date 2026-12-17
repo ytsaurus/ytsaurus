@@ -85,6 +85,8 @@ type StatesHolder[T StateValue[T]] struct {
 
 	index   map[string]int
 	entries []stateEntry[T]
+	// Additional keys entries are reachable by, resolved after index.
+	aliases map[string]int
 
 	modified int
 }
@@ -128,7 +130,9 @@ func (h *StatesHolder[T]) Get(key Payload) (T, bool) {
 	}
 	i, ok := h.index[rowKey]
 	if !ok {
-		return zero, false
+		if i, ok = h.aliases[rowKey]; !ok {
+			return zero, false
+		}
 	}
 	return h.entries[i].value, true
 }
@@ -136,6 +140,29 @@ func (h *StatesHolder[T]) Get(key Payload) (T, bool) {
 // Load stores an entry without marking it modified.
 func (h *StatesHolder[T]) Load(key Payload, value T) error {
 	return h.put(key, value, false)
+}
+
+// LoadAlias makes the entry stored for key reachable by alias too, without a second entry.
+// Aliasing an absent key is an error.
+func (h *StatesHolder[T]) LoadAlias(alias, key Payload) error {
+	aliasKey, err := encodeStateKey(alias)
+	if err != nil {
+		return xerrors.Errorf("flow: state %q: %w", h.name, err)
+	}
+	rowKey, err := encodeStateKey(key)
+	if err != nil {
+		return xerrors.Errorf("flow: state %q: %w", h.name, err)
+	}
+	i, ok := h.index[rowKey]
+	if !ok {
+		return xerrors.Errorf("flow: state %q: aliasing a key that holds no entry", h.name)
+	}
+
+	if h.aliases == nil {
+		h.aliases = map[string]int{}
+	}
+	h.aliases[aliasKey] = i
+	return nil
 }
 
 // Set stores a user write for key and marks it modified.
