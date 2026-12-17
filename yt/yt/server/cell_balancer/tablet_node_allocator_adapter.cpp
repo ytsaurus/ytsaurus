@@ -300,12 +300,14 @@ public:
                 .With("UsedSlotCount", usedSlotCount);
         }
 
-        if (deallocationAge > input.Config->DecommissionedNodeDrainTimeout) {
+        auto drainTimeout = input.DynamicConfig->DecommissionedNodeDrainTimeout.value_or(
+            input.Config->DecommissionedNodeDrainTimeout);
+        if (deallocationAge > drainTimeout) {
             YT_TLOG_INFO("Tablet cell migration taking too long, node deallocation allowed without full drain")
                 .With("DeallocationId", deallocationId)
                 .With("Node", instanceName)
                 .With("DeallocationAge", deallocationAge)
-                .With("Timeout", input.Config->DecommissionedNodeDrainTimeout);
+                .With("Timeout", drainTimeout);
 
             // Long deallocations usually are caused by hardware or connectivity problems.
             // It is better to remove cells from the broken node forcefully.
