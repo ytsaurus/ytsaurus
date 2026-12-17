@@ -543,6 +543,10 @@ public:
             if (TaskData->HasUsername()) {
                 program->SetAuthenticatedUser(TaskData->GetUsername());
             }
+            program->SetIsAgent(TaskData->GetUserIsAgent());
+            if (TaskData->HasAgentOwner()) {
+                program->SetAgentOwner(TaskData->GetAgentOwner());
+            }
             if (TaskData->GetPersistedId()) {
                 program->SetOperationId(TaskData->GetId());
                 program->SetSharedOperationId(TaskData->GetSharedId());

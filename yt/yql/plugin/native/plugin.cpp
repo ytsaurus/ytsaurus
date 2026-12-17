@@ -770,6 +770,10 @@ public:
         program->SetOperationId(ToString(queryId));
         program->SetOperationUrl(sqlSettings.DefaultCluster);
         program->SetAuthenticatedUser(userContext.User);
+        program->SetIsAgent(userContext.IsAgent());
+        if (auto owner = userContext.GetAgentOwner()) {
+            program->SetAgentOwner(*owner);
+        }
 
         auto settingsMap = NodeFromYsonString(settings.ToString()).AsMap();
         if (auto parameters = settingsMap.FindPtr("declared_parameters")) {

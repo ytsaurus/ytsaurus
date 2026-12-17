@@ -127,6 +127,8 @@ struct TUserContext
 
     bool IsExternal() const;
     bool IsRobot() const;
+    bool IsAgent() const;
+    std::optional<TString> GetAgentOwner() const;
 };
 
 //! This interface encapsulates YT <-> YQL integration.
