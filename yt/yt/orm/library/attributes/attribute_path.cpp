@@ -1,5 +1,7 @@
 #include "attribute_path.h"
 
+#include "helpers.h"
+
 #include <yt/yt/core/ypath/tokenizer.h>
 
 #include <yt/yt/core/yson/tokenizer.h>
@@ -124,6 +126,23 @@ bool IsAttributePath(TStringBuf path)
     return true;
 }
 
+bool IsSingleSegmentAttributePath(TYPathBuf path)
+{
+    if (path.empty()) {
+        return false;
+    }
+    TTokenizer tokenizer(path);
+    tokenizer.Advance();
+    tokenizer.Expect(ETokenType::Slash);
+    tokenizer.Advance();
+    if (tokenizer.GetType() != ETokenType::Literal &&
+        tokenizer.GetType() != ETokenType::Asterisk)
+    {
+        return false;
+    }
+    return tokenizer.Advance() == ETokenType::EndOfStream;
+}
+
 void ValidateAttributePath(TYPathBuf path)
 {
     TTokenizer tokenizer(path);
@@ -227,6 +246,17 @@ TSplitResult GetAttributePathRoot(TYPathBuf path, int length)
         }
     }
     return TSplitResult{std::nullopt, ""};
+}
+
+TIndexParseResult ParseListIndexFromPath(TTokenizer* tokenizer, int count)
+{
+    tokenizer->Advance();
+    tokenizer->Expect(ETokenType::Slash);
+    tokenizer->Advance();
+    tokenizer->ExpectListIndex();
+    auto index = ParseListIndex(tokenizer->GetToken(), count);
+    index.EnsureIndexIsWithinBounds(count, tokenizer->GetPath());
+    return index;
 }
 
 bool PathContainsAsterisk(TYPathBuf path)

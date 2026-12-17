@@ -18,6 +18,8 @@
 
 #include <library/cpp/iterator/enumerate.h>
 
+#include <array>
+
 namespace NYT::NOrm::NAttributes::NTests {
 namespace {
 
@@ -1174,6 +1176,37 @@ TEST_F(TSetAttributeTest, DiscardUnknownFields)
     EXPECT_EQ(message.repeated_nested_message().at(0).unknown_fields().field_count(), 0);
 }
 
+TEST_F(TSetAttributeTest, SubpathSkipsRequiredFieldCheckForAnyPayloadFormat)
+{
+    NProto::TRequiredFieldMessage partial;
+    partial.set_optional_field(1);
+    auto partialBytes = partial.SerializePartialAsString();
+    auto partialNode = NYTree::BuildYsonNodeFluently()
+        .BeginMap()
+            .Item("optional_field").Value(1)
+        .EndMap();
+
+    NProto::TMessage fromWire;
+    NAttributes::SetProtobufFieldByPath(fromWire, "/required_field_message", TWireString::FromSerialized(partialBytes));
+    NAttributes::SetProtobufFieldByPath(
+        fromWire,
+        "/repeated_required_field_message",
+        TWireString::FromSerialized(partialBytes));
+
+    NProto::TMessage fromYson;
+    NAttributes::SetProtobufFieldByPath(fromYson, "/required_field_message", partialNode);
+    NAttributes::SetProtobufFieldByPath(
+        fromYson,
+        "/repeated_required_field_message",
+        NYTree::BuildYsonNodeFluently().BeginList().Item().Value(partialNode).EndList());
+
+    EXPECT_FALSE(fromWire.IsInitialized());
+    EXPECT_EQ(fromWire.SerializePartialAsString(), fromYson.SerializePartialAsString());
+    EXPECT_EQ(fromWire.required_field_message().optional_field(), 1);
+    ASSERT_EQ(fromWire.repeated_required_field_message_size(), 1);
+    EXPECT_FALSE(fromWire.repeated_required_field_message(0).has_required_field());
+}
+
 TEST_F(TSetAttributeTest, RejectsInvalidYsonStringInWireMessage)
 {
     auto expectInvalid = [] (const NProto::TMessage& updateMessage) {
@@ -1268,6 +1301,67 @@ TEST(TScalarAttributeEqualityTest, RepeatedYsonString)
 
     EXPECT_TRUE(AreScalarAttributesEqual(lhs, equal));
     EXPECT_FALSE(AreScalarAttributesEqual(lhs, different));
+}
+
+TEST(TScalarAttributeEqualityTest, MessageVectorIndexComparesSelectedElement)
+{
+    using TMessages = std::vector<NProto::TNestedMessage>;
+    auto make = [] (std::vector<std::optional<int>> values) {
+        TMessages result(values.size());
+        for (const auto& [index, value]: SEnumerate(values)) {
+            if (value) {
+                result[index].set_int32_field(*value);
+            }
+        }
+        return result;
+    };
+    // Differs from |nested| only by an unknown field inside the first element's submessage.
+    TMessages nested(2);
+    nested[0].mutable_nested_message()->set_int32_field(42);
+    auto nestedUnknown = nested;
+    auto* submessage = nestedUnknown[0].mutable_nested_message();
+    submessage->GetReflection()->MutableUnknownFields(submessage)->AddVarint(5, 1);
+    auto absent = make({std::nullopt});
+    auto zero = make({0});
+    auto one = make({42});
+    auto two = make({42, 43});
+    auto lastMatches = make({43});
+
+    struct TCase
+    {
+        const TMessages& Lhs;
+        const TMessages& Rhs;
+        TStringBuf Path;
+        bool Expected;
+        TComparisonOptions Options;
+    };
+    std::array cases = {
+        // Unknown fields count only within the selected element and subpath.
+        TCase{nested, nestedUnknown, "/0", false},
+        TCase{nested, nestedUnknown, "/0/nested_message", false},
+        TCase{nested, nestedUnknown, "/0/nested_message/int32_field", true},
+        TCase{nested, nestedUnknown, "/1", true},
+        TCase{nested, nestedUnknown, "", false},
+        TCase{nested, nestedUnknown, "/*/nested_message", false},
+        TCase{absent, zero, "/0", false},
+        TCase{absent, zero, "/0/int32_field", true, {.CompareAbsentAsDefault = true}},
+        TCase{absent, zero, "/0", true, {.LhsAbsentEqualsRhsDefault = true}},
+        TCase{zero, absent, "/0", false, {.LhsAbsentEqualsRhsDefault = true}},
+        TCase{one, two, "/0", true},
+        TCase{one, two, "/1", false},
+        TCase{one, two, "/2", true},
+        // Negative indexes resolve against each side's own size.
+        TCase{one, two, "/-1/int32_field", false},
+        TCase{lastMatches, two, "/-1/int32_field", true},
+        TCase{one, two, "/-2", false},
+    };
+    for (const auto& [lhs, rhs, path, expected, options] : cases) {
+        SCOPED_TRACE(path);
+        EXPECT_EQ(AreScalarAttributesEqualByPath(lhs, rhs, path, options), expected);
+    }
+    for (const auto path : {"0", "/x", "/end", "/before:0", "/0/"}) {
+        EXPECT_THROW(AreScalarAttributesEqualByPath(one, one, path, {}), std::exception) << path;
+    }
 }
 
 TEST(TScalarAttributeEqualityTest, RejectsNestedYsonStringPath)

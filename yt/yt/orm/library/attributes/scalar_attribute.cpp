@@ -6,7 +6,6 @@
 #include <yt/yt/core/misc/error.h>
 
 #include <yt/yt/core/ypath/helpers.h>
-#include <yt/yt/core/ypath/tokenizer.h>
 
 #include <yt/yt/core/yson/protobuf_interop.h>
 
@@ -471,7 +470,7 @@ protected:
     {
         if (PathComplete()) {
             message->Clear();
-            MergeMessageFrom(message, CurrentValue_);
+            MergePartialMessageFrom(message, CurrentValue_);
 
             if (DiscardUnknownFields_) {
                 message->DiscardUnknownFields();
@@ -494,7 +493,7 @@ protected:
 
         if (PathComplete()) {
             reflection->ClearField(message, fieldDescriptor);
-            MergeMessageFrom(message, CurrentValue_);
+            MergePartialMessageFrom(message, CurrentValue_);
 
             if (DiscardUnknownFields_) {
                 message->DiscardUnknownFields();
@@ -516,10 +515,7 @@ protected:
             reflection->ClearField(message, fieldDescriptor);
             for (auto wireStringPart : CurrentValue_) {
                 auto* nestedMessage = reflection->AddMessage(message, fieldDescriptor);
-                if (!nestedMessage->MergeFromString(wireStringPart.AsStringView())) {
-                    THROW_ERROR_EXCEPTION(TError(NAttributes::EErrorCode::InvalidData,
-                        "Cannot parse map key-value pair from wire representation"));
-                }
+                MergePartialMessageFrom(nestedMessage, wireStringPart);
                 if (DiscardUnknownFields_) {
                     nestedMessage->DiscardUnknownFields();
                 }
@@ -549,7 +545,7 @@ protected:
             for (auto wireStringPart : CurrentValue_) {
                 if (fieldDescriptor->message_type()) {
                     auto* nestedMessage = reflection->AddMessage(message, fieldDescriptor);
-                    MergeMessageFrom(nestedMessage, wireStringPart);
+                    MergePartialMessageFrom(nestedMessage, wireStringPart);
                     if (DiscardUnknownFields_) {
                         nestedMessage->DiscardUnknownFields();
                     }
