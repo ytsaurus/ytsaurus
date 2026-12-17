@@ -1,4 +1,4 @@
-from base import ClickHouseTestBaseWithSharedClique, enable_sequoia
+from base import ClickHouseTestBaseWithSharedClique, Clique, QueryFailedError, enable_sequoia
 
 from helpers import get_schema_from_description
 
@@ -19,6 +19,48 @@ import pytest
 
 class TestComposite(ClickHouseTestBaseWithSharedClique):
     NUM_TEST_PARTITIONS = 2
+
+    @authors("ivanzhukov")
+    def test_tz_functions(self, clique: Clique) -> None:
+        """Check registry IDs, return types and NULL propagation for both lookup directions."""
+        assert clique.make_query(
+            "select YTTzIndex('Europe/Moscow') as id, toTypeName(id) as id_type, "
+            "YTTzName(toUInt16(0)) as zone, toTypeName(zone) as zone_type"
+        ) == [{"id": 1, "id_type": "UInt16", "zone": "GMT", "zone_type": "String"}]
+        assert clique.make_query("select YTTzIndex(NULL) as id, YTTzName(NULL) as zone") == [
+            {"id": None, "zone": None},
+        ]
+        assert clique.make_query("select YTTzName(YTTzIndex(arrayJoin(['Asia/Tokyo', NULL, 'UTC']))) as zone") == [
+            {"zone": "Asia/Tokyo"},
+            {"zone": None},
+            {"zone": "UTC"},
+        ]
+        assert clique.make_query("select YTTzIndex(toLowCardinality(arrayJoin(['GMT', 'Europe/Moscow']))) as id") == [
+            {"id": 0},
+            {"id": 1},
+        ]
+        assert clique.make_query(
+            "select YTTzName(id) as zone from "
+            "(select toLowCardinality(arrayJoin([toUInt16(1), toUInt16(65535)])) as id) where id = 1"
+        ) == [{"zone": "Europe/Moscow"}]
+
+    @authors("ivanzhukov")
+    @pytest.mark.parametrize(
+        "expression, error",
+        [
+            ("YTTzIndex('Unknown/Zone')", "Invalid timezone name"),
+            ("YTTzIndex('')", "Invalid timezone name"),
+            ("YTTzName(toUInt16(65535))", "Invalid timezone index"),
+            ("YTTzName(toUInt16(586))", "Index of an empty timezone is not valid"),
+            ("YTTzIndex(1)", "expected String"),
+            ("YTTzName('GMT')", "expected UInt16"),
+        ],
+        ids=["unknown_name", "empty_name", "unknown_index", "empty_zone", "wrong_name_type", "wrong_index_type"],
+    )
+    def test_invalid_tz_argument(self, clique: Clique, expression: str, error: str) -> None:
+        """Check that invalid names, IDs and argument types fail for the expected reason."""
+        with raises_yt_error(error, code=QueryFailedError):
+            clique.make_query(f"select {expression}")
 
     @authors("ivanzhukov")
     @pytest.mark.parametrize("as_tuple", [False, True])

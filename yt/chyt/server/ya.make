@@ -28,6 +28,7 @@ PEERDIR(
     yt/yt/library/profiling/perf
     yt/yt/library/server_program
     yt/yt/library/signals
+    yt/yt/library/tz_types
     library/cpp/yt/mlock
     contrib/clickhouse/src
     contrib/libs/cppkafka
