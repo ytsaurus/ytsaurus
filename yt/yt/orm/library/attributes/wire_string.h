@@ -131,6 +131,10 @@ std::string SerializeMessage(
     const NYson::TYsonString& message,
     const NYson::TProtobufMessageType* messageType,
     NYson::TProtobufWriterOptions options);
+std::string SerializeMessage(
+    NYson::TYsonPullParserCursor* cursor,
+    const NYson::TProtobufMessageType* messageType,
+    NYson::TProtobufWriterOptions options);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -166,6 +170,10 @@ TWireString FlattenCopyWireStringTo(std::string* buffer, const TWireString& wire
 
 void MergeMessageFrom(NProtoBuf::MessageLite* message, TWireStringPart wireStringPart);
 void MergeMessageFrom(NProtoBuf::MessageLite* message, const TWireString& wireString);
+
+//! Same as MergeMessageFrom, but does not require proto2 required fields to be set.
+void MergePartialMessageFrom(NProtoBuf::MessageLite* message, TWireStringPart wireStringPart);
+void MergePartialMessageFrom(NProtoBuf::MessageLite* message, const TWireString& wireString);
 
 ////////////////////////////////////////////////////////////////////////////////
 

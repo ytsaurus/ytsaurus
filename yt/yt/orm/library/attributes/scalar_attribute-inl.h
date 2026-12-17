@@ -6,6 +6,7 @@
 #include <library/cpp/yt/misc/strong_typedef.h>
 #endif
 
+#include "attribute_path.h"
 #include "helpers.h"
 #include "proto_visitor.h"
 #include "ytree.h"
@@ -29,6 +30,37 @@ bool AreProtoMessagesEqualByPath(
     const NProtoBuf::Message& rhs,
     NYPath::TYPathBuf path,
     const TComparisonOptions& options);
+
+template <class T>
+bool AreIndexedProtoMessagesEqualByPath(
+    const std::vector<T>& lhs,
+    const std::vector<T>& rhs,
+    NYPath::TYPathBuf path,
+    const TComparisonOptions& options)
+    requires std::convertible_to<T*, NProtoBuf::Message*>
+{
+    auto [root, suffix] = GetAttributePathRoot(path);
+    THROW_ERROR_EXCEPTION_UNLESS(root, "Expected a leading list index in path %v",
+        path);
+
+    auto indexToken = TStringBuf(*root).SubStr(1);
+    auto lhsIndex = ParseListIndex(indexToken, std::ssize(lhs));
+    auto rhsIndex = ParseListIndex(indexToken, std::ssize(rhs));
+    lhsIndex.EnsureIndexType(EListIndexType::Absolute, path);
+    rhsIndex.EnsureIndexType(EListIndexType::Absolute, path);
+
+    bool lhsMissing = lhsIndex.IsOutOfBounds(std::ssize(lhs));
+    bool rhsMissing = rhsIndex.IsOutOfBounds(std::ssize(rhs));
+    if (lhsMissing || rhsMissing) {
+        return lhsMissing && rhsMissing;
+    }
+
+    return AreScalarAttributesEqualByPath(
+        lhs[lhsIndex.Index],
+        rhs[rhsIndex.Index],
+        suffix,
+        options);
+}
 
 // List all supported types explicitly for safety.
 template <class T>
@@ -228,7 +260,11 @@ bool AreScalarAttributesEqualByPath(
     }
 
     if (!path.starts_with("/*")) {
-        return AreScalarAttributesEqualByPath<std::vector<T>>(lhs, rhs, path, options);
+        if constexpr (std::convertible_to<T*, NProtoBuf::Message*>) {
+            return NDetail::AreIndexedProtoMessagesEqualByPath(lhs, rhs, path, options);
+        } else {
+            return AreScalarAttributesEqualByPath<std::vector<T>>(lhs, rhs, path, options);
+        }
     }
 
     if (lhs.size() != rhs.size()) {
