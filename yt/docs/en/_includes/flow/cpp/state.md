@@ -191,11 +191,13 @@ for (const auto& visit : input->GetVisits()) {
 
 `TSimpleExternalStateManager` works with a single dynamic table whose keys match `group_by_schema`. `GetState` returns an accessor to a `TSimpleExternalState` object. Flow automatically caches states in the shared [StateCache](#state-cache).
 
-Calling `state->SetColumnValue("count", count + 1)` increments the counter by one. All other columns retain their values. If you already have a `TUnversionedValue`, pass it to `state->SetColumn("count", value)`. You can specify a column by name or by its index in `state->Schema`. Both `GetColumnValue<T>` and `GetColumn` immediately return the new value.
+Calling `state->SetColumnValue("count", count + 1)` increments the counter by one. All other columns retain their values. If you already have a `TUnversionedValue`, pass it to `state->SetColumn("count", value)`. You can specify a column by name or by its index in `state->GetSchema()`. Both `GetColumnValue<T>` and `GetColumn` immediately return the new value.
 
-Use either the column methods or direct assignment to `state->Payload` to update the state. `Payload` holds the original row until you call `state->ConstructPayload()`. This method applies the pending changes to `Payload` and returns a reference to the updated row. Calling it again without further changes returns the same row.
+To replace the entire row, pass the result of `TPayloadBuilder` to `state->SetPayload(builder.Finish())`. This discards pending column updates. Columns omitted from the builder become `null`. To clear the entire state, call `state->Clear()`.
 
-Flow calls `ConstructPayload()` automatically when saving the state. Calling `state->Clear()` clears both the row and any pending updates.
+To read the whole row after changing individual columns, call `state->ConstructPayload()`. It applies pending changes and returns a reference to the updated row. Subsequent calls reuse the row until another change. Flow calls this method automatically when saving the state.
+
+For read-only access, `state->GetPayload()` returns a reference to the stored row. It throws an exception if any column updates are pending.
 
 You don’t need to register `TSimpleExternalStateManager` in `register.cpp` — it’s already registered in the Flow library itself.
 
@@ -305,7 +307,7 @@ Here is a `Computation` spec with `TSimpleExternalStateJoiner` attached:
 
 ### TSimpleExternalStateJoiner {#simple-external-state-joiner}
 
-`TSimpleExternalStateJoiner` is the standard implementation of an external state joiner. Its interface is similar to `TSimpleExternalStateManager`. It reads rows from a single dynamic table. The table’s key schema must match `join_on/key_schema_override` if set or the computation’s `group_by_schema` otherwise. The `GetState` method returns a read-only accessor over `TSimpleExternalState`, which contains `TPayload` and the schema of the table’s value columns. You retrieve columns via `GetColumn[Value]<T>` by name or index.
+`TSimpleExternalStateJoiner` is the standard implementation of an external state joiner. Its interface is similar to `TSimpleExternalStateManager`. It reads rows from a single dynamic table. The table’s key schema must match `join_on/key_schema_override` if set or the computation’s `group_by_schema` otherwise. The `GetState` method returns a read-only accessor to `TSimpleExternalState`. Use `GetSchema()` for the value column schema, `GetPayload()` for the whole row, and `GetColumn` or `GetColumnValue<T>` for a column by name or index.
 
 You don’t need to register `TSimpleExternalStateJoiner` in `register.cpp`; it’s already registered in the Flow library.
 
