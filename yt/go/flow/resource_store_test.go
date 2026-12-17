@@ -119,6 +119,7 @@ type initSpec struct {
 	dynamicParameters       map[string]any
 	dependencies            []map[string]any
 	resourceClass           string
+	revision                map[string]any
 }
 
 func defaultInitSpec() initSpec {
@@ -145,14 +146,18 @@ func initArg(t *testing.T, spec initSpec) []byte {
 		dependencies = []map[string]any{}
 	}
 
-	argument, err := yson.Marshal(map[string]any{
+	arg := map[string]any{
 		"spec":                     map[string]any{"resource_class_name": "WorkerProxy", "parameters": specParameters},
 		"dynamic_spec":             map[string]any{"parameters": dynamicParameters},
 		"incarnation_id":           spec.incarnationID,
 		"incarnation_generation":   spec.incarnationGeneration,
 		"configuration_generation": spec.configurationGeneration,
 		"dependencies":             dependencies,
-	})
+	}
+	if spec.revision != nil {
+		arg["resource_revision"] = spec.revision
+	}
+	argument, err := yson.Marshal(arg)
 	require.NoError(t, err)
 	return argument
 }
@@ -248,6 +253,7 @@ func TestResourceStoreLoadReceivesParameters(t *testing.T) {
 
 	rctx := f.instances[0].rctx
 	require.Equal(t, "r", rctx.ResourceID)
+	require.Nil(t, rctx.TargetRevision)
 
 	var greeting string
 	require.NoError(t, rctx.Parameters.Get("greeting", &greeting))
@@ -256,6 +262,81 @@ func TestResourceStoreLoadReceivesParameters(t *testing.T) {
 	var suffix string
 	require.NoError(t, rctx.DynamicParameters.Get("suffix", &suffix))
 	require.Equal(t, "v1", suffix)
+}
+
+func TestResourceStoreDeliversIncarnationAndTargetRevision(t *testing.T) {
+	f := newResourceFixture()
+	spec := defaultInitSpec()
+	spec.incarnationGeneration = 7
+	spec.revision = map[string]any{"revision_id": 0, "spec": []string{"a", "b"}}
+	require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, spec)).status)
+	resource := f.instances[0]
+	loaded := resource.rctx
+	require.Equal(t, mustParseGUID(t, incarnationA), loaded.IncarnationID)
+	require.Equal(t, uint64(7), loaded.IncarnationGeneration)
+	require.NotNil(t, loaded.TargetRevision)
+	require.Zero(t, loaded.TargetRevision.RevisionID)
+	var names []string
+	require.NoError(t, yson.Unmarshal(loaded.TargetRevision.Spec, &names))
+	require.Equal(t, []string{"a", "b"}, names)
+
+	// Only the target changed. A duplicate delivery must not run the hook again.
+	const revisionID int64 = 1<<40 + 3
+	spec.configurationGeneration = 1
+	spec.revision = map[string]any{
+		"revision_id":          revisionID,
+		"spec":                 "new",
+		"active_file_snapshot": map[string]any{"id": 41},
+	}
+	update := initArg(t, spec)
+	require.Equal(t, resOK, f.execute("r", commandInit, update).status)
+	require.Equal(t, resOK, f.execute("r", commandInit, update).status)
+	require.Same(t, resource, acquiredResource(t, f.store, storeReference(t, "r", incarnationA, 1)))
+	require.Equal(t, 1, resource.reconfigureCount)
+	require.Equal(t, loaded.IncarnationID, resource.rctx.IncarnationID)
+	require.Equal(t, loaded.IncarnationGeneration, resource.rctx.IncarnationGeneration)
+	require.Equal(t, revisionID, resource.rctx.TargetRevision.RevisionID)
+	var value string
+	require.NoError(t, yson.Unmarshal(resource.rctx.TargetRevision.Spec, &value))
+	require.Equal(t, "new", value)
+
+	spec.revision["active_file_snapshot"] = map[string]any{"id": 42}
+	conflict := f.execute("r", commandInit, initArg(t, spec))
+	require.Equal(t, resError, conflict.status)
+	require.Contains(t, conflict.errorMessage, "conflicting revisions")
+	require.Equal(t, 1, resource.reconfigureCount)
+	spec.configurationGeneration++
+	spec.revision = nil
+	require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, spec)).status)
+	require.Nil(t, resource.rctx.TargetRevision)
+}
+
+func TestResourceStorePreservesBinaryRevisionKeys(t *testing.T) {
+	f := newResourceFixture()
+	spec := defaultInitSpec()
+	values := map[string]int{"\xfe": 1, "\xff": 2}
+	spec.revision = map[string]any{"spec": values}
+	update := initArg(t, spec)
+	require.Equal(t, resOK, f.execute("r", commandInit, update).status)
+	require.Equal(t, resOK, f.execute("r", commandInit, update).status)
+	var actual map[string]int
+	require.NoError(t, yson.Unmarshal(f.instances[0].rctx.TargetRevision.Spec, &actual))
+	require.Equal(t, values, actual)
+	values["\xfe"] = 3
+	require.Equal(t, resError, f.execute("r", commandInit, initArg(t, spec)).status)
+}
+
+func TestResourceStoreRejectsInvalidRevisionIDBeforeReconfigure(t *testing.T) {
+	f := newResourceFixture()
+	spec := defaultInitSpec()
+	require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, spec)).status)
+	spec.configurationGeneration = 1
+	for _, id := range []any{1.5, uint64(1) << 63} {
+		spec.revision = map[string]any{"revision_id": id}
+		require.Equal(t, resError, f.execute("r", commandInit, initArg(t, spec)).status)
+	}
+	require.Zero(t, f.instances[0].reconfigureCount)
+	require.Same(t, f.instances[0], acquiredResource(t, f.store, storeReference(t, "r", incarnationA, 0)))
 }
 
 func TestResourceStoreConvergeOnChangedDynamicSpec(t *testing.T) {
@@ -449,20 +530,26 @@ func TestResourceStoreConfigurationGenerationsConverge(t *testing.T) {
 func TestResourceStoreFailedReconfigureQuarantinesAndRecreatesResource(t *testing.T) {
 	f := newResourceFixture()
 	f.failReconfigure = true
-	require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, defaultInitSpec())).status)
+	initial := defaultInitSpec()
+	initial.revision = map[string]any{"revision_id": 17}
+	require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, initial)).status)
 
 	next := defaultInitSpec()
 	next.configurationGeneration = 1
+	next.revision = map[string]any{"revision_id": 18}
 	next.dynamicParameters = map[string]any{"v": "2"}
 	outcome := f.execute("r", commandInit, initArg(t, next))
 	require.Equal(t, resError, outcome.status)
 	require.Nil(t, acquiredResource(t, f.store, storeReference(t, "r", incarnationA, 0)))
 
 	// A batch restores generation 0 before keep-alive retries generation 1.
-	require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, defaultInitSpec())).status)
+	require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, initial)).status)
 	require.Same(t, f.instances[1], acquiredResource(t, f.store, storeReference(t, "r", incarnationA, 0)))
+	require.Equal(t, f.instances[0].rctx.IncarnationID, f.instances[1].rctx.IncarnationID)
+	require.Equal(t, int64(17), f.instances[1].rctx.TargetRevision.RevisionID)
 	require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, next)).status)
 	require.Len(t, f.instances, 3)
+	require.Equal(t, int64(18), f.instances[2].rctx.TargetRevision.RevisionID)
 	require.Same(t, f.instances[2], acquiredResource(t, f.store, storeReference(t, "r", incarnationA, 1)))
 }
 

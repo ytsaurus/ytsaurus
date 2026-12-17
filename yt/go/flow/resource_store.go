@@ -60,8 +60,25 @@ type resourceInitArg struct {
 	incarnationID           guid.GUID
 	incarnationGeneration   uint64
 	configurationGeneration uint64
+	targetRevision          *ResourceRevision
 	dependencies            []CompanionResourceReference
 	applied                 appliedSpecs
+}
+
+func (arg *resourceInitArg) resourceContext(
+	resourceID string,
+	parameters Parameters,
+	dependencies map[string]Resource,
+) *ResourceContext {
+	return &ResourceContext{
+		ResourceID:            resourceID,
+		Parameters:            parameters,
+		DynamicParameters:     arg.dynamicSpecParameters,
+		Dependencies:          dependencies,
+		IncarnationID:         arg.incarnationID,
+		IncarnationGeneration: arg.incarnationGeneration,
+		TargetRevision:        arg.targetRevision,
+	}
 }
 
 type rawResourceReference struct {
@@ -166,6 +183,10 @@ func parseResourceInitArg(argument []byte) (*resourceInitArg, error) {
 		return nil, xerrors.Errorf("canonicalizing dynamic spec: %w", err)
 	}
 	if raw.ResourceRevision != nil {
+		if err := yson.Unmarshal(raw.ResourceRevision, &arg.targetRevision); err != nil {
+			return nil, xerrors.Errorf("parsing resource revision: %w", err)
+		}
+		// Compare the entire wire revision, including fields the hooks do not use.
 		if arg.applied.revision, err = canonicalYSON(raw.ResourceRevision); err != nil {
 			return nil, xerrors.Errorf("canonicalizing resource revision: %w", err)
 		}
@@ -752,12 +773,7 @@ func (s *resourceStore) initializeCleanInstance(
 			missingDependencyIDs, resourceID)
 	}
 
-	rctx := &ResourceContext{
-		ResourceID:        resourceID,
-		Parameters:        arg.specParameters,
-		DynamicParameters: arg.dynamicSpecParameters,
-		Dependencies:      dependencies,
-	}
+	rctx := arg.resourceContext(resourceID, arg.specParameters, dependencies)
 	s.logger.Info("flow: loading companion resource",
 		log.String("resource_id", resourceID),
 		log.String("resource_class", className),
@@ -807,12 +823,7 @@ func (s *resourceStore) applyReconfigure(
 	entry *resourceEntry,
 	arg *resourceInitArg,
 ) resourceCommandOutcome {
-	rctx := &ResourceContext{
-		ResourceID:        resourceID,
-		Parameters:        entry.context.Parameters,
-		DynamicParameters: arg.dynamicSpecParameters,
-		Dependencies:      entry.context.Dependencies,
-	}
+	rctx := arg.resourceContext(resourceID, entry.context.Parameters, entry.context.Dependencies)
 	// Bar new acquisitions while the hook mutates the live instance, so no batch
 	// starts against half-applied parameters. The reference is taken under the
 	// same lock the drain takes, so the hook never runs on an unloaded instance.
@@ -858,11 +869,8 @@ func (s *resourceStore) applyReconfigure(
 	if !published {
 		return resourceFailure(companion.EResourceExecuteStatus_RES_ERROR, resourceStoreClosedMessage)
 	}
-	// SDK-hosted resources do not track revisions, so by contract the switch to
-	// the delivered dynamic spec is instant and the incoming generation is
-	// published right away. Committed only once the entry has published, so a
-	// refusal leaves the previous generation's metadata as it was rather than
-	// restoring metadata onto an entry that serves nothing.
+	// Reconfigure applies the target synchronously. Commit its metadata only
+	// after publication succeeds, so a refusal preserves the previous history.
 	entry.applied = &arg.applied
 	entry.context = rctx
 	s.logger.Info("flow: companion resource reconfigured",

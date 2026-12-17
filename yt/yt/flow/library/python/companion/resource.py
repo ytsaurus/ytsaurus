@@ -39,8 +39,23 @@ COMMAND_INIT = 0
 COMMAND_UNLOAD = 1
 
 
+@dataclass(frozen=True)
+class ResourceRevision:
+    """Target prepared by the resource proxy. The optional spec can be any YSON value."""
+
+    revision_id: int
+    spec: Any = None
+
+
 class ResourceContext:
-    """Everything a resource sees at load and reconfigure time."""
+    """Everything a resource sees at load and reconfigure time.
+
+    The incarnation ID identifies the resource proxy on the worker or controller.
+    The generation orders incarnations of this resource within the local resource
+    manager. Recovery can create a new companion object with the same ID and generation.
+    Resources using revisions must apply a non-None target_revision before
+    returning successfully from load or reconfigure.
+    """
 
     def __init__(
         self,
@@ -50,6 +65,10 @@ class ResourceContext:
         dependencies: Dict[str, "FlowResource"],
         http_client: Optional["HttpClient"] = None,
         https_client: Optional["HttpClient"] = None,
+        *,
+        incarnation_id: str = "",
+        incarnation_generation: int = 0,
+        target_revision: Optional[ResourceRevision] = None,
     ):
         self.resource_id = resource_id
         self.parameters = parameters
@@ -57,12 +76,15 @@ class ResourceContext:
         self.dependencies = dependencies
         self.http_client = http_client
         self.https_client = https_client
+        self.incarnation_id = incarnation_id
+        self.incarnation_generation = incarnation_generation
+        self.target_revision = target_revision
 
 
 class FlowResource:
     """Base class for companion-hosted resources.
 
-    The worker drives the lifecycle; a resource is shared by every job that
+    The proxy drives the lifecycle; a resource is shared by every job that
     requires it, so it must tolerate concurrent use.
     """
 
@@ -70,7 +92,7 @@ class FlowResource:
         """Builds the instance from the spec parameters and the dependencies."""
 
     def reconfigure(self, context: ResourceContext) -> None:
-        """Applies an updated dynamic spec to the live instance.
+        """Applies the dynamic spec and target revision to the live instance.
 
         The default keeps the instance as is; read the refreshed values from
         the context passed here.
@@ -147,7 +169,8 @@ class _InitArg:
     incarnation_generation: int
     configuration_generation: int
     dependencies: List[CompanionResourceInstanceReference]
-    resource_revision: Any
+    target_revision: Optional[ResourceRevision]
+    serialized_revision: bytes
 
 
 def _parse_argument(argument: Optional[bytes]) -> Any:
@@ -173,8 +196,24 @@ def _parse_incarnation_id(parsed: Dict[Any, Any]) -> str:
     return incarnation_id
 
 
+def _parse_revision(revision: Any) -> Optional[ResourceRevision]:
+    if revision is None or isinstance(revision, yson.YsonEntity):
+        return None
+    if not isinstance(revision, dict):
+        raise ValueError("Resource revision must be a YSON map")
+    revision_id = _map_get(revision, "revision_id", 0)
+    if (
+        not isinstance(revision_id, int)
+        or isinstance(revision_id, (bool, yson.YsonBoolean))
+        or not -(2**63) <= revision_id < 2**63
+    ):
+        raise ValueError("Resource revision_id must fit in a signed 64-bit integer")
+    return ResourceRevision(revision_id=int(revision_id), spec=_map_get(revision, "spec"))
+
+
 def _parse_init_arg(argument: Optional[bytes]) -> _InitArg:
     parsed = _parse_argument(argument)
+    revision = _map_get(parsed, "resource_revision")
     return _InitArg(
         spec=_map_get(parsed, "spec"),
         dynamic_spec=_map_get(parsed, "dynamic_spec"),
@@ -182,7 +221,9 @@ def _parse_init_arg(argument: Optional[bytes]) -> _InitArg:
         incarnation_generation=int(_map_get(parsed, "incarnation_generation", 0)),
         configuration_generation=int(_map_get(parsed, "configuration_generation", 0)),
         dependencies=[_parse_reference(node) for node in _map_get(parsed, "dependencies", [])],
-        resource_revision=_map_get(parsed, "resource_revision"),
+        target_revision=_parse_revision(revision),
+        # Conflict checks cover the entire revision, including fields not exposed to hooks.
+        serialized_revision=yson.dumps(revision) if revision is not None else b"",
     )
 
 
@@ -223,7 +264,7 @@ def _canonical_specs(arg: _InitArg) -> _AppliedSpecs:
     return _AppliedSpecs(
         spec=yson.dumps(arg.spec),
         dynamic_spec=yson.dumps(arg.dynamic_spec),
-        resource_revision=yson.dumps(arg.resource_revision) if arg.resource_revision is not None else b"",
+        resource_revision=arg.serialized_revision,
     )
 
 
@@ -939,6 +980,25 @@ class ResourceStore:
         _release_all(detached)
         return CommandOutcome()
 
+    def _make_context(
+        self,
+        resource_id: str,
+        arg: _InitArg,
+        parameters: Dict[str, Any],
+        dependencies: Dict[str, FlowResource],
+    ) -> ResourceContext:
+        return ResourceContext(
+            resource_id=resource_id,
+            parameters=parameters,
+            dynamic_parameters=_extract_parameters(arg.dynamic_spec),
+            dependencies=dependencies,
+            http_client=self._http_clients.http,
+            https_client=self._http_clients.https,
+            incarnation_id=arg.incarnation_id,
+            incarnation_generation=arg.incarnation_generation,
+            target_revision=arg.target_revision,
+        )
+
     def _initialize_clean_instance(
         self,
         resource_id: str,
@@ -978,14 +1038,7 @@ class ResourceStore:
             alias = reference.alias if reference.alias is not None else reference.resource_id
             dependencies[alias] = handle.resource
 
-        context = ResourceContext(
-            resource_id=resource_id,
-            parameters=_extract_parameters(arg.spec),
-            dynamic_parameters=_extract_parameters(arg.dynamic_spec),
-            dependencies=dependencies,
-            http_client=self._http_clients.http,
-            https_client=self._http_clients.https,
-        )
+        context = self._make_context(resource_id, arg, _extract_parameters(arg.spec), dependencies)
         resource: Optional[FlowResource] = None
         built = False
         try:
@@ -1058,14 +1111,7 @@ class ResourceStore:
                 return CommandOutcome(status=RES_ERROR, error_message=_STORE_SHUT_DOWN)
             return CommandOutcome(status=RES_STALE_RESOURCE_INCARNATION, error_message="Resource was unloaded")
         assert previous_context is not None
-        context = ResourceContext(
-            resource_id=resource_id,
-            parameters=previous_context.parameters,
-            dynamic_parameters=_extract_parameters(arg.dynamic_spec),
-            dependencies=previous_context.dependencies,
-            http_client=self._http_clients.http,
-            https_client=self._http_clients.https,
-        )
+        context = self._make_context(resource_id, arg, previous_context.parameters, previous_context.dependencies)
         try:
             handle.resource.reconfigure(context)
         except Exception as e:
@@ -1081,10 +1127,7 @@ class ResourceStore:
         finally:
             handle.release()
 
-        # SDK-hosted resources do not track revisions, so by contract the
-        # switch to the delivered dynamic spec is instant and the incoming
-        # generation is published right away (cf. TResourceStore's
-        # revision-gated commit for revision-tracking C++ resources).
+        # A successful reconfigure applies the target synchronously.
         verdict, detached, dropped = entry.commit_reconfigure(
             handle, arg, incoming_specs, context, lambda: self._closed
         )

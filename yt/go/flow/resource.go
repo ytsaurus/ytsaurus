@@ -6,6 +6,7 @@ import (
 
 	"go.ytsaurus.tech/library/go/core/xerrors"
 	"go.ytsaurus.tech/yt/go/guid"
+	"go.ytsaurus.tech/yt/go/yson"
 )
 
 // companionResourceClassKey is the key inside the resource spec's parameters
@@ -15,6 +16,13 @@ const companionResourceClassKey = "companion_resource_class"
 
 // ErrResourceNotAvailable reports a companion resource the request does not carry.
 var ErrResourceNotAvailable = xerrors.NewSentinel("companion resource is not available")
+
+// ResourceRevision is a target prepared by the worker for a resource.
+type ResourceRevision struct {
+	RevisionID int64 `yson:"revision_id"`
+	// Spec is the optional YSON value prepared by the worker, not necessarily a map.
+	Spec yson.RawValue `yson:"spec"`
+}
 
 // ResourceContext is everything a resource sees at load and reconfigure time.
 type ResourceContext struct {
@@ -31,6 +39,17 @@ type ResourceContext struct {
 	// Dependencies are the required companion resources by alias
 	// (the resource id when no alias is set).
 	Dependencies map[string]Resource
+
+	// IncarnationID identifies the worker-side instance. Recovery can create
+	// a new companion object with the same ID and generation.
+	IncarnationID guid.GUID
+	// IncarnationGeneration orders incarnations of this resource in the worker's resource manager.
+	IncarnationGeneration uint64
+
+	// TargetRevision is nil when the worker supplied no target. Resources
+	// that use revisions must apply the target before Load or Reconfigure
+	// returns successfully.
+	TargetRevision *ResourceRevision
 }
 
 // Resource is a companion-hosted resource. The worker drives the lifecycle,
@@ -42,7 +61,7 @@ type Resource interface {
 	Load(ctx context.Context, rctx *ResourceContext) error
 }
 
-// Reconfigurable applies an updated dynamic spec to the live instance; a
+// Reconfigurable applies the dynamic spec and target revision to the live instance; a
 // resource that does not implement it is left as is. A failed Reconfigure
 // quarantines the instance, and the worker's retry rebuilds it cleanly.
 type Reconfigurable interface {
