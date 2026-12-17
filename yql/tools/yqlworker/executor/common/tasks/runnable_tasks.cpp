@@ -1571,7 +1571,7 @@ private:
                 TTaskResultChanges::REVISION;
 
         changesMask |= FillAst(taskResultChanges.get());
-        changesMask |= FillErrorsWithFinal(taskResultChanges.get());
+        changesMask |= FillErrors(taskResultChanges.get());
         changesMask |= FillResults(taskResultChanges.get());
         changesMask |= TemporarilyFillAstAndPlan(taskResultChanges.get());
         changesMask |= FillStatistics(taskResultChanges.get());
@@ -1596,7 +1596,7 @@ private:
                 TTaskResultChanges::REVISION;
 
         changesMask |= FillAst(taskResultChanges.get());
-        changesMask |= FillErrorsWithFinal(taskResultChanges.get());
+        changesMask |= FillErrors(taskResultChanges.get());
         changesMask |= TemporarilyFillAstAndPlan(taskResultChanges.get());
         changesMask |= FillStatistics(taskResultChanges.get());
 
@@ -1640,10 +1640,6 @@ private:
     }
 
     TTaskResultChanges::TMask FillErrors(NProto::TTaskResult* taskResultDelta) {
-        return NYql::FillErrors(Program->GetPrimary()->Issues(), TaskResult.get(), taskResultDelta);
-    }
-
-    TTaskResultChanges::TMask FillErrorsWithFinal(NProto::TTaskResult* taskResultDelta) {
         if (!Program) {
             // Initialization can record issues directly on the task before a program exists.
             if (TaskResult->ErrorsSize() || TaskResult->IssuesSize()) {
@@ -1652,8 +1648,7 @@ private:
             }
             return 0;
         }
-        Program->GetPrimary()->FinalizeIssues();
-        return FillErrors(taskResultDelta);
+        return NYql::FillErrors(Program->GetPrimary()->Issues(), TaskResult.get(), taskResultDelta);
     }
 
     TTaskResultChanges::TMask FillResults(NProto::TTaskResult* taskResultDelta) {
