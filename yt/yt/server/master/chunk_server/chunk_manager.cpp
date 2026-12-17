@@ -3733,6 +3733,7 @@ private:
         TRange<TChunkLocationRawPtr> locationDirectory,
         const std::vector<TChunk*>& chunks)
     {
+        const auto& dynamicConfig = GetDynamicConfig()->AllyReplicaManager;
         auto* replicaAnnouncements = response->mutable_replica_announcements();
         bool clusterIsStableEnough = IsClusterStableEnoughForImmediateReplicaAnnounces();
         if (Bootstrap_->IsPrimaryMaster()) {
@@ -3747,7 +3748,11 @@ private:
             if (!chunk->IsErasure() &&
                 chunk->GetAggregatedPhysicalReplicationFactor(GetChunkRequisitionRegistry()) <= 1)
             {
-                return;
+                return false;
+            }
+
+            if (announcements->replica_announcement_requests_size() >= dynamicConfig->MaxReplicaAnnouncementsPerHeartbeat) {
+                return true;
             }
 
             auto* request = announcements->add_replica_announcement_requests();
@@ -3760,25 +3765,32 @@ private:
                 request->set_lazy(true);
                 ++LazyAllyReplicasAnnounced_;
             } else if (!IsExactlyReplicatedByApprovedReplicas(chunk)) {
-                const auto& dynamicConfig = GetDynamicConfig()->AllyReplicaManager;
                 request->set_delay(ToProto(
                     dynamicConfig->UnderreplicatedChunkAnnouncementRequestDelay));
                 ++DelayedAllyReplicasAnnounced_;
             } else {
                 ++ImmediateAllyReplicasAnnounced_;
             }
+            return false;
         };
 
         for (auto* chunk : chunks) {
-            onChunk(chunk, false);
+            if (onChunk(chunk, false)) {
+                ScheduleEndorsement(chunk);
+            }
         }
 
         if (clusterIsStableEnough) {
             auto currentRevision = GetCurrentMutationContext()->GetVersion().ToRevision();
             for (auto location : locationDirectory) {
+                auto stop = false;
                 for (auto& [chunk, revision] : location->ReplicaEndorsements()) {
                     revision = currentRevision;
-                    onChunk(chunk, true);
+                    stop |= onChunk(chunk, true);
+                    // NOTE: Cannot break here because followers iterate chunks in different order.
+                }
+                if (stop) {
+                    break;
                 }
             }
         }
