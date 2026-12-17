@@ -31,6 +31,7 @@ struct TBrokerReadRange
 struct TBrokerTopicSnapshot
 {
     std::optional<std::string> TopicId;
+    //! Sorted by partition index.
     std::vector<TBrokerReadRange> Ranges;
 };
 

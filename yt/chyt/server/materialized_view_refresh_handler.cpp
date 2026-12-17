@@ -1,5 +1,6 @@
 #include "materialized_view_refresh_handler.h"
 
+#include "broker_topic.h"
 #include "config.h"
 #include "helpers.h"
 #include "host.h"
@@ -460,6 +461,7 @@ TMaterializedViewProgressPtr TryPrepareNextProgress(
             partition = New<TMaterializedViewPartitionProgress>();
             partition->ObjectId = info.ObjectId;
             partition->PartitionIndex = info.PartitionIndex;
+            partition->NextRowIndex = info.FirstOffset;
         }
 
         THROW_ERROR_EXCEPTION_IF(info.EndOffset < partition->TotalRowCount,
@@ -870,6 +872,16 @@ protected:
         std::span<const TRefreshTask> tasks,
         bool useTabletIndex)
     {
+        return BuildRefreshQueries(tasks, [&] (const TRefreshTask& task) {
+            return BuildTableSource(task, useTabletIndex);
+        });
+    }
+
+    template <class TBuildSource>
+    std::vector<std::string> BuildRefreshQueries(
+        std::span<const TRefreshTask> tasks,
+        TBuildSource buildSource)
+    {
         auto insertQuery = LockTargetAndBuildInsert(ELockMode::Shared, /*skipOnConflict*/ true);
         if (!insertQuery) {
             return {};
@@ -892,12 +904,15 @@ protected:
         std::vector<std::string> queries;
         queries.reserve(tasks.size());
         for (const auto& task : tasks) {
-            auto source = BuildTableSource(task, useTabletIndex);
+            DB::ASTPtr source = buildSource(task);
             if (!alias.empty()) {
                 source->setAlias(alias);
             }
-            tableExpression->database_and_table_name = std::move(source);
-            *childIt = tableExpression->database_and_table_name;
+            auto& taskSource = source->as<DB::ASTTableIdentifier>()
+                ? tableExpression->database_and_table_name
+                : tableExpression->table_function;
+            taskSource = std::move(source);
+            *childIt = taskSource;
             queries.push_back(insertQuery->formatWithSecretsOneLine());
         }
         return queries;
@@ -1509,6 +1524,31 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void ValidateBrokerProgress(
+    const TMaterializedViewProgressPtr& progress,
+    const std::vector<TPartitionInfo>& partitionInfos)
+{
+    for (const auto& partition : progress->GetPartitions()) {
+        auto it = std::ranges::lower_bound(
+            partitionInfos,
+            partition->PartitionIndex,
+            std::ranges::less{},
+            &TPartitionInfo::PartitionIndex);
+        THROW_ERROR_EXCEPTION_IF(it == partitionInfos.end() || it->PartitionIndex != partition->PartitionIndex,
+            "Broker partition %v disappeared",
+            partition->PartitionIndex)
+            .With("partition", partition->PartitionIndex);
+        THROW_ERROR_EXCEPTION_IF(partition->NextRowIndex < it->FirstOffset,
+            "Broker partition %v starts at offset %v after materialized view checkpoint %v",
+            partition->PartitionIndex,
+            it->FirstOffset,
+            partition->NextRowIndex)
+            .With("partition", partition->PartitionIndex)
+            .With("next_offset", partition->NextRowIndex)
+            .With("first_offset", it->FirstOffset);
+    }
+}
+
 class TBrokerRefreshAttempt final
     : public TRefreshAttempt
 {
@@ -1521,6 +1561,9 @@ public:
     }
 
 private:
+    DB::StorageID SourceTableId_ = DB::StorageID::createEmpty();
+    std::vector<TPartitionInfo> PartitionInfos_;
+
     static std::vector<TPartitionInfo> BuildPartitionInfos(
         const TBrokerTopicSnapshot& snapshot,
         TObjectId sourceObjectId)
@@ -1538,14 +1581,98 @@ private:
         return result;
     }
 
+    DB::StoragePtr ResolveSource() const
+    {
+        auto* host = Context_.Host;
+        auto table = host->GetCypressObjectRepository()->TryGetPersistedTable(SourceTableId_);
+        THROW_ERROR_EXCEPTION_IF(!table || table->ObjectId != View_.SourceObjectId,
+            "Broker table %Qv changed after the materialized view was created",
+            SourceTableId_.getFullTableName());
+
+        auto storage = CreateStorageBrokerTable(
+            SourceTableId_,
+            table->CreateQuery->as<DB::ASTCreateQuery&>(),
+            table->ObjectId,
+            host->GetContext());
+        auto source = TryGetPersistedBrokerTableSource(storage);
+        THROW_ERROR_EXCEPTION_IF(!source || source->SourceIdentity != View_.BrokerSourceIdentity,
+            "Broker source %Qv changed after the materialized view was created",
+            SourceTableId_.getFullTableName());
+        return storage;
+    }
+
     bool PrepareRefresh() override
     {
-        return false;
+        const auto& create = View_.CreateQuery->as<const DB::ASTCreateQuery&>();
+        const auto* selects = create.select ? create.select->list_of_selects.get() : nullptr;
+        THROW_ERROR_EXCEPTION_IF(!selects || selects->children.size() != 1,
+            "Broker materialized view %Qv requires a single SELECT query",
+            View_.ObjectName);
+        const auto* tableExpression = GetSingleTableExpressionOrThrow(
+            selects->children[0]->as<const DB::ASTSelectQuery>());
+        const auto* identifier = tableExpression->database_and_table_name
+            ? tableExpression->database_and_table_name->as<const DB::ASTTableIdentifier>()
+            : nullptr;
+        THROW_ERROR_EXCEPTION_IF(!identifier, "Broker materialized view %Qv has no source table", View_.ObjectName);
+        SourceTableId_ = identifier->getTableId();
+
+        THROW_ERROR_EXCEPTION_IF(!View_.BrokerTopicId && !Context_.Config->AllowBrokerTopicsWithoutId,
+            "Materialized view %Qv has no saved broker topic ID",
+            View_.ObjectName);
+        const auto& fetcher = Context_.Host->GetBrokerMetadataFetcher();
+        auto snapshot = WaitFor(fetcher->FetchSnapshot(ResolveSource()))
+            .ValueOrThrow();
+        THROW_ERROR_EXCEPTION_IF(snapshot.TopicId != View_.BrokerTopicId,
+            "Broker topic ID changed for materialized view %Qv",
+            View_.ObjectName);
+        PartitionInfos_ = BuildPartitionInfos(snapshot, View_.SourceObjectId);
+        ValidateBrokerProgress(CurrentProgress_, PartitionInfos_);
+        return !CurrentProgress_->LastError.empty() ||
+            CurrentProgress_->HasPendingRows() ||
+            HaveSourcePartitionsChanged(CurrentProgress_, PartitionInfos_);
     }
 
     TMaterializedViewProgressPtr RunWithProgressLock() override
     {
-        YT_ABORT();
+        TLockNodeOptions options;
+        options.TransactionId = Transaction_->GetId();
+        WaitFor(Context_.Host->GetSqlObjectsClient()->LockNode(
+            FromObjectId(View_.SourceObjectId),
+            ELockMode::Snapshot,
+            options))
+            .ThrowOnError();
+
+        auto nextProgress = TryPrepareNextProgress(
+            CurrentProgress_,
+            PartitionInfos_,
+            /*initializeQueueConsumer*/ false);
+        auto progress = RunIncrementalRefresh(std::move(nextProgress), [&] (std::span<const TRefreshTask> tasks) {
+            return BuildBrokerQueries(tasks);
+        });
+        if (!RefreshResults_.empty()) {
+            const auto& fetcher = Context_.Host->GetBrokerMetadataFetcher();
+            auto topicId = WaitFor(fetcher->FetchTopicId(ResolveSource()))
+                .ValueOrThrow();
+            THROW_ERROR_EXCEPTION_IF(topicId != View_.BrokerTopicId,
+                "Broker topic ID changed while refreshing materialized view %Qv",
+                View_.ObjectName);
+        }
+        return progress;
+    }
+
+    std::vector<std::string> BuildBrokerQueries(std::span<const TRefreshTask> tasks)
+    {
+        return BuildRefreshQueries(tasks, [&] (const TRefreshTask& task) {
+            return BuildBrokerTopicRangeTableFunction(
+                SourceTableId_,
+                View_.SourceObjectId,
+                View_.BrokerSourceIdentity,
+                {
+                    .PartitionIndex = task.PartitionIndex,
+                    .StartOffset = task.LowerRowIndex,
+                    .EndOffset = task.UpperRowIndex,
+                });
+        });
     }
 };
 
