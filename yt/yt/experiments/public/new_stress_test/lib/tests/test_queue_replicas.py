@@ -159,6 +159,13 @@ def test_creation_and_relink(client, monkeypatch, replica_cell, erasure, source_
     queue.replicas = []
     queue.create(attributes, erasure=erasure)
 
+    if chaos:
+        client.alter_table_replica.assert_not_called()
+    else:
+        assert client.alter_table_replica.call_args_list == [
+            mock_call(replica["replica_id"], enabled=True) for replica in queue.replicas
+        ]
+
     assert attributes == original_attributes
     assert queue.path == ("//test/queue.replica_0" if chaos else "//test/queue")
     assert queue.replication_source["path"] == queue.path
@@ -219,9 +226,10 @@ def test_creation_and_relink(client, monkeypatch, replica_cell, erasure, source_
         value_schema = next(c for c in table_attributes["schema"] if c["name"] == "value")
         assert ("max_inline_hunk_size" in value_schema) == (table["hunks"] or chaos)
         if "replica_id" in table:
-            assert not nodes[table["replica_id"]]["attributes"]["enable_replicated_table_tracker"]
+            replica_attributes = nodes[table["replica_id"]]["attributes"]
+            assert replica_attributes.get("enabled", False) == chaos
+            assert not replica_attributes["enable_replicated_table_tracker"]
             if chaos:
-                replica_attributes = nodes[table["replica_id"]]["attributes"]
                 assert replica_attributes["content_type"] == "queue"
                 assert not replica_attributes["catchup"]
                 assert "preserve_timestamps" not in replica_attributes
@@ -777,6 +785,7 @@ def test_chaos_addition_starts_at_current_tail(client, monkeypatch):
     replica_call, table_call = client.create.call_args_list
     assert replica_call.args == ("chaos_table_replica",)
     assert replica_call.kwargs["attributes"]["replica_path"] == "//test/queue.replica_2"
+    assert replica_call.kwargs["attributes"]["enabled"] is True
     assert table_call.args == ("table", "//test/queue.replica_2")
     assert not replica_call.kwargs["attributes"]["catchup"]
     attributes = table_call.kwargs["attributes"]
@@ -788,7 +797,7 @@ def test_chaos_addition_starts_at_current_tail(client, monkeypatch):
     client.set.assert_not_called()
     assert queue.replicas[-1]["hunk_storage_name"] is None
     assert queue.replicas[-1]["trimmed_row_counts"] == [2, 5]
-    client.alter_table_replica.assert_called_once_with("new-replica-id", enabled=True)
+    client.alter_table_replica.assert_not_called()
     wait_for_era.assert_called_once_with()
 
 

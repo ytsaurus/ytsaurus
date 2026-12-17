@@ -636,7 +636,6 @@ class Queue(TableBase):
         replica_id = self._create_replica_id(plan, replica_path, start_row_indexes)
         hunk_storage_name = self._create_replica_table(
             plan, replica_path, replica_id, erasure, start_row_indexes, cumulative_data_weights)
-        master_client.alter_table_replica(replica_id, enabled=True)
 
         self.replicas.append({
             "index": index,
@@ -651,7 +650,7 @@ class Queue(TableBase):
 
     def _create_replica_id(self, plan, replica_path, start_row_indexes):
         assert self.cluster_name is not None
-        return master_client.create("table_replica", attributes={
+        replica_id = master_client.create("table_replica", attributes={
             "table_path": self.path,
             "cluster_name": self.cluster_name,
             "replica_path": replica_path,
@@ -660,6 +659,8 @@ class Queue(TableBase):
             "start_replication_row_indexes": start_row_indexes,
             "preserve_timestamps": plan.get("preserve_timestamps", True),
         })
+        master_client.alter_table_replica(replica_id, enabled=True)
+        return replica_id
 
     def _replica_schema(self, plan):
         return QUEUE_SCHEMA if plan["hunks"] else QUEUE_SCHEMA_NO_HUNKS
@@ -1355,7 +1356,6 @@ class ChaosQueue(Queue):
         source["hunk_storage_name"] = self._create_replica_table(
             source, self.path, source["replica_id"], erasure,
             [0] * self.tablet_count, [0] * self.tablet_count)
-        master_client.alter_table_replica(source["replica_id"], enabled=True)
         cell_tag = _get_external_cell_tag(self.path)
         if cell_tag is not None:
             self.replica_attributes["external_cell_tag"] = cell_tag
@@ -1372,10 +1372,8 @@ class ChaosQueue(Queue):
             "replica_path": replica_path,
             "content_type": "queue",
             "mode": plan["mode"],
-            "enabled": False,
+            "enabled": True,
             "enable_replicated_table_tracker": False,
-            # There are no concurrent writes during creation. Starting at the
-            # next era avoids replaying the prefix omitted from a new replica.
             "catchup": False,
         })
 
@@ -2125,6 +2123,7 @@ def test_queue_and_hunk_storage(base_path, spec, attributes, args):
                 )
 
     def _transition_replicas():
+        # TODO(akozhikhov): Exercise disabled additional replicas while keeping the chaos sync source enabled.
         for queue in queues.values():
             for replica in queue.replicas:
                 if random.random() < cfg.change_replica_mode_probability:
