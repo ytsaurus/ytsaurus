@@ -8,6 +8,8 @@
 
 #include <yt/yt/library/erasure/impl/codec.h>
 
+#include <yt/yt/core/concurrency/config.h>
+
 #include <yt/yt/core/ytree/yson_struct.h>
 
 #include <util/generic/bitops.h>
@@ -164,6 +166,14 @@ void TJournalBlockDeviceDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("thread_pool_size", &TThis::ThreadPoolSize)
         .Default()
         .InRange(1, 16);
+    registrar.Parameter("read_bandwidth_throttler", &TThis::ReadBandwidthThrottler)
+        .Default();
+    registrar.Parameter("read_rps_throttler", &TThis::ReadRpsThrottler)
+        .Default();
+    registrar.Parameter("write_bandwidth_throttler", &TThis::WriteBandwidthThrottler)
+        .Default();
+    registrar.Parameter("write_rps_throttler", &TThis::WriteRpsThrottler)
+        .Default();
     registrar.Parameter("block_cache", &TThis::BlockCache)
         .Default();
 
@@ -221,6 +231,10 @@ void TJournalBlockDeviceConfig::ApplyDynamicInplace(const TJournalBlockDeviceDyn
     }
 
     UpdateYsonStructField(ThreadPoolSize, dynamicConfig->ThreadPoolSize);
+    UpdateYsonStructField(ReadBandwidthThrottler, dynamicConfig->ReadBandwidthThrottler);
+    UpdateYsonStructField(ReadRpsThrottler, dynamicConfig->ReadRpsThrottler);
+    UpdateYsonStructField(WriteBandwidthThrottler, dynamicConfig->WriteBandwidthThrottler);
+    UpdateYsonStructField(WriteRpsThrottler, dynamicConfig->WriteRpsThrottler);
     if (const auto& blockCache = dynamicConfig->BlockCache) {
         UpdateYsonStructField(BlockCache->Capacity, blockCache->Capacity);
         UpdateYsonStructField(BlockCache->YoungerSizeFraction, blockCache->YoungerSizeFraction);
@@ -254,6 +268,14 @@ void TJournalBlockDeviceConfig::Register(TRegistrar registrar)
     registrar.Parameter("thread_pool_size", &TThis::ThreadPoolSize)
         .Default(2)
         .GreaterThan(0);
+    registrar.Parameter("read_bandwidth_throttler", &TThis::ReadBandwidthThrottler)
+        .DefaultNew();
+    registrar.Parameter("read_rps_throttler", &TThis::ReadRpsThrottler)
+        .DefaultNew();
+    registrar.Parameter("write_bandwidth_throttler", &TThis::WriteBandwidthThrottler)
+        .DefaultNew();
+    registrar.Parameter("write_rps_throttler", &TThis::WriteRpsThrottler)
+        .DefaultNew();
     registrar.Parameter("block_cache", &TThis::BlockCache)
         .DefaultNew();
     registrar.Parameter("block_store", &TThis::BlockStore)

@@ -161,6 +161,11 @@ struct TJournalBlockDeviceDynamicConfig
 {
     std::optional<int> ThreadPoolSize;
 
+    NConcurrency::TThroughputThrottlerConfigPtr ReadBandwidthThrottler;
+    NConcurrency::TThroughputThrottlerConfigPtr ReadRpsThrottler;
+    NConcurrency::TThroughputThrottlerConfigPtr WriteBandwidthThrottler;
+    NConcurrency::TThroughputThrottlerConfigPtr WriteRpsThrottler;
+
     TSlruCacheDynamicConfigPtr BlockCache;
 
     std::optional<NErasure::ECodec> ErasureCodec;
@@ -192,6 +197,12 @@ struct TJournalBlockDeviceConfig
 {
     //! Size of the device's own thread pool, on which the store and flusher run.
     int ThreadPoolSize;
+
+    //! Per-device limits on logical I/O in bytes and requests per second. Unset limits are unlimited.
+    NConcurrency::TThroughputThrottlerConfigPtr ReadBandwidthThrottler;
+    NConcurrency::TThroughputThrottlerConfigPtr ReadRpsThrottler;
+    NConcurrency::TThroughputThrottlerConfigPtr WriteBandwidthThrottler;
+    NConcurrency::TThroughputThrottlerConfigPtr WriteRpsThrottler;
 
     //! Cache of clean (flushed) blocks, keyed by stored block id.
     TSlruCacheConfigPtr BlockCache;
