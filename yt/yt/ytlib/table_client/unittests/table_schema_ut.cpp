@@ -228,6 +228,34 @@ TEST_F(TTableSchemaTest, ColumnSchemaUpdateValidation)
     }
 }
 
+TEST_F(TTableSchemaTest, MaxInlineHunkSizeResetValidation)
+{
+    const auto hunkSchema = TTableSchema({
+        TColumnSchema("value", EValueType::String).SetMaxInlineHunkSize(512),
+    });
+    const auto inlineSchema = TTableSchema({TColumnSchema("value", EValueType::String)});
+    const auto incompatibleSchema = TTableSchema({TColumnSchema("value", EValueType::Int64)});
+
+    EXPECT_THROW(ValidateTableSchemaUpdate(hunkSchema, inlineSchema, /*isTableDynamic*/ true), std::exception);
+
+    EXPECT_NO_THROW(ValidateTableSchemaUpdateInternal(
+        hunkSchema,
+        inlineSchema,
+        /*enabledFeatures*/ {},
+        /*isTableDynamic*/ true,
+        /*isTableEmpty*/ false,
+        /*allowAlterKeyColumnToAny*/ false,
+        /*allowResetMaxInlineHunkSize*/ true));
+    EXPECT_THROW(ValidateTableSchemaUpdateInternal(
+        hunkSchema,
+        incompatibleSchema,
+        /*enabledFeatures*/ {},
+        /*isTableDynamic*/ true,
+        /*isTableEmpty*/ false,
+        /*allowAlterKeyColumnToAny*/ false,
+        /*allowResetMaxInlineHunkSize*/ true), std::exception);
+}
+
 TEST_F(TTableSchemaTest, TableSchemaValidation)
 {
     std::vector<std::vector<TColumnSchema>> invalidSchemas{
