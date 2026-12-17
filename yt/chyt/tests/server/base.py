@@ -146,6 +146,7 @@ class Clique(object):
             config = update(config, config_patch)
 
         self.discovery_version = config["yt"]["discovery"]["version"]
+        self.enable_http_tvm_authentication = config["yt"].get("enable_http_tvm_authentication", False)
         self.discovery_servers = ls("//sys/discovery_servers")
 
         # alias processing
@@ -356,6 +357,10 @@ class Clique(object):
             counter += 1
 
         self._print_progress()
+
+        # A single instance has no peers to discover, and the SQL probe has no service ticket.
+        if self.instance_count == 1 and self.enable_http_tvm_authentication:
+            return self
 
         print_debug("Waiting for all instances to know about each other")
 

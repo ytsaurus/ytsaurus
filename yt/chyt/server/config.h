@@ -36,6 +36,8 @@
 
 #include <yt/yt/library/re2/public.h>
 
+#include <yt/yt/library/tvm/service/public.h>
+
 namespace NYT::NClickHouseServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -764,6 +766,9 @@ struct TYtConfig
 
     bool EnableHttpHeaderLog;
     NRe2::TRe2Ptr HttpHeaderBlacklist;
+
+    bool EnableHttpTvmAuthentication;
+    THashSet<NAuth::TTvmId> HttpAllowedServiceTvmIds;
 
     REGISTER_YSON_STRUCT(TYtConfig);
 

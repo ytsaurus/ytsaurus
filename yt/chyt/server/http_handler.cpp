@@ -4,7 +4,11 @@
 #include "host.h"
 #include "helpers.h"
 
+#include <yt/yt/ytlib/auth/native_authentication_manager.h>
+
 #include <yt/yt/library/re2/re2.h>
+
+#include <yt/yt/core/http/helpers.h>
 
 #include <DBPoco/Util/LayeredConfiguration.h>
 #include <Server/HTTPHandler.h>
@@ -150,6 +154,14 @@ public:
             return;
         }
 
+        if (Host_->GetConfig()->EnableHttpTvmAuthentication) {
+            auto error = CheckServiceTicket(request);
+            if (!error.IsOK()) {
+                replyError(DB::HTTPResponse::HTTP_FORBIDDEN, error);
+                return;
+            }
+        }
+
         YT_LOG_DEBUG("Registering new user (UserName: %v)", userName);
         RegisterNewUser(
             Server_.context()->getAccessControl(),
@@ -168,6 +180,30 @@ private:
     std::optional<TString> DataLensRequestId_;
     TQueryId QueryId_;
     std::optional<TString> YqlOperationId_;
+
+    TError CheckServiceTicket(const DB::HTTPServerRequest& request) const
+    {
+        auto ticketIt = request.find(NHttp::NHeaders::ServiceTicketHeaderName);
+        if (ticketIt == request.end() || ticketIt->second.empty()) {
+            return TError("TVM service ticket is missing");
+        }
+
+        auto tvmService = NAuth::TNativeAuthenticationManager::Get()->GetTvmService();
+        if (!tvmService) {
+            return TError("HTTP TVM authentication is unavailable");
+        }
+
+        try {
+            auto parsedTicket = tvmService->ParseServiceTicket(ticketIt->second);
+            if (!Host_->GetConfig()->HttpAllowedServiceTvmIds.contains(parsedTicket.TvmId)) {
+                return TError("Source TVM ID %v is not trusted", parsedTicket.TvmId);
+            }
+        } catch (const std::exception&) {
+            return TError("Invalid TVM service ticket");
+        }
+
+        return {};
+    }
 
     //! If span is present in query headers, parse it and setup trace context which is its child.
     //! Otherwise, generate our own trace id (aka query id) and maybe generate root trace context
