@@ -16,7 +16,7 @@ require (
 	github.com/stretchr/testify v1.12.1
 	go.ytsaurus.tech/library/go/core/log v0.0.5
 	go.ytsaurus.tech/library/go/core/xerrors v0.0.4
-	go.ytsaurus.tech/yt/go v0.0.35
+	go.ytsaurus.tech/yt/go v0.0.37
 	google.golang.org/grpc v1.85.0
 	google.golang.org/protobuf v1.36.12
 )
