@@ -31,6 +31,9 @@ Most of the options are available starting with version 1.23.0, unless otherwis
 | `spark.yt.read.compositeBroadcastMaxBytes` | `0` | Set the maximum estimated size in bytes for broadcasting the filtered side of an inner join on multiple integer keys. Set the value above a nonnegative `spark.sql.autoBroadcastJoinThreshold` and use a fixed executor count. Both inputs must have row-count estimates, which Spark can obtain with `spark.sql.cbo.enabled=true`. `0` disables this rule | 2.12.0 |
 | `spark.yt.read.keyColumnsFilterPushdown.mergeAdjacent.enabled` | `false` | Merge ranges over consecutive integer key values into a single range. | 2.12.0 |
 | `spark.yt.read.keyColumnsFilterPushdown.ytPathCount.limit` | `100` | Maximum number of table ranges for selective reading. | - |
+| `spark.yt.read.hashBucketing.enabled` | `false` | Recognize static hash-bucketed tables read through the `ytsaurus` catalog. | 2.12.0 |
+| `spark.yt.read.hashBucketing.maxBuckets` | `4096` | Maximum supported bucket count; ordinary reading is used above this limit. | 2.12.0 |
+| `spark.yt.read.hashBucketing.clipRangesByStatistics` | `true` | Use key-column statistics to optimize read ranges. | 2.12.0 |
 | `spark.yt.transaction.timeout` | `5 minutes` | Write operation transaction timeout. | - |
 | `spark.yt.transaction.pingInterval` | `30 seconds` | Pinging interval of a write operation transaction. | - |
 | `spark.yt.globalTransaction.enabled` | `false` | Use a [global transaction](../../../../../user-guide/data-processing/spyt/read-transaction.md). | - |
