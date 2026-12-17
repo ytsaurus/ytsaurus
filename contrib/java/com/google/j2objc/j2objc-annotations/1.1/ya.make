@@ -1,0 +1,13 @@
+JAVA_CONTRIB()
+
+VERSION(1.1)
+
+LICENSE(Apache-2.0)
+
+JAR_RESOURCE(318427236)
+
+SRC_RESOURCE(318427639)
+
+ORIGINAL_SOURCE(http://svn.sonatype.org/spice/tags/oss-parent-7)
+
+END()

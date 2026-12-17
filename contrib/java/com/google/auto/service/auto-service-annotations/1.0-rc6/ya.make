@@ -1,0 +1,13 @@
+JAVA_CONTRIB()
+
+VERSION(1.0-rc6)
+
+LICENSE(Apache-2.0)
+
+JAR_RESOURCE(2053151004)
+
+SRC_RESOURCE(2053151993)
+
+ORIGINAL_SOURCE(http://github.com/google/auto)
+
+END()
