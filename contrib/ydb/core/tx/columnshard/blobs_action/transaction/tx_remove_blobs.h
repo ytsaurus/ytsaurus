@@ -1,0 +1,53 @@
+#pragma once
+#include <contrib/ydb/core/tx/columnshard/blobs_action/abstract/blob_set.h>
+#include <contrib/ydb/core/tx/columnshard/columnshard_impl.h>
+#include <contrib/ydb/core/tx/columnshard/data_sharing/manager/shared_blobs.h>
+#include <contrib/ydb/core/tx/columnshard/engines/writer/indexed_blob_constructor.h>
+
+namespace NKikimr::NColumnShard {
+
+class TTxRemoveSharedBlobs: public TTransactionBase<TColumnShard> {
+private:
+    std::shared_ptr<NOlap::IBlobsDeclareRemovingAction> RemoveAction;
+    const ui32 TabletTxNo;
+    const NActors::TActorId InitiatorActorId;
+    NOlap::TTabletsByBlob SharingBlobIds;
+    const std::shared_ptr<NOlap::NDataSharing::TStorageSharedBlobsManager> Manager;
+
+public:
+    TTxRemoveSharedBlobs(
+        TColumnShard* self, const NOlap::TTabletsByBlob& sharingBlobIds, const NActors::TActorId initiatorActorId, const TString& storageId)
+        : TBase(self)
+        , TabletTxNo(++Self->TabletTxCounter)
+        , InitiatorActorId(initiatorActorId)
+        , SharingBlobIds(sharingBlobIds)
+        , Manager(Self->GetStoragesManager()->GetSharedBlobsManager()->GetStorageManagerVerified(storageId))
+    {
+        Self->GetStoragesManager()->GetSharedBlobsManager()->StartExternalModification();
+        RemoveAction = Self->GetStoragesManager()->GetOperatorVerified(storageId)->StartDeclareRemovingAction(
+            NOlap::NBlobOperations::EConsumer::CLEANUP_SHARED_BLOBS);
+        auto categories = Manager->BuildRemoveCategories(SharingBlobIds);
+        for (auto it = categories.GetDirect().GetIterator(); it.IsValid(); ++it) {
+            RemoveAction->DeclareRemove(it.GetTabletId(), it.GetBlobId());
+        }
+        for (auto it = categories.GetBorrowed().GetIterator(); it.IsValid(); ++it) {
+            YDB_LOG_ERROR_COMP(NKikimrServices::TX_COLUMNSHARD_BLOBS, "",
+                {"problem", "borrowed_to_remove"},
+                {"blobId", it.GetBlobId()},
+                {"tabletId", it.GetTabletId()});
+        }
+        YDB_LOG_VERIFY(categories.GetBorrowed().IsEmpty());
+        YDB_LOG_VERIFY(categories.GetSharing().GetSize() == SharingBlobIds.GetSize(),
+            {"sharingCategory", categories.GetSharing().GetSize()},
+            {"sharing", SharingBlobIds.GetSize()});
+    }
+
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override;
+    void Complete(const TActorContext& ctx) override;
+
+    TTxType GetTxType() const override {
+        return TXTYPE_DELETE_SHARED_BLOBS;
+    }
+};
+
+}   // namespace NKikimr::NColumnShard

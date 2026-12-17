@@ -1,0 +1,1581 @@
+#include "kqp_compile_service.h"
+#include "helpers/kqp_compile_service_helpers.h"
+
+#include <contrib/ydb/core/kqp/tracing/kqp_trace_flow.h>
+#include <contrib/ydb/core/kqp/tracing/kqp_query_rendering.h>
+#include <contrib/ydb/core/actorlib_impl/long_timer.h>
+#include <contrib/ydb/core/base/appdata.h>
+#include <contrib/ydb/core/base/path.h>
+#include <contrib/ydb/core/base/tabletid.h>
+#include <contrib/ydb/core/base/tablet_pipecache.h>
+#include <contrib/ydb/library/wilson_ids/wilson.h>
+#include <contrib/ydb/core/cms/console/events/console.h>
+#include <contrib/ydb/core/cms/console/events/configs_dispatcher.h>
+#include <contrib/ydb/core/kqp/counters/kqp_counters.h>
+#include <contrib/ydb/core/kqp/common/kqp_lwtrace_probes.h>
+#include <contrib/ydb/core/ydb_convert/ydb_convert.h>
+#include <contrib/ydb/library/aclib/aclib.h>
+#include <contrib/ydb/library/ydb_issue/issue_helpers.h>
+#include <contrib/ydb/library/yql/public/ydb_issue/ydb_issue_message.h>
+#include <contrib/ydb/public/api/protos/ydb_cms.pb.h>
+#include <contrib/ydb/public/api/protos/ydb_operation.pb.h>
+
+#include <contrib/ydb/library/actors/core/actor_bootstrapped.h>
+#include <contrib/ydb/library/actors/wilson/wilson_span.h>
+#include <contrib/ydb/library/actors/core/hfunc.h>
+#include <library/cpp/cache/cache.h>
+
+#include <util/string/escape.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPILE_SERVICE
+
+LWTRACE_USING(KQP_PROVIDER);
+
+namespace NKikimr {
+namespace NKqp {
+
+using namespace NKikimrConfig;
+using namespace NYql;
+
+struct TKqpCompileSettings {
+    TKqpCompileSettings(bool keepInCache, bool isQueryActionPrepare,
+        const TInstant& deadline, ECompileActorAction action = ECompileActorAction::COMPILE,
+        bool isWarmupCompilation = false)
+        : KeepInCache(keepInCache)
+        , IsQueryActionPrepare(isQueryActionPrepare)
+        , Deadline(deadline)
+        , Action(action)
+        , IsWarmupCompilation(isWarmupCompilation)
+    {}
+
+    bool KeepInCache;
+    bool IsQueryActionPrepare;
+    TInstant Deadline;
+    ECompileActorAction Action;
+    bool IsWarmupCompilation = false;
+};
+
+struct TKqpCompileRequest {
+    TKqpCompileRequest(const TActorId& sender, const TString& uid, TKqpQueryId query, const TKqpCompileSettings& compileSettings,
+        const TIntrusiveConstPtr<NACLib::TUserToken>& userToken, const TString& clientAddress, TKqpDbCountersPtr dbCounters, const TGUCSettings::TPtr& gUCSettings,
+        const TMaybe<TString>& applicationName, ui64 cookie, std::shared_ptr<std::atomic<bool>> intrestedInResult,
+        const TIntrusivePtr<TUserRequestContext>& userRequestContext, NLWTrace::TOrbit orbit = {}, NWilson::TSpan span = {},
+        TKqpTempTablesState::TConstPtr tempTablesState = {},
+        std::shared_ptr<NYql::TExprContext> splitCtx = nullptr,
+        NYql::TExprNode::TPtr splitExpr = nullptr,
+        bool usePessimisticLocks = false, bool collectDiagnostics = false)
+        : Sender(sender)
+        , Query(std::move(query))
+        , Uid(uid)
+        , CompileSettings(compileSettings)
+        , UserToken(userToken)
+        , ClientAddress(clientAddress)
+        , DbCounters(dbCounters)
+        , GUCSettings(gUCSettings)
+        , ApplicationName(applicationName)
+        , UserRequestContext(userRequestContext)
+        , Orbit(std::move(orbit))
+        , CompileServiceSpan(std::move(span))
+        , Cookie(cookie)
+        , TempTablesState(std::move(tempTablesState))
+        , IntrestedInResult(std::move(intrestedInResult))
+        , SplitCtx(std::move(splitCtx))
+        , SplitExpr(std::move(splitExpr))
+        , UsePessimisticLocks(usePessimisticLocks)
+        , CollectDiagnostics(collectDiagnostics)
+    {}
+
+    TActorId Sender;
+    TKqpQueryId Query;
+    TString Uid;
+    TKqpCompileSettings CompileSettings;
+    TIntrusiveConstPtr<NACLib::TUserToken> UserToken;
+    TString ClientAddress;
+    TKqpDbCountersPtr DbCounters;
+    TGUCSettings::TPtr GUCSettings;
+    TMaybe<TString> ApplicationName;
+    TActorId CompileActor;
+
+    TIntrusivePtr<TUserRequestContext> UserRequestContext;
+    NLWTrace::TOrbit Orbit;
+    NWilson::TSpan CompileServiceSpan;
+    NWilson::TSpan WaitSpan;
+    ui64 Cookie;
+    TKqpTempTablesState::TConstPtr TempTablesState;
+    std::shared_ptr<std::atomic<bool>> IntrestedInResult;
+
+    std::shared_ptr<NYql::TExprContext> SplitCtx;
+    NYql::TExprNode::TPtr SplitExpr;
+
+    bool UsePessimisticLocks;
+    bool CollectDiagnostics = false;
+    bool RecompileByUid = false;
+    bool RevalidatePgCompatibility = false;
+
+    ui64 ConfigGeneration = 0;
+
+    TInstant CompileQueueEnqueuedAt = TInstant::Now();
+
+    bool IsIntrestedInResult() const {
+        return IntrestedInResult->load();
+    }
+};
+
+class TKqpRequestsQueue {
+    using TRequestsList = TList<TKqpCompileRequest>;
+    using TRequestsIterator = TRequestsList::iterator;
+
+    struct TRequestsIteratorHash {
+        inline size_t operator()(const TRequestsIterator& iterator) const {
+            return THash<TKqpCompileRequest*>()(&*iterator);
+        }
+    };
+
+    using TRequestsIteratorSet = THashSet<TRequestsIterator, TRequestsIteratorHash>;
+
+public:
+    TKqpRequestsQueue(TIntrusivePtr<TKqpCounters> counters, size_t maxSize)
+        : Counters(counters)
+        , MaxSize(maxSize) {}
+
+    std::optional<TKqpCompileRequest> Enqueue(TKqpCompileRequest&& request) {
+        if (Size() >= MaxSize) {
+            return request;
+        }
+
+        Queue.push_back(std::move(request));
+        auto it = std::prev(Queue.end());
+        QueryIndex[it->Query].insert(it);
+        return std::nullopt;
+    }
+
+    TMaybe<TKqpCompileRequest> Dequeue(const TInstant& now) {
+        auto it = Queue.begin();
+
+        while (it != Queue.end()) {
+            auto& request = *it;
+            auto curIt = it++;
+
+            if (!request.IsIntrestedInResult()) {
+                auto result = std::move(request);
+                EndQueryTraceSpan(result.WaitSpan, Ydb::StatusIds::CANCELLED);
+                EndQueryTraceSpan(result.CompileServiceSpan, Ydb::StatusIds::CANCELLED);
+                YDB_LOG_DEBUG_CTX(*TlsActivationContext, "Drop compilation request because session is not longer wait for response");
+                if (auto qIt = QueryIndex.find(result.Query); qIt != QueryIndex.end()) {
+                    qIt->second.erase(curIt);
+                    if (qIt->second.empty()) {
+                        QueryIndex.erase(qIt);
+                    }
+                }
+                Queue.erase(curIt);
+                continue;
+            }
+
+            if (!ActiveRequests.contains(request.Query)) {
+                auto result = std::move(request);
+
+                Counters->ReportCompileQueueWaitTime(now - result.CompileQueueEnqueuedAt);
+                if (auto qIt = QueryIndex.find(result.Query); qIt != QueryIndex.end()) {
+                    qIt->second.erase(curIt);
+                    if (qIt->second.empty()) {
+                        QueryIndex.erase(qIt);
+                    }
+                }
+                Queue.erase(curIt);
+
+                return result;
+            }
+        }
+
+        return {};
+    }
+
+    TVector<TKqpCompileRequest> ExtractByQuery(const TKqpQueryId& query, const TString& uid, bool canJoinPrepare) {
+        auto queryIt = QueryIndex.find(query);
+        if (queryIt == QueryIndex.end()) {
+            return {};
+        }
+
+        TVector<TKqpCompileRequest> result;
+        auto& requests = queryIt->second;
+        for (auto it = requests.begin(); it != requests.end();) {
+            auto requestIt = *it;
+            Y_ENSURE(requestIt != Queue.end());
+            if ((requestIt->RecompileByUid && requestIt->Uid != uid)
+                || (requestIt->CompileSettings.IsQueryActionPrepare && !canJoinPrepare))
+            {
+                ++it;
+                continue;
+            }
+
+            result.push_back(std::move(*requestIt));
+            requests.erase(it++);
+            Queue.erase(requestIt);
+        }
+
+        if (requests.empty()) {
+            QueryIndex.erase(queryIt);
+        }
+        return result;
+    }
+
+    size_t Size() const {
+        return Queue.size();
+    }
+
+    TKqpCompileRequest FinishActiveRequest(const TKqpQueryId& query) {
+        auto it = ActiveRequests.find(query);
+        Y_ENSURE(it != ActiveRequests.end());
+
+        auto request = std::move(it->second);
+        ActiveRequests.erase(it);
+
+        return request;
+    }
+
+    size_t ActiveRequestsCount() const {
+        return ActiveRequests.size();
+    }
+
+    void AddActiveRequest(TKqpCompileRequest&& request) {
+        auto result = ActiveRequests.emplace(request.Query, std::move(request));
+        Y_ENSURE(result.second);
+    }
+
+private:
+    TIntrusivePtr<TKqpCounters> Counters;
+    size_t MaxSize = 0;
+    TRequestsList Queue;
+    THashMap<TKqpQueryId, TRequestsIteratorSet> QueryIndex;
+    THashMap<TKqpQueryId, TKqpCompileRequest> ActiveRequests;
+};
+
+class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
+    enum class EDatabaseType {
+        Unknown,
+        Dedicated,
+        Unsupported,
+    };
+
+    struct TEvCheckDatabaseType : TEventLocal<TEvCheckDatabaseType, TEvents::ES_PRIVATE> {};
+
+public:
+    static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
+        return NKikimrServices::TActivity::KQP_COMPILE_SERVICE;
+    }
+
+    TKqpCompileService(
+        TKqpQueryCachePtr queryCache,
+        const TTableServiceConfig& tableServiceConfig, const TQueryServiceConfig& queryServiceConfig,
+        const TKqpSettings::TConstPtr& kqpSettings,
+        TIntrusivePtr<TModuleResolverState> moduleResolverState, TIntrusivePtr<TKqpCounters> counters,
+        std::shared_ptr<IQueryReplayBackendFactory> queryReplayFactory,
+        std::optional<TKqpFederatedQuerySetup> federatedQuerySetup
+        )
+        : QueryCache(std::move(queryCache))
+        , TableServiceConfig(tableServiceConfig)
+        , QueryServiceConfig(queryServiceConfig)
+        , KqpSettings(kqpSettings)
+        , ModuleResolverState(moduleResolverState)
+        , Counters(counters)
+        , RequestsQueue(Counters, TableServiceConfig.GetCompileRequestQueueSize())
+        , QueryReplayFactory(std::move(queryReplayFactory))
+        , FederatedQuerySetup(federatedQuerySetup)
+    {}
+
+    void Bootstrap(const TActorContext& ctx) {
+        PathNormalizer = AppData(ctx)->GetPathNormalizer();
+
+        QueryReplayBackend.Reset(CreateQueryReplayBackend(TableServiceConfig, Counters, QueryReplayFactory));
+        // Subscribe for TableService config changes
+        ui32 tableServiceConfigKind = (ui32) NKikimrConsole::TConfigItem::TableServiceConfigItem;
+        Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()),
+             new NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest(
+                 {tableServiceConfigKind, NKikimrConsole::TConfigItem::ResourcePathPrefixMappingItem}),
+             IEventHandle::FlagTrackDelivery);
+
+        Become(&TKqpCompileService::MainState);
+        if (TableServiceConfig.GetCompileQueryCacheTTLSec()) {
+            StartCheckQueriesTtlTimer();
+        }
+        const auto& tenant = AppData()->TenantName;
+        if (tenant == CanonizePath(AppData()->DomainsInfo->GetDomain()->Name)) {
+            DatabaseType = EDatabaseType::Dedicated;
+        } else if (!tenant.empty()) {
+            CheckDatabaseType();
+        }
+    }
+
+private:
+    STFUNC(MainState) {
+        switch (ev->GetTypeRewrite()) {
+            HFunc(TEvKqp::TEvCompileRequest, Handle);
+            HFunc(TEvKqp::TEvCompileResponse, Handle);
+            HFunc(TEvKqp::TEvCompileInvalidateRequest, Handle);
+            HFunc(TEvKqp::TEvRecompileRequest, Handle);
+            HFunc(TEvKqp::TEvSplitResponse, Handle);
+
+            hFunc(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse, HandleConfig);
+            hFunc(NConsole::TEvConsole::TEvConfigNotificationRequest, HandleConfig);
+            hFunc(TEvents::TEvUndelivered, HandleUndelivery);
+
+            hFunc(TEvKqp::TEvListQueryCacheQueriesRequest, Handle);
+            hFunc(NConsole::TEvConsole::TEvGetTenantStatusResponse, HandleDatabaseType);
+            cFunc(TEvCheckDatabaseType::EventType, CheckDatabaseType);
+            case TEvPipeCache::TEvDeliveryProblem::EventType:
+                break; // The scheduled database type check retries failed requests.
+
+            CFunc(TEvents::TSystem::Wakeup, HandleTtlTimer);
+            cFunc(TEvents::TEvPoison::EventType, PassAway);
+        default:
+            Y_ABORT("TKqpCompileService: unexpected event 0x%08" PRIx32, ev->GetTypeRewrite());
+        }
+    }
+
+private:
+    void CheckDatabaseType() {
+        DatabaseTypeCheckScheduled = false;
+        if (DatabaseType != EDatabaseType::Unknown) {
+            return;
+        }
+        Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvUnlink(MakeConsoleID()));
+        if (!AppData()->FeatureFlags.GetEnableCompileCacheView() || AppData()->TenantName.empty()) {
+            return;
+        }
+        auto request = MakeHolder<NConsole::TEvConsole::TEvGetTenantStatusRequest>();
+        request->Record.MutableRequest()->set_path(AppData()->TenantName);
+        Send(MakePipePerNodeCacheID(false),
+            new TEvPipeCache::TEvForward(request.Release(), MakeConsoleID(), true),
+            IEventHandle::FlagTrackDelivery);
+
+        const auto delayMs = DatabaseTypeRetryDelay.MilliSeconds();
+        Schedule(TDuration::MilliSeconds(delayMs + AppData()->RandomProvider->GenRand() % delayMs),
+            new TEvCheckDatabaseType());
+        DatabaseTypeCheckScheduled = true;
+        DatabaseTypeRetryDelay = Min(DatabaseTypeRetryDelay * 2, TDuration::Seconds(30));
+    }
+
+    void HandleDatabaseType(NConsole::TEvConsole::TEvGetTenantStatusResponse::TPtr& ev) {
+        if (DatabaseType != EDatabaseType::Unknown) {
+            return;
+        }
+        const auto& operation = ev->Get()->Record.GetResponse().operation();
+        Ydb::Cms::GetDatabaseStatusResult status;
+        if (!operation.ready() || operation.status() != Ydb::StatusIds::SUCCESS
+            || !operation.result().UnpackTo(&status)
+            || CanonizePath(status.path()) != CanonizePath(AppData()->TenantName))
+        {
+            return;
+        }
+        if (status.has_serverless_resources() || status.has_required_shared_resources()) {
+            DatabaseType = EDatabaseType::Unsupported;
+        } else if (status.has_required_resources()) {
+            DatabaseType = EDatabaseType::Dedicated;
+        } else {
+            return;
+        }
+        Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvUnlink(MakeConsoleID()));
+    }
+
+    void PassAway() override {
+        if (DatabaseType == EDatabaseType::Unknown) {
+            Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvUnlink(MakeConsoleID()));
+        }
+        TActorBootstrapped::PassAway();
+    }
+
+    void HandleConfig(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse::TPtr&) {
+        YDB_LOG_INFO_CTX(*TlsActivationContext, "Subscribed for config changes");
+    }
+
+    void Handle(TEvKqp::TEvListQueryCacheQueriesRequest::TPtr& ev) {
+        const auto& request = ev->Get()->Record;
+        const auto& tenant = request.GetTenantName();
+        auto response = std::make_unique<TEvKqp::TEvListQueryCacheQueriesResponse>();
+
+        // Only expose cache entries for the node's tenant.
+        if (AppData()->TenantName != tenant) {
+            response->Record.SetNodeId(SelfId().NodeId());
+            response->Record.SetStatus(Ydb::StatusIds::UNAVAILABLE);
+
+            NYql::TIssues issues;
+            issues.AddIssue(NYql::TIssue("Compile cache view is not available for this database"));
+            NYql::IssuesToMessage(issues, response->Record.MutableIssues());
+
+            Send(ev->Sender, response.release());
+            return;
+        }
+
+        if (AppData()->FeatureFlags.GetEnableCompileCacheView() && DatabaseType != EDatabaseType::Dedicated) {
+            response->Record.SetNodeId(SelfId().NodeId());
+            NYql::TIssues issues;
+            if (DatabaseType == EDatabaseType::Unknown) {
+                if (!DatabaseTypeCheckScheduled) {
+                    CheckDatabaseType();
+                }
+                response->Record.SetStatus(Ydb::StatusIds::UNAVAILABLE);
+                issues.AddIssue(NYql::TIssue("Compile cache view is unavailable until the database resource type is known"));
+            } else {
+                response->Record.SetStatus(Ydb::StatusIds::UNSUPPORTED);
+                issues.AddIssue(MakeIssue(NKikimrIssues::TIssuesIds::ACCESS_DENIED,
+                    "Compile cache view and warmup are not supported for serverless or shared resource databases"));
+            }
+            NYql::IssuesToMessage(issues, response->Record.MutableIssues());
+            Send(ev->Sender, response.release());
+            return;
+        }
+
+        // An empty scan checks database eligibility without taking a cache snapshot.
+        if (request.HasLimit() && request.GetLimit() == 0) {
+            response->Record.SetFinished(true);
+            response->Record.SetNodeId(SelfId().NodeId());
+            Send(ev->Sender, response.release());
+            return;
+        }
+
+        auto snapshot = QueryCache->GetSnapshot();
+        YDB_LOG_DEBUG("Got query compile cache request",
+            {"snapshotSize", snapshot.size()});
+        if (snapshot.empty()) {
+            response->Record.SetFinished(true);
+            response->Record.SetNodeId(SelfId().NodeId());
+            Send(ev->Sender, response.release());
+            return;
+        }
+
+        std::sort(snapshot.begin(), snapshot.end(), TKqpQueryCacheSnapshot::TUidComparator{});
+
+        auto startIt = snapshot.begin();
+        auto endIt = snapshot.end();
+
+        if (request.HasQueryIdStart() and not request.GetQueryIdStart().empty()) {
+            auto QueryIdStart = ev->Get()->Record.GetQueryIdStart();
+            if (request.GetQueryIdStartInclusive()) {
+                startIt = std::lower_bound(snapshot.begin(), snapshot.end(), QueryIdStart, TKqpQueryCacheSnapshot::TUidLowerBoundComparator{});
+            } else {
+                startIt = std::upper_bound(snapshot.begin(), snapshot.end(), QueryIdStart, TKqpQueryCacheSnapshot::TUidUpperBoundComparator{});
+            }
+        }
+
+        if (request.HasQueryIdEnd() and not request.GetQueryIdEnd().empty()) {
+            auto QueryIdEnd = ev->Get()->Record.GetQueryIdEnd();
+            if (request.GetQueryIdEndInclusive()) {
+                endIt = std::upper_bound(snapshot.begin(), snapshot.end(), QueryIdEnd, TKqpQueryCacheSnapshot::TUidUpperBoundComparator{});
+            } else {
+                endIt = std::lower_bound(snapshot.begin(), snapshot.end(), QueryIdEnd, TKqpQueryCacheSnapshot::TUidLowerBoundComparator{});
+            }
+        }
+
+        const ui64 batchLimit = std::min(16_MB, static_cast<ui64>(ev->Get()->Record.GetFreeSpace()));
+
+        bool firstRecordSent = false;
+        bool finished = true;
+        auto& record = response->Record;
+
+        auto currentIt = startIt;
+        for (; currentIt != endIt; ++currentIt) {
+                        currentIt->CompileResult->SerializeTo(record.AddCacheCacheQueries(),
+                {currentIt->LastTouched.MicroSeconds()}
+            );
+            const ui64 msgSize = record.ByteSizeLong();
+
+            if (firstRecordSent && msgSize > batchLimit) {
+                record.MutableCacheCacheQueries()->RemoveLast();
+                finished = false;
+                break;
+            }
+            firstRecordSent = true;
+        }
+
+        record.SetFinished(finished);
+        if (!finished) {
+            record.SetContinuationToken(currentIt->CompileResult->Uid);
+        }
+        record.SetNodeId(SelfId().NodeId());
+        Send(ev->Sender, response.release());
+    }
+
+    void HandleConfig(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev) {
+        auto &event = ev->Get()->Record;
+        const bool aliasesChanged = ev->Get()->PathNormalizer.has_value()
+            && *ev->Get()->PathNormalizer != PathNormalizer;
+        if (ev->Get()->PathNormalizer.has_value()) {
+            PathNormalizer = *ev->Get()->PathNormalizer;
+        }
+
+        auto diff = ShouldInvalidateCompileCache(TableServiceConfig, event.GetConfig().GetTableServiceConfig());
+        if (aliasesChanged || diff.has_value()) {
+            YDB_LOG_NOTICE("Query cache was invalidated due to config change, config change differencer",
+                {"output", diff.value_or("path aliases changed")});
+
+            QueryCache->Clear();
+            ++ConfigGeneration;
+        }
+
+        TableServiceConfig.Swap(event.MutableConfig()->MutableTableServiceConfig());
+        YDB_LOG_INFO_CTX(*TlsActivationContext, "Updated config");
+
+        auto responseEv = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationResponse>(event);
+        Send(ev->Sender, responseEv.Release(), IEventHandle::FlagTrackDelivery, ev->Cookie);
+    }
+
+    void HandleUndelivery(TEvents::TEvUndelivered::TPtr& ev) {
+        switch (ev->Get()->SourceType) {
+            case TEvPipeCache::EvForward:
+                break;
+            case NConsole::TEvConfigsDispatcher::EvSetConfigSubscriptionRequest:
+                YDB_LOG_CRIT_CTX(*TlsActivationContext, "Failed to deliver subscription request to config dispatcher");
+                break;
+            case NConsole::TEvConsole::EvConfigNotificationResponse:
+                YDB_LOG_ERROR_CTX(*TlsActivationContext, "Failed to deliver config notification response");
+                break;
+            default:
+                YDB_LOG_ERROR_CTX(*TlsActivationContext, "Undelivered event with unexpected source",
+                    {"type", ev->Get()->SourceType});
+                break;
+        }
+    }
+
+    void Handle(TEvKqp::TEvCompileRequest::TPtr& ev, const TActorContext& ctx) {
+        const auto& query = ev->Get()->Query;
+        LWTRACK(KqpCompileServiceHandleRequest,
+            ev->Get()->Orbit,
+            query ? TString(query->UserSid()) : "");
+
+        try {
+            PerformRequest(ev, ctx);
+        }
+        catch (const std::exception& e) {
+            LogException("TEvCompileRequest", ev->Sender, e, ctx);
+            ReplyInternalError(ev->Sender, "", e.what(), ctx, ev->Cookie, std::move(ev->Get()->Orbit), {});
+        }
+    }
+
+    void PerformRequest(TEvKqp::TEvCompileRequest::TPtr& ev, const TActorContext& ctx) {
+        auto& request = *ev->Get();
+
+        YDB_LOG_DEBUG_CTX(ctx, "Performing compile request",
+            {"spanIdPtr", ev->TraceId.GetSpanIdPtr()});
+
+        NWilson::TSpan compileServiceSpan(TWilsonKqp::CompileService, std::move(ev->TraceId), "Get query plan");
+        // The compile service works concurrently with its requester.
+        MarkSpawn(compileServiceSpan);
+
+        YDB_LOG_DEBUG_CTX(ctx, "Received compile request",
+            {"sender", ev->Sender},
+            {"queryUid", (request.Uid ? *request.Uid : "<empty>")},
+            {"queryText", (request.Query ? EscapeC(request.Query->Text()) : "<empty>")},
+            {"keepInCache", request.KeepInCache},
+            {"split", request.Split},
+            {"userRequestContext", *request.UserRequestContext});
+
+        auto userSid = request.UserToken->GetUserSID();
+        auto dbCounters = request.DbCounters;
+        if (!dbCounters && request.Query) {
+            dbCounters = Counters->GetDbCounters(TString(request.Query->Database()));
+        }
+
+        const bool disablePgCompatibility = request.DisablePgCompatibility
+            ? *request.DisablePgCompatibility
+            : AppData(ctx)->FeatureFlags.GetDisablePgCompatibility();
+        auto compileResult = QueryCache->Find(
+            request.Uid,
+            request.Query,
+            disablePgCompatibility,
+            request.TempTablesState,
+            request.KeepInCache,
+            userSid,
+            Counters,
+            dbCounters,
+            ev->Sender,
+            ctx,
+            request.IsWarmupCompilation ? EWarmupAttributionMode::Warmup : EWarmupAttributionMode::Client);
+
+        TString revalidateUid;
+        if (request.Uid && !compileResult) {
+            const auto previous = QueryCache->FindByUid(*request.Uid, false);
+            if (previous && previous->Query->DisablePgCompatibility() != disablePgCompatibility
+                && previous->Query->UserSid() == userSid
+                && !HasTempTablesNameClashes(previous, request.TempTablesState))
+            {
+                request.Query = *previous->Query;
+                request.Query->SetDisablePgCompatibility(disablePgCompatibility);
+                request.GUCSettings = std::make_shared<TGUCSettings>(request.Query->DecodeGUCSettings());
+                request.UsePessimisticLocks = request.Query->Settings().UsePessimisticLocks;
+                revalidateUid = *request.Uid;
+                request.Uid.Clear();
+                if (request.KeepInCache) {
+                    QueryCache->FindByUid(revalidateUid, true);
+                }
+            }
+        }
+
+        if (request.Uid) {
+            if (compileResult) {
+                Y_ENSURE(compileResult->Query);
+                if (compileResult->Query->UserSid() == userSid) {
+                    YDB_LOG_DEBUG_CTX(ctx, "Served query from cache by uid",
+                        {"sender", ev->Sender},
+                        {"queryUid", *request.Uid});
+
+                    ReplyFromCache(ev->Sender, compileResult, ctx, ev->Cookie, std::move(ev->Get()->Orbit), std::move(compileServiceSpan));
+                    return;
+                } else {
+                    YDB_LOG_NOTICE_CTX(ctx, "Non-matching user sid for query",
+                        {"sender", ev->Sender},
+                        {"queryUid", *request.Uid},
+                        {"expectedSid", compileResult->Query->UserSid()},
+                        {"actualSid", userSid});
+                }
+            } else {
+                Counters->ReportQueryCacheHit(dbCounters, false);
+                YDB_LOG_DEBUG_CTX(ctx, "Query not found",
+                    {"sender", ev->Sender},
+                    {"queryUid", *request.Uid});
+
+                NYql::TIssue issue(NYql::TPosition(), TStringBuilder() << "Query not found: " << *request.Uid);
+                ReplyError(ev->Sender, *request.Uid, Ydb::StatusIds::NOT_FOUND, {issue}, ctx, ev->Cookie, std::move(ev->Get()->Orbit), std::move(compileServiceSpan));
+                return;
+            }
+        } else if (compileResult) {
+            Y_ENSURE(request.Query);
+
+            YDB_LOG_DEBUG_CTX(ctx, "Served query from cache from query text",
+                {"sender", ev->Sender},
+                {"queryUid", compileResult->Uid});
+
+            ReplyFromCache(ev->Sender, compileResult, ctx, ev->Cookie, std::move(ev->Get()->Orbit), std::move(compileServiceSpan));
+            return;
+        }
+
+        Counters->ReportCompileRequestCompile(dbCounters);
+
+        LWTRACK(KqpCompileServiceEnqueued,
+            ev->Get()->Orbit,
+            ev->Get()->Query ? TString(ev->Get()->Query->UserSid()) : "");
+
+        TKqpCompileSettings compileSettings(
+            request.KeepInCache,
+            request.IsQueryActionPrepare,
+            request.Deadline,
+            ev->Get()->Split
+                ? ECompileActorAction::SPLIT
+                : ECompileActorAction::COMPILE,
+            request.IsWarmupCompilation);
+        TKqpCompileRequest compileRequest(ev->Sender, revalidateUid.empty() ? CreateGuidAsString() : revalidateUid, std::move(*request.Query),
+            compileSettings, request.UserToken, request.ClientAddress, dbCounters, request.GUCSettings, request.ApplicationName, ev->Cookie, std::move(ev->Get()->IntrestedInResult),
+            ev->Get()->UserRequestContext, std::move(ev->Get()->Orbit), std::move(compileServiceSpan),
+            std::move(ev->Get()->TempTablesState), request.SplitCtx, std::move(request.SplitExpr), request.UsePessimisticLocks, request.CollectDiagnostics);
+        compileRequest.RevalidatePgCompatibility = !revalidateUid.empty();
+        compileRequest.RecompileByUid = compileRequest.RevalidatePgCompatibility;
+
+        // Report the miss before queueing, even if the request is later rejected,
+        // times out or is cancelled. SPLIT is not a cache lookup.
+        if (compileSettings.Action == ECompileActorAction::COMPILE) {
+            Counters->ReportQueryCacheHit(compileRequest.DbCounters, false);
+        }
+
+        EnqueueCompileRequest(std::move(compileRequest), ctx);
+    }
+
+    void Handle(TEvKqp::TEvRecompileRequest::TPtr& ev, const TActorContext& ctx) {
+        try {
+            PerformRequest(ev, ctx);
+        }
+        catch (const std::exception& e) {
+            LogException("TEvRecompileRequest", ev->Sender, e, ctx);
+            ReplyInternalError(ev->Sender, "", e.what(), ctx, ev->Cookie, std::move(ev->Get()->Orbit), {});
+        }
+    }
+
+    void PerformRequest(TEvKqp::TEvRecompileRequest::TPtr& ev, const TActorContext& ctx) {
+        auto& request = *ev->Get();
+
+        YDB_LOG_DEBUG_CTX(ctx, "Received recompile request",
+            {"sender", ev->Sender});
+
+        auto dbCounters = request.DbCounters;
+        Counters->ReportRecompileRequestGet(dbCounters);
+
+        const bool disablePgCompatibility = request.DisablePgCompatibility
+            ? *request.DisablePgCompatibility
+            : AppData(ctx)->FeatureFlags.GetDisablePgCompatibility();
+        TKqpCompileResult::TConstPtr compileResult = QueryCache->FindByUid(request.Uid, false);
+        if (HasTempTablesNameClashes(compileResult, request.TempTablesState)) {
+            compileResult = nullptr;
+        }
+        const bool modeChanged = compileResult && compileResult->Query->DisablePgCompatibility() != disablePgCompatibility;
+
+        if (compileResult || request.Query) {
+            Counters->ReportCompileRequestCompile(dbCounters);
+
+            NWilson::TSpan compileServiceSpan(TWilsonKqp::CompileService, ev->Get() ? std::move(ev->TraceId) : NWilson::TTraceId(), "Get query plan");
+            MarkSpawn(compileServiceSpan);
+
+            TKqpCompileSettings compileSettings(
+                true,
+                request.IsQueryActionPrepare,
+                request.Deadline,
+                ev->Get()->Split
+                    ? ECompileActorAction::SPLIT
+                    : ECompileActorAction::COMPILE);
+            auto query = request.Query ? *request.Query : *compileResult->Query;
+            query.SetDisablePgCompatibility(disablePgCompatibility);
+            if (compileResult && !modeChanged) {
+                query.SetUserSid(compileResult->Query->UserSid());
+                if (query != *compileResult->Query) {
+                    YDB_LOG_WARN_CTX(ctx, "QueryId in recompile request and queryId in cache are different queryId in queryId",
+                        {"request", query.SerializeToString()},
+                        {"cache", compileResult->Query->SerializeToString()});
+                }
+                query = *compileResult->Query;
+            } else if (modeChanged && !request.Query) {
+                request.GUCSettings = std::make_shared<TGUCSettings>(query.DecodeGUCSettings());
+                request.UsePessimisticLocks = query.Settings().UsePessimisticLocks;
+            }
+            TKqpCompileRequest compileRequest(ev->Sender, request.Uid, std::move(query),
+                compileSettings, request.UserToken, request.ClientAddress, dbCounters, request.GUCSettings, request.ApplicationName,
+                ev->Cookie, std::move(ev->Get()->IntrestedInResult),
+                ev->Get()->UserRequestContext,
+                ev->Get() ? std::move(ev->Get()->Orbit) : NLWTrace::TOrbit(),
+                std::move(compileServiceSpan), std::move(ev->Get()->TempTablesState), nullptr, nullptr,
+                request.UsePessimisticLocks, request.CollectDiagnostics);
+            compileRequest.RecompileByUid = true;
+            compileRequest.RevalidatePgCompatibility = modeChanged;
+
+            EnqueueCompileRequest(std::move(compileRequest), ctx);
+            return;
+        } else {
+            YDB_LOG_DEBUG_CTX(ctx, "Query not found",
+                {"sender", ev->Sender},
+                {"queryUid", request.Uid});
+
+            NYql::TIssue issue(NYql::TPosition(), TStringBuilder() << "Query not found: " << request.Uid);
+
+            NWilson::TSpan compileServiceSpan(TWilsonKqp::CompileService, ev->Get() ? std::move(ev->TraceId) : NWilson::TTraceId(), "Get query plan");
+            MarkSpawn(compileServiceSpan);
+
+            ReplyError(ev->Sender, request.Uid, Ydb::StatusIds::NOT_FOUND, {issue}, ctx,
+                ev->Cookie, std::move(ev->Get()->Orbit), std::move(compileServiceSpan));
+            return;
+        }
+    }
+
+    void Handle(TEvKqp::TEvCompileResponse::TPtr& ev, const TActorContext& ctx) {
+        auto compileActorId = ev->Sender;
+        auto& compileResult = ev->Get()->CompileResult;
+        auto& compileStats = ev->Get()->Stats;
+
+        Y_ABORT_UNLESS(compileResult->Query);
+
+        auto compileRequest = RequestsQueue.FinishActiveRequest(*compileResult->Query);
+        Y_ABORT_UNLESS(compileRequest.CompileActor == compileActorId);
+        Y_ABORT_UNLESS(compileRequest.Uid == compileResult->Uid);
+        LinkDependsOn(compileRequest.WaitSpan, ev->TraceId);
+        EndQueryTraceSpan(compileRequest.WaitSpan, compileResult->Status);
+
+        YDB_LOG_DEBUG_CTX(ctx, "Received response",
+            {"sender", compileRequest.Sender},
+            {"status", compileResult->Status},
+            {"compileActor", ev->Sender});
+
+        if (compileResult->NeedToSplit) {
+            Reply(compileRequest.Sender, compileResult, compileStats, ctx,
+                compileRequest.Cookie, std::move(compileRequest.Orbit), std::move(compileRequest.CompileServiceSpan));
+            ProcessQueue(ctx);
+            return;
+        }
+
+        bool keepInCache = compileRequest.CompileSettings.KeepInCache && compileResult->AllowCache;
+
+        bool hasTempTablesNameClashes = HasTempTablesNameClashes(compileResult, compileRequest.TempTablesState, true);
+        bool isStale = compileRequest.ConfigGeneration != ConfigGeneration;
+        const bool skipRevalidationCacheUpdate = compileRequest.RevalidatePgCompatibility
+            && (!compileResult->AllowCache || hasTempTablesNameClashes);
+
+        try {
+            if (compileResult->Status == Ydb::StatusIds::SUCCESS) {
+                bool canJoinPrepare = !compileRequest.RevalidatePgCompatibility;
+                if (!hasTempTablesNameClashes && !skipRevalidationCacheUpdate) {
+                    if (isStale) {
+                        YDB_LOG_DEBUG_CTX(ctx, "Skipped caching compile result from stale config generation",
+                            {"queryUid", compileResult->Uid},
+                            {"requestGeneration", compileRequest.ConfigGeneration},
+                            {"currentGeneration", ConfigGeneration});
+                    } else if (compileRequest.RevalidatePgCompatibility) {
+                        canJoinPrepare = QueryCache->Replace(compileResult);
+                    } else {
+                        UpdateQueryCache(ctx, compileResult, keepInCache, compileRequest.CompileSettings.IsQueryActionPrepare, compileRequest.CompileSettings.IsWarmupCompilation);
+                    }
+                }
+
+                if (ev->Get()->ReplayMessage && !QueryReplayBackend->IsNull()) {
+                    QueryReplayBackend->Collect(*ev->Get()->ReplayMessage);
+                    if (!isStale && !skipRevalidationCacheUpdate) {
+                        QueryCache->AttachReplayMessage(compileRequest.Uid, *ev->Get()->ReplayMessage);
+                    }
+                }
+
+                auto requests = RequestsQueue.ExtractByQuery(*compileResult->Query, compileResult->Uid, canJoinPrepare);
+                for (auto& request : requests) {
+                    LWTRACK(KqpCompileServiceGetCompilation, request.Orbit, TString(request.Query.UserSid()), compileActorId.ToString());
+                    MarkJoinedCompilation(request.CompileServiceSpan, compileRequest.CompileServiceSpan);
+                    LinkDependsOn(request.WaitSpan, ev->TraceId);
+                    EndQueryTraceSpan(request.WaitSpan, compileResult->Status);
+                    Reply(request.Sender, compileResult, compileStats, ctx,
+                        request.Cookie, std::move(request.Orbit), std::move(request.CompileServiceSpan));
+                }
+            } else {
+                // A stale failure must not erase a fresh entry with the same UID: after the
+                // config change a new compile may have already succeeded under this UID
+                // (e.g. a recompile reuses the UID of the cached query).
+                if (!isStale && !hasTempTablesNameClashes && !compileRequest.RevalidatePgCompatibility) {
+                    const auto current = QueryCache->FindByUid(compileResult->Uid, false);
+                    if (current && current->Query->DisablePgCompatibility() == compileRequest.Query.DisablePgCompatibility()) {
+                        QueryCache->EraseByUid(compileResult->Uid);
+                    }
+                }
+            }
+
+            LWTRACK(KqpCompileServiceGetCompilation, compileRequest.Orbit, TString(compileRequest.Query.UserSid()), compileActorId.ToString());
+            Reply(compileRequest.Sender, compileResult, compileStats, ctx,
+                compileRequest.Cookie, std::move(compileRequest.Orbit), std::move(compileRequest.CompileServiceSpan));
+        }
+        catch (const std::exception& e) {
+            LogException("TEvCompileResponse", ev->Sender, e, ctx);
+            ReplyInternalError(compileRequest.Sender, compileResult->Uid, e.what(), ctx,
+                compileRequest.Cookie, std::move(compileRequest.Orbit), std::move(compileRequest.CompileServiceSpan));
+        }
+
+        ProcessQueue(ctx);
+    }
+
+    void Handle(TEvKqp::TEvCompileInvalidateRequest::TPtr& ev, const TActorContext& ctx) {
+        try {
+            PerformRequest(ev, ctx);
+        }
+        catch (const std::exception& e) {
+            LogException("TEvCompileInvalidateRequest", ev->Sender, e, ctx);
+        }
+    }
+
+    void PerformRequest(TEvKqp::TEvCompileInvalidateRequest::TPtr& ev, const TActorContext& ctx) {
+        Y_UNUSED(ctx);
+        const auto& request = *ev->Get();
+        Y_ENSURE(request.CompileResult, "Compile invalidation requires a compiled plan");
+
+        YDB_LOG_DEBUG_CTX(ctx, "Received invalidate request",
+            {"sender", ev->Sender},
+            {"queryUid", request.CompileResult->Uid});
+
+        auto dbCounters = request.DbCounters;
+        Counters->ReportCompileRequestInvalidate(dbCounters);
+
+        QueryCache->EraseIfCurrent(request.CompileResult);
+    }
+
+    void HandleTtlTimer(const TActorContext& ctx) {
+        YDB_LOG_DEBUG_CTX(ctx, "Received check queries TTL timeout");
+
+        auto evicted = QueryCache->EraseExpiredQueries();
+        if (evicted != 0) {
+            Counters->CompileQueryCacheEvicted->Add(evicted);
+        }
+
+        StartCheckQueriesTtlTimer();
+    }
+
+    void UpdateQueryCache(const TActorContext& ctx, TKqpCompileResult::TConstPtr compileResult, bool keepInCache, bool isQueryActionPrepare, bool isWarmupCompilation) {
+        if (QueryCache->FindByUid(compileResult->Uid, false)) {
+            QueryCache->Replace(compileResult);
+            // Warmup re-validated an already-cached entry: keep client hit attribution.
+            if (isWarmupCompilation) {
+                QueryCache->MarkWarmupInsert(compileResult->Uid);
+            }
+        } else if (keepInCache) {
+            if (compileResult->Query) {
+                YDB_LOG_DEBUG_CTX(ctx, "Insert query into compile cache",
+                    {"queryId", compileResult->Query->SerializeToString()});
+                if (QueryCache->FindByQuery(*compileResult->Query, keepInCache)) {
+                    YDB_LOG_ERROR_CTX(ctx, "Trying to insert query into compile cache when it is already there");
+                }
+            }
+            if (QueryCache->Insert(compileResult)) {
+                Counters->CompileQueryCacheEvicted->Inc();
+            }
+            if (compileResult->Query && isQueryActionPrepare && !isWarmupCompilation) {
+                if (InsertPreparingQuery(ctx, compileResult, true)) {
+                    Counters->CompileQueryCacheEvicted->Inc();
+                };
+            }
+            if (isWarmupCompilation) {
+                QueryCache->MarkWarmupInsert(compileResult->Uid);
+            }
+        }
+    }
+
+    void EnqueueCompileRequest(TKqpCompileRequest&& compileRequest, const TActorContext& ctx) {
+        compileRequest.WaitSpan = compileRequest.CompileServiceSpan.CreateChild(
+            TComponentTracingLevels::TQueryProcessor::Detailed, "Wait for compiler", NWilson::EFlags::AUTO_END);
+        auto overflow = RequestsQueue.Enqueue(std::move(compileRequest));
+        if (overflow) {
+            EndQueryTraceSpan(overflow->WaitSpan, Ydb::StatusIds::OVERLOADED);
+            Counters->ReportCompileRequestRejected(overflow->DbCounters);
+            YDB_LOG_WARN_CTX(ctx, "Requests queue size limit exceeded",
+                {"sender", overflow->Sender},
+                {"queueSize", RequestsQueue.Size()});
+            NYql::TIssue issue(NYql::TPosition(),
+                "Exceeded maximum number of requests in compile service queue.");
+            ReplyError(overflow->Sender, "", Ydb::StatusIds::OVERLOADED, {issue}, ctx,
+                overflow->Cookie, std::move(overflow->Orbit), std::move(overflow->CompileServiceSpan));
+            return;
+        }
+        YDB_LOG_DEBUG_CTX(ctx, "Added request to queue",
+            {"queueSize", RequestsQueue.Size()});
+        ProcessQueue(ctx);
+    }
+
+    void Handle(TEvKqp::TEvSplitResponse::TPtr& ev, const TActorContext& ctx) {
+        auto& query = ev->Get()->Query;
+        auto compileRequest = RequestsQueue.FinishActiveRequest(query);
+        LinkDependsOn(compileRequest.WaitSpan, ev->TraceId);
+        EndQueryTraceSpan(compileRequest.WaitSpan, ev->Get()->Status);
+        EndQueryTraceSpan(compileRequest.CompileServiceSpan, ev->Get()->Status);
+        ctx.Send(compileRequest.Sender, ev->Release(), 0, compileRequest.Cookie);
+    }
+
+private:
+    bool InsertPreparingQuery(const TActorContext& ctx, const TKqpCompileResult::TConstPtr& compileResult, bool keepInCache) {
+        YQL_ENSURE(compileResult->Query);
+        auto query = *compileResult->Query;
+
+        YQL_ENSURE(compileResult->PreparedQuery);
+        YQL_ENSURE(!query.QueryParameterTypes());
+        if (compileResult->PreparedQuery->GetParameters().empty()) {
+            return false;
+        }
+        auto queryParameterTypes = std::make_shared<std::map<TString, Ydb::Type>>();
+        for (const auto& param : compileResult->PreparedQuery->GetParameters()) {
+            Ydb::Type paramType;
+            ConvertMiniKQLTypeToYdbType(param.GetType(), paramType);
+            queryParameterTypes->insert({param.GetName(), paramType});
+        }
+        query.SetQueryParameterTypes(queryParameterTypes);
+        if (QueryCache->FindByQuery(query, keepInCache)) {
+            return false;
+        }
+        auto newCompileResult = TKqpCompileResult::Make(CreateGuidAsString(), compileResult->Status, compileResult->Issues, compileResult->MaxReadType, compileResult->CompilationDuration, std::move(query),
+            compileResult->CompileMeta, false, compileResult->CommandTagName, compileResult->ReplayMessageUserView);
+        newCompileResult->AllowCache = compileResult->AllowCache;
+        newCompileResult->UsedNewRbo = compileResult->UsedNewRbo;
+        newCompileResult->PreparedQuery = compileResult->PreparedQuery;
+        YDB_LOG_DEBUG_CTX(ctx, "Insert preparing query with params",
+            {"queryId", compileResult->Query->SerializeToString()});
+        return QueryCache->Insert(newCompileResult);
+    }
+
+    void ProcessQueue(const TActorContext& ctx) {
+        auto maxActiveRequests = TableServiceConfig.GetCompileMaxActiveRequests();
+        TInstant processStartedAt = TInstant::Now();
+        while (RequestsQueue.ActiveRequestsCount() < maxActiveRequests) {
+            auto request = RequestsQueue.Dequeue(processStartedAt);
+            if (!request) {
+                break;
+            }
+
+            if (request->CompileSettings.Deadline && request->CompileSettings.Deadline < TAppData::TimeProvider->Now()) {
+                YDB_LOG_DEBUG_CTX(ctx, "Compilation timed out",
+                    {"sender", request->Sender},
+                    {"deadline", request->CompileSettings.Deadline});
+
+                EndQueryTraceSpan(request->WaitSpan, Ydb::StatusIds::TIMEOUT);
+                Counters->ReportCompileRequestTimeout(request->DbCounters);
+
+                NYql::TIssue issue(NYql::TPosition(), "Compilation timed out.");
+                ReplyError(request->Sender, "", Ydb::StatusIds::TIMEOUT, {issue}, ctx,
+                    request->Cookie, std::move(request->Orbit), std::move(request->CompileServiceSpan));
+            } else {
+                StartCompilation(std::move(*request), ctx);
+            }
+        }
+
+        *Counters->CompileQueueSize = RequestsQueue.Size();
+    }
+
+    void StartCompilation(TKqpCompileRequest&& request, const TActorContext& ctx) {
+        request.WaitSpan.EndOk();
+        auto compileActor = CreateKqpCompileActor(ctx.SelfID, KqpSettings, TableServiceConfig, PathNormalizer, QueryServiceConfig, ModuleResolverState, Counters,
+            request.Uid, request.Query, request.UserToken, request.ClientAddress, FederatedQuerySetup, request.DbCounters, request.GUCSettings, request.ApplicationName, request.UserRequestContext,
+            request.CompileServiceSpan.GetTraceId(), request.TempTablesState, request.CompileSettings.Action, request.CollectDiagnostics,
+            request.SplitCtx, std::move(request.SplitExpr), request.UsePessimisticLocks);
+        auto compileActorId = ctx.Register(compileActor, TMailboxType::HTSwap,
+            AppData(ctx)->UserPoolId);
+        request.WaitSpan = request.CompileServiceSpan.CreateChild(
+            TComponentTracingLevels::TQueryProcessor::Detailed, "Await compilation", NWilson::EFlags::AUTO_END);
+
+        YDB_LOG_DEBUG_CTX(ctx, "Created compile actor",
+            {"sender", request.Sender},
+            {"compileActor", compileActorId});
+        request.CompileActor = compileActorId;
+        request.ConfigGeneration = ConfigGeneration;
+
+        RequestsQueue.AddActiveRequest(std::move(request));
+    }
+
+    void StartCheckQueriesTtlTimer() {
+        Schedule(TDuration::Seconds(TableServiceConfig.GetCompileQueryCacheTTLSec()), new TEvents::TEvWakeup());
+    }
+
+    void Reply(const TActorId& sender, const TKqpCompileResult::TConstPtr& compileResult,
+        const TKqpStatsCompile& compileStats, const TActorContext& ctx, ui64 cookie,
+        NLWTrace::TOrbit orbit, NWilson::TSpan span)
+    {
+        const auto& query = compileResult->Query;
+        LWTRACK(KqpCompileServiceReply,
+            orbit,
+            query ? TString(query->UserSid()) : "",
+            compileResult->Issues.ToString());
+
+        YDB_LOG_DEBUG_CTX(ctx, "Send response",
+            {"sender", sender},
+            {"queryUid", compileResult->Uid},
+            {"status", compileResult->Status});
+
+        auto responseEv = MakeHolder<TEvKqp::TEvCompileResponse>(compileResult, std::move(orbit));
+        responseEv->Stats = compileStats;
+
+        if (span) {
+            span.Attribute("ydb.actor.type", TString("TKqpCompileService"));
+            span.Attribute("ydb.compile.cache_hit", compileStats.FromCache);
+            span.Attribute("ydb.cpu_us", static_cast<i64>(compileStats.CpuTimeUs));
+            EndQueryTraceSpan(span, compileResult->Status);
+        }
+
+        ctx.Send(sender, responseEv.Release(), 0, cookie);
+    }
+
+    void ReplyFromCache(const TActorId& sender, const TKqpCompileResult::TConstPtr& compileResult,
+        const TActorContext& ctx, ui64 cookie, NLWTrace::TOrbit orbit, NWilson::TSpan span)
+    {
+        TKqpStatsCompile stats;
+        stats.FromCache = true;
+
+        if (auto replayMessage = QueryCache->ReplayMessageByUid(compileResult->Uid, TDuration::Seconds(TableServiceConfig.GetQueryReplayCacheUploadTTLSec()))) {
+            QueryReplayBackend->Collect(replayMessage);
+        }
+
+        LWTRACK(KqpCompileServiceReplyFromCache, orbit);
+        Reply(sender, compileResult, stats, ctx, cookie, std::move(orbit), std::move(span));
+    }
+
+    void ReplyError(const TActorId& sender, const TString& uid, Ydb::StatusIds::StatusCode status,
+        const TIssues& issues, const TActorContext& ctx, ui64 cookie, NLWTrace::TOrbit orbit, NWilson::TSpan span)
+    {
+        LWTRACK(KqpCompileServiceReplyError, orbit);
+        Reply(sender, TKqpCompileResult::Make(uid, status, issues, ETableReadType::Other), TKqpStatsCompile{}, ctx, cookie, std::move(orbit), std::move(span));
+    }
+
+    void ReplyInternalError(const TActorId& sender, const TString& uid, const TString& message,
+        const TActorContext& ctx, ui64 cookie, NLWTrace::TOrbit orbit, NWilson::TSpan span)
+    {
+        NYql::TIssue issue(NYql::TPosition(), TStringBuilder() << "Internal error during query compilation.");
+        issue.AddSubIssue(MakeIntrusive<TIssue>(NYql::TPosition(), message));
+
+        LWTRACK(KqpCompileServiceReplyInternalError, orbit);
+        ReplyError(sender, uid, Ydb::StatusIds::INTERNAL_ERROR, {issue}, ctx, cookie, std::move(orbit), std::move(span));
+    }
+
+    static void LogException(const TString& scope, const TActorId& sender, const std::exception& e,
+        const TActorContext& ctx)
+    {
+        YDB_LOG_CRIT_CTX(ctx, "Exception",
+            {"scope", scope},
+            {"sender", sender},
+            {"message", e.what()});
+    }
+
+private:
+    TKqpQueryCachePtr QueryCache;
+    EDatabaseType DatabaseType = EDatabaseType::Unknown;
+    bool DatabaseTypeCheckScheduled = false;
+    TDuration DatabaseTypeRetryDelay = TDuration::Seconds(1);
+
+    TTableServiceConfig TableServiceConfig;
+    std::shared_ptr<const NPathAliasing::TPathNormalizer> PathNormalizer;
+
+    ui64 ConfigGeneration = 0;
+    TQueryServiceConfig QueryServiceConfig;
+    TKqpSettings::TConstPtr KqpSettings;
+    TIntrusivePtr<TModuleResolverState> ModuleResolverState;
+    TIntrusivePtr<TKqpCounters> Counters;
+    THolder<IQueryReplayBackend> QueryReplayBackend;
+
+    TKqpRequestsQueue RequestsQueue;
+    std::shared_ptr<IQueryReplayBackendFactory> QueryReplayFactory;
+    std::optional<TKqpFederatedQuerySetup> FederatedQuerySetup;
+
+};
+
+
+void TKqpQueryCacheSnapshot::Clear() {
+    Entries_.clear();
+    Index_.clear();
+}
+
+void TKqpQueryCacheSnapshot::Insert(const TString& uid, const TKqpCompileResult::TConstPtr& compileResult, TInstant now) {
+    Y_ABORT_UNLESS(compileResult, "Snapshot Insert: null CompileResult");
+    auto [it, inserted] = Index_.emplace(uid, static_cast<ui32>(Entries_.size()));
+    Y_ABORT_UNLESS(inserted, "Snapshot Insert: duplicate uid");
+
+    Entries_.push_back(TEntry{compileResult, now});
+}
+
+void TKqpQueryCacheSnapshot::Erase(const TString& uid) {
+    auto it = Index_.find(uid);
+    if (it == Index_.end()) {
+        return;
+    }
+    const ui32 pos = it->second;
+    const ui32 last = static_cast<ui32>(Entries_.size() - 1);
+
+    if (pos != last) {
+        Entries_[pos] = Entries_[last];
+        const TString& movedUid = Entries_[pos].CompileResult->Uid;
+        Index_[movedUid] = pos;
+    }
+    Entries_.pop_back();
+    Index_.erase(it);
+}
+
+void TKqpQueryCacheSnapshot::Replace(const TString& uid, const TKqpCompileResult::TConstPtr& newResult) {
+    Y_ABORT_UNLESS(newResult, "Snapshot OnReplace: null CompileResult");
+    auto it = Index_.find(uid);
+    Y_ABORT_UNLESS(it != Index_.end(), "Snapshot OnReplace: uid not found");
+    Entries_[it->second].CompileResult = newResult;
+}
+
+void TKqpQueryCacheSnapshot::Touch(const TString& uid, TInstant now) {
+    auto it = Index_.find(uid);
+    if (it == Index_.end()) {
+        return;
+    }
+    Entries_[it->second].LastTouched = now;
+}
+
+TVector<TKqpQueryCacheSnapshot::TEntry> TKqpQueryCacheSnapshot::GetSnapshot() const {
+    return Entries_;
+}
+
+
+
+// QueryCache
+
+bool TKqpQueryCache::Insert(const TKqpCompileResult::TConstPtr& compileResult) {
+    TGuard<TAdaptiveLock> guard(Lock);
+
+    auto ts = TInstant::Now();
+    InsertQuery(compileResult);
+
+    auto it = Index.emplace(compileResult->Uid, TCacheEntry{compileResult, TAppData::TimeProvider->Now() + Ttl});
+    Y_ABORT_UNLESS(it.second);
+
+    TItem* item = &const_cast<TItem&>(*it.first);
+    auto removedItem = List.Insert(item);
+
+    Snapshot.Insert(compileResult->Uid, item->Value.CompileResult, ts);
+    IncBytes(item->Value.CompileResult->PreparedQuery->ByteSize());
+
+    if (removedItem) {
+        DecBytes(removedItem->Value.CompileResult->PreparedQuery->ByteSize());
+
+        Snapshot.Erase(removedItem->Value.CompileResult->Uid);
+        EraseQueryIndex(*removedItem->Value.CompileResult);
+        auto indexIt = Index.find(*removedItem);
+        if (indexIt != Index.end()) {
+            Index.erase(indexIt);
+        }
+    }
+
+    Y_ABORT_UNLESS(List.GetSize() == Index.size());
+
+    return removedItem != nullptr;
+}
+
+void TKqpQueryCache::AttachReplayMessage(const TString uid, TString replayMessage) {
+    TGuard<TAdaptiveLock> guard(Lock);
+
+    auto it = Index.find(TItem(uid));
+    if (it != Index.end()) {
+        TItem* item = &const_cast<TItem&>(*it);
+        DecBytes(item->Value.ReplayMessage.size());
+        item->Value.ReplayMessage = replayMessage;
+        auto ts = TInstant::Now();
+        item->Value.LastReplayTime = ts;
+        Snapshot.Touch(uid, ts);
+        IncBytes(replayMessage.size());
+    }
+}
+
+TString TKqpQueryCache::ReplayMessageByUid(const TString uid, TDuration timeout) {
+    TGuard<TAdaptiveLock> guard(Lock);
+
+    auto it = Index.find(TItem(uid));
+    if (it != Index.end()) {
+        TInstant& lastReplayTime = const_cast<TItem&>(*it).Value.LastReplayTime;
+        TInstant now = TInstant::Now();
+        if (lastReplayTime + timeout < now) {
+            lastReplayTime = now;
+            Snapshot.Touch(uid, now);
+            return it->Value.ReplayMessage;
+        }
+    }
+    return "";
+}
+
+TKqpCompileResult::TConstPtr TKqpQueryCache::FindByUidImpl(const TString& uid, bool promote, std::optional<bool> disablePgCompatibility) {
+    auto it = Index.find(TItem(uid));
+    if (it != Index.end()) {
+        TItem* item = &const_cast<TItem&>(*it);
+        if (disablePgCompatibility && item->Value.CompileResult->Query->DisablePgCompatibility() != *disablePgCompatibility) {
+            return nullptr;
+        }
+        if (promote) {
+            auto ts = TAppData::TimeProvider->Now();
+            item->Value.ExpiredAt = ts + Ttl;
+            List.Promote(item);
+            Snapshot.Touch(uid, ts);
+        }
+
+        return item->Value.CompileResult;
+    }
+
+    return nullptr;
+}
+
+TKqpCompileResult::TConstPtr TKqpQueryCache::FindByQueryImpl(const TKqpQueryId& query, bool promote) {
+    auto uid = QueryIndex.FindPtr(query);
+    if (!uid) {
+        return nullptr;
+    }
+
+    // we're holding read and assume it's recursive
+    return FindByUidImpl(*uid, promote);
+}
+
+bool TKqpQueryCache::EraseByUidImpl(const TString& uid) {
+    auto it = Index.find(TItem(uid));
+    if (it == Index.end()) {
+        return false;
+    }
+
+    TItem* item = &const_cast<TItem&>(*it);
+    List.Erase(item);
+
+    DecBytes(item->Value.CompileResult->PreparedQuery->ByteSize());
+    DecBytes(item->Value.ReplayMessage.size());
+
+    Y_ABORT_UNLESS(item->Value.CompileResult);
+    Snapshot.Erase(uid);
+    Y_ABORT_UNLESS(item->Value.CompileResult->Query);
+    EraseQueryIndex(*item->Value.CompileResult);
+
+    Index.erase(it);
+
+    Y_ABORT_UNLESS(List.GetSize() == Index.size());
+    return true;
+}
+
+bool TKqpQueryCache::Replace(const TKqpCompileResult::TConstPtr& compileResult) {
+    TGuard<TAdaptiveLock> guard(Lock);
+
+    auto it = Index.find(TItem(compileResult->Uid));
+    if (it == Index.end()) {
+        return false;
+    }
+
+    TItem& item = const_cast<TItem&>(*it);
+    const auto& previous = *item.Value.CompileResult;
+    if (*previous.Query != *compileResult->Query) {
+        // Preserve the existing text lookup when this prepared UID changes mode.
+        QueryIndex.try_emplace(*compileResult->Query, compileResult->Uid);
+        EraseQueryIndex(previous);
+        DecBytes(previous.PreparedQuery->ByteSize());
+        IncBytes(compileResult->PreparedQuery->ByteSize());
+    }
+    Snapshot.Erase(previous.Uid);
+    item.Value.CompileResult = compileResult;
+    Snapshot.Insert(compileResult->Uid, compileResult, TInstant::Now());
+    return true;
+}
+
+// Must be called under Lock, only after SID / TempTables rejection checks passed.
+namespace {
+
+// Drops entry on temp-table clash; returns whether an entry existed before the
+// drop so callers can distinguish a rejected hit from a true miss.
+bool RejectOnTempTableClash(
+    TKqpCompileResult::TConstPtr& compileResult,
+    const TKqpTempTablesState::TConstPtr& tempTablesState)
+{
+    const bool hadEntry = static_cast<bool>(compileResult);
+    if (HasTempTablesNameClashes(compileResult, tempTablesState)) {
+        compileResult = nullptr;
+    }
+    return hadEntry;
+}
+
+} // anonymous namespace
+
+void TKqpQueryCache::AccountWarmupHitImpl(
+    const TKqpCompileResult::TConstPtr& compileResult,
+    EWarmupAttributionMode mode,
+    const TIntrusivePtr<TKqpCounters>& counters)
+{
+    switch (mode) {
+        case EWarmupAttributionMode::None:
+            return;
+        case EWarmupAttributionMode::Warmup:
+            // Warmup raced a client that already cached this uid -- still
+            // mark so a later client hit is attributed.
+            if (!AtomicGet(WarmupWindowClosedAtomic)) {
+                WarmupPendingHitUids.insert(compileResult->Uid);
+                AtomicSet(WarmupHasPendingAtomic, 1);
+            }
+            return;
+        case EWarmupAttributionMode::Client: {
+            if (WarmupAccountingIsNoopFast()) {
+                return;
+            }
+            if (TryConsumeWarmupHitImpl(compileResult->Uid)) {
+                Y_ABORT_UNLESS(counters, "Client warmup attribution requires counters");
+                counters->WarmupHitsInWindow->Inc();
+                counters->WarmupSavedCompileMs->Add(compileResult->CompilationDuration.MilliSeconds());
+            }
+            return;
+        }
+    }
+}
+
+// Must be called under Lock. For true misses only (rejected hits filter out earlier).
+void TKqpQueryCache::AccountWarmupMissImpl(
+    EWarmupAttributionMode mode,
+    const TIntrusivePtr<TKqpCounters>& counters)
+{
+    if (mode != EWarmupAttributionMode::Client || WarmupAccountingIsNoopFast()) {
+        return;
+    }
+    if (ShouldCountWarmupMissImpl()) {
+        Y_ABORT_UNLESS(counters, "Client warmup attribution requires counters");
+        counters->WarmupMissesInWindow->Inc();
+    }
+}
+
+// find by either uid or query
+TKqpCompileResult::TConstPtr TKqpQueryCache::Find(
+    const TMaybe<TString>& uid,
+    TMaybe<TKqpQueryId>& query,
+    bool disablePgCompatibility,
+    TKqpTempTablesState::TConstPtr tempTablesState,
+    bool promote,
+    const NACLib::TSID& userSid,
+    TIntrusivePtr<TKqpCounters> counters,
+    TKqpDbCountersPtr& dbCounters,
+    const TActorId& sender,
+    const TActorContext& ctx,
+    EWarmupAttributionMode warmupAttribution)
+{
+    // Rebuilds the key, so it is done before taking the lock.
+    if (!uid && query) {
+        query->SetDisablePgCompatibility(disablePgCompatibility);
+        if (query->UserSid().empty()) {
+            query->SetUserSid(userSid);
+        } else {
+            Y_ENSURE(query->UserSid() == userSid);
+        }
+    }
+
+    TGuard<TAdaptiveLock> guard(Lock);
+
+    *counters->CompileQueryCacheSize = SizeImpl();
+    *counters->CompileQueryCacheBytes = BytesImpl();
+
+    if (uid) {
+        counters->ReportCompileRequestGet(dbCounters);
+
+        auto compileResult = FindByUidImpl(*uid, promote, disablePgCompatibility);
+        const bool hadEntry = RejectOnTempTableClash(compileResult, tempTablesState);
+
+        if (compileResult) {
+            Y_ENSURE(compileResult->Query);
+            if (compileResult->Query->UserSid() == userSid) {
+                counters->ReportQueryCacheHit(dbCounters, true);
+
+                YDB_LOG_DEBUG_CTX(ctx, "Served query from cache by uid",
+                    {"sender", sender},
+                    {"queryUid", *uid});
+
+                AccountWarmupHitImpl(compileResult, warmupAttribution, counters);
+                return compileResult;
+            } else {
+                YDB_LOG_NOTICE_CTX(ctx, "Non-matching user sid for query",
+                    {"sender", sender},
+                    {"queryUid", *uid},
+                    {"expectedSid", compileResult->Query->UserSid()},
+                    {"actualSid", userSid});
+            }
+        }
+
+        // hadEntry => uid was present but rejected (SID / TempTables) -- not a true miss.
+        if (!hadEntry) {
+            AccountWarmupMissImpl(warmupAttribution, counters);
+        }
+        return nullptr;
+    }
+
+    Y_ENSURE(query);
+
+    YDB_LOG_DEBUG_CTX(ctx, "Try to find query by queryId",
+        {"queryId", query->SerializeToString()});
+    auto compileResult = FindByQueryImpl(*query, promote);
+    const bool hadEntry = RejectOnTempTableClash(compileResult, tempTablesState);
+
+    if (compileResult) {
+        counters->ReportQueryCacheHit(dbCounters, true);
+        YDB_LOG_DEBUG_CTX(ctx, "Served query from cache from query text",
+            {"sender", sender},
+            {"queryUid", compileResult->Uid});
+
+        AccountWarmupHitImpl(compileResult, warmupAttribution, counters);
+        return compileResult;
+    }
+
+    if (!hadEntry) {
+        AccountWarmupMissImpl(warmupAttribution, counters);
+    }
+
+    // note, we don't report cache miss, because it's up to caller to decide what to do:
+    // in particular, session actor will go to the compile service, which will actually report the miss.
+
+    return nullptr;
+}
+
+TVector<TKqpQueryCacheSnapshot::TEntry> TKqpQueryCache::GetSnapshot() const {
+    TGuard<TAdaptiveLock> guard(Lock);
+    return Snapshot.GetSnapshot();
+}
+
+size_t TKqpQueryCache::EraseExpiredQueries() {
+    TGuard<TAdaptiveLock> guard(Lock);
+
+    auto prevSize = SizeImpl();
+
+    auto now = TAppData::TimeProvider->Now();
+    while (List.GetSize() && List.GetOldest()->Value.ExpiredAt <= now) {
+        EraseByUidImpl(List.GetOldest()->Key);
+    }
+
+    Y_ABORT_UNLESS(List.GetSize() == Index.size());
+    return prevSize - SizeImpl();
+}
+
+void TKqpQueryCache::Clear() {
+    TGuard<TAdaptiveLock> guard(Lock);
+
+    List = TList(List.GetMaxSize());
+    Index.clear();
+    QueryIndex.clear();
+    ByteSize = 0;
+    Snapshot.Clear();
+    WarmupPendingHitUids.clear();
+    WarmupWindowStart = TInstant::Zero();
+    WarmupWindowOpened = false;
+    AtomicSet(WarmupWindowClosedAtomic, 0);
+    AtomicSet(WarmupHasPendingAtomic, 0);
+}
+
+void TKqpQueryCache::MarkWarmupInsert(const TString& uid) {
+    if (AtomicGet(WarmupWindowClosedAtomic)) {
+        return;
+    }
+    TGuard<TAdaptiveLock> guard(Lock);
+    if (AtomicGet(WarmupWindowClosedAtomic)) {
+        return;
+    }
+    WarmupPendingHitUids.insert(uid);
+    AtomicSet(WarmupHasPendingAtomic, 1);
+}
+
+bool TKqpQueryCache::RefreshWarmupWindowStateImpl() {
+    if (AtomicGet(WarmupWindowClosedAtomic)) {
+        return false;
+    }
+    if (!WarmupWindowOpened) {
+        if (WarmupPendingHitUids.empty()) {
+            return false;
+        }
+        WarmupWindowOpened = true;
+        WarmupWindowStart = TAppData::TimeProvider->Now();
+        return true;
+    }
+    if (TAppData::TimeProvider->Now() - WarmupWindowStart >= WarmupObservationWindow) {
+        WarmupWindowOpened = false;
+        AtomicSet(WarmupWindowClosedAtomic, 1);
+        WarmupPendingHitUids.clear();
+        return false;
+    }
+    return true;
+}
+
+void TKqpQueryCache::EraseQueryIndex(const TKqpCompileResult& compileResult) {
+    auto it = QueryIndex.find(*compileResult.Query);
+    if (it != QueryIndex.end() && it->second == compileResult.Uid) {
+        QueryIndex.erase(it);
+    }
+}
+
+void TKqpQueryCache::InsertQuery(const TKqpCompileResult::TConstPtr& compileResult) {
+    Y_ENSURE(compileResult->Query);
+    auto& query = *compileResult->Query;
+
+    YQL_ENSURE(compileResult->PreparedQuery);
+
+    auto queryIt = QueryIndex.emplace(query, compileResult->Uid);
+    if (!queryIt.second) {
+        EraseByUidImpl(compileResult->Uid);
+        QueryIndex.erase(query);
+    }
+    Y_ENSURE(queryIt.second);
+}
+
+//
+
+bool HasTempTablesNameClashes(
+    TKqpCompileResult::TConstPtr compileResult,
+    TKqpTempTablesState::TConstPtr tempTablesState,
+    bool withSessionId)
+{
+    if (!compileResult) {
+        return false;
+    }
+    if (!compileResult->PreparedQuery) {
+        return false;
+    }
+
+    return compileResult->PreparedQuery->HasTempTables(tempTablesState, withSessionId);
+}
+
+IActor* CreateKqpCompileService(
+    TKqpQueryCachePtr queryCache,
+    const TTableServiceConfig& tableServiceConfig, const TQueryServiceConfig& queryServiceConfig,
+    const TKqpSettings::TConstPtr& kqpSettings, TIntrusivePtr<TModuleResolverState> moduleResolverState, TIntrusivePtr<TKqpCounters> counters,
+    std::shared_ptr<IQueryReplayBackendFactory> queryReplayFactory,
+    std::optional<TKqpFederatedQuerySetup> federatedQuerySetup)
+{
+    return new TKqpCompileService(
+        std::move(queryCache),
+        tableServiceConfig, queryServiceConfig, kqpSettings, moduleResolverState, counters,
+                                  std::move(queryReplayFactory), federatedQuerySetup);
+}
+
+} // namespace NKqp
+} // namespace NKikimr

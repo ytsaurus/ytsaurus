@@ -1,0 +1,95 @@
+LIBRARY()
+
+PEERDIR(
+    contrib/libs/fmt
+    library/cpp/containers/absl
+    library/cpp/containers/disjoint_interval_tree
+    library/cpp/json
+    library/cpp/protobuf/util
+    library/cpp/random_provider
+    library/cpp/string_utils/base64
+    contrib/ydb/core/base
+    contrib/ydb/core/grpc_services
+    contrib/ydb/core/grpc_services/base
+    contrib/ydb/core/jaeger_tracing
+    contrib/ydb/core/kqp/common/events
+    contrib/ydb/core/kqp/common/simple
+    contrib/ydb/core/persqueue/common
+    contrib/ydb/core/persqueue/deferred_publish
+    contrib/ydb/core/persqueue/events
+    contrib/ydb/core/persqueue/public
+    contrib/ydb/core/persqueue/public/codecs
+    contrib/ydb/core/persqueue/public/counters
+    contrib/ydb/core/persqueue/public/dataplane
+    contrib/ydb/core/persqueue/public/describer
+    contrib/ydb/core/persqueue/public/metrics
+    contrib/ydb/core/persqueue/public/reset_offset
+    contrib/ydb/core/persqueue/public/write_sessions_quoter
+    contrib/ydb/core/persqueue/writer
+    contrib/ydb/core/protos
+    contrib/ydb/core/scheme
+    contrib/ydb/core/tx/scheme_board
+    contrib/ydb/core/tx/scheme_cache
+    contrib/ydb/core/util
+    contrib/ydb/core/ydb_convert
+    contrib/ydb/library/aclib
+    contrib/ydb/library/actors/core
+    contrib/ydb/library/cloud_permissions
+    contrib/ydb/library/persqueue
+    contrib/ydb/library/persqueue/topic_parser
+    contrib/ydb/library/services
+    contrib/ydb/library/wilson_ids
+    contrib/ydb/public/api/protos
+    contrib/ydb/public/lib/base
+    contrib/ydb/public/lib/deprecated/kicli
+    contrib/ydb/public/sdk/cpp/src/client/proto
+    contrib/ydb/public/sdk/cpp/src/library/kafka
+    contrib/ydb/public/sdk/cpp/src/library/persqueue/obfuscate
+    contrib/ydb/services/lib/actors
+    contrib/ydb/services/lib/sharding
+    contrib/ydb/services/metadata
+    contrib/ydb/services/metadata/manager
+    contrib/ydb/services/persqueue_v1/actors/schema
+    contrib/ydb/services/persqueue_v1/actors/schema/common
+    yql/essentials/public/issue/protos
+)
+
+SRCS(
+    codecs.h
+    codecs.cpp
+    commit_offset_actor.h
+    commit_offset_actor.cpp
+    reset_offset_actor.h
+    reset_offset_actor.cpp
+    distributed_commit_helper.h
+    distributed_commit_helper.cpp
+    events.h
+    persqueue_utils.h
+    persqueue_utils.cpp
+    helpers.h
+    helpers.cpp
+    fill_batched_data_offset.h
+    fill_batched_data.h
+    partition_actor.h
+    partition_actor.cpp
+    partition_id.h
+    read_init_auth_actor.h
+    read_init_auth_actor.cpp
+    read_info_actor.h
+    read_info_actor.cpp
+    read_session_actor.h
+    read_session_actor.cpp
+    direct_read_actor.h
+    direct_read_actor.cpp
+    write_session_actor.h
+    write_session_actor.cpp
+    schema_actors.h
+    schema_actors.cpp
+    update_offsets_in_transaction_actor.cpp
+)
+
+END()
+
+RECURSE(
+    schema
+)

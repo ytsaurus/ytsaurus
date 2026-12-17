@@ -1,0 +1,175 @@
+#include "kqp_translate.h"
+
+#include <contrib/ydb/core/base/table_index.h>
+#include <contrib/ydb/core/kqp/provider/yql_kikimr_results.h>
+#include <contrib/ydb/core/kqp/provider/yql_kikimr_settings.h>
+#include <contrib/ydb/core/kqp/sql/translator.h>
+
+#include <contrib/ydb/library/yql/providers/pq/common/pq_meta_fields.h>
+
+#include <yql/essentials/sql/sql.h>
+
+namespace NKikimr::NKqp {
+
+TKqpTranslationSettingsBuilder& TKqpTranslationSettingsBuilder::SetFromConfig(const NYql::TKikimrConfiguration& config) {
+    // only options that should be specified for all types of queries
+    // including views and etc..
+    SetLangVer(config.GetDefaultLangVer());
+    SetBackportMode(config.GetYqlBackportMode());
+    SetIsAmbiguityError(config.GetAntlr4ParserIsAmbiguityError());
+    return *this;
+}
+
+NSQLTranslation::TTranslationSettings TKqpTranslationSettingsBuilder::Build(NYql::TExprContext& ctx) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = LangVer;
+    settings.BackportMode = BackportMode;
+
+    settings.SyntaxVersion = 1;
+
+    if (IsEnableExternalDataSources) {
+        settings.DynamicClusterProvider = NYql::KikimrProviderName;
+        settings.BindingsMode = BindingsMode;
+        settings.SaveWorldDependencies = true;
+    }
+
+    settings.InferSyntaxVersion = true;
+    settings.DefaultCluster = Cluster;
+    settings.ClusterMapping = {
+        {Cluster, TString(NYql::KikimrProviderName)},
+        {"pg_catalog", TString(NYql::PgProviderName)},
+        {"information_schema", TString(NYql::PgProviderName)}
+    };
+    auto tablePathPrefix = KqpTablePathPrefix;
+    if (!KqpTablePathPrefix.empty()) {
+        settings.PathPrefix = KqpTablePathPrefix;
+    }
+
+    if (SqlAutoCommit) {
+        settings.EndOfQueryCommit = *SqlAutoCommit;
+    } else {
+        settings.EndOfQueryCommit = QueryType == NYql::EKikimrQueryType::YqlScript || QueryType == NYql::EKikimrQueryType::YqlScriptStreaming;
+    }
+
+    settings.Flags.insert("FlexibleTypes");
+    settings.Flags.insert("AnsiLike");
+    if (QueryType == NYql::EKikimrQueryType::Scan
+        || QueryType == NYql::EKikimrQueryType::YqlScript
+        || QueryType == NYql::EKikimrQueryType::YqlScriptStreaming
+        || QueryType == NYql::EKikimrQueryType::Query
+        || QueryType == NYql::EKikimrQueryType::Script)
+    {
+        // We enable EmitAggApply for filter and aggregate pushdowns to Column Shards
+        settings.Flags.insert("EmitAggApply");
+    } else {
+        settings.Flags.insert("DisableEmitStartsWith");
+    }
+
+    if (QueryType == NYql::EKikimrQueryType::Query || QueryType == NYql::EKikimrQueryType::Script)
+    {
+        settings.Flags.insert("AnsiOptionalAs");
+        settings.Flags.insert("WarnOnAnsiAliasShadowing");
+        settings.Flags.insert("AnsiCurrentRow");
+        settings.Flags.insert("AnsiInForEmptyOrNullableItemsCollections");
+    }
+
+    if (QueryType == NYql::EKikimrQueryType::Query) {
+        // Allow comment-only SQL via ExecuteQuery; preserve other APIs' existing behavior.
+        settings.Flags.insert("AllowNoStatements");
+    }
+
+    // __ydb_row_id (added to a user table for the fulltext UseRowIdAsDocId opt-in) must not surface
+    // in SELECT *, yet stay readable when named explicitly. Only this synthetic column leaks onto
+    // user tables; the other __ydb_-prefixed columns live on index impl tables, where they must stay
+    // visible when the impl table is read directly -- so we hide this column specifically, not the
+    // whole __ydb_ system prefix.
+    settings.ExtraSystemColumnPrefixes.push_back(NKikimr::NTableIndex::NFulltext::RowIdColumn);
+
+    // PQ topic metadata is exposed as __ydb_-prefixed system columns (e.g. __ydb_offset,
+    // __ydb_write_time). Like __ydb_row_id, they must stay readable when named explicitly but
+    // must not leak into SELECT * (otherwise INSERT INTO topic SELECT * would carry them as data).
+    for (auto& ydbColumn : NYql::GetAllowedYdbSysColumns(/* includeUserAttributes */ true)) {
+        settings.ExtraSystemColumnPrefixes.push_back(std::move(ydbColumn));
+    }
+
+    if (QueryParameters) {
+        NSQLTranslation::TTranslationSettings versionSettings = settings;
+        NYql::TIssues versionIssues;
+
+        if (ParseTranslationSettings(QueryText, versionSettings, versionIssues) && versionSettings.SyntaxVersion == 1) {
+            for (const auto& [paramName, paramType] : *(QueryParameters)) {
+                auto type = NYql::ParseTypeFromYdbType(paramType, ctx);
+                if (type != nullptr) {
+                    if (paramName.StartsWith("$")) {
+                        settings.DeclaredNamedExprs[paramName.substr(1)] = NYql::FormatType(type);
+                    } else {
+                        settings.DeclaredNamedExprs[paramName] = NYql::FormatType(type);
+                    }
+                }
+            }
+        }
+    }
+
+    settings.ApplicationName = ApplicationName;
+    settings.GUCSettings = GUCSettings;
+    if (YqlSelect) {
+        settings.YqlSelect = *YqlSelect;
+    }
+
+    settings.ValidateViewStatement = ValidateViewStatement;
+
+    return settings;
+}
+
+namespace {
+
+constexpr const char* PgSyntaxNotSupportedMessage = "PostgreSQL syntax is not supported";
+
+NYql::TAstParseResult MakeRejectedSyntaxResult(const TString& message) {
+    NYql::TAstParseResult result;
+    result.Issues.AddIssue(NYql::YqlIssue(NYql::TPosition(0, 0), NYql::TIssuesIds::KIKIMR_BAD_REQUEST, message));
+    return result;
+}
+
+bool QueryRequestsPgSyntax(const TString& queryText) {
+    NSQLTranslation::TTranslationSettings settings;
+    NYql::TIssues issues;
+    return ParseTranslationSettings(queryText, settings, issues) && settings.PgParser;
+}
+
+} // namespace
+
+NYql::TAstParseResult ParseQuery(const TString& queryText, bool isSql, TMaybe<ui16>& sqlVersion, bool& deprecatedSQL,
+        NYql::TExprContext& ctx, TKqpTranslationSettingsBuilder& settingsBuilder, bool& keepInCache, TMaybe<TString>& commandTagName,
+        NSQLTranslation::TTranslationSettings* effectiveSettings) {
+    NYql::TAstParseResult astRes;
+    if (isSql) {
+        if (QueryRequestsPgSyntax(queryText)) {
+            return MakeRejectedSyntaxResult(PgSyntaxNotSupportedMessage);
+        }
+
+        auto settings = settingsBuilder.Build(ctx);
+        NYql::TStmtParseInfo stmtParseInfo;
+
+        NSQLTranslation::TTranslators translators(
+            nullptr,
+            MakeKqpSqlV1Translator(settingsBuilder.GetIsAmbiguityError()),
+            nullptr
+        );
+
+        auto ast = NSQLTranslation::SqlToYql(translators, queryText, settings, nullptr, &stmtParseInfo, effectiveSettings);
+        deprecatedSQL = false;
+        sqlVersion = 1;
+        keepInCache = stmtParseInfo.KeepInCache;
+        commandTagName = stmtParseInfo.CommandTagName;
+        return std::move(ast);
+    } else {
+        sqlVersion = {};
+        deprecatedSQL = true;
+        return NYql::ParseAst(queryText);
+        // Do not check SQL constraints on s-expressions input.
+        // Constraints were already checked on type annotation of SQL query.
+    }
+}
+
+} // namespace NKikimr::NKqp

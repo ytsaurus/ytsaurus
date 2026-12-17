@@ -121,6 +121,7 @@ public:
     NCommon::TConfSetting<TString, Static> LogbrokerResponsible;
 
     NCommon::TConfSetting<TString, Static> LogbrokerConsumerPath;
+    NCommon::TConfSetting<uint64_t, Static> _LogbrokerReadFromTimestampSec;
     NCommon::TConfSetting<bool, Static> LogbrokerConsumerImportant;
     NCommon::TConfSetting<uint64_t, Static> LogbrokerConsumerAvailabilityPeriodSeconds;
     NCommon::TConfSetting<TString, Static> LogbrokerConsumerLimitsMode;

@@ -268,6 +268,7 @@ TYtflowConfiguration::TYtflowConfiguration()
     REGISTER_SETTING(*this, LogbrokerResponsible);
 
     REGISTER_SETTING(*this, LogbrokerConsumerPath);
+    REGISTER_SETTING(*this, _LogbrokerReadFromTimestampSec);
     REGISTER_SETTING(*this, LogbrokerConsumerImportant);
     REGISTER_SETTING(*this, LogbrokerConsumerAvailabilityPeriodSeconds);
     // duplicate enum values to break dependencies from non opensource code

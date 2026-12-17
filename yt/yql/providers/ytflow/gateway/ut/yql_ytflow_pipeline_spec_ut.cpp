@@ -69,7 +69,8 @@ public:
         }
 
         NProto::TPQSourceMessage source;
-        source.SetTopicPath("input");
+        source.SetDatabase("/Root/logbroker-federation/");
+        source.SetTopicPath("test/input");
         settings.PackFrom(source);
     }
 
@@ -88,7 +89,8 @@ public:
         }
 
         NProto::TPQSinkMessage sink;
-        sink.SetTopicPath("output");
+        sink.SetDatabase("/Root/logbroker-federation/");
+        sink.SetTopicPath("test/output");
         settings.PackFrom(sink);
     }
 };
@@ -126,7 +128,7 @@ protected:
         };
 
         YQL_ENSURE(Configuration_->Dispatch(
-            NCommon::ALL_CLUSTERS, "LogbrokerConsumerPath", TString("consumer"),
+            NCommon::ALL_CLUSTERS, "LogbrokerConsumerPath", TString("test/consumer"),
             NCommon::ISettingDispatcher::EStage::STATIC, onError));
         YQL_ENSURE(Configuration_->Dispatch(
             NCommon::ALL_CLUSTERS, "_FiniteStreams", TString("false"),

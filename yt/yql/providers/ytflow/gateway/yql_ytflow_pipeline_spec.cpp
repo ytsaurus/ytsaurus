@@ -561,13 +561,14 @@ void ProcessSource(
         parameters->AddChild(
             "endpoints", NYT::NYTree::ConvertToNode(pqSourceMessage.GetEndpoints()));
 
-        if (pqSourceMessage.GetClusterType() != TPqClusterConfig::CT_PERS_QUEUE || pqSourceMessage.GetDatabase() != "/Root") {
-            parameters->AddChild(
-                "database", NYT::NYTree::ConvertToNode(pqSourceMessage.GetDatabase()));
-        }
+        auto [databasePath, topicPath] = GetLogbrokerRuntimePaths(
+            pqSourceMessage.GetDatabase(), pqSourceMessage.GetTopicPath());
 
         parameters->AddChild(
-            "topic", NYT::NYTree::ConvertToNode(pqSourceMessage.GetTopicPath()));
+            "database", NYT::NYTree::ConvertToNode(databasePath));
+
+        parameters->AddChild(
+            "topic", NYT::NYTree::ConvertToNode(topicPath));
 
         parameters->AddChild(
             "consumer", NYT::NYTree::ConvertToNode(maybeConsumerPath.GetRef()));
@@ -752,13 +753,14 @@ void ProcessSink(
         parameters->AddChild(
             "logbroker", NYT::NYTree::ConvertToNode(pqSinkMessage.GetEndpoint()));
 
-        if (pqSinkMessage.GetClusterType() != TPqClusterConfig::CT_PERS_QUEUE || pqSinkMessage.GetDatabase() != "/Root") {
-            parameters->AddChild(
-                "database", NYT::NYTree::ConvertToNode(pqSinkMessage.GetDatabase()));
-        }
+        auto [databasePath, topicPath] = GetLogbrokerRuntimePaths(
+            pqSinkMessage.GetDatabase(), pqSinkMessage.GetTopicPath());
 
         parameters->AddChild(
-            "topic", NYT::NYTree::ConvertToNode(pqSinkMessage.GetTopicPath()));
+            "database", NYT::NYTree::ConvertToNode(databasePath));
+
+        parameters->AddChild(
+            "topic", NYT::NYTree::ConvertToNode(topicPath));
 
         auto schema = ConvertToQueueWriteSchema(BuildTableSchema(rowType));
         YQL_ENSURE(schema->GetColumnCount() == 1);

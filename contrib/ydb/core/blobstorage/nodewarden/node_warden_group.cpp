@@ -1,0 +1,518 @@
+#include "node_warden.h"
+#include "node_warden_impl.h"
+#include "node_warden_events.h"
+
+#include <contrib/ydb/core/blobstorage/bridge/proxy/bridge_proxy.h>
+
+#include <contrib/ydb/core/blob_depot/agent/agent.h>
+
+#include <contrib/ydb/core/util/random.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT BS_NODE
+
+
+namespace NKikimr::NStorage {
+
+    void TNodeWarden::SendBridgeReadLayouts(TGroupId groupId, bool resolveMissing) {
+        const auto proxies = BridgeProxies.find(groupId);
+        if (proxies == BridgeProxies.end() ||
+                std::ranges::none_of(proxies->second, [](const auto& proxy) { return proxy.second; })) {
+            return;
+        }
+
+        std::vector<TBridgePileReadLayout> layouts;
+        const auto parent = Groups.find(groupId.GetRawId());
+        if (parent != Groups.end() && parent->second.Info && parent->second.Info->IsBridged()) {
+            const auto& state = parent->second.Info->Group->GetBridgeGroupState();
+            layouts.resize(state.PileSize());
+            NBridge::ForEachGroupPile(state, [&](TBridgePileId pileId, const auto& part) {
+                const ui32 id = part.GetGroupId();
+                if (EjectedGroups.contains(id)) {
+                    return;
+                }
+                const auto it = Groups.find(id);
+                if (it == Groups.end() || !it->second.Info || it->second.Info->GroupGeneration < part.GetGroupGeneration()) {
+                    if (resolveMissing && (it == Groups.end() || !it->second.GroupResolver)) {
+                        RequestGroupConfig(id, Groups[id]);
+                    }
+                    return;
+                }
+                auto& child = it->second;
+                if (child.Info->GroupGeneration == part.GetGroupGeneration() &&
+                        child.Info->GetBridgeProxyGroupId() == groupId) {
+                    if (!child.NodeLayoutInfo) {
+                        child.NodeLayoutInfo = MakeIntrusive<TNodeLayoutInfo>(NodeLocationMap[LocalNodeId],
+                            child.Info, NodeLocationMap);
+                    }
+                    layouts[pileId.GetPileIndex()] = {child.Info, child.NodeLayoutInfo};
+                }
+            });
+        }
+        for (const auto& [actor, subscribed] : proxies->second) {
+            if (subscribed) {
+                Send(actor, new TEvBridgeProxyReadLayouts(layouts));
+            }
+        }
+    }
+
+    TIntrusivePtr<TBlobStorageGroupInfo> TNodeWarden::NeedGroupInfo(ui32 groupId) {
+        if (EjectedGroups.count(groupId)) {
+            return nullptr;
+        }
+
+        auto& group = Groups[groupId];
+        if (const auto& info = group.Info; !info) {
+            // we do not have relevant group configuration, request it; we can't return group now
+            RequestGroupConfig(groupId, group);
+            return nullptr;
+        } else if (group.EncryptionParams.GetEncryptionMode() == TBlobStorageGroupInfo::EEM_NONE) {
+            // no encryption required, group info relevant
+            Y_ABORT_UNLESS(group.EncryptionParams.HasEncryptionMode());
+            return info;
+        } else {
+            // encryption required, check key's life cycle phase
+            switch (info->GetLifeCyclePhase()) {
+                case TBlobStorageGroupInfo::ELCP_INITIAL:
+                    // we have to request key here, if we haven't done this yet; if there is no main key set, then we
+                    // just return group without key and use it in limited mode
+                    if (const TEncryptionKey& mainKey = GetGroupMainKey(groupId)) {
+                        ProposeKey(groupId, mainKey, group.EncryptionParams);
+                        return nullptr;
+                    } else {
+                        Y_ABORT_UNLESS(!info->GetCypherKey()->GetIsKeySet()); // ensure no key loaded
+                        return info;
+                    }
+
+                case TBlobStorageGroupInfo::ELCP_IN_TRANSITION:
+                    // someone was proposing key and its transaction is in flight; we have to re-request the key after
+                    // some time, no key proposition needed; retry logic is implemented in application processor
+                    return nullptr;
+
+                case TBlobStorageGroupInfo::ELCP_IN_USE:
+                    // key is in use and loaded, return the group
+                    Y_ABORT_UNLESS(info->GetCypherKey()->GetIsKeySet());
+                    return info;
+
+                case TBlobStorageGroupInfo::ELCP_PROPOSE:
+                case TBlobStorageGroupInfo::ELCP_KEY_CRC_ERROR:
+                case TBlobStorageGroupInfo::ELCP_KEY_VERSION_ERROR:
+                case TBlobStorageGroupInfo::ELCP_KEY_ID_ERROR:
+                case TBlobStorageGroupInfo::ELCP_KEY_NOT_LOADED:
+                    // run proxy in limited mode
+                    Y_ABORT_UNLESS(!info->GetCypherKey()->GetIsKeySet()); // ensure no key loaded
+                    return info;
+            }
+        }
+    }
+
+    void TNodeWarden::ProposeKey(ui32 groupId, const TEncryptionKey& mainKey, const NKikimrBlobStorage::TGroupInfo& encryptionParams) {
+        TCypherKey groupKey;
+        ui8 *keyBytes = nullptr;
+        ui32 keySizeBytes = 0;
+        groupKey.MutableKeyBytes(&keyBytes, &keySizeBytes);
+        SafeEntropyPoolRead(keyBytes, keySizeBytes);
+        TString encryptedGroupKey;
+        ui32 h = Crc32c(keyBytes, keySizeBytes);
+        encryptedGroupKey.resize(keySizeBytes + sizeof(ui32));
+        char *destination = encryptedGroupKey.Detach();
+
+        const ui64 groupKeyNonce = encryptionParams.GetGroupKeyNonce();
+
+        TStreamCypher cypher;
+        bool isKeySet = cypher.SetKey(static_cast<const TCypherKey&>(mainKey));
+        Y_ABORT_UNLESS(isKeySet);
+        cypher.StartMessage(groupKeyNonce, 0);
+        cypher.Encrypt(destination, keyBytes, keySizeBytes);
+        destination += keySizeBytes;
+        cypher.Encrypt(destination, &h, sizeof(h));
+
+        Y_ABORT_UNLESS(encryptedGroupKey.size() == groupKey.GetKeySizeBytes() + sizeof(ui32));
+
+        // Send the request
+        YDB_LOG_DEBUG("ConfigureLocalProxy propose",
+            {"marker", "NW68"},
+            {"groupId", groupId},
+            {"mainKey", mainKey});
+        SendToController(std::make_unique<TEvBlobStorage::TEvControllerProposeGroupKey>(LocalNodeId, groupId,
+            TBlobStorageGroupInfo::ELCP_PROPOSE, mainKey.Id, encryptedGroupKey, mainKey.Version, groupKeyNonce));
+    }
+
+    TEncryptionKey& TNodeWarden::GetGroupMainKey(ui32 groupId) {
+        return TGroupID(groupId).ConfigurationType() == EGroupConfigurationType::Static
+            ? Cfg->StaticKey
+            : Cfg->TenantKey;
+    }
+
+    bool TNodeWarden::ApplyGroupInfo(ui32 groupId, ui32 generation, const NKikimrBlobStorage::TGroupInfo *newGroup,
+            bool fromController, bool fromResolver) {
+        // if the group is marked as 'ejected', this is a race
+        if (EjectedGroups.count(groupId)) {
+            return false;
+        }
+
+        // some basic consistency checks
+        Y_ABORT_UNLESS(!newGroup || (newGroup->GetGroupID() == groupId && newGroup->GetGroupGeneration() == generation));
+
+        // log if from resolver
+        if (fromResolver) {
+            YDB_LOG_NOTICE("ApplyGroupInfo from resolver",
+                {"marker", "NW73"},
+                {"groupId", groupId},
+                {"groupGeneration", generation});
+        }
+
+        // obtain group record
+        const auto [it, _] = Groups.try_emplace(groupId);
+        TGroupRecord& group = it->second;
+        const auto previousInfo = group.Info;
+        group.MaxKnownGeneration = Max(group.MaxKnownGeneration, generation);
+        // forget pending queries
+        if (fromController) {
+            group.ProposeRequestPending = false;
+        }
+        group.GetGroupRequestPending = false;
+
+        // update group content and encryption stuff
+        bool groupChanged = false; // did the 'Group' field change somehow?
+        if (newGroup) {
+            auto& currentGroup = group.Group;
+            const bool hadCurrentGroup = currentGroup.has_value();
+            const ui32 prevCurrentGroupGeneration = hadCurrentGroup ? currentGroup->GetGroupGeneration() : 0;
+            const ui32 prevCurrentGroupEncryptionMode = hadCurrentGroup ? currentGroup->GetEncryptionMode() : 0;
+
+            // generate serialized string to compare it to the one after changes
+            TString before;
+            if (currentGroup) {
+                const bool success = currentGroup->SerializeToString(&before);
+                Y_ABORT_UNLESS(success);
+            }
+
+            // apply basic protobuf changes
+            if (!currentGroup || currentGroup->GetGroupGeneration() < newGroup->GetGroupGeneration()) {
+                currentGroup.emplace(*newGroup);
+            }
+            if (fromController && TGroupID(groupId).ConfigurationType() == EGroupConfigurationType::Virtual &&
+                    currentGroup->HasBridgeProxyGroupId()) {
+                // A syncer can populate these cache entries before either proxy is started.
+                // Keep the subscriptions when registering on a new controller pipe.
+                group.MustSubscribe = true;
+                if (const ui32 parentId = currentGroup->GetBridgeProxyGroupId(); !EjectedGroups.contains(parentId)) {
+                    Groups[parentId].MustSubscribe = true;
+                }
+            }
+
+            // apply encryption parameters from new protobuf
+            auto& ep = group.EncryptionParams;
+            const ui32 incomingEncryptionMode = newGroup->GetEncryptionMode();
+            const bool incomingEncryptionModeIsKnown = incomingEncryptionMode <= static_cast<ui32>(TBlobStorageGroupInfo::EEM_ENC_V1);
+            const bool firstInvalidEncryptionMode = !ep.HasEncryptionMode() && !incomingEncryptionModeIsKnown;
+            const bool encryptionModeChanged = ep.HasEncryptionMode() && ep.GetEncryptionMode() != incomingEncryptionMode;
+            if (firstInvalidEncryptionMode || encryptionModeChanged) {
+                YDB_LOG_ERROR("ApplyGroupInfo EncryptionMode diagnostics",
+                    {"marker", "NW113"},
+                    {"groupId", groupId},
+                    {"groupGeneration", generation},
+                    {"fromController", fromController},
+                    {"fromResolver", fromResolver},
+                    {"storedHasEncryptionMode", ep.HasEncryptionMode()},
+                    {"storedEncryptionModeRaw", ep.GetEncryptionMode()},
+                    {"incomingHasEncryptionMode", newGroup->HasEncryptionMode()},
+                    {"incomingEncryptionModeRaw", incomingEncryptionMode},
+                    {"storedLifeCyclePhase", ep.GetLifeCyclePhase()},
+                    {"incomingLifeCyclePhase", newGroup->GetLifeCyclePhase()},
+                    {"hadCurrentGroup", hadCurrentGroup},
+                    {"prevCurrentGroupGeneration", prevCurrentGroupGeneration},
+                    {"prevCurrentGroupEncryptionModeRaw", prevCurrentGroupEncryptionMode},
+                    {"maxKnownGeneration", group.MaxKnownGeneration},
+                    {"storedEncryptionParams", ep},
+                    {"incomingGroup", *newGroup});
+            }
+
+            Y_VERIFY_S(!encryptionModeChanged,
+                "sudden EncryptionMode change from# " << static_cast<TBlobStorageGroupInfo::EEncryptionMode>(ep.GetEncryptionMode())
+                << " to# " << static_cast<TBlobStorageGroupInfo::EEncryptionMode>(incomingEncryptionMode)
+                << " fromRaw# " << ep.GetEncryptionMode()
+                << " toRaw# " << incomingEncryptionMode
+                << " GroupId# " << groupId
+                << " GroupGeneration# " << generation
+                << " FromController# " << fromController
+                << " FromResolver# " << fromResolver
+                << " HadCurrentGroup# " << hadCurrentGroup
+                << " PrevCurrentGroupGeneration# " << prevCurrentGroupGeneration
+                << " PrevCurrentGroupEncryptionModeRaw# " << prevCurrentGroupEncryptionMode
+                << " MaxKnownGeneration# " << group.MaxKnownGeneration);
+
+            if (!ep.HasEncryptionMode() || group.EncryptionParams.GetLifeCyclePhase() != TBlobStorageGroupInfo::ELCP_IN_USE) {
+                // copy encryption mode and then copy other parameters if encryption is enabled
+                ep.SetEncryptionMode(incomingEncryptionMode);
+                if (ep.GetEncryptionMode() != TBlobStorageGroupInfo::EEM_NONE) {
+                    ep.SetLifeCyclePhase(newGroup->GetLifeCyclePhase());
+                    ep.SetMainKeyId(newGroup->GetMainKeyId());
+                    ep.SetEncryptedGroupKey(newGroup->GetEncryptedGroupKey());
+                    ep.SetGroupKeyNonce(newGroup->GetGroupKeyNonce());
+                    ep.SetMainKeyVersion(newGroup->GetMainKeyVersion());
+
+                    if (ep.GetLifeCyclePhase() == TBlobStorageGroupInfo::ELCP_IN_TRANSITION) {
+                        // re-request group configuration for this group after some timeout
+                        TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(TEvPrivate::EvGetGroup, 0,
+                            SelfId(), {}, nullptr, groupId));
+                    }
+                }
+            } else if (newGroup->GetLifeCyclePhase() == TBlobStorageGroupInfo::ELCP_IN_USE) {
+                // validate encryption parameters -- they cannot change
+                Y_ABORT_UNLESS(ep.GetMainKeyId() == newGroup->GetMainKeyId());
+                Y_ABORT_UNLESS(ep.GetEncryptedGroupKey() == newGroup->GetEncryptedGroupKey());
+                Y_ABORT_UNLESS(ep.GetGroupKeyNonce() == newGroup->GetGroupKeyNonce());
+                Y_ABORT_UNLESS(ep.GetMainKeyVersion() == newGroup->GetMainKeyVersion());
+            }
+
+            // put encryption parameters overlay over the group proto
+            currentGroup->MergeFrom(group.EncryptionParams);
+
+            // check if group content has changed
+            TString after;
+            Y_ABORT_UNLESS(currentGroup);
+            const bool success = currentGroup->SerializeToString(&after);
+            Y_ABORT_UNLESS(success);
+            groupChanged = before != after;
+
+            if (groupChanged && Cfg->IsCacheEnabled() && TGroupID(groupId).ConfigurationType() == EGroupConfigurationType::Dynamic) {
+                EnqueueSyncOp(WrapCacheOp(UpdateGroupInCache(*currentGroup)));
+            }
+        }
+
+        if (const auto& currentGroup = group.Group; !currentGroup) {
+            // we just do not have protobuf for the group, nothing else to do here
+        } else if (currentGroup->GetGroupGeneration() != group.MaxKnownGeneration) {
+            // we do not have relevant group configuration, but we know that there is one, so reset the configuration
+            // for group/proxy and ask BSC for group info
+            group.Info.Reset();
+            group.NodeLayoutInfo.Reset();
+            if (group.GroupResolver) {
+                TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, group.GroupResolver, {}, nullptr, 0));
+                group.GroupResolver = {};
+            }
+            RequestGroupConfig(groupId, group);
+            if (group.ProxyId) {
+                Send(group.ProxyId, new TEvBlobStorage::TEvConfigureProxy(nullptr, nullptr));
+            }
+        } else if (groupChanged) {
+            // group has changed; obtain main encryption key for this group and try to parse group info from the protobuf
+            auto& mainKey = GetGroupMainKey(groupId);
+            TStringStream err;
+            group.Info = TBlobStorageGroupInfo::Parse(*currentGroup, &mainKey, &err);
+            if (group.Info->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
+                group.NodeLayoutInfo = MakeIntrusive<TNodeLayoutInfo>(NodeLocationMap[LocalNodeId], group.Info, NodeLocationMap);
+            } else {
+                group.NodeLayoutInfo.Reset();
+            }
+            Y_ABORT_UNLESS(group.EncryptionParams.HasEncryptionMode());
+            if (const TString& s = err.Str()) {
+                YDB_LOG_ERROR("Error while parsing group",
+                    {"marker", "NW19"},
+                    {"groupId", groupId},
+                    {"err", s});
+            }
+
+            if (group.ProxyId) { // update configuration for running proxies
+                auto info = NeedGroupInfo(groupId);
+                auto counters = info
+                    ? DsProxyPerPoolCounters->GetPoolCounters(info->GetStoragePoolName(), info->GetDeviceType())
+                    : nullptr;
+
+                if (info && !info->IsInlinePile() && info->IsBridged()) {
+                    // the group has lost its inline pile, the bridge proxy stops the DS proxy of that pile itself
+                    group.InlinePileProxy = false;
+                }
+                if (info && info->IsInlinePile() && !group.InlinePileProxy) {
+                    // the group has just been converted into the bridged one, it becomes an inline pile; put bridge
+                    // proxy in front of the running DS proxy, the latter will serve the inline pile; this also happens
+                    // when the proxy was started before the group info arrived
+                    Y_ABORT_UNLESS(!group.AgentProxy);
+                    group.InlinePileProxy = true;
+                    TActorSystem *as = TActivationContext::ActorSystem();
+                    group.ProxyId = Register(CreateInlinePileBridgeProxyActor(info, group.ProxyId), TMailboxType::ReadAsFilled,
+                        AppData()->SystemPoolId);
+                    as->RegisterLocalService(MakeBlobStorageProxyID(groupId), group.ProxyId);
+                }
+                if (info && info->BlobDepotId.value_or(0) && !group.AgentProxy) {
+                    // re-register proxy as an agent; for inline pile, the agent is put in front of the bridge proxy
+                    group.AgentProxy = true;
+                    TActorSystem *as = TActivationContext::ActorSystem();
+                    group.ProxyId = Register(NBlobDepot::CreateBlobDepotAgent(groupId, info, group.ProxyId),
+                        TMailboxType::ReadAsFilled, AppData()->SystemPoolId);
+                    as->RegisterLocalService(MakeBlobStorageProxyID(groupId), group.ProxyId);
+                }
+
+                // forward ConfigureProxy anyway, because when we switch to BlobDepot agent, we still need to update
+                // ds proxy configuration
+                Send(group.ProxyId, new TEvBlobStorage::TEvConfigureProxy(std::move(info), group.NodeLayoutInfo,
+                    std::move(counters)));
+            }
+
+            if (const auto& info = group.Info) {
+                Send(WhiteboardId, new NNodeWhiteboard::TEvWhiteboard::TEvBSGroupStateUpdate(info));
+                TVector<TVDiskRecord*> disks;
+                for (auto& vdisk : group.VDisksOfGroup) {
+                    disks.push_back(&vdisk);
+                }
+                for (auto* vdisk : disks) {
+                    UpdateGroupInfoForDisk(*vdisk, info);
+                }
+            }
+
+            if (const auto it = GroupPendingQueue.find(groupId); it != GroupPendingQueue.end()) {
+                auto& queue = it->second;
+                Y_ABORT_UNLESS(!queue.empty());
+
+                if (!group.ProxyId) {
+                    StartLocalProxy(groupId);
+                }
+
+                const auto& [timestamp, _] = queue.front();
+                const size_t numErased = TimeoutToQueue.erase(std::make_tuple(timestamp, &*it));
+                Y_ABORT_UNLESS(numErased == 1);
+
+                for (auto& [timestamp, ev] : queue) {
+                    THolder<IEventHandle> tmp(ev.release());
+                    TActivationContext::Forward(tmp, tmp->GetForwardOnNondeliveryRecipient());
+                }
+
+                GroupPendingQueue.erase(it);
+            }
+        }
+
+        if (group.GroupResolver && group.Info) {
+            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, group.GroupResolver, {}, nullptr, 0));
+            group.GroupResolver = {};
+        }
+
+        if (previousInfo != group.Info) {
+            const auto id = TGroupId::FromValue(groupId);
+            SendBridgeReadLayouts(id, true);
+            const auto parent = group.Info ? group.Info->GetBridgeProxyGroupId() : std::nullopt;
+            const auto previousParent = previousInfo ? previousInfo->GetBridgeProxyGroupId() : std::nullopt;
+            if (parent && *parent != id) {
+                SendBridgeReadLayouts(*parent);
+            }
+            if (previousParent && previousParent != parent && *previousParent != id) {
+                SendBridgeReadLayouts(*previousParent);
+            }
+        }
+
+        bool syncersChanged = false;
+        for (auto it = WorkingSyncers.lower_bound(TWorkingSyncer{.BridgeProxyGroupId = TGroupId::FromValue(groupId)});
+                it != WorkingSyncers.end() && it->BridgeProxyGroupId.GetRawId() == groupId; ++it) {
+            syncersChanged |= StartSyncerIfNeeded(const_cast<TWorkingSyncer&>(*it));
+        }
+        return syncersChanged;
+    }
+
+    void TNodeWarden::RequestGroupConfig(ui32 groupId, TGroupRecord& group) {
+        YDB_LOG_DEBUG("RequestGroupConfig",
+            {"marker", "NW98"},
+            {"groupId", groupId});
+        if (TGroupID(groupId).ConfigurationType() == EGroupConfigurationType::Static) {
+            // do nothing, configs arrive through distributed configuration
+        } else if (group.GetGroupRequestPending) {
+            Y_ABORT_UNLESS(group.GroupResolver);
+        } else {
+            Y_ABORT_UNLESS(!group.GroupResolver);
+            SendToController(std::make_unique<TEvBlobStorage::TEvControllerGetGroup>(LocalNodeId, &groupId, &groupId + 1));
+            group.GroupResolver = RegisterWithSameMailbox(CreateGroupResolverActor(groupId));
+            group.GetGroupRequestPending = true;
+            Send(SelfId(), new TEvNodeWardenQueryCache(Sprintf("G%08" PRIx32, groupId), true));
+        }
+    }
+
+    void TNodeWarden::ApplyGroupInfoFromServiceSet(const NKikimrBlobStorage::TNodeWardenServiceSet& serviceSet,
+            bool isStatic, bool comprehensive) {
+        bool syncersChanged = false;
+        std::unordered_set<ui32> seenGroupIds;
+        for (const auto& group : serviceSet.GetGroups()) {
+            const ui32 groupId = group.GetGroupID();
+            if (group.GetEntityStatus() == NKikimrBlobStorage::DESTROY) {
+                EjectGroup(groupId);
+            } else {
+                if (isStatic) {
+                    seenGroupIds.insert(groupId);
+                }
+                syncersChanged |= ApplyGroupInfo(groupId, group.GetGroupGeneration(), &group, true, false);
+            }
+        }
+        if (syncersChanged) {
+            UpdateSyncerCounters();
+        }
+        if (isStatic && comprehensive) {
+            for (const ui32 groupId : StaticGroupIds) {
+                if (!seenGroupIds.contains(groupId)) {
+                    EjectGroup(groupId);
+                }
+            }
+            StaticGroupIds = std::move(seenGroupIds);
+        } else if (isStatic) {
+            StaticGroupIds.insert(seenGroupIds.begin(), seenGroupIds.end());
+        }
+    }
+
+    void TNodeWarden::EjectGroup(ui32 groupId) {
+        if (EjectedGroups.insert(groupId).second) {
+            TGroupRecord& group = Groups[groupId];
+            YDB_LOG_DEBUG("Destroying group",
+                {"marker", "NW99"},
+                {"groupId", groupId},
+                {"proxyId", group.ProxyId});
+            if (group.ProxyId) {
+                TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, group.ProxyId, {}, nullptr, 0));
+            }
+            if (group.GroupResolver) {
+                TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, group.GroupResolver, {}, nullptr, 0));
+            }
+            TVector<TVDiskRecord*> disks;
+            for (auto& vdisk : group.VDisksOfGroup) {
+                disks.push_back(&vdisk);
+            }
+            for (auto* vdisk : disks) {
+                PoisonLocalVDisk(*vdisk);
+            }
+            group.VDisksOfGroup.Clear();
+            const auto parent = group.Info ? group.Info->GetBridgeProxyGroupId() : std::nullopt;
+            Groups.erase(groupId);
+            if (parent) {
+                SendBridgeReadLayouts(*parent);
+            }
+            Send(SelfId(), new TEvNodeWardenUnsubscribeFromCache(Sprintf("G%08" PRIx32, groupId)));
+            CheckStandbySeals(); // no proxy of the group is started here anymore
+
+            // report group deletion to whiteboard
+            Send(WhiteboardId, new NNodeWhiteboard::TEvWhiteboard::TEvBSGroupStateDelete(groupId));
+        }
+    }
+
+    bool TNodeWarden::HasGroupProxy(ui32 groupId) const {
+        auto it = Groups.find(groupId);
+        return it != Groups.end() && it->second.ProxyId;
+    }
+
+    void TNodeWarden::Handle(TEvBlobStorage::TEvUpdateGroupInfo::TPtr ev) {
+        auto *msg = ev->Get();
+        bool fromResolver = false;
+        if (const auto it = Groups.find(msg->GroupId.GetRawId()); it != Groups.end() && ev->Sender == it->second.GroupResolver) {
+            it->second.GroupResolver = {};
+            fromResolver = true;
+        }
+        if (ApplyGroupInfo(msg->GroupId.GetRawId(), msg->GroupGeneration,
+                msg->GroupInfo ? &*msg->GroupInfo : nullptr, false, fromResolver)) {
+            UpdateSyncerCounters();
+        }
+    }
+
+    void TNodeWarden::HandleGetGroup(TAutoPtr<IEventHandle> ev) {
+        if (const auto it = Groups.find(ev->Cookie); it != Groups.end() &&
+                it->second.EncryptionParams.GetLifeCyclePhase() == TBlobStorageGroupInfo::ELCP_IN_TRANSITION) {
+            RequestGroupConfig(it->first, it->second);
+        }
+    }
+
+
+} // NKikimr::NStorage

@@ -1,0 +1,179 @@
+LIBRARY()
+
+SRCS(
+    actor_activity_names.cpp
+    appdata.cpp
+    appdata.h
+    auth.cpp
+    auth.h
+    backtrace.cpp
+    backtrace.h
+    blobstorage.cpp
+    blobstorage.h
+    blobstorage_data_kind.h
+    blobstorage_grouptype.cpp
+    blobstorage_relevance.cpp
+    board_lookup.cpp
+    board_publish.cpp
+    board_replica.cpp
+    boot_type.cpp
+    boot_type.h
+    bridge.cpp
+    bridge.h
+    channel_profiles.h
+    counters.cpp
+    counters.h
+    database_kind.cpp
+    database_kind.h
+    defs.h
+    domain.cpp
+    domain.h
+    event_filter.cpp
+    event_filter.h
+    events.h
+    feature_flags.h
+    feature_flags_service.cpp
+    feature_flags_service.h
+    fulltext.cpp
+    fulltext.h
+    group_stat.cpp
+    group_stat.h
+    hive.h
+    http_database_param.cpp
+    http_database_param.h
+    interconnect_channels.h
+    kmeans_clusters.cpp
+    local_user_token.cpp
+    local_user_token.h
+    localdb.cpp
+    localdb.h
+    location.h
+    logoblob.cpp
+    logoblob.h
+    memory_controller_iface.h
+    mon_auth.cpp
+    nameservice.h
+    nodestate.h
+    path.cpp
+    pool_stats_collector.cpp
+    pool_stats_collector.h
+    reassign_tablets.h
+    request_types.h
+    resource_profile.cpp
+    resource_profile.h
+    row_version.cpp
+    row_version.h
+    runtime_feature_flags.h
+    services_assert.cpp
+    scan_admission.h
+    shared_quota.h
+    statestorage.cpp
+    statestorage.h
+    statestorage_event_filter.cpp
+    statestorage_guardian.cpp
+    statestorage_guardian_impl.h
+    statestorage_impl.h
+    statestorage_monitoring.cpp
+    statestorage_proxy.cpp
+    statestorage_replica.cpp
+    statestorage_ringwalker.h
+    storage_pool_kinds.h
+    storage_pools.cpp
+    storage_pools.h
+    subdomain.cpp
+    subdomain.h
+    superlemmer.h
+    table_index.cpp
+    tablet.cpp
+    tablet.h
+    tablet_history_cutter.h
+    tablet_killer.cpp
+    tablet_pipe.h
+    tablet_pipecache.h
+    tablet_resolver.h
+    tablet_status_checker.cpp
+    tablet_types.h
+    tabletid.h
+    traceid.cpp
+    traceid.h
+    tracing.h
+    tx_processing.cpp
+    tx_processing.h
+    user_registry.h
+    wilson_tracing_control.cpp
+)
+
+PEERDIR(
+    contrib/libs/snowball
+    library/cpp/deprecated/atomic
+    library/cpp/deprecated/enum_codegen
+    library/cpp/dot_product
+    library/cpp/json
+    library/cpp/l1_distance
+    library/cpp/l2_distance
+    library/cpp/logger
+    library/cpp/lwtrace
+    library/cpp/lwtrace/mon
+    library/cpp/random_provider
+    library/cpp/svnversion
+    library/cpp/threading/atomic_shared_ptr
+    library/cpp/threading/light_rw_lock
+    library/cpp/time_provider
+    contrib/ydb/core/audit/audit_config
+    contrib/ydb/core/base/generated
+    contrib/ydb/core/base/services
+    contrib/ydb/core/control/lib
+    contrib/ydb/core/debug
+    contrib/ydb/core/erasure
+    contrib/ydb/core/graph/api
+    contrib/ydb/core/jaeger_tracing
+    contrib/ydb/core/protos
+    contrib/ydb/core/protos/out
+    contrib/ydb/core/scheme
+    contrib/ydb/library/accessor
+    contrib/ydb/library/aclib
+    contrib/ydb/library/actors/core
+    contrib/ydb/library/actors/helpers
+    contrib/ydb/library/actors/interconnect
+    contrib/ydb/library/actors/protos
+    contrib/ydb/library/actors/wilson
+    contrib/ydb/library/login
+    contrib/ydb/library/pdisk_io
+    contrib/ydb/library/pretty_types_print/protobuf
+    contrib/ydb/library/vector_distance
+    contrib/ydb/library/ydb_issue
+    contrib/ydb/public/api/protos/out
+    contrib/libs/apache/arrow
+    yql/essentials/minikql/aligned_page_pool
+)
+
+PEERDIR(
+    contrib/ydb/library/superlemmer_stub
+)
+
+IF (NOT OS_WINDOWS)
+PEERDIR(
+    library/cpp/dwarf_backtrace
+)
+ENDIF()
+
+GENERATE_ENUM_SERIALIZATION(boot_type.h)
+GENERATE_ENUM_SERIALIZATION_WITH_HEADER(memory_controller_iface.h)
+GENERATE_ENUM_SERIALIZATION(auth.h)
+GENERATE_ENUM_SERIALIZATION_WITH_HEADER(database_kind.h)
+
+END()
+
+RECURSE(
+    generated
+)
+
+RECURSE_FOR_TESTS(
+    ut
+    ut_hnsw_settings
+    ut_auth
+    ut_backtrace
+    ut_board_subscriber
+    ut_http_database_param
+    ut_statestorage_proxy
+)
