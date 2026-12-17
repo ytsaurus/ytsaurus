@@ -6,6 +6,8 @@
 
 #include <yt/yt/client/journal_client/helpers.h>
 
+#include <yt/yt/library/erasure/impl/codec.h>
+
 #include <yt/yt/core/ytree/yson_struct.h>
 
 #include <util/generic/bitops.h>
@@ -45,6 +47,8 @@ void TJournalBlockDeviceOptions::Register(TRegistrar registrar)
 
 void TJournalBlockStoreConfig::Register(TRegistrar registrar)
 {
+    registrar.Parameter("erasure_codec", &TThis::ErasureCodec)
+        .Default(NErasure::ECodec::None);
     registrar.Parameter("replication_factor", &TThis::ReplicationFactor)
         .Default(3)
         .GreaterThan(0);
@@ -98,10 +102,19 @@ void TJournalBlockStoreConfig::Register(TRegistrar registrar)
         .Default();
 
     registrar.Postprocessor([] (TThis* config) {
-        NJournalClient::ValidateReplicatedJournalAttributes(
-            config->ReplicationFactor,
-            config->ReadQuorum,
-            config->WriteQuorum);
+        if (config->ErasureCodec == NErasure::ECodec::None) {
+            NJournalClient::ValidateReplicatedJournalAttributes(
+                config->ReplicationFactor,
+                config->ReadQuorum,
+                config->WriteQuorum);
+        } else {
+            NJournalClient::ValidateErasureJournalAttributes(
+                config->ErasureCodec,
+                NErasure::GetCodecOrThrow(config->ErasureCodec)->GetParams(),
+                config->ReplicationFactor,
+                config->ReadQuorum,
+                config->WriteQuorum);
+        }
     });
 }
 
@@ -154,6 +167,8 @@ void TJournalBlockDeviceDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("block_cache", &TThis::BlockCache)
         .Default();
 
+    registrar.Parameter("erasure_codec", &TThis::ErasureCodec)
+        .Default();
     registrar.Parameter("replication_factor", &TThis::ReplicationFactor)
         .Default()
         .GreaterThan(0);
@@ -212,6 +227,7 @@ void TJournalBlockDeviceConfig::ApplyDynamicInplace(const TJournalBlockDeviceDyn
         UpdateYsonStructField(BlockCache->RejectOversizedItems, blockCache->RejectOversizedItems);
     }
 
+    UpdateYsonStructField(BlockStore->ErasureCodec, dynamicConfig->ErasureCodec);
     UpdateYsonStructField(BlockStore->ReplicationFactor, dynamicConfig->ReplicationFactor);
     UpdateYsonStructField(BlockStore->ReadQuorum, dynamicConfig->ReadQuorum);
     UpdateYsonStructField(BlockStore->WriteQuorum, dynamicConfig->WriteQuorum);

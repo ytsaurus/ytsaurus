@@ -4,6 +4,8 @@
 
 #include <yt/yt/library/nbd/config.h>
 
+#include <yt/yt/library/erasure/public.h>
+
 #include <yt/yt/client/api/public.h>
 
 #include <yt/yt/client/chunk_client/public.h>
@@ -40,6 +42,7 @@ DEFINE_REFCOUNTED_TYPE(TJournalBlockDeviceOptions)
 struct TJournalBlockStoreConfig
     : public NYTree::TYsonStruct
 {
+    NErasure::ECodec ErasureCodec;
     int ReplicationFactor;
     int ReadQuorum;
     int WriteQuorum;
@@ -160,6 +163,7 @@ struct TJournalBlockDeviceDynamicConfig
 
     TSlruCacheDynamicConfigPtr BlockCache;
 
+    std::optional<NErasure::ECodec> ErasureCodec;
     std::optional<int> ReplicationFactor;
     std::optional<int> ReadQuorum;
     std::optional<int> WriteQuorum;
