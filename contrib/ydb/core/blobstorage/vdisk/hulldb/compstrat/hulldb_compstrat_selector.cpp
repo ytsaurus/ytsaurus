@@ -1,0 +1,150 @@
+#include "hulldb_compstrat_selector.h"
+#include "hulldb_compstrat_balance.h"
+#include "hulldb_compstrat_delsst.h"
+#include "hulldb_compstrat_promote.h"
+#include "hulldb_compstrat_ratio.h"
+#include "hulldb_compstrat_space.h"
+#include "hulldb_compstrat_squeeze.h"
+#include "hulldb_compstrat_explicit.h"
+#include "hulldb_compstrat_emergency.h"
+
+namespace NKikimr {
+    namespace NHullComp {
+
+        const ui64 TBoundaries::MaxPossibleDiskSize = ui64(16) << ui64(40);
+
+        ///////////////////////////////////////////////////////////////////////////////////////
+        // LogoBlobs
+        ///////////////////////////////////////////////////////////////////////////////////////
+        template <>
+        EAction TStrategy<TKeyLogoBlob, TMemRecLogoBlob>::SelectAction() {
+            EAction action = ActNothing;
+
+            using TStrategyExplicit = NHullComp::TStrategyExplicit<TKeyLogoBlob, TMemRecLogoBlob>;
+            using TStrategyBalance = NHullComp::TStrategyBalance<TKeyLogoBlob, TMemRecLogoBlob>;
+            using TStrategyDelSst = NHullComp::TStrategyDelSst<TKeyLogoBlob, TMemRecLogoBlob>;
+            using TStrategyFreeSpace = NHullComp::TStrategyFreeSpace<TKeyLogoBlob, TMemRecLogoBlob>;
+            using TStrategyPromoteSsts = NHullComp::TStrategyPromoteSsts<TKeyLogoBlob, TMemRecLogoBlob>;
+            using TStrategyStorageRatio = NHullComp::TStrategyStorageRatio<TKeyLogoBlob, TMemRecLogoBlob>;
+            using TStrategySqueeze = NHullComp::TStrategySqueeze<TKeyLogoBlob, TMemRecLogoBlob>;
+            using TStrategyEmergency = NHullComp::TStrategyEmergency<TKeyLogoBlob, TMemRecLogoBlob>;
+
+            // calculate storage ratio and gather space consumption statistics
+            Y_ABORT_UNLESS(BarriersMemViewSnap);
+            auto barriersEssence = NGcOpt::TBarriersEssence::Create(HullCtx, std::move(*BarriersMemViewSnap));
+            TStrategyStorageRatio(HullCtx, LevelSnap, std::move(barriersEssence), AllowGarbageCollection, Yield).Work();
+            LevelSnap.FreshSnap.Destroy();
+
+            // delete free ssts
+            action = TStrategyDelSst(HullCtx, LevelSnap, Task, Yield).Select();
+            if (action != ActNothing) {
+                return action;
+            }
+
+            // try to promote ssts on higher levels w/o merging
+            action = TStrategyPromoteSsts(HullCtx, Params.Boundaries, LevelSnap, Task, Yield).Select();
+            if (action != ActNothing) {
+                return action;
+            }
+
+            // compact explicitly defined SST's, if set
+            action = TStrategyExplicit(HullCtx, Params, LevelSnap, Task, Yield).Select();
+            if (action != ActNothing) {
+                return action;
+            }
+
+            // try to find what to compact based on levels balance (skipped in emergency mode;
+            // even then Balance refuses jobs whose estimated output exceeds the free-chunk budget)
+            if (!Params.EmergencyMode) {
+                action = TStrategyBalance(HullCtx, Params, LevelSnap, Task, Ranks, Yield).Select();
+                if (action != ActNothing) {
+                    return action;
+                }
+            }
+
+            // reclaim index chunks with a small, budgeted compaction
+            action = TStrategyEmergency(HullCtx, Params, LevelSnap, Task, Yield).Select();
+            if (action != ActNothing) {
+                return action;
+            }
+
+            // try to find what to compact based on storage consumption
+            action = TStrategyFreeSpace(HullCtx, Params, LevelSnap, Task, Yield).Select();
+            if (action != ActNothing) {
+                return action;
+            }
+
+            // try to squeeze if required
+            if (Params.SqueezeBefore) {
+                action = TStrategySqueeze(HullCtx, Params, LevelSnap, Task, Params.SqueezeBefore, Yield).Select();
+                if (action != ActNothing) {
+                    return action;
+                }
+            }
+            return action;
+        }
+
+        ///////////////////////////////////////////////////////////////////////////////////////
+        // Blocks
+        ///////////////////////////////////////////////////////////////////////////////////////
+        template <>
+        EAction TStrategy<TKeyBlock, TMemRecBlock>::SelectAction() {
+            using TStrategyBalance = ::NKikimr::NHullComp::TStrategyBalance<TKeyBlock, TMemRecBlock>;
+            using TStrategyPromoteSsts = ::NKikimr::NHullComp::TStrategyPromoteSsts<TKeyBlock, TMemRecBlock>;
+
+            EAction action = ActNothing;
+
+            // try to promote ssts on higher levels w/o merging
+            action = TStrategyPromoteSsts(HullCtx, Params.Boundaries, LevelSnap, Task, Yield).Select();
+            if (action != ActNothing) {
+                return action;
+            }
+
+            // compact explicitly defined SST's, if set
+            action = TStrategyExplicit(HullCtx, Params, LevelSnap, Task, Yield).Select();
+            if (action != ActNothing) {
+                return action;
+            }
+
+            // try to find what to compact based on levels balance
+            action = TStrategyBalance(HullCtx, Params, LevelSnap, Task, Ranks, Yield).Select();
+            if (action != ActNothing) {
+                return action;
+            }
+
+            return action;
+        }
+
+        ///////////////////////////////////////////////////////////////////////////////////////
+        // Barriers
+        ///////////////////////////////////////////////////////////////////////////////////////
+        template <>
+        EAction TStrategy<TKeyBarrier, TMemRecBarrier>::SelectAction() {
+            using TStrategyBalance = ::NKikimr::NHullComp::TStrategyBalance<TKeyBarrier, TMemRecBarrier>;
+            using TStrategyPromoteSsts = ::NKikimr::NHullComp::TStrategyPromoteSsts<TKeyBarrier, TMemRecBarrier>;
+
+            EAction action = ActNothing;
+
+            // try to promote ssts on higher levels w/o merging
+            action = TStrategyPromoteSsts(HullCtx, Params.Boundaries, LevelSnap, Task, Yield).Select();
+            if (action != ActNothing) {
+                return action;
+            }
+
+            // compact explicitly defined SST's, if set
+            action = TStrategyExplicit(HullCtx, Params, LevelSnap, Task, Yield).Select();
+            if (action != ActNothing) {
+                return action;
+            }
+
+            // try to find what to compact based on levels balance
+            action = TStrategyBalance(HullCtx, Params, LevelSnap, Task, Ranks, Yield).Select();
+            if (action != ActNothing) {
+                return action;
+            }
+
+            return action;
+        }
+
+    } // NHullComp
+} // NKikimr

@@ -1,6 +1,8 @@
 YQL_LIBRARY()
 
 PEERDIR(
+    contrib/ydb/library/yql/providers/pq/provider
+
     library/cpp/threading/future
     library/cpp/yson/node
     library/cpp/yt/misc

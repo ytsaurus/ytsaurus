@@ -1,0 +1,22 @@
+LIBRARY()
+    SRCS(
+        defs.h
+        group_state.cpp
+        group_state.h
+        group_state_barrier.cpp
+        group_state_barrier.h
+        mirror3dc_repair.cpp
+        syncer.cpp
+        syncer.h
+    )
+
+    PEERDIR(
+        library/cpp/monlib/dynamic_counters
+        contrib/ydb/core/base
+        contrib/ydb/core/blobstorage/bridge
+        contrib/ydb/core/blobstorage/groupinfo
+        contrib/ydb/core/blobstorage/vdisk/common
+        contrib/ydb/core/control/lib
+        contrib/ydb/library/actors/core
+    )
+END()

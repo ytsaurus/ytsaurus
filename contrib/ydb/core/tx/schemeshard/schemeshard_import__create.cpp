@@ -1,0 +1,2598 @@
+#include "schemeshard_audit_log.h"
+#include "schemeshard_impl.h"
+#include "schemeshard_import.h"
+#include "schemeshard_import_flow_proposals.h"
+#include "schemeshard_import_getters.h"
+#include "schemeshard_import_kesus_restorer.h"
+#include "schemeshard_import_helpers.h"
+#include "schemeshard_import_scheme_query_executor.h"
+#include "schemeshard_xxport__helpers.h"
+#include "schemeshard_xxport__tx_base.h"
+
+#include <contrib/ydb/core/base/auth.h>
+#include <contrib/ydb/core/base/table_index.h>
+#include <contrib/ydb/public/api/protos/ydb_import.pb.h>
+#include <contrib/ydb/public/api/protos/ydb_issue_message.pb.h>
+#include <contrib/ydb/public/api/protos/ydb_status_codes.pb.h>
+#include <contrib/ydb/public/lib/ydb_cli/dump/files/files.h>
+#include <contrib/ydb/public/lib/ydb_cli/dump/util/compatibility/compatibility.h>
+#include <contrib/ydb/public/lib/ydb_cli/dump/util/external_data_source_utils.h>
+#include <contrib/ydb/public/lib/ydb_cli/dump/util/external_table_utils.h>
+#include <contrib/ydb/public/lib/ydb_cli/dump/util/replication_utils.h>
+#include <contrib/ydb/public/lib/ydb_cli/dump/util/view_utils.h>
+
+#include <contrib/ydb/core/tx/schemeshard/index/index_build_info.h>
+#include <contrib/ydb/core/tx/schemeshard/schemeshard_path_describer.h>
+#include <contrib/ydb/core/ydb_convert/table_description.h>
+#include <contrib/ydb/core/ydb_convert/ydb_convert.h>
+
+#include <contrib/ydb/core/backup/common/feature_flags.h>
+
+#include <util/generic/algorithm.h>
+#include <util/generic/maybe.h>
+#include <util/generic/ptr.h>
+#include <util/generic/xrange.h>
+#include <util/string/builder.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::IMPORT
+
+namespace NKikimr {
+namespace NSchemeShard {
+
+using namespace NTabletFlatExecutor;
+
+void TSchemeShard::EraseEncryptionKey(NIceDb::TNiceDb& db, TImportInfo& importInfo) {
+    if (importInfo.EraseEncryptionKey()) {
+        PersistImportSettings(db, importInfo);
+    }
+}
+
+namespace {
+
+using TItem = TImportInfo::TItem;
+using EState = TImportInfo::EState;
+
+template <typename T>
+concept HasIndexPopulationMode = requires(const T& t) {
+    { t.index_population_mode() } -> std::same_as<Ydb::Import::ImportFromS3Settings::IndexPopulationMode>;
+};
+
+bool PrepareNextBuildableIndex(TSchemeShard* ss, TItem& item) {
+    if (!item.Table || !item.DstPathId) {
+        return false;
+    }
+
+    const TPath tablePath = TPath::Init(item.DstPathId, ss);
+    if (!tablePath.IsResolved()) {
+        return false;
+    }
+
+    while (item.NextIndexIdx < item.Table->indexes_size()) {
+        const auto& index = item.Table->indexes(item.NextIndexIdx);
+        if (NTableIndex::IsLocalTableIndex(index.type_case())) {
+            ++item.NextIndexIdx;
+            continue;
+        }
+
+        const auto indexPath = tablePath.Child(index.name());
+        if (indexPath.IsResolved() && !indexPath.IsDeleted()) {
+            // Already materialized or built.
+            ++item.NextIndexIdx;
+            continue;
+        }
+
+        return true;
+    }
+
+    return false;
+}
+
+THashMap<EState, int> CountItemsByState(const TVector<TItem>& items) {
+    THashMap<EState, int> counter;
+    for (const auto& item : items) {
+        counter[item.State]++;
+    }
+    return counter;
+}
+
+bool AllDone(const THashMap<EState, int>& stateCounts) {
+    return AllOf(stateCounts, [](const auto& stateCount) { return stateCount.first == EState::Done; });
+}
+
+bool AllDoneOrWaiting(const THashMap<EState, int>& stateCounts) {
+    return AllOf(stateCounts, [](const auto& stateCount) {
+        return stateCount.first == EState::Done
+            || stateCount.first == EState::Waiting;
+    });
+}
+
+// the item is to be created by query, i.e. it is not a table
+bool IsCreatedByQuery(const TItem& item) {
+    return !item.CreationQuery.empty();
+}
+
+bool IsColumnTable(const TItem& item) {
+    return item.Table && item.Table->store_type() == Ydb::Table::STORE_TYPE_COLUMN;
+}
+
+bool IsCreateViewQuery(const TString& query) {
+    return query.Contains("CREATE VIEW");
+}
+
+bool IsCreateReplicationQuery(const TString& query) {
+    return query.Contains("CREATE ASYNC REPLICATION");
+}
+
+bool IsCreateTransferQuery(const TString& query) {
+    return query.Contains("CREATE TRANSFER");
+}
+
+bool IsCreateExternalDataSourceQuery(const TString& query) {
+    return query.Contains("CREATE EXTERNAL DATA SOURCE");
+}
+
+bool IsCreateExternalTableQuery(const TString& query) {
+    return query.Contains("CREATE EXTERNAL TABLE");
+}
+
+bool RewriteCreateQuery(
+    TString& query,
+    const TString& dbRestoreRoot,
+    const TString& dbPath,
+    NYql::TIssues& issues)
+{
+    if (IsCreateViewQuery(query)) {
+        return NYdb::NDump::RewriteCreateViewQuery(query, dbRestoreRoot, true, dbPath, issues);
+    } else if (IsCreateReplicationQuery(query)) {
+        return NYdb::NDump::RewriteCreateAsyncReplicationQuery(query, dbRestoreRoot, dbPath, issues);
+    } else if (IsCreateTransferQuery(query)) {
+        return NYdb::NDump::RewriteCreateTransferQuery(query, dbRestoreRoot, dbPath, issues);
+    } else if (IsCreateExternalDataSourceQuery(query)) {
+        return NYdb::NDump::RewriteCreateExternalDataSourceQuery(query, dbRestoreRoot, dbPath, issues);
+    } else if (IsCreateExternalTableQuery(query)) {
+        return NYdb::NDump::RewriteCreateExternalTableQuery(query, dbRestoreRoot, dbPath, issues);
+    }
+
+    issues.AddIssue(TStringBuilder() << "unsupported create query: " << query);
+    return false;
+}
+
+TString GetDatabase(TSchemeShard& ss) {
+    return CanonizePath(ss.RootPathElements);
+}
+
+bool ShouldDelayObjectCreationOnError(
+    NKikimrSchemeOp::EOperationType operationType,
+    NKikimrScheme::EStatus status)
+{
+    switch (operationType) {
+        case NKikimrSchemeOp::EOperationType::ESchemeOpCreateTransfer:
+            return status == NKikimrScheme::StatusNotAvailable;
+        case NKikimrSchemeOp::EOperationType::ESchemeOpCreateExternalTable:
+        case NKikimrSchemeOp::EOperationType::ESchemeOpCreateColumnTable:
+            return IsIn({
+                NKikimrScheme::StatusPathDoesNotExist,
+                NKikimrScheme::StatusSchemeError,
+            }, status);
+        default:
+            return false;
+    }
+}
+
+}
+
+bool ValidateImportDstPath(const TString& dstPath, TSchemeShard* ss, TString& explain) {
+    const TPath path = TPath::Resolve(dstPath, ss);
+    TPath::TChecker checks = path.Check();
+    checks
+        .IsAtLocalSchemeShard()
+        .HasResolvedPrefix()
+        .FailOnRestrictedCreateInTempZone();
+
+    if (path.IsResolved()) {
+        if (!path.IsDeleted() && path.IsWaitingImportReplica()) {
+            checks
+                .NotUnderDeleting()
+                .NotUnderOperation();
+        } else if (path->IsSysView()) {
+            checks
+                .IsResolved()
+                .NotDeleted()
+                .NotUnderDeleting();
+        } else {
+            checks
+                .IsResolved()
+                .IsDeleted();
+        }
+    } else {
+        checks
+            .NotEmpty()
+            .NotResolved();
+    }
+
+    if (checks) {
+        checks
+            //NOTE: using TSystemUsers::Metadata() here allows restoration of paths with system-reserved names/prefixes.
+            // Reason is, that these names aren't being created anew but were legitimate elsewhere or
+            // at some other point in time, blocking them now would create unnecessary problems.
+            .IsValidLeafName(&NACLib::TSystemUsers::Metadata())
+            .DepthLimit()
+            .PathsLimit();
+
+        if (path.Parent().IsResolved()) {
+            checks.DirChildrenLimit();
+        }
+    }
+
+    if (!checks) {
+        explain = checks.GetError();
+        return false;
+    }
+    return true;
+}
+
+struct TSchemeShard::TImport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
+    TEvImport::TEvCreateImportRequest::TPtr Request;
+    bool Progress;
+
+    explicit TTxCreate(TSelf* self, TEvImport::TEvCreateImportRequest::TPtr& ev)
+        : TXxport::TTxBase(self)
+        , Request(ev)
+        , Progress(false)
+    {
+    }
+
+    TTxType GetTxType() const override {
+        return TXTYPE_CREATE_IMPORT;
+    }
+
+    bool DoExecute(TTransactionContext& txc, const TActorContext&) override {
+        const auto& request = Request->Get()->Record;
+
+        YDB_LOG_DEBUG("TImport::TTxCreate: DoExecute");
+        YDB_LOG_TRACE("Message",
+            {"message", request.ShortDebugString()},
+        );
+
+        auto response = MakeHolder<TEvImport::TEvCreateImportResponse>(request.GetTxId());
+
+        const ui64 id = request.GetTxId();
+        if (Self->Imports.contains(id)) {
+            return Reply(
+                std::move(response),
+                Ydb::StatusIds::ALREADY_EXISTS,
+                TStringBuilder() << "Import with id '" << id << "' already exists"
+            );
+        }
+
+        const TString& uid = GetUid(request.GetRequest().GetOperationParams());
+        if (uid) {
+            if (auto it = Self->ImportsByUid.find(uid); it != Self->ImportsByUid.end()) {
+                if (IsSameDomain(it->second, request.GetDatabaseName())) {
+                    Self->FromXxportInfo(*response->Record.MutableResponse()->MutableEntry(), *it->second);
+                    return Reply(std::move(response));
+                } else {
+                    return Reply(
+                        std::move(response),
+                        Ydb::StatusIds::ALREADY_EXISTS,
+                        TStringBuilder() << "Import with uid '" << uid << "' already exists"
+                    );
+                }
+            }
+        }
+
+        const TPath domainPath = TPath::Resolve(request.GetDatabaseName(), Self);
+        if (domainPath.IsResolved() && Self->IsDatabaseFreezeBlocking(domainPath.Base()->PathId)) {
+            return Reply(std::move(response), Ydb::StatusIds::PRECONDITION_FAILED, "Database is frozen for imports");
+        }
+        {
+            TPath::TChecker checks = domainPath.Check();
+            checks
+                .IsResolved()
+                .NotDeleted()
+                .NotUnderDeleting()
+                .IsCommonSensePath()
+                .IsLikeDirectory();
+
+            if (!checks) {
+                return Reply(std::move(response), Ydb::StatusIds::BAD_REQUEST, checks.GetError());
+            }
+
+            if (!request.HasUserSID() || !Self->SystemBackupSIDs.contains(request.GetUserSID())) {
+                checks.ImportsLimit();
+            }
+
+            if (!checks) {
+                return Reply(std::move(response), Ydb::StatusIds::PRECONDITION_FAILED, checks.GetError());
+            }
+        }
+
+        TImportInfo::TPtr importInfo = nullptr;
+        TImportInfo::EState initialState = TImportInfo::EState::Waiting;
+
+        auto validateIndexPopulationMode = [&]<typename TSettings>(const TSettings& settings) -> bool {
+            if constexpr (HasIndexPopulationMode<TSettings>) {
+                if (!AppData()->FeatureFlags.GetEnableIndexMaterialization()) {
+                    switch (settings.index_population_mode()) {
+                    case Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT:
+                    case Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_AUTO:
+                        return Reply(
+                            std::move(response),
+                            Ydb::StatusIds::PRECONDITION_FAILED,
+                            "Index materialization is not enabled"
+                        );
+                    default:
+                        break;
+                    }
+                }
+            }
+            return false;
+        };
+
+        switch (request.GetRequest().GetSettingsCase()) {
+        case NKikimrImport::TCreateImportRequest::kImportFromS3Settings:
+            {
+                auto settings = request.GetRequest().GetImportFromS3Settings();
+                if (!settings.scheme()) {
+                    settings.set_scheme(Ydb::Import::ImportFromS3Settings::HTTPS);
+                }
+
+                if (!settings.source_prefix().empty() && NBackup::IsExportFilteringEnabled(*AppData())) {
+                    initialState = TImportInfo::EState::DownloadExportMetadata;
+                }
+
+                if (validateIndexPopulationMode(settings)) {
+                    return true;
+                }
+
+                importInfo = new TImportInfo(id, uid, TImportInfo::EKind::S3, settings, domainPath.Base()->PathId, request.GetPeerName());
+
+                if (request.HasUserSID()) {
+                    importInfo->UserSID = request.GetUserSID();
+                }
+
+                TString explain;
+                if (!FillItems(*importInfo, settings, explain)) {
+                    return Reply(std::move(response), Ydb::StatusIds::BAD_REQUEST, explain);
+                }
+            }
+            break;
+
+        case NKikimrImport::TCreateImportRequest::kImportFromFsSettings:
+            {
+                if (!AppData()->FeatureFlags.GetEnableFsBackups()) {
+                    return Reply(std::move(response), Ydb::StatusIds::UNSUPPORTED, "The feature flag \"EnableFsBackups\" is disabled. The operation cannot be performed.");
+                }
+
+                if (NBackup::IsExportFilteringEnabled(*AppData())) {
+                    initialState = TImportInfo::EState::DownloadExportMetadata;
+                }
+
+                const auto& settings = request.GetRequest().GetImportFromFsSettings();
+
+                if (validateIndexPopulationMode(settings)) {
+                    return true;
+                }
+
+                importInfo = new TImportInfo(id, uid, TImportInfo::EKind::FS, settings, domainPath.Base()->PathId, request.GetPeerName());
+
+                if (request.HasUserSID()) {
+                    importInfo->UserSID = request.GetUserSID();
+                }
+
+                TString explain;
+                if (!FillItems(*importInfo, settings, explain)) {
+                    return Reply(std::move(response), Ydb::StatusIds::BAD_REQUEST, explain);
+                }
+            }
+            break;
+
+        default:
+            Y_DEBUG_ABORT("Unknown import kind");
+        }
+
+        Y_ABORT_UNLESS(importInfo != nullptr);
+
+        importInfo->SanitizedToken = request.GetSanitizedToken();
+        importInfo->CanRestoreRateLimiterMetering = request.GetCanRestoreRateLimiterMetering();
+
+        NIceDb::TNiceDb db(txc.DB);
+        Self->PersistCreateImport(db, *importInfo);
+
+        importInfo->State = initialState;
+        importInfo->StartTime = TAppData::TimeProvider->Now();
+        Self->PersistImportState(db, *importInfo);
+
+        Self->AddImport(importInfo);
+        Self->FromXxportInfo(*response->Record.MutableResponse()->MutableEntry(), *importInfo);
+
+        Progress = true;
+        return Reply(std::move(response));
+    }
+
+    void DoComplete(const TActorContext& ctx) override {
+        YDB_LOG_DEBUG("TImport::TTxCreate: DoComplete");
+
+        if (Progress) {
+            const ui64 id = Request->Get()->Record.GetTxId();
+            Self->Execute(Self->CreateTxProgressImport(id), ctx);
+        }
+    }
+
+private:
+    bool Reply(
+        THolder<TEvImport::TEvCreateImportResponse> response,
+        const Ydb::StatusIds::StatusCode status = Ydb::StatusIds::SUCCESS,
+        const TString& errorMessage = TString()
+    ) {
+        YDB_LOG_DEBUG("TImport::TTxCreate: Reply",
+            {"status", status},
+            {"error", errorMessage},
+        );
+        YDB_LOG_TRACE("Message",
+            {"message", response->Record.ShortDebugString()},
+        );
+
+        auto& entry = *response->Record.MutableResponse()->MutableEntry();
+        entry.SetStatus(status);
+        if (errorMessage) {
+            AddIssue(entry, errorMessage);
+        }
+
+        AuditLogImportStart(Request->Get()->Record, response->Record, Self);
+
+        Send(Request->Sender, std::move(response), 0, Request->Cookie);
+
+        return true;
+    }
+
+    // Common helper to validate destination path
+    bool ValidateAndAddDestinationPath(const TString& dstPath, THashSet<TString>& dstPaths, TString& explain) {
+        if (dstPath) {
+            if (!dstPaths.insert(NBackup::NormalizeItemPath(dstPath)).second) {
+                explain = TStringBuilder() << "Duplicate destination_path: " << dstPath;
+                return false;
+            }
+
+            if (!ValidateImportDstPath(dstPath, Self, explain)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // S3-FS-specific FillItems
+    template <typename TSettings>
+    bool FillItems(TImportInfo& importInfo, const TSettings& settings, TString& explain) {
+        THashSet<TString> dstPaths;
+
+        if (!importInfo.CompileExcludeRegexps(explain)) {
+            return false;
+        }
+
+        importInfo.Items.reserve(settings.items().size());
+        for (ui32 itemIdx : xrange(settings.items().size())) {
+            const TString& dstPath = settings.items(itemIdx).destination_path();
+
+            if (!ValidateAndAddDestinationPath(dstPath, dstPaths, explain)) {
+                return false;
+            }
+
+            if (!dstPath && importInfo.GetSource().empty()) {
+                // Can not take path from schema mapping
+                explain = "No common source prefix and item destination path set";
+                return false;
+            }
+
+            if (!importInfo.IsExcludedFromImport(dstPath)) {
+                auto& item = importInfo.Items.emplace_back(dstPath);
+                item.SrcPrefix = NBackup::NormalizeExportPrefix(GetItemSource(settings, itemIdx));
+                item.SrcPath = NBackup::NormalizeItemPath(GetItemSourcePathDb(settings, itemIdx));
+            }
+        }
+
+        if (settings.items().size() && importInfo.Items.empty()) {
+            explain = TStringBuilder() << "no items to import";
+            return false;
+        }
+
+        return true;
+    }
+
+}; // TTxCreate
+
+struct TSchemeShard::TImport::TTxProgress: public TSchemeShard::TXxport::TTxBase {
+    using EState = TImportInfo::EState;
+    using ESubState = TImportInfo::TItem::ESubState;
+
+    static constexpr ui32 IssuesSizeLimit = 2 * 1024;
+
+    ui64 Id;
+    TMaybe<ui32> ItemIdx;
+    TEvPrivate::TEvImportSchemeReady::TPtr SchemeResult = nullptr;
+    TEvPrivate::TEvImportSchemaMappingReady::TPtr SchemaMappingResult = nullptr;
+    TEvPrivate::TEvImportSchemeQueryResult::TPtr SchemeQueryResult = nullptr;
+    TEvPrivate::TEvImportKesusResult::TPtr KesusResult = nullptr;
+    TEvTxAllocatorClient::TEvAllocateResult::TPtr AllocateResult = nullptr;
+    TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr ModifyResult = nullptr;
+    TEvIndexBuilder::TEvCreateResponse::TPtr CreateIndexResult = nullptr;
+    TTxId CompletedTxId = InvalidTxId;
+    TVector<std::pair<ui64, ui32>> KesusRestorersToStart;
+
+    explicit TTxProgress(TSelf* self, ui64 id, const TMaybe<ui32>& itemIdx)
+        : TXxport::TTxBase(self)
+        , Id(id)
+        , ItemIdx(itemIdx)
+    {
+    }
+
+    explicit TTxProgress(TSelf* self, TEvPrivate::TEvImportSchemeReady::TPtr& ev)
+        : TXxport::TTxBase(self)
+        , SchemeResult(ev)
+    {
+    }
+
+    explicit TTxProgress(TSelf* self, TEvPrivate::TEvImportSchemaMappingReady::TPtr& ev)
+        : TXxport::TTxBase(self)
+        , Id(ev->Get()->ImportId)
+        , SchemaMappingResult(ev)
+    {
+    }
+
+    explicit TTxProgress(TSelf* self, TEvPrivate::TEvImportSchemeQueryResult::TPtr& ev)
+        : TXxport::TTxBase(self)
+        , SchemeQueryResult(ev)
+    {
+    }
+
+    explicit TTxProgress(TSelf* self, TEvPrivate::TEvImportKesusResult::TPtr& ev)
+        : TXxport::TTxBase(self)
+        , KesusResult(ev)
+    {
+    }
+
+    explicit TTxProgress(TSelf* self, TEvTxAllocatorClient::TEvAllocateResult::TPtr& ev)
+        : TXxport::TTxBase(self)
+        , AllocateResult(ev)
+    {
+    }
+
+    explicit TTxProgress(TSelf* self, TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& ev)
+        : TXxport::TTxBase(self)
+        , ModifyResult(ev)
+    {
+    }
+
+    explicit TTxProgress(TSelf* self, TEvIndexBuilder::TEvCreateResponse::TPtr& ev)
+        : TXxport::TTxBase(self)
+        , CreateIndexResult(ev)
+    {
+    }
+
+    explicit TTxProgress(TSelf* self, TTxId completedTxId)
+        : TXxport::TTxBase(self)
+        , CompletedTxId(completedTxId)
+    {
+    }
+
+    TTxType GetTxType() const override {
+        return TXTYPE_IMPORT_PROGRESS;
+    }
+
+    bool DoExecute(TTransactionContext& txc, const TActorContext& ctx) override {
+        YDB_LOG_DEBUG("TImport::TTxProgress: DoExecute");
+
+        if (SchemeResult) {
+            OnSchemeResult(txc, ctx);
+        } else if (SchemaMappingResult) {
+            OnSchemaMappingResult(txc, ctx);
+        } else if (SchemeQueryResult) {
+            OnSchemeQueryPreparation(txc, ctx);
+        } else if (KesusResult) {
+            OnKesusResult(txc, ctx);
+        } else if (AllocateResult) {
+            OnAllocateResult(txc, ctx);
+        } else if (ModifyResult) {
+            OnModifyResult(txc, ctx);
+        } else if (CreateIndexResult) {
+            OnCreateIndexResult(txc, ctx);
+        } else if (CompletedTxId) {
+            OnNotifyResult(txc, ctx);
+        } else {
+            Resume(txc, ctx);
+        }
+
+        return true;
+    }
+
+    void DoComplete(const TActorContext& ctx) override {
+        YDB_LOG_DEBUG("TImport::TTxProgress: DoComplete");
+        // The helper may mutate Kesus immediately. Start only after its destination and
+        // immutable input have been committed to SchemeShard's database.
+        for (const auto& [id, itemIdx] : KesusRestorersToStart) {
+            const auto it = Self->Imports.find(id);
+            if (it == Self->Imports.end() || it->second->State != EState::Waiting) {
+                continue;
+            }
+            auto& importInfo = *it->second;
+            auto& item = importInfo.Items.at(itemIdx);
+            if (item.State != EState::CreateSchemeObject || item.KesusRestorer) {
+                continue;
+            }
+            const ui32 retries = std::visit([](const auto& settings) {
+                return settings.number_of_retries();
+            }, importInfo.Settings);
+            item.KesusRestorer = ctx.Register(CreateKesusRestorer(
+                Self->SelfId(), id, itemIdx, item.DstPathId,
+                *item.Kesus, retries));
+            Self->RunningImportKesusRestorers.emplace(item.KesusRestorer);
+        }
+    }
+
+private:
+    bool CreateKesus(TImportInfo& importInfo, ui32 itemIdx, TTxId txId, TString& error) {
+        auto& item = importInfo.Items.at(itemIdx);
+        Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
+        item.SubState = ESubState::Proposed;
+        auto propose = CreateKesusPropose(Self, txId, importInfo, itemIdx, error);
+        if (!propose) {
+            return false;
+        }
+        Send(Self->SelfId(), std::move(propose));
+        return true;
+    }
+
+    void StartKesusRestore(NIceDb::TNiceDb& db, TImportInfo::TPtr importInfo, ui32 itemIdx) {
+        auto& item = importInfo->Items.at(itemIdx);
+        if (!item.Kesus || !item.Kesus->has_node()) {
+            return CancelAndPersist(db, importInfo, itemIdx, "Missing persisted coordination node contents", "invalid Kesus import state");
+        }
+        item.WaitTxId = InvalidTxId;
+        // No scheme transaction allocation is pending while the helper restores contents.
+        item.SubState = ESubState::Proposed;
+        Self->PersistImportItemState(db, *importInfo, itemIdx);
+        if (!item.KesusRestorer) {
+            KesusRestorersToStart.emplace_back(importInfo->Id, itemIdx);
+        }
+    }
+
+    void OnKesusResult(TTransactionContext& txc, const TActorContext& ctx) {
+        const auto& message = *KesusResult->Get();
+        const auto it = Self->Imports.find(message.ImportId);
+        if (it == Self->Imports.end() || it->second->State != EState::Waiting
+            || message.ItemIdx >= it->second->Items.size())
+        {
+            return;
+        }
+        auto importInfo = it->second;
+        auto& item = importInfo->Items.at(message.ItemIdx);
+        if (item.State != EState::CreateSchemeObject || item.KesusRestorer != KesusResult->Sender) {
+            return;
+        }
+        Self->RunningImportKesusRestorers.erase(std::exchange(item.KesusRestorer, {}));
+        NIceDb::TNiceDb db(txc.DB);
+        if (!message.Success) {
+            return CancelAndPersist(db, importInfo, message.ItemIdx, message.Error, "cannot restore coordination node contents");
+        }
+        item.State = EState::Done;
+        Self->PersistImportItemState(db, *importInfo, message.ItemIdx);
+        const auto stateCounts = CountItemsByState(importInfo->Items);
+        if (AllDone(stateCounts)) {
+            importInfo->State = EState::Done;
+            importInfo->EndTime = TAppData::TimeProvider->Now();
+        } else if (AllDoneOrWaiting(stateCounts)) {
+            RetrySchemeObjectsCreation(*importInfo, db, ctx);
+        }
+        Self->PersistImportState(db, *importInfo);
+        SendNotificationsIfFinished(importInfo);
+        if (importInfo->IsFinished()) {
+            Self->EraseEncryptionKey(db, *importInfo);
+            AuditLogImportEnd(*importInfo.Get(), Self);
+        }
+    }
+
+    void GetScheme(TImportInfo::TPtr importInfo, ui32 itemIdx, const TActorContext& ctx) {
+        Y_ABORT_UNLESS(itemIdx < importInfo->Items.size());
+        auto& item = importInfo->Items.at(itemIdx);
+
+        YDB_LOG_INFO("TImport::TTxProgress: Get scheme",
+            {"info", importInfo->ToString()},
+            {"item", item.ToString(itemIdx)},
+        );
+
+        item.SchemeGetter = ctx.RegisterWithSameMailbox(CreateSchemeGetter(Self->SelfId(), importInfo, itemIdx, item.ExportItemIV));
+        Self->RunningImportSchemeGetters.emplace(item.SchemeGetter);
+    }
+
+    void GetSchemaMapping(TImportInfo::TPtr importInfo, const TActorContext& ctx) {
+        YDB_LOG_INFO("TImport::TTxProgress: Download schema mapping",
+            {"info", importInfo->ToString()},
+        );
+
+        importInfo->SchemaMappingGetter = ctx.RegisterWithSameMailbox(CreateSchemaMappingGetter(Self->SelfId(), importInfo));
+        Self->RunningImportSchemeGetters.emplace(importInfo->SchemaMappingGetter);
+    }
+
+    void DropPlaceholder(TImportInfo& importInfo, ui32 itemIdx, TTxId txId, NIceDb::TNiceDb& db) {
+        auto& item = importInfo.Items.at(itemIdx);
+        Y_ABORT_UNLESS(item.ReplicationConfig);
+        const auto path = TPath::Init(item.DstPathId, Self);
+        if (!path.IsResolved() || path.IsDeleted()) {
+            // The drop may have committed before its reply was persisted.
+            item.State = EState::CreateSchemeObject;
+            Self->PersistImportItemState(db, importInfo, itemIdx);
+            CreateTable(importInfo, itemIdx, txId);
+            return;
+        }
+
+        auto propose = MakeModifySchemeTransaction(Self, txId, importInfo);
+        auto& tx = *propose->Record.AddTransaction();
+        tx.SetWorkingDir(path.Parent().PathString());
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpDropTable);
+        tx.SetInternal(true);
+        tx.MutableDrop()->SetName(path.LeafName());
+        tx.MutableDrop()->SetId(item.DstPathId.LocalPathId);
+        item.SubState = ESubState::Proposed;
+        Send(Self->SelfId(), std::move(propose));
+    }
+
+    // An index of such a type built from the restored data may differ from the source one
+    // (clustering, fulltext segment compaction), so its impl table stays importing and the
+    // replication refuses to attach it.
+    static bool IsBuiltIndexType(NKikimrSchemeOp::EIndexType type) {
+        switch (type) {
+        case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
+        case NKikimrSchemeOp::EIndexTypeGlobalHnsw:
+        case NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain:
+        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact:
+        case NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance:
+        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance:
+        case NKikimrSchemeOp::EIndexTypeGlobalJson:
+        case NKikimrSchemeOp::EIndexTypeGlobalJsonCompact:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    // Tables that are marked as imported together with the item's table. An impl table is marked
+    // together with its whole index, and the index impl tables are marked by the base table item
+    // only: an impl table alter creates a new index version, and the index schema version must match
+    // every impl table version, so they are all altered in one transaction.
+    TVector<TPathId> GetImportItemTablePaths(const TImportInfo& importInfo, ui32 itemIdx) const {
+        const auto& item = importInfo.Items.at(itemIdx);
+        const auto path = TPath::Init(item.DstPathId, Self);
+
+        if (path.Parent().IsTableIndex()) {
+            return {};
+        }
+
+        // An index restored from the dump was created together with its table, while one built from
+        // the restored data was created by the builder in a separate transaction.
+        const auto tableCreateTxId = path.Base()->CreateTxId;
+
+        TVector<TPathId> result{item.DstPathId};
+        for (const auto& [name, indexId] : path.Base()->GetChildren()) {
+            const auto index = TPath::Init(indexId, Self);
+            if (index.IsDeleted() || !index.IsTableIndex({}, false)) {
+                continue;
+            }
+            const auto& indexInfo = Self->Indexes.at(index.Base()->PathId);
+            if (!NTableIndex::HasReplicatedImplTables(indexInfo->Type)) {
+                continue;
+            }
+            const bool builtInImport = index.Base()->CreateTxId != tableCreateTxId;
+            if (IsBuiltIndexType(indexInfo->Type) && builtInImport) {
+                // Its impl tables stay importing, so the replication refuses to attach the index.
+                continue;
+            }
+            for (const auto& implTable : NTableIndex::GetImplTables(indexInfo->Type, indexInfo->IndexKeys)) {
+                const auto impl = index.Child(TString{implTable});
+                if (!impl.IsResolved() || impl.IsDeleted() || !Self->Tables.contains(impl.Base()->PathId)) {
+                    continue;
+                }
+                if (Self->Tables.at(impl.Base()->PathId)->IsAsyncReplica()) {
+                    result.push_back(impl.Base()->PathId);
+                }
+            }
+        }
+
+        return result;
+    }
+
+    TVector<TPathId> GetImportItemTablesToFinalize(const TImportInfo& importInfo, ui32 itemIdx) const {
+        TVector<TPathId> result;
+        for (const auto& pathId : GetImportItemTablePaths(importInfo, itemIdx)) {
+            if (!TPath::Init(pathId, Self).IsUnderOperation() &&
+                Self->Tables.at(pathId)->ReplicationConfig().GetImportState() == NKikimrSchemeOp::TTableReplicationConfig::IMPORTING) {
+                result.push_back(pathId);
+            }
+        }
+        return result;
+    }
+
+    static bool AreChildItemsDone(const TImportInfo& importInfo, const TImportInfo::TItem& item) {
+        return AllOf(item.ChildItems, [&](ui32 childIdx) {
+            return childIdx < importInfo.Items.size()
+                && importInfo.Items.at(childIdx).State == EState::Done;
+        });
+    }
+
+    void FinishFinalizeImport(TImportInfo& importInfo, ui32 itemIdx, NIceDb::TNiceDb& db) {
+        auto& item = importInfo.Items.at(itemIdx);
+        if (item.ReplicationConfig) {
+            item.ReplicationConfig->SetImportState(NKikimrSchemeOp::TTableReplicationConfig::IMPORTED);
+        }
+        item.State = EState::Done;
+        Self->PersistImportItemState(db, importInfo, itemIdx);
+    }
+
+    // A child item has been imported, so its base table may be ready to finalize now.
+    void KickParentFinalize(TImportInfo& importInfo, ui32 itemIdx) {
+        for (ui32 parentIdx : xrange(importInfo.Items.size())) {
+            const auto& parent = importInfo.Items.at(parentIdx);
+            if (parentIdx == itemIdx || parent.State != EState::FinalizeImport
+                || parent.WaitTxId != InvalidTxId
+                || !AreChildItemsDone(importInfo, parent))
+            {
+                continue;
+            }
+            if (std::find(parent.ChildItems.begin(), parent.ChildItems.end(), itemIdx) != parent.ChildItems.end()) {
+                AllocateTxId(importInfo, parentIdx);
+            }
+        }
+    }
+
+    void FinalizeImport(TImportInfo& importInfo, ui32 itemIdx, TTxId txId) {
+        auto& item = importInfo.Items.at(itemIdx);
+        auto propose = MakeModifySchemeTransaction(Self, txId, importInfo);
+        for (const auto& pathId : GetImportItemTablesToFinalize(importInfo, itemIdx)) {
+            const auto& table = Self->Tables.at(pathId);
+            auto& tx = *propose->Record.AddTransaction();
+            tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
+            tx.SetInternal(true);
+            pathId.ToProto(tx.MutableAlterTable()->MutablePathId());
+            auto& config = *tx.MutableAlterTable()->MutableReplicationConfig();
+            config = table->ReplicationConfig();
+            config.SetImportState(NKikimrSchemeOp::TTableReplicationConfig::IMPORTED);
+        }
+        Y_ABORT_UNLESS(propose->Record.TransactionSize());
+        item.SubState = ESubState::Proposed;
+        Send(Self->SelfId(), std::move(propose));
+    }
+
+    void FinishImportItem(TImportInfo& importInfo, ui32 itemIdx) {
+        auto& item = importInfo.Items.at(itemIdx);
+        // An unspecified store type denotes a row table, just as in CreateTablePropose.
+        if (!item.Table || item.Table->store_type() == Ydb::Table::STORE_TYPE_COLUMN ||
+            !Self->Tables.at(item.DstPathId)->IsImportingReplica())
+        {
+            item.State = EState::Done;
+        } else if (TPath::Init(item.DstPathId, Self).Parent().IsTableIndex()) {
+            // Index impl tables are marked together with their base table: it waits for all of them.
+            item.State = EState::Done;
+        } else {
+            item.State = EState::FinalizeImport;
+            // The whole table is marked only when all its impl tables have been imported.
+            if (AreChildItemsDone(importInfo, item)) {
+                AllocateTxId(importInfo, itemIdx);
+            }
+        }
+    }
+
+    void CreateTable(TImportInfo& importInfo, ui32 itemIdx, TTxId txId) {
+        Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
+        auto& item = importInfo.Items.at(itemIdx);
+        Y_ABORT_UNLESS(item.Table);
+
+        item.SubState = ESubState::Proposed;
+
+        YDB_LOG_INFO("TImport::TTxProgress: CreateTable propose",
+            {"info", importInfo.ToString()},
+            {"item", item.ToString(itemIdx)},
+            {"txId", txId},
+        );
+
+        Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
+
+        auto propose = CreateTablePropose(Self, txId, importInfo, itemIdx);
+        Y_ABORT_UNLESS(propose);
+
+        Send(Self->SelfId(), std::move(propose));
+    }
+
+    void ProcessSysViewRestore(TTransactionContext& txc, TImportInfo::TPtr importInfo, ui32 itemIdx, const TActorContext& ctx) {
+        Y_ABORT_UNLESS(itemIdx < importInfo->Items.size());
+        auto& item = importInfo->Items.at(itemIdx);
+        Y_ABORT_UNLESS(item.SysView);
+
+        NIceDb::TNiceDb db(txc.DB);
+        NYql::TIssues issues;
+
+        YDB_LOG_INFO("TImport::TTxProgress: ProcessSysViewRestore",
+            {"info", importInfo->ToString()},
+            {"item", item.ToString(itemIdx)},
+        );
+
+        const auto ev = DescribePath(Self, ctx, item.DstPathName);
+        const auto& describeResult = ev->GetRecord();
+        const auto status = describeResult.GetStatus();
+
+        if (status == NKikimrScheme::StatusPathDoesNotExist) {
+            YDB_LOG_INFO("TImport::TTxProgress: ProcessSysViewRestore: system view does not exist",
+                {"item", item.ToString(itemIdx)},
+            );
+
+            item.State = EState::Done;
+            return;
+        } else if (status == NKikimrScheme::StatusSuccess) {
+            Ydb::Table::DescribeSystemViewResult describeSysViewResult;
+            Ydb::StatusIds_StatusCode status;
+            TString error;
+
+            const auto& pathDescription = describeResult.GetPathDescription();
+            if (!FillSysViewDescription(describeSysViewResult, pathDescription, status, error)) {
+                YDB_LOG_INFO("TImport::TTxProgress: ProcessSysViewRestore: path is not a system view",
+                    {"item", item.ToString(itemIdx)},
+                );
+
+                item.State = EState::Done;
+                return;
+            }
+
+            const auto compatibilityStatus = NYdb::NDump::CheckSysViewCompatibility(*item.SysView, describeSysViewResult);
+            if (!compatibilityStatus.IsSuccess()) {
+                YDB_LOG_ERROR("TImport::TTxProgress: ProcessSysViewRestore: system view compatibility check failed",
+                    {"item", item.ToString(itemIdx)},
+                );
+
+                return CancelAndPersist(db, importInfo, itemIdx, compatibilityStatus.GetIssues().ToString(),
+                    "sysview compatibility check failed");
+            } else {
+                if (item.Permissions.Empty()) {
+                    item.State = EState::Done;
+                    return;
+                } else {
+                    YDB_LOG_INFO("TImport::TTxProgress: ProcessSysViewRestore: needs to restore ACL",
+                        {"item", item.ToString(itemIdx)},
+                    );
+
+                    AllocateTxId(*importInfo, itemIdx);
+                    return;
+                }
+            }
+        } else {
+            issues.AddIssue(TStringBuilder() << "can't get path'" << item.DstPathName << "' description");
+            return CancelAndPersist(db, importInfo, itemIdx, issues.ToString(), "invalid describe path status");
+        }
+    }
+
+    bool ReplaceSysViewACL(TImportInfo& importInfo, ui32 itemIdx, TTxId txId, TString& error) {
+        Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
+        auto& item = importInfo.Items.at(itemIdx);
+        Y_ABORT_UNLESS(item.SysView);
+
+        item.SubState = ESubState::Proposed;
+
+        YDB_LOG_INFO("TImport::TTxProgress: RestoreSysViewPermissions propose",
+            {"info", importInfo.ToString()},
+            {"item", item.ToString(itemIdx)},
+            {"txId", txId},
+        );
+
+        Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
+
+        auto path = TPath::Resolve(item.DstPathName, Self);
+        Y_ABORT_UNLESS(path);
+
+        // Only restore permissions, don't create the system view itself
+        auto propose = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(ui64(txId), Self->TabletID());
+        auto& record = propose->Record;
+
+        auto& modifyScheme = *record.AddTransaction();
+        modifyScheme.SetWorkingDir(path.Parent().PathString());
+        modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpModifyACL);
+
+        auto& op = *modifyScheme.MutableModifyACL();
+        op.SetName(path.Base()->Name);
+
+        if (!FillACL(modifyScheme, item.Permissions, error)) {
+            return false;
+        }
+
+        if (AppData()->AlwaysSetSystemOwner || AppData()->FeatureFlags.GetEnableIdmPermissionsManagement()) {
+            op.SetNewOwner(BUILTIN_ACL_METADATA);
+        }
+
+        Send(Self->SelfId(), std::move(propose));
+        return true;
+    }
+
+    bool CreateTopic(TImportInfo& importInfo, ui32 itemIdx, TTxId txId, TString& error) {
+        Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
+        auto& item = importInfo.Items.at(itemIdx);
+
+        item.SubState = ESubState::Proposed;
+
+        YDB_LOG_INFO("TImport::TTxProgress: CreateTopic propose",
+            {"info", importInfo.ToString()},
+            {"item", item.ToString(itemIdx)},
+            {"txId", txId},
+        );
+
+        Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
+
+        auto propose = CreateTopicPropose(Self, txId, importInfo, itemIdx, error);
+        if (!propose) {
+            return false;
+        }
+
+        Send(Self->SelfId(), std::move(propose));
+        return true;
+    }
+
+    void ExecutePreparedQuery(TTransactionContext& txc, TImportInfo::TPtr importInfo, ui32 itemIdx, TTxId txId) {
+        Y_ABORT_UNLESS(itemIdx < importInfo->Items.size());
+        auto& item = importInfo->Items[itemIdx];
+
+        item.SubState = ESubState::Proposed;
+
+        YDB_LOG_INFO("TImport::TTxProgress: ExecutePreparedQuery",
+            {"info", importInfo->ToString()},
+            {"item", item.ToString(itemIdx)},
+            {"txId", txId},
+        );
+
+        Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
+
+        auto propose = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(ui64(txId), Self->TabletID());
+        auto& record = propose->Record;
+
+        auto& modifyScheme = *record.AddTransaction();
+        modifyScheme = *item.PreparedCreationQuery;
+        modifyScheme.SetInternal(true);
+
+        if (importInfo->UserSID) {
+            record.SetOwner(*importInfo->UserSID);
+        }
+        FillOwner(record, item.Permissions);
+
+        record.SetOwner(ChooseAppropriateOwner(record, AppData()));
+
+        if (TString error; !FillACL(modifyScheme, item.Permissions, error)) {
+            NIceDb::TNiceDb db(txc.DB);
+            return CancelAndPersist(db, importInfo, itemIdx, error, "cannot parse permissions");
+        }
+
+        Send(Self->SelfId(), std::move(propose));
+    }
+
+    void DelayObjectCreation(
+        TImportInfo::TPtr importInfo,
+        ui32 itemIdx,
+        NIceDb::TNiceDb& db,
+        const TString& error,
+        const TActorContext& ctx)
+    {
+        Y_ABORT_UNLESS(itemIdx < importInfo->Items.size());
+        auto& item = importInfo->Items.at(itemIdx);
+
+        YDB_LOG_DEBUG("TImport::TTxProgress: delay scheme object creation",
+            {"id", importInfo->Id},
+            {"itemIdx", itemIdx},
+        );
+
+        item.State = EState::Waiting;
+        Self->PersistImportItemState(db, *importInfo, itemIdx);
+
+        const auto stateCounts = CountItemsByState(importInfo->Items);
+        if (AllDoneOrWaiting(stateCounts)) {
+            if (stateCounts.at(EState::Waiting) == importInfo->WaitingSchemeObjects) {
+                // No progress has been made since the last scheme object creation retry.
+                return CancelAndPersist(db, importInfo, itemIdx, error, "scheme object creation failed, no progress");
+            }
+            RetrySchemeObjectsCreation(*importInfo, db, ctx);
+        }
+    }
+
+    void RetrySchemeObjectsCreation(TImportInfo& importInfo, NIceDb::TNiceDb& db, const TActorContext& ctx) {
+        const auto database = GetDatabase(*Self);
+        TVector<ui32> retriedItems;
+        for (ui32 itemIdx : xrange(importInfo.Items.size())) {
+            auto& item = importInfo.Items[itemIdx];
+            if (item.State != EState::Waiting || (!IsCreatedByQuery(item) && !IsColumnTable(item))) {
+                continue;
+            }
+            if (item.PreparedCreationQuery || IsColumnTable(item)) {
+                AllocateTxId(importInfo, itemIdx);
+            } else {
+                item.SchemeQueryExecutor = ctx.Register(CreateSchemeQueryExecutor(
+                    Self->SelfId(), importInfo.Id, itemIdx, item.CreationQuery, database
+                ));
+                Self->RunningImportSchemeQueryExecutors.emplace(item.SchemeQueryExecutor);
+            }
+
+            item.State = EState::CreateSchemeObject;
+            Self->PersistImportItemState(db, importInfo, itemIdx);
+
+            retriedItems.emplace_back(itemIdx);
+        }
+        if (!retriedItems.empty()) {
+            importInfo.WaitingSchemeObjects = std::ssize(retriedItems);
+            YDB_LOG_DEBUG("TImport::TTxProgress: retry scheme object creation",
+                {"id", importInfo.Id},
+                {"retriedItems", JoinSeq(", ", retriedItems)},
+            );
+        }
+    }
+
+    void TransferData(TImportInfo& importInfo, ui32 itemIdx, TTxId txId) {
+        Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
+        auto& item = importInfo.Items.at(itemIdx);
+
+        item.SubState = ESubState::Proposed;
+
+        YDB_LOG_INFO("TImport::TTxProgress: Restore propose",
+            {"info", importInfo.ToString()},
+            {"item", item.ToString(itemIdx)},
+            {"txId", txId},
+        );
+
+        Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
+        Send(Self->SelfId(), RestoreTableDataPropose(Self, txId, importInfo, itemIdx));
+    }
+
+    bool CancelTransferring(TImportInfo& importInfo, ui32 itemIdx) {
+        Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
+        const auto& item = importInfo.Items.at(itemIdx);
+
+        if (item.WaitTxId == InvalidTxId) {
+            if (item.SubState == ESubState::Proposed) {
+                importInfo.State = EState::Cancellation;
+            }
+
+            return false;
+        }
+
+        importInfo.State = EState::Cancellation;
+
+        YDB_LOG_INFO("TImport::TTxProgress: cancel restore's tx",
+            {"info", importInfo.ToString()},
+            {"item", item.ToString(itemIdx)},
+        );
+
+        Send(Self->SelfId(), CancelRestoreTableDataPropose(importInfo, item.WaitTxId), 0, importInfo.Id);
+        return true;
+    }
+
+    void BuildIndex(TImportInfo& importInfo, ui32 itemIdx, TTxId txId) {
+        Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
+        auto& item = importInfo.Items.at(itemIdx);
+
+        item.SubState = ESubState::Proposed;
+
+        YDB_LOG_INFO("TImport::TTxProgress: build index",
+            {"info", importInfo.ToString()},
+            {"item", item.ToString(itemIdx)},
+            {"txId", txId},
+        );
+
+        Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
+        Send(Self->SelfId(), BuildIndexPropose(Self, txId, importInfo, itemIdx, MakeIndexBuildUid(importInfo, itemIdx)));
+    }
+
+    bool CancelIndexBuilding(TImportInfo& importInfo, ui32 itemIdx) {
+        Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
+        const auto& item = importInfo.Items.at(itemIdx);
+
+        if (item.WaitTxId == InvalidTxId) {
+            if (item.SubState == ESubState::Proposed) {
+                importInfo.State = EState::Cancellation;
+            }
+
+            return false;
+        }
+
+        importInfo.State = EState::Cancellation;
+
+        YDB_LOG_INFO("TImport::TTxProgress: cancel index building",
+            {"info", importInfo.ToString()},
+            {"item", item.ToString(itemIdx)},
+        );
+
+        Send(Self->SelfId(), CancelIndexBuildPropose(Self, importInfo, item.WaitTxId), 0, importInfo.Id);
+        return true;
+    }
+
+    bool CreateChangefeed(TImportInfo& importInfo, ui32 itemIdx, TTxId txId, TString& error) {
+        Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
+        auto& item = importInfo.Items.at(itemIdx);
+        item.SubState = ESubState::Proposed;
+
+        YDB_LOG_INFO("TImport::TTxProgress: CreateChangefeed propose",
+            {"info", importInfo.ToString()},
+            {"item", item.ToString(itemIdx)},
+            {"txId", txId},
+        );
+
+        Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
+
+        auto propose = CreateChangefeedPropose(Self, txId, importInfo, item, error);
+        if (!propose) {
+            return false;
+        }
+
+        Send(Self->SelfId(), std::move(propose));
+        return true;
+    }
+
+    void CreateConsumers(TImportInfo& importInfo, ui32 itemIdx, TTxId txId) {
+        Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
+        auto& item = importInfo.Items.at(itemIdx);
+        item.SubState = ESubState::Proposed;
+
+        YDB_LOG_INFO("TImport::TTxProgress: CreateConsumers propose",
+            {"info", importInfo.ToString()},
+            {"item", item.ToString(itemIdx)},
+            {"txId", txId},
+        );
+
+        Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
+
+        Send(Self->SelfId(), CreateConsumersPropose(Self, txId, importInfo, item));
+    }
+
+    void AllocateTxId(TImportInfo& importInfo, ui32 itemIdx) {
+        Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
+        auto& item = importInfo.Items.at(itemIdx);
+
+        item.SubState = ESubState::AllocateTxId;
+
+        YDB_LOG_INFO("TImport::TTxProgress: Allocate txId",
+            {"info", importInfo.ToString()},
+            {"item", item.ToString(itemIdx)},
+        );
+
+        Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
+        Send(Self->TxAllocatorClient, new TEvTxAllocatorClient::TEvAllocate(), 0, importInfo.Id);
+    }
+
+    void SubscribeTx(TImportInfo& importInfo, ui32 itemIdx) {
+        Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
+        auto& item = importInfo.Items.at(itemIdx);
+
+        item.SubState = ESubState::Subscribed;
+
+        YDB_LOG_INFO("TImport::TTxProgress: Wait for completion",
+            {"info", importInfo.ToString()},
+            {"item", item.ToString(itemIdx)},
+        );
+
+        Y_ABORT_UNLESS(item.WaitTxId != InvalidTxId);
+        Send(Self->SelfId(), new TEvSchemeShard::TEvNotifyTxCompletion(ui64(item.WaitTxId)));
+    }
+
+    TTxId GetActiveRestoreTxId(const TImportInfo& importInfo, ui32 itemIdx) {
+        Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
+        const auto& item = importInfo.Items.at(itemIdx);
+
+        Y_ABORT_UNLESS(item.State == EState::Transferring);
+        Y_ABORT_UNLESS(item.DstPathId);
+
+        if (!Self->PathsById.contains(item.DstPathId)) {
+            return InvalidTxId;
+        }
+
+        auto path = Self->PathsById.at(item.DstPathId);
+        if (path->PathState != NKikimrSchemeOp::EPathStateRestore) {
+            return InvalidTxId;
+        }
+
+        return path->LastTxId;
+    }
+
+    TTxId GetActiveBuildIndexId(const TImportInfo& importInfo, ui32 itemIdx) {
+        Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
+        const auto& item = importInfo.Items.at(itemIdx);
+
+        Y_ABORT_UNLESS(item.State == EState::BuildIndexes);
+
+        const auto uid = MakeIndexBuildUid(importInfo, itemIdx);
+        const auto* infoPtr = Self->IndexBuildsByUid.FindPtr(uid);
+        if (!infoPtr) {
+            return InvalidTxId;
+        }
+
+        return TTxId(ui64((*infoPtr)->Id));
+    }
+
+    TTxId GetActiveCreateChangefeedTxId(const TImportInfo& importInfo, ui32 itemIdx) {
+        Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
+        const auto& item = importInfo.Items.at(itemIdx);
+
+        Y_ABORT_UNLESS(item.State == EState::CreateChangefeed);
+        Y_ABORT_UNLESS(item.DstPathId);
+
+        if (!Self->PathsById.contains(item.DstPathId)) {
+            return InvalidTxId;
+        }
+
+        auto path = Self->PathsById.at(item.DstPathId);
+        if (path->PathState != NKikimrSchemeOp::EPathStateAlter) {
+            return InvalidTxId;
+        }
+
+        return path->LastTxId;
+    }
+
+    TTxId GetActiveCreateConsumerTxId(const TImportInfo& importInfo, ui32 itemIdx) {
+        Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
+        const auto& item = importInfo.Items.at(itemIdx);
+
+        Y_ABORT_UNLESS(item.State == EState::CreateChangefeed);
+        Y_ABORT_UNLESS(item.ChangefeedState == TImportInfo::TItem::EChangefeedState::CreateConsumers);
+        Y_ABORT_UNLESS(item.StreamImplPathId);
+
+        if (!Self->PathsById.contains(item.StreamImplPathId)) {
+            return InvalidTxId;
+        }
+
+        auto path = Self->PathsById.at(item.StreamImplPathId);
+        if (path->PathState != NKikimrSchemeOp::EPathStateAlter) {
+            return InvalidTxId;
+        }
+
+        return path->LastTxId;
+    }
+
+    void KillChildActors(TImportInfo::TItem& item) {
+        if (auto schemeGetter = std::exchange(item.SchemeGetter, {})) {
+            Send(schemeGetter, new TEvents::TEvPoisonPill());
+            Self->RunningImportSchemeGetters.erase(schemeGetter);
+        }
+        if (auto schemeQueryExecutor = std::exchange(item.SchemeQueryExecutor, {})) {
+            Send(schemeQueryExecutor, new TEvents::TEvPoisonPill());
+            Self->RunningImportSchemeQueryExecutors.erase(schemeQueryExecutor);
+        }
+        if (auto restorer = std::exchange(item.KesusRestorer, {})) {
+            Send(restorer, new TEvents::TEvPoisonPill());
+            Self->RunningImportKesusRestorers.erase(restorer);
+        }
+    }
+
+    void Cancel(TImportInfo& importInfo, ui32 itemIdx, TStringBuf marker) {
+        const TItem* item = nullptr;
+        if (itemIdx != ui32(-1)) {
+            Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
+            item = &importInfo.Items.at(itemIdx);
+            if (importInfo.Issue.empty()) {
+                importInfo.Issue = item->Issue;
+            }
+        }
+
+        TStringBuilder itemLogStr;
+        if (item) {
+            itemLogStr << ", item# " << item->ToString(itemIdx);
+        }
+        YDB_LOG_NOTICE(TStringBuilder() << "TImport::TTxProgress: " << marker << ", cancelling",
+            {"info", importInfo.ToString()},
+            {"item", itemLogStr},
+        );
+
+        importInfo.State = EState::Cancelled;
+
+        if (auto schemaMappingGetter = std::exchange(importInfo.SchemaMappingGetter, {})) {
+            Send(schemaMappingGetter, new TEvents::TEvPoisonPill());
+            Self->RunningImportSchemeGetters.erase(schemaMappingGetter);
+        }
+
+        for (ui32 i : xrange(importInfo.Items.size())) {
+            KillChildActors(importInfo.Items[i]);
+            if (i == itemIdx) {
+                continue;
+            }
+
+            switch (importInfo.Items.at(i).State) {
+            case EState::Transferring:
+                CancelTransferring(importInfo, i);
+                break;
+
+            case EState::BuildIndexes:
+                CancelIndexBuilding(importInfo, i);
+                break;
+
+            default:
+                break;
+            }
+        }
+
+        if (importInfo.State == EState::Cancelled) {
+            importInfo.EndTime = TAppData::TimeProvider->Now();
+        }
+    }
+
+    void CancelAndPersist(NIceDb::TNiceDb& db, TImportInfo::TPtr importInfo, ui32 itemIdx, TStringBuf issue, TStringBuf marker) {
+        if (itemIdx != ui32(-1)) {
+            Y_ABORT_UNLESS(itemIdx < importInfo->Items.size());
+            auto& item = importInfo->Items[itemIdx];
+
+            item.Issue = issue;
+            PersistImportItemState(db, *importInfo, itemIdx);
+
+            if (importInfo->State != EState::Waiting) {
+                return;
+            }
+        } else if (issue) {
+            importInfo->Issue = issue;
+        }
+
+        Cancel(*importInfo, itemIdx, marker);
+        PersistImportState(db, *importInfo);
+        EraseEncryptionKey(db, *importInfo);
+
+        SendNotificationsIfFinished(importInfo);
+    }
+
+    TMaybe<TString> GetIssues(const TImportInfo::TItem& item, TTxId restoreTxId) {
+        if (item.Table->store_type() == Ydb::Table::STORE_TYPE_COLUMN) {
+            Y_ABORT_UNLESS(Self->ColumnTables.contains(item.DstPathId));
+            TColumnTableInfo::TPtr table = Self->ColumnTables.at(item.DstPathId).GetPtr();
+            return GetIssues(table, restoreTxId);
+        } else {
+            Y_ABORT_UNLESS(Self->Tables.contains(item.DstPathId));
+            TTableInfo::TPtr table = Self->Tables.at(item.DstPathId);
+            return GetIssues(table, restoreTxId);
+        }
+    }
+
+    template <typename TTable>
+    TMaybe<TString> GetIssues(const TTable& table, TTxId restoreTxId) {
+        Y_ABORT_UNLESS(table->RestoreHistory.contains(restoreTxId));
+        const auto& result = table->RestoreHistory.at(restoreTxId);
+
+        if (result.TotalShardCount == result.SuccessShardCount) {
+            return Nothing();
+        }
+
+        TStringBuilder output;
+        bool first = true;
+
+        for (const auto& [shardId, status] : result.ShardStatuses) {
+            if (status.Success) {
+                continue;
+            }
+
+            if (output.size() > IssuesSizeLimit) {
+                output << "... <truncated>";
+                break;
+            }
+
+            if (!first) {
+                output << ", ";
+            }
+            first = false;
+
+            output << "shard: " << shardId << ", error: " << status.Error;
+        }
+
+        return output;
+    }
+
+    TMaybe<TString> GetIssues(TIndexBuildId indexBuildId) {
+        const auto* indexInfoPtr = Self->IndexBuilds.FindPtr(indexBuildId);
+        Y_ABORT_UNLESS(indexInfoPtr);
+        const auto& indexInfo = *indexInfoPtr->get();
+
+        if (indexInfo.IsDone()) {
+            return Nothing();
+        }
+
+        return indexInfo.GetIssue();
+    }
+
+    TString GetIssues(const NKikimrIndexBuilder::TEvCreateResponse& proto) {
+        TStringBuilder output;
+
+        for (const auto& issue : proto.GetIssues()) {
+            output << issue.message() << Endl;
+        }
+
+        return output;
+    }
+
+    void Resume(TTransactionContext& txc, const TActorContext& ctx) {
+        Y_ABORT_UNLESS(Self->Imports.contains(Id));
+        TImportInfo::TPtr importInfo = Self->Imports.at(Id);
+
+        YDB_LOG_DEBUG("TImport::TTxProgress: Resume",
+            {"id", Id},
+            {"itemIdx", ItemIdx},
+        );
+
+        switch (importInfo->State) {
+            case EState::DownloadExportMetadata: {
+                GetSchemaMapping(importInfo, ctx);
+                break;
+            }
+            default: {
+                if (ItemIdx) {
+                    Resume(importInfo, *ItemIdx, txc, ctx);
+                } else {
+                    for (ui32 itemIdx : xrange(importInfo->Items.size())) {
+                        Resume(importInfo, itemIdx, txc, ctx);
+                    }
+                }
+                break;
+            }
+        }
+
+        // An item resumed after a restart may be finished already (e.g. its finalization was
+        // applied before the restart), so the import may be done without any notification.
+        if (importInfo->State == EState::Waiting && AllDone(CountItemsByState(importInfo->Items))) {
+            importInfo->State = EState::Done;
+            importInfo->EndTime = TAppData::TimeProvider->Now();
+
+            NIceDb::TNiceDb db(txc.DB);
+            Self->PersistImportState(db, *importInfo);
+            SendNotificationsIfFinished(importInfo);
+        }
+    }
+
+    void Resume(TImportInfo::TPtr importInfo, ui32 itemIdx, TTransactionContext& txc, const TActorContext& ctx) {
+        Y_ABORT_UNLESS(itemIdx < importInfo->Items.size());
+        auto& item = importInfo->Items.at(itemIdx);
+
+        YDB_LOG_DEBUG("TImport::TTxProgress: Resume",
+            {"info", importInfo->ToString()},
+            {"item", item.ToString(itemIdx)},
+        );
+
+        NIceDb::TNiceDb db(txc.DB);
+
+        switch (importInfo->State) {
+            case EState::Waiting: {
+                switch (item.State) {
+                case EState::GetScheme:
+                    if (!Self->TableProfilesLoaded) {
+                        Self->WaitForTableProfiles(Id, itemIdx);
+                    } else {
+                        GetScheme(importInfo, itemIdx, ctx);
+                    }
+                    break;
+
+                case EState::CreateSchemeObject:
+                    if (item.Kesus && item.WaitTxId == InvalidTxId && item.DstPathId) {
+                        // Creation has completed. Reconcile contents using the saved
+                        // identity, even if the previous helper's reply was lost.
+                        StartKesusRestore(db, importInfo, itemIdx);
+                        break;
+                    }
+                    [[fallthrough]];
+                case EState::DropPlaceholder:
+                case EState::Transferring:
+                case EState::BuildIndexes:
+                case EState::CreateChangefeed:
+                case EState::FinalizeImport:
+                    if (item.WaitTxId == InvalidTxId) {
+                        if (item.State == EState::FinalizeImport) {
+                            // Nothing to mark (already done by a retry) or the impl tables are still
+                            // being imported: the base table is finalized once all of them are done.
+                            if (GetImportItemTablesToFinalize(*importInfo, itemIdx).empty()) {
+                                FinishFinalizeImport(*importInfo, itemIdx, db);
+                                break;
+                            }
+                            if (!AreChildItemsDone(*importInfo, item)) {
+                                break;
+                            }
+                        }
+                        if (!IsCreatedByQuery(item) || item.PreparedCreationQuery) {
+                            AllocateTxId(*importInfo, itemIdx);
+                        } else {
+                            const auto database = GetDatabase(*Self);
+                            item.SchemeQueryExecutor = ctx.Register(CreateSchemeQueryExecutor(
+                                Self->SelfId(), importInfo->Id, itemIdx, item.CreationQuery, database
+                            ));
+                            Self->RunningImportSchemeQueryExecutors.emplace(item.SchemeQueryExecutor);
+                        }
+                    } else {
+                        SubscribeTx(*importInfo, itemIdx);
+                    }
+                    break;
+
+                default:
+                    break;
+                }
+            }
+            break;
+
+            case EState::Cancellation: {
+                TTxId txId = InvalidTxId;
+
+                switch (item.State) {
+                case EState::Transferring:
+                    if (!CancelTransferring(*importInfo, itemIdx)) {
+                        txId = GetActiveRestoreTxId(*importInfo, itemIdx);
+                    }
+                    break;
+
+                case EState::BuildIndexes:
+                    if (!CancelIndexBuilding(*importInfo, itemIdx)) {
+                        txId = GetActiveBuildIndexId(*importInfo, itemIdx);
+                    }
+                    break;
+
+                default:
+                    break;
+                }
+
+                if (txId != InvalidTxId) {
+                    item.WaitTxId = txId;
+                    Self->PersistImportItemState(db, *importInfo, itemIdx);
+
+                    switch (item.State) {
+                    case EState::Transferring:
+                        CancelTransferring(*importInfo, itemIdx);
+                        break;
+
+                    case EState::BuildIndexes:
+                        CancelIndexBuilding(*importInfo, itemIdx);
+                        break;
+
+                    default:
+                        break;
+                    }
+                }
+            }
+            break;
+
+        default:
+            break;
+        }
+    }
+
+    void OnSchemeResult(TTransactionContext& txc, const TActorContext& ctx) {
+        Y_ABORT_UNLESS(SchemeResult);
+
+        const auto& msg = *SchemeResult->Get();
+
+        YDB_LOG_DEBUG("TImport::TTxProgress: OnSchemeResult",
+            {"id", msg.ImportId},
+            {"itemIdx", msg.ItemIdx},
+            {"success", msg.Success},
+        );
+
+        if (!Self->Imports.contains(msg.ImportId)) {
+            YDB_LOG_ERROR("TImport::TTxProgress: OnSchemeResult received unknown id",
+                {"id", msg.ImportId},
+            );
+            Self->RunningImportSchemeGetters.erase(SchemeResult->Sender);
+            return;
+        }
+
+        TImportInfo::TPtr importInfo = Self->Imports.at(msg.ImportId);
+        if (msg.ItemIdx >= importInfo->Items.size()) {
+            YDB_LOG_ERROR("TImport::TTxProgress: OnSchemeResult received unknown item",
+                {"id", msg.ImportId},
+                {"item", msg.ItemIdx},
+            );
+            Self->RunningImportSchemeGetters.erase(SchemeResult->Sender);
+            return;
+        }
+
+        NIceDb::TNiceDb db(txc.DB);
+
+        auto& item = importInfo->Items.at(msg.ItemIdx);
+        Self->RunningImportSchemeGetters.erase(std::exchange(item.SchemeGetter, {}));
+
+        if (importInfo->State == EState::Cancelled || importInfo->State == EState::Done) {
+            // A late getter reply must not resurrect a finished import
+            YDB_LOG_DEBUG("TImport::TTxProgress: OnSchemeResult dropped, import is finished",
+                {"id", msg.ImportId},
+                {"item", msg.ItemIdx},
+            );
+            return;
+        }
+
+        if (!msg.Success) {
+            return CancelAndPersist(db, importInfo, msg.ItemIdx, msg.Error, "cannot get scheme");
+        }
+
+        if (IsCreatedByQuery(item)) {
+            // Send the creation query to KQP to prepare.
+            const auto database = GetDatabase(*Self);
+            const TString source = TStringBuilder() << item.SrcPath;
+
+            NYql::TIssues issues;
+            if (!RewriteCreateQuery(item.CreationQuery, database, item.DstPathName, issues)) {
+                issues.AddIssue(TStringBuilder() << "path: " << source);
+                return CancelAndPersist(db, importInfo, msg.ItemIdx, issues.ToString(), "invalid creation query");
+            }
+
+            item.SchemeQueryExecutor = ctx.Register(CreateSchemeQueryExecutor(
+                Self->SelfId(), msg.ImportId, msg.ItemIdx, item.CreationQuery, database
+            ));
+            Self->RunningImportSchemeQueryExecutors.emplace(item.SchemeQueryExecutor);
+        } else if (item.Kesus) {
+            if (!AppData()->Icb->BackupControls.S3Controls.EnableKesusImport.AtomicLoad()->Get()) {
+                return CancelAndPersist(db, importInfo, msg.ItemIdx,
+                    "The control \"EnableKesusImport\" is disabled. The operation cannot be performed.",
+                    "coordination node import is disabled");
+            }
+            TString error;
+            if (!item.Kesus->has_node() || !CreateKesusPropose(Self, TTxId(), *importInfo, msg.ItemIdx, error)) {
+                return CancelAndPersist(db, importInfo, msg.ItemIdx,
+                    error ? error : TString("Missing coordination node contents"), "invalid coordination node scheme");
+            }
+
+            // Include permissions and metadata in the size check, before sending
+            // any creation requests. Reserve 1 MB, as in IsCommitRedoSizeOverLimit.
+            Self->PersistImportItemScheme(db, *importInfo, msg.ItemIdx);
+            const ui64 limitBytes = (ui64(Self->MaxCommitRedoMB) - 1) << 20;
+            const ui64 commitRedoBytes = txc.DB.GetCommitRedoBytes();
+            if (commitRedoBytes >= limitBytes) {
+                txc.DB.RollbackChanges();
+                return CancelAndPersist(db, importInfo, msg.ItemIdx,
+                    TStringBuilder() << "Kesus backup exceeds the maximum commit size: "
+                        << commitRedoBytes << " bytes, limit " << limitBytes << " bytes",
+                    "coordination node backup is too large");
+            }
+        } else if (item.Table) {
+            const auto path = TPath::Resolve(item.DstPathName, Self);
+            if (path.IsResolved() && !path.IsDeleted()) {
+                TString error;
+                if (!ValidateImportDstPath(item.DstPathName, Self, error) || !path->IsTable()) {
+                    return CancelAndPersist(db, importInfo, msg.ItemIdx, error, "invalid destination");
+                }
+                for (const auto& [id, other] : Self->Imports) {
+                    if (id == importInfo->Id || other->IsFinished()) {
+                        continue;
+                    }
+                    for (const auto& otherItem : other->Items) {
+                        if (otherItem.ReplicationConfig && otherItem.DstPathName == item.DstPathName) {
+                            return CancelAndPersist(db, importInfo, msg.ItemIdx,
+                                "Another import owns the replica placeholder", "destination is busy");
+                        }
+                    }
+                }
+                if (item.Table->store_type() == Ydb::Table::STORE_TYPE_COLUMN) {
+                    return CancelAndPersist(db, importInfo, msg.ItemIdx,
+                        "A replica placeholder requires a row table backup", "invalid table scheme");
+                }
+                item.ReplicationConfig = Self->Tables.at(path.Base()->PathId)->ReplicationConfig();
+                item.DstPathId = path.Base()->PathId;
+                Self->PersistImportItemDstPathId(db, *importInfo, msg.ItemIdx);
+            }
+
+            TString error;
+            TVector<TString> indexesToBuild;
+            if (!CreateTablePropose(Self, TTxId(), *importInfo, msg.ItemIdx, error, indexesToBuild)) {
+                return CancelAndPersist(db, importInfo, msg.ItemIdx, error, "invalid table scheme");
+            }
+
+            if (!indexesToBuild.empty()) {
+                THashSet<TString> warned;
+                THashSet<TString> toBuild(indexesToBuild.begin(), indexesToBuild.end());
+                for (auto it = item.MaterializedIndexes.begin(); it != item.MaterializedIndexes.end(); ) {
+                    const auto& prefix = it->first.ImplTablePrefix;
+                    const auto pos = prefix.find('/');
+                    const TString indexName = pos == TString::npos ? prefix : prefix.substr(0, pos);
+                    if (toBuild.contains(indexName)) {
+                        if (!warned.contains(indexName)) {
+                            if (item.Issue) {
+                                item.Issue += "\n";
+                            }
+                            item.Issue += TStringBuilder() << "index '" << indexName
+                                << "' scheme is incompatible with the backup, so it will be built from the table data";
+                            warned.insert(indexName);
+                        }
+                        it = item.MaterializedIndexes.erase(it);
+                    } else {
+                        it++;
+                    }
+                }
+            }
+        }
+
+        if (!IsCreatedByQuery(item)) {
+            if (item.SysView) {
+                ProcessSysViewRestore(txc, importInfo, msg.ItemIdx, ctx);
+            } else {
+                AllocateTxId(*importInfo, msg.ItemIdx);
+            }
+        }
+
+        if (!item.Kesus) {
+            Self->PersistImportItemScheme(db, *importInfo, msg.ItemIdx);
+        }
+
+        if (item.State != EState::Done) {
+            item.State = item.ReplicationConfig ? EState::DropPlaceholder : EState::CreateSchemeObject;
+        }
+
+        Self->PersistImportItemState(db, *importInfo, msg.ItemIdx);
+
+        const TString parentSrc = importInfo->GetItemSrcPrefix(msg.ItemIdx);
+        const TString parentDst = item.DstPathName;
+        auto materializedIndexes = std::move(item.MaterializedIndexes);
+        if (!item.ChildItems.empty()) {
+            // Children were already appended by a previous getter reply; do not
+            // duplicate impl-table items (and their persisted schemes) on re-runs
+            materializedIndexes.clear();
+        }
+        item.ChildItems.reserve(item.ChildItems.size() + materializedIndexes.size());
+        importInfo->Items.reserve(importInfo->Items.size() + materializedIndexes.size());
+
+        for (auto& [indexMetadata, scheme] : materializedIndexes) {
+            auto src = TStringBuilder() << parentSrc << "/" << indexMetadata.ExportPrefix;
+            auto dst = TStringBuilder() << parentDst << "/" << indexMetadata.ImplTablePrefix;
+
+            auto& childItem = importInfo->Items.emplace_back(std::move(dst));
+            const ui32 childIdx = importInfo->Items.size() - 1;
+
+            importInfo->Items.at(msg.ItemIdx).ChildItems.push_back(childIdx);
+
+            childItem.SrcPrefix = std::move(src);
+            childItem.State = EState::Waiting;
+            childItem.ParentIdx = msg.ItemIdx;
+            childItem.Table = std::move(scheme);
+
+            Self->PersistNewImportItem(db, *importInfo, childIdx);
+            Self->PersistImportItemScheme(db, *importInfo, childIdx);
+        }
+
+        const auto stateCounts = CountItemsByState(importInfo->Items);
+        if (AllDone(stateCounts)) {
+            importInfo->State = EState::Done;
+            importInfo->EndTime = TAppData::TimeProvider->Now();
+        }
+
+        Self->PersistImportState(db, *importInfo);
+
+        SendNotificationsIfFinished(importInfo);
+
+        if (importInfo->IsFinished()) {
+            AuditLogImportEnd(*importInfo.Get(), Self);
+        }
+    }
+
+    void OnSchemaMappingResult(TTransactionContext& txc, const TActorContext& ctx) {
+        Y_ABORT_UNLESS(SchemaMappingResult);
+
+        const auto& msg = *SchemaMappingResult->Get();
+
+        YDB_LOG_DEBUG("TImport::TTxProgress: OnSchemaMappingResult",
+            {"id", msg.ImportId},
+            {"success", msg.Success},
+        );
+
+        if (!Self->Imports.contains(msg.ImportId)) {
+            YDB_LOG_ERROR("TImport::TTxProgress: OnSchemaMappingResult received unknown id",
+                {"id", msg.ImportId},
+            );
+            Self->RunningImportSchemeGetters.erase(SchemaMappingResult->Sender);
+            return;
+        }
+
+        TImportInfo::TPtr importInfo = Self->Imports.at(msg.ImportId);
+
+        NIceDb::TNiceDb db(txc.DB);
+
+        Self->RunningImportSchemeGetters.erase(std::exchange(importInfo->SchemaMappingGetter, {}));
+
+        if (importInfo->State == EState::Cancelled || importInfo->State == EState::Done) {
+            // A late schema-mapping reply must not resurrect a finished import
+            YDB_LOG_DEBUG("TImport::TTxProgress: OnSchemaMappingResult dropped, import is finished",
+                {"id", msg.ImportId},
+            );
+            return;
+        }
+
+        if (!msg.Success) {
+            return CancelAndPersist(db, importInfo, -1,
+                TStringBuilder() << "cannot get schema mapping: " << msg.Error, "cannot get schema mapping");
+        }
+
+        if (!importInfo->SchemaMapping->Items.empty()) {
+            if (importInfo->GetEncryptedBackup() != importInfo->SchemaMapping->Items[0].IV.Defined()) {
+                return CancelAndPersist(db, importInfo, -1,
+                    importInfo->GetEncryptedBackup()
+                        ? "encryption is requested, but the export is not encrypted"
+                        : "the export is encrypted, but no encryption settings are specified",
+                    "incorrect schema mapping");
+            }
+        }
+
+        const ui32 itemsSizeBefore = importInfo->Items.size();
+        const TImportInfo::TFillItemsFromSchemaMappingResult fillResult = importInfo->FillItemsFromSchemaMapping(Self);
+        if (!fillResult.Success) {
+            return CancelAndPersist(db, importInfo, -1, fillResult.ErrorMessage, "invalid items in schema mapping");
+        }
+
+        importInfo->State = EState::Waiting;
+        PersistImportState(db, *importInfo);
+        PersistSchemaMappingImportFields(db, *importInfo, itemsSizeBefore);
+        Resume(txc, ctx);
+    }
+
+    void OnSchemeQueryPreparation(TTransactionContext& txc, const TActorContext& ctx) {
+        Y_ABORT_UNLESS(SchemeQueryResult);
+        const auto& message = *SchemeQueryResult.Get()->Get();
+        const TString error = std::holds_alternative<TString>(message.Result) ? std::get<TString>(message.Result) : "";
+
+        YDB_LOG_DEBUG("TImport::TTxProgress: OnSchemeQueryPreparation",
+            {"id", message.ImportId},
+            {"itemIdx", message.ItemIdx},
+            {"status", message.Status},
+            {"error", error},
+        );
+
+        auto importInfo = Self->Imports.Value(message.ImportId, nullptr);
+        if (!importInfo) {
+            YDB_LOG_ERROR("TImport::TTxProgress: OnSchemeQueryPreparation received unknown import id",
+                {"id", message.ImportId},
+            );
+            Self->RunningImportSchemeQueryExecutors.erase(SchemeQueryResult->Sender);
+            return;
+        }
+        if (message.ItemIdx >= importInfo->Items.size()) {
+            YDB_LOG_ERROR("TImport::TTxProgress: OnSchemeQueryPreparation item index out of range",
+                {"id", message.ImportId},
+                {"itemIdx", message.ItemIdx},
+                {"itemsCount", importInfo->Items.size()},
+            );
+            Self->RunningImportSchemeQueryExecutors.erase(SchemeQueryResult->Sender);
+            return;
+        }
+
+        NIceDb::TNiceDb db(txc.DB);
+
+        auto& item = importInfo->Items[message.ItemIdx];
+        Self->RunningImportSchemeQueryExecutors.erase(std::exchange(item.SchemeQueryExecutor, {}));
+
+        if (importInfo->State == EState::Cancelled || importInfo->State == EState::Done) {
+            // A late query-executor reply must not resurrect a finished import
+            YDB_LOG_DEBUG("TImport::TTxProgress: OnSchemeQueryPreparation dropped, import is finished",
+                {"id", message.ImportId},
+                {"itemIdx", message.ItemIdx},
+            );
+            return;
+        }
+
+        if (message.Status == Ydb::StatusIds::SCHEME_ERROR) {
+            // Scheme error happens when the creation query depends on other objects that are not yet imported.
+            return DelayObjectCreation(importInfo, message.ItemIdx, db, error, ctx);
+        }
+
+        if (message.Status != Ydb::StatusIds::SUCCESS || !error.empty()) {
+            return CancelAndPersist(db, importInfo, message.ItemIdx, error, "creation query failed");
+        }
+
+        if (item.State == EState::CreateSchemeObject) {
+            item.PreparedCreationQuery = std::get<NKikimrSchemeOp::TModifyScheme>(message.Result);
+            PersistImportItemPreparedCreationQuery(db, *importInfo, message.ItemIdx);
+            if (item.PreparedCreationQuery->HasReplication()) {
+                // In case async replication or transfer is created, it is essential to execute modify scheme
+                // After all other objects, as they do not fail in case their dependencies are not imported yet
+                return DelayObjectCreation(importInfo, message.ItemIdx, db, error, ctx);
+            }
+            AllocateTxId(*importInfo, message.ItemIdx);
+        }
+    }
+
+    void OnAllocateResult(TTransactionContext& txc, const TActorContext&) {
+        Y_ABORT_UNLESS(AllocateResult);
+
+        const auto txId = TTxId(AllocateResult->Get()->TxIds.front());
+        const ui64 id = AllocateResult->Cookie;
+
+        YDB_LOG_DEBUG("TImport::TTxProgress: OnAllocateResult",
+            {"txId", txId},
+            {"id", id},
+        );
+
+        if (!Self->Imports.contains(id)) {
+            YDB_LOG_ERROR("TImport::TTxProgress: OnAllocateResult received unknown id",
+                {"id", id},
+            );
+            return;
+        }
+
+        TImportInfo::TPtr importInfo = Self->Imports.at(id);
+        if (importInfo->State != EState::Waiting) {
+            return;
+        }
+
+        TMaybe<ui32> itemIdx;
+        for (ui32 i : xrange(importInfo->Items.size())) {
+            const auto& item = importInfo->Items.at(i);
+
+            if (item.SubState != ESubState::AllocateTxId) {
+                continue;
+            }
+
+            switch (item.State) {
+            case EState::DropPlaceholder: {
+                NIceDb::TNiceDb db(txc.DB);
+                DropPlaceholder(*importInfo, i, txId, db);
+                itemIdx = i;
+                break;
+            }
+            case EState::CreateSchemeObject:
+                if (item.Kesus) {
+                    TString error;
+                    if (!CreateKesus(*importInfo, i, txId, error)) {
+                        NIceDb::TNiceDb db(txc.DB);
+                        CancelAndPersist(db, importInfo, i, error, "invalid coordination node scheme");
+                        return;
+                    }
+                    itemIdx = i;
+                    break;
+                }
+                if (item.PreparedCreationQuery) {
+                    ExecutePreparedQuery(txc, importInfo, i, txId);
+                    itemIdx = i;
+                    break;
+                }
+                if (item.Topic) {
+                    TString error;
+                    if (!CreateTopic(*importInfo, i, txId, error)) {
+                        NIceDb::TNiceDb db(txc.DB);
+                        CancelAndPersist(db, importInfo, i, error, "creation topic failed");
+                    }
+                    itemIdx = i;
+                    break;
+                }
+                if (item.SysView) {
+                    TString error;
+                    if (!ReplaceSysViewACL(*importInfo, i, txId, error)) {
+                        NIceDb::TNiceDb db(txc.DB);
+                        CancelAndPersist(db, importInfo, i, error, "restore sysview permissions failed");
+                        return;
+                    }
+                    itemIdx = i;
+                    break;
+                }
+                if (IsCreatedByQuery(item)) {
+                    // We only need a txId for modify scheme transactions.
+                    // If an object’s CreationQuery has not been prepared yet, it does not need a txId at this point.
+                    break;
+                }
+                if (!Self->TableProfilesLoaded) {
+                    Self->WaitForTableProfiles(id, i);
+                } else if (item.Table) {
+                    CreateTable(*importInfo, i, txId);
+                    itemIdx = i;
+                }
+                break;
+
+            case EState::FinalizeImport:
+                FinalizeImport(*importInfo, i, txId);
+                itemIdx = i;
+                break;
+
+            case EState::Transferring:
+                TransferData(*importInfo, i, txId);
+                itemIdx = i;
+                break;
+
+            case EState::BuildIndexes:
+                BuildIndex(*importInfo, i, txId);
+                itemIdx = i;
+                break;
+
+            case EState::CreateChangefeed:
+                if (item.ChangefeedState == TImportInfo::TItem::EChangefeedState::CreateChangefeed) {
+                    TString error;
+                    if (!CreateChangefeed(*importInfo, i, txId, error)) {
+                        NIceDb::TNiceDb db(txc.DB);
+                        CancelAndPersist(db, importInfo, i, error, "creation changefeed failed");
+                    }
+                } else {
+                    CreateConsumers(*importInfo, i, txId);
+                }
+                itemIdx = i;
+                break;
+
+            default:
+                break;
+            }
+
+            if (itemIdx) {
+                break;
+            }
+        }
+
+        if (!itemIdx) {
+            return;
+        }
+
+        Y_ABORT_UNLESS(!Self->TxIdToImport.contains(txId));
+        Self->TxIdToImport[txId] = {importInfo->Id, *itemIdx};
+    }
+
+    void OnModifyResult(TTransactionContext& txc, const TActorContext& ctx) {
+        Y_ABORT_UNLESS(ModifyResult);
+        const auto& record = ModifyResult->Get()->Record;
+
+        YDB_LOG_DEBUG("TImport::TTxProgress: OnModifyResult",
+            {"txId", record.GetTxId()},
+            {"status", record.GetStatus()},
+        );
+        YDB_LOG_TRACE("Message",
+            {"message", record.ShortDebugString()},
+        );
+
+        auto txId = TTxId(record.GetTxId());
+        if (!Self->TxIdToImport.contains(txId)) {
+            YDB_LOG_ERROR("TImport::TTxProgress: OnModifyResult received unknown txId",
+                {"txId", txId},
+            );
+            return;
+        }
+
+        ui64 id;
+        ui32 itemIdx;
+        std::tie(id, itemIdx) = Self->TxIdToImport.at(txId);
+        if (!Self->Imports.contains(id)) {
+            YDB_LOG_ERROR("TImport::TTxProgress: OnModifyResult received unknown id",
+                {"id", id},
+            );
+            Self->TxIdToImport.erase(txId);
+            return;
+        }
+
+        TImportInfo::TPtr importInfo = Self->Imports.at(id);
+        NIceDb::TNiceDb db(txc.DB);
+
+        if (importInfo->State == EState::Cancelled || importInfo->State == EState::Done) {
+            // A late propose result must not resurrect a finished import
+            Self->TxIdToImport.erase(txId);
+            return;
+        }
+
+        Y_ABORT_UNLESS(itemIdx < importInfo->Items.size());
+        auto& item = importInfo->Items.at(itemIdx);
+
+        if (IsCreatedByQuery(item)) {
+            // As for created by query objects query must be compiled to execute
+            Y_ABORT_UNLESS(item.PreparedCreationQuery);
+
+            if (ShouldDelayObjectCreationOnError(item.PreparedCreationQuery->GetOperationType(), record.GetStatus())) {
+                return DelayObjectCreation(importInfo, itemIdx, db, record.GetReason(), ctx);
+            }
+        }
+
+        if (item.State == EState::CreateSchemeObject && IsColumnTable(item)
+            && AppData()->FeatureFlags.GetEnableColumnTableImportDependencyRetry()) {
+            if (ShouldDelayObjectCreationOnError(NKikimrSchemeOp::ESchemeOpCreateColumnTable, record.GetStatus())) {
+                // The external data source referenced by a TTL tier may be restored later in this import.
+                Self->TxIdToImport.erase(txId);
+                return DelayObjectCreation(importInfo, itemIdx, db, record.GetReason(), ctx);
+            }
+        }
+
+        if (item.State == EState::DropPlaceholder
+                && (record.GetStatus() == NKikimrScheme::StatusPathDoesNotExist
+                    || record.GetStatus() == NKikimrScheme::StatusNameConflict)) {
+            const auto path = TPath::Init(item.DstPathId, Self);
+            if (!path.IsResolved() || path.IsDeleted()) {
+                Self->TxIdToImport.erase(txId);
+                item.WaitTxId = InvalidTxId;
+                item.State = EState::CreateSchemeObject;
+                Self->PersistImportItemState(db, *importInfo, itemIdx);
+                AllocateTxId(*importInfo, itemIdx);
+                return;
+            }
+        }
+
+        if (record.GetStatus() == NKikimrScheme::StatusSuccess
+                && (item.State == EState::DropPlaceholder || item.State == EState::FinalizeImport
+                    || (item.Kesus && item.State == EState::CreateSchemeObject))) {
+            if (item.Kesus) {
+                UpdateItemDstPathId(db, *importInfo, itemIdx);
+            }
+            CompletedTxId = txId;
+            return OnNotifyResult(txc, ctx);
+        }
+
+        if (record.GetStatus() == NKikimrScheme::StatusSuccess) {
+            Self->TxIdToImport.erase(txId);
+            txId = InvalidTxId;
+            item.State = EState::Done;
+        } else if (record.GetStatus() != NKikimrScheme::StatusAccepted) {
+            Self->TxIdToImport.erase(txId);
+            txId = InvalidTxId;
+
+            if (IsIn({ NKikimrScheme::StatusMultipleModifications, NKikimrScheme::StatusAlreadyExists },
+                record.GetStatus()
+            )) {
+                if (item.State == EState::FinalizeImport) {
+                    // The acceptance reply may be lost across a SchemeShard restart.
+                    for (const auto& pathId : GetImportItemTablePaths(*importInfo, itemIdx)) {
+                        const auto path = TPath::Init(pathId, Self);
+                        if (path.IsUnderOperation()) {
+                            txId = path.Base()->LastTxId;
+                            break;
+                        }
+                    }
+                } else if (item.State == EState::DropPlaceholder && record.GetPathDropTxId()) {
+                    txId = TTxId(record.GetPathDropTxId());
+                } else if (record.GetPathCreateTxId()) {
+                    txId = TTxId(record.GetPathCreateTxId());
+                } else if (item.State == EState::CreateSchemeObject) {
+                    // In case dependency object is being created
+                    return DelayObjectCreation(importInfo, itemIdx, db, record.GetReason(), ctx);
+                } else if (item.State == EState::Transferring) {
+                    txId = GetActiveRestoreTxId(*importInfo, itemIdx);
+                } else if (item.State == EState::CreateChangefeed) {
+                    if (item.ChangefeedState == TImportInfo::TItem::EChangefeedState::CreateChangefeed) {
+                        txId = GetActiveCreateChangefeedTxId(*importInfo, itemIdx);
+                    } else {
+                        txId = GetActiveCreateConsumerTxId(*importInfo, itemIdx);
+                    }
+                }
+            }
+
+            if (txId == InvalidTxId) {
+                if (record.GetStatus() == NKikimrScheme::StatusAlreadyExists && item.State == EState::CreateChangefeed) {
+                    // Reuse normal completion so progress and the final IMPORTED
+                    // transition are persisted even when a reply was lost.
+                    CompletedTxId = TTxId(record.GetTxId());
+                    Self->TxIdToImport[CompletedTxId] = {importInfo->Id, itemIdx};
+                    return OnNotifyResult(txc, ctx);
+                }
+
+                return CancelAndPersist(db, importInfo, itemIdx, record.GetReason(), "unhappy propose");
+            }
+
+            Self->TxIdToImport[txId] = {importInfo->Id, itemIdx};
+        }
+
+        item.WaitTxId = txId;
+        Self->PersistImportItemState(db, *importInfo, itemIdx);
+
+        if (importInfo->State != EState::Waiting && item.State == EState::Transferring) {
+            CancelTransferring(*importInfo, itemIdx);
+            return;
+        }
+
+        if (item.State == EState::Done || item.State == EState::CreateSchemeObject) {
+            UpdateItemDstPathId(db, *importInfo, itemIdx);
+            for (auto childIdx : item.ChildItems) {
+                UpdateItemDstPathId(db, *importInfo, childIdx);
+            }
+        }
+
+        if (txId != InvalidTxId) {
+            SubscribeTx(*importInfo, itemIdx);
+        }
+
+        const auto stateCounts = CountItemsByState(importInfo->Items);
+        if (AllDone(stateCounts)) {
+            importInfo->State = EState::Done;
+            importInfo->EndTime = TAppData::TimeProvider->Now();
+        }
+
+        Self->PersistImportState(db, *importInfo);
+
+        SendNotificationsIfFinished(importInfo);
+
+        if (importInfo->IsFinished()) {
+            AuditLogImportEnd(*importInfo.Get(), Self);
+        }
+    }
+
+    void UpdateItemDstPathId(NIceDb::TNiceDb& db, TImportInfo& importInfo, ui32 itemIdx) {
+        Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
+        auto& item = importInfo.Items.at(itemIdx);
+
+        auto path = TPath::Resolve(item.DstPathName, Self);
+        Y_ABORT_UNLESS(path);
+
+        item.DstPathId = path.Base()->PathId;
+        Self->PersistImportItemDstPathId(db, importInfo, itemIdx);
+    }
+
+    void OnCreateIndexResult(TTransactionContext& txc, const TActorContext&) {
+        Y_ABORT_UNLESS(CreateIndexResult);
+        const auto& record = CreateIndexResult->Get()->Record;
+
+        YDB_LOG_DEBUG("TImport::TTxProgress: OnCreateIndexResult",
+            {"txId", record.GetTxId()},
+            {"status", record.GetStatus()},
+        );
+        YDB_LOG_TRACE("Message",
+            {"message", record.ShortDebugString()},
+        );
+
+        auto txId = TTxId(record.GetTxId());
+        if (!Self->TxIdToImport.contains(txId)) {
+            YDB_LOG_ERROR("TImport::TTxProgress: OnCreateIndexResult received unknown txId",
+                {"txId", txId},
+            );
+            return;
+        }
+
+        ui64 id;
+        ui32 itemIdx;
+        std::tie(id, itemIdx) = Self->TxIdToImport.at(txId);
+        if (!Self->Imports.contains(id)) {
+            YDB_LOG_ERROR("TImport::TTxProgress: OnCreateIndexResult received unknown id",
+                {"id", id},
+            );
+            Self->TxIdToImport.erase(txId);
+            return;
+        }
+
+        TImportInfo::TPtr importInfo = Self->Imports.at(id);
+        NIceDb::TNiceDb db(txc.DB);
+
+        Y_ABORT_UNLESS(itemIdx < importInfo->Items.size());
+        auto& item = importInfo->Items.at(itemIdx);
+
+        if (record.GetStatus() != Ydb::StatusIds::SUCCESS) {
+            Self->TxIdToImport.erase(txId);
+            txId = InvalidTxId;
+
+            if (record.GetStatus() == Ydb::StatusIds::ALREADY_EXISTS) {
+                if (item.State == EState::BuildIndexes) {
+                    txId = GetActiveBuildIndexId(*importInfo, itemIdx);
+                }
+            }
+
+            if (txId == InvalidTxId) {
+                item.Issue = GetIssues(record);
+                Self->PersistImportItemState(db, *importInfo, itemIdx);
+
+                if (importInfo->State != EState::Waiting) {
+                    return;
+                }
+
+                Cancel(*importInfo, itemIdx, "unhappy propose");
+                Self->PersistImportState(db, *importInfo);
+                Self->EraseEncryptionKey(db, *importInfo);
+
+                return SendNotificationsIfFinished(importInfo);
+            }
+
+            Self->TxIdToImport[txId] = {importInfo->Id, itemIdx};
+        }
+
+        item.WaitTxId = txId;
+        Self->PersistImportItemState(db, *importInfo, itemIdx);
+
+        if (importInfo->State != EState::Waiting) {
+            Self->TxIdToImport.erase(txId);
+            CancelIndexBuilding(*importInfo, itemIdx);
+            return;
+        }
+
+        SubscribeTx(*importInfo, itemIdx);
+    }
+
+    void OnNotifyResult(TTransactionContext& txc, const TActorContext& ctx) {
+        Y_ABORT_UNLESS(CompletedTxId);
+        YDB_LOG_DEBUG("TImport::TTxProgress: OnNotifyResult",
+            {"txId", CompletedTxId},
+        );
+
+        const auto txId = CompletedTxId;
+        if (!Self->TxIdToImport.contains(txId)) {
+            YDB_LOG_ERROR("TImport::TTxProgress: OnNotifyResult received unknown txId",
+                {"txId", txId},
+            );
+            return;
+        }
+
+        ui64 id;
+        ui32 itemIdx;
+        std::tie(id, itemIdx) = Self->TxIdToImport.at(txId);
+        if (!Self->Imports.contains(id)) {
+            YDB_LOG_ERROR("TImport::TTxProgress: OnNotifyResult received unknown id",
+                {"id", id},
+            );
+            Self->TxIdToImport.erase(txId);
+            return;
+        }
+
+        TImportInfo::TPtr importInfo = Self->Imports.at(id);
+
+        Self->TxIdToImport.erase(txId);
+
+        if (importInfo->State != EState::Waiting) {
+            return;
+        }
+
+        NIceDb::TNiceDb db(txc.DB);
+
+        Y_ABORT_UNLESS(itemIdx < importInfo->Items.size());
+        auto& item = importInfo->Items.at(itemIdx);
+
+        item.WaitTxId = InvalidTxId;
+        Self->PersistImportItemState(db, *importInfo, itemIdx);
+
+        switch (item.State) {
+        case EState::DropPlaceholder:
+            item.State = EState::CreateSchemeObject;
+            AllocateTxId(*importInfo, itemIdx);
+            break;
+
+        case EState::FinalizeImport: {
+            const bool imported = AllOf(GetImportItemTablePaths(*importInfo, itemIdx), [&](const TPathId& pathId) {
+                const auto& table = Self->Tables.at(pathId);
+                return !TPath::Init(pathId, Self).IsUnderOperation()
+                    && table->ReplicationConfig().GetImportState()
+                        == NKikimrSchemeOp::TTableReplicationConfig::IMPORTED;
+            });
+            if (imported) {
+                FinishFinalizeImport(*importInfo, itemIdx, db);
+            } else {
+                AllocateTxId(*importInfo, itemIdx);
+            }
+            break;
+        }
+
+        case EState::CreateSchemeObject:
+            if (item.Kesus) {
+                StartKesusRestore(db, importInfo, itemIdx);
+                return;
+            }
+            if (IsCreatedByQuery(item)) {
+                item.State = EState::Done;
+                break;
+            } else if (item.Topic) {
+                item.State = EState::Done;
+                break;
+            }
+            if (item.Table) {
+                for (auto childIdx : item.ChildItems) {
+                    Y_ABORT_UNLESS(childIdx < importInfo->Items.size());
+                    auto& childItem = importInfo->Items.at(childIdx);
+
+                    childItem.State = EState::Transferring;
+                    Self->PersistImportItemState(db, *importInfo, childIdx);
+                    AllocateTxId(*importInfo, childIdx);
+                }
+            } else {
+                Y_ABORT("Create Scheme Object: schema objects are empty");
+            }
+            item.State = EState::Transferring;
+            AllocateTxId(*importInfo, itemIdx);
+            break;
+
+        case EState::Transferring:
+            if (const auto issue = GetIssues(item, txId)) {
+                item.Issue = *issue;
+                Cancel(*importInfo, itemIdx, "issues during restore " + *issue);
+                Self->EraseEncryptionKey(db, *importInfo);
+            } else {
+                if (PrepareNextBuildableIndex(Self, item)) {
+                    item.State = EState::BuildIndexes;
+                    AllocateTxId(*importInfo, itemIdx);
+                } else if (item.NextChangefeedIdx < item.Changefeeds.changefeeds_size() &&
+                           AppData()->FeatureFlags.GetEnableChangefeedsImport()) {
+                    item.State = EState::CreateChangefeed;
+                    AllocateTxId(*importInfo, itemIdx);
+                } else {
+                    FinishImportItem(*importInfo, itemIdx);
+                }
+            }
+            break;
+
+        case EState::BuildIndexes:
+            if (const auto issue = GetIssues(TIndexBuildId(ui64(txId)))) {
+                if (item.ReplicationConfig) {
+                    return CancelAndPersist(db, importInfo, itemIdx, *issue, "replica index build failed");
+                }
+                // One unsuccessful index build must not fail the whole import: skip that index
+                // and continue with the remaining ones. Nothing has to be cleaned up here - a
+                // rejected build rolls back everything it created on its own.
+                YDB_LOG_WARN("TImport::TTxProgress: skipping an index that failed to build",
+                    {"info", importInfo->ToString()},
+                    {"item", item.ToString(itemIdx)},
+                    {"issue", *issue},
+                );
+                if (item.Issue) {
+                    item.Issue += "\n";
+                }
+                item.Issue += *issue;
+            }
+            if (item.Table) {
+                ++item.NextIndexIdx;
+            }
+            if (PrepareNextBuildableIndex(Self, item)) {
+                AllocateTxId(*importInfo, itemIdx);
+            } else if (item.NextChangefeedIdx < item.Changefeeds.changefeeds_size() &&
+                       AppData()->FeatureFlags.GetEnableChangefeedsImport()) {
+                item.State = EState::CreateChangefeed;
+                AllocateTxId(*importInfo, itemIdx);
+            } else {
+                FinishImportItem(*importInfo, itemIdx);
+            }
+            break;
+
+        case EState::CreateChangefeed:
+            if (item.ChangefeedState == TImportInfo::TItem::EChangefeedState::CreateChangefeed) {
+                item.ChangefeedState = TImportInfo::TItem::EChangefeedState::CreateConsumers;
+                AllocateTxId(*importInfo, itemIdx);
+            } else if (++item.NextChangefeedIdx < item.Changefeeds.GetChangefeeds().size()) {
+                item.ChangefeedState = TImportInfo::TItem::EChangefeedState::CreateChangefeed;
+                AllocateTxId(*importInfo, itemIdx);
+            } else {
+                FinishImportItem(*importInfo, itemIdx);
+            }
+            break;
+
+        default:
+            return SendNotificationsIfFinished(importInfo);
+        }
+
+        if (item.State == EState::Done) {
+            // The base table is marked as imported only when all its impl tables are imported.
+            KickParentFinalize(*importInfo, itemIdx);
+        }
+
+        const auto stateCounts = CountItemsByState(importInfo->Items);
+        if (AllDone(stateCounts)) {
+            importInfo->State = EState::Done;
+            importInfo->EndTime = TAppData::TimeProvider->Now();
+        } else if (AllDoneOrWaiting(stateCounts)) {
+            RetrySchemeObjectsCreation(*importInfo, db, ctx);
+        }
+
+        Self->PersistImportItemState(db, *importInfo, itemIdx);
+        Self->PersistImportState(db, *importInfo);
+
+        SendNotificationsIfFinished(importInfo);
+
+        if (importInfo->IsFinished()) {
+            AuditLogImportEnd(*importInfo.Get(), Self);
+        }
+    }
+
+}; // TTxProgress
+
+ITransaction* TSchemeShard::CreateTxCreateImport(TEvImport::TEvCreateImportRequest::TPtr& ev) {
+    return new TImport::TTxCreate(this, ev);
+}
+
+ITransaction* TSchemeShard::CreateTxProgressImport(ui64 id, const TMaybe<ui32>& itemIdx) {
+    return new TImport::TTxProgress(this, id, itemIdx);
+}
+
+ITransaction* TSchemeShard::CreateTxProgressImport(TEvPrivate::TEvImportSchemeReady::TPtr& ev) {
+    return new TImport::TTxProgress(this, ev);
+}
+
+ITransaction* TSchemeShard::CreateTxProgressImport(TEvPrivate::TEvImportSchemaMappingReady::TPtr& ev) {
+    return new TImport::TTxProgress(this, ev);
+}
+
+ITransaction* TSchemeShard::CreateTxProgressImport(TEvPrivate::TEvImportSchemeQueryResult::TPtr& ev) {
+    return new TImport::TTxProgress(this, ev);
+}
+
+ITransaction* TSchemeShard::CreateTxProgressImport(TEvPrivate::TEvImportKesusResult::TPtr& ev) {
+    return new TImport::TTxProgress(this, ev);
+}
+
+ITransaction* TSchemeShard::CreateTxProgressImport(TEvTxAllocatorClient::TEvAllocateResult::TPtr& ev) {
+    return new TImport::TTxProgress(this, ev);
+}
+
+ITransaction* TSchemeShard::CreateTxProgressImport(TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& ev) {
+    return new TImport::TTxProgress(this, ev);
+}
+
+ITransaction* TSchemeShard::CreateTxProgressImport(TEvIndexBuilder::TEvCreateResponse::TPtr& ev) {
+    return new TImport::TTxProgress(this, ev);
+}
+
+ITransaction* TSchemeShard::CreateTxProgressImport(TTxId completedTxId) {
+    return new TImport::TTxProgress(this, completedTxId);
+}
+
+} // NSchemeShard
+} // NKikimr
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

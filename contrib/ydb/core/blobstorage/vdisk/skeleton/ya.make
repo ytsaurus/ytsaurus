@@ -1,0 +1,71 @@
+LIBRARY()
+
+PEERDIR(
+    library/cpp/html/escape
+    contrib/ydb/core/base
+    contrib/ydb/core/blobstorage/base
+    contrib/ydb/core/blobstorage/vdisk/balance
+    contrib/ydb/core/blobstorage/vdisk/hulldb/base
+    contrib/ydb/core/blobstorage/vdisk/hulldb/bulksst_add
+    contrib/ydb/core/blobstorage/vdisk/leader
+    contrib/ydb/core/blobstorage/vdisk/metadata
+    contrib/ydb/core/blobstorage/vdisk/synclog
+    contrib/ydb/core/protos
+)
+
+SRCS(
+    defs.h
+    blobstorage_db.cpp
+    blobstorage_db.h
+    blobstorage_monactors.cpp
+    blobstorage_monactors.h
+    blobstorage_skeleton.cpp
+    blobstorage_skeleton.h
+    blobstorage_skeletonerr.h
+    blobstorage_skeletonfront.cpp
+    blobstorage_skeletonfront.h
+    blobstorage_syncfull.cpp
+    blobstorage_syncfull.h
+    blobstorage_syncfullhandler.cpp
+    blobstorage_syncfullhandler.h
+    blobstorage_takedbsnap.h
+    skeleton_block_and_get.cpp
+    skeleton_block_and_get.h
+    skeleton_burst_counter_publisher.cpp
+    skeleton_burst_counter_publisher.h
+    skeleton_capturevdisklayout.h
+    skeleton_compactionstate.cpp
+    skeleton_compactionstate.h
+    skeleton_events.h
+    skeleton_fresh_admission.cpp
+    skeleton_fresh_admission.h
+    skeleton_loggedrec.cpp
+    skeleton_loggedrec.h
+    skeleton_mon_dbmainpage.cpp
+    skeleton_mon_dbmainpage.h
+    skeleton_mon_restore_part.cpp
+    skeleton_mon_restore_part.h
+    skeleton_mon_util.h
+    skeleton_oos_logic.cpp
+    skeleton_oos_logic.h
+    skeleton_oos_tracker.cpp
+    skeleton_oos_tracker.h
+    skeleton_overload_handler.cpp
+    skeleton_overload_handler.h
+    skeleton_shred.cpp
+    skeleton_shred.h
+    skeleton_vmultiput_actor.cpp
+    skeleton_vmultiput_actor.h
+    skeleton_vmovedpatch_actor.cpp
+    skeleton_vmovedpatch_actor.h
+    skeleton_vpatch_actor.cpp
+    skeleton_vpatch_actor.h
+    skeleton_vrestore_part.cpp
+    skeleton_vrestore_part.h
+)
+
+END()
+
+RECURSE_FOR_TESTS(
+    ut
+)
