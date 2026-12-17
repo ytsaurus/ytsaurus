@@ -523,9 +523,6 @@
             "checksum": "c9c1ae35f9709228eb993f230bbf731a",
             "size": 10069,
             "uri": "https://{canondata_backend}/21537087/16d00f590b7b8eda45442461205ba61915dbc0a9/resource.tar.gz#test.test_blocks-type_and_callable_stats--Results_/results.txt"
-        },
-        {
-            "uri": "file://test.TestYtFile_blocks-type_and_callable_stats-.test_Results_/extracted"
         }
     ],
     "test.TestYtFile_column_group-hint-perusage.test[Debug]": [
