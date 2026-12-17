@@ -1,0 +1,13 @@
+JAVA_CONTRIB()
+
+VERSION(3.4.0)
+
+LICENSE(BSD-3-Clause)
+
+JAR_RESOURCE(479484767)
+
+SRC_RESOURCE(479484610)
+
+ORIGINAL_SOURCE(https://github.com/google/protobuf)
+
+END()
