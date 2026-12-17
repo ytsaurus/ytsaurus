@@ -2,7 +2,7 @@ from base import ClickHouseTestBaseWithSharedClique, enable_sequoia
 
 from helpers import get_schema_from_description
 
-from yt_commands import (write_table, authors, create, get, read_table, concatenate)
+from yt_commands import write_table, authors, create, get, read_table, concatenate, raises_yt_error
 
 from yt_type_helpers import (decimal_type, optional_type, list_type, tuple_type, make_schema, normalize_schema_v3)
 
@@ -91,6 +91,27 @@ class TestComposite(ClickHouseTestBaseWithSharedClique):
             else:
                 assert actual.get(b"maybe", yson.YsonEntity()) == yson.YsonEntity()
                 assert actual[b"items"] == []
+
+    @authors("ivanzhukov")
+    @pytest.mark.parametrize("as_list", [False, True], ids=["scalar", "list"])
+    @pytest.mark.parametrize(
+        "value",
+        ["(NULL, 0)", "(fromUnixTimestamp64Micro(42), NULL)"],
+        ids=["null_timestamp", "null_timezone"],
+    )
+    def test_tz_tuple_rejects_partial_nulls(self, clique, as_list, value):
+        table = f"{self.tmp_path}/tz_target"
+        column_type = optional_type("tz_timestamp64")
+        if as_list:
+            column_type = list_type(column_type)
+            value = f"[{value}]"
+        create("table", table, attributes={"schema": [{"name": "ts", "type_v3": column_type}]})
+
+        with raises_yt_error("both tuple elements must be NULL or be present"):
+            clique.make_query(
+                f'insert into "{table}" select {value}',
+                settings={"chyt.conversion.tz_types_as_tuples": 1},
+            )
 
     @authors("ivanzhukov")
     @pytest.mark.parametrize("as_tuple", [False, True])
