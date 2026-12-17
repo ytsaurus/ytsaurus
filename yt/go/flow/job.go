@@ -58,6 +58,50 @@ type computationSpec struct {
 	InputStreamIDs *[]string `yson:"input_stream_ids"`
 }
 
+type joinerSpec struct {
+	JoinOn struct {
+		KeySchemaOverride schema.Schema `yson:"key_schema_override"`
+	} `yson:"join_on"`
+}
+
+// JoinerKeySchema is the key layout a joiner declares via join_on/key_schema_override.
+//
+// The worker keys the states of such a joiner on Wire, which routinely carries an
+// expression column no companion can evaluate. Stripped is the same layout without those
+// columns, and is what a companion addresses the states by. Dropping them merges no
+// distinct keys: an expression may only read columns of its own schema, so every column
+// an expression reads survives.
+type JoinerKeySchema struct {
+	wire     Schema
+	stripped Schema
+}
+
+// Wire returns the layout the worker keys the joined states on.
+func (s JoinerKeySchema) Wire() Schema {
+	return s.wire
+}
+
+// Stripped returns the layout without expression columns.
+func (s JoinerKeySchema) Stripped() Schema {
+	return s.stripped
+}
+
+// strip re-lays a key the worker sent out on the stripped schema.
+//
+// It reports false for a key that is not laid out on the wire schema, which then stays
+// addressable exactly as it came: a joiner may share its name with a state the worker
+// keyed on something else.
+func (s JoinerKeySchema) strip(key Payload) (Payload, bool) {
+	if len(key.row) != s.wire.Len() {
+		return Payload{}, false
+	}
+	stripped, err := Payload{row: key.row, schema: s.wire}.Project(s.stripped)
+	if err != nil {
+		return Payload{}, false
+	}
+	return stripped, true
+}
+
 // Job is the configuration of one computation partition.
 type Job struct {
 	id            guid.GUID
@@ -76,6 +120,8 @@ type Job struct {
 	hasInputStreamIDs bool
 
 	companionResources []CompanionResourceReference
+	// Only joiners declaring a key schema override; the rest key on the input's own key.
+	joinerKeySchemas map[string]JoinerKeySchema
 }
 
 // NewJob parses the static and dynamic computation specs.
@@ -98,6 +144,10 @@ func NewJob(id guid.GUID, computationID string, streams StreamSpecs, staticSpec,
 	if err := groupBySchema.validate(); err != nil {
 		return nil, xerrors.Errorf("flow: job %v: group-by schema: %w", id, err)
 	}
+	keySchemas, err := joinerKeySchemas(static.ExternalStateJoiners)
+	if err != nil {
+		return nil, xerrors.Errorf("flow: job %v: %w", id, err)
+	}
 
 	job := &Job{
 		id:                   id,
@@ -109,6 +159,7 @@ func NewJob(id guid.GUID, computationID string, streams StreamSpecs, staticSpec,
 		internalStates:       internalStates,
 		externalStates:       sortedKeys(static.ExternalStateManagers),
 		joinedExternalStates: sortedKeys(static.ExternalStateJoiners),
+		joinerKeySchemas:     keySchemas,
 	}
 	if static.InputStreamIDs != nil {
 		job.inputStreamIDs = *static.InputStreamIDs
@@ -173,6 +224,13 @@ func (j *Job) CompanionResources() []CompanionResourceReference {
 	return j.companionResources
 }
 
+// JoinerKeySchema returns the key layout a joiner declares via join_on/key_schema_override.
+// A joiner declaring none is addressed by the input's own key and reports false.
+func (j *Job) JoinerKeySchema(name string) (JoinerKeySchema, bool) {
+	keySchema, ok := j.joinerKeySchemas[name]
+	return keySchema, ok
+}
+
 // ValidateInternalStateName checks that an internal state is declared.
 func (j *Job) ValidateInternalStateName(name string) error {
 	if !slices.Contains(j.internalStates, name) {
@@ -232,6 +290,44 @@ func internalStateNames(parameters Parameters) ([]string, error) {
 	}
 	slices.Sort(names)
 	return slices.Compact(names), nil
+}
+
+func joinerKeySchemas(joiners map[string]yson.RawValue) (map[string]JoinerKeySchema, error) {
+	var keySchemas map[string]JoinerKeySchema
+	for name, raw := range joiners {
+		var spec joinerSpec
+		if err := yson.Unmarshal(raw, &spec); err != nil {
+			return nil, xerrors.Errorf("joined external state %q: %w", name, err)
+		}
+		if len(spec.JoinOn.KeySchemaOverride.Columns) == 0 {
+			continue
+		}
+		keySchema, err := newJoinerKeySchema(spec.JoinOn.KeySchemaOverride)
+		if err != nil {
+			return nil, xerrors.Errorf("joined external state %q: key schema override: %w", name, err)
+		}
+		if keySchemas == nil {
+			keySchemas = map[string]JoinerKeySchema{}
+		}
+		keySchemas[name] = keySchema
+	}
+	return keySchemas, nil
+}
+
+func newJoinerKeySchema(table schema.Schema) (JoinerKeySchema, error) {
+	stripped := table.Copy()
+	stripped.Columns = slices.DeleteFunc(stripped.Columns, func(column schema.Column) bool {
+		return column.Expression != ""
+	})
+
+	keySchema := JoinerKeySchema{wire: NewSchema(table), stripped: NewSchema(stripped)}
+	if err := keySchema.wire.validate(); err != nil {
+		return JoinerKeySchema{}, err
+	}
+	if err := keySchema.stripped.validate(); err != nil {
+		return JoinerKeySchema{}, err
+	}
+	return keySchema, nil
 }
 
 func sortedKeys(m map[string]yson.RawValue) []string {

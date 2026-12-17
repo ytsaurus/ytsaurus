@@ -106,7 +106,29 @@ func (r *RequestRuntime) LoadJoinedExternalState(name string, stateSchema Schema
 	if err != nil {
 		return err
 	}
-	return holder.Load(key, value)
+
+	// The worker keys a joiner declaring an override on the override schema, which the
+	// companion cannot rebuild; index the entry under the projection a lookup produces too.
+	keySchema, hasOverride := r.job.JoinerKeySchema(name)
+	if hasOverride {
+		// The caller bound the row to the group-by schema, under which its cells read as
+		// the wrong columns; rebind it to the layout the worker actually sent.
+		if len(key.row) == keySchema.Wire().Len() {
+			key = NewPayload(key.row, keySchema.Wire())
+		}
+	}
+
+	if err := holder.Load(key, value); err != nil {
+		return err
+	}
+	if !hasOverride {
+		return nil
+	}
+	alias, ok := keySchema.strip(key)
+	if !ok {
+		return nil
+	}
+	return holder.LoadAlias(alias, key)
 }
 
 // LoadExternalStateTimestamp configures an owned state even if the request contains no rows.
@@ -227,6 +249,32 @@ func (r *RequestRuntime) ExternalState(name string) (*StatesHolder[ExternalState
 // JoinedExternalState returns the named joined external state.
 func (r *RequestRuntime) JoinedExternalState(name string) (*StatesHolder[ExternalState], error) {
 	return externalHolder(r.joined, name, r.job.ValidateJoinedExternalStateName)
+}
+
+// joinerKey returns the key a joined state is addressed by for one input.
+//
+// Mirrors what the worker preloads: a message joins on its payload and a timer on its
+// key, both projected onto the override, while a visit already carries the bucket key
+// and is never projected. Resolving a message from the partition key would keep missing
+// whenever the override names a column the group-by schema does not carry.
+func (r *RequestRuntime) joinerKey(name string, input Input) (Payload, error) {
+	keySchema, ok := r.job.JoinerKeySchema(name)
+	if !ok {
+		return input.PartitionKey(), nil
+	}
+	if _, isVisit := input.(Visit); isVisit {
+		return input.PartitionKey(), nil
+	}
+
+	source := input.PartitionKey()
+	if message, ok := input.(ExtendedMessage); ok {
+		source = message.Payload
+	}
+	key, err := source.Project(keySchema.Stripped())
+	if err != nil {
+		return Payload{}, xerrors.Errorf("flow: joined external state %q: %w", name, err)
+	}
+	return key, nil
 }
 
 func (r *RequestRuntime) loadExternalHolder(
@@ -788,8 +836,12 @@ func OpenJoinedExternalState(rt Runtime, name string, input Input) (JoinedExtern
 	if err != nil {
 		return JoinedExternalStateAccessor{}, err
 	}
+	key, err := rt.joinerKey(name, input)
+	if err != nil {
+		return JoinedExternalStateAccessor{}, err
+	}
 	return JoinedExternalStateAccessor{
-		state: ExternalStateAccessor{holder: holder, key: input.PartitionKey()},
+		state: ExternalStateAccessor{holder: holder, key: key},
 	}, nil
 }
 

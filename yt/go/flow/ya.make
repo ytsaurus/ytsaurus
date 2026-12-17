@@ -25,6 +25,7 @@ GO_TEST_SRCS(
     cpu_test.go
     flow_test.go
     job_test.go
+    joiner_key_override_test.go
     message_test.go
     memory_test.go
     output_test.go
