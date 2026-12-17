@@ -9,7 +9,7 @@ PEERDIR(
 )
 
 RESOURCE(
-    yql/essentials/data/language/langver.json /yql/langver.json
+    yql/essentials/data/language_stable/langver.json /yql/langver.json
 )
 
 END()
