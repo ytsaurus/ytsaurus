@@ -5,6 +5,8 @@
 
 #include <yt/yt/ytlib/cell_master_client/cell_directory.h>
 
+#include <yt/yt/ytlib/node_tracker_client/node_directory_synchronizer.h>
+
 #include <yt/yt/ytlib/sequoia_client/client.h>
 #include <yt/yt/ytlib/sequoia_client/connection.h>
 #include <yt/yt/ytlib/sequoia_client/records/chunk_replicas.record.h>
@@ -112,6 +114,29 @@ public:
         return replicas;
     }
 
+    std::optional<NHydra::TRevision> FindReplicasRevision(TChunkId chunkId) override
+    {
+        YT_VERIFY(IsPhysicalChunkType(TypeFromId(chunkId)));
+
+        auto entriesGuard = ReaderGuard(EntriesLock_);
+        auto it = Entries_.find(chunkId);
+        if (it == Entries_.end()) {
+            return std::nullopt;
+        }
+
+        auto& entry = *it->second;
+        auto entryGuard = Guard(entry.Lock);
+        if (auto replicas = entry.Future.TryGet();
+            replicas &&
+            replicas->IsOK() &&
+            replicas->Value())
+        {
+            return replicas->Value().Revision;
+        }
+
+        return std::nullopt;
+    }
+
     std::vector<TFuture<TAllyReplicasInfo>> GetReplicas(
         const std::vector<TChunkId>& chunkIds) override
     {
@@ -177,7 +202,13 @@ public:
         MissesCounter_.Increment(missCount);
 
         if (!missingIndices.empty()) {
-            auto handler = EnableSequoiaReplicasLocate_.load(std::memory_order::relaxed)
+            auto connection = Connection_.Lock();
+            // Sequoia lookup returns bare node ids without node descriptors, so it requires
+            // an active node directory synchronizer. Fall back to master locate otherwise.
+            bool useSequoia = EnableSequoiaReplicasLocate_.load(std::memory_order::relaxed) &&
+                connection &&
+                HasActiveNodeDirectorySynchronizer(connection);
+            auto handler = useSequoia
                 ? &TChunkReplicaCache::SequoiaLocateReplicas
                 : &TChunkReplicaCache::MasterLocateReplicas;
             (this->*handler)(std::move(chunkIds), std::move(stillMissingIndices), std::move(stillMissingPromises));
@@ -873,7 +904,9 @@ private:
 
         ChunksRefreshedInCurrentGeneration_ += std::ssize(chunkIdsToRefresh);
 
-        if (EnableSequoiaReplicasRefresh_.load(std::memory_order::relaxed)) {
+        if (EnableSequoiaReplicasRefresh_.load(std::memory_order::relaxed) &&
+            HasActiveNodeDirectorySynchronizer(connection))
+        {
             const auto& idMapping = NSequoiaClient::NRecords::TChunkReplicasDescriptor::Get()->GetIdMapping();
             TColumnFilter columnFilter{idMapping.StoredReplicas};
 
