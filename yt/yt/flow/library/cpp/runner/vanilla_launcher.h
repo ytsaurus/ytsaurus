@@ -10,6 +10,8 @@
 
 #include <yt/yt/client/security_client/acl.h>
 
+#include <yt/yt/client/transaction_client/public.h>
+
 #include <yt/yt/client/ypath/rich.h>
 
 #include <yt/yt/core/ytree/size.h>
@@ -219,6 +221,8 @@ struct TFlowVanillaOptions
     //! Proxy URL aliasing rules propagated into the job environment; when empty, the launcher's own
     //! YT_PROXY_URL_ALIASING_CONFIG environment variable is propagated instead.
     THashMap<std::string, std::string> ProxyUrlAliasingRules;
+    //! User transaction controlling the lifetime of the operation, if any.
+    NTransactionClient::TTransactionId TransactionId;
 };
 
 //! Builds and starts a Flow vanilla operation (controller + worker) via StartOperation, uploading the
