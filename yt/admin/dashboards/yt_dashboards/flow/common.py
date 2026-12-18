@@ -208,6 +208,30 @@ def build_versions(worker_host_aggr: bool = True, backend: str = "monitoring"):
     ).owner
 
 
+def add_ready_backlog_count_cell(row):
+    return row.cell(
+        "Ready backlog (messages)",
+        MonitoringExpr(FlowController("yt.flow.controller.streams.ready_count_lag"))
+            .alias("{{stream_id}}")
+            .unit("UNIT_COUNT"),
+        description=(
+            "Number of unprocessed messages ready for processing. "
+            "For timer details, see [documentation]"
+            "(https://yt.yandex-team.ru/docs/flow/concepts/timers#monitoring)."))
+
+
+def add_ready_backlog_size_cell(row):
+    return row.cell(
+        "Ready backlog (bytes)",
+        MonitoringExpr(FlowController("yt.flow.controller.streams.ready_byte_size_lag"))
+            .alias("{{stream_id}}")
+            .unit("UNIT_BYTES_SI"),
+        description=(
+            "Sum of available size estimates in bytes for unprocessed messages ready for processing. "
+            "For timer details, see [documentation]"
+            "(https://yt.yandex-team.ru/docs/flow/concepts/timers#monitoring)."))
+
+
 def build_event_lag_percentile(metric: str, percentile: str, computation_id, group_labels: list, backend: str):
     """Percentile of an event lag histogram sensor, one line per group_labels combination.
 
