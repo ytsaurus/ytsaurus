@@ -1780,7 +1780,8 @@ TYsonString TLiveFlowExecutorRuntime::ReadStates(const TYsonString& serializedAr
                     RootStatusProfiler_,
                     ControllerProfiler().WithPrefix("/flow_executor"),
                     converterCache,
-                    Logger);
+                    Logger,
+                    Controller_);
                 auto externalFilters = BuildExternalStateFilters(
                     argument,
                     bundle,
@@ -1952,7 +1953,8 @@ TYsonString TLiveFlowExecutorRuntime::DeleteStates(const TYsonString& serialized
                     RootStatusProfiler_,
                     ControllerProfiler().WithPrefix("/flow_executor"),
                     converterCache,
-                    Logger);
+                    Logger,
+                    Controller_);
                 auto externalFilters = BuildExternalStateFilters(
                     argument,
                     bundle,

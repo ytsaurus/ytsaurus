@@ -1,6 +1,9 @@
 #include "state_access.h"
 
+#include "controller.h"
+
 #include <yt/yt/flow/library/cpp/common/registry.h>
+#include <yt/yt/flow/library/cpp/common/resource.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
 #include <yt/yt/flow/library/cpp/misc/retryable_transaction.h>
@@ -8,6 +11,8 @@
 
 #include <yt/yt/client/api/client.h>
 #include <yt/yt/client/api/transaction.h>
+
+#include <yt/yt/core/actions/cancelable_context.h>
 
 #include <yt/yt/core/concurrency/scheduler_api.h>
 #include <yt/yt/core/concurrency/serialized_invoker.h>
@@ -131,6 +136,37 @@ void TDeleteStatesResponse::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+////////////////////////////////////////////////////////////////////////////////
+
+void ValidateResourceLifetime(const TControllerExternalStateBundle& bundle)
+{
+    if (bundle.ResourceLifetime && bundle.ResourceLifetime->IsCanceled()) {
+        bundle.ResourceLifetime->GetCancelationError()
+            .ThrowOnError();
+    }
+}
+
+template <class T>
+TErrorOr<T> WaitForExternalState(const TControllerExternalStateBundle& bundle, TFuture<T> future)
+{
+    if (bundle.ResourceLifetime) {
+        // Cancel only the external operation, so the caller can still return internal rows.
+        future = future.ToImmediatelyCancelable();
+        bundle.ResourceLifetime->PropagateTo(future);
+    }
+    auto resultOrError = WaitFor(std::move(future));
+    ValidateResourceLifetime(bundle);
+    return resultOrError;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
 TControllerExternalStateBundle BuildControllerExternalStateBundle(
     const TFlowViewPtr& flowView,
     const TComputationId& computationId,
@@ -140,7 +176,8 @@ TControllerExternalStateBundle BuildControllerExternalStateBundle(
     const IStatusProfilerPtr& statusProfiler,
     const NProfiling::TProfiler& profiler,
     const IPayloadConverterCachePtr& converterCache,
-    const NLogging::TLogger& logger)
+    const NLogging::TLogger& logger,
+    const NController::IControllerPtr& controller)
 {
     const auto& pipelineSpec = flowView->CurrentSpec->GetValue();
     auto computationIt = pipelineSpec->Computations.find(computationId);
@@ -161,20 +198,22 @@ TControllerExternalStateBundle BuildControllerExternalStateBundle(
     bundle.StateCache = New<TStateCache>(New<TDynamicStateCacheSpec>(), NProfiling::TProfiler{});
     auto jobStateCache = bundle.StateCache->WithJob(TJobId(TGuid::Create()), NProfiling::TProfiler{});
 
-    auto resourceManagerContext = New<TResourceManagerContext>();
-    resourceManagerContext->PipelineAuthenticator = authenticator;
-    resourceManagerContext->ClientsCache = clientsCache;
-    resourceManagerContext->PipelinePath = pipelinePath;
-    resourceManagerContext->Logger = logger;
-    resourceManagerContext->Profiler = NProfiling::TProfiler{};
-    resourceManagerContext->StatusProfiler = statusProfiler;
-    resourceManagerContext->Invoker = perRequestInvoker;
-    resourceManagerContext->IsController = true;
-    resourceManagerContext->Computations = pipelineSpec->Computations;
-    bundle.ResourceManager = CreateResourceManager(
-        std::move(resourceManagerContext),
-        pipelineSpec->Resources,
-        dynamicPipelineSpec->Resources);
+    if (!controller) {
+        auto resourceManagerContext = New<TResourceManagerContext>();
+        resourceManagerContext->PipelineAuthenticator = authenticator;
+        resourceManagerContext->ClientsCache = clientsCache;
+        resourceManagerContext->PipelinePath = pipelinePath;
+        resourceManagerContext->Logger = logger;
+        resourceManagerContext->Profiler = NProfiling::TProfiler{};
+        resourceManagerContext->StatusProfiler = statusProfiler;
+        resourceManagerContext->Invoker = perRequestInvoker;
+        resourceManagerContext->IsController = true;
+        resourceManagerContext->Computations = pipelineSpec->Computations;
+        bundle.ResourceManager = CreateResourceManager(
+            std::move(resourceManagerContext),
+            pipelineSpec->Resources,
+            dynamicPipelineSpec->Resources);
+    }
 
     THashSet<TResourceId> requiredResourceIds;
     THashMap<TResourceId, IResourcePtr> staticResources;
@@ -182,14 +221,35 @@ TControllerExternalStateBundle BuildControllerExternalStateBundle(
         if (!resourceDescription->Controller) {
             continue;
         }
-        requiredResourceIds.insert(resourceId);
+
+        if (!bundle.ResourceManager) {
+            auto version = flowView->CurrentSpec->GetVersion();
+            auto resources = controller->FindComputationResources(computationId, version);
+
+            THROW_ERROR_EXCEPTION_UNLESS(resources, "Controller resource %Qv is not ready for static spec version %v", resourceId, version);
+
+            bundle.ResourceManager = std::move(resources->ResourceManager);
+            bundle.ResourceLifetime = std::move(resources->CancelableContext);
+        }
+
+        auto resource = bundle.ResourceManager->Get(resourceId);
+        if (controller) {
+            resource->GetStatus().Error.ThrowOnError();
+        } else {
+            requiredResourceIds.insert(resourceId);
+        }
+
         auto aliasResourceId = resourceDescription->Alias ? *resourceDescription->Alias : resourceId;
-        EmplaceOrCrash(staticResources, aliasResourceId, bundle.ResourceManager->Get(resourceId));
+        EmplaceOrCrash(staticResources, aliasResourceId, std::move(resource));
     }
-    // LoadRequiredResources also awaits the always-on resources (loaded eagerly, outside
-    // RequiredResourceIds), so it is called even when requiredResourceIds is empty.
-    WaitFor(bundle.ResourceManager->LoadRequiredResources(requiredResourceIds))
-        .ThrowOnError();
+
+    ValidateResourceLifetime(bundle);
+
+    if (!controller) {
+        // Also wait for always-on resources when the computation requires none.
+        WaitFor(bundle.ResourceManager->LoadRequiredResources(requiredResourceIds))
+            .ThrowOnError();
+    }
 
     for (const auto& [name, spec] : computationSpec->ExternalStateManagers) {
         auto context = New<TExternalStateManagerContext>();
@@ -366,6 +426,7 @@ namespace {
 // both Mode-1/2 (single-key wrap) and Mode-3 (list of keys returned by List).
 template <class TExternal>
 void FetchExternalKeys(
+    const TControllerExternalStateBundle& bundle,
     const TExternal& external,
     const TStateName& name,
     const std::vector<TKey>& keys,
@@ -376,8 +437,9 @@ void FetchExternalKeys(
         return;
     }
     try {
+        ValidateResourceLifetime(bundle);
         THashSet<TKey> keySet(keys.begin(), keys.end());
-        WaitFor(external->PreloadKeyStates(keySet))
+        WaitForExternalState(bundle, external->PreloadKeyStates(keySet))
             .ThrowOnError();
         for (const auto& key : keys) {
             auto state = external->GetState(key);
@@ -439,8 +501,9 @@ TReadExternalStatesResult ReadExternalStates(
             keys.push_back(*filter.ExactKey);
         } else {
             try {
+                ValidateResourceLifetime(bundle);
                 external->ValidateListable();
-                auto listed = WaitFor(external->List(TExternalFilter{}, perFilterLimit, std::nullopt))
+                auto listed = WaitForExternalState(bundle, external->List(TExternalFilter{}, perFilterLimit, std::nullopt))
                     .ValueOrThrow();
                 keys = std::move(listed.Keys);
             } catch (const std::exception& ex) {
@@ -448,7 +511,7 @@ TReadExternalStatesResult ReadExternalStates(
                 return;
             }
         }
-        FetchExternalKeys(external, filter.Name, keys, grouped, result.Errors);
+        FetchExternalKeys(bundle, external, filter.Name, keys, grouped, result.Errors);
     };
 
     for (const auto& filter : filters) {
@@ -485,19 +548,23 @@ namespace {
 ////////////////////////////////////////////////////////////////////////////////
 
 void RunExternalDeleteSync(
+    const TControllerExternalStateBundle& bundle,
     const IExternalStateManagerPtr& manager,
     const NApi::IClientPtr& client,
     bool commit,
     bool anyMatched)
 {
+    ValidateResourceLifetime(bundle);
     auto retryableTx = CreateRetryableTransaction();
     manager->Sync(retryableTx);
     if (!commit || !anyMatched) {
         return;
     }
-    auto ytTx = WaitFor(client->StartTransaction(NTransactionClient::ETransactionType::Tablet))
+    auto ytTx = WaitForExternalState(bundle, client->StartTransaction(NTransactionClient::ETransactionType::Tablet))
         .ValueOrThrow();
     retryableTx->DoAttempt(ytTx);
+    ValidateResourceLifetime(bundle);
+    // Once submitted, account for the actual commit result even if the controller stops.
     WaitFor(ytTx->Commit())
         .ThrowOnError();
 }
@@ -536,15 +603,16 @@ TDeleteExternalStatesResult DeleteExternalStates(
         const auto& manager = it->second.Manager;
 
         try {
+            ValidateResourceLifetime(bundle);
             if (filter.ExactKey) {
-                WaitFor(manager->PreloadKeyStates({*filter.ExactKey}))
+                WaitForExternalState(bundle, manager->PreloadKeyStates({*filter.ExactKey}))
                     .ThrowOnError();
                 auto state = manager->GetState(*filter.ExactKey);
                 bool matched = state && !state->IsEmpty();
                 if (matched) {
                     state->Clear();
                 }
-                RunExternalDeleteSync(manager, client, commit, matched);
+                RunExternalDeleteSync(bundle, manager, client, commit, matched);
                 if (matched) {
                     countMatch(filter.Name);
                 }
@@ -552,13 +620,15 @@ TDeleteExternalStatesResult DeleteExternalStates(
                 manager->ValidateListable();
                 std::optional<TKey> continuation;
                 while (true) {
-                    auto listed = WaitFor(manager->List(IExternalStateManager::TFilter{}, StateAccessBatchSize, continuation))
+                    auto listed = WaitForExternalState(
+                        bundle,
+                        manager->List(IExternalStateManager::TFilter{}, StateAccessBatchSize, continuation))
                         .ValueOrThrow();
                     if (listed.Keys.empty()) {
                         break;
                     }
                     THashSet<TKey> keys(listed.Keys.begin(), listed.Keys.end());
-                    WaitFor(manager->PreloadKeyStates(keys))
+                    WaitForExternalState(bundle, manager->PreloadKeyStates(keys))
                         .ThrowOnError();
                     i64 matchedHere = 0;
                     for (const auto& key : listed.Keys) {
@@ -568,13 +638,14 @@ TDeleteExternalStatesResult DeleteExternalStates(
                             ++matchedHere;
                         }
                     }
-                    RunExternalDeleteSync(manager, client, commit, matchedHere > 0);
+                    RunExternalDeleteSync(bundle, manager, client, commit, matchedHere > 0);
                     for (i64 i = 0; i < matchedHere; ++i) {
                         countMatch(filter.Name);
                     }
                     if (!listed.OffsetExclusive) {
                         break;
                     }
+                    ValidateResourceLifetime(bundle);
                     continuation = std::move(listed.OffsetExclusive);
                 }
             }

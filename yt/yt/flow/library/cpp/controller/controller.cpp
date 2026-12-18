@@ -18,9 +18,11 @@
 
 #include <yt/yt/flow/library/cpp/client/public.h>
 
+#include <yt/yt/flow/library/cpp/common/computation_controller.h>
 #include <yt/yt/flow/library/cpp/common/dynamic_spec.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/resource.h>
+#include <yt/yt/flow/library/cpp/common/resource_manager.h>
 #include <yt/yt/flow/library/cpp/common/schema.h>
 #include <yt/yt/flow/library/cpp/common/time_provider.h>
 
@@ -383,6 +385,33 @@ public:
         , StatusProfiler_(std::move(statusProfiler))
         , SpecValidationErrorState_(StatusProfiler_->ErrorState("/spec_validation"))
     { }
+
+    TFuture<std::optional<TComputationResources>> FindComputationResources(
+        const TComputationId& computationId,
+        TVersion specVersion)
+    {
+        return BIND([this, this_ = MakeStrong(this), computationId, specVersion] () -> std::optional<TComputationResources> {
+            YT_ASSERT_INVOKER_AFFINITY(MainCycleInvoker_);
+
+            auto manager = JobManager_ ? JobManager_->FindResourceManager(specVersion) : nullptr;
+            if (!manager) {
+                return std::nullopt;
+            }
+
+            const auto& controllers = JobManager_->GetComputationControllers();
+            auto it = controllers.find(computationId);
+            if (it == controllers.end()) {
+                return std::nullopt;
+            }
+
+            return TComputationResources{
+                .ResourceManager = std::move(manager),
+                .CancelableContext = it->second->GetCancelableContext(),
+            };
+        })
+            .AsyncVia(MainCycleInvoker_)
+            .Run();
+    }
 
     const IVersionProviderPtr& GetVersionProvider() const
     {
@@ -804,6 +833,7 @@ private:
                 context->TimeProvider = TimeProvider_;
                 context->VersionProvider = VersionProvider_;
                 context->StatusProfiler = StatusProfiler_->WithPrefix("/job_manager");
+                context->SpecVersion = spec->GetVersion();
                 JobManager_ = CreateJobManager(std::move(context), executionSpec->PipelineSpec->GetValue(), executionSpec->DynamicPipelineSpec->GetValue(), flowView->State->JobManagerState, PipelineAuthenticator_);
                 ValidateJobManager();
             } catch (const std::exception& ex) {
@@ -1399,6 +1429,23 @@ public:
     {
         EnsureIsLeader();
         return FlowViewKeeper_;
+    }
+
+    std::optional<TComputationResources> FindComputationResources(
+        const TComputationId& computationId,
+        TVersion specVersion) const override
+    {
+        EnsureIsLeader();
+        auto guard = Guard(StartLock_);
+        auto leader = WeakLeader_.Lock();
+        guard.Release();
+
+        if (!leader) {
+            return std::nullopt;
+        }
+
+        return WaitFor(leader->FindComputationResources(computationId, specVersion))
+            .ValueOrThrow();
     }
 
     TNodeInfoPtr GetNodeInfo() const override
@@ -2017,6 +2064,13 @@ private:
 };
 
 ////////////////////////////////////////////////////////////////////////////////
+
+std::optional<TComputationResources> IController::FindComputationResources(
+    const TComputationId& /*computationId*/,
+    TVersion /*specVersion*/) const
+{
+    return std::nullopt;
+}
 
 IControllerPtr CreateController(
     TControllerConfigPtr config,

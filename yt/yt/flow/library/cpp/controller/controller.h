@@ -12,6 +12,14 @@ namespace NYT::NFlow::NController {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TComputationResources
+{
+    IResourceManagerPtr ResourceManager;
+    TCancelableContextPtr CancelableContext;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct IController
     : public TRefCounted
 {
@@ -26,6 +34,12 @@ struct IController
     virtual void RegisterJobStatus(const TJobId& jobId, TJobStatusPtr status) = 0;
 
     virtual void RegisterWorkerStatus(TStringBuf workerAddress, TWorkerStatusPtr status) = 0;
+
+    //! Returns the loaded resources and their lifetime for |computationId| at |specVersion|.
+    //! The default returns nullopt. Controllers providing resources must override this method.
+    virtual std::optional<TComputationResources> FindComputationResources(
+        const TComputationId& computationId,
+        TVersion specVersion) const;
 };
 
 DEFINE_REFCOUNTED_TYPE(IController);

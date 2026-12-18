@@ -21,6 +21,7 @@
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/unittests/mock/authenticator.h>
 
+#include <yt/yt/flow/library/cpp/computation/external_state_manager_base.h>
 #include <yt/yt/flow/library/cpp/computation/universal_controller.h>
 
 #include <yt/yt/flow/library/cpp/connectors/common/ordered_batching_async_sink_base.h>
@@ -47,7 +48,9 @@
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/concurrency/fair_share_action_queue.h>
 #include <yt/yt/core/concurrency/fair_share_thread_pool.h>
+#include <yt/yt/core/concurrency/scheduler_api.h>
 
+#include <yt/yt/core/misc/collection_helpers.h>
 #include <yt/yt/core/misc/protobuf_helpers.h>
 
 #include <yt/yt/core/rpc/local_channel.h>
@@ -698,6 +701,279 @@ void AddStreamProducer(const TPipelineSpecPtr& spec, const TStreamId& streamId)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+class TStateAccessExternalStateManager
+    : public TExternalStateManagerBase<i64>
+{
+public:
+    using TExternalStateManagerBase::TExternalStateManagerBase;
+
+    TPromise<void> PreloadStarted = NewPromise<void>();
+    TFuture<void> FuturePreloadResult = OKFuture;
+    IStateHolderPtr State;
+
+    IResourcePtr GetResource(const TResourceId& resourceId) const
+    {
+        return GetOrCrash(GetContext()->StaticResources, resourceId);
+    }
+
+    IStateHolderPtr GetState(const TKey& /*key*/) override
+    {
+        return State;
+    }
+
+    TFuture<void> PreloadKeyStates(const THashSet<TKey>& /*keys*/) override
+    {
+        PreloadStarted.TrySet();
+        return FuturePreloadResult;
+    }
+
+    void Sync(IRetryableTransactionPtr /*transaction*/) override
+    { }
+};
+
+YT_FLOW_DEFINE_EXTERNAL_STATE_MANAGER(TStateAccessExternalStateManager);
+
+class TStateAccessExternalStateJoiner
+    : public TExternalStateJoinerBase<i64>
+{
+public:
+    using TExternalStateJoinerBase::TExternalStateJoinerBase;
+
+    IResourcePtr GetResource(const TResourceId& resourceId) const
+    {
+        return GetOrCrash(GetContext()->StaticResources, resourceId);
+    }
+
+    IStateHolderPtr GetState(const TKey& /*key*/) override
+    {
+        return nullptr;
+    }
+
+    TFuture<void> PreloadKeyStates(const THashSet<TKey>& /*keys*/) override
+    {
+        return OKFuture;
+    }
+
+    void Reset() override
+    { }
+};
+
+YT_FLOW_DEFINE_EXTERNAL_STATE_JOINER(TStateAccessExternalStateJoiner);
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST_F(TControllerTest, ExternalStateAccessReusesResourcesOnlyForMatchingStaticSpec)
+{
+    ControllerConfig->WarmUpTime = TDuration::Zero();
+    ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
+
+    auto spec = New<TPipelineSpec>();
+    auto stream = New<TStreamSpec>();
+    stream->Schema = New<NTableClient::TTableSchema>(std::vector{
+        NTableClient::TColumnSchema("hash", NTableClient::EValueType::Uint64).SetRequired(true),
+    });
+    spec->Streams["output"] = stream;
+    AddStreamProducer(spec, "output");
+    auto& computation = GetOrCrash(spec->Computations, "producer");
+    auto resource = New<TResourceSpec>();
+    resource->ResourceClassName = TypeName<TRecoveringResource>();
+    spec->Resources["resource"] = resource;
+    auto description = New<TResourceDescription>();
+    description->Alias = TResourceId("alias");
+    computation->RequiredResourceIds["resource"] = description;
+    auto external = New<TExternalStateManagerSpec>();
+    external->ExternalStateManagerClassName = TypeName<TStateAccessExternalStateManager>();
+    computation->ExternalStateManagers["/state"] = external;
+    auto joiner = New<TExternalStateJoinerSpec>();
+    joiner->ExternalStateJoinerClassName = TypeName<TStateAccessExternalStateJoiner>();
+    computation->ExternalStateJoiners["/joined"] = joiner;
+
+    const auto& state = PersistedStateManagerLocalState;
+    state->Spec->TrySetValue(spec, TestStateVersionProvider);
+    state->FlowView->State->ExecutionSpec->PipelineSpec = CloneYsonStruct(state->Spec);
+    SeedPersistedDynamicSpec("{target_state=paused;computations={producer={};};}");
+    Prepare();
+
+    ExecuteViaControlQueue([&] {
+        StartLeadingAndWaitReady();
+        auto stop = Finally([&] {
+            StopLeading();
+        });
+        const auto version = state->Spec->GetVersion();
+        ASSERT_TRUE(WaitForCondition([&] {
+            return Controller->FindComputationResources("producer", version).has_value();
+        }));
+        auto loaded = Controller->FindComputationResources("producer", version);
+        ASSERT_TRUE(loaded);
+        auto resources = std::move(loaded->ResourceManager);
+        auto view = Controller->GetFlowViewKeeper()->GetFlowView();
+        auto buildBundle = [&] {
+            return BuildControllerExternalStateBundle(
+                view,
+                "producer",
+                YTConnector->GetClientsCache(),
+                YTConnector->GetPipelinePath(),
+                /*authenticator*/ nullptr,
+                RootStatusProfiler,
+                /*profiler*/ {},
+                /*converterCache*/ nullptr,
+                Logger(),
+                Controller);
+        };
+        auto first = buildBundle();
+        auto second = buildBundle();
+        EXPECT_EQ(first.ResourceManager, resources);
+        EXPECT_EQ(second.ResourceManager, resources);
+        EXPECT_NE(first.StateCache, second.StateCache);
+        EXPECT_NE(GetOrCrash(first.Managers, "/state").Manager, GetOrCrash(second.Managers, "/state").Manager);
+        EXPECT_NE(GetOrCrash(first.Joiners, "/joined").Joiner, GetOrCrash(second.Joiners, "/joined").Joiner);
+        auto getManager = [] (const TControllerExternalStateBundle& bundle) {
+            return DynamicPointerCast<TStateAccessExternalStateManager>(GetOrCrash(bundle.Managers, "/state").Manager);
+        };
+        for (const auto* bundle : {&first, &second}) {
+            auto manager = getManager(*bundle);
+            auto joiner = DynamicPointerCast<TStateAccessExternalStateJoiner>(GetOrCrash(bundle->Joiners, "/joined").Joiner);
+            ASSERT_TRUE(manager);
+            ASSERT_TRUE(joiner);
+            EXPECT_EQ(manager->GetResource("alias"), resources->Get("resource"));
+            EXPECT_EQ(joiner->GetResource("alias"), resources->Get("resource"));
+        }
+
+        auto futureResourceDestroyed = resources->Get("resource")->GetDestroyedFuture();
+        resources.Reset();
+        // The controller must release the old resource even if the backing store ignores cancellation.
+        auto blocked = NewPromise<void>();
+        auto unblock = Finally([&] {
+            blocked.TrySet();
+        });
+        auto startRequest = [&] (TControllerExternalStateBundle bundle, bool read) {
+            auto manager = getManager(bundle);
+            manager->FuturePreloadResult = blocked.ToFuture().ToUncancelable();
+            auto futureRequest = BIND([bundle = std::move(bundle), read] {
+                std::vector<TExternalStateFilter> filters = {{.Name = "/state", .ExactKey = MakeKey(ui64(7))}};
+                if (read) {
+                    return ReadExternalStates("producer", bundle, filters, /*limit*/ 1, Logger()).Errors;
+                }
+                return DeleteExternalStates("producer", bundle, filters, /*client*/ nullptr, /*commit*/ false, Logger()).Errors;
+            })
+                .AsyncVia(GetCurrentInvoker())
+                .Run();
+            WaitFor(manager->PreloadStarted.ToFuture().WithTimeout(TDuration::Seconds(5)))
+                .ThrowOnError();
+            return futureRequest;
+        };
+        auto futureRead = startRequest(std::move(first), /*read*/ true);
+        auto futurePreview = startRequest(std::move(second), /*read*/ false);
+
+        {
+            auto guard = Guard(state->Lock);
+            state->Spec->Bump(TestStateVersionProvider);
+        }
+        const auto newVersion = state->Spec->GetVersion();
+        ASSERT_TRUE(WaitForCondition([&] {
+            return Controller->FindComputationResources("producer", newVersion).has_value();
+        }));
+        for (const auto& futureRequest : {futureRead, futurePreview}) {
+            auto errors = WaitFor(futureRequest.WithTimeout(TDuration::Seconds(5)))
+                .ValueOrThrow();
+            EXPECT_THAT(errors, ::testing::ElementsAre(::testing::HasSubstr("Job manager destroyed")));
+        }
+        WaitFor(futureResourceDestroyed.WithTimeout(TDuration::Seconds(5)))
+            .ThrowOnError();
+        EXPECT_FALSE(blocked.IsSet());
+        EXPECT_THROW_WITH_SUBSTRING(buildBundle(), "not ready for static spec version");
+    });
+}
+
+TEST_F(TControllerTest, ExternalStateDeleteWaitsForSubmittedCommitAfterControllerStops)
+{
+    ExecuteViaControlQueue([] {
+        for (bool failCommit : {false, true}) {
+            SCOPED_TRACE(failCommit);
+            auto context = New<TExternalStateManagerContext>();
+            context->ExternalStateManagerSpec = New<TExternalStateManagerSpec>();
+            context->ExternalStateManagerSpec->ExternalStateManagerClassName = TypeName<TStateAccessExternalStateManager>();
+            auto dynamicContext = New<TDynamicExternalStateManagerContext>();
+            dynamicContext->DynamicExternalStateManagerSpec = New<TDynamicExternalStateManagerSpec>();
+            auto manager = New<TStateAccessExternalStateManager>(context, dynamicContext);
+            manager->State = New<TStateHolder<i64>>(42);
+
+            TControllerExternalStateBundle bundle;
+            bundle.Managers["/state"].Manager = manager;
+            bundle.ResourceLifetime = New<TCancelableContext>();
+
+            auto client = New<StrictMock<NApi::TMockClient>>();
+            auto transaction = New<StrictMock<NApi::TMockTransaction>>();
+            EXPECT_CALL(*client, StartTransaction(NTransactionClient::ETransactionType::Tablet, _))
+                .WillOnce(Return(MakeFuture<NApi::ITransactionPtr>(transaction)));
+            auto commitStarted = NewPromise<void>();
+            auto commitResult = NewPromise<TTransactionCommitResult>();
+            EXPECT_CALL(*transaction, Commit(_))
+                .WillOnce([commitStarted, commitResult] (const TTransactionCommitOptions&) {
+                    commitStarted.Set();
+                    return commitResult.ToFuture();
+                });
+
+            auto futureDelete = BIND([bundle, client] {
+                std::vector<TExternalStateFilter> filters = {{.Name = "/state", .ExactKey = MakeKey(ui64(7))}};
+                return DeleteExternalStates("producer", bundle, filters, client, /*commit*/ true, Logger());
+            })
+                .AsyncVia(GetCurrentInvoker())
+                .Run();
+
+            WaitFor(commitStarted.ToFuture().WithTimeout(TDuration::Seconds(5)))
+                .ThrowOnError();
+            bundle.ResourceLifetime->Cancel(TError("Controller stopped"));
+            NConcurrency::Yield();
+            EXPECT_FALSE(futureDelete.IsSet());
+            EXPECT_FALSE(commitResult.IsCanceled());
+
+            if (failCommit) {
+                EXPECT_TRUE(commitResult.TrySet(TError("Injected commit failure")));
+            } else {
+                EXPECT_TRUE(commitResult.TrySet(TTransactionCommitResult{}));
+            }
+            auto result = WaitFor(futureDelete.WithTimeout(TDuration::Seconds(5)))
+                .ValueOrThrow();
+            if (failCommit) {
+                EXPECT_THAT(result.Errors, ::testing::ElementsAre(::testing::HasSubstr("Injected commit failure")));
+                EXPECT_EQ(result.Matched.Total, 0);
+            } else {
+                EXPECT_TRUE(result.Errors.empty());
+                ASSERT_EQ(result.Matched.Total, 1);
+                EXPECT_EQ(GetOrCrash(GetOrCrash(result.Matched.Details, "producer"), "/state"), 1);
+            }
+        }
+    });
+}
+
+TEST_F(TControllerTest, ExternalStateAccessSkipsLookupForWorkerOnlyResources)
+{
+    auto view = New<TFlowView>();
+    auto computation = New<TComputationSpec>();
+    auto description = New<TResourceDescription>();
+    description->Controller = false;
+    computation->RequiredResourceIds["worker_only"] = description;
+    view->CurrentSpec->GetValue()->Computations["computation"] = computation;
+    view->CurrentDynamicSpec->GetValue()->Computations["computation"] = New<TDynamicComputationSpec>();
+
+    ExecuteViaControlQueue([&] {
+        auto bundle = BuildControllerExternalStateBundle(
+            view,
+            "computation",
+            /*clientsCache*/ nullptr,
+            NYPath::TRichYPath("//pipeline"),
+            /*authenticator*/ nullptr,
+            RootStatusProfiler,
+            /*profiler*/ {},
+            /*converterCache*/ nullptr,
+            Logger(),
+            Controller);
+        EXPECT_FALSE(bundle.ResourceManager);
+        EXPECT_TRUE(bundle.StateCache);
+    });
+}
+
 TEST_F(TControllerTest, ExternalStateResourcesReceivePipelinePathAndClientsCache)
 {
     auto view = New<TFlowView>();
@@ -720,14 +996,36 @@ TEST_F(TControllerTest, ExternalStateResourcesReceivePipelinePathAndClientsCache
             "computation",
             clientsCache,
             pipelinePath,
-            nullptr,
+            /*authenticator*/ nullptr,
             RootStatusProfiler,
-            {},
-            nullptr,
-            Logger());
+            /*profiler*/ {},
+            /*converterCache*/ nullptr,
+            Logger(),
+            /*controller*/ nullptr);
         auto context = bundle.ResourceManager->Get("resource")->As<TRecoveringResource>()->GetContext();
         EXPECT_EQ(context->PipelinePath, pipelinePath);
         EXPECT_EQ(context->ClientsCache, clientsCache);
+
+        auto controller = New<StrictMock<TMockController>>();
+        EXPECT_CALL(*controller, FindComputationResources(TComputationId("computation"), view->CurrentSpec->GetVersion()))
+            .WillOnce(Return(TComputationResources{
+                .ResourceManager = bundle.ResourceManager,
+                .CancelableContext = New<TCancelableContext>(),
+            }));
+        bundle.ResourceManager->Get("resource")->Stop(TError("Injected resource failure"));
+        EXPECT_THROW_WITH_SUBSTRING(
+            BuildControllerExternalStateBundle(
+                view,
+                "computation",
+                clientsCache,
+                pipelinePath,
+                /*authenticator*/ nullptr,
+                RootStatusProfiler,
+                /*profiler*/ {},
+                /*converterCache*/ nullptr,
+                Logger(),
+                controller),
+            "Injected resource failure");
     });
 }
 

@@ -1,6 +1,7 @@
 #include <yt/yt/flow/library/cpp/controller/config.h>
 #include <yt/yt/flow/library/cpp/controller/controller.h>
 #include <yt/yt/flow/library/cpp/controller/flow_executor.h>
+#include <yt/yt/flow/library/cpp/controller/state_access.h>
 
 #include <yt/yt/flow/library/cpp/controller/unittests/mock/persisted_state_manager.h>
 #include <yt/yt/flow/library/cpp/controller/unittests/mock/yt_connector.h>
@@ -17,12 +18,21 @@
 
 #include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
+#include <yt/yt/client/api/rowset.h>
+
+#include <yt/yt/client/cache/cache.h>
+
+#include <yt/yt/client/table_client/helpers.h>
 #include <yt/yt/client/table_client/unversioned_row.h>
 
 #include <yt/yt/client/tablet_client/public.h>
 
+#include <yt/yt/client/unittests/mock/client.h>
+
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/concurrency/scheduler_api.h>
+
+#include <yt/yt/core/misc/collection_helpers.h>
 
 #include <yt/yt/core/test_framework/framework.h>
 
@@ -124,6 +134,7 @@ protected:
     TActionQueuePtr Queue_;
     TControllerServiceConfigPtr Config_;
     TIntrusivePtr<StrictMock<TMockYTConnector>> Connector_;
+    const TIntrusivePtr<StrictMock<NApi::TMockClient>> Client_ = New<StrictMock<NApi::TMockClient>>();
     const IVersionProviderPtr VersionProvider_ = New<TFakeVersionProvider>();
     const TFlowViewKeeperPtr Keeper_ = New<TFlowViewKeeper>();
     const TFlowStatePtr State_ = New<TFlowState>();
@@ -149,7 +160,7 @@ protected:
         EXPECT_CALL(*controller, GetVersionProvider()).WillRepeatedly(Return(VersionProvider_));
 
         Connector_ = New<StrictMock<TMockYTConnector>>();
-        EXPECT_CALL(*Connector_, GetClient()).WillRepeatedly(Return(NApi::IClientPtr{}));
+        EXPECT_CALL(*Connector_, GetClient()).WillRepeatedly(Return(Client_));
         EXPECT_CALL(*Connector_, GetPipelinePath()).WillRepeatedly(Return(NYPath::TRichYPath("//pipeline")));
 
         auto stateManager = New<StrictMock<TMockPersistedStateManager>>();
@@ -216,6 +227,55 @@ protected:
         Keeper_->Init(State_, New<TFlowEphemeralState>(), Spec_, DynamicSpec_);
     }
 };
+
+TEST_F(TFlowExecutorTest, ExternalStateLookupFailurePreservesInternalRowsAndRejectsDelete)
+{
+    auto& computation = GetOrCrash(Spec_->GetValue()->Computations, "graph");
+    computation->RequiredResourceIds["resource"] = New<TResourceDescription>();
+    computation->ExternalStateManagers["/state"] = New<TExternalStateManagerSpec>();
+    DynamicSpec_->GetValue()->Computations["graph"] = New<TDynamicComputationSpec>();
+    SyncFlowView();
+
+    auto key = MakeKey(ui64(7));
+    NTableClient::TUnversionedRowsBuilder rows;
+    rows.AddRow("graph", ConvertToYsonString(key), "/counter", ConvertToYsonString(42));
+    auto schema = ConvertTo<NTableClient::TTableSchemaPtr>(TYsonStringBuf(
+        "[{name=computation_id;type=string;};{name=key;type=any;};{name=name;type=string;};{name=state;type=any;}]"));
+    auto rowset = NApi::CreateRowset(schema, rows.Build());
+    auto partitionSchema = ConvertTo<NTableClient::TTableSchemaPtr>(TYsonStringBuf(
+        "[{name=partition_id;type=string;};{name=name;type=string;}]"));
+
+    EXPECT_CALL(*Client_, SelectRows(HasSubstr("[//pipeline/states]"), _))
+        .WillOnce(Return(MakeFuture(NApi::TSelectRowsResult{.Rowset = rowset})));
+    EXPECT_CALL(*Client_, LookupRows("//pipeline/states", _, _, _))
+        .WillOnce(Return(MakeFuture(NApi::TUnversionedLookupRowsResult{.Rowset = rowset})));
+    EXPECT_CALL(*Client_, LookupRows("//pipeline/partition_states", _, _, _))
+        .WillOnce(Return(MakeFuture(NApi::TUnversionedLookupRowsResult{
+            .Rowset = NApi::CreateRowset(partitionSchema, TSharedRange<NTableClient::TUnversionedRow>{}),
+        })));
+    EXPECT_CALL(*Connector_, GetClientsCache()).WillRepeatedly(Return(nullptr));
+    WaitFor(BIND([this, key] {
+        auto error = Format("Controller resource %Qv is not ready for static spec version %v", "resource", Spec_->GetVersion());
+        auto readArgument = TYsonString(TStringBuf("{computation_id=graph;target=all;}"));
+        auto read = ConvertTo<TReadStatesResponse>(Executor_->Execute("read-states", readArgument, "alice"));
+        ASSERT_EQ(std::ssize(read.KeyStates), 1);
+        const auto& row = read.KeyStates.front();
+        EXPECT_EQ(row.ComputationId, "graph");
+        EXPECT_EQ(row.Key, key);
+        EXPECT_EQ(ConvertTo<int>(GetOrCrash(row.States, "/counter")), 42);
+        EXPECT_TRUE(read.ExternalKeyStates.empty());
+        EXPECT_TRUE(read.JoinedExternalKeyStates.empty());
+        EXPECT_THAT(read.Errors, ::testing::ElementsAre(HasSubstr(error)));
+
+        auto argument = TYsonString(TStringBuf("{computation_id=graph;target=external_key_state;}"));
+        auto preview = ConvertTo<TDeleteStatesResponse>(Executor_->Execute("delete-states", argument, "alice"));
+
+        EXPECT_THAT(preview.Errors, ::testing::ElementsAre(HasSubstr(error)));
+        EXPECT_FALSE(preview.Committed);
+    }).AsyncVia(Queue_->GetInvoker())
+            .Run())
+        .ThrowOnError();
+}
 
 TEST_F(TFlowExecutorTest, PatchRecordsAuthenticatedUserAndControllerRevision)
 {
