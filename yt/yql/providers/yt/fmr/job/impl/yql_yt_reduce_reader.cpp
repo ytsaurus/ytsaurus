@@ -1,6 +1,7 @@
 #include "yql_yt_reduce_reader.h"
 
 #include <util/generic/array_ref.h>
+#include <util/generic/hash_set.h>
 #include <yt/yql/providers/yt/fmr/utils/yql_yt_column_group_helpers.h>
 
 namespace NYql::NFmr {

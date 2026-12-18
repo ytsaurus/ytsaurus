@@ -79,6 +79,7 @@
 #include <yt/yt/library/program/config.h>
 #include <yt/yt/library/program/helpers.h>
 
+#include <yt/cpp/mapreduce/interface/config.h>
 #include <yt/cpp/mapreduce/interface/logging/logger.h>
 
 #include <yt/yt/core/misc/fs.h>
