@@ -105,6 +105,7 @@ target_sources(library-cpp-common PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/lag.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/message_batch.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/message_batcher.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/message_meta_columns.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/message_migration.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/message.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/message_trace_context.cpp

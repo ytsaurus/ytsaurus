@@ -60,6 +60,82 @@ TEST(TStreamSpecStorageTest, ComputeKey)
     ASSERT_EQ(key, expectedKey);
 }
 
+TEST(TStreamSpecStorageTest, ComputeKeyWithMessageMeta)
+{
+    auto sourceSchema = ConvertTo<TTableSchemaPtr>(TYsonString(TStringBuf(R""""(
+        [
+            {name="value"; type="string";};
+        ]
+    )"""")));
+
+    auto keySchema = ConvertTo<TTableSchemaPtr>(TYsonString(TStringBuf(R"""(
+        [
+            {
+                name="message_id_length";
+                type="uint64";
+                required=%true;
+                expression="uint64(length([$message_id]))";
+                sort_order="ascending";
+            };
+            {
+                name="stream_id_length";
+                type="uint64";
+                required=%true;
+                expression="uint64(length([$stream_id]))";
+                sort_order="ascending";
+            };
+            {
+                name="system_timestamp";
+                type="uint64";
+                required=%true;
+                expression="[$system_timestamp]";
+                sort_order="ascending";
+            };
+            {
+                name="event_timestamp";
+                type="uint64";
+                required=%true;
+                expression="[$event_timestamp]";
+                sort_order="ascending";
+            };
+            {
+                name="alignment_timestamp";
+                type="uint64";
+                required=%true;
+                expression="[$alignment_timestamp]";
+                sort_order="ascending";
+            };
+        ]
+    )""")));
+
+    TMessageBuilder builder("stream", sourceSchema);
+    builder.Payload().SetValue(MakeUnversionedStringValue("payload", 0));
+    builder.SetMessageId(TMessageId("message-id"));
+    builder.SetSystemTimestamp(TSystemTimestamp(1708958154));
+    builder.SetEventTimestamp(TSystemTimestamp(1708958155));
+    builder.SetAlignmentTimestamp(TSystemTimestamp(1708958156));
+    const auto message = builder.Finish();
+
+    const auto state = New<TVersionedStreamSpecStorageState>();
+    state->GetValue()->GroupBySchemas["cid"] = keySchema;
+    auto converterCache = CreatePayloadConverterCache(CreateFastColumnEvaluatorCache());
+    const auto specStorage = New<TStreamSpecStorage>(state, converterCache)
+        ->GetComputationStreamSpecStorage("cid");
+
+    const auto key = specStorage->ComputeKey(message);
+
+    TPayloadBuilder expectedBuilder(keySchema);
+    expectedBuilder.SetValue(MakeUnversionedUint64Value(10, 0));
+    expectedBuilder.SetValue(MakeUnversionedUint64Value(6, 1));
+    expectedBuilder.SetValue(MakeUnversionedUint64Value(1708958154, 2));
+    expectedBuilder.SetValue(MakeUnversionedUint64Value(1708958155, 3));
+    expectedBuilder.SetValue(MakeUnversionedUint64Value(1708958156, 4));
+
+    const TKey expectedKey(expectedBuilder.Finish().Underlying());
+
+    ASSERT_EQ(key, expectedKey);
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 TEST(TStramSpecsTest, ThrowOnSpecDuplicate)

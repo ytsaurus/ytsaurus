@@ -16,16 +16,6 @@ namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! Reserved column names through which the predicate references message meta.
-//! Payload columns are referenced by their own names.
-inline constexpr std::string_view MessageIdFilterColumnName = "$message_id";
-inline constexpr std::string_view StreamIdFilterColumnName = "$stream_id";
-inline constexpr std::string_view SystemTimestampFilterColumnName = "$system_timestamp";
-inline constexpr std::string_view EventTimestampFilterColumnName = "$event_timestamp";
-inline constexpr std::string_view AlignmentTimestampFilterColumnName = "$alignment_timestamp";
-
-////////////////////////////////////////////////////////////////////////////////
-
 struct TMessageFilterResult
 {
     std::vector<TInputMessageConstPtr> Kept;
