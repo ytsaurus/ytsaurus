@@ -11,6 +11,7 @@ SRCS(
     discovery_client.go
     interface.go
     mount.go
+    operation_statistics.go
     query_tracker.go
     range_operations.go
     reader.go
@@ -31,6 +32,7 @@ ENDIF()
 GO_TEST_SRCS(
     config_test.go
     example_test.go
+    operation_statistics_test.go
     reader_test.go
     types_test.go
 )
