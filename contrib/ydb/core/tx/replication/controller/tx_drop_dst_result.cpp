@@ -1,0 +1,106 @@
+#include "controller_impl.h"
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
+
+namespace NKikimr::NReplication::NController {
+
+class TController::TTxDropDstResult: public TTxBase {
+    TEvPrivate::TEvDropDstResult::TPtr Ev;
+    TReplication::TPtr Replication;
+
+public:
+    explicit TTxDropDstResult(TController* self, TEvPrivate::TEvDropDstResult::TPtr& ev)
+        : TTxBase("TxDropDstResult", self)
+        , Ev(ev)
+    {
+    }
+
+    TTxType GetTxType() const override {
+        return TXTYPE_DROP_DST_RESULT;
+    }
+
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
+        YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
+        YDB_LOG_DEBUG_CTX(ctx, "Execute",
+            {"ev", Ev->Get()->ToString()});
+
+        const auto rid = Ev->Get()->ReplicationId;
+        const auto tid = Ev->Get()->TargetId;
+
+        Replication = Self->Find(rid);
+        if (!Replication) {
+            YDB_LOG_WARN_CTX(ctx, "Unknown replication",
+                {"rid", rid});
+            return true;
+        }
+
+        auto* target = Replication->FindTarget(tid);
+        if (!target) {
+            YDB_LOG_WARN_CTX(ctx, "Unknown target",
+                {"rid", rid},
+                {"tid", tid});
+            return true;
+        }
+
+        if (target->GetDstState() != TReplication::EDstState::Removing) {
+            YDB_LOG_WARN_CTX(ctx, "Dst state mismatch",
+                {"rid", rid},
+                {"tid", tid},
+                {"state", target->GetDstState()});
+            return true;
+        }
+
+        if (Ev->Get()->IsSuccess()) {
+            YDB_LOG_NOTICE_CTX(ctx, "Target dst dropped",
+                {"rid", rid},
+                {"tid", tid});
+        } else {
+            YDB_LOG_ERROR_CTX(ctx, "Drop dst error",
+                {"rid", rid},
+                {"tid", tid},
+                {"status", NKikimrScheme::EStatus_Name(Ev->Get()->Status)},
+                {"error", Ev->Get()->Error});
+        }
+
+        NIceDb::TNiceDb db(txc.DB);
+        Self->RemoveTarget(db, *Replication, tid);
+
+        return true;
+    }
+
+    void Complete(const TActorContext& ctx) override {
+        YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
+        YDB_LOG_DEBUG_CTX(ctx, "Complete");
+
+        if (Replication) {
+            Replication->Progress(ctx);
+        }
+    }
+
+}; // TTxDropDstResult
+
+void TController::RunTxDropDstResult(TEvPrivate::TEvDropDstResult::TPtr& ev, const TActorContext& ctx) {
+    Execute(new TTxDropDstResult(this, ev), ctx);
+}
+
+void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, ui64 targetId) {
+    const auto rid = replication.GetId();
+    DeleteProcessedSourceOffsets(rid, targetId, db);
+    db.Table<Schema::Targets>().Key(rid, targetId).Delete();
+    db.Table<Schema::SrcStreams>().Key(rid, targetId).Delete();
+    for (const auto wid : replication.FindTarget(targetId)->GetWorkers()) {
+        db.Table<Schema::Workers>().Key(rid, targetId, wid).Delete();
+    }
+    IndexBuilds.erase({rid, targetId});
+    for (auto it = IndexBuildProgress.begin(); it != IndexBuildProgress.end();) {
+        if (it->first.ReplicationId() == rid && it->first.TargetId() == targetId) {
+            db.Table<Schema::IndexBuildWorkers>().Key(rid, targetId, it->first.WorkerId()).Delete();
+            IndexBuildProgress.erase(it++);
+        } else {
+            ++it;
+        }
+    }
+    replication.RemoveTarget(targetId);
+}
+
+}

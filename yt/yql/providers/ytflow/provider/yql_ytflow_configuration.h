@@ -5,6 +5,7 @@
 #include <yql/essentials/providers/common/config/yql_dispatch.h>
 
 #include <util/datetime/base.h>
+#include <util/generic/hash.h>
 #include <util/generic/ptr.h>
 #include <util/generic/string.h>
 
@@ -13,6 +14,8 @@
 
 namespace NYql {
 
+class TExprNode;
+
 struct TYtflowSettings
 {
 public:
@@ -20,12 +23,15 @@ public:
 
 private:
     static constexpr NCommon::EConfSettingType Static = NCommon::EConfSettingType::Static;
+    static constexpr NCommon::EConfSettingType Dynamic = NCommon::EConfSettingType::Dynamic;
 
 public:
     NCommon::TConfSetting<TString, Static> Auth;
 
     NCommon::TConfSetting<TString, Static> Cluster;
     NCommon::TConfSetting<TString, Static> PathPrefix;
+
+    NCommon::TConfSetting<TString, Dynamic> ComputationNamePrefix;
 
     NCommon::TConfSetting<TString, Static> TabletCellBundle;
     NCommon::TConfSetting<TString, Static> Account;
@@ -115,6 +121,7 @@ public:
     NCommon::TConfSetting<TString, Static> LogbrokerResponsible;
 
     NCommon::TConfSetting<TString, Static> LogbrokerConsumerPath;
+    NCommon::TConfSetting<uint64_t, Static> _LogbrokerReadFromTimestampSec;
     NCommon::TConfSetting<bool, Static> LogbrokerConsumerImportant;
     NCommon::TConfSetting<uint64_t, Static> LogbrokerConsumerAvailabilityPeriodSeconds;
     NCommon::TConfSetting<TString, Static> LogbrokerConsumerLimitsMode;
@@ -180,16 +187,40 @@ protected:
     NCommon::TConfSetting<bool, Static> YtConsumerVital;
 };
 
-struct TYtflowConfiguration
+class TYtflowConfiguration
     : public NCommon::TDispatcherAndSettings<TYtflowSettings>
 {
 public:
     using TPtr = TIntrusivePtr<TYtflowConfiguration>;
 
+    struct TState
+    {
+        TVector<TYtflowSettings::TConstPtr> FrozenSettings;
+        THashMap<ui64, size_t> NodeIdToVer;
+        TYtflowSettings::TConstPtr Snapshot;
+    };
+
     TYtflowConfiguration();
+    TYtflowConfiguration(const TYtflowConfiguration&) = delete;
 
     template <class TProtoConfig>
     void Init(const TProtoConfig& config);
+
+    TYtflowSettings::TConstPtr Snapshot() const;
+
+    size_t FindNodeVer(const TExprNode& node);
+    void CopyNodeVer(const TExprNode& from, const TExprNode& to);
+    void FreezeZeroVersion();
+    void PromoteVersion(const TExprNode& node);
+    TYtflowSettings::TConstPtr GetSettingsForNode(const TExprNode& node);
+    void ClearVersions();
+
+    TState GetState() const;
+    void RestoreState(TState&& state);
+
+private:
+    TVector<TYtflowSettings::TConstPtr> FrozenSettings_;
+    THashMap<ui64, size_t> NodeIdToVer_;
 };
 
 } // namespace NYql

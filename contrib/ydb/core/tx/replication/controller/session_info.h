@@ -1,0 +1,50 @@
+#pragma once
+
+#include <contrib/ydb/core/base/row_version.h>
+#include <contrib/ydb/core/tx/replication/common/worker_id.h>
+
+#include <util/generic/hash_set.h>
+#include <util/generic/maybe.h>
+
+namespace NKikimr::NReplication::NController {
+
+class TSessionInfo {
+public:
+    TSessionInfo();
+
+    void SetReady();
+    bool IsReady() const;
+    bool SupportsSourceOffsets = false;
+
+    void AttachWorker(const TWorkerId& id);
+    void DetachWorker(const TWorkerId& id);
+    const THashSet<TWorkerId>& GetWorkers() const;
+    bool HasWorker(const TWorkerId& id) const;
+
+private:
+    bool Ready;
+    THashSet<TWorkerId> Workers;
+};
+
+class TWorkerInfo {
+public:
+    void AttachSession(ui32 nodeId);
+    void ClearSession();
+    bool HasSession() const;
+    ui32 GetSession() const;
+
+    bool IsDataEnded() const;
+    void SetDataEnded(bool value);
+
+    void SetHeartbeat(const TRowVersion& value);
+    void ClearHeartbeat();
+    bool HasHeartbeat() const;
+    const TRowVersion& GetHeartbeat() const;
+
+private:
+    TMaybe<ui32> Session;
+    bool DataEnded = false;
+    TMaybe<TRowVersion> Heartbeat;
+};
+
+}

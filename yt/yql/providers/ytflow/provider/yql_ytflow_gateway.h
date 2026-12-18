@@ -69,6 +69,7 @@ public:
         OPTION_FIELD(TString, SessionId);
         OPTION_FIELD(TMaybe<ui32>, PublicId);
         OPTION_FIELD(TYtflowSettings::TConstPtr, Config);
+        OPTION_FIELD(TYtflowConfiguration::TPtr, VersionedConfig);
         OPTION_FIELD(const TTypeAnnotationContext*, Types);
         OPTION_FIELD(TUserDataTable, UserDataBlocks);
     };

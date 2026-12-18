@@ -1,0 +1,46 @@
+#pragma once
+
+#include <contrib/ydb/core/tx/schemeshard/schemeshard_identificators.h>
+#include <contrib/ydb/core/tx/schemeshard/schemeshard_path.h>
+#include <contrib/ydb/core/tx/schemeshard/schemeshard_info_types.h>
+#include <contrib/ydb/core/tablet_flat/flat_cxx_database.h>
+
+namespace NKikimr {
+
+struct TPathId;
+
+namespace NSchemeShard {
+
+struct TOperationContext;
+struct TTxState;
+
+} // namespace NSchemeShard
+
+} // namespace NKikimr
+
+namespace NKikimrTxDataShard {
+
+class TCreateCdcStreamNotice;
+
+} // namespace NKikimrTxDataShard
+
+namespace NKikimr::NSchemeShard::NCdcStreamAtTable {
+
+void FillNotice(const TPathId& pathId, TOperationContext& context, NKikimrTxDataShard::TCreateCdcStreamNotice& notice);
+
+bool IsIndexTypeSupportedForCdc(NKikimrSchemeOp::EIndexType type);
+
+// Only for the Ready -> Ready index metadata update accompanying a CDC operation.
+void MaybeGuardIndexWithBaseCdcScanLock(
+    NKikimrSchemeOp::TModifyScheme& tx,
+    const TPath& indexPath,
+    TOperationContext& context);
+
+void CheckWorkingDirOnPropose(const TPath::TChecker& checks, bool isTableIndex);
+void CheckSrcDirOnPropose(
+    const TPath::TChecker& checks,
+    const TPath& path,
+    TTxId op = InvalidTxId,
+    bool internal = false);
+
+} // namespace NKikimr::NSchemeShard::NCdcStreamAtTable

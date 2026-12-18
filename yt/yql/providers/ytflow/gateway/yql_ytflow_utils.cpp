@@ -1,6 +1,8 @@
 #include "yql_ytflow_utils.h"
 #include "yql_ytflow_config_clusters.h"
 
+#include <contrib/ydb/library/yql/providers/pq/provider/yql_pq_helpers.h>
+
 #include <library/cpp/yt/string/format.h>
 
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
@@ -17,6 +19,18 @@
 namespace NYql::NYtflow::NPrivate {
 
 using namespace NNodes;
+
+std::pair<TString, TString> GetLogbrokerRuntimePaths(
+    const TString& database,
+    const TString& topicPath)
+{
+    auto physicalDatabase = database;
+    if (physicalDatabase == "/logbroker-federation/") {
+        // YT Flow topic clients require the physical database prefix, including /Root.
+        physicalDatabase = "/Root" + physicalDatabase;
+    }
+    return AdjustDatabaseAndTopicPaths(physicalDatabase, topicPath, {physicalDatabase});
+}
 
 void VisitExprCurrentEpoch(
     const TExprNode::TPtr& root, const TExprVisitPtrFunc& func)
@@ -72,6 +86,17 @@ NYT::NYPath::TRichYPath CanonizeYtRichPath(
 TString GetCanonicalPipelinePath(const TYtflowSettings& config)
 {
     return CanonizeYtPath(config.GetPipelinePath(), config);
+}
+
+TString ResolveLogbrokerConsumerPath(const TYtflowSettings& config, TString path)
+{
+    if (!path.empty()) {
+        return path;
+    }
+
+    auto consumerPath = config.LogbrokerConsumerPath.Get();
+    YQL_ENSURE(consumerPath, "Ytflow.LogbrokerConsumerPath pragma is not set and CONSUMER hint is not specified");
+    return *consumerPath;
 }
 
 NYT::NYPath::TRichYPath MakeYtProducerRichPath(

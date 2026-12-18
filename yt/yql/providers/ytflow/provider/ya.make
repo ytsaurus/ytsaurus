@@ -36,6 +36,7 @@ SRCS(
     yql_ytflow_datasource_constraints.cpp
     yql_ytflow_datasource_exec.cpp
     yql_ytflow_datasource_type_ann.cpp
+    yql_ytflow_epoch.cpp
     yql_ytflow_logical_optimize.cpp
     yql_ytflow_physical_optimize.cpp
     yql_ytflow_physical_finalizing.cpp

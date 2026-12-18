@@ -200,21 +200,18 @@ public:
                 auto* ytflowIntegration = GetYtflowIntegration(*providerWrite, typesCtx);
                 YQL_ENSURE(ytflowIntegration);
 
-                auto writeWorld = ytflowIntegration->GetWriteWorld(*providerWrite, ctx);
-                TExprNode::TPtr newWriteWorld;
+                TExprNode::TPtr newProviderWrite;
 
                 auto remapStatus = RemapExpr(
-                    writeWorld, newWriteWorld, remaps, ctx, nestedOptimizeSettings);
+                    providerWrite, newProviderWrite, remaps, ctx, nestedOptimizeSettings);
 
                 if (remapStatus != TStatus::Ok) {
                     YQL_ENSURE(remapStatus == TStatus::Error);
                     return remapStatus;
                 }
 
-                remaps.emplace(nestedPublishNode.Get(), newWriteWorld);
-
-                auto newProviderWrite = ytflowIntegration->UpdateWriteWorld(
-                    providerWrite, newWriteWorld, ctx);
+                remaps.emplace(nestedPublishNode.Get(),
+                    ytflowIntegration->GetWriteWorld(*newProviderWrite, ctx));
 
                 auto newWriteWrap = ctx.ChangeChild(
                     maybeWriteWrap.Cast().Ref(),

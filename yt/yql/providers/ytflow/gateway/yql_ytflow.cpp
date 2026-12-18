@@ -81,7 +81,7 @@ struct TSession
     IYtTokenResolver::TPtr YtTokenResolver;
     NYT::NConcurrency::IThreadPoolPtr ThreadPool;
 
-    THashMap<TStringBuf, ui32> ComputationCounters;
+    TComputationCounters ComputationCounters;
 
     NYT::TAtomicIntrusivePtr<NYT::NApi::ITransaction> MasterLockTransaction;
     NYT::TPromise<void> AbortedPromise;

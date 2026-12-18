@@ -23,6 +23,7 @@ public:
     AddHandler({nodeType::CallableName()}, Hndl(&TYtflowDataSourceTypeAnnotationTransformer::method))
 
         ADD_HANDLER(TCoConfigure, HandleConfigure);
+        ADD_HANDLER(TYtflowConfigure, HandleConfigure);
         ADD_HANDLER(TYtflowReadStub, HandleReadStub);
         ADD_HANDLER(TYtflowReadWrap, HandleReadWrap);
         ADD_HANDLER(TYtflowPersistentSource, HandlePersistentSource);

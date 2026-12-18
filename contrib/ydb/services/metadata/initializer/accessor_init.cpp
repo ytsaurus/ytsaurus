@@ -1,0 +1,133 @@
+#include "accessor_init.h"
+#include "manager.h"
+
+#include <contrib/ydb/core/grpc_services/local_rpc/local_rpc.h>
+
+#include <contrib/ydb/library/actors/core/invoke.h>
+#include <contrib/ydb/services/metadata/abstract/common.h>
+#include <contrib/ydb/services/metadata/manager/alter.h>
+#include <contrib/ydb/services/metadata/service.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::METADATA_INITIALIZER
+
+namespace NKikimr::NMetadata::NInitializer {
+
+constexpr auto RETRY_AFTER_DURATION = TDuration::Seconds(1);
+
+void TDSAccessorInitialized::DoNextModifier(const bool doPop) {
+    if (InitializationSnapshotOwner->HasInitializationSnapshot() && !doPop) {
+        while (Modifiers.size() && Modifiers.front()->GetSupportDbCache() && !doPop) {
+            if (InitializationSnapshotOwner->HasModification(ComponentId, Modifiers.front()->GetModificationId())) {
+                Modifiers.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+    if (doPop) {
+        Modifiers.pop_front();
+    }
+    if (Modifiers.size()) {
+        YDB_LOG_INFO("Modifiers",
+            {"count", Modifiers.size()});
+        Modifiers.front()->Execute(GetSelfPtr(), Config);
+    } else {
+        YDB_LOG_INFO("Initialization finished");
+        ExternalController->OnInitializationFinished(ComponentId);
+    }
+}
+
+TDSAccessorInitialized::TDSAccessorInitialized(const NRequest::TConfig& config, const TString& componentId,
+    IInitializationBehaviour::TPtr initializationBehaviour, IInitializerOutput::TPtr controller,
+    const std::shared_ptr<NProvider::TInitializationSnapshotOwner>& snapshotOwner)
+    : Config(config)
+    , InitializationBehaviour(initializationBehaviour)
+    , ExternalController(controller)
+    , InitializationSnapshotOwner(snapshotOwner)
+    , ComponentId(componentId)
+{
+}
+
+TDSAccessorInitialized::~TDSAccessorInitialized() {
+    if (!Modifiers.empty()) {
+        YDB_LOG_WARN("Try to destroy TDSAccessorInitialized with remaining",
+            {"modifiers", Modifiers.size()});
+    }
+}
+
+void TDSAccessorInitialized::OnModificationFinished(const TString& modificationId) {
+    YDB_LOG_INFO("Modifiers",
+        {"count", Modifiers.size()});
+    Y_ABORT_UNLESS(Modifiers.size());
+    Y_ABORT_UNLESS(Modifiers.front()->GetModificationId() == modificationId);
+
+    if (NProvider::TServiceOperator::IsEnabled() && InitializationSnapshotOwner->HasInitializationSnapshot()) {
+        TDBInitialization dbInit(ComponentId, Modifiers.front()->GetModificationId());
+        NModifications::IOperationsManager::TExternalModificationContext extContext;
+        extContext.SetUserToken(NACLib::TSystemUsers::Metadata());
+        auto alterCommand = std::make_shared<NModifications::TUpsertObjectCommand<TDBInitialization>>(dbInit.SerializeToRecord(),
+            TDBInitialization::GetBehaviour(), GetSelfPtr(), NModifications::IOperationsManager::TInternalModificationContext(extContext));
+
+        TActorContext::AsActorContext().Send(
+            NProvider::MakeServiceId(TActorContext::AsActorContext().SelfID.NodeId()), new NProvider::TEvObjectsOperation(alterCommand));
+    } else {
+        DoNextModifier(true);
+    }
+}
+
+void TDSAccessorInitialized::OnPreparationFinished(const TVector<ITableModifier::TPtr>& modifiers) {
+    for (auto&& i : modifiers) {
+        TDBInitializationKey key(ComponentId, i->GetModificationId());
+        Modifiers.emplace_back(i);
+    }
+
+    DoNextModifier(false);
+}
+
+void TDSAccessorInitialized::OnPreparationProblem(const TString& errorMessage) const {
+    YDB_LOG_ERROR("",
+        {"event", "OnPreparationProblem"},
+        {"error", errorMessage});
+    NActors::ScheduleInvokeActivity([self = GetSelfPtr()]() {
+        self->InitializationBehaviour->Prepare(self);
+    }, RETRY_AFTER_DURATION);
+}
+
+void TDSAccessorInitialized::OnAlteringProblem(const TString& errorMessage) {
+    YDB_LOG_ERROR("",
+        {"event", "OnAlteringProblem"},
+        {"error", errorMessage});
+    NActors::ScheduleInvokeActivity([self = GetSelfPtr()]() {
+        Y_ABORT_UNLESS(self->Modifiers.size());
+        self->OnModificationFinished(self->Modifiers.front()->GetModificationId());
+    }, RETRY_AFTER_DURATION);
+}
+
+void TDSAccessorInitialized::OnModificationFailed(
+    Ydb::StatusIds::StatusCode /*status*/, const TString& errorMessage, const TString& modificationId) {
+    YDB_LOG_ERROR("",
+        {"event", "OnModificationFailed"},
+        {"error", errorMessage},
+        {"modificationId", modificationId});
+    NActors::ScheduleInvokeActivity([self = GetSelfPtr()]() {
+        Y_ABORT_UNLESS(self->Modifiers.size());
+        self->DoNextModifier(false);
+    }, RETRY_AFTER_DURATION);
+}
+
+void TDSAccessorInitialized::OnAlteringFinished() {
+    DoNextModifier(true);
+}
+
+void TDSAccessorInitialized::Execute(const NRequest::TConfig& config, const TString& componentId,
+    IInitializationBehaviour::TPtr initializationBehaviour, IInitializerOutput::TPtr controller,
+    const std::shared_ptr<NProvider::TInitializationSnapshotOwner>& snapshotOwner)
+{
+    AFL_VERIFY(snapshotOwner);
+    std::shared_ptr<TDSAccessorInitialized> initializer(
+        new TDSAccessorInitialized(config, componentId, initializationBehaviour, controller, snapshotOwner));
+
+    initializationBehaviour->Prepare(initializer);
+}
+
+}   // namespace NKikimr::NMetadata::NInitializer
