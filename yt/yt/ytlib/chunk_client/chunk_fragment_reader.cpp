@@ -16,6 +16,7 @@
 #include <yt/yt/ytlib/chunk_client/medium_directory_synchronizer.h>
 
 #include <yt/yt/ytlib/node_tracker_client/channel.h>
+#include <yt/yt/ytlib/node_tracker_client/node_directory_synchronizer.h>
 #include <yt/yt/ytlib/node_tracker_client/node_status_directory.h>
 
 #include <yt/yt/ytlib/api/native/client.h>
@@ -210,6 +211,22 @@ private:
     YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, ChunkIdToChunkInfoLock_);
     THashMap<TChunkId, TChunkInfoPtr> ChunkIdToChunkInfo_;
 
+
+    bool CanResolveAllReplicas(const TAllyReplicasInfo& allyReplicas) const
+    {
+        if (HasActiveNodeDirectorySynchronizer(Host_->Client->GetNativeConnection())) {
+            return true;
+        }
+
+        for (auto replica : allyReplicas.Replicas) {
+            auto nodeId = replica.GetNodeId();
+            if (nodeId != OffshoreNodeId && !NodeDirectory_->FindDescriptor(nodeId)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     TErrorOr<TPeerInfoPtr> GetPeerInfo(TNodeId nodeId) noexcept
     {
@@ -536,6 +553,10 @@ private:
             const auto& probingRsp = probingRspOrError.Value();
             YT_VERIFY(std::ssize(probingInfo.ChunkIndexes) == probingRsp->subresponses_size());
 
+            if (probingRsp->has_node_directory()) {
+                Reader_->NodeDirectory_->MergeFrom(probingRsp->node_directory());
+            }
+
             if (probingRsp->net_throttling()) {
                 YT_TLOG_DEBUG("Peer is net-throttling")
                     .With("Address", peerInfo->Address)
@@ -605,8 +626,17 @@ private:
             return;
         }
 
+        auto allyReplicas = FromProto<TAllyReplicasInfo>(protoAllyReplicas);
+        if (!Reader_->CanResolveAllReplicas(allyReplicas)) {
+            YT_TLOG_WARNING("Skipping ally replicas update because node descriptor is missing")
+                .With("ChunkId", chunkId)
+                .With("AllyReplicas", allyReplicas);
+
+            return;
+        }
+
         const auto& chunkReplicaCache = Reader_->Host_->Client->GetNativeConnection()->GetChunkReplicaCache();
-        chunkReplicaCache->UpdateReplicas(chunkId, FromProto<TAllyReplicasInfo>(protoAllyReplicas));
+        chunkReplicaCache->UpdateReplicas(chunkId, allyReplicas);
     }
 
     void TryDiscardChunkReplicas(TChunkId chunkId) const
@@ -691,6 +721,11 @@ private:
             ToProto(req->add_chunk_ids(), EncodeChunkId(replicaProbingInfo.ChunkIdWithIndex));
             req->add_ally_replicas_revisions(ToProto(replicaProbingInfo.Revision));
         }
+
+        if (!HasActiveNodeDirectorySynchronizer(Reader_->Host_->Client->GetNativeConnection())) {
+            req->set_fetch_node_descriptors(true);
+        }
+
         req->SetAcknowledgementTimeout(std::nullopt);
 
         return req->Invoke();
@@ -1567,6 +1602,10 @@ private:
             req->set_read_and_cache_whole_blocks(Reader_->Config_->ReadAndCacheWholeBlocks);
             req->set_block_count_to_precache(Reader_->Config_->BlockCountToPrecache);
 
+            if (!HasActiveNodeDirectorySynchronizer(Reader_->Host_->Client->GetNativeConnection())) {
+                req->set_fetch_node_descriptors(true);
+            }
+
             for (auto& item : plan->Items) {
                 auto* subrequest = req->add_subrequests();
                 item.ChunkState->Controller->PrepareRpcSubrequest(
@@ -1641,8 +1680,17 @@ private:
             return;
         }
 
+        auto allyReplicas = FromProto<TAllyReplicasInfo>(protoAllyReplicas);
+        if (!Reader_->CanResolveAllReplicas(allyReplicas)) {
+            YT_TLOG_WARNING("Skipping ally replicas update because node descriptor is missing")
+                .With("ChunkId", chunkId)
+                .With("AllyReplicas", allyReplicas);
+
+            return;
+        }
+
         const auto& chunkReplicaCache = Reader_->Host_->Client->GetNativeConnection()->GetChunkReplicaCache();
-        chunkReplicaCache->UpdateReplicas(chunkId, FromProto<TAllyReplicasInfo>(protoAllyReplicas));
+        chunkReplicaCache->UpdateReplicas(chunkId, allyReplicas);
     }
 
     void OnGotChunkFragments(
@@ -1783,6 +1831,10 @@ private:
                     }
                 }
             }
+        }
+
+        if (rsp->has_node_directory()) {
+            Reader_->NodeDirectory_->MergeFrom(rsp->node_directory());
         }
 
         {

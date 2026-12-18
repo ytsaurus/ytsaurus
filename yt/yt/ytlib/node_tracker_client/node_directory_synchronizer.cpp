@@ -160,6 +160,12 @@ INodeDirectorySynchronizerPtr CreateNodeDirectorySynchronizer(
         std::move(nodeDirectory));
 }
 
+bool HasActiveNodeDirectorySynchronizer(const NApi::NNative::IConnectionPtr& connection)
+{
+    const auto& nodeDirectorySynchronizer = connection->GetNodeDirectorySynchronizer();
+    return nodeDirectorySynchronizer && nodeDirectorySynchronizer->IsStarted();
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NNodeTrackerClient
