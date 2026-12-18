@@ -55,6 +55,12 @@ void WithTables(const F&& f) {
     f(tables);
 }
 
+enum class EDqFallbackStage {
+    None,
+    AfterTypeAnnotation,
+    AfterOptimize,
+};
+
 struct TRunSettings {
     bool IsSql = true;
     bool IsPg = false;
@@ -68,19 +74,46 @@ struct TRunSettings {
     TVector<std::pair<TString, TCredential>> Credentials;
     TGatewaysConfig GatewaysConfig;
     TMaybe<THashSet<TString>> ExpectedLineageFlags;
+    EDqFallbackStage DqFallbackStage = EDqFallbackStage::None;
+    NYT::TNode* Statistics = nullptr;
+    TString* Errors = nullptr;
 };
 
 struct TLineageContextCapture final: IPipelineConfigurator {
     mutable TIntrusivePtr<TTypeAnnotationContext> Types;
+    EDqFallbackStage DqFallbackStage = EDqFallbackStage::None;
+    mutable bool FallbackInjected = false;
 
     void AfterCreate(TTransformationPipeline* pipeline) const override {
         Types = pipeline->GetTypeAnnotationContext();
     }
 
-    void AfterTypeAnnotation(TTransformationPipeline*) const override {
+    void AfterTypeAnnotation(TTransformationPipeline* pipeline) const override {
+        if (DqFallbackStage == EDqFallbackStage::AfterTypeAnnotation) {
+            AddDqFallback(pipeline);
+        }
     }
 
-    void AfterOptimize(TTransformationPipeline*) const override {
+    void AfterOptimize(TTransformationPipeline* pipeline) const override {
+        if (DqFallbackStage == EDqFallbackStage::AfterOptimize) {
+            AddDqFallback(pipeline);
+        }
+    }
+
+    void AddDqFallback(TTransformationPipeline* pipeline) const {
+        pipeline->Add(CreateFunctorTransformer([this](const TExprNode::TPtr& input,
+                                                      TExprNode::TPtr& output, TExprContext& ctx) {
+                          output = input;
+                          if (FallbackInjected) {
+                              return IGraphTransformer::TStatus::Ok;
+                          }
+                          FallbackInjected = true;
+                          Types->DqCaptured = true;
+                          Types->DqFallbackPolicy = EFallbackPolicy::Always;
+                          ctx.AddError(TIssue("Injected DQ fallback")
+                                           .SetCode(TIssuesIds::DQ_GATEWAY_NEED_FALLBACK_ERROR, TSeverityIds::S_ERROR));
+                          return IGraphTransformer::TStatus::Error;
+                      }), "InjectFallback");
     }
 };
 
@@ -182,6 +215,7 @@ bool RunProgram(bool replay, const TString& query, const TQContext& qContext, co
 
     TProgram::TStatus status = TProgram::TStatus::Error;
     TLineageContextCapture lineageContext;
+    lineageContext.DqFallbackStage = runSettings.DqFallbackStage;
     if (runSettings.Lineage) {
         status = program->LineageWithConfig(GetUsername(), lineageContext);
     } else if (replay || runSettings.OptimizeOnly) {
@@ -191,6 +225,16 @@ bool RunProgram(bool replay, const TString& query, const TQContext& qContext, co
     }
     if (status == TProgram::TStatus::Error) {
         program->PrintErrorsTo(Cerr);
+    }
+    if (runSettings.Statistics) {
+        const auto statistics = program->GetStatistics(true);
+        UNIT_ASSERT(statistics);
+        *runSettings.Statistics = NYT::NodeFromYsonString(*statistics);
+    }
+    if (runSettings.Errors) {
+        TStringStream errors;
+        program->PrintErrorsTo(errors);
+        *runSettings.Errors = errors.Str();
     }
 
     if (runSettings.ExpectedLineageFlags) {
@@ -435,6 +479,9 @@ IQStoragePtr CopyLineageCapture(const IQStoragePtr& source, bool legacy, bool co
     auto writer = storage->MakeWriter("foo", {});
     auto iterator = source->MakeIterator("foo", {});
     while (auto item = iterator->Next().GetValueSync()) {
+        if (legacy && item->Key.Component == "Facade" && item->Key.Label == "IsDqFallback") {
+            continue;
+        }
         if (item->Key.Component == "Lineage") {
             if (item->Key.Label == "LineageFlags") {
                 if (legacy) {
@@ -465,12 +512,16 @@ IQStoragePtr CopyLineageCapture(const IQStoragePtr& source, bool legacy, bool co
 void CheckLineageReplay(TRunSettings capture, const TRunSettings& replay, bool expected,
                         bool legacy = false, bool corrupt = true,
                         const TString& query = "SELECT key FROM plato.Input",
-                        const TMaybe<NYT::TNode>& readSchema = {}) {
+                        const TMaybe<NYT::TNode>& readSchema = {},
+                        const TMaybe<bool>& capturedDqFallback = {}) {
     WithTables([&](const auto& tables) {
         capture.Tables = tables;
         auto storage = MakeMemoryQStorage();
         TQContext saving(storage->MakeWriter("foo", {}));
         UNIT_ASSERT(RunProgram(false, query, saving, capture));
+        if (capturedDqFallback) {
+            saving.GetWriter()->Put({"Facade", "IsDqFallback"}, *capturedDqFallback ? "1" : "0").GetValueSync();
+        }
         saving.GetWriter()->Commit().GetValueSync();
         const TString label = capture.Lineage ? "StandaloneLineage" : "LineageResult";
         auto reader = storage->MakeReader("foo", {});
@@ -693,6 +744,81 @@ Y_UNIT_TEST_SUITE(QPlayerLineageFlags) {
         }
     }
 } // Y_UNIT_TEST_SUITE(QPlayerLineageFlags)
+
+Y_UNIT_TEST_SUITE(QPlayerLineageDqFallback) {
+    Y_UNIT_TEST(ReplayFallbackAfterLineageMismatch) {
+        auto capture = MakeLineageRunSettings(false, {});
+        capture.DqFallbackStage = EDqFallbackStage::AfterOptimize;
+        auto replay = capture;
+        NYT::TNode statistics;
+        replay.Statistics = &statistics;
+        // Keep both gateway generations, but omit the fallback marker as in old captures.
+        CheckLineageReplay(capture, replay, true, true);
+        UNIT_ASSERT_VALUES_EQUAL(statistics["ExecutionStatistics"]["system"]["Fallback"]["count"].AsInt64(), 1);
+    }
+
+    Y_UNIT_TEST(CalculationErrorsPreventLateFallback) {
+        const auto capture = MakeLineageRunSettings(false, {});
+        auto replay = capture;
+        replay.DqFallbackStage = EDqFallbackStage::AfterOptimize;
+        NYT::TNode statistics;
+        replay.Statistics = &statistics;
+        TString errors;
+        replay.Errors = &errors;
+        auto* limit = replay.GatewaysConfig.MutableYqlCore()->AddFlags();
+        limit->SetName("LineageOutputLimit");
+        limit->AddArgs("0");
+        CheckLineageReplay(capture, replay, false, false, false);
+        UNIT_ASSERT_STRING_CONTAINS(errors, "Lineage is too large");
+        UNIT_ASSERT(!statistics["ExecutionStatistics"]["system"].HasKey("Fallback"));
+    }
+
+    Y_UNIT_TEST(CapturedFallbackIsRecorded) {
+        for (bool standalone : {false, true}) {
+            auto capture = MakeLineageRunSettings(standalone, {});
+            capture.DqFallbackStage = EDqFallbackStage::AfterTypeAnnotation;
+            NYT::TNode statistics;
+            capture.Statistics = &statistics;
+            CheckLineageReplay(capture, MakeLineageRunSettings(standalone, {}), true);
+            UNIT_ASSERT_VALUES_EQUAL(statistics["ExecutionStatistics"]["system"]["Fallback"]["count"].AsInt64(), 1);
+        }
+    }
+
+    Y_UNIT_TEST(SkipComparisonForCapturedFallback) {
+        for (bool standalone : {false, true}) {
+            const auto settings = MakeLineageRunSettings(standalone, {});
+            for (bool fallback : {false, true}) {
+                CheckLineageReplay(settings, settings, fallback, false, true,
+                                   "SELECT key FROM plato.Input", {}, fallback);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(NoMarkerKeepsComparison) {
+        for (bool standalone : {false, true}) {
+            const auto settings = MakeLineageRunSettings(standalone, {});
+            auto replay = settings;
+            TString errors;
+            replay.Errors = &errors;
+            CheckLineageReplay(settings, replay, false);
+            UNIT_ASSERT_STRING_CONTAINS(errors, "Lineage in replay is different");
+        }
+    }
+
+    Y_UNIT_TEST(CalculationErrorsAreNotSkipped) {
+        for (bool standalone : {false, true}) {
+            auto replay = MakeLineageRunSettings(standalone, {});
+            TString errors;
+            replay.Errors = &errors;
+            auto* limit = replay.GatewaysConfig.MutableYqlCore()->AddFlags();
+            limit->SetName("LineageOutputLimit");
+            limit->AddArgs("0");
+            CheckLineageReplay(MakeLineageRunSettings(standalone, {}), replay, false, false, false,
+                               "SELECT key FROM plato.Input", {}, true);
+            UNIT_ASSERT_STRING_CONTAINS(errors, "Lineage is too large");
+        }
+    }
+} // Y_UNIT_TEST_SUITE(QPlayerLineageDqFallback)
 
 NYT::TNode MakeSharedReadSetLineage(ui32 inputs, ui32 fields) {
     auto lineage = NYT::NodeFromYsonString(R"({Version=2;Reads=[];
