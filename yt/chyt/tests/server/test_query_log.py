@@ -357,6 +357,9 @@ class TestQueryLog(ClickHouseTestBase):
             log_rows = clique.wait_and_get_query_log_rows(query_id)
             secondary_rows = [row for row in log_rows if row['is_initial_query'] == 0]
             assert len(secondary_rows) == 1
+            changed_settings = dict(secondary_rows[0]["Settings"])
+            assert "limit" not in changed_settings
+            assert "offset" not in changed_settings
 
             expected_values = {
                 'distribution_operands': f'[{self.tmp_path}/t]',
@@ -365,6 +368,29 @@ class TestQueryLog(ClickHouseTestBase):
             for key, value in expected_values.items():
                 assert key in secondary_rows[0]['chyt_query_runtime_variables']
                 assert secondary_rows[0]['chyt_query_runtime_variables'][key] == value
+
+    @with_tablet_cell
+    @authors("buyval01")
+    def test_worker_applies_nested_profile_offset_once(self):
+        path = f"{self.tmp_path}/t"
+        create("table", path, attributes={"schema": [{"name": "a", "type": "int64"}]})
+        write_table(path, [{"a": i} for i in range(4)])
+
+        config_patch = {"clickhouse": {"users": {"profiles": {"nested_pagination": {"offset": 1}}}}}
+        with Clique(1, export_query_log=True, config_patch=config_patch) as clique:
+            result = clique.make_query(
+                f'SELECT a FROM "{path}" WHERE a IN ('
+                "SELECT toInt64(number) FROM (SELECT number FROM numbers(4) ORDER BY number LIMIT 4) "
+                "SETTINGS profile = 'nested_pagination') ORDER BY a",
+                full_response=True,
+            )
+            assert result.json()["data"] == [{"a": 1}, {"a": 2}, {"a": 3}]
+
+            rows = clique.wait_and_get_query_log_rows(result.headers["X-ClickHouse-Query-Id"])
+            worker_queries = [row["query"] for row in rows if not row["is_initial_query"]]
+            assert worker_queries
+            for query in worker_queries:
+                assert "nested_pagination" in query
 
     @with_tablet_cell
     @authors("ivanzhukov", "buyval01")
