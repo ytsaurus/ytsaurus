@@ -1266,23 +1266,22 @@ private:
 
         const auto& config = Owner_->Bootstrap_->GetConfig()->Testing;
         if (!config->EnableUserDirectoryPerRequestSync &&
-            !config->EnableGroundUpdateQueuesSync &&
-            !hasSequoiaFallbackRequests)
+            !config->EnableGroundUpdateQueuesSync)
         {
             return;
         }
 
         YT_TLOG_DEBUG("Synchronizing with master before Sequoia request invocation")
             .With("UserDirectoryPerRequestSync", config->EnableUserDirectoryPerRequestSync)
-            .With("GroundUpdateQueuesSync", config->EnableGroundUpdateQueuesSync)
-            .With("HasSequoiaFallbackRequests", hasSequoiaFallbackRequests);
+            .With("GroundUpdateQueuesSync", config->EnableGroundUpdateQueuesSync);
 
         std::vector<TFuture<void>> futures;
         if (config->EnableUserDirectoryPerRequestSync) {
             futures.push_back(userDirectorySynchronizer->NextSync(true));
         }
-        // TODO(aleksandra-zh): rename to ForceSync.
-        if (config->EnableGroundUpdateQueuesSync || hasSequoiaFallbackRequests) {
+        if (config->EnableGroundUpdateQueuesSync &&
+            (Owner_->GetDynamicConfig()->SyncGroundUpdateQueueOnEveryRequest || hasSequoiaFallbackRequests))
+        {
             futures.push_back(DoSyncWithGroundUpdateQueues());
         }
 

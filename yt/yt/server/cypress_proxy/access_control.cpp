@@ -81,7 +81,8 @@ void LogAndThrowAuthorizationError(
         FormatCypressNodeName(errorPath),
         errorPath,
         resultObjectName,
-        resultSubjectName);
+        resultSubjectName,
+        /*useCorrectObjectType*/ true);
 }
 
 } // namespace

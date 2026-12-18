@@ -1,6 +1,8 @@
 #include "helpers.h"
 #include "permission_checker.h"
 
+#include <yt/yt/server/lib/sequoia/helpers.h>
+
 #include <yt/yt/client/object_client/helpers.h>
 
 #include <yt/yt/core/logging/fluent_log.h>
@@ -39,7 +41,8 @@ void LogAndThrowAuthorizationError(
     const std::string& targetObjectName,
     const TYPath& targetObjectPath,
     const std::string& resultObjectName,
-    const std::string& resultSubjectName)
+    const std::string& resultSubjectName,
+    bool useCorrectType)
 {
     YT_VERIFY(result.Action == ESecurityAction::Deny);
 
@@ -93,14 +96,15 @@ void LogAndThrowAuthorizationError(
         error = error.With("path", targetObjectPath);
     }
 
-    ThrowAuthorizationError(std::move(error), target, permission, userName);
+    ThrowAuthorizationError(std::move(error), target, permission, userName, useCorrectType);
 }
 
 void ThrowAuthorizationError(
     TError error,
     const TPermissionCheckTarget &target,
     NYTree::EPermission permission,
-    const std::string &userName)
+    const std::string &userName,
+    bool useCorrectObjectType)
 {
     error.Add("permission", permission);
     error.Add("user", userName);
@@ -108,7 +112,12 @@ void ThrowAuthorizationError(
     if (target.Column) {
         error.Add("object_column", target.Column);
     }
-    error.Add("object_type", TypeFromId(target.ObjectId));
+
+    auto type = TypeFromId(target.ObjectId);
+    if (useCorrectObjectType) {
+        type = NSequoiaServer::MaybeConvertToCypressType(type);
+    }
+    error.Add("object_type", type);
 
     THROW_ERROR(error);
 }

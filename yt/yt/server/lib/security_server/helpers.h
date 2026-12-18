@@ -26,14 +26,16 @@ void LogAndThrowAuthorizationError(
     const std::string& targetObjectName,
     const NYPath::TYPath& targetObjectPath,
     const std::string& resultObjectName,
-    const std::string& resultSubjectName);
+    const std::string& resultSubjectName,
+    bool useCorrectObjectType);
 
 // Enriches and throws an authorization error.
 void ThrowAuthorizationError(
     TError error,
     const TPermissionCheckTarget &target,
     NYTree::EPermission permission,
-    const std::string &userName);
+    const std::string &userName,
+    bool useCorrectObjectType);
 
 std::optional<NSecurityClient::EAceInheritanceMode> GetInheritedInheritanceMode(
     NSecurityClient::EAceInheritanceMode mode,
