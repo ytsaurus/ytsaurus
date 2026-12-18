@@ -362,3 +362,64 @@ func TestEnrichRejectsConflictingConfiguredStreamSchema(t *testing.T) {
 	}`), "/build/my_pipeline", registered)
 	require.ErrorIs(t, err, ErrStreamSchemaConflict)
 }
+
+func TestEnrichPreservesRequiredColumnsOfRegisteredSchema(t *testing.T) {
+	registered := map[string]schema.Schema{
+		"visits": {
+			Columns: []schema.Column{{Name: "data", Type: schema.TypeBytes, Required: true}},
+		},
+	}
+
+	extended, err := Enrich([]byte(`{spec = {}}`), "/build/my_pipeline", registered)
+	require.NoError(t, err)
+
+	var config map[string]any
+	require.NoError(t, yson.Unmarshal(extended, &config))
+	visits := asMap2(t, asMap2(t, asMap2(t, config, "spec"), "streams"), "visits")
+
+	var got schema.Schema
+	raw, err := yson.Marshal(visits["schema"])
+	require.NoError(t, err)
+	require.NoError(t, yson.Unmarshal(raw, &got))
+	require.Equal(t, registered["visits"].Columns, got.Columns)
+}
+
+func TestEnrichExplainsStreamSchemaConflict(t *testing.T) {
+	for name, testCase := range map[string]struct {
+		configured string
+		expected   string
+	}{
+		"type mismatch": {
+			configured: `[{name = data; type = string; required = %true}]`,
+			expected:   `column "data" is string in the pipeline config but optional<string> in the schema registered by the Go program`,
+		},
+		"missing in config": {
+			configured: `[]`,
+			expected:   `column "data" is registered by the Go program but missing from the pipeline config`,
+		},
+		"missing in registered": {
+			configured: `[{name = data; type = string}; {name = extra; type = int64}]`,
+			expected:   `column "extra" is declared in the pipeline config but not registered by the Go program`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			registered := map[string]schema.Schema{
+				"visits": {
+					Columns: []schema.Column{{Name: "data", Type: schema.TypeBytes}},
+				},
+			}
+
+			_, err := Enrich([]byte(fmt.Sprintf(`{
+				spec = {
+					streams = {
+						visits = {
+							schema = %s;
+						};
+					};
+				};
+			}`, testCase.configured)), "/build/my_pipeline", registered)
+			require.ErrorIs(t, err, ErrStreamSchemaConflict)
+			require.ErrorContains(t, err, testCase.expected)
+		})
+	}
+}

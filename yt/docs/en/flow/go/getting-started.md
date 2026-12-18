@@ -36,7 +36,7 @@ Constructors such as `flow.NewRowComputation(computationID, fn)` bind a processi
 
 Assemble the `Pipeline` from a single goroutine and only then pass it to `Run`. The set of computations is fixed when the server starts: the worker requests it once, so a computation added after the start is no longer visible to the worker.
 
-Typed YSON streams are registered with `pipeline.AddStreams(flow.NewYSONStream[T](id))`. The `T` structure embeds `flow.YSONMessage`, and the schema columns are derived from its `yson` tags. When started from a host, `Run` adds these schemas to `spec.streams`; you don’t need to duplicate them manually in `pipeline.yson`. For details, see [Typed YSON messages](computation.md#typed-yson-messages).
+Typed YSON streams are registered with `pipeline.AddStreams(flow.NewYSONStream[T](id))`. The `T` structure embeds `flow.YSONMessage`, and the schema columns are derived from its `yson` tags. When started from a host, `Run` adds these schemas to `spec.streams`; you don’t need to duplicate them manually in `pipeline.yson`. Every derived column is optional; for required columns and other details, see [Typed YSON messages](computation.md#typed-yson-messages).
 
 ## Computation and SourceComputation {#computation-and-source}
 
