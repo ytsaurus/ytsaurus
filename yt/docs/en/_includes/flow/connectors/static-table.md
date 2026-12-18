@@ -14,7 +14,15 @@ Because of this, the main challenge with this source lies in the [controller](..
 
 ### Planned read timestamps {#planned-timestamps}
 
-Set `use_planned_timestamps = %true` to use each row's planned read time for both message timestamps. Plans survive restarts and rate changes; switching replicas or rereading starts a new plan at the current time. Changing this option after stopping also affects the unfinished table. Planned timestamps may be in the future; timestamps below an already published watermark are late.
+The `planned_timestamp_override` parameter selects which input message timestamps and corresponding watermarks follow the row read schedule.
+
+- `disabled` (default) reads both timestamps from the table attributes specified by `system_timestamp_locator` and `event_timestamp_locator`.
+- `system` sets `SystemTimestamp` to the planned row read time and takes `EventTimestamp` from `event_timestamp_locator`. Use this mode to track lag against the schedule while preserving the original event time.
+- `both` sets both timestamps to the planned row read time.
+
+Table attributes determine the table order in every mode. The `idle_watermark_delay` setting applies in `disabled` and `system` modes.
+
+Plans survive restarts and rate changes. Switching replicas or rereading starts a new plan at the current time. Changing the mode after stopping also affects the unfinished table. Planned timestamps may be in the future. Messages with timestamps below an already published watermark are late.
 
 ### Source settings
 

@@ -55,8 +55,8 @@ void TTableSourceParameters::Register(TRegistrar registrar)
     registrar.Parameter("system_timestamp_locator", &TThis::SystemTimestampLocator)
         .DefaultNew();
 
-    registrar.Parameter("use_planned_timestamps", &TThis::UsePlannedTimestamps)
-        .Default(false);
+    registrar.Parameter("planned_timestamp_override", &TThis::PlannedTimestampOverride)
+        .Default(EPlannedTimestampOverride::Disabled);
 
     registrar.Parameter("ignore_symlinks", &TThis::IgnoreSymlinks)
         .Default(false);
@@ -177,8 +177,6 @@ void TDynamicTableSourcePartitionSpec::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("planned_read_duration", &TThis::PlannedReadDuration)
         .Default();
-    registrar.Parameter("use_planned_timestamps", &TThis::UsePlannedTimestamps)
-        .Default(false);
 
     registrar.Parameter("rows_per_second", &TThis::RowsPerSecond)
         .Default(1.0);

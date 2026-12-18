@@ -230,7 +230,7 @@ class Test(FlowTestBase):
         desired_table_process_time: datetime.timedelta = datetime.timedelta(seconds=1),
         add_bad_source: bool = False,
         clusters: list[str] | None = None,
-        use_planned_timestamps: bool = False,
+        planned_timestamp_override: str = "disabled",
     ):
         config_path, sink_computation = {
             "swift": (PIPELINE_SWIFT_CONFIG_PATH, "reader"),
@@ -240,7 +240,7 @@ class Test(FlowTestBase):
 
         source_parameters = pipeline_config["spec"]["computations"]["reader"]["source_streams"]["table"]["parameters"]
         source_parameters["finite"] = finite
-        source_parameters["use_planned_timestamps"] = use_planned_timestamps
+        source_parameters["planned_timestamp_override"] = planned_timestamp_override
         if clusters is not None:
             clusters_str = ";".join(clusters)
             source_parameters["tables_path"] = f"<clusters=[{clusters_str}]>{self.input_dir}"
@@ -269,7 +269,7 @@ class Test(FlowTestBase):
         if reader_empty_spec:
             empty_source_parameters = reader_empty_spec["source_streams"]["table"]["parameters"]
             empty_source_parameters["finite"] = finite
-            empty_source_parameters["use_planned_timestamps"] = use_planned_timestamps
+            empty_source_parameters["planned_timestamp_override"] = planned_timestamp_override
             if add_bad_source:
                 assert not process_two_tables and pipeline_type == "swift"
                 empty_source_parameters["tables"] = [f"<cluster=primary>{self.first_input_table.path}_bad"]
@@ -642,7 +642,7 @@ class Test(FlowTestBase):
             clusters=["primary", replica_cluster],
             finite=False,
             desired_table_process_time=datetime.timedelta(minutes=5),
-            use_planned_timestamps=True,
+            planned_timestamp_override="both",
         )
         with self.start_flow_process_federation(pipeline_binary_args={"--config": pipeline_config_path}) as federation:
             wait(lambda: len(self.get_output()) > 0, timeout=180)

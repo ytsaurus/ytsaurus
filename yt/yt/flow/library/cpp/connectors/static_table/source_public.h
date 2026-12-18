@@ -2,11 +2,18 @@
 
 #include <library/cpp/yt/memory/ref_counted.h>
 
+#include <library/cpp/yt/misc/enum.h>
 #include <library/cpp/yt/misc/strong_typedef.h>
 
 namespace NYT::NFlow::NStaticTableConnector {
 
 ////////////////////////////////////////////////////////////////////////////////
+
+DEFINE_ENUM(EPlannedTimestampOverride,
+    ((Disabled) (0))
+    ((System)   (1))
+    ((Both)     (2))
+);
 
 class TSourceController;
 

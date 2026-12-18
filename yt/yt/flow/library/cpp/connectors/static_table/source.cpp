@@ -194,7 +194,7 @@ TSource::TSource(
                 .With("newDynamicPartitionSpec", ConvertToYsonString(newDynamicPartitionSpec, EYsonFormat::Text));
             if (previousDynamicPartitionSpec) {
                 YT_VERIFY(newDynamicPartitionSpec->Table.GetPath() == previousDynamicPartitionSpec->Table.GetPath());
-                if (!newDynamicPartitionSpec->UsePlannedTimestamps && !previousDynamicPartitionSpec->UsePlannedTimestamps) {
+                if (GetParameters()->PlannedTimestampOverride == EPlannedTimestampOverride::Disabled) {
                     YT_VERIFY(newDynamicPartitionSpec->EventTimestamp == previousDynamicPartitionSpec->EventTimestamp);
                     YT_VERIFY(newDynamicPartitionSpec->SystemTimestamp == previousDynamicPartitionSpec->SystemTimestamp);
                 }
@@ -239,7 +239,8 @@ void TSource::AdjustInflight(const TInflightStreamTraverseDataPtr& inflight)
     const auto& spec = GetDynamicPartitionSpec();
     auto [begin, end] = GetRowIndexRange(spec->Table);
     auto persistedOffset = std::clamp(PersistedOffsetExclusive_.load(), begin, end);
-    if (spec->UsePlannedTimestamps) {
+    auto mode = GetParameters()->PlannedTimestampOverride;
+    if (mode != EPlannedTimestampOverride::Disabled) {
         std::optional<TSystemTimestamp> timestamp = ComputePlannedTimestamp(
             persistedOffset,
             {begin, end},
@@ -255,7 +256,9 @@ void TSource::AdjustInflight(const TInflightStreamTraverseDataPtr& inflight)
             timestamp = std::min(*timestamp, pendingTimestamp);
         }
         inflight->MinSystemTimestamp = inflight->Empty ? std::nullopt : timestamp;
-        inflight->MinEventTimestamp = inflight->Empty ? std::nullopt : timestamp;
+        if (mode == EPlannedTimestampOverride::Both) {
+            inflight->MinEventTimestamp = inflight->MinSystemTimestamp;
+        }
     }
 }
 
@@ -586,6 +589,7 @@ TFuture<std::vector<TSource::TRecord>> TSource::DoReadNextBatch(const TMessageBa
 
     std::vector<TRecord> records;
     records.reserve(unversionedRowRange.size());
+    auto mode = GetParameters()->PlannedTimestampOverride;
 
     for (auto row : unversionedRowRange) {
         i64 rowOffset = CurrentOffset_++;
@@ -632,16 +636,17 @@ TFuture<std::vector<TSource::TRecord>> TSource::DoReadNextBatch(const TMessageBa
             .CreateTimestamp = dynamicSourcePartitionSpec->EventTimestamp,
             .Payloads = {std::move(payload)},
             .PayloadSchema = payloadSchema};
-        if (dynamicSourcePartitionSpec->UsePlannedTimestamps) {
-            auto timestamp = getPlannedTimestamp(rowOffset);
-            record.WriteTimestamp = timestamp;
-            record.CreateTimestamp = timestamp;
+        if (mode != EPlannedTimestampOverride::Disabled) {
+            record.WriteTimestamp = getPlannedTimestamp(rowOffset);
+            if (mode == EPlannedTimestampOverride::Both) {
+                record.CreateTimestamp = record.WriteTimestamp;
+            }
         }
 
         records.push_back(std::move(record));
     }
 
-    if (dynamicSourcePartitionSpec->UsePlannedTimestamps) {
+    if (mode != EPlannedTimestampOverride::Disabled) {
         if (!PendingPlannedReads_.empty() && PendingPlannedReads_.back().Spec == dynamicSourcePartitionSpec) {
             PendingPlannedReads_.back().EndOffset = CurrentOffset_;
         } else {
@@ -1904,7 +1909,6 @@ THashMap<TRangeId, IMapNodePtr> TSourceController::DoDistributing(
     const THashMap<TRangeId, i64>& committedOffsetsExclusive,
     const TSourceControllerTablePtr& distributingTable,
     std::function<TRangeId()> rangeIdGenerator,
-    bool usePlannedTimestamps,
     TSystemTimestamp now)
 {
     THROW_ERROR_EXCEPTION_IF(desiredRangeRowsPerSecond == 0, "Can not do partitioning with zero desired partition rows per second");
@@ -1927,14 +1931,13 @@ THashMap<TRangeId, IMapNodePtr> TSourceController::DoDistributing(
     while (distributingTable->CanSchedule()) {
         distributingTable->ScheduleRange(rangeIdGenerator(), rows, plannedRowsPerSecond);
     }
-    return BuildPartitionSpecs(distributingTable, desiredRowsPerSecond, desiredRangeRowsPerSecond, usePlannedTimestamps);
+    return BuildPartitionSpecs(distributingTable, desiredRowsPerSecond, desiredRangeRowsPerSecond);
 }
 
 THashMap<TRangeId, IMapNodePtr> TSourceController::BuildPartitionSpecs(
     const TSourceControllerTablePtr& table,
     double totalRowsPerSecond,
-    double rangeRowsPerSecond,
-    bool usePlannedTimestamps)
+    double rangeRowsPerSecond)
 {
     const auto& ranges = table->ReadState->Ranges;
     THashMap<TRangeId, IMapNodePtr> result;
@@ -1946,11 +1949,6 @@ THashMap<TRangeId, IMapNodePtr> TSourceController::BuildPartitionSpecs(
         spec->SystemTimestamp = table->SystemTimestamp;
         spec->PlannedTimestamp = range.PlannedTimestamp;
         spec->PlannedReadDuration = range.PlannedReadDuration;
-        spec->UsePlannedTimestamps = usePlannedTimestamps;
-        if (usePlannedTimestamps) {
-            spec->EventTimestamp = range.PlannedTimestamp;
-            spec->SystemTimestamp = range.PlannedTimestamp;
-        }
         spec->RowsPerSecond = std::min(totalRowsPerSecond / ranges.size(), rangeRowsPerSecond);
         result[rangeId] = ConvertTo<IMapNodePtr>(spec);
     }
@@ -2005,7 +2003,6 @@ std::optional<TSourceObservation> TSourceController::ObservePartitions(const THa
         CommittedOffsetsExclusive_,
         distributingTable,
         rangeIdGenerator,
-        GetParameters()->UsePlannedTimestamps,
         now));
 
     // Emit abandoned ranges so their partitions Complete and reclaim source key state.
@@ -2014,7 +2011,7 @@ std::optional<TSourceObservation> TSourceController::ObservePartitions(const THa
         auto totalRate = std::min(
             GetDesiredRowsPerSecond(GetDynamicParameters(), table.Get()),
             rangeRate * GetDynamicParameters()->MaxPartitionCount);
-        emit(BuildPartitionSpecs(table, totalRate, rangeRate, GetParameters()->UsePlannedTimestamps));
+        emit(BuildPartitionSpecs(table, totalRate, rangeRate));
     }
     observation.Groups = GetPartitionGroups(observation.PartitionSpecs, ownedKeys);
     try {
@@ -2032,34 +2029,36 @@ TFutureStreamInflight TSourceController::BuildFutureInflight(TSystemTimestamp no
     auto hasUnreportedRanges = [&] (const TSourceControllerTablePtr& table) {
         return HasUnreportedRanges(*table->ReadState, CommittedOffsetsExclusive_);
     };
+    auto systemTimestamp = distributingTable->SystemTimestamp;
+    auto eventTimestamp = distributingTable->EventTimestamp;
     bool hasUnreported = hasUnreportedRanges(distributingTable);
     for (const auto& table : State_->PendingCleanupTables) {
-        hasUnreported |= hasUnreportedRanges(table);
+        if (hasUnreportedRanges(table)) {
+            hasUnreported = true;
+            systemTimestamp = std::min(systemTimestamp, table->SystemTimestamp);
+            eventTimestamp = std::min(eventTimestamp, table->EventTimestamp);
+        }
     }
 
     bool noFuturePartitions = GetParameters()->Finite && State_->Inited && notDistributedCount == 0 &&
         !hasUnreported && State_->PendingCleanupTables.empty() && State_->ClusterProgress->ByCluster.empty();
     bool isIdle = State_->Inited && notDistributedCount == 0 && !hasUnreported;
 
-    auto systemWatermark = isIdle ? now : distributingTable->SystemTimestamp;
+    auto systemWatermark = isIdle ? now : systemTimestamp;
     auto eventWatermark = CalculateEventWatermark(
-        distributingTable->EventTimestamp,
+        eventTimestamp,
         now,
         isIdle,
         GetParameters()->IdleWatermarkDelay);
-    if (GetParameters()->UsePlannedTimestamps) {
+    auto mode = GetParameters()->PlannedTimestampOverride;
+    if (mode != EPlannedTimestampOverride::Disabled) {
         auto plannedTimestamp = CalculateFutureTimestamp(*distributingTable, CommittedOffsetsExclusive_, now);
         for (const auto& table : State_->PendingCleanupTables) {
             plannedTimestamp = std::min(plannedTimestamp, CalculateFutureTimestamp(*table, CommittedOffsetsExclusive_, now));
         }
         systemWatermark = plannedTimestamp;
-        eventWatermark = plannedTimestamp;
-    } else {
-        for (const auto& table : State_->PendingCleanupTables) {
-            if (hasUnreportedRanges(table)) {
-                systemWatermark = std::min(systemWatermark, table->SystemTimestamp);
-                eventWatermark = std::min(eventWatermark, table->EventTimestamp);
-            }
+        if (mode == EPlannedTimestampOverride::Both) {
+            eventWatermark = plannedTimestamp;
         }
     }
 
