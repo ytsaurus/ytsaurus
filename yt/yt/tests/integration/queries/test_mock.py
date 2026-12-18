@@ -16,6 +16,7 @@ from yt.common import date_string_to_timestamp_mcs
 from yt.test_helpers import assert_items_equal
 
 from yt.wrapper import yson
+from yt.wrapper.driver import make_formatted_request
 import yt.packages.requests as requests
 
 from yt.common import YtResponseError
@@ -94,6 +95,16 @@ class TestQueriesMock(QueriesTestBase):
         "cluster_connection_dynamic_config_policy": "from_cluster_directory",
     }
     ENABLE_MULTIDAEMON = True
+
+    @authors("mpereskokova")
+    @pytest.mark.parametrize("settings", [None, {}, {"duration": 0}, {"cluster": "other", "duration": 0}])
+    def test_start_query_default_cluster(self, query_tracker, settings):
+        kwargs = {} if settings is None else {"settings": settings}
+        q = start_query("mock", "complete_after", **kwargs)
+        q.track()
+
+        expected_settings = {"cluster": "primary", **(settings or {})}
+        assert q.get()["settings"] == expected_settings
 
     @authors("max42")
     def test_fail(self, query_tracker):
@@ -1861,6 +1872,20 @@ class TestQueriesHttpProxy(QueriesTestBase):
         if "X-YT-Error" in rsp.headers:
             raise YtResponseError(json.loads(rsp.headers["X-YT-Error"]))
         rsp.raise_for_status()
+
+    @authors("mpereskokova")
+    @pytest.mark.parametrize("settings", [None, {}, {"duration": 0}, {"cluster": "other", "duration": 0}])
+    def test_start_query_default_cluster_via_http_proxy(self, query_tracker, settings):
+        client = self.Env.create_client()
+        params = {"engine": "mock", "query": "complete_after"}
+        if settings is not None:
+            params["settings"] = settings
+        response = make_formatted_request("start_query", params, format=None, client=client)
+        q = Query(response["query_id"])
+        q.track()
+
+        expected_settings = {"cluster": "primary", **(settings or {})}
+        assert q.get()["settings"] == expected_settings
 
     # YTADMINREQ-60283: Core dump on uninitialized "engine" in driver.
     @authors("achains")

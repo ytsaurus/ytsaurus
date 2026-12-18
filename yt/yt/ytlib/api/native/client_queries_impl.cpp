@@ -10,6 +10,8 @@
 #include <yt/yt/core/misc/protobuf_helpers.h>
 #include <yt/yt/core/yson/protobuf_helpers.h>
 
+#include <yt/yt/core/ytree/ypath_client.h>
+
 namespace NYT::NApi::NNative {
 
 using namespace NRpcProxy;
@@ -36,8 +38,14 @@ TQueryId TClient::DoStartQuery(EQueryEngine engine, const std::string& query, co
 
     auto* rpcRequest = req->mutable_rpc_proxy_request();
     rpcRequest->set_query_tracker_stage(options.QueryTrackerStage);
-    if (options.Settings) {
-        rpcRequest->set_settings(ToProto(ConvertToYsonString(options.Settings)));
+    auto settings = options.Settings;
+    const auto& clusterName = Connection_->GetClusterName();
+    if (settings && clusterName && !settings->AsMap()->FindChild("cluster")) {
+        settings = CloneNode(settings);
+    }
+    settings = AddDefaultClusterToQuerySettings(std::move(settings), clusterName);
+    if (settings) {
+        rpcRequest->set_settings(ToProto(ConvertToYsonString(settings)));
     }
     if (options.Annotations) {
         rpcRequest->set_annotations(ToProto(ConvertToYsonString(options.Annotations)));
