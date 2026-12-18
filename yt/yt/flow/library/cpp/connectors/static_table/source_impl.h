@@ -341,14 +341,12 @@ public:
         const THashMap<TRangeId, i64>& committedOffsetsExclusive,
         const TSourceControllerTablePtr& distributingTable,
         std::function<TRangeId()> rangeIdGenerator,
-        bool usePlannedTimestamps,
         TSystemTimestamp now);
 
     static THashMap<TRangeId, NYTree::IMapNodePtr> BuildPartitionSpecs(
         const TSourceControllerTablePtr& table,
         double totalRowsPerSecond,
-        double rangeRowsPerSecond,
-        bool usePlannedTimestamps);
+        double rangeRowsPerSecond);
 
     static void FilterTables(
         std::vector<TSourceControllerTablePtr>& tables,

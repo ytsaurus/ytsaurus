@@ -140,7 +140,7 @@ protected:
         }
     }
 
-    TDynamicSourceContextPtr MakeDynamicContext(TDuration readTimeout, i64 lowerRowIndex, std::optional<TSystemTimestamp> plannedTimestamp = {})
+    TDynamicSourceContextPtr MakeDynamicContext(TDuration readTimeout, i64 lowerRowIndex, TSystemTimestamp plannedTimestamp = TSystemTimestamp(101))
     {
         TRichYPath partitionTable("//table");
         partitionTable.SetCluster("test");
@@ -160,18 +160,11 @@ protected:
                 .Item("event_timestamp").Value(100)
                 .Item("system_timestamp").Value(101)
                 .Item("rows_per_second").Value(1e9)
-                .Item("planned_timestamp").Value(plannedTimestamp.value_or(TSystemTimestamp(101)))
-                .Item("use_planned_timestamps").Value(plannedTimestamp.has_value())
+                .Item("planned_timestamp").Value(plannedTimestamp)
             .EndMap()
             ->AsMap();
         // clang-format on
 
-        if (plannedTimestamp) {
-            dynamicPartitionSpec->RemoveChild("system_timestamp");
-            dynamicPartitionSpec->AddChild("system_timestamp", ConvertToNode(*plannedTimestamp));
-            dynamicPartitionSpec->RemoveChild("event_timestamp");
-            dynamicPartitionSpec->AddChild("event_timestamp", ConvertToNode(*plannedTimestamp));
-        }
         auto dynamicContext = New<TDynamicSourceContext>();
         dynamicContext->DynamicSourceSpec = dynamicSourceSpec;
         dynamicContext->DynamicPartitionSpec = dynamicPartitionSpec;
@@ -194,7 +187,11 @@ protected:
         return client;
     }
 
-    TIntrusivePtr<TSource> MakeSource(const NApi::IClientPtr& client, TDuration readTimeout, std::optional<TSystemTimestamp> plannedTimestamp = {})
+    TIntrusivePtr<TSource> MakeSource(
+        const NApi::IClientPtr& client,
+        TDuration readTimeout,
+        EPlannedTimestampOverride mode = EPlannedTimestampOverride::Disabled,
+        TSystemTimestamp plannedTimestamp = TSystemTimestamp(101))
     {
         TRichYPath table("//table");
         table.SetCluster("test");
@@ -208,6 +205,7 @@ protected:
                     .Item().Value(table)
                 .EndList()
                 .Item("finite").Value(true)
+                .Item("planned_timestamp_override").Value(mode)
             .EndMap()
             ->AsMap();
         // clang-format on
@@ -475,7 +473,6 @@ TEST(TStaticTableSourceTest, DoDistributingSimple)
         /*committedOffsetsExclusive*/ {},
         distributingTable,
         MakeRangeIdGenerator(42000),
-        /*usePlannedTimestamps*/ false,
         TSystemTimestamp(1000));
 
     EXPECT_EQ(GetReadRanges(*distributingTable)[TRangeId(41000)], originalDistributingRanges[TRangeId(41000)]);
@@ -500,7 +497,6 @@ TEST(TStaticTableSourceTest, ParallelRangesSharePlannedStart)
         {},
         table,
         MakeRangeIdGenerator(1),
-        /*usePlannedTimestamps*/ true,
         TSystemTimestamp(1000));
     ASSERT_EQ(specs.size(), 5u);
     for (const auto& [rangeId, node] : specs) {
@@ -524,7 +520,6 @@ TEST(TStaticTableSourceTest, PlannedDurationRoundsUpToSeconds)
         {},
         table,
         MakeRangeIdGenerator(1),
-        /*usePlannedTimestamps*/ true,
         TSystemTimestamp(1000));
     ASSERT_EQ(specs.size(), 1u);
     auto spec = ConvertTo<TDynamicTableSourcePartitionSpecPtr>(GetOrCrash(specs, TRangeId(1)));
@@ -610,7 +605,7 @@ protected:
         }
     }
 
-    void Restore(const TYsonString& state, bool usePlannedTimestamps = true)
+    void Restore(const TYsonString& state, EPlannedTimestampOverride mode = EPlannedTimestampOverride::Both)
     {
         Run([&] {
             Controller_.Reset();
@@ -625,7 +620,7 @@ protected:
                     .Item("tables").BeginList()
                     .EndList()
                     .Item("finite").Value(true)
-                    .Item("use_planned_timestamps").Value(usePlannedTimestamps)
+                    .Item("planned_timestamp_override").Value(mode)
                 .EndMap()
                 ->AsMap();
             // clang-format on
@@ -639,9 +634,9 @@ protected:
         });
     }
 
-    void Restore(const TSourceControllerStatePtr& state, bool usePlannedTimestamps = true)
+    void Restore(const TSourceControllerStatePtr& state, EPlannedTimestampOverride mode = EPlannedTimestampOverride::Both)
     {
-        Restore(ConvertToYsonString(state), usePlannedTimestamps);
+        Restore(ConvertToYsonString(state), mode);
     }
 
     TSourceControllerStatePtr Save()
@@ -818,7 +813,12 @@ TEST_F(TReadScheduleTest, UnreportedLastRangesHoldWatermarkBeforeAndAfterRestart
     EXPECT_TRUE(inflight.Bounds.Empty);
     EXPECT_TRUE(inflight.Bounds.Suspended);
 
-    Restore(saved, /*usePlannedTimestamps*/ false);
+    Restore(saved, EPlannedTimestampOverride::System);
+    inflight = FutureInflight();
+    EXPECT_EQ(inflight.Bounds.MinSystemTimestamp, TSystemTimestamp(1000));
+    EXPECT_EQ(inflight.Bounds.MinEventTimestamp, TSystemTimestamp(100));
+
+    Restore(saved, EPlannedTimestampOverride::Disabled);
     inflight = FutureInflight();
     EXPECT_FALSE(inflight.Bounds.Empty);
     EXPECT_TRUE(inflight.Bounds.Suspended);
@@ -857,8 +857,8 @@ TEST_F(TReadScheduleTest, ObservationIncludesGroupsForListedAndOwnedPartitions)
 
 TEST_F(TReadScheduleTest, TrunkRangesInitializeBeforeFirstInflight)
 {
-    for (bool usePlannedTimestamps : {false, true}) {
-        SCOPED_TRACE(usePlannedTimestamps);
+    for (bool hasLegacyPlan : {false, true}) {
+        SCOPED_TRACE(hasLegacyPlan);
         auto state = New<TSourceControllerState>();
         state->Inited = true;
         auto table = MakeTable("cluster", "current", "#10", 100, 6000);
@@ -869,7 +869,7 @@ TEST_F(TReadScheduleTest, TrunkRangesInitializeBeforeFirstInflight)
         auto node = ConvertTo<IMapNodePtr>(state);
         auto tableNode = node->GetChildOrThrow("distributing_table")->AsMap();
         tableNode->RemoveChild("read_state");
-        if (usePlannedTimestamps) {
+        if (hasLegacyPlan) {
             tableNode->AddChild("planned_start_time", ConvertToNode(TInstant::Seconds(700)));
             tableNode->AddChild("planned_read_duration", ConvertToNode(TDuration::Seconds(1200)));
             tableNode->AddChild("planned_processed_rows", ConvertToNode(0));
@@ -1138,27 +1138,25 @@ TEST(TStaticTableSourceTest, RowTimestampUsesWholeSecondsAndHandlesZeroDuration)
     EXPECT_EQ(ComputePlannedTimestamp(4'000'000'000'000, {3'000'000'000'000, 5'000'000'000'000}, TSystemTimestamp(1000), TDuration::Seconds(20'000'000)), TSystemTimestamp(10'001'000));
 }
 
-TEST(TStaticTableSourceTest, ReadScheduleSurvivesRateChangesAndModeToggle)
+TEST(TStaticTableSourceTest, ReadScheduleSurvivesRateChanges)
 {
     auto table = MakeTable("cluster", "current", "#10", 100, 600);
     auto parameters = New<TDynamicTableSourceParameters>();
     parameters->DesiredTableProcessTime = TDuration::Seconds(30);
     parameters->DesiredPartitionRowsPerSecond = 10;
     parameters->DesiredPartitionProcessTime = TDuration::Seconds(10);
-    auto specs = TSourceController::DoDistributing(parameters, 10, {}, table, MakeRangeIdGenerator(1), false, TSystemTimestamp(1000));
+    auto specs = TSourceController::DoDistributing(parameters, 10, {}, table, MakeRangeIdGenerator(1), TSystemTimestamp(1000));
     ASSERT_EQ(specs.size(), 2u);
     table = ConvertTo<TSourceControllerTablePtr>(ConvertToYsonString(table));
     parameters->MaxRowsPerSecond = 5;
-    for (bool usePlanned : {true, false}) {
-        specs = TSourceController::DoDistributing(parameters, 10, {}, table, MakeRangeIdGenerator(3), usePlanned, TSystemTimestamp(2000));
-        for (const auto& [rangeId, node] : specs) {
-            auto spec = ConvertTo<TDynamicTableSourcePartitionSpecPtr>(node);
-            EXPECT_EQ(spec->RowsPerSecond, 2.5);
-            EXPECT_EQ(spec->PlannedTimestamp, TSystemTimestamp(1000));
-            EXPECT_EQ(spec->PlannedReadDuration, TDuration::Seconds(10));
-            EXPECT_EQ(spec->SystemTimestamp, TSystemTimestamp(usePlanned ? 1000 : 100));
-            EXPECT_EQ(spec->EventTimestamp, TSystemTimestamp(usePlanned ? 1000 : 100));
-        }
+    specs = TSourceController::DoDistributing(parameters, 10, {}, table, MakeRangeIdGenerator(3), TSystemTimestamp(2000));
+    for (const auto& [rangeId, node] : specs) {
+        auto spec = ConvertTo<TDynamicTableSourcePartitionSpecPtr>(node);
+        EXPECT_EQ(spec->RowsPerSecond, 2.5);
+        EXPECT_EQ(spec->PlannedTimestamp, TSystemTimestamp(1000));
+        EXPECT_EQ(spec->PlannedReadDuration, TDuration::Seconds(10));
+        EXPECT_EQ(spec->SystemTimestamp, table->SystemTimestamp);
+        EXPECT_EQ(spec->EventTimestamp, table->EventTimestamp);
     }
 }
 
@@ -1177,7 +1175,7 @@ TEST(TStaticTableSourceTest, FailoverReplansSavedRangesWithoutChangingStash)
     EXPECT_EQ(ConvertToYsonString(stashed), saved);
     EXPECT_EQ(GetReadRanges(*resumed), GetReadRanges(*stashed));
     EXPECT_EQ(resumed->ReadState->NextRowIndex, 800);
-    auto specs = TSourceController::DoDistributing(parameters, 10, {}, resumed, MakeRangeIdGenerator(3), true, TSystemTimestamp(2100));
+    auto specs = TSourceController::DoDistributing(parameters, 10, {}, resumed, MakeRangeIdGenerator(3), TSystemTimestamp(2100));
     auto first = ConvertTo<TDynamicTableSourcePartitionSpecPtr>(GetOrCrash(specs, TRangeId(2)));
     auto second = ConvertTo<TDynamicTableSourcePartitionSpecPtr>(GetOrCrash(specs, TRangeId(1)));
     EXPECT_EQ(first->PlannedTimestamp, TSystemTimestamp(2000));
@@ -1192,17 +1190,15 @@ TEST(TStaticTableSourceTest, EmptyTableAndZeroDesiredTimeDoNotBlockPlanning)
     parameters->DesiredTableProcessTime = TDuration::Zero();
     for (auto rows : {0, 1}) {
         auto table = MakeTable("cluster", "current", "#10", 100, rows);
-        for (bool usePlanned : {false, true}) {
-            auto specs = TSourceController::DoDistributing(parameters, 1000, {}, table, MakeRangeIdGenerator(1), usePlanned, TSystemTimestamp(1000));
-            EXPECT_EQ(specs.size(), rows);
-        }
+        auto specs = TSourceController::DoDistributing(parameters, 1000, {}, table, MakeRangeIdGenerator(1), TSystemTimestamp(1000));
+        EXPECT_EQ(specs.size(), rows);
     }
 }
 
 TEST_F(TStaticTableSourceReaderTest, LegacyStateContinuesReadingAfterUpgrade)
 {
-    for (auto [usePlannedTimestamps, tableTimestamp] : {std::pair(false, 101), std::pair(true, 101), std::pair(true, 0)}) {
-        SCOPED_TRACE(Format("UsePlannedTimestamps: %v, TableTimestamp: %v", usePlannedTimestamps, tableTimestamp));
+    for (auto [hasLegacyPlan, tableTimestamp] : {std::pair(false, 101), std::pair(true, 101), std::pair(true, 0)}) {
+        SCOPED_TRACE(Format("HasLegacyPlan: %v, TableTimestamp: %v", hasLegacyPlan, tableTimestamp));
         // The old controller saved range timestamps but no per-row plan or mode flag.
         auto node = ConvertTo<IMapNodePtr>(TYsonString(TStringBuf(R"({
             path=<cluster=test>"//table";
@@ -1210,7 +1206,7 @@ TEST_F(TStaticTableSourceReaderTest, LegacyStateContinuesReadingAfterUpgrade)
             event_timestamp=100; system_timestamp=101;
             distributing_ranges={"1"=[0;3;];};
         })")));
-        if (usePlannedTimestamps) {
+        if (hasLegacyPlan) {
             node->AddChild("planned_start_time", ConvertToNode(TInstant::Seconds(1000)));
             node->AddChild("planned_read_duration", ConvertToNode(TDuration::Seconds(30)));
             node->AddChild("planned_range_timestamps", ConvertToNode(THashMap<TRangeId, TSystemTimestamp>{{TRangeId(1), TSystemTimestamp(1000)}}));
@@ -1227,11 +1223,11 @@ TEST_F(TStaticTableSourceReaderTest, LegacyStateContinuesReadingAfterUpgrade)
             EXPECT_EQ(plannedTimestamp, TSystemTimestamp(tableTimestamp));
         }
         auto parameters = New<TDynamicTableSourceParameters>();
-        auto specs = TSourceController::DoDistributing(parameters, 1e9, {}, table, MakeRangeIdGenerator(2), usePlannedTimestamps, TSystemTimestamp(1000));
+        auto mode = hasLegacyPlan ? EPlannedTimestampOverride::Both : EPlannedTimestampOverride::Disabled;
+        auto specs = TSourceController::DoDistributing(parameters, 1e9, {}, table, MakeRangeIdGenerator(2), TSystemTimestamp(1000));
         auto spec = ConvertTo<TDynamicTableSourcePartitionSpecPtr>(GetOrCrash(specs, TRangeId(1)));
         EXPECT_EQ(GetRowIndexRange(spec->Table), (std::pair<i64, i64>(0, 3)));
-        EXPECT_EQ(spec->UsePlannedTimestamps, usePlannedTimestamps);
-        if (usePlannedTimestamps) {
+        if (hasLegacyPlan) {
             EXPECT_EQ(spec->PlannedTimestamp, plannedTimestamp);
             EXPECT_EQ(spec->PlannedReadDuration, TDuration::Zero());
         } else {
@@ -1239,13 +1235,8 @@ TEST_F(TStaticTableSourceReaderTest, LegacyStateContinuesReadingAfterUpgrade)
             EXPECT_EQ(spec->SystemTimestamp, TSystemTimestamp(101));
         }
         auto client = MakeClient({MakeFuture(MakeTableReader({10, 11, 12}, OKFuture))});
-        auto source = MakeSource(client, TDuration::Minutes(1));
+        auto source = MakeSource(client, TDuration::Minutes(1), mode);
         RunInInvoker([&] {
-            auto legacyContext = MakeDynamicContext(TDuration::Minutes(1), 0, usePlannedTimestamps ? std::make_optional(TSystemTimestamp(1000)) : std::nullopt);
-            for (auto key : {"planned_timestamp", "use_planned_timestamps"}) {
-                legacyContext->DynamicPartitionSpec->RemoveChild(key);
-            }
-            source->Reconfigure(legacyContext);
             auto context = MakeDynamicContext(TDuration::Minutes(1), 0);
             spec->RowsPerSecond = 1e9;
             context->DynamicPartitionSpec = ConvertTo<IMapNodePtr>(spec);
@@ -1263,7 +1254,7 @@ TEST_F(TStaticTableSourceReaderTest, LegacyStateContinuesReadingAfterUpgrade)
                 const auto& message = batches[index].Messages.front();
                 EXPECT_EQ(GetColumnValue<i64>(message, "value"), 10 + index);
                 EXPECT_EQ(GetColumnValue<i64>(message, SequenceNumberColumnName), index);
-                if (usePlannedTimestamps) {
+                if (hasLegacyPlan) {
                     EXPECT_EQ(message->SystemTimestamp, plannedTimestamp);
                     EXPECT_EQ(message->EventTimestamp, message->SystemTimestamp);
                 } else {
@@ -1277,7 +1268,7 @@ TEST_F(TStaticTableSourceReaderTest, LegacyStateContinuesReadingAfterUpgrade)
             source->Commit();
         });
         table->SkipRemainingRows();
-        specs = TSourceController::DoDistributing(parameters, 1e9, {}, table, MakeRangeIdGenerator(2), usePlannedTimestamps, TSystemTimestamp(1000));
+        specs = TSourceController::DoDistributing(parameters, 1e9, {}, table, MakeRangeIdGenerator(2), TSystemTimestamp(1000));
         RunInInvoker([&] {
             auto context = MakeDynamicContext(TDuration::Minutes(1), 3);
             context->DynamicPartitionSpec = GetOrCrash(specs, TRangeId(1));
@@ -1288,10 +1279,69 @@ TEST_F(TStaticTableSourceReaderTest, LegacyStateContinuesReadingAfterUpgrade)
     }
 }
 
+TEST(TStaticTableSourceTest, PlannedTimestampOverride)
+{
+    auto parse = [] (TStringBuf yson) {
+        return ConvertTo<TTableSourceParametersPtr>(TYsonStringBuf(yson))->PlannedTimestampOverride;
+    };
+    EXPECT_EQ(parse("{tables=[]}"), EPlannedTimestampOverride::Disabled);
+    EXPECT_EQ(parse("{tables=[];planned_timestamp_override=disabled}"), EPlannedTimestampOverride::Disabled);
+    EXPECT_EQ(parse("{tables=[];planned_timestamp_override=system}"), EPlannedTimestampOverride::System);
+    EXPECT_EQ(parse("{tables=[];planned_timestamp_override=both}"), EPlannedTimestampOverride::Both);
+    EXPECT_THROW(parse("{tables=[];planned_timestamp_override=event}"), std::exception);
+}
+
+TEST_F(TStaticTableSourceReaderTest, SystemOverrideKeepsTableEventTime)
+{
+    auto table = MakeTable("test", "current", "//table", 100, 3);
+    table->SystemTimestamp = TSystemTimestamp(101);
+    table->ByteSize = 3;
+    auto parameters = New<TDynamicTableSourceParameters>();
+    parameters->DesiredTableProcessTime = TDuration::Seconds(30);
+    auto specs = TSourceController::DoDistributing(
+        parameters,
+        1e9,
+        {},
+        table,
+        MakeRangeIdGenerator(1),
+        TSystemTimestamp(1000));
+    auto client = MakeClient({MakeFuture(MakeTableReader({10, 11, 12}, OKFuture))});
+    auto source = MakeSource(client, TDuration::Minutes(1), EPlannedTimestampOverride::System);
+    RunInInvoker([&] {
+        auto context = MakeDynamicContext(TDuration::Minutes(1), 0);
+        auto spec = ConvertTo<TDynamicTableSourcePartitionSpecPtr>(GetOrCrash(specs, TRangeId(1)));
+        spec->RowsPerSecond = 1e9;
+        context->DynamicPartitionSpec = ConvertTo<IMapNodePtr>(spec);
+        source->Reconfigure(context);
+    });
+
+    std::vector<ISource::TMessageBatch> batches;
+    for (int attempt = 0; attempt < 3 && batches.empty(); ++attempt) {
+        batches = RunInInvoker([&] {
+            return WaitFor(source->GetNextBatch(BatcherSettings_)).ValueOrThrow();
+        });
+    }
+    ASSERT_EQ(batches.size(), 3u);
+    RunInInvoker([&] {
+        for (int index = 0; index < 3; ++index) {
+            const auto& batch = batches[index];
+            EXPECT_EQ(batch.Messages.front()->SystemTimestamp, TSystemTimestamp(1000 + 10 * index));
+            EXPECT_EQ(batch.Messages.front()->EventTimestamp, TSystemTimestamp(100));
+            source->MarkPublished(batch.Cookie);
+        }
+        source->MarkPersisted(batches[0].Cookie);
+        source->Sync();
+        source->Commit();
+        auto inflight = source->BuildInflight();
+        EXPECT_EQ(inflight->MinSystemTimestamp, TSystemTimestamp(1010));
+        EXPECT_FALSE(inflight->MinEventTimestamp);
+    });
+}
+
 TEST_F(TStaticTableSourceReaderTest, PlannedInflightIncludesUnreadAndUnpersistedRows)
 {
     auto client = MakeClient({MakeFuture(MakeTableReader({10, 11, 12}, OKFuture))});
-    auto source = MakeSource(client, TDuration::Minutes(1), TSystemTimestamp(1000));
+    auto source = MakeSource(client, TDuration::Minutes(1), EPlannedTimestampOverride::Both, TSystemTimestamp(1000));
     RunInInvoker([&] {
         auto inflight = source->BuildInflight();
         EXPECT_EQ(inflight->MinSystemTimestamp, TSystemTimestamp(1000));
@@ -1332,7 +1382,7 @@ TEST_F(TStaticTableSourceReaderTest, PlannedInflightIncludesUnreadAndUnpersisted
 TEST_F(TStaticTableSourceReaderTest, PlannedRowsAdvanceOnlyAfterPersistingThePrefix)
 {
     auto client = MakeClient({MakeFuture(MakeTableReader({10, 11, 12}, OKFuture))});
-    auto source = MakeSource(client, TDuration::Minutes(1), TSystemTimestamp(1000));
+    auto source = MakeSource(client, TDuration::Minutes(1), EPlannedTimestampOverride::Both, TSystemTimestamp(1000));
     RunInInvoker([&] {
         auto context = MakeDynamicContext(TDuration::Minutes(1), 0, TSystemTimestamp(1000));
         context->DynamicPartitionSpec->AddChild("planned_read_duration", ConvertToNode(TDuration::Seconds(30)));
@@ -1377,7 +1427,7 @@ TEST_F(TStaticTableSourceReaderTest, ParallelPartitionsKeepTheSlowestUnpersisted
     std::vector<std::vector<ISource::TMessageBatch>> batches;
     for (int partition = 0; partition < 2; ++partition) {
         auto client = MakeClient({MakeFuture(MakeTableReader({10, 11, 12}, OKFuture))});
-        auto source = MakeSource(client, TDuration::Minutes(1), TSystemTimestamp(1000));
+        auto source = MakeSource(client, TDuration::Minutes(1), EPlannedTimestampOverride::Both, TSystemTimestamp(1000));
         RunInInvoker([&] {
             auto context = MakeDynamicContext(TDuration::Minutes(1), 0, TSystemTimestamp(1000));
             context->DynamicPartitionSpec->AddChild("planned_read_duration", ConvertToNode(TDuration::Seconds(30)));
@@ -1419,7 +1469,7 @@ TEST_F(TStaticTableSourceReaderTest, ParallelPartitionsKeepTheSlowestUnpersisted
 TEST_F(TStaticTableSourceReaderTest, ReconfiguredPlannedTimestampIsUsedForUnreadRows)
 {
     auto client = MakeClient({MakeFuture(MakeTableReader({10, 11, 12}, OKFuture))});
-    auto source = MakeSource(client, TDuration::Minutes(1), TSystemTimestamp(1000));
+    auto source = MakeSource(client, TDuration::Minutes(1), EPlannedTimestampOverride::Both, TSystemTimestamp(1000));
     RunInInvoker([&] {
         source->Reconfigure(MakeDynamicContext(TDuration::Minutes(1), 0, TSystemTimestamp(1000)));
         auto context = MakeDynamicContext(TDuration::Minutes(1), 0, TSystemTimestamp(2000));
@@ -1451,7 +1501,7 @@ TEST_F(TStaticTableSourceReaderTest, ReconfiguredPlannedTimestampIsUsedForUnread
 TEST_F(TStaticTableSourceReaderTest, ReplannedInflightRetainsUnpersistedBatchTimestamps)
 {
     auto client = MakeClient({MakeFuture(MakeTableReader({10, 11, 12}, OKFuture))});
-    auto source = MakeSource(client, TDuration::Minutes(1), TSystemTimestamp(1000));
+    auto source = MakeSource(client, TDuration::Minutes(1), EPlannedTimestampOverride::Both, TSystemTimestamp(1000));
     BatcherSettings_->MaxRowsPerBatch = TSize(1);
     auto readBatch = [&] {
         std::vector<ISource::TMessageBatch> batches;
@@ -1564,7 +1614,6 @@ TEST(TStaticTableSourceTest, DoDistributingMaxPartitionCount)
         /*committedOffsetsExclusive*/ {},
         distributingTable,
         MakeRangeIdGenerator(42000),
-        /*usePlannedTimestamps*/ false,
         TSystemTimestamp(1000));
 
     ASSERT_EQ(GetReadRanges(*distributingTable).size(), 1u);
@@ -1579,7 +1628,6 @@ TEST(TStaticTableSourceTest, DoDistributingMaxPartitionCount)
         /*committedOffsetsExclusive*/ {},
         distributingTable,
         MakeRangeIdGenerator(43000),
-        /*usePlannedTimestamps*/ false,
         TSystemTimestamp(1000));
 
     ASSERT_EQ(GetReadRanges(*distributingTable).size(), 2u);
@@ -1928,7 +1976,6 @@ TEST(TStaticTableSourceTest, DoDistributingFewRemainedRows)
             committedOffsetsExclusive,
             distributingTable,
             MakeRangeIdGenerator(42000),
-            /*usePlannedTimestamps*/ false,
             TSystemTimestamp(1000));
 
         ASSERT_EQ(GetReadRanges(*distributingTable).size(), 3u);
@@ -1960,7 +2007,6 @@ TEST(TStaticTableSourceTest, DoDistributingFewRemainedRows)
             committedOffsetsExclusive,
             distributingTable,
             MakeRangeIdGenerator(42000),
-            /*usePlannedTimestamps*/ false,
             TSystemTimestamp(1000));
 
         ASSERT_EQ(GetReadRanges(*distributingTable).size(), 3u);
@@ -2478,7 +2524,7 @@ TEST_F(TStaticTableSourceReaderTest, CatchupReadsOnlyAboveLagThreshold)
         std::optional<TDuration> LagThreshold;
     };
 
-    for (bool usePlannedTimestamps : {false, true}) {
+    for (auto mode : {EPlannedTimestampOverride::Disabled, EPlannedTimestampOverride::System, EPlannedTimestampOverride::Both}) {
         for (const auto& testCase : std::vector<TCase>{
                 {
                     .LagSeconds = -3600,
@@ -2586,7 +2632,7 @@ TEST_F(TStaticTableSourceReaderTest, CatchupReadsOnlyAboveLagThreshold)
                 },
              }) {
             SCOPED_TRACE(Format("Planned: %v, lag: %v, multiplier: %v, batch: %v, duration: %v, threshold: %v",
-                usePlannedTimestamps,
+                mode,
                 testCase.LagSeconds,
                 testCase.Multiplier,
                 testCase.BatchLimit,
@@ -2594,14 +2640,12 @@ TEST_F(TStaticTableSourceReaderTest, CatchupReadsOnlyAboveLagThreshold)
                 testCase.LagThreshold));
             auto now = TInstant::Now().Seconds();
             auto timestamp = TSystemTimestamp(now - testCase.LagSeconds);
-            auto messageTimestamp = usePlannedTimestamps ? std::optional(timestamp) : std::nullopt;
             auto client = MakeClient({MakeFuture(MakeTableReader({0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, OKFuture))});
-            auto source = MakeSource(client, TDuration::Minutes(1), messageTimestamp);
-            auto context = MakeDynamicContext(TDuration::Minutes(1), /*lowerRowIndex*/ 0, messageTimestamp);
+            auto source = MakeSource(client, TDuration::Minutes(1), mode, timestamp);
+            auto context = MakeDynamicContext(TDuration::Minutes(1), /*lowerRowIndex*/ 0, timestamp);
             auto spec = ConvertTo<TDynamicTableSourcePartitionSpecPtr>(context->DynamicPartitionSpec);
             SetRowIndexRange(spec->Table, /*lower*/ 0, /*upper*/ 10);
             spec->RowsPerSecond = 0.01;
-            spec->PlannedTimestamp = timestamp;
             spec->PlannedReadDuration = testCase.Duration;
             context->DynamicPartitionSpec = ConvertTo<IMapNodePtr>(spec);
             context->DynamicSourceSpec->Parameters->AddChild("throttler_period", ConvertToNode(TDuration::Seconds(500)));
