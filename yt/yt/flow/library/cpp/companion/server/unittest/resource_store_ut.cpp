@@ -250,14 +250,28 @@ class TUnittestGatedResource
 {
 public:
     static inline std::atomic<int> LoadCount{0};
+    static inline TPromise<void> ConstructionStarted;
+    static inline TFuture<void> ConstructionGate;
     static inline TPromise<void> LoadStarted;
     static inline TFuture<void> Gate;
+    static inline TWeakPtr<IResource> LastInstance;
 
-    using TResourceBase::TResourceBase;
+    TUnittestGatedResource(
+        TResourceContextPtr context,
+        TDynamicResourceContextPtr dynamicContext)
+        : TResourceBase(std::move(context), std::move(dynamicContext))
+    {
+        if (ConstructionStarted) {
+            ConstructionStarted.TrySet();
+            NConcurrency::WaitFor(ConstructionGate)
+                .ThrowOnError();
+        }
+    }
 
     TFuture<void> Load(const THashMap<TResourceId, IResourcePtr>& /*dependencies*/) override
     {
         ++LoadCount;
+        LastInstance = MakeWeak(this);
         if (LoadStarted) {
             LoadStarted.TrySet();
         }
@@ -419,6 +433,13 @@ NYson::TYsonString BuildUnloadArgument(
     return NYson::ConvertToYsonString(arg);
 }
 
+ECompanionResourceExecuteStatus WaitForStatus(const TFuture<TResourceCommandOutcome>& futureOutcome)
+{
+    return NConcurrency::WaitFor(futureOutcome.WithTimeout(TDuration::Seconds(5)))
+        .ValueOrThrow()
+        .Status;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 class TResourceStoreTest
@@ -455,8 +476,11 @@ protected:
         TUnittestDependentResource::LastDependencies.clear();
         TUnittestFlakyResource::FailLoad = false;
         TUnittestGatedResource::LoadCount = 0;
+        TUnittestGatedResource::ConstructionStarted = {};
+        TUnittestGatedResource::ConstructionGate = {};
         TUnittestGatedResource::LoadStarted = {};
         TUnittestGatedResource::Gate = {};
+        TUnittestGatedResource::LastInstance.Reset();
     }
 
     TResourceCommandOutcome Execute(
@@ -1555,6 +1579,227 @@ TEST_F(TResourceStoreTest, DependencyReferenceChangeRecreatesDependent)
         oldDependency);
 }
 
+TEST_F(TResourceStoreTest, CancelingQueuedResponseDoesNotSkipRetirement)
+{
+    for (bool replace : {false, true}) {
+        SCOPED_TRACE(replace);
+        const std::string name = replace ? "replaced" : "unloaded";
+        auto spec = BuildResourceSpec(TypeName<TUnittestDictionaryResource>());
+        auto firstArgument = BuildInitArgument(spec, BuildDynamicResourceSpec());
+        ASSERT_EQ(
+            Execute(name, ECompanionResourceCommand::Init, firstArgument).Status,
+            ECompanionResourceExecuteStatus::Ok);
+        auto predecessor = Find(name);
+        ASSERT_TRUE(predecessor);
+        auto futureDestroyed = predecessor->GetDestroyedFuture();
+        auto context = predecessor->GetCancelableContext();
+        predecessor.Reset();
+
+        auto successorId = MakeIncarnationId();
+        auto command = replace ? ECompanionResourceCommand::Init : ECompanionResourceCommand::Unload;
+        auto argument = replace
+            ? BuildInitArgument(spec, BuildDynamicResourceSpec(), successorId, /*configurationGeneration*/ 1, /*incarnationGeneration*/ 1)
+            : BuildUnloadArgument();
+
+        // Cancel on the same single-threaded queue before the command can start.
+        auto futureCanceled = BIND([store = Store_, resourceId = TResourceId(name), command, argument] {
+            auto futureOutcome = store->Execute(resourceId, command, argument);
+            EXPECT_TRUE(futureOutcome.Cancel(TError("Caller canceled")));
+            auto resultOrError = NConcurrency::WaitFor(futureOutcome);
+            EXPECT_TRUE(resultOrError.FindMatching(NYT::EErrorCode::Canceled));
+        }).AsyncVia(Queue_->GetInvoker())
+            .Run();
+        NConcurrency::WaitFor(futureCanceled)
+            .ThrowOnError();
+
+        EXPECT_TRUE(NConcurrency::WaitFor(futureDestroyed.WithTimeout(TDuration::Seconds(5))).IsOK());
+        EXPECT_TRUE(context->IsCanceled());
+        EXPECT_FALSE(Find(name));
+        EXPECT_EQ(
+            static_cast<bool>(Store_->FindInitializedResource(MakeReference(name, successorId, 1))),
+            replace);
+    }
+}
+
+TEST_F(TResourceStoreTest, UnloadDuringConstructionSkipsLoad)
+{
+    auto constructionStarted = NewPromise<void>();
+    auto constructionGate = NewPromise<void>();
+    auto loadGate = NewPromise<void>();
+    auto releaseGates = Finally([&] {
+        constructionGate.TrySet();
+        loadGate.TrySet();
+    });
+    TUnittestGatedResource::ConstructionStarted = constructionStarted;
+    TUnittestGatedResource::ConstructionGate = constructionGate.ToFuture();
+    TUnittestGatedResource::Gate = loadGate.ToFuture().ToUncancelable();
+
+    auto argument = BuildInitArgument(
+        BuildResourceSpec(TypeName<TUnittestGatedResource>()),
+        BuildDynamicResourceSpec());
+    auto futureInit = Store_->Execute(TResourceId("r"), ECompanionResourceCommand::Init, argument);
+    NConcurrency::WaitFor(constructionStarted.ToFuture().WithTimeout(TDuration::Seconds(5)))
+        .ThrowOnError();
+    auto futureUnload = Store_->Execute(TResourceId("r"), ECompanionResourceCommand::Unload, BuildUnloadArgument());
+    constructionGate.Set();
+
+    // The unload must finish while the load gate is still closed.
+    EXPECT_EQ(WaitForStatus(futureUnload), ECompanionResourceExecuteStatus::Ok);
+    EXPECT_EQ(WaitForStatus(futureInit), ECompanionResourceExecuteStatus::StaleResourceIncarnation);
+    EXPECT_EQ(TUnittestGatedResource::LoadCount, 0);
+}
+
+TEST_F(TResourceStoreTest, RetirementInterruptsPendingLoad)
+{
+    for (bool replace : {false, true}) {
+        SCOPED_TRACE(replace);
+        const std::string name = replace ? "replaced" : "unloaded";
+        const auto resourceId = TResourceId(name);
+        auto gate = NewPromise<void>();
+        auto releaseGate = Finally([&] {
+            gate.TrySet();
+        });
+        auto started = NewPromise<void>();
+        TUnittestGatedResource::Gate = gate.ToFuture().ToUncancelable();
+        TUnittestGatedResource::LoadStarted = started;
+        auto incarnationId = MakeIncarnationId();
+        auto successorId = MakeIncarnationId();
+        auto argument = BuildInitArgument(
+            BuildResourceSpec(TypeName<TUnittestGatedResource>()),
+            BuildDynamicResourceSpec(),
+            incarnationId,
+            /*configurationGeneration*/ 0);
+        auto reference = MakeReference(name, incarnationId, /*configurationGeneration*/ 0);
+        auto futureInit = Store_->Execute(resourceId, ECompanionResourceCommand::Init, argument);
+        NConcurrency::WaitFor(started.ToFuture().WithTimeout(TDuration::Seconds(5)))
+            .ThrowOnError();
+        EXPECT_FALSE(Store_->FindInitializedResource(reference));
+        auto loading = TUnittestGatedResource::LastInstance.Lock();
+        ASSERT_TRUE(loading);
+        auto context = loading->GetCancelableContext();
+        auto futureDestroyed = loading->GetDestroyedFuture();
+        loading.Reset();
+
+        // A queued retry must not start another blocked load ahead of retirement.
+        auto futureRetry = Store_->Execute(resourceId, ECompanionResourceCommand::Init, argument);
+        auto nextArgument = BuildInitArgument(
+            BuildResourceSpec(TypeName<TUnittestDictionaryResource>()),
+            BuildDynamicResourceSpec(),
+            successorId,
+            /*configurationGeneration*/ 1,
+            /*incarnationGeneration*/ 1);
+        auto futureRetired = replace
+            ? Store_->Execute(resourceId, ECompanionResourceCommand::Init, nextArgument)
+            : Store_->Execute(resourceId, ECompanionResourceCommand::Unload, BuildUnloadArgument(incarnationId));
+
+        auto resultOrError = NConcurrency::WaitFor(futureRetired.WithTimeout(TDuration::Seconds(5)));
+        ASSERT_TRUE(resultOrError.IsOK());
+        EXPECT_EQ(resultOrError.Value().Status, ECompanionResourceExecuteStatus::Ok);
+        EXPECT_EQ(WaitForStatus(futureInit), ECompanionResourceExecuteStatus::Error);
+        EXPECT_EQ(WaitForStatus(futureRetry), ECompanionResourceExecuteStatus::StaleResourceIncarnation);
+        EXPECT_TRUE(context->IsCanceled());
+        EXPECT_FALSE(futureDestroyed.IsSet());
+        EXPECT_FALSE(Store_->FindInitializedResource(reference));
+
+        gate.Set();
+        EXPECT_TRUE(NConcurrency::WaitFor(futureDestroyed.WithTimeout(TDuration::Seconds(5))).IsOK());
+        EXPECT_EQ(
+            Execute(name, ECompanionResourceCommand::Init, argument).Status,
+            ECompanionResourceExecuteStatus::StaleResourceIncarnation);
+        EXPECT_EQ(
+            static_cast<bool>(Store_->FindInitializedResource(MakeReference(name, successorId, 1))),
+            replace);
+    }
+    EXPECT_EQ(TUnittestGatedResource::LoadCount, 2);
+}
+
+TEST_F(TResourceStoreTest, QueuedSuccessorDoesNotExposePredecessor)
+{
+    auto spec = BuildResourceSpec(TypeName<TUnittestDictionaryResource>());
+    auto first = BuildInitArgument(spec, BuildDynamicResourceSpec());
+    ASSERT_EQ(Execute("r", ECompanionResourceCommand::Init, first).Status, ECompanionResourceExecuteStatus::Ok);
+    auto predecessor = Find("r");
+    ASSERT_TRUE(predecessor);
+    auto successorId = MakeIncarnationId();
+    auto successor = BuildInitArgument(
+        spec,
+        BuildDynamicResourceSpec(),
+        successorId,
+        /*configurationGeneration*/ 1,
+        /*incarnationGeneration*/ 1);
+
+    // Admit both commands before the single-threaded queue can run either.
+    auto futureCommands = BIND([store = Store_, successor, successorId] {
+        auto futureInit = store->Execute(TResourceId("r"), ECompanionResourceCommand::Init, successor);
+        EXPECT_FALSE(store->FindInitializedResource(MakeReference("r", successorId, 1)));
+        auto futureUnload = store->Execute(TResourceId("r"), ECompanionResourceCommand::Unload, BuildUnloadArgument(successorId));
+        EXPECT_EQ(WaitForStatus(futureInit), ECompanionResourceExecuteStatus::StaleResourceIncarnation);
+        EXPECT_EQ(WaitForStatus(futureUnload), ECompanionResourceExecuteStatus::Ok);
+    }).AsyncVia(Queue_->GetInvoker())
+        .Run();
+    NConcurrency::WaitFor(futureCommands)
+        .ThrowOnError();
+    EXPECT_TRUE(predecessor->GetCancelableContext()->IsCanceled());
+    EXPECT_EQ(TUnittestDictionaryResource::LoadCount, 1);
+    EXPECT_FALSE(Find("r"));
+}
+
+TEST_F(TResourceStoreTest, UnrelatedCommandsDoNotInterruptPendingLoad)
+{
+    auto gate = NewPromise<void>();
+    auto releaseGate = Finally([&] {
+        gate.TrySet();
+    });
+    auto started = NewPromise<void>();
+    TUnittestGatedResource::Gate = gate.ToFuture();
+    TUnittestGatedResource::LoadStarted = started;
+    auto incarnationId = MakeIncarnationId();
+    auto otherIncarnationId = MakeIncarnationId();
+    auto spec = BuildResourceSpec(TypeName<TUnittestGatedResource>());
+    auto startInit = [store = Store_] (const NYson::TYsonString& argument) {
+        return store->Execute(TResourceId("r"), ECompanionResourceCommand::Init, argument);
+    };
+    auto futureInit = startInit(BuildInitArgument(
+        spec,
+        BuildDynamicResourceSpec(),
+        incarnationId,
+        /*configurationGeneration*/ 1,
+        /*incarnationGeneration*/ 2));
+    NConcurrency::WaitFor(started.ToFuture().WithTimeout(TDuration::Seconds(5)))
+        .ThrowOnError();
+
+    auto futureUnload = Store_->Execute(TResourceId("r"), ECompanionResourceCommand::Unload, BuildUnloadArgument(otherIncarnationId));
+    auto futureStale = startInit(BuildInitArgument(
+        spec,
+        BuildDynamicResourceSpec(),
+        otherIncarnationId,
+        /*configurationGeneration*/ 1,
+        /*incarnationGeneration*/ 1));
+    auto futureConflict = startInit(BuildInitArgument(
+        spec,
+        BuildDynamicResourceSpec(),
+        otherIncarnationId,
+        /*configurationGeneration*/ 1,
+        /*incarnationGeneration*/ 2));
+    auto futureUpdate = startInit(BuildInitArgument(
+        spec,
+        BuildDynamicResourceSpec("new"),
+        incarnationId,
+        /*configurationGeneration*/ 2,
+        /*incarnationGeneration*/ 2));
+    auto futureMalformed = startInit(NYson::TYsonString(TStringBuf("{incarnation_generation=3}")));
+
+    gate.TrySet();
+    EXPECT_EQ(WaitForStatus(futureInit), ECompanionResourceExecuteStatus::Ok);
+    EXPECT_EQ(WaitForStatus(futureUnload), ECompanionResourceExecuteStatus::Ok);
+    EXPECT_EQ(WaitForStatus(futureStale), ECompanionResourceExecuteStatus::StaleResourceIncarnation);
+    EXPECT_EQ(WaitForStatus(futureConflict), ECompanionResourceExecuteStatus::StaleResourceIncarnation);
+    EXPECT_EQ(WaitForStatus(futureUpdate), ECompanionResourceExecuteStatus::Ok);
+    EXPECT_EQ(WaitForStatus(futureMalformed), ECompanionResourceExecuteStatus::Error);
+    EXPECT_EQ(TUnittestGatedResource::LoadCount, 1);
+    EXPECT_TRUE(Store_->FindInitializedResource(MakeReference("r", incarnationId, 2)));
+}
+
 TEST_F(TResourceStoreTest, ConcurrentInitLoadsOnce)
 {
     auto gate = NewPromise<void>();
@@ -1571,7 +1816,8 @@ TEST_F(TResourceStoreTest, ConcurrentInitLoadsOnce)
     // The load is in progress: readers must observe the uninitialized state,
     // and the concurrent init must be queued, not started.
     loadStarted.ToFuture().BlockingGet().ThrowOnError();
-    EXPECT_FALSE(Find("gated"));
+    EXPECT_FALSE(Store_->FindInitializedResource(
+        MakeReference("gated", DefaultIncarnationId, 1)));
     EXPECT_FALSE(first.IsSet());
     EXPECT_FALSE(second.IsSet());
     EXPECT_EQ(TUnittestGatedResource::LoadCount, 1);
