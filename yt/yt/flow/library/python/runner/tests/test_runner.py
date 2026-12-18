@@ -61,8 +61,12 @@ def test_launch_preserves_disabled_vanilla(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(runner.os, "execv", lambda executable, args: calls.append(args))
 
-    runner.launch(str(config_path), "./flow_server")
+    options = runner.parse_launch_options(
+        ["pipeline", "--config", str(config_path), "--flow-bin", "./flow_server", "--dump-config"]
+    )
+    runner.launch(options.config, options.flow_bin, dump_config=options.dump_config)
 
+    assert calls[0][3:] == ["--dump-config"]
     with open(calls[0][2], "rb") as source:
         assert yson.load(source) == config
 

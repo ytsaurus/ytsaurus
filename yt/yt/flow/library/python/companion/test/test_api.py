@@ -264,7 +264,9 @@ class TestProtoStateDeclarations:
 
         monkeypatch.delenv("YT_FLOW_MODE", raising=False)
         monkeypatch.delenv("YT_FLOW_COMPANION_CONFIG", raising=False)
-        monkeypatch.setattr(runner.sys, "argv", ["pipeline", "--config", "pipeline.yson", "--flow-bin", "/flow_server"])
+        monkeypatch.setattr(
+            runner.sys, "argv", ["pipeline", "--config", "pipeline.yson", "--flow-bin", "/flow_server", "--dump-config"]
+        )
         calls = []
         monkeypatch.setattr(runner, "launch", lambda *args, **kwargs: calls.append((args, kwargs)))
         pipeline = Pipeline()
@@ -279,6 +281,7 @@ class TestProtoStateDeclarations:
             (
                 ("pipeline.yson", "/flow_server"),
                 {
+                    "dump_config": True,
                     "proto_external_states": {"join": {"/state": FileDescriptorProto}},
                     "joined_proto_external_states": {"join": {"/joined": FileDescriptorSet}},
                 },
