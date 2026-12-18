@@ -1078,7 +1078,7 @@ class TestClickHouseCommon(ClickHouseTestBase):
             result = requests.post(
                 "http://{}:{}/query?query_id={}".format(host, port, query_id),
                 data="select 1",
-                headers={"X-ClickHouse-User": "root", "X-Yt-Request-Id": query_id, "X-Clique-Id": "wrong-id"},
+                headers={"X-ClickHouse-User": "root", "X-ClickHouse-Key": clique.cluster_secret, "X-Yt-Request-Id": query_id, "X-Clique-Id": "wrong-id"},
             )
             print_debug(result.content)
             assert result.status_code == 301
@@ -1086,7 +1086,7 @@ class TestClickHouseCommon(ClickHouseTestBase):
             result = requests.post(
                 "http://{}:{}/query?query_id={}".format(host, port, query_id),
                 data="select 1",
-                headers={"X-ClickHouse-User": "root", "X-Yt-Request-Id": query_id, "X-Clique-Id": clique.op.id},
+                headers={"X-ClickHouse-User": "root", "X-ClickHouse-Key": clique.cluster_secret, "X-Yt-Request-Id": query_id, "X-Clique-Id": clique.op.id},
             )
             print_debug(result.content)
             assert result.status_code == 200
@@ -1097,7 +1097,7 @@ class TestClickHouseCommon(ClickHouseTestBase):
                 result = requests.post(
                     "http://{}:{}/query?query_id={}".format(host, port, query_id),
                     data="select 1",
-                    headers={"X-ClickHouse-User": "root", "X-Yt-Request-Id": query_id, "X-Clique-Id": clique.op.id},
+                    headers={"X-ClickHouse-User": "root", "X-ClickHouse-Key": clique.cluster_secret, "X-Yt-Request-Id": query_id, "X-Clique-Id": clique.op.id},
                 )
                 print_debug(result.content)
                 return result.status_code == 301

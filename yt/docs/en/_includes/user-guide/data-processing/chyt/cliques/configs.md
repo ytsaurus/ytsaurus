@@ -2,14 +2,26 @@
 
 This article describes clique [options](#options) and how to manage them: how to view and change the configuration via Cypress, CLI, or web interface. The article will be useful for anyone who wants to configure a clique or change its behavior.
 
-## Native interserver authentication
+## HTTP and native authentication
 
-CHYT instances in one clique authenticate native TCP queries using a shared ClickHouse cluster secret. The controller generates a new random secret for each operation and passes it to all jobs through `secure_vault/CHYT_CLUSTER_SECRET`. A restarted job uses the same operation secret; restarting the operation rotates it. The Python clique launcher also generates this secret automatically.
+Each operation has one cryptographically random secret shared by all clique instances. Strawberry passes it through `secure_vault/CHYT_CLUSTER_SECRET`; CHYT reads `YT_SECURE_VAULT_CHYT_CLUSTER_SECRET` at startup and refuses to start without a valid value. Replacement jobs reuse the operation secret, and replacement operations receive a fresh secret.
 
-When upgrading, update the CHYT controller before restarting cliques with the new CHYT server. Custom launchers must supply the same cryptographically random secret to all jobs of an operation through `YT_SECURE_VAULT_CHYT_CLUSTER_SECRET` (at least 32 bytes). Without it, the server refuses to start. Keep the secret out of speclets, discovery attributes and ordinary configuration files.
+The same secret authenticates native interserver queries and HTTP requests. After authenticating the end user and authorizing clique access, the HTTP proxy supplies the operation secret in `X-ClickHouse-Key` and the authenticated identity in `X-ClickHouse-User`. CHYT rejects HTTP SQL requests with a missing or incorrect key. Direct HTTP access also requires this service credential. Ordinary ClickHouse native TCP clients are rejected; use the supported HTTP proxy or YT RPC entry points.
 
-Ordinary ClickHouse native TCP clients are rejected. Use the supported HTTP or YT RPC entry points. The interserver secret authenticates queries and their originating users. It does not encrypt native TCP traffic.
+Strawberry publishes secrets under `//sys/clickhouse/cluster_secrets/operations/<operation_id>`. Initialize the protected registry using the updated controller's `init-cluster` command with the controller service account specified as the robot user. The controller needs a separate service identity with write access, while the proxy account `chyt-http-proxy` needs only read access. Do not grant registry access to ordinary clique users. Pending launch credentials are stored in the protected `pending` directory to support retries and operation adoption after a controller crash. The operation registry entry is committed before the operation ID is published in Strawberry state; requests arriving before registration completes fail closed.
 
+Custom launchers must provision the same secret in the secure vault and the protected operation registry through a trusted administrative identity. The Python spec builder generates the secure-vault secret, but does not publish the registry entry. Never put secrets in speclets, discovery, ordinary configuration, query logs, or diagnostics.
+
+### Production upgrade order
+
+1. Initialize the protected registry and deploy the updated Strawberry with existing clique images. It supports both old and new images and provisions registry entries for already-running legacy operations without changing their environment.
+2. Wait until all active clique operations have registry entries, then update **all** HTTP proxy replicas. Missing registry entries or lookup failures cause requests to fail; there is no unauthenticated fallback.
+3. Replace one canary clique with a protected image. Verify HTTP proxy and QT access, native distributed queries, rejected unauthenticated requests, and secret exclusion from logs.
+4. Gradually replace the remaining legacy cliques. Generate a fresh secret for every replacement operation, including replacements under the same alias. Old images may log the unused HTTP key and remain vulnerable to direct access until replaced.
+
+Keep the new Strawberry and proxy versions during clique rollbacks. Replacing a protected operation with an old image is compatible with the new infrastructure, but restores that clique's original vulnerability. Rolling proxies back while protected cliques remain active breaks HTTP access; rolling Strawberry back may prevent protected images from starting.
+
+The shared secret provides authentication, not transport encryption. Its reuse across HTTP and native TCP means compromise of either credential compromises both protocols.
 
 ## Speclet { #speclet }
 

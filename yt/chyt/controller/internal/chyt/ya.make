@@ -3,6 +3,7 @@ GO_LIBRARY()
 SRCS(
     artifacts.go
     cluster_initializer.go
+    cluster_secret.go
     configs.go
     controller.go
     fancy.go
@@ -14,12 +15,18 @@ SRCS(
 )
 
 GO_TEST_SRCS(
-    controller_test.go
-    resources_test.go
+    cluster_secret_test.go
 )
+
+IF (NOT OPENSOURCE)
+    GO_TEST_SRCS(
+        controller_test.go
+        resources_test.go
+    )
+ENDIF()
 
 END()
 
-IF (NOT OPENSOURCE)
-    RECURSE(gotest)
-ENDIF()
+RECURSE_FOR_TESTS(
+    gotest
+)
