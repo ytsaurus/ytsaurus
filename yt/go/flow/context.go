@@ -27,6 +27,8 @@ type RequestRuntime struct {
 	external map[string]*StatesHolder[ExternalState]
 	joined   map[string]*StatesHolder[ExternalState]
 
+	resources map[string]Resource
+
 	trackedStates     map[trackedStateKey]trackedState
 	trackedStateOrder []trackedState
 }
@@ -50,6 +52,24 @@ func NewRequestRuntime(job *Job) *RequestRuntime {
 // SetStreamSpecs replaces the streams for this request.
 func (r *RequestRuntime) SetStreamSpecs(streams StreamSpecs) {
 	r.streams = streams
+}
+
+// SetResources supplies the companion-hosted resources of this request by alias.
+func (r *RequestRuntime) SetResources(resources map[string]Resource) {
+	r.resources = resources
+}
+
+// GetResource returns a companion-hosted resource by the alias from the
+// computation's required_resource_ids entry (the resource id when no alias is
+// set).
+func (r *RequestRuntime) GetResource(alias string) (Resource, error) {
+	resource, ok := r.resources[alias]
+	if !ok {
+		return nil, xerrors.Errorf(
+			"flow: %w: %q; companion-hosted resources must be listed in the computation's required_resource_ids",
+			ErrResourceNotAvailable, alias)
+	}
+	return resource, nil
 }
 
 // SetWatermark records a stream event watermark.
@@ -86,7 +106,47 @@ func (r *RequestRuntime) LoadJoinedExternalState(name string, stateSchema Schema
 	if err != nil {
 		return err
 	}
-	return holder.Load(key, value)
+
+	// The worker keys a joiner declaring an override on the override schema, which the
+	// companion cannot rebuild; index the entry under the projection a lookup produces too.
+	keySchema, hasOverride := r.job.JoinerKeySchema(name)
+	if hasOverride {
+		// The caller bound the row to the group-by schema, under which its cells read as
+		// the wrong columns; rebind it to the layout the worker actually sent.
+		if len(key.row) == keySchema.Wire().Len() {
+			key = NewPayload(key.row, keySchema.Wire())
+		}
+	}
+
+	if err := holder.Load(key, value); err != nil {
+		return err
+	}
+	if !hasOverride {
+		return nil
+	}
+	alias, ok := keySchema.strip(key)
+	if !ok {
+		return nil
+	}
+	return holder.LoadAlias(alias, key)
+}
+
+// LoadExternalStateTimestamp configures an owned state even if the request contains no rows.
+func (r *RequestRuntime) LoadExternalStateTimestamp(name string, stateSchema Schema, ts StateTimestamp) error {
+	holder, err := r.loadExternalHolder(r.external, name, stateSchema, r.job.ValidateExternalStateName)
+	if err != nil {
+		return err
+	}
+	return ts.bind(holder)
+}
+
+// LoadJoinedExternalStateTimestamp configures a joined state even if the request contains no rows.
+func (r *RequestRuntime) LoadJoinedExternalStateTimestamp(name string, stateSchema Schema, ts StateTimestamp) error {
+	holder, err := r.loadExternalHolder(r.joined, name, stateSchema, r.job.ValidateJoinedExternalStateName)
+	if err != nil {
+		return err
+	}
+	return ts.bind(holder)
 }
 
 // ModifiedInternalStates iterates over modified internal states by name.
@@ -189,6 +249,32 @@ func (r *RequestRuntime) ExternalState(name string) (*StatesHolder[ExternalState
 // JoinedExternalState returns the named joined external state.
 func (r *RequestRuntime) JoinedExternalState(name string) (*StatesHolder[ExternalState], error) {
 	return externalHolder(r.joined, name, r.job.ValidateJoinedExternalStateName)
+}
+
+// joinerKey returns the key a joined state is addressed by for one input.
+//
+// Mirrors what the worker preloads: a message joins on its payload and a timer on its
+// key, both projected onto the override, while a visit already carries the bucket key
+// and is never projected. Resolving a message from the partition key would keep missing
+// whenever the override names a column the group-by schema does not carry.
+func (r *RequestRuntime) joinerKey(name string, input Input) (Payload, error) {
+	keySchema, ok := r.job.JoinerKeySchema(name)
+	if !ok {
+		return input.PartitionKey(), nil
+	}
+	if _, isVisit := input.(Visit); isVisit {
+		return input.PartitionKey(), nil
+	}
+
+	source := input.PartitionKey()
+	if message, ok := input.(ExtendedMessage); ok {
+		source = message.Payload
+	}
+	key, err := source.Project(keySchema.Stripped())
+	if err != nil {
+		return Payload{}, xerrors.Errorf("flow: joined external state %q: %w", name, err)
+	}
+	return key, nil
 }
 
 func (r *RequestRuntime) loadExternalHolder(
@@ -640,6 +726,55 @@ func (a ExternalStateAccessor) Get() (Payload, bool) {
 	return state.Value, true
 }
 
+// GetTimestamp reads the configured state column in Unix seconds. A missing value yields zero.
+func (a ExternalStateAccessor) GetTimestamp() (uint64, error) {
+	ts := a.holder.timestamp
+	if ts == nil {
+		return 0, xerrors.Errorf("flow: timestamp is not configured for state %q", a.holder.Name())
+	}
+	row, ok := a.Get()
+	if !ok || !row.Has(ts.column) {
+		return 0, nil
+	}
+	if ts.signed {
+		value, err := row.Int64(ts.column)
+		if err != nil {
+			return 0, err
+		}
+		if value < 0 {
+			return 0, xerrors.Errorf("flow: negative timestamp in state %q", a.holder.Name())
+		}
+		return uint64(value) / ts.unitsPerSecond, nil
+	}
+	value, err := row.Uint64(ts.column)
+	return value / ts.unitsPerSecond, err
+}
+
+// SetTimestamp writes Unix seconds to the configured column, preserving other columns.
+func (a ExternalStateAccessor) SetTimestamp(seconds uint64) error {
+	ts := a.holder.timestamp
+	if ts == nil {
+		return xerrors.Errorf("flow: timestamp is not configured for state %q", a.holder.Name())
+	}
+	limit := uint64(math.MaxUint64)
+	if ts.signed {
+		limit = math.MaxInt64
+	}
+	if seconds > limit/ts.unitsPerSecond {
+		return xerrors.Errorf("flow: timestamp out of range for state %q", a.holder.Name())
+	}
+	raw := seconds * ts.unitsPerSecond
+	var value any = raw
+	if ts.signed {
+		value = int64(raw)
+	}
+	row, err := a.Builder().Set(ts.column, value).Finish()
+	if err != nil {
+		return err
+	}
+	return a.Set(row)
+}
+
 // Or returns the row stored for the key, or fallback if it has none.
 func (a ExternalStateAccessor) Or(fallback Payload) Payload {
 	if row, ok := a.Get(); ok {
@@ -701,8 +836,12 @@ func OpenJoinedExternalState(rt Runtime, name string, input Input) (JoinedExtern
 	if err != nil {
 		return JoinedExternalStateAccessor{}, err
 	}
+	key, err := rt.joinerKey(name, input)
+	if err != nil {
+		return JoinedExternalStateAccessor{}, err
+	}
 	return JoinedExternalStateAccessor{
-		state: ExternalStateAccessor{holder: holder, key: input.PartitionKey()},
+		state: ExternalStateAccessor{holder: holder, key: key},
 	}, nil
 }
 
@@ -714,6 +853,11 @@ func (a JoinedExternalStateAccessor) Schema() Schema {
 // Get returns the row joined for the key.
 func (a JoinedExternalStateAccessor) Get() (Payload, bool) {
 	return a.state.Get()
+}
+
+// GetTimestamp reads the joined state's configured column in Unix seconds.
+func (a JoinedExternalStateAccessor) GetTimestamp() (uint64, error) {
+	return a.state.GetTimestamp()
 }
 
 // Or returns the row joined for the key, or fallback if none was joined.

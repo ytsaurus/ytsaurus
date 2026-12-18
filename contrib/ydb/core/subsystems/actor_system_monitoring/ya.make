@@ -1,0 +1,13 @@
+LIBRARY()
+SRCS(
+    config.cpp
+    subsystem.cpp
+    viewer.cpp
+)
+PEERDIR(
+    contrib/ydb/core/protos
+    contrib/ydb/library/actors/core
+    contrib/ydb/library/actors/core/subsystems
+)
+END()
+RECURSE_FOR_TESTS(ut)

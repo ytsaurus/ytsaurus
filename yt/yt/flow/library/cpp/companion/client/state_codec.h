@@ -35,6 +35,13 @@ void SerializeStateHolder(
     std::vector<TSharedRef>* attachments);
 
 template <typename TStatePayload, typename TProtoState>
+void SerializeStateHolder(
+    TProtoState* protoState,
+    TBatchAttachmentBuilder* attachments,
+    const TStateHolder<TStatePayload>& state,
+    EStateDirection direction);
+
+template <typename TStatePayload, typename TProtoState>
 TStateHolder<TStatePayload> ParseStateHolder(
     const TProtoState& protoState,
     EStateDirection direction);

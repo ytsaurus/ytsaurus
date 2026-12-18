@@ -55,6 +55,21 @@ TIntrusivePtr<TTestCompanionProcessManager> CreateManager(
         New<TCompanionExecutionConfig>());
 }
 
+std::string RunAndReadStdOut(const TIntrusivePtr<TProcessBase>& process)
+{
+    auto reader = process->GetStdOutReader();
+    auto finished = process->Spawn();
+    auto buffer = TSharedMutableRef::Allocate(4_KB, {.InitializeStorage = false});
+    std::string output;
+    while (auto size = NConcurrency::WaitFor(reader->Read(buffer))
+            .ValueOrThrow()) {
+        output.append(buffer.Begin(), size);
+    }
+    NConcurrency::WaitFor(finished)
+        .ThrowOnError();
+    return output;
+}
+
 class TCompanionProcessManagerEnvironmentTest
     : public ::testing::Test
 { };
@@ -102,19 +117,66 @@ TEST_W(TCompanionProcessManagerEnvironmentTest, ReusesSavedEnvironmentForEveryIn
         config->SessionId = ToString(incarnation);
         auto process = manager->CreateProcessIncarnation(config);
         EXPECT_EQ(std::string::npos, process->GetCommandLine().find("spec-path"));
-        auto reader = process->GetStdOutReader();
-        auto finished = process->Spawn();
-        auto buffer = TSharedMutableRef::Allocate(4_KB, {.InitializeStorage = false});
-        std::string output;
-        while (auto size = NConcurrency::WaitFor(reader->Read(buffer)).ValueOrThrow()) {
-            output.append(buffer.Begin(), size);
-        }
-        NConcurrency::WaitFor(finished).ThrowOnError();
+        auto output = RunAndReadStdOut(process);
         const std::string expectedEnvironment = "spec-path\ninherited=value\nspec-value\nextra=value\n";
         ASSERT_TRUE(output.starts_with(expectedEnvironment));
         auto restored = NYTree::ConvertTo<TCompanionExecutionConfigPtr>(
             NYson::TYsonString(TStringBuf(output).SubStr(expectedEnvironment.size())));
         EXPECT_EQ(config->SessionId, restored->SessionId);
+    }
+}
+
+TEST_W(TCompanionProcessManagerEnvironmentTest, CanonicalizesStandaloneCompanionRoles)
+{
+    auto previousMode = TryGetEnv("YT_FLOW_MODE");
+    Y_DEFER
+    {
+        if (previousMode) {
+            SetEnv("YT_FLOW_MODE", *previousMode);
+        } else {
+            UnsetEnv("YT_FLOW_MODE");
+        }
+    };
+
+    TTempFileHandle executable;
+    {
+        TFileOutput script(executable.Name());
+        script << "#!/bin/sh\nprintf '%s' \"${YT_FLOW_MODE-unset}\"\n";
+        script.Finish();
+    }
+    executable.Close();
+    ASSERT_TRUE(NFs::SetExecutable(executable.Name(), true));
+
+    struct TTestCase
+    {
+        const char* InheritedMode;
+        const char* ExplicitMode;
+        const char* ExpectedMode;
+    };
+
+    const TTestCase cases[] = {
+        {"wOrKeR", nullptr, "Worker"},
+        {"cOnTrOlLeR", nullptr, "Controller"},
+        {"worker", "Controller", "Controller"},
+        {"controller", "WORKER", "Worker"},
+        {"worker+controller", nullptr, "worker+controller"},
+        {" Worker ", nullptr, " Worker "},
+        {nullptr, nullptr, "unset"},
+    };
+    for (const auto& testCase : cases) {
+        SCOPED_TRACE(testCase.ExpectedMode);
+        if (testCase.InheritedMode) {
+            SetEnv("YT_FLOW_MODE", testCase.InheritedMode);
+        } else {
+            UnsetEnv("YT_FLOW_MODE");
+        }
+        THashMap<std::string, std::string> environment;
+        if (testCase.ExplicitMode) {
+            environment.emplace("YT_FLOW_MODE", testCase.ExplicitMode);
+        }
+        auto manager = CreateManager(executable.Name(), environment);
+        auto process = manager->CreateProcessIncarnation(New<TCompanionExecutionConfig>());
+        EXPECT_EQ(testCase.ExpectedMode, RunAndReadStdOut(process));
     }
 }
 

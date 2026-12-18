@@ -611,7 +611,7 @@ void TRootOutputCollector::AddTimer(TTimer&& timer, const TMessageParentsConstPt
 
 void TRootOutputCollector::AddFailedMessage(const TInputMessageConstPtr& message, const TError& reason)
 {
-    THROW_ERROR_EXCEPTION_UNLESS(FailureHandlerMode_ != EFailureHandlerMode::Unsupported, "Failed message capture is supported only by transform computations");
+    THROW_ERROR_EXCEPTION_UNLESS(FailureHandlerMode_ != EFailureHandlerMode::Unsupported, "Failed message capture is supported only by transform and materialized source computations");
     THROW_ERROR_EXCEPTION_UNLESS(FailureHandlerMode_ == EFailureHandlerMode::Enabled, "Failure handler is disabled in the pipeline spec");
 
     Result_.FailedMessages.push_back({message, reason});
@@ -1302,7 +1302,7 @@ ISourcePtr TUniversalComputationBase::CreateActiveSource()
 
 NTables::TFailedMessagesStorePtr TUniversalComputationBase::CreateFailedMessagesStore()
 {
-    if (!GetContext()->FailureHandlerEnabled) {
+    if (GetPartitionState() != EPartitionState::Executing || !GetContext()->FailureHandlerEnabled) {
         return nullptr;
     }
 
@@ -1315,7 +1315,7 @@ NTables::TFailedMessagesStorePtr TUniversalComputationBase::CreateFailedMessages
     tableContext->Tag = Format("%s:%s", GetContext()->Partition->ComputationId, FailedMessagesTableName);
     return New<NTables::TFailedMessagesStore>(
         std::move(tableContext),
-        GetContext()->StreamSpecStorage->GetStreamSpecs(),
+        ActiveSourceStreamId_ ? nullptr : GetContext()->StreamSpecStorage->GetStreamSpecs(),
         GetContext()->Job->WorkerAddress,
         GetContext()->FlowCoreTarget,
         GetThrottlerOrThrow(FailedMessagesThrottlerId),
@@ -1767,6 +1767,31 @@ void TUniversalComputationBase::DistributeOutputMessagesImpl(
     }
 }
 
+NTables::TFailedMessagesStore* TUniversalComputationBase::GetFailedMessagesStore() const
+{
+    return nullptr;
+}
+
+void TUniversalComputationBase::RegisterFailedMessages(
+    TSystemTimestamp systemTimestamp,
+    std::vector<TFailedMessage>&& messages)
+{
+    if (messages.empty()) {
+        return;
+    }
+
+    auto* failedMessagesStore = GetFailedMessagesStore();
+
+    YT_VERIFY(failedMessagesStore);
+
+    const auto& partition = *GetContext()->Partition;
+    failedMessagesStore->Register(
+        partition.ComputationId,
+        partition.PartitionId,
+        systemTimestamp,
+        std::move(messages));
+}
+
 void TUniversalComputationBase::RegisterOutputMessages(
     const IComputationRunContextPtr& context,
     std::span<const TOutputMessageConstPtr> messages,
@@ -1925,6 +1950,9 @@ void TUniversalComputationBase::Commit(
     }
     {
         TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("FinalizeTransaction"));
+        if (auto* failedMessagesStore = GetFailedMessagesStore()) {
+            failedMessagesStore->Sync(transaction);
+        }
         if (ActiveSource_) {
             ActiveSource_->Sync();
         }

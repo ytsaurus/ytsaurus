@@ -7,6 +7,7 @@ from yt.yt.flow.library.python.companion.computation import Computation
 from yt.yt.flow.library.python.companion.context import (
     ExternalStateAccessor,
     ProtoExternalStateAccessor,
+    ReadOnlyExternalStateAccessor,
     ReadOnlyExternalStateError,
     ResponseContext,
 )
@@ -21,7 +22,7 @@ from yt.yt.flow.library.python.companion.test.proto.message_pb2 import TJoinedAc
 from yt.yt.flow.library.python.companion.test_harness import schema
 from yt.yt.flow.library.python.companion.row import PayloadBuilder
 from yt.yt.flow.library.python.companion.stream import StreamSpecs, StreamIdsMapping
-from yt.yt.flow.library.python.companion.wire_protocol import WireProtocolReader, WireProtocolWriter
+from yt.yt.flow.library.python.companion.wire_protocol import ColumnValueType, WireProtocolReader, WireProtocolWriter
 
 ensure_proto_imports()
 from yt.flow.library.cpp.companion.proto import companion_service_pb2 as cs_pb2  # noqa: E402
@@ -221,6 +222,106 @@ def test_row_format_remains_default_and_resets_need_no_payload():
     item.ClearField("state")
     states = external_states_from_proto([state], "job", "req", KEY_SCHEMA)
     assert states["/row"].get(KEY.row).reset
+
+
+def timestamp_update(rows):
+    result = encode(rows)
+    assert not result.HasField("timestamp")
+    (item,) = result.stateItems
+    assert not item.reset
+    assert WireProtocolReader(item.key).read_unversioned_row() == KEY.row
+    return item.state
+
+
+@pytest.mark.parametrize(
+    "kind,scale,wire_type",
+    [
+        ("int64", 1, ColumnValueType.INT64),
+        ("uint64", 1000, ColumnValueType.UINT64),
+        ("date", 1, ColumnValueType.UINT64),
+        ("datetime", 1, ColumnValueType.UINT64),
+        ("timestamp", 1_000_000, ColumnValueType.UINT64),
+        ("interval", 1_000_000, ColumnValueType.INT64),
+        ("date32", 1, ColumnValueType.INT64),
+        ("datetime64", 1, ColumnValueType.INT64),
+        ("timestamp64", 1_000_000, ColumnValueType.INT64),
+        ("interval64", 1_000_000, ColumnValueType.INT64),
+    ],
+)
+def test_external_timestamp(kind, scale, wire_type):
+    import yt.yson as yson
+
+    state = cs_pb2.TState(
+        name="/row", schema=yson.dumps([{"name": "count", "type": "int64"}, {"name": "changed", "type": kind}])
+    )
+    state.timestamp.column = "changed"
+    state.timestamp.units_per_second = scale
+    rows = external_states_from_proto([state], "job", "req", KEY_SCHEMA)["/row"]
+    accessor = ExternalStateAccessor(rows, KEY)
+    assert accessor.get_timestamp() == 0
+    assert not rows.has_modified()
+    initial = PayloadBuilder(schema(count="int64", changed=kind)).set("count", 7).set("changed", 4 * scale - 1).finish()
+    state.stateItems.add(
+        key=WireProtocolWriter().write_unversioned_row(KEY.row),
+        state=WireProtocolWriter().write_unversioned_row(initial.row),
+        reset=False,
+    )
+    rows = external_states_from_proto([state], "job", "req", KEY_SCHEMA)["/row"]
+    accessor = ExternalStateAccessor(rows, KEY)
+    assert accessor.get_timestamp() == 3
+    assert not rows.has_modified()
+    accessor.set_timestamp(6)
+    count, changed = WireProtocolReader(timestamp_update(rows)).read_unversioned_row().values
+    assert (count.column_id, count.value) == (0, 7)
+    assert (changed.column_id, changed.type, changed.value) == (1, wire_type, 6 * scale)
+    accessor.set_timestamp(5)
+    accessor.set_timestamp(6)
+    assert accessor.get("changed") == 6 * scale
+    assert accessor.get("count") == 7
+    with pytest.raises(OverflowError):
+        accessor.set_timestamp(1 << (63 if wire_type == ColumnValueType.INT64 else 64))
+    with pytest.raises(ValueError):
+        accessor.set_timestamp(-1)
+    joined = ReadOnlyExternalStateAccessor(rows, KEY)
+    assert joined.get_timestamp() == 6
+    with pytest.raises(ReadOnlyExternalStateError):
+        joined.set_timestamp(8)
+    accessor.clear()
+    assert accessor.get_timestamp() == 0
+
+
+def test_profile_timestamp_uses_field_number():
+    state = wire_state(TJoinState(click_time=7).SerializeToString())
+    state.timestamp.column = "renamed_column"
+    state.timestamp.units_per_second = 1000
+    state.timestamp.proto_field_number = TJoinState.SHOW_TIME_FIELD_NUMBER
+    rows = external_states_from_proto([state], "job", "req", KEY_SCHEMA)["/profile"]
+    accessor = ProtoExternalStateAccessor(rows, KEY, TJoinState)
+    assert accessor.get_timestamp() == 0
+    assert not rows.has_modified()
+    accessor.set_timestamp(42)
+    assert TJoinState.FromString(timestamp_update(rows)) == TJoinState(show_time=42000, click_time=7)
+    assert accessor.get() == TJoinState(show_time=42000, click_time=7)
+    assert accessor.get_timestamp() == 42
+    with pytest.raises(ValueError):
+        accessor.set_timestamp(1 << 64)
+    assert accessor.get_timestamp() == 42
+    with pytest.raises(ReadOnlyExternalStateError):
+        ProtoExternalStateAccessor(rows, KEY, TJoinState, read_only=True).set_timestamp(1)
+
+    state.timestamp.read_only = True
+    rows = external_states_from_proto([state], "job", "req", KEY_SCHEMA)["/profile"]
+    with pytest.raises(ValueError, match="read-only"):
+        ProtoExternalStateAccessor(rows, KEY, TJoinState).set_timestamp(17)
+    assert not rows.has_modified()
+
+
+def test_unconfigured_timestamp():
+    accessor = ProtoExternalStateAccessor(holder(), KEY, TJoinState)
+    with pytest.raises(ValueError, match="not configured"):
+        accessor.get_timestamp()
+    with pytest.raises(ValueError, match="not configured"):
+        accessor.set_timestamp(5)
 
 
 def test_response_emits_only_modified_proto_states():

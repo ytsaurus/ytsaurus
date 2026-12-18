@@ -959,7 +959,7 @@ private:
             }
 
             TFuture<TSharedRefArray> asyncResponseMessage;
-            if (readyEvent.IsSet() && readyEvent.GetOrCrash().IsOK()) {
+            if (readyEvent.IsSetOK()) {
                 // Most likely path.
                 asyncResponseMessage = owner->CoordinatorCommitTransaction(
                     transactionId,
@@ -1204,7 +1204,7 @@ private:
                 YT_UNUSED_FUTURE(mutation->CommitAndReply(context));
             };
 
-            if (readyEvent.IsSet() && readyEvent.GetOrCrash().IsOK()) {
+            if (readyEvent.IsSetOK()) {
                 callback();
             } else {
                 readyEvent.Subscribe(BIND([callback = BIND(std::move(callback)), context, invoker = owner->EpochAutomatonInvoker_] (const TError& error) {

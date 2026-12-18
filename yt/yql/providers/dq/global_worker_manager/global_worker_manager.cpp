@@ -61,29 +61,18 @@ using namespace NMonitoring;
 using EFileType = Yql::DqsProto::TFile::EFileType;
 using TFileResource = Yql::DqsProto::TFile;
 
-namespace {
-
 size_t ComputeTargetCapacity(const TVector<TResourceManagerOptions>& resourceUploaderOptions)
 {
     size_t targetCapacity = 0;
     for (const auto& options : resourceUploaderOptions) {
-        const auto configuredWorkerCapacity = options.YtBackend.GetWorkerCapacity();
-        YQL_ENSURE(configuredWorkerCapacity >= 0,
-            "Negative DQ worker capacity " << configuredWorkerCapacity
-                << " configured for cluster " << options.YtBackend.GetClusterName());
-
-        const auto jobs = static_cast<size_t>(options.YtBackend.GetMaxJobs());
-        const auto workerCapacity = static_cast<size_t>(Max(configuredWorkerCapacity, 1));
-        const auto backendCapacity = jobs * workerCapacity;
-        YQL_ENSURE(targetCapacity <= std::numeric_limits<size_t>::max() - backendCapacity,
+        const auto backendCapacity = options.GetTargetCapacity();
+        YQL_ENSURE(backendCapacity <= std::numeric_limits<size_t>::max() - targetCapacity,
             "DQ target capacity overflow while adding cluster " << options.YtBackend.GetClusterName());
         targetCapacity += backendCapacity;
     }
 
     return targetCapacity;
 }
-
-} // namespace
 
 union TDqResourceId {
     struct {
@@ -500,10 +489,10 @@ public:
            const ICoordinationHelper::TPtr& coordinator,
            const TVector<TResourceManagerOptions>& resourceUploaderOptions,
            IMetricsRegistryPtr metricsRegistry,
-           const NProto::TDqConfig::TScheduler& schedulerConfig,
+           NDq::IScheduler::TPtr scheduler,
            TDuration scheduleInterval,
            TGlobalWorkerManagerActorIdOptions actorIdOptions,
-           size_t targetCapacity,
+           TMaybe<size_t> targetCapacity,
            TLiteralRequestsHardReserveSettings literalHardReserve)
        : TWorkerManagerCommon<TGlobalWorkerManager>(&TGlobalWorkerManager::Initialization)
         , Coordinator(coordinator)
@@ -525,6 +514,8 @@ public:
             ->GetCounter("WorkersLost", /*derivative=*/ true))
         , AllocationTimeouts(Metrics->GetSubgroup("component", "scheduler")->GetCounter("AllocationTimeouts", /*derivative=*/true))
         , AllocationTimeoutWaitTime(Metrics->GetSubgroup("component", "scheduler")->GetHistogram("AllocationTimeoutWaitTime", ExponentialHistogram(18, 2, 1)))
+        , RejectedGraphTaskLimit(Metrics->GetSubgroup("component", "requests")
+            ->GetCounter("RejectedGraphTaskLimit", /*derivative*/ true))
         , LiteralHardReserve(std::move(literalHardReserve))
         , Workers(
             Coordinator->GetNodeId(),
@@ -532,7 +523,8 @@ public:
             metricsRegistry->GetSensors()->GetSubgroup("counters", "workers"),
             LiteralHardReserve.IsEnabled())
         , HardReserveCounters(Metrics->GetSubgroup("component", "scheduler"), LiteralHardReserve)
-        , Scheduler(NDq::IScheduler::Make(schedulerConfig, metricsRegistry, targetCapacity))
+        , TargetCapacity(targetCapacity)
+        , Scheduler(std::move(scheduler))
         , Revision(GetProgramHash())
         , ResourceUploaderOptions(resourceUploaderOptions)
         , ActorIdOptions(actorIdOptions)
@@ -1249,6 +1241,18 @@ private:
             return;
         }
 
+        const auto graphTaskLimit = Scheduler->GetGraphTaskLimit();
+        if (TargetCapacity.Defined() && count > graphTaskLimit.Value) {
+            *RejectedGraphTaskLimit += 1;
+            Send(ev->Sender, new TEvAllocateWorkersResponse(
+                TStringBuilder() << "Request needs " << count
+                    << " DQ slots, exceeding the graph task limit of " << graphTaskLimit.Value
+                    << " (target capacity: " << *TargetCapacity
+                    << "; source: " << graphTaskLimit.Source << ")",
+                NYql::NDqProto::StatusIds::LIMIT_EXCEEDED));
+            return;
+        }
+
         const auto runningTasksPerUserLimit = Scheduler->GetRunningTasksPerUserLimit();
         if (runningTasksPerUserLimit > 0 && count > runningTasksPerUserLimit) {
             YQL_CLOG(DEBUG, ProviderDq) << "TGlobalWorkerManager::TEvAllocateWorkersRequest: Request exceeds per-user running limit"
@@ -1928,6 +1932,7 @@ private:
     const TDynamicCounters::TCounterPtr RejectedAfterWorkersLost;
     const TDynamicCounters::TCounterPtr AllocationTimeouts;
     const THistogramPtr AllocationTimeoutWaitTime;
+    const TDynamicCounters::TCounterPtr RejectedGraphTaskLimit;
     THashMap<TString,NMonitoring::TDynamicCounters::TCounterPtr> LiteralQueries;
     const TLiteralRequestsHardReserveSettings LiteralHardReserve;
     TWorkersStorage Workers;
@@ -1951,6 +1956,7 @@ private:
     ui32 LeaderEpoch = 0;
     TDqResourceId CurrentResourceId;
 
+    const TMaybe<size_t> TargetCapacity;
     const NDq::IScheduler::TPtr Scheduler;
     const TString Revision;
 
@@ -1997,18 +2003,28 @@ NActors::IActor* CreateGlobalWorkerManager(
         TDuration scheduleInterval,
         TGlobalWorkerManagerActorIdOptions actorIdOptions,
         TGlobalWorkerManagerSchedulingOptions schedulingOptions) {
-    if (!schedulingOptions.TargetCapacity && schedulerConfig.GetLimitRunningTasksPerUserPercent() > 0) {
-        schedulingOptions.TargetCapacity = ComputeTargetCapacity(resourceUploaderOptions);
+    const auto targetCapacity = schedulingOptions.TargetCapacity;
+    size_t schedulerCapacity = targetCapacity.GetOrElse(0);
+    if (!targetCapacity && schedulerConfig.GetLimitRunningTasksPerUserPercent() > 0) {
+        // Preserve the per-user capacity fallback without enabling graph admission.
+        schedulerCapacity = ComputeTargetCapacity(resourceUploaderOptions);
     }
     auto& literalHardReserve = schedulingOptions.LiteralHardReserve.GetOrEmplace(resourceUploaderOptions);
+    size_t targetReservedSlots = 0;
+    if (targetCapacity) {
+        targetReservedSlots = schedulingOptions.TargetReservedSlots
+            ? *schedulingOptions.TargetReservedSlots
+            : literalHardReserve.CalculateTargetReservedSlots(resourceUploaderOptions);
+    }
+    auto scheduler = NDq::IScheduler::Make(schedulerConfig, metricsRegistry, schedulerCapacity, targetReservedSlots);
     return new TGlobalWorkerManager(
         coordinator,
         resourceUploaderOptions,
         std::move(metricsRegistry),
-        schedulerConfig,
+        std::move(scheduler),
         scheduleInterval,
         actorIdOptions,
-        schedulingOptions.TargetCapacity.GetOrElse(0),
+        targetCapacity,
         std::move(literalHardReserve));
 }
 

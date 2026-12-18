@@ -42,7 +42,8 @@ DEFINE_REFCOUNTED_TYPE(IWorkerThrottlerFactory);
 
 IWorkerThrottlerFactoryPtr CreateWorkerThrottlerFactory(
     const THashMap<NFlow::TThrottlerId, TDynamicThrottlerSpecPtr>& specs,
-    NRpc::IChannelPtr controllerChannel);
+    NRpc::IChannelPtr controllerChannel,
+    NProfiling::TProfiler profiler = {});
 
 ////////////////////////////////////////////////////////////////////////////////
 

@@ -337,6 +337,46 @@ TEST(TExternalStateTimestampTest, ParseToSystemTimestamp)
     EXPECT_EQ(ParseToSystemTimestamp(MakeUnversionedUint64Value(3'000'000), format), TSystemTimestamp(3));
 }
 
+TEST(TExternalStateTimestampTest, SetTimestampPreservesOtherColumns)
+{
+    auto schema = New<TTableSchema>(std::vector<TColumnSchema>{
+        TColumnSchema("data", EValueType::String),
+        TColumnSchema("updated_at", EValueType::Int64),
+    });
+    TPayloadBuilder builder(schema);
+    builder.Set(std::string("value"), "data");
+    auto spec = New<TExternalStateTimestampSpec>();
+    spec->Column = "updated_at";
+    spec->Format = ETimestampFormat::Microseconds;
+    TSimpleExternalState state(builder.Finish(), schema, spec);
+    EXPECT_EQ(state.GetTimestamp(), ZeroSystemTimestamp);
+    state.SetTimestamp(TSystemTimestamp(2));
+    EXPECT_EQ(state.GetColumnValue<i64>("updated_at"), 2'000'000);
+    EXPECT_EQ(state.GetTimestamp(), TSystemTimestamp(2));
+    EXPECT_THROW(state.SetTimestamp(InfinitySystemTimestamp), std::exception);
+    EXPECT_EQ(state.GetTimestamp(), TSystemTimestamp(2));
+    state.SetTimestamp(ZeroSystemTimestamp);
+    EXPECT_EQ(state.GetColumnValue<i64>("updated_at"), 0);
+    EXPECT_EQ(state.GetColumnValue<std::string>("data"), "value");
+}
+
+TEST(TExternalStateTimestampTest, SetTimestampChecksColumnRange)
+{
+    auto schema = New<TTableSchema>(std::vector<TColumnSchema>{
+        TColumnSchema("ts", ESimpleLogicalValueType::Uint32),
+    });
+    auto spec = New<TExternalStateTimestampSpec>();
+    spec->Column = "ts";
+    spec->Format = ETimestampFormat::MilliSeconds;
+    TSimpleExternalState state({}, schema, spec);
+    state.SetTimestamp(TSystemTimestamp(4'294'967));
+    EXPECT_EQ(state.GetColumnValue<ui64>("ts"), 4'294'967'000u);
+    EXPECT_THROW(state.SetTimestamp(TSystemTimestamp(4'294'968)), std::exception);
+    EXPECT_EQ(state.GetTimestamp(), TSystemTimestamp(4'294'967));
+    TSimpleExternalState unconfigured;
+    EXPECT_THROW_WITH_SUBSTRING(unconfigured.SetTimestamp(ZeroSystemTimestamp), "not configured");
+}
+
 TEST_F(TSimpleExternalStateManagerTest, ListFiltersTimestampsAndCachesSchema)
 {
     Timestamp_ = New<TExternalStateTimestampSpec>();
@@ -511,6 +551,29 @@ TEST_F(TSimpleExternalStateManagerTest, SecondPreloadKeepsMutatedState)
     state.SetColumnValue("payload", std::nullopt);
     EXPECT_TRUE(state.IsEmpty());
     ExpectSingleDelete(manager, 1, "k1");
+}
+
+TEST_F(TSimpleExternalStateManagerTest, PayloadAccessWithPendingColumns)
+{
+    auto manager = MakeManager();
+    ExpectLookups(1);
+    auto key = MakeKey(1ul, "k1");
+    Preload(manager, {key});
+    auto& state = GetTypedState(manager, key)->Get();
+
+    state.SetColumnValue("updated_at", std::nullopt);
+    EXPECT_THROW_WITH_SUBSTRING(state.GetPayload(), "ConstructPayload");
+    const auto& row = state.ConstructPayload();
+    EXPECT_EQ(GetColumn(row, state.GetSchema(), "updated_at").Type, EValueType::Null);
+    EXPECT_EQ(&state.GetPayload(), &row);
+
+    state.SetColumnValue("updated_at", ui64{42});
+    TPayloadBuilder builder(state.GetSchema());
+    builder.Set(std::string("new"), "payload");
+    state.SetPayload(builder.Finish());
+
+    EXPECT_EQ(GetColumnValue<std::string>(state.GetPayload(), state.GetSchema(), "payload"), "new");
+    EXPECT_EQ(state.GetColumn("updated_at").Type, EValueType::Null);
 }
 
 TEST_F(TSimpleExternalStateManagerTest, EraseWithoutPreloadStagesDeleteRow)

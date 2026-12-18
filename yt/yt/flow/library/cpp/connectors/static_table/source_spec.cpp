@@ -142,7 +142,7 @@ void TDynamicTableSourceParameters::Register(TRegistrar registrar)
     registrar.Parameter("restart_instant", &TThis::RestartInstant)
         .Default(TInstant::Zero());
 
-    registrar.Parameter("allow_v1_migration", &TThis::AllowV1Migration)
+    registrar.Parameter("allow_v1_migration", &TThis::LegacyAllowV1Migration)
         .Default(true);
 
     registrar.Parameter("max_partition_count", &TThis::MaxPartitionCount)

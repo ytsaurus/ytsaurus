@@ -189,7 +189,6 @@ struct TSourceControllerTable
     std::string GetName() const;
 
     std::tuple<i64, TSystemTimestamp, i64> GetOrderingKey() const; // Era, EventTimestamp, EventOrdinal
-    std::tuple<i64, TSystemTimestamp, TSystemTimestamp, std::string> GetV1OrderingKey() const;
 
     REGISTER_YSON_STRUCT(TSourceControllerTable);
 
@@ -276,7 +275,6 @@ struct TSourceControllerState
 
     TInstant ActiveClusterUnavailableSince;
 
-    std::optional<EMigrationMode> Mode;
     std::optional<i64> CutoverEra;
     std::optional<TSystemTimestamp> CutoverEventTimestamp;
     std::vector<std::string> CutoverProcessedTableNames;
@@ -357,7 +355,6 @@ public:
         const TDynamicTableSourceParametersPtr& dynamicSourceParameters,
         const TSourceControllerTablePtr& lastProcessingTable,
         const TEventNameOrderPtr& nameOrder = {},
-        EMigrationMode mode = EMigrationMode::V2,
         std::optional<i64> cutoverEra = {},
         std::optional<TSystemTimestamp> cutoverEventTimestamp = {},
         const std::vector<std::string>& cutoverProcessedTableNames = {});
@@ -379,34 +376,20 @@ public:
         const TSourceControllerTablePtr& lastProcessingTable,
         i64 era,
         const TEventNameOrderPtr& nameOrder = {},
-        EMigrationMode mode = EMigrationMode::V2,
         std::optional<i64> cutoverEra = {},
         std::optional<TSystemTimestamp> cutoverEventTimestamp = {},
         const std::vector<std::string>& cutoverProcessedTableNames = {});
 
-    static void InitializeMigrationState(
-        TSourceControllerState* state,
-        bool isNativeV2Source);
-
-    static void UpdateMigrationState(
-        TSourceControllerState* state,
-        bool allowV1Migration,
-        const std::vector<TSourceControllerTablePtr>& tables,
-        const NLogging::TLogger& publicLogger);
-
     static bool IsTableLess(
         const TSourceControllerTablePtr& lhs,
-        const TSourceControllerTablePtr& rhs,
-        EMigrationMode mode);
+        const TSourceControllerTablePtr& rhs);
 
     static bool IsSameTableKey(
         const TSourceControllerTablePtr& lhs,
-        const TSourceControllerTablePtr& rhs,
-        EMigrationMode mode);
+        const TSourceControllerTablePtr& rhs);
 
     static void SortTables(
-        std::vector<TSourceControllerTablePtr>& tables,
-        EMigrationMode mode);
+        std::vector<TSourceControllerTablePtr>& tables);
 
     static std::pair<NYPath::TRichYPath, NYTree::INodePtr> ResolveTable(
         const NApi::IClientPtr& client,
@@ -420,8 +403,7 @@ public:
     static void UpdateControllerState(
         TSourceControllerState* state,
         const std::vector<TSourceControllerTablePtr>& tables,
-        const NLogging::TLogger& publicLogger,
-        EMigrationMode mode = EMigrationMode::V2);
+        const NLogging::TLogger& publicLogger);
 
     static bool ApplyRestartInstantLogic(
         TSourceControllerState* state,
@@ -439,7 +421,6 @@ public:
         i64 era,
         const TSourceControllerTablePtr& lastProcessingTable,
         const TEventNameOrderPtr& nameOrder,
-        EMigrationMode mode,
         std::optional<i64> cutoverEra,
         std::optional<TSystemTimestamp> cutoverEventTimestamp,
         std::vector<std::string> cutoverProcessedTableNames);
@@ -497,7 +478,6 @@ private:
         i64 era,
         const TSourceControllerTablePtr& lastProcessingTable,
         const TEventNameOrderPtr& nameOrder,
-        EMigrationMode mode,
         std::optional<i64> cutoverEra,
         std::optional<TSystemTimestamp> cutoverEventTimestamp,
         const std::vector<std::string>& cutoverProcessedTableNames);
@@ -508,7 +488,6 @@ private:
         i64 era,
         const TSourceControllerTablePtr& lastProcessingTable,
         const TEventNameOrderPtr& nameOrder,
-        EMigrationMode mode,
         std::optional<i64> cutoverEra,
         std::optional<TSystemTimestamp> cutoverEventTimestamp,
         const std::vector<std::string>& cutoverProcessedTableNames);
@@ -519,7 +498,6 @@ private:
         i64 era,
         const TSourceControllerTablePtr& lastProcessingTable,
         const TEventNameOrderPtr& nameOrder,
-        EMigrationMode mode,
         std::optional<i64> cutoverEra,
         std::optional<TSystemTimestamp> cutoverEventTimestamp,
         const std::vector<std::string>& cutoverProcessedTableNames);

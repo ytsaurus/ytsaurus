@@ -102,6 +102,7 @@ private:
 
     //! Learned from the batch content; external state rows always travel with a schema.
     NTableClient::TTableSchemaPtr StateSchema_;
+    TExternalStateTimestampSpecPtr TimestampSpec_;
     THashMap<TKey, TIntrusivePtr<TStateHolder<TSimpleExternalState>>> Holders_;
     THashMap<TKey, TPayload> Incoming_;
     THashSet<TKey> Erased_;

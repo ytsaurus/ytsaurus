@@ -10,7 +10,6 @@ from yt.wrapper.schema.table_schema import TableSchema as _YTTableSchema
 
 from .wire_protocol import ColumnValueType, UnversionedRow, UnversionedValue
 
-
 # Maps YT type name strings to type_info types.
 # V3 names first (e.g. "bool", "yson"), then V1 aliases on top (e.g. "boolean", "any").
 YT_TYPE_NAME_TO_TI = {**PRIMITIVES_V3, **PRIMITIVES_V1}
@@ -25,6 +24,14 @@ _TI_NAME_TO_CVT = {
     'Uint16': ColumnValueType.UINT64,
     'Uint32': ColumnValueType.UINT64,
     'Uint64': ColumnValueType.UINT64,
+    "Date": ColumnValueType.UINT64,
+    "Datetime": ColumnValueType.UINT64,
+    "Timestamp": ColumnValueType.UINT64,
+    "Interval": ColumnValueType.INT64,
+    "Date32": ColumnValueType.INT64,
+    "Datetime64": ColumnValueType.INT64,
+    "Timestamp64": ColumnValueType.INT64,
+    "Interval64": ColumnValueType.INT64,
     'Float': ColumnValueType.DOUBLE,
     'Double': ColumnValueType.DOUBLE,
     'Bool': ColumnValueType.BOOLEAN,
@@ -158,7 +165,9 @@ class Payload:
         for i, val in enumerate(self.row.values):
             if i < len(builder.values):
                 builder.values[i] = UnversionedValue(
-                    column_id=val.column_id, type=val.type, value=val.value,
+                    column_id=val.column_id,
+                    type=val.type,
+                    value=val.value,
                 )
         return builder
 
@@ -175,8 +184,7 @@ class PayloadBuilder:
     def __init__(self, schema: TableSchema):
         self.schema = schema
         self.values: list[UnversionedValue] = [
-            UnversionedValue(column_id=i, type=ColumnValueType.NULL)
-            for i in range(len(schema))
+            UnversionedValue(column_id=i, type=ColumnValueType.NULL) for i in range(len(schema))
         ]
 
     def set(self, column_name: str, value: Any) -> "PayloadBuilder":
@@ -199,15 +207,13 @@ class PayloadBuilder:
         return payload
 
     def reset(self):
-        self.values = [
-            UnversionedValue(column_id=i, type=ColumnValueType.NULL)
-            for i in range(len(self.schema))
-        ]
+        self.values = [UnversionedValue(column_id=i, type=ColumnValueType.NULL) for i in range(len(self.schema))]
 
 
 @dataclass
 class Message:
     """A message in the flow pipeline."""
+
     message_id: str
     event_timestamp: int = 0
     system_timestamp: int = 0
@@ -219,12 +225,14 @@ class Message:
 @dataclass
 class ExtendedMessage(Message):
     """Message with an additional key (from group_by_schema)."""
+
     key: Optional[Payload] = None
 
 
 @dataclass
 class Timer:
     """A timer event."""
+
     message_id: str
     event_timestamp: int = 0
     system_timestamp: int = 0
@@ -237,6 +245,7 @@ class Timer:
 @dataclass
 class NewTimer:
     """A timer created at the companion side."""
+
     trigger_timestamp: int = 0
     event_timestamp: int = 0
     stream_id: Optional[str] = None
@@ -245,6 +254,7 @@ class NewTimer:
 @dataclass
 class Visit:
     """A visit event emitted by a key-visitor stream."""
+
     message_id: str
     event_timestamp: int = 0
     system_timestamp: int = 0

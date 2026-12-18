@@ -1,5 +1,6 @@
 #pragma once
 
+#include "broker_topic.h"
 #include "private.h"
 
 #include <yt/yt/core/ypath/public.h>
@@ -40,6 +41,9 @@ struct TMaterializedViewConfiguration
     bool Populate = false;
     std::optional<TInstant> NextRefreshTime;
     std::optional<TInstant> LastCompletedTimeslot;
+
+    TBrokerTopicSnapshot BrokerSnapshot;
+    std::string BrokerSourceIdentity;
 };
 
 TMaterializedViewConfiguration BuildMaterializedViewConfiguration(

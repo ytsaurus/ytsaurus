@@ -1,5 +1,7 @@
 #include "stream_inflight_limits.h"
 
+#include <algorithm>
+
 namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -59,19 +61,40 @@ TStreamLimitUsageState::TStreamLimitUsageState(i64 inflationPerMessage)
 
 void TStreamLimitUsageState::Update(const TStreamUsage& usage)
 {
-    i64 inflatedInflightBytes = usage.GetInflatedInflightBytes(InflationPerMessage_);
-    i64 maxSeen = MaxInflatedInflightBytes_.load(std::memory_order_relaxed);
-    while (inflatedInflightBytes > maxSeen &&
-        !MaxInflatedInflightBytes_.compare_exchange_weak(maxSeen, inflatedInflightBytes, std::memory_order_relaxed))
+    BeginUpdate();
+    PublishInflightPeak(
+        usage.GetInflatedInflightBytes(InflationPerMessage_),
+        MaxInflatedInflightBytes_.load(std::memory_order::relaxed));
+    FinishUpdate(usage);
+}
+
+void TStreamLimitUsageState::BeginUpdate()
+{
+    UpdateVersion_.fetch_add(1, std::memory_order::relaxed);
+    std::atomic_thread_fence(std::memory_order::release);
+}
+
+void TStreamLimitUsageState::PublishInflightPeak(i64 inflatedInflightBytes, i64 maxSeen)
+{
+    // Even an unchanged maximum needs a successful RMW: a concurrent reset must
+    // force publication of this update's resident value before its counters.
+    while (!MaxInflatedInflightBytes_.compare_exchange_weak(
+        maxSeen,
+        std::max(maxSeen, inflatedInflightBytes),
+        std::memory_order::relaxed))
     {
     }
+}
 
+void TStreamLimitUsageState::FinishUpdate(const TStreamUsage& usage)
+{
     PendingInflatedBytes_.store(static_cast<ui64>(usage.PendingInflatedBytes), std::memory_order_relaxed);
     CumulativeByteIn_.store(static_cast<ui64>(usage.CumulativeByteIn), std::memory_order_relaxed);
     CumulativeByteOut_.store(static_cast<ui64>(usage.CumulativeByteOut), std::memory_order_relaxed);
     CumulativeCountIn_.store(static_cast<ui64>(usage.CumulativeCountIn), std::memory_order_relaxed);
     CumulativeCountOut_.store(static_cast<ui64>(usage.CumulativeCountOut), std::memory_order_relaxed);
     Seq_.store(ComputeSeq(usage), std::memory_order_release);
+    UpdateVersion_.fetch_add(1, std::memory_order::release);
 }
 
 // Sum-as-seq seqlock: the single writer publishes a release store of the
@@ -95,6 +118,46 @@ TStreamUsage TStreamLimitUsageState::Read() const
             return usage;
         }
     }
+}
+
+std::optional<ui64> TStreamLimitUsageState::BeginUsageObservation(TStreamUsageObservation* observation) const
+{
+    auto version = UpdateVersion_.load(std::memory_order::acquire);
+    if (version % 2 != 0) {
+        return std::nullopt;
+    }
+    observation->Usage = Read();
+    return version;
+}
+
+bool TStreamLimitUsageState::FinishUsageObservation(TStreamUsageObservation* observation, ui64 version)
+{
+    observation->MaxInflatedInflightBytes = std::max(
+        observation->MaxInflatedInflightBytes,
+        MaxInflatedInflightBytes_.exchange(0, std::memory_order::relaxed));
+    std::atomic_thread_fence(std::memory_order::acquire);
+    return UpdateVersion_.load(std::memory_order::relaxed) == version;
+}
+
+TStreamUsageObservation TStreamLimitUsageState::ReadAndResetUsageObservation()
+{
+    TStreamUsageObservation observation;
+    while (true) {
+        auto version = BeginUsageObservation(&observation);
+        if (version && FinishUsageObservation(&observation, *version)) {
+            observation.UpdateVersion = *version;
+            return observation;
+        }
+        // Keep every consumed peak across retries. Progress requires a gap
+        // between updates by the single buffer/store writer.
+    }
+}
+
+bool TStreamLimitUsageState::IsUsageObservationCurrent(ui64 updateVersion)
+{
+    // An RMW reads its immediate predecessor in modification order. Release
+    // orders the manager's limit store before this check without advancing the version.
+    return UpdateVersion_.fetch_add(0, std::memory_order::acq_rel) == updateVersion;
 }
 
 i64 TStreamLimitUsageState::ReadAndResetMaxInflatedInflightBytes()

@@ -102,7 +102,10 @@ struct IPortoExecutor
     virtual TFuture<void> KillContainer(const std::string& container, int signal) = 0;
     virtual TFuture<void> RespawnContainer(const std::string& container) = 0;
 
-    virtual TFuture<std::string> ConvertPath(const std::string& path, const std::string& container) = 0;
+    virtual TFuture<std::string> ConvertPath(
+        const std::string& path,
+        const std::string& sourceContainer,
+        const std::string& destinationContainer = "self") = 0;
 
     // Returns absolute names of immediate children only.
     virtual TFuture<std::vector<std::string>> ListSubcontainers(

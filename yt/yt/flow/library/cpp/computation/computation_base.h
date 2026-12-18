@@ -509,6 +509,8 @@ protected:
         std::span<const TOutputMessageConstPtr> messages,
         const std::optional<TKey>& parentKey);
 
+    void RegisterFailedMessages(TSystemTimestamp systemTimestamp, std::vector<TFailedMessage>&& messages);
+
     template <class TCallback>
     void SubscribeRunIterationStart(TCallback callback)
     {
@@ -592,6 +594,8 @@ protected:
     //! or the output rows are orphaned (never delivered, no TTL) and get re-sent with a reset
     //! dedup state if the key's range is later re-read.
     virtual bool HasPersistedKeyedOutput() const;
+
+    virtual NTables::TFailedMessagesStore* GetFailedMessagesStore() const;
 
     ISinkPtr GetSink(const TSinkId& sinkId) const;
 

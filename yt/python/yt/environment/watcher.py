@@ -25,7 +25,7 @@ class ProcessWatcher(object):
                  watcher_binary,
                  process_pids, process_log_paths,
                  lock_path, config_dir, logs_dir, runtime_dir,
-                 config=None, process_runner=None):
+                 config=None, process_runner=None, custom_paths=None):
         self._config = get_watcher_config()
         if config is not None:
             for k, v in config.items():
@@ -37,7 +37,7 @@ class ProcessWatcher(object):
         if watcher_binary:
             self._binary_path = watcher_binary
         elif yt_env_watcher is None:
-            self._binary_path = self._get_binary_path()
+            self._binary_path = self._get_binary_path(custom_paths)
         else:
             self._binary_path = None
 
@@ -126,8 +126,8 @@ class ProcessWatcher(object):
 
         return config_path
 
-    def _get_binary_path(self):
-        watcher_path = which("yt_env_watcher")
+    def _get_binary_path(self, custom_paths):
+        watcher_path = which("yt_env_watcher", custom_paths=custom_paths)
         if watcher_path:
             return watcher_path[0]
 

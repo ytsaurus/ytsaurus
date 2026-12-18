@@ -10,6 +10,7 @@ SRCS(
 
 PEERDIR(
     yt/yt/flow/library/cpp/process_function
+    yt/yt/flow/library/cpp/process_function/host
     yt/yt/flow/library/cpp/process_function/testing
     yt/yt/flow/library/cpp/common
     yt/yt/library/query/engine

@@ -60,6 +60,8 @@ RECURSE(
     test_telemetry/common
     transform_ordered_source
     transform_ordered_source/pipeline
+    vanilla_launcher
+    vanilla_launcher/launcher
     word_count_sync
     working_pipeline_telemetry
     working_pipeline_telemetry/pipeline

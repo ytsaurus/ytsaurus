@@ -565,7 +565,12 @@ class TestChunkServer(YTEnvSetup):
     @authors("kvk1920")
     def test_historically_non_vitality_recompute(self):
         create("table", "//tmp/t")
-        write_table("//tmp/t", {"a": "b"})
+        # NB: upload_replication_factor is important here because without it
+        # set_nodes_banned() may ban not all replicas.
+        write_table("//tmp/t", {"a": "b"}, table_writer={
+            "upload_replication_factor": 3,
+            "min_upload_replication_factor": 3,
+        })
         chunk_id = get_singular_chunk_id("//tmp/t")
 
         nodes = get(f"#{chunk_id}/@stored_replicas")

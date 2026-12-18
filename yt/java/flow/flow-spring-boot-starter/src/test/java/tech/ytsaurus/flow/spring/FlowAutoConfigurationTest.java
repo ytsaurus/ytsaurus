@@ -91,17 +91,16 @@ class FlowAutoConfigurationTest {
     }
 
     @Test
-    void controllerModeFailsStartupInsteadOfIdling() {
-        // Neither the runner nor the companion serves Controller; without this, keep-alive would
-        // leave an empty process running forever. The non-Spring FlowApplication throws too.
+    void controllerModeStartsTheCompanion() {
         new ApplicationContextRunner()
                 .withPropertyValues(FlowRunModeResolver.RUN_MODE_PROPERTY + "=Controller")
                 .withConfiguration(AutoConfigurations.of(FlowAutoConfiguration.class))
-                .withUserConfiguration(TestComputationProviderConfig.class)
+                .withUserConfiguration(RecordingComputationConfig.class, CompanionConfig.class)
                 .run(context -> {
-                    assertThat(context).hasFailed();
-                    assertThat(context.getStartupFailure())
-                            .hasStackTraceContaining("Controller mode is not supported");
+                    assertThat(context).hasNotFailed();
+                    assertTrue(context.containsBean("grpcServerExecution"));
+                    assertTrue(context.getBean(FlowCompanionLifecycle.class).isRunning());
+                    assertFalse(context.containsBean("flowRunnerBootstrap"));
                 });
     }
 

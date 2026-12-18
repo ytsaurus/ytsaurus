@@ -3,6 +3,7 @@
 #include <yt/yt/ytlib/query_tracker_client/records/query.record.h>
 
 #include <yt/yt/core/ytree/convert.h>
+#include <yt/yt/core/ytree/ephemeral_node_factory.h>
 
 namespace NYT::NQueryTrackerClient {
 
@@ -26,6 +27,23 @@ std::string FormatAcoList(const std::optional<TYsonString>& accessControlObjects
     }
 
     return ConvertToYsonString(accessControlObjectsList, EYsonFormat::Text).ToString();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+INodePtr AddDefaultClusterToQuerySettings(
+    INodePtr settings,
+    const std::optional<std::string>& clusterName)
+{
+    if (!clusterName || (settings && settings->AsMap()->FindChild("cluster"))) {
+        return settings;
+    }
+
+    if (!settings) {
+        settings = GetEphemeralNodeFactory()->CreateMap();
+    }
+    settings->AsMap()->AddChild("cluster", ConvertToNode(*clusterName));
+    return settings;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

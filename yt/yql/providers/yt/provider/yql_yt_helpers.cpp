@@ -1929,7 +1929,8 @@ TYtPath CopyOrTrivialMap(TPositionHandle pos, TExprBase world, TYtDSink dataSink
         for (auto item: outTable.RowSpec->GetType()->GetItems()) {
             columns.insert(item->GetName());
         }
-        for (auto item: outTable.RowSpec->GetAuxColumns()) {
+        const auto auxColumns = outTable.RowSpec->GetAuxColumns();
+        for (const auto& item : auxColumns) {
             columns.insert(item.first);
         }
 
@@ -2640,6 +2641,21 @@ ui64 GetNativeYtTypeCompatibility(const TString& cluster, const TYtSettings& con
     const auto useNativeYtTypes = config.UseNativeYtTypes.Get().GetOrElse(DEFAULT_USE_NATIVE_YT_TYPES);
     const auto nativeTypeCompatibility = config.NativeYtTypeCompatibility.Get(cluster).GetOrElse(NTCF_LEGACY);
     return useNativeYtTypes ? nativeTypeCompatibility : NTCF_NONE;
+}
+
+NYT::TNode MakeYtDqWriteOutputSpec(const TYqlRowSpecInfo& rowSpec, ui64 nativeTypeCompatibility) {
+    NYT::TNode spec;
+    auto& codecSpec = spec[YqlRowSpecAttribute];
+    rowSpec.FillCodecNode(codecSpec);
+    // RowSpecToYTSchema uses cluster compatibility for auxiliary sort columns.
+    // The DQ writer must use the same encoding for these physical fields.
+    ui64 auxColumnsNativeTypeFlags = 0;
+    for (const auto& [_, type] : rowSpec.GetAuxColumns()) {
+        auxColumnsNativeTypeFlags |= GetItemNativeYtTypeFlags(*type);
+    }
+    codecSpec[RowSpecAttrNativeYtTypeFlags] = codecSpec[RowSpecAttrNativeYtTypeFlags].AsUint64()
+        | (auxColumnsNativeTypeFlags & nativeTypeCompatibility);
+    return NYT::TNode::CreateMap()(TString{YqlIOSpecTables}, NYT::TNode::CreateList().Add(spec));
 }
 
 void ReportNonWritableBareYsonError(const TPosition& pos, const TStructExprType& rowType, TExprContext& ctx) {

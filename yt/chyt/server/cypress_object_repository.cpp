@@ -59,6 +59,9 @@ struct TPersistedMaterializedViewConfiguration
     std::string Creator;
     TObjectId SourceObjectId;
 
+    std::string BrokerSourceIdentity;
+    std::optional<std::string> BrokerTopicId;
+
     REGISTER_YSON_STRUCT(TPersistedMaterializedViewConfiguration);
 
     static void Register(TRegistrar registrar)
@@ -69,6 +72,12 @@ struct TPersistedMaterializedViewConfiguration
         registrar.Parameter("target_path", &TThis::TargetPath);
         registrar.Parameter("creator", &TThis::Creator);
         registrar.Parameter("source_object_id", &TThis::SourceObjectId);
+        registrar.Parameter("broker_source_identity", &TThis::BrokerSourceIdentity)
+            .Default()
+            .DontSerializeDefault();
+        registrar.Parameter("broker_topic_id", &TThis::BrokerTopicId)
+            .Default()
+            .DontSerializeDefault();
     }
 };
 
@@ -192,6 +201,8 @@ struct TCypressObjectRepository::TObjectSnapshot
             .ObjectId = entry.ObjectId,
             .SourceObjectId = config->SourceObjectId,
             .Revision = entry.Revision,
+            .BrokerSourceIdentity = config->BrokerSourceIdentity,
+            .BrokerTopicId = config->BrokerTopicId,
         };
     }
 
@@ -455,15 +466,18 @@ void TCypressObjectRepository::WriteDictionary(
 
 void TCypressObjectRepository::WriteMaterializedView(
     const DB::ContextPtr& context,
-    const DB::StorageID& storageId,
-    const TMaterializedViewConfiguration& config)
+    const DB::StoragePtr& table,
+    const DB::ASTPtr& query)
 {
     const auto* queryContext = GetQueryContext(context);
     const auto* host = queryContext->Host;
     host->ValidateCliquePermission(context->getClientInfo().initial_user, EPermission::Manage);
     const auto client = host->GetSqlObjectsClient();
 
+    auto storageId = table->getStorageID();
     auto objectName = GetObjectName(storageId);
+    auto coordinator = host->GetMaterializedViewCoordinator();
+    auto config = BuildMaterializedViewConfiguration(context, table, query);
 
     auto persistedConfig = New<TPersistedMaterializedViewConfiguration>();
     persistedConfig->CreateStatement = config.CreateStatement;
@@ -472,6 +486,8 @@ void TCypressObjectRepository::WriteMaterializedView(
     persistedConfig->TargetPath = config.TargetPath;
     persistedConfig->Creator = config.Creator;
     persistedConfig->SourceObjectId = config.SourceObjectId;
+    persistedConfig->BrokerSourceIdentity = config.BrokerSourceIdentity;
+    persistedConfig->BrokerTopicId = config.BrokerSnapshot.TopicId;
 
     TCreateNodeOptions options;
     options.Attributes = CreateEphemeralAttributes();
@@ -490,7 +506,7 @@ void TCypressObjectRepository::WriteMaterializedView(
                 .With(resultOrError);
         }
 
-        host->GetMaterializedViewCoordinator()->InitializeProgress(
+        coordinator->InitializeView(
             queryContext->Client(),
             transaction,
             resultOrError.Value(),

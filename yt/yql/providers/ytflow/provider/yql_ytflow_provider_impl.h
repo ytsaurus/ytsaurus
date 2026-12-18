@@ -14,6 +14,7 @@ THolder<TVisitorTransformerBase> CreateYtflowDataSourceTypeAnnotationTransformer
 THolder<TVisitorTransformerBase> CreateYtflowDataSinkTypeAnnotationTransformer(TYtflowState::TPtr state);
 
 THolder<IGraphTransformer> CreateYtflowDataSourceConstraintTransformer(TYtflowState::TPtr state);
+THolder<IGraphTransformer> CreateYtflowEpochTransformer(TYtflowState::TPtr state);
 
 THolder<IGraphTransformer> CreateYtflowRecaptureOptProposalTransformer(TYtflowState::TPtr state);
 

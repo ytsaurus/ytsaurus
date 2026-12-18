@@ -261,7 +261,7 @@ private:
         }
 
         auto barrierFuture = Store_->RuntimeData_->PreparedTransactionBarrier.GetBarrierFuture();
-        if (auto optionalError = barrierFuture.TryGet(); optionalError && optionalError->IsOK()) {
+        if (barrierFuture.IsSetOK()) {
             // Don't wait for barrier if the future is already set (e.g. no transaction is in prepared state).
             AdjustUpperRowIndex();
             return;

@@ -2,6 +2,8 @@ package mapreduce
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -9,7 +11,6 @@ import (
 
 	"github.com/cenkalti/backoff/v4"
 
-	"go.ytsaurus.tech/yt/go/guid"
 	"go.ytsaurus.tech/yt/go/mapreduce/spec"
 	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yt"
@@ -20,67 +21,103 @@ type OperationOption interface {
 }
 
 type localFilesOption struct {
-	paths []string
+	paths   []string
+	options LocalFileOptions
 }
 
 func (l *localFilesOption) isOperationOption() {}
 
 type localFileReader struct {
-	file     io.Reader
-	consumed bool
+	file io.Reader
 }
 
 func (r *localFileReader) Read(p []byte) (int, error) {
 	n, err := r.file.Read(p)
-	if n > 0 {
-		r.consumed = true
-	}
 	if err != nil && err != io.EOF {
 		return n, backoff.Permanent(err)
 	}
 	return n, err
 }
 
-func prepareLocalFileWrite(f *os.File) func() (func(io.Writer) error, error) {
-	r := &localFileReader{file: f}
-	write := func(w io.Writer) error {
-		_, err := io.Copy(w, r)
-		return err
+func (p *prepare) uploadLocalFile(ctx context.Context, path string, opts LocalFileOptions) (spec.File, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return spec.File{}, err
 	}
-	return func() (func(io.Writer) error, error) {
-		if r.consumed {
-			if _, err := f.Seek(0, io.SeekStart); err != nil {
-				return nil, backoff.Permanent(err)
-			}
-			r.consumed = false
+	if !info.Mode().IsRegular() {
+		return spec.File{}, fmt.Errorf("expected a regular file")
+	}
+
+	file := spec.File{
+		FileName:            opts.PathInJob,
+		Executable:          info.Mode()&0111 != 0,
+		BypassArtifactCache: opts.BypassArtifactCache,
+	}
+	if file.FileName == "" {
+		file.FileName = filepath.Base(path)
+	}
+
+	var f *os.File
+	defer func() {
+		if f != nil {
+			_ = f.Close()
 		}
-		return write, nil
+	}()
+	open := func() (io.Reader, error) {
+		if f == nil {
+			var err error
+			f, err = os.Open(path)
+			if err != nil {
+				return nil, err
+			}
+		}
+		_, err := f.Seek(0, io.SeekStart)
+		return f, err
 	}
+
+	checksum := opts.MD5CheckSum
+	if checksum == "" {
+		r, err := open()
+		if err != nil {
+			return spec.File{}, err
+		}
+		h := md5.New()
+		if _, err := io.Copy(h, &contextFileReader{ctx: ctx, file: r, locks: &p.fileLocks}); err != nil {
+			return spec.File{}, err
+		}
+		checksum = hex.EncodeToString(h.Sum(nil))
+	} else {
+		digest, err := hex.DecodeString(checksum)
+		if err != nil || len(digest) != md5.Size {
+			return spec.File{}, fmt.Errorf("invalid MD5 checksum %q", checksum)
+		}
+		checksum = hex.EncodeToString(digest)
+	}
+
+	return p.uploadCachedFile(ctx, nil, file, func(ctx context.Context) (ypath.Path, error) {
+		return p.mr.cacheFile(ctx, checksum, open)
+	})
 }
 
-func (p *prepare) uploadLocalFile(ctx context.Context, path string) (spec.File, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return spec.File{}, err
-	}
-	defer f.Close()
+type contextFileReader struct {
+	ctx   context.Context
+	file  io.Reader
+	locks *operationFileLocks
+}
 
-	info, err := f.Stat()
-	if err != nil {
-		return spec.File{}, err
+func (r *contextFileReader) Read(b []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
 	}
-
-	return p.uploadLockedFile(ctx, func() ypath.Path {
-		return ypath.Path("//tmp").Child(guid.New().String())
-	}, prepareLocalFileWrite(f), spec.File{
-		Executable: info.Mode()&0111 != 0,
-		FileName:   filepath.Base(path),
-	})
+	if err := r.locks.checkFinished(); err != nil {
+		return 0, err
+	}
+	return r.file.Read(b)
 }
 
 func (l *localFilesOption) uploadLocalFiles(ctx context.Context, p *prepare) error {
 	for _, path := range l.paths {
-		file, err := p.uploadLocalFile(ctx, path)
+		file, err := p.uploadLocalFile(ctx, path, l.options)
 		if err != nil {
 			return fmt.Errorf("upload local file %q: %w", path, err)
 		}
@@ -91,10 +128,29 @@ func (l *localFilesOption) uploadLocalFiles(ctx context.Context, p *prepare) err
 	return nil
 }
 
-// WithLocalFiles makes local files available in every job sandbox under their basenames.
-// A file is marked executable if any of its execute permission bits are set.
+// WithLocalFiles makes regular local files available in every job sandbox under their basenames.
+// Any local execute bit sets the executable attribute. Otherwise the job inherits
+// the executable attribute of the Cypress file.
+//
+// Keep local files unchanged until the call that starts the operation returns.
 func WithLocalFiles(paths []string) OperationOption {
 	return &localFilesOption{paths: paths}
+}
+
+// LocalFileOptions configures a single job attachment.
+type LocalFileOptions struct {
+	// PathInJob defaults to the basename of the local path.
+	PathInJob string
+	// MD5CheckSum is the hexadecimal MD5 of the file contents. A cache hit skips reading the file.
+	MD5CheckSum string
+	// BypassArtifactCache tells the execution node to bypass its local artifact cache.
+	BypassArtifactCache bool
+}
+
+// WithLocalFile makes a regular local file available in every job sandbox with the given options.
+// Keep the local file unchanged as described in [WithLocalFiles].
+func WithLocalFile(path string, opts LocalFileOptions) OperationOption {
+	return &localFilesOption{paths: []string{path}, options: opts}
 }
 
 type skipSelfUploadOption struct {

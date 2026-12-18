@@ -64,7 +64,7 @@ protected:
     {
         WaitFor(Invoker_->Suspend())
             .ThrowOnError();
-        Controller_ = New<TAdaptiveThrottlerController>(Invoker_, [this] {
+        Controller_ = New<TAdaptiveThrottlerController>(Invoker_, NProfiling::TProfiler{}, [this] {
             return Now_;
         });
         Spec_->Mode = EThrottlerMode::Adaptive;
@@ -131,6 +131,11 @@ protected:
         return TryRequest(workerId, sequence, std::move(samples))
             .ValueOrThrow();
     }
+
+    double RequestRate(const std::string& workerId, ui64 sequence, std::vector<TPartitionSample> samples)
+    {
+        return Request(workerId, sequence, std::move(samples)).Rate.value();
+    }
 };
 
 TEST_F(TAdaptiveThrottlerControllerTest, RebalancesOnHeartbeatAndClipsToOutstandingGrants)
@@ -145,10 +150,10 @@ TEST_F(TAdaptiveThrottlerControllerTest, RebalancesOnHeartbeatAndClipsToOutstand
     }
     auto heavy = Sample(104, 16);
     auto light = Sample(104, 4);
-    EXPECT_EQ(Request("heavy", 5, {heavy}).Rate, 3000);
-    EXPECT_EQ(Request("light", 5, {light}).Rate, 1200);
-    EXPECT_EQ(Request("heavy", 5, {heavy}).Rate, 3000);
-    EXPECT_EQ(Request("heavy", 6, {heavy}).Rate, 4800);
+    EXPECT_EQ(RequestRate("heavy", 5, {heavy}), 3000);
+    EXPECT_EQ(RequestRate("light", 5, {light}), 1200);
+    EXPECT_EQ(RequestRate("heavy", 5, {heavy}), 3000);
+    EXPECT_EQ(RequestRate("heavy", 6, {heavy}), 4800);
 }
 
 TEST_F(TAdaptiveThrottlerControllerTest, SparseWorkerLendsRateAndRecoversOnQuotaPressure)
@@ -168,15 +173,15 @@ TEST_F(TAdaptiveThrottlerControllerTest, SparseWorkerLendsRateAndRecoversOnQuota
         Now_ += TDuration::Seconds(10);
     }
 
-    auto sparseRate = Request("sparse", 5, {sparse}).Rate;
+    auto sparseRate = RequestRate("sparse", 5, {sparse});
     EXPECT_GE(sparseRate, 1);
     EXPECT_LE(sparseRate, 3);
-    EXPECT_NEAR(Request("busy", 5, {busy}).Rate, 6000 - sparseRate, 0.001);
+    EXPECT_NEAR(RequestRate("busy", 5, {busy}), 6000 - sparseRate, 0.001);
 
     sparse.QuotaLimited = true;
     Request("sparse", 6, {sparse});
-    EXPECT_DOUBLE_EQ(Request("busy", 6, {busy}).Rate, 3000);
-    EXPECT_DOUBLE_EQ(Request("sparse", 7, {sparse}).Rate, 3000);
+    EXPECT_DOUBLE_EQ(RequestRate("busy", 6, {busy}), 3000);
+    EXPECT_DOUBLE_EQ(RequestRate("sparse", 7, {sparse}), 3000);
 }
 
 TEST_F(TAdaptiveThrottlerControllerTest, SynchronousShortfallRaisesDemandByTheRequestedAmount)
@@ -197,21 +202,21 @@ TEST_F(TAdaptiveThrottlerControllerTest, SynchronousShortfallRaisesDemandByTheRe
     sparse.Admitted += 100;
     sparse.UnmetImmediateDemand = 10;
     Request("sparse", 5, {sparse});
-    EXPECT_DOUBLE_EQ(Request("busy", 5, {busy}).Rate, 6000 - 13.75);
+    EXPECT_DOUBLE_EQ(RequestRate("busy", 5, {busy}), 6000 - 13.75);
     Now_ += TDuration::Seconds(10);
     sparse.UnmetImmediateDemand = 0;
     sparse.Admitted += 10;
-    EXPECT_DOUBLE_EQ(Request("sparse", 6, {sparse}).Rate, 13.75);
+    EXPECT_DOUBLE_EQ(RequestRate("sparse", 6, {sparse}), 13.75);
     Now_ += TDuration::Seconds(10);
     sparse.Admitted += 10;
-    EXPECT_DOUBLE_EQ(Request("sparse", 7, {sparse}).Rate, 1.25);
+    EXPECT_DOUBLE_EQ(RequestRate("sparse", 7, {sparse}), 1.25);
 
     // A genuinely busy polling client can reclaim its full share.
     Now_ += TDuration::Seconds(10);
     sparse.UnmetImmediateDemand = 40'000;
     Request("sparse", 8, {sparse});
-    EXPECT_DOUBLE_EQ(Request("busy", 8, {busy}).Rate, 3000);
-    EXPECT_DOUBLE_EQ(Request("sparse", 9, {sparse}).Rate, 3000);
+    EXPECT_DOUBLE_EQ(RequestRate("busy", 8, {busy}), 3000);
+    EXPECT_DOUBLE_EQ(RequestRate("sparse", 9, {sparse}), 3000);
 }
 
 TEST_F(TAdaptiveThrottlerControllerTest, RotatingSparseClientsReturnUnusedWorkerRate)
@@ -230,8 +235,8 @@ TEST_F(TAdaptiveThrottlerControllerTest, RotatingSparseClientsReturnUnusedWorker
                 sparse[i].Admitted += 10;
             }
         }
-        auto sparseRate = Request("sparse", step, sparse).Rate;
-        auto busyRate = Request("busy", step, {Sample()}).Rate;
+        auto sparseRate = RequestRate("sparse", step, sparse);
+        auto busyRate = RequestRate("busy", step, {Sample()});
         if (step > 12) {
             EXPECT_NEAR(sparseRate, 1.25, 0.001);
             EXPECT_NEAR(busyRate, 6000 - sparseRate, 0.001);
@@ -253,8 +258,8 @@ TEST_F(TAdaptiveThrottlerControllerTest, WorkerKeepsBorrowedRateWhileItCanUseItW
         busy.QuotaLimited = step < 5;
         auto consumption = step < 5 ? 3000 : (step < 8 ? 5900 : 4000);
         busy.Admitted += 10 * consumption;
-        auto sparseRate = Request("sparse", step, {sparse}).Rate;
-        auto busyRate = Request("busy", step, {busy}).Rate;
+        auto sparseRate = RequestRate("sparse", step, {sparse});
+        auto busyRate = RequestRate("busy", step, {busy});
         if (step >= 5) {
             EXPECT_GE(busyRate, consumption);
             EXPECT_LE(busyRate + sparseRate, 6000);
@@ -276,23 +281,23 @@ TEST_F(TAdaptiveThrottlerControllerTest, ReclaimedRateAllowsPartialAcquisitionOf
         Now_ += TDuration::Seconds(10);
     }
 
-    auto rate = Request("sparse", 5, {sparse}).Rate;
+    auto rate = RequestRate("sparse", 5, {sparse});
     EXPECT_NEAR(rate * Spec_->Adaptive->LocalBucketPeriod.SecondsFloat(), 1.25, 0.001);
     EXPECT_LT(rate, 60);
-    EXPECT_NEAR(Request("busy", 5, {busy}).Rate, 120 - rate, 0.001);
+    EXPECT_NEAR(RequestRate("busy", 5, {busy}), 120 - rate, 0.001);
 }
 
 TEST_F(TAdaptiveThrottlerControllerTest, ExpiredRateReturnsToRemainingWorker)
 {
     auto timeout = TDuration::MilliSeconds(50);
     SetLeaseTimeout(timeout);
-    EXPECT_EQ(Request("old", 1, {Sample()}).Rate, 120);
+    EXPECT_EQ(RequestRate("old", 1, {Sample()}), 120);
     SetLeaseTimeout(TDuration::Seconds(30));
-    EXPECT_EQ(Request("live", 1, {Sample()}).Rate, 0);
+    EXPECT_EQ(RequestRate("live", 1, {Sample()}), 0);
     WaitFor(TDelayedExecutor::MakeDelayed(timeout * 2))
         .ThrowOnError();
     ResumeCallbacks();
-    EXPECT_EQ(Request("live", 2, {Sample()}).Rate, 120);
+    EXPECT_EQ(RequestRate("live", 2, {Sample()}), 120);
 }
 
 TEST_F(TAdaptiveThrottlerControllerTest, FoldsPartitionRatesByWorkerAndClass)
@@ -315,8 +320,8 @@ TEST_F(TAdaptiveThrottlerControllerTest, FoldsPartitionRatesByWorkerAndClass)
     }
     Request("high", 6, highDemand);
     auto reply = Request("mixed", 6, mixed);
-    EXPECT_DOUBLE_EQ(Request("high", 7, highDemand).Rate, 45);
-    EXPECT_DOUBLE_EQ(reply.Rate, 75);
+    EXPECT_DOUBLE_EQ(RequestRate("high", 7, highDemand), 45);
+    EXPECT_DOUBLE_EQ(reply.Rate.value(), 75);
     EXPECT_DOUBLE_EQ(GetOrCrash(reply.ClassWeights, "high"), 1.5);
     EXPECT_FALSE(reply.ClassWeights.contains("unknown"));
 }
@@ -328,7 +333,7 @@ TEST_F(TAdaptiveThrottlerControllerTest, LocalWeightsFollowRelativeLagWithinTheW
     leader.ClientId = "leader";
     auto reply = Request("both", 1, {old, leader});
     EXPECT_NEAR(reply.ClientWeights.at("partition") / reply.ClientWeights.at("leader"), 1.3, 1e-9);
-    EXPECT_DOUBLE_EQ(reply.Rate, 120);
+    EXPECT_DOUBLE_EQ(reply.Rate.value(), 120);
 }
 
 TEST_F(TAdaptiveThrottlerControllerTest, ExpiresOtherWorkersPriorityBeforeAllocating)
@@ -345,23 +350,23 @@ TEST_F(TAdaptiveThrottlerControllerTest, ExpiresOtherWorkersPriorityBeforeAlloca
 TEST_F(TAdaptiveThrottlerControllerTest, IdleHeartbeatsDoNotReserveAShare)
 {
     const std::vector<TPartitionSample> demand{Sample()};
-    EXPECT_DOUBLE_EQ(Request("idle", 1, {}).Rate, 0);
-    EXPECT_DOUBLE_EQ(Request("active", 1, demand).Rate, 120);
+    EXPECT_DOUBLE_EQ(RequestRate("idle", 1, {}), 0);
+    EXPECT_DOUBLE_EQ(RequestRate("active", 1, demand), 120);
 
     Request("idle", 2, demand);
     Request("active", 2, demand);
     Request("active", 3, demand);
-    EXPECT_DOUBLE_EQ(Request("idle", 3, demand).Rate, 60);
+    EXPECT_DOUBLE_EQ(RequestRate("idle", 3, demand), 60);
     auto timeout = TDuration::MilliSeconds(50);
     SetLeaseTimeout(timeout);
-    EXPECT_DOUBLE_EQ(Request("idle", 4, {}).Rate, 0);
+    EXPECT_DOUBLE_EQ(RequestRate("idle", 4, {}), 0);
     SetLeaseTimeout(TDuration::Seconds(30));
-    EXPECT_DOUBLE_EQ(Request("idle", 5, {}).Rate, 0);
-    EXPECT_DOUBLE_EQ(Request("active", 4, demand).Rate, 120);
+    EXPECT_DOUBLE_EQ(RequestRate("idle", 5, {}), 0);
+    EXPECT_DOUBLE_EQ(RequestRate("active", 4, demand), 120);
     WaitFor(TDelayedExecutor::MakeDelayed(timeout * 2))
         .ThrowOnError();
     ResumeCallbacks();
-    EXPECT_DOUBLE_EQ(Request("active", 5, demand).Rate, 120);
+    EXPECT_DOUBLE_EQ(RequestRate("active", 5, demand), 120);
 }
 
 TEST_F(TAdaptiveThrottlerControllerTest, RetriesDoNotRefreshSnapshotLifetime)
@@ -371,25 +376,25 @@ TEST_F(TAdaptiveThrottlerControllerTest, RetriesDoNotRefreshSnapshotLifetime)
     SetLeaseTimeout(timeout);
     EXPECT_EQ(Request("old", 1, demand).LeaseTimeout, timeout);
     SetLeaseTimeout(TDuration::Seconds(30));
-    EXPECT_DOUBLE_EQ(Request("active", 1, demand).Rate, 0);
+    EXPECT_DOUBLE_EQ(RequestRate("active", 1, demand), 0);
     auto oldSession = GetOrCrash(Sessions_, "old");
     EXPECT_EQ(Handshake("old"), oldSession);
     auto duplicate = Request("old", 1, {});
     EXPECT_EQ(duplicate.LeaseTimeout, timeout);
-    EXPECT_DOUBLE_EQ(duplicate.Rate, 120);
+    EXPECT_DOUBLE_EQ(duplicate.Rate.value(), 120);
 
     WaitFor(TDelayedExecutor::MakeDelayed(timeout * 2))
         .ThrowOnError();
     ResumeCallbacks();
     auto stale = Request("old", 1, demand);
     EXPECT_TRUE(stale.HandshakeRequired);
-    EXPECT_DOUBLE_EQ(stale.Rate, 0);
+    EXPECT_DOUBLE_EQ(stale.Rate.value(), 0);
     auto newSession = Handshake("old");
     EXPECT_NE(newSession, oldSession);
     Sessions_["old"] = oldSession;
     EXPECT_TRUE(Request("old", 2, demand).HandshakeRequired);
     Sessions_["old"] = newSession;
-    EXPECT_DOUBLE_EQ(Request("active", 2, demand).Rate, 120);
+    EXPECT_DOUBLE_EQ(RequestRate("active", 2, demand), 120);
 }
 
 TEST_F(TAdaptiveThrottlerControllerTest, ExpiredLeaseCallbackPreservesRejoinedWorker)
@@ -397,7 +402,7 @@ TEST_F(TAdaptiveThrottlerControllerTest, ExpiredLeaseCallbackPreservesRejoinedWo
     const std::vector<TPartitionSample> demand{Sample()};
     auto timeout = TDuration::MilliSeconds(50);
     SetLeaseTimeout(timeout);
-    EXPECT_DOUBLE_EQ(Request("worker", 1, demand).Rate, 120);
+    EXPECT_DOUBLE_EQ(RequestRate("worker", 1, demand), 120);
     auto newTimeout = TDuration::Seconds(30);
     SetLeaseTimeout(newTimeout);
     WaitFor(TDelayedExecutor::MakeDelayed(timeout * 2))
@@ -408,10 +413,10 @@ TEST_F(TAdaptiveThrottlerControllerTest, ExpiredLeaseCallbackPreservesRejoinedWo
     EXPECT_TRUE(Request("worker", 2, demand).HandshakeRequired);
     Handshake("worker");
     auto rejoined = Request("worker", 1, demand);
-    EXPECT_DOUBLE_EQ(rejoined.Rate, 120);
+    EXPECT_DOUBLE_EQ(rejoined.Rate.value(), 120);
     EXPECT_EQ(rejoined.LeaseTimeout, newTimeout);
     ResumeCallbacks();
-    EXPECT_DOUBLE_EQ(Request("newcomer", 1, demand).Rate, 0);
+    EXPECT_DOUBLE_EQ(RequestRate("newcomer", 1, demand), 0);
 }
 
 TEST_F(TAdaptiveThrottlerControllerTest, StaleExpirationPreservesRenewedGrantAndLease)
@@ -423,15 +428,15 @@ TEST_F(TAdaptiveThrottlerControllerTest, StaleExpirationPreservesRenewedGrantAnd
         "input",
         "worker");
 
-    EXPECT_DOUBLE_EQ(Request("worker", 1, demand).Rate, 120);
-    EXPECT_DOUBLE_EQ(Request("worker", 1, {}).Rate, 120);
+    EXPECT_DOUBLE_EQ(RequestRate("worker", 1, demand), 120);
+    EXPECT_DOUBLE_EQ(RequestRate("worker", 1, {}), 120);
     expireOldLease();
     ResumeCallbacks();
 
-    EXPECT_DOUBLE_EQ(Request("newcomer", 1, demand).Rate, 0);
+    EXPECT_DOUBLE_EQ(RequestRate("newcomer", 1, demand), 0);
     auto renewed = Request("worker", 2, demand);
     EXPECT_FALSE(renewed.HandshakeRequired);
-    EXPECT_GT(renewed.Rate, 0);
+    EXPECT_GT(renewed.Rate.value(), 0);
     EXPECT_EQ(Handshake("worker"), sessionId);
 }
 
@@ -440,15 +445,15 @@ TEST_F(TAdaptiveThrottlerControllerTest, EarlyExpirationStillReleasesCapacityAtD
     const std::vector<TPartitionSample> demand{Sample()};
     auto timeout = TDuration::MilliSeconds(200);
     SetLeaseTimeout(timeout);
-    ASSERT_DOUBLE_EQ(Request("worker", 1, demand).Rate, 120);
+    ASSERT_DOUBLE_EQ(RequestRate("worker", 1, demand), 120);
     auto expire = TAdaptiveThrottlerControllerTestPeer::CaptureLeaseExpiration(Controller_, "input", "worker");
     expire();
     ResumeCallbacks();
     SetLeaseTimeout(TDuration::Seconds(30));
-    EXPECT_DOUBLE_EQ(Request("newcomer", 1, demand).Rate, 0);
+    EXPECT_DOUBLE_EQ(RequestRate("newcomer", 1, demand), 0);
     WaitFor(TDelayedExecutor::MakeDelayed(timeout * 2))
         .ThrowOnError();
-    EXPECT_DOUBLE_EQ(Request("newcomer", 2, demand).Rate, 120);
+    EXPECT_DOUBLE_EQ(RequestRate("newcomer", 2, demand), 120);
 }
 
 TEST_F(TAdaptiveThrottlerControllerTest, RemovedThrottlerCallbackPreservesNewThrottler)
@@ -456,16 +461,16 @@ TEST_F(TAdaptiveThrottlerControllerTest, RemovedThrottlerCallbackPreservesNewThr
     const std::vector<TPartitionSample> demand{Sample()};
     auto timeout = TDuration::MilliSeconds(50);
     SetLeaseTimeout(timeout);
-    EXPECT_DOUBLE_EQ(Request("worker", 1, demand).Rate, 120);
+    EXPECT_DOUBLE_EQ(RequestRate("worker", 1, demand), 120);
     WaitFor(TDelayedExecutor::MakeDelayed(timeout * 2))
         .ThrowOnError();
     Controller_->Reconfigure({});
     Controller_->Reconfigure({{"input", Spec_}});
     EXPECT_TRUE(Request("worker", 1, demand).HandshakeRequired);
     Handshake("worker");
-    EXPECT_DOUBLE_EQ(Request("worker", 1, demand).Rate, 120);
+    EXPECT_DOUBLE_EQ(RequestRate("worker", 1, demand), 120);
     ResumeCallbacks();
-    EXPECT_DOUBLE_EQ(Request("newcomer", 1, demand).Rate, 0);
+    EXPECT_DOUBLE_EQ(RequestRate("newcomer", 1, demand), 0);
 }
 
 TEST_F(TAdaptiveThrottlerControllerTest, InvalidReportsPreserveTheLastObservation)
@@ -476,8 +481,20 @@ TEST_F(TAdaptiveThrottlerControllerTest, InvalidReportsPreserveTheLastObservatio
     EXPECT_FALSE(TryRequest("first", 2, {Sample(123, -1)}).IsOK());
     EXPECT_FALSE(TryRequest("", 1, demand).IsOK());
     EXPECT_FALSE(TryRequest("invalid", 0, demand).IsOK());
-    EXPECT_DOUBLE_EQ(Request("second", 1, demand).Rate, 0);
-    EXPECT_DOUBLE_EQ(Request("first", 2, demand).Rate, 60);
+    EXPECT_DOUBLE_EQ(RequestRate("second", 1, demand), 0);
+    EXPECT_DOUBLE_EQ(RequestRate("first", 2, demand), 60);
+}
+
+TEST_F(TAdaptiveThrottlerControllerTest, UnlimitedLeaseDoesNotChangeTheRestoredBudget)
+{
+    auto unlimited = CloneYsonStruct(Spec_);
+    unlimited->Limit.reset();
+    Controller_->Reconfigure({{"input", unlimited}});
+    EXPECT_EQ(Request("old", 1, {Sample()}).Rate, std::nullopt);
+
+    Controller_->Reconfigure({{"input", Spec_}});
+    EXPECT_DOUBLE_EQ(RequestRate("active", 1, {Sample()}), 120);
+    EXPECT_DOUBLE_EQ(RequestRate("newcomer", 1, {Sample()}), 0);
 }
 
 TEST_F(TAdaptiveThrottlerControllerTest, UsesZeroAndFractionalLimitsImmediately)
@@ -488,16 +505,16 @@ TEST_F(TAdaptiveThrottlerControllerTest, UsesZeroAndFractionalLimitsImmediately)
     spec->Limit = 0;
     Controller_->Reconfigure({{"input", spec}});
     auto paused = Request("second", 1, demand);
-    EXPECT_DOUBLE_EQ(paused.Rate, 0);
+    EXPECT_DOUBLE_EQ(paused.Rate.value(), 0);
     EXPECT_TRUE(paused.ClassWeights.empty());
 
     spec = CloneYsonStruct(spec);
     spec->Limit = 0.5;
     Controller_->Reconfigure({{"input", spec}});
-    EXPECT_DOUBLE_EQ(Request("second", 2, demand).Rate, 0);
+    EXPECT_DOUBLE_EQ(RequestRate("second", 2, demand), 0);
     auto decrease = Request("first", 2, demand);
-    EXPECT_DOUBLE_EQ(decrease.Rate, 0.25);
-    EXPECT_DOUBLE_EQ(Request("second", 3, demand).Rate, 0.25);
+    EXPECT_DOUBLE_EQ(decrease.Rate.value(), 0.25);
+    EXPECT_DOUBLE_EQ(RequestRate("second", 3, demand), 0.25);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

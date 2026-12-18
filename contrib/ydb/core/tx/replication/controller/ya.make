@@ -1,0 +1,100 @@
+YQL_LIBRARY()
+
+PEERDIR(
+    contrib/libs/zstd
+    contrib/ydb/core/backup/common
+    contrib/ydb/core/base
+    contrib/ydb/core/discovery
+    contrib/ydb/core/engine/minikql
+    contrib/ydb/core/kqp/common/events
+    contrib/ydb/services/scheme_secret
+    contrib/ydb/core/persqueue/public/schema
+    contrib/ydb/core/protos
+    contrib/ydb/core/tablet
+    contrib/ydb/core/tablet_flat
+    contrib/ydb/core/tx/replication/common
+    contrib/ydb/core/tx/replication/controller/protos
+    contrib/ydb/core/tx/replication/ydb_proxy
+    contrib/ydb/core/tx/replication/ydb_proxy/local_proxy
+    contrib/ydb/core/tx/scheme_board
+    contrib/ydb/core/tx/tx_allocator_client
+    contrib/ydb/core/util
+    contrib/ydb/core/ydb_convert
+    contrib/ydb/library/naming_conventions
+    contrib/ydb/public/api/protos
+    contrib/ydb/public/sdk/cpp/src/client/proto
+    contrib/ydb/services/metadata
+    yql/essentials/public/issue
+    library/cpp/json
+    library/cpp/html/pcdata
+    library/cpp/string_utils/url
+)
+
+SRCS(
+    allocated_tx_ids.cpp
+    controller.cpp
+    dst_alterer.cpp
+    dst_creator.cpp
+    dst_remover.cpp
+    event_util.cpp
+    global_write_txs.cpp
+    lag_provider.cpp
+    logging.cpp
+    monitoring.cpp
+    nodes_manager.cpp
+    partition_split_merge_transitions.cpp
+    private_events.cpp
+    replication.cpp
+    resource_id_resolver.cpp
+    dst_schema_changer.cpp
+    secret_resolver.cpp
+    session_info.cpp
+    stream_consumer_remover.cpp
+    stream_creator.cpp
+    stream_remover.cpp
+    sys_params.cpp
+    target_base.cpp
+    target_discoverer.cpp
+    target_table.cpp
+    target_topic.cpp
+    target_transfer.cpp
+    target_with_stream.cpp
+    topic_mirror.cpp
+    tx_assign_tx_id.cpp
+    tx_alter_dst_result.cpp
+    tx_alter_replication.cpp
+    tx_assign_stream_name.cpp
+    tx_create_dst_result.cpp
+    tx_create_replication.cpp
+    tx_create_stream_result.cpp
+    tx_describe_replication.cpp
+    tx_discovery_targets_result.cpp
+    tx_drop_dst_result.cpp
+    tx_drop_replication.cpp
+    tx_drop_stream_result.cpp
+    tx_heartbeat.cpp
+    tx_index_build.cpp
+    tx_init.cpp
+    tx_schema_change.cpp
+    tx_init_schema.cpp
+    tx_resolve_resource_id_result.cpp
+    tx_resolve_secret_result.cpp
+    tx_run_worker.cpp
+    tx_worker_error.cpp
+    tx_source_offset_report.cpp
+    worker_lag_expiry_queue.cpp
+)
+
+GENERATE_ENUM_SERIALIZATION(replication.h)
+
+END()
+
+RECURSE_FOR_TESTS(
+    ut_assign_tx_id
+    ut_dst_creator
+    ut_replication
+    ut_schema_change
+    ut_stream_creator
+    ut_target_discoverer
+    ut_worker_lifecycle
+)

@@ -79,6 +79,7 @@
 #include <yt/yt/library/program/config.h>
 #include <yt/yt/library/program/helpers.h>
 
+#include <yt/cpp/mapreduce/interface/config.h>
 #include <yt/cpp/mapreduce/interface/logging/logger.h>
 
 #include <yt/yt/core/misc/fs.h>
@@ -770,6 +771,10 @@ public:
         program->SetOperationId(ToString(queryId));
         program->SetOperationUrl(sqlSettings.DefaultCluster);
         program->SetAuthenticatedUser(userContext.User);
+        program->SetIsAgent(userContext.IsAgent());
+        if (auto owner = userContext.GetAgentOwner()) {
+            program->SetAgentOwner(*owner);
+        }
 
         auto settingsMap = NodeFromYsonString(settings.ToString()).AsMap();
         if (auto parameters = settingsMap.FindPtr("declared_parameters")) {

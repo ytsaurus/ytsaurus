@@ -208,6 +208,17 @@ message TYavConfig {
     optional TTime CacheTtl = 3;
 }
 
+message TXivaConfig {
+    optional string Url = 1;
+    optional uint32 RequestTimeoutMs = 2 [default = 5000];
+    optional string Service = 3;
+    optional uint32 MessageTtlSeconds = 4 [default = 300];
+    optional uint32 Port = 5 [default = 32380];
+    // Zero disables subscription renewal and completion checks.
+    optional uint32 WatchdogIntervalSeconds = 6 [default = 30];
+    optional uint32 ClientThreads = 7 [default = 1];
+}
+
 message TFTSConfig {
     repeated string IndexedRobot = 1;
     repeated string UnindexedUser = 2;
@@ -331,6 +342,7 @@ message TApiConfig {
     optional TTvmConfig DelegationTvm = 17;
     optional TQtRunnerConfig QtRunner = 18;
     optional TKikimrMvpConfig KikimrMvp = 19;
+    optional TXivaConfig Xiva = 20;
 
     // misc options
     optional string SystemYqlUsername = 100;

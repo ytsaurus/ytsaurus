@@ -28,13 +28,19 @@ public:
             [this] {
                 return MakeHolder<NCommon::TProviderConfigurationTransformer>(
                     State_->Configuration, *State_->Types,
-                    TString(YtflowProviderName), THashSet<TStringBuf> {TCoConfigure::CallableName()}
+                    TString(YtflowProviderName), THashSet<TStringBuf> {
+                        TCoConfigure::CallableName(),
+                        TYtflowConfigure::CallableName(),
+                    }
                 );
             })
         , TypeAnnotationTransformer_(
             [this] {
                 return CreateYtflowDataSourceTypeAnnotationTransformer(State_);
             })
+        , EpochsTransformer_([this] {
+            return CreateYtflowEpochTransformer(State_);
+        })
         , ConstraintTransformer_(
             [this] {
                 return CreateYtflowDataSourceConstraintTransformer(State_);
@@ -121,6 +127,43 @@ public:
         return *ConstraintTransformer_;
     }
 
+    IGraphTransformer& GetEpochsTransformer() override {
+        return *EpochsTransformer_;
+    }
+
+    void RegisterWorldArg(const TExprNode::TPtr& arg, const TExprNode::TPtr& world) override {
+        State_->Configuration->CopyNodeVer(*world, *arg);
+    }
+
+    void EnterEvaluation(ui64 id) override {
+        YQL_ENSURE(EvaluationStates_.emplace(id, State_->Configuration->GetState()).second);
+    }
+
+    void LeaveEvaluation(ui64 id) override {
+        auto it = EvaluationStates_.find(id);
+        YQL_ENSURE(it != EvaluationStates_.end());
+        State_->Configuration->RestoreState(std::move(it->second));
+        EvaluationStates_.erase(it);
+    }
+
+    void GetRequiredChildren(const TExprNode& node, TExprNode::TListType& children) override {
+        if (TYtflowConfigure::Match(&node)) {
+            children.push_back(node.HeadPtr());
+        }
+    }
+
+    bool GetDependencies(const TExprNode& node, TExprNode::TListType& children, bool /*compact*/) override {
+        if (TYtflowConfigure::Match(&node)) {
+            children.push_back(node.HeadPtr());
+        }
+        return false;
+    }
+
+    void Reset() override {
+        TDataProviderBase::Reset();
+        EvaluationStates_.clear();
+    }
+
     bool CanExecute(const TExprNode& node) override {
         return ExecTransformer_->CanExec(node);
     }
@@ -134,8 +177,10 @@ private:
 
     TLazyInitHolder<IGraphTransformer> ConfigurationTransformer_;
     TLazyInitHolder<TVisitorTransformerBase> TypeAnnotationTransformer_;
+    TLazyInitHolder<IGraphTransformer> EpochsTransformer_;
     TLazyInitHolder<IGraphTransformer> ConstraintTransformer_;
     TLazyInitHolder<TExecTransformerBase> ExecTransformer_;
+    THashMap<ui64, TYtflowConfiguration::TState> EvaluationStates_;
 };
 
 TIntrusivePtr<IDataProvider> CreateYtflowDataSource(TYtflowState::TPtr state) {

@@ -7,9 +7,15 @@
 #include "table_functions.h"
 #include "yt_database_base.h"
 
+#include <yt/yt/core/actions/bind.h>
+#include <yt/yt/core/actions/future.h>
+#include <yt/yt/core/actions/invoker.h>
+
 #include <yt/yt/core/concurrency/delayed_executor.h>
+#include <yt/yt/core/concurrency/scheduler_api.h>
 
 #include <yt/yt/core/misc/error.h>
+#include <yt/yt/core/misc/finally.h>
 
 #include <yt/yt/core/profiling/timing.h>
 
@@ -68,6 +74,7 @@
 #include <cppkafka/consumer.h>
 #include <cppkafka/message.h>
 #include <cppkafka/metadata.h>
+#include <cppkafka/producer.h>
 #include <cppkafka/queue.h>
 #include <cppkafka/topic.h>
 
@@ -88,6 +95,9 @@
 #include <filesystem>
 #include <iterator>
 #include <limits>
+#include <list>
+#include <mutex>
+#include <span>
 #include <string_view>
 #include <tuple>
 #include <utility>
@@ -147,18 +157,12 @@ bool UsesSasl(std::string_view securityProtocol)
     return securityProtocol == "SASL_SSL" || securityProtocol == "SASL_PLAINTEXT";
 }
 
-std::shared_ptr<cppkafka::Consumer> CreateBrokerConsumer(const TBrokerTopicConfiguration& topic)
+cppkafka::Configuration CreateBrokerConnectionSettings(const TBrokerTopicConfiguration& topic)
 {
     cppkafka::Configuration settings{
         {"bootstrap.servers", topic.Brokers},
         {"security.protocol", topic.SecurityProtocol},
         {"client.id", "chyt-broker"},
-        {"group.id", topic.GroupName},
-        {"check.crcs", false},
-        {"enable.auto.commit", false},
-        {"enable.auto.offset.store", false},
-        {"enable.partition.eof", true},
-        {"auto.offset.reset", "error"},
         {"allow.auto.create.topics", false},
     };
     if (topic.SecurityProtocol == "SSL" || topic.SecurityProtocol == "SASL_SSL") {
@@ -182,6 +186,21 @@ std::shared_ptr<cppkafka::Consumer> CreateBrokerConsumer(const TBrokerTopicConfi
         settings.set("sasl.username", topic.Collection->get<std::string>("kafka.sasl_username"));
         settings.set("sasl.password", password);
     }
+    return settings;
+}
+
+std::shared_ptr<cppkafka::Consumer> CreateBrokerConsumer(const TBrokerTopicConfiguration& topic)
+{
+    auto settings = CreateBrokerConnectionSettings(topic);
+    settings.set({
+        {"group.id", topic.GroupName},
+        {"check.crcs", false},
+        {"enable.auto.commit", false},
+        {"enable.auto.offset.store", false},
+        {"enable.partition.eof", true},
+        {"isolation.level", "read_committed"},
+        {"auto.offset.reset", "error"},
+    });
     auto consumer = std::make_shared<cppkafka::Consumer>(std::move(settings));
     // Manual partition assignment only needs cppkafka's explicit close.
     consumer->set_destroy_flags(RD_KAFKA_DESTROY_F_NO_CONSUMER_CLOSE);
@@ -236,6 +255,208 @@ std::vector<TBrokerReadRange> GetBrokerSnapshot(
     std::ranges::sort(result, {}, &TBrokerReadRange::PartitionIndex);
     return result;
 }
+
+class TBrokerMetadataRequest
+{
+public:
+    TBrokerMetadataRequest(std::shared_ptr<cppkafka::Producer> client, std::string topic, TDuration timeout)
+        : Client_(std::move(client))
+        , Topic_(std::move(topic))
+        , Timeout_(timeout)
+    { }
+
+    std::optional<std::string> FetchTopicId() const
+    {
+        auto [event, description] = DescribeTopic();
+        return GetTopicId(description);
+    }
+
+    TBrokerTopicSnapshot FetchSnapshot() const
+    {
+        auto [event, description] = DescribeTopic();
+        TBrokerTopicSnapshot snapshot;
+        snapshot.TopicId = GetTopicId(description);
+
+        size_t partitionCount = 0;
+        auto* partitions = rd_kafka_TopicDescription_partitions(description, &partitionCount);
+        if (!partitionCount) {
+            return snapshot;
+        }
+
+        auto& ranges = snapshot.Ranges;
+        ranges.reserve(partitionCount);
+        for (const auto* partition : std::span(partitions, partitionCount)) {
+            ranges.push_back({
+                .PartitionIndex = rd_kafka_TopicPartitionInfo_partition(partition),
+                .StartOffset = -1,
+                .EndOffset = -1,
+            });
+        }
+        std::ranges::sort(ranges, {}, &TBrokerReadRange::PartitionIndex);
+
+        // Retention can advance the earliest offset between requests.
+        auto firstOffsets = RequestOffsets(ranges, RD_KAFKA_OFFSET_SPEC_EARLIEST);
+        ReadOffsets(firstOffsets, &ranges, &TBrokerReadRange::StartOffset);
+        auto endOffsets = RequestOffsets(ranges, RD_KAFKA_OFFSET_SPEC_LATEST);
+        ReadOffsets(endOffsets, &ranges, &TBrokerReadRange::EndOffset);
+        for (const auto& range : ranges) {
+            THROW_ERROR_EXCEPTION_IF(range.StartOffset < 0 || range.EndOffset < range.StartOffset,
+                "Invalid broker offsets [%v, %v) for topic %Qv partition %v",
+                range.StartOffset,
+                range.EndOffset,
+                Topic_,
+                range.PartitionIndex);
+        }
+
+        auto topicId = FetchTopicId();
+        THROW_ERROR_EXCEPTION_IF(topicId != snapshot.TopicId,
+            "ID of broker topic %Qv changed while fetching offsets",
+            Topic_)
+            .With("expected_topic_id", snapshot.TopicId)
+            .With("actual_topic_id", topicId);
+
+        return snapshot;
+    }
+
+private:
+    using TEventPtr = std::unique_ptr<rd_kafka_event_t, decltype(&rd_kafka_event_destroy)>;
+    using TOptionsPtr = std::unique_ptr<rd_kafka_AdminOptions_t, decltype(&rd_kafka_AdminOptions_destroy)>;
+
+    struct TDescription
+    {
+        TEventPtr Event;
+        const rd_kafka_TopicDescription_t* Description = nullptr;
+    };
+
+    const std::shared_ptr<cppkafka::Producer> Client_;
+    const std::string Topic_;
+    const TDuration Timeout_;
+    const NProfiling::TWallTimer Timer_;
+
+    int GetRemainingTimeout() const
+    {
+        auto remaining = Timeout_ - Timer_.GetElapsedTime();
+        THROW_ERROR_EXCEPTION_IF(remaining == TDuration::Zero(),
+            "Timed out fetching metadata and offsets for broker topic %Qv",
+            Topic_);
+        // librdkafka limits Admin request timeouts to one hour.
+        return static_cast<int>(ToKafkaTimeout(std::min(remaining, TDuration::Hours(1))).count());
+    }
+
+    TOptionsPtr CreateOptions(rd_kafka_admin_op_t operation) const
+    {
+        TOptionsPtr options(
+            rd_kafka_AdminOptions_new(Client_->get_handle(), operation),
+            rd_kafka_AdminOptions_destroy);
+        auto error = rd_kafka_AdminOptions_set_request_timeout(
+            options.get(),
+            GetRemainingTimeout(),
+            /*errstr*/ nullptr,
+            /*errstr_size*/ 0);
+        ValidateBrokerError(error, Topic_);
+        return options;
+    }
+
+    TEventPtr Poll(const cppkafka::Queue& queue) const
+    {
+        TEventPtr event(
+            rd_kafka_queue_poll(queue.get_handle(), GetRemainingTimeout()),
+            rd_kafka_event_destroy);
+        THROW_ERROR_EXCEPTION_IF(!event,
+            "Timed out fetching metadata and offsets for broker topic %Qv",
+            Topic_);
+        ValidateBrokerError(rd_kafka_event_error(event.get()), Topic_);
+        return event;
+    }
+
+    TDescription DescribeTopic() const
+    {
+        auto* handle = Client_->get_handle();
+        auto queue = cppkafka::Queue(rd_kafka_queue_new(handle));
+        const char* name = Topic_.c_str();
+        auto topics = std::unique_ptr<rd_kafka_TopicCollection_t, decltype(&rd_kafka_TopicCollection_destroy)>(
+            rd_kafka_TopicCollection_of_topic_names(&name, /*topics_cnt*/ 1),
+            rd_kafka_TopicCollection_destroy);
+        auto options = CreateOptions(RD_KAFKA_ADMIN_OP_DESCRIBETOPICS);
+        rd_kafka_DescribeTopics(handle, topics.get(), options.get(), queue.get_handle());
+        auto event = Poll(queue);
+        auto* result = rd_kafka_event_DescribeTopics_result(event.get());
+        THROW_ERROR_EXCEPTION_IF(!result, "Missing metadata result for broker topic %Qv", Topic_);
+
+        size_t count = 0;
+        auto* descriptions = rd_kafka_DescribeTopics_result_topics(result, &count);
+        THROW_ERROR_EXCEPTION_IF(count != 1, "Missing metadata for broker topic %Qv", Topic_);
+        if (auto* error = rd_kafka_TopicDescription_error(descriptions[0])) {
+            ValidateBrokerError(rd_kafka_error_code(error), Topic_);
+        }
+
+        return {
+            .Event = std::move(event),
+            .Description = descriptions[0],
+        };
+    }
+
+    std::optional<std::string> GetTopicId(const rd_kafka_TopicDescription_t* description) const
+    {
+        auto* id = rd_kafka_TopicDescription_topic_id(description);
+        if (!rd_kafka_Uuid_most_significant_bits(id) && !rd_kafka_Uuid_least_significant_bits(id)) {
+            return std::nullopt;
+        }
+        auto* encodedId = rd_kafka_Uuid_base64str(id);
+        THROW_ERROR_EXCEPTION_IF(!encodedId, "Cannot encode ID of broker topic %Qv", Topic_);
+        return encodedId;
+    }
+
+    cppkafka::Queue RequestOffsets(
+        std::span<const TBrokerReadRange> ranges,
+        rd_kafka_OffsetSpec_t offsetSpec) const
+    {
+        auto request = std::unique_ptr<rd_kafka_topic_partition_list_t, decltype(&rd_kafka_topic_partition_list_destroy)>(
+            rd_kafka_topic_partition_list_new(ranges.size()),
+            rd_kafka_topic_partition_list_destroy);
+        for (const auto& range : ranges) {
+            rd_kafka_topic_partition_list_add(request.get(), Topic_.c_str(), range.PartitionIndex)->offset = offsetSpec;
+        }
+
+        auto* handle = Client_->get_handle();
+        auto queue = cppkafka::Queue(rd_kafka_queue_new(handle));
+        auto options = CreateOptions(RD_KAFKA_ADMIN_OP_LISTOFFSETS);
+        auto error = std::unique_ptr<rd_kafka_error_t, decltype(&rd_kafka_error_destroy)>(
+            rd_kafka_AdminOptions_set_isolation_level(options.get(), RD_KAFKA_ISOLATION_LEVEL_READ_COMMITTED),
+            rd_kafka_error_destroy);
+        if (error) {
+            ValidateBrokerError(rd_kafka_error_code(error.get()), Topic_);
+        }
+        rd_kafka_ListOffsets(handle, request.get(), options.get(), queue.get_handle());
+        return queue;
+    }
+
+    void ReadOffsets(
+        const cppkafka::Queue& queue,
+        std::vector<TBrokerReadRange>* ranges,
+        i64 TBrokerReadRange::*member) const
+    {
+        auto event = Poll(queue);
+        auto* offsets = rd_kafka_event_ListOffsets_result(event.get());
+        THROW_ERROR_EXCEPTION_IF(!offsets, "Missing offsets result for broker topic %Qv", Topic_);
+        size_t count = 0;
+        auto* infos = rd_kafka_ListOffsets_result_infos(offsets, &count);
+        for (const auto* info : std::span(infos, count)) {
+            auto* partition = rd_kafka_ListOffsetsResultInfo_topic_partition(info);
+            ValidateBrokerError(partition->err, Topic_);
+            auto it = std::ranges::lower_bound(
+                *ranges,
+                partition->partition,
+                std::ranges::less{},
+                &TBrokerReadRange::PartitionIndex);
+            THROW_ERROR_EXCEPTION_IF(it == ranges->end() || it->PartitionIndex != partition->partition,
+                "Unexpected partition %v in broker topic %Qv",
+                partition->partition,
+                Topic_);
+            (*it).*member = partition->offset;
+        }
+    }
+};
 
 std::string GetBrokerPayloadCodec(const cppkafka::Message& message)
 {
@@ -630,11 +851,16 @@ std::string ComputeBrokerSourceIdentity(const TBrokerTopicConfiguration& topic)
     auto user = topic.Collection && UsesSasl(topic.SecurityProtocol)
         ? topic.Collection->getOrDefault<std::string>("kafka.sasl_username", "")
         : "";
-    return Format("%Qv/%Qv/%Qv/%Qv",
+    auto identity = Format("%Qv/%Qv/%Qv/%Qv",
         topic.SecurityProtocol,
         JoinSeq(",", brokers),
         user,
         topic.Topic);
+    if (const auto& payload = topic.PayloadFormat) {
+        auto codec = payload->FixedCompression ? DB::toContentEncodingName(*payload->FixedCompression) : "auto";
+        identity += Format("/%Qv/%Qv/%Qv", payload->Format, payload->Schema, codec);
+    }
+    return identity;
 }
 
 class TStorageBrokerTopic
@@ -670,6 +896,11 @@ public:
         return BrokerTopicEngineName;
     }
 
+    const TBrokerTopicConfiguration& GetConfigurationOrThrow() const
+    {
+        return Topic_.ValueOrThrow();
+    }
+
     std::optional<TPersistedBrokerTableSource> TryGetPersistedSource() const
     {
         if (!ObjectId_) {
@@ -677,7 +908,7 @@ public:
         }
         return TPersistedBrokerTableSource{
             .ObjectId = ObjectId_,
-            .SourceIdentity = ComputeBrokerSourceIdentity(Topic_.ValueOrThrow()),
+            .SourceIdentity = ComputeBrokerSourceIdentity(GetConfigurationOrThrow()),
         };
     }
 
@@ -690,7 +921,7 @@ public:
         size_t maxBlockSize,
         size_t /*numStreams*/) override
     {
-        const auto& topic = Topic_.ValueOrThrow();
+        const auto& topic = GetConfigurationOrThrow();
         snapshot->check(columnNames);
         auto header = snapshot->getSampleBlockForColumns(columnNames);
         auto decoder = CreateDecoder(topic.PayloadFormat, header, snapshot, context, maxBlockSize);
@@ -1115,6 +1346,152 @@ DB::ASTPtr BuildBrokerTopicRangeTableFunction(
         TBrokerTopicRangeTableFunction::name,
         std::make_shared<DB::ASTTableIdentifier>(storageId),
         std::make_shared<DB::ASTLiteral>(std::move(serializedRange)));
+}
+
+class TBrokerMetadataFetcher::TImpl
+{
+public:
+    TBrokerMetadataRequest CreateRequest(const DB::StoragePtr& storage, TDuration timeout)
+    {
+        NProfiling::TWallTimer timer;
+        const auto* brokerStorage = dynamic_cast<const TStorageBrokerTopic*>(storage.get());
+        THROW_ERROR_EXCEPTION_IF(!brokerStorage, "Broker metadata requires a BrokerTopic table");
+        const auto& topic = brokerStorage->GetConfigurationOrThrow();
+        auto client = GetOrCreateClient(topic, timeout - timer.GetElapsedTime());
+        return TBrokerMetadataRequest(std::move(client), topic.Topic, timeout - timer.GetElapsedTime());
+    }
+
+private:
+    struct TClientKey
+    {
+        DB::NamedCollectionPtr Collection;
+        std::string Brokers;
+        std::string SecurityProtocol;
+        std::string PasswordEnvironmentVariable;
+
+        bool operator==(const TClientKey&) const = default;
+    };
+
+    using TProducerPtr = std::shared_ptr<cppkafka::Producer>;
+
+    struct TClient
+    {
+        TClientKey Key;
+        TProducerPtr Producer;
+    };
+
+    struct TPendingClient
+    {
+        TClientKey Key;
+        TFuture<TProducerPtr> Future;
+    };
+
+    static constexpr int MaxClientCount = 16;
+
+    std::mutex Mutex_;
+    std::list<TClient> Clients_;
+    std::list<TPendingClient> PendingClients_;
+
+    TProducerPtr FindClientLocked(const TClientKey& key)
+    {
+        auto it = std::ranges::find(Clients_, key, &TClient::Key);
+        if (it == Clients_.end()) {
+            return {};
+        }
+        Clients_.splice(Clients_.begin(), Clients_, it);
+        return it->Producer;
+    }
+
+    TProducerPtr GetOrCreateClient(const TBrokerTopicConfiguration& topic, TDuration timeout)
+    {
+        TClientKey key{
+            .Collection = topic.Collection,
+            .Brokers = topic.Brokers,
+            .SecurityProtocol = topic.SecurityProtocol,
+            .PasswordEnvironmentVariable = topic.PasswordEnvironmentVariable,
+        };
+        TPromise<TProducerPtr> promise;
+        TFuture<TProducerPtr> future;
+        std::list<TPendingClient>::iterator pendingClientIt;
+        {
+            auto guard = std::lock_guard(Mutex_);
+            if (auto client = FindClientLocked(key)) {
+                return client;
+            }
+
+            pendingClientIt = std::ranges::find(PendingClients_, key, &TPendingClient::Key);
+            if (pendingClientIt != PendingClients_.end()) {
+                future = pendingClientIt->Future;
+            } else {
+                promise = NewPromise<TProducerPtr>();
+                pendingClientIt = PendingClients_.insert(PendingClients_.end(), {
+                    .Key = key,
+                    .Future = promise.ToFuture(),
+                });
+            }
+        }
+        if (future) {
+            return NConcurrency::WaitFor(future.ToUncancelable().WithTimeout(timeout))
+                .ValueOrThrow();
+        }
+
+        auto removePendingClient = Finally([&] {
+            auto guard = std::lock_guard(Mutex_);
+            PendingClients_.erase(pendingClientIt);
+        });
+        try {
+            auto client = std::make_shared<cppkafka::Producer>(CreateBrokerConnectionSettings(topic));
+            // Admin requests never poll the main queue, where connection errors accumulate.
+            auto background = cppkafka::Queue(rd_kafka_queue_get_background(client->get_handle()));
+            THROW_ERROR_EXCEPTION_IF(!background, "Cannot start background queue for broker topic %Qv", topic.Topic);
+            cppkafka::Queue(rd_kafka_queue_get_main(client->get_handle())).forward_to_queue(background);
+
+            // Closing a client joins its worker threads.
+            TProducerPtr evicted;
+            {
+                auto guard = std::lock_guard(Mutex_);
+                Clients_.push_front({
+                    .Key = std::move(key),
+                    .Producer = client,
+                });
+                if (std::ssize(Clients_) > MaxClientCount) {
+                    evicted = std::move(Clients_.back().Producer);
+                    Clients_.pop_back();
+                }
+            }
+            promise.Set(client);
+            return client;
+        } catch (const std::exception& ex) {
+            promise.Set(TError(ex));
+            throw;
+        }
+    }
+};
+
+TBrokerMetadataFetcher::TBrokerMetadataFetcher(IInvokerPtr invoker, TDuration timeout)
+    : Invoker_(std::move(invoker))
+    , Timeout_(timeout)
+    , Impl_(std::make_unique<TImpl>())
+{ }
+
+TBrokerMetadataFetcher::~TBrokerMetadataFetcher() = default;
+
+TFuture<TBrokerTopicSnapshot> TBrokerMetadataFetcher::FetchSnapshot(const DB::StoragePtr& storage)
+{
+    return BIND([this, this_ = MakeStrong(this), storage] {
+        return Impl_->CreateRequest(storage, Timeout_).FetchSnapshot();
+    })
+        .AsyncVia(Invoker_)
+        .Run();
+}
+
+TFuture<std::optional<std::string>> TBrokerMetadataFetcher::FetchTopicId(const DB::StoragePtr& storage)
+{
+    return BIND([this, this_ = MakeStrong(this), storage] {
+        return Impl_->CreateRequest(storage, Timeout_).FetchTopicId();
+    })
+        .AsyncVia(Invoker_)
+        .Run();
 }
 
 DB::StoragePtr CreateStorageBrokerTable(

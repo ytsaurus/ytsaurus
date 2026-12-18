@@ -73,7 +73,7 @@ TCellId TDownedCellTracker::ChooseOne(const std::vector<TCellId>& candidates, TI
                 notBannedCandidates.push_back(candidateCellId);
             } else if (notBannedCandidates.empty()) {
                 auto expirationInstant = it->second->first;
-                if (expirationInstant < firstToExpireCandidateExpiration) {
+                if (expirationInstant < firstToExpireCandidateExpiration || firstToExpireCandidate == NullCellId) {
                     firstToExpireCandidate = candidateCellId;
                     firstToExpireCandidateExpiration = expirationInstant;
                 }
@@ -100,15 +100,16 @@ void TDownedCellTracker::Update(
 
     for (const auto& id : toRemove) {
         if (auto it = DownedCellIds_.find(id); it != DownedCellIds_.end()) {
-            ExpirationList_.erase(it->second);
+            GetExpirationList(id).erase(it->second);
             DownedCellIds_.erase(it);
         }
     }
 
     for (const auto& id : toAdd) {
-        if (auto [downedCellIdsIt, inserted] = DownedCellIds_.try_emplace(id, ExpirationList_.end()); inserted) {
-            auto it = ExpirationList_.emplace(
-                ExpirationList_.end(),
+        auto& expirationList = GetExpirationList(id);
+        if (auto [downedCellIdsIt, inserted] = DownedCellIds_.try_emplace(id, expirationList.end()); inserted) {
+            auto it = expirationList.emplace(
+                expirationList.end(),
                 GetExpirationTime(id, now),
                 id);
             downedCellIdsIt->second = it;
@@ -118,7 +119,7 @@ void TDownedCellTracker::Update(
     GuardedExpire(now, guard);
 }
 
-bool TDownedCellTracker::GuardedExpire(TInstant now, const TGuard<TSpinLock>& /*guard*/)
+bool TDownedCellTracker::GuardedExpire(TInstant now, const TGuard<TSpinLock>& guard)
 {
     YT_VERIFY(SpinLock_.IsLocked());
 
@@ -126,16 +127,32 @@ bool TDownedCellTracker::GuardedExpire(TInstant now, const TGuard<TSpinLock>& /*
         return true;
     }
 
-    while (!ExpirationList_.empty() && ExpirationList_.front().first <= now) {
-        DownedCellIds_.erase(ExpirationList_.front().second);
-        ExpirationList_.pop_front();
-    }
+    RemoveExpiredCells(&ChaosCellExpirationList_, now, guard);
+    RemoveExpiredCells(&TabletCellExpirationList_, now, guard);
 
-    if (ExpirationList_.empty()) {
+    if (DownedCellIds_.empty()) {
         IsEmpty_.store(true);
     }
 
     return IsEmpty_.load();
+}
+
+void TDownedCellTracker::RemoveExpiredCells(
+    TExpirationListType* expirationList,
+    TInstant now,
+    const TGuard<TSpinLock>& /*guard*/)
+{
+    YT_VERIFY(SpinLock_.IsLocked());
+
+    while (!expirationList->empty() && expirationList->front().first <= now) {
+        DownedCellIds_.erase(expirationList->front().second);
+        expirationList->pop_front();
+    }
+}
+
+TDownedCellTracker::TExpirationListType& TDownedCellTracker::GetExpirationList(TCellId cellId)
+{
+    return TypeFromId(cellId) == EObjectType::ChaosCell ? ChaosCellExpirationList_ : TabletCellExpirationList_;
 }
 
 TInstant TDownedCellTracker::GetExpirationTime(TCellId cellId, TInstant now) const

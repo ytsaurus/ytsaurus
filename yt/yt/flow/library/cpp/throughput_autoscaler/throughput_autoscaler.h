@@ -99,6 +99,7 @@ private:
         bool WarmupReady = false;
         bool UseRecoveryMeasurement = false;
         TThroughputDemand Demand;
+        std::optional<double> SingleStreamReadRateLimit;
         double PeakSteadyDemand = 0;
     };
 

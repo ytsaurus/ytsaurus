@@ -81,6 +81,7 @@ DOCS_INCLUDE_SOURCES(
     yt/yt/flow/examples/cpp/log_parser/lib/log_line_parser.cpp
     yt/yt/flow/examples/cpp/log_parser/lib/log_parser_process_function.cpp
     yt/yt/flow/examples/cpp/log_parser/lib/log_parser_process_function.h
+    yt/yt/flow/examples/cpp/message_tracing/lib/message_tracing_process_function.cpp
     yt/yt/flow/examples/cpp/proto_parser/lib/proto_parser_function.cpp
     yt/yt/flow/examples/cpp/proto_parser/lib/proto_parser_function.h
     yt/yt/flow/examples/cpp/retryable_async_request/lib/retryable_async_request_functions.cpp

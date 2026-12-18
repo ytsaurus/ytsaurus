@@ -59,6 +59,7 @@ struct IStateHolder
     virtual NYson::TYsonString ToYsonView() const = 0;
 
     virtual TSystemTimestamp GetTimestamp() const = 0;
+    virtual void SetTimestamp(TSystemTimestamp timestamp) = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(IStateHolder);
@@ -168,6 +169,17 @@ public:
             return Get().GetTimestamp();
         } else {
             THROW_ERROR_EXCEPTION("Reading a state timestamp is not supported");
+        }
+    }
+
+    void SetTimestamp(TSystemTimestamp timestamp) override
+    {
+        if constexpr (requires { SetStateTimestamp(Get(), timestamp); }) {
+            SetStateTimestamp(Get(), timestamp);
+        } else if constexpr (requires { Get().SetTimestamp(timestamp); }) {
+            Get().SetTimestamp(timestamp);
+        } else {
+            THROW_ERROR_EXCEPTION("Writing a state timestamp is not supported");
         }
     }
 

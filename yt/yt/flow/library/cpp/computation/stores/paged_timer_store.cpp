@@ -154,6 +154,14 @@ public:
             auto& stream = Streams_[streamId];
             stream.Spec = spec;
             stream.TriggerCondition = std::move(GetOrCrash(triggerConditions, streamId));
+
+            // The in-memory backend also creates a paged store while exporting existing timers.
+            if (Context_->Backend == ETimerStoreBackend::Paged) {
+                auto profiler = Context_->Profiler.WithPrefix("/timer_streams").WithTag("stream_id", streamId.Underlying());
+                stream.RegisteredCountCounter = profiler.Counter("/registered_count");
+                stream.OfferedCountCounter = profiler.Counter("/offered_count");
+                stream.UnregisteredCountCounter = profiler.Counter("/unregistered_count");
+            }
         }
 
         Reconfigure(std::move(dynamicContext));
@@ -293,6 +301,11 @@ public:
             auto& stream = GetStreamOrThrow(timer.StreamId, "register");
             auto inputTimer = New<TInputTimer>(std::move(timer), Context_->KeySchema);
             stream.RegisteredCounter.Inc();
+
+            if (Initialized_) {
+                stream.RegisteredCountCounter.Increment();
+            }
+
             if (!stream.Spec->DeduplicateEqualTimestamps) {
                 candidates.push_back(std::move(inputTimer));
                 continue;
@@ -307,7 +320,7 @@ public:
                 if (DeduplicationReplaces(*timer, found->Timer)) {
                     EvictStoredTimer(*found);
                 } else {
-                    LogDeduplicated(*timer);
+                    OnTimerDeduplicated(*timer);
                     continue;
                 }
             }
@@ -331,6 +344,8 @@ public:
             EraseTimer(location->Family, location->Page, *timer);
             stream.Offered.erase(timer->MessageId);
             stream.ProcessedCounter.Inc();
+            ++stream.PendingUnregisteredCount;
+
             YT_TLOG_DEBUG("MessageLifeCycle.TimerStore: timer was unregistered")
                 .With("MessageId", timer->MessageId)
                 .With("StreamId", timer->StreamId);
@@ -428,6 +443,9 @@ public:
     void Commit() override
     {
         for (auto& [streamId, stream] : Streams_) {
+            stream.UnregisteredCountCounter.Increment(stream.PendingUnregisteredCount);
+            stream.PendingUnregisteredCount = 0;
+
             for (auto& [familyId, family] : stream.Families) {
                 for (auto& [begin, page] : family.Pages) {
                     page.Created = false;
@@ -588,6 +606,11 @@ private:
         TSimpleEmaCounter OfferedCounter;
         TSimpleEmaCounter ProcessedCounter;
 
+        NProfiling::TCounter RegisteredCountCounter;
+        NProfiling::TCounter OfferedCountCounter;
+        NProfiling::TCounter UnregisteredCountCounter;
+        i64 PendingUnregisteredCount = 0;
+
         // Validated on lookup and rebuilt on a miss.
         std::map<TSystemTimestamp, TTimerFamilyId> CanonicalIndex;
     };
@@ -659,6 +682,7 @@ private:
     const NLogging::TLogger Logger;
     const TMetrics Metrics_;
 
+    bool Initialized_ = false;
     bool Draining_ = false;
     i64 ResidentLimit_ = 2000;
     double TimerWriteMultiplier_ = 2.0;
@@ -704,15 +728,17 @@ private:
         if (inserted) {
             candidates->push_back(std::move(timer));
         } else if (beats(*timer, *(*candidates)[it->second])) {
-            LogDeduplicated(*(*candidates)[it->second]);
+            OnTimerDeduplicated(*(*candidates)[it->second]);
             (*candidates)[it->second] = std::move(timer);
         } else {
-            LogDeduplicated(*timer);
+            OnTimerDeduplicated(*timer);
         }
     }
 
-    void LogDeduplicated(const TTimer& timer)
+    void OnTimerDeduplicated(const TTimer& timer)
     {
+        ++GetOrCrash(Streams_, timer.StreamId).PendingUnregisteredCount;
+
         YT_TLOG_DEBUG("MessageLifeCycle.TimerStore: timer was deduplicated")
             .With("MessageId", timer.MessageId)
             .With("StreamId", timer.StreamId);
@@ -760,6 +786,9 @@ private:
         if (Context_->Backend == ETimerStoreBackend::Paged && Context_->TimersTable) {
             ImportTimersIntoPages(Context_, MakeStrong(this));
         }
+
+        Initialized_ = true;
+
         YT_TLOG_DEBUG("Timer store init completed");
     }
 
@@ -843,10 +872,10 @@ private:
             if (inserted) {
                 timers.push_back(std::move(timer));
             } else if (DeduplicationPrefers(timer, timers[it->second])) {
-                LogDeduplicated(timers[it->second]);
+                OnTimerDeduplicated(timers[it->second]);
                 timers[it->second] = std::move(timer);
             } else {
-                LogDeduplicated(timer);
+                OnTimerDeduplicated(timer);
             }
         }
         page->Meta.Flags.DedupSlots = target;
@@ -1522,7 +1551,7 @@ private:
                 if (DeduplicationReplaces(timer, found->Timer)) {
                     EvictStoredTimer(*found);
                 } else {
-                    LogDeduplicated(timer);
+                    OnTimerDeduplicated(timer);
                     continue;
                 }
             }
@@ -1673,6 +1702,8 @@ private:
             stream->Offered.insert(inputTimer->MessageId);
             stream->ReadyByteSize += inputTimer->ByteSize;
             stream->OfferedCounter.Inc();
+            stream->OfferedCountCounter.Increment();
+
             YT_TLOG_DEBUG("MessageLifeCycle.TimerStore: timer was triggered")
                 .With("MessageId", inputTimer->MessageId)
                 .With("StreamId", streamId);
@@ -1706,7 +1737,7 @@ private:
                 kept.push_back(std::move(candidate));
                 continue;
             }
-            LogDeduplicated(candidate.Timer);
+            OnTimerDeduplicated(candidate.Timer);
             EraseTimer(candidate.Family, candidate.Page, candidate.Timer);
         }
         *firing = std::move(kept);
@@ -1840,7 +1871,7 @@ private:
             Deduplicated_.insert(timer.MessageId);
         }
         EraseTimer(&family, page, timer);
-        LogDeduplicated(timer);
+        OnTimerDeduplicated(timer);
     }
 
     //! The page of the family whose interval holds the timestamp, if any.

@@ -42,6 +42,13 @@ struct TStreamUsage
     }
 };
 
+struct TStreamUsageObservation
+{
+    TStreamUsage Usage;
+    i64 MaxInflatedInflightBytes = 0;
+    ui64 UpdateVersion = 0;
+};
+
 struct TStreamUsageSerializer
     : public virtual NYTree::TExternalizedYsonStruct
 {
@@ -87,7 +94,7 @@ struct TInputBufferDiagnostics
 //!   - usage snapshot + peak watermark: written by the owning buffer/store
 //!     (#Update), read by the manager tick; the peak is a destructive read
 //!     with a SINGLE-consumer contract — only the manage tick may call
-//!     #ReadAndResetMaxInflatedInflightBytes.
+//!     #ReadAndResetUsageObservation() or #ReadAndResetMaxInflatedInflightBytes().
 //!   - limit: written by the manager, read by the owner's admission checks.
 //!   - offered rate: written by the input buffer (or the source computation),
 //!     read by the manager tick.
@@ -105,6 +112,13 @@ public:
     //! — sum-as-seq relies on that.
     void Update(const TStreamUsage& usage);
     TStreamUsage Read() const;
+
+    //! Coherent usage and maximum inflated in-flight bytes published by #Update()
+    //! since the last reset. Starting occupancy is excluded unless republished.
+    TStreamUsageObservation ReadAndResetUsageObservation();
+
+    //! Returns whether no #Update() has started since the manager's observation.
+    bool IsUsageObservationCurrent(ui64 updateVersion);
 
     //! Maximum inflated in-flight bytes seen by #Update since the previous call;
     //! captures usage peaks between periodic manager reads.
@@ -145,6 +159,7 @@ public:
     std::optional<TInputBufferDiagnostics> ReadInputBufferDiagnostics() const;
 
 private:
+    std::atomic<ui64> UpdateVersion_{0};
     std::atomic<ui64> CumulativeByteIn_{0};
     std::atomic<ui64> CumulativeByteOut_{0};
     std::atomic<ui64> CumulativeCountIn_{0};
@@ -161,6 +176,14 @@ private:
     std::atomic<bool> DiagnosticsEnabled_ = false;
     YT_DECLARE_SPIN_LOCK(TSpinLock, DiagnosticsLock_);
     std::optional<TInputBufferDiagnostics> InputBufferDiagnostics_;
+
+    friend class TStreamLimitUsageStateTestAccessor;
+
+    void BeginUpdate();
+    void PublishInflightPeak(i64 inflatedInflightBytes, i64 maxSeen);
+    void FinishUpdate(const TStreamUsage& usage);
+    std::optional<ui64> BeginUsageObservation(TStreamUsageObservation* observation) const;
+    bool FinishUsageObservation(TStreamUsageObservation* observation, ui64 version);
 };
 
 DEFINE_REFCOUNTED_TYPE(TStreamLimitUsageState);

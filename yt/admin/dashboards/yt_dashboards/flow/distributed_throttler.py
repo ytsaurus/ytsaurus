@@ -9,59 +9,76 @@ from .common import build_series_sum, create_dashboard
 
 from yt_dashboard_generator.dashboard import Rowset
 from yt_dashboard_generator.backends.monitoring.sensors import MonitoringExpr
-from yt_dashboard_generator.sensor import EmptyCell
+from yt_dashboard_generator.sensor import EmptyCell, MultiSensor
 
 
-# Server-side sensors live under /distributed_throttler on the controller,
-# tagged with throttler_id. The underlying TThroughputThrottler emits
-# /value, /released, /queue_size, /wait_time, /limit.
-def build_throttler_server():
+def build_throttler_overview():
+    def worker_total(sensor):
+        return MonitoringExpr(FlowWorker("yt.flow.worker.computation.throttlers." + sensor)).aggr("computation_id")
+
     return (
         Rowset()
         .all("throttler_id")
         .aggr("host")
+        .stack(False)
         .row()
         .cell(
-            "Global quota granted (server view)",
-            MonitoringExpr(FlowController("yt.flow.controller.distributed_throttler.value.rate"))
-            .alias("{{throttler_id}}")
+            "Global quota allocation and consumption",
+            MultiSensor(
+                MonitoringExpr(FlowController("yt.flow.controller.distributed_throttler.value.rate")).alias(
+                    "{{throttler_id}} / Prefetching grants"
+                ),
+                MonitoringExpr(FlowWorker("yt.flow.worker.distributed_throttler.allocated_rate")).alias(
+                    "{{throttler_id}} / Adaptive rate"
+                ),
+                worker_total("consumed.rate").alias("{{throttler_id}} / consumed"),
+            )
             .unit("UNIT_COUNTS_PER_SECOND")
-            .stack(False)
             .precision(1),
-            description="Rate of token-bucket grants on the controller. This is the true "
-            "rate at which the global quota drains.",
+            description="Prefetching grants quota in chunks. Adaptive assigns rates to workers. "
+            "The sum of active finite rates is zero for an unlimited lease. "
+            "Consumption counts quota used by jobs in either mode before refunds.",
         )
         .cell(
             "Configured limit",
-            MonitoringExpr(FlowController("yt.flow.controller.distributed_throttler.limit"))
-            .alias("{{throttler_id}}")
-            .unit("UNIT_COUNT")
-            .stack(False)
+            MultiSensor(
+                MonitoringExpr(FlowController("yt.flow.controller.distributed_throttler.limit")).alias(
+                    "{{throttler_id}} / Prefetching"
+                ),
+                MonitoringExpr(FlowController("yt.flow.controller.distributed_throttler.adaptive.limit")).alias(
+                    "{{throttler_id}} / Adaptive"
+                ),
+            )
+            .unit("UNIT_COUNTS_PER_SECOND")
             .precision(1),
-            description="Current Limit from dynamic spec.",
+            description="Effective rate in quota units per second, including limits derived from class weights. "
+            "A value of -1 means unlimited. Zero stops quota accrual.",
         )
         .cell(
-            "Token-bucket queue size",
-            MonitoringExpr(FlowController("yt.flow.controller.distributed_throttler.queue_size"))
-            .alias("{{throttler_id}}")
+            "Queued quota",
+            MultiSensor(
+                MonitoringExpr(FlowController("yt.flow.controller.distributed_throttler.queue_size")).alias(
+                    "{{throttler_id}} / Prefetching controller"
+                ),
+                worker_total("queue_size").alias("{{throttler_id}} / Adaptive workers"),
+            )
             .unit("UNIT_COUNT")
-            .stack(False)
             .precision(1),
-            description="Number of selected quota chunks currently waiting in the global "
-            "token bucket. Logical requests not yet dispatched are shown in the "
-            "per-class queued-request graphs.",
+            description="Quota units waiting in the Prefetching controller bucket or in Adaptive worker queues.",
         )
         .cell(
-            "Server wait time, max",
-            MonitoringExpr(FlowController("yt.flow.controller.distributed_throttler.wait_time.max"))
-            .all("host")
-            .alias("{{throttler_id}} - {{host}}")
-            .top(50)
+            "Quota wait time, max",
+            MultiSensor(
+                MonitoringExpr(FlowController("yt.flow.controller.distributed_throttler.wait_time.max"))
+                .all("host")
+                .alias("{{throttler_id}} / Prefetching - {{host}}")
+                .top(50),
+                worker_total("wait_time.max").alias("{{throttler_id}} / worker"),
+            )
             .unit("UNIT_SECONDS")
-            .stack(False)
             .precision(2),
-            description="Longest wait of a selected chunk in the global token bucket. "
-            "Per-class first-dispatch wait is shown below. Per-host to expose stragglers.",
+            description="Maximum wait for a Prefetching chunk on the controller and maximum "
+            "Throttle() duration across workers in either mode, including failed calls.",
         )
     )
 
@@ -75,13 +92,19 @@ def build_quota_classes():
         .row()
         .cell(
             "Quota granted by class",
-            MonitoringExpr(FlowController("yt.flow.controller.distributed_throttler.quota_class.granted.rate"))
-            .alias("{{throttler_id}} / {{quota_class}}")
+            MultiSensor(
+                MonitoringExpr(
+                    FlowController("yt.flow.controller.distributed_throttler.quota_class.granted.rate")
+                ).alias("{{throttler_id}} / {{quota_class}} / Prefetching"),
+                MonitoringExpr(FlowWorker("yt.flow.worker.distributed_throttler.quota_class.granted.rate")).alias(
+                    "{{throttler_id}} / {{quota_class}} / Adaptive"
+                ),
+            )
             .unit("UNIT_COUNTS_PER_SECOND")
             .stack(False)
             .precision(1),
-            description="Successful server token-bucket grants attributed to each active "
-            "quota class. Their sum is the bucket's global grant rate.",
+            description="Quota granted by the Prefetching controller or admitted by Adaptive workers "
+            "per class, before refunds.",
         )
         .cell(
             "Queued logical requests by class",
@@ -158,9 +181,6 @@ def build_quota_classes():
     )
 
 
-# Client-side consumption is collected by TMetricsTrackingThrottler wrapping
-# TPrefetchingThrottler on each job. The sensor path is /computation/throttlers
-# tagged with computation_id + throttler_id.
 def build_throttler_client(backend="monitoring"):
     def summed_by_throttler(sensor_name):
         return build_series_sum(sensor_name, ["computation_id", "throttler_id"], backend)
@@ -180,8 +200,7 @@ def build_throttler_client(backend="monitoring"):
             .precision(1),
             description="Rate at which the computation actually draws from the throttler "
             "(Throttle/TryAcquire/Acquire on the client). Compare to the "
-            "server-side 'quota granted' — the difference is local prefetch "
-            "buffering + any tokens still sitting in the prefetch pool.",
+            "Prefetching grants or Adaptive rates in the overview.",
         )
         .cell(
             "Local quota released per computation",
@@ -202,7 +221,7 @@ def build_throttler_client(backend="monitoring"):
             .stack(False)
             .precision(2),
             description="Maximum time across workers that the computation spent blocked in Throttle(). "
-            "Spikes here indicate a local prefetch pool ran dry.",
+            "Includes calls that ended with an error.",
         )
         .cell("", EmptyCell())
     )
@@ -255,7 +274,7 @@ def build_throttler_rpc():
 
 def build_flow_distributed_throttler(backend="monitoring"):
     def fill(d):
-        d.add(build_throttler_server())
+        d.add(build_throttler_overview())
         d.add(build_quota_classes())
         d.add(build_throttler_client(backend))
         d.add(build_throttler_rpc())

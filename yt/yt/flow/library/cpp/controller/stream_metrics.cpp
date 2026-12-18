@@ -113,6 +113,7 @@ void TStreamMetrics::Apply(const TSystemTimestamp /*now*/, const TStreamTraverse
 
     update(ByteSizeLagGauge_, "/byte_size_lag", metrics->ByteSize);
     update(ReadyByteSizeLagGauge_, "/ready_byte_size_lag", metrics->ByteSize ? readyVolume.ByteSize : std::nullopt);
+    update(OfferedCountPerSecGauge_, "/offered_count_per_sec", metrics->OfferedCountPerSec);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

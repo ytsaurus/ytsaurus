@@ -821,7 +821,7 @@ public:
         } else if constexpr (LogicalType == ESimpleLogicalValueType::Void) {
             // AssumeNothingColumn()->insertDefault(column);
         } else if constexpr (IsTzType(LogicalType)) {
-            Destination_.ReplaceColumn(ConvertTzYTColumnToCHColumn(column, filterHint, LogicalType));
+            Destination_.ReplaceColumn(ConvertTzYTColumnToCHPlainColumn(column, filterHint, LogicalType));
         } else {
             YT_ABORT();
         }
@@ -1284,6 +1284,140 @@ public:
 
 private:
     std::vector<IConverterPtr> ItemConverters_;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+template <ESimpleLogicalValueType LogicalType, class TColumn, bool isNullable = false>
+class TTzColumnToTupleConverter
+    : public TYsonExtractingConverterBase
+{
+public:
+    explicit TTzColumnToTupleConverter(DB::DataTypePtr dataType)
+        : ValueDataType_{std::move(dataType)}
+        , TzDataType_{std::make_shared<DB::DataTypeUInt16>()}
+    { }
+
+    void InitColumn() override
+    {
+        ValueColumn_ = ValueDataType_->createColumn();
+        ValueData_ = static_cast<TColumn*>(ValueColumn_.get());
+        TzColumn_ = TzDataType_->createColumn();
+        TzData_ = static_cast<DB::ColumnVector<DB::UInt16>*>(TzColumn_.get());
+        if constexpr (isNullable) {
+            NullColumn_ = DB::ColumnVector<DB::UInt8>::create();
+        }
+    }
+
+    void ConsumeYson(TYsonPullParserCursor* cursor) override
+    {
+        if constexpr (isNullable) {
+            if (cursor->GetCurrent().GetType() == EYsonItemType::EntityValue) {
+                ConsumeNulls(1);
+                cursor->Next();
+                return;
+            } else {
+                NullColumn_->insertValue(0);
+            }
+        }
+
+        auto ysonItem = cursor->GetCurrent();
+        auto tzValueString = ysonItem.UncheckedAsString();
+
+        auto tzValue = NTzTypes::ParseTzValue<TTzIntegerType<LogicalType>>(tzValueString);
+        ValueData_->insertValue(std::get<0>(tzValue));
+        TzData_->insertValue(std::get<1>(tzValue));
+
+        cursor->Next();
+    }
+
+    void ConsumeUnversionedValues(TUnversionedValueRange values) override
+    {
+        constexpr auto physicalType = GetPhysicalType(LogicalType);
+
+        for (const auto& value : values) {
+            auto insertValue = [&] {
+                YT_VERIFY(value.Type == physicalType);
+
+                auto tzValue = NTzTypes::ParseTzValue<TTzIntegerType<LogicalType>>(std::string_view(value.Data.String, value.Length));
+                ValueData_->insertValue(std::get<0>(tzValue));
+                TzData_->insertValue(std::get<1>(tzValue));
+            };
+
+            if constexpr (isNullable) {
+                if (value.Type == EValueType::Null) {
+                    // TODO(ivanzhukov): Batch consecutive nulls into one ConsumeNulls call.
+                    ConsumeNulls(1);
+                } else {
+                    NullColumn_->insertValue(0);
+                    insertValue();
+                }
+            } else {
+                insertValue();
+            }
+        }
+    }
+
+    void ConsumeYtColumn(const IUnversionedColumnarRowBatch::TColumn& column, TRange<DB::UInt8> filterHint) override
+    {
+        if constexpr (isNullable) {
+            auto bytemap = BuildNullBytemapForCHColumn(column);
+            ReplaceColumnTypeChecked(NullColumn_, std::move(bytemap));
+        }
+
+        auto [newValueColumn, newTzColumn] = ConvertTzYTColumnToCHTupleColumn(column, filterHint, LogicalType);
+        ReplaceColumnTypeChecked(ValueColumn_, std::move(newValueColumn));
+        ReplaceColumnTypeChecked(TzColumn_, std::move(newTzColumn));
+    }
+
+    void ConsumeNulls(int count) override
+    {
+        if (NullColumn_) {
+            NullColumn_->getData().resize_fill(NullColumn_->size() + count, 1);
+        }
+        // If somebody called ConsumeNulls() here, we are probably inside Nullable
+        // column, so the exact value here does not matter.
+        ValueColumn_->insertManyDefaults(count);
+        TzColumn_->insertManyDefaults(count);
+    }
+
+    DB::ColumnPtr FlushColumn() override
+    {
+        DB::Columns underlyingColumns;
+        if constexpr (isNullable) {
+            // Pass ownership to ColumnNullable and make sure it won't be COWed.
+            DB::ColumnVector<DB::UInt8>::Ptr nullColumn = std::move(NullColumn_);
+            underlyingColumns.emplace_back(DB::ColumnNullable::create(std::move(ValueColumn_), nullColumn));
+            underlyingColumns.emplace_back(DB::ColumnNullable::create(std::move(TzColumn_), nullColumn));
+        } else {
+            underlyingColumns.emplace_back(std::move(ValueColumn_));
+            underlyingColumns.emplace_back(std::move(TzColumn_));
+        }
+        return DB::ColumnTuple::create(std::move(underlyingColumns));
+    }
+
+    DB::DataTypePtr GetDataType() const override
+    {
+        std::vector<DB::DataTypePtr> dataTypes;
+        if constexpr (isNullable) {
+            dataTypes.emplace_back(DB::makeNullable(ValueDataType_));
+            dataTypes.emplace_back(DB::makeNullable(TzDataType_));
+        } else {
+            dataTypes.push_back(ValueDataType_);
+            dataTypes.push_back(TzDataType_);
+        }
+        std::vector<DB::String> names{"value", "tz"};
+        return std::make_shared<DB::DataTypeTuple>(dataTypes, names);
+    }
+
+private:
+    const DB::DataTypePtr ValueDataType_;
+    const DB::DataTypePtr TzDataType_;
+    DB::IColumn::MutablePtr ValueColumn_;
+    DB::IColumn::MutablePtr TzColumn_;
+    TColumn* ValueData_ = nullptr;
+    DB::ColumnVector<DB::UInt16>* TzData_ = nullptr;
+    DB::ColumnVector<DB::UInt8>::MutablePtr NullColumn_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1775,6 +1909,9 @@ private:
     TComplexTypeFieldDescriptor Descriptor_;
     TConversionSettingsPtr Settings_;
     bool IsReadConversions_;
+    //! Set while creating converters for a subtree tagged with TzAsTupleTag.
+    //! NB: Must be declared before RootConverter_ since it is used during its initialization.
+    bool TzAsTuple_ = false;
 
     IConverterPtr RootConverter_;
 
@@ -1821,6 +1958,51 @@ private:
     }
 
     template <class TCreateConverter>
+    IConverterPtr CreateTzLogicalTypeConverter(ESimpleLogicalValueType valueType, TCreateConverter&& createConverter)
+    {
+        switch (valueType) {
+            #define CASE_TZ(caseValueType, TColumn, dataType) \
+                case ESimpleLogicalValueType::caseValueType: \
+                    return createConverter.template operator()<ESimpleLogicalValueType::caseValueType, TColumn>(dataType);
+
+            #define CASE_TZ_NUMERIC(caseValueType, CHType) CASE_TZ( \
+                caseValueType, \
+                DB::ColumnVector<TTzIntegerType<ESimpleLogicalValueType::caseValueType>>, \
+                std::make_shared<DB::DataType##CHType>())
+            #define CASE_TZ_DECIMAL(caseValueType, scale) CASE_TZ( \
+                caseValueType, \
+                DB::ColumnDecimal<DB::DateTime64>, \
+                std::make_shared<DB::DataTypeDateTime64>(scale))
+
+            CASE_TZ_NUMERIC(TzDate, Date)
+            CASE_TZ_NUMERIC(TzDatetime, DateTime)
+            CASE_TZ_DECIMAL(TzTimestamp, 6)
+            CASE_TZ_NUMERIC(TzDate32, Date32)
+            CASE_TZ_DECIMAL(TzDatetime64, 0)
+            CASE_TZ_DECIMAL(TzTimestamp64, 6)
+
+            #undef CASE_TZ
+            #undef CASE_TZ_NUMERIC
+            #undef CASE_TZ_DECIMAL
+
+            default:
+                YT_ABORT();
+        }
+    }
+
+    IConverterPtr CreateTzTupleConverter(ESimpleLogicalValueType valueType, bool isNullable)
+    {
+        return CreateTzLogicalTypeConverter(
+            valueType,
+            [&] <ESimpleLogicalValueType LogicalType, class TColumn> (DB::DataTypePtr dataType) -> IConverterPtr {
+                if (isNullable) {
+                    return std::make_unique<TTzColumnToTupleConverter<LogicalType, TColumn, true>>(std::move(dataType));
+                }
+                return std::make_unique<TTzColumnToTupleConverter<LogicalType, TColumn, false>>(std::move(dataType));
+            });
+    }
+
+    template <class TCreateConverter>
     IConverterPtr CreateSimpleLogicalTypeConverter(
         ESimpleLogicalValueType valueType,
         const TComplexTypeFieldDescriptor& descriptor,
@@ -1860,27 +2042,9 @@ private:
             CASE(Utf8, DB::ColumnString,  std::make_shared<DB::DataTypeString>())
             CASE(Timestamp, DB::ColumnDecimal<DB::DateTime64>, std::make_shared<DB::DataTypeDateTime64>(6))
 
-            #define CASE_TZ_NUMERIC(caseValueType, CHType) CASE(\
-                caseValueType, \
-                DB::ColumnVector<TTzIntegerType<ESimpleLogicalValueType::caseValueType>>, \
-                std::make_shared<DB::DataType##CHType>())
-            #define CASE_TZ_DECIMAL(caseValueType, scale) CASE(\
-                caseValueType, \
-                DB::ColumnDecimal<DB::DateTime64>, \
-                std::make_shared<DB::DataTypeDateTime64>(scale))
-
-            CASE_TZ_NUMERIC(TzDate, Date)
-            CASE_TZ_NUMERIC(TzDatetime, DateTime)
-            CASE_TZ_DECIMAL(TzTimestamp, 6)
-            CASE_TZ_NUMERIC(TzDate32, Date32)
-            CASE_TZ_DECIMAL(TzDatetime64, 0)
-            CASE_TZ_DECIMAL(TzTimestamp64, 6)
-
             #undef CASE
             #undef CASE_SIMPLE_NUMERIC
             #undef CASE_NUMERIC
-            #undef CASE_TZ_NUMERIC
-            #undef CASE_TZ_DECIMAL
 
             case ESimpleLogicalValueType::Null:
             case ESimpleLogicalValueType::Void:
@@ -1893,6 +2057,12 @@ private:
                     std::make_shared<DB::DataTypeString>());
 
             default:
+                if (IsTzType(valueType)) {
+                    if (TzAsTuple_) {
+                        return CreateTzTupleConverter(valueType, /*isNullable*/ false);
+                    }
+                    return CreateTzLogicalTypeConverter(valueType, createConverter);
+                }
                 ThrowConversionError(descriptor, "Converting YT simple logical value type %v to ClickHouse is not supported", valueType);
         }
     }
@@ -1964,6 +2134,17 @@ private:
         auto [innerDescriptor, nestingLevel] = NComplexTypes::UnwrapOptionalAndTagged(descriptor);
         const auto& innerType = innerDescriptor.GetType();
 
+        if (innerType->GetMetatype() == ELogicalMetatype::Simple &&
+            IsTzType(innerType->AsSimpleTypeRef().GetElement()) &&
+            TzAsTuple_)
+        {
+            auto converter = CreateTzTupleConverter(innerType->AsSimpleTypeRef().GetElement(), /*isNullable*/ true);
+            if (nestingLevel > 1) {
+                return std::make_unique<TOptionalConverter<false, true>>(std::move(converter), nestingLevel);
+            }
+            return converter;
+        }
+
         IConverterPtr underlyingConverter;
         if (innerType->GetMetatype() == ELogicalMetatype::Simple &&
             (innerType->AsSimpleTypeRef().GetElement() == ESimpleLogicalValueType::Null ||
@@ -1986,12 +2167,11 @@ private:
 
         YT_VERIFY(nestingLevel > 0);
 
-        bool isV1Optional = isOutermost && nestingLevel == 1 && !IsV3Composite(descriptor.GetType());
-
         if (!canBeInsideNullable || nestingLevel >= 2) {
             ValidateReadOnly(descriptor);
         }
 
+        bool isV1Optional = isOutermost && nestingLevel == 1 && !IsV3Composite(descriptor.GetType());
         if (isV1Optional) {
             if (Settings_->Composite->EnableComplexNullConverison) {
                 return std::make_unique<TOptionalConverter<true, true>>(std::move(underlyingConverter), nestingLevel);
@@ -2174,6 +2354,12 @@ private:
         } else if (type->GetMetatype() == ELogicalMetatype::AggregateState) {
             return CreateAggregateStateConverter(descriptor);
         } else if (type->GetMetatype() == ELogicalMetatype::Tagged) {
+            if (type->AsTaggedTypeRef().GetTag() == TzAsTupleTag) {
+                auto oldTzAsTuple = std::exchange(TzAsTuple_, true);
+                auto converter = CreateConverter(descriptor.TaggedElement(), isOutermost);
+                TzAsTuple_ = oldTzAsTuple;
+                return converter;
+            }
             if (type->AsTaggedTypeRef().GetTag() == LowCardinalityTag) {
                 if (auto converter = CreateLowCardinalityConverter(descriptor.Detag())) {
                     return converter;

@@ -327,6 +327,9 @@ TEST_F(TAstFormatTest, Query)
     TestQuery("* from t1 array join a1 as u1, a2 as u2 and u1 != 2");
     TestQuery("* from t1 left array join a1 + a2 as u1, b1 as u2");
     TestQuery("(select * from (y)) from t1");
+    EXPECT_THAT(
+        ParseAndFormat("(select x, y from (xs as x, ys as y)) from t1"),
+        testing::HasSubstr("FROM ((xs as x), (ys as y))"));
     TestQuery("* from t1 left join t2 with hint \"{require_sync_replica=%false;}\" using x");
     EXPECT_NE(
         ParseAndFormat("* from t1 left join t2 with hint \"{require_sync_replica=%false;}\" using x"),

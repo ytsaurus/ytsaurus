@@ -2106,8 +2106,8 @@ TEST_F(TSignatureComponentsTest, DisabledInit)
     Components = New<TSignatureComponents>(Config, OwnerId, NativeConnection, RotateInvoker);
     auto startRotationFuture = Components->StartRotation();
     auto stopRotationFuture = Components->StopRotation();
-    EXPECT_TRUE(startRotationFuture.IsSet() && startRotationFuture.GetOrCrash().IsOK());
-    EXPECT_TRUE(stopRotationFuture.IsSet() && stopRotationFuture.GetOrCrash().IsOK());
+    EXPECT_TRUE(startRotationFuture.IsSetOK());
+    EXPECT_TRUE(stopRotationFuture.IsSetOK());
 
     auto generator = Components->GetSignatureGenerator();
     auto validator = Components->GetSignatureValidator();
@@ -2243,7 +2243,7 @@ TEST_F(TSignatureComponentsTest, ReconfigureDisableGeneration)
 
     // Should be a no-op.
     auto startFuture = Components->StartRotation();
-    EXPECT_TRUE(startFuture.IsSet() && startFuture.GetOrCrash().IsOK());
+    EXPECT_TRUE(startFuture.IsSetOK());
 }
 
 TEST_F(TSignatureComponentsTest, ReconfigureEnableValidation)
@@ -2373,7 +2373,7 @@ TEST_F(TSignatureComponentsTest, ReconfigureWhileRotating)
 
     // Start rotation should be a no-op now.
     auto startFuture = Components->StartRotation();
-    EXPECT_TRUE(startFuture.IsSet() && startFuture.GetOrCrash().IsOK());
+    EXPECT_TRUE(startFuture.IsSetOK());
 }
 
 ////////////////////////////////////////////////////////////////////////////////

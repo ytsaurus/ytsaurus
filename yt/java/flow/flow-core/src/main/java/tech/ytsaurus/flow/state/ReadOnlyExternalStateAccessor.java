@@ -19,6 +19,11 @@ public class ReadOnlyExternalStateAccessor extends ExternalStateAccessor {
         super(key, statesHolder);
     }
 
+    @Override
+    public void setTimestamp(long seconds) {
+        throw new UnsupportedOperationException("Joined external state is read-only; joiners never write back");
+    }
+
     /**
      * Always throws: joined external state is read-only.
      */

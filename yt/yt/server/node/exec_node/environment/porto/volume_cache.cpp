@@ -78,7 +78,7 @@ namespace {
 template <class TValue>
 bool IsAlreadyInCache(const TFuture<TValue>& value)
 {
-    return value.IsSet() && value.GetOrCrash().IsOK();
+    return value.IsSetOK();
 }
 
 i64 GetCapacity(const std::vector<TLayerLocationPtr>& layerLocations)
@@ -365,7 +365,7 @@ TFuture<IVolumePtr> TNbdVolumeFactory::GetOrCreateVolume(
                 .Via(nbdServer->GetInvoker()));
     } else {
         YT_TLOG_DEBUG("RO NBD volume is either already in the cache or is being inserted")
-            .With("VolumeId", value.IsSet() && value.GetOrCrash().IsOK() ? ToString(value.GetOrCrash().Value()->GetId()) : "<importing>");
+            .With("VolumeId", value.IsSetOK() ? ToString(value.GetOrCrash().Value()->GetId()) : "<importing>");
     }
 
     return value

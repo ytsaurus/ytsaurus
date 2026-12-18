@@ -69,18 +69,29 @@ def make_queue(modes=("sync", "sync", "async"), replicated_table_hunks=False, ch
     (None, False, True, False, False),
     (None, True, False, True, False),
     (12, True, True, False, True),
+    (12, False, False, False, True),
 ])
 def test_creation_and_relink(client, monkeypatch, replica_cell, erasure, source_hunks, with_timestamp, chaos):
     monkeypatch.setattr(stress.random, "randint", lambda lower, upper: 3)
     monkeypatch.setattr(stress.ChaosQueue, "_wait_for_replication_era", lambda self: None)
+    backoff = Mock()
+    monkeypatch.setattr(stress.time, "sleep", backoff)
     nodes = {}
+    owner_attempts = 0
 
     def create(kind, path=None, attributes=None):
+        nonlocal owner_attempts
         path = path or f"#replica-{len(nodes)}"
         assert path not in nodes
         assert "external" not in attributes
         if kind == "chaos_replicated_table":
             assert "hunk_storage_id" not in attributes
+            owner_attempts += 1
+            if owner_attempts == 1:
+                assert not nodes
+                raise stress.YtError("Failed to prepare", inner_errors=[
+                    stress.YtError("Chaos cell is suspended", code=3202),
+                ])
         # Without secondary cells, neither tables nor hunk storages are external.
         default_cell = 11 if replica_cell is not None else None
         cell = replica_cell if kind == "table" else default_cell
@@ -148,6 +159,13 @@ def test_creation_and_relink(client, monkeypatch, replica_cell, erasure, source_
     queue.replicas = []
     queue.create(attributes, erasure=erasure)
 
+    if chaos:
+        client.alter_table_replica.assert_not_called()
+    else:
+        assert client.alter_table_replica.call_args_list == [
+            mock_call(replica["replica_id"], enabled=True) for replica in queue.replicas
+        ]
+
     assert attributes == original_attributes
     assert queue.path == ("//test/queue.replica_0" if chaos else "//test/queue")
     assert queue.replication_source["path"] == queue.path
@@ -166,6 +184,7 @@ def test_creation_and_relink(client, monkeypatch, replica_cell, erasure, source_
         assert created["erasure_codec"] == ("isa_reed_solomon_6_3" if erasure else "none")
         if chaos:
             assert nodes[path]["kind"] == "table"
+            assert created["schema"] == nodes[queue.path]["attributes"]["schema"]
             assert created["commit_ordering"] == "strong"
             assert created["mount_config"]["validate_row_index_in_chaos_replication"]
     if not chaos:
@@ -175,6 +194,8 @@ def test_creation_and_relink(client, monkeypatch, replica_cell, erasure, source_
         column["name"] for column in nodes[queue.path]["attributes"]["schema"]
     }) == chaos
     if chaos:
+        assert owner_attempts == 2
+        backoff.assert_called_once_with(1.0)
         assert queue.chaos_table_path == "//test/queue.chaos"
         owner = nodes[queue.chaos_table_path]
         assert owner["kind"] == "chaos_replicated_table"
@@ -203,11 +224,12 @@ def test_creation_and_relink(client, monkeypatch, replica_cell, erasure, source_
     for table in [queue.replication_source, *queue.replicas]:
         table_attributes = nodes[table["path"]]["attributes"]
         value_schema = next(c for c in table_attributes["schema"] if c["name"] == "value")
-        assert ("max_inline_hunk_size" in value_schema) == table["hunks"]
+        assert ("max_inline_hunk_size" in value_schema) == (table["hunks"] or chaos)
         if "replica_id" in table:
-            assert not nodes[table["replica_id"]]["attributes"]["enable_replicated_table_tracker"]
+            replica_attributes = nodes[table["replica_id"]]["attributes"]
+            assert replica_attributes.get("enabled", False) == chaos
+            assert not replica_attributes["enable_replicated_table_tracker"]
             if chaos:
-                replica_attributes = nodes[table["replica_id"]]["attributes"]
                 assert replica_attributes["content_type"] == "queue"
                 assert not replica_attributes["catchup"]
                 assert "preserve_timestamps" not in replica_attributes
@@ -228,6 +250,37 @@ def test_creation_and_relink(client, monkeypatch, replica_cell, erasure, source_
             check_hunk_storage(new_storage)
 
     assert queue.hunk_storage_name is None
+
+
+@pytest.mark.parametrize("error_code", [3202, 42])
+def test_chaos_creation_retry_deadline_and_error_filter(client, monkeypatch, error_code):
+    clock = SimpleNamespace(seconds=0)
+
+    def sleep(seconds):
+        clock.seconds += seconds
+
+    monkeypatch.setattr(stress, "time", SimpleNamespace(monotonic=lambda: clock.seconds, sleep=sleep))
+    error = stress.YtError("Failed to prepare", inner_errors=[
+        stress.YtError("Creation rejected", code=error_code),
+    ])
+
+    def reject_creation(*args, **kwargs):
+        assert clock.seconds < stress.MASTER_RETRY_TIMEOUT / 1000
+        raise error
+
+    client.create.side_effect = reject_creation
+
+    with pytest.raises(stress.YtError) as caught:
+        make_queue(chaos=True).create({}, erasure=False)
+
+    assert caught.value is error
+    client.get.assert_not_called()
+    if error_code == 3202:
+        assert clock.seconds == stress.MASTER_RETRY_TIMEOUT / 1000
+        assert client.create.call_count > 1
+    else:
+        assert clock.seconds == 0
+        client.create.assert_called_once()
 
 
 @pytest.mark.parametrize("in_memory_mode, in_mount_config", [
@@ -732,14 +785,19 @@ def test_chaos_addition_starts_at_current_tail(client, monkeypatch):
     replica_call, table_call = client.create.call_args_list
     assert replica_call.args == ("chaos_table_replica",)
     assert replica_call.kwargs["attributes"]["replica_path"] == "//test/queue.replica_2"
+    assert replica_call.kwargs["attributes"]["enabled"] is True
     assert table_call.args == ("table", "//test/queue.replica_2")
     assert not replica_call.kwargs["attributes"]["catchup"]
     attributes = table_call.kwargs["attributes"]
     assert attributes["trimmed_row_counts"] == [2, 5]
     assert attributes["cumulative_data_weights"] == [40, 100]
     assert attributes["upstream_replica_id"] == "new-replica-id"
+    value_schema = next(column for column in attributes["schema"] if column["name"] == "value")
+    assert value_schema["max_inline_hunk_size"] == stress.MAX_INLINE_HUNK_SIZE
+    client.set.assert_not_called()
+    assert queue.replicas[-1]["hunk_storage_name"] is None
     assert queue.replicas[-1]["trimmed_row_counts"] == [2, 5]
-    client.alter_table_replica.assert_called_once_with("new-replica-id", enabled=True)
+    client.alter_table_replica.assert_not_called()
     wait_for_era.assert_called_once_with()
 
 

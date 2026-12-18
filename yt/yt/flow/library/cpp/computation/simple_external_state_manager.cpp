@@ -55,11 +55,16 @@ TSimpleExternalState::TSimpleExternalState(
     TPayload payload,
     TTableSchemaPtr schema,
     const TExternalStateTimestampSpecPtr& timestampSpec)
-    : Payload(std::move(payload))
-    , Schema(std::move(schema))
+    : Payload_(std::move(payload))
+    , Schema_(std::move(schema))
     , TimestampFormat_(timestampSpec ? std::optional(timestampSpec->Format) : std::nullopt)
-    , TimestampColumnIndex_(GetTimestampColumnIndex(Schema, timestampSpec))
+    , TimestampColumnIndex_(GetTimestampColumnIndex(Schema_, timestampSpec))
 { }
+
+const TTableSchemaPtr& TSimpleExternalState::GetSchema() const
+{
+    return Schema_;
+}
 
 TSystemTimestamp TSimpleExternalState::GetTimestamp() const
 {
@@ -70,22 +75,29 @@ TSystemTimestamp TSimpleExternalState::GetTimestamp() const
     return ParseToSystemTimestamp(GetColumn(TimestampColumnIndex_), *TimestampFormat_);
 }
 
+void TSimpleExternalState::SetTimestamp(TSystemTimestamp timestamp)
+{
+    THROW_ERROR_EXCEPTION_UNLESS(TimestampFormat_ && TimestampColumnIndex_ >= 0, "State timestamp is not configured");
+    const auto& column = Schema_->Columns()[TimestampColumnIndex_];
+    SetColumn(TimestampColumnIndex_, MakeStateTimestampValue(timestamp, *TimestampFormat_, column.GetWireType()));
+}
+
 int TSimpleExternalState::GetColumnCount() const
 {
-    return Overrides_.empty() ? Payload.Underlying().GetCount() : std::ssize(Overrides_);
+    return Overrides_.empty() ? Payload_.Underlying().GetCount() : std::ssize(Overrides_);
 }
 
 int TSimpleExternalState::GetColumnIndex(TStringBuf columnName) const
 {
-    THROW_ERROR_EXCEPTION_UNLESS(Schema, "State schema is not configured");
+    THROW_ERROR_EXCEPTION_UNLESS(Schema_, "State schema is not configured");
 
-    return Schema->GetColumnIndexOrThrow(columnName);
+    return Schema_->GetColumnIndexOrThrow(columnName);
 }
 
 void TSimpleExternalState::ValidateColumnId(int columnId) const
 {
     // clang-format off
-    THROW_ERROR_EXCEPTION_UNLESS(Schema && columnId >= 0 && columnId < Schema->GetColumnCount(), "Invalid state column id %v",
+    THROW_ERROR_EXCEPTION_UNLESS(Schema_ && columnId >= 0 && columnId < Schema_->GetColumnCount(), "Invalid state column id %v",
         columnId);
     // clang-format on
 }
@@ -101,8 +113,8 @@ TUnversionedValue TSimpleExternalState::GetColumn(int columnId) const
         return Overrides_[columnId];
     }
 
-    if (columnId >= 0 && columnId < Payload.Underlying().GetCount()) {
-        return Payload.Underlying()[columnId];
+    if (columnId >= 0 && columnId < Payload_.Underlying().GetCount()) {
+        return Payload_.Underlying()[columnId];
     }
 
     ValidateColumnId(columnId);
@@ -119,29 +131,30 @@ void TSimpleExternalState::SetColumn(int columnId, TUnversionedValue value)
     ValidateColumnId(columnId);
     ValidateValueType(
         value,
-        Schema->Columns()[columnId],
+        Schema_->Columns()[columnId],
         /*typeAnyAcceptsAllValues*/ false,
         /*ignoreRequired*/ true,
         /*validateAnyIsValidYson*/ true);
 
     if (Overrides_.empty()) {
-        Overrides_.resize(Schema->GetColumnCount());
+        Overrides_.resize(Schema_->GetColumnCount());
     }
 
     value.Id = columnId;
     Overrides_[columnId] = TUnversionedOwningValue(value);
 }
 
-void TSimpleExternalState::SetPayload(TPayload payload)
+const TPayload& TSimpleExternalState::GetPayload() const
 {
-    Payload = std::move(payload);
-    Overrides_.clear();
+    THROW_ERROR_EXCEPTION_UNLESS(Overrides_.empty(), "State has pending column updates. Call ConstructPayload() first");
+
+    return Payload_;
 }
 
 const TPayload& TSimpleExternalState::ConstructPayload()
 {
     if (Overrides_.empty()) {
-        return Payload;
+        return Payload_;
     }
 
     TCompactVector<TUnversionedValue, 16> values;
@@ -151,18 +164,24 @@ const TPayload& TSimpleExternalState::ConstructPayload()
     }
 
     SetPayload(TPayload{TPayload::TUnderlying(TRange(values.data(), values.size()))});
-    return Payload;
+    return Payload_;
+}
+
+void TSimpleExternalState::SetPayload(TPayload&& payload)
+{
+    Payload_ = std::move(payload);
+    Overrides_.clear();
 }
 
 void TSimpleExternalState::Clear()
 {
-    SetPayload(TPayloadBuilder(Schema).Finish());
+    SetPayload(TPayloadBuilder(Schema_).Finish());
 }
 
 bool TSimpleExternalState::IsEmpty() const
 {
     if (Overrides_.empty()) {
-        return NYT::NFlow::IsEmpty(Payload);
+        return NYT::NFlow::IsEmpty(Payload_);
     }
 
     for (int index = 0; index < std::ssize(Overrides_); ++index) {
@@ -176,15 +195,15 @@ bool TSimpleExternalState::IsEmpty() const
 
 NYson::TYsonString TSimpleExternalState::ToYsonView() const
 {
-    if (!Schema || GetColumnCount() == 0) {
+    if (!Schema_ || GetColumnCount() == 0) {
         return NYson::TYsonString(TStringBuf("#"));
     }
 
     // clang-format off
     return NYTree::BuildYsonStringFluently().DoMap([this] (auto fluent) {
-        const auto count = std::min(Schema->GetColumnCount(), GetColumnCount());
+        const auto count = std::min(Schema_->GetColumnCount(), GetColumnCount());
         for (int i = 0; i < count; ++i) {
-            const auto& column = Schema->Columns()[i];
+            const auto& column = Schema_->Columns()[i];
             fluent.Item(column.Name()).Value(UnversionedValueToYson(GetColumn(i)));
         }
     });
@@ -791,7 +810,7 @@ void TSimpleExternalStateJoiner::Reset()
             if (auto it = Cookies_.find(key); it != Cookies_.end()) {
                 cookie = it->second;
             }
-            UpdateCache(key, state->Get().ConstructPayload(), state->Get().Schema, cookie);
+            UpdateCache(key, state->Get().ConstructPayload(), state->Get().GetSchema(), cookie);
         }
     }
     States_.clear();
@@ -881,6 +900,7 @@ public:
             .StateName = StateName_,
             .Format = EStateFormat::SimpleRow,
             .Schema = Manager_->EpochState_ ? Manager_->EpochState_->StateSchema : nullptr,
+            .Timestamp = {.Spec = Manager_->GetSpec()->Timestamp},
         };
     }
 
@@ -940,6 +960,7 @@ public:
             .StateName = StateName_,
             .Format = EStateFormat::SimpleRow,
             .Schema = Joiner_->StateSchema_,
+            .Timestamp = {.Spec = Joiner_->GetSpec()->Timestamp},
         };
     }
 

@@ -401,6 +401,34 @@ TEST(TGetNodeInfoTest, DeployIPFromEnvironmentProvider)
     EXPECT_THAT(nodeInfo->MonitoringAddress, testing::HasSubstr("8888"));
 }
 
+TEST(TGetNodeInfoTest, DeployBoxDnsNameFromEnvironment)
+{
+    TEnvGuard fqdnGuard("DEPLOY_POD_PERSISTENT_FQDN", "pod-1.invalid");
+    TEnvGuard boxGuard("DEPLOY_BOX_ID", "box");
+    TEnvGuard boxDnsNameGuard("DEPLOY_BOX_DNS_NAME", "box_sn_C9CB3595F9");
+    TNodeAddressProviderGuard providerGuard([] {
+        return std::optional<std::string>("::1");
+    });
+
+    auto config = MakeConfig(TString(R"({
+        cluster_url = "test-cluster";
+        path = "//home/test";
+        address_resolver = {
+            enable_ipv4 = %false;
+            enable_ipv6 = %true;
+            resolve_hostname_into_fqdn = %false;
+        };
+    })"));
+
+    ConfigureAddressResolver(config);
+
+    // The snapshot stage box name comes from the environment, not from the process cgroups.
+    auto nodeInfo = GetNodeInfo(config, Logger);
+
+    EXPECT_EQ(nodeInfo->Name, "box_sn_C9CB3595F9.pod-1.invalid");
+    EXPECT_EQ(nodeInfo->RemoteShellCommand, "ssh nobody@box_sn_C9CB3595F9.pod-1.invalid");
+}
+
 TEST(TGetNodeInfoTest, DeployMalformedEnvironmentAddressFallsBackToDns)
 {
     TEnvGuard fqdnGuard("DEPLOY_POD_PERSISTENT_FQDN", "pod-1.invalid");

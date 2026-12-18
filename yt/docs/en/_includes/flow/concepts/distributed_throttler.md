@@ -14,6 +14,8 @@ Typical use cases:
 
 The `dynamic_spec/throttlers/<id>/mode` parameter selects the implementation; an omitted entry uses `prefetching`. In both modes, `limit` sets the named throttler's total pipeline-wide limit, and quota classes divide it between groups of computations.
 
+If you omit `limit` and leave `use_class_weights_as_limit = %false`, the throttler imposes no rate limit. Setting `limit = 0` stops quota accrual.
+
 Workers can spend quota at the same time in both modes. If expensive calls to an external service must run one at a time, use a separate concurrency limit.
 
 ### Prefetching {#prefetching}
@@ -25,6 +27,8 @@ The `period`, `request_period` and `max_grant_amount` parameters apply only to t
 ### Adaptive {#adaptive}
 
 On its first quota request, a worker opens a session with the controller. It sends a heartbeat every `adaptive.heartbeat_period` (10 seconds by default). For each partition it reports the quota class, cumulative admitted quota units and the current job priority set by `SetPriority`. A partition is active if it has a pending request, received quota, or tried to acquire quota since the previous heartbeat.
+
+With no rate limit, the worker still opens a session and sends heartbeats. Once the controller confirms unlimited admission, the worker drains the queue without waiting for quota. The confirmation is valid for `adaptive.rate_lease_timeout`. If it expires, the worker waits for another reply. When a finite limit takes effect again, the worker starts with a zero balance.
 
 On each heartbeat, the controller recalculates target rates for active partitions. The base weight estimates how many quota units a partition needs to advance its stabilized timestamp by one second. The controller keeps two minutes of observations with nonzero ordering keys. With at least five observations, it divides the quota admitted between the first minimum timestamp and the last maximum timestamp by the difference in seconds. If the partition has no estimate, it takes the mean measured weight of active peers in its computation at its current priority level, or 1 if none have an estimate. The controller then adjusts the weight for [relative lag](#priority).
 
@@ -165,11 +169,13 @@ If the same job also uses this name for automatic input throttling, both request
 
 You can save the returned `IThroughputThrottlerPtr` across batches of the same job. It follows changes to the limit and mode. While the name is absent from `dynamic_spec/throttlers`, operations on a saved handle fail, `GetThrottlerOrThrow` throws and `TryGetThrottler` returns `nullptr`. After the name is added again, the saved handle works again. If you got `nullptr`, repeat the lookup.
 
-In Adaptive mode, `TryAcquire(amount)` charges the entire request when the queue is empty and the worker has any positive credit under a valid grant. With one unit available, `TryAcquire(100)` succeeds and leaves a debt of 99 units. `TryAcquireAvailable(amount)` takes up to the requested amount in whole units, so the same call would take one unit. Both methods yield to queued batches. The worker reports the unserved amount on its next heartbeat. Use `Throttle(amount)` to wait for quota and share it by class weight.
+In Adaptive mode with a finite limit, `TryAcquire(amount)` charges the entire request when the queue is empty and the worker has any positive credit under a valid grant. With one unit available, `TryAcquire(100)` succeeds and leaves a debt of 99 units. `TryAcquireAvailable(amount)` takes up to the requested amount in whole units, so the same call would take one unit. Both methods yield to queued batches. The worker reports the unserved amount on its next heartbeat. Use `Throttle(amount)` to wait for quota and share it by class weight.
 
 `Acquire(amount)` charges the worker immediately, even before its first grant or at a zero rate. `Release(amount)` repays the shared debt and makes any remaining credit available up to the current bucket capacity. With no valid grant, a refund can only repay debt.
 
 `GetAvailable()` returns the worker’s signed balance in whole units, rounded toward zero. `IsOverdraft()` tests whether the balance is zero or negative, including fractional debt. `GetQueueTotalAmount()` counts the units queued by this job. `GetEstimatedOverdraftDuration()` divides that amount by the worker’s current rate. It returns zero for an empty queue with a positive rate and `TDuration::Max()` without a positive, valid grant. These queries do not initiate a quota request.
+
+While an unlimited lease is valid, `GetAvailable()` returns the maximum `i64` value, `IsOverdraft()` returns `false`, and `GetEstimatedOverdraftDuration()` returns zero.
 
 ## Monitoring {#monitoring}
 

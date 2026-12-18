@@ -76,8 +76,8 @@ DECLARE_REFCOUNTED_STRUCT(TDynamicJobSpec);
 // inflatedFreeBytes); the distributor must charge the input-side cost against inflated_next_batch_byte_limits
 // for every message it sends so it stops sending before the buffer's inflated bookkeeping
 // overflows.
-constexpr i64 InputMessageExtraTechnicalMemoryCost = 1000;
-constexpr i64 OutputMessageExtraTechnicalMemoryCost = 2500;
+constexpr i64 InputMessageExtraTechnicalMemoryCost = 600;
+constexpr i64 OutputMessageExtraTechnicalMemoryCost = 1800;
 
 //! The single source of truth for an input message's inflated size — raw payload plus the
 //! input-side technical cost. Every input-side charge site (offer thinning, input-buffer

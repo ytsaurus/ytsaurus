@@ -485,12 +485,9 @@ public:
             return;
         }
 
-        const auto previousInputWatermark = flowView->State->Progress
-            ? flowView->State->Progress->InputSystemWatermark
-            : flowView->State->TraverseData->InputSystemWatermark;
         const auto& execution = flowView->State->ExecutionSpec;
         const bool replay = PendingProgressFacts_ && PendingProgressFacts_->Epoch == execution->GetEpoch();
-        auto observations = CollectWindowObservations(flowView, PartitioningCoordinator_.Get(), jobReports);
+        auto observations = CollectWindowObservations(flowView, PartitioningCoordinator_.Get(), jobReports, Context_->Invoker);
         if (replay) {
             // Keep fresh local bounds for drain. GC and suppression require the sampled reports.
             for (const auto& [computationId, fresh] : observations.Computations) {
@@ -504,8 +501,7 @@ public:
         if (!WindowProgressTracker_) {
             WindowProgressTracker_ = std::make_unique<TWindowProgressTracker>(*Spec_, *execution->ExtendedPipelineSpec->GetValue());
         }
-        // On a persistence retry, keep the observation's original cluster time. Fresh
-        // statuses still constrain drain and GC in #FinalizeWindowStatus().
+        // A persistence retry keeps the original observation time but checks drain against fresh reports.
         if (!PendingProgressFacts_ || PendingProgressFacts_->Epoch != execution->GetEpoch()) {
             const auto clock = WaitFor(Context_->TimeProvider->GenerateGlobalUniqueSeqNo())
                 .ValueOrThrow();
@@ -521,33 +517,14 @@ public:
             incoming,
             PendingProgressFacts_->Computations,
             PendingProgressFacts_->ObservedAt);
+        WindowProgressTracker_->ConfirmStreamStates(observations, &result);
         WindowProgressProcessTime_.Record(processTimer.GetElapsedTime());
 
-        auto& previous = flowView->State->Progress;
+        const auto& previous = flowView->State->Progress;
         if (!previous && committedState) {
             RestoreConsumerWatermarks(*committedState, &result);
         }
-        auto progress = New<TPipelineStatus>();
-        progress->Epoch = execution->GetEpoch();
-        progress->InputSystemWatermark = result.InputSystemWatermark;
-        for (const auto& [computationId, streams] : result.Streams) {
-            const auto& spec = GetOrCrash(Spec_->Computations, computationId);
-            for (const auto& [localId, status] : streams) {
-                const bool input = spec->InputStreamIds.contains(localId);
-                const auto key = input ? localId : MakeGlobalStreamId(computationId, localId, spec);
-                if (previous) {
-                    const auto* oldStatuses = input ? previous->ConsumerInputs.FindPtr(computationId) : &previous->Streams;
-                    if (const auto* old = oldStatuses ? oldStatuses->FindPtr(key) : nullptr) {
-                        status->InflightMetrics = (*old)->InflightMetrics;
-                        status->MinTriggerTimestamp = (*old)->MinTriggerTimestamp;
-                    }
-                }
-                auto& statuses = input ? progress->ConsumerInputs[computationId] : progress->Streams;
-                statuses.emplace(key, status);
-            }
-        }
-        previous = std::move(progress);
-        FinalizeWindowStatus(flowView, observations, previousInputWatermark);
+        FinalizeWindowStatus(flowView, observations, result, previous, Context_->Invoker);
 
         for (const auto& [computationId, reports] : observations.PartitionReports) {
             const auto& spec = GetOrCrash(Spec_->Computations, computationId);

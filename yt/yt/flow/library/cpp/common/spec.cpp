@@ -1357,13 +1357,16 @@ void TDynamicThrottlerSpec::Register(TRegistrar registrar)
                 "use_class_weights_as_limit",
                 "classes");
         }
-        if (spec->Mode == EThrottlerMode::Adaptive) {
-            auto limit = spec->GetEffectiveLimit();
-            THROW_ERROR_EXCEPTION_IF(!limit, "Adaptive throttler requires a limit or use_class_weights_as_limit");
 
-            // GetAvailable returns the worker bucket's credit in signed quota units.
-            const auto capacity = *limit * spec->Adaptive->LocalBucketPeriod.SecondsFloat();
-            THROW_ERROR_EXCEPTION_IF(capacity >= std::ldexp(1.0, 63), "Adaptive throttler bucket capacity must fit in a signed 64-bit quota amount");
+        if (auto limit = spec->GetEffectiveLimit()) {
+            auto period = spec->Mode == EThrottlerMode::Adaptive
+                ? spec->Adaptive->LocalBucketPeriod
+                : spec->Period;
+            THROW_ERROR_EXCEPTION_IF(*limit * period.SecondsFloat() >= std::ldexp(1.0, 63),
+                "Throttler bucket capacity must fit in a signed 64-bit quota amount")
+                .With("mode", spec->Mode)
+                .With("limit", *limit)
+                .With("bucket_period", period);
         }
     });
 }
@@ -1812,6 +1815,11 @@ void TThroughputSpec::Register(TRegistrar registrar)
     registrar.Parameter("normal_backlog_batch_count", &TThis::NormalBacklogBatchCount)
         .Default(2)
         .GreaterThanOrEqual(0);
+    registrar.Parameter("read_rate_limit_threshold", &TThis::ReadRateLimitThreshold)
+        .Default(0.95)
+        .DontSerializeDefault()
+        .GreaterThan(0.0)
+        .LessThanOrEqual(1.0);
     registrar.Parameter("minimum_busy_time_share", &TThis::MinimumBusyTimeShare)
         .Default(0.75)
         .GreaterThan(0.0)
@@ -2127,36 +2135,13 @@ void CollectAndValidateYTPaths(const TPipelineSpecPtr& spec, const std::optional
 
 void ValidateControllerResourceFileProviders(const TPipelineSpecPtr& spec)
 {
-    THashSet<TResourceId> visited;
-    std::vector<TResourceId> pending;
-    for (const auto& [_, computationSpec] : spec->Computations) {
-        for (const auto& [resourceId, description] : computationSpec->RequiredResourceIds) {
-            if (description->Controller) {
-                pending.push_back(resourceId);
-            }
-        }
-    }
-
-    while (!pending.empty()) {
-        auto resourceId = pending.back();
-        pending.pop_back();
-        if (!visited.insert(resourceId).second) {
-            continue;
-        }
-
-        auto resourceIt = spec->Resources.find(resourceId);
-        if (resourceIt == spec->Resources.end()) {
-            continue;
-        }
-        const auto& resourceSpec = resourceIt->second;
+    for (const auto& resourceId : GetControllerResourceIds(spec)) {
+        const auto& resourceSpec = GetOrCrash(spec->Resources, resourceId);
         THROW_ERROR_EXCEPTION_IF(
             !resourceSpec->FileProviders.empty(),
             "File-provider-backed resource %Qv cannot be loaded on the controller; "
             "named file providers are worker-only",
             resourceId);
-        for (const auto& [dependencyId, _] : resourceSpec->Dependencies) {
-            pending.push_back(dependencyId);
-        }
     }
 }
 
@@ -2188,6 +2173,33 @@ void ValidateSwiftTimerStreamGroups(const TComputationId& computationId, const T
 }
 
 } // namespace
+
+THashSet<TResourceId> GetControllerResourceIds(const TPipelineSpecPtr& spec)
+{
+    THashSet<TResourceId> visited;
+    std::vector<TResourceId> pending;
+    for (const auto& [_, computationSpec] : spec->Computations) {
+        for (const auto& [resourceId, description] : computationSpec->RequiredResourceIds) {
+            if (description->Controller) {
+                pending.push_back(resourceId);
+            }
+        }
+    }
+
+    while (!pending.empty()) {
+        auto resourceId = pending.back();
+        pending.pop_back();
+        auto resourceIt = spec->Resources.find(resourceId);
+        if (resourceIt == spec->Resources.end() || !visited.insert(resourceId).second) {
+            continue;
+        }
+        const auto& resourceSpec = resourceIt->second;
+        for (const auto& [dependencyId, _] : resourceSpec->Dependencies) {
+            pending.push_back(dependencyId);
+        }
+    }
+    return visited;
+}
 
 std::vector<TYTPathClaim> CollectPipelineYTPaths(const TPipelineSpecPtr& spec)
 {

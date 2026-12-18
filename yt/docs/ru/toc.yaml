@@ -413,6 +413,8 @@ items:
                       href: user-guide/data-processing/spyt/structured-streaming/exactly-once/idempotent-receiver.md
             - name: Spark SQL
               href: user-guide/data-processing/spyt/spark-sql.md
+            - name: Бакетированные таблицы
+              href: user-guide/data-processing/spyt/bucketing.md
             - name: Spark UI
               href: user-guide/data-processing/spyt/spark-ui.md
             - name: Сборка offline Docker-образа
@@ -457,7 +459,15 @@ items:
             - name: Обзор
               href: user-guide/data-processing/flyt/overview.md
             - name: Apache Flink Connector {{product-name}}
-              href: user-guide/data-processing/flyt/flink-connector-ytsaurus.md
+              items:
+                - name: Обзор
+                  href: user-guide/data-processing/flyt/flink-connector-ytsaurus.md
+                - name: Быстрый старт
+                  href: user-guide/data-processing/flyt/flink-connector-ytsaurus-quickstart.md
+                - name: Примеры
+                  href: user-guide/data-processing/flyt/flink-connector-ytsaurus-examples.md
+                - name: Справочник
+                  href: user-guide/data-processing/flyt/flink-connector-ytsaurus-reference.md
             - name: Apache Flink YSON Formatter
               href: user-guide/data-processing/flyt/flink-yson.md
         - name: YQL

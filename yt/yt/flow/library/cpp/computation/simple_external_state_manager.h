@@ -24,18 +24,15 @@ class TSimpleExternalState
     , public ICustomYsonView
 {
 public:
-    //! Base row. Use either direct access or the column API. Pending column updates
-    //! take precedence until #ConstructPayload() or #Clear().
-    TPayload Payload;
-    NTableClient::TTableSchemaPtr Schema;
-
     TSimpleExternalState() = default;
     TSimpleExternalState(
         TPayload payload,
         NTableClient::TTableSchemaPtr schema,
         const TExternalStateTimestampSpecPtr& timestampSpec);
 
+    const NTableClient::TTableSchemaPtr& GetSchema() const;
     TSystemTimestamp GetTimestamp() const;
+    void SetTimestamp(TSystemTimestamp timestamp);
 
     template <class T>
     T GetColumnValue(TStringBuf columnName) const;
@@ -54,8 +51,12 @@ public:
     void SetColumn(TStringBuf columnName, NTableClient::TUnversionedValue value);
     void SetColumn(int columnId, NTableClient::TUnversionedValue value);
 
-    //! Applies pending column updates to #Payload. Reuses the row if there are no updates.
+    //! Returns the stored row. Throws if there are pending column updates.
+    const TPayload& GetPayload() const;
+    //! Applies pending column updates and reuses the row when there are none.
     const TPayload& ConstructPayload();
+    //! Replaces the entire row and discards pending column updates.
+    void SetPayload(TPayload&& payload);
 
     void Clear() override;
     bool IsEmpty() const override;
@@ -63,7 +64,8 @@ public:
     NYson::TYsonString ToYsonView() const override;
 
 private:
-    friend class TSimpleExternalStateManager;
+    TPayload Payload_;
+    NTableClient::TTableSchemaPtr Schema_;
 
     std::optional<ETimestampFormat> TimestampFormat_;
     int TimestampColumnIndex_ = -1;
@@ -74,7 +76,6 @@ private:
     int GetColumnCount() const;
     int GetColumnIndex(TStringBuf columnName) const;
     void ValidateColumnId(int columnId) const;
-    void SetPayload(TPayload payload);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

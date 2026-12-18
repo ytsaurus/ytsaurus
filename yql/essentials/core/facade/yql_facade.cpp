@@ -48,7 +48,6 @@
 #include <util/stream/file.h>
 #include <util/stream/null.h>
 #include <util/string/cast.h>
-#include <util/string/join.h>
 #include <util/string/split.h>
 #include <util/generic/guid.h>
 #include <util/system/rusage.h>
@@ -396,6 +395,7 @@ TProgramPtr TProgramFactory::Create(
 }
 
 void TProgramFactory::SetProjectSettings(TProjectSettings settings) {
+    settings.ValidateParameters();
     ProjectSettings_ = std::move(settings);
 }
 
@@ -559,6 +559,11 @@ TProgram::TProgram(
     OperationOptions_.Runner = runner;
     UserDataStorage_->SetUrlPreprocessor(urlPreprocessing);
 
+    if (!ProjectSettings_.Parameters.AsMap().empty()) {
+        auto values = NYT::TNode::CreateMap();
+        ProjectSettings_.AddParameterDefaults(values);
+        ApplyParameters(values);
+    }
     if (QContext_) {
         if (UrlListerManager_) {
             UrlListerManager_ = NCommon::WrapUrlListerManagerWithQContext(UrlListerManager_, qContext);
@@ -687,25 +692,29 @@ void TProgram::SetParametersYson(const TString& parameters) {
         if (!node.IsMap()) {
             throw TErrorException(0) << "Invalid parameters: expected Map at first level";
         }
-
-        for (const auto& x : node.AsMap()) {
-            if (!x.second.IsMap()) {
-                throw TErrorException(0) << "Invalid parameters: expected Map at second level";
+        for (const auto& [name, value] : node.AsMap()) {
+            if (!value.IsMap()) {
+                throw TErrorException(0) << "expected Map at second level for parameter " << name;
             }
-
-            if (!x.second.HasKey("Data")) {
-                throw TErrorException(0) << "Invalid parameters: expected Data key";
+            if (!value.HasKey("Data")) {
+                throw TErrorException(0) << "expected Data key for parameter " << name;
             }
-
-            if (x.second.Size() != 1) {
-                throw TErrorException(0) << "Invalid parameters: expected Map with single element";
+            if (value.Size() != 1) {
+                throw TErrorException(0) << "expected Map with single element for parameter " << name;
             }
         }
+        ProjectSettings_.AddParameterDefaults(node);
     } catch (const std::exception& e) {
         ParametersIssue_ = ExceptionToIssue(e);
         return;
     }
+    ApplyParameters(node);
+    if (QContext_.CanWrite()) {
+        QContext_.GetWriter()->Put({.Component = FacadeComponent, .Label = ParametersLabel}, parameters).GetValueSync();
+    }
+}
 
+void TProgram::ApplyParameters(const NYT::TNode& node) {
     OperationOptions_.ParametersYson = node;
     if (auto modules = dynamic_cast<TModuleResolver*>(Modules_.get())) {
         modules->SetParameters(node);
@@ -713,10 +722,6 @@ void TProgram::SetParametersYson(const TString& parameters) {
 
     if (UrlListerManager_) {
         UrlListerManager_->SetParameters(node);
-    }
-
-    if (QContext_.CanWrite()) {
-        QContext_.GetWriter()->Put({.Component = FacadeComponent, .Label = ParametersLabel}, parameters).GetValueSync();
     }
 }
 
@@ -928,6 +933,12 @@ bool TProgram::CheckParameters() {
         return false;
     }
 
+    if (StrictConfigValidation_ && !ProjectSettings_.Parameters.AsMap().empty()) {
+        if (!ExprCtx_) {
+            ExprCtx_.Reset(new TExprContext(NextUniqueId_));
+        }
+        return ValidateProjectParameterDefaults(ProjectSettings_.Parameters, *ExprCtx_, *FunctionRegistry_);
+    }
     return true;
 }
 
@@ -1094,6 +1105,9 @@ bool TProgram::Compile(const TString& username, bool skipLibraries) {
     }
     TypeCtx_->IsReadOnly = true;
     if (!skipLibraries && Modules_.get()) {
+        if (auto* modules = dynamic_cast<TModuleResolver*>(Modules_.get())) {
+            modules->SetQueryLangVer(TypeCtx_->LangVer);
+        }
         auto libs = UserDataStorage_->GetLibraries();
         for (auto lib : libs) {
             if (!Modules_->AddFromFile(lib, *ExprCtx_, SyntaxVersion_, 0)) {
@@ -2137,7 +2151,6 @@ TIssues TProgram::Issues() const {
     if (ExprCtx_) {
         result.AddIssues(ExprCtx_->IssueManager.GetIssues());
     }
-    result.AddIssues(FinalIssues_);
     CheckFatalIssues(result, IssueReportTarget_);
     return result;
 }
@@ -2147,33 +2160,8 @@ TIssues TProgram::CompletedIssues() const {
     if (ExprCtx_) {
         result.AddIssues(ExprCtx_->IssueManager.GetCompletedIssues());
     }
-    result.AddIssues(FinalIssues_);
     CheckFatalIssues(result, IssueReportTarget_);
     return result;
-}
-
-TIssue MakeNoBlocksInfoIssue(const TVector<TString>& names, bool isTypes) {
-    TIssue result;
-    TString msg = TStringBuilder() << "Most frequent " << (isTypes ? "types " : "callables ")
-                                   << "which do not support block mode: " << JoinRange(", ", names.begin(), names.end());
-    result.SetMessage(msg);
-    result.SetCode(isTypes ? TIssuesIds::CORE_TOP_UNSUPPORTED_BLOCK_TYPES : TIssuesIds::CORE_TOP_UNSUPPORTED_BLOCK_CALLABLES, TSeverityIds::S_INFO);
-    return result;
-}
-
-void TProgram::FinalizeIssues() {
-    FinalIssues_.Clear();
-    if (TypeCtx_) {
-        constexpr size_t TopCount = 10;
-        auto noBlockTypes = TypeCtx_->GetTopNoBlocksTypes(TopCount);
-        if (!noBlockTypes.empty()) {
-            FinalIssues_.AddIssue(MakeNoBlocksInfoIssue(noBlockTypes, /*isTypes=*/true));
-        }
-        auto noBlockCallables = TypeCtx_->GetTopNoBlocksCallables(TopCount);
-        if (!noBlockCallables.empty()) {
-            FinalIssues_.AddIssue(MakeNoBlocksInfoIssue(noBlockCallables, /*isTypes=*/false));
-        }
-    }
 }
 
 NThreading::TFuture<void> TProgram::CleanupLastSession() {

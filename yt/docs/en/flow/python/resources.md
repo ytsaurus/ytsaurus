@@ -2,7 +2,7 @@
 
 A companion resource holds an object shared by the jobs served by one Python process: for example, a client or reference data. Flow creates it from a registered factory and manages its lifecycle. Each companion process has its own instances, including when [Python CPU parallelism](getting-started.md#companion-process-count) uses several interpreters.
 
-Use this API after configuring the [Python companion](getting-started.md). For the worker proxy, resource dependencies and computation bindings, follow [Companion resource wiring](../concepts/companion.md#companion-resources).
+Use this API after configuring the [Python companion](getting-started.md). For the resource proxy, resource dependencies and computation bindings, follow [Companion resource wiring](../concepts/companion.md#companion-resources).
 
 ## Register a resource class {#registration}
 
@@ -31,6 +31,10 @@ Override the hooks needed by your resource. Their `ResourceContext` argument pro
 
 `context.resource_id` is the id from `spec.resources`. `context.parameters` contains the static resource parameters, including `companion_resource_class`; `context.dynamic_parameters` contains the dynamic parameters. Both are dictionaries. `context.dependencies` maps each dependency alias to its initialized `FlowResource`; without an alias, the dependency id is the key. Dependencies stay held while the dependent instance is alive.
 
+`context.incarnation_id` identifies the resource proxy on the worker or controller. `context.incarnation_generation` orders incarnations of this resource within the local resource manager. After recovery, a new object in the companion can have the same values.
+
+`context.target_revision` contains the target `ResourceRevision` or `None` if the proxy supplied no target. Its `revision_id` is the revision ID, and `spec` is an arbitrary YSON value or `None` if omitted. If your resource uses revisions, apply the target before `load` or `reconfigure` returns successfully.
+
 The context also provides the process-wide `http_client` and `https_client`; see [HTTP clients](http-client.md).
 
 ## Read a resource in user code {#access}
@@ -45,7 +49,7 @@ An instance can serve multiple jobs and threads concurrently. Synchronize access
 
 When `load` fails after the factory returned an instance, Flow attempts `unload` on that partial instance. A failed `reconfigure` removes the instance from service; a later successful initialization builds a fresh instance. Cleanup waits for existing holders to release it. An `Exception` from `unload` is logged and swallowed; other `BaseException` subclasses propagate.
 
-The worker retries initialization according to the [proxy configuration](../concepts/companion.md#companion-resource-failures). Make initialization safe to repeat, and release partially acquired objects in `unload`. Resource lifecycle handling does not make external effects transactional.
+The proxy retries initialization according to the [proxy configuration](../concepts/companion.md#companion-resource-failures). Make initialization safe to repeat, and release partially acquired objects in `unload`. Resource lifecycle handling does not make external effects transactional.
 
 ## Source and tests {#source-and-tests}
 

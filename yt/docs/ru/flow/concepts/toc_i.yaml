@@ -17,6 +17,8 @@ items:
     href: timers.md
   - name: Key Visitor Streams
     href: key_visitor.md
+  - name: Срок хранения стейта
+    href: state-retention.md
   - name: Гарантии обработки
     href: guarantees.md
   - name: Сохранение проблемных сообщений

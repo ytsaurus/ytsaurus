@@ -438,7 +438,7 @@ void TSource::CancelReader(const TError& error)
     // is still seen by the check below.
     auto readerFuture = std::exchange(ReaderFuture_, {});
     readerFuture.Cancel(error);
-    if (readerFuture.IsSet() && readerFuture.GetOrCrash().IsOK()) {
+    if (readerFuture.IsSetOK()) {
         readerFuture.GetOrCrash().Value()->GetReadyEvent().Cancel(error);
     }
 }
@@ -737,11 +737,6 @@ std::tuple<i64, TSystemTimestamp, i64> TSourceControllerTable::GetOrderingKey() 
     return {Era, EventTimestamp, EventOrdinal};
 }
 
-std::tuple<i64, TSystemTimestamp, TSystemTimestamp, std::string> TSourceControllerTable::GetV1OrderingKey() const
-{
-    return {Era, EventTimestamp, SystemTimestamp, Path.GetPath()};
-}
-
 std::string TSourceControllerTable::GetName() const
 {
     auto path = Path.Attributes().Find<NYPath::TYPath>("original_path").value_or(Path.GetPath());
@@ -905,8 +900,6 @@ void TSourceControllerState::Register(TRegistrar registrar)
     registrar.Parameter("active_cluster_unavailable_since", &TThis::ActiveClusterUnavailableSince)
         .Default(TInstant::Zero());
 
-    registrar.Parameter("mode", &TThis::Mode)
-        .Default();
     registrar.Parameter("cutover_era", &TThis::CutoverEra)
         .Default();
     registrar.Parameter("cutover_event_timestamp", &TThis::CutoverEventTimestamp)
@@ -933,8 +926,14 @@ TSourceController::TSourceController(
 void TSourceController::Init(IInitContextPtr initContext)
 {
     initContext->InitClient<TSourceControllerState>(State_, "v0");
-    const bool isNativeV2Source = GetContext()->SourceSpec->SourceClassName != TypeName<TSource>();
-    InitializeMigrationState(State_.Get(), isNativeV2Source);
+    if (!State_->EventNameOrder) {
+        State_->EventNameOrder = New<TEventNameOrder>();
+    }
+
+    if (!State_->ClusterProgress) {
+        State_->ClusterProgress = New<TClusterProgress>();
+    }
+
     for (const auto& table : State_->PendingCleanupTables) {
         table->SkipRemainingRows();
     }
@@ -945,91 +944,6 @@ void TSourceController::Sync()
 
 void TSourceController::Commit()
 { }
-
-void TSourceController::InitializeMigrationState(
-    TSourceControllerState* state,
-    bool isNativeV2Source)
-{
-    if (!state->Mode) {
-        const bool hasV2State = state->EventNameOrder || state->ClusterProgress;
-        const bool hasV1Progress =
-            state->Inited ||
-            !state->DistributingTable->Path.GetPath().empty() ||
-            state->DistributionFinished ||
-            state->Era != 0 ||
-            state->EraStartInstant != TInstant::Zero() ||
-            state->PendingCount != 0 ||
-            state->PendingBytes != 0 ||
-            state->ProcessedTables != 0 ||
-            state->LostTables != 0;
-        state->Mode = hasV2State || (!hasV1Progress && isNativeV2Source)
-            ? EMigrationMode::V2
-            : EMigrationMode::V1;
-    }
-
-    if (!state->EventNameOrder) {
-        state->EventNameOrder = New<TEventNameOrder>();
-    }
-    if (!state->ClusterProgress) {
-        state->ClusterProgress = New<TClusterProgress>();
-    }
-}
-
-void TSourceController::UpdateMigrationState(
-    TSourceControllerState* state,
-    bool allowV1Migration,
-    const std::vector<TSourceControllerTablePtr>& tables,
-    const TLogger& publicLogger)
-{
-    if (*state->Mode == EMigrationMode::V1 && allowV1Migration) {
-        if (!state->Inited || state->DistributingTable->Path.GetPath().empty()) {
-            state->Mode = EMigrationMode::V2;
-        } else {
-            state->Mode = EMigrationMode::Draining;
-            state->CutoverEra = state->Era;
-            state->CutoverEventTimestamp = state->DistributingTable->EventTimestamp;
-            state->CutoverProcessedTableNames.clear();
-            YT_TLOG_EVENT(publicLogger, ELogLevel::Info, "Static table source V1-to-V2 migration started draining the current timestamp")
-                .With("CutoverEra", *state->CutoverEra)
-                .With("CutoverEventTimestamp", *state->CutoverEventTimestamp);
-        }
-    }
-
-    if (*state->Mode != EMigrationMode::Draining) {
-        return;
-    }
-
-    YT_VERIFY(state->CutoverEra.has_value());
-    YT_VERIFY(state->CutoverEventTimestamp.has_value());
-    const auto& current = state->DistributingTable;
-    for (const auto& table : tables) {
-        if (table->RowCount > 0 &&
-            table->Era == *state->CutoverEra &&
-            table->EventTimestamp == *state->CutoverEventTimestamp &&
-            table->GetV1OrderingKey() <= current->GetV1OrderingKey() &&
-            !Contains(state->CutoverProcessedTableNames, table->GetName()))
-        {
-            state->CutoverProcessedTableNames.push_back(table->GetName());
-        }
-    }
-
-    if (!state->DistributionFinished) {
-        return;
-    }
-
-    const bool hasRemainingV1CutoverTable = AnyOf(tables, [&] (const TSourceControllerTablePtr& table) {
-        return table->RowCount > 0 &&
-            table->Era == *state->CutoverEra &&
-            table->EventTimestamp == *state->CutoverEventTimestamp &&
-            current->GetV1OrderingKey() < table->GetV1OrderingKey();
-    });
-    if (!hasRemainingV1CutoverTable) {
-        state->Mode = EMigrationMode::V2;
-        YT_TLOG_EVENT(publicLogger, ELogLevel::Info, "Static table source V1-to-V2 migration switched to V2 ordering")
-            .With("CutoverEra", *state->CutoverEra)
-            .With("CutoverEventTimestamp", *state->CutoverEventTimestamp);
-    }
-}
 
 TSystemTimestamp TSourceController::ExtractTimestamp(
     const INodePtr& node,
@@ -1101,7 +1015,6 @@ std::vector<TSourceControllerTablePtr> TSourceController::MakeTables(
     const TSourceControllerTablePtr& lastProcessingTable,
     i64 era,
     const TEventNameOrderPtr& nameOrder,
-    EMigrationMode mode,
     std::optional<i64> cutoverEra,
     std::optional<TSystemTimestamp> cutoverEventTimestamp,
     const std::vector<std::string>& cutoverProcessedTableNames)
@@ -1146,11 +1059,10 @@ std::vector<TSourceControllerTablePtr> TSourceController::MakeTables(
         dynamicSourceSpec,
         lastProcessingTable,
         nameOrder,
-        mode,
         cutoverEra,
         cutoverEventTimestamp,
         cutoverProcessedTableNames);
-    SortTables(result, mode);
+    SortTables(result);
 
     return result;
 }
@@ -1197,24 +1109,10 @@ void TSourceController::FilterTables(
     const TDynamicTableSourceParametersPtr& dynamicSourceParameters,
     const TSourceControllerTablePtr& lastProcessingTable,
     const TEventNameOrderPtr& nameOrder,
-    EMigrationMode mode,
     std::optional<i64> cutoverEra,
     std::optional<TSystemTimestamp> cutoverEventTimestamp,
     const std::vector<std::string>& cutoverProcessedTableNames)
 {
-    if (mode != EMigrationMode::V2) {
-        EraseIf(tables, [&] (const TSourceControllerTablePtr& table) {
-            if (dynamicSourceParameters->MinEventTimestamp.has_value() && table->EventTimestamp.Underlying() < *dynamicSourceParameters->MinEventTimestamp) {
-                return true;
-            }
-            if (dynamicSourceParameters->MaxEventTimestamp.has_value() && table->EventTimestamp.Underlying() > *dynamicSourceParameters->MaxEventTimestamp) {
-                return true;
-            }
-            return false;
-        });
-        return;
-    }
-
     auto lastCoarseKey = std::tie(lastProcessingTable->Era, lastProcessingTable->EventTimestamp);
     EraseIf(tables, [&] (const TSourceControllerTablePtr& table) {
         if (dynamicSourceParameters->MinEventTimestamp.has_value() && table->EventTimestamp.Underlying() < *dynamicSourceParameters->MinEventTimestamp) {
@@ -1250,29 +1148,22 @@ void TSourceController::FilterTables(
 
 bool TSourceController::IsTableLess(
     const TSourceControllerTablePtr& lhs,
-    const TSourceControllerTablePtr& rhs,
-    EMigrationMode mode)
+    const TSourceControllerTablePtr& rhs)
 {
-    return mode == EMigrationMode::V2
-        ? lhs->GetOrderingKey() < rhs->GetOrderingKey()
-        : lhs->GetV1OrderingKey() < rhs->GetV1OrderingKey();
+    return lhs->GetOrderingKey() < rhs->GetOrderingKey();
 }
 
 bool TSourceController::IsSameTableKey(
     const TSourceControllerTablePtr& lhs,
-    const TSourceControllerTablePtr& rhs,
-    EMigrationMode mode)
+    const TSourceControllerTablePtr& rhs)
 {
-    return !IsTableLess(lhs, rhs, mode) && !IsTableLess(rhs, lhs, mode);
+    return !IsTableLess(lhs, rhs) && !IsTableLess(rhs, lhs);
 }
 
 void TSourceController::SortTables(
-    std::vector<TSourceControllerTablePtr>& tables,
-    EMigrationMode mode)
+    std::vector<TSourceControllerTablePtr>& tables)
 {
-    std::sort(tables.begin(), tables.end(), [&] (const auto& lhs, const auto& rhs) {
-        return IsTableLess(lhs, rhs, mode);
-    });
+    std::sort(tables.begin(), tables.end(), IsTableLess);
 }
 
 std::vector<TSourceControllerTablePtr> TSourceController::ListClusterTables(
@@ -1282,7 +1173,6 @@ std::vector<TSourceControllerTablePtr> TSourceController::ListClusterTables(
     i64 era,
     const TSourceControllerTablePtr& lastProcessingTable,
     const TEventNameOrderPtr& nameOrder,
-    EMigrationMode mode,
     std::optional<i64> cutoverEra,
     std::optional<TSystemTimestamp> cutoverEventTimestamp,
     const std::vector<std::string>& cutoverProcessedTableNames)
@@ -1301,7 +1191,6 @@ std::vector<TSourceControllerTablePtr> TSourceController::ListClusterTables(
         lastProcessingTable,
         era,
         nameOrder,
-        mode,
         cutoverEra,
         cutoverEventTimestamp,
         cutoverProcessedTableNames);
@@ -1313,16 +1202,10 @@ TListedTables TSourceController::GetTables(
     i64 era,
     const TSourceControllerTablePtr& lastProcessingTable,
     const TEventNameOrderPtr& nameOrder,
-    EMigrationMode mode,
     std::optional<i64> cutoverEra,
     std::optional<TSystemTimestamp> cutoverEventTimestamp,
     std::vector<std::string> cutoverProcessedTableNames)
 {
-    THROW_ERROR_EXCEPTION_IF(
-        mode != EMigrationMode::V2 && IsMultiCluster(sourceParameters),
-        "Multi-cluster input is not supported while static table source is in %Qlv migration mode",
-        mode);
-
     if (IsMultiCluster(sourceParameters)) {
         return GetMultiClusterTables(
             sourceParameters,
@@ -1330,7 +1213,6 @@ TListedTables TSourceController::GetTables(
             era,
             lastProcessingTable,
             nameOrder,
-            mode,
             cutoverEra,
             cutoverEventTimestamp,
             cutoverProcessedTableNames);
@@ -1341,7 +1223,6 @@ TListedTables TSourceController::GetTables(
         era,
         lastProcessingTable,
         nameOrder,
-        mode,
         cutoverEra,
         cutoverEventTimestamp,
         cutoverProcessedTableNames);
@@ -1353,7 +1234,6 @@ TListedTables TSourceController::GetMultiClusterTables(
     i64 era,
     const TSourceControllerTablePtr& lastProcessingTable,
     const TEventNameOrderPtr& nameOrder,
-    EMigrationMode mode,
     std::optional<i64> cutoverEra,
     std::optional<TSystemTimestamp> cutoverEventTimestamp,
     const std::vector<std::string>& cutoverProcessedTableNames)
@@ -1380,7 +1260,6 @@ TListedTables TSourceController::GetMultiClusterTables(
                     era,
                     lastProcessingTable,
                     nameOrder,
-                    mode,
                     cutoverEra,
                     cutoverEventTimestamp,
                     cutoverProcessedTableNames));
@@ -1407,7 +1286,6 @@ TListedTables TSourceController::GetSingleClusterTables(
     i64 era,
     const TSourceControllerTablePtr& lastProcessingTable,
     const TEventNameOrderPtr& nameOrder,
-    EMigrationMode mode,
     std::optional<i64> cutoverEra,
     std::optional<TSystemTimestamp> cutoverEventTimestamp,
     const std::vector<std::string>& cutoverProcessedTableNames)
@@ -1432,7 +1310,6 @@ TListedTables TSourceController::GetSingleClusterTables(
             lastProcessingTable,
             era,
             nameOrder,
-            mode,
             cutoverEra,
             cutoverEventTimestamp,
             cutoverProcessedTableNames),
@@ -1484,37 +1361,14 @@ void TSourceController::EnsureCurrentPresent(
 void TSourceController::ReconcileDistributingTable(TListedTables listed)
 {
     auto* state = State_.Get();
-    UpdateMigrationState(
-        state,
-        GetDynamicParameters()->AllowV1Migration,
-        listed.Tables,
-        GetContext()->PublicLogger);
-
-    const auto mode = *state->Mode;
     auto updateState = [&] {
-        UpdateControllerState(state, listed.Tables, GetContext()->PublicLogger, mode);
+        UpdateControllerState(state, listed.Tables, GetContext()->PublicLogger);
     };
-    if (mode != EMigrationMode::V2) {
-        if (state->Inited) {
-            EraseIf(listed.Tables, [&] (const TSourceControllerTablePtr& table) {
-                return table->RowCount == 0 || IsTableLess(table, state->DistributingTable, mode);
-            });
-        } else {
-            EraseIf(listed.Tables, [] (const TSourceControllerTablePtr& table) {
-                return table->RowCount == 0;
-            });
-        }
-        SortTables(listed.Tables, mode);
-        updateState();
-        return;
-    }
-
     FilterTables(
         listed.Tables,
         GetDynamicParameters(),
         state->DistributingTable,
         state->EventNameOrder,
-        mode,
         state->CutoverEra,
         state->CutoverEventTimestamp,
         state->CutoverProcessedTableNames);
@@ -1524,10 +1378,10 @@ void TSourceController::ReconcileDistributingTable(TListedTables listed)
     AssignEventOrdinals(listed.Tables, state);
     if (state->Inited) {
         EraseIf(listed.Tables, [&] (const TSourceControllerTablePtr& table) {
-            return IsTableLess(table, state->DistributingTable, mode);
+            return IsTableLess(table, state->DistributingTable);
         });
     }
-    SortTables(listed.Tables, mode);
+    SortTables(listed.Tables);
 
     const auto& current = state->DistributingTable;
 
@@ -1798,29 +1652,22 @@ void TSourceController::AssignEventOrdinals(
 void TSourceController::UpdateControllerState(
     TSourceControllerState* state,
     const std::vector<TSourceControllerTablePtr>& tables,
-    const TLogger& publicLogger,
-    EMigrationMode mode)
+    const TLogger& publicLogger)
 {
     if (state->EraStartInstant == TInstant::Zero()) {
         state->EraStartInstant = TInstant::Now();
     }
 
-    YT_VERIFY(std::is_sorted(tables.begin(), tables.end(), [&] (const auto& lhs, const auto& rhs) {
-        return IsTableLess(lhs, rhs, mode);
-    }));
+    YT_VERIFY(std::is_sorted(tables.begin(), tables.end(), IsTableLess));
     for (auto& table : tables) {
         YT_VERIFY(table->RowCount != 0, Format("Table %Qv is empty", table->Path));
-        if (mode == EMigrationMode::V2) {
-            YT_VERIFY(!IsTableLess(table, state->DistributingTable, mode), Format("Table %Qv has outdated ordering key (Key: %v, ThresholdKey: %v)", table->Path, table->GetOrderingKey(), state->DistributingTable->GetOrderingKey()));
-        } else {
-            YT_VERIFY(!IsTableLess(table, state->DistributingTable, mode), Format("Table %Qv has outdated ordering key (Key: %v, ThresholdKey: %v)", table->Path, table->GetV1OrderingKey(), state->DistributingTable->GetV1OrderingKey()));
-        }
+        YT_VERIFY(!IsTableLess(table, state->DistributingTable), Format("Table %Qv has outdated ordering key (Key: %v, ThresholdKey: %v)", table->Path, table->GetOrderingKey(), state->DistributingTable->GetOrderingKey()));
     }
 
     auto it = tables.begin();
 
     // Skip/check current.
-    if (it != tables.end() && IsSameTableKey(*it, state->DistributingTable, mode)) {
+    if (it != tables.end() && IsSameTableKey(*it, state->DistributingTable)) {
         ++it;
     } else {
         if (state->DistributingTable->GetNotDistributedRows() != 0) {
@@ -1851,6 +1698,15 @@ void TSourceController::UpdateControllerState(
     for (; it != tables.end(); ++it) {
         state->PendingCount += (*it)->RowCount;
         state->PendingBytes += (*it)->ByteSize;
+    }
+
+    if (state->CutoverEra && state->CutoverEventTimestamp &&
+        std::tie(state->DistributingTable->Era, state->DistributingTable->EventTimestamp) >
+            std::tie(*state->CutoverEra, *state->CutoverEventTimestamp))
+    {
+        state->CutoverEra.reset();
+        state->CutoverEventTimestamp.reset();
+        state->CutoverProcessedTableNames.clear();
     }
 
     if (needStartNewTable) {
@@ -1911,7 +1767,6 @@ bool TSourceController::CheckDistributingTable()
             State_->Era,
             State_->DistributingTable,
             NYTree::CloneYsonStruct(State_->EventNameOrder),
-            *State_->Mode,
             State_->CutoverEra,
             State_->CutoverEventTimestamp,
             State_->CutoverProcessedTableNames)

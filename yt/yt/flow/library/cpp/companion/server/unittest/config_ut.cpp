@@ -55,13 +55,20 @@ TEST_F(TCompanionEnvConfigTest, MissingModeThrows)
         "YT_FLOW_MODE");
 }
 
-TEST_F(TCompanionEnvConfigTest, NonWorkerModeThrows)
+TEST_F(TCompanionEnvConfigTest, ControllerModeAllowed)
 {
     SetEnv("YT_FLOW_MODE", "Controller");
+    SetEnv("YT_FLOW_COMPANION_CONFIG", R"({transport="yt_rpc";unix_domain_socket_path="/tmp/companion.sock"})");
+    EXPECT_EQ(LoadCompanionExecutionConfigFromEnv()->UnixDomainSocketPath, "/tmp/companion.sock");
+}
+
+TEST_F(TCompanionEnvConfigTest, InvalidModeThrows)
+{
+    SetEnv("YT_FLOW_MODE", "Runner");
     SetEnv("YT_FLOW_COMPANION_CONFIG", "{port=12345}");
     EXPECT_THROW_WITH_SUBSTRING(
         LoadCompanionExecutionConfigFromEnv(),
-        "non-worker mode");
+        "expected Worker or Controller");
 }
 
 TEST_F(TCompanionEnvConfigTest, MissingConfigThrows)

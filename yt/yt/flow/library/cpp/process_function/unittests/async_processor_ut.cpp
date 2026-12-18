@@ -11,7 +11,9 @@
 #include <yt/yt/flow/library/cpp/computation/async_processor_manager.h>
 
 #include <yt/yt/flow/library/cpp/common/async_processor.h>
+#include <yt/yt/flow/library/cpp/common/input_context.h>
 #include <yt/yt/flow/library/cpp/common/key.h>
+#include <yt/yt/flow/library/cpp/common/message_trace_context.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/runtime_context.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
@@ -36,10 +38,15 @@ using namespace NConcurrency;
 struct TProbeTask
     : public TYsonMessage
 {
+    std::string TraceParent;
+
     REGISTER_YSON_STRUCT(TProbeTask);
 
-    static void Register(TRegistrar /*registrar*/)
-    { }
+    static void Register(TRegistrar registrar)
+    {
+        registrar.Parameter("trace_parent", &TThis::TraceParent)
+            .Default();
+    }
 };
 
 struct TProbeResult
@@ -66,6 +73,9 @@ public:
     std::vector<TWatermarkStatePtr> WatermarkStates;
     std::vector<IOutputCollectorPtr> Outputs;
     IComputationTracerPtr InitTracer;
+    bool Propagate = true;
+    NTracing::TTraceContextPtr StartContext;
+    NTracing::TTraceContextPtr ResultContext;
 
     void Init(const IRuntimeInitContextPtr& initContext) override
     {
@@ -74,15 +84,28 @@ public:
         initContext->InitAsyncProcessor(
             Processor_,
             "probe",
-            BIND([] (TIntrusivePtr<TProbeTask> /*task*/) {
-                return MakeFuture(New<TProbeResult>());
-            }),
-            BIND(&TAsyncProbeFunction::OnResult, Unretained(this)));
+            Propagate
+                ? BIND(&TAsyncProbeFunction::Start, Unretained(this))
+                : BIND_NO_PROPAGATE(&TAsyncProbeFunction::Start, Unretained(this)),
+            Propagate
+                ? BIND(&TAsyncProbeFunction::OnResult, Unretained(this))
+                : BIND_NO_PROPAGATE(&TAsyncProbeFunction::OnResult, Unretained(this)));
         Descriptor = Processor_.GetDescriptor();
+    }
+
+    void ProcessTimer(const TInputTimerConstPtr&, const IOutputCollectorPtr& output, const IRuntimeContextPtr&) override
+    {
+        output->Add(Processor_, New<TProbeTask>());
     }
 
 private:
     TAsyncProcessorHandle<TProbeTask, TProbeResult> Processor_;
+
+    TFuture<TIntrusivePtr<TProbeResult>> Start(TIntrusivePtr<TProbeTask> /*task*/)
+    {
+        StartContext = NTracing::TryGetCurrentTraceContext();
+        return MakeFuture(New<TProbeResult>());
+    }
 
     void OnResult(
         const TCompletedAsyncTask<TProbeTask, TProbeResult>& completedTask,
@@ -91,6 +114,7 @@ private:
     {
         auto result = completedTask.GetResult()
             .ValueOrThrow();
+        ResultContext = NTracing::TryGetCurrentTraceContext();
         Values.push_back(result->Value);
         WatermarkStates.push_back(context->GetEpochWatermarkState());
         Outputs.push_back(output);
@@ -99,6 +123,118 @@ private:
 };
 
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TAsyncProbeFunction);
+
+class TDefaultTracingFunction
+    : public IProcessFunction
+{
+public:
+    std::vector<NTracing::TTraceContextPtr> Contexts;
+    NTracing::TTraceContextPtr InitContext;
+    bool Fail = false;
+
+    void Init(const IRuntimeInitContextPtr& /*context*/) override
+    {
+        InitContext = NTracing::TryGetCurrentTraceContext();
+    }
+
+    void ProcessMessage(const TInputMessageConstPtr&, const IOutputCollectorPtr&, const IRuntimeContextPtr&) override
+    {
+        RecordContext();
+    }
+
+    void ProcessTimer(const TInputTimerConstPtr&, const IOutputCollectorPtr&, const IRuntimeContextPtr&) override
+    {
+        RecordContext();
+    }
+
+    void ProcessVisit(const TInputVisitConstPtr&, const IOutputCollectorPtr&, const IRuntimeContextPtr&) override
+    {
+        RecordContext();
+    }
+
+private:
+    void RecordContext()
+    {
+        auto* current = NTracing::TryGetCurrentTraceContext();
+        ASSERT_TRUE(current);
+        EXPECT_FALSE(current->IsRecorded());
+        NTracing::TChildTraceContextGuard child("NoMessageTrace");
+        EXPECT_EQ(NTracing::TryGetCurrentTraceContext(), current);
+        Contexts.push_back(current);
+        if (Fail) {
+            THROW_ERROR_EXCEPTION("User callback failed");
+        }
+    }
+};
+
+YT_FLOW_DEFINE_PROCESS_FUNCTION(TDefaultTracingFunction);
+
+constexpr TStringBuf AsyncTraceParent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
+
+class TTracedAsyncFunction
+    : public IProcessFunction
+{
+public:
+    NTracing::TTraceContextPtr MessageSpan;
+    NTracing::TTraceContextPtr StartSpan;
+    NTracing::TTraceContextPtr ResultSpan;
+
+    void Init(const IRuntimeInitContextPtr& initContext) override
+    {
+        initContext->InitAsyncProcessor(
+            Processor_,
+            "traced_probe",
+            BIND_NO_PROPAGATE(&TTracedAsyncFunction::Start, Unretained(this)),
+            BIND_NO_PROPAGATE(&TTracedAsyncFunction::OnResult, Unretained(this)));
+    }
+
+    void ProcessMessage(
+        const TInputMessageConstPtr& /*message*/,
+        const IOutputCollectorPtr& /*output*/,
+        const IRuntimeContextPtr& /*context*/) override
+    {
+        auto span = TryCreateMessageTraceContext("ProcessMessage", AsyncTraceParent);
+        ASSERT_TRUE(span);
+        NTracing::TTraceContextGuard guard(span);
+        MessageSpan = span;
+    }
+
+    void ProcessTimer(
+        const TInputTimerConstPtr& /*timer*/,
+        const IOutputCollectorPtr& output,
+        const IRuntimeContextPtr& /*context*/) override
+    {
+        ASSERT_TRUE(MessageSpan);
+        auto task = New<TProbeTask>();
+        task->TraceParent = NTracing::FormatTraceParent(MessageSpan->GetSpanContext());
+        output->Add(Processor_, std::move(task));
+    }
+
+private:
+    TAsyncProcessorHandle<TProbeTask, TProbeResult> Processor_;
+
+    TFuture<TIntrusivePtr<TProbeResult>> Start(TIntrusivePtr<TProbeTask> task)
+    {
+        auto span = TryCreateMessageTraceContext("Start", task->TraceParent);
+        THROW_ERROR_EXCEPTION_UNLESS(span, "Expected a sampled start span");
+        NTracing::TTraceContextGuard guard(span);
+        StartSpan = span;
+        return MakeFuture(New<TProbeResult>());
+    }
+
+    void OnResult(
+        const TCompletedAsyncTask<TProbeTask, TProbeResult>& completedTask,
+        const IOutputCollectorPtr& /*output*/,
+        const IRuntimeContextPtr& /*context*/)
+    {
+        auto span = TryCreateMessageTraceContext("Result", completedTask.GetTask().TraceParent);
+        ASSERT_TRUE(span);
+        NTracing::TTraceContextGuard guard(span);
+        ResultSpan = span;
+    }
+};
+
+YT_FLOW_DEFINE_PROCESS_FUNCTION(TTracedAsyncFunction);
 
 //! Sends a task from every timer and counts the tasks of the key in its state. The result handler sends
 //! one more task after a failed one; otherwise it adds a timer whose trigger is that count.
@@ -269,6 +405,141 @@ TUntypedCompletedAsyncTaskPtr MakeCompletedTask(TAsyncProcessorDescriptorPtr pro
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TEST(TProcessFunctionAsyncProcessorTest, HostAndHarnessDisableTracingOncePerBatch)
+{
+    auto queue = New<TActionQueue>("UserTracingTest");
+    auto invoker = queue->GetInvoker();
+    WaitFor(BIND([&] {
+        auto epoch = NTracing::TTraceContext::NewRoot("Epoch");
+        epoch->SetSampled(true);
+        NTracing::TCurrentTraceContextGuard epochGuard(epoch);
+        auto key = MakeKey<ui64>(1);
+        auto input = New<TInputContext>(
+            std::vector{MakeTestMessage("input", key, New<NTableClient::TTableSchema>())},
+            std::vector{MakeTestTimer(key, TSystemTimestamp(1))},
+            std::vector{MakeTestVisit(key, "input")});
+        for (bool useHarness : {false, true}) {
+            TTestStateEnvironment environment;
+            TIntrusivePtr<TDefaultTracingFunction> function;
+            TCallback<void()> process;
+            if (useHarness) {
+                function = New<TDefaultTracingFunction>();
+                auto harness = std::make_shared<TProcessFunctionTestHarness>(environment, function);
+                process = BIND_NO_PROPAGATE([harness, input] {
+                    harness->RunEpoch(input);
+                });
+            } else {
+                auto spec = MakeSpec("NYT::NFlow::TProcessFunctionComputation");
+                spec->ProcessingFunction = std::string(TypeName<TDefaultTracingFunction>());
+                auto computation = New<TSeededAdapterComputation>(
+                    MakeAdapterTestComputationContext(invoker, spec),
+                    MakeAdapterTestDynamicComputationContext());
+                computation->DoInit(environment.GetStateManager()->CreateContext());
+                computation->UpdateWatermarkState(New<TWatermarkState>());
+                computation->ApplyPendingStates();
+                function = DynamicPointerCast<TDefaultTracingFunction>(computation->Function_);
+                process = BIND_NO_PROPAGATE([computation, input] {
+                    computation->DoProcess(input, New<TRecordingOutputCollector>());
+                });
+            }
+            process();
+            EXPECT_EQ(function->InitContext, epoch);
+            ASSERT_EQ(function->Contexts.size(), 3u);
+            auto disabled = function->Contexts.front();
+            for (const auto& context : function->Contexts) {
+                EXPECT_EQ(context, disabled);
+            }
+            EXPECT_TRUE(disabled->IsFinished());
+            EXPECT_EQ(NTracing::TryGetCurrentTraceContext(), epoch.Get());
+            const auto cpu = epoch->GetElapsedCpuTime();
+            constexpr NProfiling::TCpuDuration Delta = 100;
+            disabled->IncrementElapsedCpuTime(Delta);
+            EXPECT_EQ(epoch->GetElapsedCpuTime(), cpu + Delta);
+            function->Fail = true;
+            EXPECT_THROW_WITH_SUBSTRING(process(), "User callback failed");
+            EXPECT_EQ(NTracing::TryGetCurrentTraceContext(), epoch.Get());
+            EXPECT_TRUE(epoch->IsSampled());
+            EXPECT_FALSE(epoch->IsFinished());
+        }
+    }).AsyncVia(invoker)
+            .Run())
+        .ThrowOnError();
+}
+
+TEST(TProcessFunctionAsyncProcessorTest, HarnessAsyncCallbacksDisableTracing)
+{
+    auto epoch = NTracing::TTraceContext::NewRoot("Epoch");
+    epoch->SetSampled(true);
+    NTracing::TCurrentTraceContextGuard epochGuard(epoch);
+    TTestStateEnvironment environment;
+    auto function = New<TAsyncProbeFunction>();
+    function->Propagate = false;
+    TProcessFunctionTestHarness harness(environment, function);
+    harness.RunEpoch({}, {MakeTestTimer(MakeKey<ui64>(1), TSystemTimestamp(1))});
+    harness.RunEpoch({}, {}, {});
+    for (const auto& context : {function->StartContext, function->ResultContext}) {
+        ASSERT_TRUE(context);
+        EXPECT_FALSE(context->IsRecorded());
+        EXPECT_TRUE(context->IsFinished());
+    }
+    EXPECT_EQ(NTracing::TryGetCurrentTraceContext(), epoch.Get());
+    EXPECT_TRUE(epoch->IsSampled());
+    EXPECT_FALSE(epoch->IsFinished());
+}
+
+TEST(TProcessFunctionAsyncProcessorTest, DirectCallbacksDisableTracingAndPreserveCapturedContext)
+{
+    auto queue = New<TActionQueue>("AsyncTracingTest");
+    auto invoker = queue->GetInvoker();
+    WaitFor(BIND([&] {
+        TTestStateEnvironment environment;
+        auto epoch = NTracing::TTraceContext::NewRoot("Epoch");
+        epoch->SetSampled(true);
+        NTracing::TCurrentTraceContextGuard epochGuard(epoch);
+        auto runtime = TTestRuntimeContextBuilder().Build();
+        for (bool propagate : {false, true}) {
+            auto manager = New<TAsyncProcessorManager>(invoker, NProfiling::TProfiler(), NLogging::TLogger("Test"));
+            auto init = New<TRuntimeInitContext>(
+                environment.GetStateManager()->CreateContext(/*prefix*/ {}, manager),
+                environment.GetStateManager(),
+                environment.GetComputationId(),
+                environment.GetPartitionId(),
+                /*parametersNode*/ nullptr,
+                /*parametersObject*/ nullptr,
+                THashMap<TResourceId, IResourcePtr>{},
+                NProfiling::TProfiler(),
+                /*httpClient*/ nullptr,
+                /*httpsClient*/ nullptr,
+                BIND_NO_PROPAGATE([runtime] {
+                    return runtime;
+                }));
+            auto function = New<TAsyncProbeFunction>();
+            function->Propagate = propagate;
+            function->Init(init);
+            WaitFor(function->Descriptor->Start(New<TProbeTask>())).ThrowOnError();
+            function->Descriptor->ResultHandler(MakeCompletedTask(function->Descriptor, 1), New<TRecordingOutputCollector>());
+            for (const auto& context : {function->StartContext, function->ResultContext}) {
+                ASSERT_TRUE(context);
+                EXPECT_EQ(context->IsSampled(), propagate);
+                if (propagate) {
+                    EXPECT_EQ(context, epoch);
+                } else {
+                    EXPECT_FALSE(context->IsRecorded());
+                    EXPECT_TRUE(context->IsFinished());
+                    const auto cpu = epoch->GetElapsedCpuTime();
+                    context->IncrementElapsedCpuTime(100);
+                    EXPECT_EQ(epoch->GetElapsedCpuTime(), cpu + 100);
+                }
+            }
+            EXPECT_EQ(NTracing::TryGetCurrentTraceContext(), epoch.Get());
+            EXPECT_FALSE(epoch->IsFinished());
+            manager->Stop();
+        }
+    }).AsyncVia(invoker)
+            .Run())
+        .ThrowOnError();
+}
+
 // The results are processed before DoProcess(), which is where the adapter refreshes the runtime
 // context for the other hooks, so every result handler must see the state of its own epoch.
 TEST(TProcessFunctionAsyncProcessorTest, ResultHandlerGetsContextOfCurrentEpoch)
@@ -307,6 +578,78 @@ TEST(TProcessFunctionAsyncProcessorTest, ResultHandlerGetsContextOfCurrentEpoch)
     EXPECT_EQ(function->Values, std::vector<i64>({1, 2}));
     EXPECT_EQ(function->WatermarkStates, watermarkStates);
     EXPECT_EQ(function->Outputs, outputs);
+}
+
+TEST(TProcessFunctionAsyncProcessorTest, ExplicitlyCarriesTraceParentAcrossCallbacks)
+{
+    auto queue = New<TActionQueue>("AsyncProcessorTraceTest");
+    auto invoker = queue->GetInvoker();
+    auto spec = MakeSpec("NYT::NFlow::TProcessFunctionComputation");
+    spec->ProcessingFunction = std::string(TypeName<TTracedAsyncFunction>());
+    auto context = MakeAdapterTestComputationContext(invoker, std::move(spec));
+    auto dynamicContext = MakeAdapterTestDynamicComputationContext();
+    TTestStateEnvironment environment;
+    auto manager = New<TAsyncProcessorManager>(invoker, NProfiling::TProfiler(), NLogging::TLogger("Test"));
+    auto timer = MakeTestTimer(MakeKey<ui64>(1), TSystemTimestamp(1));
+    auto output = New<TRecordingOutputCollector>();
+    const auto& stateManager = environment.GetStateManager();
+    auto computation = WaitFor(
+        BIND([context, dynamicContext, stateManager, manager, timer, output] {
+            auto computation = New<TSeededAdapterComputation>(context, dynamicContext);
+            computation->DoInit(stateManager->CreateContext(/*prefix*/ {}, manager));
+            computation->UpdateWatermarkState(New<TWatermarkState>());
+            computation->ApplyPendingStates();
+
+            auto message = MakeTestMessage("input", timer->Key, New<NTableClient::TTableSchema>());
+            computation->DoProcess(
+                New<TInputContext>(std::vector{message}, std::vector<TInputTimerConstPtr>{}),
+                output);
+            computation->DoProcess(
+                New<TInputContext>(std::vector<TInputMessageConstPtr>{}, std::vector{timer}),
+                output);
+            EXPECT_EQ(output->GetTasks().size(), 1u);
+
+            auto ambient = NTracing::TTraceContext::NewRoot("Start epoch");
+            NTracing::TCurrentTraceContextGuard guard(ambient);
+            manager->Start(output->GetTasks());
+            EXPECT_EQ(NTracing::TryGetCurrentTraceContext(), ambient.Get());
+            return computation;
+        }).AsyncVia(invoker)
+            .Run())
+        .ValueOrThrow();
+
+    auto function = DynamicPointerCast<TTracedAsyncFunction>(computation->Function_);
+    ASSERT_TRUE(function);
+
+    WaitFor(
+        BIND([manager, timer, output] {
+            auto tasks = manager->TakeReady({timer->StreamId}, /*maxRows*/ 1, /*maxByteSize*/ 1_KB);
+            EXPECT_EQ(tasks.size(), 1u);
+            if (!tasks.empty()) {
+                auto ambient = NTracing::TTraceContext::NewRoot("Result epoch");
+                NTracing::TCurrentTraceContextGuard guard(ambient);
+                tasks.front()->Processor->ResultHandler(tasks.front(), output->SetParents({}, {timer}, {}));
+                EXPECT_EQ(NTracing::TryGetCurrentTraceContext(), ambient.Get());
+            }
+            manager->Stop();
+        }).AsyncVia(invoker)
+            .Run())
+        .ThrowOnError();
+
+    ASSERT_TRUE(function->MessageSpan);
+    ASSERT_TRUE(function->StartSpan);
+    ASSERT_TRUE(function->ResultSpan);
+    NTracing::TSpanContext remote;
+    ASSERT_TRUE(NTracing::TryParseTraceParent(AsyncTraceParent, remote));
+    EXPECT_EQ(function->MessageSpan->GetTraceId(), remote.TraceId);
+    EXPECT_EQ(function->MessageSpan->GetParentSpanId(), remote.SpanId);
+    for (const auto& span : {function->StartSpan, function->ResultSpan}) {
+        EXPECT_TRUE(span->IsFinished());
+        EXPECT_TRUE(span->IsSampled());
+        EXPECT_EQ(span->GetTraceId(), remote.TraceId);
+        EXPECT_EQ(span->GetParentSpanId(), function->MessageSpan->GetSpanId());
+    }
+    EXPECT_NE(function->StartSpan->GetSpanId(), function->ResultSpan->GetSpanId());
 }
 
 // The job context of a computation without async processors has no manager.

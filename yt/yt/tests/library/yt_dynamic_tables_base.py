@@ -6,7 +6,8 @@ from yt_commands import (
     wait, ls, get, set, exists, create_dynamic_table, set_node_decommissioned,
     disable_tablet_cells_on_node, get_driver, get_cluster_drivers, print_debug,
     remove, insert_rows, write_hunks, build_snapshot, enable_tablet_cells_on_node, alter_table,
-    sync_mount_table, sync_unmount_table
+    sync_mount_table, sync_unmount_table,
+    execute_batch, make_batch_request, get_batch_output
 )
 
 # Used by SmoothMovementHelper by name lookup.
@@ -133,37 +134,40 @@ class DynamicTablesBase(YTEnvSetup):
                 cell_id
             )
 
+        def _get_values(self, paths, driver):
+            if not paths:
+                return {}
+            responses = execute_batch([
+                make_batch_request("get", path=path, return_only_value=True)
+                for path in paths
+            ], driver=driver)
+            return {path: get_batch_output(response) for path, response in zip(paths, responses)}
+
         def _capture_cell_orchids(self, strict=False):
             cells_by_cluster = {}
             for cluster in self._clusters:
                 driver = get_driver(cluster=cluster)
-                cell_ids = []
+                paths = [
+                    "//sys/tablet_cell_bundles/{0}/@tablet_cell_ids".format(bundle)
+                    for bundle in self._tablet_bundles
+                ] + [
+                    "//sys/chaos_cell_bundles/{0}/@tablet_cell_ids".format(bundle)
+                    for bundle in self._chaos_bundles
+                ] + ["#{0}/@cell_ids".format(area_id) for area_id in self._area_ids]
+                cell_ids = [cell_id for ids in self._get_values(paths, driver).values() for cell_id in ids]
+                peers_paths = ["#{0}/@peers".format(cell_id) for cell_id in cell_ids]
+                peers_by_cell = self._get_values(peers_paths, driver)
 
-                for bundle in self._tablet_bundles:
-                    cell_ids += get("//sys/tablet_cell_bundles/{0}/@tablet_cell_ids".format(bundle), driver=driver)
-                for bundle in self._chaos_bundles:
-                    cell_ids += get("//sys/chaos_cell_bundles/{0}/@tablet_cell_ids".format(bundle), driver=driver)
-                for area_id in self._area_ids:
-                    cell_ids += get("#{0}/@cell_ids".format(area_id), driver=driver)
-
-                cells = [
-                    cell for cell in
-                    ls("//sys/tablet_cells", attributes=["id", "peers"], driver=driver)
-                    + ls("//sys/chaos_cells", attributes=["id", "peers"], driver=driver)
-                    if cell.attributes["id"] in cell_ids
-                ]
-                assert len(cells) == len(cell_ids)
-
-                if strict and any(["address" not in peer for cell in cells for peer in cell.attributes["peers"]]):
+                if strict and any("address" not in peer for peers in peers_by_cell.values() for peer in peers):
                     return None
 
                 cells_by_cluster[cluster] = {
-                    cell.attributes["id"]: [
-                        self._peer_orchid(peer["address"], cell.attributes["id"])
-                        for peer in cell.attributes["peers"]
+                    cell_id: [
+                        self._peer_orchid(peer["address"], cell_id)
+                        for peer in peers_by_cell["#{0}/@peers".format(cell_id)]
                         if not peer.get("alien", False)
                     ]
-                    for cell in cells
+                    for cell_id in cell_ids
                 }
 
             return cells_by_cluster
@@ -178,11 +182,23 @@ class DynamicTablesBase(YTEnvSetup):
 
                 for cluster in self._clusters:
                     driver = get_driver(cluster=cluster)
-                    for cell_id, peers_orchids in cell_orchids[cluster].items():
-                        expected_config_version = get("#{0}/@config_version".format(cell_id), driver=driver)
-
-                        try:
-                            config_versions = [get("{0}/config_version".format(orchid), driver=driver) for orchid in peers_orchids]
+                    cells = cell_orchids[cluster]
+                    paths = ["#{0}/@config_version".format(cell_id) for cell_id in cells] + [
+                        "{0}/{1}".format(orchid, suffix)
+                        for peers_orchids in cells.values()
+                        for orchid in peers_orchids
+                        for suffix in ["config_version", "hydra/active"]
+                    ]
+                    health_paths = ["#{0}/@health".format(cell_id) for cell_id in cells]
+                    try:
+                        values = self._get_values(paths, driver)
+                        health_values = [
+                            self._get_values(health_paths, other_driver)
+                            for other_driver in get_cluster_drivers(driver)
+                        ]
+                        for cell_id, peers_orchids in cells.items():
+                            expected_config_version = values["#{0}/@config_version".format(cell_id)]
+                            config_versions = [values["{0}/config_version".format(orchid)] for orchid in peers_orchids]
                             if any(version != expected_config_version for version in config_versions):
                                 print_debug("Cell {0} is not ready: expected config version: {1}, versions got: {2}".format(
                                     cell_id,
@@ -191,17 +207,17 @@ class DynamicTablesBase(YTEnvSetup):
                                 ))
                                 return False
 
-                            peers_active = [get("{0}/hydra/active".format(orchid), driver=driver) for orchid in peers_orchids]
+                            peers_active = [values["{0}/hydra/active".format(orchid)] for orchid in peers_orchids]
                             if not all(peers_active):
                                 print_debug("Cell {0} is not ready: some peers are not active: {1}".format(cell_id, peers_active))
                                 return False
 
-                            peers_healths = [get("#{0}/@health".format(cell_id), driver=other_driver) for other_driver in get_cluster_drivers(driver)]
+                            peers_healths = [health["#{0}/@health".format(cell_id)] for health in health_values]
                             if not all(health == "good" for health in peers_healths):
                                 print_debug("Cell {0} is not ready: some peers are not healthy: {1}".format(cell_id, peers_healths))
                                 return False
-                        except YtError:
-                            return False
+                    except YtError:
+                        return False
 
                 return True
 
@@ -211,15 +227,36 @@ class DynamicTablesBase(YTEnvSetup):
             print_debug("Waiting for cells to fail after disabling...")
             for cluster in self._clusters:
                 driver = get_driver(cluster=cluster)
-                for cell_id, peers_orchids in cell_orchids[cluster].items():
-                    for orchid in peers_orchids:
-                        wait(lambda: not exists(orchid, driver=driver))
+                cells = cell_orchids[cluster]
+                requests = [
+                    make_batch_request("exists", path=orchid, return_only_value=True)
+                    for peers_orchids in cells.values()
+                    for orchid in peers_orchids
+                ]
 
-                    for other_driver in get_cluster_drivers(driver):
-                        wait(lambda: get("#{0}/@health".format(cell_id), driver=other_driver) in ["failed", "degraded"])
+                def all_orchids_gone():
+                    outputs = [get_batch_output(response) for response in execute_batch(requests, driver=driver)]
+                    if driver.get_config()["api_version"] == 4:
+                        outputs = [output["value"] for output in outputs]
+                    return not any(outputs)
 
-                    peers = get("#{0}/@peers".format(cell_id), driver=driver)
-                    assert all(peer.get("alien", False) or peer["state"] == "none" for peer in peers)
+                if requests:
+                    wait(all_orchids_gone)
+
+                health_paths = ["#{0}/@health".format(cell_id) for cell_id in cells]
+                for other_driver in get_cluster_drivers(driver):
+                    wait(lambda: all(
+                        health in ["failed", "degraded"]
+                        for health in self._get_values(health_paths, other_driver).values()
+                    ))
+
+                peers_paths = ["#{0}/@peers".format(cell_id) for cell_id in cells]
+                peers_by_cell = self._get_values(peers_paths, driver)
+                assert all(
+                    peer.get("alien", False) or peer["state"] == "none"
+                    for peers in peers_by_cell.values()
+                    for peer in peers
+                )
 
     class RpcProxyDynamicConfig:
         def __init__(self, config_path, new_value, driver=None):

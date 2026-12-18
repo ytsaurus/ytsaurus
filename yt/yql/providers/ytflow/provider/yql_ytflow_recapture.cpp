@@ -146,7 +146,6 @@ public:
         // remaps for root publish nodes:
         // top level publish -> sync over top level publish + all nested publish nodes
         TNodeOnNodeOwnedMap topLevelRemaps;
-        ui32 newPublishNodeCount = 0;
 
         TNodeSet visitedPublishNodes;
         auto& typesCtx = *State_->Types;
@@ -160,6 +159,7 @@ public:
             VisitExprByFirst(publishNode, [&nestedPublishNodes](
                 const TExprNode::TPtr& node
             ) {
+                // Keep separate deployments visible until the physical plan is validated.
                 if (TMaybeNode<TCoCommit>(node)) {
                     return false;
                 }
@@ -200,21 +200,18 @@ public:
                 auto* ytflowIntegration = GetYtflowIntegration(*providerWrite, typesCtx);
                 YQL_ENSURE(ytflowIntegration);
 
-                auto writeWorld = ytflowIntegration->GetWriteWorld(*providerWrite, ctx);
-                TExprNode::TPtr newWriteWorld;
+                TExprNode::TPtr newProviderWrite;
 
                 auto remapStatus = RemapExpr(
-                    writeWorld, newWriteWorld, remaps, ctx, nestedOptimizeSettings);
+                    providerWrite, newProviderWrite, remaps, ctx, nestedOptimizeSettings);
 
                 if (remapStatus != TStatus::Ok) {
                     YQL_ENSURE(remapStatus == TStatus::Error);
                     return remapStatus;
                 }
 
-                remaps.emplace(nestedPublishNode.Get(), newWriteWorld);
-
-                auto newProviderWrite = ytflowIntegration->UpdateWriteWorld(
-                    providerWrite, newWriteWorld, ctx);
+                remaps.emplace(nestedPublishNode.Get(),
+                    ytflowIntegration->GetWriteWorld(*newProviderWrite, ctx));
 
                 auto newWriteWrap = ctx.ChangeChild(
                     maybeWriteWrap.Cast().Ref(),
@@ -231,7 +228,6 @@ public:
                 visitedPublishNodes.emplace(nestedPublishNode.Get());
             }
 
-            newPublishNodeCount += newNestedPublishNodes.size();
             topLevelRemaps[publishNode.Get()] = Build<TCoSync>(ctx, publishNode->Pos())
                 .Add(std::move(newNestedPublishNodes))
                 .Done().Ptr();
@@ -241,7 +237,7 @@ public:
             return TStatus::Ok;
         }
 
-        YQL_ENSURE(newPublishNodeCount == publishNodes.size());
+        YQL_ENSURE(visitedPublishNodes.size() == publishNodes.size());
 
         auto optimizeSettings = TOptimizeExprSettings(&typesCtx);
 

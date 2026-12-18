@@ -52,6 +52,12 @@ public class ProtobufRequestConverter {
     private @Nullable TGuid jobId;
     private CodecRegistry codecRegistry = CodecRegistry.getInstance();
     private List<TCompanionResourceInstanceReference> companionResources = List.of();
+    private Map<String, Integer> protoTimestampFields = Map.of();
+
+    ProtobufRequestConverter setProtoTimestampFields(Map<String, Integer> fields) {
+        this.protoTimestampFields = Map.copyOf(fields);
+        return this;
+    }
 
     /**
      * Overrides the job id used for subsequent {@code create*} calls.
@@ -197,6 +203,9 @@ public class ProtobufRequestConverter {
                 Map.of(),
                 codecRegistry.getKeyCodec()
         ));
+        var spec = pipelineContext.computationSpec().asMap();
+        bindTimestamps(builder.getExternalStatesBuilderList(), spec.get("external_state_managers"));
+        bindTimestamps(builder.getJoinedExternalStatesBuilderList(), spec.get("external_state_joiners"));
         builder.addAllTimers(convertTimersToProto(timers, codecRegistry.getKeyCodec()));
 
         // The wire carries both watermarks of a stream, so a missing one is sent as 0.
@@ -213,6 +222,35 @@ public class ProtobufRequestConverter {
         }
 
         return builder.build();
+    }
+
+    private void bindTimestamps(List<TState.Builder> states, @Nullable YTreeNode declarations) {
+        if (declarations == null || declarations.isEntityNode()) {
+            return;
+        }
+        for (var state : states) {
+            var declaration = declarations.asMap().get(state.getName());
+            if (declaration == null || !declaration.isMapNode()) {
+                continue;
+            }
+            var timestamp = declaration.asMap().get("timestamp");
+            if (timestamp == null || timestamp.isEntityNode()) {
+                continue;
+            }
+            var format = YsonUtils.toStringOrDefault(timestamp.asMap().get("format"), "seconds");
+            int unitsPerSecond = switch (format) {
+                case "seconds" -> 1;
+                case "milli_seconds" -> 1000;
+                case "microseconds" -> 1_000_000;
+                default -> throw new IllegalArgumentException("Unsupported state timestamp format: " + format);
+            };
+            var binding = state.getTimestampBuilder()
+                    .setColumn(timestamp.asMap().get("column").stringValue())
+                    .setUnitsPerSecond(unitsPerSecond);
+            if (state.hasProtoType() && protoTimestampFields.containsKey(state.getName())) {
+                binding.setProtoFieldNumber(protoTimestampFields.get(state.getName()));
+            }
+        }
     }
 
     // --- Pipeline context extraction ---
@@ -233,12 +271,13 @@ public class ProtobufRequestConverter {
         var jobInfo = buildJobInfo(computationStaticSpec, computationDynamicSpec, streamInfos);
         var localStreamSpecs = buildStreamSpecs(streamInfos, streamsContext, codecRegistry);
 
-        return new ComputationPipelineContext(jobInfo, localStreamSpecs);
+        return new ComputationPipelineContext(jobInfo, localStreamSpecs, computationStaticSpec);
     }
 
     private record ComputationPipelineContext(
             TJobInfo jobInfo,
-            StreamSpecs streamSpecs
+            StreamSpecs streamSpecs,
+            YTreeNode computationSpec
     ) {
     }
 

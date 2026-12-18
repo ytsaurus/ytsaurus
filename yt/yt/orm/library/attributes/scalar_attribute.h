@@ -34,6 +34,7 @@ void ClearFieldByPath(T&& from, NYPath::TYPathBuf path, bool skipMissing = false
 
 //! Sets the field that the `path` points to in the `message`.
 //! Throws an error if path is invalid, or there is a missing key along the path and `recursive` is false.
+//! Nested messages may lack required proto2 fields in both YSON and wire input.
 void SetProtobufFieldByPath(
     NProtoBuf::Message& message,
     NYPath::TYPathBuf path,

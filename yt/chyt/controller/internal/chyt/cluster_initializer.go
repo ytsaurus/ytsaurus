@@ -130,7 +130,7 @@ func (initializer *ClusterInitializer) setUpCHYTSQLObjectsUser(ctx context.Conte
 	if err := strawberry.GrantMissingPermissions(
 		ctx, initializer.l, initializer.ytc,
 		CHYTSQLObjectsUser, initializer.familyRoot,
-		yt.PermissionWrite, yt.PermissionRead, yt.PermissionRemove,
+		yt.PermissionWrite, yt.PermissionRead, yt.PermissionRemove, yt.PermissionMount, yt.PermissionAdminister,
 	); err != nil {
 		return err
 	}

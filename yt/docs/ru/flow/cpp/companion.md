@@ -18,22 +18,22 @@ C++ companion SDK выполняет [process-функции](process-functions.
 
 Передайте заполненный пайплайн в `NYT::NFlow::NCompanionServer::RunCompanionMain(argc, argv, std::move(pipeline))` из `companion_main.h`. В `ya.make` исполняемого файла нужна зависимость от `yt/yt/flow/library/cpp/companion/server`; добавьте зависимости своих функций и ресурсов. В сборочном файле тестового companion выше приведён полный список зависимостей для этого примера.
 
-## Подключение исполняемого файла к воркеру {#wiring}
+## Подключение исполняемого файла к Flow {#wiring}
 
-В инструкции ниже исполняемый файл установлен по абсолютному пути. Если Vanilla доставляет его через `vanilla.worker.local_files`, укажите на шаге 2 путь относительно рабочего каталога джоба, например `./word_count_companion`.
-
-1. Разместите исполняемый файл companion и его зависимости в окружении джоба-воркера. Используйте существующую [инструкцию развёртывания](../devops/vanilla/initial-deploy.md); путь в спецификации сам по себе не загружает исполняемый файл.
-1. Объявите ресурс `NYT::NFlow::NCompanion::TCompanionManager` и задайте `yt_rpc` в `parameters.transport`. В `parameters.entrypoint` задайте `executable` — абсолютный путь к исполняемому файлу в этом окружении. Поле `args` задаёт аргументы командной строки, а `env` — дополнительные переменные окружения.
+1. Разместите исполняемый файл и его зависимости в окружении каждой джобы, которая запускает компаньона. При [запуске в Vanilla](../devops/vanilla/initial-deploy.md) укажите локальный файл в `vanilla.worker.local_files` или `vanilla.controller.local_files`, чтобы доставить его в сэндбокс задачи.
+1. Объявите ресурс `NYT::NFlow::NCompanion::TCompanionManager` и задайте `yt_rpc` в `parameters.transport`. В его `parameters.entrypoint` задайте в `executable` абсолютный путь в окружении джобы или `./<файл>` для бинарника, доставленного в сэндбокс. Поле `args` задаёт аргументы командной строки, а `env` — дополнительные переменные окружения.
 1. Для каждого компьютейшена выберите [класс companion-компьютейшена](../concepts/companion.md#vidy-computation-ov-dlya-raboty-s-kompanonami) в `computation_class_name`, задайте `processing_function` и добавьте зависимость от менеджера на воркере под псевдонимом `CompanionManager` (`worker = %true`, `controller = %false`). Идентификатор компьютейшена должен совпадать с переданным в `AddTransform` или `AddSource`.
 1. Если стандартный раннер `flow_server` использует типы функций, зарегистрированные только в companion, задайте `abort_on_specs_parseability_error = %false` в конфигурации раннера. Раннер не может разобрать тип функции, которого нет в его реестре. Исполняемый файл companion всё равно должен корректно зарегистрировать выбранную функцию и схемы параметров.
 
-По умолчанию менеджер использует Unix-сокет. Чтобы запустить YT RPC через TCP, задайте `parameters.use_unix_domain_socket = %false` в статической спецификации. Укажите `companion.port` в конфиге узла или выделите воркеру не менее трёх портов в Vanilla, чтобы получить RPC-порт через `YT_PORT_2`. Перед применением изменения остановите джобы воркера.
+Чтобы разместить ресурс в компаньоне контроллера, следуйте [схеме подключения ресурсов](../concepts/companion.md#companion-resources) и укажите `controller = %true` в требовании ресурса.
+
+По умолчанию менеджер использует Unix-сокет. Чтобы запустить YT RPC через TCP, задайте `parameters.use_unix_domain_socket = %false` в статической спецификации. Укажите `companion.port` в конфиге узла или выделите задаче не менее трёх портов в Vanilla, чтобы получить RPC-порт через `YT_PORT_2`. Перед применением изменения остановите джобы пайплайна.
 
 В [тестовом окружении C++ companion]({{source-root}}/yt/yt/flow/library/python/integration_test_base/yt_flow_cpp_base.py) показано это разделение: раннером служит `flow_server`, а точка входа менеджера указывает на C++-файл. Интеграционный тест проверяет выходные данные со значениями, загруженными в обслуживающем процессе companion.
 
 ## Запуск и границы выполнения {#execution}
 
-`RunCompanionMain` запускает сервер companion. Ему нужны переданные воркером `YT_FLOW_MODE=Worker` и `YT_FLOW_COMPANION_CONFIG` с параметром `transport = "yt_rpc"`. В режиме Unix-сокета воркер передаёт абсолютный `unix_domain_socket_path` внутри рабочей директории джобы. При запуске в этом режиме через shell-скрипт используйте `exec`, чтобы компаньон был прямым дочерним процессом воркера. В режиме TCP воркер передаёт положительный `port`. Пайплайн запускайте раннером; точка входа companion не реализует команду запуска пайплайна раннера.
+`RunCompanionMain` запускает сервер компаньона. Отдельный воркер или контроллер Flow задаёт `YT_FLOW_MODE` со значением `Worker` или `Controller` и передаёт `YT_FLOW_COMPANION_CONFIG` с параметром `transport = "yt_rpc"`. В режиме Unix-сокета узел передаёт абсолютный `unix_domain_socket_path` внутри рабочей директории джобы. При запуске через shell-скрипт используйте `exec`, чтобы компаньон был прямым дочерним процессом узла. В режиме TCP узел передаёт положительный `port`. Воркер передаёт компаньону батчи компьютейшенов. Контроллер использует компаньона для размещения ресурсов. Для запуска пайплайна используйте раннер Flow: точка входа компаньона не реализует команду запуска пайплайна.
 
 C++ companion работает в одном многопоточном процессе. Обеспечьте безопасность конкурентного доступа к общим объектам.
 
@@ -41,7 +41,7 @@ C++ companion работает в одном многопоточном проц
 
 ## Ресурсы companion и HTTP-клиенты {#resources-and-http}
 
-Зарегистрируйте классы ресурсов через `AddResource<TResource>()` и подключите прокси на воркере по [общей схеме](../concepts/companion.md#companion-resources). В методе `Init` process-функции вызов `IRuntimeInitContext::GetStaticResource(alias)` возвращает привязанный ресурс на стороне companion. Этот путь показан в [тестовой функции]({{source-root}}/yt/yt/flow/tests/companion/resource/cpp/companion/main.cpp). Ресурс, существующий только в воркере, не переносится в companion автоматически.
+Зарегистрируйте классы ресурсов через `AddResource<TResource>()` и подключите прокси на воркере или контроллере по [общей схеме](../concepts/companion.md#companion-resources). В методе `Init` process-функции вызов `IRuntimeInitContext::GetStaticResource(alias)` возвращает привязанный ресурс на стороне companion. Этот путь показан в [тестовой функции]({{source-root}}/yt/yt/flow/tests/companion/resource/cpp/companion/main.cpp). Ресурс, существующий только в воркере, не переносится в companion автоматически.
 
 `IRuntimeInitContext::GetHttpClient()` и `GetHttpsClient()` предоставляют общие HTTP-клиенты. Задайте `http_client_config`, `https_client_config` и `http_poller_threads` в блоке `companion` конфигурации воркера; см. [TCompanionConfig](../generated_docs/all_yson_structs.md#NYT_NFlow_NCompanion_TCompanionConfig).
 

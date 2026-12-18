@@ -17,6 +17,7 @@ import (
 	"go.ytsaurus.tech/library/go/core/log/ctxlog"
 	"go.ytsaurus.tech/library/go/core/xerrors"
 	"go.ytsaurus.tech/yt/go/bus"
+	"go.ytsaurus.tech/yt/go/compression"
 	"go.ytsaurus.tech/yt/go/proto/client/api/rpc_proxy"
 	"go.ytsaurus.tech/yt/go/proto/core/misc"
 	"go.ytsaurus.tech/yt/go/ypath"
@@ -199,7 +200,7 @@ func newClient(conf *yt.Config, getLocalHostName func() (string, error)) (*clien
 		Wrap(readRetrier.InterceptInTx)
 
 	// A stream is neither retried nor limited by the light request timeout.
-	c.Encoder.InvokeStream = CallInvoker(c.invoke).
+	c.Encoder.InvokeStream = CallInvoker(c.invokeStream).
 		Wrap(proxyBouncer.Intercept).
 		Wrap(requestLogger.Intercept).
 		Wrap(requestTracer.Intercept).
@@ -285,6 +286,40 @@ func (c *client) doMultiLookup(
 	}
 
 	return readers, nil
+}
+
+func (c *client) invokeStream(
+	ctx context.Context,
+	call *Call,
+	rsp proto.Message,
+	opts ...bus.SendOption,
+) error {
+	codec, err := toRPCCodec(c.conf.GetClientCompressionCodec())
+	if err != nil {
+		return err
+	}
+	return c.invoke(ctx, call, rsp, append(opts, bus.WithResponseCodec(codec))...)
+}
+
+func toRPCCodec(codec yt.ClientCompressionCodec) (compression.CodecID, error) {
+	switch codec {
+	case yt.ClientCodecGZIP, yt.ClientCodecNone:
+		return compression.CodecIDNone, nil
+	case yt.ClientCodecSnappy:
+		return compression.CodecIDSnappy, nil
+	case yt.ClientCodecZSTDFastest:
+		return compression.CodecIDZstd1, nil
+	case yt.ClientCodecZSTDDefault:
+		return compression.CodecIDZstd3, nil
+	case yt.ClientCodecZSTDBetterCompression:
+		return compression.CodecIDZstd7, nil
+	case yt.ClientCodecBrotliFastest:
+		return compression.CodecIDBrotli1, nil
+	case yt.ClientCodecBrotliDefault:
+		return compression.CodecIDBrotli6, nil
+	default:
+		return compression.CodecIDNone, xerrors.Errorf("codec %d is not supported", codec)
+	}
 }
 
 func (c *client) invoke(

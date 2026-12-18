@@ -53,11 +53,15 @@ void TLowCardinalitySettings::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TConversionSettingsPtr TConversionSettings::Create(TCompositeSettingsPtr compositeSettings, TLowCardinalitySettingsPtr lowCardinalitySettings)
+TConversionSettingsPtr TConversionSettings::Create(
+    TCompositeSettingsPtr compositeSettings,
+    TLowCardinalitySettingsPtr lowCardinalitySettings,
+    bool tzTypesAsTuples)
 {
     auto settings = New<TConversionSettings>();
     settings->Composite = std::move(compositeSettings);
     settings->LowCardinality = std::move(lowCardinalitySettings);
+    settings->TzTypesAsTuples = tzTypesAsTuples;
     return settings;
 }
 
@@ -68,6 +72,9 @@ void TConversionSettings::Register(TRegistrar registrar)
 
     registrar.Parameter("low_cardinality", &TThis::LowCardinality)
         .DefaultNew();
+
+    registrar.Parameter("tz_types_as_tuples", &TThis::TzTypesAsTuples)
+        .Default(false);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -605,6 +612,8 @@ void TMaterializedViewsConfig::Register(TRegistrar registrar)
         .Default(TDuration::Seconds(30));
     registrar.Parameter("transaction_timeout", &TThis::TransactionTimeout)
         .Default(TDuration::Minutes(30));
+    registrar.Parameter("allow_broker_topics_without_id", &TThis::AllowBrokerTopicsWithoutId)
+        .Default(false);
 }
 
 void TDictionaryAccessControlConfig::Register(TRegistrar registrar)

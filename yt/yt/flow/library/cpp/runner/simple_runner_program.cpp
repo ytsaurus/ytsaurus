@@ -199,6 +199,9 @@ void TSimpleRunnerProgram::DoRun()
 
     std::optional<TVanillaOperationHandle> vanillaOperation;
     if (config->Vanilla && config->Vanilla->Enable) {
+        config->Vanilla->Controller->PortCount = NDetail::GetVanillaControllerPortCount(
+            config->Vanilla->Controller->PortCount,
+            config->Spec);
         vanillaOperation = LaunchInVanillaJob(
             pipelinePath,
             config->ProxyRole,

@@ -340,10 +340,10 @@ TWorkerResourceStatusPtr TSimulation::CollectResourceStatus(const TQueueStats& q
     status->QueueSize10m = q.Size.Average()[TenMinuteWindow];
     status->QueueGrowthRate30s = q.Size.GrowthRate()[ThirtySecondWindow];
     status->QueueGrowthRate10m = q.Size.GrowthRate()[TenMinuteWindow];
-    status->QueuePushRate30s = q.Push.GetRate(ThirtySecondWindow, now);
-    status->QueuePushRate10m = q.Push.GetRate(TenMinuteWindow, now);
-    status->QueueFetchRate30s = q.Fetch.GetRate(ThirtySecondWindow, now);
-    status->QueueFetchRate10m = q.Fetch.GetRate(TenMinuteWindow, now);
+    status->QueuePushRate30s = q.Push.GetDecayedRate(ThirtySecondWindow, now);
+    status->QueuePushRate10m = q.Push.GetDecayedRate(TenMinuteWindow, now);
+    status->QueueFetchRate30s = q.Fetch.GetDecayedRate(ThirtySecondWindow, now);
+    status->QueueFetchRate10m = q.Fetch.GetDecayedRate(TenMinuteWindow, now);
     return status;
 }
 

@@ -13,6 +13,7 @@ from contextlib import contextmanager
 import copy
 import logging
 import random
+import time
 
 
 RSG = RandomStringGenerator()
@@ -236,8 +237,8 @@ QUEUE_SCHEMA = [
     {"name": "$cumulative_data_weight", "type": "int64"},
 ]
 
-# Same columns as QUEUE_SCHEMA without max_inline_hunk_size. Used for replication
-# sources and replicas without hunks, exercising replication between both schemas.
+# Same columns as QUEUE_SCHEMA without max_inline_hunk_size. Used for regular
+# replicated queues without hunks and the chaos table owner.
 QUEUE_SCHEMA_NO_HUNKS = [
     {"name": "key", "type": "string"},
     {"name": "value", "type": "string"},
@@ -635,7 +636,6 @@ class Queue(TableBase):
         replica_id = self._create_replica_id(plan, replica_path, start_row_indexes)
         hunk_storage_name = self._create_replica_table(
             plan, replica_path, replica_id, erasure, start_row_indexes, cumulative_data_weights)
-        master_client.alter_table_replica(replica_id, enabled=True)
 
         self.replicas.append({
             "index": index,
@@ -650,7 +650,7 @@ class Queue(TableBase):
 
     def _create_replica_id(self, plan, replica_path, start_row_indexes):
         assert self.cluster_name is not None
-        return master_client.create("table_replica", attributes={
+        replica_id = master_client.create("table_replica", attributes={
             "table_path": self.path,
             "cluster_name": self.cluster_name,
             "replica_path": replica_path,
@@ -659,12 +659,17 @@ class Queue(TableBase):
             "start_replication_row_indexes": start_row_indexes,
             "preserve_timestamps": plan.get("preserve_timestamps", True),
         })
+        master_client.alter_table_replica(replica_id, enabled=True)
+        return replica_id
+
+    def _replica_schema(self, plan):
+        return QUEUE_SCHEMA if plan["hunks"] else QUEUE_SCHEMA_NO_HUNKS
 
     def _create_replica_table(
         self, plan, replica_path, replica_id, erasure, start_row_indexes, cumulative_data_weights,
     ):
         replica_attributes = copy.deepcopy(self.replica_attributes)
-        schema = copy.deepcopy(QUEUE_SCHEMA if plan["hunks"] else QUEUE_SCHEMA_NO_HUNKS)
+        schema = copy.deepcopy(self._replica_schema(plan))
         if self.with_timestamp:
             schema.append({"name": "$timestamp", "type": "uint64"})
         replica_attributes.update({
@@ -1309,16 +1314,35 @@ class ChaosQueue(Queue):
         # self.replicas contains only the additional replicas; the sync source is replica_0.
         return super()._replica_path(index + 1)
 
+    def _replica_schema(self, plan):
+        # Chaos pull validation forbids dropping max_inline_hunk_size between replicas.
+        # Keep their schemas identical; hunk_storage_id controls actual hunk usage.
+        return QUEUE_SCHEMA
+
     def _create_replicated(self, attributes, erasure):
         logger.info(f"Creating chaos queue {self.path} with replicas {self.replicas_plan}, erasure: {erasure}")
         # Give the card a Cypress owner under the run directory, so expiration and
         # recursive cleanup also remove the card and its replica objects.
-        master_client.create("chaos_replicated_table", self.chaos_table_path, attributes={
-            "chaos_cell_bundle": self.chaos_cell_bundle,
-            "schema": QUEUE_SCHEMA_NO_HUNKS + [{"name": "$timestamp", "type": "uint64"}],
-            "owns_replication_card": True,
-            "replicated_table_options": {"enable_replicated_table_tracker": False},
-        })
+        deadline = time.monotonic() + MASTER_RETRY_TIMEOUT / 1000
+        while True:
+            try:
+                master_client.create("chaos_replicated_table", self.chaos_table_path, attributes={
+                    "chaos_cell_bundle": self.chaos_cell_bundle,
+                    "schema": QUEUE_SCHEMA_NO_HUNKS + [{"name": "$timestamp", "type": "uint64"}],
+                    "owns_replication_card": True,
+                    "replicated_table_options": {"enable_replicated_table_tracker": False},
+                })
+                break
+            except YtError as err:
+                remaining = deadline - time.monotonic()
+                if not err.contains_code(3202) or remaining <= 0:  # ChaosCellSuspended
+                    raise
+                # Suspension rejects transaction prepare. Start a fresh creation
+                # attempt after the cell resumes, rather than replaying that RPC.
+                logger.warning(f"Chaos cell is suspended; retrying creation of {self.chaos_table_path}")
+                time.sleep(min(1.0, remaining))
+                if time.monotonic() >= deadline:
+                    raise
         self.replication_card_id = master_client.get(f"{self.chaos_table_path}/@replication_card_id")
         self.replica_attributes = copy.deepcopy(attributes)
         self.replica_attributes["commit_ordering"] = "strong"
@@ -1332,7 +1356,6 @@ class ChaosQueue(Queue):
         source["hunk_storage_name"] = self._create_replica_table(
             source, self.path, source["replica_id"], erasure,
             [0] * self.tablet_count, [0] * self.tablet_count)
-        master_client.alter_table_replica(source["replica_id"], enabled=True)
         cell_tag = _get_external_cell_tag(self.path)
         if cell_tag is not None:
             self.replica_attributes["external_cell_tag"] = cell_tag
@@ -1349,10 +1372,8 @@ class ChaosQueue(Queue):
             "replica_path": replica_path,
             "content_type": "queue",
             "mode": plan["mode"],
-            "enabled": False,
+            "enabled": True,
             "enable_replicated_table_tracker": False,
-            # There are no concurrent writes during creation. Starting at the
-            # next era avoids replaying the prefix omitted from a new replica.
             "catchup": False,
         })
 
@@ -2102,6 +2123,7 @@ def test_queue_and_hunk_storage(base_path, spec, attributes, args):
                 )
 
     def _transition_replicas():
+        # TODO(akozhikhov): Exercise disabled additional replicas while keeping the chaos sync source enabled.
         for queue in queues.values():
             for replica in queue.replicas:
                 if random.random() < cfg.change_replica_mode_probability:

@@ -402,6 +402,31 @@ TTableSchemaPtr BuildLowCardinalitySchema(TStorageContext* storageContext, TTabl
         schema->DeletedColumns());
 }
 
+//! Wraps columns containing tz types into a `TzAsTupleTag` tagged type, so they are represented in CH as tuples.
+//! NB: The tagged schema is also sent to secondary queries as a read schema, so they use the same representation.
+TTableSchemaPtr BuildTzAsTupleSchema(TTableSchemaPtr schema)
+{
+    std::vector<TColumnSchema> modifiedColumns = schema->Columns();
+    bool modified = false;
+    for (auto& column : modifiedColumns) {
+        if (HasTzType(column.LogicalType())) {
+            column.SetLogicalType(TaggedLogicalType(TzAsTupleTag, column.LogicalType()));
+            modified = true;
+        }
+    }
+
+    if (!modified) {
+        return schema;
+    }
+
+    return New<TTableSchema>(
+        std::move(modifiedColumns),
+        schema->IsStrict(),
+        schema->IsUniqueKeys(),
+        schema->GetSchemaModification(),
+        schema->DeletedColumns());
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 //! This class is extracted for better encapsulation of distributed query call context.
@@ -553,9 +578,10 @@ private:
     bool SuitableForPullInputSpecsMode() const
     {
         YT_VERIFY(QueryAnalyzer_);
-        // In the case of a right or full join, we need to filter the joined query by the sort key,
-        // which is not possible when pulling input specs.
-        return StorageContext_->Settings->Execution->EnableInputSpecsPulling && !QueryAnalyzer_->HasRightOrFullJoin();
+        // Join sort-key bounds require the complete input specification.
+        return StorageContext_->Settings->Execution->EnableInputSpecsPulling &&
+            !QueryAnalyzer_->HasRightOrFullJoin() &&
+            !QueryAnalyzer_->ShouldFilterJoinedSubqueryBySortKey();
     }
 
     void PrepareInput()
@@ -564,13 +590,23 @@ private:
         QueryAnalyzer_->Prepare();
         QueryAnalysisResult_.emplace(QueryAnalyzer_->Analyze());
 
+        bool needTableStatistics = QueryAnalysisResult_->EnableMinMaxOptimization;
+        if (needTableStatistics) {
+            // Statistics omit YT nulls, but a tuple with null elements participates in min and max.
+            const auto& schema = QueryAnalysisResult_->TableSchemas.front();
+            needTableStatistics = std::none_of(RealColumnNames_.begin(), RealColumnNames_.end(), [&] (const auto& name) {
+                const auto* column = schema->FindColumn(name);
+                return column && IsOptionalTzTypeReadAsTuple(column->LogicalType());
+            });
+        }
+
         QueryInput_ = FetchInput(
             StorageContext_,
             QueryAnalysisResult_->TableSchemas,
             QueryAnalysisResult_->Tables,
             QueryAnalysisResult_->KeyConditions,
             QueryAnalysisResult_->KeyReadRanges,
-            QueryAnalysisResult_->EnableMinMaxOptimization,
+            needTableStatistics,
             RealColumnNames_,
             VirtualColumnNames_,
             TClickHouseIndexBuilder(&QueryInfo_, Context_),
@@ -587,7 +623,7 @@ private:
         SpecTemplate_.QuerySettings->Execution->EnableInputSpecsPulling = SuitableForPullInputSpecsMode();
         SpecTemplate_.SubqueryOptions.UseDistinctReadOptimization = QueryAnalyzer_->NeedOnlyDistinct();
         SpecTemplate_.SubqueryOptions.UseMinMaxOptimization =
-            QueryAnalysisResult_->EnableMinMaxOptimization && SpecTemplate_.TableStatistics.has_value();
+            needTableStatistics && SpecTemplate_.TableStatistics.has_value();
         SpecTemplate_.SubqueryOptions.SortDescription = QueryAnalysisResult_->SubquerySortDescription;
         CoordinatorSortDescription_ = QueryAnalysisResult_->CoordinatorSortDescription;
 
@@ -942,7 +978,15 @@ public:
         }
 
         if (settings->LowCardinality->Mode != ELowCardinalityMode::None || settings->LowCardinality->RegExp) {
+            if (settings->TzTypesAsTuples) {
+                THROW_ERROR_EXCEPTION("\"tz_types_as_tuples\" and \"low_cardinality\" cannot be used simultaneously");
+            }
+
             Schema_ = BuildLowCardinalitySchema(storageContext, Schema_, Tables_);
+        }
+
+        if (settings->TzTypesAsTuples) {
+            Schema_ = BuildTzAsTupleSchema(Schema_);
         }
 
         storageMetadata.setColumns(DB::ColumnsDescription(ToNamesAndTypesList(*Schema_, settings)));

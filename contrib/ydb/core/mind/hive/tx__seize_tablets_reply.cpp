@@ -1,0 +1,208 @@
+#include "hive_impl.h"
+#include "hive_log.h"
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::HIVE
+
+namespace NKikimr {
+namespace NHive {
+
+class TTxSeizeTabletsReply : public TTransactionBase<THive> {
+    THolder<TEvHive::TEvSeizeTabletsReply::THandle> Request;
+    TVector<TTabletId> TabletIds;
+
+public:
+    TTxSeizeTabletsReply(THolder<TEvHive::TEvSeizeTabletsReply::THandle> event, THive *hive)
+        : TBase(hive)
+        , Request(std::move(event))
+    {}
+
+    TTxType GetTxType() const override { return NHive::TXTYPE_SEIZE_TABLETS_REPLY; }
+
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+        const NKikimrHive::TEvSeizeTabletsReply& request(Request->Get()->Record);
+        YDB_LOG_DEBUG("THive::TTxSeizeTabletsReply::Execute processing seize tablets reply",
+            {"logPrefix", GetLogPrefix()});
+        NIceDb::TNiceDb db(txc.DB);
+        for (const NKikimrHive::TTabletInfo& protoTabletInfo : request.GetTablets()) {
+            TTabletId tabletId = protoTabletInfo.GetTabletID();
+            std::pair<ui64, ui64> owner(protoTabletInfo.GetTabletOwner().GetOwner(), protoTabletInfo.GetTabletOwner().GetOwnerIdx());
+            TLeaderTabletInfo& tablet = Self->GetTablet(tabletId);
+            // A repeated import must remove the previous resources before replacing tablet data.
+            tablet.BecomeStopped(EHiveEventReason::Seized);
+            tablet.SetType(protoTabletInfo.GetTabletType());
+            tablet.KnownGeneration = protoTabletInfo.GetGeneration();
+            tablet.State = static_cast<ETabletState>(protoTabletInfo.GetState());
+            tablet.Owner = owner;
+            tablet.BootMode = protoTabletInfo.GetTabletBootMode();
+            if (protoTabletInfo.HasIsBackup()) {
+                tablet.IsBackup = protoTabletInfo.GetIsBackup();
+            }
+            tablet.ObjectId = {owner.first, protoTabletInfo.GetObjectId()};
+
+            TVector<TSubDomainKey> allowedDomains;
+            for (const auto& allowedDomain : protoTabletInfo.GetAllowedDomains()) {
+                allowedDomains.emplace_back(allowedDomain);
+            }
+
+            TSubDomainKey objectDomain(protoTabletInfo.GetObjectDomain());
+
+            tablet.AssignDomains(objectDomain, allowedDomains);
+
+            tablet.UpdateResourceUsage(protoTabletInfo.GetResourceUsage());
+            tablet.BoundChannels.clear();
+            tablet.TabletStorageInfo.Reset(new TTabletStorageInfo(tablet.Id, tablet.Type));
+            tablet.TabletStorageInfo->TenantPathId = tablet.GetTenant();
+            tablet.TabletStorageInfo->Version = protoTabletInfo.GetTabletStorageVersion();
+            tablet.ConfirmedStorageVersion = protoTabletInfo.HasConfirmedStorageVersion()
+                ? protoTabletInfo.GetConfirmedStorageVersion()
+                : Max<ui32>();
+
+            const ui64 pendingUnlockSeqNo = tablet.PendingUnlockSeqNo;
+            const TActorId previousOwner = tablet.SetLockedToActor(
+                ActorIdFromProto(protoTabletInfo.GetLockedToActor()),
+                TDuration::MilliSeconds(protoTabletInfo.GetLockedReconnectTimeout()));
+            if (previousOwner == tablet.LockedToActor) {
+                // Importing the same lock is not a reconnect from its owner.
+                tablet.PendingUnlockSeqNo = pendingUnlockSeqNo;
+            }
+            tablet.RestoreLockedTabletMetrics();
+
+            db.Table<Schema::Tablet>().Key(tabletId).Update(
+                        NIceDb::TUpdate<Schema::Tablet::Owner>(owner),
+                        NIceDb::TUpdate<Schema::Tablet::KnownGeneration>(tablet.KnownGeneration),
+                        NIceDb::TUpdate<Schema::Tablet::TabletType>(tablet.Type),
+                        NIceDb::TUpdate<Schema::Tablet::State>(tablet.State),
+                        NIceDb::TUpdate<Schema::Tablet::LeaderNode>(tablet.NodeId),
+                        //NIceDb::TUpdate<Schema::Tablet::Category>(),
+                        //NIceDb::TUpdate<Schema::Tablet::AllowedNodes>(),
+                        //NIceDb::TUpdate<Schema::Tablet::AllowedDataCenters>(),
+                        NIceDb::TUpdate<Schema::Tablet::TabletStorageVersion>(tablet.TabletStorageInfo->Version),
+                        NIceDb::TUpdate<Schema::Tablet::ConfirmedStorageVersion>(tablet.ConfirmedStorageVersion),
+                        NIceDb::TUpdate<Schema::Tablet::ObjectID>(protoTabletInfo.GetObjectId()),
+                        //NIceDb::TUpdate<Schema::Tablet::ActorsToNotify>(),
+                        NIceDb::TUpdate<Schema::Tablet::AllowedDomains>(allowedDomains),
+                        NIceDb::TUpdate<Schema::Tablet::BootMode>(tablet.BootMode),
+                        NIceDb::TUpdate<Schema::Tablet::LockedToActor>(tablet.LockedToActor),
+                        NIceDb::TUpdate<Schema::Tablet::LockedReconnectTimeout>(protoTabletInfo.GetLockedReconnectTimeout()),
+                        NIceDb::TUpdate<Schema::Tablet::ObjectDomain>(protoTabletInfo.GetObjectDomain()),
+                        NIceDb::TUpdate<Schema::Tablet::IsBackup>(tablet.IsBackup),
+                        NIceDb::TUpdate<Schema::Tablet::NeedToReleaseFromParent>(true));
+
+            TVector<TTabletChannelInfo>& tabletChannels = tablet.TabletStorageInfo->Channels;
+            ui16 channelId = 0;
+            for (const auto& protoTabletChannel : protoTabletInfo.GetTabletChannels()) {
+                db.Table<Schema::TabletChannel>().Key(tabletId, channelId).Update(
+                            NIceDb::TUpdate<Schema::TabletChannel::NeedNewGroup>(protoTabletChannel.GetNeedNewGroup()),
+                            NIceDb::TUpdate<Schema::TabletChannel::StoragePool>(protoTabletChannel.GetStoragePool()),
+                            NIceDb::TUpdate<Schema::TabletChannel::Binding>(protoTabletChannel.GetBinding()));
+
+                tablet.BoundChannels.emplace_back();
+                NKikimrStoragePool::TChannelBind& bind = tablet.BoundChannels.back();
+                bind = protoTabletChannel.GetBinding();
+                bind.SetStoragePoolName(protoTabletChannel.GetStoragePool());
+                Self->InitDefaultChannelBind(bind);
+
+                if (protoTabletChannel.GetNeedNewGroup()) {
+                    tablet.ChannelProfileNewGroup.set(channelId);
+                }
+
+                tabletChannels.emplace_back();
+                tabletChannels.back().Channel = channelId;
+
+                TTabletChannelInfo& channel = tablet.TabletStorageInfo->Channels[channelId];
+
+                for (const auto& protoTabletChannelGen : protoTabletChannel.GetHistory()) {
+                    ui64 generation = protoTabletChannelGen.GetGeneration();
+                    ui32 groupId = protoTabletChannelGen.GetGroup();
+                    TInstant timestamp = TInstant::MilliSeconds(protoTabletChannelGen.GetTimestamp());
+                    db.Table<Schema::TabletChannelGen>().Key(tabletId, channelId, generation).Update(
+                                NIceDb::TUpdate<Schema::TabletChannelGen::Group>(groupId),
+                                NIceDb::TUpdate<Schema::TabletChannelGen::Version>(protoTabletChannelGen.GetVersion()),
+                                NIceDb::TUpdate<Schema::TabletChannelGen::Timestamp>(timestamp.MilliSeconds()));
+
+                    channel.History.emplace_back(generation, groupId, timestamp, protoTabletChannelGen.GetVersion());
+                }
+
+                ++channelId;
+            }
+
+            tablet.AcquireAllocationUnits();
+
+            for (const auto& protoFollowerGroup : protoTabletInfo.GetFollowerGroups()) {
+                TFollowerGroup& followerGroup = tablet.AddFollowerGroup();
+                followerGroup = protoFollowerGroup;
+
+                db.Table<Schema::TabletFollowerGroup>().Key(tabletId, followerGroup.Id).Update(
+                            NIceDb::TUpdate<Schema::TabletFollowerGroup::FollowerCount>(followerGroup.GetRawFollowerCount()),
+                            NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowLeaderPromotion>(followerGroup.AllowLeaderPromotion),
+                            NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowClientRead>(followerGroup.AllowClientRead),
+                            NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowedNodes>(followerGroup.NodeFilter.AllowedNodes),
+                            NIceDb::TUpdate<Schema::TabletFollowerGroup::NewAllowedDataCenterIds>(followerGroup.NodeFilter.AllowedDataCenters),
+                            NIceDb::TUpdate<Schema::TabletFollowerGroup::RequireAllDataCenters>(followerGroup.RequireAllDataCenters),
+                            NIceDb::TUpdate<Schema::TabletFollowerGroup::RequireDifferentNodes>(followerGroup.RequireDifferentNodes),
+                            NIceDb::TUpdate<Schema::TabletFollowerGroup::FollowerCountPerDataCenter>(followerGroup.FollowerCountPerDataCenter));
+
+                for (ui32 i = 0; i < followerGroup.GetComputedFollowerCount(Self->GetDataCenters()); ++i) {
+                    TFollowerTabletInfo& follower = tablet.AddFollower(followerGroup);
+                    db.Table<Schema::TabletFollowerTablet>().Key(tabletId, follower.Id).Update(
+                                NIceDb::TUpdate<Schema::TabletFollowerTablet::GroupID>(follower.FollowerGroup.Id),
+                                NIceDb::TUpdate<Schema::TabletFollowerTablet::FollowerNode>(0));
+                    follower.InitTabletMetrics();
+                    follower.BecomeStopped(EHiveEventReason::InitialState);
+                }
+            }
+
+            ui64 uniqPart = UniqPartFromTabletID(tabletId);
+            TOwnershipKeeper::TOwnerType newOwnerId = Self->TabletID();
+            TSequencer::TSequence pointSeq(uniqPart);
+
+            db.Table<Schema::TabletOwners>().Key(pointSeq.Begin, pointSeq.End).Update<Schema::TabletOwners::OwnerId>(newOwnerId);
+            Self->Keeper.AddOwnedSequence(newOwnerId, pointSeq);
+
+            if (Self->OwnerToTablet.emplace(owner, tabletId).second) {
+                Self->ObjectToTabletMetrics[tablet.ObjectId].IncreaseCount();
+                Self->TabletTypeToTabletMetrics[tablet.Type].IncreaseCount();
+            }
+
+            TabletIds.emplace_back(tabletId);
+        }
+        return true;
+    }
+
+    void Complete(const TActorContext& ctx) override {
+        YDB_LOG_DEBUG("THive::TTxSeizeTabletsReply::Complete",
+            {"logPrefix", GetLogPrefix()});
+        if (!TabletIds.empty()) {
+            THolder<TEvHive::TEvReleaseTablets> request(new TEvHive::TEvReleaseTablets());
+            request->Record.SetNewOwnerID(Self->TabletID());
+            THashSet<TNodeId> lockOwnerNodes;
+            for (TTabletId tabletId : TabletIds) {
+                request->Record.AddTabletIDs(tabletId);
+                const auto* tablet = Self->FindTabletEvenInDeleting(tabletId);
+                if (tablet && tablet->LockedToActor) {
+                    lockOwnerNodes.insert(tablet->LockedToActor.NodeId());
+                }
+            }
+            for (TNodeId nodeId : lockOwnerNodes) {
+                if (nodeId != Self->SelfId().NodeId()) {
+                    // Subscribe even when the owner has no Local and has never contacted this Hive.
+                    // A failed connection also reports NodeDisconnected and starts the reconnect timeout.
+                    ctx.Send(TActivationContext::InterconnectProxy(nodeId), new TEvInterconnect::TEvConnectNode());
+                }
+            }
+            ctx.Send(Request->Sender, request.Release());
+        } else {
+            YDB_LOG_DEBUG("THive::TTxSeizeTabletsReply::Complete migration complete",
+                {"logPrefix", GetLogPrefix()},
+                {"migrationProgress", Self->MigrationProgress});
+            Self->MigrationState = NKikimrHive::EMigrationState::MIGRATION_COMPLETE;
+        }
+    }
+};
+
+ITransaction* THive::CreateSeizeTabletsReply(TEvHive::TEvSeizeTabletsReply::TPtr event) {
+    return new TTxSeizeTabletsReply(THolder(std::move(event.Release())), this);
+}
+
+} // NHive
+} // NKikimr

@@ -42,10 +42,20 @@ type Options struct {
 
 	JoinedExternalStates map[string]flow.Schema
 
+	// ExternalStateTimestamps configures timestamp columns for owned states by name.
+	ExternalStateTimestamps map[string]flow.StateTimestamp
+
+	// JoinedExternalStateTimestamps configures timestamp columns for joined states by name.
+	JoinedExternalStateTimestamps map[string]flow.StateTimestamp
+
 	// Parameters is the parameters map of the static spec, serialized as YSON.
 	Parameters map[string]any
 
 	DynamicParameters map[string]any
+
+	// Resources contains companion-hosted resources by the alias the
+	// computation reads them under via Runtime.GetResource.
+	Resources map[string]flow.Resource
 }
 
 // Harness runs one computation and preserves state between batches.
@@ -54,10 +64,13 @@ type Harness struct {
 	computation *flow.Computation
 	job         *flow.Job
 
-	keySchema flow.Schema
-	streams   map[string]flow.Schema
-	external  map[string]flow.Schema
-	joined    map[string]flow.Schema
+	keySchema          flow.Schema
+	streams            map[string]flow.Schema
+	external           map[string]flow.Schema
+	joined             map[string]flow.Schema
+	externalTimestamps map[string]flow.StateTimestamp
+	joinedTimestamps   map[string]flow.StateTimestamp
+	resources          map[string]flow.Resource
 
 	watermarks       map[string]uint64
 	systemWatermarks map[string]uint64
@@ -77,17 +90,20 @@ func New(tb testing.TB, computation *flow.Computation, opts Options) *Harness {
 	}
 
 	h := &Harness{
-		tb:               tb,
-		computation:      computation,
-		keySchema:        opts.KeySchema,
-		streams:          maps.Clone(opts.Streams),
-		external:         maps.Clone(opts.ExternalStates),
-		joined:           maps.Clone(opts.JoinedExternalStates),
-		watermarks:       map[string]uint64{},
-		systemWatermarks: map[string]uint64{},
-		internalStates:   map[string]*stateStore[flow.InternalState]{},
-		externalStates:   map[string]*stateStore[flow.ExternalState]{},
-		joinedStates:     map[string]*stateStore[flow.ExternalState]{},
+		tb:                 tb,
+		computation:        computation,
+		keySchema:          opts.KeySchema,
+		streams:            maps.Clone(opts.Streams),
+		external:           maps.Clone(opts.ExternalStates),
+		joined:             maps.Clone(opts.JoinedExternalStates),
+		externalTimestamps: maps.Clone(opts.ExternalStateTimestamps),
+		joinedTimestamps:   maps.Clone(opts.JoinedExternalStateTimestamps),
+		resources:          maps.Clone(opts.Resources),
+		watermarks:         map[string]uint64{},
+		systemWatermarks:   map[string]uint64{},
+		internalStates:     map[string]*stateStore[flow.InternalState]{},
+		externalStates:     map[string]*stateStore[flow.ExternalState]{},
+		joinedStates:       map[string]*stateStore[flow.ExternalState]{},
 	}
 
 	job, err := buildJob(computation.ID(), opts)
@@ -326,6 +342,7 @@ func (h *Harness) process(inputs []flow.Input) (*Response, error) {
 	batch := h.batch(inputs)
 
 	runtime := flow.NewRequestRuntime(h.job)
+	runtime.SetResources(h.resources)
 	for _, streamID := range slices.Sorted(maps.Keys(h.watermarks)) {
 		runtime.SetWatermark(streamID, h.watermarks[streamID])
 	}
@@ -372,6 +389,17 @@ func (h *Harness) batch(inputs []flow.Input) flow.Batch {
 
 func (h *Harness) loadStates(runtime *flow.RequestRuntime, batch flow.Batch) error {
 	keys := h.batchKeys(batch)
+
+	for _, name := range slices.Sorted(maps.Keys(h.externalTimestamps)) {
+		if err := runtime.LoadExternalStateTimestamp(name, h.external[name], h.externalTimestamps[name]); err != nil {
+			return err
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(h.joinedTimestamps)) {
+		if err := runtime.LoadJoinedExternalStateTimestamp(name, h.joined[name], h.joinedTimestamps[name]); err != nil {
+			return err
+		}
+	}
 
 	for _, name := range slices.Sorted(maps.Keys(h.internalStates)) {
 		stored := h.internalStates[name]

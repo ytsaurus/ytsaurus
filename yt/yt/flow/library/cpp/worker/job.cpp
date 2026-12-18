@@ -416,9 +416,7 @@ public:
 
         status->Epoch = SpecGeneration_;
 
-        if (auto initializationResult = InitializePromise_.TryGet();
-            initializationResult && initializationResult->IsOK())
-        {
+        if (InitializePromise_.IsSetOK()) {
             try {
                 auto computationStatus = Computation_->GetStatus();
                 if (!computationStatus->InflightHistory.empty()) {
@@ -779,7 +777,7 @@ private:
         auto inputMetrics = New<TNodeInputMetrics>();
         auto globalStats = GlobalHeavyHittersCounter_->GetStatistics(now);
         inputMetrics->Global.MessagesPerSecond = globalStats.Total;
-        inputMetrics->Global.BytesPerSecond = GlobalInputBytesCounter_.GetDecayedRate().value_or(0);
+        inputMetrics->Global.BytesPerSecond = GlobalInputBytesCounter_.GetDecayedRate(now).value_or(0);
         for (const auto& [key, fraction] : globalStats.Fractions) {
             inputMetrics->Global.HeavyHitters.emplace_back(fraction, key);
         }
@@ -802,7 +800,7 @@ private:
             }
         }
         for (const auto& [streamId, counter] : StreamInputBytesCounters_) {
-            inputMetrics->Streams[streamId].BytesPerSecond = counter.GetDecayedRate().value_or(0);
+            inputMetrics->Streams[streamId].BytesPerSecond = counter.GetDecayedRate(now).value_or(0);
         }
 
         {
@@ -833,6 +831,7 @@ private:
         computationContext->PipelinePath = jobContext->PipelinePath;
         computationContext->Partition = jobSpec->Partition;
         computationContext->Job = jobSpec->Job;
+        computationContext->JobCancelableContext = CancelableContext_;
         computationContext->SerializedInvoker = jobSerializedInvoker;
         computationContext->PoolInvoker = jobPoolInvoker;
         computationContext->Logger = logger;

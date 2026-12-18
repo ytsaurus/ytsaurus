@@ -25,6 +25,7 @@ ENDIF()
 PEERDIR(
     library/python/port_manager
     contrib/python/clickhouse-cityhash
+    contrib/python/confluent-kafka
     contrib/python/protobuf
     yt/yt/tests/conftest_lib
     yt/yt/tests/library

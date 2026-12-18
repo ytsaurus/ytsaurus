@@ -70,6 +70,17 @@ message TStateItem
     optional TAttachmentSlice state_attachment = 4;
 }
 
+// One binding per external state, shared by all keys in a request.
+message TStateTimestamp
+{
+    required string column = 1;
+    required uint32 units_per_second = 2;
+    // The column and its protobuf field need not have the same name.
+    optional uint32 proto_field_number = 3;
+    // Timestamp setters must reject writes when this flag is set.
+    optional bool read_only = 4;
+}
+
 message TState
 {
     // Name of the state.
@@ -83,6 +94,7 @@ message TState
     optional int32 format = 4 [default = 0];
     // Fully qualified proto message name of the payloads; set when format = 1.
     optional string proto_type = 5;
+    optional TStateTimestamp timestamp = 6;
 }
 
 message TStream

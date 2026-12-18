@@ -20,7 +20,7 @@ from .row import (
     YT_TYPE_NAME_TO_TI,
     EMPTY_SCHEMA,
 )
-from .state import ExternalState, ProtoExternalState, State, StateFormat, StatesHolder
+from .state import ExternalState, ProtoExternalState, State, StateFormat, StateTimestamp, StatesHolder
 from .stream import (
     FlowStreamsContext,
     RawStream,
@@ -284,7 +284,17 @@ def external_states_from_proto(proto_states, job_id, request_id, key_schema) -> 
                 raise ValueError(f"Proto external state must have a proto_type ({context})")
             state_schema = None
         # Preserve the descriptor even when every row in the request is absent.
-        holder = StatesHolder(name, key_schema, state_schema, state_format=state_format, proto_type=proto_type)
+        timestamp = None
+        if proto_state.HasField("timestamp"):
+            binding = proto_state.timestamp
+            if not binding.units_per_second:
+                raise ValueError(f"Invalid state timestamp scale ({context})")
+            timestamp = StateTimestamp(
+                binding.column, binding.units_per_second, binding.proto_field_number, binding.read_only
+            )
+        holder = StatesHolder(
+            name, key_schema, state_schema, state_format=state_format, proto_type=proto_type, timestamp=timestamp
+        )
         states[name] = holder
         for item in proto_state.stateItems:
             row_key = WireProtocolReader(item.key).read_unversioned_row()

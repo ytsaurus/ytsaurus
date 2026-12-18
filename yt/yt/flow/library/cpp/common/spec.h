@@ -1388,6 +1388,7 @@ struct TThroughputSpec
 
     TDuration CatchUpPeriod;
     double NormalBacklogBatchCount{};
+    double ReadRateLimitThreshold{};
     double MinimumGrowthFactor{};
     double MaximumSteadyGrowthFactor{};
     double MaximumCatchUpGrowthFactor{};
@@ -1512,11 +1513,8 @@ struct TDynamicBufferStateManagerSpec
     //! Include the announced-backlog offered rate in the demand estimate. Can be
     //! disabled if a producer's announced backlog over-reports the sustainable rate.
     bool V2UseOfferedRate{};
-    //! Minimal grant for a stream with pending backlog; must fit the largest message.
-    //! An oversubscribed pool may scale it down to the side's JobGuarantee, which is
-    //! the hard minimum. For a stream without an override and without pool
-    //! contention, the guaranteed minimum is
-    //! min(max(V2Floor, JobGuarantee), max(JobLimit, JobGuarantee)).
+    //! Upper bound on fast buffer discovery. For streams without an override,
+    //! #JobGuarantee sets the minimum limit.
     NYTree::TSize V2Floor;
     //! Headroom multiplies by this factor per manage tick while utilization is high.
     double V2HeadroomGrowthFactor{};
@@ -1730,6 +1728,9 @@ THashMap<TStreamId, std::vector<TStreamId>> BuildStreamGraph(const TPipelineSpec
 void ValidateIsDirectedAcyclicGraph(const THashMap<TStreamId, std::vector<TStreamId>>& streamGraph);
 void ValidatePipelineSpec(const TPipelineSpecPtr& spec, const TSpecValidationContext& context);
 void ValidateDynamicPipelineSpec(const TDynamicPipelineSpecPtr& spec);
+
+//! Resources required on the controller, including their transitive dependencies.
+THashSet<TResourceId> GetControllerResourceIds(const TPipelineSpecPtr& spec);
 
 //! Throws unless |id| is a valid ID of a user-defined entity of kind |entityKind|, such as a stream or a timer.
 void ValidateUserDefinedEntityId(TStringBuf entityKind, TStringBuf id);

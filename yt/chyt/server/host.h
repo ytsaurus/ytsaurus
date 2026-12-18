@@ -181,6 +181,8 @@ public:
 
     TCypressObjectRepositoryPtr GetCypressObjectRepository() const;
 
+    const TBrokerMetadataFetcherPtr& GetBrokerMetadataFetcher() const;
+
     TMaterializedViewCoordinatorPtr GetMaterializedViewCoordinator() const;
 
     void RefreshCypressObjectRepositoryGlobally() const;

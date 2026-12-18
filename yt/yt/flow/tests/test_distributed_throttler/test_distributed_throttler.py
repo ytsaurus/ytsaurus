@@ -245,16 +245,22 @@ class Test(FlowTestBase):
                 )
                 return (status.get("processing_observation") or {}).get("spec_generation", -1) >= epoch
 
-            for index, mode in enumerate(("adaptive", "prefetching", None, "adaptive"), start=1):
+            quotas = [
+                {"mode": "adaptive", "limit": THROTTLER_LIMIT},
+                {"mode": "prefetching", "limit": THROTTLER_LIMIT},
+                None,
+                {"mode": "adaptive"},
+            ]
+            for index, quota in enumerate(quotas, start=1):
                 dynamic = self.client.get_pipeline_dynamic_spec(self.pipeline_path)
                 spec = dynamic["spec"]
-                if mode is None:
+                if quota is None:
                     del spec["throttlers"]["added_quota"]
                 else:
-                    spec["throttlers"]["added_quota"] = {"mode": mode, "limit": THROTTLER_LIMIT}
+                    spec["throttlers"]["added_quota"] = quota
                 for name in ("ReaderVip", "ReaderRegular", "ReaderBulk"):
                     computation = spec["computations"][name]
-                    if mode is None:
+                    if quota is None:
                         computation.pop("input_rows_throttler_id")
                     else:
                         computation["input_rows_throttler_id"] = "added_quota"
@@ -266,24 +272,47 @@ class Test(FlowTestBase):
                 wait(lambda: self.count_output_rows() == 30 * (index + 1), timeout=180)
                 assert self.get_running_job_ids() == jobs
 
-                if index == 1:
+                if quota and quota["mode"] == "adaptive":
+                    expected_limit = quota.get("limit", -1)
 
-                    def has_consumed_added_quota():
-                        request = Request(
-                            f"http://localhost:{federation.workers[0].monitoring_port}/solomon_proxy/sensors",
-                            headers={"X-YT-IsSolomonPull": "0"},
-                        )
-                        with urlopen(request, timeout=5) as response:
-                            sensors = json.load(response)["sensors"]
-                        return any(
-                            sensor["labels"].get("sensor") == "yt.flow.worker.computation.throttlers.consumed"
-                            and sensor["labels"].get("computation_id") == "ReaderVip"
-                            and sensor["labels"].get("throttler_id") == "added_quota"
-                            and sensor["value"] >= 30
-                            for sensor in sensors
+                    def has_quota_metrics():
+                        def read_sensors(process):
+                            request = Request(
+                                f"http://localhost:{process.monitoring_port}/solomon_proxy/sensors",
+                                headers={"X-YT-IsSolomonPull": "0"},
+                            )
+                            with urlopen(request, timeout=5) as response:
+                                return [
+                                    sensor
+                                    for sensor in json.load(response)["sensors"]
+                                    if sensor["labels"].get("throttler_id") == "added_quota"
+                                ]
+
+                        controller = read_sensors(federation.controllers[0])
+                        worker = read_sensors(federation.workers[0])
+                        return (
+                            any(
+                                sensor["labels"].get("sensor")
+                                == "yt.flow.controller.distributed_throttler.adaptive.limit"
+                                and sensor["value"] == expected_limit
+                                for sensor in controller
+                            )
+                            and any(
+                                sensor["labels"].get("sensor") == "yt.flow.worker.computation.throttlers.consumed"
+                                and sensor["labels"].get("computation_id") == "ReaderVip"
+                                and sensor["value"] >= 30
+                                for sensor in worker
+                            )
+                            and any(
+                                sensor["labels"].get("sensor")
+                                == "yt.flow.worker.distributed_throttler.quota_class.granted"
+                                and sensor["labels"].get("quota_class") == "default"
+                                and sensor["value"] >= 30
+                                for sensor in worker
+                            )
                         )
 
-                    wait(has_consumed_added_quota, timeout=60, sleep_backoff=1)
+                    wait(has_quota_metrics, timeout=60, sleep_backoff=1)
 
             values = self.client.select_rows(f"value from [{self.output_queue}]")
             assert sorted(row["value"] for row in values) == list(range(150))

@@ -30,6 +30,11 @@ public final class ResourceLease implements AutoCloseable {
         return resources;
     }
 
+    // Dependency leases retain instances in the order of the INIT references.
+    ResourceInstance instanceAt(int index) {
+        return instances.get(index);
+    }
+
     /**
      * Drops every reference this lease holds; idempotent.
      */

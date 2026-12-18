@@ -38,10 +38,13 @@ private:
 
     YT_DECLARE_SPIN_LOCK(TSpinLock, SpinLock_);
     THashMap<NElection::TCellId, TExpirationListType::iterator> DownedCellIds_;
-    TExpirationListType ExpirationList_;
+    TExpirationListType ChaosCellExpirationList_;
+    TExpirationListType TabletCellExpirationList_;
     std::atomic<bool> IsEmpty_ = true;
 
-    bool GuardedExpire(TInstant now, const TGuard<TSpinLock>& /*guard*/);
+    bool GuardedExpire(TInstant now, const TGuard<TSpinLock>& guard);
+    void RemoveExpiredCells(TExpirationListType* expirationList, TInstant now, const TGuard<TSpinLock>& guard);
+    TExpirationListType& GetExpirationList(NElection::TCellId cellId);
     TInstant GetExpirationTime(NElection::TCellId cellId, TInstant now) const;
 };
 

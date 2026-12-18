@@ -2,6 +2,7 @@
 #include <yt/microservices/id_to_path_mapping/id_to_path_updater/lib/pipeline.h>
 
 #include <yt/cpp/mapreduce/interface/client.h>
+#include <yt/cpp/mapreduce/interface/config.h>
 
 #include <yt/cpp/roren/yt/yt.h>
 

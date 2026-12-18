@@ -135,9 +135,8 @@ NApi::IClientPtr TReplicatedTableTrackerHost::CreateClusterClient(const std::str
 {
     const auto& clusterDirectory = Bootstrap_->GetClusterConnection()->GetClusterDirectory();
     auto connection = clusterDirectory->FindConnection(clusterName);
-    // TODO(akozhikhov): Consider employing specific user.
     return connection
-        ? connection->CreateClient(NApi::TClientOptions::FromUser(NSecurityClient::RootUserName))
+        ? connection->CreateClient(NApi::TClientOptions::FromUser(NSecurityClient::ReplicatedTableTrackerUserName))
         : nullptr;
 }
 
@@ -472,6 +471,7 @@ TFuture<TGetStateUpdatesRsp> TReplicatedTableTrackerHost::RequestStateUpdatesFro
     proxy.SetDefaultTimeout(Bootstrap_->GetServerConfig()->RttServiceRequestTimeout);
 
     auto request = proxy.GetTrackerStateUpdates();
+    request->SetUser(NSecurityClient::ReplicatedTableTrackerUserName);
     request->SetResponseHeavy(true);
 
     request->set_snapshot_requested(loadFromSnapshot);
@@ -492,6 +492,7 @@ TFuture<TApplyChangeModeCommandsRsp> TReplicatedTableTrackerHost::ApplyChangeMod
     proxy.SetDefaultTimeout(Bootstrap_->GetServerConfig()->RttServiceRequestTimeout);
 
     auto request = proxy.ApplyChangeReplicaModeCommands();
+    request->SetUser(NSecurityClient::ReplicatedTableTrackerUserName);
     request->SetRequestHeavy(true);
     request->SetResponseHeavy(true);
 
@@ -514,6 +515,7 @@ TFuture<TComputeLagTimesRsp> TReplicatedTableTrackerHost::ComputeLagTimesOnCell(
     proxy.SetDefaultTimeout(Bootstrap_->GetServerConfig()->RttServiceRequestTimeout);
 
     auto request = proxy.ComputeReplicaLagTimes();
+    request->SetUser(NSecurityClient::ReplicatedTableTrackerUserName);
     request->SetRequestHeavy(true);
     request->SetResponseHeavy(true);
 

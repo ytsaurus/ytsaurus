@@ -26,6 +26,11 @@ public final class ReadOnlyProtoStateAccessor<T extends Message> extends ProtoSt
     }
 
     @Override
+    public void setTimestamp(long seconds) {
+        throw new UnsupportedOperationException("Joined external state is read-only; joiners never write back");
+    }
+
+    @Override
     public void set(T value) {
         throw new UnsupportedOperationException("Joined external state is read-only; joiners never write back");
     }

@@ -12,6 +12,12 @@ std::string FormatAcoList(const std::optional<NYson::TYsonString>& accessControl
 
 ////////////////////////////////////////////////////////////////////////////////
 
+NYTree::INodePtr AddDefaultClusterToQuerySettings(
+    NYTree::INodePtr settings,
+    const std::optional<std::string>& clusterName);
+
+////////////////////////////////////////////////////////////////////////////////
+
 std::string GetFilterFactors(const NRecords::TActiveQueryPartial& record);
 std::string GetFilterFactors(const NRecords::TFinishedQuery& record);
 std::string GetFilterFactors(const NRecords::TFinishedQueryPartial& record);

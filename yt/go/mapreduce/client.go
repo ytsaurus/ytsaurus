@@ -130,7 +130,7 @@ type executable struct {
 }
 
 func (e *executable) newReader() io.Reader {
-	return &localFileReader{file: io.NewSectionReader(e.file, 0, e.size)}
+	return io.NewSectionReader(e.file, 0, e.size)
 }
 
 type executableCache struct {
@@ -185,56 +185,54 @@ func (mr *client) uploadSelfToCache(ctx context.Context) (ypath.Path, error) {
 	if err != nil {
 		return "", err
 	}
+	return mr.cacheFile(ctx, binary.checksum, func() (io.Reader, error) {
+		return binary.newReader(), nil
+	})
+}
 
-	tmpDirPath := mr.config.TmpDirPath
-	if tmpDirPath == "" {
-		tmpDirPath = defaultTmpDir
-	}
-
+func (mr *client) cacheFile(ctx context.Context, checksum string, open func() (io.Reader, error)) (ypath.Path, error) {
 	cacheDirPath := mr.config.CacheDirPath
 	if cacheDirPath == "" {
 		cacheDirPath = defaultCacheDir
 	}
 
-	cachedPath, err := mr.checkFileInCacheAndUpload(ctx, binary, tmpDirPath, cacheDirPath)
+	cached, err := mr.yc.GetFileFromCache(ctx, checksum, &yt.GetFileFromCacheOptions{CachePath: cacheDirPath})
 	if err != nil {
-		return "", err
+		return "", classifyCacheUploadError(err, false)
 	}
-	return cachedPath.YPath(), nil
-}
-
-func (mr *client) checkFileInCacheAndUpload(
-	ctx context.Context,
-	binary *executable,
-	tmpDirPath ypath.Path,
-	cacheDirPath ypath.Path,
-) (ypath.YPath, error) {
-	_, err := mr.yc.CreateNode(ctx, cacheDirPath, yt.NodeMap, &yt.CreateNodeOptions{Recursive: true, IgnoreExisting: true})
-	if err != nil {
-		return nil, err
+	if cached != nil {
+		return cached.YPath(), nil
 	}
 
-	path, err := mr.yc.GetFileFromCache(ctx, binary.checksum, &yt.GetFileFromCacheOptions{CachePath: cacheDirPath})
+	_, err = mr.yc.CreateNode(ctx, cacheDirPath, yt.NodeMap, &yt.CreateNodeOptions{Recursive: true, IgnoreExisting: true})
 	if err != nil {
-		return nil, err
+		return "", classifyCacheUploadError(err, false)
 	}
-	if path != nil {
-		return path, nil
+	r, err := open()
+	if err != nil {
+		return "", backoff.Permanent(err)
 	}
 
-	tmpPath, err := mr.writeFileToTmpDir(ctx, tmpDirPath, binary.newReader(), true)
-	if err != nil {
-		return nil, err
+	tmpDirPath := mr.config.TmpDirPath
+	if tmpDirPath == "" {
+		tmpDirPath = defaultTmpDir
+	}
+	tmpPath, err := mr.writeFileToTmpDir(ctx, tmpDirPath, &localFileReader{file: r}, true)
+	if err == nil {
+		cached, err = mr.yc.PutFileToCache(ctx, tmpPath, checksum, &yt.PutFileToCacheOptions{CachePath: cacheDirPath})
 	}
 
-	cachedPath, err := mr.yc.PutFileToCache(ctx, tmpPath, binary.checksum, &yt.PutFileToCacheOptions{CachePath: cacheDirPath})
+	// Even a failed create may have reached the server.
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), uploadedFilesRemoveTimeout)
+	defer cancel()
+	cleanupErr := mr.yc.RemoveNode(cleanupCtx, tmpPath, &yt.RemoveNodeOptions{Force: true})
 	if err != nil {
-		return nil, err
+		return "", classifyCacheUploadError(err, true)
 	}
-	if err := mr.yc.RemoveNode(ctx, tmpPath, &yt.RemoveNodeOptions{Force: true}); err != nil {
-		return nil, err
+	if cleanupErr != nil {
+		return "", classifyCacheUploadError(cleanupErr, false)
 	}
-	return cachedPath, nil
+	return cached.YPath(), nil
 }
 
 func (mr *client) writeFileToTmpDir(
@@ -248,7 +246,7 @@ func (mr *client) writeFileToTmpDir(
 
 	_, err = mr.yc.CreateNode(ctx, tmpPath, yt.NodeFile, &yt.CreateNodeOptions{Recursive: true})
 	if err != nil {
-		return
+		return tmpPath, classifyCacheUploadError(err, false)
 	}
 
 	w, err := mr.yc.WriteFile(ctx, tmpPath, &yt.WriteFileOptions{ComputeMD5: computeMD5})

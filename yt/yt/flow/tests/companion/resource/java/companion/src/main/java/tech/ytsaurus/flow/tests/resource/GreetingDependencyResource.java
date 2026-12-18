@@ -2,29 +2,17 @@ package tech.ytsaurus.flow.tests.resource;
 
 import tech.ytsaurus.flow.resource.FlowResource;
 import tech.ytsaurus.flow.resource.ResourceContext;
-import tech.ytsaurus.ysontree.YTreeNode;
 
 /**
- * Dependency resource under test: exposes the {@code value} dynamic parameter,
- * refreshed on every reconfigure delivered by the worker.
+ * Snapshots the leaf value during load, just as the greeting snapshots this resource.
  */
 public class GreetingDependencyResource implements FlowResource {
 
-    private volatile ResourceContext context;
-
-    static String stringParameter(YTreeNode parameters, String key) {
-        YTreeNode child = parameters.asMap().get(key);
-        return child == null ? "" : child.stringValue();
-    }
+    private volatile String value;
 
     @Override
     public void load(ResourceContext context) {
-        this.context = context;
-    }
-
-    @Override
-    public void reconfigure(ResourceContext context) {
-        this.context = context;
+        value = context.dependency("source", GreetingValueResource.class).getValue();
     }
 
     @Override
@@ -33,6 +21,6 @@ public class GreetingDependencyResource implements FlowResource {
     }
 
     public String getValue() {
-        return stringParameter(context.dynamicParameters(), "value");
+        return value;
     }
 }

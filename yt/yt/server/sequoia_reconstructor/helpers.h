@@ -1,10 +1,12 @@
 #pragma once
 
+#include "config.h"
+
 #include <yt/yt/server/master/cell_master/public.h>
 
-#include <yt/yt/client/cypress_client/public.h>
-
 #include <yt/yt/ytlib/sequoia_client/public.h>
+
+#include <yt/yt/client/cypress_client/public.h>
 
 #include <yt/yt/core/ytree/yson_struct.h>
 
@@ -36,6 +38,8 @@ struct TPathToNodeChangeRecord
 void RunWithBootstrap(
     const std::string& masterConfigPath,
     const std::string& snapshotPath,
+    const std::vector<std::string>& changelogPaths,
+    const std::optional<TCellReplayState>& consistentState,
     const std::function<void(NCellMaster::TBootstrap*)>& callback,
     bool abortProcessAfterFinish);
 

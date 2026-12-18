@@ -5,6 +5,7 @@
 #include "coordinator.h"
 #include "dynamic_config_manager.h"
 #include "api.h"
+#include "helpers.h"
 #include "http_authenticator.h"
 #include "private.h"
 #include "solomon_proxy.h"
@@ -226,7 +227,7 @@ void TBootstrap::DoInitialize()
         SetNodeByYPath(
             orchidRoot,
             "/config",
-            CreateVirtualNode(ConfigNode_));
+            CreateVirtualNode(HideCsrfSecret(ConfigNode_)));
         SetNodeByYPath(
             orchidRoot,
             "/dynamic_config_manager",

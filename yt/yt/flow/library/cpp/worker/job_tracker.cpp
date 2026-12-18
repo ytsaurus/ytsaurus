@@ -627,12 +627,13 @@ private:
 
         TNodePerformanceMetricsPtr BuildMetrics() const
         {
+            auto now = TInstant::Now();
             auto metrics = New<TNodePerformanceMetrics>();
             metrics->CpuUsageCurrent = CpuTimeEmaCounter_.ImmediateRate;
-            metrics->CpuUsage30s = CpuTimeEmaCounter_.GetRate(0);
-            metrics->CpuUsage10m = CpuTimeEmaCounter_.GetRate(1);
-            metrics->MessagesPerSecond30s = InputMessagesEmaCounter_.GetRate(0);
-            metrics->MessagesPerSecond10m = InputMessagesEmaCounter_.GetRate(1);
+            metrics->CpuUsage30s = CpuTimeEmaCounter_.GetDecayedRate(0, now);
+            metrics->CpuUsage10m = CpuTimeEmaCounter_.GetDecayedRate(1, now);
+            metrics->MessagesPerSecond30s = InputMessagesEmaCounter_.GetDecayedRate(0, now);
+            metrics->MessagesPerSecond10m = InputMessagesEmaCounter_.GetDecayedRate(1, now);
             metrics->MetricsStartTime = StartTime_;
             metrics->MemoryUsageCurrent = MemoryUsageEma_.Last();
             metrics->MemoryUsage30s = MemoryUsageEma_.Average()[0];

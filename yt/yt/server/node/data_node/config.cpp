@@ -417,9 +417,6 @@ void TLayerLocationConfig::Register(TRegistrar registrar)
     registrar.Parameter("quota", &TThis::Quota)
         .Default();
 
-    registrar.Parameter("location_is_absolute", &TThis::LocationIsAbsolute)
-        .Default(true);
-
     registrar.Parameter("resides_on_tmpfs", &TThis::ResidesOnTmpfs)
         .Default(false);
 

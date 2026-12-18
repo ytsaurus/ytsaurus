@@ -2,6 +2,8 @@
 
 #include <yt/yt/flow/library/cpp/companion/server/codec.h>
 
+#include <yt/yt/flow/library/cpp/companion/client/state_codec.h>
+
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 #include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
@@ -211,6 +213,69 @@ TEST(TCodecTest, SerializesResponseGroups)
     EXPECT_EQ(protoGroup.timers(0).stream_id(), "timer_stream");
     ASSERT_EQ(protoGroup.parent_ids_size(), 1);
     EXPECT_EQ(protoGroup.parent_ids(0), "parent-1");
+}
+
+TEST(TCodecTest, MessagesAndStatesShareResponseAttachment)
+{
+    auto schema = NTesting::DefaultTestKeySchema();
+    auto streamId = TStreamId("output");
+    auto specs = MakeStreamSpecs(streamId, TStreamSpecId(9), schema);
+    std::vector<TOutputGroup> groups;
+    for (ui64 key : {1, 2}) {
+        auto& group = groups.emplace_back();
+        group.Messages.push_back(NTesting::MakeTestRawMessage(streamId, schema, [key] (TMessageBuilder& builder) {
+            builder.Payload().Set(key, "key");
+        }));
+        group.Distribute = {true};
+        group.ParentIds.push_back(TMessageId(Format("parent-%v", key)));
+    }
+
+    NCompanion::TStateHolder<std::string> internal{
+        .StateName = "counter",
+        .StateItems = {{.Key = MakeKey(ui64{1}), .State = "bytes"}},
+    };
+    NCompanion::TStateHolder<TPayload> external{
+        .StateName = "profile",
+        .StateItems = {{.Key = MakeKey(ui64{2}), .State = groups[1].Messages[0].Payload}},
+    };
+
+    NProto::NCompanion::TResponseData data;
+    std::vector<TSharedRef> attachments;
+    SerializeProcessBatchResponse(&data, groups, {internal}, {external}, specs, &attachments);
+
+    ASSERT_TRUE(data.IsInitialized());
+    ASSERT_EQ(attachments.size(), 1u);
+    ASSERT_EQ(data.output_size(), 2);
+    for (int index = 0; index < data.output_size(); ++index) {
+        const auto& group = data.output(index);
+        ASSERT_EQ(group.messages_size(), 1);
+        ASSERT_EQ(group.message_payload_attachments_size(), 1);
+        EXPECT_TRUE(group.messages(0).payload().empty());
+        auto message = NCompanion::DecodeBatchMessage(
+            group.messages(0),
+            specs,
+            attachments,
+            &group.message_payload_attachments(0));
+        EXPECT_EQ(message.Payload, groups[index].Messages[0].Payload);
+    }
+
+    ASSERT_EQ(data.internal_states_size(), 1);
+    ASSERT_EQ(data.internal_states(0).stateitems_size(), 1);
+    ASSERT_TRUE(data.internal_states(0).stateitems(0).has_state_attachment());
+    auto counter = NCompanion::ParseStateHolder<std::string>(
+        data.internal_states(0),
+        NCompanion::EStateDirection::Response,
+        &attachments);
+    EXPECT_EQ(counter.StateItems.at(0).State, "bytes");
+
+    ASSERT_EQ(data.external_states_size(), 1);
+    ASSERT_EQ(data.external_states(0).stateitems_size(), 1);
+    ASSERT_TRUE(data.external_states(0).stateitems(0).has_state_attachment());
+    auto profile = NCompanion::ParseStateHolder<TSharedRef>(
+        data.external_states(0),
+        NCompanion::EStateDirection::Response,
+        &attachments);
+    EXPECT_EQ(profile.StateItems.at(0).State.ToStringBuf(), ToProto<TProtobufString>(external.StateItems[0].State));
 }
 
 TEST(TCodecTest, DistributeOmittedWhenAllTrue)

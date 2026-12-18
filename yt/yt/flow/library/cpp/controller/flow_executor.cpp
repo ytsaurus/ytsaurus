@@ -1842,6 +1842,10 @@ TYsonString TLiveFlowExecutorRuntime::ActOnFailedMessage(const TYsonString& seri
                 YTConnector_->GetPipelinePath().GetPath(),
                 argument);
             if (repair) {
+                const auto isSource = computationSpec->SourceStreams.contains(*resolvedArgument.StreamId);
+
+                THROW_ERROR_EXCEPTION_IF(isSource, "Repair of source messages is not supported yet");
+
                 // clang-format off
                 THROW_ERROR_EXCEPTION_UNLESS(computationSpec->InputStreamIds.contains(*resolvedArgument.StreamId), "Stream %Qv is not an input of computation %Qv",
                     *resolvedArgument.StreamId,
@@ -1853,9 +1857,7 @@ TYsonString TLiveFlowExecutorRuntime::ActOnFailedMessage(const TYsonString& seri
                 YTConnector_->GetPipelinePath().GetPath(),
                 resolvedArgument,
                 repair,
-                streamSpecs,
-                ColumnEvaluatorCache_,
-                Logger);
+                streamSpecs);
             WaitFor(transaction->Commit())
                 .ThrowOnError();
 

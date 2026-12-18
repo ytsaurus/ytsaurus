@@ -1,5 +1,6 @@
 #include "host.h"
 
+#include "broker_topic.h"
 #include "chunk_spec_cache.h"
 #include "clickhouse_invoker.h"
 #include "clickhouse_service_proxy.h"
@@ -224,6 +225,7 @@ public:
         , EffectiveConfig_(Config_)
         , RemoteTableSchemaCaches_(RemoteClustersLimit)
         , InstanceCookie_(std::stoi(GetEnv("YT_JOB_COOKIE", /*default =*/ "0")))
+        , BrokerMetadataFetcher_(New<TBrokerMetadataFetcher>(WorkerInvoker_, Config_->BrokerReader->MetadataRequestTimeout))
     {
         TableAttributesToFetch_ = TableAttributesToFetch;
         auto schemaAttribute = Config_->EnableSchemaIdFetching
@@ -1133,6 +1135,11 @@ public:
         return CypressObjectRepository_;
     }
 
+    const TBrokerMetadataFetcherPtr& GetBrokerMetadataFetcher() const
+    {
+        return BrokerMetadataFetcher_;
+    }
+
     TMaterializedViewCoordinatorPtr GetMaterializedViewCoordinator() const
     {
         THROW_ERROR_EXCEPTION_IF(
@@ -1261,6 +1268,8 @@ private:
     THashMap<std::string, int> UnknownInstancePingCounter_;
 
     IMultiReaderMemoryManagerPtr ParallelReaderMemoryManager_;
+
+    const TBrokerMetadataFetcherPtr BrokerMetadataFetcher_;
 
     TCypressObjectRepositoryPtr CypressObjectRepository_;
     TMaterializedViewCoordinatorPtr MaterializedViewCoordinator_;
@@ -1524,8 +1533,6 @@ private:
             GetRootClient(),
             SystemLogTableExporterActionQueue_->GetInvoker());
         RegisterDataTypeBoolean();
-        // TODO(ivanzhukov): resurrect for custom tz functions
-        // RegisterTzDataTypes();
     }
 };
 
@@ -1840,6 +1847,11 @@ void THost::ReloadDictionaryGlobally(const std::string& configPath) const
 TCypressObjectRepositoryPtr THost::GetCypressObjectRepository() const
 {
     return Impl_->GetCypressObjectRepository();
+}
+
+const TBrokerMetadataFetcherPtr& THost::GetBrokerMetadataFetcher() const
+{
+    return Impl_->GetBrokerMetadataFetcher();
 }
 
 TMaterializedViewCoordinatorPtr THost::GetMaterializedViewCoordinator() const

@@ -16,11 +16,25 @@ void TFileOutputConfig::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TCellReplayState::Register(TRegistrar registrar)
+{
+    registrar.Parameter("segment_id", &TThis::SegmentId)
+        .GreaterThanOrEqual(0);
+    registrar.Parameter("sequence_number", &TThis::SequenceNumber)
+        .GreaterThanOrEqual(0);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TSingleCellSequoiaReconstructorConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("master_config_path", &TThis::MasterConfigPath);
 
     registrar.Parameter("snapshot_path", &TThis::SnapshotPath);
+    registrar.Parameter("changelog_paths", &TThis::ChangelogPaths)
+        .Default();
+    registrar.Parameter("consistent_state", &TThis::ConsistentState)
+        .Default();
 
     registrar.Parameter("tables_output", &TThis::TablesOutput)
         .NonEmpty();
@@ -39,6 +53,10 @@ void TCellConfig::Register(TRegistrar registrar)
     registrar.Parameter("cell_tag", &TThis::CellTag);
     registrar.Parameter("config_ypath", &TThis::ConfigYPath);
     registrar.Parameter("snapshot_ypath", &TThis::SnapshotYPath);
+    registrar.Parameter("changelog_ypaths", &TThis::ChangelogYPaths)
+        .Default();
+    registrar.Parameter("consistent_state", &TThis::ConsistentState)
+        .Default();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -82,6 +100,10 @@ void TYtMapJobConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("master_config_file", &TThis::MasterConfigFile);
     registrar.Parameter("snapshot_file", &TThis::SnapshotFile);
+    registrar.Parameter("changelog_files", &TThis::ChangelogFiles)
+        .Default();
+    registrar.Parameter("consistent_state", &TThis::ConsistentState)
+        .Default();
 
     registrar.Parameter("job_count", &TThis::JobCount);
     registrar.Parameter("job_index", &TThis::JobIndex)

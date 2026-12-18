@@ -281,6 +281,25 @@ func (p Payload) toMap() map[string]any {
 	return result
 }
 
+// Project re-lays the payload out on target, taking the cell of every target column by
+// name. A target column the payload has no cell for is an error.
+func (p Payload) Project(target Schema) (Payload, error) {
+	b := NewPayloadBuilder(target)
+	for id := range target.Len() {
+		name, _ := target.ColumnName(id)
+		value, ok := p.Value(name)
+		if !ok {
+			return Payload{}, xerrors.Errorf("flow: %w: %q is not in the payload", ErrColumnNotFound, name)
+		}
+		cell, err := goValue(value)
+		if err != nil {
+			return Payload{}, xerrors.Errorf("flow: column %q: %w", name, err)
+		}
+		b.Set(name, cell)
+	}
+	return b.Finish()
+}
+
 // ToBuilder returns a builder prefilled with this payload's cells.
 func (p Payload) ToBuilder() *PayloadBuilder {
 	b := NewPayloadBuilder(p.schema)

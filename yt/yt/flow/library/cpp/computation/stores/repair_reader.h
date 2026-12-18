@@ -20,7 +20,7 @@ public:
         NTables::TRepairedMessagesStorePtr store,
         THashSet<TStreamId> inputStreamIds);
 
-    ~TRepairReader();
+    ~TRepairReader() override;
 
     //! Takes ready repairs and starts polling without waiting for quota or table reads.
     std::vector<TInputMessageConstPtr> GetNextBatch(

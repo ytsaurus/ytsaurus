@@ -984,6 +984,8 @@ struct TDynamicChunkManagerConfig
 
     TDynamicChunkProlongatorConfigPtr ChunkProlongator;
 
+    bool EnablePermissionValidationDuringUpload;
+
     REGISTER_YSON_STRUCT(TDynamicChunkManagerConfig);
 
     static void Register(TRegistrar registrar);

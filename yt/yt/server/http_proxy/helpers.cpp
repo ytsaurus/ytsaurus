@@ -12,6 +12,7 @@
 
 #include <yt/yt/core/ytree/ephemeral_node_factory.h>
 #include <yt/yt/core/ytree/fluent.h>
+#include <yt/yt/core/ytree/ypath_client.h>
 
 #include <yt/yt/core/misc/proc.h>
 
@@ -246,6 +247,29 @@ NYTree::IMapNodePtr HideSecretParameters(const std::string& commandName, NYTree:
         }
     }
     return parameters;
+}
+
+INodePtr HideCsrfSecret(const INodePtr& config)
+{
+    auto result = config;
+    for (const TYPath cookiePath : {
+        "/auth/blackbox_cookie_authenticator",
+        "/auth/cookie_authenticator",
+        "/tvm_only_auth/blackbox_cookie_authenticator",
+        "/tvm_only_auth/cookie_authenticator",
+    })
+    {
+        auto secretPath = cookiePath + "/csrf_secret";
+        auto filePath = FindNodeByYPathNoThrow(config, cookiePath + "/csrf_secret_path");
+        if (!filePath || filePath->GetType() != ENodeType::String || !FindNodeByYPathNoThrow(config, secretPath)) {
+            continue;
+        }
+        if (result == config) {
+            result = CloneNode(config);
+        }
+        RemoveNodeByYPath(result, secretPath);
+    }
+    return result;
 }
 
 std::optional<TPythonWrapperVersion> DetectPythonWrapper(TStringBuf userAgent)
