@@ -247,6 +247,16 @@ func (p Payload) Has(column string) bool {
 	return ok && v.Type != wire.TypeNull
 }
 
+// hasValues reports whether any cell carries a non-null value.
+func (p Payload) hasValues() bool {
+	for i := range p.row {
+		if p.row[i].Type != wire.TypeNull {
+			return true
+		}
+	}
+	return false
+}
+
 // Columns returns the names of non-null cells in row order.
 func (p Payload) Columns() []string {
 	var names []string

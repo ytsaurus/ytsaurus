@@ -193,13 +193,55 @@ func TestResponseReportsNoJoinedExternalStateForAnUnknownKey(t *testing.T) {
 	require.Nil(t, r.JoinedExternalStateRow("/profiles", unknown))
 }
 
-func TestHarnessOmitsJoinedStateWhenNoBatchKeyHasARow(t *testing.T) {
+func TestHarnessDeliversJoinedStateWhenNoBatchKeyHasARow(t *testing.T) {
 	h := enricherHarness(t)
 	key := h.Key(Row{"user": "eve"})
 	h.PutJoinedExternalState("/profiles", h.Key(Row{"user": "bob"}), Row{"plan": "gold"})
 
-	err := h.ProcessError(h.KeyedMessage("events", key, Row{"user": "eve"}))
-	require.ErrorIs(t, err, flow.ErrStateNotRead)
+	r := h.Process(h.KeyedMessage("events", key, Row{"user": "eve"}))
+
+	require.Empty(t, r.Rows())
+	require.Nil(t, r.JoinedExternalStateRow("/profiles", key))
+}
+
+// The worker delivers an unseeded key as a present row with every value null;
+// the harness mirrors that wire shape, and the accessor reports it as absent.
+func TestHarnessDeliversUnseededExternalStateAsNullRow(t *testing.T) {
+	type observation struct {
+		accessorOK bool
+		holderOK   bool
+		rowHasCell bool
+	}
+	var seen observation
+
+	computation := flow.NewRowComputation("observer", flow.RowFunc(
+		func(_ context.Context, rt flow.Runtime, msg flow.ExtendedMessage, _ flow.OutputCollector) error {
+			state, err := flow.OpenExternalState(rt, "/counts", msg)
+			if err != nil {
+				return err
+			}
+			_, seen.accessorOK = state.Get()
+
+			holder, err := rt.ExternalState("/counts")
+			if err != nil {
+				return err
+			}
+			stored, ok := holder.Get(msg.Key)
+			seen.holderOK = ok && stored.Value.Row() != nil
+			seen.rowHasCell = stored.Value.Has("count")
+			return nil
+		}))
+
+	h := New(t, computation, Options{
+		Streams:        map[string]flow.Schema{"events": eventSchema},
+		KeySchema:      Schema("user:string"),
+		ExternalStates: map[string]flow.Schema{"/counts": stateSchema},
+	})
+	key := h.Key(Row{"user": "bob"})
+
+	h.Process(h.KeyedMessage("events", key, Row{"user": "bob"}))
+
+	require.Equal(t, observation{accessorOK: false, holderOK: true, rowHasCell: false}, seen)
 }
 
 func TestResponseSplitsMessagesByStream(t *testing.T) {

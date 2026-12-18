@@ -414,13 +414,15 @@ func (h *Harness) loadStates(runtime *flow.RequestRuntime, batch flow.Batch) err
 		}
 	}
 
+	// The worker delivers every batch key of an external state, seeded or not;
+	// a key with no stored row travels as a row with every value null.
 	for _, name := range slices.Sorted(maps.Keys(h.external)) {
 		stateSchema := h.external[name]
 		stored := storeFor(h.externalStates, name)
 		for _, key := range keys {
 			value, ok := stored.get(h.stateKey(key))
 			if !ok {
-				value = flow.ExternalState{Value: flow.NewPayload(nil, stateSchema)}
+				value = flow.ExternalState{Value: h.nullRow(stateSchema, name)}
 			}
 			if err := runtime.LoadExternalState(name, stateSchema, key, value); err != nil {
 				return err
@@ -430,14 +432,11 @@ func (h *Harness) loadStates(runtime *flow.RequestRuntime, batch flow.Batch) err
 
 	for _, name := range slices.Sorted(maps.Keys(h.joined)) {
 		stateSchema := h.joined[name]
-		stored, ok := h.joinedStates[name]
-		if !ok {
-			continue
-		}
+		stored := storeFor(h.joinedStates, name)
 		for _, key := range keys {
 			value, ok := stored.get(h.stateKey(key))
 			if !ok {
-				continue
+				value = flow.ExternalState{Value: h.nullRow(stateSchema, name)}
 			}
 			if err := runtime.LoadJoinedExternalState(name, stateSchema, key, value); err != nil {
 				return err
@@ -514,6 +513,11 @@ func (h *Harness) payload(s flow.Schema, fields Row, what string) flow.Payload {
 		return flow.Payload{}
 	}
 	return p
+}
+
+func (h *Harness) nullRow(s flow.Schema, state string) flow.Payload {
+	h.tb.Helper()
+	return h.payload(s, Row{}, fmt.Sprintf("state %q", state))
 }
 
 func (h *Harness) stateKey(key flow.Payload) string {

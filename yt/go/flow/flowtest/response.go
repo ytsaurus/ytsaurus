@@ -187,7 +187,8 @@ func externalState(holder *flow.StatesHolder[flow.ExternalState], key flow.Paylo
 		return flow.Payload{}, false
 	}
 	state, ok := holder.Get(key)
-	if !ok || state.Reset || state.Value.Row() == nil {
+	// A row with every value null is the wire shape of an absent row.
+	if !ok || state.Reset || len(state.Value.Columns()) == 0 {
 		return flow.Payload{}, false
 	}
 	return state.Value, true
