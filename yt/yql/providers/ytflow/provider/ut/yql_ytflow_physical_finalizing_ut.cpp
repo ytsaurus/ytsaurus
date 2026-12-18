@@ -14,6 +14,40 @@ using namespace NNodes;
 
 namespace {
 
+class TDeploymentTest
+    : public testing::Test
+    , public TPhysicalFinalizingSetup
+{
+protected:
+    TExprNode::TPtr MakePublish() {
+        return Build<TYtflowPublish>(Ctx_, Position_)
+            .World(NewWorld())
+            .Settings().Build()
+            .Done().Ptr();
+    }
+
+    IGraphTransformer::TStatus Finalize(const TExprNode::TPtr& root) {
+        TExprNode::TPtr output;
+        return CreateYtflowPhysicalFinalizingTransformer(State_)->Transform(root, output, Ctx_);
+    }
+};
+
+TEST_F(TDeploymentTest, CountsDistinctDeployments)
+{
+    const auto publish = MakePublish();
+    EXPECT_TRUE(Finalize(MakeSync({publish, publish})) == IGraphTransformer::TStatus::Ok);
+    EXPECT_TRUE(Finalize(MakeSync({publish, MakePublish()})) == IGraphTransformer::TStatus::Error);
+    EXPECT_TRUE(Ctx_.IssueManager.GetIssues().ToString().Contains("at most one deployment"));
+}
+
+TEST_F(TDeploymentTest, RejectsDeploymentDuringExpressionEvaluation)
+{
+    Types_.EvaluationInProgress = 1;
+    EXPECT_TRUE(Finalize(NewWorld()) == IGraphTransformer::TStatus::Ok);
+    EXPECT_TRUE(Finalize(MakePublish()) == IGraphTransformer::TStatus::Error);
+    EXPECT_TRUE(Ctx_.IssueManager.GetIssues().ToString().Contains("cannot be deployed during expression evaluation"));
+}
+
 class TPhysicalFinalizingWithSelectionSetup final : public TPhysicalFinalizingSetup {
 public:
     TExprNode::TPtr SelectExtendImplementation(
