@@ -103,6 +103,9 @@ public:
         RegisterMethod(RPC_SERVICE_METHOD_DESC(FlakyCall));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(DelayedCall));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(RequireCoolFeature));
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(StreamingReply)
+            .SetStreamingEnabled(true)
+            .SetCancelable(true));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(StreamingEcho)
             .SetStreamingEnabled(true)
             .SetCancelable(true));
@@ -304,6 +307,24 @@ public:
 
     DECLARE_RPC_SERVICE_METHOD(NTestRpc, NoReply)
     { }
+
+    DECLARE_RPC_SERVICE_METHOD(NTestRpc, StreamingReply)
+    {
+        auto replyCount = request->reply_count();
+        context->AnnotateRequest()
+            .With("ReplyCount", replyCount);
+        THROW_ERROR_EXCEPTION_IF(replyCount < 0, "Reply count must be nonnegative");
+
+        for (int index = 0; index < replyCount; ++index) {
+            NTestRpc::TRspStreamingReply reply;
+            reply.set_reply_index(index);
+            WaitFor(response->GetAttachmentsStream()->Write(SerializeProtoToRef(reply)))
+                .ThrowOnError();
+        }
+        WaitFor(response->GetAttachmentsStream()->Close())
+            .ThrowOnError();
+        context->Reply();
+    }
 
     DECLARE_RPC_SERVICE_METHOD(NTestRpc, StreamingEcho)
     {
