@@ -37,13 +37,18 @@ class TStaticTableExportWriterResource::TWriter
     : public TRefCounted
 {
 public:
-    TWriter(TStaticTableExportWriterParametersPtr parameters, const NLogging::TLogger& logger, const NProfiling::TProfiler& profiler)
+    TWriter(
+        TStaticTableExportWriterParametersPtr parameters,
+        const NLogging::TLogger& logger,
+        const NProfiling::TProfiler& profiler,
+        TStaticTableExportWriterStoragePtr storage)
         : Parameters_(std::move(parameters))
         , Logger(logger)
         , Profiler_(profiler)
         , ControlQueue_(New<TActionQueue>("StaticExport"))
         , IOQueue_(New<TActionQueue>("StaticExportIO"))
         , Invoker_(CreateSerializedInvoker(ControlQueue_->GetInvoker()))
+        , Storage_(std::move(storage))
     { }
 
     ~TWriter() override
@@ -276,15 +281,18 @@ private:
         try {
             if (!Binding_) {
                 NameTable_ = TNameTable::FromSchema(*binding.Schema);
-                Storage_ = New<TStaticTableExportWriterStorage>(
-                    binding.Client,
-                    binding.Parameters,
-                    binding.Schema,
-                    binding.Owner,
-                    binding.SourceIdentity,
-                    Parameters_->TableWriterConfig,
-                    Parameters_->TableWriterCount,
-                    Profiler_);
+                if (!Storage_) {
+                    Storage_ = New<TStaticTableExportWriterStorage>(
+                        binding.Client,
+                        binding.Parameters,
+                        binding.Schema,
+                        binding.Owner,
+                        binding.SourceIdentity,
+                        Parameters_->TableWriterConfig,
+                        Parameters_->TableWriterCount,
+                        Profiler_);
+                }
+
                 Binding_ = std::move(binding);
                 ScheduleWakeup();
             } else {
@@ -1271,9 +1279,12 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TStaticTableExportWriterResource::TStaticTableExportWriterResource(TResourceContextPtr context, TDynamicResourceContextPtr dynamicContext)
+TStaticTableExportWriterResource::TStaticTableExportWriterResource(
+    TResourceContextPtr context,
+    TDynamicResourceContextPtr dynamicContext,
+    TStaticTableExportWriterStoragePtr storage)
     : TResourceBase(std::move(context), std::move(dynamicContext))
-    , Writer_(New<TWriter>(GetParameters(), GetContext()->Logger, GetContext()->Profiler))
+    , Writer_(New<TWriter>(GetParameters(), GetContext()->Logger, GetContext()->Profiler, std::move(storage)))
 { }
 
 TStaticTableExportWriterResource::~TStaticTableExportWriterResource() = default;

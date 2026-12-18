@@ -151,36 +151,36 @@ public:
         const NProfiling::TProfiler& profiler);
 
     //! Null until the publisher has bootstrapped the export.
-    TStaticTableExportProgressPtr ReadProgress();
+    virtual TStaticTableExportProgressPtr ReadProgress();
 
     //! Raises the generations of |claims|; a returned cursor with a greater generation fences its claim.
     //! Returns null progress and no cursors before bootstrap.
-    std::pair<TStaticTableExportProgressPtr, TStaticTableExportCursors> Claim(
+    virtual std::pair<TStaticTableExportProgressPtr, TStaticTableExportCursors> Claim(
         std::span<const TStaticTableExportClaim> claims,
         TDuration timeout);
 
     //! Reads cursors after their keys are locked, so remote commit effects are visible.
-    TStaticTableExportCursors ReadCursors(const std::vector<int>& partitions, TDuration timeout);
+    virtual TStaticTableExportCursors ReadCursors(const std::vector<int>& partitions, TDuration timeout);
 
     //! Returns null with the current progress when the window gate is published, beyond the band, busy or of another schema.
-    std::pair<TStaticTableExportWindowStreamPtr, TStaticTableExportProgressPtr> OpenStream(
+    virtual std::pair<TStaticTableExportWindowStreamPtr, TStaticTableExportProgressPtr> OpenStream(
         ui64 window,
         TDuration timeout,
         TInstant deadline);
-    void WriteStream(
+    virtual void WriteStream(
         const TStaticTableExportWindowStreamPtr& stream,
         const NTableClient::TNameTablePtr& nameTable,
         std::span<const TSharedRange<NTableClient::TUnversionedRow>> rowRanges,
         TDuration ioTimeout,
         bool backlogged);
-    void CloseStream(const TStaticTableExportWindowStreamPtr& stream, TDuration ioTimeout);
+    virtual void CloseStream(const TStaticTableExportWindowStreamPtr& stream, TDuration ioTimeout);
     //! Atomically checks ownership and offsets, advances the cursors and commits the appended rows.
-    TStaticTableExportCursors CommitStream(
+    virtual TStaticTableExportCursors CommitStream(
         const TStaticTableExportWindowStreamPtr& stream,
         std::span<const TStaticTableExportDelta> deltas,
         ui64 closedThrough,
         TDuration lockBackoff);
-    void AbortStream(const TStaticTableExportWindowStreamPtr& stream);
+    virtual void AbortStream(const TStaticTableExportWindowStreamPtr& stream);
 
     TStaticTableExportProgressPtr Bootstrap(int partitionCount, ui64 closedThrough);
     //! Extends the export to |partitionCount| source partitions; the added ones start at their first exported offset.
