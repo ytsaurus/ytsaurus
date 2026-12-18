@@ -162,18 +162,17 @@ private:
             .Types(State->Types)
             .UserDataBlocks(std::move(files));
 
-        return WrapFutureCallback(
+        return WrapFuture(
             State->Gateway->Run(node, options, ctx),
-            [](
-                NCommon::TOperationResult /*result*/, const TExprNode::TPtr& input,
-                TExprNode::TPtr& output, TExprContext& ctx
-            ) {
-                output = input;
+            [state = State] (
+                const IYtflowGateway::TPublishResult& result,
+                const TExprNode::TPtr& input,
+                TExprContext& ctx) {
+                if (result.Task) {
+                    state->PipelineTasks.push_back(*result.Task);
+                }
 
-                input->SetState(TExprNode::EState::ExecutionComplete);
-                input->SetResult(ctx.NewWorld(input->Pos()));
-
-                return IGraphTransformer::TStatus(IGraphTransformer::TStatus::Ok);
+                return ctx.NewWorld(input->Pos());
             });
     }
 

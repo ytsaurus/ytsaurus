@@ -36,8 +36,10 @@
 #include <yt/yt/core/ytree/convert.h>
 #include <yt/yt/core/ytree/fluent.h>
 
-#include <yt/yt/flow/library/cpp/pipeline_helpers/pipeline.h>
+#include <yt/yt/flow/library/cpp/common/pipeline_ui_link.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
+
+#include <yt/yt/flow/library/cpp/pipeline_helpers/pipeline.h>
 
 #include <util/datetime/base.h>
 #include <util/generic/guid.h>
@@ -201,17 +203,19 @@ public:
         return future;
     }
 
-    NThreading::TFuture<NCommon::TOperationResult> Run(
-        const TExprNode::TPtr& node, const TRunOptions& options, TExprContext& ctx
-    ) override {
+    NThreading::TFuture<TPublishResult> Run(
+        const TExprNode::TPtr& node,
+        const TRunOptions& options,
+        TExprContext& ctx) override
+    {
         try {
             return DoRun(node, options, ctx);
         } catch (const std::exception& ex) {
-            auto operationResult = NCommon::TOperationResult();
+            auto operationResult = TPublishResult();
             operationResult.SetException(ex, ctx.GetPosition(node->Pos()));
             return NThreading::MakeFuture(std::move(operationResult));
         } catch(...) {
-            auto operationResult = NCommon::TOperationResult();
+            auto operationResult = TPublishResult();
             operationResult.SetStatus(EYqlIssueCode::TIssuesIds_EIssueCode_UNEXPECTED);
             operationResult.AddIssue(TIssue({}, CurrentExceptionMessage()));
             return NThreading::MakeFuture(std::move(operationResult));
@@ -244,9 +248,11 @@ private:
             *session.Credentials);
     }
 
-    NThreading::TFuture<NCommon::TOperationResult> DoRun(
-        const TExprNode::TPtr& node, const TRunOptions& options, TExprContext& ctx
-    ) {
+    NThreading::TFuture<TPublishResult> DoRun(
+        const TExprNode::TPtr& node,
+        const TRunOptions& options,
+        TExprContext& ctx)
+    {
         if (auto publish = TMaybeNode<TYtflowPublish>(node)) {
             return DoPublish(node, options, ctx);
         } else {
@@ -254,9 +260,11 @@ private:
         }
     }
 
-    NThreading::TFuture<NCommon::TOperationResult> DoPublish(
-        const TExprNode::TPtr& node, const TRunOptions& options, TExprContext& ctx
-    ) {
+    NThreading::TFuture<TPublishResult> DoPublish(
+        const TExprNode::TPtr& node,
+        const TRunOptions& options,
+        TExprContext& ctx)
+    {
         YQL_LOG_CTX_ROOT_SESSION_SCOPE(options.SessionId());
 
         auto session = GetSession(options.SessionId());
@@ -473,7 +481,7 @@ private:
                     .ValueOrThrow();
                 if (!shouldDeploy) {
                     session->SetProgress("Keeping existing pipeline", setProgressOptions);
-                    NCommon::TOperationResult result;
+                    TPublishResult result;
                     result.SetSuccess();
                     return NYT::MakeFuture(std::move(result));
                 }
@@ -481,7 +489,7 @@ private:
                 YQL_ENSURE(root);
                 return prepareResources.Run(*root).Apply(publish);
             }).AsyncVia(invoker))
-            .Apply(BIND([=] (const NCommon::TOperationResult& result) {
+            .Apply(BIND([=] (const TPublishResult& result) {
                 return session->MasterLockTransaction.Acquire()->Commit()
                     .Apply(BIND([=] (const NYT::NApi::TTransactionCommitResult&) {
                         YQL_LOG_CTX_ROOT_SESSION_SCOPE(options.SessionId());
@@ -510,7 +518,7 @@ private:
                     auto error = abortedFuture.GetOrCrash();
                     publishFuture.Cancel(error);
 
-                    return NYT::MakeFuture<NCommon::TOperationResult>(error);
+                    return NYT::MakeFuture<TPublishResult>(error);
                 }
 
                 auto future = publishFuture;
@@ -534,7 +542,7 @@ private:
 
                 return future;
             }).AsyncVia(invoker))
-            .Apply(BIND([=] (const NYT::TErrorOr<NCommon::TOperationResult>& valueOr) {
+            .Apply(BIND([=] (const NYT::TErrorOr<TPublishResult>& resultOrError) {
                 YQL_LOG_CTX_ROOT_SESSION_SCOPE(options.SessionId());
 
                 session->MasterLockTransaction.Reset();
@@ -542,7 +550,7 @@ private:
                 YQL_CLOG(INFO, ProviderYtflow)
                     << "Master lock transaction dropped";
 
-                return NYT::MakeFuture(valueOr);
+                return NYT::MakeFuture(resultOrError);
             }).AsyncVia(invoker));
 
         return NYT::ToArcadiaFuture(std::move(future));
@@ -623,15 +631,15 @@ private:
             session->ThreadPool->GetInvoker());
     }
 
-    NCommon::TOperationResult ExecPublish(
+    TPublishResult ExecPublish(
         const NYT::NApi::IClientPtr& pipelineClient,
         TDuration rpcTimeout,
         NYT::NFlow::TPipelineSpecPtr pipelineSpec,
         const TRunOptions& options,
         const THashMap<TString, TString>& secureParams,
         TRequestedCredentials requestedCredentials,
-        TVector<TFile> files
-    ) {
+        TVector<TFile> files)
+    {
         YQL_LOG_CTX_ROOT_SESSION_SCOPE(options.SessionId());
 
         const auto& config = options.Config();
@@ -764,7 +772,7 @@ private:
         YQL_ENSURE(runVanillaOperation, "Ytflow._RunVanillaOperation system setting is not set");
 
         if (!*runVanillaOperation) {
-            auto operationResult = NCommon::TOperationResult();
+            auto operationResult = TPublishResult();
             operationResult.SetSuccess();
 
             return operationResult;
@@ -810,10 +818,24 @@ private:
         YQL_CLOG(INFO, ProviderYtflow) << "Running pipeline...";
         session->SetProgress("Running pipeline", setProgressOptions);
 
-        auto operationResult = NCommon::TOperationResult();
-        operationResult.SetSuccess();
+        TPublishResult result;
+        result.SetSuccess();
+        const auto& cluster = workerConfig["cluster_url"].AsString();
+        const auto& pipelinePath = workerConfig["path"].AsString();
+        result.Task = TPipelineTask{
+            .Cluster = cluster,
+            .PipelinePath = pipelinePath,
+        };
 
-        return operationResult;
+        try {
+            if (auto link = NYT::NFlow::BuildPipelineUiGraphLink(std::string(cluster), pipelinePath)) {
+                result.Task->Url = TString(link->Href);
+            }
+        } catch (const std::exception& ex) {
+            YQL_CLOG(WARN, ProviderYtflow) << "Failed to build the Flow UI link: " << ex.what();
+        }
+
+        return result;
     }
 
     NYT::TFuture<void> StopPreviousRun(
