@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
@@ -18,6 +19,7 @@ import (
 
 	"go.ytsaurus.tech/library/go/blockcodecs"
 	_ "go.ytsaurus.tech/library/go/blockcodecs/all"
+	"go.ytsaurus.tech/library/go/blockcodecs/blockzstd"
 	"go.ytsaurus.tech/library/go/core/log"
 	"go.ytsaurus.tech/library/go/core/log/ctxlog"
 	"go.ytsaurus.tech/library/go/core/xerrors"
@@ -59,6 +61,51 @@ type httpClient struct {
 	credentials yt.Credentials
 
 	proxySet *internal.ProxySet
+
+	pooledCodecs sync.Map // zstd level -> blockcodecs.Codec
+	// compressionBlockSize is CompressionBlockSize checked when the client is created.
+	compressionBlockSize int
+}
+
+// blockSize is the compression block size of request bodies; a client not built by NewHTTPClient gets the default.
+func (c *httpClient) blockSize() int {
+	if c.compressionBlockSize <= 0 {
+		return yt.DefaultCompressionBlockSize
+	}
+	return c.compressionBlockSize
+}
+
+var zstdLevels = map[yt.ClientCompressionCodec]int{
+	yt.ClientCodecZSTDFastest:           1,
+	yt.ClientCodecZSTDDefault:           3,
+	yt.ClientCodecZSTDBetterCompression: 7,
+}
+
+// requestBodyCodec returns the block codec of request bodies for the current CompressionCodec, the same value that
+// the Content-Encoding header comes from. With ReuseCompressionEncoders, zstd uses a pooled codec per level owned
+// by the client, so its encoders are reused instead of built for every block.
+func (c *httpClient) requestBodyCodec() (blockcodecs.Codec, error) {
+	cc := c.config.GetClientCompressionCodec()
+	block, ok := cc.BlockCodec()
+	if !ok {
+		return nil, fmt.Errorf("unsupported compression codec %d", cc)
+	}
+	if level, ok := zstdLevels[cc]; ok && c.config.ReuseCompressionEncoders {
+		if codec, ok := c.pooledCodecs.Load(level); ok {
+			return codec.(blockcodecs.Codec), nil
+		}
+		codec, err := blockzstd.NewPooledCodec(level)
+		if err != nil {
+			return nil, err
+		}
+		actual, _ := c.pooledCodecs.LoadOrStore(level, codec)
+		return actual.(blockcodecs.Codec), nil
+	}
+	codec := blockcodecs.FindCodecByName(block)
+	if codec == nil {
+		return nil, fmt.Errorf("unsupported compression codec %q", block)
+	}
+	return codec, nil
 }
 
 func getTVMOnlyPort(config *yt.Config) int {
@@ -507,8 +554,13 @@ func (c *httpClient) doWrite(ctx context.Context, call *internal.Call) (w io.Wri
 		close(readStarted)
 	}
 
-	switch c.config.GetClientCompressionCodec() {
-	case yt.ClientCodecGZIP, yt.ClientCodecNone:
+	switch {
+	case call.RowBatch != nil:
+		// The batch was compressed when it was built, maybe with another codec than the current one.
+		if encoding := call.RowBatch.(*rowBatch).encoding; encoding != "" {
+			req.Header.Add("Content-Encoding", encoding)
+		}
+	case c.config.GetClientCompressionCodec() == yt.ClientCodecGZIP, c.config.GetClientCompressionCodec() == yt.ClientCodecNone:
 		// do nothing
 	default:
 		encoding, err := toHTTPEncoding(c.config.GetClientCompressionCodec())
@@ -574,19 +626,13 @@ func (c *httpClient) doWrite(ctx context.Context, call *internal.Call) (w io.Wri
 		case yt.ClientCodecGZIP, yt.ClientCodecNone:
 			// do nothing
 		default:
-			block, ok := c.config.GetClientCompressionCodec().BlockCodec()
-			if !ok {
-				err = fmt.Errorf("unsupported compression codec %d", c.config.GetClientCompressionCodec())
+			var codec blockcodecs.Codec
+			codec, err = c.requestBodyCodec()
+			if err != nil {
 				return
 			}
 
-			codec := blockcodecs.FindCodecByName(block)
-			if codec == nil {
-				err = fmt.Errorf("unsupported compression codec %q", block)
-				return
-			}
-
-			encoder := blockcodecs.NewEncoder(hw.w, codec)
+			encoder := blockcodecs.NewEncoderBuffer(hw.w, codec, c.blockSize())
 			hw.w = encoder
 			hw.c = &compressorCloser{enc: encoder, pw: pw}
 		}
@@ -834,6 +880,11 @@ func NewHTTPClient(c *yt.Config) (yt.Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	if c.CompressionBlockSize > yt.MaxCompressionBlockSize {
+		return nil, fmt.Errorf("compression block size %d is bigger than %d, the limit of the HTTP proxy",
+			c.CompressionBlockSize, yt.MaxCompressionBlockSize)
+	}
+	client.compressionBlockSize = c.GetCompressionBlockSize()
 
 	client.log = c.GetLogger()
 	client.tracer = c.GetTracer()

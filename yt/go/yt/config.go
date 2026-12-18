@@ -220,6 +220,24 @@ type Config struct {
 	// NOTE: this codec has nothing to do with codec used for storing table chunks.
 	CompressionCodec ClientCompressionCodec
 
+	// CompressionBlockSize is the size of the blocks that the HTTP client compresses request bodies in, for the block
+	// codecs (snappy, zstd, brotli). Every block is compressed on its own, so bigger blocks compress better: on log
+	// rows, zstd_1 got about twice the ratio with 1 MiB blocks than with 32 KiB.
+	//
+	// Every write request allocates a buffer of this size, so a big value makes small writes more expensive. Set it
+	// on clients that write big bodies.
+	//
+	// Zero means 32 KiB. The maximum is MaxCompressionBlockSize, the decompressed block limit of the HTTP proxy;
+	// the client refuses a bigger value. The client reads the value when it is created. Applies to the HTTP client
+	// only.
+	CompressionBlockSize int
+
+	// ReuseCompressionEncoders makes the HTTP client keep zstd encoders for request bodies in a pool
+	// (blockzstd.NewPooledCodec) instead of building a new one for every block. The client keeps warm encoder
+	// workspaces in memory. The pool takes an encoder back only while every compressed block of the request so far
+	// has fit in 1 MiB, so blocks that compress to more than 1 MiB stop the reuse. Applies to the zstd codecs only.
+	ReuseCompressionEncoders bool
+
 	// IPVersion restricts the address family used for outbound connections.
 	//
 	// Applies to:
@@ -432,6 +450,20 @@ func (c *Config) GetTxPingPeriod() time.Duration {
 	}
 
 	return c.TxPingPeriod
+}
+
+const (
+	// DefaultCompressionBlockSize is the request body block size when CompressionBlockSize is not set.
+	DefaultCompressionBlockSize = 32 << 10
+	// MaxCompressionBlockSize is the biggest decompressed block that the HTTP proxy accepts.
+	MaxCompressionBlockSize = 128 << 20
+)
+
+func (c *Config) GetCompressionBlockSize() int {
+	if c.CompressionBlockSize <= 0 {
+		return DefaultCompressionBlockSize
+	}
+	return c.CompressionBlockSize
 }
 
 func (c *Config) GetClientCompressionCodec() ClientCompressionCodec {

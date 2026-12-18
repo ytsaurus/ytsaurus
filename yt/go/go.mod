@@ -24,7 +24,7 @@ require (
 	go.uber.org/atomic v1.11.0
 	go.uber.org/goleak v1.3.0
 	go.uber.org/zap v1.27.0
-	go.ytsaurus.tech/library/go/blockcodecs v0.0.3
+	go.ytsaurus.tech/library/go/blockcodecs v0.0.4-0.20261102174654-fd9df4d920e3
 	go.ytsaurus.tech/library/go/core/buildinfo v0.0.0-20250809130132-fa050e73ac17
 	go.ytsaurus.tech/library/go/core/log v0.0.5
 	go.ytsaurus.tech/library/go/core/xerrors v0.0.4

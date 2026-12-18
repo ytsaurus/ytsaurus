@@ -2,7 +2,6 @@ package httpclient
 
 import (
 	"bytes"
-	"fmt"
 	"io"
 
 	"go.ytsaurus.tech/library/go/blockcodecs"
@@ -11,6 +10,8 @@ import (
 
 type rowBatch struct {
 	buf bytes.Buffer
+	// encoding is the Content-Encoding of buf, fixed when the batch is built.
+	encoding string
 }
 
 func (b *rowBatch) Len() int {
@@ -58,19 +59,16 @@ func (c *httpClient) NewRowBatchWriter() yt.RowBatchWriter {
 	case yt.ClientCodecGZIP, yt.ClientCodecNone:
 		w = batch
 	default:
-		block, ok := c.config.GetClientCompressionCodec().BlockCodec()
-		if !ok {
-			err := fmt.Errorf("unsupported compression codec %d", c.config.GetClientCompressionCodec())
+		codec, err := c.requestBodyCodec()
+		if err != nil {
 			return &rowBatchWriter{errTableWriter{err}, batch}
 		}
 
-		codec := blockcodecs.FindCodecByName(block)
-		if codec == nil {
-			err := fmt.Errorf("unsupported compression codec %q", block)
+		batch.encoding, err = toHTTPEncoding(c.config.GetClientCompressionCodec())
+		if err != nil {
 			return &rowBatchWriter{errTableWriter{err}, batch}
 		}
-
-		w = blockcodecs.NewEncoder(&batch.buf, codec)
+		w = blockcodecs.NewEncoderBuffer(&batch.buf, codec, c.blockSize())
 	}
 
 	tw, err := newTableWriter(w, nil, nil)
