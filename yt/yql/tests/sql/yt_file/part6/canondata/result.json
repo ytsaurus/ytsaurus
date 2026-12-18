@@ -1459,6 +1459,39 @@
             "uri": "https://{canondata_backend}/1925842/436bb21530809b80ab08ec843c3913d2477350b5/resource.tar.gz#test.test_like-like_clause_no_pattern-default.txt-Results_/results.txt"
         }
     ],
+    "test.TestYtFile_lineage-flatten_nested_expression-lineage2.test[Debug]": [
+        {
+            "checksum": "882229525b9750d4ca5c846d34bc28ac",
+            "size": 1788,
+            "uri": "https://{canondata_backend}/1889210/633603b0301199fc958e02d220cc7f3939862299/resource.tar.gz#test.TestYtFile_lineage-flatten_nested_expression-lineage2.test_Debug_/opt.yql"
+        }
+    ],
+    "test.TestYtFile_lineage-flatten_nested_expression-lineage2.test[Lineage]": [
+        {
+            "checksum": "db536582818ec0d1ad89ba60aa536fd8",
+            "size": 1339,
+            "uri": "https://{canondata_backend}/1889210/633603b0301199fc958e02d220cc7f3939862299/resource.tar.gz#test.TestYtFile_lineage-flatten_nested_expression-lineage2.test_Lineage_/results.txt"
+        }
+    ],
+    "test.TestYtFile_lineage-flatten_nested_expression-lineage2.test[Plan]": [
+        {
+            "checksum": "61691758ca5b073d1e72e7cfd3b16261",
+            "size": 5439,
+            "uri": "https://{canondata_backend}/1889210/633603b0301199fc958e02d220cc7f3939862299/resource.tar.gz#test.TestYtFile_lineage-flatten_nested_expression-lineage2.test_Plan_/plan.txt"
+        }
+    ],
+    "test.TestYtFile_lineage-flatten_nested_expression-lineage2.test[Results]": [
+        {
+            "checksum": "84318070c942b8040fd961d3e69f3536",
+            "size": 92,
+            "uri": "https://{canondata_backend}/1889210/633603b0301199fc958e02d220cc7f3939862299/resource.tar.gz#test.TestYtFile_lineage-flatten_nested_expression-lineage2.test_Results_/Output.txt"
+        },
+        {
+            "checksum": "3f15fdf25b8da022b162e3fad12808f2",
+            "size": 589,
+            "uri": "https://{canondata_backend}/1889210/633603b0301199fc958e02d220cc7f3939862299/resource.tar.gz#test.TestYtFile_lineage-flatten_nested_expression-lineage2.test_Results_/Output.yqlrun.txt.attr"
+        }
+    ],
     "test.TestYtFile_lineage-join_as_struct-lineage2.test[Debug]": [
         {
             "checksum": "c0fac3d8546eabc9975883221859fffe",

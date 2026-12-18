@@ -1474,6 +1474,39 @@
         }
     ],
     "test.TestYtFile_lineage-flatten_by-.test[Results]": [],
+    "test.TestYtFile_lineage-flatten_nested_expression-.test[Debug]": [
+        {
+            "checksum": "dc402fda3eed8525a8d758d7abf55461",
+            "size": 1704,
+            "uri": "https://{canondata_backend}/1784826/a5dfc2c9ad4435abaf2d4a57261387a14c57ac8b/resource.tar.gz#test.TestYtFile_lineage-flatten_nested_expression-.test_Debug_/opt.yql"
+        }
+    ],
+    "test.TestYtFile_lineage-flatten_nested_expression-.test[Lineage]": [
+        {
+            "checksum": "4f0f48f13757809a5d2809df86ae5906",
+            "size": 1238,
+            "uri": "https://{canondata_backend}/1784826/a5dfc2c9ad4435abaf2d4a57261387a14c57ac8b/resource.tar.gz#test.TestYtFile_lineage-flatten_nested_expression-.test_Lineage_/results.txt"
+        }
+    ],
+    "test.TestYtFile_lineage-flatten_nested_expression-.test[Plan]": [
+        {
+            "checksum": "968b2504157a5909fe48a72de4cf8a82",
+            "size": 5439,
+            "uri": "https://{canondata_backend}/1784826/a5dfc2c9ad4435abaf2d4a57261387a14c57ac8b/resource.tar.gz#test.TestYtFile_lineage-flatten_nested_expression-.test_Plan_/plan.txt"
+        }
+    ],
+    "test.TestYtFile_lineage-flatten_nested_expression-.test[Results]": [
+        {
+            "checksum": "84318070c942b8040fd961d3e69f3536",
+            "size": 92,
+            "uri": "https://{canondata_backend}/1784826/a5dfc2c9ad4435abaf2d4a57261387a14c57ac8b/resource.tar.gz#test.TestYtFile_lineage-flatten_nested_expression-.test_Results_/Output.txt"
+        },
+        {
+            "checksum": "3f15fdf25b8da022b162e3fad12808f2",
+            "size": 589,
+            "uri": "https://{canondata_backend}/1784826/a5dfc2c9ad4435abaf2d4a57261387a14c57ac8b/resource.tar.gz#test.TestYtFile_lineage-flatten_nested_expression-.test_Results_/Output.yqlrun.txt.attr"
+        }
+    ],
     "test.TestYtFile_lineage-grouping_sets-.test[Debug]": [
         {
             "checksum": "1cc7e06a9f0854114b0ca76fd8906bd2",
