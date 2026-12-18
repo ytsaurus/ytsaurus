@@ -924,35 +924,23 @@ THashMap<std::string, THashMap<TStreamId, TJobEntityLimitStatus>> TUniversalComp
     return {};
 }
 
-TBlockedTimeAccountant::TBlockedTimeAccountant(TInstant startTime)
-    : StartTime_(startTime)
-{ }
-
 void TBlockedTimeAccountant::Account(TInstant now, TDuration window, const std::vector<TBlockedLimit>& blocked)
 {
-    const auto previousUpdate = LastUpdate_.value_or(StartTime_);
-    const double elapsed = LastUpdate_ ? (now - previousUpdate).SecondsFloat() : 0.0;
-    if (!LastUpdate_) {
-        Lifetime_.Update(0, StartTime_);
-    }
-    LastUpdate_ = now;
-    Lifetime_.SetWindow(window);
-    Lifetime_.Inc(elapsed, now);
+    const auto elapsed = Window_.Advance(now, window);
 
     THashSet<std::pair<TStringBuf, TStreamId>> blockedPairs;
     for (const auto& [limitType, streamId] : blocked) {
         blockedPairs.emplace(limitType, streamId);
-        auto [it, inserted] = Counters_[std::string(limitType)].try_emplace(streamId, window);
-        if (inserted) {
-            // Preserve the common warm-up origin, including known idle history.
-            it->second.Update(0, StartTime_);
-            it->second.Update(0, previousUpdate);
-        }
+        Counters_[std::string(limitType)].try_emplace(streamId);
     }
+    if (!elapsed) {
+        return;
+    }
+
     for (auto& [limitType, streamCounters] : Counters_) {
         for (auto& [streamId, counter] : streamCounters) {
-            counter.SetWindow(window);
-            counter.Inc(blockedPairs.contains(std::pair<TStringBuf, TStreamId>{limitType, streamId}) ? elapsed : 0, now);
+            const bool isBlocked = blockedPairs.contains(std::pair<TStringBuf, TStreamId>{limitType, streamId});
+            counter.Inc(isBlocked ? elapsed.SecondsFloat() : 0.0, Window_);
         }
     }
 }
@@ -962,28 +950,12 @@ void TBlockedTimeAccountant::FillShares(
 {
     for (const auto& [limitType, streamCounters] : Counters_) {
         for (const auto& [streamId, counter] : streamCounters) {
-            // A stream that never blocked must not conjure a limit entry.
-            if (auto share = GetShare(counter); share > 0) {
-                (*limits)[limitType][streamId].BlockedTimeShare = share;
+            const auto share = counter.GetRate(Window_);
+            if (share > 0) {
+                (*limits)[limitType][streamId].BlockedTimeShare = std::min(share, 1.0);
             }
         }
     }
-}
-
-//! The blocked rate is divided by the lifetime rate rather than used as is: both
-//! counters warm up from zero over their first window, and the ratio cancels that
-//! warm-up, so a job blocked all along reports ~1 instead of ~0.86. Until the
-//! rates are available at all, the same ratio is taken over the totals.
-double TBlockedTimeAccountant::GetShare(const TSimpleEmaCounter& blocked) const
-{
-    auto blockedRate = blocked.GetLastRate();
-    auto lifetimeRate = Lifetime_.GetLastRate();
-    if (blockedRate && lifetimeRate && *lifetimeRate > 0) {
-        return std::min(*blockedRate / *lifetimeRate, 1.0);
-    }
-    return Lifetime_.GetTotal() > 0
-        ? std::min(blocked.GetTotal() / Lifetime_.GetTotal(), 1.0)
-        : 0.0;
 }
 
 void TUniversalComputationBase::TrimInflightHistory(NTransactionClient::TTimestamp timestamp)

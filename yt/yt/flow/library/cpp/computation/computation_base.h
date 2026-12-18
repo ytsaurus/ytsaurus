@@ -360,8 +360,7 @@ bool IsKeyVisitorUpstreamCompleted(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! Measures the share of the job lifetime spent blocked on each (limit type,
-//! stream), as reported in #TJobEntityLimitStatus::BlockedTimeShare.
+//! Measures the share of observed time spent blocked by each limit and stream.
 class TBlockedTimeAccountant
 {
 public:
@@ -371,8 +370,6 @@ public:
         TStreamId StreamId;
     };
 
-    explicit TBlockedTimeAccountant(TInstant startTime);
-
     //! Accounts the elapsed blocked and idle time for every known limit and stream.
     void Account(TInstant now, TDuration window, const std::vector<TBlockedLimit>& blocked);
 
@@ -380,13 +377,8 @@ public:
     void FillShares(THashMap<std::string, THashMap<TStreamId, TJobEntityLimitStatus>>* limits) const;
 
 private:
-    const TInstant StartTime_;
-
-    THashMap<std::string, THashMap<TStreamId, TSimpleEmaCounter>> Counters_;
-    TSimpleEmaCounter Lifetime_;
-    std::optional<TInstant> LastUpdate_;
-
-    double GetShare(const TSimpleEmaCounter& blocked) const;
+    TEmaWindow Window_;
+    THashMap<std::string, THashMap<TStreamId, TEmaCounterValue>> Counters_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -710,14 +702,14 @@ private:
 
     //! Blocked time of the input streams that something other than an output holds back,
     //! as reported in #TComputationStatus::InputLimits.
-    TBlockedTimeAccountant InputBlockedTimeAccountant_{StartTime_};
+    TBlockedTimeAccountant InputBlockedTimeAccountant_;
 
     YT_DECLARE_SPIN_LOCK(TSpinLock, LimitsLock_);
     THashMap<std::string, THashMap<TStreamId, TJobEntityLimitStatus>> InputLimits_;
     THashMap<std::string, THashMap<TStreamId, TJobEntityLimitStatus>> OutputLimits_;
 
     //! Touched from the run fiber only.
-    TBlockedTimeAccountant BlockedTimeAccountant_{StartTime_};
+    TBlockedTimeAccountant BlockedTimeAccountant_;
 
     YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
     YT_DECLARE_SPIN_LOCK(TSpinLock, InflightHistoryLock_);

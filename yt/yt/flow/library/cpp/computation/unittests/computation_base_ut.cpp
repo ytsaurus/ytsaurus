@@ -236,7 +236,7 @@ protected:
 
     const TInstant JobStart_ = TInstant::Seconds(1'000'000);
     const TStreamId StreamId_{"output_stream"};
-    TBlockedTimeAccountant Accountant_{JobStart_};
+    TBlockedTimeAccountant Accountant_;
     TInstant Now_ = JobStart_;
 
     //! Drives the accountant the way CheckOutputLimits does: one call per epoch,
@@ -302,6 +302,37 @@ TEST_F(TBlockedTimeShareTest, FirstBlockedIntervalUsesKnownIdleHistory)
     RunEpochs(1, /*blocked*/ true);
     EXPECT_GT(Share(), 0.003);
     EXPECT_LT(Share(), 0.004);
+}
+
+TEST_F(TBlockedTimeShareTest, LateFirstObservationExcludesUnmeasuredTime)
+{
+    const auto window = TDuration::Seconds(60);
+    const TBlockedTimeAccountant::TBlockedLimit limit{OutputBufferBytesLimitType, StreamId_};
+    Accountant_.Account(JobStart_ + TDuration::Seconds(30), window, {});
+    Accountant_.Account(JobStart_ + TDuration::Seconds(45), window, {limit});
+    Accountant_.Account(JobStart_ + TDuration::Seconds(50), window, {});
+    // The first 30 seconds are unmeasured. The last 5 idle seconds outweigh their raw share.
+    EXPECT_NEAR(Share(), 0.68450, 1e-5);
+
+    Accountant_.Account(JobStart_ + window, window, {});
+    EXPECT_NEAR(Share(), 0.37754, 1e-5);
+}
+
+TEST_F(TBlockedTimeShareTest, NewLimitSharesIdleHistoryAcrossWindowChanges)
+{
+    const auto oldWindow = TDuration::Seconds(30);
+    const auto newWindow = TDuration::Seconds(60);
+    const TBlockedTimeAccountant::TBlockedLimit existing{OutputBufferBytesLimitType, StreamId_};
+    const TBlockedTimeAccountant::TBlockedLimit added{ControllerLimitType, StreamId_};
+
+    // The first observation registers a limit without charging any time.
+    Accountant_.Account(JobStart_ + Epoch, oldWindow, {existing});
+    Accountant_.Account(JobStart_ + TDuration::Seconds(50), oldWindow, {});
+    Accountant_.Account(JobStart_ + TDuration::Seconds(60), newWindow, {existing, added});
+
+    // Both limits were idle for 49 seconds under the old window and blocked for 10 under the new one.
+    EXPECT_NEAR(Share(), 0.29143, 1e-5);
+    EXPECT_DOUBLE_EQ(Share(ControllerLimitType), Share());
 }
 
 TEST_F(TBlockedTimeShareTest, ResumedBlockingUsesRecentIdleObservations)
