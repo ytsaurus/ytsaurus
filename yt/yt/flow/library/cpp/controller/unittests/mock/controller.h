@@ -18,6 +18,8 @@ struct TMockController
     MOCK_METHOD(TFlowViewKeeperPtr, GetFlowViewKeeper, (), (const, override));
     MOCK_METHOD(TNodeInfoPtr, GetNodeInfo, (), (const, override));
     MOCK_METHOD(IVersionProviderPtr, GetVersionProvider, (), (const, override));
+    MOCK_METHOD(std::optional<TComputationResources>, FindComputationResources, (const TComputationId& computationId, TVersion specVersion), (const, override));
+
     MOCK_METHOD(void, RegisterJobStatus, (const TJobId& jobId, TJobStatusPtr status), (override));
     MOCK_METHOD(void, RegisterWorkerStatus, (TStringBuf workerAddress, TWorkerStatusPtr status), (override));
 

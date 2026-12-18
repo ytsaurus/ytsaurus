@@ -1589,6 +1589,11 @@ public:
         return ComputationControllers_;
     }
 
+    IResourceManagerPtr FindResourceManager(TVersion specVersion) const override
+    {
+        return Context_->SpecVersion == specVersion ? ResourceManager_ : nullptr;
+    }
+
     TJobManagerStatePtr GetState() override
     {
         for (const auto& [computationId, controller] : ComputationControllers_) {
@@ -1738,6 +1743,11 @@ private:
             .WithRequiredTag("pipeline_cluster", *Context_->PipelinePath.GetCluster());
     }
 };
+
+IResourceManagerPtr IJobManager::FindResourceManager(TVersion /*specVersion*/) const
+{
+    return nullptr;
+}
 
 IJobManagerPtr CreateJobManager(TJobManagerContextPtr context, TPipelineSpecPtr spec, TDynamicPipelineSpecPtr dynamicSpec, TJobManagerStatePtr initialState, IPipelineAuthenticatorPtr pipelineAuthenticator)
 {
