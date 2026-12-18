@@ -359,7 +359,7 @@ TEST(TExternalStateTimestampTest, SetTimestampPreservesOtherColumns)
     EXPECT_THROW(state.SetTimestamp(InfinitySystemTimestamp), std::exception);
     EXPECT_EQ(state.GetTimestamp(), TSystemTimestamp(2));
     state.SetTimestamp(ZeroSystemTimestamp);
-    EXPECT_EQ(state.GetColumnValue<i64>("updated_at"), 0);
+    EXPECT_EQ(state.GetColumn("updated_at").Type, EValueType::Null);
     EXPECT_EQ(state.GetColumnValue<std::string>("data"), "value");
 }
 
