@@ -67,10 +67,13 @@
 #include <Parsers/ASTLiteral.h>
 #include <Parsers/ASTOrderByElement.h>
 #include <Parsers/ASTSelectQuery.h>
+#include <Parsers/ASTSetQuery.h>
 #include <Parsers/ASTSubquery.h>
 #include <Parsers/ASTTablesInSelectQuery.h>
 #include <Parsers/IAST.h>
 #include <Parsers/makeASTForLogicalFunction.h>
+
+#include <Common/checkStackSize.h>
 
 #include <Storages/buildQueryTreeForShard.h>
 #include <Storages/KeyDescription.h>
@@ -573,6 +576,42 @@ private:
     bool HasMinMax_ = false;
 };
 
+DB::ASTSetQuery& GetOrCreateSelectSettings(DB::ASTSelectQuery* select)
+{
+    if (!select->settings()) {
+        auto settings = std::make_shared<DB::ASTSetQuery>();
+        settings->is_standalone = false;
+        select->setExpression(DB::ASTSelectQuery::Expression::SETTINGS, std::move(settings));
+    }
+
+    return select->settings()->as<DB::ASTSetQuery&>();
+}
+
+void ResetNestedPagination(DB::IAST* node, bool parentHasProfile)
+{
+    checkStackSize();
+    if (auto* select = node->as<DB::ASTSelectQuery>(); select && (parentHasProfile || select->settings())) {
+        auto& changes = GetOrCreateSelectSettings(select).changes;
+        std::erase_if(changes, [] (const DB::SettingChange& change) {
+            return change.name == "limit" || change.name == "offset";
+        });
+
+        // The analyzer consumes inherited pagination at the next SELECT.
+        if (parentHasProfile) {
+            changes.insert(changes.end(), {{"limit", 0u}, {"offset", 0u}});
+        }
+
+        parentHasProfile = changes.tryGet("profile");
+        if (changes.empty()) {
+            select->setExpression(DB::ASTSelectQuery::Expression::SETTINGS, nullptr);
+        }
+    }
+
+    for (const auto& child : node->children) {
+        ResetNestedPagination(child.get(), parentHasProfile);
+    }
+}
+
 int ConvertSortDirectionToInt(DB::SortDirection sortDirection)
 {
     return sortDirection == DB::SortDirection::ASCENDING ? 1 : -1;
@@ -689,6 +728,11 @@ TSecondaryQuery TSecondaryQueryBuilder::CreateSecondaryQuery(
     }
 
     auto secondaryQueryAst = DB::queryNodeToDistributedSelectQuery(secondaryQuery);
+    ResetNestedPagination(secondaryQueryAst.get(), /*parentHasProfile*/ false);
+
+    // A worker profile can restore pagination already folded into the SELECT.
+    auto& settings = GetOrCreateSelectSettings(secondaryQueryAst->as<DB::ASTSelectQuery>());
+    settings.default_settings = {"limit", "offset"};
 
     YT_TLOG_DEBUG("Query was created")
         .With("NewQuery", *secondaryQueryAst);
