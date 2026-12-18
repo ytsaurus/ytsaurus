@@ -1888,8 +1888,8 @@ TFuture<void> TJobProxy::UpdateResourceUsage()
     resourceUsage->set_network(NetworkUsage_);
     resourceUsage->set_memory(memoryReserve);
     // TODO(pogorelov): Looks like reordering could happen here. Fix it.
-    return req->Invoke().AsVoid().Apply(
-        BIND(&TJobProxy::OnResourcesUpdated, MakeWeak(this), memoryReserve));
+    return req->Invoke().AsVoid()
+        .Apply(BIND(&TJobProxy::OnResourcesUpdated, MakeWeak(this), memoryReserve));
 }
 
 void TJobProxy::OnSpawned()

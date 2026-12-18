@@ -1067,7 +1067,8 @@ private:
         void WritePod(const T& pod) requires std::is_trivially_copyable_v<T>
         {
             auto buffer = TSharedMutableRef::Allocate<TNbdNetworkBufferTag>(
-                sizeof(T), {.InitializeStorage = false});
+                sizeof(T),
+                {.InitializeStorage = false});
             std::memcpy(buffer.Begin(), &pod, sizeof(T));
             WriteBuffer(buffer);
         }
