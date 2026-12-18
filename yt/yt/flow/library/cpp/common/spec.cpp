@@ -545,6 +545,11 @@ void TComputationSpec::ValidateRangePartitioning() const
     }
 }
 
+bool TComputationSpec::AllowsFrontierDeduplicationOfOutputs() const
+{
+    return !DisableFrontierDeduplication && TRegistry::Get()->EmitsOriginOrderedOutput(ComputationClassName);
+}
+
 void TComputationSpec::Register(TRegistrar registrar)
 {
     registrar.Parameter("computation_class_name", &TThis::ComputationClassName);
@@ -628,6 +633,10 @@ void TComputationSpec::Register(TRegistrar registrar)
 
     registrar.Parameter("use_compact_input_messages", &TThis::UseCompactInputMessages)
         .Default();
+    registrar.Parameter("disable_frontier_deduplication", &TThis::DisableFrontierDeduplication)
+        .Default(true);
+    registrar.Parameter("input_deduplication", &TThis::InputDeduplication)
+        .Default(EInputDeduplication::InputMessages);
 
     registrar.Parameter("timer_store_backend", &TThis::TimerStoreBackend)
         .Default(TComputationSpec::DefaultTimerStoreBackend);
@@ -918,6 +927,8 @@ void TExtendedComputationSpec::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("subscribers_new", &TThis::Subscribers)
         .Default();
+    registrar.Parameter("frontier_deduplication_input_stream_ids", &TThis::FrontierDeduplicationInputStreamIds)
+        .Default();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -941,10 +952,26 @@ TExtendedPipelineSpecPtr BuildExtendedPipelineSpec(const TPipelineSpecPtr& spec)
         }
     }
 
+    // A frontier is exact only on direct edges from producers that distribute and replay the outputs of
+    // each source in message id order; anything else, swift maps included, falls back to input_messages.
+    THashMap<TStreamId, bool> frontierEligibleStreams;
+    for (const auto& [computationId, computationSpec] : spec->Computations) {
+        const bool eligible = computationSpec->AllowsFrontierDeduplicationOfOutputs();
+        for (const auto& streamId : computationSpec->OutputStreamIds) {
+            auto it = frontierEligibleStreams.emplace(streamId, eligible).first;
+            it->second = it->second && eligible;
+        }
+    }
+
     for (const auto& [computationId, computationSpec] : spec->Computations) {
         auto extendedComputationSpec = New<TExtendedComputationSpec>();
         for (const auto& streamId : computationSpec->InputStreamIds) {
             extendedComputationSpec->AllStreamIds.insert(streamId);
+            if (computationSpec->InputDeduplication != EInputDeduplication::InputMessages &&
+                GetOrDefault(frontierEligibleStreams, streamId, false))
+            {
+                extendedComputationSpec->FrontierDeduplicationInputStreamIds.insert(streamId);
+            }
         }
 
         for (const auto& streamId : computationSpec->OutputStreamIds) {
@@ -1039,8 +1066,15 @@ void TDynamicStateManagerSpec::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TDynamicInputStoreSpec::Register(TRegistrar /*registrar*/)
-{ }
+void TDynamicInputStoreSpec::Register(TRegistrar registrar)
+{
+    registrar.Parameter("table_request", &TThis::TableRequest)
+        .DefaultNew();
+    registrar.Parameter("state_codec", &TThis::StateCodec)
+        .Default(NCompression::ECodec::Zstd_1);
+    registrar.Parameter("retired_frontier_deduplication_delay", &TThis::RetiredFrontierDeduplicationDelay)
+        .Default(TDuration::Hours(1));
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -2398,6 +2432,15 @@ void ValidatePipelineSpec(
                     "\"use_compact_input_messages\" cannot be enabled while "
                     "\"experimental_enable_non_uint_key\" is set: compact deduplication keys on the uint64 hash "
                     "and require the full key otherwise");
+            }
+
+            if (computationSpec->InputDeduplication != EInputDeduplication::InputMessages) {
+                THROW_ERROR_EXCEPTION_UNLESS(
+                    TRegistry::Get()->SupportsFrontierDeduplication(computationSpec->ComputationClassName),
+                    "\"input_deduplication\" = %Qlv requires a transform computation, but computation %Qv has class %Qv",
+                    computationSpec->InputDeduplication,
+                    computationId,
+                    computationSpec->ComputationClassName);
             }
 
             auto validateExternalStateKey = [] (TStringBuf kind, const TStateName& name) {

@@ -16,6 +16,8 @@ SRCS(
     computation_tracer_ut.cpp
     processing_observation_accumulator_ut.cpp
     event_timestamp_assigner_ut.cpp
+    frontier_deduplication_spec_ut.cpp
+    frontier_deduplication_store_ut.cpp
     input_store_ut.cpp
     simple_external_state_joiner_ut.cpp
     simple_external_state_manager_ut.cpp

@@ -167,6 +167,8 @@ void TRegistry::RegisterComputation()
             },
             .RequiresProcessingFunction = TComputationRequiresProcessingFunction<T>::value,
             .InvokesProcessFunctionSync = TComputationInvokesProcessFunctionSync<T>::value,
+            .EmitsOriginOrderedOutput = TComputationEmitsOriginOrderedOutput<T>::value,
+            .SupportsFrontierDeduplication = TComputationSupportsFrontierDeduplication<T>::value,
             .InputAcknowledgementPolicy = T::InputAcknowledgementPolicy,
         });
     if (!success) {

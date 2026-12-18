@@ -198,6 +198,26 @@ PIPELINE_TABLES_PRESET = {
             },
         },
     },
+    "frontier_deduplication": {
+        "$merge_presets": ["builtin:pipeline_sorted_table_preset"],
+        "clusters": {
+            "_all_data_clusters": {
+                "attributes": {},
+            },
+        },
+    },
+    "frontier_deduplication_ranges": {
+        "$merge_presets": ["builtin:pipeline_sorted_table_preset"],
+        "clusters": {
+            "_all_data_clusters": {
+                "attributes": {
+                    # Tiny rows written once per partition; a new partition scans all rows of its
+                    # computation, so a full repartition reads them in a burst.
+                    "in_memory_mode": "uncompressed",
+                },
+            },
+        },
+    },
     "compact_output_messages": {
         "$merge_presets": ["builtin:pipeline_sorted_table_preset"],
         "clusters": {

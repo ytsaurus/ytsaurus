@@ -1096,6 +1096,18 @@ EInputAcknowledgementPolicy TRegistry::GetInputAcknowledgementPolicy(TStringBuf 
     return GetComputationDescriptor(typeName).InputAcknowledgementPolicy;
 }
 
+bool TRegistry::EmitsOriginOrderedOutput(TStringBuf typeName) const
+{
+    auto it = TypeNameToComputationDescriptor_.find(typeName);
+    return it != TypeNameToComputationDescriptor_.end() && it->second.EmitsOriginOrderedOutput;
+}
+
+bool TRegistry::SupportsFrontierDeduplication(TStringBuf typeName) const
+{
+    auto it = TypeNameToComputationDescriptor_.find(typeName);
+    return it != TypeNameToComputationDescriptor_.end() && it->second.SupportsFrontierDeduplication;
+}
+
 const TRegistry::TComputationDescriptor& TRegistry::GetComputationDescriptor(TStringBuf typeName) const
 {
     return GetDescriptor("computation", TypeNameToComputationDescriptor_, typeName);

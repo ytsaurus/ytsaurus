@@ -55,6 +55,12 @@ struct IInputBuffer
     virtual TSystemTimestamp GetMinOrderingKey() = 0;
 
     virtual const TComputationId& GetComputationId() = 0;
+
+    //! Whether to attach available source IDs to incoming messages for frontier deduplication.
+    /*!
+     *  \note Thread affinity: any
+     */
+    virtual bool NeedsMessageSources() const = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(IInputBuffer);

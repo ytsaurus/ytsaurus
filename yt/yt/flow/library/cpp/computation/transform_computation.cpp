@@ -66,6 +66,17 @@ void TTransformComputation::ValidateSpec(const TComputationSpec& spec, const TSp
     if (spec.WatermarkStrategy && spec.WatermarkStrategy->WatermarkAlignment) {
         THROW_ERROR_EXCEPTION("TTransformComputation does not support watermark alignment");
     }
+
+    if (spec.InputDeduplication != EInputDeduplication::InputMessages) {
+        auto parameters = spec.Parameters ? ConvertTo<TParametersPtr>(spec.Parameters) : New<TParameters>();
+        auto processingMode = parameters->ProcessingMode;
+        THROW_ERROR_EXCEPTION_IF(
+            processingMode != EProcessingMode::ExactlyOnce,
+            "\"input_deduplication\" = %Qlv requires \"processing_mode\" = %Qlv, but got %Qlv",
+            spec.InputDeduplication,
+            EProcessingMode::ExactlyOnce,
+            processingMode);
+    }
 }
 
 TTransformComputation::TTransformComputation(

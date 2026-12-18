@@ -1,5 +1,7 @@
 #include "input_store.h"
 
+#include "frontier_deduplication_store.h"
+
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/inflight_tracker.h>
 #include <yt/yt/flow/library/cpp/common/message.h>
@@ -132,6 +134,9 @@ public:
         ConfirmedMessages_ = {};
     }
 
+    void Commit() override
+    { }
+
 private:
     const TInputStoreContextPtr Context_;
     TDynamicInputStoreSpecPtr DynamicSpec_;
@@ -149,7 +154,11 @@ private:
 
 IInputStorePtr CreateInputStore(TInputStoreContextPtr context, TDynamicInputStoreSpecPtr dynamicSpec)
 {
-    return New<TInputStore>(std::move(context), std::move(dynamicSpec));
+    auto inputMessagesStore = New<TInputStore>(context, dynamicSpec);
+    if (context->InputDeduplication == EInputDeduplication::InputMessages) {
+        return inputMessagesStore;
+    }
+    return CreateFrontierDeduplicationStore(std::move(context), std::move(dynamicSpec), std::move(inputMessagesStore));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -40,6 +40,8 @@ public:
 
 public:
     static constexpr auto InputAcknowledgementPolicy = EInputAcknowledgementPolicy::PersistAfterEpoch;
+    static constexpr bool EmitsOriginOrderedOutput = true;
+    static constexpr bool SupportsFrontierDeduplication = true;
 
     TTransformComputation(
         TComputationContextPtr context,

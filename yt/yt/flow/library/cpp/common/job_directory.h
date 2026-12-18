@@ -56,7 +56,10 @@ public:
         THashSet<TJobId> routableJobs,
         THashSet<TJobId> aliveJobs,
         THashSet<std::string> workers,
-        NLogging::TLogger logger);
+        NLogging::TLogger logger,
+        THashMap<TJobId, TSourceId> jobSourceIds = {},
+        std::optional<TVersion> layoutVersion = std::nullopt,
+        TInstant layoutObservedAt = TInstant::Now());
 
     //! The expensive, payload-parsing half of routing. nullopt for unknown computations.
     std::optional<TKey> ComputeMessageKey(const TComputationId& computationId, const TMessage& message) const;
@@ -76,6 +79,15 @@ public:
 
     const THashSet<std::string>& Workers() const;
 
+    //! Returns a null source ID if the job or its partition is missing from the layout.
+    TSourceId FindJobSourceId(TJobId jobId) const;
+
+    //! Version of the layout the snapshot is built from; nullopt before the first layout.
+    std::optional<TVersion> GetLayoutVersion() const;
+
+    //! When this worker first observed the current layout version.
+    TInstant GetLayoutObservedAt() const;
+
 private:
     // Captured at build time so key computation needs no per-message lock or refcount bump,
     // and so a concurrent reconfigure cannot swap the schema under an in-flight snapshot.
@@ -86,6 +98,9 @@ private:
     const THashSet<TJobId> AliveJobs_;
     const THashSet<std::string> Workers_;
     const NLogging::TLogger Logger;
+    const THashMap<TJobId, TSourceId> JobSourceIds_;
+    const std::optional<TVersion> LayoutVersion_;
+    const TInstant LayoutObservedAt_;
 };
 
 DEFINE_REFCOUNTED_TYPE(TJobDirectorySnapshot);

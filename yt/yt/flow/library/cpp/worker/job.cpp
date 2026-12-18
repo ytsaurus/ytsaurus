@@ -213,6 +213,7 @@ public:
 
         StartTime_ = TInstant::Now();
         YT_TLOG_INFO("Job execution started");
+
         ExecutorFiberFuture_ = BIND(&TJob::ExecutorFiber, MakeStrong(this))
             .AsyncVia(JobSerializedInvoker_)
             .Run()
@@ -231,6 +232,7 @@ public:
                 YT_TLOG_ERROR("Job execution failed")
                     .With(result);
             }
+
             InitializePromise_.TrySet(result);
             IsFinished_ = true;
             FinishTime_ = TInstant::Now();
@@ -824,6 +826,9 @@ private:
     {
         auto computationContext = New<TComputationContext>();
         computationContext->ComputationSpec = jobSpec->ComputationSpec;
+        if (jobSpec->ExtendedComputationSpec) {
+            computationContext->FrontierDeduplicationInputStreamIds = jobSpec->ExtendedComputationSpec->FrontierDeduplicationInputStreamIds;
+        }
         computationContext->FailureHandlerEnabled = jobSpec->FailureHandlerEnabled;
         computationContext->ProgressMode = jobSpec->ProgressMode;
         computationContext->FlowCoreTarget = jobContext->FlowCoreTarget;

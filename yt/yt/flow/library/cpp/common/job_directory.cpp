@@ -36,7 +36,10 @@ TJobDirectorySnapshot::TJobDirectorySnapshot(
     THashSet<TJobId> routableJobs,
     THashSet<TJobId> aliveJobs,
     THashSet<std::string> workers,
-    NLogging::TLogger logger)
+    NLogging::TLogger logger,
+    THashMap<TJobId, TSourceId> jobSourceIds,
+    std::optional<TVersion> layoutVersion,
+    TInstant layoutObservedAt)
     : GroupBySchemas_(std::move(groupBySchemas))
     , ConverterCache_(std::move(converterCache))
     , Computations_(std::move(computations))
@@ -44,6 +47,9 @@ TJobDirectorySnapshot::TJobDirectorySnapshot(
     , AliveJobs_(std::move(aliveJobs))
     , Workers_(std::move(workers))
     , Logger(std::move(logger))
+    , JobSourceIds_(std::move(jobSourceIds))
+    , LayoutVersion_(layoutVersion)
+    , LayoutObservedAt_(layoutObservedAt)
 { }
 
 std::optional<TKey> TJobDirectorySnapshot::ComputeMessageKey(
@@ -115,6 +121,23 @@ const THashSet<std::string>& TJobDirectorySnapshot::Workers() const
     return Workers_;
 }
 
+TSourceId TJobDirectorySnapshot::FindJobSourceId(TJobId jobId) const
+{
+    YT_ASSERT_THREAD_AFFINITY_ANY();
+    auto it = JobSourceIds_.find(jobId);
+    return it == JobSourceIds_.end() ? TSourceId() : it->second;
+}
+
+std::optional<TVersion> TJobDirectorySnapshot::GetLayoutVersion() const
+{
+    return LayoutVersion_;
+}
+
+TInstant TJobDirectorySnapshot::GetLayoutObservedAt() const
+{
+    return LayoutObservedAt_;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 TJobDirectoryDiff ComputeJobDirectoryDiff(
@@ -180,6 +203,7 @@ public:
         THashMap<TComputationId, TJobDirectorySnapshot::TComputationRouting> computations;
         THashSet<TJobId> routableJobs;
         THashSet<TJobId> aliveJobs;
+        THashMap<TJobId, TSourceId> jobSourceIds;
         THashSet<std::string> workers;
 
         for (const auto& [partitionId, partition] : flowLayout->Partitions) {
@@ -196,6 +220,18 @@ public:
             aliveJobs.insert(jobId);
 
             auto partitionIt = flowLayout->Partitions.find(job->PartitionId);
+            if (partitionIt != flowLayout->Partitions.end()) {
+                const auto& partition = partitionIt->second;
+                // A source key keeps one partition at a time, and its recreated partition continues
+                // the same source. A key-range partition is its own source: a split child must not
+                // share the source of its parent that may still drain its output.
+                jobSourceIds.emplace(
+                    jobId,
+                    partition->SourceKey
+                        ? ComputeSourceId(partition->ComputationId, *partition->SourceKey)
+                        : TSourceId(partition->PartitionId.Underlying()));
+            }
+
             if (partitionIt == flowLayout->Partitions.end() || partitionIt->second->State != EPartitionState::Executing) {
                 continue;
             }
@@ -231,6 +267,8 @@ public:
             });
         }
 
+        const auto previous = GetSnapshot();
+        const auto version = flowLayout->GetVersion();
         auto snapshot = New<TJobDirectorySnapshot>(
             std::move(groupBySchemas),
             ConverterCache_,
@@ -238,7 +276,10 @@ public:
             std::move(routableJobs),
             std::move(aliveJobs),
             std::move(workers),
-            Logger);
+            Logger,
+            std::move(jobSourceIds),
+            version,
+            previous->GetLayoutVersion() == version ? previous->GetLayoutObservedAt() : TInstant::Now());
         Snapshot_.Store(snapshot);
         SnapshotPublished_.Fire(snapshot);
     }

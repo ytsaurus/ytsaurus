@@ -48,6 +48,8 @@ struct TKeyRange;
 YT_FLOW_DEFINE_IDENTIFIER_TYPEDEF(TMessageId);
 YT_DEFINE_STRONG_TYPEDEF(TPayload, TCompactUnversionedOwningRow);
 YT_DEFINE_STRONG_TYPEDEF(TPartitionId, TGuid);
+//! Identity of a message producer that survives its job: a partition, or a source key of a computation.
+YT_DEFINE_STRONG_TYPEDEF(TSourceId, TGuid);
 YT_DEFINE_STRONG_TYPEDEF(TWorkerGroupId, std::string);
 YT_DEFINE_STRONG_TYPEDEF(TPartitionData, std::string);
 YT_DEFINE_STRONG_TYPEDEF(TWatermarkAlignmentGroup, std::string);
@@ -214,6 +216,18 @@ DEFINE_ENUM(ETimerStoreBackend,
     ((InMemory)    (0))
     // Timers live in pages of a dynamic table; only the pages needed for firing are resident.
     ((Paged)       (1))
+);
+
+//! How a computation deduplicates its input messages.
+DEFINE_ENUM(EInputDeduplication,
+    // A row per processed message in the input_messages table.
+    ((InputMessages)    (0))
+    // input_messages decides; frontier deduplication runs alongside and counts disagreements.
+    ((FrontierShadow)   (1))
+    // Per-source frontiers decide on eligible streams; input_messages serves the others.
+    ((Frontier)         (2))
+    // Read frozen frontiers and record new messages in input_messages.
+    ((FrontierFallback) (3))
 );
 
 DEFINE_ENUM(EDistributionOrdering,

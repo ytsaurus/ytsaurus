@@ -5,6 +5,7 @@
 #include "message_filter.h"
 #include "meta_setter.h"
 #include "stores/compact_output_store.h"
+#include "stores/frontier_deduplication_store.h"
 #include "stores/input_store.h"
 #include "stores/output_store.h"
 #include "stores/repair_reader.h"
@@ -30,6 +31,7 @@
 #include <yt/yt/flow/library/cpp/tables/compact_partition_output_messages.h>
 #include <yt/yt/flow/library/cpp/tables/context.h>
 #include <yt/yt/flow/library/cpp/tables/failed_messages.h>
+#include <yt/yt/flow/library/cpp/tables/frontier_deduplication.h>
 #include <yt/yt/flow/library/cpp/tables/input_messages.h>
 #include <yt/yt/flow/library/cpp/tables/repaired_messages.h>
 #include <yt/yt/flow/library/cpp/tables/timer_pages.h>
@@ -568,6 +570,7 @@ TRootOutputCollector::TRootOutputCollector(
     , MetaSetter_(std::move(metaSetter))
     , SupportsDistribute_(supportsDistribute)
     , FailureHandlerMode_(failureHandlerMode)
+    , FrontierDeduplicationAllowed_(Spec_ && Spec_->AllowsFrontierDeduplicationOfOutputs())
 { }
 
 IOutputCollectorPtr TRootOutputCollector::SetParents(
@@ -590,7 +593,20 @@ void TRootOutputCollector::AddMessage(
         // out of the output but still let it advance the watermark — handled below.)
         return;
     }
+
+    // The meta setter rejects suffixes the computation cannot use at all, as in transforms.
     auto setterResult = MetaSetter_->Fill(message, parents, messageIdSuffix);
+
+    // Frontiers require stable keys, count and order on replay. Other suffix modes permit these to vary.
+    const auto suffixMode = messageIdSuffix.GetMode();
+    const auto* suffixName = suffixMode == TOutputMessageIdSuffix::EMode::PayloadHash ? "payload_hash" : "user_defined";
+    THROW_ERROR_EXCEPTION_IF(
+        FrontierDeduplicationAllowed_ && suffixMode != TOutputMessageIdSuffix::EMode::SequenceNumber,
+        "Output message ID suffix %Qv requires \"disable_frontier_deduplication\" in the computation spec",
+        suffixName)
+        .With("computation_class_name", Spec_->ComputationClassName)
+        .With("stream_id", message.StreamId);
+
     if (distribute) {
         LineageAccumulator_.Add(message, setterResult.ActualParentMessageIds);
     }
@@ -1374,7 +1390,25 @@ IInputStorePtr TUniversalComputationBase::CreateInputStore()
             context->InputMessagesTable = New<NTables::TInputMessages>(tableContext);
         }
     }
+    context->InputDeduplication = GetSpec()->InputDeduplication;
+    if (context->InputDeduplication != EInputDeduplication::InputMessages) {
+        context->FrontierDeduplicationInputStreamIds = GetContext()->FrontierDeduplicationInputStreamIds;
+        context->FrontierDeduplicationTable = CreateFrontierDeduplicationTable(GetDynamicSpec()->InputStore->TableRequest);
+    }
     return NFlow::CreateInputStore(context, GetDynamicSpec()->InputStore);
+}
+
+NTables::IFrontierDeduplicationTablePtr TUniversalComputationBase::CreateFrontierDeduplicationTable(
+    TDynamicTableRequestSpecPtr tableRequest) const
+{
+    auto tableContext = New<NTables::TContext>();
+    tableContext->Client = GetRetryableClient()->WithErrorComponent("/frontier_deduplication");
+    tableContext->PipelinePath = GetContext()->PipelinePath;
+    tableContext->LoadThroughputThrottler = GetContext()->LoadThroughputThrottler;
+    tableContext->Logger = Logger;
+    tableContext->Profiler = GetContext()->Profiler.WithPrefix("/tables");
+    tableContext->Tag = Format("%v:frontier_deduplication", GetContext()->Partition->ComputationId);
+    return NTables::CreateFrontierDeduplicationTable(std::move(tableContext), std::move(tableRequest));
 }
 
 ITimerStorePtr TUniversalComputationBase::CreateTimerStore()
@@ -1992,6 +2026,9 @@ void TUniversalComputationBase::Commit(
         TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("PostCommit"));
         ObserveEpochEventLags(TInstant::Now());
         OutputStore_->Commit();
+        if (InputStore_) {
+            InputStore_->Commit();
+        }
         context->Commit();
         if (ActiveSource_) {
             ActiveSource_->Commit();
@@ -2488,6 +2525,17 @@ void TUniversalComputationBase::DoCleanup(const IComputationRunContextPtr& conte
         }
     }
 
+    // A completed partition owns its range and nothing is redelivered to it, so its frontiers and the
+    // retired rows it owns are no longer needed.
+    NTables::IFrontierDeduplicationTablePtr frontierDeduplicationTable;
+    std::vector<TPartitionId> frontierDeduplicationRowsToErase;
+    if (eraseOwnedState && GetSpec()->InputDeduplication != EInputDeduplication::InputMessages) {
+        frontierDeduplicationTable = CreateFrontierDeduplicationTable(GetDynamicSpec()->InputStore->TableRequest);
+        frontierDeduplicationRowsToErase = ListFrontierDeduplicationRowsToErase(
+            frontierDeduplicationTable,
+            *GetContext()->Partition);
+    }
+
     {
         auto transaction = PrepareTransaction(context);
         // Release local state owners after draining callbacks; flushing them here would undo the erases.
@@ -2496,6 +2544,9 @@ void TUniversalComputationBase::DoCleanup(const IComputationRunContextPtr& conte
         partitionStates->Erase(transaction, partitionsToErase);
         if (!keyVisitorMutations.empty()) {
             keyVisitorStates->Write(transaction, keyVisitorMutations);
+        }
+        if (frontierDeduplicationTable) {
+            frontierDeduplicationTable->Delete(transaction, GetComputationId(), frontierDeduplicationRowsToErase);
         }
         WaitFor(GetTransactionManager()->CommitTransaction(transaction)).ThrowOnError();
     }
