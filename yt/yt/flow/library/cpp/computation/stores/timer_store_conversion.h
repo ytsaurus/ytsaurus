@@ -8,6 +8,11 @@ namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Restores the schema and the wire types of a timer key read from YSON.
+void RestoreTimerKey(TTimer* timer, const NTableClient::TTableSchemaPtr& keySchema);
+
+////////////////////////////////////////////////////////////////////////////////
+
 // Conversions between the timer store backends, run inside |Init| before the first iteration.
 // Both move rows a batch per transaction and continue from any point after an interruption.
 

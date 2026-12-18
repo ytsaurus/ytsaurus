@@ -781,6 +781,31 @@ TEST_F(TPagedTimerStoreTest, OwnFirstPagesStayResidentAcrossFamiliesAndStreams)
     EXPECT_EQ(pages[3].Begin, TSystemTimestamp(175));
 }
 
+TEST_F(TPagedTimerStoreTest, RestoresScalarAnyKey)
+{
+    KeySchema_ = New<TTableSchema>(std::vector<TColumnSchema>{
+        {"hash", EValueType::Uint64},
+        {"id", EValueType::Any},
+    });
+    // Both existing pages and rows imported at startup contain decoded scalars.
+    auto persisted = MakeTimer("persisted", /*key*/ 5, /*trigger*/ 50);
+    persisted.Key = MakeKey(ui64(5), ui64(42));
+    WritePage(MakePage(/*familyId*/ 1, /*lowerKey*/ 0, /*upperKey*/ 100), {persisted});
+
+    auto context = MakeContext();
+    context->TimersTable = New<NTables::TInMemoryTimers>();
+    auto imported = MakeTimer("imported", /*key*/ 6, /*trigger*/ 60);
+    imported.Key = MakeKey(ui64(6), "abc");
+    context->TimersTable->Write(nullptr, ComputationId, {imported});
+
+    auto store = CreateStore(context);
+    SetWatermark(store, /*timestamp*/ 100);
+    auto batch = store->GetNextBatch({TimerStreamId}, /*maxRows*/ 2, /*maxByteSize*/ 1_MB);
+    ASSERT_EQ(std::ssize(batch), 2);
+    EXPECT_EQ(batch.front()->Key, MakeKey(ui64(5), NYson::ConvertToYsonString(ui64(42))));
+    EXPECT_EQ(batch.back()->Key, MakeKey(ui64(6), NYson::ConvertToYsonString(std::string("abc"))));
+}
+
 TEST_F(TPagedTimerStoreTest, EmptyFirstPageLoadsItsSuccessor)
 {
     auto head = MakePage(/*familyId*/ 1, /*lowerKey*/ 0, /*upperKey*/ 100);
