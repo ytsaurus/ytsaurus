@@ -1,5 +1,7 @@
 #include "message_filter.h"
 
+#include <yt/yt/flow/library/cpp/common/message_meta_columns.h>
+
 #include <yt/yt/client/table_client/row_buffer.h>
 #include <yt/yt/client/table_client/schema.h>
 #include <yt/yt/client/table_client/unversioned_row.h>
@@ -31,8 +33,6 @@ using namespace NTableClient;
 
 namespace {
 
-constexpr int MetaColumnCount = 5;
-
 YT_DEFINE_THREAD_LOCAL(TRowBufferPtr, GetMessageFilterRowBuffer, New<TRowBuffer>());
 
 //! Compiled predicate over a single expression, with a per-payload-schema cache of
@@ -44,6 +44,7 @@ public:
     explicit TCompiledFilter(std::string expression)
         : Expression_(std::move(expression))
         , ParsedSource_(ParseSource(Expression_, EParseMode::Expression))
+        , MessageMetaColumnIndices_(GetMessageMetaColumnIndices(*ParsedSource_))
     { }
 
     const std::string& GetExpression() const
@@ -57,19 +58,23 @@ public:
 
         const auto& payloadRow = message.Payload.Underlying();
         int payloadColumnCount = message.PayloadSchema->GetColumnCount();
+        int evaluationColumnCount =
+            payloadColumnCount + std::ssize(MessageMetaColumnIndices_);
 
         // Inline storage covers payload + meta columns for typical schemas, so there is
         // no per-message heap allocation.
         TCompactVector<TUnversionedValue, 32> inputValues;
-        inputValues.reserve(payloadColumnCount + MetaColumnCount);
+        inputValues.reserve(evaluationColumnCount);
         for (int index = 0; index < payloadColumnCount; ++index) {
             inputValues.push_back(payloadRow[index]);
         }
-        inputValues.push_back(MakeUnversionedStringValue(message.MessageId.Underlying()));
-        inputValues.push_back(MakeUnversionedStringValue(message.StreamId.Underlying()));
-        inputValues.push_back(MakeUnversionedUint64Value(message.SystemTimestamp.Underlying()));
-        inputValues.push_back(MakeUnversionedUint64Value(message.EventTimestamp.Underlying()));
-        inputValues.push_back(MakeUnversionedUint64Value(message.AlignmentTimestamp.Underlying()));
+
+        inputValues.resize(evaluationColumnCount);
+        FillMessageMetaColumnValues(
+            message,
+            MessageMetaColumnIndices_,
+            inputValues.data(),
+            payloadColumnCount);
 
         // EvaluateQuery does not switch fiber context, so the thread-local buffer is safe.
         TForbidContextSwitchGuard contextSwitchGuard;
@@ -95,6 +100,7 @@ public:
 private:
     const std::string Expression_;
     const std::unique_ptr<TParsedSource> ParsedSource_;
+    const TMessageMetaColumnIndices MessageMetaColumnIndices_;
 
     struct TCacheEntry
     {
@@ -116,20 +122,21 @@ private:
         return entry.Context;
     }
 
-    static TTableSchemaPtr BuildEvaluationSchema(const TTableSchemaPtr& payloadSchema)
+    TTableSchemaPtr BuildEvaluationSchema(const TTableSchemaPtr& payloadSchema) const
     {
+        ValidateNoMessageMetaColumns(*payloadSchema);
+
         std::vector<TColumnSchema> columns;
-        columns.reserve(payloadSchema->GetColumnCount() + MetaColumnCount);
+        columns.reserve(
+            payloadSchema->GetColumnCount() + MessageMetaColumnIndices_.size());
         // Payload columns are taken as-is, but stripped of sort order and computed-column
         // expressions so the predicate only reads from them.
         for (const auto& column : payloadSchema->Columns()) {
             columns.emplace_back(column.Name(), column.LogicalType());
         }
-        columns.emplace_back(std::string(MessageIdFilterColumnName), EValueType::String);
-        columns.emplace_back(std::string(StreamIdFilterColumnName), EValueType::String);
-        columns.emplace_back(std::string(SystemTimestampFilterColumnName), EValueType::Uint64);
-        columns.emplace_back(std::string(EventTimestampFilterColumnName), EValueType::Uint64);
-        columns.emplace_back(std::string(AlignmentTimestampFilterColumnName), EValueType::Uint64);
+
+        AppendMessageMetaColumnSchemas(MessageMetaColumnIndices_, &columns);
+
         return New<TTableSchema>(std::move(columns));
     }
 };
