@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import urllib.parse
 import pytest
 import yatest.common
 
@@ -420,12 +421,24 @@ def run_test(provider, prepare, suite, case, cfg, tmpdir, tmpdir_module, mongo, 
 
     yt_tables_res = yql_api.get_tables(out_tables)
 
-    yt_res_yson = yt_res.results.get('data', [])
+    results = yson_to_json(yt_res.results.get('data', []))
+    if flow_debug_directory is None:
+        # YQL worker appends deployment metadata to query results. Check it separately from the SQL output.
+        task = {
+            "Category": "ytflow",
+            "Cluster": "plato",
+            "TaskId": pipeline_path,
+            "Url": "/plato/flows/graph?path=" + urllib.parse.quote(pipeline_path, safe=""),
+            "Flow": {"Cluster": "plato", "PipelinePath": pipeline_path},
+        }
+        task_info = {"Write": [{"Tasks": [task]}]}
+        assert task_info in results
+        results.remove(task_info)
 
     to_canonize = []
     if os.path.exists(yt_res.results_file):
         with open(yt_res.results_file, 'w') as f:
-            f.write(json.dumps(yson_to_json(yt_res_yson), sort_keys=True, ensure_ascii=False, indent=4))
+            f.write(json.dumps(results, sort_keys=True, ensure_ascii=False, indent=4))
         to_canonize.append(yatest.common.canonical_file(yt_res.results_file))
 
     for table in yt_tables_res:

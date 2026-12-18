@@ -45,7 +45,7 @@ from yt_commands import (
     raises_yt_error, get, get_driver, wait,
 )
 
-from yt_queries import start_query
+from yt_queries import get_query, start_query
 from yt_queue_agent_test_base import TestQueueAgentBase
 
 
@@ -561,6 +561,7 @@ class TestYtflowBase(TestQueueAgentBase):
             on_target_state_reached=None,
             success_condition=None,
             success_condition_timeout=120,
+            expect_pipeline_task=None,
         ):
             with ExitStack() as stack:
                 port_manager = stack.enter_context(PortManager())
@@ -629,6 +630,12 @@ pragma Ytflow.WorkerMemoryLimit = "1G";
                 stack.enter_context(worker_logs_replicator)
                 query = start_query("yql", query_text, settings={"yql_version": yql_version})
                 query.track()
+                if expect_pipeline_task is not None:
+                    progress = query.get()["progress"]
+                    if expect_pipeline_task:
+                        assert len(progress["yql_task_info"]["Write"][0]["Tasks"]) == 1
+                    else:
+                        assert "yql_task_info" not in progress
                 if target_state is None:
                     return client
 
@@ -750,6 +757,7 @@ insert into `{output_path}` select * from `{input_path}`;
                 else:
                     query.track()
                     assert "operation_id" not in client.get(path + "/@_yql_ytflow_vanilla_info")
+                    assert "yql_task_info" not in query.get()["progress"]
 
             path = self.PIPELINE_PATH
             deploy(path)
@@ -815,11 +823,12 @@ insert into `{output_path}` select * from `{input_path}`;
 class TestYtflowPipelineDeployment(TestYtflowBase):
     @pytest.fixture
     def deploy(self, run_query):
-        def impl(mode, body, directory, target_state=PipelineState.Working):
+        def impl(mode, body, directory, target_state=PipelineState.Working, *, expect_pipeline_task=True):
             return run_query(
                 f'pragma Ytflow.PipelineCreateMode = "{mode}";\n{body}',
                 target_state=target_state,
                 artifact_subdirectory=directory,
+                expect_pipeline_task=expect_pipeline_task,
             )
 
         return impl
@@ -862,7 +871,12 @@ class TestYtflowPipelineDeployment(TestYtflowBase):
         with raises_yt_error("already exists"):
             deploy("fail_if_exists", insert(next_output), "duplicate")
         skipped_output = self._allocate_yt_table_path()
-        deploy("skip_if_exists", f"{insert(next_output)} {insert(skipped_output)}", "skip")
+        deploy(
+            "skip_if_exists",
+            f"{insert(next_output)} {insert(skipped_output)}",
+            "skip",
+            expect_pipeline_task=False,
+        )
         assert client.get(runtime_id) == original_id
         assert client.get_pipeline_spec(self.PIPELINE_PATH) == original_spec
         assert not client.exists(next_output)
@@ -914,7 +928,7 @@ class TestYtflowPipelineDeployment(TestYtflowBase):
 
         with raises_yt_error("YQL pipeline already exists"):
             deploy("fail_if_exists", retry_body, "duplicate")
-        deploy("skip_if_exists", retry_body, "skip", target_state=None)
+        deploy("skip_if_exists", retry_body, "skip", target_state=None, expect_pipeline_task=False)
         assert not client.exists(retry_output)
 
         client.remove(self.YT_CONSUMER_PATH)
@@ -1828,6 +1842,18 @@ select * from `{input_table_path}`;
             "text": f"{pipeline_cluster}:{self.PIPELINE_PATH}",
             "title": "Open pipeline graph",
         }
+
+        query = get_query(description["yql_op_id"])
+        assert query["result_count"] == 0
+        writes = query["progress"]["yql_task_info"]["Write"]
+        assert len(writes) == 1
+        assert writes[0]["Tasks"] == [{
+            "Category": "ytflow",
+            "Cluster": pipeline_cluster,
+            "TaskId": self.PIPELINE_PATH,
+            "Url": link["href"],
+            "Flow": {"Cluster": pipeline_cluster, "PipelinePath": self.PIPELINE_PATH},
+        }]
 
 
 class TestYtflowRemoteCluster(_YtflowRemoteClusterBase):
