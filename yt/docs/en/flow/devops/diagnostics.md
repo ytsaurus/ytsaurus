@@ -17,6 +17,12 @@ Read the [controller log](vanilla/diagnostics/logs.md) for state changes and job
 
 If your installation provides a UI or metrics, compare job status, input and output buffer sizes, lag, and epoch phase time. Specific dashboards depend on the deployment. The commands above and logs remain the diagnostic path when a dashboard is unavailable. Rising lag with working jobs leads to [slow-processing troubleshooting](troubleshooting.md#slow-processing).
 
+On the General dashboard, `Ready time lag` estimates the maximum time unprocessed messages have been waiting since becoming ready. For timers, this wait starts when their trigger condition is met. `Ready backlog (messages)` counts unprocessed messages; timer streams contribute only timers that have triggered and are still awaiting processing. With paged timer storage, a timer whose trigger condition is met can remain outside the ready backlog until its page is loaded and it triggers. See [Monitoring timer lag](../concepts/timers.md#monitoring) for details.
+
+`Ready backlog (bytes)` sums the available size estimates in bytes for the ready backlog. Streams without a size estimate still contribute to the message count but not to the byte sum. The byte panels therefore may cover fewer messages than the count panels.
+
+Event time shows the ready and total backlog side by side for message count and byte size. The total backlog includes timers that have not triggered yet, including those whose trigger condition is not yet met. The total byte panel also sums only available size estimates. `Stream time lag` is also available. Check the total backlog as well: a stalled watermark can leave timers waiting indefinitely. However, a difference between the total and ready backlog alone does not indicate a stalled watermark: paged storage can also delay triggering timers whose condition is already met.
+
 The controller exports these duration metrics with a `computation_id` tag. All values are in seconds:
 
 - `yt.flow.controller.computations.batch_duration`: the configured `batch_duration`, including its default value when no dynamic override exists.

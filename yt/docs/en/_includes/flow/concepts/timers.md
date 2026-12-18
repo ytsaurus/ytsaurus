@@ -100,6 +100,8 @@ For every stream, including timer streams and united streams (`__united__`, `__u
 - `ready_time_lag` — the longest time an unprocessed timer has been due: time since the earliest due moment among timers that are not processed yet. A `current_time` timer is due at `TriggerTimestamp + delay`. A timer whose `TriggerTimestamp` is zero is due immediately. For `event_time` and `system_time`, the controller finds the moment when the watermarks of the streams the timer waits for first reached `TriggerTimestamp` plus their delays, using a persisted history of these watermarks. The history is thinned over time, so for timers that became due long ago the lag can be over-reported by up to `1 / watermark_history_thinning_factor` (25% by default), but it is never under-reported.
 - `ready_count_lag`, `ready_byte_size_lag` — the number and size of timers that have triggered but are not processed yet. Timers that have not triggered are excluded.
 
+A timer whose trigger condition is met may not have triggered yet. With paged storage, its page must be loaded before it can trigger. Such a timer contributes to `ready_time_lag` but not yet to `ready_count_lag` or `ready_byte_size_lag`. A difference between the total and ready backlog alone therefore does not indicate a stalled watermark.
+
 For streams without timers, `ready_*` equal `time_lag`, `count_lag`, and `byte_size_lag`. The `ready_*` metrics never exceed the corresponding regular lags.
 
 {% note warning %}
