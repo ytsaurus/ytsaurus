@@ -307,7 +307,9 @@ class TestP2PWithoutNodeDirectorySynchronizer(YTEnvSetup):
 
         # Fresh driver with an empty NodeDirectory and no NodeDirectorySynchronizer so
         # non-seed peer descriptors must be fetched via ProbeBlockSet/GetBlockSet.
-        fresh_driver = Driver(deepcopy(self.Env.configs["driver"]))
+        driver_config = deepcopy(self.Env.configs["driver"])
+        driver_config["api_version"] = 4
+        fresh_driver = Driver(driver_config)
 
         def read_rf2():
             return read_table(
