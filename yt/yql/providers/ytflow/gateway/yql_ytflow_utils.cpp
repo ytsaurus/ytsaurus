@@ -88,6 +88,17 @@ TString GetCanonicalPipelinePath(const TYtflowSettings& config)
     return CanonizeYtPath(config.GetPipelinePath(), config);
 }
 
+TString ResolveLogbrokerConsumerPath(const TYtflowSettings& config, TString path)
+{
+    if (!path.empty()) {
+        return path;
+    }
+
+    auto consumerPath = config.LogbrokerConsumerPath.Get();
+    YQL_ENSURE(consumerPath, "Ytflow.LogbrokerConsumerPath pragma is not set and CONSUMER hint is not specified");
+    return *consumerPath;
+}
+
 NYT::NYPath::TRichYPath MakeYtProducerRichPath(
     TString path,
     const TString& queueCluster,

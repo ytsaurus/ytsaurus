@@ -553,8 +553,7 @@ void ProcessSource(
         NProto::TPQSourceMessage pqSourceMessage;
         settings.UnpackTo(&pqSourceMessage);
 
-        auto maybeConsumerPath = config->LogbrokerConsumerPath.Get();
-        YQL_ENSURE(maybeConsumerPath, "Ytflow.LogbrokerConsumerPath pragma is not set");
+        auto consumerPath = ResolveLogbrokerConsumerPath(*config, pqSourceMessage.GetConsumerPath());
 
         auto& parameters = sourceSpec->Parameters;
 
@@ -571,7 +570,7 @@ void ProcessSource(
             "topic", NYT::NYTree::ConvertToNode(topicPath));
 
         parameters->AddChild(
-            "consumer", NYT::NYTree::ConvertToNode(maybeConsumerPath.GetRef()));
+            "consumer", NYT::NYTree::ConvertToNode(consumerPath));
 
         computationSpec->Parameters->AddChild(
             "source_type", NYT::NYTree::ConvertToNode(NYT::Format("%lv", ESourceType::Logbroker)));

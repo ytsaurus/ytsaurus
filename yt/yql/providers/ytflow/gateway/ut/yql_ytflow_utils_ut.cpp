@@ -35,6 +35,21 @@ namespace {
     return ::testing::AssertionSuccess();
 }
 
+TEST(TLogbrokerConsumerPath, HintWorksWithoutPragma)
+{
+    TYtflowConfiguration config;
+    EXPECT_EQ("account/consumer", ResolveLogbrokerConsumerPath(config, "account/consumer"));
+    EXPECT_THROW(ResolveLogbrokerConsumerPath(config, {}), std::exception);
+}
+
+TEST(TLogbrokerConsumerPath, HintOverridesPragma)
+{
+    TYtflowConfiguration config;
+    ASSERT_TRUE(DispatchSetting(config, "LogbrokerConsumerPath", "default-consumer"));
+    EXPECT_EQ("default-consumer", ResolveLogbrokerConsumerPath(config, TString{}));
+    EXPECT_EQ("hint-consumer", ResolveLogbrokerConsumerPath(config, "hint-consumer"));
+}
+
 TEST(TYtConsumerRichPath, UsesCanonicalPipelinePathAndRealCluster)
 {
     auto config = MakeIntrusive<TYtflowConfiguration>();

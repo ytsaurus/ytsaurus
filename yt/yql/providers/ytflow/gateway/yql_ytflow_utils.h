@@ -48,6 +48,10 @@ NYT::NYPath::TRichYPath CanonizeYtRichPath(
 
 TString GetCanonicalPipelinePath(const TYtflowSettings& config);
 
+TString ResolveLogbrokerConsumerPath(
+    const TYtflowSettings& config,
+    TString path);
+
 NYT::NYPath::TRichYPath MakeYtProducerRichPath(
     TString path,
     const TString& queueCluster,
