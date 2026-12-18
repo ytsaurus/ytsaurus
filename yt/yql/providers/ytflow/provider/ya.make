@@ -1,5 +1,7 @@
 YQL_LIBRARY()
 
+GENERATE_ENUM_SERIALIZATION(yql_ytflow_pipeline_create_mode.h)
+
 PEERDIR(
     library/cpp/random_provider
     library/cpp/string_utils/parse_size

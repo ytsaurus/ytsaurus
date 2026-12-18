@@ -1,12 +1,13 @@
 #include "yql_ytflow_configuration.h"
+
 #include "yql_ytflow_constants.h"
 
 #include <yql/essentials/ast/yql_expr.h>
-
-#include <util/string/split.h>
 #include <yql/essentials/utils/yql_panic.h>
 
+#include <util/string/cast.h>
 #include <util/string/join.h>
+#include <util/string/split.h>
 
 
 namespace NYql {
@@ -73,6 +74,11 @@ void TYtflowConfiguration::RestoreState(TState&& state)
     FrozenSettings_ = std::move(state.FrozenSettings);
     NodeIdToVer_ = std::move(state.NodeIdToVer);
     static_cast<TYtflowSettings&>(*this) = *state.Snapshot;
+}
+
+NYtflow::EPipelineCreateMode TYtflowSettings::GetPipelineCreateMode() const
+{
+    return PipelineCreateMode.Get().GetOrElse(NYtflow::EPipelineCreateMode::Replace);
 }
 
 TString TYtflowSettings::GetRuntimeCluster() const
@@ -143,6 +149,13 @@ TYtflowConfiguration::TYtflowConfiguration()
     REGISTER_SETTING(*this, PrimaryMedium);
     REGISTER_SETTING(*this, Pool);
 
+    REGISTER_SETTING(*this, PipelineCreateMode)
+        .Parser([](const TString& value) {
+            return FromString<NYtflow::EPipelineCreateMode>(value);
+        })
+        .Serializer([](NYtflow::EPipelineCreateMode value) {
+            return ToString(value);
+        });
     REGISTER_SETTING(*this, GracefulUpdate);
     REGISTER_SETTING(*this, UpdateTimeout)
         .Lower(TDuration::Zero());

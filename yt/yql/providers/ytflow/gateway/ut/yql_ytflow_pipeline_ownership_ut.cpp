@@ -12,6 +12,8 @@
 #include <yt/yt/core/ytree/attributes.h>
 #include <yt/yt/core/ytree/convert.h>
 
+#include <library/cpp/yt/memory/weak_ptr.h>
+
 #include <library/cpp/testing/gtest/gtest.h>
 
 #include <optional>
@@ -61,19 +63,28 @@ protected:
     TYPath MarkerPath_ = PipelinePath_ + "/yql_ytflow";
     TYPath MasterLockPath_ = MarkerPath_ + "/master_lock";
 
-    TFuture<void> AcquireAsync()
+    TFuture<std::optional<TLockedYqlPipelineRoot>> AcquireAsync(EPipelineCreateMode mode = EPipelineCreateMode::Replace)
     {
         return AcquireYqlPipelineMasterLock(
             Client_,
             Transaction_,
             PipelinePath_,
+            mode,
             RpcTimeout_,
             Queue_->GetInvoker());
+    }
+
+    TFuture<void> AcquireAndInitializeAsync()
+    {
+        return AcquireAsync().Apply(BIND([this] (const std::optional<TLockedYqlPipelineRoot>& root) {
+            return InitializeYqlPipelineFormatVersion(Client_, PipelinePath_, root.value(), RpcTimeout_, Queue_->GetInvoker());
+        }).AsyncVia(Queue_->GetInvoker()));
     }
 
     TError Acquire()
     {
         return AcquireAsync()
+            .AsVoid()
             .BlockingGet();
     }
 
@@ -138,7 +149,7 @@ protected:
 
     void ExpectFormatVersion(std::optional<i64> formatVersion)
     {
-        EXPECT_CALL(*Transaction_, GetNode(PipelinePath_ + "/@pipeline_format_version", _))
+        EXPECT_CALL(*Transaction_, GetNode(Format("#%v/@pipeline_format_version", RootId_), _))
             .WillOnce([this, formatVersion] (const TYPath&, const TGetNodeOptions& options) {
                 EXPECT_EQ(options.Timeout, RpcTimeout_);
                 if (formatVersion) {
@@ -151,7 +162,7 @@ protected:
 
     void ExpectMarkerRead(const TErrorOr<TYsonString>& resultOrError)
     {
-        EXPECT_CALL(*Transaction_, GetNode(MarkerPath_ + "&/@type", _))
+        EXPECT_CALL(*Transaction_, GetNode(Format("#%v/yql_ytflow&/@type", RootId_), _))
             .WillOnce([this, resultOrError] (const TYPath&, const TGetNodeOptions& options) {
                 EXPECT_EQ(options.Timeout, RpcTimeout_);
                 return MakeFuture(resultOrError);
@@ -264,6 +275,23 @@ protected:
             });
     }
 
+    void ExpectConditionalClaim(const TErrorOr<TNodeId>& result)
+    {
+        ExpectAbsentRoot();
+        ExpectBootstrapStart();
+        ExpectBootstrapRoot(RootId_);
+        ExpectBootstrapMarker(MarkerId_);
+        ExpectBootstrapCommit(TTransactionCommitResult{});
+        ExpectRootLock(RootId_);
+        ExpectInspection(CurrentFormatVersion, /*markerType*/ "map_node");
+        EXPECT_CALL(*Transaction_, CreateNode(MasterLockPath_, EObjectType::Document, _))
+            .WillOnce([this, result] (const TYPath&, EObjectType, const TCreateNodeOptions& options) {
+                EXPECT_EQ(options.Timeout, RpcTimeout_);
+                EXPECT_FALSE(options.IgnoreExisting);
+                return MakeFuture(result);
+            });
+    }
+
     void ExpectBootstrapAbort(const TError& error = {})
     {
         EXPECT_CALL(*Bootstrap_, Abort(_))
@@ -272,6 +300,89 @@ protected:
             });
     }
 };
+
+TEST(TPipelineCreateModeTest, HandlesMissingAndExistingPipelines)
+{
+    const TString path = "//pipelines/test";
+
+    EXPECT_TRUE(ShouldDeployPipeline(EPipelineCreateMode::Replace, /*pipelineExists*/ false, path)
+        .ValueOrThrow());
+    EXPECT_TRUE(ShouldDeployPipeline(EPipelineCreateMode::Replace, /*pipelineExists*/ true, path)
+        .ValueOrThrow());
+    EXPECT_TRUE(ShouldDeployPipeline(EPipelineCreateMode::FailIfExists, /*pipelineExists*/ false, path)
+        .ValueOrThrow());
+    EXPECT_EQ(
+        ShouldDeployPipeline(EPipelineCreateMode::FailIfExists, /*pipelineExists*/ true, path).GetMessage(),
+        "YQL pipeline already exists");
+    EXPECT_TRUE(ShouldDeployPipeline(EPipelineCreateMode::SkipIfExists, /*pipelineExists*/ false, path)
+        .ValueOrThrow());
+    EXPECT_FALSE(ShouldDeployPipeline(EPipelineCreateMode::SkipIfExists, /*pipelineExists*/ true, path)
+        .ValueOrThrow());
+    EXPECT_EQ(
+        ShouldDeployPipeline(EPipelineCreateMode::UpdateOnly, /*pipelineExists*/ false, path).GetMessage(),
+        "YQL pipeline does not exist");
+    EXPECT_TRUE(ShouldDeployPipeline(EPipelineCreateMode::UpdateOnly, /*pipelineExists*/ true, path)
+        .ValueOrThrow());
+}
+
+TEST_F(TYqlPipelineOwnershipTest, RootValidationRetainsTransactionUntilMarkerReadCompletes)
+{
+    auto markerReadStarted = NewPromise<void>();
+    auto markerRead = NewPromise<TYsonString>();
+    ExpectResolvedPath(Transaction_.Get(), RootId_, PipelinePath_);
+    ExpectFormatVersion(CurrentFormatVersion);
+    EXPECT_CALL(*Transaction_, GetNode(Format("#%v/yql_ytflow&/@type", RootId_), _))
+        .WillOnce([markerReadStarted, markerRead] (const TYPath&, const TGetNodeOptions&) {
+            markerReadStarted.Set();
+            return markerRead.ToFuture();
+        });
+
+    auto weakTransaction = MakeWeak(Transaction_);
+    auto validation = ValidateYqlPipelineRoot(
+        Transaction_,
+        RootId_,
+        PipelinePath_,
+        RpcTimeout_,
+        Queue_->GetInvoker());
+    ASSERT_TRUE(markerReadStarted.ToFuture().BlockingWait(RpcTimeout_));
+    Transaction_.Reset();
+    WaitForInvokerBarrier();
+    EXPECT_FALSE(weakTransaction.IsExpired());
+    EXPECT_FALSE(validation.IsSet());
+
+    markerRead.Set(ConvertToYsonString("map_node"));
+    const auto root = validation.BlockingGet()
+        .ValueOrThrow();
+    EXPECT_EQ(root.FormatVersion, CurrentFormatVersion);
+}
+
+TEST_F(TYqlPipelineOwnershipTest, MissingRootIsReportedWhenCreationIsDisabled)
+{
+    ExpectAbsentRoot();
+
+    const auto root = AcquireAsync(EPipelineCreateMode::UpdateOnly)
+        .BlockingGet()
+        .ValueOrThrow();
+    EXPECT_FALSE(root);
+    EXPECT_FALSE(DidYqlPipelineExistBeforeDeployment(root));
+}
+
+TEST_F(TYqlPipelineOwnershipTest, LockedLegacyRootCanBeInspectedWithoutUpgradingIt)
+{
+    InSequence sequence;
+    ExpectExistingRoot();
+    ExpectRootLock(RootId_);
+    ExpectInspection(/*formatVersion*/ std::nullopt, /*markerType*/ "map_node");
+    ExpectMasterLock();
+
+    const auto root = AcquireAsync(EPipelineCreateMode::UpdateOnly)
+        .BlockingGet()
+        .ValueOrThrow();
+    ASSERT_TRUE(root);
+    EXPECT_TRUE(DidYqlPipelineExistBeforeDeployment(root));
+    EXPECT_EQ(root->NodeId, RootId_);
+    EXPECT_FALSE(root->FormatVersion);
+}
 
 TEST_F(TYqlPipelineOwnershipTest, ExistingYqlPipelineIsLockedBeforeMasterLockIsCreated)
 {
@@ -293,6 +404,7 @@ TEST_F(TYqlPipelineOwnershipTest, ExistingYqlPipelineIsLockedBeforeMasterLockIsC
         Client_,
         Transaction_,
         pipelinePath,
+        EPipelineCreateMode::Replace,
         RpcTimeout_,
         Queue_->GetInvoker());
     pipelinePath.clear();
@@ -316,7 +428,7 @@ TEST_F(TYqlPipelineOwnershipTest, LegacyYqlPipelineFormatVersionIsInitializedAft
     ExpectMasterLock();
     ExpectFormatInitialization();
 
-    EXPECT_TRUE(Acquire().IsOK());
+    EXPECT_TRUE(AcquireAndInitializeAsync().BlockingGet().IsOK());
 }
 
 TEST_F(TYqlPipelineOwnershipTest, MasterLockFailurePreventsLegacyFormatInitialization)
@@ -327,7 +439,7 @@ TEST_F(TYqlPipelineOwnershipTest, MasterLockFailurePreventsLegacyFormatInitializ
     ExpectInspection(/*formatVersion*/ std::nullopt, /*markerType*/ "map_node");
     ExpectMasterLock(TError(InjectedErrorCode, "Cannot lock pipeline"));
 
-    EXPECT_TRUE(Acquire().FindMatching(InjectedErrorCode));
+    EXPECT_TRUE(AcquireAndInitializeAsync().BlockingGet().FindMatching(InjectedErrorCode));
 }
 
 TEST_F(TYqlPipelineOwnershipTest, LegacyFormatInitializationFailureIsPropagated)
@@ -339,7 +451,7 @@ TEST_F(TYqlPipelineOwnershipTest, LegacyFormatInitializationFailureIsPropagated)
     ExpectMasterLock();
     ExpectFormatInitialization(TError(InjectedErrorCode, "Cannot initialize pipeline format version"));
 
-    EXPECT_TRUE(Acquire().FindMatching(InjectedErrorCode));
+    EXPECT_TRUE(AcquireAndInitializeAsync().BlockingGet().FindMatching(InjectedErrorCode));
 }
 
 TEST_F(TYqlPipelineOwnershipTest, FormatVersionAppearingBeforeMasterLockIsRetained)
@@ -351,7 +463,7 @@ TEST_F(TYqlPipelineOwnershipTest, FormatVersionAppearingBeforeMasterLockIsRetain
     ExpectMasterLock();
     ExpectClientFormatRead(ConvertToYsonString(CurrentFormatVersion));
 
-    EXPECT_TRUE(Acquire().IsOK());
+    EXPECT_TRUE(AcquireAndInitializeAsync().BlockingGet().IsOK());
 }
 
 TEST_F(TYqlPipelineOwnershipTest, FutureFormatVersionAppearingBeforeMasterLockIsRejected)
@@ -363,7 +475,7 @@ TEST_F(TYqlPipelineOwnershipTest, FutureFormatVersionAppearingBeforeMasterLockIs
     ExpectMasterLock();
     ExpectClientFormatRead(ConvertToYsonString(CurrentFormatVersion + 1));
 
-    auto error = Acquire();
+    auto error = AcquireAndInitializeAsync().BlockingGet();
     ASSERT_FALSE(error.IsOK());
     EXPECT_EQ(error.Attributes().Get<TYPath>("pipeline_path"), PipelinePath_);
     EXPECT_EQ(error.Attributes().Get<i64>("pipeline_format_version"), CurrentFormatVersion + 1);
@@ -380,7 +492,7 @@ TEST_F(TYqlPipelineOwnershipTest, FormatVersionReadFailureAfterMasterLockIsPropa
     ExpectMasterLock();
     ExpectClientFormatRead(TError(InjectedErrorCode, "Cannot read format version"));
 
-    EXPECT_TRUE(Acquire().FindMatching(InjectedErrorCode));
+    EXPECT_TRUE(AcquireAndInitializeAsync().BlockingGet().FindMatching(InjectedErrorCode));
 }
 
 struct TRefusedNode
@@ -482,7 +594,11 @@ TEST_F(TYqlPipelineOwnershipTest, AbsentRootAndMarkerAreCommittedTogetherBeforeL
     ExpectMasterLock();
     commit.Set(TTransactionCommitResult{});
 
-    EXPECT_TRUE(futureAcquisition.BlockingGet().IsOK());
+    const auto root = futureAcquisition
+        .BlockingGet()
+        .ValueOrThrow();
+    ASSERT_TRUE(root);
+    EXPECT_FALSE(DidYqlPipelineExistBeforeDeployment(root));
 }
 
 TEST_F(TYqlPipelineOwnershipTest, MarkerCreationFailureAbortsBootstrapAndAllowsFreshRetry)
@@ -547,6 +663,67 @@ TEST_F(TYqlPipelineOwnershipTest, UncertainBootstrapCommitIsPropagatedWithoutLon
     EXPECT_FALSE(error.FindMatching(AbortErrorCode));
 }
 
+TEST_F(TYqlPipelineOwnershipTest, ConcurrentYqlRootCreationCountsAsExisting)
+{
+    InSequence sequence;
+    ExpectAbsentRoot();
+    ExpectBootstrapStart();
+    ExpectBootstrapRoot(TError(NYTree::EErrorCode::AlreadyExists, "Root already exists"));
+    ExpectBootstrapAbort();
+    ExpectExistingRoot();
+    ExpectRootLock(RootId_);
+    ExpectInspection(CurrentFormatVersion, /*markerType*/ "map_node");
+
+    auto root = AcquireAsync(EPipelineCreateMode::FailIfExists)
+        .BlockingGet()
+        .ValueOrThrow();
+    EXPECT_TRUE(DidYqlPipelineExistBeforeDeployment(root));
+}
+
+TEST_F(TYqlPipelineOwnershipTest, AnExistingYqlPipelineCanBeSkippedWithoutCreatingTheLockDocument)
+{
+    InSequence sequence;
+    ExpectExistingRoot();
+    ExpectRootLock(RootId_);
+    ExpectInspection(CurrentFormatVersion, /*markerType*/ "map_node");
+
+    auto root = AcquireAsync(EPipelineCreateMode::SkipIfExists)
+        .BlockingGet()
+        .ValueOrThrow();
+    EXPECT_TRUE(DidYqlPipelineExistBeforeDeployment(root));
+}
+
+TEST_F(TYqlPipelineOwnershipTest, ConditionalCreateClaimsTheNewRootInTheDeploymentTransaction)
+{
+    InSequence sequence;
+    ExpectConditionalClaim(MasterLockId_);
+
+    auto root = AcquireAsync(EPipelineCreateMode::FailIfExists)
+        .BlockingGet()
+        .ValueOrThrow();
+    ASSERT_TRUE(root);
+    EXPECT_FALSE(DidYqlPipelineExistBeforeDeployment(root));
+}
+
+TEST_F(TYqlPipelineOwnershipTest, DeploymentThatClaimedTheRootAfterBootstrapCountsAsExisting)
+{
+    InSequence sequence;
+    ExpectConditionalClaim(TError(NYTree::EErrorCode::AlreadyExists, "Master lock already exists"));
+
+    auto root = AcquireAsync(EPipelineCreateMode::SkipIfExists)
+        .BlockingGet()
+        .ValueOrThrow();
+    EXPECT_TRUE(DidYqlPipelineExistBeforeDeployment(root));
+}
+
+TEST_F(TYqlPipelineOwnershipTest, ConditionalClaimFailureIsPropagated)
+{
+    InSequence sequence;
+    ExpectConditionalClaim(TError(InjectedErrorCode, "Cannot create master lock"));
+
+    EXPECT_TRUE(AcquireAsync(EPipelineCreateMode::FailIfExists).BlockingGet().FindMatching(InjectedErrorCode));
+}
+
 TEST_F(TYqlPipelineOwnershipTest, ConcurrentRootCreationDoesNotAdoptNativePipeline)
 {
     InSequence sequence;
@@ -576,7 +753,7 @@ TEST_F(TYqlPipelineOwnershipTest, ConcurrentLegacyYqlRootCreationInitializesForm
             return abort.ToFuture();
         });
 
-    auto futureAcquisition = AcquireAsync();
+    auto futureAcquisition = AcquireAndInitializeAsync();
     ASSERT_TRUE(abortStarted.ToFuture().BlockingWait(RpcTimeout_));
     WaitForInvokerBarrier();
     EXPECT_FALSE(futureAcquisition.IsSet());

@@ -146,7 +146,6 @@ public:
         // remaps for root publish nodes:
         // top level publish -> sync over top level publish + all nested publish nodes
         TNodeOnNodeOwnedMap topLevelRemaps;
-        ui32 newPublishNodeCount = 0;
 
         TNodeSet visitedPublishNodes;
         auto& typesCtx = *State_->Types;
@@ -160,6 +159,7 @@ public:
             VisitExprByFirst(publishNode, [&nestedPublishNodes](
                 const TExprNode::TPtr& node
             ) {
+                // Keep separate deployments visible until the physical plan is validated.
                 if (TMaybeNode<TCoCommit>(node)) {
                     return false;
                 }
@@ -228,7 +228,6 @@ public:
                 visitedPublishNodes.emplace(nestedPublishNode.Get());
             }
 
-            newPublishNodeCount += newNestedPublishNodes.size();
             topLevelRemaps[publishNode.Get()] = Build<TCoSync>(ctx, publishNode->Pos())
                 .Add(std::move(newNestedPublishNodes))
                 .Done().Ptr();
@@ -238,7 +237,7 @@ public:
             return TStatus::Ok;
         }
 
-        YQL_ENSURE(newPublishNodeCount == publishNodes.size());
+        YQL_ENSURE(visitedPublishNodes.size() == publishNodes.size());
 
         auto optimizeSettings = TOptimizeExprSettings(&typesCtx);
 
