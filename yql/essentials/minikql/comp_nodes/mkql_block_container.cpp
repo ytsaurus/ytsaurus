@@ -8,6 +8,8 @@
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <yql/essentials/minikql/mkql_node_builder.h>
 
+#include <arrow/array/concatenate.h>
+#include <arrow/chunked_array.h>
 #include <arrow/util/bitmap_ops.h>
 
 namespace NKikimr::NMiniKQL {
@@ -52,7 +54,15 @@ public:
             if (datum.is_scalar()) {
                 // expand scalar to array
                 auto expandedArray = MakeArrayFromScalar(*datum.scalar(), length, AS_TYPE(TBlockType, ArgTypes_[i])->GetItemType(), *ctx->memory_pool());
-                newArrayData->child_data.push_back(expandedArray.array());
+                if (expandedArray.kind() == arrow::Datum::CHUNKED_ARRAY) {
+                    // Builder splits large blocks (e.g. long strings) into several chunks,
+                    // but a struct child must be a single array.
+                    const auto& chunks = expandedArray.chunked_array()->chunks();
+                    ARROW_ASSIGN_OR_RAISE(auto concatenated, arrow::Concatenate(chunks, ctx->memory_pool()));
+                    newArrayData->child_data.push_back(concatenated->data());
+                } else {
+                    newArrayData->child_data.push_back(expandedArray.array());
+                }
             } else {
                 newArrayData->child_data.push_back(datum.array());
             }

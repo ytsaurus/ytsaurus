@@ -476,6 +476,44 @@ Y_UNIT_TEST_LLVM(TestBlockFuncWithNullableScalar) {
     }
 }
 
+// Regression test: BlockAsStruct expands scalar arguments to arrays with MakeArrayFromScalar.
+// For a long string scalar and a block with many rows the result exceeds the maximum block size in bytes
+// and the builder returns a chunked array, which the kernel used to treat as a plain array (crash).
+Y_UNIT_TEST_LLVM(TestBlockAsStructWithLongStringScalar) {
+    TSetup<LLVM> setup;
+    TProgramBuilder& pb = *setup.PgmBuilder;
+
+    // Block of ui64 holds up to MaxBlockSizeInBytes / sizeof(ui64) rows, so rows * stringSize is far above MaxBlockSizeInBytes.
+    constexpr ui64 rowsCount = 100'000;
+    const TString longString(100, 'x');
+
+    TVector<ui64> values(rowsCount);
+    for (ui64 i = 0; i < rowsCount; ++i) {
+        values[i] = i;
+    }
+
+    const auto strScalar = pb.AsScalar(pb.NewDataLiteral<NUdf::EDataSlot::String>(longString));
+    const auto list = NTest::ConvertValueToLiteralNode(pb, values);
+    const auto blocksFlow = pb.ToBlocks(pb.ToFlow(list, {}));
+    const auto structBlocksFlow = pb.Map(blocksFlow, [&](TRuntimeNode item) -> TRuntimeNode {
+        std::array<std::pair<std::string_view, TRuntimeNode>, 2> members{{{"c", strScalar}, {"v", item}}};
+        return pb.BlockAsStruct(members);
+    });
+    const auto pgmReturn = pb.Collect(pb.FromBlocks(structBlocksFlow));
+
+    const auto graph = setup.BuildGraph(pgmReturn);
+    const auto result = graph->GetValue();
+
+    ui64 count = 0;
+    const auto iter = result.GetListIterator();
+    for (NUdf::TUnboxedValue row; iter.Next(row); ++count) {
+        const auto str = row.GetElement(0);
+        UNIT_ASSERT_VALUES_EQUAL(TStringBuf(str.AsStringRef()), TStringBuf(longString));
+        UNIT_ASSERT_VALUES_EQUAL(row.GetElement(1).Get<ui64>(), count);
+    }
+    UNIT_ASSERT_VALUES_EQUAL(count, rowsCount);
+}
+
 Y_UNIT_TEST_LLVM(TestBlockFuncWithScalar) {
     TSetup<LLVM> setup;
     TProgramBuilder& pb = *setup.PgmBuilder;
