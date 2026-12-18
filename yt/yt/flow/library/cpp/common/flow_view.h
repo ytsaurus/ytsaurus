@@ -335,9 +335,8 @@ struct TJobEntityLimitStatus
     //! Excludes speculative output probes. Absent for an override, in v1 mode and before the
     //! first manage tick of a job.
     std::optional<i64> Demand;
-    //! Share of the time the job spent with this buffer blocking the epoch loop,
-    //! averaged over the window from the spec. Normalized by the job lifetime, so
-    //! a job blocked since its start reports ~1 however young it is.
+    //! Exponentially weighted share of observed time this buffer blocked the epoch loop.
+    //! Available from the first measured interval.
     double BlockedTimeShare{};
 
     REGISTER_YSON_STRUCT_LITE(TJobEntityLimitStatus);
