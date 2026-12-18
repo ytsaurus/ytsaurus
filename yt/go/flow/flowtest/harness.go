@@ -47,6 +47,9 @@ type Options struct {
 
 	// JoinedExternalStateTimestamps configures timestamp columns for joined states by name.
 	JoinedExternalStateTimestamps map[string]flow.StateTimestamp
+	// JoinerKeySchemas declares the join_on/key_schema_override of joined external states
+	// that have one. A joined state left out is addressed by the computation's own key.
+	JoinerKeySchemas map[string]flow.Schema
 
 	// Parameters is the parameters map of the static spec, serialized as YSON.
 	Parameters map[string]any
@@ -132,11 +135,16 @@ func buildJob(computationID string, opts Options) (*flow.Job, error) {
 		parameters["internal_states"] = opts.InternalStates
 	}
 
+	joiners, err := joinerSpecs(opts.JoinedExternalStates, opts.JoinerKeySchemas)
+	if err != nil {
+		return nil, err
+	}
+
 	spec := map[string]any{
 		"parameters":              parameters,
 		"group_by_schema":         opts.KeySchema.Table(),
 		"external_state_managers": stateSpecs(opts.ExternalStates),
-		"external_state_joiners":  stateSpecs(opts.JoinedExternalStates),
+		"external_state_joiners":  joiners,
 	}
 	if opts.InputStreams != nil {
 		for _, streamID := range opts.InputStreams {
@@ -171,10 +179,41 @@ func stateSpecs(states map[string]flow.Schema) map[string]any {
 	return specs
 }
 
+func joinerSpecs(states map[string]flow.Schema, keySchemas map[string]flow.Schema) (map[string]any, error) {
+	specs := stateSpecs(states)
+	for _, name := range slices.Sorted(maps.Keys(keySchemas)) {
+		if _, ok := states[name]; !ok {
+			return nil, xerrors.Errorf("key schema override of an undeclared joined external state %q", name)
+		}
+		table := keySchemas[name].Table()
+		// An override every column of which is computed would address every key alike.
+		if !slices.ContainsFunc(table.Columns, func(column schema.Column) bool { return column.Expression == "" }) {
+			return nil, xerrors.Errorf(
+				"key schema override of the joined external state %q has no column an expression does not compute", name)
+		}
+		specs[name] = map[string]any{"join_on": map[string]any{"key_schema_override": table}}
+	}
+	return specs, nil
+}
+
 // Key builds a key of the configured key schema.
 func (h *Harness) Key(fields Row) flow.Payload {
 	h.tb.Helper()
 	return h.payload(h.keySchema, fields, "key")
+}
+
+// JoinerKey builds a key of the key schema override a joined external state declares, the
+// layout the worker keys such a state by. A column an expression computes may be left out:
+// it takes no part in addressing the state.
+func (h *Harness) JoinerKey(name string, fields Row) flow.Payload {
+	h.tb.Helper()
+
+	keySchema, ok := h.job.JoinerKeySchema(name)
+	if !ok {
+		h.tb.Fatalf("flowtest: joined external state %q declares no key schema override", name)
+		return flow.Payload{}
+	}
+	return h.payload(keySchema.Wire(), fields, fmt.Sprintf("key of joined external state %q", name))
 }
 
 // Message builds an unkeyed message.
@@ -312,7 +351,7 @@ func (h *Harness) PutJoinedExternalState(name string, key flow.Payload, fields R
 		return
 	}
 	value := flow.ExternalState{Value: h.payload(stateSchema, fields, fmt.Sprintf("joined external state %q", name))}
-	storeFor(h.joinedStates, name).put(h.stateKey(key), key, value)
+	storeFor(h.joinedStates, name).put(h.joinerStateKey(name, key), key, value)
 }
 
 // Process runs one batch and fails the test on error.
@@ -404,11 +443,11 @@ func (h *Harness) loadStates(runtime *flow.RequestRuntime, batch flow.Batch) err
 	for _, name := range slices.Sorted(maps.Keys(h.internalStates)) {
 		stored := h.internalStates[name]
 		for _, key := range keys {
-			value, ok := stored.get(h.stateKey(key))
+			entry, ok := stored.get(h.stateKey(key))
 			if !ok {
 				continue
 			}
-			if err := runtime.LoadInternalState(name, key, value); err != nil {
+			if err := runtime.LoadInternalState(name, key, entry.value); err != nil {
 				return err
 			}
 		}
@@ -420,11 +459,11 @@ func (h *Harness) loadStates(runtime *flow.RequestRuntime, batch flow.Batch) err
 		stateSchema := h.external[name]
 		stored := storeFor(h.externalStates, name)
 		for _, key := range keys {
-			value, ok := stored.get(h.stateKey(key))
+			entry, ok := stored.get(h.stateKey(key))
 			if !ok {
-				value = flow.ExternalState{Value: h.nullRow(stateSchema, name)}
+				entry.value = flow.ExternalState{Value: h.nullRow(stateSchema, name)}
 			}
-			if err := runtime.LoadExternalState(name, stateSchema, key, value); err != nil {
+			if err := runtime.LoadExternalState(name, stateSchema, key, entry.value); err != nil {
 				return err
 			}
 		}
@@ -433,18 +472,65 @@ func (h *Harness) loadStates(runtime *flow.RequestRuntime, batch flow.Batch) err
 	for _, name := range slices.Sorted(maps.Keys(h.joined)) {
 		stateSchema := h.joined[name]
 		stored := storeFor(h.joinedStates, name)
-		for _, key := range keys {
-			value, ok := stored.get(h.stateKey(key))
+		for _, lookup := range h.joinerKeys(name, batch, keys) {
+			entry, ok := stored.get(h.stateKey(lookup))
 			if !ok {
-				value = flow.ExternalState{Value: h.nullRow(stateSchema, name)}
+				entry.key = lookup
+				entry.value = flow.ExternalState{Value: h.nullRow(stateSchema, name)}
 			}
-			if err := runtime.LoadJoinedExternalState(name, stateSchema, key, value); err != nil {
+			// The worker delivers every state key laid out on the group-by schema, whatever
+			// layout it holds the state by; only the arity tells an override key apart.
+			key := flow.NewPayload(entry.key.Row(), h.keySchema)
+			if err := runtime.LoadJoinedExternalState(name, stateSchema, key, entry.value); err != nil {
 				return err
 			}
 		}
 	}
 
 	return nil
+}
+
+// joinerKeys returns the keys a joined state is looked up by in one batch: the input keys, or,
+// for a joiner declaring a key schema override, the key every input resolves to.
+func (h *Harness) joinerKeys(name string, batch flow.Batch, keys []flow.Payload) []flow.Payload {
+	h.tb.Helper()
+
+	keySchema, ok := h.job.JoinerKeySchema(name)
+	if !ok {
+		return keys
+	}
+
+	var resolved []flow.Payload
+	seen := map[string]bool{}
+	addKey := func(key flow.Payload) {
+		encoded := h.stateKey(key)
+		if seen[encoded] {
+			return
+		}
+		seen[encoded] = true
+		resolved = append(resolved, key)
+	}
+	addProjected := func(source flow.Payload) {
+		key, err := source.Project(keySchema.Stripped())
+		if err != nil {
+			// The input carries no such key; the lookup itself reports that to the computation.
+			return
+		}
+		addKey(key)
+	}
+
+	// A message joins on its payload and a timer on its key; a visit already carries the bucket
+	// key, which the worker inserts verbatim rather than projecting.
+	for _, message := range batch.Messages {
+		addProjected(message.Payload)
+	}
+	for _, timer := range batch.Timers {
+		addProjected(timer.Key)
+	}
+	for _, visit := range batch.Visits {
+		addKey(visit.Key)
+	}
+	return resolved
 }
 
 func (h *Harness) applyStates(runtime *flow.RequestRuntime) {
@@ -520,6 +606,43 @@ func (h *Harness) nullRow(s flow.Schema, state string) flow.Payload {
 	return h.payload(s, Row{}, fmt.Sprintf("state %q", state))
 }
 
+// sameColumns reports whether two schemas name the same columns in the same order.
+func sameColumns(a, b flow.Schema) bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	for i, column := range a.Columns() {
+		if column.Name != b.Columns()[i].Name {
+			return false
+		}
+	}
+	return true
+}
+
+// joinerStateKey indexes a joined state by the key a lookup resolves to: the input's own key,
+// or, under a key schema override, that override without the columns an expression computes.
+func (h *Harness) joinerStateKey(name string, key flow.Payload) string {
+	h.tb.Helper()
+
+	keySchema, ok := h.job.JoinerKeySchema(name)
+	if !ok {
+		return h.stateKey(key)
+	}
+	// Unlike the SDK, which sees only the wire row, the harness knows the schema the caller
+	// built the key on, so it can reject a key of the right arity but the wrong layout.
+	if !sameColumns(key.Schema(), keySchema.Wire()) {
+		h.tb.Fatalf("flowtest: joined external state %q is keyed by its key schema override, "+
+			"build the key with JoinerKey", name)
+		return ""
+	}
+	stripped, err := key.Project(keySchema.Stripped())
+	if err != nil {
+		h.tb.Fatalf("flowtest: joined external state %q: %v", name, err)
+		return ""
+	}
+	return h.stateKey(stripped)
+}
+
 func (h *Harness) stateKey(key flow.Payload) string {
 	encoded, err := wire.MarshalRowProto(key.Row())
 	if err != nil {
@@ -549,13 +672,12 @@ type stateEntry[T any] struct {
 	value   T
 }
 
-func (s *stateStore[T]) get(encoded string) (T, bool) {
-	var zero T
+func (s *stateStore[T]) get(encoded string) (stateEntry[T], bool) {
 	i, ok := s.index[encoded]
 	if !ok {
-		return zero, false
+		return stateEntry[T]{}, false
 	}
-	return s.entries[i].value, true
+	return s.entries[i], true
 }
 
 func (s *stateStore[T]) put(encoded string, key flow.Payload, value T) {
@@ -598,6 +720,52 @@ func Schema(columns ...string) flow.Schema {
 	}
 
 	return flow.NewSchema(table)
+}
+
+// JoinerKeySchema builds the key schema override of a joined external state from columns
+// spelled "name type [required] [expression <expr>]", e.g. "hash uint64 expression farm_hash(word)".
+func JoinerKeySchema(columns ...string) flow.Schema {
+	table := schema.Schema{Columns: make([]schema.Column, 0, len(columns))}
+
+	for _, column := range columns {
+		parsed, err := parseKeyColumn(column)
+		if err != nil {
+			panic(fmt.Sprintf("flowtest: column %q: %v", column, err))
+		}
+		table.Columns = append(table.Columns, parsed)
+	}
+
+	return flow.NewSchema(table)
+}
+
+func parseKeyColumn(column string) (schema.Column, error) {
+	fields := strings.Fields(column)
+	if len(fields) < 2 {
+		return schema.Column{}, xerrors.New(`want "name type [required] [expression <expr>]"`)
+	}
+	columnType, err := parseType(fields[1])
+	if err != nil {
+		return schema.Column{}, err
+	}
+
+	parsed := schema.Column{Name: fields[0], Type: columnType}
+	rest := fields[2:]
+	for len(rest) > 0 {
+		switch rest[0] {
+		case "required":
+			parsed.Required = true
+			rest = rest[1:]
+		case "expression":
+			if len(rest) == 1 {
+				return schema.Column{}, xerrors.New(`"expression" is not followed by an expression`)
+			}
+			parsed.Expression = strings.Join(rest[1:], " ")
+			rest = nil
+		default:
+			return schema.Column{}, xerrors.Errorf("unknown modifier %q", rest[0])
+		}
+	}
+	return parsed, nil
 }
 
 // SchemaOf infers a table schema from a struct.
