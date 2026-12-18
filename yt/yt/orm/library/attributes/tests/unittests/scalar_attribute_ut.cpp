@@ -1326,6 +1326,8 @@ TEST(TScalarAttributeEqualityTest, MessageVectorIndexComparesSelectedElement)
     auto one = make({42});
     auto two = make({42, 43});
     auto lastMatches = make({43});
+    auto appendedAbsent = make({42, std::nullopt});
+    auto appendedZero = make({42, 0});
 
     struct TCase
     {
@@ -1350,6 +1352,13 @@ TEST(TScalarAttributeEqualityTest, MessageVectorIndexComparesSelectedElement)
         TCase{one, two, "/0", true},
         TCase{one, two, "/1", false},
         TCase{one, two, "/2", true},
+        // A subfield of an element missing on one side compares with an absent field.
+        TCase{one, two, "/1/int32_field", false},
+        TCase{one, appendedAbsent, "/1/int32_field", true},
+        TCase{appendedAbsent, one, "/1/int32_field", true},
+        TCase{one, appendedAbsent, "/1", false},
+        TCase{one, appendedZero, "/1/int32_field", false},
+        TCase{one, appendedZero, "/1/int32_field", true, {.CompareAbsentAsDefault = true}},
         // Negative indexes resolve against each side's own size.
         TCase{one, two, "/-1/int32_field", false},
         TCase{lastMatches, two, "/-1/int32_field", true},
