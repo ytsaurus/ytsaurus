@@ -11,6 +11,14 @@ import (
 	"go.ytsaurus.tech/yt/go/yson"
 )
 
+func TestParseArgsDumpConfig(t *testing.T) {
+	args, err := ParseArgs([]string{"pipeline", "--dump-config", "--config", "pipeline.yson"})
+	require.NoError(t, err)
+	require.True(t, args.DumpConfig)
+	_, err = ParseArgs([]string{"pipeline", "--dump-config=false", "--config", "pipeline.yson"})
+	require.Error(t, err)
+}
+
 func TestParseArgsAcceptsSeparateValues(t *testing.T) {
 	args, err := ParseArgs([]string{"my_pipeline", "--config", "pipeline.yson", "--flow-bin", "/bin/flow_server"})
 	require.NoError(t, err)

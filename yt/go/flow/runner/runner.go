@@ -47,10 +47,11 @@ var (
 type Args struct {
 	ConfigPath string
 	// FlowBin is empty when --flow-bin is not given; Launch then resolves it by ResolveFlowBin.
-	FlowBin string
+	FlowBin    string
+	DumpConfig bool
 }
 
-// ParseArgs reads launcher flags from argv.
+// ParseArgs reads launcher flags from argv. With --dump-config, flow_server prints the prepared static spec and exits.
 func ParseArgs(argv []string) (Args, error) {
 	var args Args
 
@@ -64,6 +65,12 @@ func ParseArgs(argv []string) (Args, error) {
 
 		var target *string
 		switch name {
+		case "--dump-config":
+			if hasValue {
+				return Args{}, xerrors.Errorf("flow/runner: %s does not take a value", name)
+			}
+			args.DumpConfig = true
+			continue
 		case "--config", "-config":
 			target = &args.ConfigPath
 		case "--flow-bin", "-flow-bin":
@@ -133,7 +140,11 @@ func Launch(args Args, streamSchemas map[string]schema.Schema) error {
 		return err
 	}
 
-	if err := syscall.Exec(flowBin, []string{flowBin, "--config", extendedPath}, os.Environ()); err != nil {
+	argv := []string{flowBin, "--config", extendedPath}
+	if args.DumpConfig {
+		argv = append(argv, "--dump-config")
+	}
+	if err := syscall.Exec(flowBin, argv, os.Environ()); err != nil {
 		return xerrors.Errorf("flow/runner: exec %s: %w", flowBin, err)
 	}
 	return nil
