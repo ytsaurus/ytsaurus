@@ -37,6 +37,7 @@ YSON_STRUCT_DIFF_PATH = yatest.common.binary_path('yt/yql/tests/sql/ytflow/yson_
 YTFLOW_WORKER_PATH = yatest.common.binary_path('yt/yql/tools/ytflow_worker/ytflow_worker')
 
 VOLATILE_COLUMNS = ['$timestamp', '$cumulative_data_weight']
+DEFAULT_LANG_VER = '2025.01'
 
 
 def build_extra_gateway_config(yt):
@@ -313,7 +314,7 @@ def run_test(provider, prepare, suite, case, cfg, tmpdir, tmpdir_module, mongo, 
         in_tables, out_tables = get_tables(suite, config, DATA_PATH, def_attr=KSV_ATTR)
         xfail = is_xfail(config)
 
-        langver = resolve_langver(config)
+        langver = resolve_langver(config, default_langver=DEFAULT_LANG_VER)
 
         parameters = get_parameters_json(suite, config, DATA_PATH)
 

@@ -76,6 +76,13 @@
             "uri": "https://{canondata_backend}/212715/bd44a319376be3faaf55d3ed1128c8f721124e1d/resource.tar.gz#test.test_aggregate-group_by_column-default.txt-Plan_/plan.txt"
         }
     ],
+    "test.TestDqFile_aggregate-group_by_column_alias_reuse-.test[Plan]": [
+        {
+            "checksum": "bf546487bcd475b8555f2a7883d1f6a0",
+            "size": 5137,
+            "uri": "https://{canondata_backend}/212715/f5a13276c0b9e08c99b639a892d38dcda1708a9f/resource.tar.gz#test.test_aggregate-group_by_column_alias_reuse-default.txt-Plan_/plan.txt"
+        }
+    ],
     "test.TestDqFile_aggregate-group_by_cube_grouping-.test[Plan]": [
         {
             "checksum": "dfe8ddb1a7da07b99d4a206fd2e5c5bc",

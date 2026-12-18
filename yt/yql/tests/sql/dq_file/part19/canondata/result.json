@@ -55,20 +55,6 @@
             "uri": "https://{canondata_backend}/212715/f5a13276c0b9e08c99b639a892d38dcda1708a9f/resource.tar.gz#test.test_aggregate-disable_blocks_with_spilling--Plan_/plan.txt"
         }
     ],
-    "test.TestDqFile_aggregate-group_by_column_alias_reuse-default.txt.test[Plan]": [
-        {
-            "checksum": "bf546487bcd475b8555f2a7883d1f6a0",
-            "size": 5137,
-            "uri": "https://{canondata_backend}/212715/f5a13276c0b9e08c99b639a892d38dcda1708a9f/resource.tar.gz#test.test_aggregate-group_by_column_alias_reuse-default.txt-Plan_/plan.txt"
-        }
-    ],
-    "test.TestDqFile_aggregate-group_by_expr_with_where-default.txt.test[Plan]": [
-        {
-            "checksum": "f529174444b443c062293bd9c3f2c53e",
-            "size": 5205,
-            "uri": "https://{canondata_backend}/212715/f5a13276c0b9e08c99b639a892d38dcda1708a9f/resource.tar.gz#test.test_aggregate-group_by_expr_with_where-default.txt-Plan_/plan.txt"
-        }
-    ],
     "test.TestDqFile_aggregate-group_by_gs_with_rollup-.test[Plan]": [
         {
             "checksum": "77b61ac14f52041fd4f38e5fff15488f",
