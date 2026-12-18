@@ -9,8 +9,9 @@ catalogue and cpp agree on:
 
 * The set of inner table paths, recursively below intermediate directories.
   The known prebuilt ytserver resources 13574877676 and 14543415812 lack
-  the log tables and failed_messages, respectively. Both lack repaired_messages;
-  only those resources are exempt from checking the corresponding tables' presence.
+  the log tables and failed_messages, respectively. Both lack repaired_messages,
+  frontier_deduplication and frontier_deduplication_ranges. Only those resources
+  are exempt from checking the corresponding tables' presence.
 * The column schema of each table, including canonical logical types.
   Both known prebuilt resources lack the compact output ``data_size`` column;
   only those resources are exempt from checking it.
@@ -45,6 +46,7 @@ LOG_TABLE_PATHS = {
     "logs/logs_meta",
     "logs/sources_meta",
 }
+FRONTIER_TABLE_PATHS = {"frontier_deduplication", "frontier_deduplication_ranges"}
 TABLE_NODE_TYPES = {"table", "replicated_table", "chaos_replicated_table"}
 PREBUILT_YTSERVER_WITHOUT_LOG_TABLES = "13574877676"
 PREBUILT_YTSERVER_WITHOUT_FAILED_MESSAGES = "14543415812"
@@ -65,9 +67,9 @@ def _prebuilt_ytserver_resource(definition, server_binary):
 def _tables_missing_from_prebuilt_ytserver(definition, server_binary):
     resource = _prebuilt_ytserver_resource(definition, server_binary)
     if resource == PREBUILT_YTSERVER_WITHOUT_LOG_TABLES:
-        return LOG_TABLE_PATHS | {"repaired_messages"}
+        return LOG_TABLE_PATHS | FRONTIER_TABLE_PATHS | {"repaired_messages"}
     if resource == PREBUILT_YTSERVER_WITHOUT_FAILED_MESSAGES:
-        return {"failed_messages", "repaired_messages"}
+        return FRONTIER_TABLE_PATHS | {"failed_messages", "repaired_messages"}
     return set()
 
 
@@ -85,14 +87,14 @@ def _columns_missing_from_prebuilt_ytserver(definition, server_binary):
             PREBUILT_YTSERVER_WITHOUT_LOG_TABLES,
             True,
             True,
-            LOG_TABLE_PATHS | {"repaired_messages"},
+            LOG_TABLE_PATHS | {"repaired_messages", "frontier_deduplication", "frontier_deduplication_ranges"},
             COMPACT_OUTPUT_DATA_SIZE_COLUMNS,
         ),
         (
             PREBUILT_YTSERVER_WITHOUT_FAILED_MESSAGES,
             True,
             True,
-            {"failed_messages", "repaired_messages"},
+            {"failed_messages", "repaired_messages", "frontier_deduplication", "frontier_deduplication_ranges"},
             COMPACT_OUTPUT_DATA_SIZE_COLUMNS,
         ),
         ("13970901195", True, True, set(), {}),

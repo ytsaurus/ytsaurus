@@ -150,10 +150,13 @@ public:
 
     const TComputationId& GetComputationId() override;
 
+    bool NeedsMessageSources() const override;
+
 private:
     const TJobId JobId_;
     const TInputOrderingSpecPtr OrderingSpec_;
     const TComputationId ComputationId_;
+    const bool NeedsMessageSources_;
     const IInvokerPtr FinalizerPoolInvoker_;
     const IInvokerPtr SerializedInvoker_;
 

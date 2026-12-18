@@ -586,7 +586,8 @@ private:
         MessageDistributor_ = NWorker::CreateMessageDistributor(
             JobDirectory_,
             PipelineAuthenticator_->CreateSelfCredentialsInjectingChannelFactory(ChannelFactory_),
-            streamSpecStorage);
+            streamSpecStorage,
+            WorkerStatusProfiler_->WithPrefix("/message_distributor"));
 
         auto workerGroups = GetWorkerGroups();
         auto workerCapabilities = GetWorkerCapabilities();
@@ -649,6 +650,7 @@ private:
 
         RpcServer_->RegisterService(NWorker::CreateMessageService(
             InputManager_,
+            JobDirectory_,
             PipelineAuthenticator_->CreateSelfRpcAuthenticator(),
             streamSpecStorage,
             MessageServiceThreadPool_->GetInvoker()));

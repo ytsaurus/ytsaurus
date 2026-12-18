@@ -117,7 +117,8 @@ TJobId AddExecutingJob(
     const TFlowStatePtr& flowState,
     TComputationId computationId,
     std::optional<TKey> lowerKey,
-    std::optional<TKey> upperKey)
+    std::optional<TKey> upperKey,
+    std::optional<TKey> sourceKey = std::nullopt)
 {
     auto partition = New<TPartition>();
     partition->PartitionId = TPartitionId(TPartitionId::TUnderlying::Create());
@@ -127,6 +128,7 @@ TJobId AddExecutingJob(
     partition->StateTimestamp = TInstant::Now();
     partition->LowerKey = lowerKey;
     partition->UpperKey = upperKey;
+    partition->SourceKey = sourceKey;
 
     auto job = New<TJob>();
     job->JobId = TJobId(TJobId::TUnderlying::Create());
@@ -160,6 +162,37 @@ TEST(TJobDirectoryTest, AliveJobsVsRoutableJobs)
     EXPECT_FALSE(snapshot->RoutableJobs().contains(sourcelikeJobId));
     EXPECT_EQ(snapshot->GetPartitionCount("abc"), 1);
     EXPECT_EQ(snapshot->GetPartitionCount("src"), 1);
+}
+
+TEST(TJobDirectoryTest, JobSourceIds)
+{
+    auto flowState = MakeFlowState();
+    const auto& layout = flowState->ExecutionSpec->Layout;
+    auto transformJobId = AddExecutingJob(flowState, "abc", MakeUintKey(5), MakeUintKey(10));
+    auto sourceJobId = AddExecutingJob(flowState, "src", std::nullopt, std::nullopt, MakeKey("k"));
+    // A recreated source partition of the same key continues its source.
+    auto recreatedSourceJobId = AddExecutingJob(flowState, "src", std::nullopt, std::nullopt, MakeKey("k"));
+
+    auto jobDirectory = CreateJobDirectory(MakeConverterCache(), NLogging::TLogger());
+    jobDirectory->Reconfigure(layout, MakePipelineSpec());
+    auto snapshot = jobDirectory->GetSnapshot();
+
+    EXPECT_EQ(snapshot->GetLayoutVersion(), layout->GetVersion());
+    EXPECT_EQ(snapshot->FindJobSourceId(transformJobId).Underlying(), GetOrCrash(layout->Jobs, transformJobId)->PartitionId.Underlying());
+    EXPECT_EQ(snapshot->FindJobSourceId(sourceJobId), ComputeSourceId("src", MakeKey("k")));
+    EXPECT_EQ(snapshot->FindJobSourceId(recreatedSourceJobId), snapshot->FindJobSourceId(sourceJobId));
+    EXPECT_FALSE(snapshot->FindJobSourceId(TJobId(TGuid::Create())).Underlying());
+}
+
+TEST(TJobDirectoryTest, ReconfiguringSameLayoutPreservesObservationTime)
+{
+    auto flowState = MakeFlowState();
+    auto directory = CreateJobDirectory(MakeConverterCache(), NLogging::TLogger());
+    const auto& layout = flowState->ExecutionSpec->Layout;
+    directory->Reconfigure(layout, MakePipelineSpec());
+    const auto observedAt = directory->GetSnapshot()->GetLayoutObservedAt();
+    directory->Reconfigure(layout, MakePipelineSpec());
+    EXPECT_EQ(directory->GetSnapshot()->GetLayoutObservedAt(), observedAt);
 }
 
 TEST(TJobDirectoryTest, ComputeDiff)

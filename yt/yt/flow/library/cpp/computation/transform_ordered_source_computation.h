@@ -21,6 +21,7 @@ public:
 
 public:
     static constexpr auto InputAcknowledgementPolicy = EInputAcknowledgementPolicy::PersistAfterEpoch;
+    static constexpr bool EmitsOriginOrderedOutput = true;
 
 protected:
     TMessageId GetMaxPersistedMessageIdExclusive();

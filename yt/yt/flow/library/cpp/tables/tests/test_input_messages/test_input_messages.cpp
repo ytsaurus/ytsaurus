@@ -6,12 +6,9 @@
 
 #include <yt/yt/flow/library/cpp/tables/tests/lib/helpers.h>
 
-#include <yt/yt/flow/library/cpp/misc/load_throughput_throttler.h>
-
 #include <yt/yt/core/test_framework/framework.h>
 
 #include <yt/yt/core/concurrency/action_queue.h>
-#include <yt/yt/core/concurrency/throughput_throttler.h>
 
 #include <yt/yt/core/ypath/helpers.h>
 
@@ -73,16 +70,7 @@ protected:
 
     NTables::TContextPtr PrepareTablesContext()
     {
-        auto context = New<NTables::TContext>();
-        context->Client = Client_;
-        context->PipelinePath = GetPipelinePath();
-        context->LoadThroughputThrottler = New<TLoadThroughputThrottler>(
-            CreateNamedUnlimitedThroughputThrottler("test", NProfiling::TProfiler()),
-            Logger(),
-            NProfiling::TProfiler());
-        context->Logger = Logger();
-        context->Profiler = NProfiling::TProfiler();
-        return context;
+        return NTables::NTesting::CreateTablesContext(Client_, GetPipelinePath(), Logger());
     }
 
     // Creates a minimal TInputMessages::TMessage with the given ids.

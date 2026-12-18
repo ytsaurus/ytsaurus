@@ -29,6 +29,13 @@ class DashboardMeta:
     short_name: str
     name: str
     title: str
+    listed: bool = True
+
+
+# Dashboards under evaluation: built and submitted like the others, but not linked from them yet.
+UNLISTED_DASHBOARDS = [
+    "frontier-deduplication",
+]
 
 
 def get_dashboards_meta():
@@ -46,11 +53,13 @@ def get_dashboards_meta():
         "state-cache",
         "companion-manager",
         "distributed-throttler",
+        *UNLISTED_DASHBOARDS,
     ]:
         dashboards[short_name] = DashboardMeta(
             short_name=short_name,
             name=f"ytsaurus-flow-{short_name}",
             title=short_name.replace('-', ' ').capitalize(),
+            listed=short_name not in UNLISTED_DASHBOARDS,
         )
     return dashboards
 
@@ -107,6 +116,7 @@ def build_dashboard_links(dashboard_short_name: str):
                         },
                     }
                     for meta in DASHBOARDS_META.values()
+                    if meta.listed
                 ],
                 "title": "Dashboards",
             },
@@ -165,7 +175,7 @@ def build_versions(worker_host_aggr: bool = True, backend: str = "monitoring"):
     description_rows = ["&#128196; [Diagnosis and problem solving documentation](https://yt.yandex-team.ru/docs/flow/release/problems)"] + [
         f"&#128200; [{dashboard_meta.title} dashboard]({url(dashboard_meta.name)})"
         for dashboard_meta in DASHBOARDS_META.values()
-        if backend != "monitoring" or dashboard_meta.short_name not in YT_UI_DASHBOARD_TABS
+        if dashboard_meta.listed and (backend != "monitoring" or dashboard_meta.short_name not in YT_UI_DASHBOARD_TABS)
     ]
     description_text = "\n".join(description_rows)
 

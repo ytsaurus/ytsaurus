@@ -165,6 +165,7 @@ TInputBuffer::TInputBuffer(
     : JobId_(jobId)
     , OrderingSpec_(computationSpec->InputOrdering)
     , ComputationId_(std::move(computationId))
+    , NeedsMessageSources_(computationSpec->InputDeduplication != EInputDeduplication::InputMessages)
     , FinalizerPoolInvoker_(finalizerPoolInvoker)
     , SerializedInvoker_(CreateSerializedInvoker(finalizerPoolInvoker, "InputBuffer"))
     , BatchLimiter_(dynamicSpec->MaxRowsPerBatch, dynamicSpec->MaxBytesPerBatch, dynamicSpec->MaxKeysPerBatch)
@@ -807,6 +808,13 @@ i64 TInputBuffer::GetPendingSize(const TStreamState& streamState)
 const TComputationId& TInputBuffer::GetComputationId()
 {
     return ComputationId_;
+}
+
+bool TInputBuffer::NeedsMessageSources() const
+{
+    YT_ASSERT_THREAD_AFFINITY_ANY();
+
+    return NeedsMessageSources_;
 }
 
 TSystemTimestamp TInputBuffer::GetMinOrderingKey()

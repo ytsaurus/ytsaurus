@@ -214,6 +214,43 @@
                 };
             };
         };
+        "frontier_deduplication" = {
+            "schema" = <"strict"=%true;"unique_keys"=%true;>[
+                {
+                    "name" = "hash";
+                    "expression" = "farm_hash(partition_id)";
+                    "type" = "uint64";
+                    "sort_order" = "ascending";
+                    "group" = "default";
+                };
+                {"name"="partition_id";"type"="string";"sort_order"="ascending";"group"="default";};
+                {"name"="max_system_timestamp";"type"="uint64";"group"="default";};
+                {"name"="gc_watermark";"type"="uint64";"group"="default";};
+                {"name"="state_codec";"type"="int64";"group"="default";};
+                {"name"="state";"type"="string";"group"="default";"max_inline_hunk_size"=128;};
+                {"name"="references";"type"="string";"group"="default";"max_inline_hunk_size"=128;};
+                {"name"="data_size";"type"="int64";"group"="default";};
+            ];
+            "attributes" = {
+                "dynamic" = %true;
+            };
+        };
+        "frontier_deduplication_ranges" = {
+            "schema" = <"strict"=%true;"unique_keys"=%true;>[
+                {
+                    "name" = "computation_id";
+                    "type" = "string";
+                    "sort_order" = "ascending";
+                    "group" = "default";
+                };
+                {"name"="partition_id";"type"="string";"sort_order"="ascending";"group"="default";};
+                {"name"="lower_key";"type"="any";"group"="default";};
+                {"name"="upper_key";"type"="any";"group"="default";};
+            ];
+            "attributes" = {
+                "dynamic" = %true;
+            };
+        };
         "compact_output_messages" = {
             "schema" = <"strict"=%true;"unique_keys"=%true;>[
                 {

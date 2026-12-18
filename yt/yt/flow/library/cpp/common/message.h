@@ -152,9 +152,23 @@ struct TInputMessage
     TInputMessage(TMessage&& message, TKey key);
 
     const TMessageMeta& GetMeta() const final;
+
+    //! Source of the message as derived by the receiver; null when the receiver did not attach one.
+    virtual std::optional<TSourceId> GetSourceId() const;
 };
 
 DEFINE_REFCOUNTED_TYPE(TInputMessage);
+
+//! Input message with its source attached; built only for consumers that deduplicate by frontiers.
+struct TSourcedInputMessage
+    : public TInputMessage
+{
+    TSourceId SourceId;
+
+    TSourcedInputMessage(TMessage&& message, TKey key, TSourceId sourceId);
+
+    std::optional<TSourceId> GetSourceId() const override;
+};
 
 void FormatValue(TStringBuilderBase* builder, const TInputMessageConstPtr& message, TStringBuf /*spec*/);
 
@@ -198,6 +212,9 @@ DEFINE_REFCOUNTED_TYPE(TOutputMessage);
 TMessageId GenerateOrderedMessageId(const TUniqueSeqNo& uniqueSeqNo, const TStreamId& streamId, const TStringBuf& offset);
 TMessageId GenerateOrderedMessageId(const TUniqueSeqNo& uniqueSeqNo, const TStreamId& streamId, const TStringBuf& offset, const TStringBuf& secondaryOffset);
 TMessageId GenerateInheritedMessageId(const TMessageId& sourceMessageId, const TStreamId& streamId, const TStringBuf& offset);
+
+//! Source of the partition of |computationId| that owns |sourceKey|; stable across recreations of the partition.
+TSourceId ComputeSourceId(const TComputationId& computationId, const TKey& sourceKey);
 
 ////////////////////////////////////////////////////////////////////////////////
 

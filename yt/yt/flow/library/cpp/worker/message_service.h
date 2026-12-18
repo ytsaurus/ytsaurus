@@ -10,6 +10,7 @@ namespace NYT::NFlow::NWorker {
 
 NRpc::IServicePtr CreateMessageService(
     IInputManagerPtr inputManager,
+    IJobDirectoryPtr jobDirectory,
     NRpc::IAuthenticatorPtr authenticator,
     TStreamSpecStoragePtr streamSpecStorage,
     IInvokerPtr invoker);

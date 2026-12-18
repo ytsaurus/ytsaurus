@@ -1,6 +1,12 @@
 #include "helpers.h"
 
+#include <yt/yt/flow/library/cpp/misc/load_throughput_throttler.h>
+
+#include <yt/yt/flow/library/cpp/tables/context.h>
+
 #include <yt/yt/core/test_framework/framework.h>
+
+#include <yt/yt/core/concurrency/throughput_throttler.h>
 
 #include <yt/yt/core/ypath/helpers.h>
 
@@ -14,6 +20,23 @@ using namespace NObjectClient;
 using namespace NYPath;
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TContextPtr CreateTablesContext(
+    const IClientPtr& client,
+    const TYPath& pipelinePath,
+    const NLogging::TLogger& logger)
+{
+    auto context = New<TContext>();
+    context->Client = client;
+    context->PipelinePath = pipelinePath;
+    context->LoadThroughputThrottler = New<TLoadThroughputThrottler>(
+        CreateNamedUnlimitedThroughputThrottler("test", NProfiling::TProfiler()),
+        logger,
+        NProfiling::TProfiler());
+    context->Logger = logger;
+    context->Profiler = NProfiling::TProfiler();
+    return context;
+}
 
 void CreatePipelineTable(
     const IClientPtr& client,

@@ -20,7 +20,9 @@ target_link_libraries(tables-tests-lib PUBLIC
   yutil
   yt-yt-client
   yt-core-test_framework
+  library-cpp-misc
   library-cpp-pipeline_tables
+  library-cpp-tables
 )
 
 target_sources(tables-tests-lib PRIVATE

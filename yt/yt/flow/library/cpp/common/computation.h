@@ -52,6 +52,8 @@ DEFINE_REFCOUNTED_TYPE(ITimerPageCatalogue);
 struct TComputationContextBase
 {
     TComputationSpecPtr ComputationSpec;
+    //! Input streams deduplicated by frontiers, see #TExtendedComputationSpec.
+    THashSet<TStreamId> FrontierDeduplicationInputStreamIds;
     bool FailureHandlerEnabled = false;
     EProgressMode ProgressMode = EProgressMode::Traverse;
     TFlowCoreTarget FlowCoreTarget;

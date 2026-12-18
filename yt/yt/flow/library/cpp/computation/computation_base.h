@@ -279,6 +279,9 @@ private:
     //! Whether messages with |distribute| = false remain available for watermark handling.
     const bool SupportsDistribute_;
     const EFailureHandlerMode FailureHandlerMode_;
+    //! Whether consumers may deduplicate the outputs by per-source frontiers, which requires
+    //! sequence-number id suffixes.
+    const bool FrontierDeduplicationAllowed_;
     TLineageAccumulator LineageAccumulator_;
     TTransformResult Result_;
 };
@@ -754,6 +757,7 @@ private:
     ISourcePtr CreateActiveSource();
     THashMap<TSinkId, ISinkPtr> CreateSinks();
     IInputStorePtr CreateInputStore();
+    NTables::IFrontierDeduplicationTablePtr CreateFrontierDeduplicationTable(TDynamicTableRequestSpecPtr tableRequest) const;
     ITimerStorePtr CreateTimerStore();
     IOutputStorePtr CreateOutputStore();
     THashMap<TStreamId, TKeyVisitorPtr> CreateKeyVisitors() const;

@@ -13,6 +13,8 @@
 #include <yt/yt/flow/library/cpp/common/spec.h>
 #include <yt/yt/flow/library/cpp/common/timestamp_statistics.h>
 
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
+
 #include <yt/yt/core/actions/cancelable_context.h>
 
 #include <yt/yt/core/concurrency/action_queue.h>
@@ -80,13 +82,10 @@ struct TTask
     // Collocated with Id so std::set comparisons read both fields from one cache line
     // instead of chasing through Message->AlignmentTimestamp.
     TSystemTimestamp AlignmentTimestamp = ZeroSystemTimestamp;
-    // Mutable: a duplicate from a dead source's successor overwrites SourceJobId and OnDistributed in
-    // place with the live successor's. Neither is part of the task key, so mutating them through a set
-    // iterator is safe.
-    mutable TJobId SourceJobId;
+    TJobId SourceJobId;
     TComputationId ComputationId;
     TOutputMessageConstPtr Message;
-    mutable TOnDistributedCallback OnDistributed;
+    TOnDistributedCallback OnDistributed;
     TTimestampStatisticsGuard TimestampStatisticsGuard;
     TInstant CreateTime;
 
@@ -148,9 +147,10 @@ class TMessageDistributorState
     : public TRefCounted
 {
 public:
-    explicit TMessageDistributorState(IJobDirectoryPtr jobDirectory);
+    explicit TMessageDistributorState(IJobDirectoryPtr jobDirectory, IStatusProfilerPtr statusProfiler = GetNullStatusProfiler());
 
     const IJobDirectoryPtr JobDirectory;
+    const IStatusProfilerPtr StatusProfiler;
     TAtomicIntrusivePtr<TPipelineSpec> PipelineSpec;
     TAtomicIntrusivePtr<TDynamicPipelineSpec> DynamicPipelineSpec;
     TAtomicIntrusivePtr<TMessageTransferingInfo> MessageTransferingInfo;
@@ -251,6 +251,17 @@ private:
         void ResetAccepted() noexcept;
     };
 
+    struct TLayoutMismatch
+    {
+        i64 Version = 0;
+        TInstant ObservedAt;
+        std::optional<i64> ReportedReceiverVersion;
+        IStatusErrorStatePtr Error;
+    };
+
+    //! Maps the TaskId of a replaced in-flight task to the key of its replacement.
+    using TTaskRekeys = absl::flat_hash_map<TTaskId, TTaskKey>;
+
 private:
     const TMessageDistributorStatePtr State_;
     const NProfiling::TSensorsOwner DistributorSensorsOwner_;
@@ -271,11 +282,15 @@ private:
     const TCancelableContextPtr CancelableContext_ = New<TCancelableContext>();
 
     std::optional<TGuid> ConnectionId_;
+    //! Set while a request is in flight; records the in-flight tasks replaced by a successor's copy.
+    TTaskRekeys* InFlightTaskRekeys_ = nullptr;
 
     NProfiling::TCounter PushMessagesTimeoutCounter_;
     THashMap<TStreamId, TWorkerConnectionPerStreamSensors> PerStreamSensors_;
 
     TInstant UpdateGaugesInstant_ = TInstant::Zero();
+
+    std::optional<TLayoutMismatch> LayoutMismatch_;
 
     YT_DECLARE_SPIN_LOCK(TSpinLock, SentTasksLock_);
     std::vector<std::deque<TRoutedTask>> SentTasks_;
@@ -298,6 +313,13 @@ private:
 
     // Return value: batch was full and successfully sent or not.
     bool DoRequest();
+
+    void UpdateLayoutMismatch(
+        i64 sourceVersion,
+        TInstant sourceObservedAt,
+        std::optional<i64> receiverVersion,
+        TInstant now);
+    void ClearLayoutMismatch();
 };
 
 DEFINE_REFCOUNTED_TYPE(TWorkerConnection);
@@ -311,7 +333,8 @@ public:
     TMessageDistributor(
         IJobDirectoryPtr jobDirectory,
         NRpc::IChannelFactoryPtr channelFactory,
-        TStreamSpecStoragePtr streamSpecStorage);
+        TStreamSpecStoragePtr streamSpecStorage,
+        IStatusProfilerPtr statusProfiler = GetNullStatusProfiler());
 
     void Initialize();
 
