@@ -43,6 +43,7 @@ SRCS(
     payload_converter.cpp
     payload_validation.cpp
     payload.cpp
+    pipeline_ui_link.cpp
     process_function.cpp
     process_function_graph.cpp
     public.cpp
@@ -93,6 +94,7 @@ PEERDIR(
     yt/yt/flow/library/cpp/common/worker/proto
     yt/yt/flow/library/cpp/misc
     yt/yt/core
+    yt/yt/core/http
     yt/yt/library/signature/common
     yt/yt/library/signature/validation
     yt/yt_proto/yt/flow/controller/proto
@@ -113,6 +115,7 @@ PEERDIR(
     library/cpp/containers/absl
     library/cpp/containers/insert_only_concurrent_cache
     library/cpp/string_utils/levenshtein_diff
+    library/cpp/string_utils/quote
 )
 
 IF (OPENSOURCE)

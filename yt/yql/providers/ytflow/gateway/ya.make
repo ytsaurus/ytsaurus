@@ -37,7 +37,6 @@ PEERDIR(
     yt/yt/flow/library/cpp/pipeline_helpers
     yt/yt/flow/library/cpp/pipeline_tables
     yt/yt/flow/library/cpp/common
-    yt/yt/flow/library/cpp/vanilla
 
 )
 

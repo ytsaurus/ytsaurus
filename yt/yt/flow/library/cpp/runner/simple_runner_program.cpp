@@ -5,7 +5,7 @@
 #include "public.h"
 #include "root_clients_cache.h"
 
-#include <yt/yt/flow/library/cpp/common/internal_urls.h>
+#include <yt/yt/flow/library/cpp/common/pipeline_ui_link.h>
 #include <yt/yt/flow/library/cpp/common/process_function_graph.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
@@ -19,7 +19,6 @@
 
 #include <yt/yt/core/concurrency/scheduler_api.h>
 #include <yt/yt/core/logging/log_manager.h>
-#include <yt/yt/core/net/address.h>
 
 #include <yt/yt/library/program/program.h>
 #include <yt/yt/library/program/program_config_mixin.h>
@@ -38,24 +37,23 @@ using namespace NLogging;
 
 namespace {
 
-// Prints the pipeline graph URL in the YT UI as a colored, framed banner so the user can quickly
-// open the running pipeline. Skipped when the cluster name cannot be inferred (e.g. a local
-// cluster) or the UI prefix is not configured (open-source build).
+// The pipeline is already running. A missing UI address must not interrupt the wait for it.
 void PrintPipelineUiUrl(const std::string& clusterUrl, const NYPath::TYPath& path)
 {
-    const std::string_view ytUrlPrefix = NInternalUrls::YtUrlPrefix;
-    auto clusterName = NNet::InferYTClusterFromClusterUrl(clusterUrl);
-    if (ytUrlPrefix.empty() || !clusterName || clusterName->empty()) {
+    auto link = BuildPipelineUiGraphLink(clusterUrl, path);
+    if (!link) {
         return;
     }
-
-    auto url = Format("%v%v/flows/graph?path=%v", ytUrlPrefix, *clusterName, path);
+    auto url = BuildAbsoluteFlowUiUrl(*link);
+    if (!url) {
+        return;
+    }
 
     const auto& colors = NColorizer::StdErr();
     static constexpr TStringBuf frame = "========================================================================";
     Cerr << '\n'
          << frame << '\n'
-         << colors.LightGreenColor() << "  Pipeline UI: " << url << colors.OldColor() << '\n'
+         << colors.LightGreenColor() << "  Pipeline UI: " << *url << colors.OldColor() << '\n'
          << frame << Endl;
 }
 

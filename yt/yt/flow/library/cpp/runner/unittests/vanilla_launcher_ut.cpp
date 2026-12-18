@@ -10,7 +10,6 @@
 
 #include <yt/yt/flow/library/cpp/misc/testing/env_guard.h>
 
-#include <yt/yt/flow/library/cpp/vanilla/pipeline_ui_link_provider.h>
 #include <yt/yt/flow/library/cpp/vanilla/spec.h>
 
 #include <yt/yt/core/test_framework/framework.h>
@@ -31,7 +30,6 @@
 #include <yt/yt/core/logging/config.h>
 
 #include <yt/yt/core/misc/collection_helpers.h>
-#include <yt/yt/core/misc/finally.h>
 
 #include <yt/yt/core/yson/string.h>
 
@@ -538,16 +536,12 @@ TEST(TFlowVanillaOperationSpecTest, LinksThePipelineGraphAndKeepsTheCallerDescri
     })"))
         ->AsMap();
     auto callerDescriptionSnapshot = CloneNode(callerDescription);
-    auto restoreProvider = Finally([provider = GetPipelineUiLinkProvider()] {
-        SetPipelineUiLinkProvider(provider);
-    });
-    std::vector<std::pair<std::string, NYPath::TYPath>> linkRequests;
-    SetPipelineUiLinkProvider([&] (const std::string& pipelineCluster, const NYPath::TYPath& pipelinePath) {
-        linkRequests.emplace_back(pipelineCluster, pipelinePath);
-        return TPipelineUiLink{.Href = "https://ui.example.com/graph", .Cluster = "pipeline-label"};
-    });
+
     TFlowVanillaOptions options;
-    options.NodeConfig = BuildDefaultVanillaNodeConfig(MakePipelinePath(), std::nullopt, std::nullopt);
+    options.NodeConfig = BuildDefaultVanillaNodeConfig(
+        MakePipelinePath(),
+        /*proxyRole*/ std::nullopt,
+        /*portCount*/ std::nullopt);
     options.RuntimeCluster = "runtime-cluster";
     options.Alias = "*flow-alias";
     options.Title = "Flow title";
@@ -556,9 +550,14 @@ TEST(TFlowVanillaOperationSpecTest, LinksThePipelineGraphAndKeepsTheCallerDescri
     auto expectedDescription = CloneNode(callerDescription)->AsMap();
     expectedDescription->AddChild(
         "Flow UI",
-        ConvertToNode(TYsonStringBuf(R"yson(<_type_tag=url>{href="https://ui.example.com/graph";text="pipeline-label://tmp/pipeline";title="Open pipeline graph"})yson")));
+        ConvertToNode(TYsonStringBuf(R"yson(<_type_tag=url>{
+            href="/pipeline-cluster/flows/graph?path=%2F%2Ftmp%2Fpipeline";
+            text="pipeline-cluster://tmp/pipeline";
+            title="Open pipeline graph";
+        })yson")));
+
     for (int launch = 0; launch < 2; ++launch) {
-        auto spec = NDetail::BuildFlowVanillaOperationSpec(options, {});
+        auto spec = NDetail::BuildFlowVanillaOperationSpec(options, /*tasks*/ {});
 
         EXPECT_TRUE(AreNodesEqual(spec->GetChildOrThrow("description"), expectedDescription))
             << ConvertToYsonString(spec->GetChildOrThrow("description"), EYsonFormat::Text).ToString();
@@ -566,7 +565,6 @@ TEST(TFlowVanillaOperationSpecTest, LinksThePipelineGraphAndKeepsTheCallerDescri
         EXPECT_EQ(spec->GetChildValueOrThrow<std::string>("title"), "Flow title");
         EXPECT_FALSE(spec->GetChildOrThrow("annotations")->AsMap()->FindChild("description"));
     }
-    EXPECT_EQ(linkRequests, (std::vector<std::pair<std::string, NYPath::TYPath>>(2, {"pipeline-cluster", "//tmp/pipeline"})));
     EXPECT_TRUE(AreNodesEqual(callerDescription, callerDescriptionSnapshot));
     EXPECT_FALSE(callerDescription->GetParent());
 }

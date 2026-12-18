@@ -1,4 +1,5 @@
-#include <yt/yt/flow/library/cpp/vanilla/pipeline_ui_link_provider.h>
+#include <yt/yt/flow/library/cpp/misc/testing/env_guard.h>
+
 #include <yt/yt/flow/library/cpp/vanilla/spec.h>
 
 #include <yt/yt/client/security_client/acl.h>
@@ -11,12 +12,11 @@
 #include <yt/yt/core/ytree/node.h>
 #include <yt/yt/core/ytree/ypath_client.h>
 
-#include <util/system/env.h>
-
 namespace NYT::NFlow {
 namespace {
 
 using namespace NSecurityClient;
+using namespace NTesting;
 using namespace NYson;
 using namespace NYTree;
 
@@ -167,7 +167,7 @@ TEST(TVanillaSpecTest, NeverEmitsAcoOrDefaultAccessControls)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-constexpr TStringBuf PipelineProxy = "flow-proxy.example.com:8080";
+constexpr TStringBuf PipelineProxy = "https://example.yt.yandex.net/flow_role";
 constexpr TStringBuf UnrecognizedProxy = "localhost:8000";
 
 IMapNodePtr ParseMap(TStringBuf yson)
@@ -200,27 +200,14 @@ TVanillaSpec MakeTypicalSpec()
     return spec;
 }
 
-std::optional<TPipelineUiLink> GetExamplePipelineUiLink(const std::string& pipelineCluster, const NYPath::TYPath& pipelinePath)
-{
-    if (pipelineCluster != PipelineProxy) {
-        return std::nullopt;
-    }
-    return TPipelineUiLink{
-        .Href = "https://ui.example.com/graph?pipeline=" + pipelinePath,
-        .Cluster = "example",
-    };
-}
-
 INodePtr BuildGeneratedLink(TStringBuf href, TStringBuf text)
 {
     return ConvertToNode(TYsonString(Format("<_type_tag=url>{href=%Qv;text=%Qv;title=\"Open pipeline graph\"}", href, text)));
 }
 
-INodePtr BuildExampleLink(TStringBuf pipelinePath)
+INodePtr BuildExampleLink()
 {
-    return BuildGeneratedLink(
-        Format("https://ui.example.com/graph?pipeline=%v", pipelinePath),
-        Format("example:%v", pipelinePath));
+    return BuildGeneratedLink("/example/flows/graph?path=%2F%2Fhome%2Fpipeline", "example://home/pipeline");
 }
 
 IMapNodePtr WithoutDescription(const IMapNodePtr& operationSpec)
@@ -230,26 +217,29 @@ IMapNodePtr WithoutDescription(const IMapNodePtr& operationSpec)
     return copy;
 }
 
-class TFlowPipelineUiLinkTest
-    : public ::testing::Test
+TEST(TFlowPipelineUiLinkTest, LinksTheOperationDescriptionWithoutConfiguration)
 {
-protected:
-    void SetUp() override
-    {
-        SetPipelineUiLinkProvider(GetExamplePipelineUiLink);
-    }
+    TEnvGuard guard("YT_FLOW_UI_BASE_URL");
+    TVanillaSpec spec;
+    spec.Description = ConvertToNode(TYsonStringBuf("{custom=1}"))->AsMap();
 
-    void TearDown() override
-    {
-        SetPipelineUiLinkProvider(InstalledProvider_);
-    }
+    auto linkedSpec = WithFlowPipelineUiLink(BuildVanillaOperationSpec(spec), "https://kolmogorov.yt.yandex.net/flow_role", "//home/pipeline");
 
-private:
-    const TPipelineUiLinkProvider InstalledProvider_ = GetPipelineUiLinkProvider();
-};
+    auto expectedDescription = ConvertToNode(TYsonStringBuf(R"yson({
+        custom=1;
+        "Flow UI"=<_type_tag=url>{
+            href="/kolmogorov/flows/graph?path=%2F%2Fhome%2Fpipeline";
+            text="kolmogorov://home/pipeline";
+            title="Open pipeline graph";
+        };
+    })yson"));
+    EXPECT_TRUE(AreNodesEqual(linkedSpec->GetChildOrThrow("description"), expectedDescription))
+        << ConvertToYsonString(linkedSpec->GetChildOrThrow("description"), EYsonFormat::Text).ToString();
+}
 
-TEST_F(TFlowPipelineUiLinkTest, AddsLabeledGraphLinkToDescription)
+TEST(TFlowPipelineUiLinkTest, AddsRelativeLinkEvenWithConfiguredBaseUrl)
 {
+    TEnvGuard guard("YT_FLOW_UI_BASE_URL", "https://ui.example.com/yt/");
     auto operationSpec = BuildVanillaOperationSpec(MakeTypicalSpec());
 
     auto linkedSpec = WithFlowPipelineUiLink(operationSpec, std::string(PipelineProxy), "//home/pipeline");
@@ -262,7 +252,7 @@ TEST_F(TFlowPipelineUiLinkTest, AddsLabeledGraphLinkToDescription)
     ASSERT_EQ(link->GetType(), ENodeType::Map);
     EXPECT_EQ(link->AsMap()->GetChildCount(), 3);
     EXPECT_EQ(link->AsMap()->GetChildOrThrow("href")->GetType(), ENodeType::String);
-    EXPECT_EQ(link->AsMap()->GetChildValueOrThrow<std::string>("href"), "https://ui.example.com/graph?pipeline=//home/pipeline");
+    EXPECT_EQ(link->AsMap()->GetChildValueOrThrow<std::string>("href"), "/example/flows/graph?path=%2F%2Fhome%2Fpipeline");
     EXPECT_EQ(link->AsMap()->GetChildOrThrow("text")->GetType(), ENodeType::String);
     EXPECT_EQ(link->AsMap()->GetChildValueOrThrow<std::string>("text"), "example://home/pipeline");
     EXPECT_EQ(link->AsMap()->GetChildOrThrow("title")->GetType(), ENodeType::String);
@@ -271,21 +261,7 @@ TEST_F(TFlowPipelineUiLinkTest, AddsLabeledGraphLinkToDescription)
     EXPECT_FALSE(operationSpec->FindChild("description"));
 }
 
-TEST_F(TFlowPipelineUiLinkTest, PassesTheOriginalPipelineIdentityToTheProvider)
-{
-    std::vector<std::pair<std::string, NYPath::TYPath>> requests;
-    SetPipelineUiLinkProvider([&] (const std::string& pipelineCluster, const NYPath::TYPath& pipelinePath) {
-        requests.emplace_back(pipelineCluster, pipelinePath);
-        return GetExamplePipelineUiLink(std::string(PipelineProxy), pipelinePath);
-    });
-
-    auto linkedSpec = WithFlowPipelineUiLink(BuildVanillaOperationSpec(TVanillaSpec()), "https://proxy.example.com/flow_role", "//home/a b");
-
-    EXPECT_EQ(requests, (std::vector<std::pair<std::string, NYPath::TYPath>>{{"https://proxy.example.com/flow_role", "//home/a b"}}));
-    EXPECT_TRUE(AreNodesEqual(linkedSpec->GetChildOrThrow("description")->AsMap()->GetChildOrThrow("Flow UI"), BuildExampleLink("//home/a b")));
-}
-
-TEST_F(TFlowPipelineUiLinkTest, ReplacesReservedEntryAndKeepsTheRestOfCallerDescription)
+TEST(TFlowPipelineUiLinkTest, ReplacesReservedEntryAndKeepsTheRestOfCallerDescription)
 {
     auto callerDescription = ParseMap(R"yson(<owner="caller">{
         flow_ui="kept";
@@ -304,7 +280,7 @@ TEST_F(TFlowPipelineUiLinkTest, ReplacesReservedEntryAndKeepsTheRestOfCallerDesc
 
     auto expectedDescription = CloneNode(callerDescription)->AsMap();
     expectedDescription->RemoveChild("Flow UI");
-    expectedDescription->AddChild("Flow UI", BuildExampleLink("//home/pipeline"));
+    expectedDescription->AddChild("Flow UI", BuildExampleLink());
     EXPECT_TRUE(AreNodesEqual(linkedSpec->GetChildOrThrow("description"), expectedDescription))
         << ConvertToYsonString(linkedSpec->GetChildOrThrow("description"), EYsonFormat::Text).ToString();
     EXPECT_TRUE(AreNodesEqual(operationSpec, operationSpecSnapshot));
@@ -312,7 +288,7 @@ TEST_F(TFlowPipelineUiLinkTest, ReplacesReservedEntryAndKeepsTheRestOfCallerDesc
     EXPECT_FALSE(callerDescription->GetParent());
 }
 
-TEST_F(TFlowPipelineUiLinkTest, IsIdempotent)
+TEST(TFlowPipelineUiLinkTest, IsIdempotent)
 {
     auto operationSpec = MakeDescribedSpec("{custom=1}");
 
@@ -322,16 +298,16 @@ TEST_F(TFlowPipelineUiLinkTest, IsIdempotent)
     EXPECT_TRUE(AreNodesEqual(linkedOnce, linkedTwice));
 }
 
-TEST_F(TFlowPipelineUiLinkTest, RefreshesStaleGeneratedLink)
+TEST(TFlowPipelineUiLinkTest, RefreshesStaleGeneratedLink)
 {
     for (const auto& staleLink : {
             BuildGeneratedLink("https://ui.example.com/graph?pipeline=//home/old", "other://home/old"),
-            BuildExampleLink("//home/old"),
+            BuildGeneratedLink("/example/flows/graph?path=%2F%2Fhome%2Fold", "example://home/old"),
          }) {
         auto operationSpec = MakeDescribedSpec("{custom=1}");
         operationSpec->GetChildOrThrow("description")->AsMap()->AddChild("Flow UI", CloneNode(staleLink));
         auto expectedDescription = ParseMap("{custom=1}");
-        expectedDescription->AddChild("Flow UI", BuildExampleLink("//home/pipeline"));
+        expectedDescription->AddChild("Flow UI", BuildExampleLink());
 
         auto linkedSpec = WithFlowPipelineUiLink(operationSpec, std::string(PipelineProxy), "//home/pipeline");
 
@@ -341,11 +317,11 @@ TEST_F(TFlowPipelineUiLinkTest, RefreshesStaleGeneratedLink)
     }
 }
 
-TEST_F(TFlowPipelineUiLinkTest, AddsGeneratedLinkBesideCallerLinkToTheSamePipeline)
+TEST(TFlowPipelineUiLinkTest, AddsGeneratedLinkBesideCallerLinkToTheSamePipeline)
 {
-    auto operationSpec = MakeDescribedSpec(R"yson({caller_graph=<_type_tag=url>"https://ui.example.com/graph?pipeline=//home/pipeline"})yson");
+    auto operationSpec = MakeDescribedSpec(R"yson({caller_graph=<_type_tag=url>"/example/flows/graph?path=%2F%2Fhome%2Fpipeline"})yson");
     auto expectedDescription = CloneNode(operationSpec->GetChildOrThrow("description"))->AsMap();
-    expectedDescription->AddChild("Flow UI", BuildExampleLink("//home/pipeline"));
+    expectedDescription->AddChild("Flow UI", BuildExampleLink());
 
     auto linkedOnce = WithFlowPipelineUiLink(operationSpec, std::string(PipelineProxy), "//home/pipeline");
     auto linkedTwice = WithFlowPipelineUiLink(linkedOnce, std::string(PipelineProxy), "//home/pipeline");
@@ -355,18 +331,18 @@ TEST_F(TFlowPipelineUiLinkTest, AddsGeneratedLinkBesideCallerLinkToTheSamePipeli
     EXPECT_TRUE(AreNodesEqual(linkedTwice, linkedOnce));
 }
 
-TEST_F(TFlowPipelineUiLinkTest, ChangesNothingButTheDescription)
+TEST(TFlowPipelineUiLinkTest, ChangesNothingButTheDescription)
 {
     auto operationSpec = BuildVanillaOperationSpec(MakeTypicalSpec());
     operationSpec->AddChild("secure_vault", ParseMap("{YT_TOKEN=token}"));
 
     auto linkedSpec = WithFlowPipelineUiLink(operationSpec, std::string(PipelineProxy), "//home/pipeline");
 
-    EXPECT_TRUE(AreNodesEqual(linkedSpec->GetChildOrThrow("description")->AsMap()->GetChildOrThrow("Flow UI"), BuildExampleLink("//home/pipeline")));
+    EXPECT_TRUE(AreNodesEqual(linkedSpec->GetChildOrThrow("description")->AsMap()->GetChildOrThrow("Flow UI"), BuildExampleLink()));
     EXPECT_TRUE(AreNodesEqual(WithoutDescription(linkedSpec), operationSpec));
 }
 
-TEST_F(TFlowPipelineUiLinkTest, OmitsLinkWhenTheProviderHasNone)
+TEST(TFlowPipelineUiLinkTest, OmitsLinkForUnknownCluster)
 {
     auto operationSpec = BuildVanillaOperationSpec(MakeTypicalSpec());
 
@@ -376,10 +352,10 @@ TEST_F(TFlowPipelineUiLinkTest, OmitsLinkWhenTheProviderHasNone)
     EXPECT_TRUE(AreNodesEqual(linkedSpec, operationSpec));
 }
 
-TEST_F(TFlowPipelineUiLinkTest, DropsReservedEntryWhenTheProviderHasNoLink)
+TEST(TFlowPipelineUiLinkTest, DropsReservedEntryForUnknownCluster)
 {
     for (const auto& reservedEntry : {
-            BuildExampleLink("//home/old"),
+            BuildGeneratedLink("/example/flows/graph?path=%2F%2Fhome%2Fold", "example://home/old"),
             ConvertToNode("caller"),
          }) {
         auto operationSpec = MakeDescribedSpec(R"yson({custom=1;"Flow UI (2)"=kept})yson");
@@ -395,60 +371,8 @@ TEST_F(TFlowPipelineUiLinkTest, DropsReservedEntryWhenTheProviderHasNoLink)
     }
 }
 
-TEST_F(TFlowPipelineUiLinkTest, LeavesSpecUntouchedWhenTheProviderThrows)
-{
-    SetPipelineUiLinkProvider([] (const std::string&, const NYPath::TYPath&) -> std::optional<TPipelineUiLink> {
-        THROW_ERROR_EXCEPTION("Provider failure");
-    });
-    auto operationSpec = MakeDescribedSpec(R"yson({custom=1;"Flow UI"="caller"})yson");
-    auto operationSpecSnapshot = CloneNode(operationSpec);
-
-    auto linkedSpec = WithFlowPipelineUiLink(operationSpec, std::string(PipelineProxy), "//home/pipeline");
-
-    EXPECT_TRUE(AreNodesEqual(linkedSpec, operationSpecSnapshot));
-}
-
-TEST_F(TFlowPipelineUiLinkTest, LeavesSpecUntouchedWithoutProvider)
-{
-    SetPipelineUiLinkProvider({});
-    for (const auto& operationSpec : {
-            BuildVanillaOperationSpec(MakeTypicalSpec()),
-            MakeDescribedSpec(R"yson({custom=1;"Flow UI"="caller"})yson"),
-         }) {
-        auto operationSpecSnapshot = CloneNode(operationSpec);
-
-        auto linkedSpec = WithFlowPipelineUiLink(operationSpec, std::string(PipelineProxy), "//home/pipeline");
-
-        EXPECT_TRUE(AreNodesEqual(linkedSpec, operationSpecSnapshot));
-    }
-}
-
-TEST_F(TFlowPipelineUiLinkTest, KeepsTheStateOfTheInstalledProviderAcrossCalls)
-{
-    SetPipelineUiLinkProvider([callCount = 0] (const std::string&, const NYPath::TYPath&) mutable {
-        ++callCount;
-        return std::optional(TPipelineUiLink{
-            .Href = "https://ui.example.com/call/" + std::to_string(callCount),
-            .Cluster = "example",
-        });
-    });
-    auto operationSpec = BuildVanillaOperationSpec(MakeTypicalSpec());
-    auto operationSpecSnapshot = CloneNode(operationSpec);
-    auto getHref = [] (const IMapNodePtr& linkedSpec) {
-        return GetNodeByYPath(linkedSpec, "/description/Flow UI/href")->GetValue<std::string>();
-    };
-
-    auto firstLinkedSpec = WithFlowPipelineUiLink(operationSpec, std::string(PipelineProxy), "//home/pipeline");
-    auto secondLinkedSpec = WithFlowPipelineUiLink(operationSpec, std::string(PipelineProxy), "//home/pipeline");
-
-    EXPECT_EQ(getHref(firstLinkedSpec), "https://ui.example.com/call/1");
-    EXPECT_EQ(getHref(secondLinkedSpec), "https://ui.example.com/call/2");
-    EXPECT_TRUE(AreNodesEqual(operationSpec, operationSpecSnapshot));
-}
-
 class TFlowPipelineUiLinkUnsupportedDescriptionTest
-    : public TFlowPipelineUiLinkTest
-    , public ::testing::WithParamInterface<const char*>
+    : public ::testing::TestWithParam<const char*>
 { };
 
 TEST_P(TFlowPipelineUiLinkUnsupportedDescriptionTest, LeavesSpecUntouched)
@@ -473,133 +397,7 @@ INSTANTIATE_TEST_SUITE_P(
         "42",
         "<_type_tag=url>{href=\"https://example.com\";text=\"Docs\"}"));
 
-class TFlowUiBaseUrlTest
-    : public TFlowPipelineUiLinkTest
-{
-protected:
-    void SetUp() override
-    {
-        TFlowPipelineUiLinkTest::SetUp();
-        UnsetEnv(TString(FlowUiBaseUrlEnvName));
-    }
-
-    void TearDown() override
-    {
-        if (InitialUiBaseUrl_) {
-            SetEnv(TString(FlowUiBaseUrlEnvName), *InitialUiBaseUrl_);
-        } else {
-            UnsetEnv(TString(FlowUiBaseUrlEnvName));
-        }
-        TFlowPipelineUiLinkTest::TearDown();
-    }
-
-    static void SetUiBaseUrl(TStringBuf uiBaseUrl)
-    {
-        SetEnv(TString(FlowUiBaseUrlEnvName), TString(uiBaseUrl));
-    }
-
-    static INodePtr FindFlowUiEntry(const IMapNodePtr& operationSpec)
-    {
-        auto description = operationSpec->FindChild("description");
-        return description ? description->AsMap()->FindChild("Flow UI") : nullptr;
-    }
-
-private:
-    const TMaybe<TString> InitialUiBaseUrl_ = TryGetEnv(TString(FlowUiBaseUrlEnvName));
-};
-
-TEST_F(TFlowUiBaseUrlTest, OverridesTheInstalledProvider)
-{
-    for (const auto& [uiBaseUrl, hrefPrefix] : std::vector<std::pair<TStringBuf, TStringBuf>>{
-            {"https://ui.example.com", "https://ui.example.com"},
-            {"https://ui.example.com/", "https://ui.example.com"},
-            {"HTTPS://ui.example.com:8443/yt/ui/", "HTTPS://ui.example.com:8443/yt/ui"},
-            {"http://10.0.0.1/yt", "http://10.0.0.1/yt"},
-            {"/yt-ui", "/yt-ui"},
-            {"/", ""},
-         }) {
-        SetUiBaseUrl(uiBaseUrl);
-        auto operationSpec = MakeDescribedSpec("{custom=1}");
-        auto expectedDescription = ParseMap("{custom=1}");
-        expectedDescription->AddChild("Flow UI", BuildGeneratedLink(Format("%v/remote_0/flows/graph?path=%%2F%%2Fhome%%2Fa%%20b", hrefPrefix), "remote_0://home/a b"));
-
-        auto linkedSpec = WithFlowPipelineUiLink(operationSpec, "remote_0", "//home/a b");
-
-        EXPECT_TRUE(AreNodesEqual(linkedSpec->GetChildOrThrow("description"), expectedDescription))
-            << uiBaseUrl << " " << ConvertToYsonString(linkedSpec->GetChildOrThrow("description"), EYsonFormat::Text).ToString();
-    }
-}
-
-TEST_F(TFlowUiBaseUrlTest, LinksWithoutAnInstalledProvider)
-{
-    SetPipelineUiLinkProvider({});
-    SetUiBaseUrl("https://ui.example.com");
-
-    auto linkedSpec = WithFlowPipelineUiLink(BuildVanillaOperationSpec(TVanillaSpec()), "https://kolmogorov.yt.yandex.net/flow_role", "//home/pipeline");
-
-    EXPECT_TRUE(AreNodesEqual(
-        FindFlowUiEntry(linkedSpec),
-        BuildGeneratedLink("https://ui.example.com/kolmogorov/flows/graph?path=%2F%2Fhome%2Fpipeline", "kolmogorov://home/pipeline")));
-}
-
-TEST_F(TFlowUiBaseUrlTest, EmptyValueDisablesTheLinkAndDropsOnlyTheReservedEntry)
-{
-    SetUiBaseUrl("");
-    auto operationSpec = MakeDescribedSpec(R"yson({custom=1;"Flow UI (2)"=kept;"Flow UI"="caller"})yson");
-
-    auto linkedSpec = WithFlowPipelineUiLink(operationSpec, std::string(PipelineProxy), "//home/pipeline");
-
-    EXPECT_TRUE(AreNodesEqual(linkedSpec->GetChildOrThrow("description"), ParseMap(R"yson({custom=1;"Flow UI (2)"=kept})yson")))
-        << ConvertToYsonString(linkedSpec->GetChildOrThrow("description"), EYsonFormat::Text).ToString();
-    auto undescribedSpec = BuildVanillaOperationSpec(MakeTypicalSpec());
-    EXPECT_TRUE(AreNodesEqual(WithFlowPipelineUiLink(undescribedSpec, std::string(PipelineProxy), "//home/pipeline"), undescribedSpec));
-}
-
-TEST_F(TFlowUiBaseUrlTest, UnsafeValueDisablesTheLink)
-{
-    for (const auto* uiBaseUrl : {
-            "ui.example.com",
-            "//ui.example.com",
-            "ftp://ui.example.com",
-            "javascript:alert(1)",
-            "https://",
-            "https://user:password@ui.example.com",
-            "https://ui.example.com/?tab=flows",
-            "https://ui.example.com/#flows",
-            "https://ui.example.com\\yt",
-            "/yt\\ui",
-            "https://ui.example.com/y t",
-            "https://ui.example.com/yt\n",
-            "https://ui.example.com:port",
-            "/yt\x7f",
-            "/yt\xd1\x82",
-         }) {
-        SetUiBaseUrl(uiBaseUrl);
-        auto operationSpec = MakeDescribedSpec(R"yson({custom=1;"Flow UI"="caller"})yson");
-
-        auto linkedSpec = WithFlowPipelineUiLink(operationSpec, "remote_0", "//home/pipeline");
-
-        EXPECT_TRUE(AreNodesEqual(linkedSpec->GetChildOrThrow("description"), ParseMap("{custom=1}")))
-            << uiBaseUrl << " " << ConvertToYsonString(linkedSpec->GetChildOrThrow("description"), EYsonFormat::Text).ToString();
-    }
-}
-
-TEST_F(TFlowUiBaseUrlTest, HasNoLinkForUnrecognizedPipelineIdentity)
-{
-    SetUiBaseUrl("https://ui.example.com");
-    for (const auto& [cluster, path] : std::vector<std::pair<std::string, NYPath::TYPath>>{
-            {"", "//home/pipeline"},
-            {"remote_0", ""},
-            {std::string(UnrecognizedProxy), "//home/pipeline"},
-            {"https://example.com/flow_role", "//home/pipeline"},
-            {"kolmo gorov", "//home/pipeline"},
-            {"kolmo%gorov", "//home/pipeline"},
-         }) {
-        auto linkedSpec = WithFlowPipelineUiLink(BuildVanillaOperationSpec(MakeTypicalSpec()), cluster, path);
-
-        EXPECT_FALSE(FindFlowUiEntry(linkedSpec)) << cluster << " " << path;
-    }
-}
+////////////////////////////////////////////////////////////////////////////////
 
 } // namespace
 } // namespace NYT::NFlow
