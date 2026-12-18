@@ -38,7 +38,7 @@
 
 #include <yt/yt/ytlib/distributed_throttler/distributed_throttler.h>
 
-#include <yt/yt/ytlib/sequoia_client/client.h>
+#include <yt/yt/ytlib/sequoia_client/client_cache.h>
 #include <yt/yt/ytlib/sequoia_client/connection.h>
 #include <yt/yt/ytlib/sequoia_client/public.h>
 #include <yt/yt/ytlib/sequoia_client/sequoia_reign.h>
@@ -72,7 +72,6 @@
 
 #include <yt/yt/core/net/local_address.h>
 
-#include <yt/yt/core/rpc/authentication_identity.h>
 #include <yt/yt/core/rpc/caching_channel_factory.h>
 #include <yt/yt/core/rpc/local_channel.h>
 #include <yt/yt/core/rpc/server.h>
@@ -83,7 +82,7 @@
 #include <yt/yt/core/ytree/virtual.h>
 
 #include <yt/yt/core/misc/configurable_singleton_def.h>
-#include <yt/yt/core/misc/sync_cache.h>
+#include <yt/yt/core/misc/cache_config.h>
 
 namespace NYT::NCypressProxy {
 
@@ -103,61 +102,6 @@ using namespace NYTree;
 ////////////////////////////////////////////////////////////////////////////////
 
 constinit const auto Logger = CypressProxyLogger;
-
-////////////////////////////////////////////////////////////////////////////////
-
-namespace {
-
-class TCachedSequoiaClient
-    : public TSyncCacheValueBase<NRpc::TAuthenticationIdentity, TCachedSequoiaClient>
-{
-public:
-    TCachedSequoiaClient(
-        const NRpc::TAuthenticationIdentity& identity,
-        ISequoiaClientPtr client)
-        : TSyncCacheValueBase(identity)
-        , Client_(std::move(client))
-    { }
-
-    ~TCachedSequoiaClient()
-    {
-        if (InvalidatedCallback_) {
-            Client_->UnsubscribeInvalidated(InvalidatedCallback_);
-        }
-    }
-
-    const ISequoiaClientPtr& GetClient() const
-    {
-        return Client_;
-    }
-
-    void SubscribeInvalidated(TCallback<void()> callback)
-    {
-        InvalidatedCallback_ = std::move(callback);
-        Client_->SubscribeInvalidated(InvalidatedCallback_);
-    }
-
-private:
-    const ISequoiaClientPtr Client_;
-    TCallback<void()> InvalidatedCallback_;
-};
-
-////////////////////////////////////////////////////////////////////////////////
-
-DECLARE_REFCOUNTED_CLASS(TSequoiaClientCache)
-
-class TSequoiaClientCache
-    : public TSyncSlruCacheBase<NRpc::TAuthenticationIdentity, TCachedSequoiaClient>
-{
-public:
-    explicit TSequoiaClientCache(TSlruCacheConfigPtr config)
-        : TSyncSlruCacheBase(std::move(config))
-    { }
-};
-
-DEFINE_REFCOUNTED_TYPE(TSequoiaClientCache)
-
-} // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -233,34 +177,9 @@ public:
         return NativeConnection_->IsSequoiaConfigured();
     }
 
-    const ISequoiaConnectionPtr& GetSequoiaConnection() const override
+    ISequoiaClientCachePtr GetSequoiaClientCache() const override
     {
-        return NativeConnection_->GetSequoiaConnection();
-    }
-
-    ISequoiaClientPtr GetOrCreateSequoiaClient(const NRpc::TAuthenticationIdentity& identity) override
-    {
-        auto cache = SequoiaClientCache_.Acquire();
-        if (auto entry = cache->Find(identity)) {
-            return entry->GetClient();
-        }
-
-        auto client = GetSequoiaConnection()->CreateClient(identity);
-        auto cachedClient = New<TCachedSequoiaClient>(identity, std::move(client));
-        if (cache->TryInsert(cachedClient, &cachedClient)) {
-            cachedClient->SubscribeInvalidated(BIND_NO_PROPAGATE([
-                weakCache = MakeWeak(cache),
-                weakEntry = MakeWeak(cachedClient)
-            ] {
-                auto cache = weakCache.Lock();
-                auto entry = weakEntry.Lock();
-                if (cache && entry) {
-                    cache->TryRemove(entry);
-                }
-            }));
-        }
-
-        return cachedClient->GetClient();
+        return SequoiaClientCache_.Acquire();
     }
 
     NApi::IClientPtr GetRootClient() const override
@@ -324,7 +243,7 @@ private:
     NApi::NNative::IClientPtr NativeRootClient_;
     NRpc::IAuthenticatorPtr NativeAuthenticator_;
 
-    TAtomicIntrusivePtr<TSequoiaClientCache> SequoiaClientCache_;
+    TAtomicIntrusivePtr<ISequoiaClientCache> SequoiaClientCache_;
 
     ISequoiaResponseKeeperPtr ResponseKeeper_;
 
@@ -351,7 +270,9 @@ private:
     {
         // NB: Sequoia config is optional: it may remain null in connection config but
         // dummy Sequoia connection is still created.
-        auto cache = New<TSequoiaClientCache>(config ? config->ClientCache : New<TSlruCacheConfig>());
+        auto cache = CreateSequoiaClientCache(
+            config ? config->ClientCache : New<TSlruCacheConfig>(),
+            NativeConnection_->GetSequoiaConnection());
         SequoiaClientCache_.Store(std::move(cache));
     }
 
@@ -381,7 +302,7 @@ private:
             Config_->ClusterConnection,
             connectionOptions);
 
-        GetSequoiaConnection()->SubscribeOnReconfigured(BIND_NO_PROPAGATE(
+        NativeConnection_->GetSequoiaConnection()->SubscribeOnReconfigured(BIND_NO_PROPAGATE(
             &TBootstrap::OnSequoiaConnectionReconfigured,
             MakeWeak(this)));
         OnSequoiaConnectionReconfigured(NativeConnection_->GetConfig()->SequoiaConnection);
@@ -447,7 +368,7 @@ private:
                 BIND_NO_PROPAGATE([this, weakThis = MakeWeak(this)] (NYson::IYsonConsumer* consumer) {
                     if (auto strongThis = weakThis.Lock()) {
                         BuildYsonFluently(consumer)
-                            .Value(GetSequoiaConnection()->GetLastReconfigurationTime());
+                            .Value(NativeConnection_->GetSequoiaConnection()->GetLastReconfigurationTime());
                     } else {
                         consumer->OnEntity();
                     }

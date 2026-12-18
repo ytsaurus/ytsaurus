@@ -61,7 +61,6 @@
 #include <yt/yt/ytlib/cypress_client/cypress_ypath_proxy.h>
 #include <yt/yt/ytlib/cypress_client/rpc_helpers.h>
 
-#include <yt/yt/ytlib/sequoia_client/connection.h>
 #include <yt/yt/ytlib/sequoia_client/client.h>
 #include <yt/yt/ytlib/sequoia_client/transaction.h>
 
@@ -2346,8 +2345,7 @@ void TObjectManager::HydraPrepareDestroyObjects(
 TFuture<void> TObjectManager::DestroySequoiaObjects(std::unique_ptr<NProto::TReqDestroyObjects> request)
 {
     return Bootstrap_
-        ->GetSequoiaConnection()
-        ->CreateClient(GetRootAuthenticationIdentity())
+        ->GetRootSequoiaClient()
         ->StartTransaction(
             ESequoiaTransactionType::ObjectDestruction,
             /*options*/ {},

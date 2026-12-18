@@ -24,7 +24,6 @@
 #include <yt/yt/ytlib/transaction_client/action.h>
 #include <yt/yt/ytlib/transaction_client/transaction_manager.h>
 
-#include <yt/yt/ytlib/sequoia_client/connection.h>
 #include <yt/yt/ytlib/sequoia_client/client.h>
 #include <yt/yt/ytlib/sequoia_client/transaction.h>
 
@@ -450,8 +449,7 @@ private:
         }
 
         Y_UNUSED(WaitFor(Bootstrap_
-            ->GetSequoiaConnection()
-            ->CreateClient(NRpc::GetRootAuthenticationIdentity())
+            ->GetRootSequoiaClient()
             ->StartTransaction(
                 ESequoiaTransactionType::GroundUpdateQueueFlush,
                 /*options*/ {},

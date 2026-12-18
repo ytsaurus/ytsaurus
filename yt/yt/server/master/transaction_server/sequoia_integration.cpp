@@ -16,7 +16,7 @@
 
 #include <yt/yt/ytlib/cypress_transaction_client/proto/cypress_transaction_service.pb.h>
 
-#include <yt/yt/ytlib/sequoia_client/connection.h>
+#include <yt/yt/ytlib/sequoia_client/client_cache.h>
 
 #include <yt/yt/client/hive/timestamp_map.h>
 
@@ -61,9 +61,7 @@ void StartCypressTransactionInSequoiaAndReply(
 {
     context->ReplyAndLogFrom(
         StartCypressTransaction(
-            bootstrap
-                ->GetSequoiaConnection()
-                ->CreateClient(context->GetAuthenticationIdentity()),
+            bootstrap->GetSequoiaClientCache()->Get(context->GetAuthenticationIdentity()),
             bootstrap->GetCellId(),
             &context->Request(),
             GetSequoiaTransactionFeatures(bootstrap),
@@ -79,9 +77,7 @@ TFuture<void> DoomCypressTransactionInSequoia(
     const NProto::TTransactionFinishRequest& request)
 {
     return DoomCypressTransaction(
-        bootstrap
-            ->GetSequoiaConnection()
-            ->CreateClient(std::move(authenticationIdentity)),
+        bootstrap->GetSequoiaClientCache()->Get(authenticationIdentity),
         bootstrap->GetCellId(),
         transactionId,
         request,
@@ -99,9 +95,7 @@ TFuture<TSharedRefArray> AbortCypressTransactionInSequoia(
     bool retry)
 {
     return AbortCypressTransaction(
-        bootstrap
-            ->GetSequoiaConnection()
-            ->CreateClient(std::move(authenticationIdentity)),
+        bootstrap->GetSequoiaClientCache()->Get(authenticationIdentity),
         bootstrap->GetCellId(),
         transactionId,
         force,
@@ -117,9 +111,7 @@ TFuture<TSharedRefArray> AbortExpiredCypressTransactionInSequoia(
     TTransactionId transactionId)
 {
     return AbortExpiredCypressTransaction(
-        bootstrap
-            ->GetSequoiaConnection()
-            ->CreateClient(GetRootAuthenticationIdentity()),
+        bootstrap->GetRootSequoiaClient(),
         bootstrap->GetCellId(),
         transactionId,
         GetSequoiaTransactionFeatures(bootstrap),
@@ -137,9 +129,7 @@ TFuture<TSharedRefArray> CommitCypressTransactionInSequoia(
     bool retry)
 {
     return CommitCypressTransaction(
-        bootstrap
-            ->GetSequoiaConnection()
-            ->CreateClient(std::move(authenticationIdentity)),
+        bootstrap->GetSequoiaClientCache()->Get(authenticationIdentity),
         bootstrap->GetCellId(),
         transactionId,
         std::move(prerequisiteTransactionIds),
@@ -159,9 +149,7 @@ TFuture<TSharedRefArray> FinishNonAliveCypressTransactionInSequoia(
     bool retry)
 {
     return FinishNonAliveCypressTransaction(
-        bootstrap
-            ->GetSequoiaConnection()
-            ->CreateClient(GetRootAuthenticationIdentity()),
+        bootstrap->GetRootSequoiaClient(),
         transactionId,
         mutationId,
         retry,
@@ -190,9 +178,7 @@ TFuture<void> ReplicateCypressTransactionsInSequoiaAndSyncWithLeader(
         }
 
         auto [result, sequoiaTransactionCoordinatorCellId] = ReplicateCypressTransactionsToCell(
-            bootstrap
-                ->GetSequoiaConnection()
-                ->CreateClient(GetRootAuthenticationIdentity()),
+            bootstrap->GetRootSequoiaClient(),
             std::move(transactionIds),
             bootstrap->GetCellId(),
             std::move(boomerang),

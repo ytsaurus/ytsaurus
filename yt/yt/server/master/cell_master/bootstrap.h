@@ -76,6 +76,8 @@
 
 #include <yt/yt/core/misc/public.h>
 
+#include <library/cpp/yt/memory/atomic_intrusive_ptr.h>
+
 namespace NYT::NCellMaster {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -122,7 +124,8 @@ public:
     const NApi::NNative::IConnectionPtr& GetClusterConnection() const;
     const NApi::NNative::IClientPtr& GetRootClient() const;
     bool IsSequoiaConfigured() const;
-    const NSequoiaClient::ISequoiaConnectionPtr& GetSequoiaConnection() const;
+    NSequoiaClient::ISequoiaClientCachePtr GetSequoiaClientCache() const;
+    NSequoiaClient::ISequoiaClientPtr GetRootSequoiaClient() const;
     const NElection::TCellManagerPtr& GetCellManager() const;
     const NHydra::IChangelogStoreFactoryPtr& GetChangelogStoreFactory() const;
     const NHydra::ISnapshotStorePtr& GetSnapshotStore() const;
@@ -226,6 +229,7 @@ protected:
     NRpc::IChannelPtr LocalRpcChannel_;
     NApi::NNative::IConnectionPtr ClusterConnection_;
     NApi::NNative::IClientPtr RootClient_;
+    TAtomicIntrusivePtr<NSequoiaClient::ISequoiaClientCache> SequoiaClientCache_;
     NMonitoring::IMonitoringManagerPtr MonitoringManager_;
     NHttp::IServerPtr HttpServer_;
     NHttp::IServerPtr HttpsServer_;
@@ -308,6 +312,7 @@ protected:
     void DoBuildSnapshot();
     void DoFinishDryRun();
 
+    void OnSequoiaConnectionReconfigured(const NApi::NNative::TSequoiaConnectionConfigPtr& config);
     void OnDynamicConfigChanged(const TDynamicClusterConfigPtr& oldConfig);
 };
 

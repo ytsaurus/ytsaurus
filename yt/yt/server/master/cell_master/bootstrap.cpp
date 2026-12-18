@@ -172,6 +172,8 @@
 
 #include <yt/yt/ytlib/object_client/object_service_cache.h>
 
+#include <yt/yt/ytlib/sequoia_client/client_cache.h>
+#include <yt/yt/ytlib/sequoia_client/connection.h>
 #include <yt/yt/ytlib/sequoia_client/public.h>
 #include <yt/yt/ytlib/sequoia_client/table_descriptor.h>
 
@@ -196,10 +198,12 @@
 
 #include <yt/yt/core/http/server.h>
 
+#include <yt/yt/core/misc/cache_config.h>
 #include <yt/yt/core/misc/fs.h>
 #include <yt/yt/core/misc/ref_counted_tracker.h>
 #include <yt/yt/core/misc/configurable_singleton_def.h>
 
+#include <yt/yt/core/rpc/authentication_identity.h>
 #include <yt/yt/core/rpc/caching_channel_factory.h>
 #include <yt/yt/core/rpc/bus/channel.h>
 #include <yt/yt/core/rpc/local_channel.h>
@@ -403,9 +407,14 @@ bool TBootstrap::IsSequoiaConfigured() const
     return ClusterConnection_->IsSequoiaConfigured();
 }
 
-const ISequoiaConnectionPtr& TBootstrap::GetSequoiaConnection() const
+ISequoiaClientCachePtr TBootstrap::GetSequoiaClientCache() const
 {
-    return ClusterConnection_->GetSequoiaConnection();
+    return SequoiaClientCache_.Acquire();
+}
+
+ISequoiaClientPtr TBootstrap::GetRootSequoiaClient() const
+{
+    return GetSequoiaClientCache()->Get(GetRootAuthenticationIdentity());
 }
 
 const TCellManagerPtr& TBootstrap::GetCellManager() const
@@ -835,6 +844,11 @@ void TBootstrap::DoInitialize()
     connectionOptions.CreateChaosCellDirectorySynchronizer = false;
 
     ClusterConnection_ = NNative::CreateConnection(Config_->ClusterConnection, connectionOptions);
+
+    ClusterConnection_->GetSequoiaConnection()->SubscribeOnReconfigured(BIND_NO_PROPAGATE(
+        &TBootstrap::OnSequoiaConnectionReconfigured,
+        MakeWeak(this)));
+    OnSequoiaConnectionReconfigured(ClusterConnection_->GetConfig()->SequoiaConnection);
 
     RootClient_ = ClusterConnection_->CreateNativeClient(NApi::NNative::TClientOptions::FromUser(NSecurityClient::RootUserName));
 
@@ -1403,6 +1417,14 @@ void TBootstrap::DoFinishDryRun()
     const auto& hydraManager = HydraFacade_->GetHydraManager();
     auto dryRunHydraManager = StaticPointerCast<IDryRunHydraManager>(hydraManager);
     dryRunHydraManager->DryRunShutdown();
+}
+
+void TBootstrap::OnSequoiaConnectionReconfigured(const NNative::TSequoiaConnectionConfigPtr& config)
+{
+    auto cache = CreateSequoiaClientCache(
+        config ? config->ClientCache : New<TSlruCacheConfig>(),
+        ClusterConnection_->GetSequoiaConnection());
+    SequoiaClientCache_.Store(std::move(cache));
 }
 
 void TBootstrap::OnDynamicConfigChanged(const TDynamicClusterConfigPtr& /*oldConfig*/)
