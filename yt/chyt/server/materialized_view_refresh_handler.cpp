@@ -1391,6 +1391,7 @@ private:
                 .ObjectId = objectId,
                 .PartitionIndex = index,
                 .EndOffset = tabletInfos[index].TotalRowCount,
+                .FirstOffset = tabletInfos[index].TrimmedRowCount,
             });
         }
         return partitions;
@@ -1437,6 +1438,12 @@ private:
     TMaterializedViewProgressPtr RunWithProgressLock() override
     {
         auto sourceObjectId = LockSource();
+        THROW_ERROR_EXCEPTION_IF(sourceObjectId != View_.SourceObjectId,
+            "Materialized view source queue has been replaced")
+            .With("source_path", View_.SourcePath)
+            .With("expected_source_id", View_.SourceObjectId)
+            .With("actual_source_id", sourceObjectId);
+
         auto consumerPath = Context_.ProgressStore->PrepareQueueConsumer(
             Client_,
             View_.ObjectId,
@@ -1444,11 +1451,21 @@ private:
             CurrentProgress_->QueueConsumerInitialized,
             Context_.Config->TableMountTimeout);
         auto partitions = FetchPartitions(Context_, Client_, Transaction_->GetId(), FromObjectId(sourceObjectId));
+        for (const auto& info : partitions) {
+            auto partition = CurrentProgress_->FindPartitionProgress(info.ObjectId, info.PartitionIndex);
+            auto nextRowIndex = partition ? partition->NextRowIndex : 0;
+            THROW_ERROR_EXCEPTION_IF(nextRowIndex < info.FirstOffset,
+                "Unprocessed materialized view source rows were trimmed")
+                .With("source_path", View_.SourcePath)
+                .With("partition_index", info.PartitionIndex)
+                .With("next_row_index", nextRowIndex)
+                .With("trimmed_row_count", info.FirstOffset);
+        }
+
         auto nextProgress = TryPrepareNextProgress(
             CurrentProgress_,
             partitions,
             !CurrentProgress_->QueueConsumerInitialized);
-
         SubConsumerClient_ = NQueueClient::CreateSubConsumerClient(
             /*consumerClusterClient*/ Client_,
             /*queueClusterClient*/ Client_,
