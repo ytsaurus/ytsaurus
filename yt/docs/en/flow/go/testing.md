@@ -50,6 +50,7 @@ The fields of `flowtest.Options`:
 | `InternalStates` | The names of the [internal states](internal-state.md) the computation declares — they reach it as `parameters.internal_states`. |
 | `ExternalStates` | The schemas of the [external states](external-state.md) the computation owns, by state name. The names are absolute paths, as the worker requires. |
 | `JoinedExternalStates` | The schemas of the external states the computation reads without owning them. |
+| `JoinerKeySchemas` | The `join_on/key_schema_override` of the joined states that declare one. A state left out is addressed by the computation’s own key. |
 | `Parameters` | The `parameters` map of the static [spec](../../flow/concepts/glossary.md#spec-and-dynamic-spec) — what the computation reads through `rt.Parameters()`. |
 | `DynamicParameters` | The `parameters` map of the dynamic spec. |
 
@@ -173,6 +174,28 @@ h.PutJoinedExternalState(referenceStateName, key, flowtest.Row{"key": uint64(1),
 ```
 
 A key no row was put for doesn’t reach the computation — just as in production, where the worker joins what it found and nothing beyond that. For a complete set of tests, see [external_state_join]({{source-root}}/yt/yt/flow/examples/go/external_state_join/lookup_join_test.go).
+
+The worker keys a joiner declaring `join_on/key_schema_override` by that override rather than by the computation’s key, so a test declares it in `JoinerKeySchemas` and builds the key with `h.JoinerKey(name, row)`:
+
+```go
+h := flowtest.New(t, flow.NewRowComputation("labeler", &labeler{}), flowtest.Options{
+    Streams:              map[string]flow.Schema{"words": flowtest.Schema("word:string")},
+    KeySchema:            flowtest.Schema("count:int64"),
+    JoinedExternalStates: map[string]flow.Schema{"/word-metadata": flowtest.Schema("label:string")},
+    JoinerKeySchemas: map[string]flow.Schema{
+        "/word-metadata": flowtest.JoinerKeySchema(
+            "hash uint64 required expression farm_hash(word)",
+            "word string required",
+        ),
+    },
+})
+
+h.PutJoinedExternalState("/word-metadata", h.JoinerKey("/word-metadata", flowtest.Row{"word": "hello"}), flowtest.Row{"label": "greeting"})
+```
+
+A column computed by an expression may be left out: the computation addresses the state by the remaining override columns, taken from the message payload (from its key for a timer).
+
+A state no input of the batch resolves a row of is not read at all, and `flow.OpenJoinedExternalState` reports `flow.ErrStateNotRead` rather than an empty row — as it does in production. A computation that has to survive that handles the sentinel the way [lookup_join]({{source-root}}/yt/yt/flow/examples/go/external_state_join/lookup_join.go) does.
 
 ## Analyzing the results {#analyzing-response}
 
