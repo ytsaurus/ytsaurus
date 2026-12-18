@@ -88,9 +88,9 @@ public:
         const NLogging::TLogger& logger,
         const NProfiling::TProfiler& profiler)
         : TTableMountCacheBase(std::move(config), logger, profiler.WithPrefix("/table_mount_cache"))
-        , Connection_(std::move(connection))
+        , Connection_(connection)
         , CellDirectory_(std::move(cellDirectory))
-        , Invoker_(Connection_.Lock()->GetInvoker())
+        , Invoker_(connection->GetInvoker())
         , TableMountInfoUpdateInvoker_(CreateSerializedInvoker(Invoker_))
     { }
 

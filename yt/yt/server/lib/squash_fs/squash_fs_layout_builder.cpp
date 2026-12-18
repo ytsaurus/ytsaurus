@@ -1235,7 +1235,7 @@ void TSquashFSLayoutBuilder::TDirectoryTable::Add(const TDirectoryPtr& directory
             std::vector<ui8> nameVector(nameString.begin(), nameString.end());
 
             // Create entry.
-            i64 nameVectorSize = nameVector.size();
+            auto nameVectorSize = std::ssize(nameVector);
             auto newEntry = TDirectoryTableEntry(
                 inode->InodeBlockOffset,
                 inode->InodeNumber - inodeNumber,
