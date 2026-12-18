@@ -1,8 +1,8 @@
 from helpers import get_breakpoint_node, release_breakpoint, wait_breakpoint
 
-from yt_commands import (alter_table, authors, create, create_dynamic_table, exists, get_driver, insert_rows,
-                         raises_yt_error, remove, sync_create_cells, sync_flush_table,
-                         sync_mount_table, write_table)
+from yt_commands import (alter_table, authors, create, create_dynamic_table, create_user, exists, get_driver,
+                         insert_rows, make_rl_ace, raises_yt_error, remove, set as yt_set, sync_create_cells,
+                         sync_flush_table, sync_mount_table, write_table)
 from yt.common import wait
 import yt.yson as yson
 from yt_env_setup import MASTERS_SERVICE, Restarter
@@ -10,6 +10,8 @@ from yt_env_setup import MASTERS_SERVICE, Restarter
 from base import ClickHouseTestBase, Clique
 
 import threading
+
+import pytest
 
 
 @authors("a-romanov")
@@ -39,6 +41,35 @@ class TestClickHouseCrossCluster(ClickHouseTestBase):
         super().setup_method(method)
         sync_create_cells(1, driver=get_driver(cluster="remote_0"))
         sync_create_cells(1, driver=get_driver(cluster="remote_1"))
+
+    @pytest.mark.parametrize("instance_count", [1, 2])
+    def test_remote_rls_count(self, instance_count):
+        remote_driver = get_driver(cluster="remote_0")
+        user = "rls_reader"
+        create_user(user)
+        create_user(user, driver=remote_driver)
+        path = "//tmp/remote_rls_count"
+        create("table", path, attributes={
+            "schema": [{"name": "key", "type": "int64"}],
+            "inherit_acl": False,
+        }, driver=remote_driver)
+        write_table(path, [{"key": 15}, {"key": 16}], driver=remote_driver)
+        yt_set(path + "/@acl", [make_rl_ace(user), make_rl_ace(user, "key = 15")], driver=remote_driver)
+
+        with Clique(instance_count) as clique:
+            query = f"SELECT count() AS cnt FROM `remote_0:{path}`"
+            settings = {"optimize_trivial_count_query": 1, "chyt.omit_inaccessible_rows": 1}
+            # Count first, before any full scan can validate permissions or apply RLS.
+            assert clique.make_query(query, user=user, settings=settings) == [{"cnt": 1}]
+            assert clique.make_query(
+                f"SELECT key FROM `remote_0:{path}`", user=user, settings=settings) == [{"key": 15}]
+            assert clique.make_query(query, settings={"optimize_trivial_count_query": 1}) == [{"cnt": 2}]
+
+            with raises_yt_error("Table has row-level ACL"):
+                clique.make_query(query, user=user, settings={
+                    "optimize_trivial_count_query": 1,
+                    "chyt.omit_inaccessible_rows": 0,
+                })
 
     def test_static_table_join(self):
         remote_driver = get_driver(cluster="remote_0")
@@ -146,6 +177,7 @@ class TestClickHouseCrossCluster(ClickHouseTestBase):
             assert clique.make_query(f"select * from `remote_0:{path}`") == [{"key": 2}]
 
     def test_sorted_dynamic_table_with_dynamic_store(self):
+        sync_create_cells(1)
         remote_driver = get_driver(cluster="remote_0")
         schema = [
             {"name": "key", "type": "int64", "sort_order": "ascending"},

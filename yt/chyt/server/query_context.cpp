@@ -832,6 +832,10 @@ std::vector<TErrorOr<IAttributeDictionaryPtr>> TQueryContext::GetObjectAttribute
             if (!permissionResults[index].IsOK()) {
                 snapshot.emplace(path, TError(permissionResults[index]));
             } else {
+                if (attributes[index].IsOK() && permissionResults[index].Value().RowLevelAcl) {
+                    // Disable trivial count() so the normal read path enforces RLS.
+                    attributes[index].Value()->Remove("row_count");
+                }
                 snapshot.emplace(path, std::move(attributes[index]));
             }
         }
