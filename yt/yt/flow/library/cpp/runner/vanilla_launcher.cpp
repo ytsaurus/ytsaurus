@@ -1073,9 +1073,12 @@ std::string StartFlowVanillaOperation(const TFlowVanillaOptions& options)
     }
     specNode->AddChild("secure_vault", secureVault);
 
+    NApi::TStartOperationOptions startOptions;
+    startOptions.TransactionId = options.TransactionId;
     auto operationId = WaitFor(client->StartOperation(
         NScheduler::EOperationType::Vanilla,
-        ConvertToYsonString(specNode)))
+        ConvertToYsonString(specNode),
+        startOptions))
         .ValueOrThrow();
     return Format("%v", operationId);
 }
