@@ -1,6 +1,8 @@
 #include <yt/yql/agent/config.h>
 #include <yt/yql/agent/interop.h>
 
+#include <yt/yql/plugin/qtworker/helpers.h>
+
 #include <yt/yt/ytlib/hive/public.h>
 
 #include <yt/yt/client/formats/config.h>
@@ -16,6 +18,7 @@
 #include <yt/yt/core/test_framework/framework.h>
 
 #include <yt/yt/core/ytree/fluent.h>
+#include <yt/yt/core/ytree/ypath_client.h>
 
 #include <yql/tools/yqlworker/interface/proto/task.pb.h>
 
@@ -105,6 +108,182 @@ TEST(TYqlAgentConfigTest, RequiresAbsoluteFileStoragePathForProcessPlugin)
         /*processPluginEnabled*/ true,
         /*useQtWorkerYqlPlugin*/ true);
     EXPECT_FALSE(qtWorkerConfig->FileStorageConfig->AsMap()->FindChild("path"));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+namespace {
+
+std::vector<TWireYqlRowset> BuildTestRowsets(const TString& yson)
+{
+    return BuildRowsets(
+        /*tokenManager*/ nullptr,
+        /*clusters*/ {},
+        /*user*/ {},
+        /*tokenExecutionId*/ {},
+        yson,
+        /*rowCountLimit*/ 10,
+        /*buildRawResult*/ true);
+}
+
+class TQtWorkerResultTest
+    : public ::testing::Test
+{
+protected:
+    void Update(const NYql::NProto::TTaskResult& delta)
+    {
+        NYqlPlugin::UpdateTaskResultData(Accumulated_, delta, &Revisions_);
+    }
+
+    NYqlPlugin::TQueryResult GetResult(std::optional<ui32> mainRevision = std::nullopt) const
+    {
+        return NYqlPlugin::TaskResultToYqlResult(
+            Accumulated_,
+            Revisions_,
+            /*latestProgressPartRevisions*/ {},
+            /*progressTruncatedRevision*/ std::nullopt,
+            mainRevision);
+    }
+
+private:
+    NYql::NProto::TTaskResult Accumulated_;
+    THashMap<NYqlClient::EProgressPart, ui32> Revisions_;
+};
+
+TEST(TQtWorkerResultDataTest, RowsetDoesNotSetTaskInfoRevision)
+{
+    NYql::NProto::TTaskResult delta;
+    delta.SetRevision(1);
+    delta.AddResults("{Write=[{Type=[ListType;[StructType;[[Tasks;[DataType;String]]]]];Data=[[hello]]}]}");
+
+    NYql::NProto::TTaskResult accumulated;
+    THashMap<NYqlClient::EProgressPart, ui32> revisions;
+    NYqlPlugin::UpdateTaskResultData(accumulated, delta, &revisions);
+
+    EXPECT_EQ(accumulated.GetRevision(), 1u);
+    EXPECT_FALSE(revisions.contains(NYqlClient::EProgressPart::YqlTaskInfo));
+}
+
+TEST_F(TQtWorkerResultTest, ReportsMalformedYsonWhenReadingResult)
+{
+    NYql::NProto::TTaskResult delta;
+    delta.SetStatus(NYql::NProto::ETaskStatus::COMPLETED);
+    delta.SetRevision(1);
+    delta.AddResults("{Write=[{Tasks=");
+
+    ASSERT_NO_THROW(Update(delta));
+    EXPECT_THROW(GetResult(), TErrorException);
+}
+
+TEST_F(TQtWorkerResultTest, SeparatesTasksFromRowsets)
+{
+    NYql::NProto::TTaskResult delta;
+    delta.SetStatus(NYql::NProto::ETaskStatus::COMPLETED);
+    delta.SetRevision(1);
+    delta.AddResults(R"({Write=[{Type=[ListType;[StructType;[[Tasks;[DataType;String]]]]];Data=[[hello]]}]})");
+    const TString tasks = R"({Write=[{Tasks=[{Name=example;Url="https://example.org/"}]}]})";
+    delta.AddResults(tasks);
+    Update(delta);
+
+    auto result = GetResult();
+    EXPECT_EQ(result.TaskInfo, tasks);
+    ASSERT_TRUE(result.YsonResult);
+    auto rowsets = BuildTestRowsets(*result.YsonResult);
+    ASSERT_EQ(1u, rowsets.size());
+    EXPECT_TRUE(rowsets.front().Error.IsOK());
+    EXPECT_TRUE(rowsets.front().WireRowset);
+}
+
+TEST_F(TQtWorkerResultTest, MergesTasksWithinOneRevision)
+{
+    NYql::NProto::TTaskResult delta;
+    delta.SetStatus(NYql::NProto::ETaskStatus::RUNNING);
+    delta.SetRevision(1);
+    delta.AddResults("{Write=[{Tasks=[{TaskId=a};{TaskId=b}]}]}");
+    delta.AddResults("{Write=[{Type=[ListType;[StructType;[[x;[DataType;String]]]]];Data=[[hello]]}]}");
+    delta.AddResults("{Write=[{Tasks=[]}]}");
+    delta.AddResults(ConvertToYsonString(
+        ConvertToNode(TYsonStringBuf("{Write=[{Tasks=[{TaskId=a};{TaskId=c;Extra={key=value}}]}]}")),
+        EYsonFormat::Binary).ToString());
+    Update(delta);
+
+    auto result = GetResult(/*mainRevision*/ 0);
+    ASSERT_TRUE(result.TaskInfo);
+    EXPECT_TRUE(AreNodesEqual(
+        ConvertToNode(TYsonStringBuf(*result.TaskInfo)),
+        ConvertToNode(TYsonStringBuf("{Write=[{Tasks=[{TaskId=a};{TaskId=b};{TaskId=a};{TaskId=c;Extra={key=value}}]}]}"))));
+    ASSERT_TRUE(result.YsonResult);
+    auto rowsets = BuildTestRowsets(*result.YsonResult);
+    ASSERT_EQ(1u, rowsets.size());
+    EXPECT_TRUE(rowsets.front().Error.IsOK());
+    EXPECT_FALSE(GetResult(/*mainRevision*/ 1).TaskInfo);
+
+    delta.Clear();
+    delta.SetStatus(NYql::NProto::ETaskStatus::COMPLETED);
+    delta.SetRevision(2);
+    const TString replacement = "{Write=[{Tasks=[{TaskId=d}]}]}";
+    delta.AddResults(replacement);
+    Update(delta);
+    EXPECT_EQ(GetResult(/*mainRevision*/ 1).TaskInfo, replacement);
+    EXPECT_EQ(GetResult().TaskInfo, replacement);
+}
+
+TEST_F(TQtWorkerResultTest, TasksOnlyInProgressAndFinalResult)
+{
+    const auto tasks = ConvertToYsonString(
+        ConvertToNode(TYsonStringBuf("{Write=[{Tasks=[{Name=example}]}]}")),
+        EYsonFormat::Binary).ToString();
+    NYql::NProto::TTaskResult delta;
+    delta.SetStatus(NYql::NProto::ETaskStatus::RUNNING);
+    delta.SetRevision(2);
+    delta.AddResults(tasks);
+    Update(delta);
+
+    auto progress = GetResult(/*mainRevision*/ 1);
+    EXPECT_EQ(progress.TaskInfo, tasks);
+    EXPECT_FALSE(progress.YsonResult);
+    EXPECT_EQ(progress.MainRevision, 2u);
+
+    delta.Clear();
+    delta.SetRevision(3);
+    delta.SetStatus(NYql::NProto::ETaskStatus::COMPLETED);
+    Update(delta);
+    auto unchanged = GetResult(/*mainRevision*/ 2);
+    EXPECT_FALSE(unchanged.TaskInfo);
+    EXPECT_FALSE(unchanged.YsonResult);
+
+    auto result = GetResult();
+    EXPECT_EQ(result.TaskInfo, tasks);
+    EXPECT_FALSE(result.YsonResult);
+}
+
+} // namespace
+
+TEST(TYqlAgentBuildRowsetTest, AcceptsEmptyResults)
+{
+    EXPECT_TRUE(BuildTestRowsets("[]").empty());
+
+    auto rowsets = BuildTestRowsets("[{Write=[{Type=[ListType;[StructType;[[x;[DataType;String]]]]];Data=[]}]}]");
+    ASSERT_EQ(1u, rowsets.size());
+    EXPECT_TRUE(rowsets.front().Error.IsOK());
+    EXPECT_TRUE(rowsets.front().WireRowset);
+}
+
+TEST(TYqlAgentBuildRowsetTest, RejectsIncompleteWrite)
+{
+    for (const auto* input : {
+        "{Write=[{Data=[]}]}",
+        "{Write=[{Type=[ListType;[StructType;[[x;[DataType;String]]]]]}]}",
+    }) {
+        auto rowsets = BuildTestRowsets(TString("[") + input +
+            ";{Write=[{Type=[ListType;[StructType;[[x;[DataType;String]]]]];Data=[[hello]]}]}]");
+        ASSERT_EQ(2u, rowsets.size());
+        EXPECT_THAT(
+            rowsets[0].Error.GetMessage(),
+            ::testing::HasSubstr("Cannot convert YQL result 0 to a YT rowset without Type and Data or a table reference"));
+        EXPECT_TRUE(rowsets[1].Error.IsOK());
+        EXPECT_TRUE(rowsets[1].WireRowset);
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

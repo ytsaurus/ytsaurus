@@ -367,6 +367,11 @@ TYqlRowset BuildRowsetFromYson(
             rowCountLimit);
     }
 
+    if (!write.Type || !write.Data) {
+        THROW_ERROR_EXCEPTION("Cannot convert YQL result %v to a YT rowset without Type and Data or a table reference",
+            resultIndex);
+    }
+
     TTypeBuilder typeBuilder;
     NYql::NResult::ParseType(*write.Type, typeBuilder);
     auto typeResult = typeBuilder.PullResult();
