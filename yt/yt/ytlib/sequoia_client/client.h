@@ -64,7 +64,7 @@ struct ISequoiaClient
 
     virtual const NLogging::TLogger& GetLogger() const = 0;
 
-    //! Raised when the client detects it is no longer usable.
+    //! Raised when the client becomes unusable. Late subscribers are notified immediately.
     DECLARE_INTERFACE_SIGNAL(void(), Invalidated);
 };
 

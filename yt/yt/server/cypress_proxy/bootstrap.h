@@ -36,9 +36,7 @@ struct IBootstrap
     virtual const NApi::NNative::IClientPtr& GetNativeRootClient() const = 0;
 
     virtual bool IsSequoiaEnabled() const = 0;
-    virtual const NSequoiaClient::ISequoiaConnectionPtr& GetSequoiaConnection() const = 0;
-    virtual NSequoiaClient::ISequoiaClientPtr GetOrCreateSequoiaClient(
-        const NRpc::TAuthenticationIdentity& identity) = 0;
+    virtual NSequoiaClient::ISequoiaClientCachePtr GetSequoiaClientCache() const = 0;
 
     virtual NApi::IClientPtr GetRootClient() const = 0;
     virtual const ISequoiaResponseKeeperPtr& GetResponseKeeper() const = 0;

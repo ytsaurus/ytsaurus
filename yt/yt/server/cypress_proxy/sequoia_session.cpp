@@ -23,6 +23,7 @@
 #include <yt/yt/ytlib/object_client/master_ypath_proxy.h>
 
 #include <yt/yt/ytlib/sequoia_client/client.h>
+#include <yt/yt/ytlib/sequoia_client/client_cache.h>
 #include <yt/yt/ytlib/sequoia_client/prerequisite_revision.h>
 #include <yt/yt/ytlib/sequoia_client/record_helpers.h>
 #include <yt/yt/ytlib/sequoia_client/transaction.h>
@@ -506,7 +507,7 @@ TSequoiaSessionPtr TSequoiaSession::Start(
     TTransactionId cypressTransactionId,
     const std::vector<TTransactionId>& cypressPrerequisiteTransactionIds)
 {
-    auto sequoiaClient = bootstrap->GetOrCreateSequoiaClient(authenticationIdentity);
+    auto sequoiaClient = bootstrap->GetSequoiaClientCache()->Get(authenticationIdentity);
     auto dynamicConfig = bootstrap->GetDynamicConfigManager()->GetConfig();
 
     // Best effort pre-check for mutating requests before starting execution of master commit sessions,
