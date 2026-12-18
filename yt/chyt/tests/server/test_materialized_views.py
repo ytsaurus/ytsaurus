@@ -5,8 +5,8 @@ from helpers import get_breakpoint_node, release_breakpoint, wait_breakpoint
 from yt_commands import (abort_transaction, advance_consumer, authors, create, create_user,
                          delete_rows, exists, get, insert_rows, list_queue_consumer_registrations,
                          lock, ls, make_ace, move, raises_yt_error, read_table, remove, retry,
-                         select_rows, set, start_transaction, sync_mount_table, sync_unmount_table,
-                         unregister_queue_consumer, wait, write_table)
+                         select_rows, set, start_transaction, sync_mount_table, sync_reshard_table,
+                         sync_unmount_table, trim_rows, unregister_queue_consumer, wait, write_table)
 from yt_queue_agent_test_base import TestQueueAgentBase as _QueueAgentTestBase
 
 from yt.common import update
@@ -1343,6 +1343,50 @@ class TestMaterializedViewsQueue(MaterializedViewsTestBase, ClickHouseTestBase, 
                 )) == 1,
                 timeout=10)
             wait(lambda: read_table(f"{self.tmp_path}/target") == rows, timeout=10)
+
+    @authors("ivanzhukov", "buyval01")
+    @pytest.mark.parametrize("source_change", ["trim", "replace", "add_tablet_and_trim"])
+    def test_queue_fails_if_source_rows_are_lost(self, source_change: str) -> None:
+        source_path = f"{self.tmp_path}/source"
+        self._create_queue_source()
+        config_patch = {"yt": {"materialized_views": {"scan_period": 100}}}
+
+        with self._make_clique(1, config_patch=config_patch) as clique:
+            clique.make_query(self._create_mv_query())
+            view_id = get(self._statement_path(clique) + "/@id")
+            progress_path = clique.materialized_views_path + "/progress/" + view_id
+            consumer_path = clique.materialized_views_path + "/consumers/" + view_id
+            wait(lambda: get(progress_path + "/queue_consumer_initialized"))
+            wait(lambda: any(registration["vital"] for registration in list_queue_consumer_registrations(
+                queue_path=source_path,
+                consumer_path=consumer_path,
+            )))
+
+            transaction_id = start_transaction()
+            try:
+                retry(lambda: lock(progress_path, mode="exclusive", tx=transaction_id))
+                initial_partitions = get(progress_path + "/partitions")
+                tablet_index = 0
+                if source_change == "replace":
+                    sync_unmount_table(source_path)
+                    self._create_queue_source()
+                    message = "source queue has been replaced"
+                else:
+                    if source_change == "add_tablet_and_trim":
+                        sync_unmount_table(source_path)
+                        sync_reshard_table(source_path, 2)
+                        sync_mount_table(source_path)
+                        tablet_index = 1
+                    insert_rows(source_path, [{"$tablet_index": tablet_index, "key": 0, "value": "trimmed"}])
+                    trim_rows(source_path, tablet_index, 1)
+                    message = "source rows were trimmed"
+                insert_rows(source_path, [{"$tablet_index": tablet_index, "key": 1, "value": "new"}])
+            finally:
+                abort_transaction(transaction_id)
+
+            wait(lambda: message in get(progress_path + "/last_error"))
+            assert get(progress_path + "/partitions") == initial_partitions
+            assert read_table(f"{self.tmp_path}/target") == []
 
     @authors("ivanzhukov", "buyval01")
     def test_missing_queue_consumer_fails_refresh(self):
