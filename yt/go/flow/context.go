@@ -717,10 +717,11 @@ func (a ExternalStateAccessor) Schema() Schema {
 	return a.holder.StateSchema()
 }
 
-// Get returns the row stored for the key.
+// Get returns the row stored for the key. A row with every value null reports
+// as absent: it is how the worker delivers a key that has no stored row.
 func (a ExternalStateAccessor) Get() (Payload, bool) {
 	state, ok := a.holder.Get(a.key)
-	if !ok || state.Reset || state.Value.row == nil {
+	if !ok || state.Reset || state.Value.row == nil || !state.Value.hasValues() {
 		return Payload{}, false
 	}
 	return state.Value, true
