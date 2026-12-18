@@ -28,6 +28,8 @@
 #include <yt/yt/ytlib/api/native/client.h>
 #include <yt/yt/ytlib/api/native/connection.h>
 
+#include <yt/yt/ytlib/node_tracker_client/node_directory_synchronizer.h>
+
 #include <yt/yt/ytlib/table_client/table_columnar_statistics_cache.h>
 
 #include <yt/yt/ytlib/chunk_client/block_cache.h>
@@ -219,8 +221,8 @@ public:
         , TaskPullerThreadPool_(CreateThreadPool(Config_->TaskPullerThreadCount, "TaskPuller"))
         , ClickHouseTaskPullerInvoker_(CreateClickHouseInvoker(TaskPullerThreadPool_->GetInvoker()))
         , SystemLogTableExporterActionQueue_(New<TActionQueue>("SystemLogTableExporter"))
-        , RemoteTableSchemaCaches_(RemoteClustersLimit)
         , EffectiveConfig_(Config_)
+        , RemoteTableSchemaCaches_(RemoteClustersLimit)
         , InstanceCookie_(std::stoi(GetEnv("YT_JOB_COOKIE", /*default =*/ "0")))
     {
         TableAttributesToFetch_ = TableAttributesToFetch;
