@@ -68,6 +68,7 @@
 #include <Parsers/ASTSampleRatio.h>
 #include <Parsers/ASTSelectQuery.h>
 #include <Parsers/ASTSelectWithUnionQuery.h>
+#include <Parsers/ASTSetQuery.h>
 
 #include <Processors/Sinks/NullSink.h>
 
@@ -87,6 +88,8 @@
 #include <library/cpp/iterator/functools.h>
 
 #include <library/cpp/yt/misc/numeric_helpers.h>
+
+#include <algorithm>
 
 namespace DB::Setting {
 
@@ -1418,8 +1421,30 @@ public:
 
         executor.ModifySecondaryQueries([&] (DB::ASTPtr& secondaryQueryAst) {
             auto queryClone = query.clone();
-            queryClone->as<DB::ASTInsertQuery>()->table_id.table_name = ToString(table->Path);
-            auto insertAst = queryClone->as<DB::ASTInsertQuery>();
+            auto* insertAst = queryClone->as<DB::ASTInsertQuery>();
+            insertAst->table_id.table_name = ToString(table->Path);
+
+            // ClickHouse ignores SELECT defaults when INSERT has its own SETTINGS.
+            auto& secondarySelect = secondaryQueryAst->as<DB::ASTSelectQuery&>();
+            auto selectSettings = secondarySelect.settings();
+            secondarySelect.setExpression(DB::ASTSelectQuery::Expression::SETTINGS, nullptr);
+
+            if (insertAst->settings_ast) {
+                auto& settings = insertAst->settings_ast->as<DB::ASTSetQuery&>();
+                const auto& defaults = selectSettings->as<DB::ASTSetQuery&>().default_settings;
+                std::erase_if(settings.changes, [&] (const DB::SettingChange& change) {
+                    return std::ranges::find(defaults, change.name) != defaults.end();
+                });
+                for (const auto& name : defaults) {
+                    if (std::ranges::find(settings.default_settings, name) == settings.default_settings.end()) {
+                        settings.default_settings.push_back(name);
+                    }
+                }
+            } else {
+                insertAst->settings_ast = std::move(selectSettings);
+                insertAst->children.push_back(insertAst->settings_ast);
+            }
+
             insertAst->select = secondaryQueryAst;
             secondaryQueryAst = queryClone;
         });
