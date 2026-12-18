@@ -25,6 +25,7 @@ DATA(arcadia/yt/yt/flow/tests/reanimate_vanilla/cpp/pipeline/pipeline.yson)
 REQUIREMENTS(
     cpu:4
     ram:32
+    ram_disk:15
 )
 
 # The sanitized binaries are too slow for this heavyweight integration scenario; the regular
