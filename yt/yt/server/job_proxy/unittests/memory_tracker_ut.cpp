@@ -133,7 +133,6 @@ TEST(TMemoryTrackerTest, CombinedPeakRespectsMappedFilesSetting)
     TStatistics statistics;
     tracker->DumpMemoryUsageStatistics(&statistics, "/user_job"_SP);
     EXPECT_EQ(FindNumericValue(statistics, "/user_job/max_memory_including_tmpfs"_SP), 120);
-    // Preserve the historical statistic independently of the enforcement setting.
     EXPECT_EQ(FindNumericValue(statistics, "/user_job/max_memory"_SP), 400);
 }
 
@@ -203,7 +202,6 @@ TEST(TMemoryTrackerTest, PreparationSamplesAreNotCachedAcrossStartup)
     // hitting a cached preparation-era zero-process sample.
     EXPECT_EQ(tracker->GetMemoryUsage(), 400);
 
-    // Subsequent calls within the cache period reuse the live process sample.
     EXPECT_EQ(tracker->GetMemoryUsage(), 400);
 
     TStatistics statistics;

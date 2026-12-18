@@ -3882,7 +3882,6 @@ TEST_F(TDataNodeTest, ReturnsAllyReplicaNodeDescriptorsWhenRequested)
         EXPECT_EQ(descriptor->GetDefaultAddress(), allyAddress);
     };
 
-    // ProbeBlockSet.
     {
         auto rspWithout = WaitFor(ProbeBlockSet(sessionId.ChunkId, {0}, /*fetchNodeDescriptors*/ false))
             .ValueOrThrow();
@@ -3896,7 +3895,6 @@ TEST_F(TDataNodeTest, ReturnsAllyReplicaNodeDescriptorsWhenRequested)
         expectAllyDescriptor(rspWith->node_directory());
     }
 
-    // GetBlockSet.
     {
         auto rspWithout = WaitFor(GetBlockSet(
             sessionId.ChunkId,
@@ -3930,7 +3928,6 @@ TEST_F(TDataNodeTest, ReturnsAllyReplicaNodeDescriptorsWhenRequested)
         expectAllyDescriptor(rspWith->node_directory());
     }
 
-    // ProbeChunkSet.
     {
         auto rspWithout = WaitFor(ProbeChunkSet({sessionId.ChunkId}, /*fetchNodeDescriptors*/ false))
             .ValueOrThrow();
@@ -3946,7 +3943,6 @@ TEST_F(TDataNodeTest, ReturnsAllyReplicaNodeDescriptorsWhenRequested)
         expectAllyDescriptor(rspWith->node_directory());
     }
 
-    // GetChunkFragmentSet.
     {
         auto rspWithout = WaitFor(GetChunkFragmentSet({sessionId.ChunkId}, /*fetchNodeDescriptors*/ false))
             .ValueOrThrow();

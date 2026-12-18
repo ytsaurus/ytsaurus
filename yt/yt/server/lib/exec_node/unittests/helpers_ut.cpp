@@ -47,7 +47,7 @@ protected:
 
     static TError MakeJobProxyError(int exitCode)
     {
-        return TError(NExecNode::EErrorCode::JobProxyFailed, "Job proxy failed")
+        return TError(EErrorCode::JobProxyFailed, "Job proxy failed")
             .With(TError(EProcessErrorCode::NonZeroExitCode, "Process failed")
                 .With("exit_code", exitCode));
     }
@@ -65,25 +65,25 @@ TEST_F(TJobAbortReasonTest, DetailedErrorReasons)
         {NChunkClient::EErrorCode::ChunkBlockFetchFailed, EAbortReason::ChunkBlockFetchFailed},
         {NChunkClient::EErrorCode::ChunkMetaFetchFailed, EAbortReason::ChunkMetaFetchFailed},
         {NChunkClient::EErrorCode::AutoRepairFailed, EAbortReason::AutoRepairFailed},
-        {NExecNode::EErrorCode::ConfigCreationFailed, EAbortReason::ConfigCreationFailed},
-        {NExecNode::EErrorCode::SlotNotFound, EAbortReason::SlotNotFound},
-        {NExecNode::EErrorCode::JobEnvironmentDisabled, EAbortReason::JobEnvironmentDisabled},
-        {NExecNode::EErrorCode::ArtifactCopyingFailed, EAbortReason::ArtifactCopyingFailed},
-        {NExecNode::EErrorCode::ArtifactDownloadFailed, EAbortReason::ArtifactDownloadFailed},
-        {NExecNode::EErrorCode::NodeDirectoryPreparationFailed, EAbortReason::NodeDirectoryPreparationFailed},
-        {NExecNode::EErrorCode::SlotLocationDisabled, EAbortReason::SlotLocationDisabled},
-        {NExecNode::EErrorCode::NoLayerLocationAvailable, EAbortReason::NoLayerLocationAvailable},
-        {NExecNode::EErrorCode::NotEnoughDiskSpace, EAbortReason::NotEnoughDiskSpace},
+        {EErrorCode::ConfigCreationFailed, EAbortReason::ConfigCreationFailed},
+        {EErrorCode::SlotNotFound, EAbortReason::SlotNotFound},
+        {EErrorCode::JobEnvironmentDisabled, EAbortReason::JobEnvironmentDisabled},
+        {EErrorCode::ArtifactCopyingFailed, EAbortReason::ArtifactCopyingFailed},
+        {EErrorCode::ArtifactDownloadFailed, EAbortReason::ArtifactDownloadFailed},
+        {EErrorCode::NodeDirectoryPreparationFailed, EAbortReason::NodeDirectoryPreparationFailed},
+        {EErrorCode::SlotLocationDisabled, EAbortReason::SlotLocationDisabled},
+        {EErrorCode::NoLayerLocationAvailable, EAbortReason::NoLayerLocationAvailable},
+        {EErrorCode::NotEnoughDiskSpace, EAbortReason::NotEnoughDiskSpace},
         {NJobProxy::EErrorCode::MemoryCheckFailed, EAbortReason::MemoryCheckFailed},
         {NContainers::EErrorCode::FailedToStartContainer, EAbortReason::FailedToStartContainer},
         {EProcessErrorCode::CannotResolveBinary, EAbortReason::CannotResolveBinary},
         {NNet::EErrorCode::ResolveTimedOut, EAbortReason::ResolveTimedOut},
-        {NExecNode::EErrorCode::JobProxyPreparationTimeout, EAbortReason::JobProxyPreparationTimeout},
-        {NExecNode::EErrorCode::JobPreparationTimeout, EAbortReason::JobPreparationTimeout},
-        {NExecNode::EErrorCode::GpuCheckCommandFailed, EAbortReason::GpuCheckCommandFailed},
-        {NExecNode::EErrorCode::GpuLayerNotFetched, EAbortReason::GpuLayerNotFetched},
+        {EErrorCode::JobProxyPreparationTimeout, EAbortReason::JobProxyPreparationTimeout},
+        {EErrorCode::JobPreparationTimeout, EAbortReason::JobPreparationTimeout},
+        {EErrorCode::GpuCheckCommandFailed, EAbortReason::GpuCheckCommandFailed},
+        {EErrorCode::GpuLayerNotFetched, EAbortReason::GpuLayerNotFetched},
         {NJobProxy::EErrorCode::JobNotRunning, EAbortReason::JobNotRunning},
-        {NExecNode::EErrorCode::ArtifactFetchFailed, EAbortReason::ArtifactFetchFailed},
+        {EErrorCode::ArtifactFetchFailed, EAbortReason::ArtifactFetchFailed},
         {NJobProxy::EErrorCode::UserJobPortoApiError, EAbortReason::UserJobPortoApiError},
     };
 
@@ -100,7 +100,7 @@ TEST_F(TJobAbortReasonTest, DetailedErrorReasons)
 TEST_F(TJobAbortReasonTest, ErrorTreePrecedence)
 {
     auto readerError = TError(NChunkClient::EErrorCode::ReaderTimeout, "Reader timed out");
-    auto artifactError = TError(NExecNode::EErrorCode::ArtifactDownloadFailed, "Artifact download failed")
+    auto artifactError = TError(EErrorCode::ArtifactDownloadFailed, "Artifact download failed")
         .With(readerError);
     EXPECT_EQ(Deduce(artifactError), EAbortReason::ArtifactDownloadFailed);
 
@@ -109,7 +109,7 @@ TEST_F(TJobAbortReasonTest, ErrorTreePrecedence)
         .With(artifactError);
     EXPECT_EQ(Deduce(wrappedError), EAbortReason::ReaderTimeout);
 
-    auto volumeError = TError(NExecNode::EErrorCode::RootVolumePreparationFailed, "Volume preparation failed")
+    auto volumeError = TError(EErrorCode::RootVolumePreparationFailed, "Volume preparation failed")
         .With(artifactError);
     EXPECT_EQ(Deduce(volumeError), EAbortReason::RootVolumePreparationFailed);
 
@@ -120,7 +120,7 @@ TEST_F(TJobAbortReasonTest, ErrorTreePrecedence)
 
 TEST_F(TJobAbortReasonTest, FailedChunksAndExceptions)
 {
-    auto artifactError = TError(NExecNode::EErrorCode::ArtifactDownloadFailed, "Artifact download failed");
+    auto artifactError = TError(EErrorCode::ArtifactDownloadFailed, "Artifact download failed");
     EXPECT_EQ(Deduce(artifactError, /*hasFailedChunks*/ true), EAbortReason::FailedChunks);
 
     auto resolveError = TError(NNet::EErrorCode::ResolveTimedOut, "Resolve timed out");

@@ -553,7 +553,6 @@ void TBootstrap::DoStart()
         MonitoringHttpsServer_->Start();
     }
 
-    // Apply the first dynamic config before starting key rotation.
     // NB(pavook):
     // We don't wait for key rotation completion anywhere in bootstrap, because proxy bootstrap
     // should be possible even in master read-only mode.
