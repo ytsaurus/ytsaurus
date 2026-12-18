@@ -253,27 +253,6 @@
         }
     ],
     "test.TestYtFile_aggregate-avg_interval-default.txt.test[Results]": [],
-    "test.TestYtFile_aggregate-group_by_with_where-default.txt.test[Debug]": [
-        {
-            "checksum": "1dbfc361d12a6c5e745340aeca46e41f",
-            "size": 3384,
-            "uri": "https://{canondata_backend}/1936947/683ba14cbe4d4a2a63ca75d5d824767b974ef087/resource.tar.gz#test.test_aggregate-group_by_with_where-default.txt-Debug_/opt.yql"
-        }
-    ],
-    "test.TestYtFile_aggregate-group_by_with_where-default.txt.test[Plan]": [
-        {
-            "checksum": "8ac48481f49af1c5ac663f5b816fb8d7",
-            "size": 5559,
-            "uri": "https://{canondata_backend}/1936947/683ba14cbe4d4a2a63ca75d5d824767b974ef087/resource.tar.gz#test.test_aggregate-group_by_with_where-default.txt-Plan_/plan.txt"
-        }
-    ],
-    "test.TestYtFile_aggregate-group_by_with_where-default.txt.test[Results]": [
-        {
-            "checksum": "4dc1e23b919aac705964615cb20be0d5",
-            "size": 1061,
-            "uri": "https://{canondata_backend}/1936947/683ba14cbe4d4a2a63ca75d5d824767b974ef087/resource.tar.gz#test.test_aggregate-group_by_with_where-default.txt-Results_/results.txt"
-        }
-    ],
     "test.TestYtFile_aggregate-percentile_and_variance-.test[Debug]": [
         {
             "checksum": "4b49426df6e9e8c8d30b65105c61d843",

@@ -1385,9 +1385,9 @@
     ],
     "test.TestYtFile_optimizers-yql_19872_incomplete-.test[Debug]": [
         {
-            "checksum": "f6b7b14dd3a794a9b67470e4fcd06057",
-            "size": 6802,
-            "uri": "https://{canondata_backend}/1936947/f3fdce513ee7689676373693033adba1201e24ee/resource.tar.gz#test.test_optimizers-yql_19872_incomplete--Debug_/opt.yql"
+            "checksum": "20183453547339be1d3bbd78f99bd7fe",
+            "size": 6812,
+            "uri": "https://{canondata_backend}/1942173/b9b4e43bd5ef38c4a49f7f4a7066728cd5d19978/resource.tar.gz#test.TestYtFile_optimizers-yql_19872_incomplete-.test_Debug_/opt.yql"
         }
     ],
     "test.TestYtFile_optimizers-yql_19872_incomplete-.test[Plan]": [

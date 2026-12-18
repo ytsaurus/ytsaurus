@@ -17,7 +17,7 @@ from test_file_common import run_file, run_file_no_cache, get_gateways_config
 
 from yt.yql.tests.common.test_framework.test_utils import infer_yt_schema
 
-DEFAULT_LANG_VER = '2025.01'
+DEFAULT_LANG_VER = '2026.01'
 ASTDIFF_PATH = yql_binary_path('yql/essentials/tools/astdiff/astdiff')
 DATA_PATH = yatest.common.source_path('yt/yql/tests/sql/suites')
 

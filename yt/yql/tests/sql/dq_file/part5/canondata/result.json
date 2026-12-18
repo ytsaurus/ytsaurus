@@ -83,13 +83,6 @@
             "uri": "https://{canondata_backend}/212715/cf68b4366cedfcd59eab5287d35efc4ecca91dc1/resource.tar.gz#test.test_aggregate-avg_interval-default.txt-Plan_/plan.txt"
         }
     ],
-    "test.TestDqFile_aggregate-group_by_with_where-default.txt.test[Plan]": [
-        {
-            "checksum": "f529174444b443c062293bd9c3f2c53e",
-            "size": 5205,
-            "uri": "https://{canondata_backend}/212715/cf68b4366cedfcd59eab5287d35efc4ecca91dc1/resource.tar.gz#test.test_aggregate-group_by_with_where-default.txt-Plan_/plan.txt"
-        }
-    ],
     "test.TestDqFile_aggregate-percentile_and_variance-.test[Plan]": [
         {
             "checksum": "42e502d920e9ac315452ad1938fd6ae9",

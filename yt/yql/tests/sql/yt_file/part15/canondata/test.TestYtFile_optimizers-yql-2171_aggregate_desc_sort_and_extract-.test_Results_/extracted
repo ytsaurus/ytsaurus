@@ -18,7 +18,7 @@
                         <tmp_path>/program.sql:<main>:5:26: Warning: At function: Sort, At function: PersistableRepr, At function: SqlProject
                         	$top_users_by_age_dec = (SELECT
 	                         ^
-                            <tmp_path>/program.sql:<main>:8:6: Warning: At function: AssumeColumnOrderPartial, At function: Aggregate, At function: FlatMap, At lambda, At function: AsList, At function: AddMember
+                            <tmp_path>/program.sql:<main>:8:6: Warning: At function: AssumeColumnOrderPartial, At function: Aggregate, At function: FlatMap, At lambda, At function: AsList, At function: AddMember, At function: PersistableRepr
                             	FROM $data
 	     ^
                                 <tmp_path>/program.sql:<main>:9:14: Warning: At function: /
