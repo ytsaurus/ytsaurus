@@ -624,28 +624,28 @@ class TestSandboxTmpfs(YTEnvSetup):
         create("table", "//tmp/t_output")
         write_table("//tmp/t_input", {"foo": "bar"})
 
-        mapper = b"""#!/usr/bin/env python3
+        file_size_mb = 200
+        file_size = file_size_mb * 1024 * 1024
+        release_file = os.path.join(create_tmpdir("mapped_file"), "release")
 
-import mmap, time
-
-f = open('tmpfs/f', 'r+b')
-mm = mmap.mmap(f.fileno(), 0)
-
-s = mm.read()
-
-time.sleep(10)
-"""
-        create("file", "//tmp/mapper.py")
-        write_file("//tmp/mapper.py", mapper)
-        set("//tmp/mapper.py/@executable", True)
+        def make_mapped_file_command(wait_code, create_dir=False):
+            script = "\n".join([
+                "import mmap, os, time",
+                "f = open('tmpfs/f', 'r+b')",
+                "mm = mmap.mmap(f.fileno(), 0)",
+                "s = mm.read()",
+                wait_code,
+            ])
+            prefix = "mkdir tmpfs; " if create_dir else ""
+            return f'{prefix}fallocate -l {file_size_mb}M tmpfs/f; python3 -c "{script}"'
 
         # String is in process' memory twice: one copy is a mapped tmpfs file and one copy is a local variable s.
         # Process' mmap of tmpfs should not be counted.
         op = map(
-            command="fallocate -l 200M tmpfs/f; python3 mapper.py",
+            command=make_mapped_file_command(f"while not os.path.exists('{release_file}'): time.sleep(0.1)"),
             in_="//tmp/t_input",
             out="//tmp/t_output",
-            file="//tmp/mapper.py",
+            track=False,
             spec={
                 "mapper": {
                     "tmpfs_path": "tmpfs",
@@ -655,57 +655,74 @@ time.sleep(10)
                 "max_failed_job_count": 1,
             },
         )
+
+        def check_running_memory():
+            assert op.get_state() != "failed"
+            if not exists(op.get_path() + "/@progress/job_statistics_v2"):
+                return False
+            return assert_statistics_v2(
+                op,
+                "user_job.max_memory",
+                lambda max_memory: max_memory is not None and max_memory > file_size,
+                job_state="running")
+
+        wait(check_running_memory)
+        with open(release_file, "w"):
+            pass
         op.track()
         assert get(op.get_path() + "/@progress/jobs/aborted/total") == 0
 
-        wait(lambda: assert_statistics(op, "user_job.max_memory", lambda max_memory: max_memory > 200 * 1024 * 1024))
+        wait(lambda: assert_statistics(op, "user_job.max_memory", lambda max_memory: max_memory > file_size))
 
         # Smaps memory tracker is disabled. Job should fail.
-        with raises_yt_error("Memory limit exceeded"):
-            memory_limit = 430 * 1024 * 1024
-            op = map(
-                command="fallocate -l 200M tmpfs/f; python3 mapper.py",
-                in_="//tmp/t_input",
-                out="//tmp/t_output",
-                file="//tmp/mapper.py",
-                spec={
-                    "mapper": {
-                        "tmpfs_path": "tmpfs",
-                        "memory_limit": memory_limit,
-                        "use_smaps_memory_tracker": False,
-                    },
-                    "max_failed_job_count": 1,
+        memory_limit = 430 * 1024 * 1024
+        op = map(
+            command=make_mapped_file_command("time.sleep(1000)"),
+            in_="//tmp/t_input",
+            out="//tmp/t_output",
+            track=False,
+            spec={
+                "mapper": {
+                    "tmpfs_path": "tmpfs",
+                    "memory_limit": memory_limit,
+                    "use_smaps_memory_tracker": False,
                 },
-            )
-            wait(lambda: assert_statistics(
-                op,
-                "user_job.max_memory",
-                lambda max_memory: max_memory > memory_limit,
-                job_state="failed"))
+                "max_failed_job_count": 1,
+            },
+        )
+        with raises_yt_error("Memory limit exceeded"):
+            op.track()
+        # user_job.max_memory excludes tmpfs usage, while memory_limit includes it.
+        wait(lambda: assert_statistics(
+            op,
+            "user_job.max_memory",
+            lambda max_memory: max_memory > memory_limit - file_size,
+            job_state="failed"))
 
         # String is in memory twice: one copy is mapped non-tmpfs file and one copy is a local variable s.
         # Both allocations should be counted.
-        with raises_yt_error("Process exited with code .*"):
-            memory_limit = 300 * 1024 * 1024
-            op = map(
-                command="fallocate -l 200M tmpfs/f; python3 mapper.py",
-                in_="//tmp/t_input",
-                out="//tmp/t_output",
-                file="//tmp/mapper.py",
-                spec={
-                    "mapper": {
-                        "tmpfs_path": "other_tmpfs",
-                        "memory_limit": memory_limit,
-                        "use_smaps_memory_tracker": True,
-                    },
-                    "max_failed_job_count": 1,
+        memory_limit = 300 * 1024 * 1024
+        op = map(
+            command=make_mapped_file_command("time.sleep(1000)", create_dir=True),
+            in_="//tmp/t_input",
+            out="//tmp/t_output",
+            track=False,
+            spec={
+                "mapper": {
+                    "tmpfs_path": "other_tmpfs",
+                    "memory_limit": memory_limit,
+                    "use_smaps_memory_tracker": True,
                 },
-            )
-            wait(lambda: assert_statistics(
-                op,
-                "user_job.max_memory",
-                lambda max_memory: max_memory > memory_limit,
-                job_state="failed"))
+                "max_failed_job_count": 1,
+            },
+        )
+        with raises_yt_error("Memory limit exceeded"):
+            op.track()
+        wait(lambda: assert_statistics(
+            op,
+            "user_job.max_memory",
+            lambda max_memory: max_memory > memory_limit,
+            job_state="failed"))
 
     @authors("psushin")
     def test_inner_files(self):
