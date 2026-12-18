@@ -207,7 +207,25 @@ func (r *Response) internalHolder(name string) *flow.StatesHolder[flow.InternalS
 
 func (r *Response) externalHolder(name string) *flow.StatesHolder[flow.ExternalState] {
 	r.tb.Helper()
-	return r.stateHolder(name, r.runtime.ExternalState)
+
+	holder, err := r.runtime.ExternalState(name)
+	switch {
+	case err == nil:
+		return holder
+	case errors.Is(err, flow.ErrStateNotRead):
+		return nil
+	case errors.Is(err, flow.ErrUnknownState) && r.joinedStateDeclared(name):
+		// A joined state is read-only by protocol, so it probes as never written.
+		return nil
+	default:
+		r.tb.Fatalf("flowtest: %v", err)
+		return nil
+	}
+}
+
+func (r *Response) joinedStateDeclared(name string) bool {
+	_, err := r.runtime.JoinedExternalState(name)
+	return err == nil || errors.Is(err, flow.ErrStateNotRead)
 }
 
 func (r *Response) joinedHolder(name string) *flow.StatesHolder[flow.ExternalState] {

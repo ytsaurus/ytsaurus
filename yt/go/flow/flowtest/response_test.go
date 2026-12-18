@@ -244,6 +244,33 @@ func TestHarnessDeliversUnseededExternalStateAsNullRow(t *testing.T) {
 	require.Equal(t, observation{accessorOK: false, holderOK: true, rowHasCell: false}, seen)
 }
 
+func TestResponseReportsAJoinedStateAsNeverWritten(t *testing.T) {
+	h := enricherHarness(t)
+	key := h.Key(Row{"user": "bob"})
+	h.PutJoinedExternalState("/profiles", key, Row{"plan": "gold"})
+
+	unread := h.Process()
+	require.False(t, unread.ExternalStateWritten("/profiles"))
+
+	r := h.Process(h.KeyedMessage("events", key, Row{"user": "bob"}))
+
+	require.False(t, r.ExternalStateWritten("/profiles"))
+	require.Zero(t, r.ExternalStateLen("/profiles"))
+	require.False(t, r.ExternalStateReset("/profiles", key))
+	require.Nil(t, r.ExternalStateRow("/profiles", key))
+	require.Equal(t, Row{"plan": "gold"}, r.JoinedExternalStateRow("/profiles", key))
+}
+
+func TestResponseFailsOnAStateDeclaredNowhere(t *testing.T) {
+	reported := failure(t, func(tb testing.TB) {
+		h := enricherHarness(tb)
+		key := h.Key(Row{"user": "bob"})
+		h.PutJoinedExternalState("/profiles", key, Row{"plan": "gold"})
+		h.Process(h.KeyedMessage("events", key, Row{"user": "bob"})).ExternalStateWritten("/nonesuch")
+	})
+	require.Contains(t, reported, "undeclared state")
+}
+
 func TestResponseSplitsMessagesByStream(t *testing.T) {
 	computation := flow.NewRowComputation("fanout", flow.RowFunc(
 		func(_ context.Context, rt flow.Runtime, msg flow.ExtendedMessage, out flow.OutputCollector) error {
