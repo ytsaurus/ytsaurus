@@ -76,7 +76,10 @@ class TStaticTableExportWriterResource
 public:
     YT_FLOW_EXTEND_PARAMETERS(TStaticTableExportWriterParameters);
 
-    TStaticTableExportWriterResource(TResourceContextPtr context, TDynamicResourceContextPtr dynamicContext);
+    TStaticTableExportWriterResource(
+        TResourceContextPtr context,
+        TDynamicResourceContextPtr dynamicContext,
+        TStaticTableExportWriterStoragePtr storage = nullptr);
     ~TStaticTableExportWriterResource() override;
 
     IStaticTableExportParticipantPtr RegisterPartition(
