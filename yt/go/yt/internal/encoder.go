@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
+	"reflect"
 
 	"golang.org/x/xerrors"
 
@@ -215,6 +216,61 @@ func (e *Encoder) LinkNode(
 	call := e.newCall(NewLinkNodeParams(target, link, options))
 	err = e.do(ctx, call, LinkNodeResultDecoder(&id))
 	return
+}
+
+func (e *Encoder) Concatenate(
+	ctx context.Context,
+	sources []ypath.YPath,
+	destination ypath.YPath,
+	options *yt.ConcatenateOptions,
+) (err error) {
+	if sources, destination, err = PrepareConcatenatePaths(sources, destination); err != nil {
+		return
+	}
+	call := e.newCall(NewConcatenateParams(sources, destination, options))
+	call.DisableRetries = true
+	err = e.do(ctx, call, noopResultDecoder)
+	return
+}
+
+// PrepareConcatenatePaths checks the arguments of Concatenate and converts node ids to paths.
+// An empty source list is rejected: the command would overwrite the destination with nothing.
+// A yt.NodeID is converted to its "#<id>" path, because its YSON form is a bare GUID.
+func PrepareConcatenatePaths(
+	sources []ypath.YPath,
+	destination ypath.YPath,
+) (preparedSources []ypath.YPath, preparedDestination ypath.YPath, err error) {
+	if len(sources) == 0 {
+		return nil, nil, xerrors.New("concatenate: sources must be non-empty")
+	}
+	preparedSources = make([]ypath.YPath, 0, len(sources))
+	for i, source := range sources {
+		source, err = prepareConcatenatePath(source)
+		if err != nil {
+			return nil, nil, xerrors.Errorf("concatenate: source %d: %w", i, err)
+		}
+		preparedSources = append(preparedSources, source)
+	}
+	if preparedDestination, err = prepareConcatenatePath(destination); err != nil {
+		return nil, nil, xerrors.Errorf("concatenate: destination: %w", err)
+	}
+	return
+}
+
+func prepareConcatenatePath(path ypath.YPath) (ypath.YPath, error) {
+	if path == nil {
+		return nil, xerrors.New("path is nil")
+	}
+	if v := reflect.ValueOf(path); v.Kind() == reflect.Pointer && v.IsNil() {
+		return nil, xerrors.New("path is nil")
+	}
+	switch p := path.(type) {
+	case yt.NodeID:
+		return p.YPath(), nil
+	case *yt.NodeID:
+		return p.YPath(), nil
+	}
+	return path, nil
 }
 
 func (e *Encoder) LockNode(
