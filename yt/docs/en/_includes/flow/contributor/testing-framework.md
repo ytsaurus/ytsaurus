@@ -48,4 +48,10 @@ ya make -A --test-param DUMP_BACKTRACES_IF_HANGS=1
 
 `FlowTestBase` reads clusters from `yt_cluster_info.json` in the test output directory, preserving their order: the first cluster is primary, and the rest are replicas. A recipe without this file can provide one primary cluster through `YT_PROXY` and `YT_PROXY_URL_ALIASING_CONFIG`. `YT_PROXY` may name an alias in this dictionary or contain an address matching exactly one alias. An unknown or ambiguous address requires an unambiguous alias or the standard metadata file. Alias entries do not add test replicas.
 
-When the file is present, `YT_PROXY`, if supplied, must resolve to its primary cluster address. Addresses for names present in both the file and the alias dictionary must agree; extra aliases are allowed. For local tests, the framework sets `YT_USER=root` and a test `YT_TOKEN` before creating clients and passes the test token explicitly. `EXTERNAL_YT_CONFIG` keeps its existing cluster and path semantics.
+When the file is present, `YT_PROXY`, if supplied, must resolve to its primary cluster address. Addresses for names present in both the file and the alias dictionary must agree; extra aliases are allowed. For local tests, the framework sets `YT_USER=root` and a test `YT_TOKEN` before creating clients and passes the test token explicitly.
+
+## Working directories on external clusters
+
+Set a unique `path` for each run in `EXTERNAL_YT_CONFIG`. Each time `FlowTestBase` sets up a test class, it creates `<path>/<local-username>/<uuid>` on every configured cluster. Processes running tests from the same class in parallel use separate directories.
+
+After the last test in the class, `teardown_class()` removes only the UUID directory created during setup on each cluster, even if a test failed. The parent directory and other processes' data stay intact. If the process stops before teardown or cleanup fails, verify which UUID directory belongs to that process before removing it manually.

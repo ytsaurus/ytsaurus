@@ -4,6 +4,8 @@
 
 #include <yt/yt/client/table_client/public.h>
 
+#include <yt/yt/core/actions/public.h>
+
 #include <yt/yt/core/yson/public.h>
 
 #include <yt/yt/library/query/base/query_preparer.h>
@@ -32,6 +34,9 @@ struct IFilterMatcher
     virtual TErrorOr<bool> Match(
         const TNonOwningAttributePayload& attributePayload,
         NTableClient::TRowBufferPtr rowBuffer = nullptr) const = 0;
+
+    //! See IExpressionEvaluator::GenerateCode.
+    virtual TFuture<void> GenerateCode(const IInvokerPtr& invoker) const = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(IFilterMatcher)

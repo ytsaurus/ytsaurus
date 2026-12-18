@@ -27,8 +27,13 @@ def main():
 )
 @click.option(
     "-i",
-    "--input",
+    "--master-input",
     required=True,
+    help="Directory with master access log tables.",
+)
+@click.option(
+    "--proxy-input",
+    help="Directory with proxy access log tables.",
 )
 @click.option(
     "-o",
@@ -113,12 +118,12 @@ def main():
     ),
 )
 def import_access_log_tables(
-    cluster, input, tmp, output, max_parallel_ops, period, pool, max_tables, store_for,
+    cluster, master_input, proxy_input, tmp, output, max_parallel_ops, period, pool, max_tables, store_for,
     network_project, node_id_dict_path, node_id_dict_cluster, users_to_ignore, token_env_variable,
     recompute_stale, recompute_stale_delay_hours, keep_1d,
 ):
     bulk(
-        cluster, input, tmp, output, max_parallel_ops, period, pool, max_tables, store_for,
+        cluster, master_input, proxy_input, tmp, output, max_parallel_ops, period, pool, max_tables, store_for,
         network_project, node_id_dict_cluster, node_id_dict_path, users_to_ignore,
         token_env_variable, recompute_stale, datetime.timedelta(hours=recompute_stale_delay_hours), keep_1d,
     )
@@ -135,8 +140,13 @@ def import_access_log_tables(
 )
 @click.option(
     "-i",
-    "--input",
+    "--master-input",
     required=True,
+    help="Directory with master access log tables.",
+)
+@click.option(
+    "--proxy-input",
+    help="Directory with proxy access log tables.",
 )
 @click.option(
     "-o",
@@ -186,8 +196,14 @@ def import_access_log_tables(
     default=False,
     help="Recompute outputs when source table @modification_time changed since last run.",
 )
-def import_single_table(cluster, pool, input, tmp, output, max_parallel_ops, path, network_project, node_id_dict_path, node_id_dict_cluster, users_to_ignore, token_env_variable, recompute_stale):
-    import_single(cluster, pool, input, tmp, output, max_parallel_ops, path, network_project, node_id_dict_cluster, node_id_dict_path, users_to_ignore, token_env_variable, recompute_stale)
+def import_single_table(
+    cluster, pool, master_input, proxy_input, tmp, output, max_parallel_ops, path, network_project, node_id_dict_path,
+    node_id_dict_cluster, users_to_ignore, token_env_variable, recompute_stale,
+):
+    import_single(
+        cluster, pool, master_input, proxy_input, tmp, output, max_parallel_ops, path, network_project, node_id_dict_cluster,
+        node_id_dict_path, users_to_ignore, token_env_variable, recompute_stale,
+    )
 
 
 @main.command("clear")
@@ -198,8 +214,13 @@ def import_single_table(cluster, pool, input, tmp, output, max_parallel_ops, pat
 )
 @click.option(
     "-i",
-    "--input",
+    "--master-input",
     required=True,
+    help="Directory with master access log tables.",
+)
+@click.option(
+    "--proxy-input",
+    help="Directory with proxy access log tables.",
 )
 @click.option(
     "-o",
@@ -216,8 +237,8 @@ def import_single_table(cluster, pool, input, tmp, output, max_parallel_ops, pat
     type=str,
     default=DEFAULT_TOKEN_ENV_VARIABLE,
 )
-def clear_excess(cluster, input, output, store_for, token_env_variable):
-    clear(cluster, input, output, store_for, token_env_variable)
+def clear_excess(cluster, master_input, proxy_input, output, store_for, token_env_variable):
+    clear(cluster, master_input, proxy_input, output, store_for, token_env_variable)
 
 
 if __name__ == '__main__':

@@ -503,6 +503,13 @@
             "uri": "https://{canondata_backend}/1781765/4a75ddc9f037a74877e1bb0159edb9c6b5389d03/resource.tar.gz#test.test_order_by-literal_empty_list_sort--Plan_/plan.txt"
         }
     ],
+    "test.TestDqFile_order_by-order_by_hidden_decimal-.test[Plan]": [
+        {
+            "checksum": "cb572df4f6c04cba4ee16241c114cbc1",
+            "size": 4199,
+            "uri": "https://{canondata_backend}/1942671/368efe53e690825cb8d95a2ff17340b4c99b8c7d/resource.tar.gz#test.TestDqFile_order_by-order_by_hidden_decimal-.test_Plan_/plan.txt"
+        }
+    ],
     "test.TestDqFile_order_by-order_by_tablerow_column-.test[Plan]": [
         {
             "checksum": "e9376bb0b69cb6fa1ef47ba480e3d109",

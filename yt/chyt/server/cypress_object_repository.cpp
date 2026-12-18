@@ -506,7 +506,7 @@ void TCypressObjectRepository::WriteMaterializedView(
                 .With(resultOrError);
         }
 
-        coordinator->InitializeProgress(
+        coordinator->InitializeView(
             queryContext->Client(),
             transaction,
             resultOrError.Value(),

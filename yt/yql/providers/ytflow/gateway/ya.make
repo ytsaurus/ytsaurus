@@ -1,6 +1,8 @@
 YQL_LIBRARY()
 
 PEERDIR(
+    contrib/ydb/library/yql/providers/pq/provider
+
     library/cpp/threading/future
     library/cpp/yson/node
     library/cpp/yt/misc
@@ -35,7 +37,6 @@ PEERDIR(
     yt/yt/flow/library/cpp/pipeline_helpers
     yt/yt/flow/library/cpp/pipeline_tables
     yt/yt/flow/library/cpp/common
-    yt/yt/flow/library/cpp/vanilla
 
 )
 
@@ -44,6 +45,7 @@ SRCS(
     yql_ytflow_config_clusters.cpp
     yql_ytflow_mkql_compiler.cpp
     yql_ytflow_pipeline_ownership.cpp
+    yql_ytflow_pipeline_runtime.cpp
     yql_ytflow_pipeline_spec.cpp
     yql_ytflow_prepare_common.cpp
     yql_ytflow_prepare_yt.cpp

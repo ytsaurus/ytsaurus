@@ -553,6 +553,29 @@ TEST_F(TSimpleExternalStateManagerTest, SecondPreloadKeepsMutatedState)
     ExpectSingleDelete(manager, 1, "k1");
 }
 
+TEST_F(TSimpleExternalStateManagerTest, PayloadAccessWithPendingColumns)
+{
+    auto manager = MakeManager();
+    ExpectLookups(1);
+    auto key = MakeKey(1ul, "k1");
+    Preload(manager, {key});
+    auto& state = GetTypedState(manager, key)->Get();
+
+    state.SetColumnValue("updated_at", std::nullopt);
+    EXPECT_THROW_WITH_SUBSTRING(state.GetPayload(), "ConstructPayload");
+    const auto& row = state.ConstructPayload();
+    EXPECT_EQ(GetColumn(row, state.GetSchema(), "updated_at").Type, EValueType::Null);
+    EXPECT_EQ(&state.GetPayload(), &row);
+
+    state.SetColumnValue("updated_at", ui64{42});
+    TPayloadBuilder builder(state.GetSchema());
+    builder.Set(std::string("new"), "payload");
+    state.SetPayload(builder.Finish());
+
+    EXPECT_EQ(GetColumnValue<std::string>(state.GetPayload(), state.GetSchema(), "payload"), "new");
+    EXPECT_EQ(state.GetColumn("updated_at").Type, EValueType::Null);
+}
+
 TEST_F(TSimpleExternalStateManagerTest, EraseWithoutPreloadStagesDeleteRow)
 {
     auto manager = MakeManager();

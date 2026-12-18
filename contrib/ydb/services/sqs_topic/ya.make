@@ -1,0 +1,73 @@
+LIBRARY()
+
+SRCS(
+    actor.cpp
+    change_message_visibility.cpp
+    config.cpp
+    consumer_attributes.cpp
+    create_queue.cpp
+    delete_message.cpp
+    delete_queue.cpp
+    error.cpp
+    get_queue_attributes.cpp
+    get_queue_url.cpp
+    limits.cpp
+    list_queues.cpp
+    purge_queue.cpp
+    receipt.cpp
+    receive_message.cpp
+    send_message.cpp
+    set_queue_attributes.cpp
+    sqs_topic_proxy.cpp
+    statuses.cpp
+    utils.cpp
+)
+
+PEERDIR(
+    library/cpp/digest/md5
+    library/cpp/json
+    library/cpp/openssl/crypto
+    library/cpp/string_utils/base64
+    contrib/ydb/core/base
+    contrib/ydb/core/grpc_services
+    contrib/ydb/core/grpc_services/base
+    contrib/ydb/core/metering
+    contrib/ydb/core/persqueue/events
+    contrib/ydb/core/persqueue/public
+    contrib/ydb/core/persqueue/public/describer
+    contrib/ydb/core/persqueue/public/list_topics
+    contrib/ydb/core/persqueue/public/metrics
+    contrib/ydb/core/persqueue/public/mlp
+    contrib/ydb/core/persqueue/public/ru_quoter
+    contrib/ydb/core/persqueue/public/schema
+    contrib/ydb/core/protos
+    contrib/ydb/core/tx/scheme_cache
+    contrib/ydb/core/util
+    contrib/ydb/core/ymq/attributes
+    contrib/ydb/core/ymq/base
+    contrib/ydb/core/ymq/error
+    contrib/ydb/library/aclib
+    contrib/ydb/library/actors/core
+    contrib/ydb/library/grpc/server
+    contrib/ydb/library/http_proxy/error
+    contrib/ydb/library/persqueue/topic_parser
+    contrib/ydb/library/services
+    contrib/ydb/public/api/grpc/draft
+    contrib/ydb/public/api/protos
+    contrib/ydb/services/datastreams/codes
+    contrib/ydb/services/lib/actors
+    contrib/ydb/services/sqs_topic/protos/receipt
+    contrib/ydb/services/sqs_topic/queue_url
+    contrib/ydb/services/sqs_topic/queue_url/holder
+)
+
+END()
+
+RECURSE(
+    protos
+    queue_url
+)
+
+RECURSE_FOR_TESTS(
+    ut
+)

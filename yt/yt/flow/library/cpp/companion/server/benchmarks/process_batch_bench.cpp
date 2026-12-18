@@ -12,14 +12,20 @@
 
 #include <yt/yt/flow/library/cpp/companion/client/batch_codec.h>
 #include <yt/yt/flow/library/cpp/companion/client/companion_proxy.h>
+#include <yt/yt/flow/library/cpp/companion/client/state_codec.h>
 
 #include <yt/yt/flow/library/cpp/computation/simple_external_state_manager.h>
 
 #include <yt/yt/flow/library/cpp/process_function/testing/entity_builders.h>
 
+#include <yt/yt/core/bus/tcp/client.h>
+#include <yt/yt/core/bus/tcp/config.h>
+
 #include <yt/yt/core/concurrency/scheduler_api.h>
 
 #include <yt/yt/core/misc/finally.h>
+
+#include <yt/yt/core/rpc/bus/channel.h>
 
 #include <yt/yt/core/rpc/message.h>
 
@@ -33,6 +39,8 @@
 #include <util/folder/tempdir.h>
 
 #include <util/generic/map.h>
+
+#include <util/system/env.h>
 
 namespace NYT::NFlow::NCompanionServer {
 
@@ -117,7 +125,11 @@ public:
     TBenchmarkServer()
     {
         auto config = New<NCompanion::TCompanionExecutionConfig>();
-        config->UnixDomainSocketPath = SocketPath_;
+        if (UseTcp_) {
+            config->Port = Port_;
+        } else {
+            config->UnixDomainSocketPath = SocketPath_;
+        }
         config->ClusterUrl = "benchmark";
         config->PipelinePath = "//benchmark";
         config->MonitoringPort = MonitoringPort_;
@@ -134,17 +146,25 @@ public:
 
     NCompanion::TCompanionProxy CreateProxy() const
     {
-        return NCompanion::CreateUnixSocketCompanionProxy(SocketPath_);
+        if (!UseTcp_) {
+            return NCompanion::CreateUnixSocketCompanionProxy(SocketPath_);
+        }
+        // The client and server share a process. Force the loopback socket path.
+        auto config = NBus::NTcp::TBusClientConfig::CreateTcp(Format("localhost:%v", static_cast<int>(Port_)));
+        config->EnableLocalBypass = false;
+        return NCompanion::TCompanionProxy(NRpc::NBus::CreateBusChannel(NBus::NTcp::CreateBusClient(std::move(config))));
     }
 
 private:
+    const bool UseTcp_ = GetEnv("YT_FLOW_BENCHMARK_TCP") == "1";
+    const ::NTesting::TPortHolder Port_ = ::NTesting::GetFreePort();
     TTempDir SocketDirectory_;
     const std::string SocketPath_ = (SocketDirectory_.Path() / "rpc.sock").GetPath();
-    ::NTesting::TPortHolder MonitoringPort_ = ::NTesting::GetFreePort();
+    const ::NTesting::TPortHolder MonitoringPort_ = ::NTesting::GetFreePort();
     TCompanionServerPtr Server_;
 };
 
-//! Measures RPC round trips with pre-encoded payloads. Includes copying the request template.
+//! Includes request serialization from messages and pre-encoded external state values.
 //! Each benchmark thread uses its own client channel.
 void BM_ProcessBatch(benchmark::State& state)
 {
@@ -213,11 +233,8 @@ void BM_ProcessBatch(benchmark::State& state)
         NConcurrency::WaitFor(request->Invoke()).ThrowOnError();
     });
 
-    NProto::NCompanion::TReqProcessBatch data;
-    std::vector<TSharedRef> attachments;
-    ToProto(data.mutable_request_id(), TGuid::Create());
-    ToProto(data.mutable_job_id(), jobId);
-    data.set_computation_id("benchmark");
+    std::vector<TInputMessageConstPtr> messages;
+    std::vector<NCompanion::TStateHolder<TSharedRef>> states;
     std::string payload(payloadSize, 'x');
     for (int index = 0; index < messageCount; ++index) {
         auto message = NTesting::MakeTestMessage(TStreamId("input"), MakeKey(ui64(index)), schema, [&] (TMessageBuilder& builder) {
@@ -225,40 +242,47 @@ void BM_ProcessBatch(benchmark::State& state)
             builder.Payload().Set(ui64(index), "key");
             builder.Payload().Set(payload, "payload");
         });
-        auto* target = data.add_messages();
-        auto* protoMessage = target->mutable_message();
-        ToProto(protoMessage, *message, streamSpecs);
-        NCompanion::MoveMessagePayloadToAttachment(protoMessage, &attachments, target->mutable_payload_attachment());
-        ToProto(target->mutable_key(), message->Key);
+        messages.push_back(std::move(message));
     }
     for (int index = 0; index < stateCount; ++index) {
-        auto name = Format("state_%v", index);
-        data.add_internal_states()->set_name(name);
-        auto* external = data.add_external_states();
-        external->set_name(name);
-        auto* joined = data.add_joined_external_states();
-        joined->set_name(Format("joined_%v", index));
-        for (auto* target : {external, joined}) {
-            target->set_schema(ToProto(NYson::ConvertToYsonString(schema)));
-            for (int key = 0; key < messageCount; ++key) {
-                auto* item = target->add_stateitems();
-                item->set_reset(false);
-                ToProto(item->mutable_key(), MakeKey(ui64(key)));
-                TPayloadBuilder builder(schema);
-                builder.Set(ui64(key), "key");
-                builder.Set(payload, "payload");
-                NCompanion::AddBatchAttachment(
-                    &attachments,
-                    item->mutable_state_attachment(),
-                    TSharedRef::FromString(ToProto<TProtobufString>(builder.Finish())));
+        for (auto prefix : {"state", "joined"}) {
+            auto& holder = states.emplace_back();
+            holder.StateName = TStateName(Format("%v_%v", prefix, index));
+            holder.Schema = schema;
+            for (const auto& message : messages) {
+                holder.StateItems.push_back({
+                    .Key = message->Key,
+                    .State = TSharedRef::FromString(ToProto<TProtobufString>(message->Payload)),
+                });
             }
         }
     }
 
-    auto invoke = [&] {
+    auto makeRequest = [&] {
         auto request = proxy.ProcessBatch();
-        request->CopyFrom(data);
-        request->Attachments() = attachments;
+        ToProto(request->mutable_request_id(), TGuid::Create());
+        ToProto(request->mutable_job_id(), jobId);
+        request->set_computation_id("benchmark");
+        NCompanion::TBatchAttachmentBuilder attachments(&request->Attachments());
+        request->mutable_messages()->Reserve(messageCount);
+        for (const auto& message : messages) {
+            auto* target = request->add_messages();
+            attachments.EncodeMessage(target->mutable_message(), *message, streamSpecs, target->mutable_payload_attachment());
+            ToProto(target->mutable_key(), message->Key);
+        }
+
+        for (int index = 0; index < stateCount; ++index) {
+            request->add_internal_states()->set_name(ToProto<TProtobufString>(internalNames[index]));
+            NCompanion::SerializeStateHolder(request->add_external_states(), &attachments, states[2 * index], NCompanion::EStateDirection::Request);
+            NCompanion::SerializeStateHolder(request->add_joined_external_states(), &attachments, states[2 * index + 1], NCompanion::EStateDirection::Request);
+        }
+
+        attachments.Finish();
+        return request;
+    };
+
+    auto invoke = [&] {
+        auto request = makeRequest();
         auto response = request->Invoke().BlockingGet().ValueOrThrow();
         YT_VERIFY(response->status() == NProto::NCompanion::RS_OK);
         return response;
@@ -266,10 +290,13 @@ void BM_ProcessBatch(benchmark::State& state)
     for (int index = 0; index < 3; ++index) {
         invoke();
     }
+
     const auto responseSize = [&] {
         auto warmResponse = invoke();
         YT_VERIFY(warmResponse->data().internal_states_size() == stateCount);
         YT_VERIFY(warmResponse->data().external_states_size() == stateCount);
+
+        state.counters["response_parts"] = benchmark::Counter(warmResponse->Attachments().size(), benchmark::Counter::kAvgThreads);
         auto responseMessage = warmResponse->GetResponseMessage();
         return NRpc::GetMessageBodySize(responseMessage) + NRpc::GetTotalMessageAttachmentSize(responseMessage);
     }();
@@ -277,10 +304,14 @@ void BM_ProcessBatch(benchmark::State& state)
         auto response = invoke();
         benchmark::DoNotOptimize(response);
     }
-    auto requestSize = data.ByteSizeLong();
-    for (const auto& attachment : attachments) {
+
+    auto request = makeRequest();
+    state.counters["request_parts"] = benchmark::Counter(request->Attachments().size(), benchmark::Counter::kAvgThreads);
+    auto requestSize = request->ByteSizeLong();
+    for (const auto& attachment : request->Attachments()) {
         requestSize += attachment.Size();
     }
+
     state.SetItemsProcessed(state.iterations() * messageCount);
     state.SetBytesProcessed(state.iterations() * requestSize);
     state.counters["request_bytes"] = benchmark::Counter(requestSize, benchmark::Counter::kAvgThreads);
@@ -290,7 +321,10 @@ void BM_ProcessBatch(benchmark::State& state)
 BENCHMARK(BM_ProcessBatch)
     ->Args({0, 0, 0, 0})
     ->Args({100, 0, 128, 0})
+    ->Args({128, 16, 16, 0})
+    ->Args({128, 16, 64, 0})
     ->Args({128, 16, 512, 0})
+    ->Args({128, 16, 4_KB, 0})
     ->Args({110, 0, 1_MB, 1})
     ->Threads(1)
     ->Threads(2)

@@ -3,8 +3,9 @@ import logging
 import os
 import socket
 import time
+import uuid
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Optional
 
@@ -270,6 +271,13 @@ class FlowTestBase:
 
     @classmethod
     def setup_class(cls):
+        # Pytest skips teardown_class if setup_class fails.
+        with ExitStack() as cleanup:
+            cls._setup_class(cleanup)
+            cls._class_cleanup = cleanup.pop_all()
+
+    @classmethod
+    def _setup_class(cls, cleanup: ExitStack):
         cls.external_yt_config = _load_external_yt_config()
 
         if cls.external_yt_config is None:
@@ -292,9 +300,8 @@ class FlowTestBase:
             cls.remote_cluster_names = [c.cluster_name for c in cfg.clusters[1:]]
             cls.cluster_name_to_client = {c.cluster_name: yt_wrapper.YtClient(proxy=c.proxy_url) for c in cfg.clusters}
             cls.cluster_name_to_url = {c.cluster_name: c.proxy_url for c in cfg.clusters}
-            # Append the developer's local username so concurrent runs by different
-            # users don't stomp on each other.
-            cls.base_work_yt_path = f"{cfg.path}/{getpass.getuser()}"
+            # Split tests can run setup for the same class in multiple processes.
+            cls.base_work_yt_path = f"{cfg.path}/{getpass.getuser()}/{uuid.uuid4().hex}"
             cls.tablet_cell_bundle = cfg.tablet_cell_bundle
             cls.primary_medium = cfg.primary_medium
             cls.RPC_PROXY_ROLE = cfg.proxy_role
@@ -304,6 +311,7 @@ class FlowTestBase:
         cls.path_to_run = yatest.common.output_path()
 
         cls.port_manager = PortManager()
+        cleanup.callback(cls.port_manager.release)
         cls.pm = cls.port_manager  # TODO(pechatnov): Remove this field.
 
         url_aliasing_config = yson.loads(os.environ.get("YT_PROXY_URL_ALIASING_CONFIG", "{}").encode("utf-8"))
@@ -323,12 +331,10 @@ class FlowTestBase:
         with open(cls.rpc_driver_config_path, "wb") as f:
             yson.dump(cls.rpc_driver_config, f)
 
-        # On external clusters state persists across runs; wipe the developer's
-        # subdirectory once per test class so every run starts from a clean slate.
         if cls.external_yt_config is not None:
             for client in cls.cluster_name_to_client.values():
-                client.remove(cls.base_work_yt_path, recursive=True, force=True)
                 client.create("map_node", cls.base_work_yt_path, recursive=True)
+                cleanup.callback(client.remove, cls.base_work_yt_path, recursive=True, force=True)
 
         cls.log_test_info()
 
@@ -350,7 +356,7 @@ class FlowTestBase:
 
     @classmethod
     def teardown_class(cls):
-        cls.port_manager.release()
+        cls._class_cleanup.close()
 
     @classmethod
     def log_test_info(cls):

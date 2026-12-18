@@ -23,6 +23,7 @@ PEERDIR(
 
 SRCS(
     yql_ytflow_pipeline_ownership_ut.cpp
+    yql_ytflow_pipeline_runtime_ut.cpp
     yql_ytflow_pipeline_spec_ut.cpp
     yql_ytflow_pipeline_tables_ut.cpp
     yql_ytflow_utils_ut.cpp

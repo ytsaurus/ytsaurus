@@ -47,6 +47,7 @@ target_link_libraries(library-cpp-common PUBLIC
   common-worker-proto
   library-cpp-misc
   yt-yt-core
+  yt-core-http
   library-signature-common
   library-signature-validation
   flow-controller-proto
@@ -67,6 +68,7 @@ target_link_libraries(library-cpp-common PUBLIC
   cpp-containers-absl
   cpp-containers-insert_only_concurrent_cache
   cpp-string_utils-levenshtein_diff
+  cpp-string_utils-quote
 )
 
 target_sources(library-cpp-common PRIVATE
@@ -105,10 +107,12 @@ target_sources(library-cpp-common PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/message_batcher.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/message_migration.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/message.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/message_trace_context.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/output_collector.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/payload_converter.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/payload_validation.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/payload.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/pipeline_ui_link.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/process_function.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/process_function_graph.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/public.cpp

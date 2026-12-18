@@ -11,12 +11,20 @@
 #include <yt/yt/client/table_client/row_buffer.h>
 #include <yt/yt/client/table_client/schema.h>
 
+#include <yt/yt/core/actions/future.h>
+#include <yt/yt/core/actions/invoker_util.h>
+
 #include <yt/yt/core/concurrency/context_switch.h>
+
 #include <yt/yt/core/ypath/tokenizer.h>
+
 #include <yt/yt/core/yson/string.h>
+
 #include <yt/yt/core/ytree/convert.h>
 
 #include <yt/yt/library/query/base/query_preparer.h>
+
+#include <yt/yt/library/query/engine/folding_profiler.h>
 
 #include <yt/yt/library/query/engine_api/query_evaluator.h>
 
@@ -184,6 +192,12 @@ public:
         return Evaluate(std::vector<TNonOwningAttributePayload>{attributePayload}, rowBuffer);
     }
 
+    TFuture<void> GenerateCode(const IInvokerPtr& /*invoker*/) const override
+    {
+        // The code is generated at creation.
+        return OKFuture;
+    }
+
 protected:
     const TTableSchemaPtr Schema_;
 
@@ -204,21 +218,67 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+NQueryClient::TConstFunctionProfilerMapPtr GetFunctionProfilers(const TExpressionFunctionRegistry* functions)
+{
+    return functions && functions->GetTypeInferrers()
+        ? functions->GetFunctionProfilers()
+        : NQueryClient::GetBuiltinFunctionProfilers();
+}
+
+NQueryClient::TConstExpressionPtr PrepareOrmExpression(
+    const NQueryClient::TParsedSource& parsedQuery,
+    const TTableSchema& schema,
+    const TExpressionFunctionRegistry* functions)
+{
+    try {
+        auto typeInferrers = functions ? functions->GetTypeInferrers() : nullptr;
+        return typeInferrers
+            ? NQueryClient::PrepareExpression(parsedQuery, schema, typeInferrers)
+            : NQueryClient::PrepareExpression(parsedQuery, schema);
+    } catch (const std::exception& ex) {
+        THROW_ERROR_EXCEPTION("Failed to create query evaluation context")
+            .With("source", parsedQuery.Source)
+            .With(ex);
+    }
+}
+
+//! Fills the literals and opaque data of #context and returns its native code generator.
+NQueryClient::TCGExpressionGenerator ProfileExpression(
+    NQueryClient::TQueryEvaluationContext* context,
+    const TTableSchemaPtr& schema,
+    const NQueryClient::TConstFunctionProfilerMapPtr& functionProfilers)
+{
+    return NQueryClient::Profile(
+        context->Expression,
+        schema,
+        /*id*/ nullptr,
+        &context->Variables,
+        /*useCanonicalNullRelations*/ false,
+        NCodegen::EExecutionBackend::Native,
+        functionProfilers);
+}
+
+void InstantiateExpression(
+    NQueryClient::TQueryEvaluationContext* context,
+    const NQueryClient::TCGExpressionImage& image)
+{
+    context->Instance = image.Instantiate();
+    // YTORM-553 Initialize variables.
+    context->Variables.GetLiteralValues();
+}
+
 NQueryClient::TQueryEvaluationContextPtr CreateEvaluationContext(
     const NQueryClient::TParsedSource& parsedQuery,
     const TTableSchemaPtr& schema,
     const TExpressionFunctionRegistry* functions)
 {
-    auto typeInferrers = functions ? functions->GetTypeInferrers() : nullptr;
-    if (!typeInferrers) {
-        return NQueryClient::CreateQueryEvaluationContext(parsedQuery, schema);
-    }
+    auto expression = PrepareOrmExpression(parsedQuery, *schema, functions);
 
     try {
         return NQueryClient::CreateQueryEvaluationContext(
-            NQueryClient::PrepareExpression(parsedQuery, *schema, typeInferrers),
+            std::move(expression),
             schema,
-            functions->GetFunctionProfilers());
+            GetFunctionProfilers(functions));
     } catch (const std::exception& ex) {
         THROW_ERROR_EXCEPTION("Failed to create query evaluation context")
             .With("source", parsedQuery.Source)
@@ -258,6 +318,56 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Native code of an expression; shared by the evaluation contexts of all threads.
+struct TCompiledExpression final
+{
+    NQueryClient::TCGExpressionImage Image;
+    //! Set when a single context serves all threads.
+    NQueryClient::TQueryEvaluationContextPtr SharedContext;
+};
+
+using TCompiledExpressionPtr = TIntrusivePtr<TCompiledExpression>;
+
+////////////////////////////////////////////////////////////////////////////////
+
+//! Generates the code once, on whichever thread runs it first.
+class TExpressionCodegen final
+{
+public:
+    explicit TExpressionCodegen(TCallback<TCompiledExpressionPtr()> generate)
+        : Generate_(std::move(generate))
+    { }
+
+    //! Returns at once if another thread has started generating.
+    void Run()
+    {
+        if (Started_.exchange(true)) {
+            return;
+        }
+        try {
+            Promise_.TrySet(Generate_());
+        } catch (const std::exception& ex) {
+            Promise_.TrySet(TError(ex));
+        }
+        Generate_.Reset();
+    }
+
+    TFuture<TCompiledExpressionPtr> GetFuture() const
+    {
+        return Promise_.ToFuture();
+    }
+
+private:
+    const TPromise<TCompiledExpressionPtr> Promise_ = NewPromise<TCompiledExpressionPtr>();
+
+    TCallback<TCompiledExpressionPtr()> Generate_;
+    std::atomic<bool> Started_ = false;
+};
+
+using TExpressionCodegenPtr = TIntrusivePtr<TExpressionCodegen>;
+
+////////////////////////////////////////////////////////////////////////////////
+
 class TThreadSafeExpressionEvaluator
     : public TExpressionEvaluatorBase
 {
@@ -267,58 +377,118 @@ public:
         std::vector<TColumnSchema> columns,
         const TExpressionFunctionRegistry* functions)
         : TExpressionEvaluatorBase(parsedQuery.Source, std::move(columns))
-    {
-        auto context = CreateEvaluationContext(parsedQuery, Schema_, functions);
-        // TODO(grigminakov): Empty opaque data alone does not guarantee thread safety.
-        // Replace this temporary heuristic in YTORM-1835.
-        if (context->Variables.GetOpaqueData().Empty()) {
-            SharedEvaluationContext_ = std::move(context);
-        } else {
-            PerThreadContexts_.emplace(
-                std::move(context),
-                functions ? functions->GetFunctionProfilers() : nullptr);
-        }
-    }
+        , Expression_(PrepareOrmExpression(parsedQuery, *Schema_, functions))
+        , FunctionProfilers_(GetFunctionProfilers(functions))
+        , Profiled_(PrepareCodegen(parsedQuery.Source))
+        , Compiled_(Profiled_.Codegen->GetFuture())
+    { }
 
     bool UsesFunctionContext() const override
     {
-        return PerThreadContexts_ && PerThreadContexts_->HasFunctionContext;
+        return Profiled_.HasFunctionContext;
+    }
+
+    TFuture<void> GenerateCode(const IInvokerPtr& invoker) const override
+    {
+        if (Compiled_.IsSet()) {
+            return Compiled_.AsVoid();
+        }
+
+        auto future = Compiled_.AsVoid().ToImmediatelyCancelable(/*propagateCancelation*/ false);
+        if (invoker) {
+            invoker->Invoke(MakeGuardedCallback(
+                BIND(&TExpressionCodegen::Run, Profiled_.Codegen),
+                BIND([future] {
+                    future.Cancel(TError("Expression code generation was canceled"));
+                })));
+        } else {
+            Profiled_.Codegen->Run();
+        }
+        return future;
     }
 
 private:
-    struct TPerThreadContexts
+    struct TProfiledExpression
     {
-        const NQueryClient::TConstExpressionPtr PreparedExpression;
-        const NQueryClient::TConstFunctionProfilerMapPtr FunctionProfilers;
-        const bool HasFunctionContext;
-        ::NThreading::TThreadLocalValue<
-            NQueryClient::TQueryEvaluationContextPtr,
-            ::NThreading::EThreadLocalImpl::StdThreadLocal> Contexts;
-
-        TPerThreadContexts(
-            NQueryClient::TQueryEvaluationContextPtr context,
-            NQueryClient::TConstFunctionProfilerMapPtr functionProfilers)
-            : PreparedExpression(context->Expression)
-            , FunctionProfilers(std::move(functionProfilers))
-            , HasFunctionContext(context->Variables.HasFunctionContext())
-        {
-            Contexts.GetRef() = std::move(context);
-        }
+        bool HasFunctionContext = false;
+        TExpressionCodegenPtr Codegen;
     };
 
-    NQueryClient::TQueryEvaluationContextPtr SharedEvaluationContext_;
-    std::optional<TPerThreadContexts> PerThreadContexts_;
+    const NQueryClient::TConstExpressionPtr Expression_;
+    const NQueryClient::TConstFunctionProfilerMapPtr FunctionProfilers_;
+    const TProfiledExpression Profiled_;
+    const TFuture<TCompiledExpressionPtr> Compiled_;
+
+    ::NThreading::TThreadLocalValue<
+        NQueryClient::TQueryEvaluationContextPtr,
+        ::NThreading::EThreadLocalImpl::StdThreadLocal> PerThreadContexts_;
+
+    TProfiledExpression PrepareCodegen(std::string source) const
+    {
+        auto wrapError = [source = std::move(source)] (const std::exception& ex) {
+            return TError("Failed to create query evaluation context")
+                .With("source", source)
+                .With(ex);
+        };
+
+        auto context = New<NQueryClient::TQueryEvaluationContext>();
+        context->Expression = Expression_;
+        NQueryClient::TCGExpressionGenerator generator;
+        try {
+            generator = ProfileExpression(context.Get(), Schema_, FunctionProfilers_);
+        } catch (const std::exception& ex) {
+            THROW_ERROR(wrapError(ex));
+        }
+        bool hasFunctionContext = context->Variables.HasFunctionContext();
+
+        // TODO(grigminakov): Empty opaque data alone does not guarantee thread safety.
+        // Replace this temporary heuristic in YTORM-1835.
+        if (!context->Variables.GetOpaqueData().Empty()) {
+            // Each thread profiles its own context and shares the code.
+            context.Reset();
+        }
+
+        auto codegen = New<TExpressionCodegen>(BIND([
+            generator = std::move(generator),
+            context = std::move(context),
+            wrapError
+        ] {
+            try {
+                auto compiled = New<TCompiledExpression>();
+                compiled->Image = generator();
+                if (context) {
+                    InstantiateExpression(context.Get(), compiled->Image);
+                    compiled->SharedContext = context;
+                }
+                return compiled;
+            } catch (const std::exception& ex) {
+                THROW_ERROR(wrapError(ex));
+            }
+        }));
+
+        return {
+            .HasFunctionContext = hasFunctionContext,
+            .Codegen = std::move(codegen),
+        };
+    }
 
     NQueryClient::TValue EvaluateExpression(
         TRange<NQueryClient::TValue> inputValues,
         const TRowBufferPtr& rowBuffer) const override
     {
-        if (SharedEvaluationContext_) {
-            return EvaluateQuery(*SharedEvaluationContext_, inputValues, rowBuffer);
+        if (!Compiled_.IsSet()) {
+            // NB: Never waits for a task queued behind evaluations: either generates the code here
+            // or waits for the thread that is generating it.
+            Profiled_.Codegen->Run();
+        }
+        const auto& compiled = Compiled_.BlockingGet()
+            .ValueOrThrow();
+        if (compiled->SharedContext) {
+            return EvaluateQuery(*compiled->SharedContext, inputValues, rowBuffer);
         }
 
         NConcurrency::TForbidContextSwitchGuard guard;
-        auto result = EvaluateQuery(GetThreadLocalEvaluationContext(), inputValues, rowBuffer);
+        auto result = EvaluateQuery(GetThreadLocalEvaluationContext(*compiled), inputValues, rowBuffer);
         // Literal data may belong to a context that is destroyed when this thread exits.
         if (IsStringLikeType(result.Type)) {
             THROW_ERROR_EXCEPTION_UNLESS(rowBuffer, "A row buffer is required for string-like query results");
@@ -328,16 +498,17 @@ private:
         return result;
     }
 
-    const NQueryClient::TQueryEvaluationContext& GetThreadLocalEvaluationContext() const
+    const NQueryClient::TQueryEvaluationContext& GetThreadLocalEvaluationContext(
+        const TCompiledExpression& compiled) const
     {
-        auto& context = PerThreadContexts_->Contexts.GetRef();
+        auto& context = PerThreadContexts_.GetRef();
         if (!context) {
-            context = PerThreadContexts_->FunctionProfilers
-                ? NQueryClient::CreateQueryEvaluationContext(
-                    PerThreadContexts_->PreparedExpression,
-                    Schema_,
-                    PerThreadContexts_->FunctionProfilers)
-                : NQueryClient::CreateQueryEvaluationContext(PerThreadContexts_->PreparedExpression, Schema_);
+            auto newContext = New<NQueryClient::TQueryEvaluationContext>();
+            newContext->Expression = Expression_;
+            // Profiling the same expression reproduces the variable layout the shared code expects.
+            ProfileExpression(newContext.Get(), Schema_, FunctionProfilers_);
+            InstantiateExpression(newContext.Get(), compiled.Image);
+            context = std::move(newContext);
         }
 
         return *context;

@@ -186,6 +186,33 @@ Choose a stable part name. The `epoch_part_times` field in the computation statu
 
 The [`NodeSharesHostComputationTracer` test]({{source-root}}/yt/yt/flow/library/cpp/process_function/unittests/graph_ut.cpp) shows how a graph node records an epoch part that the hosting computation can see.
 
+### Tracing messages {#message-tracing}
+
+The native C++ host disables trace recording around batch processing and when it enters async start and result handlers. This covers message, timer, visit, keyed, batch, and graph processing. The static-table export host applies the same default around its processing function. The disabled context retains the surrounding context for CPU accounting and inherits its tags. A callback that captures its own context with `BIND` still uses that context. `Init` and `Sync` run in the runtime context.
+
+Include `yt/yt/flow/library/cpp/common/message_trace_context.h` and pass the W3C `traceparent` from the message to `TryCreateMessageTraceContext()`. It returns an ordinary `NTracing::TTraceContextPtr`. The default `RespectParent` mode creates a span for a valid sampled parent. `EMessageTraceSampling::Force` also samples an unsampled parent or creates a sampled root for an empty parent. An inactive or malformed context returns `nullptr`. Message sampling is independent of `tracer.trace_probability`, which controls epoch traces.
+
+If you only need a scoped context, use `TryCreateMessageTraceContextGuard()` with the same arguments. It returns `std::optional<NTracing::TTraceContextGuard>`, installs the message context immediately, and finishes it and restores the previous context when the guard is destroyed. An empty optional leaves the current context unchanged.
+
+```cpp
+auto guard = TryCreateMessageTraceContextGuard("ProcessMessage", w3cTraceParent);
+{
+    NTracing::TChildTraceContextGuard childGuard("DecodePayload");
+    DecodePayload(message);
+}
+```
+
+The child guard is a no-op while the current context is disabled. Keep the pointer factory when you need the span itself, for example to forward its context:
+
+```cpp
+auto span = TryCreateMessageTraceContext("ProcessMessage", w3cTraceParent);
+auto outgoingTraceParent = span ? NTracing::FormatTraceParent(span->GetSpanContext()) : std::string{};
+```
+
+The factory inherits the current context's profiling, allocation, and logging tags and preserves its local CPU accounting ancestry. It does not install or finish the new context. Use the existing `NTracing::TTraceContextGuard` to install the span, finish it when the guard ends, and restore the previous context. Only construct this guard for a non-null span: a null argument can cause the ambient context to finish. Keep child guards inside the parent guard's scope on the same fiber.
+
+For an async processor, copy `NTracing::FormatTraceParent(span->GetSpanContext())` to the task data when the span is non-null, or an empty string otherwise. Call the factory and install a separate guard in each callback, including the result handler. If the trace must continue after a job restart, save the context alongside the recoverable task data. [Message tracing example](../../../flow/cpp/examples/message_tracing.md)
+
 ## States
 
 Typed state clients (`TMutableStateKeyClient<T>` and others) are stored as function fields and initialized in `Init` via `IRuntimeInitContext` (`common/runtime_init_context.h`):

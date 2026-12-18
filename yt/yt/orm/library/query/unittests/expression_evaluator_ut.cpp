@@ -1,11 +1,20 @@
 #include <yt/yt/orm/library/query/heavy/expression_evaluator.h>
+
 #include <yt/yt/orm/library/query/helpers.h>
 
 #include <yt/yt/client/table_client/row_buffer.h>
 #include <yt/yt/client/table_client/schema.h>
 #include <yt/yt/client/table_client/unversioned_value.h>
 
+#include <yt/yt/core/actions/cancelable_context.h>
+#include <yt/yt/core/actions/invoker.h>
+#include <yt/yt/core/actions/invoker_util.h>
+
+#include <yt/yt/core/concurrency/suspendable_invoker.h>
+#include <yt/yt/core/concurrency/thread_pool.h>
+
 #include <yt/yt/core/test_framework/framework.h>
+
 #include <yt/yt/core/ytree/fluent.h>
 
 #include <thread>
@@ -257,6 +266,92 @@ TEST(TExpressionEvaluatorTest, ThreadSafeEvaluatorValidatesEagerly)
             {"/value"},
             EExpressionEvaluatorMode::ThreadSafe),
         "Failed to create query evaluation context");
+}
+
+TEST(TExpressionEvaluatorTest, GenerateCode)
+{
+    auto threadPool = CreateThreadPool(/*threadCount*/ 4, "Codegen");
+    auto invoker = CreateSuspendableInvoker(threadPool->GetInvoker());
+    auto createEvaluator = [] (TStringBuf query) {
+        return CreateOrmExpressionEvaluator(
+            NQueryClient::ParseSource(query, NQueryClient::EParseMode::Expression),
+            {"/value"},
+            EExpressionEvaluatorMode::ThreadSafe);
+    };
+    // Shared context, per-thread contexts and per-thread function state.
+    auto plus = createEvaluator("int64([/value]) + 1");
+    auto in = createEvaluator("if(int64([/value]) IN (1, 2), 'one', 'other')");
+    auto runningSum = createEvaluator("running_sum(int64([/value]))");
+
+    std::vector<TFuture<void>> generated;
+    invoker->Suspend().BlockingGet()
+        .ThrowOnError();
+    for (const auto& evaluator : {plus, in, runningSum}) {
+        generated.push_back(evaluator->GenerateCode(invoker));
+        EXPECT_FALSE(generated.back().IsSet());
+    }
+    invoker->Resume();
+    AllSucceeded(std::move(generated))
+        .WithTimeout(TDuration::Seconds(30))
+        .BlockingGet()
+        .ThrowOnError();
+
+    auto evaluate = [] (const IExpressionEvaluatorPtr& evaluator, int input, const NTableClient::TRowBufferPtr& rowBuffer) {
+        return evaluator->Evaluate(BuildYsonStringFluently().Value(input), rowBuffer)
+            .ValueOrThrow();
+    };
+
+    auto rowBuffer = New<NTableClient::TRowBuffer>();
+    EXPECT_EQ(evaluate(plus, 1, rowBuffer).Data.Int64, 2);
+    EXPECT_EQ(evaluate(in, 2, rowBuffer).AsString(), "one");
+    EXPECT_EQ(evaluate(runningSum, 3, rowBuffer).Data.Int64, 3);
+    std::jthread([&] {
+        auto threadRowBuffer = New<NTableClient::TRowBuffer>();
+        EXPECT_EQ(evaluate(in, 3, threadRowBuffer).AsString(), "other");
+        EXPECT_EQ(evaluate(runningSum, 5, threadRowBuffer).Data.Int64, 5);
+    });
+    EXPECT_EQ(evaluate(runningSum, 4, rowBuffer).Data.Int64, 7);
+
+    threadPool->Shutdown();
+}
+
+TEST(TExpressionEvaluatorTest, DroppedCodegenCancelsOnlyItsWaiter)
+{
+    auto evaluator = CreateOrmExpressionEvaluator(
+        NQueryClient::ParseSource("int64([/value]) + 1", NQueryClient::EParseMode::Expression),
+        {"/value"},
+        EExpressionEvaluatorMode::ThreadSafe);
+    auto queue = CreateSuspendableInvoker(GetSyncInvoker());
+    queue->Suspend().BlockingGet()
+        .ThrowOnError();
+    auto context = New<TCancelableContext>();
+    auto invoker = context->CreateInvoker(queue);
+    auto queued = evaluator->GenerateCode(invoker);
+    EXPECT_FALSE(queued.IsSet());
+    context->Cancel(TError("Bootstrap stopped"));
+    auto rejected = evaluator->GenerateCode(invoker);
+    ASSERT_TRUE(rejected.IsSet());
+    EXPECT_TRUE(rejected.GetOrCrash().FindMatching(NYT::EErrorCode::Canceled));
+
+    queue->Resume();
+    ASSERT_TRUE(queued.IsSet());
+    EXPECT_TRUE(queued.GetOrCrash().FindMatching(NYT::EErrorCode::Canceled));
+
+    auto dropped = evaluator->GenerateCode(GetNullInvoker());
+    ASSERT_TRUE(dropped.IsSet());
+    EXPECT_TRUE(dropped.GetOrCrash().FindMatching(NYT::EErrorCode::Canceled));
+
+    queue->Suspend().BlockingGet()
+        .ThrowOnError();
+    auto generated = evaluator->GenerateCode(queue);
+    EXPECT_FALSE(generated.IsSet());
+    auto rowBuffer = New<NTableClient::TRowBuffer>();
+    auto value = evaluator->Evaluate(BuildYsonStringFluently().Value(1), rowBuffer)
+        .ValueOrThrow();
+    EXPECT_EQ(value.Data.Int64, 2);
+    EXPECT_TRUE(generated.IsSet());
+    queue->Resume();
+    EXPECT_TRUE(generated.GetOrCrash().IsOK());
 }
 
 TEST(TExpressionEvaluatorTest, Simple)

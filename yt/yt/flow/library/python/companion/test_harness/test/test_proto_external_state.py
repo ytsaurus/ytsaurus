@@ -5,9 +5,10 @@ from google.protobuf.message import Message as ProtoMessage
 
 from yt.yt.flow.library.python.companion.computation import RowFunction
 from yt.yt.flow.library.python.companion.context import ReadOnlyExternalStateError
+from yt.yt.flow.library.python.companion.row import PayloadBuilder
 from yt.yt.flow.library.python.companion.state import ProtoExternalState
 from yt.yt.flow.library.python.companion.test.proto.message_pb2 import TJoinedAction, TJoinState
-from yt.yt.flow.library.python.companion.test_harness import ComputationHarness, schema
+from yt.yt.flow.library.python.companion.test_harness import ComputationHarness, StateTimestamp, schema
 
 
 def harness(function, **kwargs):
@@ -135,6 +136,46 @@ def test_timer_and_visit_access_same_profile_contract():
         visits=[h.build_visit(key=key)],
     ) as response:
         assert response.external_state_proto("/profile", key, TJoinState).show_time == 7
+
+
+def test_timestamps_for_rows_and_renamed_profile_fields():
+    def process(message, output, ctx):
+        row = ctx.external_state("/row", message)
+        profile = ctx.proto_external_state("/profile", message, TJoinState)
+        assert row.get_timestamp() == 5
+        assert profile.get_timestamp() == 7
+        assert ctx.joined_external_state("/row", message).get_timestamp() == 0
+        assert ctx.joined_proto_external_state("/profile", message, TJoinState).get_timestamp() == 9
+        row.set_timestamp(6)
+        profile.set_timestamp(8)
+
+    row_schema = schema(ts="int64")
+    h = harness(
+        process,
+        external_states={"/row": row_schema},
+        joined_external_states={"/row": row_schema},
+        proto_external_states={"/profile": TJoinState},
+        joined_proto_external_states={"/profile": TJoinState},
+        external_state_timestamps={
+            "/row": StateTimestamp("ts", 1000),
+            "/profile": StateTimestamp("renamed", 1000, TJoinState.SHOW_TIME_FIELD_NUMBER),
+        },
+        joined_external_state_timestamps={
+            "/row": StateTimestamp("ts", 1),
+            "/profile": StateTimestamp("renamed", 1, TJoinState.CLICK_TIME_FIELD_NUMBER),
+        },
+    )
+    key = h.build_key(id="one")
+    with h.processing(
+        [h.build_message("input", key=key, id="one")],
+        external_states={
+            "/row": {key: PayloadBuilder(row_schema).set("ts", 5999).finish()},
+            "/profile": {key: TJoinState(show_time=7000, click_time=3)},
+        },
+        joined_external_states={"/profile": {key: TJoinState(click_time=9)}},
+    ) as response:
+        assert response.external_state("/row", key)["ts"] == 6000
+        assert response.external_state_proto("/profile", key, TJoinState) == TJoinState(show_time=8000, click_time=3)
 
 
 def test_row_and_proto_states_coexist():

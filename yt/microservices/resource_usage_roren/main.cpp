@@ -2,6 +2,7 @@
 
 #include <util/system/env.h>
 
+#include <yt/cpp/mapreduce/interface/config.h>
 #include <yt/cpp/mapreduce/interface/logging/logger.h>
 
 #include <yt/microservices/resource_usage_roren/import_snapshot.h>

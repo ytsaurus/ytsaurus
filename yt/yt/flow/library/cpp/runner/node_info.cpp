@@ -246,8 +246,8 @@ protected:
         return TryGetDeployBoxFqdn().value_or(Format("%v.%v", BoxName_, PodFqdn_));
     }
 
-    //! Returns null when the cgroups cannot be read, so that a snapshot stage box
-    //! cannot be told from a classic one.
+    //! Returns null when the box name cannot be determined, so that a snapshot stage
+    //! box cannot be told from a classic one.
     const std::optional<std::string>& TryGetDeployBoxFqdn()
     {
         if (!BoxFqdnBuilt_) {
@@ -259,6 +259,14 @@ protected:
 
     std::optional<std::string> TryBuildDeployBoxFqdn()
     {
+        // On a snapshot stage the box is named "<box id>_sn_<snapshot id>" in DNS, while
+        // DEPLOY_BOX_ID carries the logical id; DEPLOY_BOX_DNS_NAME carries the DNS one.
+        if (BoxDnsName_) {
+            return Format("%v.%v", BoxDnsName_, PodFqdn_);
+        }
+
+        // COMPAT(timoninmaxim): snapshot stages on patcher revisions below 8 do not export
+        // DEPLOY_BOX_DNS_NAME; recover the snapshot id from the porto container name instead.
         std::optional<std::string> snapshotId;
         try {
             snapshotId = TryExtractDeploySnapshotId(GetProcessCgroups());
@@ -310,6 +318,7 @@ protected:
 private:
     const char* PodFqdn_ = std::getenv("DEPLOY_POD_PERSISTENT_FQDN");
     const char* BoxName_ = std::getenv("DEPLOY_BOX_ID");
+    const char* BoxDnsName_ = std::getenv("DEPLOY_BOX_DNS_NAME");
     const char* VcpuFactor_ = std::getenv("DEPLOY_CPU_TO_VCPU_FACTOR");
     const char* VcpuLimit_ = std::getenv("DEPLOY_VCPU_LIMIT");
 

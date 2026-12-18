@@ -43,8 +43,7 @@ final class ResourceInstance {
     ) throws Exception {
         @Nullable FlowResource resource = null;
         try {
-            var context = new ResourceContext(resourceId, arg.specParameters(), arg.dynamicSpecParameters(),
-                    dependencies.resources());
+            var context = arg.resourceContext(resourceId, arg.specParameters(), dependencies.resources());
             resource = Objects.requireNonNull(factory.get(), "Resource factory returned null");
             resource.load(context);
             return new ResourceInstance(resource, context, dependencies, lifecycle);
@@ -65,9 +64,12 @@ final class ResourceInstance {
         return resource;
     }
 
+    ResourceInstance dependencyAt(int index) {
+        return dependencies.instanceAt(index);
+    }
+
     void reconfigure(InitCommandArg arg) throws Exception {
-        resource.reconfigure(new ResourceContext(resourceId, parameters, arg.dynamicSpecParameters(),
-                dependencies.resources()));
+        resource.reconfigure(arg.resourceContext(resourceId, parameters, dependencies.resources()));
     }
 
     // Called only while the store holds lifecycle for an acquisition or publication.

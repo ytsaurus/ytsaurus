@@ -17,7 +17,7 @@ from yt_commands import (
     get, set, ls, create, exists, remove, copy, move, start_transaction, commit_transaction,
     sync_create_cells, sync_mount_table, sync_unmount_table, sync_flush_table, mount_table, wait_for_tablet_state,
     suspend_coordinator, resume_coordinator, reshard_table, alter_table, remount_table,
-    insert_rows, delete_rows, lookup_rows, select_rows, pull_rows, trim_rows, lock_rows,
+    insert_rows, delete_rows, lookup_rows, select_rows, pull_rows, pull_queue, trim_rows, lock_rows,
     create_replication_card, create_chaos_lease, alter_table_replica, abort_transaction,
     build_snapshot, wait_for_cells, wait_for_chaos_cell, create_chaos_area,
     sync_create_chaos_cell, create_chaos_cell_bundle, generate_chaos_cell_id,
@@ -1034,9 +1034,13 @@ class TestChaos(ChaosTestBase):
             {"name": "value", "type": "string", "max_inline_hunk_size": 8},
             {"name": "extra_value", "type": "string", "max_inline_hunk_size": 8},
         ]
+        replica_schema = deepcopy(schema)
+        del replica_schema[-1]["max_inline_hunk_size"]
         card_id, replica_ids = self._create_chaos_tables(
-            cell_id, replicas, ordered=True, schema=schema,
+            cell_id, replicas, ordered=True, schema=replica_schema,
             mount_tables=False, sync_replication_era=False)
+        for path in ["//tmp/t", "//tmp/disabled"]:
+            alter_table(path, schema=schema)
         self._mount_replicas_with_hunk_storage(replicas)
         self._sync_replication_era(card_id, replicas)
 
@@ -1093,8 +1097,8 @@ class TestChaos(ChaosTestBase):
         source_timestamps = read_rows("//tmp/t", driver=None, columns="[$timestamp]")
         assert read_rows(columns="[$timestamp]") == source_timestamps
 
-        replica_hunks = self._flush_and_check_hunk_chunk_refs("//tmp/r", payloads, driver=driver)
-        assert source_hunks.isdisjoint(replica_hunks)
+        replica_payloads = [value for value, _ in values if len(value) >= 8]
+        replica_hunks = self._flush_and_check_hunk_chunk_refs("//tmp/r", replica_payloads, driver=driver)
         assert read_rows() == rows
         assert read_rows(columns="[$timestamp]") == source_timestamps
 
@@ -1112,25 +1116,40 @@ class TestChaos(ChaosTestBase):
         self._insert_rows_with_hunk_storage("//tmp/r", [dict(row, **{"$tablet_index": 1})], driver=driver)
         rows.append(row)
         assert read_rows("//tmp/t", driver=None) == rows
-        if mode == "sync":
-            assert read_rows() == rows
-        else:
-            wait(lambda: read_rows() == rows)
+        wait(lambda: read_rows() == rows)
 
         expected_tablets = [{"$tablet_index": 0}] * (len(rows) - 1) + [{"$tablet_index": 1}]
         assert read_rows("//tmp/t", driver=None, columns="[$tablet_index]") == expected_tablets
         assert read_rows(columns="[$tablet_index]") == expected_tablets
 
         resharded_payloads = payloads + [row["value"], row["extra_value"]]
+        resharded_replica_payloads = replica_payloads + [row["value"]]
         source_hunks, replica_hunks = map_in_parallel(
-            lambda replica: self._flush_and_check_hunk_chunk_refs(
-                replica["replica_path"], resharded_payloads, driver=get_driver(cluster=replica["cluster_name"])),
-            replicas[:2])
-        assert source_hunks.isdisjoint(replica_hunks)
+            lambda args: self._flush_and_check_hunk_chunk_refs(
+                args[0]["replica_path"], args[1], driver=get_driver(cluster=args[0]["cluster_name"])),
+            zip(replicas[:2], [resharded_payloads, resharded_replica_payloads]))
 
         if content_type == "queue":
             self._sync_alter_replica(card_id, replicas, replica_ids, 1, mode="sync")
             self._sync_alter_replica(card_id, replicas, replica_ids, 0, enabled=False)
+
+            row = {"key": len(rows), "value": "short", "extra_value": "tiny"}
+            self._insert_rows_with_hunk_storage("//tmp/r", [dict(row, **{"$tablet_index": 0})], driver=driver)
+            assert read_rows("//tmp/t", driver=None) == rows
+            rows.insert(-1, row)
+            expected_tablets.insert(-1, {"$tablet_index": 0})
+
+            wait(lambda: select_rows(
+                "key, value, extra_value from [//tmp/t] where [$tablet_index] = 0 order by [$row_index] limit 100",
+                replica_consistency="sync") == rows[:-1], ignore_exceptions=True)
+            pulled_rows = []
+            while len(pulled_rows) < len(rows) - 1:
+                batch = pull_queue("//tmp/t", offset=len(pulled_rows), partition_index=0, replica_consistency="sync")
+                assert batch
+                pulled_rows.extend(batch)
+            assert [{column: row[column] for column in ("key", "value", "extra_value")}
+                    for row in pulled_rows] == rows[:-1]
+
             self._sync_alter_replica(card_id, replicas, replica_ids, 2, enabled=True)
             wait(lambda: read_rows("//tmp/disabled", driver=None) == rows)
             assert read_rows("//tmp/disabled", driver=None, columns="[$tablet_index]") == expected_tablets

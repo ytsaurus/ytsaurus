@@ -330,7 +330,7 @@ class TestReanimateVanillaCpp(FlowTestBase):
         assert dict(link.attributes) == {"_type_tag": "url"}
         encoded_path = urllib.parse.quote(self.pipeline_path, safe="")
         assert dict(link) == {
-            "href": f"{os.environ['YT_FLOW_UI_BASE_URL']}/{self.primary_cluster_name}/flows/graph?path={encoded_path}",
+            "href": f"/{self.primary_cluster_name}/flows/graph?path={encoded_path}",
             "text": f"{self.primary_cluster_name}:{self.pipeline_path}",
             "title": "Open pipeline graph",
         }

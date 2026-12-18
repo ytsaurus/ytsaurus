@@ -618,8 +618,10 @@ private:
                     *it->second,
                     *tableInfo->Schemas[ETableSchemaKind::Primary],
                     SchemaUpdateEnabledFeatures,
-                    true,
-                    false);
+                    /*isTableDynamic*/ true,
+                    /*isTableEmpty*/ false,
+                    /*allowAlterKeyColumnToAny*/ false,
+                    /*allowResetMaxInlineHunkSize*/ true);
             } catch (const std::exception& ex) {
                 auto error = TError(NTabletClient::EErrorCode::TableSchemaIncompatible, "Schema validation failed during replica fallback")
                     .With(std::string(UpstreamReplicaIdAttributeName), tableInfo->UpstreamReplicaId)
@@ -1193,6 +1195,7 @@ TLookupRowsResult<IRowset> TClient::DoLookupRowsOnce(
             /*isTableDynamic*/ true,
             /*isTableEmpty*/ false,
             /*allowAlterKeyColumnToAny*/ false,
+            /*allowResetMaxInlineHunkSize*/ true,
             {.AllowTimestampColumns = isTimestampedLookup});
     }
 
@@ -3024,8 +3027,10 @@ TPullQueueResult TClient::DoPullQueueImplOnce(
             *options.FallbackTableSchema,
             *tableInfo->Schemas[ETableSchemaKind::Primary],
             SchemaUpdateEnabledFeatures,
-            true,
-            false);
+            /*isTableDynamic*/ true,
+            /*isTableEmpty*/ false,
+            /*allowAlterKeyColumnToAny*/ false,
+            /*allowResetMaxInlineHunkSize*/ true);
     }
 
     // The non-native API via SelectRows redirects requests to fallback-replicas on its own.
@@ -3957,8 +3962,10 @@ TPullRowsResult TClient::DoPullRows(
             *tableInfo->Schemas[ETableSchemaKind::Primary],
             *options.TableSchema,
             SchemaUpdateEnabledFeatures,
-            true,
-            false);
+            /*isTableDynamic*/ true,
+            /*isTableEmpty*/ false,
+            /*allowAlterKeyColumnToAny*/ false,
+            /*allowResetMaxInlineHunkSize*/ true);
     }
 
     auto& segments = options.ReplicationProgress.Segments;

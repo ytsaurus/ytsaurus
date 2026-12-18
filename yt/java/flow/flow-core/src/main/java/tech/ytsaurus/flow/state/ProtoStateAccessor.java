@@ -121,6 +121,20 @@ public class ProtoStateAccessor<T extends Message> implements StateAccessor<T> {
     }
 
     /**
+     * Reads the configured timestamp in Unix seconds, or zero for an absent value.
+     */
+    public long getTimestamp() {
+        return statesHolder.requireTimestamp().read(getOrDefault());
+    }
+
+    /**
+     * Writes Unix seconds to the configured timestamp, preserving other fields.
+     */
+    public void setTimestamp(long seconds) {
+        set(stateClass.cast(statesHolder.requireTimestamp().write(getOrDefault(), seconds)));
+    }
+
+    /**
      * {@inheritDoc}
      *
      * <p>Replaces all mapped profile fields. The worker applies the last operation in the

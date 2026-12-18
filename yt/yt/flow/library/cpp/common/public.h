@@ -427,6 +427,11 @@ DEFINE_ENUM(EEpochPartKind,
     ((WaitingForOutput) (3))
 );
 
+DEFINE_ENUM(EMessageTraceSampling,
+    ((RespectParent) (0))
+    ((Force)         (1))
+);
+
 DECLARE_REFCOUNTED_STRUCT(IProcessFunctionBase);
 DECLARE_REFCOUNTED_STRUCT(IProcessFunction);
 DECLARE_REFCOUNTED_STRUCT(IBatchProcessFunction);

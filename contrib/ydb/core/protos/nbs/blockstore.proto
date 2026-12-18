@@ -1,0 +1,6 @@
+package NKikimrConfig;
+
+message TBlockstoreConfig {
+    // TStorageServiceConfig (134)
+    reserved 1;
+}

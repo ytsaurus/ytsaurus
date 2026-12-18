@@ -5,6 +5,7 @@
 #include <yt/yt/orm/library/mpl/projection.h>
 
 #include <yt/yt/core/yson/protobuf_interop.h>
+#include <yt/yt/core/yson/pull_parser.h>
 
 #include <yt/yt/core/ytree/serialize.h>
 #include <yt/yt/core/ytree/helpers.h>
@@ -12,6 +13,9 @@
 #include <library/cpp/yt/coding/zig_zag.h>
 
 #include <library/cpp/iterator/enumerate.h>
+
+#include <google/protobuf/io/coded_stream.h>
+#include <google/protobuf/io/zero_copy_stream_impl_lite.h>
 
 #include <util/string/hex.h>
 
@@ -991,17 +995,33 @@ std::string SerializeAttributeDictionary(const NYTree::IAttributeDictionary& att
     return attributeDictionaryMessage.SerializeAsString();
 }
 
+namespace {
+
+template <class TWrite>
+std::string SerializeMessageImpl(
+    const NYson::TProtobufMessageType* messageType,
+    NYson::TProtobufWriterOptions options,
+    TWrite writeMessageMethod)
+{
+    TProtoStringType result;
+    {
+        google::protobuf::io::StringOutputStream stream(&result);
+        auto writer = NYson::CreateProtobufWriter(&stream, messageType, std::move(options));
+        writeMessageMethod(writer.get());
+    }
+    return FromProto<std::string>(std::move(result));
+}
+
+} // namespace
+
 std::string SerializeMessage(
     const NYTree::INodePtr& message,
     const NYson::TProtobufMessageType* messageType,
     NYson::TProtobufWriterOptions options)
 {
-    TProtoStringType result;
-    google::protobuf::io::StringOutputStream stringStream(&result);
-    auto protobufWriter = NYson::CreateProtobufWriter(&stringStream, messageType, options);
-    NYTree::Serialize(message, protobufWriter.get());
-
-    return result;
+    return SerializeMessageImpl(messageType, std::move(options), [&] (auto* writer) {
+        NYTree::Serialize(message, writer);
+    });
 }
 
 std::string SerializeMessage(
@@ -1009,12 +1029,19 @@ std::string SerializeMessage(
     const NYson::TProtobufMessageType* messageType,
     NYson::TProtobufWriterOptions options)
 {
-    TProtoStringType result;
-    google::protobuf::io::StringOutputStream stringStream(&result);
-    auto protobufWriter = NYson::CreateProtobufWriter(&stringStream, messageType, options);
-    NYson::Serialize(message, protobufWriter.get());
+    return SerializeMessageImpl(messageType, std::move(options), [&] (auto* writer) {
+        NYson::Serialize(message, writer);
+    });
+}
 
-    return result;
+std::string SerializeMessage(
+    NYson::TYsonPullParserCursor* cursor,
+    const NYson::TProtobufMessageType* messageType,
+    NYson::TProtobufWriterOptions options)
+{
+    return SerializeMessageImpl(messageType, std::move(options), [&] (auto* writer) {
+        cursor->TransferComplexValue(writer);
+    });
 }
 
 std::string AddWireTag(
@@ -1300,6 +1327,25 @@ void MergeMessageFrom(NProtoBuf::MessageLite* message, const TWireString& wireSt
 {
     for (const auto wireStringPart : wireString) {
         MergeMessageFrom(message, wireStringPart);
+    }
+}
+
+void MergePartialMessageFrom(NProtoBuf::MessageLite* message, TWireStringPart wireStringPart)
+{
+    auto data = wireStringPart.AsStringView();
+    google::protobuf::io::ArrayInputStream input(data.data(), data.size());
+    google::protobuf::io::CodedInputStream codedInput(&input);
+    THROW_ERROR_EXCEPTION_UNLESS(
+        message->MergePartialFromCodedStream(&codedInput) && codedInput.ConsumedEntireMessage(),
+        NAttributes::EErrorCode::InvalidData,
+        "Could not parse message of type %v from wire representation",
+        message->GetTypeName());
+}
+
+void MergePartialMessageFrom(NProtoBuf::MessageLite* message, const TWireString& wireString)
+{
+    for (const auto wireStringPart : wireString) {
+        MergePartialMessageFrom(message, wireStringPart);
     }
 }
 

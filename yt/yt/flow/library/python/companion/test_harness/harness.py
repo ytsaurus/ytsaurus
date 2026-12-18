@@ -17,7 +17,7 @@ from ..row import (
     Visit,
     EMPTY_SCHEMA,
 )
-from ..state import ExternalState, ProtoExternalState, State, StateFormat, StatesHolder
+from ..state import ExternalState, ProtoExternalState, State, StateFormat, StateTimestamp, StatesHolder
 from ..stream import RawStream, StreamIdsMapping, StreamSpecs
 from .response import ProcessResponse
 
@@ -52,6 +52,9 @@ class ComputationHarness:
     Mirrors Java's ``TestComputationHarness`` but uses Pythonic conventions:
     keyword arguments, context managers, pytest fixtures.
 
+    ``external_state_timestamps`` and ``joined_external_state_timestamps`` bind state names
+    to timestamp columns. For protobuf states, supply the mapped field number as well.
+
     Example::
 
         harness = ComputationHarness(
@@ -77,6 +80,8 @@ class ComputationHarness:
         joined_external_states: Optional[Dict[str, TableSchema]] = None,
         proto_external_states: Optional[Dict[str, type]] = None,
         joined_proto_external_states: Optional[Dict[str, type]] = None,
+        external_state_timestamps: Optional[Dict[str, StateTimestamp]] = None,
+        joined_external_state_timestamps: Optional[Dict[str, StateTimestamp]] = None,
         parameters: Optional[Dict[str, Any]] = None,
         resources: Optional[Dict[str, Any]] = None,
         source: bool = False,
@@ -89,10 +94,19 @@ class ComputationHarness:
         self._joined_external_state_schemas = joined_external_states or {}
         self._proto_external_states = proto_external_states or {}
         self._joined_proto_external_states = joined_proto_external_states or {}
-        for schemas, messages in (
-            (self._external_state_schemas, self._proto_external_states),
-            (self._joined_external_state_schemas, self._joined_proto_external_states),
+        self._external_state_timestamps = external_state_timestamps or {}
+        self._joined_external_state_timestamps = joined_external_state_timestamps or {}
+        for schemas, messages, timestamps in (
+            (self._external_state_schemas, self._proto_external_states, self._external_state_timestamps),
+            (
+                self._joined_external_state_schemas,
+                self._joined_proto_external_states,
+                self._joined_external_state_timestamps,
+            ),
         ):
+            unknown = timestamps.keys() - schemas.keys() - messages.keys()
+            if unknown:
+                raise ValueError(f"Timestamp configured for unknown external states: {sorted(unknown)}")
             if schemas.keys() & messages.keys():
                 raise ValueError("An external state cannot have both row and proto formats")
             for name, proto_class in messages.items():
@@ -268,36 +282,37 @@ class ComputationHarness:
                 holder.load(key_payload.row, state_obj)
             int_holders[state_name] = holder
 
-        # Build external StatesHolders and pre-populate.
         ext_holders: Dict[str, StatesHolder] = {}
-        for state_name, state_schema in self._external_state_schemas.items():
-            holder = StatesHolder(state_name, self._key_schema, state_schema)
-            pre = external_states.get(state_name, {})
-            for key_payload, value in pre.items():
-                state_obj = self._coerce_external_state(value)
-                holder.load(key_payload.row, state_obj)
-            ext_holders[state_name] = holder
-
-        # Build read-only joined external StatesHolders and pre-populate via load().
         joined_holders: Dict[str, StatesHolder] = {}
-        for state_name, state_schema in self._joined_external_state_schemas.items():
-            holder = StatesHolder(state_name, self._key_schema, state_schema)
-            pre = joined_external_states.get(state_name, {})
-            for key_payload, value in pre.items():
-                state_obj = self._coerce_external_state(value)
-                holder.load(key_payload.row, state_obj)
-            joined_holders[state_name] = holder
-
-        for proto_messages, preload, holders in (
-            (self._proto_external_states, external_states, ext_holders),
-            (self._joined_proto_external_states, joined_external_states, joined_holders),
+        for schemas, proto_messages, timestamps, preload, holders in (
+            (
+                self._external_state_schemas,
+                self._proto_external_states,
+                self._external_state_timestamps,
+                external_states,
+                ext_holders,
+            ),
+            (
+                self._joined_external_state_schemas,
+                self._joined_proto_external_states,
+                self._joined_external_state_timestamps,
+                joined_external_states,
+                joined_holders,
+            ),
         ):
+            for name, state_schema in schemas.items():
+                holder = StatesHolder(name, self._key_schema, state_schema, timestamp=timestamps.get(name))
+                for key, value in preload.get(name, {}).items():
+                    holder.load(key.row, self._coerce_external_state(value))
+                holders[name] = holder
+
             for name, proto_class in proto_messages.items():
                 holder = StatesHolder(
                     name,
                     self._key_schema,
                     state_format=StateFormat.PROTO,
                     proto_type=proto_class.DESCRIPTOR.full_name,
+                    timestamp=timestamps.get(name),
                 )
                 for key, value in preload.get(name, {}).items():
                     holder.load(key.row, self._coerce_proto_external_state(value, proto_class))

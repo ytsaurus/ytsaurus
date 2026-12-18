@@ -4,9 +4,13 @@ from yt_type_helpers import make_schema, normalize_schema
 
 from yt.test_helpers import assert_items_equal
 
-from base import ClickHouseTestBase, ClickHouseTestBaseWithSharedClique, QueryFailedError, Clique, enable_sequoia
+from base import (
+    ClickHouseTestBase, ClickHouseTestBaseWithSharedClique, QueryFailedError, Clique, enable_sequoia, with_tablet_cell,
+)
 
 from helpers import get_object_attribute_cache_config, get_schema_from_description
+
+import pytest
 
 import time
 import copy
@@ -282,6 +286,118 @@ class TestMutations(ClickHouseTestBase):
             clique.make_query(f"insert into `<append=%false>{self.tmp_path}/t_out` select 1 union all select 2 union all select 3")
             assert_items_equal(read_table(f"{self.tmp_path}/t_out", verbose=False), [{"a": 1}, {"a": 2}, {"a": 3}])
             assert get(f"{self.tmp_path}/t_out/@chunk_count") == 1
+
+    @with_tablet_cell
+    @authors("buyval01")
+    def test_distributed_insert_select_profile_offset(self):
+        source = f"{self.tmp_path}/source"
+        target = f"{self.tmp_path}/target"
+        schema = [{"name": "k", "type": "int64"}]
+        create("table", source, attributes={"schema": schema})
+        create("table", target, attributes={"schema": schema})
+        rows = [{"k": i} for i in range(10)]
+        write_table(source, rows)
+
+        config_patch = {
+            "clickhouse": {
+                "users": {"profiles": {"default": {"offset": 2}}},
+                "settings": {"max_threads": 1},
+            },
+        }
+        with Clique(1, export_query_log=True, config_patch=config_patch) as clique:
+            def run_distributed(query, kind):
+                response = clique.make_query(query, full_response=True)
+                log = clique.wait_and_get_query_log_rows(response.headers["X-ClickHouse-Query-Id"])
+                assert any(not row["is_initial_query"] and row["query_kind"] == kind for row in log)
+                return response
+
+            select = f"SELECT k FROM `{source}` ORDER BY k"
+            for settings, expected in (("profile = 'default'", rows[2:]), ("profile = 'default', offset = 0", rows)):
+                result = run_distributed(f"{select} SETTINGS {settings}", "Select")
+                assert result.json()["data"] == expected
+
+                run_distributed(
+                    f"INSERT INTO `<append=%false>{target}` "
+                    f"SETTINGS parallel_distributed_insert_select = 1, {settings} {select}",
+                    "Insert",
+                )
+                assert read_table(target) == expected
+
+            result = run_distributed(
+                f"SELECT k FROM `{source}` WHERE k IN ("
+                "SELECT toInt64(number) FROM ("
+                "SELECT number FROM (SELECT number FROM numbers(10) ORDER BY number LIMIT 10) "
+                "ORDER BY number LIMIT 10 SETTINGS profile = 'default') SETTINGS profile = 'default') "
+                "ORDER BY k SETTINGS offset = 0",
+                "Select",
+            )
+            assert result.json()["data"] == rows[4:]
+
+    @authors("buyval01")
+    @pytest.mark.parametrize(
+        "constraint, insert_settings, select_settings",
+        [
+            ({"const": True}, "profile = 'default', limit = DEFAULT", ""),
+            ({"min": 1}, "limit = DEFAULT", " SETTINGS profile = 'default'"),
+        ],
+        ids=["const", "min"],
+    )
+    def test_distributed_insert_with_locked_pagination_profile(self, constraint, insert_settings, select_settings):
+        source = f"{self.tmp_path}/source"
+        target = f"{self.tmp_path}/target"
+        schema = [{"name": "a", "type": "int64"}]
+        create("table", source, attributes={"schema": schema})
+        create("table", target, attributes={"schema": schema})
+        rows = [{"a": i} for i in range(10)]
+        write_table(source, rows)
+
+        config_patch = {
+            "clickhouse": {
+                "users": {"profiles": {"default": {"limit": 5, "constraints": {"limit": constraint}}}},
+                "settings": {"max_threads": 1},
+            },
+            "yt": {"subquery": {"min_data_weight_per_subquery": 1}},
+        }
+        with Clique(2, config_patch=config_patch) as clique:
+            clique.make_query(
+                f"INSERT INTO `{target}` SETTINGS {insert_settings} SELECT a FROM `{source}`{select_settings}",
+                settings={"parallel_distributed_insert_select": 1},
+            )
+            assert_items_equal(read_table(target), rows)
+            assert get(f"{target}/@chunk_count") == 2
+
+    @with_tablet_cell
+    @authors("buyval01")
+    def test_distributed_insert_applies_profile_offset_once(self):
+        source = f"{self.tmp_path}/source"
+        target = f"{self.tmp_path}/target"
+        schema = [{"name": "a", "type": "int64"}]
+        create("table", source, attributes={"schema": schema})
+        create("table", target, attributes={"schema": schema})
+        rows = [{"a": i} for i in range(10)]
+        write_table(source, rows)
+
+        config_patch = {
+            "clickhouse": {
+                "users": {"profiles": {"default": {"offset": 2, "constraints": {"offset": {"min": 1}}}}},
+                "settings": {"max_threads": 1},
+            },
+        }
+        with Clique(1, export_query_log=True, config_patch=config_patch) as clique:
+            for insert_settings in ("", "SETTINGS profile = 'default' "):
+                result = clique.make_query(
+                    f"INSERT INTO `<append=%false>{target}` {insert_settings}SELECT a FROM `{source}` ORDER BY a",
+                    settings={"parallel_distributed_insert_select": 1},
+                    full_response=True,
+                )
+                assert_items_equal(read_table(target), rows[2:])
+                query_id = result.headers["X-ClickHouse-Query-Id"]
+                worker_rows = [
+                    row for row in clique.wait_and_get_query_log_rows(query_id)
+                    if not row["is_initial_query"]
+                ]
+                assert len(worker_rows) == 1
+                assert worker_rows[0]["query"].startswith("INSERT INTO ")
 
     @authors("ivanzhukov", "a-dyu")
     def test_multithread_insert_select(self):

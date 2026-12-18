@@ -4,6 +4,8 @@
 
 #include <yt/yt/library/nbd/config.h>
 
+#include <yt/yt/library/erasure/public.h>
+
 #include <yt/yt/client/api/public.h>
 
 #include <yt/yt/client/chunk_client/public.h>
@@ -40,6 +42,7 @@ DEFINE_REFCOUNTED_TYPE(TJournalBlockDeviceOptions)
 struct TJournalBlockStoreConfig
     : public NYTree::TYsonStruct
 {
+    NErasure::ECodec ErasureCodec;
     int ReplicationFactor;
     int ReadQuorum;
     int WriteQuorum;
@@ -158,8 +161,14 @@ struct TJournalBlockDeviceDynamicConfig
 {
     std::optional<int> ThreadPoolSize;
 
+    NConcurrency::TThroughputThrottlerConfigPtr ReadBandwidthThrottler;
+    NConcurrency::TThroughputThrottlerConfigPtr ReadRpsThrottler;
+    NConcurrency::TThroughputThrottlerConfigPtr WriteBandwidthThrottler;
+    NConcurrency::TThroughputThrottlerConfigPtr WriteRpsThrottler;
+
     TSlruCacheDynamicConfigPtr BlockCache;
 
+    std::optional<NErasure::ECodec> ErasureCodec;
     std::optional<int> ReplicationFactor;
     std::optional<int> ReadQuorum;
     std::optional<int> WriteQuorum;
@@ -188,6 +197,12 @@ struct TJournalBlockDeviceConfig
 {
     //! Size of the device's own thread pool, on which the store and flusher run.
     int ThreadPoolSize;
+
+    //! Per-device limits on logical I/O in bytes and requests per second. Unset limits are unlimited.
+    NConcurrency::TThroughputThrottlerConfigPtr ReadBandwidthThrottler;
+    NConcurrency::TThroughputThrottlerConfigPtr ReadRpsThrottler;
+    NConcurrency::TThroughputThrottlerConfigPtr WriteBandwidthThrottler;
+    NConcurrency::TThroughputThrottlerConfigPtr WriteRpsThrottler;
 
     //! Cache of clean (flushed) blocks, keyed by stored block id.
     TSlruCacheConfigPtr BlockCache;

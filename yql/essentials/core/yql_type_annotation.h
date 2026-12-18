@@ -216,6 +216,8 @@ struct TYqlOperationOptions {
     TMaybe<TString> AttrsYson;
     TMaybe<NYT::TNode> ParametersYson;
     TMaybe<TString> ProjectSlug;
+    bool IsAgent = false;
+    TMaybe<TString> AgentOwner;
 };
 
 class TColumnOrder {
@@ -518,6 +520,7 @@ struct TTypeAnnotationContext: public TThrRefBase {
     THashMap<std::tuple<TString, TString, const TTypeAnnotationNode*>, TUdfCachedInfo> UdfTypeCache; // (name,typecfg,type)->info
     bool UseTableMetaFromGraph = false;
     bool FixedPartitionsByKeysAndLMapBehavior = false;
+    bool FixedSwitchBehavior = false;
     bool DiscoveryMode = false;
     bool WindowNewPipeline = true;
     bool ForceDq = false;
@@ -531,8 +534,6 @@ struct TTypeAnnotationContext: public TThrRefBase {
     ui32 FolderSubDirsLimit = 1000;
     bool UseBlocks = false;
     EBlockEngineMode BlockEngineMode = EBlockEngineMode::Disable;
-    THashMap<TString, size_t> NoBlockRewriteCallableStats;
-    THashMap<TString, size_t> NoBlockRewriteTypeStats;
     TMaybe<bool> PgEmitAggApply;
     IArrowResolver::TPtr ArrowResolver;
     TFileStoragePtr FileStorage;
@@ -716,9 +717,6 @@ struct TTypeAnnotationContext: public TThrRefBase {
     void IncNoBlockType(const TTypeAnnotationNode& type);
     void IncNoBlockType(ETypeAnnotationKind kind);
     void IncNoBlockType(NUdf::EDataSlot slot);
-
-    TVector<TString> GetTopNoBlocksCallables(size_t maxCount) const;
-    TVector<TString> GetTopNoBlocksTypes(size_t maxCount) const;
 
 private:
     EDecimalConversionMode DecimalConversionMode_ = EDecimalConversionMode::WithCommonTypeFixup;

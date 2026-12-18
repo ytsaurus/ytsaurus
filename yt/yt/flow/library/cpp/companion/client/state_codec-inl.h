@@ -58,16 +58,6 @@ TStatePayload GetProtoStatePayload(const TProtobufString& protoPayload)
     }
 }
 
-template <typename TStatePayload>
-TSharedRef GetStateAttachment(const TStatePayload& payload)
-{
-    if constexpr (std::is_same_v<TStatePayload, TSharedRef>) {
-        return payload;
-    } else {
-        return TSharedRef::FromString(NYT::ToProto<TProtobufString>(payload));
-    }
-}
-
 template <typename TStatePayload, typename TProtoItem>
 TStatePayload ParseStatePayload(const TProtoItem& item, const std::vector<TSharedRef>* attachments)
 {
@@ -103,6 +93,18 @@ void SerializeStateHolder(
     EStateDirection direction,
     std::vector<TSharedRef>* attachments)
 {
+    TBatchAttachmentBuilder builder(attachments);
+    SerializeStateHolder(protoState, &builder, state, direction);
+    builder.Finish();
+}
+
+template <typename TStatePayload, typename TProtoState>
+void SerializeStateHolder(
+    TProtoState* protoState,
+    TBatchAttachmentBuilder* attachments,
+    const TStateHolder<TStatePayload>& state,
+    EStateDirection direction)
+{
     protoState->set_name(NYT::ToProto<TProtobufString>(state.StateName));
     if (state.Schema) {
         protoState->set_schema(NYT::ToProto(NYson::ConvertToYsonString(state.Schema)));
@@ -115,6 +117,11 @@ void SerializeStateHolder(
     if (!state.ProtoType.empty()) {
         protoState->set_proto_type(NYT::ToProto<TProtobufString>(state.ProtoType));
     }
+
+    if (direction == EStateDirection::Request && state.Timestamp.Spec) {
+        ToProto(protoState->mutable_timestamp(), state.Timestamp);
+    }
+
     for (const auto& item : state.StateItems) {
         // An empty payload is legitimate for a proto state: a message whose
         // fields are all defaults serializes to zero bytes.
@@ -131,11 +138,13 @@ void SerializeStateHolder(
         NYT::ToProto(protoItem->mutable_key(), item.Key);
         protoItem->set_reset(item.Reset);
         if (!item.Reset) {
-            if (attachments) {
-                AddBatchAttachment(
-                    attachments,
-                    protoItem->mutable_state_attachment(),
-                    NDetail::GetStateAttachment(item.State));
+            if (attachments->IsEnabled()) {
+                auto* slice = protoItem->mutable_state_attachment();
+                if constexpr (std::is_same_v<TStatePayload, TSharedRef> || std::is_same_v<TStatePayload, std::string>) {
+                    attachments->Add(slice, item.State);
+                } else {
+                    attachments->AddEncoded(slice, NYT::ToProto<TProtobufString>(item.State));
+                }
             } else {
                 NDetail::SetProtoStatePayload(protoItem->mutable_state(), item.State);
             }
@@ -161,6 +170,10 @@ TStateHolder<TStatePayload> ParseStateHolder(
     holder.StateName = NYT::FromProto<TStateName>(protoState.name());
     holder.Format = CheckedEnumCast<EStateFormat>(protoState.format());
     holder.ProtoType = NYT::FromProto<std::string>(protoState.proto_type());
+    if (direction == EStateDirection::Request && protoState.has_timestamp()) {
+        FromProto(&holder.Timestamp, protoState.timestamp());
+    }
+
     if (direction == EStateDirection::Request &&
         protoState.has_schema() &&
         !protoState.schema().empty())

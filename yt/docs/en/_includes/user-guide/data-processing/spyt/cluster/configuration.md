@@ -218,3 +218,4 @@ spark-launch-yt \
 ```
 
 SPYT writes this map to `secure_vault.docker_auth` in the {{product-name}} operation spec. When you run `spark-launch-yt`, you can also pass the map in `operation_spec.secure_vault.docker_auth` through `--params`. An explicit vault entry takes precedence over the environment variable.
+

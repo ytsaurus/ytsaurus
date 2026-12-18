@@ -1,0 +1,507 @@
+#pragma once
+
+#include <contrib/ydb/core/tx/datashard/buffer_data.h>
+#include <contrib/ydb/core/tx/datashard/datashard_impl.h>
+#include <contrib/ydb/core/tx/datashard/scan_common.h>
+#include <contrib/ydb/core/tx/datashard/upload_stats.h>
+#include <contrib/ydb/core/tx/tx_proxy/erase_rows.h>
+#include <contrib/ydb/library/actors/core/log.h>
+
+namespace NKikimr::NDataShard {
+using namespace NTableIndex;
+
+class TBatchRowsUploader
+{
+public:
+    enum class EDestinationKind {
+        Upload,
+        Erase,
+    };
+
+    // Accumulates keys to erase from a single table, mirroring TBufferData.
+    class TEraseBuffer
+    {
+    public:
+        void AddKey(TSerializedCellVec key) {
+            BufferBytes += key.GetBuffer().size();
+            Keys->push_back(std::move(key));
+        }
+
+        void AddKey(TConstArrayRef<TCell> rowKey) {
+            AddKey(TSerializedCellVec{rowKey});
+        }
+
+        bool IsEmpty() const {
+            return Keys->empty();
+        }
+
+        ui64 GetKeys() const {
+            return Keys->size();
+        }
+
+        ui64 GetBufferBytes() const {
+            return BufferBytes;
+        }
+
+        std::shared_ptr<NTxProxy::TEraseKeys> GetKeysData() const {
+            return Keys;
+        }
+
+        void FlushTo(TEraseBuffer& other) {
+            Y_ENSURE(this != &other);
+            Y_ENSURE(other.IsEmpty());
+            other.Keys.swap(Keys);
+            other.BufferBytes = std::exchange(BufferBytes, 0);
+        }
+
+        void Clear() {
+            Keys->clear();
+            BufferBytes = 0;
+        }
+
+        bool HasReachedLimits(const TIndexBuildScanSettings& scanSettings) const {
+            return Keys->size() > scanSettings.GetMaxBatchRows()
+                || BufferBytes > scanSettings.GetMaxBatchBytes();
+        }
+
+    private:
+        std::shared_ptr<NTxProxy::TEraseKeys> Keys = std::make_shared<NTxProxy::TEraseKeys>();
+        ui64 BufferBytes = 0;
+    };
+
+private:
+    struct TDestination {
+        TBufferData Buffer;
+        TEraseBuffer EraseBuffer;
+        TString Table;
+        EDestinationKind Kind = EDestinationKind::Upload;
+        std::shared_ptr<NTxProxy::TUploadTypes> Types;
+        // Last source-table key whose entries for this destination have been
+        // durably uploaded. Updated when an upload of this destination acks
+        // successfully. Used by GetMinFlushedKey() to compute a cross-
+        // destination safe checkpoint for the scan-level LastKeyAck.
+        //
+        // The accompanying FlushedSeqNo is a monotonic counter sampled at
+        // the same moment FlushedKey is sampled. Since the scan reads
+        // source rows in ascending key order, capture order == key order;
+        // we therefore use SeqNo to compare keys cheaply and type-
+        // independently across destinations.
+        TSerializedCellVec FlushedKey;
+        ui64 FlushedSeqNo = 0;
+        // Snapshot of the scan's current source key captured at the moment
+        // this destination's buffer was claimed for the in-flight upload.
+        // Promoted to FlushedKey when that upload acks.
+        TSerializedCellVec PendingFlushKey;
+        ui64 PendingFlushSeqNo = 0;
+        bool HasFlushedOnce = false;
+
+        operator bool() const {
+            return Kind == EDestinationKind::Erase
+                ? !EraseBuffer.IsEmpty()
+                : !Buffer.IsEmpty();
+        }
+
+        bool HasReachedLimits(const TIndexBuildScanSettings& scanSettings) const {
+            return Kind == EDestinationKind::Erase
+                ? EraseBuffer.HasReachedLimits(scanSettings)
+                : Buffer.HasReachedLimits(scanSettings);
+        }
+    };
+
+public:
+    TBatchRowsUploader(const TString& database, const TIndexBuildScanSettings& scanSettings)
+        : Database(database)
+        , ScanSettings(scanSettings)
+    {}
+
+    TBufferData* AddDestination(TString table, std::shared_ptr<NTxProxy::TUploadTypes> types) {
+        auto& dst = Destinations[std::make_pair(table, EDestinationKind::Upload)];
+        dst.Table = std::move(table);
+        dst.Types = std::move(types);
+        return &dst.Buffer;
+    }
+
+    // Destinations of different kinds are stored separately, so the same table
+    // may be used both for uploading rows and for erasing keys.
+    TEraseBuffer* AddEraseDestination(TString table) {
+        auto& dst = Destinations[std::make_pair(table, EDestinationKind::Erase)];
+        dst.Table = std::move(table);
+        dst.Kind = EDestinationKind::Erase;
+        return &dst.EraseBuffer;
+    }
+
+    bool Handle(TEvTxUserProxy::TEvUploadRowsResponse::TPtr& ev) {
+        return HandleResponse(EDestinationKind::Upload, ev->Sender, ev->Get()->Status, ev->Get()->Issues);
+    }
+
+    bool Handle(TEvTxUserProxy::TEvEraseRowsResponse::TPtr& ev) {
+        return HandleResponse(EDestinationKind::Erase, ev->Sender, ev->Get()->Status, ev->Get()->Issues);
+    }
+
+    bool ShouldWaitUpload()
+    {
+        bool hasReachedLimit = false;
+        for (auto& [_, dst] : Destinations) {
+            if (dst.HasReachedLimits(ScanSettings)) {
+                hasReachedLimit = true;
+                break;
+            }
+        }
+        if (!hasReachedLimit) {
+            return false;
+        }
+
+        if (Uploading) {
+            return true;
+        }
+        for (auto& [_, dst] : Destinations) {
+            if (TryUpload(dst, true /* by limit */)) {
+                break;
+            }
+        }
+
+        hasReachedLimit = false;
+        for (auto& [_, dst] : Destinations) {
+            if (dst.HasReachedLimits(ScanSettings)) {
+                hasReachedLimit = true;
+                break;
+            }
+        }
+        return hasReachedLimit;
+    }
+
+    std::optional<TDuration> GetRetryAfter() const {
+        if (RetryCount < ScanSettings.GetMaxBatchRetries() && UploadStatus.IsRetriable()) {
+            return GetRetryWakeupTimeoutBackoff(RetryCount);
+        }
+        return {};
+    }
+
+    void RetryUpload()
+    {
+        if (!Uploading) {
+            return;
+        }
+
+        ++RetryCount;
+        StartUploadInternal();
+    }
+
+    bool CanFinish() {
+        if (Uploading) {
+            return false;
+        }
+
+        for (auto& [_, dst] : Destinations) {
+            if (TryUpload(dst, false /* not by limit */)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    bool AllFlushed() const {
+        if (Uploading) {
+            return false;
+        }
+        for (const auto& [_, dst] : Destinations) {
+            if (dst) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    ui64 GetUploadBytes() const {
+        return UploadBytes;
+    }
+
+    void AddIssue(const std::exception& exc) {
+        UploadStatus.Issues.AddIssue(NYql::TIssue(TStringBuilder()
+            << "Scan failed " << exc.what()));
+    }
+
+    template<typename TResponse>
+    void Finish(TResponse& response, NTable::EStatus status) {
+        if (UploaderId) {
+            TlsActivationContext->Send(new IEventHandle(UploaderId, TActorId(), new TEvents::TEvPoison));
+            UploaderId = {};
+        }
+
+        response.MutableMeteringStats()->SetUploadRows(UploadRows);
+        response.MutableMeteringStats()->SetUploadBytes(UploadBytes);
+
+        if (status == NTable::EStatus::Exception) {
+            response.SetStatus(NKikimrIndexBuilder::EBuildStatus::BUILD_ERROR);
+        } else if (status != NTable::EStatus::Done) {
+            response.SetStatus(NKikimrIndexBuilder::EBuildStatus::ABORTED);
+        } else if (UploadStatus.IsNone() || UploadStatus.IsSuccess()) {
+            response.SetStatus(NKikimrIndexBuilder::EBuildStatus::DONE);
+            if (UploadStatus.IsNone()) {
+                UploadStatus.Issues.AddIssue(NYql::TIssue("Shard or requested range is empty"));
+            }
+        } else {
+            response.SetStatus(NKikimrIndexBuilder::EBuildStatus::BUILD_ERROR);
+        }
+
+        NYql::IssuesToMessage(UploadStatus.Issues, response.MutableIssues());
+    }
+
+    const TUploadStatus& GetUploadStatus() const {
+        return UploadStatus;
+    }
+
+    bool IsSuccess() const {
+        return UploadStatus.IsSuccess();
+    }
+
+    void SetOwner(const TActorId& owner) {
+        Owner = owner;
+    }
+
+    // The scan must call this whenever it processes a new source row, before
+    // (or right at) AddRow on any destination buffer. The uploader uses the
+    // most recent value to snapshot a per-destination "PendingFlushKey" at
+    // each TryUpload, which becomes the destination's FlushedKey on a
+    // successful upload ack. See GetMinFlushedKey.
+    void SetCurrentSourceKey(TSerializedCellVec key) {
+        CurrentSourceKey = std::move(key);
+    }
+
+    // Returns the latest source-table key K such that, for every destination
+    // buffer, all entries this destination would produce for source rows
+    // <= K are durably persisted via the upload pipeline. Returns nullopt
+    // while any destination has not yet completed a pending upload — in
+    // that case there is no cross-destination safe checkpoint and the caller
+    // must NOT advance LastKeyAck on the scan-level response.
+    //
+    // The min across destinations is the safe checkpoint because each
+    // destination's FlushedKey reflects only the rows whose entries it has
+    // already uploaded; rows past that key may still have entries buffered
+    // and would be lost if the scan is resumed past that key.
+    std::optional<TSerializedCellVec> GetMinFlushedKey() const {
+        if (Destinations.empty()) {
+            return std::nullopt;
+        }
+        const TDestination* minDst = nullptr;
+        for (const auto& [_, dst] : Destinations) {
+            if (!dst.HasFlushedOnce) {
+                // Nothing to upload == everything is uploaded, too.
+                const bool inFlight = bool(Uploading)
+                    && Uploading.Table == dst.Table
+                    && Uploading.Kind == dst.Kind;
+                if (dst || inFlight) {
+                    return std::nullopt;
+                }
+                continue;
+            }
+            if (!minDst || dst.FlushedSeqNo < minDst->FlushedSeqNo) {
+                minDst = &dst;
+            }
+        }
+        return minDst
+            ? std::optional<TSerializedCellVec>(minDst->FlushedKey)
+            : std::nullopt;
+    }
+
+    TString Debug() const {
+        TStringBuilder result;
+
+        if (Uploading) {
+            result << "UploadTable: " << Uploading.Table;
+            if (Uploading.Kind == EDestinationKind::Erase) {
+                result << " EraseBuf size: " << Uploading.EraseBuffer.GetBufferBytes()
+                    << " Keys: " << Uploading.EraseBuffer.GetKeys();
+            } else {
+                result << " UploadBuf size: " << Uploading.Buffer.GetBufferBytes();
+            }
+            result << " RetryCount: " << RetryCount;
+        }
+
+        return result;
+    }
+
+private:
+    bool HandleResponse(EDestinationKind kind, const TActorId& sender,
+        Ydb::StatusIds::StatusCode statusCode, const NYql::TIssues& issues)
+    {
+        Y_ENSURE(UploaderId == sender, "Mismatch"
+            << " Uploader: " << UploaderId.ToString()
+            << " Sender: " << sender.ToString());
+        Y_ENSURE(Uploading);
+        Y_ENSURE(Uploading.Kind == kind, "Mismatch"
+            << " Uploading kind: " << static_cast<int>(Uploading.Kind)
+            << " Response kind: " << static_cast<int>(kind));
+
+        UploaderId = {};
+
+        UploadStatus.StatusCode = statusCode;
+        UploadStatus.Issues = issues;
+        if (!UploadStatus.IsSuccess()) {
+            return false;
+        }
+
+        if (kind == EDestinationKind::Erase) {
+            UploadBytes += Uploading.EraseBuffer.GetBufferBytes();
+            Uploading.EraseBuffer.Clear();
+        } else {
+            UploadRows += Uploading.Buffer.GetRows();
+            UploadBytes += Uploading.Buffer.GetRowCellBytes();
+            Uploading.Buffer.Clear();
+        }
+        RetryCount = 0;
+
+        if (auto it = Destinations.find(std::make_pair(Uploading.Table, Uploading.Kind)); it != Destinations.end()) {
+            it->second.FlushedKey = it->second.PendingFlushKey;
+            it->second.FlushedSeqNo = it->second.PendingFlushSeqNo;
+            it->second.HasFlushedOnce = true;
+        }
+
+        for (auto& [_, dst] : Destinations) {
+            if (TryUpload(dst, true /* by limit */)) {
+                break;
+            }
+        }
+
+        return true;
+    }
+
+    bool TryUpload(TDestination& destination, bool byLimit) {
+        if (Y_UNLIKELY(Uploading)) {
+            // already uploading something
+            return true;
+        }
+
+        if (destination && (!byLimit || destination.HasReachedLimits(ScanSettings))) {
+            Uploading.Table = destination.Table;
+            Uploading.Kind = destination.Kind;
+            Uploading.Types = destination.Types;
+            if (destination.Kind == EDestinationKind::Erase) {
+                destination.EraseBuffer.FlushTo(Uploading.EraseBuffer);
+            } else {
+                destination.Buffer.FlushTo(Uploading.Buffer);
+            }
+            // Capture the scan's current source key as the boundary that the
+            // upload of this destination's batch covers — i.e. all entries
+            // for source rows <= CurrentSourceKey produced by this scan and
+            // belonging to this destination are now committed to the upload.
+            destination.PendingFlushKey = CurrentSourceKey;
+            destination.PendingFlushSeqNo = ++CurrentSourceSeqNo;
+            StartUploadInternal();
+            return true;
+        }
+
+        return false;
+    }
+
+    void StartUploadInternal() {
+        Y_ENSURE(Uploading);
+        Y_ENSURE(!UploaderId);
+        Y_ENSURE(Owner);
+
+        if (Uploading.Kind == EDestinationKind::Erase) {
+            YDB_LOG_DEBUG_COMP(NKikimrServices::BUILD_INDEX, "Starting batch row erase",
+                {"debug", Debug()});
+
+            Y_ENSURE(!Uploading.EraseBuffer.IsEmpty());
+            auto actor = NTxProxy::CreateEraseRowsInternal(
+                Owner, Database, Uploading.Table, Uploading.EraseBuffer.GetKeysData(),
+                true /*writeToTableShadow*/,
+                true /*writeToPrivateTable*/,
+                true /*writeToIndexImplTable*/);
+            UploaderId = TlsActivationContext->Register(actor, Owner, TMailboxType::HTSwap, AppData()->BatchPoolId);
+        } else {
+            YDB_LOG_DEBUG_COMP(NKikimrServices::BUILD_INDEX, "Starting batch row upload",
+                {"debug", Debug()});
+
+            Y_ENSURE(!Uploading.Buffer.IsEmpty());
+            auto actor = NTxProxy::CreateUploadRowsInternal(
+                Owner, Database, Uploading.Table, Uploading.Types, Uploading.Buffer.GetRowsData(),
+                NTxProxy::EUploadRowsMode::WriteToTableShadow,
+                true /*writeToPrivateTable*/,
+                true /*writeToIndexImplTable*/);
+            UploaderId = TlsActivationContext->Register(actor, Owner, TMailboxType::HTSwap, AppData()->BatchPoolId);
+        }
+    }
+
+private:
+    const TString Database;
+    const TIndexBuildScanSettings ScanSettings;
+    TActorId Owner;
+
+    TMap<std::pair<TString, EDestinationKind>, TDestination> Destinations;
+    TActorId UploaderId = {};
+    TDestination Uploading;
+    TUploadStatus UploadStatus = {};
+    ui64 UploadRows = 0;
+    ui64 UploadBytes = 0;
+    ui32 RetryCount = 0;
+
+    // Updated by the scan via SetCurrentSourceKey before AddRow on any
+    // destination. Snapshotted into per-destination PendingFlushKey at
+    // each TryUpload.
+    TSerializedCellVec CurrentSourceKey;
+    ui64 CurrentSourceSeqNo = 0;
+};
+
+inline void StartScan(TDataShard* dataShard, TAutoPtr<NTable::IScan>&& scan, ui64 id,
+    TScanRecord::TSeqNo seqNo, std::optional<TRowVersion> rowVersion, ui32 tableId)
+{
+    auto& scanManager = dataShard->GetScanManager();
+
+    if (const auto* recCard = scanManager.Get(id)) {
+        if (recCard->SeqNo == seqNo) {
+            // do no start one more scan
+            return;
+        }
+
+        for (auto scanId : recCard->ScanIds) {
+            dataShard->CancelScan(tableId, scanId);
+        }
+        scanManager.Drop(id);
+    }
+
+    TScanOptions scanOpts;
+    if (rowVersion) {
+        scanOpts.SetSnapshotRowVersion(*rowVersion);
+    }
+    scanOpts.SetResourceBroker("build_index", 10);
+    const auto scanId = dataShard->QueueScan(tableId, std::move(scan), 0, scanOpts);
+    scanManager.Set(id, seqNo).push_back(scanId);
+}
+
+template<typename TResponse>
+void FillScanResponseCommonFields(TResponse& response, ui64 scanId, ui64 tabletId, TScanRecord::TSeqNo seqNo)
+{
+    auto& rec = response.Record;
+    rec.SetId(scanId);
+    rec.SetTabletId(tabletId);
+    rec.SetRequestSeqNoGeneration(seqNo.Generation);
+    rec.SetRequestSeqNoRound(seqNo.Round);
+}
+
+template<typename TResponse>
+inline void FailScan(ui64 scanId, ui64 tabletId, TActorId sender, TScanRecord::TSeqNo seqNo, const std::exception& exc, const TString& logScanType)
+{
+    YDB_LOG_ERROR_COMP(NKikimrServices::BUILD_INDEX, "Unhandled exception in build index scan",
+        {"scanType", logScanType},
+        {"tabletId", tabletId},
+        {"exceptionType", TypeName(exc)},
+        {"exceptionMessage", exc.what()},
+        {"backtrace", TBackTrace::FromCurrentException().PrintToString()});
+
+    GetServiceCounters(AppData()->Counters, "tablets")->GetCounter("alerts_scan_broken", true)->Inc();
+
+    auto response = MakeHolder<TResponse>();
+    FillScanResponseCommonFields(*response, scanId, tabletId, seqNo);
+    response->Record.SetStatus(NKikimrIndexBuilder::EBuildStatus::BUILD_ERROR);
+
+    auto* issue = response->Record.AddIssues();
+    issue->set_severity(NYql::TSeverityIds::S_ERROR);
+    issue->set_message(TStringBuilder() << "Scan failed " << exc.what());
+
+    TlsActivationContext->Send(new IEventHandle(sender, TActorId(), response.Release()));
+}
+
+}

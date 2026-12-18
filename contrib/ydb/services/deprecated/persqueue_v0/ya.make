@@ -1,0 +1,48 @@
+LIBRARY()
+
+SRCS(
+    grpc_pq_clusters_updater_actor.cpp
+    grpc_pq_read.cpp
+    grpc_pq_read_actor.cpp
+    grpc_pq_write.cpp
+    grpc_pq_write_actor.cpp
+    persqueue.cpp
+)
+
+PEERDIR(
+    library/cpp/protobuf/util
+    library/cpp/string_utils/quote
+    contrib/ydb/core/base
+    contrib/ydb/core/client/server
+    contrib/ydb/core/grpc_services
+    contrib/ydb/core/mind/address_classification
+    contrib/ydb/core/persqueue/events
+    contrib/ydb/core/persqueue/public
+    contrib/ydb/core/persqueue/public/cluster_tracker
+    contrib/ydb/core/persqueue/public/counters
+    contrib/ydb/core/persqueue/writer
+    contrib/ydb/core/protos
+    contrib/ydb/core/tx/scheme_board
+    contrib/ydb/core/tx/scheme_cache
+    contrib/ydb/core/tx/tx_proxy
+    contrib/ydb/library/actors/core
+    contrib/ydb/library/actors/interconnect
+    contrib/ydb/library/grpc/server
+    contrib/ydb/library/persqueue/deprecated/read_batch_converter
+    contrib/ydb/library/persqueue/topic_parser
+    contrib/ydb/library/services
+    contrib/ydb/public/api/protos
+    contrib/ydb/public/lib/base
+    contrib/ydb/public/lib/deprecated/kicli
+    contrib/ydb/public/sdk/cpp/src/client/persqueue_public/include
+    contrib/ydb/public/sdk/cpp/src/library/kafka
+    contrib/ydb/services/deprecated/persqueue_v0/api/grpc
+    contrib/ydb/services/deprecated/persqueue_v0/api/protos
+    contrib/ydb/services/lib/actors
+    contrib/ydb/services/lib/sharding
+    contrib/ydb/services/metadata
+    contrib/ydb/services/metadata/manager
+    contrib/ydb/services/persqueue_v1/actors
+)
+
+END()

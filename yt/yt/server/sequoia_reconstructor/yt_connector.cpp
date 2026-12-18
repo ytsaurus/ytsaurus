@@ -27,6 +27,7 @@
 #include <yt/cpp/mapreduce/util/ypath_join.h>
 
 #include <yt/cpp/mapreduce/interface/client.h>
+#include <yt/cpp/mapreduce/interface/config.h>
 
 #include <yt/cpp/mapreduce/library/operation_tracker/operation_tracker.h>
 

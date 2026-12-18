@@ -413,6 +413,8 @@ items:
                       href: user-guide/data-processing/spyt/structured-streaming/exactly-once/idempotent-receiver.md
             - name: Spark SQL
               href: user-guide/data-processing/spyt/spark-sql.md
+            - name: Бакетированные таблицы
+              href: user-guide/data-processing/spyt/bucketing.md
             - name: Spark UI
               href: user-guide/data-processing/spyt/spark-ui.md
             - name: Сборка offline Docker-образа

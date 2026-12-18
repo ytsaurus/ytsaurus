@@ -66,6 +66,7 @@ target_sources(unittester-ytlib-table-client PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/table_client/unittests/column_format_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/table_client/unittests/columnar_statistics_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/table_client/unittests/complex_column_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/table_client/unittests/dense_column_append_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/table_client/unittests/floating_point_column_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/table_client/unittests/granule_min_max_filter_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/table_client/unittests/hunks_ut.cpp

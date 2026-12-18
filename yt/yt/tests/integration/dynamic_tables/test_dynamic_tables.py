@@ -1015,21 +1015,15 @@ class TestDynamicTablesSingleCell(DynamicTablesSingleCellBase):
     @staticmethod
     def _setup_flush_error(table_path):
         sync_reshard_table(table_path, [[], [33], [66]])
-        sync_mount_table(table_path)
 
-        # Decommission all unused nodes to make flush fail due to
-        # high replication factor.
-        cell = get(f"{table_path}/@tablets/0/cell_id")
-        nodes_to_save = builtins.set()
-        for peer in get("#" + cell + "/@peers"):
-            nodes_to_save.add(peer["address"])
-
-        for node in ls("//sys/cluster_nodes"):
-            if node not in nodes_to_save:
-                set_node_decommissioned(node, True)
-
-        sync_unmount_table(table_path)
-        set(f"{table_path}/@replication_factor", 10)
+        # Require more upload replicas than available nodes to fail
+        # table flushes without disrupting Hydra changelog writes.
+        replication_factor = 10
+        set(f"{table_path}/@replication_factor", replication_factor)
+        set(f"{table_path}/@chunk_writer", {
+            "min_upload_replication_factor": replication_factor,
+            "upload_replication_factor": replication_factor,
+        })
 
         sync_mount_table(table_path)
         rows = [{"key": i * 40, "value": str(i)} for i in range(3)]

@@ -2955,11 +2955,9 @@ class TestNbdDiskBase(YTEnvSetup):
 
     @classmethod
     def modify_node_config(cls, config, cluster_index):
-        # The fake SSD path is shared by every node, so a single-node cluster is assumed.
-        assert cls.NUM_NODES == 1
-
-        ssd_store_path = os.path.join(cls.fake_ssd_disk_path, "store")
-        ssd_slot_path = os.path.join(cls.fake_ssd_disk_path, "slots")
+        node_path = os.path.join(cls.fake_ssd_disk_path, str(config["rpc_port"]))
+        ssd_store_path = os.path.join(node_path, "store")
+        ssd_slot_path = os.path.join(node_path, "slots")
         for path in (ssd_store_path, ssd_slot_path):
             if os.path.exists(path):
                 shutil.rmtree(path)
@@ -5536,6 +5534,8 @@ class TestLayerReuseInAllocationOfGangOperation(TestLayerReuseInAllocationBase):
 
 class TestRWNbdDisk(TestNbdDiskBase):
     NUM_TEST_PARTITIONS = 2
+    NUM_NODES = 3
+    DELTA_NODE_FLAVORS = [["data", "exec"], ["data"], ["data"]]
     USE_SLOT_USER_ID = False
 
     # Porto cannot apply project quotas to the test runner's tmpfs-backed slots.
@@ -5566,7 +5566,6 @@ class TestRWNbdDisk(TestNbdDiskBase):
             "vanilla_operation_options": {
                 "user_job": {
                     "journal_nbd": {
-                        # Single-node test cluster: keep the journal chunks unreplicated.
                         "block_store": {
                             "replication_factor": 1,
                             "read_quorum": 1,
@@ -5577,6 +5576,27 @@ class TestRWNbdDisk(TestNbdDiskBase):
             },
         }
     })
+
+    NBD_BACKENDS = ["chunk", "journal_replicated", "journal_erasure"]
+
+    def _configure_nbd_backend(self, backend):
+        journal = backend != "chunk"
+        erasure = backend == "journal_erasure"
+        if journal:
+            update_controller_agent_config("vanilla_operation_options/user_job/journal_nbd", {
+                "block_cache": {"capacity": 0},
+                "block_flusher": {
+                    "dirty_block_pool_capacity": 1024 * 1024,
+                    "dirty_fraction_threshold": 0.0,
+                },
+                "block_store": {
+                    "erasure_codec": "xor_2_1" if erasure else "none",
+                    "replication_factor": 1,
+                    "read_quorum": 2 if erasure else 1,
+                    "write_quorum": 3 if erasure else 1,
+                },
+            }, wait_for_orchid=False)
+        self._set_journal_nbd_enabled(journal)
 
     def _set_journal_nbd_enabled(self, enabled):
         update_controller_agent_config("vanilla_operation_options/user_job/journal_nbd/enable", enabled)
@@ -5590,7 +5610,7 @@ class TestRWNbdDisk(TestNbdDiskBase):
         set_account_disk_space_limit("tmp", 10 * 1024**3, "ssd_nbd")
         update_controller_agent_config("max_job_aborts_until_operation_failure/root_volume_preparation_failed", 1)
 
-        node, = ls("//sys/cluster_nodes")
+        node, = ls("//sys/exec_nodes")
         profiler = profiler_factory().at_node(node)
         nbd_volumes = profiler.gauge("volumes/count", {"type": "nbd"})
         wait(lambda: not nbd_volumes.get())
@@ -5704,37 +5724,48 @@ class TestRWNbdDisk(TestNbdDiskBase):
 
     @authors("babenko")
     @pytest.mark.timeout(300)
-    @pytest.mark.parametrize("backend", ["chunk", "journal"])
+    @pytest.mark.parametrize("backend", NBD_BACKENDS)
     def test_rw_nbd_disk(self, backend):
-        set_account_disk_space_limit("tmp", 10 * 1024 * 1024 * 1024, "ssd_nbd")
-        self._set_journal_nbd_enabled(backend == "journal")
-
+        set_account_disk_space_limit("tmp", 10 * 1024**3, "ssd_nbd")
+        self._configure_nbd_backend(backend)
+        journal = backend != "chunk"
         self._create_squashfs_layer()
 
-        # A vanilla operation (no output tables) is the primary NBD-disk use case; the journal
-        # backend must allocate its per-job chunk list without an output chunk-list pool.
-        # The NBD disk is the job's writable root-fs upper layer: write a file and read it back.
-        command = "echo nbd-rw-ok | tee $YT_ROOT_FS/probe.txt 1>&2 && cat $YT_ROOT_FS/probe.txt 1>&2"
-
-        task_spec = {
-            "job_count": 1,
-            "command": command,
-            "layer_paths": ["//tmp/squashfs.img", ROOTFS_LAYER_PATH],
-            "disk_request": {
-                "medium_name": "ssd_nbd",
-                "account": "tmp",
-                "disk_space": 64 * 1024 * 1024,
-                "nbd_disk": {},
+        command = (
+            "set -e; dd if=/dev/urandom of=expected bs=1M count=4; "
+            "dd if=expected of=$YT_ROOT_FS/probe bs=1M oflag=direct conv=fsync; "
+            "dd if=$YT_ROOT_FS/probe of=actual bs=1M iflag=direct; cmp expected actual"
+        )
+        op = run_test_vanilla(
+            with_breakpoint(command + "; BREAKPOINT") if journal else command,
+            spec={"max_failed_job_count": 1},
+            task_patch={
+                "layer_paths": ["//tmp/squashfs.img", ROOTFS_LAYER_PATH],
+                "disk_request": {
+                    "medium_name": "ssd_nbd",
+                    "account": "tmp",
+                    "disk_space": 64 * 1024 * 1024,
+                    "nbd_disk": {},
+                },
             },
-        }
-        op = vanilla(spec={
-            "max_failed_job_count": 1,
-            "tasks": {"task": task_spec},
-        })
-
-        job_ids = op.list_jobs()
-        assert len(job_ids) == 1
-        assert b"nbd-rw-ok" in op.read_stderr(job_ids[0])
+        )
+        if journal:
+            wait_breakpoint(op, job_count=1)
+            transaction_id = get(op.get_path() + "/@journal_nbd_transaction_id")
+            chunks = ls("//sys/chunks", attributes=["staging_transaction_id", "type", "erasure_codec"])
+            journal_chunks = [
+                chunk.attributes for chunk in chunks
+                if chunk.attributes.get("staging_transaction_id") == transaction_id
+            ]
+            assert journal_chunks
+            for chunk in journal_chunks:
+                if backend == "journal_erasure":
+                    assert chunk["type"] == "erasure_journal_chunk"
+                    assert chunk["erasure_codec"] == "xor_2_1"
+                else:
+                    assert chunk["type"] == "journal_chunk"
+            release_breakpoint()
+        op.track()
 
     @authors("babenko")
     @pytest.mark.timeout(300)
@@ -5790,7 +5821,7 @@ class TestRWNbdDisk(TestNbdDiskBase):
 
     @authors("krasovav")
     @pytest.mark.timeout(300)
-    @pytest.mark.parametrize("backend", ["chunk", "journal"])
+    @pytest.mark.parametrize("backend", NBD_BACKENDS)
     @pytest.mark.parametrize("main_root_type", ["local_disk", "nbd"])
     def test_sidecar_nbd_root_volumes(self, backend, main_root_type):
         update_nodes_dynamic_config({
@@ -5798,7 +5829,7 @@ class TestRWNbdDisk(TestNbdDiskBase):
             "exec_node": {"job_controller": {"allocation": {"enable_multiple_jobs": True}}},
         })
         set_account_disk_space_limit("tmp", 10 * 1024 * 1024 * 1024, "ssd_nbd")
-        self._set_journal_nbd_enabled(backend == "journal")
+        self._configure_nbd_backend(backend)
         self._create_squashfs_layer()
         job_ids_file = create_tmpdir("sidecar_nbd_roots") + "/job_ids"
 

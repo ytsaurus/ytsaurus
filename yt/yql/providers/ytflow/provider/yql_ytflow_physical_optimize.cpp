@@ -524,9 +524,11 @@ private:
             .Done();
 
         auto output = maybeOutput.Cast();
+        const auto writeWorld = ytflowIntegration->GetWriteWorld(
+            trimmedWriteWrap.Input().Ref(), ctx);
         return Build<TYtflowPersistentSink>(ctx, node.Pos())
             .World<TCoSync>()
-                .Add({output.Operation().World(), trimmedWriteWrap})
+                .Add({output.Operation().World(), TExprBase(writeWorld)})
                 .Build()
             .Output(output)
             .Write(std::move(trimmedWriteWrap))

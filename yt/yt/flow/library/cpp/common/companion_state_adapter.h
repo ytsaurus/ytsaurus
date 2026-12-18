@@ -23,6 +23,13 @@ DEFINE_ENUM(EStateFormat,
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TCompanionStateTimestamp
+{
+    TExternalStateTimestampSpecPtr Spec;
+    ui32 ProtoFieldNumber = 0;
+    bool ReadOnly = false;
+};
+
 //! Description of one companion-visible external state. #StateName and
 //! #Format are fixed for the adapter's lifetime; #Schema may only become
 //! known once states are loaded, so consult #Describe at the point of use.
@@ -34,6 +41,7 @@ struct TCompanionStateDescriptor
     NTableClient::TTableSchemaPtr Schema;
     //! Fully qualified proto message name; set for #EStateFormat::Proto.
     std::string ProtoType;
+    TCompanionStateTimestamp Timestamp;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -578,6 +578,7 @@ private:
                 .Item("annotations").BeginMap()
                     .Item("spark_connect_server_description").Value(DriverOperationDescription_)
                     .Item("settings_hash").Value(SettingsHash_)
+                    .Item("is_spark").Value(true)
                 .EndMap()
                 .Item("issue_temporary_token").Value(true)
                 .Item("temporary_token_environment_variable_name").Value("YT_TOKEN")

@@ -133,10 +133,10 @@ template <typename TMutableStatesPtr, typename TStatePayload>
 void AddStatesToRequest(
     TMutableStatesPtr mutableStates,
     const THashMap<TStateName, TStateHolder<TStatePayload>>& states,
-    std::vector<TSharedRef>* attachments)
+    TBatchAttachmentBuilder* attachments)
 {
     for (const auto& [stateName, state] : states) {
-        SerializeStateHolder(mutableStates->Add(), state, EStateDirection::Request, attachments);
+        SerializeStateHolder(mutableStates->Add(), attachments, state, EStateDirection::Request);
     }
 }
 
@@ -220,7 +220,7 @@ TCompanionResponsePtr TCompanionClient::DoProcessWithCompanionSync(
     if (useAttachments && companionRequest->NoThrottlers) {
         request->set_no_throttlers(true);
     }
-    auto* requestAttachments = useAttachments ? &request->Attachments() : nullptr;
+    TBatchAttachmentBuilder requestAttachments(useAttachments ? &request->Attachments() : nullptr);
 
     SetupBasicRequestFields(
         request,
@@ -273,22 +273,23 @@ TCompanionResponsePtr TCompanionClient::DoProcessWithCompanionSync(
     request->mutable_messages()->Reserve(companionRequest->Messages.size());
     for (auto& msg : companionRequest->Messages) {
         auto addMessagePtr = request->add_messages();
-        auto* message = addMessagePtr->mutable_message();
-        ToProto(message, *msg, messageStreamSpecs);
-        if (requestAttachments) {
-            MoveMessagePayloadToAttachment(message, requestAttachments, addMessagePtr->mutable_payload_attachment());
-        }
+        requestAttachments.EncodeMessage(
+            addMessagePtr->mutable_message(),
+            *msg,
+            messageStreamSpecs,
+            useAttachments ? addMessagePtr->mutable_payload_attachment() : nullptr);
         ToProto(addMessagePtr->mutable_key(), msg->Key);
     }
     YT_TLOG_DEBUG("Messages added to process batch request")
         .With("Size", companionRequest->Messages.size());
 
     // Internal states.
-    AddStatesToRequest(request->mutable_internal_states(), companionRequest->InternalStates, requestAttachments);
+    AddStatesToRequest(request->mutable_internal_states(), companionRequest->InternalStates, &requestAttachments);
     // External states.
-    AddStatesToRequest(request->mutable_external_states(), companionRequest->ExternalStates, requestAttachments);
+    AddStatesToRequest(request->mutable_external_states(), companionRequest->ExternalStates, &requestAttachments);
     // Read-only joined external states.
-    AddStatesToRequest(request->mutable_joined_external_states(), companionRequest->JoinedExternalStates, requestAttachments);
+    AddStatesToRequest(request->mutable_joined_external_states(), companionRequest->JoinedExternalStates, &requestAttachments);
+    requestAttachments.Finish();
     // Timers.
     request->mutable_timers()->Reserve(companionRequest->Timers.size());
     for (const auto& timer : companionRequest->Timers) {

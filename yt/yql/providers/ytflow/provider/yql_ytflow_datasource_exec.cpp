@@ -19,12 +19,52 @@ public:
 #define HANDLER(name) \
     Hndl(&TYtflowDataSourceExecTransformer::Handle##name)
 
+        AddHandler({TYtflowConfigure::CallableName()}, RequireFirst(), HANDLER(Configure));
         AddHandler({TYtflowPersistentSource::CallableName()}, RequireNone(), Pass());
 
 #undef HANDLER
     }
 
 private:
+    TStatusCallbackPair HandleConfigure(const TExprNode::TPtr& input, TExprContext& ctx)
+    {
+        const auto configure = TYtflowConfigure(input);
+        State_->Configuration->FreezeZeroVersion();
+        if (configure.Arg(2).Cast<TCoAtom>().Value() != "Attr") {
+            return ExecPass(input, ctx);
+        }
+
+        const auto name = configure.Arg(3).Cast<TCoAtom>().StringValue();
+        if (!State_->Configuration->IsRuntime(name)) {
+            return ExecPass(input, ctx);
+        }
+
+        TMaybe<TString> value;
+        if (configure.Args().Count() == 5) {
+            value = configure.Arg(4).Cast<TCoAtom>().StringValue();
+        }
+
+        if (!State_->Configuration->Dispatch(
+            TString(configure.DataSource().Ref().Child(1)->Content()),
+            name,
+            value,
+            NCommon::ISettingDispatcher::EStage::RUNTIME,
+            NCommon::GetErrorCallback(input->Pos(), ctx)))
+        {
+            return SyncError();
+        }
+
+        State_->Configuration->PromoteVersion(*input);
+
+        return ExecPass(input, ctx);
+    }
+
+    void Rewind() final
+    {
+        State_->Configuration->ClearVersions();
+        TExecTransformerBase::Rewind();
+    }
+
     TYtflowState::TPtr State_;
 };
 

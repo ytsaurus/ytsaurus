@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -44,6 +45,9 @@ var (
 
 	// ErrDuplicateComputation reports two computations registered under one id.
 	ErrDuplicateComputation = xerrors.NewSentinel("duplicate computation")
+
+	// ErrDuplicateResource reports two resource factories registered under one class name.
+	ErrDuplicateResource = xerrors.NewSentinel("duplicate resource class")
 )
 
 // Config configures a companion process.
@@ -125,24 +129,27 @@ type Server struct {
 	cpuProfiler cpuProfiler
 	memoryProbe memoryProbe
 
-	mu            sync.Mutex
-	computations  map[string]*Computation
-	running       bool
-	grpcServer    *grpc.Server
-	listener      net.Listener
-	cpuTracker    *cpuTracker
-	memoryTracker *memoryTracker
+	mu                sync.Mutex
+	computations      map[string]*Computation
+	resourceFactories map[string]func() Resource
+	running           bool
+	grpcServer        *grpc.Server
+	listener          net.Listener
+	cpuTracker        *cpuTracker
+	memoryTracker     *memoryTracker
+	resources         *resourceStore
 }
 
 // NewServer returns a server configured but not yet listening.
 func NewServer(config Config, opts ...ServerOption) *Server {
 	s := &Server{
-		config:       config,
-		logger:       ytlog.Must(),
-		jobs:         newJobCache(),
-		cpuProfiler:  runtimeCPUProfiler{},
-		memoryProbe:  runtimeMemoryProbe{},
-		computations: map[string]*Computation{},
+		config:            config,
+		logger:            ytlog.Must(),
+		jobs:              newJobCache(),
+		cpuProfiler:       runtimeCPUProfiler{},
+		memoryProbe:       runtimeMemoryProbe{},
+		computations:      map[string]*Computation{},
+		resourceFactories: map[string]func() Resource{},
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -173,6 +180,22 @@ func (s *Server) Register(computations ...*Computation) error {
 	return nil
 }
 
+// RegisterResource declares a companion-hosted resource class this companion can build.
+// The factory must return a fresh instance on every call.
+func (s *Server) RegisterResource(className string, factory func() Resource) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.running {
+		return xerrors.Errorf("flow: register resource class %q: %w", className, ErrServerRunning)
+	}
+	if _, ok := s.resourceFactories[className]; ok {
+		return xerrors.Errorf("flow: register resource class %q: %w", className, ErrDuplicateResource)
+	}
+	s.resourceFactories[className] = factory
+	return nil
+}
+
 // Start serves until Stop is called, and reports what stopped the server.
 func (s *Server) Start() error {
 	grpcServer, listener, err := s.listen()
@@ -180,6 +203,34 @@ func (s *Server) Start() error {
 		return err
 	}
 	return s.serve(grpcServer, listener)
+}
+
+// runUntilShutdown lets in-flight batches finish before serve unloads the
+// resources. Bound the total wait, including user-defined unload hooks.
+func (s *Server) runUntilShutdown(ctx context.Context, gracePeriod time.Duration) error {
+	// Even a forced Stop must wait for canceled handlers to release their
+	// leases before the companion process exits.
+	grpcServer, listener, err := s.listen(grpc.WaitForHandlers(true))
+	if err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.serve(grpcServer, listener) }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+	}
+
+	go grpcServer.GracefulStop()
+	forceStop := time.AfterFunc(gracePeriod, grpcServer.Stop)
+	defer forceStop.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(30 * time.Second):
+		return xerrors.New("flow: companion shutdown timed out")
+	}
 }
 
 // StartAsync starts serving in the background.
@@ -207,9 +258,8 @@ func (s *Server) Stop() {
 
 // detachGeneration clears the per-generation server state under the mutex and
 // returns the detached gRPC server plus a function stopping the generation's
-// resources. A non-nil match detaches only if it is still the current
-// generation (the serve() self-exit path); Stop passes nil to detach whatever
-// is current.
+// trackers and resources. A non-nil match detaches only if it is still the
+// current generation; nil detaches whatever is current.
 func (s *Server) detachGeneration(match *grpc.Server) (*grpc.Server, func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -220,10 +270,12 @@ func (s *Server) detachGeneration(match *grpc.Server) (*grpc.Server, func()) {
 	grpcServer := s.grpcServer
 	cpuTracker := s.cpuTracker
 	memoryTracker := s.memoryTracker
+	resources := s.resources
 	s.grpcServer = nil
 	s.listener = nil
 	s.cpuTracker = nil
 	s.memoryTracker = nil
+	s.resources = nil
 	s.running = false
 
 	return grpcServer, func() {
@@ -232,6 +284,11 @@ func (s *Server) detachGeneration(match *grpc.Server) (*grpc.Server, func()) {
 		}
 		if memoryTracker != nil {
 			memoryTracker.Stop()
+		}
+		if resources != nil {
+			// Unload the stopped generation's resources, so a restart does not
+			// leave them running beside their replacements.
+			resources.shutdown()
 		}
 	}
 }
@@ -259,7 +316,7 @@ func (s *Server) Running() bool {
 	return s.running
 }
 
-func (s *Server) listen() (*grpc.Server, net.Listener, error) {
+func (s *Server) listen(opts ...grpc.ServerOption) (*grpc.Server, net.Listener, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -273,10 +330,10 @@ func (s *Server) listen() (*grpc.Server, net.Listener, error) {
 	}
 
 	// Rejecting a worker-accepted batch by size would make it retry forever.
-	grpcServer := grpc.NewServer(
+	grpcServer := grpc.NewServer(append(opts,
 		grpc.MaxRecvMsgSize(math.MaxInt32),
 		grpc.MaxSendMsgSize(math.MaxInt32),
-	)
+	)...)
 
 	// Do not answer for jobs of a previous serving generation.
 	s.jobs = newJobCache()
@@ -285,9 +342,11 @@ func (s *Server) listen() (*grpc.Server, net.Listener, error) {
 	if s.memoryProbe != nil {
 		memoryTracker = newMemoryTracker(s.jobs, s.logger, s.memoryProbe, defaultMemoryTrackerConfig)
 	}
+	resources := newResourceStore(maps.Clone(s.resourceFactories), s.logger)
 	service := &companionService{
 		computations: maps.Clone(s.computations),
 		jobs:         s.jobs,
+		resources:    resources,
 		logger:       s.logger,
 		memory:       memoryTracker,
 	}
@@ -309,6 +368,7 @@ func (s *Server) listen() (*grpc.Server, net.Listener, error) {
 	s.listener = listener
 	s.cpuTracker = cpuTracker
 	s.memoryTracker = memoryTracker
+	s.resources = resources
 	s.running = true
 
 	return grpcServer, listener, nil
@@ -332,6 +392,7 @@ func (s *Server) serve(grpcServer *grpc.Server, listener net.Listener) error {
 type companionService struct {
 	computations map[string]*Computation
 	jobs         *jobCache
+	resources    *resourceStore
 	logger       log.Structured
 	memory       *memoryTracker
 }
@@ -443,6 +504,15 @@ func (s *companionService) ProcessBatch(
 				return nil
 			}
 
+			// A lifecycle command may advance a resource at any time, so a
+			// mismatch is reported in-band and the worker heals with a re-init.
+			lease := s.resources.acquire(job.CompanionResources())
+			if lease == nil {
+				responseStatus = companion.EResponseStatus_RS_RESOURCE_NOT_INITIALIZED
+				return nil
+			}
+			defer lease.Release()
+
 			computation, ok := s.computations[req.GetComputationId()]
 			if !ok {
 				return xerrors.Errorf("flow: computation %q is not served by this companion",
@@ -453,6 +523,7 @@ func (s *companionService) ProcessBatch(
 			if err != nil {
 				return err
 			}
+			requestRuntime.SetResources(lease.Resources())
 
 			results, err := computation.Process(ctx, requestRuntime, batch)
 			if err != nil {
@@ -531,21 +602,26 @@ func (s *companionService) ListJobs(
 	}, nil
 }
 
-// ResourceExecute reports that companion resources are not implemented by the Go companion.
+// ResourceExecute drives one companion-hosted resource through a lifecycle command.
 func (s *companionService) ResourceExecute(
-	_ context.Context,
+	ctx context.Context,
 	req *companion.TReqResourceExecute,
 ) (*companion.TRspResourceExecute, error) {
-	const message = "Companion resources are not supported by the Go companion"
+	// User-code failures travel in-band; the RPC itself fails only on
+	// companion bugs.
+	outcome := s.resources.execute(ctx, req.GetResourceId(), req.GetCommand(), req.GetArgument())
 
-	return &companion.TRspResourceExecute{
+	rsp := &companion.TRspResourceExecute{
 		RequestId: misc.NewProtoFromGUID(misc.NewGUIDFromProto(req.GetRequestId())),
-		Status:    companion.EResourceExecuteStatus_RES_UNSUPPORTED.Enum(),
-		Error: &misc.TError{
+		Status:    outcome.status.Enum(),
+	}
+	if outcome.errorMessage != "" {
+		rsp.Error = &misc.TError{
 			Code:    proto.Int32(1),
-			Message: proto.String(message),
-		},
-	}, nil
+			Message: proto.String(outcome.errorMessage),
+		}
+	}
+	return rsp, nil
 }
 
 // GetJfr collects a Java Flight Recorder profile, which only the Java companion can do.

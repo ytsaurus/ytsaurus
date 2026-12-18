@@ -206,6 +206,7 @@ private:
         Client_->SetMutationId(req, options);
         ToProto(req->mutable_replication_card_id(), replicationCardId);
         ToProto(req->mutable_replica_id(), replicaId);
+        req->set_force(options.Force);
         req->SetTimeout(options.Timeout.value_or(Client_->GetNativeConnection()->GetConfig()->DefaultChaosNodeServiceTimeout));
 
         WaitFor(req->Invoke())

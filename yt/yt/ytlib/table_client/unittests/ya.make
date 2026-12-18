@@ -12,6 +12,7 @@ SRCS(
     column_format_ut.cpp
     columnar_statistics_ut.cpp
     complex_column_ut.cpp
+    dense_column_append_ut.cpp
     floating_point_column_ut.cpp
     granule_min_max_filter_ut.cpp
     hunks_ut.cpp

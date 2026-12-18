@@ -1,0 +1,13 @@
+JAVA_CONTRIB()
+
+VERSION(2.1.2)
+
+LICENSE(MIT)
+
+JAR_RESOURCE(2053154678)
+
+SRC_RESOURCE(2053155105)
+
+ORIGINAL_SOURCE(http://pcollections.googlecode.com/svn/tags/v2.1.2)
+
+END()

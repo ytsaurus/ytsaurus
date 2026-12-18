@@ -13,7 +13,7 @@ iteration validates every output row against the source, outside timing.
 The benchmark preserves dataset values. JSON uses type annotations to preserve
 unsigned integers inside composite values. JSON parsing reconstructs unordered
 maps, while Arrow parsing preserves IPC field order. All output formats use the
-production multi-writer's row normalization and validation. The output-only
+production multi-writer's normalization and validation. The output-only
 schema-ordering wrapper is no longer needed; dataset preparation still uses it
 because its source chunk is written directly by a single-chunk writer.
 
@@ -27,8 +27,13 @@ Columnar parsing requires a strict, unsorted schema without computed or hunk col
 Disable consumer type conversions and `enable_complex_types`; nested values must
 arrive as opaque YSON.
 
-The multi-writer still materializes each batch into rows and does not use the
-producer-computed weights. Different flush boundaries can change output bytes
+The multi-writer reorders column descriptors into chunk-schema order and uses
+producer-computed row weights to select block ranges. When weights are absent,
+it computes them from the column buffers. The writer validates the layout and
+values before encoding; only selected samples are materialized as rows. Row
+digests are not supported on this path.
+
+The chunk format is unchanged. Different flush boundaries can change output bytes
 and block counts without changing the rows.
 
 ## Offline multi-chunk helper

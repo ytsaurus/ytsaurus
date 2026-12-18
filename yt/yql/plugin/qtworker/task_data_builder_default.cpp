@@ -56,6 +56,10 @@ public:
         data.SetUsername(context.UserContext.User);
         data.SetStaffAffiliation(context.UserContext.IsExternal() ? NYql::NProto::EXTERNAL : NYql::NProto::YANDEX);
         data.SetUserIsRobot(context.UserContext.IsRobot());
+        data.SetUserIsAgent(context.UserContext.IsAgent());
+        if (auto owner = context.UserContext.GetAgentOwner()) {
+            data.SetAgentOwner(*owner);
+        }
         for (const auto& group : context.UserContext.Groups) {
             data.AddGroupAllowed(group);
         }

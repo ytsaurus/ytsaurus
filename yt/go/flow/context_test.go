@@ -1025,6 +1025,48 @@ func TestExternalStateAccessorBuildsRowForUnseenKey(t *testing.T) {
 	require.Equal(t, int64(1), count)
 }
 
+func TestExternalStateAccessorReportsAllNullRowAsAbsent(t *testing.T) {
+	r := testRuntime(t)
+	input := keyedInput(t, "ru")
+	nullRow, err := NewPayloadBuilder(externalStateSchema()).Finish()
+	require.NoError(t, err)
+	require.NoError(t, r.LoadExternalState(
+		"/state", externalStateSchema(), input.Key,
+		ExternalState{Value: nullRow}))
+
+	state, err := OpenExternalState(r, "/state", input)
+	require.NoError(t, err)
+
+	_, ok := state.Get()
+	require.False(t, ok)
+	require.Empty(t, modifiedStateNames(r.ModifiedExternalStates()))
+
+	seeded, err := state.Builder().Set("count", int64(1)).Finish()
+	require.NoError(t, err)
+	require.NoError(t, state.Set(seeded))
+
+	row, ok := state.Get()
+	require.True(t, ok)
+	count, err := row.Int64("count")
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+}
+
+func TestJoinedExternalStateAccessorReportsAllNullRowAsAbsent(t *testing.T) {
+	r := testRuntime(t)
+	input := keyedInput(t, "ru")
+	nullRow, err := NewPayloadBuilder(externalStateSchema()).Finish()
+	require.NoError(t, err)
+	require.NoError(t, r.LoadJoinedExternalState(
+		"/joined", externalStateSchema(), input.Key,
+		ExternalState{Value: nullRow}))
+
+	state, err := OpenJoinedExternalState(r, "/joined", input)
+	require.NoError(t, err)
+	_, ok := state.Get()
+	require.False(t, ok)
+}
+
 func TestExternalStateAccessorClearRequestsDeletion(t *testing.T) {
 	r := testRuntime(t)
 	input := keyedInput(t, "ru")

@@ -1780,7 +1780,8 @@ TYsonString TLiveFlowExecutorRuntime::ReadStates(const TYsonString& serializedAr
                     RootStatusProfiler_,
                     ControllerProfiler().WithPrefix("/flow_executor"),
                     converterCache,
-                    Logger);
+                    Logger,
+                    Controller_);
                 auto externalFilters = BuildExternalStateFilters(
                     argument,
                     bundle,
@@ -1857,9 +1858,7 @@ TYsonString TLiveFlowExecutorRuntime::ActOnFailedMessage(const TYsonString& seri
                 YTConnector_->GetPipelinePath().GetPath(),
                 resolvedArgument,
                 repair,
-                streamSpecs,
-                ColumnEvaluatorCache_,
-                Logger);
+                streamSpecs);
             WaitFor(transaction->Commit())
                 .ThrowOnError();
 
@@ -1954,7 +1953,8 @@ TYsonString TLiveFlowExecutorRuntime::DeleteStates(const TYsonString& serialized
                     RootStatusProfiler_,
                     ControllerProfiler().WithPrefix("/flow_executor"),
                     converterCache,
-                    Logger);
+                    Logger,
+                    Controller_);
                 auto externalFilters = BuildExternalStateFilters(
                     argument,
                     bundle,

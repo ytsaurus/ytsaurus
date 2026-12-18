@@ -41,7 +41,34 @@ func jobFromProto(id guid.GUID, computationID string, info *companion.TJobInfo) 
 	if err != nil {
 		return nil, xerrors.Errorf("flow: job %v: %w", id, err)
 	}
-	return NewJob(id, computationID, streams, info.GetSpec(), info.GetDynamicSpec())
+	job, err := NewJob(id, computationID, streams, info.GetSpec(), info.GetDynamicSpec())
+	if err != nil {
+		return nil, err
+	}
+	job.companionResources = companionResourcesFromProto(info.GetCompanionResources())
+	return job, nil
+}
+
+func companionResourcesFromProto(
+	protoReferences []*companion.TCompanionResourceInstanceReference,
+) []CompanionResourceReference {
+	if len(protoReferences) == 0 {
+		return nil
+	}
+	references := make([]CompanionResourceReference, 0, len(protoReferences))
+	for _, protoReference := range protoReferences {
+		reference := CompanionResourceReference{
+			ResourceID:              protoReference.GetResourceId(),
+			IncarnationID:           misc.NewGUIDFromProto(protoReference.GetIncarnationId()),
+			ConfigurationGeneration: protoReference.GetConfigurationGeneration(),
+		}
+		if protoReference.Alias != nil {
+			reference.Alias = protoReference.GetAlias()
+			reference.HasAlias = true
+		}
+		references = append(references, reference)
+	}
+	return references
 }
 
 func putJobFromProto(req *companion.TReqPutJob) (*Job, error) {
@@ -337,22 +364,36 @@ func loadStates(runtime *RequestRuntime, req *companion.TReqProcessBatch, keySch
 		}
 	}
 
-	if err := loadExternalStates(req.GetExternalStates(), keySchema, runtime.LoadExternalState); err != nil {
+	if err := runtime.loadExternalStates(req.GetExternalStates(), keySchema, runtime.external, runtime.job.ValidateExternalStateName); err != nil {
 		return err
 	}
 
-	return loadExternalStates(req.GetJoinedExternalStates(), keySchema, runtime.LoadJoinedExternalState)
+	return runtime.loadExternalStates(req.GetJoinedExternalStates(), keySchema, runtime.joined, runtime.job.ValidateJoinedExternalStateName)
 }
 
-func loadExternalStates(
+func (r *RequestRuntime) loadExternalStates(
 	protoStates []*companion.TState,
 	keySchema Schema,
-	load func(name string, stateSchema Schema, key Payload, value ExternalState) error,
+	holders map[string]*StatesHolder[ExternalState],
+	validate func(string) error,
 ) error {
 	for _, protoState := range protoStates {
 		stateSchema, err := schemaFromProto(protoState.GetSchema())
 		if err != nil {
 			return xerrors.Errorf("external state %q: %w", protoState.GetName(), err)
+		}
+		if len(protoState.GetStateItems()) == 0 && protoState.GetTimestamp() == nil {
+			continue
+		}
+		holder, err := r.loadExternalHolder(holders, protoState.GetName(), stateSchema, validate)
+		if err != nil {
+			return err
+		}
+		if ts := protoState.GetTimestamp(); ts != nil {
+			binding := StateTimestamp{Column: ts.GetColumn(), UnitsPerSecond: ts.GetUnitsPerSecond()}
+			if err := binding.bind(holder); err != nil {
+				return err
+			}
 		}
 
 		for _, item := range protoState.GetStateItems() {
@@ -368,7 +409,7 @@ func loadExternalStates(
 				}
 			}
 
-			if err := load(protoState.GetName(), stateSchema, key, value); err != nil {
+			if err := holder.Load(key, value); err != nil {
 				return err
 			}
 		}

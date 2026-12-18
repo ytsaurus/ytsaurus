@@ -12,6 +12,7 @@
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/message.h>
 #include <yt/yt/flow/library/cpp/common/payload_converter.h>
+#include <yt/yt/flow/library/cpp/common/spec.h>
 #include <yt/yt/flow/library/cpp/common/state.h>
 #include <yt/yt/flow/library/cpp/common/state_client.h>
 #include <yt/yt/flow/library/cpp/common/state_provider.h>
@@ -446,6 +447,25 @@ TEST(TAddJoinedExternalStatesTest, OmitsRowDescriptorUntilSchemaIsKnown)
         EXPECT_EQ(protoState.format(), static_cast<int>(EStateFormat::SimpleRow));
         EXPECT_EQ(protoState.stateitems_size(), 0);
     }
+}
+
+TEST(TAddJoinedExternalStatesTest, TimestampBindingSurvivesRequestEncoding)
+{
+    TStateHolder<TSharedRef> holder{.StateName = "/profiles", .Format = EStateFormat::Proto};
+    auto spec = New<TExternalStateTimestampSpec>();
+    spec->Column = "updated_at";
+    spec->Format = ETimestampFormat::Microseconds;
+    holder.Timestamp = {.Spec = spec, .ProtoFieldNumber = 7, .ReadOnly = true};
+
+    NProto::NCompanion::TState wire;
+    SerializeStateHolder(&wire, holder, EStateDirection::Request);
+    EXPECT_EQ(wire.timestamp().units_per_second(), 1'000'000u);
+    auto decoded = ParseStateHolder<TSharedRef>(wire, EStateDirection::Request);
+    ASSERT_TRUE(decoded.Timestamp.Spec);
+    EXPECT_EQ(decoded.Timestamp.Spec->Column, "updated_at");
+    EXPECT_EQ(decoded.Timestamp.Spec->Format, ETimestampFormat::Microseconds);
+    EXPECT_EQ(decoded.Timestamp.ProtoFieldNumber, 7u);
+    EXPECT_TRUE(decoded.Timestamp.ReadOnly);
 }
 
 TEST(TAddJoinedExternalStatesTest, KeepsProtoDescriptorForFilteredBatch)

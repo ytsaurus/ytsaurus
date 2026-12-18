@@ -64,9 +64,14 @@ type Runtime interface {
 	// JoinedExternalState returns a joined external state.
 	JoinedExternalState(name string) (*StatesHolder[ExternalState], error)
 
+	// GetResource returns a required resource by alias or, if omitted, by ID.
+	// Look it up on every batch: the worker can retire the instance between batches.
+	GetResource(alias string) (Resource, error)
+
 	getTrackedState(trackedStateKey, func() (trackedState, error)) (trackedState, error)
 	resetTrackedStates()
 	flushTrackedStates() error
+	joinerKey(name string, input Input) (Payload, error)
 }
 
 // RowFunction handles messages one at a time.

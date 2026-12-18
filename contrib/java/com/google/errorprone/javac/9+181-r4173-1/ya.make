@@ -1,0 +1,13 @@
+JAVA_CONTRIB()
+
+VERSION(9+181-r4173-1)
+
+LICENSE(GPL-2.0-or-later)
+
+JAR_RESOURCE(2053147746)
+
+SRC_RESOURCE(2053153933)
+
+ORIGINAL_SOURCE(https://github.com/google/error-prone-javac)
+
+END()

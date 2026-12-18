@@ -3,6 +3,7 @@ package flow
 import (
 	"context"
 	"os"
+	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -22,6 +23,31 @@ func TestPipelineKeepsRegistrationOrder(t *testing.T) {
 	p.Add(reader)
 
 	require.Equal(t, []*Computation{mapper, reader}, p.Computations())
+}
+
+// A field keeps the type non-zero-sized, so distinct instances get distinct addresses.
+type derivedNameResource struct {
+	value string //nolint:unused
+}
+
+func (*derivedNameResource) Load(context.Context, *ResourceContext) error { return nil }
+
+func TestAddResourceDerivesTheQualifiedClassName(t *testing.T) {
+	p := NewPipeline()
+	AddResource[derivedNameResource](p)
+
+	require.Len(t, p.resources, 1)
+	require.Equal(t, reflect.TypeFor[Pipeline]().PkgPath()+".derivedNameResource", p.resources[0].className)
+}
+
+func TestAddResourceFactoryBuildsAFreshInstancePerCall(t *testing.T) {
+	p := NewPipeline()
+	AddResource[derivedNameResource](p)
+
+	first := p.resources[0].factory()
+	second := p.resources[0].factory()
+	require.IsType(t, &derivedNameResource{}, first)
+	require.NotSame(t, first, second)
 }
 
 func TestPipelineAddAcceptsSeveralAtOnce(t *testing.T) {

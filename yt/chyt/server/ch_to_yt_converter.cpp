@@ -654,21 +654,22 @@ public:
         YT_VERIFY(columnTuple);
         YT_VERIFY(columnTuple->getColumns().size() == 2);
 
-        auto* valueColumn = &*(columnTuple->getColumns()[0]);
-        auto* tzColumn = &*(columnTuple->getColumns()[1]);
+        auto* valueColumn = &columnTuple->getColumn(0);
+        auto* tzColumn = &columnTuple->getColumn(1);
         if constexpr (isNullable) {
-            if (valueColumn->isNullable()) {
-                YT_VERIFY(tzColumn->isNullable());
-                auto* valueColumnNullable = DB::checkAndGetColumn<DB::ColumnNullable>(valueColumn);
-                YT_VERIFY(valueColumnNullable);
-                NullColumn_ = &valueColumnNullable->getNullMapColumn();
-                NullData_ = &NullColumn_->getData();
+            auto* valueColumnNullable = DB::checkAndGetColumn<DB::ColumnNullable>(valueColumn);
+            auto* tzColumnNullable = DB::checkAndGetColumn<DB::ColumnNullable>(tzColumn);
+            YT_VERIFY(valueColumnNullable && tzColumnNullable);
 
-                auto* tzColumnNullable = DB::checkAndGetColumn<DB::ColumnNullable>(tzColumn);
-                valueColumn = &valueColumnNullable->getNestedColumn();
-                tzColumn = &tzColumnNullable->getNestedColumn();
-            }
+            ValueNullMap_ = &valueColumnNullable->getNullMapData();
+            TzNullMap_ = &tzColumnNullable->getNullMapData();
+            valueColumn = &valueColumnNullable->getNestedColumn();
+            tzColumn = &tzColumnNullable->getNestedColumn();
+            YT_VERIFY(ValueNullMap_->size() == valueColumn->size());
+            YT_VERIFY(TzNullMap_->size() == tzColumn->size());
         }
+
+        YT_VERIFY(valueColumn->size() == tzColumn->size());
         ValueColumn_ = valueColumn;
         ValueData_ = ValueColumn_->size() > 0 ? ValueColumn_->getDataAt(0).data : nullptr;
         TzColumn_ = tzColumn;
@@ -684,7 +685,14 @@ public:
     {
         YT_VERIFY(values.size() == ValueColumn_->size());
 
-        for (int index = 0; index < static_cast<int>(values.size()); ++index) {
+        for (int index = 0, count = std::ssize(values); index < count; ++index) {
+            if constexpr (isNullable) {
+                if (IsNull(index)) {
+                    values[index] = MakeUnversionedNullValue();
+                    continue;
+                }
+            }
+
             ui16 timezone = TzData_[index];
             values[index].Type = EValueType::String;
 
@@ -712,16 +720,6 @@ public:
             }
 
             #undef TZ_XX
-        }
-
-        if constexpr (isNullable) {
-            YT_VERIFY(NullData_->size() == values.size());
-
-            for (int index = 0; index < static_cast<int>(NullData_->size()); ++index) {
-                if ((*NullData_)[index]) {
-                    values[index] = MakeUnversionedNullValue();
-                }
-            }
         }
     }
 
@@ -762,7 +760,7 @@ public:
         };
 
         if constexpr (isNullable) {
-            if ((*NullData_)[CurrentValueIndex_]) {
+            if (IsNull(CurrentValueIndex_)) {
                 writer->WriteEntity();
             } else {
                 writeValue();
@@ -785,8 +783,10 @@ public:
     }
 
 private:
-    const DB::ColumnUInt8* NullColumn_ = nullptr;
-    const DB::ColumnUInt8::Container* NullData_ = nullptr;
+    const DB::DataTypePtr DataType_;
+
+    const DB::NullMap* ValueNullMap_ = nullptr;
+    const DB::NullMap* TzNullMap_ = nullptr;
     const DB::IColumn* ValueColumn_ = nullptr;
     const DB::IColumn* TzColumn_ = nullptr;
     const char* ValueData_ = nullptr;
@@ -794,7 +794,19 @@ private:
     i64 CurrentValueIndex_ = 0;
     std::vector<std::string> TzStringHolder_;
 
-    DB::DataTypePtr DataType_;
+    bool IsNull(i64 index) const
+    {
+        if constexpr (isNullable) {
+            bool valueIsNull = (*ValueNullMap_)[index] != 0;
+            bool tzIsNull = (*TzNullMap_)[index] != 0;
+            if (valueIsNull != tzIsNull) {
+                THROW_ERROR_EXCEPTION("Cannot convert time zone tuple because both tuple elements must be NULL or be present")
+                    .With("index", index);
+            }
+            return valueIsNull;
+        }
+        return false;
+    }
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1657,46 +1669,59 @@ private:
             return std::make_unique<TTzTupleConverter<TypeId, LogicalType, false>>(dataType);
         }
     }
+
     TConverterPtr CreateTzTupleConverter(const DB::DataTypePtr& dataType, const TLogicalTypePtr& logicalTypeHint) const
     {
         auto dataTypeTuple = dynamic_pointer_cast<const DB::DataTypeTuple>(dataType);
         YT_VERIFY(dataTypeTuple);
         const auto& elements = dataTypeTuple->getElements();
 
+        auto targetType = *ExtractSimpleTypeHint(logicalTypeHint);
         auto notRepresentableError = [&] () {
-            return NYT::TError("ClickHouse type %Qv is not representable as YT type %Qlv",
-                DataType_->getName(),
-                *ExtractSimpleTypeHint(logicalTypeHint))
-                    .With("docs", "https://ytsaurus.tech/docs/en/user-guide/storage/data-types#time_zones");
+            return TError("ClickHouse type %Qv is not representable as YT type %Qlv",
+                dataType->getName(),
+                targetType)
+                .With("docs", "https://ytsaurus.tech/docs/en/user-guide/storage/data-types#time_zones");
         };
         if (elements.size() != 2) {
             THROW_ERROR notRepresentableError();
         }
 
-        auto valueType = elements[0]->getTypeId();
-        auto tzType = elements[1]->getTypeId();
-        bool isValueNullable = valueType == DB::TypeIndex::Nullable;
-        bool isTzNulable = tzType == DB::TypeIndex::Nullable;
-        if (isValueNullable ^ isTzNulable) {
-            THROW_ERROR notRepresentableError();
+        bool isValueNullable = elements[0]->isNullable();
+        bool isTzNullable = elements[1]->isNullable();
+        if (isValueNullable ^ isTzNullable) {
+            THROW_ERROR_EXCEPTION(
+                "ClickHouse type %Qv is not representable as YT type %Qlv"
+                ": both tuple elements must be NULL or be present",
+                dataType->getName(),
+                *logicalTypeHint);
         }
 
-        auto tzNestedType = tzType == DB::TypeIndex::Nullable
+        auto tzNestedType = isTzNullable
             ? dynamic_pointer_cast<const DB::DataTypeNullable>(elements[1])->getNestedType()
             : elements[1];
         if (tzNestedType->getTypeId() != DB::TypeIndex::UInt16) {
             THROW_ERROR notRepresentableError();
         }
 
-        auto valueNestedType = valueType == DB::TypeIndex::Nullable
+        auto valueNestedType = isValueNullable
             ? dynamic_pointer_cast<const DB::DataTypeNullable>(elements[0])->getNestedType()
             : elements[0];
         switch (valueNestedType->getTypeId()) {
             case DB::TypeIndex::Date:
+                if (targetType != ESimpleLogicalValueType::TzDate) {
+                    THROW_ERROR notRepresentableError();
+                }
                 return DoCreateTzTupleConverter<DB::TypeIndex::Date, ESimpleLogicalValueType::TzDate>(dataType, isValueNullable);
             case DB::TypeIndex::Date32:
+                if (targetType != ESimpleLogicalValueType::TzDate32) {
+                    THROW_ERROR notRepresentableError();
+                }
                 return DoCreateTzTupleConverter<DB::TypeIndex::Date32, ESimpleLogicalValueType::TzDate32>(dataType, isValueNullable);
             case DB::TypeIndex::DateTime:
+                if (targetType != ESimpleLogicalValueType::TzDatetime) {
+                    THROW_ERROR notRepresentableError();
+                }
                 return DoCreateTzTupleConverter<DB::TypeIndex::DateTime, ESimpleLogicalValueType::TzDatetime>(dataType, isValueNullable);
             case DB::TypeIndex::DateTime64: {
                 int scale = DB::getDecimalScale(*valueNestedType);
@@ -1707,12 +1732,27 @@ private:
                         scale);
                 }
 
-                switch (*ExtractSimpleTypeHint(logicalTypeHint)) {
+                auto validateTargetScale = [&] (int targetScale) {
+                    if (scale != targetScale) {
+                        THROW_ERROR_EXCEPTION("ClickHouse type %Qv (inside %Qv) with scale %v is not representable as "
+                            "YT type %Qlv with scale %v",
+                            valueNestedType->getName(),
+                            DataType_->getName(),
+                            scale,
+                            *logicalTypeHint,
+                            targetScale);
+                    }
+                };
+
+                switch (targetType) {
                     case ESimpleLogicalValueType::TzDatetime64:
+                        validateTargetScale(/*targetScale*/ 0);
                         return DoCreateTzTupleConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::TzDatetime64>(dataType, isValueNullable);
                     case ESimpleLogicalValueType::TzTimestamp64:
+                        validateTargetScale(/*targetScale*/ 6);
                         return DoCreateTzTupleConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::TzTimestamp64>(dataType, isValueNullable);
                     case ESimpleLogicalValueType::TzTimestamp:
+                        validateTargetScale(/*targetScale*/ 6);
                         return DoCreateTzTupleConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::TzTimestamp>(dataType, isValueNullable);
                     default:
                         THROW_ERROR notRepresentableError();

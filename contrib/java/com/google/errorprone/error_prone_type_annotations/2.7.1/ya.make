@@ -1,0 +1,13 @@
+JAVA_CONTRIB()
+
+VERSION(2.7.1)
+
+LICENSE(Apache-2.0)
+
+JAR_RESOURCE(2202831301)
+
+SRC_RESOURCE(2202831256)
+
+ORIGINAL_SOURCE(https://github.com/google/error-prone)
+
+END()

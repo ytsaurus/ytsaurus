@@ -199,6 +199,7 @@ class TestUsers(YTEnvSetup):
                 "queue_agent",
                 "tablet_balancer",
                 'yt-replicated-table-tracker',
+                'chaos-replicated-table-tracker',
                 'yt-chunk-replica-cache',
                 'yt-permission-cache',
                 'yt-signature-keysmith',
@@ -220,6 +221,7 @@ class TestUsers(YTEnvSetup):
         assert_items_equal(get("//sys/users/queue_agent/@member_of"), ["superusers"])
         assert_items_equal(get("//sys/users/tablet_balancer/@member_of"), ["superusers"])
         assert_items_equal(get("//sys/users/yt-replicated-table-tracker/@member_of"), ["superusers"])
+        assert_items_equal(get("//sys/users/chaos-replicated-table-tracker/@member_of"), ["superusers"])
         assert_items_equal(get("//sys/users/yt-chunk-replica-cache/@member_of"), ["superusers"])
         assert_items_equal(get("//sys/users/yt-permission-cache/@member_of"), ["superusers"])
 

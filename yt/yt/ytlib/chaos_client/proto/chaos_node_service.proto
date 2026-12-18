@@ -192,6 +192,7 @@ message TReqRemoveTableReplica
 {
     required NYT.NProto.TGuid replication_card_id = 1; // NChaosClient::TReplicationCardId
     required NYT.NProto.TGuid replica_id = 2; // NChaosClient::TReplicaId
+    optional bool force = 3;
 }
 
 message TRspRemoveTableReplica

@@ -1346,7 +1346,7 @@ public:
 
             if constexpr (isNullable) {
                 if (value.Type == EValueType::Null) {
-                    // TODO(ivanzhukov): precompute how many NULLs in a row do we have and call ConsumeNulls once for that group
+                    // TODO(ivanzhukov): Batch consecutive nulls into one ConsumeNulls call.
                     ConsumeNulls(1);
                 } else {
                     NullColumn_->insertValue(0);
@@ -1403,8 +1403,8 @@ public:
             dataTypes.emplace_back(DB::makeNullable(ValueDataType_));
             dataTypes.emplace_back(DB::makeNullable(TzDataType_));
         } else {
-            dataTypes.emplace_back(ValueDataType_);
-            dataTypes.emplace_back(TzDataType_);
+            dataTypes.push_back(ValueDataType_);
+            dataTypes.push_back(TzDataType_);
         }
         std::vector<DB::String> names{"value", "tz"};
         return std::make_shared<DB::DataTypeTuple>(dataTypes, names);
@@ -1994,7 +1994,7 @@ private:
     {
         return CreateTzLogicalTypeConverter(
             valueType,
-            [isNullable] <ESimpleLogicalValueType LogicalType, class TColumn> (DB::DataTypePtr dataType) -> IConverterPtr {
+            [&] <ESimpleLogicalValueType LogicalType, class TColumn> (DB::DataTypePtr dataType) -> IConverterPtr {
                 if (isNullable) {
                     return std::make_unique<TTzColumnToTupleConverter<LogicalType, TColumn, true>>(std::move(dataType));
                 }

@@ -181,7 +181,7 @@ IStateHolderPtr TCompanionExternalStateManager::GetState(const TKey& key)
         auto holder = New<TStateHolder<TSimpleExternalState>>(
             incomingIt != Incoming_.end() ? incomingIt->second : TPayloadBuilder(StateSchema_).Finish(),
             StateSchema_,
-            /*timestampSpec*/ nullptr);
+            TimestampSpec_);
         it = Holders_.emplace(key, std::move(holder)).first;
     }
     return it->second;
@@ -236,6 +236,7 @@ void TCompanionExternalStateManager::LoadBatch(
     }
     if (incoming->Schema) {
         StateSchema_ = incoming->Schema;
+        TimestampSpec_ = incoming->Timestamp.Spec;
     }
     for (const auto& item : incoming->StateItems) {
         if (!item.Reset) {
@@ -361,7 +362,7 @@ void TCompanionExternalStateJoiner::LoadBatch(
         if (item.Reset) {
             continue;
         }
-        auto holder = New<TStateHolder<TSimpleExternalState>>(item.State, incoming->Schema, /*timestampSpec*/ nullptr);
+        auto holder = New<TStateHolder<TSimpleExternalState>>(item.State, incoming->Schema, incoming->Timestamp.Spec);
         // The converter addresses the row by the wire schema's column positions, so only re-lay out
         // a key that is actually laid out on it.
         if (keyConverter && item.Key.Underlying().GetCount() == WireKeySchema_->GetColumnCount()) {

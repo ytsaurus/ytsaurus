@@ -8,8 +8,6 @@ SET(YT_CONFIG_PATCH {rpc_proxy_count=1;node_count=3;scheduler_count=1;jobs_user_
 
 INCLUDE(${ARCADIA_ROOT}/yt/yt/flow/library/python/integration_test_base/recipe.inc)
 
-ENV(YT_FLOW_UI_BASE_URL=https://flow-ui.example.test/ui)
-
 TEST_SRCS(
     test_reanimate.py
     yt_sync.py
@@ -25,6 +23,7 @@ DATA(arcadia/yt/yt/flow/tests/reanimate_vanilla/cpp/pipeline/pipeline.yson)
 REQUIREMENTS(
     cpu:4
     ram:32
+    ram_disk:15
 )
 
 # The sanitized binaries are too slow for this heavyweight integration scenario; the regular

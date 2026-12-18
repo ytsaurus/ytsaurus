@@ -1,0 +1,13 @@
+JAVA_CONTRIB(slf4j-api-1.7.2)
+
+VERSION(1.7.2)
+
+LICENSE(MIT)
+
+JAR_RESOURCE(91921823)
+
+SRC_RESOURCE(91922112)
+
+ORIGINAL_SOURCE(https://github.com/ceki/slf4j)
+
+END()
