@@ -42,6 +42,40 @@ class TestClickHouseCrossCluster(ClickHouseTestBase):
         sync_create_cells(1, driver=get_driver(cluster="remote_0"))
         sync_create_cells(1, driver=get_driver(cluster="remote_1"))
 
+    @pytest.mark.parametrize("clusters", [
+        ["primary"], ["remote_0"], ["primary", "remote_0", "remote_1"],
+    ], ids=["local", "remote", "mixed"])
+    @pytest.mark.parametrize("instance_count", [1, 2])
+    def test_chunk_reader_statistics(self, clusters, instance_count):
+        sync_create_cells(1)
+        paths = []
+        for cluster in clusters:
+            driver = get_driver(cluster=cluster)
+            path = "//tmp/reader_statistics"
+            create("table", path, attributes={
+                "schema": [{"name": "value", "type": "string"}],
+            }, driver=driver)
+            write_table(path, [{"value": "x" * 1024}], driver=driver)
+            paths.append(path if cluster == "primary" else f"{cluster}:{path}")
+
+        with Clique(instance_count, export_query_log=True) as clique:
+            tables = ", ".join(f"'{path}'" for path in paths)
+            response = clique.make_query(
+                f"SELECT sum(length(value)) AS total_length FROM concatYtTables({tables})",
+                full_response=True)
+            assert response.json()["data"] == [{"total_length": 1024 * len(clusters)}]
+            rows = clique.wait_and_get_query_log_rows(response.headers["X-ClickHouse-Query-Id"])
+            statistics = [
+                row["chyt_query_statistics"]["secondary_query_source"]["chunk_reader"]
+                for row in rows if not row["is_initial_query"]
+            ]
+            assert statistics
+            # Either network I/O or a cache hit must account for the scanned data.
+            assert sum(
+                stats["data_bytes_transmitted"]["sum"] + stats["data_bytes_read_from_cache"]["sum"]
+                for stats in statistics
+            ) > 0
+
     @pytest.mark.parametrize("instance_count", [1, 2])
     def test_remote_rls_count(self, instance_count):
         remote_driver = get_driver(cluster="remote_0")

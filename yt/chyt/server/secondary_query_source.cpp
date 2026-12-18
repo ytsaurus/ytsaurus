@@ -69,11 +69,11 @@ TMultiChunkReaderHostPtr CreateMultiChunkReaderHost(
     const TDataSourceDirectoryPtr& dataSourceDirectory)
 {
     auto localClient = queryContext->Client();
+    // Keep per-cluster statistics unset so readers use the source's shared statistics.
     std::vector<TMultiChunkReaderHost::TClusterContext> clusterContexts{
         {
             .Name = NScheduler::LocalClusterName,
             .Client = localClient,
-            .ChunkReaderStatistics = New<TChunkReaderStatistics>(),
         },
     };
 
@@ -86,7 +86,6 @@ TMultiChunkReaderHostPtr CreateMultiChunkReaderHost(
         clusterContexts.push_back({
             .Name = dataSource->GetClusterName(),
             .Client = queryContext->Client(*cluster),
-            .ChunkReaderStatistics = New<TChunkReaderStatistics>(),
         });
     }
     return New<TMultiChunkReaderHost>(
