@@ -1263,6 +1263,7 @@ public:
         RegisterHandler(New<TCypressMapNodeTypeHandler>(Bootstrap_));
         RegisterHandler(CreateLinkNodeTypeHandler(Bootstrap_, ELinkType::Cypress));
         RegisterHandler(CreateLinkNodeTypeHandler(Bootstrap_, ELinkType::Sequoia));
+        RegisterHandler(CreateLinkNodeTypeHandler(Bootstrap_, ELinkType::User));
         RegisterHandler(CreateDocumentNodeTypeHandler(Bootstrap_));
         RegisterHandler(CreateShardMapTypeHandler(Bootstrap_));
         RegisterHandler(CreatePortalEntranceTypeHandler(Bootstrap_));
@@ -2890,6 +2891,17 @@ public:
         namespaceObject.Reset();
     }
 
+    TYPath ComputeLinkNodeTargetPath(const TLinkNode* linkNode) const
+    {
+        auto targetPath = linkNode->GetTargetPath();
+        if (linkNode->GetType() != EObjectType::UserLink) {
+            return targetPath;
+        }
+
+        const auto* user = Bootstrap_->GetSecurityManager()->GetAuthenticatedUser();
+        return user->GetLinkTargetPath(linkNode->GetUserLinks(), targetPath);
+    }
+
     TYPath ComputeEffectiveLinkNodeTargetPath(const TLinkNode* linkNode) const override
     {
         // COMPAT(shakurov)
@@ -2898,7 +2910,7 @@ public:
         }
 
         const auto& multicellManager = Bootstrap_->GetMulticellManager();
-        auto targetPath = linkNode->GetTargetPath();
+        auto targetPath = ComputeLinkNodeTargetPath(linkNode);
 
         if (multicellManager->IsPrimaryMaster()) {
             return targetPath;
@@ -2970,7 +2982,7 @@ public:
 
     TYPath ComputeEffectiveLinkNodeTargetPathCompat(const TLinkNode* linkNode) const
     {
-        auto targetPath = linkNode->GetTargetPath();
+        auto targetPath = ComputeLinkNodeTargetPath(linkNode);
         auto shard = linkNode->GetTrunkNode()->GetShard();
 
         if (!shard) {
@@ -5176,6 +5188,11 @@ private:
         auto* schema = objectManager->GetSchema(type);
 
         const auto& securityManager = Bootstrap_->GetSecurityManager();
+        if (type == EObjectType::UserLink && !securityManager->IsSuperuser(securityManager->GetAuthenticatedUser())) {
+            THROW_ERROR_EXCEPTION(
+                NSecurityClient::EErrorCode::AuthorizationError,
+                "Access denied: only superusers can create user links");
+        }
         securityManager->ValidatePermission(schema, EPermission::Create);
     }
 

@@ -1480,6 +1480,8 @@ func makeNodeType(code int32) (yt.NodeType, error) {
 		return yt.NodeMap, nil
 	case ObjectTypeLink:
 		return yt.NodeLink, nil
+	case ObjectTypeUserLink:
+		return yt.NodeUserLink, nil
 	case ObjectTypeFile:
 		return yt.NodeFile, nil
 	case ObjectTypeTable:

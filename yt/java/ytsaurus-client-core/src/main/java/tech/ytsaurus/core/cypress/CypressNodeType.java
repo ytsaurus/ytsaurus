@@ -20,6 +20,7 @@ public enum CypressNodeType implements StringValueEnum {
     FILE(400, "file"),
     TABLE(401, "table"),
     LINK(417, "link"),
+    USER_LINK(438, "user_link"),
     DOCUMENT(421, "document"),
     REPLICATED_TABLE(425, "replicated_table"),
 

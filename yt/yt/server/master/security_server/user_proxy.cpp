@@ -124,6 +124,10 @@ private:
             .SetWritable(true)
             .SetRemovable(true)
             .SetReplicated(true));
+        descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::UserLinks)
+            .SetWritable(true)
+            .SetRemovable(true)
+            .SetReplicated(true));
     }
 
     bool GetBuiltinAttribute(TInternedAttributeKey key, NYson::IYsonConsumer* consumer) override
@@ -281,6 +285,11 @@ private:
             case EInternedAttributeKey::Tags:
                 BuildYsonFluently(consumer)
                     .Value(user->Tags().GetSourceTags());
+                return true;
+
+            case EInternedAttributeKey::UserLinks:
+                BuildYsonFluently(consumer)
+                    .Value(user->UserLinks());
                 return true;
 
             case EInternedAttributeKey::PendingRemoval:
@@ -475,6 +484,11 @@ private:
                 return true;
             }
 
+            case EInternedAttributeKey::UserLinks: {
+                user->UserLinks() = ConvertTo<TUserLinksMap>(value);
+                return true;
+            }
+
             case EInternedAttributeKey::PendingRemoval: {
                 auto pendingRemoval = ConvertTo<bool>(value);
                 user->SetPendingRemoval(pendingRemoval);
@@ -516,6 +530,11 @@ private:
 
             case EInternedAttributeKey::Tags: {
                 user->Tags() = {};
+                return true;
+            }
+
+            case EInternedAttributeKey::UserLinks: {
+                user->UserLinks().clear();
                 return true;
             }
 

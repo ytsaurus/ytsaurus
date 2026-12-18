@@ -268,6 +268,9 @@ public:
     //! User tags used for ACE filtration.
     DEFINE_BYREF_RW_PROPERTY(TBooleanFormulaTags, Tags);
 
+    //! User-specific targets selected by user_links attributes on UserLink nodes.
+    DEFINE_BYREF_RW_PROPERTY(TUserLinksMap, UserLinks);
+
     //! Time of the last user's activity.
     DEFINE_BYVAL_RW_PROPERTY(TInstant, LastSeenTime);
 
@@ -283,6 +286,9 @@ public:
     std::string GetLowercaseObjectName() const override;
     std::string GetCapitalizedObjectName() const override;
     NYPath::TYPath GetObjectPath() const override;
+
+    //! Uses defaultPath if key is absent or maps to an empty path.
+    NYPath::TYPath GetLinkTargetPath(const std::string& key, const NYPath::TYPath& defaultPath) const;
 
     const NConcurrency::IReconfigurableThroughputThrottlerPtr& GetRequestRateThrottler(EUserWorkloadType workloadType);
     void SetRequestRateThrottler(NConcurrency::IReconfigurableThroughputThrottlerPtr throttler, EUserWorkloadType workloadType);

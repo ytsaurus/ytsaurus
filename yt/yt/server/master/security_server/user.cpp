@@ -396,6 +396,12 @@ TYPath TUser::GetObjectPath() const
     return Format("//sys/users/%v", NYPath::ToYPathLiteral(GetName()));
 }
 
+TYPath TUser::GetLinkTargetPath(const std::string& key, const TYPath& defaultPath) const
+{
+    auto it = UserLinks_.find(key);
+    return it == UserLinks_.end() || it->second.empty() ? defaultPath : it->second;
+}
+
 void TUser::TActiveTransactionCountLimitsOverride::RegisterMetadata(auto&& registrar)
 {
     PHOENIX_REGISTER_FIELD(1, AlertThreshold);
@@ -427,6 +433,8 @@ void TUser::RegisterMetadata(auto&& registrar)
         .template Serializer<TNullableIntrusivePtrSerializer<>>());
     PHOENIX_REGISTER_FIELD(11, ChunkServiceUserRequestBytesThrottlerConfig_,
         .template Serializer<TNullableIntrusivePtrSerializer<>>());
+    PHOENIX_REGISTER_FIELD(12, UserLinks_,
+        .SinceVersion(EMasterReign::UserLinks));
 
     registrar.AfterLoad([] (TThis* this_, auto& context) {
         if (auto version = context.GetVersion();

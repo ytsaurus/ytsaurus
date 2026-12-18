@@ -11,6 +11,7 @@ namespace NYT::NCypressServer {
 DEFINE_ENUM(ELinkType,
     ((Cypress) (0))
     ((Sequoia) (1))
+    ((User) (2))
 );
 
 INodeTypeHandlerPtr CreateLinkNodeTypeHandler(NCellMaster::TBootstrap* bootstrap, ELinkType type);

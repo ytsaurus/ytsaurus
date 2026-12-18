@@ -13,6 +13,8 @@
 #include <yt/yt/core/misc/maybe_inf.h>
 #include <yt/yt/core/misc/public.h>
 
+#include <yt/yt/core/ypath/public.h>
+
 #include <yt/yt/core/ytree/permission.h>
 
 namespace NYT::NSecurityServer {
@@ -46,6 +48,8 @@ using NSecurityClient::ESecurityAction;
 using NSecurityClient::EAceInheritanceMode;
 
 using NSecurityClient::TSecurityTag;
+
+using TUserLinksMap = THashMap<std::string, NYPath::TYPath>;
 
 DECLARE_ENTITY_TYPE(TAccount, TAccountId, NObjectClient::TObjectIdEntropyHash)
 DECLARE_ENTITY_TYPE(TAccountResourceUsageLease, TAccountResourceUsageLeaseId, NObjectClient::TObjectIdEntropyHash)

@@ -101,6 +101,7 @@ const (
 	ObjectTypeJournal         ObjectType = 423
 	ObjectTypeOrchid          ObjectType = 412
 	ObjectTypeLink            ObjectType = 417
+	ObjectTypeUserLink        ObjectType = 438
 	ObjectTypeDocument        ObjectType = 421
 	ObjectTypeReplicatedTable ObjectType = 425
 
@@ -188,6 +189,8 @@ func convertObjectType(typ yt.NodeType) (ObjectType, error) {
 		ret = ObjectTypeMapNode
 	case yt.NodeLink:
 		ret = ObjectTypeLink
+	case yt.NodeUserLink:
+		ret = ObjectTypeUserLink
 	case yt.NodeFile:
 		ret = ObjectTypeFile
 	case yt.NodeTable:

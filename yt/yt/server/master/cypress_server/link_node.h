@@ -14,7 +14,10 @@ class TLinkNode
     : public TCypressNode
 {
 public:
+    //! For UserLink nodes, stores the fallback if the user's @user_links map has no nonempty override.
     DEFINE_BYVAL_RW_PROPERTY(NYPath::TYPath, TargetPath);
+    //! UserLink selector, fixed at creation. Empty for ordinary links.
+    DEFINE_BYVAL_RW_PROPERTY(std::string, UserLinks);
 
 public:
     using TCypressNode::TCypressNode;

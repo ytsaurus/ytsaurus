@@ -326,7 +326,7 @@ void TBatchAttributeFetcher::FetchSymlinks()
     for (auto& entry : Entries_) {
         if (entry.Error.IsOK()) {
             YT_VERIFY(entry.Attributes);
-            if (entry.Attributes->Get<EObjectType>(TypeAttributeName) == EObjectType::Link) {
+            if (IsLinkType(entry.Attributes->Get<EObjectType>(TypeAttributeName))) {
                 auto req = TYPathProxy::Get(Format("%v/@", entry.Path));
                 SetupYPathRequest(req);
                 ToProto(req->mutable_attributes()->mutable_keys(), AttributeNames_);

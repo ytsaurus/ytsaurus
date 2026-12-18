@@ -641,6 +641,7 @@
     XX(UsedSpacePerMedium, used_space_per_medium) \
     XX(UserAttributeKeys, user_attribute_keys) \
     XX(UserAttributes, user_attributes) \
+    XX(UserLinks, user_links) \
     XX(UserTags, user_tags) \
     XX(Uuid, uuid) \
     XX(Value, value) \

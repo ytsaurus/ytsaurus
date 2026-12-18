@@ -70,6 +70,8 @@ class TLinkNodeTypeHandlerBase
 protected:
     using TBase = TCypressNodeTypeHandlerBase<TLinkNode>;
 
+    void ValidateTargetPath(const NYPath::TYPath& targetPath, const TCreateNodeContext& context);
+
 public:
     using TBase::TBase;
 
@@ -98,6 +100,7 @@ private:
         TBase::DoBranch(originatingNode, branchedNode, lockRequest);
 
         branchedNode->SetTargetPath(originatingNode->GetTargetPath());
+        branchedNode->SetUserLinks(originatingNode->GetUserLinks());
     }
 
     void DoClone(
@@ -111,6 +114,7 @@ private:
         TBase::DoClone(sourceNode, clonedTrunkNode, inheritedAttributes, factory, mode, account);
 
         clonedTrunkNode->SetTargetPath(sourceNode->GetTargetPath());
+        clonedTrunkNode->SetUserLinks(sourceNode->GetUserLinks());
     }
 
     bool HasBranchedChangesImpl(
@@ -121,7 +125,8 @@ private:
             return true;
         }
 
-        return branchedNode->GetTargetPath() != originatingNode->GetTargetPath();
+        return branchedNode->GetTargetPath() != originatingNode->GetTargetPath() ||
+            branchedNode->GetUserLinks() != originatingNode->GetUserLinks();
     }
 
     void DoSerializeNode(
@@ -132,6 +137,9 @@ private:
 
         using NYT::Save;
         Save(*context, node->GetTargetPath());
+        if (node->GetType() == EObjectType::UserLink) {
+            Save(*context, node->GetUserLinks());
+        }
     }
 
     void DoMaterializeNode(
@@ -142,8 +150,133 @@ private:
 
         using NYT::Load;
         trunkNode->SetTargetPath(Load<NYTree::TYPath>(*context));
+        if (trunkNode->GetType() == EObjectType::UserLink) {
+            trunkNode->SetUserLinks(Load<std::string>(*context));
+        }
     }
 };
+
+void TLinkNodeTypeHandlerBase::ValidateTargetPath(
+    const NYPath::TYPath& originalTargetPath,
+    const TCreateNodeContext& context)
+{
+    const auto& cypressManager = GetBootstrap()->GetCypressManager();
+    auto originalLinkPath = cypressManager->GetNodePath(context.ServiceTrunkNode, context.Transaction) + context.UnresolvedPathSuffix;
+
+    auto enableSymlinkCyclicityCheck = GetDynamicCypressManagerConfig()->EnableSymlinkCyclicityCheck;
+    if (enableSymlinkCyclicityCheck) {
+        //  Make sure originalLinkPath and originalTargetPath get resolved properly.
+        auto* shard = context.Shard;
+        auto linkPath = shard->MaybeRewritePath(originalLinkPath);
+        auto targetPath = shard->MaybeRewritePath(originalTargetPath);
+
+        static const std::string nullService;
+        static const std::string nullMethod;
+
+        auto getPayloadObject = [&] (TPathResolver::TResolveResult result) -> TCypressNode* {
+            auto payload = std::get_if<TPathResolver::TLocalObjectPayload>(&result.Payload);
+            if (payload) {
+                return dynamic_cast<TCypressNode*>(payload->Object);
+            }
+            return nullptr;
+        };
+
+        // If original path is a symlink - a "&" should be added to avoid resolving it further.
+        if (!linkPath.EndsWith("&")) {
+            linkPath += "&";
+        }
+
+        TPathResolver linkPathResolver(GetBootstrap(), nullService, nullMethod, linkPath, context.Transaction);
+        auto linkPathResolveResult = linkPathResolver.Resolve();
+
+        TCypressNode* linkPathObject = getPayloadObject(linkPathResolveResult);
+
+        NYPath::TYPath canonicalLinkPath;
+        if (linkPathObject) {
+            canonicalLinkPath = cypressManager->GetNodePath(linkPathObject->GetTrunkNode(), linkPathObject->GetTransaction());
+            canonicalLinkPath += linkPathResolveResult.UnresolvedPathSuffix;
+
+            // Since "&" was added before, we might need to remove it here.
+            if (canonicalLinkPath.EndsWith("&")) {
+                canonicalLinkPath.pop_back();
+            }
+        }
+
+        auto incrementalResolveWithCheck = [&] (const NYPath::TYPath& pathToResolve, NYPath::TYPathBuf forbiddenPrefix) {
+            auto currentResolvePath = pathToResolve;
+            TPathResolverOptions options;
+
+            // On the first iteration of the loop we need to stop on the first symlink we encounter,
+            // on every consecutive pass the first symlink has to be ignored,
+            // since it's going to be the symlink that was checked on the previous iteration.
+            options.SymlinkEncounterCountLimit = 1;
+
+            // Using this as a bootleg flag to see if we hit the end of the resolve loop.
+            NYPath::TYPath previousResolvedPath;
+
+            while (true) {
+                // Resolving currentResolvePath before we hit the 1st symlink after it.
+                // Ex.: Let's imagine that the path //tmp/node1/symlink1/node2/symlink2/symlink3/node3 is passed here.
+                // 1st resolve: //tmp/node1/symlink1
+                // 2nd resolve: //tmp/node1/symlink1/node2/symlink2
+                // 3rd resolve: //tmp/node1/symlink1/node2/symlink2/symlink3
+                // 4th resolve: //tmp/node1/symlink1/node2/symlink2/symlink3/node3
+                // 5th resolve: //tmp/node1/symlink1/node2/symlink2/symlink3/node3
+                // Resolve 4 and 5 returned the same object -> stop the resolve loop.
+
+                // NB: "Exists" instead of nullMethod is used here because it produces a missing object payload
+                // when the path starts with a foreign #object-id (while other methods throw "no such object").
+                // TODO(shakurov): consider respecting TPathResolverOptions.EnablePartialResolve and producing
+                // a missing object payload for other methods. This will require patching TNonexistingService
+                // to support these methods.
+                TPathResolver pathResolver(GetBootstrap(), nullService, "Exists", currentResolvePath, context.Transaction);
+                auto pathResolveResult = pathResolver.Resolve(options);
+                auto pathObject = getPayloadObject(pathResolveResult);
+                // Patching resolve depth to make sure we don't go into an infinite loop.
+                options.InitialResolveDepth = pathResolveResult.ResolveDepth;
+
+                if (!pathObject) {
+                    return true;
+                }
+
+                // Comparing resolved prefix to check if it matches the forbidden one.
+                auto resolvedPrefix = cypressManager->GetNodePath(pathObject->GetTrunkNode(), pathObject->GetTransaction());
+                if (resolvedPrefix == forbiddenPrefix) {
+                    return false;
+                }
+
+                // Comparing previous resolved path and current resolved path.
+                // This is the check that determines if the resolve loop is complete.
+                auto currentResolvedPath = resolvedPrefix + pathResolveResult.UnresolvedPathSuffix;
+                if (previousResolvedPath == currentResolvedPath) {
+                    // One final check that yet non-existing path that is being created does not match the target path.
+                    return currentResolvedPath != forbiddenPrefix;
+                }
+
+                previousResolvedPath = currentResolvedPath;
+
+                // Patching currentResolvePath.
+                // Ex.: After the first resolve the patch would look like this:
+                // tmp/node1/symlink1/node2/symlink2/symlink3/node3 -> #<SYMLINK1_ID>/node2/symlink2/symlink3/node3
+                // This allows resolver to skip verified parts of the path by going directly to the last checked node by id.
+                auto resolvedTargetPathNodeId = pathObject->GetTrunkNode()->GetId();
+                currentResolvePath = FromObjectId(resolvedTargetPathNodeId) + pathResolveResult.UnresolvedPathSuffix;
+
+                // If pathObject is not a link - everything will work just fine, this option will just not be used by the resolver.
+                // If pathObject is a link, first resolve over it should be ignored for us to go any deeper.
+                options.SymlinkEncounterCountLimit = 2;
+            }
+        };
+
+        if (!incrementalResolveWithCheck(targetPath, canonicalLinkPath)) {
+            THROW_ERROR_EXCEPTION("Failed to create link: link is cyclic")
+                .With("target_path", targetPath)
+                .With("path", originalLinkPath);
+        }
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
 
 class TCypressLinkNodeTypeHandler
     : public TLinkNodeTypeHandlerBase
@@ -161,121 +294,8 @@ private:
         TVersionedNodeId id,
         const TCreateNodeContext& context) override
     {
-        const auto& cypressManager = GetBootstrap()->GetCypressManager();
         auto originalTargetPath = context.ExplicitAttributes->GetAndRemove<NYPath::TYPath>("target_path");
-        auto originalLinkPath = cypressManager->GetNodePath(context.ServiceTrunkNode, context.Transaction) + context.UnresolvedPathSuffix;
-
-        auto enableSymlinkCyclicityCheck = GetDynamicCypressManagerConfig()->EnableSymlinkCyclicityCheck;
-        if (enableSymlinkCyclicityCheck) {
-            //  Make sure originalLinkPath and originalTargetPath get resolved properly.
-            auto* shard = context.Shard;
-            auto linkPath = shard->MaybeRewritePath(originalLinkPath);
-            auto targetPath = shard->MaybeRewritePath(originalTargetPath);
-
-            static const std::string nullService;
-            static const std::string nullMethod;
-
-            auto getPayloadObject = [&] (TPathResolver::TResolveResult result) -> TCypressNode* {
-                auto payload = std::get_if<TPathResolver::TLocalObjectPayload>(&result.Payload);
-                if (payload) {
-                    return dynamic_cast<TCypressNode*>(payload->Object);
-                }
-                return nullptr;
-            };
-
-            // If original path is a symlink - a "&" should be added to avoid resolving it further.
-            if (!linkPath.EndsWith("&")) {
-                linkPath += "&";
-            }
-
-            TPathResolver linkPathResolver(GetBootstrap(), nullService, nullMethod, linkPath, context.Transaction);
-            auto linkPathResolveResult = linkPathResolver.Resolve(TPathResolverOptions());
-
-            TCypressNode* linkPathObject = getPayloadObject(linkPathResolveResult);
-
-            NYPath::TYPath canonicalLinkPath;
-            if (linkPathObject) {
-                canonicalLinkPath = cypressManager->GetNodePath(linkPathObject->GetTrunkNode(), linkPathObject->GetTransaction());
-                canonicalLinkPath += linkPathResolveResult.UnresolvedPathSuffix;
-
-                // Since "&" was added before, we might need to remove it here.
-                if (canonicalLinkPath.EndsWith("&")) {
-                    canonicalLinkPath.pop_back();
-                }
-            }
-
-            auto incrementalResolveWithCheck = [&] (const NYPath::TYPath& pathToResolve, NYPath::TYPathBuf forbiddenPrefix) {
-                auto currentResolvePath = pathToResolve;
-                TPathResolverOptions options;
-
-                // On the first iteration of the loop we need to stop on the first symlink we encounter,
-                // on every consecutive pass the first symlink has to be ignored,
-                // since it's going to be the symlink that was checked on the previous iteration.
-                options.SymlinkEncounterCountLimit = 1;
-
-                // Using this as a bootleg flag to see if we hit the end of the resolve loop.
-                NYPath::TYPath previousResolvedPath;
-
-                while (true) {
-                    // Resolving currentResolvePath before we hit the 1st symlink after it.
-                    // Ex.: Let's imagine that the path //tmp/node1/symlink1/node2/symlink2/symlink3/node3 is passed here.
-                    // 1st resolve: //tmp/node1/symlink1
-                    // 2nd resolve: //tmp/node1/symlink1/node2/symlink2
-                    // 3rd resolve: //tmp/node1/symlink1/node2/symlink2/symlink3
-                    // 4th resolve: //tmp/node1/symlink1/node2/symlink2/symlink3/node3
-                    // 5th resolve: //tmp/node1/symlink1/node2/symlink2/symlink3/node3
-                    // Resolve 4 and 5 returned the same object -> stop the resolve loop.
-
-                    // NB: "Exists" instead of nullMethod is used here because it produces a missing object payload
-                    // when the path starts with a foreign #object-id (while other methods throw "no such object").
-                    // TODO(shakurov): consider respecting TPathResolverOptions.EnablePartialResolve and producing
-                    // a missing object payload for other methods. This will require patching TNonexistingService
-                    // to support these methods.
-                    TPathResolver pathResolver(GetBootstrap(), nullService, "Exists", currentResolvePath, context.Transaction);
-                    auto pathResolveResult = pathResolver.Resolve(options);
-                    auto pathObject = getPayloadObject(pathResolveResult);
-                    // Patching resolve depth to make sure we don't go into an infinite loop.
-                    options.InitialResolveDepth = pathResolveResult.ResolveDepth;
-
-                    if (!pathObject) {
-                        return true;
-                    }
-
-                    // Comparing resolved prefix to check if it matches the forbidden one.
-                    auto resolvedPrefix = cypressManager->GetNodePath(pathObject->GetTrunkNode(), pathObject->GetTransaction());
-                    if (resolvedPrefix == forbiddenPrefix) {
-                        return false;
-                    }
-
-                    // Comparing previous resolved path and current resolved path.
-                    // This is the check that determines if the resolve loop is complete.
-                    auto currentResolvedPath = resolvedPrefix + pathResolveResult.UnresolvedPathSuffix;
-                    if (previousResolvedPath == currentResolvedPath) {
-                        // One final check that yet non-existing path that is being created does not match the target path.
-                        return currentResolvedPath != forbiddenPrefix;
-                    }
-
-                    previousResolvedPath = currentResolvedPath;
-
-                    // Patching currentResolvePath.
-                    // Ex.: After the first resolve the patch would look like this:
-                    // tmp/node1/symlink1/node2/symlink2/symlink3/node3 -> #<SYMLINK1_ID>/node2/symlink2/symlink3/node3
-                    // This allows resolver to skip verified parts of the path by going directly to the last checked node by id.
-                    auto resolvedTargetPathNodeId = pathObject->GetTrunkNode()->GetId();
-                    currentResolvePath = FromObjectId(resolvedTargetPathNodeId) + pathResolveResult.UnresolvedPathSuffix;
-
-                    // If pathObject is not a link - everything will work just fine, this option will just not be used by the resolver.
-                    // If pathObject is a link, first resolve over it should be ignored for us to go any deeper.
-                    options.SymlinkEncounterCountLimit = 2;
-                }
-            };
-
-            if (!incrementalResolveWithCheck(targetPath, canonicalLinkPath)) {
-                THROW_ERROR_EXCEPTION("Failed to create link: link is cyclic")
-                    .With("target_path", targetPath)
-                    .With("path", originalLinkPath);
-            }
-        }
+        ValidateTargetPath(originalTargetPath, context);
 
         auto implHolder = TBase::DoCreate(id, context);
         implHolder->SetTargetPath(originalTargetPath);
@@ -400,6 +420,43 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+class TUserLinkNodeTypeHandler
+    : public TLinkNodeTypeHandlerBase
+{
+public:
+    using TLinkNodeTypeHandlerBase::TLinkNodeTypeHandlerBase;
+
+    EObjectType GetObjectType() const override
+    {
+        return EObjectType::UserLink;
+    }
+
+private:
+    std::unique_ptr<TLinkNode> DoCreate(
+        TVersionedNodeId id,
+        const TCreateNodeContext& context) override
+    {
+        auto userLinks = context.ExplicitAttributes->GetAndRemove<std::string>("user_links");
+        if (userLinks.empty()) {
+            THROW_ERROR_EXCEPTION("User link selector must not be empty");
+        }
+
+        auto targetPath = context.ExplicitAttributes->GetAndRemove<NYPath::TYPath>("target_path");
+        if (targetPath.empty()) {
+            THROW_ERROR_EXCEPTION("User link target path must not be empty");
+        }
+
+        ValidateTargetPath(targetPath, context);
+
+        auto implHolder = TBase::DoCreate(id, context);
+        implHolder->SetUserLinks(std::move(userLinks));
+        implHolder->SetTargetPath(std::move(targetPath));
+        return implHolder;
+    }
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 INodeTypeHandlerPtr CreateLinkNodeTypeHandler(TBootstrap* bootstrap, ELinkType type)
 {
     switch (type) {
@@ -407,6 +464,8 @@ INodeTypeHandlerPtr CreateLinkNodeTypeHandler(TBootstrap* bootstrap, ELinkType t
             return New<TCypressLinkNodeTypeHandler>(bootstrap);
         case ELinkType::Sequoia:
             return New<TSequoiaLinkNodeTypeHandler>(bootstrap);
+        case ELinkType::User:
+            return New<TUserLinkNodeTypeHandler>(bootstrap);
     }
 }
 

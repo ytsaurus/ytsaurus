@@ -8,9 +8,17 @@
 
 #include <yt/yt/server/master/object_server/object_manager.h>
 
-#include <yt/yt/ytlib/api/native/client.h>
+#include <yt/yt/server/master/security_server/security_manager.h>
+
+#include <yt/yt/ytlib/api/native/connection.h>
+
+#include <yt/yt/ytlib/cypress_client/rpc_helpers.h>
+
+#include <yt/yt/ytlib/object_client/object_service_proxy.h>
 
 #include <yt/yt/core/ypath/tokenizer.h>
+
+#include <yt/yt/core/ytree/ypath_proxy.h>
 
 namespace NYT::NCypressServer {
 
@@ -99,11 +107,22 @@ private:
 
         descriptors->push_back(EInternedAttributeKey::TargetPath);
         descriptors->push_back(EInternedAttributeKey::Broken);
+        if (GetThisImpl()->GetType() == EObjectType::UserLink) {
+            descriptors->push_back(EInternedAttributeKey::UserLinks);
+        }
     }
 
     bool GetBuiltinAttribute(TInternedAttributeKey key, IYsonConsumer* consumer) override
     {
         switch (key) {
+            case EInternedAttributeKey::UserLinks:
+                if (GetThisImpl()->GetType() == EObjectType::UserLink) {
+                    BuildYsonFluently(consumer)
+                        .Value(GetThisImpl()->GetUserLinks());
+                    return true;
+                }
+                break;
+
             case EInternedAttributeKey::TargetPath: {
                 const auto* impl = GetThisImpl();
                 BuildYsonFluently(consumer)
@@ -115,7 +134,9 @@ private:
                 // NB: users don't know what is "sequoia_link" so it's better to
                 // return just "link" here.
                 BuildYsonFluently(consumer)
-                    .Value(EObjectType::Link);
+                    .Value(GetThisImpl()->GetType() == EObjectType::UserLink
+                        ? EObjectType::UserLink
+                        : EObjectType::Link);
                 return true;
 
             default:
@@ -146,18 +167,24 @@ private:
             // TODO(danilalexeev): Resolve this attribute at Cypress Proxies for Sequoia Link Nodes.
             const auto& cypressManager = Bootstrap_->GetCypressManager();
             const auto* linkNode = GetThisImpl();
-            const auto& client = Bootstrap_->GetRootClient();
+            const auto& connection = Bootstrap_->GetClusterConnection();
 
-            NApi::TNodeExistsOptions options;
+            auto request = TYPathProxy::Exists(cypressManager->ComputeEffectiveLinkNodeTargetPath(linkNode));
             if (auto* transaction = GetTransaction()) {
-                options.TransactionId = transaction->GetId();
+                NCypressClient::SetTransactionId(request, transaction->GetId());
             }
-            auto rsp = client->NodeExists(cypressManager->ComputeEffectiveLinkNodeTargetPath(linkNode), options);
-            return rsp.Apply(BIND([] (const TErrorOr<bool>& rspOrError) {
+
+            // Preserve the caller's identity: even an ordinary link may lead
+            // through a UserLink whose target is different for root.
+            auto proxy = NObjectClient::CreateObjectServiceReadProxy(connection, NApi::EMasterChannelKind::Follower);
+            auto rsp = proxy.ExecuteAs(
+                Bootstrap_->GetSecurityManager()->GetAuthenticatedUserNameToForward(),
+                request);
+            return rsp.Apply(BIND([] (const TErrorOr<TYPathProxy::TRspExistsPtr>& rspOrError) {
                 if (!rspOrError.IsOK()) {
                     return MakeFuture(true);
                 }
-                return MakeFuture(!rspOrError.Value());
+                return MakeFuture(!rspOrError.Value()->value());
             }));
         } catch (const std::exception& ex) {
             return MakeFuture<bool>(ex);
