@@ -3,6 +3,7 @@ GTEST(unittester-cri)
 INCLUDE(${ARCADIA_ROOT}/yt/ya_cpp.make.inc)
 
 SRCS(
+    cri_executor_ut.cpp
     image_cache_ut.cpp
 )
 
