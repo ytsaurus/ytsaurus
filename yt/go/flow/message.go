@@ -194,6 +194,11 @@ func ConvertFrom(rt Runtime, value YSONMessageValue) (Message, error) {
 }
 
 // YSONMessageSchema infers a stream schema from a typed message.
+//
+// Every inferred column is optional and Go strings become YT strings, so any
+// payload the worker delivers can be decoded. A stream whose schema needs
+// required columns must be declared with NewStream and an explicit schema, or
+// described directly in the pipeline config without being registered.
 func YSONMessageSchema[T any, PT ysonMessagePointer[T]]() Schema {
 	table := schema.MustInfer(PT(new(T)))
 	for i := range table.Columns {
@@ -206,6 +211,7 @@ func YSONMessageSchema[T any, PT ysonMessagePointer[T]]() Schema {
 }
 
 // NewYSONStream declares a stream whose schema is inferred from a typed message.
+// The inferred columns are optional; see YSONMessageSchema.
 func NewYSONStream[T any, PT ysonMessagePointer[T]](id string) Stream {
 	return NewStream(id, YSONMessageSchema[T, PT]())
 }

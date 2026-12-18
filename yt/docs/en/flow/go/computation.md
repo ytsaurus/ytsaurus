@@ -152,6 +152,8 @@ pipeline.AddStreams(
 )
 ```
 
+Every derived column is optional, and Go strings become the YT type `string`. If a stream needs required columns — for example, the spec is ported from C++ and a group-by column is declared with `required = %true` — register the stream via `flow.NewStream` with an explicit schema, or describe the schema directly in `pipeline.yson` without registering the stream in Go. Otherwise the deploy fails with an error like `Column "..." has inconsistent types in original and group-by schemas`: the derived optional column conflicts with the group-by schema.
+
 In the handler, the input is decoded into a structure, and the output is created and encoded without working with `Payload` and `MessageBuilder` directly:
 
 ```go

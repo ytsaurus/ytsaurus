@@ -2,9 +2,11 @@
 package runner
 
 import (
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"syscall"
 
@@ -199,13 +201,64 @@ func patchStreamSchemas(spec map[string]any, schemas map[string]schema.Schema) e
 				return xerrors.Errorf("flow/runner: stream %q schema: %w", id, err)
 			}
 			if !existing.Equal(table) {
-				return xerrors.Errorf("flow/runner: stream %q: %w", id, ErrStreamSchemaConflict)
+				return xerrors.Errorf("flow/runner: stream %q: %w: %s",
+					id, ErrStreamSchemaConflict, describeStreamSchemaConflict(existing, table))
 			}
 			continue
 		}
 		definition["schema"] = table
 	}
 	return nil
+}
+
+// describeStreamSchemaConflict pinpoints the first difference between the schema
+// written in the pipeline config and the one registered by the Go program.
+func describeStreamSchemaConflict(configured, registered schema.Schema) string {
+	configuredTypes := columnTypesByName(configured)
+	registeredTypes := columnTypesByName(registered)
+
+	for _, column := range registered.Columns {
+		configuredType, ok := configuredTypes[column.Name]
+		if !ok {
+			return fmt.Sprintf("column %q is registered by the Go program but missing from the pipeline config", column.Name)
+		}
+		registeredType := registeredTypes[column.Name]
+		if !reflect.DeepEqual(configuredType, registeredType) {
+			return fmt.Sprintf("column %q is %s in the pipeline config but %s in the schema registered by the Go program",
+				column.Name, formatColumnType(configuredType), formatColumnType(registeredType))
+		}
+	}
+	for _, column := range configured.Columns {
+		if _, ok := registeredTypes[column.Name]; !ok {
+			return fmt.Sprintf("column %q is declared in the pipeline config but not registered by the Go program", column.Name)
+		}
+	}
+	return "schemas differ in column order or attributes"
+}
+
+func columnTypesByName(s schema.Schema) map[string]schema.ComplexType {
+	types := make(map[string]schema.ComplexType, len(s.Columns))
+	for _, column := range s.Columns {
+		if _, ok := types[column.Name]; !ok {
+			types[column.Name] = column.NormalizeType().ComplexType
+		}
+	}
+	return types
+}
+
+func formatColumnType(t schema.ComplexType) string {
+	switch t := t.(type) {
+	case schema.Optional:
+		return "optional<" + formatColumnType(t.Item) + ">"
+	case schema.Type:
+		return t.String()
+	default:
+		raw, err := yson.Marshal(t)
+		if err != nil {
+			return fmt.Sprintf("%v", t)
+		}
+		return string(raw)
+	}
 }
 
 // patchCompanionResources points every companion resource without a declared entrypoint at the
