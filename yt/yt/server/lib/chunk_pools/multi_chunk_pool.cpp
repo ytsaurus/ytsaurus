@@ -110,6 +110,11 @@ protected:
         UnderlyingPools_[poolIndex] = std::move(pool);
     }
 
+    int GetUnderlyingPoolCount() const
+    {
+        return std::ssize(UnderlyingPools_);
+    }
+
 private:
     std::vector<IPersistentChunkPoolInputPtr> UnderlyingPools_;
 
@@ -379,6 +384,12 @@ public:
         OnUnderlyingPoolBlockedJobCountChanged(poolIndex);
     }
 
+protected:
+    int GetUnderlyingPoolCount() const
+    {
+        return std::ssize(UnderlyingPools_);
+    }
+
 private:
     std::vector<IPersistentChunkPoolOutputPtr> UnderlyingPools_;
 
@@ -565,14 +576,15 @@ public:
         std::vector<IPersistentChunkPoolInputPtr> underlyingPoolsInput,
         std::vector<IPersistentChunkPoolOutputPtr> underlyingPoolsOutput,
         const TMultiChunkPoolOptions& options)
-        : TMultiChunkPoolInput([&] {
-            YT_VERIFY(underlyingPoolsInput.size() == underlyingPoolsOutput.size());
-            return std::move(underlyingPoolsInput);
-          }())
+        : TMultiChunkPoolInput(std::move(underlyingPoolsInput))
         , TMultiChunkPoolOutput(
             std::move(underlyingPoolsOutput),
             options)
-    { }
+    {
+        YT_VERIFY(
+            TMultiChunkPoolInput::GetUnderlyingPoolCount() ==
+            TMultiChunkPoolOutput::GetUnderlyingPoolCount());
+    }
 
     void AddPool(IPersistentChunkPoolPtr pool, int poolIndex) override
     {
