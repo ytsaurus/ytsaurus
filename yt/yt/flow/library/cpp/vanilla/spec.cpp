@@ -1,6 +1,6 @@
 #include "spec.h"
 
-#include "pipeline_ui_link_provider.h"
+#include <yt/yt/flow/library/cpp/common/pipeline_ui_link.h>
 
 #include <yt/yt/core/logging/log.h>
 
@@ -172,18 +172,12 @@ IMapNodePtr WithFlowPipelineUiLink(
     const NYPath::TYPath& pipelinePath) noexcept
 {
     try {
-        auto configuredLinkProvider = GetConfiguredPipelineUiLinkProvider();
-        const auto& linkProvider = configuredLinkProvider ? configuredLinkProvider : GetPipelineUiLinkProvider();
-        if (!linkProvider) {
-            return operationSpec;
-        }
-
         auto description = operationSpec->FindChild("description");
         if (description && !IsSupportedDescription(description)) {
             return operationSpec;
         }
 
-        auto link = linkProvider(pipelineCluster, pipelinePath);
+        auto link = BuildPipelineUiGraphLink(pipelineCluster, pipelinePath);
         bool hasFlowUiEntry = description && description->AsMap()->FindChild(std::string(FlowUiDescriptionKey));
         if (!link && !hasFlowUiEntry) {
             return operationSpec;
@@ -201,7 +195,8 @@ IMapNodePtr WithFlowPipelineUiLink(
         }
         return linkedSpec;
     } catch (const std::exception& ex) {
-        YT_LOG_WARNING(ex, "Failed to add the Flow UI link to the vanilla operation description");
+        YT_TLOG_WARNING("Failed to add the Flow UI link to the vanilla operation description")
+            .With(ex);
         return operationSpec;
     }
 }

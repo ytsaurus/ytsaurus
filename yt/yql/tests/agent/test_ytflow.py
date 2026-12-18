@@ -1785,13 +1785,6 @@ class _YtflowRemoteClusterBase(TestYtflowBase):
 
 class TestYtflowUiLink(_YtflowRemoteClusterBase):
     NUM_REMOTE_CLUSTERS = 1
-    FLOW_UI_BASE_URL = "https://flow-ui.example.test"
-
-    @pytest.fixture(scope="class", autouse=True)
-    def setup_flow_ui_base_url(self):
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setenv("YT_FLOW_UI_BASE_URL", self.FLOW_UI_BASE_URL)
-            yield
 
     @authors("ngc224")
     @pytest.mark.timeout(180)
@@ -1831,7 +1824,7 @@ select * from `{input_table_path}`;
         assert dict(link.attributes) == {"_type_tag": "url"}
         encoded_path = urllib.parse.quote(self.PIPELINE_PATH, safe="")
         assert dict(link) == {
-            "href": f"{self.FLOW_UI_BASE_URL}/{pipeline_cluster}/flows/graph?path={encoded_path}",
+            "href": f"/{pipeline_cluster}/flows/graph?path={encoded_path}",
             "text": f"{pipeline_cluster}:{self.PIPELINE_PATH}",
             "title": "Open pipeline graph",
         }
