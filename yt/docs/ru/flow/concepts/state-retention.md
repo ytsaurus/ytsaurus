@@ -1,1 +1,1 @@
-{% include [Срок хранения состояния](../../_includes/flow/concepts/state-retention.md) %}
+{% include [Срок хранения стейта](../../_includes/flow/concepts/state-retention.md) %}
