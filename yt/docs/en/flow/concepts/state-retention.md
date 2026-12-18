@@ -1,14 +1,16 @@
-# Set up state retention with visits
+# State retention
 
-Suppose you want to delete a user's state after seven days without events. A [key visitor](key_visitor.md) finds eligible keys even if they never receive another message. The visit handler decides whether to delete the state.
+A computation keeps an [external state](stateful.md#external-state) named `/user-state` for each user. The state should expire seven days after the user's last event, even if no more messages arrive for that key.
 
-This example uses an existing writable [external state](stateful.md#external-state) named `/user-state`. In the state manager's `timestamp` setting, specify the column that stores the last event time and the units it uses. The visitor and the handler must read the same timestamp.
+Use a [key-visitor stream](key_visitor.md) to clean up expired state. The visitor periodically scans the state table and selects keys by the time of the last event. The process function receives a visit for each selected key and decides whether to clear the state.
 
-## Track the last event time {#timestamp}
+## Last event time {#timestamp}
 
-When processing a message, update the timestamp only if the event is newer than the one stored in the state. This way, a late event won't shorten the retention period.
+The computation needs read-write access to the state. In the state manager's [`timestamp` setting](../generated_docs/all_yson_structs.md#NYT_NFlow_TExternalStateTimestampSpec), specify the non-key column name (`column`) and time units (`format`).
 
-The SDK reads and writes whole Unix seconds. Flow converts between seconds and the units specified by `format`.
+The visitor and the state accessor use the same column. `GetTimestamp()` reads its value, and `SetTimestamp()` updates it. Both methods use whole Unix seconds. Flow converts the value to seconds on reads and to the units specified by `format` on writes.
+
+Messages may arrive out of order. To prevent a late message from shortening the retention period, keep the maximum `EventTimestamp` for each key.
 
 {% list tabs group=interface %}
 
@@ -68,9 +70,9 @@ The SDK reads and writes whole Unix seconds. Flow converts between seconds and t
 
 {% endlist %}
 
-## Set the retention period {#configure-retention}
+## Key-visitor stream configuration {#configure-retention}
 
-Add a visit stream named `gc` to the computation's static spec. Set `delay` to the retention period.
+Add a key-visitor stream named `gc` to the computation's static spec. Set `external_names` to the list of state names and `time_filter.delay` to the retention period. By default, the visitor uses [event time](#time-source).
 
 ```yson
 key_visitor_streams = {
@@ -81,7 +83,7 @@ key_visitor_streams = {
 };
 ```
 
-In the [dynamic spec](key_visitor.md#dynamic-params), use `period` to set the target duration of a full scan. The default is one day. If a key expires just after the visitor checks it, the visitor checks it again on the next pass. The actual deletion time depends on the scan rate and when the handler receives the visit.
+In the [dynamic spec](key_visitor.md#dynamic-params), `period` sets the target duration of a scan round. This example uses the default of one day.
 
 ```yson
 key_visitor_streams = {
@@ -89,13 +91,18 @@ key_visitor_streams = {
 };
 ```
 
-## Handle a visit {#handle-visit}
+If the state expires just after the visitor checks the key, the next check has to wait until another round. The state may therefore persist for more than seven days. The extra time depends on how quickly the visitor scans keys and the process function handles visits.
 
-Each visit carries the cutoff the visitor used to select the key. Read the state again. If a new event has advanced the timestamp past the cutoff since the scan, keep the state. You can delete the state if the timestamp is positive and at or below the cutoff.
+## Visit handling {#handle-visit}
 
-If the row is missing or all its value columns are `null`, the handler writes nothing. This prevents a visit from recreating deleted state.
+`TimestampUpperBound` contains the cutoff that the visitor used to select the key. Suppose the watermark reaches noon on May 10. With `delay = "7d"`, the visitor selects keys whose last event occurred at or before noon on May 3.
 
-If the row contains data but reading the timestamp returns zero, the handler sets the timestamp to the system time when the visit was created and skips deletion. This also applies when the timestamp column is `null`.
+By the time the visit arrives, the computation may have updated the state with an event from May 5. It's too early to delete that state. In the visit handler, read the state again and compare the last event time with the cutoff from the visit.
+
+- If `TimestampUpperBound` isn't set, skip the visit.
+- If the row is missing or all its non-key columns are `null`, the state is empty. Check for empty state before calling `SetTimestamp()` to avoid recreating a deleted row.
+- If the state isn't empty but `GetTimestamp()` returns zero, set the timestamp to the visit creation time (`SystemTimestamp`). This includes a `null` timestamp. Keep the state for now.
+- If the last event time is positive and at or below the cutoff, clear the state. Leave more recent state unchanged.
 
 {% list tabs group=interface %}
 
@@ -207,8 +214,10 @@ If the row contains data but reading the timestamp returns zero, the handler set
 
 {% endlist %}
 
-## Choose a time source {#time-source}
+## Time source {#time-source}
 
-By default, the visitor subtracts `delay` from the [event time watermark](watermarks.md) across all input and source streams of the computation. If the watermark stops advancing, so does the cutoff. To use a subset of streams, list them in `time_filter.streams`.
+By default, the visitor takes the minimum [`EventWatermark`](watermarks.md#event-watermark) across all input and source streams of the computation. It subtracts `delay` from that watermark. If the watermark stops advancing, so does the cutoff. To use a subset of streams, list them in `time_filter.streams`.
 
-To measure seven days by wall-clock time, set `time_filter = {time_type = "current_time"; delay = "7d";}`. The visitor subtracts seven days from the current time even if events stop arriving. If the computation has [only a visit stream](key_visitor.md#key-visitor-only), also set `finite = %false` in the dynamic settings for `gc` to keep scanning after the first pass.
+To let state expire even when messages stop arriving, set `time_filter = {time_type = "current_time"; delay = "7d";}`. The visitor then subtracts seven days from the current time.
+
+If the computation has [only a key-visitor stream](key_visitor.md#key-visitor-only), set `finite = %false` in the dynamic spec for `gc`. Otherwise, the visitor stops after the first full scan.
