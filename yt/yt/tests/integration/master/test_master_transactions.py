@@ -78,11 +78,11 @@ class TestMasterTransactionTypeValidation(YTEnvSetup):
         assert get(f"#{parent_tx}/@cypress_transaction") == parent_is_cypress
 
         if parent_is_cypress:
-            message = "Cannot create a system transaction nested inside of non-system parent"
+            message = "Cannot nest a system transaction under a non-system transaction"
         elif self.ENABLE_CYPRESS_TRANSACTIONS_IN_SEQUOIA:
             message = "System transactions cannot be parent for Cypress ones"
         else:
-            message = "Cannot create a non-system transaction nested inside of system parent"
+            message = "Cannot nest a non-system transaction under a system transaction"
 
         with raises_yt_error(message):
             start_transaction(tx=parent_tx, start_cypress_transaction=not parent_is_cypress)
