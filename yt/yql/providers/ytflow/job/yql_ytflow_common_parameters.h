@@ -29,7 +29,6 @@ struct TCommonMapParameters
     : public TCommonOperationParameters
 {
     TString LambdaFile;
-    bool InjectInputMessageId;
     ESourceType SourceType;
 
     REGISTER_YSON_STRUCT(TCommonMapParameters);

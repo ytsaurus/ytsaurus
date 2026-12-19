@@ -53,7 +53,6 @@ THolder<IMapComputationGraphWithCodecs> CreateMapComputationGraphWithCodecs(
     TLangVersion langVersion,
     TString optLLVM,
     TRuntimeSettings::TConstPtr runtimeSettings,
-    bool injectInputMessageId,
     NYT::NProfiling::TProfiler profiler,
     NYT::NFlow::IPayloadConverterCachePtr converterCache,
     TComputationGraphResources resources = {});

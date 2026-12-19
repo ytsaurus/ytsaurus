@@ -38,7 +38,6 @@ class IValueFetcher
 public:
     virtual bool FetchValue(NKikimr::NUdf::TUnboxedValue& value) = 0;
     virtual bool HasMore() const = 0;
-    virtual const TString& GetLastConsumedInputMessageId() const = 0;
 
     virtual ~IValueFetcher() = default;
 };
@@ -60,8 +59,6 @@ public:
 
     bool HasMore() const override;
 
-    const TString& GetLastConsumedInputMessageId() const override;
-
 private:
     NYT::NTableClient::TTableSchemaPtr InputSchema;
     NYql::NYtflow::NCodec::IRowInputCodec* InputCodec = nullptr;
@@ -69,8 +66,6 @@ private:
 
     const TMessageHolder* MessageHolder = nullptr;
     bool FetchedValue = false;
-
-    TString LastConsumedInputMessageId;
 
     std::optional<double> CpuToVcpuFactor;
 
@@ -95,8 +90,6 @@ public:
     bool FetchValue(NKikimr::NUdf::TUnboxedValue& value) override;
 
     bool HasMore() const override;
-
-    const TString& GetLastConsumedInputMessageId() const override;
 
 private:
     THolder<TSingleMessageValueFetcher> UnderlyingValueFetcher;
