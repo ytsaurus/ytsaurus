@@ -99,21 +99,6 @@ TEST_F(TFlowQueryGroupByTest, CompositeKeyPreservesNullAndReordersColumns)
     EXPECT_EQ(MakeKey(ui64{0xf03df45b1975b535ULL}, std::nullopt, ui64{7}), *nullKey);
 }
 
-TEST_F(TFlowQueryGroupByTest, HashesInputMessageIdPayloadColumn)
-{
-    auto sourceSchema = New<TTableSchema>(std::vector{
-        TColumnSchema("$input_message_id", EValueType::String),
-    });
-    TMessageBuilder builder("input", sourceSchema);
-    builder.SetMessageId(TMessageId("different-message-id"));
-    builder.Payload().SetValue(MakeUnversionedStringValue("msg-17"));
-    auto snapshot = Configure(sourceSchema->Columns(), "farm_hash([$input_message_id])");
-
-    auto key = snapshot->ComputeMessageKey("grouped", builder.Finish());
-    ASSERT_TRUE(key);
-    EXPECT_EQ(MakeKey(ui64{0x463ef428a4ff1c4dULL}, "msg-17"), *key);
-}
-
 TEST_F(TFlowQueryGroupByTest, ReconfigurePreservesComputedKeysOfOldSnapshot)
 {
     auto sourceSchema = New<TTableSchema>(std::vector{

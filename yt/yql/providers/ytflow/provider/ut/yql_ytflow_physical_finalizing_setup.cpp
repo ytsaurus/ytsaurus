@@ -159,13 +159,9 @@ TExprNode::TPtr TPhysicalFinalizingSetup::MakeExtend(
         .Sources()
             .Add(std::move(sourceNodes))
             .Build()
-        .Settings()
-            .Build()
+        .Settings(MakeSettings(SHUFFLE_BY_MESSAGE_ID_SETTING))
         .Lambda(MakePassthroughLambda(/*outputCount=*/ 1))
         .GroupByColumns()
-            .Add<TCoAtom>()
-                .Value(YTFLOW_INPUT_MESSAGE_ID_FIELD)
-                .Build()
             .Build()
         .Done().Ptr();
 }

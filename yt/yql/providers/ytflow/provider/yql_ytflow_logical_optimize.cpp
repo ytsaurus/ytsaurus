@@ -38,7 +38,7 @@ public:
         AddHandler(0, &TCoSkipNullMembers::Match, HNDL(FilterNullMembers<TCoSkipNullMembers>));
         AddHandler(1, &TYtflowReadWrap::Match, HNDL(ExtractMembersOverReadWrapMultiUsage));
         AddHandler(1, &TYtflowMap::Match, HNDL(MapOverHoppingAggregate));
-        AddHandler(1, &TYtflowTransformMap::Match, HNDL(TransformCombineMapOverSourceMap));
+        AddHandler(1, &TYtflowTransformMap::Match, HNDL(TransformMapOverSourceMap));
         AddHandler(1, &TCoExtractMembers::Match, HNDL(ExtractMembersOverOutput));
         AddHandler(1, &TCoNth::Match, HNDL(NthOverOutput));
         AddHandler(1, &TYtflowPersistentSink::Match, HNDL(PersistentSinkWithSortedYtSink));
@@ -48,17 +48,16 @@ public:
     }
 
 private:
-    TMaybeNode<TExprBase> TransformCombineMapOverSourceMap(
+    TMaybeNode<TExprBase> TransformMapOverSourceMap(
         TExprBase node, TExprContext& ctx, const TGetParents& getParents
     ) {
         auto outerTransformMap = node.Cast<TYtflowTransformMap>();
+        auto& transformSettings = outerTransformMap.Settings().Ref();
         if (outerTransformMap.Sources().Size() != 1) {
             return node;
         }
 
-        if (outerTransformMap.GroupByColumns().Size() != 1 ||
-            outerTransformMap.GroupByColumns().Item(0).Value() != YTFLOW_INPUT_MESSAGE_ID_FIELD
-        ) {
+        if (!HasSetting(transformSettings, ALLOW_SOURCE_MAP_FUSE_SETTING)) {
             return node;
         }
 
@@ -108,19 +107,19 @@ private:
             return node;
         }
 
-        if (!HasSetting(innerSourceMap.Settings().Ref(), INJECT_INPUT_MESSAGE_ID_SETTING)) {
+        auto sourceSettings = RemoveSetting(
+            innerSourceMap.Settings().Ref(), HAS_PERSISTENT_SINK_SETTING, ctx);
+
+        auto fusedSettings = RemoveSettings(
+            transformSettings,
+            {SHUFFLE_BY_MESSAGE_ID_SETTING, ALLOW_SOURCE_MAP_FUSE_SETTING},
+            ctx);
+
+        auto otherSettings = RemoveSetting(
+            *fusedSettings, HAS_PERSISTENT_SINK_SETTING, ctx);
+
+        if (!sourceSettings->Children().empty() || !otherSettings->Children().empty()) {
             return node;
-        }
-
-        for (const auto& settings : {innerSourceMap.Settings(), outerTransformMap.Settings()}) {
-            auto filteredSettings = RemoveSettings(
-                settings.Ref(),
-                {INJECT_INPUT_MESSAGE_ID_SETTING, HAS_PERSISTENT_SINK_SETTING},
-                ctx);
-
-            if (!filteredSettings->Children().empty()) {
-                return node;
-            }
         }
 
         return Build<TYtflowTransformSourceMap>(ctx, node.Pos())
@@ -128,7 +127,7 @@ private:
                 .Add({outerTransformMap.World(), innerSourceMap.World()})
                 .Build()
             .Sources(innerSourceMap.Sources())
-            .Settings(outerTransformMap.Settings())
+            .Settings(TCoNameValueTupleList(std::move(fusedSettings)))
             .Lambda<TCoLambda>()
                 .Args({"stream"})
                 .Body<TExprApplier>()
@@ -390,12 +389,16 @@ private:
 
         if (auto maybeTransformMap = persistentSink.Output().Operation().Maybe<TYtflowTransformMap>()) {
             auto transformMap = maybeTransformMap.Cast();
+            auto& settings = transformMap.Settings().Ref();
             TVector<TString> groupByColumns;
             for (const auto& column : transformMap.GroupByColumns()) {
                 groupByColumns.push_back(column.StringValue());
             }
 
-            if (groupByColumns == keyColumns && IsIdentityLambda(transformMap.Lambda().Ref())) {
+            if (groupByColumns == keyColumns &&
+                !HasSetting(settings, SHUFFLE_BY_MESSAGE_ID_SETTING) &&
+                IsIdentityLambda(transformMap.Lambda().Ref()))
+            {
                 return node;
             }
         }

@@ -90,7 +90,6 @@ public:
             parameters->LangVersion,
             parameters->OptLLVM,
             std::move(runtimeSettings),
-            parameters->InjectInputMessageId,
             GetContext()->Profiler,
             GetContext()->ConverterCache,
             ResolveMapComputationGraphResources(GetContext()->StaticResources));

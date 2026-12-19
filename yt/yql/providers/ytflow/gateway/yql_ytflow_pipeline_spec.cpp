@@ -940,17 +940,6 @@ void ProcessIntermediateOutput(
         outputIndicesByOutputStreamId);
 }
 
-NYT::NTableClient::TTableSchemaPtr AppendInputMessageIdColumn(
-    NYT::NTableClient::TTableSchemaPtr schema)
-{
-    auto columnSchemas = schema->Columns();
-    columnSchemas.push_back(NYT::NTableClient::TColumnSchema(
-        "$input_message_id", NYT::NTableClient::ESimpleLogicalValueType::String));
-
-    return NYT::New<NYT::NTableClient::TTableSchema>(
-        std::move(columnSchemas));
-}
-
 void ProcessOpBase(
     TYtflowOpBase /*opBase*/,
     TString /*computationName*/,
@@ -1008,19 +997,6 @@ void ProcessMapBase(
         ctx);
 
     auto& parameters = computationSpec->Parameters;
-
-    if (HasSetting(map.Settings().Ref(), "inject_input_message_id")) {
-        parameters->AddChild(
-            "inject_input_message_id",
-            NYT::NYTree::ConvertToNode(true));
-
-        for (const auto& [streamId, outputIndex] : outputIndicesByOutputStreamId) {
-            auto& streamSpec = pipelineSpec->Streams.at(
-                NYT::NFlow::TStreamId(streamId));
-
-            streamSpec->Schema = AppendInputMessageIdColumn(streamSpec->Schema);
-        }
-    }
 
     if (HasSetting(map.Settings().Ref(), EXTEND_SETTING)) {
         parameters->AddChild(
@@ -1133,7 +1109,11 @@ void ProcessGroupBySchema(
     NYT::NFlow::TComputationSpecPtr computationSpec,
     const TVector<TString>& groupByColumns)
 {
-    YQL_ENSURE(!groupByColumns.empty());
+    bool shuffleByMessageId = HasSetting(
+        opBase.Settings().Ref(),
+        SHUFFLE_BY_MESSAGE_ID_SETTING);
+
+    YQL_ENSURE(!groupByColumns.empty() || shuffleByMessageId);
 
     {
         const auto& sources = opBase.Sources();
@@ -1143,13 +1123,6 @@ void ProcessGroupBySchema(
         auto schema = BuildTableSchema(
             source.GetTypeAnn()->Cast<TListExprType>()->GetItemType());
 
-        for (const auto& column : groupByColumns) {
-            if (column == "$input_message_id") {
-                schema = AppendInputMessageIdColumn(schema);
-                break;
-            }
-        }
-
         std::vector<NYT::NTableClient::TColumnSchema> groupByColumnSchemas;
         std::vector<std::string> hashExpressionParts;
 
@@ -1158,6 +1131,10 @@ void ProcessGroupBySchema(
 
             hashExpressionParts.push_back(NYT::Format("[%v]", columnSchema.Name()));
             groupByColumnSchemas.push_back(columnSchema);
+        }
+
+        if (shuffleByMessageId) {
+            hashExpressionParts.emplace_back("[$message_id]");
         }
 
         groupByColumnSchemas.insert(

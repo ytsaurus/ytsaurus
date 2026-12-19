@@ -92,7 +92,6 @@ private:
     struct TOuterConsumersInfo {
         TVector<const TExprNode*> GenericMapNodes;
         TVector<const TExprNode*> NonGenericConsumers;
-        bool InjectInputMessageId = false;
     };
 
     using TOuterConsumersByYtflowOutputIndex = TMap<ui32, TOuterConsumersInfo>;
@@ -178,10 +177,6 @@ public:
         }
 
         if (auto status = FanOutDuplicateExtendInputs(output, output, ctx); status != TStatus::Ok) {
-            return status;
-        }
-
-        if (auto status = InjectInputMessageIdForExtendInputs(output, output, ctx); status != TStatus::Ok) {
             return status;
         }
 
@@ -350,84 +345,6 @@ public:
         return TStatus(TStatus::Repeat, /*hasRestart*/ true);
     }
 
-    TStatus InjectInputMessageIdForExtendInputs(
-        TExprNode::TPtr input,
-        TExprNode::TPtr& output,
-        TExprContext& ctx
-    ) {
-        output = input;
-
-        TNodeOnNodeOwnedMap remaps;
-        VisitExpr(input, [&remaps, &ctx](const TExprNode::TPtr& node) {
-            auto maybeMap = TMaybeNode<TYtflowMapBase>(node);
-            if (!maybeMap || !IsExtendImplementation(maybeMap.Cast())) {
-                return true;
-            }
-
-            auto extend = maybeMap.Cast();
-            bool requiresInputMessageId = false;
-            for (const auto& column : node->Child(TYtflowExtend::idx_GroupByColumns)->Children()) {
-                if (column->Content() == YTFLOW_INPUT_MESSAGE_ID_FIELD) {
-                    requiresInputMessageId = true;
-                    break;
-                }
-            }
-
-            if (!requiresInputMessageId) {
-                return true;
-            }
-
-            for (auto source : extend.Sources()) {
-                auto maybeOutput = source.Maybe<TYtflowOutput>();
-                YQL_ENSURE(maybeOutput, "Unexpected " << source.Ref().Content()
-                    << " as source of " << extend.Ref().Content());
-
-                auto operation = maybeOutput.Cast().Operation();
-                auto maybeMap = operation.Maybe<TYtflowMapBase>();
-                YQL_ENSURE(maybeMap, "Unexpected " << operation.Ref().Content()
-                    << " as operation producing input for " << extend.Ref().Content());
-
-                auto map = maybeMap.Cast();
-                if (GetSetting(map.Settings().Ref(), INJECT_INPUT_MESSAGE_ID_SETTING) ||
-                    remaps.find(map.Raw()) != remaps.end()
-                ) {
-                    continue;
-                }
-
-                auto newSettings = AddSetting(
-                    map.Settings().Ref(),
-                    map.Settings().Pos(),
-                    TString(INJECT_INPUT_MESSAGE_ID_SETTING),
-                    ctx.NewAtom(map.Settings().Pos(), ""),
-                    ctx);
-                remaps.emplace(
-                    map.Raw(),
-                    ctx.ChangeChild(
-                        map.Ref(),
-                        TYtflowMapBase::idx_Settings,
-                        std::move(newSettings)));
-            }
-
-            return true;
-        });
-
-        if (remaps.empty()) {
-            return TStatus::Ok;
-        }
-
-        YQL_CLOG(INFO, ProviderYtflow) << "PhysicalFinalizing-InjectInputMessageIdForExtendInputs";
-
-        auto remapSettings = TOptimizeExprSettings(State_->Types);
-        remapSettings.VisitChanges = true;
-
-        auto status = RemapExpr(output, output, remaps, ctx, remapSettings);
-        if (status != TStatus::Ok) {
-            return status;
-        }
-
-        return TStatus(TStatus::Repeat, /*hasRestart*/ true);
-    }
-
     TStatus YtflowSourceMapsOverSameReadWrap(
         TExprNode::TPtr input, TExprNode::TPtr& output,
         const TParentsMap& parentsMap, TExprContext& ctx
@@ -521,7 +438,6 @@ public:
             TVector<TLambdaWithInputIndex> switchLambdas;
             TVector<TYtflowOutputIndexRemaps> sourceMapIndexRemaps;
             ui32 currentOutputIndex = 0;
-            bool injectInputMessageId = false;
             for (const auto& sourceMapPtr : sourceMaps) {
                 auto sourceMap = TYtflowMapBase(sourceMapPtr);
                 sourceMapIndexRemaps.push_back(AddOutputMapBranch(
@@ -530,10 +446,6 @@ public:
                     parentsMap,
                     currentOutputIndex,
                     switchLambdas));
-
-                if (auto setting = GetSetting(sourceMap.Settings().Ref(), INJECT_INPUT_MESSAGE_ID_SETTING)) {
-                    injectInputMessageId = true;
-                }
             }
 
             auto inputLambda = Build<TCoLambda>(ctx, firstSourceMap.Lambda().Pos())
@@ -546,20 +458,6 @@ public:
                 firstSourceMap.Ref(),
                 TYtflowMapBase::idx_Lambda,
                 std::move(newLambda));
-
-            if (injectInputMessageId &&
-                !GetSetting(firstSourceMap.Settings().Ref(), INJECT_INPUT_MESSAGE_ID_SETTING)
-            ) {
-                newSourceMap = ctx.ChangeChild(
-                    *newSourceMap,
-                    TYtflowMapBase::idx_Settings,
-                    AddSetting(
-                        *newSourceMap->Child(TYtflowMapBase::idx_Settings),
-                        input->Pos(),
-                        TString(INJECT_INPUT_MESSAGE_ID_SETTING),
-                        ctx.NewAtom(input->Pos(), ""),
-                        ctx));
-            }
 
             for (auto [index, sourceMap] : Enumerate(sourceMaps)) {
                 FillRemaps(
@@ -617,13 +515,6 @@ public:
                 } else if (nonGenericOutputs.insert(consumerYtflowOutput.Raw()).second) {
                     outputMapsInfo.NonGenericConsumers.push_back(consumerYtflowOutput.Raw());
                 }
-
-                if (maybeConsumerMap && GetSetting(
-                    maybeConsumerMap.Cast().Settings().Ref(),
-                    INJECT_INPUT_MESSAGE_ID_SETTING)
-                ) {
-                    outputMapsInfo.InjectInputMessageId = true;
-                }
             }
 
             if (hasGenericMap) {
@@ -648,30 +539,10 @@ public:
                 buildResult.LambdasWithInputIndex,
                 ctx);
 
-            bool injectInputMessageId = false;
-            for (const auto& [outputIndex, outerMapsInfo] : outerMapsByYtflowOutputIndex) {
-                if (outerMapsInfo.InjectInputMessageId) {
-                    injectInputMessageId = true;
-                    break;
-                }
-            }
-
             auto newMap = ctx.ChangeChild(
                 *innerMap,
                 TYtflowMapBase::idx_Lambda,
                 std::move(newLambda));
-
-            if (injectInputMessageId) {
-                newMap = ctx.ChangeChild(
-                    *newMap,
-                    TYtflowMapBase::idx_Settings,
-                    AddSetting(
-                        *newMap->Child(TYtflowMapBase::idx_Settings),
-                        input->Pos(),
-                        TString(INJECT_INPUT_MESSAGE_ID_SETTING),
-                        ctx.NewAtom(input->Pos(), ""),
-                        ctx));
-            }
 
             FillRemaps(
                 innerMap.Get(),

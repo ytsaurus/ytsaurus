@@ -51,7 +51,6 @@ public:
         TLangVersion langVersion,
         TString optLLVM,
         NYql::TRuntimeSettings::TConstPtr runtimeSettings,
-        bool injectInputMessageId,
         NYT::NProfiling::TProfiler profiler,
         NYT::NFlow::IPayloadConverterCachePtr converterCache,
         TComputationGraphResources resources)
@@ -66,7 +65,6 @@ public:
         , InputSchema(std::move(inputSchema))
         , OutputStreamInfosByOutputIndex(std::move(outputStreamInfosByOutputIndex))
         , InputMode(inputMode)
-        , InjectInputMessageId(injectInputMessageId)
         , ConverterCache(std::move(converterCache))
         , Profiler(std::move(profiler))
         , CpuToVcpuFactor(TryGetCpuToVCpuFactor())
@@ -160,30 +158,8 @@ public:
 
         NYT::NFlow::TMessage message;
 
-        if (InjectInputMessageId) {
-            ui32 injectInputMessageIdColumnIndex = OutputInjectedInputMessageIdColumnIndexByOutputIndex.at(index);
-
-            NYT::NTableClient::TUnversionedOwningRowBuilder builder(
-                unversionedRow.GetCount());
-
-            for (const auto& [index, item] : Enumerate(unversionedRow)) {
-                if (index == injectInputMessageIdColumnIndex) {
-                    builder.AddValue(
-                        NYT::NTableClient::MakeUnversionedStringValue(
-                            ValueFetcher->GetLastConsumedInputMessageId(),
-                            injectInputMessageIdColumnIndex));
-                } else {
-                    builder.AddValue(item);
-                }
-            }
-
-            message.Payload = NYT::NFlow::TPayload(
-                NYT::NFlow::TCompactUnversionedOwningRow(
-                    builder.FinishRow()));
-        } else {
-            message.Payload = NYT::NFlow::TPayload(
-                NYT::NFlow::TCompactUnversionedOwningRow(unversionedRow));
-        }
+        message.Payload = NYT::NFlow::TPayload(
+            NYT::NFlow::TCompactUnversionedOwningRow(unversionedRow));
 
         auto outputSchemaIterator = OutputSchemasByOutputIndex.find(index);
         MKQL_ENSURE(outputSchemaIterator != OutputSchemasByOutputIndex.end(),
@@ -259,24 +235,6 @@ private:
                 << outputSchemas.size() << " (" << JoinSeq(", ", outputSchemas) << ")");
 
             auto outputSchema = outputStreamInfos.begin()->OutputSchema;
-
-            if (InjectInputMessageId) {
-                std::optional<ui32> injectedInputMessageIdColumnIndex;
-
-                for (const auto& [index, column] : Enumerate(outputSchema->Columns())) {
-                    if (column.Name() == "$input_message_id") {
-                        injectedInputMessageIdColumnIndex = index;
-                        break;
-                    }
-                }
-
-                MKQL_ENSURE(
-                    injectedInputMessageIdColumnIndex,
-                    "$input_message_id is not present in table schema");
-
-                OutputInjectedInputMessageIdColumnIndexByOutputIndex.emplace(
-                    outputIndex, *injectedInputMessageIdColumnIndex);
-            }
 
             OutputSchemasByOutputIndex.emplace(outputIndex, outputSchema);
         }
@@ -364,9 +322,7 @@ private:
     NYT::NTableClient::TTableSchemaPtr InputSchema;
     THashMap<ui32, TVector<TOutputStreamInfo>> OutputStreamInfosByOutputIndex;
     THashMap<ui32, NYT::NTableClient::TTableSchemaPtr> OutputSchemasByOutputIndex;
-    THashMap<ui32, ui32> OutputInjectedInputMessageIdColumnIndexByOutputIndex;
     EInputMode InputMode;
-    bool InjectInputMessageId;
 
     NYT::NFlow::IPayloadConverterCachePtr ConverterCache;
 
@@ -414,7 +370,6 @@ THolder<IMapComputationGraphWithCodecs> CreateMapComputationGraphWithCodecs(
     TLangVersion langVersion,
     TString optLLVM,
     NYql::TRuntimeSettings::TConstPtr runtimeSettings,
-    bool injectInputMessageId,
     NYT::NProfiling::TProfiler profiler,
     NYT::NFlow::IPayloadConverterCachePtr converterCache,
     TComputationGraphResources resources)
@@ -428,7 +383,6 @@ THolder<IMapComputationGraphWithCodecs> CreateMapComputationGraphWithCodecs(
         langVersion,
         std::move(optLLVM),
         std::move(runtimeSettings),
-        injectInputMessageId,
         std::move(profiler),
         std::move(converterCache),
         std::move(resources));
