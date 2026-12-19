@@ -52,8 +52,8 @@ public:
         auto* queryContext = GetQueryContext(context);
 
         auto timerGuard = queryContext->CreateStatisticsTimerGuard(
-            SlashedStatisticPath(
-                Format("/%v_database/get_tables_iterator", AsciiStringToLower(getDatabaseName()))).ValueOrThrow());
+            ParseSlashedStatisticPath(
+                Format("/%v_database/get_tables_iterator", AsciiStringToLower(getDatabaseName()))));
 
         DB::Tables resultingTargets;
 

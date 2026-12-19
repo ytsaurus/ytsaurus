@@ -134,8 +134,8 @@ void TYtDatabaseBase::dropTable(DB::ContextPtr context, const String& name, bool
 {
     auto* queryContext = GetQueryContext(context);
     auto timerGuard = queryContext->CreateStatisticsTimerGuard(
-        SlashedStatisticPath(
-            Format("/%v_database/drop_table", AsciiStringToLower(getDatabaseName()))).ValueOrThrow());
+        ParseSlashedStatisticPath(
+            Format("/%v_database/drop_table", AsciiStringToLower(getDatabaseName()))));
 
     #ifndef NDEBUG
     if (auto breakpointFilename = queryContext->SessionSettings->Testing->DropTableBreakpoint) {
@@ -191,8 +191,8 @@ void TYtDatabaseBase::renameTable(
 
     auto* queryContext = GetQueryContext(context);
     auto timerGuard = queryContext->CreateStatisticsTimerGuard(
-        SlashedStatisticPath(
-            Format("/%v_database/rename_table", AsciiStringToLower(getDatabaseName()))).ValueOrThrow());
+        ParseSlashedStatisticPath(
+            Format("/%v_database/rename_table", AsciiStringToLower(getDatabaseName()))));
 
     auto client = queryContext->Client();
     TYPath srcPath = getTableDataPath(name);
@@ -375,8 +375,8 @@ DB::StoragePtr TYtDatabaseBase::DoGetTable(
 DB::StoragePtr TYtDatabaseBase::DoGetYTTable(DB::ContextPtr context, TQueryContext* queryContext, const DB::StorageID& storageId) const
 {
     auto timerGuard = queryContext->CreateStatisticsTimerGuard(
-        SlashedStatisticPath(
-            Format("/%v_database/do_get_yt_table", AsciiStringToLower(storageId.database_name))).ValueOrThrow());
+        ParseSlashedStatisticPath(
+            Format("/%v_database/do_get_yt_table", AsciiStringToLower(storageId.database_name))));
 
     TRichYPath path;
     try {

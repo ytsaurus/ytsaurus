@@ -855,7 +855,7 @@ void TJobProxy::EnableRpcProxyInJobProxy(int rpcProxyWorkerThreadPoolSize, bool 
     ApiServiceThreadPool_ = CreateThreadPool(rpcProxyWorkerThreadPoolSize, "RpcProxy");
     auto apiInvoker = ApiServiceThreadPool_->GetInvoker();
 
-    auto signatureGenerator = New<TProxySignatureGenerator>(*SupervisorProxy_, JobId_);
+    auto signatureGenerator = CreateProxySignatureGenerator(*SupervisorProxy_, JobId_);
     connection->SetSignatureGenerator(std::move(signatureGenerator));
 
     auto rootClient = connection->CreateNativeClient(NNative::TClientOptions::FromUser(NSecurityClient::RootUserName));
@@ -894,7 +894,7 @@ void TJobProxy::EnableRpcProxyInJobProxy(int rpcProxyWorkerThreadPoolSize, bool 
         NYT::NBus::NTcp::TDispatcher::Get()->GetXferPoller(),
         rootClient);
 
-    auto signatureValidator = New<TProxySignatureValidator>(*SupervisorProxy_, JobId_);
+    auto signatureValidator = CreateProxySignatureValidator(*SupervisorProxy_, JobId_);
 
     auto apiService = CreateApiService(
         Config_->JobProxyApiServiceStatic,
