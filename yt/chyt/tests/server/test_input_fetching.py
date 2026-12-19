@@ -2133,6 +2133,15 @@ class TestInputFetchingYPath(ClickHouseTestBase):
                     check_simple(upper_limit, lower_limit)
 
     @authors("buyval01")
+    def test_ypath_unsigned_bounds_for_signed_key(self):
+        self._create_table()
+
+        table_path = "<ranges=[{lower_limit={key=[3u]};upper_limit={key=[4u]}}]>//tmp/t"
+        with Clique(1) as clique:
+            rows = clique.make_query(f"select * from concatYtTables('{table_path}') order by (ki, ks)")
+        assert rows == [{"ki": 3, "ks": ks, "v": f"3{ks}"} for ks in ("abc", "def", "ghi")]
+
+    @authors("buyval01")
     @pytest.mark.parametrize("dynamic_ranges", [False, True], ids=["explicit", "dynamic"])
     def test_ypath_group_by_unordered_ranges(self, dynamic_ranges):
         self._create_table()
