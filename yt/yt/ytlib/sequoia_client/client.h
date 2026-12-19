@@ -59,7 +59,7 @@ struct ISequoiaClient
         const NApi::TTransactionStartOptions& options = {},
         const TSequoiaTransactionOptions& sequoiaTransactionOptions = {}) = 0;
 
-    virtual const NApi::NNative::IClientPtr& GetAuthenticatedLocalClient() const = 0;
+    virtual NApi::NNative::IClientPtr GetAuthenticatedLocalClient() const = 0;
     virtual NRpc::TAuthenticationIdentity GetAuthenticationIdentity() const = 0;
 
     virtual const NLogging::TLogger& GetLogger() const = 0;

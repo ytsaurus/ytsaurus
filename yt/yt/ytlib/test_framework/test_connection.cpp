@@ -6,6 +6,8 @@
 #include <yt/yt/ytlib/chunk_client/public.h>
 #include <yt/yt/ytlib/chunk_client/medium_directory.h>
 
+#include <yt/yt/ytlib/sequoia_client/connection.h>
+
 #include <yt/yt/core/misc/error.h>
 
 namespace NYT {
@@ -37,6 +39,9 @@ TTestConnection::TTestConnection(
     , TabletBalancerChannel_(ChannelFactory_->CreateChannel("tablet_balancer_channel"))
     , CypressProxyChannel_(ChannelFactory_->CreateChannel("cypress_proxy_channel"))
     , MediumDirectory_(New<NChunkClient::TMediumDirectory>())
+    , SequoiaConnection_(NSequoiaClient::CreateSequoiaConnection(
+        DynamicConfig_->SequoiaConnection,
+        MakeWeak(this)))
 { }
 
 const NApi::NNative::TConnectionStaticConfigPtr& TTestConnection::GetStaticConfig() const
@@ -71,7 +76,7 @@ bool TTestConnection::IsSequoiaConfigured()
 
 const NSequoiaClient::ISequoiaConnectionPtr& TTestConnection::GetSequoiaConnection()
 {
-    YT_UNIMPLEMENTED();
+    return SequoiaConnection_;
 }
 
 const NRpc::IChannelFactoryPtr& TTestConnection::GetChannelFactory()
