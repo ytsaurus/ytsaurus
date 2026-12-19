@@ -52,6 +52,8 @@ struct TTableSourceParameters
 
     EPlannedTimestampOverride PlannedTimestampOverride = EPlannedTimestampOverride::Disabled;
 
+    std::optional<std::string> TableMetaColumn;
+
     // Ignore symlinks, so they do not process and count.
     bool IgnoreSymlinks = false;
 

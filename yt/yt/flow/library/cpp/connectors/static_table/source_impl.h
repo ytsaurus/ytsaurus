@@ -79,7 +79,8 @@ public:
         const TSharedRange<NTableClient::TUnversionedRow>& unversionedRowRange,
         const NTableClient::TNameTablePtr& nameTable,
         const std::vector<NTableClient::EValueType>& wireTypes,
-        const THashMap<int, NComplexTypes::TYsonServerToClientConverter>& anyConverters);
+        const THashMap<int, NComplexTypes::TYsonServerToClientConverter>& anyConverters,
+        const std::optional<std::string>& tableMetaColumn = std::nullopt);
 
     // Converts a cell to an Any cell using the provided converter.
     // If |converter| is non-null: calls the |converter| to produce named-format YSON in |ysonBuffer|.

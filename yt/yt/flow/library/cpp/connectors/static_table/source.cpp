@@ -24,6 +24,7 @@
 
 #include <yt/yt/core/yson/writer.h>
 
+#include <yt/yt/core/ytree/fluent.h>
 #include <yt/yt/core/ytree/yson_struct.h>
 
 #include <yt/yt/client/transaction_client/helpers.h>
@@ -320,7 +321,8 @@ std::pair<NTableClient::TTableSchemaPtr, std::vector<int>> TSource::GetSchemaAnd
     const TSharedRange<TUnversionedRow>& unversionedRowRange,
     const NTableClient::TNameTablePtr& nameTable,
     const std::vector<EValueType>& wireTypes,
-    const THashMap<int, NComplexTypes::TYsonServerToClientConverter>& anyConverters)
+    const THashMap<int, NComplexTypes::TYsonServerToClientConverter>& anyConverters,
+    const std::optional<std::string>& tableMetaColumn)
 {
     std::vector<int> idToColumnIndex(nameTable->GetSize());
     // observedTypes tracks the most specific type seen for each column:
@@ -377,6 +379,12 @@ std::pair<NTableClient::TTableSchemaPtr, std::vector<int>> TSource::GetSchemaAnd
     }
 
     columns.push_back(TColumnSchema(SequenceNumberColumnName, EValueType::Int64));
+    if (tableMetaColumn) {
+        THROW_ERROR_EXCEPTION_IF(*tableMetaColumn == SequenceNumberColumnName || nameTable->FindId(*tableMetaColumn),
+            "Table metadata column %Qv is already present in the source schema",
+            *tableMetaColumn);
+        columns.emplace_back(*tableMetaColumn, EValueType::Any);
+    }
     return {New<NTableClient::TTableSchema>(columns), idToColumnIndex};
 }
 
@@ -584,8 +592,31 @@ TFuture<std::vector<TSource::TRecord>> TSource::DoReadNextBatch(const TMessageBa
     std::vector<EValueType> wireTypes(nameTable->GetSize(), EValueType::Min);
     const auto anyConverters = InferTableSchema(nameTable, reader->GetTableSchema(), wireTypes);
 
-    const auto [payloadSchema, idToColumnIndex] = GetSchemaAndMappingIndex(unversionedRowRange, nameTable, wireTypes, anyConverters);
+    const auto& tableMetaColumn = GetParameters()->TableMetaColumn;
+    const auto [payloadSchema, idToColumnIndex] = GetSchemaAndMappingIndex(
+        unversionedRowRange,
+        nameTable,
+        wireTypes,
+        anyConverters,
+        tableMetaColumn);
     const int sequenceNumberId = payloadSchema->GetColumnIndexOrThrow(SequenceNumberColumnName);
+
+    std::optional<int> tableMetaId;
+    TYsonString tableMeta;
+    if (tableMetaColumn) {
+        tableMetaId = payloadSchema->GetColumnIndexOrThrow(*tableMetaColumn);
+        const auto& table = dynamicSourcePartitionSpec->Table;
+        // clang-format off
+        tableMeta = BuildYsonStringFluently()
+            .BeginMap()
+                .Item("cluster").Value(*table.GetCluster())
+                .Item("table_path").Value(table.Attributes().Find<TYPath>("original_path").value_or(table.GetPath()))
+                .Item("system_timestamp").Value(dynamicSourcePartitionSpec->SystemTimestamp.Underlying())
+                .Item("event_timestamp").Value(dynamicSourcePartitionSpec->EventTimestamp.Underlying())
+            .EndMap();
+        // clang-format on
+    }
+    const auto tableMetaSize = tableMeta ? tableMeta.AsStringBuf().size() : 0;
 
     std::vector<TRecord> records;
     records.reserve(unversionedRowRange.size());
@@ -597,7 +628,7 @@ TFuture<std::vector<TSource::TRecord>> TSource::DoReadNextBatch(const TMessageBa
         std::vector<TString> ysonBuffers(row.GetCount());
         std::vector<TUnversionedValue> adjustedCells;
         adjustedCells.reserve(row.GetCount());
-        size_t stringDataSize = 0;
+        size_t stringDataSize = tableMetaSize;
         for (ui32 i = 0; i < row.GetCount(); ++i) {
             const auto& cell = row[i];
             auto adjustedCell = anyConverters.contains(cell.Id)
@@ -628,6 +659,9 @@ TFuture<std::vector<TSource::TRecord>> TSource::DoReadNextBatch(const TMessageBa
                     payloadRow[cell.Id] = cell;
                 }
                 payloadRow[sequenceNumberId] = MakeUnversionedInt64Value(rowOffset, sequenceNumberId);
+                if (tableMetaId) {
+                    payloadRow[*tableMetaId] = MakeUnversionedAnyValue(tableMeta.AsStringBuf(), *tableMetaId);
+                }
             }));
 
         TRecord record = {

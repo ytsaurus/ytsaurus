@@ -23,6 +23,8 @@ The time the table became available, taken from the `creation_time` attribute by
 || `planned_timestamp_override` | **Type**: [NYT::NFlow::NStaticTableConnector::EPlannedTimestampOverride](./all_yson_structs#NYT_NFlow_NStaticTableConnector_EPlannedTimestampOverride)
 **Default value**: `disabled`
 Which input message timestamps and corresponding watermarks follow the row read schedule. ||
+|| `table_meta_column` | **Type**: `std::optional<std::string>`
+Name of the optional `any` column containing a YSON map with `cluster`, `table_path`, `system_timestamp`, and `event_timestamp`. Both timestamps retain their original values in all `planned_timestamp_override` modes. By default, the source omits this column. ||
 || `ignore_symlinks` | **Type**: `bool`
 **Default value**: `false`
 A flag that allows ignoring symlinks inside the table folder. ||

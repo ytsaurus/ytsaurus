@@ -58,6 +58,9 @@ void TTableSourceParameters::Register(TRegistrar registrar)
     registrar.Parameter("planned_timestamp_override", &TThis::PlannedTimestampOverride)
         .Default(EPlannedTimestampOverride::Disabled);
 
+    registrar.Parameter("table_meta_column", &TThis::TableMetaColumn)
+        .Default();
+
     registrar.Parameter("ignore_symlinks", &TThis::IgnoreSymlinks)
         .Default(false);
 
@@ -76,6 +79,12 @@ void TTableSourceParameters::Register(TRegistrar registrar)
     });
 
     registrar.Postprocessor([] (TThis* spec) {
+        if (spec->TableMetaColumn) {
+            THROW_ERROR_EXCEPTION_IF(spec->TableMetaColumn->empty(), "Table metadata column name must not be empty");
+            THROW_ERROR_EXCEPTION_IF(spec->TableMetaColumn == spec->WriteTimeColumn,
+                "Table metadata and write time columns must have different names");
+        }
+
         if (spec->Tables.has_value()) {
             THROW_ERROR_EXCEPTION_IF(spec->TablesPath.has_value(), "`TablesPath` cannot be set with `Tables`");
             for (const auto& table : *spec->Tables) {

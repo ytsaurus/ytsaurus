@@ -24,6 +24,23 @@ Table attributes determine the table order in every mode. The `idle_watermark_de
 
 Plans survive restarts and rate changes. Switching replicas or rereading starts a new plan at the current time. Changing the mode after stopping also affects the unfinished table. Planned timestamps may be in the future. Messages with timestamps below an already published watermark are late.
 
+### Table metadata {#table-meta}
+
+To include table metadata in each row, set `table_meta_column = "table_meta"` in the static source spec. By default, the source omits this column. Choose a name that differs from all table column names, `$sequence_number`, and the value of `write_time_column`.
+
+In this example, the `table_meta` column of type `any` contains a YSON map with the cluster name, table path, and two timestamps.
+
+```yson
+{
+    cluster = "primary";
+    table_path = "//home/data/snapshot";
+    system_timestamp = 1704067500u;
+    event_timestamp = 1704067200u;
+}
+```
+
+The source reads `system_timestamp` and `event_timestamp` from the table attributes specified by `system_timestamp_locator` and `event_timestamp_locator`. Both values are Unix timestamps in seconds (`uint64`). The `planned_timestamp_override` setting has no effect on them.
+
 ### Source settings
 
 Source class: `NYT::NFlow::NStaticTableConnector::TSource`.

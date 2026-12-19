@@ -23,6 +23,8 @@
 || `planned_timestamp_override` | **Тип**: [NYT::NFlow::NStaticTableConnector::EPlannedTimestampOverride](./all_yson_structs#NYT_NFlow_NStaticTableConnector_EPlannedTimestampOverride)
 **Значение по умолчанию**: `disabled`
 Какие метки времени входного сообщения и соответствующие им ватермарки определяет план чтения строк. ||
+|| `table_meta_column` | **Тип**: `std::optional<std::string>`
+Имя колонки типа `any` с метаданными таблицы в формате YSON. Поля `cluster`, `table_path`, `system_timestamp` и `event_timestamp` сохраняют исходные значения при любом `planned_timestamp_override`. По умолчанию колонка отсутствует. ||
 || `ignore_symlinks` | **Тип**: `bool`
 **Значение по умолчанию**: `false`
 Флаг, который позволяет игнорировать симлинки внутри папки с таблицами. ||
