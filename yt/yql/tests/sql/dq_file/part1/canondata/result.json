@@ -426,6 +426,13 @@
             "uri": "https://{canondata_backend}/1781765/4e434b8f53de2ccd229245c77552f3a4e8200f55/resource.tar.gz#test.test_optimizers-YQLOVERYT-152-default.txt-Plan_/plan.txt"
         }
     ],
+    "test.TestDqFile_optimizers-ifpresent_multiusage-disabled.test[Plan]": [
+        {
+            "checksum": "7ea7129bb729c5e5ecfb73b0b1e700e7",
+            "size": 4339,
+            "uri": "https://{canondata_backend}/1942525/7e48adc66f27c2fd75448a82282fdf63862b0caa/resource.tar.gz#test.TestDqFile_optimizers-ifpresent_multiusage-disabled.test_Plan_/plan.txt"
+        }
+    ],
     "test.TestDqFile_optimizers-test_fuse_map_take-default.txt.test[Plan]": [
         {
             "checksum": "89b04e7018618577ca47c92fad804f84",
