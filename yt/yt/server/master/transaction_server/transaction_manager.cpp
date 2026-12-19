@@ -878,7 +878,7 @@ public:
             auto parentType = TypeFromId(parent->GetId());
 
             if (IsSystemTransactionType(transactionObjectType) && !IsSystemTransactionType(parentType)) {
-                THROW_ERROR_EXCEPTION("Cannot create a system transaction nested inside of non-system parent")
+                THROW_ERROR_EXCEPTION("Cannot nest a system transaction under a non-system transaction")
                     .With("ParentId", parent->GetId())
                     .With("ParentType", parentType)
                     .With("RequestedChildType", transactionObjectType)
@@ -886,7 +886,7 @@ public:
             }
 
             if (!IsSystemTransactionType(transactionObjectType) && IsSystemTransactionType(parentType)) {
-                THROW_ERROR_EXCEPTION("Cannot create a non-system transaction nested inside of system parent")
+                THROW_ERROR_EXCEPTION("Cannot nest a non-system transaction under a system transaction")
                     .With("ParentId", parent->GetId())
                     .With("ParentType", parentType)
                     .With("RequestedChildType", transactionObjectType)
