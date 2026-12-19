@@ -421,7 +421,8 @@ private:
 
     ::NThreading::TThreadLocalValue<
         NQueryClient::TQueryEvaluationContextPtr,
-        ::NThreading::EThreadLocalImpl::StdThreadLocal> PerThreadContexts_;
+        ::NThreading::EThreadLocalImpl::StdThreadLocal
+    > PerThreadContexts_;
 
     TProfiledExpression PrepareCodegen(std::string source) const
     {

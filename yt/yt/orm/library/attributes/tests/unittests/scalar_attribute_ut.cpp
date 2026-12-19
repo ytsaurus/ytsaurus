@@ -1334,7 +1334,7 @@ TEST(TScalarAttributeEqualityTest, MessageVectorIndexComparesSelectedElement)
         const TMessages& Lhs;
         const TMessages& Rhs;
         TStringBuf Path;
-        bool Expected;
+        bool Expected = false;
         TComparisonOptions Options;
     };
     std::array cases = {
