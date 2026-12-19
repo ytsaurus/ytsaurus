@@ -296,7 +296,9 @@ TError TSchedulerConnector::DoSendHeartbeat()
         TimeBetweenAcknowledgedHeartbeatsCounter_);
 
     const auto& rsp = rspOrError.Value();
-    bool operationSuccessful = !rsp->scheduling_skipped();
+    // Keep reporting resource changes while allocations wait. Older schedulers omit the reason.
+    auto skipReason = NYT::FromProto<ESchedulingSkipReason>(rsp->scheduling_skipped_reason());
+    bool operationSuccessful = !rsp->scheduling_skipped() || skipReason == ESchedulingSkipReason::WaitingAllocations;
     if (operationSuccessful) {
         profileInterval(
             HeartbeatInfo_.LastFullyProcessedHeartbeatTime,
@@ -305,6 +307,7 @@ TError TSchedulerConnector::DoSendHeartbeat()
     } else {
         auto [minBackoff, maxBackoff] = HeartbeatExecutor_->GetBackoffInterval();
         YT_TLOG_DEBUG("Failed to report heartbeat to scheduler because scheduling was skipped")
+            .With("SchedulingSkipReason", skipReason)
             .WithFormat("BackoffTime", "[%v, %v]", minBackoff, maxBackoff);
         HeartbeatInfo_.LastThrottledHeartbeatTime = TInstant::Now();
     }

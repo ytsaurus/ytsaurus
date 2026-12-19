@@ -208,7 +208,9 @@ Artifacts are placed into the sandbox via `IUserSlot`: symlinks (`MakeLink`), co
 - **Request** (prepared by `IJobController::PrepareSchedulerHeartbeatRequest`): current allocation states, resource usage, finished allocations, min spare resources hint.
 - **Response** (processed by `IJobController::ProcessSchedulerHeartbeatResponse`): new allocations to start, allocations to abort/preempt, registered controller_agent descriptors.
 
-Out-of-band heartbeats are triggered immediately when: resources are acquired/released, an allocation finishes, or the scheduler explicitly requests one.
+Waiting allocations can prevent new assignments while the node continues to report resources at the regular heartbeat interval. The connector treats a skipped scheduling round as a successful heartbeat only for `WaitingAllocations`. Throttling, an unknown or missing skip reason, and RPC failures trigger backoff.
+
+Resource changes can trigger an out-of-band heartbeat when there are no pending resource holders and the node has enough spare resources. Finishing an allocation also requests an out-of-band heartbeat. The executor suppresses out-of-band requests during backoff.
 
 **Preemption**: the scheduler sends a preemption command with a timeout and reason. `TAllocation::Preempt()` calls `TJob::Interrupt()` which forwards to job_proxy via `IJobProbe::Interrupt()`. If the job doesn't finish within the timeout, it is forcefully aborted.
 
