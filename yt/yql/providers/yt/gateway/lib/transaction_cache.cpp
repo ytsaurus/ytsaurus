@@ -184,7 +184,8 @@ void TTransactionCache::TEntry::UpdateColumnarStat(NYT::TRichYPath ytPath, ui64 
     auto guard = Guard(Lock_);
     auto& cacheEntry = StatisticsCache[cacheKey];
     if (extended) {
-        cacheEntry.ExtendedStatColumns.clear();
+        // Different column sets share a cache entry. Keep previously loaded
+        // columns so repeated reads of the same table can all hit the cache.
         std::copy(columns.begin(), columns.end(), std::inserter(cacheEntry.ExtendedStatColumns, cacheEntry.ExtendedStatColumns.end()));
     }
     cacheEntry.ColumnarStat.LegacyChunksDataWeight = size;
