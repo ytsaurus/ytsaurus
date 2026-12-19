@@ -76,6 +76,9 @@ void ValidateUserDefinedEntityId(TStringBuf entityKind, TStringBuf id)
 
 namespace {
 
+constexpr TStringBuf SimpleExternalStateManagerClassName =
+    "NYT::NFlow::TSimpleExternalStateManager";
+
 template <class TMap>
 void ValidateDeclarationIds(TStringBuf entityKind, const TMap& declarations)
 {
@@ -374,7 +377,7 @@ void TExternalStateManagerSpec::Register(TRegistrar registrar)
 {
     registrar.Parameter("external_state_manager_class_name", &TThis::ExternalStateManagerClassName)
         .Alias("class_name")
-        .Default("NYT::NFlow::TSimpleExternalStateManager");
+        .Default(std::string(SimpleExternalStateManagerClassName));
     registrar.Parameter("auto_preload", &TThis::AutoPreload)
         .Default(true);
     registrar.Parameter("parameters", &TThis::Parameters)
@@ -2085,6 +2088,22 @@ void ValidatePipelineSpec(const TPipelineSpecPtr& spec, const std::optional<std:
             };
             for (const auto& name : GetKeys(computationSpec->ExternalStateManagers)) {
                 validateExternalStateKey("external_state_managers", name);
+                const auto& manager =
+                    GetOrCrash(computationSpec->ExternalStateManagers, name);
+                TStringBuf className = manager->ExternalStateManagerClassName;
+                if (className == SimpleExternalStateManagerClassName) {
+                    auto evaluation =
+                        BuildGroupByEvaluationSchema(computationSpec->GroupBySchema);
+
+                    if (!evaluation.MessageMetaColumnIndices.empty()) {
+                        constexpr TStringBuf ErrorFormat =
+                            "Simple external state manager %Qv does not support virtual "
+                            "message metadata in \"group_by_schema\" expressions";
+
+                        THROW_ERROR_EXCEPTION(ErrorFormat,
+                            name);
+                    }
+                }
             }
             for (const auto& [name, joinerSpec] : computationSpec->ExternalStateJoiners) {
                 validateExternalStateKey("external_state_joiners", name);

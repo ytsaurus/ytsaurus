@@ -405,7 +405,6 @@ public:
             UnknownLangVersion,
             OptLLVM_,
             MakeRuntimeSettings(),
-            /*injectInputMessageId*/ false,
             /*profiler*/ {},
             /*converterCache*/ nullptr,
             std::move(resources));

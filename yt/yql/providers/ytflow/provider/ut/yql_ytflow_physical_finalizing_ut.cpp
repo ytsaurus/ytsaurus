@@ -122,26 +122,6 @@ TEST(TYtflowPhysicalFinalizing, DoesNotFuseSourceMapsWithDifferentWorlds)
     ASSERT_EQ(2, setup.CountSourceMaps(root));
 }
 
-TEST(TYtflowPhysicalFinalizing, FusesAndPropagatesInjectInputMessageIdSetting)
-{
-    TPhysicalFinalizingSetup setup;
-    auto readWrap = setup.MakeReadWrap();
-    auto world = setup.MakeSync({setup.NewWorld()});
-    auto first = setup.MakeSourceMap(readWrap, world, setup.MakeSettings());
-    auto second = setup.MakeSourceMap(readWrap, world, setup.MakeSettings(INJECT_INPUT_MESSAGE_ID_SETTING));
-    auto root = setup.MakeRoot({
-        setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(first)),
-        setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(second)),
-    });
-
-    setup.Transform(root);
-
-    ASSERT_EQ(1, setup.CountSourceMaps(root));
-    ASSERT_TRUE(GetSetting(
-        setup.GetSourceMap(root).Settings().Ref(),
-        INJECT_INPUT_MESSAGE_ID_SETTING));
-}
-
 TEST(TYtflowPhysicalFinalizing, FusesSourceMapsWithFusionCompatibleSettings)
 {
     for (const auto setting : SOURCE_MAP_FUSION_COMPATIBLE_SETTINGS) {
@@ -190,34 +170,7 @@ TEST(TYtflowPhysicalFinalizing, FusesMapsWithMultipleOutputs)
     AssertFusedSourceMap(setup, root, {0, 1, 2, 3, 4}, {0, 1});
 }
 
-TEST(TYtflowPhysicalFinalizing, InjectsInputMessageIdSettingIntoEveryExtendInputOperation)
-{
-    TPhysicalFinalizingSetup setup;
-    auto world = setup.MakeSync({setup.NewWorld()});
-    auto root = setup.MakeRoot({
-        setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(setup.MakeExtend({
-            setup.MakeOutput(setup.MakeSourceMap(
-                setup.MakeReadWrap(),
-                world,
-                setup.MakeSettings())),
-            setup.MakeOutput(setup.MakeSourceMap(
-                setup.MakeReadWrap(),
-                world,
-                setup.MakeSettings()))
-        }, world))),
-    });
-
-    setup.Transform(root);
-
-    for (auto source : setup.GetExtend(root).Sources()) {
-        auto producer = source.Cast<TYtflowOutput>().Operation().Cast<TYtflowMapBase>();
-        ASSERT_TRUE(GetSetting(
-            producer.Settings().Ref(),
-            INJECT_INPUT_MESSAGE_ID_SETTING));
-    }
-}
-
-TEST(TYtflowPhysicalFinalizing, InjectsInputMessageIdForSelectedExtendImplementations)
+TEST(TYtflowPhysicalFinalizing, KeepsShuffleLocalToSelectedExtendImplementation)
 {
     for (const bool hasNonDeterministicFunctions : {false, true}) {
         TPhysicalFinalizingWithSelectionSetup setup;
@@ -250,11 +203,14 @@ TEST(TYtflowPhysicalFinalizing, InjectsInputMessageIdForSelectedExtendImplementa
         ASSERT_TRUE(GetSetting(
             transformedImplementation.Settings().Ref(),
             EXTEND_SETTING));
+        EXPECT_TRUE(HasSetting(
+            transformedImplementation.Settings().Ref(),
+            SHUFFLE_BY_MESSAGE_ID_SETTING));
         for (auto source : transformedImplementation.Sources()) {
             auto producer = source.Cast<TYtflowOutput>().Operation().Cast<TYtflowMapBase>();
-            ASSERT_TRUE(GetSetting(
+            EXPECT_FALSE(HasSetting(
                 producer.Settings().Ref(),
-                INJECT_INPUT_MESSAGE_ID_SETTING));
+                SHUFFLE_BY_MESSAGE_ID_SETTING));
         }
     }
 }

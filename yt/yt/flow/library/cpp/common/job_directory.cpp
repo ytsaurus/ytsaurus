@@ -61,13 +61,7 @@ std::optional<TKey> TJobDirectorySnapshot::ComputeMessageKey(
         return std::nullopt;
     }
 
-    auto key = ConvertPayloadToNewSchema(
-        message.Payload,
-        message.PayloadSchema,
-        it->second,
-        ConverterCache_);
-
-    return TKey(std::move(key).Underlying());
+    return ConverterCache_->ComputeGroupingKey(message, it->second);
 }
 
 const TMessageRoute* TJobDirectorySnapshot::FindRouteByKey(const TComputationId& computationId, const TKey& key) const

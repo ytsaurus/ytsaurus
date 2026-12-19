@@ -22,6 +22,8 @@ A schema for grouping all input streams. It is a dynamic table schema. Schema pr
 
 * Does not contain any ordering rules.
 * Can contain computed fields.
+* Computed field expressions can reference these virtual message metadata columns: `[$message_id]` and `[$stream_id]` (`string`), and `[$system_timestamp]`, `[$event_timestamp]`, and `[$alignment_timestamp]` (`uint64`). These names are reserved for use in expressions and cannot be declared as columns.
+* Computations that use the simple external state manager cannot reference virtual message metadata in grouping expressions.
 * Must be empty only for `SourceComputation`.
 * For other `Computation` instances, the first column must be of type `uint64`. It is recommended that this column be a computed hash of the other columns (for example, `farm_hash`). Note that using the modulo operator `%` and `bigb_hash` in `expression` is prohibited. ||
 || `experimental_enable_non_uint_key` | **Type**: `std::optional<bool>`

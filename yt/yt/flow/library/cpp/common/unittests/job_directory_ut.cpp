@@ -255,6 +255,45 @@ TEST(TJobDirectoryTest, ComputeMessageKeyPinsGroupBySchema)
     EXPECT_FALSE(newSnapshot->ComputeMessageKey("unknown", message));
 }
 
+TEST(TJobDirectoryTest, ComputeMessageKeyWithAlignmentTimestamp)
+{
+    auto sourceSchema = ConvertTo<TTableSchemaPtr>(TYsonString(TStringBuf(R""""(
+        [
+            {name="value"; type="string";};
+        ]
+    )"""")));
+
+    auto keySchema = ConvertTo<TTableSchemaPtr>(TYsonString(TStringBuf(R"""(
+        [
+            {
+                name="alignment_timestamp";
+                type="uint64";
+                required=%true;
+                expression="[$alignment_timestamp]";
+                sort_order="ascending";
+            };
+        ]
+    )""")));
+
+    TMessageBuilder builder("stream", sourceSchema);
+    builder.Payload().SetValue(MakeUnversionedStringValue("payload", 0));
+    builder.SetMessageId(TMessageId("message-id"));
+    builder.SetSystemTimestamp(TSystemTimestamp(1708958154));
+    builder.SetEventTimestamp(TSystemTimestamp(1708958155));
+    builder.SetAlignmentTimestamp(TSystemTimestamp(1708958156));
+    const auto message = builder.Finish();
+
+    auto jobDirectory = CreateJobDirectory(MakeConverterCache(), NLogging::TLogger());
+    jobDirectory->Reconfigure(
+        MakeFlowState()->ExecutionSpec->Layout,
+        MakePipelineSpec({{"cid", keySchema}}));
+
+    auto key = jobDirectory->GetSnapshot()->ComputeMessageKey("cid", message);
+
+    ASSERT_TRUE(key);
+    EXPECT_EQ(*key, MakeKey(ui64(1708958156)));
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace

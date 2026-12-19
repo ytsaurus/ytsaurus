@@ -156,13 +156,7 @@ TKey TComputationStreamSpecStorage::ComputeKey(const TMessage& message) const
 {
     YT_VERIFY(ConverterCache_);
 
-    auto key = ConvertPayloadToNewSchema(
-        message.Payload,
-        message.PayloadSchema,
-        GroupBySchema_,
-        ConverterCache_);
-
-    return TKey(std::move(key).Underlying());
+    return ConverterCache_->ComputeGroupingKey(message, GroupBySchema_);
 }
 
 TStreamSpecsPtr TComputationStreamSpecStorage::GetStreamSpecs() const

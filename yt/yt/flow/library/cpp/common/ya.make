@@ -30,6 +30,7 @@ SRCS(
     lag.cpp
     message_batch.cpp
     message_batcher.cpp
+    message_meta_columns.cpp
     message_migration.cpp
     message.cpp
     output_collector.cpp

@@ -768,11 +768,14 @@ select * from `{input_table_path}`;
 
     @authors("ngc224")
     @pytest.mark.timeout(180)
+    @pytest.mark.parametrize("multiply_rows", [False, True])
     @with_ytflow_default_settings(
         _FiniteStreams="false",
         _YtUseSourceWatermark="true",
     )
-    def test_hopping_aggregate_skips_late_data(self, query_tracker, yql_agent, run_query):
+    def test_hopping_aggregate_skips_late_data(
+        self, query_tracker, yql_agent, run_query, multiply_rows
+    ):
         input_table_path = self._create_yt_table(dict(
             schema=self._make_queue_schema([
                 {"name": "key", "type": "string"},
@@ -843,6 +846,29 @@ select * from `{input_table_path}`;
             },
         ]
 
+        source = f"`{input_table_path}`"
+        stream = ""
+
+        if multiply_rows:
+            stream = f"""
+$rows = SELECT
+    key,
+    ts,
+    AsList(value, value) AS copies
+FROM {source};
+
+$stream = SELECT
+    key,
+    ts,
+    value
+FROM $rows
+FLATTEN LIST BY copies AS value;
+"""
+
+            source = "$stream"
+            for row in expected_rows:
+                row["sum_values"] *= 2
+
         first_window_closed = False
 
         def output_ready(client, current_state):
@@ -875,12 +901,13 @@ select * from `{input_table_path}`;
             )
 
         run_query(f"""
+{stream}
 insert into `{output_table_path}`
 select
     HOP_START() as window_start,
     key,
     sum(value) as sum_values
-from `{input_table_path}`
+from {source}
 group by
     key,
     HOP(Datetime::FromSeconds(Unwrap(ts)), "PT2S", "PT4S", "PT0S");
