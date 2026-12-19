@@ -78,7 +78,7 @@ private:
 
     YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, Lock_);
     TFuture<IClientPtr> GroundClientFuture_;
-    std::atomic<TInstant> LastReconfigurationTime_ = {};
+    std::atomic<TInstant> LastReconfigurationTime_ = TInstant::Now();
 
     TFuture<IClientPtr> GetGroundClientFuture()
     {
