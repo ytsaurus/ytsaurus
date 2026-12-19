@@ -1338,7 +1338,7 @@ void MergePartialMessageFrom(NProtoBuf::MessageLite* message, TWireStringPart wi
     THROW_ERROR_EXCEPTION_UNLESS(
         message->MergePartialFromCodedStream(&codedInput) && codedInput.ConsumedEntireMessage(),
         NAttributes::EErrorCode::InvalidData,
-        "Could not parse message of type %v from wire representation",
+        "Could not parse message of type %Qv from wire representation",
         message->GetTypeName());
 }
 
