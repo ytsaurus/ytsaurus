@@ -191,7 +191,8 @@ protected:
         const NApi::IClientPtr& client,
         TDuration readTimeout,
         EPlannedTimestampOverride mode = EPlannedTimestampOverride::Disabled,
-        TSystemTimestamp plannedTimestamp = TSystemTimestamp(101))
+        TSystemTimestamp plannedTimestamp = TSystemTimestamp(101),
+        const std::optional<std::string>& tableMetaColumn = std::nullopt)
     {
         TRichYPath table("//table");
         table.SetCluster("test");
@@ -206,6 +207,7 @@ protected:
                 .EndList()
                 .Item("finite").Value(true)
                 .Item("planned_timestamp_override").Value(mode)
+                .OptionalItem("table_meta_column", tableMetaColumn)
             .EndMap()
             ->AsMap();
         // clang-format on
@@ -1289,6 +1291,55 @@ TEST(TStaticTableSourceTest, PlannedTimestampOverride)
     EXPECT_EQ(parse("{tables=[];planned_timestamp_override=system}"), EPlannedTimestampOverride::System);
     EXPECT_EQ(parse("{tables=[];planned_timestamp_override=both}"), EPlannedTimestampOverride::Both);
     EXPECT_THROW(parse("{tables=[];planned_timestamp_override=event}"), std::exception);
+}
+
+TEST_F(TStaticTableSourceReaderTest, TableMetaKeepsOriginalTimestamps)
+{
+    TYsonString expected;
+    for (auto mode : {EPlannedTimestampOverride::Disabled, EPlannedTimestampOverride::System, EPlannedTimestampOverride::Both}) {
+        auto client = MakeClient({MakeFuture(MakeTableReader({10, 11, 12}, OKFuture))});
+        auto source = MakeSource(client, TDuration::Minutes(1), mode, TSystemTimestamp(1000), "table_meta");
+        RunInInvoker([&] {
+            auto context = MakeDynamicContext(TDuration::Minutes(1), 0, TSystemTimestamp(1000));
+            auto spec = ConvertTo<TDynamicTableSourcePartitionSpecPtr>(context->DynamicPartitionSpec);
+            spec->Table.SetPath("#10");
+            spec->Table.Attributes().Set("original_path", TString("//dir/input"));
+            context->DynamicPartitionSpec = ConvertTo<IMapNodePtr>(spec);
+            source->Reconfigure(context);
+
+            std::vector<ISource::TMessageBatch> batches;
+            for (int attempt = 0; attempt < 3 && batches.empty(); ++attempt) {
+                batches = WaitFor(source->GetNextBatch(BatcherSettings_)).ValueOrThrow();
+            }
+            ASSERT_EQ(batches.size(), 3u);
+            for (const auto& batch : batches) {
+                auto meta = GetColumnValue<TYsonString>(batch.Messages.front(), "table_meta");
+                if (!expected) {
+                    auto node = ConvertTo<IMapNodePtr>(meta);
+                    EXPECT_EQ(node->GetChildValueOrThrow<std::string>("cluster"), "test");
+                    EXPECT_EQ(node->GetChildValueOrThrow<std::string>("table_path"), "//dir/input");
+                    EXPECT_EQ(node->GetChildValueOrThrow<ui64>("system_timestamp"), 101u);
+                    EXPECT_EQ(node->GetChildValueOrThrow<ui64>("event_timestamp"), 100u);
+                    expected = meta;
+                }
+                EXPECT_EQ(meta, expected);
+            }
+        });
+    }
+}
+
+TEST(TStaticTableSourceTest, TableMetaColumnConflicts)
+{
+    auto names = New<TNameTable>();
+    names->RegisterNameOrThrow("value");
+    for (const auto& name : {std::string("value"), SequenceNumberColumnName}) {
+        EXPECT_THROW_WITH_SUBSTRING(
+            TSource::GetSchemaAndMappingIndex({}, names, {EValueType::Int64}, {}, name),
+            "already present");
+    }
+    EXPECT_THROW_WITH_SUBSTRING(
+        ConvertTo<TTableSourceParametersPtr>(TYsonStringBuf("{tables=[];table_meta_column=meta;write_time_column=meta}")),
+        "different names");
 }
 
 TEST_F(TStaticTableSourceReaderTest, SystemOverrideKeepsTableEventTime)
