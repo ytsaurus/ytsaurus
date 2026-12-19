@@ -41,6 +41,8 @@ public:
     DEFINE_RPC_PROXY_METHOD(NTestRpc, DelayedCall);
     DEFINE_RPC_PROXY_METHOD(NTestRpc, RequireCoolFeature);
     DEFINE_RPC_PROXY_METHOD(NTestRpc, RequestBytesThrottledCall);
+    DEFINE_RPC_PROXY_METHOD(NTestRpc, StreamingReply,
+        .SetStreamingEnabled(true));
     DEFINE_RPC_PROXY_METHOD(NTestRpc, StreamingEcho,
         .SetStreamingEnabled(true));
     DEFINE_RPC_PROXY_METHOD(NTestRpc, ServerStreamsAborted,
