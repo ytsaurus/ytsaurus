@@ -1,7 +1,7 @@
 #include "scion_proxy.h"
 
-#include "node_proxy_detail.h"
 #include "scion_node.h"
+#include "scion_proxy_detail.h"
 
 #include <yt/yt/server/lib/misc/interned_attributes.h>
 
@@ -16,75 +16,75 @@ using namespace NServer;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-class TScionProxy
-    : public TSequoiaMapNodeProxy
+TScionNode* TScionProxy::GetThisImpl()
 {
-public:
-    using TSequoiaMapNodeProxy::TSequoiaMapNodeProxy;
+    return TNontemplateCypressNodeProxyBase::GetThisImpl<TScionNode>();
+}
 
-private:
-    using TBase = TSequoiaMapNodeProxy;
+void TScionProxy::ListSystemAttributes(std::vector<TAttributeDescriptor>* descriptors)
+{
+    TBase::ListSystemAttributes(descriptors);
 
-    TScionNode* GetThisImpl()
-    {
-        return TNontemplateCypressNodeProxyBase::GetThisImpl<TScionNode>();
+    descriptors->push_back(EInternedAttributeKey::RootstockId);
+}
+
+bool TScionProxy::GetBuiltinAttribute(TInternedAttributeKey key, IYsonConsumer* consumer)
+{
+    const auto* node = GetThisImpl();
+    switch (key) {
+        case EInternedAttributeKey::Type:
+            // NB: This attribute is overrided in `TSequoiaMapNodeProxy`.
+            BuildYsonFluently(consumer)
+                .Value(EObjectType::Scion);
+            return true;
+
+        case EInternedAttributeKey::RootstockId:
+            BuildYsonFluently(consumer)
+                .Value(node->GetRootstockId());
+            return true;
+
+        case EInternedAttributeKey::Acl:
+            BuildYsonFluently(consumer)
+                .Value(node->DirectAcd().Acl());
+            return true;
+
+        case EInternedAttributeKey::AnnotationPath:
+            BuildYsonFluently(consumer)
+                .Value(node->EffectiveAnnotationPath());
+            return true;
+
+        default:
+            break;
     }
 
-    void ListSystemAttributes(std::vector<TAttributeDescriptor>* descriptors) override
-    {
-        TBase::ListSystemAttributes(descriptors);
+    return TBase::GetBuiltinAttribute(key, consumer);
+}
 
-        descriptors->push_back(EInternedAttributeKey::RootstockId);
+bool TScionProxy::SetBuiltinAttribute(TInternedAttributeKey key, const TYsonString& value, bool force)
+{
+    switch (key) {
+        case EInternedAttributeKey::Acl:
+        case EInternedAttributeKey::Annotation:
+        case EInternedAttributeKey::InheritAcl:
+        case EInternedAttributeKey::Owner:
+            THROW_ERROR_EXCEPTION("Setting %Qv to scion is not allowed", key.Unintern());
+
+        default:
+            break;
     }
 
-    bool GetBuiltinAttribute(TInternedAttributeKey key, IYsonConsumer* consumer) override
-    {
-        const auto* node = GetThisImpl();
-        switch (key) {
-            case EInternedAttributeKey::Type:
-                // NB: This attribute is overrided in `TSequoiaMapNodeProxy`.
-                BuildYsonFluently(consumer)
-                    .Value(EObjectType::Scion);
-                return true;
+    return TBase::SetBuiltinAttribute(key, value, force);
+}
 
-            case EInternedAttributeKey::RootstockId:
-                BuildYsonFluently(consumer)
-                    .Value(node->GetRootstockId());
-                return true;
-
-            case EInternedAttributeKey::Acl:
-                BuildYsonFluently(consumer)
-                    .Value(node->DirectAcd().Acl());
-                return true;
-
-            case EInternedAttributeKey::AnnotationPath:
-                BuildYsonFluently(consumer)
-                    .Value(node->EffectiveAnnotationPath());
-                return true;
-
-            default:
-                break;
-        }
-
-        return TBase::GetBuiltinAttribute(key, consumer);
-    }
-
-    bool SetBuiltinAttribute(TInternedAttributeKey key, const TYsonString& value, bool force) override
-    {
-        switch (key) {
-            case EInternedAttributeKey::Acl:
-            case EInternedAttributeKey::Annotation:
-            case EInternedAttributeKey::InheritAcl:
-            case EInternedAttributeKey::Owner:
-                THROW_ERROR_EXCEPTION("Setting %Qv to scion is not allowed", key.Unintern());
-
-            default:
-                break;
-        }
-
-        return TBase::SetBuiltinAttribute(key, value, force);
-    }
-};
+void TScionProxy::RemoveSelf(
+    TReqRemove* /*request*/,
+    TRspRemove* /*response*/,
+    const TCtxRemovePtr& /*context*/)
+{
+    THROW_ERROR_EXCEPTION("Scion can only be removed through the Cypress proxy")
+        .With("node_id", VersionedId_.ObjectId)
+        .With("transaction_id", VersionedId_.TransactionId);
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
