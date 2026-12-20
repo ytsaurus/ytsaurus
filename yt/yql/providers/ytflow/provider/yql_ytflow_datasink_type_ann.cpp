@@ -952,7 +952,7 @@ private:
         auto* postprocessedFramesItemType = postprocessedFramesType
             ->Cast<TStreamExprType>()->GetItemType();
 
-        if (!EnsureStructType(input->Pos(), *postprocessedFramesItemType, ctx)) {
+        if (!EnsureYtflowOutputItemType(input->Pos(), *postprocessedFramesItemType, ctx)) {
             return TStatus::Error;
         }
 

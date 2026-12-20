@@ -1,11 +1,9 @@
 #include "yql_ytflow_map_computation_graph_with_codecs.h"
 #include "yql_ytflow_computation_pattern_resource.h"
+#include "yql_ytflow_output_message_writer.h"
 #include "yql_ytflow_stream_value.h"
 #include "yql_ytflow_timing_guard.h"
 #include "yql_ytflow_utils.h"
-
-#include <library/cpp/iterator/enumerate.h>
-#include <library/cpp/yt/memory/new.h>
 
 #include <yql/essentials/minikql/computation/mkql_computation_node.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
@@ -14,18 +12,16 @@
 #include <yql/essentials/public/udf/udf_value.h>
 
 #include <yt/yql/providers/ytflow/codec/yql_ytflow_input_codec.h>
-#include <yt/yql/providers/ytflow/codec/yql_ytflow_output_codec.h>
-#include <yt/yt/client/table_client/row_buffer.h>
-#include <yt/yt/client/table_client/unversioned_row.h>
 #include <yt/yt/core/profiling/timing.h>
 #include <yt/yt/flow/library/cpp/common/schema.h>
 
 #include <util/generic/hash.h>
 #include <util/generic/string.h>
-#include <util/string/join.h>
 
 #include <util/system/guard.h>
 
+#include <optional>
+#include <utility>
 #include <vector>
 
 
@@ -45,7 +41,7 @@ public:
     TMapComputationGraphWithCodecs(
         TString lambdaFile,
         NYT::NTableClient::TTableSchemaPtr inputSchema,
-        THashMap<ui32, TVector<TOutputStreamInfo>> outputStreamInfosByOutputIndex,
+        THashMap<ui32, TOutputInfo> outputInfosByOutputIndex,
         TVector<TString> udfPaths,
         EInputMode inputMode,
         TLangVersion langVersion,
@@ -63,7 +59,6 @@ public:
             std::move(resources),
             profiler)
         , InputSchema(std::move(inputSchema))
-        , OutputStreamInfosByOutputIndex(std::move(outputStreamInfosByOutputIndex))
         , InputMode(inputMode)
         , ConverterCache(std::move(converterCache))
         , Profiler(std::move(profiler))
@@ -72,14 +67,10 @@ public:
         , FetchOutputVCpuTimeCounter(Profiler.TimeCounter("/custom/fetch_output/vcpu_time"))
         , FetchOutputCpuVCpuTimeCounter(
             FetchOutputCpuTimeCounter, FetchOutputVCpuTimeCounter, CpuToVcpuFactor)
-        , OutputCodecCpuTimeCounter(Profiler.TimeCounter("/custom/output_codec/cpu_time"))
-        , OutputCodecVCpuTimeCounter(Profiler.TimeCounter("/custom/output_codec/vcpu_time"))
-        , OutputCodecCpuVCpuTimeCounter(
-            OutputCodecCpuTimeCounter, OutputCodecVCpuTimeCounter, CpuToVcpuFactor)
     {
         auto guard = Guard(Alloc);
 
-        InitCodecs();
+        InitCodecs(std::move(outputInfosByOutputIndex));
 
         SetupProcessing();
     }
@@ -137,45 +128,7 @@ public:
             }
         }
 
-        ui32 index = 0;
-        bool isVariantOutput = static_cast<const NKikimr::NMiniKQL::TStreamType*>(OutputType)
-            ->GetItemType()
-            ->IsVariant();
-        NYql::NUdf::TUnboxedValue resultValue;
-        if (isVariantOutput) {
-            index = unboxedValue.GetVariantIndex();
-            resultValue = unboxedValue.GetVariantItem();
-        } else {
-            resultValue = unboxedValue;
-        }
-
-        NYT::NTableClient::TUnversionedRow unversionedRow;
-
-        {
-            auto outputCodecGuard = TSimpleTimingGuard(OutputCodecCpuVCpuTimeCounter);
-            unversionedRow = OutputCodecs[index]->Convert(std::move(resultValue));
-        }
-
-        NYT::NFlow::TMessage message;
-
-        message.Payload = NYT::NFlow::TPayload(
-            NYT::NFlow::TCompactUnversionedOwningRow(unversionedRow));
-
-        auto outputSchemaIterator = OutputSchemasByOutputIndex.find(index);
-        MKQL_ENSURE(outputSchemaIterator != OutputSchemasByOutputIndex.end(),
-            "Unknown output schema for output index: " << index);
-        message.PayloadSchema = outputSchemaIterator->second;
-
-        auto outputStreamInfosIterator = OutputStreamInfosByOutputIndex.find(index);
-        MKQL_ENSURE(outputStreamInfosIterator != OutputStreamInfosByOutputIndex.end(),
-            "Unknown streams for output index: " << index);
-
-        for (const auto& outputStreamInfo : outputStreamInfosIterator->second) {
-            message.StreamId = outputStreamInfo.StreamId;
-            messages.push_back(message);
-        }
-
-        RowBuffers[index]->Clear();
+        OutputMessageWriter->Write(std::move(unboxedValue), messages);
 
         return true;
     }
@@ -198,7 +151,7 @@ public:
     }
 
 private:
-    void InitCodecs() {
+    void InitCodecs(THashMap<ui32, TOutputInfo> outputInfosByOutputIndex) {
         auto inputTypeIterator = InputTypes.find(TString(YtflowInputStreamCallableName));
         MKQL_ENSURE(inputTypeIterator != InputTypes.end(),
             "Missing input type for callable: " << YtflowInputStreamCallableName);
@@ -221,65 +174,13 @@ private:
             OutputType->IsStream(),
             "Unexpected output type: " << OutputType->GetKindAsStr());
 
-        for (auto& [outputIndex, outputStreamInfos] : OutputStreamInfosByOutputIndex) {
-            TVector<NYT::NTableClient::TTableSchemaPtr> outputSchemas;
-            for (const auto& outputStreamInfo : outputStreamInfos) {
-                outputSchemas.push_back(outputStreamInfo.OutputSchema);
-            }
-
-            outputSchemas.erase(
-                UniqueBy(outputSchemas.begin(), outputSchemas.end(), [](const auto& schema) { return *schema; }),
-                outputSchemas.end());
-
-            MKQL_ENSURE(outputSchemas.size() == 1, "Expected one unique output schema, but got "
-                << outputSchemas.size() << " (" << JoinSeq(", ", outputSchemas) << ")");
-
-            auto outputSchema = outputStreamInfos.begin()->OutputSchema;
-
-            OutputSchemasByOutputIndex.emplace(outputIndex, outputSchema);
-        }
-
         auto outputItemType = static_cast<
             const NKikimr::NMiniKQL::TStreamType*>(OutputType)->GetItemType();
 
-        TArrayRef<const NKikimr::NMiniKQL::TType* const> outputTypes;
-        if (outputItemType->IsVariant()) {
-            auto* outputVariantType = static_cast<
-                const NKikimr::NMiniKQL::TVariantType*>(outputItemType);
-            auto* underlyingType = outputVariantType->GetUnderlyingType();
-
-            MKQL_ENSURE(
-                underlyingType->IsTuple(),
-                "Unexpected underlying output row type: "
-                    << underlyingType->GetKindAsStr());
-
-            outputTypes = static_cast<
-                const NKikimr::NMiniKQL::TTupleType*>(underlyingType)->GetElements();
-        } else {
-            MKQL_ENSURE(OutputSchemasByOutputIndex.size() == 1,
-                "Expected one output index, but got: " << OutputSchemasByOutputIndex.size());
-
-            auto& [outputIndex, outputStreamInfos] = *OutputSchemasByOutputIndex.begin();
-            MKQL_ENSURE(outputIndex == 0, "Expected '0' output index, but got: " << outputIndex);
-
-            outputTypes = TArrayRef(&outputItemType, 1);
-        }
-
-        OutputCodecs.reserve(outputTypes.size());
-        RowBuffers.reserve(outputTypes.size());
-
-        for (auto [outputTypeIndex, outputType] : Enumerate(outputTypes)) {
-            auto outputSchemaIterator = OutputSchemasByOutputIndex.find(outputTypeIndex);
-            MKQL_ENSURE(outputSchemaIterator != OutputSchemasByOutputIndex.end(),
-                "Unknown output schema for output index: " << outputTypeIndex);
-
-            RowBuffers.push_back(NYT::New<NYT::NTableClient::TRowBuffer>());
-            OutputCodecs.push_back(CreateRowOutputCodec(
-                outputType,
-                outputSchemaIterator->second,
-                RowBuffers.back(),
-                NYql::NYtflow::NCodec::TConvertOptions().WithAllowExtraYtFields(true)));
-        }
+        OutputMessageWriter = MakeHolder<TOutputMessageWriter>(
+            outputItemType,
+            std::move(outputInfosByOutputIndex),
+            Profiler);
     }
 
     void SetupProcessing() {
@@ -320,19 +221,15 @@ private:
 
 private:
     NYT::NTableClient::TTableSchemaPtr InputSchema;
-    THashMap<ui32, TVector<TOutputStreamInfo>> OutputStreamInfosByOutputIndex;
-    THashMap<ui32, NYT::NTableClient::TTableSchemaPtr> OutputSchemasByOutputIndex;
     EInputMode InputMode;
 
     NYT::NFlow::IPayloadConverterCachePtr ConverterCache;
-
-    TVector<NYT::NTableClient::TRowBufferPtr> RowBuffers;
 
     THolder<IValueFetcher> ValueFetcher;
     TStreamValue* StreamValue = nullptr;
 
     THolder<NYql::NYtflow::NCodec::IRowInputCodec> StreamInputCodec;
-    TVector<THolder<NYql::NYtflow::NCodec::IRowOutputCodec>> OutputCodecs;
+    THolder<TOutputMessageWriter> OutputMessageWriter;
 
     NYql::NUdf::TUnboxedValue OutputUnboxedValue;
 
@@ -343,10 +240,6 @@ private:
     NYT::NProfiling::TTimeCounter FetchOutputCpuTimeCounter;
     NYT::NProfiling::TTimeCounter FetchOutputVCpuTimeCounter;
     TCpuVCpuTimeCounter FetchOutputCpuVCpuTimeCounter;
-
-    NYT::NProfiling::TTimeCounter OutputCodecCpuTimeCounter;
-    NYT::NProfiling::TTimeCounter OutputCodecVCpuTimeCounter;
-    TCpuVCpuTimeCounter OutputCodecCpuVCpuTimeCounter;
 };
 
 } // namespace NYql::NYtflow::NPrivate
@@ -364,7 +257,7 @@ TComputationGraphResources ResolveMapComputationGraphResources(
 THolder<IMapComputationGraphWithCodecs> CreateMapComputationGraphWithCodecs(
     TString lambdaFile,
     NYT::NTableClient::TTableSchemaPtr inputSchema,
-    THashMap<ui32, TVector<TOutputStreamInfo>> outputStreamInfosByOutputIndex,
+    THashMap<ui32, TOutputInfo> outputInfosByOutputIndex,
     TVector<TString> udfPaths,
     EInputMode inputMode,
     TLangVersion langVersion,
@@ -377,7 +270,7 @@ THolder<IMapComputationGraphWithCodecs> CreateMapComputationGraphWithCodecs(
     return MakeHolder<NPrivate::TMapComputationGraphWithCodecs>(
         std::move(lambdaFile),
         std::move(inputSchema),
-        std::move(outputStreamInfosByOutputIndex),
+        std::move(outputInfosByOutputIndex),
         std::move(udfPaths),
         inputMode,
         langVersion,
