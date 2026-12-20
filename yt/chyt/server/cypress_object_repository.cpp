@@ -58,6 +58,7 @@ struct TPersistedMaterializedViewConfiguration
     TYPath TargetPath;
     std::string Creator;
     TObjectId SourceObjectId;
+    bool TargetDynamic;
 
     std::string BrokerSourceIdentity;
     std::optional<std::string> BrokerTopicId;
@@ -72,6 +73,9 @@ struct TPersistedMaterializedViewConfiguration
         registrar.Parameter("target_path", &TThis::TargetPath);
         registrar.Parameter("creator", &TThis::Creator);
         registrar.Parameter("source_object_id", &TThis::SourceObjectId);
+        registrar.Parameter("target_dynamic", &TThis::TargetDynamic)
+            .Default(false)
+            .DontSerializeDefault();
         registrar.Parameter("broker_source_identity", &TThis::BrokerSourceIdentity)
             .Default()
             .DontSerializeDefault();
@@ -201,6 +205,7 @@ struct TCypressObjectRepository::TObjectSnapshot
             .ObjectId = entry.ObjectId,
             .SourceObjectId = config->SourceObjectId,
             .Revision = entry.Revision,
+            .TargetDynamic = config->TargetDynamic,
             .BrokerSourceIdentity = config->BrokerSourceIdentity,
             .BrokerTopicId = config->BrokerTopicId,
         };
@@ -486,6 +491,7 @@ void TCypressObjectRepository::WriteMaterializedView(
     persistedConfig->TargetPath = config.TargetPath;
     persistedConfig->Creator = config.Creator;
     persistedConfig->SourceObjectId = config.SourceObjectId;
+    persistedConfig->TargetDynamic = config.TargetDynamic;
     persistedConfig->BrokerSourceIdentity = config.BrokerSourceIdentity;
     persistedConfig->BrokerTopicId = config.BrokerSnapshot.TopicId;
 
