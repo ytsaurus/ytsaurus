@@ -314,7 +314,7 @@ Examples of changes:
 ||
 |#
 
-{% if audience == "internal" %}Most migrations are run by the user by launching the [ensure_heavy scenario](../../../../ru/pando/yt_sync/legacy/getting_started.md#ensure-heavy-scenario) in YtSync.{% endif %}
+{% if audience == "internal" %}Most migrations are run by the user by launching the [ensure_heavy scenario](../../../../ru/pando/yt_sync/getting_started.md#ensure-heavy-scenario) in YtSync.{% endif %}
 
 ### Environment {#environment}
 
