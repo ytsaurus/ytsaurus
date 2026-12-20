@@ -314,7 +314,7 @@ Flow по умолчанию обеспечивает exactly-once семант�
 ||
 |#
 
-{% if audience == "internal" %}Большинство миграций выполняется пользователем посредством запуска [сценария ensure_heavy](../../../pando/yt_sync/legacy/getting_started.md#ensure-heavy-scenario) в YtSync.{% endif %}
+{% if audience == "internal" %}Большинство миграций выполняется пользователем посредством запуска [сценария ensure_heavy](../../../pando/yt_sync/getting_started.md#ensure-heavy-scenario) в YtSync.{% endif %}
 
 ### Окружение (environment) {#environment}
 
