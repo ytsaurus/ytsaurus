@@ -868,6 +868,15 @@ message TReferenceOption
         DP_ALLOW = 3;
     }
 
+    // Mirrors NObjects::EValidationMode. Parent key hints remain active in all modes.
+    // Validate new links and recheck existing links when a parent key component changes.
+    enum EValidationMode
+    {
+        VM_NONE = 0;
+        VM_REPORT = 1;
+        VM_THROW = 2;
+    }
+
     enum EReferenceMode
     {
         RM_DISABLED = 0;
@@ -893,6 +902,11 @@ message TReferenceOption
     // Paths within this object that comprise the key of the reference. All asterisks are required.
     // Codegen will figure out key storage or fail. Cannot be used with the |key_storage| options.
     repeated string key_paths = 10;
+
+    // Optional scalar paths on the owner, in foreign parent key order. Already available
+    // values are used as lookup hints for every referenced object.
+    repeated string parent_key_paths = 20;
+    optional EValidationMode parent_key_validation_mode = 21;
 
     oneof key_storage
     {
@@ -948,6 +962,11 @@ message TReferencesOption
         // Proto or columnar inline storage is automatically deduced.
         // Effectively, part of the |key_storage| oneof.
         repeated string key_paths = 11;
+
+        // Optional scalar paths on the owner, in foreign parent key order. Already available
+        // values are used as lookup hints for every referenced object.
+        repeated string parent_key_paths = 27;
+        optional TReferenceOption.EValidationMode parent_key_validation_mode = 28;
 
         oneof key_storage
         {
