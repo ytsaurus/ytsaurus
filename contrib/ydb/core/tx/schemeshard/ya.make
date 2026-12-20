@@ -391,6 +391,8 @@ PEERDIR(
     contrib/ydb/core/keyvalue
     contrib/ydb/core/keyvalue/protos
     contrib/ydb/core/kqp/common/compilation
+    contrib/ydb/core/kqp/common/simple
+    contrib/ydb/core/kqp/query_data
     contrib/ydb/core/metering
     contrib/ydb/core/persqueue/events
     contrib/ydb/core/persqueue/public
@@ -416,6 +418,7 @@ PEERDIR(
     contrib/ydb/core/tx/schemeshard/generated
     contrib/ydb/core/tx/schemeshard/index
     contrib/ydb/core/tx/schemeshard/olap
+    contrib/ydb/core/tx/schemeshard/sql_backup
     contrib/ydb/core/tx/scheme_board
     contrib/ydb/core/tx/tx_allocator_client
     contrib/ydb/core/util
@@ -428,10 +431,11 @@ PEERDIR(
     contrib/ydb/library/login/protos
     contrib/ydb/library/protobuf_printer
     contrib/ydb/public/lib/ydb_cli/dump/files
-    contrib/ydb/public/lib/ydb_cli/dump/util
     contrib/ydb/public/lib/ydb_cli/dump/util/compatibility
+    contrib/ydb/public/sdk/cpp/src/client/topic
     yql/essentials/minikql
     yql/essentials/providers/common/proto
+    yql/essentials/public/issue
     yql/essentials/public/udf
     contrib/ydb/services/bg_tasks
     contrib/ydb/core/tx/columnshard/bg_tasks/manager
@@ -451,3 +455,7 @@ ELSE()
 ENDIF()
 
 END()
+
+RECURSE(
+    sql_backup
+)

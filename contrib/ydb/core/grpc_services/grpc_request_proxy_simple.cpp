@@ -5,6 +5,7 @@
 #include <contrib/ydb/core/base/appdata.h>
 #include <contrib/ydb/core/cms/console/configs_dispatcher.h>
 #include <contrib/ydb/core/cms/console/console.h>
+#include <contrib/ydb/core/discovery/discovery.h>
 #include <contrib/ydb/core/grpc_services/counters/proxy_counters.h>
 #include <contrib/ydb/core/protos/table_service_config.pb.h>
 
@@ -101,6 +102,11 @@ private:
         }
 
         request->SendResult(*result, Ydb::StatusIds::SUCCESS);
+    }
+
+    void Handle(TEvDiscovery::TEvTriggerRediscovery::TPtr& ev) {
+        // This proxy always answers ListEndpoints immediately.
+        Send(ev->Sender, new TEvDiscovery::TEvRediscoveryComplete(), 0, ev->Cookie);
     }
 
     void Handle(TEvHttpRequestAuthAndCheck::TPtr& ev, const TActorContext&) {
@@ -254,6 +260,7 @@ void TGRpcRequestProxySimple::StateFunc(TAutoPtr<IEventHandle>& ev) {
         IgnoreFunc(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse);
         cFunc(TEvents::TSystem::Poison, PassAway);
         hFunc(TEvents::TEvUndelivered, HandleUndelivery);
+        hFunc(TEvDiscovery::TEvTriggerRediscovery, Handle);
         HFunc(TEvListEndpointsRequest, PreHandle);
         HFunc(TEvProxyRuntimeEvent, PreHandle);
         HFunc(TEvHttpRequestAuthAndCheck, PreHandle);

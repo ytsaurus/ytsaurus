@@ -12,6 +12,7 @@ SRCS(
     offsets_collector.cpp
     proto_accessor.cpp
     read_session_event.cpp
+    reader_metrics.cpp
     read_session_impl.ipp
     read_session.h
     read_session.cpp
@@ -32,6 +33,7 @@ SRCS(
 )
 
 PEERDIR(
+    contrib/ydb/public/sdk/cpp/src/client/impl/observability/error_category
     contrib/ydb/public/sdk/cpp/src/library/kafka
     contrib/ydb/public/sdk/cpp/src/library/grpc/client
     library/cpp/monlib/dynamic_counters
@@ -41,6 +43,7 @@ PEERDIR(
     contrib/ydb/public/api/grpc/draft
     contrib/ydb/public/api/grpc
     contrib/ydb/public/sdk/cpp/src/client/impl/internal/make_request
+    contrib/ydb/public/sdk/cpp/src/client/impl/observability
     contrib/ydb/public/sdk/cpp/src/client/common_client/impl
     contrib/ydb/public/sdk/cpp/src/client/driver
     contrib/ydb/public/sdk/cpp/src/client/topic/codecs

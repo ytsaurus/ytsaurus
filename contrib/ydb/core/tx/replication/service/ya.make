@@ -1,7 +1,6 @@
 LIBRARY()
 
 PEERDIR(
-    contrib/libs/rapidjson
     contrib/libs/zstd
     library/cpp/json
     library/cpp/openssl/crypto
@@ -9,6 +8,7 @@ PEERDIR(
     contrib/ydb/core/base
     contrib/ydb/core/change_exchange
     contrib/ydb/core/io_formats/cell_maker
+    contrib/ydb/core/io_formats/json
     contrib/ydb/core/protos
     contrib/ydb/core/scheme
     contrib/ydb/core/scheme_types
