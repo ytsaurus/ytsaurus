@@ -112,9 +112,6 @@ private:
                 LeadershipTransactionId_.reset();
                 return;
             }
-            if (view.SourceType == EMaterializedViewSourceType::BrokerTopic) {
-                continue;
-            }
             viewIds.insert(view.ObjectId);
 
             auto& entry = RefreshHandlers_[view.ObjectId];

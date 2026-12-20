@@ -623,7 +623,8 @@ public:
         std::shared_ptr<cppkafka::Consumer> consumer,
         size_t maxBlockSize,
         size_t preferredBlockSizeBytes,
-        std::unique_ptr<TBrokerMessageDecoder> decoder)
+        std::unique_ptr<TBrokerMessageDecoder> decoder,
+        bool validateEndOffset)
         : DB::ISource(std::move(header))
         , Topic_(std::move(topic))
         , Config_(std::move(config))
@@ -633,6 +634,7 @@ public:
         , PreferredBlockSizeBytes_(std::min<size_t>(preferredBlockSizeBytes, std::numeric_limits<i64>::max()))
         , Consumer_(std::move(consumer))
         , Decoder_(std::move(decoder))
+        , ValidateEndOffset_(validateEndOffset)
     { }
 
     std::string getName() const override
@@ -649,6 +651,7 @@ private:
     const i64 PreferredBlockSizeBytes_;
     const std::shared_ptr<cppkafka::Consumer> Consumer_;
     const std::unique_ptr<TBrokerMessageDecoder> Decoder_;
+    const bool ValidateEndOffset_;
 
     std::optional<cppkafka::Queue> PartitionQueue_;
     std::vector<cppkafka::Message> BufferedMessages_;
@@ -733,6 +736,12 @@ private:
                 ValidateBrokerError(message.get_error(), Topic_);
             }
             auto offset = message.get_offset();
+            THROW_ERROR_EXCEPTION_IF(ValidateEndOffset_ && atEnd && offset < range.EndOffset,
+                "Broker topic %Qv partition %v ended at offset %v before assigned end offset %v",
+                Topic_,
+                range.PartitionIndex,
+                offset,
+                range.EndOffset);
             if (atEnd || offset >= range.EndOffset) {
                 ++RangeIndex_;
                 NextOffset_.reset();
@@ -945,7 +954,8 @@ public:
             std::move(consumer),
             maxBlockSize,
             context->getSettingsRef()[DB::Setting::preferred_block_size_bytes],
-            std::move(decoder)));
+            std::move(decoder),
+            /*validateEndOffset*/ ReadRange_.has_value()));
     }
 
 private:
