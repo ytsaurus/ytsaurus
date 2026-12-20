@@ -38,6 +38,7 @@ struct TMaterializedViewConfiguration
     NYPath::TYPath SourcePath;
     NYPath::TYPath TargetPath;
     NObjectClient::TObjectId SourceObjectId;
+    bool TargetDynamic = false;
     bool Populate = false;
     std::optional<TInstant> NextRefreshTime;
     std::optional<TInstant> LastCompletedTimeslot;

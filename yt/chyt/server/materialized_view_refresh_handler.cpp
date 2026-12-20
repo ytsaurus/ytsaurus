@@ -14,6 +14,7 @@
 
 #include <yt/yt/client/api/client.h>
 #include <yt/yt/client/api/client_common.h>
+#include <yt/yt/client/api/rowset.h>
 #include <yt/yt/client/api/transaction.h>
 
 #include <yt/yt/client/chunk_client/read_limit.h>
@@ -26,6 +27,8 @@
 
 #include <yt/yt/client/security_client/acl.h>
 
+#include <yt/yt/client/table_client/helpers.h>
+#include <yt/yt/client/table_client/name_table.h>
 #include <yt/yt/client/table_client/schema.h>
 
 #include <yt/yt/client/ypath/rich.h>
@@ -69,6 +72,7 @@ using namespace NChunkClient;
 using namespace NConcurrency;
 using namespace NCypressClient;
 using namespace NObjectClient;
+using namespace NTableClient;
 using namespace NTransactionClient;
 using namespace NYPath;
 using namespace NYTree;
@@ -190,46 +194,48 @@ using TMaterializedViewProgressPtr = TIntrusivePtr<TMaterializedViewProgress>;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-NTabletClient::ETabletState GetConsumerTabletState(
+NTabletClient::ETabletState GetTabletState(
     const NNative::IClientPtr& client,
-    const TYPath& consumerPath)
+    const TYPath& path)
 {
     return ConvertTo<NTabletClient::ETabletState>(
-        WaitFor(client->GetNode(consumerPath + "/@tablet_state"))
+        WaitFor(client->GetNode(path + "/@tablet_state"))
             .ValueOrThrow());
 }
 
-void MountConsumerAndWait(
+void MountTableAndWait(
     const NNative::IClientPtr& client,
-    const TYPath& consumerPath,
+    const TYPath& path,
     TDuration timeout)
 {
     auto deadline = TInstant::Now() + timeout;
-    if (GetConsumerTabletState(client, consumerPath) == NTabletClient::ETabletState::Mounted) {
+
+    if (GetTabletState(client, path) == NTabletClient::ETabletState::Mounted) {
         return;
     }
 
-    WaitFor(client->MountTable(consumerPath))
+    WaitFor(client->MountTable(path))
         .ThrowOnError();
 
-    while (GetConsumerTabletState(client, consumerPath) != NTabletClient::ETabletState::Mounted) {
+    while (GetTabletState(client, path) != NTabletClient::ETabletState::Mounted) {
         THROW_ERROR_EXCEPTION_IF(TInstant::Now() >= deadline,
-            "Timed out waiting for materialized view queue consumer to become mounted")
-            .With("consumer_path", consumerPath)
+            "Timed out waiting for materialized view table %v to become mounted",
+            path)
+            .With("table_path", path)
             .With("timeout", timeout);
 
         TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(100));
     }
 }
 
-NSecurityClient::TSerializableAccessControlList BuildCreatorAcl(
-    const std::string& creator,
+NSecurityClient::TSerializableAccessControlList BuildUserAcl(
+    const std::string& user,
     EPermissionSet permissions)
 {
     NSecurityClient::TSerializableAccessControlList acl;
     acl.Entries.emplace_back(
         NSecurityClient::ESecurityAction::Allow,
-        std::vector{creator},
+        std::vector{user},
         permissions,
         NSecurityClient::EAceInheritanceMode::ObjectOnly);
     return acl;
@@ -237,13 +243,22 @@ NSecurityClient::TSerializableAccessControlList BuildCreatorAcl(
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TYPath GetProgressNodePath(const TYPath& rootPath, TObjectId viewId)
+{
+    return rootPath + "/progress/" + ToYPathLiteral(ToString(viewId));
+}
+
+TYPath GetTabletProgressPath(const TYPath& rootPath)
+{
+    return rootPath + "/progress/checkpoints";
+}
+
 class TMaterializedViewProgressStore
     : public TRefCounted
 {
 public:
     explicit TMaterializedViewProgressStore(TYPath rootPath)
-        : ProgressRootPath_(rootPath + "/progress")
-        , ConsumerRootPath_(rootPath + "/consumers")
+        : RootPath_(std::move(rootPath))
         , ReadCounter_(ClickHouseYtProfiler().Counter("/materialized_views/progress_read_count"))
         , WriteCounter_(ClickHouseYtProfiler().Counter("/materialized_views/progress_write_count"))
     { }
@@ -253,10 +268,10 @@ public:
         TCreateNodeOptions options;
         options.IgnoreExisting = true;
         options.Recursive = true;
-        WaitFor(client->CreateNode(ProgressRootPath_, EObjectType::MapNode, options))
-            .ThrowOnError();
-        WaitFor(client->CreateNode(ConsumerRootPath_, EObjectType::MapNode, options))
-            .ThrowOnError();
+        for (auto suffix : {"/progress", "/consumers"}) {
+            WaitFor(client->CreateNode(RootPath_ + suffix, EObjectType::MapNode, options))
+                .ThrowOnError();
+        }
     }
 
     TErrorOr<TMaterializedViewProgressPtr> GetProgress(
@@ -266,7 +281,7 @@ public:
         ReadCounter_.Increment();
         TGetNodeOptions options;
         options.ReadFrom = EMasterChannelKind::Leader;
-        return WaitFor(client->GetNode(GetProgressNodePath(viewId), options)
+        return WaitFor(client->GetNode(GetProgressNodePath(RootPath_, viewId), options)
             .Apply(BIND([] (const NYson::TYsonString& yson) {
                 return ConvertTo<TMaterializedViewProgressPtr>(yson);
             })));
@@ -280,10 +295,10 @@ public:
     {
         TCreateNodeOptions options;
         options.Attributes = CreateEphemeralAttributes();
-        options.Attributes->Set("acl", BuildCreatorAcl(creator, EPermission::Read | EPermission::Write));
+        options.Attributes->Set("acl", BuildUserAcl(creator, EPermission::Read | EPermission::Write));
         options.Attributes->Set("value", std::move(progress));
         WaitFor(transaction->CreateNode(
-            GetProgressNodePath(viewId),
+            GetProgressNodePath(RootPath_, viewId),
             EObjectType::Document,
             options))
             .ThrowOnError();
@@ -296,9 +311,118 @@ public:
     {
         WriteCounter_.Increment();
         WaitFor(transaction->SetNode(
-            GetProgressNodePath(viewId),
+            GetProgressNodePath(RootPath_, viewId),
             NYson::ConvertToYsonString(progress)))
             .ThrowOnError();
+    }
+
+    void EnsureTabletProgressTable(
+        const NNative::IClientPtr& serviceClient,
+        const ITransactionPtr& transaction) const
+    {
+        static const TTableSchema Schema({
+            TColumnSchema("view_id", EValueType::String).SetSortOrder(ESortOrder::Ascending),
+            TColumnSchema("part_index", EValueType::Int64).SetSortOrder(ESortOrder::Ascending),
+            TColumnSchema("progress", EValueType::String),
+        }, /*strict*/ true, /*uniqueKeys*/ true);
+
+        auto path = GetTabletProgressPath(RootPath_);
+        auto acl = BuildUserAcl(
+            serviceClient->GetOptions().GetAuthenticatedUser(),
+            EPermission::Read | EPermission::Write | EPermission::Mount);
+        TCreateNodeOptions createOptions;
+        createOptions.IgnoreExisting = true;
+        createOptions.Attributes = CreateEphemeralAttributes();
+        createOptions.Attributes->Set("acl", acl);
+        createOptions.Attributes->Set("inherit_acl", false);
+        createOptions.Attributes->Set("dynamic", true);
+        createOptions.Attributes->Set("schema", Schema);
+        WaitFor(transaction->CreateNode(path, EObjectType::Table, createOptions))
+            .ThrowOnError();
+
+        TGetNodeOptions getOptions;
+        getOptions.TransactionId = transaction->GetId();
+        getOptions.ReadFrom = EMasterChannelKind::Leader;
+        getOptions.Attributes = {"dynamic", "schema", "inherit_acl", "acl"};
+        auto attributes = ConvertToNode(WaitFor(serviceClient->GetNode(path + "/@", getOptions))
+            .ValueOrThrow())->AsMap();
+        THROW_ERROR_EXCEPTION_IF(!attributes->GetChildValueOrThrow<bool>("dynamic"),
+            "Materialized view checkpoint table %v must be dynamic",
+            path);
+        THROW_ERROR_EXCEPTION_IF(attributes->GetChildValueOrThrow<TTableSchema>("schema") != Schema,
+            "Materialized view checkpoint table %v has an incompatible schema",
+            path);
+        THROW_ERROR_EXCEPTION_IF(
+            attributes->GetChildValueOrThrow<bool>("inherit_acl") ||
+            attributes->GetChildValueOrThrow<NSecurityClient::TSerializableAccessControlList>("acl") != acl,
+            "Materialized view checkpoint table %v has an incompatible ACL",
+            path);
+    }
+
+    TMaterializedViewProgressPtr FindTabletProgress(
+        const NNative::IClientPtr& client,
+        const ITransactionPtr& transaction,
+        TObjectId viewId,
+        TDuration mountTimeout) const
+    {
+        ReadCounter_.Increment();
+        auto path = GetTabletProgressPath(RootPath_);
+        MountTableAndWait(client, path, mountTimeout);
+
+        auto viewKey = ToString(viewId);
+        TLookupRowsOptions options;
+        options.Timestamp = transaction->GetStartTimestamp();
+        options.ColumnFilter = TColumnFilter({TabletProgressNameTable_->GetIdOrThrow("progress")});
+        std::string yson;
+        for (i64 index = 0; ; ++index) {
+            TUnversionedRowsBuilder keys;
+            keys.AddRow(viewKey, index);
+            auto rowset = WaitFor(client->LookupRows(path, TabletProgressNameTable_, keys.Build(), options))
+                .ValueOrThrow().Rowset;
+            const auto& rows = rowset->GetRows();
+            if (rows.empty()) {
+                if (index == 0) {
+                    return nullptr;
+                }
+                THROW_ERROR_EXCEPTION("Missing checkpoint part %v for materialized view %v",
+                    index,
+                    viewId);
+            }
+
+            const auto& row = rows[0];
+            THROW_ERROR_EXCEPTION_IF(row.GetCount() != 1 || row[0].Type != EValueType::String,
+                "Invalid checkpoint part %v for materialized view %v",
+                index,
+                viewId);
+            auto part = row[0].AsStringBuf();
+            if (index == 0 && std::ssize(part) < MaxStringValueLength) {
+                return ConvertTo<TMaterializedViewProgressPtr>(NYson::TYsonStringBuf(part));
+            }
+            yson.append(part.data(), part.size());
+            if (std::ssize(part) < MaxStringValueLength) {
+                return ConvertTo<TMaterializedViewProgressPtr>(NYson::TYsonStringBuf(TStringBuf(yson)));
+            }
+        }
+    }
+
+    void WriteTabletProgress(
+        const ITransactionPtr& transaction,
+        TObjectId viewId,
+        const TMaterializedViewProgressPtr& progress) const
+    {
+        WriteCounter_.Increment();
+        TUnversionedRowsBuilder rows;
+        auto viewKey = ToString(viewId);
+        auto yson = NYson::ConvertToYsonString(progress);
+        auto remaining = yson.AsStringBuf();
+        i64 index = 0;
+        // A short final part terminates the checkpoint even when the previous one was longer.
+        while (std::ssize(remaining) >= MaxStringValueLength) {
+            rows.AddRow(viewKey, index++, remaining.Head(MaxStringValueLength));
+            remaining.remove_prefix(MaxStringValueLength);
+        }
+        rows.AddRow(viewKey, index, remaining);
+        transaction->WriteRows(GetTabletProgressPath(RootPath_), TabletProgressNameTable_, rows.Build());
     }
 
     TError SetError(
@@ -313,7 +437,7 @@ public:
             options.PrerequisiteTransactionIds.push_back(leadershipTransactionId);
         }
         return WaitFor(client->SetNode(
-            GetProgressNodePath(viewId) + "/last_error",
+            GetProgressNodePath(RootPath_, viewId) + "/last_error",
             NYson::ConvertToYsonString(error.GetMessage()),
             options));
     }
@@ -324,7 +448,7 @@ public:
         const std::string& creator) const
     {
         auto attributes = CreateEphemeralAttributes();
-        attributes->Set("acl", BuildCreatorAcl(creator, EPermission::Read | EPermission::Write | EPermission::Mount));
+        attributes->Set("acl", BuildUserAcl(creator, EPermission::Read | EPermission::Write | EPermission::Mount));
         attributes->Set("dynamic", true);
         attributes->Set("schema", NQueueClient::GetConsumerSchema());
         attributes->Set("treat_as_queue_consumer", true);
@@ -343,7 +467,7 @@ public:
         TDuration mountTimeout) const
     {
         auto consumerPath = GetConsumerPath(viewId);
-        MountConsumerAndWait(client, consumerPath, mountTimeout);
+        MountTableAndWait(client, consumerPath, mountTimeout);
 
         if (!queueConsumerInitialized) {
             WaitFor(client->RegisterQueueConsumer(queuePath, consumerPath, /*vital*/ true))
@@ -353,19 +477,14 @@ public:
         return consumerPath;
     }
 
-    TYPath GetProgressNodePath(TObjectId viewId) const
-    {
-        return ProgressRootPath_ + "/" + ToYPathLiteral(ToString(viewId));
-    }
-
     TYPath GetConsumerPath(TObjectId viewId) const
     {
-        return ConsumerRootPath_ + "/" + ToYPathLiteral(ToString(viewId));
+        return RootPath_ + "/consumers/" + ToYPathLiteral(ToString(viewId));
     }
 
 private:
-    const TYPath ProgressRootPath_;
-    const TYPath ConsumerRootPath_;
+    const TYPath RootPath_;
+    const TNameTablePtr TabletProgressNameTable_ = TNameTable::FromKeyColumns({"view_id", "part_index", "progress"});
     const NProfiling::TCounter ReadCounter_;
     const NProfiling::TCounter WriteCounter_;
 };
@@ -575,6 +694,9 @@ struct TRefreshInitializationContext
         }
 
         Context.ProgressStore->CreateProgress(Transaction, ViewId, Config.Creator, std::move(progress));
+        if (Config.TargetDynamic) {
+            Context.ProgressStore->EnsureTabletProgressTable(Context.Host->GetRootClient(), Transaction);
+        }
     }
 };
 
@@ -1006,7 +1128,7 @@ private:
         Transaction_ = WaitFor(Client_->StartTransaction(ETransactionType::Master, options))
             .ValueOrThrow();
 
-        auto refreshLockPath = Context_.ProgressStore->GetProgressNodePath(View_.ObjectId);
+        auto refreshLockPath = GetProgressNodePath(Context_.Config->RootPath, View_.ObjectId);
         auto refreshLockOrError = WaitFor(Transaction_->LockNode(refreshLockPath, ELockMode::Exclusive));
         if (refreshLockOrError.FindMatching(NCypressClient::EErrorCode::ConcurrentTransactionLockConflict)) {
             return false;
@@ -1416,7 +1538,7 @@ private:
         }
 
         auto consumerPath = Context_.ProgressStore->GetConsumerPath(View_.ObjectId);
-        if (GetConsumerTabletState(Client_, consumerPath) != NTabletClient::ETabletState::Mounted) {
+        if (GetTabletState(Client_, consumerPath) != NTabletClient::ETabletState::Mounted) {
             return false;
         }
 

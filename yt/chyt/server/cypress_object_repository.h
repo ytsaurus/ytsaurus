@@ -67,6 +67,7 @@ public:
         NObjectClient::TObjectId ObjectId;
         NObjectClient::TObjectId SourceObjectId;
         NHydra::TRevision Revision;
+        bool TargetDynamic = false;
 
         std::string BrokerSourceIdentity;
         std::optional<std::string> BrokerTopicId;
