@@ -1,5 +1,6 @@
 #include "yql_ytflow_provider_impl.h"
 #include "yql_ytflow_constants.h"
+#include "yql_ytflow_operation_optimization.h"
 
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
@@ -95,12 +96,12 @@ private:
     };
 
     using TOuterConsumersByYtflowOutputIndex = TMap<ui32, TOuterConsumersInfo>;
-    using TOuterConsumersByInnerMap = THashMap<TExprNode::TPtr, TOuterConsumersByYtflowOutputIndex>;
+    using TOuterConsumersByOperation = THashMap<TExprNode::TPtr, TOuterConsumersByYtflowOutputIndex>;
     using TYtflowOutputIndexRemaps = THashMap<const TExprNode*, ui32>;
 
     struct TBuildLambdasResult {
         TVector<TLambdaWithInputIndex> LambdasWithInputIndex;
-        TYtflowOutputIndexRemaps InnerMapIndexRemaps;
+        TYtflowOutputIndexRemaps OperationIndexRemaps;
         THashMap<const TExprNode*, TYtflowOutputIndexRemaps> IndexRemapsByOuterMap;
     };
 
@@ -184,11 +185,11 @@ public:
             return status;
         }
 
-        if (auto status = YtflowMapOverMap(output, output, parentsMap, ctx); status != TStatus::Ok) {
+        if (auto status = YtflowMapOverOperation(output, output, parentsMap, ctx); status != TStatus::Ok) {
             return status;
         }
 
-        if (auto status = MapWithUnusedOutputs(output, output, parentsMap, ctx); status != TStatus::Ok) {
+        if (auto status = OperationWithUnusedOutputs(output, output, parentsMap, ctx); status != TStatus::Ok) {
             return status;
         }
 
@@ -448,11 +449,7 @@ public:
                     switchLambdas));
             }
 
-            auto inputLambda = Build<TCoLambda>(ctx, firstSourceMap.Lambda().Pos())
-                .Args({"stream"})
-                .Body("stream")
-                .Done();
-            auto newLambda = BuildSwitchLambda(inputLambda, switchLambdas, ctx);
+            auto newLambda = BuildSwitchLambda(firstSourceMap.Pos(), switchLambdas, ctx);
 
             auto newSourceMap = ctx.ChangeChild(
                 firstSourceMap.Ref(),
@@ -481,25 +478,25 @@ public:
         return TStatus(TStatus::Repeat, /*hasRestart*/ true);
     }
 
-    TStatus YtflowMapOverMap(
+    TStatus YtflowMapOverOperation(
         TExprNode::TPtr input, TExprNode::TPtr& output,
         const TParentsMap& parentsMap, TExprContext& ctx
     ) {
         output = input;
 
-        // inner map -> (YtflowOutput index, outer consumers info)
-        TOuterConsumersByInnerMap outerMapsByInnerMap;
+        // Operation -> (YtflowOutput index, outer consumers info).
+        TOuterConsumersByOperation outerMapsByOperation;
         VisitExpr(input, [
-            &outerMapsByInnerMap,
+            &outerMapsByOperation,
             &parentsMap
         ](const TExprNode::TPtr& node) {
-            auto maybeInnerMap = TMaybeNode<TYtflowMapBase>(node);
-            if (!maybeInnerMap || maybeInnerMap.Maybe<TYtflowMap>()) {
+            auto maybeOperation = TMaybeNode<TYtflowOpBase>(node);
+            if (!maybeOperation || maybeOperation.Maybe<TYtflowMap>()) {
                 return true;
             }
 
-            auto innerMap = maybeInnerMap.Cast();
-            const auto consumers = GetConsumersOrderedStrict(innerMap, parentsMap);
+            auto operation = maybeOperation.Cast();
+            const auto consumers = GetConsumersOrderedStrict(operation, parentsMap);
 
             TOuterConsumersByYtflowOutputIndex outerMapsByYtflowOutputIndex;
             THashSet<const TExprNode*> nonGenericOutputs;
@@ -518,36 +515,52 @@ public:
             }
 
             if (hasGenericMap) {
-                outerMapsByInnerMap.emplace(innerMap.Ptr(), std::move(outerMapsByYtflowOutputIndex));
+                outerMapsByOperation.emplace(operation.Ptr(), std::move(outerMapsByYtflowOutputIndex));
             }
 
             return true;
         });
 
-        if (outerMapsByInnerMap.empty()) {
+        if (outerMapsByOperation.empty()) {
             return TStatus::Ok;
         }
 
-        YQL_CLOG(INFO, ProviderYtflow) << "PhysicalFinalizing-YtflowMapOverMap";
+        YQL_CLOG(INFO, ProviderYtflow) << "PhysicalFinalizing-YtflowMapOverOperation";
 
         TNodeOnNodeOwnedMap remaps;
-        for (const auto& [innerMap, outerMapsByYtflowOutputIndex] : outerMapsByInnerMap) {
-            auto buildResult = BuildLambdas(innerMap, outerMapsByYtflowOutputIndex, parentsMap, ctx);
-            auto parentMap = TYtflowMapBase(innerMap);
+        for (const auto& [operationNode, outerMapsByYtflowOutputIndex] : outerMapsByOperation) {
+            auto buildResult = BuildLambdas(operationNode, outerMapsByYtflowOutputIndex, parentsMap, ctx);
+            auto operation = TYtflowOpBase(operationNode);
             auto newLambda = BuildSwitchLambda(
-                parentMap.Lambda(),
+                operation.Pos(),
                 buildResult.LambdasWithInputIndex,
                 ctx);
 
-            auto newMap = ctx.ChangeChild(
-                *innerMap,
-                TYtflowMapBase::idx_Lambda,
-                std::move(newLambda));
+            const auto* operationOptimization = GetYtflowOperationOptimization(operation);
+            YQL_ENSURE(operationOptimization, "No optimization for operation: " << operation.Ref().Content());
+
+            auto newOperation = operationOptimization->ApplyLambda(
+                operation,
+                TCoLambda(newLambda),
+                ctx).Ptr();
+
+            TVector<TExprBase> worlds{operation.World()};
+            for (const auto& [_, outerMaps] : outerMapsByYtflowOutputIndex) {
+                for (const auto* map : outerMaps.GenericMapNodes) {
+                    worlds.push_back(TYtflowMap(map).World());
+                }
+            }
+            newOperation = ctx.ChangeChild(
+                *newOperation,
+                TYtflowOpBase::idx_World,
+                Build<TCoSync>(ctx, operation.Pos())
+                    .Add(std::move(worlds))
+                    .Done().Ptr());
 
             FillRemaps(
-                innerMap.Get(),
-                buildResult.InnerMapIndexRemaps,
-                newMap,
+                operation.Raw(),
+                buildResult.OperationIndexRemaps,
+                newOperation,
                 parentsMap,
                 remaps,
                 ctx);
@@ -561,7 +574,7 @@ public:
                     FillRemaps(
                         map,
                         outerMapIndexRemapsIterator->second,
-                        newMap,
+                        newOperation,
                         parentsMap,
                         remaps,
                         ctx);
@@ -580,7 +593,7 @@ public:
         return TStatus(TStatus::Repeat, /*hasRestart*/ true);
     }
 
-    TStatus MapWithUnusedOutputs(
+    TStatus OperationWithUnusedOutputs(
         TExprNode::TPtr input,
         TExprNode::TPtr& output,
         const TParentsMap& parentsMap,
@@ -590,26 +603,26 @@ public:
 
         TNodeOnNodeOwnedMap remaps;
         VisitExpr(input, [&] (const TExprNode::TPtr& node) {
-            auto maybeMap = TMaybeNode<TYtflowMapBase>(node);
-            if (!maybeMap) {
+            auto maybeOperation = TMaybeNode<TYtflowOpBase>(node);
+            if (!maybeOperation) {
                 return true;
             }
 
-            const auto map = maybeMap.Cast();
-            const auto outputCount = GetOutputCount(map);
+            const auto operation = maybeOperation.Cast();
+            const auto outputCount = GetOutputCount(operation);
 
-            const auto consumers = GetConsumersUnorderedStrict(map, parentsMap);
+            const auto consumers = GetConsumersUnorderedStrict(operation, parentsMap);
             TMap<ui32, TVector<const TExprNode*>> ytflowOutputsByIndex;
             for (const auto& [_, consumerYtflowOutput] : consumers) {
                 const auto index = FromString<ui32>(consumerYtflowOutput.OutputIndex().Value());
                 YQL_ENSURE(index < outputCount,
-                    "Unexpected output index " << index << " of " << map.Ref().Content());
+                    "Unexpected output index " << index << " of " << operation.Ref().Content());
 
                 ytflowOutputsByIndex[index].push_back(consumerYtflowOutput.Raw());
             }
 
             YQL_ENSURE(!ytflowOutputsByIndex.empty(),
-                "No used outputs of " << map.Ref().Content());
+                "No used outputs of " << operation.Ref().Content());
             if (ytflowOutputsByIndex.size() == outputCount) {
                 return true;
             }
@@ -619,7 +632,7 @@ public:
             ui32 newIndex = 0;
             for (const auto& [index, outputs] : ytflowOutputsByIndex) {
                 switchLambdas.push_back(TLambdaWithInputIndex{
-                    .Lambda = Build<TCoLambda>(ctx, map.Pos())
+                    .Lambda = Build<TCoLambda>(ctx, operation.Pos())
                         .Args({"stream"})
                         .Body("stream")
                         .Done(),
@@ -631,12 +644,17 @@ public:
                 ++newIndex;
             }
 
-            auto newMap = ctx.ChangeChild(
-                map.Ref(),
-                TYtflowMapBase::idx_Lambda,
-                BuildSwitchLambda(map.Lambda(), switchLambdas, ctx));
+            auto newLambda = BuildSwitchLambda(operation.Pos(), switchLambdas, ctx);
 
-            FillRemaps(map.Raw(), indexRemaps, newMap, parentsMap, remaps, ctx);
+            const auto* operationOptimization = GetYtflowOperationOptimization(operation);
+            YQL_ENSURE(operationOptimization, "No optimization for operation: " << operation.Ref().Content());
+
+            auto newOperation = operationOptimization->ApplyLambda(
+                operation,
+                TCoLambda(newLambda),
+                ctx).Ptr();
+
+            FillRemaps(operation.Raw(), indexRemaps, newOperation, parentsMap, remaps, ctx);
 
             return true;
         });
@@ -645,7 +663,7 @@ public:
             return TStatus::Ok;
         }
 
-        YQL_CLOG(INFO, ProviderYtflow) << "PhysicalFinalizing-MapWithUnusedOutputs";
+        YQL_CLOG(INFO, ProviderYtflow) << "PhysicalFinalizing-OperationWithUnusedOutputs";
 
         auto remapSettings = TOptimizeExprSettings(State_->Types);
         remapSettings.VisitChanges = true;
@@ -696,7 +714,7 @@ private:
     }
 
     TExprNode::TPtr BuildSwitchLambda(
-        const TCoLambda& inputLambda,
+        TPositionHandle position,
         const TVector<TLambdaWithInputIndex>& lambdasWithInputIndex,
         TExprContext& ctx
     ) {
@@ -715,13 +733,10 @@ private:
         auto bufferSize = State_->Configuration->_SwitchComputationNodeBufferSizeBytes.Get();
         YQL_ENSURE(bufferSize, "Ytflow._SwitchComputationNodeBufferSizeBytes system setting is not set");
 
-        return Build<TCoLambda>(ctx, inputLambda.Pos())
+        return Build<TCoLambda>(ctx, position)
             .Args({"stream"})
             .template Body<TCoSwitch>()
-                .template Input<TExprApplier>()
-                    .Apply(inputLambda)
-                    .With(0, "stream")
-                .Build()
+                .Input("stream")
                 .BufferBytes()
                     .Value(*bufferSize)
                 .Build()
@@ -769,7 +784,7 @@ private:
     }
 
     TBuildLambdasResult BuildLambdas(
-        const TExprNode::TPtr& inputMap,
+        const TExprNode::TPtr& operation,
         const TOuterConsumersByYtflowOutputIndex& outerMapsByYtflowOutputIndex,
         const TParentsMap& parentsMap,
         TExprContext& ctx
@@ -779,14 +794,14 @@ private:
         for (const auto& [ytflowOutputIndex, outerMaps] : outerMapsByYtflowOutputIndex) {
             if (!outerMaps.NonGenericConsumers.empty()) {
                 result.LambdasWithInputIndex.push_back(TLambdaWithInputIndex{
-                    .Lambda = Build<TCoLambda>(ctx, inputMap->Pos())
+                    .Lambda = Build<TCoLambda>(ctx, operation->Pos())
                         .Args({"arg"})
                         .Body("arg")
                         .Done(),
                     .InputIndex = ytflowOutputIndex
                 });
                 for (const auto& nonGenericConsumer : outerMaps.NonGenericConsumers) {
-                    const auto emplaced = result.InnerMapIndexRemaps.emplace(
+                    const auto emplaced = result.OperationIndexRemaps.emplace(
                         nonGenericConsumer, nextRemappedYtflowOutputIndex).second;
                     YQL_ENSURE(emplaced, "Duplicate remap for " << nonGenericConsumer->Content());
                 }
