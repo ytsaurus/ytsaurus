@@ -387,11 +387,12 @@ DB::StoragePtr TYtDatabaseBase::DoGetYTTable(DB::ContextPtr context, TQueryConte
     }
 
     try {
+        // The catalog also resolves write targets. Check dynamic store reads when fetching inputs.
         auto tables = FetchTablesSoft(
             queryContext,
             {std::move(path)},
             /*skipUnsuitableNodes*/ false,
-            queryContext->SessionSettings->DynamicTable->EnableDynamicStoreRead,
+            /*enableDynamicStoreRead*/ false,
             queryContext->Logger);
 
         return CreateStorageDistributor(context, std::move(tables), std::move(storageId));

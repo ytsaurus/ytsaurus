@@ -288,6 +288,13 @@ private:
     //! Fetch input tables. Result goes to ResultStripeList_.
     void DoFetch()
     {
+        if (QueryContext_->SessionSettings->DynamicTable->EnableDynamicStoreRead) {
+            for (const auto& table : InputTables_) {
+                table->CheckDynamicStoreRead()
+                    .ThrowOnError();
+            }
+        }
+
         DoFetchTablesAndStatistics();
 
         i64 totalFilteredRowCount = 0;
