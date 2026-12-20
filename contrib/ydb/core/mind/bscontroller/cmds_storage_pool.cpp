@@ -1,6 +1,7 @@
 #include "config.h"
 #include "group_geometry_info.h"
 
+#include <contrib/ydb/core/base/feature_flags.h>
 #include <contrib/ydb/core/base/nameservice.h>
 #include <contrib/ydb/core/blobstorage/base/data_center_states.h>
 #include <contrib/ydb/core/blobstorage/base/storage_pool_pile_override.h>
@@ -319,7 +320,9 @@ namespace NKikimr::NBsController {
             }
             // retain some fields; TStoragePoolSettings are changed by UpdateStoragePoolSettings only
             storagePool.VDiskHeapAllocatorNumLeadingDisks = cur.VDiskHeapAllocatorNumLeadingDisks;
+            storagePool.VDiskFreshLogoBlobBTreeNumLeadingDisks = cur.VDiskFreshLogoBlobBTreeNumLeadingDisks;
             storagePool.TargetInvariant = cur.TargetInvariant;
+            storagePool.MinHugeBlobSizeInBytes = cur.MinHugeBlobSizeInBytes;
             cur = std::move(storagePool); // update existing storage pool
         }
         Fit.PoolsAndGroups.emplace(id, std::nullopt);
@@ -432,6 +435,15 @@ namespace NKikimr::NBsController {
         }
         settings.MergeFrom(cmd.GetSettings());
 
+        if (const ui32 size = cmd.GetSettings().GetMinHugeBlobSizeInBytes()) {
+            if (size > MaxVMultiPutItemSize) {
+                throw TExError() << "MinHugeBlobSizeInBytes exceeds " << MaxVMultiPutItemSize;
+            }
+            if (!AppData()->FeatureFlags.GetEnablePerPoolHugeBlobSize()) {
+                throw TExError() << "EnablePerPoolHugeBlobSize is disabled";
+            }
+        }
+
         using NKikimrBlobStorage::TGroupState;
         if (cmd.GetSettings().HasTargetInvariant()) {
             if (it->second.ErasureSpecies != TErasureType::ErasureMirror3dc || it->second.BridgeMode) {
@@ -448,14 +460,30 @@ namespace NKikimr::NBsController {
         const TMaybe<ui32> numLeadingDisks = settings.HasVDiskHeapAllocatorNumLeadingDisks()
             ? MakeMaybe(settings.GetVDiskHeapAllocatorNumLeadingDisks())
             : Nothing();
-        bool heapSettingChanged = numLeadingDisks != it->second.VDiskHeapAllocatorNumLeadingDisks;
-        if (targetInvariant != it->second.TargetInvariant || heapSettingChanged) {
+        const TMaybe<ui32> btreeLeadingDisks = settings.HasVDiskFreshLogoBlobBTreeNumLeadingDisks()
+            ? MakeMaybe(settings.GetVDiskFreshLogoBlobBTreeNumLeadingDisks())
+            : Nothing();
+        const bool overridesChanged = numLeadingDisks != it->second.VDiskHeapAllocatorNumLeadingDisks
+            || btreeLeadingDisks != it->second.VDiskFreshLogoBlobBTreeNumLeadingDisks;
+        TMaybe<ui32> minHugeBlobSize;
+        if (const ui32 size = settings.GetMinHugeBlobSizeInBytes()) {
+            minHugeBlobSize = size;
+        }
+        const bool hugeBlobSizeChanged = minHugeBlobSize != it->second.MinHugeBlobSizeInBytes;
+        if (targetInvariant != it->second.TargetInvariant || overridesChanged || hugeBlobSizeChanged) {
             TStoragePoolInfo& pool = StoragePools.Unshare().at(id);
             pool.TargetInvariant = targetInvariant;
             pool.VDiskHeapAllocatorNumLeadingDisks = numLeadingDisks;
+            pool.VDiskFreshLogoBlobBTreeNumLeadingDisks = btreeLeadingDisks;
+            pool.MinHugeBlobSizeInBytes = minHugeBlobSize;
         }
-        if (heapSettingChanged) {
-            HeapAllocatorNumLeadingDisksChanged.insert(id);
+        if (overridesChanged) {
+            VDiskOverridesChanged.insert(id);
+        }
+        if (hugeBlobSizeChanged) {
+            ForEachStoragePoolGroup(id, [&](const TGroupInfo& group) {
+                GroupContentChanged.insert(group.ID);
+            });
         }
     }
 
@@ -521,6 +549,9 @@ namespace NKikimr::NBsController {
                     " made bridged";
             } else if (!group.IsBridgeConversionCandidate()) {
                 return; // virtual group has its data in other groups
+            } else if (group.NeedsMirror3dcRecoveryBeforeBridgeConversion()) {
+                throw TExError() << "GroupId# " << group.ID
+                    << " must return to NORMAL with all realms included before it can be made bridged";
             }
             std::optional<TBridgePileId> pileId;
             for (const TVSlotInfo *vslot : group.VDisksInGroup) {
@@ -1391,8 +1422,8 @@ namespace NKikimr::NBsController {
                 throw TExGroupNotFound(definition.GetGroupId());
             }
             if (group->ErasureSpecies != TErasureType::ErasureMirror3dc
-                    || StoragePools.Get().at(group->StoragePoolId).BridgeMode || group->VDisksInGroup.empty()
-                    || group->Topology->GetTotalFailRealmsNum() != 3) {
+                    || group->VDisksInGroup.empty() || group->Topology->GetTotalFailRealmsNum() != 3
+                    || !Self.AllowsMirror3dcStateManagement(*group, StoragePools.Get().at(group->StoragePoolId))) {
                 throw TExError() << "GroupId# " << groupId << " is not an ordinary mirror-3-dc group";
             }
             if (definition.HasExpectedGroupGeneration() && definition.GetExpectedGroupGeneration() != group->Generation) {
@@ -1436,9 +1467,8 @@ namespace NKikimr::NBsController {
         }
         for (TGroupId groupId : groups) {
             const TGroupInfo* group = Groups.Find(groupId);
-            bool isBridge = StoragePools.Get().at(group->StoragePoolId).BridgeMode;
-            bool isVirtualGroup = group->VDisksInGroup.empty();
-            if (group->ErasureSpecies != TErasureType::ErasureMirror3dc || isBridge || isVirtualGroup) {
+            if (group->ErasureSpecies != TErasureType::ErasureMirror3dc || group->VDisksInGroup.empty()
+                    || !Self.AllowsMirror3dcStateManagement(*group, StoragePools.Get().at(group->StoragePoolId))) {
                 continue;
             }
             if (group->Topology->GetTotalFailRealmsNum() != 3) {

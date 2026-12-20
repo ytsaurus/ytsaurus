@@ -123,8 +123,6 @@ PEERDIR(
     contrib/ydb/core/tracing
     contrib/ydb/core/transfer
     contrib/ydb/core/tx
-    contrib/ydb/core/tx/cdc_aggregator/service
-    contrib/ydb/core/tx/cdc_aggregator/tablet
     contrib/ydb/core/tx/columnshard
     contrib/ydb/core/tx/columnshard/column_fetching
     contrib/ydb/core/tx/columnshard/data_accessor/cache_policy
@@ -143,6 +141,8 @@ PEERDIR(
     contrib/ydb/core/tx/replication/service
     contrib/ydb/core/tx/scheme_board
     contrib/ydb/core/tx/schemeshard
+    contrib/ydb/core/tx/schemeshard/sql_backup
+    contrib/ydb/core/tx/schemeshard/sql_backup/impl
     contrib/ydb/core/tx/sequenceproxy
     contrib/ydb/core/tx/sequenceshard
     contrib/ydb/core/tx/time_cast
@@ -180,6 +180,7 @@ PEERDIR(
     contrib/ydb/services/bridge
     contrib/ydb/services/cms
     contrib/ydb/services/config
+    contrib/ydb/services/database_management
     contrib/ydb/services/datastreams
     contrib/ydb/services/deprecated/persqueue_v0
     contrib/ydb/services/discovery

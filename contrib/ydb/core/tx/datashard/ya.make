@@ -47,7 +47,6 @@ SRCS(
     build_index/recompute_kmeans.cpp
     build_index/reshuffle_kmeans.cpp
     build_index/secondary_index.cpp
-    cdc_aggregated_heartbeats.cpp
     cdc_stream_heartbeat.cpp
     cdc_stream_key_range.cpp
     cdc_stream_scan.cpp
@@ -495,7 +494,6 @@ PEERDIR(
     contrib/ydb/core/tablet
     contrib/ydb/core/tablet_flat
     contrib/ydb/core/tablet_flat/base
-    contrib/ydb/core/tx/cdc_aggregator/public
     contrib/ydb/core/tx/datashard/hnsw_index
     contrib/ydb/core/tx/datashard/snapshot_retention
     contrib/ydb/core/tx/locks

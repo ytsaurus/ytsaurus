@@ -20,7 +20,6 @@
 #include <contrib/ydb/core/tablet/tablet_monitoring_proxy.h>
 #include <contrib/ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <contrib/ydb/core/testlib/tablet_helpers.h>
-#include <contrib/ydb/core/tx/cdc_aggregator/tablet/tablet.h>
 #include <contrib/ydb/core/tx/coordinator/coordinator.h>
 #include <contrib/ydb/core/tx/long_tx_service/long_tx_service.h>
 #include <contrib/ydb/core/tx/long_tx_service/public/events.h>
@@ -463,8 +462,6 @@ class TFakeHive : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TFake
                 bootstrapperActorId = Boot(ctx, type, &NStat::CreateStatisticsAggregator, DataGroupErasure);
             } else if (type == TTabletTypes::WasmCompileController) {
                 bootstrapperActorId = Boot(ctx, type, &NUdfStore::CreateWasmCompileController, DataGroupErasure);
-            } else if (type == TTabletTypes::CdcAggregator) {
-                bootstrapperActorId = Boot(ctx, type, &NCdcAggregator::CreateCdcAggregator, DataGroupErasure);
             } else {
                 status = NKikimrProto::ERROR;
             }

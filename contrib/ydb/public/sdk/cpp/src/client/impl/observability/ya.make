@@ -3,6 +3,7 @@ INCLUDE(${ARCADIA_ROOT}/contrib/ydb/public/sdk/cpp/sdk_common_arcadia.inc)
 
 SRCS(
     metric_buffer.cpp
+    metric_exporter.cpp
     metrics.cpp
     observation.cpp
     span.cpp
