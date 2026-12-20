@@ -43,6 +43,7 @@ private:
     std::atomic<bool> IsEmpty_ = true;
 
     bool GuardedExpire(TInstant now, const TGuard<TSpinLock>& guard);
+    void CleanupExpired(TInstant now, const TGuard<TSpinLock>& guard);
     void RemoveExpiredCells(TExpirationListType* expirationList, TInstant now, const TGuard<TSpinLock>& guard);
     TExpirationListType& GetExpirationList(NElection::TCellId cellId);
     TInstant GetExpirationTime(NElection::TCellId cellId, TInstant now) const;

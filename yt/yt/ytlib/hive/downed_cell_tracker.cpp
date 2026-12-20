@@ -94,10 +94,6 @@ void TDownedCellTracker::Update(
     TInstant now)
 {
     auto guard = Guard(SpinLock_);
-    if (!toAdd.empty()) {
-        IsEmpty_.store(false);
-    }
-
     for (const auto& id : toRemove) {
         if (auto it = DownedCellIds_.find(id); it != DownedCellIds_.end()) {
             GetExpirationList(id).erase(it->second);
@@ -105,18 +101,36 @@ void TDownedCellTracker::Update(
         }
     }
 
+    CleanupExpired(now, guard);
+
+    bool empty = DownedCellIds_.empty();
     for (const auto& id : toAdd) {
+        auto expirationTime = GetExpirationTime(id, now);
+        if (expirationTime == now) {
+            continue;
+        }
+
         auto& expirationList = GetExpirationList(id);
         if (auto [downedCellIdsIt, inserted] = DownedCellIds_.try_emplace(id, expirationList.end()); inserted) {
+            if (empty) {
+                empty = false;
+                if (IsEmpty_.load()) {
+                    IsEmpty_.store(false);
+                }
+            }
+
             auto it = expirationList.emplace(
                 expirationList.end(),
-                GetExpirationTime(id, now),
+                expirationTime,
                 id);
+
             downedCellIdsIt->second = it;
         }
     }
 
-    GuardedExpire(now, guard);
+    if (empty && !IsEmpty_.load()) {
+        IsEmpty_.store(true);
+    }
 }
 
 bool TDownedCellTracker::GuardedExpire(TInstant now, const TGuard<TSpinLock>& guard)
@@ -127,14 +141,21 @@ bool TDownedCellTracker::GuardedExpire(TInstant now, const TGuard<TSpinLock>& gu
         return true;
     }
 
-    RemoveExpiredCells(&ChaosCellExpirationList_, now, guard);
-    RemoveExpiredCells(&TabletCellExpirationList_, now, guard);
+    CleanupExpired(now, guard);
 
     if (DownedCellIds_.empty()) {
         IsEmpty_.store(true);
     }
 
     return IsEmpty_.load();
+}
+
+void TDownedCellTracker::CleanupExpired(TInstant now, const TGuard<TSpinLock>& guard)
+{
+    YT_VERIFY(SpinLock_.IsLocked());
+
+    RemoveExpiredCells(&ChaosCellExpirationList_, now, guard);
+    RemoveExpiredCells(&TabletCellExpirationList_, now, guard);
 }
 
 void TDownedCellTracker::RemoveExpiredCells(

@@ -59,6 +59,24 @@ TEST(TDownedCellTrackerTest, BanUnbanByTimeout)
     ASSERT_TRUE(downedCellTracker->IsEmpty());
 }
 
+TEST(TDownedCellTrackerTest, ReaddCellAtExpiration)
+{
+    auto config = New<TDownedCellTrackerConfig>();
+    config->ChaosCellExpirationTime = TDuration::Seconds(10);
+    auto tracker = New<TDownedCellTracker>(config);
+    std::vector<TCellId> cells = {MakeRandomId(EObjectType::ChaosCell, TCellTag(1))};
+    auto now = TInstant::Now();
+
+    tracker->Update(/*toRemove*/ {}, /*toAdd*/ cells, now);
+    now += config->ChaosCellExpirationTime;
+    tracker->Update(/*toRemove*/ {}, /*toAdd*/ cells, now);
+
+    EXPECT_FALSE(tracker->IsEmpty());
+    EXPECT_EQ(tracker->RetainDowned(cells, now), cells);
+    now += config->ChaosCellExpirationTime;
+    EXPECT_TRUE(tracker->RetainDowned(cells, now).empty());
+}
+
 TEST(TDownedCellTrackerTest, IndependentExpirationQueues)
 {
     auto config = New<TDownedCellTrackerConfig>();
