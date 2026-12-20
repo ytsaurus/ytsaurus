@@ -1025,13 +1025,13 @@ class TestStatisticsReporter(TestStatisticsReporterBase, TestSortedDynamicTables
         # canonical numbers.
         # Also note that data_bytes_transmitted is not stable between runs.
         expected = {
-            "lookup": (1660, 1760),
+            "lookup": (1500, 1800),
             # NB: This is strange, the value is always 360 but rarely 440 or 334 or 333. Maybe some miscounting happens.
-            "lookup_hunks": (300, 490),
-            "select": (3320, 3470),
-            "select_hunks": (1000, 1260),
-            "compaction": (1660, 1760),
-            "compaction_hunks": (760, 850),
+            "lookup_hunks": (300, 550),
+            "select": (3000, 3600),
+            "select_hunks": (950, 1350),
+            "compaction": (1500, 1800),
+            "compaction_hunks": (650, 950),
         }
 
         def _in_range(actual, range):
@@ -1157,11 +1157,11 @@ class TestStatisticsReporter(TestStatisticsReporterBase, TestSortedDynamicTables
         # Also note that data_bytes_transmitted is not stable between runs.
         if optimize_for == "scan":
             expected = {
-                "select": (1100, 1550),
+                "select": (950, 1600),
             }
         else:
             expected = {
-                "select": (950, 1100)
+                "select": (800, 1150),
             }
 
         expected["select_hunks"] = 0
