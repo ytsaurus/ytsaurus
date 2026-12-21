@@ -245,6 +245,10 @@ void TransformWithIndexStatement(
             index.Path);
     }
 
+    THROW_ERROR_EXCEPTION_IF(
+        indexIt != indices.end() && indexIt->Kind == ESecondaryIndexKind::Projection,
+        "Projection indices cannot be used in WITH INDEX queries; query the index table directly");
+
     if (indexIt != indices.end() && indexIt->Kind == ESecondaryIndexKind::Unfolding) {
         NAst::TReference tableUnfoldedColumn(indexIt->UnfoldedColumns->TableColumn, table.Alias);
         NAst::TReference indexUnfoldedColumn(indexIt->UnfoldedColumns->IndexColumn, index.Alias);

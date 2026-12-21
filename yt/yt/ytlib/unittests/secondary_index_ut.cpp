@@ -663,6 +663,120 @@ TEST_F(TSecondaryIndexTest, OverwriteRow)
     }
 }
 
+TEST_F(TSecondaryIndexTest, Projection)
+{
+    auto tableSchema = New<TTableSchema>(std::vector{
+        TColumnSchema("key1", EValueType::Int64, ESortOrder::Ascending),
+        TColumnSchema("key2", EValueType::Int64, ESortOrder::Ascending),
+        TColumnSchema("sum", EValueType::Int64).SetAggregate("sum"),
+        TColumnSchema("max", EValueType::Int64).SetAggregate("max"),
+        TColumnSchema("plain", EValueType::String),
+    }, true, true);
+    auto indexSchema = New<TTableSchema>(std::vector{
+        TColumnSchema("negated_key1", EValueType::Int64, ESortOrder::Ascending),
+        TColumnSchema("key2", EValueType::Int64, ESortOrder::Ascending),
+        TColumnSchema("sum", EValueType::Int64).SetAggregate("sum"),
+        TColumnSchema("max", EValueType::Int64).SetAggregate("max"),
+    }, true, true);
+    auto evaluatedColumns = New<TTableSchema>(std::vector{
+        TColumnSchema("negated_key1", EValueType::Int64).SetExpression("-key1"),
+    });
+
+    auto row = RowBuffer_->AllocateUnversioned(5);
+    row[0] = MakeUnversionedInt64Value(1, 0);
+    row[1] = MakeUnversionedInt64Value(2, 1);
+    row[2] = MakeUnversionedInt64Value(3, 2, EValueFlags::Aggregate);
+    row[3] = MakeUnversionedInt64Value(4, 3, EValueFlags::Aggregate);
+    row[4] = MakeUnversionedStringValue("unused", 4);
+    auto modification = TUnversionedSubmittedRow{
+        .Command = EWireProtocolCommand::WriteRow,
+        .Row = row,
+        .Locks = {},
+        .SequentialId = 0,
+    };
+
+    auto indexInfo = TIndexInfo();
+    indexInfo.Kind = ESecondaryIndexKind::Projection;
+    indexInfo.EvaluatedColumnsSchema = evaluatedColumns;
+    auto modifications = Run(
+        tableSchema,
+        indexSchema,
+        TRange(&modification, 1),
+        {},
+        indexInfo);
+
+    ASSERT_EQ(modifications.Size(), 1u);
+    const auto& write = std::get<NRowModifications::TWriteRow>(modifications[0]);
+    ASSERT_EQ(write.Row.GetCount(), 4);
+    EXPECT_EQ(write.Row[0].Data.Int64, -1);
+    EXPECT_EQ(write.Row[1].Data.Int64, 2);
+    EXPECT_EQ(write.Row[2].Data.Int64, 3);
+    EXPECT_EQ(write.Row[3].Data.Int64, 4);
+    EXPECT_TRUE(Any(write.Row[2].Flags & EValueFlags::Aggregate));
+    EXPECT_TRUE(Any(write.Row[3].Flags & EValueFlags::Aggregate));
+
+    row[2].Flags = EValueFlags::None;
+    EXPECT_THROW_THAT(
+        Run(tableSchema, indexSchema, TRange(&modification, 1), {}, indexInfo),
+        testing::HasSubstr("accepts only aggregate deltas"));
+    row[2].Flags = EValueFlags::Aggregate;
+
+    modification.Command = EWireProtocolCommand::DeleteRow;
+    EXPECT_THROW_THAT(
+        Run(tableSchema, indexSchema, TRange(&modification, 1), {}, indexInfo),
+        testing::HasSubstr("Cannot delete rows"));
+}
+
+TEST_F(TSecondaryIndexTest, ProjectionSchemaValidation)
+{
+    auto tableSchema = New<TTableSchema>(std::vector{
+        TColumnSchema("key", EValueType::Int64, ESortOrder::Ascending),
+        TColumnSchema("value", EValueType::Int64),
+    }, true, true);
+    auto indexSchema = New<TTableSchema>(std::vector{
+        TColumnSchema("key", EValueType::Int64, ESortOrder::Ascending),
+        TColumnSchema("value", EValueType::Int64).SetAggregate("sum"),
+    }, true, true);
+    auto indexInfo = TIndexInfo();
+    indexInfo.Kind = ESecondaryIndexKind::Projection;
+
+    EXPECT_THROW_THAT(
+        Run(tableSchema, indexSchema, {}, {}, indexInfo),
+        testing::HasSubstr("cannot use non-aggregate table column"));
+
+    auto sumTableSchema = New<TTableSchema>(std::vector{
+        TColumnSchema("key", EValueType::Int64, ESortOrder::Ascending),
+        TColumnSchema("value", EValueType::Int64).SetAggregate("sum"),
+    }, true, true);
+    auto nonAggregateIndexSchema = New<TTableSchema>(std::vector{
+        TColumnSchema("key", EValueType::Int64, ESortOrder::Ascending),
+        TColumnSchema("value", EValueType::Int64),
+    }, true, true);
+    EXPECT_THROW_THAT(
+        Run(sumTableSchema, nonAggregateIndexSchema, {}, {}, indexInfo),
+        testing::HasSubstr("must be aggregate"));
+
+    auto maxTableSchema = New<TTableSchema>(std::vector{
+        TColumnSchema("key", EValueType::Int64, ESortOrder::Ascending),
+        TColumnSchema("value", EValueType::Int64).SetAggregate("max"),
+    }, true, true);
+    EXPECT_THROW_THAT(
+        Run(maxTableSchema, indexSchema, {}, {}, indexInfo),
+        testing::HasSubstr("Aggregate function mismatch"));
+
+    auto maxIndexSchema = New<TTableSchema>(std::vector{
+        TColumnSchema("key", EValueType::Int64, ESortOrder::Ascending),
+        TColumnSchema("value", EValueType::Int64).SetAggregate("max"),
+    }, true, true);
+    auto evaluatedColumns = New<TTableSchema>(std::vector{
+        TColumnSchema("evaluated", EValueType::Int64).SetExpression("value"),
+    });
+    indexInfo.EvaluatedColumnsSchema = evaluatedColumns;
+    EXPECT_THROW_THAT(
+        Run(maxTableSchema, maxIndexSchema, {}, {}, indexInfo),
+        testing::HasSubstr("depends on a non-key column"));
+}
+
 TEST_F(TSecondaryIndexTest, Stress)
 {
     static const std::vector<ESecondaryIndexKind> TestedKinds{

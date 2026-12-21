@@ -274,6 +274,7 @@ DEFINE_ENUM(EMasterReign,
     ((XorAndEvenOddErasureCodecs)                                   (3413))  // babenko
     ((DistributeOriginatorChunkSizes)                               (3414))  // dave11ar
     ((IncreaseMaxMediumCount)                                       (3415))  // aleksandra-zh
+    ((ProjectionSecondaryIndices)                                   (3416))  // sabdenovch
 );
 
 static_assert(TEnumTraits<EMasterReign>::IsMonotonic, "Master reign enum is not monotonic");
