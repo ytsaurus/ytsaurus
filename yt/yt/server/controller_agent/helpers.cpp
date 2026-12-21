@@ -1,8 +1,10 @@
 #include "helpers.h"
 
-#include <yt/yt/server/controller_agent/config.h>
+#include "config.h"
+#include "operation_controller.h"
+
 #include <yt/yt/server/controller_agent/controllers/helpers.h>
-#include <yt/yt/server/controller_agent/operation_controller.h>
+#include <yt/yt/server/controller_agent/controllers/job_memory.h>
 
 #include <yt/yt/ytlib/chunk_client/data_source.h>
 #include <yt/yt/ytlib/chunk_client/helpers.h>
@@ -932,36 +934,7 @@ void ValidateAndEnrichVolumeSpec(TNonNullPtr<TUserJobSpec> spec)
         spec->Volumes[std::move(nameForNewVolume)] = std::move(newVolume);
     }
 
-    i64 totalTmpfsSize = 0;
-    for (const auto& [_, volume] : spec->Volumes) {
-        if (!IsDiskRequestTmpfs(volume->DiskRequest)) {
-            continue;
-        }
-
-        totalTmpfsSize += (*volume->DiskRequest)->DiskSpace;
-    }
-
-    // Memory reserve should be greater than or equal to tmpfs_size (see YT-5518 for more details).
-    if (totalTmpfsSize > spec->MemoryLimit) {
-        THROW_ERROR_EXCEPTION("Total size of tmpfs volumes must be less than or equal to memory limit")
-            .With("tmpfs_size", totalTmpfsSize)
-            .With("memory_limit", spec->MemoryLimit);
-    }
-
-    if (spec->MemoryReserveFactor &&
-        (*spec->MemoryReserveFactor == 1.0 || !spec->IgnoreMemoryReserveFactorLessThanOne))
-    {
-        spec->UserJobMemoryDigestLowerBound = spec->UserJobMemoryDigestDefaultValue = *spec->MemoryReserveFactor;
-    }
-
-    auto memoryDigestLowerLimit = static_cast<double>(totalTmpfsSize) / spec->MemoryLimit;
-    spec->UserJobMemoryDigestDefaultValue = std::min(
-        1.0,
-        std::max(spec->UserJobMemoryDigestDefaultValue, memoryDigestLowerLimit));
-    spec->UserJobMemoryDigestLowerBound = std::min(
-        1.0,
-        std::max(spec->UserJobMemoryDigestLowerBound, memoryDigestLowerLimit));
-    spec->UserJobMemoryDigestDefaultValue = std::max(spec->UserJobMemoryDigestLowerBound, spec->UserJobMemoryDigestDefaultValue);
+    NControllers::ValidateUserJobTmpfsSize(*spec);
 
     if (!spec->DiskSpaceLimit && spec->InodeLimit) {
         THROW_ERROR_EXCEPTION("Option \"inode_limit\" can be specified only with \"disk_space_limit\"");

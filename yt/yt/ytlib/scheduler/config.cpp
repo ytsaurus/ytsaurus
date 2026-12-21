@@ -945,6 +945,9 @@ void TOperationSpecBase::Register(TRegistrar registrar)
         .InRange(1.0, 10.0)
         .Default(std::nullopt);
 
+    registrar.Parameter("enable_adaptive_tmpfs_memory_reserve", &TThis::EnableAdaptiveTmpfsMemoryReserve)
+        .Default(false);
+
     registrar.Parameter("fail_on_job_restart", &TThis::FailOnJobRestart)
         .Default(false);
 

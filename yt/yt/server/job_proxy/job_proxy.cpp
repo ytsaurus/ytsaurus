@@ -1209,7 +1209,7 @@ TJobResult TJobProxy::RunJob()
 
     bool accountTmpfsDuringPreparation =
         GetJobSpecHelper()->GetJobSpecExt().has_user_job_spec() &&
-        GetJobSpecHelper()->GetJobSpecExt().user_job_spec().enable_tmpfs_reservation_overcommit() &&
+        GetJobSpecHelper()->GetJobSpecExt().user_job_spec().enable_adaptive_tmpfs_memory_reserve() &&
         !Config_->TmpfsManager->TmpfsPaths.empty();
     if (accountTmpfsDuringPreparation) {
         HeartbeatExecutor_->Start();

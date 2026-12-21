@@ -337,6 +337,7 @@ const std::vector<TStatisticsDescription>& GetOperationStatisticsDescriptions()
         {"user_job/current_memory/mapped_file", "Current mapped files usage in the user process", "bytes"},
         {"user_job/peak_resident_anon", "Peak resident memory usage in the user process", "bytes"},
         {"user_job/max_memory", "Maximum amount of memory used by the user job during execution, excluding tmpfs", "bytes"},
+        {"user_job/max_memory_including_tmpfs", "Peak combined user job memory and tmpfs usage, respecting include_memory_mapped_files", "bytes"},
         {"user_job/memory_reserve", "Amount of memory guaranteed to the user job at the time of start", "bytes"},
         {"user_job/memory_limit", "Memory limit from operation specification", "bytes"},
         {"user_job/cumulative_memory_mb_sec", "Integral of the memory used", "MB*sec"},
