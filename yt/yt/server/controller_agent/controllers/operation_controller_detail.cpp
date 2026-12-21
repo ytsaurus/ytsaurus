@@ -10971,17 +10971,6 @@ void TOperationControllerBase::InitUserJobSpecTemplate(
     // Local environment.
     fillEnvironment(jobSpecConfig->Environment);
 
-    jobSpec->add_environment(Format("YT_OPERATION_ID=%v", OperationId_));
-
-    if (jobSpecConfig->ExtraEnvironment.contains(EExtraEnvironment::DiscoveryServerAddresses)) {
-        auto addresses = ConvertToYsonString(Client_->GetNativeConnection()->GetDiscoveryServerAddresses(), EYsonFormat::Text);
-        jobSpec->add_environment(Format("YT_DISCOVERY_ADDRESSES=%v", addresses));
-    }
-
-    if (jobSpecConfig->DockerImage) {
-        jobSpec->add_environment(Format("YT_JOB_DOCKER_IMAGE=%v", *jobSpecConfig->DockerImage));
-    }
-
     BuildFileSpecs(jobSpec, files, jobSpecConfig, Config_->EnableBypassArtifactCache);
 
     if (jobSpecConfig->Monitoring->Enable) {
@@ -11044,6 +11033,17 @@ void TOperationControllerBase::InitUserJobSpecTemplate(
         for (const auto& volumeMount : sidecarSpec->SidecarVolumeMounts) {
             ToProto(protoSidecar.add_sidecar_volume_mounts(), *volumeMount);
         }
+    }
+
+    AddSharedJobEnvironmentVariable(jobSpec, "YT_OPERATION_ID", ToString(OperationId_));
+
+    if (jobSpecConfig->ExtraEnvironment.contains(EExtraEnvironment::DiscoveryServerAddresses)) {
+        auto addresses = ConvertToYsonString(Client_->GetNativeConnection()->GetDiscoveryServerAddresses(), EYsonFormat::Text);
+        AddSharedJobEnvironmentVariable(jobSpec, "YT_DISCOVERY_ADDRESSES", addresses.AsStringBuf());
+    }
+
+    if (jobSpecConfig->DockerImage) {
+        AddSharedJobEnvironmentVariable(jobSpec, "YT_JOB_DOCKER_IMAGE", *jobSpecConfig->DockerImage);
     }
 
     // If any of the Docker images from the main job or from the sidecars requires Docker auth,
@@ -11109,6 +11109,11 @@ void TOperationControllerBase::InitUserJobSpec(
             Options_->SlotContainerMemoryOverhead);
     }
 
+    // COMPAT(krasovav): Older snapshots only store the template environment on the main job.
+    if (!jobSpec->sidecars().empty()) {
+        RestoreSidecarTemplateEnvironments(jobSpec, *joblet->Task->GetUserJobSpec());
+    }
+
     auto fillEnvironment = [&] (const auto& setEnvironmentVariable) {
         setEnvironmentVariable("YT_JOB_INDEX", ToString(joblet->JobIndex));
         setEnvironmentVariable("YT_TASK_JOB_INDEX", ToString(joblet->TaskJobIndex));
@@ -11124,11 +11129,11 @@ void TOperationControllerBase::InitUserJobSpec(
     };
 
     fillEnvironment([&jobSpec] (TStringBuf key, TStringBuf value) {
-        jobSpec->add_environment(Format("%v=%v", key, value));
+        AddSharedJobEnvironmentVariable(jobSpec, key, value);
     });
 
     if (joblet->StartRowIndex >= 0) {
-        jobSpec->add_environment(Format("YT_START_ROW_INDEX=%v", joblet->StartRowIndex));
+        AddSharedJobEnvironmentVariable(jobSpec, "YT_START_ROW_INDEX", ToString(joblet->StartRowIndex));
     }
 
     if (jobSpec->has_gpu_check_binary_path()) {

@@ -54,6 +54,8 @@
 
 #include <yt/yt/ytlib/query_client/functions_cache.h>
 
+#include <yt/yt/ytlib/scheduler/helpers.h>
+
 #include <yt/yt/ytlib/table_client/config.h>
 #include <yt/yt/ytlib/table_client/helpers.h>
 #include <yt/yt/ytlib/table_client/schemaful_reader_adapter.h>
@@ -83,6 +85,7 @@
 #include <yt/yt/core/concurrency/periodic_executor.h>
 #include <yt/yt/core/concurrency/thread_pool.h>
 
+#include <yt/yt/core/misc/collection_helpers.h>
 #include <yt/yt/core/misc/finally.h>
 #include <yt/yt/core/misc/fs.h>
 #include <yt/yt/core/misc/pattern_formatter.h>
@@ -93,6 +96,8 @@
 #include <yt/yt/core/rpc/server.h>
 
 #include <yt/yt/core/ypath/tokenizer.h>
+
+#include <library/cpp/yt/containers/ordered_hash_map.h>
 
 #include <library/cpp/yt/cpu_clock/clock.h>
 
@@ -112,6 +117,8 @@
 #include <util/system/execpath.h>
 #include <util/system/fs.h>
 #include <util/system/shellcommand.h>
+
+#include <algorithm>
 
 namespace NYT::NJobProxy {
 
@@ -325,13 +332,31 @@ public:
             Config_->AdaptiveRowCountUpperBound);
     }
 
+    void PrepareExecution(const IJobProxyEnvironmentPtr& environment) override
+    {
+        for (const auto& [name, proto] : UserJobSpec_.sidecars()) {
+            auto& sidecar = Sidecars_[name];
+            sidecar.Spec = New<NScheduler::TSidecarJobSpec>();
+            FromProto(sidecar.Spec.Get(), proto);
+            for (const auto& [key, value] : proto.environment()) {
+                sidecar.Environment.emplace(key, value);
+            }
+        }
+
+        UserJobWriteController_->Init(IOStartTime_);
+        PreparePipes();
+        PrepareEnvironment();
+
+        if (!Sidecars_.empty()) {
+            environment->StartSidecars(Sidecars_);
+        }
+
+        PrepareExecutorConfig();
+    }
+
     TJobResult Run() override
     {
         YT_TLOG_INFO("Starting job process");
-
-        UserJobWriteController_->Init(IOStartTime_);
-
-        Prepare();
 
         bool expected = false;
         if (!JobErrorPromise_.IsSet() && Prepared_.compare_exchange_strong(expected, true)) {
@@ -712,8 +737,8 @@ private:
     std::vector<TCallback<void()>> FinalizeActions_;
 
     TFuture<void> ProcessFinished_;
-    std::vector<std::string> EnvironmentNameValuePairs_;
-    THashMap<std::string, int> EnvironmentNameToIndex_;
+    TOrderedHashMap<std::string, std::string> EnvironmentPairsByName_;
+    THashMap<std::string, TSidecarStartInfo> Sidecars_;
 
     std::optional<TExecutorInfo> ExecutorInfo_;
 
@@ -766,11 +791,11 @@ private:
     {
 #ifdef _linux_
         std::vector<std::string> shellEnvironment;
-        shellEnvironment.reserve(EnvironmentNameValuePairs_.size());
+        shellEnvironment.reserve(EnvironmentPairsByName_.size());
         std::vector<std::string> visibleEnvironment;
-        visibleEnvironment.reserve(EnvironmentNameValuePairs_.size());
+        visibleEnvironment.reserve(EnvironmentPairsByName_.size());
 
-        for (const auto& variable : EnvironmentNameValuePairs_) {
+        for (const auto& [_, variable] : EnvironmentPairsByName_) {
             if (variable.starts_with(NControllerAgent::SecureVaultEnvPrefix) &&
                 !UserJobSpec_.enable_secure_vault_variables_in_job_shell())
             {
@@ -831,13 +856,6 @@ private:
                 YT_ABORT();
         }
 #endif
-    }
-
-    void Prepare()
-    {
-        PreparePipes();
-        PrepareEnvironment();
-        PrepareExecutorConfig();
     }
 
     void CleanupUserProcesses() const
@@ -1384,7 +1402,10 @@ private:
                 auto pipe = CreateNamedPipe();
 
                 auto typeStr = FormatEnum(JobProfiler_->GetUserJobProfilerSpec()->Type);
-                SetEnvironmentVariable(Format("YT_%v_PROFILER_PATH", to_upper(TString(typeStr))), Host_->AdjustPath(pipe->GetPath()));
+                SetEnvironmentVariable(
+                    Format("YT_%v_PROFILER_PATH", to_upper(TString(typeStr))),
+                    Host_->AdjustPath(pipe->GetPath()),
+                    EEnvironmentVariableTarget::JobOnly);
 
                 ProfilePipeReader_ = PrepareOutputPipeReader(
                     std::move(pipe),
@@ -1407,29 +1428,30 @@ private:
         YT_TLOG_INFO("Pipes initialized");
     }
 
-    void SetEnvironmentVariable(const std::string& nameValuePair)
+    void ApplyEnvironmentAssignment(const std::string& nameValuePair)
     {
-        if (auto [name, value] = ParseEnvironNameValuePair(nameValuePair); value) {
-            if (auto* index = EnvironmentNameToIndex_.FindPtr(name)) {
-                EnvironmentNameValuePairs_[*index] = nameValuePair;
-            } else {
-                EnvironmentNameValuePairs_.push_back(nameValuePair);
-                EnvironmentNameToIndex_[name] = std::ssize(EnvironmentNameValuePairs_) - 1;
-            }
-        } else {
-            ResetEnvironmentVariable(std::string(name));
+        auto [name, value] = ParseEnvironNameValuePair(nameValuePair);
+        if (value) {
+            EnvironmentPairsByName_[name] = nameValuePair;
+        } else if (auto it = EnvironmentPairsByName_.find(name); it != EnvironmentPairsByName_.end()) {
+            // Keep the original position if the variable is set again.
+            it->second.clear();
         }
     }
 
-    void SetEnvironmentVariable(const std::string& name, const std::string& value)
+    void SetEnvironmentVariable(
+        TStringBuf name,
+        TStringBuf value,
+        EEnvironmentVariableTarget target)
     {
-        SetEnvironmentVariable(Format("%v=%v", name, value));
-    }
-
-    void ResetEnvironmentVariable(const std::string& name)
-    {
-        if (auto* index = EnvironmentNameToIndex_.FindPtr(name)) {
-            EnvironmentNameValuePairs_[*index] = "";
+        const bool setForBoth = target == EEnvironmentVariableTarget::JobAndSidecars;
+        if (target == EEnvironmentVariableTarget::JobOnly || setForBoth) {
+            EnvironmentPairsByName_[name] = Format("%v=%v", name, value);
+        }
+        if (target == EEnvironmentVariableTarget::SidecarsOnly || setForBoth) {
+            for (auto& [_, sidecar] : Sidecars_) {
+                sidecar.Environment[name] = value;
+            }
         }
     }
 
@@ -1442,48 +1464,65 @@ private:
 
         if (Config_->ForwardAllEnvironmentVariables) {
             for (const auto& pair : GetEnvironNameValuePairs()) {
-                SetEnvironmentVariable(pair);
+                ApplyEnvironmentAssignment(pair);
             }
         }
 
         for (const auto& variable : Config_->EnvironmentVariables) {
             if (variable->ForwardToUserJob.value_or(false) && !Config_->ForwardAllEnvironmentVariables) {
                 // Set environment variable if it is not forwarded yet.
-                SetEnvironmentVariable(variable->Name, TryGetEnvValue(variable->Name).value_or(""));
+                auto value = TryGetEnvValue(variable->Name).value_or("");
+                ApplyEnvironmentAssignment(Format("%v=%v", variable->Name, value));
             } else if (!variable->ForwardToUserJob.value_or(true) && Config_->ForwardAllEnvironmentVariables) {
                 // Unset environment variable if it should not be forwarded with all variables.
-                ResetEnvironmentVariable(variable->Name);
+                ApplyEnvironmentAssignment(variable->Name);
             }
         }
 
         if (UserJobSpec_.has_network_project()) {
-            SetEnvironmentVariable(Format("YT_NETWORK_PROJECT_ID=%v", UserJobSpec_.network_project().id()));
+            SetEnvironmentVariable(
+                "YT_NETWORK_PROJECT_ID",
+                ToString(UserJobSpec_.network_project().id()),
+                EEnvironmentVariableTarget::JobAndSidecars);
         }
 
         if (UserJobSpec_.enable_rpc_proxy_in_job_proxy()) {
-            SetEnvironmentVariable("YT_JOB_PROXY_SOCKET_PATH", ToString(Host_->GetJobProxyUnixDomainSocketPath()));
+            SetEnvironmentVariable(
+                "YT_JOB_PROXY_SOCKET_PATH",
+                ToString(Host_->GetJobProxyUnixDomainSocketPath()),
+                EEnvironmentVariableTarget::JobOnly);
         }
 
-        SetEnvironmentVariable("YT_JOB_PROXY_GRPC_SOCKET_PATH", ToString(Host_->GetJobProxyGrpcUnixDomainSocketPath()));
-        SetEnvironmentVariable("YT_JOB_PROXY_HTTP_SOCKET_PATH", ToString(Host_->GetJobProxyHttpUnixDomainSocketPath()));
+        SetEnvironmentVariable(
+            "YT_JOB_PROXY_GRPC_SOCKET_PATH",
+            ToString(Host_->GetJobProxyGrpcUnixDomainSocketPath()),
+            EEnvironmentVariableTarget::JobOnly);
+        SetEnvironmentVariable(
+            "YT_JOB_PROXY_HTTP_SOCKET_PATH",
+            ToString(Host_->GetJobProxyHttpUnixDomainSocketPath()),
+            EEnvironmentVariableTarget::JobOnly);
 
-        // Image environment values are applied verbatim, without $(...)-pattern
-        // substitution, so that values like "$(...)" survive as literals.
+        // The image environment belongs to the main job. Keep $(...) patterns literal.
         for (const auto& pair : UserJobSpec_.docker_image_environment()) {
-            SetEnvironmentVariable(pair);
+            auto [name, value] = ParseEnvironNameValuePair(pair);
+            YT_VERIFY(value);
+            SetEnvironmentVariable(name, *value, EEnvironmentVariableTarget::JobOnly);
         }
 
         for (const auto& pair : UserJobSpec_.environment()) {
-            SetEnvironmentVariable(formatter.Format(pair));
+            ApplyEnvironmentAssignment(formatter.Format(pair));
         }
 
         for (int index = 0; index < std::ssize(Ports_); ++index) {
-            SetEnvironmentVariable(Format("YT_PORT_%v", index), ToString(Ports_[index]));
+            SetEnvironmentVariable(
+                Format("YT_PORT_%v", index),
+                ToString(Ports_[index]),
+                EEnvironmentVariableTarget::JobAndSidecars);
         }
 
         if (auto jobProfilerSpec = JobProfiler_->GetUserJobProfilerSpec()) {
             auto spec = ConvertToYsonString(jobProfilerSpec, EYsonFormat::Text);
-            SetEnvironmentVariable("YT_JOB_PROFILER_SPEC", spec.ToString());
+            SetEnvironmentVariable("YT_JOB_PROFILER_SPEC", spec.ToString(), EEnvironmentVariableTarget::JobOnly);
 
             YT_TLOG_INFO("User job profiler is enabled")
                 .With("Spec", spec);
@@ -1491,14 +1530,35 @@ private:
 
         if (!UserJobSpec_.use_yamr_descriptors()) {
             int jobFirstOutputTableFD = GetJobFirstOutputTableFDFromSpec(UserJobSpec_);
-            SetEnvironmentVariable("YT_FIRST_OUTPUT_TABLE_FD", ToString(jobFirstOutputTableFD));
+            SetEnvironmentVariable(
+                "YT_FIRST_OUTPUT_TABLE_FD",
+                ToString(jobFirstOutputTableFD),
+                EEnvironmentVariableTarget::JobOnly);
         }
 
-        SetEnvironmentVariable("YT_NODE_HOST", Host_->GetLocalHostName());
+        SetEnvironmentVariable("YT_NODE_HOST", Host_->GetLocalHostName(), EEnvironmentVariableTarget::JobAndSidecars);
 
-        const auto& environment = UserJobEnvironment_->GetEnvironmentVariables();
-        for (const auto& variable : environment) {
-            SetEnvironmentVariable(variable);
+        UserJobEnvironment_->ApplyEnvironmentVariables(
+            [this] (TStringBuf name, TStringBuf value, EEnvironmentVariableTarget target) {
+                SetEnvironmentVariable(name, value, target);
+            });
+
+        if (auto portoConfig = Config_->JobEnvironment.TryGetConcrete<TPortoJobEnvironmentConfig>()) {
+            const bool setSidecarAddresses = !Config_->DisableNetwork && portoConfig->PortoExecutor->EnableNetworkIsolation;
+            for (int index = 0; index < std::ssize(Config_->NetworkAddresses); ++index) {
+                const auto& networkAddress = Config_->NetworkAddresses[index];
+                // TODO(babenko): migrate to std::string
+                auto name = Format("YT_IP_ADDRESS_%v", to_upper(TString(networkAddress->Name)));
+                SetEnvironmentVariable(name, ToString(networkAddress->Address), EEnvironmentVariableTarget::JobOnly);
+
+                if (setSidecarAddresses) {
+                    // Exec node assigns sidecar addresses in the same order as the job's named networks.
+                    for (auto& [sidecarName, sidecar] : Sidecars_) {
+                        const auto& addresses = GetOrCrash(Config_->SidecarNetworkAddresses, sidecarName);
+                        sidecar.Environment[name] = ToString(addresses[index]);
+                    }
+                }
+            }
         }
     }
 
@@ -1805,8 +1865,8 @@ private:
 
         executorConfig->Pipes = PipeConfigs_;
 
-        executorConfig->Environment.reserve(EnvironmentNameValuePairs_.size());
-        for (const auto& variable : EnvironmentNameValuePairs_) {
+        executorConfig->Environment.reserve(EnvironmentPairsByName_.size());
+        for (const auto& [_, variable] : EnvironmentPairsByName_) {
             if (!variable.empty()) {
                 executorConfig->Environment.push_back(variable);
             }

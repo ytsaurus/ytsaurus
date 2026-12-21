@@ -1246,9 +1246,7 @@ TJobResult TJobProxy::RunJob()
 
     CpuMonitor_->Start();
 
-    if (GetJobSpecHelper()->HasSidecars()) {
-        environment->StartSidecars(GetJobSpecHelper()->GetJobSpecExt());
-    }
+    job->PrepareExecution(environment);
 
     if (auto eventsOnFsConfig = Config_->JobTestingOptions->EventsOnFs) {
         WaitFor(

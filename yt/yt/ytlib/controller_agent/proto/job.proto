@@ -209,6 +209,9 @@ message TSidecarJobSpec
     optional TGracefulShutdownSpec graceful_shutdown = 6;
 
     repeated TVolumeMount sidecar_volume_mounts = 7;
+
+    // Environment variables supplied by the controller when starting the sidecar.
+    map<string, string> environment = 8;
 }
 
 message TVolume
