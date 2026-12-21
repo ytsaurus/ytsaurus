@@ -46,7 +46,8 @@ private:
 
     YT_DECLARE_SPIN_LOCK(TSpinLock, CellIdsLock_);
     std::vector<NObjectClient::TCellId> CellIds_;
-    //! Cells where creation last failed; cleared whenever the cell list is refetched.
+    //! Cells where lease creation failed because the cell was disabled or the error was retryable.
+    //! A successful creation removes its cell. Only a successful refetch clears the whole set.
     THashSet<NObjectClient::TCellId> FailedCellIds_;
     TInstant CellIdsDeadline_ = TInstant::Zero();
     //! The refetch in flight, if any; concurrent creations share it instead of each hitting Cypress.

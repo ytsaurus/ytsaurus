@@ -2653,7 +2653,8 @@ private:
                         .With("CoordinatorCellIds", coordinatorCellIds);
 
                     if (coordinatorCellIds.empty()) {
-                        THROW_ERROR_EXCEPTION(NTransactionClient::EErrorCode::ChaosCoordinatorsAreNotAvailable,
+                        THROW_ERROR_EXCEPTION(
+                            NTransactionClient::EErrorCode::ChaosCoordinatorsAreNotAvailable,
                             "Coordinators are not available")
                             .With("chaos_lease_id", chaosLeaseId);
                     }
