@@ -2067,6 +2067,9 @@ void TDistributionEmulation::CalculateTargetValues()
         double coef = workerMight / workerMightSums[EBalanceResource::Cpu];
         for (const auto& [computationId, info] : InfoByComputations_) {
             auto apply = [&coef, &workerMightSums] (TEmulationTarget& target, const TEmulationPartitionSet& info) {
+                if (info.Count == 0) {
+                    return;
+                }
                 target.Count = info.Count * coef;
                 for (auto resource : TEnumTraits<EBalanceResource>::GetDomainValues()) {
                     target.Usage[resource] = info.Usage[resource] / workerMightSums[resource];
@@ -2587,19 +2590,25 @@ TRebalanceActions TBalancer::DistributeStrayPartitionsPhase2(EPartitionState par
             return result;
         }
 
-        // Choose the worker that minimizes the deep-balancing score after placing this partition.
         Emulation_.DelStrayPartition(partitionId, info);
         std::optional<std::string> bestWorkerAddress;
-        double bestScore = 0;
-        bool found = false;
+        std::pair<double, double> bestScore;
         for (const auto& workerAddress : workerCandidates) {
-            Emulation_.AddPartition(partitionId, info, workerAddress);
-            double score = GetScore(computationId);
-            Emulation_.DelPartition(partitionId, info, workerAddress);
-            if (!found || score < bestScore) {
+            // Only executing partitions contribute to the load score.
+            double loadScore = 0.;
+            if (partitionState == EPartitionState::Executing) {
+                Emulation_.AddPartition(partitionId, info, workerAddress);
+                loadScore = GetScore(computationId);
+                Emulation_.DelPartition(partitionId, info, workerAddress);
+            }
+
+            // Break ties by the projected job count for this phase, weighted by worker speed.
+            const auto& worker = workers.at(workerAddress);
+            int count = (worker.InfoOverall.*infoType).Count;
+            auto score = std::pair(loadScore, (count + 1) * worker.WorkerCoef);
+            if (!bestWorkerAddress || score < bestScore) {
                 bestScore = score;
                 bestWorkerAddress = workerAddress;
-                found = true;
             }
         }
         YT_VERIFY(bestWorkerAddress);
@@ -2976,6 +2985,10 @@ bool TBalancer::WorkerLoadUneven() const
 double TBalancer::GetScore([[maybe_unused]] const TComputationId& computationId)
 {
     double totalSize = Emulation_.GetInfo().Executing.Count;
+    if (totalSize == 0) {
+        return 0.;
+    }
+
     double computationSize = Emulation_.GetInfo(computationId).Executing.Count;
     return Emulation_.GetRelativeDeviation() + Emulation_.GetRelativeDeviation(computationId) * computationSize / totalSize;
 }
@@ -3172,11 +3185,14 @@ void TBalancer::ApplyAll(const TRebalanceActions& actions)
 
 double TBalancer::GetTotalScore() const
 {
-    double result = Emulation_.GetRelativeDeviation();
     double totalSize = Emulation_.GetInfo().Executing.Count;
+    if (totalSize == 0) {
+        return 0.;
+    }
 
+    double result = Emulation_.GetRelativeDeviation();
     for (const auto& [computationId, computationInfo] : Emulation_.ComputationInfos()) {
-        double computationSize = Emulation_.GetInfo(computationId).Executing.Count;
+        double computationSize = computationInfo.Executing.Count;
         result += Emulation_.GetRelativeDeviation(computationId) * computationSize / totalSize;
     }
 

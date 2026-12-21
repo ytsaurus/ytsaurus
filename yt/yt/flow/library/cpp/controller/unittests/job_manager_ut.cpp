@@ -4209,6 +4209,38 @@ TEST_F(TJobBalancerTest, SlowBalancingSpreadsConcentratedOnePartitionComputation
         << " single-partition computations piled on one worker";
 }
 
+TEST_F(TJobBalancerTest, SpreadJobsWithEqualLoadScores)
+{
+    for (auto state : {EPartitionState::Executing, EPartitionState::Completing, EPartitionState::Interrupting}) {
+        SCOPED_TRACE(ToString(state));
+        Reset();
+        PrepareBalancerTest(4, std::vector<TComputationDescription>(40, {.PartitionCount = 1}));
+
+        if (state == EPartitionState::Executing) {
+            // With memory as the only resource, new jobs have no load estimates.
+            auto dynamicSpec = FlowView->CurrentDynamicSpec->GetValue();
+            dynamicSpec->JobManager->BalanceWeights[EBalanceResource::Cpu] = 0.;
+            dynamicSpec->JobManager->BalanceWeights[EBalanceResource::Memory] = 1.;
+            JobManager->Reconfigure(dynamicSpec);
+        } else {
+            const auto& layout = FlowView->State->ExecutionSpec->Layout;
+            FlowView->State->StartMutation();
+            for (const auto& id : GetPartitionIds()) {
+                auto partition = CloneYsonStruct(GetOrCrash(layout->Partitions, id));
+                partition->State = state;
+                layout->UpdatePartition(partition);
+            }
+            FlowView->State->CommitMutation();
+        }
+
+        DistributeJobs();
+        auto counts = GetJobCountOnWorker();
+        for (int i = 0; i < WorkerCount; ++i) {
+            EXPECT_EQ(counts[GetWorkerAddress(i)], 10);
+        }
+    }
+}
+
 //! Many computations with a single partition each. Per-computation balance is trivial (one
 //! partition), but the partitions must still be spread across all workers. The fast-path stray
 //! distribution used to pick a worker by this-computation load only, which cannot distinguish
