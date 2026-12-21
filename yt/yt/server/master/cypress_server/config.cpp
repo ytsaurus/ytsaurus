@@ -124,6 +124,10 @@ void TDynamicCypressManagerConfig::Register(TRegistrar registrar)
     registrar.Parameter("enable_preserve_acl_during_move", &TThis::EnablePreserveAclDuringMove)
         .Default(true);
 
+    registrar.Parameter("enable_acl_reset_on_copy_to_sequoia", &TThis::EnableAclResetOnCopyToSequoia)
+        .Default(false)
+        .DontSerializeDefault();
+
     registrar.Parameter("max_attribute_filter_size_to_log", &TThis::MaxAttributeFilterSizeToLog)
         .Default(20)
         .GreaterThan(0);
