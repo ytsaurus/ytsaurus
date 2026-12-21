@@ -1,5 +1,6 @@
 #include <yt/yql/agent/config.h>
 #include <yt/yql/agent/interop.h>
+#include <yt/yql/agent/yql_agent.h>
 
 #include <yt/yql/plugin/qtworker/helpers.h>
 
@@ -71,6 +72,43 @@ TYqlAgentConfigPtr LoadYqlAgentConfig(
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TEST(TYqlProgressTest, TaskInfoOnly)
+{
+    const TString tasks = R"({Write=[{Tasks=[{Category=ytflow;Url="/pythia/flows/graph?path=%2F%2Fhome%2Fexample"}]}]})";
+    auto progress = BuildYqlProgress({.TaskInfo = tasks});
+
+    EXPECT_EQ(progress.task_info(), tasks);
+    EXPECT_FALSE(progress.has_result());
+    EXPECT_FALSE(progress.has_main_revision());
+    EXPECT_EQ(BuildYqlProgress({}).ByteSizeLong(), 0u);
+}
+
+TEST(TYqlProgressTest, TaskInfoWithRevisions)
+{
+    const TString tasks = R"({Write=[{Tasks=[{Category=ytflow;Flow={Cluster=pythia;PipelinePath="//home/example"}}]}]})";
+    auto progress = BuildYqlProgress({
+        .YsonResult = "[]",
+        .Plan = "{}",
+        .ProgressTruncated = false,
+        .TaskInfo = tasks,
+        .MainRevision = 42,
+        .ProgressRevision = 7,
+    });
+
+    EXPECT_EQ(progress.task_info(), tasks);
+    EXPECT_EQ(progress.plan(), "{}");
+    EXPECT_TRUE(progress.has_progress_truncated());
+    EXPECT_FALSE(progress.progress_truncated());
+    EXPECT_EQ(progress.main_revision(), 42u);
+    EXPECT_EQ(progress.progress_revision(), 7u);
+    EXPECT_FALSE(progress.has_result());
+
+    auto unchanged = BuildYqlProgress({.MainRevision = 42});
+    EXPECT_EQ(unchanged.main_revision(), progress.main_revision());
+    EXPECT_FALSE(unchanged.has_task_info());
+    EXPECT_FALSE(unchanged.has_plan());
+}
 
 TEST(TYqlAgentConfigTest, RequiresAbsoluteFileStoragePathForProcessPlugin)
 {
