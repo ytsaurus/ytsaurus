@@ -497,6 +497,7 @@ struct TJobProxyInternalConfig
 
     //! Network addresses to bind into container.
     std::vector<TUserJobNetworkAddressPtr> NetworkAddresses;
+    THashMap<std::string, std::vector<NNet::TIP6Address>> SidecarNetworkAddresses;
 
     bool AbortOnUnrecognizedOptions;
 
