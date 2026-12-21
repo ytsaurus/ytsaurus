@@ -2,6 +2,10 @@
 
 #include <yt/yt/flow/library/cpp/misc/proto/node_info.pb.h>
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
 namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -12,6 +16,36 @@ std::string TNodeInfoBase::GetIdentifyingString() const
         Name,
         RpcAddress,
         IncarnationId);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+std::optional<int> TNodeInfoBase::GetCpuCount() const
+{
+    if (!VcpuFactor || !VcpuLimit ||
+        !std::isfinite(*VcpuFactor) || *VcpuFactor <= 0 ||
+        !std::isfinite(*VcpuLimit) || *VcpuLimit < 0)
+    {
+        return std::nullopt;
+    }
+
+    if (*VcpuLimit == 0) {
+        return 1;
+    }
+
+    auto milliVcpuPerCpu = 1000.0 * *VcpuFactor;
+    auto cpuCount = *VcpuLimit / milliVcpuPerCpu;
+    if (cpuCount >= std::numeric_limits<int>::max()) {
+        return std::numeric_limits<int>::max();
+    }
+
+    // Verify the lower integer in the original units: division may round an exact budget upward.
+    auto lowerCpuCount = std::floor(cpuCount);
+    if (lowerCpuCount > 0 && lowerCpuCount * milliVcpuPerCpu >= *VcpuLimit) {
+        cpuCount = lowerCpuCount;
+    }
+
+    return std::max(1, static_cast<int>(std::ceil(cpuCount)));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

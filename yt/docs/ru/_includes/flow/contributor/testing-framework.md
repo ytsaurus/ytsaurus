@@ -35,6 +35,7 @@ sudo sysctl -p
 || `DUMP_BACKTRACES_IF_HANGS` | `0` | `0`, `1` | Записывать на диск бектрейсы потоков и файберов запущенных процессов Flow при непойманном `WaitFailed` во время остановки. ||
 || `FLOW_BINARY_PATH` | | абсолютный путь | Использовать фиксированный бинарь пайплайна — например, собранный с thread-санитайзером. ||
 || `ERROR_BACKTRACE_ENRICHER_LEVEL` | `enabled_for_not_native_errors` | [см. enum]({{source-root}}/yt/yt/flow/cpp/misc/error_backtrace_enricher.h) | Управляет добавлением бектрейсов к ошибкам в логах. ||
+|| `YTFLOW_CPU_LIMIT`, `YTFLOW_CPU_TO_VCPU_FACTOR` | | | [Бюджет CPU](../../../flow/concepts/spec.md#cpu-budget): автоматический выбор размера пулов и приоритет переопределений. ||
 |#
 
 Примеры:

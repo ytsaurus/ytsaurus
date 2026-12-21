@@ -211,6 +211,29 @@ This is the config for a Flow cluster node.
 
 {% include notitle [_](../../../flow/generated_docs/NYT_NFlow_TFlowNodeConfig.md) %}
 
+### CPU budget {#cpu-budget}
+
+On large CI machines or local hosts, automatic thread pools can allocate more threads than a Flow process needs. Set `YTFLOW_CPU_LIMIT` in the environment of workers and other Flow nodes that launch a C++ companion. The worker job pool uses its worker’s CPU budget; each C++ companion execution pool uses the budget of its launching node.
+
+For example, set a budget and an explicit conversion factor before starting the processes:
+
+```bash
+export YTFLOW_CPU_LIMIT=6000
+export YTFLOW_CPU_TO_VCPU_FACTOR=1
+```
+
+`YTFLOW_CPU_LIMIT` is a nonnegative integer in milli-vCPU: `1000` is one vCPU. Flow converts the budget to CPU core equivalents using the node's CPU-to-vCPU factor, then rounds up to whole threads, with a minimum of one thread per automatic pool. A zero budget also uses one thread. With a factor of `1`, `6000` allows at most six threads per automatic pool; with a factor of `1.5`, it allows at most four. The budget cannot increase a known CPU allocation or the detected host CPU count.
+
+The optional `YTFLOW_CPU_TO_VCPU_FACTOR` overrides the node's detected conversion factor. Its value must be a positive finite number. An unset or empty factor keeps normal detection; with `YTFLOW_CPU_LIMIT` set, an unknown factor defaults to `1`. Setting the factor alone does not establish a CPU budget when none is known.
+
+An explicit `job_tracker.job_threads` takes precedence over automatic sizing. An unset or empty `YTFLOW_CPU_LIMIT` leaves the normal budget detection in place. These settings do not enforce an operating-system CPU quota.
+
+The Flow test framework defaults the limit to `6000` and keeps automatic factor detection. Both values can be overridden with same-named `--test-param` parameters. Effective nonempty values are forwarded to vanilla jobs; companions receive their launching node’s resolved CPU budget.
+
+The vanilla launcher persists these nonempty values in the ordinary job environment in the operation spec, so reanimate does not require them again.
+
+Raising these parameters does not change the CPU resources allocated to vanilla jobs. When Flow resolves an allocation of one CPU with factor `1`, the job uses one thread in its automatic pools, even with a limit of `6000`.
+
 ### Controller
 
 {% include notitle [_](../../../flow/generated_docs/NYT_NFlow_NController_TControllerConfig.md) %}

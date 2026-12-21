@@ -2,6 +2,8 @@
 
 #include <yt/yt/flow/library/cpp/companion/server/config.h>
 
+#include <yt/yt/flow/library/cpp/misc/node_info.h>
+
 #include <yt/yt/flow/library/cpp/companion/server/unittest/env_guard.h>
 
 #include <yt/yt/core/http/config.h>
@@ -32,6 +34,18 @@ TEST_F(TCompanionEnvConfigTest, ParsesFullConfig)
     EXPECT_TRUE(config->HttpClientConfig);
     EXPECT_TRUE(config->HttpsClientConfig);
     EXPECT_EQ(config->HttpPollerThreads, 1);
+}
+
+TEST_F(TCompanionEnvConfigTest, ParsesNodeCpuBudget)
+{
+    SetEnv("YT_FLOW_MODE", "Worker");
+    SetEnv(
+        "YT_FLOW_COMPANION_CONFIG",
+        R"({transport="yt_rpc";port=12345;node_info={vcpu_factor=1.5;vcpu_limit=6000}})");
+
+    auto config = LoadCompanionExecutionConfigFromEnv();
+    ASSERT_TRUE(config->NodeInfo);
+    EXPECT_EQ(config->NodeInfo->GetCpuCount(), 4);
 }
 
 TEST_F(TCompanionEnvConfigTest, ParsesHttpSettings)
