@@ -20,6 +20,7 @@ from yt_commands import (
     abandon_job, list_jobs, get_job, get_job_stderr, get_operation,
     sync_create_cells, get_singular_chunk_id,
     update_nodes_dynamic_config, set_node_banned, check_all_stderrs,
+    disable_write_sessions_on_node, enable_write_sessions_on_node,
     assert_statistics, assert_statistics_v2, extract_statistic_v2,
     heal_exec_node,
     make_random_string, raises_yt_error, update_controller_agent_config, update_scheduler_config,
@@ -5357,6 +5358,216 @@ class TestJobInputCache(YTEnvSetup):
         )
 
         assert read_table("//tmp/t2") == [{"a": "b"}] * 2
+
+    @staticmethod
+    def _extract_input_node_directory_addresses(job_spec):
+        items = job_spec["job_spec_ext"]["input_node_directory"]["items"]
+        assert len(items) == len({item["node_id"] for item in items})
+        return {
+            entry["address"]
+            for item in items
+            for entry in item["node_descriptor"]["addresses"]["entries"]
+            if entry["network"] == "default"
+        }
+
+    @authors("pavook")
+    def test_filter_input_node_directory_chunk_relocation(self):
+        update_nodes_dynamic_config(
+            value=False,
+            path="exec_node/job_input_cache/enabled",
+        )
+        update_nodes_dynamic_config(
+            value=True,
+            path="exec_node/job_controller/job_common/filter_input_node_directory",
+        )
+        banned_nodes = []
+        try:
+            create("table", "//tmp/input", attributes={
+                "replication_factor": 2,
+                "chunk_writer": {"block_size": 4096},
+            })
+            create("table", "//tmp/output")
+
+            chunk0_rows = [{"key": i, "value": "x" * 1024} for i in range(256)]
+            chunk1_rows = [{"key": 1000 + i, "value": f"v{i}"} for i in range(10)]
+            write_table("//tmp/input", chunk0_rows)
+            write_table("<append=%true>//tmp/input", chunk1_rows)
+
+            def replicas_of(cids):
+                return {str(r) for cid in cids for r in get(f"#{cid}/@stored_replicas")}
+
+            chunk_ids = get("//tmp/input/@chunk_ids")
+            assert len(chunk_ids) == 2
+            for chunk_id in chunk_ids:
+                wait(lambda: len(replicas_of([chunk_id])) == 2)
+
+            initial_replicas = replicas_of(chunk_ids)
+            assert len(initial_replicas) <= 4
+
+            exec_node = self.find_node_with_flavors(["exec"])
+            assert exec_node not in initial_replicas
+
+            op = map(
+                track=False,
+                in_="//tmp/input",
+                out="//tmp/output",
+                command=with_breakpoint("BREAKPOINT; cat"),
+                spec={
+                    "ordered": True,
+                    "job_count": 1,
+                    "max_failed_job_count": 1,
+                    "scheduling_tag_filter": exec_node,
+                    "job_io": {
+                        "table_reader": {
+                            "fail_on_unresolved_node_id": True,
+                            "window_size": 1024,
+                            "group_size": 1024,
+                            "max_buffer_size": 2048,
+                            "max_parallel_readers": 1,
+                        },
+                    },
+                },
+            )
+
+            (job_id,) = wait_breakpoint(op)
+
+            job_spec = yson.loads(get_job_spec(job_id, omit_node_directory=False))
+            spec_addresses = self._extract_input_node_directory_addresses(job_spec)
+            assert spec_addresses == initial_replicas
+            assert len(spec_addresses) < self.NUM_NODES
+
+            set("//tmp/input/@replication_factor", len(initial_replicas) + 2)
+            for chunk_id in chunk_ids:
+                wait(lambda: len(replicas_of([chunk_id]) - initial_replicas) >= 2)
+
+            for node in initial_replicas:
+                set_node_banned(node, True)
+                banned_nodes.append(node)
+
+            for chunk_id in chunk_ids:
+                wait(lambda: replicas_of([chunk_id]).isdisjoint(initial_replicas))
+
+            release_breakpoint()
+            op.track()
+
+            assert read_table("//tmp/output") == chunk0_rows + chunk1_rows
+        finally:
+            for node in banned_nodes:
+                set_node_banned(node, False)
+            for node in banned_nodes:
+                wait(lambda: get(f"//sys/cluster_nodes/{node}/@state") == "online")
+            update_nodes_dynamic_config(
+                value=False,
+                path="exec_node/job_controller/job_common/filter_input_node_directory",
+            )
+
+    @authors("pavook")
+    def test_filter_input_node_directory_with_job_input_cache_and_remote_input(self):
+        self._set_config()
+        update_nodes_dynamic_config(
+            value=True,
+            path="exec_node/job_controller/job_common/filter_input_node_directory",
+        )
+        try:
+            remote_driver = get_driver(cluster=self.REMOTE_CLUSTER_NAME)
+            exec_node = self.find_node_with_flavors(["exec"])
+
+            create("table", "//tmp/t_remote", driver=remote_driver)
+            write_table("//tmp/t_remote", [{"a": "remote"}], driver=remote_driver)
+
+            create("table", "//tmp/t_local", attributes={"replication_factor": 1})
+            write_table("//tmp/t_local", [{"a": "local"}])
+            local_chunk_id = get_singular_chunk_id("//tmp/t_local")
+            wait(lambda: len(get(f"#{local_chunk_id}/@stored_replicas")) == 1)
+            local_replica = str(get(f"#{local_chunk_id}/@stored_replicas/0"))
+            assert local_replica != exec_node
+
+            def run_map(in_, out, node, breakpoint_name=None, mapper_spec=None):
+                create("table", out)
+                spec = {
+                    "job_count": 1,
+                    "max_failed_job_count": 1,
+                    "scheduling_tag_filter": node,
+                    "job_io": {"table_reader": {"fail_on_unresolved_node_id": True}},
+                }
+                if mapper_spec is not None:
+                    spec["mapper"] = mapper_spec
+                if breakpoint_name is None:
+                    map(in_=in_, out=out, command="cat", spec=spec)
+                    return None
+                op = map(
+                    track=False,
+                    in_=in_,
+                    out=out,
+                    command=with_breakpoint("BREAKPOINT; cat", breakpoint_name=breakpoint_name),
+                    spec=spec,
+                )
+                (job_id,) = wait_breakpoint(op, breakpoint_name=breakpoint_name)
+                job_spec = yson.loads(get_job_spec(job_id, omit_node_directory=False))
+                addresses = self._extract_input_node_directory_addresses(job_spec)
+                release_breakpoint(breakpoint_name=breakpoint_name)
+                op.track()
+                return addresses
+
+            spec_addresses = run_map(
+                in_=[
+                    f"<cluster={self.REMOTE_CLUSTER_NAME}>//tmp/t_remote",
+                    "<read_via_exec_node=%true>//tmp/t_local",
+                ],
+                out="//tmp/t_out",
+                node=exec_node,
+                breakpoint_name="remote_and_local",
+                mapper_spec={
+                    "format": yson.loads(b"<line_prefix=tskv; enable_table_index=false>dsv"),
+                },
+            )
+            assert spec_addresses == {local_replica, exec_node}
+            assert len(spec_addresses) < self.NUM_NODES
+            assert sorted(read_table("//tmp/t_out"), key=lambda r: r["a"]) == [
+                {"a": "local"},
+                {"a": "remote"},
+            ]
+
+            hit_compressed_block_cache = self._seed_counter(
+                exec_node,
+                "exec_node/job_input_cache/block_cache/compressed_data/hit_count",
+            )
+            run_map("<read_via_exec_node=%true>//tmp/t_local", "//tmp/t_out2", exec_node)
+            assert read_table("//tmp/t_out2") == [{"a": "local"}]
+            wait(lambda: hit_compressed_block_cache.get_delta() > 0)
+
+            data_exec_node = self.find_node_with_flavors(["data", "exec"])
+            other_data_nodes = [
+                n for n in ls("//sys/cluster_nodes")
+                if n not in (exec_node, data_exec_node)
+            ]
+            for node in other_data_nodes:
+                disable_write_sessions_on_node(node)
+            try:
+                create("table", "//tmp/t_colocated", attributes={"replication_factor": 1})
+                write_table("//tmp/t_colocated", [{"a": "colocated"}])
+            finally:
+                for node in other_data_nodes:
+                    enable_write_sessions_on_node(node)
+
+            colocated_chunk_id = get_singular_chunk_id("//tmp/t_colocated")
+            wait(lambda: [str(r) for r in get(f"#{colocated_chunk_id}/@stored_replicas")] == [
+                data_exec_node,
+            ])
+
+            colocated_addresses = run_map(
+                "<read_via_exec_node=%true>//tmp/t_colocated",
+                "//tmp/t_out3",
+                data_exec_node,
+                breakpoint_name="colocated",
+            )
+            assert colocated_addresses == {data_exec_node}
+            assert read_table("//tmp/t_out3") == [{"a": "colocated"}]
+        finally:
+            update_nodes_dynamic_config(
+                value=False,
+                path="exec_node/job_controller/job_common/filter_input_node_directory",
+            )
 
 
 class TestJobStatistics(YTEnvSetup):
