@@ -34,10 +34,9 @@ def questions(state, calls):
             if (
                 not isinstance(value, str)
                 or not re.search("[а-яА-ЯёЁ]", value)
-                or len(value) > 200
                 or re.search(r"@|https?://|\n|<[/!a-zА-Я]|\]\(|\b(manual|reject|transfer|merge)\b", value, re.I)
             ):
-                raise ValueError(f"В поле {key} нужно одно русское предложение до 200 знаков без разметки и статусов")
+                raise ValueError(f"В поле {key} нужно одно русское предложение без разметки и статусов")
             for number in re.findall(r"\b\d+(?:[.,]\d+)?\b", value):
                 if not re.search(rf"\b{re.escape(number)}\b", source):
                     raise ValueError(f"Убери число {number}, которого нет в исходных данных")

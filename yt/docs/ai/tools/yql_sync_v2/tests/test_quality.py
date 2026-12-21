@@ -131,6 +131,21 @@ class QualityTest(unittest.TestCase):
 
         self.assertIn("Bool?", self.flow(change)["proposal"]["questions"][0]["text"])
 
+    def test_long_change_is_preserved_in_reviewed_question(self):
+        description = (
+            "В рекомендации для роботов теперь разрешены только разовые запросы через сервис YQL "
+            "для YT QL, QL ORM и внешних кластеров, а для регулярных production-процессов — "
+            "прямое обращение к API соответствующей системы."
+        )
+
+        def change(stage, a, payload):
+            if stage == "research":
+                a["public"]["decision"] = "manual"
+            if stage == "review_question":
+                a["change"] = description
+
+        self.assertIn(description, self.flow(change)["proposal"]["questions"][0]["text"])
+
     def test_only_reviewed_question_is_published(self):
         def change(stage, a, payload):
             if stage == "research":
