@@ -2589,21 +2589,32 @@ TEST_F(TPartitioning, Repartitioning)
 
     AdvanceClock();
 
-    double maxMemUsage = NPartitioning::TPartitioningCoordinator::DefaultDesiredAveragePartitionMemoryUsed;
+    constexpr i64 maxMemUsage = 300_MB;
+    constexpr int maxMessages = 10'000;
+    constexpr i64 maxBytes = 2_MB;
+    SetFeedback(maxCpuUsage, maxMemUsage * 2, maxMessages * 2, maxBytes * 2);
+    RunPartitioning();
+    EXPECT_EQ(FlowView->State->ExecutionSpec->Layout->Partitions.size(), 30u);
+
+    const auto& parameters = DynamicSpec->Computations[ComputationId]->Parameters;
+    parameters->AddChild("desired_average_partition_memory_used", ConvertToNode(maxMemUsage));
+    parameters->AddChild("desired_average_partition_messages_per_second", ConvertToNode(maxMessages));
+    parameters->AddChild("desired_average_partition_bytes_per_second", ConvertToNode(maxBytes));
+    JobManager->Reconfigure(DynamicSpec);
+    AdvanceClock();
+
     SetFeedback(maxCpuUsage, maxMemUsage * 2, 0, 0);
     RunPartitioning();
     EXPECT_EQ(FlowView->State->ExecutionSpec->Layout->Partitions.size(), 70u); // 30 old and 40 new.
 
     AdvanceClock();
 
-    double maxMessages = NPartitioning::TPartitioningCoordinator::DefaultDesiredAveragePartitionMessagesPerSecond;
     SetFeedback(maxCpuUsage, maxMemUsage, maxMessages * 2, 0);
     RunPartitioning();
     EXPECT_EQ(FlowView->State->ExecutionSpec->Layout->Partitions.size(), 150u); // 70 old and 80 new.
 
     AdvanceClock();
 
-    double maxBytes = NPartitioning::TPartitioningCoordinator::DefaultDesiredAveragePartitionBytesPerSecond;
     SetFeedback(maxCpuUsage, maxMemUsage, maxMessages, maxBytes * 2);
     RunPartitioning();
     EXPECT_EQ(FlowView->State->ExecutionSpec->Layout->Partitions.size(), 310u); // 150 old and 160 new.
