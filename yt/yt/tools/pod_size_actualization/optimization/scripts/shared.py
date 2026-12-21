@@ -84,6 +84,8 @@ CLUSTER_GROUPS: dict = {
     "seneca-sas": ["seneca-sas"],
     "seneca-vla": ["seneca-vla"],
     "seneca-klg": ["seneca-klg"],
+    "seneca-nrg": ["seneca-nrg"],
+    "seneca-moz": ["seneca-moz"],
     "hahn": ["hahn"],
     "arnold": ["arnold"],
     "freud": ["freud"],
@@ -93,12 +95,23 @@ CLUSTER_GROUPS: dict = {
     "pythia": ["pythia"],
     "vanga": ["vanga"],
     "zeno": ["zeno"],
+    "euler": ["euler"],
 }
 
 
 # Кластеры, для которых production-граф сейчас считает рекомендации.
 # CLUSTER_GROUPS также описывает неактивные кластеры.
-ACTIVE_CLUSTERS = {"seneca-vla", "seneca-klg", "markov", "kolmogorov", "pythia", "vanga"}
+ACTIVE_CLUSTERS = {
+    "seneca-vla",
+    "seneca-klg",
+    "seneca-nrg",
+    "seneca-moz",
+    "markov",
+    "kolmogorov",
+    "pythia",
+    "vanga",
+    "euler",
+}
 
 
 # --- Цены ресурсов ---
@@ -114,6 +127,8 @@ RESOURCE_COEFFICIENTS: dict = {
     "seneca-sas": SENECA_RESOURCE_COEFFICIENTS,
     "seneca-vla": SENECA_RESOURCE_COEFFICIENTS,
     "seneca-klg": SENECA_RESOURCE_COEFFICIENTS,
+    "seneca-nrg": SENECA_RESOURCE_COEFFICIENTS,
+    "seneca-moz": SENECA_RESOURCE_COEFFICIENTS,
     "hahn": SENECA_RESOURCE_COEFFICIENTS,
     "arnold": SENECA_RESOURCE_COEFFICIENTS,
     "freud": SENECA_RESOURCE_COEFFICIENTS,
@@ -123,6 +138,7 @@ RESOURCE_COEFFICIENTS: dict = {
     "pythia": SENECA_RESOURCE_COEFFICIENTS,
     "vanga": SENECA_RESOURCE_COEFFICIENTS,
     "zeno": SENECA_RESOURCE_COEFFICIENTS,
+    "euler": SENECA_RESOURCE_COEFFICIENTS,
 }
 
 
