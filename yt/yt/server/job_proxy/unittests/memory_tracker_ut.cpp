@@ -42,7 +42,7 @@ public:
     MOCK_METHOD(std::optional<pid_t>, GetJobRootPid, (), (const, override));
     MOCK_METHOD(std::vector<pid_t>, GetJobPids, (), (const, override));
     MOCK_METHOD(bool, IsPidNamespaceIsolationEnabled, (), (const, override));
-    MOCK_METHOD(const std::vector<std::string>&, GetEnvironmentVariables, (), (const, override));
+    MOCK_METHOD(void, ApplyEnvironmentVariables, (TEnvironmentVariableSetter), (const, override));
     MOCK_METHOD(i64, GetMajorPageFaultCount, (), (const, override));
     MOCK_METHOD(std::optional<i64>, GetJobOomKillCount, (), (const, noexcept, override));
     MOCK_METHOD(bool, HasRootFS, (), (const, override));

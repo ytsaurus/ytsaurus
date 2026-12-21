@@ -19,6 +19,10 @@
 
 #include <library/cpp/yt/memory/non_null_ptr.h>
 
+#include <library/cpp/yt/misc/enum.h>
+
+#include <util/generic/function_ref.h>
+
 namespace NYT::NJobProxy {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -110,7 +114,7 @@ public:
         TWeakPtr<IJobProxyEnvironment> jobProxy,
         std::function<void(TError)> failedSidecarCallback);
 
-    virtual TFuture<void> StartSidecar() = 0;
+    virtual TFuture<void> StartSidecar(const THashMap<std::string, std::string>& environment) = 0;
     virtual TFuture<void> ShutdownSidecar() = 0;
     virtual void RestartSidecar() = 0;
 
@@ -164,6 +168,28 @@ struct TUserJobEnvironmentOptions
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TSidecarStartInfo
+{
+    NScheduler::TSidecarJobSpecPtr Spec;
+    // Keep an unset shared name so a later assignment can restore it.
+    THashMap<std::string, std::optional<std::string>> Environment;
+
+    THashMap<std::string, std::string> GetEnvironment() const;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+DEFINE_ENUM(EEnvironmentVariableTarget,
+    (JobOnly)
+    (SidecarsOnly)
+    (JobAndSidecars)
+);
+
+using TEnvironmentVariableSetter = TFunctionRef<void(
+    TStringBuf name,
+    TStringBuf value,
+    EEnvironmentVariableTarget target)>;
+
 struct IUserJobEnvironment
     : public virtual IProfiledEnvironment
 {
@@ -189,8 +215,9 @@ struct IUserJobEnvironment
 
     virtual bool IsPidNamespaceIsolationEnabled() const = 0;
 
-    //! Returns the list of environment-specific environment variables in key=value format.
-    virtual const std::vector<std::string>& GetEnvironmentVariables() const = 0;
+    //! Assigns runtime-provided variables to their recipients during job preparation.
+    virtual void ApplyEnvironmentVariables(TEnvironmentVariableSetter /*setVariable*/) const
+    { }
 
     virtual i64 GetMajorPageFaultCount() const = 0;
 
@@ -223,7 +250,7 @@ struct IJobProxyEnvironment
 
     virtual bool UseExecFromLayer() const = 0;
 
-    virtual void StartSidecars(const NControllerAgent::NProto::TJobSpecExt& jobSpecExt) = 0;
+    virtual void StartSidecars(const THashMap<std::string, TSidecarStartInfo>& sidecars) = 0;
     virtual void ShutdownSidecars() = 0;
 };
 

@@ -31,6 +31,7 @@ public:
 
     void Initialize() override;
     void PopulateInputNodeDirectory() const override;
+    void PrepareExecution(const IJobProxyEnvironmentPtr& environment) override;
 
     std::vector<NChunkClient::TChunkId> DumpInputContext(NTransactionClient::TTransactionId transactionId) override;
     NApi::TGetJobStderrResponse GetStderr(const NApi::TGetJobStderrOptions& options = {}) override;
