@@ -104,6 +104,9 @@ struct TDynamicSecurityManagerConfig
     // Don’t turn it on unless you know what you’re doing.
     bool SyncClusterwideAndDefaultLimits;
 
+    // COMPAT(kvk1920)
+    bool FixObjectTypeInAuthorizationError;
+
     REGISTER_YSON_STRUCT(TDynamicSecurityManagerConfig);
 
     static void Register(TRegistrar registrar);
