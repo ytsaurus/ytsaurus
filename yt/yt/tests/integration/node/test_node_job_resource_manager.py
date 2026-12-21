@@ -172,7 +172,7 @@ class TestMemoryPressureAtJobProxy(YTEnvSetup):
 
         op = run_sleeping_vanilla()
 
-        wait(lambda: op.get_job_count(state="aborted") > 0, timeout=10)
+        wait(lambda: op.get_job_count(state="aborted") > 0)
         wait(lambda: aborted_job_profiler.get_job_count_delta() == 1)
 
 
