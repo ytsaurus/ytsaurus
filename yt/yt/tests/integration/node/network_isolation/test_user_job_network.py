@@ -10,7 +10,7 @@ from yt_helpers import profiler_factory
 
 from yt.common import get_fqdn
 
-from ipaddress import IPv6Interface
+from ipaddress import IPv6Address, IPv6Interface
 from pathlib import Path
 
 import pytest
@@ -45,6 +45,7 @@ class TestUserJobNetwork(YTEnvSetup):
     @authors("krasovav")
     @pytest.mark.parametrize("disable_network, enable_network_isolation", [
         (False, True),
+        (False, False),
         (True, True),
         (True, False),
     ])
@@ -68,12 +69,15 @@ class TestUserJobNetwork(YTEnvSetup):
         def record_network(name):
             if disable_network:
                 commands = ["ip -o addr show scope global"]
-            else:
+            elif enable_network_isolation:
                 commands = [
                     "grep -Fxq 'nameserver fd64::1' /etc/resolv.conf",
                     "readlink /proc/self/ns/net",
                     "ip -o -6 addr show scope global | awk '{print $4}'",
                 ]
+            else:
+                commands = []
+            commands.append('echo "${YT_IP_ADDRESS_DEFAULT-unset}"')
             return f'(set -o pipefail; {" && ".join(commands)}) > "{snapshots / name}"'
 
         def run_until_finish(name):
@@ -121,14 +125,18 @@ class TestUserJobNetwork(YTEnvSetup):
 
         containers = ("job", *peers)
         networks = {name: (snapshots / name).read_text().splitlines() for name in (*containers, "before_restart")}
-        if disable_network:
-            for name, network in networks.items():
-                assert not network, name
+        if disable_network or not enable_network_isolation:
+            for name, (*global_addresses, env_address) in networks.items():
+                if disable_network:
+                    assert not global_addresses, name
+                if name not in ("job", "other_job"):
+                    assert env_address == "unset", name
             return
 
         addresses = {}
-        for name, (_, cidr) in networks.items():
+        for name, (_, cidr, env_address) in networks.items():
             address = IPv6Interface(cidr).ip
+            assert IPv6Address(env_address) == address, name
             assert ((int(address) >> 32) & 0xffffffff) == project_id, name
             addresses[name] = address
 

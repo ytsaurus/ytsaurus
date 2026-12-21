@@ -31,6 +31,8 @@
 
 #include <yt/yt/library/re2/re2.h>
 
+#include <library/cpp/yt/system/env.h>
+
 #include <util/string/builder.h>
 #include <util/string/split.h>
 
@@ -412,6 +414,36 @@ TDockerImageHint GetDockerImageHint(
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+void AddSharedJobEnvironmentVariable(NProto::TUserJobSpec* jobSpec, TStringBuf name, TStringBuf value)
+{
+    jobSpec->add_environment(Format("%v=%v", name, value));
+    for (auto& [_, sidecar] : *jobSpec->mutable_sidecars()) {
+        (*sidecar.mutable_environment())[name] = value;
+    }
+}
+
+void RestoreSidecarTemplateEnvironments(
+    NProto::TUserJobSpec* jobSpec,
+    const NScheduler::TUserJobSpec& config)
+{
+    for (auto& [_, sidecar] : *jobSpec->mutable_sidecars()) {
+        if (!sidecar.environment().empty()) {
+            continue;
+        }
+
+        const bool shareDiscoveryAddresses = config.ExtraEnvironment.contains(NScheduler::EExtraEnvironment::DiscoveryServerAddresses);
+        for (const auto& pair : jobSpec->environment()) {
+            auto [name, value] = ParseEnvironNameValuePair(pair);
+            bool shared = name == "YT_OPERATION_ID" ||
+                (name == "YT_JOB_DOCKER_IMAGE" && config.DockerImage) ||
+                (name == "YT_DISCOVERY_ADDRESSES" && shareDiscoveryAddresses);
+            if (shared && value) {
+                (*sidecar.mutable_environment())[name] = *value;
+            }
+        }
+    }
+}
 
 void GenerateDockerAuthFromToken(
     const NYTree::IMapNodePtr& secureVault,
