@@ -1727,16 +1727,20 @@ TEST(TArrowColumnarParserTest, MissingAndRequiredColumns)
     }
 }
 
-TEST(TArrowColumnarParserTest, RejectsUnsupportedSchemasAtCreation)
+TEST(TArrowColumnarParserTest, AcceptsSortedSchema)
 {
     auto sorted = New<TTableSchema>(std::vector{
         TColumnSchema("integer", EValueType::Int64).SetSortOrder(ESortOrder::Ascending),
     });
     TArrowColumnarBatchCollector sortedConsumer(sorted);
-    EXPECT_THROW_WITH_SUBSTRING(
-        CreateParserForArrow(&sortedConsumer, {.UseColumnarBatch = true}),
-        "sorted schemas");
+    auto sortedParser = CreateParserForArrow(&sortedConsumer, {.UseColumnarBatch = true});
+    sortedParser->Read(MakeIntegerArrow({1, 2}));
+    sortedParser->Finish();
+    ASSERT_EQ(1u, sortedConsumer.Batches.size());
+}
 
+TEST(TArrowColumnarParserTest, RejectsUnsupportedSchemasAtCreation)
+{
     auto computed = New<TTableSchema>(std::vector{
         TColumnSchema("integer", EValueType::Int64).SetExpression("1"),
     });

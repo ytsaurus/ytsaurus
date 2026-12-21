@@ -42,6 +42,8 @@
 
 #include <util/generic/cast.h>
 
+#include <algorithm>
+
 namespace NYT::NTableClient {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -329,7 +331,10 @@ protected:
         Options_->TableIndex = 42;
     }
 
-    ISchemalessMultiChunkWriterPtr CreateWriter(TUnderlyingChunkWriterFactory factory = {})
+    ISchemalessMultiChunkWriterPtr CreateWriter(
+        TUnderlyingChunkWriterFactory factory = {},
+        TLegacyOwningKey lastKey = {},
+        TCallback<void(TKey, TKey)> boundaryKeysProcessor = {})
     {
         auto options = Options_;
         options->TableSchema = Schema_;
@@ -346,7 +351,7 @@ protected:
             options,
             NameTable_,
             Schema_,
-            /*lastKey*/ {},
+            std::move(lastKey),
             /*client*/ nullptr,
             /*localHostName*/ {},
             TCellTag(1),
@@ -359,7 +364,7 @@ protected:
             /*trafficMeter*/ nullptr,
             GetUnlimitedThrottler(),
             GetNullBlockCache(),
-            /*boundaryKeysProcessor*/ {},
+            std::move(boundaryKeysProcessor),
             std::move(factory));
     }
 
@@ -431,6 +436,12 @@ protected:
         };
         checkExtension.template operator()<NProto::TColumnarStatisticsExt>();
         checkExtension.template operator()<NProto::TSamplesExt>();
+
+        if (Schema_->IsSorted()) {
+            checkExtension.template operator()<NProto::TBoundaryKeysExt>();
+            checkExtension.template operator()<NProto::TKeyColumnsExt>();
+        }
+
         if (Config_->EnableLargeColumnarStatistics && Options_->EnableColumnarValueStatistics) {
             checkExtension.template operator()<NProto::TLargeColumnarStatisticsExt>();
         }
@@ -663,6 +674,238 @@ TEST_F(TSchemalessMultiChunkWriterTest, ConsumerRejectsUnsupportedWriter)
     }).AsyncVia(queue->GetInvoker()).Run())
         .ThrowOnError();
 }
+
+TEST_F(TSchemalessMultiChunkWriterTest, SortedDenseAndDictionaryParity)
+{
+    Config_->DesiredChunkWeight = 1_GB;
+    Config_->BlockSize = 1_KB;
+    Config_->SampleRate = 0;
+    std::array<std::string, 3> strings{"c", "b", "a"};
+    for (auto order : {ESortOrder::Ascending, ESortOrder::Descending}) {
+        Schema_ = New<TTableSchema>(std::vector{
+            TColumnSchema("value", EValueType::Int64).SetSortOrder(order),
+            TColumnSchema("text", EValueType::String).SetSortOrder(ESortOrder::Descending),
+        });
+        for (bool dictionary : {false, true}) {
+            std::vector<TTestColumn> columns(2);
+            for (int index = 0; index < 129; ++index) {
+                columns[0].Values.push_back(MakeUnversionedInt64Value(index / 3));
+                columns[1].Values.push_back(MakeUnversionedStringValue(strings[index % 3]));
+            }
+            if (order == ESortOrder::Descending) {
+                std::reverse(columns[0].Values.begin(), columns[0].Values.end());
+            }
+
+            if (dictionary) {
+                for (auto& column : columns) {
+                    column.DictionaryIndexes.emplace();
+                    for (int index = 0; index < 129; ++index) {
+                        column.DictionaryIndexes->push_back(index + 1);
+                    }
+                }
+            }
+
+            for (int startIndex : {0, 63, 64, 65}) {
+                CheckColumnarParity(columns, /*inputRowCount*/ 129, startIndex, /*rowCount*/ 64);
+            }
+        }
+    }
+}
+
+TEST_F(TSchemalessMultiChunkWriterTest, SortedUniquenessAcrossBatchesAndChunks)
+{
+    Schema_ = New<TTableSchema>(
+        std::vector{
+            TColumnSchema("value", EValueType::Int64).SetSortOrder(ESortOrder::Ascending),
+        },
+        /*strict*/ true,
+        /*uniqueKeys*/ true);
+    Options_->ValidateUniqueKeys = true;
+    for (bool acrossBatches : {false, true}) {
+        auto writer = CreateWriter();
+        if (acrossBatches) {
+            WriteBatch(writer, New<TColumnarBatch>(1, NameTable_->GetId("value")));
+        }
+
+        std::vector<TTestColumn> columns{{
+            .Values = {MakeUnversionedInt64Value(1)},
+        }};
+        if (!acrossBatches) {
+            columns[0].Values.push_back(MakeUnversionedInt64Value(1));
+        }
+        EXPECT_THROW_WITH_SUBSTRING(
+            WriteBatch(
+                writer,
+                CreateTestBatch(Schema_, NameTable_, columns, std::ssize(columns[0].Values))),
+            "Duplicate key");
+    }
+}
+
+TEST_F(TSchemalessMultiChunkWriterTest, SortedNullKeysAndValidationDisabled)
+{
+    Schema_ = New<TTableSchema>(std::vector{
+        TColumnSchema("value", EValueType::Int64).SetSortOrder(ESortOrder::Ascending),
+    });
+    Config_->DesiredChunkWeight = 1_GB;
+    Config_->SampleRate = 0;
+    std::vector<TTestColumn> columns{{
+        .Values = {
+            MakeUnversionedNullValue(),
+            MakeUnversionedNullValue(),
+            MakeUnversionedInt64Value(1),
+            MakeUnversionedInt64Value(1),
+        },
+    }};
+    CheckColumnarParity(columns, /*inputRowCount*/ 4, /*startIndex*/ 0, /*rowCount*/ 4);
+
+    Options_->ValidateSorted = false;
+    auto writer = CreateWriter();
+    columns = {{
+        .Values = {MakeUnversionedInt64Value(2), MakeUnversionedInt64Value(1)},
+    }};
+    WriteBatch(writer, CreateTestBatch(Schema_, NameTable_, columns, /*rowCount*/ 2));
+    WaitFor(writer->Close())
+        .ThrowOnError();
+    EXPECT_EQ(2, writer->GetDataStatistics().row_count());
+}
+
+TEST_F(TSchemalessMultiChunkWriterTest, SortedInitialKeyAndBoundaryCallback)
+{
+    Schema_ = New<TTableSchema>(std::vector{
+        TColumnSchema("value", EValueType::Int64).SetSortOrder(ESortOrder::Ascending),
+    });
+    std::array<TUnversionedValue, 1> values{MakeUnversionedInt64Value(5)};
+    auto lastKey = TLegacyOwningKey(TRange(values));
+    {
+        auto writer = CreateWriter(/*factory*/ {}, lastKey);
+        EXPECT_THROW_WITH_SUBSTRING(
+            WriteBatch(writer, New<TColumnarBatch>(4, NameTable_->GetId("value"))),
+            "Sort order violation");
+    }
+
+    {
+        int boundaryCount = 0;
+        auto writer = CreateWriter(
+            /*factory*/ {},
+            lastKey,
+            BIND([&] (TKey firstKey, TKey lastKey) {
+                ++boundaryCount;
+                EXPECT_EQ(6, firstKey[0].Data.Int64);
+                EXPECT_EQ(6, lastKey[0].Data.Int64);
+            }));
+        auto sink = Sinks_.back();
+        WriteBatch(writer, New<TColumnarBatch>(6, NameTable_->GetId("value")));
+        WaitFor(writer->Close())
+            .ThrowOnError();
+        EXPECT_EQ(1, boundaryCount);
+        auto rows = ReadRows(sink);
+        ASSERT_EQ(1u, rows.size());
+        EXPECT_EQ(6, rows[0][0].Data.Int64);
+    }
+}
+
+TEST_F(TSchemalessMultiChunkWriterTest, SortedKeyWeightLimitWithProducerWeights)
+{
+    Schema_ = New<TTableSchema>(std::vector{
+        TColumnSchema("text", EValueType::String).SetSortOrder(ESortOrder::Ascending),
+        TColumnSchema("value", EValueType::Int64).SetSortOrder(ESortOrder::Ascending),
+    });
+    Config_->MaxKeyWeight = 14;
+    Config_->DesiredChunkWeight = 1_GB;
+    Options_->ValidateKeyWeight = true;
+    for (bool validateSorted : {false, true}) {
+        Options_->ValidateSorted = validateSorted;
+        for (int oversizedRow = 0; oversizedRow < 4; ++oversizedRow) {
+            std::array<std::string, 4> keys{"a", "b", "c", "d"};
+            keys[oversizedRow].resize(5, keys[oversizedRow].front());
+            std::vector<TTestColumn> columns(2);
+            for (const auto& key : keys) {
+                columns[0].Values.push_back(MakeUnversionedStringValue(key));
+                columns[1].Values.push_back(MakeUnversionedInt64Value(0));
+            }
+            for (bool dictionary : {false, true}) {
+                if (dictionary) {
+                    columns[0].DictionaryIndexes = std::vector<ui32>{1, 2, 3, 4};
+                }
+                for (bool producerWeights : {false, true}) {
+                    auto writer = CreateWriter();
+                    auto batch = CreateTestBatch(Schema_, NameTable_, columns, /*rowCount*/ 4);
+                    if (!producerWeights) {
+                        batch = New<TColumnarSlice>(batch, /*startIndex*/ 0, /*rowCount*/ 4);
+                    }
+                    EXPECT_THROW_WITH_SUBSTRING(
+                        WriteBatch(writer, batch),
+                        "Key weight is too large");
+                }
+            }
+        }
+    }
+}
+
+TEST_F(TSchemalessMultiChunkWriterTest, SortedColumnarThenScalarOrderViolation)
+{
+    Schema_ = New<TTableSchema>(std::vector{
+        TColumnSchema("value", EValueType::Int64).SetSortOrder(ESortOrder::Ascending),
+    });
+    auto writer = CreateWriter();
+    WriteBatch(writer, New<TColumnarBatch>(3, NameTable_->GetId("value")));
+    EXPECT_THROW_WITH_SUBSTRING(WriteRow(writer, 2), "Sort order violation");
+    EXPECT_THROW_WITH_SUBSTRING(
+        WaitFor(writer->Close())
+            .ThrowOnError(),
+        "Sort order violation");
+}
+
+TEST_F(TSchemalessMultiChunkWriterTest, SortedStringKeyLifetimeAcrossChunks)
+{
+    Schema_ = New<TTableSchema>(std::vector{
+        TColumnSchema("text", EValueType::String).SetSortOrder(ESortOrder::Ascending),
+    });
+    auto writer = CreateWriter();
+    for (char character : {'a', 'b', 'c'}) {
+        std::string key(256, character);
+        std::vector<TTestColumn> columns{{
+            .Values = {MakeUnversionedStringValue(key)},
+            .DictionaryIndexes = std::vector<ui32>{1},
+        }};
+        WriteBatch(writer, CreateTestBatch(Schema_, NameTable_, columns, /*rowCount*/ 1));
+    }
+
+    WaitFor(writer->Close())
+        .ThrowOnError();
+    ASSERT_EQ(3u, writer->GetWrittenChunkSpecs().size());
+    for (int index = 0; index < 3; ++index) {
+        auto rows = ReadRows(Sinks_[index]);
+        ASSERT_EQ(1u, rows.size());
+        EXPECT_EQ(std::string(256, 'a' + index), rows[0][0].AsStringBuf());
+    }
+}
+
+TEST_F(TSchemalessMultiChunkWriterTest, SortedKeyTypeValidation)
+{
+    Schema_ = New<TTableSchema>(std::vector{
+        TColumnSchema("value", EValueType::String).SetSortOrder(ESortOrder::Ascending),
+    });
+    auto writer = CreateWriter();
+    EXPECT_THROW_WITH_SUBSTRING(
+        WriteBatch(writer, New<TColumnarBatch>(1, NameTable_->GetId("value"))),
+        "Invalid type: expected");
+}
+
+TEST_F(TSchemalessMultiChunkWriterTest, SortedEmptyBatchPreservesPreviousKey)
+{
+    Schema_ = New<TTableSchema>(std::vector{
+        TColumnSchema("value", EValueType::Int64).SetSortOrder(ESortOrder::Ascending),
+    });
+    auto writer = CreateWriter();
+    WriteBatch(writer, New<TColumnarBatch>(3, NameTable_->GetId("value")));
+    WriteBatch(writer, CreateTestBatch(Schema_, NameTable_, {TTestColumn{}}, /*rowCount*/ 0));
+    EXPECT_THROW_WITH_SUBSTRING(
+        WriteBatch(writer, New<TColumnarBatch>(2, NameTable_->GetId("value"))),
+        "Sort order violation");
+}
+
+////////////////////////////////////////////////////////////////////////////////
 
 TEST_F(TSchemalessMultiChunkWriterTest, ColumnarRotationWithoutRowMaterialization)
 {
@@ -1082,9 +1325,6 @@ TEST_F(TSchemalessMultiChunkWriterTest, ColumnarUnsupportedSchema)
 {
     for (const auto& schema : {
         New<TTableSchema>(std::vector{TColumnSchema("value", EValueType::Int64)}, false),
-        New<TTableSchema>(std::vector{
-            TColumnSchema("value", EValueType::Int64).SetSortOrder(ESortOrder::Ascending),
-        }),
         New<TTableSchema>(std::vector{
             TColumnSchema("text", EValueType::String).SetMaxInlineHunkSize(10),
         }),
