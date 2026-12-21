@@ -50,6 +50,7 @@ struct TTable
 
     bool IsSortedDynamic() const;
     bool IsOrderedDynamic() const;
+    TError CheckDynamicStoreRead() const;
 };
 
 void FormatValue(TStringBuilderBase* builder, const TTablePtr& table, TStringBuf spec);

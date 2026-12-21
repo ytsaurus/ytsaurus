@@ -4,6 +4,7 @@
 #include "config.h"
 #include "helpers.h"
 #include "host.h"
+#include "query_execution.h"
 #include "storage_yt_materialized_view.h"
 
 #include <yt/chyt/client/query_service_proxy.h>
@@ -14,6 +15,7 @@
 
 #include <yt/yt/client/api/client.h>
 #include <yt/yt/client/api/client_common.h>
+#include <yt/yt/client/api/rowset.h>
 #include <yt/yt/client/api/transaction.h>
 
 #include <yt/yt/client/chunk_client/read_limit.h>
@@ -26,6 +28,8 @@
 
 #include <yt/yt/client/security_client/acl.h>
 
+#include <yt/yt/client/table_client/helpers.h>
+#include <yt/yt/client/table_client/name_table.h>
 #include <yt/yt/client/table_client/schema.h>
 
 #include <yt/yt/client/ypath/rich.h>
@@ -55,6 +59,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <iterator>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -69,6 +74,7 @@ using namespace NChunkClient;
 using namespace NConcurrency;
 using namespace NCypressClient;
 using namespace NObjectClient;
+using namespace NTableClient;
 using namespace NTransactionClient;
 using namespace NYPath;
 using namespace NYTree;
@@ -79,6 +85,8 @@ namespace {
 
 constinit const auto Logger = ClickHouseYtLogger;
 
+constexpr i64 MaxTabletRefreshRowCount = 10'000;
+
 ////////////////////////////////////////////////////////////////////////////////
 
 struct TMaterializedViewPartitionProgress
@@ -86,6 +94,7 @@ struct TMaterializedViewPartitionProgress
 {
     TObjectId ObjectId;
     std::optional<int> PartitionIndex;
+    i64 InitialRowIndex = 0;
     i64 NextRowIndex = 0;
     i64 TotalRowCount = 0;
     std::optional<TInstant> LastUpdate;
@@ -98,6 +107,9 @@ struct TMaterializedViewPartitionProgress
         registrar.Parameter("object_id", &TThis::ObjectId);
         registrar.Parameter("partition_index", &TThis::PartitionIndex)
             .Default();
+        registrar.Parameter("initial_row_index", &TThis::InitialRowIndex)
+            .Default(0)
+            .DontSerializeDefault();
         registrar.Parameter("next_row_index", &TThis::NextRowIndex)
             .Default(0);
         registrar.Parameter("total_row_count", &TThis::TotalRowCount)
@@ -190,46 +202,48 @@ using TMaterializedViewProgressPtr = TIntrusivePtr<TMaterializedViewProgress>;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-NTabletClient::ETabletState GetConsumerTabletState(
+NTabletClient::ETabletState GetTabletState(
     const NNative::IClientPtr& client,
-    const TYPath& consumerPath)
+    const TYPath& path)
 {
     return ConvertTo<NTabletClient::ETabletState>(
-        WaitFor(client->GetNode(consumerPath + "/@tablet_state"))
+        WaitFor(client->GetNode(path + "/@tablet_state"))
             .ValueOrThrow());
 }
 
-void MountConsumerAndWait(
+void MountTableAndWait(
     const NNative::IClientPtr& client,
-    const TYPath& consumerPath,
+    const TYPath& path,
     TDuration timeout)
 {
     auto deadline = TInstant::Now() + timeout;
-    if (GetConsumerTabletState(client, consumerPath) == NTabletClient::ETabletState::Mounted) {
+
+    if (GetTabletState(client, path) == NTabletClient::ETabletState::Mounted) {
         return;
     }
 
-    WaitFor(client->MountTable(consumerPath))
+    WaitFor(client->MountTable(path))
         .ThrowOnError();
 
-    while (GetConsumerTabletState(client, consumerPath) != NTabletClient::ETabletState::Mounted) {
+    while (GetTabletState(client, path) != NTabletClient::ETabletState::Mounted) {
         THROW_ERROR_EXCEPTION_IF(TInstant::Now() >= deadline,
-            "Timed out waiting for materialized view queue consumer to become mounted")
-            .With("consumer_path", consumerPath)
+            "Timed out waiting for materialized view table %v to become mounted",
+            path)
+            .With("table_path", path)
             .With("timeout", timeout);
 
         TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(100));
     }
 }
 
-NSecurityClient::TSerializableAccessControlList BuildCreatorAcl(
-    const std::string& creator,
+NSecurityClient::TSerializableAccessControlList BuildUserAcl(
+    const std::string& user,
     EPermissionSet permissions)
 {
     NSecurityClient::TSerializableAccessControlList acl;
     acl.Entries.emplace_back(
         NSecurityClient::ESecurityAction::Allow,
-        std::vector{creator},
+        std::vector{user},
         permissions,
         NSecurityClient::EAceInheritanceMode::ObjectOnly);
     return acl;
@@ -237,13 +251,22 @@ NSecurityClient::TSerializableAccessControlList BuildCreatorAcl(
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TYPath GetProgressNodePath(const TYPath& rootPath, TObjectId viewId)
+{
+    return rootPath + "/progress/" + ToYPathLiteral(ToString(viewId));
+}
+
+TYPath GetTabletProgressPath(const TYPath& rootPath)
+{
+    return rootPath + "/progress/checkpoints";
+}
+
 class TMaterializedViewProgressStore
     : public TRefCounted
 {
 public:
     explicit TMaterializedViewProgressStore(TYPath rootPath)
-        : ProgressRootPath_(rootPath + "/progress")
-        , ConsumerRootPath_(rootPath + "/consumers")
+        : RootPath_(std::move(rootPath))
         , ReadCounter_(ClickHouseYtProfiler().Counter("/materialized_views/progress_read_count"))
         , WriteCounter_(ClickHouseYtProfiler().Counter("/materialized_views/progress_write_count"))
     { }
@@ -253,10 +276,10 @@ public:
         TCreateNodeOptions options;
         options.IgnoreExisting = true;
         options.Recursive = true;
-        WaitFor(client->CreateNode(ProgressRootPath_, EObjectType::MapNode, options))
-            .ThrowOnError();
-        WaitFor(client->CreateNode(ConsumerRootPath_, EObjectType::MapNode, options))
-            .ThrowOnError();
+        for (auto suffix : {"/progress", "/consumers"}) {
+            WaitFor(client->CreateNode(RootPath_ + suffix, EObjectType::MapNode, options))
+                .ThrowOnError();
+        }
     }
 
     TErrorOr<TMaterializedViewProgressPtr> GetProgress(
@@ -266,7 +289,7 @@ public:
         ReadCounter_.Increment();
         TGetNodeOptions options;
         options.ReadFrom = EMasterChannelKind::Leader;
-        return WaitFor(client->GetNode(GetProgressNodePath(viewId), options)
+        return WaitFor(client->GetNode(GetProgressNodePath(RootPath_, viewId), options)
             .Apply(BIND([] (const NYson::TYsonString& yson) {
                 return ConvertTo<TMaterializedViewProgressPtr>(yson);
             })));
@@ -280,10 +303,10 @@ public:
     {
         TCreateNodeOptions options;
         options.Attributes = CreateEphemeralAttributes();
-        options.Attributes->Set("acl", BuildCreatorAcl(creator, EPermission::Read | EPermission::Write));
+        options.Attributes->Set("acl", BuildUserAcl(creator, EPermission::Read | EPermission::Write));
         options.Attributes->Set("value", std::move(progress));
         WaitFor(transaction->CreateNode(
-            GetProgressNodePath(viewId),
+            GetProgressNodePath(RootPath_, viewId),
             EObjectType::Document,
             options))
             .ThrowOnError();
@@ -296,9 +319,121 @@ public:
     {
         WriteCounter_.Increment();
         WaitFor(transaction->SetNode(
-            GetProgressNodePath(viewId),
+            GetProgressNodePath(RootPath_, viewId),
             NYson::ConvertToYsonString(progress)))
             .ThrowOnError();
+    }
+
+    void EnsureTabletProgressTable(
+        const NNative::IClientPtr& serviceClient,
+        const ITransactionPtr& transaction) const
+    {
+        static const TTableSchema Schema(
+            {
+                TColumnSchema("view_id", EValueType::String).SetSortOrder(ESortOrder::Ascending),
+                TColumnSchema("part_index", EValueType::Int64).SetSortOrder(ESortOrder::Ascending),
+                TColumnSchema("progress", EValueType::String),
+            },
+            /*strict*/ true,
+            /*uniqueKeys*/ true);
+
+        auto path = GetTabletProgressPath(RootPath_);
+        auto acl = BuildUserAcl(
+            serviceClient->GetOptions().GetAuthenticatedUser(),
+            EPermission::Read | EPermission::Write | EPermission::Mount);
+        TCreateNodeOptions createOptions;
+        createOptions.IgnoreExisting = true;
+        createOptions.Attributes = CreateEphemeralAttributes();
+        createOptions.Attributes->Set("acl", acl);
+        createOptions.Attributes->Set("inherit_acl", false);
+        createOptions.Attributes->Set("dynamic", true);
+        createOptions.Attributes->Set("schema", Schema);
+        WaitFor(transaction->CreateNode(path, EObjectType::Table, createOptions))
+            .ThrowOnError();
+
+        TGetNodeOptions getOptions;
+        getOptions.TransactionId = transaction->GetId();
+        getOptions.ReadFrom = EMasterChannelKind::Leader;
+        getOptions.Attributes = {"dynamic", "schema", "inherit_acl", "acl"};
+        auto attributes = ConvertToNode(WaitFor(serviceClient->GetNode(path + "/@", getOptions))
+            .ValueOrThrow())->AsMap();
+        THROW_ERROR_EXCEPTION_IF(!attributes->GetChildValueOrThrow<bool>("dynamic"),
+            "Materialized view checkpoint table %v must be dynamic",
+            path);
+        THROW_ERROR_EXCEPTION_IF(attributes->GetChildValueOrThrow<TTableSchema>("schema") != Schema,
+            "Materialized view checkpoint table %v has an incompatible schema",
+            path);
+        THROW_ERROR_EXCEPTION_IF(
+            attributes->GetChildValueOrThrow<bool>("inherit_acl") ||
+            attributes->GetChildValueOrThrow<NSecurityClient::TSerializableAccessControlList>("acl") != acl,
+            "Materialized view checkpoint table %v has an incompatible ACL",
+            path);
+    }
+
+    TMaterializedViewProgressPtr FindTabletProgress(
+        const NNative::IClientPtr& client,
+        const ITransactionPtr& transaction,
+        TObjectId viewId,
+        TDuration mountTimeout) const
+    {
+        ReadCounter_.Increment();
+        auto path = GetTabletProgressPath(RootPath_);
+        MountTableAndWait(client, path, mountTimeout);
+
+        auto viewKey = ToString(viewId);
+        TLookupRowsOptions options;
+        options.Timestamp = transaction->GetStartTimestamp();
+        options.ColumnFilter = TColumnFilter({TabletProgressNameTable_->GetIdOrThrow("progress")});
+        std::string yson;
+        for (i64 index = 0; ; ++index) {
+            TUnversionedRowsBuilder keys;
+            keys.AddRow(viewKey, index);
+            auto rowset = WaitFor(client->LookupRows(path, TabletProgressNameTable_, keys.Build(), options))
+                .ValueOrThrow().Rowset;
+            const auto& rows = rowset->GetRows();
+            if (rows.empty()) {
+                if (index == 0) {
+                    return nullptr;
+                }
+                THROW_ERROR_EXCEPTION("Missing checkpoint part %v for materialized view %v",
+                    index,
+                    viewId);
+            }
+
+            const auto& row = rows[0];
+            THROW_ERROR_EXCEPTION_IF(row.GetCount() != 1 || row[0].Type != EValueType::String,
+                "Invalid checkpoint part %v for materialized view %v",
+                index,
+                viewId);
+            auto part = row[0].AsStringBuf();
+            if (index == 0 && std::ssize(part) < MaxStringValueLength) {
+                return ConvertTo<TMaterializedViewProgressPtr>(NYson::TYsonStringBuf(part));
+            }
+            yson.append(part.data(), part.size());
+            if (std::ssize(part) < MaxStringValueLength) {
+                return ConvertTo<TMaterializedViewProgressPtr>(NYson::TYsonStringBuf(TStringBuf(yson)));
+            }
+        }
+    }
+
+    void WriteTabletProgress(
+        const ITransactionPtr& transaction,
+        TObjectId viewId,
+        const TMaterializedViewProgressPtr& progress) const
+    {
+        WriteCounter_.Increment();
+        TUnversionedRowsBuilder rows;
+        auto viewKey = ToString(viewId);
+        auto yson = NYson::ConvertToYsonString(progress);
+        auto remaining = yson.AsStringBuf();
+        i64 index = 0;
+        // A short final part terminates the checkpoint even when the previous one was longer.
+        while (std::ssize(remaining) >= MaxStringValueLength) {
+            rows.AddRow(viewKey, index++, remaining.Head(MaxStringValueLength));
+            remaining.remove_prefix(MaxStringValueLength);
+        }
+        rows.AddRow(viewKey, index, remaining);
+        transaction->WriteRows(GetTabletProgressPath(RootPath_), TabletProgressNameTable_, rows.Build());
     }
 
     TError SetError(
@@ -313,7 +448,7 @@ public:
             options.PrerequisiteTransactionIds.push_back(leadershipTransactionId);
         }
         return WaitFor(client->SetNode(
-            GetProgressNodePath(viewId) + "/last_error",
+            GetProgressNodePath(RootPath_, viewId) + "/last_error",
             NYson::ConvertToYsonString(error.GetMessage()),
             options));
     }
@@ -324,7 +459,7 @@ public:
         const std::string& creator) const
     {
         auto attributes = CreateEphemeralAttributes();
-        attributes->Set("acl", BuildCreatorAcl(creator, EPermission::Read | EPermission::Write | EPermission::Mount));
+        attributes->Set("acl", BuildUserAcl(creator, EPermission::Read | EPermission::Write | EPermission::Mount));
         attributes->Set("dynamic", true);
         attributes->Set("schema", NQueueClient::GetConsumerSchema());
         attributes->Set("treat_as_queue_consumer", true);
@@ -343,7 +478,7 @@ public:
         TDuration mountTimeout) const
     {
         auto consumerPath = GetConsumerPath(viewId);
-        MountConsumerAndWait(client, consumerPath, mountTimeout);
+        MountTableAndWait(client, consumerPath, mountTimeout);
 
         if (!queueConsumerInitialized) {
             WaitFor(client->RegisterQueueConsumer(queuePath, consumerPath, /*vital*/ true))
@@ -353,19 +488,14 @@ public:
         return consumerPath;
     }
 
-    TYPath GetProgressNodePath(TObjectId viewId) const
-    {
-        return ProgressRootPath_ + "/" + ToYPathLiteral(ToString(viewId));
-    }
-
     TYPath GetConsumerPath(TObjectId viewId) const
     {
-        return ConsumerRootPath_ + "/" + ToYPathLiteral(ToString(viewId));
+        return RootPath_ + "/consumers/" + ToYPathLiteral(ToString(viewId));
     }
 
 private:
-    const TYPath ProgressRootPath_;
-    const TYPath ConsumerRootPath_;
+    const TYPath RootPath_;
+    const TNameTablePtr TabletProgressNameTable_ = TNameTable::FromKeyColumns({"view_id", "part_index", "progress"});
     const NProfiling::TCounter ReadCounter_;
     const NProfiling::TCounter WriteCounter_;
 };
@@ -398,6 +528,16 @@ struct TRefreshResult
     i64 OldOffset = 0;
     TErrorOr<i64> Result;
 };
+
+TRefreshResult MakeRefreshResult(const TRefreshTask& task, const TError& error)
+{
+    return {
+        .ProgressIndex = task.ProgressIndex,
+        .PartitionIndex = task.PartitionIndex,
+        .OldOffset = task.LowerRowIndex,
+        .Result = error.IsOK() ? TErrorOr<i64>(task.UpperRowIndex) : TErrorOr<i64>(error),
+    };
+}
 
 struct TMaterializedViewRefreshContext
 {
@@ -461,6 +601,7 @@ TMaterializedViewProgressPtr TryPrepareNextProgress(
             partition = New<TMaterializedViewPartitionProgress>();
             partition->ObjectId = info.ObjectId;
             partition->PartitionIndex = info.PartitionIndex;
+            partition->InitialRowIndex = info.FirstOffset;
             partition->NextRowIndex = info.FirstOffset;
         }
 
@@ -575,6 +716,9 @@ struct TRefreshInitializationContext
         }
 
         Context.ProgressStore->CreateProgress(Transaction, ViewId, Config.Creator, std::move(progress));
+        if (Config.TargetDynamic) {
+            Context.ProgressStore->EnsureTabletProgressTable(Context.Host->GetRootClient(), Transaction);
+        }
     }
 };
 
@@ -585,6 +729,7 @@ class TRefreshState
 public:
     const TMaterializedViewRefreshContext Context;
     TMaterializedViewProgressPtr CachedProgress;
+    bool TabletProgressReconciled = false;
 
     explicit TRefreshState(TMaterializedViewRefreshContext context)
         : Context(std::move(context))
@@ -616,10 +761,25 @@ public:
                 return false;
             }
             CachedProgress = std::move(progressOrError.Value());
+            if (view.TargetDynamic && !LastCountedProgress_) {
+                LastCountedProgress_ = CachedProgress;
+            }
             ReportProgress(CachedProgress);
         }
 
         return true;
+    }
+
+    void ReconcileProcessedOffsets(const TMaterializedViewProgressPtr& progress)
+    {
+        i64 processedCount = 0;
+        for (const auto& partition : progress->GetPartitions()) {
+            auto previous = LastCountedProgress_->FindPartitionProgress(partition->ObjectId, partition->PartitionIndex);
+            auto oldOffset = previous ? previous->NextRowIndex : partition->InitialRowIndex;
+            processedCount += partition->NextRowIndex - oldOffset;
+        }
+        ProcessedCounter_->Value.fetch_add(processedCount, std::memory_order::relaxed);
+        LastCountedProgress_ = progress;
     }
 
     void ReportProgress(
@@ -664,6 +824,7 @@ private:
 
     NProfiling::TBufferedProducerPtr ProfilingProducer_;
     TIntrusivePtr<TProcessedCounter> ProcessedCounter_;
+    TMaterializedViewProgressPtr LastCountedProgress_;
 
     void RegisterProfiling(const TCypressObjectRepository::TMaterializedView& view)
     {
@@ -725,6 +886,7 @@ public:
         auto error = FinishRefresh();
         if (!error.IsOK()) {
             State_->CachedProgress.Reset();
+            State_->TabletProgressReconciled = false;
             YT_TLOG_WARNING("Failed to finish materialized view refresh")
                 .With("View", View_.ObjectName)
                 .With(error);
@@ -734,7 +896,8 @@ public:
 protected:
     const TMaterializedViewRefreshContext& Context_;
     const TCypressObjectRepository::TMaterializedView& View_;
-    const TMaterializedViewProgressPtr CurrentProgress_;
+    TMaterializedViewProgressPtr CurrentProgress_;
+    TMaterializedViewProgressPtr NextProgress_;
 
     NNative::IClientPtr Client_;
     ITransactionPtr Transaction_;
@@ -744,12 +907,19 @@ protected:
     virtual bool PrepareRefresh() = 0;
     virtual TMaterializedViewProgressPtr RunWithProgressLock() = 0;
 
+    virtual void ValidateSourceBeforeCommit() const
+    { }
+
     virtual void OnRefreshCommitted()
     {
-        State_->ReportProgress(NextProgress_, RefreshResults_);
+        if (View_.TargetDynamic) {
+            State_->ReportProgress(NextProgress_);
+        } else {
+            State_->ReportProgress(NextProgress_, RefreshResults_);
+        }
 
         const auto& testingConfig = Context_.Host->GetConfig()->QuerySettings->Testing;
-        THROW_ERROR_EXCEPTION_IF(testingConfig->ThrowExceptionAfterRefreshCommit,
+        THROW_ERROR_EXCEPTION_IF(!View_.TargetDynamic && testingConfig->ThrowExceptionAfterRefreshCommit,
             "Testing exception after materialized view refresh transaction commit");
 
         if (!RefreshResults_.empty()) {
@@ -768,7 +938,10 @@ protected:
     template <class TCheck>
     bool ShouldRefresh(TCheck check) const
     {
-        if (!CurrentProgress_->LastError.empty() || CurrentProgress_->HasPendingRows()) {
+        if ((View_.TargetDynamic && !State_->TabletProgressReconciled) ||
+            !CurrentProgress_->LastError.empty() ||
+            CurrentProgress_->HasPendingRows())
+        {
             return true;
         }
 
@@ -789,41 +962,54 @@ protected:
             return {};
         }
 
-        auto tasks = BuildTasks(
-            nextProgress,
-            Context_.Config->MaxPartitionsPerRefresh,
-            Context_.Config->MaxRowsPerRefresh);
+        auto maxRows = Context_.Config->MaxRowsPerRefresh;
+        if (View_.TargetDynamic && (maxRows == 0 || maxRows > MaxTabletRefreshRowCount)) {
+            maxRows = MaxTabletRefreshRowCount;
+        }
+        auto tasks = BuildTasks(nextProgress, Context_.Config->MaxPartitionsPerRefresh, maxRows);
 
         if (!tasks.empty()) {
+            if (View_.TargetDynamic) {
+                return RunTabletRefresh(tasks, std::move(nextProgress), buildQueries);
+            }
+
             auto queries = buildQueries(tasks);
             if (!queries.empty()) {
                 YT_VERIFY(queries.size() == tasks.size());
                 RefreshResults_ = RunRefreshTasks(tasks, std::move(queries));
+                ValidateSourceBeforeCommit();
             }
         }
 
-        return ApplyRefreshResults(
+        auto progress = ApplyRefreshResults(
             CurrentProgress_,
             std::move(nextProgress),
             RefreshResults_,
             TInstant::Now());
+        if (progress && TabletTransaction_) {
+            CommitTabletProgress(progress)
+                .ThrowOnError();
+        }
+        return progress;
     }
 
     std::shared_ptr<DB::ASTInsertQuery> LockTargetAndBuildInsert(
         ELockMode lockMode,
         bool skipOnConflict)
     {
-        auto targetLock = WaitFor(Transaction_->LockNode(View_.TargetPath, lockMode));
-        if (skipOnConflict && targetLock.FindMatching(NCypressClient::EErrorCode::ConcurrentTransactionLockConflict)) {
-            return {};
+        if (!TargetObjectId_) {
+            auto targetLock = WaitFor(Transaction_->LockNode(View_.TargetPath, lockMode));
+            if (skipOnConflict && targetLock.FindMatching(NCypressClient::EErrorCode::ConcurrentTransactionLockConflict)) {
+                return {};
+            }
+            TargetObjectId_ = targetLock
+                .ValueOrThrow().NodeId;
+            ValidateTarget(TargetObjectId_);
         }
-        auto targetObjectId = targetLock
-            .ValueOrThrow().NodeId;
-        ValidateTarget(targetObjectId);
 
         const auto& create = View_.CreateQuery->as<const DB::ASTCreateQuery&>();
         auto insertQuery = std::make_shared<DB::ASTInsertQuery>();
-        insertQuery->table_id.table_name = FromObjectId(targetObjectId);
+        insertQuery->table_id.table_name = FromObjectId(TargetObjectId_);
         insertQuery->select = create.select->clone();
         insertQuery->children.push_back(insertQuery->select);
         return insertQuery;
@@ -904,6 +1090,11 @@ protected:
         std::vector<std::string> queries;
         queries.reserve(tasks.size());
         for (const auto& task : tasks) {
+            THROW_ERROR_EXCEPTION_IF(task.ObjectId == TargetObjectId_,
+                "Materialized view target table %v cannot also be its source",
+                View_.TargetPath)
+                .With("target_path", View_.TargetPath);
+
             DB::ASTPtr source = buildSource(task);
             if (!alias.empty()) {
                 source->setAlias(alias);
@@ -922,10 +1113,12 @@ private:
     TRefreshState* const State_;
     const TTransactionId LeadershipTransactionId_;
 
-    TMaterializedViewProgressPtr NextProgress_;
+    ITransactionPtr TabletTransaction_;
+    TObjectId TargetObjectId_;
 
     void OnRefreshError(const TError& error)
     {
+        State_->TabletProgressReconciled = false;
         YT_TLOG_WARNING("Materialized view refresh failed")
             .With("View", View_.ObjectName)
             .With(error);
@@ -951,7 +1144,7 @@ private:
                 .With(setError);
             State_->CachedProgress.Reset();
         } else {
-            CurrentProgress_->LastError = error.GetMessage();
+            State_->CachedProgress->LastError = error.GetMessage();
         }
     }
 
@@ -1006,7 +1199,7 @@ private:
         Transaction_ = WaitFor(Client_->StartTransaction(ETransactionType::Master, options))
             .ValueOrThrow();
 
-        auto refreshLockPath = Context_.ProgressStore->GetProgressNodePath(View_.ObjectId);
+        auto refreshLockPath = GetProgressNodePath(Context_.Config->RootPath, View_.ObjectId);
         auto refreshLockOrError = WaitFor(Transaction_->LockNode(refreshLockPath, ELockMode::Exclusive));
         if (refreshLockOrError.FindMatching(NCypressClient::EErrorCode::ConcurrentTransactionLockConflict)) {
             return false;
@@ -1024,7 +1217,26 @@ private:
             return;
         }
 
+        if (View_.TargetDynamic) {
+            TabletTransaction_ = StartTabletTransaction();
+            if (auto progress = Context_.ProgressStore->FindTabletProgress(
+                Context_.Host->GetRootClient(),
+                TabletTransaction_,
+                View_.ObjectId,
+                Context_.Config->TableMountTimeout))
+            {
+                State_->ReconcileProcessedOffsets(progress);
+                progress->LastError = CurrentProgress_->LastError;
+                progress->QueueConsumerInitialized = CurrentProgress_->QueueConsumerInitialized;
+                CurrentProgress_ = std::move(progress);
+            }
+            State_->TabletProgressReconciled = true;
+        }
+
         NextProgress_ = RunWithProgressLock();
+        if (View_.TargetDynamic && !NextProgress_ && *CurrentProgress_ != *State_->CachedProgress) {
+            NextProgress_ = CurrentProgress_;
+        }
         if (NextProgress_) {
             Context_.ProgressStore->SetProgress(
                 Transaction_,
@@ -1037,7 +1249,7 @@ private:
     {
         TGetNodeOptions options;
         static_cast<TMasterReadOptions&>(options) = Context_.MasterReadOptions;
-        options.Attributes = {"type", "dynamic"};
+        options.Attributes = {"type", "dynamic", "atomicity"};
         auto node = ConvertToNode(WaitFor(Transaction_->GetNode(FromObjectId(targetId) + "/@", options))
             .ValueOrThrow())->AsMap();
 
@@ -1046,10 +1258,165 @@ private:
                 .With("target_path", View_.TargetPath);
         }
 
-        if (node->GetChildValueOrDefault<bool>("dynamic", false)) {
-            THROW_ERROR_EXCEPTION("Materialized view target table must be static")
-                .With("target_path", View_.TargetPath);
+        bool dynamic = node->GetChildValueOrDefault<bool>("dynamic", false);
+        THROW_ERROR_EXCEPTION_IF(dynamic && View_.SourceType == EMaterializedViewSourceType::Query,
+            "Materialized view target table %v must be static",
+            View_.TargetPath)
+            .With("target_path", View_.TargetPath);
+        THROW_ERROR_EXCEPTION_IF(dynamic != View_.TargetDynamic,
+            "Materialized view target table %v changed its dynamic attribute",
+            View_.TargetPath)
+            .With("expected_dynamic", View_.TargetDynamic);
+        THROW_ERROR_EXCEPTION_IF(dynamic && node->GetChildValueOrThrow<EAtomicity>("atomicity") != EAtomicity::Full,
+            "Materialized view target table %v requires full atomicity",
+            View_.TargetPath);
+    }
+
+    ITransactionPtr StartTabletTransaction() const
+    {
+        TTransactionStartOptions options;
+        options.Timeout = Context_.Config->TransactionTimeout;
+        return WaitFor(Context_.Host->GetRootClient()->StartTransaction(ETransactionType::Tablet, options))
+            .ValueOrThrow();
+    }
+
+    TError CommitTabletProgress(const TMaterializedViewProgressPtr& progress)
+    {
+        ValidateSourceBeforeCommit();
+        Context_.ProgressStore->WriteTabletProgress(TabletTransaction_, View_.ObjectId, progress);
+        TTransactionCommitOptions options;
+        options.PrerequisiteTransactionIds.push_back(Transaction_->GetId());
+        return WaitFor(TabletTransaction_->Commit(options));
+    }
+
+    template <class TBuildQueries>
+    TMaterializedViewProgressPtr RunTabletRefresh(
+        std::span<const TRefreshTask> tasks,
+        TMaterializedViewProgressPtr progress,
+        const TBuildQueries& buildQueries)
+    {
+        static const THashSet<TErrorCode> RowErrors{
+            NTableClient::EErrorCode::KeyCannotBeNaN,
+            NTableClient::EErrorCode::StringLikeValueLengthLimitExceeded,
+            NTableClient::EErrorCode::RowWeightLimitExceeded,
+            NTableClient::EErrorCode::TooManyValuesInRow,
+            NTableClient::EErrorCode::SchemaViolation,
+            NTabletClient::EErrorCode::TooManyRowsInTransaction,
+            NTabletClient::EErrorCode::UniqueIndexConflict,
+        };
+
+        // Splitting a SELECT range can change its aggregates, even on a retry.
+        int batchSize = 0;
+        while (!tasks.empty()) {
+            if (batchSize == 0) {
+                i64 remaining = MaxTabletRefreshRowCount;
+                for (const auto& task : tasks) {
+                    auto rowCount = task.UpperRowIndex - task.LowerRowIndex;
+                    if (rowCount > remaining) {
+                        break;
+                    }
+                    ++batchSize;
+                    remaining -= rowCount;
+                }
+                YT_VERIFY(batchSize > 0);
+            }
+
+            auto batch = tasks.first(batchSize);
+            auto queries = buildQueries(batch);
+            if (queries.empty()) {
+                return {};
+            }
+            YT_VERIFY(queries.size() == batch.size());
+
+            std::vector<TRefreshResult> results;
+            auto error = RunLocalPartitionQueries(batch, std::move(queries), &results);
+            if (error.IsOK()) {
+                CheckRefreshQueryFailpoint();
+                auto nextProgress = ApplyRefreshResults(
+                    progress,
+                    CloneYsonStruct(progress),
+                    results,
+                    TInstant::Now());
+                error = CommitTabletProgress(nextProgress);
+                if (error.IsOK()) {
+                    THROW_ERROR_EXCEPTION_IF(Context_.Host->GetConfig()->QuerySettings->Testing->ThrowExceptionAfterRefreshCommit,
+                        "Testing exception after materialized view refresh tablet transaction commit");
+                    State_->ReconcileProcessedOffsets(nextProgress);
+                    progress = std::move(nextProgress);
+                } else if (!error.FindMatching(RowErrors)) {
+                    // Reconcile ambiguous commits against the checkpoint on the next scan.
+                    error.ThrowOnError();
+                }
+            } else {
+                WaitFor(TabletTransaction_->Abort())
+                    .ThrowOnError();
+                if (error.GetCode() == NYT::EErrorCode::Timeout) {
+                    error.ThrowOnError();
+                }
+            }
+
+            if (!error.IsOK()) {
+                TabletTransaction_ = StartTabletTransaction();
+                if (batchSize > 1) {
+                    batchSize /= 2;
+                    continue;
+                }
+
+                results.front().Result = error;
+                progress = ApplyRefreshResults(
+                    progress,
+                    CloneYsonStruct(progress),
+                    results,
+                    TInstant::Now());
+                CommitTabletProgress(progress)
+                    .ThrowOnError();
+            }
+
+            std::ranges::move(results, std::back_inserter(RefreshResults_));
+            tasks = tasks.subspan(batchSize);
+            batchSize = 0;
+            if (!tasks.empty()) {
+                TabletTransaction_ = StartTabletTransaction();
+            }
         }
+
+        return progress;
+    }
+
+    TError RunLocalPartitionQueries(
+        std::span<const TRefreshTask> tasks,
+        std::vector<std::string> queries,
+        std::vector<TRefreshResult>* results)
+    {
+        std::vector<std::pair<std::string, std::string>> settings{{"max_insert_threads", "1"}};
+        for (const auto& [key, value] : QueryRequest_.settings()) {
+            settings.emplace_back(key, value);
+        }
+        const auto& testingConfig = Context_.Host->GetConfig()->QuerySettings->Testing;
+
+        results->reserve(tasks.size());
+        for (int index = 0; index < std::ssize(tasks); ++index) {
+            const auto& task = tasks[index];
+            auto execution = CreateQueryExecution(Context_.Host, {
+                .Query = std::move(queries[index]),
+                .User = View_.Creator,
+                .QueryId = TQueryId::Create(),
+                .Settings = settings,
+                .ParentTransactionId = Transaction_->GetId(),
+                .WriteTransaction = TabletTransaction_,
+                .Timeout = Context_.Config->QueryTimeout,
+            });
+            TError error = execution->Execute();
+            if (error.IsOK() && testingConfig->FailMaterializedViewRefreshQueryResponseForPartition == task.PartitionIndex) {
+                error = TError("Testing lost materialized view refresh query response");
+            }
+
+            results->push_back(MakeRefreshResult(task, error));
+            if (!error.IsOK()) {
+                return error;
+            }
+        }
+        return {};
     }
 
     std::vector<TRefreshResult> RunRefreshTasks(
@@ -1067,13 +1434,6 @@ private:
                 auto transaction = WaitFor(Client_->StartTransaction(ETransactionType::Master, options))
                     .ValueOrThrow();
 
-                TRefreshResult result{
-                    .ProgressIndex = task.ProgressIndex,
-                    .PartitionIndex = task.PartitionIndex,
-                    .OldOffset = task.LowerRowIndex,
-                    .Result = task.UpperRowIndex,
-                };
-
                 auto error = WaitFor(ExecuteRefreshQuery(std::move(query), task.PartitionIndex, transaction->GetId()));
                 if (!error.IsOK()) {
                     // Parent commit aborts any nested transaction whose explicit abort did not succeed.
@@ -1082,12 +1442,11 @@ private:
                         .With("View", View_.ObjectName)
                         .With("PartitionIndex", task.PartitionIndex)
                         .With(error);
-                    result.Result = std::move(error);
                 } else {
                     WaitFor(transaction->Commit())
                         .ThrowOnError();
                 }
-                return result;
+                return MakeRefreshResult(task, error);
             }).AsyncVia(GetCurrentInvoker()).Run());
         }
 
@@ -1324,20 +1683,23 @@ private:
             FromObjectId(sourceObjectId),
             View_.SourceType);
         auto progress = TryPrepareNextProgress(CurrentProgress_, partitions, /*initializeQueueConsumer*/ false);
+        THashSet<TObjectId> lockedSources;
         return RunIncrementalRefresh(std::move(progress), [&] (std::span<const TRefreshTask> tasks) {
             if (View_.SourceType == EMaterializedViewSourceType::TableRange) {
-                LockTaskSources(tasks);
+                LockTaskSources(tasks, &lockedSources);
             }
             return BuildTableQueries(tasks, /*useTabletIndex*/ false);
         });
     }
 
-    void LockTaskSources(std::span<const TRefreshTask> tasks) const
+    void LockTaskSources(std::span<const TRefreshTask> tasks, THashSet<TObjectId>* lockedSources) const
     {
         std::vector<TFuture<TLockNodeResult>> lockFutures;
         lockFutures.reserve(tasks.size());
         for (const auto& task : tasks) {
-            lockFutures.push_back(Transaction_->LockNode(FromObjectId(task.ObjectId), ELockMode::Snapshot));
+            if (lockedSources->insert(task.ObjectId).second) {
+                lockFutures.push_back(Transaction_->LockNode(FromObjectId(task.ObjectId), ELockMode::Snapshot));
+            }
         }
         WaitFor(AllSucceeded(std::move(lockFutures)))
             .ThrowOnError();
@@ -1416,7 +1778,7 @@ private:
         }
 
         auto consumerPath = Context_.ProgressStore->GetConsumerPath(View_.ObjectId);
-        if (GetConsumerTabletState(Client_, consumerPath) != NTabletClient::ETabletState::Mounted) {
+        if (GetTabletState(Client_, consumerPath) != NTabletClient::ETabletState::Mounted) {
             return false;
         }
 
@@ -1483,6 +1845,11 @@ private:
     {
         TRefreshAttempt::OnRefreshCommitted();
         if (RefreshResults_.empty()) {
+            return;
+        }
+
+        if (View_.TargetDynamic) {
+            RecoverConsumerOffsets(View_.SourceObjectId, NextProgress_);
             return;
         }
 
@@ -1643,10 +2010,9 @@ private:
             "Broker topic ID changed for materialized view %Qv",
             View_.ObjectName);
         PartitionInfos_ = BuildPartitionInfos(snapshot, View_.SourceObjectId);
-        ValidateBrokerProgress(CurrentProgress_, PartitionInfos_);
-        return !CurrentProgress_->LastError.empty() ||
-            CurrentProgress_->HasPendingRows() ||
-            HaveSourcePartitionsChanged(CurrentProgress_, PartitionInfos_);
+        return ShouldRefresh([&] {
+            return HaveSourcePartitionsChanged(CurrentProgress_, PartitionInfos_);
+        });
     }
 
     TMaterializedViewProgressPtr RunWithProgressLock() override
@@ -1659,22 +2025,24 @@ private:
             options))
             .ThrowOnError();
 
+        ValidateBrokerProgress(CurrentProgress_, PartitionInfos_);
         auto nextProgress = TryPrepareNextProgress(
             CurrentProgress_,
             PartitionInfos_,
             /*initializeQueueConsumer*/ false);
-        auto progress = RunIncrementalRefresh(std::move(nextProgress), [&] (std::span<const TRefreshTask> tasks) {
+        return RunIncrementalRefresh(std::move(nextProgress), [&] (std::span<const TRefreshTask> tasks) {
             return BuildBrokerQueries(tasks);
         });
-        if (!RefreshResults_.empty()) {
-            const auto& fetcher = Context_.Host->GetBrokerMetadataFetcher();
-            auto topicId = WaitFor(fetcher->FetchTopicId(ResolveSource()))
-                .ValueOrThrow();
-            THROW_ERROR_EXCEPTION_IF(topicId != View_.BrokerTopicId,
-                "Broker topic ID changed while refreshing materialized view %Qv",
-                View_.ObjectName);
-        }
-        return progress;
+    }
+
+    void ValidateSourceBeforeCommit() const override
+    {
+        const auto& fetcher = Context_.Host->GetBrokerMetadataFetcher();
+        auto topicId = WaitFor(fetcher->FetchTopicId(ResolveSource()))
+            .ValueOrThrow();
+        THROW_ERROR_EXCEPTION_IF(topicId != View_.BrokerTopicId,
+            "Broker topic ID changed while refreshing materialized view %Qv",
+            View_.ObjectName);
     }
 
     std::vector<std::string> BuildBrokerQueries(std::span<const TRefreshTask> tasks)
