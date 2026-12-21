@@ -30,7 +30,9 @@ The state is partitioned by the uint64 hash of the first column in `group_by_sch
 
 The static `bucket_count` parameter divides a partition into equally sized hash ranges called buckets (16 by default). The worker chooses among buckets with the oldest outstanding round. It recursively compares the two halves of the bucket list and prefers the half with the smaller fraction already scanned. Within a bucket it reads the leftmost eligible range first.
 
-The worker saves the ranges of each bucket at both bucket boundaries. After repartitioning, it clips visible ranges to the new buckets. A partition entirely inside a former bucket may see neither boundary. For example, a child `[30, 40)` cannot see the boundaries of `[20, 51)`. A bucket with no history starts at the current phase of the round. Halfway through a round, the worker assumes the first half is covered. Those keys can wait until the next round. The same rule applies on first startup and when replacing state that predates calendar rounds.
+The scan schedule is based on the width of the hash range. Halfway through the round, the worker aims to cover half the range, spreading reads across buckets. If a new partition boundary separates the scanned and unscanned parts of a bucket, [lag can increase](#repartitioning-lag).
+
+For each range, the worker records the start time of the last round in which it visited that range. It stores this information at both bucket boundaries. After repartitioning, it clips visible ranges to the new buckets. A partition entirely inside a former bucket may see neither boundary. For example, a child `[30, 40)` cannot see the boundaries of `[20, 51)`. A bucket with no history starts at the current phase of the round. Halfway through a round, the worker assumes the first half is covered. Those keys can wait until the next round. The same rule applies on first startup and when replacing state that predates calendar rounds.
 
 If merged partitions restore a mix of final and ordinary pass coverage, the visitor keeps the committed coverage and timestamps but resumes an ordinary pass. With the default `full_final_pass=%true`, it finishes that pass and starts a new complete final scan after all followed streams complete. This can repeat visits from a previously final pass.
 
@@ -175,6 +177,25 @@ The visit stream reports the target rate in both `new_count_per_sec` and `offere
 The estimate uses the density of distinct matching keys in recently scanned hash ranges: smoothed key count divided by smoothed hash coverage, multiplied by the partition's hash span. Both counters use the same observation timestamps and a 30-second EMA window. Before the window matures, the ratio of cumulative counts and coverage provides an initial estimate. Empty reads contribute coverage with zero keys and can lower the estimated density; an estimated zero does not mean that the visitor is `Empty`.
 
 The counters are not reset between passes. With no new reads, including while the buffer is full, the estimated rate stays unchanged. After a restart or repartitioning, the worker estimates the rate from new local observations. The per-bucket density samples used to estimate debt are persisted separately. Without positive hash coverage, the rate is absent; this includes ranges with identical hash values at both boundaries, even after a complete pass. Small samples, uneven hash distribution, and capped reads within one hash can cause transient bias. Changes in unscanned regions are not immediately visible. Once the finite visitor becomes `Empty`, its New and Offered rates are zero.
+
+### Why lag can increase after repartitioning {#repartitioning-lag}
+
+Within one partition, progress ahead of schedule in one range can offset a shortfall in another. After a split, the worker calculates each partition’s shortfall for the current round separately. A partition ahead of schedule contributes zero to the total. The total can therefore increase even if the worker restores all committed progress.
+
+Suppose `period=1h` and there are no missed visits from previous rounds. The partition has 600 matching keys spread evenly across five [buckets](#partitioning). Halfway through the hour, the worker has committed visits for the first 60 of 120 keys in each bucket. The partition is on schedule.
+
+Split the partition in half. The new boundary cuts through the middle of the third bucket. All 60 visited keys in that bucket go to the left partition. The remaining 60 go to the right partition.
+
+#|
+|| **Partition** | **Keys** | **Scheduled visits** | **Committed visits** | **Shortfall** (`ready_count`) ||
+|| Before the split | 600 | 300 | 300 | 0 ||
+|| Left | 300 | 150 | 180 | 0 ||
+|| Right | 300 | 150 | 120 | 30 ||
+|#
+
+The total stays at 300 committed visits, but the stream’s `ready_count` rises from 0 to 30. At a target rate of five visits per minute, the right partition is six minutes behind schedule. If it commits six visits per minute [while catching up](#dynamic-params), the shortfall shrinks by one visit per minute. At that rate, it catches up in 30 minutes.
+
+The `time_lag` and `event_time_lag` charts can show a more gradual increase. The lagging partition holds back the stream’s [watermarks](../../../flow/concepts/watermarks.md). Published watermarks never move backward, so lag grows while they stay at the same value.
 
 ### Diagnostics {#diagnostics}
 
