@@ -8,6 +8,7 @@ from yt_commands import (
 
 from yt_sequoia_helpers import (
     resolve_sequoia_id, resolve_sequoia_path, select_rows_from_ground, select_paths_from_ground,
+    mangle_sequoia_path,
 )
 
 from yt.sequoia_tools import DESCRIPTORS
@@ -109,7 +110,8 @@ class TestGrafting(YTEnvSetup):
         create("map_node", "//tmp/sequoia/m1")
         create("map_node", "//tmp/sequoia/m1/m2")
         remove("//tmp/sequoia", recursive=True)
-        assert select_rows_from_ground(f"* from [{DESCRIPTORS.path_to_node_id.get_default_path()}] where not is_substr('//sys', path)") == []
+        mangled_sys_path = mangle_sequoia_path("//sys")
+        assert select_rows_from_ground(f"* from [{DESCRIPTORS.path_to_node_id.get_default_path()}] where not is_substr('{mangled_sys_path}', path)") == []
         assert select_rows_from_ground(f"* from [{DESCRIPTORS.node_id_to_path.get_default_path()}] where not is_substr('//sys', path)") == []
         assert not exists(f"#{rootstock_id}")
 
