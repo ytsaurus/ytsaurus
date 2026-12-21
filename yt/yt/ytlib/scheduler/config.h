@@ -1176,6 +1176,9 @@ struct TOperationSpecBase
     TLogDigestConfigPtr JobProxyMemoryDigest;
     std::optional<double> JobProxyResourceOverdraftMemoryMultiplier;
 
+    //! Allow memory reservations below tmpfs capacity.
+    bool EnableAdaptiveTmpfsMemoryReserve;
+
     //! If set to true, any aborted/failed job will result in operation fail.
     bool FailOnJobRestart;
 

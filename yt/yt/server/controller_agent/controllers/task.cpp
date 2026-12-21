@@ -893,20 +893,14 @@ std::expected<NScheduler::TJobResourcesWithQuota, EScheduleFailReason> TTask::Tr
     }
 
     if (userJobSpec) {
-        i64 totalTmpfsSize = 0;
-        for (const auto& [_, volume] : userJobSpec->Volumes) {
-            if (IsDiskRequestTmpfs(volume->DiskRequest)) {
-                totalTmpfsSize += (*volume->DiskRequest)->DiskSpace;
-            }
-        }
         YT_VERIFY(joblet->UserJobMemoryReserveFactor.has_value());
 
-        // Memory reserve should greater than or equal to tmpfs_size (see YT-5518 for more details).
-        // This is ensured by adjusting memory reserve factor in user job config as initialization,
-        // but just in case we also limit the actual memory_reserve value here.
+        i64 tmpfsReserveFloor = TaskHost_->GetSpec()->EnableAdaptiveTmpfsMemoryReserve
+            ? 0
+            : GetTotalTmpfsSize(*userJobSpec);
         joblet->UserJobMemoryReserve = std::max(
             static_cast<i64>(*joblet->UserJobMemoryReserveFactor * estimatedResourceUsage.GetUserJobMemory()),
-            totalTmpfsSize);
+            tmpfsReserveFloor);
     }
 
     // Check the usage against the limits. This is the last chance to give up.
@@ -1749,12 +1743,10 @@ IDigest* TTask::GetUserJobMemoryDigest() const
         const auto& userJobSpec = GetUserJobSpec();
         YT_VERIFY(userJobSpec);
 
-        auto config = New<TLogDigestConfig>();
-        config->LowerBound = userJobSpec->UserJobMemoryDigestLowerBound;
-        config->DefaultValue = userJobSpec->UserJobMemoryDigestDefaultValue;
-        config->UpperBound = 1.0;
-        config->RelativePrecision = TaskHost_->GetConfig()->UserJobMemoryDigestPrecision;
-        UserJobMemoryDigest_ = CreateLogDigest(std::move(config));
+        UserJobMemoryDigest_ = CreateLogDigest(CreateUserJobMemoryDigestConfig(
+            *userJobSpec,
+            TaskHost_->GetSpec()->EnableAdaptiveTmpfsMemoryReserve,
+            TaskHost_->GetConfig()->UserJobMemoryDigestPrecision));
     }
 
     return UserJobMemoryDigest_.Get();
@@ -2020,21 +2012,30 @@ void TTask::ResetCachedMinNeededResources()
 void TTask::UpdateMemoryDigests(const TJobletPtr& joblet, bool resourceOverdraft)
 {
     const auto& statistics = *joblet->JobStatistics;
-    if (auto userJobMaxMemoryUsage = FindNumericValue(statistics, "/user_job/max_memory"_SP)) {
-        auto* digest = GetUserJobMemoryDigest();
-        YT_VERIFY(digest);
-        double actualFactor = static_cast<double>(*userJobMaxMemoryUsage) / joblet->EstimatedResourceUsage.GetUserJobMemory();
-        if (resourceOverdraft && actualFactor >= 1.0) {
-            // During resource overdraft actual max memory values may be outdated,
-            // since statistics are updated periodically. To ensure that digest converge to large enough
-            // values we introduce additional factor.
-            actualFactor = std::max(actualFactor, *joblet->UserJobMemoryReserveFactor * TaskHost_->GetConfig()->MemoryDigestResourceOverdraftFactor);
+    if (auto userJobSpec = GetUserJobSpec()) {
+        if (auto userJobMaxMemoryUsage = FindUserJobMaxMemoryUsage(
+                statistics,
+                *userJobSpec,
+                TaskHost_->GetSpec()->EnableAdaptiveTmpfsMemoryReserve))
+        {
+            auto* digest = GetUserJobMemoryDigest();
+            YT_VERIFY(digest);
+
+            double actualFactor = static_cast<double>(*userJobMaxMemoryUsage) / joblet->EstimatedResourceUsage.GetUserJobMemory();
+            if (resourceOverdraft && actualFactor >= 1.0) {
+                // During resource overdraft actual max memory values may be outdated,
+                // since statistics are updated periodically. To ensure that digest converge to large enough
+                // values we introduce additional factor.
+                actualFactor = std::max(actualFactor, *joblet->UserJobMemoryReserveFactor * TaskHost_->GetConfig()->MemoryDigestResourceOverdraftFactor);
+            }
+
+            YT_TLOG_DEBUG("Adding sample to the user job memory digest")
+                .With("Sample", actualFactor)
+                .With("JobId", joblet->JobId)
+                .With("ResourceOverdraft", resourceOverdraft);
+
+            digest->AddSample(actualFactor);
         }
-        YT_TLOG_DEBUG("Adding sample to the user job memory digest")
-            .With("Sample", actualFactor)
-            .With("JobId", joblet->JobId)
-            .With("ResourceOverdraft", resourceOverdraft);
-        digest->AddSample(actualFactor);
     }
 
     if (auto jobProxyMaxMemoryUsage = FindNumericValue(statistics, "/job_proxy/max_memory"_SP)) {
@@ -2107,9 +2108,9 @@ void TTask::OnJobResourceOverdraft(TJobletPtr joblet, const TAbortedJobSummary& 
     auto jobProxyDedicatedMemory = joblet->EstimatedResourceUsage.GetJobProxyMemory() * joblet->JobProxyMemoryReserveFactor.value();
     bool hasJobProxyMemoryOverdraft = jobProxyMaxMemory > jobProxyDedicatedMemory;
 
-    i64 userJobMaxMemory = FindNumericValue(*jobSummary.Statistics, "/user_job/max_memory"_SP).value_or(0);
-    // NB(apollo1321): tmpfs is not accounted in max_memory.
-    userJobMaxMemory += FindNumericValue(*jobSummary.Statistics, "/user_job/tmpfs_max_usage"_SP).value_or(0);
+    i64 userJobMaxMemory = userJobSpec
+        ? GetUserJobMaxMemoryUsageForOverdraft(*jobSummary.Statistics)
+        : 0;
 
     bool hasUserJobMemoryOverdraft = userJobSpec
         ? userJobMaxMemory > joblet->UserJobMemoryReserve
