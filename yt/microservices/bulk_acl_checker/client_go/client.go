@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"time"
@@ -31,6 +32,8 @@ type UserACLTreeRequest struct {
 	Username string
 	// Permission is read when empty.
 	Permission string
+	// MaxResponseSize limits the response body in bytes; zero means no limit.
+	MaxResponseSize int64
 }
 
 func (c *Client) performACLCheck(ctx context.Context, r *ACLCheckRequest) (response ACLCheckResponse, err error) {
@@ -144,9 +147,18 @@ func (c *Client) GetUserACLTree(ctx context.Context, r *UserACLTreeRequest) (*ba
 	}
 	defer httpResponse.Body.Close()
 
-	body, err := io.ReadAll(httpResponse.Body)
+	bodyReader := io.Reader(httpResponse.Body)
+	// One byte over the limit tells a response at the limit from a larger one; MaxInt64 cannot be exceeded.
+	if r.MaxResponseSize > 0 && r.MaxResponseSize < math.MaxInt64 {
+		bodyReader = io.LimitReader(httpResponse.Body, r.MaxResponseSize+1)
+	}
+	body, err := io.ReadAll(bodyReader)
 	if err != nil {
 		return nil, err
+	}
+	if r.MaxResponseSize > 0 && int64(len(body)) > r.MaxResponseSize {
+		return nil, yterrors.Err("the response of Bulk ACL Checker exceeds the size limit",
+			yterrors.Attr("max_response_size", r.MaxResponseSize), yterrors.Attr("http_status", httpResponse.StatusCode))
 	}
 	if httpResponse.StatusCode != http.StatusOK {
 		var ytError yterrors.Error

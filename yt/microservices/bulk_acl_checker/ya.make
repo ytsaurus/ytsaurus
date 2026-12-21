@@ -10,6 +10,7 @@ IF (NOT OPENSOURCE)
         http_service
         lib
         preprocessing
+        testlib
     )
 
     RECURSE_FOR_TESTS(

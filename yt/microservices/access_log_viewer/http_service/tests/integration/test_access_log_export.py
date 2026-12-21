@@ -3,6 +3,7 @@ from base import ClickHouseTestBase, Clique
 from yt.common import YtError
 from yt.wrapper import YtClient
 from yt.wrapper.testlib.helpers import wait
+import yt.yson as yson
 from yt_commands import (
     authors,
     create,
@@ -15,16 +16,21 @@ from yt_commands import (
     get,
     issue_token,
     make_ace,
+    remove,
     set,
 )
 
+from yt.microservices.bulk_acl_checker.testlib import BulkACLCheckerAPI, BulkACLCheckerProcessing
+
 from library.python.port_manager import PortManager
+from native_snapshot_exporter import NativeSnapshotRunner
 
 import pytest
 import requests
 import yatest.common
 
 import os
+import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -62,6 +68,7 @@ class TestAccessLogExport(ClickHouseTestBase):
     def export_services(self) -> Iterator[None]:
         """Manage the viewer, clique, and reserved port for one test."""
         self._root_token, _ = issue_token("root")
+        self._cluster = get("//sys/@cluster_name")
         create_user(EXPORT_ROBOT)
         self._robot_token, _ = issue_token(EXPORT_ROBOT)
         assert "superusers" not in get(f"//sys/users/{EXPORT_ROBOT}/@member_of_closure")
@@ -90,7 +97,13 @@ class TestAccessLogExport(ClickHouseTestBase):
             resources.callback(self._stop_access_log_viewer)
             yield
 
-    def _prepare_cluster(self, yt_client, cluster_proxy_address):
+    @pytest.fixture
+    def home_ypath(self, request: pytest.FixtureRequest) -> Iterator[str]:
+        path = "//home/" + re.sub("[^a-zA-Z0-9_]", "_", request.node.name)
+        yield path
+        remove(path, recursive=True, force=True)
+
+    def _prepare_cluster(self):
         create_user(EXPORT_USER)
         create_pool(DEFAULT_EXPORT_POOL)
         create_pool("export-parent")
@@ -113,8 +126,9 @@ class TestAccessLogExport(ClickHouseTestBase):
         create_access_control_object_namespace("access_log_viewer", ignore_existing=True)
         create_access_control_object("full_read", "access_log_viewer", ignore_existing=True)
 
+    def _write_access_log(self, yt_client, paths=None):
         begin = int(datetime(2024, 1, 2, 12, tzinfo=timezone.utc).timestamp())
-        access_log_table_path = f"{ACCESS_LOG_SNAPSHOT_ROOT}/{cluster_proxy_address}/1d/2024-01-02"
+        access_log_table_path = f"{ACCESS_LOG_SNAPSHOT_ROOT}/{self._cluster}/1d/2024-01-02"
         create(
             "table",
             access_log_table_path,
@@ -131,14 +145,15 @@ class TestAccessLogExport(ClickHouseTestBase):
                 ],
             },
         )
-        paths = [
-            "//home/allowed",
-            "//home/allowed/child/@acl",
-            "//home/allowed-x",
-            "#1-2-3-4",
-            "/@acl/0",
-            "",
-        ]
+        if paths is None:
+            paths = [
+                "//home/allowed",
+                "//home/allowed/child/@acl",
+                "//home/allowed-x",
+                "#1-2-3-4",
+                "/@acl/0",
+                "",
+            ]
         rows = []
         for index, path in enumerate(paths):
             rows.append(
@@ -166,10 +181,13 @@ class TestAccessLogExport(ClickHouseTestBase):
         export_default_pool=DEFAULT_EXPORT_POOL,
         export_pool_tree="default",
         debug_login=EXPORT_USER,
+        bulk_acl_checker_base_url=None,
     ):
         environment = os.environ.copy()
         environment["YT_ACCESS_LOG_VIEWER_TOKEN"] = self._robot_token
         environment["YT_PROXY"] = cluster_proxy_address
+        # //sys/clusters names the local cluster, and the name is not a proxy address.
+        aliases = [self._cluster]
         command = [
             ACCESS_LOG_VIEWER_BINARY_PATH,
             "--port",
@@ -177,11 +195,9 @@ class TestAccessLogExport(ClickHouseTestBase):
             "--proxy",
             cluster_proxy_address,
             "--chyt-cluster-name",
-            cluster_proxy_address,
+            self._cluster,
             "--chyt-alias",
             self._clique.alias,
-            "--include",
-            cluster_proxy_address,
             "--snapshot-root",
             ACCESS_LOG_SNAPSHOT_ROOT,
             "--logs-timezone",
@@ -190,13 +206,17 @@ class TestAccessLogExport(ClickHouseTestBase):
             debug_login,
         ]
         if export_operation_cluster is not None:
-            aliasing_config = f'{{{export_operation_cluster}="{cluster_proxy_address}"}}'
-            environment["YT_PROXY_URL_ALIASING_CONFIG"] = aliasing_config
+            aliases.append(export_operation_cluster)
             command.extend(["--export-operation-cluster", export_operation_cluster])
+        environment["YT_PROXY_URL_ALIASING_CONFIG"] = yson.dumps(
+            {alias: cluster_proxy_address for alias in aliases}
+        ).decode()
         if export_default_pool is not None:
             command.extend(["--export-default-pool", export_default_pool])
         if export_pool_tree is not None:
             command.extend(["--export-pool-tree", export_pool_tree])
+        if bulk_acl_checker_base_url is not None:
+            command.extend(["--bulk-acl-checker-base-url", bulk_acl_checker_base_url])
         self._access_log_viewer_process = subprocess.Popen(
             command,
             env=environment,
@@ -285,12 +305,13 @@ class TestAccessLogExport(ClickHouseTestBase):
     def test_export_permissions_filters_and_lifecycle(self) -> None:
         cluster_proxy_address = self.Env.get_http_proxy_address()
         yt_client = YtClient(cluster_proxy_address, token=self._root_token)
-        begin, end = self._prepare_cluster(yt_client, cluster_proxy_address)
+        self._prepare_cluster()
+        begin, end = self._write_access_log(yt_client)
         self._start_access_log_viewer(cluster_proxy_address)
 
         def export_request(path, output_name, **fields):
             return dict(
-                cluster=cluster_proxy_address,
+                cluster=self._cluster,
                 begin=begin,
                 end=end,
                 output_path=f"{EXPORT_OUTPUT_ROOT}/{output_name}",
@@ -311,7 +332,7 @@ class TestAccessLogExport(ClickHouseTestBase):
         self._request("GET", "metrics")
         assert not yt_client.exists(f"{EXPORT_OUTPUT_ROOT}/disabled")
         response = self._request("POST", "served-clusters")
-        cluster_status = response.json()["statuses"][cluster_proxy_address]
+        cluster_status = response.json()["statuses"][self._cluster]
         assert cluster_status["access_log"]["available"]
         assert cluster_status["export"] == {
             "enabled": False,
@@ -333,7 +354,8 @@ class TestAccessLogExport(ClickHouseTestBase):
             json=export_request("/", "denied"),
         ).json()
         assert error["message"] == (
-            "Access log export requires the use permission on the full_read access control object"
+            "Access log export requires the use permission on the full_read access control object; "
+            "export by the ACL tree is not configured"
         ), error
         assert not yt_client.exists(f"{EXPORT_OUTPUT_ROOT}/denied")
 
@@ -410,7 +432,7 @@ class TestAccessLogExport(ClickHouseTestBase):
             begin,
             end,
         )
-        unexpected_fields = {"strict", "acl_snapshot_id", "access_transitions", "truncated"}
+        unexpected_fields = {"strict", "acl_snapshot_id", "access_transitions"}
         assert not unexpected_fields & response.keys()
 
         status = self._wait_for_completed_export(response["export_id"])
@@ -595,9 +617,9 @@ class TestAccessLogExport(ClickHouseTestBase):
         assert yt_client.get(f"{resource_parent}/allowed/@primary_medium") == "default"
 
         self._clique_resources.close()
-        last_cluster_status = self._wait_for_access_log_unavailability(cluster_proxy_address)
-        assert cluster_proxy_address not in last_cluster_status["clusters"]
-        assert last_cluster_status["statuses"][cluster_proxy_address]["export"] == {
+        last_cluster_status = self._wait_for_access_log_unavailability(self._cluster)
+        assert self._cluster not in last_cluster_status["clusters"]
+        assert last_cluster_status["statuses"][self._cluster]["export"] == {
             "enabled": True,
             "input_tables_available": True,
         }
@@ -665,7 +687,8 @@ class TestAccessLogExport(ClickHouseTestBase):
     def test_export_to_existing_output_path(self) -> None:
         cluster_proxy_address = self.Env.get_http_proxy_address()
         yt_client = YtClient(cluster_proxy_address, token=self._root_token)
-        begin, end = self._prepare_cluster(yt_client, cluster_proxy_address)
+        self._prepare_cluster()
+        begin, end = self._write_access_log(yt_client)
         set(f"{FULL_READ_PRINCIPAL}/@acl/end", make_ace("allow", EXPORT_USER, "use"))
         self._start_access_log_viewer(
             cluster_proxy_address,
@@ -674,7 +697,7 @@ class TestAccessLogExport(ClickHouseTestBase):
 
         def export_request(output_name: str, path: str = "/") -> dict:
             return {
-                "cluster": cluster_proxy_address,
+                "cluster": self._cluster,
                 "begin": begin,
                 "end": end,
                 "path": path,
@@ -868,7 +891,8 @@ class TestAccessLogExport(ClickHouseTestBase):
     def test_concurrent_exports(self) -> None:
         cluster_proxy_address = self.Env.get_http_proxy_address()
         yt_client = YtClient(cluster_proxy_address, token=self._root_token)
-        begin, end = self._prepare_cluster(yt_client, cluster_proxy_address)
+        self._prepare_cluster()
+        begin, end = self._write_access_log(yt_client)
         set(f"{FULL_READ_PRINCIPAL}/@acl/end", make_ace("allow", EXPORT_USER, "use"))
         self._start_access_log_viewer(
             cluster_proxy_address,
@@ -880,7 +904,7 @@ class TestAccessLogExport(ClickHouseTestBase):
                 "POST",
                 "export-access-log",
                 json={
-                    "cluster": cluster_proxy_address,
+                    "cluster": self._cluster,
                     "begin": begin,
                     "end": end,
                     "path": "//home/allowed",
@@ -905,3 +929,158 @@ class TestAccessLogExport(ClickHouseTestBase):
                 )
                 == "Europe/Moscow"
             )
+
+    @authors("ilyaibraev")
+    def test_export_checked_by_acl_tree(self, home_ypath: str) -> None:
+        cluster_proxy_address = self.Env.get_http_proxy_address()
+        yt_client = YtClient(cluster_proxy_address, token=self._root_token)
+        self._prepare_cluster()
+        # home_ypath allows read to the export user, private denies it, private/published allows it again,
+        # and x\/y, a node with a slash in its name, denies it. Each row is an access log path and whether
+        # an export checked by the ACL tree keeps it.
+        access_log_rows = [
+            (home_ypath, True),
+            (f"{home_ypath}/@acl", True),
+            (f"{home_ypath}/private", False),
+            (f"{home_ypath}/private/published/table", True),
+            (f"{home_ypath}/private/table", False),
+            (f"{home_ypath}/public/table", True),
+            (f"{home_ypath}/x\\/y", False),
+            (f"{home_ypath}/x\\/y/@acl", False),
+            ("#1-2-3-4", False),
+            ("", False),
+        ]
+        begin, end = self._write_access_log(yt_client, paths=[path for path, _ in access_log_rows])
+        create(
+            "map_node",
+            home_ypath,
+            recursive=True,
+            attributes={"inherit_acl": False, "acl": [make_ace("allow", EXPORT_USER, "read")]},
+        )
+        create("map_node", f"{home_ypath}/public")
+        create("map_node", f"{home_ypath}/private", attributes={"inherit_acl": False})
+        create(
+            "map_node",
+            f"{home_ypath}/private/published",
+            attributes={"acl": [make_ace("allow", EXPORT_USER, "read")]},
+        )
+        create(
+            "map_node",
+            f"{home_ypath}/x\\/y",
+            attributes={"acl": [make_ace("deny", EXPORT_USER, "read")]},
+        )
+        # Bulk ACL Checker takes EXPORT_ROBOT from --debug-login as the caller, so the robot needs use on get_acl_tree.
+        create_access_control_object_namespace("bulk_acl_checker")
+        create_access_control_object(
+            "get_acl_tree",
+            "bulk_acl_checker",
+            attributes={"principal_acl": [make_ace("allow", EXPORT_ROBOT, "use")]},
+        )
+        NativeSnapshotRunner(self.path_to_run, self.bin_path).build_and_export_master_snapshot(yt_client)
+        acl_dump_table = BulkACLCheckerProcessing(cluster_proxy_address, self._root_token).run()
+        bulk_acl_checker = BulkACLCheckerAPI(cluster_proxy_address, self._root_token, EXPORT_ROBOT)
+        with bulk_acl_checker.run():
+            bulk_acl_checker.wait_for_acl_dump(acl_dump_table)
+            self._start_access_log_viewer(
+                cluster_proxy_address,
+                export_operation_cluster=EXPORT_OPERATION_CLUSTER,
+                bulk_acl_checker_base_url=bulk_acl_checker.url,
+            )
+
+            def export_request(path, output_name, **fields):
+                return dict(
+                    cluster=self._cluster,
+                    begin=begin,
+                    end=end,
+                    output_path=f"{EXPORT_OUTPUT_ROOT}/{output_name}",
+                    path=path,
+                    **fields,
+                )
+
+            # <timestamp>:<snapshot ID>.effective_acl_skeleton
+            acl_snapshot_id = acl_dump_table.split(":", 1)[1][:-len(".effective_acl_skeleton")]
+            transitions = {
+                "disallowed": [f"{home_ypath}/private", f"{home_ypath}/x\\/y"],
+                "reallowed": [f"{home_ypath}/private/published"],
+            }
+            readable_paths = [path for path, readable in access_log_rows if readable]
+
+            # Without strict, the export keeps only the rows that the user may read by the tree.
+            response = self._request(
+                "POST",
+                "export-access-log",
+                json=export_request(home_ypath, "by_acl_tree"),
+            ).json()
+            assert response["strict"] is False
+            assert response["acl_snapshot_id"] == acl_snapshot_id
+            assert response["access_transitions"] == transitions
+            status = self._wait_for_completed_export(response["export_id"])
+            assert status["strict"] is False
+            assert status["acl_snapshot_id"] == acl_snapshot_id
+            assert "access_transitions" not in status
+            rows = yt_client.read_table(f"{EXPORT_OUTPUT_ROOT}/by_acl_tree")
+            assert [row["path"] for row in rows] == readable_paths
+            operation = yt_client.get_operation(
+                response["export_id"].split(":", 1)[1],
+                attributes=["runtime_parameters"],
+            )
+            annotation = operation["runtime_parameters"]["annotations"]["access_log_export"]
+            assert annotation["acl_snapshot_id"] == acl_snapshot_id
+
+            # Rows that name no Cypress node are skipped even in the export of the root.
+            response = self._request(
+                "POST",
+                "export-access-log",
+                json=export_request("/", "root_by_acl_tree", max_access_transitions=10000),
+            ).json()
+            self._wait_for_completed_export(response["export_id"])
+            rows = yt_client.read_table(f"{EXPORT_OUTPUT_ROOT}/root_by_acl_tree")
+            assert [row["path"] for row in rows] == readable_paths
+
+            error = self._request(
+                "POST",
+                "export-access-log",
+                expected_status=400,
+                json=export_request(home_ypath, "strict_denied", strict=True),
+            ).json()
+            assert error["message"] == (
+                "Strict access log export requires read access to path and its whole subtree"
+            ), error
+            assert error["attributes"]["access_transitions"] == transitions, error
+            assert not yt_client.exists(f"{EXPORT_OUTPUT_ROOT}/strict_denied")
+
+            # The walk is depth-first, so the transition after private is private/published.
+            error = self._request(
+                "POST",
+                "export-access-log",
+                expected_status=400,
+                json=export_request(home_ypath, "truncated", max_access_transitions=1),
+            ).json()
+            assert error["message"] == (
+                "The access transitions of path exceed max_access_transitions"
+            ), error
+            assert error["attributes"]["access_transitions"] == {
+                "disallowed": [f"{home_ypath}/private"],
+                "reallowed": [],
+            }, error
+            assert error["attributes"]["truncated"] is True, error
+
+            error = self._request(
+                "POST",
+                "export-access-log",
+                expected_status=400,
+                json=export_request(f"{home_ypath}/private", "path_denied"),
+            ).json()
+            assert error["message"] == "Access log export requires read access to path", error
+
+            # With strict, the export of a fully readable subtree starts and keeps its rows.
+            response = self._request(
+                "POST",
+                "export-access-log",
+                json=export_request(f"{home_ypath}/public", "strict", strict=True),
+            ).json()
+            assert response["strict"] is True
+            assert response["access_transitions"] == {"disallowed": [], "reallowed": []}
+            self._wait_for_completed_export(response["export_id"])
+            rows = yt_client.read_table(f"{EXPORT_OUTPUT_ROOT}/strict")
+            assert [row["path"] for row in rows] == [f"{home_ypath}/public/table"]
