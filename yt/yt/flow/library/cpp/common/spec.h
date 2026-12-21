@@ -1054,6 +1054,9 @@ struct TDynamicComputationSpec
 
     // TODO(mikari): revise parameters
 
+    // Caps the input buffer delay while draining after all upstream streams have drained.
+    std::optional<TDuration> DrainedBatchPeriod;
+
     // Would sleep for EmptyBatchBackoff if batch is empty.
     TDuration EmptyBatchBackoff;
 

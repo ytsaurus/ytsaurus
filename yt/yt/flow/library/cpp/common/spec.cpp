@@ -1183,6 +1183,10 @@ void TDynamicComputationSpec::Register(TRegistrar registrar)
     registrar.Parameter("draining", &TThis::Draining)
         .Default(false);
 
+    registrar.Parameter("drained_batch_period", &TThis::DrainedBatchPeriod)
+        .Default(TDuration::Seconds(15))
+        .GreaterThanOrEqual(TDuration::MilliSeconds(1));
+
     registrar.Parameter("empty_batch_backoff", &TThis::EmptyBatchBackoff)
         .Default(TDuration::MilliSeconds(250));
 

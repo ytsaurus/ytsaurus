@@ -209,13 +209,13 @@ TInputBuffer::~TInputBuffer() noexcept
     }));
 }
 
-void TInputBuffer::Reconfigure(TDynamicComputationSpecPtr dynamicSpec)
+void TInputBuffer::Reconfigure(TDynamicComputationSpecPtr dynamicSpec, bool allInputsDrained)
 {
     SerializedInvoker_->Invoke(
-        BIND(&TInputBuffer::DoReconfigure, MakeStrong(this), std::move(dynamicSpec)));
+        BIND(&TInputBuffer::DoReconfigure, MakeStrong(this), std::move(dynamicSpec), allInputsDrained));
 }
 
-void TInputBuffer::DoReconfigure(TDynamicComputationSpecPtr dynamicSpec)
+void TInputBuffer::DoReconfigure(TDynamicComputationSpecPtr dynamicSpec, bool allInputsDrained)
 {
     YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(SerializedInvoker_);
     BatchLimiter_ = TMessageBatchLimiter(
@@ -223,7 +223,15 @@ void TInputBuffer::DoReconfigure(TDynamicComputationSpecPtr dynamicSpec)
         dynamicSpec->MaxBytesPerBatch,
         dynamicSpec->MaxKeysPerBatch);
     BatchDuration_ = dynamicSpec->BatchDuration;
+    if (dynamicSpec->Draining && allInputsDrained && dynamicSpec->DrainedBatchPeriod) {
+        BatchDuration_ = std::min(BatchDuration_, *dynamicSpec->DrainedBatchPeriod);
+    }
     StaleInputBoostAge_ = dynamicSpec->StaleInputBoostAge;
+
+    NotFullBatchDeadline_.store(TInstant::Zero());
+    if (auto interrupted = BatchDelayInterrupted_.Exchange(TPromise<void>())) {
+        interrupted.TrySet();
+    }
 }
 
 void TInputBuffer::UpdateMessageTransferingInfo(TMessageTransferingInfoPtr messageTransferingInfo)
@@ -565,8 +573,13 @@ TFuture<std::vector<TInputMessageConstPtr>> TInputBuffer::GetInputBatch(const TH
     auto now = TInstant::Now();
     auto deadline = NotFullBatchDeadline_.load();
     if (now < deadline) {
-        return TDelayedExecutor::MakeDelayed(deadline - now)
-            .Apply(BIND(&TInputBuffer::PublishPendingFetch, MakeStrong(this), allowedStreams));
+        auto interrupted = NewPromise<void>();
+        BatchDelayInterrupted_.Store(interrupted);
+        // Reconfiguration may have cleared the deadline before we registered the waiter.
+        if (NotFullBatchDeadline_.load() == deadline) {
+            return AnySet<void>({interrupted.ToFuture(), TDelayedExecutor::MakeDelayed(deadline - now)})
+                .Apply(BIND(&TInputBuffer::PublishPendingFetch, MakeStrong(this), allowedStreams));
+        }
     }
     return PublishPendingFetch(allowedStreams);
 }

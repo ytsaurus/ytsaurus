@@ -25,7 +25,8 @@ struct IInputBuffer
     using TConnectionStreamOffer = std::vector<TConnectionStreamOfferBucket>; // Sorted in reversed order.
     using TConnectionOffer = THashMap<TStreamId, TConnectionStreamOffer>;
 
-    virtual void Reconfigure(TDynamicComputationSpecPtr dynamicSpec) = 0;
+    //! Applies the new batch settings and ends any delay before the next fetch.
+    virtual void Reconfigure(TDynamicComputationSpecPtr dynamicSpec, bool allInputsDrained) = 0;
     virtual void UpdateMessageTransferingInfo(TMessageTransferingInfoPtr messageTransferingInfo) = 0;
 
     // Returns instant result (accepted/declined) and if accepted, calls #onProcessed when message is processed.

@@ -63,6 +63,7 @@
 #include <yt/yt/flow/library/cpp/client/public.h>
 
 #include <yt/yt/core/concurrency/context_switch.h>
+#include <yt/yt/core/concurrency/scheduler_api.h>
 
 #include <yt/yt/core/ytree/convert.h>
 
@@ -88,6 +89,25 @@ TDynamicSourceSpecPtr GetPatchedDynamicSourceSpec(const TDynamicComputationSpecP
     patchedDynamicSourceSpec->Draining = dynamicSpec->Draining;
     return patchedDynamicSourceSpec;
 }
+
+////////////////////////////////////////////////////////////////////////////////
+
+namespace {
+
+////////////////////////////////////////////////////////////////////////////////
+
+std::pair<EStreamState, i64> GetInputState(const auto& inputs, const TStreamId& streamId)
+{
+    const auto* input = inputs.FindPtr(streamId);
+    if (!input || (*input)->State == EStreamState::Active) {
+        return {EStreamState::Active, 0};
+    }
+    return {(*input)->State, (*input)->Epoch};
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -148,6 +168,7 @@ void TComputationBase::Reconfigure(TDynamicComputationContextPtr dynamicContext)
     YT_ASSERT_THREAD_AFFINITY_ANY();
 
     PendingDynamicContext_ = std::move(dynamicContext);
+    StateChanged_.Load().TrySet();
 }
 
 void TComputationBase::UpdateWatermarkState(TWatermarkStatePtr watermarkState)
@@ -157,18 +178,34 @@ void TComputationBase::UpdateWatermarkState(TWatermarkStatePtr watermarkState)
     PendingWatermarkState_ = std::move(watermarkState);
 }
 
+template <class TInputs>
+void TComputationBase::SetPendingInputs(const TInputs& current, std::optional<TInputs>* pending, TInputs inputs)
+{
+    std::optional<TInputs> previous;
+    auto guard = Guard(InputsLock_);
+    previous.swap(*pending);
+    const auto& next = pending->emplace(std::move(inputs));
+    for (const auto& streamId : GetSpec()->InputStreamIds) {
+        if (GetInputState(current, streamId) != GetInputState(next, streamId)) {
+            guard.Release();
+            StateChanged_.Load().TrySet();
+            return;
+        }
+    }
+}
+
 void TComputationBase::SetInputTraverse(THashMap<TStreamId, TStreamTraverseDataPtr> inputStreams)
 {
     YT_ASSERT_THREAD_AFFINITY_ANY();
 
-    PendingInputTraverse_.Store(std::move(inputStreams));
+    SetPendingInputs(InputTraverse_, &PendingInputTraverse_, std::move(inputStreams));
 }
 
 void TComputationBase::SetInputProgress(THashMap<TStreamId, TStreamProgressPtr> inputStreams)
 {
     YT_ASSERT_THREAD_AFFINITY_ANY();
 
-    PendingInputProgress_.Store(std::move(inputStreams));
+    SetPendingInputs(InputProgress_, &PendingInputProgress_, std::move(inputStreams));
 }
 
 const TComputationContextPtr& TComputationBase::GetContext() const
@@ -395,14 +432,27 @@ TNodeTraverseDataPtr TComputationBase::GetNodeTraverse()
 void TComputationBase::ApplyPendingStates()
 {
     YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(GetContext()->SerializedInvoker);
+
+    // Arm the next wakeup before consuming pending updates.
+    if (StateChanged_.Load().IsSet()) {
+        StateChanged_.Store(NewPromise<void>());
+    }
+
     if (auto pending = PendingWatermarkState_.Exchange(nullptr)) {
         WatermarkState_ = std::move(pending);
     }
-    if (auto pending = PendingInputTraverse_.Exchange(std::nullopt)) {
-        InputTraverse_ = std::move(*pending);
-    }
-    if (auto pending = PendingInputProgress_.Exchange(std::nullopt)) {
-        InputProgress_ = std::move(*pending);
+    {
+        std::optional<TStreamsTraverse> traverse;
+        std::optional<TInputProgress> progress;
+        auto guard = Guard(InputsLock_);
+        traverse.swap(PendingInputTraverse_);
+        progress.swap(PendingInputProgress_);
+        if (traverse) {
+            InputTraverse_.swap(*traverse);
+        }
+        if (progress) {
+            InputProgress_.swap(*progress);
+        }
     }
     if (auto pending = PendingDynamicContext_.Exchange(nullptr)) {
         EWatchReconfigure mask = EWatchReconfigure::Never;
@@ -436,6 +486,11 @@ void TComputationBase::ApplyPendingStates()
             }
         }
     }
+}
+
+TFuture<void> TComputationBase::GetStateChangedFuture() const
+{
+    return StateChanged_.Load().ToFuture();
 }
 
 void TComputationBase::SubscribeOnReconfigure(NYT::TCallback<void()> callback, IComputation::EWatchReconfigure watchReconfigureMask)
@@ -2164,6 +2219,19 @@ void TUniversalComputationBase::RegisterResults(
     }
 }
 
+void TUniversalComputationBase::WaitForEpochBackoff(TDuration delay) const
+{
+    if (!delay) {
+        return;
+    }
+
+    auto futureStateChanged = GetStateChangedFuture();
+    WaitUntilSet(futureStateChanged, TWaitOptions{.AlwaysYieldFiber = false}.WithTimeout(delay));
+    if (auto error = futureStateChanged.TryGet(); error && !error->IsOK()) {
+        throw TFiberCanceledException();
+    }
+}
+
 void TUniversalComputationBase::WaitForBackoff(
     const TDynamicComputationSpecPtr& dynamicSpec,
     const TCheckOutputLimitsResult& outputLimitsCheckResult,
@@ -2172,15 +2240,18 @@ void TUniversalComputationBase::WaitForBackoff(
     if (outputLimitsCheckResult.OutputBufferOverflow) {
         TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Distribute.OutputBufferOverflow", EEpochPartKind::WaitingForOutput));
         YT_TLOG_INFO("Output buffer overflow epoch");
-        TDelayedExecutor::WaitForDuration(dynamicSpec->EmptyBatchBackoff);
+
+        WaitForEpochBackoff(dynamicSpec->EmptyBatchBackoff);
     } else if (outputLimitsCheckResult.BlockedByController) {
         TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Distribute.BlockedByController", EEpochPartKind::WaitingForOutput));
         YT_TLOG_INFO("Blocked by controller epoch");
-        TDelayedExecutor::WaitForDuration(dynamicSpec->EmptyBatchBackoff);
+
+        WaitForEpochBackoff(dynamicSpec->EmptyBatchBackoff);
     } else if (emptyInput) {
         TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Input.Empty", EEpochPartKind::WaitingForInput));
         YT_TLOG_INFO("Empty epoch");
-        TDelayedExecutor::WaitForDuration(dynamicSpec->EmptyBatchBackoff);
+
+        WaitForEpochBackoff(dynamicSpec->EmptyBatchBackoff);
     }
 }
 
@@ -2417,7 +2488,7 @@ void TUniversalComputationBase::DrainOutputMessages(const IComputationRunContext
         isFinished = UpdateStatus(/*reportTime*/ now, /*systemWatermark*/ now, BuildInflights(context, now));
         FinishRunIteration();
         TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Distribute.DrainingPartitionOutputMessages", EEpochPartKind::Waiting));
-        TDelayedExecutor::WaitForDuration(dynamicSpec->EmptyBatchBackoff);
+        WaitForEpochBackoff(dynamicSpec->EmptyBatchBackoff);
     }
 }
 

@@ -189,6 +189,8 @@ public:
 
         ThrottlerFactory_->SetQuotaClasses(DynamicJobSpec_->DynamicComputationSpec->GetThrottlerQuotaClasses());
 
+        ReconfigureInputBuffer(/*specChanged*/ false);
+
         const auto& pivotFinder = JobSpec_->ComputationSpec->PivotFinder;
         if (pivotFinder.PartCount >= 2) {
             RemedianSplitter_.emplace(pivotFinder.PartCount, pivotFinder.WindowSize);
@@ -266,6 +268,7 @@ public:
             .With("NewSpecGeneration", specGeneration)
             .With("Draining", dynamicJobSpec->DynamicComputationSpec->Draining);
 
+        const bool specChanged = *DynamicJobSpec_->DynamicComputationSpec != *dynamicJobSpec->DynamicComputationSpec;
         SpecGeneration_ = specGeneration;
         DynamicJobSpec_ = std::move(dynamicJobSpec);
         YT_VERIFY(InitializePromise_.IsSet());
@@ -280,7 +283,7 @@ public:
         YT_VERIFY(Computation_);
         Computation_->Reconfigure(dynamicComputationContext);
 
-        InputBuffer_->Reconfigure(DynamicJobSpec_->DynamicComputationSpec);
+        ReconfigureInputBuffer(specChanged);
 
         YT_TLOG_DEBUG("Job reconfiguration completed")
             .With("Draining", DynamicJobSpec_->DynamicComputationSpec->Draining);
@@ -325,7 +328,11 @@ public:
         YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(ControlSerializedInvoker_);
 
         YT_VERIFY(InitializePromise_.IsSet());
-        SetInputProgress(Computation_, progress);
+
+        InputProgress_ = std::move(progress);
+        SetInputProgress(Computation_, InputProgress_);
+        ReconfigureInputBuffer(/*specChanged*/ false);
+
         YT_TLOG_DEBUG("Input progress updated");
     }
 
@@ -647,7 +654,8 @@ private:
     i64 SpecGeneration_;
     const TJobSpecPtr JobSpec_;
     TDynamicJobSpecPtr DynamicJobSpec_;
-    const TJobInputProgress InputProgress_;
+    TJobInputProgress InputProgress_;
+    bool AllInputsDrained_ = false;
     TWatermarkStatePtr WatermarkState_;
 
     TPromise<void> InitializePromise_ = NewPromise<void>();
@@ -901,6 +909,44 @@ private:
         SetInputProgress(computation, inputProgress);
 
         return computation;
+    }
+
+    template <class TInputs>
+    bool IsEveryInputDrained(const TInputs& inputs) const
+    {
+        for (const auto& streamId : JobSpec_->ComputationSpec->InputStreamIds) {
+            auto it = inputs.find(streamId);
+            if (it == inputs.end() ||
+                it->second->Epoch != SpecGeneration_ ||
+                it->second->State < EStreamState::Drained)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool IsEveryInputDrained() const
+    {
+        if (JobSpec_->ComputationSpec->InputStreamIds.empty()) {
+            return false;
+        }
+
+        if (const auto* progress = std::get_if<TInputProgress>(&InputProgress_)) {
+            return IsEveryInputDrained(*progress);
+        }
+        return IsEveryInputDrained(std::get<TToPartitionTraverseDataPtr>(InputProgress_)->InputStreams);
+    }
+
+    void ReconfigureInputBuffer(bool specChanged)
+    {
+        const bool allInputsDrained = IsEveryInputDrained();
+        if (!specChanged && allInputsDrained == AllInputsDrained_) {
+            return;
+        }
+
+        AllInputsDrained_ = allInputsDrained;
+        InputBuffer_->Reconfigure(DynamicJobSpec_->DynamicComputationSpec, allInputsDrained);
     }
 
     static void SetInputProgress(const IComputationPtr& computation, const TJobInputProgress& progress)
