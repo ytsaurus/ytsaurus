@@ -3,8 +3,13 @@
 #include <yt/yt/server/lib/exec_node/config.h>
 #include <yt/yt/server/lib/exec_node/helpers.h>
 
+#include <yt/yt/ytlib/chunk_client/data_source.h>
+
+#include <yt/yt/ytlib/controller_agent/proto/job.pb.h>
+
 #include <yt/yt/ytlib/scheduler/helpers.h>
 
+#include <yt/yt/client/chunk_client/chunk_replica.h>
 #include <yt/yt/client/chunk_client/public.h>
 
 #include <yt/yt/client/security_client/public.h>
@@ -12,6 +17,8 @@
 #include <yt/yt/client/table_client/public.h>
 
 #include <yt/yt/library/containers/public.h>
+
+#include <yt/yt/core/misc/protobuf_helpers.h>
 
 #include <yt/yt/core/net/public.h>
 
@@ -262,6 +269,62 @@ TEST(TAbortReasonTest, SchedulingClassification)
 
         EXPECT_EQ(IsSchedulingReason(reason), schedulingReasons.contains(reason));
     }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TInputNodeDirectoryHelpersTest, CollectLocalInputNodeIds)
+{
+    using NChunkClient::TChunkReplicaWithMedium;
+    using NChunkClient::TDataSource;
+    using NChunkClient::TDataSourceDirectory;
+    using NNodeTrackerClient::OffshoreNodeId;
+    using NNodeTrackerClient::TNodeId;
+
+    auto addChunkSpec = [] (
+        auto* list,
+        int tableIndex,
+        std::initializer_list<TNodeId> nodeIds)
+    {
+        auto* chunkSpec = list->Add();
+        chunkSpec->set_table_index(tableIndex);
+
+        for (auto nodeId : nodeIds) {
+            chunkSpec->add_replicas(
+                ToProto(TChunkReplicaWithMedium(
+                    nodeId,
+                    NChunkClient::GenericChunkReplicaIndex,
+                    NChunkClient::DefaultStoreMediumIndex)));
+        }
+    };
+
+    auto dataSourceDirectory = New<TDataSourceDirectory>();
+    auto localSource = New<TDataSource>();
+    auto remoteSource = New<TDataSource>();
+    remoteSource->SetClusterName(TClusterName("remote"));
+    dataSourceDirectory->DataSources().push_back(localSource);
+    dataSourceDirectory->DataSources().push_back(remoteSource);
+
+    NControllerAgent::NProto::TJobSpecExt jobSpecExt;
+    auto* primaryInput = jobSpecExt.add_input_table_specs();
+    addChunkSpec(primaryInput->mutable_chunk_specs(), /*tableIndex*/ 0, {TNodeId(1), OffshoreNodeId});
+    addChunkSpec(primaryInput->mutable_hunk_chunk_specs(), /*tableIndex*/ 0, {TNodeId(2)});
+    addChunkSpec(primaryInput->mutable_chunk_specs(), /*tableIndex*/ 1, {TNodeId(10)});
+    addChunkSpec(primaryInput->mutable_hunk_chunk_specs(), /*tableIndex*/ 1, {TNodeId(11)});
+
+    auto* foreignInput = jobSpecExt.add_foreign_input_table_specs();
+    addChunkSpec(foreignInput->mutable_chunk_specs(), /*tableIndex*/ 0, {TNodeId(3)});
+    addChunkSpec(foreignInput->mutable_hunk_chunk_specs(), /*tableIndex*/ 0, {TNodeId(4)});
+
+    EXPECT_EQ(
+        CollectLocalInputNodeIds(jobSpecExt, dataSourceDirectory, /*includeHunkChunks*/ true),
+        (THashSet<TNodeId>{TNodeId(1), TNodeId(2), TNodeId(3), TNodeId(4)}));
+    EXPECT_EQ(
+        CollectLocalInputNodeIds(jobSpecExt, dataSourceDirectory, /*includeHunkChunks*/ false),
+        (THashSet<TNodeId>{TNodeId(1), TNodeId(3)}));
+    EXPECT_EQ(
+        CollectLocalInputNodeIds(jobSpecExt, /*dataSourceDirectory*/ nullptr, /*includeHunkChunks*/ true),
+        (THashSet<TNodeId>{TNodeId(1), TNodeId(2), TNodeId(3), TNodeId(4), TNodeId(10), TNodeId(11)}));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

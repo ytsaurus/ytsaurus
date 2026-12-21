@@ -18,7 +18,8 @@ from yt_commands import (
     sync_flush_table, sync_compact_table, update_nodes_dynamic_config, set_node_banned,
     get_cell_leader_address, get_tablet_leader_address, WaitFailed, raises_yt_error,
     wait_for_cells, build_snapshot, sort, merge, create_tablet_cell_bundle,
-    AsyncLastCommittedTimestamp, create_user, make_ace, enable_local_throttling)
+    AsyncLastCommittedTimestamp, create_user, make_ace, enable_local_throttling,
+    get_job_spec, with_breakpoint, wait_breakpoint, release_breakpoint, map as map_operation)
 
 from yt_type_helpers import make_schema
 
@@ -2914,6 +2915,126 @@ class TestLookupSequoia(TestLookup):
         assert_items_equal(lookup_rows("//tmp/t", keys), rows)
         assert_items_equal(select_rows("* from [//tmp/t]"), rows)
         set_node_banned(banned_node, False)
+
+    @authors("pavook")
+    def test_map_chunk_relocation_with_sequoia_locate_and_filtered_node_directory(self):
+        update_nodes_dynamic_config(
+            value={
+                "enable_sequoia_replicas_locate": True,
+                "enable_sequoia_replicas_refresh": True,
+            },
+            path="cluster_connection/chunk_replica_cache",
+        )
+        update_nodes_dynamic_config(
+            value=True,
+            path="exec_node/job_controller/job_common/filter_input_node_directory",
+        )
+        banned_nodes = []
+        try:
+            create("table", "//tmp/t_seq", attributes={
+                "replication_factor": 1,
+                "chunk_writer": {"block_size": 4096},
+            })
+            create("table", "//tmp/t_seq_out")
+
+            chunk0_rows = [{"key": i, "value": "x" * 1024} for i in range(256)]
+            chunk1_rows = [{"key": 1000 + i, "value": f"v{i}"} for i in range(10)]
+            write_table("//tmp/t_seq", chunk0_rows)
+            write_table("<append=%true>//tmp/t_seq", chunk1_rows)
+
+            chunk_ids = get("//tmp/t_seq/@chunk_ids")
+            assert len(chunk_ids) == 2
+
+            def replicas_of(cids):
+                return {str(r) for cid in cids for r in get(f"#{cid}/@stored_replicas")}
+
+            def get_sequoia_replicas(chunk_id):
+                path = DESCRIPTORS.chunk_replicas.get_default_path()
+                for row in select_rows_from_ground(f"* from [{path}]"):
+                    if row["chunk_id"] == chunk_id:
+                        return list(row["stored_replicas"])
+                return []
+
+            initial_sequoia_replicas = {}
+            for chunk_id in chunk_ids:
+                wait(lambda: len(replicas_of([chunk_id])) == 1)
+                wait(lambda: len(get_sequoia_replicas(chunk_id)) == 1)
+                initial_sequoia_replicas[chunk_id] = get_sequoia_replicas(chunk_id)
+
+            initial_replicas = replicas_of(chunk_ids)
+            assert len(initial_replicas) <= 2
+            exec_node = next(n for n in ls("//sys/cluster_nodes") if n not in initial_replicas)
+
+            op = map_operation(
+                track=False,
+                in_="//tmp/t_seq",
+                out="//tmp/t_seq_out",
+                command=with_breakpoint("BREAKPOINT; cat"),
+                spec={
+                    "ordered": True,
+                    "job_count": 1,
+                    "max_failed_job_count": 1,
+                    "scheduling_tag_filter": exec_node,
+                    "job_io": {
+                        "table_reader": {
+                            "fail_on_unresolved_node_id": True,
+                            "window_size": 1024,
+                            "group_size": 1024,
+                            "max_buffer_size": 2048,
+                            "max_parallel_readers": 1,
+                        },
+                    },
+                },
+            )
+
+            (job_id,) = wait_breakpoint(op)
+
+            job_spec = yson.loads(get_job_spec(job_id, omit_node_directory=False))
+            items = job_spec["job_spec_ext"]["input_node_directory"]["items"]
+            assert len(items) == len({item["node_id"] for item in items})
+            spec_addresses = {
+                entry["address"]
+                for item in items
+                for entry in item["node_descriptor"]["addresses"]["entries"]
+                if entry["network"] == "default"
+            }
+            assert spec_addresses == initial_replicas
+            assert len(spec_addresses) < self.NUM_NODES
+
+            set("//tmp/t_seq/@replication_factor", len(initial_replicas) + 2)
+            for chunk_id in chunk_ids:
+                wait(lambda: len(replicas_of([chunk_id]) - initial_replicas) >= 2)
+
+            for node in initial_replicas:
+                set_node_banned(node, True)
+                banned_nodes.append(node)
+
+            set("//tmp/t_seq/@replication_factor", 2)
+
+            for chunk_id in chunk_ids:
+                wait(lambda: replicas_of([chunk_id]).isdisjoint(initial_replicas))
+                wait(lambda: (
+                    len(get_sequoia_replicas(chunk_id)) >= 1
+                    and all(
+                        r not in initial_sequoia_replicas[chunk_id]
+                        for r in get_sequoia_replicas(chunk_id)
+                    )
+                ))
+
+            release_breakpoint()
+            op.track()
+
+            assert read_table("//tmp/t_seq_out") == chunk0_rows + chunk1_rows
+        finally:
+            for node in banned_nodes:
+                set_node_banned(node, False)
+            for node in banned_nodes:
+                wait(lambda: get(f"//sys/cluster_nodes/{node}/@state") == "online")
+            wait(lambda: get("//sys/tablet_cell_bundles/default/@health") == "good")
+            update_nodes_dynamic_config(
+                value=False,
+                path="exec_node/job_controller/job_common/filter_input_node_directory",
+            )
 
 
 ################################################################################

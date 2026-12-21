@@ -76,8 +76,6 @@
 
 #include <yt/yt/ytlib/security_client/public.h>
 
-#include <yt/yt/ytlib/node_tracker_client/node_directory_builder.h>
-
 #include <yt/yt/library/containers/public.h>
 
 #include <yt/yt/client/node_tracker_client/node_directory.h>
@@ -128,6 +126,8 @@
 #include <library/cpp/yt/error/error_helpers.h>
 
 #include <library/cpp/yt/system/handle_eintr.h>
+
+#include <library/cpp/iterator/concatenate.h>
 
 #include <limits>
 
@@ -3284,6 +3284,52 @@ std::unique_ptr<NNodeTrackerClient::NProto::TNodeDirectory> TJob::PrepareNodeDir
     });
 
     const auto& nodeDirectory = Bootstrap_->GetNodeDirectory();
+    bool filterInputNodeDirectory = CommonConfig_->FilterInputNodeDirectory;
+    auto localNodeId = Bootstrap_->GetNodeId();
+
+    // Remote node ids are resolved by job proxy via remote_input_clusters or master.
+    // COMPAT(pavook): Include hunk chunks only when filterInputNodeDirectory is enabled to preserve legacy validation.
+    auto inputNodeIds = CollectLocalInputNodeIds(
+        jobSpecExt,
+        maybeDataSourceDirectory,
+        /*includeHunkChunks*/ filterInputNodeDirectory);
+
+    bool selfNodeIsNeeded = inputNodeIds.erase(localNodeId) > 0;
+
+    // NB: No need to add these descriptors to the input node directory.
+    THashSet<TNodeId> artifactNodeIds;
+    auto collectArtifact = [&] (const auto& chunkSpecs) {
+        for (const auto& chunkSpec : chunkSpecs) {
+            for (auto replica : GetReplicasFromChunkSpec(chunkSpec)) {
+                if (auto nodeId = replica.GetNodeId(); nodeId != OffshoreNodeId) {
+                    artifactNodeIds.insert(nodeId);
+                }
+            }
+        }
+    };
+
+    auto collectVolume = [&] (const TBaseVolumeParamsPtr& volumeParams) {
+        if (!volumeParams) {
+            return;
+        }
+
+        for (const auto& artifactKey : volumeParams->LayerArtifactKeys.GetAll()) {
+            collectArtifact(artifactKey.chunk_specs());
+        }
+    };
+
+    for (const auto& artifact : FSSecretary_->GetArtifactDescriptors()) {
+        collectArtifact(artifact.Key.chunk_specs());
+    }
+
+    for (const auto& volumeParams : Concatenate(
+        FSSecretary_->GetAllRootVolumeParams(),
+        FSSecretary_->GetNonRootVolumeParams()))
+    {
+        collectVolume(volumeParams);
+    }
+
+    collectVolume(FSSecretary_->GetGpuCheckVolumeParams());
 
     for (int attempt = 1;; ++attempt) {
         if (JobPhase_.load() != EJobPhase::PreparingNodeDirectory) {
@@ -3291,72 +3337,10 @@ std::unique_ptr<NNodeTrackerClient::NProto::TNodeDirectory> TJob::PrepareNodeDir
         }
 
         std::optional<TNodeId> unresolvedNodeId;
-
-        auto validateNodeIds = [&] (
-            const ::google::protobuf::RepeatedPtrField<NChunkClient::NProto::TChunkSpec>& chunkSpecs,
-            const TNodeDirectoryPtr& nodeDirectory,
-            bool isInputTableChunk)
-        {
-            for (const auto& chunkSpec : chunkSpecs) {
-                // Only input table indices refer to the data source directory.
-                // Artifact and layer chunk specs have independent table indices.
-                bool isTableRemote = false;
-                if (isInputTableChunk && maybeDataSourceDirectory) {
-                    auto tableIndex = chunkSpec.table_index();
-                    isTableRemote = !IsLocal(maybeDataSourceDirectory->DataSources()[tableIndex]->GetClusterName());
-                }
-                if (isTableRemote) {
-                    // NB(coteeq): We cannot come to this branch if data source was missing,
-                    // so there is a chance that we will try to resolve remote node ids.
-                    // In this case, there is nothing we can do other than keep retrying.
-                    // Retries will eventually be drained and we will skip such nodes.
-
-                    // Node cannot resolve remote node id.
-                    // JP will either receive descriptors in remote_input_clusters
-                    // or the reader will fetch them from master.
-                    continue;
-                }
-                auto replicas = GetReplicasFromChunkSpec(chunkSpec);
-                for (auto replica : replicas) {
-                    auto nodeId = replica.GetNodeId();
-                    const auto* descriptor = nodeDirectory->FindDescriptor(nodeId);
-                    if (!descriptor) {
-                        unresolvedNodeId = nodeId;
-                        return;
-                    }
-                }
-            }
-        };
-
-        auto validateTableSpecs = [&] (const ::google::protobuf::RepeatedPtrField<TTableInputSpec>& tableSpecs) {
-            for (const auto& tableSpec : tableSpecs) {
-                validateNodeIds(tableSpec.chunk_specs(), nodeDirectory, /*isInputTableChunk*/ true);
-            }
-        };
-
-        validateTableSpecs(jobSpecExt.input_table_specs());
-        validateTableSpecs(jobSpecExt.foreign_input_table_specs());
-
-        // NB: No need to add these descriptors to the input node directory.
-        for (const auto& artifact : FSSecretary_->GetArtifactDescriptors()) {
-            validateNodeIds(artifact.Key.chunk_specs(), nodeDirectory, /*isInputTableChunk*/ false);
-        }
-
-        for (const auto& rootVolumeParams : FSSecretary_->GetAllRootVolumeParams()) {
-            for (const auto& artifactKey : rootVolumeParams->LayerArtifactKeys.GetAll()) {
-                validateNodeIds(artifactKey.chunk_specs(), nodeDirectory, /*isInputTableChunk*/ false);
-            }
-        }
-
-        if (auto gpuVolumeParams = FSSecretary_->GetGpuCheckVolumeParams(); gpuVolumeParams) {
-            for (const auto& artifactKey : gpuVolumeParams->LayerArtifactKeys.GetAll()) {
-                validateNodeIds(artifactKey.chunk_specs(), nodeDirectory, /*isInputTableChunk*/ false);
-            }
-        }
-
-        for (const auto& nonRootVolumeParams : FSSecretary_->GetNonRootVolumeParams()) {
-            for (const auto& artifactKey : nonRootVolumeParams->LayerArtifactKeys.GetAll()) {
-                validateNodeIds(artifactKey.chunk_specs(), nodeDirectory, /*isInputTableChunk*/ false);
+        for (auto nodeId : Concatenate(inputNodeIds, artifactNodeIds)) {
+            if (!nodeDirectory->FindDescriptor(nodeId)) {
+                unresolvedNodeId = nodeId;
+                break;
             }
         }
 
@@ -3376,16 +3360,39 @@ std::unique_ptr<NNodeTrackerClient::NProto::TNodeDirectory> TJob::PrepareNodeDir
         TDelayedExecutor::WaitForDuration(CommonConfig_->NodeDirectoryPrepareBackoffTime);
     }
 
-    auto protoNodeDirectory = std::make_unique<NNodeTrackerClient::NProto::TNodeDirectory>();
-    nodeDirectory->DumpTo(protoNodeDirectory.get());
-
     if (JobInputCache_->IsEnabled()) {
         UseJobInputCache_.store(true);
         auto chunkSpecs = GetProxiableChunkSpecs(jobSpecExt, GetType());
+        selfNodeIsNeeded |= !chunkSpecs.empty();
         ProxiableChunks_.Store(chunkSpecs);
         JobInputCache_->RegisterJobChunks(
             Id_,
             std::move(chunkSpecs));
+    }
+
+    auto protoNodeDirectory = std::make_unique<NNodeTrackerClient::NProto::TNodeDirectory>();
+    if (filterInputNodeDirectory) {
+        bool addSelfDescriptor = selfNodeIsNeeded && localNodeId != InvalidNodeId;
+        protoNodeDirectory->mutable_items()->Reserve(
+            std::ssize(inputNodeIds) + (addSelfDescriptor ? 1 : 0));
+
+        auto addDescriptor = [&] (TNodeId nodeId, const NNodeTrackerClient::TNodeDescriptor& descriptor) {
+            auto* item = protoNodeDirectory->add_items();
+            item->set_node_id(ToProto(nodeId));
+            ToProto(item->mutable_node_descriptor(), descriptor);
+        };
+
+        for (auto nodeId : inputNodeIds) {
+            if (const auto* descriptor = nodeDirectory->FindDescriptor(nodeId)) {
+                addDescriptor(nodeId, *descriptor);
+            }
+        }
+
+        if (addSelfDescriptor) {
+            addDescriptor(localNodeId, Bootstrap_->GetLocalDescriptor());
+        }
+    } else {
+        nodeDirectory->DumpTo(protoNodeDirectory.get());
     }
 
     YT_TLOG_INFO("Finish preparing node directory");

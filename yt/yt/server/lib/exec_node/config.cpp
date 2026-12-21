@@ -716,6 +716,9 @@ void TJobCommonConfig::Register(TRegistrar registrar)
     registrar.Parameter("node_directory_prepare_backoff_time", &TThis::NodeDirectoryPrepareBackoffTime)
         .Default(TDuration::Seconds(3));
 
+    registrar.Parameter("filter_input_node_directory", &TThis::FilterInputNodeDirectory)
+        .Default(false);
+
     registrar.Parameter("job_proxy_preparation_timeout", &TThis::JobProxyPreparationTimeout)
         .Default(TDuration::Minutes(3));
 
