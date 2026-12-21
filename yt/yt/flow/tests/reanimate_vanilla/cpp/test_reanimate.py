@@ -160,6 +160,14 @@ class TestReanimateVanillaCpp(FlowTestBase):
             assert set(manifest.keys()) == {"cluster", "alias", "proxy_role"}
             spec = self.client.get(f"{self.pipeline_path}/vanilla/current_spec")
             assert spec["secret_env"] == [SECRET_ENV]
+            cpu_environment = {
+                name: value
+                for name, value in spec["tasks"]["worker"].get("environment", {}).items()
+                if name in ("YTFLOW_CPU_LIMIT", "YTFLOW_CPU_TO_VCPU_FACTOR")
+            }
+            expected_limit = yatest.common.get_param("YTFLOW_CPU_LIMIT", os.environ.get("YTFLOW_CPU_LIMIT", "6000"))
+            if expected_limit:
+                assert cpu_environment["YTFLOW_CPU_LIMIT"] == expected_limit
             assert "secure_vault" not in spec
             assert spec["tasks"]["worker"]["set_container_cpu_limit"]
             assert "set_container_cpu_limit" not in spec["tasks"]["controller"]
@@ -195,6 +203,9 @@ class TestReanimateVanillaCpp(FlowTestBase):
             assert operation_spec["tasks"]["worker"]["set_container_cpu_limit"]
             assert "set_container_cpu_limit" not in operation_spec["tasks"]["controller"]
             assert operation_spec["tasks"]["worker"].get("enable_rpc_proxy_in_job_proxy", False) == use_job_proxy
+
+            for name, value in cpu_environment.items():
+                assert operation_spec["tasks"]["worker"]["environment"][name] == value
 
             # Processing resumes after reanimate (count keeps growing) and the secret is still
             # delivered to the reanimated operation.

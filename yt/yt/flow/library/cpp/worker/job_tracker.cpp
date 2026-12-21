@@ -252,10 +252,7 @@ int GetJobThreadPoolSize(const TDynamicPipelineSpecPtr& dynamicSpec, const TNode
     if (auto size = dynamicSpec->JobTracker->JobThreads) {
         return *size;
     }
-    if (nodeInfo->VcpuFactor && nodeInfo->VcpuLimit) {
-        return std::ceil(*nodeInfo->VcpuLimit / 1000.0 / *nodeInfo->VcpuFactor);
-    }
-    return TDynamicJobTrackerSpec::DefaultJobThreads;
+    return nodeInfo->GetCpuCount().value_or(TDynamicJobTrackerSpec::DefaultJobThreads);
 }
 
 bool ShouldMarkPerformanceCountersSteady(i64 nonEmptyIterations, i64 inputMessages, TDuration jobAge)

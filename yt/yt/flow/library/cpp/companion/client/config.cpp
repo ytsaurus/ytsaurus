@@ -1,5 +1,7 @@
 #include "config.h"
 
+#include <yt/yt/flow/library/cpp/misc/node_info.h>
+
 #include <yt/yt/core/http/config.h>
 #include <yt/yt/core/https/config.h>
 
@@ -71,6 +73,9 @@ void TCompanionExecutionConfig::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("monitoring", &TThis::Monitoring)
         .DefaultNew();
+    registrar.Parameter("node_info", &TThis::NodeInfo)
+        .Default()
+        .DontSerializeDefault();
     registrar.Parameter("worker_pid", &TThis::WorkerPid)
         .Default()
         .DontSerializeDefault();

@@ -65,6 +65,8 @@ struct TCompanionExecutionConfig
     std::string ClusterUrl;
     NYPath::TYPath PipelinePath;
     TCompanionMonitoringConfigPtr Monitoring;
+    //! CPU metadata resolved by the node that launches this companion.
+    TNodeInfoPtr NodeInfo;
     //! Identifies one worker spawn of the companion; all processes of a multi-process companion share it.
     std::string SessionId;
 

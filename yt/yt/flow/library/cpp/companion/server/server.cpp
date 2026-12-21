@@ -6,6 +6,8 @@
 
 #include "private.h"
 
+#include <yt/yt/flow/library/cpp/misc/node_info.h>
+
 #include <yt/yt/core/actions/future.h>
 
 #include <yt/yt/core/concurrency/poller.h>
@@ -38,7 +40,8 @@ TCompanionServer::TCompanionServer(
 {
     ValidateCompanionRpcEndpoint(*Config_);
     ThreadPool_ = CreateThreadPool(
-        static_cast<int>(NSystemInfo::CachedNumberOfCpus()),
+        (Config_->NodeInfo ? Config_->NodeInfo->GetCpuCount() : std::nullopt)
+            .value_or(static_cast<int>(NSystemInfo::CachedNumberOfCpus())),
         "Companion");
     YT_VERIFY(maxBatchRpcSize > 0 && maxBatchRpcSize <= NCompanion::MaxCompanionBatchRpcSize);
     Context_ = CreateCompanionServerContext(Config_, ThreadPool_->GetInvoker());

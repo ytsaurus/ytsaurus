@@ -543,9 +543,18 @@ class FlowTestBase:
         elif yatest.common.context.sanitize is not None:
             leader_wait_timeout = max(leader_wait_timeout, 120)
 
+        env = dict(os.environ)
+        if additional_env is not None:
+            env.update(additional_env)
+        env = flow_process.patch_cpu_environment(env)
+
         if use_vanilla_jobs:
             self._inject_vanilla_block(
-                pipeline_binary_args, workers_count, vanilla_secret_env, vanilla_runtime_cluster, vanilla_config_patch
+                pipeline_binary_args,
+                workers_count,
+                vanilla_secret_env,
+                vanilla_runtime_cluster,
+                vanilla_config_patch,
             )
 
         if problems:
@@ -554,9 +563,6 @@ class FlowTestBase:
             if worker_problems_config is None:
                 worker_problems_config = ProblemsConfig(interval_seconds=60, problems_max_count=2)
 
-        env = dict(os.environ)
-        if additional_env is not None:
-            env.update(additional_env)
         debug_hang = False
         with flow_process.FlowSimpleProcessFederation(
             binary_path=binary_path,

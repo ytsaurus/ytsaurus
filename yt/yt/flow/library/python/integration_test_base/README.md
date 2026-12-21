@@ -2,6 +2,27 @@
 
 Sets up the environment for running Flow integration tests and exposes test parameters (`RUNNER_LOG_LEVEL`, `EXTERNAL_YT_CONFIG`, `--ext-py`, etc.). See details in the [docs](../../../../../docs/ru/flow/contributor/testing-framework.md).
 
+## CPU sizing
+
+The framework defaults to `YTFLOW_CPU_LIMIT=6000` (6000 milli-vCPU) and leaves the CPU-to-vCPU factor to normal detection. With a nonempty CPU limit, an unknown factor falls back to `1` in the runtime. For a heavy benchmark that needs a larger automatic thread-pool budget, run this from its test directory:
+
+```bash
+ya make -A . --test-param YTFLOW_CPU_LIMIT=64000 --test-param YTFLOW_CPU_TO_VCPU_FACTOR=1
+```
+
+For each variable, the priority is `--test-param`, then `additional_env`, then the inherited environment, then the default. There is no default for `YTFLOW_CPU_TO_VCPU_FACTOR`. The CPU limit accepts nonnegative integers; zero keeps one thread per automatic pool. A supplied empty CPU limit disables this extra cap; an empty factor restores normal factor detection, including when an inherited override was set.
+
+For a per-test setting, use `additional_env`:
+
+```python
+with self.start_flow_process_federation(
+    additional_env={"YTFLOW_CPU_LIMIT": "3000", "YTFLOW_CPU_TO_VCPU_FACTOR": "1.5"},
+) as federation:
+    ...
+```
+
+Effective nonempty values are persisted in the ordinary vanilla job environment and survive reanimate without being supplied again; companions receive their launching node’s resolved CPU budget. These parameters do not change the CPU resources allocated to vanilla jobs. A known allocation of one CPU at factor `1` uses one automatic pool thread, even with the default `6000` cap. Explicit thread counts take precedence over automatic sizing. See [CPU budget](../../../../../docs/en/flow/concepts/spec.md#cpu-budget) for units and conversion. Node RPC, compression, TCP, and chunk-reader test defaults remain six threads and can be overridden in the node config.
+
 ## Final diagnostics
 
 `start_flow_process_federation` collects the final flow view, pipeline description, and process

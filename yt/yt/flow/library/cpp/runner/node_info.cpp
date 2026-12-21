@@ -34,6 +34,7 @@
 #include <util/string/split.h>
 
 #include <util/system/env.h>
+#include <util/system/info.h>
 
 #include <cmath>
 
@@ -68,8 +69,52 @@ public:
 
         nodeInfo->RemoteShellCommand = GetRemoteShellCommand();
         nodeInfo->IncarnationId = GetIncarnationId();
-        nodeInfo->VcpuFactor = TryGetVCpuFactor();
+        if (auto value = GetEnv("YTFLOW_CPU_TO_VCPU_FACTOR"); !value.empty()) {
+            double factor = 0;
+            bool validFactor = TryFromString(value, factor) && std::isfinite(factor) && factor > 0;
+
+            if (!validFactor) {
+                THROW_ERROR_EXCEPTION("YTFLOW_CPU_TO_VCPU_FACTOR must be a positive finite number (got %Qv)",
+                    value);
+            }
+
+            nodeInfo->VcpuFactor = factor;
+        } else {
+            nodeInfo->VcpuFactor = TryGetVCpuFactor();
+        }
         nodeInfo->VcpuLimit = TryGetVCpuLimit(nodeInfo->VcpuFactor);
+        if (auto value = GetEnv("YTFLOW_CPU_LIMIT"); !value.empty()) {
+            i64 cpuLimit = 0;
+            bool validLimit = TryFromString(value, cpuLimit) && cpuLimit >= 0;
+
+            if (!validLimit) {
+                THROW_ERROR_EXCEPTION("YTFLOW_CPU_LIMIT must be a nonnegative integer in milli-vCPU (got %Qv)",
+                    value);
+            }
+
+            bool validFactor = !nodeInfo->VcpuFactor ||
+                (std::isfinite(*nodeInfo->VcpuFactor) && *nodeInfo->VcpuFactor > 0);
+            bool validAllocation = !nodeInfo->VcpuLimit ||
+                (std::isfinite(*nodeInfo->VcpuLimit) && *nodeInfo->VcpuLimit > 0);
+
+            if (!validFactor) {
+                THROW_ERROR_EXCEPTION("Cannot apply YTFLOW_CPU_LIMIT: resolved CPU-to-vCPU factor must be finite and positive (got %v)",
+                    nodeInfo->VcpuFactor);
+            }
+
+            if (!validAllocation) {
+                THROW_ERROR_EXCEPTION("Cannot apply YTFLOW_CPU_LIMIT: resolved CPU allocation must be finite and positive (got %v)",
+                    nodeInfo->VcpuLimit);
+            }
+
+            auto factor = nodeInfo->VcpuFactor.value_or(1.0);
+            auto limit = std::min<double>(cpuLimit, NSystemInfo::CachedNumberOfCpus() * (1000.0 * factor));
+            if (nodeInfo->VcpuLimit) {
+                limit = std::min(limit, *nodeInfo->VcpuLimit);
+            }
+            nodeInfo->VcpuFactor = factor;
+            nodeInfo->VcpuLimit = limit;
+        }
         nodeInfo->BuildVersion = GetVersion();
         nodeInfo->FlowCoreVersion = ResolveFlowCoreVersion();
         nodeInfo->BuildType = CurrentBuildTypeDisplayName();
@@ -406,7 +451,7 @@ protected:
             }
             if (CpuLimit_) {
                 // The launcher knows physical CPU; node info reports milli-vCPU.
-                const double value = FromString<double>(CpuLimit_) * vcpuFactor.value_or(1.0) * 1'000;
+                const double value = FromString<double>(CpuLimit_) * (1000.0 * vcpuFactor.value_or(1.0));
                 THROW_ERROR_EXCEPTION_UNLESS(value > 0 && std::isfinite(value),
                     "Invalid vanilla CPU limit %v",
                     value);

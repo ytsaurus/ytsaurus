@@ -689,6 +689,8 @@ class TBuildVanillaTaskSpecTest
     : public ::testing::Test
 {
 protected:
+    NTesting::TEnvGuard CpuLimitEnvGuard_{"YTFLOW_CPU_LIMIT"};
+    NTesting::TEnvGuard CpuFactorEnvGuard_{"YTFLOW_CPU_TO_VCPU_FACTOR"};
     TTempDir Dir_;
     std::string NodeConfigPath_ = WriteTestFile(Dir_, "node_config");
     std::string UserFilePath_ = WriteTestFile(Dir_, "user_file");
@@ -737,6 +739,28 @@ protected:
         return result;
     }
 };
+
+TEST_F(TBuildVanillaTaskSpecTest, PersistsCpuEnvironmentWithoutRequiringSecrets)
+{
+    TVanillaSpec spec;
+    {
+        NTesting::TEnvGuard limit("YTFLOW_CPU_LIMIT", "6000");
+        NTesting::TEnvGuard factor("YTFLOW_CPU_TO_VCPU_FACTOR", "1.5");
+        spec.Tasks.push_back(Build(MakeTask(), /*localBinaryPath*/ std::nullopt, /*libraries*/ {}));
+    }
+    NTesting::TEnvGuard limit("YTFLOW_CPU_LIMIT");
+    NTesting::TEnvGuard factor("YTFLOW_CPU_TO_VCPU_FACTOR");
+    auto worker = BuildVanillaOperationSpec(spec)->GetChildOrThrow("tasks")->AsMap()->GetChildOrThrow("worker")->AsMap();
+    auto environment = ConvertTo<THashMap<std::string, std::string>>(worker->GetChildOrThrow("environment"));
+
+    ASSERT_TRUE(environment.contains("YTFLOW_CPU_LIMIT"));
+    ASSERT_TRUE(environment.contains("YTFLOW_CPU_TO_VCPU_FACTOR"));
+    EXPECT_EQ(GetOrCrash(environment, "YTFLOW_CPU_LIMIT"), "6000");
+    EXPECT_EQ(GetOrCrash(environment, "YTFLOW_CPU_TO_VCPU_FACTOR"), "1.5");
+    auto emptyTask = Build(MakeTask(), /*localBinaryPath*/ std::nullopt, /*libraries*/ {});
+    EXPECT_FALSE(emptyTask.Environment.contains("YTFLOW_CPU_LIMIT"));
+    EXPECT_FALSE(emptyTask.Environment.contains("YTFLOW_CPU_TO_VCPU_FACTOR"));
+}
 
 TEST_F(TBuildVanillaTaskSpecTest, ShipsSharedLibrariesWithTheUploadedBinary)
 {

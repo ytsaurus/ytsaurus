@@ -7,6 +7,7 @@
 || `RUNNER_LOG_LEVEL` | | `Error`, `Info`, `Debug`, … | Уровень логирования процесса, запускающего пайплайн (runner). ||
 || `PAUSE_BEFORE_FLOW_PROCESS_FEDERATION_TEARDOWN` | `0` | `0`, `1` | Зависнуть в тесте перед остановкой процессов Flow. В комбинации с `--test-disable-timeout` позволяет надолго оставить работающий локальный {{product-name}} и федерацию процессов Flow для неспешного изучения через UI. ||
 || `EXTERNAL_YT_CONFIG` | (не задан) | yson — см. ниже | Запускать пайплайн на реальных внешних кластерах {{product-name}} вместо локального рецепта. ||
+|| `YTFLOW_CPU_LIMIT`, `YTFLOW_CPU_TO_VCPU_FACTOR` | | | [Бюджет CPU](../../flow/concepts/spec.md#cpu-budget): автоматический выбор размера пулов и приоритет переопределений. ||
 |#
 
 Примеры:

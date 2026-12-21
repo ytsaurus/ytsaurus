@@ -35,7 +35,12 @@
 #include <library/cpp/testing/common/network.h>
 
 #include <util/stream/file.h>
+
+#include <util/system/info.h>
 #include <util/system/tempfile.h>
+
+#include <cmath>
+#include <limits>
 
 #include <openssl/pem.h>
 #include <openssl/x509v3.h>
@@ -122,6 +127,205 @@ TEST(TGetNodeInfoTest, NoStackRejected)
     EXPECT_THROW_WITH_SUBSTRING(
         GetNodeInfo(config, Logger),
         "Exactly one of \"enable_ipv4\" and \"enable_ipv6\" must be set");
+}
+
+TEST(TNodeInfoCpuTest, ConvertsPhysicalCpuBudget)
+{
+    auto info = New<TNodeInfo>();
+    EXPECT_FALSE(info->GetCpuCount());
+    info->VcpuFactor = 1.0;
+    EXPECT_FALSE(info->GetCpuCount());
+    for (const auto& [limit, count] : std::vector<std::pair<double, int>>{
+            {0, 1},
+            {1, 1},
+            {999, 1},
+            {1000, 1},
+            {1500, 2},
+            {6000, 6},
+            {6001, 7},
+         })
+    {
+        info->VcpuLimit = limit;
+        EXPECT_EQ(info->GetCpuCount(), count);
+    }
+    info->VcpuFactor = std::numeric_limits<double>::denorm_min();
+    info->VcpuLimit = 0;
+    EXPECT_EQ(info->GetCpuCount(), 1);
+    info->VcpuFactor = 1.5;
+    info->VcpuLimit = 6000;
+    EXPECT_EQ(info->GetCpuCount(), 4);
+    info->VcpuFactor = 1.4;
+    info->VcpuLimit = 33600;
+    EXPECT_EQ(info->GetCpuCount(), 24);
+    info->VcpuFactor = 0.9606944430312199;
+    info->VcpuLimit = 6 * (1000.0 * *info->VcpuFactor);
+    EXPECT_EQ(info->GetCpuCount(), 6);
+    info->VcpuFactor = 1;
+    info->VcpuLimit = std::nextafter(1000.0, std::numeric_limits<double>::infinity());
+    EXPECT_EQ(info->GetCpuCount(), 2);
+    info->VcpuLimit = std::numeric_limits<double>::max();
+    EXPECT_EQ(info->GetCpuCount(), std::numeric_limits<int>::max());
+    info->VcpuFactor = 0;
+    EXPECT_FALSE(info->GetCpuCount());
+    info->VcpuFactor = 1;
+    info->VcpuLimit = -1;
+    EXPECT_FALSE(info->GetCpuCount());
+    for (auto invalidValue : {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
+        info->VcpuLimit = invalidValue;
+        EXPECT_FALSE(info->GetCpuCount());
+        info->VcpuLimit = 6000;
+        info->VcpuFactor = invalidValue;
+        EXPECT_FALSE(info->GetCpuCount());
+        info->VcpuFactor = 1;
+    }
+}
+
+TEST(TGetNodeInfoTest, ResolvesCpuLimitFromEnvironment)
+{
+    TEnvGuard genericFactor("YTFLOW_CPU_TO_VCPU_FACTOR");
+    TEnvGuard deployPod("DEPLOY_POD_PERSISTENT_FQDN");
+    TEnvGuard vanillaOperation("YT_OPERATION_ID");
+    TEnvGuard limit("YTFLOW_CPU_LIMIT");
+    auto config = MakeConfig(TString(R"({
+        cluster_url = "test-cluster";
+        path = "//home/test";
+        rpc_port = 1234;
+        monitoring_port = 5678;
+        address_resolver = {
+            enable_ipv4 = %true;
+            enable_ipv6 = %false;
+            localhost_name_override = "127.0.0.1";
+            resolve_hostname_into_fqdn = %false;
+        };
+    })"));
+    ConfigureAddressResolver(config);
+    EXPECT_FALSE(GetNodeInfo(config, Logger)->VcpuLimit);
+    {
+        TEnvGuard empty("YTFLOW_CPU_LIMIT", "");
+        EXPECT_FALSE(GetNodeInfo(config, Logger)->VcpuLimit);
+    }
+    {
+        TEnvGuard env("YTFLOW_CPU_LIMIT", "0");
+        auto info = GetNodeInfo(config, Logger);
+        EXPECT_EQ(info->VcpuLimit, 0);
+        EXPECT_EQ(info->VcpuFactor, 1);
+        EXPECT_EQ(info->GetCpuCount(), 1);
+    }
+    for (const auto* value : {"1", "999", "1000", "1500", "6000", "6001", "9223372036854775807"}) {
+        TEnvGuard env("YTFLOW_CPU_LIMIT", value);
+        auto info = GetNodeInfo(config, Logger);
+        EXPECT_EQ(info->VcpuFactor, 1.0);
+        ASSERT_TRUE(info->GetCpuCount());
+        EXPECT_GE(*info->GetCpuCount(), 1);
+        EXPECT_LE(*info->GetCpuCount(), static_cast<int>(NSystemInfo::CachedNumberOfCpus()));
+        EXPECT_LE(*info->VcpuLimit, FromString<double>(value));
+    }
+    for (const auto* value : {"-1", "1.5", "bad", "9223372036854775808"}) {
+        TEnvGuard env("YTFLOW_CPU_LIMIT", value);
+        EXPECT_THROW_WITH_SUBSTRING(GetNodeInfo(config, Logger), "YTFLOW_CPU_LIMIT must be a nonnegative integer in milli-vCPU");
+    }
+    {
+        TEnvGuard deployPod("DEPLOY_POD_PERSISTENT_FQDN", "0.0.1");
+        TEnvGuard deployBox("DEPLOY_BOX_ID", "127");
+        TEnvGuard env("YTFLOW_CPU_LIMIT", "6000");
+        TEnvGuard factor("DEPLOY_CPU_TO_VCPU_FACTOR", "1.5");
+        TEnvGuard allocation("DEPLOY_VCPU_LIMIT", "3000");
+        auto info = GetNodeInfo(config, Logger);
+        EXPECT_EQ(info->VcpuFactor, 1.5);
+        EXPECT_LE(*info->VcpuLimit, 3000);
+        EXPECT_LE(*info->GetCpuCount(), 2);
+        for (const auto* value : {"0", "-1"}) {
+            {
+                TEnvGuard badFactor("DEPLOY_CPU_TO_VCPU_FACTOR", value);
+                EXPECT_THROW_WITH_SUBSTRING(GetNodeInfo(config, Logger), "resolved CPU-to-vCPU factor must be finite and positive");
+            }
+            {
+                TEnvGuard badAllocation("DEPLOY_VCPU_LIMIT", value);
+                EXPECT_THROW_WITH_SUBSTRING(GetNodeInfo(config, Logger), "resolved CPU allocation must be finite and positive");
+            }
+        }
+        {
+            TEnvGuard noAllocation("DEPLOY_VCPU_LIMIT");
+            TEnvGuard largeLimit("YTFLOW_CPU_LIMIT", "9223372036854775807");
+            for (const auto* value : {"1.1", "1.4", "0.9606944430312199", "1.74018223143359"}) {
+                TEnvGuard hostFactor("DEPLOY_CPU_TO_VCPU_FACTOR", value);
+                auto info = GetNodeInfo(config, Logger);
+                EXPECT_EQ(info->GetCpuCount(), static_cast<int>(NSystemInfo::CachedNumberOfCpus()));
+            }
+        }
+        // The existing resolver treats strings rejected by its float parser as unknown metadata.
+        for (const auto* value : {"nan", "inf"}) {
+            {
+                TEnvGuard badFactor("DEPLOY_CPU_TO_VCPU_FACTOR", value);
+                auto info = GetNodeInfo(config, Logger);
+                EXPECT_EQ(info->VcpuFactor, 1.0);
+                EXPECT_LE(*info->GetCpuCount(), 3);
+            }
+            {
+                TEnvGuard badAllocation("DEPLOY_VCPU_LIMIT", value);
+                auto info = GetNodeInfo(config, Logger);
+                EXPECT_EQ(info->VcpuFactor, 1.5);
+                EXPECT_LE(*info->GetCpuCount(), 4);
+            }
+        }
+    }
+}
+
+TEST(TGetNodeInfoTest, ResolvesCpuFactorFromEnvironment)
+{
+    TEnvGuard deployPod("DEPLOY_POD_PERSISTENT_FQDN");
+    TEnvGuard vanillaOperation("YT_OPERATION_ID");
+    TEnvGuard cpuLimit("YTFLOW_CPU_LIMIT");
+    TEnvGuard genericFactor("YTFLOW_CPU_TO_VCPU_FACTOR");
+    auto config = MakeConfig(TString(R"({
+        cluster_url = "test-cluster";
+        path = "//home/test";
+        rpc_port = 1234;
+        monitoring_port = 5678;
+        address_resolver = {
+            enable_ipv4 = %true;
+            enable_ipv6 = %false;
+            localhost_name_override = "127.0.0.1";
+            resolve_hostname_into_fqdn = %false;
+        };
+    })"));
+    ConfigureAddressResolver(config);
+    EXPECT_FALSE(GetNodeInfo(config, Logger)->VcpuFactor);
+    {
+        TEnvGuard empty("YTFLOW_CPU_TO_VCPU_FACTOR", "");
+        EXPECT_FALSE(GetNodeInfo(config, Logger)->VcpuFactor);
+    }
+    {
+        TEnvGuard factor("YTFLOW_CPU_TO_VCPU_FACTOR", "1.5");
+        auto info = GetNodeInfo(config, Logger);
+        EXPECT_EQ(info->VcpuFactor, 1.5);
+        EXPECT_FALSE(info->VcpuLimit);
+        EXPECT_FALSE(info->GetCpuCount());
+    }
+    for (const auto* value : {"0", "-1", "nan", "inf", "-inf", "1e999", "bad"}) {
+        TEnvGuard factor("YTFLOW_CPU_TO_VCPU_FACTOR", value);
+        EXPECT_THROW_WITH_SUBSTRING(GetNodeInfo(config, Logger), "YTFLOW_CPU_TO_VCPU_FACTOR must be a positive finite number");
+    }
+    {
+        TEnvGuard deployPod("DEPLOY_POD_PERSISTENT_FQDN", "0.0.1");
+        TEnvGuard deployBox("DEPLOY_BOX_ID", "127");
+        TEnvGuard detectedFactor("DEPLOY_CPU_TO_VCPU_FACTOR", "2");
+        TEnvGuard allocation("DEPLOY_VCPU_LIMIT", "6000");
+        {
+            TEnvGuard empty("YTFLOW_CPU_TO_VCPU_FACTOR", "");
+            EXPECT_EQ(GetNodeInfo(config, Logger)->VcpuFactor, 2);
+        }
+        TEnvGuard factor("YTFLOW_CPU_TO_VCPU_FACTOR", "1.5");
+        auto info = GetNodeInfo(config, Logger);
+        EXPECT_EQ(info->VcpuFactor, 1.5);
+        EXPECT_EQ(info->VcpuLimit, 6000);
+        EXPECT_EQ(info->GetCpuCount(), 4);
+        TEnvGuard limit("YTFLOW_CPU_LIMIT", "3000");
+        info = GetNodeInfo(config, Logger);
+        EXPECT_EQ(info->VcpuFactor, 1.5);
+        EXPECT_LE(*info->VcpuLimit, 3000);
+        EXPECT_LE(*info->GetCpuCount(), 2);
+    }
 }
 
 TEST(TGetNodeInfoTest, IPv4OnlyWithLocalhostOverride)
@@ -244,6 +448,8 @@ TEST(TGetNodeInfoTest, IPv4ConfigWithIPv6OverrideMismatch)
 
 TEST(TGetNodeInfoTest, VanillaJobIPv4AddressWithIPv4Config)
 {
+    TEnvGuard genericFactor("YTFLOW_CPU_TO_VCPU_FACTOR");
+    TEnvGuard cpuLimit("YTFLOW_CPU_LIMIT");
     TEnvGuard ipGuard("YT_IP_ADDRESS_DEFAULT", "127.0.0.1");
     TEnvGuard clusterGuard("YT_CLUSTER_NAME", "test-cluster");
     TEnvGuard opGuard("YT_OPERATION_ID", "1-2-3-4");
@@ -271,6 +477,37 @@ TEST(TGetNodeInfoTest, VanillaJobIPv4AddressWithIPv4Config)
     auto nodeInfo = GetNodeInfo(config, Logger);
 
     EXPECT_EQ(nodeInfo->VcpuLimit, std::optional<double>(15000));
+    {
+        TEnvGuard factor("YTFLOW_CPU_TO_VCPU_FACTOR", "2");
+        auto overriddenInfo = GetNodeInfo(config, Logger);
+        EXPECT_EQ(overriddenInfo->VcpuFactor, 2);
+        EXPECT_EQ(overriddenInfo->VcpuLimit, 20000);
+        TEnvGuard cap("YTFLOW_CPU_LIMIT", "6000");
+        overriddenInfo = GetNodeInfo(config, Logger);
+        EXPECT_EQ(overriddenInfo->VcpuFactor, 2);
+        EXPECT_LE(*overriddenInfo->GetCpuCount(), 3);
+    }
+    {
+        TEnvGuard cap("YTFLOW_CPU_LIMIT", "6000");
+        auto cappedInfo = GetNodeInfo(config, Logger);
+        EXPECT_EQ(cappedInfo->VcpuFactor, 1.5);
+        EXPECT_LE(*cappedInfo->VcpuLimit, 6000);
+        EXPECT_EQ(cappedInfo->GetCpuCount(), std::min(4, static_cast<int>(NSystemInfo::CachedNumberOfCpus())));
+    }
+    {
+        TEnvGuard cap("YTFLOW_CPU_LIMIT", "6000");
+        TEnvGuard factor("YTFLOW_CPU_TO_VCPU_FACTOR", "1.1");
+        TEnvGuard allocation("YT_FLOW_CPU_LIMIT", "3");
+        auto cappedInfo = GetNodeInfo(config, Logger);
+        EXPECT_EQ(cappedInfo->GetCpuCount(), std::min(3, static_cast<int>(NSystemInfo::CachedNumberOfCpus())));
+    }
+    {
+        TEnvGuard cap("YTFLOW_CPU_LIMIT", "60000");
+        TEnvGuard allocation("YT_VCPU_LIMIT", "1000");
+        auto cappedInfo = GetNodeInfo(config, Logger);
+        EXPECT_EQ(cappedInfo->VcpuLimit, 1000);
+        EXPECT_EQ(cappedInfo->GetCpuCount(), 1);
+    }
     {
         TEnvGuard explicitLimitGuard("YT_VCPU_LIMIT", "23000");
         EXPECT_EQ(GetNodeInfo(config, Logger)->VcpuLimit, std::optional<double>(23000));

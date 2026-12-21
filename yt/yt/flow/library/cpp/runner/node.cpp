@@ -728,12 +728,13 @@ private:
     void PrepareCompanion()
     {
         auto config = Config_->Companion ? Config_->Companion : New<NCompanion::TCompanionConfig>();
-        NCompanion::SetCompanionExecutionConfig(
-            NCompanion::BuildCompanionExecutionConfig(
-                config,
-                Config_->ClusterUrl,
-                Config_->Path,
-                Config_->SolomonExporter));
+        auto executionConfig = NCompanion::BuildCompanionExecutionConfig(
+            config,
+            Config_->ClusterUrl,
+            Config_->Path,
+            Config_->SolomonExporter);
+        executionConfig->NodeInfo = NodeInfo_;
+        NCompanion::SetCompanionExecutionConfig(executionConfig);
     }
 
     EFlowRunMode ParseMode()

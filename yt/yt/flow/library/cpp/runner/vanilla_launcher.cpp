@@ -475,6 +475,11 @@ TVanillaTaskSpec BuildVanillaTaskSpec(
     taskSpec.SystemLayerPath = task.SystemLayerPath;
     taskSpec.DockerImage = task.DockerImage;
     taskSpec.Environment = task.Environment;
+    for (const auto* name : {"YTFLOW_CPU_LIMIT", "YTFLOW_CPU_TO_VCPU_FACTOR"}) {
+        if (auto value = GetEnv(name); !value.empty()) {
+            taskSpec.Environment.emplace(name, std::move(value));
+        }
+    }
     for (const auto& layer : task.Layers) {
         taskSpec.Layers.push_back(NYPath::TYPath(layer));
     }
