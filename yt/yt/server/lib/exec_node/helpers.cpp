@@ -2,6 +2,11 @@
 
 #include "config.h"
 
+#include <yt/yt/ytlib/chunk_client/data_source.h>
+
+#include <yt/yt/ytlib/controller_agent/proto/job.pb.h>
+
+#include <yt/yt/client/chunk_client/helpers.h>
 #include <yt/yt/client/chunk_client/public.h>
 
 #include <yt/yt/client/security_client/public.h>
@@ -19,6 +24,8 @@
 #include <library/cpp/yt/error/error_helpers.h>
 
 #include <library/cpp/yt/system/exit.h>
+
+#include <library/cpp/iterator/concatenate.h>
 
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
@@ -264,6 +271,50 @@ std::optional<EAbortReason> DeduceJobAbortReason(
     }
 
     return std::nullopt;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+THashSet<NNodeTrackerClient::TNodeId> CollectLocalInputNodeIds(
+    const NControllerAgent::NProto::TJobSpecExt& jobSpecExt,
+    const NChunkClient::TDataSourceDirectoryPtr& dataSourceDirectory,
+    bool includeHunkChunks)
+{
+    THashSet<NNodeTrackerClient::TNodeId> inputNodeIds;
+
+    auto collect = [&] (const auto& chunkSpecs) {
+        for (const auto& chunkSpec : chunkSpecs) {
+            if (dataSourceDirectory) {
+                const auto& dataSources = dataSourceDirectory->DataSources();
+                auto tableIndex = chunkSpec.table_index();
+
+                YT_VERIFY(tableIndex >= 0 && tableIndex < std::ssize(dataSources));
+
+                if (!IsLocal(dataSources[tableIndex]->GetClusterName())) {
+                    continue;
+                }
+            }
+
+            for (auto replica : NChunkClient::GetReplicasFromChunkSpec(chunkSpec)) {
+                if (auto nodeId = replica.GetNodeId(); nodeId != NNodeTrackerClient::OffshoreNodeId) {
+                    inputNodeIds.insert(nodeId);
+                }
+            }
+        }
+    };
+
+    for (const auto& tableSpec : Concatenate(
+        jobSpecExt.input_table_specs(),
+        jobSpecExt.foreign_input_table_specs()))
+    {
+        collect(tableSpec.chunk_specs());
+
+        if (includeHunkChunks) {
+            collect(tableSpec.hunk_chunk_specs());
+        }
+    }
+
+    return inputNodeIds;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
