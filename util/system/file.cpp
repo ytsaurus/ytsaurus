@@ -1137,7 +1137,12 @@ public:
     }
 
     void Flock(int op) {
-        if (0 != Handle_.Flock(op)) {
+        int result;
+        do {
+            result = Handle_.Flock(op);
+        } while (result == -1 && errno == EINTR);
+
+        if (result != 0) {
             ythrow TFileError() << "can't flock " << FileName_.Quote();
         }
     }
