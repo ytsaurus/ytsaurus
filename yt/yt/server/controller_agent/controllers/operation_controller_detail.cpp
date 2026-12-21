@@ -11097,6 +11097,7 @@ void TOperationControllerBase::InitUserJobSpec(
     }
 
     jobSpec->set_memory_reserve(joblet->UserJobMemoryReserve);
+    jobSpec->set_enable_adaptive_tmpfs_memory_reserve(Spec_->EnableAdaptiveTmpfsMemoryReserve);
     jobSpec->set_job_proxy_memory_reserve(
         joblet->EstimatedResourceUsage.GetFootprintMemory() +
         joblet->EstimatedResourceUsage.GetJobProxyMemory() * joblet->JobProxyMemoryReserveFactor.value());

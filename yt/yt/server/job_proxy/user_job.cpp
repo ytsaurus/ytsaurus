@@ -242,7 +242,7 @@ public:
             Config_->MemoryTracker,
             UserJobEnvironment_,
             TmpfsManager_,
-            UserJobSpec_.enable_tmpfs_reservation_overcommit()))
+            UserJobSpec_.enable_adaptive_tmpfs_memory_reserve()))
         , TraceEventProcessor_(New<TJobTraceEventProcessor>(
             Config_->JobTraceEventProcessor,
             Host_->GetClient()->GetNativeConnection(),
@@ -2153,7 +2153,7 @@ private:
 
     bool ShouldAccountTmpfsDuringPreparation() const
     {
-        return UserJobSpec_.enable_tmpfs_reservation_overcommit() && TmpfsManager_->HasTmpfsVolumes();
+        return UserJobSpec_.enable_adaptive_tmpfs_memory_reserve() && TmpfsManager_->HasTmpfsVolumes();
     }
 
     bool HasInput() const override
