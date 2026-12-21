@@ -2956,6 +2956,7 @@ TFuture<TQueryResult> TClient::GetQueryResult(
     auto req = proxy.GetQueryResult();
     SetTimeoutOptions(*req, options);
 
+    req->set_use_raw_result(options.UseRawResult);
     req->set_query_tracker_stage(options.QueryTrackerStage);
     ToProto(req->mutable_query_id(), queryId);
     req->set_result_index(resultIndex);
@@ -2983,6 +2984,7 @@ TFuture<IUnversionedRowsetPtr> TClient::ReadQueryResult(
     auto req = proxy.ReadQueryResult();
     SetTimeoutOptions(*req, options);
 
+    req->set_use_raw_result(options.UseRawResult);
     req->set_query_tracker_stage(options.QueryTrackerStage);
     ToProto(req->mutable_query_id(), queryId);
     req->set_result_index(resultIndex);
