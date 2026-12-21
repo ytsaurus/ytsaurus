@@ -398,6 +398,10 @@ void TJobProxyInternalConfig::Register(TRegistrar registrar)
     registrar.Parameter("network_addresses", &TThis::NetworkAddresses)
         .Default();
 
+    registrar.Parameter("sidecar_network_addresses", &TThis::SidecarNetworkAddresses)
+        .Default()
+        .DontSerializeDefault();
+
     registrar.Parameter("abort_on_uncaught_exception", &TThis::AbortOnUncaughtException)
         .Default(false);
 

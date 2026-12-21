@@ -26,6 +26,7 @@
 #include <yt/yt/library/cgroup/process.h>
 #include <yt/yt/library/cgroup/statistics.h>
 
+#include <yt/yt/library/containers/config.h>
 #include <yt/yt/library/containers/instance.h>
 #include <yt/yt/library/containers/porto_executor.h>
 #endif
@@ -98,6 +99,35 @@ std::vector<TBind> MakePrivateDirectoryMaskBinds(const std::string& slotPath)
         },
     };
 }
+
+struct TPortoNetworkOptions
+{
+    std::optional<std::string> HostName;
+    std::vector<TIP6Address> Addresses;
+    bool EnableNat64;
+    bool DisableNetwork;
+
+    void ApplyTo(const IInstanceLauncherPtr& launcher) const
+    {
+        if (HostName) {
+            launcher->SetHostName(*HostName);
+        }
+
+        if (DisableNetwork) {
+            launcher->DisableNetwork();
+        } else if (!Addresses.empty()) {
+            launcher->SetIPAddresses(Addresses, EnableNat64);
+        }
+
+        launcher->SetNetworkInterface(std::string(JobNetworkInterface));
+    }
+};
+
+struct TPortoSidecarOptions
+{
+    TAbsoluteNormalizedPath RootPath;
+    std::optional<TPortoNetworkOptions> Network;
+};
 #endif
 
 template <class T>
@@ -488,25 +518,16 @@ public:
             launcher->SetCoreDumpHandler(std::nullopt);
         }
 
-        if (Options_.HostName) {
-            launcher->SetHostName(*Options_.HostName);
+        TPortoNetworkOptions networkOptions{
+            .HostName = Options_.HostName,
+            .EnableNat64 = Options_.EnableNat64,
+            .DisableNetwork = Options_.DisableNetwork,
+        };
+        networkOptions.Addresses.reserve(Options_.NetworkAddresses.size());
+        for (const auto& address : Options_.NetworkAddresses) {
+            networkOptions.Addresses.push_back(address->Address);
         }
-
-        //! There is no HBF in test environment, so setting IP addresses to
-        //! user job will cause multiple problems during container startup.
-        if (Options_.DisableNetwork) {
-            launcher->DisableNetwork();
-        } else if (!Options_.NetworkAddresses.empty()) {
-            std::vector<TIP6Address> addresses;
-            addresses.reserve(Options_.NetworkAddresses.size());
-            for (const auto& address : Options_.NetworkAddresses) {
-                addresses.push_back(address->Address);
-            }
-
-            launcher->SetIPAddresses(addresses, Options_.EnableNat64);
-        }
-
-        launcher->SetNetworkInterface(std::string(JobNetworkInterface));
+        networkOptions.ApplyTo(launcher);
 
         launcher->SetEnablePorto(Options_.EnablePorto);
         launcher->SetIsolate(Options_.EnablePorto != NContainers::EEnablePorto::Full);
@@ -618,7 +639,8 @@ public:
         TWeakPtr<IJobProxyEnvironment> jobProxy,
         std::function<void(TError)> failedSidecarCallback,
         IPortoExecutorPtr portoExecutor,
-        const TRootFS& rootFS)
+        const TRootFS& rootFS,
+        const std::optional<TPortoNetworkOptions>& networkOptions)
         : TSidecarEnvironmentBase(std::move(name), std::move(spec), std::move(jobProxy), std::move(failedSidecarCallback))
         , Invoker_(GetCurrentInvoker())
         , Launcher_(CreatePortoInstanceLauncher(Name_, std::move(portoExecutor)))
@@ -627,6 +649,10 @@ public:
         Launcher_->SetRoot(rootFS);
         Launcher_->SetBinds(MakePrivateDirectoryMaskBinds("/slot"));
         Launcher_->SetCwd(NFS::CombinePaths("/slot", GetSandboxRelPath(ESandboxKind::User)));
+
+        if (networkOptions) {
+            networkOptions->ApplyTo(Launcher_);
+        }
     }
 
     TFuture<void> StartSidecar() final
@@ -755,7 +781,7 @@ public:
     TPortoJobProxyEnvironment(
         TPortoJobEnvironmentConfigPtr config,
         IInvokerPtr invoker,
-        THashMap<std::string, TAbsoluteNormalizedPath> sidecarRootPaths,
+        THashMap<std::string, TPortoSidecarOptions> sidecarOptions,
         std::function<void(TError)> failedSidecarCallback)
         : Config_(std::move(config))
         , PortoExecutor_(CreatePortoExecutor(Config_->PortoExecutor, "environ"))
@@ -763,7 +789,7 @@ public:
         , ResourceTracker_(New<TPortoResourceTracker>(Self_, ResourceUsageUpdatePeriod))
         , SlotContainerName_(*Self_->GetParentName())
         , Invoker_(std::move(invoker))
-        , SidecarRootPaths_(std::move(sidecarRootPaths))
+        , SidecarOptions_(std::move(sidecarOptions))
         , FailedSidecarCallback_(std::move(failedSidecarCallback))
     {
         PortoExecutor_->SubscribeFailed(BIND_NO_PROPAGATE(&TPortoJobProxyEnvironment::OnFatalError, MakeWeak(this)));
@@ -849,8 +875,9 @@ public:
             auto sidecarSpec = New<TSidecarJobSpec>();
             FromProto(sidecarSpec.Get(), sidecar);
 
+            const auto& options = GetOrCrash(SidecarOptions_, name);
             TRootFS rootFS{
-                .RootPath = GetOrCrash(SidecarRootPaths_, name).Path().string(),
+                .RootPath = options.RootPath.Path().string(),
                 .IsRootReadOnly = false,
             };
             for (const auto& bind : Config_->TestSidecarBinds) {
@@ -867,7 +894,8 @@ public:
                 MakeWeak(this),
                 FailedSidecarCallback_,
                 PortoExecutor_,
-                rootFS);
+                rootFS,
+                options.Network);
 
             futures.push_back(std::move(newSidecar->StartSidecar()));
             RunningSidecars_.push_back(std::move(newSidecar));
@@ -910,7 +938,7 @@ private:
     const TPortoResourceTrackerPtr ResourceTracker_;
     const std::string SlotContainerName_;
     const IInvokerPtr Invoker_;
-    const THashMap<std::string, TAbsoluteNormalizedPath> SidecarRootPaths_;
+    const THashMap<std::string, TPortoSidecarOptions> SidecarOptions_;
 
     std::function<void(TError)> FailedSidecarCallback_;
 
@@ -1720,15 +1748,33 @@ IJobProxyEnvironmentPtr CreateJobProxyEnvironment(
     switch (config->JobEnvironment.GetType()) {
 #ifdef _linux_
         case EJobEnvironmentType::Porto: {
-            THashMap<std::string, TAbsoluteNormalizedPath> sidecarRootPaths;
-            sidecarRootPaths.reserve(config->SidecarRootPaths.size());
+            auto portoConfig = config->JobEnvironment.GetConcrete<TPortoJobEnvironmentConfig>();
+            const bool hasIsolatedNetwork = config->DisableNetwork ||
+                (!config->NetworkAddresses.empty() && portoConfig->PortoExecutor->EnableNetworkIsolation);
+
+            THashMap<std::string, TPortoSidecarOptions> sidecarOptions;
+            sidecarOptions.reserve(config->SidecarRootPaths.size());
             for (const auto& [name, path] : config->SidecarRootPaths) {
-                EmplaceOrCrash(sidecarRootPaths, name, TAbsoluteNormalizedPath(path));
+                TPortoSidecarOptions options{.RootPath = TAbsoluteNormalizedPath(path)};
+                if (hasIsolatedNetwork) {
+                    auto& network = options.Network.emplace();
+                    network.HostName = config->HostName;
+                    network.EnableNat64 = config->EnableNat64;
+                    network.DisableNetwork = config->DisableNetwork;
+                    if (!network.DisableNetwork) {
+                        const auto* addresses = config->SidecarNetworkAddresses.FindPtr(name);
+                        if (!addresses || addresses->empty()) {
+                            THROW_ERROR_EXCEPTION("No IPv6 addresses assigned to sidecar %Qv", name);
+                        }
+                        network.Addresses = *addresses;
+                    }
+                }
+                EmplaceOrCrash(sidecarOptions, name, std::move(options));
             }
             return New<TPortoJobProxyEnvironment>(
-                config->JobEnvironment.GetConcrete<TPortoJobEnvironmentConfig>(),
+                std::move(portoConfig),
                 invoker,
-                std::move(sidecarRootPaths),
+                std::move(sidecarOptions),
                 failedSidecarCallback);
         }
 #endif
