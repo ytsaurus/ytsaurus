@@ -4,10 +4,9 @@ TEST_SRCS(
     test_conflict_horizon.py
 )
 
-SET(YT_DB_MODE chaos)
 SET(YT_TABLET_CELL_BUNDLE_NAME flow-bundle)
 
-INCLUDE(${ARCADIA_ROOT}/yt/recipe/chaos/recipe.inc)
+INCLUDE(${ARCADIA_ROOT}/yt/yt/flow/tests/recipes/local_yt_chaos.inc)
 
 PEERDIR(
     yt/python/client_with_rpc
