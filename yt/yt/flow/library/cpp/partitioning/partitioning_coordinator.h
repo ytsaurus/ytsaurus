@@ -118,9 +118,9 @@ public:
     static constexpr int DefaultSinkChannelMultiplier = 3;
     static constexpr int DefaultResourceBalancingPartitionsPerWorker = 20;
     static constexpr double DefaultDesiredAveragePartitionCpuLoad = 0.1;
-    static constexpr double DefaultDesiredAveragePartitionMemoryUsed = 300'000'000;
-    static constexpr double DefaultDesiredAveragePartitionMessagesPerSecond = 10'000;
-    static constexpr double DefaultDesiredAveragePartitionBytesPerSecond = 2'000'000;
+    static constexpr double DefaultDesiredAveragePartitionMemoryUsed = 0;
+    static constexpr double DefaultDesiredAveragePartitionMessagesPerSecond = 0;
+    static constexpr double DefaultDesiredAveragePartitionBytesPerSecond = 0;
     static constexpr double DefaultDesiredAveragePartitionTimerCount = 50'000;
     static constexpr double DefaultAllowedPartitionCountDeviation = 1.1;
     static constexpr TDuration DefaultPartitionCountDoubleDelay = TDuration::Minutes(20);
