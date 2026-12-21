@@ -21,9 +21,11 @@ target_link_libraries(yt-library-tz_types PUBLIC
   cpp-type_info-tz
   cpp-yt-memory
   cpp-yt-error
+  libs-cctz-tzdata
 )
 
 target_sources(yt-library-tz_types PRIVATE
+  ${PROJECT_SOURCE_DIR}/yt/yt/library/tz_types/io.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/library/tz_types/tz_types.cpp
 )
 
