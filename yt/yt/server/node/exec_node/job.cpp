@@ -3619,6 +3619,30 @@ TJobProxyInternalConfigPtr TJob::CreateConfig()
         proxyInternalConfig->EnableNat64 = NetworkProject_->EnableNat64;
         proxyInternalConfig->DisableNetwork = NetworkProject_->DisableNetwork;
         proxyInternalConfig->HostName = NetworkAttributes_.HostName;
+
+        if (!NetworkProject_->DisableNetwork) {
+            // Host IDs [0, slotCount) belong to jobs. Each subsequent block has one address per slot.
+            const ui64 slotCount = Bootstrap_->GetSlotManager()->GetSlotCount();
+            const auto slotIndex = GetUserSlot()->GetSlotIndex();
+            const auto sidecarCount = UserJobSpec_->sidecars_size();
+            const auto lastHost = slotIndex + slotCount * sidecarCount;
+            if (lastHost > std::numeric_limits<ui32>::max()) {
+                THROW_ERROR_EXCEPTION("Sidecar host ID %v exceeds the 32-bit MTN host range", lastHost)
+                    .With("slot_index", slotIndex)
+                    .With("slot_count", slotCount)
+                    .With("sidecar_count", sidecarCount);
+            }
+
+            ui64 host = slotIndex;
+            for (auto it : GetSortedIterators(UserJobSpec_->sidecars())) {
+                host += slotCount;
+                auto& addresses = proxyInternalConfig->SidecarNetworkAddresses[it->first];
+                addresses.reserve(ipAddresses.size());
+                for (const auto& address : ipAddresses) {
+                    addresses.push_back(TMtnAddress{address}.SetHost(host).ToIP6Address());
+                }
+            }
+        }
     } else {
         for (const auto& [_, address] : ResolvedNodeAddresses_) {
             ipAddresses.push_back(address);
