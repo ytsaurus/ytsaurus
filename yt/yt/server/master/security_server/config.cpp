@@ -101,6 +101,10 @@ void TDynamicSecurityManagerConfig::Register(TRegistrar registrar)
     registrar.Parameter("sync_clusterwide_and_default_limits", &TThis::SyncClusterwideAndDefaultLimits)
         .Default(false)
         .DontSerializeDefault();
+
+    registrar.Parameter("fix_object_type_in_authorization_error", &TThis::FixObjectTypeInAuthorizationError)
+        .Default(false)
+        .DontSerializeDefault();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

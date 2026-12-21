@@ -2695,7 +2695,8 @@ public:
                 std::move(error),
                 target,
                 permission,
-                user->GetName());
+                user->GetName(),
+                GetDynamicConfig()->FixObjectTypeInAuthorizationError);
         }
 
         return NSecurityServer::LogAndThrowAuthorizationError(
@@ -2707,7 +2708,8 @@ public:
             targetObjectName,
             targetObjectPath,
             resultObjectName,
-            resultSubjectName);
+            resultSubjectName,
+            GetDynamicConfig()->FixObjectTypeInAuthorizationError);
     }
 
     void ValidateResourceUsageIncrease(
