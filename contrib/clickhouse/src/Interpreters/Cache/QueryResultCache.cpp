@@ -1,27 +1,42 @@
 #include "Interpreters/Cache/QueryResultCache.h"
 
+#include <AggregateFunctions/AggregateFunctionFactory.h>
+
+#include <Storages/IStorage.h>
+
 #include <Functions/FunctionFactory.h>
 #include <Functions/UserDefined/UserDefinedSQLFunctionFactory.h>
 #include <Functions/UserDefined/UserDefinedExecutableFunctionFactory.h>
+#include <Interpreters/ApplyWithSubqueryVisitor.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/InDepthNodeVisitor.h>
+#include <Interpreters/misc.h>
+#include <Parsers/ASTColumnsTransformers.h>
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ASTIdentifier.h>
 #include <Parsers/ASTLiteral.h>
 #include <Parsers/ASTSetQuery.h>
+#include <Parsers/ASTSelectQuery.h>
+#include <Parsers/ASTTablesInSelectQuery.h>
+#include <Parsers/ASTWithElement.h>
+#include <Parsers/ExpressionListParsers.h>
 #include <Parsers/IAST.h>
 #include <Parsers/IParser.h>
 #include <Parsers/TokenIterator.h>
 #include <Parsers/parseDatabaseAndTableName.h>
+#include <Parsers/parseQuery.h>
 #include <Columns/IColumn.h>
 #include <Common/ProfileEvents.h>
 #include <Common/SipHash.h>
 #include <Common/TTLCachePolicy.h>
 #include <Common/formatReadable.h>
 #include <Common/quoteString.h>
+#include <Core/Names.h>
 #include <Core/Settings.h>
 #include <base/defines.h> /// chassert
+
+#include <algorithm>
 
 
 namespace ProfileEvents
@@ -32,9 +47,25 @@ namespace ProfileEvents
 
 namespace DB
 {
+namespace ErrorCodes
+{
+    extern const int QUERY_CACHE_USED_WITH_NONDETERMINISTIC_FUNCTIONS;
+    extern const int QUERY_CACHE_USED_WITH_SYSTEM_TABLE;
+}
+
 namespace Setting
 {
     extern const SettingsString query_cache_tag;
+    extern const SettingsString additional_result_filter;
+    extern const SettingsMap additional_table_filters;
+    extern const SettingsBool enable_global_with_statement;
+    extern const SettingsBool implicit_transaction;
+    extern const SettingsUInt64 max_expanded_ast_elements;
+    extern const SettingsUInt64 max_parser_backtracks;
+    extern const SettingsUInt64 max_parser_depth;
+    extern const SettingsUInt64 max_query_size;
+    extern const SettingsQueryResultCacheNondeterministicFunctionHandling query_cache_nondeterministic_function_handling;
+    extern const SettingsQueryResultCacheSystemTableHandling query_cache_system_table_handling;
 }
 
 namespace
@@ -45,6 +76,10 @@ struct HasNonDeterministicFunctionsMatcher
     struct Data
     {
         const ContextPtr context;
+        /// Whether a bare identifier that the analyzer can resolve as a niladic function (`CURRENT_TIMESTAMP`,
+        /// `now`) counts as a call of that function. The analyzer does so only when no column or alias of that
+        /// name is in scope, which is not known here, so this is conservative.
+        const bool check_niladic_identifiers = false;
         bool has_non_deterministic_functions = false;
     };
 
@@ -55,26 +90,45 @@ struct HasNonDeterministicFunctionsMatcher
         if (data.has_non_deterministic_functions)
             return;
 
-        if (const auto * function = node->as<ASTFunction>())
+        if (const auto * identifier = node->as<ASTIdentifier>(); identifier && data.check_niladic_identifiers && !identifier->compound())
         {
-            if (const auto func = FunctionFactory::instance().tryGet(function->name, data.context))
-            {
-                if (!func->isDeterministic())
-                    data.has_non_deterministic_functions = true;
-                return;
-            }
-            if (const auto udf_sql = UserDefinedSQLFunctionFactory::instance().tryGet(function->name))
-            {
-                /// ClickHouse currently doesn't know if SQL-based UDFs are deterministic or not. We must assume they are non-deterministic.
+            if (const auto func = FunctionFactory::instance().tryGet(identifier->name(), data.context);
+                func && !func->isDeterministic())
                 data.has_non_deterministic_functions = true;
-                return;
-            }
-            if (const auto udf_executable = UserDefinedExecutableFunctionFactory::tryGet(function->name, data.context))
-            {
-                if (!udf_executable->isDeterministic())
-                    data.has_non_deterministic_functions = true;
-                return;
-            }
+            return;
+        }
+
+        if (const auto * function = node->as<ASTFunction>())
+            visitFunction(function->name, data);
+        /// The function of `APPLY(f)` is a name in the transformer, as the name of a function is in `ASTFunction`:
+        /// there is no node of this function among the children. The function of `APPLY(x -> f(x))` is.
+        else if (const auto * apply = node->as<ASTColumnsApplyTransformer>(); apply && !apply->func_name.empty())
+            visitFunction(apply->func_name, data);
+    }
+
+    static void visitFunction(const String & name, Data & data)
+    {
+        if (name == "eval")
+        {
+            data.has_non_deterministic_functions = true;
+            return;
+        }
+        if (const auto func = FunctionFactory::instance().tryGet(name, data.context))
+        {
+            if (!func->isDeterministic())
+                data.has_non_deterministic_functions = true;
+            return;
+        }
+        if (UserDefinedSQLFunctionFactory::instance().has(name))
+        {
+            data.has_non_deterministic_functions = true;
+            return;
+        }
+        if (const auto udf_executable = UserDefinedExecutableFunctionFactory::tryGet(name, data.context))
+        {
+            if (!udf_executable->isDeterministic())
+                data.has_non_deterministic_functions = true;
+            return;
         }
     }
 };
@@ -121,6 +175,13 @@ struct HasSystemTablesMatcher
         ///     [...]
         else if (const auto * function = node->as<ASTFunction>())
         {
+            /// See HasNonDeterministicFunctionsMatcher: the query behind `eval` is opaque here, so
+            /// conservatively assume it may read a system table (e.g. `eval('SELECT * FROM system.processes')`).
+            if (function->name == "eval")
+            {
+                data.has_system_tables = true;
+                return;
+            }
             if (function->name == "clusterAllReplicas")
             {
                 const ASTs & function_children = function->children;
@@ -154,19 +215,94 @@ struct HasSystemTablesMatcher
     }
 };
 
+bool hasUntrackedAggregateDependencies(const String & name, NullsAction nulls_action)
+{
+    if (name == "arrayReduce" || name == "arrayReduceInRanges" || name == "initializeAggregation")
+        return true;
+
+    /// This version has no aggregate determinism flag.
+    auto aggregate = AggregateFunctionFactory::instance().tryGetProperties(name, nulls_action);
+    return aggregate && aggregate->is_order_dependent;
+}
+
+struct CollectReferencedTablesMatcher
+{
+    struct Data
+    {
+        std::vector<StorageID> table_ids;
+        /// The aliases of all table expressions; only `collectNamesMatchableByAdditionalTableFilters` needs them.
+        NameSet table_expression_aliases;
+        bool cannot_verify = false;
+    };
+
+    static bool needChildVisit(const ASTPtr &, const ASTPtr &) { return true; }
+
+    static void visit(const ASTPtr & node, Data & data)
+    {
+        if (data.cannot_verify)
+            return;
+
+        if (const auto * select = node->as<ASTSelectQuery>())
+        {
+            /// `WITH RECURSIVE` cannot be fully expanded by `ApplyWithSubqueryVisitor` (a recursive CTE
+            /// reference stays a bare identifier inside the substituted body), so a same-named real table
+            /// could be mistaken for the CTE. Fail closed.
+            if (select->recursive_with)
+                data.cannot_verify = true;
+        }
+        else if (const auto * table_expression = node->as<ASTTableExpression>())
+        {
+            if (table_expression->table_function || table_expression->sample_size)
+                data.cannot_verify = true;
+            for (const auto & child : {table_expression->database_and_table_name, table_expression->subquery})
+                if (child && !child->tryGetAlias().empty())
+                    data.table_expression_aliases.insert(child->tryGetAlias());
+        }
+        else if (const auto * table_identifier = node->as<ASTTableIdentifier>())
+        {
+            data.table_ids.push_back(table_identifier->getTableId());
+        }
+        else if (const auto * function = node->as<ASTFunction>())
+        {
+            if (UserDefinedSQLFunctionFactory::instance().has(function->name))
+            {
+                data.cannot_verify = true;
+            }
+            else if (functionIsDictGet(function->name) || functionIsJoinGet(function->name) || function->name == "eval"
+                || function->name == "__getScalar" || hasUntrackedAggregateDependencies(function->name, function->nulls_action))
+            {
+                data.cannot_verify = true;
+            }
+            else if (functionIsInOrGlobalInOperator(function->name))
+            {
+                if (function->arguments && function->arguments->children.size() == 2
+                    && function->arguments->children[1]->as<ASTIdentifier>()
+                    && !function->arguments->children[1]->as<ASTTableIdentifier>())
+                    data.cannot_verify = true;
+            }
+        }
+        else if (const auto * apply = node->as<ASTColumnsApplyTransformer>(); apply && !apply->func_name.empty())
+        {
+            if (hasUntrackedAggregateDependencies(apply->func_name, NullsAction::EMPTY))
+                data.cannot_verify = true;
+        }
+    }
+};
+
 using HasNonDeterministicFunctionsVisitor = InDepthNodeVisitor<HasNonDeterministicFunctionsMatcher, true>;
 using HasSystemTablesVisitor = InDepthNodeVisitor<HasSystemTablesMatcher, true>;
+using CollectReferencedTablesVisitor = InDepthNodeVisitor<CollectReferencedTablesMatcher, true>;
 
 }
 
-bool astContainsNonDeterministicFunctions(ASTPtr ast, ContextPtr context)
+static bool astContainsNonDeterministicFunctions(ASTPtr ast, ContextPtr context, bool check_niladic_identifiers = false)
 {
-    HasNonDeterministicFunctionsMatcher::Data finder_data{context};
+    HasNonDeterministicFunctionsMatcher::Data finder_data{context, check_niladic_identifiers};
     HasNonDeterministicFunctionsVisitor(finder_data).visit(ast);
     return finder_data.has_non_deterministic_functions;
 }
 
-bool astContainsSystemTables(ASTPtr ast, ContextPtr context)
+static bool astContainsSystemTables(ASTPtr ast, ContextPtr context)
 {
     HasSystemTablesMatcher::Data finder_data{context};
     HasSystemTablesVisitor(finder_data).visit(ast);
@@ -180,6 +316,484 @@ bool isQueryResultCacheRelatedSetting(const String & setting_name)
 {
     return (setting_name.starts_with("query_cache_") || setting_name.ends_with("_query_cache")) && setting_name != "query_cache_tag";
 }
+
+bool isSettingIgnoredInQueryResultCache(const String & setting_name)
+{
+    return isQueryResultCacheRelatedSetting(setting_name) || setting_name == "log_comment" || setting_name == "query_cache_tag";
+}
+
+std::optional<UInt128> computeTableModificationHashForConsistency(const StorageID & table_id, ContextPtr context)
+{
+    auto resolved_id = context->resolveStorageID(table_id);
+    auto storage = DatabaseCatalog::instance().tryGetTable(resolved_id, context);
+    if (!storage)
+        return {};
+
+    const auto metadata = storage->getInMemoryMetadataPtr();
+    if (!canComputeModificationHash(context, resolved_id.database_name, resolved_id.table_name, metadata->getColumns()))
+        return {};
+
+    for (const auto & column : metadata->getColumns())
+        if (column.default_desc.expression)
+            return {};
+
+    auto snapshot = storage->getStorageSnapshotWithoutData(metadata, context);
+    auto table_hash = storage->getModificationHash(snapshot, context);
+
+    if (!table_hash)
+        return {}; /// The referenced table cannot tell whether it changed.
+
+    /// Fold the resolved table identity (including the UUID, which distinguishes a temporary table or
+    /// a re-created table from a same-named permanent one) so that distinct tables do not cancel out.
+    SipHash per_table;
+    per_table.update(resolved_id.database_name);
+    per_table.update(resolved_id.table_name);
+    per_table.update(resolved_id.uuid);
+    per_table.update(*table_hash);
+
+    return per_table.get128();
+}
+
+void expandCommonTableExpressions(ASTPtr & ast, const ContextPtr & context)
+{
+    const size_t max_size = context->getSettingsRef()[Setting::max_expanded_ast_elements];
+    const size_t remaining = max_size - ast->checkSize(max_size);
+    ApplyWithSubqueryVisitor(context, remaining).visit(ast);
+}
+
+static bool astHasScopeSettingsDifferentFromContext(const IAST & ast, const Settings & settings)
+{
+    for (const auto & child : ast.children)
+        if (astHasScopeSettingsDifferentFromContext(*child, settings))
+            return true;
+
+    /// This version's CTE expander always propagates CTEs into nested SELECTs.
+    if (ast.as<ASTWithElement>() && !settings[Setting::enable_global_with_statement])
+        return true;
+
+    const auto * set_query = ast.as<ASTSetQuery>();
+    if (!set_query)
+        return false;
+
+    for (const auto & change : set_query->changes)
+    {
+        if (change.name == "additional_table_filters" || change.name == "additional_result_filter"
+            || isSettingIgnoredInQueryResultCache(change.name))
+            continue;
+
+        try
+        {
+            if (Settings::castValueUtil(change.name, change.value) != settings.get(change.name))
+                return true;
+        }
+        catch (...)
+        {
+            /// Ok to ignore: e.g. `profile` or an unknown setting, which the query itself rejects later;
+            /// its effect on the scope cannot be compared, so report a difference and fail closed.
+            return true;
+        }
+    }
+
+    /// `SETTINGS name = DEFAULT` is stored separately and resets the setting in the nested context.
+    for (const auto & name : set_query->default_settings)
+    {
+        if (isSettingIgnoredInQueryResultCache(name))
+            continue;
+
+        try
+        {
+            Settings reset_settings = settings;
+            reset_settings.setDefaultValue(name);
+            if (reset_settings.get(name) != settings.get(name))
+                return true;
+        }
+        catch (...)
+        {
+            /// Ok to ignore: an unknown setting, which the query itself rejects later; fail closed.
+            return true;
+        }
+    }
+    return false;
+}
+
+static std::optional<UInt128> computeReferencedTablesModificationHashImpl(ASTPtr ast, ContextPtr context)
+{
+    try
+    {
+        expandCommonTableExpressions(ast, context);
+    }
+    catch (...)
+    {
+        /// E.g. `WITH RECURSIVE` with the old analyzer; the query itself will throw the same error
+        /// later, so just report that consistency cannot be verified.
+        return {};
+    }
+
+    /// A niladic function can also be spelled without parentheses (`CURRENT_TIMESTAMP`), as a bare identifier.
+    if (astContainsNonDeterministicFunctions(ast, context, /*check_niladic_identifiers=*/ true))
+        return {};
+
+    CollectReferencedTablesMatcher::Data finder_data;
+    CollectReferencedTablesVisitor(finder_data).visit(ast);
+
+    /// The query uses a table function or another construct we cannot resolve - we cannot guarantee
+    /// consistency.
+    if (finder_data.cannot_verify)
+        return {};
+
+    std::vector<UInt128> table_hashes;
+    for (const auto & table_id : finder_data.table_ids)
+    {
+        auto table_hash = computeTableModificationHashForConsistency(table_id, context);
+        if (!table_hash)
+            return {};
+        table_hashes.push_back(*table_hash);
+    }
+
+    /// Combine in a deterministic, order-independent way.
+    std::sort(table_hashes.begin(), table_hashes.end());
+
+    SipHash hash;
+    hash.update(table_hashes.size());
+    for (const auto & table_hash : table_hashes)
+        hash.update(table_hash);
+    return hash.get128();
+}
+
+static bool collectFiltersFromQuerySettings(
+    const IAST & ast,
+    const Settings & settings,
+    ASTs & filter_asts,
+    const NameSet * additional_table_filters_matchable_names = nullptr,
+    bool fail_on_profile = true);
+
+static bool parseFilterASTsInjectedFromSettings(
+    ContextPtr context,
+    ASTs & filter_asts,
+    const NameSet * additional_table_filters_matchable_names = nullptr)
+{
+    const Settings & settings = context->getSettingsRef();
+
+    try
+    {
+        auto parse_filter = [&](const String & filter)
+        {
+            ParserExpression parser;
+            ASTPtr filter_ast = parseQuery(
+                parser,
+                filter.data(),
+                filter.data() + filter.size(),
+                "additional filter",
+                settings[Setting::max_query_size],
+                settings[Setting::max_parser_depth],
+                settings[Setting::max_parser_backtracks]);
+            filter_asts.push_back(filter_ast);
+            return collectFiltersFromQuerySettings(*filter_ast, settings, filter_asts, additional_table_filters_matchable_names);
+        };
+
+        /// Without the set of names the query can reach, all entries are collected: hashing a superset
+        /// is conservative - it can only produce extra cache misses, never a stale hit.
+        for (const auto & entry : settings[Setting::additional_table_filters].value)
+        {
+            const auto & tuple = entry.safeGet<Tuple>();
+            if (additional_table_filters_matchable_names && !additional_table_filters_matchable_names->contains(tuple.at(0).safeGet<String>()))
+                continue;
+            if (!parse_filter(tuple.at(1).safeGet<String>()))
+                return false;
+        }
+
+        const String & additional_result_filter = settings[Setting::additional_result_filter];
+        if (!additional_result_filter.empty() && !parse_filter(additional_result_filter))
+            return false;
+    }
+    catch (...)
+    {
+        /// A filter that fails to parse cannot be analyzed for table dependencies,
+        /// so fail closed - the caller disables the consistency optimization. Ok.
+        return false;
+    }
+
+    return true;
+}
+
+NameSet getNamesMatchableByAdditionalTableFilters(const StorageID & storage_id, const ContextPtr & context)
+{
+    NameSet names{storage_id.getFullNameNotQuoted()};
+    if (storage_id.getDatabaseName() == context->getCurrentDatabase())
+        names.insert(storage_id.getTableName());
+    return names;
+}
+
+static bool collectTableNamesMatchableByAdditionalTableFilters(const StorageID & table_id, const ContextPtr & context, NameSet & names)
+{
+    try
+    {
+        auto storage = DatabaseCatalog::instance().tryGetTable(context->resolveStorageID(table_id), context);
+        if (!storage || storage->isView())
+            return false;
+
+        names.merge(getNamesMatchableByAdditionalTableFilters(storage->getStorageID(), context));
+        return true;
+    }
+    catch (...)
+    {
+        /// An unresolved table leaves the set unknown, so the caller checks all filters.
+        return false;
+    }
+}
+
+static bool collectNamesMatchableByAdditionalTableFiltersImpl(ASTPtr ast, const ContextPtr & context, NameSet & names)
+{
+    /// The same CTE expansion as `computeReferencedTablesModificationHashImpl`, so that a CTE name is
+    /// not resolved as a table.
+    try
+    {
+        expandCommonTableExpressions(ast, context);
+    }
+    catch (...)
+    {
+        /// Ok to ignore: the set stays unknown and the caller hashes all entries.
+        return false;
+    }
+
+    CollectReferencedTablesMatcher::Data finder_data;
+    CollectReferencedTablesVisitor(finder_data).visit(ast);
+    if (finder_data.cannot_verify)
+        return false;
+
+    names.insert(finder_data.table_expression_aliases.begin(), finder_data.table_expression_aliases.end());
+    for (const auto & table_id : finder_data.table_ids)
+        if (!collectTableNamesMatchableByAdditionalTableFilters(table_id, context, names))
+            return false;
+    return true;
+}
+
+static bool collectFiltersFromQuerySettings(
+    const IAST & ast,
+    const Settings & settings,
+    ASTs & filter_asts,
+    const NameSet * additional_table_filters_matchable_names,
+    bool fail_on_profile)
+{
+    for (const auto & child : ast.children)
+        if (!collectFiltersFromQuerySettings(*child, settings, filter_asts, additional_table_filters_matchable_names, fail_on_profile))
+            return false;
+
+    const auto * set_query = ast.as<ASTSetQuery>();
+    if (!set_query)
+        return true;
+
+    try
+    {
+        auto parse_filter = [&](const String & filter)
+        {
+            ParserExpression parser;
+            ASTPtr filter_ast = parseQuery(
+                parser,
+                filter.data(),
+                filter.data() + filter.size(),
+                "additional filter",
+                settings[Setting::max_query_size],
+                settings[Setting::max_parser_depth],
+                settings[Setting::max_parser_backtracks]);
+            filter_asts.push_back(filter_ast);
+            return collectFiltersFromQuerySettings(*filter_ast, settings, filter_asts, additional_table_filters_matchable_names, fail_on_profile);
+        };
+
+        for (const auto & change : set_query->changes)
+        {
+            /// `profile` applies the settings of a settings profile to this scope, which can include filters
+            /// that neither the query text nor the outer context shows. They cannot be analyzed here.
+            if (fail_on_profile && change.name == "profile")
+                return false;
+            if (change.name == "additional_result_filter")
+            {
+                if (change.value.getType() != Field::Types::String)
+                    return false;
+                const auto & filter = change.value.safeGet<String>();
+                if (!filter.empty() && !parse_filter(filter))
+                    return false;
+                continue;
+            }
+            if (change.name != "additional_table_filters")
+                continue;
+            if (change.value.getType() != Field::Types::Map)
+                return false;
+            for (const auto & entry : change.value.safeGet<Map>())
+            {
+                const auto & tuple = entry.safeGet<Tuple>();
+                if (additional_table_filters_matchable_names && !additional_table_filters_matchable_names->contains(tuple.at(0).safeGet<String>()))
+                    continue;
+                if (!parse_filter(tuple.at(1).safeGet<String>()))
+                    return false;
+            }
+        }
+    }
+    catch (...)
+    {
+        /// Ok to ignore: a filter that cannot be analyzed leaves the set unknown, and the caller treats
+        /// every entry as applicable.
+        return false;
+    }
+    return true;
+}
+
+static std::optional<NameSet> collectNamesMatchableByAdditionalTableFilters(ASTPtr ast, ContextPtr context)
+{
+    const Settings & settings = context->getSettingsRef();
+
+    /// The filters given in the query's own `SETTINGS` clauses (e.g. in the stored query of a view) are
+    /// matched against the same names, and their subqueries are planned with them too.
+    ASTs query_filter_roots;
+    if (!collectFiltersFromQuerySettings(*ast, settings, query_filter_roots))
+        return {};
+
+    NameSet names;
+
+    if (settings[Setting::additional_table_filters].value.empty() && query_filter_roots.empty())
+        return names;
+
+    if (!collectNamesMatchableByAdditionalTableFiltersImpl(ast->clone(), context, names))
+        return {};
+
+    /// A matching filter can read another table with its own filter.
+    static constexpr size_t max_iterations = 32;
+    for (size_t iteration = 0;; ++iteration)
+    {
+        if (iteration == max_iterations)
+            return {};
+
+        ASTs filters;
+        if (!parseFilterASTsInjectedFromSettings(context, filters, &names))
+            return {};
+        if (!collectFiltersFromQuerySettings(*ast, settings, filters, &names))
+            return {};
+
+        const size_t names_before = names.size();
+        for (const auto & filter : filters)
+            if (!collectNamesMatchableByAdditionalTableFiltersImpl(filter->clone(), context, names))
+                return {};
+        if (names.size() == names_before)
+            return names;
+    }
+}
+
+static std::optional<std::vector<UInt128>> computeFiltersModificationHashes(const ASTs & filter_asts, const ContextPtr & context)
+{
+    std::vector<UInt128> filter_hashes;
+    filter_hashes.reserve(filter_asts.size());
+    for (const auto & filter_ast : filter_asts)
+    {
+        /// A subquery of the filter (`x IN (SELECT ... SETTINGS ...)`) is planned under its own settings
+        /// too, the same as a subquery of the query itself. See `astHasScopeSettingsDifferentFromContext`.
+        if (astHasScopeSettingsDifferentFromContext(*filter_ast, context->getSettingsRef()))
+            return {};
+
+        auto filter_hash = computeReferencedTablesModificationHashImpl(filter_ast->clone(), context);
+        if (!filter_hash)
+            return {};
+        filter_hashes.push_back(*filter_hash);
+    }
+    std::sort(filter_hashes.begin(), filter_hashes.end());
+    return filter_hashes;
+}
+
+}
+
+std::optional<UInt128> computeQueryReferencedTablesModificationHash(ASTPtr ast, ContextPtr context)
+try
+{
+    if (context->getCurrentTransaction() || context->getSettingsRef()[Setting::implicit_transaction])
+        return {};
+
+    if (auto non_deterministic = context->getQueryCacheNonDeterministicFlag(); non_deterministic && non_deterministic->load())
+        return {};
+
+    /// A subquery planned under its own settings would be probed under the wrong ones. See
+    /// `astHasScopeSettingsDifferentFromContext`.
+    if (astHasScopeSettingsDifferentFromContext(*ast, context->getSettingsRef()))
+        return {};
+
+    /// Only the `additional_table_filters` entries that can apply to a table the query reads take part,
+    /// so that an entry for an unrelated table does not move the hash.
+    auto matchable_names = collectNamesMatchableByAdditionalTableFilters(ast, context);
+
+    ASTs filter_asts;
+    if (!parseFilterASTsInjectedFromSettings(context, filter_asts, matchable_names ? &*matchable_names : nullptr))
+        return {};
+
+    /// The filters in the query's own `SETTINGS` clauses (e.g. of a view's stored query) can read tables
+    /// that the query text never names, so their dependencies take part too, with the same matching rule.
+    if (!collectFiltersFromQuerySettings(*ast, context->getSettingsRef(), filter_asts, matchable_names ? &*matchable_names : nullptr))
+        return {};
+
+    /// The CTE expansion inside mutates the AST, so work on a copy.
+    auto query_hash = computeReferencedTablesModificationHashImpl(ast->clone(), context);
+    if (!query_hash)
+        return {};
+
+    if (filter_asts.empty())
+        return query_hash;
+
+    /// Fold the dependencies of the injected filters into the query's own hash.
+    auto filter_hashes = computeFiltersModificationHashes(filter_asts, context);
+    if (!filter_hashes)
+        return {};
+
+    SipHash combined;
+    combined.update(*query_hash);
+    for (const auto & filter_hash : *filter_hashes)
+        combined.update(filter_hash);
+    return combined.get128();
+}
+catch (...)
+{
+    /// Let normal query execution report any errors from a failed probe.
+    return {};
+}
+
+bool checkCanWriteQueryResultCache(ASTPtr ast, ContextPtr context)
+{
+    const auto & settings = context->getSettingsRef();
+    const auto matchable_names = collectNamesMatchableByAdditionalTableFilters(ast, context);
+    const NameSet * matchable_names_ptr = matchable_names ? &*matchable_names : nullptr;
+    ASTs asts_to_check{ast};
+    if (!parseFilterASTsInjectedFromSettings(context, asts_to_check, matchable_names_ptr))
+        return false; /// A filter we cannot parse cannot be checked - fail closed.
+    if (!collectFiltersFromQuerySettings(*ast, settings, asts_to_check, matchable_names_ptr, /*fail_on_profile=*/ false))
+        return false;
+
+    bool ast_contains_nondeterministic_functions = false;
+    bool ast_contains_system_tables = false;
+    for (const auto & ast_to_check : asts_to_check)
+    {
+        ast_contains_nondeterministic_functions |= astContainsNonDeterministicFunctions(ast_to_check, context);
+        ast_contains_system_tables |= astContainsSystemTables(ast_to_check, context);
+    }
+
+    const QueryResultCacheNondeterministicFunctionHandling nondeterministic_function_handling
+        = settings[Setting::query_cache_nondeterministic_function_handling];
+    const QueryResultCacheSystemTableHandling system_table_handling = settings[Setting::query_cache_system_table_handling];
+
+    if (ast_contains_nondeterministic_functions && nondeterministic_function_handling == QueryResultCacheNondeterministicFunctionHandling::Throw)
+        throw Exception(ErrorCodes::QUERY_CACHE_USED_WITH_NONDETERMINISTIC_FUNCTIONS,
+            "The query result was not cached because the query contains a non-deterministic function."
+            " Use setting `query_cache_nondeterministic_function_handling = 'save'` or `= 'ignore'` to cache the query result regardless, or omit caching");
+
+    if (ast_contains_system_tables && system_table_handling == QueryResultCacheSystemTableHandling::Throw)
+        throw Exception(ErrorCodes::QUERY_CACHE_USED_WITH_SYSTEM_TABLE,
+            "The query result was not cached because the query contains a system table."
+            " Use setting `query_cache_system_table_handling = 'save'` or `= 'ignore'` to cache the query result regardless, or omit caching");
+
+    if ((!ast_contains_nondeterministic_functions || nondeterministic_function_handling == QueryResultCacheNondeterministicFunctionHandling::Save)
+        && (!ast_contains_system_tables || system_table_handling == QueryResultCacheSystemTableHandling::Save))
+        return true;
+
+    return false;
+}
+
+namespace
+{
 
 class RemoveQueryResultCacheSettingsMatcher
 {
@@ -232,7 +846,7 @@ ASTPtr removeQueryResultCacheSettings(ASTPtr ast)
     return transformed_ast;
 }
 
-IAST::Hash calculateAstHash(ASTPtr ast, const String & current_database, const Settings & settings)
+IAST::Hash calculateAstHash(ASTPtr ast, const String & current_database, const Settings & settings, std::optional<UInt128> referenced_tables_modification_hash)
 {
     ast = removeQueryResultCacheSettings(ast);
 
@@ -252,7 +866,7 @@ IAST::Hash calculateAstHash(ASTPtr ast, const String & current_database, const S
     for (const auto & change : changed_settings)
     {
         const String & name = change.name;
-        if (!isQueryResultCacheRelatedSetting(name)) /// see removeQueryResultCacheSettings() why this is a good idea
+        if (!isSettingIgnoredInQueryResultCache(name)) /// see removeQueryResultCacheSettings() why this is a good idea
             changed_settings_sorted.push_back({name, Settings::valueToStringUtil(change.name, change.value)});
     }
     std::sort(changed_settings_sorted.begin(), changed_settings_sorted.end(), [](auto & lhs, auto & rhs) { return lhs.first < rhs.first; });
@@ -261,6 +875,9 @@ IAST::Hash calculateAstHash(ASTPtr ast, const String & current_database, const S
         hash.update(setting.first);
         hash.update(setting.second);
     }
+
+    if (referenced_tables_modification_hash)
+        hash.update(*referenced_tables_modification_hash);
 
     return getSipHash128AsPair(hash);
 }
@@ -282,8 +899,9 @@ QueryResultCache::Key::Key(
     const std::vector<UUID> & current_user_roles_,
     bool is_shared_,
     std::chrono::time_point<std::chrono::system_clock> expires_at_,
-    bool is_compressed_)
-    : ast_hash(calculateAstHash(ast_, current_database, settings))
+    bool is_compressed_,
+    std::optional<UInt128> referenced_tables_modification_hash)
+    : ast_hash(calculateAstHash(ast_, current_database, settings, referenced_tables_modification_hash))
     , header(header_)
     , user_id(user_id_)
     , current_user_roles(current_user_roles_)
@@ -302,8 +920,9 @@ QueryResultCache::Key::Key(
     const Settings & settings,
     const String & query_id_,
     std::optional<UUID> user_id_,
-    const std::vector<UUID> & current_user_roles_)
-    : QueryResultCache::Key(ast_, current_database, settings, {}, query_id_, user_id_, current_user_roles_, false, std::chrono::system_clock::from_time_t(1), false)
+    const std::vector<UUID> & current_user_roles_,
+    std::optional<UInt128> referenced_tables_modification_hash)
+    : QueryResultCache::Key(ast_, current_database, settings, {}, query_id_, user_id_, current_user_roles_, false, std::chrono::system_clock::from_time_t(1), false, referenced_tables_modification_hash)
     /// ^^ dummy values for everything except AST, current database, query_id, user name/roles
 {
 }
@@ -364,6 +983,7 @@ QueryResultCacheWriter::QueryResultCacheWriter(const QueryResultCacheWriter & ot
     , min_query_runtime(other.min_query_runtime)
     , squash_partial_results(other.squash_partial_results)
     , max_block_size(other.max_block_size)
+    , consistency_validator(other.consistency_validator)
 {
 }
 
@@ -419,7 +1039,11 @@ void QueryResultCacheWriter::finalizeWrite()
 
     chassert(!was_finalized);
 
-    /// Check some reasons why the entry must not be cached:
+    if (consistency_validator && !consistency_validator())
+    {
+        LOG_TRACE(logger, "Skipped insert because a referenced table changed during execution, query: {}", doubleQuoteString(key.query_string));
+        return;
+    }
 
     if (auto query_runtime = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now() - query_start_time); query_runtime < min_query_runtime)
     {

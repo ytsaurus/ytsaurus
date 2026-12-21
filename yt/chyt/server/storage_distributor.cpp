@@ -45,6 +45,8 @@
 #include <Analyzer/QueryNode.h>
 #include <Analyzer/Utils.h>
 
+#include <Common/SipHash.h>
+
 #include <Functions/FunctionFactory.h>
 
 #include <Planner/Planner.h>
@@ -944,6 +946,44 @@ public:
     std::string getName() const override
     {
         return "StorageDistributor";
+    }
+
+    std::optional<DB::UInt128> getModificationHash(
+        const DB::StorageSnapshotPtr& /*storageSnapshot*/,
+        DB::ContextPtr context) const override
+    {
+        auto* queryContext = GetQueryContext(context);
+        if (queryContext->SessionSettings->Execution->TableReadLockMode != ETableReadLockMode::Sync ||
+            !queryContext->ReadTransactionId)
+        {
+            return std::nullopt;
+        }
+
+        std::vector<std::string> columnNames;
+        columnNames.reserve(Schema_->GetColumnCount());
+        for (const auto& column : Schema_->Columns()) {
+            columnNames.push_back(column.Name());
+        }
+        auto storageContext = queryContext->GetOrRegisterStorageContext(this, context);
+        ValidateReadPermissions(columnNames, Tables_, queryContext, storageContext);
+
+        SipHash hash;
+        for (const auto& table : Tables_) {
+            const auto lockIt = queryContext->SnapshotLocks.find(table->GetPath());
+            if (table->Dynamic || !table->RowCount || table->RowLevelAcl ||
+                table->ContentRevision == NHydra::NullRevision ||
+                lockIt == queryContext->SnapshotLocks.end() ||
+                lockIt->second.NodeId != table->ObjectId ||
+                lockIt->second.Revision != table->Revision)
+            {
+                return std::nullopt;
+            }
+
+            hash.update(table->ObjectId);
+            hash.update(table->Revision.Underlying());
+            hash.update(table->ContentRevision.Underlying());
+        }
+        return hash.get128();
     }
 
     bool supportsPrewhere() const override

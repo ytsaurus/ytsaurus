@@ -43,6 +43,33 @@ namespace Setting
 namespace
 {
 
+void insertModificationHash(IColumn & column, const StoragePtr & storage, ContextPtr context)
+{
+    try
+    {
+        std::optional<UInt128> hash;
+        if (storage)
+        {
+            const auto & id = storage->getStorageID();
+            auto metadata = storage->getInMemoryMetadataPtr();
+            if (canComputeModificationHash(context, id.database_name, id.table_name, metadata->getColumns()))
+            {
+                auto snapshot = storage->getStorageSnapshotWithoutData(metadata, context);
+                hash = storage->getModificationHash(snapshot, context);
+            }
+        }
+        if (hash)
+            column.insert(*hash);
+        else
+            column.insertDefault();
+    }
+    catch (...)
+    {
+        tryLogCurrentException("StorageSystemTables");
+        column.insertDefault();
+    }
+}
+
 /// Avoid heavy operation on tables if we only queried columns that we can get without table object.
 /// Otherwise it will require table initialization for Lazy database.
 bool needTable(const DatabasePtr & database, const Block & header)
@@ -210,6 +237,9 @@ StorageSystemTables::StorageSystemTables(const StorageID & table_id_)
         },
         {"loading_dependent_table", std::make_shared<DataTypeArray>(std::make_shared<DataTypeString>()),
             "Dependent loading table."
+        },
+        {"modification_hash", std::make_shared<DataTypeNullable>(std::make_shared<DataTypeUInt128>()),
+            "Source identity and modification state; NULL when the engine cannot prove unchanged reads."
         },
     };
 
@@ -385,6 +415,8 @@ protected:
                                 }
                                 ++res_index;
                             }
+                            else if (src_index + 1 == columns_mask.size() && columns_mask[src_index])
+                                insertModificationHash(*res_columns[res_index++], table.second, context);
                             /// Fill the rest columns with defaults
                             else if (columns_mask[src_index])
                                 res_columns[res_index++]->insertDefault();
@@ -766,8 +798,12 @@ protected:
                         res_columns[res_index++]->insert(dependents_databases);
                     if (columns_mask[src_index++])
                         res_columns[res_index++]->insert(dependents_tables);
-
                 }
+                else
+                    src_index += 4;
+
+                if (columns_mask[src_index++])
+                    insertModificationHash(*res_columns[res_index++], table, context);
             }
         }
 

@@ -4361,6 +4361,9 @@ Possible values:
 - 0 - Disabled
 - 1 - Enabled
 )", 0) \
+    DECLARE(Bool, query_cache_use_only_when_data_was_not_changed, false, R"(
+Validate query cache entries using storage modification hashes. Unsupported dependencies bypass the cache.
+)", 0) \
     DECLARE(Seconds, query_cache_ttl, 60, R"(
 After this time in seconds entries in the [query cache](../query-cache.md) become stale.
 

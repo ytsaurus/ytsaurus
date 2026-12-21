@@ -3663,6 +3663,20 @@ void Context::clearQueryResultCache(const std::optional<String> & tag) const
         cache->clear(tag);
 }
 
+void Context::enableQueryCacheDeterminismCheck()
+{
+    query_cache_non_deterministic_flag = std::make_shared<std::atomic_bool>(false);
+}
+
+std::shared_ptr<std::atomic_bool> Context::getQueryCacheNonDeterministicFlag() const
+{
+    if (query_cache_non_deterministic_flag)
+        return query_cache_non_deterministic_flag;
+    if (auto context = query_context.lock())
+        return context->query_cache_non_deterministic_flag;
+    return {};
+}
+
 void Context::clearCaches() const
 {
     std::lock_guard lock(shared->mutex);

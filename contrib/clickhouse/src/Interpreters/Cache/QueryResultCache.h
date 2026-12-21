@@ -11,6 +11,7 @@
 #include <QueryPipeline/Pipe.h>
 #include <base/UUID.h>
 
+#include <functional>
 #include <optional>
 
 namespace DB
@@ -18,22 +19,16 @@ namespace DB
 
 struct Settings;
 
-/// Does AST contain non-deterministic functions like rand() and now()?
-bool astContainsNonDeterministicFunctions(ASTPtr ast, ContextPtr context);
-
-/// Does AST contain system tables like "system.processes"?
-bool astContainsSystemTables(ASTPtr ast, ContextPtr context);
+std::optional<UInt128> computeQueryReferencedTablesModificationHash(ASTPtr ast, ContextPtr context);
+bool checkCanWriteQueryResultCache(ASTPtr ast, ContextPtr context);
 
 class QueryResultCacheWriter;
 class QueryResultCacheReader;
 
 /// Maps queries to query results. Useful to avoid repeated query calculation.
 ///
-/// The cache does not aim to be transactionally consistent (which is difficult to get right). For example, the cache is not invalidated
-/// when data is inserted/deleted into/from tables referenced by queries in the cache. In such situations, incorrect results may be
-/// returned. In order to still obtain sufficiently up-to-date query results, a expiry time (TTL) must be specified for each cache entry
-/// after which it becomes stale and is ignored. Stale entries are removed opportunistically from the cache, they are only evicted when a
-/// new entry is inserted and the cache has insufficient capacity.
+/// By default entries expire by TTL. Optional modification hashes distinguish source snapshots in the key;
+/// unsupported dependencies bypass validated caching. Expired entries are evicted opportunistically.
 class QueryResultCache
 {
 public:
@@ -102,14 +97,16 @@ public:
             std::optional<UUID> user_id_, const std::vector<UUID> & current_user_roles_,
             bool is_shared_,
             std::chrono::time_point<std::chrono::system_clock> expires_at_,
-            bool is_compressed);
+            bool is_compressed,
+            std::optional<UInt128> referenced_tables_modification_hash = {});
 
         /// Ctor to construct a Key for reading from query result cache (this operation only needs the AST + user name).
         Key(ASTPtr ast_,
             const String & current_database,
             const Settings & settings,
             const String & query_id_,
-            std::optional<UUID> user_id_, const std::vector<UUID> & current_user_roles_);
+            std::optional<UUID> user_id_, const std::vector<UUID> & current_user_roles_,
+            std::optional<UInt128> referenced_tables_modification_hash = {});
 
         bool operator==(const Key & other) const;
     };
@@ -207,6 +204,7 @@ public:
     };
     void buffer(Chunk && chunk, ChunkType chunk_type);
 
+    void setConsistencyValidator(std::function<bool()> validator) { consistency_validator = std::move(validator); }
     void finalizeWrite();
 private:
     using Cache = QueryResultCache::Cache;
@@ -223,6 +221,7 @@ private:
     Cache::MappedPtr query_result TSA_GUARDED_BY(mutex) = std::make_shared<QueryResultCache::Entry>();
     std::atomic<bool> skip_insert = false;
     bool was_finalized = false;
+    std::function<bool()> consistency_validator;
     LoggerPtr logger = getLogger("QueryResultCache");
 
     QueryResultCacheWriter(

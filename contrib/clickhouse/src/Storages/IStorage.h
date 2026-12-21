@@ -670,6 +670,13 @@ public:
     /// Does takes underlying Storage (if any) into account.
     virtual std::optional<UInt64> totalRows(const Settings &) const { return {}; }
 
+    /// The storage snapshot is taken into account, so the result describes the state of the data
+    /// that the snapshot refers to (important when one subquery uses a snapshot and another does not).
+    ///
+    /// Returns nullopt if the storage cannot tell whether its data has changed - in that case the
+    /// caller must assume the worst (that the data could have changed).
+    virtual std::optional<UInt128> getModificationHash(const StorageSnapshotPtr & /*storage_snapshot*/, ContextPtr /*context*/) const { return {}; }
+
     /// Same as above but also take partition predicate into account.
     virtual std::optional<UInt64> totalRowsByPartitionPredicate(const ActionsDAG &, ContextPtr) const { return {}; }
 
@@ -749,5 +756,7 @@ private:
     /// that all table threads finished.
     mutable RWLock drop_lock = RWLockImpl::create();
 };
+
+bool canComputeModificationHash(const ContextPtr & context, const String & database, const String & table, const ColumnsDescription & columns);
 
 }

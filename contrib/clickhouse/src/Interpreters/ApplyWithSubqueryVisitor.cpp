@@ -27,8 +27,9 @@ namespace ErrorCodes
 extern const int UNSUPPORTED_METHOD;
 }
 
-ApplyWithSubqueryVisitor::ApplyWithSubqueryVisitor(ContextPtr context_)
+ApplyWithSubqueryVisitor::ApplyWithSubqueryVisitor(ContextPtr context_, std::optional<size_t> expansion_budget_)
     : use_analyzer(context_->getSettingsRef()[Setting::allow_experimental_analyzer])
+    , expansion_budget(expansion_budget_)
 {
 }
 
@@ -97,7 +98,7 @@ void ApplyWithSubqueryVisitor::visit(ASTTableExpression & table, const Data & da
                 auto old_alias = table.database_and_table_name->tryGetAlias();
                 table.children.clear();
                 table.database_and_table_name.reset();
-                table.subquery = subquery_it->second->clone();
+                table.subquery = cloneSubquery(subquery_it->second);
                 table.subquery->as<ASTSubquery &>().cte_name = table_id.table_name;
                 if (!old_alias.empty())
                     table.subquery->setAlias(old_alias);
@@ -124,7 +125,7 @@ void ApplyWithSubqueryVisitor::visit(ASTFunction & func, const Data & data)
                 if (subquery_it != data.subqueries.end())
                 {
                     auto old_alias = func.arguments->children[1]->tryGetAlias();
-                    func.arguments->children[1] = subquery_it->second->clone();
+                    func.arguments->children[1] = cloneSubquery(subquery_it->second);
                     func.arguments->children[1]->as<ASTSubquery &>().cte_name = name;
                     if (!old_alias.empty())
                         func.arguments->children[1]->setAlias(old_alias);
@@ -132,6 +133,13 @@ void ApplyWithSubqueryVisitor::visit(ASTFunction & func, const Data & data)
             }
         }
     }
+}
+
+ASTPtr ApplyWithSubqueryVisitor::cloneSubquery(const ASTPtr & subquery)
+{
+    if (expansion_budget)
+        *expansion_budget -= subquery->checkSize(*expansion_budget);
+    return subquery->clone();
 }
 
 }

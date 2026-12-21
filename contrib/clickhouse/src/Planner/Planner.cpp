@@ -1314,6 +1314,11 @@ void Planner::buildQueryPlanIfNeeded()
         buildPlanForUnionNode();
     else
         buildPlanForQueryNode();
+
+    if (auto non_deterministic = planner_context->getQueryContext()->getQueryCacheNonDeterministicFlag();
+        non_deterministic && queryTreeHasNonDeterministicFunction(query_tree))
+        non_deterministic->store(true);
+
     extendQueryContextAndStoragesLifetime(query_plan, planner_context);
 }
 

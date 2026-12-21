@@ -800,6 +800,30 @@ bool hasFunctionNode(const QueryTreeNodePtr & node, std::string_view function_na
     return visitor.hasFunction();
 }
 
+bool queryTreeHasNonDeterministicFunction(const QueryTreeNodePtr & node)
+{
+    if (!node)
+        return false;
+
+    if (const auto * function_node = node->as<FunctionNode>())
+    {
+        if (auto function = function_node->getFunction(); function && !function->isDeterministic())
+            return true;
+        if (function_node->getAggregateFunction())
+        {
+            auto properties = AggregateFunctionFactory::instance().tryGetProperties(function_node->getFunctionName(), function_node->getNullsAction());
+            if (!properties || properties->is_order_dependent)
+                return true;
+        }
+    }
+
+    for (const auto & child : node->getChildren())
+        if (queryTreeHasNonDeterministicFunction(child))
+            return true;
+
+    return false;
+}
+
 namespace
 {
 

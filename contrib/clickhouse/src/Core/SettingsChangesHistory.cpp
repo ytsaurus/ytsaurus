@@ -68,6 +68,7 @@ const VersionToSettingsChangesMap & getSettingsChangesHistory()
         /// Note: please check if the key already exists to prevent duplicate entries.
         addSettingsChanges(settings_changes_history, "25.4",
         {
+            {"query_cache_use_only_when_data_was_not_changed", false, false, "New setting"},
         });
         addSettingsChanges(settings_changes_history, "25.3",
         {

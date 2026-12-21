@@ -455,6 +455,10 @@ protected:
     /// Needs to be changed while having const context in factories methods
     mutable QueryFactoriesInfo query_factories_info;
     QueryPrivilegesInfoPtr query_privileges_info;
+
+    /// The planner and cache writer hold different copies of the query context.
+    std::shared_ptr<std::atomic_bool> query_cache_non_deterministic_flag;
+
     /// Query metrics for reading data asynchronously with IAsynchronousReader.
     mutable std::shared_ptr<AsyncReadCounters> async_read_counters;
 
@@ -1167,6 +1171,9 @@ public:
     void updateQueryResultCacheConfiguration(const DBPoco::Util::AbstractConfiguration & config);
     std::shared_ptr<QueryResultCache> getQueryResultCache() const;
     void clearQueryResultCache(const std::optional<String> & tag) const;
+
+    void enableQueryCacheDeterminismCheck();
+    std::shared_ptr<std::atomic_bool> getQueryCacheNonDeterministicFlag() const;
 
     void setQueryConditionCache(const String & cache_policy, size_t max_size_in_bytes, double size_ratio);
     void updateQueryConditionCacheConfiguration(const DBPoco::Util::AbstractConfiguration & config);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <map>
+#include <optional>
 
 #include <Interpreters/Context_fwd.h>
 #include <Parsers/IAST.h>
@@ -16,7 +17,7 @@ struct ASTTableExpression;
 class ApplyWithSubqueryVisitor
 {
 public:
-    explicit ApplyWithSubqueryVisitor(ContextPtr context_);
+    explicit ApplyWithSubqueryVisitor(ContextPtr context_, std::optional<size_t> expansion_budget_ = {});
 
     struct Data
     {
@@ -34,7 +35,10 @@ private:
     void visit(ASTTableExpression & table, const Data & data);
     void visit(ASTFunction & func, const Data & data);
 
+    ASTPtr cloneSubquery(const ASTPtr & subquery);
+
     const bool use_analyzer;
+    std::optional<size_t> expansion_budget;
 };
 
 }

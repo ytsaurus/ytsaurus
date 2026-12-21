@@ -1,5 +1,8 @@
 #include <Storages/IStorage.h>
 
+#include <Access/ContextAccess.h>
+#include <Access/EnabledRowPolicies.h>
+#include <Access/RowPolicy.h>
 #include <Disks/IStoragePolicy.h>
 #include <Common/StringUtils.h>
 #include <Core/Settings.h>
@@ -34,6 +37,24 @@ namespace ErrorCodes
     extern const int DEADLOCK_AVOIDED;
     extern const int CANNOT_RESTORE_TABLE;
     extern const int TABLE_IS_BEING_RESTARTED;
+}
+
+bool canComputeModificationHash(const ContextPtr & context, const String & database, const String & table, const ColumnsDescription & columns)
+{
+    if (auto filter = context->getRowPolicyFilter(database, table, RowPolicyFilterType::SELECT_FILTER); filter && !filter->empty())
+        return false;
+
+    const auto access = context->getAccess();
+    if (access->isGranted(AccessType::SELECT, database, table))
+        return true;
+
+    if (columns.empty())
+        return false;
+
+    for (const auto & column : columns)
+        if (!access->isGranted(AccessType::SELECT, database, table, column.name))
+            return false;
+    return true;
 }
 
 IStorage::IStorage(StorageID storage_id_, std::unique_ptr<StorageInMemoryMetadata> metadata_)

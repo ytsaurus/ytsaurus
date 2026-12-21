@@ -136,11 +136,10 @@ namespace Setting
     extern const SettingsUInt64 query_cache_max_size_in_bytes;
     extern const SettingsMilliseconds query_cache_min_query_duration;
     extern const SettingsUInt64 query_cache_min_query_runs;
-    extern const SettingsQueryResultCacheNondeterministicFunctionHandling query_cache_nondeterministic_function_handling;
     extern const SettingsBool query_cache_share_between_users;
     extern const SettingsBool query_cache_squash_partial_results;
-    extern const SettingsQueryResultCacheSystemTableHandling query_cache_system_table_handling;
     extern const SettingsSeconds query_cache_ttl;
+    extern const SettingsBool query_cache_use_only_when_data_was_not_changed;
     extern const SettingsInt64 query_metric_log_interval;
     extern const SettingsOverflowMode read_overflow_mode;
     extern const SettingsOverflowMode read_overflow_mode_leaf;
@@ -163,9 +162,7 @@ namespace Setting
 
 namespace ErrorCodes
 {
-    extern const int QUERY_CACHE_USED_WITH_NONDETERMINISTIC_FUNCTIONS;
     extern const int QUERY_CACHE_USED_WITH_NON_THROW_OVERFLOW_MODE;
-    extern const int QUERY_CACHE_USED_WITH_SYSTEM_TABLE;
     extern const int INTO_OUTFILE_NOT_ALLOWED;
     extern const int INVALID_TRANSACTION;
     extern const int LOGICAL_ERROR;
@@ -1346,29 +1343,35 @@ static BlockIO executeQueryImpl(
         if (can_use_query_result_cache)
             settings_copy = settings;
 
+        const bool query_cache_only_when_data_unchanged
+            = can_use_query_result_cache && settings[Setting::query_cache_use_only_when_data_was_not_changed];
+        std::optional<UInt128> referenced_tables_modification_hash;
+        if (query_cache_only_when_data_unchanged)
+            referenced_tables_modification_hash = computeQueryReferencedTablesModificationHash(out_ast, context);
+        const bool can_use_consistent_query_result_cache
+            = !query_cache_only_when_data_unchanged || referenced_tables_modification_hash.has_value();
+
+        if (query_cache_only_when_data_unchanged && referenced_tables_modification_hash.has_value())
+            context->enableQueryCacheDeterminismCheck();
+
         if (!async_insert)
         {
             /// If it is a non-internal SELECT, and passive (read) use of the query result cache is enabled, and the cache knows the query,
             /// then set a pipeline with a source populated by the query result cache.
-            auto get_result_from_query_result_cache = [&]()
+            if (can_use_query_result_cache && settings[Setting::enable_reads_from_query_cache] && can_use_consistent_query_result_cache)
             {
-                if (can_use_query_result_cache && settings[Setting::enable_reads_from_query_cache])
+                QueryResultCache::Key key(out_ast, context->getCurrentDatabase(), *settings_copy, context->getCurrentQueryId(), context->getUserID(), context->getCurrentRoles(), referenced_tables_modification_hash);
+                QueryResultCacheReader reader = query_result_cache->createReader(key);
+                if (reader.hasCacheEntryForKey())
                 {
-                    QueryResultCache::Key key(out_ast, context->getCurrentDatabase(), *settings_copy, context->getCurrentQueryId(), context->getUserID(), context->getCurrentRoles());
-                    QueryResultCacheReader reader = query_result_cache->createReader(key);
-                    if (reader.hasCacheEntryForKey())
-                    {
-                        QueryPipeline pipeline;
-                        pipeline.readFromQueryResultCache(reader.getSource(), reader.getSourceTotals(), reader.getSourceExtremes());
-                        res.pipeline = std::move(pipeline);
-                        query_result_cache_usage = QueryResultCacheUsage::Read;
-                        return true;
-                    }
+                    QueryPipeline pipeline;
+                    pipeline.readFromQueryResultCache(reader.getSource(), reader.getSourceTotals(), reader.getSourceExtremes());
+                    res.pipeline = std::move(pipeline);
+                    query_result_cache_usage = QueryResultCacheUsage::Read;
                 }
-                return false;
-            };
+            }
 
-            if (!get_result_from_query_result_cache())
+            if (query_result_cache_usage != QueryResultCacheUsage::Read)
             {
                 /// We need to start the (implicit) transaction before getting the interpreter as this will get links to the latest snapshots
                 if (!context->getCurrentTransaction() && settings[Setting::implicit_transaction] && !out_ast->as<ASTTransactionControl>())
@@ -1458,29 +1461,10 @@ static BlockIO executeQueryImpl(
 
                     /// If it is a non-internal SELECT query, and active (write) use of the query result cache is enabled, then add a
                     /// processor on top of the pipeline which stores the result in the query result cache.
-                    if (can_use_query_result_cache && settings[Setting::enable_writes_to_query_cache])
+                    if (can_use_query_result_cache && settings[Setting::enable_writes_to_query_cache]
+                        && can_use_consistent_query_result_cache)
                     {
-                        /// Only use the query result cache if the query does not contain non-deterministic functions or system tables (which are typically non-deterministic)
-
-                        const bool ast_contains_nondeterministic_functions = astContainsNonDeterministicFunctions(out_ast, context);
-                        const bool ast_contains_system_tables = astContainsSystemTables(out_ast, context);
-
-                        const QueryResultCacheNondeterministicFunctionHandling nondeterministic_function_handling
-                            = settings[Setting::query_cache_nondeterministic_function_handling];
-                        const QueryResultCacheSystemTableHandling system_table_handling = settings[Setting::query_cache_system_table_handling];
-
-                        if (ast_contains_nondeterministic_functions && nondeterministic_function_handling == QueryResultCacheNondeterministicFunctionHandling::Throw)
-                            throw Exception(ErrorCodes::QUERY_CACHE_USED_WITH_NONDETERMINISTIC_FUNCTIONS,
-                                "The query result was not cached because the query contains a non-deterministic function."
-                                " Use setting `query_cache_nondeterministic_function_handling = 'save'` or `= 'ignore'` to cache the query result regardless or to omit caching");
-
-                        if (ast_contains_system_tables && system_table_handling == QueryResultCacheSystemTableHandling::Throw)
-                            throw Exception(ErrorCodes::QUERY_CACHE_USED_WITH_SYSTEM_TABLE,
-                                "The query result was not cached because the query contains a system table."
-                                " Use setting `query_cache_system_table_handling = 'save'` or `= 'ignore'` to cache the query result regardless or to omit caching");
-
-                        if ((!ast_contains_nondeterministic_functions || nondeterministic_function_handling == QueryResultCacheNondeterministicFunctionHandling::Save)
-                            && (!ast_contains_system_tables || system_table_handling == QueryResultCacheSystemTableHandling::Save))
+                        if (checkCanWriteQueryResultCache(out_ast, context))
                         {
                             QueryResultCache::Key key(
                                 out_ast, context->getCurrentDatabase(), *settings_copy, res.pipeline.getHeader(),
@@ -1488,7 +1472,8 @@ static BlockIO executeQueryImpl(
                                 context->getUserID(), context->getCurrentRoles(),
                                 settings[Setting::query_cache_share_between_users],
                                 std::chrono::system_clock::now() + std::chrono::seconds(settings[Setting::query_cache_ttl]),
-                                settings[Setting::query_cache_compress_entries]);
+                                settings[Setting::query_cache_compress_entries],
+                                referenced_tables_modification_hash);
 
                             const size_t num_query_runs = settings[Setting::query_cache_min_query_runs] ? query_result_cache->recordQueryRun(key) : 1; /// try to avoid locking a mutex in recordQueryRun()
                             if (num_query_runs <= settings[Setting::query_cache_min_query_runs])
@@ -1506,6 +1491,14 @@ static BlockIO executeQueryImpl(
                                                  settings[Setting::max_block_size],
                                                  settings[Setting::query_cache_max_size_in_bytes],
                                                  settings[Setting::query_cache_max_entries]));
+                                if (query_cache_only_when_data_unchanged)
+                                    query_result_cache_writer->setConsistencyValidator(
+                                        [out_ast, context, expected = referenced_tables_modification_hash]()
+                                        {
+                                            auto current = computeQueryReferencedTablesModificationHash(out_ast, context);
+                                            return current.has_value() && current == expected;
+                                        });
+
                                 res.pipeline.writeResultIntoQueryResultCache(query_result_cache_writer);
                                 query_result_cache_usage = QueryResultCacheUsage::Write;
                             }
