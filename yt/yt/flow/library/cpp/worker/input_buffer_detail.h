@@ -19,6 +19,8 @@
 
 #include <library/cpp/yt/memory/atomic_intrusive_ptr.h>
 
+#include <library/cpp/yt/system/atomic_object.h>
+
 #include <util/random/shuffle.h>
 
 #include <limits>
@@ -123,7 +125,7 @@ public:
 
     ~TInputBuffer() noexcept override;
 
-    void Reconfigure(TDynamicComputationSpecPtr dynamicSpec) override;
+    void Reconfigure(TDynamicComputationSpecPtr dynamicSpec, bool allInputsDrained) override;
     void UpdateMessageTransferingInfo(TMessageTransferingInfoPtr messageTransferingInfo) override;
 
     TFuture<std::vector<EMessageDeliveryState>> AddMessages(
@@ -188,6 +190,7 @@ private:
     i64 FulfillCheckpointCounter_ = 0;
     // Instant until which the next fetch must be delayed after a non-full batch.
     std::atomic<TInstant> NotFullBatchDeadline_ = TInstant::Zero();
+    TAtomicObject<TPromise<void>> BatchDelayInterrupted_;
 
     const NFlow::TEpochCycleTrackerPtr EpochCycleTracker_;
     //! Injected clock for status sampling (tests drive it with mock time); the batch-delay
@@ -201,7 +204,7 @@ private:
 
     NProfiling::TEventTimer MessageProcessingTimer_;
 
-    void DoReconfigure(TDynamicComputationSpecPtr dynamicSpec);
+    void DoReconfigure(TDynamicComputationSpecPtr dynamicSpec, bool allInputsDrained);
     void DoUpdateMessageTransferingInfo(TMessageTransferingInfoPtr messageTransferingInfo);
     std::vector<EMessageDeliveryState> DoAddMessages(
         TGuid connectionId,

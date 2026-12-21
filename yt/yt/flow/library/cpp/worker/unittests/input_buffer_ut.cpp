@@ -3,6 +3,9 @@
 #include <yt/yt/flow/library/cpp/buffers/epoch_cycle_tracker.h>
 #include <yt/yt/flow/library/cpp/buffers/offered_rate_estimator.h>
 
+#include <yt/yt/core/concurrency/action_queue.h>
+#include <yt/yt/core/concurrency/delayed_executor.h>
+
 #include <yt/yt/core/test_framework/framework.h>
 
 #include <util/random/fast.h>
@@ -474,7 +477,8 @@ protected:
     void CreateBuffer(
         THashMap<TStreamId, int> priorities,
         i64 maxRowsPerBatch = 1000,
-        std::optional<TDuration> staleInputBoostAge = {})
+        std::optional<TDuration> staleInputBoostAge = {},
+        IInvokerPtr invoker = GetSyncInvoker())
     {
         auto computationSpec = New<TComputationSpec>();
         computationSpec->InputStreamIds = {Urgent, Backfill};
@@ -492,7 +496,7 @@ protected:
             computationSpec,
             TComputationId("computation"),
             dynamicSpec,
-            GetSyncInvoker(),
+            std::move(invoker),
             NProfiling::TProfiler{},
             [now = Now_] {
                 return *now;
@@ -547,6 +551,74 @@ protected:
         return dynamicSpec;
     }
 };
+
+TEST_F(TInputBufferStreamPriorityTest, ReconfigureReturnsQueuedMessagesWithNewLimits)
+{
+    CreateBuffer(/*priorities*/ {});
+    auto spec = MakeDynamicSpec(/*maxRowsPerBatch*/ 1000, /*staleInputBoostAge*/ {});
+    spec->BatchDuration = TDuration::Minutes(5);
+    Buffer_->Reconfigure(spec, /*allInputsDrained*/ false);
+    EXPECT_TRUE(ExtractBatch({Urgent, Backfill}).empty());
+
+    auto futureBatch = Buffer_->GetInputBatch({Urgent});
+    AddWidestGapMessages();
+    EXPECT_FALSE(futureBatch.IsSet());
+
+    auto updated = MakeDynamicSpec(/*maxRowsPerBatch*/ 1, /*staleInputBoostAge*/ {});
+    updated->BatchDuration = spec->BatchDuration;
+    Buffer_->Reconfigure(updated, /*allInputsDrained*/ false);
+    auto batch = NConcurrency::WaitFor(futureBatch.WithTimeout(TDuration::Seconds(5)))
+        .ValueOrThrow();
+    ASSERT_EQ(1u, batch.size());
+    EXPECT_EQ(TMessageId("u1"), batch.front()->MessageId);
+
+    // A full batch leaves no delay for the remaining backlog.
+    auto next = NConcurrency::WaitFor(Buffer_->GetInputBatch({Urgent}).WithTimeout(TDuration::Seconds(5)))
+        .ValueOrThrow();
+    ASSERT_EQ(1u, next.size());
+    EXPECT_EQ(TMessageId("u2"), next.front()->MessageId);
+    EXPECT_THAT(ExtractBatch({Backfill}), ::testing::ElementsAre("b1"));
+}
+
+TEST_F(TInputBufferStreamPriorityTest, DrainedPeriodOnlyCapsTheDelayWhileDraining)
+{
+    auto queue = New<NConcurrency::TActionQueue>("InputBatch");
+    CreateBuffer(/*priorities*/ {}, /*maxRowsPerBatch*/ 1000, /*staleInputBoostAge*/ {}, queue->GetInvoker());
+    auto spec = MakeDynamicSpec(/*maxRowsPerBatch*/ 1000, /*staleInputBoostAge*/ {});
+    spec->BatchDuration = TDuration::Minutes(5);
+    spec->DrainedBatchPeriod = TDuration::MilliSeconds(20);
+    Buffer_->Reconfigure(spec, /*allInputsDrained*/ true);
+    EXPECT_TRUE(ExtractBatch({Urgent}).empty());
+    auto futureBatch = Buffer_->GetInputBatch({Urgent});
+    AddMessage(
+        Urgent,
+        "u1",
+        /*alignmentTimestamp*/ TSystemTimestamp(1),
+        /*eventTimestamp*/ TSystemTimestamp(1));
+    NConcurrency::WaitFor(NConcurrency::TDelayedExecutor::MakeDelayed(TDuration::MilliSeconds(100)))
+        .ThrowOnError();
+    EXPECT_FALSE(futureBatch.IsSet());
+
+    auto draining = NYTree::CloneYsonStruct(spec);
+    draining->Draining = true;
+    Buffer_->Reconfigure(draining, /*allInputsDrained*/ true);
+    auto batch = NConcurrency::WaitFor(futureBatch.WithTimeout(TDuration::Seconds(5)))
+        .ValueOrThrow();
+    ASSERT_EQ(1u, batch.size());
+    EXPECT_EQ(TMessageId("u1"), batch.front()->MessageId);
+    auto next = NConcurrency::WaitFor(Buffer_->GetInputBatch({Urgent}).WithTimeout(TDuration::Seconds(5)))
+        .ValueOrThrow();
+    EXPECT_TRUE(next.empty());
+
+    auto immediate = MakeDynamicSpec(/*maxRowsPerBatch*/ 1000, /*staleInputBoostAge*/ {});
+    immediate->Draining = true;
+    immediate->DrainedBatchPeriod = TDuration::Minutes(5);
+    Buffer_->Reconfigure(immediate, /*allInputsDrained*/ true);
+    EXPECT_TRUE(ExtractBatch({Urgent}).empty());
+    auto last = NConcurrency::WaitFor(Buffer_->GetInputBatch({Urgent}).WithTimeout(TDuration::Seconds(5)))
+        .ValueOrThrow();
+    EXPECT_TRUE(last.empty());
+}
 
 TEST_F(TInputBufferStreamPriorityTest, DemotedStreamOnlyTopsUpBatches)
 {
@@ -702,10 +774,10 @@ TEST_F(TInputBufferStaleInputBoostTest, ReconfigureChangesBoostAge)
     AddMessage(Backfill, "b1", ComputeTimestampSecondsAgo(2 * BoostAge.Seconds()));
     EXPECT_TRUE(IsThrottlerKeyStale());
 
-    Buffer_->Reconfigure(MakeDynamicSpec(/*maxRowsPerBatch*/ 1000, TDuration::Zero()));
+    Buffer_->Reconfigure(MakeDynamicSpec(/*maxRowsPerBatch*/ 1000, TDuration::Zero()), /*allInputsDrained*/ false);
     EXPECT_FALSE(IsThrottlerKeyStale());
 
-    Buffer_->Reconfigure(MakeDynamicSpec(/*maxRowsPerBatch*/ 1000, BoostAge));
+    Buffer_->Reconfigure(MakeDynamicSpec(/*maxRowsPerBatch*/ 1000, BoostAge), /*allInputsDrained*/ false);
     EXPECT_TRUE(IsThrottlerKeyStale());
 }
 

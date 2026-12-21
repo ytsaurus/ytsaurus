@@ -64,6 +64,7 @@ struct TComputationDestructionProbe
 struct TKeySnapshotProbe
 {
     TPromise<void> Started = NewPromise<void>();
+    TPromise<IComputationRunContextPtr> RunContext = NewPromise<IComputationRunContextPtr>();
     TPromise<void> Finish = NewPromise<void>();
     std::atomic<bool> Constructed = false;
     bool Enable = true;
@@ -192,8 +193,12 @@ class TRunningKeySnapshotComputation
 public:
     using TTerminalKeySnapshotComputation::TTerminalKeySnapshotComputation;
 
-    void Run(const IComputationRunContextPtr&) override
+    void SetInputProgress(THashMap<TStreamId, TStreamProgressPtr>) override
+    { }
+
+    void Run(const IComputationRunContextPtr& context) override
     {
+        Probe_->RunContext.Set(context);
         Probe_->Started.Set();
         WaitFor(Probe_->Finish.ToFuture()).ThrowOnError();
     }
@@ -304,7 +309,9 @@ protected:
         std::string className,
         bool enable = true,
         IResourceManagerPtr resourceManager = nullptr,
-        bool input = false)
+        bool input = false,
+        TDuration batchDuration = TDuration::Zero(),
+        TJobInputProgress inputProgress = New<TToPartitionTraverseData>())
     {
         auto jobContext = New<TJobContext>();
         jobContext->ThrottlerFactory = NDistributedThrottler::CreateWorkerThrottlerFactory(
@@ -336,7 +343,7 @@ protected:
             const TStreamId streamId("input");
             spec->ComputationSpec->InputStreamIds.insert(streamId);
             spec->ComputationSpec->HeavyHitters.Window = TDuration::MilliSeconds(10);
-            Dynamic_->DynamicComputationSpec->BatchDuration = TDuration::Zero();
+            Dynamic_->DynamicComputationSpec->BatchDuration = batchDuration;
             streamLimits.Input.emplace(streamId, New<TStreamLimitUsageState>());
         }
         Probe_.Enable = enable;
@@ -347,7 +354,17 @@ protected:
         spec->Job = New<TJob>();
         spec->Job->JobId = TJobId(TGuid::Create());
         spec->Job->PartitionId = spec->Partition->PartitionId;
-        Job_ = CreateJob(jobContext, std::move(streamLimits), 1, spec, Dynamic_, New<TToPartitionTraverseData>(), New<TWatermarkState>());
+        if (std::holds_alternative<TInputProgress>(inputProgress)) {
+            spec->ProgressMode = EProgressMode::InflightWindows;
+        }
+        Job_ = CreateJob(
+            jobContext,
+            std::move(streamLimits),
+            /*specGeneration*/ 1,
+            spec,
+            Dynamic_,
+            std::move(inputProgress),
+            New<TWatermarkState>());
     }
 
     void Start(std::string className, bool enable = true, bool input = false)
@@ -587,6 +604,106 @@ TEST_F(TKeyCountJobTest, EveryRunningStatusReportsKeys)
     ASSERT_TRUE(finished->IsFinished);
     EXPECT_EQ(finished->ObservedKeys, first->ObservedKeys);
 }
+
+class TInputBatchJobTest
+    : public TKeyCountJobTest
+    , public ::testing::WithParamInterface<EProgressMode>
+{ };
+
+TEST_P(TInputBatchJobTest, OnlySpecAndDrainTransitionsInterruptBatchDelay)
+{
+    const TStreamId streamId("input");
+    const auto timeout = TDuration::Seconds(5);
+    auto makeProgress = [&] (i64 epoch, EStreamState state, TSystemTimestamp watermark) -> TJobInputProgress {
+        if (GetParam() == EProgressMode::InflightWindows) {
+            auto input = New<TStreamProgress>();
+            input->Epoch = epoch;
+            input->State = state;
+            input->SystemWatermark = watermark;
+            return TInputProgress{{streamId, input}};
+        }
+        auto traverse = New<TToPartitionTraverseData>();
+        auto input = MakeCompletedStreamTraverseData(epoch, /*systemWatermark*/ watermark, /*eventWatermark*/ watermark);
+        input->State = state;
+        traverse->InputStreams.emplace(streamId, input);
+        return traverse;
+    };
+
+    Dynamic_->DynamicComputationSpec->Draining = true;
+    Dynamic_->DynamicComputationSpec->DrainedBatchPeriod = TDuration::MilliSeconds(20);
+    Create(
+        TypeName<TRunningKeySnapshotComputation>(),
+        /*enable*/ false,
+        /*resourceManager*/ nullptr,
+        /*input*/ true,
+        /*batchDuration*/ TDuration::Minutes(5),
+        makeProgress(/*epoch*/ 1, EStreamState::Drained, TSystemTimestamp(1)));
+    WaitFor(Job_->Start())
+        .ThrowOnError();
+    auto context = WaitFor(Probe_.RunContext.ToFuture().WithTimeout(timeout))
+        .ValueOrThrow();
+    auto read = [&] {
+        return WaitFor(context->GetNextBatch({streamId}).WithTimeout(timeout))
+            .ValueOrThrow();
+    };
+
+    // Initial progress already permits the short delay.
+    EXPECT_TRUE(read().empty());
+    EXPECT_TRUE(read().empty());
+
+    // The old Drained observation no longer applies in the new generation.
+    WaitFor(Job_->Reconfigure(/*specGeneration*/ 2, Dynamic_))
+        .ThrowOnError();
+    EXPECT_TRUE(read().empty());
+    auto futureBatch = context->GetNextBatch({streamId});
+    auto unchanged = NYTree::CloneYsonStruct(Dynamic_);
+    WaitFor(Job_->Reconfigure(/*specGeneration*/ 2, unchanged))
+        .ThrowOnError();
+    WaitFor(Job_->UpdateInputProgress(makeProgress(/*epoch*/ 1, EStreamState::Drained, TSystemTimestamp(2))))
+        .ThrowOnError();
+    WaitFor(Job_->UpdateInputProgress(makeProgress(/*epoch*/ 2, EStreamState::Active, TSystemTimestamp(3))))
+        .ThrowOnError();
+    WaitFor(Job_->UpdateInputProgress(makeProgress(/*epoch*/ 2, EStreamState::Active, TSystemTimestamp(4))))
+        .ThrowOnError();
+    WaitFor(Job_->GetInputBuffer()->GetInflightMetrics())
+        .ThrowOnError();
+    WaitForDuration(TDuration::MilliSeconds(100));
+    EXPECT_FALSE(futureBatch.IsSet());
+
+    WaitFor(Job_->UpdateInputProgress(makeProgress(/*epoch*/ 2, EStreamState::Completed, TSystemTimestamp(4))))
+        .ThrowOnError();
+    auto batch = WaitFor(futureBatch.WithTimeout(timeout))
+        .ValueOrThrow();
+    EXPECT_TRUE(batch.empty());
+    EXPECT_TRUE(read().empty());
+
+    auto regular = NYTree::CloneYsonStruct(Dynamic_);
+    regular->DynamicComputationSpec->DrainedBatchPeriod.reset();
+    WaitFor(Job_->Reconfigure(/*specGeneration*/ 2, regular))
+        .ThrowOnError();
+    EXPECT_TRUE(read().empty());
+    auto futureRegularBatch = context->GetNextBatch({streamId});
+    WaitFor(Job_->UpdateInputProgress(makeProgress(/*epoch*/ 2, EStreamState::Completed, TSystemTimestamp(5))))
+        .ThrowOnError();
+    WaitFor(Job_->GetInputBuffer()->GetInflightMetrics())
+        .ThrowOnError();
+    WaitForDuration(TDuration::MilliSeconds(100));
+    EXPECT_FALSE(futureRegularBatch.IsSet());
+    WaitFor(Job_->Reconfigure(/*specGeneration*/ 2, Dynamic_))
+        .ThrowOnError();
+    auto regularBatch = WaitFor(futureRegularBatch.WithTimeout(timeout))
+        .ValueOrThrow();
+    EXPECT_TRUE(regularBatch.empty());
+    EXPECT_TRUE(read().empty());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ,
+    TInputBatchJobTest,
+    ::testing::Values(EProgressMode::Traverse, EProgressMode::InflightWindows),
+    [] (const auto& info) {
+        return ToString(info.param);
+    });
 
 TEST_F(TKeyCountJobTest, EqualSizedInputBatchesHavePositiveByteRate)
 {

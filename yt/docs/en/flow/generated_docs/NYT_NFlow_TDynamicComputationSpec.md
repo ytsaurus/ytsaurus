@@ -24,9 +24,11 @@ Controls Offered and eligible unread Ready estimation in Swift ordered sources w
 The `Draining` mode is used to drain the pipeline. In this mode, the `Computation` stops running timers and fetching new events from the `Source`.
 
 The `stop-pipeline` command stops the entire pipeline through a full drain. You can set this mode for individual `Computation` nodes for debugging. ||
+|| `drained_batch_period` | **Type**: `std::optional<`[TDuration](./all_yson_structs#TDuration)`>`
+Limits the wait before the input buffer returns the next batch after a partial or empty batch. In `Draining` mode, once all input streams in the current generation are `Drained` or `Completed`, the buffer uses the shorter of `batch_duration` and `drained_batch_period`. If you omit `drained_batch_period`, the limit is 15 seconds. The minimum duration is 1 ms. Set `drained_batch_period` to `#` to disable this limit and use `batch_duration` alone. ||
 || `empty_batch_backoff` | **Type**: [TDuration](./all_yson_structs#TDuration)
 **Default value**: `250ms`
-If the epoch is empty, the `Computation` sleeps for the specified additional time. We do not recommend setting this parameter to less than 100 ms. ||
+Maximum additional wait after an empty epoch. Reconfiguring the computation or changing the state of an input stream can shorten or skip this wait. We recommend setting this parameter to at least 100 ms. ||
 || `lease_check_period` | **Type**: [TDuration](./all_yson_structs#TDuration)
 **Default value**: `1m`
  ||

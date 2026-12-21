@@ -150,6 +150,28 @@ TEST_F(TDynamicSpecPatchTest, RepairedMessagesReadLimitIsGlobalAndValidated)
     }
 }
 
+TEST_F(TDynamicSpecPatchTest, DrainedBatchPeriodSurvivesWorkerClone)
+{
+    SetBase("{computations={first={};};}");
+    auto getComputation = [&] {
+        return GetOrCrash(State_->GetValue()->Computations, TComputationId("first"));
+    };
+    EXPECT_EQ(getComputation()->DrainedBatchPeriod, TDuration::Seconds(15));
+    Set("/computations/first/drained_batch_period", "#");
+    EXPECT_FALSE(CloneYsonStruct(getComputation())->DrainedBatchPeriod);
+    Set("/computations/first/drained_batch_period", "\"1ms\"");
+    EXPECT_EQ(CloneYsonStruct(getComputation())->DrainedBatchPeriod, TDuration::MilliSeconds(1));
+
+    auto version = State_->GetVersion();
+    for (auto invalid : {"\"20us\"", "\"0s\""}) {
+        EXPECT_THROW_WITH_SUBSTRING(
+            Set("/computations/first/drained_batch_period", invalid),
+            "drained_batch_period");
+        EXPECT_EQ(State_->GetVersion(), version);
+        EXPECT_EQ(getComputation()->DrainedBatchPeriod, TDuration::MilliSeconds(1));
+    }
+}
+
 TEST_F(TDynamicSpecPatchTest, ComputationBatchLimitsAreIndependent)
 {
     SetBase("{computations={first={};second={};};}");

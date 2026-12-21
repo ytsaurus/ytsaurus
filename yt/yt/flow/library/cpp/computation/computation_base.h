@@ -140,6 +140,8 @@ protected:
     //! Must be called from JobSerializedInvoker_.
     void ApplyPendingStates();
 
+    TFuture<void> GetStateChangedFuture() const;
+
     //! Registers an callback to be called when the dynamic computation spec changes.
     //! Callback called at the start of each RunIteration only if the dynamic spec changes.
     void SubscribeOnReconfigure(NYT::TCallback<void()> callback, EWatchReconfigure watchReconfigureMask = EWatchReconfigure::DynamicComputationSpec) final;
@@ -204,14 +206,18 @@ private:
 
     // Written from ControlSerializedInvoker_, read from JobSerializedInvoker_ (in ApplyPendingStates).
     TAtomicIntrusivePtr<TWatermarkState> PendingWatermarkState_;
-    TAtomicObject<std::optional<TStreamsTraverse>> PendingInputTraverse_;
-    TAtomicObject<std::optional<TInputProgress>> PendingInputProgress_;
     TAtomicIntrusivePtr<TDynamicComputationContext> PendingDynamicContext_;
+    TAtomicObject<TPromise<void>> StateChanged_ = NewPromise<void>();
+
+    // Control compares incoming inputs with the snapshot applied by the job.
+    YT_DECLARE_SPIN_LOCK(TSpinLock, InputsLock_);
+    std::optional<TStreamsTraverse> PendingInputTraverse_;
+    std::optional<TInputProgress> PendingInputProgress_;
+    TStreamsTraverse InputTraverse_;
+    TInputProgress InputProgress_;
 
     // Only from JobSerializedInvoker_.
     TWatermarkStatePtr WatermarkState_;
-    TStreamsTraverse InputTraverse_;
-    TInputProgress InputProgress_;
     TDynamicComputationContextPtr DynamicContext_;
     IComputation::TDynamicParametersPtr DynamicParameters_;
     IComputation::TDynamicPartitionSpecPtr DynamicPartitionSpec_;
@@ -224,6 +230,9 @@ private:
     TAtomicIntrusivePtr<TNodeTraverseData> NodeTraverse_;
 
 private:
+    template <class TInputs>
+    void SetPendingInputs(const TInputs& current, std::optional<TInputs>* pending, TInputs inputs);
+
     NTables::TTransactionManagerPtr CreateTransactionManager() const;
 };
 
@@ -552,6 +561,7 @@ protected:
         THashMap<TStreamId, TBatchStatistics> skipped = {},
         const TBatchStatistics& otherInputs = {});
 
+    void WaitForEpochBackoff(TDuration delay) const;
     void WaitForBackoff(
         const TDynamicComputationSpecPtr& dynamicSpec,
         const TCheckOutputLimitsResult& outputLimitsCheckResult,
