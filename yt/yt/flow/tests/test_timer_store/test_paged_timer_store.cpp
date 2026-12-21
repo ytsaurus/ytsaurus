@@ -300,6 +300,87 @@ protected:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TEST_W(TPagedTimerStoreTest, ReplayedColdTimerCountDoesNotPreventProgress)
+{
+    auto tx = WaitFor(Client_->StartTransaction(NTransactionClient::ETransactionType::Tablet))
+        .ValueOrThrow();
+    std::vector<TTimerPageRow> rows;
+    for (int pageIndex = 0; pageIndex < 2; ++pageIndex) {
+        TTimerPageMeta page{
+            .ComputationId = TComputationId("TestComputation"),
+            .FamilyId = TTimerFamilyId(1),
+            .StreamId = TStreamId(TimerStreamId),
+            .KeyRange = MakeUintKeyRange(/*lower*/ 0, /*upper*/ 100),
+            .Begin = TSystemTimestamp(pageIndex == 0 ? 0 : PageSize + 1),
+            .End = pageIndex == 0 ? std::optional(TSystemTimestamp(PageSize + 1)) : std::nullopt,
+            .Count = PageSize,
+            .MinEvent = TSystemTimestamp(10),
+            .MinSystem = TSystemTimestamp(10),
+        };
+        for (int index = 1; index <= PageSize; ++index) {
+            int trigger = pageIndex * PageSize + index;
+            auto timer = MakeTimer(Format("seed-%v", trigger), /*key*/ 5, trigger);
+            rows.push_back({MakeTimerPageRowKey(page.FamilyId, page.Kind, timer, /*dedupSlots*/ false), timer});
+        }
+
+        TimerPages_->WritePage(tx, page);
+        TimerPages_->WriteJournal(tx, {TTimerJournalEntry::Create(page)});
+    }
+
+    TimerPages_->WriteRows(tx, rows);
+    WaitFor(tx->Commit())
+        .ThrowOnError();
+
+    auto createStore = [&] (int lowerKey, int upperKey) {
+        auto context = MakeContext(ETimerStoreBackend::Paged, /*deduplicate*/ false, lowerKey, upperKey);
+        auto dynamicContext = New<TDynamicTimerStoreContext>();
+        dynamicContext->MaxRowsPerBatch = 8;
+        dynamicContext->DynamicTimerStoreSpec = New<TDynamicTimerStoreSpec>();
+        dynamicContext->DynamicTimerStoreSpec->TimerWriteMultiplier = 1;
+        auto store = CreateTimerStore(context, dynamicContext);
+        WaitFor(store->Init())
+            .ThrowOnError();
+        return store;
+    };
+    auto parent = createStore(/*lowerKey*/ 0, /*upperKey*/ 100);
+    ASSERT_EQ(parent->GetInMemoryCount(), PageSize);
+    Iterate(
+        parent,
+        /*watermark*/ 0,
+        {
+            MakeTimer(Format("seed-%v", PageSize + 3), /*key*/ 5, /*trigger*/ PageSize + 3),
+            MakeTimer("right", /*key*/ 60, /*trigger*/ PageSize + 4),
+        });
+    ASSERT_EQ(parent->GetInMemoryCount(), PageSize);
+    ASSERT_EQ(CountPageRows(), 2 * PageSize + 1);
+    EXPECT_EQ(LoadPages().back().Count, PageSize + 2);
+
+    parent.Reset();
+
+    auto left = createStore(/*lowerKey*/ 0, /*upperKey*/ 50);
+    auto right = createStore(/*lowerKey*/ 50, /*upperKey*/ 100);
+    i64 fired = 0;
+    for (int iteration = 0; iteration < 10 && (!left->IsEmpty() || !right->IsEmpty()); ++iteration) {
+        fired += std::ssize(Iterate(left, /*watermark*/ 1000));
+        fired += std::ssize(Iterate(right, /*watermark*/ 1000));
+    }
+
+    EXPECT_EQ(fired, 2 * PageSize + 1);
+    EXPECT_TRUE(left->IsEmpty());
+    EXPECT_TRUE(right->IsEmpty());
+    EXPECT_EQ(CountPageRows(), 0);
+    Catalogue_->CollectEmptyPages();
+    Catalogue_->CollectEmptyPages();
+    EXPECT_FALSE(LoadPages().empty());
+    EXPECT_GT(CountCataloguePages(), 0);
+
+    left.Reset();
+    right.Reset();
+    auto restarted = createStore(/*lowerKey*/ 0, /*upperKey*/ 50);
+    EXPECT_TRUE(restarted->IsEmpty());
+    EXPECT_TRUE(Iterate(restarted, /*watermark*/ 1000).empty());
+}
+
 TEST_W(TPagedTimerStoreTest, FireSplitAndRestart)
 {
     auto store = CreateStore(ETimerStoreBackend::Paged);

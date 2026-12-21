@@ -52,6 +52,7 @@ RECURSE(
     swift_map_batching/pipeline
     swift_stable_batch_source
     swift_stable_batch_source/pipeline
+    swift_timer_replay
     table_injector
     test_distributed_throttler
     test_distributed_throttler/pipeline
