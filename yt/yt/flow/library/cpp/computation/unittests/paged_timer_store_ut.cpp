@@ -2463,6 +2463,86 @@ TEST_F(TPagedTimerStoreTest, SharedPagesAfterSplit)
     EXPECT_EQ(Tables_->GetRowCount(), 0);
 }
 
+TEST_F(TPagedTimerStoreTest, ReplayedTimerAfterPartitionSplitFiresBothCopies)
+{
+    auto timer = MakeTimer("replayed", /*key*/ 10, /*trigger*/ 1000);
+    auto earlier = MakeTimer("earlier", /*key*/ 10, /*trigger*/ 2000);
+    auto later = MakeTimer("later", /*key*/ 10, /*trigger*/ 3000);
+    WritePage(MakePage(/*familyId*/ 1, /*lowerKey*/ 0, /*upperKey*/ 100), {timer, later});
+
+    auto dynamicContext = MakeDynamicContext();
+    dynamicContext->DynamicTimerStoreSpec->TimerWriteMultiplier = 1;
+    auto child = CreateTimerStore(MakeContext(/*lowerKey*/ 0, /*upperKey*/ 50), dynamicContext);
+    WaitFor(child->Init())
+        .ThrowOnError();
+    i64 lookups = Tables_->GetLookupCount();
+    EXPECT_TRUE(Iterate(child, /*watermark*/ 0, {timer, earlier}).empty());
+    EXPECT_EQ(Tables_->GetLookupCount(), lookups);
+    ASSERT_EQ(Tables_->GetRowCount(), 4);
+
+    for (int copy = 0; copy < 2; ++copy) {
+        SetWatermark(child, /*timestamp*/ 3000);
+        auto ready = GetOrCrash(child->BuildInflight(), TimerStreamId)->InflightMetrics;
+        EXPECT_EQ(ready->ReadyCount, copy == 0 ? 3 : 1);
+        EXPECT_EQ(
+            ready->ReadyByteSize,
+            GetTimerByteSize(timer) + (copy == 0 ? GetTimerByteSize(earlier) + GetTimerByteSize(later) : 0));
+        auto expected = copy == 0
+            ? std::vector<std::string>{"replayed", "earlier", "later"}
+            : std::vector<std::string>{"replayed"};
+        EXPECT_EQ(Ids(Iterate(child, /*watermark*/ 3000)), expected);
+        EXPECT_EQ(Tables_->GetRowCount(), 1 - copy);
+        auto inflight = GetOrCrash(child->BuildInflight(), TimerStreamId)->InflightMetrics;
+        EXPECT_EQ(inflight->ReadyCount, 0);
+        EXPECT_EQ(inflight->ReadyByteSize, 0);
+    }
+
+    EXPECT_TRUE(child->IsEmpty());
+    child.Reset();
+    auto restarted = CreateStore(MakeContext(/*lowerKey*/ 0, /*upperKey*/ 50));
+    EXPECT_TRUE(restarted->IsEmpty());
+    EXPECT_TRUE(Iterate(restarted, /*watermark*/ 3000).empty());
+}
+
+TEST_F(TPagedTimerStoreTest, ReplayedColdTimerCountDoesNotPreventProgress)
+{
+    SeedFamily(/*familyId*/ 1, /*lowerKey*/ 0, /*upperKey*/ 100, /*pages*/ 2, /*perPage*/ PageSize);
+    auto parent = CreateStore(MakeContext(), /*maxRowsPerBatch*/ 8);
+    ASSERT_EQ(parent->GetInMemoryCount(), PageSize);
+    auto timer = MakeTimer(
+        Format("seed-1-%v", PageSize + 3),
+        /*key*/ 5,
+        /*trigger*/ PageSize + 3,
+        /*system*/ PageSize + 4,
+        /*event*/ PageSize + 4);
+    i64 lookups = Tables_->GetLookupCount();
+    EXPECT_TRUE(Iterate(parent, /*watermark*/ 0, {timer, MakeTimer("right", /*key*/ 60, /*trigger*/ PageSize + 4)}).empty());
+    EXPECT_EQ(Tables_->GetLookupCount(), lookups);
+    ASSERT_EQ(Tables_->GetRowCount(), 2 * PageSize + 1);
+    parent.Reset();
+
+    auto left = CreateStore(MakeContext(/*lowerKey*/ 0, /*upperKey*/ 50));
+    auto right = CreateStore(MakeContext(/*lowerKey*/ 50, /*upperKey*/ 100));
+    EXPECT_EQ(FireAll(left), 2 * PageSize);
+    EXPECT_EQ(FireAll(right), 1);
+    EXPECT_TRUE(left->IsEmpty());
+    EXPECT_TRUE(right->IsEmpty());
+    EXPECT_EQ(Tables_->GetRowCount(), 0);
+    WaitFor(Catalogue_->Synchronize())
+        .ThrowOnError();
+    Catalogue_->CollectEmptyPages();
+    Catalogue_->CollectEmptyPages();
+    auto pages = LoadPages();
+    ASSERT_FALSE(pages.empty());
+    EXPECT_EQ(pages.back().Count, 1);
+
+    left.Reset();
+    right.Reset();
+    auto restarted = CreateStore(MakeContext(/*lowerKey*/ 0, /*upperKey*/ 50));
+    EXPECT_TRUE(restarted->IsEmpty());
+    EXPECT_TRUE(Iterate(restarted, /*watermark*/ 1000).empty());
+}
+
 TEST_F(TPagedTimerStoreTest, OnceSharedPageIsNotAdoptedAgain)
 {
     auto page = MakePage(7, 0, 100);
