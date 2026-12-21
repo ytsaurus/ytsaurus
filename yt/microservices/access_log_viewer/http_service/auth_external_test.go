@@ -15,6 +15,7 @@ import (
 	"go.ytsaurus.tech/yt/go/guid"
 	"go.ytsaurus.tech/yt/go/yt"
 	"go.ytsaurus.tech/yt/go/yterrors"
+	bacclient "go.ytsaurus.tech/yt/microservices/bulk_acl_checker/client_go"
 )
 
 func TestExportStatusAuthenticationOnSourceCluster(t *testing.T) {
@@ -101,4 +102,10 @@ func TestExportStatusAuthenticationOnSourceCluster(t *testing.T) {
 			}
 		})
 	}
+}
+
+func newTestBulkACLCheckerClient(t *testing.T, baseURL string) *bacclient.Client {
+	client, err := bacclient.NewClient(&bacclient.Config{BaseURL: baseURL}, logger)
+	require.NoError(t, err)
+	return client
 }

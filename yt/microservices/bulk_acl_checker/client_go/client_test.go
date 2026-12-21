@@ -97,3 +97,37 @@ func TestGetUserACLTree(t *testing.T) {
 		})
 	}
 }
+
+func TestGetUserACLTreeResponseSizeLimit(t *testing.T) {
+	body := `{"path":"/","acl_snapshot_id":"1-2","acl_tree":{}}`
+	for _, tt := range []struct {
+		name            string
+		maxResponseSize int64
+		errorContains   string
+	}{
+		{name: "response at the limit", maxResponseSize: int64(len(body)), errorContains: ""},
+		{name: "response over the limit", maxResponseSize: int64(len(body)) - 1, errorContains: "the response of Bulk ACL Checker exceeds the size limit"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			defer server.Close()
+			client := &Client{c: &Config{BaseURL: server.URL}}
+
+			response, err := client.GetUserACLTree(context.Background(), &UserACLTreeRequest{
+				Cluster:         "ytserver",
+				Path:            "/",
+				Username:        "alice",
+				MaxResponseSize: tt.maxResponseSize,
+			})
+
+			if tt.errorContains == "" {
+				require.NoError(t, err)
+				require.Equal(t, "1-2", response.ACLSnapshotID)
+				return
+			}
+			require.ErrorContains(t, err, tt.errorContains)
+		})
+	}
+}

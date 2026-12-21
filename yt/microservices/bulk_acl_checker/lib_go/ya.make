@@ -5,6 +5,8 @@ SRCS(
     data_model.go
 )
 
+GO_TEST_SRCS(acl_tree_test.go)
+
 IF (OPENSOURCE)
     SRCS(
         data_model_external.go
@@ -16,3 +18,5 @@ ELSE()
 ENDIF()
 
 END()
+
+RECURSE(gotest)

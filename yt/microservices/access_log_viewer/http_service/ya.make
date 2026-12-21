@@ -4,6 +4,7 @@ SRCS(
     main.go
     args.go
     data_model.go
+    export_access.go
     export_mapper.go
     export_output.go
     export_request.go
@@ -13,6 +14,7 @@ SRCS(
 )
 
 GO_TEST_SRCS(
+    export_access_test.go
     export_test.go
     main_test.go
 )

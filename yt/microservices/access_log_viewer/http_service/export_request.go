@@ -63,6 +63,12 @@ type ExportAccessLogResponse struct {
 	Path          string `json:"path"`
 	Begin         int64  `json:"begin"`
 	End           int64  `json:"end"`
+	// Set when the export is authorized by the ACL tree from Bulk ACL Checker.
+	Strict *bool `json:"strict,omitempty"`
+	// Set when the export is authorized by the ACL tree from Bulk ACL Checker.
+	ACLSnapshotID string `json:"acl_snapshot_id,omitempty"`
+	// Set only in the response that starts an export authorized by the ACL tree from Bulk ACL Checker.
+	AccessTransitions *AccessTransitions `json:"access_transitions,omitempty"`
 }
 
 type ExportJobCounters struct {

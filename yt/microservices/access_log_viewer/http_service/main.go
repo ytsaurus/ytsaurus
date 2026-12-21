@@ -559,15 +559,19 @@ func RunServer(cmd *cobra.Command, args []string) {
 	var exporter *AccessLogExporter
 	if exportOperationCluster != "" {
 		operationClusterClient := ytmsvc.Must(newYTClient(exportOperationCluster, ytTokenEnvVariable, logger, exportClientTimeout))
+		bulkACLCheckerClient := ytmsvc.Must(newBulkACLCheckerClient(cmd, authorizerConfig))
 		exporter = ytmsvc.Must(NewAccessLogExporter(AccessLogExporterConfig{
-			OperationCluster:   exportOperationCluster,
-			SnapshotRoot:       ypath.Path(snapshotRoot),
-			LogsTimezone:       logsTimezone,
-			TokenEnvVariable:   ytTokenEnvVariable,
-			DefaultPool:        ytmsvc.Must(cmd.Flags().GetString("export-default-pool")),
-			PoolTree:           ytmsvc.Must(cmd.Flags().GetString("export-pool-tree")),
-			MaxInputTableCount: ytmsvc.Must(cmd.Flags().GetInt("export-max-input-tables")),
-		}, operationClusterClient, authorizer, logger))
+			OperationCluster:           exportOperationCluster,
+			SnapshotRoot:               ypath.Path(snapshotRoot),
+			LogsTimezone:               logsTimezone,
+			TokenEnvVariable:           ytTokenEnvVariable,
+			DefaultPool:                ytmsvc.Must(cmd.Flags().GetString("export-default-pool")),
+			PoolTree:                   ytmsvc.Must(cmd.Flags().GetString("export-pool-tree")),
+			MaxInputTableCount:         ytmsvc.Must(cmd.Flags().GetInt("export-max-input-tables")),
+			MaxAccessTransitions:       ytmsvc.Must(cmd.Flags().GetInt64("export-max-access-transitions")),
+			MaxACLTreeSize:             ytmsvc.Must(cmd.Flags().GetInt64("export-max-acl-tree-size")),
+			MaxStartsInProgressPerUser: ytmsvc.Must(cmd.Flags().GetInt("export-max-starts-in-progress-per-user")),
+		}, operationClusterClient, authorizer, bulkACLCheckerClient, logger))
 	}
 	go UpdateClusters(ctx, chytCluster, chytAlias, snapshotRoot, ytTokenEnvVariable, logsTimezone, ytClient, exporter, cmd)
 
