@@ -79,6 +79,7 @@ ISchemalessMultiChunkWriterPtr CreateMemoryMultiChunkWriter(
     config->Postprocess();
     auto options = New<TTableWriterOptions>();
     options->TableSchema = schema;
+    options->ValidateUniqueKeys = schema->IsUniqueKeys();
     options->EvaluateComputedColumns = false;
     options->EnableSkynetSharing = false;
     options->ComputeDigest = false;
