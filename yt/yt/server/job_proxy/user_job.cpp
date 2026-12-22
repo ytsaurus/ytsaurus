@@ -390,6 +390,10 @@ public:
                 FinalizeJobIO();
             }
 
+            if (UserJobEnvironment_) {
+                UserJobEnvironment_->FinalizeStatistics();
+            }
+
             CleanupUserProcesses();
 
             if (BlockIOWatchdogExecutor_) {

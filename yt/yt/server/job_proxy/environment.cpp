@@ -393,15 +393,24 @@ public:
         return Config_->BlockIOWatchdogPeriod;
     }
 
+    void FinalizeStatistics() override
+    {
+        if (auto resourceTracker = ResourceTracker_.Acquire()) {
+            resourceTracker->Finalize();
+        }
+    }
+
     void CleanProcesses() override
     {
-        try {
-            if (auto instance = GetUserJobInstance()) {
+        if (auto instance = GetUserJobInstance()) {
+            FinalizeStatistics();
+
+            try {
                 instance->Stop();
+            } catch (const std::exception& ex) {
+                YT_TLOG_WARNING("Failed to stop user container")
+                    .With(ex);
             }
-        } catch (const std::exception& ex) {
-            YT_TLOG_WARNING("Failed to stop user container")
-                .With(ex);
         }
     }
 
@@ -559,10 +568,16 @@ public:
 
         auto finishedFuture = instance->Wait();
 
-        Instance_.Store(instance);
+        // Publish the resource tracker before the instance so any cleanup
+        // that observes the instance is guaranteed to observe its tracker.
+        ResourceTracker_.Store(New<TPortoResourceTracker>(
+            instance,
+            ResourceUsageUpdatePeriod,
+            /*isDeltaTracker*/ false,
+            /*isForceUpdate*/ false,
+            ContainerStatFields));
 
-        // Now instance is finally created and we can instantiate resource tracker.
-        ResourceTracker_.Store(New<TPortoResourceTracker>(instance, ResourceUsageUpdatePeriod));
+        Instance_.Store(std::move(instance));
         return finishedFuture;
     }
 
@@ -793,7 +808,12 @@ public:
         : Config_(std::move(config))
         , PortoExecutor_(CreatePortoExecutor(Config_->PortoExecutor, "environ"))
         , Self_(GetSelfPortoInstance(PortoExecutor_))
-        , ResourceTracker_(New<TPortoResourceTracker>(Self_, ResourceUsageUpdatePeriod))
+        , ResourceTracker_(New<TPortoResourceTracker>(
+            Self_,
+            ResourceUsageUpdatePeriod,
+            /*isDeltaTracker*/ false,
+            /*isForceUpdate*/ false,
+            ContainerStatFields))
         , SlotContainerName_(*Self_->GetParentName())
         , Invoker_(std::move(invoker))
         , SidecarOptions_(std::move(sidecarOptions))
@@ -992,6 +1012,9 @@ public:
     {
         return {};
     }
+
+    void FinalizeStatistics() override
+    { }
 
     void CleanProcesses() override
     {
@@ -1269,6 +1292,9 @@ public:
     {
         return {};
     }
+
+    void FinalizeStatistics() override
+    { }
 
     void CleanProcesses() override
     {

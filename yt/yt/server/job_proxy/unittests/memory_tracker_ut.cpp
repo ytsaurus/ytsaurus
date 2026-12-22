@@ -31,6 +31,7 @@ public:
     MOCK_METHOD(std::optional<TDuration>, GetBlockIOWatchdogPeriod, (), (const, override));
     MOCK_METHOD(TErrorOr<std::optional<TJobEnvironmentMemoryStatistics>>, GetMemoryStatistics, (), (const, override));
     MOCK_METHOD(TErrorOr<std::optional<TJobEnvironmentNetworkStatistics>>, GetNetworkStatistics, (), (const, override));
+    MOCK_METHOD(void, FinalizeStatistics, (), (override));
     MOCK_METHOD(void, CleanProcesses, (), (override));
     MOCK_METHOD(void, SetIOThrottle, (i64), (override));
     MOCK_METHOD(
