@@ -59,7 +59,14 @@ type Options struct {
 	// Resources contains companion-hosted resources by the alias the
 	// computation reads them under via Runtime.GetResource.
 	Resources map[string]flow.Resource
+
+	// SwiftMap accepts only message inputs and forbids setting timers. Each output group needs
+	// a parent. Set allow_batching_with_relaxed_guarantees to allow multiple parents.
+	SwiftMap bool
 }
+
+// allowBatchingParameter is the swift-map hosting parameter permitting multi-parent output groups.
+const allowBatchingParameter = "allow_batching_with_relaxed_guarantees"
 
 // Harness runs one computation and preserves state between batches.
 type Harness struct {
@@ -74,6 +81,9 @@ type Harness struct {
 	externalTimestamps map[string]flow.StateTimestamp
 	joinedTimestamps   map[string]flow.StateTimestamp
 	resources          map[string]flow.Resource
+
+	swiftMap      bool
+	allowBatching bool
 
 	watermarks       map[string]uint64
 	systemWatermarks map[string]uint64
@@ -107,6 +117,8 @@ func New(tb testing.TB, computation *flow.Computation, opts Options) *Harness {
 		internalStates:     map[string]*stateStore[flow.InternalState]{},
 		externalStates:     map[string]*stateStore[flow.ExternalState]{},
 		joinedStates:       map[string]*stateStore[flow.ExternalState]{},
+		swiftMap:           opts.SwiftMap,
+		allowBatching:      opts.Parameters[allowBatchingParameter] == true,
 	}
 
 	job, err := buildJob(computation.ID(), opts)
@@ -380,6 +392,10 @@ func (h *Harness) ProcessError(inputs ...flow.Input) error {
 func (h *Harness) process(inputs []flow.Input) (*Response, error) {
 	batch := h.batch(inputs)
 
+	if err := h.checkSwiftMapBatch(batch); err != nil {
+		return nil, err
+	}
+
 	runtime := flow.NewRequestRuntime(h.job)
 	runtime.SetResources(h.resources)
 	for _, streamID := range slices.Sorted(maps.Keys(h.watermarks)) {
@@ -397,6 +413,10 @@ func (h *Harness) process(inputs []flow.Input) (*Response, error) {
 		return nil, err
 	}
 
+	if err := h.checkSwiftMapResults(results); err != nil {
+		return nil, err
+	}
+
 	// The wire form is rendered and dropped: it is where a message on an undeclared stream
 	// and an unencodable key are refused.
 	if _, err := flow.ResponseDataToProto(runtime, results); err != nil {
@@ -406,6 +426,41 @@ func (h *Harness) process(inputs []flow.Input) (*Response, error) {
 	h.applyStates(runtime)
 
 	return &Response{tb: h.tb, results: results, runtime: runtime}, nil
+}
+
+// checkSwiftMapBatch mirrors swift-map hosting, which forwards only messages to the computation.
+func (h *Harness) checkSwiftMapBatch(batch flow.Batch) error {
+	if !h.swiftMap {
+		return nil
+	}
+	if len(batch.Timers) > 0 || len(batch.Visits) > 0 {
+		return xerrors.Errorf("swift map hosting delivers only messages to the computation, got %d timers and %d visits",
+			len(batch.Timers), len(batch.Visits))
+	}
+	return nil
+}
+
+// checkSwiftMapResults mirrors the worker-side lineage rules of swift-map hosting.
+func (h *Harness) checkSwiftMapResults(results []flow.OutputGroup) error {
+	if !h.swiftMap {
+		return nil
+	}
+	for _, group := range results {
+		if len(group.Timers) > 0 {
+			return xerrors.New("timers are not supported in a swift map computation")
+		}
+		if len(group.ParentIDs) == 0 {
+			return xerrors.New("swift map hosting requires at least one parent message per output group")
+		}
+		if len(group.ParentIDs) > 1 && !h.allowBatching {
+			return xerrors.Errorf(
+				"output group merges %d parents; a swift map job rejects such output with %q unless the computation parameter %q is set to true",
+				len(group.ParentIDs),
+				"Message should have exactly one parent message (not timer)",
+				allowBatchingParameter)
+		}
+	}
+	return nil
 }
 
 func (h *Harness) batch(inputs []flow.Input) flow.Batch {

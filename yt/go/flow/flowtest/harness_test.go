@@ -335,6 +335,116 @@ func TestHarnessRunsABatchComputationOnce(t *testing.T) {
 	require.Equal(t, []Row{{"word": "batch", "count": int64(2)}}, r.Rows())
 }
 
+func swiftMapHarness(tb testing.TB, parameters map[string]any) *Harness {
+	return New(tb, flow.NewBatchComputation("summer", batchSummer{}), Options{
+		Streams:    map[string]flow.Schema{"words": wordSchema, "counts": countSchema},
+		KeySchema:  wordSchema,
+		Parameters: parameters,
+		SwiftMap:   true,
+	})
+}
+
+func TestHarnessRejectsAMergedGroupUnderSwiftMapHostingWithoutTheFlag(t *testing.T) {
+	h := swiftMapHarness(t, nil)
+	key := h.Key(Row{"word": "hello"})
+
+	err := h.ProcessError(
+		h.KeyedMessage("words", key, Row{"word": "a"}),
+		h.KeyedMessage("words", key, Row{"word": "b"}),
+	)
+
+	require.ErrorContains(t, err, "allow_batching_with_relaxed_guarantees")
+}
+
+func TestHarnessAllowsAMergedGroupWhenBatchingIsAllowed(t *testing.T) {
+	h := swiftMapHarness(t, map[string]any{"allow_batching_with_relaxed_guarantees": true})
+	key := h.Key(Row{"word": "hello"})
+
+	r := h.Process(
+		h.KeyedMessage("words", key, Row{"word": "a"}),
+		h.KeyedMessage("words", key, Row{"word": "b"}),
+	)
+
+	require.Len(t, r.Groups(), 1)
+	require.Equal(t, []Row{{"word": "batch", "count": int64(2)}}, r.Rows())
+}
+
+func TestHarnessAllowsASingleParentGroupUnderSwiftMapHosting(t *testing.T) {
+	h := swiftMapHarness(t, nil)
+	key := h.Key(Row{"word": "hello"})
+
+	r := h.Process(h.KeyedMessage("words", key, Row{"word": "a"}))
+
+	require.Len(t, r.Groups(), 1)
+}
+
+func TestHarnessRejectsTimersUnderSwiftMapHosting(t *testing.T) {
+	h := swiftMapHarness(t, nil)
+
+	err := h.ProcessError(h.Timer(h.Key(Row{"word": "hello"}), 100))
+
+	require.ErrorContains(t, err, "only messages")
+}
+
+type orphanOutput struct{}
+
+func (orphanOutput) OnMessages(_ context.Context, rt flow.Runtime, _ []flow.ExtendedMessage, out flow.OutputCollector) error {
+	b, err := rt.MessageBuilder("counts")
+	if err != nil {
+		return err
+	}
+	msg, err := b.Set("word", "orphan").Finish()
+	if err != nil {
+		return err
+	}
+	out.WithParentIDs().AddMessage(msg)
+	return nil
+}
+
+func TestHarnessRejectsAParentlessGroupUnderSwiftMapHosting(t *testing.T) {
+	h := New(t, flow.NewBatchComputation("orphan", orphanOutput{}), Options{
+		Streams:   map[string]flow.Schema{"words": wordSchema, "counts": countSchema},
+		KeySchema: wordSchema,
+		SwiftMap:  true,
+	})
+
+	err := h.ProcessError(h.Message("words", Row{"word": "hello"}))
+
+	require.ErrorContains(t, err, "at least one parent")
+}
+
+type timerEmitter struct{}
+
+func (timerEmitter) OnMessage(context.Context, flow.Runtime, flow.ExtendedMessage, flow.OutputCollector) error {
+	return nil
+}
+
+func (timerEmitter) OnTimer(_ context.Context, rt flow.Runtime, _ flow.Timer, out flow.OutputCollector) error {
+	b, err := rt.MessageBuilder("counts")
+	if err != nil {
+		return err
+	}
+	msg, err := b.Set("word", "tick").Finish()
+	if err != nil {
+		return err
+	}
+	out.AddMessage(msg)
+	return nil
+}
+
+func TestHarnessExemptsTimerParentGroupsOutsideSwiftMapHosting(t *testing.T) {
+	h := New(t, flow.NewRowComputation("ticker", timerEmitter{}), Options{
+		Streams:   map[string]flow.Schema{"words": wordSchema, "counts": countSchema},
+		KeySchema: wordSchema,
+	})
+	timer := h.Timer(h.Key(Row{"word": "hello"}), 100)
+
+	r := h.Process(timer)
+
+	require.Len(t, r.Groups(), 1)
+	require.Equal(t, []string{timer.ID}, r.Groups()[0].ParentIDs)
+}
+
 type filter struct {
 	keep string
 }
