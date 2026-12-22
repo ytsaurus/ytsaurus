@@ -557,6 +557,7 @@ struct TStrategyTreeConfig
     bool UseBelowPromisedGuaranteeShareStatus;
 
     bool EnableStepFunctionForGangOperations;
+    bool EnableDiscreteFairShareRedistribution;
     //! Hard gate: turns FIFO children reordering off tree-wide no matter what the pools ask for.
     bool EnableFifoChildrenReorderingForGuaranteeUtilization;
     bool EnableImprovedFairShareByFitFactorComputation;

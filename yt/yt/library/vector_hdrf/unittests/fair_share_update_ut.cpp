@@ -1,4 +1,4 @@
-#include <yt/yt/library/vector_hdrf/unittests/mock/fair_share_update_mock.h>
+#include "fair_share_update_test.h"
 
 #include <yt/yt/library/vector_hdrf/private.h>
 
@@ -9,6 +9,9 @@
 #include <library/cpp/resource/resource.h>
 
 #include <util/stream/file.h>
+
+#include <array>
+#include <initializer_list>
 
 namespace NYT::NVectorHdrf {
 
@@ -21,223 +24,6 @@ TYsonString ReadTestData(TStringBuf fileName)
 {
     return TYsonString(NResource::Find(TString("/data/") + fileName));
 }
-
-////////////////////////////////////////////////////////////////////////////////
-
-//! The share of a whole cluster, so that a share of |ratio| in every meaningful component is |Unit * ratio|.
-const TResourceVector Unit = {1.0, 1.0, 0.0, 1.0, 0.0};
-
-////////////////////////////////////////////////////////////////////////////////
-
-class TFairShareUpdateTest
-    : public testing::Test
-{
-protected:
-    TRootElementMockPtr CreateRootElement()
-    {
-        return New<TRootElementMock>();
-    }
-
-    TPoolElementMockPtr CreateSimplePool(
-        std::string id,
-        std::optional<double> strongGuaranteeCpu = std::nullopt,
-        double weight = 1.0)
-    {
-        auto strongGuaranteeResourcesConfig = New<TTestJobResourcesConfig>();
-        strongGuaranteeResourcesConfig->Cpu = strongGuaranteeCpu;
-
-        auto pool = New<TPoolElementMock>(std::move(id));
-        pool->SetStrongGuaranteeResourcesConfig(strongGuaranteeResourcesConfig);
-        pool->SetWeight(weight);
-        return pool;
-    }
-
-    TPoolElementMockPtr CreateGpuPool(
-        std::string id,
-        int strongGuaranteeGpu,
-        std::optional<double> strongGuaranteeCpu = std::nullopt)
-    {
-        auto pool = New<TPoolElementMock>(std::move(id));
-        auto config = New<TTestJobResourcesConfig>();
-        config->Cpu = strongGuaranteeCpu;
-        config->Gpu = strongGuaranteeGpu;
-        pool->SetStrongGuaranteeResourcesConfig(config);
-        return pool;
-    }
-
-    TPoolElementMockPtr CreateIntegralPool(
-        std::string id,
-        EIntegralGuaranteeType type,
-        double flowCpu,
-        std::optional<double> burstCpu = std::nullopt,
-        std::optional<double> strongGuaranteeCpu = std::nullopt,
-        double weight = 1.0)
-    {
-        auto strongGuaranteeResourcesConfig = New<TTestJobResourcesConfig>();
-        strongGuaranteeResourcesConfig->Cpu = strongGuaranteeCpu;
-
-        auto integralGuaranteesConfig = New<TPoolIntegralGuaranteesConfig>();
-        integralGuaranteesConfig->GuaranteeType = type;
-        integralGuaranteesConfig->ResourceFlow->Cpu = flowCpu;
-        if (burstCpu) {
-            integralGuaranteesConfig->BurstGuaranteeResources->Cpu = *burstCpu;
-        }
-
-        auto pool = New<TPoolElementMock>(std::move(id));
-        pool->SetStrongGuaranteeResourcesConfig(strongGuaranteeResourcesConfig);
-        pool->SetWeight(weight);
-        pool->IntegralGuaranteesConfig() = integralGuaranteesConfig;
-        return pool;
-    }
-
-    TPoolElementMockPtr CreateBurstPool(
-        std::string id,
-        double flowCpu,
-        double burstCpu,
-        std::optional<double> strongGuaranteeCpu = std::nullopt,
-        double weight = 1.0)
-    {
-        return CreateIntegralPool(
-            std::move(id),
-            EIntegralGuaranteeType::Burst,
-            flowCpu,
-            burstCpu,
-            strongGuaranteeCpu,
-            weight);
-    }
-
-    TPoolElementMockPtr CreateRelaxedPool(
-        std::string id,
-        double flowCpu,
-        std::optional<double> strongGuaranteeCpu = std::nullopt,
-        double weight = 1.0)
-    {
-        return CreateIntegralPool(
-            std::move(id),
-            EIntegralGuaranteeType::Relaxed,
-            flowCpu,
-            /*burstCpu*/ std::nullopt,
-            strongGuaranteeCpu,
-            weight);
-    }
-
-    TOperationElementMockPtr CreateOperation(std::string id)
-    {
-        return New<TOperationElementMock>(id);
-    }
-
-    TOperationElementMockPtr CreateOperation(
-        TCompositeElementMock* parent,
-        const TJobResources& resourceDemand = {},
-        const TJobResources& resourceUsage = {})
-    {
-        auto operation = New<TOperationElementMock>(Format("Operation%v", OperationIndex_++));
-        operation->SetResourceDemand(resourceDemand);
-        operation->SetResourceUsage(resourceUsage);
-        operation->AttachParent(parent);
-        return operation;
-    }
-
-    TOperationElementMockPtr CreateGangOperation(
-        TCompositeElementMock* parent,
-        const TJobResources& resourceDemand = {},
-        const TJobResources& resourceUsage = {})
-    {
-        auto operation = CreateOperation(parent, resourceDemand, resourceUsage);
-        operation->SetGangFlag(true);
-        return operation;
-    }
-
-    TJobResources CreateTotalResourceLimitsWith100CPU()
-    {
-        TJobResources totalResourceLimits;
-        totalResourceLimits.SetUserSlots(100);
-        totalResourceLimits.SetCpu(100);
-        totalResourceLimits.SetMemory(1000_MB);
-        return totalResourceLimits;
-    }
-
-    TResourceVolume GetHugeVolume()
-    {
-        TResourceVolume hugeVolume;
-        hugeVolume.SetCpu(TCpuResource(10000000000L));
-        hugeVolume.SetUserSlots(10000000000);
-        hugeVolume.SetMemory(10000000000_MB);
-        return hugeVolume;
-    }
-
-    TJobResources GetOnePercentOfCluster()
-    {
-        TJobResources onePercentOfCluster;
-        onePercentOfCluster.SetCpu(1);
-        onePercentOfCluster.SetUserSlots(1);
-        onePercentOfCluster.SetMemory(10_MB);
-        return onePercentOfCluster;
-    }
-
-    virtual TTestFairShareUpdateOptions GetOptions()
-    {
-        return TTestFairShareUpdateOptions{};
-    }
-
-    TFairShareUpdateContext DoFairShareUpdate(
-        const TJobResources& totalResourceLimits,
-        const TRootElementMockPtr& rootElement,
-        const TTestFairShareUpdateOptions& testOptions)
-    {
-        ResetFairShareFunctionsRecursively(rootElement.Get());
-
-        TFairShareUpdateContext context(
-            TFairShareUpdateOptions{
-                .MainResource = testOptions.MainResource,
-                .IntegralPoolCapacitySaturationPeriod = TDuration::Days(1),
-                .IntegralSmoothPeriod = TDuration::Minutes(1),
-                .EnableStepFunctionForGangOperations = testOptions.EnableStepFunctionForGangOperations,
-                .EnableFifoChildrenReorderingForGuaranteeUtilization =
-                    testOptions.EnableFifoChildrenReorderingForGuaranteeUtilization,
-                .EnableImprovedFairShareByFitFactorComputation = testOptions.EnableImprovedFairShareByFitFactorComputation,
-                .EnableImprovedFairShareByFitFactorComputationDistributionGap =
-                    testOptions.EnableImprovedFairShareByFitFactorComputationDistributionGap,
-                .EnableFastFifoFairShareByFitFactorComputation =
-                    testOptions.EnableFastFifoFairShareByFitFactorComputation,
-                .EnablePromisedGuaranteeFairShareForLeafPoolsComputation =
-                    testOptions.EnablePromisedGuaranteeFairShareForLeafPoolsComputation,
-            },
-            totalResourceLimits,
-            testOptions.Now,
-            testOptions.PreviousUpdateTime);
-
-        rootElement->PreUpdate(totalResourceLimits);
-
-        TFairShareUpdateExecutor updateExecutor(rootElement, &context);
-        updateExecutor.Run();
-
-        return context;
-    }
-
-    TFairShareUpdateContext DoFairShareUpdate(
-        const TJobResources& totalResourceLimits,
-        const TRootElementMockPtr& rootElement)
-    {
-        return DoFairShareUpdate(totalResourceLimits, rootElement, GetOptions());
-    }
-
-    // TODO(eshcherbin): Remove this method in favour of the previous one.
-    TFairShareUpdateContext DoFairShareUpdate(
-        const TJobResources& totalResourceLimits,
-        const TRootElementMockPtr& rootElement,
-        TInstant now,
-        std::optional<TInstant> previousUpdateTime = std::nullopt)
-    {
-        auto options = GetOptions();
-        options.Now = now;
-        options.PreviousUpdateTime = previousUpdateTime;
-        return DoFairShareUpdate(totalResourceLimits, rootElement, options);
-    }
-
-private:
-    int OperationIndex_ = 0;
-};
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -265,13 +51,6 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Values(true));
 
 ////////////////////////////////////////////////////////////////////////////////
-
-MATCHER_P2(ResourceVectorNear, vec, absError, "") {
-    return TResourceVector::Near(arg, vec, absError);
-}
-
-#define EXPECT_RV_NEAR(vector1, vector2) \
-    EXPECT_THAT(vector2, ResourceVectorNear(vector1, 1e-7))
 
 MATCHER_P2(ResourceVolumeNear, vec, absError, "") {
     bool result = true;
@@ -419,20 +198,20 @@ TEST_P(TFairShareUpdateParametrizedTest, TestFractionalResourceLimits)
 TEST_P(TFairShareUpdateParametrizedTest, TestEmptyTree)
 {
     auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
-
-    // Create a tree with 2 pools
     auto rootElement = CreateRootElement();
     auto poolA = CreateSimplePool("PoolA");
     poolA->AttachParent(rootElement.Get());
     auto poolB = CreateSimplePool("PoolB");
     poolB->AttachParent(rootElement.Get());
-
     DoFairShareUpdate(totalResourceLimits, rootElement);
 
-    // Check the values
-    EXPECT_EQ(TResourceVector::Zero(), rootElement->Attributes().FairShare.Total);
-    EXPECT_EQ(TResourceVector::Zero(), poolA->Attributes().FairShare.Total);
-    EXPECT_EQ(TResourceVector::Zero(), poolB->Attributes().FairShare.Total);
+    for (const auto* element : std::initializer_list<const TElement*>{rootElement.Get(), poolA.Get(), poolB.Get()}) {
+        EXPECT_EQ(TResourceVector::Zero(), element->Attributes().FairShare.StrongGuarantee);
+        EXPECT_EQ(TResourceVector::Zero(), element->Attributes().FairShare.IntegralGuarantee);
+        EXPECT_EQ(TResourceVector::Zero(), element->Attributes().FairShare.WeightProportional);
+        EXPECT_EQ(TResourceVector::Zero(), element->Attributes().FairShare.Total);
+        EXPECT_EQ(std::nullopt, element->Attributes().FairShare.Redistributed);
+    }
 }
 
 TEST_P(TFairShareUpdateParametrizedTest, TestOneLargeOperation)
@@ -837,13 +616,18 @@ TEST_P(TFairShareUpdateParametrizedTest, PromisedGuaranteeFairShareForLeafPools)
     options.EnablePromisedGuaranteeFairShareForLeafPoolsComputation = true;
     DoFairShareUpdate(totalResourceLimits, rootElement, options);
 
+    EXPECT_TRUE(IsLeaf(poolA.Get()));
+    EXPECT_TRUE(IsLeaf(poolB1.Get()));
+    EXPECT_TRUE(IsLeaf(poolC.Get()));
+    EXPECT_FALSE(IsLeaf(poolB.Get()));
+    EXPECT_FALSE(IsLeaf(rootElement.Get()));
+
     const TResourceVector unit = {1.0, 1.0, 0.0, 1.0, 0.0};
     EXPECT_RV_NEAR(TResourceVector(unit * 0.3), poolA->Attributes().PromisedGuaranteeFairShare.Total);
     EXPECT_RV_NEAR(TResourceVector(unit * 0.3), operationA->Attributes().PromisedGuaranteeFairShare.Total);
     EXPECT_RV_NEAR(TResourceVector(unit * 0.1), poolB1->Attributes().PromisedGuaranteeFairShare.Total);
     EXPECT_RV_NEAR(TResourceVector(unit * 0.1), operationB1->Attributes().PromisedGuaranteeFairShare.Total);
 
-    // An empty pool is a leaf.
     EXPECT_RV_NEAR(TResourceVector(unit * 0.0), poolC->Attributes().PromisedGuaranteeFairShare.Total);
 
     EXPECT_RV_NEAR(TResourceVector(unit * 0.0), poolB->Attributes().PromisedGuaranteeFairShare.Total);
@@ -890,7 +674,7 @@ TEST_P(TFairShareUpdateParametrizedTest, PromisedGuaranteeFairShareLeafPoolUnder
     poolA->AttachParent(rootElement.Get());
     poolA1->AttachParent(poolA.Get());
 
-    poolA->SetPromisedGuaranteeFairShareComputationEnabled(true);
+    poolA->SetPromisedGuaranteeFairShareComputationEnabled(/*enabled*/ true);
 
     auto operationA1 = CreateOperation(poolA1.Get(), totalResourceLimits);
 

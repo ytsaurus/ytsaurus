@@ -2037,6 +2037,7 @@ private:
                             .IntegralPoolCapacitySaturationPeriod = config->IntegralGuarantees->PoolCapacitySaturationPeriod,
                             .IntegralSmoothPeriod = config->IntegralGuarantees->SmoothPeriod,
                             .EnableStepFunctionForGangOperations = config->EnableStepFunctionForGangOperations,
+                            .EnableDiscreteFairShareRedistribution = config->EnableDiscreteFairShareRedistribution,
                             .EnableFifoChildrenReorderingForGuaranteeUtilization =
                                 config->EnableFifoChildrenReorderingForGuaranteeUtilization,
                             .EnableImprovedFairShareByFitFactorComputation = config->EnableImprovedFairShareByFitFactorComputation,
@@ -3759,6 +3760,9 @@ private:
             // COMPAT(eshcherbin, YT-24083): Deprecate old *_ratio and *_share terms.
             .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "fair_share_ratio", MaxComponent(attributes.FairShare.Total))
             .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "detailed_fair_share", attributes.FairShare)
+            .DoIf(treeSnapshot->TreeConfig()->EnableDiscreteFairShareRedistribution, [&] (TFluentMap fluent) {
+                fluent.ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "continuous_fair_share", attributes.ContinuousFairShare);
+            })
             .ITEM_DO_IF_SUITABLE_FOR_FILTER(
                 filter,
                 "detailed_dominant_fair_share",

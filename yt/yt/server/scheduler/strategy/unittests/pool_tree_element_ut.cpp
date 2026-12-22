@@ -368,7 +368,12 @@ public:
 
     std::optional<EUnschedulableReason> CheckUnschedulable(const std::optional<std::string>& /*treeId*/) const override
     {
-        return std::nullopt;
+        return UnschedulableReason_;
+    }
+
+    void SetUnschedulableReason(std::optional<EUnschedulableReason> reason)
+    {
+        UnschedulableReason_ = reason;
     }
 
     TInstant GetStartTime() const override
@@ -429,8 +434,12 @@ public:
 
     const std::optional<TBriefVanillaTaskSpecMap>& GetMaybeBriefVanillaTaskSpecs() const override
     {
-        static const std::optional<TBriefVanillaTaskSpecMap> briefVanillaTaskSpecs;
-        return briefVanillaTaskSpecs;
+        return BriefVanillaTaskSpecs_;
+    }
+
+    void SetBriefVanillaTaskSpecs(TBriefVanillaTaskSpecMap briefVanillaTaskSpecs)
+    {
+        BriefVanillaTaskSpecs_ = std::move(briefVanillaTaskSpecs);
     }
 
     TOperationRuntimeParametersPtr GetRuntimeParameters() const override
@@ -464,6 +473,8 @@ private:
     NYson::TYsonString TrimmedAnnotations_;
     TOperationId Id_;
     TSchedulingOperationControllerMockPtr Controller_;
+    std::optional<TBriefVanillaTaskSpecMap> BriefVanillaTaskSpecs_;
+    std::optional<EUnschedulableReason> UnschedulableReason_;
 };
 
 using TOperationStrategyHostMockPtr = TIntrusivePtr<TOperationStrategyHostMock>;
@@ -609,7 +620,8 @@ protected:
     std::pair<TPoolTreeOperationElementPtr, TOperationStrategyHostMockPtr> CreateOperationWithAllocations(
         int allocationCount,
         IStrategyHost* strategyHost,
-        TPoolTreeCompositeElement* parent)
+        TPoolTreeCompositeElement* parent,
+        TStrategyOperationSpecPtr operationSpec = nullptr)
     {
         TJobResourcesWithQuota allocationResources;
         allocationResources.SetUserSlots(1);
@@ -617,8 +629,24 @@ protected:
         allocationResources.SetMemory(10_MB);
 
         auto operationHost = New<TOperationStrategyHostMock>(TJobResourcesWithQuotaList(allocationCount, allocationResources));
-        auto operationElement = CreateTestOperationElement(strategyHost, operationHost, parent);
+        auto operationElement = CreateTestOperationElement(
+            strategyHost,
+            operationHost,
+            parent,
+            /*runtimeParameters*/ nullptr,
+            std::move(operationSpec));
         return {operationElement, operationHost};
+    }
+
+    std::pair<TPoolTreeOperationElementPtr, TOperationStrategyHostMockPtr> CreateGangOperationWithAllocations(
+        int allocationCount,
+        IStrategyHost* strategyHost,
+        TPoolTreeCompositeElement* parent)
+    {
+        auto gangSpec = New<TStrategyOperationSpec>();
+        gangSpec->IsGang = true;
+
+        return CreateOperationWithAllocations(allocationCount, strategyHost, parent, std::move(gangSpec));
     }
 
     TExecNodePtr CreateTestExecNode(const TJobResourcesWithQuota& nodeResources, TBooleanFormulaTags tags = {})
@@ -664,6 +692,16 @@ protected:
         return New<TSchedulerStrategyHostMock>(CreateTestExecNodeList(10, nodeResources));
     }
 
+    TSchedulerStrategyHostMockPtr CreateHostWithSingleNodeAnd10Cpu()
+    {
+        TJobResourcesWithQuota nodeResources;
+        nodeResources.SetUserSlots(10);
+        nodeResources.SetCpu(10);
+        nodeResources.SetMemory(100_MB);
+
+        return New<TSchedulerStrategyHostMock>(CreateTestExecNodeList(/*count*/ 1, nodeResources));
+    }
+
     void IncreaseOperationResourceUsage(const TPoolTreeOperationElementPtr& operationElement, TJobResources resourceUsageDelta)
     {
         operationElement->CommitHierarchicalResourceUsage(resourceUsageDelta, /*precommittedResources*/ {});
@@ -675,7 +713,7 @@ protected:
         TInstant now = TInstant(),
         std::optional<TInstant> previousUpdateTime = std::nullopt)
     {
-        ResetFairShareFunctionsRecursively(rootElement.Get());
+        ResetFairShareUpdateStateRecursively(rootElement.Get());
 
         auto totalResourceLimits = strategyHost->GetResourceLimits(TreeConfig_->NodeTagFilter);
         TFairSharePreUpdateContext preUpdateContext{
@@ -688,6 +726,7 @@ protected:
                 .MainResource = TreeConfig_->MainResource,
                 .IntegralPoolCapacitySaturationPeriod = TreeConfig_->IntegralGuarantees->PoolCapacitySaturationPeriod,
                 .IntegralSmoothPeriod = TreeConfig_->IntegralGuarantees->SmoothPeriod,
+                .EnableDiscreteFairShareRedistribution = TreeConfig_->EnableDiscreteFairShareRedistribution,
             },
             totalResourceLimits,
             now,
@@ -708,14 +747,13 @@ protected:
     }
 
 private:
-    void ResetFairShareFunctionsRecursively(TPoolTreeCompositeElement* compositeElement)
+    void ResetFairShareUpdateStateRecursively(TPoolTreeElement* element)
     {
-        compositeElement->ResetFairShareFunctions();
-        for (const auto& child : compositeElement->EnabledChildren()) {
-            if (auto* childPool = dynamic_cast<TPoolTreeCompositeElement*>(child.Get())) {
-                ResetFairShareFunctionsRecursively(childPool);
-            } else {
-                child->ResetFairShareFunctions();
+        element->ResetFairShareFunctions();
+        element->ResetDiscreteDemand();
+        if (auto* composite = dynamic_cast<TPoolTreeCompositeElement*>(element)) {
+            for (const auto& child : composite->EnabledChildren()) {
+                ResetFairShareUpdateStateRecursively(child.Get());
             }
         }
     }
@@ -1293,7 +1331,7 @@ TEST_F(TPoolTreeElementTest, BelowPromisedGuaranteeShareStatus)
     allocationResources.SetCpu(2);
     allocationResources.SetMemory(10);
 
-    // Total demand is the whole cluster: usage of 2 allocations plus 8 pending allocations.
+    // Total demand is the whole cluster: usage of two allocations plus eight pending allocations.
     auto operation = New<TOperationStrategyHostMock>(TJobResourcesWithQuotaList(8, allocationResources));
     auto operationElement = CreateTestOperationElement(strategyHost.Get(), operation, pool.Get());
     IncreaseOperationResourceUsage(operationElement, allocationResources.ToJobResources() * 2.0);
@@ -1310,7 +1348,6 @@ TEST_F(TPoolTreeElementTest, BelowPromisedGuaranteeShareStatus)
     EXPECT_EQ(ESchedulableStatus::BelowPromisedGuaranteeShare, operationElement->GetStatus());
     EXPECT_EQ(ESchedulableStatus::BelowPromisedGuaranteeShare, pool->GetStatus());
 
-    // Usage above the promised guarantee but below the fair share.
     IncreaseOperationResourceUsage(operationElement, allocationResources.ToJobResources() * 5.0);
     DoFairShareUpdate(strategyHost.Get(), rootElement);
 
@@ -1473,8 +1510,6 @@ TEST_F(TPoolTreeElementTest, SchedulingStatusUsesAdaptiveEpsilon)
 
 TEST_F(TPoolTreeElementTest, BelowFairShareWithoutPromisedGuarantee)
 {
-    // Regression test: an operation with a zero promised guarantee fair share must fall through
-    // to the regular fair share check and never be reported as normal because of the zero bound.
     TJobResourcesWithQuota nodeResources;
     nodeResources.SetUserSlots(10);
     nodeResources.SetCpu(20);
@@ -1543,7 +1578,6 @@ TEST_F(TPoolTreeElementTest, BelowPromisedGuaranteeShareStarvation)
     EXPECT_EQ(firstCheckTime, operationElement->GetBelowPromisedGuaranteeShareSince());
     EXPECT_EQ(EStarvationStatus::Starving, operationElement->GetStarvationStatus());
 
-    // Full recovery resets both timestamps.
     IncreaseOperationResourceUsage(operationElement, allocationResources.ToJobResources() * 8.0);
     auto thirdCheckTime = secondCheckTime + TDuration::Seconds(1);
     DoFairShareUpdate(strategyHost.Get(), rootElement, thirdCheckTime);
@@ -1793,6 +1827,90 @@ TEST_F(TPoolTreeElementTest, TestGetPoolPath)
 
     EXPECT_EQ(poolC->GetFullPath(/*explicitOnly*/ true), "/default/PoolA/PoolB");
     EXPECT_EQ(poolC->GetFullPath(/*explicitOnly*/ false), "/default/PoolA/PoolB/PoolC");
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST_F(TPoolTreeElementTest, DiscreteDemandExport)
+{
+    auto strategyHost = CreateHostWithSingleNodeAnd10Cpu();
+    auto rootElement = CreateTestRootElement(strategyHost.Get());
+    auto [operationElement, operationHost] = CreateOperationWithAllocations(
+        /*allocationCount*/ 1,
+        strategyHost.Get(),
+        rootElement.Get());
+    operationHost->SetBriefVanillaTaskSpecs(TBriefVanillaTaskSpecMap{{"task", TBriefVanillaTaskSpec{.JobCount = 1}}});
+    TreeConfig_->EnableDiscreteFairShareRedistribution = true;
+
+    for (bool considerAsGang : {true, false}) {
+        SCOPED_TRACE(considerAsGang);
+        TreeConfig_->ConsiderSingleAllocationVanillaOperationsAsGang = considerAsGang;
+        DoFairShareUpdate(strategyHost.Get(), rootElement);
+        const auto& discreteDemand = operationElement->DiscreteDemand();
+        ASSERT_EQ(considerAsGang, discreteDemand.has_value());
+
+        if (considerAsGang) {
+            ASSERT_EQ(1, discreteDemand->GetStepCount());
+            EXPECT_EQ(operationElement->Attributes().DemandShare, discreteDemand->GetStep(0).Resources);
+            EXPECT_EQ(0, discreteDemand->GetStep(0).Count);
+        }
+    }
+
+    TreeConfig_->ConsiderSingleAllocationVanillaOperationsAsGang = true;
+    auto runtimeParameters = operationElement->GetRuntimeParameters();
+    runtimeParameters->ResourceLimits->Cpu = 0.5;
+    DoFairShareUpdate(strategyHost.Get(), rootElement);
+    EXPECT_EQ(TCpuResource(1.0), operationElement->ResourceDemand().GetCpu());
+    ASSERT_TRUE(operationElement->DiscreteDemand().has_value());
+    EXPECT_TRUE(operationElement->DiscreteDemand()->IsEmpty());
+    EXPECT_EQ(TResourceVector::Zero(), operationElement->Attributes().FairShare.Total);
+
+    runtimeParameters->ResourceLimits->Cpu.reset();
+    DoFairShareUpdate(strategyHost.Get(), rootElement);
+    ASSERT_TRUE(operationElement->DiscreteDemand().has_value());
+    ASSERT_EQ(1, operationElement->DiscreteDemand()->GetStepCount());
+    EXPECT_EQ(operationElement->Attributes().DemandShare, operationElement->Attributes().FairShare.Total);
+
+    TreeConfig_->EnableDiscreteFairShareRedistribution = false;
+    DoFairShareUpdate(strategyHost.Get(), rootElement);
+    EXPECT_FALSE(operationElement->DiscreteDemand().has_value());
+}
+
+TEST_F(TPoolTreeElementTest, DiscreteDemandForGangWithoutPendingAllocations)
+{
+    auto strategyHost = CreateHostWithSingleNodeAnd10Cpu();
+
+    TreeConfig_->EnableDiscreteFairShareRedistribution = true;
+
+    auto rootElement = CreateTestRootElement(strategyHost.Get());
+
+    auto [operationElement, operationHost] = CreateGangOperationWithAllocations(
+        /*allocationCount*/ 0,
+        strategyHost.Get(),
+        rootElement.Get());
+    operationHost->SetUnschedulableReason(EUnschedulableReason::NoPendingAllocations);
+
+    DoFairShareUpdate(strategyHost.Get(), rootElement);
+    ASSERT_EQ(TJobResources(), operationElement->ResourceDemand());
+    ASSERT_TRUE(operationElement->DiscreteDemand().has_value());
+    EXPECT_TRUE(operationElement->DiscreteDemand()->IsEmpty());
+    EXPECT_EQ(TResourceVector::Zero(), operationElement->Attributes().FairShare.Total);
+
+    TJobResources heldResources;
+    heldResources.SetUserSlots(3);
+    heldResources.SetCpu(3);
+    heldResources.SetMemory(30_MB);
+    IncreaseOperationResourceUsage(operationElement, heldResources);
+
+    DoFairShareUpdate(strategyHost.Get(), rootElement);
+    ASSERT_EQ(heldResources, operationElement->ResourceDemand());
+
+    const auto& discreteDemand = operationElement->DiscreteDemand();
+    ASSERT_TRUE(discreteDemand.has_value());
+    ASSERT_EQ(1, discreteDemand->GetStepCount());
+    const auto& step = discreteDemand->GetStep(0);
+    EXPECT_EQ(operationElement->Attributes().DemandShare, step.Resources);
+    EXPECT_EQ(0, step.Count);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -904,7 +904,9 @@ public:
 
     //! Fair share update methods that implements NVectorHdrf::TOperationElement interface.
     TResourceVector GetBestAllocationShare() const override;
+    TInstant GetOperationStartTime() const override;
     bool IsGangLike() const override;
+    std::optional<std::vector<NVectorHdrf::TDiscreteDemandStep>> GetDiscreteDemandSteps() const override;
 
     //! Post fair share update methods.
     std::optional<TInstant> GetStarvingSince() const;

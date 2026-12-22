@@ -38,6 +38,7 @@ using namespace NProfiling;
 using namespace NControllerAgent;
 
 using NProfiling::CpuDurationToDuration;
+using NVectorHdrf::TDiscreteDemandStep;
 using NVectorHdrf::ToJobResources;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -203,6 +204,9 @@ NLogging::TLoggingTagList TPoolTreeElement::GetLoggingTags(const TPoolTreeSnapsh
     NConcurrency::TForbidContextSwitchGuard guard;
 
     auto tags = BuildLoggingTags();
+    if (TreeConfig_->EnableDiscreteFairShareRedistribution) {
+        tags.AddFormat("ContinuousFairShare", "%.6g", Attributes_.ContinuousFairShare);
+    }
     tags.Add(TreeElementHost_->BuildElementLoggingTags(treeSnapshot, this));
 
     return tags;
@@ -523,6 +527,8 @@ ESchedulableStatus TPoolTreeElement::GetStatusImpl(double tolerance) const
     // (element not covered by the promised guarantee computation) must fall through to the regular
     // fair share check below. The clamp by the fair share keeps the invariant that
     // BelowPromisedGuaranteeShare implies being below the fair share as well.
+    // TODO(yaishenka, YT-30981): Decide how to track a gang's shortfall when its promised share stays
+    // positive but discrete redistribution repeatedly leaves it with zero fair share.
     if (TreeConfig_->UseBelowPromisedGuaranteeShareStatus) {
         auto adjustedPromisedGuaranteeBound = TResourceVector::Min(
             TResourceVector::Min(Attributes_.PromisedGuaranteeFairShare.Total, Attributes_.FairShare.Total) * tolerance,
@@ -552,8 +558,6 @@ void TPoolTreeElement::CheckForStarvationImpl(
         &PersistentAttributes_.BelowFairShareWithoutToleranceSince,
         &PersistentAttributes_.BelowPromisedGuaranteeShareWithoutToleranceSince);
 
-    // Any non-normal status implies that the element is below its fair share,
-    // so BelowPromisedGuaranteeShare drives the same starvation escalation as BelowFairShare.
     auto status = GetStatus();
     UpdateBelowStatusSinceTimestamps(
         status,
@@ -2311,10 +2315,29 @@ TResourceVector TPoolTreeOperationElement::GetBestAllocationShare() const
     return PersistentAttributes_.BestAllocationShare;
 }
 
+TInstant TPoolTreeOperationElement::GetOperationStartTime() const
+{
+    return GetStartTime();
+}
+
 bool TPoolTreeOperationElement::IsGangLike() const
 {
     return IsGang() ||
         (IsSingleAllocationVanillaOperation() && TreeConfig_->ConsiderSingleAllocationVanillaOperationsAsGang);
+}
+
+std::optional<std::vector<TDiscreteDemandStep>> TPoolTreeOperationElement::GetDiscreteDemandSteps() const
+{
+    if (!IsGangLike()) {
+        return std::nullopt;
+    }
+
+    return std::vector<TDiscreteDemandStep>{
+        {
+            .Resources = ResourceDemand_,
+            .Count = 1,
+        },
+    };
 }
 
 bool TPoolTreeOperationElement::IsGang() const
