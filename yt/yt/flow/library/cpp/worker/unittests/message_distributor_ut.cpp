@@ -14,6 +14,9 @@
 #include <yt/yt/flow/library/cpp/common/stream_spec_storage_state.h>
 
 #include <yt/yt/flow/library/cpp/common/worker/message_id_batch.h>
+#include <yt/yt/flow/library/cpp/common/worker/message_service_proxy.h>
+
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <util/string/join.h>
 
@@ -37,6 +40,7 @@
 
 #include <array>
 #include <atomic>
+#include <limits>
 
 namespace NYT::NFlow::NWorker {
 
@@ -48,6 +52,37 @@ public:
     static IInvokerPtr GetInvoker(const TMessageDistributorPtr& distributor)
     {
         return distributor->SerializedInvoker_;
+    }
+
+    static TSharedRange<TStreamId> GetInputStreamOrder(const TWorkerConnectionPtr& connection, TJobId jobId)
+    {
+        return NConcurrency::WaitFor(BIND([connection, jobId] {
+            return GetOrCrash(connection->JobStates_, jobId).InputStreamOrder;
+        }).AsyncVia(connection->SerializedInvoker_)
+                .Run())
+            .ValueOrThrow();
+    }
+
+    static bool TryDecodeGrants(const TWorkerConnectionPtr& connection, TRange<TSharedRef> attachments)
+    {
+        return connection->TryDecodeGrants(attachments);
+    }
+
+    static void SetAcceptedTask(const TWorkerConnectionPtr& connection, TGuid connectionId, TRoutedTask task)
+    {
+        connection->ConnectionId_ = connectionId;
+        auto& job = connection->JobStates_[task.DestinationJobId];
+        const auto& message = task.Task.Message;
+        EmplaceOrCrash(job.MessageIdToTaskInfo, message->MessageId, std::pair{message->StreamId, task.Task.GetKey()});
+        InsertOrCrash(job.AcceptedTasks[message->StreamId], std::move(task));
+    }
+
+    static void DoRequest(const TWorkerConnectionPtr& connection)
+    {
+        NConcurrency::WaitFor(BIND(&TWorkerConnection::DoRequest, connection)
+                .AsyncVia(connection->SerializedInvoker_)
+                .Run())
+            .ThrowOnError();
     }
 
     static void AddWorkerConnection(
@@ -169,11 +204,11 @@ TRoutedTask MakeRoutedTask(TTaskParameters parameters, TTaskKey key = {})
     return TRoutedTask{.Task = {.Id = key.TaskId, .AlignmentTimestamp = key.AlignmentTimestamp, .Message = New<TOutputMessage>(std::move(message), MakeStreamSpecStorage(parameters.Stream, schema))}};
 }
 
-void SendTask(const TWorkerConnectionPtr& connection, TRoutedTask task)
+void SendTask(const TWorkerConnectionPtr& connection, const TJobDirectorySnapshotPtr& snapshot, TRoutedTask task)
 {
     std::deque<TRoutedTask> tasks;
     tasks.push_back(std::move(task));
-    connection->Send(std::move(tasks));
+    connection->Send(std::move(tasks), snapshot);
 }
 
 NTableClient::TTableSchemaPtr GetTestSchema()
@@ -205,10 +240,12 @@ TRoutedTask MakeTestTask(TStringBuf messageId, TTaskId taskId, TJobId destinatio
 
 auto MakeQueuedTaskIterateFunction(const TSourceJobTaskQueues& queues)
 {
-    return [&] (auto&& callback) {
+    return [&] (TConnectionGrants* grants, auto&& callback) {
         for (auto& [jobId, jobQueues] : queues) {
-            for (auto& [streamId, tasks] : jobQueues) {
-                callback(jobId, streamId, *tasks);
+            if (auto* job = grants->FindJob(jobId)) {
+                for (auto& [streamId, tasks] : jobQueues) {
+                    callback(jobId, *tasks, job->Find(streamId));
+                }
             }
         }
     };
@@ -266,7 +303,9 @@ public:
         Snapshot_.Store(New<TJobDirectorySnapshot>(
             /*groupBySchemas*/ THashMap<TComputationId, NTableClient::TTableSchemaPtr>{},
             /*converterCache*/ nullptr,
-            /*computations*/ THashMap<TComputationId, TJobDirectorySnapshot::TComputationRouting>{},
+            /*computations*/ THashMap<TComputationId, TJobDirectorySnapshot::TComputationRouting>{
+                {TComputationId(), {.InputStreamOrder = BuildInputStreamOrder({DefaultStreamId})}},
+            },
             /*routableJobs*/ aliveJobs,
             /*aliveJobs*/ aliveJobs,
             /*workers*/ THashSet<std::string>{},
@@ -340,6 +379,10 @@ TEST(TMessageDistributorTest, SnapshotTransitionWaitsForOldJobReturn)
     auto makeSnapshot = [&] (TJobId destinationJobId, const std::string& address) {
         auto range = UniversalKeyRange();
         THashMap<TComputationId, TJobDirectorySnapshot::TComputationRouting> computations;
+        computations[computationId].InputStreamOrder = BuildInputStreamOrder({
+            DefaultStreamId,
+            destinationJobId == oldJobId ? TStreamId("z") : TStreamId("a"),
+        });
         computations[computationId].UpperKeyToRoute.emplace_back(
             range.Upper,
             TMessageRoute(TPartitionId(TGuid(0, 4)), destinationJobId, address, range));
@@ -386,13 +429,15 @@ TEST(TMessageDistributorTest, SnapshotTransitionWaitsForOldJobReturn)
         distributor->DistributeOutputMessages(sourceJobId, std::move(messages));
     };
     enqueueMessage(TMessageId("older"));
-    RunOnRoutingInvoker(distributor, BIND([distributor] {
+    auto replacementSnapshot = makeSnapshot(replacementJobId, replacementAddress);
+    RunOnRoutingInvoker(distributor, BIND([distributor, jobDirectory, replacementSnapshot] {
+        // The directory can advance before the distributor switches routing snapshots.
+        jobDirectory->SetSnapshot(replacementSnapshot);
         EXPECT_TRUE(TMessageDistributorTestPeer::ProcessUnknownTasks(distributor));
     }));
-    WaitFor(BIND([] {
-    }).AsyncVia(oldInvoker)
-            .Run())
-        .ThrowOnError();
+    EXPECT_THAT(
+        TMessageDistributorTestPeer::GetInputStreamOrder(oldConnection, oldJobId).ToVector(),
+        ::testing::ElementsAre(DefaultStreamId, TStreamId("z")));
     WaitFor(oldInvoker->Suspend())
         .ThrowOnError();
     auto resumeGuard = Finally([oldInvoker] {
@@ -401,9 +446,7 @@ TEST(TMessageDistributorTest, SnapshotTransitionWaitsForOldJobReturn)
         }
     });
 
-    auto replacementSnapshot = makeSnapshot(replacementJobId, replacementAddress);
-    RunOnRoutingInvoker(distributor, BIND([distributor, jobDirectory, replacementSnapshot] {
-        jobDirectory->SetSnapshot(replacementSnapshot);
+    RunOnRoutingInvoker(distributor, BIND([distributor, replacementSnapshot] {
         TMessageDistributorTestPeer::PublishSnapshot(distributor, replacementSnapshot);
     }));
     enqueueMessage(TMessageId("newer"));
@@ -425,6 +468,9 @@ TEST(TMessageDistributorTest, SnapshotTransitionWaitsForOldJobReturn)
     RunOnRoutingInvoker(distributor, BIND([distributor] {
         EXPECT_TRUE(TMessageDistributorTestPeer::ProcessUnknownTasks(distributor));
     }));
+    EXPECT_THAT(
+        TMessageDistributorTestPeer::GetInputStreamOrder(replacementConnection, replacementJobId).ToVector(),
+        ::testing::ElementsAre(TStreamId("a"), DefaultStreamId));
     auto futureAfterReturn = replacementConnection->StopJob(replacementJobId);
     WaitFor(futureAfterReturn.AsVoid())
         .ThrowOnError();
@@ -579,15 +625,233 @@ TEST(TMessageDistributorTest, ExponentiallyThinnerBig)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-THashMap<std::pair<TJobId, TStreamId>, i64> MakeUnlimitedNextBatchByteLimit(const TSourceJobTaskQueues& queues)
+class TCompletionService
+    : public NRpc::TServiceBase
 {
-    THashMap<std::pair<TJobId, TStreamId>, i64> inflatedNextBatchByteLimit;
-    for (const auto& [jobId, jobQueues] : queues) {
-        for (const auto& [streamId, tasks] : jobQueues) {
-            inflatedNextBatchByteLimit[std::pair{jobId, streamId}] = 1e9;
-        }
+public:
+    const TGuid ConnectionId = TGuid::Create();
+    const TJobId JobId{TGuid::Create()};
+    const TMessageId MessageId{"M"};
+
+    std::vector<i64> CommittedOffsets;
+
+    explicit TCompletionService(IInvokerPtr invoker)
+        : TServiceBase(std::move(invoker), TMessageServiceProxy::GetDescriptor(), NLogging::TLogger("Test"))
+    {
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(PushMessages));
     }
-    return inflatedNextBatchByteLimit;
+
+private:
+    DECLARE_RPC_SERVICE_METHOD(NProto, PushMessages)
+    {
+        using NYT::ToProto;
+
+        EXPECT_TRUE(request->jobs().empty());
+        EXPECT_TRUE(request->has_committed_offset());
+        EXPECT_EQ(ConnectionId, NYT::FromProto<TGuid>(request->connection_id()));
+        CommittedOffsets.push_back(request->committed_offset());
+
+        ToProto(response->mutable_connection_id(), ConnectionId);
+        response->set_reset(false);
+        response->set_offset(1);
+        if (request->committed_offset() == 0) {
+            auto* processed = response->add_processed_jobs();
+            ToProto(processed->mutable_job_id(), JobId);
+            processed->set_message_count(1);
+            response->Attachments().push_back(SerializeMessageIdBatch({&MessageId}));
+        } else {
+            response->Attachments().push_back({});
+        }
+
+        response->Attachments().push_back(CommittedOffsets.size() == 1
+                ? TSharedRef::FromString(std::string(1, '\0'))
+                : TSharedRef{});
+        context->Reply();
+    }
+};
+
+TEST(TMessageDistributorTest, InvalidGrantsRetryCompletionBeforeCommittingOffset)
+{
+    auto queue = New<TActionQueue>("GrantRetry");
+    auto service = New<TCompletionService>(queue->GetInvoker());
+    auto server = NRpc::CreateLocalServer();
+    server->RegisterService(service);
+    server->Start();
+
+    auto jobDirectory = New<TFixedJobDirectory>(THashSet<TJobId>{service->JobId});
+    auto connection = New<TWorkerConnection>(
+        New<TMessageDistributorState>(jobDirectory),
+        NRpc::CreateLocalChannel(server),
+        /*workerAddress*/ "destination",
+        New<TStreamSpecStorage>(New<TVersionedStreamSpecStorageState>(), /*converterCache*/ nullptr),
+        CreateSerializedInvoker(queue->GetInvoker()),
+        /*poolInvoker*/ queue->GetInvoker(),
+        NProfiling::TSensorsOwner());
+    auto callbackCount = std::make_shared<int>(0);
+    auto task = MakeRoutedTask({.MessageId = service->MessageId}, {DefaultSystemTimestamp, 0});
+    task.DestinationJobId = service->JobId;
+    task.Task.OnDistributed = TOnDistributedCallback::FromCallback([callbackCount] {
+        ++*callbackCount;
+    });
+    TMessageDistributorTestPeer::SetAcceptedTask(connection, service->ConnectionId, std::move(task));
+
+    auto pushAndDrainCallbacks = [&] {
+        TMessageDistributorTestPeer::DoRequest(connection);
+        return WaitFor(BIND([callbackCount] {
+            return *callbackCount;
+        }).AsyncVia(queue->GetInvoker())
+                .Run())
+            .ValueOrThrow();
+    };
+    EXPECT_EQ(0, pushAndDrainCallbacks());
+    EXPECT_EQ(1, pushAndDrainCallbacks());
+    EXPECT_EQ(1, pushAndDrainCallbacks());
+
+    WaitFor(server->Stop())
+        .ThrowOnError();
+    EXPECT_THAT(service->CommittedOffsets, ::testing::ElementsAre(0, 0, 1));
+}
+
+TEST(TMessageDistributorTest, GrantErrorPersistsUntilAllFailedConnectionsRecoverOrClose)
+{
+    auto profiler = CreateSyncStatusProfiler();
+    auto state = New<TMessageDistributorState>(New<TFixedJobDirectory>(THashSet<TJobId>{}), profiler->WithPrefix("/message_distributor"));
+    auto makeConnection = [&] (const std::string& address) {
+        return New<TWorkerConnection>(
+            state,
+            NRpc::CreateNullChannel(address),
+            address,
+            New<TStreamSpecStorage>(/*converterCache*/ nullptr),
+            GetSyncInvoker(),
+            GetSyncInvoker(),
+            NProfiling::TSensorsOwner());
+    };
+    auto first = makeConnection("first");
+    auto second = makeConnection("second");
+
+    EXPECT_TRUE(profiler->GetStatus().Errors.empty());
+    EXPECT_FALSE(TMessageDistributorTestPeer::TryDecodeGrants(first, {}));
+    EXPECT_FALSE(TMessageDistributorTestPeer::TryDecodeGrants(first, {}));
+    EXPECT_TRUE(TMessageDistributorTestPeer::TryDecodeGrants(second, {{}, {}}));
+    EXPECT_TRUE(profiler->GetStatus().Errors.contains("/message_distributor/invalid_grants"));
+
+    EXPECT_FALSE(TMessageDistributorTestPeer::TryDecodeGrants(second, {}));
+    EXPECT_EQ(1u, profiler->GetStatus().Errors.size());
+    EXPECT_TRUE(TMessageDistributorTestPeer::TryDecodeGrants(first, {{}, {}}));
+    EXPECT_FALSE(profiler->GetStatus().Errors.empty());
+    EXPECT_TRUE(TMessageDistributorTestPeer::TryDecodeGrants(second, {{}, {}}));
+    EXPECT_TRUE(profiler->GetStatus().Errors.empty());
+
+    EXPECT_FALSE(TMessageDistributorTestPeer::TryDecodeGrants(first, {}));
+    EXPECT_FALSE(profiler->GetStatus().Errors.empty());
+    first.Reset();
+    EXPECT_TRUE(profiler->GetStatus().Errors.empty());
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TConnectionGrantsTest, StopDuringRequestPreservesFollowingRows)
+{
+    const TJobId stopped(TGuid(0, 1));
+    const TJobId active(TGuid(0, 2));
+    THashSet<TStreamId> streamIds;
+    for (int streamIndex = 0; streamIndex < 131; ++streamIndex) {
+        streamIds.emplace(Format("input-%v", streamIndex));
+    }
+
+    auto order = BuildInputStreamOrder(streamIds);
+    TConnectionGrants grants;
+    grants.AddJob(stopped, BuildInputStreamOrder({DefaultStreamId}));
+    grants.AddJob(active, order);
+    grants.RemoveJob(stopped);
+
+    const std::vector<TStreamGrant> first{{0, 123}};
+    const std::vector<TStreamGrant> second{{130, std::numeric_limits<i64>::max()}};
+    grants.Decode({{}, SerializeConnectionGrants({first, second})});
+
+    EXPECT_EQ(nullptr, grants.FindJob(stopped));
+    auto* job = grants.FindJob(active);
+    ASSERT_NE(nullptr, job);
+    EXPECT_EQ(nullptr, job->Find(TStreamId("input")));
+    auto* limit = job->Find(order[130]);
+    ASSERT_NE(nullptr, limit);
+    EXPECT_EQ(std::numeric_limits<i64>::max(), *limit);
+
+    grants.Clear();
+    grants.AddJob(active, order);
+    grants.Decode({{}, SerializeConnectionGrants({first})});
+    job = grants.FindJob(active);
+    ASSERT_NE(nullptr, job);
+    EXPECT_EQ(0, job->Limits[130]);
+    EXPECT_EQ(123, job->Limits[0]);
+
+    grants.Clear();
+    grants.Decode({{}, {}});
+    EXPECT_TRUE(grants.IsDefinitelyEmpty());
+    EXPECT_EQ(nullptr, grants.FindJob(active));
+}
+
+TEST(TConnectionGrantsTest, MalformedResponseDiscardsAllGrants)
+{
+    using namespace std::string_literals;
+
+    const TJobId first(TGuid(0, 1));
+    const TJobId second(TGuid(0, 2));
+    const auto order = BuildInputStreamOrder({DefaultStreamId, TStreamId("other")});
+    TConnectionGrants grants;
+    auto checkInvalid = [&] (TRange<TSharedRef> attachments) {
+        grants.AddJob(first, order);
+        grants.AddJob(second, order);
+        EXPECT_THROW(grants.Decode(attachments), std::exception);
+        EXPECT_TRUE(grants.IsDefinitelyEmpty());
+        EXPECT_EQ(nullptr, grants.FindJob(first));
+        EXPECT_EQ(nullptr, grants.FindJob(second));
+    };
+    checkInvalid({});
+    checkInvalid({TSharedRef{}});
+    checkInvalid({TSharedRef{}, TSharedRef{}, TSharedRef{}});
+    for (const auto& invalid : {
+            ""s,                                                 // Missing row.
+            "\x03"s,                                             // Too many grants.
+            "\x01\x02\x01"s,                                     // Out-of-range stream.
+            "\x02\x00\x01\x00\x02"s,                             // Duplicate stream.
+            "\x01\x00\x00"s,                                     // Zero limit.
+            "\x00\x00"s,                                         // Trailing byte.
+            "\x80"s,                                             // Truncated count.
+            "\x01\x80"s,                                         // Truncated index.
+            "\x01\x00\x80"s,                                     // Truncated limit.
+            "\x80\x80\x80\x80\x80\x00"s,                         // Six-byte zero.
+            "\x01\x80\x80\x80\x80\x80\x00\x01"s,                 // Six-byte index.
+            "\x01\x80\x80\x80\x80\x10\x01"s,                     // Index exceeds ui32.
+            "\x01\x00\x81\x80\x80\x80\x80\x80\x80\x80\x80\x00"s, // Ten-byte one.
+            "\x01\x00\x80\x80\x80\x80\x80\x80\x80\x80\x80\x01"s, // Limit exceeds i64.
+            "\x01\x00\x80\x80\x80\x80\x80\x80\x80\x80\x80\x02"s, // Limit exceeds ui64.
+         }) {
+        checkInvalid({{}, TSharedRef::FromString("\x01\x00\x01"s + invalid)});
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TConnectionGrants MakeGrants(const TSourceJobTaskQueues& queues, i64 bytes = 1'000'000'000)
+{
+    TConnectionGrants grants;
+    std::vector<std::vector<TStreamGrant>> limits;
+    std::vector<TRange<TStreamGrant>> rows;
+    for (const auto& [jobId, jobQueues] : queues) {
+        THashSet<TStreamId> streamIds;
+        auto& row = limits.emplace_back();
+        for (const auto& [streamId, _] : jobQueues) {
+            streamIds.insert(streamId);
+            row.emplace_back(row.size(), bytes);
+        }
+
+        grants.AddJob(jobId, BuildInputStreamOrder(streamIds));
+        rows.emplace_back(row);
+    }
+
+    grants.Decode({{}, SerializeConnectionGrants(rows)});
+    return grants;
 }
 
 std::vector<std::string> SelectMessageIds(
@@ -596,12 +860,13 @@ std::vector<std::string> SelectMessageIds(
     TInstant now)
 {
     std::vector<std::string> messageIds;
+    auto grants = MakeGrants(queues);
     auto batcher = UnlimitedBatcher;
     SelectTasksToSend(
         MakeQueuedTaskIterateFunction(queues),
         orderingParams,
         now,
-        MakeUnlimitedNextBatchByteLimit(queues),
+        &grants,
         batcher,
         [&] (const TJobId& /*jobId*/, const TRoutedTask& task) {
             messageIds.emplace_back(task.Task.Message->MessageId.Underlying());
@@ -612,10 +877,11 @@ std::vector<std::string> SelectMessageIds(
 TEST(TMessageDistributorTest, SelectTasksToSendTrivialCases)
 {
     {
+        TConnectionGrants grants;
         auto batcher = UnlimitedBatcher;
 
         TSelectedBatch result;
-        auto batchIsFull = SelectTasksToSend(MakeQueuedTaskIterateFunction({}), {}, TInstant::Zero(), {}, batcher, MakeSelectedCallback(result));
+        auto batchIsFull = SelectTasksToSend(MakeQueuedTaskIterateFunction({}), {}, TInstant::Zero(), &grants, batcher, MakeSelectedCallback(result));
         ASSERT_TRUE(result.empty());
         ASSERT_FALSE(batchIsFull);
     }
@@ -625,13 +891,14 @@ TEST(TMessageDistributorTest, SelectTasksToSendTrivialCases)
         const TSourceJobTaskQueues queues = FixStream({
             {TJobId(), {{DefaultStreamId, &tasks}}},
         });
+        auto grants = MakeGrants(queues);
         auto batcher = UnlimitedBatcher;
         TSelectedBatch result;
         auto batchIsFull = SelectTasksToSend(
             MakeQueuedTaskIterateFunction(queues),
             {},
             TInstant::Zero(),
-            MakeUnlimitedNextBatchByteLimit(queues),
+            &grants,
             batcher,
             MakeSelectedCallback(result));
         ASSERT_EQ(result.size(), 1u);
@@ -657,10 +924,11 @@ TEST(TMessageDistributorTest, SelectTasksToSendDuplicate)
     const TSourceJobTaskQueues queues = FixStream({
         {TJobId(), {{DefaultStreamId, &tasks}}},
     });
+    auto grants = MakeGrants(queues);
     auto batcher = UnlimitedBatcher;
     TSelectedBatch result;
     ASSERT_DEATH(
-        SelectTasksToSend(MakeQueuedTaskIterateFunction(queues), {}, TInstant::Zero(), MakeUnlimitedNextBatchByteLimit(queues), batcher, MakeSelectedCallback(result)),
+        SelectTasksToSend(MakeQueuedTaskIterateFunction(queues), {}, TInstant::Zero(), &grants, batcher, MakeSelectedCallback(result)),
         "duplicate");
 #endif
 }
@@ -675,21 +943,76 @@ TEST(TMessageDistributorTest, SelectTasksToSendNextBatchLimit)
     const TSourceJobTaskQueues queues = FixStream({
         {TJobId(), {{DefaultStreamId, &tasks}}},
     });
-    const THashMap<std::pair<TJobId, TStreamId>, i64> inflatedNextBatchByteLimit = {
-        {std::pair{TJobId(), DefaultStreamId}, 37000},
-    };
+    auto grants = MakeGrants(queues, /*bytes*/ 37'000);
     auto batcher = UnlimitedBatcher;
     TSelectedBatch result;
     SelectTasksToSend(
         MakeQueuedTaskIterateFunction(queues),
         {},
         TInstant::Zero(),
-        inflatedNextBatchByteLimit,
+        &grants,
         batcher,
         MakeSelectedCallback(result));
     ASSERT_EQ(tasks.size(), 4u); // Not modified.
     const auto& selectedTasks = result.at(TJobId{}).at(DefaultStreamId);
     ASSERT_EQ(selectedTasks.size(), 3u); // Limited.
+}
+
+TEST(TMessageDistributorTest, SelectTasksToSendSparseLimits)
+{
+    const TJobId missing(TGuid(0, 1));
+    const TJobId blocked(TGuid(0, 2));
+    const TJobId ready(TGuid(0, 3));
+    TRoutedTaskSet noLimit;
+    noLimit.insert(MakeRoutedTask({}, {DefaultSystemTimestamp, 0}));
+    TRoutedTaskSet insufficientLimit;
+    insufficientLimit.insert(MakeRoutedTask({.ColumnSize = 10'000}, {DefaultSystemTimestamp, 1}));
+    insufficientLimit.insert(MakeRoutedTask({}, {DefaultSystemTimestamp, 2}));
+    TRoutedTaskSet exactLimit;
+    exactLimit.insert(MakeRoutedTask({}, {DefaultSystemTimestamp, 3}));
+
+    const TSourceJobTaskQueues queues = {
+        {missing, {{DefaultStreamId, &noLimit}}},
+        {blocked, {{DefaultStreamId, &insufficientLimit}}},
+        {ready, {{DefaultStreamId, &exactLimit}}},
+    };
+    const auto charge = InflatedByteSize(exactLimit.begin()->Task.Message->ByteSize);
+    auto batcher = UnlimitedBatcher;
+    TSelectedBatch result;
+    TConnectionGrants grants;
+    int iterationCount = 0;
+    EXPECT_FALSE(SelectTasksToSend(
+        [&] (TConnectionGrants* table, auto&& callback) {
+            ++iterationCount;
+            MakeQueuedTaskIterateFunction(queues)(table, callback);
+        },
+        /*streamOrderingParams*/ {},
+        TInstant::Zero(),
+        &grants,
+        batcher,
+        MakeSelectedCallback(result)));
+    EXPECT_EQ(0, iterationCount);
+    EXPECT_TRUE(result.empty());
+
+    const TStreamId extra("a");
+    grants.AddJob(ready, BuildInputStreamOrder({DefaultStreamId, extra}));
+    grants.AddJob(blocked, BuildInputStreamOrder({DefaultStreamId}));
+    const std::vector<TStreamGrant> readyLimits{{1, charge}};
+    const std::vector<TStreamGrant> blockedLimits{{0, charge}};
+    grants.Decode({{}, SerializeConnectionGrants({readyLimits, blockedLimits})});
+
+    bool full = SelectTasksToSend(
+        MakeQueuedTaskIterateFunction(queues),
+        /*streamOrderingParams*/ {},
+        TInstant::Zero(),
+        &grants,
+        batcher,
+        MakeSelectedCallback(result));
+
+    EXPECT_FALSE(full);
+    EXPECT_THAT(grants.FindJob(ready)->Limits.ToVector(), ::testing::ElementsAre(0, 0));
+    EXPECT_THAT(grants.FindJob(blocked)->Limits.ToVector(), ::testing::ElementsAre(charge));
+    EXPECT_THAT(result, ::testing::ElementsAre(::testing::Pair(ready, ::testing::ElementsAre(::testing::Pair(DefaultStreamId, ::testing::SizeIs(1))))));
 }
 
 TEST(TMessageDistributorTest, SelectTasksToSendTotalLimit)
@@ -703,13 +1026,14 @@ TEST(TMessageDistributorTest, SelectTasksToSendTotalLimit)
         {TJobId(), {{DefaultStreamId, &tasks}}},
     });
 
+    auto grants = MakeGrants(queues);
     TWorkerConnection::TBatchLimiter batcher(3, 35000);
     TSelectedBatch result;
     auto batchIsFull = SelectTasksToSend(
         MakeQueuedTaskIterateFunction(queues),
         {},
         TInstant::Zero(),
-        MakeUnlimitedNextBatchByteLimit(queues),
+        &grants,
         batcher,
         MakeSelectedCallback(result));
     ASSERT_TRUE(batchIsFull);
@@ -741,6 +1065,7 @@ TEST(TMessageDistributorTest, SelectTasksToSendPriority)
 
     std::vector<std::string> messageIds;
     while (true) {
+        auto grants = MakeGrants(queues);
         TWorkerConnection::TBatchLimiter batcher(1, 35000);
 
         TSelectedBatch result;
@@ -748,7 +1073,7 @@ TEST(TMessageDistributorTest, SelectTasksToSendPriority)
             MakeQueuedTaskIterateFunction(queues),
             {},
             TInstant::Zero(),
-            MakeUnlimitedNextBatchByteLimit(queues),
+            &grants,
             batcher,
             MakeSelectedCallback(result));
         if (result.empty()) {
@@ -844,8 +1169,9 @@ TEST(TMessageDistributorTest, WorkerConnectionLiveDuplicateDies)
         const auto sourceJob = TJobId(TGuid(0, 1));
         const auto destinationJob = TJobId(TGuid(0, 2));
         auto actionQueue = New<TActionQueue>("DistDeathTest");
+        auto jobDirectory = New<TFixedJobDirectory>(THashSet<TJobId>{sourceJob, destinationJob});
         auto connection = New<TWorkerConnection>(
-            New<TMessageDistributorState>(New<TFixedJobDirectory>(THashSet<TJobId>{sourceJob, destinationJob})),
+            New<TMessageDistributorState>(jobDirectory),
             NRpc::CreateNullChannel("destination-worker"),
             /*workerAddress*/ "destination-worker",
             New<TStreamSpecStorage>(/*converterCache*/ nullptr),
@@ -861,8 +1187,8 @@ TEST(TMessageDistributorTest, WorkerConnectionLiveDuplicateDies)
         duplicateTask.DestinationJobId = destinationJob;
         duplicateTask.Task.SourceJobId = sourceJob;
 
-        SendTask(connection, std::move(firstTask));
-        SendTask(connection, std::move(duplicateTask));
+        SendTask(connection, jobDirectory->GetSnapshot(), std::move(firstTask));
+        SendTask(connection, jobDirectory->GetSnapshot(), std::move(duplicateTask));
         WaitFor(connection->StopJob(destinationJob).AsVoid()).ThrowOnError();
     };
 
@@ -924,8 +1250,8 @@ TEST(TMessageDistributorTest, WorkerConnectionDedupAdoptsLiveSuccessor)
         flag->store(true);
     });
 
-    SendTask(connection, std::move(predecessorTask));
-    SendTask(connection, std::move(successorTask));
+    SendTask(connection, jobDirectory->GetSnapshot(), std::move(predecessorTask));
+    SendTask(connection, jobDirectory->GetSnapshot(), std::move(successorTask));
 
     // StopJob runs on the serialized invoker after both DoSend calls and returns the surviving task.
     // AsVoid()/WaitFor blocks for it without copying the move-only result; GetOrCrash then moves it out.
@@ -1114,11 +1440,20 @@ TEST_F(TSourcedPushMessagesTest, AttachesSourcesOfLiveSourceJobs)
 
 TEST_F(TPushMessagesTest, ReceiverBehindSenderDefersUnknownSource)
 {
-    auto deferred = WaitFor(MakeRequest({SourceJobId_, DeadSourceJobId_}, {{"a", 0}, {"b", 1}}, /*sourceLayoutVersion*/ 2)->Invoke())
+    auto request = MakeRequest({SourceJobId_, DeadSourceJobId_}, {{"a", 0}, {"b", 1}}, /*sourceLayoutVersion*/ 2);
+    auto* offer = request->mutable_jobs(0)->add_offers();
+    offer->set_stream_spec_id(ToProto(TStreamSpecId(1)));
+    offer->add_min_order_timestamps(ToProto(DefaultSystemTimestamp));
+    offer->add_inflated_byte_sizes(1024);
+    auto deferred = WaitFor(request->Invoke())
         .ValueOrThrow();
     EXPECT_TRUE(deferred->layout_mismatch());
     EXPECT_THAT(deferred->message_states(), ::testing::Each(ToProto(EMessageDeliveryState::Declined)));
     EXPECT_TRUE(ExtractMessageIds().empty());
+
+    TConnectionGrants grants;
+    grants.AddJob(DestinationJobId_, BuildInputStreamOrder({DefaultStreamId}));
+    EXPECT_EQ(1, grants.Decode(deferred->Attachments()));
 
     // Known sources do not wait for the receiver to catch up.
     auto accepted = WaitFor(MakeRequest({SourceJobId_}, {{"a", 0}}, /*sourceLayoutVersion*/ 2)->Invoke())
@@ -1164,8 +1499,9 @@ TEST_F(TPushMessagesTest, RejectsMalformedSourceMetadata)
 
 TEST_F(TPushMessagesTest, ConnectionSendsLiveTasksOnly)
 {
+    auto jobDirectory = New<TFixedJobDirectory>(THashSet<TJobId>{DestinationJobId_, SourceJobId_});
     auto connection = New<TWorkerConnection>(
-        New<TMessageDistributorState>(New<TFixedJobDirectory>(THashSet<TJobId>{DestinationJobId_, SourceJobId_})),
+        New<TMessageDistributorState>(jobDirectory),
         NRpc::CreateLocalChannel(Server_),
         /*workerAddress*/ "destination-worker",
         StreamSpecStorage_,
@@ -1176,9 +1512,9 @@ TEST_F(TPushMessagesTest, ConnectionSendsLiveTasksOnly)
     dynamicSpec->SendQueueBatchDuration = TDuration::MilliSeconds(10);
     connection->Reconfigure(dynamicSpec);
 
-    SendTask(connection, MakeTestTask("a", 0, DestinationJobId_, SourceJobId_));
-    SendTask(connection, MakeTestTask("b", 1, DestinationJobId_, DeadSourceJobId_));
-    SendTask(connection, MakeTestTask("c", 2, DestinationJobId_, SourceJobId_));
+    SendTask(connection, jobDirectory->GetSnapshot(), MakeTestTask("a", 0, DestinationJobId_, SourceJobId_));
+    SendTask(connection, jobDirectory->GetSnapshot(), MakeTestTask("b", 1, DestinationJobId_, DeadSourceJobId_));
+    SendTask(connection, jobDirectory->GetSnapshot(), MakeTestTask("c", 2, DestinationJobId_, SourceJobId_));
     connection->Start();
 
     std::vector<std::string> received;
@@ -1293,7 +1629,7 @@ protected:
         auto task = MakeTestTask(messageId, taskId, DestinationJobId_, sourceJobId);
         task.Task.OnDistributed = std::move(onDistributed);
         auto inflatedBytes = InflatedByteSize(task.Task.Message->ByteSize);
-        SendTask(Connection_, std::move(task));
+        SendTask(Connection_, JobDirectory_->GetSnapshot(), std::move(task));
         return inflatedBytes;
     }
 
@@ -1306,13 +1642,22 @@ protected:
             response.set_offset(0);
         }
 
-        if (byteLimit > 0) {
-            auto* streamLimit = response.add_stream_limits();
-            ToProto(streamLimit->mutable_stream_id(), DefaultStreamId);
-            ToProto(streamLimit->add_job_ids(), DestinationJobId_);
-            streamLimit->add_inflated_next_batch_byte_limits(byteLimit);
+        if (response.Attachments().empty()) {
+            response.Attachments().push_back({});
         }
 
+        const auto& request = context->Request();
+        std::vector<TRange<TStreamGrant>> rows(request.jobs_size());
+        const TStreamGrant grant{0, byteLimit};
+        if (byteLimit > 0) {
+            for (int index = 0; index < request.jobs_size(); ++index) {
+                if (NYT::FromProto<TJobId>(request.jobs(index).job_id()) == DestinationJobId_) {
+                    rows[index] = TRange<TStreamGrant>(&grant, 1);
+                }
+            }
+        }
+
+        response.Attachments().push_back(SerializeConnectionGrants(rows));
         context->Reply();
     }
 
@@ -1462,7 +1807,7 @@ TEST_F(TSourceJobReplacementTest, LayoutLagSurvivesDestinationMoveAndSuccessfulR
     const auto otherJobId = TJobId(TGuid(0, 4));
     JobDirectory_->PublishSnapshot({PredecessorJobId_, DestinationJobId_, otherJobId}, TVersion(3), TInstant::Zero());
     auto size = Send("a", 1, PredecessorJobId_);
-    SendTask(Connection_, MakeTestTask("b", 2, otherJobId, PredecessorJobId_));
+    SendTask(Connection_, JobDirectory_->GetSnapshot(), MakeTestTask("b", 2, otherJobId, PredecessorJobId_));
     Connection_->Start();
     auto offer = GetRequest(0);
     EXPECT_FALSE(offer->Request().has_source_layout_version());

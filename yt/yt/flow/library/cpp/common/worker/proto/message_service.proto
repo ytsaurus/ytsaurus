@@ -47,14 +47,12 @@ message TReqPushMessages
 
 message TRspPushMessages
 {
-    message TStreamLimit
-    {
-        required string stream_id = 1;
+    reserved 6;
 
-        // Jobs and their limits.
-        repeated NYT.NProto.TGuid job_ids = 2;
-        repeated int64 inflated_next_batch_byte_limits = 3 [packed = true];
-    }
+    // attachments[0] carries processed message IDs. attachments[1] carries one varuint32 count
+    // per request job record followed by that many (varuint32 stream index, varuint64 positive
+    // inflated byte limit) pairs. Stream indices are zero-based in the lexicographically sorted
+    // destination input set. Only the first occurrence of a repeated job carries grants.
 
     message TJobProcessedMessages
     {
@@ -70,7 +68,6 @@ message TRspPushMessages
     repeated int32 message_states = 1 [packed = true];
     optional int64 offset = 2;
     repeated TJobProcessedMessages processed_jobs = 3;
-    repeated TStreamLimit stream_limits = 6;
     required NYT.NProto.TGuid connection_id = 4;
     required bool reset = 5 [default = false];
     // All message records were declined because the receiver has not yet seen the sender's layout;

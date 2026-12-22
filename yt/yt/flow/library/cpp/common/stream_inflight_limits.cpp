@@ -68,6 +68,15 @@ void TStreamLimitUsageState::Update(const TStreamUsage& usage)
     FinishUpdate(usage);
 }
 
+void TStreamLimitUsageState::RepublishIfPeakReset(const TStreamUsage& usage)
+{
+    // A concurrent reset can follow this check. When restoring the peak, advance the
+    // version as well so the manager can detect a publication overlapping a limit raise.
+    if (MaxInflatedInflightBytes_.load(std::memory_order::relaxed) == 0) {
+        Update(usage);
+    }
+}
+
 void TStreamLimitUsageState::BeginUpdate()
 {
     UpdateVersion_.fetch_add(1, std::memory_order::relaxed);

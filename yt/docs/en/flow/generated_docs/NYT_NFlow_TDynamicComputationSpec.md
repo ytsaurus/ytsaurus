@@ -104,3 +104,15 @@ The predicate is evaluated on the message `payload` columns plus the meta-column
 Applies to both `input` and `source` streams. The number of skipped messages is exported via the `input_streams/skipped_by_expression_count` and `source_streams/skipped_by_expression_count` metrics. ||
 |#
 
+
+{% cut "**Additional parameters**" %}
+
+
+#|
+|| `input_stream_limit_idle_timeout` | **Type**: [TDuration](./all_yson_structs#TDuration)
+**Default value**: `10m`
+After this period of inactivity, the receiving job stops reporting the available byte limit for the input stream on that connection. Each nonempty offer from the sender or message accepted by the job resets the timeout. The first message after an idle period may take an extra send cycle. `0` disables the timeout. ||
+|#
+
+
+{% endcut %}

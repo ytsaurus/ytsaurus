@@ -15,8 +15,34 @@
 #include <util/generic/algorithm.h>
 
 #include <algorithm>
+#include <limits>
 
 namespace NYT::NFlow {
+
+////////////////////////////////////////////////////////////////////////////////
+
+TSharedRange<TStreamId> BuildInputStreamOrder(const THashSet<TStreamId>& streamIds)
+{
+    constexpr auto MaxStreamCount = std::numeric_limits<ui32>::max();
+
+    THROW_ERROR_EXCEPTION_IF(streamIds.size() > MaxStreamCount, "Invalid input stream count: expected at most %v, actual %v",
+        /*maximum*/ MaxStreamCount,
+        /*actual*/ streamIds.size());
+
+    std::vector<TStreamId> order(streamIds.begin(), streamIds.end());
+    std::sort(order.begin(), order.end());
+    return MakeSharedRange(std::move(order));
+}
+
+std::optional<ui32> FindInputStreamIndex(TRange<TStreamId> order, const TStreamId& streamId)
+{
+    auto it = std::lower_bound(order.begin(), order.end(), streamId);
+    if (it == order.end() || *it != streamId) {
+        return std::nullopt;
+    }
+
+    return it - order.begin();
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -90,6 +116,13 @@ const TMessageRoute* TJobDirectorySnapshot::FindRouteByKey(const TComputationId&
         return nullptr;
     }
     return &it->second;
+}
+
+TSharedRange<TStreamId> TJobDirectorySnapshot::GetInputStreamOrder(const TComputationId& computationId) const
+{
+    YT_ASSERT_THREAD_AFFINITY_ANY();
+
+    return GetOrCrash(Computations_, computationId).InputStreamOrder;
 }
 
 i64 TJobDirectorySnapshot::GetPartitionCount(const TComputationId& computationId) const
@@ -256,6 +289,10 @@ public:
 
         // Jobs are iterated in unspecified order; sort each computation's routes by upper key for binary search.
         for (auto& [computationId, routing] : computations) {
+            if (const auto* spec = pipelineSpec->Computations.FindPtr(computationId)) {
+                routing.InputStreamOrder = BuildInputStreamOrder((*spec)->InputStreamIds);
+            }
+
             SortBy(routing.UpperKeyToRoute, [] (const auto& entry) -> const auto& {
                 return entry.first;
             });

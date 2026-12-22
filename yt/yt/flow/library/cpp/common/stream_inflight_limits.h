@@ -111,6 +111,9 @@ public:
     //! Cumulative counters must be monotonically non-decreasing across calls
     //! — sum-as-seq relies on that.
     void Update(const TStreamUsage& usage);
+
+    //! Republishes unchanged resident usage if the manager has consumed its peak.
+    void RepublishIfPeakReset(const TStreamUsage& usage);
     TStreamUsage Read() const;
 
     //! Coherent usage and maximum inflated in-flight bytes published by #Update()

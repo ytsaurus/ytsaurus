@@ -1246,6 +1246,9 @@ void TDynamicComputationSpec::Register(TRegistrar registrar)
     registrar.Parameter("stale_input_boost_age", &TThis::StaleInputBoostAge)
         .Default(TDuration::Hours(2));
 
+    registrar.Parameter("input_stream_limit_idle_timeout", &TThis::InputStreamLimitIdleTimeout)
+        .Default(TDuration::Minutes(10));
+
     registrar.Parameter("input_rows_throttler_id", &TThis::InputRowsThrottlerId)
         .Default();
     registrar.Parameter("input_bytes_throttler_id", &TThis::InputBytesThrottlerId)

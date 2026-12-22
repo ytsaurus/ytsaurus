@@ -1,5 +1,6 @@
 #include "message_service.h"
 
+#include "connection_grants.h"
 #include "input_buffer.h"
 #include "input_manager.h"
 
@@ -16,7 +17,6 @@
 #include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
 
 #include <yt/yt/core/concurrency/periodic_executor.h>
-#include <yt/yt/core/misc/finally.h>
 #include <yt/yt/core/rpc/service_detail.h>
 
 #include <yt/yt/build/build.h>
@@ -107,8 +107,12 @@ std::pair<int, bool> ValidateRequest(const NProto::TReqPushMessages& request, co
     bool layoutMismatch = false;
     for (const auto& jobData : request.jobs()) {
         const int messageCount = jobData.message_count();
-        const bool validMessageCount = messageCount >= 0 && messageCount <= std::numeric_limits<int>::max() - totalMessageCount;
-        THROW_ERROR_EXCEPTION_UNLESS(validMessageCount, "Invalid message count in PushMessages")
+        const auto maxMessageCount = std::numeric_limits<int>::max() - totalMessageCount;
+        const bool validMessageCount = messageCount >= 0 && messageCount <= maxMessageCount;
+
+        THROW_ERROR_EXCEPTION_UNLESS(validMessageCount, "Invalid message count in PushMessages: expected [0, %v], actual %v",
+            /*maximum*/ maxMessageCount,
+            /*actual*/ messageCount)
             .With("job_id", FromProto<TJobId>(jobData.job_id()))
             .With("message_count", messageCount)
             .With("previous_message_count", totalMessageCount);
@@ -185,7 +189,9 @@ private:
     //! Message records of one job passed to its input buffer.
     struct TAddedMessages
     {
+        int RequestIndex = 0;
         int GlobalIndex = 0;
+        int Count = 0;
         //! Indexes of the passed records among the job's records; empty if all records are passed.
         std::vector<int> RecordIndexes;
     };
@@ -330,10 +336,33 @@ private:
             response->set_offset(connectionState.LastAckedOffset + reported);
         }
 
-        THashMap<TJobId, IInputBuffer::TConnectionOffer> jobIdToWorkerOffer;
-        for (const auto& jobData : request->jobs()) {
+        struct TJobPush
+        {
+            IInputBuffer::TConnectionOffer Offer;
+            TCompactVector<TAddedMessages, 1> MessageRanges;
+            int ResultIndex = -1;
+            int RequestIndex = -1;
+        };
+
+        // Repeated job records share one offer and grant, but keep their original response slots.
+        THashMap<TJobId, TJobPush> jobPushes;
+        int globalIndex = 0;
+        for (int requestIndex = 0; requestIndex < request->jobs_size(); ++requestIndex) {
+            const auto& jobData = request->jobs(requestIndex);
             const auto jobId = FromProto<TJobId>(jobData.job_id());
-            auto& workerOffer = jobIdToWorkerOffer[jobId];
+            auto& push = jobPushes[jobId];
+            if (push.RequestIndex < 0) {
+                push.RequestIndex = requestIndex;
+            }
+
+            if (!layoutMismatch && jobData.message_count() > 0) {
+                push.MessageRanges.push_back(TAddedMessages{
+                    .RequestIndex = requestIndex,
+                    .GlobalIndex = globalIndex,
+                });
+            }
+
+            globalIndex += jobData.message_count();
             for (const auto& streamOffer : jobData.offers()) {
                 const auto streamId = streamSpecs->GetStreamId(FromProto<TStreamSpecId>(streamOffer.stream_spec_id()));
                 THROW_ERROR_EXCEPTION_UNLESS(IsSorted(streamOffer.min_order_timestamps().begin(), streamOffer.min_order_timestamps().end()), "Buckets of stream offer must be sorted")
@@ -347,7 +376,7 @@ private:
                         .With("offer", NYson::ConvertToYsonString(streamOffer, NYson::EYsonFormat::Text));
                 }
 
-                auto& offer = workerOffer[streamId];
+                auto& offer = push.Offer[streamId];
                 offer.reserve(streamOffer.min_order_timestamps_size());
                 for (const auto& [minOrderTimestamp, inflatedByteSize] : Zip(Reversed(streamOffer.min_order_timestamps()), Reversed(streamOffer.inflated_byte_sizes()))) {
                     offer.emplace_back(FromProto<TSystemTimestamp>(minOrderTimestamp), inflatedByteSize);
@@ -355,191 +384,155 @@ private:
             }
         }
 
-        for (auto& [jobId, workerJobOffer] : jobIdToWorkerOffer) {
-            auto inputBuffer = InputManager_->GetInputBuffer(jobId);
-            if (inputBuffer) {
-                inputBuffer->AddConnectionOffer(connectionId, std::move(workerJobOffer));
+        std::vector<TFuture<IInputBuffer::TPushResult>> futures;
+        futures.reserve(jobPushes.size());
+        {
+            std::deque<TMessage> inboundMessages;
+            if (!layoutMismatch) {
+                const auto& requestAttachments = request->Attachments();
+                inboundMessages = ParseMessageBatch(
+                    requestAttachments.empty() ? TRef() : TRef(requestAttachments[0]),
+                    streamSpecs);
+
+                YT_VERIFY(std::ssize(inboundMessages) == totalMessageCount);
             }
-        }
-
-        // Collect per-job AddMessages futures and await them all at once — saves N-1
-        // fiber yields per RPC vs. one WaitFor per job.
-        std::vector<TFuture<std::vector<EMessageDeliveryState>>> addMessagesFutures;
-        std::vector<TAddedMessages> addedMessages;
-
-        if (!layoutMismatch) {
-            const auto& requestAttachments = request->Attachments();
-            // Messages of all jobs are concatenated in attachments[0], in the order jobs appear in
-            // the request; we walk them in that same order as we walk jobs and their counts.
-            auto inboundMessages = ParseMessageBatch(
-                requestAttachments.empty() ? TRef() : TRef(requestAttachments[0]),
-                streamSpecs);
-
-            addMessagesFutures.reserve(request->jobs_size());
-            addedMessages.reserve(request->jobs_size());
 
             std::vector<char> sourceAlive;
             std::vector<TSourceId> sourceIds;
-            int globalIndex = 0;
-            for (const auto& jobData : request->jobs()) {
-                const auto jobId = FromProto<TJobId>(jobData.job_id());
-                const int messageCount = jobData.message_count();
-                if (messageCount == 0) {
-                    continue;
-                }
-
-                // Every job consumes messageCount message-states regardless of how this iteration exits.
-                auto advanceGuard = Finally([&] {
-                    globalIndex += messageCount;
-                });
-
+            for (auto& [jobId, push] : jobPushes) {
                 auto inputBuffer = InputManager_->GetInputBuffer(jobId);
-                auto computationStreamSpecStorage = inputBuffer
+                auto computationStreamSpecStorage = inputBuffer && !push.MessageRanges.empty()
                     ? StreamSpecStorage_->GetComputationStreamSpecStorage(inputBuffer->GetComputationId())
                     : nullptr;
-
                 const bool needsSources = inputBuffer && inputBuffer->NeedsMessageSources();
 
-                // A receiver behind the sender declines the whole request when a source job is not alive in its
-                // layout (layout mismatch). So a source job that is not alive here is dead.
-                sourceAlive.clear();
-                sourceIds.clear();
-                bool hasDeadSource = false;
-                for (int sourceIndex = 0; sourceIndex < GetSourceJobCount(jobData); ++sourceIndex) {
-                    const auto sourceJobId = GetSourceJobId(jobData, sourceIndex);
-                    const bool alive = snapshot->IsJobAlive(sourceJobId);
-                    sourceAlive.push_back(alive);
-                    hasDeadSource |= !alive;
-                    if (needsSources) {
-                        sourceIds.push_back(snapshot->FindJobSourceId(sourceJobId));
+                IInputBuffer::TMessageBatches batches;
+                for (auto& added : push.MessageRanges) {
+                    const auto& jobData = request->jobs(added.RequestIndex);
+                    const int messageCount = jobData.message_count();
+
+                    // A receiver behind the sender declines the whole request when a source job is not alive in its
+                    // layout (layout mismatch). So a source job that is not alive here is dead.
+                    sourceAlive.clear();
+                    sourceIds.clear();
+                    bool hasDeadSource = false;
+                    for (int sourceIndex = 0; sourceIndex < GetSourceJobCount(jobData); ++sourceIndex) {
+                        const auto sourceJobId = GetSourceJobId(jobData, sourceIndex);
+                        const bool alive = snapshot->IsJobAlive(sourceJobId);
+                        sourceAlive.push_back(alive);
+                        hasDeadSource |= !alive;
+                        if (needsSources) {
+                            sourceIds.push_back(snapshot->FindJobSourceId(sourceJobId));
+                        }
                     }
-                }
 
-                TAddedMessages added{.GlobalIndex = globalIndex};
-                std::vector<TInputMessageConstPtr> inputMessages;
-                inputMessages.reserve(messageCount);
-                int recordIndex = 0;
-                auto addRecords = [&] (int recordCount, std::optional<int> deadSourceIndex, const TSourceId* sourceId) {
-                    for (int index = 0; index < recordCount; ++index, ++recordIndex) {
-                        YT_VERIFY(!inboundMessages.empty());
-                        TMessage message = std::move(inboundMessages.front());
-                        inboundMessages.pop_front();
+                    std::vector<TInputMessageConstPtr> inputMessages;
+                    inputMessages.reserve(messageCount);
+                    int recordIndex = 0;
+                    auto addRecords = [&] (int recordCount, std::optional<int> deadSourceIndex, const TSourceId* sourceId) {
+                        for (int index = 0; index < recordCount; ++index, ++recordIndex) {
+                            auto& message = inboundMessages[added.GlobalIndex + recordIndex];
 
-                        if (!inputBuffer) {
-                            YT_TLOG_DEBUG("MessageLifeCycle.InputMessageService: message was declined because job is unknown")
+                            if (!inputBuffer) {
+                                YT_TLOG_DEBUG("MessageLifeCycle.InputMessageService: message was declined because job is unknown")
+                                    .With("JobId", jobId)
+                                    .With("MessageId", message.MessageId)
+                                    .With("ConnectionId", connectionId);
+
+                                continue;
+                            }
+
+                            if (deadSourceIndex) {
+                                YT_TLOG_DEBUG("MessageLifeCycle.InputMessageService: message was declined because source job has been removed")
+                                    .With("JobId", jobId)
+                                    .With("MessageId", message.MessageId)
+                                    .With("SourceJobId", GetSourceJobId(jobData, *deadSourceIndex))
+                                    .With("ConnectionId", connectionId);
+
+                                continue;
+                            }
+
+                            YT_TLOG_DEBUG("MessageLifeCycle.InputMessageService: message was received")
                                 .With("JobId", jobId)
                                 .With("MessageId", message.MessageId)
                                 .With("ConnectionId", connectionId);
-                            continue;
-                        }
 
-                        if (deadSourceIndex) {
-                            YT_TLOG_DEBUG("MessageLifeCycle.InputMessageService: message was declined because source job has been removed")
-                                .With("JobId", jobId)
-                                .With("MessageId", message.MessageId)
-                                .With("SourceJobId", GetSourceJobId(jobData, *deadSourceIndex))
-                                .With("ConnectionId", connectionId);
-                            continue;
-                        }
+                            auto key = computationStreamSpecStorage->ComputeKey(message);
+                            if (sourceId) {
+                                inputMessages.emplace_back(New<TSourcedInputMessage>(std::move(message), std::move(key), *sourceId));
+                            } else {
+                                inputMessages.emplace_back(New<TInputMessage>(std::move(message), std::move(key)));
+                            }
 
-                        auto key = computationStreamSpecStorage->ComputeKey(message);
-                        if (sourceId) {
-                            inputMessages.emplace_back(New<TSourcedInputMessage>(std::move(message), std::move(key), *sourceId));
-                        } else {
-                            inputMessages.emplace_back(New<TInputMessage>(std::move(message), std::move(key)));
+                            if (hasDeadSource) {
+                                added.RecordIndexes.push_back(recordIndex);
+                            }
                         }
+                    };
 
-                        if (hasDeadSource) {
-                            added.RecordIndexes.push_back(recordIndex);
+                    if (hasDeadSource || needsSources) {
+                        for (int runIndex = 0; runIndex < jobData.source_run_indexes_size(); ++runIndex) {
+                            const int sourceIndex = jobData.source_run_indexes(runIndex);
+                            const bool alive = sourceAlive[sourceIndex];
+                            const TSourceId* sourceId = needsSources && alive && !sourceIds[sourceIndex].Underlying().IsEmpty()
+                                ? &sourceIds[sourceIndex]
+                                : nullptr;
+                            addRecords(
+                                jobData.source_run_lengths(runIndex),
+                                alive ? std::nullopt : std::optional(sourceIndex),
+                                sourceId);
                         }
+                    } else {
+                        // All sources are alive and none is attached: the runs do not matter.
+                        addRecords(messageCount, std::nullopt, /*sourceId*/ nullptr);
                     }
-                };
 
-                if (hasDeadSource || needsSources) {
-                    for (int runIndex = 0; runIndex < jobData.source_run_indexes_size(); ++runIndex) {
-                        const int sourceIndex = jobData.source_run_indexes(runIndex);
-                        const bool alive = sourceAlive[sourceIndex];
-                        const TSourceId* sourceId = needsSources && alive && !sourceIds[sourceIndex].Underlying().IsEmpty()
-                            ? &sourceIds[sourceIndex]
-                            : nullptr;
-                        addRecords(
-                            jobData.source_run_lengths(runIndex),
-                            alive ? std::nullopt : std::optional(sourceIndex),
-                            sourceId);
+                    if (!inputMessages.empty()) {
+                        added.Count = std::ssize(inputMessages);
+                        batches.push_back(std::move(inputMessages));
                     }
-                } else {
-                    // All sources are alive and none is attached: the runs do not matter.
-                    addRecords(messageCount, std::nullopt, /*sourceId*/ nullptr);
                 }
 
-                if (inputMessages.empty()) {
+                if (inputBuffer) {
+                    push.ResultIndex = std::ssize(futures);
+                    futures.push_back(inputBuffer->PushMessages(
+                        connectionId,
+                        std::move(push.Offer),
+                        std::move(batches),
+                        onProcessed));
+                }
+            }
+        }
+
+        TCompactVector<TRange<TStreamGrant>, 24> grants(request->jobs_size());
+        std::vector<IInputBuffer::TPushResult> results;
+        if (!futures.empty()) {
+            results = WaitFor(AllSucceeded(std::move(futures)).AsUnique())
+                .ValueOrThrow();
+
+            for (const auto& [_, push] : jobPushes) {
+                if (push.ResultIndex < 0) {
                     continue;
                 }
 
-                for (const auto& message : inputMessages) {
-                    YT_TLOG_DEBUG("MessageLifeCycle.InputMessageService: message was received")
-                        .With("JobId", jobId)
-                        .With("MessageId", message->MessageId)
-                        .With("ConnectionId", connectionId);
-                }
+                const auto& result = results[push.ResultIndex];
+                int localIndex = 0;
+                for (const auto& added : push.MessageRanges) {
+                    YT_VERIFY(localIndex + added.Count <= std::ssize(result.DeliveryStates));
 
-                addMessagesFutures.push_back(inputBuffer->AddMessages(
-                    connectionId,
-                    std::move(inputMessages),
-                    onProcessed));
-                addedMessages.push_back(std::move(added));
-            }
-
-            // The message records must match the per-job counts exactly.
-            YT_VERIFY(inboundMessages.empty());
-        }
-
-        // Dispatch GetConnectionLimits BEFORE awaiting AddMessages so both run in parallel on
-        // each TInputBuffer's SerializedInvoker. Per-buffer execution still serializes Add then
-        // GetLimits (correct ordering), but limits dispatch no longer waits for the AddMessages
-        // round-trip — saves one fiber-yield cycle of latency per RPC at the handler level.
-        std::vector<TFuture<THashMap<TStreamId, i64>>> limitsFutures;
-        std::vector<TJobId> limitsJobIds;
-        for (const auto& [jobId, workerJobOffer] : jobIdToWorkerOffer) {
-            auto inputBuffer = InputManager_->GetInputBuffer(jobId);
-            if (inputBuffer) {
-                limitsFutures.push_back(inputBuffer->GetConnectionLimits(connectionId));
-                limitsJobIds.push_back(jobId);
-            }
-        }
-
-        if (!addMessagesFutures.empty()) {
-            auto allResults = WaitFor(AllSucceeded(addMessagesFutures)).ValueOrThrow();
-            for (int i = 0; i < std::ssize(allResults); ++i) {
-                const auto& results = allResults[i];
-                const auto& added = addedMessages[i];
-
-                YT_VERIFY(added.RecordIndexes.empty() || std::ssize(added.RecordIndexes) == std::ssize(results));
-
-                for (int localIndex = 0; localIndex < std::ssize(results); ++localIndex) {
-                    const int recordIndex = added.RecordIndexes.empty() ? localIndex : added.RecordIndexes[localIndex];
-                    response->set_message_states(added.GlobalIndex + recordIndex, ToProto(results[localIndex]));
-                }
-            }
-        }
-
-        THashMap<TStreamId, NProto::TRspPushMessages::TStreamLimit*> streamLimits;
-        if (!limitsFutures.empty()) {
-            auto allLimits = WaitFor(AllSucceeded(limitsFutures)).ValueOrThrow();
-            for (int i = 0; i < std::ssize(allLimits); ++i) {
-                const auto& jobLimits = allLimits[i];
-                const auto& jobId = limitsJobIds[i];
-                for (const auto& [streamId, inflatedByteLimit] : jobLimits) {
-                    auto& limitPtr = streamLimits[streamId];
-                    if (!limitPtr) {
-                        limitPtr = response->add_stream_limits();
-                        ToProto(limitPtr->mutable_stream_id(), streamId);
+                    for (int index = 0; index < added.Count; ++index) {
+                        const int recordIndex = added.RecordIndexes.empty() ? index : added.RecordIndexes[index];
+                        response->set_message_states(added.GlobalIndex + recordIndex, ToProto(result.DeliveryStates[localIndex++]));
                     }
-                    ToProto(limitPtr->add_job_ids(), jobId);
-                    limitPtr->add_inflated_next_batch_byte_limits(inflatedByteLimit);
                 }
+
+                YT_VERIFY(localIndex == std::ssize(result.DeliveryStates));
+
+                grants[push.RequestIndex] = result.ConnectionLimits;
             }
         }
+
+        response->Attachments().push_back(SerializeConnectionGrants(grants));
 
         TEnumIndexedArray<EMessageDeliveryState, int> countPerState;
         for (auto protoState : response->message_states()) {
