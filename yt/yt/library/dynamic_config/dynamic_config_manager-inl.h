@@ -158,6 +158,22 @@ TFuture<void> TDynamicConfigManagerBase<TConfig>::GetConfigLoadedFuture() const
 }
 
 template <typename TConfig>
+bool TDynamicConfigManagerBase<TConfig>::LoadConfigFromSnapshot(const NYTree::IMapNodePtr& configNode)
+{
+    YT_ASSERT_INVOKER_AFFINITY(Invoker_);
+
+    try {
+        ApplyConfigNode(configNode, configNode);
+        ConfigLoadedPromise_.TrySet();
+        return true;
+    } catch (const std::exception& ex) {
+        YT_TLOG_WARNING("Failed to apply dynamic config from snapshot")
+            .With(ex);
+        return false;
+    }
+}
+
+template <typename TConfig>
 std::vector<std::string> TDynamicConfigManagerBase<TConfig>::GetInstanceTags() const
 {
     YT_UNIMPLEMENTED();
@@ -286,17 +302,28 @@ bool TDynamicConfigManagerBase<TConfig>::TryUpdateConfig()
     }
 
     matchedConfigNode = PatchNode(BaseConfigNode_, matchedConfigNode)->AsMap();
-    if (AreNodesEqual(matchedConfigNode, AppliedConfigNode_)) {
-        LastProcessedFetch_ = std::move(fetch);
+    auto changed = ApplyConfigNode(matchedConfigNode, configNode);
+    LastProcessedFetch_ = std::move(fetch);
+    return changed;
+}
+
+template <typename TConfig>
+bool TDynamicConfigManagerBase<TConfig>::ApplyConfigNode(
+    NYTree::IMapNodePtr configNode,
+    NYTree::IMapNodePtr sourceConfigNode)
+{
+    YT_ASSERT_INVOKER_AFFINITY(Invoker_);
+
+    if (AreNodesEqual(configNode, AppliedConfigNode_)) {
         auto guard = Guard(SpinLock_);
-        std::swap(LastAppliedConfigPatchNode_, configNode);
+        std::swap(LastAppliedConfigPatchNode_, sourceConfigNode);
         return false;
     }
 
     auto newConfig = New<TConfig>();
     newConfig->SetUnrecognizedStrategy(NYTree::EUnrecognizedStrategy::KeepRecursive);
     try {
-        newConfig->Load(matchedConfigNode);
+        newConfig->Load(configNode);
     } catch (const std::exception& ex) {
         THROW_ERROR_EXCEPTION(
             NDynamicConfig::EErrorCode::InvalidDynamicConfig,
@@ -329,12 +356,11 @@ bool TDynamicConfigManagerBase<TConfig>::TryUpdateConfig()
 
     {
         auto guard = Guard(SpinLock_);
-        std::swap(AppliedConfigNode_, matchedConfigNode);
+        std::swap(AppliedConfigNode_, configNode);
         std::swap(AppliedConfig_, newConfig);
-        std::swap(LastAppliedConfigPatchNode_, configNode);
+        std::swap(LastAppliedConfigPatchNode_, sourceConfigNode);
         LastConfigChangeTime_ = TInstant::Now();
     }
-    LastProcessedFetch_ = std::move(fetch);
 
     try {
         AfterConfigChanged_.Fire(newConfig);
