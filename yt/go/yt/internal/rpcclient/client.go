@@ -29,9 +29,10 @@ var _ yt.Client = (*client)(nil)
 type client struct {
 	Encoder
 
-	conf        *yt.Config
-	clusterURL  yt.ClusterURL
-	credentials yt.Credentials
+	conf          *yt.Config
+	clusterURL    yt.ClusterURL
+	targetCluster string
+	credentials   yt.Credentials
 
 	log    log.Structured
 	tracer opentracing.Tracer
@@ -82,25 +83,24 @@ func BuildHTTPClient(c *yt.Config) (*http.Client, error) {
 }
 
 func NewClient(conf *yt.Config) (*client, error) {
-	var clusterURL yt.ClusterURL
+	c := &client{
+		conf:   conf,
+		log:    conf.GetLogger(),
+		tracer: conf.GetTracer(),
+		stop:   internal.NewStopGroup(),
+	}
+
 	var err error
 	if conf.RPCProxyUnixSocket != "" {
 		if conf.RPCProxy != "" || conf.UseTLS {
 			return nil, xerrors.New("RPCProxyUnixSocket is incompatible with RPCProxy and UseTLS")
 		}
+		c.targetCluster, err = conf.GetClusterName()
 	} else {
-		clusterURL, err = conf.GetClusterURL()
-		if err != nil {
-			return nil, err
-		}
+		c.clusterURL, err = conf.GetClusterURL()
 	}
-
-	c := &client{
-		conf:       conf,
-		clusterURL: clusterURL,
-		log:        conf.GetLogger(),
-		tracer:     conf.GetTracer(),
-		stop:       internal.NewStopGroup(),
+	if err != nil {
+		return nil, err
 	}
 
 	c.httpClient, err = BuildHTTPClient(conf)
@@ -278,6 +278,10 @@ func (c *client) invoke(
 	}
 	if credentials != nil {
 		opts = append(opts, bus.WithCredentials(credentials))
+	}
+
+	if c.targetCluster != "" {
+		opts = append(opts, bus.WithMultiproxyTarget(c.targetCluster))
 	}
 
 	if call.Attachments != nil {

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang/protobuf/proto"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
@@ -15,9 +16,18 @@ import (
 	"go.ytsaurus.tech/yt/go/compression"
 	"go.ytsaurus.tech/yt/go/guid"
 	"go.ytsaurus.tech/yt/go/proto/core/misc"
+	"go.ytsaurus.tech/yt/go/proto/core/rpc"
 	testservice "go.ytsaurus.tech/yt/go/proto/core/rpc/unittests"
 	"go.ytsaurus.tech/yt/go/yterrors"
 )
+
+func TestWithMultiproxyTarget(t *testing.T) {
+	req := &clientReq{reqHeader: &rpc.TRequestHeader{}}
+	WithMultiproxyTarget("remote").before(req)
+	ext, err := proto.GetExtension(req.reqHeader, rpc.E_TMultiproxyTargetExt_MultiproxyTargetExt)
+	require.NoError(t, err)
+	require.Equal(t, "remote", ext.(*rpc.TMultiproxyTargetExt).GetCluster())
+}
 
 type TestFeature int32
 

@@ -64,3 +64,15 @@ func TestBuildHTTPClient(t *testing.T) {
 		require.NotNil(t, transport.TLSClientConfig.RootCAs)
 	})
 }
+
+func TestNewClientInsideJob(t *testing.T) {
+	t.Setenv("YT_JOB_ID", "job")
+	conf := &yt.Config{Proxy: "remote"}
+	_, err := ytrpc.NewClient(conf)
+	require.ErrorContains(t, err, "requests to cluster from inside job are forbidden")
+
+	conf.RPCProxyUnixSocket = "/tmp/proxy.sock"
+	c, err := ytrpc.NewClient(conf)
+	require.NoError(t, err)
+	c.Stop()
+}

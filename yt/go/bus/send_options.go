@@ -60,6 +60,17 @@ func WithProtocolVersionMajor(v int32) *sendOption {
 	}
 }
 
+// WithMultiproxyTarget sets the destination cluster for a multiproxy request.
+func WithMultiproxyTarget(cluster string) SendOption {
+	return SendOptionBeforeFunc(func(req *clientReq) {
+		_ = proto.SetExtension(
+			req.reqHeader,
+			rpc.E_TMultiproxyTargetExt_MultiproxyTargetExt,
+			&rpc.TMultiproxyTargetExt{Cluster: &cluster},
+		)
+	})
+}
+
 func WithToken(token string) *sendOption {
 	return &sendOption{
 		Before: func(req *clientReq) {

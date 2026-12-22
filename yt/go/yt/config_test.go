@@ -271,3 +271,32 @@ func TestGetIPVersion(t *testing.T) {
 		})
 	}
 }
+
+func TestGetClusterName(t *testing.T) {
+	t.Setenv("YT_PROXY_URL_ALIASING_CONFIG", `{remote="proxy.example.org"}`)
+	for _, tc := range []struct {
+		name, proxy, env, want string
+	}{
+		{"environment", "", "remote", "remote"},
+		{"explicit overrides environment", "remote", "local", "remote"},
+		{"default suffix", "https://remote.yt.yandex.net:443", "", "remote"},
+		{"custom FQDN", "http-proxies.yt.svc.cluster.local", "", "http-proxies.yt.svc.cluster.local"},
+		{"host and port", "localhost:8080", "", "localhost"},
+		{"IPv4", "127.0.0.1:8080", "", "127.0.0.1"},
+		{"IPv6", "http://[::1]:8080", "", "::1"},
+		{"missing proxy", "", "", ""},
+		{"empty host", "https://:443", "", ""},
+		{"invalid URL", "http://[", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("YT_PROXY", tc.env)
+			got, err := (&Config{Proxy: tc.proxy, UseTVMOnlyEndpoint: true}).GetClusterName()
+			if tc.want == "" {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}

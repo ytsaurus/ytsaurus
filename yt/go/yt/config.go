@@ -36,15 +36,19 @@ type Config struct {
 	//
 	// If set, proxy discovery is disabled and provided value is used for all requests.
 	//
-	// If left empty, RPC proxies are discovered via HTTP using Proxy setting.
+	// If both RPCProxy and RPCProxyUnixSocket are empty, RPC proxies are discovered via HTTP using Proxy setting.
 	//
 	// Only relevant for RPC client.
 	RPCProxy string
 
 	// RPCProxyUnixSocket pins an RPC proxy Unix domain socket (e.g. the value of
 	// YT_JOB_PROXY_SOCKET_PATH in a Vanilla job). Only relevant for RPC clients.
-	// Proxy and YT_PROXY are not required in this mode; HTTP discovery and TCP
-	// fallback are disabled. Mutually exclusive with RPCProxy and UseTLS.
+	// Set Proxy or YT_PROXY to the short cluster name used by the embedded proxy.
+	// GetClusterName strips the scheme, port and .yt.yandex.net suffix. Other
+	// hostnames and IP addresses are sent as-is and may not match the cluster name.
+	// Jobs with enable_rpc_proxy_in_job_proxy can use this socket without
+	// AllowRequestsFromJob. HTTP discovery and TCP fallback are disabled.
+	// Mutually exclusive with RPCProxy and UseTLS.
 	// The socket must exist when connecting; no implicit environment lookup is done.
 	RPCProxyUnixSocket string
 
@@ -241,7 +245,7 @@ func getProxyAliasIfExists(proxy string) (*string, error) {
 	return &proxyAlias, nil
 }
 
-func (c *Config) GetProxy() (string, error) {
+func (c *Config) configuredProxy() (string, error) {
 	var proxy string
 	if c.Proxy != "" {
 		proxy = c.Proxy
@@ -251,6 +255,34 @@ func (c *Config) GetProxy() (string, error) {
 		return "", xerrors.New("YT proxy is not set (either Config.Proxy or YT_PROXY must be set)")
 	}
 
+	return proxy, nil
+}
+
+// GetClusterName returns the cluster name before HTTP proxy aliasing and TVM endpoint selection.
+func (c *Config) GetClusterName() (string, error) {
+	proxy, err := c.configuredProxy()
+	if err != nil {
+		return "", err
+	}
+	if !strings.Contains(proxy, "://") {
+		proxy = "http://" + proxy
+	}
+	u, err := url.Parse(proxy)
+	if err != nil {
+		return "", err
+	}
+	cluster := strings.TrimSuffix(u.Hostname(), defaultClusterSuffix)
+	if cluster == "" {
+		return "", xerrors.New("YT proxy has no cluster name")
+	}
+	return cluster, nil
+}
+
+func (c *Config) GetProxy() (string, error) {
+	proxy, err := c.configuredProxy()
+	if err != nil {
+		return "", err
+	}
 	if alias, err := getProxyAliasIfExists(proxy); err != nil {
 		return "", err
 	} else if alias != nil {
@@ -260,6 +292,8 @@ func (c *Config) GetProxy() (string, error) {
 	return proxy, nil
 }
 
+const defaultClusterSuffix = ".yt.yandex.net"
+
 func (c *Config) GetClusterURL() (ClusterURL, error) {
 	proxy, err := c.GetProxy()
 	if err != nil {
@@ -268,8 +302,7 @@ func (c *Config) GetClusterURL() (ClusterURL, error) {
 
 	if !strings.Contains(proxy, ":") {
 		if !strings.Contains(proxy, ".") && !strings.Contains(proxy, "localhost") {
-			const suffix = ".yt.yandex.net"
-			proxy += suffix
+			proxy += defaultClusterSuffix
 		}
 	}
 
