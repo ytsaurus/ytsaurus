@@ -140,8 +140,8 @@ namespace NYdb::inline V3::NFederatedTopic {
 namespace {
 
 void AddOffsetRange(std::vector<std::pair<ui64, ui64>>& offsetRanges, const NTopic::TReadSessionEvent::TDataReceivedEvent::TMessageBase& msg) {
-    const auto from = msg.GetOffset();
-    const auto to = from + msg.GetLogicalMessageCount();
+    const auto from = msg.GetCommitOffset();
+    const auto to = msg.GetOffset() + msg.GetLogicalMessageCount();
     if (offsetRanges.empty() || offsetRanges.back().second != from) {
         offsetRanges.emplace_back(from, to);
     } else {

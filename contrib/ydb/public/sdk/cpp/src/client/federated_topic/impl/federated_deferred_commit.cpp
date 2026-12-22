@@ -8,10 +8,10 @@ namespace NYdb::inline Dev::NFederatedTopic {
 std::pair<ui64, ui64> GetMessageOffsetRange(const TReadSessionEvent::TDataReceivedEvent& dataReceivedEvent, ui64 index) {
     if (dataReceivedEvent.HasCompressedMessages()) {
         const auto& msg = dataReceivedEvent.GetCompressedMessages()[index];
-        return {msg.GetOffset(), msg.GetOffset() + msg.GetLogicalMessageCount()};
+        return {msg.GetCommitOffset(), msg.GetOffset() + msg.GetLogicalMessageCount()};
     }
     const auto& msg = dataReceivedEvent.GetMessages()[index];
-    return {msg.GetOffset(), msg.GetOffset() + msg.GetLogicalMessageCount()};
+    return {msg.GetCommitOffset(), msg.GetOffset() + msg.GetLogicalMessageCount()};
 }
 
 
@@ -79,7 +79,7 @@ void TDeferredCommit::Commit() {
 
 void TDeferredCommit::TImpl::Add(const TReadSessionEvent::TDataReceivedEvent::TMessage& message) {
     Y_ASSERT(message.GetFederatedPartitionSession());
-    Add(message.GetFederatedPartitionSession(), message.GetOffset());
+    Add(message.GetFederatedPartitionSession(), message.GetCommitOffset(), message.GetOffset() + message.GetLogicalMessageCount());
 }
 
 void TDeferredCommit::TImpl::Add(const TFederatedPartitionSession::TPtr& partitionStream, TDisjointIntervalTree<ui64>& offsetSet, ui64 startOffset, ui64 endOffset) {
