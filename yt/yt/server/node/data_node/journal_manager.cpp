@@ -811,9 +811,7 @@ private:
             id,
             GetMultiplexedChangelogPath(id),
             /*meta*/ {},
-            // TODO(krock21): Propagate the actual multiplexed changelog workload
-            // descriptor instead of using the legacy UserBatch fallback.
-            TWorkloadDescriptor(EWorkloadCategory::UserBatch),
+            TWorkloadDescriptor(EWorkloadCategory::SystemTabletLogging),
             config))
             .ValueOrThrow();
 
