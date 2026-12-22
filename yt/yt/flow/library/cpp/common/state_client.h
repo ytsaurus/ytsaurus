@@ -69,6 +69,8 @@ public:
 
     //! Writes Unix seconds in the state's configured timestamp format.
     void SetTimestamp(TSystemTimestamp timestamp);
+    //! Writes |timestamp| only if it is later than #GetTimestamp() in Unix seconds.
+    void AdvanceTimestamp(TSystemTimestamp timestamp);
     void Clear();
 };
 

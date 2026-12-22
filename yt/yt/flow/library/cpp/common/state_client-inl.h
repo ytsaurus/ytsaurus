@@ -100,6 +100,12 @@ void TStateAccessor<T>::SetTimestamp(TSystemTimestamp timestamp)
 }
 
 template <class T>
+void TStateAccessor<T>::AdvanceTimestamp(TSystemTimestamp timestamp)
+{
+    this->EnsureState()->AdvanceTimestamp(timestamp);
+}
+
+template <class T>
 void TStateAccessor<T>::Clear()
 {
     this->EnsureState()->Clear();

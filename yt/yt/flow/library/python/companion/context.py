@@ -6,8 +6,9 @@ StateAccessor, ResponseContext, RequestContext.
 import copy
 import logging
 import os
+from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, final
 
 from google.protobuf.message import DecodeError, EncodeError, Message as ProtoMessage
 
@@ -303,7 +304,21 @@ class ProtoStateAccessor(StateAccessor):
         return value.SerializeToString()
 
 
-class ExternalStateAccessor(Payload):
+class _TimestampedStateAccessor(ABC):
+    @abstractmethod
+    def get_timestamp(self) -> int: ...
+
+    @abstractmethod
+    def set_timestamp(self, seconds: int) -> None: ...
+
+    @final
+    def advance_timestamp(self, seconds: int) -> None:
+        """Write Unix seconds only if they exceed the current timestamp."""
+        if seconds > self.get_timestamp():
+            self.set_timestamp(seconds)
+
+
+class ExternalStateAccessor(Payload, _TimestampedStateAccessor):
     """Accessor for external state that behaves as a Payload.
 
     Returned by ``ctx.external_state(name, message)``.  You can read
@@ -383,7 +398,7 @@ class ReadOnlyExternalStateAccessor(ExternalStateAccessor):
         raise ReadOnlyExternalStateError("joined external state is read-only; joiners never write back")
 
 
-class ProtoExternalStateAccessor:
+class ProtoExternalStateAccessor(_TimestampedStateAccessor):
     """External protobuf state with explicit snapshot writes through set().
 
     get() returns an independent message or None. Editing it has no effect until set().
