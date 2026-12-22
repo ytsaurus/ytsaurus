@@ -1,5 +1,7 @@
 #pragma once
 
+#include "yql_ytflow_pipeline_create_mode.h"
+
 #include <library/cpp/string_utils/parse_size/parse_size.h>
 
 #include <yql/essentials/providers/common/config/yql_dispatch.h>
@@ -38,6 +40,7 @@ public:
     NCommon::TConfSetting<TString, Static> PrimaryMedium;
     NCommon::TConfSetting<TString, Static> Pool;
 
+    NCommon::TConfSetting<NYtflow::EPipelineCreateMode, Static> PipelineCreateMode;
     NCommon::TConfSetting<bool, Static> GracefulUpdate;
     NCommon::TConfSetting<TDuration, Static> UpdateTimeout;
     NCommon::TConfSetting<TDuration, Static> _RpcTimeout;
@@ -168,6 +171,7 @@ public:
     NCommon::TConfSetting<TString, Static> _DumpPipelineSpecToDirectory;
 
 public:
+    NYtflow::EPipelineCreateMode GetPipelineCreateMode() const;
     TString GetRuntimeCluster() const;
     TString GetPipelinePath() const;
     TString GetYtConsumerPath() const;

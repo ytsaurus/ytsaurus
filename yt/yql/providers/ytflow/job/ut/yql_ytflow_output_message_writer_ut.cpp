@@ -68,7 +68,7 @@ TEST_F(TOutputMessageWriterTest, EncodesStructOutput)
     auto schema = MakeSchema("value", NYT::NTableClient::EValueType::Uint64);
     TOutputMessageWriter writer(
         type,
-        {{0, {schema, {NYT::NFlow::TStreamId("output")}}}},
+        {{0, {{NYT::NFlow::TStreamId("output"), schema}}}},
         /*profiler*/ {});
     TVector<NYT::NFlow::TMessage> messages;
 
@@ -95,8 +95,8 @@ TEST_F(TOutputMessageWriterTest, RoutesVariantOutputsWithDifferentSchemas)
     TOutputMessageWriter writer(
         type,
         {
-            {0, {firstSchema, {NYT::NFlow::TStreamId("first")}}},
-            {1, {secondSchema, {NYT::NFlow::TStreamId("second")}}},
+            {0, {{NYT::NFlow::TStreamId("first"), firstSchema}}},
+            {1, {{NYT::NFlow::TStreamId("second"), secondSchema}}},
         },
         /*profiler*/ {});
 
@@ -126,15 +126,15 @@ TEST_F(TOutputMessageWriterTest, RoutesVariantOutputsWithDifferentSchemas)
 TEST_F(TOutputMessageWriterTest, SendsOutputToAllItsStreams)
 {
     auto* type = MakeRowType("value", NUdf::EDataSlot::Uint64);
-    auto schema = MakeSchema("value", NYT::NTableClient::EValueType::Uint64);
+    auto firstSchema = MakeSchema("value", NYT::NTableClient::EValueType::Uint64);
+    auto secondSchema = MakeSchema("value", NYT::NTableClient::EValueType::Uint64);
+    ASSERT_NE(firstSchema.Get(), secondSchema.Get());
+
     TOutputMessageWriter writer(
         type,
         {{0, TOutputInfo{
-            .Schema = schema,
-            .StreamIds = {
-                NYT::NFlow::TStreamId("first"),
-                NYT::NFlow::TStreamId("second"),
-            },
+            {NYT::NFlow::TStreamId("first"), firstSchema},
+            {NYT::NFlow::TStreamId("second"), secondSchema},
         }}},
         /*profiler*/ {});
 
@@ -145,8 +145,10 @@ TEST_F(TOutputMessageWriterTest, SendsOutputToAllItsStreams)
     EXPECT_EQ(NYT::NFlow::TStreamId("first"), messages[0].StreamId);
     EXPECT_EQ(NYT::NFlow::TStreamId("second"), messages[1].StreamId);
 
+    EXPECT_EQ(firstSchema, messages[0].PayloadSchema);
+    EXPECT_EQ(secondSchema, messages[1].PayloadSchema);
+
     for (const auto& message : messages) {
-        EXPECT_EQ(schema, message.PayloadSchema);
         ASSERT_EQ(1, message.Payload.Underlying().GetCount());
         EXPECT_EQ(23, message.Payload.Underlying()[0].Data.Uint64);
     }
@@ -160,7 +162,7 @@ TEST_F(TOutputMessageWriterTest, RetainsPayloadAfterBufferReuseAndWriterDestruct
     {
         TOutputMessageWriter writer(
             type,
-            {{0, {schema, {NYT::NFlow::TStreamId("output")}}}},
+            {{0, {{NYT::NFlow::TStreamId("output"), schema}}}},
             /*profiler*/ {});
 
         TString value(128, 'a');
@@ -188,8 +190,8 @@ TEST_F(TOutputMessageWriterTest, RequiresExactlyOneOutputForNonVariantType)
         yexception,
         "Expected one output index, but got: 0");
 
-    outputs.emplace(0, TOutputInfo{schema, {NYT::NFlow::TStreamId("first")}});
-    outputs.emplace(1, TOutputInfo{schema, {NYT::NFlow::TStreamId("second")}});
+    outputs.emplace(0, TOutputInfo{{NYT::NFlow::TStreamId("first"), schema}});
+    outputs.emplace(1, TOutputInfo{{NYT::NFlow::TStreamId("second"), schema}});
 
     ASSERT_THROW_MESSAGE_HAS_SUBSTR(
         TOutputMessageWriter(type, outputs, /*profiler*/ {}),
@@ -201,7 +203,7 @@ TEST_F(TOutputMessageWriterTest, RequiresZeroOutputIndexForNonVariantType)
 {
     auto* type = MakeRowType("value", NUdf::EDataSlot::Uint64);
     auto schema = MakeSchema("value", NYT::NTableClient::EValueType::Uint64);
-    THashMap<ui32, TOutputInfo> outputs{{1, {schema, {NYT::NFlow::TStreamId("output")}}}};
+    THashMap<ui32, TOutputInfo> outputs{{1, {{NYT::NFlow::TStreamId("output"), schema}}}};
 
     ASSERT_THROW_MESSAGE_HAS_SUBSTR(
         TOutputMessageWriter(type, outputs, /*profiler*/ {}),

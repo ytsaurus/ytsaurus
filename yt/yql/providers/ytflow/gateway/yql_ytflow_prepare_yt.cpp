@@ -625,7 +625,6 @@ public:
             config = GetConfig()
         ]() mutable {
             auto extraAttributes = NYT::NYTree::CreateEphemeralAttributes();
-            extraAttributes->Set("pipeline_format_version", 1);
 
             if (auto monitoringProject = config->_MonitoringProject.Get()) {
                 extraAttributes->Set("monitoring_project", *monitoringProject);

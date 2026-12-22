@@ -155,6 +155,21 @@ public:
     TStatus DoTransform(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) final {
         output = input;
 
+        // The logical optimizer has combined writes to multiple outputs into one publish.
+        const auto publishes = FindNodes(input, [](const TExprNode::TPtr& node) {
+            return TYtflowPublish::Match(node.Get());
+        });
+        if (!publishes.empty() && State_->Types->EvaluationInProgress) {
+            ctx.AddError(TIssue(ctx.GetPosition(publishes.front()->Pos()),
+                "A pipeline cannot be deployed during expression evaluation"));
+            return TStatus::Error;
+        }
+        if (publishes.size() > 1) {
+            ctx.AddError(TIssue(ctx.GetPosition(publishes[1]->Pos()),
+                "A YtFlow query allows at most one deployment"));
+            return TStatus::Error;
+        }
+
         TParentsMap parentsMap;
         GatherParents(*input, parentsMap);
 

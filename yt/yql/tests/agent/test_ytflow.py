@@ -257,7 +257,7 @@ class TestYtflowBase(TestQueueAgentBase):
             default=None,
         )
 
-        if vanilla_info is not None:
+        if vanilla_info is not None and "operation_id" in vanilla_info:
             driver = get_driver(cluster=vanilla_info["runtime_cluster"])
             abort_op(vanilla_info["operation_id"], driver=driver)
             self._wait_for_jobs_to_vanish(driver=driver)
@@ -630,6 +630,8 @@ pragma Ytflow.WorkerMemoryLimit = "1G";
                 stack.enter_context(worker_logs_replicator)
                 query = start_query("yql", query_text, settings={"yql_version": yql_version})
                 query.track()
+                if target_state is None:
+                    return client
 
                 wait_if_flow_debug_requested(
                     client,
@@ -693,6 +695,258 @@ pragma Ytflow.WorkerMemoryLimit = "1G";
             {"name": "$timestamp", "type": "uint64"},
             {"name": "$cumulative_data_weight", "type": "int64"},
         ] + schema
+
+
+class TestYtflowPipelineOwnership(TestYtflowBase):
+    PIPELINE_PATH = "//tmp/ownership/pipelines/owned"
+
+    @authors("spreis")
+    @pytest.mark.timeout(300)
+    @with_ytflow_default_settings(_RunVanillaOperation="false")
+    def test_pipeline_ownership(self, query_tracker, yql_agent):
+        schema = self._make_queue_schema(
+            [
+                {"name": "value", "type": "int64"},
+            ]
+        )
+        input_path = self._create_yt_table(dict(schema=schema))
+        output_path = self._create_yt_table(dict(schema=schema))
+        self._write_yt_table(input_path, [{"value": 1}])
+        client = self.Env.create_client()
+        prefix = "//tmp/ownership/"
+
+        with PortManager() as ports:
+            pragmas = "\n".join(
+                f'pragma Ytflow.{name} = "{ports.get_port()}";'
+                for name in (
+                    "ControllerRpcPort",
+                    "ControllerMonitoringPort",
+                    "WorkerRpcPort",
+                    "WorkerMonitoringPort",
+                )
+            )
+
+            def deploy(path, expected_error=None):
+                query = start_query(
+                    "yql",
+                    f"""
+use primary;
+pragma Engine = "ytflow";
+pragma Ytflow.Cluster = "primary";
+pragma Ytflow.PipelinePath = "{path}";
+pragma Ytflow.ControllerCount = "1";
+pragma Ytflow.ControllerCpuLimit = "1.0";
+pragma Ytflow.ControllerMemoryLimit = "1G";
+pragma Ytflow.WorkerCount = "1";
+pragma Ytflow.WorkerCpuLimit = "1.0";
+pragma Ytflow.WorkerMemoryLimit = "1G";
+{pragmas}
+insert into `{output_path}` select * from `{input_path}`;
+""",
+                    settings={"yql_version": self.MAX_YQL_VERSION},
+                )
+                if expected_error is not None:
+                    with raises_yt_error(expected_error):
+                        query.track()
+                else:
+                    query.track()
+                    assert "operation_id" not in client.get(path + "/@_yql_ytflow_vanilla_info")
+
+            path = self.PIPELINE_PATH
+            deploy(path)
+            node_id = client.get(path + "/@id")
+            assert client.get(path + "/yql_ytflow/@type") == "map_node"
+            assert client.get(path + "/@pipeline_format_version") == 1
+            deploy(path)
+            assert client.get(path + "/@id") == node_id
+            # Legacy roots have the same ownership marker without a format attribute.
+            client.remove(path + "/@pipeline_format_version")
+            deploy(path)
+            assert client.get(path + "/@id") == node_id
+            assert client.get(path + "/@pipeline_format_version") == 1
+
+            for name, version, marker, error in [
+                ("ordinary", None, False, "no YQL pipeline marker"),
+                ("flow_without_yql", 1, False, "no YQL pipeline marker"),
+                ("future_flow_without_yql", 2, False, "no YQL pipeline marker"),
+                ("future_yql", 2, True, "unsupported YQL pipeline format version"),
+                ("invalid_yql", 0, True, "unsupported YQL pipeline format version"),
+            ]:
+                path = prefix + "pipelines/" + name
+                attributes = {"sentinel": "keep"}
+                if version is not None:
+                    attributes["pipeline_format_version"] = version
+                client.create("map_node", path, recursive=True, attributes=attributes)
+                client.create("document", path + "/payload")
+                if marker:
+                    client.create("map_node", path + "/yql_ytflow")
+                node_id = client.get(path + "/@id")
+                contents = client.get(path)
+                deploy(path, error)
+                assert client.get(path + "/@id") == node_id
+                assert client.get(path) == contents
+                assert client.get(path + "/@sentinel") == "keep"
+                assert client.get_attribute(path, "pipeline_format_version", None) == version
+                assert not client.exists(path + "/yql_ytflow/master_lock")
+
+            owned_path = self.PIPELINE_PATH
+            owned_contents = client.get(owned_path)
+            client.link(owned_path, prefix + "root_alias")
+            deploy(prefix + "root_alias", "must not contain Cypress links")
+            client.link(prefix + "pipelines", prefix + "parent_alias")
+            deploy(prefix + "parent_alias/owned", "must not contain Cypress links")
+            assert client.get(owned_path) == owned_contents
+            deploy(prefix + "parent_alias/new", "must not contain Cypress links")
+            assert not client.exists(prefix + "pipelines/new")
+
+            marker_target = prefix + "marker_target"
+            client.create("map_node", marker_target)
+            path = prefix + "pipelines/linked_marker"
+            client.create("map_node", path, attributes={"pipeline_format_version": 1})
+            client.link(marker_target, path + "/yql_ytflow")
+            deploy(path, "YQL pipeline marker must be a map node")
+            assert client.get(marker_target) == {}
+
+            # Equivalent literal escaping is allowed, including non-ASCII names.
+            path = prefix + "pipelines/пайплайн"
+            deploy(path)
+            assert client.get(path + "/yql_ytflow/@type") == "map_node"
+
+
+class TestYtflowPipelineDeployment(TestYtflowBase):
+    @pytest.fixture
+    def deploy(self, run_query):
+        def impl(mode, body, directory, target_state=PipelineState.Working):
+            return run_query(
+                f'pragma Ytflow.PipelineCreateMode = "{mode}";\n{body}',
+                target_state=target_state,
+                artifact_subdirectory=directory,
+            )
+
+        return impl
+
+    @authors("spreis")
+    @pytest.mark.timeout(300)
+    @with_ytflow_default_settings(_FiniteStreams="false")
+    def test_pipeline_create_mode(self, query_tracker, yql_agent, deploy):
+        schema = self._make_queue_schema([{"name": "value", "type": "int64"}])
+        source = self._create_yt_table(dict(schema=schema))
+        first_output = self._allocate_yt_table_path()
+        next_output = self._allocate_yt_table_path()
+
+        def insert(output):
+            return f'insert into `{output}` select * from `{source}`;'
+
+        client = self.Env.create_client()
+        other_output = self._allocate_yt_table_path()
+        multiple_outputs = f"{insert(first_output)} {insert(other_output)}"
+        for directory, first in [("single", insert(first_output)), ("multiple", multiple_outputs)]:
+            with raises_yt_error("at most one deployment"):
+                deploy("replace", f"{first} COMMIT; {insert(next_output)}", directory)
+            assert not client.exists(self.PIPELINE_PATH)
+            assert not client.exists(first_output)
+            assert not client.exists(other_output)
+            assert not client.exists(next_output)
+
+        with raises_yt_error("YQL pipeline does not exist"):
+            deploy("update_only", insert(next_output), "update_missing")
+        assert not client.exists(self.PIPELINE_PATH)
+        assert not client.exists(next_output)
+
+        client = deploy("fail_if_exists", multiple_outputs, "create")
+        assert client.exists(other_output)
+        runtime_id = self.PIPELINE_PATH + "/@_yql_ytflow_vanilla_info/operation_id"
+        original_id = client.get(runtime_id)
+        original_spec = client.get_pipeline_spec(self.PIPELINE_PATH)
+        assert client.exists(first_output)
+
+        with raises_yt_error("already exists"):
+            deploy("fail_if_exists", insert(next_output), "duplicate")
+        skipped_output = self._allocate_yt_table_path()
+        deploy("skip_if_exists", f"{insert(next_output)} {insert(skipped_output)}", "skip")
+        assert client.get(runtime_id) == original_id
+        assert client.get_pipeline_spec(self.PIPELINE_PATH) == original_spec
+        assert not client.exists(next_output)
+        assert not client.exists(skipped_output)
+
+        deploy("replace", insert(next_output), "replace")
+        assert client.get(runtime_id) != original_id
+        assert client.exists(next_output)
+
+        replaced_id = client.get(runtime_id)
+        replaced_spec = client.get_pipeline_spec(self.PIPELINE_PATH)
+        updated_output = self._allocate_yt_table_path()
+        deploy("update_only", insert(updated_output), "update_existing")
+        assert client.exists(updated_output)
+        assert client.get_pipeline_spec(self.PIPELINE_PATH) != replaced_spec
+        assert client.get(runtime_id) != replaced_id
+        wait(lambda: client.get_operation_state(replaced_id).is_finished())
+
+    @authors("spreis")
+    @pytest.mark.timeout(300)
+    @pytest.mark.parametrize(
+        "runtime_info",
+        [None, {}],
+        ids=["no-runtime-info", "missing-runtime-cluster"],
+    )
+    def test_pipeline_create_mode_after_failed_prepare(
+        self,
+        query_tracker,
+        yql_agent,
+        deploy,
+        runtime_info,
+    ):
+        schema = self._make_queue_schema([{"name": "value", "type": "int64"}])
+        source = self._create_yt_table(dict(schema=schema))
+        rows = [{"value": 37}]
+        self._write_yt_table(source, rows)
+        partial_output = self._allocate_yt_table_path()
+        retry_output = self._allocate_yt_table_path()
+        body = f'insert into `{partial_output}` select * from `{source}`;'
+        retry_body = f'insert into `{retry_output}` select * from `{source}`;'
+
+        client = self.Env.create_client()
+        # Consumer preparation runs after the pipeline directory and output table have been created.
+        client.create("map_node", self.YT_CONSUMER_PATH)
+        with raises_yt_error():
+            deploy("fail_if_exists", body, "first")
+        assert client.exists(partial_output)
+        assert not client.exists(self.PIPELINE_PATH + "/@_yql_ytflow_vanilla_info")
+
+        with raises_yt_error("YQL pipeline already exists"):
+            deploy("fail_if_exists", retry_body, "duplicate")
+        deploy("skip_if_exists", retry_body, "skip", target_state=None)
+        assert not client.exists(retry_output)
+
+        client.remove(self.YT_CONSUMER_PATH)
+        if runtime_info is not None:
+            client.set(self.PIPELINE_PATH + "/@_yql_ytflow_vanilla_info", runtime_info)
+        deploy("update_only", retry_body, "retry", target_state=PipelineState.Completed)
+        self._assert_yt_table_content(retry_output, rows)
+
+    @authors("spreis")
+    @pytest.mark.timeout(300)
+    def test_pipeline_create_mode_prepares_resources_before_previous_run_lookup(
+        self,
+        query_tracker,
+        yql_agent,
+        deploy,
+    ):
+        client = self.Env.create_client()
+        client.create("map_node", self.PIPELINE_PATH + "/yql_ytflow", recursive=True)
+        client.set(
+            self.PIPELINE_PATH + "/@_yql_ytflow_vanilla_operation_id",
+            "invalid-operation-id",
+        )
+        schema = self._make_queue_schema([{"name": "value", "type": "int64"}])
+        source = self._create_yt_table(dict(schema=schema))
+
+        for mode in ("replace", "update_only"):
+            output = self._allocate_yt_table_path()
+            body = f'insert into `{output}` select * from `{source}`;'
+            with raises_yt_error("invalid-operation-id"):
+                deploy(mode, body, mode, target_state=None)
+            assert client.exists(output)
 
 
 class TestYtflow(TestYtflowBase):

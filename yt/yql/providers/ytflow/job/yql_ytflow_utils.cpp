@@ -26,17 +26,16 @@ THashMap<ui32, TOutputInfo> BuildOutputInfosByOutputIndex(
         auto& outputInfo = outputInfosByOutputIndex[outputIndex];
         auto schema = streamSpecStorage.GetSchema(streamId);
 
-        if (outputInfo.StreamIds.empty()) {
-            outputInfo.Schema = schema;
-        } else {
-            YQL_ENSURE(*outputInfo.Schema == *schema,
+        if (!outputInfo.empty()) {
+            const auto& expectedSchema = outputInfo.front().Schema;
+            YQL_ENSURE(*expectedSchema == *schema,
                 "Output schema mismatch for output index " << outputIndex
                     << " (stream " << streamId
                     << "): " << NYT::Format("%v", *schema) << " (got) != "
-                    << NYT::Format("%v", *outputInfo.Schema) << " (expected)");
+                    << NYT::Format("%v", *expectedSchema) << " (expected)");
         }
 
-        outputInfo.StreamIds.push_back(streamId);
+        outputInfo.push_back({streamId, std::move(schema)});
     }
 
     return outputInfosByOutputIndex;

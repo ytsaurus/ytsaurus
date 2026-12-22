@@ -55,8 +55,8 @@ TOutputMessageWriter::TOutputMessageWriter(
             "Unknown streams for output index: " << outputIndex);
 
         auto outputInfo = std::move(outputInfoIterator->second);
-        MKQL_ENSURE(!outputInfo.StreamIds.empty(), "No streams for output index: " << outputIndex);
-        const auto& outputSchema = outputInfo.Schema;
+        MKQL_ENSURE(!outputInfo.empty(), "No streams for output index: " << outputIndex);
+        const auto& outputSchema = outputInfo.front().Schema;
 
         auto rowBuffer = NYT::New<NYT::NTableClient::TRowBuffer>();
         auto outputCodec = NCodec::CreateRowOutputCodec(
@@ -97,15 +97,12 @@ void TOutputMessageWriter::Write(
         unversionedRow = output.Codec->Convert(std::move(resultValue));
     }
 
-    NYT::NFlow::TMessage message;
-    message.Payload = NYT::NFlow::TPayload(
+    const auto payload = NYT::NFlow::TPayload(
         NYT::NFlow::TCompactUnversionedOwningRow(unversionedRow));
 
-    message.PayloadSchema = output.Info.Schema;
-
-    for (const auto& streamId : output.Info.StreamIds) {
-        message.StreamId = streamId;
-        messages.push_back(message);
+    // Flow identifies the stream by its schema pointer during serialization.
+    for (const auto& [streamId, schema] : output.Info) {
+        messages.emplace_back(NYT::NFlow::TMessageMeta{.StreamId = streamId}, payload, schema);
     }
 
     output.RowBuffer->Clear();
