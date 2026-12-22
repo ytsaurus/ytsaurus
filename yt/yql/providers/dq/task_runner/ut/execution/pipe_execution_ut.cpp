@@ -1,6 +1,11 @@
 #include <yt/yql/providers/dq/task_runner/tasks_runner_pipe.h>
+#include <yt/yql/providers/dq/task_runner/tasks_runner_pipe_process.h>
+
+#include <yt/yql/providers/dq/task_runner_actor/task_runner_actor.h>
 
 #include <yt/yql/providers/dq/runtime/file_cache.h>
+
+#include <contrib/ydb/library/actors/testlib/test_runtime.h>
 
 #include <contrib/ydb/library/yql/dq/runtime/dq_transport.h>
 
@@ -27,8 +32,11 @@
 #include <util/stream/file.h>
 
 #include <util/string/cast.h>
+#include <util/string/strip.h>
 
+#include <util/system/event.h>
 #include <util/system/fs.h>
+#include <util/system/pipe.h>
 #include <util/system/shellcommand.h>
 #include <util/system/sysstat.h>
 #include <util/system/thread.h>
@@ -36,6 +44,7 @@
 #include <atomic>
 #include <cerrno>
 #include <csignal>
+#include <iterator>
 #include <stdexcept>
 #include <sys/wait.h>
 
@@ -124,22 +133,28 @@ public:
                 {"DQ_PIPE_SMOKE_RUNNING_FILE", PortoContainer.empty() ? RunningFile : "/mnt/work/running"},
             },
             .EnablePorto = !PortoContainer.empty(),
+            .PortoLayer = GetTestParam("porto-layer", ""),
             .MaxProcesses = 0,
             .ContainerName = PortoContainer,
             .PortoCtlPath = GetTestParam("portoctl", "/usr/sbin/portoctl"),
         }))
     { }
 
-    ITaskRunner::TPtr CreateRunner(NDqProto::TDqTask task)
+    void ConfigureTask(NDqProto::TDqTask* task) const
     {
         if (!PortoContainer.empty()) {
             Yql::DqsProto::TTaskMeta meta;
-            task.GetMeta().UnpackTo(&meta);
+            task->GetMeta().UnpackTo(&meta);
             auto* setting = meta.AddSettings();
             setting->SetName("_EnablePorto");
             setting->SetValue("true");
-            task.MutableMeta()->PackFrom(meta);
+            task->MutableMeta()->PackFrom(meta);
         }
+    }
+
+    ITaskRunner::TPtr CreateRunner(NDqProto::TDqTask task)
+    {
+        ConfigureTask(&task);
         return Factory->GetOld(Alloc, NDq::TDqTaskSettings(&task));
     }
 
@@ -160,6 +175,40 @@ public:
         return PortoContainer.empty()
             ? FromString<int>(TFileInput(PidFile).ReadAll())
             : 0;
+    }
+
+    void WaitForRunning() const
+    {
+        const auto deadline = TInstant::Now() + TDuration::Seconds(10);
+        while (!TFsPath(RunningFile).Exists() && TInstant::Now() < deadline) {
+            Sleep(TDuration::MilliSeconds(10));
+        }
+        UNIT_ASSERT(TFsPath(RunningFile).Exists());
+    }
+
+    void JoinRunThread(TThread* thread, TManualEvent* returned) const
+    {
+        if (!returned->WaitT(TDuration::Zero())) {
+            // Release the blocked test child on failure without calling Kill concurrently.
+            NFs::Remove(PidFile);
+        }
+        thread->Join();
+    }
+
+    void VerifyRunning(int pid) const
+    {
+        if (!PortoContainer.empty()) {
+            TShellCommand command(GetTestParam("portoctl", "/usr/sbin/portoctl"), {
+                "get", PortoContainer + "/Slot-1", "state",
+            });
+            command.Run().Wait();
+            UNIT_ASSERT_C(command.GetExitCode().GetOrElse(-1) == 0, command.GetError());
+            UNIT_ASSERT_VALUES_EQUAL(Strip(command.GetOutput()), "running");
+            return;
+        }
+        siginfo_t info{};
+        UNIT_ASSERT_VALUES_EQUAL(waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT), 0);
+        UNIT_ASSERT_VALUES_EQUAL(info.si_pid, 0);
     }
 
     void VerifyReaped(int pid) const
@@ -564,17 +613,175 @@ Y_UNIT_TEST_SUITE(PipeExecution)
                 thread.Join();
             }
         };
-        const auto deadline = TInstant::Now() + TDuration::Seconds(10);
-        while (!TFsPath(test.RunningFile).Exists() && TInstant::Now() < deadline) {
-            Sleep(TDuration::MilliSeconds(10));
-        }
-        UNIT_ASSERT(TFsPath(test.RunningFile).Exists());
+        test.WaitForRunning();
         runner->Kill();
         thread.Join();
         joined = true;
         UNIT_ASSERT(runFailed);
         const int pid = test.ReadPid();
         runner.Reset();
+        test.VerifyReaped(pid);
+    }
+
+    Y_UNIT_TEST(InterruptsRunBeforeSerializedCleanup)
+    {
+        TPipeExecutionTest test;
+        auto runner = test.CreateRunner(/*fail*/ false, /*block*/ true);
+        Y_DEFER { runner->Kill(); };
+        UNIT_ASSERT(runner->Prepare().GetResult());
+        const int pid = test.ReadPid();
+        TManualEvent runReturned;
+        std::atomic<bool> runFailed = false;
+        TThread thread([&] {
+            try {
+                runner->Run();
+            } catch (const std::exception&) {
+                runFailed = true;
+            }
+            runReturned.Signal();
+        });
+        thread.Start();
+        Y_DEFER { test.JoinRunThread(&thread, &runReturned); };
+
+        test.WaitForRunning();
+
+        // Mailbox teardown must unblock Run without running the queued Kill.
+        UNIT_ASSERT(!runReturned.WaitT(TDuration::Zero()));
+        InterruptPipeRun(runner.Get());
+        UNIT_ASSERT(runReturned.WaitT(TDuration::Seconds(5)));
+        UNIT_ASSERT(runFailed);
+        UNIT_ASSERT(IsPipeRunCancelled(runner.Get()));
+        UNIT_ASSERT_EXCEPTION_CONTAINS(runner->Run(), yexception, "Pipe Run cancelled");
+
+        test.VerifyRunning(pid);
+        runner->Kill();
+        test.VerifyReaped(pid);
+    }
+
+    Y_UNIT_TEST(InterruptsPartialRunReply)
+    {
+        TPipeHandle reader, writer;
+        TPipeHandle::Pipe(reader, writer);
+        NPrivate::TChildOutput output(reader.Release());
+        auto& input = output.GetRunResponseStream();
+
+        UNIT_ASSERT_VALUES_EQUAL(writer.Write("\x08", 1), 1);
+        char length = 0;
+        UNIT_ASSERT(input.ReadChar(length));
+        UNIT_ASSERT_VALUES_EQUAL(length, '\x08');
+
+        // Cancellation must win even if the body is ready by the next read.
+        output.InterruptRun();
+        UNIT_ASSERT_VALUES_EQUAL(writer.Write("12345678", 8), 8);
+        char body[8];
+        UNIT_ASSERT_EXCEPTION_CONTAINS(input.Load(body, sizeof(body)), yexception, "Pipe Run cancelled");
+    }
+
+    void CheckActorCancellation(bool beforePrepare)
+    {
+        using namespace NDq::NTaskRunnerActor;
+
+        struct TQueue
+            : NDqs::ITaskRunnerInvoker
+        {
+            TVector<std::function<void()>> Commands;
+
+            void Invoke(const std::function<void()>& command) override
+            {
+                Commands.push_back(command);
+            }
+        };
+
+        struct TFactory
+            : NDqs::ITaskRunnerInvokerFactory
+        {
+            const TIntrusivePtr<TQueue> Queue = MakeIntrusive<TQueue>();
+
+            NDqs::ITaskRunnerInvoker::TPtr Create() override
+            {
+                return Queue;
+            }
+        };
+
+        TPipeExecutionTest test;
+        NActors::TTestActorRuntimeBase runtime;
+        runtime.Initialize();
+        const auto parent = runtime.AllocateEdgeActor();
+        auto invokers = MakeIntrusive<TFactory>();
+        auto factory = CreateTaskRunnerActorFactory(test.Factory, invokers);
+        auto task = BuildTask(/*fail*/ false, /*block*/ !beforePrepare);
+        test.ConfigureTask(&task);
+        auto id = runtime.Register(std::get<1>(factory->Create(/*parent*/ nullptr, test.Alloc, /*txId*/ {}, task.GetId())));
+        auto create = MakeHolder<TEvTaskRunnerCreate>();
+        create->Task = std::move(task);
+
+        auto& commands = invokers->Queue->Commands;
+        auto dispatchUntil = [&] (int count) {
+            NActors::TDispatchOptions options;
+            options.CustomFinalCondition = [&] { return std::ssize(commands) == count; };
+            runtime.DispatchEvents(options, TDuration::Seconds(5));
+            UNIT_ASSERT_VALUES_EQUAL(std::ssize(commands), count);
+        };
+        runtime.Send(id, parent, create.Release());
+        if (beforePrepare) {
+            runtime.Send(id, parent, new NActors::TEvents::TEvPoison());
+        }
+        dispatchUntil(beforePrepare ? 2 : 1);
+        commands[0]();
+        auto replies = runtime.CaptureMailboxEvents(parent.Hint(), parent.NodeId());
+        UNIT_ASSERT_VALUES_EQUAL(replies.size(), 1);
+        UNIT_ASSERT(replies.front()->GetTypeRewrite() == TEvTaskRunnerCreateFinished::EventType);
+        const int pid = test.ReadPid();
+
+        if (!beforePrepare) {
+            runtime.Send(id, parent, new TEvContinueRun(TVector<ui32>{}, /*memLimit*/ 0));
+            runtime.Send(id, parent, new TEvOutputChannelDataRequest(/*channelId*/ 2));
+            dispatchUntil(3);
+
+            TManualEvent returned;
+            TThread thread([&returned, run = std::move(commands[1]), pop = std::move(commands[2])] {
+                run();
+                pop();
+                returned.Signal();
+            });
+            thread.Start();
+            Y_DEFER { test.JoinRunThread(&thread, &returned); };
+            test.WaitForRunning();
+            runtime.Send(id, parent, new NActors::TEvents::TEvPoison());
+            dispatchUntil(4);
+
+            // Both callbacks must return without sending replies or running the queued Kill.
+            UNIT_ASSERT(returned.WaitT(TDuration::Seconds(5)));
+            UNIT_ASSERT(runtime.CaptureMailboxEvents(parent.Hint(), parent.NodeId()).empty());
+            test.VerifyRunning(pid);
+        }
+        commands.back()();
+        test.VerifyReaped(pid);
+    }
+
+    Y_UNIT_TEST(CancellationBeforePrepareKeepsStartupHandshake)
+    {
+        CheckActorCancellation(/*beforePrepare*/ true);
+    }
+
+    Y_UNIT_TEST(PoisonInterruptsRunAndSkipsQueuedPopBeforeKill)
+    {
+        CheckActorCancellation(/*beforePrepare*/ false);
+    }
+
+    Y_UNIT_TEST(CancelledPipeDoesNotStartQueuedRun)
+    {
+        TPipeExecutionTest test;
+        auto runner = test.CreateRunner(/*fail*/ false, /*block*/ true);
+        Y_DEFER { runner->Kill(); };
+        UNIT_ASSERT(runner->Prepare().GetResult());
+        const int pid = test.ReadPid();
+
+        InterruptPipeRun(runner.Get());
+        UNIT_ASSERT(IsPipeRunCancelled(runner.Get()));
+        UNIT_ASSERT_EXCEPTION_CONTAINS(runner->Run(), yexception, "Pipe Run cancelled before initialization");
+        runner->Kill();
+        UNIT_ASSERT(!TFsPath(test.RunningFile).Exists());
         test.VerifyReaped(pid);
     }
 
