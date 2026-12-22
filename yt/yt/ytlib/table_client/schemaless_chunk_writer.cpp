@@ -1750,8 +1750,7 @@ private:
         }
     }
 
-    template <class TGetRow>
-    void ValidateSortOrderAndUniqueness(int rowCount, TGetRow getRow)
+    void ValidateSortOrderAndUniqueness(int rowCount, const NMpl::CInvocable<TUnversionedRow(int)> auto& getRow)
     {
         if (!Options_->ValidateSorted || rowCount == 0) {
             return;
@@ -1789,13 +1788,14 @@ private:
         }
 
         if (Schema_->IsSorted()) {
+            auto comparator = Schema_->ToComparator();
             for (int rowIndex = 0; rowIndex + 1 < rowCount; ++rowIndex) {
                 auto currentKey = TKey::FromRow(getRow(rowIndex), Schema_->GetKeyColumnCount());
                 auto nextKey = TKey::FromRow(getRow(rowIndex + 1), Schema_->GetKeyColumnCount());
                 ValidateSortOrderAndUniqueness(
                     currentKey,
                     nextKey,
-                    Schema_->ToComparator(),
+                    comparator,
                     Schema_->IsUniqueKeys());
             }
 
