@@ -3,6 +3,7 @@ UNITTEST()
 NO_BUILD_IF(OS_WINDOWS)
 
 PEERDIR(
+    contrib/ydb/library/actors/testlib
     contrib/ydb/library/yql/dq/runtime
     contrib/ydb/library/yql/providers/dq/api/protos
     library/cpp/testing/common
@@ -13,6 +14,7 @@ PEERDIR(
     yql/essentials/public/udf/service/exception_policy
     yt/yql/providers/dq/runtime
     yt/yql/providers/dq/task_runner
+    yt/yql/providers/dq/task_runner_actor
 )
 
 DEPENDS(
