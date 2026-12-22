@@ -1,17 +1,3 @@
-#include <yt/yt/core/test_framework/framework.h>
-
-#include <yt/yt/client/formats/config.h>
-
-#include <yt/yt/library/formats/format.h>
-
-#include <yt/yt/client/table_client/helpers.h>
-#include <yt/yt/client/table_client/name_table.h>
-#include <yt/yt/client/table_client/unversioned_row.h>
-#include <yt/yt/client/table_client/validate_logical_type.h>
-
-#include <yt/yt/library/formats/arrow_metadata_constants.h>
-#include <yt/yt/library/formats/arrow_writer.h>
-
 #include <yt/yt/ytlib/chunk_client/chunk_reader.h>
 #include <yt/yt/ytlib/chunk_client/chunk_reader_options.h>
 #include <yt/yt/ytlib/chunk_client/chunk_reader_statistics.h>
@@ -24,18 +10,33 @@
 #include <yt/yt/ytlib/table_client/schemaless_chunk_writer.h>
 #include <yt/yt/ytlib/table_client/schemaless_multi_chunk_reader.h>
 
-#include <yt/yt/library/query/engine_api/column_evaluator.h>
-#include <yt/yt/library/query/engine_api/config.h>
+#include <yt/yt/client/formats/config.h>
+
+#include <yt/yt/client/table_client/helpers.h>
+#include <yt/yt/client/table_client/name_table.h>
+#include <yt/yt/client/table_client/unversioned_row.h>
+#include <yt/yt/client/table_client/validate_logical_type.h>
+
+#include <yt/yt/library/arrow_metadata/constants.h>
+
+#include <yt/yt/library/formats/arrow_writer.h>
+#include <yt/yt/library/formats/format.h>
 
 #include <yt/yt/library/named_value/named_value.h>
 
+#include <yt/yt/library/query/engine_api/column_evaluator.h>
+#include <yt/yt/library/query/engine_api/config.h>
+
 #include <yt/yt/core/concurrency/async_stream_helpers.h>
 #include <yt/yt/core/concurrency/scheduler_api.h>
+
+#include <yt/yt/core/test_framework/framework.h>
 
 #include <yt/yt/core/ytree/convert.h>
 #include <yt/yt/core/ytree/ypath_client.h>
 
 #include <util/stream/null.h>
+
 #include <util/string/hex.h>
 
 #include <contrib/libs/apache/arrow_next/cpp/src/arrow/api.h>
@@ -54,6 +55,7 @@
 namespace NYT::NTableClient {
 namespace {
 
+using namespace NArrow;
 using namespace NChunkClient;
 using namespace NFormats;
 using namespace NNamedValue;

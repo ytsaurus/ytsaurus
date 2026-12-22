@@ -11,7 +11,7 @@ SRCS(
 PEERDIR(
     yt/cpp/mapreduce/interface
 
-    yt/yt/library/formats
+    yt/yt/library/arrow_metadata
 
     contrib/libs/apache/arrow_next
 )

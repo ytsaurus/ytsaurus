@@ -10,8 +10,9 @@
 #include <yt/yt/client/table_client/validate_logical_type.h>
 #include <yt/yt/client/table_client/value_consumer.h>
 
+#include <yt/yt/library/arrow_metadata/constants.h>
+
 #include <yt/yt/library/formats/arrow_columnar_converter.h>
-#include <yt/yt/library/formats/arrow_metadata_constants.h>
 #include <yt/yt/library/formats/arrow_parser.h>
 #include <yt/yt/library/formats/format.h>
 
@@ -34,6 +35,7 @@
 namespace NYT::NFormats {
 namespace {
 
+using namespace NArrow;
 using namespace NTableClient;
 using namespace NYTree;
 using namespace NYson;
