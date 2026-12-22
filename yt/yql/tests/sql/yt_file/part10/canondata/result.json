@@ -1381,6 +1381,39 @@
             "uri": "https://{canondata_backend}/21537087/16d00f590b7b8eda45442461205ba61915dbc0a9/resource.tar.gz#test.test_like-like_clause-default.txt-Results_/results.txt"
         }
     ],
+    "test.TestYtFile_lineage-flatten_optional_where-lineage3.test[Debug]": [
+        {
+            "checksum": "deb34eb391896626ce66a852a9eb6f6d",
+            "size": 1824,
+            "uri": "https://{canondata_backend}/1942100/f193dae1a3c5537bc4e47da85591856dd87d61d9/resource.tar.gz#test.TestYtFile_lineage-flatten_optional_where-lineage3.test_Debug_/opt.yql"
+        }
+    ],
+    "test.TestYtFile_lineage-flatten_optional_where-lineage3.test[Lineage]": [
+        {
+            "checksum": "cdc859297d26a3cc6fb71250af512696",
+            "size": 1555,
+            "uri": "https://{canondata_backend}/21014256/7e1859d120c42e05da9e7d96e6e2e6ca134ef24f/resource.tar.gz#test.TestYtFile_lineage-flatten_optional_where-lineage3.test_Lineage_/results.txt"
+        }
+    ],
+    "test.TestYtFile_lineage-flatten_optional_where-lineage3.test[Plan]": [
+        {
+            "checksum": "0e5173fccc3f5cefbfa9619b8ab60b21",
+            "size": 5293,
+            "uri": "https://{canondata_backend}/1942100/f193dae1a3c5537bc4e47da85591856dd87d61d9/resource.tar.gz#test.TestYtFile_lineage-flatten_optional_where-lineage3.test_Plan_/plan.txt"
+        }
+    ],
+    "test.TestYtFile_lineage-flatten_optional_where-lineage3.test[Results]": [
+        {
+            "checksum": "07cc9e69808541a20e827c659a52af7f",
+            "size": 144,
+            "uri": "https://{canondata_backend}/1942100/f193dae1a3c5537bc4e47da85591856dd87d61d9/resource.tar.gz#test.TestYtFile_lineage-flatten_optional_where-lineage3.test_Results_/Output.txt"
+        },
+        {
+            "checksum": "9bf61345d913323d979696503a9cbf4a",
+            "size": 577,
+            "uri": "https://{canondata_backend}/1942100/f193dae1a3c5537bc4e47da85591856dd87d61d9/resource.tar.gz#test.TestYtFile_lineage-flatten_optional_where-lineage3.test_Results_/Output.yqlrun.txt.attr"
+        }
+    ],
     "test.TestYtFile_lineage-list_literal3-default.txt.test[Debug]": [
         {
             "checksum": "bdf6ac80746e6786553c63d34ca80d9e",
