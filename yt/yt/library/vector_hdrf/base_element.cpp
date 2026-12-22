@@ -93,6 +93,16 @@ bool TBaseOperationElement::IsGangLike() const
     return false;
 }
 
+TInstant TBaseOperationElement::GetOperationStartTime() const
+{
+    return TInstant::Zero();
+}
+
+std::optional<std::vector<TDiscreteDemandStep>> TBaseOperationElement::GetDiscreteDemandSteps() const
+{
+    return std::nullopt;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NVectorHdrf
