@@ -145,7 +145,8 @@ TProcessingMeter::TObservations TProcessingMeter::Collect(
             const auto& metrics = stream.inflight_metrics();
             auto& streamAccumulator = accumulator.Streams[TStreamId(streamId)];
             streamAccumulator.ReadyCount.Add(YT_OPTIONAL_FROM_PROTO(metrics, ready_count));
-            streamAccumulator.OfferedCountRate.Add(YT_OPTIONAL_FROM_PROTO(metrics, offered_count_per_sec));
+            // A partition without a rate sample contributes zero to the offered rate.
+            streamAccumulator.OfferedCountRate.Add(metrics.offered_count_per_sec());
             streamAccumulator.ReadRateLimit.Add(YT_OPTIONAL_FROM_PROTO(metrics, read_rate_limit));
             streamAccumulator.ProcessedCountRate.Add(YT_OPTIONAL_FROM_PROTO(metrics, processed_count_per_sec));
             ++streamAccumulator.ReportCount;
