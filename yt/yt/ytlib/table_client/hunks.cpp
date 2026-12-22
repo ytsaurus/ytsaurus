@@ -2759,6 +2759,8 @@ void DecodeInlineHunkInUnversionedValue(TUnversionedValue* value)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
 bool ValidateHunkValue(
     const TUnversionedValue& value,
     const TTableSchemaPtr& schema)
@@ -2782,12 +2784,13 @@ bool ValidateHunkValue(
     return true;
 }
 
-std::vector<TRef> ExtractHunks(
-    TUnversionedRow row,
-    TTableSchemaPtr schema)
+template <class TValue>
+std::vector<TRef> DoExtractHunks(
+    TRange<TValue> values,
+    const TTableSchemaPtr& schema)
 {
     std::vector<TRef> payloads;
-    for (const auto& value : row.Elements()) {
+    for (const auto& value : values) {
         if (!ValidateHunkValue(value, schema)) {
             continue;
         }
@@ -2799,14 +2802,15 @@ std::vector<TRef> ExtractHunks(
     return payloads;
 }
 
-void ReplaceHunks(
-    TMutableUnversionedRow row,
+template <class TValue>
+void DoReplaceHunks(
+    TMutableRange<TValue> values,
     const TTableSchemaPtr& schema,
     const std::vector<THunkDescriptor>& descriptors,
     TChunkedMemoryPool* pool)
 {
     int descriptorIndex = 0;
-    for (auto& value : row.Elements()) {
+    for (auto& value : values) {
         if (!ValidateHunkValue(value, schema)) {
             continue;
         }
@@ -2830,6 +2834,42 @@ void ReplaceHunks(
 
         ++descriptorIndex;
     }
+
+    YT_VERIFY(descriptorIndex == std::ssize(descriptors));
+}
+
+} // namespace
+
+std::vector<TRef> ExtractHunks(
+    TUnversionedRow row,
+    const TTableSchemaPtr& schema)
+{
+    return DoExtractHunks(row.Elements(), schema);
+}
+
+std::vector<TRef> ExtractHunks(
+    TVersionedRow row,
+    const TTableSchemaPtr& schema)
+{
+    return DoExtractHunks(row.Values(), schema);
+}
+
+void ReplaceHunks(
+    TMutableUnversionedRow row,
+    const TTableSchemaPtr& schema,
+    const std::vector<THunkDescriptor>& descriptors,
+    TChunkedMemoryPool* pool)
+{
+    DoReplaceHunks(row.Elements(), schema, descriptors, pool);
+}
+
+void ReplaceHunks(
+    TMutableVersionedRow row,
+    const TTableSchemaPtr& schema,
+    const std::vector<THunkDescriptor>& descriptors,
+    TChunkedMemoryPool* pool)
+{
+    DoReplaceHunks(row.Values(), schema, descriptors, pool);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
