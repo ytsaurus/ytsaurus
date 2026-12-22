@@ -37,7 +37,6 @@ public:
         AddHandler(0, &TCoFilterNullMembers::Match, HNDL(FilterNullMembers<TCoFilterNullMembers>));
         AddHandler(0, &TCoSkipNullMembers::Match, HNDL(FilterNullMembers<TCoSkipNullMembers>));
         AddHandler(1, &TYtflowReadWrap::Match, HNDL(ExtractMembersOverReadWrapMultiUsage));
-        AddHandler(1, &TYtflowMap::Match, HNDL(MapOverHoppingAggregate));
         AddHandler(1, &TYtflowTransformMap::Match, HNDL(TransformMapOverSourceMap));
         AddHandler(1, &TCoExtractMembers::Match, HNDL(ExtractMembersOverOutput));
         AddHandler(1, &TCoNth::Match, HNDL(NthOverOutput));
@@ -276,94 +275,6 @@ private:
             .Settings()
                 .Build()
             .Done();
-    }
-
-    TMaybeNode<TExprBase> MapOverHoppingAggregate(
-        TExprBase node, TExprContext& ctx, const TGetParents& getParents
-    ) {
-        // TODO(ngc224): generalize code and move it into physical finalizing stage
-        auto outerMap = node.Cast<TYtflowMap>();
-
-        if (outerMap.Sources().Size() != 1) {
-            return node;
-        }
-
-        if (!IsSingleOutput(outerMap)) {
-            return node;
-        }
-
-        auto maybeInnerHoppingAggregate = outerMap.Sources().Item(0)
-            .Maybe<TYtflowOutput>().Operation()
-            .Maybe<TYtflowHoppingAggregate>();
-
-        if (!maybeInnerHoppingAggregate) {
-            return node;
-        }
-
-        auto innerHoppingAggregate = maybeInnerHoppingAggregate.Cast();
-
-        const auto* parents = getParents();
-        if (parents->at(innerHoppingAggregate.Raw()).size() != 1) {
-            return node;
-        }
-
-        const auto consumers = GetConsumersUnordered(innerHoppingAggregate, *parents);
-        if (!consumers || consumers->size() != 1) {
-            return node;
-        }
-
-        auto postprocessHelperLambda = Build<TCoLambda>(ctx, node.Pos())
-            .Args({"applyResult"})
-            .Body<TExprList>()
-                .Add<TExprApplier>()
-                    .Apply(outerMap.Lambda())
-                        .With<TCoNth>(0)
-                            .Tuple("applyResult")
-                            .Index()
-                                .Value(0)
-                                .Build()
-                            .Build()
-                        .Build()
-                .Add<TCoNth>()
-                    .Tuple("applyResult")
-                    .Index()
-                        .Value(1)
-                        .Build()
-                    .Build()
-                .Add<TCoNth>()
-                    .Tuple("applyResult")
-                    .Index()
-                        .Value(2)
-                        .Build()
-                    .Build()
-                .Build()
-            .Done();
-
-        return Build<TYtflowHoppingAggregate>(ctx, node.Pos())
-            .InitFrom(innerHoppingAggregate)
-            .World<TCoSync>()
-                .Add({outerMap.World(), innerHoppingAggregate.World()})
-                .Build()
-            .Sources(innerHoppingAggregate.Sources())
-            .Settings()
-                .Add(MergeSettings(
-                        innerHoppingAggregate.Settings().Ref(),
-                        outerMap.Settings().Ref(),
-                        ctx))
-                .Build()
-            .PostprocessLambda<TCoLambda>()
-                .Args({"key", "savedState", "maxHopStartTime"})
-                .Body<TExprApplier>()
-                    .Apply(postprocessHelperLambda)
-                        .With<TExprApplier>(0)
-                            .Apply(TCoLambda(innerHoppingAggregate.PostprocessLambda()))
-                                .With(0, "key")
-                                .With(1, "savedState")
-                                .With(2, "maxHopStartTime")
-                                .Build()
-                        .Build()
-                .Build()
-            .Done().Ptr();
     }
 
     TMaybeNode<TExprBase> PersistentSinkWithSortedYtSink(TExprBase node, TExprContext& ctx) {

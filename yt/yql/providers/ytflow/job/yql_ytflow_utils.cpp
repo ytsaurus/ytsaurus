@@ -1,10 +1,46 @@
 #include "yql_ytflow_utils.h"
 
+#include <yql/essentials/utils/yql_panic.h>
+
+#include <yt/yt/client/table_client/schema.h>
+
+#include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
+
+#include <library/cpp/yt/string/format.h>
+
 #include <util/string/cast.h>
+
 #include <util/system/compiler.h>
 
 
 namespace NYql::NYtflow {
+
+THashMap<ui32, TOutputInfo> BuildOutputInfosByOutputIndex(
+    const THashMap<NYT::NFlow::TStreamId, TString>& outputIndicesByStreamId,
+    const NYT::NFlow::TComputationStreamSpecStorage& streamSpecStorage)
+{
+    THashMap<ui32, TOutputInfo> outputInfosByOutputIndex;
+
+    for (const auto& [streamId, outputIndexString] : outputIndicesByStreamId) {
+        const auto outputIndex = FromString<ui32>(outputIndexString);
+        auto& outputInfo = outputInfosByOutputIndex[outputIndex];
+        auto schema = streamSpecStorage.GetSchema(streamId);
+
+        if (outputInfo.StreamIds.empty()) {
+            outputInfo.Schema = schema;
+        } else {
+            YQL_ENSURE(*outputInfo.Schema == *schema,
+                "Output schema mismatch for output index " << outputIndex
+                    << " (stream " << streamId
+                    << "): " << NYT::Format("%v", *schema) << " (got) != "
+                    << NYT::Format("%v", *outputInfo.Schema) << " (expected)");
+        }
+
+        outputInfo.StreamIds.push_back(streamId);
+    }
+
+    return outputInfosByOutputIndex;
+}
 
 std::optional<double> TryGetCpuToVCpuFactor()
 {

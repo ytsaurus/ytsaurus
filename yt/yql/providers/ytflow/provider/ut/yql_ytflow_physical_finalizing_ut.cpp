@@ -7,6 +7,8 @@
 
 #include <library/cpp/testing/gtest/gtest.h>
 
+#include <algorithm>
+
 
 namespace NYql::NYtflow::NTest {
 
@@ -84,6 +86,148 @@ TEST(TYtflowPhysicalFinalizing, FusesCompatibleSourceMaps)
     setup.Transform(root);
 
     ASSERT_EQ(1, setup.CountSourceMaps(root));
+}
+
+TEST(TYtflowPhysicalFinalizing, FusesMapOverHoppingAggregate)
+{
+    TPhysicalFinalizingSetup setup;
+    auto aggregate = setup.MakeHoppingAggregate();
+    auto aggregateWorld = TYtflowHoppingAggregate(aggregate).World().Ptr();
+    auto originalUpdate = TYtflowHoppingAggregate(aggregate).UpdateStateLambda().Ptr();
+    auto mapWorld = setup.NewWorld();
+    auto map = setup.MakeMap(setup.MakeOutput(aggregate), mapWorld);
+    auto root = setup.MakeRoot({setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(map))});
+
+    setup.Transform(root);
+
+    ASSERT_EQ(0, setup.CountMaps(root));
+    auto result = TYtflowPersistentSink(root->Child(0))
+        .Output().Operation().Cast<TYtflowHoppingAggregate>();
+    const TExprNode* expectedUpdate = originalUpdate.Get();
+    const TExprNode* actualUpdate = result.UpdateStateLambda().Raw();
+    EXPECT_TRUE(CompareExprTrees(expectedUpdate, actualUpdate));
+
+    THashSet<const TExprNode*> resultWorlds;
+    for (const auto& world : result.World().Cast<TCoSync>().Ref().Children()) {
+        resultWorlds.insert(world.Get());
+    }
+    EXPECT_EQ((THashSet<const TExprNode*>{aggregateWorld.Get(), mapWorld.Get()}), resultWorlds);
+
+    auto postprocess = result.PostprocessLambda();
+    ASSERT_EQ(3, postprocess.Args().Size());
+    ASSERT_EQ(3, postprocess.Body().Ref().ChildrenSize());
+
+    auto switchNode = TCoSwitch(postprocess.Body().Ref().Child(0));
+    auto stream = switchNode.Input().Cast<TCoNth>();
+    EXPECT_EQ("0", stream.Index().Value());
+
+    auto state = TCoNth(postprocess.Body().Ref().Child(1));
+    auto cleanup = TCoNth(postprocess.Body().Ref().Child(2));
+    EXPECT_EQ("1", state.Index().Value());
+    EXPECT_EQ("2", cleanup.Index().Value());
+    EXPECT_EQ(stream.Tuple().Raw(), state.Tuple().Raw());
+    EXPECT_EQ(stream.Tuple().Raw(), cleanup.Tuple().Raw());
+    EXPECT_EQ(postprocess.Args().Arg(1).Raw(), state.Tuple().Ref().Child(1));
+    EXPECT_EQ("false", TCoBool(cleanup.Tuple().Ref().Child(2))
+        .Literal().Value());
+}
+
+TEST(TYtflowPhysicalFinalizing, FusesHoppingAggregateMapsWithMultipleOutputsAndDirectConsumer)
+{
+    TPhysicalFinalizingSetup setup;
+    auto aggregate = setup.MakeHoppingAggregate();
+    auto firstMap = setup.MakeMap(setup.MakeOutput(aggregate), setup.NewWorld(), 2);
+    auto secondMap = setup.MakeMap(setup.MakeOutput(aggregate), setup.NewWorld());
+    auto root = setup.MakeRoot({
+        setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(aggregate)),
+        setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(firstMap, 0)),
+        setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(firstMap, 1)),
+        setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(secondMap)),
+        setup.MakeLeft(aggregate),
+        setup.MakeLeft(firstMap),
+        setup.MakeLeft(secondMap),
+    });
+
+    setup.Transform(root);
+
+    ASSERT_EQ(0, setup.CountMaps(root));
+
+    auto result = TYtflowPersistentSink(root->Child(0))
+        .Output().Operation();
+    ASSERT_TRUE(result.Maybe<TYtflowHoppingAggregate>());
+
+    TVector<ui32> indices;
+    for (ui32 index = 0; index < 4; ++index) {
+        auto output = TYtflowPersistentSink(root->Child(index)).Output();
+        EXPECT_EQ(result.Raw(), output.Operation().Raw());
+
+        indices.push_back(FromString<ui32>(output.OutputIndex()));
+    }
+
+    EXPECT_EQ((TVector<ui32>{0, 1, 2, 3}), indices);
+
+    for (ui32 index = 4; index < 7; ++index) {
+        EXPECT_EQ(result.Raw(), TCoLeft(root->Child(index)).Input().Raw());
+    }
+}
+
+TEST(TYtflowPhysicalFinalizing, RemovesUnusedHoppingAggregateOutputs)
+{
+    TPhysicalFinalizingSetup setup;
+    auto map = setup.MakeMap(setup.MakeOutput(setup.MakeHoppingAggregate()), setup.NewWorld(), 3);
+    auto root = setup.MakeRoot({
+        setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(map, 2)),
+    });
+
+    setup.Transform(root);
+
+    ASSERT_EQ(0, setup.CountMaps(root));
+    auto output = TYtflowPersistentSink(root->Child(0)).Output();
+    ASSERT_TRUE(output.Operation().Maybe<TYtflowHoppingAggregate>());
+    EXPECT_EQ(0, FromString<ui32>(output.OutputIndex()));
+
+    const auto* resultType = output.Operation().Ref().GetTypeAnn()
+        ->Cast<TTupleExprType>()->GetItems()[1];
+    EXPECT_EQ(ETypeAnnotationKind::Struct, resultType->Cast<TListExprType>()->GetItemType()->GetKind());
+}
+
+TEST(TYtflowPhysicalFinalizing, FusesMapChainsWithoutDuplicatingProducer)
+{
+    for (bool reverseRoots : {false, true}) {
+        TPhysicalFinalizingSetup setup;
+        auto world = setup.NewWorld();
+        auto operation = setup.MakeSourceMap(setup.MakeReadWrap(), world, setup.MakeSettings(), 2);
+        TExprNode::TListType roots{
+            setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(operation, 1)),
+        };
+
+        for (ui32 index = 0; index < 4; ++index) {
+            operation = setup.MakeMap(setup.MakeOutput(operation, 0), world, 2);
+            roots.push_back(setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(operation, 1)));
+        }
+
+        roots.push_back(setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(operation, 0)));
+        if (reverseRoots) {
+            std::reverse(roots.begin(), roots.end());
+        }
+
+        auto root = setup.MakeRoot(std::move(roots));
+
+        setup.Transform(root);
+
+        ASSERT_EQ(1, setup.CountSourceMaps(root));
+        ASSERT_EQ(0, setup.CountMaps(root));
+
+        const auto producer = setup.GetSourceMap(root);
+        THashSet<ui32> outputIndices;
+        for (const auto& child : root->Children()) {
+            auto output = TYtflowPersistentSink(child).Output();
+            EXPECT_EQ(producer.Raw(), output.Operation().Raw());
+            outputIndices.insert(FromString<ui32>(output.OutputIndex()));
+        }
+
+        EXPECT_EQ((THashSet<ui32>{0, 1, 2, 3, 4, 5}), outputIndices);
+    }
 }
 
 TEST(TYtflowPhysicalFinalizing, DoesNotFuseSourceMapsWithDifferentSettings)

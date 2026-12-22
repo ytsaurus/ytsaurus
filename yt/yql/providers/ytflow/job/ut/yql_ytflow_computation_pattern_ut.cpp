@@ -391,11 +391,13 @@ public:
         EInputMode inputMode,
         TComputationGraphResources resources = {}) const
     {
-        THashMap<ui32, TVector<TOutputStreamInfo>> outputs;
-        outputs[0].push_back(TOutputStreamInfo{
-            .StreamId = NYT::NFlow::TStreamId("output"),
-            .OutputSchema = Schema,
-        });
+        THashMap<ui32, TOutputInfo> outputs{
+            {0, TOutputInfo{
+                .Schema = Schema,
+                .StreamIds = {NYT::NFlow::TStreamId("output")},
+            }},
+        };
+
         return CreateMapComputationGraphWithCodecs(
             LambdaFile.GetName(),
             Schema,
@@ -526,10 +528,10 @@ public:
                 ? std::move(*lambdaFile)
                 : TString(PostprocessLambdaFile.GetName()),
             {
-                TOutputStreamInfo{
-                    .StreamId = NYT::NFlow::TStreamId("output"),
-                    .OutputSchema = Schema,
-                },
+                {0, TOutputInfo{
+                    .Schema = Schema,
+                    .StreamIds = {NYT::NFlow::TStreamId("output")},
+                }},
             },
             std::move(udfPaths),
             UnknownLangVersion,

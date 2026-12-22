@@ -166,6 +166,93 @@ TExprNode::TPtr TPhysicalFinalizingSetup::MakeExtend(
         .Done().Ptr();
 }
 
+TExprNode::TPtr TPhysicalFinalizingSetup::MakeHoppingAggregate()
+{
+    auto sourceMap = TYtflowSourceMap(MakeSourceMap(MakeReadWrap(), NewWorld(), MakeSettings()));
+    auto sourceLambda = Build<TCoLambda>(Ctx_, Position_)
+        .Args({"stream"})
+        .Body<TCoMap>()
+            .Input("stream")
+            .Lambda<TCoLambda>()
+                .Args({"item"})
+                .Body<TCoAsStruct>()
+                    .Add()
+                        .Add<TCoAtom>()
+                            .Value("key")
+                            .Build()
+                        .Add<TCoUint64>()
+                            .Literal()
+                                .Value(0)
+                                .Build()
+                            .Build()
+                        .Build()
+                    .Build()
+                .Build()
+            .Build()
+        .Done();
+
+    sourceMap = TYtflowSourceMap(Ctx_.ChangeChild(
+        sourceMap.Ref(), TYtflowMapBase::idx_Lambda, sourceLambda.Ptr()));
+
+    const auto* timestampType = Ctx_.MakeType<TDataExprType>(NUdf::EDataSlot::Timestamp);
+    const auto* stateType = Ctx_.MakeType<TListExprType>(Ctx_.MakeType<TTupleExprType>(
+        TTypeAnnotationNode::TListType{timestampType, timestampType}));
+
+    auto emptyState = Build<TCoList>(Ctx_, Position_)
+        .ListType(ExpandType(Position_, *stateType, Ctx_))
+        .Done().Ptr();
+
+    const auto* outputListType = Ctx_.MakeType<TListExprType>(
+        Ctx_.MakeType<TStructExprType>(TVector<const TItemExprType*>{}));
+    auto emptyOutput = Build<TCoList>(Ctx_, Position_)
+        .ListType(ExpandType(Position_, *outputListType, Ctx_))
+        .Done().Ptr();
+
+    return Build<TYtflowHoppingAggregate>(Ctx_, Position_)
+        .World(NewWorld())
+        .Sources()
+            .Add(TExprBase(MakeOutput(sourceMap.Ptr())))
+            .Build()
+        .Settings(MakeSettings())
+        .Keys()
+            .Add()
+                .Value("key")
+                .Build()
+            .Build()
+        .UpdateStateLambda<TCoLambda>()
+            .Args({"stream", "state", "watermark"})
+            .Body<TExprList>()
+                .Add("state")
+                .Add(TExprBase(emptyState))
+                .Build()
+            .Build()
+        .PostprocessLambda<TCoLambda>()
+            .Args({"key", "state", "maxHopStartTime"})
+            .Body<TExprList>()
+                .Add<TCoIterator>()
+                    .List(TExprBase(emptyOutput))
+                    .Build()
+                .Add("state")
+                .Add<TCoBool>()
+                    .Literal()
+                        .Value("false")
+                        .Build()
+                    .Build()
+                .Build()
+            .Build()
+        .Hop()
+            .Value(1)
+            .Build()
+        .Interval()
+            .Value(2)
+            .Build()
+        .Delay()
+            .Value(0)
+            .Build()
+        .SavedStateType(ExpandType(Position_, *stateType, Ctx_))
+        .Done().Ptr();
+}
+
 TExprNode::TPtr TPhysicalFinalizingSetup::MakeRoot(
     TExprNode::TListType children
 ) {
