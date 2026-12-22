@@ -1,8 +1,6 @@
 #pragma once
 
-#include <yt/yt/flow/library/cpp/common/public.h>
-
-#include <yt/yt/client/table_client/public.h>
+#include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
 
 #include <util/generic/hash.h>
 #include <util/generic/string.h>
@@ -12,11 +10,7 @@
 
 namespace NYql::NYtflow {
 
-struct TOutputInfo
-{
-    NYT::NTableClient::TTableSchemaPtr Schema;
-    TVector<NYT::NFlow::TStreamId> StreamIds;
-};
+using TOutputInfo = TVector<NYT::NFlow::TStreamSpecs::TStreamIdAndSchema>;
 
 THashMap<ui32, TOutputInfo> BuildOutputInfosByOutputIndex(
     const THashMap<NYT::NFlow::TStreamId, TString>& outputIndicesByStreamId,
