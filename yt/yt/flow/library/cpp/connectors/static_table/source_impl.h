@@ -1,5 +1,6 @@
 #pragma once
 
+#include "read_state.h"
 #include "source_public.h"
 #include "source_spec.h"
 
@@ -10,6 +11,7 @@
 #include <yt/yt/flow/library/cpp/common/registry.h>
 
 #include <yt/yt/flow/library/cpp/resources/yt_client_factory.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/client/api/table_reader.h>
 #include <yt/yt/client/ypath/rich.h>
@@ -77,7 +79,8 @@ public:
         const TSharedRange<NTableClient::TUnversionedRow>& unversionedRowRange,
         const NTableClient::TNameTablePtr& nameTable,
         const std::vector<NTableClient::EValueType>& wireTypes,
-        const THashMap<int, NComplexTypes::TYsonServerToClientConverter>& anyConverters);
+        const THashMap<int, NComplexTypes::TYsonServerToClientConverter>& anyConverters,
+        const std::optional<std::string>& tableMetaColumn = std::nullopt);
 
     // Converts a cell to an Any cell using the provided converter.
     // If |converter| is non-null: calls the |converter| to produce named-format YSON in |ysonBuffer|.
@@ -129,12 +132,19 @@ protected:
     const NLogging::TLogger Logger;
 
 private:
+    struct TPendingPlannedRead
+    {
+        i64 BeginOffset{};
+        i64 EndOffset{};
+        TDynamicTableSourcePartitionSpecPtr Spec;
+    };
+
     IStatusErrorStatePtr ReadErrorState_;
     NApi::IClientPtr Client_;
     NConcurrency::IReconfigurableThroughputThrottlerPtr Throttler_;
 
-    std::atomic<i64> PersistedOffsetExclusive_;
-    std::vector<std::pair<i64, TSystemTimestamp>> PendingPlannedTimestamps_;
+    std::atomic<i64> PersistedOffsetExclusive_ = -1;
+    std::vector<TPendingPlannedRead> PendingPlannedReads_;
     TFuture<NApi::ITableReaderPtr> ReaderFuture_;
     i64 CurrentOffset_ = 0;
 
@@ -144,6 +154,8 @@ private:
 DEFINE_REFCOUNTED_TYPE(TSource);
 
 ////////////////////////////////////////////////////////////////////////////////
+
+using TLegacyReadRanges = THashMap<TRangeId, std::pair<i64, i64>>;
 
 struct TSourceControllerTable
     : public virtual NYTree::TYsonStruct
@@ -161,25 +173,23 @@ struct TSourceControllerTable
     // Position of this table's directory name within its (Era, EventTimestamp) group.
     i64 EventOrdinal{};
 
-    std::optional<TInstant> PlannedStartTime;
-    TDuration PlannedReadDuration;
-    i64 PlannedProcessedRows{};
-    THashMap<TRangeId, TSystemTimestamp> PlannedRangeTimestamps;
+    TTableReadStatePtr ReadState;
 
-    i64 DistributedRows{};
+    // COMPAT(mikari): keep old progress in sync for rollback.
+    i64 LegacyDistributedRows{};
+    TLegacyReadRanges LegacyDistributingRanges;
 
-    THashMap<TRangeId, std::pair<i64, i64>> DistributingRanges; // rangeId -> (rangeBegin, rangeEnd).
-
-    TSystemTimestamp GetPlannedTimestamp(i64 rowIndex) const;
+    void SetLimit(i64 limit, TSystemTimestamp now);
+    bool CanSchedule() const;
+    void ScheduleRange(TRangeId rangeId, i64 maxRowCount, double plannedRowsPerSecond);
+    bool FinishRange(TRangeId rangeId);
+    void SkipRemainingRows();
 
     i64 GetNotDistributedRows() const;
 
     std::string GetName() const;
 
     std::tuple<i64, TSystemTimestamp, i64> GetOrderingKey() const; // Era, EventTimestamp, EventOrdinal
-    std::tuple<i64, TSystemTimestamp, TSystemTimestamp, std::string> GetV1OrderingKey() const;
-
-    void SkipRemainingRows();
 
     REGISTER_YSON_STRUCT(TSourceControllerTable);
 
@@ -187,6 +197,23 @@ struct TSourceControllerTable
 };
 
 DEFINE_REFCOUNTED_TYPE(TSourceControllerTable);
+
+i64 CalculateRemainingRowCount(
+    const TSourceControllerTable& table,
+    const THashMap<TRangeId, i64>& committedOffsets);
+
+bool IsReadFinished(const TSourceControllerTable& table);
+
+bool HasUnreportedRanges(
+    const TTableReadState& state,
+    const THashMap<TRangeId, i64>& committedOffsets);
+
+TSystemTimestamp CalculateFutureTimestamp(
+    const TSourceControllerTable& table,
+    const THashMap<TRangeId, i64>& committedOffsets,
+    TSystemTimestamp now);
+
+////////////////////////////////////////////////////////////////////////////////
 
 struct TClusterProgress
     : public NYTree::TYsonStruct
@@ -249,7 +276,6 @@ struct TSourceControllerState
 
     TInstant ActiveClusterUnavailableSince;
 
-    std::optional<EMigrationMode> Mode;
     std::optional<i64> CutoverEra;
     std::optional<TSystemTimestamp> CutoverEventTimestamp;
     std::vector<std::string> CutoverProcessedTableNames;
@@ -294,13 +320,11 @@ public:
     void Sync() final;
     void Commit() final;
 
-    void ProcessPartitionStatuses(const THashMap<TKey, TExtendedSourcePartitionStatusPtr>& statuses) override;
+    void UpdatePartitionStatuses(const THashMap<TKey, TExtendedSourcePartitionStatusPtr>& statuses) override;
     void CheckDistributionFinished();
 
     void UpdateMetrics();
-    std::optional<THashMap<TKey, NYTree::IMapNodePtr>> ListKeys() override;
-
-    std::optional<TStreamTraverseDataPtr> GetFutureKeysStreamTraverseData() override;
+    std::optional<TSourceObservation> ObservePartitions(const THashSet<TKey>& ownedKeys) override;
 
     static TSystemTimestamp CalculateEventWatermark(
         TSystemTimestamp tableEventTimestamp,
@@ -308,49 +332,35 @@ public:
         bool isIdle,
         const std::optional<TDuration>& idleWatermarkDelay);
 
-    static void InitializePlannedTimestamps(
-        const TDynamicTableSourceParametersPtr& dynamicParameters,
-        const TSourceControllerTablePtr& table,
-        TInstant now);
-
-    static void ReplanRemainingReads(
-        const TDynamicTableSourceParametersPtr& dynamicParameters,
-        const TSourceControllerTablePtr& table,
-        TInstant now);
-
-    static TSystemTimestamp GetFuturePlannedTimestamp(
-        const TSourceControllerTablePtr& table,
-        TSystemTimestamp now);
-
     static double GetDesiredRowsPerSecond(
         const TDynamicTableSourceParametersPtr& dynamicParameters,
-        const TSourceControllerTablePtr& distributingTable);
-
-    static i64 GetRemainingTableRows(
-        const TSourceControllerTablePtr& distributingTable,
-        const THashMap<TRangeId, i64>& committedOffsetsExclusive);
+        const TSourceControllerTable* distributingTable);
 
     static THashMap<TRangeId, NYTree::IMapNodePtr> DoDistributing(
         const TDynamicTableSourceParametersPtr& dynamicParameters,
         double desiredRangeRowsPerSecond,
         const THashMap<TRangeId, i64>& committedOffsetsExclusive,
-        // Table with not distributed range. DistributedRows and DistributingRanges are modified inplace.
         const TSourceControllerTablePtr& distributingTable,
-        std::function<TRangeId()> rangeIdGenerator);
+        std::function<TRangeId()> rangeIdGenerator,
+        TSystemTimestamp now);
+
+    static THashMap<TRangeId, NYTree::IMapNodePtr> BuildPartitionSpecs(
+        const TSourceControllerTablePtr& table,
+        double totalRowsPerSecond,
+        double rangeRowsPerSecond);
 
     static void FilterTables(
         std::vector<TSourceControllerTablePtr>& tables,
         const TDynamicTableSourceParametersPtr& dynamicSourceParameters,
         const TSourceControllerTablePtr& lastProcessingTable,
         const TEventNameOrderPtr& nameOrder = {},
-        EMigrationMode mode = EMigrationMode::V2,
         std::optional<i64> cutoverEra = {},
         std::optional<TSystemTimestamp> cutoverEventTimestamp = {},
         const std::vector<std::string>& cutoverProcessedTableNames = {});
 
     static double GetDesiredRangeRowsPerSecond(
         const TDynamicTableSourceParametersPtr& dynamicParameters,
-        const TSourceControllerTablePtr& distributingTable);
+        const TSourceControllerTable* distributingTable);
 
     static TSystemTimestamp ExtractTimestamp(
         const NYTree::INodePtr& node,
@@ -365,34 +375,20 @@ public:
         const TSourceControllerTablePtr& lastProcessingTable,
         i64 era,
         const TEventNameOrderPtr& nameOrder = {},
-        EMigrationMode mode = EMigrationMode::V2,
         std::optional<i64> cutoverEra = {},
         std::optional<TSystemTimestamp> cutoverEventTimestamp = {},
         const std::vector<std::string>& cutoverProcessedTableNames = {});
 
-    static void InitializeMigrationState(
-        TSourceControllerState* state,
-        bool isNativeV2Source);
-
-    static void UpdateMigrationState(
-        TSourceControllerState* state,
-        bool allowV1Migration,
-        const std::vector<TSourceControllerTablePtr>& tables,
-        const NLogging::TLogger& publicLogger);
-
     static bool IsTableLess(
         const TSourceControllerTablePtr& lhs,
-        const TSourceControllerTablePtr& rhs,
-        EMigrationMode mode);
+        const TSourceControllerTablePtr& rhs);
 
     static bool IsSameTableKey(
         const TSourceControllerTablePtr& lhs,
-        const TSourceControllerTablePtr& rhs,
-        EMigrationMode mode);
+        const TSourceControllerTablePtr& rhs);
 
     static void SortTables(
-        std::vector<TSourceControllerTablePtr>& tables,
-        EMigrationMode mode);
+        std::vector<TSourceControllerTablePtr>& tables);
 
     static std::pair<NYPath::TRichYPath, NYTree::INodePtr> ResolveTable(
         const NApi::IClientPtr& client,
@@ -406,9 +402,7 @@ public:
     static void UpdateControllerState(
         TSourceControllerState* state,
         const std::vector<TSourceControllerTablePtr>& tables,
-        const NLogging::TLogger& publicLogger,
-        EMigrationMode mode = EMigrationMode::V2,
-        std::function<void(const TSourceControllerTablePtr&)> onTableStarted = {});
+        const NLogging::TLogger& publicLogger);
 
     static bool ApplyRestartInstantLogic(
         TSourceControllerState* state,
@@ -426,7 +420,6 @@ public:
         i64 era,
         const TSourceControllerTablePtr& lastProcessingTable,
         const TEventNameOrderPtr& nameOrder,
-        EMigrationMode mode,
         std::optional<i64> cutoverEra,
         std::optional<TSystemTimestamp> cutoverEventTimestamp,
         std::vector<std::string> cutoverProcessedTableNames);
@@ -446,7 +439,7 @@ public:
         const TSourceControllerTablePtr& current,
         const TSourceControllerTablePtr& serving,
         const TSourceControllerTablePtr& resumeFrom,
-        TInstant now,
+        TSystemTimestamp now,
         const TDynamicTableSourceParametersPtr& dynamicParameters);
 
     static std::optional<TFailoverDecision> DecideFailover(
@@ -454,7 +447,7 @@ public:
         const TSourceControllerTablePtr& servingReplica,
         const THashMap<std::string, TSourceControllerTablePtr>& stash,
         const NLogging::TLogger& publicLogger,
-        TInstant now,
+        TSystemTimestamp now,
         const TDynamicTableSourceParametersPtr& dynamicParameters);
 
     static void StashRangesForCleanup(
@@ -469,6 +462,9 @@ public:
         std::vector<TSourceControllerTablePtr>& tables,
         const TSourceControllerTablePtr& current);
 
+protected:
+    TFutureStreamInflight BuildFutureInflight(TSystemTimestamp now) const;
+
 private:
     bool CheckDistributingTable();
 
@@ -481,7 +477,6 @@ private:
         i64 era,
         const TSourceControllerTablePtr& lastProcessingTable,
         const TEventNameOrderPtr& nameOrder,
-        EMigrationMode mode,
         std::optional<i64> cutoverEra,
         std::optional<TSystemTimestamp> cutoverEventTimestamp,
         const std::vector<std::string>& cutoverProcessedTableNames);
@@ -492,7 +487,6 @@ private:
         i64 era,
         const TSourceControllerTablePtr& lastProcessingTable,
         const TEventNameOrderPtr& nameOrder,
-        EMigrationMode mode,
         std::optional<i64> cutoverEra,
         std::optional<TSystemTimestamp> cutoverEventTimestamp,
         const std::vector<std::string>& cutoverProcessedTableNames);
@@ -503,7 +497,6 @@ private:
         i64 era,
         const TSourceControllerTablePtr& lastProcessingTable,
         const TEventNameOrderPtr& nameOrder,
-        EMigrationMode mode,
         std::optional<i64> cutoverEra,
         std::optional<TSystemTimestamp> cutoverEventTimestamp,
         const std::vector<std::string>& cutoverProcessedTableNames);
@@ -527,6 +520,12 @@ private:
 
 std::pair<i64, i64> GetRowIndexRange(const NYPath::TRichYPath& path);
 void SetRowIndexRange(NYPath::TRichYPath& path, i64 lower, i64 upper);
+
+TSystemTimestamp ComputePlannedTimestamp(
+    i64 rowIndex,
+    std::pair<i64, i64> rowIndexRange,
+    TSystemTimestamp plannedTimestamp,
+    TDuration plannedReadDuration);
 
 // Compares path & cluster.
 bool IsOneTable(NYPath::TRichYPath& a, NYPath::TRichYPath& b);

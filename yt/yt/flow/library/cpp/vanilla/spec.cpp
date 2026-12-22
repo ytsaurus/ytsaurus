@@ -1,8 +1,13 @@
 #include "spec.h"
 
+#include <yt/yt/flow/library/cpp/common/pipeline_ui_link.h>
+
+#include <yt/yt/core/logging/log.h>
+
 #include <yt/yt/core/ytree/convert.h>
 #include <yt/yt/core/ytree/ephemeral_node_factory.h>
 #include <yt/yt/core/ytree/fluent.h>
+#include <yt/yt/core/ytree/ypath_client.h>
 
 #include <yt/yt/core/yson/string.h>
 
@@ -13,13 +18,42 @@
 
 namespace NYT::NFlow {
 
+using namespace NSecurityClient;
 using namespace NYTree;
 using namespace NYson;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+static const NLogging::TLogger Logger("FlowVanillaSpec");
+
+void ValidateVanillaOperationAcl(const TSerializableAccessControlList& acl)
+{
+    constexpr auto OperationPermissions = EPermission::Read | EPermission::Manage | EPermission::Administer;
+    for (int aceIndex = 0; aceIndex < std::ssize(acl.Entries); ++aceIndex) {
+        const auto& entry = acl.Entries[aceIndex];
+        try {
+            ValidateAceCorrect(entry);
+            // clang-format off
+            THROW_ERROR_EXCEPTION_IF(Any(entry.Permissions & ~OperationPermissions), "Only %Qlv, %Qlv and %Qlv permissions are allowed in operation ACL, got %Qlv",
+                EPermission::Read,
+                EPermission::Manage,
+                EPermission::Administer,
+                entry.Permissions);
+            // clang-format on
+        } catch (const std::exception& ex) {
+            THROW_ERROR TError("Invalid vanilla operation ACL entry %v", aceIndex)
+                .With("ace_index", aceIndex)
+                .With(TError(ex));
+        }
+    }
+}
+
 IMapNodePtr BuildVanillaOperationSpec(const TVanillaSpec& spec)
 {
+    if (spec.Acl) {
+        ValidateVanillaOperationAcl(*spec.Acl);
+    }
+
     // clang-format off
     auto node = BuildYsonNodeFluently()
         .BeginMap()
@@ -40,6 +74,7 @@ IMapNodePtr BuildVanillaOperationSpec(const TVanillaSpec& spec)
             .DoIf(static_cast<bool>(spec.Description), [&] (auto fluent) {
                 fluent.Item("description").Value(spec.Description);
             })
+            .OptionalItem("acl", spec.Acl)
             .Item("annotations").BeginMap()
                 .Item("solomon_resolver_tag").Value(spec.SolomonResolverTag)
                 .Item("solomon_resolver_ports").BeginList()
@@ -54,6 +89,9 @@ IMapNodePtr BuildVanillaOperationSpec(const TVanillaSpec& spec)
                     .Item("cpu_limit").Value(task.CpuLimit)
                     .DoIf(task.SetContainerCpuLimit, [&] (auto fluent) {
                         fluent.Item("set_container_cpu_limit").Value(true);
+                    })
+                    .DoIf(task.EnableRpcProxyInJobProxy, [&] (auto fluent) {
+                        fluent.Item("enable_rpc_proxy_in_job_proxy").Value(true);
                     })
                     .DoIf(task.PortCount > 0, [&] (auto fluent) {
                         fluent.Item("port_count").Value(task.PortCount);
@@ -99,6 +137,24 @@ IMapNodePtr BuildVanillaOperationSpec(const TVanillaSpec& spec)
 
 namespace {
 
+constexpr TStringBuf FlowUiDescriptionKey = "Flow UI";
+constexpr TStringBuf FlowUiLinkTitle = "Open pipeline graph";
+
+INodePtr BuildFlowUiLinkNode(const TPipelineUiLink& link, const NYPath::TYPath& pipelinePath)
+{
+    auto node = GetEphemeralNodeFactory()->CreateMap();
+    node->AddChild("href", ConvertToNode(link.Href));
+    node->AddChild("text", ConvertToNode(Format("%v:%v", link.Cluster, pipelinePath)));
+    node->AddChild("title", ConvertToNode(FlowUiLinkTitle));
+    node->MutableAttributes()->Set("_type_tag", "url");
+    return node;
+}
+
+bool IsSupportedDescription(const INodePtr& description)
+{
+    return description->GetType() == ENodeType::Map && !description->Attributes().Contains("_type_tag");
+}
+
 TString GetSecretEnvOrThrow(const std::string& name)
 {
     auto value = GetEnv(TString(name));
@@ -109,6 +165,41 @@ TString GetSecretEnvOrThrow(const std::string& name)
 }
 
 } // namespace
+
+IMapNodePtr WithFlowPipelineUiLink(
+    const IMapNodePtr& operationSpec,
+    const std::string& pipelineCluster,
+    const NYPath::TYPath& pipelinePath) noexcept
+{
+    try {
+        auto description = operationSpec->FindChild("description");
+        if (description && !IsSupportedDescription(description)) {
+            return operationSpec;
+        }
+
+        auto link = BuildPipelineUiGraphLink(pipelineCluster, pipelinePath);
+        bool hasFlowUiEntry = description && description->AsMap()->FindChild(std::string(FlowUiDescriptionKey));
+        if (!link && !hasFlowUiEntry) {
+            return operationSpec;
+        }
+
+        auto linkedSpec = CloneNode(operationSpec)->AsMap();
+        auto linkedDescription = linkedSpec->FindChild("description");
+        if (!linkedDescription) {
+            linkedDescription = GetEphemeralNodeFactory()->CreateMap();
+            linkedSpec->AddChild("description", linkedDescription);
+        }
+        linkedDescription->AsMap()->RemoveChild(std::string(FlowUiDescriptionKey));
+        if (link) {
+            linkedDescription->AsMap()->AddChild(std::string(FlowUiDescriptionKey), BuildFlowUiLinkNode(*link, pipelinePath));
+        }
+        return linkedSpec;
+    } catch (const std::exception& ex) {
+        YT_TLOG_WARNING("Failed to add the Flow UI link to the vanilla operation description")
+            .With(ex);
+        return operationSpec;
+    }
+}
 
 void ValidateSecretEnv(const std::vector<std::string>& secretEnv)
 {

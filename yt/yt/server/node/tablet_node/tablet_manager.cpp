@@ -4,6 +4,7 @@
 #include "automaton.h"
 #include "backup_manager.h"
 #include "bootstrap.h"
+#include "chunk_prolongator.h"
 #include "config.h"
 #include "hunk_chunk.h"
 #include "hunk_lock_manager.h"
@@ -158,6 +159,30 @@ using namespace NDistributedThrottler;
 using NLsm::EStoreRotationReason;
 using NYT::FromProto;
 using NYT::ToProto;
+
+////////////////////////////////////////////////////////////////////////////////
+
+namespace {
+
+void DeserializeTableConfigPatches(
+    TRawTableSettings* settings,
+    const TYsonString& globalPatch,
+    const TYsonString& experiments)
+{
+    // COMPAT(dave11ar): Old mutations must still fail before changing tablet state.
+    if (GetCurrentMutationEffectiveReign() < ETabletReign::ResilientTableConfigPatches) {
+        settings->GlobalPatch = globalPatch
+            ? ConvertTo<TTableConfigPatchPtr>(globalPatch)
+            : New<TTableConfigPatch>();
+        settings->Experiments = experiments
+            ? ConvertTo<std::map<std::string, TTableConfigExperimentPtr>>(experiments)
+            : std::map<std::string, TTableConfigExperimentPtr>();
+    } else {
+        settings->DeserializePatches(globalPatch, experiments);
+    }
+}
+
+} // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -650,7 +675,9 @@ public:
                 .With("BackingStoreId", backingStore->GetId());
 
             if (auto* tablet = FindTablet(store->GetTabletId())) {
-                tablet->GetStructuredLogger()->OnBackingStoreReleased(store, backingStore);
+                if (const auto& logger = tablet->GetStructuredLogger()) {
+                    logger->OnBackingStoreReleased(store, backingStore);
+                }
             }
         }
     }
@@ -945,7 +972,7 @@ private:
             return Owner_->Slot_->GetAutomatonInvoker(EAutomatonThreadQueue::Default);
         }
 
-        IInvokerPtr GetStorageHeavyInvoker() const override
+        IPrioritizedInvokerPtr GetStorageHeavyInvoker() const final
         {
             return Owner_->Bootstrap_->GetStorageHeavyInvoker();
         }
@@ -1073,7 +1100,7 @@ private:
 
     TRingQueue<TTablet*> PrelockedTablets_;
 
-    THashSet<IDynamicStorePtr> OrphanedStores_;
+    THashSet<TSortedDynamicStorePtr> OrphanedStores_;
     THashMap<TTabletId, std::unique_ptr<TTablet>> OrphanedTablets_;
 
     const TPeriodicExecutorPtr DecommissionCheckExecutor_;
@@ -1388,12 +1415,7 @@ private:
             ? TYsonString(request->replicatable_content().custom_runtime_data())
             : TYsonString();
         auto serializationType = FromProto<ETabletTransactionSerializationType>(request->serialization_type());
-
-        // COMPAT(alexelexa)
-        TInstant mountTime;
-        if (mutationContext->Request().Reign >= static_cast<int>(ETabletReign::AddTabletMountTime)) {
-            mountTime = mutationContext->GetTimestamp();
-        }
+        auto mountTime = mutationContext->GetTimestamp();
 
         rawSettings.DropIrrelevantExperiments(
             {
@@ -1863,9 +1885,10 @@ private:
 
         TRawTableSettings newRawSettings(tablet->RawSettings());
 
-        newRawSettings.Experiments = ConvertTo<std::map<std::string, TTableConfigExperimentPtr>>(
+        DeserializeTableConfigPatches(
+            &newRawSettings,
+            TYsonString(request->global_patch()),
             TYsonString(request->experiments()));
-        newRawSettings.GlobalPatch = ConvertTo<TTableConfigPatchPtr>(TYsonString(request->global_patch()));
 
         auto descriptor = GetTableConfigExperimentDescriptor(tablet);
         newRawSettings.DropIrrelevantExperiments(descriptor);
@@ -2330,6 +2353,10 @@ private:
                     }
                 }
 
+                for (auto chunkId : tablet->ChunkProlongator()->ProlongedChunks()) {
+                    ToProto(response.add_prolonged_chunks_to_remove(), chunkId);
+                }
+
                 // NB: Do not unregister master avenue since it still has pending messages.
                 // It will be unregistered later by TReqUnregisterMasterAvenueEndpoint message.
 
@@ -2443,6 +2470,10 @@ private:
     void HydraTrimRows(TReqTrimRows* request)
     {
         auto tabletId = FromProto<TTabletId>(request->tablet_id());
+        auto minTimestamp = request->has_min_timestamp()
+            ? FromProto<TTimestamp>(request->min_timestamp())
+            : MinTimestamp;
+
         auto* tablet = FindTablet(tabletId);
         if (!tablet) {
             return;
@@ -2463,6 +2494,9 @@ private:
         NRpc::TCurrentAuthenticationIdentityGuard identityGuard(&identity);
 
         UpdateTrimmedRowCount(tablet, trimmedRowCount);
+        if (minTimestamp != MinTimestamp) {
+            tablet->ChaosData()->LastSuccessfulTrimTimestamp.store(minTimestamp);
+        }
     }
 
     void HydraRotateStore(TReqRotateStore* request)
@@ -2770,15 +2804,29 @@ private:
         }
 
         auto tabletId = FromProto<TTabletId>(request->tablet_id());
-        auto* tablet = FindTablet(tabletId);
+        auto lock = request->lock();
+        // COMPAT(akozhikhov).
+        auto* tablet = lock && request->has_mount_revision()
+            ? GetTabletOrThrow(tabletId)
+            : FindTablet(tabletId);
         if (!tablet) {
             return;
+        }
+
+        // COMPAT(akozhikhov): In newer version has_mount_revision is always true.
+        if (request->has_mount_revision()) {
+            auto mountRevision = FromProto<NHydra::TRevision>(request->mount_revision());
+            if (lock) {
+                tablet->ValidateMountRevision(mountRevision);
+                ValidateTabletMounted(tablet);
+            } else if (tablet->GetMountRevision() != mountRevision) {
+                return;
+            }
         }
 
         const auto& hunkLockManager = tablet->GetHunkLockManager();
 
         auto hunkStoreId = FromProto<THunkStoreId>(request->store_id());
-        auto lock = request->lock();
         if (!lock) {
             auto lockCount = hunkLockManager->GetPersistentLockCount(hunkStoreId);
             if (lockCount > 0) {
@@ -2793,7 +2841,7 @@ private:
 
         auto hunkCellId = FromProto<TCellId>(request->hunk_cell_id());
         auto hunkTabletId = FromProto<TTabletId>(request->hunk_tablet_id());
-        auto hunkMountRevision = FromProto<NHydra::TRevision>(request->mount_revision());
+        auto hunkMountRevision = FromProto<NHydra::TRevision>(request->hunk_mount_revision());
 
         if (lock) {
             hunkLockManager->RegisterHunkStore(hunkStoreId, hunkCellId, hunkTabletId, hunkMountRevision);
@@ -2859,7 +2907,7 @@ private:
 
         auto hunkCellId = FromProto<TCellId>(request->hunk_cell_id());
         auto hunkTabletId = FromProto<TTabletId>(request->hunk_tablet_id());
-        auto hunkMountRevision = FromProto<NHydra::TRevision>(request->mount_revision());
+        auto hunkMountRevision = FromProto<NHydra::TRevision>(request->hunk_mount_revision());
         auto hunkStoreId = FromProto<THunkStoreId>(request->store_id());
         auto lock = request->lock();
 
@@ -3027,6 +3075,11 @@ private:
 
             hunkChunk->Unlock(transaction->GetId(), EObjectLockMode::Exclusive);
             tablet->UpdateDanglingHunkChunks(hunkChunk);
+        }
+
+        for (const auto& protoChunkId : request->prolonged_chunks_to_remove()) {
+            auto chunkId = FromProto<TChunkId>(protoChunkId);
+            tablet->ChunkProlongator()->InsertChunkIntoDeprolongationQueue(chunkId);
         }
 
         CheckIfTabletFullyFlushed(tablet);
@@ -3381,6 +3434,20 @@ private:
             }
         }
 
+        for (const auto& protoChunkId : request->prolonged_chunks_to_remove()) {
+            auto chunkId = FromProto<TChunkId>(protoChunkId);
+            tablet->ChunkProlongator()->ProlongedChunks().erase(chunkId);
+        }
+
+        for (const auto& protoChunkId : request->prolonged_chunks_to_add()) {
+            auto chunkId = FromProto<TChunkId>(protoChunkId);
+            auto [_, inserted] = tablet->ChunkProlongator()->ProlongedChunks().insert(chunkId);
+
+            YT_TLOG_DEBUG_UNLESS(inserted,
+                "Same chunk has been prolonged more than once")
+                .With("ChunkId", chunkId);
+        }
+
         auto retainedTimestamp = std::max(
             tablet->GetRetainedTimestamp(),
             static_cast<TTimestamp>(request->retained_timestamp()));
@@ -3704,17 +3771,10 @@ private:
                 .With("write_pull_rows_transaction_id", chaosData->PreparedWritePulledRowsTransactionId.Load());
         }
 
-        // COMPAT(savrus)
-        int reign = GetCurrentMutationContext()->Request().Reign;
-        if (reign >= static_cast<int>(ETabletReign::CheckChaosTransactionsInPrepare) ||
-            (reign < static_cast<int>(ETabletReign::Start_25_2) &&
-            reign >= static_cast<int>(ETabletReign::CheckChaosTransactionsInPrepare_25_1)))
-        {
-            if (chaosData->PreparedAdvanceReplicationProgressTransactionId.Load()) {
-                THROW_ERROR_EXCEPTION("Another replication progress advance is in progress")
-                    .With("transaction_id", transaction->GetId())
-                    .With("advance_replication_progress_transaction_id", chaosData->PreparedAdvanceReplicationProgressTransactionId.Load());
-            }
+        if (chaosData->PreparedAdvanceReplicationProgressTransactionId.Load()) {
+            THROW_ERROR_EXCEPTION("Another replication progress advance is in progress")
+                .With("transaction_id", transaction->GetId())
+                .With("advance_replication_progress_transaction_id", chaosData->PreparedAdvanceReplicationProgressTransactionId.Load());
         }
 
         auto newProgress = FromProto<NChaosClient::TReplicationProgress>(request->new_replication_progress());
@@ -3914,17 +3974,10 @@ private:
                 .With("advance_replication_progress_transaction_id", chaosData->PreparedAdvanceReplicationProgressTransactionId.Load());
         }
 
-        // COMPAT(savrus)
-        int reign = GetCurrentMutationContext()->Request().Reign;
-        if (reign >= static_cast<int>(ETabletReign::CheckChaosTransactionsInPrepare) ||
-            (reign < static_cast<int>(ETabletReign::Start_25_2) &&
-            reign >= static_cast<int>(ETabletReign::CheckChaosTransactionsInPrepare_25_1)))
-        {
-            if (chaosData->PreparedWritePulledRowsTransactionId.Load()) {
-                THROW_ERROR_EXCEPTION("Another pulled rows write is in progress")
-                    .With("transaction_id", transaction->GetId())
-                    .With("write_pull_rows_transaction_id", chaosData->PreparedWritePulledRowsTransactionId.Load());
-            }
+        if (chaosData->PreparedWritePulledRowsTransactionId.Load()) {
+            THROW_ERROR_EXCEPTION("Another pulled rows write is in progress")
+                .With("transaction_id", transaction->GetId())
+                .With("write_pull_rows_transaction_id", chaosData->PreparedWritePulledRowsTransactionId.Load());
         }
 
         if (tablet->IsActiveServant()) {
@@ -4579,14 +4632,14 @@ private:
 
         store->SetStoreState(EStoreState::Orphaned);
 
-        if (!store->IsDynamic()) {
+        if (!store->IsDynamic() || !store->IsSorted()) {
             return;
         }
 
-        auto dynamicStore = store->AsDynamic();
-        auto lockCount = dynamicStore->GetLockCount();
+        auto sortedDynamicStore = store->AsSortedDynamic();
+        auto lockCount = sortedDynamicStore->GetLockCount();
         if (lockCount > 0) {
-            YT_VERIFY(OrphanedStores_.insert(dynamicStore).second);
+            YT_VERIFY(OrphanedStores_.insert(sortedDynamicStore).second);
             YT_TLOG_INFO("Dynamic memory store is orphaned and will be kept")
                 .With("StoreId", store->GetId())
                 .With("TabletId", tablet->GetId())
@@ -4689,7 +4742,7 @@ private:
                 continue;
             }
 
-            // Fast path: transaction abort has  already been requested.
+            // Fast path: transaction abort has already been requested.
             if (transaction->GetTransientState() == ETransactionState::TransientAbortPrepared) {
                 continue;
             }
@@ -5184,17 +5237,12 @@ private:
                     TYsonString(tableSettings.hunk_writer_options()), tabletId),
                 .TabletBalancerConfig = tabletBalancerConfig,
             },
-            // COMPAT(ifsmirnov)
-            .GlobalPatch = tableSettings.has_global_patch()
-                ? ConvertTo<TTableConfigPatchPtr>(TYsonString(tableSettings.global_patch()))
-                : New<TTableConfigPatch>(),
         };
 
-        // COMPAT(ifsmirnov)
-        if (tableSettings.has_experiments()) {
-            settings.Experiments = ConvertTo<std::map<std::string, TTableConfigExperimentPtr>>(
-                TYsonString(tableSettings.experiments()));
-        }
+        DeserializeTableConfigPatches(
+            &settings,
+            TYsonString(tableSettings.global_patch()),
+            TYsonString(tableSettings.experiments()));
 
         // COMPAT(ifsmirnov)
         if (GetCurrentMutationEffectiveReign() < ETabletReign::RawIOConfigNodes) {
@@ -5788,6 +5836,7 @@ private:
         // Applying new settings is a rather expensive operation: it is a mutation to say the least.
         // Even more, this mutation restarts replication pipelines and other background processes,
         // so we'd like to avoid unnecessary reconfigurations. It is necessary if:
+        //   - previous patches failed to deserialize and now obsolete error should be dropped;
         //   - global config has changed;
         //   - the set of matching experiments has changed;
         //   - a patch of a matching auto-applied experiment has changed.
@@ -5806,6 +5855,12 @@ private:
         }
 
         const auto& currentSettings = tablet->RawSettings();
+
+        // Background config updates have already passed deserialization and validation
+        // in the dynamic config manager, so applying one clears stale deserialization errors.
+        if (!currentSettings.DeserializationErrors.empty()) {
+            return scheduleUpdate();
+        }
 
         // Check for global config changes.
         if (!static_cast<TTableConfigPatchPtr>(patch)->IsEqual(currentSettings.GlobalPatch)) {

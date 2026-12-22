@@ -1,11 +1,14 @@
 #include <yt/yt/core/test_framework/framework.h>
 
 #include "control_thread.h"
+#include "scheduling_strategy_host.h"
 
 #include <yt/yt/core/yson/null_consumer.h>
 
 #include <yt/yt/core/ytree/node.h>
 #include <yt/yt/core/ytree/convert.h>
+
+#include <library/cpp/yt/string/stream.h>
 
 #include <util/stream/null.h>
 
@@ -182,6 +185,16 @@ private:
     TLockProtectedMap<TOperationId, TOperationStatistics> StatsByOperationId_;
 };
 
+class TThrowingOutputStream
+    : public IOutputStream
+{
+private:
+    void DoWrite(const void* /*data*/, size_t /*length*/) override
+    {
+        THROW_ERROR_EXCEPTION("Event log write failed");
+    }
+};
+
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -263,7 +276,37 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST_F(TControlThreadTest, TestSingleOperation)
+TEST(TStrategyHostTest, CloseEventLoggerFlushesLocalTail)
+{
+    std::vector<TExecNodePtr> execNodes;
+    std::vector<IInvokerPtr> nodeShardInvokers;
+    TStdStringStream output;
+    TStrategyHost host(&execNodes, &output, nullptr, nodeShardInvokers);
+
+    NYTree::BuildYsonListFragmentFluently(host.GetEventLogConsumer())
+        .Item().Value(42);
+
+    host.CloseEventLogger();
+
+    EXPECT_EQ(
+        NYTree::ConvertTo<std::vector<int>>(TYsonStringBuf(output.Str(), EYsonType::ListFragment)),
+        std::vector<int>{42});
+}
+
+TEST(TStrategyHostTest, CloseEventLoggerPropagatesLocalWriteError)
+{
+    std::vector<TExecNodePtr> execNodes;
+    std::vector<IInvokerPtr> nodeShardInvokers;
+    TThrowingOutputStream output;
+    TStrategyHost host(&execNodes, &output, nullptr, nodeShardInvokers);
+
+    NYTree::BuildYsonListFragmentFluently(host.GetEventLogConsumer())
+        .Item().Value(42);
+
+    EXPECT_THROW_WITH_SUBSTRING(host.CloseEventLogger(), "Event log write failed");
+}
+
+TEST_F(TControlThreadTest, SingleOperation)
 {
     const auto earliestTime = TInstant::ParseIso8601("2019-01-01T12:00:00+00:00");
     auto simulatorConfig = New<TSchedulerSimulatorConfig>();
@@ -298,7 +341,7 @@ TEST_F(TControlThreadTest, TestSingleOperation)
     statisticsOutput.ExpectNoPreemption(operations[0]);
 }
 
-TEST_F(TControlThreadTest, TestTwoComplementaryOperations)
+TEST_F(TControlThreadTest, TwoComplementaryOperations)
 {
     const auto earliestTime = TInstant::ParseIso8601("2019-01-01T12:00:00+00:00");
     auto simulatorConfig = New<TSchedulerSimulatorConfig>();
@@ -339,7 +382,7 @@ TEST_F(TControlThreadTest, TestTwoComplementaryOperations)
     statisticsOutput.ExpectNoPreemption(operations[1]);
 }
 
-TEST_F(TControlThreadTest, TestNormalPreemption)
+TEST_F(TControlThreadTest, NormalPreemption)
 {
     const auto earliestTime = TInstant::ParseIso8601("2019-01-01T12:00:00+00:00");
     auto simulatorConfig = New<TSchedulerSimulatorConfig>();

@@ -183,8 +183,11 @@ public:
 
     void SetMaxTabletSize(std::optional<i64> value);
 
+    void SetDesiredTabletCount(std::optional<int> value);
+
 private:
     void CheckTabletSizeInequalities() const;
+    void ValidateDesiredTabletCount(std::optional<int> value) const;
 
     void SetTabletSizeConstraint(std::optional<i64>* member, std::optional<i64> value);
 };

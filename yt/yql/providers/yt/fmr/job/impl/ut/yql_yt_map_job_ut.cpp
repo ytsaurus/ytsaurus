@@ -3,7 +3,9 @@
 #include <util/string/split.h>
 
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
+#include <yql/essentials/minikql/mkql_node_builder.h>
 #include <yql/essentials/minikql/mkql_node_printer.h>
+#include <yql/essentials/minikql/mkql_program_builder.h>
 
 #include <yt/yql/providers/yt/fmr/job/impl/yql_yt_job_impl.h>
 #include <yt/yql/providers/yt/fmr/process/yql_yt_job_fmr.h>
@@ -48,7 +50,7 @@ Y_UNIT_TEST_SUITE(MapTests) {
 
         {
             auto functionRegistry = CreateFunctionRegistry(CreateBuiltinRegistry());
-            TScopedAlloc alloc(__LOCATION__, NKikimr::TAlignedPagePoolCounters(),functionRegistry->SupportsSizedAllocators());
+            TScopedAlloc alloc(__LOCATION__);
             alloc.Ref().ForcefullySetMemoryYellowZone(false);
 
             TTypeEnvironment env(alloc);

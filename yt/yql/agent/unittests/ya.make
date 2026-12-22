@@ -11,6 +11,8 @@ SRCS(
 
 PEERDIR(
     yt/yql/agent
+    yt/yql/library/token_service
+    yt/yql/plugin/process
 
     yt/yt/library/named_value
 )

@@ -1,0 +1,43 @@
+LIBRARY()
+
+SRCS(
+    actors.h
+    bulk_mkql_upsert.cpp
+    common.cpp
+    common.h
+    defs.h
+    info_collector.cpp
+    info_collector.h
+    kqp_select.cpp
+    kqp_upsert.cpp
+    test_load_actor.cpp
+    test_load_actor.h
+    test_load_read_iterator.cpp
+)
+
+PEERDIR(
+    library/cpp/histogram/hdr
+    library/cpp/monlib/service/pages
+    contrib/ydb/core/base
+    contrib/ydb/core/kqp/common/events
+    contrib/ydb/core/kqp/common/simple
+    contrib/ydb/core/load_test/common
+    contrib/ydb/core/protos
+    contrib/ydb/core/tx/columnshard
+    contrib/ydb/core/tx/datashard
+    contrib/ydb/core/tx/schemeshard
+    contrib/ydb/core/tx/tx_proxy
+    contrib/ydb/core/ydb_convert
+    contrib/ydb/library/actors/core
+    contrib/ydb/library/services
+    contrib/ydb/public/api/protos
+    contrib/ydb/public/lib/base
+    contrib/ydb/public/sdk/cpp/src/client/proto
+    contrib/ydb/public/sdk/cpp/src/library/operation_id
+    contrib/ydb/services/kesus
+    contrib/ydb/services/metadata
+    contrib/ydb/services/persqueue_cluster_discovery
+    contrib/ydb/services/ydb
+)
+
+END()

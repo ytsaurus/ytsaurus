@@ -60,7 +60,7 @@ public class RequestProtoMapper {
         // Streams overrides for source computation.
         if (request.getStreamsCount() > 0) {
             var streamSpecsMapper = new StreamSpecsProtoMapper(streamsContext);
-            var streamSpecsOverride = streamSpecsMapper.fromProto(request.getStreamsList());
+            var streamSpecsOverride = streamSpecsMapper.fromProtoOverrides(request.getStreamsList());
             streamSpecs = streamSpecsOverride;
             builder.setStreamSpecsOverride(streamSpecsOverride);
         }
@@ -108,21 +108,14 @@ public class RequestProtoMapper {
 
         // Watermarks.
         var watermarks = new HashMap<String, Long>();
-        long minWatermark = Long.MAX_VALUE;
+        var systemWatermarks = new HashMap<String, Long>();
         for (var protoWatermark : request.getWatermarksList()) {
-            long watermark = protoWatermark.getWatermark();
-            if (minWatermark > watermark) {
-                minWatermark = watermark;
-            }
-            watermarks.put(protoWatermark.getStreamId(), watermark);
+            watermarks.put(protoWatermark.getStreamId(), protoWatermark.getWatermark());
+            systemWatermarks.put(protoWatermark.getStreamId(), protoWatermark.getSystemWatermark());
         }
-        // SwiftMap / SwiftOrderedSource computations never send watermarks;
-        // Fall back to 0 ("no event time has advanced").
-        if (watermarks.isEmpty()) {
-            minWatermark = 0L;
-        }
-        builder.setMinWatermark(minWatermark);
+        builder.setMinWatermark(job.getMinWatermark(watermarks));
         builder.setWatermarks(watermarks);
+        builder.setSystemWatermarks(systemWatermarks);
         return builder.build();
     }
 }

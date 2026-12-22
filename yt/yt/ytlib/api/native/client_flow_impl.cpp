@@ -6,6 +6,7 @@
 #include <yt/yt/ytlib/security_client/permission_cache.h>
 
 #include <yt/yt/flow/library/cpp/client/authentication.h>
+#include <yt/yt/flow/library/cpp/client/marker_validation.h>
 #include <yt/yt/flow/library/cpp/client/public.h>
 
 #include <yt/yt/flow/library/cpp/native_client/public.h>
@@ -153,23 +154,15 @@ TClient::TPipelineLeaderDescriptor TClient::DiscoverPipelineControllerLeader(con
     auto node = ConvertToNode(str);
     const auto& attributes = node->Attributes();
 
-    if (!attributes.Contains(PipelineFormatVersionAttribute)) {
-        THROW_ERROR_EXCEPTION(
-            "%v is not a valid pipeline; missing attribute %Qv",
-            pipelinePath,
-            PipelineFormatVersionAttribute);
-    }
-
-    if (auto version = attributes.Get<int>(PipelineFormatVersionAttribute);
-        version != CurrentPipelineFormatVersion)
-    {
-        THROW_ERROR_EXCEPTION(
-            "Invalid pipeline format version: expected %v, got %v",
-            CurrentPipelineFormatVersion,
-            version);
+    try {
+        ValidatePipelineFormatVersion(attributes);
+    } catch (const std::exception& ex) {
+        THROW_ERROR_EXCEPTION("Invalid Flow pipeline %v", pipelinePath)
+            .With(ex);
     }
 
     auto pipelineObjectId = attributes.Get<TObjectId>(IdAttribute);
+    std::optional<std::string> certificatePem;
 
     std::string address;
     auto lookupResultOrError = WaitFor(lookupFuture);
@@ -177,6 +170,9 @@ TClient::TPipelineLeaderDescriptor TClient::DiscoverPipelineControllerLeader(con
         auto [leaderInfo] = FromUnversionedRow<TYsonString>(lookupResultOrError.Value().Rowset->GetRows()[0]);
         if (leaderInfo) {
             address = TryGetString(leaderInfo.AsStringBuf(), Format("/%v", LeaderControllerRpcAddressField)).value_or("");
+            if (!address.empty()) {
+                certificatePem = TryGetString(leaderInfo.AsStringBuf(), Format("/%v", LeaderControllerCertificatePemField));
+            }
         }
     }
 
@@ -209,14 +205,20 @@ TClient::TPipelineLeaderDescriptor TClient::DiscoverPipelineControllerLeader(con
     return TPipelineLeaderDescriptor{
         .Address = std::move(address),
         .PipelineObjectId = pipelineObjectId,
+        .CertificatePem = std::move(certificatePem),
     };
 }
 
 TControllerServiceProxy TClient::CreatePipelineControllerLeaderProxy(const TPipelineLeaderDescriptor& descriptor)
 {
+    const auto& config = Connection_->GetConfig();
+
     // Cannot use ChannelFactory_ here because it injects internal TVM ticket.
-    auto rawChannel = Connection_->GetChannelFactory()->CreateChannel(descriptor.Address);
-    auto channel = Connection_->GetConfig()->FlowProxySignatureEnabled
+    auto rawChannel = Connection_->GetFlowControllerChannel(
+        descriptor.Address,
+        descriptor.CertificatePem);
+
+    auto channel = config->FlowProxySignatureEnabled
         ? New<TFlowSignatureInjectingChannel>(
             std::move(rawChannel),
             Connection_->GetSignatureGenerator(),
@@ -279,12 +281,17 @@ TGetPipelineDynamicSpecResult TClient::DoGetPipelineDynamicSpec(
 {
     auto executeArgument = BuildYsonStringFluently()
         .BeginMap()
+            .Item("view").Value(options.View)
+            .Item("blame").Value(options.Blame)
         .EndMap();
     auto executeResult = DoFlowExecute(pipelinePath, "get-pipeline-dynamic-spec", executeArgument, MakeFlowExecuteOptions(options));
     auto executeResultNode = ConvertTo<IMapNodePtr>(executeResult.Result);
     return {
         .Version = executeResultNode->GetChildValueOrThrow<TVersion>("version"),
         .Spec = ConvertToYsonString(executeResultNode->GetChildOrThrow("spec")),
+        .Blame = executeResultNode->FindChild("blame")
+            ? ConvertToYsonString(executeResultNode->GetChildOrThrow("blame"))
+            : TYsonString{},
     };
 }
 

@@ -26,6 +26,11 @@ struct TInputStoreContext
     THashSet<TStreamId> InputStreamIds;
 
     NTables::IInputMessagesPtr InputMessagesTable;
+
+    EInputDeduplication InputDeduplication = EInputDeduplication::InputMessages;
+    //! Streams deduplicated by frontiers unless the mode is input_messages.
+    THashSet<TStreamId> FrontierDeduplicationInputStreamIds;
+    NTables::IFrontierDeduplicationTablePtr FrontierDeduplicationTable;
 };
 
 DEFINE_REFCOUNTED_TYPE(TInputStoreContext);
@@ -46,12 +51,15 @@ struct IInputStore
     virtual void AdvanceSystemWatermark(TSystemTimestamp systemWatermark) = 0;
     virtual TSystemTimestamp GetSystemWatermark() const = 0;
 
+    //! #TFilterResult::Unprocessed preserves pointer identity and relative order from |messages|.
     virtual TFilterResult Filter(const std::vector<TInputMessageConstPtr>& messages, bool checkState) = 0;
 
     virtual void Register(const std::vector<TInputMessageConstPtr>& messages) = 0;
 
     virtual TFuture<void> Init() = 0;
     virtual void Sync(NApi::IDynamicTableTransactionPtr tx) = 0;
+    //! Called after the transaction passed to the last #Sync() commits.
+    virtual void Commit() = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(IInputStore);

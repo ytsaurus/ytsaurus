@@ -4,13 +4,20 @@ SET(YT_SPLIT_FACTOR 30)
 
 INCLUDE(${ARCADIA_ROOT}/yt/yt/tests/integration/YaMakeBoilerplateForTests.txt)
 
+YT_SPEC(yt/yt/tests/integration/spec_job_batching.yson)
+
+REQUIREMENTS(ram_disk:16)
+
 IF (SANITIZER_TYPE)
     REQUIREMENTS(
         cpu:36
         ram:48
     )
 ELSE()
+    # A clique on top of a full (Sequoia: 4-cell + ground) cluster does not fit the
+    # boilerplate default of cpu:10; cf. cpu:28 in yt/yt/tests/integration/size_l.
     REQUIREMENTS(
+        cpu:28
         ram:24
     )
 ENDIF()
@@ -18,6 +25,8 @@ ENDIF()
 PEERDIR(
     library/python/port_manager
     contrib/python/clickhouse-cityhash
+    contrib/python/confluent-kafka
+    contrib/python/protobuf
     yt/yt/tests/conftest_lib
     yt/yt/tests/library
     yt/python/yt/clickhouse
@@ -58,7 +67,9 @@ NO_CHECK_IMPORTS(base)
 TEST_SRCS(
     conftest.py
     test_atomicity.py
+    test_chunk_spec_cache.py
     test_clickhouse_schema.py
+    test_cluster_connection.py
     test_columnar_read.py
     test_common.py
     test_composite.py

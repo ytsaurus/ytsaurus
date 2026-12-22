@@ -35,7 +35,7 @@
 
 #include <yt/yt/core/misc/protobuf_helpers.h>
 
-#include <library/cpp/yt/threading/spin_lock.h>
+#include <library/cpp/yt/system/spin_lock.h>
 
 #include <library/cpp/yt/memory/atomic_intrusive_ptr.h>
 
@@ -268,7 +268,7 @@ protected:
 
         YT_VERIFY(RowsFuture_);
 
-        if (RowsFuture_.IsSet() && RowsFuture_.GetOrCrash().IsOK()) {
+        if (RowsFuture_.IsSetOK()) {
             const auto& loadedRows = RowsFuture_.GetOrCrash().Value();
             if (loadedRows.Empty()) {
                 YT_TLOG_DEBUG("Got empty streaming response, closing reader");
@@ -833,7 +833,7 @@ protected:
 
     // Data statistics of all previous dynamic store readers.
     TDataStatistics AccumulatedDataStatistics_;
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, DataStatisticsLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, DataStatisticsLock_);
 
     bool ChunkReaderFallbackOccurred_ = false;
     bool FlushedToEmptyChunk_ = false;

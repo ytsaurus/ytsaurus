@@ -4,7 +4,7 @@
 
 #include <yt/yt/library/profiling/sensor.h>
 
-#include <library/cpp/yt/threading/spin_lock.h>
+#include <library/cpp/yt/system/spin_lock.h>
 
 namespace NYT::NFlow::NTables {
 
@@ -17,7 +17,7 @@ struct IKeyStates
     {
         TComputationId ComputationId;
         TKey Key;
-        std::string Name;
+        TStateName Name;
 
         bool operator==(const TTableKey& other) const = default;
     };
@@ -28,11 +28,11 @@ struct IKeyStates
         std::optional<TKey> ExactKey;
         std::optional<TKey> LowerKey;
         std::optional<TKey> UpperKey;
-        std::optional<std::string> Name;
+        std::optional<TStateName> Name;
         //! When set, replaces `Name` with an `IN (...)` filter so a single
         //! query can stream rows for several state names. Empty vector
         //! degenerates to "match no rows".
-        std::optional<std::vector<std::string>> Names;
+        std::optional<std::vector<TStateName>> Names;
     };
 
     struct TListResult
@@ -131,7 +131,7 @@ private:
     const NLogging::TLogger Logger;
     const std::string DefaultTag_;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, TagMetricsLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, TagMetricsLock_);
     THashMap<std::string, TTagMetrics> TagMetrics_;
 };
 

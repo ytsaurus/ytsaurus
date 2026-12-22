@@ -12,6 +12,8 @@
 
 #include <util/generic/string.h>
 
+#include <utility>
+
 namespace NYql {
 
 struct TYtflowSettings;
@@ -28,6 +30,11 @@ class TConfigClusters;
 
 namespace NYql::NYtflow::NPrivate {
 
+// Resolves a database prefix and a topic path in the <account>/<path> format.
+std::pair<TString, TString> GetLogbrokerRuntimePaths(
+    const TString& database,
+    const TString& topicPath);
+
 void VisitExprCurrentEpoch(
     const TExprNode::TPtr& root, const TExprVisitPtrFunc& func);
 
@@ -41,13 +48,23 @@ NYT::NYPath::TRichYPath CanonizeYtRichPath(
 
 TString GetCanonicalPipelinePath(const TYtflowSettings& config);
 
+TString ResolveLogbrokerConsumerPath(
+    const TYtflowSettings& config,
+    TString path);
+
+NYT::NYPath::TRichYPath MakeYtProducerRichPath(
+    TString path,
+    const TString& queueCluster,
+    const TYtflowSettings& config);
+
 TString ResolvePipelineClusterName(
     const TYtflowSettings& config,
     const TConfigClusters& configClusters);
 
 NYT::NYPath::TRichYPath MakeYtConsumerRichPath(
     const TYtflowSettings& config,
-    const TConfigClusters& configClusters);
+    const TConfigClusters& configClusters,
+    TString path = {});
 
 TString GetAuth(
     TString cluster,

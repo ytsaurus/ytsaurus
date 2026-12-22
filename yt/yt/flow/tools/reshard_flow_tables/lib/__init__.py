@@ -1,12 +1,14 @@
 import argparse
 import functools
+import json
 import logging
+import math
 import sys
 import time
 
 from bisect import bisect_left, bisect_right
-from collections import defaultdict
 from dataclasses import dataclass
+from itertools import groupby
 
 import yt.wrapper as yt
 from yt.wrapper import yson
@@ -20,9 +22,8 @@ computation_id also report how many tablets intersect each computation's key ran
 a shared tablet counts toward every computation it covers. Compact input keys are
 handled in the same way.
 
-Pass --commit to apply changes or --dry-run to preview them. For compatibility,
-running without either flag still applies changes and emits a warning; a future
-version will default to dry-run.
+By default, only show the plan without modifying tables. Pass --commit to apply
+changes, or --dry-run to explicitly request a preview.
 
 Examples:
 
@@ -50,12 +51,29 @@ def get_args():
     parser.add_argument("--proxy", type=str, required=False, default=None, help="YT proxy")
     parser.add_argument("--pipeline-path", type=str, required=False, default=None, help="path to the flow pipeline")
     parser.add_argument(
+        "--spec-file",
+        metavar="FILE",
+        help="read a local static pipeline spec (YSON, or JSON with a .json suffix)."
+        " Accepts the spec itself or a document with a spec field."
+        " Requires --flow-view-file and --pipeline-path; no controller calls are made",
+    )
+    parser.add_argument(
+        "--flow-view-file",
+        metavar="FILE",
+        help="read source keys from a saved full Flow View in YSON,"
+        " at /state/execution_spec/layout/partitions. Requires --spec-file and --pipeline-path;"
+        " no controller calls are made."
+        " JSON is not supported because it can lose source key types. Table attributes are still read from YT",
+    )
+    parser.add_argument(
         "--tablet-count",
         type=int,
         required=False,
         default=10,
-        help="tablets per computation for pipeline tables; the total tablet count for an"
-        " --external-table (which has no computations)",
+        help="base tablets per computation for pipeline tables (per key visitor stream for key_visitor_states;"
+        " frontier_deduplication_ranges always gets one per computation);"
+        " the total tablet count for an --external-table (which has no computations). Raised when needed"
+        " to honor a plain table's tablet_balancer_config.min_tablet_count",
     )
     parser.add_argument(
         "--table",
@@ -65,10 +83,15 @@ def get_args():
             "compact_output_messages",
             "compact_partition_output_messages",
             "timers",
+            "timer_pages",
+            "timer_page_meta",
             "states",
             "partition_states",
             "partition_transactions",
             "leases",
+            "key_visitor_states",
+            "frontier_deduplication",
+            "frontier_deduplication_ranges",
         ],
         default=None,
         help="table to reshard",
@@ -81,6 +104,20 @@ def get_args():
         " wait until every data replica has applied it, then drop and recreate it with the same"
         " attributes and re-attach it to the replication card. Writers see retryable commit errors"
         " for the duration of the swap; the pipeline does not have to be paused",
+    )
+    leases = parser.add_mutually_exclusive_group()
+    leases.add_argument(
+        "--reshard-leases",
+        action="store_true",
+        default=None,
+        help="plan pipeline leases at full width without checking for rows. By default, empty leases use"
+        " one tablet (or the configured minimum); --table leases also forces full width",
+    )
+    leases.add_argument(
+        "--no-reshard-leases",
+        dest="reshard_leases",
+        action="store_false",
+        help="skip pipeline leases entirely, even with --table leases",
     )
     parser.add_argument(
         "--external-table",
@@ -97,16 +134,24 @@ def get_args():
     mode.add_argument(
         "--commit",
         action="store_true",
-        help="apply the planned changes explicitly (currently also the default)",
+        help="apply the planned changes",
     )
     mode.add_argument(
         "--dry-run",
         action="store_true",
-        help="show tablet count changes for each physical table and selected replication log without modifying tables",
+        help="show tablet count changes for each physical table and selected replication log without modifying tables (default)",
     )
     parser.add_argument("-v", "--verbose", action="store_true", help="enable debug output")
 
     args = parser.parse_args()
+
+    if args.tablet_count <= 0:
+        parser.error("--tablet-count must be positive")
+
+    if (args.spec_file is None) != (args.flow_view_file is None):
+        parser.error("--spec-file and --flow-view-file must be provided together")
+    if args.spec_file is not None and args.pipeline_path is None:
+        parser.error("--spec-file and --flow-view-file require --pipeline-path")
 
     if args.pipeline_path is None and not args.external_table:
         parser.error("at least one of --pipeline-path and --external-table is required")
@@ -140,14 +185,14 @@ def key_sort_value(key):
     layout at once, and int meets str at the same position."""
 
     def column_sort_value(column):
-        if isinstance(column, bool):
+        if isinstance(column, (bool, yson.YsonBoolean)):
             return (3, column)
         if isinstance(column, yson.YsonUint64):
             return (1, column)
         if isinstance(column, int):
             return (0, column)
         if isinstance(column, float):
-            return (2, column)
+            return (2, 1, 0) if math.isnan(column) else (2, 0, column)
         # A non-UTF-8 string column arrives as a YsonStringProxy, so unwrap every string kind
         # through get_bytes.
         if isinstance(column, (str, bytes, yson.YsonStringProxy)):
@@ -262,6 +307,21 @@ COPIED_LOG_ATTRIBUTES = [
 TMP_SUFFIX = ".reshard_tmp"
 
 
+# Mode and tracker flag of the replica a swap is replacing, kept on the replicated table for the
+# duration of the swap, keyed by cluster and log path. The newborn log is deliberately sync and
+# untracked, so once the canonical replica is gone there is nowhere else to read the owner's
+# settings from.
+SWAPPED_REPLICAS_ATTRIBUTE = "flow_reshard_swapped_replicas"
+
+
+def swapped_replica_key(cluster, path):
+    """Key of one replication log in the marker map on the replicated table."""
+    # yt_sync gives a chaos table a log per replica cluster, all at the same path, so the path alone
+    # would let the record of one log speak for another. A record of an older version, keyed by the
+    # path alone, names no cluster and so matches nothing here: it is ignored and left where it is.
+    return f"{cluster}:{path}"
+
+
 @dataclass
 class ReplicationLogPlan:
     client: object
@@ -272,6 +332,8 @@ class ReplicationLogPlan:
     pivots: list
     attached: dict
     canonical_replica: dict
+    previous_replica: dict
+    previous_replica_stored: bool
     states: dict
     attributes: dict
     canonical: "TableReshardPlan | None"
@@ -314,12 +376,34 @@ def prepare_replication_log(
         states[path] = log_client.get(f"{path}/@tablet_state") if log_client.exists(f"{path}/@tablet_state") else None
         if states[path] is not None:
             layouts[path] = read_layout(log_client, path)
+    canonical_replica_id = attached.get(log_path)
+    canonical_replica = dict(replicas.get(canonical_replica_id, {}))
+    # The reshard changes the tablet layout and nothing else, so whatever the owner set on the
+    # replica is read here and put back once the swap is over (see #execute_replication_log). A
+    # marker left by an interrupted run outranks the live replica: what it carries then is the
+    # newborn's sync and untracked, not the owner's choice.
+    swapped_path = f"{table}/@{SWAPPED_REPLICAS_ATTRIBUTE}"
+    swapped = client.get(swapped_path) if client.exists(swapped_path) else {}
+    stored_replica = swapped.get(swapped_replica_key(log_cluster, log_path))
+    previous_replica = (
+        dict(stored_replica)
+        if stored_replica is not None
+        else {
+            "mode": settled_mode(canonical_replica.get("mode")) or "sync",
+            "replicated_table_tracker_enabled": bool(canonical_replica.get("replicated_table_tracker_enabled")),
+        }
+    )
     source_path = log_path if states[log_path] is not None else tmp_path
     schema = log_client.get(f"{source_path}/@schema")
     attributes = {"dynamic": True, "schema": schema}
     for name in COPIED_LOG_ATTRIBUTES:
         if log_client.exists(f"{source_path}/@{name}"):
             attributes[name] = log_client.get(f"{source_path}/@{name}")
+    # System attributes are listed above because a table needs them at creation; the user ones are
+    # whatever the owner put there, and they travel along as they are. One get of the whole map
+    # rather than a get per key: the keys are the owner's and need no escaping this way.
+    if log_client.exists(f"{source_path}/@user_attributes"):
+        attributes.update(log_client.get(f"{source_path}/@user_attributes"))
     table_plans = {
         path: TableReshardPlan(log_client, path, layout, {"pivot_keys": log_pivot_keys}, schema, computation_ids)
         for path, layout in layouts.items()
@@ -332,7 +416,9 @@ def prepare_replication_log(
         log_client,
         log_pivot_keys,
         attached,
-        dict(replicas.get(attached.get(log_path), {})),
+        canonical_replica,
+        previous_replica,
+        stored_replica is not None,
         states,
         attributes,
         table_plans.get(log_path),
@@ -340,12 +426,17 @@ def prepare_replication_log(
     )
 
 
+def settled_mode(mode):
+    """The mode a replica is heading for: @replicas reports a transition as a mode of its own."""
+    if mode is None:
+        return None
+    return {"sync_to_async": "async", "async_to_sync": "sync"}.get(str(mode), str(mode))
+
+
 def replica_ready(replica):
-    return (
-        replica.get("state") == "enabled"
-        and replica.get("mode") == "sync"
-        and bool(replica.get("replica_reached_last_own_era"))
-    )
+    # The mode is the owner's business rather than a health property: a stable async log serves
+    # writes as well as a sync one, and counting it unhealthy would swap the log on every run.
+    return replica.get("state") == "enabled" and bool(replica.get("replica_reached_last_own_era"))
 
 
 def log_replication_plan(plan):
@@ -405,6 +496,8 @@ def execute_replication_log(plan, sleep=time.sleep, confirm_timeout=240.0, attac
     log_cluster, log_path, log_client = plan.cluster, plan.path, plan.log_client
     log_pivot_keys, attributes = plan.pivots, plan.attributes
     tmp_path = f"{log_path}{TMP_SUFFIX}"
+    swapped_path = f"{table}/@{SWAPPED_REPLICAS_ATTRIBUTE}"
+    swapped_key = swapped_replica_key(log_cluster, log_path)
     canonical_replica_id = plan.attached.get(log_path)
     tmp_replica_id = plan.attached.get(tmp_path)
     states = dict(plan.states)
@@ -525,6 +618,42 @@ def execute_replication_log(plan, sleep=time.sleep, confirm_timeout=240.0, attac
                 retire_log(new_replica_id, path)
         raise RuntimeError(f"log {log_cluster}:{path} failed to confirm its era after {attach_attempts} attempts")
 
+    def stored_replicas():
+        # Read, modify, write: every log of a run is planned before the first of them executes, so the
+        # map a plan carries can already hold the record of a swap that has finished and dropped it,
+        # and writing that map back would put the record of that other log back on the table.
+        return dict(client.get(swapped_path)) if client.exists(swapped_path) else {}
+
+    def remember_replica_properties():
+        if plan.previous_replica_stored:
+            return
+        client.set(swapped_path, stored_replicas() | {swapped_key: plan.previous_replica})
+
+    def forget_replica_properties():
+        remaining = {key: properties for key, properties in stored_replicas().items() if key != swapped_key}
+        if remaining:
+            client.set(swapped_path, remaining)
+        else:
+            client.remove(swapped_path, force=True)
+
+    def restore_replica_properties(some_replica_id):
+        # attach_log creates the newborn sync and untracked so that it survives its first seconds;
+        # the reshard must change the tablet layout and nothing else, so the replica goes back to
+        # what the owner had. The tracker comes last: enabled earlier, it would race the mode, and
+        # it is restored even when the mode fails to change — otherwise one error drops it silently.
+        previous_mode = settled_mode(plan.previous_replica.get("mode"))
+        try:
+            if previous_mode is not None and previous_mode != "sync":
+                logging.info(f"Restoring the {previous_mode} mode of {log_cluster}:{log_path}")
+                client.alter_table_replica(some_replica_id, mode=previous_mode)
+        finally:
+            if plan.previous_replica.get("replicated_table_tracker_enabled"):
+                logging.info(f"Restoring the replicated table tracker of {log_cluster}:{log_path}")
+                client.alter_table_replica(some_replica_id, enable_replicated_table_tracker=True)
+        # The marker has done its job only now: left behind, it would outrank the owner's own later
+        # change of the mode; dropped before the alters, a failure here would lose the mode for good.
+        forget_replica_properties()
+
     def ready(replica_id, path):
         if replica_id is None:
             return False
@@ -538,8 +667,13 @@ def execute_replication_log(plan, sleep=time.sleep, confirm_timeout=240.0, attac
             retire_log(tmp_replica_id, tmp_path)
         else:
             drop_table(tmp_path)
+        # The layout is already right, so an earlier run got that far and died before putting the
+        # replica back; its marker is the only thing left to act on.
+        if plan.previous_replica_stored:
+            restore_replica_properties(canonical_replica_id)
         return
 
+    remember_replica_properties()
     if canonical_replica_id is not None and not canonical_ready:
         logging.warning(f"Log {log_cluster}:{log_path} is not ready; recovering it before retiring the temporary log")
         if not ready(tmp_replica_id, tmp_path):
@@ -563,8 +697,9 @@ def execute_replication_log(plan, sleep=time.sleep, confirm_timeout=240.0, attac
         # the temporary log as a mere leftover to skip is what used to strand the card on it.
         logging.info(f"Resuming the swap of {log_cluster}:{log_path} from {tmp_path}...")
         drop_table(log_path)
-        attach_healthy_log(log_path)
+        new_replica_id = attach_healthy_log(log_path)
         retire_log(tmp_replica_id, tmp_path)
+        restore_replica_properties(new_replica_id)
         logging.info(f"Recreated {log_cluster}:{log_path}")
         return
 
@@ -577,8 +712,9 @@ def execute_replication_log(plan, sleep=time.sleep, confirm_timeout=240.0, attac
 
     tmp_replica_id = attach_healthy_log(tmp_path)
     retire_log(canonical_replica_id, log_path)
-    attach_healthy_log(log_path)
+    new_replica_id = attach_healthy_log(log_path)
     retire_log(tmp_replica_id, tmp_path)
+    restore_replica_properties(new_replica_id)
     logging.info(f"Recreated {log_cluster}:{log_path}")
 
 
@@ -638,8 +774,20 @@ class TableReshardPlan:
 
 
 def layout_identity(layout):
+    def normalize(value):
+        if isinstance(value, dict):
+            return {key: normalize(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [normalize(item) for item in value]
+        if isinstance(value, float):
+            if math.isnan(value):
+                return math.nan
+            if float(value) == 0:
+                return 0.0
+        return value
+
     # Preserve signed/unsigned key types, but ignore YSON attributes on values.
-    return yson.dumps(dict(layout), yson_format="binary", ignore_inner_attributes=True)
+    return yson.dumps(normalize(layout), yson_format="binary", ignore_inner_attributes=True)
 
 
 def uniform_pivot_keys(tablet_count, schema):
@@ -774,6 +922,16 @@ def current_tablet_count(client, table, make_client=None):
     )
 
 
+def configured_min_tablet_count(client, table):
+    """Return a plain table's min_tablet_count, or zero when it does not apply."""
+    attributes = client.get(f"{table}/@", attributes=["type", "tablet_balancer_config"])
+    if attributes["type"] == "chaos_replicated_table":
+        # A chaos node has no tablets of its own. Applying one floor consistently to its physical
+        # data and log replicas requires a separate policy.
+        return 0
+    return attributes.get("tablet_balancer_config", {}).get("min_tablet_count", 0)
+
+
 def apply_reshard_plans(client, plans, also_chaos_replication_logs=False, make_client=None, dry_run=False):
     """Analyze once, log the resulting layouts, then optionally apply them, smallest growth first."""
     make_client = make_client or _replica_cluster_client
@@ -833,15 +991,69 @@ def apply_reshard_plans(client, plans, also_chaos_replication_logs=False, make_c
         execute_replication_log(plan)
 
 
-def plan_computation_key_table(computations, source_keys, table, tablet_count, compact_key=False):
+def tablets_per_range(range_count, tablet_count, min_tablet_count=0):
+    """Return an equal width per key range satisfying the requested width and table minimum."""
+    if not range_count:
+        return tablet_count
+    minimum = (min_tablet_count + range_count - 1) // range_count
+    return max(tablet_count, minimum)
+
+
+def plan_computation_key_table(
+    computations,
+    source_keys,
+    table,
+    tablet_count,
+    compact_key=False,
+    min_tablet_count=0,
+):
     if len(computations) == 0:
         logging.info(f"Skip {table} because there are no computations")
         return None
 
-    hash_step = 2**64 // tablet_count
+    if tablet_count <= 0:
+        raise ValueError(f"Tablet count must be positive for {table}")
+    tablet_count = tablets_per_range(len(computations), tablet_count, min_tablet_count)
+    computations = sorted(computations)
+    source_keys = {
+        computation_id: [next(group) for _, group in groupby(sorted(keys, key=key_sort_value), key=key_sort_value)]
+        for computation_id, keys in source_keys.items()
+    }
+    tablet_counts = {}
+    hash_computations = []
+    for computation_id in computations:
+        if computation_id in source_keys:
+            tablet_counts[computation_id] = max(1, min(tablet_count, len(source_keys[computation_id])))
+        else:
+            tablet_counts[computation_id] = tablet_count
+            hash_computations.append(computation_id)
+
+    shortfall = max(0, min_tablet_count - sum(tablet_counts.values()))
+    if shortfall and not hash_computations:
+        for computation_id in computations:
+            extra = min(shortfall, max(1, len(source_keys[computation_id])) - tablet_counts[computation_id])
+            tablet_counts[computation_id] += extra
+            shortfall -= extra
+            if not shortfall:
+                break
+    if shortfall and not hash_computations:
+        if all(not source_keys[computation_id] for computation_id in computations):
+            logging.warning(
+                f"Skipping {table}: source keys are unknown and one tablet per source cannot satisfy"
+                f" min_tablet_count={min_tablet_count}. Rerun with source keys from a live or saved Flow View"
+            )
+            return None
+        raise ValueError(
+            f"Cannot honor min_tablet_count={min_tablet_count} for {table} without splitting rows" " of a source key"
+        )
+    if shortfall:
+        quotient, remainder = divmod(shortfall, len(hash_computations))
+        for index, computation_id in enumerate(hash_computations):
+            tablet_counts[computation_id] += quotient + (index < remainder)
 
     pivot_keys = []
-    for computation_id in sorted(computations):
+    for computation_id in computations:
+        computation_tablet_count = tablet_counts[computation_id]
         if pivot_keys:
             if compact_key:
                 pivot_keys.append(build_compact_input_message_pivot_key(computation_id))
@@ -851,37 +1063,92 @@ def plan_computation_key_table(computations, source_keys, table, tablet_count, c
             pivot_keys.append([])
         if computation_id in source_keys:
             keys = [[computation_id, key] for key in source_keys[computation_id]]
-            source_step = max(1, len(keys) // tablet_count)
-            keys.sort(key=lambda item: (item[0], key_sort_value(item[1])))
-            pivot_keys.extend(keys[source_step::source_step])
+            # Keep all rows for a source key within one tablet: splitting them would require
+            # table-specific knowledge of the trailing key columns. Thus at most len(keys) nonempty
+            # ranges are useful; choose their internal pivots at evenly spaced source keys.
+            pivot_keys.extend(
+                keys[len(keys) * index // computation_tablet_count] for index in range(1, computation_tablet_count)
+            )
         else:
-            for i in range(hash_step, 2**64, hash_step):
+            # Divide this computation's uint64 hash space into computation_tablet_count ranges.
+            # Internal pivots lie at floor(2**64 * index / computation_tablet_count), so the
+            # resulting ranges differ in width by at most one.
+            for index in range(1, computation_tablet_count):
+                key_hash = 2**64 * index // computation_tablet_count
                 if compact_key:
-                    pivot_keys.append(build_compact_input_message_pivot_key(computation_id, i))
+                    pivot_keys.append(build_compact_input_message_pivot_key(computation_id, key_hash))
                 else:
-                    pivot_keys.append([computation_id, yson.YsonList([yson.YsonUint64(i)])])
+                    pivot_keys.append([computation_id, yson.YsonList([yson.YsonUint64(key_hash)])])
     return ReshardRequest(table, {"pivot_keys": pivot_keys}, tuple(computations))
 
 
-def plan_partition_table(computations, table, tablet_count):
+def plan_partition_table(computations, table, tablet_count, min_tablet_count=0):
     if len(computations) == 0:
         logging.info(f"Skip {table} because there are no computations")
         return None
+    if tablet_count <= 0:
+        raise ValueError(f"Tablet count must be positive for {table}")
+    tablet_count = tablets_per_range(len(computations), tablet_count, min_tablet_count)
     return table, {"tablet_count": tablet_count * len(computations), "uniform": True}
 
 
-def plan_input_table(computations, path, tablet_count):
-    return plan_computation_key_table(computations, {}, f"{path}/input_messages", tablet_count)
-
-
-def plan_compact_input_table(computations, path, tablet_count):
+def plan_input_table(computations, path, tablet_count, min_tablet_count=0):
     return plan_computation_key_table(
-        computations, {}, f"{path}/compact_input_messages", tablet_count, compact_key=True
+        computations,
+        {},
+        f"{path}/input_messages",
+        tablet_count,
+        min_tablet_count=min_tablet_count,
     )
 
 
-def plan_timer_table(computations, path, tablet_count):
-    return plan_computation_key_table(computations, {}, f"{path}/timers", tablet_count)
+def plan_compact_input_table(computations, path, tablet_count, min_tablet_count=0):
+    return plan_computation_key_table(
+        computations,
+        {},
+        f"{path}/compact_input_messages",
+        tablet_count,
+        compact_key=True,
+        min_tablet_count=min_tablet_count,
+    )
+
+
+def plan_timer_table(computations, path, tablet_count, min_tablet_count=0):
+    return plan_computation_key_table(
+        computations,
+        {},
+        f"{path}/timers",
+        tablet_count,
+        min_tablet_count=min_tablet_count,
+    )
+
+
+def plan_computation_uint64_table(computations, table, tablet_count, min_tablet_count=0):
+    """Pivots for a table keyed by (computation_id, uint64 hash, ...): every computation gets
+    ``tablet_count`` tablets cut uniformly over the uint64 column."""
+    if len(computations) == 0:
+        logging.info(f"Skip {table} because there are no computations")
+        return None
+
+    if tablet_count <= 0:
+        raise ValueError(f"Tablet count must be positive for {table}")
+    tablet_count = tablets_per_range(len(computations), tablet_count, min_tablet_count)
+
+    pivot_keys = []
+    for computation_id in sorted(computations):
+        pivot_keys.append([computation_id] if pivot_keys else [])
+        for i in range(1, tablet_count):
+            pivot_keys.append([computation_id, yson.YsonUint64(2**64 * i // tablet_count)])
+    return ReshardRequest(table, {"pivot_keys": pivot_keys}, tuple(computations))
+
+
+def plan_timer_pages_table(computations, path, tablet_count, min_tablet_count=0):
+    # The first key column is the mixed family id, uniform over the whole uint64 range.
+    return plan_partition_table(computations, f"{path}/timer_pages", tablet_count, min_tablet_count)
+
+
+def plan_timer_page_meta_table(computations, path, tablet_count, min_tablet_count=0):
+    return plan_computation_uint64_table(computations, f"{path}/timer_page_meta", tablet_count, min_tablet_count)
 
 
 def reshard_timer_table(client, computations, path, tablet_count, also_chaos_replication_logs=False):
@@ -891,38 +1158,97 @@ def reshard_timer_table(client, computations, path, tablet_count, also_chaos_rep
     how much each one grows. This entry point reshards the one table on its own and keeps its
     original signature for the caller outside the tool
     (alice/wonderlogs/flow/rt_dwh/tools/ensure_flow_sharding)."""
-    plan = plan_timer_table(computations, path, tablet_count)
+    if not computations:
+        return
+    table = f"{path}/timers"
+    plan = plan_timer_table(
+        computations,
+        path,
+        tablet_count,
+        min_tablet_count=configured_min_tablet_count(client, table),
+    )
     if plan is None:
         return
     apply_reshard_plans(client, [plan], also_chaos_replication_logs=also_chaos_replication_logs)
 
 
-def plan_compact_partition_output_table(computations, path, tablet_count):
-    return plan_partition_table(computations, f"{path}/compact_partition_output_messages", tablet_count)
+def plan_compact_partition_output_table(computations, path, tablet_count, min_tablet_count=0):
+    return plan_partition_table(
+        computations,
+        f"{path}/compact_partition_output_messages",
+        tablet_count,
+        min_tablet_count,
+    )
 
 
-def plan_compact_output_table(computations, source_keys, path, tablet_count):
-    return plan_computation_key_table(computations, source_keys, f"{path}/compact_output_messages", tablet_count)
+def plan_key_visitor_states_table(computation_streams, path, tablet_count, min_tablet_count=0):
+    table = f"{path}/key_visitor_states"
+    if len(computation_streams) == 0:
+        logging.info(f"Skip {table} because there are no key visitor streams")
+        return None
+
+    if tablet_count <= 0:
+        raise ValueError(f"Tablet count must be positive for {table}")
+    tablet_count = tablets_per_range(len(computation_streams), tablet_count, min_tablet_count)
+
+    # Keyed by (computation_id, stream_id, key, is_lower): every stream gets its own range, split uniformly over the
+    # key hash.
+    pivot_keys = []
+    previous_computation_id = None
+    for computation_id, stream_id in sorted(computation_streams):
+        if not pivot_keys:
+            pivot_keys.append([])
+        elif computation_id != previous_computation_id:
+            pivot_keys.append([computation_id])
+        else:
+            pivot_keys.append([computation_id, stream_id])
+        previous_computation_id = computation_id
+        for k in range(1, tablet_count):
+            hash_value = (2**64 * k) // tablet_count
+            pivot_keys.append([computation_id, stream_id, yson.YsonList([yson.YsonUint64(hash_value)])])
+    return ReshardRequest(
+        table,
+        {"pivot_keys": pivot_keys},
+        tuple(sorted({computation_id for computation_id, _ in computation_streams})),
+    )
 
 
-def plan_state_table(computations, source_keys, path, tablet_count):
-    return plan_computation_key_table(computations, source_keys, f"{path}/states", tablet_count)
+def plan_compact_output_table(computations, source_keys, path, tablet_count, min_tablet_count=0):
+    return plan_computation_key_table(
+        computations,
+        source_keys,
+        f"{path}/compact_output_messages",
+        tablet_count,
+        min_tablet_count=min_tablet_count,
+    )
 
 
-def plan_partition_state_table(computations, path, tablet_count):
-    return plan_partition_table(computations, f"{path}/partition_states", tablet_count)
+def plan_state_table(computations, source_keys, path, tablet_count, min_tablet_count=0):
+    return plan_computation_key_table(
+        computations,
+        source_keys,
+        f"{path}/states",
+        tablet_count,
+        min_tablet_count=min_tablet_count,
+    )
 
 
-def plan_partition_transactions_table(computations, path, tablet_count):
-    return plan_partition_table(computations, f"{path}/partition_transactions", tablet_count)
+def plan_partition_state_table(computations, path, tablet_count, min_tablet_count=0):
+    return plan_partition_table(computations, f"{path}/partition_states", tablet_count, min_tablet_count)
 
 
-def plan_leases_table(client, computations, path, tablet_count, infer_unused=True):
+def plan_partition_transactions_table(computations, path, tablet_count, min_tablet_count=0):
+    return plan_partition_table(computations, f"{path}/partition_transactions", tablet_count, min_tablet_count)
+
+
+def plan_leases_table(client, computations, path, tablet_count, infer_unused=True, min_tablet_count=0):
     table = f"{path}/leases"
     # Same write profile as partition_transactions -- tiny rows rewritten at a high rate, keyed by
     # farm_hash(key) -- so spread it over the same width. A single tablet cannot compact the lease
     # churn of every partition and hits "too many overlapping stores, writes disabled" (code 1703).
-    full_width = plan_partition_table(computations, table, tablet_count)
+    full_width = plan_partition_table(computations, table, tablet_count, min_tablet_count)
+    if full_width is None:
+        return None
     if not infer_unused:
         return full_width
 
@@ -931,8 +1257,9 @@ def plan_leases_table(client, computations, path, tablet_count, infer_unused=Tru
     # contents. A dyntable-backed controller rewrites the pipeline-wide deadline row
     # ("", "expiration") every cycle (TDyntableLeases::TouchLeaseDeadline) and nothing deletes it,
     # so once such a controller has led the pipeline the table never becomes empty again, not even
-    # when the pipeline is stopped and every partition row has been revoked. Until then a single
-    # tablet is enough, and the tablets an earlier run spread over an unused table are taken back.
+    # when the pipeline is stopped and every partition row has been revoked. Until then one tablet
+    # is enough unless min_tablet_count requires more; in that case use the smallest multiple of the
+    # computation count that satisfies the minimum, consistently with the other partition tables.
     # After switching the backend rerun the tool: the table stays empty until the first controller
     # with the dyntable backend leads the pipeline. `--table leases` bypasses this inference and
     # always plans the full width.
@@ -945,22 +1272,38 @@ def plan_leases_table(client, computations, path, tablet_count, infer_unused=Tru
         logging.warning(f"Cannot tell whether {table} is empty, planning the full width: {ex}")
         return full_width
     if empty:
-        logging.info(f"Plan a single tablet for {table} because it is empty")
-        return table, {"tablet_count": 1, "uniform": True}
+        minimum = tablets_per_range(len(computations), 0, min_tablet_count) * len(computations)
+        target = max(1, minimum)
+        logging.info(f"Plan {target} tablet{'s' if target != 1 else ''} for {table} because it is empty")
+        return table, {"tablet_count": target, "uniform": True}
     return full_width
+
+
+def plan_frontier_deduplication_table(computations, path, tablet_count, min_tablet_count=0):
+    # Keyed by farm_hash(partition_id), like partition_states.
+    return plan_partition_table(computations, f"{path}/frontier_deduplication", tablet_count, min_tablet_count)
+
+
+def plan_frontier_deduplication_ranges_table(computations, path, min_tablet_count=0):
+    """One tablet per computation: the rows are tiny, and a new partition scans all rows of its computation."""
+    table = f"{path}/frontier_deduplication_ranges"
+    if len(computations) == 0:
+        logging.info(f"Skip {table} because there are no computations")
+        return None
+    if min_tablet_count > len(computations):
+        logging.warning(
+            f"Skipping {table}: one tablet per computation cannot satisfy min_tablet_count={min_tablet_count}"
+        )
+        return None
+    computations = sorted(computations)
+    pivot_keys = [[]] + [[computation_id] for computation_id in computations[1:]]
+    return ReshardRequest(table, {"pivot_keys": pivot_keys}, tuple(computations))
 
 
 def reshard_tables(args):
     logging.basicConfig(
         format="%(asctime)s - %(levelname)s - %(message)s", level=logging.DEBUG if args.verbose else logging.INFO
     )
-
-    if not args.commit and not args.dry_run:
-        logging.warning(
-            "Running without --commit or --dry-run currently applies changes. "
-            "In a future version, it will only show the plan. "
-            "Pass --commit to keep applying changes, or --dry-run to preview them."
-        )
 
     client = yt.YtClient(proxy=args.proxy, config=_make_client_config())
 
@@ -970,68 +1313,211 @@ def reshard_tables(args):
     for external_table in args.external_table:
         # An external table has no computations, so it is resharded to --tablet-count tablets
         # uniformly (over its leading hash key column), just like a pipeline partition table.
-        plans.append((external_table, {"tablet_count": args.tablet_count, "uniform": True}))
+        tablet_count = max(args.tablet_count, configured_min_tablet_count(client, external_table))
+        plans.append((external_table, {"tablet_count": tablet_count, "uniform": True}))
     apply_reshard_plans(
         client,
         plans,
         also_chaos_replication_logs=args.also_chaos_replication_logs,
-        dry_run=args.dry_run,
+        dry_run=not args.commit,
     )
 
 
-def plan_pipeline_tables(client, args):
-    spec = client.get_pipeline_spec(args.pipeline_path)
-    partitions = client.get_flow_view(args.pipeline_path, "/state/execution_spec/layout/partitions", cache=True)
+def read_static_spec_file(path):
+    with open(path, "rb") as stream:
+        document = yson.json_to_yson(json.load(stream)) if str(path).lower().endswith(".json") else yson.load(stream)
+    if not isinstance(document, dict):
+        raise ValueError(f"Expected a static pipeline spec in {path}")
+    spec = document.get("spec", document)
+    computations = spec.get("computations", {} if "spec" in document else None) if isinstance(spec, dict) else None
+    if not isinstance(computations, dict):
+        raise ValueError(f"Expected a computations map in the static pipeline spec in {path}")
+    for computation_id, computation in computations.items():
+        if not isinstance(computation, dict) or not computation.get("computation_class_name"):
+            raise ValueError(f"Missing computation_class_name for {computation_id!r} in {path}")
+    return spec
 
+
+def read_flow_view_partitions_file(path):
+    if str(path).lower().endswith(".json"):
+        raise ValueError("Save the Flow View as YSON to preserve source key types; JSON is not supported")
+    with open(path, "rb") as stream:
+        node = yson.load(stream)
+    for key in ("state", "execution_spec", "layout", "partitions"):
+        if not isinstance(node, dict) or key not in node:
+            raise ValueError(f"Expected /state/execution_spec/layout/partitions in the Flow View in {path}")
+        node = node[key]
+    if not isinstance(node, dict):
+        raise ValueError(f"Expected a partitions map in the Flow View in {path}")
+    return node
+
+
+def require_hash_column(computation):
+    schema = computation.get("group_by_schema")
+    if not schema:
+        raise ValueError("Expected non-empty group_by_schema")
+    column = schema[0]
+    column_type = column.get("type", column.get("type_v3"))
+    nullable = False
+    while isinstance(column_type, dict):
+        type_name = column_type.get("type_name")
+        if type_name == "optional" and not nullable:
+            nullable = True
+        elif type_name != "tagged":
+            column_type = type_name
+            break
+        column_type = column_type.get("item")
+    if column_type != "uint64":
+        raise ValueError("First column in group_by_schema must be a uint64 hash")
+
+
+def plan_pipeline_tables(client, args):
+    source_keys = {}
+    spec_file = getattr(args, "spec_file", None)
+    if spec_file is not None:
+        spec = read_static_spec_file(spec_file)
+        partitions = read_flow_view_partitions_file(args.flow_view_file)
+    else:
+        spec = client.get_pipeline_spec(args.pipeline_path)["spec"]
+        partitions = client.get_flow_view(args.pipeline_path, "/state/execution_spec/layout/partitions", cache=True)
     inputs = []
     outputs = []
     timers = []
     sources = []
     computations = []
+    key_visitor_streams = []
+    frontier_computations = []
 
-    for computation_id, computation in spec["spec"]["computations"].items():
-        if computation["input_stream_ids"]:
-            assert computation[
-                "group_by_schema"
-            ], "Computation with input_stream_ids should have non-empty group_by_schema"
-            assert (
-                computation["group_by_schema"][0]["type"] == "uint64"
-            ), "First column in group_by_schema should have type equal to 'uint64' with hash value"
+    for computation_id, computation in spec.get("computations", {}).items():
+        # Controllers built before key_visitor_streams was added to the spec omit the field.
+        if computation.get("input_stream_ids"):
             inputs.append(computation_id)
-        if computation["output_stream_ids"]:
+        if computation.get("output_stream_ids"):
             outputs.append(computation_id)
-        if computation["timer_streams"]:
+        graph = computation.get("process_function_graph") or {}
+        if computation.get("timer_streams") or any(
+            node.get("timer_streams") for node in graph.get("nodes", {}).values()
+        ):
             timers.append(computation_id)
-        if computation["source_streams"]:
+        if computation.get("source_streams"):
             sources.append(computation_id)
+            # An unknown source key need not start with a uint64 hash.
+            source_keys[computation_id] = []
+        if computation.get("input_deduplication", "input_messages") != "input_messages":
+            frontier_computations.append(computation_id)
+        for stream_id in computation.get("key_visitor_streams", {}):
+            key_visitor_streams.append((computation_id, stream_id))
         computations.append(computation_id)
 
-    source_keys = defaultdict(list)
     for partition in partitions.values():
-        if "source_key" in partition:
+        if "source_key" in partition and partition["computation_id"] in source_keys:
             source_keys[partition["computation_id"]].append(partition["source_key"])
 
     path = args.pipeline_path
     tablet_count = args.tablet_count
+
+    def minimum(table, ranges):
+        return configured_min_tablet_count(client, f"{path}/{table}") if ranges else 0
+
     plans = []
+    for computation_id in inputs:
+        if (
+            args.table in (None, "input_messages", "compact_input_messages")
+            or args.table == "states"
+            and computation_id not in source_keys
+            or args.table == "timers"
+            and computation_id in timers
+        ):
+            require_hash_column(spec["computations"][computation_id])
     if args.table is None or args.table == "input_messages":
-        plans.append(plan_input_table(inputs, path, tablet_count))
+        plans.append(plan_input_table(inputs, path, tablet_count, minimum("input_messages", inputs)))
     if args.table is None or args.table == "compact_input_messages":
-        plans.append(plan_compact_input_table(inputs, path, tablet_count))
+        plans.append(plan_compact_input_table(inputs, path, tablet_count, minimum("compact_input_messages", inputs)))
     if args.table is None or args.table == "compact_output_messages":
-        plans.append(plan_compact_output_table(sources, source_keys, path, tablet_count))
+        plans.append(
+            plan_compact_output_table(
+                sources,
+                source_keys,
+                path,
+                tablet_count,
+                minimum("compact_output_messages", sources),
+            )
+        )
     if args.table is None or args.table == "compact_partition_output_messages":
-        plans.append(plan_compact_partition_output_table(outputs, path, tablet_count))
+        plans.append(
+            plan_compact_partition_output_table(
+                outputs,
+                path,
+                tablet_count,
+                minimum("compact_partition_output_messages", outputs),
+            )
+        )
     if args.table is None or args.table == "timers":
-        plans.append(plan_timer_table(timers, path, tablet_count))
+        plans.append(plan_timer_table(timers, path, tablet_count, minimum("timers", timers)))
+    if args.table is None or args.table == "timer_pages":
+        plans.append(plan_timer_pages_table(timers, path, tablet_count, minimum("timer_pages", timers)))
+    if args.table is None or args.table == "timer_page_meta":
+        plans.append(plan_timer_page_meta_table(timers, path, tablet_count, minimum("timer_page_meta", timers)))
     if args.table is None or args.table == "states":
-        plans.append(plan_state_table(computations, source_keys, path, tablet_count))
+        plans.append(plan_state_table(computations, source_keys, path, tablet_count, minimum("states", computations)))
     if args.table is None or args.table == "partition_states":
-        plans.append(plan_partition_state_table(computations, path, tablet_count))
+        plans.append(
+            plan_partition_state_table(computations, path, tablet_count, minimum("partition_states", computations))
+        )
     if args.table is None or args.table == "partition_transactions":
-        plans.append(plan_partition_transactions_table(computations, path, tablet_count))
-    if args.table is None or args.table == "leases":
-        plans.append(plan_leases_table(client, computations, path, tablet_count, infer_unused=args.table is None))
+        plans.append(
+            plan_partition_transactions_table(
+                computations,
+                path,
+                tablet_count,
+                minimum("partition_transactions", computations),
+            )
+        )
+    reshard_leases = getattr(args, "reshard_leases", None)
+    if reshard_leases is not False and (args.table is None or args.table == "leases"):
+        plans.append(
+            plan_leases_table(
+                client,
+                computations,
+                path,
+                tablet_count,
+                infer_unused=reshard_leases is None and args.table is None,
+                min_tablet_count=minimum("leases", computations),
+            )
+        )
+    if args.table is None or args.table == "key_visitor_states":
+        for computation_id in {computation_id for computation_id, _ in key_visitor_streams}:
+            require_hash_column(spec["computations"][computation_id])
+        plans.append(
+            plan_key_visitor_states_table(
+                key_visitor_streams, path, tablet_count, minimum("key_visitor_states", key_visitor_streams)
+            )
+        )
+
+    def frontier_table_exists(table):
+        # Pipelines created before frontier deduplication have no such tables.
+        if frontier_computations and not client.exists(f"{path}/{table}"):
+            logging.info(f"Skip {path}/{table} because it does not exist")
+            return False
+        return True
+
+    if args.table in (None, "frontier_deduplication") and frontier_table_exists("frontier_deduplication"):
+        plans.append(
+            plan_frontier_deduplication_table(
+                frontier_computations,
+                path,
+                tablet_count,
+                minimum("frontier_deduplication", frontier_computations),
+            )
+        )
+    if args.table in (None, "frontier_deduplication_ranges") and frontier_table_exists("frontier_deduplication_ranges"):
+        plans.append(
+            plan_frontier_deduplication_ranges_table(
+                frontier_computations,
+                path,
+                minimum("frontier_deduplication_ranges", frontier_computations),
+            )
+        )
     return [plan for plan in plans if plan is not None]
 
 

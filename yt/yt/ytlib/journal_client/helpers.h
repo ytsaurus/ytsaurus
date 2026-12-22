@@ -92,9 +92,6 @@ struct TErasureRowHeader
 std::vector<std::vector<TSharedRef>> EncodeErasureJournalRows(
     NErasure::ICodec* codec,
     const std::vector<TSharedRef>& rows);
-std::vector<TSharedRef> EncodeErasureJournalRow(
-    NErasure::ICodec* codec,
-    const TSharedRef& row);
 
 std::vector<TSharedRef> DecodeErasureJournalRows(
     NErasure::ICodec* codec,

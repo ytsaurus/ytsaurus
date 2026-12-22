@@ -85,19 +85,26 @@ private:
         return result;
     }
 
-    TVersionedPipelineSpecPtr GetPipelineSpec() override
+    NYTree::INodePtr GetPipelineSpecNode() override
     {
-        return FlowView_->CurrentSpec;
+        return NYTree::ConvertToNode(FlowView_->CurrentSpec);
     }
 
-    TVersionedDynamicPipelineSpecPtr GetPipelineDynamicSpec() override
+    NYTree::INodePtr GetPipelineDynamicSpecNode() override
     {
-        return FlowView_->CurrentDynamicSpec;
+        return NYTree::ConvertToNode(FlowView_->CurrentDynamicSpec);
     }
 
     TVersionedFlowCoreTargetPtr GetFlowCoreTarget() override
     {
         return FlowView_->State->ExecutionSpec->FlowCoreTarget;
+    }
+
+    EPipelineState GetPipelineState() override
+    {
+        return FlowView_->IsSynced()
+            ? FlowView_->State->ExecutionSpec->PipelineState->GetValue()
+            : EPipelineState::Unknown;
     }
 
     TFlowViewPtr GetDescribeFlowView() override
@@ -129,13 +136,18 @@ private:
         if (auto* orchid = JobOrchids_.FindPtr(partitionId)) {
             return *orchid;
         }
-        TErrorSanitizerGuard errorSanitizerGuard(Now_, TSharedRef::FromString(std::string("localhost")));
+        TErrorSanitizerGuard errorSanitizerGuard(Now_, "localhost");
         return TError("Job orchid for partition %v is unavailable in UI test controller", partitionId);
     }
 
     std::string GetDescribeDeployStageUrl() override
     {
         return {};
+    }
+
+    TSetPipelineDynamicSpecResult PatchPipelineDynamicSpec(const TDynamicSpecPatchRequest& /*argument*/) override
+    {
+        ThrowCommandNotSupported("patch-pipeline-dynamic-spec");
     }
 
     TSetPipelineDynamicSpecResult SetPipelineDynamicSpec(const TSetPipelineDynamicSpecArg& /*argument*/) override
@@ -196,6 +208,11 @@ private:
     TYsonString DeleteStates(const TYsonString& /*argument*/) override
     {
         ThrowCommandNotSupported("delete-states");
+    }
+
+    TYsonString ActOnFailedMessage(const TYsonString& /*argument*/, bool /*repair*/) override
+    {
+        ThrowCommandNotSupported("failed-messages");
     }
 
     [[noreturn]] static void ThrowCommandNotSupported(TStringBuf command)

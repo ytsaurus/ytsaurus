@@ -1,5 +1,7 @@
 #include "job_fs_secretary.h"
 
+#include "job_environment.h"
+
 #include "bootstrap.h"
 #include "gpu_manager.h"
 #include "helpers.h"
@@ -16,6 +18,8 @@
 #include <yt/yt/core/misc/protobuf_helpers.h>
 #include <yt/yt/core/misc/fs.h>
 #include <yt/yt/core/misc/sync_cache.h>
+
+#include <library/cpp/yt/misc/range_helpers.h>
 
 namespace NYT::NExecNode {
 
@@ -37,7 +41,7 @@ std::string MakeNbdDeviceId(TJobId jobId, int nbdDeviceIndex)
 // A global cache mapping TArtifactKey to a stable NBD device id (eviction is acceptable).
 constexpr i64 NbdDeviceIdCacheMaxSize = 100'000;
 TSimpleLruCache<TArtifactKey, std::string> NbdDeviceIdCache(NbdDeviceIdCacheMaxSize);
-YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, NbdDeviceIdCacheLock);
+YT_DECLARE_SPIN_LOCK(TSpinLock, NbdDeviceIdCacheLock);
 
 std::string GetOrCreateNbdDeviceId(const TArtifactKey& artifactKey)
 {
@@ -62,8 +66,8 @@ TError CheckArtifacts(
         if (!baseline[i].IsStaticDescriptionEqualTo(current[i])) {
             return TError("Job spec artifacts differ from the first job in this allocation")
                 .With("artifact_index", i)
-                .With("baseline", Format("%v", baseline[i].Key))
-                .With("current", Format("%v", current[i].Key));
+                .With("baseline", ToStringViaBuilder(baseline[i].Key))
+                .With("current", ToStringViaBuilder(current[i].Key));
         }
     }
     return {};
@@ -81,22 +85,6 @@ TError CheckDockerImage(
     return {};
 }
 
-TError CheckRootVolume(
-    const TBaseVolumeParamsPtr& baseline,
-    const TBaseVolumeParamsPtr& current)
-{
-    if (!baseline && !current) {
-        return {};
-    }
-
-    if (!(baseline && current) || *baseline != *current) {
-        return TError("Job spec root volume differs from the first job in this allocation")
-            .With("baseline", Format("%v", baseline))
-            .With("current", Format("%v", current));
-    }
-    return {};
-}
-
 TError CheckGpuVolume(
     const TBaseVolumeParamsPtr& baseline,
     const TBaseVolumeParamsPtr& current)
@@ -105,20 +93,20 @@ TError CheckGpuVolume(
         return {};
     }
 
-    if (!(baseline && current) || *baseline != *current) {
+    if (!(baseline && current) || !baseline->IsStaticDescriptionEqualTo(*current)) {
         return TError("Job spec check gpu volume differs from the first job in this allocation")
-            .With("baseline", Format("%v", baseline))
-            .With("current", Format("%v", current));
+            .With("baseline", ToStringViaBuilder(baseline))
+            .With("current", ToStringViaBuilder(current));
     }
     return {};
 }
 
-TError CheckNonRootVolumeParams(
+TError CheckVolumeParams(
     const std::vector<TBaseVolumeParamsPtr>& baseline,
     const std::vector<TBaseVolumeParamsPtr>& current)
 {
     if (baseline.size() != current.size()) {
-        return TError("Job spec non-root volume params count differs from the first job in this allocation")
+        return TError("Job spec volume params count differs from the first job in this allocation")
             .With("baseline_count", baseline.size())
             .With("current_count", current.size());
     }
@@ -134,11 +122,11 @@ TError CheckNonRootVolumeParams(
     std::sort(sortedCurrent.begin(), sortedCurrent.end(), sortByVolumeId);
 
     for (int i = 0; i < ssize(sortedCurrent); ++i) {
-        if (!(*sortedBaseline[i] == *sortedCurrent[i])) {
-            return TError("Job spec non-root volume params differ from the first job in this allocation")
+        if (!sortedBaseline[i]->IsStaticDescriptionEqualTo(*sortedCurrent[i])) {
+            return TError("Job spec volume params differ from the first job in this allocation")
                 .With("volume_index", i)
-                .With("baseline", Format("%v", sortedBaseline[i]))
-                .With("current", Format("%v", sortedCurrent[i]));
+                .With("baseline", ToStringViaBuilder(sortedBaseline[i]))
+                .With("current", ToStringViaBuilder(sortedCurrent[i]));
         }
     }
     return {};
@@ -182,7 +170,13 @@ TError CheckSidecarsVolumeMounts(
                 .With("current_count", current.size());
         }
         const auto& currentSidecarMounts = it->second;
-        for (int i = 0; i < ssize(current); ++i) {
+        if (baselineSidecarMounts.size() != currentSidecarMounts.size()) {
+            return TError("Job spec sidecar volume mounts count differs from the first job in this allocation")
+                .With("sidecar_name", baselineSidecarName)
+                .With("baseline_count", baselineSidecarMounts.size())
+                .With("current_count", currentSidecarMounts.size());
+        }
+        for (int i = 0; i < ssize(currentSidecarMounts); ++i) {
             if (*baselineSidecarMounts[i] != *currentSidecarMounts[i]) {
                 return TError("Job spec sidecar volume mounts differ from the first job in this allocation")
                     .With("mount_index", i)
@@ -192,6 +186,40 @@ TError CheckSidecarsVolumeMounts(
         }
     }
     return {};
+}
+
+using TVolumeMap = THashMap<std::string, TVolumeResultPtr>;
+
+TVolumeMap ExtractNonReusableVolumes(
+    TNonNullPtr<TVolumeMap> volumes,
+    const std::vector<TBaseVolumeParamsPtr>& params,
+    TVolumeMap volumesToRelease)
+{
+    for (auto it = volumes->begin(); it != volumes->end();) {
+        auto paramsIt = std::find_if(params.begin(), params.end(), [&] (const auto& volumeParams) {
+            return volumeParams->VolumeId == it->first;
+        });
+        YT_VERIFY(paramsIt != params.end());
+        if ((*paramsIt)->AllowReusing) {
+            ++it;
+        } else {
+            EmplaceOrCrash(volumesToRelease, it->first, std::move(it->second));
+            volumes->erase(it++);
+        }
+    }
+    return volumesToRelease;
+}
+
+void VerifyReusableVolumes(
+    const std::vector<TBaseVolumeParamsPtr>& params,
+    const TVolumeMap& volumes)
+{
+    for (const auto& [volumeId, _] : volumes) {
+        auto it = std::find_if(params.begin(), params.end(), [&] (const auto& volumeParams) {
+            return volumeParams->VolumeId == volumeId;
+        });
+        YT_VERIFY(it != params.end() && (*it)->AllowReusing);
+    }
 }
 
 } // namespace
@@ -238,16 +266,10 @@ void TJobFSSecretary::ConfigureFromSpec(
 
         ConfigureNbdDeviceIds(current);
 
-        // Baseline verification. The whole description (including GPU topping
-        // layers and access flags) is now built before this point.
-        // For the first job Description_ is empty, so we just apply it.
-        // For subsequent jobs Description_ still holds the first job's data
-        // (OnNewJobStarted does not clear it), so we compare against it.
         if (!firstConfiguration) {
             VerifyDescriptionMatchesApplied(current);
-        } else {
-            ApplyDescription(std::move(current));
         }
+        ApplyDescription(std::move(current));
 
         ActualDockerImage_ = Description_->DockerImage;
 
@@ -270,9 +292,9 @@ void TJobFSSecretary::VerifyDescriptionMatchesApplied(const TJobFSDescriptionPtr
     crashIfFailed(CheckArtifacts(Description_->Artifacts, current->Artifacts));
     crashIfFailed(CheckDockerImage(Description_->DockerImage, current->DockerImage));
 
-    crashIfFailed(CheckRootVolume(Description_->RootVolumeParams, current->RootVolumeParams));
+    crashIfFailed(CheckVolumeParams(Description_->AllRootVolumeParams, current->AllRootVolumeParams));
     crashIfFailed(CheckGpuVolume(Description_->GpuCheckVolumeParams, current->GpuCheckVolumeParams));
-    crashIfFailed(CheckNonRootVolumeParams(Description_->NonRootVolumeParams, current->NonRootVolumeParams));
+    crashIfFailed(CheckVolumeParams(Description_->NonRootVolumeParams, current->NonRootVolumeParams));
     crashIfFailed(CheckJobVolumeMounts(Description_->JobVolumeMounts, current->JobVolumeMounts));
     crashIfFailed(CheckSidecarsVolumeMounts(Description_->SidecarsVolumeMounts, current->SidecarsVolumeMounts));
 }
@@ -284,7 +306,14 @@ void TJobFSSecretary::ApplyDescription(TJobFSDescriptionPtr&& description)
 
 void TJobFSSecretary::CheckConfiguration(bool hasNbdServer) const
 {
-    if (Description_->RootVolumeParams && Description_->RootVolumeParams->VolumeType == EVolumeType::Nbd && !hasNbdServer) {
+    auto isNbdVolume = [] (const TBaseVolumeParamsPtr& volumeParams) {
+        return volumeParams && volumeParams->VolumeType == EVolumeType::Nbd;
+    };
+    bool hasNbdVolume = std::any_of(
+        Description_->AllRootVolumeParams.begin(),
+        Description_->AllRootVolumeParams.end(),
+        isNbdVolume);
+    if (hasNbdVolume && !hasNbdServer) {
         THROW_ERROR_EXCEPTION(
             NExecNode::EErrorCode::NbdServerDisabledOnNode,
             "NBD server disabled on this node but job requested nbd volume");
@@ -316,7 +345,7 @@ void TJobFSSecretary::AddGpuToppingLayersIfNeeded(const TUserJobSpec* userJobSpe
         return;
     }
 
-    if (!Description_->RootVolumeParams || Description_->RootVolumeParams->LayerArtifactKeys.GetAll().empty()) {
+    if (!Description_->JobRootVolumeParams || Description_->JobRootVolumeParams->LayerArtifactKeys.GetAll().empty()) {
         THROW_ERROR_EXCEPTION(
             NExecNode::EErrorCode::GpuJobWithoutLayers,
             "No layers specified for GPU job; at least a base layer is required to use GPU");
@@ -328,7 +357,15 @@ void TJobFSSecretary::AddGpuToppingLayersIfNeeded(const TUserJobSpec* userJobSpe
         Description_->GpuCheckVolumeParams->LayerArtifactKeys.SetVolatileArtifactKeys(toppingLayers);
     }
 
-    Description_->RootVolumeParams->LayerArtifactKeys.SetVolatileArtifactKeys(std::move(toppingLayers));
+    for (const auto& volumeParams : Description_->NonRootVolumeParams) {
+        if (volumeParams->EnableNodeLayers) {
+            volumeParams->LayerArtifactKeys.SetVolatileArtifactKeys(toppingLayers);
+        }
+    }
+
+    for (const auto& rootVolumeParams : Description_->AllRootVolumeParams) {
+        rootVolumeParams->LayerArtifactKeys.SetVolatileArtifactKeys(toppingLayers);
+    }
 }
 
 void TJobFSSecretary::ConfigureGpuCheckVolume(TNonNullPtr<TJobFSDescription> description, const TUserJobSpec* userJobSpec, int userId)
@@ -360,12 +397,10 @@ void TJobFSSecretary::ConfigureUdfArtifacts(TNonNullPtr<TJobFSDescription> descr
 
     const auto& querySpec = jobSpecExt.input_query_spec();
     for (const auto& function : querySpec.external_functions()) {
-        TArtifactKey key;
-        key.mutable_data_source()->set_type(ToProto(EDataSourceType::File));
-
-        for (const auto& chunkSpec : function.chunk_specs()) {
-            *key.add_chunk_specs() = chunkSpec;
-        }
+        auto key = TArtifactKey(
+            EDataSourceType::File,
+            function.chunk_specs()
+                | RangeTo<std::vector<NChunkClient::NProto::TChunkSpec>>());
 
         description->Artifacts.push_back(TArtifactDescription{
             .SandboxKind = ESandboxKind::Udf,
@@ -381,27 +416,42 @@ void TJobFSSecretary::ConfigureUdfArtifacts(TNonNullPtr<TJobFSDescription> descr
 void TJobFSSecretary::ConfigureNbdDeviceIds(TNonNullPtr<TJobFSDescription> description)
 {
     int nbdDeviceCount = 0;
-    if (description->RootVolumeParams) {
+    auto configureLayerDeviceIds = [&] (const TBaseVolumeParamsPtr& volumeParams) {
+        if (!volumeParams) {
+            return;
+        }
+
         // Mark NBD layers with NBD device ids.
-        for (auto& layer : description->RootVolumeParams->LayerArtifactKeys.GetAll()) {
+        for (auto& layer : volumeParams->LayerArtifactKeys.GetAll()) {
             if (NYT::FromProto<ELayerAccessMethod>(layer.access_method()) == ELayerAccessMethod::Nbd) {
                 auto deviceId = GetOrCreateNbdDeviceId(layer);
-                EmplaceOrCrash(NbdDeviceIds_, deviceId);
+                // The same layer may be used by multiple volumes.
+                if (NbdDeviceIds_.insert(deviceId).second) {
+                    ++nbdDeviceCount;
+                }
                 layer.set_nbd_device_id(deviceId);
-                ++nbdDeviceCount;
             }
         }
+    };
+    configureLayerDeviceIds(description->GpuCheckVolumeParams);
+    for (const auto& volumeParams : description->AllRootVolumeParams) {
+        configureLayerDeviceIds(volumeParams);
+    }
+    for (const auto& volumeParams : description->NonRootVolumeParams) {
+        configureLayerDeviceIds(volumeParams);
     }
 
     // Mark artifacts that will be accessed via virtual layer and create virtual artifact key.
     if (HasVirtualSandboxArtifacts_) {
-        TArtifactKey virtualArtifactKey;
+        auto virtualArtifactKey = TArtifactKey(
+            EDataSourceType::File,
+            description->Artifacts
+                | std::views::filter(&TArtifactDescription::AccessedViaVirtualSandbox)
+                | std::views::transform([] (const auto& artifact) -> const auto& { return artifact.Key.chunk_specs(); })
+                | std::views::join
+                | RangeTo<std::vector<NChunkClient::NProto::TChunkSpec>>());
         virtualArtifactKey.set_access_method(ToProto(NControllerAgent::ELayerAccessMethod::Nbd));
         virtualArtifactKey.set_filesystem(ToProto(NControllerAgent::ELayerFilesystem::SquashFS));
-        {
-            auto* dataSource = virtualArtifactKey.mutable_data_source();
-            dataSource->set_type(ToProto(NChunkClient::EDataSourceType::File));
-        }
 
         for (const auto& artifact : description->Artifacts) {
             if (artifact.AccessedViaVirtualSandbox) {
@@ -411,10 +461,6 @@ void TJobFSSecretary::ConfigureNbdDeviceIds(TNonNullPtr<TJobFSDescription> descr
                     dataSource->set_path(artifact.Key.data_source().path());
                 } else {
                     dataSource->set_path(Format("%v;%v", dataSource->path(), artifact.Key.data_source().path()));
-                }
-
-                for (const auto& chunkSpec : artifact.Key.chunk_specs()) {
-                    virtualArtifactKey.add_chunk_specs()->CopyFrom(chunkSpec);
                 }
             }
         }
@@ -430,13 +476,20 @@ void TJobFSSecretary::ConfigureNbdDeviceIds(TNonNullPtr<TJobFSDescription> descr
         };
     }
 
-    // Create NBD device id for NBD root volume.
-    if (description->RootVolumeParams && description->RootVolumeParams->VolumeType == EVolumeType::Nbd) {
+    // Create a separate NBD device for each job or sidecar root volume.
+    auto configureRootVolumeDeviceId = [&] (const TBaseVolumeParamsPtr& volumeParams) {
+        if (!volumeParams || volumeParams->VolumeType != EVolumeType::Nbd) {
+            return;
+        }
+
         auto deviceId = MakeNbdDeviceId(JobId_, nbdDeviceCount);
         EmplaceOrCrash(NbdDeviceIds_, deviceId);
         ++nbdDeviceCount;
 
-        StaticPointerCast<TNbdDiskVolumeParams>(description->RootVolumeParams)->SandboxNbdRootVolumeSpec.DeviceId = std::move(deviceId);
+        StaticPointerCast<TNbdDiskVolumeParams>(volumeParams)->SandboxNbdRootVolumeSpec.DeviceId = std::move(deviceId);
+    };
+    for (const auto& volumeParams : description->AllRootVolumeParams) {
+        configureRootVolumeDeviceId(volumeParams);
     }
 }
 
@@ -446,19 +499,39 @@ void TJobFSSecretary::ConfigureVolumes(TNonNullPtr<TJobFSDescription> descriptio
         return;
     }
 
-    bool hasRootVolumeForUserJob = [&] () {
-        for (const auto& volumeMount : userJobSpec->job_volume_mounts()) {
-            if (volumeMount.mount_path() == "/") {
-                return !userJobSpec->volumes().at(volumeMount.volume_id()).layers().empty();
-            }
+    auto environmentCapabilities = Bootstrap_->GetJobEnvironmentCapabilities();
+    if (!userJobSpec->sidecars().empty() && !environmentCapabilities.SupportsSidecars) {
+        THROW_ERROR_EXCEPTION(
+            NExecNode::EErrorCode::LayerUnpackingFailed,
+            "Sidecars are not supported in %Qlv job environment",
+            Bootstrap_->GetJobEnvironmentType());
+    }
+
+    using TProtoVolume = NControllerAgent::NProto::TVolume;
+
+    const auto& jobVolumeMounts = userJobSpec->job_volume_mounts();
+    std::optional<std::string_view> jobRootVolumeId;
+    bool hasJobRootLayers = false;
+    bool hasRequestedMounts = false;
+    for (const auto& mount : jobVolumeMounts) {
+        if (mount.mount_path() == "/") {
+            jobRootVolumeId = mount.volume_id();
+            const auto& rootVolume = userJobSpec->volumes().at(mount.volume_id());
+            hasJobRootLayers = !rootVolume.layers().empty();
+            // The controller can add an empty root mount when the job requests no volumes.
+            hasRequestedMounts = jobVolumeMounts.size() > 1 ||
+                hasJobRootLayers ||
+                rootVolume.disk_request_case() != TProtoVolume::DISK_REQUEST_NOT_SET;
+            break;
         }
-        return false;
-    }();
+    }
+    // COMPAT(krasovav): root_volume_layers predates job_volume_mounts.
+    description->HasJobVolumeRequests = hasRequestedMounts || !userJobSpec->root_volume_layers().empty();
 
     auto fromProtoVolumeMount = [&] (const TVolumeMountPtr& volumeMount, const NControllerAgent::NProto::TVolumeMount& protoVolumeMount) {
         std::filesystem::path mountPath(std::string(protoVolumeMount.mount_path()));
         if (!mountPath.is_absolute()) {
-            if (!hasRootVolumeForUserJob) {
+            if (!hasJobRootLayers) {
                 volumeMount->MountPath = NFS::JoinPaths("/sandbox/", mountPath.string());
             } else {
                 volumeMount->MountPath = NFS::JoinPaths("/slot/sandbox/", mountPath.string());
@@ -470,36 +543,28 @@ void TJobFSSecretary::ConfigureVolumes(TNonNullPtr<TJobFSDescription> descriptio
         volumeMount->ReadOnly = protoVolumeMount.read_only();
     };
 
-    std::optional<std::string_view> jobRootVolumeId;
-    description->JobVolumeMounts.reserve(userJobSpec->job_volume_mounts().size());
-    for (const auto& protoVolumeMount : userJobSpec->job_volume_mounts()) {
+    description->JobVolumeMounts.reserve(jobVolumeMounts.size());
+    for (const auto& protoVolumeMount : jobVolumeMounts) {
         auto volumeMount = New<TVolumeMount>();
         fromProtoVolumeMount(volumeMount, protoVolumeMount);
-
-        if (volumeMount->MountPath == TAbsoluteNormalizedPath("/")) {
-            jobRootVolumeId = volumeMount->VolumeId;
-        }
-
         description->JobVolumeMounts.push_back(std::move(volumeMount));
     }
     std::sort(description->JobVolumeMounts.begin(), description->JobVolumeMounts.end(), [] (const auto& lhs, const auto& rhs) {
         return lhs->MountPath < rhs->MountPath;
     });
 
+    THashSet<std::string> sidecarRootVolumeIds;
     description->SidecarsVolumeMounts.reserve(userJobSpec->sidecars().size());
     for (const auto& [sidecarName, sidecar] : userJobSpec->sidecars()) {
-        if (Bootstrap_->GetJobEnvironmentType() == NJobProxy::EJobEnvironmentType::Porto) {
-            if (sidecar.has_docker_image()) {
-                THROW_ERROR_EXCEPTION(
-                    NExecNode::EErrorCode::DockerImagePullingFailed,
-                    "External sidecar docker image is not supported in porto job environment");
-            }
-        } else if (Bootstrap_->GetJobEnvironmentType() == NJobProxy::EJobEnvironmentType::Cri) {
-            if (!sidecar.sidecar_volume_mounts().empty()) {
-                THROW_ERROR_EXCEPTION(
-                    NExecNode::EErrorCode::LayerUnpackingFailed,
-                    "Porto volumes are not supported in cri job environment");
-            }
+        if (!environmentCapabilities.SupportsSidecarDockerImages && sidecar.has_docker_image()) {
+            THROW_ERROR_EXCEPTION(
+                NExecNode::EErrorCode::DockerImagePullingFailed,
+                "External sidecar docker image is not supported by the job environment");
+        }
+        if (!environmentCapabilities.SupportsSidecarVolumeMounts && !sidecar.sidecar_volume_mounts().empty()) {
+            THROW_ERROR_EXCEPTION(
+                NExecNode::EErrorCode::LayerUnpackingFailed,
+                "Sidecar volume mounts are not supported by the job environment");
         }
 
         auto& sidecarVolumeMounts = description->SidecarsVolumeMounts[sidecarName];
@@ -508,14 +573,17 @@ void TJobFSSecretary::ConfigureVolumes(TNonNullPtr<TJobFSDescription> descriptio
         for (const auto& protoVolumeMount : sidecar.sidecar_volume_mounts()) {
             auto volumeMount = New<TVolumeMount>();
             fromProtoVolumeMount(volumeMount, protoVolumeMount);
+            if (volumeMount->MountPath == TAbsoluteNormalizedPath("/")) {
+                sidecarRootVolumeIds.insert(volumeMount->VolumeId);
+            }
             sidecarVolumeMounts.push_back(std::move(volumeMount));
         }
+
         std::sort(sidecarVolumeMounts.begin(), sidecarVolumeMounts.end(), [] (const auto& lhs, const auto& rhs) {
             return lhs->MountPath < rhs->MountPath;
         });
     }
 
-    using TProtoVolume = NControllerAgent::NProto::TVolume;
     auto getLayersFromVolume = [] (const TProtoVolume& protoVolume) {
         std::vector<TArtifactKey> layerArtifactKeys;
         layerArtifactKeys.reserve(protoVolume.layers().size());
@@ -525,36 +593,43 @@ void TJobFSSecretary::ConfigureVolumes(TNonNullPtr<TJobFSDescription> descriptio
         return layerArtifactKeys;
     };
 
+    auto addRootVolume = [&] (TBaseVolumeParamsPtr params) {
+        if (params->VolumeId == jobRootVolumeId) {
+            description->JobRootVolumeParams = params;
+        }
+        description->AllRootVolumeParams.push_back(std::move(params));
+    };
+
     for (const auto& [volumeId, protoVolume] : userJobSpec->volumes()) {
         switch (protoVolume.disk_request_case()) {
             case TProtoVolume::DISK_REQUEST_NOT_SET: {
-                YT_VERIFY(volumeId == jobRootVolumeId);
+                YT_VERIFY(volumeId == jobRootVolumeId || sidecarRootVolumeIds.contains(volumeId));
                 auto localVolumeParams = New<TLocalDiskVolumeParams>(volumeId, userId);
+                localVolumeParams->EnableNodeLayers = protoVolume.enable_node_layers();
                 localVolumeParams->LayerArtifactKeys.AddRegularArtifactKeys(getLayersFromVolume(protoVolume));
 
                 // Without layers there is no root volume to create.
                 if (localVolumeParams->LayerArtifactKeys.GetAll().empty()) {
                     continue;
                 }
-                // Root volume reuse is only supported in Porto environment.
                 localVolumeParams->AllowReusing = protoVolume.allow_reusing() &&
-                    Bootstrap_->GetJobEnvironmentType() == NJobProxy::EJobEnvironmentType::Porto;
+                    environmentCapabilities.SupportsVolumeReuse;
 
-                description->RootVolumeParams = std::move(localVolumeParams);
+                addRootVolume(std::move(localVolumeParams));
                 break;
             }
             case TProtoVolume::kLocalDiskRequest: {
                 const auto& localDiskRequest = protoVolume.local_disk_request();
                 auto localVolumeParams = New<TLocalDiskVolumeParams>(volumeId, userId);
+                localVolumeParams->EnableNodeLayers = protoVolume.enable_node_layers();
 
                 localVolumeParams->Size = localDiskRequest.disk_request().storage_request_common_parameters().disk_space();
                 if (localDiskRequest.disk_request().has_inode_count()) {
                     localVolumeParams->InodeLimit = localDiskRequest.disk_request().inode_count();
                 }
 
-                // Volume reuse is only supported in Porto environment.
                 localVolumeParams->AllowReusing = protoVolume.allow_reusing() &&
-                    Bootstrap_->GetJobEnvironmentType() == NJobProxy::EJobEnvironmentType::Porto;
+                    environmentCapabilities.SupportsVolumeReuse;
 
                 localVolumeParams->LayerArtifactKeys.AddRegularArtifactKeys(getLayersFromVolume(protoVolume));
 
@@ -570,19 +645,27 @@ void TJobFSSecretary::ConfigureVolumes(TNonNullPtr<TJobFSDescription> descriptio
                     continue;
                 }
 
-                if (jobRootVolumeId.value() == volumeId) {
-                    description->RootVolumeParams = std::move(localVolumeParams);
+                if (volumeId == jobRootVolumeId || sidecarRootVolumeIds.contains(volumeId)) {
+                    addRootVolume(std::move(localVolumeParams));
                 } else {
                     description->NonRootVolumeParams.push_back(std::move(localVolumeParams));
                 }
                 break;
             }
             case TProtoVolume::kNbdDiskRequest: {
+                if (volumeId != jobRootVolumeId && !sidecarRootVolumeIds.contains(volumeId)) {
+                    THROW_ERROR_EXCEPTION(
+                        NExecNode::EErrorCode::LayerUnpackingFailed,
+                        "NBD volume %Qv is only supported as a job or sidecar root volume",
+                        volumeId);
+                }
+
                 const auto& nbdDiskRequest = protoVolume.nbd_disk_request();
 
                 TSandboxNbdRootVolumeSpec sandboxNbdSpec;
                 NExecNode::FromProto(&sandboxNbdSpec, nbdDiskRequest);
                 auto nbdVolumeParams = New<TNbdDiskVolumeParams>(volumeId, userId, std::move(sandboxNbdSpec));
+                nbdVolumeParams->EnableNodeLayers = protoVolume.enable_node_layers();
 
                 nbdVolumeParams->LayerArtifactKeys.AddRegularArtifactKeys(getLayersFromVolume(protoVolume));
 
@@ -591,16 +674,16 @@ void TJobFSSecretary::ConfigureVolumes(TNonNullPtr<TJobFSDescription> descriptio
                     continue;
                 }
 
-                description->RootVolumeParams = std::move(nbdVolumeParams);
+                addRootVolume(std::move(nbdVolumeParams));
                 break;
             }
             case TProtoVolume::kTmpfsStorageRequest: {
                 auto tmpfsVolumeParams = New<TTmpfsVolumeParams>(volumeId, userId);
                 NExecNode::FromProto(tmpfsVolumeParams.Get(), protoVolume.tmpfs_storage_request());
 
-                // Volume reuse is only supported in Porto environment.
                 tmpfsVolumeParams->AllowReusing = protoVolume.allow_reusing() &&
-                    Bootstrap_->GetJobEnvironmentType() == NJobProxy::EJobEnvironmentType::Porto;
+                    environmentCapabilities.SupportsVolumeReuse;
+                tmpfsVolumeParams->EnableNodeLayers = protoVolume.enable_node_layers();
 
                 tmpfsVolumeParams->LayerArtifactKeys.AddRegularArtifactKeys(getLayersFromVolume(protoVolume));
 
@@ -608,6 +691,10 @@ void TJobFSSecretary::ConfigureVolumes(TNonNullPtr<TJobFSDescription> descriptio
                 break;
             }
         }
+    }
+
+    for (const auto& rootVolumeParams : description->AllRootVolumeParams) {
+        rootVolumeParams->EnableNodeLayers = true;
     }
 }
 
@@ -618,7 +705,7 @@ const std::vector<TArtifactDescription>& TJobFSSecretary::GetArtifactDescriptors
 
 void TJobFSSecretary::MarkArtifactsAccessedViaVirtualSandbox(TNonNullPtr<TJobFSDescription> description, const NControllerAgent::NProto::TUserJobSpec* userJobSpec)
 {
-    if (description->RootVolumeParams && !description->RootVolumeParams->LayerArtifactKeys.GetAll().empty() && RbindRootVolumeDisabled_) {
+    if (description->JobRootVolumeParams && !description->JobRootVolumeParams->LayerArtifactKeys.GetAll().empty() && RbindRootVolumeDisabled_) {
         for (auto& artifact : description->Artifacts) {
             if (CanBeAccessedViaVirtualSandbox(artifact, userJobSpec)) {
                 artifact.AccessedViaVirtualSandbox = true;
@@ -683,26 +770,33 @@ void TJobFSSecretary::SetDockerImageId(std::optional<std::string> imageId)
     YT_VERIFY(!std::exchange(DockerImageId_, std::move(imageId)));
 }
 
-const IVolumePtr& TJobFSSecretary::GetRootVolume() const
+IVolumePtr TJobFSSecretary::GetJobRootVolume() const
 {
-    return RootVolume_;
-}
-
-void TJobFSSecretary::SetRootVolume(IVolumePtr volume)
-{
-    // Allow setting the same volume (reuse case) or setting a new volume when none exists.
-    if (RootVolume_) {
-        // Root volume is being reused - verify it's the same volume.
-        YT_VERIFY(RootVolume_ == volume);
-    } else {
-        RootVolume_ = std::move(volume);
+    if (!Description_->JobRootVolumeParams) {
+        return nullptr;
     }
+    auto it = RootVolumes_.find(Description_->JobRootVolumeParams->VolumeId);
+    return it != RootVolumes_.end() ? it->second->Volume : nullptr;
 }
 
-IVolumePtr TJobFSSecretary::ReleaseRootVolume()
+const IVolumePtr& TJobFSSecretary::GetRootVolume(const std::string& volumeId) const
 {
-    YT_TLOG_DEBUG("Releasing root volume");
-    return std::move(RootVolume_);
+    return GetOrCrash(RootVolumes_, volumeId)->Volume;
+}
+
+const THashMap<std::string, TVolumeResultPtr>& TJobFSSecretary::GetRootVolumes() const
+{
+    return RootVolumes_;
+}
+
+void TJobFSSecretary::SetRootVolume(TVolumeResultPtr volume)
+{
+    EmplaceOrCrash(RootVolumes_, volume->VolumeId, std::move(volume));
+}
+
+THashMap<std::string, TVolumeResultPtr> TJobFSSecretary::ReleaseNonReusableRootVolumes()
+{
+    return ExtractNonReusableVolumes(&RootVolumes_, Description_->AllRootVolumeParams, ReleaseUnfinishedRootVolumes());
 }
 
 const IVolumePtr& TJobFSSecretary::GetGpuCheckVolume() const
@@ -737,9 +831,23 @@ THashSet<std::string> TJobFSSecretary::ReleaseNbdDeviceIds()
     return std::move(NbdDeviceIds_);
 }
 
-TBaseVolumeParamsPtr TJobFSSecretary::GetRootVolumeParams() const
+TBaseVolumeParamsPtr TJobFSSecretary::GetJobRootVolumeParams() const
 {
-    return Description_->RootVolumeParams;
+    return Description_->JobRootVolumeParams;
+}
+
+const std::vector<TBaseVolumeParamsPtr>& TJobFSSecretary::GetAllRootVolumeParams() const
+{
+    return Description_->AllRootVolumeParams;
+}
+
+std::vector<TBaseVolumeParamsPtr> TJobFSSecretary::GetRootVolumesToPrepare() const
+{
+    return Description_->AllRootVolumeParams
+        | std::views::filter([this] (const auto& volumeParams) {
+            return !RootVolumes_.contains(volumeParams->VolumeId);
+        })
+        | RangeTo<std::vector<TBaseVolumeParamsPtr>>();
 }
 
 TBaseVolumeParamsPtr TJobFSSecretary::GetGpuCheckVolumeParams() const
@@ -754,52 +862,21 @@ const THashMap<std::string, TVolumeResultPtr>& TJobFSSecretary::GetNonRootVolume
 
 THashMap<std::string, TVolumeResultPtr> TJobFSSecretary::ReleaseNonReusableNonRootVolumes()
 {
-    YT_TLOG_DEBUG("Releasing non-reusable non-root volumes");
-
-    THashMap<std::string, TVolumeResultPtr> result;
-
-    for (auto& [volumeId, volume] : NonRootVolumes_) {
-        // Find the corresponding params to check if it's reusable.
-        auto paramsIt = std::find_if(
-            begin(Description_->NonRootVolumeParams),
-            end(Description_->NonRootVolumeParams),
-            [&volumeId = volumeId] (const TBaseVolumeParamsPtr& params) {
-                return params->VolumeId == volumeId;
-            });
-        YT_VERIFY(paramsIt != Description_->NonRootVolumeParams.end());
-        bool isReusable = (*paramsIt)->AllowReusing;
-        if (!isReusable) {
-            result[volumeId] = std::move(volume);
-        }
-    }
-
-    for (const auto& [volumeId, _] : result) {
-        NonRootVolumes_.erase(volumeId);
-    }
-
-    return result;
+    return ExtractNonReusableVolumes(&NonRootVolumes_, Description_->NonRootVolumeParams, ReleaseUnfinishedNonRootVolumes());
 }
 
-void TJobFSSecretary::SetNonRootVolumes(std::vector<TVolumeResultPtr> volumes)
+void TJobFSSecretary::SetNonRootVolume(TVolumeResultPtr volume)
 {
-    // Add newly prepared volumes to the existing ones (which may contain reusable volumes).
-    for (auto& volume : volumes) {
-        InsertOrCrash(NonRootVolumes_, std::pair(volume->VolumeId, std::move(volume)));
-    }
+    EmplaceOrCrash(NonRootVolumes_, volume->VolumeId, std::move(volume));
 }
 
 std::vector<TBaseVolumeParamsPtr> TJobFSSecretary::GetNonRootVolumesToPrepare() const
 {
-    std::vector<TBaseVolumeParamsPtr> result;
-    result.reserve(size(Description_->NonRootVolumeParams));
-    for (const auto& params : Description_->NonRootVolumeParams) {
-        // Check if this volume is already prepared (reused from previous job).
-        if (!NonRootVolumes_.contains(params->VolumeId)) {
-            // Volume not yet prepared, needs preparation.
-            result.push_back(params);
-        }
-    }
-    return result;
+    return Description_->NonRootVolumeParams
+        | std::views::filter([this] (const auto& volumeParams) {
+            return !NonRootVolumes_.contains(volumeParams->VolumeId);
+        })
+        | RangeTo<std::vector<TBaseVolumeParamsPtr>>();
 }
 
 size_t TJobFSSecretary::GetTmpfsVolumeCount() const
@@ -834,38 +911,34 @@ const std::optional<i64>& TJobFSSecretary::GetSandboxInodeLimit() const
     return Description_->SandboxInodeLimit;
 }
 
-bool TJobFSSecretary::IsRootVolumeReusable() const
-{
-    if (!Description_->RootVolumeParams) {
-        return false;
-    }
-    return Description_->RootVolumeParams->AllowReusing;
-}
-
-IVolumePtr TJobFSSecretary::ReleaseRootVolumeIfNeeded()
-{
-    if (IsRootVolumeReusable()) {
-        return nullptr;
-    }
-    return std::move(RootVolume_);
-}
-
 std::vector<IVolumePtr> TJobFSSecretary::ReleaseVolumes()
 {
     YT_TLOG_DEBUG("Releasing volumes");
 
     std::vector<IVolumePtr> volumes;
-    volumes.reserve(2 + NonRootVolumes_.size());
-
-    volumes.push_back(std::move(RootVolume_));
+    volumes.reserve(1 + RootVolumes_.size() + NonRootVolumes_.size());
+    auto append = [&] (TVolumeMap collection) {
+        for (auto& [_, result] : collection) {
+            volumes.push_back(std::move(result->Volume));
+        }
+    };
     volumes.push_back(std::move(GpuCheckVolume_));
-
-    for (auto& [_, volumeResult] : NonRootVolumes_) {
-        volumes.push_back(std::move(volumeResult->Volume));
-    }
-    NonRootVolumes_.clear();
+    append(ReleaseUnfinishedRootVolumes());
+    append(std::exchange(RootVolumes_, {}));
+    append(ReleaseUnfinishedNonRootVolumes());
+    append(std::exchange(NonRootVolumes_, {}));
 
     return volumes;
+}
+
+THashMap<std::string, TVolumeResultPtr> TJobFSSecretary::ReleaseUnfinishedRootVolumes()
+{
+    return {};
+}
+
+THashMap<std::string, TVolumeResultPtr> TJobFSSecretary::ReleaseUnfinishedNonRootVolumes()
+{
+    return {};
 }
 
 const std::vector<TBaseVolumeParamsPtr>& TJobFSSecretary::GetNonRootVolumeParams() const
@@ -878,9 +951,19 @@ const std::vector<TVolumeMountPtr>& TJobFSSecretary::GetJobVolumeMounts() const
     return Description_->JobVolumeMounts;
 }
 
+bool TJobFSSecretary::HasJobVolumeRequests() const
+{
+    return Description_->HasJobVolumeRequests;
+}
+
 const THashMap<std::string, std::vector<TVolumeMountPtr>>& TJobFSSecretary::GetSidecarsVolumeMounts() const
 {
     return Description_->SidecarsVolumeMounts;
+}
+
+THashMap<std::string, std::string> TJobFSSecretary::GetSidecarRootPaths() const
+{
+    return {};
 }
 
 const TArtifactPtr& TJobFSSecretary::GetArtifactByName(const std::string& name) const
@@ -927,69 +1010,13 @@ void TJobFSSecretary::SetCachedArtifacts(std::vector<TArtifactPtr> artifacts)
     ArtifactsCached_ = true;
 }
 
-void TJobFSSecretary::AddPreparedLayers(TPreparedLayers layers)
+const NLogging::TLogger& TJobFSSecretary::GetLogger() const
 {
-    YT_TLOG_DEBUG("Adding prepared layers")
-        .With("NewLayerCount", size(layers.ArtifactKeyToOverlayData))
-        .With("ExistingLayerCount", size(PreparedLayers_.ArtifactKeyToOverlayData));
-
-    for (auto& [key, overlayData] : layers.ArtifactKeyToOverlayData) {
-        EmplaceOrCrash(
-            PreparedLayers_.ArtifactKeyToOverlayData,
-            std::move(key),
-            std::move(overlayData));
-    }
+    return Logger;
 }
 
-bool TJobFSSecretary::HasPreparedLayer(const TArtifactKey& key) const
-{
-    return PreparedLayers_.ArtifactKeyToOverlayData.contains(key);
-}
-
-std::vector<TOverlayData> TJobFSSecretary::GetPreparedRootVolumeOverlayData() const
-{
-    if (!Description_->RootVolumeParams) {
-        return {};
-    }
-
-    auto overlayDataArray = GetPreparedOverlayData(*Description_->RootVolumeParams);
-    if (VirtualSandboxOptions_) {
-        overlayDataArray.push_back(GetOrCrash(
-            PreparedLayers_.ArtifactKeyToOverlayData,
-            VirtualSandboxOptions_->ArtifactKey));
-    }
-    return overlayDataArray;
-}
-
-std::vector<TOverlayData> TJobFSSecretary::GetPreparedGpuCheckVolumeOverlayData() const
-{
-    if (!Description_->GpuCheckVolumeParams) {
-        return {};
-    }
-    return GetPreparedOverlayData(*Description_->GpuCheckVolumeParams);
-}
-
-std::vector<TOverlayData> TJobFSSecretary::GetPreparedNonRootVolumeOverlayData(const TBaseVolumeParams& params) const
-{
-    return GetPreparedOverlayData(params);
-}
-
-std::vector<TOverlayData> TJobFSSecretary::GetPreparedOverlayData(const TBaseVolumeParams& params) const
-{
-    std::vector<TOverlayData> overlayDataArray;
-    overlayDataArray.reserve(size(params.LayerArtifactKeys.GetAll()));
-    for (const auto& key : params.LayerArtifactKeys.GetAll()) {
-        overlayDataArray.push_back(GetOrCrash(PreparedLayers_.ArtifactKeyToOverlayData, key));
-    }
-    return overlayDataArray;
-}
-
-void TJobFSSecretary::ReleasePreparedLayers()
-{
-    YT_TLOG_DEBUG("Releasing prepared layers")
-        .With("LayerCount", size(PreparedLayers_.ArtifactKeyToOverlayData));
-    PreparedLayers_ = {};
-}
+void TJobFSSecretary::ReleaseWorkspaceResources()
+{ }
 
 void TJobFSSecretary::ReleaseArtifacts()
 {
@@ -1005,23 +1032,12 @@ void TJobFSSecretary::OnNewJobStarted(TJobId jobId)
 
     RbindRootVolumeDisabled_ = false;
     DockerImageId_.reset();
-    // Verify that root volume is reusable if it's still present.
-    // Non-reusable root volume should have been released via ReleaseRootVolumeIfNeeded().
-    YT_VERIFY(!RootVolume_ || IsRootVolumeReusable());
     GpuCheckVolume_.Reset();
     NbdDeviceIds_.clear();
 
-    // Verify that all remaining non-root volumes are reusable.
-    // Non-reusable volumes should have been released via ReleaseNonReusableNonRootVolumes().
-    for (const auto& [volumeId, volume] : NonRootVolumes_) {
-        auto paramsIt = std::find_if(
-            Description_->NonRootVolumeParams.begin(),
-            Description_->NonRootVolumeParams.end(),
-            [&volumeId = volumeId] (const TBaseVolumeParamsPtr& params) {
-                return params->VolumeId == volumeId;
-            });
-        YT_VERIFY(paramsIt != Description_->NonRootVolumeParams.end() && (*paramsIt)->AllowReusing);
-    }
+    // Cleanup must leave only reusable volumes in both collections.
+    VerifyReusableVolumes(Description_->AllRootVolumeParams, RootVolumes_);
+    VerifyReusableVolumes(Description_->NonRootVolumeParams, NonRootVolumes_);
 
     VirtualSandboxOptions_.reset();
     HasVirtualSandboxArtifacts_ = false;

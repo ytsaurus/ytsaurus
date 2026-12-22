@@ -24,6 +24,14 @@ message TReqPushMessages
         // Records of all jobs are concatenated in (job order, message order).
         optional int32 message_count = 2 [default = 0];
         repeated TStreamOffer offers = 3;
+        // Distinct source jobs of this job's message records; required if message_count > 0.
+        // Each job ID takes two entries: Parts64[0], then Parts64[1].
+        repeated fixed64 source_job_ids = 4 [packed = true];
+        // Runs of consecutive message records from one source job, in record order: the position of
+        // the run's job ID in source_job_ids (counted in job IDs, not entries) and the run's record
+        // count. Run lengths are positive and sum up to message_count.
+        repeated int32 source_run_indexes = 5 [packed = true];
+        repeated int32 source_run_lengths = 6 [packed = true];
     }
 
     optional NYT.NProto.TGuid connection_id = 1;
@@ -32,18 +40,19 @@ message TReqPushMessages
     // Max number of finished-message-id records the worker reports per response.
     // The real cap comes from the dynamic spec; the default here is max int64, i.e. effectively unlimited.
     optional int64 max_processed_batch_size = 4 [default = 9223372036854775807];
+    // Version of the layout in which the sender found the source jobs alive; required if any job
+    // carries message records.
+    optional int64 source_layout_version = 5;
 }
 
 message TRspPushMessages
 {
-    message TStreamLimit
-    {
-        required string stream_id = 1;
+    reserved 6;
 
-        // Jobs and their limits.
-        repeated NYT.NProto.TGuid job_ids = 2;
-        repeated int64 inflated_next_batch_byte_limits = 3 [packed = true];
-    }
+    // attachments[0] carries processed message IDs. attachments[1] carries one varuint32 count
+    // per request job record followed by that many (varuint32 stream index, varuint64 positive
+    // inflated byte limit) pairs. Stream indices are zero-based in the lexicographically sorted
+    // destination input set. Only the first occurrence of a repeated job carries grants.
 
     message TJobProcessedMessages
     {
@@ -59,9 +68,13 @@ message TRspPushMessages
     repeated int32 message_states = 1 [packed = true];
     optional int64 offset = 2;
     repeated TJobProcessedMessages processed_jobs = 3;
-    repeated TStreamLimit stream_limits = 6;
     required NYT.NProto.TGuid connection_id = 4;
     required bool reset = 5 [default = false];
+    // All message records were declined because the receiver has not yet seen the sender's layout;
+    // the sender should retry later.
+    optional bool layout_mismatch = 7 [default = false];
+    // The receiver's layout version, absent before its first layout.
+    optional int64 receiver_layout_version = 8;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

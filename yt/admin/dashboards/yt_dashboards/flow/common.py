@@ -13,7 +13,7 @@ from yt_dashboard_generator.backends.monitoring import (
     MonitoringLabelDashboardParameter,
     MonitoringTextDashboardParameter,
 )
-from yt_dashboard_generator.backends.monitoring.sensors import MonitoringExpr
+from yt_dashboard_generator.backends.monitoring.sensors import MonitoringExpr, DownsamplingAggregation
 from yt_dashboard_generator.dashboard import Dashboard, Rowset
 from yt_dashboard_generator.specific_tags.tags import TemplateTag
 from yt_dashboard_generator.sensor import EmptyCell, MultiSensor, Text
@@ -29,6 +29,13 @@ class DashboardMeta:
     short_name: str
     name: str
     title: str
+    listed: bool = True
+
+
+# Dashboards under evaluation: built and submitted like the others, but not linked from them yet.
+UNLISTED_DASHBOARDS = [
+    "frontier-deduplication",
+]
 
 
 def get_dashboards_meta():
@@ -46,16 +53,35 @@ def get_dashboards_meta():
         "state-cache",
         "companion-manager",
         "distributed-throttler",
+        *UNLISTED_DASHBOARDS,
     ]:
         dashboards[short_name] = DashboardMeta(
             short_name=short_name,
             name=f"ytsaurus-flow-{short_name}",
             title=short_name.replace('-', ' ').capitalize(),
+            listed=short_name not in UNLISTED_DASHBOARDS,
         )
     return dashboards
 
 
 DASHBOARDS_META = get_dashboards_meta()
+
+# Keep in sync with CUSTOM_FLOW_DASHBOARDS in the YT UI flow-dashboards-config.ts.
+YT_UI_DASHBOARD_TABS = {
+    "general",
+    "diagnostics",
+    "event-time",
+    "controller",
+    "worker",
+    "computation",
+    "key-visitor",
+    "one-worker",
+    "message-transfering",
+    "state-cache",
+    "companion-manager",
+    "distributed-throttler",
+    "failed-messages",
+}
 
 
 def build_dashboard_links(dashboard_short_name: str):
@@ -90,6 +116,7 @@ def build_dashboard_links(dashboard_short_name: str):
                         },
                     }
                     for meta in DASHBOARDS_META.values()
+                    if meta.listed
                 ],
                 "title": "Dashboards",
             },
@@ -126,6 +153,12 @@ def build_dashboard_links(dashboard_short_name: str):
 
 
 def build_versions(worker_host_aggr: bool = True, backend: str = "monitoring"):
+    def spec_version_change(sensor, alias):
+        version = MonitoringExpr(FlowController(sensor))
+        if backend == "monitoring":
+            version = version.downsampling_aggregation(DownsamplingAggregation.Last)
+        return version.derivative().sign().alias(alias)
+
     def make_url(name):
         return (f"https://monitoring.yandex-team.ru/projects/yt/dashboards/{name}"
             "?p[project]={{project}}&p[cluster]={{cluster}}"
@@ -142,6 +175,7 @@ def build_versions(worker_host_aggr: bool = True, backend: str = "monitoring"):
     description_rows = ["&#128196; [Diagnosis and problem solving documentation](https://yt.yandex-team.ru/docs/flow/release/problems)"] + [
         f"&#128200; [{dashboard_meta.title} dashboard]({url(dashboard_meta.name)})"
         for dashboard_meta in DASHBOARDS_META.values()
+        if dashboard_meta.listed and (backend != "monitoring" or dashboard_meta.short_name not in YT_UI_DASHBOARD_TABS)
     ]
     description_text = "\n".join(description_rows)
 
@@ -167,17 +201,35 @@ def build_versions(worker_host_aggr: bool = True, backend: str = "monitoring"):
             .cell(
                 "Specs version change",
                 MultiSensor(
-                    MonitoringExpr(FlowController("yt.flow.controller.spec_version"))
-                        .derivative()
-                        .sign()
-                        .alias("Spec change"),
-                    MonitoringExpr(FlowController("yt.flow.controller.dynamic_spec_version"))
-                        .derivative()
-                        .sign()
-                        .alias("Dynamic spec change")),
+                    spec_version_change("yt.flow.controller.spec_version", "Spec change"),
+                    spec_version_change("yt.flow.controller.dynamic_spec_version", "Dynamic spec change")),
                 description="Spikes mean that [dynamic] spec has been changed")
             .cell("", Text(description_text))
     ).owner
+
+
+def add_ready_backlog_count_cell(row):
+    return row.cell(
+        "Ready backlog (messages)",
+        MonitoringExpr(FlowController("yt.flow.controller.streams.ready_count_lag"))
+            .alias("{{stream_id}}")
+            .unit("UNIT_COUNT"),
+        description=(
+            "Number of unprocessed messages ready for processing. "
+            "For timer details, see [documentation]"
+            "(https://yt.yandex-team.ru/docs/flow/concepts/timers#monitoring)."))
+
+
+def add_ready_backlog_size_cell(row):
+    return row.cell(
+        "Ready backlog (bytes)",
+        MonitoringExpr(FlowController("yt.flow.controller.streams.ready_byte_size_lag"))
+            .alias("{{stream_id}}")
+            .unit("UNIT_BYTES_SI"),
+        description=(
+            "Sum of available size estimates in bytes for unprocessed messages ready for processing. "
+            "For timer details, see [documentation]"
+            "(https://yt.yandex-team.ru/docs/flow/concepts/timers#monitoring)."))
 
 
 def build_event_lag_percentile(metric: str, percentile: str, computation_id, group_labels: list, backend: str):

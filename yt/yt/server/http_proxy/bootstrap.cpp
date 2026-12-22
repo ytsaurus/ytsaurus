@@ -5,7 +5,9 @@
 #include "coordinator.h"
 #include "dynamic_config_manager.h"
 #include "api.h"
+#include "helpers.h"
 #include "http_authenticator.h"
+#include "persistent_state.h"
 #include "private.h"
 #include "solomon_proxy.h"
 
@@ -25,6 +27,9 @@
 #include <yt/yt/ytlib/api/native/helpers.h>
 
 #include <yt/yt/ytlib/cell_master_client/cell_directory_synchronizer.h>
+
+#include <yt/yt/ytlib/dynamic_table_access_log/access_logger.h>
+#include <yt/yt/ytlib/dynamic_table_access_log/config.h>
 
 #include <yt/yt/ytlib/hive/cluster_directory_synchronizer.h>
 
@@ -113,6 +118,21 @@ constinit const auto Logger = HttpProxyLogger;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+IThreadPoolPtr CreateHeavyCommandThreadPool(const TProxyBootstrapConfigPtr& config)
+{
+    if (!config->HeavyCommandThreadPoolSize) {
+        return nullptr;
+    }
+
+    return CreateThreadPool(*config->HeavyCommandThreadPoolSize, "HeavyCommand");
+}
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
 TBootstrap::TBootstrap(
     TProxyBootstrapConfigPtr config,
     INodePtr configNode,
@@ -123,6 +143,7 @@ TBootstrap::TBootstrap(
     , Control_(New<TActionQueue>("Control"))
     , Poller_(CreateThreadPoolPoller(Config_->ThreadCount, "Poller"))
     , Acceptor_(CreateThreadPoolPoller(1, "Acceptor"))
+    , HeavyCommandThreadPool_(CreateHeavyCommandThreadPool(Config_))
 {
     // TODO(gepardo): Pass native authenticator here.
     if (Config_->AbortOnUnrecognizedOptions) {
@@ -159,9 +180,12 @@ void TBootstrap::DoInitialize()
         orchidRoot,
         "http_proxy");
 
+    AccessLogger_ = NDynamicTableAccessLog::CreateAccessLogger(New<NDynamicTableAccessLog::TAccessLoggerConfig>());
+
     NNative::TConnectionOptions connectionOptions;
     connectionOptions.RetryRequestQueueSizeLimitExceeded = Config_->RetryRequestQueueSizeLimitExceeded;
     connectionOptions.CreateQueueConsumerRegistrationManager = true;
+    connectionOptions.AccessLogger = AccessLogger_;
 
     MemoryUsageTracker_ = CreateNodeMemoryTracker(
         Config_->MemoryLimits->Total.value_or(std::numeric_limits<i64>::max()),
@@ -204,7 +228,7 @@ void TBootstrap::DoInitialize()
         SetNodeByYPath(
             orchidRoot,
             "/config",
-            CreateVirtualNode(ConfigNode_));
+            CreateVirtualNode(HideCsrfSecret(ConfigNode_)));
         SetNodeByYPath(
             orchidRoot,
             "/dynamic_config_manager",
@@ -260,19 +284,28 @@ void TBootstrap::DoInitialize()
         GetControlInvoker());
     Connection_->SetSignatureGenerator(SignatureComponents_->GetSignatureGenerator());
 
+    IInvokerPtr heavyCommandInvoker;
+    if (HeavyCommandThreadPool_) {
+        heavyCommandInvoker = HeavyCommandThreadPool_->GetInvoker();
+        YT_TLOG_INFO("Heavy command thread pool enabled")
+            .With("ThreadCount", HeavyCommandThreadPool_->GetThreadCount());
+    }
+
     auto driverV3Config = CloneYsonStruct(Config_->Driver);
     driverV3Config->ApiVersion = ApiVersion3;
     DriverV3_ = CreateDriver(
         Connection_,
         driverV3Config,
-        SignatureComponents_->GetSignatureValidator());
+        SignatureComponents_->GetSignatureValidator(),
+        heavyCommandInvoker);
 
     auto driverV4Config = CloneYsonStruct(Config_->Driver);
     driverV4Config->ApiVersion = ApiVersion4;
     DriverV4_ = CreateDriver(
         Connection_,
         driverV4Config,
-        SignatureComponents_->GetSignatureValidator());
+        SignatureComponents_->GetSignatureValidator(),
+        heavyCommandInvoker);
 
     AuthenticationManager_ = CreateAuthenticationManager(
         Config_->Auth,
@@ -398,6 +431,16 @@ void TBootstrap::DoInitialize()
     HttpProxyHeapUsageProfiler_ = New<TProxyHeapUsageProfiler>(
         GetControlInvoker(),
         Config_->HeapProfiler);
+
+    if (Config_->PersistentStatePath) {
+        PersistentStateManager_ = New<TPersistentStateManager>(
+            *Config_->PersistentStatePath,
+            Config_->VersionedBlobStorage,
+            RootClient_,
+            GetControlInvoker());
+        DynamicConfigManager_->SubscribeAfterConfigChanged(
+            BIND_NO_PROPAGATE(&TBootstrap::OnDynamicConfigApplied, MakeWeak(this)));
+    }
 }
 
 bool TBootstrap::IsChytApiServerAddress(const NNet::TNetworkAddress& address) const
@@ -436,6 +479,8 @@ void TBootstrap::OnDynamicConfigChanged(
 {
     TSingletonManager::Reconfigure(newConfig);
 
+    AccessLogger_->Reconfigure(newConfig->AccessLogger);
+
     i64 memoryLimit = Config_->MemoryLimits->Total.value_or(std::numeric_limits<i64>::max());
     if (newConfig->MemoryLimits->Total) {
         memoryLimit = *newConfig->MemoryLimits->Total;
@@ -466,10 +511,36 @@ void TBootstrap::OnDynamicConfigChanged(
 
     Connection_->GetMasterCellDirectorySynchronizer()->ApplyDynamicConfigOverride(newConfig->MasterCellDirectorySynchronizer);
 
+    if (HeavyCommandThreadPool_) {
+        HeavyCommandThreadPool_->SetThreadCount(
+            newConfig->HeavyCommandThreadPoolSize.value_or(*Config_->HeavyCommandThreadPoolSize));
+    } else if (newConfig->HeavyCommandThreadPoolSize) {
+        YT_TLOG_WARNING("Heavy command thread pool size from dynamic config ignored since the pool is not enabled in static config")
+            .With("ThreadCount", *newConfig->HeavyCommandThreadPoolSize);
+    }
+
     AuthenticationManager_->Reconfigure(newConfig->Auth);
     if (TvmOnlyAuthenticationManager_) {
         TvmOnlyAuthenticationManager_->Reconfigure(newConfig->Auth);
     }
+
+    ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(newConfig->SolomonExporter);
+}
+
+void TBootstrap::OnDynamicConfigApplied(const TProxyDynamicConfigPtr& /*oldConfig*/)
+{
+    PersistentStateManager_->UpdateDynamicConfig(DynamicConfigManager_->GetConfigNode());
+}
+
+void TBootstrap::OnInitialDynamicConfigLoaded(const TError& error)
+{
+    if (!error.IsOK()) {
+        YT_TLOG_WARNING("Failed to load initial dynamic config for HTTP proxy snapshot")
+            .With(error);
+        return;
+    }
+
+    PersistentStateManager_->UpdateDynamicConfig(DynamicConfigManager_->GetConfigNode());
 }
 
 void TBootstrap::HandleRequest(
@@ -502,6 +573,29 @@ void TBootstrap::DoStart()
 {
     DynamicConfigManager_->Start();
 
+    if (PersistentStateManager_) {
+        auto updateError = WaitFor(DynamicConfigManager_->GetConfigLoadedFuture()
+            .ToUncancelable()
+            .WithTimeout(Config_->PersistentStateMasterCheckTimeout));
+        if (!updateError.IsOK()) {
+            YT_TLOG_WARNING("Failed to complete initial dynamic config update")
+                .With(updateError);
+        }
+
+        if (!DynamicConfigManager_->IsConfigLoaded()) {
+            if (auto state = PersistentStateManager_->Load()) {
+                if (DynamicConfigManager_->LoadConfigFromSnapshot(state->DynamicConfig)) {
+                    PersistentStateManager_->MarkSnapshotApplied();
+                }
+            }
+        }
+
+        PersistentStateManager_->Start();
+        DynamicConfigManager_->GetConfigLoadedFuture().Subscribe(
+            BIND(&TBootstrap::OnInitialDynamicConfigLoaded, MakeWeak(this))
+                .Via(GetControlInvoker()));
+    }
+
     MonitoringServer_->Start();
     if (MonitoringHttpsServer_) {
         YT_TLOG_INFO("Listening for HTTPS monitoring requests")
@@ -513,7 +607,9 @@ void TBootstrap::DoStart()
     // We don't wait for key rotation completion anywhere in bootstrap, because proxy bootstrap
     // should be possible even in master read-only mode.
     // So, we just throw on all signature-requiring operations until the key rotation actually happens.
-    YT_UNUSED_FUTURE(SignatureComponents_->StartRotation());
+    YT_UNUSED_FUTURE(DynamicConfigManager_->GetConfigLoadedFuture().Apply(
+        BIND(&TSignatureComponents::StartRotation, SignatureComponents_)
+            .AsyncVia(GetControlInvoker())));
 
     ApiHttpServer_->Start();
     if (ApiHttpsServer_) {

@@ -13,18 +13,18 @@ from contextlib import contextmanager
 import copy
 import logging
 import random
+import time
 
 
 RSG = RandomStringGenerator()
 
 # Durations below are in milliseconds, as expected by the client configuration.
-MASTER_REQUEST_TIMEOUT = 5 * 60 * 1000
 MASTER_RETRY_TIMEOUT = 5 * 60 * 1000
 MASTER_TRANSACTION_TIMEOUT = 2 * MASTER_RETRY_TIMEOUT
 
 TABLET_RETRY_TIMEOUT = 3 * 60 * 1000
 TABLET_READY_TIMEOUT = 4 * 60 * 1000
-TABLET_RETRY_BACKOFF = 0.1
+TABLET_RETRY_BACKOFF = 100
 
 HUNK_CHUNK_SEAL_TIMEOUT = 5 * 60 * 1000
 HUNK_CHUNK_SEAL_CHECK_PERIOD = 1000
@@ -36,17 +36,10 @@ tablet_client = None
 
 def create_master_client(config):
     config = copy.deepcopy(config)
-    config["backend"] = "rpc"
-    config["driver_config"] = {
-        **(config.get("driver_config") or {}),
-        "enable_retries": True,
-        # RPC transaction pings use this, not the Python Transaction.ping_timeout.
-        "rpc_timeout": MASTER_REQUEST_TIMEOUT,
-        "retrying_channel": {
-            "retry_timeout": MASTER_RETRY_TIMEOUT,
-            # Let the deadline, rather than the default ten attempts, bound retries.
-            "retry_attempts": MASTER_RETRY_TIMEOUT // 1000 + 1,
-        },
+    config["driver_config"]["retrying_channel"] = {
+        "retry_timeout": MASTER_RETRY_TIMEOUT,
+        # Let the deadline, rather than the default ten attempts, bound retries.
+        "retry_attempts": MASTER_RETRY_TIMEOUT // 1000 + 1,
     }
     config["proxy"]["retries"]["total_timeout"] = MASTER_RETRY_TIMEOUT
     # RPC retries already handle transport errors. These master-specific errors
@@ -224,7 +217,7 @@ def wait_for_hunk_storage_unmounts(tablets_by_storage):
     )
 
 
-# Inline hunk threshold for the queue's value column. Values larger than this are
+# Inline hunk threshold for the queue's value column. Values at least this large are
 # stored in the linked hunk storage; smaller ones stay inline. Kept as a single
 # constant so every schema that should produce hunks agrees on the value.
 MAX_INLINE_HUNK_SIZE = 512
@@ -244,8 +237,8 @@ QUEUE_SCHEMA = [
     {"name": "$cumulative_data_weight", "type": "int64"},
 ]
 
-# Same columns as QUEUE_SCHEMA without max_inline_hunk_size. Used for replication
-# sources and replicas without hunks, exercising replication between both schemas.
+# Same columns as QUEUE_SCHEMA without max_inline_hunk_size. Used for regular
+# replicated queues without hunks and the chaos table owner.
 QUEUE_SCHEMA_NO_HUNKS = [
     {"name": "key", "type": "string"},
     {"name": "value", "type": "string"},
@@ -466,17 +459,21 @@ class TableBase:
             ),
         )
 
-    def run_operations(self, spec):
-        results = []
-        if random.random() < spec.queue_and_hunk_storage.run_sort_probability:
-            results.append(self._run_sort())
-        if random.random() < spec.queue_and_hunk_storage.run_merge_probability:
-            results.append(self._run_merge())
-        if random.random() < spec.queue_and_hunk_storage.run_map_reduce_probability:
-            results.append(self._run_map_reduce())
-        if random.random() < spec.queue_and_hunk_storage.run_map_probability:
-            results.append(self._run_map())
-        return results
+    def run_operations(self, spec, max_results=None):
+        cfg = spec.queue_and_hunk_storage
+        # Register each successful output before another operation can fail.
+        for probability, run_operation in (
+            (cfg.run_sort_probability, self._run_sort),
+            (cfg.run_merge_probability, self._run_merge),
+            (cfg.run_map_reduce_probability, self._run_map_reduce),
+            (cfg.run_map_probability, self._run_map),
+        ):
+            if max_results is not None and max_results <= 0:
+                return
+            if random.random() < probability:
+                yield run_operation()
+                if max_results is not None:
+                    max_results -= 1
 
     def merge_with(self, other, result_name=None):
         if result_name is None:
@@ -526,7 +523,7 @@ class TableBase:
 class Queue(TableBase):
     def __init__(
         self, base_path, name, tablet_count, history=None, replicas_plan=None,
-        cluster_name=None, replicated_table_hunks=False,
+        cluster_name=None, replicated_table_hunks=False, with_timestamp=False,
     ):
         super().__init__(base_path, name, history=history)
         self.hunk_storage_name = None
@@ -534,10 +531,13 @@ class Queue(TableBase):
         self.tablet_count = tablet_count
         self.written_row_count = [0] * tablet_count
         self.trimmed_row_counts = [0] * tablet_count
+        self.pruned_data_row_counts = [0] * tablet_count
         self.cumulative_data_weights = [0] * tablet_count
+        assert not with_timestamp or replicas_plan is not None
+        self.with_timestamp = with_timestamp
 
-        # replicas_plan is None for plain queues, or a list of {"mode", "hunks"} plans.
-        # For replicated queues, self.path is the replicated_table receiving writes;
+        # replicas_plan is None for plain queues, or a list of {"mode", "hunks", "preserve_timestamps"} plans.
+        # For replicated queues, self.path is the source receiving writes;
         # self.replicas describes the ordered tables serving reads. The source and hunk
         # replicas own their storages independently of the shared hunk_storages registry.
         self.replicas_plan = replicas_plan
@@ -571,11 +571,8 @@ class Queue(TableBase):
     def _replica_path(self, index):
         return f"{self.base_path}/{self.name}.replica_{index}"
 
-    def _replica_hunk_storage_path(self, index):
-        return f"{self.base_path}/{self.name}.replica_{index}.hunk_storage"
-
     def _create_table_hunk_storage(self, table_path, hunk_storage_path, *, erasure):
-        attributes = {"tablet_count": 1}
+        attributes = {"tablet_count": random.randint(1, 5)}
         if erasure:
             attributes.update(HUNK_STORAGE_ERASURE_ATTRIBUTES)
         cell_tag = _get_external_cell_tag(table_path)
@@ -600,6 +597,8 @@ class Queue(TableBase):
             column for column in (QUEUE_SCHEMA if source["hunks"] else QUEUE_SCHEMA_NO_HUNKS)
             if column["name"] != "$cumulative_data_weight"
         ]
+        if self.with_timestamp:
+            source_schema.append({"name": "$timestamp", "type": "uint64"})
         replicated_table_attributes.update({
             "dynamic": True,
             "schema": source_schema,
@@ -632,42 +631,11 @@ class Queue(TableBase):
         self.mount_state.mount(tablet_index=None)
 
     def _create_replica(self, plan, erasure, start_row_indexes, cumulative_data_weights):
-        assert self.cluster_name is not None
         index = len(self.replicas)
         replica_path = self._replica_path(index)
-        replica_id = master_client.create("table_replica", attributes={
-            "table_path": self.path,
-            "cluster_name": self.cluster_name,
-            "replica_path": replica_path,
-            "mode": plan["mode"],
-            "enable_replicated_table_tracker": False,
-            "start_replication_row_indexes": start_row_indexes,
-        })
-
-        replica_attributes = copy.deepcopy(self.replica_attributes)
-        replica_attributes.update({
-            "dynamic": True,
-            "enable_dynamic_store_read": True,
-            "upstream_replica_id": replica_id,
-            "schema": QUEUE_SCHEMA if plan["hunks"] else QUEUE_SCHEMA_NO_HUNKS,
-            "tablet_count": self.tablet_count,
-            "trimmed_row_counts": start_row_indexes,
-            "cumulative_data_weights": cumulative_data_weights,
-        })
-        if erasure:
-            replica_attributes["erasure_codec"] = "isa_reed_solomon_6_3"
-
-        master_client.create("table", replica_path, attributes=replica_attributes)
-        hunk_storage_name = None
-        if plan["hunks"]:
-            hunk_storage_path = self._replica_hunk_storage_path(index)
-            hunk_storage_name = hunk_storage_path.rsplit("/", 1)[-1]
-            hunk_storage_id = self._create_table_hunk_storage(
-                replica_path, hunk_storage_path, erasure=erasure)
-            master_client.set(f"{replica_path}/@hunk_storage_id", hunk_storage_id)
-
-        master_client.mount_table(replica_path, sync=True)
-        master_client.alter_table_replica(replica_id, enabled=True)
+        replica_id = self._create_replica_id(plan, replica_path, start_row_indexes)
+        hunk_storage_name = self._create_replica_table(
+            plan, replica_path, replica_id, erasure, start_row_indexes, cumulative_data_weights)
 
         self.replicas.append({
             "index": index,
@@ -679,6 +647,54 @@ class Queue(TableBase):
             "hunk_storage_name": hunk_storage_name,
             "trimmed_row_counts": list(start_row_indexes),
         })
+
+    def _create_replica_id(self, plan, replica_path, start_row_indexes):
+        assert self.cluster_name is not None
+        replica_id = master_client.create("table_replica", attributes={
+            "table_path": self.path,
+            "cluster_name": self.cluster_name,
+            "replica_path": replica_path,
+            "mode": plan["mode"],
+            "enable_replicated_table_tracker": False,
+            "start_replication_row_indexes": start_row_indexes,
+            "preserve_timestamps": plan.get("preserve_timestamps", True),
+        })
+        master_client.alter_table_replica(replica_id, enabled=True)
+        return replica_id
+
+    def _replica_schema(self, plan):
+        return QUEUE_SCHEMA if plan["hunks"] else QUEUE_SCHEMA_NO_HUNKS
+
+    def _create_replica_table(
+        self, plan, replica_path, replica_id, erasure, start_row_indexes, cumulative_data_weights,
+    ):
+        replica_attributes = copy.deepcopy(self.replica_attributes)
+        schema = copy.deepcopy(self._replica_schema(plan))
+        if self.with_timestamp:
+            schema.append({"name": "$timestamp", "type": "uint64"})
+        replica_attributes.update({
+            "dynamic": True,
+            "enable_dynamic_store_read": True,
+            "upstream_replica_id": replica_id,
+            "schema": schema,
+            "tablet_count": self.tablet_count,
+            "trimmed_row_counts": start_row_indexes,
+            "cumulative_data_weights": cumulative_data_weights,
+        })
+        if erasure:
+            replica_attributes["erasure_codec"] = "isa_reed_solomon_6_3"
+
+        master_client.create("table", replica_path, attributes=replica_attributes)
+        hunk_storage_name = None
+        if plan["hunks"]:
+            hunk_storage_path = f"{replica_path}.hunk_storage"
+            hunk_storage_name = hunk_storage_path.rsplit("/", 1)[-1]
+            hunk_storage_id = self._create_table_hunk_storage(
+                replica_path, hunk_storage_path, erasure=erasure)
+            master_client.set(f"{replica_path}/@hunk_storage_id", hunk_storage_id)
+
+        master_client.mount_table(replica_path, sync=True)
+        return hunk_storage_name
 
     def add_replica(self, plan):
         assert self.replicated
@@ -693,15 +709,46 @@ class Queue(TableBase):
     def _input_path(self):
         path = self.path
         if self.replicated:
-            # Operations read an ordered replica. Prefer sync replicas, whose rows are
-            # visible after write(); otherwise wait for an async replica. Random selection
-            # exercises both hunk and inline storage when the plan includes them.
-            sync_replicas = [r for r in self.replicas if r["mode"] == "sync"]
-            replica = random.choice(sync_replicas or self.replicas)
+            # Give async replicas the same operation coverage even in mixed plans.
+            replica = random.choice(self.replicas)
             path = replica["path"]
             if replica["mode"] == "async":
                 self._wait_for_written_rows(path, list(range(self.tablet_count)))
         return master_client.TablePath(path, columns=["key", "value"])
+
+    def set_replica_mode(self, replica, mode):
+        # Promotion must start from a caught-up replica. Its master attribute alone
+        # does not acknowledge that the source tablets have applied the new mode.
+        self._wait_for_written_rows(replica["path"], list(range(self.tablet_count)))
+        logger.info(f"Setting replica {replica['path']} mode={mode}")
+        master_client.alter_table_replica(replica["replica_id"], mode=mode)
+        self._wait_for_replica_mode(replica, mode)
+        replica["mode"] = mode
+
+    def _wait_for_replica_mode(self, replica, mode):
+        def applied():
+            tablets = master_client.get(f"{self.path}/@tablets")
+            return all(
+                master_client.get(
+                    f"//sys/tablets/{tablet['tablet_id']}/orchid/replicas/{replica['replica_id']}/mode") == mode
+                for tablet in tablets
+            )
+
+        wait_for_tablet_condition(
+            applied,
+            error_message=f"Replica {replica['path']} did not switch to {mode}",
+            client=master_client,
+        )
+
+    def _sync_replica_paths(self):
+        if not self.replicated:
+            return [self.path]
+        return [replica["path"] for replica in self.replicas if replica["mode"] == "sync"]
+
+    def _read_paths(self):
+        if not self.replicated:
+            return [self.path]
+        return [replica["path"] for replica in self.replicas]
 
     def _get_trimmed_row_counts(self, path):
         for replica in self.replicas:
@@ -816,6 +863,7 @@ class Queue(TableBase):
         copy_queue.hunk_storage_name = self.hunk_storage_name
         copy_queue.written_row_count = copy.deepcopy(self.written_row_count)
         copy_queue.trimmed_row_counts = list(self.trimmed_row_counts)
+        copy_queue.pruned_data_row_counts = list(self.pruned_data_row_counts)
         copy_queue.cumulative_data_weights = list(self.cumulative_data_weights)
 
         return copy_queue
@@ -838,6 +886,7 @@ class Queue(TableBase):
         moved_queue.hunk_storage_name = self.hunk_storage_name
         moved_queue.written_row_count = copy.deepcopy(self.written_row_count)
         moved_queue.trimmed_row_counts = list(self.trimmed_row_counts)
+        moved_queue.pruned_data_row_counts = list(self.pruned_data_row_counts)
         moved_queue.cumulative_data_weights = list(self.cumulative_data_weights)
 
         return moved_queue
@@ -878,7 +927,12 @@ class Queue(TableBase):
         for tablet_index in tablet_indexes:
             self.mount_state.unmount(tablet_index)
 
-    def write(self, only_in_sync_mounted, spec, retry_count):
+    def write(self, only_in_sync_mounted, spec, retry_count, expected_unmounted=False):
+        tablet_plan = self._prepare_write(only_in_sync_mounted, spec)
+        if tablet_plan:
+            write_queues_under_transaction([(self, tablet_plan)], spec, retry_count, expected_unmounted)
+
+    def _prepare_write(self, only_in_sync_mounted, spec):
         cfg = spec.queue_and_hunk_storage
         batch_size = random.randint(cfg.write_min_batch_size, cfg.write_max_batch_size)
         logger.info(f"Writing to the queue {self.path}, only in sync mounted: {only_in_sync_mounted}, batch size: {batch_size}")
@@ -892,74 +946,57 @@ class Queue(TableBase):
 
         if not tablets:
             logger.info(f"No mounted tablet in the queue {self.path}, do nothing")
-            return
+            return []
 
-        # Precompute only the lightweight per-row placement (tablet + row index) for the
-        # whole batch; the heavy key/value payloads are generated lazily below. The plan
+        # Precompute only the lightweight per-row tablet placement for the whole
+        # batch; the heavy key/value payloads are generated lazily below. The plan
         # is fixed up front so row indexes stay stable across insert retries even though
         # the payloads are regenerated each attempt.
-        tablet_plan = [random.choice(tablets) for _ in range(batch_size)]
-        running_count = {}
-        row_indices = []
-        for tablet_index in tablet_plan:
-            row_indices.append(self.written_row_count[tablet_index] + running_count.get(tablet_index, 0))
-            running_count[tablet_index] = running_count.get(tablet_index, 0) + 1
+        return [random.choice(tablets) for _ in range(batch_size)]
 
-        # Insert the whole batch in a single tablet transaction, but generate and push it
-        # in byte-bounded chunks: insert_rows serializes its entire input into one buffer
-        # (see dynamic_table_commands.insert_rows), so splitting the batch into several
-        # smaller insert_rows keeps peak memory at ~write_insert_chunk_bytes regardless of
-        # batch size or row size. Retries regenerate the payloads; the transaction is
-        # atomic and the row-count accounting below is applied only after it commits, so a
-        # regenerated retry stays consistent.
+    def _write_batches(self, tablet_plan, spec):
+        cfg = spec.queue_and_hunk_storage
+        # insert_rows serializes its entire input. Generate byte-bounded batches
+        # inside the caller's transaction to limit Python-side payload buffering.
         chunk_bytes = cfg.write_insert_chunk_bytes
         # The default rejects replicated-table writes when no sync replica exists.
-        require_sync_replica = not self.replicated or any(
-            replica["mode"] == "sync" for replica in self.replicas)
+        require_sync_replica = bool(self._sync_replica_paths())
 
-        def _insert_rows():
-            cumulative_data_weights = list(self.cumulative_data_weights)
-            with tablet_client.Transaction(type="tablet"):
-                i = 0
-                while i < batch_size:
-                    rows = []
-                    data_rows = []
-                    chunk_bytes_used = 0
-                    while i < batch_size and (not rows or chunk_bytes_used < chunk_bytes):
-                        tablet_index = tablet_plan[i]
-                        key = RSG.generate(2)
-                        value = RSG.generate(random.randint(cfg.write_min_row_size, cfg.write_max_row_size))
-                        rows.append({"key": key, "value": value, "$tablet_index": tablet_index})
-                        cumulative_data_weights[tablet_index] += _get_row_data_weight(rows[-1])
-                        data_rows.append({
-                            "key": key,
-                            "value": value,
-                            "tablet_index": tablet_index,
-                            "row_index": row_indices[i],
-                            "cumulative_data_weight": cumulative_data_weights[tablet_index],
-                        })
-                        chunk_bytes_used += len(key) + len(value)
-                        i += 1
-                    tablet_client.insert_rows(self.path, rows, require_sync_replica=require_sync_replica)
-                    tablet_client.insert_rows(self.data_path, data_rows)
-            self.cumulative_data_weights = cumulative_data_weights
-
-        run_with_retries(
-            _insert_rows,
-            retry_count=retry_count,
-            backoff_config={"policy": "constant_time", "constant_time": TABLET_RETRY_BACKOFF},
-            except_action=lambda ex: logger.error(
-                f"Exception during insert, try to retry: {ex.simplify()}"))
-
-        for tablet_index, row_count in running_count.items():
-            self.written_row_count[tablet_index] += row_count
-
-        # Ordered-table commits can become visible on different replicas at different times.
-        paths = [self.path]
-        if self.replicated:
-            paths = [replica["path"] for replica in self.replicas if replica["mode"] == "sync"]
-        for path in paths:
-            self._wait_for_written_rows(path, tablets)
+        written_row_count = list(self.written_row_count)
+        cumulative_data_weights = list(self.cumulative_data_weights)
+        has_hunk_storage = (
+            self.replication_source["hunks"] or any(replica.get("hunks", False) for replica in self.replicas)
+            if self.replicated else self.hunk_storage_name is not None)
+        i = 0
+        while i < len(tablet_plan):
+            rows = []
+            data_rows = []
+            chunk_bytes_used = 0
+            while i < len(tablet_plan) and (not rows or chunk_bytes_used < chunk_bytes):
+                tablet_index = tablet_plan[i]
+                key = RSG.generate(2)
+                value_size = random.randint(cfg.write_min_row_size, cfg.write_max_row_size)
+                # One large final row is enough for the table-wide hunk statistics.
+                if has_hunk_storage and i == len(tablet_plan) - 1:
+                    value_size = max(value_size, MAX_INLINE_HUNK_SIZE + 1)
+                value = RSG.generate(value_size)
+                rows.append({"key": key, "value": value, "$tablet_index": tablet_index})
+                cumulative_data_weights[tablet_index] += _get_row_data_weight(rows[-1])
+                if self.with_timestamp:
+                    cumulative_data_weights[tablet_index] += 8
+                data_rows.append({
+                    "key": key,
+                    "value": value,
+                    "tablet_index": tablet_index,
+                    "row_index": written_row_count[tablet_index],
+                    "cumulative_data_weight": cumulative_data_weights[tablet_index],
+                })
+                written_row_count[tablet_index] += 1
+                chunk_bytes_used += len(key) + len(value)
+                i += 1
+            tablet_client.insert_rows(self.path, rows, require_sync_replica=require_sync_replica)
+            tablet_client.insert_rows(self.data_path, data_rows)
+        return written_row_count, cumulative_data_weights
 
     def _wait_for_written_rows(self, path, tablet_indexes):
         def check_written():
@@ -979,6 +1016,23 @@ class Queue(TableBase):
 
     def flush(self):
         logger.info(f"Flushing queue {self.path}")
+        if self.replicated:
+            tablet_indexes = list(range(self.tablet_count))
+            # Catch up all replicas before freezing their source or destinations.
+            for replica in self.replicas:
+                self._wait_for_written_rows(replica["path"], tablet_indexes)
+
+            paths = [self.path] + [replica["path"] for replica in self.replicas]
+            for command, state in (
+                (master_client.freeze_table, "frozen"),
+                (master_client.unfreeze_table, "mounted"),
+            ):
+                for path in paths:
+                    command(path, sync=False)
+                for path in paths:
+                    wait_for_tablet_state(path, tablet_indexes, state)
+            return
+
         if self.mount_state.has_mounted_tablet():
             wait_for_pending_mounts(self, tablet_index=None)
 
@@ -1008,11 +1062,56 @@ class Queue(TableBase):
             for replica in self.replicas:
                 self._wait_for_written_rows(replica["path"], [tablet_index])
                 if trimmed_row_count > replica["trimmed_row_counts"][tablet_index]:
-                    tablet_client.trim_rows(replica["path"], tablet_index, trimmed_row_count)
+                    self._trim_rows(replica["path"], tablet_index, trimmed_row_count)
                     replica["trimmed_row_counts"][tablet_index] = trimmed_row_count
         else:
-            tablet_client.trim_rows(self.path, tablet_index, trimmed_row_count)
+            self._trim_rows(self.path, tablet_index, trimmed_row_count)
         self.trimmed_row_counts[tablet_index] = trimmed_row_count
+
+    # Queue trimming leaves the sorted .data table unchanged. Remove obsolete
+    # expected rows so long runs do not retain every payload ever written.
+    def prune_data_rows(self):
+        if self.pruned_data_row_counts == self.trimmed_row_counts:
+            return
+        paths = [replica["path"] for replica in self.replicas] if self.replicated else [self.path]
+        retained_row_indexes = [self._get_retained_row_indexes(path) for path in paths]
+        for tablet_index in range(self.tablet_count):
+            # Operations may still read the trimmed prefix of a partially retained chunk.
+            # Keep the earliest prefix needed by any replica, including async replicas.
+            end = min(indexes[tablet_index] for indexes in retained_row_indexes)
+            start = self.pruned_data_row_counts[tablet_index]
+            if start >= end:
+                continue
+            logger.info(f"Pruning {self.data_path}, tablet {tablet_index}, rows [{start}, {end})")
+            # Shadow keys are consecutive; do not read the payloads just to delete them.
+            for offset in range(start, end, DATA_TABLE_WRITE_BATCH_SIZE):
+                batch_end = min(offset + DATA_TABLE_WRITE_BATCH_SIZE, end)
+                tablet_client.delete_rows(self.data_path, [
+                    {"tablet_index": tablet_index, "row_index": row_index}
+                    for row_index in range(offset, batch_end)
+                ])
+                self.pruned_data_row_counts[tablet_index] = batch_end
+
+    def _trim_rows(self, path, tablet_index, trimmed_row_count):
+        # trim_rows has no dynamic-table retries. The proxy's mount cache can still
+        # report an intermediate state after the master has acknowledged unfreezing.
+        def try_trim():
+            try:
+                tablet_client.trim_rows(path, tablet_index, trimmed_row_count)
+                return True
+            except YtError as err:
+                if not self._is_retriable_trim_error(err):
+                    raise
+                return False
+
+        wait_for_tablet_condition(
+            try_trim,
+            error_message=f"Tablet {tablet_index} of {path} did not become ready for trimming",
+            client=tablet_client,
+        )
+
+    def _is_retriable_trim_error(self, err):
+        return err.is_tablet_not_mounted() or err.is_tablet_in_intermediate_state()
 
     def _select_data_rows(self, tablet_index, start_row_index, limit):
         return list(tablet_client.select_rows(
@@ -1098,6 +1197,32 @@ class Queue(TableBase):
             new_path, new_data_path, "alter_to_static result")
         return static_table
 
+    def _pull_queue(self, path, tablet_index, offset, max_data_weight):
+        rows = None
+
+        def read():
+            nonlocal rows
+            try:
+                rows = list(tablet_client.pull_queue(
+                    path,
+                    offset=offset,
+                    partition_index=tablet_index,
+                    max_data_weight=max_data_weight))
+                return True
+            except YtError as err:
+                if not (is_unmounted_error(err) or err.is_tablet_in_intermediate_state()):
+                    raise
+                return False
+
+        # A mount acknowledged by the master may still be absent from the proxy's
+        # cache. Retry this tablet; another tablet's state cannot excuse its failure.
+        wait_for_tablet_condition(
+            read,
+            error_message=f"Could not read mounted tablet {tablet_index} of {path} at offset {offset}",
+            client=tablet_client,
+        )
+        return rows
+
     def _read_table_and_check(self, path, spec):
         logger.info(f"Reading everything from {path}")
 
@@ -1118,9 +1243,12 @@ class Queue(TableBase):
             # Reading from zero also checks that the server skips the trimmed prefix.
             offset = 0
             while True:
-                actual_rows = list(tablet_client.pull_queue(
-                    path, offset=offset, partition_index=tablet_index,
-                    max_data_weight=cfg.read_page_max_data_weight))
+                actual_rows = self._pull_queue(
+                    path,
+                    tablet_index,
+                    offset,
+                    cfg.read_page_max_data_weight)
+
                 if len(actual_rows) == 0:
                     break
 
@@ -1169,6 +1297,156 @@ class Queue(TableBase):
                 raise YtError(
                     f"Read up to row index {next_row_index} in {path}, tablet {tablet_index}, "
                     f"but expected {written_row_count}")
+
+
+class ChaosQueue(Queue):
+    def __init__(self, *args, chaos_cell_bundle, **kwargs):
+        # Ordered chaos replicas require timestamps and strong commit ordering.
+        kwargs["with_timestamp"] = True
+        super().__init__(*args, **kwargs)
+        assert self.replicated
+        self.chaos_cell_bundle = chaos_cell_bundle
+        self.chaos_table_path = f"{self.path}.chaos"
+        self.path = super()._replica_path(0)
+        self.replication_source["path"] = self.path
+
+    def _replica_path(self, index):
+        # self.replicas contains only the additional replicas; the sync source is replica_0.
+        return super()._replica_path(index + 1)
+
+    def _replica_schema(self, plan):
+        # Chaos pull validation forbids dropping max_inline_hunk_size between replicas.
+        # Keep their schemas identical; hunk_storage_id controls actual hunk usage.
+        return QUEUE_SCHEMA
+
+    def _create_replicated(self, attributes, erasure):
+        logger.info(f"Creating chaos queue {self.path} with replicas {self.replicas_plan}, erasure: {erasure}")
+        # Give the card a Cypress owner under the run directory, so expiration and
+        # recursive cleanup also remove the card and its replica objects.
+        deadline = time.monotonic() + MASTER_RETRY_TIMEOUT / 1000
+        while True:
+            try:
+                master_client.create("chaos_replicated_table", self.chaos_table_path, attributes={
+                    "chaos_cell_bundle": self.chaos_cell_bundle,
+                    "schema": QUEUE_SCHEMA_NO_HUNKS + [{"name": "$timestamp", "type": "uint64"}],
+                    "owns_replication_card": True,
+                    "replicated_table_options": {"enable_replicated_table_tracker": False},
+                })
+                break
+            except YtError as err:
+                remaining = deadline - time.monotonic()
+                if not err.contains_code(3202) or remaining <= 0:  # ChaosCellSuspended
+                    raise
+                # Suspension rejects transaction prepare. Start a fresh creation
+                # attempt after the cell resumes, rather than replaying that RPC.
+                logger.warning(f"Chaos cell is suspended; retrying creation of {self.chaos_table_path}")
+                time.sleep(min(1.0, remaining))
+                if time.monotonic() >= deadline:
+                    raise
+        self.replication_card_id = master_client.get(f"{self.chaos_table_path}/@replication_card_id")
+        self.replica_attributes = copy.deepcopy(attributes)
+        self.replica_attributes["commit_ordering"] = "strong"
+        self.replica_attributes.setdefault("mount_config", {})["validate_row_index_in_chaos_replication"] = True
+
+        # A permanent sync queue replica keeps writes possible even when all of
+        # the randomly configured replicas are async. All tables are ordered.
+        source = self.replication_source
+        source.update(mode="sync", erasure=erasure, trimmed_row_counts=[0] * self.tablet_count)
+        source["replica_id"] = self._create_replica_id(source, self.path, [0] * self.tablet_count)
+        source["hunk_storage_name"] = self._create_replica_table(
+            source, self.path, source["replica_id"], erasure,
+            [0] * self.tablet_count, [0] * self.tablet_count)
+        cell_tag = _get_external_cell_tag(self.path)
+        if cell_tag is not None:
+            self.replica_attributes["external_cell_tag"] = cell_tag
+        for plan in self.replicas_plan:
+            self._create_replica(plan, erasure, [0] * self.tablet_count, [0] * self.tablet_count)
+        self._wait_for_replication_era()
+        self.mount_state.mount(tablet_index=None)
+
+    def _create_replica_id(self, plan, replica_path, start_row_indexes):
+        assert self.cluster_name is not None
+        return master_client.create("chaos_table_replica", attributes={
+            "replication_card_id": self.replication_card_id,
+            "cluster_name": self.cluster_name,
+            "replica_path": replica_path,
+            "content_type": "queue",
+            "mode": plan["mode"],
+            "enabled": True,
+            "enable_replicated_table_tracker": False,
+            "catchup": False,
+        })
+
+    def _wait_for_replication_era(self, expected_modes=None):
+        tables = [self.replication_source, *self.replicas]
+        modes = {table["replica_id"]: table["mode"] for table in tables}
+        modes.update(expected_modes or {})
+
+        def applied():
+            card = master_client.get(f"#{self.replication_card_id}/@")
+            if not card["coordinator_cell_ids"]:
+                return False
+            for replica_id, mode in modes.items():
+                replica = card["replicas"].get(replica_id, {})
+                if replica.get("mode") != mode or replica.get("state") != "enabled":
+                    return False
+            for table in tables:
+                tablets = master_client.get(f"{table['path']}/@tablets")
+                if len(tablets) != self.tablet_count:
+                    return False
+                for tablet in tablets:
+                    orchid = master_client.get(f"//sys/tablets/{tablet['tablet_id']}/orchid")
+                    tablet_card = orchid.get("replication_card")
+                    if not tablet_card or tablet_card["era"] != card["era"]:
+                        return False
+                    # The card is cached before the tablet applies its era.
+                    if orchid.get("replication_era") != card["era"]:
+                        return False
+                    if modes[table["replica_id"]] == "sync" and orchid.get("write_mode") != "direct":
+                        return False
+            return True
+
+        wait_for_tablet_condition(
+            applied,
+            error_message=f"Chaos replicas of {self.path} did not apply the replication era",
+            client=master_client,
+        )
+
+    def _wait_for_replica_mode(self, replica, mode):
+        self._wait_for_replication_era({replica["replica_id"]: mode})
+
+    def _sync_replica_paths(self):
+        return [self.path, *super()._sync_replica_paths()]
+
+    def _read_paths(self):
+        # The permanent sync source is also an ordered replica with readable data.
+        return [self.path, *super()._read_paths()]
+
+    def add_replica(self, plan):
+        # Ordered writes serialize after commit; wait before seeding the new
+        # replica's row indexes and cumulative weights at the current tail.
+        self._wait_for_written_rows(self.path, list(range(self.tablet_count)))
+        super().add_replica(plan)
+        self._wait_for_replication_era()
+
+    def trim(self, tablet_index, trimmed_row_count):
+        # Row arrival precedes progress propagation to the card and other tablets.
+        # The trim retry below waits for that propagation before removing logs.
+        super().trim(tablet_index, trimmed_row_count)
+        self._trim_rows(self.path, tablet_index, trimmed_row_count)
+        self.replication_source["trimmed_row_counts"][tablet_index] = trimmed_row_count
+
+    def _is_retriable_trim_error(self, err):
+        return super()._is_retriable_trim_error(err) or err.contains_text(
+            "Could not trim tablet since some replicas may not be replicated up to this point")
+
+    def relink_table_hunk_storage(self, table):
+        super().relink_table_hunk_storage(table)
+        self._wait_for_replication_era()
+
+    def _remove_replicated(self):
+        super()._remove_replicated()
+        master_client.remove(self.chaos_table_path)
 
 
 class StaticTable(TableBase):
@@ -1391,11 +1669,160 @@ def unlink(queue, hunk_storage):
 def is_unmounted_error(err):
     err_str = str(err)
     unmounted_substrings = ["No such tablet", "has no mounted tablets", "Unknown cell 0-0-0-0", "is not known", 'while it is in "unmounted" state']
-    return err.is_tablet_not_mounted() or any(s in err_str for s in unmounted_substrings)
+    return err.is_no_such_tablet() or err.is_tablet_not_mounted() or any(s in err_str for s in unmounted_substrings)
+
+
+class UnknownWriteCommitOutcome(YtError):
+    pass
+
+
+def write_queues_under_transaction(writes, spec, retry_count, expected_unmounted=False):
+    if not writes:
+        return
+
+    logger.info(f"Writing queues {[queue.path for queue, _ in writes]} in one transaction")
+
+    commit_started = False
+
+    def insert_rows():
+        nonlocal commit_started
+        commit_started = False
+        totals = []
+        with tablet_client.Transaction(type="tablet"):
+            for queue, tablet_plan in writes:
+                totals.append(queue._write_batches(tablet_plan, spec))
+            commit_started = True
+        # Commit all queue/shadow pairs before advancing any client-side counters.
+        for (queue, _), (row_counts, data_weights) in zip(writes, totals):
+            queue.written_row_count = row_counts
+            queue.cumulative_data_weights = data_weights
+
+    def on_write_error(err):
+        # Hunk writes and tablet/replica validation reject before committing rows.
+        # A generic commit error may instead mean that its successful reply was lost;
+        # replaying then appends duplicate queue rows and overwrites their shadow keys.
+        rejected_before_commit = (
+            err.find_matching_error(predicate=lambda error: (
+                error.message == "Failed to write hunks" or
+                (error.message.startswith(("Table ", "Hunk storage ")) and
+                 error.message.endswith(" has no mounted tablets")))) is not None or
+            err.is_no_such_tablet() or err.is_tablet_not_mounted() or err.is_tablet_in_intermediate_state() or
+            any(err.contains_code(code) for code in (
+                1714,  # NoSyncReplicas
+                1722,  # SyncReplicaIsNotKnown
+                1723,  # SyncReplicaIsNotInSyncMode
+                1724,  # SyncReplicaIsNotWritten
+                1728,  # UserWriteBlockedByReplicator
+                1732,  # SyncReplicaNotInSync
+                1742,  # TabletReplicationEraMismatch
+                1750,  # TabletReplicationEraIsUnknown
+                # Chaos coordinators reject these during transaction prepare.
+                3206,  # ShortcutNotFound
+                3207,  # ShortcutHasDifferentEra
+                3208,  # ShortcutRevoked
+                11016,  # ChaosCoordinatorsAreNotAvailable (before distributed commit)
+            )))
+        if commit_started and not rejected_before_commit:
+            raise UnknownWriteCommitOutcome(
+                "Write transaction commit outcome is unknown; refusing to replay writes", inner_errors=[err])
+        if expected_unmounted and is_unmounted_error(err):
+            raise err
+        logger.error(f"Exception during insert, retrying the whole transaction: {err.simplify()}")
+
+    # A failed WriteHunks can abort the proxy's transaction. Replay every queue and
+    # its shadow in a new transaction, with the same per-row tablet placement.
+    run_with_retries(
+        insert_rows,
+        retry_count=retry_count,
+        backoff_config={"policy": "constant_time", "constant_time": TABLET_RETRY_BACKOFF},
+        except_action=on_write_error)
+
+    for queue, tablet_plan in writes:
+        for path in queue._sync_replica_paths():
+            queue._wait_for_written_rows(path, sorted(set(tablet_plan)))
+
+
+def unmount_queue_and_check_hunks(queues, hunk_storages, written_tablets):
+    def _check_hunk_statistics(path):
+        logger.info(f"Waiting for hunk statistics of {path}")
+
+        def has_hunks():
+            statistics = master_client.get(f"{path}/@hunk_statistics")
+            # Journal hunks enter hunk_chunk_count only after sealing. The table
+            # flush alone does not guarantee that statistics are already updated.
+            return statistics["hunk_chunk_count"] > 0 and statistics["referenced_hunk_count"] > 0
+
+        wait(
+            has_hunks,
+            error_message=f"Table {path} has no sealed hunks despite large values written to hunk storage",
+            timeout=(HUNK_CHUNK_SEAL_TIMEOUT + MASTER_RETRY_TIMEOUT) / 1000,
+            sleep_backoff=HUNK_CHUNK_SEAL_CHECK_PERIOD / 1000,
+        )
+
+    candidates = []
+    for queue, tablet_index in written_tablets.items():
+        if queues.get(queue.name) is not queue:
+            # This queue may have been converted to a static table after writing.
+            continue
+        tables = [queue.replication_source, *queue.replicas] if queue.replicated else [{
+            "path": queue.path,
+            "hunks": queue.hunk_storage_name is not None,
+            "trimmed_row_counts": queue.trimmed_row_counts,
+        }]
+        tables = [
+            table for table in tables
+            if table["hunks"] and (table is queue.replication_source or
+                                   table["trimmed_row_counts"][tablet_index] < queue.written_row_count[tablet_index])
+        ]
+        if tables:
+            candidates.append((queue, tables, tablet_index))
+    if not candidates:
+        return
+
+    queue, tables_to_check, tablet_index = random.choice(candidates)
+    logger.info(f"Unmounting queue {queue.path} and its hunk storages for the final statistics check")
+    # Let async replication finish before stopping either its source or destination.
+    for replica in queue.replicas:
+        queue._wait_for_written_rows(replica["path"], list(range(queue.tablet_count)))
+
+    queue.unmount()
+    if queue.replicated:
+        for replica in queue.replicas:
+            master_client.unmount_table(replica["path"], sync=True)
+        for table in [queue.replication_source, *queue.replicas]:
+            if table["hunk_storage_name"]:
+                master_client.unmount_table(f"{queue.base_path}/{table['hunk_storage_name']}", sync=True)
+    else:
+        # Shared storage already knows how to unmount other tablets holding its locks.
+        hunk_storages[queue.hunk_storage_name].unmount()
+
+    for table in tables_to_check:
+        if table is queue.replication_source:
+            # Replication logs can trim independently, including during unmount.
+            tablets = master_client.get(f"{queue.path}/@tablets")
+            if tablets[tablet_index]["trimmed_row_count"] >= queue.written_row_count[tablet_index]:
+                continue
+        _check_hunk_statistics(table["path"])
 
 
 def test_queue_and_hunk_storage(base_path, spec, attributes, args):
     global master_client, tablet_client
+
+    cfg = spec.queue_and_hunk_storage
+    if cfg.max_table_count < 1:
+        raise YtError("queue_and_hunk_storage.max_table_count must be positive")
+    if not (0 <= cfg.create_replicated_probability <= 1 and
+            0 <= cfg.create_chaos_probability <= 1 and
+            cfg.create_replicated_probability + cfg.create_chaos_probability <= 1):
+        raise YtError("Queue replication creation probabilities must be in [0, 1] and sum to at most 1")
+    if cfg.create_replicated_probability or cfg.create_chaos_probability:
+        if not 1 <= cfg.replicated_min_replicas <= cfg.replicated_max_replicas:
+            raise YtError("Expected 1 <= replicated_min_replicas <= replicated_max_replicas")
+    # A chaos card allows 128 replicas, including the permanent sync source.
+    if cfg.create_chaos_probability and cfg.replicated_max_replicas >= 128:
+        raise YtError("Chaos queues support at most 127 additional replicas")
+    if cfg.create_chaos_probability and not cfg.chaos_cell_bundle:
+        raise YtError("queue_and_hunk_storage.chaos_cell_bundle is required for chaos replication")
 
     logging.getLogger('Yt').setLevel(logging.DEBUG)
 
@@ -1409,6 +1836,9 @@ def test_queue_and_hunk_storage(base_path, spec, attributes, args):
     queues = {}
     hunk_storages = {}
     tables = {}
+
+    def _remaining_table_capacity():
+        return cfg.max_table_count - len(queues) - len(tables)
 
     removed_queue_count = 0
     removed_hunk_storage_count = 0
@@ -1430,7 +1860,11 @@ def test_queue_and_hunk_storage(base_path, spec, attributes, args):
         count = random.randint(cfg.replicated_min_replicas, cfg.replicated_max_replicas)
         modes = ["sync" if random.random() < cfg.replica_sync_probability else "async" for _ in range(count)]
         return [
-            {"mode": modes[i], "hunks": random.random() < cfg.replica_hunks_probability}
+            {
+                "mode": modes[i],
+                "hunks": random.random() < cfg.replica_hunks_probability,
+                "preserve_timestamps": random.choice([False, True]),
+            }
             for i in range(count)
         ]
 
@@ -1439,17 +1873,22 @@ def test_queue_and_hunk_storage(base_path, spec, attributes, args):
         tablet_count = random.choice(range(1, 6))
         replicas_plan = None
         replicated_table_hunks = False
-        if random.random() < spec.queue_and_hunk_storage.create_replicated_probability:
+        kind = random.random()
+        chaos = kind < cfg.create_chaos_probability
+        if kind < cfg.create_chaos_probability + cfg.create_replicated_probability:
             replicas_plan = _make_replicas_plan()
             replicated_table_hunks = (
                 random.random() < spec.queue_and_hunk_storage.replicated_table_hunks_probability)
-        queue = Queue(
+        queue_class = ChaosQueue if chaos else Queue
+        queue = queue_class(
             base_path,
             queue_name,
             tablet_count=tablet_count,
             replicas_plan=replicas_plan,
             cluster_name=cluster_name,
             replicated_table_hunks=replicated_table_hunks,
+            with_timestamp=replicas_plan is not None and random.random() < cfg.replica_timestamp_probability,
+            **({"chaos_cell_bundle": cfg.chaos_cell_bundle} if chaos else {}),
         )
         queue.create(attributes, erasure=random.choice([True, False]))
         queues[queue_name] = queue
@@ -1469,7 +1908,7 @@ def test_queue_and_hunk_storage(base_path, spec, attributes, args):
 
     # Link plain queues immediately so they exercise hunk storage from the first iteration.
     # Reuse the first queue's cell for all subsequent queues and shared hunk storages.
-    for i in range(3):
+    for i in range(min(3, cfg.max_table_count)):
         queue = _create_queue()
         if i == 0:
             cell_tag = _get_external_cell_tag(queue.path)
@@ -1585,47 +2024,66 @@ def test_queue_and_hunk_storage(base_path, spec, attributes, args):
 
         _sync_restore_queue_tablets(mounted_queue_tablets)
 
-    def _expect_unmounted_write_error(queue, only_in_sync_mounted):
+    def _expect_unmounted_write_error(queue, tablet_plan):
         hunk_storage = hunk_storages[queue.hunk_storage_name] if queue.hunk_storage_name else None
         return (
-            (not only_in_sync_mounted and (
-                queue.mount_state.has_unmounted_tablet() or
-                queue.mount_state.has_mounted_tablet(sync=False))) or
+            any(not queue.mount_state.is_sync[index] for index in tablet_plan) or
             (hunk_storage is not None and
                 not hunk_storage.mount_state.has_mounted_tablet(sync=True)))
 
-    def _check_write_error(queue, only_in_sync_mounted, err):
-        if _expect_unmounted_write_error(queue, only_in_sync_mounted) and is_unmounted_error(err):
-            logger.info(f"Error was expected, queue or hunk_storage has unmounted tablet")
-        else:
+    def _check_write_error(expected_unmounted, err):
+        if isinstance(err, UnknownWriteCommitOutcome):
             raise err
-
-    def _check_read_error(queue, err):
-        if _has_unmount_issue(queue) and is_unmounted_error(err):
+        if expected_unmounted and is_unmounted_error(err):
             logger.info(f"Error was expected, queue or hunk_storage has unmounted tablet")
         else:
             raise err
 
     def _write():
-        for queue in queues.values():
-            need_to_write = random.random() < spec.queue_and_hunk_storage.write_probability
-            if not need_to_write:
-                continue
+        cfg = spec.queue_and_hunk_storage
+        written_tablets = {}
 
-            only_in_sync_mounted = random.choice([True, False])
-            # Mount chaos deliberately creates states in which a write cannot succeed. The
-            # caller below wants to observe and classify that error, not hide it behind a
-            # long retry loop. A modeled healthy state still gets a few retries for genuine
-            # transient tablet/cell failures.
-            expected_unmounted = _expect_unmounted_write_error(queue, only_in_sync_mounted)
-            retry_count = 1 if expected_unmounted else spec.queue_and_hunk_storage.write_retry_count
+        def write_group(writes, expected_unmounted=False):
+            # Skip retries only for an actual expected unmounted error; mount chaos
+            # must not disable whole-transaction retries for unrelated failures.
             try:
-                queue.write(
-                    only_in_sync_mounted=only_in_sync_mounted,
+                write_queues_under_transaction(
+                    writes,
                     spec=spec,
-                    retry_count=retry_count)
+                    retry_count=cfg.write_retry_count,
+                    expected_unmounted=expected_unmounted)
             except YtError as err:
-                _check_write_error(queue, only_in_sync_mounted, err)
+                _check_write_error(expected_unmounted, err)
+            else:
+                for queue, tablet_plan in writes:
+                    # Track the tablet whose final row is guaranteed to be large.
+                    written_tablets[queue] = tablet_plan[-1]
+
+        pending = [queue for queue in queues.values() if random.random() < cfg.write_probability]
+        # Shuffle queue references once rather than rescanning eligible partners.
+        # Keep at most one waiting plan so large batches do not accumulate per queue.
+        random.shuffle(pending)
+        waiting = []
+        while pending:
+            queue = pending.pop()
+            tablet_plan = queue._prepare_write(random.choice([True, False]), spec)
+            if not tablet_plan:
+                continue
+            # Use the actual targets: a synchronously unmounted tablet is excluded
+            # by the planner and cannot explain a failure on another tablet.
+            if _expect_unmounted_write_error(queue, tablet_plan):
+                write_group([(queue, tablet_plan)], expected_unmounted=True)
+            elif waiting:
+                write_group(waiting + [(queue, tablet_plan)])
+                waiting = []
+            elif pending and random.random() < cfg.multi_queue_write_probability:
+                waiting = [(queue, tablet_plan)]
+            else:
+                write_group([(queue, tablet_plan)])
+
+        if waiting:
+            write_group(waiting)
+        return written_tablets
 
     def _read():
         for queue in queues.values():
@@ -1633,17 +2091,10 @@ def test_queue_and_hunk_storage(base_path, spec, attributes, args):
             if not need_to_read:
                 continue
 
-            try:
-                paths = (
-                    [replica["path"] for replica in queue.replicas]
-                    if queue.replicated else [queue.path]
-                )
-                for path in paths:
-                    if queue.replicated:
-                        queue._wait_for_written_rows(path, list(range(queue.tablet_count)))
-                    queue._read_table_and_check(path, spec)
-            except YtError as err:
-                _check_read_error(queue, err)
+            for path in queue._read_paths():
+                if queue.replicated:
+                    queue._wait_for_written_rows(path, list(range(queue.tablet_count)))
+                queue._read_table_and_check(path, spec)
 
     def _trim():
         for queue in queues.values():
@@ -1667,33 +2118,30 @@ def test_queue_and_hunk_storage(base_path, spec, attributes, args):
                     {
                         "mode": "sync" if random.random() < cfg.replica_sync_probability else "async",
                         "hunks": random.random() < cfg.replica_hunks_probability,
+                        "preserve_timestamps": random.choice([False, True]),
                     },
                 )
 
+    def _transition_replicas():
+        # TODO(akozhikhov): Exercise disabled additional replicas while keeping the chaos sync source enabled.
+        for queue in queues.values():
+            for replica in queue.replicas:
+                if random.random() < cfg.change_replica_mode_probability:
+                    queue.set_replica_mode(replica, "async" if replica["mode"] == "sync" else "sync")
+
     def _operations():
         for queue in list(queues.values()):
-            try:
-                for new_table in queue.run_operations(spec):
-                    tables[new_table.name] = new_table
-            except YtError as err:
-                _check_read_error(queue, err)
+            for new_table in queue.run_operations(spec, max_results=_remaining_table_capacity()):
+                tables[new_table.name] = new_table
 
     def _static_operations():
         for static_table in list(tables.values()):
-            for new_table in static_table.run_operations(spec):
+            for new_table in static_table.run_operations(spec, max_results=_remaining_table_capacity()):
                 tables[new_table.name] = new_table
 
-    def _has_unmount_issue(table):
-        if not isinstance(table, Queue):
-            return False
-        if (table.mount_state.has_unmounted_tablet() or
-                table.mount_state.has_mounted_tablet(sync=False)):
-            return True
-        if table.hunk_storage_name and hunk_storages[table.hunk_storage_name].mount_state.has_unmounted_tablet():
-            return True
-        return False
-
     def _merge_two_tables():
+        if _remaining_table_capacity() <= 0:
+            return
         all_tables = list(queues.values()) + list(tables.values())
         if len(all_tables) < 2:
             return
@@ -1702,14 +2150,8 @@ def test_queue_and_hunk_storage(base_path, spec, attributes, args):
             return
 
         t1, t2 = random.sample(all_tables, 2)
-        try:
-            new_table = t1.merge_with(t2)
-            tables[new_table.name] = new_table
-        except YtError as err:
-            if (_has_unmount_issue(t1) or _has_unmount_issue(t2)) and is_unmounted_error(err):
-                logger.info(f"Error was expected, queue or hunk_storage has unmounted tablet")
-            else:
-                raise err
+        new_table = t1.merge_with(t2)
+        tables[new_table.name] = new_table
 
     def _alter_to_queue():
         nonlocal removed_table_count
@@ -1753,8 +2195,6 @@ def test_queue_and_hunk_storage(base_path, spec, attributes, args):
 
     def _flush():
         for queue in queues.values():
-            if queue.replicated:
-                continue
             if random.random() < spec.queue_and_hunk_storage.flush_probability:
                 queue.flush()
 
@@ -1762,7 +2202,7 @@ def test_queue_and_hunk_storage(base_path, spec, attributes, args):
         nonlocal removed_queue_count
         nonlocal removed_hunk_storage_count
 
-        if random.random() < spec.queue_and_hunk_storage.create_probability:
+        if _remaining_table_capacity() > 0 and random.random() < spec.queue_and_hunk_storage.create_probability:
             _create_queue()
         if random.random() < spec.queue_and_hunk_storage.create_probability:
             _create_hunk_storage()
@@ -1804,6 +2244,8 @@ def test_queue_and_hunk_storage(base_path, spec, attributes, args):
             if random.random() < spec.queue_and_hunk_storage.copy_probability:
                 queues_to_copy += [queue]
         for queue in queues_to_copy:
+            if _remaining_table_capacity() <= 0:
+                break
             copy_name = _generate_queue_name()
             copy_queue = queue.copy(copy_name)
             queues[copy_name] = copy_queue
@@ -1836,6 +2278,8 @@ def test_queue_and_hunk_storage(base_path, spec, attributes, args):
         # Snapshot before iterating so freshly-copied tables aren't copied again
         # this round; update tables in-loop so _generate_table_name stays unique.
         for table in list(tables.values()):
+            if _remaining_table_capacity() <= 0:
+                break
             if random.random() < spec.queue_and_hunk_storage.copy_static_table_probability:
                 copy_name = _generate_table_name()
                 new_table = table.copy(copy_name)
@@ -1862,6 +2306,7 @@ def test_queue_and_hunk_storage(base_path, spec, attributes, args):
         for name in names_to_remove:
             del tables[name]
 
+    written_tablets = {}
     for iteration in range(spec.size.iterations):
         logger.iteration = iteration
 
@@ -1876,7 +2321,8 @@ def test_queue_and_hunk_storage(base_path, spec, attributes, args):
 
         for i in range(2):
             _add_replicas()
-            _write()
+            _transition_replicas()
+            written_tablets = _write()
             _flush()
             _operations()
             _static_operations()
@@ -1885,3 +2331,10 @@ def test_queue_and_hunk_storage(base_path, spec, attributes, args):
             _alter_to_static()
             _trim()
             _read()
+
+        for queue in queues.values():
+            queue.prune_data_rows()
+
+    # Once at most, after all workload iterations; no mounts need restoring.
+    if random.random() < cfg.check_hunk_statistics_probability:
+        unmount_queue_and_check_hunks(queues, hunk_storages, written_tablets)

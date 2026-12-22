@@ -17,7 +17,6 @@
 #include <yt/yt/server/master/incumbent_server/incumbent_manager.h>
 
 #include <yt/yt/ytlib/sequoia_client/client.h>
-#include <yt/yt/ytlib/sequoia_client/connection.h>
 #include <yt/yt/ytlib/sequoia_client/transaction.h>
 
 #include <yt/yt/ytlib/sequoia_client/records/chunk_refresh_queue.record.h>
@@ -259,7 +258,7 @@ public:
 private:
     TBootstrap* Bootstrap_;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, Lock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
     TSequoiaChunkRefresherStatus Status_;
 
     NConcurrency::TPeriodicExecutorPtr SequoiaChunkRefreshExecutor_;
@@ -287,13 +286,13 @@ private:
     };
     std::deque<TLocationAwaitingRefresh> LocationsAwaitingRefresh_;
 
-    TDynamicChunkManagerConfigPtr GetDynamicConfig() const
+    const TDynamicChunkManagerConfigPtr& GetDynamicConfig() const
     {
         return Bootstrap_->GetDynamicConfig()->ChunkManager;
     }
 
     void UpdateShards(
-        const TGuard<NThreading::TSpinLock>&,
+        const TGuard<TSpinLock>& /*guard*/,
         bool deactivateAllShards)
     {
         const auto& incumbentManager = Bootstrap_->GetIncumbentManager();
@@ -322,8 +321,8 @@ private:
     }
 
     void UpdateAndStartSequoiaChunkRefresh(
-        const TGuard<NThreading::TSpinLock>&,
-        TDynamicSequoiaChunkReplicasConfigPtr sequoiaReplicasConfig)
+        const TGuard<TSpinLock>& /*guard*/,
+        const TDynamicSequoiaChunkReplicasConfigPtr& sequoiaReplicasConfig)
     {
         VerifyPersistentStateRead();
 
@@ -348,7 +347,7 @@ private:
         }
     }
 
-    void StopSequoiaChunkRefresh(const TGuard<NThreading::TSpinLock>&)
+    void StopSequoiaChunkRefresh(const TGuard<TSpinLock>& /*guard*/)
     {
         if (Status_.SequoiaChunkRefreshEnabled) {
             YT_TLOG_DEBUG("Stopping Sequoia chunk refresh");
@@ -362,8 +361,8 @@ private:
     }
 
     void UpdateAndStartGlobalRefresh(
-        const TGuard<NThreading::TSpinLock>& guard,
-        TDynamicSequoiaChunkReplicasConfigPtr sequoiaReplicasConfig)
+        const TGuard<TSpinLock>& guard,
+        const TDynamicSequoiaChunkReplicasConfigPtr& sequoiaReplicasConfig)
     {
         VerifyPersistentStateRead();
 
@@ -386,7 +385,7 @@ private:
         }
     }
 
-    void StartNewGlobalRefreshEpoch(const TGuard<NThreading::TSpinLock>&)
+    void StartNewGlobalRefreshEpoch(const TGuard<TSpinLock>& /*guard*/)
     {
         Status_.GlobalRefreshEnabled = true;
         ++Status_.GlobalRefreshEpoch;
@@ -405,7 +404,7 @@ private:
         UnsuccessfulGlobalRefreshIterations_ = 0;
     }
 
-    void StopGlobalRefresh(const TGuard<NThreading::TSpinLock>&)
+    void StopGlobalRefresh(const TGuard<TSpinLock>& /*guard*/)
     {
         if (Status_.GlobalRefreshEnabled) {
             YT_TLOG_DEBUG("Stopping global Sequoia chunk refresh");
@@ -426,8 +425,8 @@ private:
     }
 
     void UpdateAndStartLocationRefresh(
-        const TGuard<NThreading::TSpinLock>&,
-        TDynamicSequoiaChunkReplicasConfigPtr sequoiaReplicasConfig)
+        const TGuard<TSpinLock>& /*guard*/,
+        const TDynamicSequoiaChunkReplicasConfigPtr& sequoiaReplicasConfig)
     {
         MaxConcurrentLocationsToRefresh_ = sequoiaReplicasConfig->MaxConcurrentLocationsToRefresh;
         MaxUnsuccessfulLocationRefreshAttempts_ = sequoiaReplicasConfig->MaxUnsuccessfulLocationRefreshAttempts;
@@ -448,7 +447,7 @@ private:
         }
     }
 
-    void StopLocationRefresh(const TGuard<NThreading::TSpinLock>&)
+    void StopLocationRefresh(const TGuard<TSpinLock>& /*guard*/)
     {
         if (Status_.LocationRefreshEnabled) {
             YT_TLOG_DEBUG("Stopping Sequoia location refresh");
@@ -462,7 +461,7 @@ private:
     }
 
     bool ShouldAbortRefreshIterationCausedByShardsChange(
-        const TGuard<NThreading::TSpinLock>&,
+        const TGuard<TSpinLock>& /*guard*/,
         const std::array<TSequoiaChunkRefresherShardStatus, ChunkShardCount>& shards,
         const std::string& executorName)
     {
@@ -525,8 +524,8 @@ private:
         }
 
         auto shouldAbortRefreshIteration = [this, this_ = MakeStrong(this)] (
-            const TGuard<NThreading::TSpinLock>& guard,
-            int epoch,
+            const TGuard<TSpinLock>& guard,
+            i64 epoch,
             const auto& shards)
         {
             if (!Status_.SequoiaChunkRefreshEnabled) {
@@ -643,7 +642,7 @@ private:
 
             // Now all chunks are added to refresh queue.
             // Chunk shards were active at the time chunks were added to refresh queue.
-            // Chunks were fetched before refresh, so it is safe to trim refresh tabled, even if incumbents are changed.
+            // Chunks were fetched before refresh, so it is safe to trim refresh tables, even if incumbents are changed.
             YT_TLOG_DEBUG("Trimming refresh queues during Sequoia chunk refresh");
 
             TSequoiaTablePathDescriptor descriptor{
@@ -658,8 +657,7 @@ private:
                     .With("TrimmedRowCount", trimmedRowCount);
                 // Index is both replicator shard index and tablet index.
                 trimFutures.push_back(Bootstrap_
-                    ->GetSequoiaConnection()
-                    ->CreateClient(NRpc::GetRootAuthenticationIdentity())
+                    ->GetRootSequoiaClient()
                     ->TrimTable(descriptor, index, trimmedRowCount));
             }
             auto trimResult = WaitFor(AllSucceeded(trimFutures));
@@ -739,7 +737,7 @@ private:
                 batchSize));
         }
 
-        auto shouldAbortRefreshIteration = [&] (const TGuard<NThreading::TSpinLock>& guard) {
+        auto shouldAbortRefreshIteration = [&] (const TGuard<TSpinLock>& guard) {
             if (!Status_.GlobalRefreshEnabled) {
                 YT_TLOG_DEBUG("Aborting global Sequoia chunk refresh iteration, global Sequoia chunk refresh is disabled");
                 return true;
@@ -787,8 +785,7 @@ private:
             YT_TLOG_DEBUG("Adding chunks to refresh queue during global Sequoia chunk refresh");
 
             auto addToRefreshQueueResult = WaitFor(Bootstrap_
-                ->GetSequoiaConnection()
-                ->CreateClient(NRpc::GetRootAuthenticationIdentity())
+                ->GetRootSequoiaClient()
                 ->StartTransaction(
                     ESequoiaTransactionType::GlobalRefresh,
                     {.CellTag = Bootstrap_->GetCellTag()})
@@ -900,8 +897,7 @@ private:
         }
 
         return Bootstrap_
-            ->GetSequoiaConnection()
-            ->CreateClient(NRpc::GetRootAuthenticationIdentity())
+            ->GetRootSequoiaClient()
             ->SelectRows<NRecords::TChunkReplicas>(query);
     }
 
@@ -945,9 +941,10 @@ private:
                 chunkReplicaFetcher->GetSequoiaLocationReplicasWithoutSequoiaChecks(location.NodeId, location.LocationIndex));
         }
 
-        auto rescheduleLocationsRefresh = [&](
-            const TGuard<NThreading::TSpinLock>& guard,
-            bool increaseFailedAttempts) {
+        auto rescheduleLocationsRefresh = [&] (
+            const TGuard<TSpinLock>& guard,
+            bool increaseFailedAttempts)
+        {
             for (auto& location : locations) {
                 if (increaseFailedAttempts) {
                     ++location.FailedAttempts;
@@ -1018,8 +1015,7 @@ private:
         YT_TLOG_DEBUG("Fetched replicas for Sequoia location refresh");
 
         auto addToRefreshQueueResult = WaitFor(Bootstrap_
-            ->GetSequoiaConnection()
-            ->CreateClient(NRpc::GetRootAuthenticationIdentity())
+            ->GetRootSequoiaClient()
             ->StartTransaction(
                 ESequoiaTransactionType::LocationRefresh,
                 {.CellTag = Bootstrap_->GetCellTag()})
@@ -1065,15 +1061,16 @@ private:
                 YT_TLOG_DEBUG("Failed to add chunks to refresh queue during Sequoia location refresh iteration, will reschedule locations refresh")
                     .With(addToRefreshQueueResult);
                 rescheduleLocationsRefresh(guard, /*increaseFailedAttempts*/ true);
+                return;
             }
 
-            for (const auto& location : LocationsAwaitingRefresh_) {
+            for (const auto& location : locations) {
                 YT_TLOG_DEBUG("Finished location refresh during Sequoia location refresh iteration")
                     .With("NodeId", location.NodeId)
                     .With("LocationIndex", location.LocationIndex);
             }
 
-            YT_TLOG_DEBUG("Finished Sequoia location refresh iteration iteration")
+            YT_TLOG_DEBUG("Finished Sequoia location refresh iteration")
                 .With("RefreshedLocationCount", locations.size());
         }
     }

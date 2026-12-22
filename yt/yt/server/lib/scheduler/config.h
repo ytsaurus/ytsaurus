@@ -264,9 +264,22 @@ DEFINE_REFCOUNTED_TYPE(TGpuSchedulingPolicyModuleConfig)
 struct TGpuSchedulingPolicyConfig
     : public NYTree::TYsonStruct
 {
+    //! Pinned for the active scheduler connection to master.
+    //! Scheduler restart or master reconnect applies pending changes.
     EGpuSchedulingPolicyMode Mode;
 
+    //! GPU demand that identifies a full-host allocation.
+    //! Pinned for the active scheduler connection to master.
+    //! Scheduler restart or master reconnect applies pending changes.
+    //! Must match the GPU capacity of every node eligible for these allocations in either policy:
+    //! ignoring disk usage requires exclusive node ownership.
+    //! On GPU trees it must match every node's capacity for correct module reservations.
+    int FullHostAllocationGpuDemand;
+
     TDuration PlanUpdatePeriod;
+
+    bool EnableOverreservedModuleRepair;
+    TDuration OverreservedModuleRepairTimeout;
 
     TDuration ModuleReconsiderationTimeout;
 
@@ -376,6 +389,10 @@ DEFINE_REFCOUNTED_TYPE(TTreeTestingOptions)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! PolicyKind, GpuSchedulingPolicy->Mode, and GpuSchedulingPolicy->FullHostAllocationGpuDemand
+//! are static options.
+//! Runtime values stay pinned until scheduler restart or master reconnect; other options still update.
+//! Mismatches are reported after StaticPoolTreeConfigMismatchAlertGracePeriod.
 struct TStrategyTreeConfig
     : virtual public NYTree::TYsonStruct
 {
@@ -517,6 +534,9 @@ struct TStrategyTreeConfig
     int MaxEventLogPoolBatchSize;
     int MaxEventLogOperationBatchSize;
 
+    int MaxAccumulatedUsageLogPoolBatchSize;
+    int MaxAccumulatedUsageLogOperationBatchSize;
+
     TDuration AccumulatedResourceDistributionUpdatePeriod;
 
     bool AllowAggressivePreemptionForGangOperations;
@@ -546,7 +566,12 @@ struct TStrategyTreeConfig
 
     bool EnableGuaranteePriorityScheduling;
 
+    bool EnablePromisedGuaranteeFairShareForLeafPoolsComputation;
+
+    bool UseBelowPromisedGuaranteeShareStatus;
+
     bool EnableStepFunctionForGangOperations;
+    bool EnableDiscreteFairShareRedistribution;
     //! Hard gate: turns FIFO children reordering off tree-wide no matter what the pools ask for.
     bool EnableFifoChildrenReorderingForGuaranteeUtilization;
     bool EnableImprovedFairShareByFitFactorComputation;
@@ -556,7 +581,8 @@ struct TStrategyTreeConfig
     TJobResourcesConfigPtr MinJobResourceLimits;
     TJobResourcesConfigPtr MaxJobResourceLimits;
     TJobResourcesWithDiskConfigPtr GuaranteedJobResources;
-    TJobResourcesConfigPtr MinNodeResourceLimits;
+    //! Disk space is checked against the largest disk location's limit, regardless of medium.
+    TJobResourcesWithDiskConfigPtr MinNodeResourceLimits;
 
     TDuration MinNodeResourceLimitsCheckPeriod;
     TDuration MinNodeResourceLimitsViolationTimeout;
@@ -572,6 +598,9 @@ struct TStrategyTreeConfig
 
     bool EnableDetailedLogsForSingleAllocationVanillaOperations;
 
+    //! Log operation_scheduling_started/finished events to the scheduler structured log.
+    bool EnableSchedulingStatusLogging;
+
     bool ConsiderSingleAllocationVanillaOperationsAsGang;
 
     bool UsePrecommitForPreemption;
@@ -579,6 +608,9 @@ struct TStrategyTreeConfig
     bool EnableInfiniteResourceLimitsOvercommit;
 
     TGpuSchedulingPolicyConfigPtr GpuSchedulingPolicy;
+
+    //! Pinned for the active scheduler connection to master.
+    //! Scheduler restart or master reconnect applies pending changes.
     EPolicyKind PolicyKind;
 
     bool EnableAbsoluteFairShareStarvationTolerance;
@@ -690,6 +722,9 @@ struct TStrategyConfig
 
     TDuration SchedulerTreeAlertsUpdatePeriod;
 
+    //! Delay reporting static pool-tree config mismatches to allow a planned scheduler restart.
+    TDuration StaticPoolTreeConfigMismatchAlertGracePeriod;
+
     // COMPAT(renadeen): remove when optimization proves worthy.
     bool EnableOptimizedOperationOrchid;
 
@@ -732,6 +767,12 @@ struct TTestingOptions
     // Testing option that enables sleeping after node state checking.
     TDelayConfigPtr NodeHeartbeatProcessingDelay;
 
+    bool PauseNodeHeartbeatsBeforeStateCheck;
+    bool PauseNodeHeartbeatsAfterStateCheck;
+
+    // Testing option that delays completion of operation scheduling suspension on a node shard.
+    TDelayConfigPtr OperationSchedulingSuspensionDelay;
+
     // Testing option that enables sleeping before handle nodes attributes.
     TDelayConfigPtr HandleNodesAttributesDelay;
 
@@ -740,6 +781,8 @@ struct TTestingOptions
 
     // Testing option that enables sleeping after creation of operation node, but before creation of secure vault node.
     TDelayConfigPtr SecureVaultCreationDelay;
+
+    TDelayConfigPtr OperationsCleanerFetchDelay;
 
     REGISTER_YSON_STRUCT(TTestingOptions);
 
@@ -771,6 +814,10 @@ struct TOperationsCleanerConfig
 
     //! Number of operations to remove in one subbatch request.
     int RemoveSubbatchSize;
+
+    //! Maximum number of operations in one parallel batch of lock count reads.
+    //! If unset, lock counts are fetched in a single batch.
+    std::optional<int> LockCountFetchSubbatchSize;
 
     //! Timeout for removal batch to be collected. If timeout expires then
     //! removal of smaller batch will be performed.
@@ -1144,6 +1191,8 @@ struct TSchedulerConfig
     int MinRequiredArchiveVersion;
 
     NRpc::TServerDynamicConfigPtr RpcServer;
+
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
 
     NCellMasterClient::TCellDirectorySynchronizerOverrideDynamicConfigPtr MasterCellDirectorySynchronizer;
 

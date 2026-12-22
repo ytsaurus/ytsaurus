@@ -7,7 +7,7 @@
 #include <yt/yt/core/misc/collection_helpers.h>
 #include <yt/yt/core/tracing/trace_context.h>
 
-#include <library/cpp/yt/threading/spin_lock.h>
+#include <library/cpp/yt/system/spin_lock.h>
 
 #include <util/generic/adaptor.h>
 #include <util/random/random.h>
@@ -135,7 +135,7 @@ private:
     TTraceContextPtr RootTraceContext_ = {};
     TTraceContextPtr EpochTraceContext_ = {};
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, Lock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
     // Guarded fields.
     TInstant FlushInstant_ = TInstant::Zero();
     THashMap<std::string, TPartState> PartStates_;
@@ -190,7 +190,7 @@ private:
         Flush(guard);
         auto [it, emplaced] = PartStates_.try_emplace(partName);
         if (emplaced) {
-            it->second.Timer = Context_->Profiler.WithTag("part", partName).Timer("/epoch_parts_time_distribution");
+            it->second.Timer = Context_->Profiler.WithTag("part", partName).WithMemOnly().Timer("/epoch_parts_time_distribution");
         }
         auto& kindState = PartStatesByKind_[kind];
         Parts_.push_back({std::move(context), &it->second, &kindState, kind});
@@ -199,7 +199,7 @@ private:
             // Use func counter to provide properties:
             // 1) If one part hungs, this part is continuously reported.
             // 2) Metric is as smooth as possible.
-            Context_->Profiler.WithTag("part", partName).AddFuncCounter("/epoch_parts_time", MakeStrong(this), [this, partPtr = &it->second] {
+            Context_->Profiler.WithTag("part", partName).WithMemOnly().AddFuncCounter("/epoch_parts_time", MakeStrong(this), [this, partPtr = &it->second] {
                 auto guard = Guard(Lock_);
                 Flush(guard);
                 return partPtr->TotalDuration.MilliSeconds();
@@ -218,7 +218,7 @@ private:
         part.WallTimeUpdateTime = instant;
     }
 
-    void Flush(TGuard<NThreading::TSpinLock>& guard)
+    void Flush(TGuard<TSpinLock>& guard)
     {
         YT_ASSERT(guard.WasAcquired());
         TInstant now = GetInstant();

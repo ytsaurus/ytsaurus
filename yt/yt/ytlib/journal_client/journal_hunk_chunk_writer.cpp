@@ -1,12 +1,10 @@
 #include "journal_hunk_chunk_writer.h"
 
 #include "config.h"
-#include "helpers.h"
 #include "journal_chunk_writer.h"
+#include "journal_hunk_record.h"
 
 #include <yt/yt/ytlib/table_client/hunks.h>
-
-#include <yt/yt/library/erasure/impl/codec.h>
 
 #include <yt/yt/core/rpc/dispatcher.h>
 
@@ -78,7 +76,7 @@ public:
         std::vector<TFuture<std::vector<TJournalHunkDescriptor>>> futures;
 
         bool newRecord = true;
-        std::optional<TGuard<NThreading::TSpinLock>> guard;
+        std::optional<TGuard<TSpinLock>> guard;
         for (auto& payload : payloads) {
             if (newRecord) {
                 newRecord = false;
@@ -143,7 +141,7 @@ private:
 
     const TChunkId ChunkId_;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, Lock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
 
     std::vector<TSharedRef> CurrentRecordPayloads_;
     std::vector<TPromise<std::vector<TJournalHunkDescriptor>>> CurrentRecordPromises_;
@@ -185,7 +183,7 @@ private:
         FlushCurrentRecord(guard);
     }
 
-    bool FlushIfNeeded(std::optional<TGuard<NThreading::TSpinLock>>& guard)
+    bool FlushIfNeeded(std::optional<TGuard<TSpinLock>>& guard)
     {
         YT_ASSERT_SPINLOCK_AFFINITY(Lock_);
 
@@ -199,7 +197,7 @@ private:
         }
     }
 
-    void FlushCurrentRecord(std::optional<TGuard<NThreading::TSpinLock>>& guard)
+    void FlushCurrentRecord(std::optional<TGuard<TSpinLock>>& guard)
     {
         YT_ASSERT_SPINLOCK_AFFINITY(Lock_);
 
@@ -215,9 +213,8 @@ private:
             .With("RecordHunkCount", std::ssize(CurrentRecordPayloads_))
             .With("FutureCount", CurrentRecordPromises_.size());
 
-        auto recordFlushFuture = Options_->ErasureCodec == NErasure::ECodec::None
-            ? FlushRegularRecord()
-            : FlushErasureRecord();
+        auto record = EncodeJournalHunkRecord(CurrentRecordPayloads_, Options_->ErasureCodec);
+        auto recordFlushFuture = WriteJournalHunkRecord(UnderlyingWriter_, std::move(record)).AsVoid();
 
         auto currentRecordPayloads = std::exchange(CurrentRecordPayloads_, {});
         auto currentRecordPromises = std::exchange(CurrentRecordPromises_, {});
@@ -273,81 +270,6 @@ private:
                 }
             }
         }));
-    }
-
-    TFuture<void> FlushRegularRecord()
-    {
-        struct TJournalHunkChunkWriterTag
-        { };
-        auto record = TSharedMutableRef::Allocate<TJournalHunkChunkWriterTag>(
-            CurrentRecordSize_,
-            TSharedMutableRefAllocateOptions{
-                .InitializeStorage = false,
-            });
-
-        auto* ptr = record.Begin();
-        for (const auto& payload : CurrentRecordPayloads_) {
-            // Write header.
-            auto* header = reinterpret_cast<THunkPayloadHeader*>(ptr);
-            header->Checksum = GetChecksum(payload);
-            ptr += sizeof(THunkPayloadHeader);
-
-            // Write payload.
-            WriteRef(ptr, TRef(payload.Begin(), payload.Size()));
-        }
-        YT_VERIFY(ptr == record.End());
-
-        return UnderlyingWriter_->WriteRecord(std::move(record)).AsVoid();
-    }
-
-    TFuture<void> FlushErasureRecord()
-    {
-        auto* codec = NErasure::GetCodecOrThrow(Options_->ErasureCodec);
-        const auto& codecParams = codec->GetParams();
-        auto dataPartCount = codecParams.DataPartCount;
-        auto totalPartCount = codecParams.TotalPartCount;
-
-        // NB: We prepend TErasureRowHeader for compatibility only as chunk fragment reader
-        // does not distinguish non-hunk and hunk erasure journal chunks.
-        auto partSize = DivCeil<i64>(CurrentRecordSize_ + sizeof(TErasureRowHeader), dataPartCount);
-
-        struct TJournalErasureHunkChunkWriterTag
-        { };
-        auto record = TSharedMutableRef::Allocate<TJournalErasureHunkChunkWriterTag>(
-            partSize * dataPartCount,
-            TSharedMutableRefAllocateOptions{
-                .InitializeStorage = false,
-            });
-
-        char* ptr = record.Begin();
-        auto* rowHeader = reinterpret_cast<TErasureRowHeader*>(ptr);
-        rowHeader->PaddingSize = 0;
-        ptr += sizeof(TErasureRowHeader);
-        for (const auto& payload : CurrentRecordPayloads_) {
-            // Write header.
-            auto* payloadHeader = reinterpret_cast<THunkPayloadHeader*>(ptr);
-            payloadHeader->Checksum = GetChecksum(payload);
-            ptr += sizeof(THunkPayloadHeader);
-
-            // Write payload.
-            WriteRef(ptr, TRef(payload.Begin(), payload.Size()));
-        }
-        // FIXME(akozhikhov): This is not serialization aligned now (as well as in other erasure codecs probably).
-        WriteZeroes(ptr, partSize * dataPartCount - CurrentRecordSize_ - sizeof(TErasureRowHeader));
-        YT_VERIFY(ptr == record.End());
-
-        std::vector<TSharedRef> parts;
-        parts.reserve(totalPartCount);
-        for (int index = 0; index < dataPartCount; ++index) {
-            parts.push_back(record.Slice(index * partSize, (index + 1) * partSize));
-        }
-
-        auto parityParts = codec->Encode(parts);
-        for (auto& parityPart : parityParts) {
-            parts.push_back(std::move(parityPart));
-        }
-
-        return UnderlyingWriter_->WriteEncodedRecordParts(std::move(parts));
     }
 
     static i64 GetHunkSize(const TSharedRef& payload)

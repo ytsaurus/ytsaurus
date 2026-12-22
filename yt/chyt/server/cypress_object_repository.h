@@ -14,13 +14,16 @@
 
 #include <yt/yt/core/ypath/public.h>
 
-#include <library/cpp/yt/threading/rw_spin_lock.h>
+#include <library/cpp/yt/system/rw_spin_lock.h>
 
 #include <Interpreters/IExternalLoaderConfigRepository.h>
-
 #include <Interpreters/StorageID.h>
 
 #include <Parsers/IAST_fwd.h>
+
+#include <Storages/IStorage_fwd.h>
+
+#include <functional>
 
 namespace NYT::NClickHouseServer {
 
@@ -29,6 +32,7 @@ namespace NYT::NClickHouseServer {
 DEFINE_ENUM(ERepositoryObjectType,
     (Dictionary)
     (MaterializedView)
+    (Table)
     (Unknown)
 );
 
@@ -63,6 +67,17 @@ public:
         NObjectClient::TObjectId ObjectId;
         NObjectClient::TObjectId SourceObjectId;
         NHydra::TRevision Revision;
+        bool TargetDynamic = false;
+
+        std::string BrokerSourceIdentity;
+        std::optional<std::string> BrokerTopicId;
+    };
+
+    struct TPersistedTable
+    {
+        DB::ASTPtr CreateQuery;
+        NObjectClient::TObjectId ObjectId;
+        NHydra::TRevision Revision;
     };
 
     TCypressObjectRepository(
@@ -84,6 +99,11 @@ public:
     std::optional<TMaterializedView> TryGetMaterializedView(const DB::StorageID& storageId);
     std::vector<TMaterializedView> GetAllMaterializedViews();
 
+    std::optional<TPersistedTable> TryGetPersistedTable(const DB::StorageID& storageId);
+    std::vector<TPersistedTable> GetPersistedTables(
+        const std::string& databaseName,
+        const std::function<bool(const std::string&)>& filter);
+
     void WriteDictionary(
         const DB::ContextPtr& context,
         const DB::StorageID& storageId,
@@ -91,8 +111,13 @@ public:
 
     void WriteMaterializedView(
         const DB::ContextPtr& context,
+        const DB::StoragePtr& table,
+        const DB::ASTPtr& query);
+
+    void WritePersistedTable(
+        const DB::ContextPtr& context,
         const DB::StorageID& storageId,
-        const TMaterializedViewConfiguration& config);
+        const DB::ASTPtr& query);
 
     void DeleteObject(
         const DB::ContextPtr& context,
@@ -104,7 +129,7 @@ private:
 
     NConcurrency::TPeriodicExecutorPtr SnapshotExecutor_;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TReaderWriterSpinLock, SnapshotLock_);
+    YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, SnapshotLock_);
     TObjectSnapshotPtr Snapshot_;
 
     TObjectSnapshotPtr GetSnapshot();
@@ -114,7 +139,7 @@ private:
         const DB::ContextPtr& context,
         const std::string& objectName,
         NHydra::TRevision revision);
-    void DeleteMaterializedView(
+    void DeletePersistedObject(
         const DB::ContextPtr& context,
         const std::string& objectName,
         NHydra::TRevision revision);

@@ -179,7 +179,7 @@ public:
     //! Retrieve transaction context base.
     TPersistedStateTransactionContextBase& GetTransactionContextBase(TPersistedStateTransactionPtr& tx) override;
     //! Retrieve transactional lock.
-    TGuard<NThreading::TSpinLock> TransactionGuard() const override;
+    TGuard<TSpinLock> TransactionGuard() const override;
     //! Create new transaction context base.
     TPersistedStateTransactionContextPtr CreateTransactionContextBase(TPersistedStateTransactionBase& tx, bool readOnly) override;
     //! Copy this state's write set from srcTx's context into dstTx's context.
@@ -446,7 +446,9 @@ TPersistedStatePtr<TKey, TValue> TPersistedStateImpl<TKey, TValue, TSerializer, 
         "State with name '%v' already registered",
         Name_);
     auto res = New<TPersistedStateImpl<TKey, TValue, TSerializer, TDBKey, TDBValue, TDefaultSerializer>>(MakeWeak(&realControl), Name_, Serializer_);
-    res->RecordSet_ = this->RecordSet_;
+    // The source includes its own sentinel record.
+    res->RecordSet_.clear();
+    res->RecordSet_.BuildFromSorted(this->RecordSet_.begin(), this->RecordSet_.end());
     res->Subscriptions_ = this->Subscriptions_;
     res->NextSubscriptionId_ = this->NextSubscriptionId_;
     res->IsReadOnly_ = this->IsReadOnly_;
@@ -465,7 +467,7 @@ TPersistedStatePtr<TKey, TValue> TPersistedStateImpl<TKey, TValue, TSerializer, 
 }
 
 template <class TKey, class TValue, class TSerializer, class TDBKey, class TDBValue, class TDefaultSerializer>
-TGuard<NThreading::TSpinLock> TPersistedStateImpl<TKey, TValue, TSerializer, TDBKey, TDBValue, TDefaultSerializer>::TransactionGuard() const
+TGuard<TSpinLock> TPersistedStateImpl<TKey, TValue, TSerializer, TDBKey, TDBValue, TDefaultSerializer>::TransactionGuard() const
 {
     auto control = WeakControl_.Lock();
     THROW_ERROR_EXCEPTION_UNLESS(control, "Persisted state control has been destroyed");
@@ -620,7 +622,7 @@ void TPersistedStateControl<TDBKey, TDBValue, TDefaultSerializer>::AbortTransact
 template <class TDBKey, class TDBValue, class TDefaultSerializer>
 void TPersistedStateControl<TDBKey, TDBValue, TDefaultSerializer>::ValidateTransaction(
     TTransaction& transaction,
-    TGuard<NThreading::TSpinLock>& guard)
+    TGuard<TSpinLock>& guard)
 {
     YT_ASSERT(transaction.State_ == EPersistedStateTransactionState::Active);
     auto failureGuard = Finally([&] {
@@ -986,12 +988,20 @@ void TPersistedStateControl<TDBKey, TDBValue, TDefaultSerializer>::Apply(const s
 template <class TDBKey, class TDBValue, class TDefaultSerializer>
 std::vector<TPersistedStateStorageRow<TDBKey, TDBValue>> TPersistedStateControl<TDBKey, TDBValue, TDefaultSerializer>::Follow(
     TSequenceId sequenceIdFrom,
-    ssize_t limit)
+    ssize_t limit,
+    std::optional<TSequenceId> expectedSequenceId)
 {
     YT_TLOG_EVENT(PersistedStateLogger, NLogging::ELogLevel::Info, "Persisted state follow begin")
         .With("SequenceIdFrom", sequenceIdFrom);
 
     auto guard = Guard(TransactionalLock_);
+    // Superseded records are removed from KnownRecords_, so truncating a newer delta
+    // cannot reconstruct an older snapshot. Let the caller retry with a fresh snapshot.
+    THROW_ERROR_EXCEPTION_IF(expectedSequenceId && *expectedSequenceId != ConfirmedId_,
+        EErrorCode::PersistedStateSnapshotOutdated,
+        "Persisted state snapshot is outdated (ExpectedSequenceId: %v, ConfirmedSequenceId: %v)",
+        expectedSequenceId,
+        ConfirmedId_);
     if (sequenceIdFrom == ConfirmedId_) {
         return {};
     }
@@ -1042,7 +1052,7 @@ TPersistedStateTransactionPtr TPersistedStateControl<TDBKey, TDBValue, TDefaultS
 }
 
 template <class TDBKey, class TDBValue, class TDefaultSerializer>
-void TPersistedStateControl<TDBKey, TDBValue, TDefaultSerializer>::RegisterAsReader(TTransaction& transaction, TGuard<NThreading::TSpinLock>& guard)
+void TPersistedStateControl<TDBKey, TDBValue, TDefaultSerializer>::RegisterAsReader(TTransaction& transaction, TGuard<TSpinLock>& guard)
 {
     YT_ASSERT(guard);
     // The reader transaction will have the latest read view which is described by LastKnownId_.
@@ -1055,10 +1065,11 @@ void TPersistedStateControl<TDBKey, TDBValue, TDefaultSerializer>::RegisterAsRea
     }
     CheckpointDeque_.back()->Readers.PushBack(&transaction);
     transaction.ReadCheckpoint_ = MakeWeak(CheckpointDeque_.back());
+    transaction.ReadSequenceId_ = checkpointSequenceId;
 }
 
 template <class TDBKey, class TDBValue, class TDefaultSerializer>
-void TPersistedStateControl<TDBKey, TDBValue, TDefaultSerializer>::UnregisterAsReader(TTransaction& transaction, TGuard<NThreading::TSpinLock>& guard)
+void TPersistedStateControl<TDBKey, TDBValue, TDefaultSerializer>::UnregisterAsReader(TTransaction& transaction, TGuard<TSpinLock>& guard)
 {
     YT_ASSERT(guard);
     transaction.Unlink();
@@ -1066,7 +1077,7 @@ void TPersistedStateControl<TDBKey, TDBValue, TDefaultSerializer>::UnregisterAsR
 }
 
 template <class TDBKey, class TDBValue, class TDefaultSerializer>
-void TPersistedStateControl<TDBKey, TDBValue, TDefaultSerializer>::RegisterAsWriter(TTransaction& transaction, TGuard<NThreading::TSpinLock>& guard)
+void TPersistedStateControl<TDBKey, TDBValue, TDefaultSerializer>::RegisterAsWriter(TTransaction& transaction, TGuard<TSpinLock>& guard)
 {
     YT_ASSERT(guard);
     // The writer must change the last checkpoint with LastKnownId_. But by design the transaction is registered as writer
@@ -1086,7 +1097,7 @@ void TPersistedStateControl<TDBKey, TDBValue, TDefaultSerializer>::RegisterAsWri
 }
 
 template <class TDBKey, class TDBValue, class TDefaultSerializer>
-void TPersistedStateControl<TDBKey, TDBValue, TDefaultSerializer>::CleanupCheckpoints(TGuard<NThreading::TSpinLock>& guard)
+void TPersistedStateControl<TDBKey, TDBValue, TDefaultSerializer>::CleanupCheckpoints(TGuard<TSpinLock>& guard)
 {
     YT_ASSERT(guard);
     while (!CheckpointDeque_.empty() && CheckpointDeque_.front()->Readers.Empty()) {

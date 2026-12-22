@@ -1,5 +1,7 @@
 #include "expression_evaluator.h"
 
+#include "function_registry.h"
+
 #include <yt/yt/orm/library/query/helpers.h>
 #include <yt/yt/orm/library/query/query_rewriter.h>
 
@@ -9,15 +11,26 @@
 #include <yt/yt/client/table_client/row_buffer.h>
 #include <yt/yt/client/table_client/schema.h>
 
+#include <yt/yt/core/actions/future.h>
+#include <yt/yt/core/actions/invoker_util.h>
+
+#include <yt/yt/core/concurrency/context_switch.h>
+
 #include <yt/yt/core/ypath/tokenizer.h>
+
 #include <yt/yt/core/yson/string.h>
+
 #include <yt/yt/core/ytree/convert.h>
 
 #include <yt/yt/library/query/base/query_preparer.h>
 
+#include <yt/yt/library/query/engine/folding_profiler.h>
+
 #include <yt/yt/library/query/engine_api/query_evaluator.h>
 
 #include <library/cpp/yt/misc/variant.h>
+
+#include <library/cpp/threading/thread_local/thread_local.h>
 
 #include <util/string/cast.h>
 
@@ -138,48 +151,36 @@ TUnversionedValue MakeUnversionedValue(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-class TExpressionEvaluator
+class TExpressionEvaluatorBase
     : public IExpressionEvaluator
 {
 public:
-    TExpressionEvaluator(
-        std::unique_ptr<NQueryClient::TParsedSource> parsedQuery,
-        std::vector<TColumnSchema> columns)
-        : ParsedQuery_(std::move(parsedQuery))
-        , Columns_(std::move(columns))
-        , EvaluationContext_(NQueryClient::CreateQueryEvaluationContext(
-            *ParsedQuery_,
-            CreateTableSchema()))
-    { }
-
     TErrorOr<NQueryClient::TValue> Evaluate(
         const std::vector<TNonOwningAttributePayload>& attributePayloads,
         const TRowBufferPtr& rowBuffer) const override
     {
         try {
-            if (attributePayloads.size() != Columns_.size()) {
+            const auto& columns = Schema_->Columns();
+            if (attributePayloads.size() != columns.size()) {
                 THROW_ERROR_EXCEPTION("Invalid number of attributes: expected %v, but got %v",
-                    Columns_.size(),
+                    columns.size(),
                     attributePayloads.size());
             }
 
             TObjectsHolder temporaryObjectsHolder;
             std::vector<TUnversionedValue> inputValues;
             inputValues.reserve(attributePayloads.size());
-            for (size_t index = 0; index < Columns_.size(); ++index) {
+            for (int index = 0; index < std::ssize(columns); ++index) {
                 inputValues.push_back(MakeUnversionedValue(
-                    Columns_[index].GetWireType(),
+                    columns[index].GetWireType(),
                     attributePayloads[index],
                     &temporaryObjectsHolder));
             }
 
-            return EvaluateQuery(
-                *EvaluationContext_,
-                TRange(inputValues.data(), inputValues.size()),
-                rowBuffer);
+            return EvaluateExpression(TRange(inputValues.data(), inputValues.size()), rowBuffer);
         } catch (const std::exception& ex) {
             return TError("Error evaluating query")
-                .With("query", ParsedQuery_->Source)
+                .With("query", Source_)
                 .With(ex);
         }
     }
@@ -191,14 +192,327 @@ public:
         return Evaluate(std::vector<TNonOwningAttributePayload>{attributePayload}, rowBuffer);
     }
 
+    TFuture<void> GenerateCode(const IInvokerPtr& /*invoker*/) const override
+    {
+        // The code is generated at creation.
+        return OKFuture;
+    }
+
+protected:
+    const TTableSchemaPtr Schema_;
+
+    TExpressionEvaluatorBase(
+        std::string source,
+        std::vector<TColumnSchema> columns)
+        : Schema_(New<TTableSchema>(std::move(columns)))
+        , Source_(std::move(source))
+    { }
+
 private:
-    const std::unique_ptr<NQueryClient::TParsedSource> ParsedQuery_;
-    const std::vector<TColumnSchema> Columns_;
+    const std::string Source_;
+
+    virtual NQueryClient::TValue EvaluateExpression(
+        TRange<NQueryClient::TValue> inputValues,
+        const TRowBufferPtr& rowBuffer) const = 0;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+NQueryClient::TConstFunctionProfilerMapPtr GetFunctionProfilers(const TExpressionFunctionRegistry* functions)
+{
+    return functions && functions->GetTypeInferrers()
+        ? functions->GetFunctionProfilers()
+        : NQueryClient::GetBuiltinFunctionProfilers();
+}
+
+NQueryClient::TConstExpressionPtr PrepareOrmExpression(
+    const NQueryClient::TParsedSource& parsedQuery,
+    const TTableSchema& schema,
+    const TExpressionFunctionRegistry* functions)
+{
+    try {
+        auto typeInferrers = functions ? functions->GetTypeInferrers() : nullptr;
+        return typeInferrers
+            ? NQueryClient::PrepareExpression(parsedQuery, schema, typeInferrers)
+            : NQueryClient::PrepareExpression(parsedQuery, schema);
+    } catch (const std::exception& ex) {
+        THROW_ERROR_EXCEPTION("Failed to create query evaluation context")
+            .With("source", parsedQuery.Source)
+            .With(ex);
+    }
+}
+
+//! Fills the literals and opaque data of #context and returns its native code generator.
+NQueryClient::TCGExpressionGenerator ProfileExpression(
+    NQueryClient::TQueryEvaluationContext* context,
+    const TTableSchemaPtr& schema,
+    const NQueryClient::TConstFunctionProfilerMapPtr& functionProfilers)
+{
+    return NQueryClient::Profile(
+        context->Expression,
+        schema,
+        /*id*/ nullptr,
+        &context->Variables,
+        /*useCanonicalNullRelations*/ false,
+        NCodegen::EExecutionBackend::Native,
+        functionProfilers);
+}
+
+void InstantiateExpression(
+    NQueryClient::TQueryEvaluationContext* context,
+    const NQueryClient::TCGExpressionImage& image)
+{
+    context->Instance = image.Instantiate();
+    // YTORM-553 Initialize variables.
+    context->Variables.GetLiteralValues();
+}
+
+NQueryClient::TQueryEvaluationContextPtr CreateEvaluationContext(
+    const NQueryClient::TParsedSource& parsedQuery,
+    const TTableSchemaPtr& schema,
+    const TExpressionFunctionRegistry* functions)
+{
+    auto expression = PrepareOrmExpression(parsedQuery, *schema, functions);
+
+    try {
+        return NQueryClient::CreateQueryEvaluationContext(
+            std::move(expression),
+            schema,
+            GetFunctionProfilers(functions));
+    } catch (const std::exception& ex) {
+        THROW_ERROR_EXCEPTION("Failed to create query evaluation context")
+            .With("source", parsedQuery.Source)
+            .With(ex);
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TExpressionEvaluator
+    : public TExpressionEvaluatorBase
+{
+public:
+    TExpressionEvaluator(
+        const NQueryClient::TParsedSource& parsedQuery,
+        std::vector<TColumnSchema> columns,
+        const TExpressionFunctionRegistry* functions = nullptr)
+        : TExpressionEvaluatorBase(parsedQuery.Source, std::move(columns))
+        , EvaluationContext_(CreateEvaluationContext(parsedQuery, Schema_, functions))
+    { }
+
+    bool UsesFunctionContext() const override
+    {
+        return EvaluationContext_->Variables.HasFunctionContext();
+    }
+
+private:
     const NQueryClient::TQueryEvaluationContextPtr EvaluationContext_;
 
-    TTableSchemaPtr CreateTableSchema()
+    NQueryClient::TValue EvaluateExpression(
+        TRange<NQueryClient::TValue> inputValues,
+        const TRowBufferPtr& rowBuffer) const override
     {
-        return New<TTableSchema>(Columns_);
+        return EvaluateQuery(*EvaluationContext_, inputValues, rowBuffer);
+    }
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+//! Native code of an expression; shared by the evaluation contexts of all threads.
+struct TCompiledExpression final
+{
+    NQueryClient::TCGExpressionImage Image;
+    //! Set when a single context serves all threads.
+    NQueryClient::TQueryEvaluationContextPtr SharedContext;
+};
+
+using TCompiledExpressionPtr = TIntrusivePtr<TCompiledExpression>;
+
+////////////////////////////////////////////////////////////////////////////////
+
+//! Generates the code once, on whichever thread runs it first.
+class TExpressionCodegen final
+{
+public:
+    explicit TExpressionCodegen(TCallback<TCompiledExpressionPtr()> generate)
+        : Generate_(std::move(generate))
+    { }
+
+    //! Returns at once if another thread has started generating.
+    void Run()
+    {
+        if (Started_.exchange(true)) {
+            return;
+        }
+        try {
+            Promise_.TrySet(Generate_());
+        } catch (const std::exception& ex) {
+            Promise_.TrySet(TError(ex));
+        }
+        Generate_.Reset();
+    }
+
+    TFuture<TCompiledExpressionPtr> GetFuture() const
+    {
+        return Promise_.ToFuture();
+    }
+
+private:
+    const TPromise<TCompiledExpressionPtr> Promise_ = NewPromise<TCompiledExpressionPtr>();
+
+    TCallback<TCompiledExpressionPtr()> Generate_;
+    std::atomic<bool> Started_ = false;
+};
+
+using TExpressionCodegenPtr = TIntrusivePtr<TExpressionCodegen>;
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TThreadSafeExpressionEvaluator
+    : public TExpressionEvaluatorBase
+{
+public:
+    TThreadSafeExpressionEvaluator(
+        const NQueryClient::TParsedSource& parsedQuery,
+        std::vector<TColumnSchema> columns,
+        const TExpressionFunctionRegistry* functions)
+        : TExpressionEvaluatorBase(parsedQuery.Source, std::move(columns))
+        , Expression_(PrepareOrmExpression(parsedQuery, *Schema_, functions))
+        , FunctionProfilers_(GetFunctionProfilers(functions))
+        , Profiled_(PrepareCodegen(parsedQuery.Source))
+        , Compiled_(Profiled_.Codegen->GetFuture())
+    { }
+
+    bool UsesFunctionContext() const override
+    {
+        return Profiled_.HasFunctionContext;
+    }
+
+    TFuture<void> GenerateCode(const IInvokerPtr& invoker) const override
+    {
+        if (Compiled_.IsSet()) {
+            return Compiled_.AsVoid();
+        }
+
+        auto future = Compiled_.AsVoid().ToImmediatelyCancelable(/*propagateCancelation*/ false);
+        if (invoker) {
+            invoker->Invoke(MakeGuardedCallback(
+                BIND(&TExpressionCodegen::Run, Profiled_.Codegen),
+                BIND([future] {
+                    future.Cancel(TError("Expression code generation was canceled"));
+                })));
+        } else {
+            Profiled_.Codegen->Run();
+        }
+        return future;
+    }
+
+private:
+    struct TProfiledExpression
+    {
+        bool HasFunctionContext = false;
+        TExpressionCodegenPtr Codegen;
+    };
+
+    const NQueryClient::TConstExpressionPtr Expression_;
+    const NQueryClient::TConstFunctionProfilerMapPtr FunctionProfilers_;
+    const TProfiledExpression Profiled_;
+    const TFuture<TCompiledExpressionPtr> Compiled_;
+
+    ::NThreading::TThreadLocalValue<
+        NQueryClient::TQueryEvaluationContextPtr,
+        ::NThreading::EThreadLocalImpl::StdThreadLocal
+    > PerThreadContexts_;
+
+    TProfiledExpression PrepareCodegen(std::string source) const
+    {
+        auto wrapError = [source = std::move(source)] (const std::exception& ex) {
+            return TError("Failed to create query evaluation context")
+                .With("source", source)
+                .With(ex);
+        };
+
+        auto context = New<NQueryClient::TQueryEvaluationContext>();
+        context->Expression = Expression_;
+        NQueryClient::TCGExpressionGenerator generator;
+        try {
+            generator = ProfileExpression(context.Get(), Schema_, FunctionProfilers_);
+        } catch (const std::exception& ex) {
+            THROW_ERROR(wrapError(ex));
+        }
+        bool hasFunctionContext = context->Variables.HasFunctionContext();
+
+        // TODO(grigminakov): Empty opaque data alone does not guarantee thread safety.
+        // Replace this temporary heuristic in YTORM-1835.
+        if (!context->Variables.GetOpaqueData().Empty()) {
+            // Each thread profiles its own context and shares the code.
+            context.Reset();
+        }
+
+        auto codegen = New<TExpressionCodegen>(BIND([
+            generator = std::move(generator),
+            context = std::move(context),
+            wrapError
+        ] {
+            try {
+                auto compiled = New<TCompiledExpression>();
+                compiled->Image = generator();
+                if (context) {
+                    InstantiateExpression(context.Get(), compiled->Image);
+                    compiled->SharedContext = context;
+                }
+                return compiled;
+            } catch (const std::exception& ex) {
+                THROW_ERROR(wrapError(ex));
+            }
+        }));
+
+        return {
+            .HasFunctionContext = hasFunctionContext,
+            .Codegen = std::move(codegen),
+        };
+    }
+
+    NQueryClient::TValue EvaluateExpression(
+        TRange<NQueryClient::TValue> inputValues,
+        const TRowBufferPtr& rowBuffer) const override
+    {
+        if (!Compiled_.IsSet()) {
+            // NB: Never waits for a task queued behind evaluations: either generates the code here
+            // or waits for the thread that is generating it.
+            Profiled_.Codegen->Run();
+        }
+        const auto& compiled = Compiled_.BlockingGet()
+            .ValueOrThrow();
+        if (compiled->SharedContext) {
+            return EvaluateQuery(*compiled->SharedContext, inputValues, rowBuffer);
+        }
+
+        NConcurrency::TForbidContextSwitchGuard guard;
+        auto result = EvaluateQuery(GetThreadLocalEvaluationContext(*compiled), inputValues, rowBuffer);
+        // Literal data may belong to a context that is destroyed when this thread exits.
+        if (IsStringLikeType(result.Type)) {
+            THROW_ERROR_EXCEPTION_UNLESS(rowBuffer, "A row buffer is required for string-like query results");
+            rowBuffer->CaptureValue(&result);
+        }
+
+        return result;
+    }
+
+    const NQueryClient::TQueryEvaluationContext& GetThreadLocalEvaluationContext(
+        const TCompiledExpression& compiled) const
+    {
+        auto& context = PerThreadContexts_.GetRef();
+        if (!context) {
+            auto newContext = New<NQueryClient::TQueryEvaluationContext>();
+            newContext->Expression = Expression_;
+            // Profiling the same expression reproduces the variable layout the shared code expects.
+            ProfileExpression(newContext.Get(), Schema_, FunctionProfilers_);
+            InstantiateExpression(newContext.Get(), compiled.Image);
+            context = std::move(newContext);
+        }
+
+        return *context;
     }
 };
 
@@ -314,14 +628,14 @@ IExpressionEvaluatorPtr CreateExpressionEvaluator(
     TQueryRewriter rewriter(&objectsHolder, std::move(referenceMapping));
     objectsHolder.Ast = rewriter.Run(queryExpression);
 
-    return New<TExpressionEvaluator>(
-        std::move(parsedQuery),
-        std::move(columns));
+    return New<TExpressionEvaluator>(*parsedQuery, std::move(columns));
 }
 
 IExpressionEvaluatorPtr CreateOrmExpressionEvaluator(
     std::unique_ptr<NQueryClient::TParsedSource> parsedQuery,
-    std::vector<TTypedAttributePath> typedAttributePaths)
+    std::vector<TTypedAttributePath> typedAttributePaths,
+    EExpressionEvaluatorMode mode,
+    const TExpressionFunctionRegistry* functions)
 {
     ValidateAttributePaths(typedAttributePaths);
 
@@ -339,12 +653,17 @@ IExpressionEvaluatorPtr CreateOrmExpressionEvaluator(
     TQueryRewriter rewriter(&astHead, std::move(referenceMapping));
     astHead.Ast = rewriter.Run(queryExpression);
 
-    return New<TExpressionEvaluator>(
-        std::move(parsedQuery),
-        std::move(columns));
+    if (mode == EExpressionEvaluatorMode::ThreadSafe) {
+        return New<TThreadSafeExpressionEvaluator>(*parsedQuery, std::move(columns), functions);
+    }
+    return New<TExpressionEvaluator>(*parsedQuery, std::move(columns), functions);
 }
 
-IExpressionEvaluatorPtr CreateOrmExpressionEvaluator(std::unique_ptr<NQueryClient::TParsedSource> parsedQuery, std::vector<TYPath> attributePaths)
+IExpressionEvaluatorPtr CreateOrmExpressionEvaluator(
+    std::unique_ptr<NQueryClient::TParsedSource> parsedQuery,
+    std::vector<TYPath> attributePaths,
+    EExpressionEvaluatorMode mode,
+    const TExpressionFunctionRegistry* functions)
 {
     std::vector<TTypedAttributePath> typedAttributePaths;
     typedAttributePaths.reserve(attributePaths.size());
@@ -358,7 +677,9 @@ IExpressionEvaluatorPtr CreateOrmExpressionEvaluator(std::unique_ptr<NQueryClien
 
     return CreateOrmExpressionEvaluator(
         std::move(parsedQuery),
-        std::move(typedAttributePaths));
+        std::move(typedAttributePaths),
+        mode,
+        functions);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

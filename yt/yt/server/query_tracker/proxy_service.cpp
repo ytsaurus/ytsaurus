@@ -62,14 +62,13 @@ private:
 
     DECLARE_RPC_SERVICE_METHOD(NQueryTrackerClient::NProto, StartQuery)
     {
-        YT_VERIFY(NRpcProxy::NProto::TReqStartQuery::GetDescriptor()->field_count() == 10);
+        YT_VERIFY(NRpcProxy::NProto::TReqStartQuery::GetDescriptor()->field_count() == 11);
         YT_VERIFY(NRpcProxy::NProto::TRspStartQuery::GetDescriptor()->field_count() == 1);
 
         auto rpcRequest = request->rpc_proxy_request();
         auto* rpcResponse = response->mutable_rpc_proxy_response();
 
         auto queryId = TQueryId::Create();
-        ToProto(rpcResponse->mutable_query_id(), queryId);
 
         TStartQueryOptions options;
         if (rpcRequest.has_query_tracker_stage()) {
@@ -89,6 +88,11 @@ private:
             : std::nullopt;
 
         options.Draft = rpcRequest.draft();
+
+        if (rpcRequest.has_mutating_options()) {
+            options.MutationId = FromProto<TMutationId>(rpcRequest.mutating_options().mutation_id());
+            options.Retry = rpcRequest.mutating_options().retry();
+        }
 
         for (const auto& requestFile : rpcRequest.files()) {
             auto file = New<TQueryFile>();
@@ -113,7 +117,9 @@ private:
 
         context->AnnotateRequest();
 
-        QueryTracker_->StartQuery(queryId, engine, query, options, user);
+        // On a retry with the same mutation id, StartQuery returns the id of the already started query.
+        queryId = QueryTracker_->StartQuery(queryId, engine, query, options, user);
+        ToProto(rpcResponse->mutable_query_id(), queryId);
 
         context->AnnotateResponse()
             .With("QueryId", queryId);
@@ -149,7 +155,7 @@ private:
 
     DECLARE_RPC_SERVICE_METHOD(NQueryTrackerClient::NProto, GetQueryResult)
     {
-        YT_VERIFY(NRpcProxy::NProto::TReqGetQueryResult::GetDescriptor()->field_count() == 3);
+        YT_VERIFY(NRpcProxy::NProto::TReqGetQueryResult::GetDescriptor()->field_count() == 4);
         YT_VERIFY(NRpcProxy::NProto::TRspGetQueryResult::GetDescriptor()->field_count() == 7);
 
         auto rpcRequest = request->rpc_proxy_request();
@@ -157,14 +163,18 @@ private:
 
         auto queryId = FromProto<TQueryId>(rpcRequest.query_id());
 
+        TGetQueryResultOptions options;
+        options.UseRawResult = rpcRequest.use_raw_result();
+
         auto resultIndex = rpcRequest.result_index();
         auto user = context->GetAuthenticationIdentity().User;
 
         context->AnnotateRequest()
             .With("QueryId", queryId)
-            .With("ResultIndex", resultIndex);
+            .With("ResultIndex", resultIndex)
+            .With("UseRawResult", options.UseRawResult);
 
-        auto queryResult = QueryTracker_->GetQueryResult(queryId, resultIndex, user);
+        auto queryResult = QueryTracker_->GetQueryResult(queryId, resultIndex, options, user);
 
         ToProto(rpcResponse->mutable_query_id(), queryResult.Id);
         rpcResponse->set_result_index(queryResult.ResultIndex);
@@ -183,7 +193,7 @@ private:
 
     DECLARE_RPC_SERVICE_METHOD(NQueryTrackerClient::NProto, ReadQueryResult)
     {
-        YT_VERIFY(NRpcProxy::NProto::TReqReadQueryResult::GetDescriptor()->field_count() == 6);
+        YT_VERIFY(NRpcProxy::NProto::TReqReadQueryResult::GetDescriptor()->field_count() == 7);
         YT_VERIFY(NRpcProxy::NProto::TRspReadQueryResult::GetDescriptor()->field_count() == 1);
 
         auto rpcRequest = request->rpc_proxy_request();
@@ -192,6 +202,7 @@ private:
         auto queryId = FromProto<TQueryId>(rpcRequest.query_id());
 
         TReadQueryResultOptions options;
+        options.UseRawResult = rpcRequest.use_raw_result();
         if (rpcRequest.has_query_tracker_stage()) {
             options.QueryTrackerStage = rpcRequest.query_tracker_stage();
         }
@@ -210,7 +221,8 @@ private:
 
         context->AnnotateRequest()
             .With("QueryId", queryId)
-            .With("ResultIndex", resultIndex);
+            .With("ResultIndex", resultIndex)
+            .With("UseRawResult", options.UseRawResult);
 
         auto rowset = QueryTracker_->ReadQueryResult(queryId, resultIndex, options, user);
 
@@ -224,7 +236,7 @@ private:
 
     DECLARE_RPC_SERVICE_METHOD(NQueryTrackerClient::NProto, GetQuery)
     {
-        YT_VERIFY(NRpcProxy::NProto::TReqGetQuery::GetDescriptor()->field_count() == 4);
+        YT_VERIFY(NRpcProxy::NProto::TReqGetQuery::GetDescriptor()->field_count() == 7);
         YT_VERIFY(NRpcProxy::NProto::TRspGetQuery::GetDescriptor()->field_count() == 1);
 
         auto rpcRequest = request->rpc_proxy_request();
@@ -243,10 +255,15 @@ private:
             ? FromProto<NTransactionClient::TTimestamp>(rpcRequest.timestamp())
             : NullTimestamp;
 
+        options.ProgressOptions = rpcRequest.has_progress_options()
+            ? ConvertToNode(TYsonStringBuf(rpcRequest.progress_options()))->AsMap()
+            : nullptr;
+
         auto user = context->GetAuthenticationIdentity().User;
 
         context->AnnotateRequest()
-            .With("QueryId", queryId);
+            .With("QueryId", queryId)
+            .With("ProgressOptions", ConvertToYsonString(options.ProgressOptions));
 
         auto query = QueryTracker_->GetQuery(queryId, options, user);
         ToProto(rpcResponse->mutable_query(), query);

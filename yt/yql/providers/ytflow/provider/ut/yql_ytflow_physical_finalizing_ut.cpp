@@ -7,12 +7,48 @@
 
 #include <library/cpp/testing/gtest/gtest.h>
 
+#include <algorithm>
+
 
 namespace NYql::NYtflow::NTest {
 
 using namespace NNodes;
 
 namespace {
+
+class TDeploymentTest
+    : public testing::Test
+    , public TPhysicalFinalizingSetup
+{
+protected:
+    TExprNode::TPtr MakePublish() {
+        return Build<TYtflowPublish>(Ctx_, Position_)
+            .World(NewWorld())
+            .Settings().Build()
+            .Done().Ptr();
+    }
+
+    IGraphTransformer::TStatus Finalize(const TExprNode::TPtr& root) {
+        TExprNode::TPtr output;
+        return CreateYtflowPhysicalFinalizingTransformer(State_)->Transform(root, output, Ctx_);
+    }
+};
+
+TEST_F(TDeploymentTest, CountsDistinctDeployments)
+{
+    const auto publish = MakePublish();
+    EXPECT_TRUE(Finalize(MakeSync({publish, publish})) == IGraphTransformer::TStatus::Ok);
+    EXPECT_TRUE(Finalize(MakeSync({publish, MakePublish()})) == IGraphTransformer::TStatus::Error);
+    EXPECT_TRUE(Ctx_.IssueManager.GetIssues().ToString().Contains("at most one deployment"));
+}
+
+TEST_F(TDeploymentTest, RejectsDeploymentDuringExpressionEvaluation)
+{
+    Types_.EvaluationInProgress = 1;
+    EXPECT_TRUE(Finalize(NewWorld()) == IGraphTransformer::TStatus::Ok);
+    EXPECT_TRUE(Finalize(MakePublish()) == IGraphTransformer::TStatus::Error);
+    EXPECT_TRUE(Ctx_.IssueManager.GetIssues().ToString().Contains("cannot be deployed during expression evaluation"));
+}
 
 class TPhysicalFinalizingWithSelectionSetup final : public TPhysicalFinalizingSetup {
 public:
@@ -30,30 +66,22 @@ public:
 void AssertFusedSourceMap(
     const TPhysicalFinalizingSetup& setup,
     const TExprNode::TPtr& root,
-    std::initializer_list<ui32> expectedSinkOutputIndices,
+    std::initializer_list<ui32> expectedOutputIndices,
     std::initializer_list<ui32> expectedSwitchInputIndices
 ) {
     ASSERT_EQ(1, setup.CountSourceMaps(root));
     ASSERT_EQ(0, setup.CountMaps(root));
 
     const auto sourceMap = setup.GetSourceMap(root);
-    const auto sinks = sourceMap.Sinks();
-    ASSERT_EQ(expectedSinkOutputIndices.size(), sinks.Size());
+    ASSERT_EQ(expectedOutputIndices.size(), root->ChildrenSize());
 
-    size_t sinkIndex = 0;
-    for (const auto expectedOutputIndex : expectedSinkOutputIndices) {
-        ASSERT_EQ(
-            expectedOutputIndex,
-            ::FromString<ui32>(sinks.Item(sinkIndex).Cast<NNodes::TYtflowSinkBase>().OutputIndex()));
-        ++sinkIndex;
-    }
-
-    ASSERT_EQ(expectedSinkOutputIndices.size(), root->ChildrenSize());
-    for (size_t outputIndex = 0; outputIndex < root->ChildrenSize(); ++outputIndex) {
-        ASSERT_TRUE(NNodes::TYtflowOutput::Match(root->Child(outputIndex)));
-        const auto output = NNodes::TYtflowOutput(root->Child(outputIndex));
+    size_t childIndex = 0;
+    for (const auto expectedOutputIndex : expectedOutputIndices) {
+        ASSERT_TRUE(NNodes::TYtflowPersistentSink::Match(root->Child(childIndex)));
+        const auto output = NNodes::TYtflowPersistentSink(root->Child(childIndex)).Output();
         ASSERT_EQ(sourceMap.Raw(), output.Operation().Raw());
-        ASSERT_EQ(outputIndex, ::FromString<ui32>(output.OutputIndex()));
+        ASSERT_EQ(expectedOutputIndex, ::FromString<ui32>(output.OutputIndex()));
+        ++childIndex;
     }
 
     const auto lambdaBody = sourceMap.Lambda().Body();
@@ -82,9 +110,11 @@ TEST(TYtflowPhysicalFinalizing, FusesCompatibleSourceMaps)
     TPhysicalFinalizingSetup setup;
     auto readWrap = setup.MakeReadWrap();
     auto worldInput = setup.NewWorld();
+    auto first = setup.MakeSourceMap(readWrap, setup.MakeSync({worldInput}), setup.MakeSettings());
+    auto second = setup.MakeSourceMap(readWrap, setup.MakeSync({worldInput}), setup.MakeSettings());
     auto root = setup.MakeRoot({
-        setup.MakeSourceMap(readWrap, setup.MakeSync({worldInput}), setup.MakeSettings()),
-        setup.MakeSourceMap(readWrap, setup.MakeSync({worldInput}), setup.MakeSettings())
+        setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(first)),
+        setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(second)),
     });
 
     setup.Transform(root);
@@ -92,37 +122,158 @@ TEST(TYtflowPhysicalFinalizing, FusesCompatibleSourceMaps)
     ASSERT_EQ(1, setup.CountSourceMaps(root));
 }
 
-TEST(TYtflowPhysicalFinalizing, DoesNotFuseSourceMapsWithDifferentSettings)
+TEST(TYtflowPhysicalFinalizing, FusesMapOverHoppingAggregate)
 {
-    // inject_input_message_id is fusion-compatible by design, so use a synthetic
-    // setting to exercise the generic settings mismatch guard.
     TPhysicalFinalizingSetup setup;
-    auto readWrap = setup.MakeReadWrap();
-    auto world = setup.MakeSync({setup.NewWorld()});
+    auto aggregate = setup.MakeHoppingAggregate();
+    auto aggregateWorld = TYtflowHoppingAggregate(aggregate).World().Ptr();
+    auto originalUpdate = TYtflowHoppingAggregate(aggregate).UpdateStateLambda().Ptr();
+    auto mapWorld = setup.NewWorld();
+    auto map = setup.MakeMap(setup.MakeOutput(aggregate), mapWorld);
+    auto root = setup.MakeRoot({setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(map))});
+
+    setup.Transform(root);
+
+    ASSERT_EQ(0, setup.CountMaps(root));
+    auto result = TYtflowPersistentSink(root->Child(0))
+        .Output().Operation().Cast<TYtflowHoppingAggregate>();
+    const TExprNode* expectedUpdate = originalUpdate.Get();
+    const TExprNode* actualUpdate = result.UpdateStateLambda().Raw();
+    EXPECT_TRUE(CompareExprTrees(expectedUpdate, actualUpdate));
+
+    THashSet<const TExprNode*> resultWorlds;
+    for (const auto& world : result.World().Cast<TCoSync>().Ref().Children()) {
+        resultWorlds.insert(world.Get());
+    }
+    EXPECT_EQ((THashSet<const TExprNode*>{aggregateWorld.Get(), mapWorld.Get()}), resultWorlds);
+
+    auto postprocess = result.PostprocessLambda();
+    ASSERT_EQ(3, postprocess.Args().Size());
+    ASSERT_EQ(3, postprocess.Body().Ref().ChildrenSize());
+
+    auto switchNode = TCoSwitch(postprocess.Body().Ref().Child(0));
+    auto stream = switchNode.Input().Cast<TCoNth>();
+    EXPECT_EQ("0", stream.Index().Value());
+
+    auto state = TCoNth(postprocess.Body().Ref().Child(1));
+    auto cleanup = TCoNth(postprocess.Body().Ref().Child(2));
+    EXPECT_EQ("1", state.Index().Value());
+    EXPECT_EQ("2", cleanup.Index().Value());
+    EXPECT_EQ(stream.Tuple().Raw(), state.Tuple().Raw());
+    EXPECT_EQ(stream.Tuple().Raw(), cleanup.Tuple().Raw());
+    EXPECT_EQ(postprocess.Args().Arg(1).Raw(), state.Tuple().Ref().Child(1));
+    EXPECT_EQ("false", TCoBool(cleanup.Tuple().Ref().Child(2))
+        .Literal().Value());
+}
+
+TEST(TYtflowPhysicalFinalizing, FusesHoppingAggregateMapsWithMultipleOutputsAndDirectConsumer)
+{
+    TPhysicalFinalizingSetup setup;
+    auto aggregate = setup.MakeHoppingAggregate();
+    auto firstMap = setup.MakeMap(setup.MakeOutput(aggregate), setup.NewWorld(), 2);
+    auto secondMap = setup.MakeMap(setup.MakeOutput(aggregate), setup.NewWorld());
     auto root = setup.MakeRoot({
-        setup.MakeSourceMap(
-            readWrap,
-            world,
-            setup.MakeSettings("synthetic_setting", "first")),
-        setup.MakeSourceMap(
-            readWrap,
-            world,
-            setup.MakeSettings("synthetic_setting", "second"))
+        setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(aggregate)),
+        setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(firstMap, 0)),
+        setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(firstMap, 1)),
+        setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(secondMap)),
+        setup.MakeLeft(aggregate),
+        setup.MakeLeft(firstMap),
+        setup.MakeLeft(secondMap),
     });
 
     setup.Transform(root);
 
-    ASSERT_EQ(2, setup.CountSourceMaps(root));
+    ASSERT_EQ(0, setup.CountMaps(root));
+
+    auto result = TYtflowPersistentSink(root->Child(0))
+        .Output().Operation();
+    ASSERT_TRUE(result.Maybe<TYtflowHoppingAggregate>());
+
+    TVector<ui32> indices;
+    for (ui32 index = 0; index < 4; ++index) {
+        auto output = TYtflowPersistentSink(root->Child(index)).Output();
+        EXPECT_EQ(result.Raw(), output.Operation().Raw());
+
+        indices.push_back(FromString<ui32>(output.OutputIndex()));
+    }
+
+    EXPECT_EQ((TVector<ui32>{0, 1, 2, 3}), indices);
+
+    for (ui32 index = 4; index < 7; ++index) {
+        EXPECT_EQ(result.Raw(), TCoLeft(root->Child(index)).Input().Raw());
+    }
 }
 
-TEST(TYtflowPhysicalFinalizing, DoesNotFuseSourceMapsWithDifferentSourceNames)
+TEST(TYtflowPhysicalFinalizing, RemovesUnusedHoppingAggregateOutputs)
+{
+    TPhysicalFinalizingSetup setup;
+    auto map = setup.MakeMap(setup.MakeOutput(setup.MakeHoppingAggregate()), setup.NewWorld(), 3);
+    auto root = setup.MakeRoot({
+        setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(map, 2)),
+    });
+
+    setup.Transform(root);
+
+    ASSERT_EQ(0, setup.CountMaps(root));
+    auto output = TYtflowPersistentSink(root->Child(0)).Output();
+    ASSERT_TRUE(output.Operation().Maybe<TYtflowHoppingAggregate>());
+    EXPECT_EQ(0, FromString<ui32>(output.OutputIndex()));
+
+    const auto* resultType = output.Operation().Ref().GetTypeAnn()
+        ->Cast<TTupleExprType>()->GetItems()[1];
+    EXPECT_EQ(ETypeAnnotationKind::Struct, resultType->Cast<TListExprType>()->GetItemType()->GetKind());
+}
+
+TEST(TYtflowPhysicalFinalizing, FusesMapChainsWithoutDuplicatingProducer)
+{
+    for (bool reverseRoots : {false, true}) {
+        TPhysicalFinalizingSetup setup;
+        auto world = setup.NewWorld();
+        auto operation = setup.MakeSourceMap(setup.MakeReadWrap(), world, setup.MakeSettings(), 2);
+        TExprNode::TListType roots{
+            setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(operation, 1)),
+        };
+
+        for (ui32 index = 0; index < 4; ++index) {
+            operation = setup.MakeMap(setup.MakeOutput(operation, 0), world, 2);
+            roots.push_back(setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(operation, 1)));
+        }
+
+        roots.push_back(setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(operation, 0)));
+        if (reverseRoots) {
+            std::reverse(roots.begin(), roots.end());
+        }
+
+        auto root = setup.MakeRoot(std::move(roots));
+
+        setup.Transform(root);
+
+        ASSERT_EQ(1, setup.CountSourceMaps(root));
+        ASSERT_EQ(0, setup.CountMaps(root));
+
+        const auto producer = setup.GetSourceMap(root);
+        THashSet<ui32> outputIndices;
+        for (const auto& child : root->Children()) {
+            auto output = TYtflowPersistentSink(child).Output();
+            EXPECT_EQ(producer.Raw(), output.Operation().Raw());
+            outputIndices.insert(FromString<ui32>(output.OutputIndex()));
+        }
+
+        EXPECT_EQ((THashSet<ui32>{0, 1, 2, 3, 4, 5}), outputIndices);
+    }
+}
+
+TEST(TYtflowPhysicalFinalizing, DoesNotFuseSourceMapsWithDifferentSettings)
 {
     TPhysicalFinalizingSetup setup;
     auto readWrap = setup.MakeReadWrap();
     auto world = setup.MakeSync({setup.NewWorld()});
+    auto first = setup.MakeSourceMap(readWrap, world, setup.MakeSettings(SYNTHETIC_SETTING, "first"));
+    auto second = setup.MakeSourceMap(readWrap, world, setup.MakeSettings(SYNTHETIC_SETTING, "second"));
     auto root = setup.MakeRoot({
-        setup.MakeSourceMap(readWrap, world, setup.MakeSettings(), "first"),
-        setup.MakeSourceMap(readWrap, world, setup.MakeSettings(), "second")
+        setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(first)),
+        setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(second)),
     });
 
     setup.Transform(root);
@@ -135,15 +286,13 @@ TEST(TYtflowPhysicalFinalizing, DoesNotFuseSourceMapsWithDifferentWorlds)
     TPhysicalFinalizingSetup setup;
     auto readWrap = setup.MakeReadWrap();
     auto commonWorld = setup.NewWorld();
+    auto first = setup.MakeSourceMap(
+        readWrap, setup.MakeSync({commonWorld, setup.NewWorld()}), setup.MakeSettings());
+    auto second = setup.MakeSourceMap(
+        readWrap, setup.MakeSync({commonWorld, setup.NewWorld()}), setup.MakeSettings());
     auto root = setup.MakeRoot({
-        setup.MakeSourceMap(
-            readWrap,
-            setup.MakeSync({commonWorld, setup.NewWorld()}),
-            setup.MakeSettings()),
-        setup.MakeSourceMap(
-            readWrap,
-            setup.MakeSync({commonWorld, setup.NewWorld()}),
-            setup.MakeSettings())
+        setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(first)),
+        setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(second)),
     });
 
     setup.Transform(root);
@@ -151,28 +300,27 @@ TEST(TYtflowPhysicalFinalizing, DoesNotFuseSourceMapsWithDifferentWorlds)
     ASSERT_EQ(2, setup.CountSourceMaps(root));
 }
 
-TEST(TYtflowPhysicalFinalizing, FusesAndPropagatesInjectInputMessageIdSetting)
+TEST(TYtflowPhysicalFinalizing, FusesSourceMapsWithFusionCompatibleSettings)
 {
-    TPhysicalFinalizingSetup setup;
-    auto readWrap = setup.MakeReadWrap();
-    auto world = setup.MakeSync({setup.NewWorld()});
-    auto root = setup.MakeRoot({
-        setup.MakeSourceMap(readWrap, world, setup.MakeSettings()),
-        setup.MakeSourceMap(
-            readWrap,
-            world,
-            setup.MakeSettings(INJECT_INPUT_MESSAGE_ID_SETTING))
-    });
+    for (const auto setting : SOURCE_MAP_FUSION_COMPATIBLE_SETTINGS) {
+        SCOPED_TRACE(TString(setting));
+        TPhysicalFinalizingSetup setup;
+        auto readWrap = setup.MakeReadWrap();
+        auto world = setup.MakeSync({setup.NewWorld()});
+        auto first = setup.MakeSourceMap(readWrap, world, setup.MakeSettings());
+        auto second = setup.MakeSourceMap(readWrap, world, setup.MakeSettings(setting));
+        auto root = setup.MakeRoot({
+            setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(first)),
+            setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(second)),
+        });
 
-    setup.Transform(root);
+        setup.Transform(root);
 
-    ASSERT_EQ(1, setup.CountSourceMaps(root));
-    ASSERT_TRUE(GetSetting(
-        setup.GetSourceMap(root).Settings().Ref(),
-        INJECT_INPUT_MESSAGE_ID_SETTING));
+        AssertFusedSourceMap(setup, root, {0, 1}, {0, 0});
+    }
 }
 
-TEST(TYtflowPhysicalFinalizing, FusesMapsWithMultipleSinks)
+TEST(TYtflowPhysicalFinalizing, FusesMapsWithMultipleOutputs)
 {
     TPhysicalFinalizingSetup setup;
     auto readWrap = setup.MakeReadWrap();
@@ -181,83 +329,26 @@ TEST(TYtflowPhysicalFinalizing, FusesMapsWithMultipleSinks)
         readWrap,
         world,
         setup.MakeSettings(),
-        "source",
-        {0, 1});
-    auto firstMap = setup.MakeMap(setup.MakeOutput(sourceMap, 0), world, {0, 1, 2});
-    auto secondMap = setup.MakeMap(setup.MakeOutput(sourceMap, 1), world, {0, 1});
+        /*outputCount=*/ 2);
+    auto firstMap = setup.MakeMap(setup.MakeOutput(sourceMap, 0), world, /*outputCount=*/ 3);
+    auto secondMap = setup.MakeMap(setup.MakeOutput(sourceMap, 1), world, /*outputCount=*/ 2);
 
     TExprNode::TListType outputs;
     outputs.reserve(5);
     for (ui32 outputIndex = 0; outputIndex < 3; ++outputIndex) {
-        outputs.push_back(setup.MakeOutput(firstMap, outputIndex));
+        outputs.push_back(setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(firstMap, outputIndex)));
     }
     for (ui32 outputIndex = 0; outputIndex < 2; ++outputIndex) {
-        outputs.push_back(setup.MakeOutput(secondMap, outputIndex));
+        outputs.push_back(setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(secondMap, outputIndex)));
     }
-    auto root = setup.MakeRootFromOutputs(std::move(outputs));
+    auto root = setup.MakeRoot(std::move(outputs));
 
     setup.Transform(root);
 
     AssertFusedSourceMap(setup, root, {0, 1, 2, 3, 4}, {0, 1});
 }
 
-TEST(TYtflowPhysicalFinalizing, FusesMapsWithUnorderedAndRepeatedSinkOutputIndices)
-{
-    TPhysicalFinalizingSetup setup;
-    auto readWrap = setup.MakeReadWrap();
-    auto world = setup.MakeSync({setup.NewWorld()});
-    auto sourceMap = setup.MakeSourceMap(
-        readWrap,
-        world,
-        setup.MakeSettings(),
-        "source",
-        {1, 0});
-    auto firstMap = setup.MakeMap(setup.MakeOutput(sourceMap, 0), world, {2, 0, 2, 1});
-    auto secondMap = setup.MakeMap(setup.MakeOutput(sourceMap, 1), world, {1, 0});
-
-    TExprNode::TListType outputs;
-    outputs.reserve(6);
-    for (ui32 outputIndex = 0; outputIndex < 4; ++outputIndex) {
-        outputs.push_back(setup.MakeOutput(firstMap, outputIndex));
-    }
-    for (ui32 outputIndex = 0; outputIndex < 2; ++outputIndex) {
-        outputs.push_back(setup.MakeOutput(secondMap, outputIndex));
-    }
-    auto root = setup.MakeRootFromOutputs(std::move(outputs));
-
-    setup.Transform(root);
-
-    AssertFusedSourceMap(setup, root, {2, 0, 2, 1, 4, 3}, {1, 0});
-}
-
-TEST(TYtflowPhysicalFinalizing, InjectsInputMessageIdSettingIntoEveryExtendInputOperation)
-{
-    TPhysicalFinalizingSetup setup;
-    auto world = setup.MakeSync({setup.NewWorld()});
-    auto root = setup.MakeRootFromOutputs({
-        setup.MakeOutput(setup.MakeExtend({
-            setup.MakeOutput(setup.MakeSourceMap(
-                setup.MakeReadWrap(),
-                world,
-                setup.MakeSettings())),
-            setup.MakeOutput(setup.MakeSourceMap(
-                setup.MakeReadWrap(),
-                world,
-                setup.MakeSettings()))
-        }, world))
-    });
-
-    setup.Transform(root);
-
-    for (auto source : setup.GetExtend(root).Sources()) {
-        auto producer = source.Cast<TYtflowOutput>().Operation().Cast<TYtflowMapBase>();
-        ASSERT_TRUE(GetSetting(
-            producer.Settings().Ref(),
-            INJECT_INPUT_MESSAGE_ID_SETTING));
-    }
-}
-
-TEST(TYtflowPhysicalFinalizing, InjectsInputMessageIdForSelectedExtendImplementations)
+TEST(TYtflowPhysicalFinalizing, KeepsShuffleLocalToSelectedExtendImplementation)
 {
     for (const bool hasNonDeterministicFunctions : {false, true}) {
         TPhysicalFinalizingWithSelectionSetup setup;
@@ -274,13 +365,14 @@ TEST(TYtflowPhysicalFinalizing, InjectsInputMessageIdForSelectedExtendImplementa
                     setup.MakeSettings()))
             }, world),
             hasNonDeterministicFunctions);
-        auto root = setup.MakeRootFromOutputs({
-            setup.MakeOutput(implementation)
+        auto root = setup.MakeRoot({
+            setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(implementation)),
         });
 
         setup.Transform(root);
 
-        auto transformedImplementation = TYtflowOutput(root->Child(0))
+        auto transformedImplementation = TYtflowPersistentSink(root->Child(0))
+            .Output()
             .Operation()
             .Cast<TYtflowMapBase>();
         ASSERT_EQ(
@@ -289,11 +381,14 @@ TEST(TYtflowPhysicalFinalizing, InjectsInputMessageIdForSelectedExtendImplementa
         ASSERT_TRUE(GetSetting(
             transformedImplementation.Settings().Ref(),
             EXTEND_SETTING));
+        EXPECT_TRUE(HasSetting(
+            transformedImplementation.Settings().Ref(),
+            SHUFFLE_BY_MESSAGE_ID_SETTING));
         for (auto source : transformedImplementation.Sources()) {
             auto producer = source.Cast<TYtflowOutput>().Operation().Cast<TYtflowMapBase>();
-            ASSERT_TRUE(GetSetting(
+            EXPECT_FALSE(HasSetting(
                 producer.Settings().Ref(),
-                INJECT_INPUT_MESSAGE_ID_SETTING));
+                SHUFFLE_BY_MESSAGE_ID_SETTING));
         }
     }
 }
@@ -308,8 +403,8 @@ TEST(TYtflowPhysicalFinalizing, PreservesDirectExtendConsumerWhenFusingMap)
         setup.MakeSettings());
     auto producerOutput = setup.MakeOutput(producer);
     auto mapOutput = setup.MakeOutput(setup.MakeMap(producerOutput, world));
-    auto root = setup.MakeRootFromOutputs({
-        setup.MakeOutput(setup.MakeExtend({producerOutput, mapOutput}, world))
+    auto root = setup.MakeRoot({
+        setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(setup.MakeExtend({producerOutput, mapOutput}, world))),
     });
 
     setup.Transform(root);
@@ -317,10 +412,7 @@ TEST(TYtflowPhysicalFinalizing, PreservesDirectExtendConsumerWhenFusingMap)
     ASSERT_EQ(1, setup.CountSourceMaps(root));
     ASSERT_EQ(0, setup.CountMaps(root));
 
-    auto sourceMap = setup.GetSourceMap(root);
-    ASSERT_EQ(2, sourceMap.Sinks().Size());
-
-    auto maybeSwitch = sourceMap.Lambda().Body().Maybe<TCoSwitch>();
+    auto maybeSwitch = setup.GetSourceMap(root).Lambda().Body().Maybe<TCoSwitch>();
     ASSERT_TRUE(maybeSwitch);
     auto switchNode = maybeSwitch.Cast();
     ASSERT_EQ(6, switchNode.Ref().ChildrenSize());
@@ -346,12 +438,12 @@ TEST(TYtflowPhysicalFinalizing, FusesDuplicateExtendInputsIntoDistinctProducerBr
         setup.MakeSettings());
     auto producerOutput = setup.MakeOutput(producer);
     auto equivalentProducerOutput = setup.MakeOutput(producer);
-    auto root = setup.MakeRootFromOutputs({
-        setup.MakeOutput(setup.MakeExtend({
+    auto root = setup.MakeRoot({
+        setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(setup.MakeExtend({
             producerOutput,
             equivalentProducerOutput,
             producerOutput
-        }, world))
+        }, world))),
     });
 
     setup.Transform(root);
@@ -359,10 +451,7 @@ TEST(TYtflowPhysicalFinalizing, FusesDuplicateExtendInputsIntoDistinctProducerBr
     ASSERT_EQ(1, setup.CountSourceMaps(root));
     ASSERT_EQ(0, setup.CountMaps(root));
 
-    auto sourceMap = setup.GetSourceMap(root);
-    ASSERT_EQ(3, sourceMap.Sinks().Size());
-
-    auto maybeSwitch = sourceMap.Lambda().Body().Maybe<TCoSwitch>();
+    auto maybeSwitch = setup.GetSourceMap(root).Lambda().Body().Maybe<TCoSwitch>();
     ASSERT_TRUE(maybeSwitch);
     auto switchNode = maybeSwitch.Cast();
     ASSERT_EQ(8, switchNode.Ref().ChildrenSize());
@@ -398,13 +487,14 @@ TEST(TYtflowPhysicalFinalizing, FusesDuplicateSelectedExtendInputsIntoDistinctPr
             producerOutput
         }, world),
         true);
-    auto root = setup.MakeRootFromOutputs({
-        setup.MakeOutput(implementation)
+    auto root = setup.MakeRoot({
+        setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(implementation)),
     });
 
     setup.Transform(root);
 
-    auto transformedImplementation = TYtflowOutput(root->Child(0))
+    auto transformedImplementation = TYtflowPersistentSink(root->Child(0))
+        .Output()
         .Operation()
         .Cast<TYtflowMapBase>();
     ASSERT_TRUE(TYtflowTransformMap::Match(transformedImplementation.Raw()));
@@ -434,17 +524,14 @@ TEST(TYtflowPhysicalFinalizing, PreservesDirectExtendConsumerAcrossMapFusionIter
     auto producer = setup.MakeMap(setup.MakeOutput(sourceMap), world);
     auto producerOutput = setup.MakeOutput(producer);
     auto mapOutput = setup.MakeOutput(setup.MakeMap(producerOutput, world));
-    auto root = setup.MakeRootFromOutputs({
-        setup.MakeOutput(setup.MakeExtend({producerOutput, mapOutput}, world))
+    auto root = setup.MakeRoot({
+        setup.MakePersistentSink(setup.NewWorld(), setup.MakeOutput(setup.MakeExtend({producerOutput, mapOutput}, world))),
     });
 
     setup.Transform(root);
 
     ASSERT_EQ(1, setup.CountSourceMaps(root));
     ASSERT_EQ(0, setup.CountMaps(root));
-
-    auto fusedSourceMap = setup.GetSourceMap(root);
-    ASSERT_EQ(2, fusedSourceMap.Sinks().Size());
 
     auto extend = setup.GetExtend(root);
     ASSERT_EQ(2, extend.Sources().Size());

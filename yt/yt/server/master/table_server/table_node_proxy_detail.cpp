@@ -16,6 +16,8 @@
 #include <yt/yt/server/master/cell_master/config_manager.h>
 #include <yt/yt/server/master/cell_master/hydra_facade.h>
 
+#include <yt/yt/server/master/chaos_server/helpers.h>
+
 #include <yt/yt/server/master/chunk_server/chunk.h>
 #include <yt/yt/server/master/chunk_server/chunk_list.h>
 #include <yt/yt/server/master/chunk_server/chunk_visitor.h>
@@ -217,6 +219,8 @@ void TTableNodeProxy::ListSystemAttributes(std::vector<TAttributeDescriptor>* de
     bool isQueueConsumer = table->IsQueueConsumer();
     bool isQueueProducer = table->IsQueueProducer();
     bool isNative = table->IsNative();
+    bool isReplicated = table->IsReplicated();
+    bool isChaosTable = isDynamic && trunkTable->GetReplicationCardId();
 
     TBase::DoListSystemAttributes(descriptors, /*showTabletAttributes*/ isDynamic);
 
@@ -296,6 +300,21 @@ void TTableNodeProxy::ListSystemAttributes(std::vector<TAttributeDescriptor>* de
         .SetWritable(true)
         .SetExternal(isExternal)
         .SetPresent(isDynamic && trunkTable->GetReplicationCardId()));
+
+    if (isChaosTable) {
+        descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::Era)
+            .SetExternal(isExternal));
+        descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::CoordinatorCellIds)
+            .SetExternal(isExternal));
+        descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::Replicas)
+            .SetExternal(isExternal));
+        descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::ReplicatedTableOptions)
+            .SetExternal(isExternal));
+        descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::CollocatedReplicationCardIds)
+            .SetExternal(isExternal)
+            .SetOpaque(true));
+    }
+
     descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::ReplicationProgress)
         .SetExternal(isExternal)
         .SetPresent(isDynamic)
@@ -308,7 +327,7 @@ void TTableNodeProxy::ListSystemAttributes(std::vector<TAttributeDescriptor>* de
         .SetExternal(isExternal)
         .SetOpaque(true));
     descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::HunkReferenceStatistics)
-        .SetExternal(isExternal && isDynamic)
+        .SetExternal(isExternal)
         .SetOpaque(true));
     descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::HunkStatistics)
         .SetExternal(isExternal && isDynamic)
@@ -401,12 +420,13 @@ void TTableNodeProxy::ListSystemAttributes(std::vector<TAttributeDescriptor>* de
         .SetReplicated(true)
         .SetPresent(isDynamic));
     descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::ReplicationCollocationId)
-        .SetPresent(table->IsReplicated() && trunkTable->GetReplicationCollocation())
-        .SetWritable(true)
-        .SetRemovable(true)
-        .SetReplicated(true));
+        .SetPresent((isReplicated && trunkTable->GetReplicationCollocation()) || isChaosTable)
+        .SetExternal(isExternal && isChaosTable)
+        .SetWritable(isReplicated)
+        .SetRemovable(isReplicated)
+        .SetReplicated(isReplicated));
     descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::ReplicationCollocationTablePaths)
-        .SetPresent(table->IsReplicated() && trunkTable->GetReplicationCollocation())
+        .SetPresent(isReplicated && trunkTable->GetReplicationCollocation())
         .SetOpaque(true));
     descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::BackupState)
         .SetExternal(isExternal)
@@ -1118,7 +1138,7 @@ bool TTableNodeProxy::GetBuiltinAttribute(TInternedAttributeKey key, IYsonConsum
             NTabletNode::TTableConfigExperiment::TTableDescriptor descriptor{
                 .TableId = table->GetId(),
                 .TablePath = GetPath(),
-                .TabletCellBundle = table->TabletCellBundle()->GetName(),
+                .TabletCellBundle = table->GetTabletCellBundle()->GetName(),
                 .InMemoryMode = table->GetInMemoryMode(),
                 .Sorted = table->IsSorted(),
                 .Replicated = table->IsReplicated(),
@@ -1147,9 +1167,10 @@ bool TTableNodeProxy::GetBuiltinAttribute(TInternedAttributeKey key, IYsonConsum
                 .DoMapFor(
                     trunkTable->SecondaryIndices(),
                     [&] (auto fluent, TSecondaryIndex* secondaryIndex) {
-                        auto indexPath = cypressManager->GetNodePath(
-                            tableManager->GetTableNodeOrThrow(secondaryIndex->GetIndexTableId()),
-                            GetTransaction());
+                        auto* indexTable = tableManager->FindTableNode(secondaryIndex->GetIndexTableId());
+                        auto indexPath = indexTable
+                            ? cypressManager->GetNodePath(indexTable, GetTransaction())
+                            : FromObjectId(secondaryIndex->GetIndexTableId());
                         auto kind = secondaryIndex->GetKind();
 
                         fluent
@@ -1186,9 +1207,10 @@ bool TTableNodeProxy::GetBuiltinAttribute(TInternedAttributeKey key, IYsonConsum
             const auto& tableManager = Bootstrap_->GetTableManager();
 
             auto secondaryIndex = trunkTable->GetIndexTo();
-            auto tablePath = cypressManager->GetNodePath(
-                tableManager->GetTableNodeOrThrow(secondaryIndex->GetTableId()),
-                GetTransaction());
+            auto* indexedTable = tableManager->FindTableNode(secondaryIndex->GetTableId());
+            auto tablePath = indexedTable
+                ? cypressManager->GetNodePath(indexedTable, GetTransaction())
+                : FromObjectId(secondaryIndex->GetTableId());
             auto kind = secondaryIndex->GetKind();
 
             BuildYsonFluently(consumer)
@@ -1247,6 +1269,7 @@ bool TTableNodeProxy::GetBuiltinAttribute(TInternedAttributeKey key, IYsonConsum
 
             BuildYsonFluently(consumer)
                 .BeginMap()
+                    .Item("hunk_chunk_count").Value(hunkChunkListStatistics.ChunkCount)
                     .Item("local_referenced_data_weight").Value(chunkListStatistics.HunkDataWeight)
                     .Item("local_referenced_data_size").Value(chunkListStatistics.HunkDataSize)
                     .Item("local_referenced_regular_disk_space").Value(chunkListStatistics.HunkRegularDiskSpace)
@@ -1278,8 +1301,24 @@ TFuture<TYsonString> TTableNodeProxy::GetBuiltinAttributeAsync(TInternedAttribut
     bool isQueue = table->IsQueue();
     bool isQueueConsumer = table->IsQueueConsumer();
     bool isQueueProducer = table->IsQueueProducer();
+    auto replicationCardId = table->GetReplicationCardId();
 
     switch (key) {
+        case EInternedAttributeKey::Era:
+        case EInternedAttributeKey::CoordinatorCellIds:
+        case EInternedAttributeKey::Replicas:
+        case EInternedAttributeKey::ReplicationCollocationId:
+        case EInternedAttributeKey::ReplicatedTableOptions:
+        case EInternedAttributeKey::CollocatedReplicationCardIds:
+            if (!table->IsDynamic() || !replicationCardId) {
+                break;
+            }
+
+            return GetReplicationCardAttribute(
+                Bootstrap_->GetClusterConnection(),
+                replicationCardId,
+                key);
+
         case EInternedAttributeKey::TableChunkFormatStatistics:
             if (isExternal) {
                 break;
@@ -1311,6 +1350,8 @@ TFuture<TYsonString> TTableNodeProxy::GetBuiltinAttributeAsync(TInternedAttribut
                 });
         }
 
+        // NB: The attribute is obsolete; use HunkReferenceStatistics instead.
+        // The visitor counts shared hunk chunks once per occurrence in the chunk tree.
         case EInternedAttributeKey::HunkStatistics: {
             if (isExternal) {
                 break;
@@ -2342,10 +2383,11 @@ DEFINE_YPATH_SERVICE_METHOD(TTableNodeProxy, Alter)
         options.ClipTimestamp = FromProto<TTimestamp>(request->clip_timestamp());
     }
 
-    auto dynamicConfig = Bootstrap_->GetConfigManager()->GetConfig()->TableManager;
-    auto maxSchemaMemoryUsageToLog = dynamicConfig->MaxSchemaMemoryUsageToLog;
+    const auto& config = Bootstrap_->GetConfigManager()->GetConfig();
+    const auto& tableManagerConfig = config->TableManager;
+    auto maxSchemaMemoryUsageToLog = tableManagerConfig->MaxSchemaMemoryUsageToLog;
 
-    if (options.ColumnToConstraint && !dynamicConfig->EnableColumnConstraintsForTables) {
+    if (options.ColumnToConstraint && !tableManagerConfig->EnableColumnConstraintsForTables) {
         THROW_ERROR_EXCEPTION("Table schema alter of tables with column constraints is prohibited by system administrator");
     }
 
@@ -2359,10 +2401,21 @@ DEFINE_YPATH_SERVICE_METHOD(TTableNodeProxy, Alter)
         .With("SchemaId", options.SchemaId)
         .With("SchemaMemoryUsage", options.Schema ? options.Schema->GetMemoryUsage() : 0)
         .With("Schema", MakeTableSchemaTruncatedFormatter(tableManager->GetHeavyTableSchemaSync(options.Schema), maxSchemaMemoryUsageToLog))
-        .With("ColumnToConstraint", MakeShrunkFormattableView( options.ColumnToConstraint ? *options.ColumnToConstraint : TColumnNameToConstraintMap(), TDefaultFormatter(), dynamicConfig->ColumnToConstraintLogLimit));
+        .With("ColumnToConstraint", MakeShrunkFormattableView(options.ColumnToConstraint ? *options.ColumnToConstraint : TColumnNameToConstraintMap(), TDefaultFormatter(), tableManagerConfig->ColumnToConstraintLogLimit));
 
     const auto& tabletManager = Bootstrap_->GetTabletManager();
     auto* table = LockThisImpl();
+
+    if (options.Dynamic && !config->TabletManager->EnableLegacyDynamicityAlter) {
+        if (table->IsNative()) {
+            THROW_ERROR_EXCEPTION("Table dynamicity must be altered via the two-phase alter protocol");
+        } else {
+            YT_TLOG_ALERT("Legacy table alter request received on external cell")
+                .With("TableId", table->GetId())
+                .With("Dynamic", *options.Dynamic);
+        }
+    }
+
     auto dynamic = options.Dynamic.value_or(table->IsDynamic());
     auto schemaReceived = options.SchemaId || options.Schema;
 
@@ -2396,7 +2449,6 @@ DEFINE_YPATH_SERVICE_METHOD(TTableNodeProxy, Alter)
         schema = New<TCompactTableSchema>(heavySchema->ToUniqueKeys());
     }
 
-    const auto& config = Bootstrap_->GetConfigManager()->GetConfig();
     const auto& securityManager = Bootstrap_->GetSecurityManager();
 
     if (table->IsNative()) {
@@ -2543,21 +2595,25 @@ DEFINE_YPATH_SERVICE_METHOD(TTableNodeProxy, Alter)
             table->ValidateAllTabletsUnmounted("Cannot set clip timestamp");
         }
 
-        const auto& config = Bootstrap_->GetConfigManager()->GetConfig();
-        const auto& tableManager = Bootstrap_->GetTableManager();
         auto newTableSchema = tableManager->GetHeavyTableSchemaSync(schema);
         auto oldTableSchema = tableManager->GetHeavyTableSchemaSync(table->GetSchema());
 
-        ValidateTableSchemaUpdateInternal(
+        ValidateTableSchemaAlter(
+            tableManager,
+            config,
+            table,
             *oldTableSchema,
             *newTableSchema,
-            GetSchemaUpdateEnabledFeatures(config),
-            dynamic,
-            table->IsEmpty() && !table->IsDynamic(),
-            config->AllowAlterKeyColumnToAny);
+            dynamic);
 
         if (table->IsDynamic()) {
             if (auto index = table->GetIndexTo()) {
+                THROW_ERROR_EXCEPTION_IF(
+                    table->IsSequoia(),
+                    "Alter of index table %v with secondary index %v is not supported at the moment in Sequoia",
+                    table->GetId(),
+                    index->GetId());
+
                 auto* indexTableNode = tableManager->GetTableNodeOrThrow(index->GetTableId());
                 auto indexTableSchema = tableManager->GetHeavyTableSchemaSync(indexTableNode->GetSchema());
                 ValidateIndexSchema(
@@ -2569,7 +2625,13 @@ DEFINE_YPATH_SERVICE_METHOD(TTableNodeProxy, Alter)
                     index->UnfoldedColumns());
             }
 
-            for (const auto index : GetValuesSortedByKey(table->SecondaryIndices())) {
+            for (const auto& index : GetValuesSortedByKey(table->SecondaryIndices())) {
+                THROW_ERROR_EXCEPTION_IF(
+                    table->IsSequoia(),
+                    "Alter of indexed table %v with secondary index %v is not supported at the moment in Sequoia",
+                    table->GetId(),
+                    index->GetId());
+
                 auto* indexTableNode = tableManager->GetTableNodeOrThrow(index->GetIndexTableId());
                 auto indexTableSchema = tableManager->GetHeavyTableSchemaSync(indexTableNode->GetSchema());
                 ValidateIndexSchema(
@@ -2580,22 +2642,6 @@ DEFINE_YPATH_SERVICE_METHOD(TTableNodeProxy, Alter)
                     index->EvaluatedColumnsSchema(),
                     index->UnfoldedColumns());
             }
-        }
-
-        if (!config->EnableDescendingSortOrder ||
-            dynamic && !config->EnableDescendingSortOrderDynamic)
-        {
-            ValidateNoDescendingSortOrder(schema->GetSortOrders(), schema->GetKeyColumns());
-        }
-
-        if (!config->EnableTableColumnRenaming ||
-            dynamic && !config->EnableDynamicTableColumnRenaming)
-        {
-            ValidateNoRenamedColumns(*newTableSchema);
-        }
-
-        if (!config->EnableAggregateStateType) {
-            ValidateNoAggregateStateType(*newTableSchema);
         }
 
         if (options.Dynamic) {

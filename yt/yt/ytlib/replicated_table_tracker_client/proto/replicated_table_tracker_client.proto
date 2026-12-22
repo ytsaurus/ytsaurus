@@ -21,6 +21,7 @@ message TReplicaData
     required string table_path = 6;
     required bool tracking_enabled = 7;
     required int32 content_type = 8; // ETableReplicaContentType
+    optional bool last_mode_change_initiated_by_tracker = 9 [default = true];
 }
 
 message TTableCollocationData

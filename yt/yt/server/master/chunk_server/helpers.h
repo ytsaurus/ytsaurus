@@ -36,13 +36,10 @@ namespace NYT::NChunkServer {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! Calls |functor(chunkList, child)| and |functor(parent(x), x)|, where |x|
-//! iterates through proper ancestors of |chunkList|.
+//! Calls |functor(chunkTree, child)| and |functor(parent(x), x)|, where |x|
+//! iterates through proper ancestors of |chunkTree|.
 template <class F>
-void VisitUniqueAncestors(TChunkList* chunkList, F functor, TChunkTree* child = nullptr);
-
-template <class F>
-void VisitAncestors(TChunkList* chunkList, F functor);
+void VisitUniqueAncestors(TChunkTree* chunkTree, F&& functor, TChunkTree* child = nullptr);
 
 bool CanUnambiguouslyDetachChild(TChunkList* rootChunkList, const TChunkTree* child);
 
@@ -53,7 +50,7 @@ TChunkTree* FindFirstUnsealedChild(const TChunkList* chunkList);
 //! NB: Returns null in case of journal hunk chunk.
 std::optional<i64> GetJournalChunkStartRowIndex(const TChunk* chunk);
 
-TChunkList* GetUniqueParent(const TChunkTree* chunkTree);
+TChunkTree* GetUniqueParent(const TChunkTree* chunkTree);
 int GetParentCount(const TChunkTree* chunkTree);
 bool HasParent(const TChunkTree* chunkTree, TChunkList* potentialParent);
 
@@ -173,7 +170,9 @@ std::vector<NJournalClient::TChunkReplicaDescriptor> GetChunkReplicaDescriptors(
 
 void SerializeMediumDirectory(
     NChunkClient::NProto::TMediumDirectory* protoMediumDirectory,
-    const IChunkManagerPtr& chunkManager);
+    const IChunkManagerPtr& chunkManager,
+    const NChunkClient::NProto::TMediumDirectoryFilter* filter = nullptr,
+    const TNode* node = nullptr);
 
 void SerializeMediumOverrides(
     TNode* node,
@@ -184,7 +183,7 @@ void SerializeLocationIndexes(
     const std::vector<TChunkLocationUuid>& locationUuids,
     NChunkClient::NProto::TLocationIndexes* protoLocationIndexes);
 
-i8 GetChunkShardIndex(TChunkId chunkId);
+int GetChunkShardIndex(TChunkId chunkId);
 
 NSequoiaClient::NRecords::TChunkReplicasKey BuildChunkReplicasRecordKey(TChunkId chunkId);
 
@@ -247,7 +246,7 @@ void AccumulateNewlyReferencedHunkStatistics(TChunk* hunkChunk, i64 dataWeightDe
 
 bool IsReplicaDecommissioned(TChunkLocation* replica);
 
-//! Returns the number of replicas requested by requisition and extra-rack-failure-tolerance policies.
+//! Returns the number of additional replicas needed to satisfy requisition and extra-rack-failure-tolerance policies.
 int ComputeReplicaDeficit(
     int targetReplicaCount,
     int availableReplicaCount,

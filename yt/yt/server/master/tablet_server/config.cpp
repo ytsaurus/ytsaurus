@@ -157,6 +157,21 @@ void TDynamicTabletManagerTestingConfig::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TStoresUpdateBundleThrottlerConfig::Register(TRegistrar registrar)
+{
+    registrar.Parameter("bundle_limit", &TThis::BundleLimit)
+        .GreaterThanOrEqual(0)
+        .Default();
+    registrar.Parameter("flush_relative_limit", &TThis::FlushRelativeLimit)
+        .InRange(0.0, 1.0)
+        .Default();
+    registrar.Parameter("regular_relative_limit", &TThis::RegularRelativeLimit)
+        .InRange(0.0, 1.0)
+        .Default();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TStoresUpdateThrottlerConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("throttler", &TThis::Throttler)
@@ -170,6 +185,8 @@ void TStoresUpdateThrottlerConfig::Register(TRegistrar registrar)
     registrar.Parameter("regular_relative_limit", &TThis::RegularRelativeLimit)
         .Default(0.7)
         .InRange(0.0, 1.0);
+    registrar.Parameter("bundles", &TThis::Bundles)
+        .Default();
 
     registrar.Postprocessor([] (TThis* config) {
         if (!config->Throttler->Limit) {
@@ -252,8 +269,6 @@ void TDynamicTabletManagerConfig::Register(TRegistrar registrar)
         .Default(false);
     registrar.Parameter("extra_peer_drop_delay", &TThis::ExtraPeerDropDelay)
         .Default(TDuration::Minutes(1));
-    registrar.Parameter("accumulate_preload_pending_store_count_correctly", &TThis::AccumulatePreloadPendingStoreCountCorrectly)
-        .Default(false);
     registrar.Parameter("increase_upload_replication_factor", &TThis::IncreaseUploadReplicationFactor)
         .Default(false);
     registrar.Parameter("enable_tablet_resource_validation", &TThis::EnableTabletResourceValidation)
@@ -320,11 +335,17 @@ void TDynamicTabletManagerConfig::Register(TRegistrar registrar)
     registrar.Parameter("enable_alter_to_static_with_hunks", &TThis::EnableAlterToStaticWithHunks)
         .Default(false);
 
+    registrar.Parameter("enable_legacy_dynamicity_alter", &TThis::EnableLegacyDynamicityAlter)
+        .Default(true);
+
     registrar.Parameter("testing", &TThis::Testing)
         .DefaultNew();
 
     registrar.Parameter("max_reshard_complexity", &TThis::MaxReshardComplexity)
         .Default(5'000'000);
+
+    registrar.Parameter("forbid_merging_tablets_with_cumulative_data_weight", &TThis::ForbidMergingTabletsWithCumulativeDataWeight)
+        .Default(true);
 
     registrar.Parameter("update_table_content_revision_on_heartbeat", &TThis::UpdateTableContentRevisionOnHeartbeat)
         .Default(false)

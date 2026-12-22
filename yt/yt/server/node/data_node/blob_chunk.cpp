@@ -25,6 +25,7 @@
 #include <yt/yt/core/misc/fs.h>
 #include <yt/yt/core/misc/random.h>
 
+#include <yt/yt/core/concurrency/prioritized_invoker.h>
 #include <yt/yt/core/concurrency/thread_affinity.h>
 
 #include <yt/yt/core/misc/memory_usage_tracker.h>
@@ -51,6 +52,34 @@ using namespace NChunkClient::NProto;
 ////////////////////////////////////////////////////////////////////////////////
 
 constinit const auto Logger = DataNodeLogger;
+
+////////////////////////////////////////////////////////////////////////////////
+
+TBlobChunkBase::TReadBlockSetSession::TBlockEntry::TBlockEntry(TBlockEntry&& other) noexcept
+    : BlockIndex(other.BlockIndex)
+    , EntryIndex(other.EntryIndex)
+    , Cached(other.Cached)
+    , Cookie(std::move(other.Cookie))
+    , Block(other.Block.Exchange(TBlock()))
+    , BeginOffset(other.BeginOffset)
+    , EndOffset(other.EndOffset)
+{ }
+
+TBlobChunkBase::TReadBlockSetSession::TBlockEntry&
+TBlobChunkBase::TReadBlockSetSession::TBlockEntry::operator=(TBlockEntry&& other) noexcept
+{
+    if (this != &other) {
+        BlockIndex = other.BlockIndex;
+        EntryIndex = other.EntryIndex;
+        Cached = other.Cached;
+        Cookie = std::move(other.Cookie);
+        Block.Store(other.Block.Exchange(TBlock()));
+        BeginOffset = other.BeginOffset;
+        EndOffset = other.EndOffset;
+    }
+
+    return *this;
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -108,8 +137,13 @@ TFuture<TRefCountedChunkMetaPtr> TBlobChunkBase::ReadMeta(
         return MakeFuture<TRefCountedChunkMetaPtr>(ex);
     }
 
+    // TODO(depression): Promote a coalesced metadata read when a higher-priority waiter joins it;
+    // otherwise the waiter is blocked on work scheduled at the first request's priority.
     auto cookie = Context_->ChunkMetaManager->BeginInsertCachedMeta(Id_);
     auto asyncMeta = cookie.GetValue();
+    auto invoker = CreateFixedPriorityInvoker(
+        Context_->StorageHeavyInvoker,
+        options.WorkloadDescriptor.GetPriority());
 
     if (cookie.IsActive()) {
         auto callback = BIND(
@@ -118,7 +152,7 @@ TFuture<TRefCountedChunkMetaPtr> TBlobChunkBase::ReadMeta(
             session,
             Passed(std::move(cookie)));
 
-        Context_->StorageHeavyInvoker->Invoke(std::move(callback), options.WorkloadDescriptor.GetPriority());
+        invoker->Invoke(std::move(callback));
     }
 
     return
@@ -126,7 +160,7 @@ TFuture<TRefCountedChunkMetaPtr> TBlobChunkBase::ReadMeta(
             ProfileReadMetaLatency(session);
             return FilterMeta(cachedMeta->GetMeta(), extensionTags);
         })
-        .AsyncVia(Context_->StorageHeavyInvoker));
+        .AsyncVia(invoker));
 }
 
 NIO::TBlocksExtPtr TBlobChunkBase::FindCachedBlocksExt()
@@ -208,7 +242,7 @@ TSharedRef TBlobChunkBase::WrapBlockWithDelayedReferenceHolder(TSharedRef rawRef
         GetCurrentInvoker());
 }
 
-std::vector<NChunkClient::TBlock> TBlobChunkBase::CollectBlocks(const TReadBlockSetSessionPtr& session)
+std::vector<TBlock> TBlobChunkBase::CollectBlocks(const TReadBlockSetSessionPtr& session)
 {
     YT_ASSERT_INVOKER_AFFINITY(session->Invoker);
 
@@ -293,8 +327,10 @@ void TBlobChunkBase::FailSession(const TReadBlockSetSessionPtr& session, const T
 
     if (session->Options.ReturnBlocksIfSessionFails) {
         auto blocks = CollectBlocks(session);
-        auto blocksWithData = std::count_if(blocks.begin(), blocks.end(), [] (const auto& block) { return static_cast<bool>(block); });
-        if (blocksWithData > 0) {
+        auto hasBlocksWithData = std::ranges::any_of(blocks, [] (const auto& block) {
+            return static_cast<bool>(block);
+        });
+        if (hasBlocksWithData) {
             session->SessionPromise.TrySet(blocks);
         } else {
             session->SessionPromise.TrySet(error);
@@ -341,6 +377,11 @@ void TBlobChunkBase::DoReadMeta(
     try {
         auto reader = GetReader();
         auto metaSize = reader->GetMetaSize();
+        auto memoryGuard = Location_->TryAcquireLocationMemory(
+            EIODirection::Read,
+            session->Options.WorkloadDescriptor,
+            metaSize)
+            .ValueOrThrow();
 
         // TODO(don-dron): Add resource acquiring (memory, cpu, net etc).
         auto fairShareQueueSlot = Location_->AddFairShareQueueSlot(
@@ -527,7 +568,7 @@ void TBlobChunkBase::OnBlocksExtLoaded(
                     return;
                 }
 
-                this_->FailSession(session, TError(NYT::EErrorCode::Timeout, "Session timeouted"));
+                this_->FailSession(session, TError(NYT::EErrorCode::Timeout, "Session timed out"));
             }));
     }
 
@@ -675,7 +716,7 @@ void TBlobChunkBase::DoReadBlockSet(
 
     switch (session->Options.ReadIORequestsMode) {
         case EReadIORequestsMode::Sequential:
-            DoReadBlockSetSequentially(session, std::move(readBlocksRequests), 0);
+            DoReadBlockSetSequentially(session, std::move(readBlocksRequests), /*currentRequestIndex*/ 0);
             break;
         case EReadIORequestsMode::Batched:
             DoReadBlockSetInBatches(session, std::move(readBlocksRequests));
@@ -842,7 +883,7 @@ void TBlobChunkBase::DoReadBlockSetInBatches(
     TryScheduleReadBlocks(session, state);
 }
 
-TBlobChunkBase::TReadBlocksRequestBatch TBlobChunkBase::GetReadBlocksRequestsToRun(
+TBlobChunkBase::TReadBlocksRequestBatch TBlobChunkBase::TakeReadBlocksRequestsToRun(
     const TReadBlockSetSessionPtr& session,
     const TReadBlockSetBatchStatePtr& state)
 {
@@ -920,7 +961,7 @@ void TBlobChunkBase::TryScheduleReadBlocks(
 {
     YT_ASSERT_INVOKER_AFFINITY(session->Invoker);
 
-    auto batch = GetReadBlocksRequestsToRun(session, state);
+    auto batch = TakeReadBlocksRequestsToRun(session, state);
 
     if (batch.FirstEntryIndexToFail) {
         YT_TLOG_DEBUG("Read session trimmed due to deadline or cancellation")
@@ -1329,22 +1370,19 @@ TFuture<void> TBlobChunkBase::PrepareToReadChunkFragments(
     const TClientChunkReadOptions& options,
     bool useDirectIO)
 {
-    auto readerGuard = ReaderGuard(LifetimeLock_);
+    TChunkFileReaderPtr reader;
+    {
+        auto readerGuard = ReaderGuard(LifetimeLock_);
 
-    YT_VERIFY(ReadLockCounter_.load() > 0);
+        YT_VERIFY(ReadLockCounter_.load() > 0);
 
-    if (PreparedReader_) {
-        YT_UNUSED_FUTURE(PreparedReader_->PrepareToReadChunkFragments(options, useDirectIO));
-        return {};
+        if (PreparedReader_) {
+            YT_UNUSED_FUTURE(PreparedReader_->PrepareToReadChunkFragments(options, useDirectIO));
+            return {};
+        }
+
+        reader = CachedWeakReader_.Lock();
     }
-
-    auto reader = CachedWeakReader_.Lock();
-    if (reader && !reader->PrepareToReadChunkFragments(options, useDirectIO)) {
-        PreparedReader_ = std::move(reader);
-        return {};
-    }
-
-    readerGuard.Release();
 
     if (!reader) {
         reader = Context_->BlobReaderCache->GetReader(this);
@@ -1352,22 +1390,22 @@ TFuture<void> TBlobChunkBase::PrepareToReadChunkFragments(
 
     auto prepareFuture = reader->PrepareToReadChunkFragments(options, useDirectIO);
 
-    auto writerGuard = WriterGuard(LifetimeLock_);
+    {
+        auto writerGuard = WriterGuard(LifetimeLock_);
 
-    YT_VERIFY(ReadLockCounter_.load() > 0);
+        YT_VERIFY(ReadLockCounter_.load() > 0);
 
-    CachedWeakReader_ = reader;
+        if (PreparedReader_) {
+            return {};
+        }
 
-    if (!prepareFuture) {
-        PreparedReader_ = std::move(reader);
-        return {};
+        CachedWeakReader_ = reader;
+
+        if (!prepareFuture) {
+            PreparedReader_ = std::move(reader);
+            return {};
+        }
     }
-
-    if (PreparedReader_) {
-        return {};
-    }
-
-    writerGuard.Release();
 
     return prepareFuture
         .Apply(BIND([=, this, this_ = MakeStrong(this)] {

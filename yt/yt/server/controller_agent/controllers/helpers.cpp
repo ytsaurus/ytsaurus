@@ -31,6 +31,8 @@
 
 #include <yt/yt/library/re2/re2.h>
 
+#include <library/cpp/yt/system/env.h>
+
 #include <util/string/builder.h>
 #include <util/string/split.h>
 
@@ -361,7 +363,7 @@ std::string TDockerImageSpec::GetDockerImage() const
 
 ////////////////////////////////////////////////////////////////////////////////
 
-std::vector<TRichYPath> GetLayerPathsFromDockerImage(
+TDockerImageHint GetDockerImageHint(
     const NApi::NNative::IClientPtr& client,
     const TDockerImageSpec& dockerImage)
 {
@@ -391,15 +393,55 @@ std::vector<TRichYPath> GetLayerPathsFromDockerImage(
                 rspTags->AsMap()->GetKeys());
         }
 
-        auto layerPaths = ConvertTo<std::vector<TRichYPath>>(rspTag);
-        std::reverse(layerPaths.begin(), layerPaths.end());
-        return layerPaths;
+        TDockerImageHint result;
+
+        // Entries written by older registry versions carry no attributes.
+        const auto& entryAttributes = rspTag->Attributes();
+        if (auto env = entryAttributes.FindYson("env")) {
+            result.Config.Env = ConvertTo<std::vector<std::string>>(env);
+        }
+
+        result.Layers = ConvertTo<std::vector<TRichYPath>>(rspTag);
+        std::reverse(result.Layers.begin(), result.Layers.end());
+        return result;
     } catch (const std::exception& ex) {
         THROW_ERROR_EXCEPTION(
             "Failed to load docker image %v:%v",
             dockerImage.Image,
             dockerImage.Tag)
             .With(ex);
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void AddSharedJobEnvironmentVariable(NProto::TUserJobSpec* jobSpec, TStringBuf name, TStringBuf value)
+{
+    jobSpec->add_environment(Format("%v=%v", name, value));
+    for (auto& [_, sidecar] : *jobSpec->mutable_sidecars()) {
+        (*sidecar.mutable_environment())[name] = value;
+    }
+}
+
+void RestoreSidecarTemplateEnvironments(
+    NProto::TUserJobSpec* jobSpec,
+    const NScheduler::TUserJobSpec& config)
+{
+    for (auto& [_, sidecar] : *jobSpec->mutable_sidecars()) {
+        if (!sidecar.environment().empty()) {
+            continue;
+        }
+
+        const bool shareDiscoveryAddresses = config.ExtraEnvironment.contains(NScheduler::EExtraEnvironment::DiscoveryServerAddresses);
+        for (const auto& pair : jobSpec->environment()) {
+            auto [name, value] = ParseEnvironNameValuePair(pair);
+            bool shared = name == "YT_OPERATION_ID" ||
+                (name == "YT_JOB_DOCKER_IMAGE" && config.DockerImage) ||
+                (name == "YT_DISCOVERY_ADDRESSES" && shareDiscoveryAddresses);
+            if (shared && value) {
+                (*sidecar.mutable_environment())[name] = *value;
+            }
+        }
     }
 }
 
@@ -447,6 +489,31 @@ bool HasJobUniquenessRequirements(
     return operationSpec->FailOnJobRestart ||
         std::any_of(userJobSpecs.begin(), userJobSpecs.end(), [] (const auto& userJobSpec) {
             return userJobSpec->FailOnJobRestart;
+        });
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+bool HasNbdDiskRequest(const NScheduler::TUserJobSpecPtr& userJobSpec)
+{
+    if (!userJobSpec) {
+        return false;
+    }
+
+    return std::ranges::any_of(
+        userJobSpec->Volumes,
+        [] (const auto& volume) {
+            return volume.second->DiskRequest &&
+                volume.second->DiskRequest->GetType() == NExecNode::EVolumeType::Nbd;
+        });
+}
+
+bool HasNbdDiskRequests(const std::vector<NScheduler::TUserJobSpecPtr>& userJobSpecs)
+{
+    return std::ranges::any_of(
+        userJobSpecs,
+        [] (const auto& userJobSpec) {
+            return HasNbdDiskRequest(userJobSpec);
         });
 }
 

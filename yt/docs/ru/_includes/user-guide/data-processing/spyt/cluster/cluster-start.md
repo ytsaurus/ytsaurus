@@ -60,6 +60,7 @@ $ spark-launch-yt
 | `--pool` | нет | - | Вычислительный пул {{product-name}}, который будет использован для запуска кластера | - |
 | `--operation-title` | нет | `spark_<username>` | Название {{product-name}} операции со Spark кластером | 2.9.0 |
 | `--operation-alias` | нет | - | Алиас {{product-name}} операции со Spark кластером. Алиас операции должен начинаться с символа `*` | - |
+| `--docker-image` | нет | - | Docker-образ для задач кластера. См. [Запуск кластера с Docker-образом](../../../../../user-guide/data-processing/spyt/cluster/configuration.md#docker-image). | 2.12.0 |
 | `--params` | нет | - | Дополнительные параметры {{product-name}} операции, указываются в виде YSON строки. Подробнее - на странице [конфигурации](../../../../../user-guide/data-processing/spyt/cluster/configuration.md#add) | - |
 | `--spyt-version` | нет | Версия пакета `ytsaurus-spyt` на клиенте | Версия SPYT, которая будет использована для запуска кластера | - |
 | `--preemption-mode` | нет | normal | Режим вытеснения, используемый планировщиком {{product-name}}, допустимые значения 'normal' или 'graceful' | - |

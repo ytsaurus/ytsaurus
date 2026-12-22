@@ -3,6 +3,8 @@
 #include "message.h"
 #include "spec.h"
 
+#include <yt/yt/core/misc/collection_helpers.h>
+
 #include <library/cpp/iterator/concatenate.h>
 
 #include <array>
@@ -24,6 +26,7 @@ constexpr std::array RateLifecycleMetricMembers = {
     &TInflightMetrics::NewBytesPerSec,
     &TInflightMetrics::OfferedCountPerSec,
     &TInflightMetrics::OfferedBytesPerSec,
+    &TInflightMetrics::ReadRateLimit,
     &TInflightMetrics::ProcessedCountPerSec,
     &TInflightMetrics::ProcessedBytesPerSec,
 };
@@ -82,6 +85,9 @@ void TInflightMetrics::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("offered_bytes_per_sec", &TThis::OfferedBytesPerSec)
         .Default();
+    registrar.Parameter("read_rate_limit", &TThis::ReadRateLimit)
+        .Default()
+        .DontSerializeDefault();
     registrar.Parameter("processed_count_per_sec", &TThis::ProcessedCountPerSec)
         .Default();
     registrar.Parameter("processed_bytes_per_sec", &TThis::ProcessedBytesPerSec)
@@ -187,24 +193,79 @@ void TStreamTraverseData::Register(TRegistrar registrar)
         .Default(ZeroSystemTimestamp);
     registrar.Parameter("inflight_metrics", &TThis::InflightMetrics)
         .DefaultNew();
+    registrar.Parameter("min_trigger_timestamp", &TThis::MinTriggerTimestamp)
+        .Default();
+    registrar.Parameter("ready_watermark", &TThis::ReadyWatermark)
+        .Default();
+    registrar.Parameter("ready_watermark_unknown", &TThis::ReadyWatermarkUnknown)
+        .Default(false);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+////////////////////////////////////////////////////////////////////////////////
+
+template <class T>
+void MergeMin(std::optional<T>* current, const std::optional<T>& other)
+{
+    if (other) {
+        *current = *current ? std::min(**current, *other) : *other;
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
+TInflightMetricsPtr MakeCompletedInflightMetrics()
+{
+    auto metrics = New<TInflightMetrics>();
+    ForEachLifecycleMetric(metrics.Get(), [] (auto& metric) {
+        metric = 0;
+    });
+    return metrics;
+}
+
 TStreamTraverseDataPtr MakeCompletedStreamTraverseData(
     i64 epoch,
-    TSystemTimestamp timestamp)
+    TSystemTimestamp systemWatermark,
+    TSystemTimestamp eventWatermark)
 {
     auto streamTraverseData = New<TStreamTraverseData>();
     streamTraverseData->Epoch = epoch;
     streamTraverseData->State = EStreamState::Completed;
-    streamTraverseData->SystemWatermark = timestamp;
-    streamTraverseData->EventWatermark = timestamp;
-    streamTraverseData->InflightMetrics->Count = 0;
-    ForEachLifecycleMetric(streamTraverseData->InflightMetrics.Get(), [] (auto& metric) {
-        metric = 0;
-    });
+    streamTraverseData->SystemWatermark = systemWatermark;
+    streamTraverseData->EventWatermark = eventWatermark;
+    streamTraverseData->InflightMetrics = MakeCompletedInflightMetrics();
     return streamTraverseData;
+}
+
+void InPlaceMergeStreamTraverseData(
+    const TStreamTraverseDataPtr& current,
+    const TStreamTraverseDataPtr& other,
+    EInflightMerge inflightMerge,
+    bool allowPartial)
+{
+    // Use each stream's own system watermark before merging the two.
+    current->ReadyWatermarkUnknown |= other->ReadyWatermarkUnknown;
+    if (current->ReadyWatermarkUnknown) {
+        current->ReadyWatermark.reset();
+    } else if (current->ReadyWatermark || other->ReadyWatermark) {
+        current->ReadyWatermark = std::min(
+            current->ReadyWatermark.value_or(current->SystemWatermark),
+            other->ReadyWatermark.value_or(other->SystemWatermark));
+    }
+
+    current->Epoch = std::min(current->Epoch, other->Epoch);
+    current->SystemWatermark = std::min(current->SystemWatermark, other->SystemWatermark);
+    current->EventWatermark = std::min(current->EventWatermark, other->EventWatermark);
+    current->State = std::min(current->State, other->State);
+    MergeMin(&current->MinTriggerTimestamp, other->MinTriggerTimestamp);
+    InPlaceMergeInflightMetrics(current->InflightMetrics, other->InflightMetrics, inflightMerge, allowPartial);
 }
 
 TStreamTraverseDataPtr MergeStreamTraverseData(
@@ -222,14 +283,11 @@ TStreamTraverseDataPtr MergeStreamTraverseData(
         mergedStream->InflightMetrics = New<TInflightMetrics>();
     }
 
+    if (mergedStream->ReadyWatermarkUnknown) {
+        mergedStream->ReadyWatermark.reset();
+    }
     for (i64 i = 1; i < std::ssize(streams); ++i) {
-        const auto& stream = streams[i];
-        mergedStream->Epoch = std::min(mergedStream->Epoch, stream->Epoch);
-        mergedStream->SystemWatermark = std::min(mergedStream->SystemWatermark, stream->SystemWatermark);
-        mergedStream->EventWatermark = std::min(mergedStream->EventWatermark, stream->EventWatermark);
-        mergedStream->State = std::min(mergedStream->State, stream->State);
-
-        InPlaceMergeInflightMetrics(mergedStream->InflightMetrics, stream->InflightMetrics, inflightMerge, allowPartial);
+        InPlaceMergeStreamTraverseData(mergedStream, streams[i], inflightMerge, allowPartial);
     }
 
     return mergedStream;
@@ -286,6 +344,8 @@ void TInflightStreamTraverseData::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("min_event_timestamp", &TThis::MinEventTimestamp)
         .Default();
+    registrar.Parameter("min_trigger_timestamp", &TThis::MinTriggerTimestamp)
+        .Default();
     registrar.Parameter("inflight_metrics", &TThis::InflightMetrics)
         .DefaultNew();
 }
@@ -313,12 +373,17 @@ TStreamTraverseDataPtr ApplyInflightTraverseData(
         consumingStream->EventWatermark = std::min(consumingStream->EventWatermark, *inflight->MinEventTimestamp);
     }
 
+    consumingStream->MinTriggerTimestamp = inflight->MinTriggerTimestamp;
+    consumingStream->ReadyWatermark.reset();
+    consumingStream->ReadyWatermarkUnknown = false;
+
     InPlaceMergeInflightMetrics(consumingStream->InflightMetrics, inflight->InflightMetrics, EInflightMerge::Sum, /*allowPartial*/ true);
     return consumingStream;
 }
 
 TInflightStreamTraverseDataPtr MergeInflightTraverseData(
-    const std::vector<TInflightStreamTraverseDataPtr>& inflights)
+    const std::vector<TInflightStreamTraverseDataPtr>& inflights,
+    bool allowPartial)
 {
     if (inflights.empty()) {
         return New<TInflightStreamTraverseData>();
@@ -346,7 +411,7 @@ TInflightStreamTraverseDataPtr MergeInflightTraverseData(
             }
         }
 
-        InPlaceMergeInflightMetrics(merged->InflightMetrics, part->InflightMetrics, EInflightMerge::Sum);
+        InPlaceMergeInflightMetrics(merged->InflightMetrics, part->InflightMetrics, EInflightMerge::Sum, allowPartial);
     }
 
     return merged;
@@ -439,7 +504,10 @@ TFromPartitionTraverseDataPtr MakeCompletedPartitionTraverseData(
     traverseData->Node->ReportTime = timestamp;
 
     for (const auto& streamId : spec->AllStreamIds) {
-        traverseData->Node->Streams[streamId] = MakeCompletedStreamTraverseData(epoch, timestamp);
+        traverseData->Node->Streams[streamId] = MakeCompletedStreamTraverseData(
+            epoch,
+            /*systemWatermark*/ timestamp,
+            /*eventWatermark*/ timestamp);
     }
 
     return traverseData;
@@ -507,25 +575,6 @@ void ValidateComputationInflights(
     }
 }
 
-void ValidateFromPartitionTraverseData(
-    const TFromPartitionTraverseDataPtr& traverseData,
-    const TComputationSpecPtr& /*spec*/,
-    const TExtendedComputationSpecPtr& extendedSpec)
-{
-    for (const auto& streamId : extendedSpec->AllStreamIds) {
-        if (!traverseData->Node->Streams.contains(streamId)) {
-            THROW_ERROR_EXCEPTION("Node traverse data does not contain stream %Qv",
-                streamId);
-        }
-    }
-    for (const auto& streamId : GetKeys(traverseData->Node->Streams)) {
-        if (!extendedSpec->AllStreamIds.contains(streamId)) {
-            THROW_ERROR_EXCEPTION("Node traverse data contains unknown stream %Qv",
-                streamId);
-        }
-    }
-}
-
 void ValidateToPartitionTraverseData(
     const TToPartitionTraverseDataPtr& traverseData,
     const TComputationSpecPtr& spec,
@@ -572,6 +621,63 @@ void TPipelineTraverseData::Register(TRegistrar registrar)
 
     registrar.Parameter("input_system_watermark", &TThis::InputSystemWatermark)
         .Default(ZeroSystemTimestamp);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+std::optional<TSystemTimestamp> GetSourceIdleTimestamp(
+    TSystemTimestamp reportTime,
+    std::optional<TDuration> idleDuration,
+    std::optional<TSystemTimestamp> lastIdleTimestamp,
+    const TWatermarkGeneratorSpecPtr& generator,
+    bool relaxed)
+{
+    if (!idleDuration || !generator->IdlePartitions) {
+        return reportTime;
+    }
+
+    THROW_ERROR_EXCEPTION_UNLESS(lastIdleTimestamp, "LastIdleTimestamp must not be nullopt if IdleDuration is set");
+
+    if (!relaxed && *idleDuration < generator->IdlePartitions->Duration) {
+        return std::nullopt;
+    }
+    return std::min(reportTime, *lastIdleTimestamp);
+}
+
+std::optional<TSystemTimestamp> GetPartitionLastIdleTimestamp(
+    const TNodeTraverseDataPtr& traverseData,
+    const TComputationSpecPtr& spec,
+    const TStreamId& sourceStreamId,
+    bool relaxed)
+{
+    const auto& watermarkSpec = spec->WatermarkStrategy->WatermarkGenerator;
+
+    // 1) all streams should have zero inflight.
+    // 2) Input streams should be completed.
+    // 3) Source streams should have zero inflight for some time.
+    for (const auto& [streamId, stream] : traverseData->Streams) {
+        if (spec->SourceStreams.contains(streamId) && streamId != sourceStreamId) {
+            continue;
+        }
+        if (stream->InflightMetrics->Count != 0) {
+            return std::nullopt;
+        }
+    }
+
+    for (const auto& streamId : spec->InputStreamIds) {
+        auto stream = GetOrCrash(traverseData->Streams, streamId);
+        if (stream->State != EStreamState::Completed) {
+            return std::nullopt;
+        }
+    }
+
+    const auto& metrics = GetOrCrash(traverseData->Streams, sourceStreamId)->InflightMetrics;
+    return GetSourceIdleTimestamp(
+        traverseData->ReportTime,
+        metrics->IdleDuration,
+        metrics->LastIdleTimestamp,
+        watermarkSpec,
+        relaxed);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

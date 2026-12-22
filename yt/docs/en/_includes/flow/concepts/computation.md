@@ -16,11 +16,13 @@ This mode handles arbitrary transformations of input data. The processing result
 
 ### TSwiftMapComputation {#tswiftmapcomputation}
 
-This mode implements a deterministic Map without materializing results in {{product-name}}. It doesn’t support timers, [Source](../../../flow/concepts/glossary.md#source), or Sink. The process function must be strictly deterministic — the system recomputes the result if needed. Use `TProcessFunctionSwiftMapComputation` for user logic and [TSwiftPassthroughComputation](#passthrough) for passthrough.
+This mode implements a deterministic Map without materializing results in {{product-name}}. It doesn’t support [Source](../../../flow/concepts/glossary.md#source) or Sink. [Timer handlers](../../../flow/concepts/timers.md#limitations) can update state but cannot emit output messages. The process function must be strictly deterministic — the system recomputes the result if needed. Use `TProcessFunctionSwiftMapComputation` for user logic and [TSwiftPassthroughComputation](#passthrough) for passthrough.
 
 ### TSwiftOrderedSourceComputation {#tswiftorderedsourcecomputation}
 
 This mode reads data from external sources. It requires that the data stream from each instance is ordered. It supports `WatermarkStrategy` to estimate [watermarks](../../../flow/concepts/glossary.md#timestamps-and-watermarks). Use `TProcessFunctionSourceComputation` for user logic and [TSwiftPassthroughOrderedSourceComputation](#passthrough) for passthrough.
+
+A variant of this mode, [TSwiftStableBatchSourceComputation](../../../flow/concepts/swift.md#swift-stable-batch-source), passes the process function each read from the source whole and replays the same reads after a restart, so the function can pre-aggregate the messages of hot keys.
 
 ### TTransformOrderedSourceComputation {#ttransformorderedsourcecomputation}
 

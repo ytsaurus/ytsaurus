@@ -4,13 +4,13 @@
 #include "config.h"
 #include "dynamic_config_manager.h"
 
-#include <yt/yt/server/lib/rpc_proxy/access_checker.h>
-#include <yt/yt/server/lib/rpc_proxy/proxy_coordinator.h>
-#include <yt/yt/server/lib/rpc_proxy/private.h>
+#include <yt/yt/server/lib/api_service/access_checker.h>
+#include <yt/yt/server/lib/api_service/proxy_coordinator.h>
+#include <yt/yt/server/lib/api_service/private.h>
 
 #include <yt/yt/ytlib/security_client/permission_cache.h>
 
-#include <library/cpp/yt/threading/atomic_object.h>
+#include <library/cpp/yt/system/atomic_object.h>
 
 namespace NYT::NRpcProxy {
 
@@ -87,7 +87,7 @@ private:
 
     std::atomic<bool> Enabled_;
 
-    NThreading::TAtomicObject<std::optional<std::string>> ProxyRole_;
+    TAtomicObject<std::optional<std::string>> ProxyRole_;
 
     void OnDynamicConfigChanged(
         const TProxyDynamicConfigPtr& /*oldConfig*/,

@@ -8,6 +8,7 @@
 #include "compression_dictionary_manager.h"
 #include "distributed_throttler_manager.h"
 #include "error_manager.h"
+#include "global_stores_update_throttler.h"
 #include "hedging_manager_registry.h"
 #include "hint_manager.h"
 #include "hunk_chunk_sweeper.h"
@@ -165,15 +166,17 @@ public:
 
         TableDynamicConfigManager_ = New<TTableDynamicConfigManager>(this);
 
+        QueryPoolWeightProvider_ = CreateCachingCypressPoolWeightProvider(
+            GetConfig()->QueryAgent->PoolWeightCache,
+            GetClient(),
+            GetControlInvoker(),
+            Logger());
+
         QueryThreadPool_ = CreateTwoLevelFairShareThreadPool(
             GetConfig()->QueryAgent->QueryThreadPoolSize,
             QueryThreadPoolName,
             {
-                .PoolWeightProvider=CreateCachingCypressPoolWeightProvider(
-                    GetConfig()->QueryAgent->PoolWeightCache,
-                    GetClient(),
-                    GetControlInvoker(),
-                    Logger())
+                .PoolWeightProvider = QueryPoolWeightProvider_,
             });
 
         PullRowsThreadPool_ = CreateFairShareThreadPool(
@@ -260,6 +263,11 @@ public:
 
         CompactionHintFetchThrottlers_ = New<TCompactionHintFetchThrottlers>(
             GetTabletNodeDynamicConfig()->StoreCompactor->CompactionHintFetchers);
+
+        GlobalStoresUpdateThrottler_ = New<TGlobalStoresUpdateThrottler>(
+            GetTabletNodeDynamicConfig()->GlobalStoresUpdateThrottler,
+            GetConnection(),
+            TabletNodeProfiler().WithPrefix("/global_stores_update_throttler"));
 
         auto selfAddress = NNet::BuildServiceAddress(GetLocalHostName(), GetConfig()->RpcPort);
         DistributedThrottlerManager_ = CreateDistributedThrottlerManager(
@@ -562,6 +570,11 @@ public:
         return CompactionHintFetchThrottlers_;
     }
 
+    const TGlobalStoresUpdateThrottlerPtr& GetGlobalStoresUpdateThrottler() const override
+    {
+        return GlobalStoresUpdateThrottler_;
+    }
+
     const IDistributedThrottlerManagerPtr& GetDistributedThrottlerManager() const override
     {
         return DistributedThrottlerManager_;
@@ -659,12 +672,14 @@ private:
 
     TActionQueuePtr TabletStatisticsActionQueue_;
 
+    NApi::NNative::ICypressPoolWeightProviderPtr QueryPoolWeightProvider_;
     ITwoLevelFairShareThreadPoolPtr QueryThreadPool_;
     IFairShareThreadPoolPtr PullRowsThreadPool_;
 
     TEnumIndexedArray<ETabletNodeThrottlerKind, IReconfigurableThroughputThrottlerPtr> LegacyRawThrottlers_;
     TEnumIndexedArray<ETabletNodeThrottlerKind, IThroughputThrottlerPtr> Throttlers_;
     TCompactionHintFetchThrottlersPtr CompactionHintFetchThrottlers_;
+    TGlobalStoresUpdateThrottlerPtr GlobalStoresUpdateThrottler_;
     IDistributedThrottlerManagerPtr DistributedThrottlerManager_;
     IMediumThrottlerManagerFactoryPtr MediumThrottlerManagerFactory_;
 
@@ -714,6 +729,8 @@ private:
         CompactionHintFetchThrottlers_->Reconfigure(
             tabletNodeConfig->StoreCompactor->CompactionHintFetchers);
 
+        GlobalStoresUpdateThrottler_->Reconfigure(tabletNodeConfig->GlobalStoresUpdateThrottler);
+
         TableReplicatorThreadPool_->SetThreadCount(
             tabletNodeConfig->TabletManager->ReplicatorThreadPoolSize.value_or(
                 GetConfig()->TabletNode->TabletManager->ReplicatorThreadPoolSize));
@@ -742,6 +759,16 @@ private:
         ClientCache_->Reconfigure(newConfig->TabletNode->ClientCache);
 
         NTesting::SetCurrentReignOverride(newConfig->TabletNode->Testing.ReignOverride);
+
+        NBus::NTcp::TDispatcher::Get()->GetXferPoller()->SetWorkerPool(
+            tabletNodeConfig->UseQueryPoolForBusXfer
+                ? QueryThreadPool_
+                : nullptr);
+
+        NRpc::TDispatcher::Get()->SetWorkerPool(
+            tabletNodeConfig->UseQueryPoolForRpc
+                ? QueryThreadPool_
+                : nullptr);
 
         TabletNodeConfigChanged_.Fire(
             oldConfig->TabletNode,
@@ -784,6 +811,10 @@ private:
                 GetConfig()->QueryAgent->PullRowsThreadPoolSize);
             PullRowsThreadPool_->SetThreadCount(
                 bundleConfig->CpuLimits->PullRowsThreadPoolSize.value_or(fallbackPullRowsThreadCount));
+        }
+
+        {
+            QueryPoolWeightProvider_->SetOverrides(bundleConfig->FairSharePoolWeights);
         }
     }
 

@@ -17,6 +17,18 @@ namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TDynamicFileProviderContextPtr BuildDynamicFileProviderContext(
+    const TDynamicResourceSpecPtr& dynamicSpec,
+    const TFileProviderId& fileProviderId)
+{
+    auto context = New<TDynamicFileProviderContext>();
+    context->DynamicFileProviderSpec = GetOrDefault(
+        dynamicSpec->FileProviders,
+        fileProviderId,
+        New<TDynamicFileProviderSpec>());
+    return context;
+}
+
 std::string GetFileProviderIdentityDigest(
     const TResourceId& resourceId,
     const TFileProviderId& providerId,
@@ -123,7 +135,15 @@ const TMaterializedFileProviderPtr& TMaterializedFileProviderSnapshot::GetOnlyFi
 ////////////////////////////////////////////////////////////////////////////////
 
 TResourceBase::TResourceBase(TResourceContextPtr context, TDynamicResourceContextPtr dynamicContext)
-    : Context_(context)
+    : DestroyedPromise_(NewPromise<void>())
+    , DestroyedGuard_(BIND([promise = DestroyedPromise_] {
+        promise.Set();
+    }))
+    , CancelableContext_(New<TCancelableContext>())
+    , Context_(context)
+    , BackgroundInvoker_(context->Invoker
+            ? GetCancelableContext()->CreateInvoker(context->Invoker)
+            : nullptr)
     , DynamicContext_(dynamicContext)
     , Parameters_(TRegistry::Get()->ParseResourceParameters(context->ResourceSpec))
     , DynamicParameters_(TRegistry::Get()->ParseResourceDynamicParameters(context->ResourceSpec, dynamicContext->DynamicResourceSpec))
@@ -139,29 +159,26 @@ TResourceBase::TResourceBase(TResourceContextPtr context, TDynamicResourceContex
             .WithTag("Component", "FileProvider")
             .WithTag("FileProvider", name);
 
-        auto dynamicProviderContext = New<TDynamicFileProviderContext>();
-        dynamicProviderContext->DynamicFileProviderSpec = GetOrDefault(
-            dynamicContext->DynamicResourceSpec->FileProviders,
-            name,
-            New<TDynamicFileProviderSpec>());
+        auto dynamicProviderContext = BuildDynamicFileProviderContext(dynamicContext->DynamicResourceSpec, name);
         EmplaceOrCrash(
             FileProviders_,
             name,
             TRegistry::Get()->CreateFileProvider(providerContext, dynamicProviderContext));
     }
-
     SubscribeReconfigured(BIND([this] (const TDynamicResourceContextPtr& dynamicContext) {
         DynamicContext_ = dynamicContext;
-        DynamicParameters_ = TRegistry::Get()->ParseResourceDynamicParameters(Context_->ResourceSpec, dynamicContext->DynamicResourceSpec);
-        for (const auto& [name, provider] : FileProviders_) {
-            auto dynamicProviderContext = New<TDynamicFileProviderContext>();
-            dynamicProviderContext->DynamicFileProviderSpec = GetOrDefault(
-                dynamicContext->DynamicResourceSpec->FileProviders,
-                name,
-                New<TDynamicFileProviderSpec>());
-            provider->Reconfigure(dynamicProviderContext);
+        DynamicParameters_ = TRegistry::Get()->ParseResourceDynamicParameters(
+            Context_->ResourceSpec,
+            dynamicContext->DynamicResourceSpec);
+        for (const auto& [fileProviderId, provider] : FileProviders_) {
+            provider->Reconfigure(BuildDynamicFileProviderContext(dynamicContext->DynamicResourceSpec, fileProviderId));
         }
     }));
+}
+
+TResourceBase::~TResourceBase()
+{
+    Stop();
 }
 
 TFuture<TMaterializedFileProviderPtr> TResourceBase::MaterializeFileProvider(
@@ -334,14 +351,21 @@ NYTree::TYsonStructPtr TResourceBase::GetParametersBase() const
     return Parameters_;
 }
 
-TFuture<void> TResourceBase::Load(const THashMap<TResourceId, IResourcePtr>& /*dependencies*/)
+const IInvokerPtr& TResourceBase::GetBackgroundInvoker() const
 {
-    return OKFuture;
+    return BackgroundInvoker_;
 }
 
-void TResourceBase::Reconfigure(const TDynamicResourceContextPtr& dynamicContext)
+TFuture<void> TResourceBase::Load(const THashMap<TResourceId, IResourcePtr>& /*dependencies*/)
 {
-    TReconfigurable<TDynamicResourceContext>::Reconfigure(dynamicContext);
+    return GetCancelableContext()->IsCanceled()
+        ? MakeFuture<void>(GetCancelableContext()->GetCancelationError())
+        : OKFuture;
+}
+
+void TResourceBase::OnReconfigureFail(const TError& error)
+{
+    Stop(error);
 }
 
 TResourceRevisionState TResourceBase::GetRevisionState() const
@@ -370,7 +394,27 @@ void TResourceBase::FeedStatus(i64 morePushedToQueue, i64 moreFetchedFromQueue)
         YT_TLOG_WARNING("Resource manager is not available, skipping FeedStatus");
         return;
     }
-    resourceManager->FeedStatus(Context_->ResourceId, morePushedToQueue, moreFetchedFromQueue);
+    resourceManager->FeedStatus(Context_->ResourceInstanceId, morePushedToQueue, moreFetchedFromQueue);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TResourceStatus TResourceBase::GetStatus() const
+{
+    if (CancelableContext_->IsCanceled()) {
+        return {.Error = CancelableContext_->GetCancelationError()};
+    }
+    return {.RevisionState = GetRevisionState()};
+}
+
+const TCancelableContextPtr& TResourceBase::GetCancelableContext() const
+{
+    return CancelableContext_;
+}
+
+TFuture<void> TResourceBase::GetDestroyedFuture() const
+{
+    return DestroyedPromise_.ToFuture().ToUncancelable();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

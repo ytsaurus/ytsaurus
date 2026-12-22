@@ -224,7 +224,7 @@ class TestChaosClockRpcProxy(ChaosClockBase):
         proxies = ls("//sys/rpc_proxies")
 
         def _check_config():
-            orchid_path = "orchid/dynamic_config_manager/effective_config/cluster_connection/clock_manager/clock_cluster_tag"
+            orchid_path = "orchid/cluster_connection/clock_manager/clock_cluster_tag"
             for proxy in proxies:
                 path = "//sys/rpc_proxies/{0}/{1}".format(proxy, orchid_path)
                 if not exists(path) or get(path) != clock_cluster_tag:

@@ -107,6 +107,7 @@ private:
         descriptors->push_back(EInternedAttributeKey::LeaseCellIds);
         descriptors->push_back(EInternedAttributeKey::SuccessorTransactionLeaseCount);
         descriptors->push_back(EInternedAttributeKey::LeasesState);
+        descriptors->push_back(EInternedAttributeKey::InitiatorId);
     }
 
     bool GetBuiltinAttribute(TInternedAttributeKey key, IYsonConsumer* consumer) override
@@ -221,6 +222,11 @@ private:
                     .Value(transaction->ExportedObjects().size());
                 return true;
 
+            case EInternedAttributeKey::InitiatorId:
+                BuildYsonFluently(consumer)
+                    .Value(transaction->GetInitiatorId());
+                return true;
+
             default:
                 break;
         }
@@ -246,7 +252,9 @@ private:
                     ->GetSecurityManager()
                     ->GetSubjectByNameOrAliasOrThrow(ConvertTo<std::string>(value), /*activeLifeStageOnly*/ true);
                 // There are Owner->AsUser() casts in CommitTransaction() and AbortTransaction(), see YT-29619.
-                THROW_ERROR_EXCEPTION_UNLESS(subject->IsUser(), "Transaction owner must be a user");
+                THROW_ERROR_EXCEPTION_UNLESS(subject->IsUser(),
+                    "Subject %Qv cannot own a transaction since it is not a user",
+                    subject->GetName());
                 break;
             }
 

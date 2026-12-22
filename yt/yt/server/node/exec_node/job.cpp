@@ -7,6 +7,7 @@
 #include "controller_agent_connector.h"
 #include "gpu_manager.h"
 #include "job_controller.h"
+#include "job_environment.h"
 #include "job_fs_secretary.h"
 #include "job_gpu_checker.h"
 #include "job_input_cache.h"
@@ -28,6 +29,7 @@
 #include <yt/yt/server/node/job_agent/job_resource_manager.h>
 
 #include <yt/yt/server/lib/controller_agent/helpers.h>
+#include <yt/yt/server/lib/controller_agent/job_statistics_wire.h>
 #include <yt/yt/server/lib/controller_agent/statistics.h>
 
 #include <yt/yt/server/lib/io/io_tracker.h>
@@ -74,8 +76,6 @@
 
 #include <yt/yt/ytlib/security_client/public.h>
 
-#include <yt/yt/ytlib/node_tracker_client/node_directory_builder.h>
-
 #include <yt/yt/library/containers/public.h>
 
 #include <yt/yt/client/node_tracker_client/node_directory.h>
@@ -101,6 +101,7 @@
 
 #include <yt/yt/core/net/address.h>
 
+#include <yt/yt/core/misc/pattern_formatter.h>
 #include <yt/yt/core/misc/statistics.h>
 
 #include <yt/yt/core/rpc/dispatcher.h>
@@ -125,6 +126,10 @@
 #include <library/cpp/yt/error/error_helpers.h>
 
 #include <library/cpp/yt/system/handle_eintr.h>
+
+#include <library/cpp/iterator/concatenate.h>
+
+#include <limits>
 
 namespace NYT::NExecNode {
 
@@ -198,6 +203,9 @@ static const std::string GpuRdmaTxBytesSensorName = "gpu/rdma/tx_bytes";
 static const std::string GpuTensorActivitySensorName = "gpu/tensor_activity";
 static const std::string GpuDramActivitySensorName = "gpu/dram_activity";
 static const std::string GpuSlowdownSensorName = "gpu/slowdown";
+
+// Matches HOST_NAME_MAX on Linux.
+constexpr int MaxHostNameLength = 64;
 
 const THashMap<std::string, TUserJobSensorPtr>& GetSupportedGpuMonitoringSensors()
 {
@@ -507,21 +515,24 @@ void TJob::Start() noexcept
         return;
     }
 
-    if (auto slot = GetUserSlot()) {
-        try {
-            slot->ValidateEnabled();
-        } catch (const std::exception& ex) {
-            static constexpr auto Message = "Cannot start job"_sb;
-            YT_TLOG_WARNING(Message)
-                .With("AbortReason", EAbortReason::UserSlotDisabled)
-                .With(ex);
-            auto error = TError(Message)
-                .With("abort_reason", EAbortReason::UserSlotDisabled)
-                .With(ex);
-            Abort(std::move(error));
-            return;
-        }
+    auto slot = GetUserSlot();
+    YT_VERIFY(slot);
+
+    try {
+        slot->ValidateEnabled();
+    } catch (const std::exception& ex) {
+        static constexpr auto Message = "Cannot start job"_sb;
+        YT_TLOG_WARNING(Message)
+            .With("AbortReason", EAbortReason::UserSlotDisabled)
+            .With(ex);
+        auto error = TError(Message)
+            .With("abort_reason", EAbortReason::UserSlotDisabled)
+            .With(ex);
+        Abort(std::move(error));
+        return;
     }
+
+    slot->Prepare();
 
     YT_VERIFY(!std::exchange(Started_, true));
 
@@ -659,8 +670,8 @@ void TJob::PrepareArtifact(
                     .With("CompressedDataSize", artifact.Key.GetCompressedDataSize());
 
                 const auto& artifactCache = Bootstrap_->GetArtifactCache();
-                auto downloadOptions = MakeArtifactDownloadOptions();
-                auto producer = artifactCache->MakeArtifactDownloadProducer(artifact.Key, downloadOptions);
+                auto downloadContext = MakeArtifactDownloadContext();
+                auto producer = artifactCache->MakeArtifactDownloadProducer(artifact.Key, downloadContext);
 
                 auto bypassCpuStartTime = GetCpuInstant();
                 ArtifactPrepareFutures_.push_back(
@@ -947,9 +958,9 @@ void TJob::OnJobFinalized()
 
     FinishTime_ = TInstant::Now();
     // Copy info from traffic meter to statistics.
-    auto statistics = ConvertTo<TStatistics>(StatisticsYson_);
+    auto statistics = ConvertTo<TStatistics>(StatisticsWithoutDataYson_);
     FillTrafficStatistics("exec_agent"_L, statistics, TrafficMeter_);
-    StatisticsYson_ = ConvertToYsonString(statistics);
+    UpdateStatisticsYson(std::move(statistics));
 
     // NB(eshcherbin): We need to destroy this producer, otherwise it will continue
     // to send metrics for some time after the job is finished.
@@ -1311,7 +1322,10 @@ void TJob::SetResourceUsage(const NClusterNode::TJobResources& newUsage)
 {
     YT_ASSERT_THREAD_AFFINITY(JobThread);
 
-    if (JobPhase_.load() == EJobPhase::Running) {
+    auto phase = JobPhase_.load();
+    bool accountTmpfsDuringPreparation = UserJobSpec_ && UserJobSpec_->enable_adaptive_tmpfs_memory_reserve() &&
+        (phase == EJobPhase::PreparingArtifacts || phase == EJobPhase::PreparingJob);
+    if (phase == EJobPhase::Running || accountTmpfsDuringPreparation) {
         ResourceHolder_->SetBaseResourceUsage(newUsage);
     }
 }
@@ -1415,11 +1429,48 @@ const TArtifactStatistics& TJob::GetArtifactStatistics() const
     return ArtifactStatistics_;
 }
 
+bool TJob::HasJobProxyStatistics() const
+{
+    YT_ASSERT_THREAD_AFFINITY(JobThread);
+
+    return HasJobProxyStatistics_;
+}
+
 TYsonString TJob::GetStatistics() const
 {
     YT_ASSERT_THREAD_AFFINITY(JobThread);
 
     return StatisticsYson_;
+}
+
+TYsonString TJob::GetStatisticsForHeartbeat(EJobStatisticsWireFlags wireFlags) const
+{
+    YT_ASSERT_THREAD_AFFINITY(JobThread);
+
+    auto omitDataStatisticsFromYson = Any(wireFlags & EJobStatisticsWireFlags::OmitDataStatistics);
+    const auto& statistics = omitDataStatisticsFromYson ? StatisticsWithoutDataYson_ : StatisticsYson_;
+    if (None(wireFlags & EJobStatisticsWireFlags::Compact) || !statistics) {
+        return statistics;
+    }
+    auto& compactStatistics = omitDataStatisticsFromYson ? CompactStatisticsWithoutDataYson_ : CompactStatisticsYson_;
+    if (!compactStatistics) {
+        compactStatistics = SerializeCompactStatistics(ConvertTo<TStatistics>(statistics));
+    }
+    return compactStatistics;
+}
+
+void TJob::FillStatisticsForHeartbeat(
+    TNonNullPtr<NControllerAgent::NProto::TJobStatus> status,
+    EJobStatisticsWireFlags wireFlags) const
+{
+    YT_ASSERT_THREAD_AFFINITY(JobThread);
+
+    EncodeJobStatisticsForHeartbeat(
+        status,
+        GetStatisticsForHeartbeat(wireFlags),
+        wireFlags,
+        HasInputDataStatisticsInFullYson_,
+        FullYsonOutputTableCount_);
 }
 
 TDataStatistics TJob::GetTotalInputDataStatistics() const
@@ -1450,11 +1501,33 @@ void TJob::ResetStatisticsLastSendTime()
     StatisticsLastSendTime_ = TInstant::Now();
 }
 
-void TJob::SetStatistics(const TYsonString& statisticsYson)
+void TJob::SetStatistics(
+    const TYsonString& statisticsYson,
+    TDataStatistics inputDataStatistics,
+    std::vector<TDataStatistics> outputDataStatistics)
 {
     YT_ASSERT_THREAD_AFFINITY(JobThread);
 
-    if (JobPhase_.load() != EJobPhase::Running && JobPhase_.load() != EJobPhase::FinalizingJobProxy) {
+    auto phase = JobPhase_.load();
+    bool accountTmpfsDuringPreparation = UserJobSpec_ && UserJobSpec_->enable_adaptive_tmpfs_memory_reserve() &&
+        (phase == EJobPhase::PreparingArtifacts || phase == EJobPhase::PreparingJob);
+    if (phase != EJobPhase::Running && phase != EJobPhase::FinalizingJobProxy && !accountTmpfsDuringPreparation) {
+        // A final result can arrive while cleanup waits for job proxy.
+        // Keep its data counters with the statistics enriched before cleanup.
+        TotalInputDataStatistics_ = std::move(inputDataStatistics);
+        OutputDataStatistics_ = std::move(outputDataStatistics);
+        if (HasJobProxyStatistics_) {
+            auto previousFullYsonOutputTableCount = FullYsonOutputTableCount_;
+            FullYsonOutputTableCount_ = std::min<int>(
+                StatisticsOutputTableCountLimit_.value_or(std::numeric_limits<int>::max()),
+                OutputDataStatistics_.size());
+            if (HasInputDataStatisticsInFullYson_ ||
+                previousFullYsonOutputTableCount > 0 ||
+                FullYsonOutputTableCount_ > 0)
+            {
+                UpdateStatisticsYson(ConvertTo<TStatistics>(StatisticsWithoutDataYson_));
+            }
+        }
         return;
     }
 
@@ -1475,9 +1548,40 @@ void TJob::SetStatistics(const TYsonString& statisticsYson)
 
     UpdateIOStatistics(statistics);
 
-    StatisticsYson_ = ConvertToYsonString(statistics);
+    TotalInputDataStatistics_ = std::move(inputDataStatistics);
+    OutputDataStatistics_ = std::move(outputDataStatistics);
+    HasInputDataStatisticsInFullYson_ = HasInput();
+    FullYsonOutputTableCount_ = std::min<int>(
+        StatisticsOutputTableCountLimit_.value_or(std::numeric_limits<int>::max()),
+        OutputDataStatistics_.size());
+    UpdateStatisticsYson(std::move(statistics));
+    HasJobProxyStatistics_ = true;
 
     UpdateUserJobMonitoring();
+}
+
+bool TJob::HasInput() const
+{
+    YT_ASSERT_THREAD_AFFINITY_ANY();
+
+    return !HasUserJobSpec() ||
+        (Type_ != EJobType::Vanilla && !UserJobSpec_->is_secondary_distributed());
+}
+
+void TJob::UpdateStatisticsYson(TStatistics statisticsWithoutData)
+{
+    YT_ASSERT_THREAD_AFFINITY(JobThread);
+
+    CompactStatisticsYson_ = {};
+    CompactStatisticsWithoutDataYson_ = {};
+    StatisticsWithoutDataYson_ = ConvertToYsonString(statisticsWithoutData);
+    AddJobDataStatistics(
+        GetPtr(statisticsWithoutData),
+        TotalInputDataStatistics_,
+        OutputDataStatistics_,
+        HasInputDataStatisticsInFullYson_,
+        FullYsonOutputTableCount_);
+    StatisticsYson_ = ConvertToYsonString(statisticsWithoutData);
 }
 
 void TJob::UpdateUserJobMonitoring()
@@ -1490,20 +1594,6 @@ void TJob::UpdateUserJobMonitoring()
     CollectSensorsFromStatistics(&userJobSensors);
     CollectSensorsFromGpuAndRdmaDeviceInfo(&userJobSensors);
     UserJobSensorProducer_->Update(std::move(userJobSensors));
-}
-
-void TJob::SetTotalInputDataStatistics(TDataStatistics datastatistics)
-{
-    YT_ASSERT_THREAD_AFFINITY(JobThread);
-
-    TotalInputDataStatistics_ = std::move(datastatistics);
-}
-
-void TJob::SetOutputDataStatistics(std::vector<TDataStatistics> dataStatistics)
-{
-    YT_ASSERT_THREAD_AFFINITY(JobThread);
-
-    OutputDataStatistics_ = std::move(dataStatistics);
 }
 
 TBriefJobInfo TJob::GetBriefInfo() const
@@ -1968,6 +2058,11 @@ void TJob::Fail(TError error)
 void TJob::DoFail(TError error)
 {
     YT_ASSERT_THREAD_AFFINITY(JobThread);
+
+    if (std::exchange(FailRequested_, true)) {
+        YT_TLOG_DEBUG("Repeating job failure request; ignored");
+        return;
+    }
 
     if (JobPhase_.load() != EJobPhase::Running) {
         error = TError("Failing job that is not running").With(std::move(error));
@@ -2535,16 +2630,6 @@ void TJob::PrepareWorkspace()
         BuildVirtualSandbox();
     }
 
-    // Collect already prepared reusable volumes for linking.
-    std::vector<TVolumeResultPtr> reusedNonRootVolumes;
-    {
-        const auto& nonRootVolumes = FSSecretary_->GetNonRootVolumes();
-        reusedNonRootVolumes.reserve(size(nonRootVolumes));
-        for (const auto& [_, volumeResult] : nonRootVolumes) {
-            reusedNonRootVolumes.push_back(volumeResult);
-        }
-    }
-
     TJobWorkspaceBuildingContext context{
         .Logger = Logger,
         .UserSandboxOptions = BuildUserSandboxOptions(),
@@ -2552,13 +2637,12 @@ void TJob::PrepareWorkspace()
         .Job = MakeStrong(this),
         .CommandUser = CommonConfig_->SetupCommandUser,
 
-        .ArtifactDownloadOptions = MakeArtifactDownloadOptions(),
+        .ArtifactDownloadContext = MakeArtifactDownloadContext(),
 
         .FSSecretary = FSSecretary_,
         .Binds = binds,
         .SetupCommands = GetSetupCommands(),
         .DockerAuth = BuildDockerAuthConfig(),
-        .ReusedNonRootVolumes = std::move(reusedNonRootVolumes),
 
         .NeedGpu = NeedGpu(),
         .GpuCheckOptions = NeedsGpuCheck()
@@ -2569,9 +2653,6 @@ void TJob::PrepareWorkspace()
     auto workspaceBuilder = GetUserSlot()->CreateJobWorkspaceBuilder(
         Invoker_,
         std::move(context));
-
-    workspaceBuilder->SubscribeUpdateArtifactStatistics(
-        BIND_NO_PROPAGATE(&TJob::UpdateArtifactStatistics, MakeWeak(this)));
 
     // TODO(pogorelov): Refactor it. Phase should be changed in callback, not in signal handler.
     // We intentionally subscribe here without Via(Invoker_) to prevent data race.
@@ -2628,9 +2709,6 @@ void TJob::OnWorkspacePreparationFinished(TJobWorkspaceBuilderPtr workspaceBuild
         .With(error);
 
     auto result = workspaceBuilder->ExtractResult();
-    FSSecretary_->SetRootVolume(std::move(result.RootVolume));
-    FSSecretary_->SetNonRootVolumes(std::move(result.PreparedNonRootVolumes));
-    FSSecretary_->SetGpuCheckVolume(std::move(result.GpuCheckVolume));
     // Workspace builder may add or replace docker image.
     FSSecretary_->SetDockerImage(std::move(result.DockerImage));
     FSSecretary_->SetDockerImageId(std::move(result.DockerImageId));
@@ -2831,6 +2909,8 @@ std::vector<TGpuSlotPtr> TJob::GetGpuSlots() const
 
 void TJob::OnJobProxyFinished(const TError& error)
 {
+    // NB(dann239): If preparation was canceled, this might be called before the job proxy actually exits.
+
     YT_ASSERT_THREAD_AFFINITY(JobThread);
 
     YT_TLOG_INFO("Job proxy finished")
@@ -2885,8 +2965,7 @@ void TJob::OnJobProxyFinished(const TError& error)
                 .Via(Invoker_));
     } else {
         if (!error.IsOK()) {
-            // Synthetic phase transition: if job_proxy exits before reporting a result,
-            // we still need a finishing phase for job removal/cleanup invariants.
+            // NB: A finishing phase is required for job removal/cleanup invariants.
             if (JobPhase_.load() == EJobPhase::Running) {
                 SetJobPhase(EJobPhase::FinalizingJobProxy);
             }
@@ -2954,7 +3033,11 @@ void TJob::Cleanup()
     if (auto delay = JobTestingOptions_->DelayInCleanup) {
         YT_TLOG_DEBUG("Simulate delay in cleanup");
 
-        TDelayedExecutor::WaitForDuration(*delay);
+        WaitFor(AnySet<void>({
+            TDelayedExecutor::MakeDelayed(*delay),
+            Bootstrap_->GetJobController()->GetJobCleanupDelayReleasedFuture(),
+        }))
+            .ThrowOnError();
 
         if (JobPhase_.load() >= EJobPhase::Cleanup) {
             return;
@@ -2971,7 +3054,6 @@ void TJob::Cleanup()
         try {
             WaitFor(StopJobProxy())
                 .ThrowOnError();
-            // TODO(pogorelov): Maybe we should wait until the process is actually stopped?
         } catch (const std::exception& ex) {
             // Errors during cleanup phase do not affect job outcome.
             YT_TLOG_ERROR("Failed to clean processes")
@@ -2992,83 +3074,79 @@ void TJob::Cleanup()
         ResourceHolder_->ReleaseNonSlotResources();
     }
 
-    // Unsubscribe job prior to volume removal.
+    // Removing a volume unregisters its NBD device, so the job can only look it up before removal.
     UnsubscribeJobFromNbdDevices();
 
-    auto removeVolume = [this] (IVolumePtr volume) {
+    auto removeVolume = [this] (IVolumePtr volume, std::optional<std::string> volumeId = std::nullopt) {
         if (volume) {
             auto removeResult = WaitFor(volume->Remove());
             YT_TLOG_ERROR_IF(!removeResult.IsOK(), "Volume remove failed")
+                .With("VolumeId", volumeId)
                 .With("VolumePath", volume->GetPath())
                 .With(removeResult);
         }
     };
 
     {
-        // Unlink reusable non-root volumes so they can be re-linked in the next job.
         // Iterate mounts in reverse order to unlink nested mount points from leaf to root
         // (e.g. "outer/inner" before "outer"), otherwise parent unlink may fail.
         const auto& nonRootVolumes = FSSecretary_->GetNonRootVolumes();
         // TODO(pogorelov): If a volume is mounted at multiple mount paths,
         // deduplication by volume id may violate topological unlink order.
         THashSet<std::string> unlinkedVolumeIds;
-        const auto& jobVolumeMounts = FSSecretary_->GetJobVolumeMounts();
-        for (auto it = jobVolumeMounts.rbegin(); it != jobVolumeMounts.rend(); ++it) {
-            const auto& volumeMount = *it;
-            if (volumeMount->MountPath == TAbsoluteNormalizedPath("/")) {
-                continue;
-            }
+        auto unlinkVolumes = [&] (const std::vector<TVolumeMountPtr>& volumeMounts) {
+            for (auto it = volumeMounts.rbegin(); it != volumeMounts.rend(); ++it) {
+                const auto& volumeMount = *it;
+                if (volumeMount->MountPath == TAbsoluteNormalizedPath("/")) {
+                    continue;
+                }
 
-            if (!unlinkedVolumeIds.insert(volumeMount->VolumeId).second) {
-                continue;
-            }
+                if (!unlinkedVolumeIds.insert(volumeMount->VolumeId).second) {
+                    continue;
+                }
 
-            auto volumeIt = nonRootVolumes.find(volumeMount->VolumeId);
-            if (volumeIt == nonRootVolumes.end()) {
-                continue;
-            }
+                auto volumeIt = nonRootVolumes.find(volumeMount->VolumeId);
+                if (volumeIt == nonRootVolumes.end()) {
+                    continue;
+                }
 
-            const auto& volumeResult = volumeIt->second;
-            auto unlinkResult = WaitFor(volumeResult->Volume->Unlink());
-            YT_TLOG_ERROR_IF(!unlinkResult.IsOK(), "Volume unlink failed")
-                .With("VolumeId", volumeMount->VolumeId)
-                .With("MountPath", volumeMount->MountPath)
-                .With("VolumePath", volumeResult->Volume->GetPath())
-                .With(unlinkResult);
+                const auto& volumeResult = volumeIt->second;
+                auto unlinkResult = WaitFor(volumeResult->Volume->Unlink());
+                YT_TLOG_ERROR_IF(!unlinkResult.IsOK(), "Volume unlink failed")
+                    .With("VolumeId", volumeMount->VolumeId)
+                    .With("MountPath", volumeMount->MountPath)
+                    .With("VolumePath", volumeResult->Volume->GetPath())
+                    .With(unlinkResult);
+            }
+        };
+        unlinkVolumes(FSSecretary_->GetJobVolumeMounts());
+        for (const auto& [_, volumeMounts] : FSSecretary_->GetSidecarsVolumeMounts()) {
+            unlinkVolumes(volumeMounts);
         }
     }
 
     if (const auto& slot = GetUserSlot()) {
         try {
-            THashSet<std::string> preservedVolumePaths;
-            if (const auto& rootVolume = FSSecretary_->GetRootVolume()) {
-                preservedVolumePaths.insert(rootVolume->GetPath());
-            }
-            if (const auto& gpuCheckVolume = FSSecretary_->GetGpuCheckVolume()) {
-                preservedVolumePaths.insert(gpuCheckVolume->GetPath());
-            }
-            for (const auto& [_, volumeResult] : FSSecretary_->GetNonRootVolumes()) {
-                preservedVolumePaths.insert(volumeResult->Volume->GetPath());
-            }
-            YT_TLOG_DEBUG("Clean user imported porto resources")
-                .With("SlotIndex", slot->GetSlotIndex())
-                .With("PreservedVolumePaths", preservedVolumePaths);
-            slot->CleanUserImportedPortoResources(preservedVolumePaths);
+            YT_TLOG_DEBUG("Clean job workspace resources")
+                .With("SlotIndex", slot->GetSlotIndex());
+            slot->CleanJobWorkspaceResources(*FSSecretary_);
         } catch (const std::exception& ex) {
             // Errors during cleanup phase do not affect job outcome.
-            YT_TLOG_ERROR("Failed to clean user imported porto resources")
+            YT_TLOG_ERROR("Failed to clean job workspace resources")
                 .With("SlotIndex", slot->GetSlotIndex())
                 .With(ex);
         }
     }
 
-    // Remove non-reusable non-root volumes prior to root volume.
-    // Reusable volumes are preserved for the next job in the allocation.
+    // Remove unfinished and non-reusable volumes, starting with non-root volumes.
     for (auto& [_, volumeResult] : FSSecretary_->ReleaseNonReusableNonRootVolumes()) {
-        removeVolume(std::move(volumeResult->Volume));
+        removeVolume(std::move(volumeResult->Volume), volumeResult->VolumeId);
     }
 
-    removeVolume(FSSecretary_->ReleaseRootVolumeIfNeeded());
+    for (auto& [_, volumeResult] : FSSecretary_->ReleaseNonReusableRootVolumes()) {
+        removeVolume(std::move(volumeResult->Volume), volumeResult->VolumeId);
+    }
+
     removeVolume(FSSecretary_->ReleaseGpuCheckVolume());
 
     if (const auto& slot = GetUserSlot()) {
@@ -3082,10 +3160,6 @@ void TJob::Cleanup()
                 .With("SlotIndex", slot->GetSlotIndex())
                 .With(ex);
         }
-    }
-
-    if (IsEvicted()) {
-        ResourceHolder_->ReleaseBaseResources();
     }
 
     ResourceHolder_.Reset();
@@ -3153,9 +3227,9 @@ void TJob::UnsubscribeJobFromNbdDevices()
     if (auto nbdServer = Bootstrap_->GetNbdServer()) {
         for (const auto& deviceId : FSSecretary_->ReleaseNbdDeviceIds()) {
             if (auto device = nbdServer->FindDevice(deviceId)) {
-                YT_TLOG_DEBUG("Unsubscribing job from NBD device errors")
-                    .With("DeviceId", deviceId);
                 device->UnsubscribeError(NbdErrorInterrupter_);
+                YT_TLOG_DEBUG("Unsubscribed job from NBD device errors")
+                    .With("DeviceId", deviceId);
             } else {
                 YT_TLOG_DEBUG("Failed to unsubscribe job from NBD device errors; device not found")
                     .With("DeviceId", deviceId);
@@ -3208,6 +3282,52 @@ std::unique_ptr<NNodeTrackerClient::NProto::TNodeDirectory> TJob::PrepareNodeDir
     });
 
     const auto& nodeDirectory = Bootstrap_->GetNodeDirectory();
+    bool filterInputNodeDirectory = CommonConfig_->FilterInputNodeDirectory;
+    auto localNodeId = Bootstrap_->GetNodeId();
+
+    // Remote node ids are resolved by job proxy via remote_input_clusters or master.
+    // COMPAT(pavook): Include hunk chunks only when filterInputNodeDirectory is enabled to preserve legacy validation.
+    auto inputNodeIds = CollectLocalInputNodeIds(
+        jobSpecExt,
+        maybeDataSourceDirectory,
+        /*includeHunkChunks*/ filterInputNodeDirectory);
+
+    bool selfNodeIsNeeded = inputNodeIds.erase(localNodeId) > 0;
+
+    // NB: No need to add these descriptors to the input node directory.
+    THashSet<TNodeId> artifactNodeIds;
+    auto collectArtifact = [&] (const auto& chunkSpecs) {
+        for (const auto& chunkSpec : chunkSpecs) {
+            for (auto replica : GetReplicasFromChunkSpec(chunkSpec)) {
+                if (auto nodeId = replica.GetNodeId(); nodeId != OffshoreNodeId) {
+                    artifactNodeIds.insert(nodeId);
+                }
+            }
+        }
+    };
+
+    auto collectVolume = [&] (const TBaseVolumeParamsPtr& volumeParams) {
+        if (!volumeParams) {
+            return;
+        }
+
+        for (const auto& artifactKey : volumeParams->LayerArtifactKeys.GetAll()) {
+            collectArtifact(artifactKey.chunk_specs());
+        }
+    };
+
+    for (const auto& artifact : FSSecretary_->GetArtifactDescriptors()) {
+        collectArtifact(artifact.Key.chunk_specs());
+    }
+
+    for (const auto& volumeParams : Concatenate(
+        FSSecretary_->GetAllRootVolumeParams(),
+        FSSecretary_->GetNonRootVolumeParams()))
+    {
+        collectVolume(volumeParams);
+    }
+
+    collectVolume(FSSecretary_->GetGpuCheckVolumeParams());
 
     for (int attempt = 1;; ++attempt) {
         if (JobPhase_.load() != EJobPhase::PreparingNodeDirectory) {
@@ -3215,72 +3335,10 @@ std::unique_ptr<NNodeTrackerClient::NProto::TNodeDirectory> TJob::PrepareNodeDir
         }
 
         std::optional<TNodeId> unresolvedNodeId;
-
-        auto validateNodeIds = [&] (
-            const ::google::protobuf::RepeatedPtrField<NChunkClient::NProto::TChunkSpec>& chunkSpecs,
-            const TNodeDirectoryPtr& nodeDirectory,
-            bool isInputTableChunk)
-        {
-            for (const auto& chunkSpec : chunkSpecs) {
-                // Only input table indices refer to the data source directory.
-                // Artifact and layer chunk specs have independent table indices.
-                bool isTableRemote = false;
-                if (isInputTableChunk && maybeDataSourceDirectory) {
-                    auto tableIndex = chunkSpec.table_index();
-                    isTableRemote = !IsLocal(maybeDataSourceDirectory->DataSources()[tableIndex]->GetClusterName());
-                }
-                if (isTableRemote) {
-                    // NB(coteeq): We cannot come to this branch if data source was missing,
-                    // so there is a chance that we will try to resolve remote node ids.
-                    // In this case, there is nothing we can do other than keep retrying.
-                    // Retries will eventually be drained and we will skip such nodes.
-
-                    // Node cannot resolve remote node id.
-                    // JP will either receive descriptors in remote_input_clusters
-                    // or the reader will fetch them from master.
-                    continue;
-                }
-                auto replicas = GetReplicasFromChunkSpec(chunkSpec);
-                for (auto replica : replicas) {
-                    auto nodeId = replica.GetNodeId();
-                    const auto* descriptor = nodeDirectory->FindDescriptor(nodeId);
-                    if (!descriptor) {
-                        unresolvedNodeId = nodeId;
-                        return;
-                    }
-                }
-            }
-        };
-
-        auto validateTableSpecs = [&] (const ::google::protobuf::RepeatedPtrField<TTableInputSpec>& tableSpecs) {
-            for (const auto& tableSpec : tableSpecs) {
-                validateNodeIds(tableSpec.chunk_specs(), nodeDirectory, /*isInputTableChunk*/ true);
-            }
-        };
-
-        validateTableSpecs(jobSpecExt.input_table_specs());
-        validateTableSpecs(jobSpecExt.foreign_input_table_specs());
-
-        // NB: No need to add these descriptors to the input node directory.
-        for (const auto& artifact : FSSecretary_->GetArtifactDescriptors()) {
-            validateNodeIds(artifact.Key.chunk_specs(), nodeDirectory, /*isInputTableChunk*/ false);
-        }
-
-        if (auto rootVolumeParams = FSSecretary_->GetRootVolumeParams(); rootVolumeParams) {
-            for (const auto& artifactKey : rootVolumeParams->LayerArtifactKeys.GetAll()) {
-                validateNodeIds(artifactKey.chunk_specs(), nodeDirectory, /*isInputTableChunk*/ false);
-            }
-        }
-
-        if (auto gpuVolumeParams = FSSecretary_->GetGpuCheckVolumeParams(); gpuVolumeParams) {
-            for (const auto& artifactKey : gpuVolumeParams->LayerArtifactKeys.GetAll()) {
-                validateNodeIds(artifactKey.chunk_specs(), nodeDirectory, /*isInputTableChunk*/ false);
-            }
-        }
-
-        for (const auto& nonRootVolumeParams : FSSecretary_->GetNonRootVolumeParams()) {
-            for (const auto& artifactKey : nonRootVolumeParams->LayerArtifactKeys.GetAll()) {
-                validateNodeIds(artifactKey.chunk_specs(), nodeDirectory, /*isInputTableChunk*/ false);
+        for (auto nodeId : Concatenate(inputNodeIds, artifactNodeIds)) {
+            if (!nodeDirectory->FindDescriptor(nodeId)) {
+                unresolvedNodeId = nodeId;
+                break;
             }
         }
 
@@ -3300,16 +3358,39 @@ std::unique_ptr<NNodeTrackerClient::NProto::TNodeDirectory> TJob::PrepareNodeDir
         TDelayedExecutor::WaitForDuration(CommonConfig_->NodeDirectoryPrepareBackoffTime);
     }
 
-    auto protoNodeDirectory = std::make_unique<NNodeTrackerClient::NProto::TNodeDirectory>();
-    nodeDirectory->DumpTo(protoNodeDirectory.get());
-
     if (JobInputCache_->IsEnabled()) {
         UseJobInputCache_.store(true);
         auto chunkSpecs = GetProxiableChunkSpecs(jobSpecExt, GetType());
+        selfNodeIsNeeded |= !chunkSpecs.empty();
         ProxiableChunks_.Store(chunkSpecs);
         JobInputCache_->RegisterJobChunks(
             Id_,
             std::move(chunkSpecs));
+    }
+
+    auto protoNodeDirectory = std::make_unique<NNodeTrackerClient::NProto::TNodeDirectory>();
+    if (filterInputNodeDirectory) {
+        bool addSelfDescriptor = selfNodeIsNeeded && localNodeId != InvalidNodeId;
+        protoNodeDirectory->mutable_items()->Reserve(
+            std::ssize(inputNodeIds) + (addSelfDescriptor ? 1 : 0));
+
+        auto addDescriptor = [&] (TNodeId nodeId, const NNodeTrackerClient::TNodeDescriptor& descriptor) {
+            auto* item = protoNodeDirectory->add_items();
+            item->set_node_id(ToProto(nodeId));
+            ToProto(item->mutable_node_descriptor(), descriptor);
+        };
+
+        for (auto nodeId : inputNodeIds) {
+            if (const auto* descriptor = nodeDirectory->FindDescriptor(nodeId)) {
+                addDescriptor(nodeId, *descriptor);
+            }
+        }
+
+        if (addSelfDescriptor) {
+            addDescriptor(localNodeId, Bootstrap_->GetLocalDescriptor());
+        }
+    } else {
+        nodeDirectory->DumpTo(protoNodeDirectory.get());
     }
 
     YT_TLOG_INFO("Finish preparing node directory");
@@ -3361,9 +3442,18 @@ TNetworkAttributes TJob::BuildNetworkAttributes(NControllerAgent::TNetworkProjec
         result.Addresses.push_back(std::move(networkAddress));
     }
 
-    result.HostName = Format("slot-%v.%v",
-        GetUserSlot()->GetSlotIndex(),
+    auto hostNamePrefix = TPatternFormatter()
+        .SetProperty("SlotIndex", ToString(GetUserSlot()->GetSlotIndex()))
+        .Format(CommonConfig_->JobHostNamePrefixPattern);
+    result.HostName = Format("%v.%v",
+        hostNamePrefix,
         Bootstrap_->GetConfig()->Addresses[0].second);
+
+    if (std::ssize(result.HostName) > MaxHostNameLength) {
+        THROW_ERROR_EXCEPTION("Job container host name %Qv is too long", result.HostName)
+            .With("length", std::ssize(result.HostName))
+            .With("max_length", MaxHostNameLength);
+    }
 
     return result;
 }
@@ -3426,8 +3516,8 @@ TJobProxyInternalConfigPtr TJob::CreateConfig()
     proxyInternalConfig->SlotIndex = GetUserSlot()->GetSlotIndex();
     proxyInternalConfig->SlotPath = GetUserSlot()->GetSlotPath();
 
-    if (FSSecretary_->GetRootVolume()) {
-        proxyInternalConfig->RootPath = FSSecretary_->GetRootVolume()->GetPath();
+    if (FSSecretary_->GetJobRootVolume()) {
+        proxyInternalConfig->RootPath = FSSecretary_->GetJobRootVolume()->GetPath();
     } else {
         // Pass docker image if root volume is not materialized yet.
         if (const auto& dockerImage = FSSecretary_->GetDockerImage()) {
@@ -3438,7 +3528,9 @@ TJobProxyInternalConfigPtr TJob::CreateConfig()
         }
     }
 
-    if (FSSecretary_->GetRootVolume() || FSSecretary_->GetDockerImage()) {
+    proxyInternalConfig->SidecarRootPaths = FSSecretary_->GetSidecarRootPaths();
+
+    if (FSSecretary_->GetJobRootVolume() || FSSecretary_->GetDockerImage()) {
         proxyInternalConfig->Binds = GetRootFSBindConfigs();
 
         for (const auto& artifact : FSSecretary_->GetArtifactDescriptors()) {
@@ -3534,6 +3626,30 @@ TJobProxyInternalConfigPtr TJob::CreateConfig()
         proxyInternalConfig->EnableNat64 = NetworkProject_->EnableNat64;
         proxyInternalConfig->DisableNetwork = NetworkProject_->DisableNetwork;
         proxyInternalConfig->HostName = NetworkAttributes_.HostName;
+
+        if (!NetworkProject_->DisableNetwork) {
+            // Host IDs [0, slotCount) belong to jobs. Each subsequent block has one address per slot.
+            const ui64 slotCount = Bootstrap_->GetSlotManager()->GetSlotCount();
+            const auto slotIndex = GetUserSlot()->GetSlotIndex();
+            const auto sidecarCount = UserJobSpec_->sidecars_size();
+            const auto lastHost = slotIndex + slotCount * sidecarCount;
+            if (lastHost > std::numeric_limits<ui32>::max()) {
+                THROW_ERROR_EXCEPTION("Sidecar host ID %v exceeds the 32-bit MTN host range", lastHost)
+                    .With("slot_index", slotIndex)
+                    .With("slot_count", slotCount)
+                    .With("sidecar_count", sidecarCount);
+            }
+
+            ui64 host = slotIndex;
+            for (auto it : GetSortedIterators(UserJobSpec_->sidecars())) {
+                host += slotCount;
+                auto& addresses = proxyInternalConfig->SidecarNetworkAddresses[it->first];
+                addresses.reserve(ipAddresses.size());
+                for (const auto& address : ipAddresses) {
+                    addresses.push_back(TMtnAddress{address}.SetHost(host).ToIP6Address());
+                }
+            }
+        }
     } else {
         for (const auto& [_, address] : ResolvedNodeAddresses_) {
             ipAddresses.push_back(address);
@@ -3545,7 +3661,7 @@ TJobProxyInternalConfigPtr TJob::CreateConfig()
         ExecAttributes_.SlotIndex = userSlot->GetSlotIndex();
         ExecAttributes_.SandboxPath = userSlot->GetSandboxPath(
             ESandboxKind::User,
-            FSSecretary_->GetRootVolume());
+            FSSecretary_->GetJobRootVolume());
         ExecAttributes_.MediumName = userSlot->GetMediumName();
 
         ExecAttributes_.JobProxySocketPath = userSlot->GetJobProxyUnixDomainSocketPath();
@@ -3569,6 +3685,7 @@ TJobProxyInternalConfigPtr TJob::CreateConfig()
             proxyInternalConfig->SetSingletonConfig(jaegerConfig->ApplyDynamic(proxyDynamicConfig->Jaeger));
         }
         proxyInternalConfig->EnableJobIoStatistics = proxyDynamicConfig->EnableJobIoStatistics;
+        proxyInternalConfig->IOConsumedReportWindow = proxyDynamicConfig->IOConsumedReportWindow;
         proxyInternalConfig->EnableJobShellSeccopm = proxyDynamicConfig->EnableJobShellSeccopm;
         proxyInternalConfig->UsePortoKillForSignalling = proxyDynamicConfig->UsePortoKillForSignalling;
         proxyInternalConfig->ForceIdleCpuPolicy = proxyDynamicConfig->ForceIdleCpuPolicy;
@@ -3611,6 +3728,7 @@ TJobProxyInternalConfigPtr TJob::CreateConfig()
     proxyInternalConfig->JobThrottler = CloneYsonStruct(CommonConfig_->JobThrottler);
 
     proxyInternalConfig->StatisticsOutputTableCountLimit = CommonConfig_->StatisticsOutputTableCountLimit;
+    StatisticsOutputTableCountLimit_ = proxyInternalConfig->StatisticsOutputTableCountLimit;
 
     proxyInternalConfig->OperationsArchiveVersion = Bootstrap_->GetJobController()->GetOperationsArchiveVersion();
 
@@ -3705,14 +3823,21 @@ TUserSandboxOptions TJob::BuildUserSandboxOptions()
     options.DiskSpaceLimit = FSSecretary_->GetSandboxDiskSpace();
     options.InodeLimit = FSSecretary_->GetSandboxInodeLimit();
 
-    options.RootVolumeParams = FSSecretary_->GetRootVolumeParams();
+    options.RootVolumeParams = FSSecretary_->GetJobRootVolumeParams();
+    options.NonRootVolumeParams = FSSecretary_->GetNonRootVolumeParams();
+
+    for (const auto& volumeParams : FSSecretary_->GetAllRootVolumeParams()) {
+        if (volumeParams->VolumeType == EVolumeType::LocalDisk && volumeParams->Size) {
+            options.TotalRootVolumeDiskSpaceLimit = options.TotalRootVolumeDiskSpaceLimit.value_or(0) + *volumeParams->Size;
+        }
+    }
 
     options.VirtualSandboxOptions = FSSecretary_->GetVirtualSandboxOptions();
 
     return options;
 }
 
-TArtifactDownloadOptions TJob::MakeArtifactDownloadOptions()
+TArtifactDownloadContext TJob::MakeArtifactDownloadContext()
 {
     YT_ASSERT_THREAD_AFFINITY(JobThread);
 
@@ -3722,20 +3847,52 @@ TArtifactDownloadOptions TJob::MakeArtifactDownloadOptions()
         Format("AuthenticatedUser: %v", JobSpecExt_.authenticated_user()),
     };
 
-    auto options = TArtifactDownloadOptions{
+    auto context = TArtifactDownloadContext{
         .TrafficMeter = TrafficMeter_,
+        .OnLayerCacheHit = BIND_NO_PROPAGATE([this, this_ = MakeStrong(this)] (i64 compressedDataSize) {
+            ArtifactStatistics_.CacheHitArtifactsSize += compressedDataSize;
+            ArtifactStatistics_.LayersCachedSize += compressedDataSize;
+            ArtifactStatistics_.LayersLayerCacheHitSize += compressedDataSize;
+        }).Via(Invoker_),
+        .OnChunkCacheHit = BIND_NO_PROPAGATE([this, this_ = MakeStrong(this)] (i64 compressedDataSize) {
+            ArtifactStatistics_.CacheHitArtifactsSize += compressedDataSize;
+            ArtifactStatistics_.LayersCachedSize += compressedDataSize;
+            ArtifactStatistics_.LayersChunkCacheHitSize += compressedDataSize;
+        }).Via(Invoker_),
+        .OnLayerCacheAsyncHit = BIND_NO_PROPAGATE([this, this_ = MakeStrong(this)] (
+            TCpuDuration asyncHitCpuDuration,
+            i64 compressedDataSize)
+        {
+            ArtifactStatistics_.LayersCachedSize += compressedDataSize;
+            ArtifactStatistics_.LayersLayerCacheAsyncHitSize += compressedDataSize;
+            ArtifactStatistics_.LayersLayerCacheAsyncHitCpuDuration += asyncHitCpuDuration;
+        }).Via(Invoker_),
+        .OnChunkCacheAsyncHit = BIND_NO_PROPAGATE([this, this_ = MakeStrong(this)] (
+            TCpuDuration asyncHitCpuDuration,
+            i64 compressedDataSize)
+        {
+            ArtifactStatistics_.LayersCachedSize += compressedDataSize;
+            ArtifactStatistics_.LayersChunkCacheAsyncHitSize += compressedDataSize;
+            ArtifactStatistics_.LayersChunkCacheAsyncHitCpuDuration += asyncHitCpuDuration;
+        }).Via(Invoker_),
         .OnLayerDownloaded = BIND_NO_PROPAGATE([this, this_ = MakeStrong(this)] (
             TCpuDuration downloadCpuDuration,
-            TCpuDuration importCpuDuration,
-            i64 importSize)
+            i64 downloadedSize)
         {
+            ArtifactStatistics_.CacheMissArtifactsSize += downloadedSize;
+            ArtifactStatistics_.LayersDownloadedSize += downloadedSize;
             ArtifactStatistics_.LayersDownloadCpuDuration += downloadCpuDuration;
+        }).Via(Invoker_),
+        .OnLayerImported = BIND_NO_PROPAGATE([this, this_ = MakeStrong(this)] (
+            TCpuDuration importCpuDuration,
+            i64 importedSize)
+        {
             ArtifactStatistics_.LayersImportCpuDuration += importCpuDuration;
-            ArtifactStatistics_.LayersImportedSize += importSize;
+            ArtifactStatistics_.LayersImportedSize += importedSize;
         }).Via(Invoker_),
     };
 
-    return options;
+    return context;
 }
 
 // Start async artifacts download.
@@ -3762,17 +3919,18 @@ TFuture<std::vector<TArtifactPtr>> TJob::DownloadArtifacts()
             .With("SandboxKind", artifact.SandboxKind)
             .With("CompressedDataSize", artifact.Key.GetCompressedDataSize());
 
-        auto downloadOptions = MakeArtifactDownloadOptions();
-        bool fetchedFromCache = false;
+        auto downloadContext = MakeArtifactDownloadContext();
+        auto cacheEventState = New<TCacheEventState>();
         auto downloadCpuStart = GetCpuInstant();
-        auto asyncArtifact = artifactCache->DownloadArtifact(artifact.Key, downloadOptions, &fetchedFromCache)
+        auto asyncArtifact = artifactCache->DownloadArtifact(artifact.Key, downloadContext, cacheEventState)
             .Apply(BIND(
                 [
                     fileName = artifact.Name,
                     this,
                     this_ = MakeStrong(this),
                     downloadCpuStart,
-                    fetchedFromCache
+                    compressedDataSize = artifact.Key.GetCompressedDataSize(),
+                    cacheEventState
                 ] (const TErrorOr<TArtifactPtr>& chunkOrError) {
                     THROW_ERROR_EXCEPTION_IF_FAILED(
                         chunkOrError,
@@ -3785,20 +3943,32 @@ TFuture<std::vector<TArtifactPtr>> TJob::DownloadArtifacts()
                         .With("FileName", fileName)
                         .With("LocationId", chunk->GetLocation()->GetId())
                         .With("ChunkId", chunk->GetId());
-                    if (!fetchedFromCache) {
+                    Invoker_->Invoke(BIND_NO_PROPAGATE(
+                        [this, this_ = MakeStrong(this), compressedDataSize, cacheEventState] {
+                            UpdateFileArtifactStatistics(compressedDataSize, cacheEventState->CacheEventType);
+                        }));
+
+                    if (cacheEventState->CacheEventType == ECacheEventType::Miss) {
                         auto downloadCpuFinish = GetCpuInstant();
                         Invoker_->Invoke(BIND_NO_PROPAGATE(
                             [this, this_ = MakeStrong(this), downloadCpuStart, downloadCpuFinish] {
                                 ArtifactStatistics_.FilesDownloadCpuDuration +=
                                     downloadCpuFinish - downloadCpuStart;
                             }));
+                    } else if (cacheEventState->CacheEventType == ECacheEventType::AsyncHit) {
+                        auto downloadCpuFinish = GetCpuInstant();
+                        Invoker_->Invoke(BIND_NO_PROPAGATE(
+                            [this, this_ = MakeStrong(this), downloadCpuStart, downloadCpuFinish, compressedDataSize] {
+                                ArtifactStatistics_.FilesChunkCacheAsyncHitCpuDuration +=
+                                    downloadCpuFinish - downloadCpuStart;
+                                ArtifactStatistics_.FilesCachedSize += compressedDataSize;
+                                ArtifactStatistics_.FilesChunkCacheAsyncHitSize += compressedDataSize;
+                            }));
                     }
                     return chunk;
             }));
 
         asyncArtifacts.push_back(std::move(asyncArtifact));
-
-        UpdateArtifactStatistics(artifact.Key.GetCompressedDataSize(), fetchedFromCache, /*isLayer*/ false);
     }
 
     return AllSucceeded(std::move(asyncArtifacts))
@@ -3835,180 +4005,11 @@ std::optional<EAbortReason> TJob::DeduceAbortReason()
 
     YT_VERIFY(Error_);
 
-    const auto& resultError = *Error_;
-
-    static const THashSet<TErrorCode> layerErrorCodes = {
-        NExecNode::EErrorCode::LayerUnpackingFailed,
-        NExecNode::EErrorCode::DockerImagePullingFailed,
-        NExecNode::EErrorCode::InvalidImage,
-    };
-
-    static const THashSet<TErrorCode> ignoredFailedChunksErrorCodes = {
-        NNet::EErrorCode::ResolveTimedOut,
-        NChunkClient::EErrorCode::ReaderThrottlingFailed,
-        NTableClient::EErrorCode::NameTableUpdateFailed,
-    };
-
-    static const THashSet<TErrorCode> otherAbortErrorCodes = {
-        NChunkClient::EErrorCode::AllTargetNodesFailed,
-        NChunkClient::EErrorCode::ReaderThrottlingFailed,
-        NChunkClient::EErrorCode::MasterCommunicationFailed,
-        NChunkClient::EErrorCode::MasterNotConnected,
-        NChunkClient::EErrorCode::ReaderTimeout,
-        NChunkClient::EErrorCode::ReaderRetryCountLimitExceeded,
-        NChunkClient::EErrorCode::ChunkBlockFetchFailed,
-        NChunkClient::EErrorCode::ChunkMetaFetchFailed,
-        NChunkClient::EErrorCode::AutoRepairFailed,
-        NExecNode::EErrorCode::ConfigCreationFailed,
-        NExecNode::EErrorCode::SlotNotFound,
-        NExecNode::EErrorCode::JobEnvironmentDisabled,
-        NExecNode::EErrorCode::ArtifactCopyingFailed,
-        NExecNode::EErrorCode::ArtifactDownloadFailed,
-        NExecNode::EErrorCode::NodeDirectoryPreparationFailed,
-        NExecNode::EErrorCode::SlotLocationDisabled,
-        NExecNode::EErrorCode::NoLayerLocationAvailable,
-        NExecNode::EErrorCode::NotEnoughDiskSpace,
-        NJobProxy::EErrorCode::MemoryCheckFailed,
-        NContainers::EErrorCode::FailedToStartContainer,
-        EProcessErrorCode::CannotResolveBinary,
-        NNet::EErrorCode::ResolveTimedOut,
-        NExecNode::EErrorCode::JobProxyPreparationTimeout,
-        NExecNode::EErrorCode::JobPreparationTimeout,
-        NExecNode::EErrorCode::GpuCheckCommandFailed,
-        NExecNode::EErrorCode::GpuLayerNotFetched,
-        NJobProxy::EErrorCode::JobNotRunning,
-        NExecNode::EErrorCode::ArtifactFetchFailed,
-    };
-
-    if (JobResultExtension_) {
-        const auto& schedulerResultExt = *JobResultExtension_;
-
-        if (!resultError.FindMatching(ignoredFailedChunksErrorCodes) &&
-            schedulerResultExt.failed_chunk_ids_size() > 0)
-        {
-            return EAbortReason::FailedChunks;
-        }
-    }
-
-    // This is most probably user error, still we don't want to make it fatal.
-    if (resultError.FindMatching(layerErrorCodes))
-    {
-        return std::nullopt;
-    }
-
-    if (resultError.GetCode() == NJobProxy::EErrorCode::UserJobFailed) {
-        if (auto innerError = resultError.FindMatching(NExecNode::EErrorCode::AbortByControllerAgent)) {
-            return innerError->Attributes().Find<EAbortReason>("abort_reason");
-        }
-    }
-
-    if (auto abortReason = FindAttributeRecursive<EAbortReason>(resultError, "abort_reason")) {
-        return *abortReason;
-    }
-
-    if (AbortJobIfAccountLimitExceeded_ &&
-        resultError.FindMatching(NSecurityClient::EErrorCode::AccountLimitExceeded))
-    {
-        return EAbortReason::AccountLimitExceeded;
-    }
-
-    if (resultError.FindMatching(NExecNode::EErrorCode::ResourceOverdraft)) {
-        return EAbortReason::ResourceOverdraft;
-    }
-
-    if (resultError.FindMatching(NExecNode::EErrorCode::NodeResourceOvercommit)) {
-        return EAbortReason::NodeResourceOvercommit;
-    }
-
-    if (resultError.FindMatching(NExecNode::EErrorCode::WaitingJobTimeout)) {
-        return EAbortReason::WaitingTimeout;
-    }
-
-    if (resultError.FindMatching(NExecNode::EErrorCode::AbortByScheduler) ||
-        resultError.FindMatching(NJobProxy::EErrorCode::JobNotPrepared))
-    {
-        return EAbortReason::Scheduler;
-    }
-
-    if (resultError.FindMatching(NJobProxy::EErrorCode::ShallowMergeFailed)) {
-        return EAbortReason::ShallowMergeFailed;
-    }
-
-    if (resultError.FindMatching(NJobProxy::EErrorCode::InterruptionFailed)) {
-        return EAbortReason::InterruptionFailed;
-    }
-
-    if (resultError.FindMatching(NJobProxy::EErrorCode::InterruptionTimeout)) {
-        return EAbortReason::InterruptionTimeout;
-    }
-
-    if (resultError.FindMatching(NJobProxy::EErrorCode::InterruptionUnsupported)) {
-        return EAbortReason::InterruptionUnsupported;
-    }
-
-    if (resultError.FindMatching(NExecNode::EErrorCode::RootVolumePreparationFailed)) {
-        return EAbortReason::RootVolumePreparationFailed;
-    }
-
-    if (resultError.FindMatching(NExecNode::EErrorCode::OverlayLayerPreparationFailed)) {
-        return EAbortReason::OverlayLayerPreparationFailed;
-    }
-
-    if (resultError.FindMatching(NJobProxy::EErrorCode::UserJobPortoApiError)) {
-        return EAbortReason::Other;
-    }
-
-    if (resultError.FindMatching(otherAbortErrorCodes)) {
-        return EAbortReason::Other;
-    }
-
-    if (auto jobProxyFailedError = resultError.FindMatching(NExecNode::EErrorCode::JobProxyFailed)) {
-        if (resultError.FindMatching(EProcessErrorCode::CannotStartProcess)) {
-            return EAbortReason::Other;
-        }
-        if (auto processError = resultError.FindMatching(EProcessErrorCode::NonZeroExitCode)) {
-            auto exitCode = processError->Attributes().Get<int>("exit_code");
-            if (CommonConfig_->TreatJobProxyIOErrorAsAbort && exitCode == static_cast<int>(EProcessExitCode::IOError)) {
-                return EAbortReason::JobProxyFailed;
-            }
-
-            auto jobProxyExitCode = EJobProxyExitCode(processError->Attributes().Get<int>("exit_code"));
-            if (TEnumTraits<EJobProxyExitCode>::IsKnownValue(jobProxyExitCode)) {
-                switch (jobProxyExitCode) {
-                    case EJobProxyExitCode::SupervisorCommunicationFailed:
-                    case EJobProxyExitCode::ResultReportFailed:
-                    case EJobProxyExitCode::ResourcesUpdateFailed:
-                    case EJobProxyExitCode::GetJobSpecFailed:
-                    case EJobProxyExitCode::InvalidSpecVersion:
-                    case EJobProxyExitCode::PortoManagementFailed:
-                        return EAbortReason::Other;
-
-                    case EJobProxyExitCode::JobProxyPrepareFailed:
-                        if (CommonConfig_->TreatJobProxyPreparationFailureAsAbort) {
-                            return EAbortReason::JobProxyFailed;
-                        }
-                        break;
-
-                    case EJobProxyExitCode::ResourceOverdraft:
-                        return EAbortReason::ResourceOverdraft;
-
-                    default:
-                        break;
-                }
-            }
-
-            if (CommonConfig_->TreatJobProxyFailureAsAbort) {
-                return EAbortReason::JobProxyFailed;
-            }
-        }
-        if (auto processSignal = resultError.FindMatching(EProcessErrorCode::Signal)) {
-            if (processSignal->Attributes().Find<bool>("oom_killed").value_or(false)) {
-                return EAbortReason::ResourceOverdraft;
-            }
-        }
-    }
-
-    return std::nullopt;
+    return DeduceJobAbortReason(
+        *Error_,
+        *CommonConfig_,
+        AbortJobIfAccountLimitExceeded_,
+        /*hasFailedChunks*/ JobResultExtension_ && JobResultExtension_->failed_chunk_ids_size() > 0);
 }
 
 bool TJob::IsFatalError(const TError& error)
@@ -4036,9 +4037,12 @@ bool TJob::IsFatalError(const TError& error)
         error.FindMatching(NTableClient::EErrorCode::FormatCannotRepresentRow) ||
         error.FindMatching(NExecNode::EErrorCode::SetupCommandFailed) ||
         error.FindMatching(NExecNode::EErrorCode::GpuJobWithoutLayers) ||
+        error.FindMatching(NExecNode::EErrorCode::UserJobWithoutLayers) ||
+        error.FindMatching(NExecNode::EErrorCode::InvalidRootVolumeConfiguration) ||
         error.FindMatching(NExecNode::EErrorCode::GpuCheckCommandPreparationFailed) ||
         error.FindMatching(NExecNode::EErrorCode::VolumeSizeLimitExceeded) ||
         error.FindMatching(NExecNode::EErrorCode::FatalJobPreparationTimeout) ||
+        error.FindMatching(NExecNode::EErrorCode::InvalidNbdDiskRequest) ||
         error.FindMatching(NFormats::EErrorCode::InvalidFormat);
 }
 
@@ -4198,13 +4202,28 @@ void TJob::EnrichStatisticsWithArtifactsInfo(TStatistics* statistics)
     statistics->AddSample("/exec_agent/artifacts/cache_miss_artifacts_size"_SP, ArtifactStatistics_.CacheMissArtifactsSize);
     statistics->AddSample("/exec_agent/artifacts/cache_bypassed_artifacts_size"_SP, ArtifactStatistics_.CacheBypassedArtifactsSize);
 
-    // Bytes served from cache (cache hit).
+    // Bytes served from cache (cache hit, including awaited files and layers).
     statistics->AddSample(
         "/exec_agent/artifacts/files_cached_size"_SP,
         ArtifactStatistics_.FilesCachedSize);
     statistics->AddSample(
+        "/exec_agent/artifacts/files_chunk_cache_async_hit_size"_SP,
+        ArtifactStatistics_.FilesChunkCacheAsyncHitSize);
+    statistics->AddSample(
         "/exec_agent/artifacts/layers_cached_size"_SP,
         ArtifactStatistics_.LayersCachedSize);
+    statistics->AddSample(
+        "/exec_agent/artifacts/layers_layer_cache_hit_size"_SP,
+        ArtifactStatistics_.LayersLayerCacheHitSize);
+    statistics->AddSample(
+        "/exec_agent/artifacts/layers_chunk_cache_hit_size"_SP,
+        ArtifactStatistics_.LayersChunkCacheHitSize);
+    statistics->AddSample(
+        "/exec_agent/artifacts/layers_layer_cache_async_hit_size"_SP,
+        ArtifactStatistics_.LayersLayerCacheAsyncHitSize);
+    statistics->AddSample(
+        "/exec_agent/artifacts/layers_chunk_cache_async_hit_size"_SP,
+        ArtifactStatistics_.LayersChunkCacheAsyncHitSize);
 
     // Bytes downloaded from data nodes (excludes cache hits).
     // Files: cache miss bytes + bypass bytes.
@@ -4215,7 +4234,7 @@ void TJob::EnrichStatisticsWithArtifactsInfo(TStatistics* statistics)
     statistics->AddSample(
         "/exec_agent/artifacts/files_copied_size"_SP,
         ArtifactStatistics_.FilesCopiedSize);
-    // Layers: cache miss bytes.
+    // Layers: bytes fetched over the network.
     statistics->AddSample(
         "/exec_agent/artifacts/layers_downloaded_size"_SP,
         ArtifactStatistics_.LayersDownloadedSize);
@@ -4233,7 +4252,11 @@ void TJob::EnrichStatisticsWithArtifactsInfo(TStatistics* statistics)
     statistics->AddSample(
         "/exec_agent/artifacts/files_copied_total_duration"_SP,
         CpuDurationToDuration(ArtifactStatistics_.FilesCopyCpuDuration).MilliSeconds());
-    // Layers: sum of per-layer network download durations (DownloadArtifact), excludes porto import.
+    // Files: sum of per-file durations of awaiting a concurrent fetch into the chunk cache.
+    statistics->AddSample(
+        "/exec_agent/artifacts/files_chunk_cache_async_hit_total_duration"_SP,
+        CpuDurationToDuration(ArtifactStatistics_.FilesChunkCacheAsyncHitCpuDuration).MilliSeconds());
+    // Layers: sum of per-layer network fetch durations; excludes cache hits and porto import.
     statistics->AddSample(
         "/exec_agent/artifacts/layers_downloaded_total_duration"_SP,
         CpuDurationToDuration(ArtifactStatistics_.LayersDownloadCpuDuration).MilliSeconds());
@@ -4241,6 +4264,14 @@ void TJob::EnrichStatisticsWithArtifactsInfo(TStatistics* statistics)
     statistics->AddSample(
         "/exec_agent/artifacts/layers_import_total_duration"_SP,
         CpuDurationToDuration(ArtifactStatistics_.LayersImportCpuDuration).MilliSeconds());
+    // Layers: sum of per-layer durations of awaiting a concurrent insertion into the layer volume cache.
+    statistics->AddSample(
+        "/exec_agent/artifacts/layers_layer_cache_async_hit_total_duration"_SP,
+        CpuDurationToDuration(ArtifactStatistics_.LayersLayerCacheAsyncHitCpuDuration).MilliSeconds());
+    // Layers: sum of per-layer durations of awaiting a concurrent fetch into the chunk cache.
+    statistics->AddSample(
+        "/exec_agent/artifacts/layers_chunk_cache_async_hit_total_duration"_SP,
+        CpuDurationToDuration(ArtifactStatistics_.LayersChunkCacheAsyncHitCpuDuration).MilliSeconds());
 }
 
 void TJob::UpdateIOStatistics(const TStatistics& statistics)
@@ -4295,25 +4326,23 @@ void TJob::UpdateIOStatistics(const TStatistics& statistics)
     IORequestsWritten_ = newIORequestsWritten;
 }
 
-void TJob::UpdateArtifactStatistics(
+void TJob::UpdateFileArtifactStatistics(
     i64 compressedDataSize,
-    bool cacheHit,
-    bool isLayer)
+    ECacheEventType cacheEventType)
 {
-    if (cacheHit) {
-        ArtifactStatistics_.CacheHitArtifactsSize += compressedDataSize;
-        if (isLayer) {
-            ArtifactStatistics_.LayersCachedSize += compressedDataSize;
-        } else {
+    switch (cacheEventType) {
+        case ECacheEventType::Hit:
+            ArtifactStatistics_.CacheHitArtifactsSize += compressedDataSize;
             ArtifactStatistics_.FilesCachedSize += compressedDataSize;
-        }
-    } else {
-        ArtifactStatistics_.CacheMissArtifactsSize += compressedDataSize;
-        if (isLayer) {
-            ArtifactStatistics_.LayersDownloadedSize += compressedDataSize;
-        } else {
+            break;
+        case ECacheEventType::AsyncHit:
+            // NB: AsyncHit sizes are accounted for in the download continuation,
+            // success-only (a failed concurrent fetch must not count toward the async-hit bucket).
+            break;
+        case ECacheEventType::Miss:
+            ArtifactStatistics_.CacheMissArtifactsSize += compressedDataSize;
             ArtifactStatistics_.FilesDownloadedSize += compressedDataSize;
-        }
+            break;
     }
 }
 
@@ -4356,11 +4385,11 @@ NContainers::TRootFS TJob::MakeWritableGpuCheckRootFS()
 NContainers::TRootFS TJob::MakeWritableRootFS()
 {
     YT_ASSERT_THREAD_AFFINITY(JobThread);
-    YT_VERIFY(FSSecretary_->GetRootVolume());
+    YT_VERIFY(FSSecretary_->GetJobRootVolume());
 
     NContainers::TRootFS rootFS;
 
-    rootFS.RootPath = FSSecretary_->GetRootVolume()->GetPath();
+    rootFS.RootPath = FSSecretary_->GetJobRootVolume()->GetPath();
     rootFS.IsRootReadOnly = false;
     rootFS.Binds = GetRootFSBinds();
 
@@ -4461,8 +4490,8 @@ void TJob::ReportJobProxyProcessFinish(const TError& error)
 
 bool TJob::NeedGpuLayers()
 {
-    auto jobEnvironmentType = Bootstrap_->GetJobEnvironmentType();
-    if (jobEnvironmentType != EJobEnvironmentType::Porto) {
+    auto capabilities = Bootstrap_->GetJobEnvironmentCapabilities();
+    if (!capabilities.SupportsGpuLayers) {
         return false;
     }
 
@@ -4733,6 +4762,7 @@ void FillJobStatus(NControllerAgent::NProto::TJobStatus* status, const TJobPtr& 
     status->set_job_execution_completed(job->IsJobProxyCompleted());
     status->set_interruption_reason(ToProto(job->GetInterruptionReason()));
     status->set_progress(job->GetProgress());
+    status->set_has_job_proxy_statistics(job->HasJobProxyStatistics());
     *status->mutable_total_input_data_statistics() = job->GetTotalInputDataStatistics();
     ToProto(status->mutable_time_statistics(), job->GetTimeStatistics());
 

@@ -43,6 +43,7 @@ class TestJobSplitter(YTEnvSetup):
                 },
                 "job_splitter": {
                     "min_job_time": 5000,
+                    "exec_to_prepare_time_ratio": 0,
                     "min_total_data_weight": 1024,
                     "update_period": 100,
                     "candidate_percentile": 0.8,
@@ -131,7 +132,7 @@ done
             },
         )
 
-        wait_breakpoint(job_count=1)
+        wait_breakpoint(op, job_count=1)
         wait(lambda: op.get_job_count("completed") >= 4)
         release_breakpoint()
         op.track()
@@ -214,7 +215,7 @@ done
             spec={
                 "mapper": {"format": "dsv"},
                 "reducer": {"format": "dsv"},
-                "data_size_per_map_job": 14 * 1024 * 1024,
+                "map_job_count": 1,
                 "partition_count": 2,
                 "enable_job_splitting": False,
                 "reduce_job_io": {
@@ -382,6 +383,7 @@ done
     @authors("klyachin")
     @pytest.mark.parametrize("sort_order", ["ascending", "descending"])
     def test_reduce_job_splitter(self, sort_order):
+        row_size = 1024
         create("table", "//tmp/in_1")
         for j in range(5):
             x = j if sort_order == "ascending" else 4 - j
@@ -389,7 +391,7 @@ done
                 {
                     "key": "%08d" % (x * 4 + i),
                     "value": "(t_1)",
-                    "data": "a" * (1024 * 1024),
+                    "data": "a" * row_size,
                 }
                 for i in range(4)
             ]
@@ -447,13 +449,17 @@ done
                 "reducer": {
                     "format": "dsv",
                 },
-                "data_size_per_job": 21 * 1024 * 1024,
+                "data_size_per_job": 21 * row_size,
                 "max_failed_job_count": 1,
                 "job_io": {
+                    # Keep small rows available for interruption instead of buffering all input.
+                    "testing_options": {"pipe_delay": 200},
                     "buffer_row_count": 1,
                 },
                 "job_splitter": {
                     "enable_job_speculation": False,
+                    "exec_to_prepare_time_ratio": 0,
+                    "min_job_time": 1000,
                 },
             },
         )

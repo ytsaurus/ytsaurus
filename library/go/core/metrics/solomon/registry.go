@@ -2,6 +2,7 @@ package solomon
 
 import (
 	"reflect"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -14,19 +15,21 @@ import (
 )
 
 var (
-	_ metrics.Registry        = (*Registry)(nil)
-	_ metrics.MetricsStreamer = (*Registry)(nil)
+	_ metrics.Registry                      = (*Registry)(nil)
+	_ metrics.MetricsStreamer               = (*Registry)(nil)
+	_ metrics.GaugeWithInitialValueRegistry = (*Registry)(nil)
 )
 
 type Registry struct {
-	separator          string
-	prefix             string
-	tags               map[string]string
-	rated              bool
-	trackRateStartTime bool
-	useNameTag         bool
-	startTime          uint32
-	streamFormat       StreamFormat
+	separator           string
+	prefix              string
+	tags                map[string]string
+	rated               bool
+	trackRateStartTime  bool
+	useNameTag          bool
+	startTime           uint32
+	streamFormat        StreamFormat
+	spackEncoderOptions []SpackOpts
 
 	subregistries map[string]*Registry
 	m             *sync.Mutex
@@ -58,6 +61,7 @@ func NewRegistry(opts *RegistryOpts) *Registry {
 		r.trackRateStartTime = opts.TrackRateStartTime
 		r.useNameTag = opts.UseNameTag
 		r.streamFormat = opts.StreamFormat
+		r.spackEncoderOptions = slices.Clone(opts.SpackEncoderOptions)
 		for _, collector := range opts.Collectors {
 			collector(r)
 		}
@@ -70,13 +74,14 @@ func NewRegistry(opts *RegistryOpts) *Registry {
 // Rated returns copy of registry with rated set to desired value.
 func (r Registry) Rated(rated bool) metrics.Registry {
 	return &Registry{
-		separator:          r.separator,
-		prefix:             r.prefix,
-		tags:               r.tags,
-		rated:              rated,
-		trackRateStartTime: r.trackRateStartTime,
-		useNameTag:         r.useNameTag,
-		startTime:          r.startTime,
+		separator:           r.separator,
+		prefix:              r.prefix,
+		tags:                r.tags,
+		rated:               rated,
+		trackRateStartTime:  r.trackRateStartTime,
+		useNameTag:          r.useNameTag,
+		startTime:           r.startTime,
+		spackEncoderOptions: r.spackEncoderOptions,
 
 		subregistries: r.subregistries,
 		m:             r.m,
@@ -119,7 +124,11 @@ func (r Registry) FuncCounter(name string, function func() int64) metrics.FuncCo
 }
 
 func (r Registry) Gauge(name string) metrics.Gauge {
-	m := NewGauge(r.newMetricName(name), 0, WithTags(r.tags), WithNameTag(r.useNameTag))
+	return r.GaugeWithInitialValue(name, 0)
+}
+
+func (r Registry) GaugeWithInitialValue(name string, initialValue float64) metrics.Gauge {
+	m := NewGauge(r.newMetricName(name), initialValue, WithTags(r.tags), WithNameTag(r.useNameTag))
 
 	return r.registerMetric(&m).(metrics.Gauge)
 }
@@ -149,13 +158,18 @@ func (r Registry) Timer(name string) metrics.Timer {
 }
 
 func (r Registry) Histogram(name string, buckets metrics.Buckets) metrics.Histogram {
+	return r.HistogramWithOptions(name, buckets)
+}
+
+func (r Registry) HistogramWithOptions(name string, buckets metrics.Buckets, opts ...MetricOpt) metrics.Histogram {
+	opts = slices.Concat(opts, []MetricOpt{WithTags(r.tags), WithNameTag(r.useNameTag)})
+
 	m := NewHistogram(
 		r.newMetricName(name),
 		metricsutil.BucketsBounds(buckets),
 		make([]int64, buckets.Size()),
 		0,
-		WithTags(r.tags),
-		WithNameTag(r.useNameTag),
+		opts...,
 	)
 
 	return r.registerMetric(&m).(metrics.Histogram)
@@ -204,14 +218,15 @@ func (r *Registry) newSubregistry(prefix string, tags map[string]string) *Regist
 	}
 
 	subregistry := &Registry{
-		separator:          r.separator,
-		prefix:             prefix,
-		tags:               tags,
-		rated:              r.rated,
-		trackRateStartTime: r.trackRateStartTime,
-		useNameTag:         r.useNameTag,
-		startTime:          r.startTime,
-		streamFormat:       r.streamFormat,
+		separator:           r.separator,
+		prefix:              prefix,
+		tags:                tags,
+		rated:               r.rated,
+		trackRateStartTime:  r.trackRateStartTime,
+		useNameTag:          r.useNameTag,
+		startTime:           r.startTime,
+		streamFormat:        r.streamFormat,
+		spackEncoderOptions: r.spackEncoderOptions,
 
 		subregistries: r.subregistries,
 		m:             r.m,

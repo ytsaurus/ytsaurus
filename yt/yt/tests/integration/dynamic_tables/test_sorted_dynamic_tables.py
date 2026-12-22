@@ -1,6 +1,6 @@
-from yt_dynamic_tables_base import DynamicTablesBase, SmoothMovementHelper
+from yt_dynamic_tables_base import DynamicTablesBase, SmoothMovementHelper, map_in_parallel
 
-from yt_env_setup import parametrize_external
+from yt_env_setup import parametrize_external, with_portals_dir
 
 from yt_commands import (
     authors, print_debug, wait, create, ls, get, set,
@@ -8,7 +8,7 @@ from yt_commands import (
     create_tablet_cell_bundle, start_transaction, abort_transaction, commit_transaction, lock,
     insert_rows, select_rows, lookup_rows, delete_rows,
     lock_rows, alter_table, read_table, write_table, remount_table,
-    generate_timestamp, wait_for_cells, sync_create_cells,
+    generate_timestamp, generate_uuid, wait_for_cells, sync_create_cells,
     sync_mount_table, sync_unmount_table, sync_freeze_table,
     sync_unfreeze_table, sorted_dicts, mount_table, update_nodes_dynamic_config,
     sync_reshard_table, sync_flush_table, sync_compact_table,
@@ -576,6 +576,27 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
         sync_mount_table("//tmp/t")
 
     @authors("ponasenko-rs")
+    def test_serialization_state_leak_with_exclusive_locks_on_per_row_enabled(self):
+        sync_create_cells(1)
+
+        create_dynamic_table(
+            "//tmp/t",
+            schema=[
+                {"name": "key", "type": "int64", "sort_order": "ascending"},
+                {"name": "a", "type": "int64", "lock": "la"},
+            ],
+            serialization_type="per_row")
+        sync_mount_table("//tmp/t")
+
+        tx = start_transaction(type="tablet")
+        insert_rows("//tmp/t", [{"key": 0, "a": 0}], update=True, tx=tx)
+        commit_transaction(tx)
+
+        tablet_id = get("//tmp/t/@tablets/0/tablet_id")
+        orchid = self._find_tablet_orchid(get_tablet_leader_address(tablet_id), tablet_id)
+        assert len(orchid["serialization_state_keys_sample"]) == 0
+
+    @authors("ponasenko-rs")
     @pytest.mark.parametrize("key_count", [1, 10, 5000])
     def test_per_row_sequencer_with_shared_write_locks(self, key_count):
         sync_create_cells(1)
@@ -796,58 +817,6 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
                 cell_statistics["preload_pending_store_count"] == 0
         wait(_check)
 
-    @authors("ifsmirnov")
-    @pytest.mark.parametrize("enable_lookup_hash_table", [True, False])
-    @pytest.mark.parametrize("optimize_for", ["scan", "lookup"])
-    def test_preload_block_range(self, enable_lookup_hash_table, optimize_for):
-        create_tablet_cell_bundle("b", attributes={"options": {"peer_count": 3}})
-        sync_create_cells(1, tablet_cell_bundle="b")
-        set("//sys/tablet_cell_bundles/b/@resource_limits/tablet_static_memory", 2**30)
-        self._create_simple_table(
-            "//tmp/t",
-            tablet_cell_bundle="b",
-            optimize_for=optimize_for,
-            in_memory_mode="uncompressed",
-            enable_lookup_hash_table=enable_lookup_hash_table,
-            chunk_writer={"block_size": 1024})
-        sync_mount_table("//tmp/t")
-
-        rows = [{"key": i, "value": str(i)} for i in range(10000)]
-        insert_rows("//tmp/t", rows)
-
-        sync_unmount_table("//tmp/t")
-        memory_size = get("//tmp/t/@tablet_statistics/uncompressed_data_size")
-        # Allowance for the active store lookup hash table now charged to tablet static category.
-        lht_tax = 16_000_000 if enable_lookup_hash_table else 0
-
-        lower_bound = 3800
-        upper_bound = 5200
-        expected = rows[lower_bound:upper_bound]
-
-        sync_reshard_table("//tmp/t", [[], [lower_bound], [upper_bound]])
-        sync_mount_table("//tmp/t", first_tablet_index=1, last_tablet_index=1)
-        self._wait_for_in_memory_stores_preload("//tmp/t", first_tablet_index=1, last_tablet_index=1)
-
-        node = get_tablet_leader_address(get("//tmp/t/@tablets/1/tablet_id"))
-
-        def _check_memory_usage():
-            memory_usage = get("//sys/cluster_nodes/{}/@statistics/memory/tablet_static/used".format(node))
-            return 0 < memory_usage - lht_tax < memory_size
-        if optimize_for == "lookup":
-            wait(_check_memory_usage)
-
-        assert lookup_rows("//tmp/t", [{"key": i} for i in range(lower_bound, upper_bound)]) == expected
-        wait(lambda: lookup_rows(
-            "//tmp/t",
-            [{"key": i} for i in range(lower_bound, upper_bound)],
-            read_from="follower",
-            timestamp=AsyncLastCommittedTimestamp
-        ) == expected)
-
-        assert_items_equal(
-            select_rows("* from [//tmp/t] where key >= {} and key < {}".format(lower_bound, upper_bound)),
-            expected)
-
     @authors("savrus", "sandello")
     @pytest.mark.parametrize("chunk_format", [
         "table_versioned_simple",
@@ -1009,6 +978,7 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
 
     @authors("savrus")
     @pytest.mark.parametrize("optimize_for", ["scan", "lookup"])
+    @pytest.mark.timeout(120)
     def test_stress_tablet_readers(self, optimize_for):
         sync_create_cells(1)
         self._create_simple_table(
@@ -1021,29 +991,41 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
         items = 100
 
         def verify():
-            expected = [{"key": key, "value": values[key]} for key in list(values.keys())]
-            actual = select_rows("* from [//tmp/t]")
-            assert_items_equal(actual, expected)
-
+            expected_rows = [{"key": key, "value": value} for key, value in values.items()]
             keys = list(values.keys())[::2]
             for i in range(len(keys)):
                 if i % 3 == 0:
                     j = (i * 34567) % len(keys)
                     keys[i], keys[j] = keys[j], keys[i]
 
-            expected = [{"key": key, "value": values[key]} for key in keys]
+            expected_key_rows = [{"key": key, "value": values[key]} for key in keys]
+            sampled_keys = sample(range(1, items), 30)
+            expected_sampled_rows = [{"key": key, "value": values[key]} if key in values else None for key in sampled_keys]
 
-            if len(keys) > 0:
-                actual = select_rows("* from [//tmp/t] where key in (%s)" % ",".join([str(key) for key in keys]))
-                assert_items_equal(actual, expected)
+            def verify_scan():
+                actual = select_rows("* from [//tmp/t]")
+                assert_items_equal(actual, expected_rows)
 
-            actual = lookup_rows("//tmp/t", [{"key": key} for key in keys])
-            assert actual == expected
+            def verify_key_filter():
+                if len(keys) > 0:
+                    actual = select_rows("* from [//tmp/t] where key in (%s)" % ",".join([str(key) for key in keys]))
+                    assert_items_equal(actual, expected_key_rows)
 
-            keys = sample(range(1, items), 30)
-            expected = [{"key": key, "value": values[key]} if key in values else None for key in keys]
-            actual = lookup_rows("//tmp/t", [{"key": key} for key in keys], keep_missing_rows=True)
-            assert actual == expected
+            def verify_lookup():
+                actual = lookup_rows("//tmp/t", [{"key": key} for key in keys])
+                assert actual == expected_key_rows
+
+            def verify_keep_missing_rows():
+                actual = lookup_rows("//tmp/t", [{"key": key} for key in sampled_keys], keep_missing_rows=True)
+                assert actual == expected_sampled_rows
+
+            # Concurrent checks share pending metadata requests.
+            map_in_parallel(lambda check: check(), [
+                verify_scan,
+                verify_key_filter,
+                verify_lookup,
+                verify_keep_missing_rows,
+            ])
 
         verify()
 
@@ -1571,7 +1553,7 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
 
     @authors("avmatrosov")
     def test_chunk_profiling(self):
-        path = "//tmp/t"
+        path = f"//tmp/{generate_uuid()}"
         sync_create_cells(1)
         self._create_simple_table(path)
         sync_mount_table(path)
@@ -1655,7 +1637,7 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
 
         address = get_tablet_leader_address(tablet_id)
 
-        assert _has_backing_store(address, tablet_id)
+        wait(lambda: _has_backing_store(address, tablet_id))
         wait(lambda: not _has_backing_store(address, tablet_id))
 
         set("//tmp/t/@backing_store_retention_time", 1000000000)
@@ -1663,7 +1645,7 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
         insert_rows("//tmp/t", [{"key": i} for i in range(5)])
         wait(lambda: len(get("//tmp/t/@chunk_ids")) == 2)
 
-        assert _has_backing_store(address, tablet_id)
+        wait(lambda: _has_backing_store(address, tablet_id))
         set("//sys/tablet_cell_bundles/default/@dynamic_options/max_backing_store_memory_ratio", 0.00000001)
         wait(lambda: not _has_backing_store(address, tablet_id))
 
@@ -1841,8 +1823,9 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
         with pytest.raises(YtError, match="Cell {} has no assigned peers".format(cell_id)):
             lookup_rows("//tmp/t", [{"key": 1}])
 
-    @authors("gryzlov-ad")
-    def test_watermark_basic(self):
+    @authors("gryzlov-ad", "sabdenovch")
+    @pytest.mark.parametrize("merger", ["watermark", "new"])
+    def test_watermark_basic(self, merger):
         sync_create_cells(1)
         schema = [
             {"name": "key", "type": "int64", "sort_order": "ascending"},
@@ -1856,7 +1839,7 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
                 "max_data_ttl": 0,
                 "min_data_versions": 0,
                 "max_data_versions": 0,
-                "row_merger_type": "watermark",
+                "row_merger_type": merger,
                 "auto_compaction_period": 1,
             },
         )
@@ -1891,8 +1874,9 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
 
         wait(lambda: select_rows(query) == [empty_watermark_row])
 
-    @authors("gryzlov-ad")
-    def test_watermark_wrong_schema(self):
+    @authors("gryzlov-ad", "sabdenovch")
+    @pytest.mark.parametrize("merger", ["watermark", "new"])
+    def test_watermark_wrong_schema(self, merger):
         sync_create_cells(1)
         schema = [
             {"name": "key", "type": "int64", "sort_order": "ascending"},
@@ -1907,7 +1891,7 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
                 "max_data_ttl": 5000,
                 "min_data_versions": 0,
                 "max_data_versions": 1,
-                "row_merger_type": "watermark",
+                "row_merger_type": merger,
                 "auto_compaction_period": 1,
                 "merge_rows_on_flush": True,
             },
@@ -1945,10 +1929,11 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
 
     @authors("lukyan")
     def test_filter_ranges_by_chunk_boundaries(self):
+        table_path = f"//tmp/{generate_uuid()}"
         sync_create_cells(1)
         create(
             "table",
-            "//tmp/t",
+            table_path,
             attributes={
                 "dynamic": True,
                 "optimize_for": "scan",
@@ -1957,45 +1942,46 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
                     {"name": "value", "type": "string", "group": "b"}]
             })
 
-        sync_mount_table("//tmp/t")
+        sync_mount_table(table_path)
 
         rows = [{"key": i, "value": 'V'} for i in range(5, 10)]
-        insert_rows("//tmp/t", rows)
+        insert_rows(table_path, rows)
 
         # flush table
-        sync_unmount_table("//tmp/t")
-        sync_mount_table("//tmp/t")
+        sync_unmount_table(table_path)
+        sync_mount_table(table_path)
 
-        res = select_rows("* from [//tmp/t]")
+        res = select_rows(f"* from [{table_path}]")
         print_debug(res)
         assert_items_equal(res, rows)
 
         # wait more than update_sensor_service_tree_period
         time.sleep(3)
 
-        profiler = profiler_factory().at_tablet_node("//tmp/t", fixed_tags={
-            "table_path": "//tmp/t",
+        profiler = profiler_factory().at_tablet_node(table_path, fixed_tags={
+            "table_path": table_path,
             "medium": "default",
         })
 
         data_bytes_counter = profiler.counter("select/chunk_reader_statistics/data_bytes_read_from_cache")
-        assert_items_equal(select_rows("* from [//tmp/t]"), rows)
+        assert_items_equal(select_rows(f"* from [{table_path}]"), rows)
         wait(lambda: data_bytes_counter.get_delta() > 0)
         saved_size = data_bytes_counter.get_delta()
 
         data_bytes_counter2 = profiler.counter("select/chunk_reader_statistics/data_bytes_read_from_cache")
-        assert_items_equal(select_rows("* from [//tmp/t]"), rows)
-        assert_items_equal(select_rows("* from [//tmp/t] where key between 1 and 3"), [])
+        assert_items_equal(select_rows(f"* from [{table_path}]"), rows)
+        assert_items_equal(select_rows(f"* from [{table_path}] where key between 1 and 3"), [])
         wait(lambda: data_bytes_counter2.get_delta() > 0)
 
         assert saved_size == data_bytes_counter2.get_delta()
 
     @authors("lukyan")
     def test_skip_value_blocks_for_missing_keys(self):
+        table_path = f"//tmp/{generate_uuid()}"
         sync_create_cells(1)
         create(
             "table",
-            "//tmp/t",
+            table_path,
             attributes={
                 "dynamic": True,
                 "optimize_for": "scan",
@@ -2004,46 +1990,46 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
                     {"name": "value", "type": "string", "group": "b"}]
             })
 
-        set("//tmp/t/@mount_config/skip_value_blocks_for_missing_keys", True)
+        set(f"{table_path}/@mount_config/skip_value_blocks_for_missing_keys", True)
 
-        sync_mount_table("//tmp/t")
+        sync_mount_table(table_path)
 
         rows = [{"key": i, "value": 'V' * 10000} for i in range(1, 30, 10)]
-        insert_rows("//tmp/t", rows)
+        insert_rows(table_path, rows)
 
         # flush table
-        sync_unmount_table("//tmp/t")
-        sync_mount_table("//tmp/t")
+        sync_unmount_table(table_path)
+        sync_mount_table(table_path)
 
-        res = select_rows("* from [//tmp/t]")
+        res = select_rows(f"* from [{table_path}]")
         print_debug(res)
         assert_items_equal(res, rows)
 
         # wait more than update_sensor_service_tree_period
         time.sleep(3)
 
-        profiler = profiler_factory().at_tablet_node("//tmp/t", fixed_tags={
-            "table_path": "//tmp/t",
+        profiler = profiler_factory().at_tablet_node(table_path, fixed_tags={
+            "table_path": table_path,
             "medium": "default",
         })
 
         data_bytes_counter = profiler.counter("select/chunk_reader_statistics/data_bytes_read_from_cache")
 
-        assert_items_equal(select_rows("* from [//tmp/t] where key between 2 and 8"), [])
+        assert_items_equal(select_rows(f"* from [{table_path}] where key between 2 and 8"), [])
         wait(lambda: data_bytes_counter.get_delta() > 0)
         metric_value = data_bytes_counter.get_delta()
         assert metric_value < 10000
 
-        assert_items_equal(select_rows("* from [//tmp/t] where key between 10 and 12"), [{"key": 11, "value": 'V' * 10000}])
+        assert_items_equal(select_rows(f"* from [{table_path}] where key between 10 and 12"), [{"key": 11, "value": 'V' * 10000}])
         wait(lambda: data_bytes_counter.get_delta() > metric_value)
         metric_value2 = data_bytes_counter.get_delta()
         assert metric_value2 > 10000
 
-        set("//tmp/t/@mount_config/skip_value_blocks_for_missing_keys", False)
+        set(f"{table_path}/@mount_config/skip_value_blocks_for_missing_keys", False)
 
-        remount_table("//tmp/t")
+        remount_table(table_path)
 
-        assert_items_equal(select_rows("* from [//tmp/t] where key between 2 and 8"), [])
+        assert_items_equal(select_rows(f"* from [{table_path}] where key between 2 and 8"), [])
         wait(lambda: data_bytes_counter.get_delta() > metric_value2)
         metric_value3 = data_bytes_counter.get_delta()
         assert metric_value3 > 10000
@@ -2147,12 +2133,13 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
     @authors("ponasenko-rs")
     @pytest.mark.parametrize("recreation_way", ["copy", "move"])
     @pytest.mark.parametrize("unmount_way", ["unmount", "freeze"])
+    @with_portals_dir
     def test_conflict_horizon_timestamp_persistence_on_recreation(self, recreation_way, unmount_way):
         if recreation_way == "move" and unmount_way == "freeze":
             pytest.skip("unmount is required for move")
 
         from_path = "//tmp/t"
-        to_path = "//t"
+        to_path = "//portals/t"
 
         sync_create_cells(1)
         self._create_simple_table(from_path)
@@ -2184,9 +2171,6 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
             assert False
 
         assert _get_horizon_timestamp(to_path) == expected_timestamp
-
-        # NB: There is no cleanup for /.
-        remove("//t")
 
 
 class TestSortedDynamicTablesMulticell(TestSortedDynamicTables):

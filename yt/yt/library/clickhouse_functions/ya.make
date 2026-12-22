@@ -4,6 +4,7 @@ INCLUDE(${ARCADIA_ROOT}/yt/ya_cpp.make.inc)
 
 PEERDIR(
     yt/yt/core
+    yt/yt/library/tz_types
     contrib/clickhouse/src
     library/cpp/json/yson
 )
@@ -22,11 +23,12 @@ ADDINCL(
 SRCS(
     GLOBAL convert_yson.cpp
     GLOBAL yson_to_json.cpp
+    GLOBAL timezone.cpp
     unescaped_yson.cpp
     GLOBAL ypath.cpp
     GLOBAL yson_functions.cpp
-    yson_parser_adapter.cpp
     yson_extract_tree.cpp
+    yson_parser_adapter.cpp
 )
 
 END()

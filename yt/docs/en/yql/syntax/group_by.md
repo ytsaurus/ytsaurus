@@ -6,6 +6,8 @@
 
 Group the `SELECT` results by the values of the specified columns or expressions. The aggregate functions (`COUNT`, `MAX`, `MIN`, `SUM`, `AVG`) are often used together with `GROUP BY` to perform calculations in each group.
 
+`GROUP BY` treats all `NaN` values in a grouping key as equal.
+
 **Syntax**
 ```sql
 SELECT                             -- In SELECT, you can use:
@@ -139,7 +141,7 @@ You can use SessionWindow in GROUP BY only once.
 
 
 
-## ROLLUP, CUBE, and GROUPING SETS {#rollup}
+## ROLLUP, CUBE, and GROUPING SETS {#rollup} {#rollup-cube-group-sets}
 
 The results of calculating the aggregate function as subtotals for the groups and overall totals over individual columns or whole table.
 
@@ -282,6 +284,30 @@ GROUP BY key
 HAVING COUNT(value) > 100;
 ```
 
+## GROUP BY ... HOP {#group-by-hop}
 
+In {{product-name}} Flow, `HOP` groups events into time windows. Specify at least one grouping key in addition to `HOP`. The query computes aggregates separately for each key in each window.
 
+```yql
+GROUP BY key, HOP(time_extractor, hop, interval, delay)
+```
 
+* `time_extractor` is a `Timestamp` expression that specifies the event time.
+* `hop` is the time between the starts of consecutive windows.
+* `interval` is the window duration. If it exceeds the hop, an event can belong to multiple windows. If the two values are equal, the windows don't overlap.
+* `delay` specifies how long to delay closing the window to allow for late events. Once the window closes, Flow discards any further events for that window.
+
+The hop and window duration must be positive. The delay can be zero or positive. Both the duration and delay must be multiples of the hop and cannot exceed 100,000 hops each.
+
+Specify durations in [ISO 8601 format](../builtins/basic.md#data-type-literals). The `SELECT` list can include grouping keys, aggregates without `DISTINCT`, and window boundaries (`HOP_START()` and `HOP_END()`). You can also use expressions that combine these values.
+
+For example, consider a stream with a key named `key` and a `Timestamp` column named `ts`. The following fragment counts events in one-minute windows that start every 10 seconds.
+
+```yql
+INSERT INTO output_queue
+SELECT key, HOP_START() AS window_start, COUNT(*) AS event_count
+FROM input_queue
+GROUP BY key, HOP(ts, "PT10S", "PT1M", "PT30S");
+```
+
+For details on when windows close and how to write results to an output queue, see [Windowed aggregations](../../flow/yql/features.md#group-by-hop).

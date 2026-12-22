@@ -6,7 +6,11 @@
 
 #include <yt/yt/ytlib/table_client/public.h>
 
+#include <yt/yt/client/table_client/row_batch.h>
+
 #include <library/cpp/yt/memory/ref.h>
+
+#include <util/generic/function_ref.h>
 
 namespace NYT::NTableChunkFormat {
 
@@ -38,6 +42,16 @@ struct IValueColumnWriter
 
     //! Batch interface for writing values from several rows at once.
     virtual void WriteUnversionedValues(TRange<NTableClient::TUnversionedRow> rows) = 0;
+
+    //! |startIndex| is relative to #TColumn::StartIndex.
+    //! Calls |onValue| once per value, before encoding it.
+    //! This callback is a side channel for validation and statistics, avoiding a separate
+    //! decoding pass; it does not supply or modify the values being encoded.
+    virtual void WriteColumnarValues(
+        const NTableClient::IUnversionedColumnarRowBatch::TColumn& column,
+        i64 startIndex,
+        i64 valueCount,
+        TFunctionRef<void(NTableClient::TUnversionedValue)> onValue) = 0;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -47,15 +61,15 @@ std::unique_ptr<IValueColumnWriter> CreateUnversionedColumnWriter(
     const NTableClient::TColumnSchema& columnSchema,
     TDataBlockWriter* blockWriter,
     IMemoryUsageTrackerPtr memoryUsageTracker,
-    bool serializeFloatsAsDoubles = false,
-    int maxValueCount = DefaultMaxSegmentValueCount);
+    bool serializeFloatsAsDoubles,
+    int maxValueCount);
 
 std::unique_ptr<IValueColumnWriter> CreateVersionedColumnWriter(
     int columnId,
     const NTableClient::TColumnSchema& columnSchema,
     TDataBlockWriter* blockWriter,
     IMemoryUsageTrackerPtr memoryUsageTracker,
-    int maxValueCount = DefaultMaxSegmentValueCount);
+    int maxValueCount);
 
 ////////////////////////////////////////////////////////////////////////////////
 

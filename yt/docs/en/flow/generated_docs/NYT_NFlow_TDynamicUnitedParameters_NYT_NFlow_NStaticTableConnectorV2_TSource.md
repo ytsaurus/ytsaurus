@@ -5,6 +5,12 @@ Source: [yt/yt/flow/library/cpp/common/registry-inl.h]({{source-root}}/yt/yt/flo
 
 #|
 || **Parameter** | **Description** ||
+|| `catchup_lag_threshold` | **Type**: [TDuration](./all_yson_structs#TDuration)
+**Default value**: `10s`
+Allowed read-plan lag before catch-up starts. ||
+|| `catchup_speedup_multiplier` | **Type**: `double`
+**Default value**: `1.2`
+Read speed multiplier when read-plan lag exceeds `catchup_lag_threshold`. ||
 || `desired_table_process_time` | **Type**: [TDuration](./all_yson_structs#TDuration)
 **Default value**: `1h`
 The time to read one input table. The main parameter for controlling read speed. ||
@@ -19,9 +25,6 @@ The time to read one input table. The main parameter for controlling read speed.
 || `restart_instant` | **Type**: `TInstant`
 **Default value**: `1970-01-01T00:00:00.000000Z`
 Set this parameter to the current time in ISO 8601 to forget the current progress and start reading static tables from scratch. You can safely decrease the parameter value without triggering an additional read restart. A restart happens only if the current restart_instant is greater than the last restart_instant that the source saved internally. This parameter does not correlate with static table timestamps and does not filter them for the read restart. ||
-|| `allow_v1_migration` | **Type**: `bool`
-**Default value**: `false`
-Controls departure from V1-compatible ordering. The default is `false`. A V1-shaped checkpoint is detected as `V1`, and native V2 with this flag explicitly enabled advances it one way through `V1` &rarr; `Draining` &rarr; `V2`, or directly to `V2` when no V1 table is in progress. The flag is effective only when the source is registered under the native V2 class name; rollout under the old compatibility name stays in `V1`. Persisted `Draining` and `V2` are authoritative after rollback to the old name and are never downgraded by the class-name guard or by changing this flag to `false`. ||
 |#
 
 
@@ -34,6 +37,9 @@ Controls departure from V1-compatible ordering. The default is `false`. A V1-sha
 How long the source must be continuously unavailable for the partition to count as stably unavailable. Only time during which the job was running and seeing the failure counts: a gap between restarts is not charged, and any successful answer from the source resets the total. ||
 || `min_event_timestamp` | **Type**: `std::optional<unsigned long>`
 Tables whose EventTimestamp is less than MinEventTimestamp are not processed. ||
+|| `allow_v1_migration` | **Type**: `bool`
+**Default value**: `true`
+Ignored legacy parameter retained for compatibility with saved dynamic specs. Before upgrading, complete migration of static table sources to V2. Recovery from V1 or Draining checkpoints is unsupported. ||
 || `max_partition_count` | **Type**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
 **Default value**: `10K`
 Not recommended to change. An upper limit on the number of concurrently active partitions. ||

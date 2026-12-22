@@ -1,5 +1,7 @@
 #include "yql_ytflow.h"
 #include "yql_ytflow_config_clusters.h"
+#include "yql_ytflow_pipeline_ownership.h"
+#include "yql_ytflow_pipeline_runtime.h"
 #include "yql_ytflow_pipeline_spec.h"
 #include "yql_ytflow_prepare.h"
 #include "yql_ytflow_logbroker_cm_clients_cache.h"
@@ -34,8 +36,10 @@
 #include <yt/yt/core/ytree/convert.h>
 #include <yt/yt/core/ytree/fluent.h>
 
-#include <yt/yt/flow/library/cpp/pipeline_helpers/pipeline.h>
+#include <yt/yt/flow/library/cpp/common/pipeline_ui_link.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
+
+#include <yt/yt/flow/library/cpp/pipeline_helpers/pipeline.h>
 
 #include <util/datetime/base.h>
 #include <util/generic/guid.h>
@@ -56,19 +60,6 @@ namespace NYql::NYtflow {
 
 using namespace NNodes;
 
-static const TString VANILLA_OPERATION_ID_ATTRIBUTE = "_yql_ytflow_vanilla_operation_id";
-static const TString VANILLA_INFO_ATTRIBUTE = "_yql_ytflow_vanilla_info";
-static const TString MASTER_LOCK_NODE = "master_lock";
-
-template <typename TValue>
-TMaybe<TValue> ConvertOptional(const std::optional<TValue>& value) {
-    if (value) {
-        return *value;
-    }
-
-    return {};
-}
-
 DECLARE_REFCOUNTED_STRUCT(TSession);
 
 struct TSession
@@ -81,7 +72,7 @@ struct TSession
     IYtTokenResolver::TPtr YtTokenResolver;
     NYT::NConcurrency::IThreadPoolPtr ThreadPool;
 
-    THashMap<TStringBuf, ui32> ComputationCounters;
+    TComputationCounters ComputationCounters;
 
     NYT::TAtomicIntrusivePtr<NYT::NApi::ITransaction> MasterLockTransaction;
     NYT::TPromise<void> AbortedPromise;
@@ -212,17 +203,19 @@ public:
         return future;
     }
 
-    NThreading::TFuture<NCommon::TOperationResult> Run(
-        const TExprNode::TPtr& node, const TRunOptions& options, TExprContext& ctx
-    ) override {
+    NThreading::TFuture<TPublishResult> Run(
+        const TExprNode::TPtr& node,
+        const TRunOptions& options,
+        TExprContext& ctx) override
+    {
         try {
             return DoRun(node, options, ctx);
         } catch (const std::exception& ex) {
-            auto operationResult = NCommon::TOperationResult();
+            auto operationResult = TPublishResult();
             operationResult.SetException(ex, ctx.GetPosition(node->Pos()));
             return NThreading::MakeFuture(std::move(operationResult));
         } catch(...) {
-            auto operationResult = NCommon::TOperationResult();
+            auto operationResult = TPublishResult();
             operationResult.SetStatus(EYqlIssueCode::TIssuesIds_EIssueCode_UNEXPECTED);
             operationResult.AddIssue(TIssue({}, CurrentExceptionMessage()));
             return NThreading::MakeFuture(std::move(operationResult));
@@ -255,9 +248,11 @@ private:
             *session.Credentials);
     }
 
-    NThreading::TFuture<NCommon::TOperationResult> DoRun(
-        const TExprNode::TPtr& node, const TRunOptions& options, TExprContext& ctx
-    ) {
+    NThreading::TFuture<TPublishResult> DoRun(
+        const TExprNode::TPtr& node,
+        const TRunOptions& options,
+        TExprContext& ctx)
+    {
         if (auto publish = TMaybeNode<TYtflowPublish>(node)) {
             return DoPublish(node, options, ctx);
         } else {
@@ -265,9 +260,11 @@ private:
         }
     }
 
-    NThreading::TFuture<NCommon::TOperationResult> DoPublish(
-        const TExprNode::TPtr& node, const TRunOptions& options, TExprContext& ctx
-    ) {
+    NThreading::TFuture<TPublishResult> DoPublish(
+        const TExprNode::TPtr& node,
+        const TRunOptions& options,
+        TExprContext& ctx)
+    {
         YQL_LOG_CTX_ROOT_SESSION_SCOPE(options.SessionId());
 
         auto session = GetSession(options.SessionId());
@@ -352,8 +349,25 @@ private:
         checkMoniumPermissionsAction->Init(node, prepareCtx);
         createMoniumResourcesAction->Init(node, prepareCtx);
 
-        auto publishFuture = AcquireMasterLock(session, *options.Config(), *ConfigClusters_)
-            .Apply(BIND([=] {
+        const auto& config = options.Config();
+        const auto cluster = config->Cluster.Get();
+        YQL_ENSURE(cluster, "Ytflow.Cluster pragma is not set");
+        const auto rpcTimeout = config->_RpcTimeout.Get();
+        YQL_ENSURE(rpcTimeout, "Ytflow._RpcTimeout system setting is not set");
+
+        auto pipelineClient = GetClient(*cluster, GetAuth(*cluster, *config, *session));
+        auto pipelinePath = NPrivate::GetCanonicalPipelinePath(*config);
+        auto mode = config->GetPipelineCreateMode();
+
+        auto prepareResources = BIND([=] (const NPrivate::TLockedYqlPipelineRoot& root) {
+            auto formatVersionFuture = NPrivate::InitializeYqlPipelineFormatVersion(
+                pipelineClient,
+                pipelinePath,
+                root,
+                *rpcTimeout,
+                invoker);
+
+            return formatVersionFuture.Apply(BIND([=] {
                 TVector<NYT::TFuture<void>> independentYtPrepareFutures;
                 for (auto& action : independentYtPrepareActions) {
                     independentYtPrepareFutures.push_back(action->Run(invoker));
@@ -418,32 +432,64 @@ private:
                     std::move(ytPrepareFuture),
                     std::move(logbrokerPrepareFuture),
                     std::move(moniumPrepareFuture)});
-            }).AsyncVia(invoker))
-            .Apply(BIND([
-                =,
-                this,
-                this_ = TIntrusivePtr<IYtflowGateway>(this),
-                pipelineSpec = std::move(pipelineSpec),
-                secureParams = std::move(secureParams),
-                // TODO(ngc224): refactor to eliminate need for manual lifetime extension
-                requestedCredentials = std::move(requestedCredentials),
-                files = std::move(files),
-                independentYtPrepareActions = std::move(independentYtPrepareActions),
-                dependentYtPrepareActions = std::move(dependentYtPrepareActions),
-                createLogbrokerDirectoriesAction = std::move(createLogbrokerDirectoriesAction),
-                createLogbrokerTopicsAndConsumersActions = std::move(logbrokerTopicsAndConsumersActions),
-                createLogbrokerReadRulesAction = std::move(createLogbrokerReadRulesAction),
-                checkMoniumProjectsAction = std::move(checkMoniumProjectsAction),
-                checkMoniumPermissionsAction = std::move(checkMoniumPermissionsAction),
-                createMoniumResourcesAction = std::move(createMoniumResourcesAction)
-            ]() mutable {
-                auto result = ExecPublish(
-                    std::move(pipelineSpec),
-                    options,
-                    std::move(secureParams),
-                    std::move(requestedCredentials),
-                    std::move(files));
+            }).AsyncVia(invoker));
+        });
 
+        auto publish = BIND([
+            =,
+            this,
+            this_ = TIntrusivePtr<IYtflowGateway>(this),
+            pipelineSpec = std::move(pipelineSpec),
+            secureParams = std::move(secureParams),
+            // TODO(ngc224): refactor to eliminate need for manual lifetime extension
+            requestedCredentials = std::move(requestedCredentials),
+            files = std::move(files),
+            independentYtPrepareActions = std::move(independentYtPrepareActions),
+            dependentYtPrepareActions = std::move(dependentYtPrepareActions),
+            createLogbrokerDirectoriesAction = std::move(createLogbrokerDirectoriesAction),
+            createLogbrokerTopicsAndConsumersActions = std::move(logbrokerTopicsAndConsumersActions),
+            createLogbrokerReadRulesAction = std::move(createLogbrokerReadRulesAction),
+            checkMoniumProjectsAction = std::move(checkMoniumProjectsAction),
+            checkMoniumPermissionsAction = std::move(checkMoniumPermissionsAction),
+            createMoniumResourcesAction = std::move(createMoniumResourcesAction)
+        ] () mutable {
+            return ExecPublish(
+                pipelineClient,
+                *rpcTimeout,
+                std::move(pipelineSpec),
+                options,
+                std::move(secureParams),
+                std::move(requestedCredentials),
+                std::move(files));
+        }).AsyncVia(invoker);
+
+        auto publishFuture = StartMasterLockTransaction(session, *config, pipelineClient)
+            .Apply(BIND([=] (const NYT::NApi::ITransactionPtr& transaction) {
+                return NPrivate::AcquireYqlPipelineMasterLock(
+                    pipelineClient,
+                    transaction,
+                    pipelinePath,
+                    mode,
+                    *rpcTimeout,
+                    invoker);
+            }).AsyncVia(invoker))
+            .Apply(BIND([=] (const std::optional<NPrivate::TLockedYqlPipelineRoot>& root) {
+                const bool shouldDeploy = NPrivate::ShouldDeployPipeline(
+                    mode,
+                    NPrivate::DidYqlPipelineExistBeforeDeployment(root),
+                    pipelinePath)
+                    .ValueOrThrow();
+                if (!shouldDeploy) {
+                    session->SetProgress("Keeping existing pipeline", setProgressOptions);
+                    TPublishResult result;
+                    result.SetSuccess();
+                    return NYT::MakeFuture(std::move(result));
+                }
+
+                YQL_ENSURE(root);
+                return prepareResources.Run(*root).Apply(publish);
+            }).AsyncVia(invoker))
+            .Apply(BIND([=] (const TPublishResult& result) {
                 return session->MasterLockTransaction.Acquire()->Commit()
                     .Apply(BIND([=] (const NYT::NApi::TTransactionCommitResult&) {
                         YQL_LOG_CTX_ROOT_SESSION_SCOPE(options.SessionId());
@@ -472,7 +518,7 @@ private:
                     auto error = abortedFuture.GetOrCrash();
                     publishFuture.Cancel(error);
 
-                    return NYT::MakeFuture<NCommon::TOperationResult>(error);
+                    return NYT::MakeFuture<TPublishResult>(error);
                 }
 
                 auto future = publishFuture;
@@ -496,7 +542,7 @@ private:
 
                 return future;
             }).AsyncVia(invoker))
-            .Apply(BIND([=] (const NYT::TErrorOr<NCommon::TOperationResult>& valueOr) {
+            .Apply(BIND([=] (const NYT::TErrorOr<TPublishResult>& resultOrError) {
                 YQL_LOG_CTX_ROOT_SESSION_SCOPE(options.SessionId());
 
                 session->MasterLockTransaction.Reset();
@@ -504,33 +550,18 @@ private:
                 YQL_CLOG(INFO, ProviderYtflow)
                     << "Master lock transaction dropped";
 
-                return NYT::MakeFuture(valueOr);
+                return NYT::MakeFuture(resultOrError);
             }).AsyncVia(invoker));
 
         return NYT::ToArcadiaFuture(std::move(future));
     }
 
-    NYT::TFuture<void> AcquireMasterLock(
-        TSessionPtr session,
+    NYT::TFuture<NYT::NApi::ITransactionPtr> StartMasterLockTransaction(
+        const TSessionPtr& session,
         const TYtflowSettings& config,
-        const TConfigClusters& configClusters
+        const NYT::NApi::IClientPtr& pipelineClient
     ) {
         YQL_LOG_CTX_ROOT_SESSION_SCOPE(session->Id);
-
-        auto cluster = config.Cluster.Get();
-        YQL_ENSURE(cluster, "Ytflow.Cluster pragma is not set");
-        auto pipelineCluster = *cluster;
-
-        auto absolutePipelinePath = NPrivate::GetCanonicalPipelinePath(config);
-
-        auto masterLockPath = NYT::Format(
-            "%v/%v/%v",
-            absolutePipelinePath,
-            YTFLOW_SUBDIRECTORY,
-            MASTER_LOCK_NODE);
-
-        auto pipelineToken = GetAuth(pipelineCluster, config, *session);
-        auto pipelineClient = GetClient(pipelineCluster, pipelineToken);
 
         auto masterLockTimeout = config._MasterLockTimeout.Get();
         YQL_ENSURE(masterLockTimeout, "Ytflow._MasterLockTimeout system setting is not set");
@@ -538,94 +569,86 @@ private:
         auto masterLockPingPeriod = config._MasterLockPingPeriod.Get();
         YQL_ENSURE(masterLockPingPeriod, "Ytflow._MasterLockPingPeriod system setting is not set");
 
-        auto rpcTimeout = config._RpcTimeout.Get();
-        YQL_ENSURE(rpcTimeout, "Ytflow._RpcTimeout system setting is not set");
-
         YQL_CLOG(INFO, ProviderYtflow) << "Starting master lock transaction...";
 
-        NYT::NApi::TCreateNodeOptions createNodeOptions;
-        createNodeOptions.Timeout = *rpcTimeout;
-        createNodeOptions.Recursive = true;
-        createNodeOptions.IgnoreExisting = true;
-
         auto invoker = session->ThreadPool->GetInvoker();
+        auto attributes = NYT::NYTree::CreateEphemeralAttributes();
+        attributes->Set("title", NPrivate::MakeOperationTitle(session->OperationOptions));
+        attributes->Set(
+            "description",
+            NYT::NYTree::ConvertTo<NYT::NYTree::IMapNodePtr>(
+                NYT::NYson::TYsonString{
+                    NYT::NodeToYsonString(NPrivate::MakeOperationDescription(
+                        session->OperationOptions,
+                        config,
+                        *ConfigClusters_)),
+                }));
 
-        return pipelineClient->CreateNode(
-            masterLockPath,
-            NYT::NObjectClient::EObjectType::Document,
-            std::move(createNodeOptions))
-            .Apply(BIND([=](const NYT::NCypressClient::TNodeId&) {
-                auto attributes = NYT::NYTree::CreateEphemeralAttributes();
+        NYT::NApi::TTransactionStartOptions transactionStartOptions;
+        transactionStartOptions.Attributes = std::move(attributes);
+        transactionStartOptions.Timeout = *masterLockTimeout;
+        transactionStartOptions.PingPeriod = *masterLockPingPeriod;
 
-                attributes->Set(
-                    "title",
-                    NPrivate::MakeOperationTitle(session->OperationOptions));
+        return pipelineClient->StartTransaction(
+            NYT::NTransactionClient::ETransactionType::Master,
+            transactionStartOptions)
+            .Apply(BIND([=] (const NYT::NApi::ITransactionPtr& tx) {
+                YQL_LOG_CTX_ROOT_SESSION_SCOPE(session->Id);
+                YQL_CLOG(INFO, ProviderYtflow) << NYT::Format(
+                    "Master lock transaction started: %v",
+                    tx->GetId());
+                session->MasterLockTransaction.Store(tx);
+                tx->SubscribeAborted(BIND([session] (const NYT::TError& error) {
+                    session->AbortedPromise.TrySet(error);
+                }).Via(invoker));
 
-                attributes->Set(
-                    "description",
-                    NYT::NYTree::ConvertTo<NYT::NYTree::IMapNodePtr>(
-                        NYT::NYson::TYsonString{
-                            NYT::NodeToYsonString(NPrivate::MakeOperationDescription(
-                                session->OperationOptions, config, configClusters))
-                        }));
-
-                NYT::NApi::TTransactionStartOptions transactionStartOptions;
-                transactionStartOptions.Attributes = std::move(attributes);
-                transactionStartOptions.Timeout = *masterLockTimeout;
-                transactionStartOptions.PingPeriod = *masterLockPingPeriod;
-
-                return pipelineClient->StartTransaction(
-                    NYT::NTransactionClient::ETransactionType::Master,
-                    transactionStartOptions)
-                    .Apply(BIND([=](const NYT::NApi::ITransactionPtr& tx) {
-                        YQL_LOG_CTX_ROOT_SESSION_SCOPE(session->Id);
-
-                        YQL_CLOG(INFO, ProviderYtflow) << NYT::Format(
-                            "Master lock transaction started: %v",
-                            tx->GetId());
-
-                        session->MasterLockTransaction.Store(tx);
-
-                        tx->SubscribeAborted(BIND([session](const NYT::TError& error) {
-                            session->AbortedPromise.TrySet(error);
-                        }).Via(invoker));
-
-                        NYT::NApi::TLockNodeOptions lockOptions;
-                        lockOptions.Timeout = *rpcTimeout;
-                        lockOptions.Waitable = false;
-
-                        return tx->LockNode(
-                            masterLockPath,
-                            NYT::NCypressClient::ELockMode::Exclusive,
-                            std::move(lockOptions));
-                    }).AsyncVia(invoker)).AsVoid();
+                return tx;
             }).AsyncVia(invoker));
     }
 
-    NCommon::TOperationResult ExecPublish(
+    NYT::TFuture<NPrivate::TPreviousPipelineRun> FindPreviousRun(
+        const NYT::NApi::IClientPtr& pipelineClient,
+        const TYtflowSettings::TConstPtr& config,
+        const TSessionPtr& session,
+        TDuration rpcTimeout
+    ) {
+        YQL_LOG_CTX_ROOT_SESSION_SCOPE(session->Id);
+
+        auto getRuntimeClient = BIND([
+            this,
+            this_ = TIntrusivePtr<IYtflowGateway>(this),
+            config = config,
+            session = session
+        ] (const TString& cluster) {
+            return GetClient(cluster, GetAuth(cluster, *config, *session));
+        });
+        return NPrivate::FindPreviousYqlPipelineRun(
+            pipelineClient,
+            config,
+            ConfigClusters_,
+            getRuntimeClient,
+            rpcTimeout,
+            session->ThreadPool->GetInvoker());
+    }
+
+    TPublishResult ExecPublish(
+        const NYT::NApi::IClientPtr& pipelineClient,
+        TDuration rpcTimeout,
         NYT::NFlow::TPipelineSpecPtr pipelineSpec,
         const TRunOptions& options,
         const THashMap<TString, TString>& secureParams,
         TRequestedCredentials requestedCredentials,
-        TVector<TFile> files
-    ) {
+        TVector<TFile> files)
+    {
         YQL_LOG_CTX_ROOT_SESSION_SCOPE(options.SessionId());
 
         const auto& config = options.Config();
-        auto pipelineCluster = config->Cluster.Get();
         auto runtimeCluster = config->GetRuntimeCluster();
         auto session = GetSession(options.SessionId());
+        auto runtimeClusterToken = GetAuth(runtimeCluster, *config, *session);
 
-        YQL_ENSURE(pipelineCluster, "Ytflow.Cluster pragma is not set");
-
-        auto pipelineClusterToken = GetAuth(
-            *pipelineCluster, *config, *session);
-
-        auto runtimeClusterToken = GetAuth(
-            runtimeCluster, *config, *session);
-
-        auto pipelineClient = GetClient(*pipelineCluster, pipelineClusterToken);
-        auto runtimeClient = GetClient(runtimeCluster, runtimeClusterToken);
+        // Validate the new runtime client's configuration before stopping the previous run.
+        Y_UNUSED(GetClient(runtimeCluster, runtimeClusterToken));
 
         TVector<TTempFileHandle> tempFiles;
 
@@ -646,32 +669,39 @@ private:
             *options.Config(),
             *ConfigClusters_,
             options.UserDataBlocks(),
-            files);
-
-        const auto& pipelinePath = workerConfig["path"].AsString();
+            files,
+            pipelineSpec);
 
         auto setProgressOptions = TSession::TSetProgressOptions{
             .PublicId = options.PublicId(),
             .RuntimeCluster = runtimeCluster,
         };
 
-        auto rpcTimeout = config->_RpcTimeout.Get();
-        YQL_ENSURE(rpcTimeout, "Ytflow._RpcTimeout system setting is not set");
-
         auto logsDirectory = config->_LogsDirectory.Get();
         YQL_ENSURE(logsDirectory, "Ytflow._LogsDirectory system setting is not set");
 
-        auto stopFuture = StopPreviousRun(
-            *pipelineCluster,
-            pipelineClient,
-            pipelinePath,
-            options.Config(),
+        auto stopPreviousRun = BIND([
+            this,
+            this_ = TIntrusivePtr<IYtflowGateway>(this),
+            pipelineClient = pipelineClient,
+            pipelinePath = workerConfig["path"].AsString(),
+            config,
             session,
             setProgressOptions,
-            *rpcTimeout
-        );
-
-        NYT::NConcurrency::WaitFor(stopFuture)
+            rpcTimeout
+        ] (const NPrivate::TPreviousPipelineRun& previousRun) {
+            return StopPreviousRun(
+                pipelineClient,
+                pipelinePath,
+                previousRun,
+                config,
+                session,
+                setProgressOptions,
+                rpcTimeout);
+        }).AsyncVia(session->ThreadPool->GetInvoker());
+        auto futureStop = FindPreviousRun(pipelineClient, config, session, rpcTimeout)
+            .Apply(stopPreviousRun);
+        NYT::NConcurrency::WaitFor(futureStop)
             .ThrowOnError();
 
         // TODO: improve scope restoration as it's not intuitive at all
@@ -714,7 +744,7 @@ private:
                 workerConfig["path"].AsString(),
                 runtimeCluster,
                 /*operationId*/ {},
-                *rpcTimeout))
+                rpcTimeout))
             .ThrowOnError();
 
         // TODO: improve scope restoration as it's not intuitive at all
@@ -742,7 +772,7 @@ private:
         YQL_ENSURE(runVanillaOperation, "Ytflow._RunVanillaOperation system setting is not set");
 
         if (!*runVanillaOperation) {
-            auto operationResult = NCommon::TOperationResult();
+            auto operationResult = TPublishResult();
             operationResult.SetSuccess();
 
             return operationResult;
@@ -770,7 +800,7 @@ private:
                 workerConfig["path"].AsString(),
                 runtimeCluster,
                 operationId.AsString(),
-                *rpcTimeout))
+                rpcTimeout))
             .ThrowOnError();
 
         // TODO: improve scope restoration as it's not intuitive at all
@@ -788,315 +818,106 @@ private:
         YQL_CLOG(INFO, ProviderYtflow) << "Running pipeline...";
         session->SetProgress("Running pipeline", setProgressOptions);
 
-        auto operationResult = NCommon::TOperationResult();
-        operationResult.SetSuccess();
+        TPublishResult result;
+        result.SetSuccess();
+        const auto& cluster = workerConfig["cluster_url"].AsString();
+        const auto& pipelinePath = workerConfig["path"].AsString();
+        result.Task = TPipelineTask{
+            .Cluster = cluster,
+            .PipelinePath = pipelinePath,
+        };
 
-        return operationResult;
+        try {
+            if (auto link = NYT::NFlow::BuildPipelineUiGraphLink(std::string(cluster), pipelinePath)) {
+                result.Task->Url = TString(link->Href);
+            }
+        } catch (const std::exception& ex) {
+            YQL_CLOG(WARN, ProviderYtflow) << "Failed to build the Flow UI link: " << ex.what();
+        }
+
+        return result;
     }
 
     NYT::TFuture<void> StopPreviousRun(
-        TString pipelineCluster,
-        NYT::NApi::IClientPtr pipelineClient,
-        TString pipelinePath,
-        TYtflowSettings::TConstPtr config,
-        TSessionPtr session,
+        const NYT::NApi::IClientPtr& pipelineClient,
+        const NYT::NYPath::TYPath& pipelinePath,
+        const NPrivate::TPreviousPipelineRun& previousRun,
+        const TYtflowSettings::TConstPtr& config,
+        const TSessionPtr& session,
         const TSession::TSetProgressOptions& setProgressOptions,
         TDuration rpcTimeout
     ) {
-        NYT::NApi::TGetNodeOptions getNodeOptions;
-        getNodeOptions.Attributes = NYT::NYTree::TAttributeFilter{
-            VANILLA_OPERATION_ID_ATTRIBUTE,
-            VANILLA_INFO_ATTRIBUTE,
-        };
-
-        getNodeOptions.Timeout = rpcTimeout;
-
-        YQL_CLOG(INFO, ProviderYtflow)
-            << "Getting previous operation info...";
+        YQL_LOG_CTX_ROOT_SESSION_SCOPE(session->Id);
 
         auto invoker = session->ThreadPool->GetInvoker();
+        auto logCtx = NYql::NLog::CurrentLogContextPath();
+        auto gracefulUpdate = config->GracefulUpdate.Get();
+        YQL_ENSURE(gracefulUpdate, "Ytflow.GracefulUpdate pragma is not set");
+        auto updateTimeout = config->UpdateTimeout.Get();
+        YQL_ENSURE(updateTimeout, "Ytflow.UpdateTimeout pragma is not set");
 
-        return pipelineClient->GetNode(
-            pipelinePath,
-            std::move(getNodeOptions))
-            .Apply(BIND([
-                =,
-                this,
-                this_ = TIntrusivePtr<IYtflowGateway>(this),
-                logCtx = NYql::NLog::CurrentLogContextPath()
-            ] (const NYT::NYson::TYsonString& serializedNode) {
-                YQL_LOG_CTX_ROOT_SESSION_SCOPE(logCtx);
+        auto stopFuture = NYT::OKFuture;
+        if (!previousRun.OperationIds.empty()) {
+            if (*gracefulUpdate) {
+                YQL_CLOG(INFO, ProviderYtflow) << "Stopping pipeline...";
 
-                auto node = NYT::NYTree::ConvertTo<NYT::NYTree::INodePtr>(serializedNode);
+                session->SetProgress("Stopping pipeline", setProgressOptions);
 
-                TMaybe<TString> previousOperationId;
-                TMaybe<TString> previousRuntimeCluster;
-                TMaybe<bool> isLegacyAttribute;
+                NYT::NApi::TStopPipelineOptions stopPipelineOptions;
+                stopPipelineOptions.Timeout = rpcTimeout;
 
-                if (auto operationId = node->Attributes()
-                    .Find<TString>(VANILLA_OPERATION_ID_ATTRIBUTE)
-                ) {
-                    previousOperationId = ConvertOptional(operationId);
-                    previousRuntimeCluster = pipelineCluster;
-                    isLegacyAttribute = true;
-                } else if (auto operationInfo = node->Attributes()
-                    .Find<NYT::NYTree::IMapNodePtr>(VANILLA_INFO_ATTRIBUTE)
-                ) {
-                    previousOperationId = ConvertOptional(
-                        operationInfo->FindChildValue<TString>("operation_id"));
+                stopFuture = pipelineClient->StopPipeline(
+                    pipelinePath, std::move(stopPipelineOptions));
+            } else {
+                YQL_CLOG(INFO, ProviderYtflow) << "Pausing pipeline...";
 
-                    previousRuntimeCluster = ConvertOptional(
-                        operationInfo->FindChildValue<TString>("runtime_cluster"));
+                session->SetProgress("Pausing pipeline", setProgressOptions);
 
-                    isLegacyAttribute = false;
-                }
+                NYT::NApi::TPausePipelineOptions pausePipelineOptions;
+                pausePipelineOptions.Timeout = rpcTimeout;
 
-                auto gracefulUpdate = config->GracefulUpdate.Get();
-                YQL_ENSURE(gracefulUpdate, "Ytflow.GracefulUpdate pragma is not set");
-
-                NYT::NFlow::EPipelineState expectedStopState = *gracefulUpdate
-                    ? NYT::NFlow::EPipelineState::Stopped
-                    : NYT::NFlow::EPipelineState::Paused;
-
-                auto updateTimeout = config->UpdateTimeout.Get();
-                YQL_ENSURE(updateTimeout, "Ytflow.UpdateTimeout pragma is not set");
-
-                return FetchPreviousOperations(
-                    previousRuntimeCluster,
-                    previousOperationId,
-                    *config,
-                    session,
-                    rpcTimeout,
-                    invoker)
-                    .Apply(BIND([
-                        =,
-                        this,
-                        this_ = TIntrusivePtr<IYtflowGateway>(this),
-                        waitTimeout = *updateTimeout
-                    ] (const TVector<NYT::NApi::TOperation>& previousOperations) {
-                        YQL_LOG_CTX_ROOT_SESSION_SCOPE(logCtx);
-
-                        if (!previousOperations) {
-                            return NYT::OKFuture;
-                        }
-
-                        auto token = GetAuth(
-                            *previousRuntimeCluster, *config, *session);
-
-                        auto runtimeClient = GetClient(*previousRuntimeCluster, token);
-
-                        TVector<NYT::NScheduler::TOperationId> aliveOperationIds;
-                        for (const auto& operation : previousOperations) {
-                            auto operationState = operation.State;
-                            YQL_ENSURE(operationState, "Unknown operation state");
-
-                            switch (*operationState) {
-                            case NYT::NScheduler::EOperationState::Aborted:
-                            case NYT::NScheduler::EOperationState::Failed:
-                            case NYT::NScheduler::EOperationState::Completed:
-                                break;
-
-                            default:
-                                aliveOperationIds.push_back(*operation.Id);
-                                break;
-                            }
-                        }
-
-                        if (!aliveOperationIds) {
-                            YQL_CLOG(INFO, ProviderYtflow)
-                                << "Found no alive previous operations";
-
-                            return NYT::OKFuture;
-                        }
-
-                        YQL_CLOG(INFO, ProviderYtflow) << NYT::Format(
-                            "Found alive previous operations on cluster %v: %v",
-                            *previousRuntimeCluster,
-                            aliveOperationIds);
-
-                        NYT::TFuture<void> stopFuture;
-
-                        if (*gracefulUpdate) {
-                            YQL_CLOG(INFO, ProviderYtflow) << "Stopping pipeline...";
-
-                            session->SetProgress("Stopping pipeline", setProgressOptions);
-
-                            NYT::NApi::TStopPipelineOptions stopPipelineOptions;
-                            stopPipelineOptions.Timeout = rpcTimeout;
-
-                            stopFuture = pipelineClient->StopPipeline(
-                                pipelinePath, std::move(stopPipelineOptions));
-                        } else {
-                            YQL_CLOG(INFO, ProviderYtflow) << "Pausing pipeline...";
-
-                            session->SetProgress("Pausing pipeline", setProgressOptions);
-
-                            NYT::NApi::TPausePipelineOptions pausePipelineOptions;
-                            pausePipelineOptions.Timeout = rpcTimeout;
-
-                            stopFuture = pipelineClient->PausePipeline(
-                                pipelinePath, std::move(pausePipelineOptions));
-                        }
-
-                        return stopFuture
-                            .Apply(BIND([=] {
-                                NYT::NFlow::WaitPipelineState(
-                                    pipelineClient,
-                                    pipelinePath,
-                                    expectedStopState,
-                                    waitTimeout,
-                                    rpcTimeout);
-                            }).AsyncVia(invoker))
-                            .Apply(BIND([
-                                =,
-                                this,
-                                this_ = TIntrusivePtr<IYtflowGateway>(this)
-                            ] {
-                                return StopOperations(
-                                    aliveOperationIds,
-                                    runtimeClient,
-                                    rpcTimeout,
-                                    logCtx,
-                                    invoker,
-                                    session,
-                                    setProgressOptions);
-                            }).AsyncVia(invoker));
-                    }).AsyncVia(invoker))
-                    .Apply(BIND([=] {
-                        if (!isLegacyAttribute.Defined()) {
-                            return NYT::OKFuture;
-                        }
-
-                        TString attributeName = *isLegacyAttribute
-                            ? VANILLA_OPERATION_ID_ATTRIBUTE
-                            : VANILLA_INFO_ATTRIBUTE;
-
-                        NYT::NApi::TRemoveNodeOptions removeNodeOptions;
-                        removeNodeOptions.Timeout = rpcTimeout;
-
-                        return pipelineClient->RemoveNode(
-                            NYT::Format(
-                                "%v/@%v",
-                                pipelinePath,
-                                attributeName),
-                            std::move(removeNodeOptions));
-                    }).AsyncVia(invoker));
+                stopFuture = pipelineClient->PausePipeline(
+                    pipelinePath, std::move(pausePipelineOptions));
+            }
+            auto expectedStopState = *gracefulUpdate
+                ? NYT::NFlow::EPipelineState::Stopped
+                : NYT::NFlow::EPipelineState::Paused;
+            stopFuture = stopFuture
+                .Apply(BIND([=, waitTimeout = *updateTimeout] {
+                    NYT::NFlow::WaitPipelineState(
+                        pipelineClient,
+                        pipelinePath,
+                        expectedStopState,
+                        waitTimeout,
+                        rpcTimeout);
+                }).AsyncVia(invoker))
+                .Apply(BIND([
+                    =,
+                    this,
+                    this_ = TIntrusivePtr<IYtflowGateway>(this)
+                ] {
+                    return StopOperations(
+                        previousRun.OperationIds,
+                        previousRun.RuntimeClient,
+                        rpcTimeout,
+                        logCtx,
+                        invoker,
+                        session,
+                        setProgressOptions);
                 }).AsyncVia(invoker));
-    }
-
-    NYT::TFuture<TVector<NYT::NApi::TOperation>> FetchPreviousOperations(
-        TMaybe<TString> previousRuntimeCluster,
-        TMaybe<TString> previousOperationId,
-        const TYtflowSettings& config,
-        const TSessionPtr& session,
-        TDuration rpcTimeout,
-        NYT::IInvokerPtr invoker
-    ) {
-        if (!previousRuntimeCluster) {
-            return NYT::MakeFuture<TVector<NYT::NApi::TOperation>>({});
         }
 
-        YQL_CLOG(INFO, ProviderYtflow)
-            << "Fetching previous operations...";
-
-        auto token = GetAuth(
-            *previousRuntimeCluster, config, *session);
-
-        auto runtimeClient = GetClient(*previousRuntimeCluster, token);
-
-        NYT::TFuture<NYT::NApi::TOperation> getOperationFuture;
-        if (previousOperationId) {
-            auto operationId = NYT::NScheduler::TOperationId(
-                NYT::TGuid::FromString(*previousOperationId));
-
-            NYT::NApi::TGetOperationOptions getOperationOptions;
-            getOperationOptions.Attributes = {"id", "state"};
-            getOperationOptions.Timeout = rpcTimeout;
-
-            getOperationFuture = runtimeClient->GetOperation(
-                operationId, std::move(getOperationOptions));
+        if (!previousRun.MetadataAttribute) {
+            return stopFuture;
         }
+        return stopFuture.Apply(BIND([=, attribute = *previousRun.MetadataAttribute] {
+            NYT::NApi::TRemoveNodeOptions removeNodeOptions;
+            removeNodeOptions.Timeout = rpcTimeout;
 
-        NYT::NApi::TListOperationsOptions listOperationsOptions;
-        listOperationsOptions.IncludeArchive = false;
-        listOperationsOptions.IncludeCounters = false;
-        listOperationsOptions.SubstrFilter = "yql_pipeline_path";
-        listOperationsOptions.TypeFilter = NYT::NScheduler::EOperationType::Vanilla;
-        listOperationsOptions.Attributes = {"id", "provided_spec", "state"};
-        listOperationsOptions.Timeout = rpcTimeout;
-
-        auto listOperationsFuture = runtimeClient->ListOperations(
-            std::move(listOperationsOptions));
-
-        auto futures = TVector<NYT::TFuture<void>>{
-            listOperationsFuture.AsVoid()
-        };
-
-        if (getOperationFuture) {
-            futures.push_back(getOperationFuture.AsVoid());
-        }
-
-        return NYT::AllSet(std::move(futures))
-            .Apply(BIND([=] (const std::vector<NYT::TError>&) {
-                THashSet<NYT::NScheduler::TOperationId> operationIds;
-                TVector<NYT::NApi::TOperation> operations;
-
-                if (getOperationFuture) {
-                    auto value = getOperationFuture.GetOrCrash();
-                    if (!value.IsOK()) {
-                        if (value.GetNonTrivialCode() != NYT::NScheduler::EErrorCode::NoSuchOperation) {
-                            return NYT::MakeFuture<TVector<NYT::NApi::TOperation>>(
-                                static_cast<NYT::TError>(value));
-                        }
-                    }
-
-                    operations.push_back(value.ValueOrCrash());
-
-                    YQL_ENSURE(operations.back().Id, "Unknown operation id");
-                    operationIds.emplace(*operations.back().Id);
-                }
-
-                auto listOperationsResultValueOr = listOperationsFuture.GetOrCrash();
-                if (!listOperationsResultValueOr.IsOK()) {
-                    return NYT::MakeFuture<TVector<NYT::NApi::TOperation>>(
-                        static_cast<NYT::TError>(listOperationsResultValueOr));
-                }
-
-                auto listOperationsResult = listOperationsResultValueOr.ValueOrCrash();
-
-                // TODO(ngc224): support operation listing
-                YQL_ENSURE(!listOperationsResult.Incomplete, "Too many operations");
-
-                for (const auto& listedOperation : listOperationsResult.Operations) {
-                    YQL_ENSURE(listedOperation.Id, "Unknown operation id");
-
-                    auto providedSpec = NYT::NYTree::ConvertTo<
-                        NYT::NYTree::IMapNodePtr>(listedOperation.ProvidedSpec);
-
-                    auto providedDescription = providedSpec->FindChildValue<
-                        NYT::NYTree::IMapNodePtr>("description");
-
-                    YQL_ENSURE(
-                        providedDescription,
-                        "Unknown operation description: "
-                            << NYT::Format("%v", *listedOperation.Id));
-
-                    if (!NPrivate::DoesOperationDescriptionMatchPipeline(
-                        *providedDescription,
-                        config,
-                        *ConfigClusters_))
-                    {
-                        continue;
-                    }
-
-                    auto [_, emplaced] = operationIds.emplace(*listedOperation.Id);
-                    if (emplaced) {
-                        operations.push_back(listedOperation);
-                    }
-                }
-
-                return NYT::MakeFuture(std::move(operations));
-            }).AsyncVia(invoker));
+            return pipelineClient->RemoveNode(
+                NYT::Format("%v/@%v", pipelinePath, attribute),
+                std::move(removeNodeOptions));
+        }).AsyncVia(invoker));
     }
 
     NYT::TFuture<void> StopOperations(
@@ -1167,7 +988,7 @@ private:
             NYT::Format(
                 "%v/@%v",
                 pipelinePath,
-                VANILLA_INFO_ATTRIBUTE),
+                NPrivate::VanillaInfoAttribute),
             ysonString,
             std::move(setNodeOptions));
     }

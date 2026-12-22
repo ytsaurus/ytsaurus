@@ -6,6 +6,7 @@ import logging
 import os
 import random
 import typing
+import zlib
 
 import yt.admin.core.operation_pipeline as aops
 from yt.microservices.id_to_path_mapping.client import NodeIdResolver, NodeIdPatcher, get_node_id
@@ -14,19 +15,22 @@ import yt.wrapper as yt
 
 logger = logging.getLogger("access-log-processor")
 
-DEDUPLICATION_WINDOW = 15
+MASTER_DEDUPLICATION_WINDOW_SECONDS = 15
+PROXY_DEDUPLICATION_WINDOW_SECONDS = 5 * 60
 MAP_MEMORY_LIMIT = 160 * 2**20
 REDUCE_CPU_LIMIT = 0.45
 REDUCE_MEMORY_LIMIT = 2 * 2**30
-MAPREDUCE_JOBS_LIMIT = 500
+NODE_ID_PATCHER_QUEUE_LIMIT = 10_000
+MAPREDUCE_JOBS_LIMIT = 250
 DATA_WEIGHT_PER_MAP_JOB = 256 * 2**20
 DATA_WEIGHT_PER_SORT_JOB = 2 * 2**30
 DATA_WEIGHT_PER_REDUCE_JOB = 256 * 2**20
 N_GROUPS = 2**10
+LOG_PERIOD_LENGTHS = {"30min": datetime.timedelta(minutes=30), "1d": datetime.timedelta(days=1)}
 
 
 def row_group(row):
-    return hash(row.cluster + (get_node_id(row.path) or row.path)) % N_GROUPS
+    return zlib.crc32((row.cluster + (get_node_id(row.path) or row.path)).encode()) % N_GROUPS
 
 
 @yt.yt_dataclass
@@ -174,17 +178,21 @@ class OutputRecord:
         return (record,)
 
 
+@yt.with_context
 class AccessLogDeduplicator(yt.TypedJob):
+    MASTER_TABLE_INDEX = 0
+    PROXY_TABLE_INDEX = 1
+
     def __init__(self, users_to_ignore):
-        self.last = None
+        self.last_kept_row_by_table = {}
         self.users_to_ignore = set(users_to_ignore)
 
     def get_intermediate_stream_count(self):
         return 1
 
     def prepare_operation(self, context, preparer):
-        preparer.input(
-            0,
+        preparer.inputs(
+            range(context.get_input_count()),
             type=RawAccessLogRecord,
         )
         preparer.output(
@@ -192,7 +200,7 @@ class AccessLogDeduplicator(yt.TypedJob):
             type=IntermediateRecord,
         )
 
-    def __call__(self, row):
+    def __call__(self, row, context):
         if row.cluster is None or row.cluster == "":
             return
         if row.path is None or row.path == "":
@@ -202,21 +210,31 @@ class AccessLogDeduplicator(yt.TypedJob):
         if row.user in self.users_to_ignore:
             return
         current = IntermediateRecord.from_raw_record(row)
-        if self.last is not None and self.last.is_similar(current):
-            if current.timestamp < self.last.timestamp:
+        table_index = context.get_table_index()
+        if table_index == self.PROXY_TABLE_INDEX and current.type is None:
+            current.type = "table"
+        last = self.last_kept_row_by_table.get(table_index)
+        # TODO(ilyaibraev): Include object ID in deduplication key.
+        if last is not None and last.is_similar(current):
+            if current.timestamp < last.timestamp:
                 raise Exception("Unordered input stream")
-            if current.timestamp - self.last.timestamp < DEDUPLICATION_WINDOW:
+            window = (
+                MASTER_DEDUPLICATION_WINDOW_SECONDS
+                if table_index == self.MASTER_TABLE_INDEX
+                else PROXY_DEDUPLICATION_WINDOW_SECONDS
+            )
+            if current.timestamp - last.timestamp < window:
                 return
         current.expand()
-        self.last = current
+        self.last_kept_row_by_table[table_index] = current
         yield current
 
 
 @yt.reduce_aggregator
 class AccessLogReducer(yt.TypedJob):
-    def __init__(self, cluster, id_path_resolve_table, cluster_to_idx, logger=logger.getChild("reducer")):
+    def __init__(self, node_id_dict_cluster, id_path_resolve_table, cluster_to_idx, logger=logger.getChild("reducer")):
         self._logger = logger
-        self.cluster = cluster
+        self.node_id_dict_cluster = node_id_dict_cluster
         self.id_path_resolve_table = id_path_resolve_table
         self.cluster_to_idx = cluster_to_idx
         self.fields = {field.name for field in dataclasses.fields(OutputRecord)}
@@ -230,7 +248,7 @@ class AccessLogReducer(yt.TypedJob):
         config["backend"] = "rpc"
         config["dynamic_table_retries"] = {"count": 3}
 
-        self.client = yt.YtClient(proxy=self.cluster,
+        self.client = yt.YtClient(proxy=self.node_id_dict_cluster,
                                   token=os.environ.get("YT_SECURE_VAULT_yt_token"),
                                   config=config)
         self.resolver = NodeIdResolver(self.client, self.id_path_resolve_table, logger=self._logger)
@@ -239,7 +257,7 @@ class AccessLogReducer(yt.TypedJob):
             "original_path",
             "destination_path",
             "original_destination_path",
-        ), preserve_order=False, logger=self._logger)
+        ), queue_limit=NODE_ID_PATCHER_QUEUE_LIMIT, preserve_order=False, logger=self._logger)
 
     def finish(self):
         yt.write_statistics({"self.row_count": self.row_count, "self.resolved_from_cache": self.resolved_from_cache, "self.filtered_as_duplicates": self.filtered_as_duplicates})
@@ -280,16 +298,31 @@ def remove_tables(cluster, token, result_root, excess):
     batch_client.commit_batch()
 
 
-def import_table(cluster, network_project, pool, token, log_root, tmp_root, out_root, log_duration, log_name, node_id_dict_path, users_to_ignore, recompute_stale):
+def make_input_log_dirs(master_log_dir, proxy_log_dir):
+    return (master_log_dir, proxy_log_dir) if proxy_log_dir is not None else (master_log_dir,)
+
+
+def is_output_table_stale(stored_mtimes, source_mtimes, master_log_dir):
+    # Master-only imports historically stored a single timestamp.
+    if isinstance(stored_mtimes, str):
+        stored_mtimes = {master_log_dir: stored_mtimes}
+    return any(stored_mtimes.get(log_dir) != mtime for log_dir, mtime in source_mtimes.items())
+
+
+def import_table(
+    cluster, network_project, pool, token, master_log_dir, proxy_log_dir, tmp_root, out_root,
+    log_duration, log_name, node_id_dict_cluster, node_id_dict_path, users_to_ignore, recompute_stale,
+):
     if token is None:
         raise Exception("YT_TOKEN is empty")
+    if node_id_dict_cluster is None:
+        node_id_dict_cluster = cluster
     client = yt.YtClient(cluster, token=token, config=yt.default_config.get_config_from_env())
-    log_dir = log_root
     tmp_dir = tmp_root
     out_dir = out_root
 
     log_name = f"{log_duration}/{log_name}"
-    log_path = f"{log_dir}/{log_name}"
+    log_dirs = make_input_log_dirs(master_log_dir, proxy_log_dir)
 
     all_clusters = client.list("//sys/clusters")
 
@@ -314,13 +347,14 @@ def import_table(cluster, network_project, pool, token, log_root, tmp_root, out_
     source_mtime = None
 
     def skip_import(reason):
-        return aops.Function(
-            lambda: logger.info("Skipping import of table %s, %s", log_path, reason),
-            title=f"Skipping import of table {log_path}, {reason}",
-        )
+        paths = ", ".join(f"{log_dir}/{log_name}" for log_dir in log_dirs)
+        message = f"Skipping import of {paths}, {reason}"
+        return aops.Function(lambda: logger.info(message), title=message)
 
     if recompute_stale:
-        source_mtime = client.get(f"{log_path}/@modification_time")
+        source_mtime = {
+            log_dir: client.get(f"{log_dir}/{log_name}/@modification_time") for log_dir in log_dirs
+        }
         all_up_to_date = True
         for out_cluster in all_clusters:
             if not exists_requests[out_cluster].get_result():
@@ -330,7 +364,7 @@ def import_table(cluster, network_project, pool, token, log_root, tmp_root, out_
             # No stored @source_modification_time: treat as up to date, don't recompute.
             if not stored_mtime_request.is_ok():
                 continue
-            if stored_mtime_request.get_result() != source_mtime:
+            if is_output_table_stale(stored_mtime_request.get_result(), source_mtime, master_log_dir):
                 all_up_to_date = False
         if all_up_to_date:
             return skip_import("it is up to date")
@@ -338,8 +372,12 @@ def import_table(cluster, network_project, pool, token, log_root, tmp_root, out_
         if all(exists_requests[out_cluster].get_result() for out_cluster in all_clusters):
             return skip_import("it already exists")
 
-    table_schema = {field["name"] for field in client.get("{}/@schema".format(log_path))}
-    columns = list(set(RawAccessLogRecord.__dataclass_fields__).intersection(table_schema))
+    input_paths = []
+    for log_dir in log_dirs:
+        log_path = f"{log_dir}/{log_name}"
+        table_schema = {field["name"] for field in client.get(f"{log_path}/@schema")}
+        columns = list(set(RawAccessLogRecord.__dataclass_fields__).intersection(table_schema))
+        input_paths.append(yt.TablePath(log_path, columns=columns))
     resulting_schema = yt.schema.TableSchema.from_row_type(OutputRecord)
     op_spec = {"environment": {}}
     pass_env_variables = ["YT_PROXY", "YT_PROXY_URL_ALIASING_CONFIG", "YT_CONFIG_PATCHES"]
@@ -364,9 +402,7 @@ def import_table(cluster, network_project, pool, token, log_root, tmp_root, out_
             .ordered(True)
             .data_size_per_job(DATA_WEIGHT_PER_MAP_JOB)
             .use_columnar_statistics(True)
-            .input_table_paths([
-                yt.TablePath(log_path, columns=columns),
-            ])
+            .input_table_paths(input_paths)
             .begin_mapper()
                 .spec(op_spec)  # noqa: E131
                 .command(AccessLogDeduplicator(users_to_ignore=users_to_ignore))
@@ -410,7 +446,7 @@ def import_table(cluster, network_project, pool, token, log_root, tmp_root, out_
                 .spec(op_spec)  # noqa: E131
                 .command(
                     AccessLogReducer(
-                        cluster,
+                        node_id_dict_cluster,
                         node_id_dict_path,
                         {out_cluster: idx for idx, out_cluster in enumerate(all_clusters)}
                     )
@@ -436,12 +472,13 @@ def import_table(cluster, network_project, pool, token, log_root, tmp_root, out_
             .data_size_per_sort_job(DATA_WEIGHT_PER_SORT_JOB)
             .data_size_per_reduce_job(DATA_WEIGHT_PER_REDUCE_JOB)
             .use_columnar_statistics(True)
-            .reduce_by(["reduce_group", "random"])
+            .spec({"compute_pivot_keys_from_samples": True})
+            .reduce_by(["reduce_group", "cluster", "path", "random"])
             .begin_reducer()
                 .spec(op_spec)  # noqa: E131
                 .command(
                     AccessLogReducer(
-                        cluster,
+                        node_id_dict_cluster,
                         node_id_dict_path,
                         {out_cluster: idx for idx, out_cluster in enumerate(all_clusters)}
                     )
@@ -462,9 +499,7 @@ def import_table(cluster, network_project, pool, token, log_root, tmp_root, out_
             yt.MapReduceSpecBuilder()
             .title(f"Preprocess access-log rows for {log_name}")  # noqa
             .pool(pool)  # noqa
-            .input_table_paths([
-                yt.TablePath(log_path, columns=columns),
-            ])
+            .input_table_paths(input_paths)
             .map_selectivity_factor(0.1)
             .ordered(True)
             .resource_limits({"user_slots": MAPREDUCE_JOBS_LIMIT})
@@ -483,7 +518,7 @@ def import_table(cluster, network_project, pool, token, log_root, tmp_root, out_
                 .spec(op_spec)
                 .command(
                     AccessLogReducer(
-                        cluster,
+                        node_id_dict_cluster,
                         node_id_dict_path,
                         {out_cluster: idx for idx, out_cluster in enumerate(all_clusters)}
                     )
@@ -567,27 +602,45 @@ def import_table(cluster, network_project, pool, token, log_root, tmp_root, out_
     )
 
 
-def find_diff(cluster, token, log_root, res_root, period, store_from, check_stale):
+def get_store_from(store_for):
+    """
+    :param store_for: None, or retention period of 1d tables in months
+    :return: None, or the name of the oldest 1d table within the retention period
+    """
+    if store_for is None:
+        return None
+    return (
+        datetime.datetime.now() - dateutil.relativedelta.relativedelta(months=store_for)
+    ).strftime("%Y-%m-%d")
+
+
+def find_diff(
+    cluster, token, master_log_dir, proxy_log_dir, res_root, period, store_from, check_stale,
+    stale_delay=datetime.timedelta(0),
+):
     """
     :param cluster: YT cluster
     :param token: YT token
-    :param log_root: map_node with logs
+    :param master_log_dir: directory with master access log tables
+    :param proxy_log_dir: optional directory with proxy access log tables
     :param res_root: map_node in which results must be stored
     :param period: None, 1d or 30min to select which part of logs to process
     :param store_from: None, or string in same form as 1d log names
     :param check_stale: if True, also detect outputs whose @source_modification_time
         differs from the input's @modification_time
+    :param stale_delay: a stale output is reported only after this time has passed
+        since the end of the log table's time window
     :return: (missing tables, excess tables, stale tables)
     """
 
     def path_filter(path, period, store_from=None):
-        if period is None:
-            return True
         if store_from is not None:
             table_date = path.rsplit("/", 1)[-1]
             if "T" not in table_date:
                 if table_date < store_from:
                     return False
+        if period is None:
+            return True
         return path.rsplit("/", 2)[-2] == period
 
     def list_log_tables(root):
@@ -618,13 +671,16 @@ def find_diff(cluster, token, log_root, res_root, period, store_from, check_stal
     yt_client = yt.YtClient(cluster, token=token, config=yt.default_config.get_config_from_env())
     clusters = yt_client.list("//sys/clusters")
 
-    log_tables = list_log_tables(log_root)
+    log_dirs = make_input_log_dirs(master_log_dir, proxy_log_dir)
+    tables_by_source = [list_log_tables(log_dir) for log_dir in log_dirs]
+    log_tables = set.intersection(*tables_by_source)
+    tables_excluded_from_cleanup = set.union(*tables_by_source)
     res_tables = list_res_tables(res_root, clusters)
 
     excess = []
     missing = set()
     for cluster_from_table, tables in res_tables.items():
-        excess.extend((cluster_from_table, *table) for table in tables.difference(log_tables))
+        excess.extend((cluster_from_table, *table) for table in tables.difference(tables_excluded_from_cleanup))
     #     missing.update(log_tables.difference(tables))
     missing.update(log_tables.difference(res_tables[cluster]))
 
@@ -634,7 +690,10 @@ def find_diff(cluster, token, log_root, res_root, period, store_from, check_stal
         if existing:
             batch_client = yt_client.create_batch_client()
             source_mtime_requests = {
-                key: batch_client.get(f"{log_root}/{key[0]}/{key[1]}/@modification_time")
+                key: {
+                    log_dir: batch_client.get(f"{log_dir}/{key[0]}/{key[1]}/@modification_time")
+                    for log_dir in log_dirs
+                }
                 for key in existing
             }
             output_attr_requests = {
@@ -646,11 +705,12 @@ def find_diff(cluster, token, log_root, res_root, period, store_from, check_stal
             }
             batch_client.commit_batch()
 
+            now = datetime.datetime.now()
             for key in existing:
-                source_request = source_mtime_requests[key]
-                if not source_request.is_ok():
+                source_requests = source_mtime_requests[key]
+                if not all(request.is_ok() for request in source_requests.values()):
                     continue
-                source_mtime = source_request.get_result()
+                source_mtime = {log_dir: request.get_result() for log_dir, request in source_requests.items()}
                 is_stale = False
                 for out_cluster in clusters:
                     output_request = output_attr_requests[(out_cluster, key)]
@@ -658,37 +718,59 @@ def find_diff(cluster, token, log_root, res_root, period, store_from, check_stal
                     # treat as up to date, don't recompute.
                     if not output_request.is_ok():
                         continue
-                    if output_request.get_result() != source_mtime:
+                    if is_output_table_stale(output_request.get_result(), source_mtime, master_log_dir):
                         is_stale = True
                         break
-                if is_stale:
+                if not is_stale:
+                    continue
+                window_end = datetime.datetime.fromisoformat(key[1]) + LOG_PERIOD_LENGTHS[key[0]]
+                recompute_from = window_end + stale_delay
+                if now >= recompute_from:
                     stale.append(key)
+                else:
+                    logger.info("Postponing recompute of %s until %s", key, recompute_from)
 
     return sorted(missing), sorted(excess), sorted(stale)
 
 
-def bulk(cluster, log_root, tmp_root, result_root, n_threads, period, pool, max_tables, store_for, network_project, node_id_dict_path, users_to_ignore, token_env_variable, recompute_stale):
-    store_from = None
-    if store_for is not None:
-        store_from = (datetime.datetime.now() + dateutil.relativedelta(months=-6)).strftime("%Y-%m-%d")
+def bulk(
+    cluster, master_log_dir, proxy_log_dir, tmp_root, result_root, n_threads, period, pool, max_tables, store_for,
+    network_project, node_id_dict_cluster, node_id_dict_path, users_to_ignore, token_env_variable,
+    recompute_stale, recompute_stale_delay, keep_1d,
+):
+    store_from = get_store_from(store_for)
     logger.addHandler(logging.StreamHandler())
     logger.level = logging.DEBUG
     token = os.environ.get(token_env_variable)
 
-    new, excess, stale = find_diff(cluster, token, log_root, result_root, period, store_from, recompute_stale)
+    new, excess, stale = find_diff(
+        cluster, token, master_log_dir, proxy_log_dir, result_root, period, store_from,
+        recompute_stale, recompute_stale_delay,
+    )
     logger.info("New version")
-    logger.info("Processing access-logs src: %s -> tmp: %s -> dst: %s.", log_root, tmp_root, result_root)
+    logger.info(
+        "Processing access-logs src: %s -> tmp: %s -> dst: %s.",
+        make_input_log_dirs(master_log_dir, proxy_log_dir), tmp_root, result_root,
+    )
     logger.info("Missing in dst:\n%s", "\n".join(f"    {str(item)}" for item in new))
     logger.info("Excess in dst:\n%s", "\n".join(f"    {str(item)}" for item in excess))
     if recompute_stale:
         logger.info("Stale in dst:\n%s", "\n".join(f"    {str(item)}" for item in stale))
     to_process = (new + stale)[:max_tables]
     logger.info("Process:\n%s", "\n".join(f"    {str(item)}" for item in to_process))
+    if keep_1d:
+        excess = [
+            table for table in excess
+            if table[1] != "1d" or (store_from is not None and table[2] < store_from)
+        ]
     remove_tables(cluster, token, result_root, excess)
     aops.PipelineWatcher(
         aops.Parallel(
             *(
-                import_table(cluster, network_project, pool, token, log_root, tmp_root, result_root, *path, node_id_dict_path, users_to_ignore, recompute_stale)
+                import_table(
+                    cluster, network_project, pool, token, master_log_dir, proxy_log_dir, tmp_root, result_root, *path,
+                    node_id_dict_cluster, node_id_dict_path, users_to_ignore, recompute_stale,
+                )
                 for path in to_process
             ),
             title="Import new access-logs.",
@@ -698,20 +780,26 @@ def bulk(cluster, log_root, tmp_root, result_root, n_threads, period, pool, max_
     ).wait(abort_concurrent_on_fail=False)
 
 
-def import_single(cluster, pool, log_root, tmp_root, result_root, n_threads, path, network_project, node_id_dict_path, users_to_ignore, token_env_variable, recompute_stale):
+def import_single(
+    cluster, pool, master_log_dir, proxy_log_dir, tmp_root, result_root, n_threads, path, network_project,
+    node_id_dict_cluster, node_id_dict_path, users_to_ignore, token_env_variable, recompute_stale,
+):
     logger.addHandler(logging.StreamHandler())
     logger.level = logging.DEBUG
     token = os.environ.get(token_env_variable)
     aops.PipelineWatcher(
         import_table(
-            cluster, network_project, pool, token, log_root, tmp_root, result_root, *(path.rsplit("/", 2)[-2:]), node_id_dict_path, users_to_ignore, recompute_stale
+            cluster, network_project, pool, token, master_log_dir, proxy_log_dir, tmp_root, result_root,
+            *(path.rsplit("/", 2)[-2:]), node_id_dict_cluster, node_id_dict_path, users_to_ignore, recompute_stale,
         ),
         logger,
         max_concurrent_operations=n_threads,
     ).wait(abort_concurrent_on_fail=False)
 
 
-def clear(cluster, log_root, result_root, store_from, token_env_variable):
+def clear(cluster, master_log_dir, proxy_log_dir, result_root, store_for, token_env_variable):
     token = os.environ.get(token_env_variable)
-    _, excess, _ = find_diff(cluster, token, log_root, result_root, None, store_from, False)
+    _, excess, _ = find_diff(
+        cluster, token, master_log_dir, proxy_log_dir, result_root, None, get_store_from(store_for), False,
+    )
     remove_tables(cluster, token, result_root, excess)

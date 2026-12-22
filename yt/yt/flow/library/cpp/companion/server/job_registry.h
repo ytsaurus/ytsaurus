@@ -4,7 +4,7 @@
 
 #include "job.h"
 
-#include <library/cpp/yt/threading/spin_lock.h>
+#include <library/cpp/yt/system/spin_lock.h>
 
 namespace NYT::NFlow::NCompanionServer {
 
@@ -21,12 +21,14 @@ public:
     {
         TJobPtr Job;
         IInvokerPtr Invoker;
+        TDynamicComputationSpecPtr DynamicSpec;
     };
 
     explicit TJobRegistry(IInvokerPtr invoker);
 
-    //! Registers or replaces a job.
-    void PutJob(TJobPtr job);
+    //! Registers or updates a job. When allowed, a compatible update preserves
+    //! the process function and changes the dynamic spec for new leases.
+    void PutJob(TJobPtr job, bool allowReconfigure = false);
     //! Removes a job; unknown ids are ignored (removal is idempotent).
     //! An entry with active leases is only marked: it stops being acquirable
     //! immediately and is erased when the last lease is released, so the
@@ -60,8 +62,10 @@ private:
 
     const IInvokerPtr Invoker_;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, Lock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
     THashMap<TJobId, TEntry> Jobs_;
+
+    TJobPtr FindActiveJob(const TJobId& jobId, const TGuard<TSpinLock>& guard) const;
 };
 
 DEFINE_REFCOUNTED_TYPE(TJobRegistry);

@@ -14,7 +14,7 @@
 
 #include <yt/yt/core/rpc/service_detail.h>
 
-#include <library/cpp/yt/threading/spin_lock.h>
+#include <library/cpp/yt/system/spin_lock.h>
 
 namespace NYT::NChaosClient {
 
@@ -44,6 +44,11 @@ public:
     void ReplyChaosLeaseUnknown();
     void ReplyAllChaosLeaseWatchesDeleted();
 
+    TFuture<void> GetChaosLeasePingBatchReceivedFuture() const;
+    std::vector<std::pair<TChaosLeaseId, bool>> GetPendingChaosLeasePingBatch() const;
+    void ReplyChaosLeasePingBatch(const THashMap<TChaosLeaseId, TError>& errors = {});
+    void ReplyAllChaosLeasePingBatches(const TError& error);
+
 private:
     using TWatchContextPtr = TIntrusivePtr<NRpc::TTypedServiceContext<
         NProto::TReqWatchChaosLease,
@@ -56,11 +61,19 @@ private:
         NTransactionClient::TTimestamp Timestamp = NTransactionClient::NullTimestamp;
     };
 
-    mutable YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, Lock_);
+    using TPingBatchContextPtr = TIntrusivePtr<NRpc::TTypedServiceContext<
+        NProto::TReqPingMultipleChaosLeases,
+        NProto::TRspPingMultipleChaosLeases>>;
+
+    mutable YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
     std::vector<TPendingChaosLeaseWatch> PendingChaosLeaseWatches_;
     TPromise<void> ChaosLeaseWatchReceivedPromise_ = NewPromise<void>();
 
+    std::vector<TPingBatchContextPtr> PendingChaosLeasePingBatches_;
+    TPromise<void> ChaosLeasePingBatchReceivedPromise_ = NewPromise<void>();
+
     DECLARE_RPC_SERVICE_METHOD(NProto, WatchChaosLease);
+    DECLARE_RPC_SERVICE_METHOD(NProto, PingMultipleChaosLeases);
 
     TPendingChaosLeaseWatch TakePendingChaosLeaseWatch();
 };

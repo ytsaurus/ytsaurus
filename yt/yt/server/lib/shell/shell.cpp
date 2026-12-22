@@ -379,7 +379,13 @@ public:
     void TerminateSpecific() override
     {
         if (Instance_) {
-            Instance_->Destroy();
+            try {
+                Instance_->Destroy();
+            } catch (const std::exception& ex) {
+                YT_TLOG_FATAL("Failed to destroy job shell container")
+                    .With("ContainerName", Options_->ContainerName)
+                    .With(ex);
+            }
         }
     }
 
@@ -499,7 +505,7 @@ public:
             try {
                 TFile configFile(executorConfigPath, CreateAlways | WrOnly | Seq | CloseOnExec);
                 TUnbufferedFileOutput output(configFile);
-                NYson::TYsonWriter writer(&output, NYson::EYsonFormat::Pretty);
+                NYson::TBufferedYsonWriter writer(&output, NYson::EYsonFormat::Pretty);
                 Serialize(executorConfig, &writer);
                 writer.Flush();
             } catch (const std::exception& ex) {

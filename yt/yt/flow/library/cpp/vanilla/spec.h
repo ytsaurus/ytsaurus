@@ -1,5 +1,7 @@
 #pragma once
 
+#include <yt/yt/client/security_client/acl.h>
+
 #include <yt/yt/client/ypath/public.h>
 
 #include <yt/yt/core/ytree/public.h>
@@ -44,6 +46,7 @@ struct TVanillaTaskSpec
     //! YT_PROXY_URL_ALIASING_CONFIG, or a YT_FLOW_CONFIG override for external launchers).
     THashMap<std::string, std::string> Environment;
     bool SetContainerCpuLimit = false;
+    bool EnableRpcProxyInJobProxy = false;
 };
 
 //! Operation-level description of a flow vanilla operation.
@@ -65,12 +68,20 @@ struct TVanillaSpec
     //! rebuilt from the environment at operation start. Values never enter the spec.
     std::vector<std::string> SecretEnv;
     std::vector<TVanillaTaskSpec> Tasks;
+    std::optional<NSecurityClient::TSerializableAccessControlList> Acl;
 };
+
+void ValidateVanillaOperationAcl(const NSecurityClient::TSerializableAccessControlList& acl);
 
 //! Builds the YT vanilla operation spec node (the same shape `RunVanilla` materialized, assembled
 //! directly so the launcher and reanimate submit it via `StartOperation`). The result carries only
 //! the `secret_env` names; call InjectSecureVaultFromEnv right before starting to add the vault.
 NYTree::IMapNodePtr BuildVanillaOperationSpec(const TVanillaSpec& spec);
+
+NYTree::IMapNodePtr WithFlowPipelineUiLink(
+    const NYTree::IMapNodePtr& operationSpec,
+    const std::string& pipelineCluster,
+    const NYPath::TYPath& pipelinePath) noexcept;
 
 //! Checks that every name in |secretEnv| is set in the environment; throws otherwise. Called at the
 //! start of a launch, so a missing variable is reported before the binary is uploaded.

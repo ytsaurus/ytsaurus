@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"sync"
 
 	"github.com/cenkalti/backoff/v4"
@@ -84,8 +85,6 @@ func New(yc yt.Client, options ...Option) Client {
 }
 
 type client struct {
-	m sync.Mutex
-
 	yc         yt.Client
 	tx         yt.Tx
 	ctx        context.Context
@@ -95,98 +94,145 @@ type client struct {
 	jobStateKey *keyset.Handle
 	aead        tink.AEAD
 
-	binaryPath ypath.Path
+	binaryUploadGate contextGate
 }
 
-func (mr *client) uploadSelf(ctx context.Context) error {
-	var b backoff.BackOff = backoff.NewExponentialBackOff()
-	if mr.config.UploadSelfBackoff != nil {
-		b = mr.config.UploadSelfBackoff
-	}
-	return backoff.Retry(
-		func() error { return mr.doUploadSelf(ctx) },
-		backoff.WithContext(b, ctx),
-	)
+type contextGate struct {
+	once  sync.Once
+	token chan struct{}
 }
 
-func (mr *client) doUploadSelf(ctx context.Context) error {
-	mr.m.Lock()
-	defer mr.m.Unlock()
-
-	if mr.binaryPath != "" {
+func (g *contextGate) acquire(ctx context.Context) error {
+	g.once.Do(func() {
+		g.token = make(chan struct{}, 1)
+		g.token <- struct{}{}
+	})
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-g.token:
+		if err := ctx.Err(); err != nil {
+			g.release()
+			return err
+		}
 		return nil
 	}
+}
 
-	exePath, err := os.Executable()
+func (g *contextGate) release() {
+	g.token <- struct{}{}
+}
+
+type executable struct {
+	file     *os.File
+	size     int64
+	checksum string
+}
+
+func (e *executable) newReader() io.Reader {
+	return io.NewSectionReader(e.file, 0, e.size)
+}
+
+type executableCache struct {
+	gate   contextGate
+	binary *executable
+}
+
+var selfBinary executableCache
+
+func (c *executableCache) get(ctx context.Context, exePath string) (*executable, error) {
+	if err := c.gate.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer c.gate.release()
+	if c.binary != nil {
+		return c.binary, nil
+	}
+	file, err := os.Open(exePath)
 	if err != nil {
-		return err
+		return nil, backoff.Permanent(err)
 	}
-
-	exe, err := os.Open(exePath)
+	hash := md5.New()
+	size, err := io.Copy(hash, file)
 	if err != nil {
-		return err
+		_ = file.Close()
+		return nil, backoff.Permanent(err)
 	}
-	defer func() { _ = exe.Close() }()
+	// Keep the hashed file open for later uploads even if its path is replaced.
+	c.binary = &executable{file: file, size: size, checksum: hex.EncodeToString(hash.Sum(nil))}
+	return c.binary, nil
+}
 
-	tmpDirPath := mr.config.TmpDirPath
-	if tmpDirPath == "" {
-		tmpDirPath = defaultTmpDir
+func (mr *client) uploadSelf(ctx context.Context) (ypath.Path, error) {
+	if err := mr.binaryUploadGate.acquire(ctx); err != nil {
+		return "", err
+	}
+	defer mr.binaryUploadGate.release()
+	return mr.uploadSelfToCache(ctx)
+}
+
+func (mr *client) uploadSelfToCache(ctx context.Context) (ypath.Path, error) {
+	exePath := "/proc/self/exe"
+	if runtime.GOOS != "linux" {
+		var err error
+		exePath, err = os.Executable()
+		if err != nil {
+			return "", backoff.Permanent(err)
+		}
 	}
 
+	binary, err := selfBinary.get(ctx, exePath)
+	if err != nil {
+		return "", err
+	}
+	return mr.cacheFile(ctx, binary.checksum, func() (io.Reader, error) {
+		return binary.newReader(), nil
+	})
+}
+
+func (mr *client) cacheFile(ctx context.Context, checksum string, open func() (io.Reader, error)) (ypath.Path, error) {
 	cacheDirPath := mr.config.CacheDirPath
 	if cacheDirPath == "" {
 		cacheDirPath = defaultCacheDir
 	}
 
-	cachedPath, err := mr.checkFileInCacheAndUpload(ctx, exe, tmpDirPath, cacheDirPath)
+	cached, err := mr.yc.GetFileFromCache(ctx, checksum, &yt.GetFileFromCacheOptions{CachePath: cacheDirPath})
 	if err != nil {
-		return err
+		return "", classifyCacheUploadError(err, false)
 	}
-	mr.binaryPath = cachedPath.YPath()
-
-	return nil
-}
-
-func (mr *client) checkFileInCacheAndUpload(
-	ctx context.Context,
-	file *os.File,
-	tmpDirPath ypath.Path,
-	cacheDirPath ypath.Path,
-) (ypath.YPath, error) {
-	_, err := mr.yc.CreateNode(ctx, cacheDirPath, yt.NodeMap, &yt.CreateNodeOptions{Recursive: true, IgnoreExisting: true})
-	if err != nil {
-		return nil, err
+	if cached != nil {
+		return cached.YPath(), nil
 	}
 
-	md5, err := calculateMD5(file)
+	_, err = mr.yc.CreateNode(ctx, cacheDirPath, yt.NodeMap, &yt.CreateNodeOptions{Recursive: true, IgnoreExisting: true})
 	if err != nil {
-		return nil, err
+		return "", classifyCacheUploadError(err, false)
 	}
-	path, err := mr.yc.GetFileFromCache(ctx, md5, &yt.GetFileFromCacheOptions{CachePath: cacheDirPath})
+	r, err := open()
 	if err != nil {
-		return nil, err
-	}
-	if path != nil {
-		return path, nil
+		return "", backoff.Permanent(err)
 	}
 
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return nil, err
+	tmpDirPath := mr.config.TmpDirPath
+	if tmpDirPath == "" {
+		tmpDirPath = defaultTmpDir
+	}
+	tmpPath, err := mr.writeFileToTmpDir(ctx, tmpDirPath, &localFileReader{file: r}, true)
+	if err == nil {
+		cached, err = mr.yc.PutFileToCache(ctx, tmpPath, checksum, &yt.PutFileToCacheOptions{CachePath: cacheDirPath})
 	}
 
-	tmpPath, err := mr.writeFileToTmpDir(ctx, tmpDirPath, file, true)
+	// Even a failed create may have reached the server.
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), uploadedFilesRemoveTimeout)
+	defer cancel()
+	cleanupErr := mr.yc.RemoveNode(cleanupCtx, tmpPath, &yt.RemoveNodeOptions{Force: true})
 	if err != nil {
-		return nil, err
+		return "", classifyCacheUploadError(err, true)
 	}
-
-	cachedPath, err := mr.yc.PutFileToCache(ctx, tmpPath, md5, &yt.PutFileToCacheOptions{CachePath: cacheDirPath})
-	if err != nil {
-		return nil, err
+	if cleanupErr != nil {
+		return "", classifyCacheUploadError(cleanupErr, false)
 	}
-	if err := mr.yc.RemoveNode(ctx, tmpPath, &yt.RemoveNodeOptions{Force: true}); err != nil {
-		return nil, err
-	}
-	return cachedPath, nil
+	return cached.YPath(), nil
 }
 
 func (mr *client) writeFileToTmpDir(
@@ -200,7 +246,7 @@ func (mr *client) writeFileToTmpDir(
 
 	_, err = mr.yc.CreateNode(ctx, tmpPath, yt.NodeFile, &yt.CreateNodeOptions{Recursive: true})
 	if err != nil {
-		return
+		return tmpPath, classifyCacheUploadError(err, false)
 	}
 
 	w, err := mr.yc.WriteFile(ctx, tmpPath, &yt.WriteFileOptions{ComputeMD5: computeMD5})
@@ -236,12 +282,4 @@ func (mr *client) operationStartClient() yt.OperationStartClient {
 	}
 
 	return mr.yc
-}
-
-func calculateMD5(r io.Reader) (string, error) {
-	hash := md5.New()
-	if _, err := io.Copy(hash, r); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(hash.Sum(nil)), nil
 }

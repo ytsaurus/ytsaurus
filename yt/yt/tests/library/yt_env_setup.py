@@ -1,4 +1,5 @@
 import yt_commands
+import yt_error_codes
 import yt_sequoia_helpers
 import yt_scheduler_helpers
 
@@ -7,6 +8,7 @@ try:
 except ImportError:
     from yt_tests_opensource_settings import has_tvm_service_support
 
+from yt.common import YtError
 from yt.environment import YTInstance, arcadia_interop
 from yt.environment.api import LocalYtConfig
 from yt.environment.helpers import (
@@ -51,7 +53,6 @@ import yt.yson as yson
 
 import pytest
 
-import inspect
 import copy
 import gc
 import os
@@ -61,10 +62,11 @@ import decorator
 import functools
 import shutil
 import hashlib
+import math
 
 from time import sleep, time
 from threading import Thread
-from typing import Optional
+from concurrent.futures import ThreadPoolExecutor, wait as wait_for_futures
 
 OUTPUT_PATH = None
 SANDBOX_ROOTDIR = None
@@ -74,6 +76,18 @@ _MR_PORTO_LAYER_FILES = {
     "default_layer_path": "rootfs.tar.gz",
 }
 ROOTFS_LAYER_PATH = _MR_PORTO_LAYER_DIR + "/" + _MR_PORTO_LAYER_FILES["default_layer_path"]
+
+_DEFAULT_MEDIUM_NAME = "default"
+_DEFAULT_MEDIUM_CONFIG = {
+    _DEFAULT_MEDIUM_NAME: {},
+}
+# Settings of a MEDIUM_CONFIG entry; "locations_per_node" is either a count for every node or a
+# {node index: count} mapping, the nodes it omits holding none of that medium.
+_MEDIUM_SETTING_DEFAULTS = {
+    "locations_per_node": 1,
+    "create_at_master": True,
+    "master_attributes": {},
+}
 
 ##################################################################
 
@@ -86,49 +100,29 @@ def update_inplace(object, patch):
 ##################################################################
 
 
-class AdditionalThread:
-    def __init__(self, target, name=None):
-        self.name = inspect.getsourcelines(target) if name is None else name
-        self._result = None
-        self._exception = None
-        self._target = target
-        self._thread = Thread(name=name, target=self._run)
-
-    def _run(self):
-        try:
-            self._result = self._target()
-        except Exception as ex:
-            self._exception = ex
-
-    def start(self):
-        self._thread.start()
-
-    def wait(self):
-        yt_commands.print_debug(f"Waiting for additional thread {self.name}")
-        self._thread.join()
-        yt_commands.print_debug(f"Additional thread {self.name} finished")
-
-    def join(self):
-        self.wait()
-        if self._exception is not None:
-            raise self._exception
-        return self._result
-
-
 def with_portals_dir(func):
     """Asks the environment for a //portals map node for the duration of the test."""
     func.requires_portals_dir = True
     return func
 
 
-def with_additional_threads(func):
+def with_additional_threads(func=None, *, max_workers=None):
+    if func is None:
+        return lambda func: with_additional_threads(func, max_workers=max_workers)
+
     def wrapper(func, self, *args, **kwargs):
-        self._additional_threads = []
+        executor = ThreadPoolExecutor(max_workers=max_workers)
+        self._additional_executor = executor
+        self._additional_futures = []
         try:
-            return func(self, *args, **kwargs)
+            with executor:
+                result = func(self, *args, **kwargs)
+                for future in self._additional_futures:
+                    future.result()
+                return result
         finally:
-            for t in self._additional_threads:
-                t.join()
+            del self._additional_executor
+            del self._additional_futures
 
     return decorator.decorate(func, wrapper)
 
@@ -136,7 +130,7 @@ def with_additional_threads(func):
 ##################################################################
 
 
-def prepare_yatest_environment(need_suid, artifact_components=None, force_create_environment=False, extra_artifact_components=None, copy_ytserver=None):
+def prepare_yatest_environment(need_suid, artifact_components=None, force_create_environment=False, extra_artifact_components=None):
     yt.logger.LOGGER.setLevel(logging.DEBUG)
     artifact_components = artifact_components or {}
 
@@ -145,9 +139,6 @@ def prepare_yatest_environment(need_suid, artifact_components=None, force_create
 
     # This env var is used for determining if we are in Devtools' ytexec environment or not.
     ytrecipe = os.environ.get("YT_OUTPUT") is not None
-
-    if copy_ytserver is None:
-        copy_ytserver = not ytrecipe
 
     bin_paths = []
     for path_suffix, components in (("", artifact_components), ("extra", extra_artifact_components)):
@@ -172,7 +163,6 @@ def prepare_yatest_environment(need_suid, artifact_components=None, force_create
             path = arcadia_interop.prepare_yt_environment(
                 destination,
                 binary_root=get_build_root(),
-                copy_ytserver_all=copy_ytserver,
                 need_suid=need_suid and not ytrecipe,
                 artifact_components=components,
             )
@@ -187,44 +177,6 @@ def prepare_yatest_environment(need_suid, artifact_components=None, force_create
         OUTPUT_PATH = SANDBOX_ROOTDIR
 
     return bin_paths
-
-
-class _YtrecipeToolsBinaryMount:
-    def __init__(self, bin_path):
-        # The job shell rbinds this directory as /yt_runtime.
-        self.path = os.path.join(bin_path, "ytserver-tools")
-        self.symlink_target = os.readlink(self.path)
-        self.connection = None
-        self.volume = None
-
-    def mount(self):
-        from porto import Connection
-
-        binary_path = os.path.realpath(self.path)
-        if not os.path.isfile(binary_path):
-            raise RuntimeError("ytserver-tools does not resolve to a regular file: " + self.path)
-
-        self.connection = Connection()
-        try:
-            self.volume = self.connection.CreateVolume(backend="bind", storage=binary_path, read_only="true")
-            # Porto file volumes need a regular file at the link target.
-            os.unlink(self.path)
-            with open(self.path, "wb"):
-                pass
-            self.connection.LinkVolume(self.volume.path, "self", self.path, read_only=True)
-        except Exception:
-            self.close()
-            raise
-
-    def close(self):
-        if self.volume is not None:
-            self.volume.Destroy()
-            self.volume = None
-            self.connection = None
-        if not os.path.islink(self.path):
-            if os.path.lexists(self.path):
-                os.unlink(self.path)
-            os.symlink(self.symlink_target, self.path)
 
 
 def search_binary_path(binary_name):
@@ -314,8 +266,11 @@ def parametrize_external(func):
     index = spec.args.index("external")
 
     def wrapper(func, self, *args, **kwargs):
-        if self.NUM_SECONDARY_MASTER_CELLS == 0 and args[index - 1] is True:
+        external = args[index - 1]
+        if external is True and self.NUM_SECONDARY_MASTER_CELLS == 0:
             pytest.skip("No secondary cells")
+        if external is False and self.ENABLE_TMP_ROOTSTOCK:
+            pytest.skip("Non-external nodes are not supported in Sequoia")
         return func(self, *args, **kwargs)
 
     return pytest.mark.parametrize("external", [False, True])(decorator.decorate(func, wrapper))
@@ -380,6 +335,7 @@ class YTEnvSetup(object):
     DEFER_SECONDARY_CELL_START = False
     ENABLE_SECONDARY_CELLS_CLEANUP = True
     MASTER_CELL_DESCRIPTORS = {}
+    CHUNK_HOST_CELL_TAGS = []
     NUM_NODES = 5
     DEFER_NODE_START = False
     NUM_CHAOS_NODES = 0
@@ -388,6 +344,7 @@ class YTEnvSetup(object):
     NUM_CHAOS_CACHES = 0
     NUM_SCHEDULERS = 0
     DEFER_SCHEDULER_START = False
+    REMOVE_OPERATIONS_ARCHIVE_ON_TEARDOWN = True
     NUM_CONTROLLER_AGENTS = None
     DEFER_CONTROLLER_AGENT_START = False
     ENABLE_HTTP_PROXY = False
@@ -398,7 +355,12 @@ class YTEnvSetup(object):
     NUM_RPC_PROXIES = 2
     DRIVER_BACKEND = "native"
     NODE_PORT_SET_SIZE = None
-    STORE_LOCATION_COUNT = 1
+    # Store location media of the primary cluster, laid out over the locations in declaration order;
+    # the settings are optional, see _MEDIUM_SETTING_DEFAULTS. An asymmetric layout spells out the
+    # per-node counts of every medium involved, including the default one; each node must end up with
+    # the same number of locations. A remote or ground cluster keeps the default medium unless it
+    # declares a MEDIUM_CONFIG_REMOTE_<i> / MEDIUM_CONFIG_GROUND of its own.
+    MEDIUM_CONFIG = _DEFAULT_MEDIUM_CONFIG
     JOB_PROXY_LOG_LOCATION_COUNT = 1
     ARTIFACT_COMPONENTS = {}
     EXTRA_ARTIFACT_COMPONENTS = None
@@ -522,17 +484,11 @@ class YTEnvSetup(object):
     TEST_MAINTENANCE_FLAGS = False
 
     WAIT_FOR_DYNAMIC_CONFIG = True
+    FORCE_ABORT_TRANSACTIONS_ON_CLEANUP = False
 
     ENABLE_MULTIDAEMON = False
 
     ENABLE_LOG_COMPRESSION = True
-
-    # In most cases copying of ytserver is not necessary and slows down tests (COPY_YTSERVER = True makes tests faster).
-    # But in some cases it prevent some problems.
-    # https://ytsaurus.tech/internal/uhTGXN0x7MtRVT
-    # Option can be removed after repairing yt/yt/tests/integration/node.
-    # If COPY_YTSERVER is None, ytrecipe uses symlinks and local tests copy ytserver.
-    COPY_YTSERVER: Optional[bool] = None
 
     @classmethod
     def is_multicell(cls):
@@ -671,15 +627,144 @@ class YTEnvSetup(object):
         return getattr(cls, actual_name)
 
     @classmethod
+    def get_declared_medium_config(cls, cluster_index):
+        param_name = cls._get_param_real_name("MEDIUM_CONFIG", cluster_index)
+        # Only the primary cluster inherits the bare MEDIUM_CONFIG: a remote or ground cluster that
+        # declares none of its own keeps the default medium, so no media are created there.
+        if cluster_index != 0 and param_name == "MEDIUM_CONFIG":
+            return _DEFAULT_MEDIUM_CONFIG
+        return getattr(cls, param_name)
+
+    @classmethod
+    def validate_medium_config(cls, cluster_index):
+        medium_config = cls.get_declared_medium_config(cluster_index)
+        assert medium_config, "MEDIUM_CONFIG must declare at least one medium"
+
+        for medium_name, settings in medium_config.items():
+            assert isinstance(settings, dict), \
+                f"Medium {medium_name!r} settings must be a dict"
+            unknown_settings = settings.keys() - _MEDIUM_SETTING_DEFAULTS.keys()
+            assert not unknown_settings, \
+                f"Medium {medium_name!r} carries unknown settings {sorted(unknown_settings)}"
+
+        media_without_locations = sorted(
+            medium_name
+            for medium_name, settings in medium_config.items()
+            if "locations_per_node" not in settings)
+        assert not media_without_locations or len(media_without_locations) == len(medium_config), \
+            f'Media {media_without_locations} must state "locations_per_node" too, since another medium states its own'
+
+        for medium_name, settings in cls.get_medium_config(cluster_index).items():
+            locations_per_node = settings["locations_per_node"]
+            if isinstance(locations_per_node, dict):
+                node_count = cls.get_param("NUM_NODES", cluster_index)
+                assert all(type(node) is int for node in locations_per_node), \
+                    f'Medium {medium_name!r} must key "locations_per_node" by integer node indexes'
+                assert all(0 <= node < node_count for node in locations_per_node), \
+                    f"Medium {medium_name!r} is assigned to nodes outside [0, {node_count})"
+                assert locations_per_node, \
+                    f"Medium {medium_name!r} is held by no node"
+                counts = locations_per_node.values()
+            else:
+                counts = [locations_per_node]
+            # bool is a subclass of int; reject it.
+            assert all(type(count) is int for count in counts), \
+                f'Medium {medium_name!r} has a non-integer "locations_per_node"'
+            assert all(count >= 1 for count in counts), \
+                f"Medium {medium_name!r} must take at least one store location where it is held"
+
+            create_at_master = settings["create_at_master"]
+            assert isinstance(create_at_master, bool), \
+                f'Medium {medium_name!r} has a non-boolean "create_at_master"'
+            assert create_at_master or medium_name != _DEFAULT_MEDIUM_NAME, \
+                f'Medium {medium_name!r} is builtin, "create_at_master" cannot be false'
+
+            master_attributes = settings["master_attributes"]
+            assert isinstance(master_attributes, dict), \
+                f'Medium {medium_name!r} has a non-dict "master_attributes"'
+            assert "name" not in master_attributes, \
+                f"Medium {medium_name!r} cannot override its own name"
+            assert create_at_master or not master_attributes, \
+                f"Medium {medium_name!r} is not created at master, its creation attributes cannot be applied"
+            assert not master_attributes or medium_name != _DEFAULT_MEDIUM_NAME, \
+                f"Medium {medium_name!r} is builtin, its creation attributes cannot be applied"
+
+    @classmethod
+    def get_medium_config(cls, cluster_index):
+        return {
+            medium_name: {**_MEDIUM_SETTING_DEFAULTS, **settings}
+            for medium_name, settings in cls.get_declared_medium_config(cluster_index).items()
+        }
+
+    @classmethod
+    def get_store_location_media(cls, cluster_index, node_index):
+        media = []
+        for medium_name, settings in cls.get_medium_config(cluster_index).items():
+            locations_per_node = settings["locations_per_node"]
+            count = locations_per_node.get(node_index, 0) \
+                if isinstance(locations_per_node, dict) else locations_per_node
+            media += [medium_name] * count
+        return media
+
+    @classmethod
+    def get_store_location_count(cls, cluster_index):
+        # One count is generated for every node; a node whose media differ in number trips the
+        # assertion in assign_store_location_media.
+        return len(cls.get_store_location_media(cluster_index, 0))
+
+    @classmethod
+    def assign_store_location_media(cls, config, cluster_index, node_index):
+        media = cls.get_store_location_media(cluster_index, node_index)
+        store_locations = config["data_node"]["store_locations"]
+        assert len(store_locations) == len(media), \
+            f"Store location count {len(store_locations)} does not match media {media}"
+        for store_location, medium_name in zip(store_locations, media):
+            store_location["medium_name"] = medium_name
+
+    @classmethod
+    def create_store_location_media(cls, cluster_index):
+        medium_config = cls.get_medium_config(cluster_index)
+        if medium_config.keys() == {_DEFAULT_MEDIUM_NAME}:
+            return
+
+        cluster_name = cls.get_cluster_name(cluster_index)
+        driver = yt_commands.get_driver(cluster=cluster_name)
+        assert driver is not None, f"No driver for cluster {cluster_name}"
+        for medium_name, settings in medium_config.items():
+            medium_exists = yt_commands.exists(f"//sys/media/{medium_name}", driver=driver)
+            if not settings["create_at_master"]:
+                assert not medium_exists, \
+                    f"Medium {medium_name!r} must not exist at master"
+                continue
+            if medium_exists:
+                assert not settings["master_attributes"], \
+                    f"Medium {medium_name!r} already exists, its creation attributes cannot be applied"
+                continue
+            yt_commands.create_domestic_medium(
+                medium_name,
+                # create_domestic_medium inserts "name" into the dict it is given.
+                attributes=dict(settings["master_attributes"]),
+                driver=driver)
+
+    @classmethod
     def partition_items(cls, items):
         if cls.NUM_TEST_PARTITIONS == 1:
             return [items]
 
+        # Rendezvous hashing with bounded loads: no partition exceeds ceil(n / N) tests,
+        # and adding or removing a test moves only a few others unless ceil(n / N) changes.
+        # NB: Assignment depends on the whole set of collected items, so it must be the same
+        # when listing and when running tests.
+        def get_hash(key):
+            return hashlib.md5(key.encode("utf-8")).hexdigest()
+
+        capacity = math.ceil(len(items) / cls.NUM_TEST_PARTITIONS)
         partitions = [[] for _ in range(cls.NUM_TEST_PARTITIONS)]
-        for item in items:
-            nodeid = item.nodeid.encode("utf-8")
-            hexdigest = hashlib.md5(nodeid).hexdigest()
-            partitions[int(hexdigest, 16) % len(partitions)].append(item)
+        for item in sorted(items, key=lambda item: get_hash(item.nodeid)):
+            index = max(
+                (index for index, partition in enumerate(partitions) if len(partition) < capacity),
+                key=lambda index: get_hash(f"{item.nodeid}#{index}"))
+            partitions[index].append(item)
         return partitions
 
     @classmethod
@@ -707,6 +792,8 @@ class YTEnvSetup(object):
 
     @classmethod
     def create_yt_cluster_instance(cls, index, path):
+        cls.validate_medium_config(index)
+
         modify_configs_func = functools.partial(cls.apply_config_patches, cluster_index=index, cluster_path=path)
         modify_dynamic_configs_func = functools.partial(cls.apply_node_dynamic_config_patches, cluster_index=index)
         modify_rpc_proxy_dynamic_configs_func = functools.partial(cls.apply_rpc_proxy_dynamic_config_patches, cluster_index=index)
@@ -862,7 +949,7 @@ class YTEnvSetup(object):
             enable_log_compression=cls.ENABLE_LOG_COMPRESSION,
             log_compression_method="zstd" if cls.ENABLE_LOG_COMPRESSION else None,
             node_port_set_size=cls.get_param("NODE_PORT_SET_SIZE", index),
-            store_location_count=cls.get_param("STORE_LOCATION_COUNT", index),
+            store_location_count=cls.get_store_location_count(index),
             job_proxy_log_location_count=cls.get_param("JOB_PROXY_LOG_LOCATION_COUNT", index),
             node_io_engine_type=cls.get_param("NODE_IO_ENGINE_TYPE", index),
             node_use_direct_io_for_reads=cls.get_param("NODE_USE_DIRECT_IO_FOR_READS", index),
@@ -1021,6 +1108,12 @@ class YTEnvSetup(object):
     def setup_class(cls, test_name=None, run_id=None):
         logging.basicConfig(level=logging.INFO)
 
+        cls.CHUNK_HOST_CELL_TAGS = sorted(
+            int(cell_tag)
+            for cell_tag, descriptor in cls.MASTER_CELL_DESCRIPTORS.items()
+            if "chunk_host" in descriptor["roles"]
+        )
+
         # COMPAT(kvk1920): drop when compat tests version will become >= 25.2.
         cls._maybe_skip_compat_tests_for_sequoia()
 
@@ -1038,13 +1131,15 @@ class YTEnvSetup(object):
         # TODO(ignat): Rename Env to env
         cls.Env = None
         cls.remote_envs = []
+        cls._remote_start_executor = None
+        cls._remote_start_futures = []
 
         if test_name is None:
-            test_name = cls.__name__
+            # Classes in different modules may share a name; their working directories must not.
+            test_name = f"{cls.__module__.rsplit('.', 1)[-1]}.{cls.__name__}"
         cls.test_name = test_name
 
         cls.liveness_checkers = []
-        cls._ytrecipe_tools_binary_mount = None
 
         log_rotator = Checker(reopen_logs)
         log_rotator.daemon = True
@@ -1057,7 +1152,6 @@ class YTEnvSetup(object):
             artifact_components=cls.ARTIFACT_COMPONENTS,
             force_create_environment=cls.FORCE_CREATE_ENVIRONMENT,
             extra_artifact_components=cls.EXTRA_ARTIFACT_COMPONENTS,
-            copy_ytserver=cls.COPY_YTSERVER,
         )
         cls.path_to_test = os.path.join(SANDBOX_ROOTDIR, test_name)
 
@@ -1094,13 +1188,6 @@ class YTEnvSetup(object):
             cls.VALIDATE_SEQUOIA_TREE_CONSISTENCY = False
 
         try:
-            if os.environ.get("YT_OUTPUT") is not None and cls._get_effective_job_environment_type() == "porto":
-                tools_path = os.path.join(cls.bin_path, "ytserver-tools")
-                # COPY_YTSERVER=True puts a regular hardlink here; the directory rbind exposes it.
-                # Otherwise ytrecipe uses a symlink to ytserver-all outside bin, so bind the file.
-                if os.path.islink(tools_path):
-                    cls._ytrecipe_tools_binary_mount = _YtrecipeToolsBinaryMount(cls.bin_path)
-                    cls._ytrecipe_tools_binary_mount.mount()
             cls.start_envs()
             for cluster_index, env in enumerate(cls.combined_envs):
                 if env is None or not cls._should_setup_mr_porto_layers(cluster_index):
@@ -1211,6 +1298,7 @@ class YTEnvSetup(object):
                 cls._setup_cluster_configuration(cluster_index, clusters, client)
             if cls.has_ground(cluster_index):
                 cls._setup_sequoia_tables(cluster_index)
+            cls.create_store_location_media(cluster_index)
             if cluster_index == 0:
                 cls.on_masters_started()
 
@@ -1230,9 +1318,18 @@ class YTEnvSetup(object):
 
         cls.Env.start(on_masters_started_func=lambda client: on_masters_started(0, client))
 
-        for cluster_index in range(1, cls.NUM_REMOTE_CLUSTERS + 1):
+        def start_remote_env(cluster_index):
             env = cls.combined_envs[cluster_index]
             env.start(on_masters_started_func=lambda client: on_masters_started(cluster_index, client))
+
+        if cls.remote_envs:
+            # Parent-death signals follow the spawning thread, whose lifetime must cover the servers.
+            cls._remote_start_executor = ThreadPoolExecutor(max_workers=cls.NUM_REMOTE_CLUSTERS)
+            for cluster_index in range(1, cls.NUM_REMOTE_CLUSTERS + 1):
+                cls._remote_start_futures.append(cls._remote_start_executor.submit(start_remote_env, cluster_index))
+            wait_for_futures(cls._remote_start_futures)
+            for future in cls._remote_start_futures:
+                future.result()
 
         yt_commands.wait_drivers()
 
@@ -1259,7 +1356,7 @@ class YTEnvSetup(object):
             driver = yt_commands.get_driver(cluster=cls.get_cluster_name(cluster_index))
             if yt_commands.is_multicell and not cls.DEFER_SECONDARY_CELL_START:
                 if cls.get_param("ENABLE_SYS_OPERATIONS_ROOTSTOCK", cluster_index):
-                    cls._wait_for_sequoia_node_host_available(driver)
+                    cls._wait_for_sequoia_node_host_available(driver, cluster_index)
                     yt_commands.remove("//sys/operations", force=True, driver=driver)
                     yt_commands.create("rootstock", "//sys/operations", force=True, driver=driver)
                 elif "11" in cls.get_param("MASTER_CELL_DESCRIPTORS", 0) and \
@@ -1315,21 +1412,20 @@ class YTEnvSetup(object):
         ground_reign = app.try_get_target_reign()
         assert ground_reign is not None
 
-        with log_level_override(yt.logger.LOGGER, logging.ERROR):
-            for bundle in ("sequoia-cypress", "sequoia-chunks"):
-                yt_commands.create_tablet_cell_bundle(
-                    bundle,
-                    attributes=copy.deepcopy(yt_sequoia_helpers.CELL_BUNDLE_CONFIG),
-                    driver=ground_driver)
-            ground_index = cluster_index + cls.get_ground_index_offset()
-            cls._restore_sequoia_bundles_options(ground_index)
-            yt_sequoia.initialization.initialize_ground(app, ground_reign)
-            for bundle in ("sequoia-cypress", "sequoia-chunks"):
-                yt_commands.sync_create_cells(
-                    1,
-                    tablet_cell_bundle=bundle,
-                    driver=ground_driver)
-            yt_sequoia.initialization.mount_tables(app, ground_reign)
+        for bundle in ("sequoia-cypress", "sequoia-chunks"):
+            yt_commands.create_tablet_cell_bundle(
+                bundle,
+                attributes=copy.deepcopy(yt_sequoia_helpers.CELL_BUNDLE_CONFIG),
+                driver=ground_driver)
+        ground_index = cluster_index + cls.get_ground_index_offset()
+        cls._restore_sequoia_bundles_options(ground_index)
+        yt_sequoia.initialization.initialize_ground(app, ground_reign)
+        for bundle in ("sequoia-cypress", "sequoia-chunks"):
+            yt_commands.sync_create_cells(
+                1,
+                tablet_cell_bundle=bundle,
+                driver=ground_driver)
+        yt_sequoia.initialization.mount_tables(app, ground_reign)
 
     @classmethod
     def apply_node_dynamic_config_patches(cls, config, ytserver_version, cluster_index):
@@ -1352,6 +1448,8 @@ class YTEnvSetup(object):
         if resend_full_job_info:
             yt_commands.print_debug("Resend full job info is enabled")
             config["%true"]["exec_node"]["controller_agent_connector"]["resend_full_job_info"] = True
+
+        config["%true"]["exec_node"].setdefault("chunk_cache", {})["disk_space_gap_bytes"] = 0
 
         cls._apply_effective_config_patch(config, "DELTA_DYNAMIC_NODE_CONFIG", cluster_index)
 
@@ -1379,19 +1477,24 @@ class YTEnvSetup(object):
             return
 
         for cell_tag in cls.get_param("MASTER_CELL_DESCRIPTORS", cluster_index):
-            assert cell_tag in cell_tags
+            assert cell_tag in cell_tags, (
+                f"Unknown master cell tag {cell_tag} in MASTER_CELL_DESCRIPTORS "
+                f"(cluster index: {cluster_index}, configured cell tags: {cell_tags})"
+            )
 
     @classmethod
     def apply_config_patches(cls, configs, ytserver_version, cluster_index, cluster_path):
+        cell_tags = [configs["master"]["primary_cell_tag"]] + configs["master"]["secondary_cell_tags"]
+        cls._validate_cell_descriptors(cluster_index, cell_tags)
         multidaemon_config = configs["multi"]
 
-        for cell_index, cell_tag in enumerate([configs["master"]["primary_cell_tag"]] + configs["master"]["secondary_cell_tags"]):
+        for cell_index, cell_tag in enumerate(cell_tags):
             for peer_index, config in enumerate(configs["master"][cell_tag]):
                 cls._apply_effective_config_patch(config, "DELTA_MASTER_CONFIG", cluster_index)
                 if not cls.get_param("USE_SEQUOIA", cluster_index):
                     config["skip_sequoia_initialization"] = True
                 cls.update_timestamp_provider_config(config, cluster_index)
-                cls.update_sequoia_connection_config(config, cluster_index)
+                cls.update_sequoia_connection_config(config["cluster_connection"], cluster_index)
                 cls.update_transaction_supervisor_config(config, cluster_index)
                 cls.update_master_replication_card_cache_config(
                     config,
@@ -1464,21 +1567,35 @@ class YTEnvSetup(object):
 
         for index, config in enumerate(configs["controller_agent"]):
             update_inplace(config, YTEnvSetup._DEFAULT_DELTA_CONTROLLER_AGENT_CONFIG)
+
+            master_version = "trunk"
+            controller_agent_version = "trunk"
+            for version, components in cls.ARTIFACT_COMPONENTS.items():
+                if "master" in components:
+                    master_version = version
+                if "controller_agent" in components:
+                    controller_agent_version = version
+
             if not cls._is_ground_cluster(index) and \
                     (cls.get_param("ENABLE_CYPRESS_TRANSACTIONS_IN_SEQUOIA", index) or
                      cls.get_param("ENABLE_SYS_OPERATIONS_ROOTSTOCK", index)):
                 assert cls.get_param("ENABLE_CYPRESS_TRANSACTIONS_IN_SEQUOIA", index)
-                for version, components in cls.ARTIFACT_COMPONENTS.items():
-                    yt_commands.print_debug(f"version = {version}, components = {components}")
-                    if "controller_agent" not in components:
-                        continue
-                    # COMPAT(kvk1920)
-                    if version == "trunk" or version >= "25_4":
-                        continue
+
+                # COMPAT(kvk1920)
+                if controller_agent_version != "trunk" and controller_agent_version < "25_4":
                     update_inplace(config, {
                         "set_committed_attribute_via_transaction_action": False,
                         "commit_operation_cypress_node_changes_via_system_transaction": True,
                     })
+
+            # COMPAT(kvk1920)
+            if (controller_agent_version == "trunk" or controller_agent_version >= "26_1") and \
+                    (master_version == "trunk" or master_version >= "26_1"):
+                yt_commands.print_debug("Using lazy trasaction externalization in CA")
+                update_inplace(config, {"controller_agent": {
+                    "use_lazy_transaction_externalization": True,
+                }})
+
             # COMPAT(pogorelov): controller-agent versions before 26.2 default to
             # the legacy sorted pool; force the new one to match trunk behavior.
             controller_agent_version = None
@@ -1512,17 +1629,24 @@ class YTEnvSetup(object):
             shared_dir = os.path.join(cluster_path, "tmp")
             if not os.path.exists(shared_dir):
                 os.mkdir(shared_dir)
-            config["exec_node"].setdefault("root_fs_binds", []).append({
+            test_bind = {
                 "internal_path": shared_dir,
                 "external_path": shared_dir,
                 "read_only": False,
-            })
+            }
+            config["exec_node"].setdefault("root_fs_binds", []).append(test_bind)
+            if cls._get_effective_job_environment_type() == "porto":
+                config["exec_node"]["slot_manager"]["job_environment"].setdefault(
+                    "test_sidecar_binds",
+                    [],
+                ).append(test_bind)
 
             if node_flavors_length != 0:
                 config["flavors"] = cls.DELTA_NODE_FLAVORS[index]
 
             cls.update_timestamp_provider_config(config, cluster_index)
-            cls.update_sequoia_connection_config(config, cluster_index)
+            cls.update_sequoia_connection_config(config["cluster_connection"], cluster_index)
+            cls.assign_store_location_media(config, cluster_index, index)
             cls.modify_node_config(config, cluster_index)
 
             yt_output = os.environ.get("YT_OUTPUT")
@@ -1574,13 +1698,14 @@ class YTEnvSetup(object):
             if not cls.get_param("USE_SEQUOIA", cluster_index):
                 config["skip_sequoia_initialization"] = True
             cls.update_timestamp_provider_config(config, cluster_index)
-            cls.update_sequoia_connection_config(config, cluster_index)
+            cls.update_sequoia_connection_config(config["cluster_connection"], cluster_index)
             cls.modify_cypress_proxy_config(config, cluster_index)
             multidaemon_config["daemons"][f"cypress_proxy_{index}"]["config"] = config
 
         for key, config in configs["driver"].items():
             cls._apply_effective_config_patch(config, "DELTA_DRIVER_CONFIG", cluster_index)
             cls.update_timestamp_provider_config(config, cluster_index)
+            cls.update_sequoia_connection_config(config, cluster_index)
             cls.modify_driver_config(config)
 
         cls._apply_effective_config_patch(configs["rpc_driver"], "DELTA_RPC_DRIVER_CONFIG", cluster_index)
@@ -1616,7 +1741,7 @@ class YTEnvSetup(object):
             return
 
         ground_cluster_name = cls.get_cluster_name(cluster_index + cls.get_ground_index_offset())
-        update_inplace(config["cluster_connection"], {
+        update_inplace(config, {
             "sequoia_connection": {
                 "ground_cluster_name": ground_cluster_name,
                 "ground_cluster_connection_update_period": 500,
@@ -1666,23 +1791,25 @@ class YTEnvSetup(object):
 
     @classmethod
     def teardown_class(cls):
-        try:
-            if cls.liveness_checkers:
-                for checker in cls.liveness_checkers:
-                    checker.stop()
+        if cls.liveness_checkers:
+            for checker in cls.liveness_checkers:
+                checker.stop()
 
+        wait_for_futures(cls._remote_start_futures)
+        try:
             for env in cls.ground_envs + [cls.Env] + cls.remote_envs:
                 if env is None:
                     continue
                 env.stop()
                 env.remove_runtime_data()
 
-            yt_commands.terminate_drivers()
-            gc.collect()
         finally:
-            if cls._ytrecipe_tools_binary_mount is not None:
-                cls._ytrecipe_tools_binary_mount.close()
-                cls._ytrecipe_tools_binary_mount = None
+            if cls._remote_start_executor is not None:
+                cls._remote_start_executor.shutdown()
+                cls._remote_start_executor = None
+
+        yt_commands.terminate_drivers()
+        gc.collect()
 
         class_duration = time() - cls._start_time
         class_limit = (2 if is_sanitizer_build() else 1) * cls.CLASS_TEST_LIMIT
@@ -1718,15 +1845,37 @@ class YTEnvSetup(object):
             env.restore_default_rpc_proxy_dynamic_config()
 
     @classmethod
-    def _wait_for_sequoia_node_host_available(cls, driver):
+    def _wait_for_sequoia_node_host_available(cls, driver, cluster_index):
         yt_commands.print_debug("Waiting for cell with \"sequoia_node_host\" role")
-        wait(lambda: yt_commands.create(
-            "rootstock",
-            "//check_cell_role",
-            force=True,
-            driver=driver),
-            ignore_exceptions=True)
-        yt_commands.remove("//check_cell_role", force=True, driver=driver)
+        expected_cell_tags = {
+            int(cell_tag)
+            for cell_tag, descriptor in cls.get_param("MASTER_CELL_DESCRIPTORS", cluster_index).items()
+            if "sequoia_node_host" in descriptor["roles"]
+        }
+        assert expected_cell_tags
+
+        def check_cell_role():
+            yt_commands.remove("//check_cell_role", force=True, driver=driver)
+            return yt_commands.create("rootstock", "//check_cell_role", force=True, driver=driver)
+
+        def proxies_have_sequoia_node_hosts():
+            proxies = yt_commands.ls("//sys/cypress_proxies", driver=driver)
+            if len(proxies) != cls.get_param("NUM_CYPRESS_PROXIES", cluster_index):
+                return False
+
+            paths = [
+                f"//sys/cypress_proxies/{proxy}/orchid/master_cell_directory/role_to_cell_tags/sequoia_node_host"
+                for proxy in proxies
+            ]
+            # COMPAT(babenko): Older Cypress proxies do not expose cached master cell roles.
+            if any(not yt_commands.exists(path, driver=driver) for path in paths):
+                wait(check_cell_role, ignore_exceptions=True)
+                yt_commands.remove("//check_cell_role", force=True, driver=driver)
+                return True
+
+            return all(set(yt_commands.get(path, driver=driver)) == expected_cell_tags for path in paths)
+
+        wait(proxies_have_sequoia_node_hosts)
 
     def setup_cluster(self, method, cluster_index):
         driver = yt_commands.get_driver(cluster=self.get_cluster_name(cluster_index))
@@ -1755,7 +1904,6 @@ class YTEnvSetup(object):
 
         self._restore_globals(
             cluster_index=cluster_index,
-            scheduler_count=scheduler_count,
             scheduler_pool_trees_root=scheduler_pool_trees_root,
             driver=driver,
         )
@@ -1845,6 +1993,7 @@ class YTEnvSetup(object):
                 orchids.append("//sys/controller_agents/instances/{}/orchid/controller_agent".format(instance))
             orchids.append("//sys/scheduler/orchid/scheduler")
             _wait_for_configs(orchids)
+            self._wait_for_scheduler_state_restored(driver=driver)
 
         if not self.get_param("ENABLE_SYS_OPERATIONS_ROOTSTOCK", cluster_index) and \
                 self.get_param("USE_SEQUOIA", cluster_index) and \
@@ -1854,7 +2003,7 @@ class YTEnvSetup(object):
                         "MASTER_CELL_DESCRIPTORS",
                         cluster_index
                     ).values()):
-            self._wait_for_sequoia_node_host_available(driver)
+            self._wait_for_sequoia_node_host_available(driver, cluster_index)
 
         if self.get_param("ENABLE_TMP_ROOTSTOCK", cluster_index) and not self._is_ground_cluster(cluster_index):
             assert self.get_param("USE_SEQUOIA", cluster_index)
@@ -1953,18 +2102,26 @@ class YTEnvSetup(object):
             wait(self._has_bundle_controller_transaction)
 
     def teardown_method(self, method, wait_for_nodes=True):
-        self._maybe_cleanup_additional_threads()
-
         yt_commands._zombie_responses[:] = []
 
-        for cluster_index, env in enumerate([self.Env] + self.remote_envs + self.ground_envs):
-            if env is None:
-                continue
+        envs = [self.Env] + self.remote_envs + self.ground_envs
+        try:
+            for cluster_index, env in enumerate(envs):
+                if env is None:
+                    continue
 
-            env.check_liveness(callback_func=emergency_exit_within_tests)
+                env.check_liveness(callback_func=emergency_exit_within_tests)
 
-            driver = yt_commands.get_driver(cluster=self.get_cluster_name(cluster_index))
-            self._master_exit_read_only_sync(env, driver=driver)
+                driver = yt_commands.get_driver(cluster=self.get_cluster_name(cluster_index))
+                self._master_exit_read_only_sync(env, driver=driver)
+
+                # Node registration can precede RPC readiness needed by cleanup.
+                if wait_for_nodes:
+                    env.synchronize(component="node")
+        finally:
+            for env in envs:
+                if env is not None:
+                    env.discard_pending_waits()
 
         for cluster_index, env in enumerate([self.Env] + self.remote_envs):
             self.teardown_cluster(method, cluster_index, wait_for_nodes)
@@ -1995,12 +2152,21 @@ class YTEnvSetup(object):
 
         self._abort_transactions(driver=driver)
 
+        # The upcoming gc_collect() calls wait for the zombie queue to drain.
+        yt_commands.set("//sys/@config/object_manager/gc_sweep_period", 10, driver=driver)
+
         if self.get_param("USE_SEQUOIA", cluster_index):
             scions = yt_commands.ls("//sys/scions", driver=driver)
             for scion in scions:
                 if yt_commands.get(f"#{scion}/@path", driver=driver) == "//sys/operations":
                     continue
-                yt_commands.remove(f"#{scion}", driver=driver)
+                while True:
+                    try:
+                        yt_commands.remove(f"#{scion}", driver=driver)
+                        break
+                    except YtError as error:
+                        if not error.contains_code(yt_error_codes.Unavailable):
+                            raise
             yt_commands.gc_collect(driver=driver)
 
             if self._is_ground_cluster(cluster_index):
@@ -2011,7 +2177,10 @@ class YTEnvSetup(object):
 
                 # NB: //sys/schemas links for object types added by a master update
                 # are mirrored to ground and are never removed.
-                paths_to_ignore = ["//sys/operations", "//sys/pools", "//sys/strawberry", "//sys/schemas"]
+                paths_to_ignore = [
+                    "//sys/operations", "//sys/pools", "//sys/strawberry", "//sys/schemas",
+                    "//sys/account_tree", "//sys/cluster_masters",
+                ]
 
                 non_empty_tables = list(yt_sequoia.DESCRIPTORS.get_group("resolve_tables"))
 
@@ -2102,7 +2271,10 @@ class YTEnvSetup(object):
         test_cleanup.abort_transactions(
             list_action=lambda *args, **kwargs: yt_commands.ls(*args, driver=driver, **kwargs),
             abort_action=lambda transaction_id: requests.append(
-                yt_commands.make_batch_request(abort_command, transaction_id=transaction_id)),
+                yt_commands.make_batch_request(
+                    abort_command,
+                    transaction_id=transaction_id,
+                    force=self.FORCE_ABORT_TRANSACTIONS_ON_CLEANUP)),
             exists_action=lambda *args, **kwargs: yt_commands.exists(*args, driver=driver, **kwargs),
             get_action=lambda *args, **kwargs: yt_commands.get(*args, driver=driver, **kwargs))
 
@@ -2209,6 +2381,14 @@ class YTEnvSetup(object):
         except KeyError:
             return None
 
+    @classmethod
+    def add_cleanup_ignore_object_ids(cls, *object_ids):
+        """Preserve objects across per-method cleanup without modifying parent classes."""
+        cls._cleanup_ignore_object_ids = [
+            *getattr(cls, "_cleanup_ignore_object_ids", []),
+            *object_ids,
+        ]
+
     def _remove_objects(self, enable_secondary_cells_cleanup, driver=None):
         def list_multiple_action(list_kwargs):
             responses = yt_commands.execute_batch(
@@ -2314,7 +2494,6 @@ class YTEnvSetup(object):
 
     def _restore_globals(self,
                          cluster_index,
-                         scheduler_count,
                          scheduler_pool_trees_root,
                          driver=None):
         dynamic_master_config = self._apply_master_dynamic_config_patches(get_dynamic_master_config(), cluster_index)
@@ -2401,9 +2580,6 @@ class YTEnvSetup(object):
         if should_set_default_config:
             yt_commands.set(scheduler_pool_trees_root + "/default/@config", default_pool_tree_config, driver=driver)
 
-        if scheduler_count > 0:
-            self._wait_for_scheduler_state_restored(driver=driver)
-
     @classmethod
     def _apply_cypress_proxy_dynamic_config_patches(cls, config, cluster_index):
         if cls.get_param("ENABLE_TMP_ROOTSTOCK", cluster_index):
@@ -2481,7 +2657,15 @@ class YTEnvSetup(object):
         if not cls.TEST_MAINTENANCE_FLAGS and cls.Env.get_component_version("ytserver-master").abi >= (23, 1):
             config["node_tracker"]["forbid_maintenance_attribute_writes"] = True
 
-        config.setdefault("chunk_service", {})
+        # COMPAT(kvk1920)
+        master_version = "trunk"
+        for version, components in cls.ARTIFACT_COMPONENTS.items():
+            if "master" in components:
+                master_version = version
+                break
+        if master_version == "trunk" or master_version >= "26_1":
+            config.setdefault("transaction_manager", {})["enable_lazy_transaction_externalization"] = True
+            config.setdefault("chunk_service", {})["use_lazy_transaction_externalization"] = True
 
         # COMPAT(cherepashka): YT-27231, drop after enable_location_indexes_in_data_node_heartbeats will be enabled by default.
         if cls.combined_envs[cluster_index].yt_config.enable_multidaemon:
@@ -2687,6 +2871,7 @@ class YTEnvSetup(object):
                 yt_commands.make_batch_request(abort_command, operation_id=operation_id)),
             remove_action=lambda *args, **kwargs: remove_requests.append(
                 yt_commands.make_batch_request("remove", *args, **kwargs)),
+            remove_operations_archive=self.REMOVE_OPERATIONS_ARCHIVE_ON_TEARDOWN,
         )
 
         for response in yt_commands.execute_batch(abort_requests, driver=driver):
@@ -2795,30 +2980,39 @@ class YTEnvSetup(object):
         # Resource holders are released asynchronously after a job vanishes, so the
         # resource manager may still report acquired resources right after the active
         # job count drops to zero. Poll instead of checking once.
-        resource_types = ["pending_resources", "acquired_resources"]
+        resource_types = ["pending_resources", "acquired_resources", "releasing_resources"]
+        cleanup_delays_released = False
+
+        def resources_released():
+            nonlocal cleanup_delays_released
+            nonzero = get_nonzero_resources(resource_types)
+            if (not cleanup_delays_released and
+                    any(type == "releasing_resources" for _, type, _ in nonzero) and
+                    not any("node" in components for components in self.ARTIFACT_COMPONENTS.values())):
+                config = yt_commands.get("//sys/cluster_nodes/@config", driver=driver)
+                if not config:
+                    config["%true"] = {}
+                for patch in config.values():
+                    update_inplace(patch, {
+                        "exec_node": {"job_controller": {"testing": {"release_job_cleanup_delays": True}}},
+                    })
+                yt_commands.set("//sys/cluster_nodes/@config", config, driver=driver)
+                cleanup_delays_released = True
+            return not nonzero
+
         try:
-            wait(lambda: not get_nonzero_resources(resource_types), iter=300)
+            wait(resources_released)
         except WaitFailed:
             nonzero = get_nonzero_resources(resource_types)
             assert not nonzero, "\n".join(
                 f"Node {node} has non-zero {type}: {value}" for node, type, value in nonzero)
 
-    def spawn_additional_thread(self, target, name=None):
-        assert \
-            hasattr(self, "_additional_threads"), \
-            "@with_additional_threads is required to use additional threads"
-        t = AdditionalThread(name=name, target=target)
-        t.start()
-        self._additional_threads.append(t)
-        return t
-
-    def _maybe_cleanup_additional_threads(self):
-        if not hasattr(self, "_additional_threads"):
-            return
-
-        for t in self._additional_threads:
-            t.wait()
-        del self._additional_threads
+    def submit_additional_task(self, target):
+        assert hasattr(self, "_additional_executor"), \
+            "@with_additional_threads is required to submit additional tasks"
+        future = self._additional_executor.submit(target)
+        self._additional_futures.append(future)
+        return future
 
     def _update_specific_nodes_dynamic_config(self, nodes, config):
         new_config = yt_commands.get("//sys/cluster_nodes/@config")

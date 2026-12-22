@@ -17,7 +17,7 @@ PEERDIR(
     yt/yt/library/containers/cri
     yt/yt/library/stockpile
     yt/yt/server/lib/misc
-    yt/yt/server/lib/rpc_proxy
+    yt/yt/server/lib/api_service
 
     yt/yt_proto/yt/client
 )

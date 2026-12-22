@@ -58,7 +58,6 @@ private:
         context->AnnotateRequest()
             .With("QueryId", queryId)
             .With("Async", request->async())
-            .With("BuildRowsets", request->build_rowsets())
             .With("RowCountLimit", request->row_count_limit());
 
         if (ComponentStateChecker_->IsComponentBanned()) {
@@ -147,10 +146,23 @@ private:
             ? FromProto<TQueryId>(request->query_id())
             : TQueryId::Create();
 
-        context->AnnotateRequest()
-            .With("QueryId", queryId);
+        NYqlPlugin::TProgressOptions progressOptions;
+        if (request->has_progress_options()) {
+            progressOptions.MainRevision = request->progress_options().has_main_revision()
+                ? std::make_optional<ui32>(request->progress_options().main_revision())
+                : std::nullopt;
+            progressOptions.ProgressRevision = request->progress_options().has_progress_revision()
+                ? std::make_optional<ui32>(request->progress_options().progress_revision())
+                : std::nullopt;
+        }
 
-        response->MergeFrom(YqlAgent_->GetQueryProgress(queryId));
+        context->AnnotateRequest()
+            .With("QueryId", queryId)
+            .With("ProgressOptions.MainRevision", progressOptions.MainRevision)
+            .With("ProgressOptions.ProgressRevision", progressOptions.ProgressRevision);
+
+        response->MergeFrom(YqlAgent_->GetQueryProgress(queryId, progressOptions));
+
         context->Reply();
     }
 

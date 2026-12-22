@@ -21,7 +21,7 @@
 #include <yt/yt/core/concurrency/serialized_invoker.h>
 #include <yt/yt/core/concurrency/context_switch.h>
 
-#include <library/cpp/yt/threading/atomic_object.h>
+#include <library/cpp/yt/system/atomic_object.h>
 
 namespace NYT::NChaosElection {
 
@@ -36,24 +36,63 @@ using namespace NYTree;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-inline static constexpr TStringBuf LockKeyColumn = "lock_key";
-inline static constexpr TStringBuf LeaderLeaseIdColumn = "leader_lease_id";
-inline static constexpr TStringBuf LeaderNameColumn = "leader_name";
-inline static constexpr TStringBuf LeaseTimeoutColumn = "lease_timeout";
-inline static constexpr TStringBuf LastPingTimeColumn = "last_ping_time";
-
 TTableSchemaPtr GetChaosElectionLockTableSchema()
 {
     return New<TTableSchema>(
         std::vector<TColumnSchema>{
-            TColumnSchema(std::string(LockKeyColumn), EValueType::String).SetSortOrder(ESortOrder::Ascending),
-            TColumnSchema(std::string(LeaderLeaseIdColumn), EValueType::String),
-            TColumnSchema(std::string(LeaderNameColumn), EValueType::String),
-            TColumnSchema(std::string(LeaseTimeoutColumn), EValueType::Uint64),
-            TColumnSchema(std::string(LastPingTimeColumn), EValueType::Uint64),
+            TColumnSchema(LockKeyColumn, EValueType::String).SetSortOrder(ESortOrder::Ascending),
+            TColumnSchema(LeaderLeaseIdColumn, EValueType::String),
+            TColumnSchema(LeaderNameColumn, EValueType::String),
+            TColumnSchema(LeaseTimeoutColumn, EValueType::Uint64),
+            TColumnSchema(LastPingTimeColumn, EValueType::Uint64),
         },
         /*strict*/ true,
         /*uniqueKeys*/ true);
+}
+
+std::optional<std::string> FindChaosElectionLeader(
+    const IClientPtr& client,
+    const NYPath::TYPath& lockTablePath,
+    TStringBuf groupName)
+{
+    auto nameTable = New<TNameTable>();
+    auto lockKeyColumnId = nameTable->RegisterName(LockKeyColumn);
+
+    TLookupRowsOptions options;
+    options.ColumnFilter = TColumnFilter({
+        nameTable->RegisterName(LeaderNameColumn),
+        nameTable->RegisterName(LeaderLeaseIdColumn),
+        nameTable->RegisterName(LeaseTimeoutColumn),
+        nameTable->RegisterName(LastPingTimeColumn),
+    });
+
+    auto rowBuffer = New<TRowBuffer>();
+    TUnversionedRowBuilder keyBuilder;
+    keyBuilder.AddValue(MakeUnversionedStringValue(groupName, lockKeyColumnId));
+    auto key = rowBuffer->CaptureRow(keyBuilder.GetRow());
+
+    auto lookupResult = WaitFor(client->LookupRows(
+        lockTablePath,
+        nameTable,
+        MakeSharedRange(std::vector<TUnversionedRow>{key}, rowBuffer),
+        options))
+        .ValueOrThrow();
+
+    auto rows = lookupResult.Rowset->GetRows();
+    if (rows.Empty()) {
+        return std::nullopt;
+    }
+
+    std::optional<std::string> leaderName;
+    TChaosLeaseId leaseId;
+    std::optional<TDuration> leaseTimeout;
+    std::optional<TInstant> lastPingTime;
+    FromUnversionedRow(rows[0], &leaderName, &leaseId, &leaseTimeout, &lastPingTime);
+    if (!leaseId || !leaseTimeout || !lastPingTime || TInstant::Now() >= *lastPingTime + *leaseTimeout) {
+        return std::nullopt;
+    }
+
+    return leaderName;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -161,7 +200,7 @@ private:
 
     IPrerequisitePtr Lease_;
 
-    NThreading::TAtomicObject<NPrerequisiteClient::TPrerequisiteId> PrerequisiteId_;
+    TAtomicObject<NPrerequisiteClient::TPrerequisiteId> PrerequisiteId_;
 
     std::atomic<bool> IsActive_ = false;
 

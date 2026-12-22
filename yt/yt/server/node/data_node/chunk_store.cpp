@@ -253,7 +253,7 @@ TFuture<void> TChunkStore::InitializeLocation(const TStoreLocationPtr& location)
 
             location->InitializeIds();
 
-            if (location->GetState() == ELocationState::Crashed) {
+            if (location->GetState() != ELocationState::Enabling) {
                 return;
             }
 
@@ -600,7 +600,7 @@ void TChunkStore::OnChunkRegistered(const IChunkPtr& chunk)
 
 void TChunkStore::UpdateExistingChunk(
     const IChunkPtr& chunk,
-    const NThreading::TWriterGuard<NThreading::TReaderWriterSpinLock>& /*guard*/)
+    const TWriterGuard<TReaderWriterSpinLock>& /*guard*/)
 {
     YT_ASSERT_THREAD_AFFINITY_ANY();
     YT_ASSERT_WRITER_SPINLOCK_AFFINITY(ChunkMapLock_);
@@ -614,10 +614,7 @@ void TChunkStore::UpdateExistingChunk(
 
     auto journalChunk = chunk->AsJournalChunk();
 
-    TChunkEntry oldChunkEntry;
-    TChunkEntry newChunkEntry;
-
-    oldChunkEntry = DoFindExistingChunk(chunk);
+    auto oldChunkEntry = DoFindExistingChunk(chunk);
     if (!oldChunkEntry.Chunk) {
         YT_TLOG_DEBUG("Journal chunk no longer exists and will not be updated")
             .With("ChunkId", journalChunk->GetId())
@@ -627,7 +624,7 @@ void TChunkStore::UpdateExistingChunk(
         return;
     }
 
-    newChunkEntry = DoUpdateChunk(oldChunkEntry.Chunk, chunk);
+    auto newChunkEntry = DoUpdateChunk(oldChunkEntry.Chunk, chunk);
 
     location->UpdateUsedSpace(newChunkEntry.DiskSpace - oldChunkEntry.DiskSpace);
 
@@ -825,7 +822,7 @@ TChunkStore::TPerLocationChunkMap TChunkStore::GetPerLocationChunks()
 }
 
 TChunkStore::TPerLocationChunkMap TChunkStore::GetPerLocationChunksUnsafe(
-    const NThreading::TReaderGuard<NThreading::TReaderWriterSpinLock>& /*guard*/)
+    const TReaderGuard<TReaderWriterSpinLock>& /*guard*/)
 {
     YT_ASSERT_THREAD_AFFINITY_ANY();
     YT_ASSERT_SPINLOCK_AFFINITY(ChunkMapLock_);
@@ -1201,14 +1198,14 @@ bool TChunkStore::ShouldSkipWriteThrottlingLocations()
         : Config_->SkipWriteThrottlingLocations;
 }
 
-NThreading::TReaderGuard<NThreading::TReaderWriterSpinLock> TChunkStore::AcquireChunkMapReaderLock()
+TReaderGuard<TReaderWriterSpinLock> TChunkStore::AcquireChunkMapReaderLock()
 {
     YT_ASSERT_THREAD_AFFINITY_ANY();
 
     return ReaderGuard(ChunkMapLock_);
 }
 
-NThreading::TWriterGuard<NThreading::TReaderWriterSpinLock> TChunkStore::AcquireChunkMapWriterLock()
+TWriterGuard<TReaderWriterSpinLock> TChunkStore::AcquireChunkMapWriterLock()
 {
     YT_ASSERT_THREAD_AFFINITY_ANY();
 

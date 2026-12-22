@@ -1,20 +1,23 @@
-from yt_env_setup import YTEnvSetup, is_asan_build, is_debug_build, Restarter, NODES_SERVICE
+from yt_env_setup import YTEnvSetup, is_asan_build, is_debug_build, Restarter, NODES_SERVICE, CONTROLLER_AGENTS_SERVICE
 
 from yt_commands import (
     authors, print_debug, raises_yt_error, wait, wait_breakpoint, release_breakpoint, with_breakpoint, create,
-    ls, get, set, create_pool, write_file, read_table, write_table, map, vanilla, get_job,
+    ls, get, set, create_pool, write_file, read_table, write_table, map, vanilla, get_job, get_job_spec,
     update_nodes_dynamic_config, update_controller_agent_config, remember_controller_agent_config,
-    run_test_vanilla, sync_create_cells)
+    run_test_vanilla, sync_create_cells, create_tmpdir, extract_statistic_v2)
 
 from yt_scheduler_helpers import scheduler_orchid_pool_path
 
 from yt_helpers import read_structured_log, write_log_barrier
 
 import yt.environment.init_operations_archive as init_operations_archive
+import yt.yson as yson
 
 from yt.common import update
 import pytest
 
+import os
+import shlex
 import string
 import socket
 import time
@@ -42,8 +45,8 @@ while len(a) * 100000 < {memory}:
 """
 
 
-def create_memory_script(memory, before_action=""):
-    return MEMORY_SCRIPT.format(before_action=before_action, memory=memory, after_action="time.sleep(5.0)").encode("ascii")
+def create_memory_script(memory, before_action="", after_action="time.sleep(5.0)"):
+    return MEMORY_SCRIPT.format(before_action=before_action, memory=memory, after_action=after_action).encode("ascii")
 
 
 ###############################################################################################
@@ -153,7 +156,6 @@ class TestMemoryReserveFactor(YTEnvSetup):
     DELTA_CONTROLLER_AGENT_CONFIG = {
         "controller_agent": {
             "user_job_memory_digest_precision": 0.05,
-            # To be sure that 20 jobs is enough to avoid outliers.
             "user_job_memory_reserve_quantile": 0.8,
         }
     }
@@ -171,14 +173,22 @@ class TestMemoryReserveFactor(YTEnvSetup):
     @authors("ignat", "max42")
     @pytest.mark.timeout(300)
     def test_memory_reserve_factor(self):
-        job_count = 20
+        # With 15 samples from preceding jobs, the 0.8 quantile tolerates three high outliers.
+        job_count = 16
 
         create("table", "//tmp/t_in")
         write_table("//tmp/t_in", [{"key": i} for i in range(job_count)])
         create("table", "//tmp/t_out")
 
         create("file", "//tmp/mapper.py")
-        write_file("//tmp/mapper.py", create_memory_script(memory=200 * 10 ** 6), attributes={"executable": True})
+        # Give the job proxy's one-second memory watchdog time to sample the allocation.
+        write_file(
+            "//tmp/mapper.py",
+            create_memory_script(memory=200 * 10 ** 6, after_action="time.sleep(2.0)"),
+            attributes={
+                "executable": True,
+            },
+        )
 
         controller_agent_address = ls("//sys/controller_agents/instances")[0]
         from_barrier = write_log_barrier(controller_agent_address)
@@ -348,10 +358,14 @@ class TestMemoryReserveMultiplier(YTEnvSetup):
                 before_action="time.sleep(5)",
                 # Higher memory is necessary due to additional ytserver-exec memory footprint.
                 memory=250 * 10 ** 6,
+                # Hold the memory until the test has seen both overdraft aborts.
+                after_action=with_breakpoint(
+                    "import subprocess; subprocess.call('''BREAKPOINT''', shell=True, executable='/bin/bash')",
+                ),
             ))
 
         op = run_test_vanilla(
-            track=True,
+            track=False,
             command="python3 mapper.py",
             job_count=1,
             spec={
@@ -362,6 +376,11 @@ class TestMemoryReserveMultiplier(YTEnvSetup):
                 "user_job_memory_digest_default_value": 0.4,
                 "file_paths": ["//tmp/mapper.py"],
             })
+
+        # Jobs with 160MB and 240MB reserves are aborted for overdraft; the 400MB one completes.
+        wait(lambda: op.get_job_count("aborted") == 2, timeout=60)
+        release_breakpoint()
+        op.track()
 
         time.sleep(1)
 
@@ -489,9 +508,19 @@ class TestMemoryReserveMultiplier(YTEnvSetup):
         create("table", "//tmp/out", attributes={"replication_factor": 1})
         write_table("//tmp/in", [{"key": string.ascii_letters + str(value)} for value in range(5 * 1000 * 1000)])
 
+        first_attempt_marker = os.path.join(create_tmpdir("first_attempt"), "started")
+
         create("file", "//tmp/mapper.py", attributes={"replication_factor": 1, "executable": True})
         write_file("//tmp/mapper.py", b"""#!/usr/bin/env python3
+import os
+import sys
 import time
+
+try:
+    os.close(os.open(sys.argv[1], os.O_CREAT | os.O_EXCL))
+    first_attempt = True
+except FileExistsError:
+    first_attempt = False
 
 chunk = bytes(1024 * 1024)
 with open("tmpfs/blob", "wb") as blob:
@@ -504,13 +533,14 @@ anon = bytearray(60 * 1024 * 1024)
 for offset in range(0, len(anon), 4096):
     anon[offset] = 1
 
-# Stay alive briefly so the overdraft is detected when the reserve is not large enough.
-time.sleep(5)
+# The first attempt stays alive until the overdraft aborts it: had it exited, the job would complete instead.
+if first_attempt:
+    time.sleep(1000)
 """)
 
         op = map(
             track=False,
-            command="python3 mapper.py",
+            command="python3 mapper.py {}".format(first_attempt_marker),
             in_="//tmp/in",
             out="//tmp/out",
             spec={
@@ -568,6 +598,225 @@ time.sleep(5)
         # must attribute it to the user job and apply the resource-overdraft memory
         # multiplier (1.5) to the user-job reserve on the retry.
         assert user_job_memory_reserves[1] >= user_job_memory_reserves[0] * 1.4
+
+
+###############################################################################################
+
+
+@pytest.mark.skipif(is_asan_build(), reason="This test does not work under ASAN")
+@pytest.mark.skipif(is_debug_build(), reason="This test does not work under Debug build")
+class TestAdaptiveTmpfsMemoryReserve(YTEnvSetup):
+    ENABLE_MULTIDAEMON = False  # Checks structured logs and controller revival.
+    NUM_MASTERS = 1
+    NUM_NODES = 1
+    NUM_SCHEDULERS = 1
+    USE_PORTO = True
+
+    DELTA_NODE_CONFIG = {
+        "resource_limits": {
+            "user_jobs": {"type": "static", "value": 2 * 1024 ** 3},
+        },
+        "job_resource_manager": {
+            "resource_limits": {"cpu": 1, "user_slots": 1},
+        },
+        "exec_node": {
+            "job_proxy": {
+                "always_abort_on_memory_reserve_overdraft": False,
+            },
+        },
+    }
+
+    @staticmethod
+    def _get_user_job_spec(job_id):
+        return yson.loads(get_job_spec(job_id))["job_spec_ext"]["user_job_spec"]
+
+    @authors("pavook")
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_initial_reserve(self, enabled):
+        spec = {"enable_adaptive_tmpfs_memory_reserve": True} if enabled else {}
+        memory_limit = 512 * 1024 ** 2
+        tmpfs_size = 400 * 1024 ** 2
+        op = run_test_vanilla(
+            with_breakpoint("BREAKPOINT"),
+            spec=spec,
+            task_patch={
+                "memory_limit": memory_limit,
+                "memory_reserve_factor": 0.25,
+                "tmpfs_path": "tmpfs",
+                "tmpfs_size": tmpfs_size,
+            },
+        )
+        job_id, = wait_breakpoint(op)
+        job_spec = self._get_user_job_spec(job_id)
+        assert job_spec["enable_adaptive_tmpfs_memory_reserve"] == enabled
+        assert job_spec["memory_reserve"] == (memory_limit // 4 if enabled else tmpfs_size)
+        release_breakpoint()
+        op.track()
+
+    @authors("pavook")
+    @pytest.mark.parametrize("revive", [False, True])
+    def test_learning_and_revival(self, revive):
+        if revive:
+            # Wait for the single-node upload settings to take effect before enabling snapshots.
+            update_controller_agent_config("snapshot_writer/upload_replication_factor", 1)
+            update_controller_agent_config("snapshot_writer/min_upload_replication_factor", 1)
+            update_controller_agent_config("snapshot_period", 500)
+        update_controller_agent_config("user_job_memory_reserve_quantile", 0.5)
+        op = run_test_vanilla(
+            with_breakpoint("dd if=/dev/zero of=tmpfs/blob bs=1M count=240; BREAKPOINT"),
+            job_count=2,
+            spec={"enable_adaptive_tmpfs_memory_reserve": True, "max_failed_job_count": 1},
+            task_patch={
+                "memory_limit": 512 * 1024 ** 2,
+                "memory_reserve_factor": 0.1,
+                "tmpfs_path": "tmpfs",
+                "tmpfs_size": 450 * 1024 ** 2,
+            },
+        )
+        first_job_id, = wait_breakpoint(op)
+        assert self._get_user_job_spec(first_job_id)["memory_reserve"] < 100 * 1024 ** 2
+
+        def has_observed_tmpfs_usage():
+            if error := op.get_error():
+                raise error
+            return (
+                extract_statistic_v2(
+                    op.get_statistics(),
+                    "user_job.max_memory_including_tmpfs",
+                    job_state="running",
+                    job_type="task",
+                ) or 0
+            ) >= 240 * 1024 ** 2
+
+        wait(has_observed_tmpfs_usage)
+        if revive:
+            op.wait_for_fresh_snapshot()
+            with Restarter(self.Env, CONTROLLER_AGENTS_SERVICE):
+                pass
+            op.wait_for_state("running")
+        release_breakpoint(job_id=first_job_id)
+
+        second_job_id, = wait_breakpoint(op, check_fn=lambda jobs: len(jobs) == 1 and first_job_id not in jobs)
+        job_spec = self._get_user_job_spec(second_job_id)
+        assert job_spec["enable_adaptive_tmpfs_memory_reserve"]
+        assert 240 * 1024 ** 2 <= job_spec["memory_reserve"] < 400 * 1024 ** 2
+        release_breakpoint()
+        op.track()
+        assert op.get_job_count("failed", from_orchid=False) == 0
+        assert op.get_job_count("aborted", from_orchid=False) == 0
+
+    @authors("pavook")
+    def test_porto_memory_tracking_with_tmpfs(self):
+        anon_size = 128 * 1024 ** 2
+        tmpfs_size = 128 * 1024 ** 2
+        script = with_breakpoint(f"""
+import mmap
+import subprocess
+
+with open("tmpfs/blob", "wb") as blob:
+    for _ in range(128):
+        blob.write(bytes(1024 ** 2))
+
+with mmap.mmap(-1, {anon_size}, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) as memory:
+    for offset in range(0, len(memory), mmap.PAGESIZE):
+        memory[offset] = 1
+    subprocess.check_call('''BREAKPOINT''', shell=True, executable="/bin/bash")
+""")
+        op = run_test_vanilla(
+            "python3 -c " + shlex.quote(script),
+            spec={"enable_adaptive_tmpfs_memory_reserve": True, "max_failed_job_count": 1},
+            task_patch={
+                "memory_limit": 512 * 1024 ** 2,
+                "use_porto_memory_tracking": True,
+                "tmpfs_path": "tmpfs",
+                "tmpfs_size": 256 * 1024 ** 2,
+            },
+        )
+        wait_breakpoint(op)
+
+        def has_accounted_memory():
+            if error := op.get_error():
+                raise error
+            statistics = op.get_statistics()
+            return all(
+                (extract_statistic_v2(statistics, key, job_state="running", job_type="task") or 0) >= lower_bound
+                for key, lower_bound in [
+                    ("user_job.current_memory.rss", anon_size),
+                    ("user_job.max_memory_including_tmpfs", anon_size + tmpfs_size),
+                ]
+            )
+
+        wait(has_accounted_memory)
+        release_breakpoint()
+        op.track()
+        assert op.get_job_count("failed", from_orchid=False) == 0
+
+    @authors("pavook")
+    @pytest.mark.parametrize("copy_artifact", [False, True])
+    def test_node_overcommit_aborts_and_retries(self, copy_artifact):
+        # A retry reserves the full memory_limit, so it cannot start until the
+        # node's limit is restored. No testing-only overdraft abort is enabled.
+        update_nodes_dynamic_config(
+            {"user_jobs": {"type": "static", "value": 400 * 1024 ** 2}},
+            path="resource_limits/memory_limits",
+        )
+        controller_agent_address = ls("//sys/controller_agents/instances")[0]
+        from_barrier = write_log_barrier(controller_agent_address)
+        task_patch = {
+            "memory_limit": 1024 ** 3,
+            "memory_reserve_factor": 0.1,
+            "tmpfs_path": "tmpfs",
+            "tmpfs_size": 800 * 1024 ** 2,
+        }
+        command = "dd if=/dev/zero of=tmpfs/blob bs=1M count=450; BREAKPOINT"
+        start_marker = None
+        if copy_artifact:
+            # JSON escapes control bytes as \u0001 (6x expansion), so the formatted file
+            # written into tmpfs (~450 MB) exceeds both data_weight (~75 MB) and the node limit.
+            create("table", "//tmp/blob", attributes={"replication_factor": 1})
+            row = yson.dumps([{"a": "\x01" * (1024 ** 2)}], yson_format="binary", yson_type="list_fragment")
+            write_table("//tmp/blob", row * 75, is_raw=True)
+            task_patch["file_paths"] = ['<file_name="tmpfs/blob";copy_file=%true;format=json>//tmp/blob']
+            start_marker = os.path.join(create_tmpdir("user_command_started"), "started")
+            command = f"touch {shlex.quote(start_marker)}; BREAKPOINT"
+        op = run_test_vanilla(
+            with_breakpoint(command),
+            spec={"enable_adaptive_tmpfs_memory_reserve": True, "max_failed_job_count": 1},
+            task_patch=task_patch,
+        )
+        wait(lambda: op.get_job_count("aborted") > 0 or op.get_state() == "failed")
+        assert op.get_state() != "failed"
+        assert op.get_job_count("failed") == 0
+        if start_marker is not None:
+            # The first abort must happen during artifact preparation before the user command starts.
+            assert not os.path.exists(start_marker)
+
+        update_nodes_dynamic_config(
+            {"user_jobs": {"type": "static", "value": 2 * 1024 ** 3}},
+            path="resource_limits/memory_limits",
+        )
+        jobs = wait_breakpoint(op, check_fn=lambda jobs: any(job in op.get_running_jobs() for job in jobs))
+        retry_job_id, = [job for job in jobs if job in op.get_running_jobs()]
+        assert self._get_user_job_spec(retry_job_id)["memory_reserve"] == task_patch["memory_limit"]
+        if start_marker is not None:
+            assert os.path.exists(start_marker)
+        release_breakpoint()
+        op.track()
+        assert op.get_job_count("failed", from_orchid=False) == 0
+
+        to_barrier = write_log_barrier(controller_agent_address)
+        events = read_structured_log(
+            self.path_to_run + "/logs/controller-agent-0.json.log",
+            from_barrier=from_barrier,
+            to_barrier=to_barrier,
+            row_filter=lambda event: event.get("operation_id") == op.id and event.get("event_type") == "job_aborted",
+        )
+        assert events
+        assert all(event["reason"] == "resource_overdraft" for event in events)
+        assert any(
+            event["statistics"]["user_job"]["max_memory_including_tmpfs"]["sum"] > 100 * 1024 ** 2
+            for event in events
+        )
 
 
 ###############################################################################################
@@ -642,7 +891,7 @@ class TestResourceOverdraftAbort(YTEnvSetup):
                 "file_paths": ["//tmp/script_500.py"],
             })
 
-        job_id_a, = wait_breakpoint(breakpoint_name="a")
+        job_id_a, = wait_breakpoint(op_a, breakpoint_name="a")
         print_debug("Job id for operation {}".format(op_a.id), job_id_a)
 
         statistics = op_a.get_job_statistics(job_id_a)
@@ -672,7 +921,7 @@ class TestResourceOverdraftAbort(YTEnvSetup):
                 "user_job_memory_digest_lower_bound": 1.0,
                 "file_paths": ["//tmp/script_500.py"],
             })
-        job_id_b, = wait_breakpoint(breakpoint_name="b")
+        job_id_b, = wait_breakpoint(op_b, breakpoint_name="b")
         print_debug("Job id for operation {}".format(op_b.id), job_id_b)
 
         release_breakpoint(breakpoint_name="a")
@@ -739,7 +988,7 @@ class TestContainerCpuProperties(YTEnvSetup):
 
     @authors("psushin", "max42")
     def test_container_cpu_limit_spec(self):
-        run_test_vanilla(
+        op = run_test_vanilla(
             wait_for_jobs=True,
             command=with_breakpoint("BREAKPOINT ; cat"),
             task_patch={
@@ -748,18 +997,18 @@ class TestContainerCpuProperties(YTEnvSetup):
             },
         )
 
-        wait_breakpoint()
+        wait_breakpoint(op)
         assert self.get_job_container_property("cpu_limit") == "0.1c"
         release_breakpoint()
 
     @authors("psushin")
     def test_container_cpu_limit_no_spec(self):
-        run_test_vanilla(
+        op = run_test_vanilla(
             wait_for_jobs=True,
             command=with_breakpoint("BREAKPOINT ; cat"),
             task_patch={"cpu_limit": 0.1},
         )
-        wait_breakpoint()
+        wait_breakpoint(op)
         # Cpu limit is set due to vanilla_operation_options.
         # Explanation:
         #   - Overcommit multiplier equals 2
@@ -770,13 +1019,13 @@ class TestContainerCpuProperties(YTEnvSetup):
 
     @authors("ignat")
     def test_operation_options_experiment_override(self):
-        run_test_vanilla(
+        op = run_test_vanilla(
             wait_for_jobs=True,
             command=with_breakpoint("BREAKPOINT ; cat"),
             task_patch={"cpu_limit": 0.1},
             spec={"experiment_overrides": ["exp_cpu_overcommit"]},
         )
-        wait_breakpoint()
+        wait_breakpoint(op)
         # Cpu limit is set due to operation_options experiment override.
         # Explanation:
         #   - Overcommit multiplier equals 2
@@ -792,12 +1041,12 @@ class TestContainerCpuProperties(YTEnvSetup):
                 "vanilla_operation_options/cpu_limit_overcommit_mode",
                 "minimum")
 
-            run_test_vanilla(
+            op = run_test_vanilla(
                 wait_for_jobs=True,
                 command=with_breakpoint("BREAKPOINT ; cat"),
                 task_patch={"cpu_limit": 0.1},
             )
-            wait_breakpoint()
+            wait_breakpoint(op)
             # Cpu limit is set due to vanilla_operation_options.
             # Explanation:
             #   - Overcommit multiplier equals 2
@@ -829,7 +1078,7 @@ class TestContainerCpuProperties(YTEnvSetup):
                 }
             })
 
-        wait_breakpoint()
+        wait_breakpoint(op)
         assert self.get_job_container_property("cpu_policy") == "idle"
         release_breakpoint()
         op.track()
@@ -1060,7 +1309,7 @@ class TestSchedulerGpu(YTEnvSetup):
             track=False,
         )
 
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         jobs = op.get_running_jobs()
         assert len(jobs) == 1
@@ -1193,7 +1442,7 @@ class TestPorts(YTEnvSetup):
             },
         )
 
-        jobs = wait_breakpoint()
+        jobs = wait_breakpoint(op)
         assert len(jobs) == 1
 
         # Not enough ports

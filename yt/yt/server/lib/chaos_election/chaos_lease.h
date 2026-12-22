@@ -12,7 +12,7 @@
 
 #include <yt/yt/core/ytree/public.h>
 
-#include <library/cpp/yt/threading/spin_lock.h>
+#include <library/cpp/yt/system/spin_lock.h>
 
 namespace NYT::NChaosElection {
 
@@ -44,10 +44,11 @@ private:
 
     std::atomic<i64> NextCellIndex_ = 0;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, CellIdsLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, CellIdsLock_);
     std::vector<NObjectClient::TCellId> CellIds_;
-    //! Cells last seen rejecting a creation; cleared whenever the cell list is refetched.
-    THashSet<NObjectClient::TCellId> NotEnabledCellIds_;
+    //! Cells where lease creation failed because the cell was disabled or the error was retryable.
+    //! A successful creation removes its cell. Only a successful refetch clears the whole set.
+    THashSet<NObjectClient::TCellId> FailedCellIds_;
     TInstant CellIdsDeadline_ = TInstant::Zero();
     //! The refetch in flight, if any; concurrent creations share it instead of each hitting Cypress.
     TFuture<std::vector<NObjectClient::TCellId>> CellIdsFuture_;

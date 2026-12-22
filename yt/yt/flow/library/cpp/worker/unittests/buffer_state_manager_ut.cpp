@@ -11,6 +11,9 @@
 
 #include <yt/yt/core/actions/invoker_util.h>
 
+#include <yt/yt/core/misc/collection_helpers.h>
+
+#include <array>
 #include <deque>
 
 namespace NYT::NFlow::NWorker {
@@ -58,6 +61,8 @@ class TMockJobDirectory
     : public IJobDirectory
 {
 public:
+    std::function<void()> OnPartitionCount;
+
     explicit TMockJobDirectory(i64 partitionCount)
         : PartitionCount_(partitionCount)
     { }
@@ -79,6 +84,9 @@ public:
 
     i64 GetPartitionCount(const TComputationId& /*computationId*/) const override
     {
+        if (OnPartitionCount) {
+            OnPartitionCount();
+        }
         return PartitionCount_;
     }
 
@@ -118,6 +126,7 @@ TDynamicBufferStateManagerSpecPtr CreateDynamicSpec(
     };
 
     auto spec = New<TDynamicBufferStateManagerSpec>();
+    spec->EnableV2 = false;
     spec->DemandWindow = TDuration::Minutes(1);
     spec->InputBuffer = makeOneSide(inputGuarantee, inputLimit);
     spec->OutputBuffer = makeOneSide(outputGuarantee, outputLimit);
@@ -209,6 +218,9 @@ protected:
     TDynamicBufferStateManagerSpecPtr Spec_ = [] {
         auto spec = CreateDefaultDynamicSpec();
         spec->EnableV2 = true;
+        // The hard guarantee would mask the sizing under test.
+        spec->InputBuffer->JobGuarantee = NYTree::TSize(0);
+        spec->OutputBuffer->JobGuarantee = NYTree::TSize(0);
         return spec;
     }();
     TInstant Now_ = TInstant::Zero();
@@ -229,6 +241,15 @@ protected:
         Now_ += TDuration::Seconds(1);
         TimeProvider_->Set(Now_);
         manager->ManageBuffers();
+    }
+
+    static TStreamLimitUsageStatePtr RegisterOutput(
+        const IBufferStateManagerPtr& manager,
+        const char* name,
+        TJobId jobId = TJobId(TGuid::Create()))
+    {
+        auto streamId = TStreamId(name);
+        return GetOrCrash(manager->RegisterJob(jobId, CreateJobSpec(TStreamId("input"), streamId)).Output, streamId);
     }
 
     // Fill the stream to its current limit, then drain everything.
@@ -555,9 +576,10 @@ TEST(TBufferStrategyComparison, LatencyBoundEpochs)
     // EMA and loses input overall. The demand is measured on the job's own epoch
     // (no wall-clock window), so a cold ramp costs about one epoch — within the
     // 1-2 epoch cold-start goal — and is still faster than v1's oscillation.
+    // The cold ramp leaves a backlog, so an epoch may drain a catch-up batch.
     const double idealEpochBatch = options.OfferedBytesPerSec * options.EpochCycle.SecondsFloat();
     EXPECT_GE(v2.DrainedInLastEpoch, static_cast<i64>(0.9 * idealEpochBatch));
-    EXPECT_LE(v2.DrainedInLastEpoch, static_cast<i64>(1.15 * idealEpochBatch));
+    EXPECT_LE(v2.DrainedInLastEpoch, static_cast<i64>(1.2 * idealEpochBatch));
     ASSERT_TRUE(v2.TimeToSustained.has_value());
     ASSERT_TRUE(v1.TimeToSustained.has_value());
     EXPECT_LE(*v2.TimeToSustained, options.EpochCycle);
@@ -623,7 +645,7 @@ TEST(TBufferStrategyComparison, RateStep)
     EXPECT_LE(v2.FinalLimit, v1.FinalLimit);
 }
 
-TEST(TBufferStrategyComparison, IdleStreamHoldsNoLimit)
+TEST(TBufferStrategyComparison, IdleStreamHoldsOnlyJobGuarantee)
 {
     TScenarioOptions options{
         .Total = TDuration::Minutes(5),
@@ -633,10 +655,645 @@ TEST(TBufferStrategyComparison, IdleStreamHoldsNoLimit)
     auto v1 = RunScenario(options);
     options.EnableV2 = true;
     auto v2 = RunScenario(options);
-    PrintComparison("IdleStreamHoldsNoLimit", v1, v2);
+    PrintComparison("IdleStreamHoldsOnlyJobGuarantee", v1, v2);
 
-    EXPECT_EQ(v2.FinalLimit, 0);
-    EXPECT_GT(v1.FinalLimit, 0);
+    const i64 guarantee = CreateDefaultDynamicSpec()->InputBuffer->JobGuarantee;
+    EXPECT_EQ(v2.FinalLimit, guarantee);
+    EXPECT_EQ(v1.FinalLimit, guarantee);
+}
+
+TEST_F(TBufferManagerTest, FairTargetsCanFallBelowOccupancyUntilDrain)
+{
+    for (bool input : {false, true}) {
+        for (i64 guarantee : {0, 2}) {
+            for (const auto& side : {Spec_->InputBuffer, Spec_->OutputBuffer}) {
+                side->FairSharePool = NYTree::TSize(100);
+                side->JobLimit = NYTree::TSize(100);
+                side->JobGuarantee = NYTree::TSize(guarantee);
+                side->MaxDuration = TDuration::Seconds(1);
+            }
+            Spec_->V2Floor = NYTree::TSize(1);
+            auto manager = CreateManager();
+            std::vector<TStreamLimitUsageStatePtr> states;
+            for (int index = 0; index < 2; ++index) {
+                auto job = manager->RegisterJob(TJobId(TGuid::Create()), CreateJobSpec(TStreamId("input"), TStreamId("output")));
+                auto state = GetSideState(job, input, TStreamId(input ? "input" : "output"));
+                state->SetOfferedRawRate(index == 0 ? 40 : 60, 0);
+                state->Update(TStreamUsage{.CumulativeByteIn = index == 0 ? 80 : 20});
+                states.push_back(state);
+            }
+            Manage(manager);
+            EXPECT_EQ(states[0]->GetLimitBytes(), 40);
+            EXPECT_LE(states[1]->GetLimitBytes(), 20);
+            for (int tick = 0; tick < 3; ++tick) {
+                Manage(manager);
+                EXPECT_EQ(states[0]->GetLimitBytes(), 40);
+                EXPECT_LE(states[1]->GetLimitBytes(), 20);
+            }
+            states[0]->Update(TStreamUsage{.CumulativeByteIn = 80, .CumulativeByteOut = 40});
+            Manage(manager);
+            EXPECT_EQ(states[0]->GetLimitBytes(), 40);
+            EXPECT_EQ(states[1]->GetLimitBytes(), 60);
+        }
+    }
+}
+
+TEST_F(TBufferManagerTest, MultipleRecipientsShareActualGrowthRoom)
+{
+    for (bool input : {false, true}) {
+        for (const auto& side : {Spec_->InputBuffer, Spec_->OutputBuffer}) {
+            side->FairSharePool = NYTree::TSize(100);
+            side->JobLimit = NYTree::TSize(100);
+            side->MaxDuration = TDuration::Seconds(1);
+        }
+        Spec_->V2Floor = NYTree::TSize(1);
+        auto manager = CreateManager();
+        std::vector<TStreamLimitUsageStatePtr> states;
+        for (int index = 0; index < 3; ++index) {
+            auto job = manager->RegisterJob(TJobId(TGuid::Create()), CreateJobSpec(TStreamId("input"), TStreamId("output")));
+            auto state = GetSideState(job, input, TStreamId(input ? "input" : "output"));
+            state->SetOfferedRawRate(index == 0 ? 20 : 40, 0);
+            state->Update(TStreamUsage{.CumulativeByteIn = index == 0 ? 80 : 5});
+            states.push_back(state);
+        }
+        Manage(manager);
+        EXPECT_EQ(states[0]->GetLimitBytes(), 20);
+        EXPECT_EQ(states[1]->GetLimitBytes(), 10);
+        EXPECT_EQ(states[2]->GetLimitBytes(), 10);
+        EXPECT_EQ(std::max<i64>(80, states[0]->GetLimitBytes()) +
+                std::max<i64>(5, states[1]->GetLimitBytes()) +
+                std::max<i64>(5, states[2]->GetLimitBytes()),
+            100);
+        for (i64 acknowledged = 15; acknowledged <= 60; acknowledged += 15) {
+            states[0]->Update(TStreamUsage{.CumulativeByteIn = 80, .CumulativeByteOut = acknowledged});
+            Manage(manager);
+            for (int recipient = 1; recipient < 3; ++recipient) {
+                states[recipient]->Update(TStreamUsage{.CumulativeByteIn = states[recipient]->GetLimitBytes()});
+            }
+        }
+        EXPECT_EQ(states[0]->GetLimitBytes(), 20);
+        EXPECT_EQ(states[1]->GetLimitBytes(), 40);
+        EXPECT_EQ(states[2]->GetLimitBytes(), 40);
+    }
+}
+
+TEST_F(TBufferManagerTest, FullPoolEqualityClosesAdmissionBeforeGuarantees)
+{
+    Spec_->V2Floor = NYTree::TSize(1);
+    for (bool input : {false, true}) {
+        auto side = input ? Spec_->InputBuffer : Spec_->OutputBuffer;
+        side->FairSharePool = NYTree::TSize(100);
+        side->JobLimit = NYTree::TSize(100);
+        side->MaxDuration = TDuration::Seconds(1);
+        for (i64 guarantee : {0, 51}) {
+            side->JobGuarantee = NYTree::TSize(guarantee);
+            auto manager = CreateManager();
+            std::vector<TStreamLimitUsageStatePtr> states;
+            TStreamUsage usage{.CumulativeByteIn = 50};
+            for (int index = 0; index < 2; ++index) {
+                auto job = manager->RegisterJob(TJobId(TGuid::Create()), CreateJobSpec(TStreamId("input"), TStreamId("output")));
+                auto state = GetSideState(job, input, TStreamId(input ? "input" : "output"));
+                state->SetOfferedRawRate(100, 0);
+                state->Update(usage);
+                states.push_back(state);
+            }
+            Manage(manager);
+            for (const auto& state : states) {
+                EXPECT_EQ(state->GetLimitBytes(), guarantee > 0 ? guarantee : 49);
+                EXPECT_EQ(state->IsUsageWithinLimits(usage), guarantee > 0);
+            }
+        }
+        side->JobGuarantee = NYTree::TSize(0);
+    }
+}
+
+TEST_F(TBufferManagerTest, DrainOnlyAfterAcceptedResidentDoesNotBecomeCleanPoolCutDemand)
+{
+    Spec_->EnableOrchidDiagnostics = true;
+    Spec_->V2UseOfferedRate = false;
+    Spec_->V2Floor = NYTree::TSize(64_KB);
+    Spec_->MaxRateEstimatorBuckets = 1;
+    Spec_->OutputBuffer->FairSharePool = NYTree::TSize(32_KB);
+    Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(1);
+    auto manager = CreateManager();
+    auto jobId = TJobId(TGuid::Create());
+    auto output = RegisterOutput(manager, "output", jobId);
+    auto read = [&] {
+        return GetOrCrash(GetOrCrash(manager->GetDiagnostics()->Jobs, jobId).OutputStreams, TStreamId("output"));
+    };
+    Manage(manager);
+    TStreamUsage usage{.CumulativeByteIn = 1_MB};
+    output->Update(usage);
+    Manage(manager);
+    ASSERT_TRUE(read().PoolCut);
+    ASSERT_LT(output->GetLimitBytes(), usage.CumulativeByteIn);
+    usage.CumulativeByteOut = usage.CumulativeByteIn;
+    output->Update(usage);
+    Manage(manager);
+    EXPECT_FALSE(read().MeanDrainRate);
+    EXPECT_FALSE(read().Constrained);
+    EXPECT_DOUBLE_EQ(read().Demand, 0);
+    // No delayed peak or resident marker may contaminate the next empty interval.
+    Manage(manager);
+    ASSERT_TRUE(read().MeanDrainRate);
+    EXPECT_DOUBLE_EQ(*read().MeanDrainRate, 0);
+    EXPECT_DOUBLE_EQ(read().PeakInflightBytes, 0);
+    usage.CumulativeByteIn += 1_KBs;
+    output->Update(usage);
+    usage.CumulativeByteOut = usage.CumulativeByteIn;
+    output->Update(usage);
+    Manage(manager);
+    ASSERT_TRUE(read().MeanDrainRate);
+    EXPECT_DOUBLE_EQ(*read().MeanDrainRate, 1_KBs);
+    EXPECT_GT(read().Demand, 0);
+}
+
+TEST_F(TBufferManagerTest, UpdatesBetweenObservationAndPublicationUseBothGrants)
+{
+    constexpr i64 OldGrant = 128_KB;
+    constexpr i64 Floor = 64_KB;
+    Spec_->EnableOrchidDiagnostics = true;
+    Spec_->V2Floor = NYTree::TSize(Floor);
+    Spec_->MaxRateEstimatorBuckets = 1;
+    Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(1);
+
+    struct TCase
+    {
+        bool Cut = false;
+        i64 NewGrant = 0;
+        i64 Peak = 0;
+        i64 Resident = 0;
+        bool Clean = false;
+        bool Constrained = false;
+    };
+
+    for (const auto& test : std::array{
+            TCase{.Cut = true, .NewGrant = Floor, .Peak = OldGrant, .Clean = false, .Constrained = false},
+            TCase{.Cut = true, .NewGrant = OldGrant, .Peak = OldGrant, .Clean = false, .Constrained = false},
+            TCase{.Cut = true, .NewGrant = 2 * OldGrant, .Peak = OldGrant, .Clean = false, .Constrained = false},
+            TCase{.Cut = true, .NewGrant = Floor, .Peak = Floor / 2, .Clean = true, .Constrained = false},
+            TCase{.Cut = false, .NewGrant = Floor, .Peak = 96_KB, .Clean = false, .Constrained = false},
+            TCase{.Cut = false, .NewGrant = Floor, .Peak = 96_KB, .Resident = 96_KB, .Clean = false, .Constrained = true},
+            TCase{.Cut = false, .NewGrant = Floor, .Peak = OldGrant, .Clean = false, .Constrained = true},
+         }) {
+        Spec_->OutputBuffer->FairSharePool = NYTree::TSize(OldGrant);
+        auto directory = New<TMockJobDirectory>(1);
+        auto manager = CreateBufferStateManager(
+            GetSyncInvoker(),
+            directory,
+            Spec_,
+            TimeProvider_->GetProvider(),
+            {},
+            /*enablePeriodicManagement*/ false);
+        auto jobId = TJobId(TGuid::Create());
+        auto output = RegisterOutput(manager, "output", jobId);
+        auto read = [&] {
+            return GetOrCrash(GetOrCrash(manager->GetDiagnostics()->Jobs, jobId).OutputStreams, TStreamId("output"));
+        };
+        output->SetOfferedRawRate(test.Cut ? 2 * OldGrant : OldGrant, 0);
+        Manage(manager);
+        ASSERT_EQ(output->GetLimitBytes(), OldGrant);
+        ASSERT_EQ(read().PoolCut, test.Cut);
+
+        if (test.NewGrant > OldGrant) {
+            Spec_->OutputBuffer->FairSharePool = NYTree::TSize(test.NewGrant);
+            manager->Reconfigure(Spec_, {});
+        }
+        TStreamLimitUsageStatePtr competitor;
+        if (test.Cut && test.NewGrant == Floor && test.Peak == OldGrant) {
+            competitor = GetOrCrash(
+                manager->RegisterJob(TJobId(TGuid::Create()), CreateJobSpec(TStreamId("input"), TStreamId("other"))).Output,
+                TStreamId("other"));
+        }
+        // Only this output has a baseline lookup, after its usage observation.
+        auto info = New<TMessageTransferingInfo>();
+        info->SpeedStatistics.StreamSpeed1d[TStreamId("output")] = {};
+        manager->UpdateMessageTransferingInfo(info);
+        output->SetOfferedRawRate(test.NewGrant == Floor ? 0 : test.NewGrant, 0);
+        directory->OnPartitionCount = [output, peak = test.Peak] {
+            EXPECT_EQ(output->GetLimitBytes(), 128_KB);
+            output->Update({.CumulativeByteIn = peak});
+        };
+        Manage(manager);
+        directory->OnPartitionCount = {};
+        ASSERT_EQ(output->Read().CumulativeByteIn, test.Peak);
+        ASSERT_EQ(output->GetLimitBytes(), test.NewGrant);
+        ASSERT_FALSE(read().PoolCut);
+
+        output->SetOfferedRawRate(0, 0);
+        output->Update({.CumulativeByteIn = test.Peak, .CumulativeByteOut = test.Peak - test.Resident});
+        if (competitor) {
+            ASSERT_EQ(competitor->GetLimitBytes(), Floor);
+            competitor->SetOfferedRawRate(OldGrant, 0);
+        }
+        Manage(manager);
+        EXPECT_EQ(read().MeanDrainRate.has_value(), test.Clean);
+        EXPECT_EQ(read().Constrained, test.Constrained);
+        EXPECT_DOUBLE_EQ(read().Demand, test.Clean || test.Constrained ? test.Peak - test.Resident : 0);
+        if (competitor) {
+            EXPECT_EQ(output->GetDemandBytes(), Floor);
+            EXPECT_EQ(competitor->GetDemandBytes(), OldGrant);
+            EXPECT_EQ(competitor->GetLimitBytes(), 87'381);
+        }
+        if (test.Cut && test.NewGrant == OldGrant) {
+            ASSERT_FALSE(read().PoolCut);
+            auto grant = output->GetLimitBytes();
+            output->Update({.CumulativeByteIn = test.Peak + grant, .CumulativeByteOut = test.Peak});
+            output->Update({.CumulativeByteIn = test.Peak + grant, .CumulativeByteOut = test.Peak + grant});
+            Manage(manager);
+            EXPECT_TRUE(read().Constrained);
+            EXPECT_DOUBLE_EQ(read().Demand, grant);
+        }
+    }
+}
+
+TEST_F(TBufferManagerTest, PreviousResidentIsComparedWithTheGrantGoverningTheDrainInterval)
+{
+    for (bool raiseGrant : {false, true}) {
+        Spec_->EnableOrchidDiagnostics = true;
+        Spec_->V2Floor = NYTree::TSize(64_KB);
+        Spec_->MaxRateEstimatorBuckets = 1;
+        Spec_->OutputBuffer->FairSharePool = NYTree::TSize(16_MB);
+        Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(1);
+        Spec_->OutputBuffer->MinDuration = TDuration::MilliSeconds(500);
+        auto manager = CreateManager();
+        auto jobId = TJobId(TGuid::Create());
+        auto output = RegisterOutput(manager, "output", jobId);
+        auto snapshot = std::make_shared<TStreamBufferDurationSnapshot>();
+        snapshot->Streams[TStreamId("output")].ChainSeconds = 1;
+        manager->Reconfigure(Spec_, snapshot);
+        constexpr i64 Resident = 1_MB;
+        output->SetOfferedRawRate(raiseGrant ? 0 : 2 * Resident, 0);
+        Manage(manager);
+        const i64 previousGrant = output->GetLimitBytes();
+        output->SetOfferedRawRate(0, 0);
+        TStreamUsage usage{.CumulativeByteIn = Resident};
+        output->Update(usage);
+        if (raiseGrant) {
+            output->SetOfferedRawRate(2 * Resident, 0);
+        }
+        Manage(manager);
+        if (raiseGrant) {
+            ASSERT_GT(output->GetLimitBytes(), Resident);
+            EXPECT_GT(output->GetLimitBytes(), previousGrant);
+        } else {
+            ASSERT_LT(output->GetLimitBytes(), Resident);
+            EXPECT_LT(output->GetLimitBytes(), previousGrant);
+        }
+        output->SetOfferedRawRate(0, 0);
+        usage.CumulativeByteOut = Resident;
+        output->Update(usage);
+        Manage(manager);
+        const auto& stream = GetOrCrash(GetOrCrash(manager->GetDiagnostics()->Jobs, jobId).OutputStreams, TStreamId("output"));
+        ASSERT_EQ(stream.MeanDrainRate.has_value(), raiseGrant);
+        EXPECT_EQ(stream.Constrained, !raiseGrant);
+        if (raiseGrant) {
+            EXPECT_DOUBLE_EQ(*stream.MeanDrainRate, Resident);
+        }
+        Manage(manager);
+        const auto& idle = GetOrCrash(GetOrCrash(manager->GetDiagnostics()->Jobs, jobId).OutputStreams, TStreamId("output"));
+        EXPECT_FALSE(idle.Constrained);
+        ASSERT_TRUE(idle.MeanDrainRate);
+        EXPECT_DOUBLE_EQ(*idle.MeanDrainRate, 0);
+    }
+}
+
+TEST_F(TBufferManagerTest, PreviousResidentDoesNotSurviveStrategyLifetimeReset)
+{
+    Spec_->EnableOrchidDiagnostics = true;
+    Spec_->MaxRateEstimatorBuckets = 1;
+    Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(1);
+    auto manager = CreateManager();
+    auto jobId = TJobId(TGuid::Create());
+    auto output = RegisterOutput(manager, "output", jobId);
+    output->Update({.CumulativeByteIn = 1_MB});
+    Manage(manager);
+    auto disabled = NYTree::CloneYsonStruct(Spec_);
+    disabled->EnableV2 = false;
+    manager->Reconfigure(disabled, {});
+    output->Update({.CumulativeByteIn = 1_MB, .CumulativeByteOut = 1_MB});
+    Manage(manager);
+    EXPECT_FALSE(output->GetDemandBytes());
+    manager->Reconfigure(NYTree::CloneYsonStruct(Spec_), {});
+    Manage(manager);
+    Manage(manager);
+    const auto& stream = GetOrCrash(GetOrCrash(manager->GetDiagnostics()->Jobs, jobId).OutputStreams, TStreamId("output"));
+    EXPECT_FALSE(stream.Constrained);
+    ASSERT_TRUE(stream.MeanDrainRate);
+    EXPECT_DOUBLE_EQ(*stream.MeanDrainRate, 0);
+}
+
+TEST_F(TBufferManagerTest, PhysicalGrowthRoomGoesToDemandBeforeDiscovery)
+{
+    constexpr i64 Pool = 2_MB;
+    constexpr i64 Room = 32_KB;
+    Spec_->V2Floor = NYTree::TSize(64_KB);
+    Spec_->OutputBuffer->JobLimit = NYTree::TSize(Pool);
+    Spec_->OutputBuffer->FairSharePool = NYTree::TSize(Pool);
+    Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(1);
+    auto manager = CreateManager();
+    auto donor = RegisterOutput(manager, "donor");
+    donor->Update({.CumulativeByteIn = Pool - Room});
+    Manage(manager);
+    auto demand = RegisterOutput(manager, "demand");
+    auto discovery = RegisterOutput(manager, "discovery");
+    demand->SetOfferedRawRate(1_MB, 0);
+    Manage(manager);
+    EXPECT_EQ(demand->GetLimitBytes(), Room);
+    EXPECT_EQ(discovery->GetLimitBytes(), 0);
+    EXPECT_EQ(donor->Read().GetInflatedInflightBytes(donor->GetInflationPerMessage()), Pool - Room);
+}
+
+TEST_F(TBufferManagerTest, LocalLimitDecisionReportsBindingDemandFloorAndDrainCap)
+{
+    Spec_->EnableOrchidDiagnostics = true;
+    Spec_->OutputBuffer->FairSharePool = NYTree::TSize(1_GB);
+    Spec_->V2Floor = NYTree::TSize(64_KB);
+    for (bool drainCap : {false, true}) {
+        Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(drainCap ? 1 : 10);
+        auto manager = CreateManager();
+        auto jobId = TJobId(TGuid::Create());
+        auto output = RegisterOutput(manager, "output", jobId);
+        output->SetOfferedRawRate(1_MB, 0);
+        Manage(manager);
+        const auto& stream = GetOrCrash(GetOrCrash(manager->GetDiagnostics()->Jobs, jobId).OutputStreams, TStreamId("output"));
+        EXPECT_EQ(stream.LimitDecision, drainCap ? EBufferLimitDecision::DrainCap : EBufferLimitDecision::DemandFloor);
+        EXPECT_EQ(output->GetLimitBytes(), drainCap ? 1_MB : 2_MB);
+    }
+
+    Spec_->V2Floor = NYTree::TSize(2_MB);
+    Spec_->OutputBuffer->MinDuration = TDuration::Seconds(1);
+    Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(10);
+    auto manager = CreateManager();
+    auto snapshot = std::make_shared<TStreamBufferDurationSnapshot>();
+    snapshot->Streams[TStreamId("output")].ChainSeconds = 10;
+    manager->Reconfigure(Spec_, snapshot);
+    auto jobId = TJobId(TGuid::Create());
+    auto output = RegisterOutput(manager, "output", jobId);
+    output->Update(TStreamUsage{.CumulativeByteIn = 3_MB});
+    Manage(manager);
+    const auto& stream = GetOrCrash(GetOrCrash(manager->GetDiagnostics()->Jobs, jobId).OutputStreams, TStreamId("output"));
+    EXPECT_EQ(stream.DrainCap, 0);
+    EXPECT_EQ(stream.LimitDecision, EBufferLimitDecision::StreamFloor);
+    EXPECT_EQ(output->GetLimitBytes(), 2_MB);
+}
+
+TEST_F(TBufferManagerTest, ReachedPoolCutGrantAtFloorDoesNotLearnOwnConstraint)
+{
+    constexpr i64 Floor = 1_MB;
+    Spec_->EnableOrchidDiagnostics = true;
+    Spec_->V2Floor = NYTree::TSize(Floor);
+    Spec_->OutputBuffer->JobGuarantee = NYTree::TSize(Floor);
+    Spec_->OutputBuffer->FairSharePool = NYTree::TSize(2 * Floor);
+    Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(2);
+    auto manager = CreateManager();
+    auto jobId = TJobId(TGuid::Create());
+    auto outputs = manager->RegisterJob(
+        jobId,
+        CreateJobSpec(TStreamId("input"), {TStreamId("a"), TStreamId("b")}))
+        .Output;
+    for (int tick = 0; tick < 4; ++tick) {
+        for (const auto& [streamId, state] : outputs) {
+            state->SetOfferedRawRate(Floor, 0);
+            state->Update(TStreamUsage{.CumulativeByteIn = (tick + 1) * Floor, .CumulativeByteOut = tick * Floor});
+        }
+        Manage(manager);
+    }
+    const auto& job = GetOrCrash(manager->GetDiagnostics()->Jobs, jobId);
+    for (const auto& [streamId, state] : outputs) {
+        EXPECT_EQ(state->GetLimitBytes(), Floor);
+        const auto& stream = GetOrCrash(job.OutputStreams, streamId);
+        EXPECT_TRUE(stream.PoolCut);
+        EXPECT_FALSE(stream.Constrained);
+        EXPECT_FALSE(stream.MeanDrainRate);
+    }
+}
+
+TEST_F(TBufferManagerTest, CutDrainSupportsDiscoveryWithoutDisplacingDemand)
+{
+    constexpr i64 Pool = 2_MB;
+    constexpr i64 Guarantee = 64_KB;
+    Spec_->V2Floor = NYTree::TSize(Pool);
+    Spec_->OutputBuffer->JobGuarantee = NYTree::TSize(Guarantee);
+    Spec_->OutputBuffer->JobLimit = NYTree::TSize(Pool);
+    Spec_->OutputBuffer->FairSharePool = NYTree::TSize(Pool);
+    Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(1);
+    for (auto [offered, priorDrain] : std::array{std::pair{0, false}, std::pair{1, false}, std::pair{0, true}}) {
+        auto manager = CreateManager();
+        auto donor = RegisterOutput(manager, "donor");
+        donor->SetOfferedRawRate(Pool, 0);
+        Manage(manager);
+        ASSERT_EQ(donor->GetLimitBytes(), Pool);
+        donor->SetOfferedRawRate(offered, 0);
+        TStreamUsage usage;
+        if (priorDrain) {
+            usage.CumulativeByteIn = Pool;
+            donor->Update(usage);
+            usage.CumulativeByteOut = Pool;
+            donor->Update(usage);
+            Manage(manager);
+            ASSERT_EQ(donor->GetLimitBytes(), Pool);
+        }
+
+        usage.CumulativeByteIn += Pool;
+        donor->Update(usage);
+        auto receiver = RegisterOutput(manager, "receiver");
+        receiver->SetOfferedRawRate(Pool, 0);
+        Manage(manager);
+        ASSERT_LT(donor->GetLimitBytes(), Pool);
+
+        usage.CumulativeByteOut += Pool;
+        donor->Update(usage);
+        Manage(manager);
+        EXPECT_EQ(donor->GetDemandBytes(), priorDrain ? Pool : offered);
+        EXPECT_EQ(donor->GetLimitBytes(), priorDrain ? Pool / 2 : Guarantee);
+        EXPECT_EQ(receiver->GetLimitBytes(), priorDrain ? Pool / 2 : Pool - offered);
+
+        receiver->SetOfferedRawRate(0, 0);
+        Manage(manager);
+        EXPECT_GT(donor->GetLimitBytes(), Pool / 2);
+    }
+}
+
+TEST_F(TBufferManagerTest, LimitDecisionReportsOnlyTheTierCutForThisStream)
+{
+    constexpr i64 Pool = 2_MB;
+    Spec_->EnableOrchidDiagnostics = true;
+    Spec_->V2Floor = NYTree::TSize(Pool);
+    Spec_->OutputBuffer->JobLimit = NYTree::TSize(Pool);
+    Spec_->OutputBuffer->FairSharePool = NYTree::TSize(Pool);
+    Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(1);
+    auto manager = CreateManager();
+    auto jobId = TJobId(TGuid::Create());
+    auto donor = RegisterOutput(manager, "donor", jobId);
+    donor->SetOfferedRawRate(Pool, 0);
+    Manage(manager);
+    ASSERT_EQ(donor->GetLimitBytes(), Pool);
+
+    donor->SetOfferedRawRate(0, 0);
+    donor->Update({.CumulativeByteIn = Pool});
+    RegisterOutput(manager, "first")->SetOfferedRawRate(Pool, 0);
+    RegisterOutput(manager, "second")->SetOfferedRawRate(Pool, 0);
+    Manage(manager);
+    ASSERT_LT(donor->GetLimitBytes(), Pool);
+
+    donor->Update({.CumulativeByteIn = Pool, .CumulativeByteOut = Pool});
+    Manage(manager);
+    const auto& stream = GetOrCrash(GetOrCrash(manager->GetDiagnostics()->Jobs, jobId).OutputStreams, TStreamId("donor"));
+    EXPECT_EQ(stream.DemandBackedWantedLimit, 0);
+    EXPECT_EQ(stream.FloorWantedLimit, Pool);
+    EXPECT_EQ(stream.LimitDecision, EBufferLimitDecision::FloorScale);
+    EXPECT_EQ(donor->GetLimitBytes(), 0);
+}
+
+TEST_F(TBufferManagerTest, ConfirmedOwnDemandSurvivesRepeatedPoolCutsAndExpires)
+{
+    Spec_->EnableOrchidDiagnostics = true;
+    Spec_->V2UseOfferedRate = false;
+    Spec_->V2Floor = NYTree::TSize(64_KB);
+    Spec_->MaxRateEstimatorBuckets = 4;
+    Spec_->OutputBuffer->FairSharePool = NYTree::TSize(16_MB);
+    Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(10);
+    auto manager = CreateManager();
+    auto jobId = TJobId(TGuid::Create());
+    auto output = RegisterOutput(manager, "output", jobId);
+    auto snapshot = std::make_shared<TStreamBufferDurationSnapshot>();
+    snapshot->Streams[TStreamId("output")].ChainSeconds = 1;
+    manager->Reconfigure(Spec_, snapshot);
+    Manage(manager);
+    TStreamUsage usage;
+    for (int tick = 0; tick < 2; ++tick) {
+        FillAndDrain(output, usage);
+        Manage(manager);
+    }
+    auto read = [&] {
+        return GetOrCrash(GetOrCrash(manager->GetDiagnostics()->Jobs, jobId).OutputStreams, TStreamId("output"));
+    };
+    ASSERT_TRUE(read().Constrained);
+    const double demand = read().Demand;
+    ASSERT_GT(demand, 0);
+    Spec_->OutputBuffer->FairSharePool = NYTree::TSize(32_KB);
+    manager->Reconfigure(Spec_, snapshot);
+    Manage(manager);
+    ASSERT_TRUE(read().PoolCut);
+    const i64 cutLimit = output->GetLimitBytes();
+    for (int tick = 0; tick < 2; ++tick) {
+        // Repeated drains under the cut produce a higher observed rate.
+        for (int batch = 0; batch < 8; ++batch) {
+            FillAndDrain(output, usage);
+        }
+
+        Manage(manager);
+        const auto stream = read();
+        EXPECT_TRUE(stream.PoolCut);
+        EXPECT_TRUE(stream.Constrained);
+        ASSERT_TRUE(stream.ObservedPeakDrainRate);
+        ASSERT_TRUE(stream.OwnGrantPeakDrainRate);
+        EXPECT_GT(*stream.ObservedPeakDrainRate, demand);
+        EXPECT_DOUBLE_EQ(*stream.OwnGrantPeakDrainRate, demand);
+        EXPECT_DOUBLE_EQ(stream.Demand, demand);
+        EXPECT_EQ(output->GetLimitBytes(), cutLimit);
+    }
+    for (int tick = 0; tick < 5; ++tick) {
+        FillAndDrain(output, usage);
+        Manage(manager);
+    }
+    EXPECT_FALSE(read().Constrained);
+    EXPECT_FALSE(read().OwnGrantPeakDrainRate);
+    EXPECT_DOUBLE_EQ(read().Demand, 0);
+}
+
+TEST_F(TBufferManagerTest, ColdAutomaticOwnGrantGrowsThroughFloorAndAcknowledgesMore)
+{
+    constexpr i64 Floor = 2_MB;
+    constexpr i64 Batch = 64_KB;
+    for (double multiplier : {1.0, 3.0}) {
+        Spec_->EnableOrchidDiagnostics = true;
+        Spec_->V2Floor = NYTree::TSize(Floor);
+        Spec_->V2UseOfferedRate = false;
+        Spec_->OutputBuffer->JobGuarantee = NYTree::TSize(1);
+        Spec_->OutputBuffer->JobLimit = NYTree::TSize(128_MB);
+        Spec_->OutputBuffer->FairSharePool = NYTree::TSize(1_GB);
+        Spec_->OutputBuffer->MinDuration = TDuration::Seconds(1);
+        Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(30);
+        Spec_->OutputBuffer->DurationMultiplier = multiplier;
+        auto manager = CreateManager();
+        auto jobId = TJobId(TGuid::Create());
+        auto output = RegisterOutput(manager, "output", jobId);
+        auto snapshot = std::make_shared<TStreamBufferDurationSnapshot>();
+        snapshot->Streams[TStreamId("output")].ChainSeconds = 10;
+        manager->Reconfigure(Spec_, snapshot);
+        Manage(manager);
+        EXPECT_LE(output->GetLimitBytes(), static_cast<i64>(64_KB));
+        TStreamUsage usage;
+        i64 maximumLimit = 0;
+        i64 acknowledgedAtHalf = 0;
+        for (int second = 1; second <= 120; ++second) {
+            for (int batch = 0; batch < 16 && output->IsUsageWithinLimits(usage); ++batch) {
+                usage.CumulativeByteIn += Batch;
+                output->Update(usage);
+            }
+            if (second % 10 == 0) {
+                usage.CumulativeByteOut += std::min<i64>(
+                    usage.CumulativeByteIn - usage.CumulativeByteOut,
+                    16_MB);
+                output->Update(usage);
+            }
+            Manage(manager);
+            maximumLimit = std::max(maximumLimit, output->GetLimitBytes());
+            if (second == 60) {
+                acknowledgedAtHalf = usage.CumulativeByteOut;
+            }
+        }
+        EXPECT_GT(maximumLimit, Floor);
+        EXPECT_GT(usage.CumulativeByteOut - acknowledgedAtHalf, 6 * (Floor + Batch));
+        const auto& stream = GetOrCrash(GetOrCrash(manager->GetDiagnostics()->Jobs, jobId).OutputStreams, TStreamId("output"));
+        EXPECT_DOUBLE_EQ(stream.DrainBucketSeconds, 10);
+    }
+}
+
+TEST_F(TBufferManagerTest, StableInputProjectionDoesNotReplicateSynchronousPeaks)
+{
+    Spec_->EnableOrchidDiagnostics = true;
+    Spec_->V2UseOfferedRate = false;
+    Spec_->DemandWindow = TDuration::Seconds(1);
+    Spec_->InputBuffer->MaxDuration = TDuration::Seconds(1);
+    Spec_->InputBuffer->JobLimit = NYTree::TSize(1_GB);
+    Spec_->InputBuffer->JobGuarantee = NYTree::TSize(1_GB);
+    auto manager = CreateManager();
+    auto jobId = TJobId(TGuid::Create());
+    auto states = manager->RegisterJob(jobId, CreateJobSpec(TStreamId("input"), TStreamId("output")));
+    auto input = GetOrCrash(states.Input, TStreamId("input"));
+    auto output = GetOrCrash(states.Output, TStreamId("output"));
+    TStreamUsage inputUsage;
+    TStreamUsage outputUsage;
+    input->Update(inputUsage);
+    Manage(manager);
+    for (int tick = 0; tick < 33; ++tick) {
+        if (tick % 4 == 0) {
+            inputUsage.CumulativeByteIn += 1_MB;
+            input->Update(inputUsage);
+            inputUsage.CumulativeByteOut = inputUsage.CumulativeByteIn;
+            outputUsage.CumulativeByteIn += 1_MB;
+            output->Update(outputUsage);
+            outputUsage.CumulativeByteOut = outputUsage.CumulativeByteIn;
+        }
+        input->Update(inputUsage);
+        output->Update(outputUsage);
+        Manage(manager);
+    }
+    const auto& job = GetOrCrash(manager->GetDiagnostics()->Jobs, jobId);
+    const auto& inputDiagnostics = GetOrCrash(job.InputStreams, TStreamId("input"));
+    const auto& outputDiagnostics = GetOrCrash(job.OutputStreams, TStreamId("output"));
+    EXPECT_DOUBLE_EQ(inputDiagnostics.Demand, 1_MB);
+    EXPECT_DOUBLE_EQ(inputDiagnostics.StableDemand, 1_MB / 4);
+    EXPECT_NEAR(outputDiagnostics.FastPathDemand, 1_MB / 4, 1);
+    EXPECT_LT(output->GetLimitBytes(), static_cast<i64>(2_MB));
+    EXPECT_GE(output->GetLimitBytes(), static_cast<i64>(1_MB));
+    for (int tick = 0; tick < 9; ++tick) {
+        Manage(manager);
+    }
+    EXPECT_LE(output->GetLimitBytes(), static_cast<i64>(64_KB));
 }
 
 TEST_F(TBufferManagerTest, MixedEpochNeighborsStaySane)
@@ -960,37 +1617,316 @@ TEST_F(TBufferManagerTest, SparseOutputProbeUsesHalfPoolShareAndShrinks)
     Spec_->OutputBuffer->JobLimit = NYTree::TSize(JobLimit);
     Spec_->OutputBuffer->FairSharePool = NYTree::TSize(128_MB);
 
-    auto manager = CreateManager();
-    std::vector<TStreamId> outputStreamIds = {TStreamId("output")};
-    for (int index = 0; index < 15; ++index) {
-        outputStreamIds.push_back(TStreamId(Format("inactive_%v", index)));
-    }
-    auto output = manager->RegisterJob(
-        TJobId(TGuid::Create()),
-        CreateJobSpec(TStreamId("input"), outputStreamIds))
-        .Output.at(TStreamId("output"));
-    output->SetOfferedRawRate(Rate, 0);
+    for (int variant = 0; variant < 6; ++variant) {
+        Spec_->OutputBuffer->MinDuration.reset();
+        Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(2);
+        if (variant == 1) {
+            Spec_->OutputBuffer->MinDuration = Spec_->OutputBuffer->MaxDuration;
+        } else if (variant == 2) {
+            Spec_->OutputBuffer->MinDuration = TDuration::Seconds(3);
+        }
 
-    TStreamUsage usage;
+        if (variant >= 4) {
+            Spec_->OutputBuffer->MinDuration = TDuration::Seconds(1);
+        }
+
+        auto manager = CreateManager();
+        auto snapshot = std::make_shared<TStreamBufferDurationSnapshot>();
+        snapshot->Streams[TStreamId("output")].ChainSeconds = 0;
+        manager->Reconfigure(Spec_, snapshot);
+
+        if (variant == 3) {
+            auto changed = NYTree::CloneYsonStruct(Spec_);
+            changed->OutputBuffer->MaxDuration = TDuration::Seconds(3);
+            manager->Reconfigure(changed, snapshot);
+            Spec_ = changed;
+            EXPECT_FALSE(Spec_->OutputBuffer->MinDuration);
+        }
+
+        if (variant >= 4) {
+            auto changed = NYTree::CloneYsonStruct(Spec_);
+            if (variant == 4) {
+                changed->OutputBuffer->MinDuration.reset();
+            } else {
+                changed->OutputBuffer->MinDuration = changed->OutputBuffer->MaxDuration;
+            }
+
+            manager->Reconfigure(changed, snapshot);
+            Spec_ = changed;
+        }
+
+        std::vector<TStreamId> outputStreamIds = {TStreamId("output")};
+        for (int index = 0; index < 15; ++index) {
+            outputStreamIds.push_back(TStreamId(Format("inactive_%v", index)));
+        }
+
+        auto output = GetOrCrash(
+            manager->RegisterJob(
+                TJobId(TGuid::Create()),
+                CreateJobSpec(TStreamId("input"), outputStreamIds))
+                .Output,
+            TStreamId("output"));
+        output->SetOfferedRawRate(Rate, 0);
+
+        TStreamUsage usage;
+        for (int second = 0; second < 30; ++second) {
+            while (output->IsUsageWithinLimits(usage) && usage.CumulativeByteIn < JobLimit) {
+                usage.CumulativeByteIn += 1_MB;
+                output->Update(usage);
+            }
+
+            Manage(manager);
+        }
+
+        EXPECT_GT(output->GetLimitBytes(), 4 * Rate * Spec_->OutputBuffer->MaxDuration.Seconds());
+        EXPECT_LE(output->GetLimitBytes(), JobLimit);
+        EXPECT_EQ(output->GetDemandBytes(), Rate * Spec_->OutputBuffer->MaxDuration.Seconds());
+
+        usage.CumulativeByteOut = usage.CumulativeByteIn;
+        output->SetOfferedRawRate(0, 0);
+        output->Update(usage);
+        for (int second = 0; second < 180; ++second) {
+            Manage(manager);
+        }
+
+        EXPECT_LE(output->GetLimitBytes(), static_cast<i64>(Spec_->V2Floor));
+    }
+}
+
+TEST_F(TBufferManagerTest, AutomaticDurationCapsSparseProbeAndUpdatesEqualSpec)
+{
+    constexpr i64 Rate = 1_MB;
+    Spec_->V2Floor = NYTree::TSize(1_MB);
+    Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(100);
+    Spec_->OutputBuffer->MinDuration = TDuration::Seconds(1);
+    Spec_->OutputBuffer->DurationMultiplier = 1;
+    auto manager = CreateManager();
+    auto snapshot = std::make_shared<TStreamBufferDurationSnapshot>();
+    snapshot->Streams[TStreamId("fast")].ChainSeconds = 2;
+    snapshot->Streams[TStreamId("slow")].ChainSeconds = 200;
+    manager->Reconfigure(Spec_, snapshot);
+    auto jobId = TJobId(TGuid::Create());
+    auto states = manager->RegisterJob(
+        jobId,
+        CreateJobSpec(TStreamId("input"), {TStreamId("fast"), TStreamId("slow")}));
+    TPartitionBufferWarmup warmup;
+    warmup.EpochCycleSeconds = 1000;
+    warmup.OutputSpeeds = {{TStreamId("fast"), Rate}, {TStreamId("slow"), Rate}};
+    manager->SeedJob(jobId, warmup);
+    THashMap<TStreamId, TStreamUsage> usages;
     for (int second = 0; second < 30; ++second) {
-        while (output->IsUsageWithinLimits(usage) && usage.CumulativeByteIn < JobLimit) {
-            usage.CumulativeByteIn += 1_MB;
+        for (const auto& [streamId, output] : states.Output) {
+            auto& usage = usages[streamId];
+            usage.CumulativeByteIn = std::max(usage.CumulativeByteIn, output->GetLimitBytes());
+            output->SetOfferedRawRate(Rate, 0);
             output->Update(usage);
         }
+
+        Manage(manager);
+        EXPECT_LE(GetOrCrash(states.Output, TStreamId("fast"))->GetLimitBytes(), 2 * Rate);
+        EXPECT_LE(GetOrCrash(states.Output, TStreamId("slow"))->GetLimitBytes(), 100 * Rate);
+    }
+
+    EXPECT_EQ(GetOrCrash(states.Output, TStreamId("fast"))->GetDemandBytes(), 2 * Rate);
+    EXPECT_EQ(GetOrCrash(states.Output, TStreamId("slow"))->GetDemandBytes(), 100 * Rate);
+    auto shorter = std::make_shared<TStreamBufferDurationSnapshot>(*snapshot);
+    shorter->Streams[TStreamId("slow")].ChainSeconds = 3;
+    manager->Reconfigure(Spec_, shorter);
+    Manage(manager);
+    EXPECT_LE(GetOrCrash(states.Output, TStreamId("slow"))->GetLimitBytes(), 3 * Rate);
+    EXPECT_EQ(GetOrCrash(states.Output, TStreamId("fast"))->GetDemandBytes(), 2 * Rate);
+    auto newStates = manager->RegisterJob(
+        TJobId(TGuid::Create()),
+        CreateJobSpec(TStreamId("input"), TStreamId("slow")));
+    GetOrCrash(newStates.Output, TStreamId("slow"))->SetOfferedRawRate(Rate, 0);
+    Manage(manager);
+    EXPECT_LE(GetOrCrash(newStates.Output, TStreamId("slow"))->GetDemandBytes().value(), 3 * Rate);
+}
+
+TEST_F(TBufferManagerTest, AutomaticWarmupKeepsDistinctInputAndOutputDurations)
+{
+    constexpr i64 Rate = 1_MB;
+    Spec_->V2Floor = NYTree::TSize(1_MB);
+
+    for (const auto& side : {Spec_->InputBuffer, Spec_->OutputBuffer}) {
+        side->MaxDuration = TDuration::Seconds(100);
+        side->MinDuration = TDuration::Seconds(1);
+        side->DurationMultiplier = 1;
+    }
+
+    Spec_->InputBuffer->MaxDuration = TDuration::Seconds(10);
+    auto manager = CreateManager();
+    auto snapshot = std::make_shared<TStreamBufferDurationSnapshot>();
+    snapshot->Streams[TStreamId("input")].ChainSeconds = 1000;
+    snapshot->InputDurations[TComputationId("computation")].ChainSeconds = 2;
+    snapshot->InputDurations[TComputationId("second_consumer")].ChainSeconds = 7;
+    snapshot->Streams[TStreamId("output")].ChainSeconds = 20;
+    manager->Reconfigure(Spec_, snapshot);
+    auto jobId = TJobId(TGuid::Create());
+    auto states = manager->RegisterJob(jobId, CreateJobSpec(TStreamId("input"), TStreamId("output")));
+    auto secondJobId = TJobId(TGuid::Create());
+    auto secondJobSpec = CreateJobSpec(TStreamId("input"), std::vector<TStreamId>{});
+    secondJobSpec->Partition->ComputationId = TComputationId("second_consumer");
+    auto secondStates = manager->RegisterJob(secondJobId, secondJobSpec);
+    TPartitionBufferWarmup warmup;
+    warmup.EpochCycleSeconds = 1000;
+    warmup.InputSpeeds[TStreamId("input")] = Rate;
+    warmup.OutputSpeeds[TStreamId("output")] = Rate;
+    manager->SeedJob(jobId, warmup);
+    manager->SeedJob(secondJobId, warmup);
+    EXPECT_EQ(manager->GetJobWarmup(jobId).EpochCycleSeconds, 100);
+    GetOrCrash(states.Input, TStreamId("input"))->Update(TStreamUsage{.CumulativeByteIn = 1_MB});
+    GetOrCrash(secondStates.Input, TStreamId("input"))->Update(TStreamUsage{.CumulativeByteIn = 1_MB});
+    Manage(manager);
+    EXPECT_EQ(GetOrCrash(states.Input, TStreamId("input"))->GetLimitBytes(), 2 * Rate);
+    EXPECT_EQ(GetOrCrash(states.Output, TStreamId("output"))->GetLimitBytes(), 20 * Rate);
+    EXPECT_EQ(GetOrCrash(secondStates.Input, TStreamId("input"))->GetLimitBytes(), 7 * Rate);
+
+    auto updatedSnapshot = std::make_shared<TStreamBufferDurationSnapshot>(*snapshot);
+    GetOrCrash(updatedSnapshot->InputDurations, TComputationId("computation")).ChainSeconds = 1;
+    manager->Reconfigure(Spec_, updatedSnapshot);
+    Manage(manager);
+    EXPECT_EQ(GetOrCrash(states.Input, TStreamId("input"))->GetLimitBytes(), Rate);
+    EXPECT_EQ(GetOrCrash(secondStates.Input, TStreamId("input"))->GetLimitBytes(), 7 * Rate);
+}
+
+TEST_F(TBufferManagerTest, AutomaticSideSettingsReconfigureWithoutResettingWarmup)
+{
+    constexpr i64 Rate = 1_MB;
+    Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(100);
+    Spec_->OutputBuffer->MinDuration = TDuration::Seconds(1);
+    Spec_->OutputBuffer->DurationMultiplier = 1;
+    auto manager = CreateManager();
+    auto snapshot = std::make_shared<TStreamBufferDurationSnapshot>();
+    snapshot->Streams[TStreamId("output")].ChainSeconds = 2;
+    manager->Reconfigure(Spec_, snapshot);
+    auto jobId = TJobId(TGuid::Create());
+    auto output = GetOrCrash(
+        manager->RegisterJob(jobId, CreateJobSpec(TStreamId("input"), TStreamId("output"))).Output,
+        TStreamId("output"));
+    TPartitionBufferWarmup warmup;
+    warmup.OutputSpeeds[TStreamId("output")] = Rate;
+    warmup.EpochCycleSeconds = 100;
+    manager->SeedJob(jobId, warmup);
+    Manage(manager);
+    EXPECT_EQ(output->GetLimitBytes(), 2 * Rate);
+
+    auto changed = NYTree::CloneYsonStruct(Spec_);
+    changed->OutputBuffer->DurationMultiplier = 3;
+    manager->Reconfigure(changed, snapshot);
+    Manage(manager);
+    EXPECT_EQ(output->GetLimitBytes(), 6 * Rate);
+    changed = NYTree::CloneYsonStruct(changed);
+    changed->OutputBuffer->MinDuration = TDuration::Seconds(10);
+    manager->Reconfigure(changed, snapshot);
+    Manage(manager);
+    EXPECT_EQ(output->GetLimitBytes(), 10 * Rate);
+    changed = NYTree::CloneYsonStruct(changed);
+    changed->OutputBuffer->MaxDuration = TDuration::Seconds(4);
+    manager->Reconfigure(changed, snapshot);
+    Manage(manager);
+    EXPECT_EQ(output->GetLimitBytes(), 4 * Rate);
+    EXPECT_GT(GetOrCrash(manager->GetJobWarmup(jobId).OutputSpeeds, TStreamId("output")), 0);
+}
+
+TEST_F(TBufferManagerTest, AutomaticDefaultAndEqualMinimumPreserveLegacyWarmup)
+{
+    constexpr i64 Rate = 1_MB;
+    Spec_->InputBuffer->MaxDuration = TDuration::Seconds(2);
+    Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(20);
+    auto snapshot = std::make_shared<TStreamBufferDurationSnapshot>();
+    snapshot->Streams[TStreamId("output")].ChainSeconds = 0;
+    std::optional<i64> baselineLimit;
+    std::optional<double> baselineCycle;
+    for (int variant = 0; variant < 3; ++variant) {
+        if (variant > 0) {
+            Spec_->OutputBuffer->MinDuration = TDuration::Seconds(variant == 1 ? 20 : 30);
+        }
+
+        auto manager = CreateManager();
+        manager->Reconfigure(Spec_, snapshot);
+        auto jobId = TJobId(TGuid::Create());
+        auto output = GetOrCrash(
+            manager->RegisterJob(jobId, CreateJobSpec(TStreamId("input"), TStreamId("output"))).Output,
+            TStreamId("output"));
+        TPartitionBufferWarmup warmup;
+        warmup.EpochCycleSeconds = 100;
+        warmup.OutputSpeeds[TStreamId("output")] = Rate;
+        manager->SeedJob(jobId, warmup);
+        Manage(manager);
+        auto cycle = manager->GetJobWarmup(jobId).EpochCycleSeconds;
+        if (variant == 0) {
+            baselineLimit = output->GetLimitBytes();
+            baselineCycle = cycle;
+        } else {
+            EXPECT_EQ(output->GetLimitBytes(), baselineLimit);
+            EXPECT_EQ(cycle, baselineCycle);
+        }
+    }
+}
+
+TEST_F(TBufferManagerTest, AutomaticPolicyIsIgnoredByV1)
+{
+    Spec_->EnableV2 = false;
+    Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(100);
+    auto legacy = CreateManager();
+    auto automaticSpec = NYTree::CloneYsonStruct(Spec_);
+    automaticSpec->OutputBuffer->MinDuration = TDuration::Seconds(1);
+    auto automatic = CreateManager();
+    auto snapshot = std::make_shared<TStreamBufferDurationSnapshot>();
+    snapshot->Streams[TStreamId("output")].ChainSeconds = 0;
+    automatic->Reconfigure(automaticSpec, snapshot);
+    auto jobSpec = CreateJobSpec(TStreamId("input"), TStreamId("output"));
+    auto legacyOutput = GetOrCrash(legacy->RegisterJob(TJobId(TGuid::Create()), jobSpec).Output, TStreamId("output"));
+    auto automaticOutput = GetOrCrash(automatic->RegisterJob(TJobId(TGuid::Create()), jobSpec).Output, TStreamId("output"));
+    TStreamUsage usage;
+    for (int second = 0; second < 10; ++second) {
+        usage.CumulativeByteIn += 1_MB;
+        usage.CumulativeByteOut = usage.CumulativeByteIn;
+        legacyOutput->Update(usage);
+        automaticOutput->Update(usage);
+        Manage(legacy);
+        Manage(automatic);
+        EXPECT_EQ(legacyOutput->GetLimitBytes(), automaticOutput->GetLimitBytes());
+    }
+}
+
+TEST_F(TBufferManagerTest, AutomaticColdOutputRemainsLive)
+{
+    Spec_->V2Floor = NYTree::TSize(1_MB);
+    Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(2);
+    Spec_->OutputBuffer->JobLimit = NYTree::TSize(64_MB);
+    Spec_->OutputBuffer->FairSharePool = NYTree::TSize(128_MB);
+    Spec_->OutputBuffer->MinDuration = TDuration::Seconds(1);
+    auto manager = CreateManager();
+    auto snapshot = std::make_shared<TStreamBufferDurationSnapshot>();
+    snapshot->Streams[TStreamId("automatic")].ChainSeconds = 0;
+    manager->Reconfigure(Spec_, snapshot);
+    auto states = manager->RegisterJob(
+        TJobId(TGuid::Create()),
+        CreateJobSpec(TStreamId("input"), TStreamId("automatic")));
+    auto automatic = GetOrCrash(states.Output, TStreamId("automatic"));
+    Manage(manager);
+    EXPECT_GT(automatic->GetLimitBytes(), 0);
+    TStreamUsage automaticUsage;
+    for (int second = 0; second < 200; ++second) {
+        if (automatic->IsUsageWithinLimits(automaticUsage)) {
+            automaticUsage.CumulativeByteIn += 1_MB;
+            automatic->Update(automaticUsage);
+        }
+
+        if (second % 10 == 9) {
+            automaticUsage.CumulativeByteOut = automaticUsage.CumulativeByteIn;
+            automatic->Update(automaticUsage);
+        }
+
         Manage(manager);
     }
 
-    EXPECT_GT(output->GetLimitBytes(), 4 * Rate * Spec_->OutputBuffer->MaxDuration.Seconds());
-    EXPECT_LE(output->GetLimitBytes(), JobLimit);
-    EXPECT_EQ(output->GetDemandBytes(), Rate * Spec_->OutputBuffer->MaxDuration.Seconds());
-
-    usage.CumulativeByteOut = usage.CumulativeByteIn;
-    output->SetOfferedRawRate(0, 0);
-    output->Update(usage);
-    for (int second = 0; second < 180; ++second) {
-        Manage(manager);
-    }
-    EXPECT_LE(output->GetLimitBytes(), static_cast<i64>(Spec_->V2Floor));
+    EXPECT_GT(automatic->GetLimitBytes(), 0);
+    EXPECT_LE(automatic->GetLimitBytes(), static_cast<i64>(Spec_->OutputBuffer->JobLimit));
+    EXPECT_GE(automaticUsage.CumulativeByteOut, 20_MB);
+    EXPECT_GT(automatic->GetEstimatedInflatedSpeed(), 0);
 }
 
 TEST_F(TBufferManagerTest, HighDemandOutputIsNotCappedAtEqualProbeShare)
@@ -998,7 +1934,6 @@ TEST_F(TBufferManagerTest, HighDemandOutputIsNotCappedAtEqualProbeShare)
     constexpr i64 Pool = 64_MB;
     Spec_->V2Floor = NYTree::TSize(1_MB);
     Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(2);
-    Spec_->OutputBuffer->JobGuarantee = NYTree::TSize(0);
     Spec_->OutputBuffer->JobLimit = NYTree::TSize(Pool);
     Spec_->OutputBuffer->FairSharePool = NYTree::TSize(Pool);
 
@@ -1028,7 +1963,6 @@ TEST_F(TBufferManagerTest, DemandBackedOutputIsAllocatedBeforeSpeculativeProbes)
     constexpr i64 ProbeResident = 4_MB;
     Spec_->V2Floor = NYTree::TSize(1_MB);
     Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(2);
-    Spec_->OutputBuffer->JobGuarantee = NYTree::TSize(0);
     Spec_->OutputBuffer->JobLimit = NYTree::TSize(Pool);
     Spec_->OutputBuffer->FairSharePool = NYTree::TSize(Pool);
 
@@ -1058,22 +1992,80 @@ TEST_F(TBufferManagerTest, DemandBackedOversubscriptionMayScaleBelowV2Floor)
 {
     constexpr i64 Pool = 4_MB;
     Spec_->V2Floor = NYTree::TSize(3_MB);
-    Spec_->OutputBuffer->JobGuarantee = NYTree::TSize(0);
     Spec_->OutputBuffer->JobLimit = NYTree::TSize(Pool);
     Spec_->OutputBuffer->FairSharePool = NYTree::TSize(Pool);
 
+    Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(1);
+    Spec_->V2GainEpochs = 1;
     auto manager = CreateManager();
     auto outputs = manager->RegisterJob(
         TJobId(TGuid::Create()),
         CreateJobSpec(TStreamId("input"), {TStreamId("output_a"), TStreamId("output_b")}))
         .Output;
 
+    for (const auto& [streamId, output] : outputs) {
+        output->SetOfferedRawRate(3_MB, 0);
+    }
     Manage(manager);
 
     EXPECT_EQ(outputs.at(TStreamId("output_a"))->GetLimitBytes(), Pool / 2);
     EXPECT_EQ(outputs.at(TStreamId("output_b"))->GetLimitBytes(), Pool / 2);
     EXPECT_EQ(outputs.at(TStreamId("output_a"))->GetDemandBytes(), 3_MB);
     EXPECT_EQ(outputs.at(TStreamId("output_b"))->GetDemandBytes(), 3_MB);
+}
+
+TEST_F(TBufferManagerTest, JobGuaranteeIsHardMinimumOfOversubscribedPool)
+{
+    constexpr i64 Pool = 4_MB;
+    constexpr i64 Guarantee = 5_MB / 2;
+    Spec_->V2Floor = NYTree::TSize(3_MB);
+    Spec_->OutputBuffer->JobGuarantee = NYTree::TSize(Guarantee);
+    Spec_->OutputBuffer->JobLimit = NYTree::TSize(Pool);
+    Spec_->OutputBuffer->FairSharePool = NYTree::TSize(Pool);
+
+    auto manager = CreateManager();
+    auto outputs = manager->RegisterJob(
+        TJobId(TGuid::Create()),
+        CreateJobSpec(TStreamId("input"), {TStreamId("resident"), TStreamId("starved")}))
+        .Output;
+    auto resident = outputs.at(TStreamId("resident"));
+    auto starved = outputs.at(TStreamId("starved"));
+
+    // The demand-backed scale (Pool / 2 per stream) is below the guarantee.
+    Manage(manager);
+    EXPECT_EQ(resident->GetLimitBytes(), Guarantee);
+    EXPECT_EQ(starved->GetLimitBytes(), Guarantee);
+
+    // The neighbour's resident bytes exceed the pool: no pool room is left.
+    resident->Update(TStreamUsage{.CumulativeByteIn = Pool + 1_MB});
+    Manage(manager);
+    EXPECT_EQ(starved->GetLimitBytes(), Guarantee);
+
+    // A raise below the publication threshold is not held back by hysteresis; the
+    // floor is lowered to the old grant so that only the guarantee rule applies.
+    auto raised = CloneYsonStruct(Spec_);
+    raised->V2Floor = NYTree::TSize(Guarantee);
+    raised->OutputBuffer->JobGuarantee = NYTree::TSize(Guarantee + Guarantee / 10);
+    manager->Reconfigure(raised, /*durationSnapshot*/ nullptr);
+    Manage(manager);
+    EXPECT_EQ(starved->GetLimitBytes(), Guarantee + Guarantee / 10);
+}
+
+TEST_F(TBufferManagerTest, BackloggedStreamBelowV2FloorPublishesGrowth)
+{
+    // The guarantee is within the publication threshold below the floor.
+    constexpr i64 Guarantee = 1_MB + 800_KB;
+    Spec_->InputBuffer->JobGuarantee = NYTree::TSize(Guarantee);
+    auto manager = CreateManager();
+    auto input = manager->RegisterJob(TJobId(TGuid::Create()), CreateJobSpec(TStreamId("input"), TStreamId("output")))
+        .Input.at(TStreamId("input"));
+
+    Manage(manager);
+    EXPECT_EQ(input->GetLimitBytes(), Guarantee);
+
+    input->Update(TStreamUsage{.PendingInflatedBytes = 2_MB});
+    Manage(manager);
+    EXPECT_EQ(input->GetLimitBytes(), static_cast<i64>(Spec_->V2Floor));
 }
 
 TEST_F(TBufferManagerTest, StreamDemandExcludesOverridesAndPrecedesPoolScaling)
@@ -1088,6 +2080,9 @@ TEST_F(TBufferManagerTest, StreamDemandExcludesOverridesAndPrecedesPoolScaling)
         side->WorkerGroupFairSharePoolOverrides[TWorkerGroupId("large")] = NYTree::TSize(Pool);
         side->JobOverrides[TComputationId("computation")][TStreamId("override")] = NYTree::TSize(100_MB);
     }
+    Spec_->InputBuffer->MaxDuration = TDuration::Seconds(1);
+    Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(1);
+    Spec_->V2GainEpochs = 1;
     auto manager = CreateManager({TWorkerGroupId("small"), TWorkerGroupId("large")});
     std::vector<TStreamLimitUsageStatePtr> inputs;
     std::vector<TStreamLimitUsageStatePtr> outputs;
@@ -1095,7 +2090,9 @@ TEST_F(TBufferManagerTest, StreamDemandExcludesOverridesAndPrecedesPoolScaling)
         auto jobId = TJobId(TGuid::Create());
         auto states = manager->RegisterJob(jobId, CreateJobSpec(TStreamId(stream), TStreamId(stream)));
         auto input = states.Input.at(TStreamId(stream));
+        input->SetOfferedRawRate(Floor, 0);
         auto output = states.Output.at(TStreamId(stream));
+        output->SetOfferedRawRate(Floor, 0);
         EXPECT_FALSE(input->GetDemandBytes());
         EXPECT_FALSE(output->GetDemandBytes());
         input->Update(TStreamUsage{.PendingInflatedBytes = 1_MB});
@@ -1124,31 +2121,63 @@ TEST_F(TBufferManagerTest, DemandClearsOnReconfiguration)
     auto states = manager->RegisterJob(TJobId(TGuid::Create()), CreateJobSpec(TStreamId("input"), TStreamId("output")));
     auto input = states.Input.at(TStreamId("input"));
     auto output = states.Output.at(TStreamId("output"));
+    output->SetOfferedRawRate(1_MB, 0);
     Manage(manager);
     EXPECT_EQ(input->GetDemandBytes(), 0);
     EXPECT_EQ(output->GetDemandBytes(), static_cast<i64>(Spec_->V2Floor));
 
     auto overridden = CloneYsonStruct(Spec_);
     overridden->OutputBuffer->JobOverrides[TComputationId("computation")][TStreamId("output")] = NYTree::TSize(100_MB);
-    manager->Reconfigure(overridden);
+    manager->Reconfigure(overridden, nullptr);
     EXPECT_FALSE(output->GetDemandBytes());
     Manage(manager);
     EXPECT_FALSE(output->GetDemandBytes());
 
     auto disabled = CloneYsonStruct(Spec_);
     disabled->EnableV2 = false;
-    manager->Reconfigure(disabled);
+    manager->Reconfigure(disabled, nullptr);
     EXPECT_FALSE(input->GetDemandBytes());
     EXPECT_FALSE(output->GetDemandBytes());
     Manage(manager);
     EXPECT_FALSE(input->GetDemandBytes());
     EXPECT_FALSE(output->GetDemandBytes());
 
-    manager->Reconfigure(CloneYsonStruct(Spec_));
+    manager->Reconfigure(CloneYsonStruct(Spec_), nullptr);
     EXPECT_FALSE(output->GetDemandBytes());
     Manage(manager);
     EXPECT_EQ(input->GetDemandBytes(), 0);
     EXPECT_EQ(output->GetDemandBytes(), static_cast<i64>(Spec_->V2Floor));
+}
+
+TEST_F(TBufferManagerTest, OrchidDiagnosticsAreCollectedOnlyWhenEnabled)
+{
+    auto manager = CreateManager();
+    const auto jobId = TJobId(TGuid::Create());
+    auto states = manager->RegisterJob(jobId, CreateJobSpec(TStreamId("input"), TStreamId("output")));
+    auto input = GetOrCrash(states.Input, TStreamId("input"));
+
+    Manage(manager);
+    EXPECT_FALSE(manager->GetDiagnostics());
+    EXPECT_FALSE(input->AreDiagnosticsEnabled());
+
+    auto enabled = CloneYsonStruct(Spec_);
+    enabled->EnableOrchidDiagnostics = true;
+    manager->Reconfigure(enabled, nullptr);
+    EXPECT_TRUE(input->AreDiagnosticsEnabled());
+    input->PublishInputBufferDiagnostics(NFlow::TInputBufferDiagnostics());
+    Manage(manager);
+
+    auto diagnostics = manager->GetDiagnostics();
+    ASSERT_TRUE(diagnostics);
+    const auto& job = GetOrCrash(diagnostics->Jobs, jobId);
+    EXPECT_TRUE(GetOrCrash(job.InputStreams, TStreamId("input")).InputBuffer);
+    EXPECT_TRUE(job.OutputStreams.contains(TStreamId("output")));
+
+    manager->Reconfigure(CloneYsonStruct(Spec_), nullptr);
+    EXPECT_FALSE(manager->GetDiagnostics());
+    EXPECT_FALSE(input->AreDiagnosticsEnabled());
+    Manage(manager);
+    EXPECT_FALSE(manager->GetDiagnostics());
 }
 
 // Speculative output probes share at most half the output pool.
@@ -1158,7 +2187,6 @@ TEST_F(TBufferManagerTest, OutputProbesStayWithinHalfWorkerPool)
     constexpr i64 Pool = 64_MB;
     Spec_->V2Floor = NYTree::TSize(1_MB);
     Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(2);
-    Spec_->OutputBuffer->JobGuarantee = NYTree::TSize(0);
     Spec_->OutputBuffer->JobLimit = NYTree::TSize(64_MB);
     Spec_->OutputBuffer->FairSharePool = NYTree::TSize(Pool);
 
@@ -1198,9 +2226,8 @@ TEST_F(TBufferManagerTest, OutputProbesStayWithinHalfWorkerPool)
 
 TEST_F(TBufferManagerTest, SubByteSpeculativeGrowthDoesNotAdmitAtEquality)
 {
-    constexpr i64 Pool = 20;
+    constexpr i64 Pool = 13;
     Spec_->V2Floor = NYTree::TSize(1);
-    Spec_->OutputBuffer->JobGuarantee = NYTree::TSize(0);
     Spec_->OutputBuffer->JobLimit = NYTree::TSize(Pool);
     Spec_->OutputBuffer->FairSharePool = NYTree::TSize(Pool);
 
@@ -1228,15 +2255,13 @@ TEST_F(TBufferManagerTest, SubByteSpeculativeGrowthDoesNotAdmitAtEquality)
     EXPECT_FALSE(outputs.at(TStreamId("probe_b"))->IsUsageWithinLimits(probeUsage));
 }
 
-// Outputs stalled before later jobs arrive may consume only the speculative
-// half of the pool; demand-backed capacity remains available to the late job.
-TEST_F(TBufferManagerTest, StalledOutputsLeavePoolForLateDemandBackedOutput)
+// A paper target reduction cannot fund a late producer until residents drain.
+TEST_F(TBufferManagerTest, StalledOutputsReleasePoolOnlyAfterRealAcknowledgements)
 {
     constexpr int StalledCount = 6;
     constexpr i64 Pool = 64_MB;
     Spec_->V2Floor = NYTree::TSize(1_MB);
     Spec_->OutputBuffer->MaxDuration = TDuration::Minutes(15);
-    Spec_->OutputBuffer->JobGuarantee = NYTree::TSize(0);
     Spec_->OutputBuffer->JobLimit = NYTree::TSize(Pool);
     Spec_->OutputBuffer->FairSharePool = NYTree::TSize(Pool);
 
@@ -1266,8 +2291,8 @@ TEST_F(TBufferManagerTest, StalledOutputsLeavePoolForLateDemandBackedOutput)
         stalledResident += usage.CumulativeByteIn - usage.CumulativeByteOut;
     }
     EXPECT_LE(
-        stalledResident - StalledCount * static_cast<i64>(Spec_->V2Floor),
-        Pool / 2 + StalledCount * 1_MB);
+        stalledResident,
+        Pool + StalledCount * 1_MB);
 
     auto healthy = manager->RegisterJob(
         TJobId(TGuid::Create()),
@@ -1276,6 +2301,13 @@ TEST_F(TBufferManagerTest, StalledOutputsLeavePoolForLateDemandBackedOutput)
     healthy->SetOfferedRawRate(40_MB, 0);
     Manage(manager);
 
+    EXPECT_LE(healthy->GetLimitBytes(), std::max<i64>(Pool - stalledResident, 0));
+    for (int index = 0; index < StalledCount; ++index) {
+        auto& usage = stalledUsages[index];
+        usage.CumulativeByteOut = usage.CumulativeByteIn;
+        stalledOutputs[index]->Update(usage);
+    }
+    Manage(manager);
     EXPECT_GE(healthy->GetLimitBytes(), Pool / 4);
 }
 
@@ -1341,6 +2373,36 @@ TEST_F(TBufferManagerTest, RatioFastPathFollowsInputStep)
         tick(200'000'000, 10'000'000);
     }
     EXPECT_GE(output->GetLimitBytes(), static_cast<i64>(2.0 * warmOutputLimit));
+}
+
+TEST_F(TBufferManagerTest, PendingInputRaisesEmptyOutputLimitUpToFloor)
+{
+    Spec_->V2UseOfferedRate = false;
+    Spec_->DemandWindow = TDuration::Seconds(1);
+    auto manager = CreateManager();
+    auto states = manager->RegisterJob(TJobId(TGuid::Create()), CreateJobSpec(TStreamId("input"), TStreamId("output")));
+    const auto& input = GetOrCrash(states.Input, TStreamId("input"));
+    const auto& output = GetOrCrash(states.Output, TStreamId("output"));
+    TStreamUsage inputUsage;
+    TStreamUsage outputUsage;
+    auto tick = [&] (i64 pendingBytes) {
+        inputUsage.CumulativeByteIn += 16_KB;
+        inputUsage.CumulativeByteOut = inputUsage.CumulativeByteIn;
+        inputUsage.PendingInflatedBytes = pendingBytes;
+        input->Update(inputUsage);
+        outputUsage.CumulativeByteIn += 8_KB;
+        outputUsage.CumulativeByteOut = outputUsage.CumulativeByteIn;
+        output->Update(outputUsage);
+        Manage(manager);
+    };
+
+    Manage(manager);
+    tick(0);
+    EXPECT_EQ(output->GetLimitBytes(), 64_KB);
+    tick(2_MB);
+    EXPECT_EQ(output->GetLimitBytes(), 1_MB);
+    tick(8_MB);
+    EXPECT_EQ(output->GetLimitBytes(), 2_MB);
 }
 
 TEST_F(TBufferManagerTest, RatioFastPathIncludesPerMessageMemory)
@@ -1460,10 +2522,14 @@ TEST_F(TBufferManagerTest, DrainedBurstDoesNotStarveTheTinyNeighbour)
         Manage(manager);
     }
 
-    // Liveness: the drained burst holds no pool room, so the tiny stream keeps a
-    // live ~floor limit (the proportional trim may shave a fraction) instead of
-    // being capped to zero by the giant's peak.
-    EXPECT_GE(tiny->GetLimitBytes(), static_cast<i64>(900_KB));
+    // Proportional demand sharing can trim the floor, but drained peaks must not
+    // consume physical room or prevent the neighbour from admitting real work.
+    EXPECT_GE(tiny->GetLimitBytes(), static_cast<i64>(400_KB));
+    tinyUsage.CumulativeByteIn += 400_KB;
+    tiny->Update(tinyUsage);
+    EXPECT_TRUE(tiny->IsUsageWithinLimits(tinyUsage));
+    tinyUsage.CumulativeByteOut = tinyUsage.CumulativeByteIn;
+    tiny->Update(tinyUsage);
 }
 
 // The production profile that stalled a pipeline: hundreds of paper-sized
@@ -1523,7 +2589,8 @@ TEST_F(TBufferManagerTest, OverrideIsExactAndBypassesEverything)
 {
     Spec_->InputBuffer->FairSharePool = NYTree::TSize(1_MB); // far below the overrides
     Spec_->InputBuffer->JobLimit = NYTree::TSize(10_MB);
-    const i64 smallOverride = 1_MB;  // below the v2 floor and headroom
+    Spec_->InputBuffer->JobGuarantee = NYTree::TSize(5_MB);
+    const i64 smallOverride = 1_MB;  // Below the guarantee, the v2 floor and headroom.
     const i64 hugeOverride = 100_MB; // above the job limit
     auto& overrides = Spec_->InputBuffer->JobOverrides[TComputationId("computation")];
     overrides[TStreamId("input")] = NYTree::TSize(smallOverride);
@@ -1533,6 +2600,7 @@ TEST_F(TBufferManagerTest, OverrideIsExactAndBypassesEverything)
     auto computationSpec = New<TComputationSpec>();
     computationSpec->InputStreamIds.insert(TStreamId("input"));
     computationSpec->InputStreamIds.insert(TStreamId("other"));
+    computationSpec->InputStreamIds.insert(TStreamId("idle"));
     auto partition = New<TPartition>();
     partition->ComputationId = TComputationId("computation");
     auto jobSpec = New<TJobSpec>();
@@ -1541,6 +2609,7 @@ TEST_F(TBufferManagerTest, OverrideIsExactAndBypassesEverything)
     auto states = manager->RegisterJob(TJobId(TGuid::Create()), jobSpec);
     auto small = states.Input.at(TStreamId("input"));
     auto huge = states.Input.at(TStreamId("other"));
+    auto idle = states.Input.at(TStreamId("idle"));
 
     // Keep the small override fully utilized (would otherwise grow headroom).
     TStreamUsage usage;
@@ -1550,6 +2619,14 @@ TEST_F(TBufferManagerTest, OverrideIsExactAndBypassesEverything)
     }
     EXPECT_EQ(small->GetLimitBytes(), smallOverride);
     EXPECT_EQ(huge->GetLimitBytes(), hugeOverride);
+    EXPECT_EQ(idle->GetLimitBytes(), 5_MB);
+
+    // A live override raise within the publication threshold takes effect at once.
+    auto overridden = CloneYsonStruct(Spec_);
+    overridden->InputBuffer->JobOverrides[TComputationId("computation")][TStreamId("idle")] = NYTree::TSize(6_MB);
+    manager->Reconfigure(overridden, /*durationSnapshot*/ nullptr);
+    Manage(manager);
+    EXPECT_EQ(idle->GetLimitBytes(), 6_MB);
 }
 
 // Toggling enable_v2 off and on again must not strand a stale issuance state that
@@ -1575,12 +2652,12 @@ TEST_F(TBufferManagerTest, StrategyToggleDoesNotStrandLimits)
 
     auto v1Spec = CloneYsonStruct(Spec_);
     v1Spec->EnableV2 = false;
-    manager->Reconfigure(v1Spec);
+    manager->Reconfigure(v1Spec, nullptr);
     runSeconds(5);
 
     // On again with nothing pending: the fresh issuance must release the
     // reservation, not inherit whatever the v1 path left behind.
-    manager->Reconfigure(CloneYsonStruct(Spec_));
+    manager->Reconfigure(CloneYsonStruct(Spec_), nullptr);
     usage.PendingInflatedBytes = 0;
     usage.CumulativeByteOut = usage.CumulativeByteIn;
     state->Update(usage);
@@ -1648,6 +2725,86 @@ TEST_F(TBufferManagerTest, WarmupRoundTripSurvivesRestart)
     EXPECT_GE(restartedState->GetLimitBytes(), steadyLimit / 2);
 }
 
+TEST_F(TBufferManagerTest, SeededOutputKeepsLimitUntilFirstCleanWindow)
+{
+    Spec_->OutputBuffer->MinDuration = TDuration::Seconds(1);
+    Spec_->OutputBuffer->JobGuarantee = NYTree::TSize(64_KB);
+    auto snapshot = std::make_shared<TStreamBufferDurationSnapshot>();
+    snapshot->Streams[TStreamId("output")].ChainSeconds = 10;
+    auto check = [&] (int idleTicks, i64 bytes) {
+        auto manager = CreateManager();
+        manager->Reconfigure(Spec_, snapshot);
+        auto jobId = TJobId(TGuid::Create());
+        auto output = RegisterOutput(manager, "output", jobId);
+
+        for (int tick = 0; tick < idleTicks; ++tick) {
+            Manage(manager);
+        }
+
+        TPartitionBufferWarmup warmup;
+        warmup.OutputSpeeds[TStreamId("output")] = 4_MB;
+        warmup.EpochCycleSeconds = 1;
+        manager->SeedJob(jobId, warmup);
+        Manage(manager);
+        ASSERT_EQ(output->GetLimitBytes(), 8_MB);
+
+        TStreamUsage usage{.CumulativeByteIn = bytes};
+        output->Update(usage);
+        usage.CumulativeByteOut = bytes;
+        output->Update(usage);
+
+        for (int second = 1; second < 10; ++second) {
+            Manage(manager);
+            EXPECT_EQ(output->GetLimitBytes(), 8_MB);
+        }
+        Manage(manager);
+        EXPECT_LT(output->GetLimitBytes(), 8_MB);
+    };
+
+    check(/*idleTicks*/ 0, 0);
+    check(/*idleTicks*/ 0, 4_MB);
+    check(/*idleTicks*/ 11, 0);
+
+    Spec_->OutputBuffer->MinDuration.reset();
+    check(/*idleTicks*/ 0, 0);
+    check(/*idleTicks*/ 11, 0);
+}
+
+TEST_F(TBufferManagerTest, DrainUnderPoolCutDoesNotRetireSeededOutputDemand)
+{
+    constexpr i64 Pool = 8_MB;
+    Spec_->EnableOrchidDiagnostics = true;
+    Spec_->OutputBuffer->MinDuration = TDuration::Seconds(1);
+    Spec_->OutputBuffer->JobGuarantee = NYTree::TSize(64_KB);
+    Spec_->OutputBuffer->FairSharePool = NYTree::TSize(Pool);
+    Spec_->OutputBuffer->JobLimit = NYTree::TSize(Pool);
+    auto manager = CreateManager();
+    auto snapshot = std::make_shared<TStreamBufferDurationSnapshot>();
+    snapshot->Streams[TStreamId("donor")].ChainSeconds = 10;
+    manager->Reconfigure(Spec_, snapshot);
+    auto jobId = TJobId(TGuid::Create());
+    auto donor = RegisterOutput(manager, "donor", jobId);
+    TPartitionBufferWarmup warmup;
+    warmup.OutputSpeeds[TStreamId("donor")] = 4_MB;
+    warmup.EpochCycleSeconds = 1;
+    manager->SeedJob(jobId, warmup);
+    Manage(manager);
+    ASSERT_EQ(donor->GetLimitBytes(), Pool);
+
+    donor->Update({.CumulativeByteIn = Pool});
+    RegisterOutput(manager, "receiver")->SetOfferedRawRate(Pool, 0);
+    Manage(manager);
+    ASSERT_EQ(donor->GetLimitBytes(), Pool / 2);
+
+    donor->Update({.CumulativeByteIn = Pool, .CumulativeByteOut = Pool});
+    Manage(manager);
+    const auto& stream = GetOrCrash(GetOrCrash(manager->GetDiagnostics()->Jobs, jobId).OutputStreams, TStreamId("donor"));
+    EXPECT_EQ(stream.ObservedPeakDrainRate, Pool);
+    EXPECT_EQ(stream.OwnGrantPeakDrainRate, 0);
+    EXPECT_EQ(donor->GetDemandBytes(), Pool);
+    EXPECT_EQ(donor->GetLimitBytes(), Pool / 2);
+}
+
 // After a restart the announced backlog is old, so its offered rate is tiny; the
 // seeded demand must keep the sizing until the max-rate estimator measures again,
 // not collapse through the drain cap.
@@ -1703,6 +2860,7 @@ TEST(TWorkerGroupPoolOverridesTest, PerSideMaxAndFallback)
             return side;
         };
         auto spec = New<TDynamicBufferStateManagerSpec>();
+        spec->EnableV2 = false;
         spec->DemandWindow = TDuration::Minutes(1);
         spec->InputBuffer = makeOneSide(10_MB);
         spec->OutputBuffer = makeOneSide(10_MB);

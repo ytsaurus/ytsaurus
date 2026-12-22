@@ -103,7 +103,7 @@ TEST_W(TQueueApiPermissionsTest, PullQueue)
         AssertPermissionAllowed(testUser, queue->GetPath(), EPermission::Read);
 
         auto rowset = WaitFor(userClient->PullQueue(queue->GetRichPath(), 0, 0, {}))
-            .ValueOrThrow();
+            .ValueOrThrow().Rowset;
         EXPECT_FALSE(rowset->GetRows().empty());
 
         WaitFor(Client_->SetNode(
@@ -163,7 +163,7 @@ TEST_W(TQueueApiPermissionsTest, PullQueueConsumer)
         .ThrowOnError();
 
     auto rowset = WaitFor(userClient->PullQueueConsumer(consumer->GetRichPath(), queue->GetPath(), 0, 0, {}))
-        .ValueOrThrow();
+        .ValueOrThrow().Rowset;
     EXPECT_FALSE(rowset->GetRows().empty());
 
     WaitFor(Client_->UnregisterQueueConsumer(queue->GetRichPath(), consumer->GetPath()))
@@ -358,7 +358,7 @@ void TConsumerApiTest::SetUpTestCase()
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST_P(TConsumerApiTest, TestAdvanceQueueConsumerViaProxy)
+TEST_P(TConsumerApiTest, AdvanceQueueConsumerViaProxy)
 {
     auto [isMultiConsumer, consumerName, queueName] = GetParam();
 
@@ -434,7 +434,7 @@ using TProducerApiTest = TQueueTestBase;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST_F(TProducerApiTest, TestApi)
+TEST_F(TProducerApiTest, Api)
 {
     TRichYPath producerPath;
     producerPath.SetPath("//tmp/test_producer");
@@ -519,7 +519,7 @@ TEST_F(TProducerApiTest, TestApi)
     ASSERT_EQ(actualSessionRow, expectedSessionRow);
 }
 
-TEST_F(TProducerApiTest, TestProducerClient)
+TEST_F(TProducerApiTest, ProducerClient)
 {
     TRichYPath producerPath;
     producerPath.SetPath("//tmp/producer");

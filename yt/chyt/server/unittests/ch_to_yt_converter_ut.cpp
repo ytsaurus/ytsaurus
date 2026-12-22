@@ -3,6 +3,7 @@
 #include <yt/chyt/server/ch_to_yt_converter.h>
 #include <yt/chyt/server/custom_data_types.h>
 #include <yt/chyt/server/config.h>
+#include <yt/chyt/server/yt_to_ch_column_converter.h>
 
 #include <yt/yt/ytlib/table_client/helpers.h>
 
@@ -11,11 +12,16 @@
 
 #include <yt/yt/library/decimal/decimal.h>
 
+#include <yt/yt/library/tz_types/tz_types.h>
+
+#include <Columns/ColumnNullable.h>
+#include <Columns/ColumnTuple.h>
 #include <Columns/ColumnsNumber.h>
 #include <Columns/IColumn.h>
 
 #include <Core/Field.h>
 #include <Core/Types.h>
+
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeDate.h>
 #include <DataTypes/DataTypeDate32.h>
@@ -33,7 +39,11 @@
 #include <DataTypes/DataTypeUUID.h>
 #include <DataTypes/IDataType.h>
 
+#include <Common/DateLUT.h>
+#include <Common/DateLUTImpl.h>
+
 #include <library/cpp/iterator/functools.h>
+#include <library/cpp/yson/writer.h>
 
 #include <cmath>
 
@@ -70,6 +80,24 @@ std::vector<TStringBuf> ToStringBufs(std::vector<TString>& ysonStrings)
 
     return result;
 }
+
+class TDefaultTimezoneGuard
+{
+public:
+    explicit TDefaultTimezoneGuard(std::string timezone)
+        : DefaultTimezone_{DateLUT::instance().getTimeZone()}
+    {
+        DateLUT::setDefaultTimezone(std::move(timezone));
+    }
+
+    ~TDefaultTimezoneGuard()
+    {
+        DateLUT::setDefaultTimezone(DefaultTimezone_);
+    }
+
+private:
+    const std::string DefaultTimezone_;
+};
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -138,6 +166,63 @@ private:
     }
 };
 
+TEST_F(TCHToYTConversionTest, SumAndAvgAggregateStates)
+{
+    struct TCase
+    {
+        ESimpleLogicalValueType ArgumentType;
+        TStringBuf Sum;
+        TStringBuf Zero;
+    };
+
+    for (auto function : {EAggregateFunction::Sum, EAggregateFunction::Avg}) {
+        for (auto [argumentType, sum, zero] : {
+            TCase{ESimpleLogicalValueType::Int8, "-10000000000", "0"},
+            TCase{ESimpleLogicalValueType::Uint16, "18446744073709551615u", "0u"},
+            TCase{ESimpleLogicalValueType::Float, "1.5", "0.0"},
+        }) {
+            SCOPED_TRACE(Format("%v(%v)", function, argumentType));
+            auto logicalType = AggregateStateLogicalType(function, SimpleLogicalType(argumentType));
+            TYTToCHColumnConverter reader(TComplexTypeFieldDescriptor(logicalType), Settings_, /*isReadConversions*/ false);
+            reader.InitColumn();
+            auto yson = function == EAggregateFunction::Sum
+                ? TString(sum)
+                : Format("[%v;%v]", sum, std::numeric_limits<i64>::max());
+            reader.ConsumeYson(TYsonStringBuf(yson));
+            reader.ConsumeNulls(1);
+            auto column = reader.FlushColumn();
+            Converter_.emplace(reader.GetDataType(), Settings_);
+
+            if (function == EAggregateFunction::Sum) {
+                ExpectConversion(column, logicalType, {yson, zero});
+            } else {
+                auto emptyState = Format("[%v;0]", zero);
+                ExpectYsonConversion(column, logicalType, {yson, emptyState});
+            }
+        }
+    }
+}
+
+TEST_F(TCHToYTConversionTest, NestedAvgAggregateStates)
+{
+    auto logicalType = ListLogicalType(AggregateStateLogicalType(
+        EAggregateFunction::Avg,
+        SimpleLogicalType(ESimpleLogicalValueType::Int8)));
+    TYTToCHColumnConverter reader(TComplexTypeFieldDescriptor(logicalType), Settings_, /*isReadConversions*/ false);
+    reader.InitColumn();
+    const std::vector<TStringBuf> ysonValues = {
+        "[[300;3];[0;0]]",
+        "[]",
+        "[[-280;4]]",
+    };
+    for (const auto& yson : ysonValues) {
+        reader.ConsumeYson(TYsonStringBuf(yson));
+    }
+
+    Converter_.emplace(reader.GetDataType(), Settings_);
+    ExpectYsonConversion(reader.FlushColumn(), logicalType, ysonValues);
+}
+
 TEST_F(TCHToYTConversionTest, TaggedLogicalTypesForSupportedNativeTypes)
 {
     Settings_->Composite->AnnotateResultSchemaWithNativeTypes = true;
@@ -185,18 +270,31 @@ TEST_F(TCHToYTConversionTest, TaggedLogicalTypesForSupportedNativeTypes)
         {"Map(Int32, String)", tagged("Map", DictLogicalType(
             simple("Int32", ESimpleLogicalValueType::Int32),
             simple("String", ESimpleLogicalValueType::String)))},
-        {"YtTimestamp", simple("YtTimestamp", ESimpleLogicalValueType::Timestamp)},
-        {"TzDate", simple("TzDate", ESimpleLogicalValueType::TzDate)},
-        {"TzDate32", simple("TzDate32", ESimpleLogicalValueType::TzDate32)},
-        {"TzDatetime", simple("TzDatetime", ESimpleLogicalValueType::TzDatetime)},
-        {"TzDateTime64", simple("TzDateTime64", ESimpleLogicalValueType::TzDatetime64)},
-        {"TzTimestamp", simple("TzTimestamp", ESimpleLogicalValueType::TzTimestamp)},
-        {"TzTimestamp64", simple("TzTimestamp64", ESimpleLogicalValueType::TzTimestamp64)},
     };
 
     for (const auto& [nativeType, expectedType] : expectedTypes) {
         auto dataType = DB::DataTypeFactory::instance().get(nativeType);
-        TCHToYTConverter converter(dataType, Settings_);
+        TCHToYTConverter converter({dataType}, Settings_);
+        EXPECT_EQ(*expectedType, *converter.GetLogicalType())
+            << "ClickHouse type: " << nativeType;
+    }
+
+    const std::vector<std::pair<std::tuple<std::string, TLogicalTypePtr>, TLogicalTypePtr>> expectedTypesWithHints{
+        {{"Date",          SimpleLogicalType(ESimpleLogicalValueType::TzDate)},        simple("Date", ESimpleLogicalValueType::TzDate)},
+        {{"Date32",        SimpleLogicalType(ESimpleLogicalValueType::TzDate32)},      simple("Date32", ESimpleLogicalValueType::TzDate32)},
+        {{"DateTime",      SimpleLogicalType(ESimpleLogicalValueType::TzDatetime)},    simple("DateTime", ESimpleLogicalValueType::TzDatetime)},
+        {{"DateTime64(0)", SimpleLogicalType(ESimpleLogicalValueType::Datetime64)},    simple("DateTime64(0)", ESimpleLogicalValueType::Datetime64)},
+        {{"DateTime64(0)", SimpleLogicalType(ESimpleLogicalValueType::TzDatetime64)},  simple("DateTime64(0)", ESimpleLogicalValueType::TzDatetime64)},
+        {{"DateTime64(6)", SimpleLogicalType(ESimpleLogicalValueType::Timestamp)},     simple("DateTime64(6)", ESimpleLogicalValueType::Timestamp)},
+        {{"DateTime64(6)", SimpleLogicalType(ESimpleLogicalValueType::TzTimestamp)},   simple("DateTime64(6)", ESimpleLogicalValueType::TzTimestamp)},
+        {{"DateTime64(6)", SimpleLogicalType(ESimpleLogicalValueType::Timestamp64)},   simple("DateTime64(6)", ESimpleLogicalValueType::Timestamp64)},
+        {{"DateTime64(6)", SimpleLogicalType(ESimpleLogicalValueType::TzTimestamp64)}, simple("DateTime64(6)", ESimpleLogicalValueType::TzTimestamp64)},
+    };
+    for (const auto& [nativeTypeWithHint, expectedType] : expectedTypesWithHints) {
+        auto nativeType = std::get<0>(nativeTypeWithHint);
+        auto hint = std::get<1>(nativeTypeWithHint);
+        auto dataType = DB::DataTypeFactory::instance().get(nativeType);
+        TCHToYTConverter converter(dataType, Settings_, hint);
         EXPECT_EQ(*expectedType, *converter.GetLogicalType())
             << "ClickHouse type: " << nativeType;
     }
@@ -214,12 +312,73 @@ TEST_F(TCHToYTConversionTest, TaggedLogicalTypesForParameterizedUnsupportedNativ
 
     for (const auto& [nativeType, expectedTag] : nativeTypes) {
         auto dataType = DB::DataTypeFactory::instance().get(nativeType);
-        TCHToYTConverter converter(dataType, Settings_);
+        TCHToYTConverter converter({dataType}, Settings_);
         auto expectedType = TaggedLogicalType(
             expectedTag,
             SimpleLogicalType(ESimpleLogicalValueType::String));
         EXPECT_EQ(*expectedType, *converter.GetLogicalType())
             << "ClickHouse type: " << nativeType;
+    }
+}
+
+TEST_F(TCHToYTConversionTest, UsesFamilyNameForOversizedNativeTypeTag)
+{
+    Settings_->Composite->AnnotateResultSchemaWithNativeTypes = true;
+    auto dataType = DB::DataTypeFactory::instance().get(
+        "Enum16('" + std::string(MaxColumnNameLength, 'x') + "' = 1)");
+    TCHToYTConverter converter(dataType, Settings_);
+    auto logicalType = converter.GetLogicalType();
+
+    EXPECT_NO_THROW(ValidateLogicalType(TComplexTypeFieldDescriptor(logicalType)));
+    EXPECT_EQ(
+        *TaggedLogicalType("Enum16", SimpleLogicalType(ESimpleLogicalValueType::String)),
+        *logicalType);
+}
+
+TEST_F(TCHToYTConversionTest, MinMaxAggregateStates)
+{
+    struct TCase
+    {
+        ESimpleLogicalValueType ArgumentType;
+        TStringBuf Default;
+        TStringBuf Value;
+    };
+
+    for (auto function : {EAggregateFunction::Min, EAggregateFunction::Max}) {
+        for (const auto& [argumentType, defaultValue, value] : {
+            TCase{ESimpleLogicalValueType::Int32, "0", "-50"},
+            TCase{ESimpleLogicalValueType::Boolean, "%false", "%true"},
+            TCase{ESimpleLogicalValueType::Float, "0.0", "1.5"},
+            TCase{ESimpleLogicalValueType::Utf8, "\"\"", "\"value\""},
+            TCase{ESimpleLogicalValueType::String, "\"\"", "\"a string long enough for an arena allocation, with a \\x00 in it\""},
+            TCase{ESimpleLogicalValueType::Date32, "0", "-10"},
+            TCase{ESimpleLogicalValueType::Interval, "0", "17"},
+        }) {
+            SCOPED_TRACE(Format("%v(%v)", function, argumentType));
+            auto logicalType = AggregateStateLogicalType(function, SimpleLogicalType(argumentType));
+            TYTToCHColumnConverter reader(TComplexTypeFieldDescriptor(logicalType), Settings_, /*isReadConversions*/ false);
+            reader.InitColumn();
+            reader.ConsumeYson(TYsonStringBuf(defaultValue));
+            reader.ConsumeNulls(/*count*/ 1);
+            reader.ConsumeYson(TYsonStringBuf(value));
+            Converter_.emplace(reader.GetDataType(), Settings_, logicalType);
+            ExpectConversion(reader.FlushColumn(), logicalType, {defaultValue, "#", value});
+        }
+    }
+}
+
+TEST_F(TCHToYTConversionTest, NullAndVoidAggregateStates)
+{
+    for (auto function : {EAggregateFunction::Min, EAggregateFunction::Max}) {
+        for (auto argumentType : {ESimpleLogicalValueType::Null, ESimpleLogicalValueType::Void}) {
+            SCOPED_TRACE(Format("%v(%v)", function, argumentType));
+            auto logicalType = AggregateStateLogicalType(function, SimpleLogicalType(argumentType));
+            TYTToCHColumnConverter reader(TComplexTypeFieldDescriptor(logicalType), Settings_, /*isReadConversions*/ false);
+            reader.InitColumn();
+            reader.ConsumeNulls(/*count*/ 1);
+            Converter_.emplace(reader.GetDataType(), Settings_, logicalType);
+            ExpectYsonConversion(reader.FlushColumn(), logicalType, {"#"});
+        }
     }
 }
 
@@ -406,10 +565,14 @@ TEST_F(TCHToYTConversionTest, DateTime64)
     auto expectedUnsignedYsons = ToStringBufs(ysonUnsignedStrings);
     auto expectedSignedYsons = ToStringBufs(ysonSignedStrings);
 
+    struct TTypeAndHint
+    {
+        bool UseHint;
+        ESimpleLogicalValueType LogicalValueType;
+    };
     auto testAsType = [&] (
         int scale,
-        ESimpleLogicalValueType logicalValueType,
-        DB::DataTypePtr dataType,
+        TTypeAndHint expectedType,
         auto expectedValues,
         std::vector<TStringBuf> expectedYsons)
     {
@@ -419,26 +582,573 @@ TEST_F(TCHToYTConversionTest, DateTime64)
             fields.emplace_back(DB::DecimalField(chValue, scale));
         }
 
+        auto dataType = std::make_shared<DB::DataTypeDateTime64>(scale);
         auto column = MakeColumn(dataType, fields);
-        auto expectedLogicalType = SimpleLogicalType(logicalValueType);
+        auto expectedLogicalType = SimpleLogicalType(expectedType.LogicalValueType);
+        auto typeHint = expectedType.UseHint ? expectedLogicalType : nullptr;
 
-        Converter_.emplace(dataType, Settings_);
+        Converter_.emplace(dataType, Settings_, typeHint);
         ExpectConversion(column, expectedLogicalType, expectedYsons);
     };
 
-    testAsType(0, ESimpleLogicalValueType::Datetime64, std::make_shared<DB::DataTypeDateTime64>(0), expectedSignedValues, expectedSignedYsons);
-    testAsType(6, ESimpleLogicalValueType::Timestamp64, std::make_shared<DB::DataTypeDateTime64>(6), expectedSignedValues, expectedSignedYsons);
-    testAsType(6, ESimpleLogicalValueType::Timestamp, GetDataTypeTimestamp(), expectedUnsignedValues, expectedUnsignedYsons);
+    testAsType(0, {/*UseHint*/ false, ESimpleLogicalValueType::Datetime64},  expectedSignedValues,   expectedSignedYsons);
+    testAsType(0, {/*UseHint*/ true,  ESimpleLogicalValueType::Datetime64},  expectedSignedValues,   expectedSignedYsons);
+
+    testAsType(6, {/*UseHint*/ false, ESimpleLogicalValueType::Timestamp64}, expectedSignedValues,   expectedSignedYsons);
+    testAsType(6, {/*UseHint*/ true,  ESimpleLogicalValueType::Timestamp64}, expectedSignedValues,   expectedSignedYsons);
+    testAsType(6, {/*UseHint*/ true,  ESimpleLogicalValueType::Timestamp},   expectedUnsignedValues, expectedUnsignedYsons);
 
     auto invalidDateTimeDataType = std::make_shared<DB::DataTypeDateTime64>(3);
     EXPECT_THROW(Converter_.emplace(invalidDateTimeDataType, Settings_), std::exception);
+}
+
+TEST_F(TCHToYTConversionTest, DateTimeTypesWithoutExplicitTimezone)
+{
+    const std::vector<std::pair<std::string, ESimpleLogicalValueType>> cases{
+        {"Date", ESimpleLogicalValueType::Date},
+        {"Date32", ESimpleLogicalValueType::Date32},
+        {"DateTime", ESimpleLogicalValueType::Datetime},
+        {"DateTime64(0)", ESimpleLogicalValueType::Datetime64},
+        {"DateTime64(6)", ESimpleLogicalValueType::Timestamp64},
+    };
+
+    for (const auto& [nativeType, expectedType] : cases) {
+        auto dataType = DB::DataTypeFactory::instance().get(nativeType);
+        TCHToYTConverter converter({dataType}, Settings_);
+        EXPECT_EQ(*SimpleLogicalType(expectedType), *converter.GetLogicalType())
+            << "ClickHouse type: " << nativeType;
+    }
+}
+
+TEST_F(TCHToYTConversionTest, DateTimeTypesWithExplicitTimezone)
+{
+    const std::vector<std::pair<std::string, ESimpleLogicalValueType>> cases{
+        {"DateTime('Europe/Moscow')", ESimpleLogicalValueType::TzDatetime},
+        {"DateTime64(0, 'Europe/Moscow')", ESimpleLogicalValueType::TzDatetime64},
+        {"DateTime64(6, 'Europe/Moscow')", ESimpleLogicalValueType::TzTimestamp64},
+    };
+
+    for (const auto& [nativeType, expectedType] : cases) {
+        auto dataType = DB::DataTypeFactory::instance().get(nativeType);
+        TCHToYTConverter converter({dataType}, Settings_);
+        EXPECT_EQ(*SimpleLogicalType(expectedType), *converter.GetLogicalType())
+            << "ClickHouse type: " << nativeType;
+    }
+}
+
+TEST_F(TCHToYTConversionTest, DateTimeTypesWithLogicalTypeHints)
+{
+    const std::vector<std::pair<std::string, ESimpleLogicalValueType>> cases{
+        {"Date", ESimpleLogicalValueType::TzDate},
+        {"Date32", ESimpleLogicalValueType::TzDate32},
+        {"DateTime", ESimpleLogicalValueType::TzDatetime},
+        {"DateTime64(0)", ESimpleLogicalValueType::Datetime64},
+        {"DateTime64(0)", ESimpleLogicalValueType::TzDatetime64},
+        {"DateTime64(6)", ESimpleLogicalValueType::Timestamp},
+        {"DateTime64(6)", ESimpleLogicalValueType::TzTimestamp},
+        {"DateTime64(6)", ESimpleLogicalValueType::Timestamp64},
+        {"DateTime64(6)", ESimpleLogicalValueType::TzTimestamp64},
+    };
+
+    for (const auto& [nativeType, hintType] : cases) {
+        auto dataType = DB::DataTypeFactory::instance().get(nativeType);
+        auto hint = SimpleLogicalType(hintType);
+        TCHToYTConverter converter(dataType, Settings_, hint);
+        EXPECT_EQ(*hint, *converter.GetLogicalType())
+            << "ClickHouse type: " << nativeType
+            << ", hint type id: " << static_cast<int>(hintType);
+    }
+}
+
+TEST_F(TCHToYTConversionTest, DateTimeValuesWithExplicitTimezone)
+{
+    const std::string timezone = "Europe/Moscow";
 
     {
-        auto dataType = GetDataTypeTimestamp();
-        auto column = MakeColumn(dataType, {DB::DecimalField(DB::DateTime64(-1), 6)});
+        auto dataType = std::make_shared<DB::DataTypeDateTime>(timezone);
+        auto column = MakeColumn(dataType, {DB::UInt32(42)});
+        TStringStream outputStream;
+        ::NYson::TYsonWriter writer(&outputStream, NYson::EYsonFormat::Binary);
+        writer.OnStringScalar(NTzTypes::MakeTzString<ui32>(42, timezone));
+        std::vector<TString> expectedYsons({outputStream.Str()});
+
         Converter_.emplace(dataType, Settings_);
-        EXPECT_THROW(Converter_->ConvertColumnToUnversionedValues(column), std::exception);
+        ExpectConversion(
+            column,
+            SimpleLogicalType(ESimpleLogicalValueType::TzDatetime),
+            ToStringBufs(expectedYsons));
     }
+
+    {
+        auto dataType = std::make_shared<DB::DataTypeDateTime64>(0, timezone);
+        auto column = MakeColumn(dataType, {DB::DecimalField(DB::DateTime64(42), 0)});
+        TStringStream outputStream;
+        ::NYson::TYsonWriter writer(&outputStream, NYson::EYsonFormat::Binary);
+        writer.OnStringScalar(NTzTypes::MakeTzString<i64>(42, timezone));
+        std::vector<TString> expectedYsons({outputStream.Str()});
+
+        Converter_.emplace(dataType, Settings_);
+        ExpectConversion(
+            column,
+            SimpleLogicalType(ESimpleLogicalValueType::TzDatetime64),
+            ToStringBufs(expectedYsons));
+    }
+
+    {
+        auto dataType = std::make_shared<DB::DataTypeDateTime64>(6, timezone);
+        auto column = MakeColumn(dataType, {DB::DecimalField(DB::DateTime64(42), 6)});
+        TStringStream outputStream;
+        ::NYson::TYsonWriter writer(&outputStream, NYson::EYsonFormat::Binary);
+        writer.OnStringScalar(NTzTypes::MakeTzString<i64>(42, timezone));
+        std::vector<TString> expectedYsons({outputStream.Str()});
+
+        Converter_.emplace(dataType, Settings_);
+        ExpectConversion(
+            column,
+            SimpleLogicalType(ESimpleLogicalValueType::TzTimestamp64),
+            ToStringBufs(expectedYsons));
+    }
+}
+
+TEST_F(TCHToYTConversionTest, DateTimeValuesWithLogicalTypeHints)
+{
+    TDefaultTimezoneGuard timezoneGuard("Europe/Moscow");
+    const std::string timezone = "Europe/Moscow";
+
+    {
+        auto dataType = std::make_shared<DB::DataTypeDate>();
+        auto column = MakeColumn(dataType, {DB::UInt16(42)});
+        TStringStream outputStream;
+        ::NYson::TYsonWriter writer(&outputStream, NYson::EYsonFormat::Binary);
+        writer.OnStringScalar(NTzTypes::MakeTzString<ui16>(42, timezone));
+        std::vector<TString> expectedYsons({outputStream.Str()});
+
+        Converter_.emplace(
+            dataType,
+            Settings_,
+            SimpleLogicalType(ESimpleLogicalValueType::TzDate));
+        ExpectConversion(
+            column,
+            SimpleLogicalType(ESimpleLogicalValueType::TzDate),
+            ToStringBufs(expectedYsons));
+    }
+
+    {
+        auto dataType = std::make_shared<DB::DataTypeDate32>();
+        auto column = MakeColumn(dataType, {DB::Int32(-42)});
+        TStringStream outputStream;
+        ::NYson::TYsonWriter writer(&outputStream, NYson::EYsonFormat::Binary);
+        writer.OnStringScalar(NTzTypes::MakeTzString<i32>(-42, timezone));
+        std::vector<TString> expectedYsons({outputStream.Str()});
+
+        Converter_.emplace(
+            dataType,
+            Settings_,
+            SimpleLogicalType(ESimpleLogicalValueType::TzDate32));
+        ExpectConversion(
+            column,
+            SimpleLogicalType(ESimpleLogicalValueType::TzDate32),
+            ToStringBufs(expectedYsons));
+    }
+
+    {
+        auto dataType = std::make_shared<DB::DataTypeDateTime>();
+        auto column = MakeColumn(dataType, {DB::UInt32(42)});
+        TStringStream outputStream;
+        ::NYson::TYsonWriter writer(&outputStream, NYson::EYsonFormat::Binary);
+        writer.OnStringScalar(NTzTypes::MakeTzString<ui32>(42, timezone));
+        std::vector<TString> expectedYsons({outputStream.Str()});
+
+        Converter_.emplace(
+            dataType,
+            Settings_,
+            SimpleLogicalType(ESimpleLogicalValueType::TzDatetime));
+        ExpectConversion(
+            column,
+            SimpleLogicalType(ESimpleLogicalValueType::TzDatetime),
+            ToStringBufs(expectedYsons));
+    }
+
+    {
+        auto dataType = std::make_shared<DB::DataTypeDateTime64>(0);
+        auto column = MakeColumn(dataType, {DB::DecimalField(DB::DateTime64(-42), 0)});
+        TStringStream outputStream;
+        ::NYson::TYsonWriter writer(&outputStream, NYson::EYsonFormat::Binary);
+        writer.OnStringScalar(NTzTypes::MakeTzString<i64>(-42, timezone));
+        std::vector<TString> expectedYsons({outputStream.Str()});
+
+        Converter_.emplace(
+            dataType,
+            Settings_,
+            SimpleLogicalType(ESimpleLogicalValueType::TzDatetime64));
+        ExpectConversion(
+            column,
+            SimpleLogicalType(ESimpleLogicalValueType::TzDatetime64),
+            ToStringBufs(expectedYsons));
+    }
+
+    {
+        auto dataType = std::make_shared<DB::DataTypeDateTime64>(0, timezone);
+        auto column = MakeColumn(dataType, {DB::DecimalField(DB::DateTime64(42), 0)});
+        TStringStream outputStream;
+        ::NYson::TYsonWriter writer(&outputStream, NYson::EYsonFormat::Binary);
+        writer.OnStringScalar(NTzTypes::MakeTzString<i64>(42, timezone));
+        std::vector<TString> expectedYsons({outputStream.Str()});
+
+        Converter_.emplace(
+            dataType,
+            Settings_,
+            SimpleLogicalType(ESimpleLogicalValueType::TzDatetime64));
+        ExpectConversion(
+            column,
+            SimpleLogicalType(ESimpleLogicalValueType::TzDatetime64),
+            ToStringBufs(expectedYsons));
+    }
+
+    {
+        auto dataType = std::make_shared<DB::DataTypeDateTime64>(6);
+        auto column = MakeColumn(dataType, {DB::DecimalField(DB::DateTime64(42), 6)});
+        TStringStream outputStream;
+        ::NYson::TYsonWriter writer(&outputStream, NYson::EYsonFormat::Binary);
+        writer.OnStringScalar(NTzTypes::MakeTzString<ui64>(42, timezone));
+        std::vector<TString> expectedYsons({outputStream.Str()});
+
+        Converter_.emplace(
+            dataType,
+            Settings_,
+            SimpleLogicalType(ESimpleLogicalValueType::TzTimestamp));
+        ExpectConversion(
+            column,
+            SimpleLogicalType(ESimpleLogicalValueType::TzTimestamp),
+            ToStringBufs(expectedYsons));
+    }
+
+    {
+        auto dataType = std::make_shared<DB::DataTypeDateTime64>(6, timezone);
+        auto column = MakeColumn(dataType, {DB::DecimalField(DB::DateTime64(-42), 6)});
+        TStringStream outputStream;
+        ::NYson::TYsonWriter writer(&outputStream, NYson::EYsonFormat::Binary);
+        writer.OnStringScalar(NTzTypes::MakeTzString<i64>(-42, timezone));
+        std::vector<TString> expectedYsons({outputStream.Str()});
+
+        Converter_.emplace(
+            dataType,
+            Settings_,
+            SimpleLogicalType(ESimpleLogicalValueType::TzTimestamp64));
+        ExpectConversion(
+            column,
+            SimpleLogicalType(ESimpleLogicalValueType::TzTimestamp64),
+            ToStringBufs(expectedYsons));
+    }
+}
+
+TEST_F(TCHToYTConversionTest, DateTime64TuplesWithTzTypeHints)
+{
+    auto testAsType = [&] <class T> (int scale, ESimpleLogicalValueType logicalValueType, T secondValue) {
+        SCOPED_TRACE(Format("%lv", logicalValueType));
+
+        auto dataType = std::make_shared<DB::DataTypeTuple>(DB::DataTypes{
+            std::make_shared<DB::DataTypeDateTime64>(scale),
+            std::make_shared<DB::DataTypeUInt16>(),
+        });
+        const std::pair<T, std::string_view> values[] = {
+            {42, "Europe/Moscow"},
+            {secondValue, "America/New_York"},
+        };
+
+        std::vector<DB::Field> fields;
+        std::vector<TString> expectedYsons;
+        for (const auto& [timestamp, timezone] : values) {
+            fields.emplace_back(DB::Tuple{
+                DB::DecimalField(DB::DateTime64(timestamp), scale),
+                DB::UInt16(NTzTypes::GetTzIndex(timezone)),
+            });
+            expectedYsons.emplace_back(ConvertToYsonString(NTzTypes::MakeTzString(timestamp, timezone)).ToString());
+        }
+
+        auto logicalType = SimpleLogicalType(logicalValueType);
+        Converter_.emplace(dataType, Settings_, logicalType);
+        ExpectConversion(MakeColumn(dataType, {fields.front()}), logicalType, {expectedYsons.front()});
+        ExpectConversion(MakeColumn(dataType, std::move(fields)), logicalType, ToStringBufs(expectedYsons));
+    };
+
+    testAsType(0, ESimpleLogicalValueType::TzDatetime64,  i64(-1234));
+    testAsType(6, ESimpleLogicalValueType::TzTimestamp64, i64(-1'234'567));
+    testAsType(6, ESimpleLogicalValueType::TzTimestamp,   ui64(1'234'567));
+}
+
+TEST_F(TCHToYTConversionTest, NullableDateTime64TupleWithTzTypeHint)
+{
+    auto dataType = DB::DataTypeFactory::instance().get("Tuple(Nullable(DateTime64(6)), Nullable(UInt16))");
+    auto logicalType = OptionalLogicalType(SimpleLogicalType(ESimpleLogicalValueType::TzTimestamp64));
+    const std::string timezone = "Europe/Moscow";
+    auto value = DB::Tuple{
+        DB::DecimalField(DB::DateTime64(42), 6),
+        DB::UInt16(NTzTypes::GetTzIndex(timezone)),
+    };
+    auto nullValue = DB::Tuple{DB::Field(), DB::Field()};
+    auto tzString = NTzTypes::MakeTzString<i64>(42, timezone);
+    auto valueYson = ConvertToYsonString(tzString);
+
+    Converter_.emplace(dataType, Settings_, logicalType);
+    ExpectConversion(
+        MakeColumn(dataType, {value, nullValue}),
+        logicalType,
+        {valueYson.AsStringBuf(), "#"});
+
+    auto arrayDataType = std::make_shared<DB::DataTypeArray>(dataType);
+    auto arrayLogicalType = ListLogicalType(logicalType);
+    auto arrayYson = ConvertToYsonString(std::vector<std::optional<std::string>>{tzString, std::nullopt, tzString});
+    Converter_.emplace(arrayDataType, Settings_, arrayLogicalType);
+    ExpectYsonConversion(
+        MakeColumn(arrayDataType, {DB::Array{value, nullValue, value}}),
+        arrayLogicalType,
+        {arrayYson.AsStringBuf()});
+}
+
+TEST_F(TCHToYTConversionTest, NullableTzTimestampTupleSkipsNegativePayload)
+{
+    auto dateTimeType = std::make_shared<DB::DataTypeDateTime64>(/*scale*/ 6);
+    auto timezoneType = std::make_shared<DB::DataTypeUInt16>();
+    auto dataType = std::make_shared<DB::DataTypeTuple>(DB::DataTypes{
+        DB::makeNullable(dateTimeType),
+        DB::makeNullable(timezoneType),
+    });
+    auto logicalType = OptionalLogicalType(SimpleLogicalType(ESimpleLogicalValueType::TzTimestamp));
+
+    DB::ColumnUInt8::Ptr nullMap = DB::ColumnUInt8::create(/*n*/ 1, /*x*/ 1);
+    auto column = DB::ColumnTuple::create(DB::Columns{
+        DB::ColumnNullable::create(
+            MakeColumn(dateTimeType, {DB::DecimalField(DB::DateTime64(-1), /*scale*/ 6)}),
+            nullMap),
+        DB::ColumnNullable::create(
+            MakeColumn(timezoneType, {DB::UInt16(0)}),
+            nullMap),
+    });
+
+    Converter_.emplace(dataType, Settings_, logicalType);
+    ExpectConversion(column, logicalType, {"#"});
+}
+
+TEST_F(TCHToYTConversionTest, TzTupleRejectsPartialNulls)
+{
+    auto dataType = DB::DataTypeFactory::instance().get("Tuple(Nullable(DateTime64(6)), Nullable(UInt16))");
+    auto logicalType = OptionalLogicalType(SimpleLogicalType(ESimpleLogicalValueType::TzTimestamp64));
+    auto arrayType = std::make_shared<DB::DataTypeArray>(dataType);
+    for (const auto& tuple : {
+        DB::Tuple{DB::Field(), DB::UInt16(0)},
+        DB::Tuple{DB::DecimalField(DB::DateTime64(42), /*scale*/ 6), DB::Field()},
+    }) {
+        Converter_.emplace(dataType, Settings_, logicalType);
+        auto column = MakeColumn(dataType, {tuple});
+        EXPECT_THROW_WITH_SUBSTRING(
+            Converter_->ConvertColumnToUnversionedValues(column),
+            "both tuple elements must be NULL or be present");
+
+        Converter_.emplace(arrayType, Settings_, ListLogicalType(logicalType));
+        auto arrayColumn = MakeColumn(arrayType, {DB::Array{tuple}});
+        EXPECT_THROW_WITH_SUBSTRING(
+            Converter_->ConvertColumnToUnversionedValues(arrayColumn),
+            "both tuple elements must be NULL or be present");
+    }
+}
+
+TEST_F(TCHToYTConversionTest, DateTime64TuplesInArrayWithTzTypeHint)
+{
+    auto dataType = DB::DataTypeFactory::instance().get("Array(Tuple(DateTime64(6), UInt16))");
+    auto logicalType = ListLogicalType(SimpleLogicalType(ESimpleLogicalValueType::TzTimestamp64));
+    const std::string timezone = "Europe/Moscow";
+    auto column = MakeColumn(dataType, {
+        DB::Array{DB::Tuple{
+            DB::DecimalField(DB::DateTime64(42), 6),
+            DB::UInt16(NTzTypes::GetTzIndex(timezone)),
+        }},
+    });
+    auto expectedYson = ConvertToYsonString(std::vector{NTzTypes::MakeTzString<i64>(42, timezone)});
+
+    Converter_.emplace(dataType, Settings_, logicalType);
+    ExpectYsonConversion(column, logicalType, {expectedYson.AsStringBuf()});
+}
+
+TEST_F(TCHToYTConversionTest, TzTupleRejectsIncompatibleShapes)
+{
+    auto logicalType = SimpleLogicalType(ESimpleLogicalValueType::TzTimestamp64);
+    for (const auto* typeName : {
+        "Tuple(DateTime64(6))",
+        "Tuple(DateTime64(6), UInt16, UInt16)",
+        "Tuple(DateTime64(6), UInt32)",
+        "Tuple(String, UInt16)",
+        "Tuple(Date, UInt16)",
+        "Tuple(Date32, UInt16)",
+        "Tuple(DateTime, UInt16)",
+        "Tuple(Nullable(DateTime64(6)), UInt16)",
+        "Tuple(DateTime64(6), Nullable(UInt16))",
+    }) {
+        SCOPED_TRACE(typeName);
+        auto dataType = DB::DataTypeFactory::instance().get(typeName);
+        EXPECT_THROW_WITH_SUBSTRING(
+            Converter_.emplace(dataType, Settings_, logicalType),
+            "is not representable as YT type");
+    }
+}
+
+TEST_F(TCHToYTConversionTest, TzTupleRejectsMismatchedDateTime64Scale)
+{
+    for (const auto& [typeName, targetType] : {
+        std::pair{"Tuple(DateTime64(3), UInt16)", ESimpleLogicalValueType::TzTimestamp64},
+        std::pair{"Tuple(DateTime64(0), UInt16)", ESimpleLogicalValueType::TzTimestamp64},
+        std::pair{"Tuple(DateTime64(0), UInt16)", ESimpleLogicalValueType::TzTimestamp},
+        std::pair{"Tuple(DateTime64(6), UInt16)", ESimpleLogicalValueType::TzDatetime64},
+    }) {
+        SCOPED_TRACE(Format("%v -> %lv", typeName, targetType));
+        auto dataType = DB::DataTypeFactory::instance().get(typeName);
+        EXPECT_THROW_WITH_SUBSTRING(
+            Converter_.emplace(dataType, Settings_, SimpleLogicalType(targetType)),
+            "is not representable as YT type");
+    }
+}
+
+TEST_F(TCHToYTConversionTest, NestedDateTimeTypesWithExplicitTimezone)
+{
+    TDefaultTimezoneGuard timezoneGuard("Asia/Dubai");
+    const std::string timezone = "Europe/Moscow";
+
+    auto dataType = DB::DataTypeFactory::instance().get(
+        "Map(String, Nullable(DateTime64(6, 'Europe/Moscow')))");
+    auto column = MakeColumn(dataType, {
+        DB::Map{
+            DB::Tuple{DB::String("first"), DB::DecimalField(DB::DateTime64(42), 6)},
+            DB::Tuple{DB::String("second"), DB::Field()},
+        },
+    });
+
+    auto expectedLogicalType = DictLogicalType(
+        SimpleLogicalType(ESimpleLogicalValueType::String),
+        OptionalLogicalType(SimpleLogicalType(ESimpleLogicalValueType::TzTimestamp64)));
+    auto firstValueYson = NTzTypes::MakeTzString<i64>(42, timezone);
+
+    TStringStream outputStream;
+    ::NYson::TYsonWriter writer(&outputStream, NYson::EYsonFormat::Binary);
+    // [[first;<firstValueYson>;];[second;#;];].
+    writer.OnBeginList();
+        writer.OnListItem();
+            writer.OnBeginList();
+                writer.OnListItem();
+                    writer.OnStringScalar("first");
+                writer.OnListItem();
+                    writer.OnStringScalar(firstValueYson);
+            writer.OnEndList();
+        writer.OnListItem();
+            writer.OnBeginList();
+                writer.OnListItem();
+                    writer.OnStringScalar("second");
+                writer.OnListItem();
+                    writer.OnEntity();
+            writer.OnEndList();
+    writer.OnEndList();
+
+    Converter_.emplace(dataType, Settings_);
+    std::vector<TString> expectedYsons({outputStream.Str()});
+    ExpectYsonConversion(column, expectedLogicalType, ToStringBufs(expectedYsons));
+}
+
+TEST_F(TCHToYTConversionTest, NestedDateTimeTypesWithLogicalTypeHints)
+{
+    TDefaultTimezoneGuard timezoneGuard("Europe/Moscow");
+    const std::string timezone = "Europe/Moscow";
+
+    auto dataType = DB::DataTypeFactory::instance().get(
+        "Tuple(Array(Nullable(DateTime64(0))), Map(String, DateTime64(6)))");
+    auto column = MakeColumn(dataType, {
+        DB::Tuple{
+            DB::Array{DB::DecimalField(DB::DateTime64(-42), 0), DB::Field()},
+            DB::Map{DB::Tuple{DB::String("key"), DB::DecimalField(DB::DateTime64(42), 6)}},
+        },
+    });
+
+    auto hint = TupleLogicalType({
+        ListLogicalType(OptionalLogicalType(SimpleLogicalType(ESimpleLogicalValueType::TzDatetime64))),
+        DictLogicalType(
+            SimpleLogicalType(ESimpleLogicalValueType::String),
+            SimpleLogicalType(ESimpleLogicalValueType::TzTimestamp64)),
+    });
+    auto datetime64ValueYson = NTzTypes::MakeTzString<i64>(-42, timezone);
+    auto timestamp64ValueYson = NTzTypes::MakeTzString<i64>(42, timezone);
+
+    TStringStream outputStream;
+    ::NYson::TYsonWriter writer(&outputStream, NYson::EYsonFormat::Binary);
+    // [[<datetime64ValueYson>;#;];[key;<timestamp64ValueYson>];].
+    writer.OnBeginList();
+        writer.OnListItem();
+            writer.OnBeginList();
+                writer.OnListItem();
+                    writer.OnStringScalar(datetime64ValueYson);
+                writer.OnListItem();
+                    writer.OnEntity();
+            writer.OnEndList();
+        writer.OnListItem();
+            writer.OnBeginList();
+                writer.OnListItem();
+                    writer.OnBeginList();
+                        writer.OnListItem();
+                            writer.OnStringScalar("key");
+                        writer.OnListItem();
+                            writer.OnStringScalar(timestamp64ValueYson);
+                    writer.OnEndList();
+            writer.OnEndList();
+    writer.OnEndList();
+
+    Converter_.emplace(dataType, Settings_, hint);
+    std::vector<TString> expectedYsons({outputStream.Str()});
+    ExpectYsonConversion(column, hint, ToStringBufs(expectedYsons));
+}
+
+TEST_F(TCHToYTConversionTest, NestedDateTimeTypesWithoutExplicitTimezone)
+{
+    auto dataType = DB::DataTypeFactory::instance().get(
+        "Array(Tuple(Date, Date32, DateTime, DateTime64(0), DateTime64(6)))");
+    auto column = MakeColumn(dataType, {
+        DB::Array{
+            DB::Tuple{
+                DB::UInt16(1),
+                DB::Int32(-2),
+                DB::UInt32(3),
+                DB::DecimalField(DB::DateTime64(-4), 0),
+                DB::DecimalField(DB::DateTime64(5), 6),
+            },
+        },
+    });
+
+    auto expectedLogicalType = ListLogicalType(TupleLogicalType({
+        SimpleLogicalType(ESimpleLogicalValueType::Date),
+        SimpleLogicalType(ESimpleLogicalValueType::Date32),
+        SimpleLogicalType(ESimpleLogicalValueType::Datetime),
+        SimpleLogicalType(ESimpleLogicalValueType::Datetime64),
+        SimpleLogicalType(ESimpleLogicalValueType::Timestamp64),
+    }));
+
+    TStringStream outputStream;
+    ::NYson::TYsonWriter writer(&outputStream, NYson::EYsonFormat::Binary);
+    // [[1u;-2;3;-4;5];].
+    writer.OnBeginList();
+        writer.OnListItem();
+            writer.OnBeginList();
+                writer.OnListItem();
+                    writer.OnUint64Scalar(1);
+                writer.OnListItem();
+                    writer.OnInt64Scalar(-2);
+                writer.OnListItem();
+                    writer.OnUint64Scalar(3);
+                writer.OnListItem();
+                    writer.OnInt64Scalar(-4);
+                writer.OnListItem();
+                    writer.OnInt64Scalar(5);
+            writer.OnEndList();
+    writer.OnEndList();
+
+    Converter_.emplace(dataType, Settings_);
+    std::vector<TString> expectedYsons({outputStream.Str()});
+    ExpectYsonConversion(column, expectedLogicalType, ToStringBufs(expectedYsons));
 }
 
 TEST_F(TCHToYTConversionTest, Decimal)

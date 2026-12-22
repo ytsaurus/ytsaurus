@@ -6,6 +6,8 @@
 
 #include <yt/yt/ytlib/api/native/public.h>
 
+#include <yt/yt/ytlib/dynamic_table_access_log/public.h>
+
 #include <yt/yt/ytlib/misc/public.h>
 
 #include <yt/yt/library/auth_server/public.h>
@@ -33,7 +35,7 @@
 
 #include <yt/yt/core/ytree/public.h>
 
-#include <library/cpp/yt/threading/atomic_object.h>
+#include <library/cpp/yt/system/atomic_object.h>
 
 namespace NYT::NRpcProxy {
 
@@ -87,6 +89,7 @@ private:
     IDynamicConfigManagerPtr DynamicConfigManager_;
     IBundleDynamicConfigManagerPtr BundleDynamicConfigManager_;
     IAccessCheckerPtr AccessChecker_;
+    NDynamicTableAccessLog::IAccessLoggerPtr AccessLogger_;
 
     INodeMemoryTrackerPtr MemoryUsageTracker_;
 

@@ -16,9 +16,11 @@
 #include <library/cpp/yt/string/string.h>
 
 #include <Interpreters/Context.h>
-#include <Parsers/ParserCreateQuery.h>
-#include <Parsers/parseQuery.h>
+
 #include <Parsers/ASTCreateQuery.h>
+#include <Parsers/parseQuery.h>
+#include <Parsers/ParserCreateQuery.h>
+
 #include <Storages/IStorage.h>
 
 #include <memory>
@@ -50,8 +52,8 @@ public:
         auto* queryContext = GetQueryContext(context);
 
         auto timerGuard = queryContext->CreateStatisticsTimerGuard(
-            SlashedStatisticPath(
-                Format("/%v_database/get_tables_iterator", AsciiStringToLower(getDatabaseName()))).ValueOrThrow());
+            ParseSlashedStatisticPath(
+                Format("/%v_database/get_tables_iterator", AsciiStringToLower(getDatabaseName()))));
 
         DB::Tables resultingTargets;
 

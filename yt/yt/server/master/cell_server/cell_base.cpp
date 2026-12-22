@@ -24,12 +24,16 @@
 
 #include <yt/yt/core/ytree/fluent.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
+
 namespace NYT::NCellServer {
 
 using namespace NCellMaster;
 using namespace NCellarAgent;
 using namespace NCellarClient;
 using namespace NHiveClient;
+using namespace NHydra;
 using namespace NNodeTrackerClient;
 using namespace NNodeTrackerServer;
 using namespace NTabletClient;
@@ -56,12 +60,15 @@ struct TTabletCellConfig
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TCellStatus::Persist(const TPersistenceContext& context)
+void TCellStatus::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Persist;
-    Persist(context, Decommissioned);
-    Persist(context, Health);
+    PHOENIX_REGISTER_FIELD(1, Decommissioned);
+    PHOENIX_REGISTER_FIELD(2, Health);
 }
+
+PHOENIX_DEFINE_TYPE(TCellStatus);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void ToProto(NProto::TCellStatus* protoStatus, const TCellStatus& status)
 {
@@ -86,19 +93,29 @@ void Serialize(const TCellStatus& status, NYson::IYsonConsumer* consumer)
         .EndMap();
 }
 
+void Serialize(const TCellHealthHistoryItem& item, NYson::IYsonConsumer* consumer)
+{
+    BuildYsonFluently(consumer)
+        .BeginMap()
+            .Item("time").Value(item.Time)
+            .Item("health").Value(item.Health)
+        .EndMap();
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
-void TCellBase::TPeer::Persist(const NCellMaster::TPersistenceContext& context)
+void TCellBase::TPeer::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Persist;
-
-    Persist(context, Descriptor);
-    Persist(context, Node);
-    Persist(context, LastSeenTime);
-    Persist(context, LastRevocationReason);
-    Persist(context, LastSeenState);
-    Persist(context, PrerequisiteTransaction);
+    PHOENIX_REGISTER_FIELD(1, Descriptor);
+    PHOENIX_REGISTER_FIELD(2, Node);
+    PHOENIX_REGISTER_FIELD(3, LastSeenTime);
+    PHOENIX_REGISTER_FIELD(4, LastRevocationReason);
+    PHOENIX_REGISTER_FIELD(5, LastSeenState);
+    PHOENIX_REGISTER_FIELD(6, PrerequisiteTransaction);
 }
+
+PHOENIX_DEFINE_TYPE(TCellBase::TPeer);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TCellBase::TPeer);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -107,50 +124,26 @@ TCellBase::TCellBase(TTamedCellId id)
     , ShardIndex_(GetCellShardIndex(id))
 { }
 
-void TCellBase::Save(TSaveContext& context) const
+void TCellBase::RegisterMetadata(auto&& registrar)
 {
-    TObject::Save(context);
+    registrar.template BaseType<TObject>();
 
-    using NYT::Save;
-    Save(context, LeadingPeerId_);
-    Save(context, Peers_);
-    Save(context, ConfigVersion_);
-    Save(context, PrerequisiteTransaction_);
-    Save(context, CellBundle_);
-    Save(context, Area_);
-    Save(context, CellLifeStage_);
-    Save(context, GossipStatus_);
-    Save(context, PeerCount_);
-    Save(context, LastLeaderChangeTime_);
-    Save(context, Suspended_);
-    Save(context, LeaseTransactionIds_);
-    Save(context, RegisteredInCypress_);
-    Save(context, PendingAclsUpdate_);
-    Save(context, MaxSnapshotId_);
-    Save(context, MaxChangelogId_);
-}
-
-void TCellBase::Load(TLoadContext& context)
-{
-    TObject::Load(context);
-
-    using NYT::Load;
-    Load(context, LeadingPeerId_);
-    Load(context, Peers_);
-    Load(context, ConfigVersion_);
-    Load(context, PrerequisiteTransaction_);
-    Load(context, CellBundle_);
-    Load(context, Area_);
-    Load(context, CellLifeStage_);
-    Load(context, GossipStatus_);
-    Load(context, PeerCount_);
-    Load(context, LastLeaderChangeTime_);
-    Load(context, Suspended_);
-    Load(context, LeaseTransactionIds_);
-    Load(context, RegisteredInCypress_);
-    Load(context, PendingAclsUpdate_);
-    Load(context, MaxSnapshotId_);
-    Load(context, MaxChangelogId_);
+    PHOENIX_REGISTER_FIELD(1, LeadingPeerId_);
+    PHOENIX_REGISTER_FIELD(2, Peers_);
+    PHOENIX_REGISTER_FIELD(3, ConfigVersion_);
+    PHOENIX_REGISTER_FIELD(4, PrerequisiteTransaction_);
+    PHOENIX_REGISTER_FIELD(5, CellBundle_);
+    PHOENIX_REGISTER_FIELD(6, Area_);
+    PHOENIX_REGISTER_FIELD(7, CellLifeStage_);
+    PHOENIX_REGISTER_FIELD(8, GossipStatus_);
+    PHOENIX_REGISTER_FIELD(9, PeerCount_);
+    PHOENIX_REGISTER_FIELD(10, LastLeaderChangeTime_);
+    PHOENIX_REGISTER_FIELD(11, Suspended_);
+    PHOENIX_REGISTER_FIELD(12, LeaseTransactionIds_);
+    PHOENIX_REGISTER_FIELD(13, RegisteredInCypress_);
+    PHOENIX_REGISTER_FIELD(14, PendingAclsUpdate_);
+    PHOENIX_REGISTER_FIELD(15, MaxSnapshotId_);
+    PHOENIX_REGISTER_FIELD(16, MaxChangelogId_);
 }
 
 int TCellBase::FindPeerId(const std::string& address) const
@@ -246,7 +239,7 @@ void TCellBase::UpdatePeerState(int peerId, EPeerState peerState)
 {
     auto& peer = Peers_[peerId];
     if (peerId == GetLeadingPeerId() && peer.LastSeenState != EPeerState::Leading && peerState == EPeerState::Leading) {
-        const auto* hydraContext = NHydra::GetCurrentHydraContext();
+        const auto* hydraContext = GetCurrentHydraContext();
         LastLeaderChangeTime_ = hydraContext->GetTimestamp();
     }
     peer.LastSeenState = peerState;
@@ -262,11 +255,11 @@ TCellSlot* TCellBase::FindCellSlot(int peerId) const
     return node->FindCellSlot(this);
 }
 
-NHydra::EPeerState TCellBase::GetPeerState(int peerId) const
+EPeerState TCellBase::GetPeerState(int peerId) const
 {
     auto* slot = FindCellSlot(peerId);
     if (!slot) {
-        return NHydra::EPeerState::None;
+        return EPeerState::None;
     }
 
     return slot->PeerState;
@@ -391,6 +384,30 @@ void TCellBase::RecomputeClusterStatus()
     }
 }
 
+void TCellBase::UpdateHealthHistory(
+    ECellHealth oldHealth,
+    ECellHealth newHealth,
+    int healthHistoryMaxSize,
+    TDuration healthHistoryExpirationTime)
+{
+    auto now = GetCurrentMutationContext()->GetTimestamp();
+    auto expirationDeadline = now - healthHistoryExpirationTime;
+    while (HealthHistory_.size() > 1 && HealthHistory_.front().Time < expirationDeadline) {
+        HealthHistory_.pop_front();
+    }
+
+    if (oldHealth != newHealth && healthHistoryMaxSize > 0) {
+        HealthHistory_.push_back({
+            .Time = now,
+            .Health = newHealth,
+        });
+    }
+
+    while (std::ssize(HealthHistory_) > healthHistoryMaxSize) {
+        HealthHistory_.pop_front();
+    }
+}
+
 ECellHealth TCellBase::CombineHealths(ECellHealth lhs, ECellHealth rhs)
 {
     static constexpr std::array<ECellHealth, 4> HealthOrder{{
@@ -435,6 +452,9 @@ bool TCellBase::IsValidPeer(int peerId) const
 {
     return 0 <= peerId && peerId < std::ssize(Peers_);
 }
+
+PHOENIX_DEFINE_TYPE(TCellBase);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TCellBase);
 
 ////////////////////////////////////////////////////////////////////////////////
 

@@ -100,10 +100,13 @@ public:
 
     std::optional<i64> GetGroundUpdateQueueSequenceNumber(TMutationId mutationId) override
     {
+        auto guard = ReaderGuard(Lock_);
+
         auto it = GroundUpdateQueueSequenceNumbers_.find(mutationId);
         if (it != GroundUpdateQueueSequenceNumbers_.end()) {
             return it->second;
         }
+
         return std::nullopt;
     }
 

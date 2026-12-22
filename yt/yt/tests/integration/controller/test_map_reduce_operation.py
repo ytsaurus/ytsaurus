@@ -12,7 +12,7 @@ from yt_commands import (
 
 from yt_type_helpers import struct_type, list_type, tuple_type, optional_type, make_schema, make_column
 
-from yt_helpers import skip_if_old, skip_if_component_old
+from yt_helpers import skip_if_old, skip_if_component_old, with_push_based_shuffle
 
 
 import yt_error_codes
@@ -499,6 +499,7 @@ for key, rows in groupby(read_table(), lambda row: row["word"]):
 
     @authors("psushin")
     @pytest.mark.parametrize("sort_order", ["ascending", "descending"])
+    @with_push_based_shuffle()
     def test_reduce_with_sort(self, sort_order):
         create("table", "//tmp/t_in")
         create("table", "//tmp/t_out")
@@ -637,7 +638,7 @@ print("x={0}\ty={1}".format(x, y))
             track=False,
         )
 
-        some_job = wait_breakpoint()[0]
+        some_job = wait_breakpoint(op)[0]
         release_breakpoint(job_id=some_job)
 
         def get_completed_reduce_job_count():
@@ -893,6 +894,7 @@ print("x={0}\ty={1}".format(x, y))
     @authors("babenko", "dakovalkov")
     @pytest.mark.parametrize("optimize_for", ["lookup", "scan"])
     @pytest.mark.parametrize("sort_order", ["ascending", "descending"])
+    @with_push_based_shuffle()
     def test_rename_columns_simple(self, optimize_for, sort_order):
         create(
             "table",
@@ -999,7 +1001,7 @@ print("x={0}\ty={1}".format(x, y))
             track=False,
         )
 
-        first_reduce_job = wait_breakpoint()[0]
+        first_reduce_job = wait_breakpoint(op)[0]
 
         self._ban_nodes_with_intermediate_chunks()
 
@@ -1083,6 +1085,7 @@ print("x={0}\ty={1}".format(x, y))
 
     @authors("max42")
     @pytest.mark.parametrize("ordered", [False, True])
+    @with_push_based_shuffle()
     def test_progress_counter(self, ordered):
         create("table", "//tmp/t_in")
         create("table", "//tmp/t_out")
@@ -1256,6 +1259,7 @@ print("x={0}\ty={1}".format(x, y))
             )
 
     @authors("savrus")
+    @with_push_based_shuffle()
     def test_computed_columns(self):
         create("table", "//tmp/t1")
         create(
@@ -1451,6 +1455,7 @@ print("x={0}\ty={1}".format(x, y))
 
     @authors("dakovalkov")
     @pytest.mark.parametrize("sort_order", ["ascending", "descending"])
+    @with_push_based_shuffle()
     def test_ordered_map_reduce(self, sort_order):
         create("table", "//tmp/t_in")
         create("table", "//tmp/t_out")
@@ -1473,6 +1478,7 @@ print("x={0}\ty={1}".format(x, y))
 
     @authors("babenko")
     @pytest.mark.parametrize("sort_order", ["ascending", "descending"])
+    @with_push_based_shuffle()
     def test_commandless_user_job_spec(self, sort_order):
         create("table", "//tmp/t_in")
         create("table", "//tmp/t_out")
@@ -1641,6 +1647,7 @@ print("x={0}\ty={1}".format(x, y))
         assert 0.25 * 10000 <= get("//tmp/t3/@row_count") <= 0.75 * 10000
 
     @authors("gritukan")
+    @with_push_based_shuffle()
     def test_pivot_keys(self):
         create("table", "//tmp/t1")
         create("table", "//tmp/t2")
@@ -1676,6 +1683,7 @@ print("x={0}\ty={1}".format(x, y))
         assert sorted([get("#" + chunk_id + "/@row_count") for chunk_id in chunk_ids]) == [1, 7, 42]
 
     @authors("gritukan")
+    @with_push_based_shuffle()
     def test_empty_pivot_key(self):
         create("table", "//tmp/t1")
         create("table", "//tmp/t2")
@@ -1761,6 +1769,7 @@ print("x={0}\ty={1}".format(x, y))
         assert sorted([get("#" + chunk_id + "/@row_count") for chunk_id in chunk_ids]) == [1, 7, 21, 21]
 
     @authors("gritukan")
+    @with_push_based_shuffle()
     def test_pivot_keys_descending(self):
         create("table", "//tmp/t1")
         create("table", "//tmp/t2")
@@ -1965,6 +1974,7 @@ for l in sys.stdin:
         assert sorted_dicts([{"key": "1", "value1": "one_1"}]) == sorted_dicts(reducer_actual_rows)
 
     @authors("levysotsky")
+    @with_push_based_shuffle()
     def test_single_intermediate_schema_trivial_mapper(self):
         input_schema = output_schema = [
             {"name": "a", "type_v3": "int64"},
@@ -3215,6 +3225,10 @@ for l in sys.stdin:
                 reducer_command="cat")
 
     @authors("gritukan")
+    @with_push_based_shuffle(mapper_output_schema=[
+        {"name": "a", "type": "string", "sort_order": "ascending"},
+        {"name": "b", "type": "string", "sort_order": "ascending"},
+    ])
     def test_longer_sort_columns_sorted_reduce(self):
         create("table", "//tmp/t_in")
         create("table", "//tmp/t_out")
@@ -3294,6 +3308,7 @@ for l in sys.stdin:
             )
 
     @authors("galtsev")
+    @with_push_based_shuffle()
     def test_no_segfault_after_abandon_job(self):
         if self.Env.get_component_version("ytserver-controller-agent").abi < (23, 1):
             pytest.skip("In versions less than 23.1 the controller agent segfaults after an abandon job request")
@@ -3312,7 +3327,7 @@ for l in sys.stdin:
             track=False,
         )
 
-        job_id = wait_breakpoint()[0]
+        job_id = wait_breakpoint(op)[0]
         abandon_job(job_id)
 
         release_breakpoint()
@@ -3478,7 +3493,7 @@ while True:
             track=False,
         )
 
-        first_reduce_job = wait_breakpoint()[0]
+        first_reduce_job = wait_breakpoint(op)[0]
 
         assert self._ban_nodes_with_intermediate_chunks() != []
         self._abort_single_job_if_running_after_node_ban(op, first_reduce_job)
@@ -3537,7 +3552,7 @@ while True:
             track=False,
         )
 
-        first_reduce_job = wait_breakpoint()[0]
+        first_reduce_job = wait_breakpoint(op)[0]
 
         assert self._ban_nodes_with_intermediate_chunks() != []
         self._abort_single_job_if_running_after_node_ban(op, first_reduce_job)
@@ -3633,7 +3648,7 @@ while True:
             track=False,
         )
 
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         removed_chunk_count = self._remove_intermediate_chunks(0.5)
         assert removed_chunk_count > 10
@@ -4055,6 +4070,7 @@ for line in sys.stdin:
             assert job_count_per_task["partition_reduce"] == 3
 
     @authors("apollo1321")
+    @with_push_based_shuffle()
     def test_explicit_map_job_count(self):
         create("table", "//tmp/t_in")
 
@@ -4077,6 +4093,7 @@ for line in sys.stdin:
         assert {"partition", "partition_reduce"} == {task["job_type"] for task in tasks}
 
     @authors("pavook")
+    @with_push_based_shuffle()
     def test_max_map_job_count(self):
         skip_if_component_old(self.Env, (26, 1), "controller-agent")
         create("table", "//tmp/t_in")
@@ -4141,7 +4158,7 @@ class TestSchedulerMapReduceCommandsSysOperationsRootstock(TestSchedulerMapReduc
     ENABLE_CYPRESS_TRANSACTIONS_IN_SEQUOIA = True
     ENABLE_SYS_OPERATIONS_ROOTSTOCK = True
     NUM_SECONDARY_MASTER_CELLS = 4
-    NUM_TEST_PARTITIONS = 15
+    NUM_TEST_PARTITIONS = 25
 
     MASTER_CELL_DESCRIPTORS = {
         "10": {"roles": ["cypress_node_host"]},
@@ -4273,7 +4290,7 @@ cat input
 
         # Store the initial intermediate chunks on producer_node before moving
         # subsequent scheduling to the other nodes.
-        events.wait_breakpoint("original_combiner", job_count=2)
+        wait_breakpoint(op, "original_combiner", job_count=2)
         op.suspend()
         events.release_breakpoint("original_combiner")
         wait(lambda: get(op.get_path() + "/@progress/reduce_combiner/completed/total", default=0) == 2)
@@ -4300,11 +4317,13 @@ cat input
             originals = get_original_jobs_at_breakpoint(jobs, "sorted_reduce")
             return bool(originals) and len(originals) == get(op.get_path() + "/@progress/sorted_reduce/total")
 
-        reduce_jobs = events.wait_breakpoint(
+        reduce_jobs = wait_breakpoint(
+            op,
             "sorted_reduce",
             check_fn=all_original_sorted_reduce_jobs_started,
         )
-        events.wait_breakpoint(
+        wait_breakpoint(
+            op,
             "partition_reduce",
             check_fn=lambda jobs: bool(get_original_jobs_at_breakpoint(jobs, "partition_reduce")),
         )
@@ -4346,7 +4365,7 @@ cat input
         op.resume()
 
         if replay_before_completion:
-            replay_jobs = events.wait_breakpoint("replay", job_count=2)
+            replay_jobs = wait_breakpoint(op, "replay", job_count=2)
             for job_id in original_sorted_reduce_jobs:
                 events.release_breakpoint("sorted_reduce", job_id=job_id)
             wait(lambda: get_sorted_reduce_task()["completed"])
@@ -4376,7 +4395,8 @@ cat input
                     if info["job_type"] == "sorted_reduce" and info["speculative"]:
                         abort_job(job_id)
                 intermediate_generation_jobs = get_intermediate_generation_jobs()
-                events.wait_breakpoint(
+                wait_breakpoint(
+                    op,
                     "sorted_reduce",
                     check_fn=lambda jobs: intermediate_generation_jobs.issubset(jobs),
                 )
@@ -5101,7 +5121,8 @@ for line in sys.stdin:
     @pytest.mark.parametrize("enable_final_partitions_merging", [False, True])
     def test_many_empty_partitions_on_multiple_levels(self, enable_final_partitions_merging):
         create("table", "//tmp/t_in")
-        rows = [{"x": i} for i in range(100)]
+        # 10 rows of 9 bytes make 1 + 90 = 91 final partitions: a 3-level tree with max_partition_factor 5.
+        rows = [{"x": i} for i in range(10)]
         write_table("<append=%true>//tmp/t_in", rows)
         op = map_reduce(
             in_="//tmp/t_in",
@@ -5110,11 +5131,11 @@ for line in sys.stdin:
             reducer_command="cat",
             spec={
                 "partition_data_weight": 1,
-                "max_partition_factor": 20,
+                "max_partition_factor": 5,
                 "enable_final_partitions_merging": enable_final_partitions_merging,
                 # COMPAT(apollo1321)
                 "use_new_partitions_heuristic": self.Env.get_component_version("ytserver-controller-agent").abi < (25, 3)
-            } | ({"partition_data_weight_for_merging": 80} if enable_final_partitions_merging else {}),
+            } | ({"partition_data_weight_for_merging": 20} if enable_final_partitions_merging else {}),
         )
         tasks = get_operation(op.id, attributes=["progress"])["progress"]["tasks"]
         assert len(tasks) == 4
@@ -5433,17 +5454,19 @@ for line in sys.stdin:
 
         assert read_table("//tmp/t_out") == sorted(rows, key=lambda row : row["x"])
 
-        wait(lambda: list_jobs(op.id)["jobs"])
+        checked_jobs = []
 
-        jobs = list_jobs(op.id)["jobs"]
-        assert len(jobs) > 0
-        for job in jobs:
-            if job["type"] in ("sorted_merge", "sorted_reduce", "partition"):
-                continue
-            wait(lambda: op.get_job_statistics(job["id"]).get("data"))
-            statistics = op.get_job_statistics(job["id"])
+        def fetch_jobs():
+            nonlocal checked_jobs
+            jobs = list_jobs(op.id, attributes=["type", "statistics"])["jobs"]
+            checked_jobs = [job for job in jobs if job["type"] not in ("sorted_merge", "sorted_reduce", "partition")]
+            return jobs and all("data" in job.get("statistics", {}) for job in checked_jobs)
+
+        wait(fetch_jobs)
+        for job in checked_jobs:
+            statistics = job["statistics"]
             assert statistics["data"]["input"]["chunk_count"]["sum"] == 1 or \
-                statistics["data"]["input"]["data_weight"]["sum"] <= data_weight_per_sort_job
+                statistics["data"]["input"]["data_weight"]["sum"] <= data_weight_per_sort_job, job["id"]
 
 
 ##################################################################
@@ -5458,6 +5481,7 @@ class TestSchedulerMapReduceCodegenComparator(TestSchedulerMapReduceBase):
     @authors("pavook")
     @pytest.mark.parametrize("comparator", ["generic", "codegen"])
     @pytest.mark.parametrize("reduce_key_count,sort_key_count", [(1, 1), (1, 2), (2, 2)])
+    @with_push_based_shuffle()
     def test_map_reduce_with_codegen_comparator(self, comparator, reduce_key_count, sort_key_count):
         create(
             "table",
@@ -5505,6 +5529,7 @@ class TestSchedulerMapReduceCodegenComparator(TestSchedulerMapReduceBase):
     @authors("pavook")
     @pytest.mark.parametrize("comparator", ["generic", "codegen"])
     @pytest.mark.parametrize("key_type", ["int64", "uint64", "string", "double"])
+    @with_push_based_shuffle()
     def test_map_reduce_codegen_comparator_various_types(self, comparator, key_type):
         create(
             "table",

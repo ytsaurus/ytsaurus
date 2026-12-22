@@ -11,6 +11,7 @@ SRCS(
     method.go
     mutation_retrier.go
     object_type.go
+    read_table.go
     request.go
     retrier.go
     rpc_proxy.go
@@ -42,6 +43,7 @@ GO_TEST_SRCS(
     mutation_retrier_test.go
     object_type_test.go
     retrier_test.go
+    tablet_tx_test.go
     timestamp_test.go
     unix_test.go
 )

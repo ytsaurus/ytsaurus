@@ -12,6 +12,8 @@
 
 #include <yt/yt/ytlib/api/native/public.h>
 
+#include <yt/yt/ytlib/dynamic_table_access_log/public.h>
+
 #include <yt/yt/ytlib/misc/public.h>
 
 #include <yt/yt/client/driver/public.h>
@@ -104,6 +106,8 @@ private:
     const NConcurrency::IPollerPtr Poller_;
     const NConcurrency::IPollerPtr Acceptor_;
 
+    const NConcurrency::IThreadPoolPtr HeavyCommandThreadPool_;
+
     NMonitoring::IMonitoringManagerPtr MonitoringManager_;
     NHttp::IServerPtr MonitoringServer_;
     NHttp::IServerPtr MonitoringHttpsServer_;
@@ -120,6 +124,7 @@ private:
     NHttp::IHttpHandlerPtr CypressCookieLoginHandler_;
 
     IDynamicConfigManagerPtr DynamicConfigManager_;
+    TPersistentStateManagerPtr PersistentStateManager_;
 
     TProxyHeapUsageProfilerPtr HttpProxyHeapUsageProfiler_;
 
@@ -146,6 +151,7 @@ private:
     NProfiling::TSolomonProxyPtr SolomonProxy_;
 
     IAccessCheckerPtr AccessChecker_;
+    NDynamicTableAccessLog::IAccessLoggerPtr AccessLogger_;
 
     INodeMemoryTrackerPtr MemoryUsageTracker_;
 
@@ -163,6 +169,9 @@ private:
     void OnDynamicConfigChanged(
         const TProxyDynamicConfigPtr& /*oldConfig*/,
         const TProxyDynamicConfigPtr& newConfig);
+
+    void OnDynamicConfigApplied(const TProxyDynamicConfigPtr& oldConfig);
+    void OnInitialDynamicConfigLoaded(const TError& error);
 
     void ReconfigureMemoryUsageTracker(
         i64 memoryLimit,

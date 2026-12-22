@@ -21,7 +21,7 @@
 
 #include <library/cpp/yt/misc/property.h>
 
-#include <library/cpp/yt/threading/rw_spin_lock.h>
+#include <library/cpp/yt/system/rw_spin_lock.h>
 
 namespace NYT::NTabletNode {
 
@@ -37,6 +37,10 @@ public:
         TTablet* tablet,
         IStoreContextPtr context);
     ~TSortedDynamicStore();
+
+    i64 GetLockCount() const;
+    i64 Lock();
+    i64 Unlock();
 
     //! Returns the reader to be used during flush.
     NTableClient::IVersionedReaderPtr CreateFlushReader();
@@ -74,6 +78,7 @@ public:
 
     //! Checks if a given #row has any locks from #lockMask with prepared timestamp
     //! less than #timestamp. If so, raises |RowBlocked| signal and loops.
+    //! Checks the mask as supplied; callers must include all required lock groups.
     TDuration WaitOnBlockedRow(
         TSortedDynamicRow row,
         TLockMask lockMask,
@@ -217,6 +222,9 @@ private:
 
     const TSortedDynamicRowKeyComparer RowKeyComparer_;
     const std::unique_ptr<TSkipList<TSortedDynamicRow, TSortedDynamicRowKeyComparer>> Rows_;
+
+    i64 StoreLockCount_ = 0;
+
     std::unique_ptr<TLookupHashTable> LookupHashTable_;
 
     TSortedDynamicStoreRevision FlushRevision_ = InvalidRevision;
@@ -264,7 +272,7 @@ private:
     // For this purpose onAfterSnapshotLoaded flag is propagated through write-related methods.
     IRevisionProviderPtr RevisionProvider_;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TReaderWriterSpinLock, RowBlockedLock_);
+    YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, RowBlockedLock_);
     TRowBlockedHandler RowBlockedHandler_;
 
     // Reused between ModifyRow calls.

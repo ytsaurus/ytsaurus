@@ -34,10 +34,12 @@ target_link_libraries(tables-unittests-mock PUBLIC
 target_sources(tables-unittests-mock PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/tables/unittests/mock/compact_output_messages.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/tables/unittests/mock/compact_partition_output_messages.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/tables/unittests/mock/frontier_deduplication.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/tables/unittests/mock/input_messages.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/tables/unittests/mock/key_states.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/tables/unittests/mock/key_visitor_states.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/tables/unittests/mock/partition_states.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/tables/unittests/mock/timer_pages.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/tables/unittests/mock/timers.cpp
 )
 

@@ -247,6 +247,9 @@ items:
               href: user-guide/data-processing/operations/remote-copy.md
             - name: Vanilla
               href: user-guide/data-processing/operations/vanilla.md
+        - name: Джобы
+          when: audience == "public"
+          href: user-guide/data-processing/operations/jobs.md
         - name: Настройки операций
           when: audience == "public"
           href: user-guide/data-processing/operations/operations-options.md
@@ -410,6 +413,8 @@ items:
                       href: user-guide/data-processing/spyt/structured-streaming/exactly-once/idempotent-receiver.md
             - name: Spark SQL
               href: user-guide/data-processing/spyt/spark-sql.md
+            - name: Бакетированные таблицы
+              href: user-guide/data-processing/spyt/bucketing.md
             - name: Spark UI
               href: user-guide/data-processing/spyt/spark-ui.md
             - name: Сборка offline Docker-образа
@@ -454,7 +459,15 @@ items:
             - name: Обзор
               href: user-guide/data-processing/flyt/overview.md
             - name: Apache Flink Connector {{product-name}}
-              href: user-guide/data-processing/flyt/flink-connector-ytsaurus.md
+              items:
+                - name: Обзор
+                  href: user-guide/data-processing/flyt/flink-connector-ytsaurus.md
+                - name: Быстрый старт
+                  href: user-guide/data-processing/flyt/flink-connector-ytsaurus-quickstart.md
+                - name: Примеры
+                  href: user-guide/data-processing/flyt/flink-connector-ytsaurus-examples.md
+                - name: Справочник
+                  href: user-guide/data-processing/flyt/flink-connector-ytsaurus-reference.md
             - name: Apache Flink YSON Formatter
               href: user-guide/data-processing/flyt/flink-yson.md
         - name: YQL
@@ -576,6 +589,11 @@ items:
         href: api/query-parameters.md
       - name: Коды ошибок
         href: api/error-codes.md
+  - name: Flow
+    when: audience == "public"
+    include:
+      mode: link
+      path: flow/toc-flow.yaml
   - name: Руководство администратора
     items:
       - name: Обзор
@@ -677,7 +695,13 @@ items:
         when: audience == "public"
         href: admin-guide/yql-query-isolation.md
       - name: Шифрование в нативном протоколе
-        href: admin-guide/native-encryption.md
+        items:
+          - name: Как устроено шифрование
+            href: admin-guide/native-encryption/index.md
+          - name: Включить шифрование
+            href: admin-guide/native-encryption/enable.md
+          - name: Параметры и примеры настройки TLS
+            href: admin-guide/native-encryption/configuration.md
       - name: Квотирование межкластерной сетевой полосы
         href: admin-guide/cluster-throttlers.md
       - name: NBD на кластере

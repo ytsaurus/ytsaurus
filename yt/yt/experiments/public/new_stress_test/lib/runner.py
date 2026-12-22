@@ -14,7 +14,6 @@ from .spec import variate_modes, Spec
 import yt.wrapper as yt
 from yt.wrapper.http_helpers import get_token
 import random
-import sys
 import traceback
 import pprint
 import warnings
@@ -133,6 +132,9 @@ def run_with_spec(base_path, spec, args):
         run_compare_replicas(base_path, spec, attributes, args)
 
 def set_seed(seed):
+    if seed is None:
+        seed = random.randint(1, 10**9)
+    logger.info("Your seed is %s", seed)
     random.seed(seed)
 
     try:
@@ -140,6 +142,7 @@ def set_seed(seed):
         np_random.seed(seed)
     except ModuleNotFoundError:
         pass
+    return seed
 
 def run_test(spec, args):
     if args.random_name:
@@ -154,21 +157,17 @@ def run_test(spec, args):
         logger.generation = repeat
 
         seed = Spec(spec).seed
-        if seed is None:
-            seed = random.randint(1, 10**9)
-            logger.info("Your seed is %s", seed)
-        seed += repeat
+        if seed is not None:
+            seed += repeat
+        seed = set_seed(seed)
 
         modes = variate_modes(spec)
 
         for mode_index, (resulting_spec, description) in enumerate(modes):
-            print("Variated options:")
-            for k, v in description:
-                print("   ", k, v)
-            print()
-            print("Resulting spec:")
-            pprint.pprint(resulting_spec)
-            print()
+            resulting_spec = dict(resulting_spec, seed=seed)
+            set_seed(seed)
+            logger.info("Variated options: %s", description)
+            logger.info("Resulting spec: %s", resulting_spec)
             try:
                 path = base_path
                 suffixes = []
@@ -181,9 +180,11 @@ def run_test(spec, args):
                     logger.info("Creating subdirectory {}".format(path))
                     yt.create("map_node", path, force=args.force)
                 run_with_spec(path, Spec(resulting_spec), args)
-            except Exception as ex:
-                sys.stdout.write(traceback.format_exc())
-                logger.error("Test %s failed\n" % (base_path))
+            except Exception:
+                logger.error("Test %s failed: %r", path, traceback.format_exc())
+            finally:
+                logger.run_id = None
+                logger.iteration = None
 
 def main():
     warnings.filterwarnings(action="ignore", message="unclosed", category=ResourceWarning)

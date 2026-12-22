@@ -3,8 +3,9 @@ import logging
 import os
 import socket
 import time
+import uuid
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Optional
 
@@ -18,7 +19,6 @@ import yt.wrapper as yt_wrapper
 from yt.recipe.basic.lib import get_yt_clusters
 from yt.wrapper import yson
 from yt.wrapper.constants import UI_ADDRESS_PATTERN
-from yt.wrapper.flow_commands import get_controller_logs
 from yt.common import wait, WaitFailed
 
 from . import default_config_parameters
@@ -26,6 +26,39 @@ from .helpers import dump_yson_config, get_yson_config
 from .monitoring_stack import MonitoringStack, MONITORING_STACK_ENABLED
 
 log = logging.getLogger("flow_process")
+
+
+def _load_local_yt_clusters(environ):
+    proxy = environ.get("YT_PROXY")
+    if proxy is not None and not proxy:
+        raise ValueError("YT_PROXY must not be empty")
+    aliases = yson.loads(environ.get("YT_PROXY_URL_ALIASING_CONFIG", "{}").encode("utf-8"))
+    if not isinstance(aliases, dict) or any(
+        not isinstance(address, str) or not address for address in aliases.values()
+    ):
+        raise ValueError("YT_PROXY_URL_ALIASING_CONFIG must map cluster names to nonempty addresses")
+    proxy_address = aliases.get(proxy, proxy)
+    try:
+        clusters = {cluster.yt_id: cluster.get_proxy_address() for cluster in get_yt_clusters()}
+    except FileNotFoundError:
+        if not proxy:
+            raise ValueError("Without yt_cluster_info.json, set YT_PROXY")
+        names = [proxy] if proxy in aliases else [name for name, address in aliases.items() if address == proxy]
+        if len(names) != 1:
+            raise ValueError(
+                "Cannot derive a unique cluster identity: use an unambiguous YT_PROXY alias or yt_cluster_info.json"
+            )
+        clusters = {names[0]: proxy_address}
+    if not clusters:
+        raise ValueError("yt_cluster_info.json must contain at least one cluster")
+
+    primary = next(iter(clusters))
+    if proxy is not None and proxy_address != clusters[primary]:
+        raise ValueError("YT_PROXY conflicts with the primary cluster address in yt_cluster_info.json")
+    for name, address in clusters.items():
+        if name in aliases and aliases[name] != address:
+            raise ValueError(f"YT_PROXY_URL_ALIASING_CONFIG conflicts with the address of cluster {name!r}")
+    return clusters
 
 
 ##################################################################
@@ -238,15 +271,26 @@ class FlowTestBase:
 
     @classmethod
     def setup_class(cls):
+        # Pytest skips teardown_class if setup_class fails.
+        with ExitStack() as cleanup:
+            cls._setup_class(cleanup)
+            cls._class_cleanup = cleanup.pop_all()
+
+    @classmethod
+    def _setup_class(cls, cleanup: ExitStack):
         cls.external_yt_config = _load_external_yt_config()
 
         if cls.external_yt_config is None:
-            clusters = get_yt_clusters()
-
-            cls.primary_cluster_name = clusters.primary_cluster.yt_id
-            cls.remote_cluster_names = [c.yt_id for c in clusters.replica_clusters]
-            cls.cluster_name_to_client = {c.yt_id: c.get_yt_client() for c in clusters}
-            cls.cluster_name_to_url = {c.yt_id: c.get_proxy_address() for c in clusters}
+            # Hide the credentials of the user launching local tests before creating clients.
+            os.environ["YT_USER"] = "root"
+            # Tokens from env are replaced in output logs, so use some random string.
+            os.environ["YT_TOKEN"] = "test986104827492"
+            cls.cluster_name_to_url = _load_local_yt_clusters(os.environ)
+            cls.primary_cluster_name, *cls.remote_cluster_names = cls.cluster_name_to_url
+            cls.cluster_name_to_client = {
+                name: yt_wrapper.YtClient(proxy=proxy, token=os.environ["YT_TOKEN"])
+                for name, proxy in cls.cluster_name_to_url.items()
+            }
             cls.base_work_yt_path = "//tmp/test"
             cls.tablet_cell_bundle = "default"
             cls.primary_medium = "default"
@@ -256,9 +300,8 @@ class FlowTestBase:
             cls.remote_cluster_names = [c.cluster_name for c in cfg.clusters[1:]]
             cls.cluster_name_to_client = {c.cluster_name: yt_wrapper.YtClient(proxy=c.proxy_url) for c in cfg.clusters}
             cls.cluster_name_to_url = {c.cluster_name: c.proxy_url for c in cfg.clusters}
-            # Append the developer's local username so concurrent runs by different
-            # users don't stomp on each other.
-            cls.base_work_yt_path = f"{cfg.path}/{getpass.getuser()}"
+            # Split tests can run setup for the same class in multiple processes.
+            cls.base_work_yt_path = f"{cfg.path}/{getpass.getuser()}/{uuid.uuid4().hex}"
             cls.tablet_cell_bundle = cfg.tablet_cell_bundle
             cls.primary_medium = cfg.primary_medium
             cls.RPC_PROXY_ROLE = cfg.proxy_role
@@ -268,6 +311,7 @@ class FlowTestBase:
         cls.path_to_run = yatest.common.output_path()
 
         cls.port_manager = PortManager()
+        cleanup.callback(cls.port_manager.release)
         cls.pm = cls.port_manager  # TODO(pechatnov): Remove this field.
 
         url_aliasing_config = yson.loads(os.environ.get("YT_PROXY_URL_ALIASING_CONFIG", "{}").encode("utf-8"))
@@ -287,23 +331,16 @@ class FlowTestBase:
         with open(cls.rpc_driver_config_path, "wb") as f:
             yson.dump(cls.rpc_driver_config, f)
 
-        # On external clusters state persists across runs; wipe the developer's
-        # subdirectory once per test class so every run starts from a clean slate.
         if cls.external_yt_config is not None:
             for client in cls.cluster_name_to_client.values():
-                client.remove(cls.base_work_yt_path, recursive=True, force=True)
                 client.create("map_node", cls.base_work_yt_path, recursive=True)
+                cleanup.callback(client.remove, cls.base_work_yt_path, recursive=True, force=True)
 
         cls.log_test_info()
 
         # Standard environ variables with current local yt setup.
 
-        if cls.external_yt_config is None:
-            # Hide the environ variables of the user launching tests.
-            os.environ["YT_USER"] = "root"
-            # Tokens from env are replaced in output logs, so use some random string.
-            os.environ["YT_TOKEN"] = "test986104827492"
-        else:
+        if cls.external_yt_config is not None:
             # The local YT recipe stubs YT_TOKEN/YT_USER for its own cluster; clear them so
             # yt-wrapper falls back to the developer's credentials (~/.yt/token).
             os.environ.pop("YT_USER", None)
@@ -319,7 +356,7 @@ class FlowTestBase:
 
     @classmethod
     def teardown_class(cls):
-        cls.port_manager.release()
+        cls._class_cleanup.close()
 
     @classmethod
     def log_test_info(cls):
@@ -501,17 +538,23 @@ class FlowTestBase:
             self.patch_config(node_config)
 
         if leader_wait_timeout is None:
-            # A vanilla controller pays the operation-startup latency (binary upload + cold
-            # flow_server boot) before it elects a leader; a host-launched controller comes up
-            # immediately. Mirror the java base's allowance.
-            leader_wait_timeout = 120 if use_vanilla_jobs else 30
-        if yatest.common.context.sanitize is not None:
-            # A sanitizer-instrumented flow_server boots much slower; give it the vanilla allowance.
+            # A cold start on a CI host can take over 30 seconds before the leader publishes its address.
+            leader_wait_timeout = 120
+        elif yatest.common.context.sanitize is not None:
             leader_wait_timeout = max(leader_wait_timeout, 120)
+
+        env = dict(os.environ)
+        if additional_env is not None:
+            env.update(additional_env)
+        env = flow_process.patch_cpu_environment(env)
 
         if use_vanilla_jobs:
             self._inject_vanilla_block(
-                pipeline_binary_args, workers_count, vanilla_secret_env, vanilla_runtime_cluster, vanilla_config_patch
+                pipeline_binary_args,
+                workers_count,
+                vanilla_secret_env,
+                vanilla_runtime_cluster,
+                vanilla_config_patch,
             )
 
         if problems:
@@ -520,9 +563,6 @@ class FlowTestBase:
             if worker_problems_config is None:
                 worker_problems_config = ProblemsConfig(interval_seconds=60, problems_max_count=2)
 
-        env = dict(os.environ)
-        if additional_env is not None:
-            env.update(additional_env)
         debug_hang = False
         with flow_process.FlowSimpleProcessFederation(
             binary_path=binary_path,
@@ -605,28 +645,15 @@ class FlowTestBase:
         except Exception as e:
             log.error("Can't dump flow description", exc_info=e)
 
-    def _get_recent_controller_messages(self, count=5, scan_count=1000):
-        """Return the last `count` error-level and last `count` warning-level lines
-        from the controller public log (errors first)."""
-        try:
-            rows, _ = get_controller_logs(self.pipeline_path, count=scan_count, client=self.client)
-        except Exception as e:
-            log.warning("Can't read controller logs for timeout error enrichment", exc_info=e)
-            return []
-
-        errors = []
-        warnings = []
-        for row in rows:
-            data = row.get("data", "")
-            # Log line format: "<datetime>\t<level>\t<category>\t<message>...".
-            fields = data.split("\t")
-            if len(fields) < 2:
-                continue
-            if fields[1] == "E":
-                errors.append(data)
-            elif fields[1] == "W":
-                warnings.append(data)
-        return errors[-count:] + warnings[-count:]
+    def read_internal_key_states(self, computation_id):
+        response = self.client.read_states(
+            self.pipeline_path, computation_id=computation_id, target="key_state", limit=10000
+        )
+        return [
+            {"computation_id": row["computation_id"], "key": row["key"], "name": name, "state": state}
+            for row in response["key_states"]
+            for name, state in row["states"].items()
+        ]
 
     def wait_pipeline_state(self, state, timeout=180):
         """Wait until the pipeline reaches the given state (or one of the given states).
@@ -634,8 +661,8 @@ class FlowTestBase:
         Tolerates transient errors (e.g. "Cannot connect to pipeline controller leader")
         that occur while the controller is starting up or restarting.
 
-        On timeout the raised error is enriched with the last controller error and warning
-        log lines, so a stuck pipeline (e.g. a repeatedly failing job) shows its cause directly.
+        On timeout the original error is enriched with server-aggregated pipeline warnings
+        and errors when they are available.
 
         Args:
             state: a string (e.g. "completed") or a list of strings (e.g. ["working", "completed"]).
@@ -649,15 +676,25 @@ class FlowTestBase:
                 timeout=timeout,
                 ignore_exceptions=True,
             )
-        except WaitFailed:
-            messages = self._get_recent_controller_messages()
-            if not messages:
-                raise
-            raise WaitFailed(
-                "Pipeline did not reach state {} in {}s. Recent controller errors and warnings:\n{}".format(
-                    state, timeout, "\n".join(messages)
+        except WaitFailed as error:
+            try:
+                description = self.client.flow_execute(
+                    self.pipeline_path,
+                    flow_command="describe-pipeline",
+                    flow_argument={"status_only": True},
                 )
-            )
+                messages = [
+                    message
+                    for message in description["messages"]
+                    if yson.get_bytes(message["level"]).decode("utf-8").lower()
+                    in {"warning", "error", "alert", "fatal"}
+                ]
+                if messages:
+                    rendered_messages = yson.dumps(messages, yson_format="pretty").decode("utf-8")
+                    error.add_note(f"Pipeline warnings and errors:\n{rendered_messages.rstrip()}")
+            except Exception:
+                pass
+            raise
 
     def wait_jobs_initialized(self, timeout=180):
         def jobs_initialized():
@@ -687,12 +724,14 @@ class FlowTestBase:
         )
 
     def wait_for_pipeline_error(self, error_substring, timeout=60):
-        """Wait until an error containing the given substring appears in the flow view."""
+        """Wait until the pipeline description contains the given error substring."""
 
-        # TODO: Search only in feedback/retryable_errors instead of the entire flow view.
         def check():
-            view = self.client.get_flow_view(self.pipeline_path, cache=False)
-            return error_substring in str(view)
+            description = self.client.flow_execute(
+                self.pipeline_path,
+                flow_command="describe-pipeline",
+            )
+            return error_substring in str(description)
 
         wait(check, timeout=timeout, ignore_exceptions=True)
 

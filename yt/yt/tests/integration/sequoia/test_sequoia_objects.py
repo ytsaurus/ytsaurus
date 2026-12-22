@@ -11,7 +11,7 @@ from yt_env_setup import (
 
 from yt_sequoia_helpers import (
     select_rows_from_ground, lookup_rows_in_ground, mangle_sequoia_path,
-    get_ground_driver,
+    get_ground_driver, resolve_sequoia_id, resolve_sequoia_path,
 )
 
 from yt.sequoia_tools import DESCRIPTORS
@@ -19,11 +19,12 @@ from yt.sequoia_tools import DESCRIPTORS
 from yt_commands import (
     authors, commit_transaction, create, create_host, get, get_cell_tag, raises_yt_error,
     remove, get_singular_chunk_id, remove_host, write_table, read_table, wait, exists,
-    create_domestic_medium, ls, set, link, build_master_snapshots,
+    ls, set, link, lock, build_master_snapshots,
     start_transaction, abort_transaction, sync_mount_table, sync_unmount_table,
     sync_compact_table, set_nodes_banned, set_node_banned,
     get_account_disk_space_limit, set_account_disk_space_limit,
-    get_active_primary_master_leader_address, gc_collect, copy,
+    get_active_primary_master_leader_address, gc_collect, copy, get_driver, wait_for_sys_config_sync,
+    execute_batch, make_batch_request, get_batch_output, get_batch_error,
 )
 
 from yt.wrapper import yson
@@ -36,16 +37,6 @@ import pytest
 
 
 def sequoia_tables_empty():
-    unapproved_replicas_path = DESCRIPTORS.unapproved_chunk_replicas.get_default_path()
-    ground_driver = get_ground_driver()
-
-    sync_unmount_table(unapproved_replicas_path, driver=ground_driver)
-
-    set("{}/@forced_compaction_revision".format(unapproved_replicas_path), 1, driver=ground_driver)
-    sync_compact_table(unapproved_replicas_path, driver=ground_driver)
-
-    sync_mount_table(unapproved_replicas_path, driver=ground_driver)
-
     return all(
         select_rows_from_ground(f"* from [{table.get_default_path()}]") == []
         for table in DESCRIPTORS.get_group("chunk_tables"))
@@ -61,6 +52,14 @@ class TestSequoiaReplicas(YTEnvSetup):
 
     TABLE_MEDIUM_1 = "table_medium_1"
     TABLE_MEDIUM_2 = "table_medium_2"
+
+    MEDIUM_CONFIG = {
+        TABLE_MEDIUM_1: {"locations_per_node": {0: 1, 1: 1, 2: 1}},
+        TABLE_MEDIUM_2: {"locations_per_node": {3: 1, 4: 1, 5: 1}},
+        "default": {"locations_per_node": {6: 1, 7: 1, 8: 1}},
+    }
+
+    table_node_indexes = [0, 1, 2]
 
     DELTA_MASTER_CONFIG = {
         "chunk_manager": {
@@ -121,13 +120,7 @@ class TestSequoiaReplicas(YTEnvSetup):
     def _is_refresh_queue_empty(self):
         return self._get_refresh_queue_size() == 0
 
-    def _get_global_sequoia_chunk_refresh_cell_status(self, cell_tag):
-        if cell_tag == "10":
-            cell_dir = "//sys/primary_masters"
-        else:
-            cell_dir = f"//sys/secondary_masters/{cell_tag}"
-
-        master = ls(cell_dir)[0]
+    def _get_global_sequoia_chunk_refresh_cell_status(self, cell_tag, master_statuses):
         enabled = None
         total_chunks_processed = 0
         completed_shards = 0
@@ -136,12 +129,7 @@ class TestSequoiaReplicas(YTEnvSetup):
 
         shards = [None] * 60
 
-        for master in ls(cell_dir):
-            try:
-                status = get(f"{cell_dir}/{master}/orchid/chunk_manager/sequoia_chunk_refresher_status")
-            except YtError:
-                # Master may be stopped.
-                continue
+        for master, status in master_statuses.items():
             chunks_processed = 0
             if enabled is None:
                 enabled = status["global_refresh_enabled"]
@@ -183,13 +171,40 @@ class TestSequoiaReplicas(YTEnvSetup):
         }
 
     def _get_global_sequoia_chunk_refresh_status(self):
-        status = self._get_global_sequoia_chunk_refresh_cell_status("10")
+        primary_cell_tag = str(self.Env.yt_config.primary_cell_tag)
+        cell_dirs = {primary_cell_tag: "//sys/primary_masters"}
+        cell_dirs.update({cell_tag: f"//sys/secondary_masters/{cell_tag}" for cell_tag in ls("//sys/secondary_masters")})
+        master_lists = execute_batch([
+            make_batch_request("list", path=cell_dir, return_only_value=True)
+            for cell_dir in cell_dirs.values()
+        ])
+        masters = [
+            (cell_tag, master)
+            for cell_tag, result in zip(cell_dirs, master_lists)
+            for master in get_batch_output(result)
+        ]
+        results = execute_batch([
+            make_batch_request(
+                "get",
+                path=f"{cell_dirs[cell_tag]}/{master}/orchid/chunk_manager/sequoia_chunk_refresher_status",
+                return_only_value=True,
+            )
+            for cell_tag, master in masters
+        ])
+        master_statuses = {cell_tag: {} for cell_tag in cell_dirs}
+        for (cell_tag, master), result in zip(masters, results):
+            if get_batch_error(result) is None:
+                master_statuses[cell_tag][master] = get_batch_output(result)
+
+        status = self._get_global_sequoia_chunk_refresh_cell_status(primary_cell_tag, master_statuses[primary_cell_tag])
 
         if status["status"] == "unknown":
             return status
 
-        for cell_tag in ls("//sys/secondary_masters"):
-            secondary_status = self._get_global_sequoia_chunk_refresh_cell_status(cell_tag)
+        for cell_tag in cell_dirs:
+            if cell_tag == primary_cell_tag:
+                continue
+            secondary_status = self._get_global_sequoia_chunk_refresh_cell_status(cell_tag, master_statuses[cell_tag])
             if secondary_status["status"] == "unknown" or secondary_status["status"] != status["status"]:
                 return {"status": "unknown", "chunks_processed": 0, "completed": False}
             status["chunks_processed"] += secondary_status["chunks_processed"]
@@ -205,31 +220,41 @@ class TestSequoiaReplicas(YTEnvSetup):
             for master in ls(cell_dir):
                 wait(lambda: get(f"{cell_dir}/{master}/orchid/chunk_manager/sequoia_chunk_refresher_status/awaiting_refresh_location_count") == expected_size)
 
-    @classmethod
-    def setup_class(cls):
-        super(TestSequoiaReplicas, cls).setup_class()
-
-        create_domestic_medium(cls.TABLE_MEDIUM_1)
-        create_domestic_medium(cls.TABLE_MEDIUM_2)
-
-        mediums = [cls.TABLE_MEDIUM_1, cls.TABLE_MEDIUM_2, "default"]
-        iter_mediums = 0
-        cls.table_node_indexes = []
-        addresses_to_index = {cls.Env.get_node_address(index) : index for index in range(0, cls.NUM_NODES)}
-
-        for node_address in ls("//sys/cluster_nodes"):
-            location_uuids = list(get("//sys/cluster_nodes/{}/@chunk_locations".format(node_address)).keys())
-            for location_uuid in location_uuids:
-                medium_override_path = "//sys/chunk_locations/{}/@medium_override".format(location_uuid)
-                set(medium_override_path, mediums[iter_mediums])
-                if mediums[iter_mediums] == cls.TABLE_MEDIUM_1:
-                    cls.table_node_indexes.append(addresses_to_index[node_address])
-                iter_mediums = (iter_mediums + 1) % len(mediums)
-        assert len(cls.table_node_indexes) == 3
-
     def teardown_method(self, method):
-        wait(sequoia_tables_empty)
-        super(TestSequoiaReplicas, self).teardown_method(method)
+        try:
+            chunk_manager_config = get("//sys/@config/chunk_manager")
+            chunk_manager_config.setdefault("testing", {})["disable_sequoia_chunk_refresh"] = False
+            replicas_config = chunk_manager_config["sequoia_chunk_replicas"]
+            replicas_config["enable_sequoia_chunk_refresh"] = True
+            replicas_config["enable_chunk_purgatory"] = True
+            set("//sys/@config/chunk_manager", chunk_manager_config)
+
+            ground_driver = get_ground_driver()
+            chunk_tables = {table.get_default_path() for table in DESCRIPTORS.get_group("chunk_tables")}
+            for table in ls("//sys/sequoia", attributes=["tablet_state"], driver=ground_driver):
+                path = f"//sys/sequoia/{table}"
+                if path not in chunk_tables or table.attributes["tablet_state"] == "mounted":
+                    continue
+                wait(lambda: get(f"{path}/@tablet_state", driver=ground_driver) in ("mounted", "unmounted"))
+                if get(f"{path}/@tablet_state", driver=ground_driver) == "unmounted":
+                    sync_mount_table(path, driver=ground_driver)
+
+            unapproved_replicas_path = DESCRIPTORS.unapproved_chunk_replicas.get_default_path()
+            mount_config = get(f"{unapproved_replicas_path}/@mount_config", driver=ground_driver)
+            mount_config["min_data_versions"] = 0
+            set(f"{unapproved_replicas_path}/@mount_config", {
+                **mount_config,
+                "max_data_ttl": 0,
+            }, driver=ground_driver)
+            try:
+                sync_compact_table(unapproved_replicas_path, driver=ground_driver)
+                wait(sequoia_tables_empty)
+            finally:
+                sync_unmount_table(unapproved_replicas_path, driver=ground_driver)
+                set(f"{unapproved_replicas_path}/@mount_config", mount_config, driver=ground_driver)
+                sync_mount_table(unapproved_replicas_path, driver=ground_driver)
+        finally:
+            super(TestSequoiaReplicas, self).teardown_method(method)
 
     @authors("grphil")
     def test_table_created_and_removed(self):
@@ -689,9 +714,15 @@ class TestSequoiaReplicas(YTEnvSetup):
         assert self._is_refresh_queue_empty()
 
         set("//sys/@config/chunk_manager/sequoia_chunk_replicas/enable_sequoia_chunk_refresh", True)
-        wait(lambda: self._get_global_sequoia_chunk_refresh_status()["status"] == "enabled")
-        wait(lambda: self._get_global_sequoia_chunk_refresh_status()["completed"])
-        assert self._get_global_sequoia_chunk_refresh_status()["chunks_processed"] == len(chunks)
+
+        def check_global_refresh_completed():
+            status = self._get_global_sequoia_chunk_refresh_status()
+            if not status["completed"]:
+                return False
+            assert status["chunks_processed"] == len(chunks)
+            return True
+
+        wait(check_global_refresh_completed)
 
         if get("//sys/@config/chunk_manager/sequoia_chunk_replicas/blob_chunk_replicas/store_sequoia_replicas_on_master"):
             wait(lambda: self._get_purgatory_size() == len(chunks))
@@ -740,6 +771,7 @@ class TestSequoiaReplicas(YTEnvSetup):
             return True
 
         wait(check_up, ignore_exceptions=True)
+        self.Env.synchronize()
 
         set("//sys/@config/chunk_manager/sequoia_chunk_replicas/global_sequoia_chunk_refresh_period", 100)
         set("//sys/@config/chunk_manager/sequoia_chunk_replicas/enable", True)
@@ -1019,14 +1051,14 @@ class TestSequoiaReplicas(YTEnvSetup):
         set("//sys/@config/chunk_manager/sequoia_chunk_replicas/max_concurrent_sequoia_replica_modifications", 1)
         wait(lambda: get_node_count("offline") == self.NUM_NODES)
 
-        set("//sys/@config/chunk_manager/sequoia_chunk_replicas/sleep_duration_before_sequoia_replica_modifications", 1000)
+        set("//sys/@config/chunk_manager/testing/sleep_duration_before_sequoia_replica_modifications", 1000)
         self.Env.start_nodes(sync=False)
 
         time.sleep(3)
         assert get_node_count("online") < self.NUM_NODES
 
-        set("//sys/@config/chunk_manager/sequoia_chunk_replicas/sleep_duration_before_sequoia_replica_modifications", 0)
-        wait(lambda: get_node_count("online") == self.NUM_NODES)
+        set("//sys/@config/chunk_manager/testing/sleep_duration_before_sequoia_replica_modifications", 0)
+        self.Env.synchronize()
 
         set("//sys/@config/chunk_manager/sequoia_chunk_replicas/max_concurrent_sequoia_replica_modifications", 0)
         create("table", "//tmp/t2")
@@ -1054,15 +1086,15 @@ class TestSequoiaReplicas(YTEnvSetup):
         set("//sys/@config/chunk_manager/sequoia_chunk_replicas/throttle_sequoia_replica_modifications", True)
         set("//sys/@config/chunk_manager/sequoia_chunk_replicas/enable_per_replica_sequoia_modifications_throttling", True)
         set("//sys/@config/chunk_manager/sequoia_chunk_replicas/max_concurrent_replicas_in_sequoia_replica_modifications", 1)
-        set("//sys/@config/chunk_manager/sequoia_chunk_replicas/sleep_duration_before_sequoia_replica_modifications", 1000)
+        set("//sys/@config/chunk_manager/testing/sleep_duration_before_sequoia_replica_modifications", 1000)
 
         self.Env.start_nodes(sync=False)
 
         time.sleep(3)
         assert get_node_count("online") < self.NUM_NODES
 
-        set("//sys/@config/chunk_manager/sequoia_chunk_replicas/sleep_duration_before_sequoia_replica_modifications", 0)
-        wait(lambda: get_node_count("online") == self.NUM_NODES)
+        set("//sys/@config/chunk_manager/testing/sleep_duration_before_sequoia_replica_modifications", 0)
+        self.Env.synchronize()
 
         set("//sys/@config/chunk_manager/sequoia_chunk_replicas/throttle_sequoia_replica_modifications", False)
 
@@ -1494,12 +1526,14 @@ class TestGhostSequoiaReplicas(YTEnvSetup):
         wait(lambda: check_has_replicas_in_sequoia(0))
 
 
-class TestSequoiaQueues(YTEnvSetup):
+class TestCypressLinksMulticell(YTEnvSetup):
     ENABLE_MULTIDAEMON = False  # There are component restarts.
     USE_SEQUOIA = True
+    NUM_SECONDARY_MASTER_CELLS = 1
 
     MASTER_CELL_DESCRIPTORS = {
         "10": {"roles": ["sequoia_node_host"]},
+        "11": {"roles": ["cypress_node_host", "chunk_host"]},
     }
 
     DELTA_DYNAMIC_MASTER_CONFIG = {
@@ -1516,6 +1550,112 @@ class TestSequoiaQueues(YTEnvSetup):
 
     def _resume_sequoia_queue(self):
         remove("//sys/@config/ground_update_queue_manager/queues/sequoia")
+
+    def _lookup_link_resolve_rows(self, path, node_id, transaction_id=None):
+        path_rows = lookup_rows_in_ground(
+            DESCRIPTORS.path_to_node_id.get_default_path(),
+            [{"path": mangle_sequoia_path(path), "transaction_id": transaction_id}])
+        node_rows = lookup_rows_in_ground(
+            DESCRIPTORS.node_id_to_path.get_default_path(),
+            [{"node_id": node_id, "transaction_id": transaction_id}])
+        return (
+            [row["node_id"] for row in path_rows],
+            [(row["path"], row["target_path"]) for row in node_rows],
+        )
+
+    @authors("danilalexeev")
+    def test_symlink_backfill(self):
+        # Create links without resolve rows so enabling backfill must populate them.
+        set("//sys/@config/sequoia_manager/enable_ground_update_queues", False)
+        create("map_node", "//tmp/target")
+        link_id = link("//tmp/target", "//tmp/old_link")
+        removed_link_id = link("//tmp/target", "//tmp/removed_link")
+
+        tx = start_transaction()
+        tx_link_id = link("//tmp/target", "//tmp/tx_link", tx=tx)
+        lock("//tmp/old_link&", mode="snapshot", tx=tx)
+        lock("//tmp/removed_link&", mode="snapshot", tx=tx)
+        remove("//tmp/removed_link&")
+
+        annotation_tx = start_transaction()
+        set("//tmp/old_link&/@annotation", "branched", tx=annotation_tx)
+
+        link_versions = [
+            ("//tmp/old_link", link_id, None),
+            ("//tmp/tx_link", tx_link_id, tx),
+        ]
+        for path, node_id, transaction_id in link_versions:
+            assert self._lookup_link_resolve_rows(path, node_id, transaction_id) == ([], [])
+
+        set("//sys/@config/sequoia_manager/enable_ground_update_queues", True)
+        set("//sys/@config/cypress_manager/enable_symlink_backfill", True)
+        build_master_snapshots()
+        with Restarter(self.Env, MASTERS_SERVICE):
+            pass
+
+        for path, node_id, transaction_id in link_versions:
+            wait(lambda: self._lookup_link_resolve_rows(path, node_id, transaction_id)
+                 == ([node_id], [(path, "//tmp/target")]))
+
+        # Snapshot and annotation branches use the originator's rows.
+        assert get("//tmp/old_link&/@reachable", tx=annotation_tx)
+        for branch_tx in (tx, annotation_tx):
+            assert self._lookup_link_resolve_rows("//tmp/old_link", link_id, branch_tx) == ([], [])
+
+        assert self._lookup_link_resolve_rows("//tmp/tx_link", tx_link_id) == ([], [])
+        assert self._lookup_link_resolve_rows("//tmp/removed_link", removed_link_id) == ([], [])
+
+        abort_transaction(annotation_tx)
+        remove("//tmp/old_link&")
+        wait(lambda: self._lookup_link_resolve_rows("//tmp/old_link", link_id) == ([], []))
+
+        abort_transaction(tx)
+
+        # Replay from the same snapshot after deleting the links.
+        with Restarter(self.Env, MASTERS_SERVICE):
+            pass
+
+        new_link_id = link("//tmp/target", "//tmp/new_link")
+        wait(lambda: self._lookup_link_resolve_rows("//tmp/new_link", new_link_id)
+             == ([new_link_id], [("//tmp/new_link", "//tmp/target")]))
+        for path, node_id, transaction_id in link_versions:
+            assert self._lookup_link_resolve_rows(path, node_id, transaction_id) == ([], [])
+        assert self._lookup_link_resolve_rows("//tmp/removed_link", removed_link_id) == ([], [])
+
+    @authors("danilalexeev")
+    @pytest.mark.parametrize("backfill", [False, True], ids=["on_creation", "backfill"])
+    def test_primary_and_secondary_links_at_the_same_path(self, backfill):
+        enable_queues = "//sys/@config/sequoia_manager/enable_ground_update_queues"
+        if backfill:
+            set(enable_queues, False)
+        wait_for_sys_config_sync()
+
+        secondary = get_driver(1)
+        root_link = "//tmp/link"
+        portal_link = "//tmp/portal/link"
+        create("portal_entrance", "//tmp/portal", attributes={"exit_cell_tag": 11})
+        primary_id = link("//sys", root_link)
+        secondary_id = link("//sys", root_link, driver=secondary)
+        try:
+            portal_id = link("//sys", portal_link)
+            if backfill:
+                assert resolve_sequoia_id(portal_id) is None
+                set(enable_queues, True)
+                set("//sys/@config/cypress_manager/enable_symlink_backfill", True)
+
+            wait(lambda: resolve_sequoia_id(primary_id) == root_link)
+            wait(lambda: resolve_sequoia_id(portal_id) == portal_link)
+            assert resolve_sequoia_path(portal_link) == portal_id
+            assert resolve_sequoia_path(root_link) == primary_id
+            assert resolve_sequoia_id(secondary_id) is None
+            assert get(f"#{secondary_id}&/@id") == secondary_id
+        finally:
+            remove(root_link + "&", driver=secondary)
+
+        # Both unlinks run on the secondary. Its portal row disappears once the queue has flushed.
+        remove(portal_link + "&")
+        wait(lambda: resolve_sequoia_id(portal_id) is None)
+        assert resolve_sequoia_path(root_link) == primary_id
 
     @authors("aleksandra-zh")
     def test_link(self):
@@ -1621,8 +1761,8 @@ class TestSequoiaObjects(YTEnvSetup):
     MASTER_CELL_DESCRIPTORS = {
         "10": {"roles": ["cypress_node_host"]},
         "11": {"roles": ["chunk_host"]},
-        "12": {"roles": ["sequoia_node_host", "chunk_host", "transaction_coordinator"]},
-        "13": {"roles": ["sequoia_node_host", "chunk_host", "transaction_coordinator"]},
+        "12": {"roles": ["sequoia_node_host", "transaction_coordinator"]},
+        "13": {"roles": ["chunk_host", "transaction_coordinator"]},
     }
 
     DELTA_CYPRESS_PROXY_DYNAMIC_CONFIG = {
@@ -1688,13 +1828,13 @@ class TestSequoiaObjects(YTEnvSetup):
     @pytest.mark.parametrize("finish_tx", [commit_transaction, abort_transaction])
     def test_leases_revokation(self, finish_tx):
         tx = start_transaction()
-        create("table", "//tmp/t1", prerequisite_transaction_ids=[tx], attributes={"external_cell_tag": 13})
-        create("table", "//tmp/t2", prerequisite_transaction_ids=[tx], attributes={"external_cell_tag": 12})
+        create("table", "//tmp/t1", prerequisite_transaction_ids=[tx], attributes={"external_cell_tag": self.CHUNK_HOST_CELL_TAGS[1]})
+        create("table", "//tmp/t2", prerequisite_transaction_ids=[tx], attributes={"external_cell_tag": self.CHUNK_HOST_CELL_TAGS[0]})
         finish_tx(tx)
         with raises_yt_error(f"Prerequisite check failed: transaction {tx} is missing in Sequoia"):
-            create("table", "//tmp/t3", prerequisite_transaction_ids=[tx], attributes={"external_cell_tag": 13})
+            create("table", "//tmp/t3", prerequisite_transaction_ids=[tx], attributes={"external_cell_tag": self.CHUNK_HOST_CELL_TAGS[1]})
         with raises_yt_error(f"Prerequisite check failed: transaction {tx} is missing in Sequoia"):
-            create("table", "//tmp/t3", prerequisite_transaction_ids=[tx], attributes={"external_cell_tag": 12})
+            create("table", "//tmp/t3", prerequisite_transaction_ids=[tx], attributes={"external_cell_tag": self.CHUNK_HOST_CELL_TAGS[0]})
 
     @authors("cherepashka")
     def test_start_tx_with_prerequisite(self):

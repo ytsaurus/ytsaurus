@@ -192,6 +192,7 @@ message TReqRemoveTableReplica
 {
     required NYT.NProto.TGuid replication_card_id = 1; // NChaosClient::TReplicationCardId
     required NYT.NProto.TGuid replica_id = 2; // NChaosClient::TReplicaId
+    optional bool force = 3;
 }
 
 message TRspRemoveTableReplica
@@ -470,5 +471,29 @@ message TReqPingChaosLease
 
 message TRspPingChaosLease
 { }
+
+////////////////////////////////////////////////////////////////////////////////
+
+message TReqPingMultipleChaosLeases
+{
+    message TSubrequest
+    {
+        required NYT.NProto.TGuid chaos_lease_id = 1; // NChaosClient::TChaosLeaseId
+        optional bool ping_ancestors = 2 [default = true];
+    }
+
+    repeated TSubrequest subrequests = 1;
+}
+
+message TRspPingMultipleChaosLeases
+{
+    message TSubresponse
+    {
+        required NYT.NProto.TGuid chaos_lease_id = 1; // NChaosClient::TChaosLeaseId
+        optional NYT.NProto.TError error = 2;
+    }
+
+    repeated TSubresponse subresponses = 1;
+}
 
 ////////////////////////////////////////////////////////////////////////////////

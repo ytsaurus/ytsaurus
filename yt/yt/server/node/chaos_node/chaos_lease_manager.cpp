@@ -36,6 +36,7 @@ using namespace NYTree;
 using namespace NHydra;
 using namespace NObjectClient;
 using namespace NChaosClient;
+using namespace NTransactionClient;
 using namespace NTransactionSupervisor;
 using namespace NYson;
 using namespace NConcurrency;
@@ -90,6 +91,22 @@ TError CreateChaosCellIsNotEnabledError(EChaosLeaseManagerState state)
 [[noreturn]] void ThrowCellIsNotEnabled(EChaosLeaseManagerState state)
 {
     THROW_ERROR(CreateChaosCellIsNotEnabledError(state));
+}
+
+TError CheckHydraResponse(const TErrorOr<TMutationResponse>& responseOrError)
+{
+    if (!responseOrError.IsOK()) {
+        return TError(responseOrError);
+    }
+
+    NRpc::NProto::TResponseHeader responseHeader;
+    YT_VERIFY(NRpc::TryParseResponseHeader(responseOrError.Value().Data, &responseHeader));
+
+    if (responseHeader.has_error()) {
+        return FromProto<TError>(responseHeader.error());
+    }
+
+    return TError();
 }
 
 } // namespace
@@ -191,7 +208,18 @@ public:
 
         auto chaosLeaseId = FromProto<TChaosLeaseId>(context->Request().chaos_lease_id());
 
-        auto removeFuture = mutation->Commit().AsVoid().Apply(BIND([this, this_ = MakeStrong(this), chaosLeaseId] {
+        auto removeFuture = mutation->Commit()
+            .Apply(BIND(CheckHydraResponse))
+            .AsUnique()
+            .Apply(BIND([this, this_ = MakeStrong(this), chaosLeaseId] (TError&& error) {
+                if (!error.IsOK()) {
+                    if (error.FindMatching(NYTree::EErrorCode::ResolveError)) {
+                        return OKFuture;
+                    }
+
+                    return MakeFuture(std::move(error));
+                }
+
                 auto* chaosLease = FindChaosLease(chaosLeaseId);
                 if (!chaosLease) {
                     return OKFuture;
@@ -206,6 +234,8 @@ public:
 
     TFuture<void> PingChaosLease(TChaosLeaseId chaosLeaseId, bool pingAncestors) override
     {
+        ValidateEnabledState();
+
         return ChaosLeaseTracker_->PingTransaction(chaosLeaseId, pingAncestors)
             .Apply(BIND([chaosLeaseId] (const TError& error) {
                 if (error.FindMatching(NTransactionClient::EErrorCode::NoSuchTransaction)) {
@@ -329,7 +359,7 @@ public:
             if (auto reign = static_cast<EChaosReign>(GetCurrentMutationContext()->Request().Reign);
                 reign >= EChaosReign::RevokeChaosLeaseShortcutsOnMigration)
             {
-                chaosManager->GrantShortcuts(chaosLease, chaosManager->CoordinatorCellIds());
+                chaosManager->GrantShortcuts(chaosLease, chaosManager->CoordinatorCellIds(), NullTimestamp);
             }
 
             YT_TLOG_DEBUG("Chaos lease migrated")
@@ -339,7 +369,7 @@ public:
                 ChaosLeasesWatcher_->RegisterObject(
                     chaosLeaseId,
                     chaosLease->ConvertToClientLease(),
-                    NTransactionClient::NullTimestamp);
+                    NullTimestamp);
             }
         }
 
@@ -872,7 +902,7 @@ private:
             .With("LeaseId", chaosLeaseId);
 
         const auto& chaosManager = Slot_->GetChaosManager();
-        chaosManager->GrantShortcuts(chaosLease, chaosManager->CoordinatorCellIds());
+        chaosManager->GrantShortcuts(chaosLease, chaosManager->CoordinatorCellIds(), NullTimestamp);
 
         ToProto(response->mutable_chaos_lease_id(), chaosLeaseId);
 
@@ -884,7 +914,7 @@ private:
         ChaosLeasesWatcher_->RegisterObject(
             chaosLeaseId,
             chaosLease->ConvertToClientLease(),
-            NTransactionClient::NullTimestamp);
+            NullTimestamp);
     }
 
     void OnLeaseExpired(TChaosLeaseId chaosLeaseId)
@@ -938,7 +968,7 @@ private:
             convertedLeases.push_back(IChaosLeasesWatcher::TSnapshot{
                 .ObjectId = leaseId,
                 .Object = lease->ConvertToClientLease(),
-                .CacheTimestamp = NTransactionClient::NullTimestamp,
+                .CacheTimestamp = NullTimestamp,
             });
         }
 

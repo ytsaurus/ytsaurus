@@ -16,7 +16,6 @@ Special attribute @clear_tmp_config adjusts clear_tmp behavior on tables and dir
 from yt.common import _pretty_format_for_logging, date_string_to_datetime, update_inplace, utcnow
 from yt.wrapper.common import chunk_iter_list, get_value
 from yt.wrapper.default_config import retries_config
-from yt.cron.library.solomon import push_cluster_data_to_solomon
 
 import yt.wrapper as yt
 import yt.logger as yt_logger
@@ -178,6 +177,8 @@ def report_counters(counters, args, cluster):
     )
 
     try:
+        from yt.cron.library.solomon import push_cluster_data_to_solomon
+
         push_cluster_data_to_solomon(args.solomon_cluster or cluster, args.solomon_service, sensors)
         logger.info("Successfully pushed cleanup counters to Solomon")
     except Exception:
@@ -197,7 +198,7 @@ class Resources:
 
         self.limit_exceeded = False
 
-    def consider_object_usage(self, obj_attributes, count_node=True):
+    def consider_object_usage(self, obj_attributes, count_node=True) -> List[RemovalReason]:
         reasons = []
 
         if count_node:
@@ -449,12 +450,17 @@ def main():
         account_disk_space = yt_client.get(f"//sys/accounts/{args.account}/@resource_limits/disk_space")
         account_node_count = yt_client.get(f"//sys/accounts/{args.account}/@resource_limits/node_count")
         account_chunk_count = yt_client.get(f"//sys/accounts/{args.account}/@resource_limits/chunk_count")
+
+        logger.debug(f"Account {args.account!r} limits: disk={account_disk_space:_}, chunks={account_chunk_count:_}, nodes={account_node_count:_}")
+
         if args.max_disk_space is None:
             args.max_disk_space = int(account_disk_space * args.account_usage_ratio_save_total)
         if args.max_node_count is None:
             args.max_node_count = int(account_node_count * args.account_usage_ratio_save_total)
         if args.max_chunk_count is None:
             args.max_chunk_count = int(account_chunk_count * args.account_usage_ratio_save_total)
+
+        logger.debug(f"Args max: disk={args.max_disk_space:_}, chunks={args.max_chunk_count:_}, nodes={args.max_node_count:_}")
 
         if args.account_usage_ratio_save_per_owner is not None:
             if args.max_disk_space_per_owner is None:
@@ -464,9 +470,20 @@ def main():
             if args.max_chunk_count_per_owner is None:
                 args.max_chunk_count_per_owner = int(account_chunk_count * args.account_usage_ratio_save_per_owner)
 
+            logger.debug(f"Args user max: disk={args.max_disk_space_per_owner:_}, chunks={args.max_chunk_count_per_owner:_}, nodes={args.max_node_count_per_owner:_}")
+
     if not yt_client.exists(args.directory):
         report_counters(counters, args, yt_client.config["proxy"]["url"])
         return
+
+    resources_per_user: Dict[str, Resources] = {}
+    total_resources = Resources(
+        max_disk_space=args.max_disk_space,
+        max_node_count=args.max_node_count,
+        max_chunk_count=args.max_chunk_count,
+    )
+
+    logger.info(f"Total limits: disk={total_resources.max_disk_space or 0:_}, chunks={total_resources.max_chunk_count or 0:_}, nodes={total_resources.max_node_count or 0:_}")
 
     # collect aux objects
     logger.info("Start collecting links and dirs")
@@ -505,16 +522,6 @@ def main():
 
     object_to_attributes = {}
 
-    resources_per_user = {}
-    total_resources = Resources(
-        max_disk_space=args.max_disk_space,
-        max_node_count=args.max_node_count,
-        max_chunk_count=args.max_chunk_count,
-    )
-
-    # Collect objects considering nodes occupied by all dirs
-    total_resources.node_count += len(dirs)
-
     logger.info("Start collecting objects to remove")
     to_remove = collect_objects_to_remove(
         yt_client,
@@ -528,65 +535,70 @@ def main():
         args,
         counters)
     logger.info("Finished collecting objects to remove")
+    logger.info(f"Calculated usage: disk={total_resources.disk_space or 0:_}, chunks={total_resources.chunk_count or 0:_}, nodes={total_resources.node_count or 0:_}")
 
     max_batch_size = get_value(args.remove_batch_size, yt_client.config["max_batch_size"])
     batch_client = yt_client.create_batch_client()
 
     if args.dry_run:
-        logger.info("Dry-run mode. Skipping removing.")
-        for obj, _ in to_remove:
-            counters.skip(obj, SkipReason.DRY_RUN)
-        for dir in dirs:
-            counters.skip(dir.name, SkipReason.DRY_RUN)
+        logger.info("Start simulate removing")
     else:
         logger.info("Start removing")
 
-        batch_index = 0
-        for objects in chunk_iter_list(to_remove, max_batch_size):
-            batch_index += 1
-            logger.info("Removing batch %d", batch_index)
-            remove_results = []
-            for obj, reasons in objects:
-                attributes = object_to_attributes.get(obj)
-                # It can be missing for link that we skip during search.
-                if attributes is None:
-                    counters.skip(obj, SkipReason.MISSING_ATTRIBUTES)
-                    continue
-                if get_age(getattr(attributes, time_attribute_name)) <= args.safe_age:
-                    counters.skip(obj, SkipReason.SAFE_AGE)
-                    continue
+    batch_index = 0
+    for objects in chunk_iter_list(to_remove, max_batch_size):
+        batch_index += 1
+        logger.info("Removing batch %d", batch_index)
+        remove_results = []
+        for obj, reasons in objects:
+            attributes = object_to_attributes.get(obj)
+            # It can be missing for link that we skip during search.
+            if attributes is None:
+                counters.skip(obj, SkipReason.MISSING_ATTRIBUTES)
+                continue
+            if get_age(getattr(attributes, time_attribute_name)) <= args.safe_age:
+                counters.skip(obj, SkipReason.SAFE_AGE)
+                continue
 
-                info = f"(reason={[reason.value for reason in reasons]})"
-                if obj in object_to_attributes:
-                    attrs = object_to_attributes[obj]
-                    time = getattr(attrs, time_attribute_name)
-                    info = info + f" ({time_attribute_name}={time})"
-                    if "resource_usage" in attrs:
-                        disk_space = attrs.resource_usage["disk_space"]
-                        info = info + f" (size={disk_space})"
-                logger.debug("Removing %s %s", obj, info)
+            info = f"(reason={[reason.value for reason in reasons]})"
+            if obj in object_to_attributes:
+                attrs = object_to_attributes[obj]
+                time = getattr(attrs, time_attribute_name)
+                info = info + f" ({time_attribute_name}={time})"
+                if "resource_usage" in attrs:
+                    disk_space = attrs.resource_usage["disk_space"]
+                    info = info + f" (size={disk_space})"
+            logger.debug("Removing %s %s", obj, info)
 
-                # NB: ypath_dirname invokes ypath parsing that occur to be a bottleneck.
-                obj_dir = yt.ypath_dirname(yt.YPath(obj, simplify=False))
+            # NB: ypath_dirname invokes ypath parsing that occur to be a bottleneck.
+            obj_dir = yt.ypath_dirname(yt.YPath(obj, simplify=False))
 
-                # Directory may be missing since we separately search for dirs and files.
-                if obj_dir in dir_childrens_count:
-                    dir_childrens_count[obj_dir] -= 1
+            # Directory may be missing since we separately search for dirs and files.
+            if obj_dir in dir_childrens_count:
+                dir_childrens_count[obj_dir] -= 1
 
-                params = {"prerequisite_revisions": [{
-                    "path": obj + "&",
-                    "revision": attributes.revision,
-                    "transaction_id": "0-0-0-0"
-                }]}
+            params = {"prerequisite_revisions": [{
+                "path": obj + "&",
+                "revision": attributes.revision,
+                "transaction_id": "0-0-0-0"
+            }]}
 
-                with set_command_params(batch_client, params):
-                    remove_results.append((obj, reasons, batch_client.remove(obj, force=True)))
+            with set_command_params(batch_client, params):
+                remove_results.append((obj, reasons, batch_client.remove(obj, force=True)))
 
+        if args.dry_run:
+            logger.info("Dry-run mode. Skipping removing.")
+            batch_client._batch_executor._clear_tasks()
+            for path, _, _ in remove_results:
+                counters.skip(path, SkipReason.DRY_RUN)
+                total_resources.node_count -= 1
+        else:
             batch_client.commit_batch()
 
             for path, reasons, remove_result in remove_results:
                 if remove_result.is_ok():
                     counters.remove(path, reasons)
+                    total_resources.node_count -= 1
                     logger.debug("%s removed", path)
                 else:
                     counters.skip(path, SkipReason.REMOVE_FAILED)
@@ -596,86 +608,121 @@ def main():
                     else:
                         raise error
 
-        del to_remove[:]
+    del to_remove[:]
 
-        logger.info("Finish removing")
+    logger.info("Finish removing")
 
-        # check broken links
+    # check broken links
+    if args.dry_run:
+        logger.info("Start emulate removing broken links")
+    else:
         logger.info("Start removing broken links")
-        links_iterator = yt_client.search(
-            args.directory,
-            node_type=["link"],
-            attributes=["broken", "account"],
-            enable_batch_mode=True
-        )
-        removed_links = []
-        for obj in links_iterator:
-            counters.collect(obj)
-            if args.do_not_remove_objects_with_other_account and obj.attributes.get("account") != args.account:
-                counters.skip(obj, SkipReason.OTHER_ACCOUNT)
-                continue
-            if obj.attributes["broken"]:
-                logger.debug("Removing %s (reason: %s)", obj, RemovalReason.BROKEN_LINK.value)
-                removed_links.append((str(obj), batch_client.remove(obj, force=True)))
 
+    links_iterator = yt_client.search(
+        args.directory,
+        node_type=["link"],
+        attributes=["broken", "account"],
+        enable_batch_mode=True
+    )
+    removed_links = []
+    for obj in links_iterator:
+        counters.collect(obj)
+        if args.do_not_remove_objects_with_other_account and obj.attributes.get("account") != args.account:
+            counters.skip(obj, SkipReason.OTHER_ACCOUNT)
+            continue
+        if obj.attributes["broken"]:
+            logger.debug("Removing %s (reason: %s)", obj, RemovalReason.BROKEN_LINK.value)
+            removed_links.append((str(obj), batch_client.remove(obj, force=True)))
+
+    if args.dry_run:
+        logger.info("Dry-run mode. Skipping removing.")
+        batch_client._batch_executor._clear_tasks()
+        for path, _ in removed_links:
+            counters.skip(path, SkipReason.DRY_RUN)
+            if path in object_to_attributes:
+                total_resources.node_count -= 1
+    else:
         batch_client.commit_batch()
         for path, remove_result in removed_links:
             if remove_result.is_ok():
                 counters.remove(path, [RemovalReason.BROKEN_LINK])
+                if path in object_to_attributes:
+                    total_resources.node_count -= 1
             else:
                 counters.skip(path, SkipReason.REMOVE_FAILED)
 
-        logger.info("Finished removing broken links")
+    logger.info("Finished removing broken links")
 
+    if args.dry_run:
+        logger.info("Start emulate removing empty dirs")
+    else:
         logger.info("Start removing empty dirs")
-        while True:
-            removed_dirs = []
-            for dir in dirs:
-                # NB: avoid removing root directory itself
-                if args.directory.startswith(dir.name):
-                    counters.skip(dir.name, SkipReason.ROOT_DIRECTORY)
-                    continue
-                if dir_childrens_count[dir.name] == -1:
-                    continue
-                if args.do_not_remove_objects_with_other_account and dir.account != args.account:
-                    counters.skip(dir.name, SkipReason.OTHER_ACCOUNT)
-                    continue
-                if dir.acl:
-                    counters.skip(dir.name, SkipReason.ACL)
-                    continue
-                if dir_childrens_count[dir.name] != 0:
-                    counters.skip(dir.name, SkipReason.NON_EMPTY_DIRECTORY)
-                    continue
-                if _should_honor_dont_prune(dir, args):
-                    counters.skip(dir.name, SkipReason.DONT_PRUNE)
-                    continue
 
-                # Directory nodes were already counted before collecting objects.
-                reasons = total_resources.consider_object_usage(dir, count_node=False)
-                if get_age(getattr(dir, time_attribute_name)) > args.max_age:
-                    reasons.append(RemovalReason.MAX_AGE)
+    # Directory nodes affect only empty-directory cleanup, not table selection.
+    # Add them once, before any directory removal passes.
+    total_resources.node_count += len(dirs)
+    logger.debug(f"Nodes occupied by dirs: {len(dirs):_}")
 
-                parent_dir = yt.ypath_dirname(yt.YPath(dir.name, simplify=False))
-                if dir_childrens_count.get(parent_dir, 0) > args.max_dir_node_count:
-                    reasons.append(RemovalReason.DIRECTORY_NODE_COUNT)
+    while True:
+        removed_dirs = []
+        pending_removals_per_parent = Counter()
+        for dir in dirs:
+            # NB: avoid removing root directory itself
+            if args.directory.startswith(dir.name):
+                counters.skip(dir.name, SkipReason.ROOT_DIRECTORY)
+                continue
+            if dir_childrens_count[dir.name] == -1:
+                continue
+            if args.do_not_remove_objects_with_other_account and dir.account != args.account:
+                counters.skip(dir.name, SkipReason.OTHER_ACCOUNT)
+                continue
+            if dir.acl:
+                counters.skip(dir.name, SkipReason.ACL)
+                continue
+            if dir_childrens_count[dir.name] != 0:
+                counters.skip(dir.name, SkipReason.NON_EMPTY_DIRECTORY)
+                continue
+            if _should_honor_dont_prune(dir, args):
+                counters.skip(dir.name, SkipReason.DONT_PRUNE)
+                continue
 
-                if args.remove_empty:
-                    reasons.append(RemovalReason.EMPTY_DIRECTORY)
+            # Account for successful removals and reservations in this batch.
+            # Failed requests do not release quota for subsequent passes.
+            reasons = []
+            remaining_node_count = total_resources.node_count - len(removed_dirs)
+            if total_resources.max_node_count is not None and remaining_node_count > total_resources.max_node_count:
+                reasons.append(RemovalReason.NODE_COUNT)
+            if get_age(getattr(dir, time_attribute_name)) > args.max_age:
+                reasons.append(RemovalReason.MAX_AGE)
 
-                if reasons:
-                    logger.debug("Removing empty dir %s (reasons: %s)", dir, [reason.value for reason in reasons])
+            parent_dir = yt.ypath_dirname(yt.YPath(dir.name, simplify=False))
+            remaining_child_count = dir_childrens_count.get(parent_dir, 0) - pending_removals_per_parent[parent_dir]
+            if remaining_child_count > args.max_dir_node_count:
+                reasons.append(RemovalReason.DIRECTORY_NODE_COUNT)
 
-                    # To avoid removing twice
-                    dir_childrens_count[dir.name] = -1
+            if args.remove_empty:
+                reasons.append(RemovalReason.EMPTY_DIRECTORY)
 
-                    remove_result = batch_client.remove(dir.name, force=True)
-                    removed_dirs.append((dir.name, reasons, remove_result))
-                else:
-                    counters.skip(dir.name, SkipReason.NO_REMOVAL_REASON)
+            if reasons:
+                logger.debug("Removing empty dir %s (reasons: %s)", dir, [reason.value for reason in reasons])
 
+                # To avoid removing twice
+                dir_childrens_count[dir.name] = -1
+
+                remove_result = batch_client.remove(dir.name, force=True)
+                removed_dirs.append((dir.name, reasons, remove_result))
+                pending_removals_per_parent[parent_dir] += 1
+            else:
+                counters.skip(dir.name, SkipReason.NO_REMOVAL_REASON)
+
+        if args.dry_run:
+            logger.info("Dry-run mode. Skipping removing.")
+            batch_client._batch_executor._clear_tasks()
+            for dir_name, _, _ in removed_dirs:
+                counters.skip(dir_name, SkipReason.DRY_RUN)
+            break
+        else:
             batch_client.commit_batch()
-
-            successfully_removed_dir_count = 0
 
             for dir_name, reasons, remove_result in removed_dirs:
                 if remove_result.get_error():
@@ -685,19 +732,21 @@ def main():
                         logger.debug("Failed to remove dir %s (error: %s)", dir_name, _pretty_format_for_logging(error))
                 else:
                     counters.remove(dir_name, reasons)
-                    successfully_removed_dir_count += 1
+                    total_resources.node_count -= 1
                     # NB: ypath_dirname invokes ypath parsing that occur to be a bottleneck.
                     base_dir_name = yt.ypath_dirname(yt.YPath(dir_name, simplify=False))
                     if base_dir_name in dir_childrens_count:
                         dir_childrens_count[base_dir_name] -= 1
 
-            if successfully_removed_dir_count == 0:
+            # A failed batch may have reserved all available quota. Try the
+            # remaining directories before stopping; attempted ones are marked -1.
+            if not removed_dirs:
                 break
 
-        logger.info("Finished removing empty dirs")
+    logger.info("Finished removing empty dirs")
 
     logger.info(
-        f"Total saved resources (disk_space: {total_resources.disk_space:_}, node_count: {total_resources.node_count:_}, chunk_count: {total_resources.node_count:_})",
+        f"Total saved resources (disk_space: {total_resources.disk_space:_}, node_count: {total_resources.node_count:_}, chunk_count: {total_resources.chunk_count:_})",
     )
 
     for user, user_resources in resources_per_user.items():

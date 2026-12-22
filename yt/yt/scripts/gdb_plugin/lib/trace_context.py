@@ -79,14 +79,30 @@ def _trace_context_from_storage(storage_addr):
     impl_ptr = storage["Impl_"]["T_"]
     if int(impl_ptr) == 0:
         return None
-    data = impl_ptr.dereference()["Data_"]["Storage_"]
+    data = impl_ptr.dereference()["Data_"]
+    try:
+        data = data["Storage_"]
+    except gdb.error:
+        pass
     trace_ptr_type = gdb.lookup_type("NYT::NTracing::TTraceContextPtr")
     for item in _compact_vector_elements(data):
-        any_value = item["second"]
-        handler = int(any_value["__h_"])
+        try:
+            value = item["second"]
+        except gdb.error:
+            value = item
+        try:
+            handler = int(value["__h_"])
+            address = value["__s_"].address
+        except gdb.error:
+            table = value["Holder_"]["Table_"]
+            if table.type.strip_typedefs().code == gdb.TYPE_CODE_PTR:
+                table = table.dereference()
+            entry = table.cast(table.type.strip_typedefs().fields()[0].type)
+            handler = int(entry["Function_"])
+            address = value["Storage_"]["Data_"].address
         if "TTraceContext" not in info_symbol(handler):
             continue
-        trace_ptr = any_value["__s_"].address.cast(trace_ptr_type.pointer()).dereference()
+        trace_ptr = address.cast(trace_ptr_type.pointer()).dereference()
         raw = trace_ptr["T_"]
         return None if int(raw) == 0 else raw.dereference()
     return None

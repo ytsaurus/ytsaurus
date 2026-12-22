@@ -21,6 +21,7 @@
 
 #include <yt/yt/ytlib/queue_client/registration_manager.h>
 
+#include <yt/yt/library/tvm/service/tvm_manager.h>
 #include <yt/yt/library/tvm/service/tvm_service.h>
 
 #include <yt/yt/client/api/rpc_proxy/connection.h>
@@ -68,11 +69,16 @@ public:
             connectionType = ParseConnectionType(ExtractArgument(args, kwargs, "connection_type"));
         }
 
+        bool retryRequestQueueSizeLimitExceeded = false;
+        if (HasArgument(args, kwargs, "retry_request_queue_size_limit_exceeded")) {
+            retryRequestQueueSizeLimitExceeded = ConvertToBoolean(
+                ExtractArgument(args, kwargs, "retry_request_queue_size_limit_exceeded"));
+        }
+
         ValidateArgumentsEmpty(args, kwargs);
 
         INodePtr configNode;
         IDriverPtr driver;
-
 
         try {
 
@@ -88,13 +94,13 @@ public:
                     break;
                 }
                 case EConnectionType::Native: {
-                    NAuth::IDynamicTvmServicePtr tvmService;
-                    if (driverConfig->TvmService) {
-                        tvmService = NAuth::CreateDynamicTvmService(driverConfig->TvmService);
-                    }
+                    auto tvmService = driverConfig->TvmService
+                        ? NAuth::CreateDynamicTvmService(driverConfig->TvmService)
+                        : NAuth::TTvmManager::Get()->TryGetDynamicTvmService();
                     NNative::TConnectionOptions options;
                     options.TvmService = std::move(tvmService);
                     options.CreateQueueConsumerRegistrationManager = driverConfig->StartQueueConsumerRegistrationManager;
+                    options.RetryRequestQueueSizeLimitExceeded = retryRequestQueueSizeLimitExceeded;
                     connection = CreateConnection(
                         configNode,
                         std::move(options));

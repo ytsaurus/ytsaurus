@@ -10,6 +10,8 @@ from ..common.sensors import FlowController, FlowWorker
 from .common import (
     create_dashboard,
     build_resource_usage,
+    add_ready_backlog_count_cell,
+    add_ready_backlog_size_cell,
 )
 
 from .computation import ComputationCellGenerator
@@ -18,6 +20,7 @@ from .controller import add_partitions_by_current_job_status_cell, add_controlle
 from yt_dashboard_generator.dashboard import Rowset
 from yt_dashboard_generator.backends.monitoring.sensors import MonitoringExpr
 from yt_dashboard_generator.sensor import MultiSensor
+from yt_dashboard_generator.taggable import NotEquals
 
 from textwrap import dedent
 
@@ -119,13 +122,19 @@ def build_lags():
         .all("stream_id")
         .row()
             .cell(
-                "Stream Time Lag",
-                MonitoringExpr(FlowController("yt.flow.controller.streams.time_lag"))
+                "Ready time lag",
+                MonitoringExpr(FlowController("yt.flow.controller.streams.ready_time_lag"))
+                    .value("stream_id", NotEquals("__united*__"))
                     .alias("{{stream_id}}")
                     .unit("UNIT_SECONDS")
-                    .precision(1))
+                    .precision(1),
+                description=(
+                    "Estimated longest time an unprocessed message has been ready for processing. "
+                    "No value is shown if this wait cannot be estimated. "
+                    "For timer details, see [documentation]"
+                    "(https://yt.yandex-team.ru/docs/flow/concepts/timers#monitoring)."))
             .cell(
-                "Event Watermark Lag",
+                "Event watermark lag",
                 MultiSensor(
                     MonitoringExpr(FlowController("yt.flow.controller.streams.user_time_lag"))
                         .all("user_timestamp_id")
@@ -135,26 +144,18 @@ def build_lags():
                 )
                     .unit("UNIT_SECONDS")
                     .precision(1))
-            .cell(
-                "Stream count lags",
-                MonitoringExpr(FlowController("yt.flow.controller.streams.count_lag"))
-                    .alias("{{stream_id}}")
-                    .unit("UNIT_COUNT"))
-            .cell(
-                "Stream size lags",
-                MonitoringExpr(FlowController("yt.flow.controller.streams.byte_size_lag"))
-                    .alias("{{stream_id}}")
-                    .unit("UNIT_BYTES_SI"))
+            .apply_func(add_ready_backlog_count_cell)
+            .apply_func(add_ready_backlog_size_cell)
     )
 
 
-def build_epoch_timings():
+def build_epoch_timings(backend="monitoring"):
     return (Rowset()
         .row()
             .apply_func(COMPUTATION_CELL_GENERATOR.add_epoch_parts_time_cell)
             .apply_func(COMPUTATION_CELL_GENERATOR.add_epoch_parts_max_time_cell)
             .apply_func(COMPUTATION_CELL_GENERATOR.add_epoch_duration_max_time_cell)
-            .apply_func(COMPUTATION_CELL_GENERATOR.add_epoch_count_total_cell)
+            .apply_func(lambda row: COMPUTATION_CELL_GENERATOR.add_epoch_duration_difference_cell(row, backend))
     )
 
 
@@ -209,7 +210,7 @@ def build_flow_general(backend="monitoring"):
         d.add(build_flow_status(backend))
         d.add(build_status_profiler())
         d.add(COMPUTATION_CELL_GENERATOR.build_message_rate_rowset())
-        d.add(build_epoch_timings())
+        d.add(build_epoch_timings(backend))
         d.add(COMPUTATION_CELL_GENERATOR.build_resources_rowset())
         d.add(COMPUTATION_CELL_GENERATOR.build_partition_aggregates_rowset(backend))
         d.add(COMPUTATION_CELL_GENERATOR.build_partition_store_operations_rowset())

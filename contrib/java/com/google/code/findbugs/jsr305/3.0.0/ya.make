@@ -1,0 +1,13 @@
+JAVA_CONTRIB()
+
+VERSION(3.0.0)
+
+LICENSE(Apache-2.0)
+
+JAR_RESOURCE(248165290)
+
+SRC_RESOURCE(248165337)
+
+ORIGINAL_SOURCE(https://code.google.com/p/findbugs/)
+
+END()

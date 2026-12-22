@@ -4,7 +4,7 @@
 
 #include <yt/yt/ytlib/api/native/public.h>
 
-#include <yt/yt/server/lib/rpc_proxy/query_corpus_reporter.h>
+#include <yt/yt/server/lib/api_service/query_corpus_reporter.h>
 
 namespace NYT::NRpcProxy {
 

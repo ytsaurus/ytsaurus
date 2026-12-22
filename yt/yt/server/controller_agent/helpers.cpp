@@ -1,14 +1,17 @@
 #include "helpers.h"
 
-#include <yt/yt/server/controller_agent/config.h>
+#include "config.h"
+#include "operation_controller.h"
+
 #include <yt/yt/server/controller_agent/controllers/helpers.h>
-#include <yt/yt/server/controller_agent/operation_controller.h>
+#include <yt/yt/server/controller_agent/controllers/job_memory.h>
 
 #include <yt/yt/ytlib/chunk_client/data_source.h>
 #include <yt/yt/ytlib/chunk_client/helpers.h>
 
 #include <yt/yt/ytlib/controller_agent/proto/job.pb.h>
 
+#include <yt/yt/ytlib/controller_agent/helpers.h>
 #include <yt/yt/ytlib/controller_agent/serialize.h>
 
 #include <yt/yt/ytlib/scheduler/config.h>
@@ -503,7 +506,7 @@ PHOENIX_DEFINE_TEMPLATE_TYPE(TAvgSummary, int);
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void EnrichLayers(
+void EnrichFromDockerImage(
     const TControllerAgentConfigPtr& config,
     const TOperationSpecBasePtr& operationSpec,
     const IOperationControllerHostPtr& host,
@@ -520,7 +523,7 @@ void EnrichLayers(
         return layers;
     };
 
-    auto enrichRootVolumeLayers = [&] (TVolumePtr& rootVolume, bool isSidecar) {
+    auto enrichFromDockerImage = [&] (const TVolumePtr& rootVolume, bool isSidecar) {
         if (!isSidecar && spec->DockerImage) {
             NYT::NControllerAgent::NControllers::TDockerImageSpec dockerImage(*spec->DockerImage, config->DockerRegistry);
 
@@ -529,9 +532,33 @@ void EnrichLayers(
                 return rootVolume->Layers.clear();
             }
 
-            // Resolve internal docker image into base layers.
-            auto layersFromDocker = makeLayersFromRichYPaths(GetLayerPathsFromDockerImage(host->GetClient(), dockerImage));
+            auto dockerImageContent = GetDockerImageHint(host->GetClient(), dockerImage);
+            auto layersFromDocker = makeLayersFromRichYPaths(dockerImageContent.Layers);
             rootVolume->Layers.insert(rootVolume->Layers.end(), layersFromDocker.begin(), layersFromDocker.end());
+
+            const auto& dockerConfig = dockerImageContent.Config;
+            // The last entry wins for duplicate keys, as in docker.
+            for (auto it = dockerConfig.Env.rbegin(); it != dockerConfig.Env.rend(); ++it) {
+                const auto& env = *it;
+                if (auto delimiterPos = env.find('='); delimiterPos != std::string::npos) {
+                    auto key = env.substr(0, delimiterPos);
+                    try {
+                        ValidateEnvironmentVariableName(key);
+                    } catch (const std::exception& ex) {
+                        THROW_ERROR_EXCEPTION("Docker image %Qv sets an invalid environment variable %Qv", dockerImage.GetDockerImage(), key)
+                            .With(ex);
+                    }
+
+                    // The image env is carried in its own channel so that the job proxy
+                    // applies it verbatim, without $(...)-pattern substitution, as docker does.
+                    // The image must not override the cluster-wide environment (e.g. HOME and TMPDIR pointing to the sandbox).
+                    if (!config->Environment.contains(key)) {
+                        spec->DockerImageEnvironment.emplace(std::move(key), env.substr(delimiterPos + 1));
+                    }
+                } else {
+                    THROW_ERROR_EXCEPTION("Docker image %Qv sets a malformed environment variable %Qv", dockerImage.GetDockerImage(), env);
+                }
+            }
         }
         if (rootVolume->Layers.empty() && operationSpec->DefaultBaseLayerPath) {
             auto newLayer = New<TLayer>();
@@ -599,7 +626,7 @@ void EnrichLayers(
     auto jobRootVolumeId = getRootVolumeId(spec->JobVolumeMounts);
     YT_VERIFY(jobRootVolumeId);
     auto& jobRootVolume = GetOrCrash(spec->Volumes, *jobRootVolumeId);
-    enrichRootVolumeLayers(jobRootVolume, /*isSidecar*/ false);
+    enrichFromDockerImage(jobRootVolume, /*isSidecar*/ false);
     volumesWasEnriched.insert(*jobRootVolumeId);
 
     for (auto& [_, sidecar] : spec->Sidecars) {
@@ -612,7 +639,7 @@ void EnrichLayers(
         }
 
         auto& sidecarRootVolume = GetOrCrash(spec->Volumes, *sidecarRootVolumeId);
-        enrichRootVolumeLayers(sidecarRootVolume, /*isSidecar*/ true);
+        enrichFromDockerImage(sidecarRootVolume, /*isSidecar*/ true);
         volumesWasEnriched.insert(*sidecarRootVolumeId);
     }
 }
@@ -701,6 +728,69 @@ void ValidateProvidedVolumeMountsSpec(TNonNullPtr<TUserJobSpec>& providedUserSpe
     ValidateSharedVolumes(providedUserSpec);
 }
 
+namespace {
+
+void ValidateAndEnrichNbdDiskRequests(TNonNullPtr<TUserJobSpec> spec)
+{
+    for (const auto& [volumeId, volume] : spec->Volumes) {
+        if (!volume->DiskRequest) {
+            continue;
+        }
+
+        auto nbdDiskRequest = volume->DiskRequest->TryGetConcrete<TNbdDiskRequest>();
+        if (!nbdDiskRequest) {
+            continue;
+        }
+
+        if (nbdDiskRequest->DiskSpace > NExecNode::MaxNbdDiskSize) {
+            THROW_ERROR_EXCEPTION("Option \"disk_space\" exceeds maximum limit for NBD disk")
+                .With("volume_id", volumeId)
+                .With("max_disk_space", NExecNode::MaxNbdDiskSize)
+                .With("disk_space", nbdDiskRequest->DiskSpace);
+        }
+
+        if (!nbdDiskRequest->NbdDisk) {
+            nbdDiskRequest->NbdDisk = New<TNbdDiskConfig>();
+        }
+    }
+}
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
+void ValidateJournalNbdDiskRequests(const TUserJobSpecPtr& spec)
+{
+    for (const auto& [volumeId, volume] : spec->Volumes) {
+        if (!volume->DiskRequest) {
+            continue;
+        }
+
+        auto nbdDiskRequest = volume->DiskRequest->TryGetConcrete<TNbdDiskRequest>();
+        if (!nbdDiskRequest) {
+            continue;
+        }
+
+        if (!nbdDiskRequest->MediumName || !nbdDiskRequest->Account) {
+            THROW_ERROR_EXCEPTION(
+                "Options \"medium_name\" and \"account\" are required in disk request "
+                "when journal NBD is enabled")
+                .With("volume_id", volumeId)
+                .With("medium_name", nbdDiskRequest->MediumName)
+                .With("account", nbdDiskRequest->Account);
+        }
+
+        if (nbdDiskRequest->DiskSpace < NExecNode::MinNbdDiskSize) {
+            THROW_ERROR_EXCEPTION("Option \"disk_space\" is too small for NBD disk")
+                .With("volume_id", volumeId)
+                .With("min_disk_space", NExecNode::MinNbdDiskSize)
+                .With("disk_space", nbdDiskRequest->DiskSpace);
+        }
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void ValidateAndEnrichVolumeSpec(TNonNullPtr<TUserJobSpec> spec)
 {
     if (!spec->DeprecatedTmpfsVolumes.empty() && !spec->Volumes.empty()) {
@@ -784,12 +874,6 @@ void ValidateAndEnrichVolumeSpec(TNonNullPtr<TUserJobSpec> spec)
         for (const auto& volumeMount : sidecar->SidecarVolumeMounts) {
             if (volumeMount->MountPath == "/") {
                 sidecarRootVolume = volumeMount->VolumeId;
-                auto& volume = spec->Volumes[volumeMount->VolumeId];
-                if (!volume->DiskRequest) {
-                    THROW_ERROR_EXCEPTION("Sidecar root volume must have \"disk_request\"")
-                        .With("volume_id", volumeMount->VolumeId)
-                        .With("volume", volume);
-                }
                 break;
             }
         }
@@ -851,36 +935,7 @@ void ValidateAndEnrichVolumeSpec(TNonNullPtr<TUserJobSpec> spec)
         spec->Volumes[std::move(nameForNewVolume)] = std::move(newVolume);
     }
 
-    i64 totalTmpfsSize = 0;
-    for (const auto& [_, volume] : spec->Volumes) {
-        if (!IsDiskRequestTmpfs(volume->DiskRequest)) {
-            continue;
-        }
-
-        totalTmpfsSize += (*volume->DiskRequest)->DiskSpace;
-    }
-
-    // Memory reserve should be greater than or equal to tmpfs_size (see YT-5518 for more details).
-    if (totalTmpfsSize > spec->MemoryLimit) {
-        THROW_ERROR_EXCEPTION("Total size of tmpfs volumes must be less than or equal to memory limit")
-            .With("tmpfs_size", totalTmpfsSize)
-            .With("memory_limit", spec->MemoryLimit);
-    }
-
-    if (spec->MemoryReserveFactor &&
-        (*spec->MemoryReserveFactor == 1.0 || !spec->IgnoreMemoryReserveFactorLessThanOne))
-    {
-        spec->UserJobMemoryDigestLowerBound = spec->UserJobMemoryDigestDefaultValue = *spec->MemoryReserveFactor;
-    }
-
-    auto memoryDigestLowerLimit = static_cast<double>(totalTmpfsSize) / spec->MemoryLimit;
-    spec->UserJobMemoryDigestDefaultValue = std::min(
-        1.0,
-        std::max(spec->UserJobMemoryDigestDefaultValue, memoryDigestLowerLimit));
-    spec->UserJobMemoryDigestLowerBound = std::min(
-        1.0,
-        std::max(spec->UserJobMemoryDigestLowerBound, memoryDigestLowerLimit));
-    spec->UserJobMemoryDigestDefaultValue = std::max(spec->UserJobMemoryDigestLowerBound, spec->UserJobMemoryDigestDefaultValue);
+    NControllers::ValidateUserJobTmpfsSize(*spec);
 
     if (!spec->DiskSpaceLimit && spec->InodeLimit) {
         THROW_ERROR_EXCEPTION("Option \"inode_limit\" can be specified only with \"disk_space_limit\"");
@@ -936,7 +991,8 @@ void ValidateAndEnrichVolumeSpec(TNonNullPtr<TUserJobSpec> spec)
         }
     }
 
-    THashSet<std::string> allVolumesMediums;
+    THashSet<std::optional<std::string>> allVolumesMediums;
+    THashSet<std::string> allVolumesAccounts;
     bool hasNonRootNbdVolume = false;
     auto rootVolumeIds = [&] () -> THashSet<std::string_view> {
         THashSet<std::string_view> result;
@@ -959,8 +1015,9 @@ void ValidateAndEnrichVolumeSpec(TNonNullPtr<TUserJobSpec> spec)
         }
 
         if (const auto& diskRequest = volume->DiskRequest->TryGetConcrete<NScheduler::TDiskRequestConfig>()) {
-            if (diskRequest->MediumName) {
-                allVolumesMediums.insert(*diskRequest->MediumName);
+            allVolumesMediums.insert(diskRequest->MediumName);
+            if (diskRequest->Account) {
+                allVolumesAccounts.insert(*diskRequest->Account);
             }
         }
 
@@ -978,9 +1035,10 @@ void ValidateAndEnrichVolumeSpec(TNonNullPtr<TUserJobSpec> spec)
     }
 
     int tmpfsVolumeIndex = 0;
+    THashSet<std::string_view> indexedTmpfsVolumeIds;
     for (const auto& jobVolumeMount : spec->JobVolumeMounts) {
         auto& volume = GetOrCrash(spec->Volumes, jobVolumeMount->VolumeId);
-        if (!IsDiskRequestTmpfs(volume->DiskRequest)) {
+        if (!IsDiskRequestTmpfs(volume->DiskRequest) || !indexedTmpfsVolumeIds.insert(jobVolumeMount->VolumeId).second) {
             continue;
         }
         // COMPAT (krasovav)
@@ -998,7 +1056,7 @@ void ValidateAndEnrichVolumeSpec(TNonNullPtr<TUserJobSpec> spec)
         const auto& sidecar = GetOrCrash(spec->Sidecars, sidecarName);
         for (const auto& volumeMount : sidecar->SidecarVolumeMounts) {
             auto& volume = GetOrCrash(spec->Volumes, volumeMount->VolumeId);
-            if (!IsDiskRequestTmpfs(volume->DiskRequest) || volume->DiskRequest->GetConcrete<TTmpfsStorageRequest>()->TmpfsIndex) {
+            if (!IsDiskRequestTmpfs(volume->DiskRequest) || !indexedTmpfsVolumeIds.insert(volumeMount->VolumeId).second) {
                 continue;
             }
             // COMPAT (krasovav)
@@ -1022,6 +1080,11 @@ void ValidateAndEnrichVolumeSpec(TNonNullPtr<TUserJobSpec> spec)
             .With("volumes", spec->Volumes);
     }
 
+    if (allVolumesAccounts.size() > 1) {
+        THROW_ERROR_EXCEPTION("Disk requests with two or more different accounts are not currently supported")
+            .With("volumes", spec->Volumes);
+    }
+
     if (hasNonRootNbdVolume) {
         THROW_ERROR_EXCEPTION("Non-root NBD are not currently supported")
             .With("volumes", spec->Volumes);
@@ -1038,8 +1101,16 @@ void ValidateAndEnrichVolumeSpec(
     TNonNullPtr<NScheduler::TUserJobSpec> providedSpec)
 {
     ValidateProvidedVolumeMountsSpec(providedSpec);
+
+    // DockerImageEnvironment is derived from the docker image config during enrichment;
+    // user-supplied entries would bypass environment name validation and, once
+    // present, survive the emplace below and override the image values.
+    if (!providedSpec->DockerImageEnvironment.empty()) {
+        THROW_ERROR_EXCEPTION("Option \"docker_image_environment\" is not allowed in the spec: it is derived from the docker image config");
+    }
     ValidateAndEnrichVolumeSpec(spec);
-    EnrichLayers(config, operationSpec, host, spec);
+    ValidateAndEnrichNbdDiskRequests(spec);
+    EnrichFromDockerImage(config, operationSpec, host, spec);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1047,11 +1118,15 @@ void ValidateAndEnrichVolumeSpec(
 void BuildVolumeSpec(
     NControllerAgent::NProto::TVolume* volumeProto,
     const NScheduler::TVolume& volume,
-    const THashMap<TStringBuf, const NControllerAgent::TUserFile*>& layerPathToUserFile)
+    const THashMap<TStringBuf, const NControllerAgent::TUserFile*>& layerPathToUserFile,
+    const NControllers::TJournalNbdSpec* journalNbdSpec)
 {
     if (volume.DiskRequest) {
         if (auto nbdDiskRequest = volume.DiskRequest->TryGetConcrete<TNbdDiskRequest>()) {
-            BuildNbdDiskRequestSpec(volumeProto->mutable_nbd_disk_request(), *nbdDiskRequest);
+            BuildNbdDiskRequestSpec(
+                volumeProto->mutable_nbd_disk_request(),
+                *nbdDiskRequest,
+                journalNbdSpec);
         } else if (auto localDiskRequest = volume.DiskRequest->TryGetConcrete<TLocalDiskRequest>()) {
             BuildLocalDiskRequestSpec(volumeProto->mutable_local_disk_request(), *localDiskRequest);
         } else if (auto tmpfsDiskRequest = volume.DiskRequest->TryGetConcrete<TTmpfsStorageRequest>()) {
@@ -1062,6 +1137,7 @@ void BuildVolumeSpec(
     }
 
     volumeProto->set_allow_reusing(volume.AllowReusing);
+    volumeProto->set_enable_node_layers(volume.EnableNodeLayers);
     for (const auto& layer : volume.Layers) {
         BuildFileSpec(
             volumeProto->add_layers(),
@@ -1101,12 +1177,22 @@ void BuildChunkNbdDiskSpec(
 
 void BuildNbdDiskRequestSpec(
     NScheduler::NProto::TNbdDiskRequest* protoDiskRequestConfig,
-    const TNbdDiskRequest& diskRequestConfig)
+    const TNbdDiskRequest& diskRequestConfig,
+    const NControllers::TJournalNbdSpec* journalNbdSpec)
 {
     BuildCommonDiskRequestSpec(
         protoDiskRequestConfig->mutable_disk_request(),
         static_cast<const TDiskRequestConfig&>(diskRequestConfig));
-    BuildChunkNbdDiskSpec(protoDiskRequestConfig->mutable_chunk_nbd(), *diskRequestConfig.NbdDisk);
+
+    if (journalNbdSpec) {
+        auto* protoJournalDisk = protoDiskRequestConfig->mutable_journal_nbd();
+        ToProto(protoJournalDisk->mutable_config(), journalNbdSpec->Config);
+        protoJournalDisk->set_device_size(journalNbdSpec->DeviceSize);
+        protoJournalDisk->set_block_size(journalNbdSpec->BlockSize);
+        protoJournalDisk->set_account(journalNbdSpec->Account);
+    } else {
+        BuildChunkNbdDiskSpec(protoDiskRequestConfig->mutable_chunk_nbd(), *diskRequestConfig.NbdDisk);
+    }
 }
 
 void BuildLocalDiskRequestSpec(
@@ -1132,6 +1218,10 @@ void BuildCommonDiskRequestSpec(
 
     if (diskRequestConfig.MediumIndex) {
         protoDiskRequestConfig->set_medium_index(*diskRequestConfig.MediumIndex);
+    }
+
+    if (diskRequestConfig.MediumName) {
+        protoDiskRequestConfig->set_medium_name(*diskRequestConfig.MediumName);
     }
 }
 

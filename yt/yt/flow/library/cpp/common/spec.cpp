@@ -1,25 +1,37 @@
 #include "spec.h"
 #include "buffer_warmup.h"
+#include "process_function_graph.h"
 #include "registry.h"
 #include "schema.h"
 #include "state.h"
 #include "state_cache.h"
+#include "timestamp_filter.h"
+#include "timestamp_statistics.h"
+#include "trigger_condition.h"
 #include "yt_path_option.h"
 
 #include <yt/yt/flow/library/cpp/misc/load_throughput_throttler.h>
 #include <yt/yt/flow/library/cpp/misc/retryable_client_spec.h>
+#include <yt/yt/flow/library/cpp/source_read_delay/estimator.h>
 
 #include <yt/yt/client/table_client/logical_type.h>
 #include <yt/yt/client/table_client/schema.h>
 
 #include <yt/yt/core/concurrency/config.h>
 #include <yt/yt/core/misc/configurable_singleton_def.h>
+#include <yt/yt/core/misc/topological_ordering.h>
 #include <yt/yt/core/rpc/config.h>
+#include <yt/yt/core/yson/consumer.h>
+
 #include <yt/yt/core/ytree/ephemeral_node_factory.h>
 
 #include <library/cpp/iterator/concatenate.h>
 
+#include <util/generic/bitops.h>
+
+#include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace NYT::NFlow {
 
@@ -28,7 +40,36 @@ using namespace NTableClient;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-namespace {
+void TVersionedDynamicPipelineSpec::Register(TRegistrar registrar)
+{
+    registrar.Parameter("patches", &TThis::Patches)
+        .Default();
+}
+
+const TDynamicPipelineSpecPtr& TVersionedDynamicPipelineSpec::GetBaseSpec() const
+{
+    return Value_;
+}
+
+bool TVersionedDynamicPipelineSpec::TrySetValue(TDynamicPipelineSpecPtr spec, const IVersionProviderPtr& versionProvider)
+{
+    std::lock_guard guard(EffectiveSpecMutex_);
+    if (AreNodesEqual(ConvertToNode(Value_), ConvertToNode(spec))) {
+        return false;
+    }
+    Bump(versionProvider);
+    Value_ = std::move(spec);
+    EffectiveSpec_ = nullptr;
+    return true;
+}
+
+void TVersionedDynamicPipelineSpec::SetEffectiveSpec(TDynamicPipelineSpecPtr spec)
+{
+    std::lock_guard guard(EffectiveSpecMutex_);
+    EffectiveSpec_ = std::move(spec);
+}
+
+////////////////////////////////////////////////////////////////////////////////
 
 void ValidateUserDefinedEntityId(TStringBuf entityKind, TStringBuf id)
 {
@@ -42,6 +83,11 @@ void ValidateUserDefinedEntityId(TStringBuf entityKind, TStringBuf id)
         id,
         "[0-9A-Za-z_-]+");
 }
+
+namespace {
+
+constexpr TStringBuf SimpleExternalStateManagerClassName =
+    "NYT::NFlow::TSimpleExternalStateManager";
 
 template <class TMap>
 void ValidateDeclarationIds(TStringBuf entityKind, const TMap& declarations)
@@ -67,6 +113,13 @@ void ValidatePipelineDeclarationIds(const TPipelineSpec* spec)
     for (const auto& [_, resourceSpec] : spec->Resources) {
         ValidateDeclarationIds("file provider", resourceSpec->FileProviders);
     }
+}
+
+TDynamicThrottlerSpecPtr CreateDefaultFailedMessagesThrottlerSpec()
+{
+    auto throttler = New<TDynamicThrottlerSpec>();
+    throttler->Limit = 100.0 / 60.0;
+    return throttler;
 }
 
 void ValidateThrottlerIds(const TDynamicPipelineSpec* spec)
@@ -241,31 +294,45 @@ void TSinkSpec::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TTimerSpec::Register(TRegistrar registrar)
+void TTimerCondition::Register(TRegistrar registrar)
 {
     registrar.Parameter("time_type", &TThis::TimeType)
         .Default(ETimeType::EventTime);
+    registrar.Parameter("delay", &TThis::Delay)
+        .Default(TDuration::Zero());
     registrar.Parameter("streams", &TThis::Streams)
         .Default();
     registrar.Parameter("streams_with_delays", &TThis::StreamsWithDelays)
         .Default();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TTimerSpec::Register(TRegistrar registrar)
+{
     registrar.Parameter("deduplicate_equal_timestamps", &TThis::DeduplicateEqualTimestamps)
         .Default(true);
+    registrar.Parameter("swift", &TThis::Swift)
+        .Default(false);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 
 void TKeyVisitorStreamSpec::Register(TRegistrar registrar)
 {
+    registrar.Parameter("time_filter", &TThis::TimeFilter)
+        .Default();
     registrar.Parameter("names", &TThis::Names)
         .Default();
     registrar.Parameter("external_names", &TThis::ExternalNames)
+        .Default();
+    registrar.Parameter("weak_external_names", &TThis::WeakExternalNames)
         .Default();
     registrar.Parameter("upstream_streams", &TThis::UpstreamStreams)
         .Default();
     registrar.Parameter("bucket_count", &TThis::BucketCount)
         .GreaterThanOrEqual(1)
-        .Default(8);
+        .Default(16);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -331,15 +398,34 @@ void TInputOrderingSpec::Register(TRegistrar registrar)
         .Default(ETimeType::EventTime);
     registrar.Parameter("stream_delays", &TThis::StreamDelays)
         .Default();
+    registrar.Parameter("stream_priorities", &TThis::StreamPriorities)
+        .Default();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TExternalStateTimestampSpec::Register(TRegistrar registrar)
+{
+    registrar.Parameter("column", &TThis::Column)
+        .CheckThat([] (const std::string& column) {
+            THROW_ERROR_EXCEPTION_IF(column.empty(), "State timestamp column must not be empty");
+        });
+    registrar.Parameter("format", &TThis::Format)
+        .Default(ETimestampFormat::Seconds)
+        .CheckThat([] (ETimestampFormat format) {
+            GetTimestampUnitsPerSecond(format);
+        });
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 
 void TExternalStateManagerSpec::Register(TRegistrar registrar)
 {
+    registrar.Parameter("timestamp", &TThis::Timestamp)
+        .Default();
     registrar.Parameter("external_state_manager_class_name", &TThis::ExternalStateManagerClassName)
         .Alias("class_name")
-        .Default("NYT::NFlow::TSimpleExternalStateManager");
+        .Default(std::string(SimpleExternalStateManagerClassName));
     registrar.Parameter("auto_preload", &TThis::AutoPreload)
         .Default(true);
     registrar.Parameter("parameters", &TThis::Parameters)
@@ -358,6 +444,8 @@ void TDynamicExternalStateManagerSpec::Register(TRegistrar registrar)
 
 void TExternalStateJoinerSpec::Register(TRegistrar registrar)
 {
+    registrar.Parameter("timestamp", &TThis::Timestamp)
+        .Default();
     registrar.Parameter("external_state_joiner_class_name", &TThis::ExternalStateJoinerClassName)
         .Alias("class_name")
         .Default("NYT::NFlow::TSimpleExternalStateJoiner");
@@ -413,9 +501,64 @@ void TDynamicStateJoinerSpec::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TKeyCountPartitioningSpec::Register(TRegistrar registrar)
+{
+    registrar.Parameter("enable", &TThis::Enable)
+        .Default(false);
+    registrar.Parameter("max_keys_per_partition", &TThis::MaxKeysPerPartition)
+        .Default(1)
+        .GreaterThan(0);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+bool TComputationSpec::UsesRangePartitioning() const
+{
+    return SourceStreams.empty() && (!InputStreamIds.empty() || !KeyVisitorStreams.empty());
+}
+
+void TComputationSpec::ValidateRangePartitioning() const
+{
+    if (!UsesRangePartitioning()) {
+        return;
+    }
+
+    if (GroupBySchema->GetColumnCount() < 1) {
+        THROW_ERROR_EXCEPTION("Range-partitioned computation should have non-empty group-by schema");
+    }
+    const auto& firstColumn = GroupBySchema->Columns()[0];
+    if (!ExperimentalEnableNonUintKey.value_or(ExperimentalEnableNonUintKeyDefault)) {
+        const auto requiredType = SimpleLogicalType(ESimpleLogicalValueType::Uint64);
+        if (*firstColumn.LogicalType() != *requiredType) {
+            THROW_ERROR_EXCEPTION("First column in GroupBySchema is expected to have type %Qv but it has %Qv",
+                *requiredType,
+                *firstColumn.LogicalType());
+        }
+    }
+    if (const auto& expression = firstColumn.Expression()) {
+        static const THashSet<std::string> forbiddenTokens = {
+            "bigb_hash",
+            "%",
+        };
+        for (const auto& token : forbiddenTokens) {
+            if (expression->find(token) != std::string::npos) {
+                THROW_ERROR_EXCEPTION("%Qv is not allowed for usage in expression of the first column", token);
+            }
+        }
+    }
+}
+
+bool TComputationSpec::AllowsFrontierDeduplicationOfOutputs() const
+{
+    return !DisableFrontierDeduplication && TRegistry::Get()->EmitsOriginOrderedOutput(ComputationClassName);
+}
+
 void TComputationSpec::Register(TRegistrar registrar)
 {
     registrar.Parameter("computation_class_name", &TThis::ComputationClassName);
+
+    registrar.Parameter("process_function_graph", &TThis::ProcessFunctionGraph)
+        .Default();
 
     registrar.Parameter("processing_function", &TThis::ProcessingFunction)
         .Default();
@@ -436,6 +579,9 @@ void TComputationSpec::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("output_stream_ids", &TThis::OutputStreamIds)
         .Default();
+    registrar.Parameter("max_local_message_byte_size", &TThis::MaxLocalMessageByteSize)
+        .Optional()
+        .InRange(NTableClient::MaxStringValueLength, NTableClient::MaxRowWeightLimit);
 
     registrar.Parameter("streams_dependency", &TThis::StreamsDependency)
         .Default();
@@ -490,13 +636,29 @@ void TComputationSpec::Register(TRegistrar registrar)
 
     registrar.Parameter("use_compact_input_messages", &TThis::UseCompactInputMessages)
         .Default();
+    registrar.Parameter("disable_frontier_deduplication", &TThis::DisableFrontierDeduplication)
+        .Default(true);
+    registrar.Parameter("input_deduplication", &TThis::InputDeduplication)
+        .Default(EInputDeduplication::InputMessages);
+
+    registrar.Parameter("timer_store_backend", &TThis::TimerStoreBackend)
+        .Default(TComputationSpec::DefaultTimerStoreBackend);
+    registrar.Parameter("timer_page_size", &TThis::TimerPageSize)
+        .Default(NYTree::TSize(TComputationSpec::DefaultTimerPageSize))
+        .GreaterThanOrEqual(NYTree::TSize(TComputationSpec::MinTimerPageSize));
 
     registrar.Postprocessor([] (TThis* computationSpec) {
-        // All validations are placed in ValidatePipelineSpec().
-
         if (!computationSpec->SourceStreams.empty() && !computationSpec->WatermarkStrategy->WatermarkGenerator) {
             computationSpec->WatermarkStrategy->WatermarkGenerator = New<TWatermarkGeneratorSpec>();
         }
+
+        // Dependencies and timers of a graph are generated by ResolveProcessFunctionGraphs().
+        if (computationSpec->ProcessFunctionGraph) {
+            ValidateProcessFunctionGraphAuthoringSpec(computationSpec);
+            return;
+        }
+
+        // All other validations are placed in ValidatePipelineSpec().
 
         for (const auto& timerStreamId : GetKeys(computationSpec->TimerStreams)) {
             if (!computationSpec->StreamsDependency.contains(timerStreamId)) {
@@ -536,6 +698,30 @@ void TComputationSpec::Register(TRegistrar registrar)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+std::vector<TStreamId> BuildTopologicalStreamOrder(const TComputationSpec& spec)
+{
+    TIncrementalTopologicalOrdering<TStreamId> graph;
+    for (const auto& streamId : spec.InputStreamIds) {
+        graph.AddVertex(streamId);
+    }
+    for (const auto& [streamId, _] : spec.SourceStreams) {
+        graph.AddVertex(streamId);
+    }
+    for (const auto& [streamId, _] : spec.KeyVisitorStreams) {
+        graph.AddVertex(streamId);
+    }
+    for (const auto& [streamId, parentStreams] : spec.StreamsDependency) {
+        for (const auto& parentStreamId : parentStreams) {
+            if (streamId == parentStreamId && spec.TimerStreams.contains(streamId) && spec.AllowTimerSelfDependency) {
+                continue;
+            }
+            graph.AddEdge(parentStreamId, streamId);
+        }
+        graph.AddVertex(streamId);
+    }
+    return graph.GetOrdering();
+}
 
 THashSet<TStreamId> ComputeAllowedInputStreams(
     const THashSet<TStreamId>& allowedOutputStreams,
@@ -580,6 +766,11 @@ THashSet<TStreamId> ComputeKeyVisitorUpstreamStreams(
 
 ////////////////////////////////////////////////////////////////////////////////
 
+bool ResolveTimerEventOrdering(const TComputationSpecPtr& spec)
+{
+    return spec->WatermarkStrategy->WatermarkPercentile->Value < PreciseWatermarkPercentile;
+}
+
 bool ResolveUseCompactInputMessages(const TComputationSpecPtr& spec)
 {
     if (spec->UseCompactInputMessages) {
@@ -592,8 +783,35 @@ bool ResolveUseCompactInputMessages(const TComputationSpecPtr& spec)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+////////////////////////////////////////////////////////////////////////////////
+
+std::pair<i64, i64> TDynamicPartitioningSpec::GetPartitionCountBounds() const
+{
+    const int minimum = MinPartitionCount.value_or(DefaultMinPartitionCount);
+    const int maximum = MaxPartitionCount.value_or(DefaultMaxPartitionCount);
+    if (minimum <= maximum) {
+        return {minimum, maximum};
+    }
+    // An explicit bound takes precedence over the opposite default.
+    return MinPartitionCount ? std::pair{minimum, minimum} : std::pair{maximum, maximum};
+}
+
 void TPartitioningSpec::Register(TRegistrar registrar)
 {
+    registrar.Parameter("key_count_partitioning", &TThis::KeyCountPartitioning)
+        .DefaultNew();
+}
+
+void TDynamicPartitioningSpec::Register(TRegistrar registrar)
+{
+    registrar.Parameter("key_count_partitioning", &TThis::KeyCountPartitioning)
+        .DefaultNew();
+    registrar.Parameter("throughput_warmup_period", &TThis::ThroughputWarmupPeriod)
+        .Default()
+        .GreaterThan(TDuration::Zero());
+    registrar.Parameter("throughput_max_exploration_factor", &TThis::ThroughputMaxExplorationFactor)
+        .Default(8)
+        .GreaterThanOrEqual(1.0);
     registrar.Parameter("desired_partition_count", &TThis::DesiredPartitionCount)
         .Default();
     registrar.Parameter("min_partition_count", &TThis::MinPartitionCount)
@@ -602,6 +820,9 @@ void TPartitioningSpec::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("sink_channel_multiplier", &TThis::SinkChannelMultiplier)
         .Default();
+    registrar.Parameter("resource_balancing_partitions_per_worker", &TThis::ResourceBalancingPartitionsPerWorker)
+        .Default()
+        .GreaterThanOrEqual(0);
     registrar.Parameter("desired_average_partition_cpu_load", &TThis::DesiredAveragePartitionCpuLoad)
         .Default();
     registrar.Parameter("desired_average_partition_memory_used", &TThis::DesiredAveragePartitionMemoryUsed)
@@ -670,26 +891,31 @@ void TResourceSpec::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TFailureHandlerSpec::Register(TRegistrar registrar)
+{
+    registrar.Parameter("enabled", &TThis::Enabled)
+        .Default(false);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TPipelineSpec::Register(TRegistrar registrar)
 {
     // Keep unrecognized fields so they survive the round-trip through the struct;
     // they are surfaced as warnings by ValidateSpecs instead of being silently dropped.
     registrar.UnrecognizedStrategy(EUnrecognizedStrategy::KeepRecursive);
 
-    registrar.Parameter("validate_binary_version", &TThis::ValidateBinaryVersion)
-        .Default(false);
-    registrar.Parameter("binary_version", &TThis::BinaryVersion)
-        .Default();
-    registrar.Parameter("validate_binary_checksum", &TThis::ValidateBinaryChecksum)
-        .Default(false);
-    registrar.Parameter("binary_checksum", &TThis::BinaryChecksum)
-        .Default();
     registrar.Parameter("computations", &TThis::Computations)
         .Default();
     registrar.Parameter("resources", &TThis::Resources)
         .Default();
     registrar.Parameter("streams", &TThis::Streams)
         .Default();
+    registrar.Parameter("failure_handler", &TThis::FailureHandler)
+        .DefaultNew();
+    registrar.Parameter("experimental_progress_mode", &TThis::ExperimentalProgressMode)
+        .Default(EProgressMode::Traverse)
+        .DontSerializeDefault();
 
     registrar.Postprocessor([] (TThis* spec) {
         ValidatePipelineDeclarationIds(spec);
@@ -703,6 +929,8 @@ void TExtendedComputationSpec::Register(TRegistrar registrar)
     registrar.Parameter("all_stream_ids", &TThis::AllStreamIds)
         .Default();
     registrar.Parameter("subscribers_new", &TThis::Subscribers)
+        .Default();
+    registrar.Parameter("frontier_deduplication_input_stream_ids", &TThis::FrontierDeduplicationInputStreamIds)
         .Default();
 }
 
@@ -727,10 +955,26 @@ TExtendedPipelineSpecPtr BuildExtendedPipelineSpec(const TPipelineSpecPtr& spec)
         }
     }
 
+    // A frontier is exact only on direct edges from producers that distribute and replay the outputs of
+    // each source in message id order; anything else, swift maps included, falls back to input_messages.
+    THashMap<TStreamId, bool> frontierEligibleStreams;
+    for (const auto& [computationId, computationSpec] : spec->Computations) {
+        const bool eligible = computationSpec->AllowsFrontierDeduplicationOfOutputs();
+        for (const auto& streamId : computationSpec->OutputStreamIds) {
+            auto it = frontierEligibleStreams.emplace(streamId, eligible).first;
+            it->second = it->second && eligible;
+        }
+    }
+
     for (const auto& [computationId, computationSpec] : spec->Computations) {
         auto extendedComputationSpec = New<TExtendedComputationSpec>();
         for (const auto& streamId : computationSpec->InputStreamIds) {
             extendedComputationSpec->AllStreamIds.insert(streamId);
+            if (computationSpec->InputDeduplication != EInputDeduplication::InputMessages &&
+                GetOrDefault(frontierEligibleStreams, streamId, false))
+            {
+                extendedComputationSpec->FrontierDeduplicationInputStreamIds.insert(streamId);
+            }
         }
 
         for (const auto& streamId : computationSpec->OutputStreamIds) {
@@ -782,7 +1026,7 @@ void TDynamicSinkSpec::Register(TRegistrar registrar)
 void TDynamicStateFormatSpec::Register(TRegistrar registrar)
 {
     registrar.Parameter("compress", &TThis::Compress)
-        .Default(false);
+        .Default(true);
     registrar.Parameter("recode_probability", &TThis::RecodeProbability)
         .Default(0.1);
 }
@@ -792,11 +1036,17 @@ void TDynamicStateFormatSpec::Register(TRegistrar registrar)
 void TDynamicTableRequestSpec::Register(TRegistrar registrar)
 {
     registrar.Parameter("select_min_limit", &TThis::SelectMinLimit)
-        .Default(NYTree::TSize::FromString("10"));
+        .Default(NYTree::TSize::FromString("10"))
+        .GreaterThan(NYTree::TSize(0));
     registrar.Parameter("select_limit_multiplier", &TThis::SelectLimitMultiplier)
-        .Default(5);
+        .Default(5)
+        .GreaterThan(0);
     registrar.Parameter("select_max_limit", &TThis::SelectMaxLimit)
-        .Default(NYTree::TSize::FromString("10K"));
+        .Default(NYTree::TSize::FromString("10K"))
+        .GreaterThan(NYTree::TSize(0));
+    registrar.Parameter("select_max_data_weight", &TThis::SelectMaxDataWeight)
+        .Default(NYTree::TSize::FromString("128M"))
+        .GreaterThan(NYTree::TSize(0));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -819,8 +1069,15 @@ void TDynamicStateManagerSpec::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TDynamicInputStoreSpec::Register(TRegistrar /*registrar*/)
-{ }
+void TDynamicInputStoreSpec::Register(TRegistrar registrar)
+{
+    registrar.Parameter("table_request", &TThis::TableRequest)
+        .DefaultNew();
+    registrar.Parameter("state_codec", &TThis::StateCodec)
+        .Default(NCompression::ECodec::Zstd_1);
+    registrar.Parameter("retired_frontier_deduplication_delay", &TThis::RetiredFrontierDeduplicationDelay)
+        .Default(TDuration::Hours(1));
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -828,6 +1085,13 @@ void TDynamicTimerStoreSpec::Register(TRegistrar registrar)
 {
     registrar.Parameter("table_request", &TThis::TableRequest)
         .DefaultNew();
+
+    registrar.Parameter("timer_write_multiplier", &TThis::TimerWriteMultiplier)
+        .Default(2.0)
+        .CheckThat([] (double value) {
+            THROW_ERROR_EXCEPTION_IF(!std::isfinite(value) || value < 1.0,
+                "Timer write multiplier must be finite and at least one");
+        });
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -869,10 +1133,59 @@ void TDynamicRetryableRequestSpec::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TDynamicKeyCountPartitioningSpec::Register(TRegistrar registrar)
+{
+    registrar.Parameter("key_retention_period", &TThis::KeyRetentionPeriod)
+        .Default(TDuration::Days(1))
+        .GreaterThan(TDuration::Zero());
+    registrar.Parameter("rebalance_period", &TThis::RebalancePeriod)
+        .Default(TDuration::Hours(3))
+        .GreaterThan(TDuration::Zero());
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TDynamicAsyncProcessorSpec::Register(TRegistrar registrar)
+{
+    registrar.Parameter("max_running_tasks", &TThis::MaxRunningTasks)
+        .Default(NYTree::TSize(100))
+        .GreaterThan(NYTree::TSize(0));
+    registrar.Parameter("max_ready_byte_size", &TThis::MaxReadyByteSize)
+        .Default(NYTree::TSize(64_MB))
+        .GreaterThan(NYTree::TSize(0));
+    registrar.Parameter("timeout", &TThis::Timeout)
+        .Default()
+        .GreaterThan(TDuration::Zero());
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+THashMap<std::string, std::string> TDynamicComputationSpec::GetThrottlerQuotaClasses() const
+{
+    THashMap<std::string, std::string> result;
+    auto add = [&] (
+        const std::optional<TThrottlerId>& throttlerId,
+        const std::optional<TQuotaClassId>& quotaClassId) {
+        if (throttlerId && quotaClassId) {
+            result[throttlerId->Underlying()] = quotaClassId->Underlying();
+        }
+    };
+    add(InputRowsThrottlerId, InputRowsThrottlerClassId);
+    add(InputBytesThrottlerId, InputBytesThrottlerClassId);
+    return result;
+}
+
 void TDynamicComputationSpec::Register(TRegistrar registrar)
 {
+    registrar.Parameter("source_read_delay_estimator", &TThis::SourceReadDelayEstimator)
+        .DefaultNew();
+
     registrar.Parameter("draining", &TThis::Draining)
         .Default(false);
+
+    registrar.Parameter("drained_batch_period", &TThis::DrainedBatchPeriod)
+        .Default(TDuration::Seconds(15))
+        .GreaterThanOrEqual(TDuration::MilliSeconds(1));
 
     registrar.Parameter("empty_batch_backoff", &TThis::EmptyBatchBackoff)
         .Default(TDuration::MilliSeconds(250));
@@ -909,6 +1222,9 @@ void TDynamicComputationSpec::Register(TRegistrar registrar)
     registrar.Parameter("state_joiners", &TThis::StateJoiners)
         .Default();
 
+    registrar.Parameter("async_processors", &TThis::AsyncProcessors)
+        .Default();
+
     registrar.Parameter("state_manager", &TThis::StateManager)
         .DefaultNew();
     registrar.Parameter("input_store", &TThis::InputStore)
@@ -924,12 +1240,13 @@ void TDynamicComputationSpec::Register(TRegistrar registrar)
     registrar.Parameter("timer_store_byte_size_limit", &TThis::TimerStoreByteSizeLimit)
         .Default(NYTree::TSize(100_MB));
 
-    registrar.Parameter("output_store_count_limit", &TThis::OutputStoreCountLimit)
-        .Default(NYTree::TSize::FromString("1G"));
-    registrar.Parameter("output_store_byte_size_limit", &TThis::OutputStoreByteSizeLimit)
-        .Default(NYTree::TSize(100_GB));
-
     registrar.Parameter("blocked_time_window", &TThis::BlockedTimeWindow)
+        .Default(TDuration::Minutes(10));
+
+    registrar.Parameter("stale_input_boost_age", &TThis::StaleInputBoostAge)
+        .Default(TDuration::Hours(2));
+
+    registrar.Parameter("input_stream_limit_idle_timeout", &TThis::InputStreamLimitIdleTimeout)
         .Default(TDuration::Minutes(10));
 
     registrar.Parameter("input_rows_throttler_id", &TThis::InputRowsThrottlerId)
@@ -1006,10 +1323,36 @@ void TDynamicThrottlerClassSpec::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TAdaptiveThrottlerConfig::Register(TRegistrar registrar)
+{
+    registrar.Parameter("acceptable_lag", &TThis::AcceptableLag)
+        .Default(TDuration::Minutes(2))
+        .GreaterThan(TDuration::Zero());
+    registrar.Parameter("doubling_boost", &TThis::DoublingBoost)
+        .Default(0.3)
+        .InRange(0.0, 1.0);
+    registrar.Parameter("heartbeat_period", &TThis::HeartbeatPeriod)
+        .Default(TDuration::Seconds(10))
+        .GreaterThan(TDuration::Zero());
+    registrar.Parameter("rate_lease_timeout", &TThis::RateLeaseTimeout)
+        .Default(TDuration::Seconds(30))
+        .GreaterThan(TDuration::Zero());
+    registrar.Parameter("local_bucket_period", &TThis::LocalBucketPeriod)
+        .Default(TDuration::MilliSeconds(100))
+        .GreaterThan(TDuration::Zero());
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TDynamicThrottlerSpec::Register(TRegistrar registrar)
 {
+    registrar.Parameter("mode", &TThis::Mode)
+        .Default(EThrottlerMode::Prefetching);
+    registrar.Parameter("adaptive", &TThis::Adaptive)
+        .DefaultNew();
     registrar.Parameter("limit", &TThis::Limit)
-        .Default();
+        .Default()
+        .InRange(0.0, std::numeric_limits<double>::max());
     registrar.Parameter("period", &TThis::Period)
         .Default(TDuration::Seconds(10))
         .GreaterThanOrEqual(TDuration::MilliSeconds(1));
@@ -1027,6 +1370,9 @@ void TDynamicThrottlerSpec::Register(TRegistrar registrar)
         });
     registrar.Parameter("rpc_timeout", &TThis::RpcTimeout)
         .Default(TDuration::Seconds(30));
+    registrar.Parameter("throttle_timeout", &TThis::ThrottleTimeout)
+        .Default(TDuration::Minutes(5))
+        .GreaterThan(TDuration::Zero());
     registrar.Parameter("classes", &TThis::Classes)
         .Default();
     registrar.Parameter("max_grant_amount", &TThis::MaxGrantAmount)
@@ -1054,6 +1400,17 @@ void TDynamicThrottlerSpec::Register(TRegistrar registrar)
                 "%Qv requires at least one class in %Qv",
                 "use_class_weights_as_limit",
                 "classes");
+        }
+
+        if (auto limit = spec->GetEffectiveLimit()) {
+            auto period = spec->Mode == EThrottlerMode::Adaptive
+                ? spec->Adaptive->LocalBucketPeriod
+                : spec->Period;
+            THROW_ERROR_EXCEPTION_IF(*limit * period.SecondsFloat() >= std::ldexp(1.0, 63),
+                "Throttler bucket capacity must fit in a signed 64-bit quota amount")
+                .With("mode", spec->Mode)
+                .With("limit", *limit)
+                .With("bucket_period", period);
         }
     });
 }
@@ -1087,8 +1444,10 @@ NConcurrency::TPrefetchingThrottlerConfigPtr TDynamicThrottlerSpec::BuildPrefetc
     if (auto limit = GetEffectiveLimit()) {
         // The limit is already a per-second rate, and |Period| is only the leaky
         // bucket's refill granularity, so it must not divide the rate here.
-        auto maxPrefetch = static_cast<i64>(std::ceil(*limit * RequestPeriod.SecondsFloat()));
-        config->MaxPrefetchAmount = std::max<i64>(maxPrefetch, 1);
+        auto maxPrefetch = std::ceil(*limit * RequestPeriod.SecondsFloat());
+        config->MaxPrefetchAmount = maxPrefetch >= static_cast<double>(std::numeric_limits<i64>::max())
+            ? std::numeric_limits<i64>::max()
+            : std::max<i64>(static_cast<i64>(maxPrefetch), 1);
     } else {
         // Unlimited: no meaningful upper bound; pick a large batch so the
         // prefetcher does not call into the server for every unit.
@@ -1162,15 +1521,15 @@ void TDynamicJobBalancerSpec::Register(TRegistrar registrar)
     registrar.Parameter("balance_weights", &TThis::BalanceWeights)
         .Default({{EBalanceResource::Cpu, 1.0}, {EBalanceResource::Memory, 0.0}});
     registrar.Parameter("balancer_metrics_source", &TThis::BalancerMetricsSource)
-        .Default(EBalancerMetricsSource::Job);
+        .Default(EBalancerMetricsSource::Partition);
     registrar.Parameter("balance_warmup_protection", &TThis::BalanceWarmupProtection)
-        .Default(false);
+        .Default(true);
     registrar.Parameter("balance_warmup_idle_worker_share", &TThis::BalanceWarmupIdleWorkerShare)
         .Default(0.2)
         .GreaterThan(0.0)
         .LessThanOrEqual(1.0);
     registrar.Parameter("worker_coef_mode", &TThis::WorkerCoefMode)
-        .Default(EWorkerCoefMode::Legacy);
+        .Default(EWorkerCoefMode::Probing);
     registrar.Parameter("worker_coef_half_life", &TThis::WorkerCoefHalfLife)
         .Default(TDuration::Hours(24))
         .GreaterThan(TDuration::Zero());
@@ -1182,7 +1541,7 @@ void TDynamicJobBalancerSpec::Register(TRegistrar registrar)
         .GreaterThan(0.);
     registrar.Parameter("worker_coef_max_ratio", &TThis::WorkerCoefMaxRatio)
         .Default(4.)
-        .GreaterThanOrEqual(1.);
+        .InRange(1., 1000.);
     registrar.Parameter("disable_even_load_gate", &TThis::DisableEvenLoadGate)
         .Default();
     registrar.Parameter("async_balancing", &TThis::AsyncBalancing)
@@ -1193,6 +1552,8 @@ void TDynamicJobBalancerSpec::Register(TRegistrar registrar)
         .Default(TDuration::Seconds(1));
     registrar.Parameter("planning_horizon", &TThis::PlanningHorizon)
         .Default(TDuration::Minutes(10));
+    registrar.Parameter("preloading_timeout", &TThis::PreloadingTimeout)
+        .Default(TDuration::Minutes(30));
 
     registrar.Postprocessor([] (TThis* spec) {
         // Handle deprecated UseCpuAwareBalancer field.
@@ -1254,11 +1615,17 @@ void TDynamicJobManagerGroupSpec::Register(TRegistrar registrar)
 
 void TDynamicJobManagerSpec::Register(TRegistrar registrar)
 {
+    registrar.Parameter("partitioning", &TThis::Partitioning)
+        .DefaultNew();
+
     registrar.Parameter("worker_group_override", &TThis::WorkerGroupOverride)
         .Default();
     registrar.Parameter("partition_history_limit", &TThis::PartitionHistoryLimit)
         .Default(4096)
         .GreaterThanOrEqual(0);
+    registrar.Parameter("watermark_history_thinning_factor", &TThis::WatermarkHistoryThinningFactor)
+        .Default(4)
+        .GreaterThanOrEqual(1);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1277,8 +1644,17 @@ void TDynamicBufferStateManagerSpec::TOneSideBufferSpec::Register(TRegistrar reg
     registrar.Parameter("max_duration", &TThis::MaxDuration)
         .GreaterThan(TDuration::Zero())
         .Default(TDuration::Seconds(60));
+    registrar.Parameter("min_duration", &TThis::MinDuration)
+        .Default()
+        .GreaterThan(TDuration::Zero());
+    registrar.Parameter("duration_multiplier", &TThis::DurationMultiplier)
+        .GreaterThan(0.0)
+        .Default(3.0);
     registrar.Parameter("job_overrides", &TThis::JobOverrides)
         .Default();
+    registrar.Postprocessor([] (TThis* spec) {
+        THROW_ERROR_EXCEPTION_IF(!std::isfinite(spec->DurationMultiplier), "Buffer duration multiplier must be finite, got %v", spec->DurationMultiplier);
+    });
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1306,7 +1682,7 @@ void TDynamicBufferStateManagerSpec::Register(TRegistrar registrar)
         .DefaultNew();
 
     registrar.Parameter("enable_v2", &TThis::EnableV2)
-        .Default(false);
+        .Default(true);
     registrar.Parameter("v2_gain_epochs", &TThis::V2GainEpochs)
         .GreaterThan(1.0)
         .Default(2.0);
@@ -1324,6 +1700,8 @@ void TDynamicBufferStateManagerSpec::Register(TRegistrar registrar)
     registrar.Parameter("v2_publish_threshold", &TThis::V2PublishThreshold)
         .InRange(0.0, 1.0)
         .Default(0.25);
+    registrar.Parameter("enable_orchid_diagnostics", &TThis::EnableOrchidDiagnostics)
+        .Default(false);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1380,7 +1758,7 @@ void TDynamicJobTrackerSpec::Register(TRegistrar registrar)
         .DefaultNew();
 
     registrar.Parameter("mark_performance_metrics_steady_after_first_iteration", &TThis::MarkPerformanceMetricsSteadyAfterFirstIteration)
-        .Default(false);
+        .Default(true);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1412,12 +1790,148 @@ void TDynamicControllerConnectorSpec::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TStateCacheConfig::Register(TRegistrar registrar)
+{
+    constexpr int MaxShardCount = 65536;
+
+    registrar.Parameter("uncompressed_cache_shard_count", &TThis::UncompressedCacheShardCount)
+        .Default(16)
+        .InRange(1, MaxShardCount);
+    registrar.Parameter("compressed_cache_shard_count", &TThis::CompressedCacheShardCount)
+        .Default(16)
+        .InRange(1, MaxShardCount);
+
+    registrar.Postprocessor([] (TThis* config) {
+        if (!IsPowerOf2(config->UncompressedCacheShardCount)) {
+            THROW_ERROR_EXCEPTION("\"uncompressed_cache_shard_count\" must be power of two, actual: %v",
+                config->UncompressedCacheShardCount);
+        }
+
+        if (!IsPowerOf2(config->CompressedCacheShardCount)) {
+            THROW_ERROR_EXCEPTION("\"compressed_cache_shard_count\" must be power of two, actual: %v",
+                config->CompressedCacheShardCount);
+        }
+    });
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TDynamicStateCacheSpec::Register(TRegistrar registrar)
 {
     registrar.Parameter("compressed_cache_weight", &TThis::CompressedCacheWeight)
         .Default(NYTree::TSize(1_GB));
     registrar.Parameter("uncompressed_cache_weight", &TThis::UncompressedCacheWeight)
         .Default(NYTree::TSize(100_MB));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TThroughputSpec::Register(TRegistrar registrar)
+{
+    registrar.Parameter("warmup_period", &TThis::WarmupPeriod)
+        .Default(TDuration::Minutes(3))
+        .GreaterThan(TDuration::Zero());
+    registrar.Parameter("minimum_load_share", &TThis::MinimumLoadShare)
+        .Default(0.25)
+        .InRange(0.0, 1.0);
+    registrar.Parameter("capacity_change_tolerance", &TThis::CapacityChangeTolerance)
+        .Default(0.1)
+        .GreaterThan(0.0)
+        .LessThan(1.0);
+    registrar.Parameter("max_retry_warmup_period", &TThis::MaxRetryWarmupPeriod)
+        .Default(TDuration::Minutes(24))
+        .GreaterThan(TDuration::Zero());
+    registrar.Parameter("reset_generation", &TThis::ResetGeneration)
+        .Default(0)
+        .GreaterThanOrEqual(0);
+    registrar.Parameter("catch_up_period", &TThis::CatchUpPeriod)
+        .Default(TDuration::Minutes(15))
+        .GreaterThan(TDuration::Zero());
+    registrar.Parameter("scale_down_capacity_reserve", &TThis::ScaleDownCapacityReserve)
+        .Default(2.0)
+        .GreaterThanOrEqual(1.0);
+    registrar.Parameter("scale_down_interval", &TThis::ScaleDownInterval)
+        .Default(TDuration::Hours(1))
+        .GreaterThanOrEqual(TDuration::Zero());
+    registrar.Parameter("peak_demand_window", &TThis::PeakDemandWindow)
+        .Default(TDuration::Days(9))
+        .GreaterThan(TDuration::Zero());
+    registrar.Parameter("normal_backlog_batch_count", &TThis::NormalBacklogBatchCount)
+        .Default(2)
+        .GreaterThanOrEqual(0);
+    registrar.Parameter("read_rate_limit_threshold", &TThis::ReadRateLimitThreshold)
+        .Default(0.95)
+        .DontSerializeDefault()
+        .GreaterThan(0.0)
+        .LessThanOrEqual(1.0);
+    registrar.Parameter("minimum_busy_time_share", &TThis::MinimumBusyTimeShare)
+        .Default(0.75)
+        .GreaterThan(0.0)
+        .LessThanOrEqual(1.0);
+    registrar.Parameter("minimum_comparable_partition_share", &TThis::MinimumComparablePartitionShare)
+        .Default(0.75)
+        .GreaterThan(0.0)
+        .LessThanOrEqual(1.0);
+    registrar.Parameter("minimum_exploration_load_share", &TThis::MinimumExplorationLoadShare)
+        .Default(0.75)
+        .InRange(0.0, 1.0);
+    registrar.Parameter("maximum_output_waiting_share", &TThis::MaximumOutputWaitingShare)
+        .Default(0.25)
+        .GreaterThan(0.0)
+        .LessThanOrEqual(1.0);
+    registrar.Parameter("minimum_growth_factor", &TThis::MinimumGrowthFactor)
+        .Default(1.5)
+        .GreaterThan(1.0);
+    registrar.Parameter("maximum_steady_growth_factor", &TThis::MaximumSteadyGrowthFactor)
+        .Default(4.0)
+        .GreaterThan(1.0);
+    registrar.Parameter("maximum_catch_up_growth_factor", &TThis::MaximumCatchUpGrowthFactor)
+        .Default(2.0)
+        .GreaterThan(1.0);
+    registrar.Parameter("minimum_scaling_effectiveness", &TThis::MinimumScalingEffectiveness)
+        .Default(0.1)
+        .InRange(0.0, 1.0);
+    registrar.Parameter("scale_down_tolerance", &TThis::ScaleDownTolerance)
+        .Default(0.1)
+        .InRange(0.0, 1.0);
+    registrar.Parameter("maximum_scale_down_factor", &TThis::MaximumScaleDownFactor)
+        .Default(2)
+        .GreaterThanOrEqual(2);
+    registrar.Parameter("retry_warmup_factor", &TThis::RetryWarmupFactor)
+        .Default(2)
+        .GreaterThanOrEqual(2);
+
+    registrar.Postprocessor([] (TThis* spec) {
+        THROW_ERROR_EXCEPTION_IF(
+            spec->MinimumGrowthFactor > spec->MaximumCatchUpGrowthFactor ||
+                spec->MaximumCatchUpGrowthFactor > spec->MaximumSteadyGrowthFactor,
+            "Throughput growth factors must satisfy minimum_growth_factor <= maximum_catch_up_growth_factor <= maximum_steady_growth_factor")
+            .With("minimum_growth_factor", spec->MinimumGrowthFactor)
+            .With("maximum_catch_up_growth_factor", spec->MaximumCatchUpGrowthFactor)
+            .With("maximum_steady_growth_factor", spec->MaximumSteadyGrowthFactor);
+    });
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TDynamicPartitioningCoordinatorSpec::Register(TRegistrar registrar)
+{
+    registrar.Parameter("enable_throughput_autoscaler", &TThis::EnableThroughputAutoscaler)
+        .Default(false);
+    registrar.Parameter("throughput", &TThis::Throughput)
+        .DefaultNew();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TDynamicFailureHandlerSpec::Register(TRegistrar registrar)
+{
+    registrar.Parameter("repaired_messages_poll_period", &TThis::RepairedMessagesPollPeriod)
+        .Default(TDuration::Minutes(1))
+        .GreaterThan(TDuration::Zero());
+    registrar.Parameter("repaired_messages_max_rows_per_read", &TThis::RepairedMessagesMaxRowsPerRead)
+        .Default(1)
+        .GreaterThan(0);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1436,7 +1950,14 @@ void TDynamicPipelineSpec::Register(TRegistrar registrar)
     registrar.Parameter("resources", &TThis::Resources)
         .Default();
     registrar.Parameter("throttlers", &TThis::Throttlers)
-        .Default();
+        .DefaultCtor([] {
+            return THashMap<TThrottlerId, TDynamicThrottlerSpecPtr>{
+                {FailedMessagesThrottlerId, CreateDefaultFailedMessagesThrottlerSpec()},
+            };
+        });
+
+    registrar.Parameter("failure_handler", &TThis::FailureHandler)
+        .DefaultNew();
 
     registrar.Parameter("job_manager", &TThis::JobManager)
         .DefaultNew();
@@ -1455,6 +1976,9 @@ void TDynamicPipelineSpec::Register(TRegistrar registrar)
 
     registrar.Parameter("enable_mermaid_graph_describe", &TThis::EnableMermaidGraphDescribe)
         .Default(false);
+
+    registrar.Parameter("enable_united_stream_metrics", &TThis::EnableUnitedStreamMetrics)
+        .Default(true);
 
     registrar.Parameter("flow_view_cache_codec", &TThis::FlowViewCacheCodec)
         .Default(NCompression::ECodec::Zstd_2);
@@ -1552,7 +2076,7 @@ void ValidateIsDirectedAcyclicGraph(const THashMap<TStreamId, std::vector<TStrea
 
 namespace {
 
-std::vector<TYTPathClaim> CollectAllYTPathClaims(const TPipelineSpecPtr& spec)
+std::vector<TYTPathClaim> CollectAllYTPathClaims(const TPipelineSpecPtr& spec, const std::optional<std::string>& pipelineCluster)
 {
     std::vector<TYTPathClaim> allClaims;
 
@@ -1563,15 +2087,15 @@ std::vector<TYTPathClaim> CollectAllYTPathClaims(const TPipelineSpecPtr& spec)
 
         auto collect = [&] (
             TStringBuf kind,
-            TStringBuf name,
+            const auto& name,
             const TYsonStructPtr& parameters) {
             std::vector<TYTPathClaim> claims;
             try {
-                claims = TRegistry::Get()->CollectYTPathClaims(parameters);
+                claims = TRegistry::Get()->CollectYTPathClaims(parameters, pipelineCluster);
             } catch (const std::exception& ex) {
                 THROW_ERROR_EXCEPTION(ex)
                     .With("computation_id", computationId)
-                    .With(TString(kind), TString(name));
+                    .With(TString(kind), name);
             }
             for (auto& claim : claims) {
                 claim.Origin = Format("computation %Qv / %v %Qv / parameter %Qv",
@@ -1583,20 +2107,20 @@ std::vector<TYTPathClaim> CollectAllYTPathClaims(const TPipelineSpecPtr& spec)
             }
         };
 
-        collect("computation", computationId.Underlying(), TRegistry::Get()->ParseComputationParameters(computationSpec));
+        collect("computation", computationId, TRegistry::Get()->ParseComputationParameters(computationSpec));
 
         auto sortedSources = GetKeys(computationSpec->SourceStreams);
         Sort(sortedSources);
         for (const auto& name : sortedSources) {
             const auto& sourceSpec = GetOrCrash(computationSpec->SourceStreams, name);
-            collect("source_stream", name.Underlying(), TRegistry::Get()->ParseSourceParameters(sourceSpec));
+            collect("source_stream", name, TRegistry::Get()->ParseSourceParameters(sourceSpec));
         }
 
         auto sortedSinks = GetKeys(computationSpec->Sinks);
         Sort(sortedSinks);
         for (const auto& name : sortedSinks) {
             const auto& sinkSpec = GetOrCrash(computationSpec->Sinks, name);
-            collect("sink", name.Underlying(), TRegistry::Get()->ParseSinkParameters(sinkSpec));
+            collect("sink", name, TRegistry::Get()->ParseSinkParameters(sinkSpec));
         }
 
         auto sortedManagers = GetKeys(computationSpec->ExternalStateManagers);
@@ -1617,9 +2141,9 @@ std::vector<TYTPathClaim> CollectAllYTPathClaims(const TPipelineSpecPtr& spec)
     return allClaims;
 }
 
-void CollectAndValidateYTPaths(const TPipelineSpecPtr& spec)
+void CollectAndValidateYTPaths(const TPipelineSpecPtr& spec, const std::optional<std::string>& pipelineCluster)
 {
-    auto allClaims = CollectAllYTPathClaims(spec);
+    auto allClaims = CollectAllYTPathClaims(spec, pipelineCluster);
 
     struct TGroup
     {
@@ -1655,6 +2179,47 @@ void CollectAndValidateYTPaths(const TPipelineSpecPtr& spec)
 
 void ValidateControllerResourceFileProviders(const TPipelineSpecPtr& spec)
 {
+    for (const auto& resourceId : GetControllerResourceIds(spec)) {
+        const auto& resourceSpec = GetOrCrash(spec->Resources, resourceId);
+        THROW_ERROR_EXCEPTION_IF(
+            !resourceSpec->FileProviders.empty(),
+            "File-provider-backed resource %Qv cannot be loaded on the controller; "
+            "named file providers are worker-only",
+            resourceId);
+    }
+}
+
+//! Throws if a swift timer stream shares its timer group: pausing the stream would hold back the whole group.
+void ValidateSwiftTimerStreamGroups(const TComputationId& computationId, const TComputationSpec& computationSpec)
+{
+    const auto& timerStreams = computationSpec.TimerStreams;
+    bool hasSwiftStreams = std::ranges::any_of(timerStreams, [] (const auto& pair) {
+        return pair.second->Swift;
+    });
+    if (!hasSwiftStreams) {
+        return;
+    }
+    for (auto& group : BuildTimerStreamGroups(BuildTimerTriggerConditions(timerStreams, computationSpec.StreamsDependency))) {
+        if (std::ssize(group) == 1) {
+            continue;
+        }
+        std::ranges::sort(group);
+        for (const auto& streamId : group) {
+            THROW_ERROR_EXCEPTION_IF(GetOrCrash(timerStreams, streamId)->Swift,
+                "Swift timer stream %Qv of computation %Qv shares its timer group %v with other timer streams; "
+                "a swift stream must not share its time type and watermark inputs, and all current time streams "
+                "form one group",
+                streamId,
+                computationId,
+                group);
+        }
+    }
+}
+
+} // namespace
+
+THashSet<TResourceId> GetControllerResourceIds(const TPipelineSpecPtr& spec)
+{
     THashSet<TResourceId> visited;
     std::vector<TResourceId> pending;
     for (const auto& [_, computationSpec] : spec->Computations) {
@@ -1668,31 +2233,21 @@ void ValidateControllerResourceFileProviders(const TPipelineSpecPtr& spec)
     while (!pending.empty()) {
         auto resourceId = pending.back();
         pending.pop_back();
-        if (!visited.insert(resourceId).second) {
-            continue;
-        }
-
         auto resourceIt = spec->Resources.find(resourceId);
-        if (resourceIt == spec->Resources.end()) {
+        if (resourceIt == spec->Resources.end() || !visited.insert(resourceId).second) {
             continue;
         }
         const auto& resourceSpec = resourceIt->second;
-        THROW_ERROR_EXCEPTION_IF(
-            !resourceSpec->FileProviders.empty(),
-            "File-provider-backed resource %Qv cannot be loaded on the controller; "
-            "named file providers are worker-only",
-            resourceId);
         for (const auto& [dependencyId, _] : resourceSpec->Dependencies) {
             pending.push_back(dependencyId);
         }
     }
+    return visited;
 }
-
-} // namespace
 
 std::vector<TYTPathClaim> CollectPipelineYTPaths(const TPipelineSpecPtr& spec)
 {
-    auto claims = CollectAllYTPathClaims(spec);
+    auto claims = CollectAllYTPathClaims(spec, /*pipelineCluster*/ std::nullopt);
     SortBy(claims, [] (const TYTPathClaim& claim) {
         return std::tuple(claim.Cluster, claim.Path, claim.Ownership);
     });
@@ -1709,7 +2264,11 @@ std::vector<TYTPathClaim> CollectPipelineYTPaths(const TPipelineSpecPtr& spec)
     return claims;
 }
 
-void ValidatePipelineSpec(const TPipelineSpecPtr& spec)
+////////////////////////////////////////////////////////////////////////////////
+
+void ValidatePipelineSpec(
+    const TPipelineSpecPtr& spec,
+    const TSpecValidationContext& context)
 {
     ValidatePipelineDeclarationIds(spec.Get());
 
@@ -1734,7 +2293,7 @@ void ValidatePipelineSpec(const TPipelineSpecPtr& spec)
                     computationSpec->WatermarkStrategy->WatermarkGenerator,
                 "\"watermark_generator\" requires at least one source stream");
 
-            ValidateGroupBySchema(computationSpec->GroupBySchema);
+            ValidateGroupBySchema(computationSpec->GroupBySchema, context.ColumnEvaluatorCache);
             if (!computationSpec->KeyVisitorStreams.empty()) {
                 const auto& columns = computationSpec->GroupBySchema->Columns();
                 if (columns.empty() ||
@@ -1745,6 +2304,18 @@ void ValidatePipelineSpec(const TPipelineSpecPtr& spec)
                         "with Uint64 as the first column (used as bucket hash)");
                 }
                 for (const auto& [streamId, streamSpec] : computationSpec->KeyVisitorStreams) {
+                    if (streamSpec->TimeFilter) {
+                        auto condition = BuildTimerTriggerCondition(*streamSpec->TimeFilter, {});
+                        for (const auto& [watchedStreamId, delay] : condition.StreamsWithDelays) {
+                            if (!computationSpec->InputStreamIds.contains(watchedStreamId) &&
+                                !computationSpec->SourceStreams.contains(watchedStreamId))
+                            {
+                                THROW_ERROR_EXCEPTION("key_visitor_streams[%Qv].time_filter references %Qv, which is not an input or source stream of the computation",
+                                    streamId,
+                                    watchedStreamId);
+                            }
+                        }
+                    }
                     if (streamSpec->Names) {
                         for (const auto& name : *streamSpec->Names) {
                             try {
@@ -1774,6 +2345,43 @@ void ValidatePipelineSpec(const TPipelineSpecPtr& spec)
                             }
                         }
                     }
+                    if (streamSpec->WeakExternalNames) {
+                        for (const auto& name : *streamSpec->WeakExternalNames) {
+                            try {
+                                ValidateStateName(name);
+                            } catch (const std::exception& ex) {
+                                THROW_ERROR_EXCEPTION(ex)
+                                    .With("key_visitor_stream", streamId);
+                            }
+                            auto joinerIt = computationSpec->ExternalStateJoiners.find(name);
+                            if (joinerIt == computationSpec->ExternalStateJoiners.end()) {
+                                THROW_ERROR_EXCEPTION(
+                                    "key_visitor_streams[%Qv].weak_external_names references "
+                                    "unknown external state joiner %Qv",
+                                    streamId,
+                                    name);
+                            }
+                            // Only a sequential (visitor-driven) joiner is read in step with the
+                            // sweep; a lookup joiner is fed per visit and has nothing to list.
+                            const auto& className = joinerIt->second->ExternalStateJoinerClassName;
+                            if (!TRegistry::Get()->IsExternalStateJoinerVisitorDriven(className)) {
+                                THROW_ERROR_EXCEPTION(
+                                    "key_visitor_streams[%Qv].weak_external_names references "
+                                    "joiner %Qv of class %Qv, which is not a registered "
+                                    "visitor-driven joiner class",
+                                    streamId,
+                                    name,
+                                    className);
+                            }
+                            if (streamSpec->ExternalNames && streamSpec->ExternalNames->contains(name)) {
+                                THROW_ERROR_EXCEPTION(
+                                    "key_visitor_streams[%Qv] lists joiner %Qv in both "
+                                    "external_names and weak_external_names",
+                                    streamId,
+                                    name);
+                            }
+                        }
+                    }
                     if (streamSpec->UpstreamStreams) {
                         for (const auto& upstreamStreamId : *streamSpec->UpstreamStreams) {
                             if (!computationSpec->InputStreamIds.contains(upstreamStreamId) &&
@@ -1789,7 +2397,43 @@ void ValidatePipelineSpec(const TPipelineSpecPtr& spec)
                     }
                 }
             }
-            TRegistry::Get()->ValidateComputationSpec(computationSpec);
+
+            for (const auto& [streamId, priority] : computationSpec->InputOrdering->StreamPriorities) {
+                THROW_ERROR_EXCEPTION_UNLESS(computationSpec->InputStreamIds.contains(streamId), "input_ordering.stream_priorities references %Qv, which is not an input stream of the computation", streamId);
+                THROW_ERROR_EXCEPTION_UNLESS(priority >= -MaxStreamPriority && priority <= MaxStreamPriority, "input_ordering.stream_priorities[%Qv] = %v is out of range [%v, %v]", streamId, priority, -MaxStreamPriority, MaxStreamPriority);
+            }
+
+            for (const auto& [streamId, delay] : computationSpec->InputOrdering->StreamDelays) {
+                THROW_ERROR_EXCEPTION_IF(delay > MaxStreamDelay, "input_ordering.stream_delays[%Qv] = %v exceeds the maximum of %v", streamId, delay, MaxStreamDelay);
+            }
+
+            TRegistry::Get()->ValidateComputationSpec(computationSpec, context);
+            for (const auto& [streamId, timerSpec] : computationSpec->TimerStreams) {
+                if (!timerSpec->Swift) {
+                    continue;
+                }
+                THROW_ERROR_EXCEPTION_IF(timerSpec->DeduplicateEqualTimestamps,
+                    "Swift timer stream %Qv of computation %Qv requires disabled \"deduplicate_equal_timestamps\"",
+                    streamId,
+                    computationId);
+                THROW_ERROR_EXCEPTION_IF(computationSpec->TimerStoreBackend == ETimerStoreBackend::Paged,
+                    "Swift timer stream %Qv of computation %Qv is not supported by \"timer_store_backend\" = \"paged\"",
+                    streamId,
+                    computationId);
+            }
+            ValidateSwiftTimerStreamGroups(computationId, *computationSpec);
+            if (computationSpec->ProcessingFunction == ProcessFunctionGraphFunctionName) {
+                ValidateProcessFunctionGraphComputation(spec, computationId, computationSpec);
+            }
+
+            if (computationSpec->TimerStoreBackend == ETimerStoreBackend::Paged &&
+                !computationSpec->TimerStreams.empty() &&
+                ResolveTimerEventOrdering(computationSpec))
+            {
+                THROW_ERROR_EXCEPTION(
+                    "\"timer_store_backend\" = \"paged\" does not support \"watermark_percentile\" below %v yet",
+                    PreciseWatermarkPercentile);
+            }
 
             if (ResolveUseCompactInputMessages(computationSpec) &&
                 computationSpec->ExperimentalEnableNonUintKey.value_or(TComputationSpec::ExperimentalEnableNonUintKeyDefault))
@@ -1800,7 +2444,16 @@ void ValidatePipelineSpec(const TPipelineSpecPtr& spec)
                     "and require the full key otherwise");
             }
 
-            auto validateExternalStateKey = [] (TStringBuf kind, const std::string& name) {
+            if (computationSpec->InputDeduplication != EInputDeduplication::InputMessages) {
+                THROW_ERROR_EXCEPTION_UNLESS(
+                    TRegistry::Get()->SupportsFrontierDeduplication(computationSpec->ComputationClassName),
+                    "\"input_deduplication\" = %Qlv requires a transform computation, but computation %Qv has class %Qv",
+                    computationSpec->InputDeduplication,
+                    computationId,
+                    computationSpec->ComputationClassName);
+            }
+
+            auto validateExternalStateKey = [] (TStringBuf kind, const TStateName& name) {
                 try {
                     ValidateStateName(name);
                 } catch (const std::exception& ex) {
@@ -1812,12 +2465,28 @@ void ValidatePipelineSpec(const TPipelineSpecPtr& spec)
             };
             for (const auto& name : GetKeys(computationSpec->ExternalStateManagers)) {
                 validateExternalStateKey("external_state_managers", name);
+                const auto& manager =
+                    GetOrCrash(computationSpec->ExternalStateManagers, name);
+                TStringBuf className = manager->ExternalStateManagerClassName;
+                if (className == SimpleExternalStateManagerClassName) {
+                    auto evaluation =
+                        BuildGroupByEvaluationSchema(computationSpec->GroupBySchema);
+
+                    if (!evaluation.MessageMetaColumnIndices.empty()) {
+                        constexpr TStringBuf ErrorFormat =
+                            "Simple external state manager %Qv does not support virtual "
+                            "message metadata in \"group_by_schema\" expressions";
+
+                        THROW_ERROR_EXCEPTION(ErrorFormat,
+                            name);
+                    }
+                }
             }
             for (const auto& [name, joinerSpec] : computationSpec->ExternalStateJoiners) {
                 validateExternalStateKey("external_state_joiners", name);
                 if (joinerSpec->JoinOn->KeySchemaOverride) {
                     try {
-                        ValidateSchemaExpressions(joinerSpec->JoinOn->KeySchemaOverride);
+                        ValidateSchemaExpressions(joinerSpec->JoinOn->KeySchemaOverride, context.ColumnEvaluatorCache);
                     } catch (const std::exception& ex) {
                         THROW_ERROR_EXCEPTION(
                             "Invalid \"key_schema_override\" of external state joiner %Qv",
@@ -1836,7 +2505,7 @@ void ValidatePipelineSpec(const TPipelineSpecPtr& spec)
                 }
                 if (joinerSpec->JoinOn->KeySchemaOverride) {
                     try {
-                        ValidateSchemaExpressions(joinerSpec->JoinOn->KeySchemaOverride);
+                        ValidateSchemaExpressions(joinerSpec->JoinOn->KeySchemaOverride, context.ColumnEvaluatorCache);
                     } catch (const std::exception& ex) {
                         THROW_ERROR_EXCEPTION(
                             "Invalid \"key_schema_override\" of state joiner %Qv",
@@ -1991,7 +2660,7 @@ void ValidatePipelineSpec(const TPipelineSpecPtr& spec)
         THashSet<TStreamId> inputStreamSet(
             computationSpec->InputStreamIds.begin(),
             computationSpec->InputStreamIds.end());
-        auto validateJoinerStreams = [&] (TStringBuf kind, const std::string& joinerName, const TStateJoinSpecPtr& joinOn) {
+        auto validateJoinerStreams = [&] (TStringBuf kind, const TStateName& joinerName, const TStateJoinSpecPtr& joinOn) {
             if (joinOn->KeySchemaOverride) {
                 for (const auto& streamId : GetKeys(computationSpec->KeyVisitorStreams)) {
                     if (joinOn->KeyProviderStreams && !joinOn->KeyProviderStreams->contains(streamId)) {
@@ -2142,6 +2811,11 @@ void ValidatePipelineSpec(const TPipelineSpecPtr& spec)
                     streamId,
                     computationId);
             }
+            // Large local messages are never serialized for transfer to another computation.
+            THROW_ERROR_EXCEPTION_IF(GetOrCrash(spec->Computations, GetOrCrash(streamProducers, streamId))->MaxLocalMessageByteSize,
+                "Stream %Qv with large local messages cannot be consumed by computation %Qv",
+                streamId,
+                computationId);
         }
     }
 
@@ -2150,17 +2824,19 @@ void ValidatePipelineSpec(const TPipelineSpecPtr& spec)
             for (const auto& [fileProviderId, _] : resourceSpec->FileProviders) {
                 ValidateFileProviderName(fileProviderId.Underlying());
             }
-            TRegistry::Get()->ValidateResourceSpec(resourceSpec);
+            TRegistry::Get()->ValidateResourceSpec(resourceSpec, context);
         } catch (const std::exception& ex) {
             THROW_ERROR_EXCEPTION(ex)
                 .With("resource_id", resourceId);
         }
     }
 
-    CollectAndValidateYTPaths(spec);
+    CollectAndValidateYTPaths(spec, context.PipelineCluster);
 
     ValidateIsDirectedAcyclicGraph(BuildStreamGraph(spec, /*addReadDelayEdges*/ true));
 }
+
+////////////////////////////////////////////////////////////////////////////////
 
 void ValidateQuotaClassName(TStringBuf className)
 {
@@ -2267,7 +2943,7 @@ void ValidateDynamicPipelineSpec(const TDynamicPipelineSpecPtr& dynamicSpec)
                 .With("computation_id", computationId);
         }
 
-        auto validateStateKey = [&] (TStringBuf field, const std::string& name) {
+        auto validateStateKey = [&] (TStringBuf field, const TStateName& name) {
             try {
                 ValidateStateName(name);
             } catch (const std::exception& ex) {

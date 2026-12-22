@@ -85,15 +85,21 @@ func TestHighLevelFileWriter(t *testing.T) {
 
 	t.Run("BigWrite", func(t *testing.T) {
 		name := tmpPath()
+		const batchSize = 100
 
-		w, err := yt.WriteFile(env.Ctx, env.YT, name, yt.WithWriteFileBatchSize(100))
+		w, err := yt.WriteFile(env.Ctx, env.YT, name, yt.WithWriteFileBatchSize(batchSize))
 		require.NoError(t, err)
 
 		const testSize = 1024
+		const writeSize = 150
 		content := make([]byte, testSize)
 		for i := range content {
-			content[i] = byte(i)
-			_, err := w.Write(content[i : i+1])
+			content[i] = byte(i + 1)
+		}
+		_, err = w.Write(content[:1])
+		require.NoError(t, err)
+		for begin := 1; begin < len(content); begin += writeSize {
+			_, err := w.Write(content[begin:min(begin+writeSize, len(content))])
 			require.NoError(t, err)
 		}
 
@@ -102,6 +108,10 @@ func TestHighLevelFileWriter(t *testing.T) {
 		require.False(t, exists, "File should not be visible because it is written inside tx")
 
 		require.NoError(t, w.Close())
+
+		var chunkCount int
+		require.NoError(t, env.YT.GetNode(env.Ctx, name.Attr("chunk_count"), &chunkCount, nil))
+		require.Equal(t, (testSize+batchSize-1)/batchSize, chunkCount)
 
 		r, err := env.YT.ReadFile(env.Ctx, name, nil)
 		require.NoError(t, err)

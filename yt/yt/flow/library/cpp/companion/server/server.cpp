@@ -1,21 +1,24 @@
 #include "server.h"
 
 #include "companion_service.h"
+#include "config.h"
 #include "monitoring.h"
 
 #include "private.h"
+
+#include <yt/yt/flow/library/cpp/misc/node_info.h>
 
 #include <yt/yt/core/actions/future.h>
 
 #include <yt/yt/core/concurrency/poller.h>
 #include <yt/yt/core/concurrency/thread_pool.h>
 
-#include <yt/yt/core/rpc/grpc/config.h>
-#include <yt/yt/core/rpc/grpc/server.h>
+#include <yt/yt/core/bus/tcp/config.h>
+#include <yt/yt/core/bus/tcp/server.h>
+
+#include <yt/yt/core/rpc/bus/server.h>
 
 #include <yt/yt/core/rpc/server.h>
-
-#include <yt/yt/core/ytree/convert.h>
 
 #include <util/system/info.h>
 
@@ -27,40 +30,26 @@ constinit const auto Logger = CompanionServerLogger;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-namespace {
-
-NRpc::NGrpc::TServerConfigPtr BuildGrpcServerConfig(int port)
-{
-    auto addressConfig = New<NRpc::NGrpc::TServerAddressConfig>();
-    addressConfig->Address = Format("0.0.0.0:%v", port);
-
-    auto serverConfig = New<NRpc::NGrpc::TServerConfig>();
-    serverConfig->Addresses.push_back(std::move(addressConfig));
-    // Match worker-side gRPC message-size limits.
-    static constexpr i64 MaxMessageLength = std::numeric_limits<i32>::max();
-    serverConfig->GrpcArguments["grpc.max_send_message_length"] =
-        NYTree::ConvertToNode(MaxMessageLength);
-    serverConfig->GrpcArguments["grpc.max_receive_message_length"] =
-        NYTree::ConvertToNode(MaxMessageLength);
-    return serverConfig;
-}
-
-} // namespace
-
-////////////////////////////////////////////////////////////////////////////////
-
 TCompanionServer::TCompanionServer(
     NCompanion::TCompanionExecutionConfigPtr config,
     TPipeline pipeline,
-    NProfiling::TSolomonRegistryPtr registry)
+    NProfiling::TSolomonRegistryPtr registry,
+    size_t maxBatchRpcSize)
     : Config_(std::move(config))
     , Monitoring_(New<TCompanionMonitoring>(Config_, registry))
 {
+    ValidateCompanionRpcEndpoint(*Config_);
     ThreadPool_ = CreateThreadPool(
-        static_cast<int>(NSystemInfo::CachedNumberOfCpus()),
+        (Config_->NodeInfo ? Config_->NodeInfo->GetCpuCount() : std::nullopt)
+            .value_or(static_cast<int>(NSystemInfo::CachedNumberOfCpus())),
         "Companion");
+    YT_VERIFY(maxBatchRpcSize > 0 && maxBatchRpcSize <= NCompanion::MaxCompanionBatchRpcSize);
     Context_ = CreateCompanionServerContext(Config_, ThreadPool_->GetInvoker());
-    RpcServer_ = NRpc::NGrpc::CreateServer(BuildGrpcServerConfig(Config_->Port));
+    Context_->MaxBatchRpcSize = maxBatchRpcSize;
+    auto busConfig = Config_->UnixDomainSocketPath
+        ? NBus::NTcp::TBusServerConfig::CreateUds(*Config_->UnixDomainSocketPath)
+        : NBus::NTcp::TBusServerConfig::CreateTcp(Config_->Port);
+    RpcServer_ = NRpc::NBus::CreateBusServer(NBus::NTcp::CreateBusServer(std::move(busConfig)));
     RpcServer_->RegisterService(CreateCompanionService(
         std::move(pipeline),
         Context_,
@@ -70,7 +59,8 @@ TCompanionServer::TCompanionServer(
 void TCompanionServer::Start()
 {
     YT_TLOG_INFO("Starting companion server")
-        .With("Port", Config_->Port);
+        .With("Port", Config_->Port)
+        .With("UnixDomainSocketPath", Config_->UnixDomainSocketPath);
     RpcServer_->Start();
     Monitoring_->Start();
 }

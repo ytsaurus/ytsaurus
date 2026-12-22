@@ -9,8 +9,10 @@
 
 #include <yt/yt/client/ypath/rich.h>
 
+#include <array>
 #include <map>
 #include <set>
+#include <string_view>
 
 namespace NYT::NFlow::NDescribe {
 
@@ -235,7 +237,7 @@ EPartitionJobState DeducePartitionJobState(
         }
         return EPartitionJobState::Unknown;
     }
-    if (partitionJobStatus && partitionJobStatus->CurrentJobStatus && partitionJobStatus->CurrentJobStatus->InitedTime.has_value()) {
+    if (partitionJobStatus && partitionJobStatus->CurrentJobStatus && partitionJobStatus->CurrentJobStatus->has_inited_time()) {
         return EPartitionJobState::Working;
     }
     return EPartitionJobState::Recovering;
@@ -272,9 +274,13 @@ void AppendPartitionStats(TPartitionsStats& stats, const TPartitionIntermediateD
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void ValidateSpecs(TPipelineSpecPtr pipelineSpec, TDynamicPipelineSpecPtr dynamicPipelineSpec, std::vector<TMessage>& messages)
+void ValidateSpecs(
+    TPipelineSpecPtr pipelineSpec,
+    TDynamicPipelineSpecPtr dynamicPipelineSpec,
+    std::vector<TMessage>& messages,
+    TParsedPipelineParameters* parsedParameters)
 {
-    auto staticSpecErrors = TRegistry::Get()->ValidatePipelineSpecParseability(ConvertTo<IMapNodePtr>(pipelineSpec));
+    auto staticSpecErrors = TRegistry::Get()->ValidatePipelineSpecParseability(ConvertTo<IMapNodePtr>(pipelineSpec), parsedParameters);
     auto dynamicSpecErrors = TRegistry::Get()->ValidateDynamicPipelineSpecParseability(pipelineSpec, ConvertTo<IMapNodePtr>(dynamicPipelineSpec));
 
     for (auto& error : staticSpecErrors) {
@@ -403,14 +409,14 @@ void FillRetryableErrors(const THashMap<std::string, TError>& errors, std::vecto
 
 namespace {
 
-double GetMostStableCpuUsage(const TNodePerformanceMetricsPtr& metrics)
+double GetMostStableCpuUsage(const TJobStatus::TNodePerformanceMetrics& metrics)
 {
-    return metrics->CpuUsage10m.value_or(metrics->CpuUsage30s.value_or(metrics->CpuUsageCurrent.value_or(0.0)));
+    return metrics.has_cpu_usage_10m() ? metrics.cpu_usage_10m() : YT_OPTIONAL_FROM_PROTO(metrics, cpu_usage_30s).value_or(metrics.cpu_usage_current());
 }
 
-i64 GetMostStableMemoryUsage(const TNodePerformanceMetricsPtr& metrics)
+i64 GetMostStableMemoryUsage(const TJobStatus::TNodePerformanceMetrics& metrics)
 {
-    return metrics->MemoryUsage10m.value_or(metrics->MemoryUsage30s.value_or(metrics->MemoryUsageCurrent.value_or(0)));
+    return metrics.has_memory_usage_10m() ? metrics.memory_usage_10m() : YT_OPTIONAL_FROM_PROTO(metrics, memory_usage_30s).value_or(metrics.memory_usage_current());
 }
 
 } // namespace
@@ -453,22 +459,22 @@ THashMap<TComputationId, TComputationDescription> MakeComputationDescriptions(
                 intermediatePartition.Job &&
                 intermediatePartition.PartitionJobStatus &&
                 intermediatePartition.PartitionJobStatus->CurrentJobStatus &&
-                !intermediatePartition.PartitionJobStatus->CurrentJobStatus->IsFinished)
+                !intermediatePartition.PartitionJobStatus->CurrentJobStatus->is_finished())
             {
-                const auto& performanceMetrics = intermediatePartition.PartitionJobStatus->CurrentJobStatus->PerformanceMetrics;
-                currentResourceUsage->CpuUsageCores += performanceMetrics->CpuUsageCurrent.value_or(0.0);
-                currentResourceUsage->MemoryUsage += performanceMetrics->MemoryUsageCurrent.value_or(0);
+                const auto& performanceMetrics = intermediatePartition.PartitionJobStatus->CurrentJobStatus->performance_metrics();
+                currentResourceUsage->CpuUsageCores += performanceMetrics.cpu_usage_current();
+                currentResourceUsage->MemoryUsage += performanceMetrics.memory_usage_current();
             }
             if (intermediatePartition.PartitionJobStatus && intermediatePartition.PartitionJobStatus->CurrentJobStatus) {
                 const auto& currentJobStatus = intermediatePartition.PartitionJobStatus->CurrentJobStatus;
-                NodePerformanceMetricsAdd(computationDescription.Metrics, currentJobStatus->PerformanceMetrics);
+                NodePerformanceMetricsAdd(computationDescription.Metrics, currentJobStatus->performance_metrics());
 
                 // Try to get fast and stable estimations of usages. So take most stable metric for every job and accumulate them.
-                computationDescription.CpuUsage += GetMostStableCpuUsage(currentJobStatus->PerformanceMetrics);
-                computationDescription.MemoryUsage += GetMostStableMemoryUsage(currentJobStatus->PerformanceMetrics);
+                computationDescription.CpuUsage += GetMostStableCpuUsage(currentJobStatus->performance_metrics());
+                computationDescription.MemoryUsage += GetMostStableMemoryUsage(currentJobStatus->performance_metrics());
 
-                for (const auto& [component, error] : currentJobStatus->RetryableErrors) {
-                    auto [it, success] = retryableErrors.try_emplace(component, error);
+                for (const auto& [component, error] : currentJobStatus->retryable_errors()) {
+                    auto [it, success] = retryableErrors.try_emplace(component, NYT::FromProto<TError>(error));
                     if (success) {
                         it->second.Add("flow_partition_id", intermediatePartition.Partition->PartitionId);
                     }
@@ -517,17 +523,23 @@ THashMap<TComputationId, TComputationDescription> MakeComputationDescriptions(
         }
     }
 
-    static const std::string ComputationControllerPrefix = "/job_manager/computation_controllers/";
+    static const std::array<std::string_view, 2> ComputationComponentPrefixes = {
+        "/job_manager/computation_controllers/",
+        "/job_manager/partitioning/",
+    };
     THashMap<TComputationId, THashMap<std::string, TError>> computationControllerErrors;
     for (const auto& [component, error] : controllerErrors) {
-        if (!component.starts_with(ComputationControllerPrefix)) {
+        auto prefixIt = std::find_if(ComputationComponentPrefixes.begin(), ComputationComponentPrefixes.end(), [&] (std::string_view prefix) {
+            return component.starts_with(prefix);
+        });
+        if (prefixIt == ComputationComponentPrefixes.end()) {
             continue;
         }
 
-        auto computationIdEnd = component.find('/', ComputationControllerPrefix.size());
+        auto computationIdEnd = component.find('/', prefixIt->size());
         auto computationId = TComputationId(component.substr(
-            ComputationControllerPrefix.size(),
-            computationIdEnd - ComputationControllerPrefix.size()));
+            prefixIt->size(),
+            computationIdEnd - prefixIt->size()));
         if (computationId.Underlying().empty() || !computationDescriptions.contains(computationId)) {
             continue;
         }
@@ -589,17 +601,19 @@ void FillPartitionDescription(
 
     if (partitionJobStatus && partitionJobStatus->CurrentJobStatus) {
         const auto& jobStatus = partitionJobStatus->CurrentJobStatus;
-        FillRetryableErrors(jobStatus->RetryableErrors, messages, &description.Status);
+        THashMap<std::string, TError> errors;
+        for (const auto& [component, error] : jobStatus->retryable_errors()) {
+            errors.emplace(component, NYT::FromProto<TError>(error));
+        }
+        FillRetryableErrors(errors, messages, &description.Status);
         description.LastRetryableErrorInstant = partitionJobStatus->LastRetryableErrorInstant;
 
-        const auto& performanceMetrics = jobStatus->PerformanceMetrics;
+        const auto& performanceMetrics = jobStatus->performance_metrics();
         description.CpuUsage = GetMostStableCpuUsage(performanceMetrics);
         description.MemoryUsage = GetMostStableMemoryUsage(performanceMetrics);
 
-        if (jobStatus->InputMetrics) {
-            description.MessagesPerSecond += jobStatus->InputMetrics->Global.MessagesPerSecond;
-            description.BytesPerSecond += jobStatus->InputMetrics->Global.BytesPerSecond;
-        }
+        description.MessagesPerSecond += jobStatus->input_metrics().global().messages_per_second();
+        description.BytesPerSecond += jobStatus->input_metrics().global().bytes_per_second();
     }
 
     if (partitionEphemaralState) {
@@ -640,17 +654,17 @@ void FillTopHeavyHittersMessages(
 
     auto partitionIntermediateDescriptions = GetOrDefault(intermediateDescriptions, computationId);
 
-    std::vector<TNodeInputMetricsPtr> partitionMetrics;
+    std::vector<const TJobStatus::TInputStreamMetrics*> partitionMetrics;
     partitionMetrics.reserve(partitionIntermediateDescriptions.size());
     for (auto const& partitionIntermediateDescription : partitionIntermediateDescriptions) {
         if (partitionIntermediateDescription.PartitionJobStatus && partitionIntermediateDescription.PartitionJobStatus->CurrentJobStatus) {
-            partitionMetrics.push_back(partitionIntermediateDescription.PartitionJobStatus->CurrentJobStatus->InputMetrics);
+            partitionMetrics.push_back(&partitionIntermediateDescription.PartitionJobStatus->CurrentJobStatus->input_metrics().global());
         }
     }
 
     std::vector<std::pair<double, TKey>> heavyHittersVector;
     if (!partitionMetrics.empty()) {
-        heavyHittersVector = AggregateNodeInputMetrics(partitionMetrics)->Global->Total.HeavyHitters;
+        heavyHittersVector = AggregateNodeInputStreamMetrics(partitionMetrics)->Total.HeavyHitters;
     }
 
     int topSize = std::min(static_cast<size_t>(computationSpec->HeavyHitters.Limit), heavyHittersVector.size());
@@ -667,8 +681,8 @@ void FillTopHeavyHittersMessages(
         // Fill values for filled keys.
         for (auto const& partitionIntermediateDescription : partitionIntermediateDescriptions) {
             if (partitionIntermediateDescription.PartitionJobStatus && partitionIntermediateDescription.PartitionJobStatus->CurrentJobStatus) {
-                for (const auto& [ratio, key] : partitionIntermediateDescription.PartitionJobStatus->CurrentJobStatus->InputMetrics->Global.HeavyHitters) {
-                    auto it = keyToPartitionId.find(key);
+                for (const auto& entry : partitionIntermediateDescription.PartitionJobStatus->CurrentJobStatus->input_metrics().global().heavy_hitters()) {
+                    auto it = keyToPartitionId.find(DecodeJobStatusKey(entry.key()));
                     if (it != keyToPartitionId.end()) {
                         it->second = partitionIntermediateDescription.Partition->PartitionId;
                     }

@@ -111,6 +111,16 @@ TStreamSpecs::TStreamIdAndSchema TStreamSpecs::GetStreamIdAndSchema(TStreamSpecI
     return {info.StreamId, info.Spec->Schema};
 }
 
+bool TStreamSpecs::TStreamInfo::operator==(const TStreamInfo& other) const
+{
+    return StreamId == other.StreamId && *Spec == *other.Spec;
+}
+
+bool TStreamSpecs::operator==(const TStreamSpecs& other) const
+{
+    return Specs_ == other.Specs_;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 TComputationStreamSpecStorage::TComputationStreamSpecStorage(
@@ -156,13 +166,7 @@ TKey TComputationStreamSpecStorage::ComputeKey(const TMessage& message) const
 {
     YT_VERIFY(ConverterCache_);
 
-    auto key = ConvertPayloadToNewSchema(
-        message.Payload,
-        message.PayloadSchema,
-        GroupBySchema_,
-        ConverterCache_);
-
-    return TKey(std::move(key).Underlying());
+    return ConverterCache_->ComputeGroupingKey(message, GroupBySchema_);
 }
 
 TStreamSpecsPtr TComputationStreamSpecStorage::GetStreamSpecs() const

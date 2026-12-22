@@ -38,6 +38,10 @@
 #include <yt/yt/server/master/transaction_server/transaction.h>
 #include <yt/yt/server/master/transaction_server/transaction_manager.h>
 
+#include <yt/yt/server/lib/hive/hive_manager.h>
+
+#include <yt/yt/server/lib/misc/interned_attributes.h>
+
 #include <yt/yt/server/lib/table_server/proto/table_manager.pb.h>
 
 #include <yt/yt/server/lib/tablet_server/replicated_table_tracker.h>
@@ -62,6 +66,9 @@
 
 #include <yt/yt/core/misc/random_access_queue.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
+
 namespace NYT::NTableServer {
 
 using namespace NCellMaster;
@@ -70,12 +77,14 @@ using namespace NChunkServer;
 using namespace NConcurrency;
 using namespace NCypressClient;
 using namespace NCypressServer;
+using namespace NHiveServer;
 using namespace NHydra;
 using namespace NLogging;
 using namespace NObjectClient;
 using namespace NObjectServer;
 using namespace NProto;
 using namespace NSecurityServer;
+using namespace NServer;
 using namespace NQueryClient;
 using namespace NTableClient;
 using namespace NTabletClient;
@@ -98,15 +107,13 @@ class TTableManager;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TStatisticsUpdateRequest::Persist(const NCellMaster::TPersistenceContext& context)
+void TStatisticsUpdateRequest::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Persist;
-
-    Persist(context, UpdateDataStatistics);
-    Persist(context, UpdateTabletResourceUsage);
-    Persist(context, UpdateModificationTime);
-    Persist(context, UpdateAccessTime);
-    Persist(context, UseNativeContentRevisionCas);
+    PHOENIX_REGISTER_FIELD(1, UpdateDataStatistics);
+    PHOENIX_REGISTER_FIELD(2, UpdateTabletResourceUsage);
+    PHOENIX_REGISTER_FIELD(3, UpdateModificationTime);
+    PHOENIX_REGISTER_FIELD(4, UpdateAccessTime);
+    PHOENIX_REGISTER_FIELD(5, UseNativeContentRevisionCas);
 }
 
 TStatisticsUpdateRequest& TStatisticsUpdateRequest::operator|=(const TStatisticsUpdateRequest& rhs)
@@ -118,6 +125,11 @@ TStatisticsUpdateRequest& TStatisticsUpdateRequest::operator|=(const TStatistics
     UseNativeContentRevisionCas |= rhs.UseNativeContentRevisionCas;
     return *this;
 }
+
+PHOENIX_DEFINE_TYPE(TStatisticsUpdateRequest);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TStatisticsUpdateRequest);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void FormatValue(TStringBuilderBase* builder, const TStatisticsUpdateRequest& req, TStringBuf /*spec*/)
 {
@@ -912,26 +924,90 @@ public:
         YT_UNREACHABLE();
     }
 
-    TSecondaryIndex* CreateSecondaryIndex(
-        TObjectId hintId,
+    TSecondaryIndexParameters GetAndRemoveSecondaryIndexParameters(IAttributeDictionary* attributes) override
+    {
+        auto kind = attributes->GetAndRemove<ESecondaryIndexKind>(
+            EInternedAttributeKey::Kind.Unintern(),
+            ESecondaryIndexKind::FullSync);
+        auto tableId = attributes->GetAndRemove<TTableId>(EInternedAttributeKey::TableId.Unintern());
+        auto indexTableId = attributes->GetAndRemove<TTableId>(EInternedAttributeKey::IndexTableId.Unintern());
+        auto predicate = attributes->FindAndRemove<std::string>(EInternedAttributeKey::Predicate.Unintern());
+
+        auto getUnfoldedColumns = [&] {
+            if (auto unfoldedColumn = attributes->FindAndRemove<std::string>("unfolded_column")) {
+                attributes->Remove("unfolded_table_column");
+                attributes->Remove("unfolded_index_column");
+                return TUnfoldedColumns(*unfoldedColumn, *unfoldedColumn);
+            } else {
+                return TUnfoldedColumns(
+                    attributes->GetAndRemove<std::string>("unfolded_table_column"),
+                    attributes->GetAndRemove<std::string>("unfolded_index_column"));
+            }
+        };
+        auto unfoldedColumns = kind == ESecondaryIndexKind::Unfolding
+            ? std::optional(getUnfoldedColumns())
+            : std::nullopt;
+
+        auto evaluatedColumns = attributes->FindAndRemove<TTableSchemaPtr>(
+            EInternedAttributeKey::EvaluatedColumnsSchema.Unintern());
+
+        return {
+            .Kind = kind,
+            .TableId = tableId,
+            .IndexTableId = indexTableId,
+            .Predicate = std::move(predicate),
+            .UnfoldedColumns = std::move(unfoldedColumns),
+            .EvaluatedColumnsSchema = std::move(evaluatedColumns),
+        };
+    }
+
+    TSecondaryIndex* CreateRawSecondaryIndexObject(TSecondaryIndexId hintId) override
+    {
+        auto secondaryIndexId = Bootstrap_->GetObjectManager()->GenerateId(EObjectType::SecondaryIndex, hintId);
+        auto* secondaryIndex = SecondaryIndexMap_.Insert(
+            secondaryIndexId,
+            TPoolAllocator::New<TSecondaryIndex>(secondaryIndexId));
+
+        // A single reference ensures that index object is deleted when either primary or index table is deleted.
+        YT_VERIFY(secondaryIndex->RefObject() == 1);
+
+        return secondaryIndex;
+    }
+
+    std::pair<TTableNode*, TTableNode*> ValidateSecondaryIndexCreationAndGetTables(
         ESecondaryIndexKind kind,
         TTableId tableId,
         TTableId indexTableId,
-        std::optional<std::string> predicate,
-        std::optional<TUnfoldedColumns> unfoldedColumns,
-        TTableSchemaPtr evaluatedColumnsSchema) override
+        const std::optional<std::string>& predicate,
+        const std::optional<TUnfoldedColumns>& unfoldedColumns,
+        const TTableSchemaPtr& evaluatedColumnsSchema,
+        bool skipIsAlreadyIndexCheck) override
     {
         YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
 
-        YT_TLOG_DEBUG("Creating secondary index")
+        YT_TLOG_DEBUG("Validating creation of secondary index")
             .With("TableId", tableId)
             .With("IndexTableId", indexTableId)
             .With("Kind", kind)
-            .With("Predicate", predicate);
+            .With("Predicate", predicate)
+            .With("UnfoldedColumns", unfoldedColumns)
+            .With("EvaluatedColumnsSchema", evaluatedColumnsSchema);
 
         if (tableId == indexTableId) {
             THROW_ERROR_EXCEPTION("Table cannot be an index to itself")
                 .With("table_id", tableId);
+        }
+
+        if ((IsSequoiaId(tableId) || IsSequoiaId(indexTableId)) && !IsHiveMutation()) {
+            // Not YT_TLOG_ALERT_AND_THROW since it only throws Fatal errors, while this one is perfectly recoverable, just unexpected.
+
+            YT_TLOG_ALERT("In Sequoia secondary index must be created via dedicated 2-phase commit initiated by Cypress proxy")
+                .With("TableId", tableId)
+                .With("IndexTableId", indexTableId);
+
+            THROW_ERROR_EXCEPTION(
+                NObjectClient::EErrorCode::RequestInvolvesSequoia,
+                "In Sequoia secondary index must be created via dedicated 2-phase commit initiated by Cypress proxy");
         }
 
         auto* table = GetTableNodeOrThrow(tableId);
@@ -952,7 +1028,7 @@ public:
             if (!indexTable->SecondaryIndices().empty()) {
                 THROW_ERROR_EXCEPTION("Cannot use a table with indices as an index");
             }
-            if (indexTable->GetIndexTo()) {
+            if (indexTable->GetIndexTo() && !skipIsAlreadyIndexCheck) {
                 THROW_ERROR_EXCEPTION("Index cannot have multiple primary tables");
             }
             if (table->GetIndexTo()) {
@@ -1020,19 +1096,68 @@ public:
             }
         }
 
-        auto secondaryIndexId = Bootstrap_->GetObjectManager()->GenerateId(EObjectType::SecondaryIndex, hintId);
+        return {table, indexTable};
+    }
 
-        auto* secondaryIndex = SecondaryIndexMap_.Insert(
-            secondaryIndexId,
-            TPoolAllocator::New<TSecondaryIndex>(secondaryIndexId));
-        // A single reference ensures that index object is deleted when either primary or index table is deleted.
-        YT_VERIFY(secondaryIndex->RefObject() == 1);
+    TSecondaryIndex* ValidateAndCreateSecondaryIndex(
+        TObjectId hintId,
+        IAttributeDictionary* attributes) override
+    {
+        YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
+
+        auto parameters = GetAndRemoveSecondaryIndexParameters(attributes);
+
+        auto [table, indexTable] = ValidateSecondaryIndexCreationAndGetTables(
+            parameters.Kind,
+            parameters.TableId,
+            parameters.IndexTableId,
+            parameters.Predicate,
+            parameters.UnfoldedColumns,
+            parameters.EvaluatedColumnsSchema,
+            /*skipIsAlreadyIndexCheck*/ false);
+
+        auto* secondaryIndex = CreateRawSecondaryIndexObject(hintId);
+
+        secondaryIndex->SetTableId(parameters.TableId);
+        secondaryIndex->SetIndexTableId(parameters.IndexTableId);
+        secondaryIndex->SetKind(parameters.Kind);
+        secondaryIndex->Predicate() = std::move(parameters.Predicate);
+        secondaryIndex->UnfoldedColumns() = std::move(parameters.UnfoldedColumns);
+        secondaryIndex->EvaluatedColumnsSchema() = std::move(parameters.EvaluatedColumnsSchema);
+
+        if (table->IsNative()) {
+            indexTable->SetIndexTo(secondaryIndex);
+            if (table->IsExternal()) {
+                secondaryIndex->ExternalCellTags() = {table->GetExternalCellTag()};
+            }
+        }
+        InsertOrCrash(table->MutableSecondaryIndices(), secondaryIndex);
+
+        return secondaryIndex;
+    }
+
+    TSecondaryIndex* CreateSecondaryIndex(
+        TObjectId hintId,
+        ESecondaryIndexKind kind,
+        TTableNode* table,
+        TTableNode* indexTable, // May be null on external cell.
+        TTableId indexTableId,
+        std::optional<std::string> predicate,
+        std::optional<TUnfoldedColumns> unfoldedColumns,
+        TTableSchemaPtr evaluatedColumnsSchema) noexcept override
+    {
+        YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
+
+        YT_VERIFY(!indexTable || indexTable->GetId() == indexTableId);
+
+        auto* secondaryIndex = CreateRawSecondaryIndexObject(hintId);
+
         secondaryIndex->SetKind(kind);
-        secondaryIndex->SetTableId(tableId);
+        secondaryIndex->SetTableId(table->GetId());
         secondaryIndex->SetIndexTableId(indexTableId);
-        secondaryIndex->SetExternalCellTag(table->IsNative()
-            ? table->GetExternalCellTag()
-            : NotReplicatedCellTagSentinel);
+        if (table->IsNative() && table->IsExternal()) {
+            secondaryIndex->ExternalCellTags() = {table->GetExternalCellTag()};
+        }
         secondaryIndex->Predicate() = std::move(predicate);
         secondaryIndex->UnfoldedColumns() = std::move(unfoldedColumns);
         secondaryIndex->EvaluatedColumnsSchema() = std::move(evaluatedColumnsSchema);
@@ -1827,7 +1952,6 @@ private:
         // Getting rid of an artificial ref.
         objectManager->UnrefObject(schema);
     }
-
 
     void Clear() override
     {

@@ -120,6 +120,8 @@ class TChunkPoolOutputBase
 {
 public:
     i64 GetLocality(NNodeTrackerClient::TNodeId nodeId) const override;
+
+    void AttachJobSizeAdjuster(const IJobSizeAdjusterPtr& jobSizeAdjuster) override;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -264,6 +266,19 @@ DEFINE_REFCOUNTED_TYPE(IPersistentChunkPool)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct IChunkPoolWithRemainingInputAccess
+    : public virtual IChunkPool
+{
+    //! Teleports all remaining input, then discards it from the pool.
+    //! Mapped slices must be teleportable. Sampling must be disabled.
+    //! Previously issued input cookies remain valid for Suspend() and Resume().
+    virtual void TeleportRemainingChunks(const TInputChunkMappingPtr& chunkMapping) = 0;
+};
+
+DEFINE_REFCOUNTED_TYPE(IChunkPoolWithRemainingInputAccess)
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct IMultiChunkPool
     : public virtual IMultiChunkPoolInput
     , public virtual IMultiChunkPoolOutput
@@ -283,6 +298,10 @@ struct IShuffleChunkPool
 {
     virtual IPersistentChunkPoolInputPtr GetInput() = 0;
     virtual IPersistentChunkPoolOutputPtr GetOutput(int partitionIndex) = 0;
+
+    virtual bool AreOutputsFinalized() const = 0;
+
+    DECLARE_INTERFACE_SIGNAL(void(), OutputsFinalized);
 
     // TODO(apollo1321): These methods should be removed. It is better to fix and use counters.
     virtual i64 GetTotalDataSliceCount() const = 0;

@@ -222,6 +222,7 @@ struct TBlackboxCookieAuthenticatorConfig
     std::string Domain;
 
     std::optional<std::string> CsrfSecret;
+    std::optional<std::string> CsrfSecretPath;
     TDuration CsrfTokenTtl;
 
     bool GetUserTicket;
@@ -642,7 +643,7 @@ struct TAuthenticationManagerConfig
     //! If set, enables LDAP password authentication in the cookie login handler.
     TLdapServiceConfigPtr LdapService;
 
-    std::string GetCsrfSecret() const;
+    std::string LoadCsrfSecret() const;
 
     TInstant GetCsrfTokenExpirationTime() const;
 

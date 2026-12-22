@@ -20,10 +20,9 @@ import asyncio
 import builtins
 import functools
 import socket
-import sys
+from collections.abc import Callable
 from typing import (
     Any,
-    Callable,
     TypeVar,
     cast,
 )
@@ -73,7 +72,7 @@ def _handle_reauth(func: F) -> F:
                 return func(*args, **kwargs)
             raise
 
-    return cast(F, inner)
+    return cast("F", inner)
 
 
 def _getaddrinfo(
@@ -94,15 +93,5 @@ def _getaddrinfo(
         return socket.getaddrinfo(host, port, **kwargs)
 
 
-if sys.version_info >= (3, 10):
-    next = builtins.next
-    iter = builtins.iter
-else:
-
-    def next(cls: Any) -> Any:
-        """Compatibility function until we drop 3.9 support: https://docs.python.org/3/library/functions.html#next."""
-        return cls.__next__()
-
-    def iter(cls: Any) -> Any:
-        """Compatibility function until we drop 3.9 support: https://docs.python.org/3/library/functions.html#next."""
-        return cls.__iter__()
+next = builtins.next
+iter = builtins.iter

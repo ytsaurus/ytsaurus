@@ -98,32 +98,40 @@ public:
             .ToUncancelable();
     }
 
-    TFuture<i64> WriteRecord(TSharedRef record) noexcept override
+    TFuture<i64> WriteReplicated(TSharedRef record) noexcept override
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
 
-        std::vector<TSharedRef> recordParts{std::move(record)};
+        if (Options_->ErasureCodec != NErasure::ECodec::None) {
+            return MakeFuture<i64>(TError("Erasure journal chunks require encoded record parts"));
+        }
+
         return BIND(&TJournalChunkWriter::DoWriteRecord,
             MakeStrong(this),
-            Passed(std::move(recordParts)),
-            /*alreadyEncoded*/ false)
+            Passed(TJournalRecordParts(ReplicaCount_, record)))
             .AsyncVia(Invoker_)
             .Run();
     }
 
-    TFuture<void> WriteEncodedRecordParts(std::vector<TSharedRef> recordParts) noexcept override
+    TFuture<i64> WriteErasureCoded(TJournalRecordParts recordParts) noexcept override
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
 
-        YT_VERIFY(Options_->ErasureCodec != NErasure::ECodec::None);
+        if (Options_->ErasureCodec == NErasure::ECodec::None) {
+            return MakeFuture<i64>(TError("Replicated journal chunks require an unencoded record"));
+        }
+        if (std::ssize(recordParts) != ReplicaCount_) {
+            return MakeFuture<i64>(TError("Wrong number of record parts for codec %Qlv: expected %v, got %v",
+                Options_->ErasureCodec,
+                ReplicaCount_,
+                std::ssize(recordParts)));
+        }
 
         return BIND(&TJournalChunkWriter::DoWriteRecord,
             MakeStrong(this),
-            Passed(std::move(recordParts)),
-            /*alreadyEncoded*/ true)
+            Passed(std::move(recordParts)))
             .AsyncVia(Invoker_)
-            .Run()
-            .AsVoid();
+            .Run();
     }
 
     bool IsCloseDemanded() const override
@@ -243,15 +251,19 @@ private:
     struct TRecord
         : public TRefCounted
     {
-        i64 Index = -1;
-
-        std::vector<TSharedRef> ReplicaParts;
+        const i64 Index;
+        const TJournalRecordParts ReplicaParts;
 
         TPromise<void> QuorumFlushedPromise = NewPromise<void>();
 
         int FlushedReplicaCount = 0;
 
         TCpuInstant StartTime = GetCpuInstant();
+
+        TRecord(i64 index, TJournalRecordParts replicaParts)
+            : Index(index)
+            , ReplicaParts(std::move(replicaParts))
+        { }
     };
 
     using TRecordPtr = TIntrusivePtr<TRecord>;
@@ -512,7 +524,7 @@ private:
         }
     }
 
-    TFuture<i64> DoWriteRecord(std::vector<TSharedRef> recordParts, bool alreadyEncoded)
+    TFuture<i64> DoWriteRecord(TJournalRecordParts recordParts)
     {
         YT_ASSERT_INVOKER_AFFINITY(Invoker_);
 
@@ -525,7 +537,7 @@ private:
             return MakeFuture<i64>(error);
         }
 
-        auto record = CreateRecord(std::move(recordParts), alreadyEncoded);
+        auto record = New<TRecord>(NextRecordIndex_++, std::move(recordParts));
         PendingRecords_.push_back(record);
 
         MaybeFlushNodes();
@@ -917,39 +929,6 @@ private:
         TDelayedExecutor::CancelAndClear(CurrentRecordsFlushCookie_);
 
         YT_TLOG_DEBUG("Journal chunk writer finished");
-    }
-
-    TRecordPtr CreateRecord(std::vector<TSharedRef> recordParts, bool alreadyEncoded)
-    {
-        YT_ASSERT_INVOKER_AFFINITY(Invoker_);
-
-        auto record = New<TRecord>();
-        record->Index = NextRecordIndex_++;
-
-        record->ReplicaParts.reserve(ReplicaCount_);
-        if (Options_->ErasureCodec == NErasure::ECodec::None) {
-            YT_VERIFY(recordParts.size() == 1);
-            for (int index = 0; index < ReplicaCount_; ++index) {
-                record->ReplicaParts.push_back(recordParts[0]);
-            }
-        } else {
-            std::vector<TSharedRef> encodedParts;
-            if (alreadyEncoded) {
-                YT_VERIFY(ReplicaCount_ == std::ssize(recordParts));
-                encodedParts = std::move(recordParts);
-            } else {
-                YT_VERIFY(recordParts.size() == 1);
-                auto encodingResult = EncodeErasureJournalRows(
-                    NErasure::GetCodecOrThrow(Options_->ErasureCodec),
-                    recordParts);
-                YT_VERIFY(std::ssize(encodingResult) == 1);
-                encodedParts = std::move(encodingResult[0]);
-            }
-
-            record->ReplicaParts = std::move(encodedParts);
-        }
-
-        return record;
     }
 
     const TRecordPtr& GetPendingRecord(i64 index)

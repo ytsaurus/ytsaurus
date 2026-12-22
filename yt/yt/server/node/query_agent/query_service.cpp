@@ -53,6 +53,7 @@
 #include <yt/yt/library/query/distributed/public.h>
 
 #include <yt/yt/library/query/engine_api/evaluator.h>
+#include <yt/yt/library/query/engine_api/query_engine_config.h>
 
 #include <yt/yt/ytlib/query_client/query_service_proxy.h>
 #include <yt/yt/ytlib/query_client/functions_cache.h>
@@ -170,6 +171,29 @@ void ValidateColumnFilterContainsAllKeyColumns(
                 columnIndex);
         }
     }
+}
+
+//! Returns the number of rows of an ordered tablet that reside in chunk stores
+//! (including trimmed ones); returns null for sorted tablets.
+//! NB: Store flushes are coordinated by master, so this never exceeds master's @flushed_row_count.
+std::optional<i64> GetFlushedRowCount(const NTabletNode::TTabletSnapshotPtr& tabletSnapshot)
+{
+    if (tabletSnapshot->PhysicalSchema->IsSorted()) {
+        return std::nullopt;
+    }
+
+    const auto& stores = tabletSnapshot->OrderedStores;
+    for (auto it = stores.rbegin(); it != stores.rend(); ++it) {
+        const auto& store = *it;
+        if (!store->IsDynamic()) {
+            return store->GetStartingRowIndex() + store->GetRowCount();
+        }
+    }
+
+    // No chunk stores: either all of them have been trimmed or nothing has been flushed yet.
+    return stores.empty()
+        ? tabletSnapshot->TotalRowCount
+        : stores.front()->GetStartingRowIndex();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -412,6 +436,17 @@ private:
         auto queryOptions = FromProto<TQueryOptions>(request->options());
         queryOptions.InputRowLimit = request->query().input_row_limit();
         queryOptions.OutputRowLimit = request->query().output_row_limit();
+
+        if (auto singletonsConfig = TSingletonManager::GetDynamicConfig()) {
+            auto queryEngineConfig = singletonsConfig->GetSingletonConfig<TQueryEngineDynamicConfig>();
+            queryOptions.MaxJitStackFrameSize = queryEngineConfig->MaxJitStackFrameSize;
+        }
+
+        // COMPAT(sabdenovch)
+        if (!request->query().has_scan_order()) {
+            auto* mutableQuery = const_cast<TQuery*>(query.Get());
+            mutableQuery->ScanOrder = DeriveLegacyScanOrder(query, queryOptions.AllowUnorderedGroupByWithLimit);
+        }
 
         auto requestFeatureFlags = MostFreshFeatureFlags();
 
@@ -659,7 +694,7 @@ private:
             context->Reply();
         } else {
             auto throttler = GetUserBackendOutThrottler();
-            context->ReplyFrom(future.AsUnique().Apply(BIND(
+            auto replyFuture = future.AsUnique().Apply(BIND(
                 [
                     =,
                     context = context,
@@ -668,7 +703,15 @@ private:
                     YT_VERIFY(std::ssize(results) == tabletCount);
                     response->Attachments() = std::move(results);
                     throttler->Acquire(GetAttachmentBytes(response));
-                })));
+                }));
+
+            // NB: Dispatch cancelation (e.g. due to RPC timeout) from DelayedExecutor to the lookup invoker.
+            context->ReplyFrom(
+                replyFuture,
+                BIND([replyFuture] (const TError& error) {
+                    replyFuture.Cancel(error);
+                })
+                    .Via(GetCurrentInvoker()));
         }
     }
 
@@ -751,6 +794,11 @@ private:
                 // NB: We rely on replication progress here instead of barrier timestamp since barrier timestamp could correspond to another era,
                 // e.g. consider sync -> async change when replication progress is still in sync period and barrier is already in async.
                 auto replicationProgress = tabletSnapshot->TabletRuntimeData->ReplicationProgress.Acquire();
+                if (!replicationProgress) {
+                    THROW_ERROR_EXCEPTION(
+                        "Cannot pull rows from tablet %v: replication progress is missing",
+                        tabletId);
+                }
 
                 if (upperTimestamp && !IsReplicationProgressGreaterOrEqual(*replicationProgress, upperTimestamp)) {
                     upperTimestamp = NullTimestamp;
@@ -903,6 +951,7 @@ private:
             protoTabletInfo->set_barrier_timestamp(ToProto(tabletSnapshot->TabletCellRuntimeData->BarrierTimestamp.load()));
             protoTabletInfo->set_total_row_count(tabletSnapshot->TabletRuntimeData->TotalRowCount.load());
             protoTabletInfo->set_trimmed_row_count(tabletSnapshot->TabletRuntimeData->TrimmedRowCount.load());
+            YT_OPTIONAL_SET_PROTO(protoTabletInfo, flushed_row_count, GetFlushedRowCount(tabletSnapshot));
             protoTabletInfo->set_delayed_lockless_row_count(tabletSnapshot->TabletRuntimeData->DelayedLocklessRowCount.load());
             protoTabletInfo->set_last_write_timestamp(ToProto(tabletSnapshot->TabletRuntimeData->LastWriteTimestamp.load()));
 
@@ -1067,6 +1116,10 @@ private:
 
                 struct TReadDynamicStoreTag { };
                 auto mergedRef = MergeRefsToRef<TReadDynamicStoreTag>(data);
+                mergedRef = TrackMemory(
+                    Bootstrap_->GetNodeMemoryUsageTracker(),
+                    EMemoryCategory::ReadDynamicStore,
+                    std::move(mergedRef));
                 dataWeight += mergedRef.size();
 
                 auto throttleResult = WaitFor(bandwidthThrottler->Throttle(mergedRef.size()));
@@ -1149,6 +1202,10 @@ private:
 
                 struct TReadDynamicStoreTag { };
                 auto mergedRef = MergeRefsToRef<TReadDynamicStoreTag>(data);
+                mergedRef = TrackMemory(
+                    Bootstrap_->GetNodeMemoryUsageTracker(),
+                    EMemoryCategory::ReadDynamicStore,
+                    std::move(mergedRef));
                 dataWeight += mergedRef.size();
 
                 auto throttleResult = WaitFor(bandwidthThrottler->Throttle(mergedRef.size()));
@@ -1661,6 +1718,7 @@ private:
 
         auto* response = &context->Response();
         response->Attachments() = std::move(result.Rowsets);
+        response->set_response_size_limit_reached(result.ResponseSizeLimitReached);
         throttler->Acquire(GetAttachmentBytes(response));
     }
 

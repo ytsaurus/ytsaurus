@@ -18,6 +18,7 @@ class TReqRemount;
 class TReqFreeze;
 class TReqUnfreeze;
 class TReqReshard;
+class TReqTwoPhaseAlter;
 
 class TReqRegisterTransactionActions;
 class TRspRegisterTransactionActions;
@@ -41,6 +42,7 @@ DEFINE_ENUM(ETabletBackgroundActivity,
     ((Rotation)             (4))
     ((Pull)                 (5))
     ((DictionaryBuilding)   (6))
+    ((HunkChunkSweep)       (7))
 );
 
 DEFINE_ENUM(ETabletCellLifeStage,
@@ -64,13 +66,13 @@ DEFINE_ENUM(ETabletServiceFeatures,
     ((WriteGenerations)         (0))
     ((SharedWriteLocks)         (1))
     ((DelayedWrite)             (2))
+    ((ReplicationFences)        (3))
 );
 
 ////////////////////////////////////////////////////////////////////////////////
 
 constexpr int TypicalPeerCount = 5;
 constexpr int MaxPeerCount = 10;
-constexpr int MaxTabletCount = 10000;
 
 constexpr int MaxDynamicMemoryPoolWeight = 1000;
 // NB: The product of maximum node memory limit, pool weight and tablet slot count

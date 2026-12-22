@@ -55,16 +55,16 @@ EOT
 
 ##########################################################################################
 
-FROM golang:1.22.12 AS pprof-builder
+FROM golang:1.27.4 AS pprof-builder
 ENV CGO_ENABLED=0
 ENV GOBIN=/
-RUN go install github.com/google/pprof@v0.0.0-20200417002340-c6e0a841f49a
+RUN go install github.com/google/pprof@v0.0.0-20261118010117-084b33a85f63
 
 ##########################################################################################
 
 FROM ubuntu-base AS base
 
-ARG NVIDIA_CONTAINER_TOOLKIT_VERSION="1.17.8-1"
+ARG NVIDIA_CONTAINER_TOOLKIT_VERSION="1.20.2-1"
 ARG INSTALL_NVIDIA_PACKAGES="false"
 
 USER root
@@ -447,6 +447,10 @@ COPY ./ytserver-all /usr/bin/ytserver-all
 RUN ln -s /usr/bin/ytserver-all /usr/bin/ytserver-query-tracker
 
 COPY ./ytserver-yql-agent /usr/bin/ytserver-yql-agent
+COPY ./qtworker /usr/bin/qtworker
+COPY ./udf_resolver /usr/bin/udf_resolver
+COPY ./libyql_udf_dep_stub.so /usr/lib/libyql_udf_dep_stub.so
+COPY ./udf_admin /usr/bin/udf_admin
 COPY ./mrjob /usr/bin/mrjob
 COPY ./dq_vanilla_job /usr/bin/dq_vanilla_job
 COPY ./dq_vanilla_job.lite /usr/bin/dq_vanilla_job.lite
@@ -460,8 +464,7 @@ RUN ln -s /usr/lib/yql/liblibaio-dynamic.so /usr/bin/liblibaio-dynamic.so
 COPY ./init_query_tracker_state /usr/bin/init_query_tracker_state
 
 # Query tracker credits files.
-COPY ./credits/ytserver-all.CREDITS /usr/bin/ytserver-all.CREDITS
-COPY ./credits/init_query_tracker_state.CREDITS /usr/bin/init_query_tracker_state.CREDITS
+COPY ./credits/*.CREDITS /usr/bin/
 
 FROM scratch AS query-tracker
 COPY --from=query-tracker-bloated / /
@@ -566,7 +569,8 @@ RUN . ${ODIN_VIRTUAL_ENV}/bin/activate \
 RUN . ${ODIN_VIRTUAL_ENV}/bin/activate \
     && pip install -r ${ODIN_SOURCE_ROOT}/requirements.txt \
     && pip install ytsaurus-client ytsaurus-yson ytsaurus-rpc-driver \
-    && pip install $PYTHON_ROOT/dist/*
+    && pip install $PYTHON_ROOT/dist/* \
+    && pip uninstall -y pip
 
 RUN mkdir -p ${ODIN_CHECKS_DIR} \
     && mkdir -p ${ODIN_CHECKS_DATA_DIR} \

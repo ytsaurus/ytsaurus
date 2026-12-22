@@ -134,6 +134,11 @@ public:
         return OKFuture;
     }
 
+    THashSet<std::string> GenerateStrongOrderingTags(TTransactionId /*transactionId*/) override
+    {
+        return {};
+    }
+
     void PrepareTransactionCommit(
         TTransactionId transactionId,
         const TTransactionPrepareOptions& options) override
@@ -266,12 +271,7 @@ public:
 
         transaction->SetPersistentState(ETransactionState::Aborted);
 
-        // COMPAT(kvk1920)
-        RunAbortTransactionActions(
-            transaction,
-            options,
-            /*requireLegacyBehavior*/ NHydra::HasMutationContext() &&
-                NHydra::GetCurrentMutationContext()->Request().Reign < static_cast<int>(EChaosReign::FixTransactionActionAbort));
+        RunAbortTransactionActions(transaction, options);
 
         YT_TLOG_DEBUG("Transaction aborted")
             .With("TransactionId", transactionId)
@@ -562,13 +562,6 @@ private:
         }
 
         if (ClockClusterTag_ == InvalidCellTag) {
-            return;
-        }
-
-        // COMPAT(osidorkin)
-        if (timestampClusterTag == InvalidCellTag &&
-            GetCurrentMutationContext()->Request().Reign < ToUnderlying(EChaosReign::ClockClusterTagValidation))
-        {
             return;
         }
 

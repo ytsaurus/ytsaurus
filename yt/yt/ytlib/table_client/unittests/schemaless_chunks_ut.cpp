@@ -29,6 +29,8 @@
 
 #include <yt/yt/core/concurrency/scheduler_api.h>
 
+#include <yt/yt/core/misc/protobuf_helpers.h>
+
 #include <yt/yt/core/ytree/convert.h>
 
 #include <yt/yt/core/yson/string.h>
@@ -43,6 +45,62 @@ using namespace NYson;
 
 using NChunkClient::TChunkReaderStatistics;
 using NChunkClient::NProto::TChunkSpec;
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TVersionedInterruptDescriptorTest, UpdatesBothKeyLimitFormats)
+{
+    auto makeKey = [] (i64 value) {
+        TUnversionedOwningRowBuilder builder;
+        builder.AddValue(MakeUnversionedInt64Value(value));
+        return builder.FinishRow();
+    };
+
+    TChunkSpec chunkSpec;
+    ToProto(chunkSpec.mutable_lower_limit()->mutable_key_bound_prefix(), makeKey(10));
+    ToProto(chunkSpec.mutable_upper_limit()->mutable_key_bound_prefix(), makeKey(40));
+    TDataSliceDescriptor dataSliceDescriptor(std::move(chunkSpec));
+
+    auto firstKey = makeKey(15);
+    auto firstUnreadKey = makeKey(20);
+    auto lastKey = makeKey(30);
+    const std::vector<TUnversionedRow> batch{firstKey, firstUnreadKey, lastKey};
+    auto checkDescriptor = [&] (
+        i64 unreadRowCount,
+        TUnversionedRow expectedPrefix,
+        TUnversionedRow expectedLegacyKey,
+        bool lowerInclusive)
+    {
+        SCOPED_TRACE(unreadRowCount);
+
+        auto descriptor = NDetail::BuildVersionedInterruptDescriptor(
+            dataSliceDescriptor,
+            TRange(batch),
+            unreadRowCount,
+            lastKey,
+            /*hasMore*/ true,
+            /*keyColumnCount*/ 1);
+
+        ASSERT_EQ(descriptor.UnreadDataSliceDescriptors.size(), 1u);
+        ASSERT_EQ(descriptor.ReadDataSliceDescriptors.size(), 1u);
+        const auto& lowerLimit = descriptor.UnreadDataSliceDescriptors.front().GetSingleChunk().lower_limit();
+        const auto& upperLimit = descriptor.ReadDataSliceDescriptors.front().GetSingleChunk().upper_limit();
+
+        ASSERT_TRUE(lowerLimit.has_key_bound_prefix());
+        ASSERT_TRUE(upperLimit.has_key_bound_prefix());
+        ASSERT_TRUE(lowerLimit.has_legacy_key());
+        ASSERT_TRUE(upperLimit.has_legacy_key());
+        EXPECT_EQ(expectedPrefix, NYT::FromProto<TLegacyOwningKey>(lowerLimit.key_bound_prefix()));
+        EXPECT_EQ(expectedPrefix, NYT::FromProto<TLegacyOwningKey>(upperLimit.key_bound_prefix()));
+        EXPECT_EQ(expectedLegacyKey, NYT::FromProto<TLegacyOwningKey>(lowerLimit.legacy_key()));
+        EXPECT_EQ(expectedLegacyKey, NYT::FromProto<TLegacyOwningKey>(upperLimit.legacy_key()));
+        EXPECT_EQ(lowerInclusive, lowerLimit.key_bound_is_inclusive());
+        EXPECT_EQ(!lowerInclusive, upperLimit.key_bound_is_inclusive());
+    };
+
+    checkDescriptor(/*unreadRowCount*/ 2, firstUnreadKey, firstUnreadKey, /*lowerInclusive*/ true);
+    checkDescriptor(/*unreadRowCount*/ 0, lastKey, GetKeySuccessor(lastKey), /*lowerInclusive*/ false);
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -375,6 +433,87 @@ INSTANTIATE_TEST_SUITE_P(Sorted,
 // ToDo(psushin):
 //  1. Test sampling.
 //  2. Test system columns.
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TSchemalessChunkBlockSamplingTest
+    : public ::testing::TestWithParam<std::tuple<EOptimizeFor, double>>
+{ };
+
+TEST_P(TSchemalessChunkBlockSamplingTest, LowerKeyBound)
+{
+    auto [optimizeFor, samplingRate] = GetParam();
+    auto schema = New<TTableSchema>(std::vector<TColumnSchema>{
+        TColumnSchema("key", EValueType::Int64).SetSortOrder(ESortOrder::Ascending),
+        TColumnSchema("value", EValueType::String),
+    });
+    auto nameTable = TNameTable::FromSchemaStable(*schema);
+
+    TChunkedMemoryPool pool;
+    const std::string value(100'000, 'z');
+    std::vector<TUnversionedRow> rows;
+    for (int index = 0; index < 100; ++index) {
+        auto row = TMutableUnversionedRow::Allocate(&pool, 2);
+        row[0] = MakeUnversionedInt64Value(index, nameTable->GetId("key"));
+        row[1] = MakeUnversionedStringValue(value, nameTable->GetId("value"));
+        rows.push_back(row);
+    }
+
+    auto memoryWriter = New<TMemoryWriter>();
+    auto writerConfig = New<TChunkWriterConfig>();
+    writerConfig->BlockSize = 256;
+    auto writerOptions = New<TChunkWriterOptions>();
+    writerOptions->OptimizeFor = optimizeFor;
+    auto chunkWriter = CreateSchemalessChunkWriter(
+        writerConfig,
+        writerOptions,
+        schema,
+        nameTable,
+        memoryWriter,
+        /*writeBlocksOptions*/ {},
+        /*dataSink*/ std::nullopt);
+    Y_UNUSED(chunkWriter->Write(rows));
+    ASSERT_TRUE(WaitForFast(chunkWriter->Close()).IsOK());
+    ASSERT_GT(std::ssize(memoryWriter->GetBlocks()), 1);
+
+    auto chunkState = New<TChunkState>(TChunkState{
+        .BlockCache = GetNullBlockCache(),
+        .TableSchema = schema,
+    });
+    ToProto(chunkState->ChunkSpec.mutable_chunk_id(), NullChunkId);
+    auto readerConfig = New<TChunkReaderConfig>();
+    readerConfig->SamplingMode = ESamplingMode::Block;
+    readerConfig->SamplingRate = samplingRate;
+    auto lowerReadLimit = ReadLimitFromLegacyReadLimit(
+        TLegacyReadLimit().SetLegacyKey(YsonToKey("50")),
+        /*isUpper*/ false,
+        /*keyLength*/ 1);
+    auto chunkReader = CreateSchemalessRangeChunkReader(
+        CreateColumnEvaluatorCache(New<NQueryClient::TColumnEvaluatorCacheConfig>()),
+        std::move(chunkState),
+        New<TColumnarChunkMeta>(*memoryWriter->GetChunkMeta()),
+        readerConfig,
+        TChunkReaderOptions::GetDefault(),
+        CreateMemoryReader(memoryWriter->GetChunkMeta(), memoryWriter->GetBlocks()),
+        nameTable,
+        /*chunkReadOptions*/ {},
+        schema->GetSortColumns(),
+        /*omittedInaccessibleColumns*/ {},
+        TColumnFilter(),
+        TReadRange(lowerReadLimit, TReadLimit()));
+
+    std::vector<TUnversionedRow> expected;
+    if (samplingRate == 1.0) {
+        expected.assign(rows.begin() + 50, rows.end());
+    }
+    CheckSchemalessResult(expected, chunkReader, /*keyColumnCount*/ 1);
+}
+
+INSTANTIATE_TEST_SUITE_P(Formats,
+    TSchemalessChunkBlockSamplingTest,
+    ::testing::Combine(
+        ::testing::Values(EOptimizeFor::Scan, EOptimizeFor::Lookup),
+        ::testing::Values(0.0, 1.0)));
 
 ////////////////////////////////////////////////////////////////////////////////
 

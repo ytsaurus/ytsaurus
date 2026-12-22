@@ -481,6 +481,21 @@ func (a HTTPAPI) HandleDescribeOptions(w http.ResponseWriter, r *http.Request, p
 	a.ReplyOK(w, options)
 }
 
+var DescribeDefaultOptionsCmdDescriptor = CmdDescriptor{
+	Name:        "describe_default_options",
+	Description: "get default speclet options",
+	Handler:     HTTPAPI.HandleDescribeDefaultOptions,
+}
+
+func (a HTTPAPI) HandleDescribeDefaultOptions(w http.ResponseWriter, r *http.Request, params map[string]any) {
+	options, err := a.API.DescribeDefaultOptions()
+	if err != nil {
+		a.ReplyWithError(w, err)
+		return
+	}
+	a.ReplyOK(w, options)
+}
+
 var GetSecretsCmdDescriptor = CmdDescriptor{
 	Name:        "get_secrets",
 	Parameters:  []CmdParameter{AliasParameter},
@@ -557,6 +572,7 @@ var AllCommands = []CmdDescriptor{
 	RestartCmdDescriptor,
 	StopCmdDescriptor,
 	DescribeOptionsCmdDescriptor,
+	DescribeDefaultOptionsCmdDescriptor,
 	GetSecretsCmdDescriptor,
 	SetSecretsCmdDescriptor,
 	ResumeCmdDescriptor,
@@ -564,7 +580,8 @@ var AllCommands = []CmdDescriptor{
 
 func ControllerRouter(cfg HTTPAPIConfig, family string, cf strawberry.ControllerFactory, l log.Logger) chi.Router {
 	var clusters []string
-	for _, clusterInfo := range cfg.ClusterInfos {
+	for _, apiCfg := range cfg.ClusterConfigs {
+		clusterInfo := apiCfg.AgentInfo
 		if clusterInfo.Family == family {
 			clusters = append(clusters, clusterInfo.Proxy)
 			clusters = append(clusters, cfg.LocationAliases[clusterInfo.Proxy]...)
@@ -584,7 +601,8 @@ func ControllerRouter(cfg HTTPAPIConfig, family string, cf strawberry.Controller
 		HandleDescribe(w, r, commands, clusters, l)
 	})
 
-	for _, clusterInfo := range cfg.ClusterInfos {
+	for _, apiCfg := range cfg.ClusterConfigs {
+		clusterInfo := apiCfg.AgentInfo
 		if clusterInfo.Family != family {
 			continue
 		}
@@ -598,13 +616,11 @@ func ControllerRouter(cfg HTTPAPIConfig, family string, cf strawberry.Controller
 			l.Fatal("failed to create yt client", log.Error(err), log.String("cluster", proxy))
 		}
 
-		apiCfg := cfg.BaseAPIConfig
-		apiCfg.AgentInfo = clusterInfo
+		apiCfg.Deprecated = cf.Deprecated
 
-		locDefaultSpeclet := cfg.LocationControllerDefaultSpeclet[proxy][family]
-		ctlCfg, err := strawberry.AddDefaultSpecletToConfig(cf.Config, locDefaultSpeclet)
-		if err != nil {
-			l.Fatal("failed to add location default speclet", log.Error(err))
+		ctlCfg, ok := cfg.LocationControllerConfigs[proxy][family]
+		if !ok {
+			ctlCfg = cf.Config
 		}
 
 		ctl := cf.Ctor(l, ytc, clusterInfo.StrawberryRoot, proxy, ctlCfg)
@@ -642,10 +658,10 @@ func ControllerRouter(cfg HTTPAPIConfig, family string, cf strawberry.Controller
 func NewServer(c HTTPAPIConfig, l log.Logger) *httpserver.HTTPServer {
 	hr := hostrouter.New()
 	routers := map[string]chi.Router{}
-	for family, cf := range c.BaseAPIConfig.ControllerFactories {
+	for family, cf := range c.ControllerFactories {
 		routers[family] = ControllerRouter(c, family, cf, log.With(l, log.String("family", family)))
 	}
-	for host, family := range c.BaseAPIConfig.ControllerMappingsOrDefault() {
+	for host, family := range c.ControllerMappingsOrDefault() {
 		hr.Map(host, routers[family])
 	}
 	return httpserver.New(c.Endpoint, hr)

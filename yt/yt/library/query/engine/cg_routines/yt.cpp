@@ -249,7 +249,7 @@ void StoredReplicaSetMerge(
     char* outputBuffer = Allocate(context, bufferSize);
 
     TMemoryOutput output(outputBuffer, bufferSize);
-    TYsonWriter writer(&output, EYsonFormat::Binary);
+    TBufferedYsonWriter writer(&output, EYsonFormat::Binary);
 
     BuildYsonFluently(&writer)
         .BeginList()
@@ -281,7 +281,7 @@ void StoredReplicaSetFinalize(
     char* outputBuffer = Allocate(context, outputBufferSize);
 
     TMemoryOutput output(outputBuffer, outputBufferSize);
-    TYsonWriter writer(&output, EYsonFormat::Binary);
+    TBufferedYsonWriter writer(&output, EYsonFormat::Binary);
 
     DumpReplicas(&writer, replicasToAdd);
 
@@ -351,7 +351,7 @@ void LastSeenReplicaSetMerge(
     char* outputBuffer = Allocate(context, bufferSize);
 
     TMemoryOutput output(outputBuffer, bufferSize);
-    TYsonWriter writer(&output, EYsonFormat::Binary);
+    TBufferedYsonWriter writer(&output, EYsonFormat::Binary);
     DumpReplicas(&writer, lastSeenReplicas);
     writer.Flush();
 

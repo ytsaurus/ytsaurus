@@ -6,7 +6,14 @@ INCLUDE(${ARCADIA_ROOT}/yt/ya_cpp.make.inc)
 
 INCLUDE(${ARCADIA_ROOT}/yt/opensource.inc)
 
-ALLOCATOR(TCMALLOC)
+INCLUDE(${ARCADIA_ROOT}/yt/ya_allocator.inc)
+
+IF (CLANG AND OS_LINUX)
+    LDFLAGS(
+        -Wl,-z,max-page-size=0x200000
+        -Wl,-z,common-page-size=0x200000
+    )
+ENDIF()
 
 SRCS(
     yt/yt/server/all/main.cpp

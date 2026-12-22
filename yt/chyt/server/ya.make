@@ -21,20 +21,26 @@ PEERDIR(
     yt/yt/library/clickhouse_discovery
     yt/yt/library/clickhouse_functions
     yt/yt/library/cypress_election
+    yt/yt/library/dynamic_config
     yt/yt/library/orchid
     yt/yt/library/monitoring
     yt/yt/library/tracing/jaeger
     yt/yt/library/profiling/perf
     yt/yt/library/server_program
     yt/yt/library/signals
+    yt/yt/library/tz_types
     library/cpp/yt/mlock
     contrib/clickhouse/src
+    contrib/libs/cppkafka
+    contrib/libs/protobuf
     contrib/clickhouse/base/base
 )
 
 ADDINCL(
     contrib/clickhouse/src
     contrib/clickhouse/base
+    contrib/libs/cppkafka/include
+    contrib/libs/librdkafka/include
     contrib/libs/double-conversion
     contrib/clickhouse/base/poco/Foundation/include
     contrib/clickhouse/base/poco/Net/include
@@ -47,7 +53,9 @@ ADDINCL(
 
 SRCS(
     bootstrap.cpp
+    broker_topic.cpp
     ch_to_yt_converter.cpp
+    chunk_spec_cache.cpp
     clickhouse_config.cpp
     clickhouse_invoker.cpp
     clickhouse_server.cpp
@@ -63,6 +71,7 @@ SRCS(
     custom_data_types.cpp
     dictionary_access_control.cpp
     dictionary_source.cpp
+    dynamic_config_manager.cpp
     format.cpp
     function_helpers.cpp
     GLOBAL functions_version.cpp
@@ -79,6 +88,7 @@ SRCS(
     logger.cpp
     logging_transform.cpp
     materialized_view_coordinator.cpp
+    materialized_view_refresh_handler.cpp
     memory_watchdog.cpp
     object_lock.cpp
     poco_config.cpp
@@ -86,9 +96,11 @@ SRCS(
     private.cpp
     query_analyzer.cpp
     query_context.cpp
+    query_execution.cpp
     query_progress.cpp
     query_registry.cpp
     query_service.cpp
+    read_from_subquery_step.cpp
     read_from_yt_step.cpp
     read_plan.cpp
     read_range_inference.cpp

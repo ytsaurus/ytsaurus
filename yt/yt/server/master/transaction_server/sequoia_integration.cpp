@@ -16,7 +16,7 @@
 
 #include <yt/yt/ytlib/cypress_transaction_client/proto/cypress_transaction_service.pb.h>
 
-#include <yt/yt/ytlib/sequoia_client/connection.h>
+#include <yt/yt/ytlib/sequoia_client/client_cache.h>
 
 #include <yt/yt/client/hive/timestamp_map.h>
 
@@ -61,9 +61,7 @@ void StartCypressTransactionInSequoiaAndReply(
 {
     context->ReplyAndLogFrom(
         StartCypressTransaction(
-            bootstrap
-                ->GetSequoiaConnection()
-                ->CreateClient(context->GetAuthenticationIdentity()),
+            bootstrap->GetSequoiaClientCache()->Get(context->GetAuthenticationIdentity()),
             bootstrap->GetCellId(),
             &context->Request(),
             GetSequoiaTransactionFeatures(bootstrap),
@@ -79,9 +77,7 @@ TFuture<void> DoomCypressTransactionInSequoia(
     const NProto::TTransactionFinishRequest& request)
 {
     return DoomCypressTransaction(
-        bootstrap
-            ->GetSequoiaConnection()
-            ->CreateClient(std::move(authenticationIdentity)),
+        bootstrap->GetSequoiaClientCache()->Get(authenticationIdentity),
         bootstrap->GetCellId(),
         transactionId,
         request,
@@ -99,9 +95,7 @@ TFuture<TSharedRefArray> AbortCypressTransactionInSequoia(
     bool retry)
 {
     return AbortCypressTransaction(
-        bootstrap
-            ->GetSequoiaConnection()
-            ->CreateClient(std::move(authenticationIdentity)),
+        bootstrap->GetSequoiaClientCache()->Get(authenticationIdentity),
         bootstrap->GetCellId(),
         transactionId,
         force,
@@ -117,9 +111,7 @@ TFuture<TSharedRefArray> AbortExpiredCypressTransactionInSequoia(
     TTransactionId transactionId)
 {
     return AbortExpiredCypressTransaction(
-        bootstrap
-            ->GetSequoiaConnection()
-            ->CreateClient(GetRootAuthenticationIdentity()),
+        bootstrap->GetRootSequoiaClient(),
         bootstrap->GetCellId(),
         transactionId,
         GetSequoiaTransactionFeatures(bootstrap),
@@ -137,9 +129,7 @@ TFuture<TSharedRefArray> CommitCypressTransactionInSequoia(
     bool retry)
 {
     return CommitCypressTransaction(
-        bootstrap
-            ->GetSequoiaConnection()
-            ->CreateClient(std::move(authenticationIdentity)),
+        bootstrap->GetSequoiaClientCache()->Get(authenticationIdentity),
         bootstrap->GetCellId(),
         transactionId,
         std::move(prerequisiteTransactionIds),
@@ -159,9 +149,7 @@ TFuture<TSharedRefArray> FinishNonAliveCypressTransactionInSequoia(
     bool retry)
 {
     return FinishNonAliveCypressTransaction(
-        bootstrap
-            ->GetSequoiaConnection()
-            ->CreateClient(GetRootAuthenticationIdentity()),
+        bootstrap->GetRootSequoiaClient(),
         transactionId,
         mutationId,
         retry,
@@ -170,26 +158,27 @@ TFuture<TSharedRefArray> FinishNonAliveCypressTransactionInSequoia(
 
 TFuture<void> ReplicateCypressTransactionsInSequoiaAndSyncWithLeader(
     NCellMaster::TBootstrap* bootstrap,
-    std::vector<TTransactionId> transactionIds,
+    std::vector<TTransactionId> allTransactionIds,
     std::unique_ptr<NProto::TReqReturnBoomerang> boomerang,
-    NCypressClient::TNodeId sequoiaNodeIdToLock)
+    NCypressClient::TNodeId sequoiaNodeIdToLock,
+    bool useSeparateSequoiaTransactionPerCoordinator)
 {
     auto features = GetSequoiaTransactionFeatures(bootstrap);
 
-    TCellId cypressTransactionCoordinatorCellId = {};
-    if (!transactionIds.empty()) {
-        const auto& multicellManager = bootstrap->GetMulticellManager();
-        cypressTransactionCoordinatorCellId = multicellManager->GetCellId(CellTagFromId(transactionIds.front()));
-    }
+    auto needWaitUntilPreparedTransactionsFinished = false;
 
-    auto replicationFuture = OKFuture;
-    bool sequoiaTransactionNeeded = false;
-    if (!transactionIds.empty() || boomerang) {
-        sequoiaTransactionNeeded = true;
-        replicationFuture = ReplicateCypressTransactionsToCell(
-            bootstrap
-                ->GetSequoiaConnection()
-                ->CreateClient(GetRootAuthenticationIdentity()),
+    auto doReplicateCypressTransactions = [&] (
+        std::vector<TTransactionId> transactionIds,
+        std::unique_ptr<NProto::TReqReturnBoomerang> boomerang) {
+
+        TCellId cypressTransactionCoordinatorCellId = {};
+        if (!transactionIds.empty()) {
+            const auto& multicellManager = bootstrap->GetMulticellManager();
+            cypressTransactionCoordinatorCellId = multicellManager->GetCellId(CellTagFromId(transactionIds.front()));
+        }
+
+        auto [result, sequoiaTransactionCoordinatorCellId] = ReplicateCypressTransactionsToCell(
+            bootstrap->GetRootSequoiaClient(),
             std::move(transactionIds),
             bootstrap->GetCellId(),
             std::move(boomerang),
@@ -198,27 +187,57 @@ TFuture<void> ReplicateCypressTransactionsInSequoiaAndSyncWithLeader(
             features,
             TDispatcher::Get()->GetHeavyInvoker(),
             TransactionServerLogger());
+
+        if (sequoiaTransactionCoordinatorCellId && sequoiaTransactionCoordinatorCellId != bootstrap->GetCellId()) {
+            needWaitUntilPreparedTransactionsFinished = true;
+        }
+
+        return result;
+    };
+
+    auto replicationFuture = OKFuture;
+
+    if (useSeparateSequoiaTransactionPerCoordinator && !allTransactionIds.empty()) {
+        std::vector<TFuture<void>> asyncResults;
+
+        THashMap<TCellTag, std::vector<TTransactionId>> cellTagToTransactionIds;
+        for (auto transactionId : allTransactionIds) {
+            cellTagToTransactionIds[CellTagFromId(transactionId)].push_back(transactionId);
+        }
+
+        for (auto& [cellTag, cellTransactionIds] : cellTagToTransactionIds) {
+            std::unique_ptr<NProto::TReqReturnBoomerang> boomerangCopy;
+            if (boomerang) {
+                boomerangCopy = std::make_unique<NProto::TReqReturnBoomerang>(*boomerang);
+            }
+            asyncResults.push_back(doReplicateCypressTransactions(
+                std::move(cellTransactionIds),
+                std::move(boomerangCopy)));
+        }
+
+        replicationFuture = AllSucceeded(asyncResults);
+    } else { // COMPAT(shakurov)
+        replicationFuture = doReplicateCypressTransactions(
+            std::move(allTransactionIds),
+            std::move(boomerang));
     }
 
     return replicationFuture
         .Apply(BIND([
             hydraManager = bootstrap->GetHydraFacade()->GetHydraManager(),
-            latePrepare = cypressTransactionCoordinatorCellId == bootstrap->GetCellId(),
-            transactionManager = bootstrap->GetTransactionManager(),
-            sequoiaTransactionNeeded
+            needWaitUntilPreparedTransactionsFinished,
+            transactionManager = bootstrap->GetTransactionManager()
         ] {
             // NB: |sequoiaTransaction->Commit()| is set when Sequoia tx is
             // prepared on leader (and probably some of followers). Since we
             // want to know when replicated tx is actually available on _this_
-            // peer sync with leader is needed.
-            // Note that waiting for strongly ordered tx barrier isn't needed
-            // here because Sequoia transaction is coordinated by current cell:
-            // thanks to late prepare mode after transaction is prepared on
-            // coordinator its effects can be immediately observed on
-            // coordinator.
+            // peer, sync with leader is needed.
+            // Additionally, it may be necessary to wait for strongly ordered tx barrier
+            // if Sequoia transaction is not coordinated by the current (i.e. local) cell.
+            // (If it is, no waiting is necessary thanks to late prepare.)
             auto future = hydraManager->SyncWithLeader();
 
-            if (!latePrepare && sequoiaTransactionNeeded) {
+            if (needWaitUntilPreparedTransactionsFinished) {
                 future = future.Apply(BIND([transactionManager] {
                     return transactionManager->WaitUntilPreparedTransactionsFinished({NApi::NNative::SequoiaCypressOrderingTag});
                 }));

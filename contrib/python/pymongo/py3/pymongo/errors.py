@@ -19,13 +19,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
 from ssl import SSLCertVerificationError as _CertificateError  # noqa: F401
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Any
 
 from bson.errors import InvalidDocument
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping, Sequence
+
     from pymongo.results import ClientBulkWriteResult
     from pymongo.typings import _DocumentOut
 
@@ -33,7 +34,7 @@ if TYPE_CHECKING:
 class PyMongoError(Exception):
     """Base class for all PyMongo exceptions."""
 
-    def __init__(self, message: str = "", error_labels: Optional[Iterable[str]] = None) -> None:
+    def __init__(self, message: str = "", error_labels: Iterable[str] | None = None) -> None:
         super().__init__(message)
         self._message = message
         self._error_labels = set(error_labels or [])
@@ -84,8 +85,9 @@ class WaitQueueTimeoutError(ConnectionFailure):
 
 
 class AutoReconnect(ConnectionFailure):
-    """Raised when a connection to the database is lost and an attempt to
-    auto-reconnect will be made.
+    """Raised when a connection to the database is lost.
+
+    An attempt to auto-reconnect will be made.
 
     In order to auto-reconnect you must handle this exception, recognizing that
     the operation which caused it has not necessarily succeeded. Future
@@ -96,11 +98,11 @@ class AutoReconnect(ConnectionFailure):
     Subclass of :exc:`~pymongo.errors.ConnectionFailure`.
     """
 
-    errors: Union[Mapping[str, Any], Sequence[Any]]
-    details: Union[Mapping[str, Any], Sequence[Any]]
+    errors: Mapping[str, Any] | Sequence[Any]
+    details: Mapping[str, Any] | Sequence[Any]
 
     def __init__(
-        self, message: str = "", errors: Optional[Union[Mapping[str, Any], Sequence[Any]]] = None
+        self, message: str = "", errors: Mapping[str, Any] | Sequence[Any] | None = None
     ) -> None:
         error_labels = None
         if errors is not None:
@@ -124,9 +126,7 @@ class NetworkTimeout(AutoReconnect):
         return True
 
 
-def _format_detailed_error(
-    message: str, details: Optional[Union[Mapping[str, Any], list[Any]]]
-) -> str:
+def _format_detailed_error(message: str, details: Mapping[str, Any] | list[Any] | None) -> str:
     if details is not None:
         message = f"{message}, full error: {details}"
     return message
@@ -149,13 +149,13 @@ class NotPrimaryError(AutoReconnect):
     """
 
     def __init__(
-        self, message: str = "", errors: Optional[Union[Mapping[str, Any], list[Any]]] = None
+        self, message: str = "", errors: Mapping[str, Any] | list[Any] | None = None
     ) -> None:
         super().__init__(_format_detailed_error(message, errors), errors=errors)
 
 
 class ServerSelectionTimeoutError(AutoReconnect):
-    """Thrown when no MongoDB server is available for an operation
+    """Thrown when no MongoDB server is available for an operation.
 
     If there is no suitable server for an operation PyMongo tries for
     ``serverSelectionTimeoutMS`` (default 30 seconds) to find one, then
@@ -185,9 +185,9 @@ class OperationFailure(PyMongoError):
     def __init__(
         self,
         error: str,
-        code: Optional[int] = None,
-        details: Optional[Mapping[str, Any]] = None,
-        max_wire_version: Optional[int] = None,
+        code: int | None = None,
+        details: Mapping[str, Any] | None = None,
+        max_wire_version: int | None = None,
     ) -> None:
         error_labels = None
         base_backoff_ms = None
@@ -201,16 +201,16 @@ class OperationFailure(PyMongoError):
         self.__base_backoff_ms = base_backoff_ms
 
     @property
-    def _max_wire_version(self) -> Optional[int]:
+    def _max_wire_version(self) -> int | None:
         return self.__max_wire_version
 
     @property
-    def code(self) -> Optional[int]:
+    def code(self) -> int | None:
         """The error code returned by the server, if any."""
         return self.__code
 
     @property
-    def details(self) -> Optional[Mapping[str, Any]]:
+    def details(self) -> Mapping[str, Any] | None:
         """The complete error document returned by the server.
 
         Depending on the error that occurred, the error document
@@ -223,24 +223,25 @@ class OperationFailure(PyMongoError):
 
     @property
     def timeout(self) -> bool:
-        return self.__code in (50,)
+        return self.__code == 50
 
     @property
-    def _base_backoff_ms(self) -> Optional[float]:
+    def _base_backoff_ms(self) -> float | None:
         return self.__base_backoff_ms
 
 
 class CursorNotFound(OperationFailure):
-    """Raised while iterating query results if the cursor is
-    invalidated on the server.
+    """Raised while iterating query results if the cursor is invalidated on the server.
 
     .. versionadded:: 2.7
     """
 
 
 class ExecutionTimeout(OperationFailure):
-    """Raised when a database operation times out, exceeding the $maxTimeMS
-    set in the query or command option.
+    """Raised when a database operation times out.
+
+    The operation exceeded the $maxTimeMS set in the query or command
+    option.
 
     .. note:: Requires server version **>= 2.6.0**
 
@@ -267,8 +268,7 @@ class WriteError(OperationFailure):
 
 
 class WTimeoutError(WriteConcernError):
-    """Raised when a database operation times out (i.e. wtimeout expires)
-    before replication completes.
+    """Raised when a database operation times out (wtimeout expires) before replication completes.
 
     With newer versions of MongoDB the `details` attribute may include
     write concern fields like 'n', 'updatedExisting', or 'writtenTo'.
@@ -330,17 +330,17 @@ class ClientBulkWriteException(OperationFailure):
         return self.__class__, (self.details,)
 
     @property
-    def error(self) -> Optional[Any]:
-        """A top-level error that occurred when attempting to
-        communicate with the server or execute the bulk write.
+    def error(self) -> Any | None:
+        """A top-level error that occurred during this operation.
 
-        This value may not be populated if the exception was
-        thrown due to errors occurring on individual writes.
+        The error occurred when attempting to communicate with the server
+        or execute the bulk write. This value may not be populated if the
+        exception was thrown due to errors occurring on individual writes.
         """
         return self.details.get("error", None)
 
     @property
-    def write_concern_errors(self) -> Optional[list[WriteConcernError]]:
+    def write_concern_errors(self) -> list[WriteConcernError] | None:
         """Write concern errors that occurred during the bulk write.
 
         This list may have multiple items if more than one
@@ -349,7 +349,7 @@ class ClientBulkWriteException(OperationFailure):
         return self.details.get("writeConcernErrors", [])
 
     @property
-    def write_errors(self) -> Optional[list[WriteError]]:
+    def write_errors(self) -> list[WriteError] | None:
         """Errors that occurred during the execution of individual write operations.
 
         This list will contain at most one entry if the bulk write was ordered.
@@ -357,9 +357,11 @@ class ClientBulkWriteException(OperationFailure):
         return self.details.get("writeErrors", {})
 
     @property
-    def partial_result(self) -> Optional[ClientBulkWriteResult]:
-        """The results of any successful operations that were
-        performed before the error was encountered.
+    def partial_result(self) -> ClientBulkWriteResult | None:
+        """The results of successful operations performed before the error.
+
+        The results are from operations that ran before the error was
+        encountered.
         """
         from pymongo.results import ClientBulkWriteResult
 
@@ -429,12 +431,12 @@ class EncryptedCollectionError(EncryptionError):
 
     @property
     def encrypted_fields(self) -> Mapping[str, Any]:
-        """The encrypted_fields document that allows inferring which data keys are *known* to be created.
+        """The encrypted_fields document for inferring which data keys are *known* to be created.
 
-        Note that the returned document is not guaranteed to contain information about *all* of the data keys that
-        were created, for example in the case of an indefinite error like a timeout. Use the `cause` property to
-        determine whether a definite or indefinite error caused this error, and only rely on the accuracy of the
-        encrypted_fields if the error is definite.
+        Note that the returned document is not guaranteed to contain information about *all* of the
+        data keys that were created, for example in the case of an indefinite error like a timeout.
+        Use the `cause` property to determine whether a definite or indefinite error caused this
+        error, and only rely on the accuracy of the encrypted_fields if the error is definite.
         """
         return self.__encrypted_fields
 

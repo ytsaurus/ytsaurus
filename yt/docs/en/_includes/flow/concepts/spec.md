@@ -4,7 +4,7 @@ Use a spec to describe the pipeline you want. Any high-level API to Flow generat
 
 A pipeline has two specs: `Spec` and `DynamicSpec`:
 
-- `Spec` is a static object that contains the topology of the entire pipeline. You can change this object only if the pipeline is stopped. The system guarantees that at runtime, every part of the system has the same view of the `Spec`.
+- `Spec` is a static object that contains the topology of the entire pipeline. You can change this object only if the pipeline is stopped, or with a forced update that restarts the running jobs with the new spec without a drain (see [set-pipeline-spec](../../../flow/tools/cli.md)). The system guarantees that at runtime, every part of the system has the same view of the `Spec`.
 - `DynamicSpec` is the dynamic part of the spec. You can change it at any time, and the changes apply asynchronously to all parts of the system. `DynamicSpec` usually stores buffer sizes, timeouts, the number of partitions, and so on.
 
 The node’s `Config` is also an important part. Unlike the spec, you set the config exactly once per release, and you can’t change it dynamically. In the future, some config parameters might move to the specs.
@@ -95,7 +95,7 @@ This module runs **after** `IdlePartitions`. Idle partitions are already exclude
 
 {% include notitle [_](../../../flow/generated_docs/NYT_NFlow_TTimerSpec.md) %}
 
-If you don’t specify `streams` and `streams_with_delays`, the timer monitors the streams according to `streams_dependency` with zero extra delay.
+If you don’t specify `streams` and `streams_with_delays`, the timer monitors the streams according to `streams_dependency` with zero extra delay. For `current_time` timers, `streams` and `streams_with_delays` are ignored: such a timer triggers when the current time reaches `TriggerTimestamp`.
 
 #### Source {#source_spec}
 
@@ -117,7 +117,7 @@ This module detects high-frequency keys.
 
 #### InputOrdering
 
-These settings control the order in which the system processes events from input streams. Events with the earliest timestamps are processed first.
+These settings control the order in which the system processes events from input streams. Messages older than `stale_input_boost_age` go first, then [stream priorities](../../../flow/concepts/ordering.md#stream-priorities) are compared, and for equal priorities, events with the earliest timestamps are processed first.
 
 {% include notitle [_](../../../flow/generated_docs/NYT_NFlow_TInputOrderingSpec.md) %}
 
@@ -211,6 +211,29 @@ This is the config for a Flow cluster node.
 
 {% include notitle [_](../../../flow/generated_docs/NYT_NFlow_TFlowNodeConfig.md) %}
 
+### CPU budget {#cpu-budget}
+
+On large CI machines or local hosts, automatic thread pools can allocate more threads than a Flow process needs. Set `YTFLOW_CPU_LIMIT` in the environment of workers and other Flow nodes that launch a C++ companion. The worker job pool uses its worker’s CPU budget; each C++ companion execution pool uses the budget of its launching node.
+
+For example, set a budget and an explicit conversion factor before starting the processes:
+
+```bash
+export YTFLOW_CPU_LIMIT=6000
+export YTFLOW_CPU_TO_VCPU_FACTOR=1
+```
+
+`YTFLOW_CPU_LIMIT` is a nonnegative integer in milli-vCPU: `1000` is one vCPU. Flow converts the budget to CPU core equivalents using the node's CPU-to-vCPU factor, then rounds up to whole threads, with a minimum of one thread per automatic pool. A zero budget also uses one thread. With a factor of `1`, `6000` allows at most six threads per automatic pool; with a factor of `1.5`, it allows at most four. The budget cannot increase a known CPU allocation or the detected host CPU count.
+
+The optional `YTFLOW_CPU_TO_VCPU_FACTOR` overrides the node's detected conversion factor. Its value must be a positive finite number. An unset or empty factor keeps normal detection; with `YTFLOW_CPU_LIMIT` set, an unknown factor defaults to `1`. Setting the factor alone does not establish a CPU budget when none is known.
+
+An explicit `job_tracker.job_threads` takes precedence over automatic sizing. An unset or empty `YTFLOW_CPU_LIMIT` leaves the normal budget detection in place. These settings do not enforce an operating-system CPU quota.
+
+The Flow test framework defaults the limit to `6000` and keeps automatic factor detection. Both values can be overridden with same-named `--test-param` parameters. Effective nonempty values are forwarded to vanilla jobs; companions receive their launching node’s resolved CPU budget.
+
+The vanilla launcher persists these nonempty values in the ordinary job environment in the operation spec, so reanimate does not require them again.
+
+Raising these parameters does not change the CPU resources allocated to vanilla jobs. When Flow resolves an allocation of one CPU with factor `1`, the job uses one thread in its automatic pools, even with a limit of `6000`.
+
 ### Controller
 
 {% include notitle [_](../../../flow/generated_docs/NYT_NFlow_NController_TControllerConfig.md) %}
@@ -242,6 +265,7 @@ Flow provides a simple version of this config, `NYT::NFlow::TSimpleRunnerConfig`
 
 ## See also
 
+- [Autoscaler](../../../flow/concepts/autoscaler.md)
 - [Computation](../../../flow/concepts/computation.md)
 - [Watermarks and Timers](../../../flow/concepts/watermarks.md)
 - [Connectors](../../../flow/connectors/about.md)

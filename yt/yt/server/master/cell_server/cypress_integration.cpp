@@ -26,6 +26,9 @@
 
 #include <yt/yt/core/ytree/ypath_proxy.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
+
 namespace NYT::NCellServer {
 
 using namespace NApi;
@@ -325,7 +328,18 @@ class TCellOrchidNode
     {
         return ENodeType::Entity;
     }
+
+    PHOENIX_DECLARE_POLYMORPHIC_TYPE(TCellOrchidNode, 0x27aa427e);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TCellOrchidNode);
 };
+
+void TCellOrchidNode::RegisterMetadata(auto&& registrar)
+{
+    registrar.template BaseType<TCypressNode>();
+}
+
+PHOENIX_DEFINE_TYPE(TCellOrchidNode);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TCellOrchidNode);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -359,6 +373,18 @@ private:
                 .With("node_id", impl->GetId());
         }
         auto cellId = ConvertTo<TCellId>(*attribute);
+        std::string orchidRoot;
+        switch (TypeFromId(cellId)) {
+            case EObjectType::TabletCell:
+                orchidRoot = "//tablet_cells";
+                break;
+            case EObjectType::ChaosCell:
+                orchidRoot = "//chaos_cells";
+                break;
+            default:
+                THROW_ERROR_EXCEPTION("Unsupported cell type for a cell Orchid node")
+                    .With("cell_id", cellId);
+        }
 
         const auto& invoker = NRpc::TDispatcher::Get()->GetHeavyInvoker();
         invoker->Invoke(BIND([=, this, this_ = MakeStrong(this)] {
@@ -370,7 +396,7 @@ private:
 
                 auto orchidService = CreateOrchidYPathService(TOrchidOptions{
                     .Channel = Bootstrap_->GetNodeChannelFactory()->CreateChannel(address),
-                    .RemoteRoot = Format("//tablet_cells/%v", cellId),
+                    .RemoteRoot = Format("%v/%v", orchidRoot, cellId),
                     .Timeout = timeout,
                 });
                 orchidService->Invoke(context);

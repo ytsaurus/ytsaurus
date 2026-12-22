@@ -14,6 +14,7 @@ import os
 import shlex
 import subprocess
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -530,8 +531,49 @@ class MultiTypeAndOutcomeTest(unittest.TestCase):
             ["debug", "info", "error"])
         self.assertEqual(logslice.parse_log_types("access"), ["access"])
         self.assertEqual(logslice.parse_log_types("access.json"), ["access"])
+        for value in ("event_log", "gpu_event_log", "event_log,gpu_event_log"):
+            self.assertEqual(logslice.parse_log_types(value), value.split(","))
         with self.assertRaisesRegex(ValueError, "unknown log type"):
             logslice.parse_log_types("debug,warning")
+
+    def test_mixed_yson_and_other_types_are_rejected_before_remote_access(self):
+        for yson_type in ("event_log", "gpu_event_log", "event_log,gpu_event_log"):
+            for other_type in ("debug", "info", "error", "access", "access.json"):
+                for value in (yson_type + "," + other_type, other_type + "," + yson_type):
+                    with self.subTest(log_types=value):
+                        argv = [
+                            "logslice.py", "scheduler-test", "--component", "scheduler-test",
+                            "--type", value,
+                        ]
+                        stderr = io.StringIO()
+                        with mock.patch.object(logslice.sys, "argv", argv), \
+                                mock.patch.object(logslice, "ssh_access_preflight") as preflight, \
+                                contextlib.redirect_stderr(stderr), \
+                                self.assertRaises(SystemExit) as error:
+                            logslice.main()
+                        self.assertEqual(error.exception.code, 2)
+                        self.assertIn("cannot be combined", stderr.getvalue())
+                        self.assertIn("request them separately", stderr.getvalue())
+                        preflight.assert_not_called()
+
+    @unittest.skipUnless(hasattr(time, "tzset"), "requires tzset")
+    def test_merge_yson_uses_utc_and_normalizes_precision(self):
+        before = '{"timestamp"="2026-11-01T05:59:59.9Z";"event_type"="a";};\n'
+        whole_second = '{"timestamp"="2026-11-01T06:00:00Z";"event_type"="b";};\n'
+        after = '{"timestamp"="2026-11-01T06:00:00.000001Z";"event_type"="c";};\n'
+        for client_timezone in ("UTC0", "EST5EDT,M3.2.0,M11.1.0"):
+            with self.subTest(client_timezone=client_timezone):
+                try:
+                    with mock.patch.dict(os.environ, {"TZ": client_timezone}):
+                        time.tzset()
+                        outputs = [logslice.PipelineResult(0, 0, text, "")
+                                   for text in (before + after, whole_second)]
+                        destination = io.StringIO()
+                        logslice.write_merged_pipeline_outputs(
+                            outputs, destination, parse_yson=True)
+                finally:
+                    time.tzset()
+                self.assertEqual(destination.getvalue(), before + whole_second + after)
 
     def test_fixture_merges_severities_by_timestamp(self):
         outputs = []
@@ -604,21 +646,66 @@ class MultiTypeAndOutcomeTest(unittest.TestCase):
             ["error"], None, None, allow_broad=False)
 
 
-class AccessLogContractTest(unittest.TestCase):
+class ReadOnlyCliBoundaryTest(unittest.TestCase):
+    def test_validated_request_reaches_access_preflight_before_building(self):
+        argv = [
+            'pod-tab.example',
+            '--type',
+            'error',
+            '-t',
+            '2026-11-10 12:00:00',
+            '-e',
+            '2026-11-10 12:00:10',
+            '--',
+            '-F',
+            'needle',
+        ]
+        with (
+            mock.patch('sys.argv', ['logslice.py', *argv]),
+            mock.patch.object(logslice.Ssh, '__init__', return_value=None) as ssh,
+            mock.patch.object(logslice, 'ssh_access_preflight', return_value='ssh_authentication') as access,
+            mock.patch.object(logslice, 'resolve_logslice') as build,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(logslice.main(), logslice.OPERATIONAL_FAILURE_EXIT)
+        self.assertEqual(ssh.call_args.args[0], 'pod-tab.example')
+        access.assert_called_once()
+        build.assert_not_called()
+
+    def test_invalid_requests_do_not_reach_ssh(self):
+        for arguments in (
+            ['pod-tab.example'],
+            ['pod-tab.example', '--type', 'unknown'],
+            ['pod-tab.example', '--type', 'error', '-x', 'rm /tmp/forbidden'],
+        ):
+            with (
+                self.subTest(arguments=arguments),
+                mock.patch('sys.argv', ['logslice.py', *arguments]),
+                mock.patch.object(logslice.Ssh, '__init__') as ssh,
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                logslice.main()
+            ssh.assert_not_called()
+
+
+class StructuredLogContractTest(unittest.TestCase):
     HOST = "m003-hahn.sas.yp-c.yandex.net"
     COMPONENT = "master-sas5-4416"
     START = "2026-08-21 02:15:00,000"
     END = "2026-08-21 17:35:00,000"
 
     def _run(
-            self,
-            pipeline_result,
-            file_count=1,
-            log_types="access",
-            access_pipeline=None,
-            legacy_selection_result=False):
+        self, pipeline_result, file_count=1, log_types="access", access_pipeline=None, legacy_selection_result=False
+    ):
+        log_type = logslice.parse_log_types(log_types)[0]
+        is_yson = log_type in logslice.YSON_LOG_TYPES
+        component = "scheduler-test" if is_yson else self.COMPONENT
+        host = component if is_yson else self.HOST
+        suffix = ".{}.yson".format(log_type) if is_yson else ".access.json.log"
+        directory = logslice.live_log_dir(log_type)
         argv = [
-            "logslice.py", self.HOST, "--component", self.COMPONENT,
+            "logslice.py", host, "--component", component,
             "--type", log_types, "-t", self.START, "-e", self.END,
             "-x", "grep -F -- 33c20-506275-3fe0191-b2115d4d",
         ]
@@ -626,7 +713,7 @@ class AccessLogContractTest(unittest.TestCase):
             argv += ["--access-log-pipeline", access_pipeline]
         log_files = [
             logslice.parse_log_name(
-                "master-sas5-4416.access.json.log.{}.zst".format(index))
+                "{}{}.{}.zst".format(component, suffix, index), directory=directory)
             for index in range(file_count, 0, -1)
         ]
         start = logslice.parse_user_time(self.START)
@@ -637,7 +724,7 @@ class AccessLogContractTest(unittest.TestCase):
             else None
         selection_result = (
             log_files,
-            [("archive", self.COMPONENT, file_count, log_files)],
+            [("archive", component, file_count, log_files)],
             [(start, end)],
         )
         if not legacy_selection_result:
@@ -654,9 +741,9 @@ class AccessLogContractTest(unittest.TestCase):
                     return_value=None if side_effect else pipeline_result,
                     side_effect=side_effect) as run_pipeline, \
                 mock.patch.object(logslice, "discover_component_candidates",
-                                  return_value=([self.COMPONENT], ["logs"])), \
+                                  return_value=([component], [directory])), \
                 mock.patch.object(logslice, "discover_series", return_value=[
-                    ("archive", self.COMPONENT, log_files)]), \
+                    ("archive", component, log_files)]), \
                 mock.patch.object(logslice, "select_log_files",
                                   return_value=selection_result), \
                 contextlib.redirect_stdout(stdout), \
@@ -787,6 +874,28 @@ class AccessLogContractTest(unittest.TestCase):
         self.assertIn("access pipeline output line 1 has no valid instant", stderr)
         self.assertIn("file_status type=access status=failed", stderr)
 
+    def test_yson_pipeline_rejects_output_without_timestamp(self):
+        for log_type in logslice.YSON_LOG_TYPES:
+            with self.subTest(log_type=log_type):
+                result = logslice.PipelineResult(
+                    0, 0, '{"event_type"="operation_started";};\n', "")
+                exit_code, stdout, stderr, _ = self._run(result, log_types=log_type)
+                self.assertEqual(exit_code, logslice.OPERATIONAL_FAILURE_EXIT)
+                self.assertEqual(stdout, "")
+                self.assertIn(
+                    "{} pipeline output line 1 has no valid timestamp".format(log_type), stderr)
+                self.assertIn("file_status type={} status=failed".format(log_type), stderr)
+
+    def test_yson_system_instants_merge_with_scheduler_utc_timestamps(self):
+        event = '{"timestamp"="2026-08-21T14:23:11.123Z";"event_type"="snapshot";};\n'
+        started = '{"message"="Logging started";"instant"="2026-08-21 17:23:10,123";};\n'
+        for log_type in logslice.YSON_LOG_TYPES:
+            with self.subTest(log_type=log_type):
+                results = [logslice.PipelineResult(0, 0, text, "")
+                           for text in (event, started)]
+                code, stdout, stderr, _ = self._run(results, file_count=2, log_types=log_type)
+                self.assertEqual((code, stdout), (0, started + event), stderr)
+
     def test_access_pipeline_is_rejected_without_access_type(self):
         argv = [
             "logslice.py", self.HOST, "--component", self.COMPONENT,
@@ -823,6 +932,25 @@ class AccessLogContractTest(unittest.TestCase):
                 self.assertRaises(SystemExit):
             logslice.main()
         preflight.assert_not_called()
+
+    def test_yson_families_reject_non_scheduler_before_remote_access(self):
+        for log_type in logslice.YSON_LOG_TYPES:
+            for host, component in ((self.HOST, None), ("scheduler-test", self.COMPONENT)):
+                with self.subTest(log_type=log_type, host=host, component=component):
+                    argv = ["logslice.py", host, "--type", log_type]
+                    if component is not None:
+                        argv += ["--component", component]
+                    stderr = io.StringIO()
+                    with mock.patch.object(logslice.sys, "argv", argv), \
+                            mock.patch.object(logslice, "ssh_access_preflight") as preflight, \
+                            contextlib.redirect_stderr(stderr), \
+                            self.assertRaises(SystemExit) as error:
+                        logslice.main()
+                    self.assertEqual(error.exception.code, 2)
+                    self.assertIn(
+                        "event_log and gpu_event_log are available only for scheduler routes",
+                        stderr.getvalue())
+                    preflight.assert_not_called()
 
 
 class AuthenticationPreflightTest(unittest.TestCase):
@@ -1730,6 +1858,35 @@ def _names_with_dirs(selected):
 
 
 class ArchiveParsingTest(unittest.TestCase):
+    def test_scheduler_yson_families(self):
+        archive_root = "/yt/scheduler-logs-archive"
+        archive_day = archive_root + "/2026-06-19"
+        live = "/yt/scheduler-logs"
+        start = datetime(2026, 6, 19, 10, 59)
+        end = datetime(2026, 6, 19, 11, 1)
+        for kind in ("event_log", "gpu_event_log"):
+            with self.subTest(kind=kind):
+                older = "scheduler-test.{}.yson.2026-06-19_11-00.zst".format(kind)
+                current = "scheduler-test.{}.yson".format(kind)
+                ssh = FakeSsh(
+                    {archive_root: ["2026-06-19"], archive_day: [older],
+                     live: [current, current + ".trindex"]},
+                    {archive_day + "/" + older: ((10, 45), (11, 0)),
+                     live + "/" + current: ((11, 0), (11, 15))})
+                candidates, roots = logslice.discover_component_candidates(
+                    ssh, kind, start, end, archive_root)
+                self.assertEqual(candidates, ["scheduler-test"])
+                self.assertIn(live, roots)
+                series = logslice.discover_series(
+                    ssh, kind, start, end, archive_root, component="scheduler-test")
+                selected, _, _, _ = logslice.select_log_files(
+                    ssh, "/tmp/logslice", series, start, end)
+                self.assertEqual([f.path for f in selected],
+                                 [archive_day + "/" + older, live + "/" + current])
+                for suffix in (".1", ".2.gz", ".1.zstd"):
+                    self.assertIsNotNone(logslice.parse_log_name(current + suffix))
+                self.assertIsNone(logslice.parse_log_name(current + ".trindex"))
+
     def test_parses_archive_filename(self):
         from datetime import datetime
         f = logslice.parse_log_name(ARCH_LATE, ARCHIVE_DAY)
@@ -1763,6 +1920,79 @@ class ArchiveParsingTest(unittest.TestCase):
 
 
 class ComponentRoutingTest(unittest.TestCase):
+    def test_generic_node_retained_routing_fixture(self):
+        relative_path = (
+            "yt/yt/tools/logslice/unittests/py/fixtures/yt_30088/"
+            "component-routing.json")
+        try:
+            import yatest.common
+            path = yatest.common.source_path(relative_path)
+        except ImportError:
+            path = os.path.join(
+                os.path.dirname(os.path.realpath(__file__)),
+                "fixtures", "yt_30088", "component-routing.json")
+        with open(path) as stream:
+            fixture = json.load(stream)
+        for override in (None, fixture["working_override"]):
+            with self.subTest(override=override):
+                route = logslice.resolve_component_route(
+                    fixture["host"], override, fixture["candidates"])
+                self.assertEqual(route["base"], fixture["expected_base"])
+
+    def test_generic_node_selects_exact_location(self):
+        for location, suffix in (("ext0-0004", "ext"), ("klg1-0042", "klg")):
+            with self.subTest(location=location):
+                route = logslice.resolve_component_route(
+                    location + "-node-poincare-beta." + suffix + ".yp-c.yandex.net",
+                    None,
+                    ["push-client", "node-ext0-0000", "node", "node-" + location],
+                )
+                self.assertEqual(route["role"], "node")
+                self.assertEqual(route["component"], "node-" + location)
+                self.assertEqual(route["base"], "node-" + location)
+                self.assertEqual(route["source"], "hostname")
+
+    def test_generic_node_requires_exact_discovered_base(self):
+        for candidates in (
+            ["node-ext0-0000", "push-client"],
+            ["node"],
+            ["node-ext0-0004-sidecar"],
+            [],
+        ):
+            with self.subTest(candidates=candidates):
+                with self.assertRaisesRegex(ValueError, "that base was not found"):
+                    logslice.resolve_component_route(
+                        "ext0-0004-node-poincare-beta.ext.yp-c.yandex.net",
+                        None, candidates)
+
+    def test_generic_node_keeps_specific_role_precedence(self):
+        for marker, role in (
+            ("tab", "tablet-node"), ("dat", "data-node"), ("exec", "exec-node"),
+        ):
+            with self.subTest(marker=marker):
+                self.assertEqual(
+                    logslice.infer_host_component(
+                        "ext0-0004-node-" + marker + "-node-poincare-beta"),
+                    (role, "node"))
+
+    def test_generic_node_explicit_override_takes_precedence(self):
+        route = logslice.resolve_component_route(
+            "ext0-0004-node-poincare-beta.ext.yp-c.yandex.net",
+            "push-client", ["node-ext0-0004", "push-client"])
+        self.assertEqual(route["base"], "push-client")
+        self.assertEqual(route["source"], "--component")
+
+    def test_generic_node_rejects_unknown_location_or_role(self):
+        for host in (
+            "poincare-beta.ext.yp-c.yandex.net",
+            "ext0-0004-poincare-beta.ext.yp-c.yandex.net",
+            "prefix-ext0-0004-node-poincare-beta.ext.yp-c.yandex.net",
+            "ext-0004-node-poincare-beta.ext.yp-c.yandex.net",
+        ):
+            with self.subTest(host=host):
+                with self.assertRaisesRegex(ValueError, "cannot infer"):
+                    logslice.resolve_component_route(host, None, ["node-ext0-0004"])
+
     def test_legacy_tablet_node_hostname_maps_to_node_base(self):
         self.assertEqual(
             logslice.infer_host_component(
@@ -1786,6 +2016,80 @@ class ComponentRoutingTest(unittest.TestCase):
             ),
             ("tablet-node", "node"),
         )
+
+    def test_tablet_balancer_retained_routing_fixture(self):
+        relative_path = (
+            "yt/yt/tools/logslice/unittests/py/fixtures/ytadminreq_62021/"
+            "component-routing.json")
+        try:
+            import yatest.common
+            path = yatest.common.source_path(relative_path)
+        except ImportError:
+            path = os.path.join(
+                os.path.dirname(os.path.realpath(__file__)),
+                "fixtures", "ytadminreq_62021", "component-routing.json")
+        with open(path) as stream:
+            fixture = json.load(stream)
+        self.assertEqual(
+            logslice.infer_host_component(fixture["host"]),
+            tuple(fixture["expected"]))
+
+        names = [
+            "node.error.log", "tablet-balancer-klg0-0000.error.log",
+            "tablet-balancer-klg0-0941.error.log",
+            "tablet-balancer-klg0-0941.error.log.1.zst",
+        ]
+        candidates = logslice._candidate_bases(names, "error")
+        route = logslice.resolve_component_route(fixture["host"], None, candidates)
+        self.assertEqual(route, {
+            "role": "tablet-balancer",
+            "component": "tablet-balancer-klg0-0941",
+            "base": "tablet-balancer-klg0-0941",
+            "source": "hostname",
+            "confidence": "high",
+        })
+        base, files = logslice.order_series(
+            [logslice.parse_log_name(name) for name in names], "error", route["base"])
+        self.assertEqual(base, "tablet-balancer-klg0-0941")
+        self.assertEqual([item.name for item in files], [
+            "tablet-balancer-klg0-0941.error.log.1.zst",
+            "tablet-balancer-klg0-0941.error.log",
+        ])
+
+    def test_tablet_balancer_hostname_normalization(self):
+        for host in (
+            "sas5-5383-tab-balancer-ada",
+            "nobody@SAS5-5383-TAB-BALANCER-ADA.sas.yp-c.yandex.net",
+        ):
+            with self.subTest(host=host):
+                route = logslice.resolve_component_route(
+                    host, None, ["tablet-balancer-sas5-5383"])
+                self.assertEqual(route["role"], "tablet-balancer")
+                self.assertEqual(route["base"], "tablet-balancer-sas5-5383")
+
+    def test_tablet_balancer_requires_exact_discovered_base(self):
+        for candidates in (
+            [],
+            ["node", "push-client", "tablet-balancer"],
+            ["tablet-balancer-klg0-0000", "tablet-balancer-klg0-0942"],
+            ["tablet-balancer-klg0-0941-sidecar"],
+        ):
+            with self.subTest(candidates=candidates):
+                with self.assertRaisesRegex(ValueError, "that base was not found"):
+                    logslice.resolve_component_route(
+                        "klg0-0941-tab-balancer-seneca-klg.klg.yp-c.yandex.net",
+                        None, candidates)
+
+    def test_tablet_balancer_requires_location_in_hostname(self):
+        for host in (
+            "tab-balancer-seneca-klg.klg.yp-c.yandex.net",
+            "klg-0941-tab-balancer-seneca-klg",
+            "prefix-klg0-0941-tab-balancer-seneca-klg",
+        ):
+            with self.subTest(host=host):
+                with self.assertRaisesRegex(ValueError, "cannot infer"):
+                    logslice.resolve_component_route(
+                        host, None, ["tablet-balancer-klg0-0941", "node"])
 
     def test_node_hostname_resolves_location_suffixed_base(self):
         route = logslice.resolve_component_route(
@@ -2262,7 +2566,9 @@ class ArchiveSelectionTest(unittest.TestCase):
 @unittest.skipUnless(_ssh_localhost_works(), "ssh localhost unavailable")
 class SshIntegrationTest(unittest.TestCase):
     def setUp(self):
-        self.ssh = logslice.Ssh("localhost")
+        # These tests exercise pipelines, not connection reuse. The test runner's
+        # temporary directory may exceed the Unix control socket path limit.
+        self.ssh = logslice.Ssh("localhost", control_socket="none")
 
     def test_example_pipeline_runs(self):
         # The documented example "grep Error | wc -l" over a sample log: printf
@@ -2326,6 +2632,84 @@ class SshIntegrationTest(unittest.TestCase):
                     os.path.exists(marker),
                     "injected command was executed for: " + payload)
         subprocess.run(["rm", "-f", marker])
+
+
+class TestCronLogs(unittest.TestCase):
+    JOB = "notify_dynamic_tables_team_startrek"
+
+    def test_hour_selection_ignores_alias_and_perform_logs(self):
+        ssh = mock.Mock()
+        ssh.run.return_value = "\n".join([
+            "latest.log", "perform_26-10-07.10:00.log",
+            "26-10-06.10:00.log", "26-10-07.09:00.log",
+            "26-10-07.10:00.log", "26-10-07.11:00.log",
+            "26-99-07.10:00.log",
+        ])
+        files = logslice.discover_cron_files(
+            ssh, self.JOB, datetime(2026, 10, 7, 10, 5),
+            datetime(2026, 10, 7, 10, 20))
+        self.assertEqual([f.name for f in files], ["26-10-07.10:00.log"])
+        ssh.run.assert_called_once_with(["ls", "-1", "/opt/cron/logs/" + self.JOB])
+
+    def run_cron(self, records, names="26-10-07.10:00.log", extra=None):
+        argv = ["logslice.py", "nobody@Cron.example", "--component", self.JOB,
+                "-t", "2026-10-07 10:05:00", "-e", "2026-10-07 10:20:00"]
+        argv += extra or []
+        stdout, stderr = io.StringIO(), io.StringIO()
+        ssh = mock.Mock()
+        ssh.run.side_effect = ["+0300", names]
+        ssh.run_pipeline_result.side_effect = [
+            logslice.PipelineResult(0 if record else 1, 0, record, "")
+            for record in records
+        ]
+        with mock.patch.object(logslice.sys, "argv", argv), \
+                mock.patch.object(logslice, "Ssh", return_value=ssh), \
+                mock.patch.object(logslice, "ssh_access_preflight", return_value=None), \
+                mock.patch.object(logslice, "resolve_logslice") as resolve, \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = logslice.main()
+        resolve.assert_not_called()
+        ssh.copy_binary.assert_not_called()
+        return code, stdout.getvalue(), stderr.getvalue(), ssh
+
+    def test_reads_untimestamped_output_without_record_time_bounds(self):
+        body = "INFO:root:Querying startrek\n<h3>YTADMINREQ</h3>\n"
+        code, stdout, stderr, ssh = self.run_cron([body])
+        self.assertEqual(code, 0)
+        self.assertEqual(stdout, body)
+        self.assertIn('"selection_basis": "scheduled_hour"', stderr)
+        self.assertIn('"gaps": null', stderr)
+        self.assertEqual(ssh.run_pipeline_result.call_args.args[:2], (
+            ["cat", "--", "/opt/cron/logs/" + self.JOB + "/26-10-07.10:00.log"], []))
+
+    def test_empty_or_missing_logs_do_not_prove_absence(self):
+        for records, names in [([""], "26-10-07.10:00.log"), ([], "latest.log")]:
+            code, stdout, stderr, _ = self.run_cron(records, names)
+            self.assertEqual(code, logslice.COVERAGE_INCOMPLETE_EXIT)
+            self.assertEqual(stdout, "")
+            self.assertIn("coverage_incomplete", stderr)
+
+    def test_invalid_cron_options_fail_before_ssh(self):
+        for extra in [["--component", "../other"], ["--type", "debug"],
+                      ["--archive-dir", "/other"], ["-e", "bad-time"]]:
+            with self.assertRaises(SystemExit) as error:
+                self.run_cron([], extra=extra)
+            self.assertEqual(error.exception.code, 2)
+
+    def test_cron_hostname_selects_runner(self):
+        for host in ["Cron.pod", "root@Cron.pod", "nobody@cron.pod"]:
+            self.assertEqual(logslice.infer_host_component(host), ("cron", "runner"))
+            route = logslice.resolve_component_route(host, None, ["runner", "other"])
+            self.assertEqual(route["base"], "runner")
+
+    def test_runner_rotations_use_cron_log_directory(self):
+        ssh = mock.Mock()
+        ssh.run.return_value = "runner.log\nrunner.log.1\nother.log\n"
+        series = logslice.discover_series(
+            ssh, "info", None, None, None,
+            component="runner", directory="/opt/cron/logs")
+        self.assertEqual([file.path for file in series[0][2]], [
+            "/opt/cron/logs/runner.log.1", "/opt/cron/logs/runner.log"])
 
 
 if __name__ == "__main__":

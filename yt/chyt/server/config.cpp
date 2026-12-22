@@ -8,6 +8,8 @@
 
 #include <yt/yt/library/re2/re2.h>
 
+#include <Common/ErrorCodes.h>
+
 namespace NYT::NClickHouseServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -51,12 +53,15 @@ void TLowCardinalitySettings::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TConversionSettingsPtr TConversionSettings::Create(TCompositeSettingsPtr compositeSettings, TLowCardinalitySettingsPtr lowCardinalitySettings, bool adjustTimezoneForDateTypes)
+TConversionSettingsPtr TConversionSettings::Create(
+    TCompositeSettingsPtr compositeSettings,
+    TLowCardinalitySettingsPtr lowCardinalitySettings,
+    bool tzTypesAsTuples)
 {
     auto settings = New<TConversionSettings>();
     settings->Composite = std::move(compositeSettings);
     settings->LowCardinality = std::move(lowCardinalitySettings);
-    settings->AdjustTimezoneForDateTypes = adjustTimezoneForDateTypes;
+    settings->TzTypesAsTuples = tzTypesAsTuples;
     return settings;
 }
 
@@ -68,7 +73,7 @@ void TConversionSettings::Register(TRegistrar registrar)
     registrar.Parameter("low_cardinality", &TThis::LowCardinality)
         .DefaultNew();
 
-    registrar.Parameter("adjust_timezone_for_date_types", &TThis::AdjustTimezoneForDateTypes)
+    registrar.Parameter("tz_types_as_tuples", &TThis::TzTypesAsTuples)
         .Default(false);
 }
 
@@ -90,6 +95,9 @@ void TDynamicTableSettings::Register(TRegistrar registrar)
 
     registrar.Parameter("transaction_atomicity", &TThis::TransactionAtomicity)
         .Default(NTransactionClient::EAtomicity::Full);
+
+    registrar.Parameter("use_single_transaction", &TThis::UseSingleTransaction)
+        .Default(false);
 
     registrar.Parameter("fetch_from_tablets", &TThis::FetchFromTablets)
         .Default(false);
@@ -416,6 +424,15 @@ void TSubqueryConfig::Register(TRegistrar registrar)
         .Default(true);
     registrar.Parameter("min_slice_data_weight", &TThis::MinSliceDataWeight)
         .Default(1_MB);
+
+    registrar.Parameter("chunk_spec_cache", &TThis::ChunkSpecCache)
+        .Default();
+
+    registrar.Postprocessor([] (TThis* config) {
+        if (config->ChunkSpecCache && !config->ChunkSpecCache->Capacity) {
+            config->ChunkSpecCache->Capacity = 1_GB;
+        }
+    });
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -525,7 +542,7 @@ void TUserDefinedSqlObjectsStorageConfig::Register(TRegistrar registrar)
     registrar.Parameter("path", &TThis::Path)
         .Default();
     registrar.Parameter("update_period", &TThis::UpdatePeriod)
-        .Default(TDuration::Seconds(5));
+        .Default(TDuration::Seconds(30));
     registrar.Parameter("expire_after_successful_sync_time", &TThis::ExpireAfterSuccessfulSyncTime)
         .Default(TDuration::Seconds(60));
 
@@ -546,6 +563,28 @@ void TCypressObjectRepositoryConfig::Register(TRegistrar registrar)
         .Default(TDuration::Seconds(30));
 }
 
+////////////////////////////////////////////////////////////////////////////////
+
+void TBrokerReaderConfig::Register(TRegistrar registrar)
+{
+    registrar.Parameter("metadata_request_timeout", &TThis::MetadataRequestTimeout)
+        .Default(TDuration::Seconds(10))
+        .GreaterThan(TDuration::Zero());
+    registrar.Parameter("poll_timeout", &TThis::PollTimeout)
+        .Default(TDuration::Seconds(10))
+        .GreaterThan(TDuration::Zero());
+    registrar.Parameter("poll_retry_count", &TThis::PollRetryCount)
+        .Default(1)
+        .GreaterThanOrEqual(0);
+    registrar.Parameter("poll_retry_backoff", &TThis::PollRetryBackoff)
+        .Default(TDuration::MilliSeconds(100));
+    registrar.Parameter("max_poll_batch_size", &TThis::MaxPollBatchSize)
+        .Default(64)
+        .GreaterThan(0);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TMaterializedViewsConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("root_path", &TThis::RootPath)
@@ -564,6 +603,8 @@ void TMaterializedViewsConfig::Register(TRegistrar registrar)
         .Default(TDuration::Seconds(30));
     registrar.Parameter("transaction_timeout", &TThis::TransactionTimeout)
         .Default(TDuration::Minutes(30));
+    registrar.Parameter("allow_broker_topics_without_id", &TThis::AllowBrokerTopicsWithoutId)
+        .Default(false);
 }
 
 void TDictionaryAccessControlConfig::Register(TRegistrar registrar)
@@ -643,6 +684,37 @@ void TExecutionProfilingConfig::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+void ValidateExportedErrorCodes(const THashSet<int>& errorCodes)
+{
+    for (int code : errorCodes) {
+        if (DB::ErrorCodes::getName(code).empty()) {
+            THROW_ERROR_EXCEPTION("Unknown ClickHouse error code %v", code);
+        }
+    }
+}
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TYtDynamicConfig::Register(TRegistrar registrar)
+{
+    registrar.Parameter("query_settings", &TThis::QuerySettings)
+        .DefaultNew();
+
+    registrar.Parameter("exported_error_codes", &TThis::ExportedErrorCodes)
+        .Default()
+        .CheckThat([] (const std::optional<THashSet<int>>& errorCodes) {
+            if (errorCodes) {
+                ValidateExportedErrorCodes(*errorCodes);
+            }
+        });
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TYtConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("clique_id", &TThis::CliqueId)
@@ -671,6 +743,10 @@ void TYtConfig::Register(TRegistrar registrar)
     registrar.Parameter("enable_http_header_log", &TThis::EnableHttpHeaderLog)
         .Default(false);
     registrar.Parameter("http_header_blacklist", &TThis::HttpHeaderBlacklist)
+        .Default();
+    registrar.Parameter("enable_http_tvm_authentication", &TThis::EnableHttpTvmAuthentication)
+        .Default(false);
+    registrar.Parameter("http_allowed_service_tvm_ids", &TThis::HttpAllowedServiceTvmIds)
         .Default();
     registrar.Parameter("user_name_blacklist", &TThis::UserNameBlacklist)
         .Default();
@@ -767,6 +843,9 @@ void TYtConfig::Register(TRegistrar registrar)
         .Alias("dictionary_repository")
         .Default();
 
+    registrar.Parameter("broker_reader", &TThis::BrokerReader)
+        .DefaultNew();
+
     registrar.Parameter("materialized_views", &TThis::MaterializedViews)
         .Default();
 
@@ -778,6 +857,10 @@ void TYtConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("enable_schema_id_fetching", &TThis::EnableSchemaIdFetching)
         .Default(false);
+
+    registrar.Parameter("exported_error_codes", &TThis::ExportedErrorCodes)
+        .Default({DB::ErrorCodes::LOGICAL_ERROR})
+        .CheckThat(&ValidateExportedErrorCodes);
 
     registrar.Parameter("execution_profiling", &TThis::ExecutionProfiling)
         .DefaultNew();
@@ -846,6 +929,11 @@ void TClickHouseServerBootstrapConfig::Register(TRegistrar registrar)
     registrar.Parameter("yt", &TThis::Yt)
         .DefaultNew();
 
+    registrar.Parameter("dynamic_config_path", &TThis::DynamicConfigPath)
+        .Default();
+    registrar.Parameter("dynamic_config_manager", &TThis::DynamicConfigManager)
+        .DefaultNew();
+
     registrar.Parameter("graceful_interruption_delay", &TThis::GracefulInterruptionDelay)
         .Default(TDuration::Seconds(2))
         // COMPAT(dakovalkov)
@@ -869,13 +957,6 @@ void TClickHouseServerBootstrapConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("rpc_query_service_thread_count", &TThis::RpcQueryServiceThreadCount)
         .Default(100);
-
-    registrar.Preprocessor([] (TThis* config) {
-        auto jaegerConfig = config->GetSingletonConfig<NTracing::TJaegerTracerConfig>();
-        jaegerConfig->ServiceName = "clickhouse_server";
-        jaegerConfig->CollectorChannelConfig = New<NRpc::NGrpc::TChannelConfig>();
-        jaegerConfig->CollectorChannelConfig->Address = "yt.c.jaeger.yandex-team.ru:14250";
-    });
 
     registrar.Postprocessor([] (TThis* config) {
         config->SolomonExporter->SplitRateHistogramIntoGauges = true;
@@ -943,6 +1024,16 @@ TPorts TClickHouseServerBootstrapConfig::GetPorts() const
         .Http = ClickHouse->HttpPort,
         .Tcp = ClickHouse->TcpPort
     };
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TClickHouseServerDynamicConfig::Register(TRegistrar registrar)
+{
+    registrar.Parameter("yt", &TThis::Yt)
+        .DefaultNew();
+    registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
+        .DefaultNew();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

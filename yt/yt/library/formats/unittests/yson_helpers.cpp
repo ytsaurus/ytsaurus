@@ -20,8 +20,9 @@ std::string CanonizeYson(TStringBuf input)
 
     TStdStringStream out;
     {
-        TYsonWriter writer(&out, NYson::EYsonFormat::Pretty);
+        TBufferedYsonWriter writer(&out, NYson::EYsonFormat::Pretty);
         ParseYsonStringBuffer(binaryYson.AsStringBuf(), EYsonType::Node, &writer);
+        writer.Flush();
     }
     return out.Str();
 }

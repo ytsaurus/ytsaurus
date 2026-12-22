@@ -54,6 +54,8 @@
 
 #include <yt/yt/ytlib/query_client/functions_cache.h>
 
+#include <yt/yt/ytlib/scheduler/helpers.h>
+
 #include <yt/yt/ytlib/table_client/config.h>
 #include <yt/yt/ytlib/table_client/helpers.h>
 #include <yt/yt/ytlib/table_client/schemaful_reader_adapter.h>
@@ -83,6 +85,7 @@
 #include <yt/yt/core/concurrency/periodic_executor.h>
 #include <yt/yt/core/concurrency/thread_pool.h>
 
+#include <yt/yt/core/misc/collection_helpers.h>
 #include <yt/yt/core/misc/finally.h>
 #include <yt/yt/core/misc/fs.h>
 #include <yt/yt/core/misc/pattern_formatter.h>
@@ -93,6 +96,8 @@
 #include <yt/yt/core/rpc/server.h>
 
 #include <yt/yt/core/ypath/tokenizer.h>
+
+#include <library/cpp/yt/containers/ordered_hash_map.h>
 
 #include <library/cpp/yt/cpu_clock/clock.h>
 
@@ -112,6 +117,8 @@
 #include <util/system/execpath.h>
 #include <util/system/fs.h>
 #include <util/system/shellcommand.h>
+
+#include <algorithm>
 
 namespace NYT::NJobProxy {
 
@@ -238,7 +245,11 @@ public:
         , AuxQueue_(New<TActionQueue>("JobAux"))
         , ReadStderrInvoker_(CreateSerializedInvoker(PipeIOPool_->GetInvoker(), "user_job"))
         , TmpfsManager_(New<TTmpfsManager>(Config_->TmpfsManager))
-        , MemoryTracker_(New<TMemoryTracker>(Config_->MemoryTracker, UserJobEnvironment_, TmpfsManager_))
+        , MemoryTracker_(New<TMemoryTracker>(
+            Config_->MemoryTracker,
+            UserJobEnvironment_,
+            TmpfsManager_,
+            UserJobSpec_.enable_adaptive_tmpfs_memory_reserve()))
         , TraceEventProcessor_(New<TJobTraceEventProcessor>(
             Config_->JobTraceEventProcessor,
             Host_->GetClient()->GetNativeConnection(),
@@ -321,16 +332,34 @@ public:
             Config_->AdaptiveRowCountUpperBound);
     }
 
+    void PrepareExecution(const IJobProxyEnvironmentPtr& environment) override
+    {
+        for (const auto& [name, proto] : UserJobSpec_.sidecars()) {
+            auto& sidecar = Sidecars_[name];
+            sidecar.Spec = New<NScheduler::TSidecarJobSpec>();
+            FromProto(sidecar.Spec.Get(), proto);
+            for (const auto& [key, value] : proto.environment()) {
+                sidecar.Environment.emplace(key, value);
+            }
+        }
+
+        UserJobWriteController_->Init(IOStartTime_);
+        PreparePipes();
+        PrepareEnvironment();
+
+        if (!Sidecars_.empty()) {
+            environment->StartSidecars(Sidecars_);
+        }
+
+        PrepareExecutorConfig();
+    }
+
     TJobResult Run() override
     {
         YT_TLOG_INFO("Starting job process");
 
-        UserJobWriteController_->Init(IOStartTime_);
-
-        Prepare();
-
         bool expected = false;
-        if (Prepared_.compare_exchange_strong(expected, true)) {
+        if (!JobErrorPromise_.IsSet() && Prepared_.compare_exchange_strong(expected, true)) {
             ProcessFinished_ = SpawnUserProcess();
             YT_TLOG_INFO("Job process started");
 
@@ -361,6 +390,10 @@ public:
                 FinalizeJobIO();
             }
 
+            if (UserJobEnvironment_) {
+                UserJobEnvironment_->FinalizeStatistics();
+            }
+
             CleanupUserProcesses();
 
             if (BlockIOWatchdogExecutor_) {
@@ -373,6 +406,10 @@ public:
                 .ThrowOnError();
         } else {
             JobErrorPromise_.TrySet(TError("Job aborted"));
+            if (ShouldAccountTmpfsDuringPreparation()) {
+                WaitFor(MemoryWatchdogExecutor_->Stop())
+                    .ThrowOnError();
+            }
         }
 
         auto jobResultError = JobErrorPromise_.TryGet();
@@ -476,8 +513,17 @@ public:
     {
         YT_TLOG_INFO("Started preparing artifacts");
 
+        if (ShouldAccountTmpfsDuringPreparation()) {
+            // Artifact copies can grow tmpfs before the user process exists.
+            MemoryWatchdogExecutor_->Start();
+        }
+
         // Prepare user artifacts.
         for (const auto& file : UserJobSpec_.files()) {
+            if (JobErrorPromise_.IsSet()) {
+                break;
+            }
+
             if (!file.bypass_artifact_cache() && !file.copy_file()) {
                 continue;
             }
@@ -487,12 +533,21 @@ public:
                 file.executable() ? ExecutableArtifactPermissions : DefaultArtifactPermissions);
         }
 
+        if (ShouldAccountTmpfsDuringPreparation()) {
+            // Sample end-of-preparation tmpfs usage so fast copies cannot miss
+            // the peak or evade memory checks before user code runs.
+            auto executedEvent = MemoryWatchdogExecutor_->GetExecutedEvent();
+            MemoryWatchdogExecutor_->ScheduleOutOfBand();
+            WaitFor(executedEvent)
+                .ThrowOnError();
+        }
+
         // We need to give read access to sandbox directory to yt_node/yt_job_proxy effective user (usually yt:yt)
         // and to job user (e.g. yt_slot_N). Since they can have different groups, we fallback to giving read
         // access to everyone.
         // job proxy requires read access e.g. for getting tmpfs size.
         // Write access is for job user only, who becomes an owner.
-        if (UserId_) {
+        if (UserId_ && !JobErrorPromise_.IsSet()) {
             auto sandboxPath = CombinePaths(
                 Host_->GetPreparationPath(),
                 GetSandboxRelPath(ESandboxKind::User));
@@ -607,6 +662,16 @@ public:
         return UserJobReadController_->GetInterruptDescriptor();
     }
 
+    i64 GetReadRowCount() const override
+    {
+        if (!HasInput()) {
+            return 0;
+        }
+
+        auto dataStatistics = UserJobReadController_->GetDataStatistics();
+        return dataStatistics ? dataStatistics->row_count() : 0;
+    }
+
 private:
     const NLogging::TLogger Logger;
 
@@ -686,8 +751,8 @@ private:
     std::vector<TCallback<void()>> FinalizeActions_;
 
     TFuture<void> ProcessFinished_;
-    std::vector<std::string> EnvironmentNameValuePairs_;
-    THashMap<std::string, int> EnvironmentNameToIndex_;
+    TOrderedHashMap<std::string, std::string> EnvironmentPairsByName_;
+    THashMap<std::string, TSidecarStartInfo> Sidecars_;
 
     std::optional<TExecutorInfo> ExecutorInfo_;
 
@@ -700,7 +765,7 @@ private:
 
     TPromise<TExecutorInfo> ExecutorPreparedPromise_ = NewPromise<TExecutorInfo>();
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, StatisticsLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, StatisticsLock_);
     NYT::TStatistics CustomStatistics_;
 
     std::atomic<int> JobProfilerFailureCount_ = 0;
@@ -723,21 +788,28 @@ private:
         WaitFor(Host_->GetUserJobContainerCreationThrottler()->Throttle(1))
             .ThrowOnError();
 
-        return UserJobEnvironment_->SpawnUserProcess(
+        auto processFinished = UserJobEnvironment_->SpawnUserProcess(
             ExecProgramName,
             {"--config", Host_->AdjustPath(GetExecutorConfigPath())},
             CombinePaths(Host_->GetSlotPath(), GetSandboxRelPath(ESandboxKind::User)));
+
+        // Cleanup requested before this point could have missed the process.
+        if (JobErrorPromise_.IsSet()) {
+            CleanupUserProcesses();
+        }
+
+        return processFinished;
     }
 
     void InitShellManager()
     {
 #ifdef _linux_
         std::vector<std::string> shellEnvironment;
-        shellEnvironment.reserve(EnvironmentNameValuePairs_.size());
+        shellEnvironment.reserve(EnvironmentPairsByName_.size());
         std::vector<std::string> visibleEnvironment;
-        visibleEnvironment.reserve(EnvironmentNameValuePairs_.size());
+        visibleEnvironment.reserve(EnvironmentPairsByName_.size());
 
-        for (const auto& variable : EnvironmentNameValuePairs_) {
+        for (const auto& [_, variable] : EnvironmentPairsByName_) {
             if (variable.starts_with(NControllerAgent::SecureVaultEnvPrefix) &&
                 !UserJobSpec_.enable_secure_vault_variables_in_job_shell())
             {
@@ -798,13 +870,6 @@ private:
                 YT_ABORT();
         }
 #endif
-    }
-
-    void Prepare()
-    {
-        PreparePipes();
-        PrepareEnvironment();
-        PrepareExecutorConfig();
     }
 
     void CleanupUserProcesses() const
@@ -1188,6 +1253,12 @@ private:
         int jobDescriptor = 0;
         InputPipePath_= CreateNamedPipePath();
 
+#ifndef _linux_
+        if (JobIOConfig_->UseDeliveryFencedPipeWriter) {
+            THROW_ERROR_EXCEPTION("Delivery-fenced pipe writes are not supported on this platform");
+        }
+#endif
+
         EDeliveryFencedMode deliveryFencedMode = EDeliveryFencedMode::None;
         if (JobIOConfig_->UseDeliveryFencedPipeWriter) {
             deliveryFencedMode = Config_->UseNewDeliveryFencedConnection
@@ -1243,6 +1314,10 @@ private:
             bool throwOnFailure = UserJobSpec_.check_input_fully_consumed();
 
             try {
+#ifdef _darwin_
+                // The child can consume the FIFO EOF notification. Signal EOF again for the final read.
+                BlinkInputPipe();
+#endif
                 auto buffer = TSharedMutableRef::Allocate(1, {.InitializeStorage = false});
                 auto future = reader->Read(buffer);
                 auto result = WaitFor(future);
@@ -1351,7 +1426,10 @@ private:
                 auto pipe = CreateNamedPipe();
 
                 auto typeStr = FormatEnum(JobProfiler_->GetUserJobProfilerSpec()->Type);
-                SetEnvironmentVariable(Format("YT_%v_PROFILER_PATH", to_upper(TString(typeStr))), Host_->AdjustPath(pipe->GetPath()));
+                SetEnvironmentVariable(
+                    Format("YT_%v_PROFILER_PATH", to_upper(TString(typeStr))),
+                    Host_->AdjustPath(pipe->GetPath()),
+                    EEnvironmentVariableTarget::JobOnly);
 
                 ProfilePipeReader_ = PrepareOutputPipeReader(
                     std::move(pipe),
@@ -1374,29 +1452,30 @@ private:
         YT_TLOG_INFO("Pipes initialized");
     }
 
-    void SetEnvironmentVariable(const std::string& nameValuePair)
+    void ApplyEnvironmentAssignment(const std::string& nameValuePair)
     {
-        if (auto [name, value] = ParseEnvironNameValuePair(nameValuePair); value) {
-            if (auto* index = EnvironmentNameToIndex_.FindPtr(name)) {
-                EnvironmentNameValuePairs_[*index] = nameValuePair;
-            } else {
-                EnvironmentNameValuePairs_.push_back(nameValuePair);
-                EnvironmentNameToIndex_[name] = std::ssize(EnvironmentNameValuePairs_) - 1;
-            }
-        } else {
-            ResetEnvironmentVariable(std::string(name));
+        auto [name, value] = ParseEnvironNameValuePair(nameValuePair);
+        if (value) {
+            EnvironmentPairsByName_[name] = nameValuePair;
+        } else if (auto it = EnvironmentPairsByName_.find(name); it != EnvironmentPairsByName_.end()) {
+            // Keep the original position if the variable is set again.
+            it->second.clear();
         }
     }
 
-    void SetEnvironmentVariable(const std::string& name, const std::string& value)
+    void SetEnvironmentVariable(
+        TStringBuf name,
+        TStringBuf value,
+        EEnvironmentVariableTarget target)
     {
-        SetEnvironmentVariable(Format("%v=%v", name, value));
-    }
-
-    void ResetEnvironmentVariable(const std::string& name)
-    {
-        if (auto* index = EnvironmentNameToIndex_.FindPtr(name)) {
-            EnvironmentNameValuePairs_[*index] = "";
+        const bool setForBoth = target == EEnvironmentVariableTarget::JobAndSidecars;
+        if (target == EEnvironmentVariableTarget::JobOnly || setForBoth) {
+            EnvironmentPairsByName_[name] = Format("%v=%v", name, value);
+        }
+        if (target == EEnvironmentVariableTarget::SidecarsOnly || setForBoth) {
+            for (auto& [_, sidecar] : Sidecars_) {
+                sidecar.Environment[name] = value;
+            }
         }
     }
 
@@ -1409,42 +1488,65 @@ private:
 
         if (Config_->ForwardAllEnvironmentVariables) {
             for (const auto& pair : GetEnvironNameValuePairs()) {
-                SetEnvironmentVariable(pair);
+                ApplyEnvironmentAssignment(pair);
             }
         }
 
         for (const auto& variable : Config_->EnvironmentVariables) {
             if (variable->ForwardToUserJob.value_or(false) && !Config_->ForwardAllEnvironmentVariables) {
                 // Set environment variable if it is not forwarded yet.
-                SetEnvironmentVariable(variable->Name, TryGetEnvValue(variable->Name).value_or(""));
+                auto value = TryGetEnvValue(variable->Name).value_or("");
+                ApplyEnvironmentAssignment(Format("%v=%v", variable->Name, value));
             } else if (!variable->ForwardToUserJob.value_or(true) && Config_->ForwardAllEnvironmentVariables) {
                 // Unset environment variable if it should not be forwarded with all variables.
-                ResetEnvironmentVariable(variable->Name);
+                ApplyEnvironmentAssignment(variable->Name);
             }
         }
 
         if (UserJobSpec_.has_network_project()) {
-            SetEnvironmentVariable(Format("YT_NETWORK_PROJECT_ID=%v", UserJobSpec_.network_project().id()));
+            SetEnvironmentVariable(
+                "YT_NETWORK_PROJECT_ID",
+                ToString(UserJobSpec_.network_project().id()),
+                EEnvironmentVariableTarget::JobAndSidecars);
         }
 
         if (UserJobSpec_.enable_rpc_proxy_in_job_proxy()) {
-            SetEnvironmentVariable("YT_JOB_PROXY_SOCKET_PATH", ToString(Host_->GetJobProxyUnixDomainSocketPath()));
+            SetEnvironmentVariable(
+                "YT_JOB_PROXY_SOCKET_PATH",
+                ToString(Host_->GetJobProxyUnixDomainSocketPath()),
+                EEnvironmentVariableTarget::JobOnly);
         }
 
-        SetEnvironmentVariable("YT_JOB_PROXY_GRPC_SOCKET_PATH", ToString(Host_->GetJobProxyGrpcUnixDomainSocketPath()));
-        SetEnvironmentVariable("YT_JOB_PROXY_HTTP_SOCKET_PATH", ToString(Host_->GetJobProxyHttpUnixDomainSocketPath()));
+        SetEnvironmentVariable(
+            "YT_JOB_PROXY_GRPC_SOCKET_PATH",
+            ToString(Host_->GetJobProxyGrpcUnixDomainSocketPath()),
+            EEnvironmentVariableTarget::JobOnly);
+        SetEnvironmentVariable(
+            "YT_JOB_PROXY_HTTP_SOCKET_PATH",
+            ToString(Host_->GetJobProxyHttpUnixDomainSocketPath()),
+            EEnvironmentVariableTarget::JobOnly);
+
+        // The image environment belongs to the main job. Keep $(...) patterns literal.
+        for (const auto& pair : UserJobSpec_.docker_image_environment()) {
+            auto [name, value] = ParseEnvironNameValuePair(pair);
+            YT_VERIFY(value);
+            SetEnvironmentVariable(name, *value, EEnvironmentVariableTarget::JobOnly);
+        }
 
         for (const auto& pair : UserJobSpec_.environment()) {
-            SetEnvironmentVariable(formatter.Format(pair));
+            ApplyEnvironmentAssignment(formatter.Format(pair));
         }
 
         for (int index = 0; index < std::ssize(Ports_); ++index) {
-            SetEnvironmentVariable(Format("YT_PORT_%v", index), ToString(Ports_[index]));
+            SetEnvironmentVariable(
+                Format("YT_PORT_%v", index),
+                ToString(Ports_[index]),
+                EEnvironmentVariableTarget::JobAndSidecars);
         }
 
         if (auto jobProfilerSpec = JobProfiler_->GetUserJobProfilerSpec()) {
             auto spec = ConvertToYsonString(jobProfilerSpec, EYsonFormat::Text);
-            SetEnvironmentVariable("YT_JOB_PROFILER_SPEC", spec.ToString());
+            SetEnvironmentVariable("YT_JOB_PROFILER_SPEC", spec.ToString(), EEnvironmentVariableTarget::JobOnly);
 
             YT_TLOG_INFO("User job profiler is enabled")
                 .With("Spec", spec);
@@ -1452,14 +1554,35 @@ private:
 
         if (!UserJobSpec_.use_yamr_descriptors()) {
             int jobFirstOutputTableFD = GetJobFirstOutputTableFDFromSpec(UserJobSpec_);
-            SetEnvironmentVariable("YT_FIRST_OUTPUT_TABLE_FD", ToString(jobFirstOutputTableFD));
+            SetEnvironmentVariable(
+                "YT_FIRST_OUTPUT_TABLE_FD",
+                ToString(jobFirstOutputTableFD),
+                EEnvironmentVariableTarget::JobOnly);
         }
 
-        SetEnvironmentVariable("YT_NODE_HOST", Host_->GetLocalHostName());
+        SetEnvironmentVariable("YT_NODE_HOST", Host_->GetLocalHostName(), EEnvironmentVariableTarget::JobAndSidecars);
 
-        const auto& environment = UserJobEnvironment_->GetEnvironmentVariables();
-        for (const auto& variable : environment) {
-            SetEnvironmentVariable(variable);
+        UserJobEnvironment_->ApplyEnvironmentVariables(
+            [this] (TStringBuf name, TStringBuf value, EEnvironmentVariableTarget target) {
+                SetEnvironmentVariable(name, value, target);
+            });
+
+        if (auto portoConfig = Config_->JobEnvironment.TryGetConcrete<TPortoJobEnvironmentConfig>()) {
+            const bool setSidecarAddresses = !Config_->DisableNetwork && portoConfig->PortoExecutor->EnableNetworkIsolation;
+            for (int index = 0; index < std::ssize(Config_->NetworkAddresses); ++index) {
+                const auto& networkAddress = Config_->NetworkAddresses[index];
+                // TODO(babenko): migrate to std::string
+                auto name = Format("YT_IP_ADDRESS_%v", to_upper(TString(networkAddress->Name)));
+                SetEnvironmentVariable(name, ToString(networkAddress->Address), EEnvironmentVariableTarget::JobOnly);
+
+                if (setSidecarAddresses) {
+                    // Exec node assigns sidecar addresses in the same order as the job's named networks.
+                    for (auto& [sidecarName, sidecar] : Sidecars_) {
+                        const auto& addresses = GetOrCrash(Config_->SidecarNetworkAddresses, sidecarName);
+                        sidecar.Environment[name] = ToString(addresses[index]);
+                    }
+                }
+            }
         }
     }
 
@@ -1766,8 +1889,8 @@ private:
 
         executorConfig->Pipes = PipeConfigs_;
 
-        executorConfig->Environment.reserve(EnvironmentNameValuePairs_.size());
-        for (const auto& variable : EnvironmentNameValuePairs_) {
+        executorConfig->Environment.reserve(EnvironmentPairsByName_.size());
+        for (const auto& [_, variable] : EnvironmentPairsByName_) {
             if (!variable.empty()) {
                 executorConfig->Environment.push_back(variable);
             }
@@ -1784,7 +1907,7 @@ private:
         try {
             TFile configFile(executorConfigPath, CreateAlways | WrOnly | Seq | CloseOnExec);
             TUnbufferedFileOutput output(configFile);
-            NYson::TYsonWriter writer(&output, EYsonFormat::Pretty);
+            NYson::TBufferedYsonWriter writer(&output, EYsonFormat::Pretty);
             Serialize(executorConfig, &writer);
             writer.Flush();
         } catch (const std::exception& ex) {
@@ -1837,7 +1960,10 @@ private:
         ExecutorInfo_ = WaitFor(ExecutorPreparedPromise_.ToFuture())
             .ValueOrThrow();
 
-        MemoryWatchdogExecutor_->Start();
+        if (!ShouldAccountTmpfsDuringPreparation()) {
+            MemoryWatchdogExecutor_->Start();
+        }
+
         ThrashingDetector_->Start();
 
         if (!JobErrorPromise_.IsSet()) {
@@ -1943,12 +2069,16 @@ private:
             CleanupUserProcesses();
         }
 
+        Host_->SetUserJobMemoryUsage(memoryUsage);
+
+        if (!Prepared_) {
+            return;
+        }
+
         if (UserJobSpec_.has_memory_reserve() && Config_->OomScoreAdjOnExceededMemoryReserve.has_value()) {
             int targetOomScore = memoryUsage > UserJobSpec_.memory_reserve() ? *Config_->OomScoreAdjOnExceededMemoryReserve : 0;
             SetOomScoreAdj(targetOomScore);
         }
-
-        Host_->SetUserJobMemoryUsage(memoryUsage);
 
         if (Config_->CheckUserJobOomKill) {
             if (auto oomKillCount = UserJobEnvironment_->GetJobOomKillCount(); oomKillCount.value_or(0)) {
@@ -2085,6 +2215,11 @@ private:
         }
     }
 
+    bool ShouldAccountTmpfsDuringPreparation() const
+    {
+        return UserJobSpec_.enable_adaptive_tmpfs_memory_reserve() && TmpfsManager_->HasTmpfsVolumes();
+    }
+
     bool HasInput() const override
     {
         return JobType_ != EJobType::Vanilla && !Host_->GetJobSpecHelper()->GetJobSpecExt().user_job_spec().is_secondary_distributed();
@@ -2150,7 +2285,7 @@ private:
                     OomScoreAdjs_.erase(newIt);
                 }
             } else {
-                bool success = Host_->UpdateOomScoreAdj(pid, nullptr, score);
+                bool success = Host_->UpdateOomScoreAdj(pid, /*mutableExpectedScoreAdj*/ nullptr, score);
                 if (success) {
                     OomScoreAdjs_.emplace(pid, score);
                 }

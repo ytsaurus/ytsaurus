@@ -4,6 +4,10 @@
 
 #include <yt/yt/core/misc/public.h>
 
+#include <yt/yt/library/query/engine_api/public.h>
+
+#include <library/cpp/yt/misc/enum.h>
+
 #include <library/cpp/yt/yson_string/public.h>
 
 namespace NYT::NOrm::NQuery {
@@ -17,6 +21,15 @@ struct TTypedAttributePath
 };
 
 using TNonOwningAttributePayload = std::variant<TStringBuf, NYson::TYsonStringBuf>;
+
+class TExpressionFunctionRegistry;
+
+////////////////////////////////////////////////////////////////////////////////
+
+DEFINE_ENUM(EExpressionEvaluatorMode,
+    (SingleThread)
+    (ThreadSafe)
+);
 
 ////////////////////////////////////////////////////////////////////////////////
 

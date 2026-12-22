@@ -41,6 +41,8 @@
 
 #include <yt/yt/client/object_client/helpers.h>
 
+#include <yt/yt/client/security_client/public.h>
+
 #include <yt/yt/client/tablet_client/helpers.h>
 
 #include <yt/yt/client/transaction_client/timestamp_provider.h>
@@ -335,12 +337,7 @@ public:
 
     TFuture<void> ExecuteAlterTableReplica(const NChaosClient::NProto::TReqAlterTableReplica& request) override
     {
-        auto mutation = CreateMutation(
-            HydraManager_,
-            request,
-            &TChaosManager::HydraExecuteAlterTableReplica,
-            this);
-        return mutation
+        return CreateMutation(HydraManager_, request)
             ->CommitAndLog(Logger)
             .AsVoid();
     }
@@ -610,7 +607,6 @@ private:
 
         ReplicationCardMap_.SaveKeys(context);
         CollocationMap_.SaveKeys(context);
-        // COMPAT(gryzlov-ad)
         ChaosLeaseMap_.SaveKeys(context);
     }
 
@@ -622,7 +618,6 @@ private:
 
         ReplicationCardMap_.SaveValues(context);
         CollocationMap_.SaveValues(context);
-        // COMPAT(gryzlov-ad)
         ChaosLeaseMap_.SaveValues(context);
         Save(context, CoordinatorCellIds_);
         Save(context, SuspendedCoordinators_);
@@ -637,10 +632,7 @@ private:
 
         ReplicationCardMap_.LoadKeys(context);
         CollocationMap_.LoadKeys(context);
-        // COMPAT(gryzlov-ad)
-        if (context.GetVersion() >= EChaosReign::IntroduceChaosObjectAndLease) {
-            ChaosLeaseMap_.LoadKeys(context);
-        }
+        ChaosLeaseMap_.LoadKeys(context);
     }
 
     void LoadValues(TLoadContext& context)
@@ -651,10 +643,7 @@ private:
 
         ReplicationCardMap_.LoadValues(context);
         CollocationMap_.LoadValues(context);
-        // COMPAT(gryzlov-ad)
-        if (context.GetVersion() >= EChaosReign::IntroduceChaosObjectAndLease) {
-            ChaosLeaseMap_.LoadValues(context);
-        }
+        ChaosLeaseMap_.LoadValues(context);
 
         Load(context, CoordinatorCellIds_);
         Load(context, SuspendedCoordinators_);
@@ -945,9 +934,16 @@ private:
                     .With("collocation_id", *collocationId);
             }
             collocation->ValidateNotMigrating();
-        } else if (collocationOptions && !replicationCard->GetCollocation()) {
-            THROW_ERROR_EXCEPTION("Replication card %v is not a member of any collocation",
-                replicationCardId);
+        } else if (collocationOptions) {
+            if (!replicationCard->GetCollocation()) {
+                THROW_ERROR_EXCEPTION("Replication card %v is not a member of any collocation",
+                    replicationCardId);
+            }
+
+            if (collocationId && !*collocationId) {
+                THROW_ERROR_EXCEPTION("Cannot set collocation options while detaching replication card %v from collocation",
+                    replicationCardId);
+            }
         }
 
         YT_TLOG_DEBUG("Alter replication card")
@@ -978,6 +974,7 @@ private:
                 replicationCard,
                 collocation);
         }
+
         if (collocationOptions) {
             auto* collocation = replicationCard->GetCollocation();
             collocation->ValidateNotMigrating();
@@ -985,6 +982,7 @@ private:
             collocation->Options() = std::move(*collocationOptions);
             FireReplicationCardCollocationUpdated(collocation);
         }
+
         if (createSecondaryIndex) {
             CreateSecondaryIndex(replicationCard, createSecondaryIndex.Get());
         }
@@ -1028,7 +1026,9 @@ private:
             if (collocation->GetState() != EReplicationCardCollocationState::Normal &&
                 collocation->GetState() != EReplicationCardCollocationState::Immigrating)
             {
-                THROW_ERROR_EXCEPTION("Replication card collocation is in %Qlv state",
+                THROW_ERROR_EXCEPTION(
+                    NChaosClient::EErrorCode::ReplicationCollocationIsMigrating,
+                    "Replication card collocation is in %Qlv state",
                     collocation->GetState())
                     .With("replication_collocation_id", collocationId);
             }
@@ -1093,11 +1093,6 @@ private:
             YT_VERIFY(collocation->GetState() == EReplicationCardCollocationState::Immigrating);
             if (std::ssize(collocation->ReplicationCards()) == collocation->GetSize()) {
                 collocation->SetState(EReplicationCardCollocationState::Normal);
-                // COMPAT(osidorkin)
-                int reign = GetCurrentMutationContext()->Request().Reign;
-                if (reign < static_cast<int>(EChaosReign::NoDetachOnDistributedCollocationAttach)) {
-                    BindReplicationCardCollocationToRtt(collocation);
-                }
             }
         }
 
@@ -1214,6 +1209,7 @@ private:
 
     void HydraChaosNodeRemoveMigratedReplicationCards(NChaosNode::NProto::TReqRemoveMigratedReplicationCards* request)
     {
+        auto reign = static_cast<EChaosReign>(GetCurrentMutationContext()->Request().Reign);
         int cardsRemoved = 0;
         for (const auto& protoMigratedCard : request->migrated_cards()) {
             auto replicationCardId = FromProto<TReplicationCardId>(protoMigratedCard.replication_card_id());
@@ -1222,6 +1218,13 @@ private:
             const auto* replicationCard = ReplicationCardMap_.Find(replicationCardId);
             if (!replicationCard || IsDomesticReplicationCard(replicationCardId) ||
                 !IsReplicationCardMigrated(replicationCard) || replicationCard->GetCurrentTimestamp() != migrationTimestamp)
+            {
+                continue;
+            }
+
+            // COMPAT(savrus)
+            if (reign >= EChaosReign::RemoveOnlyConfirmedMigratedCards &&
+                replicationCard->GetState() != EReplicationCardState::Migrated)
             {
                 continue;
             }
@@ -1391,15 +1394,13 @@ private:
     }
 
     void HydraAlterTableReplica(
-        const TCtxAlterTableReplicaPtr& /*context*/,
+        const TCtxAlterTableReplicaPtr& context,
         NChaosClient::NProto::TReqAlterTableReplica* request,
         NChaosClient::NProto::TRspAlterTableReplica* /*response*/)
     {
-        HydraExecuteAlterTableReplica(request);
-    }
+        auto initiatedByTracker = !context ||
+            context->GetAuthenticationIdentity().User == NSecurityClient::ReplicatedTableTrackerUserName;
 
-    void HydraExecuteAlterTableReplica(NChaosClient::NProto::TReqAlterTableReplica* request)
-    {
         auto replicationCardId = FromProto<TReplicationCardId>(request->replication_card_id());
         auto replicaId = FromProto<TReplicaId>(request->replica_id());
         auto mode = request->has_mode()
@@ -1442,7 +1443,23 @@ private:
 
         // COMPAT(osidorkin)
         int reign = GetCurrentMutationContext()->Request().Reign;
-        bool shouldThrowOnLowQueuesCount = reign >= static_cast<int>(EChaosReign::ForbidSyncQueuesCountBelowLimit);
+        bool earlyCheckReplicaPathDuplication = reign >= static_cast<int>(EChaosReign::CheckReplicaPathBeforeApplying) ||
+            (reign >= static_cast<int>(EChaosReign::CheckReplicaPathBeforeApplying_26_1) && reign < static_cast<int>(EChaosReign::Start_26_2));
+
+        if (earlyCheckReplicaPathDuplication) {
+            if (replicaPath && replicaInfo->ReplicaPath != *replicaPath) {
+                for (const auto& [existingReplicaId, existingReplicaInfo] : replicationCard->Replicas()) {
+                    if (existingReplicaInfo.ClusterName == replicaInfo->ClusterName &&
+                        existingReplicaInfo.ReplicaPath == *replicaPath)
+                    {
+                        THROW_ERROR_EXCEPTION("Replica already exists")
+                            .With("replica_id", existingReplicaId)
+                            .With("cluster_name", existingReplicaInfo.ClusterName)
+                            .With("replica_path", existingReplicaInfo.ReplicaPath);
+                    }
+                }
+            }
+        }
 
         bool revoke = false;
 
@@ -1454,7 +1471,7 @@ private:
 
                 case ETableReplicaMode::Async:
                     if (shouldForbidReplicaSwitchToAsync) {
-                        if (!force && shouldThrowOnLowQueuesCount) {
+                        if (!force) {
                             THROW_ERROR_EXCEPTION(
                                 "Queue replica cannot be switched to async mode because there will not be enough sync queues")
                                 .With("replication_card_id", replicationCardId)
@@ -1477,13 +1494,17 @@ private:
             }
 
             revoke = true;
-            FireTableReplicaCreatedOrUpdated(replicationCardId, replicaId, *replicaInfo);
+            FireTableReplicaCreatedOrUpdated(
+                replicationCardId,
+                replicaId,
+                *replicaInfo,
+                initiatedByTracker);
         }
 
         bool currentlyEnabled = replicaInfo->State == ETableReplicaState::Enabled;
         if (enabled && *enabled != currentlyEnabled) {
             if (!(*enabled) && shouldForbidReplicaSwitchToAsync) {
-                if (!force && shouldThrowOnLowQueuesCount) {
+                if (!force) {
                     THROW_ERROR_EXCEPTION(
                         "Queue replica cannot be disabled because there will not be enough sync queues")
                             .With("replication_card_id", replicationCardId)
@@ -1512,14 +1533,16 @@ private:
         }
 
         if (replicaPath && replicaInfo->ReplicaPath != *replicaPath) {
-            for (const auto& [existingReplicaId, existingReplicaInfo] : replicationCard->Replicas()) {
-                if (existingReplicaInfo.ClusterName == replicaInfo->ClusterName &&
-                    existingReplicaInfo.ReplicaPath == *replicaPath)
-                {
-                    THROW_ERROR_EXCEPTION("Replica already exists")
-                        .With("replica_id", existingReplicaId)
-                        .With("cluster_name", existingReplicaInfo.ClusterName)
-                        .With("replica_path", existingReplicaInfo.ReplicaPath);
+            if (!earlyCheckReplicaPathDuplication) {
+                for (const auto& [existingReplicaId, existingReplicaInfo] : replicationCard->Replicas()) {
+                    if (existingReplicaInfo.ClusterName == replicaInfo->ClusterName &&
+                        existingReplicaInfo.ReplicaPath == *replicaPath)
+                    {
+                        THROW_ERROR_EXCEPTION("Replica already exists")
+                            .With("replica_id", existingReplicaId)
+                            .With("cluster_name", existingReplicaInfo.ClusterName)
+                            .With("replica_path", existingReplicaInfo.ReplicaPath);
+                    }
                 }
             }
 
@@ -1631,6 +1654,10 @@ private:
     void HydraRspRevokeShortcuts(NChaosNode::NProto::TRspRevokeShortcuts* request)
     {
         auto coordinatorCellId = FromProto<TCellId>(request->coordinator_cell_id());
+        auto maxCommitTimestamp = request->has_max_commit_timestamp()
+            ? FromProto<TTimestamp>(request->max_commit_timestamp())
+            : NullTimestamp;
+
         std::vector<TReplicationCardId> replicationCardIds;
         std::vector<TChaosLeaseId> chaosLeaseIds;
 
@@ -1667,6 +1694,24 @@ private:
                 continue;
             }
 
+            bool isReplicationCard = IsReplicationCardType(TypeFromId(chaosObjectId));
+
+            // Promote current timestamp before revoking since there was a transaction with this timestamp
+            // and subsequent granting may move timestamp back.
+            if (isReplicationCard) {
+                auto* replicationCard = static_cast<TReplicationCard*>(chaosObject);
+
+                // COMPAT(osidorkin)
+                if (auto reign = static_cast<EChaosReign>(GetCurrentMutationContext()->Request().Reign);
+                    reign >= EChaosReign::CheckLastTransactionCommitTimestamp ||
+                    (reign >= EChaosReign::CheckLastTransactionCommitTimestamp_26_1 && reign < EChaosReign::Start_26_2))
+                {
+                    if (replicationCard->GetCurrentTimestamp() < maxCommitTimestamp) {
+                        replicationCard->SetCurrentTimestamp(maxCommitTimestamp);
+                    }
+                }
+            }
+
             if (it->second.State != EShortcutState::Revoking) {
                 YT_TLOG_WARNING("Got revoke shortcut response but shortcut is not waiting for it")
                     .With("ChaosObjectId", chaosObjectId)
@@ -1682,9 +1727,10 @@ private:
 
             // TODO(gryzlov-ad): Add migration logic to ChaosBaseObject
             // so leases can migrate too, as they have different states
-            if (IsReplicationCardType(TypeFromId(chaosObjectId))) {
+            if (isReplicationCard) {
                 replicationCardIds.push_back(chaosObjectId);
-                HandleReplicationCardStateTransition(static_cast<TReplicationCard*>(chaosObject));
+                auto* replicationCard = static_cast<TReplicationCard*>(chaosObject);
+                HandleReplicationCardStateTransition(replicationCard);
             }
 
             // TODO(gryzlov-ad): Add common logic for removal to TChaosObjectBase
@@ -1778,16 +1824,29 @@ private:
         RevokeShortcuts(TRange(&chaosObject, 1), suspendedChaosCellId);
     }
 
-    void GrantShortcuts(TChaosObjectBase* chaosObject, const std::vector<TCellId>& coordinatorCellIds, bool strict = true) override
+    void GrantShortcuts(
+        TChaosObjectBase* chaosObject,
+        const std::vector<TCellId>& coordinatorCellIds,
+        TTimestamp eraStartTimestamp,
+        bool strict = true) override
     {
         YT_VERIFY(HasMutationContext());
 
         const auto& hiveManager = Slot_->GetHiveManager();
         NChaosNode::NProto::TReqGrantShortcuts req;
         ToProto(req.mutable_chaos_cell_id(), Slot_->GetCellId());
+
         auto* shortcut = req.add_shortcuts();
         ToProto(shortcut->mutable_chaos_object_id(), chaosObject->GetId());
         shortcut->set_era(chaosObject->GetEra());
+
+        // COMPAT(osidorkin)
+        if (auto reign = static_cast<EChaosReign>(GetCurrentMutationContext()->Request().Reign);
+            reign >= EChaosReign::CheckLastTransactionCommitTimestamp ||
+            (reign >= EChaosReign::CheckLastTransactionCommitTimestamp_26_1 && reign < EChaosReign::Start_26_2))
+        {
+            shortcut->set_era_start_timestamp(ToProto(eraStartTimestamp));
+        }
 
         std::vector<TCellId> suspendedCoordinators;
 
@@ -2088,7 +2147,7 @@ private:
             for (const auto& protoSecondaryIndex : protoReplicationCard.secondary_indices()) {
                 TIndexInfo indexInfo;
                 FromProto(&indexInfo, protoSecondaryIndex);
-                replicationCard->SecondaryIndices().emplace_back(std::move(indexInfo));
+                replicationCard->SecondaryIndices().push_back(std::move(indexInfo));
             }
             if (protoMigrationCard.has_secondary_index_pending_transition()) {
                 FromProto(&replicationCard->SecondaryIndexPendingTransition(), protoMigrationCard.secondary_index_pending_transition());
@@ -2408,6 +2467,11 @@ private:
                 replicationCard->SetState(EReplicationCardState::RemoteCollocationAttachPrepared);
                 break;
 
+            case EReplicationCardState::Normal:
+                YT_VERIFY(replicationCard->GetState() == EReplicationCardState::RemoteCollocationAttachPrepared);
+                replicationCard->SetState(EReplicationCardState::Normal);
+                break;
+
             default:
                 YT_ABORT();
         }
@@ -2544,6 +2608,15 @@ private:
             .With("WillUpdate", willUpdate);
 
         if (!willUpdate) {
+            if (replicationCardState == EReplicationCardState::GeneratingTimestampForNewEra) {
+                YT_TLOG_ALERT("Time went back during era switch; skipping timestamp propagation tick")
+                    .With("ReplicationCardId", replicationCard->GetId())
+                    .With("Era", replicationCard->GetEra())
+                    .With("State", replicationCardState)
+                    .With("CurrentTimestamp", replicationCard->GetCurrentTimestamp())
+                    .With("NewTimestamp", timestamp);
+            }
+
             return;
         }
 
@@ -2553,11 +2626,7 @@ private:
             return;
         }
 
-        // COMPAT(gryzlov-ad)
-        auto reign = static_cast<EChaosReign>(GetCurrentMutationContext()->Request().Reign);
-        if (reign < EChaosReign::DoNotSkipCommenceNewEraIfNoReplicas ||
-            !replicationCard->Replicas().empty())
-        {
+        if (!replicationCard->Replicas().empty()) {
             int minSyncQueueCount = GetMinRequiredSyncQueueCount(*replicationCard);
             int syncQueueCount = CountSyncQueueReplicas(*replicationCard);
             if (syncQueueCount < minSyncQueueCount) {
@@ -2617,7 +2686,7 @@ private:
             .With("Era", newEra)
             .With("Timestamp", timestamp);
 
-        GrantShortcuts(replicationCard, CoordinatorCellIds_);
+        GrantShortcuts(replicationCard, CoordinatorCellIds_, timestamp);
     }
 
     void HydraSuspendCoordinator(NChaosNode::NProto::TReqSuspendCoordinator* request)
@@ -2663,21 +2732,36 @@ private:
         ToProto(req.mutable_chaos_cell_id(), Slot_->GetCellId());
 
         for (auto* chaosObject : GetSortedChaosObjects()) {
+            bool isReplicationCard = IsReplicationCardType(TypeFromId(chaosObject->GetId()));
+
             // COMPAT(gryzlov-ad)
             if (static_cast<EChaosReign>(GetCurrentMutationContext()->Request().Reign) < EChaosReign::IntroduceChaosLeaseManager
-                && !IsReplicationCardType(TypeFromId(chaosObject->GetId()))) {
+                && !isReplicationCard) {
                 continue;
             }
+
             if (!chaosObject->IsNormalState()) {
                 continue;
             }
 
             if (auto it = chaosObject->Coordinators().find(coordinatorCellId);
-                !it || (it->second.State == EShortcutState::Revoked || it->second.State == EShortcutState::Revoking))
+                it == chaosObject->Coordinators().end() ||
+                (it->second.State == EShortcutState::Revoked || it->second.State == EShortcutState::Revoking))
             {
                 auto* shortcut = req.add_shortcuts();
                 ToProto(shortcut->mutable_chaos_object_id(), chaosObject->GetId());
                 shortcut->set_era(chaosObject->GetEra());
+
+                if (isReplicationCard) {
+                    // COMPAT(osidorkin)
+                    if (auto reign = static_cast<EChaosReign>(GetCurrentMutationContext()->Request().Reign);
+                        reign >= EChaosReign::CheckLastTransactionCommitTimestamp ||
+                        (reign >= EChaosReign::CheckLastTransactionCommitTimestamp_26_1 && reign < EChaosReign::Start_26_2))
+                    {
+                        shortcut->set_era_start_timestamp(ToProto(
+                            static_cast<TReplicationCard*>(chaosObject)->GetCurrentTimestamp()));
+                    }
+                }
 
                 if (it) {
                     it->second.State = EShortcutState::Granting;
@@ -2714,22 +2798,16 @@ private:
         }
     }
 
-
     void HydraUpdateCoordinatorCells(NChaosNode::NProto::TReqUpdateCoordinatorCells* request)
     {
-        auto newCells = FromProto<std::vector<TCellId>>(request->add_coordinator_cell_ids());
-        auto oldCells = FromProto<std::vector<TCellId>>(request->remove_coordinator_cell_ids());
-        auto oldCellsSet = THashSet<TCellId>(oldCells.begin(), oldCells.end());
-        auto newCellsSet = THashSet<TCellId>(newCells.begin(), newCells.end());
+        auto newCellsSet = FromProto<THashSet<TCellId>>(request->add_coordinator_cell_ids());
+        auto oldCellsSet = FromProto<THashSet<TCellId>>(request->remove_coordinator_cell_ids());
         std::vector<TCellId> removedCells;
 
         int current = 0;
         for (int index = 0; index < std::ssize(CoordinatorCellIds_); ++index) {
             const auto& cellId = CoordinatorCellIds_[index];
-
-            if (auto it = newCellsSet.find(cellId)) {
-                newCellsSet.erase(it);
-            }
+            newCellsSet.erase(cellId);
 
             if (!oldCellsSet.contains(cellId)) {
                 if (current != index) {
@@ -2742,12 +2820,36 @@ private:
         }
 
         CoordinatorCellIds_.resize(current);
-        newCells = std::vector<TCellId>(newCellsSet.begin(), newCellsSet.end());
+
+        if (newCellsSet.empty()) {
+            YT_TLOG_DEBUG("Coordinator cells updated; no new cells to grant shortcuts to")
+                .With("RemovedCoordinatorCellIds", removedCells);
+            return;
+        }
+
+        auto newCells = std::vector(newCellsSet.begin(), newCellsSet.end());
         std::sort(newCells.begin(), newCells.end());
 
         for (auto* replicationCard : GetValuesSortedByKey(ReplicationCardMap_)) {
-            if (replicationCard->GetState() == EReplicationCardState::Normal) {
-                GrantShortcuts(replicationCard, newCells, /*strict*/ false);
+            if (replicationCard->IsNormalState()) {
+                GrantShortcuts(
+                    replicationCard,
+                    newCells,
+                    replicationCard->GetCurrentTimestamp(),
+                    /*strict*/ false);
+            }
+        }
+
+        // COMPAT(shamteev)
+        auto reign = static_cast<EChaosReign>(GetCurrentMutationContext()->Request().Reign);
+        if (reign >= EChaosReign::GrantChaosLeaseShortcutsToNewCells ||
+            (reign >= EChaosReign::GrantChaosLeaseShortcutsToNewCells_26_1 && reign < EChaosReign::Start_26_2))
+        {
+            const auto& chaosLeaseManager = Slot_->GetChaosLeaseManager();
+            for (auto* chaosLease : GetValuesSortedByKey(chaosLeaseManager->ChaosLeases())) {
+                if (chaosLease->IsNormalState()) {
+                    GrantShortcuts(chaosLease, newCells, NullTimestamp, /*strict*/ false);
+                }
             }
         }
 
@@ -3025,10 +3127,23 @@ private:
             EReplicationCardState::Normal);
     }
 
+    static void ValidateSecondaryIndexCorrespondence(
+        ESecondaryIndexKind kind,
+        ETableToIndexCorrespondence correspondence)
+    {
+        THROW_ERROR_EXCEPTION_IF(
+            correspondence == ETableToIndexCorrespondence::Injective &&
+            (kind == ESecondaryIndexKind::Unique || kind == ESecondaryIndexKind::Projection),
+            "Secondary index of %Qlv kind cannot have injective correspondence",
+            kind);
+    }
+
     void CreateSecondaryIndex(
         TReplicationCard* replicationCard,
         NApi::TCreateSecondaryIndex* alteration)
     {
+        ValidateSecondaryIndexCorrespondence(alteration->Kind, alteration->Correspondence);
+
         THROW_ERROR_EXCEPTION_IF(alteration->IndexReplicationCardId == replicationCard->GetId(),
             "Cannot create index to itself");
 
@@ -3074,7 +3189,7 @@ private:
             .With("ReplicationCardId", replicationCard->GetId())
             .With("Index", ConvertToYsonString(secondaryIndexInfo, EYsonFormat::Text).AsStringBuf());
 
-        replicationCard->SecondaryIndices().emplace_back(std::move(secondaryIndexInfo));
+        replicationCard->SecondaryIndices().push_back(std::move(secondaryIndexInfo));
 
         indexTableReplicationCard->IndexTo() = replicationCard->GetId();
 
@@ -3100,6 +3215,8 @@ private:
             "Replication card %v has no secondary index to %v",
             replicationCard->GetId(),
             alteration->IndexReplicationCardId);
+
+        ValidateSecondaryIndexCorrespondence(secondaryIndexIt->Kind, alteration->NewCorrespondence);
 
         YT_TLOG_DEBUG("Staging secondary index correspondence progress, to be applied once the new era commences")
             .With("ReplicationCardId", replicationCard->GetId())
@@ -3573,7 +3690,8 @@ private:
     void FireTableReplicaCreatedOrUpdated(
         TReplicationCardId replicationCardId,
         TReplicaId replicaId,
-        const TReplicaInfo& replicaInfo)
+        const TReplicaInfo& replicaInfo,
+        bool initiatedByTracker = false)
     {
         ReplicaCreated_.Fire(TReplicaData{
             .TableId = replicationCardId,
@@ -3584,6 +3702,7 @@ private:
             .TablePath = replicaInfo.ReplicaPath,
             .TrackingEnabled = replicaInfo.EnableReplicatedTableTracker,
             .ContentType = replicaInfo.ContentType,
+            .ModeChangeInitiatedByTracker = initiatedByTracker,
         });
     }
 
@@ -3677,7 +3796,6 @@ private:
         tagsList.emplace_back("replication_card_id", ToString(replicationCard.GetId()));
         tagsList.emplace_back("replica_cluster_name", replica.ClusterName);
         tagsList.emplace_back("replica_path", replica.ReplicaPath);
-        tagsList.emplace_back("chaos_cell_bundle", Slot_->GetCellBundleName());
         if (!replicationCard.GetTablePath().empty()) {
             tagsList.emplace_back("chaos_replicated_table_cluster", replicationCard.GetTableClusterName());
             tagsList.emplace_back("chaos_replicated_table_path", replicationCard.GetTablePath());

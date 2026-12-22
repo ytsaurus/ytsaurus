@@ -89,6 +89,7 @@ target_sources(yt-yt-client PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/client/api/distributed_file_client.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/client/api/etc_client.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/client/api/file_client.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/client/api/flow_client.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/client/api/journal_client.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/client/api/not_implemented_client.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/client/api/operation_client.cpp
@@ -220,6 +221,7 @@ target_sources(yt-yt-client PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/client/table_client/versioned_io_options.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/client/table_client/composite_compare.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/client/table_client/columnar.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/client/table_client/columnar_data_weight.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/client/table_client/record_codegen_cpp.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/client/table_client/record_helpers.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/client/tablet_client/config.cpp
@@ -235,6 +237,7 @@ target_sources(yt-yt-client PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/client/queue_client/helpers.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/client/queue_client/partition_reader.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/client/queue_client/producer_client.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/client/queue_client/queue_export.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/client/queue_client/queue_rowset.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/client/ypath/rich_constrained.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/client/ypath/parser_detail.cpp
@@ -252,6 +255,7 @@ target_sources(yt-yt-client PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/client/job_tracker_client/helpers.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/client/query_client/query_builder.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/client/query_client/query_statistics.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/client/query_client/table_hint.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/client/complex_types/check_yson_token.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/client/complex_types/check_type_compatibility.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/client/complex_types/common_yson_converters.cpp

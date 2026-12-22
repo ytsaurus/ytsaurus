@@ -521,7 +521,7 @@ TUnversionedValue PackValues(TRange<TUnversionedValue> values, TRange<char> disc
 {
     std::string resultYson;
     TStdStringOutput output(resultYson);
-    NYson::TYsonWriter writer(&output);
+    NYson::TBufferedYsonWriter writer(&output);
 
     YT_ASSERT(values.size() == discard.size());
 
@@ -564,6 +564,7 @@ TUnversionedValue PackValues(TRange<TUnversionedValue> values, TRange<char> disc
         }
     }
     writer.OnEndList();
+    writer.Flush();
 
     auto result = MakeUnversionedCompositeValue(resultYson);
 

@@ -16,6 +16,8 @@
 
 #include <yt/yt/library/named_value/named_value.h>
 
+#include <yt/yt/library/tz_types/tz_types.h>
+
 #include <library/cpp/yt/string/stream.h>
 
 #include <limits>
@@ -44,7 +46,7 @@ INodePtr ParseJsonToNode(TStringBuf string)
     config->Plain = true;
 
     NJson::ParseJson(&stream, &builder, std::move(config));
-    return builder.Finish();
+    return std::move(builder).Finish();
 }
 
 class TWriterForWebJson
@@ -747,6 +749,76 @@ TEST_F(TWriterForWebJson, YqlValueFormat_SimpleTypes)
     })")));
     CHECK_YQL_TYPE_AND_VALUE(row3, "column_b", R"(["DataType"; "Yson"])", row3BValue, yqlTypes);
     CHECK_YQL_TYPE_AND_VALUE(row3, "column_c", R"(["DataType"; "Double"])", 2.71828, yqlTypes);
+}
+
+TEST_F(TWriterForWebJson, YqlValueFormat_TzTemporalTypes)
+{
+    Config_->ValueFormat = EWebJsonValueFormat::Yql;
+    Config_->FieldWeightLimit = 8;
+    Config_->StringWeightLimit = 4;
+
+    auto schema = New<TTableSchema>(std::vector<TColumnSchema>{
+        {"date", SimpleLogicalType(ESimpleLogicalValueType::TzDate)},
+        {"datetime", SimpleLogicalType(ESimpleLogicalValueType::TzDatetime)},
+        {"timestamp", SimpleLogicalType(ESimpleLogicalValueType::TzTimestamp)},
+        {"date32", OptionalLogicalType(SimpleLogicalType(ESimpleLogicalValueType::TzDate32))},
+        {"temporals", TupleLogicalType({
+            SimpleLogicalType(ESimpleLogicalValueType::TzDatetime64),
+            SimpleLogicalType(ESimpleLogicalValueType::TzTimestamp64),
+        })},
+    });
+    CreateStandardWriter({schema});
+
+    auto temporals = ConvertToYsonString(std::vector{
+        NTzTypes::MakeTzString<i64>(-1, "GMT"),
+        NTzTypes::MakeTzString<i64>(-1, "GMT"),
+    });
+    bool canWriteMore = Writer_->Write({
+        MakeRow(NameTable_, {
+            {"date", NTzTypes::MakeTzString<ui16>(0, "Europe/Moscow")},
+            {"datetime", NTzTypes::MakeTzString<ui32>(0, "America/Los_Angeles")},
+            {"timestamp", NTzTypes::MakeTzString<ui64>(1'770'121'090'050'059, "Europe/Moscow")},
+            {"date32", NTzTypes::MakeTzString<i32>(-1, "GMT")},
+            {"temporals", EValueType::Composite, temporals.AsStringBuf()},
+        }).Get(),
+        MakeRow(NameTable_, {
+            {"timestamp", NTzTypes::MakeTzString<ui64>(0, "GMT")},
+            {"date32", nullptr},
+        }).Get(),
+    });
+    EXPECT_TRUE(canWriteMore);
+    WaitForFast(Writer_->Close())
+        .ThrowOnError();
+
+    auto result = ParseJsonToNode(OutputStream_.Str())->AsMap();
+    auto yqlTypes = ConvertTo<std::vector<INodePtr>>(result->GetChildOrThrow("yql_type_registry"));
+    auto rows = result->GetChildOrThrow("rows")->AsList();
+    ASSERT_EQ(rows->GetChildCount(), 2);
+
+    auto row1 = rows->GetChildOrThrow(0);
+    auto row2 = rows->GetChildOrThrow(1);
+    auto dateType = R"(["DataType"; "TzDate"])";
+    auto datetimeType = R"(["DataType"; "TzDatetime"])";
+    auto timestampType = R"(["DataType"; "TzTimestamp"])";
+    auto expectedDate = "1970-01-02,Europe/Moscow";
+    auto expectedDatetime = "1969-12-31T16:00:00,America/Los_Angeles";
+    auto expectedTimestamp = "2026-02-03T15:18:10.050059,Europe/Moscow";
+    CHECK_YQL_TYPE_AND_VALUE(row1, "date", dateType, expectedDate, yqlTypes);
+    CHECK_YQL_TYPE_AND_VALUE(row1, "datetime", datetimeType, expectedDatetime, yqlTypes);
+    CHECK_YQL_TYPE_AND_VALUE(row1, "timestamp", timestampType, expectedTimestamp, yqlTypes);
+    CHECK_YQL_TYPE_AND_VALUE(row2, "timestamp", timestampType, "1970-01-01T00:00:00,GMT", yqlTypes);
+
+    auto parseYson = [] (TStringBuf yson) {
+        return ConvertToNode(TYsonStringBuf(yson));
+    };
+    auto date32Type = R"(["OptionalType"; ["DataType"; "TzDate32"]])";
+    auto expectedDate32 = parseYson(R"(["1969-12-31,GMT"])");
+    CHECK_YQL_TYPE_AND_VALUE(row1, "date32", date32Type, expectedDate32, yqlTypes);
+    CHECK_YQL_TYPE_AND_VALUE(row2, "date32", date32Type, parseYson("#"), yqlTypes);
+
+    auto tupleType = R"(["TupleType";[["DataType";"TzDatetime64"];["DataType";"TzTimestamp64"]]])";
+    auto expectedTemporals = R"(["1969-12-31T23:59:59,GMT"; "1969-12-31T23:59:59.999999,GMT"])";
+    CHECK_YQL_TYPE_AND_VALUE(row1, "temporals", tupleType, parseYson(expectedTemporals), yqlTypes);
 }
 
 TEST_F(TWriterForWebJson, ColumnNameEncoding)

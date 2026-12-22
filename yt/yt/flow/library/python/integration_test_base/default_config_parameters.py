@@ -4,8 +4,29 @@ import yatest
 
 IS_CI = bool(os.getenv('CI'))
 
+CONTROLLER_CONNECTOR_DEFAULT_CONFIG = {
+    "controller_discover_period": "100ms",
+    "controller_heartbeat_period": "10ms",
+    "controller_wait_timeout": "1s",
+    "controller_heartbeat_rpc_timeout": "1s",
+    "controller_handshake_rpc_timeout": "1s",
+    "controller_heartbeat_failure_backoff": "100ms",
+    "controller_handshake_failure_backoff": "100ms",
+    "orchid_update_period": "500ms",
+}
+
 FLOW_NODE_DEFAULT_CONFIG = {
     "enable_porto_resource_tracker": False,
+    "rpc_dispatcher": {
+        "heavy_pool_size": 6,
+        "compression_pool_size": 6,
+    },
+    "tcp_dispatcher": {
+        "thread_pool_size": 6,
+    },
+    "chunk_client_dispatcher": {
+        "chunk_reader_pool_size": 6,
+    },
     "solomon_exporter": {
         "enable_self_profiling": False,
     },
@@ -25,6 +46,9 @@ FLOW_NODE_DEFAULT_CONFIG = {
         "controller_service": {
             "set_spec_retry_period": "100ms",
         },
+    },
+    "worker": {
+        "initial_controller_connector": CONTROLLER_CONNECTOR_DEFAULT_CONFIG,
     },
     "logging": {
         "suppressed_messages": [],
@@ -94,13 +118,7 @@ DEFAULT_DYNAMIC_SPEC = {
     "message_distributor": {
         "push_messages_timeout": "1s",
     },
-    "controller_connector": {
-        "controller_discover_period": "500ms",
-        "controller_heartbeat_period": "300ms",
-        "controller_heartbeat_rpc_timeout": "1s",
-        "controller_handshake_rpc_timeout": "1s",
-        "orchid_update_period": "500ms",
-    },
+    "controller_connector": CONTROLLER_CONNECTOR_DEFAULT_CONFIG,
 }
 
 COMPUTATION_DEFAULT_DYNAMIC_SPEC = {

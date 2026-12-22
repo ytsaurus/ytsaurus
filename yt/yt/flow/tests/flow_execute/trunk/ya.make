@@ -8,8 +8,22 @@ IF (NOT SANITIZER_TYPE)
     # not a specific one (testing against trunk is how regressions are found fast).
     # This suite also exercises various pipeline interaction paths (HTTP proxy and CLI, besides the regular one).
     SET(YT_RECIPE_BUILD_FROM_SOURCE 1)
+    SET(FLOW_EXECUTE_TEST_LEGACY_SPEC_RECOVERY 1)
+    SET(FLOW_EXECUTE_CHECK_PIPELINE_MARKER_ERRORS 1)
+    SET(YT_CLUSTER_CONFIG_PATCHES {primary={enable_tls=%true;};})
+
+    DEPENDS(
+        contrib/libs/openssl/apps
+    )
+
+    PEERDIR(
+        yt/yt/python/yt_driver_rpc_bindings
+    )
 
     INCLUDE(${ARCADIA_ROOT}/yt/yt/flow/tests/flow_execute/ya.make.inc)
+
+    FORK_SUBTESTS()
+    SPLIT_FACTOR(2)
 ENDIF()
 
 END()

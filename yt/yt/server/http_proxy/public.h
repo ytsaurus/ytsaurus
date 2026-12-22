@@ -7,6 +7,8 @@ namespace NYT::NHttpProxy {
 ////////////////////////////////////////////////////////////////////////////////
 
 DECLARE_REFCOUNTED_CLASS(TBootstrap)
+DECLARE_REFCOUNTED_STRUCT(TProxyPersistentState)
+DECLARE_REFCOUNTED_CLASS(TPersistentStateManager)
 
 DECLARE_REFCOUNTED_STRUCT(TLiveness)
 DECLARE_REFCOUNTED_STRUCT(TProxyEntry)
@@ -28,6 +30,8 @@ DECLARE_REFCOUNTED_STRUCT(TAccessCheckerConfig)
 DECLARE_REFCOUNTED_STRUCT(TAccessCheckerDynamicConfig)
 DECLARE_REFCOUNTED_STRUCT(TMemoryLimitRatiosConfig)
 DECLARE_REFCOUNTED_STRUCT(TMemoryLimitsConfig)
+DECLARE_REFCOUNTED_STRUCT(TCommandMemoryReservationConfig)
+DECLARE_REFCOUNTED_STRUCT(THeavyRequestMemoryReservationConfig)
 
 DECLARE_REFCOUNTED_STRUCT(IDynamicConfigManager)
 

@@ -3,25 +3,47 @@
 <!-- Before using doc generation tool check readme: yt/yt/flow/yandex/tools/generate_yson_struct_doc/README.md -->
 Источник: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/library/cpp/common/spec.h)
 
+В V2 ([`enable_v2`](./all_yson_structs#NYT_NFlow_TDynamicBufferStateManagerSpec)) задайте `min_duration` меньше `max_duration`, чтобы воркер подбирал окно расчёта размера буфера для каждого стрима. В этом примере динамической спецификации окно для входных и выходных буферов составляет от 1 до 15 минут.
+
+```yson
+job_tracker = {
+    buffer_state_manager = {
+        input_buffer = {max_duration = "15m"; min_duration = "60s";};
+        output_buffer = {max_duration = "15m"; min_duration = "60s";};
+    };
+};
+```
+
+Изменения этих настроек и [`batch_duration`](./all_yson_structs#NYT_NFlow_TDynamicComputationSpec) действуют со следующего пересчёта. Окно не ограничивает время ожидания сообщения.
+
+Перед использованием `min_duration` и `duration_multiplier` обновите контроллер, воркеры и инструменты настройки пайплайна. Перед откатом удалите оба поля. Перед сменой версии бинарных файлов выполните drain пайплайна.
+
+### Параметры {#one-side-buffer-parameters}
+
 #|
 || **Параметр** | **Описание** ||
 || `fair_share_pool` | **Тип**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
 **Значение по умолчанию**: `3Gi`
-Размер пула для распределения по FairShare алгоритму на основании утилизации. ||
-|| `worker_group_fair_share_pool_overrides` | **Тип**: `THashMap<NYT::TStrongTypedef<std::string, NYT::NFlow::TWorkerGroupIdTag, NYT::TStrongTypedefOptions{true}>, `[NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)`>`
+Размер пула входных или выходных буферов на одном воркере. Предусмотрите дополнительную память для гарантий, переопределённых лимитов и уже принятых батчей. ||
+|| `worker_group_fair_share_pool_overrides` | **Тип**: `THashMap<`[NYT::NFlow::TWorkerGroupId](./all_yson_structs#NYT_NFlow_TWorkerGroupId)`, `[NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)`>`
 **Значение по умолчанию**: `{}`
-Замена `fair_share_pool` для воркеров перечисленных [воркер-групп](../concepts/worker_groups.md) — для инсталляций, где часть воркеров имеет существенно больше памяти. Воркер, состоящий в нескольких перечисленных группах, берёт максимум: пул отражает фактически доступную память воркера. ||
+Заменяет `fair_share_pool` для указанных [воркер-групп](../concepts/worker_groups.md). Если воркер входит в несколько таких групп, он использует наибольшее из заданных для них значений. ||
 || `job_guarantee` | **Тип**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
 **Значение по умолчанию**: `5Mi`
-Минимальный размер буффера для одной джобы. ||
+Минимальный лимит буфера для каждого стрима джоба, включая неактивные стримы, кроме указанных в `job_overrides`. Из-за гарантий сумма лимитов может превысить `fair_share_pool`. При нулевой гарантии для входных буферов заполнение пула может остановить обработку даже в пайплайне без циклов. Это возможно и без уменьшения пула, если принятые данные занимают ровно весь пул. ||
 || `job_limit` | **Тип**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
 **Значение по умолчанию**: `500Mi`
-Максимальный размер буффера для одной джобы. ||
+Максимальный лимит буфера для каждого стрима джоба. Если `job_guarantee` больше, действует гарантия. ||
 || `max_duration` | **Тип**: [TDuration](./all_yson_structs#TDuration)
 **Значение по умолчанию**: `1m`
-Считать, что не нужно держать буффер больше, чем необходимо для `max_duration` времени работы джобы (скорость оценивается эвристически). При `enable_v2` параметр также ограничивает сверху оценку длительности эпохи джобы. Производящий output может пробовать до своей равной доли половины `fair_share_pool`, поскольку эпохи продюсера не показывают период подтверждений downstream. `job_limit` и пул воркера остаются жёсткими границами. ||
-|| `job_overrides` | **Тип**: `THashMap<NYT::NFlow::TStrongIdentifierTypedef<NYT::NFlow::TComputationIdTag>, THashMap<NYT::NFlow::TStrongIdentifierTypedef<NYT::NFlow::TStreamIdTag>, `[NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)`>>`
+Верхняя граница окна расчёта размера буфера. В V1 всегда используется это значение. ||
+|| `min_duration` | **Тип**: `std::optional<`[TDuration](./all_yson_structs#TDuration)`>`
+Положительная нижняя граница окна в V2. Если значение не задано или не меньше `max_duration`, окно равно `max_duration`. ||
+|| `duration_multiplier` | **Тип**: `double`
+**Значение по умолчанию**: `3.0`
+Положительный конечный множитель оценки времени ожидания сообщения при автоматическом выборе окна в V2. ||
+|| `job_overrides` | **Тип**: `THashMap<`[NYT::NFlow::TComputationId](./all_yson_structs#NYT_NFlow_TComputationId)`, THashMap<`[NYT::NFlow::TStreamId](./all_yson_structs#NYT_NFlow_TStreamId)`, `[NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)`>>`
 **Значение по умолчанию**: `{}`
-Возможность переопределить вручную размер буффера для компьютейшен-стрима. ||
+Фиксированные лимиты для конкретных компьютейшенов и стримов. Эти буферы не входят в пул, и на них не действуют `job_limit` и `job_guarantee`. ||
 |#
 

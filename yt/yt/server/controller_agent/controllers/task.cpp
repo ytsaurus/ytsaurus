@@ -6,6 +6,7 @@
 #include "job_info.h"
 #include "job_memory.h"
 #include "job_splitter.h"
+#include "journal_nbd_spec.h"
 #include "task_host.h"
 
 #include <yt/yt/server/controller_agent/chunk_list_pool.h>
@@ -14,6 +15,8 @@
 #include <yt/yt/server/controller_agent/scheduling_context.h>
 
 #include <yt/yt/server/lib/chunk_pools/helpers.h>
+
+#include <yt/yt/server/lib/controller_agent/statistics.h>
 
 #include <yt/yt/server/lib/scheduler/helpers.h>
 
@@ -146,6 +149,10 @@ void TTask::Prepare()
     const auto& spec = TaskHost_->GetSpec();
     const auto& userJobSpec = GetUserJobSpec();
 
+    if (spec->SlowStart->Enable && GetJobType() != EJobType::Vanilla) {
+        SlowStartManager_ = CreateSlowStartManager(spec->SlowStart);
+    }
+
     TentativeTreeEligibility_ = TTentativeTreeEligibility(spec->TentativePoolTrees, spec->TentativeTreeEligibility, Logger);
 
     if (IsInputDataWeightHistogramSupported()) {
@@ -157,6 +164,14 @@ void TTask::Prepare()
         GetJobSplitterConfig(),
         GetChunkPoolOutput().Get(),
         Logger);
+
+    if (userJobSpec) {
+        i64 journalNbdMemoryUsage = 0;
+        for (const auto& [_, journalNbdSpec] : TaskHost_->GetJournalNbdSpecs(userJobSpec)) {
+            journalNbdMemoryUsage += journalNbdSpec.MemoryUsage;
+        }
+        JournalNbdMemoryUsage_ = journalNbdMemoryUsage;
+    }
 
     if (TaskHost_->GetConfig()->UseResourceOverdraftMemoryMultiplierFromSpec) {
         if (userJobSpec) {
@@ -233,6 +248,25 @@ TCompositePendingJobCount TTask::GetPendingJobCountDelta()
     return newValue - oldValue;
 }
 
+TCompositePendingJobCount TTask::GetPendingJobCountWithSlowStart() const
+{
+    auto result = GetPendingJobCount();
+    if (!SlowStartManager_) {
+        return result;
+    }
+
+    // An admitted collective must be allowed to start all its members.
+    auto availableJobCount = std::max<i64>(
+        SlowStartManager_->GetRemainingAvailableJobCount(),
+        JobCollectiveManager_.GetPendingJobCount());
+
+    result.DefaultCount = std::min<i64>(result.DefaultCount, availableJobCount);
+    for (auto& [tree, count] : result.CountByPoolTree) {
+        count = std::min<i64>(count, availableJobCount);
+    }
+    return result;
+}
+
 bool TTask::HasNoPendingJobs() const
 {
     return GetPendingJobCount().IsZero();
@@ -298,6 +332,11 @@ bool TTask::IsCoreTableEnabled() const
 {
     // Same as above.
     return TaskHost_->GetCoreTablePath() && GetUserJobSpec();
+}
+
+bool TTask::IsJournalNbdEnabled() const
+{
+    return TaskHost_->IsJournalNbdEnabled() && HasNbdDiskRequest(GetUserJobSpec());
 }
 
 i64 TTask::GetLocality(TNodeId nodeId) const
@@ -538,9 +577,15 @@ NScheduler::TAllocationStartDescriptor TTask::CreateAllocationStartDescriptor(
             }
 
             if (auto diskRequest = volume->DiskRequest->TryGetConcrete<NExecNode::EVolumeType::LocalDisk>()) {
-                attributes.DiskRequest.MediumIndex = diskRequest->MediumIndex;
-                attributes.DiskRequest.DiskSpace = diskRequest->DiskSpace;
-                attributes.DiskRequest.InodeCount = diskRequest->InodeCount;
+                if (diskRequest->MediumIndex) {
+                    attributes.DiskRequest.MediumIndex = diskRequest->MediumIndex;
+                }
+                attributes.DiskRequest.DiskSpace =
+                    attributes.DiskRequest.DiskSpace.value_or(0) + diskRequest->DiskSpace;
+                if (diskRequest->InodeCount) {
+                    attributes.DiskRequest.InodeCount =
+                        attributes.DiskRequest.InodeCount.value_or(0) + *diskRequest->InodeCount;
+                }
             } else if (volume->DiskRequest->GetType() == NExecNode::EVolumeType::Nbd) {
                 // NBD uses no local disk; keep exec node from falling back to MinRequiredDiskSpace.
                 attributes.DiskRequest.DiskSpace = attributes.DiskRequest.DiskSpace.value_or(0);
@@ -657,6 +702,10 @@ std::optional<EScheduleFailReason> TTask::TryScheduleJob(
     auto Logger = this->Logger.WithTag("AllocationId", context.GetAllocationId());
     if (auto failReason = GetScheduleFailReason(context)) {
         return failReason;
+    }
+
+    if (SlowStartManager_ && GetPendingJobCountWithSlowStart().GetJobCountFor(allocation.TreeId) == 0) {
+        return EScheduleFailReason::SlowStartLimitExceeded;
     }
 
     if (treeIsTentative && !TentativeTreeEligibility_.CanScheduleJob(allocation.TreeId, /*tentative*/ true)) {
@@ -812,6 +861,7 @@ std::expected<NScheduler::TJobResourcesWithQuota, EScheduleFailReason> TTask::Tr
 
     auto userJobSpec = GetUserJobSpec();
     if (userJobSpec) {
+        auto journalNbdEnabled = IsJournalNbdEnabled();
         for (const auto& [_, volume] : userJobSpec->Volumes) {
             if (!volume->DiskRequest) {
                 continue;
@@ -822,36 +872,39 @@ std::expected<NScheduler::TJobResourcesWithQuota, EScheduleFailReason> TTask::Tr
                 continue;
             }
 
+            auto isNbd = volume->DiskRequest->GetType() == NExecNode::EVolumeType::Nbd;
+
+            // The journal backend's chunks are charged to the account by master as they are written,
+            // so an account resource usage lease on top of that would count the disk twice.
+            if (isNbd && journalNbdEnabled) {
+                continue;
+            }
+
             auto diskQuota = CreateDiskQuota(diskRequest, TaskHost_->GetMediumDirectory());
             // Do not set needed resources in case of NBD disk since we do not need these resources on exe nodes.
-            if (volume->DiskRequest->GetType() != NExecNode::EVolumeType::Nbd) {
-                neededResources.DiskQuota() = diskQuota;
+            if (!isNbd) {
+                neededResources.DiskQuota() += diskQuota;
             }
-            joblet->DiskRequestAccount = diskRequest->Account;
-            joblet->DiskQuota = std::move(diskQuota);
+            if (diskRequest->Account) {
+                joblet->DiskRequestAccount = diskRequest->Account;
+                joblet->DiskQuota += diskQuota;
+            }
         }
     }
 
     if (userJobSpec) {
-        i64 totalTmpfsSize = 0;
-        for (const auto& [_, volume] : userJobSpec->Volumes) {
-            if (IsDiskRequestTmpfs(volume->DiskRequest)) {
-                totalTmpfsSize += (*volume->DiskRequest)->DiskSpace;
-            }
-        }
         YT_VERIFY(joblet->UserJobMemoryReserveFactor.has_value());
 
-        // Memory reserve should greater than or equal to tmpfs_size (see YT-5518 for more details).
-        // This is ensured by adjusting memory reserve factor in user job config as initialization,
-        // but just in case we also limit the actual memory_reserve value here.
+        i64 tmpfsReserveFloor = TaskHost_->GetSpec()->EnableAdaptiveTmpfsMemoryReserve
+            ? 0
+            : GetTotalTmpfsSize(*userJobSpec);
         joblet->UserJobMemoryReserve = std::max(
             static_cast<i64>(*joblet->UserJobMemoryReserveFactor * estimatedResourceUsage.GetUserJobMemory()),
-            totalTmpfsSize);
+            tmpfsReserveFloor);
     }
 
     // Check the usage against the limits. This is the last chance to give up.
-    if (!context.CanSatisfyDemand(neededResources))
-    {
+    if (!context.CanSatisfyDemand(neededResources)) {
         YT_TLOG_DEBUG("Actual resource demand is not met")
             .With("AvailableResources", context.GetResourcesString(TaskHost_->GetMediumDirectory()))
             .With("NeededResources", FormatResources(neededResources));
@@ -950,6 +1003,10 @@ std::expected<NScheduler::TJobResourcesWithQuota, EScheduleFailReason> TTask::Tr
         joblet->CoreTableChunkListId = TaskHost_->ExtractDebugChunkList(TaskHost_->CoreTable()->ExternalCellTag);
     }
 
+    if (IsJournalNbdEnabled()) {
+        joblet->JournalNbdChunkListId = TaskHost_->ExtractJournalNbdChunkList();
+    }
+
     // Sync part.
     TaskHost_->CustomizeJoblet(joblet, allocation);
 
@@ -1020,6 +1077,12 @@ void TTask::BuildTaskYson(TFluentMap fluent) const
         .Item("job_type").Value(GetJobType())
         .Item("has_user_job").Value(HasUserJob())
         .Item("job_counter").Value(GetJobCounter())
+        .DoIf(static_cast<bool>(SlowStartManager_), [&] (TFluentMap fluent) {
+            fluent.Item("slow_start")
+                .BeginMap()
+                    .Do(BIND(&ISlowStartManager::BuildInfo, SlowStartManager_.get()))
+                .EndMap();
+        })
         .DoFor(Zip(JobManagers_, JobManagerNames), [] (auto fluent, auto jobManager) {
             fluent.Item(std::get<1>(jobManager) + "_job_counter").Value(std::get<0>(jobManager)->GetProgressCounter());
         })
@@ -1230,6 +1293,11 @@ void TTask::RegisterMetadata(auto&& registrar)
             this_->JobCollectiveManager_.InitializeCounter();
         }));
 
+    PHOENIX_REGISTER_FIELD(39, JournalNbdMemoryUsage_,
+        .SinceVersion(ESnapshotVersion::JournalNbd));
+
+    PHOENIX_REGISTER_FIELD(40, SlowStartManager_);
+
     registrar.AfterLoad([] (TThis* this_, auto& /*context*/) {
         // COMPAT(galtsev)
         if (this_->TaskHost_->GetSpec()->JobExperiment) {
@@ -1253,6 +1321,10 @@ void TTask::RegisterMetadata(auto&& registrar)
 
 void TTask::OnJobStarted(TJobletPtr joblet)
 {
+    if (SlowStartManager_) {
+        SlowStartManager_->OnJobRegistered();
+    }
+
     TentativeTreeEligibility_.OnJobStarted(joblet->TreeId, joblet->TreeIsTentative);
 }
 
@@ -1319,6 +1391,10 @@ bool TTask::IsSimpleTask() const
 TJobFinishedResult TTask::OnJobCompleted(TJobletPtr joblet, TCompletedJobSummary& jobSummary)
 {
     TJobFinishedResult result;
+
+    if (SlowStartManager_) {
+        SlowStartManager_->OnJobUnregistered(/*isCompleted*/ !jobSummary.Abandoned);
+    }
 
     TentativeTreeEligibility_.OnJobFinished(jobSummary, joblet->TreeId, joblet->TreeIsTentative, &result.NewlyBannedTreeIds);
 
@@ -1429,6 +1505,12 @@ TJobFinishedResult TTask::OnJobCompleted(TJobletPtr joblet, TCompletedJobSummary
         }
     }
 
+    // The disk's chunks are scratch; release the chunk list once completion is durable.
+    if (joblet->JournalNbdChunkListId) {
+        TaskHost_->ReleaseChunkTrees({joblet->JournalNbdChunkListId}, /*unstageRecursively*/ true, /*waitForSnapshot*/ true);
+        joblet->JournalNbdChunkListId = NullChunkListId;
+    }
+
     return result;
 }
 
@@ -1454,11 +1536,19 @@ void TTask::ReleaseJobletResources(TJobletPtr joblet, bool waitForSnapshot)
         }
     }
     TaskHost_->ReleaseChunkTrees(joblet->ChunkListIds, /*recursive*/ true, waitForSnapshot);
+    // The disk's chunks are scratch; release the chunk list on any non-completion finish.
+    if (joblet->JournalNbdChunkListId) {
+        TaskHost_->ReleaseChunkTrees({joblet->JournalNbdChunkListId}, /*unstageRecursively*/ true, waitForSnapshot);
+    }
 }
 
 TJobFinishedResult TTask::OnJobFailed(TJobletPtr joblet, const TFailedJobSummary& jobSummary)
 {
     TJobFinishedResult result;
+
+    if (SlowStartManager_) {
+        SlowStartManager_->OnJobUnregistered(/*isCompleted*/ false);
+    }
 
     TentativeTreeEligibility_.OnJobFinished(jobSummary, joblet->TreeId, joblet->TreeIsTentative, &result.NewlyBannedTreeIds);
 
@@ -1489,6 +1579,10 @@ TJobFinishedResult TTask::OnJobFailed(TJobletPtr joblet, const TFailedJobSummary
 TJobFinishedResult TTask::OnJobAborted(TJobletPtr joblet, const TAbortedJobSummary& jobSummary)
 {
     TJobFinishedResult result;
+
+    if (SlowStartManager_) {
+        SlowStartManager_->OnJobUnregistered(/*isCompleted*/ false);
+    }
 
     TentativeTreeEligibility_.OnJobFinished(jobSummary, joblet->TreeId, joblet->TreeIsTentative, &result.NewlyBannedTreeIds);
 
@@ -1560,11 +1654,11 @@ void TTask::OnJobRunning(TJobletPtr joblet, const TRunningJobSummary& jobSummary
 
 void TTask::OnJobLost(TCompletedJobPtr completedJob, TChunkId chunkId)
 {
-    auto cookieAndPoll = TCookieAndPool(completedJob->OutputCookie, completedJob->DestinationPool);
+    auto cookieAndPool = TCookieAndPool(completedJob->OutputCookie, completedJob->DestinationPool);
     YT_VERIFY(LostJobCookieMap_.emplace(
-        cookieAndPoll,
+        cookieAndPool,
         completedJob->InputCookie).second);
-    LostIntermediateChunkCookieMap_.emplace(cookieAndPoll, chunkId);
+    LostIntermediateChunkCookieMap_.emplace(cookieAndPool, chunkId);
     for (auto* jobManager : JobManagers_) {
         jobManager->OnJobLost(completedJob->OutputCookie);
     }
@@ -1649,12 +1743,10 @@ IDigest* TTask::GetUserJobMemoryDigest() const
         const auto& userJobSpec = GetUserJobSpec();
         YT_VERIFY(userJobSpec);
 
-        auto config = New<TLogDigestConfig>();
-        config->LowerBound = userJobSpec->UserJobMemoryDigestLowerBound;
-        config->DefaultValue = userJobSpec->UserJobMemoryDigestDefaultValue;
-        config->UpperBound = 1.0;
-        config->RelativePrecision = TaskHost_->GetConfig()->UserJobMemoryDigestPrecision;
-        UserJobMemoryDigest_ = CreateLogDigest(std::move(config));
+        UserJobMemoryDigest_ = CreateLogDigest(CreateUserJobMemoryDigestConfig(
+            *userJobSpec,
+            TaskHost_->GetSpec()->EnableAdaptiveTmpfsMemoryReserve,
+            TaskHost_->GetConfig()->UserJobMemoryDigestPrecision));
     }
 
     return UserJobMemoryDigest_.Get();
@@ -1701,7 +1793,7 @@ void TTask::AddSequentialInputSpec(
             IsInput_ ? nodeDirectoryBuilderFactory.GetNodeDirectoryBuilder(stripe).get() : nullptr,
             inputSpec,
             stripe,
-            &seenHunkChunks,
+            GetPtr(seenHunkChunks),
             comparator,
             jobSpecExt);
     }
@@ -1733,7 +1825,7 @@ void TTask::AddParallelInputSpec(
             IsInput_ ? directoryBuilderFactory.GetNodeDirectoryBuilder(stripe).get() : nullptr,
             inputSpec,
             stripe,
-            &seenHunkChunks,
+            GetPtr(seenHunkChunks),
             comparator,
             jobSpecExt);
     }
@@ -1744,7 +1836,7 @@ void TTask::AddChunksToInputSpec(
     TNodeDirectoryBuilder* directoryBuilder,
     TTableInputSpec* inputSpec,
     TChunkStripePtr stripe,
-    THashSet<TChunkId>* seenHunkChunks,
+    TNonNullPtr<THashSet<TChunkId>> seenHunkChunks,
     TComparator comparator,
     TJobSpecExt* jobSpecExt)
 {
@@ -1802,7 +1894,7 @@ void TTask::AddChunksToInputSpec(
                 const auto& inputManager = TaskHost_->GetInputManager();
                 for (const auto& hunkChunkRef : hunkChunkRefsExt->refs()) {
                     auto hunkChunkId = FromProto<TChunkId>(hunkChunkRef.chunk_id());
-                    if (!seenHunkChunks->insert(hunkChunkId).second) {
+                    if (auto [_, inserted] = seenHunkChunks->insert(hunkChunkId); !inserted) {
                         continue;
                     }
 
@@ -1920,21 +2012,30 @@ void TTask::ResetCachedMinNeededResources()
 void TTask::UpdateMemoryDigests(const TJobletPtr& joblet, bool resourceOverdraft)
 {
     const auto& statistics = *joblet->JobStatistics;
-    if (auto userJobMaxMemoryUsage = FindNumericValue(statistics, "/user_job/max_memory"_SP)) {
-        auto* digest = GetUserJobMemoryDigest();
-        YT_VERIFY(digest);
-        double actualFactor = static_cast<double>(*userJobMaxMemoryUsage) / joblet->EstimatedResourceUsage.GetUserJobMemory();
-        if (resourceOverdraft && actualFactor >= 1.0) {
-            // During resource overdraft actual max memory values may be outdated,
-            // since statistics are updated periodically. To ensure that digest converge to large enough
-            // values we introduce additional factor.
-            actualFactor = std::max(actualFactor, *joblet->UserJobMemoryReserveFactor * TaskHost_->GetConfig()->MemoryDigestResourceOverdraftFactor);
+    if (auto userJobSpec = GetUserJobSpec()) {
+        if (auto userJobMaxMemoryUsage = FindUserJobMaxMemoryUsage(
+                statistics,
+                *userJobSpec,
+                TaskHost_->GetSpec()->EnableAdaptiveTmpfsMemoryReserve))
+        {
+            auto* digest = GetUserJobMemoryDigest();
+            YT_VERIFY(digest);
+
+            double actualFactor = static_cast<double>(*userJobMaxMemoryUsage) / joblet->EstimatedResourceUsage.GetUserJobMemory();
+            if (resourceOverdraft && actualFactor >= 1.0) {
+                // During resource overdraft actual max memory values may be outdated,
+                // since statistics are updated periodically. To ensure that digest converge to large enough
+                // values we introduce additional factor.
+                actualFactor = std::max(actualFactor, *joblet->UserJobMemoryReserveFactor * TaskHost_->GetConfig()->MemoryDigestResourceOverdraftFactor);
+            }
+
+            YT_TLOG_DEBUG("Adding sample to the user job memory digest")
+                .With("Sample", actualFactor)
+                .With("JobId", joblet->JobId)
+                .With("ResourceOverdraft", resourceOverdraft);
+
+            digest->AddSample(actualFactor);
         }
-        YT_TLOG_DEBUG("Adding sample to the user job memory digest")
-            .With("Sample", actualFactor)
-            .With("JobId", joblet->JobId)
-            .With("ResourceOverdraft", resourceOverdraft);
-        digest->AddSample(actualFactor);
     }
 
     if (auto jobProxyMaxMemoryUsage = FindNumericValue(statistics, "/job_proxy/max_memory"_SP)) {
@@ -2007,9 +2108,9 @@ void TTask::OnJobResourceOverdraft(TJobletPtr joblet, const TAbortedJobSummary& 
     auto jobProxyDedicatedMemory = joblet->EstimatedResourceUsage.GetJobProxyMemory() * joblet->JobProxyMemoryReserveFactor.value();
     bool hasJobProxyMemoryOverdraft = jobProxyMaxMemory > jobProxyDedicatedMemory;
 
-    i64 userJobMaxMemory = FindNumericValue(*jobSummary.Statistics, "/user_job/max_memory"_SP).value_or(0);
-    // NB(apollo1321): tmpfs is not accounted in max_memory.
-    userJobMaxMemory += FindNumericValue(*jobSummary.Statistics, "/user_job/tmpfs_max_usage"_SP).value_or(0);
+    i64 userJobMaxMemory = userJobSpec
+        ? GetUserJobMaxMemoryUsageForOverdraft(*jobSummary.Statistics)
+        : 0;
 
     bool hasUserJobMemoryOverdraft = userJobSpec
         ? userJobMaxMemory > joblet->UserJobMemoryReserve
@@ -2081,7 +2182,7 @@ void TTask::UpdateMaximumUsedTmpfsSizes(const TStatistics& statistics)
         return;
     }
 
-    for (const auto& [name, volume] : userJobSpec->Volumes) {
+    for (const auto& [volumeId, volume] : userJobSpec->Volumes) {
         if (!volume->DiskRequest) {
             continue;
         }
@@ -2092,14 +2193,12 @@ void TTask::UpdateMaximumUsedTmpfsSizes(const TStatistics& statistics)
         }
 
         YT_VERIFY(tmpfsDiskRequest->TmpfsIndex);
-        auto maxUsedTmpfsSize = FindNumericValue(
-            statistics,
-            SlashedStatisticPath(Format("/user_job/tmpfs_volumes/%v/max_size", tmpfsDiskRequest->TmpfsIndex)).ValueOrThrow()); // COMPAT
+        auto maxUsedTmpfsSize = FindMaxUsedTmpfsSize(statistics, volumeId, *tmpfsDiskRequest->TmpfsIndex);
         if (!maxUsedTmpfsSize) {
             continue;
         }
 
-        auto& maxTmpfsSize = MaximumUsedTmpfsSizes_[name];
+        auto& maxTmpfsSize = MaximumUsedTmpfsSizes_[volumeId];
         if (!maxTmpfsSize || *maxTmpfsSize < *maxUsedTmpfsSize) {
             maxTmpfsSize = maxUsedTmpfsSize;
         }
@@ -2212,7 +2311,9 @@ bool TTask::IsJobInterruptible() const
 
 void TTask::AddFootprintAndUserJobResources(TExtendedJobResources& jobResources) const
 {
-    jobResources.SetFootprintMemory(TaskHost_->GetConfig()->FootprintMemory.value_or(GetFootprintMemorySize()));
+    jobResources.SetFootprintMemory(
+        TaskHost_->GetConfig()->FootprintMemory.value_or(GetFootprintMemorySize()) +
+        JournalNbdMemoryUsage_);
     auto userJobSpec = GetUserJobSpec();
     if (userJobSpec) {
         jobResources.SetUserJobMemory(userJobSpec->MemoryLimit + TaskHost_->GetConfig()->ExecFootprintMemory.value_or(0L));
@@ -2295,7 +2396,7 @@ TJobResourcesWithQuota TTask::GetMinNeededResources() const
             }
 
             if (auto diskRequest = volume->DiskRequest->TryGetConcrete<NExecNode::EVolumeType::LocalDisk>()) {
-                resultWithQuota.DiskQuota() = CreateDiskQuota(diskRequest, TaskHost_->GetMediumDirectory());
+                resultWithQuota.DiskQuota() += CreateDiskQuota(diskRequest, TaskHost_->GetMediumDirectory());
             }
         }
     }
@@ -2447,6 +2548,8 @@ std::vector<TChunkStripePtr> TTask::BuildChunkStripes(
 
     i64 currentTableRowIndex = 0;
     for (int index = 0; index < chunkSpecs->size(); ++index) {
+        YT_VERIFY(!chunkSpecs->Get(index).has_lower_limit());
+        YT_VERIFY(!chunkSpecs->Get(index).has_upper_limit());
         auto inputChunk = New<TInputChunk>(std::move(*chunkSpecs->Mutable(index)));
         // NB(max42): Having correct table row indices on intermediate data is important for
         // some chunk pools. This affects the correctness of sort operation with sorted
@@ -2816,7 +2919,7 @@ void TTask::UpdateClusterToNetworkBandwidthAvailabilityLocked(const NScheduler::
 
 TCompositeNeededResources TTask::CalculateNeededResources() const
 {
-    auto jobCount = GetPendingJobCount();
+    auto jobCount = GetPendingJobCountWithSlowStart();
     // NB: Don't call GetMinNeededResources if there are no pending jobs.
     TCompositeNeededResources result;
 

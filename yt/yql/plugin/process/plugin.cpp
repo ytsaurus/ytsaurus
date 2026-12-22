@@ -84,12 +84,12 @@ public:
         , StartProcessesThreadPool_(CreateThreadPool(64, "YqlProcessPluginStart"))
         , StartProcessInvoker_(StartProcessesThreadPool_->GetInvoker())
         , StandbyProcessesQueue_(Config_->ProcessPluginConfig->SlotCount)
-        , StandbyProcessesGauge_(profiler.Gauge("/standby_processes"))
-        , ActiveProcessesGauge_(profiler.Gauge("/active_processes"))
-        , ProcessesLimitGauge_(profiler.Gauge("/processes_limit"))
+        , StandbyProcessesGauge_(profiler.WithPrefix("/process_yql_plugin").Gauge("/standby_processes"))
+        , ActiveProcessesGauge_(profiler.WithPrefix("/process_yql_plugin").Gauge("/active_processes"))
+        , ProcessesLimitGauge_(profiler.WithPrefix("/process_yql_plugin").Gauge("/processes_limit"))
     {
         if (Config_->EnableDQ) {
-            InitializeDqControllerYqlPlugin(singletonsConfig);
+            InitializeDqControllerYqlPlugin(singletonsConfig, profiler);
         }
         ProcessesLimitGauge_.Update(Config_->ProcessPluginConfig->SlotCount);
         InitializeProcessPool();
@@ -104,6 +104,7 @@ public:
 
     TClustersResult GetUsedClusters(
         TQueryId queryId,
+        TUserContext userContext,
         TString queryText,
         TYsonString settings,
         std::vector<TQueryFile> files) override
@@ -118,7 +119,7 @@ public:
 
         auto pluginProcess = pluginProcessOrError.Value();
 
-        return pluginProcess->GetUsedClusters(queryId, queryText, settings, files);
+        return pluginProcess->GetUsedClusters(queryId, std::move(userContext), queryText, settings, files);
     }
 
     TClustersResult GetClustersInfo(TQueryId queryId) override
@@ -136,7 +137,7 @@ public:
     // Marks subprocess as active so it would not reinitialize. Long blocking call
     TQueryResult Run(
         TQueryId queryId,
-        TString user,
+        TUserContext userContext,
         TString queryIdentityToken,
         TYsonString credentials,
         TString queryText,
@@ -161,7 +162,7 @@ public:
 
         auto result = pluginProcess->Run(
             queryId,
-            user,
+            std::move(userContext),
             queryIdentityToken,
             credentials,
             queryText,
@@ -176,7 +177,7 @@ public:
         return result;
     }
 
-    TQueryResult GetProgress(TQueryId queryId) override
+    TQueryResult GetProgress(TQueryId queryId, TProgressOptions /*progressOptions*/) override
     {
         auto pluginProcessOrError = GetYqlPluginByQueryId(queryId);
         if (!pluginProcessOrError.IsOK()) {
@@ -186,7 +187,7 @@ public:
         }
 
         auto pluginProcess = pluginProcessOrError.Value();
-        return pluginProcess->GetProgress(queryId);
+        return pluginProcess->GetProgress(queryId, TProgressOptions{});
     }
 
     TAbortResult Abort(TQueryId queryId) override
@@ -204,7 +205,7 @@ public:
 
     TGetDeclaredParametersInfoResult GetDeclaredParametersInfo(
         TQueryId queryId,
-        TString user,
+        TUserContext userContext,
         TString queryIdentityToken,
         TString queryText,
         TYsonString settings,
@@ -228,7 +229,7 @@ public:
         try {
             result = pluginProcess->GetDeclaredParametersInfo(
                 queryId,
-                user,
+                std::move(userContext),
                 queryIdentityToken,
                 queryText,
                 settings,
@@ -643,7 +644,7 @@ private:
         try {
             TFile file(configPath, CreateAlways | WrOnly | Seq | CloseOnExec);
             TUnbufferedFileOutput output(file);
-            TYsonWriter writer(&output, EYsonFormat::Pretty);
+            TBufferedYsonWriter writer(&output, EYsonFormat::Pretty);
             Serialize(config, &writer);
             writer.Flush();
         } catch (const std::exception& ex) {
@@ -680,16 +681,20 @@ private:
         return result;
     }
 
-    void InitializeDqControllerYqlPlugin(TSingletonsConfigPtr singletonsConfig)
+    void InitializeDqControllerYqlPlugin(TSingletonsConfigPtr singletonsConfig, const NProfiling::TProfiler& profiler)
     {
+        const bool startDqManager = Config_->EnableDQ
+            && !Config_->DQManagerConfig->YTBackends.empty();
         auto options = ConvertToNativePluginOptions(
             Config_,
             DynamicConfig_,
             ConvertToYsonString(singletonsConfig),
             NYT::NLogging::CreateArcadiaLogBackend(NLogging::TLogger("YqlPlugin")),
-            true,
+            /*startDqManager*/ startDqManager,
+            /*enableClique*/ false,
             ConfigTemplate_->UseTokenResolver,
             ConfigTemplate_->TokenServiceSocketPath);
+        options.DqProfiler = profiler.WithPrefix("/dq");
         DqControllerYqlPlugin_ = CreateYqlPlugin(std::move(options));
     }
 };

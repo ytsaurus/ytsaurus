@@ -3,12 +3,21 @@
 
 #include <yt/yt/core/ytree/fluent.h>
 
+#include <util/generic/algorithm.h>
+
 #include <iostream>
 
 namespace NYT::NYqlPlugin {
 
 using namespace NYson;
 using namespace NYTree;
+
+////////////////////////////////////////////////////////////////////////////////
+
+bool TUserContext::IsRobot() const
+{
+    return Find(Tags, TString("is_robot")) != Tags.end();
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -30,6 +39,7 @@ TYqlNativePluginOptions ConvertToNativePluginOptions(
     TYsonString singletonsConfigString,
     THolder<TLogBackend> logBackend,
     bool startDqManager,
+    bool enableClique,
     bool useTokenResolver,
     const std::string& tokenServiceSocketPath)
 {
@@ -49,6 +59,7 @@ TYqlNativePluginOptions ConvertToNativePluginOptions(
         .InitialDynamicConfig = ConvertToYsonString(initialDynamicConfig),
         .YTTokenPath = config->YTTokenPath,
         .StartDqManager = startDqManager,
+        .EnableClique = enableClique,
     };
 
     if (useTokenResolver) {

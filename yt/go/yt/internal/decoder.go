@@ -78,6 +78,7 @@ var (
 	LocateSkynetShareResultDecoder          AnyValueResultDecoder       = newValueResultDecoder()
 	GenerateTimestampResultDecoder          AnyValueResultDecoder       = newSingleValueResultDecoder("timestamp")
 	GetInSyncReplicasResultDecoder          AnyValueResultDecoder       = newValueResultDecoder()
+	GetTableColumnarStatisticsResultDecoder AnyValueResultDecoder       = newValueResultDecoder()
 	StartQueryResultDecoder                 AnyValueResultDecoder       = newSingleValueResultDecoder("query_id")
 	GetQueryResultDecoder                   AnyValueResultDecoder       = newValueResultDecoder()
 	ListQueriesResultDecoder                AnyValueResultDecoder       = newValueResultDecoder()
@@ -85,4 +86,7 @@ var (
 
 	StartDistributedWriteSessionResultDecoder AnyValueResultDecoder = newValueResultDecoder()
 	WriteTableFragmentResultDecoder           AnyValueResultDecoder = newValueResultDecoder()
+
+	StartDistributedWriteFileSessionResultDecoder AnyValueResultDecoder = newValueResultDecoder()
+	WriteFileFragmentResultDecoder                AnyValueResultDecoder = newValueResultDecoder()
 )

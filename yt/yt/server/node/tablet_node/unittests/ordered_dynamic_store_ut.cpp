@@ -32,7 +32,7 @@ protected:
         TWriteContext context;
         context.Phase = EWritePhase::Commit;
         context.CommitTimestamp = GenerateTimestamp();
-        EXPECT_NE(TOrderedDynamicRow(), Store_->WriteRow(row, &context));
+        Store_->WriteRow(row, &context);
         return context.CommitTimestamp;
     }
 
@@ -60,9 +60,17 @@ protected:
 
         int schemaColumnCount = Tablet_->GetPhysicalSchema()->GetColumnCount();
         for (auto row : Store_->GetAllRows()) {
+            // Unravel the sparse row back into its dense form.
+            std::vector<TUnversionedValue> denseRow(schemaColumnCount);
+            for (int i = 0; i < schemaColumnCount; ++i) {
+                denseRow[i] = MakeUnversionedSentinelValue(EValueType::Null, i);
+            }
+            for (const auto& value : row) {
+                denseRow[value.Id] = value;
+            }
             builder.AppendChar('[');
             for (int i = 0; i < schemaColumnCount; ++i) {
-                builder.AppendFormat(" %v", row[i]);
+                builder.AppendFormat(" %v", denseRow[i]);
             }
             builder.AppendString(" ]");
             builder.AppendChar('\n');
@@ -101,7 +109,7 @@ TEST_F(TOrderedDynamicStoreTest, Write)
 {
     WriteRow(BuildRow("a=1"));
     EXPECT_EQ(1, Store_->GetRowCount());
-    EXPECT_EQ(3, Store_->GetValueCount());
+    EXPECT_EQ(1, Store_->GetValueCount());
 }
 
 TEST_F(TOrderedDynamicStoreTest, SerializeEmpty)
@@ -127,7 +135,7 @@ TEST_F(TOrderedDynamicStoreTest, SerializeNonempty)
 
     auto check = [&] {
         EXPECT_EQ(2, Store_->GetRowCount());
-        EXPECT_EQ(6, Store_->GetValueCount());
+        EXPECT_EQ(3, Store_->GetValueCount());
     };
 
     check();
@@ -264,7 +272,7 @@ TEST_P(TOrderedDynamicStoreWriteTest, Write)
     int count = GetParam();
     for (int i = 0; i < count; ++i) {
         EXPECT_EQ(i, Store_->GetRowCount());
-        EXPECT_EQ(i * 3, Store_->GetValueCount());
+        EXPECT_EQ(i, Store_->GetValueCount());
         WriteRow(BuildRow(Format("a=%v", i)));
     }
 

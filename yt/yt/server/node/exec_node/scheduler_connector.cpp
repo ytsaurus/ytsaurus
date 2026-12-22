@@ -27,6 +27,9 @@
 
 #include <yt/yt/core/concurrency/scheduler.h>
 
+#include <yt/yt/core/ytree/fluent.h>
+#include <yt/yt/core/ytree/ypath_service.h>
+
 namespace NYT::NExecNode {
 
 using namespace NTracing;
@@ -108,6 +111,25 @@ void TSchedulerConnector::Initialize()
 
 void TSchedulerConnector::Start()
 { }
+
+NYTree::IYPathServicePtr TSchedulerConnector::GetOrchidService() const
+{
+    YT_ASSERT_THREAD_AFFINITY_ANY();
+
+    return NYTree::IYPathService::FromProducer(BIND([this, this_ = MakeStrong(this)] (NYson::IYsonConsumer* consumer) {
+        YT_ASSERT_THREAD_AFFINITY(ControlThread);
+
+        NYTree::BuildYsonFluently(consumer)
+            .BeginMap()
+                .DoIf(HeartbeatInfo_.LastSentHeartbeatTime != TInstant::Zero(), [&] (auto fluent) {
+                    fluent.Item("last_sent_heartbeat").BeginMap()
+                        .Item("rack").Value(HeartbeatInfo_.LastSentRack)
+                        .Item("data_center").Value(HeartbeatInfo_.LastSentDataCenter)
+                    .EndMap();
+                })
+            .EndMap();
+    }))->Via(Bootstrap_->GetControlInvoker());
+}
 
 void TSchedulerConnector::OnDynamicConfigChanged(
     const TSchedulerConnectorDynamicConfigPtr& /*oldConfig*/,
@@ -276,6 +298,9 @@ TError TSchedulerConnector::DoSendHeartbeat()
 
     profileInterval(HeartbeatInfo_.LastSentHeartbeatTime, TimeBetweenSentHeartbeatsCounter_);
     HeartbeatInfo_.LastSentHeartbeatTime = TInstant::Now();
+    const auto& descriptor = req->node_descriptor();
+    HeartbeatInfo_.LastSentRack = descriptor.has_rack() ? std::make_optional(descriptor.rack()) : std::nullopt;
+    HeartbeatInfo_.LastSentDataCenter = descriptor.has_data_center() ? std::make_optional(descriptor.data_center()) : std::nullopt;
 
     YT_TLOG_INFO("Scheduler heartbeat sent")
         .With("ResourceUsage", FormatResourceUsage(req->resource_usage(), req->resource_limits(), req->disk_resources()));
@@ -296,7 +321,9 @@ TError TSchedulerConnector::DoSendHeartbeat()
         TimeBetweenAcknowledgedHeartbeatsCounter_);
 
     const auto& rsp = rspOrError.Value();
-    bool operationSuccessful = !rsp->scheduling_skipped();
+    // Keep reporting resource changes while allocations wait. Older schedulers omit the reason.
+    auto skipReason = NYT::FromProto<ESchedulingSkipReason>(rsp->scheduling_skipped_reason());
+    bool operationSuccessful = !rsp->scheduling_skipped() || skipReason == ESchedulingSkipReason::WaitingAllocations;
     if (operationSuccessful) {
         profileInterval(
             HeartbeatInfo_.LastFullyProcessedHeartbeatTime,
@@ -305,6 +332,7 @@ TError TSchedulerConnector::DoSendHeartbeat()
     } else {
         auto [minBackoff, maxBackoff] = HeartbeatExecutor_->GetBackoffInterval();
         YT_TLOG_DEBUG("Failed to report heartbeat to scheduler because scheduling was skipped")
+            .With("SchedulingSkipReason", skipReason)
             .WithFormat("BackoffTime", "[%v, %v]", minBackoff, maxBackoff);
         HeartbeatInfo_.LastThrottledHeartbeatTime = TInstant::Now();
     }

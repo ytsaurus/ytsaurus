@@ -4,6 +4,8 @@ In this section, you’ll learn step by step how to implement your first [pipeli
 
 ## Prerequisites
 
+This guide builds user code into the worker. To host process functions in a separate executable, see [Running C++ process functions in a companion](../../../flow/cpp/companion.md).
+
 - Check out the [repository]({{source-root}}).
 - Set up `ya make` (the build system).
 - Familiarize yourself with the [basic concepts](../../../flow/concepts/glossary.md) of Flow.
@@ -88,9 +90,7 @@ public:
     {
         auto state = StateClient_.GetState(message->Key);
         i64 count = state->GetColumnValue<std::optional<i64>>("count").value_or(0);
-        TPayloadBuilder builder(state->Schema);
-        builder.Set(count + 1, "count");
-        state->Payload = builder.Finish();
+        state->SetColumnValue("count", count + 1);
     }
 
 private:
@@ -199,7 +199,7 @@ Before you run the pipeline, you need to create:
 - A state table (for `ExternalState`).
 {% if audience == "internal" %}- A pipeline object with [Flow inner tables](../../../flow/concepts/glossary.md#inner-pipeline-tables).{% endif %}
 
-{% if audience == "internal" %}To create the objects, use the [YtSync]({{yt-sync-docs}}/) utility (the pipeline spec is described [here]({{yt-sync-docs}}/pipeline_specification)).{% else %}For a working example of creating the queue, consumer, and state table, see [Prepare the pipeline](../../../flow/quickstart.md#prepare) in the quick start. The C++ runner creates the pipeline and internal tables on first launch; for a separate preparation step, see [Creating a pipeline](../../../flow/concepts/pipeline-object.md#create).{% endif %}
+{% if audience == "internal" %}To create the objects, use the [YtSync](../../../../ru/pando/index.md) utility (the pipeline spec is described [here](../../../../ru/pando/yt_sync/pipeline_specification.md)).{% else %}For a working example of creating the queue, consumer, and state table, see [Prepare the pipeline](../../../flow/quickstart.md#prepare) in the quick start. The C++ runner creates the pipeline and internal tables on first launch; for a separate preparation step, see [Creating a pipeline](../../../flow/concepts/pipeline-object.md#create).{% endif %}
 
 ### 9. Run and test {#run-and-test}
 

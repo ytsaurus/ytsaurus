@@ -38,6 +38,7 @@ message TReqGetClusterMeta
     optional bool populate_features = 7;
     optional bool populate_chaos_cache_node_addresses = 8 [default = false];
     optional bool populate_user_directory = 9;
+    optional bool populate_proxy_directory = 10;
 }
 
 message TRspGetClusterMeta
@@ -51,6 +52,8 @@ message TRspGetClusterMeta
     optional bytes features = 7; // YSON
     repeated string chaos_cache_node_addresses = 8;
     optional NObjectClient.NProto.TUserDirectory user_directory = 9;
+    optional bytes proxy_directory = 10; // YSON: http, rpc, grpc proxy registries.
+    optional uint64 proxy_directory_version = 11;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

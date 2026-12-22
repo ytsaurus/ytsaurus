@@ -19,6 +19,7 @@
 #include <yt/yt/server/master/cypress_server/cypress_manager.h>
 #include <yt/yt/server/master/cypress_server/lock.h>
 
+#include <yt/yt/server/master/node_tracker_server/node.h>
 #include <yt/yt/server/master/node_tracker_server/node_directory_builder.h>
 
 #include <yt/yt/server/master/table_server/helpers.h>
@@ -290,9 +291,21 @@ public:
             auto* chunkTree = TraversalStack_.back();
             TraversalStack_.pop_back();
 
+            auto visitChunkTreeParents = [&] (const auto& parents) {
+                for (auto parent : parents) {
+                    auto result = VisitChunkAncestorOnPrepare(
+                        parent,
+                        &traversalState);
+                    if (result != EReincarnationResult::OK) {
+                        return result;
+                    }
+                }
+                return EReincarnationResult::OK;
+            };
+
             switch (chunkTree->GetType()) {
                 case EObjectType::Chunk: [[fallthrough]];
-                case EObjectType::ErasureChunk:
+                case EObjectType::ErasureChunk: {
                     for (auto [parent, refCounter] : chunk->Parents()) {
                         auto result = VisitChunkAncestorOnPrepare(
                             parent,
@@ -302,27 +315,30 @@ public:
                         }
                     }
                     break;
+                }
 
-                case EObjectType::ChunkList:
-                case EObjectType::ChunkView: {
-                    auto parents = chunkTree->GetType() == EObjectType::ChunkList
-                        ? chunkTree->AsChunkList()->Parents()
-                        : TRange(chunkTree->AsChunkView()->Parents());
-
-                    for (auto parent : parents) {
-                        auto result = VisitChunkAncestorOnPrepare(
-                            parent,
-                            &traversalState);
-                        if (result != EReincarnationResult::OK) {
-                            return result;
-                        }
+                case EObjectType::ChunkList: {
+                    auto result = visitChunkTreeParents(chunkTree->AsChunkList()->Parents());
+                    if (result != EReincarnationResult::OK) {
+                        return result;
                     }
                     break;
                 }
+
+                case EObjectType::ChunkView: {
+                    auto result = visitChunkTreeParents(chunkTree->AsChunkView()->Parents());
+                    if (result != EReincarnationResult::OK) {
+                        return result;
+                    }
+                    break;
+                }
+
                 default:
                     // Other chunk tree types are handled in |VisitChunkAncestorOnPrepare|.
-                    YT_TLOG_FATAL("Unexpected chunk tree type")
-                        .With("Type", chunkTree->GetType());
+                    YT_TLOG_ALERT("Found unexpected chunk ancestor type while preparing chunk reincarnation")
+                        .With("ChunkId", chunk->GetId())
+                        .With("ChunkTreeId", chunkTree->GetId())
+                        .With("ChunkTreeType", chunkTree->GetType());
             }
         }
 
@@ -359,10 +375,6 @@ public:
         chunkParents.reserve(oldChunk->Parents().size());
 
         for (auto [parent, cardinality] : oldChunk->Parents()) {
-            YT_VERIFY(
-                parent->GetType() == EObjectType::ChunkList ||
-                parent->GetType() == EObjectType::ChunkView);
-
             chunkParents.push_back({parent->AsChunkList(), cardinality});
         }
 
@@ -387,26 +399,39 @@ public:
             auto* chunkTree = TraversalStack_.back();
             TraversalStack_.pop_back();
 
-            TRange<TChunkListRawPtr> parents;
+            auto visitChunkTreeParents = [&] (const auto& parents) {
+                for (auto parent : parents) {
+                    VisitChunkAncestorOnCommit(parent);
+                }
+            };
 
-            if (chunkTree->GetType() == EObjectType::ChunkList) {
-                auto* chunkList = chunkTree->AsChunkList();
-                RecomputeChunkListStatistics(chunkList);
-                parents = chunkList->Parents();
+            switch (chunkTree->GetType()) {
+                case EObjectType::ChunkList: {
+                    auto* chunkList = chunkTree->AsChunkList();
+                    RecomputeChunkListStatistics(chunkList);
 
-                for (auto owners : {chunkList->TrunkOwningNodes(), chunkList->BranchedOwningNodes()}) {
-                    for (auto owner : owners) {
-                        if (owner->GetType() == EObjectType::Table) {
-                            RecomputeTabletStatistics(owner->As<TTableNode>());
+                    for (auto owners : {chunkList->TrunkOwningNodes(), chunkList->BranchedOwningNodes()}) {
+                        for (auto owner : owners) {
+                            if (owner->GetType() == EObjectType::Table) {
+                                RecomputeTabletStatistics(owner->As<TTableNode>());
+                            }
                         }
                     }
-                }
-            } else {
-                parents = chunkTree->AsChunkView()->Parents();
-            }
 
-            for (auto parent : parents) {
-                VisitChunkAncestorOnCommit(parent);
+                    visitChunkTreeParents(chunkList->Parents());
+                    break;
+                }
+
+                case EObjectType::ChunkView: {
+                    visitChunkTreeParents(chunkTree->AsChunkView()->Parents());
+                    break;
+                }
+
+                default:
+                    YT_TLOG_ALERT("Found unexpected chunk ancestor type while committing chunk reincarnation")
+                        .With("ChunkId", ChunkId_)
+                        .With("ChunkTreeId", chunkTree->GetId())
+                        .With("ChunkTreeType", chunkTree->GetType());
             }
         }
     }
@@ -467,7 +492,7 @@ private:
                     }
                 }
             }
-        } else if (parent->GetType() != EObjectType::ChunkView) {
+        } else if (!parent->IsChunkView()) {
             YT_TLOG_FATAL("Unexpected chunk ancestor type")
                 .With("Type", parent->GetType())
                 .With("ChunkId", ChunkId_);
@@ -480,13 +505,13 @@ private:
         return EReincarnationResult::OK;
     }
 
-    void VisitChunkAncestorOnCommit(TChunkList* chunkList)
+    void VisitChunkAncestorOnCommit(TChunkTree* chunkTree)
     {
-        auto it = NotVisitedChildrenCounts_.find(chunkList);
+        auto it = NotVisitedChildrenCounts_.find(chunkTree);
         YT_VERIFY(it != NotVisitedChildrenCounts_.end());
 
         if (--it->second == 0) {
-            TraversalStack_.push_back(chunkList);
+            TraversalStack_.push_back(chunkTree);
             NotVisitedChildrenCounts_.erase(it);
         }
     }
@@ -1322,7 +1347,7 @@ private:
         }
     }
 
-    void TryScheduleJob(TJobInfo jobInfo, IJobSchedulingContext* context)
+    void TryScheduleJob(TJobInfo jobInfo, IJobSchedulingContext* context, NHydra::TRevision nodeRegistrationRevision)
     {
         const auto& chunkManager = Bootstrap_->GetChunkManager();
         const auto& chunkReplicaFetcher = chunkManager->GetChunkReplicaFetcher();
@@ -1340,6 +1365,43 @@ private:
             OnReincarnationFinished(EReincarnationResult::Transient);
             RescheduleReincarnation(oldChunk, jobInfo.Options);
             return;
+        }
+
+        auto ephemeralOldChunk = TEphemeralObjectPtr<TChunk>(oldChunk);
+        auto ephemeralNewChunk = TEphemeralObjectPtr<TChunk>(newChunk);
+        auto jobEpoch = JobEpoch_;
+
+        // This may be a context switch, chunk or node may die.
+        auto replicasOrError = chunkReplicaFetcher->GetChunkReplicas(ephemeralOldChunk, /*includeUnapproved*/ true);
+        if (!replicasOrError.IsOK()) {
+            return;
+        }
+
+        if (jobEpoch != JobEpoch_ || !IsLeader() || !IsObjectAlive(ephemeralOldChunk)) {
+            return;
+        }
+
+        if (!IsObjectAlive(ephemeralNewChunk)) {
+            OnReincarnationFinished(EReincarnationResult::Transient);
+            RescheduleReincarnation(oldChunk, jobInfo.Options);
+            return;
+        }
+
+        if (!context->GetNode()->CheckDataNodeIsAliveAndUnchanged(nodeRegistrationRevision)) {
+            return;
+        }
+
+        auto replicas = replicasOrError.Value();
+
+        TNodePtrWithReplicaAndMediumIndexList sourceReplicas;
+        sourceReplicas.reserve(replicas.size());
+        for (auto replica : replicas) {
+            auto* locationReplica = replica.As<EStoredReplicaType::ChunkLocation>();
+            if (!locationReplica) {
+                continue;
+            }
+            const auto* location = locationReplica->AsChunkLocationPtr();
+            sourceReplicas.emplace_back(location->GetNode(), replica.GetReplicaIndex(), location->GetEffectiveMediumIndex());
         }
 
         int mediumIndex = jobInfo.MediumIndex;
@@ -1378,36 +1440,6 @@ private:
         if (targetNodes.empty()) {
             OnReincarnationFinished(EReincarnationResult::Transient);
             return;
-        }
-
-        auto ephemeralChunk = TEphemeralObjectPtr<TChunk>(oldChunk);
-        TNodePtrWithReplicaAndMediumIndexList sourceReplicas;
-        // This is context switch, chunk may die.
-        auto replicasOrError = chunkReplicaFetcher->GetChunkReplicas(ephemeralChunk, /*includeUnapproved*/ true);
-        if (!replicasOrError.IsOK()) {
-            return;
-        }
-
-        if (!IsObjectAlive(ephemeralChunk)) {
-            return;
-        }
-
-        auto replicas = replicasOrError.Value();
-
-        // Make sure chunk is still alive.
-        oldChunk = chunkManager->FindChunk(oldChunkId);
-        if (!IsObjectAlive(oldChunk)) {
-            return;
-        }
-
-        sourceReplicas.reserve(replicas.size());
-        for (auto replica : replicas) {
-            auto* locationReplica = replica.As<EStoredReplicaType::ChunkLocation>();
-            if (!locationReplica) {
-                continue;
-            }
-            const auto* location = locationReplica->AsChunkLocationPtr();
-            sourceReplicas.emplace_back(location->GetNode(), replica.GetReplicaIndex(), location->GetEffectiveMediumIndex());
         }
 
         TNodePtrWithReplicaAndMediumIndexList targetReplicas;
@@ -1471,10 +1503,17 @@ private:
                 context->GetJobRegistry()->GetJobCount(EJobType::ReincarnateChunk) < config->MaxRunningJobCount;
         };
 
+        auto node = TEphemeralObjectPtr<TNode>(context->GetNode());
+        auto nodeRegistrationRevision = node->GetRegistrationRevision();
+
         while (!ScheduledJobs_.empty() && hasSpareResources()) {
             auto job = std::move(ScheduledJobs_.front());
             ScheduledJobs_.pop();
-            TryScheduleJob(std::move(job), context);
+            TryScheduleJob(std::move(job), context, nodeRegistrationRevision);
+
+            if (!node->CheckDataNodeIsAliveAndUnchanged(nodeRegistrationRevision)) {
+                break;
+            }
         }
     }
 

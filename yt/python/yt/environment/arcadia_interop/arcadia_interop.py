@@ -8,6 +8,7 @@ import os
 import fcntl
 import time
 import shutil
+import sys
 import logging
 import subprocess
 
@@ -57,11 +58,15 @@ def sudo_move(src_path, dst_path):
     subprocess.check_call(["sudo", "-n", "mv", src_path, dst_path])
 
 
-def get_default_package_dir():
-    if yatest_common is not None:
+def get_default_package_dir(binary_root):
+    if os.path.isdir(binary_root + "/yt/yt/packages/tests_package"):
+        # yatest.common present and fresh binaries
         return "yt/yt/packages/tests_package"
+    elif os.path.isdir(binary_root + "/yt/packages/latest"):
+        # yatest.common present and prebuild binaries
+        return "yt/packages/latest"
     else:
-        return "yt/yt"
+        return "yt/yt/server/all"
 
 
 def get_output_path():
@@ -106,9 +111,10 @@ def insert_sudo_wrapper(bin_dir, binary_root):
     # TODO(pogorelov): Run local tests with the Porto job environment inside
     # a Porto container and remove sudo fixup from their test binaries.
     # See YT-27295.
+    # Pass PATH explicitly since sudo's secure_path overrides environment preservation via -E.
     SUDO_WRAPPER = """#!/bin/sh
 
-exec sudo -En {} {} {} {} "$@"
+exec sudo -En PATH="$PATH" {} {} {} {} "$@"
 """
     TOOLS_SUDO_WRAPPER = """#!/bin/sh
 
@@ -118,7 +124,7 @@ if [ -x /yt_runtime/.real/ytserver-tools ]; then
     exec /yt_runtime/.real/ytserver-tools "$@"
 fi
 
-exec sudo -En {} {} {} {} "$@"
+exec sudo -En PATH="$PATH" {} {} {} {} "$@"
 """
     sudofixup = search_binary_path("yt-sudo-fixup", binary_root=binary_root)
 
@@ -162,19 +168,20 @@ def configure_logging():
 
 
 def prepare_yt_binaries(destination,
-                        binary_root=None, package_dir=None, copy_ytserver_all=False, ytserver_all_suffix=None,
+                        binary_root=None, package_dir=None,
                         need_suid=False, component_whitelist=None):
+    if binary_root is None and yatest_common is not None:
+        binary_root = yatest_common.build_path()
     if package_dir is None:
-        package_dir = get_default_package_dir()
+        package_dir = get_default_package_dir(binary_root=binary_root)
 
-    ytserver_all = search_binary_path("ytserver-all", binary_root=binary_root, build_path_dir=package_dir)
-
-    if copy_ytserver_all:
-        ytserver_all_destination = os.path.join(destination, "ytserver-all")
-        if ytserver_all_suffix is not None:
-            ytserver_all_destination += "." + ytserver_all_suffix
-        shutil.copy(ytserver_all, ytserver_all_destination)
-        ytserver_all = ytserver_all_destination
+    ytserver_all = os.path.join(binary_root or "", package_dir, "ytserver-all")
+    if yatest_common is not None:
+        ytserver_all = yatest_common.binary_path(ytserver_all)
+    else:
+        ytserver_all = os.path.abspath(ytserver_all)
+        if not os.path.isfile(ytserver_all):
+            raise RuntimeError("binary ytserver-all is not found in {}".format(package_dir))
 
     if component_whitelist is None:
         components = ALL_COMPONENTS
@@ -183,10 +190,10 @@ def prepare_yt_binaries(destination,
 
     for component in components:
         dst_path = os.path.join(destination, "ytserver-" + component)
-        if copy_ytserver_all:
-            os.link(ytserver_all, dst_path)
-        else:
-            os.symlink(ytserver_all, dst_path)
+        packaged = os.path.join(os.path.dirname(ytserver_all), os.path.basename(dst_path))
+        use_packaged = sys.platform == "darwin" and component in ("exec", "job-proxy", "tools")
+        source = packaged if use_packaged and os.path.isfile(packaged) else ytserver_all
+        os.symlink(source, dst_path)
 
     if need_suid:
         insert_sudo_wrapper(destination, binary_root=binary_root)
@@ -257,14 +264,12 @@ def prepare_yt_environment(destination, artifact_components=None, **kwargs):
         if trunk_components:
             prepare_yt_binaries(bin_dir,
                                 component_whitelist=trunk_components,
-                                ytserver_all_suffix="trunk",
                                 **kwargs)
 
         for version, components in artifact_components.items():
             prepare_yt_binaries(bin_dir,
                                 component_whitelist=components,
                                 package_dir="yt/packages/{}".format(version),
-                                ytserver_all_suffix=version,
                                 **kwargs)
 
         copy_misc_binaries(bin_dir, binary_root=kwargs.get("binary_root"))

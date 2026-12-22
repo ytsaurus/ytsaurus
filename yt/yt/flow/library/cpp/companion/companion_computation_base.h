@@ -6,11 +6,32 @@
 #include <yt/yt/flow/library/cpp/companion/client/companion_model.h>
 #include <yt/yt/flow/library/cpp/companion/manager/companion_manager.h>
 #include <yt/yt/flow/library/cpp/companion/resources/companion_resource.h>
+
+#include <yt/yt/flow/library/cpp/common/registry.h>
+
 #include <yt/yt/flow/library/cpp/computation/computation_base.h>
 
 #include <functional>
 
 namespace NYT::NFlow::NCompanion {
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TCompanionFunctionParameters
+    : public virtual NYTree::TYsonStruct
+{
+    //! IDs of the application functions the companion runs in this computation.
+    std::optional<std::vector<std::string>> FunctionIds;
+
+    REGISTER_YSON_STRUCT(TCompanionFunctionParameters);
+
+    static void Register(TRegistrar registrar);
+};
+
+//! Rejects |function_ids| unless the companion advertised that it resolves them.
+void ValidateCompanionFunctionIds(
+    const TCompanionFunctionParameters& parameters,
+    const TCompanionComputationInfo& computationInfo);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -35,8 +56,11 @@ TCompanionResponsePtr ProcessWithCompanionHealing(
 //! batch rather than from a single message key.
 void AddJoinedExternalStates(
     const TCompanionProcessRequestPtr& request,
-    const THashMap<std::string, ICompanionStateAdapterPtr>& joiners,
+    const THashMap<TStateName, ICompanionStateAdapterPtr>& joiners,
     const IInputContextPtr& input);
+
+//! The epoch event and system watermarks of |streamId|, as an in-process host exposes them.
+TStreamWatermark MakeStreamWatermark(const TWatermarkStatePtr& watermarkState, const TStreamId& streamId);
 
 //! Rejects an external state manager with ``auto_preload = %false``: companion states are
 //! shipped with the batch, so the companion cannot preload on demand.
@@ -56,7 +80,11 @@ class TCompanionComputationBaseAdapter
     // Verify that TBase is derived from TUniversalComputationBase.
     static_assert(std::derived_from<TBase, TUniversalComputationBase>);
 
+    using TExtendedParameters = TCombinedYsonStruct<typename TBase::TParameters, TCompanionFunctionParameters>;
+
 public:
+    YT_FLOW_EXTEND_PARAMETERS(TExtendedParameters, TBase);
+
     TCompanionComputationBaseAdapter(
         TComputationContextPtr context,
         TDynamicComputationContextPtr dynamicContext);
@@ -70,9 +98,10 @@ protected:
     //! Fetches and validates companion info.
     /*!
      *  This method should be called from DoInit() of the derived class.
-     *  It fetches the companion info and validates that the computation exists
-     *  and that the companion supports resource commands when the computation
-     *  requires companion resources.
+     *  It fetches the companion info and validates that the computation exists,
+     *  that the companion supports resource commands when the computation
+     *  requires companion resources, and that it resolves |function_ids| when
+     *  the parameter is set.
      */
     void FetchAndValidateCompanionInfo();
 
@@ -94,16 +123,10 @@ protected:
     //! Puts job info to the companion and re-sends it whenever the dynamic spec is reconfigured.
     void PutJobInfoToCompanionWithReconfigure();
 
-    //! Sends the idempotent init command for every required companion resource
-    //! on this computation's own channel.
+    //! Initializes required resources once without changing subscriptions.
     void PutRequiredCompanionResourcesToCompanion();
 
-    //! Puts required companion resources to the companion and re-sends init
-    //! whenever a resource publishes a prepared generation.
-    /*!
-     *  This method should be called from DoInit() of the derived class, after
-     *  FetchAndValidateCompanionInfo() and before PutJobInfoToCompanion().
-     */
+    //! Initializes required resources and subscribes to their updates.
     void PutRequiredCompanionResourcesToCompanionWithReconfigure();
 
     //! Runs the init sequence shared by every companion computation: validates
@@ -117,6 +140,10 @@ protected:
      *  ResourceNotInitialized healing path.
      */
     void InitCompanionJob();
+
+    //! Creates and validates the adapters for the job's joined external states.
+    THashMap<TStateName, ICompanionStateAdapterPtr> CreateJoinedStateAdapters(
+        const IJobInitContextPtr& initContext);
 
     //! Processes a request with the companion.
     /*!
@@ -133,7 +160,8 @@ protected:
     //! Creates a new companion request of the specified type.
     /*!
      *  Creates a new request of type TRequestType and initializes it with the current job's
-     *  information including job ID, computation ID, computation static and dynamic specs, and stream specs.
+     *  information including job ID, computation ID, partition ID, computation static and dynamic specs,
+     *  stream specs and the current epoch's timestamp and sequence number. Must be called from DoProcess().
      *  This template method is used to create TCompanionProcessRequest.
      *
      *  \tparam TRequestType The type of request to create (e.g., TCompanionProcessRequest).
@@ -158,22 +186,16 @@ private:
     //! Resolves direct companion resources required by this computation.
     std::vector<TRequiredCompanionResource> GetRequiredCompanionResources();
 
-    //! Merges the transitive graphs of |requiredResources|, deduplicated by
-    //! resource instance id.
-    static std::vector<TCompanionResourcePtr> CollectCompanionResourceGraph(
+    //! Initializes changed resources and returns the exact references for job info.
+    std::vector<TCompanionResourceInstanceReference> EnsureRequiredCompanionResources(
+        bool forceInit,
+        bool refreshSubscriptions = true);
+
+    //! Updates subscriptions to match |requiredResources|.
+    void RefreshRequiredCompanionResourceSubscriptions(
         const std::vector<TRequiredCompanionResource>& requiredResources);
 
-    //! Exact direct and transitive references serialized into job info.
-    std::vector<TCompanionResourceInstanceReference> GetRequiredCompanionResourceReferences();
-
-    //! Full companion-resource graph required by this computation.
-    std::vector<TCompanionResourcePtr> GetRequiredCompanionResourceGraph();
-
-    //! Replaces subscriptions when resource-manager recreation changes any
-    //! object in the required transitive graph.
-    void RefreshRequiredCompanionResourceSubscriptions();
-
-    void OnRequiredCompanionResourceStateChanged(const TCompanionResourcePtr& resource);
+    void OnRequiredCompanionResourceStateChanged();
 
     //! Required companion resources outlive this adapter (they are shared across
     //! jobs), so their applied-state subscriptions must be removed explicitly

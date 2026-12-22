@@ -15,6 +15,8 @@
 #include <yt/yt/ytlib/chunk_client/public.h>
 #include <yt/yt/ytlib/chunk_pools/public.h>
 
+#include <Core/SortDescription.h>
+
 #include <vector>
 
 namespace NYT::NClickHouseServer {
@@ -23,12 +25,12 @@ namespace NYT::NClickHouseServer {
 
 void FillDataSliceDescriptors(
     TSecondaryQueryReadDescriptors& dataSliceDescriptors,
-    const THashMap<NChunkClient::TChunkId, NChunkClient::TRefCountedMiscExtPtr>& miscExtMap,
+    const TQueryInput& queryInput,
     const NChunkPools::TChunkStripePtr& chunkStripes);
 
 void FillDataSliceDescriptors(
     std::vector<TSecondaryQueryReadDescriptors>& dataSliceDescriptors,
-    const THashMap<NChunkClient::TChunkId, NChunkClient::TRefCountedMiscExtPtr>& miscExtMap,
+    const TQueryInput& queryInput,
     const TRange<NChunkPools::TChunkStripePtr>& chunkStripes);
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -36,6 +38,8 @@ void FillDataSliceDescriptors(
 struct TSubqueryOptions {
     bool UseDistinctReadOptimization = false;
     bool UseMinMaxOptimization = false;
+    DB::SortDescription SortDescription;
+    bool AllTablesStatic = false;
 };
 
 struct TSubquerySpec

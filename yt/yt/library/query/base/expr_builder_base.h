@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ast.h"
+#include "functions_common.h"
 #include "query.h"
 #include "public.h"
 
@@ -17,6 +18,7 @@ struct TQueryPreparerBufferTag
 ////////////////////////////////////////////////////////////////////////////////
 
 EValueType GetType(const NAst::TLiteralValue& literalValue);
+TTypeSet GetTypes(const NAst::TLiteralValue& literalValue);
 
 TValue GetValue(const NAst::TLiteralValue& literalValue);
 
@@ -117,7 +119,7 @@ public:
     virtual void PopulateAllColumns() = 0;
     virtual void Finish() = 0;
 
-    virtual void SetGroupData(const TNamedItemList* groupItems, TAggregateItemList* aggregateItems) = 0;
+    virtual void SetGroupData(const TNamedItemList* groupItems, TAggregateItemList* aggregateItems, ETotalsMode totalsMode) = 0;
 
     virtual std::string InferGroupItemName(
         const TConstExpressionPtr& typedExpression,

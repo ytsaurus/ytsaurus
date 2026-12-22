@@ -3,7 +3,7 @@ name: Release strawberry controller
 on:
   push:
     tags:
-      - 'yt/chyt/controller/v[0-9]+\.[0-9]+\.[0-9]+'
+      - 'yt/chyt/controller/v[0-9]+\.[0-9]+\.[0-9]+*'
 
 jobs:
   tag:

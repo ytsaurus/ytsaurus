@@ -31,6 +31,8 @@ struct TEvaluateOptions
     bool UseCanonicalNullRelations = false;
     bool AllowUnorderedGroupByWithLimit = true;
     i64 MaxJoinBatchSize = DefaultMaxJoinBatchSize;
+    std::optional<int> MaxJitStackFrameSize;
+    bool EnableScalarSubqueryOrderByAndLimit = false; // COMPAT(dtorilov): Remove after 26.2.
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -159,7 +161,7 @@ protected:
         const std::vector<TSource>& owningSources,
         const TResultMatcher& resultMatcher);
 
-    ISchemafulPipePtr RunOnNodeThread(
+    std::pair<ISchemafulPipePtr, TQueryStatistics> RunOnNodeThread(
         TConstQueryPtr query,
         const TSource& rows,
         NCodegen::EExecutionBackend executionBackend);

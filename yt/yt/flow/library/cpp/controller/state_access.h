@@ -1,5 +1,7 @@
 #pragma once
 
+#include "public.h"
+
 #include <yt/yt/flow/library/cpp/common/external_state_manager.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/key.h>
@@ -7,6 +9,7 @@
 #include <yt/yt/flow/library/cpp/common/resource_manager.h>
 #include <yt/yt/flow/library/cpp/common/state.h>
 #include <yt/yt/flow/library/cpp/common/state_cache.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/client/api/public.h>
 #include <yt/yt/client/cache/public.h>
@@ -44,7 +47,7 @@ struct TStateAccessArgs
     std::optional<TComputationId> ComputationId;
     std::optional<TPartitionId> PartitionId;
     std::optional<NYson::TYsonString> KeyAsYson;
-    std::optional<std::string> Name;
+    std::optional<TStateName> Name;
     EFlowStateTarget Target{};
 
     REGISTER_YSON_STRUCT_LITE(TStateAccessArgs);
@@ -82,7 +85,7 @@ struct TKeyStateRow
 {
     TComputationId ComputationId;
     TKey Key;
-    THashMap<std::string, NYson::TYsonString> States;
+    THashMap<TStateName, NYson::TYsonString> States;
 
     REGISTER_YSON_STRUCT_LITE(TKeyStateRow);
 
@@ -97,7 +100,7 @@ struct TPartitionStateRow
 {
     std::optional<TComputationId> ComputationId;
     TPartitionId PartitionId;
-    THashMap<std::string, NYson::TYsonString> States;
+    THashMap<TStateName, NYson::TYsonString> States;
 
     REGISTER_YSON_STRUCT_LITE(TPartitionStateRow);
 
@@ -129,7 +132,7 @@ struct TMatchedStatesBucket
     : public NYTree::TYsonStructLite
 {
     i64 Total{};
-    THashMap<TComputationId, THashMap<std::string, i64>> Details;
+    THashMap<TComputationId, THashMap<TStateName, i64>> Details;
 
     REGISTER_YSON_STRUCT_LITE(TMatchedStatesBucket);
 
@@ -174,22 +177,24 @@ struct TControllerExternalStateJoinerEntry
 };
 
 //! One-shot bundle of external state managers/joiners instantiated on the controller for
-//! a single read-states / delete-states call. Owns the throwaway StateCache and resource
-//! manager — destroying the bundle tears everything down.
+//! a single read-states / delete-states call. Keeps the per-request state cache and
+//! the resource manager alive while the managers and joiners use them.
 struct TControllerExternalStateBundle
 {
     NTableClient::TTableSchemaPtr ComputationKeySchema;
-    THashMap<std::string, TControllerExternalStateManagerEntry> Managers;
-    THashMap<std::string, TControllerExternalStateJoinerEntry> Joiners;
+    THashMap<TStateName, TControllerExternalStateManagerEntry> Managers;
+    THashMap<TStateName, TControllerExternalStateJoinerEntry> Joiners;
 
     // Anchors: keep the underlying caches and resources alive while entries are in use.
     TStateCachePtr StateCache;
     IResourceManagerPtr ResourceManager;
+    // Set only for borrowed resources. Stops with their computation controller.
+    TCancelableContextPtr ResourceLifetime;
 };
 
-//! Instantiates external state managers and joiners for |computationId| and loads its
-//! controller-side static resources. Throws on any failure (unknown computation, missing
-//! spec, failed resource load).
+//! Instantiates request-local external state managers and joiners for |computationId|.
+//! Reuses resources from |controller| for this static spec version, or loads them
+//! for the request if |controller| is null.
 TControllerExternalStateBundle BuildControllerExternalStateBundle(
     const TFlowViewPtr& flowView,
     const TComputationId& computationId,
@@ -199,7 +204,8 @@ TControllerExternalStateBundle BuildControllerExternalStateBundle(
     const IStatusProfilerPtr& statusProfiler,
     const NProfiling::TProfiler& profiler,
     const IPayloadConverterCachePtr& converterCache,
-    const NLogging::TLogger& logger);
+    const NLogging::TLogger& logger,
+    const NController::IControllerPtr& controller);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -210,7 +216,7 @@ TControllerExternalStateBundle BuildControllerExternalStateBundle(
 //! conversion). Callers propagate it to ``response.errors`` rather than throwing.
 struct TExternalStateFilter
 {
-    std::string Name;
+    TStateName Name;
     std::optional<TKey> ExactKey;
     std::optional<std::string> Error;
 };

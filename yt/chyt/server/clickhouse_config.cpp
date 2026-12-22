@@ -215,7 +215,6 @@ void TClickHouseConfig::Register(TRegistrar registrar)
             // broken around our 2.04 branch (it imposes busy loop in polling thread).
             map["use_hedged_requests"] = NYTree::ConvertToNode(0);
             map["distributed_product_mode"] = NYTree::ConvertToNode("allow");
-            map["calculate_text_stack_trace"] = NYTree::ConvertToNode(false);
             map["query_cache_system_table_handling"] = NYTree::ConvertToNode("ignore");
             map["query_cache_nondeterministic_function_handling"] = NYTree::ConvertToNode("ignore");
             return map;
@@ -258,6 +257,9 @@ void TClickHouseConfig::Register(TRegistrar registrar)
         for (auto& [key, value] : config->Settings) {
             userDefaultProfile[key] = value;
         }
+
+        userDefaultProfile.try_emplace("max_bytes_before_external_group_by", NYTree::ConvertToNode(0));
+        userDefaultProfile.try_emplace("max_bytes_ratio_before_external_group_by", NYTree::ConvertToNode(0.0));
 
         config->Settings = userDefaultProfile;
 

@@ -5,7 +5,9 @@ from yt_helpers import profiler_factory
 from yt_commands import (
     wait, ls, get, set, exists, create_dynamic_table, set_node_decommissioned,
     disable_tablet_cells_on_node, get_driver, get_cluster_drivers, print_debug,
-    remove, insert_rows, write_hunks, build_snapshot, enable_tablet_cells_on_node, alter_table
+    remove, insert_rows, write_hunks, build_snapshot, enable_tablet_cells_on_node, alter_table,
+    sync_mount_table, sync_unmount_table,
+    execute_batch, make_batch_request, get_batch_output
 )
 
 # Used by SmoothMovementHelper by name lookup.
@@ -32,11 +34,8 @@ import time
 
 
 def map_in_parallel(mapper, args):
-    mapped = []
     with ThreadPoolExecutor() as executor:
-        for r in executor.map(mapper, args):
-            mapped.append(r)
-    return mapped
+        return list(executor.map(mapper, args))
 
 
 class DynamicTablesBase(YTEnvSetup):
@@ -135,37 +134,40 @@ class DynamicTablesBase(YTEnvSetup):
                 cell_id
             )
 
+        def _get_values(self, paths, driver):
+            if not paths:
+                return {}
+            responses = execute_batch([
+                make_batch_request("get", path=path, return_only_value=True)
+                for path in paths
+            ], driver=driver)
+            return {path: get_batch_output(response) for path, response in zip(paths, responses)}
+
         def _capture_cell_orchids(self, strict=False):
             cells_by_cluster = {}
             for cluster in self._clusters:
                 driver = get_driver(cluster=cluster)
-                cell_ids = []
+                paths = [
+                    "//sys/tablet_cell_bundles/{0}/@tablet_cell_ids".format(bundle)
+                    for bundle in self._tablet_bundles
+                ] + [
+                    "//sys/chaos_cell_bundles/{0}/@tablet_cell_ids".format(bundle)
+                    for bundle in self._chaos_bundles
+                ] + ["#{0}/@cell_ids".format(area_id) for area_id in self._area_ids]
+                cell_ids = [cell_id for ids in self._get_values(paths, driver).values() for cell_id in ids]
+                peers_paths = ["#{0}/@peers".format(cell_id) for cell_id in cell_ids]
+                peers_by_cell = self._get_values(peers_paths, driver)
 
-                for bundle in self._tablet_bundles:
-                    cell_ids += get("//sys/tablet_cell_bundles/{0}/@tablet_cell_ids".format(bundle), driver=driver)
-                for bundle in self._chaos_bundles:
-                    cell_ids += get("//sys/chaos_cell_bundles/{0}/@tablet_cell_ids".format(bundle), driver=driver)
-                for area_id in self._area_ids:
-                    cell_ids += get("#{0}/@cell_ids".format(area_id), driver=driver)
-
-                cells = [
-                    cell for cell in
-                    ls("//sys/tablet_cells", attributes=["id", "peers"], driver=driver)
-                    + ls("//sys/chaos_cells", attributes=["id", "peers"], driver=driver)
-                    if cell.attributes["id"] in cell_ids
-                ]
-                assert len(cells) == len(cell_ids)
-
-                if strict and any(["address" not in peer for cell in cells for peer in cell.attributes["peers"]]):
+                if strict and any("address" not in peer for peers in peers_by_cell.values() for peer in peers):
                     return None
 
                 cells_by_cluster[cluster] = {
-                    cell.attributes["id"]: [
-                        self._peer_orchid(peer["address"], cell.attributes["id"])
-                        for peer in cell.attributes["peers"]
+                    cell_id: [
+                        self._peer_orchid(peer["address"], cell_id)
+                        for peer in peers_by_cell["#{0}/@peers".format(cell_id)]
                         if not peer.get("alien", False)
                     ]
-                    for cell in cells
+                    for cell_id in cell_ids
                 }
 
             return cells_by_cluster
@@ -180,11 +182,23 @@ class DynamicTablesBase(YTEnvSetup):
 
                 for cluster in self._clusters:
                     driver = get_driver(cluster=cluster)
-                    for cell_id, peers_orchids in cell_orchids[cluster].items():
-                        expected_config_version = get("#{0}/@config_version".format(cell_id), driver=driver)
-
-                        try:
-                            config_versions = [get("{0}/config_version".format(orchid), driver=driver) for orchid in peers_orchids]
+                    cells = cell_orchids[cluster]
+                    paths = ["#{0}/@config_version".format(cell_id) for cell_id in cells] + [
+                        "{0}/{1}".format(orchid, suffix)
+                        for peers_orchids in cells.values()
+                        for orchid in peers_orchids
+                        for suffix in ["config_version", "hydra/active"]
+                    ]
+                    health_paths = ["#{0}/@health".format(cell_id) for cell_id in cells]
+                    try:
+                        values = self._get_values(paths, driver)
+                        health_values = [
+                            self._get_values(health_paths, other_driver)
+                            for other_driver in get_cluster_drivers(driver)
+                        ]
+                        for cell_id, peers_orchids in cells.items():
+                            expected_config_version = values["#{0}/@config_version".format(cell_id)]
+                            config_versions = [values["{0}/config_version".format(orchid)] for orchid in peers_orchids]
                             if any(version != expected_config_version for version in config_versions):
                                 print_debug("Cell {0} is not ready: expected config version: {1}, versions got: {2}".format(
                                     cell_id,
@@ -193,17 +207,17 @@ class DynamicTablesBase(YTEnvSetup):
                                 ))
                                 return False
 
-                            peers_active = [get("{0}/hydra/active".format(orchid), driver=driver) for orchid in peers_orchids]
+                            peers_active = [values["{0}/hydra/active".format(orchid)] for orchid in peers_orchids]
                             if not all(peers_active):
                                 print_debug("Cell {0} is not ready: some peers are not active: {1}".format(cell_id, peers_active))
                                 return False
 
-                            peers_healths = [get("#{0}/@health".format(cell_id), driver=other_driver) for other_driver in get_cluster_drivers(driver)]
+                            peers_healths = [health["#{0}/@health".format(cell_id)] for health in health_values]
                             if not all(health == "good" for health in peers_healths):
                                 print_debug("Cell {0} is not ready: some peers are not healthy: {1}".format(cell_id, peers_healths))
                                 return False
-                        except YtError:
-                            return False
+                    except YtError:
+                        return False
 
                 return True
 
@@ -213,15 +227,36 @@ class DynamicTablesBase(YTEnvSetup):
             print_debug("Waiting for cells to fail after disabling...")
             for cluster in self._clusters:
                 driver = get_driver(cluster=cluster)
-                for cell_id, peers_orchids in cell_orchids[cluster].items():
-                    for orchid in peers_orchids:
-                        wait(lambda: not exists(orchid, driver=driver))
+                cells = cell_orchids[cluster]
+                requests = [
+                    make_batch_request("exists", path=orchid, return_only_value=True)
+                    for peers_orchids in cells.values()
+                    for orchid in peers_orchids
+                ]
 
-                    for other_driver in get_cluster_drivers(driver):
-                        wait(lambda: get("#{0}/@health".format(cell_id), driver=other_driver) in ["failed", "degraded"])
+                def all_orchids_gone():
+                    outputs = [get_batch_output(response) for response in execute_batch(requests, driver=driver)]
+                    if driver.get_config()["api_version"] == 4:
+                        outputs = [output["value"] for output in outputs]
+                    return not any(outputs)
 
-                    peers = get("#{0}/@peers".format(cell_id), driver=driver)
-                    assert all(peer.get("alien", False) or peer["state"] == "none" for peer in peers)
+                if requests:
+                    wait(all_orchids_gone)
+
+                health_paths = ["#{0}/@health".format(cell_id) for cell_id in cells]
+                for other_driver in get_cluster_drivers(driver):
+                    wait(lambda: all(
+                        health in ["failed", "degraded"]
+                        for health in self._get_values(health_paths, other_driver).values()
+                    ))
+
+                peers_paths = ["#{0}/@peers".format(cell_id) for cell_id in cells]
+                peers_by_cell = self._get_values(peers_paths, driver)
+                assert all(
+                    peer.get("alien", False) or peer["state"] == "none"
+                    for peers in peers_by_cell.values()
+                    for peer in peers
+                )
 
     class RpcProxyDynamicConfig:
         def __init__(self, config_path, new_value, driver=None):
@@ -343,10 +378,10 @@ class DynamicTablesBase(YTEnvSetup):
             set_node_decommissioned(addr, True)
         return addresses
 
-    def _get_table_profiling(self, table, user=None, tablet_cell_bundle="default"):
+    def _get_table_profiling(self, table, user=None, tablet_cell_bundle="default", driver=None):
         class Profiling:
             def __init__(self):
-                self.profiler = profiler_factory().at_tablet_node(table, tablet_cell_bundle)
+                self.profiler = profiler_factory(driver=driver).at_tablet_node(table, tablet_cell_bundle)
                 self.tags = {
                     "table_path": table,
                 }
@@ -399,11 +434,11 @@ class DynamicTablesBase(YTEnvSetup):
         else:
             set("{}/@chunk_reader".format(path), {"prefer_local_replicas": False})
 
-    def _get_store_chunk_ids(self, path):
+    def _get_store_chunk_ids(self, path, driver=None):
         for _ in range(5):
             try:
-                chunk_ids = get(path + "/@chunk_ids")
-                return [chunk_id for chunk_id in chunk_ids if get("#{}/@chunk_type".format(chunk_id)) == "table"]
+                chunk_ids = get(path + "/@chunk_ids", driver=driver)
+                return [chunk_id for chunk_id in chunk_ids if get("#{}/@chunk_type".format(chunk_id), driver=driver) == "table"]
             except YtError as err:
                 if not err.is_resolve_error():
                     raise
@@ -424,6 +459,68 @@ class DynamicTablesBase(YTEnvSetup):
                 if not err.is_resolve_error():
                     raise
         raise RuntimeError("Method get_hunk_chunk_ids failed")
+
+    def _setup_for_value_dictionary_compression(self, path):
+        set(f"{path}/@mount_config/enable_lsm_verbose_logging", True)
+        set(f"{path}/@mount_config/value_dictionary_compression", {
+            "enable": True,
+            "column_dictionary_size": 256,
+            "max_processed_chunk_count": 2,
+            "backoff_period": 1000,
+        })
+        set(f"{path}/@hunk_chunk_reader/max_decompression_blob_size", 100)
+
+    def _wait_value_dictionaries_built(self, path, previous_hunk_chunk_count):
+        # One dictionary hunk chunk for each of two policies.
+        wait(lambda: len(self._get_hunk_chunk_ids(path)) == previous_hunk_chunk_count + 2)
+
+    def _find_data_hunk_chunks(self, path):
+        data_hunk_chunk_ids = builtins.set()
+        for chunk_id in self._get_store_chunk_ids(path):
+            for ref in get("#{}/@hunk_chunk_refs".format(chunk_id)):
+                if ref["hunk_count"] != 0:
+                    data_hunk_chunk_ids.add(ref["chunk_id"])
+        return list(data_hunk_chunk_ids)
+
+    def _find_referenced_dictionary_hunk_chunks(self, path, expected_count):
+        def _do_find_referenced_dictionary_hunk_chunks():
+            data_hunk_chunk_ids = self._find_data_hunk_chunks(path)
+            dictionary_hunk_chunk_ids = [
+                chunk_id
+                for chunk_id in self._get_hunk_chunk_ids(path)
+                if chunk_id not in data_hunk_chunk_ids
+            ]
+            tablet_info = get("{}/@tablets/0".format(path))
+
+            def is_referenced_dictionary(chunk_id):
+                try:
+                    hunk_chunk_info = get(
+                        "//sys/cluster_nodes/{}/orchid/tablet_cells/{}/tablets/{}/hunk_chunks/{}".format(
+                            tablet_info["cell_leader_address"],
+                            tablet_info["cell_id"],
+                            tablet_info["tablet_id"],
+                            chunk_id,
+                        )
+                    )
+                    return (
+                        "dictionary_compression_policy" in hunk_chunk_info and
+                        not hunk_chunk_info["dangling"]
+                    )
+                except YtError as err:
+                    if err.contains_code(yt_error_codes.ResolveErrorCode):
+                        return False
+                    raise
+
+            return [
+                chunk_id for chunk_id in dictionary_hunk_chunk_ids
+                if is_referenced_dictionary(chunk_id)
+            ]
+
+        if expected_count is None:
+            return _do_find_referenced_dictionary_hunk_chunks()
+
+        wait(lambda: len(_do_find_referenced_dictionary_hunk_chunks()) == expected_count)
+        return _do_find_referenced_dictionary_hunk_chunks()
 
     def _get_delta_profiling_wrapper(self, profiling_path, counters, table, user=None):
         self_ = self
@@ -479,16 +576,44 @@ class DynamicTablesBase(YTEnvSetup):
 
         return sensors[0]
 
-    def _insert_rows_with_hunk_storage(self, path, rows, tx=None, retry_count=100):
+    def _create_hunk_storage(self, name, driver=None, **attributes):
+        attributes.setdefault("store_rotation_period", 10000)
+        attributes.setdefault("store_removal_grace_period", 10000)
+        attributes.setdefault("scan_backoff_period", 1000)
+        return create("hunk_storage", name, attributes=attributes, driver=driver)
+
+    def _attach_hunk_storage(self, table_path, hunk_storage_path, driver=None, mount=True):
+        attributes = {"external": get(f"{table_path}/@external", driver=driver)}
+        if attributes["external"]:
+            attributes["external_cell_tag"] = get(f"{table_path}/@external_cell_tag", driver=driver)
+        hunk_storage_id = self._create_hunk_storage(hunk_storage_path, driver=driver, **attributes)
+        set(f"{table_path}/@hunk_storage_id", hunk_storage_id, driver=driver)
+        if mount:
+            sync_mount_table(hunk_storage_path, driver=driver)
+        return hunk_storage_id
+
+    def _flush_and_check_hunk_chunk_refs(self, path, payloads, driver=None):
+        sync_unmount_table(path, driver=driver)
+        chunk_ids = self._get_store_chunk_ids(path, driver=driver)
+        assert chunk_ids
+        refs = [ref for chunk_id in chunk_ids
+                for ref in get(f"#{chunk_id}/@hunk_chunk_refs", driver=driver)]
+        assert sum(ref["hunk_count"] for ref in refs) == len(payloads)
+        assert sum(ref["total_hunk_length"] for ref in refs) == sum(map(len, payloads))
+        assert all(get("#{}/@chunk_type".format(ref["chunk_id"]), driver=driver) == "journal" for ref in refs)
+        sync_mount_table(path, driver=driver)
+        return {ref["chunk_id"] for ref in refs}
+
+    def _insert_rows_with_hunk_storage(self, path, rows, tx=None, retry_count=100, driver=None):
         last_error = None
         iteration = 0
         while iteration < retry_count:
             iteration += 1
             try:
                 if tx is not None:
-                    insert_rows(path, rows, tx=tx)
+                    insert_rows(path, rows, tx=tx, driver=driver)
                 else:
-                    insert_rows(path, rows)
+                    insert_rows(path, rows, driver=driver)
                 return
             except YtError as e:
                 if not e.contains_code(yt_error_codes.HunkTabletStoreToggleConflict) and \

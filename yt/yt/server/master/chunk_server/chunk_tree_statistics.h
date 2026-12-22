@@ -8,6 +8,8 @@
 
 #include <yt/yt/core/yson/public.h>
 
+#include <yt/yt/core/phoenix/type_decl.h>
+
 namespace NYT::NChunkServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -71,9 +73,12 @@ struct TChunkTreeStatistics
 
     TChunkOwnerDataStatistics ToDataStatistics() const;
 
-    void Persist(const NCellMaster::TPersistenceContext& context);
-
     bool operator==(const TChunkTreeStatistics& other) const;
+
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    PHOENIX_DECLARE_TYPE(TChunkTreeStatistics, 0x373cf93c);
 };
 
 void FormatValue(TStringBuilderBase* builder, const TChunkTreeStatistics& statistics, TStringBuf spec);
@@ -104,14 +109,35 @@ struct THunkChunkTreeStatistics
 
     TChunkOwnerDataStatistics ToDataStatistics() const;
 
-    void Persist(const NCellMaster::TPersistenceContext& context);
-
     bool operator==(const THunkChunkTreeStatistics& other) const;
+
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    PHOENIX_DECLARE_TYPE(THunkChunkTreeStatistics, 0x20a458ba);
 };
 
 void FormatValue(TStringBuilderBase* builder, const THunkChunkTreeStatistics& statistics, TStringBuf spec);
 
 void Serialize(const THunkChunkTreeStatistics& statistics, NYson::IYsonConsumer* consumer);
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TChunkReplicationStatistics
+{
+    int Total = 0;
+    int Available = 0;
+    int Lost = 0;
+    int DataMissing = 0;
+    int ParityMissing = 0;
+    int QuorumMissing = 0;
+    int MediumWiseLost = 0;
+    int Dead = 0;
+};
+
+void FormatValue(TStringBuilderBase* builder, const TChunkReplicationStatistics& statistics, TStringBuf spec);
+
+void Serialize(const TChunkReplicationStatistics& statistics, NYson::IYsonConsumer* consumer);
 
 ////////////////////////////////////////////////////////////////////////////////
 

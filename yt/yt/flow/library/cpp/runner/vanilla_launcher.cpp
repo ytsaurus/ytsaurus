@@ -4,6 +4,10 @@
 
 #include "config.h"
 
+#include <yt/yt/flow/library/cpp/common/spec.h>
+
+#include <yt/yt/flow/library/cpp/companion/client/config.h>
+
 #include <yt/yt/flow/library/cpp/controller/config.h>
 
 #include <yt/yt/flow/library/cpp/vanilla/current_operation.h>
@@ -21,12 +25,17 @@
 
 #include <yt/yt/client/scheduler/operation_id_or_alias.h>
 
+#include <yt/yt/client/security_client/acl.h>
+#include <yt/yt/client/security_client/public.h>
+
 #include <yt/yt/client/object_client/public.h>
 
 #include <yt/yt/core/concurrency/scheduler_api.h>
 
 #include <yt/yt/core/logging/config.h>
 #include <yt/yt/core/logging/log.h>
+
+#include <yt/yt/core/misc/collection_helpers.h>
 
 #include <yt/yt/core/ytree/convert.h>
 #include <yt/yt/core/ytree/ephemeral_node_factory.h>
@@ -35,7 +44,11 @@
 
 #include <yt/yt/library/auth/auth.h>
 
+#include <library/cpp/yt/containers/enum_indexed_array.h>
+
 #include <util/generic/size_literals.h>
+
+#include <util/string/cast.h>
 
 #include <util/system/env.h>
 #include <util/system/execpath.h>
@@ -46,11 +59,19 @@
 
 #include <util/stream/file.h>
 
-#include <functional>
+#ifdef _linux_
+    #include <link.h>
+#endif
+
+#include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <set>
 
 namespace NYT::NFlow {
 
 using namespace NConcurrency;
+using namespace NSecurityClient;
 using namespace NYTree;
 using namespace NYson;
 
@@ -58,21 +79,94 @@ using namespace NYson;
 
 namespace {
 
-// Fixed ports inside a vanilla job. Network-isolated jobs (own IP) don't collide, and
-// the monitoring resolver can target a known port. Chosen outside the privileged (<1024)
-// and ephemeral (>=32768) ranges. The user can still override them via the node_config patch.
-constexpr int DefaultRpcPort = 10080;
-constexpr int DefaultMonitoringPort = 10081;
-constexpr int DefaultCompanionPort = 10082;
-constexpr int DefaultCompanionMonitoringPort = 10083;
+////////////////////////////////////////////////////////////////////////////////
 
-// Default port counts include RPC and monitoring endpoints for each task.
-constexpr int DefaultControllerPortCount = 2;
-constexpr int DefaultWorkerPortCount = 4;
+// Values are the documented YT_PORT_<i> indices. New ports must be appended.
+DEFINE_ENUM(EVanillaPort,
+    ((NodeRpc)             (0))
+    ((NodeMonitoring)      (1))
+    ((CompanionRpc)        (2))
+    ((CompanionMonitoring) (3))
+);
+
+struct TVanillaPortDescriptor
+{
+    int DefaultPort;
+    void (*SetPort)(TFlowNodeConfig* config, int port);
+};
+
+NCompanion::TCompanionConfig* GetOrCreateCompanionConfig(TFlowNodeConfig* config)
+{
+    if (!config->Companion) {
+        config->Companion = New<NCompanion::TCompanionConfig>();
+    }
+    return config->Companion.Get();
+}
+
+// Network-isolated jobs use fixed ports outside the privileged and ephemeral ranges.
+// The monitoring resolver can target a known port there.
+// clang-format off
+constexpr TEnumIndexedArray<EVanillaPort, TVanillaPortDescriptor> VanillaPorts = {
+    {EVanillaPort::NodeRpc, {10080, [] (TFlowNodeConfig* config, int port) {
+        config->RpcPort = port;
+        config->BusServer->Port = port;
+    }}},
+    {EVanillaPort::NodeMonitoring, {10081, [] (TFlowNodeConfig* config, int port) {
+        config->MonitoringPort = port;
+    }}},
+    {EVanillaPort::CompanionRpc, {10082, [] (TFlowNodeConfig* config, int port) {
+        GetOrCreateCompanionConfig(config)->Port = port;
+    }}},
+    {EVanillaPort::CompanionMonitoring, {10083, [] (TFlowNodeConfig* config, int port) {
+        GetOrCreateCompanionConfig(config)->MonitoringPort = port;
+    }}},
+};
+// clang-format on
+
+constexpr int GetPortCountThrough(EVanillaPort port)
+{
+    return ToUnderlying(port) + 1;
+}
+
+// Respect explicitly configured ports, including a zero monitoring port.
+THashMap<std::string, int> BuildFixedCompanionPorts(const NCompanion::TCompanionConfigPtr& companion = nullptr)
+{
+    THashMap<std::string, int> ports;
+    auto addDefault = [&] (const std::string& key, EVanillaPort port) {
+        if (!companion || !companion->IsSet(key)) {
+            ports.emplace(key, VanillaPorts[port].DefaultPort);
+        }
+    };
+    addDefault("port", EVanillaPort::CompanionRpc);
+    addDefault("monitoring_port", EVanillaPort::CompanionMonitoring);
+    return ports;
+}
+
+////////////////////////////////////////////////////////////////////////////////
 
 // In-job file names for the binary and the node config; also the keys under vanilla/files.
 constexpr TStringBuf BinaryFileName = "flow_server";
 constexpr TStringBuf NodeConfigFileName = "node_config";
+
+constexpr TStringBuf SharedLibrariesDirName = "flow_libraries";
+// Relative to the job sandbox: $ORIGIN would resolve through the sandbox symlink of the binary.
+constexpr TStringBuf SharedLibrariesSearchPath = "./flow_libraries";
+
+constexpr std::array<TStringBuf, 8> SystemLibraryDirs = {
+    "/lib/",
+    "/lib32/",
+    "/lib64/",
+    "/libx32/",
+    "/usr/lib/",
+    "/usr/lib32/",
+    "/usr/lib64/",
+    "/usr/libx32/",
+};
+
+constexpr std::array<TStringBuf, 2> VdsoSonames = {
+    "linux-vdso.so.1",
+    "linux-gate.so.1",
+};
 
 // Default task limits applied when the config leaves them unset (controllers and workers share these).
 constexpr i64 DefaultMemoryLimit = 18_GB;
@@ -144,6 +238,45 @@ void ShutdownPriorVanillaOperation(
         WaitPipelineState(pipelineTarget, pipelinePath, EPipelineState::Paused, waitTimeout);
     }
     WaitFor(opClient->AbortOperation(opIdOrAlias)).ThrowOnError();
+}
+
+constexpr int MaxReportedMissingSubjects = 10;
+
+void PreflightVanillaOperationAcl(
+    const NApi::IClientPtr& runtimeClient,
+    const std::string& runtimeCluster,
+    const TSerializableAccessControlList& acl)
+{
+    if (acl.Entries.empty()) {
+        return;
+    }
+
+    auto aclNode = ConvertToNode(acl);
+    NApi::TCheckPermissionByAclOptions options;
+    options.IgnoreMissingSubjects = true;
+
+    std::set<std::string> missingSubjects;
+    try {
+        for (auto permission : {EPermission::Read, EPermission::Manage, EPermission::Administer}) {
+            auto result = WaitFor(runtimeClient->CheckPermissionByAcl(/*user*/ std::nullopt, permission, aclNode, options))
+                .ValueOrThrow();
+            missingSubjects.insert(result.MissingSubjects.begin(), result.MissingSubjects.end());
+        }
+    } catch (const std::exception& ex) {
+        THROW_ERROR_EXCEPTION("Cannot use vanilla operation ACL on runtime cluster %Qv: ACL check failed",
+            runtimeCluster)
+            .With(TError(ex));
+    }
+
+    if (!missingSubjects.empty()) {
+        std::vector<std::string> reportedSubjects(
+            missingSubjects.begin(),
+            std::next(missingSubjects.begin(), std::min<int>(std::ssize(missingSubjects), MaxReportedMissingSubjects)));
+        THROW_ERROR_EXCEPTION("Cannot use vanilla operation ACL on runtime cluster %Qv: subjects %v do not exist there",
+            runtimeCluster,
+            reportedSubjects)
+            .With("missing_subject_count", missingSubjects.size());
+    }
 }
 
 //! Logging config for a vanilla job: a rotated, zstd-compressed info-level log under the job
@@ -244,19 +377,87 @@ std::optional<std::string> GetBinaryChecksumOverride()
     return std::nullopt;
 }
 
-//! Builds one task of the operation spec; shared by the pipeline launcher and the external entry
-//! point. `resolveFile` maps an uploadable local file (the binary, the node config, user local
-//! files) to the Cypress path the running operation reads it from. When `localBinaryPath` is set
-//! (local-mode cluster), the job runs the binary straight from that on-disk path and it is not
-//! uploaded — the exec node shares this host's filesystem, so a multi-GB copy per job is pure waste.
-TVanillaTaskSpec BuildTaskSpec(
+std::vector<std::string> ListLoadedObjectNames()
+{
+    std::vector<std::string> names;
+#ifdef _linux_
+    dl_iterate_phdr(
+        [] (dl_phdr_info* info, size_t /*size*/, void* data) {
+            static_cast<std::vector<std::string>*>(data)->emplace_back(info->dlpi_name ? info->dlpi_name : "");
+            return 0;
+        },
+        &names);
+#endif
+    return names;
+}
+
+bool IsSystemLibraryPath(TStringBuf path)
+{
+    return std::any_of(SystemLibraryDirs.begin(), SystemLibraryDirs.end(), [&] (TStringBuf dir) {
+        return path.StartsWith(dir);
+    });
+}
+
+bool IsVdsoSoname(TStringBuf name)
+{
+    return std::find(VdsoSonames.begin(), VdsoSonames.end(), name) != VdsoSonames.end();
+}
+
+bool IsInSharedLibrariesDir(TStringBuf fileName)
+{
+    return fileName.Before('/') == SharedLibrariesDirName;
+}
+
+std::vector<NDetail::TJobSharedLibrary> CollectJobSharedLibraries()
+{
+    return NDetail::SelectJobSharedLibraries(ListLoadedObjectNames());
+}
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
+namespace NDetail {
+
+std::vector<TJobSharedLibrary> SelectJobSharedLibraries(const std::vector<std::string>& loadedObjectNames)
+{
+    std::vector<TJobSharedLibrary> libraries;
+    THashMap<std::string, std::string> pathByFileName;
+    for (const auto& path : loadedObjectNames) {
+        if (path.empty() || IsVdsoSoname(path) || IsSystemLibraryPath(path)) {
+            continue;
+        }
+        auto slash = path.rfind('/');
+        auto fileName = slash == std::string::npos ? path : path.substr(slash + 1);
+        THROW_ERROR_EXCEPTION_IF(fileName.empty() || fileName == "." || fileName == "..",
+            "Loaded shared library path %Qv has no file name",
+            path);
+        auto [it, inserted] = pathByFileName.emplace(fileName, path);
+        if (!inserted) {
+            THROW_ERROR_EXCEPTION_IF(it->second != path,
+                "Loaded shared libraries %Qv and %Qv share the file name %Qv",
+                it->second,
+                path,
+                fileName);
+            continue;
+        }
+        THROW_ERROR_EXCEPTION_UNLESS(TFileStat(TString(path)).IsFile(),
+            "Loaded shared library %Qv is not a regular file",
+            path);
+        libraries.push_back({std::move(fileName), path});
+    }
+    return libraries;
+}
+
+TVanillaTaskSpec BuildVanillaTaskSpec(
     const std::string& name,
     const std::string& flowMode,
     const TFlowVanillaTask& task,
     const std::optional<std::string>& networkProject,
     const std::string& nodeConfigPath,
     const std::optional<std::string>& localBinaryPath,
-    const std::function<NYPath::TYPath(const std::string& fileName, const std::string& localPath, bool executable)>& resolveFile)
+    const std::vector<TJobSharedLibrary>& sharedLibraries,
+    const TResolveJobFile& resolveFile)
 {
     TVanillaTaskSpec taskSpec;
     taskSpec.Name = name;
@@ -265,6 +466,7 @@ TVanillaTaskSpec BuildTaskSpec(
     taskSpec.MemoryLimit = task.MemoryLimit;
     taskSpec.CpuLimit = task.CpuLimit;
     taskSpec.SetContainerCpuLimit = task.SetContainerCpuLimit;
+    taskSpec.EnableRpcProxyInJobProxy = task.EnableRpcProxyInJobProxy;
     taskSpec.PortCount = task.PortCount;
     taskSpec.Command = localBinaryPath
         ? Format("%v --config %v", *localBinaryPath, NodeConfigFileName)
@@ -273,6 +475,11 @@ TVanillaTaskSpec BuildTaskSpec(
     taskSpec.SystemLayerPath = task.SystemLayerPath;
     taskSpec.DockerImage = task.DockerImage;
     taskSpec.Environment = task.Environment;
+    for (const auto* name : {"YTFLOW_CPU_LIMIT", "YTFLOW_CPU_TO_VCPU_FACTOR"}) {
+        if (auto value = GetEnv(name); !value.empty()) {
+            taskSpec.Environment.emplace(name, std::move(value));
+        }
+    }
     for (const auto& layer : task.Layers) {
         taskSpec.Layers.push_back(NYPath::TYPath(layer));
     }
@@ -285,6 +492,23 @@ TVanillaTaskSpec BuildTaskSpec(
     for (const auto& [fileName, localPath] : task.LocalFiles) {
         uploads.emplace_back(fileName, localPath);
     }
+    if (!localBinaryPath && !sharedLibraries.empty()) {
+        for (const auto* files : {&task.LocalFiles, &task.CypressFiles}) {
+            for (const auto& file : *files) {
+                THROW_ERROR_EXCEPTION_IF(IsInSharedLibrariesDir(file.first),
+                    "Job file %Qv collides with the shared libraries directory %Qv",
+                    file.first,
+                    SharedLibrariesDirName);
+            }
+        }
+        for (const auto& library : sharedLibraries) {
+            uploads.emplace_back(std::string(SharedLibrariesDirName) + "/" + library.FileName, library.LocalPath);
+        }
+        auto& librarySearchPath = taskSpec.Environment["LD_LIBRARY_PATH"];
+        librarySearchPath = librarySearchPath.empty()
+            ? std::string(SharedLibrariesSearchPath)
+            : std::string(SharedLibrariesSearchPath) + ":" + librarySearchPath;
+    }
     for (const auto& [fileName, localPath] : uploads) {
         bool executable = IsLocalFileExecutable(localPath);
         taskSpec.Files.push_back({fileName, resolveFile(fileName, localPath, executable), executable});
@@ -296,7 +520,7 @@ TVanillaTaskSpec BuildTaskSpec(
     return taskSpec;
 }
 
-} // namespace
+} // namespace NDetail
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -312,6 +536,8 @@ void TVanillaTaskConfig::Register(TRegistrar registrar)
         .GreaterThan(0)
         .Default();
     registrar.Parameter("set_container_cpu_limit", &TThis::SetContainerCpuLimit)
+        .Default(false);
+    registrar.Parameter("enable_rpc_proxy_in_job_proxy", &TThis::EnableRpcProxyInJobProxy)
         .Default(false);
     registrar.Parameter("port_count", &TThis::PortCount)
         .GreaterThanOrEqual(0)
@@ -378,6 +604,9 @@ void TVanillaConfig::Register(TRegistrar registrar)
     registrar.Parameter("secret_env", &TThis::SecretEnv)
         .Default();
 
+    registrar.Parameter("acl", &TThis::Acl)
+        .Default();
+
     registrar.Parameter("node_config", &TThis::NodeConfigPatch)
         .Default();
 
@@ -387,11 +616,21 @@ void TVanillaConfig::Register(TRegistrar registrar)
         // An explicit `port_count = 0` keeps the fixed ports.
         if (!config->NetworkProject) {
             if (!config->Controller->PortCount) {
-                config->Controller->PortCount = DefaultControllerPortCount;
+                config->Controller->PortCount = GetPortCountThrough(EVanillaPort::NodeMonitoring);
             }
             if (!config->Worker->PortCount) {
-                config->Worker->PortCount = DefaultWorkerPortCount;
+                config->Worker->PortCount = GetPortCountThrough(EVanillaPort::CompanionMonitoring);
             }
+        }
+        // Both tasks persist local files under the same name in vanilla/files.
+        for (const auto& [name, path] : config->Controller->LocalFiles) {
+            auto it = config->Worker->LocalFiles.find(name);
+            THROW_ERROR_EXCEPTION_IF(it != config->Worker->LocalFiles.end() && it->second != path,
+                "Controller and worker specify different local files for %Qv",
+                name);
+        }
+        if (config->Acl) {
+            ValidateVanillaOperationAcl(*config->Acl);
         }
     });
 }
@@ -401,11 +640,11 @@ void TVanillaConfig::Register(TRegistrar registrar)
 TFlowNodeConfigPtr BuildDefaultVanillaNodeConfig(
     const NYPath::TRichYPath& pipelinePath,
     std::optional<std::string> proxyRole,
-    std::optional<int> workerPortCount)
+    std::optional<int> portCount)
 {
     // YT-allocated ports imply a shared-network host, where a fixed companion port may belong
     // to another job. Omit fixed companion ports there rather than risk cross-wiring.
-    bool useFixedCompanionPort = workerPortCount.value_or(0) == 0;
+    bool useFixedCompanionPorts = portCount.value_or(0) == 0;
 
     // clang-format off
     auto node = BuildYsonNodeFluently()
@@ -415,13 +654,10 @@ TFlowNodeConfigPtr BuildDefaultVanillaNodeConfig(
             .DoIf(proxyRole.has_value(), [&] (auto fluent) {
                 fluent.Item("proxy_role").Value(*proxyRole);
             })
-            .Item("rpc_port").Value(DefaultRpcPort)
-            .Item("monitoring_port").Value(DefaultMonitoringPort)
-            .DoIf(useFixedCompanionPort, [&] (auto fluent) {
-                fluent.Item("companion").BeginMap()
-                    .Item("port").Value(DefaultCompanionPort)
-                    .Item("monitoring_port").Value(DefaultCompanionMonitoringPort)
-                .EndMap();
+            .Item("rpc_port").Value(VanillaPorts[EVanillaPort::NodeRpc].DefaultPort)
+            .Item("monitoring_port").Value(VanillaPorts[EVanillaPort::NodeMonitoring].DefaultPort)
+            .DoIf(useFixedCompanionPorts, [&] (auto fluent) {
+                fluent.Item("companion").Value(BuildFixedCompanionPorts());
             })
             .Item("abort_on_unrecognized_options").Value(false)
         .EndMap();
@@ -463,6 +699,79 @@ TFlowNodeConfigPtr PatchVanillaNodeConfig(
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace NDetail {
+
+////////////////////////////////////////////////////////////////////////////////
+
+void ApplyVanillaPortsFromEnvironment(TFlowNodeConfig* config)
+{
+    for (auto port : TEnumTraits<EVanillaPort>::GetDomainValues()) {
+        auto name = Format("YT_PORT_%v", ToUnderlying(port));
+        if (const char* value = std::getenv(name.c_str())) {
+            VanillaPorts[port].SetPort(config, FromString<int>(value));
+        }
+    }
+}
+
+std::optional<int> GetVanillaControllerPortCount(
+    std::optional<int> portCount,
+    const TPipelineSpecPtr& pipelineSpec)
+{
+    constexpr int CompanionRpcPortCount = GetPortCountThrough(EVanillaPort::CompanionRpc);
+    int requestedPortCount = portCount.value_or(0);
+    if (requestedPortCount == 0 || requestedPortCount >= CompanionRpcPortCount) {
+        return portCount;
+    }
+
+    for (const auto& resourceId : GetControllerResourceIds(pipelineSpec)) {
+        const auto& className = GetOrCrash(pipelineSpec->Resources, resourceId)->ResourceClassName;
+        if (className == "NYT::NFlow::NCompanion::TCompanionManager" ||
+            className == "NYT::NFlow::NCompanion::TJavaCompanionManager")
+        {
+            return CompanionRpcPortCount;
+        }
+    }
+    return portCount;
+}
+
+TVanillaNodeConfigs BuildVanillaNodeConfigs(
+    const NYPath::TRichYPath& pipelinePath,
+    const std::optional<std::string>& proxyRole,
+    const TVanillaConfigPtr& vanillaConfig)
+{
+    int controllerPortCount = vanillaConfig->Controller->PortCount.value_or(0);
+    int workerPortCount = vanillaConfig->Worker->PortCount.value_or(0);
+    // Shared defaults must be safe for both tasks. A task using YT ports must not
+    // inherit fixed companion ports for slots it did not request.
+    auto common = BuildDefaultVanillaNodeConfig(pipelinePath, proxyRole, std::max(controllerPortCount, workerPortCount));
+    const auto& patch = vanillaConfig->NodeConfigPatch;
+    TVanillaNodeConfigs configs{
+        .Common = patch ? PatchVanillaNodeConfig(common, patch) : common,
+        .FixedTaskOverride = std::nullopt,
+    };
+
+    if ((controllerPortCount == 0) == (workerPortCount == 0)) {
+        return configs;
+    }
+
+    if (auto ports = BuildFixedCompanionPorts(configs.Common->Companion); !ports.empty()) {
+        // clang-format off
+        auto overrides = BuildYsonStringFluently(EYsonFormat::Text)
+            .BeginMap()
+                .Item("companion").Value(ports)
+            .EndMap();
+        // clang-format on
+        configs.FixedTaskOverride = std::string(overrides.ToString());
+    }
+    return configs;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace NDetail
+
+////////////////////////////////////////////////////////////////////////////////
+
 TVanillaOperationHandle LaunchInVanillaJob(
     const NYPath::TRichYPath& pipelinePath,
     const std::optional<std::string>& proxyRole,
@@ -478,10 +787,7 @@ TVanillaOperationHandle LaunchInVanillaJob(
     // uploaded; checking the names up front makes a missing variable fail before any of that.
     ValidateSecretEnv(vanillaConfig->SecretEnv);
 
-    auto nodeConfig = BuildDefaultVanillaNodeConfig(pipelinePath, proxyRole, vanillaConfig->Worker->PortCount);
-    if (vanillaConfig->NodeConfigPatch) {
-        nodeConfig = PatchVanillaNodeConfig(nodeConfig, vanillaConfig->NodeConfigPatch);
-    }
+    auto nodeConfigs = NDetail::BuildVanillaNodeConfigs(pipelinePath, proxyRole, vanillaConfig);
 
     auto pipelineCluster = pipelinePath.GetCluster().value();
     auto runtimeCluster = vanillaConfig->RuntimeCluster.value_or(pipelineCluster);
@@ -493,11 +799,19 @@ TVanillaOperationHandle LaunchInVanillaJob(
     auto nodeConfigFile = std::make_shared<TTempFile>(MakeTempName(/*wrkDir*/ nullptr, "config"));
     {
         TFileOutput output(nodeConfigFile->Name());
-        output << ConvertToYsonString(nodeConfig).ToString();
+        output << ConvertToYsonString(nodeConfigs.Common).ToString();
     }
 
     auto pipelineClient = GetClusterClient(clientsCache, pipelineCluster, proxyRole);
     auto runtimeClient = GetClusterClient(clientsCache, runtimeCluster, runtimeProxyRole);
+
+    auto operationAcl = vanillaConfig->Acl;
+    if (operationAcl) {
+        ValidateVanillaOperationAcl(*operationAcl);
+        YT_TLOG_INFO("Using explicit vanilla operation ACL")
+            .With("EntryCount", operationAcl->Entries.size());
+        PreflightVanillaOperationAcl(runtimeClient, runtimeCluster, *operationAcl);
+    }
 
     auto filesDir = GetVanillaFilesDir(pipelinePath.GetPath());
     auto aliasingConfig = BuildProxyUrlAliasingConfig(vanillaConfig->ProxyUrlAliasingRules);
@@ -514,6 +828,7 @@ TVanillaOperationHandle LaunchInVanillaJob(
     };
 
     THashMap<std::string, TCanonicalFile> canonicalFiles;
+    auto sharedLibraries = CollectJobSharedLibraries();
 
     auto makeTask = [&] (const TVanillaTaskConfigPtr& config) {
         TFlowVanillaTask task;
@@ -521,7 +836,14 @@ TVanillaOperationHandle LaunchInVanillaJob(
         task.MemoryLimit = config->MemoryLimit.value_or(NYTree::TSize(DefaultMemoryLimit));
         task.CpuLimit = config->CpuLimit.value_or(DefaultCpuLimit);
         task.SetContainerCpuLimit = config->SetContainerCpuLimit;
+        task.EnableRpcProxyInJobProxy = config->EnableRpcProxyInJobProxy;
+        if (task.EnableRpcProxyInJobProxy) {
+            task.Environment["YT_FLOW_JOB_PROXY_CLUSTER"] = runtimeCluster;
+        }
         task.PortCount = config->PortCount.value_or(0);
+        if (task.PortCount == 0 && nodeConfigs.FixedTaskOverride) {
+            task.Environment["YT_FLOW_CONFIG"] = *nodeConfigs.FixedTaskOverride;
+        }
         task.LocalFiles = config->LocalFiles;
         task.CypressFiles = config->CypressFiles;
         task.Layers = config->Layers;
@@ -544,7 +866,7 @@ TVanillaOperationHandle LaunchInVanillaJob(
         const std::string& flowMode,
         const TVanillaTaskConfigPtr& config,
         bool persist) {
-        return BuildTaskSpec(
+        return NDetail::BuildVanillaTaskSpec(
             name,
             flowMode,
             makeTask(config),
@@ -553,6 +875,7 @@ TVanillaOperationHandle LaunchInVanillaJob(
             // The reanimate source must hold the durable binary, so the launcher always canonicalizes
             // it into vanilla/files rather than running an ephemeral on-disk copy.
             /*localBinaryPath*/ std::nullopt,
+            sharedLibraries,
             [&, persist] (const std::string& fileName, const std::string& localPath, bool executable) {
                 auto& canonical = canonicalFiles[fileName];
                 if (canonical.MD5.empty()) {
@@ -564,7 +887,7 @@ TVanillaOperationHandle LaunchInVanillaJob(
             });
     };
 
-    auto buildSpec = [&] (std::vector<TVanillaTaskSpec> tasks) {
+    auto buildOperationSpec = [&, operationAcl] (std::vector<TVanillaTaskSpec> tasks) {
         TVanillaSpec spec;
         spec.Pool = vanillaConfig->Pool;
         spec.Alias = alias;
@@ -572,12 +895,13 @@ TVanillaOperationHandle LaunchInVanillaJob(
         spec.MaxFailedJobCount = static_cast<int>(vanillaConfig->MaxFailedJobCount);
         spec.MaxStderrCount = vanillaConfig->MaxStderrCount;
         spec.SolomonResolverTag = vanillaConfig->SolomonResolverTag;
-        spec.MonitoringPort = nodeConfig->MonitoringPort;
+        spec.MonitoringPort = nodeConfigs.Common->MonitoringPort;
         // Layers require porto nodes.
         spec.UsePorto = !vanillaConfig->Controller->Layers.empty() || !vanillaConfig->Worker->Layers.empty();
         spec.SecretEnv = vanillaConfig->SecretEnv;
         spec.Tasks = std::move(tasks);
-        return spec;
+        spec.Acl = operationAcl;
+        return WithFlowPipelineUiLink(BuildVanillaOperationSpec(spec), pipelineCluster, pipelinePath.GetPath());
     };
 
     // Prepare: upload the canon into the runtime cluster's cache while a prior operation, if any,
@@ -587,7 +911,7 @@ TVanillaOperationHandle LaunchInVanillaJob(
         buildTask("controller", "Controller", vanillaConfig->Controller, /*persist*/ false),
         buildTask("worker", "Worker", vanillaConfig->Worker, /*persist*/ false),
     };
-    auto launchSpec = BuildVanillaOperationSpec(buildSpec(std::move(runtimeTasks)));
+    auto launchSpec = buildOperationSpec(std::move(runtimeTasks));
     InjectSecureVaultFromEnv(launchSpec);
 
     // Switch (make-before-break): stop the prior operation, record the manifest, then start the
@@ -639,7 +963,7 @@ TVanillaOperationHandle LaunchInVanillaJob(
         buildTask("controller", "Controller", vanillaConfig->Controller, /*persist*/ true),
         buildTask("worker", "Worker", vanillaConfig->Worker, /*persist*/ true),
     };
-    auto persistSpec = BuildVanillaOperationSpec(buildSpec(std::move(persistTasks)));
+    auto persistSpec = buildOperationSpec(std::move(persistTasks));
     WriteVanillaOperationSpec(pipelineClient, pipelinePath.GetPath(), persistSpec);
 
     PruneVanillaFiles(pipelineClient, filesDir, keepNames);
@@ -651,6 +975,25 @@ TVanillaOperationHandle LaunchInVanillaJob(
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+IMapNodePtr NDetail::BuildFlowVanillaOperationSpec(const TFlowVanillaOptions& options, std::vector<TVanillaTaskSpec> tasks)
+{
+    const auto& nodeConfig = options.NodeConfig;
+    TVanillaSpec spec;
+    spec.Pool = options.Pool;
+    NYPath::TRichYPath pipelinePath(nodeConfig->Path);
+    pipelinePath.SetCluster(nodeConfig->ClusterUrl);
+    spec.Alias = options.Alias.value_or(BuildVanillaOperationAlias(pipelinePath));
+    spec.Title = options.Title;
+    spec.MaxFailedJobCount = options.MaxFailedJobCount;
+    spec.MaxStderrCount = options.MaxStderrCount;
+    spec.SolomonResolverTag = options.SolomonResolverTag;
+    spec.MonitoringPort = nodeConfig->MonitoringPort;
+    spec.Description = options.Description;
+    spec.UsePorto = !options.Controller.Layers.empty() || !options.Worker.Layers.empty();
+    spec.Tasks = std::move(tasks);
+    return WithFlowPipelineUiLink(BuildVanillaOperationSpec(spec), nodeConfig->ClusterUrl, nodeConfig->Path);
+}
 
 std::string StartFlowVanillaOperation(const TFlowVanillaOptions& options)
 {
@@ -672,6 +1015,9 @@ std::string StartFlowVanillaOperation(const TFlowVanillaOptions& options)
     if (IsLocalModeCluster(client)) {
         localBinaryPath = GetExecPath();
     }
+    auto sharedLibraries = localBinaryPath
+        ? std::vector<NDetail::TJobSharedLibrary>()
+        : CollectJobSharedLibraries();
 
     // The node config is delivered to the job as the "node_config" file.
     auto nodeConfigFile = std::make_shared<TTempFile>(MakeTempName(/*wrkDir*/ nullptr, "config"));
@@ -693,42 +1039,34 @@ std::string StartFlowVanillaOperation(const TFlowVanillaOptions& options)
         return it->second;
     };
     auto buildTask = [&] (const std::string& name, const std::string& flowMode, TFlowVanillaTask task) {
+        if (task.EnableRpcProxyInJobProxy) {
+            task.Environment["YT_FLOW_JOB_PROXY_CLUSTER"] = runtimeCluster;
+        }
         if (aliasingConfig) {
             task.Environment.emplace("YT_PROXY_URL_ALIASING_CONFIG", *aliasingConfig);
         }
         if (binaryChecksumOverride) {
             task.Environment.emplace("YT_FLOW_BINARY_CHECKSUM_OVERRIDE", *binaryChecksumOverride);
         }
-        return BuildTaskSpec(
+        return NDetail::BuildVanillaTaskSpec(
             name,
             flowMode,
             task,
             options.NetworkProject,
             nodeConfigFile->Name(),
             localBinaryPath,
+            sharedLibraries,
             [&] (const std::string& /*fileName*/, const std::string& localPath, bool /*executable*/) {
                 return resolveFile(localPath);
             });
     };
 
-    TVanillaSpec spec;
-    spec.Pool = options.Pool;
-    NYPath::TRichYPath pipelinePath(nodeConfig->Path);
-    pipelinePath.SetCluster(nodeConfig->ClusterUrl);
-    spec.Alias = options.Alias.value_or(BuildVanillaOperationAlias(pipelinePath));
-    spec.Title = options.Title;
-    spec.MaxFailedJobCount = options.MaxFailedJobCount;
-    spec.MaxStderrCount = options.MaxStderrCount;
-    spec.SolomonResolverTag = options.SolomonResolverTag;
-    spec.MonitoringPort = nodeConfig->MonitoringPort;
-    spec.Description = options.Description;
-    spec.UsePorto = !options.Controller.Layers.empty() || !options.Worker.Layers.empty();
-    spec.Tasks = {
-        buildTask("controller", "Controller", options.Controller),
-        buildTask("worker", "Worker", options.Worker),
-    };
-
-    auto specNode = BuildVanillaOperationSpec(spec);
+    auto specNode = NDetail::BuildFlowVanillaOperationSpec(
+        options,
+        {
+            buildTask("controller", "Controller", options.Controller),
+            buildTask("worker", "Worker", options.Worker),
+        });
     // External launchers deliver a literal secure vault rather than secret_env names.
     specNode->RemoveChild("secret_env");
     auto secureVault = GetEphemeralNodeFactory()->CreateMap();
@@ -740,9 +1078,12 @@ std::string StartFlowVanillaOperation(const TFlowVanillaOptions& options)
     }
     specNode->AddChild("secure_vault", secureVault);
 
+    NApi::TStartOperationOptions startOptions;
+    startOptions.TransactionId = options.TransactionId;
     auto operationId = WaitFor(client->StartOperation(
         NScheduler::EOperationType::Vanilla,
-        ConvertToYsonString(specNode)))
+        ConvertToYsonString(specNode),
+        startOptions))
         .ValueOrThrow();
     return Format("%v", operationId);
 }

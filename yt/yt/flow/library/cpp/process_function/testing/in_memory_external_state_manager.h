@@ -30,6 +30,10 @@ public:
     explicit TInMemorySimpleExternalStateManager(
         NTableClient::TTableSchemaPtr stateSchema,
         NTableClient::TTableSchemaPtr keySchema = nullptr);
+    TInMemorySimpleExternalStateManager(
+        NTableClient::TTableSchemaPtr stateSchema,
+        NTableClient::TTableSchemaPtr keySchema,
+        TExternalStateTimestampSpecPtr timestampSpec);
 
     IStateHolderPtr GetState(const TKey& key) override;
     TFuture<void> PreloadKeyStates(const THashSet<TKey>& keys) override;
@@ -46,6 +50,7 @@ public:
     TDynamicParametersPtr GetDynamicParametersBase() const override;
 
 private:
+    const TExternalStateTimestampSpecPtr TimestampSpec_;
     const NTableClient::TTableSchemaPtr StateSchema_;
     const NTableClient::TTableSchemaPtr KeySchema_;
     THashMap<TKey, TIntrusivePtr<TStateHolder<TSimpleExternalState>>> States_;
@@ -71,6 +76,10 @@ public:
     explicit TInMemorySimpleExternalStateJoiner(
         NTableClient::TTableSchemaPtr stateSchema,
         NTableClient::TTableSchemaPtr keySchema = nullptr);
+    TInMemorySimpleExternalStateJoiner(
+        NTableClient::TTableSchemaPtr stateSchema,
+        NTableClient::TTableSchemaPtr keySchema,
+        TExternalStateTimestampSpecPtr timestampSpec);
 
     //! Returns the mutable typed holder for |key| (lazily created as a null-filled row over
     //! the state schema), so a test can seed the read-only state before the function runs.
@@ -92,6 +101,7 @@ public:
     TDynamicParametersPtr GetDynamicParametersBase() const override;
 
 private:
+    const TExternalStateTimestampSpecPtr TimestampSpec_;
     const NTableClient::TTableSchemaPtr StateSchema_;
     const NTableClient::TTableSchemaPtr KeySchema_;
     //! Null; only consulted under HasKeySchemaOverride(), which is false here.

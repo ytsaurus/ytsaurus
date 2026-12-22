@@ -12,6 +12,9 @@
 
 #include <yt/yt/server/lib/security_server/detailed_master_memory.h>
 
+#include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
+
 #include <library/cpp/yt/yson/public.h>
 
 namespace NYT::NSecurityServer {
@@ -54,7 +57,6 @@ public:
 
     i64 GetTotalMasterMemory() const;
 
-
     using TMediumDiskSpace = std::pair<const NChunkServer::TMedium*, i64>;
     using TMediaDiskSpace = TCompactVector<TMediumDiskSpace, 4>;
 
@@ -88,11 +90,10 @@ public:
 
     bool operator==(const TClusterResources& rhs) const;
 
-    void Save(NCellMaster::TSaveContext& context) const;
-    void Load(NCellMaster::TLoadContext& context);
-
     void Save(NCypressServer::TSerializeNodeContext& context) const;
     void Load(NCypressServer::TMaterializeNodeContext& context);
+
+    bool IsPersistentlyEmpty() const;
 
 private:
     //! Space occupied on data nodes in bytes per medium.
@@ -105,6 +106,12 @@ private:
      *  a medium leads to erasing it from the map altogether.
      */
     NChunkClient::TCompactMediumMap<i64> DiskSpace_;
+
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    PHOENIX_DECLARE_TYPE(TClusterResources, 0xf332ba79);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TClusterResources);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

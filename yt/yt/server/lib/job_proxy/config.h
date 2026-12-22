@@ -4,7 +4,7 @@
 
 #include <yt/yt/server/lib/misc/config.h>
 
-#include <yt/yt/server/lib/rpc_proxy/config.h>
+#include <yt/yt/server/lib/api_service/config.h>
 
 #include <yt/yt/ytlib/auth/config.h>
 
@@ -314,6 +314,9 @@ struct TPortoJobEnvironmentConfig
 
     THashMap<std::string, std::string> ExternalBinds;
 
+    //! Bind mounts for sidecars, used only by integration tests.
+    std::vector<TBindConfigPtr> TestSidecarBinds;
+
     double JobsIOWeight;
     std::optional<double> JobProxyCpuWeight;
     double NodeDedicatedCpu;
@@ -360,7 +363,7 @@ struct TCriJobEnvironmentConfig
     //! if sidecars are to be spawned as part of the user job. If nothing is specified, it implies
     //! that the process, running inside the sidecar, has access to the socket; for instance,
     //! it's a root.
-    std::string ContainerUserGroupName;
+    std::optional<std::string> ContainerUserGroupName;
 
     NContainers::NCri::TCriPodDescriptorPtr PodDescriptor;
     NContainers::NCri::TCriPodSpecPtr PodSpec;
@@ -416,6 +419,7 @@ struct TJobProxyInternalConfig
     // Job-specific parameters.
     int SlotIndex = -1;
 
+    //! Absolute path to the slot on the container runtime host.
     std::string SlotPath;
 
     TTmpfsManagerConfigPtr TmpfsManager;
@@ -430,6 +434,9 @@ struct TJobProxyInternalConfig
 
     //! Path for container root, if root volume is already prepared.
     std::optional<std::string> RootPath;
+
+    //! Prepared root volume paths indexed by sidecar name.
+    THashMap<std::string, std::string> SidecarRootPaths;
 
     //! Docker image to build root volume as part of a container.
     std::optional<std::string> DockerImage;
@@ -462,6 +469,9 @@ struct TJobProxyInternalConfig
     //! including an explicitly configured reader or writer weight.
     bool EnableJobIoStatistics;
 
+    //! Sliding window for reporting disk I/O in jobs started by this exec node.
+    TDuration IOConsumedReportWindow;
+
     //! Time span over which the job I/O meter retains accounted I/O history.
     TDuration JobIoMeterMaxHistoryDuration;
 
@@ -487,6 +497,7 @@ struct TJobProxyInternalConfig
 
     //! Network addresses to bind into container.
     std::vector<TUserJobNetworkAddressPtr> NetworkAddresses;
+    THashMap<std::string, std::vector<NNet::TIP6Address>> SidecarNetworkAddresses;
 
     bool AbortOnUnrecognizedOptions;
 
@@ -609,6 +620,9 @@ struct TJobProxyDynamicConfig
     NTracing::TJaegerTracerDynamicConfigPtr Jaeger;
 
     bool EnableJobIoStatistics;
+
+    //! Sliding window for reporting disk I/O in jobs started by this exec node.
+    TDuration IOConsumedReportWindow;
 
     bool EnableJobShellSeccopm;
 

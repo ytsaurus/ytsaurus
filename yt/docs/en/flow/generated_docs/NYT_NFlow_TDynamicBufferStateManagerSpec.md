@@ -3,14 +3,16 @@
 <!-- Before using doc generation tool check readme: yt/yt/flow/yandex/tools/generate_yson_struct_doc/README.md -->
 Source: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/library/cpp/common/spec.h)
 
+Each worker manages input and output buffers separately. Use `input_buffer` and `output_buffer` to configure the pools and per-stream limits.
+
 #|
 || **Parameter** | **Description** ||
 || `manage_period` | **Type**: [TDuration](./all_yson_structs#TDuration)
 **Default value**: `1s`
-Frequency of buffer size recalculation. ||
+Interval between buffer limit recalculations. ||
 || `demand_window` | **Type**: [TDuration](./all_yson_structs#TDuration)
 **Default value**: `1m`
-Time window over which the utilization of a single buffer is estimated. ||
+Time window for smoothing stream rates. ||
 || `input_buffer` | **Type**: `NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicBufferStateManagerSpec::TOneSideBufferSpec](./all_yson_structs#NYT_NFlow_TDynamicBufferStateManagerSpec_TOneSideBufferSpec)`>`
 **Default value**: `{}`
 Input buffer settings. ||
@@ -18,8 +20,8 @@ Input buffer settings. ||
 **Default value**: `{}`
 Output buffer settings. ||
 || `enable_v2` | **Type**: `bool`
-**Default value**: `false`
-Enables the v2 buffer-sizing strategy: limit = peak usage + headroom, with a `v2_gain_epochs × demand × epoch` bandwidth-delay-product floor. The `demand × max_duration` cap is raised by announced input backlog or, for a producing output, to an equal share of half `fair_share_pool` because producer epochs do not reveal the downstream acknowledgement period. Demand-backed limits are allocated before speculative output probes. On both sides, Σ(limits) ≤ `fair_share_pool` including other streams' in-flight bytes; `job_limit` remains the per-stream bound. Streams with `job_overrides` remain fully outside the pool as in v1, so worker buffer memory should cover `fair_share_pool` plus the actual in-flight bytes of overridden streams. Disabled by default; the previous v1 formula is used instead. ||
+**Default value**: `true`
+Adapts buffer limits to the load on each stream. Set to `false` to use V1. ||
 |#
 
 
@@ -29,31 +31,34 @@ Enables the v2 buffer-sizing strategy: limit = peak usage + headroom, with a `v2
 #|
 || `epoch_cycle_window_samples` | **Type**: `int`
 **Default value**: `16`
-Number of samples in the window used to estimate the median job epoch cycle. ||
+Number of recent job epochs used to estimate the typical epoch duration. ||
 || `max_rate_estimator_buckets` | **Type**: `int`
 **Default value**: `8`
-Number of buckets in the windowed-max drain-rate estimator; changing it resets the estimate. ||
+Number of recent intervals used to estimate drain rates in V2. Changing this value resets the estimates. ||
 || `warmup_refresh_period` | **Type**: [TDuration](./all_yson_structs#TDuration)
 **Default value**: `30s`
-How often a job polls the converged warmup state for persistence. ||
+Minimum interval between checks for updated buffer estimates to save for job restarts. ||
 || `v2_gain_epochs` | **Type**: `double`
 **Default value**: `2.0`
-Minimum buffer target in units of job epochs, used as a bandwidth-delay-product floor. Applies only when `enable_v2` is set. ||
+Target number of epochs of data to buffer in V2. ||
 || `v2_use_offered_rate` | **Type**: `bool`
 **Default value**: `true`
-Whether announced backlog rate contributes to demand. Disable it when a producer systematically overstates its offered rate. Applies only when `enable_v2` is set. ||
+Includes the estimated incoming data rate in V2 demand estimates. For input buffers, the worker calculates this rate from data volumes and timestamps. For source output buffers, it uses the rate reported by the source, if available. Disable if the rate is consistently overestimated. ||
 || `v2_floor` | **Type**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
 **Default value**: `2Mi`
-Minimum grant for a stream with backlog; it must fit the largest message. Applies only when `enable_v2` is set. ||
+Limits the space V2 can request to detect new traffic on a stream. For a guaranteed minimum, use `job_guarantee`. ||
 || `v2_headroom_growth_factor` | **Type**: `double`
 **Default value**: `2.0`
-Headroom growth factor per management tick while utilization is high. Applies only when `enable_v2` is set. ||
+Factor by which V2 can increase spare capacity at high utilization. ||
 || `v2_high_utilization_threshold` | **Type**: `double`
 **Default value**: `0.65`
-Utilization threshold above which headroom grows; below half this value headroom decays. Applies only when `enable_v2` is set. ||
+Fraction of the buffer limit above which V2 can increase spare capacity. ||
 || `v2_publish_threshold` | **Type**: `double`
 **Default value**: `0.25`
-Suppress a new limit when its relative increase is smaller than this value; decreases are always published. Applies only when `enable_v2` is set. ||
+Relative increase threshold for updating limits in V2. A higher value suppresses more small increases. Decreases apply immediately. ||
+|| `enable_orchid_diagnostics` | **Type**: `bool`
+**Default value**: `false`
+Enables additional diagnostics for debugging buffer sizing. ||
 |#
 
 

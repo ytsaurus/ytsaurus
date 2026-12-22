@@ -45,6 +45,30 @@ TEST(TKafkaInfoSpecTest, RejectsNonPositivePeriods)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TEST(TKafkaSinkSpecTest, IsExactlyOnceByDefault)
+{
+    auto parameters = Parse<TKafkaSinkParameters>("{topic=t}");
+
+    EXPECT_EQ(parameters->DeliveryGuarantee, EKafkaDeliveryGuarantee::ExactlyOnce);
+    EXPECT_EQ(parameters->TransactionalIdPrefix, "flow-");
+    EXPECT_EQ(parameters->TransactionTimeout, TDuration::Minutes(1));
+    EXPECT_EQ(parameters->MaxTransactionRecordCount, 10'000);
+    EXPECT_EQ(parameters->MaxTransactionByteSize, 16 * 1024 * 1024);
+    EXPECT_EQ(parameters->PayloadColumn, "data");
+    EXPECT_TRUE(parameters->KeyColumn.empty());
+    EXPECT_TRUE(parameters->MessageIdHeader.empty());
+    EXPECT_FALSE(Parse<TDynamicKafkaSinkParameters>("{}")->AllowMissingProgressMarker);
+}
+
+TEST(TKafkaSinkSpecTest, RejectsTransactionSettingsKafkaRejects)
+{
+    // librdkafka requires at least one second.
+    EXPECT_THROW(Parse<TKafkaSinkParameters>("{topic=t;transaction_timeout=999}"), std::exception);
+    EXPECT_NO_THROW(Parse<TKafkaSinkParameters>("{topic=t;transaction_timeout=1000}"));
+    EXPECT_THROW(Parse<TKafkaSinkParameters>("{topic=t;max_transaction_record_count=0}"), std::exception);
+    EXPECT_THROW(Parse<TKafkaSinkParameters>("{topic=t;max_transaction_byte_size=0}"), std::exception);
+}
+
 TEST(TKafkaSourceSpecTest, RequiresAGroupId)
 {
     EXPECT_THROW(Parse<TKafkaSourceParameters>("{topic=t}"), std::exception);
@@ -171,32 +195,6 @@ TEST(TKafkaClientConfigTest, RejectsReservedExtraConfigKeys)
     EXPECT_THROW_WITH_SUBSTRING(
         Parse<TKafkaClientConfig>("{bootstrap_servers=b;extra_config={\"delivery.report.only.error\"=\"true\"}}"),
         "managed by the connector");
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
-TEST(TKafkaSinkSpecTest, HasDocumentedDefaults)
-{
-    auto parameters = Parse<TKafkaSinkParameters>("{topic=t}");
-
-    EXPECT_EQ(parameters->PayloadColumn, "data");
-    EXPECT_TRUE(parameters->KeyColumn.empty());
-    EXPECT_TRUE(parameters->MessageIdHeader.empty());
-}
-
-TEST(TKafkaSinkSpecTest, AcceptsTheMessageIdHeader)
-{
-    auto parameters = Parse<TKafkaSinkParameters>("{topic=t;message_id_header=flow_message_id}");
-    EXPECT_EQ(parameters->MessageIdHeader, "flow_message_id");
-
-    auto atLeastOnce = Parse<TAtLeastOnceKafkaSinkParameters>("{topic=t;message_id_header=flow_message_id}");
-    EXPECT_EQ(atLeastOnce->MessageIdHeader, "flow_message_id");
-}
-
-TEST(TKafkaSinkSpecTest, PerMessageSinksAcceptAKeyColumn)
-{
-    EXPECT_EQ(Parse<TKafkaSinkParameters>("{topic=t;key_column=key}")->KeyColumn, "key");
-    EXPECT_EQ(Parse<TAtLeastOnceKafkaSinkParameters>("{topic=t;key_column=key}")->KeyColumn, "key");
 }
 
 ////////////////////////////////////////////////////////////////////////////////

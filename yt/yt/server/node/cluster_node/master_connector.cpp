@@ -405,18 +405,18 @@ private:
     std::atomic<bool> RegisteredAtPrimary_;
 
     std::atomic<TNodeId> NodeId_ = InvalidNodeId;
-    NThreading::TAtomicObject<std::string> LocalHostName_;
+    TAtomicObject<std::string> LocalHostName_;
 
     std::atomic<TMasterEpoch> Epoch_ = 0;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, LocalDescriptorLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, LocalDescriptorLock_);
     NNodeTrackerClient::TNodeDescriptor LocalDescriptor_;
 
     NApi::ITransactionPtr LeaseTransaction_;
 
     THashMap<TCellTag, TFuture<TNodeTrackerServiceProxy::TRspHeartbeatPtr>> CellTagToHeartbeatRspFuture_;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TReaderWriterSpinLock, MasterCellTagsLock_);
+    YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, MasterCellTagsLock_);
     THashSet<TCellTag> MasterCellTags_;
 
     std::atomic<TRevision> RegistrationRevision_ = NullRevision;
@@ -699,10 +699,11 @@ private:
         req->set_chunk_locations_supported(true);
 
         if (Bootstrap_->NeedDataNodeBootstrap()) {
-            const auto& storeLocations = Bootstrap_
-                ->GetDataNodeBootstrap()
-                ->GetChunkStore()
-                ->Locations();
+            const auto& dataNodeBootstrap = Bootstrap_->GetDataNodeBootstrap();
+            dataNodeBootstrap->GetMediumDirectoryManager()->PopulateMediumDirectoryFilter(
+                req->mutable_medium_directory_filter());
+
+            const auto& storeLocations = dataNodeBootstrap->GetChunkStore()->Locations();
             for (const auto& location : storeLocations) {
                 if (location->CanPublish()) {
                     ToProto(req->add_chunk_location_uuids(), location->GetUuid());

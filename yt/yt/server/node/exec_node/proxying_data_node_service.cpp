@@ -18,6 +18,10 @@
 
 #include <yt/yt/core/bus/bus.h>
 
+#include <yt/yt/core/concurrency/prioritized_invoker.h>
+
+#include <yt/yt/core/misc/protobuf_helpers.h>
+
 #include <yt/yt/core/rpc/service_detail.h>
 
 namespace NYT::NExecNode {
@@ -173,6 +177,11 @@ private:
         IChunkReader::TReadBlocksOptions jobInputCacheOptions;
         jobInputCacheOptions.ClientOptions.WorkloadDescriptor = workloadDescriptor;
         jobInputCacheOptions.ClientOptions.ReadSessionId = readSessionId;
+        jobInputCacheOptions.ClientOptions.ForwardedIOFairShareState = TForwardedIOFairShareState{
+            .IOConsumed = YT_OPTIONAL_FROM_PROTO(*request, io_consumed),
+            .IOFairShareWeight = YT_OPTIONAL_FROM_PROTO(*request, io_fair_share_weight),
+            .IOConsumerId = YT_OPTIONAL_FROM_PROTO(*request, io_consumer_id, TGuid).value_or(TGuid()),
+        };
         jobInputCacheOptions.ClientOptions.ChunkReaderStatistics = New<TChunkReaderStatistics>();
 
         auto result = JobInputCache_->ReadBlocks(chunkId, blockIndexes, jobInputCacheOptions);
@@ -221,6 +230,11 @@ private:
         IChunkReader::TReadBlocksOptions jobInputCacheOptions;
         jobInputCacheOptions.ClientOptions.WorkloadDescriptor = workloadDescriptor;
         jobInputCacheOptions.ClientOptions.ReadSessionId = readSessionId;
+        jobInputCacheOptions.ClientOptions.ForwardedIOFairShareState = TForwardedIOFairShareState{
+            .IOConsumed = YT_OPTIONAL_FROM_PROTO(*request, io_consumed),
+            .IOFairShareWeight = YT_OPTIONAL_FROM_PROTO(*request, io_fair_share_weight),
+            .IOConsumerId = YT_OPTIONAL_FROM_PROTO(*request, io_consumer_id, TGuid).value_or(TGuid()),
+        };
         jobInputCacheOptions.ClientOptions.ChunkReaderStatistics = New<TChunkReaderStatistics>();
 
         auto result = JobInputCache_->ReadBlocks(
@@ -263,6 +277,11 @@ private:
 
         TClientChunkReadOptions jobInputCacheOptions;
         jobInputCacheOptions.WorkloadDescriptor = workloadDescriptor;
+        jobInputCacheOptions.ForwardedIOFairShareState = TForwardedIOFairShareState{
+            .IOConsumed = YT_OPTIONAL_FROM_PROTO(*request, io_consumed),
+            .IOFairShareWeight = YT_OPTIONAL_FROM_PROTO(*request, io_fair_share_weight),
+            .IOConsumerId = YT_OPTIONAL_FROM_PROTO(*request, io_consumer_id, TGuid).value_or(TGuid()),
+        };
 
         auto chunkMetaFuture = JobInputCache_->GetChunkMeta(chunkId, jobInputCacheOptions, partitionTags, extensionTags);
         auto withTimeout = WrapWithTimeout(
@@ -301,7 +320,9 @@ private:
                 // ReplicationReader doesn't use this field, other scenarios (such as reading journal chunks) do not require proxying.
                 ToProto(response->mutable_location_uuid(), EmptyChunkLocationUuid);
             })
-            .AsyncVia(Bootstrap_->GetStorageHeavyInvoker()));
+            .AsyncVia(CreateFixedPriorityInvoker(
+                Bootstrap_->GetStorageHeavyInvoker(),
+                workloadDescriptor.GetPriority())));
         context->ReplyFrom(responseFuture);
     }
 };

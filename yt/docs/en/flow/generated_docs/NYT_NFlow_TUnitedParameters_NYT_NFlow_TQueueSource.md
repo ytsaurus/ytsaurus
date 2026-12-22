@@ -7,13 +7,12 @@ Source: [yt/yt/flow/library/cpp/common/registry-inl.h]({{source-root}}/yt/yt/flo
 || **Parameter** | **Description** ||
 || `finite` | **Type**: `bool`
 **Default value**: `false`
-Treat the source as finite: remember the number of messages in it on startup and transition the stream to the completed state after all those messages are read. ||
+Treat the source as finite: transition the stream to the completed state after reading all available messages. How the end of the data is determined depends on the connector. ||
 || `queue_path` | **Type**: `NYT::NYPath::TRichYPath`
 **Required parameter**
 Path to the queue including the cluster. ||
-|| `consumer_path` | **Type**: `NYT::NYPath::TRichYPath`
-**Required parameter**
-Path to the queue consumer with the cluster specified. ||
+|| `consumer_path` | **Type**: `std::optional<NYT::NYPath::TRichYPath>`
+Cluster-qualified path to a registered queue consumer. The source updates the consumer’s per-partition offsets, so a new Flow pipeline using the same consumer can resume from them. A vital registration can hold back automatic trimming. Without this path, the worker reads the queue directly using its own read permission. Direct reads do not hold back trimming or save consumer offsets for a replacement pipeline. Restoring the same Flow checkpoint resumes each partition at its saved position while the rows are retained. If the position is missing or has fallen behind trimming, reading starts at that partition’s first retained row. ||
 || `try_parse_flow_queue_meta` | **Type**: `bool`
 **Default value**: `true`
 Whether to retrieve and parse meta from the queue (the meta contains watermarks provided by the writer to the queue). ||
@@ -38,6 +37,8 @@ Period for refreshing the source's auxiliary partition information. A connector 
 || `byte_size_alpha` | **Type**: `double`
 **Default value**: `0.05`
 Exponential smoothing coefficient for the average byte total and message count per offset: larger values make the estimate react to new data faster. ||
+|| `write_time_column` | **Type**: `std::optional<std::string>`
+Column to materialize the source write time of the message into, as `uint64` milliseconds. Required by the static table export. The column is not created unless the parameter is set. ||
 || `update_partition_count_period` | **Type**: [TDuration](./all_yson_structs#TDuration)
 **Default value**: `1m`
 How often the controller should update the partition count in the queue (the controller changes the computation partition count according to the queue partition count). ||

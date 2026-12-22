@@ -1,4 +1,5 @@
 #include <yt/yt/core/test_framework/framework.h>
+#include <yt/yt/core/test_framework/test_key.h>
 
 #include <yt/yt/flow/library/cpp/misc/debug_build_warning.h>
 #include <yt/yt/flow/library/cpp/misc/node_address_provider.h>
@@ -8,7 +9,16 @@
 #include <yt/yt/flow/library/cpp/runner/config.h>
 #include <yt/yt/flow/library/cpp/runner/node_info.h>
 
+#include <yt/yt/core/bus/bus.h>
+#include <yt/yt/core/bus/client.h>
+#include <yt/yt/core/bus/message_handler.h>
+#include <yt/yt/core/bus/server.h>
+
+#include <yt/yt/core/bus/tcp/client.h>
 #include <yt/yt/core/bus/tcp/config.h>
+#include <yt/yt/core/bus/tcp/server.h>
+
+#include <yt/yt/core/concurrency/scheduler_api.h>
 
 #include <yt/yt/core/crypto/config.h>
 #include <yt/yt/core/crypto/tls.h>
@@ -21,6 +31,16 @@
 #include <yt/yt/core/ytree/convert.h>
 
 #include <yt/yt/library/program/helpers.h>
+
+#include <library/cpp/testing/common/network.h>
+
+#include <util/stream/file.h>
+
+#include <util/system/info.h>
+#include <util/system/tempfile.h>
+
+#include <cmath>
+#include <limits>
 
 #include <openssl/pem.h>
 #include <openssl/x509v3.h>
@@ -107,6 +127,205 @@ TEST(TGetNodeInfoTest, NoStackRejected)
     EXPECT_THROW_WITH_SUBSTRING(
         GetNodeInfo(config, Logger),
         "Exactly one of \"enable_ipv4\" and \"enable_ipv6\" must be set");
+}
+
+TEST(TNodeInfoCpuTest, ConvertsPhysicalCpuBudget)
+{
+    auto info = New<TNodeInfo>();
+    EXPECT_FALSE(info->GetCpuCount());
+    info->VcpuFactor = 1.0;
+    EXPECT_FALSE(info->GetCpuCount());
+    for (const auto& [limit, count] : std::vector<std::pair<double, int>>{
+            {0, 1},
+            {1, 1},
+            {999, 1},
+            {1000, 1},
+            {1500, 2},
+            {6000, 6},
+            {6001, 7},
+         })
+    {
+        info->VcpuLimit = limit;
+        EXPECT_EQ(info->GetCpuCount(), count);
+    }
+    info->VcpuFactor = std::numeric_limits<double>::denorm_min();
+    info->VcpuLimit = 0;
+    EXPECT_EQ(info->GetCpuCount(), 1);
+    info->VcpuFactor = 1.5;
+    info->VcpuLimit = 6000;
+    EXPECT_EQ(info->GetCpuCount(), 4);
+    info->VcpuFactor = 1.4;
+    info->VcpuLimit = 33600;
+    EXPECT_EQ(info->GetCpuCount(), 24);
+    info->VcpuFactor = 0.9606944430312199;
+    info->VcpuLimit = 6 * (1000.0 * *info->VcpuFactor);
+    EXPECT_EQ(info->GetCpuCount(), 6);
+    info->VcpuFactor = 1;
+    info->VcpuLimit = std::nextafter(1000.0, std::numeric_limits<double>::infinity());
+    EXPECT_EQ(info->GetCpuCount(), 2);
+    info->VcpuLimit = std::numeric_limits<double>::max();
+    EXPECT_EQ(info->GetCpuCount(), std::numeric_limits<int>::max());
+    info->VcpuFactor = 0;
+    EXPECT_FALSE(info->GetCpuCount());
+    info->VcpuFactor = 1;
+    info->VcpuLimit = -1;
+    EXPECT_FALSE(info->GetCpuCount());
+    for (auto invalidValue : {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
+        info->VcpuLimit = invalidValue;
+        EXPECT_FALSE(info->GetCpuCount());
+        info->VcpuLimit = 6000;
+        info->VcpuFactor = invalidValue;
+        EXPECT_FALSE(info->GetCpuCount());
+        info->VcpuFactor = 1;
+    }
+}
+
+TEST(TGetNodeInfoTest, ResolvesCpuLimitFromEnvironment)
+{
+    TEnvGuard genericFactor("YTFLOW_CPU_TO_VCPU_FACTOR");
+    TEnvGuard deployPod("DEPLOY_POD_PERSISTENT_FQDN");
+    TEnvGuard vanillaOperation("YT_OPERATION_ID");
+    TEnvGuard limit("YTFLOW_CPU_LIMIT");
+    auto config = MakeConfig(TString(R"({
+        cluster_url = "test-cluster";
+        path = "//home/test";
+        rpc_port = 1234;
+        monitoring_port = 5678;
+        address_resolver = {
+            enable_ipv4 = %true;
+            enable_ipv6 = %false;
+            localhost_name_override = "127.0.0.1";
+            resolve_hostname_into_fqdn = %false;
+        };
+    })"));
+    ConfigureAddressResolver(config);
+    EXPECT_FALSE(GetNodeInfo(config, Logger)->VcpuLimit);
+    {
+        TEnvGuard empty("YTFLOW_CPU_LIMIT", "");
+        EXPECT_FALSE(GetNodeInfo(config, Logger)->VcpuLimit);
+    }
+    {
+        TEnvGuard env("YTFLOW_CPU_LIMIT", "0");
+        auto info = GetNodeInfo(config, Logger);
+        EXPECT_EQ(info->VcpuLimit, 0);
+        EXPECT_EQ(info->VcpuFactor, 1);
+        EXPECT_EQ(info->GetCpuCount(), 1);
+    }
+    for (const auto* value : {"1", "999", "1000", "1500", "6000", "6001", "9223372036854775807"}) {
+        TEnvGuard env("YTFLOW_CPU_LIMIT", value);
+        auto info = GetNodeInfo(config, Logger);
+        EXPECT_EQ(info->VcpuFactor, 1.0);
+        ASSERT_TRUE(info->GetCpuCount());
+        EXPECT_GE(*info->GetCpuCount(), 1);
+        EXPECT_LE(*info->GetCpuCount(), static_cast<int>(NSystemInfo::CachedNumberOfCpus()));
+        EXPECT_LE(*info->VcpuLimit, FromString<double>(value));
+    }
+    for (const auto* value : {"-1", "1.5", "bad", "9223372036854775808"}) {
+        TEnvGuard env("YTFLOW_CPU_LIMIT", value);
+        EXPECT_THROW_WITH_SUBSTRING(GetNodeInfo(config, Logger), "YTFLOW_CPU_LIMIT must be a nonnegative integer in milli-vCPU");
+    }
+    {
+        TEnvGuard deployPod("DEPLOY_POD_PERSISTENT_FQDN", "0.0.1");
+        TEnvGuard deployBox("DEPLOY_BOX_ID", "127");
+        TEnvGuard env("YTFLOW_CPU_LIMIT", "6000");
+        TEnvGuard factor("DEPLOY_CPU_TO_VCPU_FACTOR", "1.5");
+        TEnvGuard allocation("DEPLOY_VCPU_LIMIT", "3000");
+        auto info = GetNodeInfo(config, Logger);
+        EXPECT_EQ(info->VcpuFactor, 1.5);
+        EXPECT_LE(*info->VcpuLimit, 3000);
+        EXPECT_LE(*info->GetCpuCount(), 2);
+        for (const auto* value : {"0", "-1"}) {
+            {
+                TEnvGuard badFactor("DEPLOY_CPU_TO_VCPU_FACTOR", value);
+                EXPECT_THROW_WITH_SUBSTRING(GetNodeInfo(config, Logger), "resolved CPU-to-vCPU factor must be finite and positive");
+            }
+            {
+                TEnvGuard badAllocation("DEPLOY_VCPU_LIMIT", value);
+                EXPECT_THROW_WITH_SUBSTRING(GetNodeInfo(config, Logger), "resolved CPU allocation must be finite and positive");
+            }
+        }
+        {
+            TEnvGuard noAllocation("DEPLOY_VCPU_LIMIT");
+            TEnvGuard largeLimit("YTFLOW_CPU_LIMIT", "9223372036854775807");
+            for (const auto* value : {"1.1", "1.4", "0.9606944430312199", "1.74018223143359"}) {
+                TEnvGuard hostFactor("DEPLOY_CPU_TO_VCPU_FACTOR", value);
+                auto info = GetNodeInfo(config, Logger);
+                EXPECT_EQ(info->GetCpuCount(), static_cast<int>(NSystemInfo::CachedNumberOfCpus()));
+            }
+        }
+        // The existing resolver treats strings rejected by its float parser as unknown metadata.
+        for (const auto* value : {"nan", "inf"}) {
+            {
+                TEnvGuard badFactor("DEPLOY_CPU_TO_VCPU_FACTOR", value);
+                auto info = GetNodeInfo(config, Logger);
+                EXPECT_EQ(info->VcpuFactor, 1.0);
+                EXPECT_LE(*info->GetCpuCount(), 3);
+            }
+            {
+                TEnvGuard badAllocation("DEPLOY_VCPU_LIMIT", value);
+                auto info = GetNodeInfo(config, Logger);
+                EXPECT_EQ(info->VcpuFactor, 1.5);
+                EXPECT_LE(*info->GetCpuCount(), 4);
+            }
+        }
+    }
+}
+
+TEST(TGetNodeInfoTest, ResolvesCpuFactorFromEnvironment)
+{
+    TEnvGuard deployPod("DEPLOY_POD_PERSISTENT_FQDN");
+    TEnvGuard vanillaOperation("YT_OPERATION_ID");
+    TEnvGuard cpuLimit("YTFLOW_CPU_LIMIT");
+    TEnvGuard genericFactor("YTFLOW_CPU_TO_VCPU_FACTOR");
+    auto config = MakeConfig(TString(R"({
+        cluster_url = "test-cluster";
+        path = "//home/test";
+        rpc_port = 1234;
+        monitoring_port = 5678;
+        address_resolver = {
+            enable_ipv4 = %true;
+            enable_ipv6 = %false;
+            localhost_name_override = "127.0.0.1";
+            resolve_hostname_into_fqdn = %false;
+        };
+    })"));
+    ConfigureAddressResolver(config);
+    EXPECT_FALSE(GetNodeInfo(config, Logger)->VcpuFactor);
+    {
+        TEnvGuard empty("YTFLOW_CPU_TO_VCPU_FACTOR", "");
+        EXPECT_FALSE(GetNodeInfo(config, Logger)->VcpuFactor);
+    }
+    {
+        TEnvGuard factor("YTFLOW_CPU_TO_VCPU_FACTOR", "1.5");
+        auto info = GetNodeInfo(config, Logger);
+        EXPECT_EQ(info->VcpuFactor, 1.5);
+        EXPECT_FALSE(info->VcpuLimit);
+        EXPECT_FALSE(info->GetCpuCount());
+    }
+    for (const auto* value : {"0", "-1", "nan", "inf", "-inf", "1e999", "bad"}) {
+        TEnvGuard factor("YTFLOW_CPU_TO_VCPU_FACTOR", value);
+        EXPECT_THROW_WITH_SUBSTRING(GetNodeInfo(config, Logger), "YTFLOW_CPU_TO_VCPU_FACTOR must be a positive finite number");
+    }
+    {
+        TEnvGuard deployPod("DEPLOY_POD_PERSISTENT_FQDN", "0.0.1");
+        TEnvGuard deployBox("DEPLOY_BOX_ID", "127");
+        TEnvGuard detectedFactor("DEPLOY_CPU_TO_VCPU_FACTOR", "2");
+        TEnvGuard allocation("DEPLOY_VCPU_LIMIT", "6000");
+        {
+            TEnvGuard empty("YTFLOW_CPU_TO_VCPU_FACTOR", "");
+            EXPECT_EQ(GetNodeInfo(config, Logger)->VcpuFactor, 2);
+        }
+        TEnvGuard factor("YTFLOW_CPU_TO_VCPU_FACTOR", "1.5");
+        auto info = GetNodeInfo(config, Logger);
+        EXPECT_EQ(info->VcpuFactor, 1.5);
+        EXPECT_EQ(info->VcpuLimit, 6000);
+        EXPECT_EQ(info->GetCpuCount(), 4);
+        TEnvGuard limit("YTFLOW_CPU_LIMIT", "3000");
+        info = GetNodeInfo(config, Logger);
+        EXPECT_EQ(info->VcpuFactor, 1.5);
+        EXPECT_LE(*info->VcpuLimit, 3000);
+        EXPECT_LE(*info->GetCpuCount(), 2);
+    }
 }
 
 TEST(TGetNodeInfoTest, IPv4OnlyWithLocalhostOverride)
@@ -229,6 +448,8 @@ TEST(TGetNodeInfoTest, IPv4ConfigWithIPv6OverrideMismatch)
 
 TEST(TGetNodeInfoTest, VanillaJobIPv4AddressWithIPv4Config)
 {
+    TEnvGuard genericFactor("YTFLOW_CPU_TO_VCPU_FACTOR");
+    TEnvGuard cpuLimit("YTFLOW_CPU_LIMIT");
     TEnvGuard ipGuard("YT_IP_ADDRESS_DEFAULT", "127.0.0.1");
     TEnvGuard clusterGuard("YT_CLUSTER_NAME", "test-cluster");
     TEnvGuard opGuard("YT_OPERATION_ID", "1-2-3-4");
@@ -256,6 +477,37 @@ TEST(TGetNodeInfoTest, VanillaJobIPv4AddressWithIPv4Config)
     auto nodeInfo = GetNodeInfo(config, Logger);
 
     EXPECT_EQ(nodeInfo->VcpuLimit, std::optional<double>(15000));
+    {
+        TEnvGuard factor("YTFLOW_CPU_TO_VCPU_FACTOR", "2");
+        auto overriddenInfo = GetNodeInfo(config, Logger);
+        EXPECT_EQ(overriddenInfo->VcpuFactor, 2);
+        EXPECT_EQ(overriddenInfo->VcpuLimit, 20000);
+        TEnvGuard cap("YTFLOW_CPU_LIMIT", "6000");
+        overriddenInfo = GetNodeInfo(config, Logger);
+        EXPECT_EQ(overriddenInfo->VcpuFactor, 2);
+        EXPECT_LE(*overriddenInfo->GetCpuCount(), 3);
+    }
+    {
+        TEnvGuard cap("YTFLOW_CPU_LIMIT", "6000");
+        auto cappedInfo = GetNodeInfo(config, Logger);
+        EXPECT_EQ(cappedInfo->VcpuFactor, 1.5);
+        EXPECT_LE(*cappedInfo->VcpuLimit, 6000);
+        EXPECT_EQ(cappedInfo->GetCpuCount(), std::min(4, static_cast<int>(NSystemInfo::CachedNumberOfCpus())));
+    }
+    {
+        TEnvGuard cap("YTFLOW_CPU_LIMIT", "6000");
+        TEnvGuard factor("YTFLOW_CPU_TO_VCPU_FACTOR", "1.1");
+        TEnvGuard allocation("YT_FLOW_CPU_LIMIT", "3");
+        auto cappedInfo = GetNodeInfo(config, Logger);
+        EXPECT_EQ(cappedInfo->GetCpuCount(), std::min(3, static_cast<int>(NSystemInfo::CachedNumberOfCpus())));
+    }
+    {
+        TEnvGuard cap("YTFLOW_CPU_LIMIT", "60000");
+        TEnvGuard allocation("YT_VCPU_LIMIT", "1000");
+        auto cappedInfo = GetNodeInfo(config, Logger);
+        EXPECT_EQ(cappedInfo->VcpuLimit, 1000);
+        EXPECT_EQ(cappedInfo->GetCpuCount(), 1);
+    }
     {
         TEnvGuard explicitLimitGuard("YT_VCPU_LIMIT", "23000");
         EXPECT_EQ(GetNodeInfo(config, Logger)->VcpuLimit, std::optional<double>(23000));
@@ -384,6 +636,34 @@ TEST(TGetNodeInfoTest, DeployIPFromEnvironmentProvider)
     EXPECT_THAT(nodeInfo->RpcAddress, testing::HasSubstr("9999"));
     EXPECT_THAT(nodeInfo->MonitoringAddress, testing::HasSubstr("::1"));
     EXPECT_THAT(nodeInfo->MonitoringAddress, testing::HasSubstr("8888"));
+}
+
+TEST(TGetNodeInfoTest, DeployBoxDnsNameFromEnvironment)
+{
+    TEnvGuard fqdnGuard("DEPLOY_POD_PERSISTENT_FQDN", "pod-1.invalid");
+    TEnvGuard boxGuard("DEPLOY_BOX_ID", "box");
+    TEnvGuard boxDnsNameGuard("DEPLOY_BOX_DNS_NAME", "box_sn_C9CB3595F9");
+    TNodeAddressProviderGuard providerGuard([] {
+        return std::optional<std::string>("::1");
+    });
+
+    auto config = MakeConfig(TString(R"({
+        cluster_url = "test-cluster";
+        path = "//home/test";
+        address_resolver = {
+            enable_ipv4 = %false;
+            enable_ipv6 = %true;
+            resolve_hostname_into_fqdn = %false;
+        };
+    })"));
+
+    ConfigureAddressResolver(config);
+
+    // The snapshot stage box name comes from the environment, not from the process cgroups.
+    auto nodeInfo = GetNodeInfo(config, Logger);
+
+    EXPECT_EQ(nodeInfo->Name, "box_sn_C9CB3595F9.pod-1.invalid");
+    EXPECT_EQ(nodeInfo->RemoteShellCommand, "ssh nobody@box_sn_C9CB3595F9.pod-1.invalid");
 }
 
 TEST(TGetNodeInfoTest, DeployMalformedEnvironmentAddressFallsBackToDns)
@@ -690,6 +970,26 @@ TEST(TIncarnationCertificateTest, KeepsConfiguredTlsMaterial)
     EXPECT_FALSE(nodeInfo->CertificateSha256);
 }
 
+TEST(TIncarnationCertificateTest, IncompleteConfiguredCertificateIsRejected)
+{
+    for (bool configureCertificate : {false, true}) {
+        auto busServerConfig = MakeBusServerConfig();
+        auto blob = NCrypto::TPemBlobConfig::CreateFileReference("unused.pem");
+        if (configureCertificate) {
+            busServerConfig->CertificateChain = blob;
+        } else {
+            busServerConfig->PrivateKey = blob;
+        }
+
+        auto nodeInfo = MakeControllerNodeInfo();
+        EXPECT_THROW_WITH_SUBSTRING(
+            CreateBusServerConfigWithIncarnationCertificate(nodeInfo.Get(), busServerConfig, Logger),
+            "requires both \"cert_chain\" and \"private_key\" to be configured together");
+        EXPECT_FALSE(nodeInfo->CertificatePem);
+        EXPECT_FALSE(nodeInfo->CertificateSha256);
+    }
+}
+
 TEST(TIncarnationCertificateTest, NothingWithDisabledEncryption)
 {
     auto busServerConfig = MakeBusServerConfig();
@@ -707,6 +1007,109 @@ TEST(TIncarnationCertificateTest, NothingWithDisabledEncryption)
     EXPECT_FALSE(nodeInfo->CertificatePem);
     EXPECT_FALSE(nodeInfo->CertificateSha256);
 }
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TEmptyBusHandler
+    : public NBus::IMessageHandler
+{
+public:
+    void HandleMessage(
+        TSharedRefArray /*message*/,
+        NBus::IBusPtr /*replyBus*/,
+        NBus::IDirectPlacementTransferPtr /*transfer*/,
+        NBus::TPacketId /*packetId*/) noexcept override
+    { }
+};
+
+class TConfiguredControllerCertificateTest
+    : public testing::TestWithParam<bool>
+{
+protected:
+    ::NTesting::TPortHolder Port_ = ::NTesting::GetFreePort();
+    TTempFileHandle CertificateFile_;
+    TTempFileHandle PrivateKeyFile_;
+    TEnvGuard CertificateEnv_{"YT_FLOW_TEST_CONTROLLER_CERTIFICATE", GetTestKeyContent("cert_with_ip_in_san.pem")};
+    TEnvGuard PrivateKeyEnv_{"YT_FLOW_TEST_CONTROLLER_PRIVATE_KEY", GetTestKeyContent("key_with_ip_in_san.pem")};
+    NBus::IBusServerPtr Server_;
+
+    void SetUp() override
+    {
+        TFileOutput(CertificateFile_.Name()).Write(GetTestKeyContent("cert_with_ip_in_san.pem"));
+        TFileOutput(PrivateKeyFile_.Name()).Write(GetTestKeyContent("key_with_ip_in_san.pem"));
+        auto config = MakeConfig(TString(Format(R"({
+            cluster_url = "test-cluster";
+            path = "//tmp/test";
+            bus_server = {
+                port = %v;
+                encryption_mode = required;
+                cert_chain = {%v = %Qv};
+                private_key = {%v = %Qv};
+            };
+        })",
+            static_cast<ui16>(Port_),
+            GetParam() ? "environment_variable" : "file_name",
+            GetParam() ? "YT_FLOW_TEST_CONTROLLER_CERTIFICATE" : CertificateFile_.Name(),
+            GetParam() ? "environment_variable" : "file_name",
+            GetParam() ? "YT_FLOW_TEST_CONTROLLER_PRIVATE_KEY" : PrivateKeyFile_.Name())));
+        auto nodeInfo = MakeControllerNodeInfo();
+        auto servingConfig = CreateBusServerConfigWithIncarnationCertificate(nodeInfo.Get(), config->BusServer, Logger);
+
+        EXPECT_EQ(servingConfig, config->BusServer);
+        EXPECT_FALSE(nodeInfo->CertificatePem);
+        EXPECT_FALSE(nodeInfo->CertificateSha256);
+        EXPECT_FALSE(servingConfig->CertificateChain->Value);
+        EXPECT_FALSE(servingConfig->PrivateKey->Value);
+        EXPECT_THAT(NYson::ConvertToYsonString(config).ToString(), ::testing::Not(::testing::HasSubstr("PRIVATE KEY")));
+        EXPECT_THAT(NYson::ConvertToYsonString(nodeInfo).ToString(), ::testing::Not(::testing::HasSubstr("PRIVATE KEY")));
+
+        Server_ = NBus::NTcp::CreateBusServer(servingConfig);
+        Server_->Start(New<TEmptyBusHandler>());
+    }
+
+    void TearDown() override
+    {
+        if (Server_) {
+            NConcurrency::WaitFor(Server_->Stop()).ThrowOnError();
+        }
+    }
+
+    TError Connect(NBus::EVerificationMode verificationMode, const NCrypto::TPemBlobConfigPtr& ca)
+    {
+        auto config = NBus::NTcp::TBusClientConfig::CreateTcp(Format("127.0.0.1:%v", static_cast<ui16>(Port_)));
+        config->EncryptionMode = NBus::EEncryptionMode::Required;
+        config->VerificationMode = verificationMode;
+        config->CertificateAuthority = ca;
+        auto bus = NBus::NTcp::CreateBusClient(config)->CreateBus(New<TEmptyBusHandler>());
+        auto result = NConcurrency::WaitFor(bus->GetReadyFuture());
+        if (result.IsOK()) {
+            EXPECT_TRUE(bus->IsEncrypted());
+        }
+        return result;
+    }
+};
+
+TEST_P(TConfiguredControllerCertificateTest, ServesConfiguredCertificate)
+{
+    for (auto mode : {NBus::EVerificationMode::Ca, NBus::EVerificationMode::Full}) {
+        auto error = Connect(mode, CreateTestKeyBlob("ca_with_ip_in_san.pem"));
+        EXPECT_TRUE(error.IsOK()) << ToString(error);
+    }
+}
+
+TEST_P(TConfiguredControllerCertificateTest, RejectsUntrustedCertificate)
+{
+    auto error = Connect(NBus::EVerificationMode::Full, CreateTestKeyBlob("ca.pem"));
+    EXPECT_EQ(error.GetCode(), NBus::EErrorCode::SslError) << ToString(error);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Sources,
+    TConfiguredControllerCertificateTest,
+    ::testing::Values(false, true),
+    [] (const ::testing::TestParamInfo<bool>& info) {
+        return info.param ? "Environment" : "Files";
+    });
 
 ////////////////////////////////////////////////////////////////////////////////
 

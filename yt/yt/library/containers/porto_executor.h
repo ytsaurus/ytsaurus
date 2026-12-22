@@ -102,7 +102,10 @@ struct IPortoExecutor
     virtual TFuture<void> KillContainer(const std::string& container, int signal) = 0;
     virtual TFuture<void> RespawnContainer(const std::string& container) = 0;
 
-    virtual TFuture<std::string> ConvertPath(const std::string& path, const std::string& container) = 0;
+    virtual TFuture<std::string> ConvertPath(
+        const std::string& path,
+        const std::string& sourceContainer,
+        const std::string& destinationContainer = "self") = 0;
 
     // Returns absolute names of immediate children only.
     virtual TFuture<std::vector<std::string>> ListSubcontainers(
@@ -136,6 +139,9 @@ struct IPortoExecutor
         bool async) = 0;
     virtual TFuture<std::vector<std::string>> ListLayers(const std::string& place) = 0;
 
+    //! Difference between the numbers of imported and removed layers observed by this executor.
+    virtual i64 GetLayerSurplus() const = 0;
+
     DECLARE_INTERFACE_SIGNAL(void(const TError&), Failed);
 };
 
@@ -143,10 +149,13 @@ DEFINE_REFCOUNTED_TYPE(IPortoExecutor)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Creates a Porto executor serving API calls on a thread pool of |apiThreadCount| threads;
+//! the handle pool is one bigger, the extra handle serving the poll thread.
 IPortoExecutorPtr CreatePortoExecutor(
     TPortoExecutorDynamicConfigPtr config,
     std::string threadNameSuffix,
-    const NProfiling::TProfiler& profiler = {});
+    const NProfiling::TProfiler& profiler = {},
+    int apiThreadCount = 1);
 
 ////////////////////////////////////////////////////////////////////////////////
 

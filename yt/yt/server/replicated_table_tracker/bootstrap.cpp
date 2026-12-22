@@ -32,6 +32,7 @@
 
 #include <yt/yt/library/cypress_election/election_manager.h>
 
+#include <yt/yt/library/profiling/solomon/exporter.h>
 #include <yt/yt/library/profiling/solomon/public.h>
 
 #include <yt/yt/library/monitoring/http_integration.h>
@@ -61,10 +62,11 @@ namespace NYT::NReplicatedTableTracker {
 using namespace NApi::NNative;
 using namespace NConcurrency;
 using namespace NCypressElection;
+using namespace NFusion;
 using namespace NHttp;
+using namespace NProfiling;
 using namespace NTabletServer;
 using namespace NYTree;
-using namespace NFusion;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -171,7 +173,7 @@ private:
         NativeAuthenticator_ = NApi::NNative::CreateNativeAuthenticator(NativeConnection_);
 
         NativeClient_ = NativeConnection_->CreateNativeClient(
-            NApi::NNative::TClientOptions::FromUser(NSecurityClient::RootUserName));
+            NApi::NNative::TClientOptions::FromUser(NSecurityClient::ReplicatedTableTrackerUserName));
 
         NLogging::GetDynamicTableLogWriterFactory()->SetClient(NativeClient_);
 
@@ -188,6 +190,7 @@ private:
             Config_->DynamicConfigManager,
             NativeClient_,
             ControlInvoker_);
+        DynamicConfigManager_->SubscribeBeforeConfigChanged(BIND_NO_PROPAGATE(&TBootstrap::OnDynamicConfigChanged, MakeStrong(this)));
         DynamicConfigManager_->Start();
 
         {
@@ -224,6 +227,17 @@ private:
                 "/core_dumper",
                 CreateVirtualNode(coreDumper->CreateOrchidService()));
         }
+
+        ReplicatedTableTrackerHost_ = New<TReplicatedTableTrackerHost>(this);
+        ReplicatedTableTracker_ = CreateReplicatedTableTracker(
+            ReplicatedTableTrackerHost_,
+            DynamicConfigManager_->GetConfig(),
+            ReplicatedTableTrackerProfiler());
+        SetNodeByYPath(
+            orchidRoot,
+            "/replicated_table_tracker",
+            CreateVirtualNode(ReplicatedTableTracker_->GetOrchidService()));
+
         SetBuildAttributes(
             orchidRoot,
             "replicated_table_tracker");
@@ -253,12 +267,6 @@ private:
             .With("Port", Config_->RpcPort);
         RpcServer_->Configure(Config_->RpcServer);
         RpcServer_->Start();
-
-        ReplicatedTableTrackerHost_ = New<TReplicatedTableTrackerHost>(this);
-        ReplicatedTableTracker_ = CreateReplicatedTableTracker(
-            ReplicatedTableTrackerHost_,
-            DynamicConfigManager_->GetConfig(),
-            ReplicatedTableTrackerProfiler());
 
         RegisterInstance();
 
@@ -306,6 +314,13 @@ private:
                     .With(error);
             }
         }
+    }
+
+    void OnDynamicConfigChanged(
+        const TDynamicReplicatedTableTrackerConfigPtr& /*oldConfig*/,
+        const TDynamicReplicatedTableTrackerConfigPtr& newConfig)
+    {
+        ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(newConfig->SolomonExporter);
     }
 
     void OnLeadingStarted() const

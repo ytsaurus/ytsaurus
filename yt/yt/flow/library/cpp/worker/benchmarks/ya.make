@@ -6,6 +6,8 @@ ALLOCATOR(TCMALLOC)
 
 SRCS(
     input_buffer_bench.cpp
+    message_distributor_bench.cpp
+    ordering_bench.cpp
 )
 
 PEERDIR(
@@ -15,3 +17,7 @@ PEERDIR(
 SIZE(MEDIUM)
 
 END()
+
+RECURSE(
+    push_messages
+)

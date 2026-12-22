@@ -45,11 +45,15 @@ type Runtime interface {
 	// MessageBuilder returns a builder for messages of an output stream.
 	MessageBuilder(streamID string) (*MessageBuilder, error)
 
-	// MinWatermark returns the lowest event watermark across the input streams.
+	// MinWatermark returns the lowest event watermark across input_stream_ids of the spec,
+	// math.MaxUint64 if the computation has no input streams.
 	MinWatermark() uint64
 
 	// Watermark returns the event watermark of one input stream.
 	Watermark(streamID string) (uint64, bool)
+
+	// SystemWatermark returns the system watermark of one input stream.
+	SystemWatermark(streamID string) (uint64, bool)
 
 	// InternalState returns the holder of a state declared in parameters.internal_states.
 	InternalState(name string) (*StatesHolder[InternalState], error)
@@ -60,9 +64,14 @@ type Runtime interface {
 	// JoinedExternalState returns a joined external state.
 	JoinedExternalState(name string) (*StatesHolder[ExternalState], error)
 
+	// GetResource returns a required resource by alias or, if omitted, by ID.
+	// Look it up on every batch: the worker can retire the instance between batches.
+	GetResource(alias string) (Resource, error)
+
 	getTrackedState(trackedStateKey, func() (trackedState, error)) (trackedState, error)
 	resetTrackedStates()
 	flushTrackedStates() error
+	joinerKey(name string, input Input) (Payload, error)
 }
 
 // RowFunction handles messages one at a time.

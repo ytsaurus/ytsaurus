@@ -10,7 +10,7 @@ All user-logic examples on this page use [process functions](../../../flow/cpp/p
 
 ## Internal State {#internal-state}
 
-This is the simplest way to store a state inside a `Computation`. Data is automatically loaded at the start of the [epoch](../../../flow/concepts/glossary.md#epoch) and written on commit. You don’t need to create tables yourself — Flow manages them automatically.
+Internal State lets you store state inside a `Computation`. By default, Flow loads state for the keys of incoming messages, timers, and visits at the start of each [epoch](../../../flow/concepts/glossary.md#epoch). Flow manages the tables and writes changes on commit.
 
 ### Usage
 
@@ -83,6 +83,12 @@ private:
 };
 ```
 
+### Preloading keys manually {#internal-state-preload}
+
+If you only need state for some keys, disable automatic preloading for an individual `TMutableStateKeyClient` by passing `{.AutoPreload = false}` to `InitClient`. This option is available in C++ process functions running in the worker process.
+
+In each epoch, pass the keys you need to `PreloadKeyStates`. Wait for each `PreloadKeyStates` call to succeed before reading state for those keys or starting another preload on the same client. Within an epoch, subsequent calls load only the missing keys. If a key hasn’t been loaded in the current epoch, `GetState` throws an exception.
+
 ### Compression
 
 Internal State supports data compression. You configure it in [DynamicSpec](../../../flow/concepts/spec.md) for each state separately — in the `state_manager` section of the computation, in `overrides/<state_name>/format`:
@@ -100,7 +106,7 @@ This functionality is not yet implemented.
 
 ## External State {#external-state}
 
-External State is a state stored in a user-defined dynamic table in {{product-name}}. Unlike Internal State, the tables are created and managed by the user{% if audience == "internal" %} (for example, via [YtSync]({{yt-sync-docs}})){% endif %}.
+External State is a state stored in a user-defined dynamic table in {{product-name}}. Unlike Internal State, the tables are created and managed by the user{% if audience == "internal" %} (for example, via [YtSync](../../../../ru/pando/index.md)){% endif %}.
 
 The external state manager is declared in the `Computation` spec under a unique name in the `external_state_managers` section and connected to the `Computation` via a typed client `TMutableStateKeyClient<TState>`. The names in the spec must start with `/` (for example, `"/state"`) and match the name passed to `InitExternalStateClient`. The implementation is looked up in the registry by `external_state_manager_class_name`.
 
@@ -131,9 +137,7 @@ public:
     {
         auto state = StateClient_.GetState(message->Key);
         i64 count = state->GetColumnValue<std::optional<i64>>("count").value_or(0);
-        TPayloadBuilder builder(state->Schema);
-        builder.Set(count + 1, "count");
-        state->Payload = builder.Finish();
+        state->SetColumnValue("count", count + 1);
     }
 
 private:
@@ -185,7 +189,15 @@ for (const auto& visit : input->GetVisits()) {
 
 ### TSimpleExternalStateManager
 
-`TSimpleExternalStateManager` is the standard implementation of an external state manager. It works with a single dynamic table whose keys match the `group_by_schema`. `GetState` returns an accessor over `TSimpleExternalState` with `Payload` and `Schema` fields; columns are retrieved and written via `GetColumn[Value]<T>` / `TPayloadBuilder` by name or index. State caching happens automatically via the shared [StateCache](#state-cache).
+`TSimpleExternalStateManager` works with a single dynamic table whose keys match `group_by_schema`. `GetState` returns an accessor to a `TSimpleExternalState` object. Flow automatically caches states in the shared [StateCache](#state-cache).
+
+Calling `state->SetColumnValue("count", count + 1)` increments the counter by one. All other columns retain their values. If you already have a `TUnversionedValue`, pass it to `state->SetColumn("count", value)`. You can specify a column by name or by its index in `state->GetSchema()`. Both `GetColumnValue<T>` and `GetColumn` immediately return the new value.
+
+To replace the entire row, pass the result of `TPayloadBuilder` to `state->SetPayload(builder.Finish())`. This discards pending column updates. Columns omitted from the builder become `null`. To clear the entire state, call `state->Clear()`.
+
+To read the whole row after changing individual columns, call `state->ConstructPayload()`. It applies pending changes and returns a reference to the updated row. Subsequent calls reuse the row until another change. Flow calls this method automatically when saving the state.
+
+For read-only access, `state->GetPayload()` returns a reference to the stored row. It throws an exception if any column updates are pending.
 
 You don’t need to register `TSimpleExternalStateManager` in `register.cpp` — it’s already registered in the Flow library itself.
 
@@ -295,7 +307,7 @@ Here is a `Computation` spec with `TSimpleExternalStateJoiner` attached:
 
 ### TSimpleExternalStateJoiner {#simple-external-state-joiner}
 
-`TSimpleExternalStateJoiner` is the standard implementation of an external state joiner. Its interface is similar to `TSimpleExternalStateManager`: it reads rows from a single dynamic table whose keys match the `group_by_schema`. The `GetState` method returns a read-only accessor over `TSimpleExternalState`, which contains `TPayload` and the schema of the table’s value columns. You retrieve columns via `GetColumn[Value]<T>` by name or index.
+`TSimpleExternalStateJoiner` is the standard implementation of an external state joiner. Its interface is similar to `TSimpleExternalStateManager`. It reads rows from a single dynamic table. The table’s key schema must match `join_on/key_schema_override` if set or the computation’s `group_by_schema` otherwise. The `GetState` method returns a read-only accessor to `TSimpleExternalState`. Use `GetSchema()` for the value column schema, `GetPayload()` for the whole row, and `GetColumn` or `GetColumnValue<T>` for a column by name or index.
 
 You don’t need to register `TSimpleExternalStateJoiner` in `register.cpp`; it’s already registered in the Flow library.
 
@@ -311,11 +323,12 @@ Dynamic spec (set the cache TTL via the `cache` section):
 
 `TStaticTableKeyVisitorJoiner` is an external state joiner over a **static** sorted table. It works only with the [key-visitor stream](../../../flow/concepts/key_visitor.md#static-table-joiner). Unlike `TSimpleExternalStateJoiner`, it doesn’t perform random reads. The background visitor scan reads the table sequentially using the same key ranges as the internal state, and the table row becomes available in `ProcessVisit` as a read-only state for the visit key. If a key isn’t in the table, it returns an empty state (`IsEmpty() == true`).
 
-You bind the joiner to a visit stream by listing its name in the `external_names` field of the `key_visitor_streams` section (see [static spec parameters](../../../flow/concepts/key_visitor.md#static-params)). You can bind one joiner to no more than one visit stream (the system checks this when you submit the spec). `join_on/key_schema_override` isn’t supported; the key is always the joiner’s own `group_by_schema`.
+You bind the joiner to a visit stream by listing its name in the `external_names` field (table keys take part in the scan) or the `weak_external_names` field (they don’t: a left join against the state’s own keys) of the `key_visitor_streams` section (see [static spec parameters](../../../flow/concepts/key_visitor.md#static-params)). You can bind one joiner to no more than one visit stream (the system checks this when you submit the spec). `join_on/key_schema_override` isn’t supported; the key is always the joiner’s own `group_by_schema`.
 
 Requirements for the source table:
 
 - It must be static; the system rejects a dynamic table when reading the schema.
+- Keep the source table and the rows at its path unchanged throughout each pass. The joiner resumes a partially read group at its physical row position.
 - It must be sorted so that the prefix of its key columns matches the `group_by_schema` of the `Computation` by name and type. The table can reside on another cluster (`<cluster=...>` in the rich path).
 
 {% note warning %}

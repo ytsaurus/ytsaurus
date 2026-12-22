@@ -170,6 +170,11 @@ public:
         return static_cast<double>(ProcessedBlocksSize_) / TotalBlocksSize_;
     }
 
+    i64 GetReadRowCount() const override
+    {
+        return InputDataStatistics_.Load().row_count();
+    }
+
     TStatistics GetStatistics() const override
     {
         return {
@@ -223,8 +228,8 @@ private:
 
     std::vector<TChunkId> FailedChunkIds_;
 
-    NThreading::TAtomicObject<TDataStatistics> InputDataStatistics_;
-    NThreading::TAtomicObject<TDataStatistics> OutputDataStatistics_;
+    TAtomicObject<TDataStatistics> InputDataStatistics_;
+    TAtomicObject<TDataStatistics> OutputDataStatistics_;
 
     std::vector<TTraceContextPtr> InputTraceContexts_;
     std::vector<TTraceContextFinishGuard> InputFinishGuards_;

@@ -7,6 +7,7 @@ SRCS(
 PEERDIR(
     library/cpp/time_provider
     yql/essentials/core/file_storage
+    yql/essentials/core/file_storage/impl
     yql/essentials/minikql
     yql/essentials/minikql/invoke_builtins
     yt/yql/providers/yt/fmr/coordinator/interface

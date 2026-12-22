@@ -19,9 +19,9 @@ namespace NYT::NFlow::NCompanion {
 ////////////////////////////////////////////////////////////////////////////////
 
 struct TCompanionParameters
-    : public TTransformComputation::TParameters
+    : public TCompanionComputationBaseAdapter<TTransformComputation>::TParameters
 {
-    std::optional<THashSet<std::string>> InternalStates;
+    std::optional<THashSet<TStateName>> InternalStates;
 
     REGISTER_YSON_STRUCT(TCompanionParameters);
 
@@ -49,16 +49,22 @@ public:
 
     YT_FLOW_EXTEND_SPEC_VALIDATION(ValidateSpec);
 
-    static void ValidateSpec(const TComputationSpec& spec);
+    static void ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& context);
+
+    //! Adds the epoch watermarks of the input and timer streams to |request|.
+    static void AddWatermarks(
+        const TCompanionProcessRequestPtr& request,
+        const TComputationSpec& spec,
+        const TWatermarkStatePtr& watermarkState);
 
     void DoInit(IJobInitContextPtr initContext) final;
 
     void DoProcess(IInputContextPtr input, IOutputCollectorPtr output) final;
 
 private:
-    THashMap<std::string, TMutableStateKeyClient<TCompanionState>> InternalStateClients_;
-    THashMap<std::string, ICompanionStateAdapterPtr> ExternalStateAdapters_;
-    THashMap<std::string, ICompanionStateAdapterPtr> JoinedStateAdapters_;
+    THashMap<TStateName, TMutableStateKeyClient<TCompanionState>> InternalStateClients_;
+    THashMap<TStateName, ICompanionStateAdapterPtr> ExternalStateAdapters_;
+    THashMap<TStateName, ICompanionStateAdapterPtr> JoinedStateAdapters_;
 };
 
 DEFINE_REFCOUNTED_TYPE(TTransformCompanionComputation);

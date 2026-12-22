@@ -262,6 +262,9 @@ void TPoolTreeProfileManager::ProfileElement(
         writer->AddGauge(prefix + "/strong_guarantee", MaxComponent(fairShare.StrongGuarantee));
         writer->AddGauge(prefix + "/integral_guarantee", MaxComponent(fairShare.IntegralGuarantee));
         writer->AddGauge(prefix + "/weight_proportional", MaxComponent(fairShare.WeightProportional));
+        if (fairShare.Redistributed) {
+            writer->AddGauge(prefix + "/redistributed", MaxComponent(*fairShare.Redistributed));
+        }
         writer->AddGauge(prefix + "/total", MaxComponent(fairShare.Total));
     };
 
@@ -272,6 +275,9 @@ void TPoolTreeProfileManager::ProfileElement(
     writer->AddGauge("/weight", element->GetWeight());
     profileDominantFairShare("/dominant_fair_share", attributes.FairShare);
     profileDominantFairShare("/dominant_promised_guarantee_fair_share", attributes.PromisedGuaranteeFairShare);
+    writer->AddGauge(
+        "/dominant_promised_guarantee_deficit_share",
+        MaxComponent(element->PostUpdateAttributes().PromisedGuaranteeDeficitShare));
     writer->AddGauge("/dominant_limited_demand_share", MaxComponent(element->LimitedDemandShare()));
 
     if (element->PostUpdateAttributes().LocalSatisfactionRatio < InfiniteSatisfactionRatio) {
@@ -341,6 +347,13 @@ void TPoolTreeProfileManager::ProfileElement(
                 profiledResources,
                 fairShare.WeightProportional,
                 prefix + "/weight_proportional");
+            if (fairShare.Redistributed) {
+                ProfileResourceVector(
+                    writer,
+                    profiledResources,
+                    *fairShare.Redistributed,
+                    prefix + "/redistributed");
+            }
             ProfileResourceVector(
                 writer,
                 profiledResources,
@@ -350,6 +363,12 @@ void TPoolTreeProfileManager::ProfileElement(
 
         profileVectorFairShare("/fair_share", attributes.FairShare);
         profileVectorFairShare("/promised_guarantee_fair_share", attributes.PromisedGuaranteeFairShare);
+
+        ProfileResourceVector(
+            writer,
+            profiledResources,
+            element->PostUpdateAttributes().PromisedGuaranteeDeficitShare,
+            "/promised_guarantee_deficit_share");
 
         ProfileResourceVector(
             writer,

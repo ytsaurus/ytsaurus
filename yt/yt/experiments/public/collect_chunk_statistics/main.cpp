@@ -31,7 +31,7 @@
 
 using namespace NYT::NConcurrency;
 
-auto YsonWriter = NYT::NYson::TYsonWriter(&Cout, NYT::NYson::EYsonFormat::Text, NYT::NYson::EYsonType::ListFragment);
+auto YsonWriter = NYT::NYson::TBufferedYsonWriter(&Cout, NYT::NYson::EYsonFormat::Text, NYT::NYson::EYsonType::ListFragment);
 auto YsonList = NYT::NYTree::BuildYsonListFragmentFluently(&YsonWriter);
 
 // NOTE(dakovalkov): CreateIOEngine depends on some global variables.
@@ -170,6 +170,7 @@ void ProcessChunkMeta(const TFsPath& pathToMeta)
             .Item("string_column_avg_dw200_count").Value(stringColumnAvgDW200Count)
             .Item("table_schema_key_column_count").Value(tableSchema.GetKeyColumnCount())
         .EndMap();
+    YsonWriter.Flush();
 }
 
 void TraverseDisks(const TFsPath& currentPath);
@@ -313,5 +314,6 @@ void TraverseChunkMetas(const TFsPath& currentPath)
 int main(int /*argc*/, char** /*argv*/)
 {
     TraverseDisks("./");
+    YsonWriter.Flush();
     return 0;
 }

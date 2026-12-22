@@ -22,7 +22,7 @@
 
 #include <yt/yt/core/ytree/convert.h>
 
-#include <library/cpp/yt/threading/atomic_object.h>
+#include <library/cpp/yt/system/atomic_object.h>
 
 #include <util/random/random.h>
 
@@ -104,12 +104,14 @@ public:
         IClientPtr client,
         TDistributedChunkSessionControllerConfigPtr config,
         TTransactionId transactionId,
+        TNonEmpty<TCellTagList> cellTags,
         TJournalChunkWriterOptionsPtr writerOptions,
         TJournalChunkWriterConfigPtr writerConfig,
         IInvokerPtr invoker)
         : Client_(std::move(client))
         , Config_(std::move(config))
         , TransactionId_(transactionId)
+        , CellTags_(std::move(cellTags))
         , WriterOptions_(std::move(writerOptions))
         , WriterConfig_(std::move(writerConfig))
         , Invoker_(CreateSerializedInvoker(std::move(invoker)))
@@ -184,6 +186,7 @@ private:
     const IClientPtr Client_;
     const TDistributedChunkSessionControllerConfigPtr Config_;
     const TTransactionId TransactionId_;
+    const TNonEmpty<TCellTagList> CellTags_;
 
     const TJournalChunkWriterOptionsPtr WriterOptions_;
     const TJournalChunkWriterConfigPtr WriterConfig_;
@@ -196,7 +199,7 @@ private:
 
     TPeriodicExecutorPtr SessionPingExecutor_;
 
-    NThreading::TAtomicObject<TSessionId> SessionId_;
+    TAtomicObject<TSessionId> SessionId_;
     TChunkReplicaWithMediumList Targets_;
 
     TNodeDescriptor SequencerDescriptor_;
@@ -216,7 +219,7 @@ private:
     {
         auto channel = Client_->GetMasterChannelOrThrow(
             EMasterChannelKind::Leader,
-            CellTagFromId(TransactionId_));
+            CellTags_[RandomNumber(CellTags_.size())]);
         TChunkServiceProxy proxy(channel);
 
         auto req = proxy.CreateChunk();
@@ -596,6 +599,7 @@ IDistributedChunkSessionControllerPtr CreateDistributedChunkSessionController(
     IClientPtr client,
     TDistributedChunkSessionControllerConfigPtr config,
     TTransactionId transactionId,
+    TNonEmpty<TCellTagList> cellTags,
     TJournalChunkWriterOptionsPtr writerOptions,
     TJournalChunkWriterConfigPtr writerConfig,
     IInvokerPtr invoker)
@@ -604,6 +608,7 @@ IDistributedChunkSessionControllerPtr CreateDistributedChunkSessionController(
         std::move(client),
         std::move(config),
         transactionId,
+        std::move(cellTags),
         std::move(writerOptions),
         std::move(writerConfig),
         std::move(invoker));

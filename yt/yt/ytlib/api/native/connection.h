@@ -14,6 +14,8 @@
 
 #include <yt/yt/ytlib/chunk_client/public.h>
 
+#include <yt/yt/ytlib/dynamic_table_access_log/public.h>
+
 #include <yt/yt/ytlib/node_tracker_client/public.h>
 
 #include <yt/yt/ytlib/job_prober_client/public.h>
@@ -115,6 +117,13 @@ struct IConnection
         EMasterChannelKind kind,
         NObjectClient::TCellTag cellTag = NObjectClient::PrimaryMasterCellTagSentinel) = 0;
 
+    // COMPAT(danilalexeev): local native-service routing for the embedded ApiService.
+    //! Only for Cypress proxy's native clients; the supplied channel must be local.
+    virtual NRpc::IChannelPtr WrapAsCypressChannelOrThrow(
+        const NRpc::IChannelPtr& localChannel,
+        EMasterChannelKind kind,
+        NObjectClient::TCellTag cellTag = NObjectClient::PrimaryMasterCellTagSentinel) = 0;
+
     virtual const NRpc::IChannelPtr& GetCypressProxyChannel() = 0;
 
     virtual const NRpc::IChannelPtr& GetSchedulerChannel() = 0;
@@ -130,6 +139,10 @@ struct IConnection
     virtual const NRpc::IChannelPtr& GetNonStickyOffshoreDataGatewayChannel() = 0;
 
     virtual const NRpc::IChannelFactoryPtr& GetChannelFactory() = 0;
+
+    virtual NRpc::IChannelPtr GetFlowControllerChannel(
+        const std::string& address,
+        const std::optional<std::string>& certificatePem) = 0;
 
     virtual NRpc::IChannelPtr GetChaosChannelByCellId(
         NObjectClient::TCellId cellId,
@@ -148,6 +161,7 @@ struct IConnection
 
     virtual const NTabletClient::ITableMountCachePtr& GetTableMountCache() = 0;
     virtual const NChaosClient::IReplicationCardCachePtr& GetReplicationCardCache() = 0;
+    virtual const NChaosClient::IReplicationCardCachePtr& FindReplicationCardCache() = 0;
     virtual const NChaosClient::IChaosLeaseCachePtr& GetChaosLeaseCache() = 0;
     virtual const NTransactionClient::ITimestampProviderPtr& GetTimestampProvider() = 0;
     virtual const NTransactionClient::IClockManagerPtr& GetClockManager() = 0;
@@ -207,6 +221,8 @@ struct IConnection
 
     virtual NSignature::ISignatureGeneratorPtr GetSignatureGenerator() const = 0;
     virtual void SetSignatureGenerator(NSignature::ISignatureGeneratorPtr generator) = 0;
+
+    virtual const NDynamicTableAccessLog::IAccessLoggerPtr& TryGetAccessLoggerIfEnabled() = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(IConnection)
@@ -263,11 +279,19 @@ struct TConnectionOptions
     //! If set, used as connection's signature generator instead of dummy.
     NSignature::ISignatureGeneratorPtr SignatureGenerator;
 
+    //! If non-null and enabled, logs lookups and selects on dynamic tables.
+    //! This affects both the local connection and remote cluster connections.
+    //! When a read is redirected to a remote replica, both connections use the same logger.
+    NDynamicTableAccessLog::IAccessLoggerPtr AccessLogger;
+
     //! If true, creates a queue consumer registration manager for this connection.
     //! Otherwise, it is null and #GetQueueConsumerRegistrationManagerOrThrow throws.
     bool CreateQueueConsumerRegistrationManager = false;
 
     EChaosResidencyCacheType ChaosResidencyCacheMode = EChaosResidencyCacheType::Client;
+
+    //! If false, a dummy chaos cell directory synchronizer doing nothing is created instead.
+    bool CreateChaosCellDirectorySynchronizer = true;
 
     explicit TConnectionOptions(IInvokerPtr connectionInvoker);
     TConnectionOptions() = default;

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
@@ -16,6 +17,7 @@ import (
 	"go.ytsaurus.tech/library/go/core/log/ctxlog"
 	"go.ytsaurus.tech/library/go/core/xerrors"
 	"go.ytsaurus.tech/yt/go/bus"
+	"go.ytsaurus.tech/yt/go/compression"
 	"go.ytsaurus.tech/yt/go/proto/client/api/rpc_proxy"
 	"go.ytsaurus.tech/yt/go/proto/core/misc"
 	"go.ytsaurus.tech/yt/go/ypath"
@@ -83,24 +85,56 @@ func BuildHTTPClient(c *yt.Config) (*http.Client, error) {
 }
 
 func NewClient(conf *yt.Config) (*client, error) {
-	c := &client{
-		conf:   conf,
-		log:    conf.GetLogger(),
-		tracer: conf.GetTracer(),
-		stop:   internal.NewStopGroup(),
-	}
+	return newClient(conf, os.Hostname)
+}
 
+func newClient(conf *yt.Config, getLocalHostName func() (string, error)) (*client, error) {
+	var clusterURL yt.ClusterURL
+	var targetCluster string
 	var err error
 	if conf.RPCProxyUnixSocket != "" {
 		if conf.RPCProxy != "" || conf.UseTLS {
 			return nil, xerrors.New("RPCProxyUnixSocket is incompatible with RPCProxy and UseTLS")
 		}
-		c.targetCluster, err = conf.GetClusterName()
+		targetCluster, err = conf.GetClusterName()
 	} else {
-		c.clusterURL, err = conf.GetClusterURL()
+		clusterURL, err = conf.GetClusterURL()
 	}
 	if err != nil {
 		return nil, err
+	}
+
+	var priorityProvider internal.ProxyPriorityProvider
+	var localHostName, localCluster string
+	switch conf.RPCProxyPriorityStrategy {
+	case yt.RPCProxyPriorityStrategyNone:
+	case yt.RPCProxyPriorityStrategyPreferLocal:
+		localHostName, err = getLocalHostName()
+		if err != nil {
+			return nil, xerrors.Errorf("failed to get local host name: %w", err)
+		}
+		priorityProvider, localCluster = internal.NewYPClusterProxyPriorityProvider(localHostName)
+	default:
+		return nil, xerrors.Errorf("unsupported RPC proxy priority strategy: %d", conf.RPCProxyPriorityStrategy)
+	}
+	if conf.RPCProxyMinPeerCountForPriorityAwareness < 0 {
+		return nil, xerrors.Errorf("RPC proxy minimum peer count for priority awareness must be non-negative")
+	}
+	if conf.RPCProxyMinPeerCountForPriorityAwareness > internal.DefaultActiveSetSize {
+		return nil, xerrors.Errorf(
+			"RPC proxy minimum peer count for priority awareness cannot exceed active set size: %d > %d",
+			conf.RPCProxyMinPeerCountForPriorityAwareness,
+			internal.DefaultActiveSetSize,
+		)
+	}
+
+	c := &client{
+		conf:          conf,
+		clusterURL:    clusterURL,
+		targetCluster: targetCluster,
+		log:           conf.GetLogger(),
+		tracer:        conf.GetTracer(),
+		stop:          internal.NewStopGroup(),
 	}
 
 	c.httpClient, err = BuildHTTPClient(conf)
@@ -119,7 +153,12 @@ func NewClient(conf *yt.Config) (*client, error) {
 		c.credentials = &yt.TokenCredentials{Token: token}
 	}
 
-	c.proxySet = &internal.ProxySet{UpdateFn: c.listRPCProxies}
+	c.proxySet = &internal.ProxySet{
+		UpdateFn:                         c.listRPCProxies,
+		PriorityProvider:                 priorityProvider,
+		MinPeerCountForPriorityAwareness: conf.RPCProxyMinPeerCountForPriorityAwareness,
+		EnablePowerOfTwoChoicesStrategy:  conf.EnableRPCProxyPowerOfTwoChoicesStrategy,
+	}
 
 	c.connPool = NewConnPool(func(ctx context.Context, addr string) BusConn {
 		network := conf.GetIPVersion().Network()
@@ -175,6 +214,19 @@ func NewClient(conf *yt.Config) (*client, error) {
 
 	c.Encoder.InvokeInTx = c.Encoder.InvokeInTx.
 		Wrap(readRetrier.InterceptInTx)
+
+	// A stream is neither retried nor limited by the light request timeout.
+	c.Encoder.InvokeStream = CallInvoker(c.invokeStream).
+		Wrap(proxyBouncer.Intercept).
+		Wrap(requestLogger.Intercept).
+		Wrap(requestTracer.Intercept).
+		Wrap(errorWrapper.Intercept)
+
+	if conf.RPCProxyPriorityStrategy == yt.RPCProxyPriorityStrategyPreferLocal {
+		c.log.Info("RPC proxy priority configured",
+			log.String("hostname", localHostName),
+			log.String("yp_cluster", localCluster))
+	}
 
 	return c, nil
 }
@@ -252,6 +304,40 @@ func (c *client) doMultiLookup(
 	return readers, nil
 }
 
+func (c *client) invokeStream(
+	ctx context.Context,
+	call *Call,
+	rsp proto.Message,
+	opts ...bus.SendOption,
+) error {
+	codec, err := toRPCCodec(c.conf.GetClientCompressionCodec())
+	if err != nil {
+		return err
+	}
+	return c.invoke(ctx, call, rsp, append(opts, bus.WithResponseCodec(codec))...)
+}
+
+func toRPCCodec(codec yt.ClientCompressionCodec) (compression.CodecID, error) {
+	switch codec {
+	case yt.ClientCodecGZIP, yt.ClientCodecNone:
+		return compression.CodecIDNone, nil
+	case yt.ClientCodecSnappy:
+		return compression.CodecIDSnappy, nil
+	case yt.ClientCodecZSTDFastest:
+		return compression.CodecIDZstd1, nil
+	case yt.ClientCodecZSTDDefault:
+		return compression.CodecIDZstd3, nil
+	case yt.ClientCodecZSTDBetterCompression:
+		return compression.CodecIDZstd7, nil
+	case yt.ClientCodecBrotliFastest:
+		return compression.CodecIDBrotli1, nil
+	case yt.ClientCodecBrotliDefault:
+		return compression.CodecIDBrotli6, nil
+	default:
+		return compression.CodecIDNone, xerrors.Errorf("codec %d is not supported", codec)
+	}
+}
+
 func (c *client) invoke(
 	ctx context.Context,
 	call *Call,
@@ -302,7 +388,12 @@ func (c *client) invoke(
 	)
 
 	start := time.Now()
-	err = conn.Send(ctx, "ApiService", string(call.Method), call.Req, rsp, opts...)
+	func() {
+		c.proxySet.IncrementInflightRequestCount(addr)
+		defer c.proxySet.DecrementInflightRequestCount(addr)
+
+		err = conn.Send(ctx, "ApiService", string(call.Method), call.Req, rsp, opts...)
+	}()
 	duration := time.Since(start)
 
 	ctxlog.Debug(ctx, c.log.Logger(), "received RPC response",
@@ -415,7 +506,8 @@ func (c *client) startCall() *Call {
 	bf := backoff.NewExponentialBackOff()
 	bf.MaxElapsedTime = c.conf.GetLightRequestTimeout()
 	return &Call{
-		Backoff: bf,
+		Backoff:    bf,
+		FixedProxy: c.conf.RPCProxy != "",
 	}
 }
 

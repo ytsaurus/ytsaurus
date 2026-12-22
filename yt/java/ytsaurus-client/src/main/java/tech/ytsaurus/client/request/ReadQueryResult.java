@@ -20,6 +20,7 @@ public class ReadQueryResult extends QueryTrackerReq<ReadQueryResult.Builder, Re
         implements HighLevelRequest<TReqReadQueryResult.Builder> {
     private final GUID queryId;
     private final long resultIndex;
+    private final boolean useRawResult;
     @Nullable
     private final List<String> columns;
     @Nullable
@@ -31,6 +32,7 @@ public class ReadQueryResult extends QueryTrackerReq<ReadQueryResult.Builder, Re
         super(builder);
         this.queryId = Objects.requireNonNull(builder.queryId);
         this.resultIndex = Objects.requireNonNull(builder.resultIndex);
+        this.useRawResult = builder.useRawResult;
         this.columns = builder.columns;
         this.lowerRowIndex = builder.lowerRowIndex;
         this.upperRowIndex = builder.upperRowIndex;
@@ -51,6 +53,7 @@ public class ReadQueryResult extends QueryTrackerReq<ReadQueryResult.Builder, Re
         return builder()
                 .setQueryId(queryId)
                 .setResultIndex(resultIndex)
+                .setUseRawResult(useRawResult)
                 .setColumns(columns)
                 .setLowerRowIndex(lowerRowIndex)
                 .setUpperRowIndex(upperRowIndex)
@@ -76,6 +79,7 @@ public class ReadQueryResult extends QueryTrackerReq<ReadQueryResult.Builder, Re
         writeQueryTrackerDescriptionToProto(builder::setQueryTrackerStage);
         builder.setQueryId(RpcUtil.toProto(queryId));
         builder.setResultIndex(resultIndex);
+        builder.setUseRawResult(useRawResult);
         if (columns != null) {
             builder.setColumns(
                     TReqReadQueryResult.TColumns.newBuilder()
@@ -99,6 +103,7 @@ public class ReadQueryResult extends QueryTrackerReq<ReadQueryResult.Builder, Re
         private GUID queryId;
         @Nullable
         private Long resultIndex;
+        private boolean useRawResult;
         @Nullable
         private List<String> columns;
         @Nullable
@@ -126,6 +131,16 @@ public class ReadQueryResult extends QueryTrackerReq<ReadQueryResult.Builder, Re
          */
         public Builder setResultIndex(long resultIndex) {
             this.resultIndex = resultIndex;
+            return self();
+        }
+
+        /**
+         * Read the raw result. Defaults to false.
+         *
+         * @return self
+         */
+        public Builder setUseRawResult(boolean useRawResult) {
+            this.useRawResult = useRawResult;
             return self();
         }
 

@@ -95,7 +95,7 @@ TEST_F(TSignatureValidatorTest, ValidateGoodSignature)
         Key->Sign(toSign, signatureBytes);
 
         TStringStream ss;
-        TYsonWriter writer(&ss, EYsonFormat::Text);
+        TBufferedYsonWriter writer(&ss, EYsonFormat::Text);
 
         writer.OnBeginMap();
         BuildYsonMapFragmentFluently(&writer)
@@ -127,7 +127,7 @@ TEST_F(TSignatureValidatorTest, ValidateBadSignature)
     TYsonString headerString = ConvertToYsonString(SimpleHeader(-10h, -10h, 10h));
 
     TStringStream ss;
-    TYsonWriter writer(&ss, EYsonFormat::Text);
+    TBufferedYsonWriter writer(&ss, EYsonFormat::Text);
 
     writer.OnBeginMap();
     BuildYsonMapFragmentFluently(&writer)
@@ -151,7 +151,7 @@ TEST_F(TSignatureValidatorTest, ValidateBadSignature)
 TEST_F(TSignatureValidatorTest, ValidateInvalidSignature)
 {
     TStringStream ss;
-    TYsonWriter writer(&ss, EYsonFormat::Text);
+    TBufferedYsonWriter writer(&ss, EYsonFormat::Text);
 
     {
         writer.OnBeginMap();

@@ -17,8 +17,9 @@ class WaitType(Enum):
 
 
 class OrmDynamicConfig(object):
-    def __init__(self, yt_client, orm_path, service="master"):
+    def __init__(self, yt_client, orm_path, service="master", poll_period=None):
         self._yt_client = yt_client
+        self._poll_period = poll_period
         self._config_path = ypath_join(orm_path, service, "config")
         self._orchid_client = OrmOrchidClient(yt_client, orm_path, service)
 
@@ -103,10 +104,11 @@ class OrmDynamicConfig(object):
             return
 
         target_patch = self.get_config_patch()
-        if wait == WaitType.Leader:
-            yt.common.wait(lambda: self.get_applied_config_patch() == target_patch)
-            return
-
-        assert wait == WaitType.All
-        for instance in self._orchid_client.list_instances():
-            yt.common.wait(lambda: self.get_applied_config_patch(instance) == target_patch)
+        assert wait in (WaitType.Leader, WaitType.All)
+        instances = [None] if wait == WaitType.Leader else self._orchid_client.list_instances()
+        for instance in instances:
+            yt.common.wait(
+                lambda: self.get_applied_config_patch(instance) == target_patch,
+                sleep_backoff=self._poll_period,
+                timeout=30 if self._poll_period is not None else None,
+            )

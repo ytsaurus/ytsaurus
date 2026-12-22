@@ -33,13 +33,12 @@ class FlowRunModeResolverTest {
     }
 
     @Test
-    void environmentControllerIsRejected() {
+    void environmentControllerSelectsTheMode() {
         var envReader = new MockEnvironmentReader();
         envReader.setVar(EnvironmentReader.ENV_VAR_FLOW_MODE, "Controller");
 
-        assertThrows(
-                IllegalStateException.class,
-                () -> FlowRunModeResolver.resolve(environmentWith(null), envReader));
+        assertEquals(Optional.of(FlowRunMode.Controller),
+                FlowRunModeResolver.resolve(environmentWith(null), envReader));
     }
 
     @Test

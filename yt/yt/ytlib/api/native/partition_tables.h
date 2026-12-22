@@ -25,6 +25,7 @@ public:
         IClientPtr client,
         std::vector<NYPath::TRichYPath> paths,
         TPartitionTablesOptions options,
+        bool usePrecomputedInputSizeInPartitionTables,
         std::string user,
         NLogging::TLogger logger);
 
@@ -46,8 +47,13 @@ private:
     const IClientPtr Client_;
     const std::vector<NYPath::TRichYPath> Paths_;
     const TPartitionTablesOptions Options_;
+    const bool UsePrecomputedInputSizeInPartitionTables_;
     const std::string User_;
     const NLogging::TLogger Logger;
+
+    std::vector<NChunkClient::TDataSlicePtr> InputDataSlices_;
+    i64 InputDataWeight_ = 0;
+    i64 InputCompressedDataSize_ = 0;
 
     NChunkPools::IChunkPoolPtr ChunkPool_;
     const NChunkClient::TDataSourceDirectoryPtr DataSourceDirectory_ = New<NChunkClient::TDataSourceDirectory>();
@@ -58,10 +64,19 @@ private:
     void InitializeChunkPool();
     void CollectInput();
     void BuildPartitions();
+    TMultiTablePartitions PartitionByRowRanges();
+
+    TTablePartitionCookiePtr MakePartitionCookie(
+        const NChunkClient::TDataSourceDirectoryPtr& dataSourceDirectory,
+        const std::vector<std::vector<NChunkClient::TDataSliceDescriptor>>& slicesByTable) const;
 
     bool IsDataSourcesReady();
-    // FIXME(coteeq): Hide read spec somehow
-    void AddDataSource(int tableIndex, const NTableClient::TTableSchemaPtr& schema, bool dynamic, std::optional<NTableClient::TRlsReadSpec> rlsReadSpec);
+    // FIXME(coteeq): Hide read spec somehow.
+    static NChunkClient::TDataSourcePtr MakeDataSource(
+        const NYPath::TRichYPath& path,
+        const NTableClient::TTableSchemaPtr& schema,
+        bool dynamic,
+        std::optional<NTableClient::TRlsReadSpec> rlsReadSpec);
     std::vector<std::vector<NChunkClient::TDataSliceDescriptor>> ConvertChunkStripeListIntoDataSliceDescriptors(
         const NChunkPools::TChunkStripeListPtr& chunkStripeList);
     void AddDataSlice(int tableIndex, NChunkClient::TDataSlicePtr dataSlice);

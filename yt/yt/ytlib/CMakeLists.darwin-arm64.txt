@@ -73,6 +73,7 @@ target_link_libraries(yt-yt-ytlib PUBLIC
   backtrace-symbolizers-dwarf
   cpp-containers-absl
   library-erasure-impl
+  yt-library-nbd
   yt-library-containers
   yt-library-discovery_client
   yt-library-disk_manager
@@ -111,6 +112,8 @@ target_link_libraries(yt-yt-ytlib PUBLIC
 
 target_sources(yt-yt-ytlib PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/api/connection.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/api/internal_proxy/config.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/api/internal_proxy/export_queue.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/api/native/backup_session.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/api/native/bundle_controller_client_impl.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/api/native/cell_commit_session.cpp
@@ -202,6 +205,7 @@ target_sources(yt-yt-ytlib PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/chaos_client/banned_replica_tracker.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/chaos_client/chaos_cell_channel_factory.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/chaos_client/chaos_cell_directory_synchronizer.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/chaos_client/chaos_lease_pings_batcher.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/chaos_client/chaos_lease_serialization.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/chaos_client/chaos_leases_watcher.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/chaos_client/chaos_leases_watcher_client.cpp
@@ -308,6 +312,8 @@ target_sources(yt-yt-ytlib PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/distributed_chunk_session_client/session_controller.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/distributed_chunk_session_client/session_reader.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/driver/config.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/dynamic_table_access_log/access_logger.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/dynamic_table_access_log/config.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/election/cell_manager.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/election/config.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/election/public.cpp
@@ -350,6 +356,7 @@ target_sources(yt-yt-ytlib PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/journal_client/helpers.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/journal_client/journal_chunk_writer.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/journal_client/journal_hunk_chunk_writer.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/journal_client/journal_hunk_record.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/journal_client/public.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/misc/memory_usage_tracker.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/misc/synchronizer_detail.cpp
@@ -417,6 +424,7 @@ target_sources(yt-yt-ytlib PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/security_client/query_pool_permission_cache.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/security_client/user_attribute_cache.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/sequoia_client/client.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/sequoia_client/client_cache.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/sequoia_client/connection.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/sequoia_client/helpers.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/sequoia_client/ground_channel_wrapper.cpp
@@ -426,6 +434,7 @@ target_sources(yt-yt-ytlib PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/sequoia_client/table_descriptor.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/sequoia_client/transaction.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/sequoia_client/transaction_options.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/sequoia_client/weak_client.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/sequoia_client/write_set.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/sequoia_client/ypath_detail.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/shuffle_client/config.cpp
@@ -505,6 +514,7 @@ target_sources(yt-yt-ytlib PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/table_client/sorting_reader.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/table_client/table_columnar_statistics_cache.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/table_client/table_read_spec.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/table_client/table_row_range_index.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/table_client/timing_reader.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/table_client/versioned_block_reader.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/table_client/versioned_block_writer.cpp
@@ -697,7 +707,6 @@ target_sources(yt-yt-ytlib PRIVATE
   ${PROJECT_BINARY_DIR}/yt/yt/ytlib/transaction_client/proto/transaction_service.pb.h
   ${PROJECT_BINARY_DIR}/yt/yt/ytlib/transaction_supervisor/proto/transaction_participant_service.pb.h
   ${PROJECT_BINARY_DIR}/yt/yt/ytlib/transaction_supervisor/proto/transaction_supervisor_service.pb.h
-  ${PROJECT_BINARY_DIR}/yt/yt/ytlib/yql_client/proto/token_service.pb.h
   ${PROJECT_BINARY_DIR}/yt/yt/ytlib/yql_client/proto/yql_service.pb.h
   ${PROJECT_BINARY_DIR}/yt/yt/ytlib/yql_plugin/proto/yql_plugin.pb.h
 )
@@ -791,7 +800,6 @@ target_proto_messages(yt-yt-ytlib PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/transaction_client/proto/transaction_service.proto
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/transaction_supervisor/proto/transaction_participant_service.proto
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/transaction_supervisor/proto/transaction_supervisor_service.proto
-  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/yql_client/proto/token_service.proto
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/yql_client/proto/yql_service.proto
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/yql_plugin/proto/yql_plugin.proto
 )
@@ -1926,6 +1934,7 @@ target_link_libraries(yt-yt-ytlib.global PUBLIC
   backtrace-symbolizers-dwarf
   cpp-containers-absl
   library-erasure-impl
+  yt-library-nbd
   yt-library-containers
   yt-library-discovery_client
   yt-library-disk_manager

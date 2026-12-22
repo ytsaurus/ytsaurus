@@ -13,8 +13,12 @@
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 
+#include <utility>
+
 
 namespace NYql::NYtflow {
+
+using TComputationCounters = THashMap<std::pair<TString, TStringBuf>, ui32>;
 
 struct TRequestedCredentials
 {
@@ -37,17 +41,23 @@ struct TFile
 
 struct TBuildPipelineSpecContext: public NPrepare::TContext
 {
-    THashMap<TStringBuf, ui32>& ComputationCounters;
+    using TStreamKey = std::pair<const TExprNode*, ui32>;
+
+    TComputationCounters& ComputationCounters;
     const NKikimr::NMiniKQL::IFunctionRegistry* FunctionRegistry;
     const TUserDataTable& UserDataBlocks;
     THashMap<TString, TString> SecureParams;
     bool EnableComputationPatternResources;
+    const TString OptLLVM;
     TVector<TFile> Files;
+    THashMap<TString, ui32> StreamCounters;
+    // Intermediate streams use (operation, output index); persistent streams use (source/sink, 0).
+    THashMap<TStreamKey, TString> StreamNames;
 
 public:
     TBuildPipelineSpecContext(
         NPrepare::TContext& prepareCtx,
-        THashMap<TStringBuf, ui32>& computationCounters,
+        TComputationCounters& computationCounters,
         const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry,
         const TUserDataTable& userDataBlocks,
         const THashMap<TString, TString>& secureParams);
@@ -66,6 +76,9 @@ TBuildPipelineSpecResult BuildPipelineSpec(
 namespace NPrivate {
 
 TVector<TString> BuildPipelineUdfPaths(const TUserDataTable& userDataBlocks);
+
+const TString& GetStreamName(
+    const TExprNode& node, TBuildPipelineSpecContext& ctx);
 
 void AddComputationPatternResource(
     const TString& computationName,

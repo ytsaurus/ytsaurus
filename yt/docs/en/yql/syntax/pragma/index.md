@@ -44,9 +44,8 @@ PRAGMA Warning("disable", "1101");
 
 ## Available pragmas {#pragmas}
 
-Getting diagnostic information from YQL as an additional result of a query.
 * [Global](global.md)
 * [Yson](yson.md)
 * [Working with files](file.md)
+* [Debugging and service pragmas](debug.md)
 * [YT pragmas](yt.md)
-* Debug and service &mdash; documentation will be added soon

@@ -655,10 +655,10 @@ TChunkReplicaWithMediumList AllocateWriteTargets(
 
     auto replicas = FromProto<TChunkReplicaWithMediumList>(rsp.replicas());
     if (replicas.empty()) {
-        THROW_ERROR_EXCEPTION(
-            NChunkClient::EErrorCode::MasterCommunicationFailed,
+        throwOnError(TError(
+            NChunkClient::EErrorCode::NotEnoughAvailableNodes,
             "Not enough data nodes available to write chunk %v",
-            sessionId);
+            sessionId));
     }
 
     YT_TLOG_DEBUG("Write targets allocated")
@@ -765,6 +765,13 @@ IChunkReaderPtr CreateRemoteReader(
     optionsPerChunk->UseProxyingDataNodeService = chunkSpec.use_proxying_data_node_service();
 
     if (IsErasureChunkId(chunkId)) {
+        if (chunkSpec.striped_erasure()) {
+            THROW_ERROR_EXCEPTION(
+                EErrorCode::UnsupportedChunkFeature,
+                "Reading striped erasure chunk %v is not supported",
+                chunkId);
+        }
+
         auto erasureCodecId = FromProto<ECodec>(chunkSpec.erasure_codec());
         YT_TLOG_DEBUG("Creating erasure remote reader")
             .With("Codec", erasureCodecId);

@@ -71,8 +71,16 @@ void IComputationRunContext::MarkDeduplicated(TMessageId messageId)
 
 void TComputationStatus::Register(TRegistrar registrar)
 {
+    registrar.Parameter("observed_keys", &TThis::ObservedKeys)
+        .Default();
     registrar.Parameter("node_traverse", &TThis::NodeTraverse)
         .Default();
+    registrar.Parameter("stream_reports", &TThis::StreamReports)
+        .Default()
+        .DontSerializeDefault();
+    registrar.Parameter("inflight_history", &TThis::InflightHistory)
+        .Default()
+        .DontSerializeDefault();
     registrar.Parameter("processing_observation", &TThis::ProcessingObservation)
         .DontSerializeDefault()
         .Default();
@@ -92,9 +100,24 @@ void TComputationStatus::Register(TRegistrar registrar)
 
 void TComputationPartitionStatus::Register(TRegistrar registrar)
 {
+    registrar.Parameter("computation_status", &TThis::ComputationStatus)
+        .Default()
+        .DontSerializeDefault();
     registrar.Parameter("active_source_status", &TThis::ActiveSourceStatus)
         .Default();
+    registrar.Parameter("sink_statuses", &TThis::SinkStatuses)
+        .Default();
 }
+
+////////////////////////////////////////////////////////////////////////////////
+
+void IComputation::SetInputProgress(THashMap<TStreamId, TStreamProgressPtr> /*inputStreams*/)
+{
+    THROW_ERROR_EXCEPTION("Computation does not support the InflightWindows progress mode");
+}
+
+void IComputation::TrimInflightHistory(NTransactionClient::TTimestamp /*timestamp*/)
+{ }
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -108,15 +131,8 @@ void IComputation::TDynamicParametersBase::Register(TRegistrar /*registrar*/)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void IComputation::TDynamicPartitionSpecBase::Register(TRegistrar registrar)
-{
-    registrar.Parameter("active_source", &TThis::ActiveSource)
-        .Default();
-    registrar.Parameter("blocked_output_streams", &TThis::BlockedOutputStreams)
-        .Default();
-    registrar.Parameter("availability_group_unavailable", &TThis::AvailabilityGroupUnavailable)
-        .Default(false);
-}
+void IComputation::TDynamicPartitionSpecBase::Register(TRegistrar /*registrar*/)
+{ }
 
 ////////////////////////////////////////////////////////////////////////////////
 

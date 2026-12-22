@@ -38,7 +38,7 @@ target_link_libraries(yt-flow-examples-cpp-url_downloader PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-url_downloader-lib
   cpp-process_function-host

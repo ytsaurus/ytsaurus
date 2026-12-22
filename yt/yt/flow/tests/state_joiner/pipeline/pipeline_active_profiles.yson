@@ -1,0 +1,79 @@
+{
+    "spec" = {
+        "computations" = {
+            "reader" = {
+                "computation_class_name" = "NYT::NFlow::TSwiftPassthroughOrderedSourceComputation";
+                "output_stream_ids" = ["profiles"];
+                "source_streams" = {
+                    "queue" = {
+                        "source_class_name" = "NYT::NFlow::TQueueSource";
+                        "parameters" = {"finite" = %false;};
+                    };
+                };
+            };
+            "keeper" = {
+                "computation_class_name" = "NYT::NFlow::TProcessFunctionComputation";
+                "processing_function" = "NYT::NFlow::NStateJoinerTest::TProfileKeeperFunction";
+                "group_by_schema" = [
+                    {name = "hash"; expression = "farm_hash(profile_id)"; type = "uint64"; required = %true;};
+                    {name = "profile_id"; type = "int64"; required = %true;};
+                ];
+                "input_stream_ids" = ["profiles"];
+                "output_stream_ids" = ["activity"];
+            };
+            "joiner" = {
+                "computation_class_name" = "NYT::NFlow::TProcessFunctionComputation";
+                "processing_function" = "NYT::NFlow::NStateJoinerTest::TActiveProfileJoinerFunction";
+                "group_by_schema" = [
+                    {name = "hash"; expression = "farm_hash(profile_id)"; type = "uint64"; required = %true;};
+                    {name = "profile_id"; type = "int64"; required = %true;};
+                ];
+                "input_stream_ids" = ["activity"];
+                "output_stream_ids" = ["active_profiles"];
+                "state_joiners" = {
+                    "/profile" = {
+                        "computation_id" = "keeper";
+                        "state_name" = "/profile";
+                        "auto_preload" = %false;
+                    };
+                };
+                "sinks" = {
+                    "queue" = {
+                        "sink_class_name" = "NYT::NFlow::TSyncQueueSink";
+                        "input_stream_ids" = ["active_profiles"];
+                        "parameters" = {};
+                    };
+                };
+            };
+        };
+        "streams" = {
+            "profiles" = {
+                "schema" = [
+                    {name = "profile_id"; type = "int64"; required = %true;};
+                    {name = "display_name"; type = "string"; required = %true;};
+                    {name = "is_active"; type = "boolean"; required = %true;};
+                ];
+            };
+            "activity" = {
+                "schema" = [
+                    {name = "profile_id"; type = "int64"; required = %true;};
+                    {name = "is_active"; type = "boolean"; required = %true;};
+                ];
+            };
+            "active_profiles" = {
+                "schema" = [
+                    {name = "profile_id"; type = "int64"; required = %true;};
+                    {name = "display_name"; type = "string"; required = %true;};
+                    {name = "export_count"; type = "int64"; required = %true;};
+                ];
+            };
+        };
+    };
+    "dynamic_spec" = {
+        "computations" = {
+            "reader" = {};
+            "keeper" = {};
+            "joiner" = {};
+        };
+    };
+}

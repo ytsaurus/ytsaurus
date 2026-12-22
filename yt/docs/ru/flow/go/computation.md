@@ -31,6 +31,8 @@
 | `flow.NewRowSourceComputation(id, fn)` | `Source` | `TSwiftOrderedSourceCompanionComputation` или `TTransformOrderedSourceCompanionComputation` |
 | `flow.NewBatchSourceComputation(id, fn)` | `Source` | `TSwiftOrderedSourceCompanionComputation` или `TTransformOrderedSourceCompanionComputation` |
 
+Чтобы получать таймеры или визиты ключей, используйте `TTransformCompanionComputation`. Если в спеке `TSwiftMapCompanionComputation` заданы потоки таймеров (`timer_streams`) или визитов ключей (`key_visitor_streams`), проверка спеки завершится ошибкой. См. [типы компьютейшенов для работы с компаньонами](../../flow/concepts/companion.md#vidy-computation-ov-dlya-raboty-s-kompanonami).
+
 Для сорса `TSwiftOrderedSourceCompanionComputation` подходит только для детерминированной обработки без пользовательского стейта. Если SourceComputation использует [внутренний стейт](state.md) или недетерминированную логику, в спеке указывают `TTransformOrderedSourceCompanionComputation`: воркер материализует выход и фиксирует его вместе со стейтом и смещением источника. Ключ внутреннего стейта в таком компьютейшене — ключ партиции источника.
 
 ## Создание Computation {#computation}
@@ -150,6 +152,8 @@ pipeline.AddStreams(
 )
 ```
 
+Все выведенные колонки — optional, а Go-строки становятся YT-типом `string`. Если стриму нужны обязательные колонки — например, спека портирована с C++ и колонка группировки объявлена с `required = %true`, — зарегистрируйте стрим через `flow.NewStream` с явной схемой либо опишите схему прямо в `pipeline.yson`, не регистрируя стрим в Go. Иначе деплой завершится ошибкой вида `Column "..." has inconsistent types in original and group-by schemas`: выведенная optional-колонка конфликтует со схемой группировки.
+
 В обработчике вход декодируется в структуру, а выход создаётся и кодируется без прямой работы с `Payload` и `MessageBuilder`:
 
 ```go
@@ -199,7 +203,7 @@ func (*x2Mapper) OnMessage(
 | `flow.RowTimerFunction` | `OnTimer(ctx, rt, timer, out)` | `flow.Timer` |
 | `flow.RowVisitFunction` | `OnVisit(ctx, rt, visit, out)` | `flow.Visit` |
 
-Так в Go выражается опциональность обработчика: компьютейшен объявляет только те методы, которые ему нужны. Воркер доставляет таймеры и визиты согласно спеке компьютейшена, а Go SDK пропускает те, для которых соответствующий обработчик не реализован. Пользовательские структуры реализуют эти интерфейсы указателем, чтобы не копировать значение при вызове методов; проверка `var _ flow.RowFunction = (*myFunction)(nil)` фиксирует контракт во время компиляции.
+Так в Go выражается опциональность обработчика: компьютейшен объявляет только те методы, которые ему нужны. Для `TTransformCompanionComputation` воркер доставляет таймеры и визиты согласно спеке компьютейшена, а Go SDK пропускает те, для которых соответствующий обработчик не реализован. Пользовательские структуры реализуют эти интерфейсы указателем, чтобы не копировать значение при вызове методов; проверка `var _ flow.RowFunction = (*myFunction)(nil)` фиксирует контракт во время компиляции.
 
 ```go
 type urlDownloadFunction struct{}
@@ -237,7 +241,7 @@ func (*urlDownloadFunction) OnTimer(
 
 ### BatchFunction {#batch-function}
 
-`flow.BatchFunction` получает весь батч сообщений, пришедших от [воркера](../../flow/concepts/glossary.md#worker), одним вызовом метода `OnMessages`. Таймеры и визиты обрабатываются интерфейсами `flow.BatchTimerFunction` (`OnTimers`) и `flow.BatchVisitFunction` (`OnVisits`).
+`flow.BatchFunction` получает весь батч сообщений, пришедших от [воркера](../../flow/concepts/glossary.md#worker), одним вызовом метода `OnMessages`. В `TTransformCompanionComputation` для обработки таймеров и визитов используйте интерфейсы `flow.BatchTimerFunction` (`OnTimers`) и `flow.BatchVisitFunction` (`OnVisits`).
 
 Батч соответствует одному запросу воркера и может содержать сообщения с разными [ключами](../../flow/concepts/glossary.md#key); группировка по ключам при необходимости выполняется в пользовательском коде (см. [Companion](../../flow/concepts/companion.md#schema)).
 
@@ -356,12 +360,14 @@ close(results)
 | Метод | Описание |
 | --- | --- |
 | `rt.MessageBuilder(streamID)` | Создать `MessageBuilder` для указанного output-[стрима](../../flow/concepts/glossary.md#stream-and-computation) |
+| `rt.GetResource(alias)` | [Ресурс компаньона](#companion-resources) по псевдониму или идентификатору |
 | `rt.Parameters()` | Параметры компьютейшена из статической спеки |
 | `rt.DynamicParameters()` | Параметры компьютейшена из динамической спеки |
 | `rt.KeySchema()` | Схема [ключа](../../flow/concepts/glossary.md#key), по которому сгруппирован батч |
 | `rt.StreamSpecs()` | Стримы компьютейшена и их схемы |
 | `rt.MinWatermark()` | Минимальный [вотермарк](../../flow/concepts/glossary.md#timestamps-and-watermarks) по всем входным стримам |
 | `rt.Watermark(streamID)` | [Вотермарк](../../flow/concepts/glossary.md#timestamps-and-watermarks) конкретного стрима |
+| `rt.SystemWatermark(streamID)` | [Системный вотермарк](../../flow/concepts/watermarks.md#systemwatermark) конкретного стрима |
 | `rt.InternalState(name)` | Холдер внутреннего [стейта](../../flow/concepts/glossary.md#state) |
 | `rt.ExternalState(name)` | Холдер внешнего стейта, которым владеет компьютейшен |
 | `rt.JoinedExternalState(name)` | Холдер присоединённого внешнего стейта (только на чтение) |
@@ -415,9 +421,12 @@ minWatermark := rt.MinWatermark()
 
 // Вотермарк конкретного стрима
 watermark, ok := rt.Watermark("stream_id")
+
+// Системный вотермарк конкретного стрима
+systemWatermark, ok := rt.SystemWatermark("stream_id")
 ```
 
-`rt.Watermark` возвращает вторым значением признак того, что запрос сообщил вотермарк этого стрима. `rt.MinWatermark()` равен нулю, если запрос не сообщил ни одного вотермарка: событийное время ещё не сдвинулось.
+`rt.Watermark` и `rt.SystemWatermark` возвращают вторым значением признак того, что запрос сообщил вотермарки этого стрима. `rt.MinWatermark()` — минимум по входным стримам из спеки компьютейшена, как в C++: вотермарки таймерных стримов не учитываются, входной стрим без вотермарка в запросе считается нулём, а компьютейшен без входных стримов получает `math.MaxUint64`.
 
 ## OutputCollector {#output-collector}
 
@@ -527,14 +536,34 @@ out.AddMessage(keyedMessage, flow.AddMessageOptions{
 };
 ```
 
-Параметр `resource_class_name` указывает на класс ресурса, который будет осуществлять запуск компаньона.
-В случае Go-компаньона `resource_class_name` всегда должен быть `NYT::NFlow::NCompanion::TCompanionManager`.
+Задайте `parameters.process_batch_timeout`, чтобы настроить [таймаут батча](../concepts/companion.md#timeouts) независимо от таймаута служебных запросов `parameters.timeout`.
+
+Для запуска Go-компаньона укажите в поле `resource_class_name` менеджера значение `NYT::NFlow::NCompanion::TCompanionManager`.
 
 Процесс компаньона описывается параметром `entrypoint` (`executable`, `args`, `env`); воркер сам запускает компаньон и следит за его жизненным циклом. При [запуске пайплайна с хоста](getting-started.md#launch) через `pipeline.Run()` заполнять `entrypoint` вручную не нужно: Go-бинарь сам прописывает `entrypoint = {"executable" = "./go_companion"}`, а `flow_server` доставляет бинарь в джобу под этим именем.
 
 Параметр `companion_process_count` Go-компаньоном принимается и валидируется, но ничего не задаёт: пре-форк нужен Python из-за GIL, а Go-компаньон обслуживает запросы конкурентно горутинами. Подробнее — [Параллелизм компаньона](getting-started.md#companion-process-count).
 
 Подробнее про спеку в разделе [Spec, DynamicSpec и Config](../../flow/concepts/spec.md).
+
+## Ресурсы компаньона {#companion-resources}
+
+Если нескольким джобам нужен один словарь или пул соединений, разместите его в процессе Go-компаньона. Экземпляр общий для джобов процесса, поэтому он должен поддерживать одновременные обращения из разных горутин.
+
+1. Реализуйте `flow.Resource` с методом `Load(context.Context, *flow.ResourceContext) error`. В `ResourceContext` доступны идентификатор ресурса `ResourceID`, статические и динамические параметры (`Parameters` и `DynamicParameters`) и зависимости по локальным псевдонимам (`Dependencies`).
+1. До вызова `pipeline.Run()` зарегистрируйте тип: `flow.AddResource[Dictionary](pipeline)`. SDK создаёт экземпляры через `new(Dictionary)`. Имя реализации состоит из пути пакета и имени типа, например `main.Dictionary`. Чтобы задать имя и фабрику явно, вызовите `pipeline.AddResource("Dictionary", func() flow.Resource { return &Dictionary{} })`. Фабрика должна при каждом вызове возвращать новый экземпляр. Предыдущий экземпляр может ещё использоваться в батче, и SDK вызовет для него `Unload` отдельно.
+1. [Подключите ресурс в спецификации](../concepts/companion.md#companion-resources). В `parameters.companion_resource_class` укажите зарегистрированное имя. Go-компаньон запускается только на воркере. В `required_resource_ids` каждого компьютейшена задайте `worker = %true` и `controller = %false` для Go-ресурса, его менеджера и всех ресурсов, которые прямо или косвенно зависят от них. Флаги в `dependencies` не ограничивают загрузку на контроллере.
+1. В обработчике получите ресурс по псевдониму из `required_resource_ids`, например `dict, err := flow.UseResource[*Dictionary](rt, "dict")`. Если псевдонима нет, используйте идентификатор ресурса. Проверяйте ошибку: тип может не совпасть, а для недоступного ресурса SDK возвращает ошибку, которую можно проверить через `errors.Is(err, flow.ErrResourceNotAvailable)`. Запрашивайте ресурс заново для каждого батча.
+
+В `ResourceContext` поле `IncarnationID` идентифицирует прокси ресурса на воркере. Поле `IncarnationGeneration` задаёт порядок инкарнаций этого ресурса в менеджере ресурсов воркера. После восстановления у нового объекта в компаньоне могут быть те же значения.
+
+Если воркер передал целевую ревизию, в `TargetRevision` доступны её идентификатор `RevisionID` и необязательная спецификация `Spec` типа `yson.RawValue`. Если ревизии нет, `TargetRevision` равна `nil`. При подготовке ревизии воркер может изменить спецификацию. Если ресурс использует ревизии, примените ревизию до успешного возврата из `Load` или `Reconfigure`.
+
+Чтобы обновлять динамические параметры или ревизию на месте, реализуйте `Reconfigure(context.Context, *flow.ResourceContext) error`. Без этого метода объект при таком обновлении остаётся прежним. Если меняется ссылка на зависимость, SDK создаёт новый экземпляр зависимого ресурса и вызывает `Load`. Уже запущенные батчи могут обращаться к объекту во время `Reconfigure`: синхронизируйте доступ к изменяемым данным.
+
+Для освобождения внешних ресурсов реализуйте `Unload()`. SDK вызывает его после освобождения последней ссылки на выведенный из обращения экземпляр, а также при ошибке `Load`. Учитывайте, что инициализация могла завершиться частично.
+
+См. [пример с цепочкой зависимостей]({{source-root}}/yt/yt/flow/tests/companion/resource/go/pipeline/main.go) и [его спецификацию]({{source-root}}/yt/yt/flow/tests/companion/resource/go/pipeline/pipeline.yson). В тестах компьютейшена передайте готовые экземпляры по псевдонимам в `flowtest.Options.Resources`.
 
 ## См. также
 

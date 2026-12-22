@@ -20,6 +20,8 @@ IF (NOT OPENSOURCE)
     RECURSE(
         all_states
         jvm_options
+        resource/go
+        resource/go/pipeline
         retries
         types/go
         types/go/pipeline

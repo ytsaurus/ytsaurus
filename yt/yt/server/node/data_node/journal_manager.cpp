@@ -682,7 +682,7 @@ private:
     TAtomicPtr<TMultiplexedChangelogConfig> Config_;
 
     //! Protects a section of members.
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, SpinLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, SpinLock_);
 
     //! The current multiplexed changelog.
     IChangelogPtr MultiplexedChangelog_;
@@ -811,6 +811,7 @@ private:
             id,
             GetMultiplexedChangelogPath(id),
             /*meta*/ {},
+            TWorkloadDescriptor(EWorkloadCategory::SystemTabletLogging),
             config))
             .ValueOrThrow();
 
@@ -966,13 +967,11 @@ public:
         MultiplexedChangelogDispatcher_ = CreateFileChangelogDispatcher(
             Location_->GetIOEngine(),
             journalIndexMemoryTracker,
-            config->MultiplexedChangelog,
             "MFlush:" + Location_->GetId(),
             Location_->GetProfiler().WithPrefix("/multiplexed_changelogs"));
         SplitChangelogDispatcher_ = CreateFileChangelogDispatcher(
             Location_->GetIOEngine(),
             journalIndexMemoryTracker,
-            config->MultiplexedChangelog,
             "SFlush:" + Location_->GetId(),
             Location_->GetProfiler().WithPrefix("/split_changelogs"));
 
@@ -1005,9 +1004,6 @@ public:
 
     void Reconfigure(TJournalManagerConfigPtr config) override
     {
-        MultiplexedChangelogDispatcher_->Reconfigure(config->MultiplexedChangelog);
-        SplitChangelogDispatcher_->Reconfigure(config->MultiplexedChangelog);
-
         MultiplexedWriter_->Reconfigure(config->MultiplexedChangelog);
 
         Config_.Store(std::move(config));
@@ -1141,7 +1137,7 @@ private:
     IFileChangelogPtr DoCreateChangelog(
         TChunkId chunkId,
         bool enableMultiplexing,
-        const TWorkloadDescriptor& /*workloadDescriptor*/)
+        const TWorkloadDescriptor& workloadDescriptor)
     {
         IFileChangelogPtr changelog;
 
@@ -1155,6 +1151,7 @@ private:
                 /*id*/ -1,
                 fileName,
                 /*meta*/ {},
+                workloadDescriptor,
                 GetSplitChangelogConfig(enableMultiplexing)))
                 .ValueOrThrow();
         }

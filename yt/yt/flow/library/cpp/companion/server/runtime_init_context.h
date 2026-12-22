@@ -23,10 +23,11 @@ public:
         NYTree::IMapNodePtr parametersNode,
         NYTree::TYsonStructPtr parametersObject = {},
         THashMap<TResourceId, IResourcePtr> resources = {},
-        std::string prefix = {},
+        TStateName prefix = {},
         NProfiling::TProfiler profiler = {},
         TCompanionServerContextPtr serverContext = {},
-        TComputationId computationId = {});
+        TComputationId computationId = {},
+        std::optional<TPartitionId> partitionId = {});
 
     TFuture<IMutableStateKeyProviderPtr> CreateMutableStateKeyProvider(
         std::function<IStateHolderPtr()> ctor) const override;
@@ -37,7 +38,7 @@ public:
     IInitContextPtr AsKey(TKey key) const override;
 
     IRuntimeInitContextPtr WithPrefix(TStringBuf prefix) const override;
-    const std::string& GetPrefix() const override;
+    const TStateName& GetPrefix() const override;
 
     NYTree::IMapNodePtr GetParametersNode() const override;
     NYTree::TYsonStructPtr GetParametersObject() const override;
@@ -46,6 +47,7 @@ public:
 
     //! Profiler for the hosted computation.
     NProfiling::TProfiler GetProfiler() const override;
+    IComputationTracerPtr GetComputationTracer() const override;
 
     //! The companion process' shared HTTP clients from #TCompanionServerContext, running
     //! on its HTTP poller; throw when the context was built without one.
@@ -55,12 +57,12 @@ public:
     //! The id of the computation this companion hosts, as carried by the request.
     TComputationId GetComputationId() const override;
 
-    //! Throws because the wire protocol does not identify a partition.
+    //! The partition carried by the job info; throws when the job info carries none.
     TPartitionId GetPartitionId() const override;
 
 protected:
-    IExternalStateManagerPtr GetExternalStateManagerOrThrow(const std::string& name) const override;
-    IExternalStateJoinerPtr GetExternalStateJoinerOrThrow(const std::string& name) const override;
+    IExternalStateManagerPtr GetExternalStateManagerOrThrow(const TStateName& name) const override;
+    IExternalStateJoinerPtr GetExternalStateJoinerOrThrow(const TStateName& name) const override;
 
 private:
     const TCompanionStateStorePtr StateStore_;
@@ -69,12 +71,13 @@ private:
     const NYTree::TYsonStructPtr ParametersObject_;
     //! Companion resources keyed by required-resource alias.
     const THashMap<TResourceId, IResourcePtr> Resources_;
-    const std::string Prefix_;
+    const TStateName Prefix_;
     const NProfiling::TProfiler Profiler_;
     //! Process-wide facilities of the hosting companion; null only when a test
     //! constructs the context directly.
     const TCompanionServerContextPtr ServerContext_;
     const TComputationId ComputationId_;
+    const std::optional<TPartitionId> PartitionId_;
 };
 
 DEFINE_REFCOUNTED_TYPE(TCompanionRuntimeInitContext);

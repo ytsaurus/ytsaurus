@@ -19,16 +19,27 @@ def start(yt_cluster_factory, args, work_dir=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--cluster-names", type=_split, required=True, help="list of YT cluster names")
 
-    parser.add_argument("--cluster-config-patches", action=cli_helpers.ParseStructuredArgument, default=None,
-                        help="config patch for YT cluster in yson format {id={name=value;...};}")
-    parser.add_argument("--config-patch", action=cli_helpers.ParseStructuredArguments,
-                        help="the patches in yson format {name=value;...} which will be applied to all of clusters", dest="config_patches", required=False)
+    parser.add_argument(
+        "--cluster-config-patches",
+        action=cli_helpers.ParseStructuredArgument,
+        default=None,
+        help="config patch for YT cluster in yson format {id={name=value;...};}",
+    )
+    parser.add_argument(
+        "--config-patch",
+        action=cli_helpers.ParseStructuredArguments,
+        help="the patches in yson format {name=value;...} which will be applied to all of clusters",
+        dest="config_patches",
+        required=False,
+    )
 
-    parser.add_argument("--cleanup-working-directory", action="store_true", default=False,
-                        help="clean working directory before recipe start")
+    parser.add_argument(
+        "--cleanup-working-directory",
+        action="store_true",
+        default=False,
+        help="clean working directory before recipe start",
+    )
     parser.add_argument("--package-dir", help="where to take YT binaries from", default="yt/packages/latest")
-    parser.add_argument("--with-query-tracker", action="store_true", default=False,
-                        help="run recipe with query tracker")
 
     parsed_args, _ = parser.parse_known_args(args)
 
@@ -42,17 +53,27 @@ def start(yt_cluster_factory, args, work_dir=None):
         config_patches=parsed_args.config_patches,
         cluster_config_patches=parsed_args.cluster_config_patches,
         work_dir=work_dir,
-        with_query_tracker=parsed_args.with_query_tracker,
     )
     dump_yt_instances(instances)
 
     cluster_list = [instances[x] for x in parsed_args.cluster_names]
     dump_yt_clusters(cluster_list)
 
+    if start_group_components := getattr(cluster_list[0], "start_group_components", None):
+        for key, value in start_group_components(cluster_list).items():
+            recipe.set_env(key, value)
+
     # Set YT specific variables.
     for cluster in cluster_list:
         recipe.set_env("YT_PROXY_%s" % cluster.yt_id.upper(), cluster.get_proxy_address())
     recipe.set_env("YT_PROXY", cluster_list[0].get_proxy_address())
+    for index, cluster in enumerate(cluster_list):
+        # Clusters from other factories lack the attribute.
+        job_log_viewer_url = getattr(cluster, "job_log_viewer_url", None)
+        if job_log_viewer_url is not None:
+            recipe.set_env("YT_JOB_LOG_VIEWER_URL_%s" % cluster.yt_id.upper(), job_log_viewer_url)
+            if index == 0:
+                recipe.set_env("YT_JOB_LOG_VIEWER_URL", job_log_viewer_url)
     recipe.set_env("YT_USER", "root")  # TODO(nadya73): check if it is needed, remove it?
     recipe.set_env("YT_TOKEN", "yt_token")  # TODO(nadya73): check if it is needed, remove it?
     if "YT_PROXY_URL_ALIASING_CONFIG" in os.environ:  # TODO(nadya73): to check what is it?
@@ -64,8 +85,12 @@ def start(yt_cluster_factory, args, work_dir=None):
 def stop(args):
     """recipe entry point (stop services)."""
     parser = argparse.ArgumentParser()
-    parser.add_argument("--remove-runtime-data", action="store_true", default=False,
-                        help="remove chunk stores and changelogs of stopped clusters")
+    parser.add_argument(
+        "--remove-runtime-data",
+        action="store_true",
+        default=False,
+        help="remove chunk stores and changelogs of stopped clusters",
+    )
     parsed_args, _ = parser.parse_known_args(args)
 
     instances = get_yt_instances()

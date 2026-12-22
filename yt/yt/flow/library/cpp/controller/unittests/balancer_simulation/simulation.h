@@ -74,6 +74,7 @@ struct TScenario
     double PlanningHorizonSeconds = 0.;
     double ZeroQueueLatencySeconds = 0.;
     double RebalanceTargetDeviation = 0.;
+    std::optional<TDuration> PreloadingTimeout; // the spec default when unset
 
     EUnusedResourceStatus UnusedResourceStatus = EUnusedResourceStatus::Live;
 
@@ -150,7 +151,7 @@ private:
     static constexpr int TenMinuteWindow = 1;
 
     //! Resource queue of one computation on one worker, tracked the way
-    //! TResourceStatus in common/resource_status.cpp tracks it.
+    //! TResourceQueueStatistics in common/resource_queue_statistics.cpp tracks it.
     struct TQueueStats
     {
         double Queue = 0.;

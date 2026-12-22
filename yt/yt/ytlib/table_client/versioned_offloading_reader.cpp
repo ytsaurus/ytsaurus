@@ -54,7 +54,7 @@ public:
     {
         YT_VERIFY(readOptions.MaxRowsPerRead > 0);
 
-        if (!ReadyEvent_.IsSet() || !ReadyEvent_.GetOrCrash().IsOK()) {
+        if (!ReadyEvent_.IsSetOK()) {
             return CreateEmptyVersionedRowBatch();
         }
 

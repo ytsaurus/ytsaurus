@@ -1,13 +1,18 @@
 #include "helpers.h"
 
+#include "config.h"
 #include "coordinator.h"
 #include "private.h"
+
+#include <yt/yt/client/driver/command_memory_estimate.h>
+#include <yt/yt/client/driver/driver.h>
 
 #include <yt/yt/core/http/http.h>
 #include <yt/yt/core/http/helpers.h>
 
 #include <yt/yt/core/ytree/ephemeral_node_factory.h>
 #include <yt/yt/core/ytree/fluent.h>
+#include <yt/yt/core/ytree/ypath_client.h>
 
 #include <yt/yt/core/misc/proc.h>
 
@@ -244,6 +249,29 @@ NYTree::IMapNodePtr HideSecretParameters(const std::string& commandName, NYTree:
     return parameters;
 }
 
+INodePtr HideCsrfSecret(const INodePtr& config)
+{
+    auto result = config;
+    for (const TYPath cookiePath : {
+        "/auth/blackbox_cookie_authenticator",
+        "/auth/cookie_authenticator",
+        "/tvm_only_auth/blackbox_cookie_authenticator",
+        "/tvm_only_auth/cookie_authenticator",
+    })
+    {
+        auto secretPath = cookiePath + "/csrf_secret";
+        auto filePath = FindNodeByYPathNoThrow(config, cookiePath + "/csrf_secret_path");
+        if (!filePath || filePath->GetType() != ENodeType::String || !FindNodeByYPathNoThrow(config, secretPath)) {
+            continue;
+        }
+        if (result == config) {
+            result = CloneNode(config);
+        }
+        RemoveNodeByYPath(result, secretPath);
+    }
+    return result;
+}
+
 std::optional<TPythonWrapperVersion> DetectPythonWrapper(TStringBuf userAgent)
 {
     static const re2::RE2 PythonWrapperPattern{"Python wrapper (\\d+).(\\d+).(\\d+)"};
@@ -386,6 +414,26 @@ void RedirectToDataProxy(const IRequestPtr& request, const IResponseWriterPtr& r
         response->GetHeaders()->Set("Retry-After", "60");
         ReplyError(response, TError("There are no data proxies available"));
     }
+}
+
+i64 ResolveHeavyRequestMemoryReservation(
+    const NDriver::TCommandDescriptor& descriptor,
+    const IMapNodePtr& parameters,
+    const NDriver::TDriverConfigPtr& driverConfig,
+    const THeavyRequestMemoryReservationConfigPtr& config)
+{
+    if (!descriptor.Heavy) {
+        return 0;
+    }
+
+    if (auto it = config->Commands.find(descriptor.CommandName);
+        it != config->Commands.end() && it->second->Reservation)
+    {
+        return *it->second->Reservation;
+    }
+
+    auto estimate = NDriver::EstimateHeavyCommandMemoryUsage(descriptor.CommandName, driverConfig, parameters);
+    return estimate.value_or(config->DefaultReservation) + config->Overhead;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

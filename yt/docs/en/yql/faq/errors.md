@@ -152,3 +152,11 @@ To fix the error:
 - Some aggregate functions (for example, `AGG_LIST`) inherently remove optionality from their elements. Even if the original column was of the `Optional<Yson>` type, `AGG_LIST` will result in the `List<Yson>` type that can't be written. In this case, convert the column type into any other type before executing `AGG_LIST`.
 - You can also disable the `PRAGMA yt.UseNativeYtTypes` pragma. Please note that if you disable the pragma, you will lose the benefits of strong typing, since native types will be represented as strings.
 
+## (Error 11: Resource temporarily unavailable): can not read from socket input stream {#socket-read-error}
+
+The attempt to read data from the socket failed. One possible cause is that the rate of read requests to the {{product-name}} master server exceeds the user's limit. This limit applies to all operations running under the same user account.
+
+If the error persists, check how often your queries list tables in the same Cypress directory. For example, calls to [`RANGE`, `LIKE`, or `FILTER`](../syntax/select/concat.md) inside [`EVALUATE FOR`](../syntax/action.md#evaluate-for) can list the directory on every iteration.
+
+* If the set of tables is the same on every iteration, move the `SELECT` statement outside the loop. Assign its result to a [named expression](../syntax/expressions.md#named-nodes).
+* If the set varies, use [`FOLDER`](../syntax/select/folder.md) once to list the paths. Keep nodes with `Type == "table"`, filter the paths for each iteration, and pass them to [`EACH`](../syntax/select/concat.md).

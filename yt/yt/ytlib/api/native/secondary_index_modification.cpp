@@ -60,6 +60,7 @@ public:
     TSecondaryIndexModifier(
         std::function<TLookupSignature> lookuper,
         NTabletClient::TTableMountInfoPtr tableMountInfo,
+        std::vector<TIndexInfo> indexInfos,
         std::vector<NTabletClient::TTableMountInfoPtr> indexTableMountInfos,
         TRange<TUnversionedSubmittedRow> mergedModifications,
         NQueryClient::IColumnEvaluatorCachePtr columnEvaluatorCache,
@@ -79,6 +80,7 @@ private:
 
     const std::function<TLookupSignature> Lookuper_;
     const NTabletClient::TTableMountInfoPtr TableMountInfo_;
+    const std::vector<TIndexInfo> IndexInfos_;
     const std::vector<NTabletClient::TTableMountInfoPtr> IndexTableMountInfos_;
     const TNameTablePtr NameTable_;
     const TRange<TUnversionedSubmittedRow> MergedModifications_;
@@ -116,6 +118,10 @@ private:
         TTableSchemaPtr indexSchema,
         std::optional<int> predicatePosition,
         std::optional<TUnversionedValue> empty) const;
+
+    TFuture<TSharedRange<TRowModification>> ProduceProjectionModifications(
+        TNameTableToSchemaIdMapping indexIdMapping,
+        TTableSchemaPtr indexSchema) const;
 
     TFuture<TSharedRange<TRowModification>> ProduceUnfoldingModifications(
         TNameTableToSchemaIdMapping indexIdMapping,
@@ -157,12 +163,14 @@ DEFINE_REFCOUNTED_TYPE(TSecondaryIndexModifier)
 TSecondaryIndexModifier::TSecondaryIndexModifier(
     std::function<TLookupSignature> lookuper,
     TTableMountInfoPtr tableMountInfo,
+    std::vector<TIndexInfo> indexInfos,
     std::vector<TTableMountInfoPtr> indexTableMountInfos,
     TRange<TUnversionedSubmittedRow> mergedModifications,
     IColumnEvaluatorCachePtr columnEvaluatorCache,
     TLogger logger)
     : Lookuper_(std::move(lookuper))
     , TableMountInfo_(std::move(tableMountInfo))
+    , IndexInfos_(std::move(indexInfos))
     , IndexTableMountInfos_(std::move(indexTableMountInfos))
     , NameTable_(TNameTable::FromSchema(*TableMountInfo_->Schemas[ETableSchemaKind::Primary]))
     , MergedModifications_(std::move(mergedModifications))
@@ -170,12 +178,12 @@ TSecondaryIndexModifier::TSecondaryIndexModifier(
     , RowBuffer_(New<TRowBuffer>(TSecondaryIndexModificationsBufferTag{}))
     , Logger(std::move(logger))
 {
-    YT_VERIFY(TableMountInfo_->Indices.size() == IndexTableMountInfos_.size());
+    YT_VERIFY(IndexInfos_.size() == IndexTableMountInfos_.size());
 
     YT_TLOG_DEBUG("Building secondary index modifications")
         .With("TablePath", TableMountInfo_->Path)
         .With("Indices", MakeFormattableView(
-            TableMountInfo_->Indices,
+            IndexInfos_,
             [] (auto* builder, const auto& indexInfo) {
                 builder->AppendFormat("(%v: %Qlv)", indexInfo.IndexObjectId, indexInfo.Kind);
             }));
@@ -196,7 +204,7 @@ TSecondaryIndexModifier::TSecondaryIndexModifier(
     IndexDescriptors_.resize(IndexTableMountInfos_.size());
     THashSet<TStringBuf> accountedEvalutedIndexColumns;
     for (int index = 0; index < std::ssize(IndexTableMountInfos_); ++index) {
-        const auto& indexMeta = TableMountInfo_->Indices[index];
+        const auto& indexMeta = IndexInfos_[index];
         const auto& indexTableMountInfo = IndexTableMountInfos_[index];
         const auto& indexSchema = *indexTableMountInfo->Schemas[ETableSchemaKind::Primary];
 
@@ -272,6 +280,34 @@ TSecondaryIndexModifier::TSecondaryIndexModifier(
 
     for (const auto& column : evaluatedExpressionsColumns) {
         tableColumnIds.push_back(NameTable_->GetId(column));
+    }
+
+    bool hasProjection = false;
+    THashSet<int> projectionAggregateColumnIds;
+    for (const auto& descriptor : IndexDescriptors_) {
+        if (descriptor.Kind != ESecondaryIndexKind::Projection) {
+            continue;
+        }
+
+        hasProjection = true;
+        projectionAggregateColumnIds.insert(
+            descriptor.AggregateColumnPositions.begin(),
+            descriptor.AggregateColumnPositions.end());
+    }
+
+    if (hasProjection) {
+        for (const auto& modification : MergedModifications_) {
+            THROW_ERROR_EXCEPTION_IF(modification.Command == EWireProtocolCommand::DeleteRow,
+                "Cannot delete rows from a table with projection index");
+
+            for (const auto& value : modification.Row) {
+                if (projectionAggregateColumnIds.contains(value.Id)) {
+                    THROW_ERROR_EXCEPTION_IF(None(value.Flags & EValueFlags::Aggregate),
+                        "Projection index column %Qv accepts only aggregate deltas",
+                        NameTable_->GetName(value.Id));
+                }
+            }
+        }
     }
 
     InitializeMapping(std::move(tableColumnIds));
@@ -499,6 +535,11 @@ TFuture<TSharedRange<TRowModification>> TSecondaryIndexModifier::ProduceModifica
                 IndexDescriptors_[index].PredicatePosition,
                 std::move(emptyValue));
 
+        case ESecondaryIndexKind::Projection:
+            return ProduceProjectionModifications(
+                std::move(indexIdMapping),
+                std::move(indexSchema));
+
         case ESecondaryIndexKind::Unfolding:
             return ProduceUnfoldingModifications(
                 std::move(indexIdMapping),
@@ -562,6 +603,53 @@ TFuture<TSharedRange<TRowModification>> TSecondaryIndexModifier::ProduceFullSync
     }
 
     return MakeFuture(MakeSharedRange(std::move(secondaryModifications), RowBuffer_, LookedUpRows_));
+}
+
+TFuture<TSharedRange<TRowModification>> TSecondaryIndexModifier::ProduceProjectionModifications(
+    TNameTableToSchemaIdMapping indexIdMapping,
+    TTableSchemaPtr indexSchema) const
+{
+    std::vector<TRowModification> secondaryModifications;
+
+    int columnCount = std::ssize(PositionToIdMapping_);
+    auto evaluator = ColumnEvaluatorCache_->Find(ResultingSchema_);
+
+    for (const auto& modification : MergedModifications_) {
+        auto deltaRow = RowBuffer_->AllocateUnversioned(columnCount);
+        for (int position = 0; position < columnCount; ++position) {
+            deltaRow[position] = MakeUnversionedNullValue(PositionToIdMapping_[position]);
+        }
+        for (const auto& value : modification.Row) {
+            if (auto position = ResultingRowMapping_[value.Id]; position >= 0) {
+                deltaRow[position] = RowBuffer_->CaptureValue(value);
+            }
+        }
+        for (int position = FirstEvaluatedColumnPosition_; position < columnCount; ++position) {
+            evaluator->EvaluateKey(deltaRow, RowBuffer_, position, /*preserveColumnId*/ true);
+        }
+
+        auto rowToWrite = RowBuffer_->CaptureAndPermuteRow(
+            deltaRow,
+            *indexSchema,
+            indexSchema->GetKeyColumnCount(),
+            indexIdMapping,
+            /*validateDuplicateAndRequiredValueColumns*/ false,
+            /*preserveIds*/ true);
+
+        int outputPosition = indexSchema->GetKeyColumnCount();
+        for (int position = outputPosition; position < static_cast<int>(rowToWrite.GetCount()); ++position) {
+            if (rowToWrite[position].Type != EValueType::Null) {
+                rowToWrite[outputPosition++] = rowToWrite[position];
+            }
+        }
+        rowToWrite.SetCount(outputPosition);
+
+        if (outputPosition > indexSchema->GetKeyColumnCount()) {
+            secondaryModifications.push_back(NRowModifications::TWriteRow(rowToWrite));
+        }
+    }
+
+    return MakeFuture(MakeSharedRange(std::move(secondaryModifications), RowBuffer_));
 }
 
 TFuture<TSharedRange<TRowModification>> TSecondaryIndexModifier::ProduceUnfoldingModifications(
@@ -879,6 +967,7 @@ std::function<TLookupSignature> MakeLookuper(ITransactionPtr transaction)
 ISecondaryIndexModifierPtr CreateSecondaryIndexModifier(
     ITransactionPtr transaction,
     NTabletClient::TTableMountInfoPtr tableMountInfo,
+    std::vector<TIndexInfo> indexInfos,
     std::vector<NTabletClient::TTableMountInfoPtr> indexMountInfos,
     TRange<TUnversionedSubmittedRow> mergedModifications,
     NQueryClient::IColumnEvaluatorCachePtr columnEvaluatorCache,
@@ -887,6 +976,7 @@ ISecondaryIndexModifierPtr CreateSecondaryIndexModifier(
     return New<TSecondaryIndexModifier>(
         MakeLookuper(std::move(transaction)),
         std::move(tableMountInfo),
+        std::move(indexInfos),
         std::move(indexMountInfos),
         std::move(mergedModifications),
         std::move(columnEvaluatorCache),
@@ -898,12 +988,14 @@ ISecondaryIndexModifierPtr CreateSecondaryIndexModifier(
 ISecondaryIndexModifierPtr CreateSecondaryIndexModifier(
     std::function<TLookupSignature> lookuper,
     NTabletClient::TTableMountInfoPtr tableMountInfo,
+    std::vector<TIndexInfo> indexInfos,
     std::vector<NTabletClient::TTableMountInfoPtr> indexMountInfos,
     TRange<TUnversionedSubmittedRow> mergedModifications)
 {
     return New<TSecondaryIndexModifier>(
         std::move(lookuper),
         std::move(tableMountInfo),
+        std::move(indexInfos),
         std::move(indexMountInfos),
         std::move(mergedModifications),
         CreateColumnEvaluatorCache(New<TColumnEvaluatorCacheConfig>()),

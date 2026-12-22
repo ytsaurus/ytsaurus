@@ -21,7 +21,7 @@ target_link_libraries(id_to_path_updater PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   cpp-roren-interface
   cpp-roren-yt
   id_to_path_mapping-id_to_path_updater-lib

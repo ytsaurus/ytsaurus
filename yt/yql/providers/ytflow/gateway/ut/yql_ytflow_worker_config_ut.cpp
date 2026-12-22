@@ -63,7 +63,7 @@ void SetConfigSetting(
         NCommon::ALL_CLUSTERS,
         name,
         value,
-        NCommon::TSettingDispatcher::EStage::STATIC,
+        NCommon::ISettingDispatcher::EStage::STATIC,
         [&] (const TString& message, bool) {
             error = message;
             return false;
@@ -96,6 +96,28 @@ TEST(TWorkerConfigBalancerInvariant, AbsentMeansCpuAwareByDefault)
     AssertBalancerType({}, NYT::NFlow::EJobBalancerType::CpuAware);
 }
 
+TEST(TWorkerConfigTest, DynamicComputationConfig)
+{
+    auto pipelineSpec = NYT::New<NYT::NFlow::TPipelineSpec>();
+    pipelineSpec->Computations.emplace(
+        NYT::NFlow::TComputationId("map"),
+        NYT::New<NYT::NFlow::TComputationSpec>());
+    pipelineSpec->Computations.emplace(
+        NYT::NFlow::TComputationId("reduce"),
+        NYT::New<NYT::NFlow::TComputationSpec>());
+
+    auto computations = SerializeDynamicComputationConfig(
+        R"({batch_duration="100ms";empty_batch_backoff="25ms"})",
+        pipelineSpec);
+
+    ASSERT_EQ(2u, computations.Size());
+    for (const auto& computationName : {"map", "reduce"}) {
+        const auto& computation = computations[computationName];
+        EXPECT_EQ("100ms", computation["batch_duration"].AsString());
+        EXPECT_EQ("25ms", computation["empty_batch_backoff"].AsString());
+    }
+}
+
 TEST(TPreviousOperationDiscoveryTest, MatchesCanonicalPipelineIdentity)
 {
     auto config = MakeIntrusive<TYtflowConfiguration>();
@@ -117,6 +139,7 @@ TEST(TPreviousOperationDiscoveryTest, MatchesCanonicalPipelineIdentity)
 
     ASSERT_EQ("//prefix/pipelines/test", description["yql_pipeline_path"].AsString());
     ASSERT_EQ("control-real-name", description["yql_pipeline_cluster"].AsString());
+    EXPECT_FALSE(description.HasKey("yql_pipeline_url"));
 
     auto descriptionMap = ConvertDescriptionToMap(description);
     EXPECT_TRUE(DoesOperationDescriptionMatchPipeline(

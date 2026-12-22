@@ -3,6 +3,7 @@ from yt_env_setup import (
     Restarter,
     MASTERS_SERVICE,
     is_asan_build,
+    with_portals_dir,
 )
 
 from yt_dynamic_tables_base import DynamicTablesBase
@@ -14,10 +15,10 @@ from yt_sequoia_helpers import not_implemented_in_sequoia
 from yt_commands import (
     authors, wait, create, ls, get, set, copy,
     move, remove, link,
-    exists, create_account, create_user, make_ace, make_batch_request,
+    exists, create_account, create_user, make_ace,
     create_tablet_cell_bundle, remove_tablet_cell_bundle,
     create_area, remove_area, create_tablet_cell, remove_tablet_cell,
-    execute_batch, execute_command, get_active_primary_master_leader_address,
+    execute_command, get_active_primary_master_leader_address,
     start_transaction, abort_transaction, commit_transaction, lock, insert_rows,
     select_rows, lookup_rows, trim_rows, alter_table, read_table, write_table,
     mount_table, unmount_table, freeze_table, unfreeze_table, reshard_table,
@@ -41,6 +42,8 @@ import yt.yson as yson
 import pytest
 from flaky import flaky
 from collections import Counter
+from contextlib import contextmanager
+from dataclasses import dataclass
 import time
 import random
 import string
@@ -460,16 +463,15 @@ class DynamicTablesSingleCellBase(DynamicTablesBase):
         second_peer_address = _get_peers()[1]["address"]
 
         set_node_decommissioned(second_peer_address, True)
-        wait(
-            lambda: len(_get_peers()) == 2
-            and _get_peers()[1].get("address", second_peer_address) != second_peer_address
-        )
-        new_second_peer_address = _get_peers()[1]["address"]
-        assert new_second_peer_address != first_peer_address and new_second_peer_address != second_peer_address
-        wait(lambda: len(_get_peers()) == 2 and _get_peers()[1]["state"] == "following")
 
-        wait(lambda: len(_get_peers()) == 1)
-        assert _get_peers()[0]["address"] == new_second_peer_address
+        def _has_single_replacement_peer():
+            peers = _get_peers()
+            if len(peers) != 1:
+                return False
+            address = peers[0].get("address")
+            return address is not None and address not in (first_peer_address, second_peer_address)
+
+        wait(_has_single_replacement_peer)
 
         wait_for_cells(
             [cell_id],
@@ -1013,21 +1015,15 @@ class TestDynamicTablesSingleCell(DynamicTablesSingleCellBase):
     @staticmethod
     def _setup_flush_error(table_path):
         sync_reshard_table(table_path, [[], [33], [66]])
-        sync_mount_table(table_path)
 
-        # Decommission all unused nodes to make flush fail due to
-        # high replication factor.
-        cell = get(f"{table_path}/@tablets/0/cell_id")
-        nodes_to_save = builtins.set()
-        for peer in get("#" + cell + "/@peers"):
-            nodes_to_save.add(peer["address"])
-
-        for node in ls("//sys/cluster_nodes"):
-            if node not in nodes_to_save:
-                set_node_decommissioned(node, True)
-
-        sync_unmount_table(table_path)
-        set(f"{table_path}/@replication_factor", 10)
+        # Require more upload replicas than available nodes to fail
+        # table flushes without disrupting Hydra changelog writes.
+        replication_factor = 10
+        set(f"{table_path}/@replication_factor", replication_factor)
+        set(f"{table_path}/@chunk_writer", {
+            "min_upload_replication_factor": replication_factor,
+            "upload_replication_factor": replication_factor,
+        })
 
         sync_mount_table(table_path)
         rows = [{"key": i * 40, "value": str(i)} for i in range(3)]
@@ -1761,19 +1757,16 @@ class TestDynamicTablesSingleCell(DynamicTablesSingleCellBase):
 
     @authors("savrus")
     @pytest.mark.timeout(150)
-    def test_cell_bundle_distribution_new(self):
-        self._test_cell_bundle_distribution(True)
-
-    @authors("savrus")
-    @flaky(max_runs=5)
-    def test_cell_bundle_distribution_old(self):
-        self._test_cell_bundle_distribution(False)
+    def test_cell_bundle_distribution(self):
+        self._test_cell_bundle_distribution(test_decommission=False)
 
     @authors("gritukan")
     @pytest.mark.timeout(150)
     @pytest.mark.skipif(is_asan_build(), reason="Test is too slow to fit into timeout")
     def test_tablet_cell_balancer_works_after_decommission(self):
-        self._test_cell_bundle_distribution(True)
+        if self.USE_SEQUOIA:
+            pytest.skip("Test is too long and has no Sequoia specifics")
+        self._test_cell_bundle_distribution(test_decommission=True)
 
     @authors("savrus")
     def test_cell_bundle_options(self):
@@ -2203,7 +2196,7 @@ class TestDynamicTablesSingleCell(DynamicTablesSingleCellBase):
             strict=True,
             unique_keys=True if is_sorted else False,
         )
-        create("table", "//tmp/t", attributes={"schema": schema, "external": False})
+        create("table", "//tmp/t", attributes={"schema": schema})
 
         write_table("//tmp/t", [{"key": 0, "value": 1}])
 
@@ -2478,6 +2471,7 @@ class TestDynamicTablesSingleCell(DynamicTablesSingleCellBase):
                     assert store.attributes["type"] == "dynamic_store"
 
     @authors("cherepashka")
+    @with_portals_dir
     def test_owning_nodes(self):
         def check_owning_nodes(object_id, owning_nodes):
             cell_indicies = {0}  # primary cell
@@ -2510,10 +2504,10 @@ class TestDynamicTablesSingleCell(DynamicTablesSingleCellBase):
                     assert store.attributes["type"] == "dynamic_store"
         assert len(chunk_views_ids) > 0
 
-        copy("//tmp/t", "//home/t", recursive=True, force=True)
-        copy("//home/t", "//tmp/t1")
+        copy("//tmp/t", "//portals/t")
+        copy("//portals/t", "//tmp/t1")
         for chunk_view_id in chunk_views_ids:
-            check_owning_nodes(chunk_view_id, ["//tmp/t", "//home/t", "//tmp/t1"])
+            check_owning_nodes(chunk_view_id, ["//tmp/t", "//portals/t", "//tmp/t1"])
 
     @authors("savrus", "ifsmirnov")
     def test_select_rows_access_tracking(self):
@@ -2824,7 +2818,7 @@ class TestDynamicTablesSingleCell(DynamicTablesSingleCellBase):
             strict=True,
             unique_keys=True if is_sorted else False,
         )
-        create("table", "//tmp/t", attributes={"schema": schema, "external": False})
+        create("table", "//tmp/t", attributes={"schema": schema})
 
         write_table("//tmp/t", [{"key": 0, "value": 1}])
         alter_table("//tmp/t", dynamic=True, schema=schema)
@@ -2995,11 +2989,6 @@ class TestDynamicTablesSingleCell(DynamicTablesSingleCellBase):
 
         assert _insert(False)
 
-    def _get_orchid_memory_limits(self, node, category):
-        return get(
-            "//sys/cluster_nodes/{0}/orchid/node_resource_manager/memory_limit_per_category/{1}"
-            .format(node, category))
-
     def _get_random_string(self, length):
         return ''.join(random.choice(string.ascii_uppercase + string.digits) for _ in range(length))
 
@@ -3023,19 +3012,11 @@ class TestDynamicTablesSingleCell(DynamicTablesSingleCellBase):
                 insert_rows("//tmp/t", [{"key": i, "value": self._get_random_string(100)}])
             return time.time() - start_time
 
-        tablet_id = get("//tmp/t/@tablets/0/tablet_id")
-        node_address = get_tablet_leader_address(tablet_id)
-        old_tablet_static = self._get_orchid_memory_limits(node_address, "tablet_static")
-        new_tablet_static = old_tablet_static + 1024
-
         expected_max_time = 9
 
         bundle_dynamic_config = {
             "%true": {
                 "config_annotation": "foo",
-                "memory_limits": {
-                    "tablet_static" : new_tablet_static,
-                },
                 "medium_throughput_limits" : {
                     "default" : {
                         "write_byte_rate" : 50
@@ -3044,7 +3025,6 @@ class TestDynamicTablesSingleCell(DynamicTablesSingleCellBase):
             }
         }
         set("//sys/tablet_cell_bundles/@config", bundle_dynamic_config)
-        wait(lambda: self._get_orchid_memory_limits(node_address, "tablet_static") == new_tablet_static)
 
         # Wait while changes actually take place
         wait(lambda: _get_insert_time(5) > expected_max_time)
@@ -3055,13 +3035,9 @@ class TestDynamicTablesSingleCell(DynamicTablesSingleCellBase):
         bundle_dynamic_config = {
             "%true": {
                 "config_annotation": "foo",
-                "memory_limits": {
-                    "tablet_static" : old_tablet_static,
-                }
             }
         }
         set("//sys/tablet_cell_bundles/@config", bundle_dynamic_config)
-        wait(lambda: self._get_orchid_memory_limits(node_address, "tablet_static") == old_tablet_static)
 
         # Wait while changes actually take place
         wait(lambda: _get_insert_time(5) < expected_max_time)
@@ -3493,7 +3469,7 @@ class TestDynamicTablesSingleCell(DynamicTablesSingleCellBase):
         originator_tablets = get(f"#{tablet_id}/@originator_tablets")
         assert _check_originators(originator_tablets, tablet_ids)
 
-    @authors("atalmenev")
+    @authors("atalmenev", "dave11ar")
     def test_originator_tablet_size(self):
         sync_create_cells(1)
 
@@ -3515,13 +3491,24 @@ class TestDynamicTablesSingleCell(DynamicTablesSingleCellBase):
             for chunk_id in get("//tmp/t/@chunk_ids")
         ]
 
-        def _check_size(inherited_data, originator_data):
-            for index, inherited_tablet, originator_tablet in zip(range(len(inherited_data)), inherited_data, originator_data):
-                originator_tablets = get(f"#{tablet_ids[index]}/@originator_tablets")
+        left_share = [(size + 1) // 2 for size in chunk_sizes]
+        right_share = [size // 2 for size in chunk_sizes]
 
-                for originator_index, inherited_chunks, originator_chunks in zip(range(len(originator_tablet)), inherited_tablet, originator_tablet):
-                    assert originator_tablets[originator_index]["inherited_compressed_data_size"] == sum(chunk_sizes[i] for i in inherited_chunks)
-                    assert originator_tablets[originator_index]["originator_compressed_data_size"] == sum(chunk_sizes[i] for i in originator_chunks)
+        @dataclass(kw_only=True)
+        class Originator:
+            chunks: list[int]
+            inherited_size: int
+
+        @dataclass(kw_only=True)
+        class Tablet:
+            originators: list[Originator]
+
+        def _check_size(tablet_ids, expected_tablets):
+            for tablet_id, expected_tablet in zip(tablet_ids, expected_tablets, strict=True):
+                originators = get(f"#{tablet_id}/@originator_tablets")
+                for originator, expected in zip(originators, expected_tablet.originators, strict=True):
+                    assert originator["originator_compressed_data_size"] == sum(chunk_sizes[i] for i in expected.chunks)
+                    assert originator["inherited_compressed_data_size"] == expected.inherited_size
 
         # old_pivot_keys 0          3          5          7          10         15         20
         # old_tablets    | tablet_0 | tablet_1 | tablet_2 | tablet_3 | tablet_4 | tablet_5 |
@@ -3531,13 +3518,26 @@ class TestDynamicTablesSingleCell(DynamicTablesSingleCellBase):
         # new_pivot_keys 0                4                   8                            20
         # new_tablets    |    tablet_0    |     tablet_1      |          tablet_2          |
 
-        originator_data = [[[0], [1]], [[1], [2], [3]], [[3], [4], [5]]]
-        inherited_data = [[[0], [1]], [[1], [2], [3]], [[3], [4], [5]]]
         sync_reshard_table("//tmp/t", [[]] + [[pivot] for pivot in [4, 8]])
 
         tablet_ids = [tablet["tablet_id"] for tablet in get("//tmp/t/@tablets")]
 
-        _check_size(inherited_data, originator_data)
+        _check_size(tablet_ids, [
+            Tablet(originators=[
+                Originator(chunks=[0], inherited_size=chunk_sizes[0]),
+                Originator(chunks=[1], inherited_size=left_share[1]),
+            ]),
+            Tablet(originators=[
+                Originator(chunks=[1], inherited_size=right_share[1]),
+                Originator(chunks=[2], inherited_size=chunk_sizes[2]),
+                Originator(chunks=[3], inherited_size=left_share[3]),
+            ]),
+            Tablet(originators=[
+                Originator(chunks=[3], inherited_size=right_share[3]),
+                Originator(chunks=[4], inherited_size=chunk_sizes[4]),
+                Originator(chunks=[5], inherited_size=chunk_sizes[5]),
+            ]),
+        ])
 
         # old_pivot_keys 0                     4                      8                                                20
         # old_tablets    |      tablet_0       |       tablet_1       |                   tablet_2                     |
@@ -3548,12 +3548,33 @@ class TestDynamicTablesSingleCell(DynamicTablesSingleCellBase):
         # new_pivot_keys 0          2          4           6              9          10                    14          20
         # new_tablets    | tablet_0 | tablet_1 | tablet_2  |  tablet_3    | tablet_4  |        tablet_5     |  tablet_6 |
 
-        originator_data = [[[0, 1]], [[0, 1]], [[1, 2, 3]], [[1, 2, 3], [3, 4, 5]], [[3, 4, 5]], [[3, 4, 5]], [[3, 4, 5]]]
-        inherited_data = [[[0]], [[0, 1]], [[1, 2]], [[2, 3], [3]], [[3]], [[4]], [[4, 5]]]
-        sync_reshard_table("//tmp/t", [[]] + [[pivot] for pivot in [2, 4, 6, 9, 10,  14]])
+        sync_reshard_table("//tmp/t", [[]] + [[pivot] for pivot in [2, 4, 6, 9, 10, 14]])
 
         tablet_ids = [tablet["tablet_id"] for tablet in get("//tmp/t/@tablets")]
-        _check_size(inherited_data, originator_data)
+        _check_size(tablet_ids, [
+            Tablet(originators=[Originator(chunks=[0, 1], inherited_size=left_share[0])]),
+            Tablet(originators=[Originator(chunks=[0, 1], inherited_size=right_share[0] + chunk_sizes[1])]),
+            Tablet(originators=[Originator(chunks=[1, 2, 3], inherited_size=chunk_sizes[1] + left_share[2])]),
+            Tablet(originators=[
+                Originator(chunks=[1, 2, 3], inherited_size=right_share[2] + chunk_sizes[3]),
+                Originator(chunks=[3, 4, 5], inherited_size=left_share[3]),
+            ]),
+            Tablet(originators=[Originator(chunks=[3, 4, 5], inherited_size=right_share[3])]),
+            Tablet(originators=[Originator(chunks=[3, 4, 5], inherited_size=left_share[4])]),
+            Tablet(originators=[Originator(chunks=[3, 4, 5], inherited_size=right_share[4] + chunk_sizes[5])]),
+        ])
+
+        # Split old tablets [4, 6) and [6, 9) into [4, 5), [5, 7), and [7, 9).
+        sync_reshard_table("//tmp/t", [[4], [5], [7]], first_tablet_index=2, last_tablet_index=3)
+        tablet_ids = [tablet["tablet_id"] for tablet in get("//tmp/t/@tablets")]
+        _check_size(tablet_ids[2:5], [
+            Tablet(originators=[Originator(chunks=[1, 2], inherited_size=chunk_sizes[1])]),
+            Tablet(originators=[
+                Originator(chunks=[1, 2], inherited_size=chunk_sizes[2]),
+                Originator(chunks=[2, 3], inherited_size=chunk_sizes[2]),
+            ]),
+            Tablet(originators=[Originator(chunks=[2, 3], inherited_size=chunk_sizes[3])]),
+        ])
 
     @authors("atalmenev")
     def test_reshard_many_to_many_tablets(self):
@@ -4019,6 +4040,194 @@ class TestDynamicTablesSingleCell(DynamicTablesSingleCellBase):
         set("//sys/tablet_cell_bundles/default/@options/changelog_account", "foo")
         wait(_check)
 
+    HEALTH_HISTORY_MAX_SIZE_CONFIG_PATH = "//sys/@config/cell_manager/cell_health_history_max_size"
+    HEALTH_HISTORY_EXPIRATION_TIME_CONFIG_PATH = "//sys/@config/cell_manager/cell_health_history_expiration_time"
+
+    def _prepare_health_history_cell(self):
+        set(self.HEALTH_HISTORY_MAX_SIZE_CONFIG_PATH, 100)
+        set(self.HEALTH_HISTORY_EXPIRATION_TIME_CONFIG_PATH, 7 * 24 * 60 * 60 * 1000)
+        for node in ls("//sys/tablet_nodes")[:2]:
+            set(f"//sys/cluster_nodes/{node}/@user_tags", ["health_history"])
+        create_tablet_cell_bundle("health_history", attributes={
+            "options": {"peer_count": 2},
+            "node_tag_filter": "health_history",
+        })
+        cell_id = sync_create_cells(1, tablet_cell_bundle="health_history")[0]
+        cell_path = f"//sys/tablet_cells/{cell_id}"
+        wait(lambda: get(f"{cell_path}/@health") == "good")
+        set(self.HEALTH_HISTORY_MAX_SIZE_CONFIG_PATH, 0)
+        wait(lambda: get(f"{cell_path}/@health_history") == [])
+        set(self.HEALTH_HISTORY_MAX_SIZE_CONFIG_PATH, 100)
+        return cell_path
+
+    @contextmanager
+    def _tablet_cells_disabled_on_peer(self, cell_path, peer_id):
+        address = get(f"{cell_path}/@peers/{peer_id}/address")
+        disable_tablet_cells_on_node(address, "test cell health history")
+        try:
+            yield
+        finally:
+            enable_tablet_cells_on_node(address)
+
+    def _wait_for_health_history(self, cell_path, expected_healths):
+        def check():
+            history = get(f"{cell_path}/@health_history")
+            return [item["health"] for item in history][-len(expected_healths):] == expected_healths
+
+        wait(check)
+        return get(f"{cell_path}/@health_history")
+
+    def _wait_for_last_health_history_item(self, cell_path, expected_health):
+        def check():
+            history = get(f"{cell_path}/@health_history")
+            return history and history[-1]["health"] == expected_health
+
+        wait(check)
+
+    @authors("fomasha")
+    def test_cell_health_history_transitions(self):
+        cell_path = self._prepare_health_history_cell()
+        leading_peer_id = get(f"{cell_path}/@leading_peer_id")
+        following_peer_id = 1 - leading_peer_id
+
+        with self._tablet_cells_disabled_on_peer(cell_path, following_peer_id):
+            wait(lambda: get(f"{cell_path}/@health") == "degraded")
+            self._wait_for_health_history(cell_path, ["degraded"])
+
+            with self._tablet_cells_disabled_on_peer(cell_path, leading_peer_id):
+                wait(lambda: get(f"{cell_path}/@health") == "failed")
+                self._wait_for_health_history(cell_path, ["degraded", "failed"])
+
+        wait(lambda: get(f"{cell_path}/@health") == "good")
+        wait(lambda: get(f"{cell_path}/@health_history")[-1]["health"] == "good")
+        history = get(f"{cell_path}/@health_history")
+        healths = [item["health"] for item in history]
+        assert any(
+            healths[index:index + 2] == ["degraded", "failed"]
+            for index in range(len(healths) - 1)
+        )
+        assert healths[-1] == "good"
+        assert all(lhs["time"] < rhs["time"] for lhs, rhs in zip(history, history[1:]))
+
+    @authors("fomasha")
+    def test_cell_health_history_limits(self):
+        cell_path = self._prepare_health_history_cell()
+        set(self.HEALTH_HISTORY_MAX_SIZE_CONFIG_PATH, 2)
+
+        with self._tablet_cells_disabled_on_peer(cell_path, get(f"{cell_path}/@leading_peer_id")):
+            wait(lambda: get(f"{cell_path}/@health") == "failed")
+            self._wait_for_last_health_history_item(cell_path, "failed")
+        wait(lambda: get(f"{cell_path}/@health") == "good")
+        self._wait_for_last_health_history_item(cell_path, "good")
+
+        with self._tablet_cells_disabled_on_peer(cell_path, get(f"{cell_path}/@leading_peer_id")):
+            wait(lambda: get(f"{cell_path}/@health") == "failed")
+            self._wait_for_last_health_history_item(cell_path, "failed")
+            history = get(f"{cell_path}/@health_history")
+            assert len(history) == 2
+
+            set(self.HEALTH_HISTORY_EXPIRATION_TIME_CONFIG_PATH, 0)
+            oldest_item_time = history[0]["time"]
+            wait(lambda: all(
+                item["time"] != oldest_item_time
+                for item in get(f"{cell_path}/@health_history")
+            ))
+
+    @authors("sabdenovch")
+    def test_chunk_prolongation(self):
+        set("//sys/@config/chunk_manager/chunk_prolongator/enable", True)
+        sync_create_cells(1)
+        create("table", "//tmp/a", attributes={
+            "dynamic": True,
+            "schema": [
+                {"name": "key", "type": "int64", "sort_order": "ascending"},
+                {"name": "value", "type_v3": {"type_name": "list", "item": "int64"}},
+            ],
+            "mount_config": {
+                "enable_chunk_prolongation": True,
+            }
+        })
+        sync_mount_table("//tmp/a")
+        insert_rows("//tmp/a", [{"key": 0, "value": list(range(5))}])
+        sync_flush_table("//tmp/a")
+        initial_chunk_id = get("//tmp/a/@chunk_ids/0")
+        tablet_id = get("//tmp/a/@tablets/0/tablet_id")
+
+        set("//tmp/a/@forced_compaction_revision", 1)
+        remount_table("//tmp/a")
+        wait(lambda: get("//tmp/a/@chunk_ids/0") != initial_chunk_id)
+
+        assert exists(f"#{initial_chunk_id}")
+        wait(lambda: [initial_chunk_id] == get(f"#{tablet_id}/orchid/prolonged_chunk_ids"))
+
+        set("//tmp/a/@forced_compaction_revision", 1)
+        remount_table("//tmp/a")
+        wait(lambda: not exists(f"#{initial_chunk_id}"))
+        wait(lambda: initial_chunk_id not in get(f"#{tablet_id}/orchid/prolonged_chunk_ids"))
+
+        assert get(f"#{tablet_id}/orchid/prolonged_chunk_ids") != []
+        sync_unmount_table("//tmp/a", force=True)
+        tablet_id = get("//tmp/a/@tablets/0/tablet_id")
+        assert get(f"#{tablet_id}/@prolonged_chunk_count") == 0
+
+    @authors("sabdenovch")
+    def test_chunk_view_prolongation(self):
+        set("//sys/@config/chunk_manager/chunk_prolongator/enable", True)
+        sync_create_cells(1)
+        create("table", "//tmp/a", attributes={
+            "dynamic": True,
+            "schema": [
+                {"name": "key", "type": "int64", "sort_order": "ascending"},
+                {"name": "value", "type": "int64"},
+            ],
+            "mount_config": {
+                "enable_chunk_prolongation": True,
+                "min_data_ttl": 0,
+                "max_data_ttl": 0,
+                "min_data_versions": 0,
+                "max_data_versions": 0,
+            },
+        })
+        sync_mount_table("//tmp/a")
+        insert_rows("//tmp/a", [{"key": i, "value": 0} for i in range(9)])
+        sync_unmount_table("//tmp/a")
+        initial_chunk_id = get("//tmp/a/@chunk_ids/0")
+
+        # Single chunk behind three chunk views, two in the first tablet, one in the second.
+        # Cut the middle out of the chunk to prevent chunk views from remerging.
+        sync_reshard_table("//tmp/a", [[], [2], [3], [6]])
+        set("//tmp/a/@forced_compaction_revision", 1)
+        sync_mount_table("//tmp/a", first_tablet_index=1, last_tablet_index=1)
+        wait(lambda: get("//tmp/a/@tablets/1/statistics/chunk_count") == 0)
+        sync_unmount_table("//tmp/a", first_tablet_index=1, last_tablet_index=1)
+        set("//tmp/a/@mount_config", {"enable_chunk_prolongation": True})
+        sync_reshard_table("//tmp/a", [[], [6]])
+        first_tablet_id = get("//tmp/a/@tablets/0/tablet_id")
+        second_tablet_id = get("//tmp/a/@tablets/1/tablet_id")
+
+        chunk_tree = get(f"#{get('//tmp/a/@chunk_list_id')}/@tree")
+        assert chunk_tree[0][0].attributes["type"] == "chunk_view"
+        assert list(chunk_tree[0][0]) == [initial_chunk_id]
+        assert chunk_tree[0][1].attributes["type"] == "chunk_view"
+        assert list(chunk_tree[0][1]) == [initial_chunk_id]
+        assert chunk_tree[1][0].attributes["type"] == "chunk_view"
+        assert list(chunk_tree[1][0]) == [initial_chunk_id]
+
+        # Tablet node should handle a chunk being "prolonged twice".
+        # Master should handle same chunk being prolonged and deprolonged by two tablets.
+        set("//tmp/a/@forced_compaction_revision", 1)
+        sync_mount_table("//tmp/a")
+        wait(lambda: initial_chunk_id not in get("//tmp/a/@chunk_ids"))
+        assert exists(f"#{initial_chunk_id}")
+        wait(lambda: [initial_chunk_id] == get(f"#{first_tablet_id}/orchid/prolonged_chunk_ids"))
+        wait(lambda: [initial_chunk_id] == get(f"#{second_tablet_id}/orchid/prolonged_chunk_ids"))
+
+        set("//tmp/a/@forced_compaction_revision", 1)
+        remount_table("//tmp/a")
+        wait(lambda: not exists(f"#{initial_chunk_id}"))
+        wait(lambda: initial_chunk_id not in get(f"#{first_tablet_id}/orchid/prolonged_chunk_ids"))
+        wait(lambda: initial_chunk_id not in get(f"#{second_tablet_id}/orchid/prolonged_chunk_ids"))
+
 
 ##################################################################
 
@@ -4041,6 +4250,64 @@ class TestDynamicTablesErasureJournals(TestDynamicTablesSingleCell):
                 "snapshot_replication_factor": 3,
             },
         )
+
+
+##################################################################
+
+
+class TestDynamicTablesHighParityErasureJournals(DynamicTablesBase):
+    ENABLE_MULTIDAEMON = True
+    NUM_NODES = 10
+
+    DELTA_NODE_CONFIG = {
+        "tablet_node": {
+            "hydra_manager": {"snapshot_build_period": 100000000},
+            "changelogs": {"writer": {"validate_erasure_coding": True}},
+        },
+    }
+
+    @authors("savrus")
+    @pytest.mark.parametrize("erasure_codec, read_quorum, write_quorum", [
+        ("reed_solomon_3_3", 4, 5),
+        ("reed_solomon_4_6", 5, 9),
+        ("reed_solomon_5_5", 6, 9),
+    ])
+    def test_tablet_cell_journal_recovery(self, erasure_codec, read_quorum, write_quorum):
+        set("//sys/tablet_cell_bundles/default/@options", {
+            "changelog_account": "sys",
+            "changelog_erasure_codec": erasure_codec,
+            "changelog_replication_factor": 1,
+            "changelog_read_quorum": read_quorum,
+            "changelog_write_quorum": write_quorum,
+            "snapshot_account": "sys",
+            "snapshot_replication_factor": 3,
+        })
+        cell_id = sync_create_cells(1)[0]
+        self._create_sorted_table("//tmp/t", mount_config={"enable_store_flush": False})
+        sync_mount_table("//tmp/t", cell_id=cell_id)
+
+        snapshot_id = build_snapshot(cell_id=cell_id)
+        wait(lambda: get(f"#{cell_id}/@max_snapshot_id") == snapshot_id)
+        rows = [{"key": key, "value": f"value-{key}"} for key in range(20)]
+        insert_rows("//tmp/t", rows)
+        assert lookup_rows("//tmp/t", [{"key": key} for key in range(20)]) == rows
+        assert get("//tmp/t/@chunk_ids") == []
+
+        changelogs_path = f"//sys/tablet_cells/{cell_id}/changelogs"
+        changelogs = ls(changelogs_path, attributes=["erasure_codec", "replication_factor", "read_quorum", "write_quorum"])
+        assert changelogs
+        for changelog in changelogs:
+            assert changelog.attributes["erasure_codec"] == erasure_codec
+            assert changelog.attributes["replication_factor"] == 1
+            assert changelog.attributes["read_quorum"] == read_quorum
+            assert changelog.attributes["write_quorum"] == write_quorum
+
+        with self.CellsDisabled(clusters=["primary"], tablet_bundles=["default"]):
+            assert get(f"#{cell_id}/@max_snapshot_id") == snapshot_id
+
+        assert lookup_rows("//tmp/t", [{"key": key} for key in range(20)]) == rows
+        insert_rows("//tmp/t", [{"key": 20, "value": "after-recovery"}])
+        assert lookup_rows("//tmp/t", [{"key": 20}]) == [{"key": 20, "value": "after-recovery"}]
 
 
 ##################################################################
@@ -4084,7 +4351,6 @@ class TestDynamicTablesAvailability(DynamicTablesBase):
         with self.CellsDisabled(clusters=["primary"], tablet_bundles=[bundle_name]):
             with raises_yt_error("Tablet cell bundle health subrequest failed"):
                 check_cluster_liveness(check_tablet_cell_bundle=bundle_name)
-
 
 ##################################################################
 
@@ -4152,13 +4418,21 @@ class TestDynamicTablesMulticell(TestDynamicTablesSingleCell):
     @pytest.mark.parametrize("freeze", [False, True])
     def test_mount_orphaned(self, freeze):
         self._create_sorted_table("//tmp/t")
-        cells = sync_create_cells(1)
+        cell_id = sync_create_cells(1)[0]
+        cell_path = "#" + cell_id
 
-        requests = []
-        requests.append(make_batch_request("remove", path="#" + cells[0]))
-        requests.append(make_batch_request("mount_table", path="//tmp/t", cell_id=cells[0], freeze=freeze))
-        rsps = execute_batch(requests)
-        assert len(rsps[1]["output"]) == 0
+        removal_config_path = "//sys/@config/tablet_manager/tablet_cell_decommissioner/enable_tablet_cell_removal"
+        set(removal_config_path, False)
+        try:
+            remove(cell_path)
+            for cell_index in range(self.NUM_SECONDARY_MASTER_CELLS + 1):
+                driver = get_driver(cell_index)
+                wait(lambda: get(cell_path + "/@tablet_cell_life_stage", driver=driver) == "decommissioned")
+            mount_table("//tmp/t", cell_id=cell_id, freeze=freeze)
+        finally:
+            set(removal_config_path, True)
+
+        wait(lambda: not exists(cell_path))
 
         expected_state = "frozen" if freeze else "mounted"
         assert get("//tmp/t/@expected_tablet_state") == expected_state
@@ -4374,6 +4648,10 @@ class TestDynamicTablesRpcProxy(TestDynamicTablesSingleCell):
     ENABLE_HTTP_PROXY = True
 
     DELTA_RPC_PROXY_CONFIG = {"cluster_connection": {"use_uniform_prepare_signatures": True}}
+
+    DELTA_DYNAMIC_RPC_PROXY_CONFIG = {
+        "use_worker_pool_for_bus_xfer": True,
+    }
 
     @authors("gritukan")
     def test_suspend_tablet_cell(self):
@@ -4596,7 +4874,6 @@ class TestDynamicTablesHydraPersistenceMigrationPortal(TestDynamicTablesMulticel
         "10": {"roles": ["cypress_node_host"]},
         "11": {"roles": ["cypress_node_host", "chunk_host"]},
         "12": {"roles": ["chunk_host"]},
-        "13": {"roles": ["transaction_coordinator"]},
     }
 
     @classmethod
@@ -4639,3 +4916,98 @@ class TestDynamicTablesHydraPersistenceMigrationPortal(TestDynamicTablesMulticel
 
         # Should not fail.
         sync_remove_tablet_cells([cell_id])
+
+
+##################################################################
+
+
+class TestTwoPhaseTableAlter(DynamicTablesBase):
+    ENABLE_MULTIDAEMON = True
+
+    DELTA_DRIVER_CONFIG = {"use_two_phase_dynamicity_alter": True}
+
+    @authors("ifsmirnov")
+    @pytest.mark.parametrize("is_sorted", [True, False])
+    def test_alter_dynamicity(self, is_sorted):
+        key_schema = {"name": "key", "type": "int64"}
+        if is_sorted:
+            key_schema["sort_order"] = "ascending"
+
+        schema = make_schema(
+            [
+                key_schema,
+                {"name": "value", "type": "string"},
+            ],
+            strict=True,
+            unique_keys=is_sorted,
+        )
+        create("table", "//tmp/t", attributes={"schema": schema})
+
+        if self.USE_SEQUOIA:
+            with raises_yt_error("is not supported for Sequoia table"):
+                alter_table("//tmp/t", dynamic=True)
+            return
+
+        transaction_id = start_transaction()
+        with raises_yt_error("Cannot alter table dynamicity in transaction"):
+            alter_table("//tmp/t", dynamic=True, tx=transaction_id)
+        abort_transaction(transaction_id)
+
+        with raises_yt_error("Only .*dynamic.* can be specified for two-phase table alter"):
+            alter_table("//tmp/t", dynamic=True, schema=schema)
+
+        with raises_yt_error("Only .*dynamic.* can be specified for two-phase table alter"):
+            alter_table("//tmp/t", dynamic=True, upstream_replica_id="1-2-3-4")
+
+        alter_table("//tmp/t", dynamic=True)
+        assert get("//tmp/t/@dynamic")
+
+        sync_create_cells(1)
+        sync_mount_table("//tmp/t")
+        assert get("//tmp/t/@tablet_state") == "mounted"
+
+        if not is_sorted:
+            sync_unmount_table("//tmp/t")
+            alter_table("//tmp/t", dynamic=False)
+            assert not get("//tmp/t/@dynamic")
+
+
+class TestTwoPhaseTableAlterMulticell(TestTwoPhaseTableAlter):
+    NUM_SECONDARY_MASTER_CELLS = 2
+
+    MASTER_CELL_DESCRIPTORS = {
+        "11": {"roles": ["chunk_host"]},
+        "12": {"roles": ["chunk_host"]},
+    }
+
+
+class TestTwoPhaseTableAlterRpcProxy(TestTwoPhaseTableAlter):
+    DRIVER_BACKEND = "rpc"
+    ENABLE_RPC_PROXY = True
+
+    DELTA_RPC_PROXY_CONFIG = {
+        "cluster_connection": {
+            "use_two_phase_dynamicity_alter": True,
+        },
+    }
+
+
+class TestTwoPhaseTableAlterPortal(TestTwoPhaseTableAlterMulticell):
+    ENABLE_TMP_PORTAL = True
+
+    MASTER_CELL_DESCRIPTORS = {
+        "11": {"roles": ["chunk_host", "cypress_node_host"]},
+        "12": {"roles": ["chunk_host"]},
+    }
+
+
+class TestTwoPhaseTableAlterSequoia(TestTwoPhaseTableAlterMulticell):
+    USE_SEQUOIA = True
+    ENABLE_CYPRESS_TRANSACTIONS_IN_SEQUOIA = True
+    ENABLE_TMP_ROOTSTOCK = True
+
+    MASTER_CELL_DESCRIPTORS = {
+        "10": {"roles": ["cypress_node_host", "sequoia_node_host"]},
+        "11": {"roles": ["chunk_host"]},
+        "12": {"roles": ["chunk_host", "sequoia_node_host"]},
+    }

@@ -111,7 +111,7 @@ private:
     TInstant CurrentTime_;
 
     TLsmActionBatch OverallCompactionRequests_;
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, CompactionRequestsSpinLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, CompactionRequestsSpinLock_);
 
     TStartedTasksSummary StartedTasksSummary_;
     // There are two algorithms: one selects the highest-priority task globally,
@@ -333,7 +333,8 @@ private:
         if (!mountConfig->EnableDiscardingExpiredPartitions ||
             mountConfig->MinDataVersions != 0 ||
             tablet->GetHasTtlColumn() ||
-            mountConfig->RowMergerType == ERowMergerType::Watermark)
+            tablet->GetHasWatermarks() ||
+            mountConfig->ForceZeroMajorTimestamp)
         {
             return {};
         }

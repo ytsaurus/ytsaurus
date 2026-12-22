@@ -8,9 +8,11 @@
 
 #include <yt/yt/flow/library/cpp/misc/prefetch.h>
 
+#include <yt/yt/core/misc/finally.h>
+
 #include <library/cpp/iterator/zip.h>
 
-#include <util/digest/multi.h>
+#include <algorithm>
 
 namespace NYT::NFlow::NWorker {
 
@@ -23,22 +25,8 @@ using NYT::FromProto;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! (sourceJobId, destinationComputationId, destinationKey) — the granularity of head-of-line blocking.
-using TOrderingKey = std::tuple<TJobId, TComputationId, std::optional<TKey>>;
-
-//! Transparent so the set can be probed with a std::tie tuple of references (no key copy on lookup);
-//! pairs with std::equal_to<> for the equality. There is no ready THash for tuple/optional.
-struct TOrderingKeyHash
-{
-    using is_transparent = void;
-
-    template <class T>
-    size_t operator()(const T& key) const
-    {
-        const auto& [sourceJobId, computationId, destinationKey] = key;
-        return MultiHash(sourceJobId, computationId, destinationKey ? THash<TKey>()(*destinationKey) : size_t(0));
-    }
-};
+// Small, because the pool wakes another thread only when a busy one comes back for a task.
+constexpr i64 TaskRouteBatchSize = 128;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -77,6 +65,27 @@ struct TDistributorPerStreamSensors
 
 ////////////////////////////////////////////////////////////////////////////////
 
+
+TMessageDistributor::TDestinationWorkerState::TDestinationWorkerState(TWorkerConnectionPtr connection)
+    : Connection(std::move(connection))
+{ }
+
+////////////////////////////////////////////////////////////////////////////////
+
+TMessageDistributor::TDestinationJobState::TDestinationJobState(i64 routingGateGeneration)
+    : RoutingGateGeneration(routingGateGeneration)
+{ }
+
+////////////////////////////////////////////////////////////////////////////////
+
+TWorkerConnection::TSentBatch::TSentBatch(
+    std::deque<TRoutedTask>&& tasks,
+    const TJobDirectorySnapshotPtr& routingSnapshot)
+    : Tasks(std::move(tasks))
+    , RoutingSnapshot(routingSnapshot)
+{ }
+
+////////////////////////////////////////////////////////////////////////////////
 
 TWorkerConnection::TJobState::TStreamQueuedState::TStreamQueuedState()
     : Thinner(New<TExponentialThinner>())
@@ -123,6 +132,7 @@ TWorkerConnection::TWorkerConnection(
 
 TWorkerConnection::~TWorkerConnection()
 {
+    SetGrantError(false);
     CancelableContext_->Cancel(TError(NYT::EErrorCode::Canceled, "WorkerConnection is destroying"));
 }
 
@@ -148,7 +158,7 @@ void TWorkerConnection::Start() noexcept
     SerializedInvoker_->Invoke(BIND(&TWorkerConnection::PushMessagesUntilCanceled, MakeStrong(this)));
 }
 
-void TWorkerConnection::Send(TRoutedTask task) noexcept
+void TWorkerConnection::Send(std::deque<TRoutedTask> tasks, const TJobDirectorySnapshotPtr& routingSnapshot) noexcept
 {
     YT_ASSERT_THREAD_AFFINITY_ANY();
 
@@ -157,7 +167,7 @@ void TWorkerConnection::Send(TRoutedTask task) noexcept
     {
         auto guard = Guard(SentTasksLock_);
         sentTasksWasEmpty = SentTasks_.empty();
-        SentTasks_.emplace_back(std::move(task));
+        SentTasks_.emplace_back(std::move(tasks), routingSnapshot);
     }
 
     // SerializedInvoker adds new scheduled task to underlying thread pool only when previous task is completed.
@@ -186,6 +196,7 @@ std::vector<TTask> TWorkerConnection::DoStopJob(const TJobId& jobId) noexcept
 
     std::vector<TTask> tasks;
 
+    Grants_.RemoveJob(jobId);
     const auto it = JobStates_.find(jobId);
     if (it == JobStates_.end()) {
         return tasks;
@@ -255,51 +266,78 @@ void TWorkerConnection::DoSend() noexcept
     YT_ASSERT_INVOKER_AFFINITY(SerializedInvoker_);
     TForbidContextSwitchGuard contextSwitchGuard;
 
-    std::vector<TRoutedTask> tasks;
+    std::vector<TSentBatch> batches;
 
     {
         auto guard = Guard(SentTasksLock_);
-        std::swap(tasks, SentTasks_);
+        std::swap(batches, SentTasks_);
     }
 
-    for (auto& task : tasks) {
-        const auto taskKey = task.Task.GetKey();
-        auto& jobState = JobStates_[task.DestinationJobId];
-        auto [it, wasEmplaced] = jobState.MessageIdToTaskInfo.emplace(task.Task.Message->MessageId, std::pair{task.Task.Message->StreamId, taskKey});
-        if (wasEmplaced) {
-            auto& state = jobState.QueuedTasks[task.Task.Message->StreamId];
+    for (auto& batch : batches) {
+        for (auto& task : batch.Tasks) {
+            const auto taskKey = task.Task.GetKey();
+            auto [jobIt, jobInserted] = JobStates_.try_emplace(task.DestinationJobId);
+            auto& jobState = jobIt->second;
+            if (jobInserted) {
+                jobState.InputStreamOrder = batch.RoutingSnapshot->GetInputStreamOrder(task.Task.ComputationId);
+            }
+
+            auto [it, wasEmplaced] = jobState.MessageIdToTaskInfo.emplace(task.Task.Message->MessageId, std::pair{task.Task.Message->StreamId, taskKey});
+            const auto& streamId = task.Task.Message->StreamId;
+            if (!wasEmplaced) {
+                // A duplicate can only come from a dead source job's successor replaying its output (from
+                // the OutputStore, or recomputed for swift computations). The successor's copy replaces the
+                // predecessor's, together with its source job and callback, and takes the successor's
+                // position: the predecessor's tasks are no longer sent, and the replay order must hold.
+                const auto& [duplicateStreamId, duplicateTaskKey] = it->second;
+                YT_VERIFY(duplicateStreamId == streamId);
+
+                auto validatePredecessor = [&] (const TRoutedTask& predecessor) {
+                    YT_TLOG_FATAL_IF(
+                        State_->JobDirectory->GetSnapshot()->IsJobAlive(predecessor.Task.SourceJobId),
+                        "Duplicate message has a surviving copy from a live source job")
+                        .With("MessageId", task.Task.Message->MessageId)
+                        .With("DestinationJobId", task.DestinationJobId)
+                        .With("ArrivingSourceJobId", task.Task.SourceJobId)
+                        .With("SurvivingSourceJobId", predecessor.Task.SourceJobId)
+                        .With("SourceJobIdsEqual", task.Task.SourceJobId == predecessor.Task.SourceJobId);
+                };
+
+                bool replacedQueuedTask = false;
+                if (auto streamIt = jobState.QueuedTasks.find(streamId); streamIt != jobState.QueuedTasks.end()) {
+                    auto& queuedState = streamIt->second;
+                    if (auto taskIt = queuedState.Tasks.find(duplicateTaskKey); taskIt != queuedState.Tasks.end()) {
+                        validatePredecessor(*taskIt);
+                        if (InFlightTaskRekeys_) {
+                            EmplaceOrCrash(*InFlightTaskRekeys_, duplicateTaskKey.TaskId, taskKey);
+                        }
+
+                        queuedState.Thinner->Erase(duplicateTaskKey);
+                        queuedState.Tasks.erase(taskIt);
+                        it->second.second = taskKey;
+                        replacedQueuedTask = true;
+                    }
+                }
+
+                if (!replacedQueuedTask) {
+                    // Accepted tasks go back to the queue on a reset, so they take the successor's key too.
+                    auto& acceptedTasks = GetOrCrash(jobState.AcceptedTasks, streamId);
+                    auto acceptedIt = GetIteratorOrCrash(acceptedTasks, duplicateTaskKey);
+                    validatePredecessor(*acceptedIt);
+                    auto node = acceptedTasks.extract(acceptedIt);
+                    std::swap(node.value(), task);
+                    auto [insertedIt, inserted, unusedNode] = acceptedTasks.insert(std::move(node));
+                    YT_VERIFY(inserted);
+
+                    it->second.second = taskKey;
+                    continue;
+                }
+            }
+
+            auto& state = jobState.QueuedTasks[streamId];
             // Thin in inflated bytes so the offered per-stream limit matches the input buffer accounting.
             state.Thinner->Insert(taskKey, InflatedByteSize(task.Task.Message->ByteSize));
             InsertOrCrash(state.Tasks, std::move(task));
-        } else {
-            const auto& [duplicateStreamId, duplicateTaskKey] = it->second;
-            const TRoutedTask* survivingTask = [&] () -> const TRoutedTask* {
-                if (auto streamIt = jobState.QueuedTasks.find(task.Task.Message->StreamId); streamIt != jobState.QueuedTasks.end()) {
-                    if (auto setIt = streamIt->second.Tasks.find(duplicateTaskKey); setIt != streamIt->second.Tasks.end()) {
-                        return &*setIt;
-                    }
-                }
-                auto& acceptedSet = GetOrCrash(jobState.AcceptedTasks, task.Task.Message->StreamId);
-                auto acceptedSetIt = acceptedSet.find(duplicateTaskKey);
-                YT_VERIFY(acceptedSetIt != acceptedSet.end());
-                return &*acceptedSetIt;
-            }();
-            // A duplicate can only come from a dead source job's successor replaying its output (from
-            // the OutputStore, or recomputed for swift computations): the surviving (earlier) copy is
-            // from the now-dead predecessor, while the arriving copy is from the live successor and must
-            // fire. Adopt the successor's SourceJobId as well as its OnDistributed: otherwise the task
-            // keeps the dead predecessor's SourceJobId and would be dropped on re-route (see
-            // DoProcessUnknownTasks' IsJobAlive check), losing the successor's callback.
-            YT_TLOG_FATAL_IF(
-                State_->JobDirectory->GetSnapshot()->IsJobAlive(survivingTask->Task.SourceJobId),
-                "Duplicate message has a surviving copy from a live source job")
-                .With("MessageId", task.Task.Message->MessageId)
-                .With("DestinationJobId", task.DestinationJobId)
-                .With("ArrivingSourceJobId", task.Task.SourceJobId)
-                .With("SurvivingSourceJobId", survivingTask->Task.SourceJobId)
-                .With("SourceJobIdsEqual", task.Task.SourceJobId == survivingTask->Task.SourceJobId);
-            survivingTask->Task.SourceJobId = task.Task.SourceJobId;
-            survivingTask->Task.OnDistributed = std::move(task.Task.OnDistributed);
         }
     }
 }
@@ -311,11 +349,35 @@ void TWorkerConnection::DoReconfigure(const TDynamicMessageDistributorSpecPtr& d
     BatchDuration_ = dynamicSpec->SendQueueBatchDuration;
 }
 
+bool TWorkerConnection::TryDecodeGrants(TRange<TSharedRef> attachments)
+{
+    try {
+        Grants_.Decode(attachments);
+    } catch (const std::exception& ex) {
+        YT_TLOG_ERROR("Invalid PushMessages connection grants")
+            .With(ex);
+
+        SetGrantError(true);
+        return false;
+    }
+
+    SetGrantError(false);
+    return true;
+}
+
+void TWorkerConnection::SetGrantError(bool failed)
+{
+    if (HasGrantError_ != failed) {
+        HasGrantError_ = failed;
+        State_->OnGrantErrorChanged(failed);
+    }
+}
+
 bool TWorkerConnection::DoRequest()
 {
     YT_ASSERT_INVOKER_AFFINITY(SerializedInvoker_);
 
-    auto dynamicSpec = State_->DynamicSpec.Acquire();
+    auto dynamicSpec = State_->DynamicPipelineSpec.Acquire()->MessageDistributor;
     auto orderingTimestampBiases = State_->GetOrderingTimestampBiases();
 
     auto req = MessageServiceProxy_.PushMessages();
@@ -330,11 +392,31 @@ bool TWorkerConnection::DoRequest()
 
     bool batchIsFull = false;
     std::deque<std::tuple<TJobId, TStreamId, TTaskKey>> sentTaskInfos;
-    {
-        TBatchLimiter batchTotalLimiter = BatchLimiter_;
+    std::optional<i64> sourceLayoutVersion;
+    TInstant sourceLayoutObservedAt;
+    // Receivers validate source jobs against the layout, so nothing is sent before the first one.
+    if (const auto snapshot = State_->JobDirectory->GetSnapshot(); snapshot->GetLayoutVersion()) {
+        sourceLayoutVersion = snapshot->GetLayoutVersion()->Underlying();
+        sourceLayoutObservedAt = snapshot->GetLayoutObservedAt();
 
-        auto inflatedNextBatchByteLimit = std::move(InflatedNextBatchByteLimit_);
-        InflatedNextBatchByteLimit_.clear();
+        struct TSourceInfo
+        {
+            bool Alive = false;
+            const NProto::TReqPushMessages::TJobData* LastDestination = nullptr;
+            int Index = -1;
+        };
+
+        absl::flat_hash_map<TJobId, TSourceInfo, ::THash<TJobId>> sourceInfos;
+        auto getSourceInfo = [&] (TJobId sourceJobId) -> TSourceInfo& {
+            auto [it, inserted] = sourceInfos.try_emplace(sourceJobId);
+            if (inserted) {
+                it->second.Alive = snapshot->IsJobAlive(sourceJobId);
+            }
+
+            return it->second;
+        };
+
+        TBatchLimiter batchTotalLimiter = BatchLimiter_;
 
         const auto streamSpecs = StreamSpecStorage_->GetStreamSpecs();
 
@@ -362,33 +444,40 @@ bool TWorkerConnection::DoRequest()
             }
         }
 
-        auto queuedTaskIterateFunction = [&] (auto&& callback) {
+        auto queuedTaskIterateFunction = [&] (TConnectionGrants* grants, auto&& callback) {
             for (auto& [jobId, jobState] : JobStates_) {
-                for (auto& [streamId, state] : jobState.QueuedTasks) {
-                    callback(jobId, streamId, state.Tasks);
+                if (auto* job = grants->FindJob(jobId)) {
+                    for (auto& [streamId, state] : jobState.QueuedTasks) {
+                        callback(jobId, state.Tasks, job->Find(streamId));
+                    }
                 }
             }
         };
 
-        // The tasks live in QueuedTasks and are not mutated until the response is processed,
-        // so the const TRoutedTask* pointers stay valid here.
+        // These pointers are used only for synchronous request assembly.
         absl::flat_hash_map<TJobId, std::vector<const TRoutedTask*>, ::THash<TJobId>> jobIdToTasks;
         auto selectedCallback = [&] (const TJobId& jobId, const TRoutedTask& task) {
             getOrAddJobData(jobId);
             jobIdToTasks[jobId].push_back(&task);
         };
 
-        batchIsFull = SelectTasksToSend(queuedTaskIterateFunction, orderingTimestampBiases->Biases, std::move(inflatedNextBatchByteLimit), batchTotalLimiter, selectedCallback);
+        batchIsFull = SelectTasksToSend(queuedTaskIterateFunction, orderingTimestampBiases->Params, TInstant::Now(), &Grants_, batchTotalLimiter, selectedCallback);
 
         // Emit messages in the request's job order; the serializer owns the wire layout.
+        Grants_.Clear();
         TMessageBatchSerializer batchSerializer(streamSpecs);
+        std::vector<const TRoutedTask*> staleTasks;
         for (auto& jobData : *req->mutable_jobs()) {
             auto jobId = FromProto<TJobId>(jobData.job_id());
+            Grants_.AddJob(jobId, GetOrCrash(JobStates_, jobId).InputStreamOrder);
             auto tasksIt = jobIdToTasks.find(jobId);
             if (tasksIt == jobIdToTasks.end()) {
                 continue;
             }
-            jobData.set_message_count(tasksIt->second.size());
+            const auto firstTaskIndex = std::ssize(sentTaskInfos);
+            TJobId previousSourceJobId;
+            bool sourceAlive = false;
+            int sourceIndex = -1;
             MakePrefetcher()
                 .Add([] (const auto* task) {
                     Y_PREFETCH_READ(task, 3);
@@ -397,20 +486,99 @@ bool TWorkerConnection::DoRequest()
                     Y_PREFETCH_READ(task->Task.Message.Get(), 3);
                 })
                 .ForEach(tasksIt->second, [&] (const auto* task) {
+                    const auto sourceJobId = task->Task.SourceJobId;
+                    if (sourceJobId != previousSourceJobId) {
+                        auto& sourceInfo = getSourceInfo(sourceJobId);
+                        if (sourceInfo.Alive && sourceInfo.LastDestination != &jobData) {
+                            sourceInfo.Index = jobData.source_job_ids_size() / 2;
+                            jobData.add_source_job_ids(sourceJobId.Underlying().Parts64[0]);
+                            jobData.add_source_job_ids(sourceJobId.Underlying().Parts64[1]);
+                            sourceInfo.LastDestination = &jobData;
+                        }
+
+                        sourceAlive = sourceInfo.Alive;
+                        sourceIndex = sourceInfo.Index;
+                        previousSourceJobId = sourceJobId;
+                    }
+
+                    // The successor of a dead source job replays its unacknowledged output.
+                    if (!sourceAlive) {
+                        staleTasks.push_back(task);
+                        return;
+                    }
+
+                    auto& runIndexes = *jobData.mutable_source_run_indexes();
+                    auto& runLengths = *jobData.mutable_source_run_lengths();
+                    if (!runIndexes.empty() && runIndexes[runIndexes.size() - 1] == sourceIndex) {
+                        ++runLengths[runLengths.size() - 1];
+                    } else {
+                        runIndexes.Add(sourceIndex);
+                        runLengths.Add(1);
+                    }
+
                     batchSerializer.AddMessage(task->Task.Message);
                     sentTaskInfos.emplace_back(jobId, task->Task.Message->StreamId, task->Task.GetKey());
                 });
+            jobData.set_message_count(std::ssize(sentTaskInfos) - firstTaskIndex);
         }
+
+        if (!sentTaskInfos.empty()) {
+            req->set_source_layout_version(*sourceLayoutVersion);
+        }
+
         req->Attachments().push_back(batchSerializer.Finish());
+
+        for (const auto* task : staleTasks) {
+            YT_TLOG_DEBUG("MessageLifeCycle.Distributor: message was dropped because source job has been removed")
+                .With("MessageId", task->Task.Message->MessageId)
+                .With("JobId", task->Task.SourceJobId)
+                .With("DestinationJobId", task->DestinationJobId);
+
+            const auto jobIt = GetIteratorOrCrash(JobStates_, task->DestinationJobId);
+            auto& jobState = jobIt->second;
+            const auto streamIt = GetIteratorOrCrash(jobState.QueuedTasks, task->Task.Message->StreamId);
+            auto& streamState = streamIt->second;
+            const auto taskKey = task->Task.GetKey();
+
+            streamState.Thinner->Erase(taskKey);
+            EraseOrCrash(jobState.MessageIdToTaskInfo, task->Task.Message->MessageId);
+            streamState.Tasks.erase(GetIteratorOrCrash(streamState.Tasks, taskKey));
+
+            if (streamState.Tasks.empty()) {
+                jobState.QueuedTasks.erase(streamIt);
+            }
+
+            if (jobState.MessageIdToTaskInfo.empty()) {
+                YT_VERIFY(jobState.AcceptedTasks.empty());
+
+                Grants_.RemoveJob(jobIt->first);
+                JobStates_.erase(jobIt);
+            }
+        }
+    } else {
+        Grants_.Clear();
     }
 
     auto reqFuture = req->Invoke();
     CancelableContext_->PropagateTo(reqFuture);
-    auto rspOrError = WaitFor(reqFuture); // Some jobs may be stopped during this yield.
+    TTaskRekeys taskRekeys;
+    // Some jobs may be stopped and tasks may be replaced during this yield.
+    auto rspOrError = [&] {
+        YT_VERIFY(!InFlightTaskRekeys_);
+
+        InFlightTaskRekeys_ = sentTaskInfos.empty() ? nullptr : &taskRekeys;
+        auto clearRekeys = Finally([&] {
+            InFlightTaskRekeys_ = nullptr;
+        });
+        return WaitFor(reqFuture);
+    }();
 
     if (!rspOrError.IsOK()) {
+        Grants_.Clear();
+
         YT_TLOG_ERROR("PushMessages request failed")
             .With(rspOrError);
+
         PushMessagesTimeoutCounter_.Increment();
         return false;
     }
@@ -418,6 +586,24 @@ bool TWorkerConnection::DoRequest()
     const auto requestFinishedInstant = TInstant::Now();
 
     const auto& rsp = rspOrError.Value();
+    const auto& attachments = rsp->Attachments();
+    if (!TryDecodeGrants(attachments)) {
+        return false;
+    }
+
+    // Polls carry no source layout on the wire, but their replies also report the receiver's progress.
+    if (sourceLayoutVersion) {
+        UpdateLayoutMismatch(
+            *sourceLayoutVersion,
+            sourceLayoutObservedAt,
+            rsp->has_receiver_layout_version() ? std::optional(rsp->receiver_layout_version()) : std::nullopt,
+            requestFinishedInstant);
+    }
+
+    const bool layoutMismatch = rsp->layout_mismatch();
+    YT_TLOG_DEBUG_IF(layoutMismatch, "Receiver has not yet seen the source layout, messages will be resent")
+        .With("SentMessagesCount", sentTaskInfos.size());
+
     bool connectionReset = rsp->reset();
     auto responseConnectionId = FromProto<TGuid>(rsp->connection_id());
 
@@ -440,7 +626,7 @@ bool TWorkerConnection::DoRequest()
     }
 
     for (const auto& [protoState, sentTaskInfo] : Zip(rsp->message_states(), sentTaskInfos)) {
-        const auto& [jobId, streamId, taskKey] = sentTaskInfo;
+        const auto& [jobId, streamId, sentTaskKey] = sentTaskInfo;
 
         const auto jobStateIt = JobStates_.find(jobId);
         if (jobStateIt == JobStates_.end()) {
@@ -450,6 +636,16 @@ bool TWorkerConnection::DoRequest()
         auto& jobState = jobStateIt->second;
 
         auto deliveryState = FromProto<EMessageDeliveryState>(protoState);
+
+        auto taskKey = sentTaskKey;
+        while (!taskRekeys.empty()) {
+            auto rekeyIt = taskRekeys.find(taskKey.TaskId);
+            if (rekeyIt == taskRekeys.end()) {
+                break;
+            }
+
+            taskKey = rekeyIt->second;
+        }
 
         auto streamQueuedTasksIt = GetIteratorOrCrash(jobState.QueuedTasks, streamId);
         auto taskIt = GetIteratorOrCrash(streamQueuedTasksIt->second.Tasks, taskKey);
@@ -474,7 +670,8 @@ bool TWorkerConnection::DoRequest()
                 break;
             }
             case EMessageDeliveryState::Declined:
-                [[fallthrough]]; // Rely on StopJob call.
+                // StopJob handles a removed destination. The next send revalidates the source.
+                [[fallthrough]];
             case EMessageDeliveryState::CongestionDeclined: {
                 DistributorSensorsOwner_.Get<TDistributorPerStreamSensors>(streamId).RetransmitCounter.Increment();
                 break;
@@ -487,8 +684,7 @@ bool TWorkerConnection::DoRequest()
     // Collect callbacks to fire after releasing the serialized invoker context.
     // Processed messages are grouped by job; all entries are implicitly ProcessingFinished.
     std::vector<TOnDistributedCallback> processedCallbacks;
-    const auto& attachments = rsp->Attachments();
-    auto processedMessageIds = ParseMessageIdBatch(attachments.empty() ? TRef() : TRef(attachments[0]));
+    auto processedMessageIds = ParseMessageIdBatch(attachments[0]);
 
     for (const auto& jobProcessed : rsp->processed_jobs()) {
         const auto jobId = FromProto<TJobId>(jobProcessed.job_id());
@@ -557,18 +753,6 @@ bool TWorkerConnection::DoRequest()
     // The processed-message-id records must match the per-job counts exactly.
     YT_VERIFY(processedMessageIds.empty());
 
-    for (const auto& streamLimit : rsp->stream_limits()) {
-        if (streamLimit.job_ids_size() != streamLimit.inflated_next_batch_byte_limits_size()) {
-            YT_TLOG_ERROR("Got invalid limits")
-                .With("JobIdSize", streamLimit.job_ids_size())
-                .With("InflatedNextBatchByteLimit_Size", streamLimit.inflated_next_batch_byte_limits_size());
-            continue;
-        }
-        for (const auto& [jobId, inflatedNextBatchByteLimit] : Zip(streamLimit.job_ids(), streamLimit.inflated_next_batch_byte_limits())) {
-            InflatedNextBatchByteLimit_[std::pair{FromProto<TJobId>(jobId), FromProto<TStreamId>(streamLimit.stream_id())}] = inflatedNextBatchByteLimit;
-        }
-    }
-
     if (requestFinishedInstant > UpdateGaugesInstant_ + TDuration::Seconds(5)) {
         UpdateGaugesInstant_ = requestFinishedInstant;
         THashMap<TStreamId, std::pair<i64, i64>> queuedAndInflightMessages;
@@ -612,13 +796,17 @@ bool TWorkerConnection::DoRequest()
                     if (task.Task.CreateTime > threshold) {
                         continue;
                     }
+
+                    auto* job = Grants_.FindJob(jobId);
+                    auto* limit = job ? job->Find(streamId) : nullptr;
+
                     YT_TLOG_DEBUG("Hung task")
                         .With("Type", type)
                         .With("SrcJobId", task.Task.SourceJobId)
                         .With("DstJobId", jobId)
                         .With("DstComputationId", task.Task.ComputationId)
                         .With("StreamId", streamId)
-                        .With("JobStreamNextBatchByteLimit", InflatedNextBatchByteLimit_[std::pair{jobId, streamId}])
+                        .With("JobStreamNextBatchByteLimit", limit ? *limit : 0)
                         .With("ByteSize", task.Task.Message->ByteSize)
                         .With("TaskId", task.Task.Id)
                         .With("MessageId", task.Task.Message->MessageId)
@@ -642,10 +830,86 @@ bool TWorkerConnection::DoRequest()
 
     YT_TLOG_DEBUG("PushMessages iteration is complete")
         .With("SentMessagesCount", sentTaskInfos.size());
-    return batchIsFull;
+    return batchIsFull && !layoutMismatch;
+}
+
+void TWorkerConnection::UpdateLayoutMismatch(
+    i64 sourceVersion,
+    TInstant sourceObservedAt,
+    std::optional<i64> receiverVersion,
+    TInstant now)
+{
+    YT_ASSERT_INVOKER_AFFINITY(SerializedInvoker_);
+
+    // Newer layouts must not restart the grace period for the oldest unconfirmed version.
+    if (LayoutMismatch_ && receiverVersion >= LayoutMismatch_->Version) {
+        ClearLayoutMismatch();
+    }
+    if (receiverVersion >= sourceVersion) {
+        return;
+    }
+    if (!LayoutMismatch_) {
+        LayoutMismatch_.emplace(TLayoutMismatch{
+            .Version = sourceVersion,
+            .ObservedAt = sourceObservedAt,
+        });
+    }
+
+    constexpr auto PropagationDelay = TDuration::Seconds(10);
+    if (now < LayoutMismatch_->ObservedAt + PropagationDelay) {
+        return;
+    }
+
+    if (!LayoutMismatch_->Error) {
+        LayoutMismatch_->Error = State_->StatusProfiler->ErrorState(Format("/layout_mismatch/%v", WorkerAddress_));
+    } else if (LayoutMismatch_->ReportedReceiverVersion == receiverVersion) {
+        return;
+    }
+
+    auto error = TError("Destination worker is behind on layout updates")
+        .With("destination_worker", WorkerAddress_)
+        .With("source_layout_version", LayoutMismatch_->Version);
+    if (receiverVersion) {
+        error = error.With("receiver_layout_version", *receiverVersion);
+    }
+    LayoutMismatch_->ReportedReceiverVersion = receiverVersion;
+    LayoutMismatch_->Error->SetError(std::move(error));
+}
+
+void TWorkerConnection::ClearLayoutMismatch()
+{
+    YT_ASSERT_INVOKER_AFFINITY(SerializedInvoker_);
+    if (LayoutMismatch_->Error) {
+        LayoutMismatch_->Error->ClearError();
+    }
+    LayoutMismatch_.reset();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TMessageDistributorState::TMessageDistributorState(IJobDirectoryPtr jobDirectory, IStatusProfilerPtr statusProfiler)
+    : JobDirectory(std::move(jobDirectory))
+    , StatusProfiler(std::move(statusProfiler))
+    , PipelineSpec(New<TPipelineSpec>())
+    , DynamicPipelineSpec(New<TDynamicPipelineSpec>())
+    , MessageTransferingInfo(New<TMessageTransferingInfo>())
+    , GrantError_(StatusProfiler->ErrorState("/invalid_grants"))
+    , CachedBiases_(New<TOrderingTimestampBiases>())
+{ }
+
+void TMessageDistributorState::OnGrantErrorChanged(bool failed)
+{
+    YT_ASSERT_THREAD_AFFINITY_ANY();
+
+    std::lock_guard guard(GrantErrorMutex_);
+    if (failed) {
+        if (++FailedConnectionCount_ == 1) {
+            GrantError_->SetError(TError("Retrying PushMessages after receiving invalid connection grants"));
+        }
+    } else if (--FailedConnectionCount_ == 0) {
+        GrantError_->ClearError();
+    }
+}
 
 std::pair<TTimestampStatisticsWithLockPtr, bool> TMessageDistributorState::GetOrCreateStreamStatistics(TStreamId streamId)
 {
@@ -673,11 +937,7 @@ void TMessageDistributorState::RecomputeOrderingTimestampBiases()
 
     auto guard = Guard(BiasesLock_);
 
-    THashMap<TStreamId, TTimestampStatistics> statistics;
-    // Fill as global statistics.
-    if (auto messageTransferingInfo = MessageTransferingInfo.Acquire()) {
-        statistics = messageTransferingInfo->StreamTimestampStatistics;
-    }
+    auto statistics = MessageTransferingInfo.Acquire()->StreamTimestampStatistics;
 
     THashMap<TStreamId, TTimestampStatisticsWithLockPtr> localStatistics;
     {
@@ -705,7 +965,7 @@ void TMessageDistributorState::RecomputeOrderingTimestampBiases()
     }
 
     auto biases = New<TOrderingTimestampBiases>();
-    biases->Biases = ComputeOrderingTimestampBiases(statistics, PipelineSpec.Acquire());
+    biases->Params = ComputeStreamOrderingParams(statistics, PipelineSpec.Acquire(), DynamicPipelineSpec.Acquire());
     CachedBiases_.Store(std::move(biases));
 }
 
@@ -734,14 +994,15 @@ TMessageDistributorStatusPtr TMessageDistributorState::GetStatus() const
 TMessageDistributor::TMessageDistributor(
     IJobDirectoryPtr jobDirectory,
     IChannelFactoryPtr channelFactory,
-    TStreamSpecStoragePtr streamSpecStorage)
+    TStreamSpecStoragePtr streamSpecStorage,
+    IStatusProfilerPtr statusProfiler)
     : Logger(WorkerLogger().WithTag("Component", "Distributor"))
-    , State_(New<TMessageDistributorState>(jobDirectory))
+    , State_(New<TMessageDistributorState>(jobDirectory, std::move(statusProfiler)))
     , JobDirectory_(std::move(jobDirectory))
     , ChannelFactory_(std::move(channelFactory))
     , StreamSpecStorage_(std::move(streamSpecStorage))
     , UnknownTasksThread_(New<TActionQueue>("MsgDistUnknown"))
-    , ThreadPool_(NConcurrency::CreateThreadPool(State_->DynamicSpec.Acquire()->ThreadCount, "MsgDist"))
+    , ThreadPool_(NConcurrency::CreateThreadPool(State_->DynamicPipelineSpec.Acquire()->MessageDistributor->ThreadCount, "MsgDist"))
     , SerializedInvoker_(UnknownTasksThread_->GetInvoker())
     , Profiler_(WorkerProfiler().WithPrefix("/message_distributor"))
     , SensorsOwner_(Profiler_)
@@ -761,10 +1022,10 @@ void TMessageDistributor::Initialize()
 
 TMessageDistributor::~TMessageDistributor()
 {
-    for (const auto& [_, connection] : WorkerAddressToConnection_) {
-        connection->Stop(false);
+    for (const auto& [_, worker] : DestinationWorkerStates_) {
+        worker->Connection->Stop(false);
     }
-    WorkerAddressToConnection_.clear();
+    DestinationWorkerStates_.clear();
 }
 
 void TMessageDistributor::DistributeOutputMessages(
@@ -814,12 +1075,12 @@ void TMessageDistributor::DistributeOutputMessages(
     SerializedInvoker_->Invoke(BIND(&TMessageDistributor::EnqueueProducedTasks, MakeWeak(this), Passed(std::move(tasks))));
 }
 
-void TMessageDistributor::Reconfigure(TPipelineSpecPtr pipelineSpec, TDynamicMessageDistributorSpecPtr dynamicSpec)
+void TMessageDistributor::Reconfigure(TPipelineSpecPtr pipelineSpec, TDynamicPipelineSpecPtr dynamicPipelineSpec)
 {
     YT_ASSERT_THREAD_AFFINITY_ANY();
 
-    State_->DynamicSpec.Store(std::move(dynamicSpec));
     State_->PipelineSpec.Store(std::move(pipelineSpec));
+    State_->DynamicPipelineSpec.Store(std::move(dynamicPipelineSpec));
 
     SerializedInvoker_->Invoke(BIND(&TMessageDistributor::DoReconfigure, MakeWeak(this)));
 }
@@ -833,6 +1094,8 @@ TMessageDistributorStatusPtr TMessageDistributor::GetStatus() const
 void TMessageDistributor::UpdateMessageTransferingInfo(TMessageTransferingInfoPtr messageTransferingInfo)
 {
     YT_ASSERT_THREAD_AFFINITY_ANY();
+
+    YT_VERIFY(messageTransferingInfo);
     State_->MessageTransferingInfo.Store(std::move(messageTransferingInfo));
     State_->RecomputeOrderingTimestampBiases();
 }
@@ -854,6 +1117,7 @@ bool TMessageDistributor::DoProcessUnknownTasks() noexcept
     // order is the only thing that preserves per-(sourceJob, computation, key) ordering.
     TForbidContextSwitchGuard contextSwitchGuard;
 
+    const auto completedRoutingGateGeneration = CompletedRoutingGateGeneration_;
     UnknownTaskQueueSizeGauge_.Update(UnknownTaskCount_);
 
     if (UnknownTasks_.empty()) {
@@ -863,81 +1127,141 @@ bool TMessageDistributor::DoProcessUnknownTasks() noexcept
     auto latestSnapshot = JobDirectory_->GetSnapshot();
     auto routingSnapshot = RoutingSnapshot_;
 
-    // Usually empty (everything routes); the !empty() short-circuit keeps the common path free of a
-    // lookup, and the transparent hash/eq let the rare lookup use std::tie without copying the key.
-    absl::flat_hash_set<TOrderingKey, TOrderingKeyHash, std::equal_to<>> blockedOrderingKeys;
     std::vector<TTask> rejected;
+    std::vector<TDestinationWorkerState*> workersWithPendingTasks;
     bool routedAny = false;
 
-    while (!UnknownTasks_.empty()) {
-        auto chain = std::move(UnknownTasks_.front());
-        UnknownTasks_.pop_front();
-
+    // Keeps the tasks alive for |tasks| to point into.
+    auto chains = std::exchange(UnknownTasks_, {});
+    std::vector<TTask*> tasks;
+    tasks.reserve(UnknownTaskCount_);
+    for (auto& chain : chains) {
         for (auto& task : chain) {
-            if (!latestSnapshot->IsJobAlive(task.SourceJobId)) {
-                YT_TLOG_DEBUG("MessageLifeCycle.Distributor: message was dropped because source job has been removed")
-                    .With("MessageId", task.Message->MessageId)
-                    .With("JobId", task.SourceJobId);
-                --UnknownTaskCount_; // Callback dropped without calling.
-                continue;
-            }
-
-            auto key = routingSnapshot->ComputeMessageKey(task.ComputationId, *task.Message);
-            if (!blockedOrderingKeys.empty() &&
-                blockedOrderingKeys.contains(std::tie(task.SourceJobId, task.ComputationId, key)))
-            {
-                rejected.push_back(std::move(task));
-                continue;
-            }
-
-            if (TryRouteTask(routingSnapshot, task, key)) {
-                routedAny = true;
-                --UnknownTaskCount_;
-            } else {
-                blockedOrderingKeys.emplace(task.SourceJobId, task.ComputationId, key);
-                rejected.push_back(std::move(task));
-            }
+            tasks.push_back(&task);
         }
     }
 
+    auto taskRoutes = ComputeTaskRoutes(latestSnapshot, routingSnapshot, tasks);
+
+    for (const auto& [taskPtr, taskRoute] : Zip(tasks, taskRoutes)) {
+        auto& task = *taskPtr;
+        if (!taskRoute.SourceJobAlive) {
+            YT_TLOG_DEBUG("MessageLifeCycle.Distributor: message was dropped because source job has been removed")
+                .With("MessageId", task.Message->MessageId)
+                .With("JobId", task.SourceJobId);
+
+            --UnknownTaskCount_; // Callback dropped without calling.
+            continue;
+        }
+
+        if (TryRouteTask(task, taskRoute, completedRoutingGateGeneration, &workersWithPendingTasks)) {
+            routedAny = true;
+            --UnknownTaskCount_;
+        } else {
+            rejected.push_back(std::move(task));
+        }
+    }
+
+    // Owned by DestinationWorkerStates_, which a routing pass never shrinks.
+    for (auto* worker : workersWithPendingTasks) {
+        worker->Connection->Send(std::exchange(worker->PendingTasks, {}), routingSnapshot);
+    }
+
+    // Freeing the keys and the drained chains is a sizable share of the pass.
+    ThreadPool_->GetInvoker()->Invoke(BIND([taskRoutes = std::move(taskRoutes), chains = std::move(chains)] () mutable {
+        taskRoutes.clear();
+        chains.clear();
+    }));
+
     // Retry rejected tasks first next time, but behind anything returned from a connection meanwhile.
     if (!rejected.empty()) {
+        YT_TLOG_DEBUG("MessageLifeCycle.Distributor: could not route messages; will retry")
+            .With("RejectedTaskCount", std::ssize(rejected))
+            .With("FirstMessageId", rejected.front().Message->MessageId)
+            .With("FirstSourceJobId", rejected.front().SourceJobId);
+
         UnknownTasks_.push_front(std::move(rejected));
     }
 
     return routedAny;
 }
 
-bool TMessageDistributor::TryRouteTask(
+std::vector<TMessageDistributor::TTaskRoute> TMessageDistributor::ComputeTaskRoutes(
+    const TJobDirectorySnapshotPtr& latestSnapshot,
     const TJobDirectorySnapshotPtr& routingSnapshot,
-    TTask& task,
-    const std::optional<TKey>& key) noexcept
+    const std::vector<TTask*>& tasks) noexcept
 {
     YT_ASSERT_INVOKER_AFFINITY(SerializedInvoker_);
 
-    if (!key) {
-        // Unknown computation; retry later.
-        return false;
+    std::vector<TTaskRoute> taskRoutes(tasks.size());
+    auto computeTaskRoute = [&] (i64 index) noexcept {
+        const auto& task = *tasks[index];
+        auto& taskRoute = taskRoutes[index];
+        taskRoute.SourceJobAlive = latestSnapshot->IsJobAlive(task.SourceJobId);
+        if (!taskRoute.SourceJobAlive) {
+            return;
+        }
+
+        taskRoute.Key = routingSnapshot->ComputeMessageKey(task.ComputationId, *task.Message);
+        if (taskRoute.Key) {
+            taskRoute.Route = routingSnapshot->FindRouteByKey(task.ComputationId, *taskRoute.Key);
+        }
+    };
+
+    // A single pool thread is better spent on sending.
+    if (ThreadPool_->GetThreadCount() <= 1) {
+        for (i64 index = 0; index < std::ssize(tasks); ++index) {
+            computeTaskRoute(index);
+        }
+
+        return taskRoutes;
     }
 
-    const auto* messageRoute = routingSnapshot->FindRouteByKey(task.ComputationId, *key);
+    std::vector<TFuture<void>> batchFutures;
+    for (i64 begin = 0; begin < std::ssize(tasks); begin += TaskRouteBatchSize) {
+        auto end = std::min<i64>(begin + TaskRouteBatchSize, std::ssize(tasks));
+        batchFutures.push_back(
+            BIND([&computeTaskRoute, begin, end] {
+                for (i64 index = begin; index < end; ++index) {
+                    computeTaskRoute(index);
+                }
+            })
+                .AsyncVia(ThreadPool_->GetInvoker())
+                .Run());
+    }
+
+    // Batches reference locals, so every batch must finish before failing. Routing must not switch
+    // context, so block the thread.
+    auto futureBatchResults = AllSet(std::move(batchFutures));
+    WaitUntilSet(futureBatchResults.AsVoid(), {.Strategy = EWaitForStrategy::BlockThread});
+    for (const auto& batchResult : futureBatchResults.GetOrCrash().Value()) {
+        if (!batchResult.IsOK()) {
+            YT_TLOG_FATAL("Failed to compute message routes")
+                .With(batchResult);
+        }
+    }
+
+    return taskRoutes;
+}
+
+bool TMessageDistributor::TryRouteTask(
+    TTask& task,
+    const TTaskRoute& taskRoute,
+    i64 completedRoutingGateGeneration,
+    std::vector<TDestinationWorkerState*>* workersWithPendingTasks) noexcept
+{
+    YT_ASSERT_INVOKER_AFFINITY(SerializedInvoker_);
+
+    const auto* messageRoute = taskRoute.Route;
     if (!messageRoute) {
-        YT_TLOG_DEBUG("MessageLifeCycle.Distributor: could not find route for message. Will try later")
-            .With("MessageId", task.Message->MessageId)
-            .With("SourceJobId", task.SourceJobId);
         return false;
     }
 
-    auto& destinationJobState = DestinationJobStates_[messageRoute->JobId];
-    if (!destinationJobState.CanRouteFuture) {
-        destinationJobState.CanRouteFuture = CanRouteToNewJobsFuture_;
-    }
-    if (!destinationJobState.CanRouteFuture.IsSet()) {
-        YT_TLOG_DEBUG("MessageLifeCycle.Distributor: could not route message before revision of messages in old connections is completed")
-            .With("MessageId", task.Message->MessageId)
-            .With("SourceJobId", task.SourceJobId)
-            .With("DestinationJobId", messageRoute->JobId)
-            .With("DestinationAddress", messageRoute->WorkerAddress);
+    auto& destinationJobState = DestinationJobStates_.try_emplace(
+        messageRoute->JobId,
+        RoutingGateGeneration_)
+        .first->second;
+    if (destinationJobState.RoutingGateGeneration > completedRoutingGateGeneration) {
         return false;
     }
 
@@ -947,10 +1271,10 @@ bool TMessageDistributor::TryRouteTask(
         .With("DestinationJobId", messageRoute->JobId)
         .With("DestinationAddress", messageRoute->WorkerAddress);
 
-    if (!destinationJobState.Connection) {
-        auto connectionIt = WorkerAddressToConnection_.find(messageRoute->WorkerAddress);
-        if (connectionIt == WorkerAddressToConnection_.end()) {
-            const auto currentSpec = State_->DynamicSpec.Acquire();
+    if (!destinationJobState.Worker) {
+        auto workerIt = DestinationWorkerStates_.find(messageRoute->WorkerAddress);
+        if (workerIt == DestinationWorkerStates_.end()) {
+            const auto currentSpec = State_->DynamicPipelineSpec.Acquire()->MessageDistributor;
             TWorkerConnectionPtr connection = New<TWorkerConnection>(
                 State_,
                 ChannelFactory_->CreateChannel(messageRoute->WorkerAddress),
@@ -961,19 +1285,23 @@ bool TMessageDistributor::TryRouteTask(
                 SensorsOwner_);
             connection->Reconfigure(currentSpec);
             connection->Start();
-            connectionIt = EmplaceOrCrash(
-                WorkerAddressToConnection_,
+            workerIt = EmplaceOrCrash(
+                DestinationWorkerStates_,
                 messageRoute->WorkerAddress,
-                connection);
+                New<TDestinationWorkerState>(std::move(connection)));
 
             YT_TLOG_DEBUG("Created new worker connection")
                 .With("Address", messageRoute->WorkerAddress);
         }
-        destinationJobState.Connection = connectionIt->second;
+        destinationJobState.Worker = workerIt->second;
     }
 
-    destinationJobState.Connection->Send(
-        TRoutedTask{.DestinationJobId = messageRoute->JobId, .Task = std::move(task)});
+    auto& worker = *destinationJobState.Worker;
+    if (worker.PendingTasks.empty()) {
+        workersWithPendingTasks->push_back(&worker);
+    }
+
+    worker.PendingTasks.push_back(TRoutedTask{.DestinationJobId = messageRoute->JobId, .Task = std::move(task)});
     return true;
 }
 
@@ -1001,11 +1329,11 @@ void TMessageDistributor::DoOnWorkerRemoved(const std::string& workerAddress) no
     YT_ASSERT_INVOKER_AFFINITY(SerializedInvoker_);
     TForbidContextSwitchGuard contextSwitchGuard;
 
-    if (const auto it = WorkerAddressToConnection_.find(workerAddress); it != WorkerAddressToConnection_.end()) {
+    if (const auto it = DestinationWorkerStates_.find(workerAddress); it != DestinationWorkerStates_.end()) {
         YT_TLOG_DEBUG("Remove destination worker from Distributor")
             .With("Address", workerAddress);
-        it->second->Stop();
-        WorkerAddressToConnection_.erase(it);
+        it->second->Connection->Stop();
+        DestinationWorkerStates_.erase(it);
     }
 }
 
@@ -1020,7 +1348,6 @@ void TMessageDistributor::DoOnSnapshotPublished(const TJobDirectorySnapshotPtr& 
     // Stop removed jobs and re-enqueue their tasks. The gate future resolves only once that is done,
     // so added jobs are not routed to until the returned tasks are back ahead of any later message.
     std::vector<TFuture<void>> gateFutures;
-    gateFutures.push_back(CanRouteToNewJobsFuture_);
     for (auto jobId : diff.RemovedJobs) {
         auto it = DestinationJobStates_.find(jobId);
         if (it == DestinationJobStates_.end()) {
@@ -1028,9 +1355,8 @@ void TMessageDistributor::DoOnSnapshotPublished(const TJobDirectorySnapshotPtr& 
         }
         YT_TLOG_DEBUG("Remove destination job from Distributor")
             .With("JobId", jobId);
-        // Connection is null if no messages were routed to this job yet.
-        if (it->second.Connection) {
-            auto gateFuture = it->second.Connection->StopJob(jobId)
+        if (it->second.Worker) {
+            auto gateFuture = it->second.Worker->Connection->StopJob(jobId)
                 .AsUnique()
                 .Apply(BIND([weakThis = MakeWeak(this)] (std::vector<TTask>&& tasks) {
                     if (auto this_ = weakThis.Lock()) {
@@ -1042,13 +1368,8 @@ void TMessageDistributor::DoOnSnapshotPublished(const TJobDirectorySnapshotPtr& 
         DestinationJobStates_.erase(it);
     }
 
-    if (gateFutures.size() > 1) {
-        CanRouteToNewJobsFuture_ = AllSet<void>(
-            std::move(gateFutures),
-            TFutureCombinerOptions{
-                .PropagateCancelationToInput = false,
-                .CancelInputOnShortcut = false})
-            .AsVoid();
+    if (!gateFutures.empty()) {
+        UpdateRoutingGate(std::move(gateFutures));
     }
 
     // Removed workers: tear down their (now job-less) connections.
@@ -1060,19 +1381,42 @@ void TMessageDistributor::DoOnSnapshotPublished(const TJobDirectorySnapshotPtr& 
     RoutingSnapshot_ = newSnapshot;
 }
 
+void TMessageDistributor::UpdateRoutingGate(std::vector<TFuture<void>> gateFutures) noexcept
+{
+    YT_ASSERT_INVOKER_AFFINITY(SerializedInvoker_);
+
+    const auto generation = ++RoutingGateGeneration_;
+    // Include publication in the dependency: a future becomes set before its observers run.
+    gateFutures.push_back(CanRouteToNewJobsFuture_);
+    CanRouteToNewJobsFuture_ = AllSet<void>(
+        std::move(gateFutures),
+        TFutureCombinerOptions{
+            .PropagateCancelationToInput = false,
+            .CancelInputOnShortcut = false,
+        })
+        .AsVoid()
+        .Apply(BIND([weakThis = MakeWeak(this), generation] (const TError& /*error*/) {
+            if (auto this_ = weakThis.Lock()) {
+                YT_VERIFY(this_->CompletedRoutingGateGeneration_ + 1 == generation);
+
+                this_->CompletedRoutingGateGeneration_ = generation;
+            }
+        }).AsyncVia(SerializedInvoker_));
+}
+
 void TMessageDistributor::DoReconfigure() noexcept
 {
     YT_ASSERT_INVOKER_AFFINITY(SerializedInvoker_);
 
-    const auto currentSpec = State_->DynamicSpec.Acquire();
+    const auto currentSpec = State_->DynamicPipelineSpec.Acquire()->MessageDistributor;
 
     ThreadPool_->SetThreadCount(currentSpec->ThreadCount);
 
     // Pipeline spec (computations/streams) may have changed; refresh the cached biases.
     State_->RecomputeOrderingTimestampBiases();
 
-    for (const auto& [_, connection] : WorkerAddressToConnection_) {
-        connection->Reconfigure(currentSpec);
+    for (const auto& [_, worker] : DestinationWorkerStates_) {
+        worker->Connection->Reconfigure(currentSpec);
     }
 }
 

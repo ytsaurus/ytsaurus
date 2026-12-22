@@ -9,7 +9,8 @@ from yt.environment.helpers import (
 )
 from yt.wrapper.constants import LOCAL_MODE_URL_PATTERN
 from yt.wrapper.common import generate_uuid, GB, MB
-from yt.common import YtError, require, is_process_alive, get_fqdn
+from yt.common import YtError, require, is_process_alive
+from .platform_config import apply_platform_defaults
 
 
 import yt.yson as yson
@@ -118,9 +119,6 @@ def run_components(environment, components):
             snakecase_name = name.replace("-", "_")
             camelcase_name = _to_camelcase(snakecase_name)
 
-            if "module_name" not in component:
-                component["module_name"] = f"yt.environment.components.{snakecase_name}"
-
             if "class_name" not in component:
                 component["class_name"] = camelcase_name
 
@@ -130,13 +128,18 @@ def run_components(environment, components):
             if "count" not in component["config"]:
                 component["config"]["count"] = 1
 
-            module_name = component["module_name"]
+            module_name = component.get("module_name", f"yt.environment.components.{snakecase_name}")
             class_name = component["class_name"]
             config = component["config"]
 
-            module = None
             try:
-                module = importlib.import_module(module_name)
+                try:
+                    module = importlib.import_module(module_name)
+                except ModuleNotFoundError as error:
+                    if "module_name" in component or error.name != module_name:
+                        raise
+                    # Arcadia derives the module name from the source path when PY_SRCS has no namespace.
+                    module = importlib.import_module(f"yt.python.{module_name}")
             except ImportError:
                 logger.warning(f"Failed to import {module_name}, install it if you want to start {name}")
                 continue
@@ -149,6 +152,8 @@ def run_components(environment, components):
     for c in component_runners:
         c.wait()
         c.init()
+
+    return component_runners
 
 
 def start(master_count=1,
@@ -237,7 +242,7 @@ def start(master_count=1,
     sandbox_path = os.path.join(path, sandbox_id)
     sandbox_tmpfs_path = os.path.join(tmpfs_path, sandbox_id) if tmpfs_path else None
 
-    watcher_config = _load_config(watcher_config)
+    watcher_config = dict(_load_config(watcher_config))
 
     if jobs_resource_limits is None:
         jobs_resource_limits = {
@@ -325,7 +330,7 @@ def start(master_count=1,
         jobs_resource_limits=jobs_resource_limits,
         node_port_set_size=node_port_set_size,
         listen_port_pool=listen_port_pool,
-        fqdn=fqdn or get_fqdn(),
+        fqdn=fqdn,
         optimize_config=True,
         node_memory_limit_addition=500*MB + 200*MB + 500*MB,
         primary_cell_tag=cell_tag,
@@ -347,6 +352,8 @@ def start(master_count=1,
         enable_multidaemon=enable_multidaemon,
         tcmalloc_profile_sampling_rate=tcmalloc_profile_sampling_rate,
     )
+
+    apply_platform_defaults(yt_config, watcher_config)
 
     environment = YTInstance(
         sandbox_path,

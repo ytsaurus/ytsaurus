@@ -1,5 +1,7 @@
 #pragma once
 
+#include <yt/yt/flow/library/cpp/client/public.h>
+
 #include <yt/yt/flow/library/cpp/common/public.h>
 
 namespace NYT::NFlow {
@@ -31,9 +33,9 @@ struct TNodeInfoBase
     //! Guid of node process.
     TIncarnationId IncarnationId;
 
-    //! VCPU factor on node. CpuLimit * VcpuFactor = VcpuLimit where CpuLimit is physical CPU limit in milli-cores (1000 = 1 core).
+    //! Effective CPU-to-vCPU conversion factor, including overrides and the CPU-budget fallback.
     std::optional<double> VcpuFactor;
-    //! Virtual CPU limit on node, in milli-vcores.
+    //! Effective CPU budget in milli-vCPU, including allocation and explicit caps.
     std::optional<double> VcpuLimit;
 
     std::string BuildVersion;
@@ -52,6 +54,9 @@ struct TNodeInfoBase
 
     // Name + RpcAddress + IncarnationId.
     std::string GetIdentifyingString() const;
+
+    //! Suggested automatic pool size derived from the CPU budget, rounded up to at least one thread.
+    std::optional<int> GetCpuCount() const;
 };
 
 void ToProto(NProto::TNodeInfo* protoInfo, const TNodeInfoBase& info);
@@ -95,7 +100,7 @@ void RegisterNodeInfoStruct(TRegistrar registrar)
         .Default();
     registrar.BaseClassParameter("build_type", &TNodeInfoBase::BuildType)
         .Default();
-    registrar.BaseClassParameter("certificate_pem", &TNodeInfoBase::CertificatePem)
+    registrar.BaseClassParameter(std::string(LeaderControllerCertificatePemField), &TNodeInfoBase::CertificatePem)
         .Optional();
     registrar.BaseClassParameter("certificate_sha256", &TNodeInfoBase::CertificateSha256)
         .Optional();

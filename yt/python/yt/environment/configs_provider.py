@@ -757,6 +757,18 @@ def _build_kafka_proxy_configs(multidaemon_config_output,
 
         config["monitoring_port"] = next(ports_generator)
 
+        if yt_config.enable_tls and yt_config.kafka_cert is not None:
+            config["server"] = {
+                "credentials": {
+                    "cert_chain": {
+                        "file_name": yt_config.kafka_cert,
+                    },
+                    "private_key": {
+                        "file_name": yt_config.kafka_cert_key,
+                    },
+                },
+            }
+
         multidaemon_config_output["daemons"][f"kafka_proxy_{index}"] = {
             "type": "kafka_proxy",
             "config": config,
@@ -1141,6 +1153,10 @@ def _build_node_configs(multidaemon_config_output,
     configs = []
     addresses = []
 
+    store_location_media = yt_config.store_location_media
+    store_location_count = (
+        len(store_location_media) if store_location_media is not None else yt_config.store_location_count)
+
     for index in range(yt_config.node_count):
         config = default_config.get_node_config()
 
@@ -1250,7 +1266,7 @@ def _build_node_configs(multidaemon_config_output,
 
         store_location_configs = []
 
-        for location_index in range(yt_config.store_location_count):
+        for location_index in range(store_location_count):
             store_location_config = {
                 "low_watermark": 0,
                 "high_watermark": 0,
@@ -1275,6 +1291,9 @@ def _build_node_configs(multidaemon_config_output,
             else:
                 store_location_config["path"] = os.path.join(node_dirs[index], "chunk_store/{0}".format(location_index))
 
+            if store_location_media is not None:
+                store_location_config["medium_name"] = store_location_media[location_index]
+
             store_location_configs.append(store_location_config)
 
         set_at(config, "data_node/store_locations", store_location_configs)
@@ -1282,6 +1301,7 @@ def _build_node_configs(multidaemon_config_output,
 
         layer_location_config = {
             "low_watermark": 1,
+            # COMPAT(krasovav): Older nodes need the layer path relative to the container root.
             "location_is_absolute": False,
         }
 

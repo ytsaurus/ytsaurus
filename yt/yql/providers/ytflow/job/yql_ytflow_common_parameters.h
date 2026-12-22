@@ -29,7 +29,6 @@ struct TCommonMapParameters
     : public TCommonOperationParameters
 {
     TString LambdaFile;
-    bool InjectInputMessageId;
     ESourceType SourceType;
 
     REGISTER_YSON_STRUCT(TCommonMapParameters);
@@ -37,6 +36,6 @@ struct TCommonMapParameters
     static void Register(TRegistrar registrar);
 };
 
-void ValidateMapSpec(const NYT::NFlow::TComputationSpec& spec);
+void ValidateMapSpec(const NYT::NFlow::TComputationSpec& spec, const NYT::NFlow::TSpecValidationContext& context);
 
 } // namespace NYql::NYtflow

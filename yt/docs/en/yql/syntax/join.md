@@ -45,6 +45,8 @@ Since columns in YQL are identified by their names, and you can't have two colum
 
 `NULL` is a special value to denote nothing. Hence, `NULL` values on both sides are not treated as equal to each other. This eliminates ambiguity in some types of `JOIN` and avoids a giant Cartesian product otherwise created.
 
+`JOIN` treats `NaN` values in matching key columns as equal.
+
 {% endnote %}
 
 ## Conditions for joining (Join_Condition)
@@ -146,7 +148,7 @@ results in:
 
 
 
-## JOIN execution strategies in {{product-name}}
+## JOIN execution strategies in {{product-name}} {#join-execution-strategies-in-ytsaurus} {#join_strategy}
 
 ### Introduction
 
@@ -387,7 +389,7 @@ Sharded MapJoin is only possible for certain `JOIN` types (`INNER`,`CROSS`, and 
 
 `yt.MapJoinLimit` set to 0 disables the MapJoin strategy.
 
-### StarJoin strategy
+### StarJoin strategy {#starjoin-strategy} {#starjoin}
 
 This strategy makes it possible to perform several subsequent `JOIN`s at once through a single Reduce operation.
 
@@ -416,7 +418,7 @@ When you specify the hint:
 
 | Name | Description |
 | --- | --- |
-| [`yt.JoinEnableStarJoin`](pragma/yt.md#ytjoinenablestarjoin) | Enables/disables StarJoin strategy selection (enabled by default) |
+| `yt.JoinEnableStarJoin` | Enables/disables StarJoin strategy selection (enabled by default) |
 
 ### Strategy selection sequence
 

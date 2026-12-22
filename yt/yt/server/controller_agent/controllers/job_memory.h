@@ -4,11 +4,32 @@
 
 #include <yt/yt/server/lib/chunk_pools/chunk_pool.h>
 
+#include <yt/yt/ytlib/scheduler/public.h>
+
+#include <yt/yt/core/misc/public.h>
+
 namespace NYT::NControllerAgent::NControllers {
 
 ////////////////////////////////////////////////////////////////////////////////
 
 i64 GetFootprintMemorySize();
+
+i64 GetTotalTmpfsSize(const NScheduler::TUserJobSpec& spec);
+
+void ValidateUserJobTmpfsSize(const NScheduler::TUserJobSpec& spec);
+
+TLogDigestConfigPtr CreateUserJobMemoryDigestConfig(
+    const NScheduler::TUserJobSpec& spec,
+    bool enableAdaptiveTmpfsMemoryReserve,
+    double relativePrecision);
+
+// COMPAT(pavook): Falls back to separate peaks for old job proxies, and to tmpfs capacity if its usage is absent.
+std::optional<i64> FindUserJobMaxMemoryUsage(
+    const TStatistics& statistics,
+    const NScheduler::TUserJobSpec& spec,
+    bool includeTmpfs);
+
+i64 GetUserJobMaxMemoryUsageForOverdraft(const TStatistics& statistics);
 
 i64 GetInputIOMemorySize(
     const NScheduler::TJobIOConfigPtr& ioConfig,
@@ -46,7 +67,6 @@ private:
     i64 ReservedMemoryForJobProxyWithFixedBuffer_ = 0;
     i64 ReservedMemoryForJobProxyWithEstimatedBuffer_ = 0;
 
-    PHOENIX_DECLARE_FRIEND();
     PHOENIX_DECLARE_TYPE(TOverrunTableWriteBufferMemoryInfo, 0x91e6b3f8);
 };
 

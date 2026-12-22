@@ -1,5 +1,6 @@
 from conftest_lib.conftest_queries import *  # noqa
-from conftest_lib.conftest_queries import QueryTracker, update_query_tracker_environment
+from conftest_lib.conftest_queries import (
+    QueryTracker, build_query_tracker_config, update_query_tracker_environment)
 
 from common import merge_old_dynconfig_into_new_static
 
@@ -32,7 +33,7 @@ class YqlAgent():
         config = {
             "count": count,
             "path": yatest.common.binary_path("yt/yql/agent/bin"),
-            "mr_job_bin": yatest.common.binary_path("yt/yql/tools/mrjob/mrjob"),
+            "mr_job_bin": yatest.common.binary_path("yt/yql/tools/mrjob/impl/mrjob"),
             "mr_job_udfs_dir": yatest.common.binary_path("yql/essentials/udfs/common"),
             "native_client_supported": True,
             "libraries": libraries,
@@ -42,18 +43,18 @@ class YqlAgent():
 
         initial_dynamic_config = config.get("initial_dynamic_config")
         if initial_dynamic_config is not None:
-            self.apply_dynamic_config(initial_dynamic_config)
+            self.apply_dynamic_config(initial_dynamic_config, flavor=config["initial_dynamic_config_flavor"])
 
     def render_gateways_conf(self, env):
         gateways_text = self.yql_agent.render_gateways_conf()
         return Parse(gateways_text, gateways_config_pb2.TGatewaysConfig())
 
-    def apply_dynamic_config(self, dynconfig):
+    def apply_dynamic_config(self, dynconfig, flavor="default"):
         if self.yql_agent.config.get("enable_qtworker", False) and "gateways" in dynconfig:
             config = self.render_gateways_conf(self.yql_agent.env)
 
             merge_old_dynconfig_into_new_static(config, dynconfig["gateways"])
-            filename = "//sys/yql_agent/proto_gateways/default.conf"
+            filename = f"//sys/yql_agent/proto_gateways/{flavor}.conf"
             create("file", filename, recursive=True, force=True)
             write_file(filename, MessageToString(config).encode('utf-8'))
 
@@ -147,6 +148,7 @@ def build_yql_agent_config(cls):
     config["subprocess_count"] = getattr(cls, "YQL_SUBPROCESS_COUNT", None)
     config["dynamic_config_update_period"] = getattr(cls, "DYNAMIC_CONFIG_UPDATE_PERIOD", "1s")
     config["initial_dynamic_config"] = getattr(cls, "YQL_AGENT_INITIAL_DYNAMIC_CONFIG", None)
+    config["initial_dynamic_config_flavor"] = getattr(cls, "INITIAL_DYNAMIC_CONFIG_FLAVOR", "default")
     config["use_token_resolver"] = getattr(cls, "YQL_USE_TOKEN_RESOLVER", False)
 
     if getattr(cls, "YQL_QTWORKER", False):
@@ -154,12 +156,11 @@ def build_yql_agent_config(cls):
             raise YtError("YQL_QTWORKER and YQL_SUBPROCESS_COUNT cannot be set together")
         config["enable_qtworker"] = True
         config["qtworker_path"] = yatest.common.binary_path("yt/yql/tools/qtworker/qtworker")
-        config["qtworker_worker_conf"] = yatest.common.source_path("yt/yql/cfg/tests/worker.conf")
-        config["qtworker_fs_conf"] = yatest.common.source_path("yt/yql/cfg/tests/fs.conf")
         config["qtworker_gateways_conf"] = yatest.common.source_path(
             "yt/yql/cfg/tests/gateways.conf")
         config["qtworker_udf_resolver_path"] = yatest.common.binary_path(
-            "yql/essentials/tools/udf_resolver/udf_resolver")
+            "yql/essentials/tools/udf_resolver/impl/udf_resolver"
+        )
         config["qtworker_udf_dep_stub_path"] = yatest.common.binary_path(
             "yql/essentials/tools/udf_dep_stub/libyql_udf_dep_stub.so")
         config["qtworker_skip_instances"] = getattr(cls, "YQL_QTWORKER_SKIP_INSTANCES", None)
@@ -205,7 +206,8 @@ def yql_env(request):
         agent.yql_agent.run()
 
         qt = stack.enter_context(QueryTracker(cls.Env, getattr(cls, "NUM_QUERY_TRACKERS", 1),
-                                              dedicated_tablet_cell_bundle=QT_STATE_BUNDLE))
+                                              dedicated_tablet_cell_bundle=QT_STATE_BUNDLE,
+                                              config=build_query_tracker_config(cls)))
         update_query_tracker_environment(cls, qt)
 
         # Block on the agent only now; its init() probe query needs the query-tracker up.

@@ -12,19 +12,56 @@ import (
 )
 
 type File struct {
-	FileName            string `yson:"file_name,attr,omitempty"`
-	Format              any    `yson:"format,attr,omitempty"`
-	Executable          bool   `yson:"executable,attr,omitempty"`
-	BypassArtifactCache bool   `yson:"bypass_artifact_cache,attr,omitempty"`
+	FileName            string     `yson:"file_name,attr,omitempty"`
+	Format              any        `yson:"format,attr,omitempty"`
+	Executable          bool       `yson:"executable,attr,omitempty"`
+	BypassArtifactCache bool       `yson:"bypass_artifact_cache,attr,omitempty"`
+	OriginalPath        ypath.Path `yson:"original_path,attr,omitempty"`
 
 	CypressPath ypath.Path `yson:",value"`
 }
 
 type DiskRequest struct {
-	DiskSpace  int64  `yson:"disk_space,omitempty"`
-	InodeCount int64  `yson:"inode_count,omitempty"`
-	Account    string `yson:"account,omitempty"`
-	MediumName string `yson:"medium_name,omitempty"`
+	DiskSpace  int64    `yson:"disk_space,omitempty"`
+	InodeCount int64    `yson:"inode_count,omitempty"`
+	Account    string   `yson:"account,omitempty"`
+	MediumName string   `yson:"medium_name,omitempty"`
+	NBDDisk    *NBDDisk `yson:"nbd_disk,omitempty"`
+}
+
+type NBDDisk struct {
+	DataNodeRPCTimeout            yson.Duration `yson:"data_node_rpc_timeout,omitempty"`
+	DataNodeAddress               string        `yson:"data_node_address,omitempty"`
+	MasterRPCTimeout              yson.Duration `yson:"master_rpc_timeout,omitempty"`
+	MinDataNodeCount              int           `yson:"min_data_node_count,omitempty"`
+	MaxDataNodeCount              int           `yson:"max_data_node_count,omitempty"`
+	DataNodeNBDServiceRPCTimeout  yson.Duration `yson:"data_node_nbd_service_rpc_timeout,omitempty"`
+	DataNodeNBDServiceMakeTimeout yson.Duration `yson:"data_node_nbd_service_make_timeout,omitempty"`
+	MultiplexingParallelism       int           `yson:"multiplexing_parallelism,omitempty"`
+}
+
+type VolumeLayer struct {
+	Path ypath.Path `yson:"path"`
+}
+
+type VolumeDiskRequest struct {
+	Type       string   `yson:"type"`
+	DiskSpace  int64    `yson:"disk_space"`
+	InodeCount int64    `yson:"inode_count,omitempty"`
+	Account    string   `yson:"account,omitempty"`
+	MediumName string   `yson:"medium_name,omitempty"`
+	NBDDisk    *NBDDisk `yson:"nbd_disk,omitempty"`
+}
+
+type Volume struct {
+	DiskRequest *VolumeDiskRequest `yson:"disk_request,omitempty"`
+	Layers      []VolumeLayer      `yson:"layers,omitempty"`
+}
+
+type VolumeMount struct {
+	VolumeID string `yson:"volume_id"`
+	Path     string `yson:"mount_path"`
+	ReadOnly bool   `yson:"is_read_only,omitempty"`
 }
 
 type UserScript struct {
@@ -33,12 +70,19 @@ type UserScript struct {
 	// mapreduce package uses command for it's own purpose. User should not set this field.
 	Command string `yson:"command"`
 
+	// DockerImage runs the job inside this image (requires a CRI job environment).
+	//
+	// Registry credentials, if needed, are passed in the operation's secure vault under the "docker_auth" key.
+	DockerImage string `yson:"docker_image,omitempty"`
+
 	Format             any               `yson:"format,omitempty"`
 	InputFormat        any               `yson:"input_format,omitempty"`
 	OutputFormat       any               `yson:"output_format,omitempty"`
 	Environment        map[string]string `yson:"environment,omitempty"`
 	FilePaths          []File            `yson:"file_paths,omitempty"`
 	LayerPaths         []ypath.Path      `yson:"layer_paths,omitempty"`
+	Volumes            map[string]Volume `yson:"volumes,omitempty"`
+	JobVolumeMounts    []VolumeMount     `yson:"job_volume_mounts,omitempty"`
 	MakeRootFSWritable bool              `yson:"make_rootfs_writable,omitempty"`
 
 	TmpfsPath string `yson:"tmpfs_path,omitempty"`
@@ -151,7 +195,7 @@ type Spec struct {
 
 	ResourceLimits *ResourceLimits `yson:"resource_limits,omitempty"`
 
-	SecureVault map[string]string `yson:"secure_vault,omitempty"`
+	SecureVault map[string]any `yson:"secure_vault,omitempty"`
 
 	InputTablePaths        []ypath.YPath `yson:"input_table_paths,omitempty"`
 	OutputTablePaths       []ypath.YPath `yson:"output_table_paths,omitempty"`
@@ -272,8 +316,15 @@ func (s *Spec) SetOutput(path ypath.YPath) *Spec {
 }
 
 func (s *Spec) AddSecureVaultVar(name, value string) *Spec {
+	return s.AddSecureVaultValue(name, value)
+}
+
+// AddSecureVaultValue puts a structured value into the secure vault.
+//
+// For example, the "docker_auth" entry read by a CRI job environment is a map with "username" and "password" keys.
+func (s *Spec) AddSecureVaultValue(name string, value any) *Spec {
 	if s.SecureVault == nil {
-		s.SecureVault = map[string]string{}
+		s.SecureVault = map[string]any{}
 	}
 
 	s.SecureVault[name] = value

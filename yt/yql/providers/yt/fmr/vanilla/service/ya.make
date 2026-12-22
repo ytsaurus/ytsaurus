@@ -38,11 +38,12 @@ PEERDIR(
     yql/essentials/public/udf/service/terminate_policy
     yql/essentials/sql/pg
     yql/essentials/core/file_storage
+    yql/essentials/core/file_storage/impl
     yql/essentials/utils
     yql/essentials/utils/backtrace
     yql/essentials/utils/log
 )
 
-YQL_LAST_ABI_VERSION()
+YQL_CURRENT_ABI_VERSION()
 
 END()

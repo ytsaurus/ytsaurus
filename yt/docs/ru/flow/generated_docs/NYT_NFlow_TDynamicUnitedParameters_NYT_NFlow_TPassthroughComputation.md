@@ -5,6 +5,14 @@
 
 #|
 || **Параметр** | **Описание** ||
+|| `key_count_partitioning` | **Тип**: `NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicKeyCountPartitioningSpec](./all_yson_structs#NYT_NFlow_TDynamicKeyCountPartitioningSpec)`>`
+**Значение по умолчанию**: `{}`
+Настройки разбиения по числу ключей в партиции. ||
+|| `throughput_warmup_period` | **Тип**: `std::optional<`[TDuration](./all_yson_structs#TDuration)`>`
+Окно измерений Throughput для этого Computation. Если не задано, используется глобальный warmup_period. Увеличьте для длинных батчей или волнообразного потока. ||
+|| `throughput_max_exploration_factor` | **Тип**: `double`
+**Значение по умолчанию**: `8.0`
+Коэффициент предела роста Throughput без подтверждённого увеличения Processed. Предел равен коэффициенту, умноженному на исходное число партиций и отношение лучшей подтверждённой скорости к исходной. Увеличьте для вычислений, которым нужно больше партиций до первого полезного разделения нагрузки. Не отменяет max_partition_count и независимые предложения прежних критериев. ||
 || `desired_partition_count` | **Тип**: `std::optional<int>`
  ||
 || `min_partition_count` | **Тип**: `std::optional<int>`
@@ -13,6 +21,8 @@
  ||
 || `sink_channel_multiplier` | **Тип**: `std::optional<int>`
  ||
+|| `resource_balancing_partitions_per_worker` | **Тип**: `std::optional<int>`
+Предлагаемое число партиций на занятый воркер для компьютейшенов с балансировщиком ResourceQueue. По умолчанию 20. Значение 0 отключает критерий. Предложение участвует в общем выборе числа партиций при старом автопартиционировании и при throughput autoscaling. Сохраняется прежний запас при уменьшении числа партиций. Если этот критерий побеждает, веса для нарезки по пивотам определяются входным потоком сообщений в секунду. ||
 || `desired_average_partition_cpu_load` | **Тип**: `std::optional<double>`
  ||
 || `desired_average_partition_memory_used` | **Тип**: `std::optional<double>`
@@ -26,7 +36,7 @@
 || `allowed_partition_count_deviation` | **Тип**: `std::optional<double>`
  ||
 || `partition_count_double_delay` | **Тип**: `std::optional<`[TDuration](./all_yson_structs#TDuration)`>`
- ||
+Опорная задержка удвоения числа партиций. Перенарезка по весам может менять границы без изменения числа партиций. Её задержка делится на min(1 + CV, 10). CV — отношение стандартного отклонения текущих весов партиций к их среднему. Чем сильнее перекос, тем меньше ожидание. Перемещение границ не перезапускает задержку изменения числа партиций. ||
 || `partition_count_half_delay` | **Тип**: `std::optional<`[TDuration](./all_yson_structs#TDuration)`>`
  ||
 || `weight_multiplier` | **Тип**: `double`

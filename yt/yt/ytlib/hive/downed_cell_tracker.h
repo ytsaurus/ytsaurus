@@ -1,6 +1,6 @@
 #include "public.h"
 
-#include <library/cpp/yt/threading/spin_lock.h>
+#include <library/cpp/yt/system/spin_lock.h>
 
 namespace NYT::NHiveClient {
 
@@ -29,18 +29,23 @@ public:
 
     bool IsEmpty() const;
     bool IsDowned(NElection::TCellId cellId) const;
+
 private:
     using TExpirationListType = std::list<std::pair<TInstant, NElection::TCellId>>;
 
     std::atomic<TDuration> ChaosCellExpirationTime_;
     std::atomic<TDuration> TabletCellExpirationTime_;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, SpinLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, SpinLock_);
     THashMap<NElection::TCellId, TExpirationListType::iterator> DownedCellIds_;
-    TExpirationListType ExpirationList_;
+    TExpirationListType ChaosCellExpirationList_;
+    TExpirationListType TabletCellExpirationList_;
     std::atomic<bool> IsEmpty_ = true;
 
-    bool GuardedExpire(TInstant now, const TGuard<NThreading::TSpinLock>& /*guard*/);
+    bool GuardedExpire(TInstant now, const TGuard<TSpinLock>& guard);
+    void CleanupExpired(TInstant now, const TGuard<TSpinLock>& guard);
+    void RemoveExpiredCells(TExpirationListType* expirationList, TInstant now, const TGuard<TSpinLock>& guard);
+    TExpirationListType& GetExpirationList(NElection::TCellId cellId);
     TInstant GetExpirationTime(NElection::TCellId cellId, TInstant now) const;
 };
 

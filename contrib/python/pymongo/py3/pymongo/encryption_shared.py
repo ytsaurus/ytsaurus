@@ -19,7 +19,7 @@ from __future__ import annotations
 import contextlib
 import enum
 from collections.abc import Iterator
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any
 
 try:
     from pymongocrypt.mongocrypt import MongoCryptOptions  # type:ignore[import-untyped]
@@ -28,7 +28,12 @@ except ImportError:
 
 from bson.errors import BSONError
 from pymongo.errors import EncryptionError
-from pymongo.results import BulkWriteResult
+
+if TYPE_CHECKING:
+    from pymongo.results import BulkWriteResult
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 @contextlib.contextmanager
@@ -45,22 +50,26 @@ def _wrap_encryption_errors() -> Iterator[None]:
 
 
 class RewrapManyDataKeyResult:
-    """Result object returned by a
-    :meth:`~pymongo.encryption.ClientEncryption.rewrap_many_data_key` or :meth:`~pymongo.asynchronous.encryption.AsyncClientEncryption.rewrap_many_data_key` operation.
+    """Result of a rewrap_many_data_key operation.
+
+    Returned by :meth:`~pymongo.encryption.ClientEncryption.rewrap_many_data_key` or
+    :meth:`~pymongo.asynchronous.encryption.AsyncClientEncryption.rewrap_many_data_key`.
 
     .. versionadded:: 4.2
     """
 
-    def __init__(self, bulk_write_result: Optional[BulkWriteResult] = None) -> None:
+    def __init__(self, bulk_write_result: BulkWriteResult | None = None) -> None:
         self._bulk_write_result = bulk_write_result
 
     @property
-    def bulk_write_result(self) -> Optional[BulkWriteResult]:
-        """The result of the bulk write operation used to update the key vault
-        collection with one or more rewrapped data keys. If
-        :meth:`~pymongo.encryption.ClientEncryption.rewrap_many_data_key` or :meth:`~pymongo.asynchronous.encryption.AsyncClientEncryption.rewrap_many_data_key` does not
-        find any matching keys to rewrap, no bulk write operation will be executed
-        and this field will be ``None``.
+    def bulk_write_result(self) -> BulkWriteResult | None:
+        """The result of the bulk write used to update the key vault collection.
+
+        The bulk write updates the key vault collection with one or more rewrapped data keys. If
+        :meth:`~pymongo.encryption.ClientEncryption.rewrap_many_data_key` or
+        :meth:`~pymongo.asynchronous.encryption.AsyncClientEncryption.rewrap_many_data_key` does
+        not find any matching keys to rewrap, no bulk write operation will be executed and this
+        field will be ``None``.
         """
         return self._bulk_write_result
 
@@ -90,13 +99,6 @@ class Algorithm(str, enum.Enum):
 
     .. versionadded:: 4.9
     """
-    RANGEPREVIEW = "RangePreview"
-    """**DEPRECATED** - RangePreview.
-
-    .. note:: Support for RangePreview is deprecated. Use :attr:`Algorithm.RANGE` instead.
-
-    .. versionadded:: 4.4
-    """
     STRING = "String"
     """String.
 
@@ -114,6 +116,10 @@ class Algorithm(str, enum.Enum):
 class QueryType(str, enum.Enum):
     """An enum that defines the supported values for explicit encryption query_type.
 
+    .. versionchanged:: 4.20
+       Removed the beta query types ``PREFIXPREVIEW``, ``SUFFIXPREVIEW``,
+       and ``SUBSTRINGPREVIEW``.
+
     .. versionadded:: 4.2
     """
 
@@ -124,14 +130,6 @@ class QueryType(str, enum.Enum):
     """Used to encrypt a value for a range query.
 
     .. versionadded:: 4.9
-    """
-
-    RANGEPREVIEW = "RangePreview"
-    """**DEPRECATED** - Used to encrypt a value for a rangePreview query.
-
-    .. note:: Support for RangePreview is deprecated. Use :attr:`QueryType.RANGE` instead.
-
-    .. versionadded:: 4.4
     """
 
     PREFIX = "prefix"
@@ -156,36 +154,6 @@ class QueryType(str, enum.Enum):
     Used for the ``$encStrContains`` operator. Requires MongoDB 9.0+.
 
     .. versionadded:: 4.18
-    """
-
-    PREFIXPREVIEW = "prefixPreview"
-    """**BETA** - Used to encrypt a value for a prefixPreview query.
-
-    .. note:: The preview query types are for experimental workloads only and
-       are only supported by MongoDB versions before 9.0. Use
-       :attr:`QueryType.PREFIX` instead.
-
-    .. versionadded:: 4.15
-    """
-
-    SUFFIXPREVIEW = "suffixPreview"
-    """**BETA** - Used to encrypt a value for a suffixPreview query.
-
-    .. note:: The preview query types are for experimental workloads only and
-       are only supported by MongoDB versions before 9.0. Use
-       :attr:`QueryType.SUFFIX` instead.
-
-    .. versionadded:: 4.15
-    """
-
-    SUBSTRINGPREVIEW = "substringPreview"
-    """**BETA** - Used to encrypt a value for a substringPreview query.
-
-    .. note:: The preview query types are for experimental workloads only and
-       are only supported by MongoDB versions before 9.0. Use
-       :attr:`QueryType.SUBSTRING` instead.
-
-    .. versionadded:: 4.15
     """
 
 

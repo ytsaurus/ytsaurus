@@ -1,0 +1,13 @@
+JAVA_CONTRIB()
+
+VERSION(1.0)
+
+LICENSE(MIT)
+
+JAR_RESOURCE(2053146809)
+
+SRC_RESOURCE(2053149470)
+
+ORIGINAL_SOURCE(https://www.github.com/KevinStern/software-and-algorithms)
+
+END()

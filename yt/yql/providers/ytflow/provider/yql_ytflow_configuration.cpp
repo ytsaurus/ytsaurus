@@ -1,13 +1,85 @@
 #include "yql_ytflow_configuration.h"
+
 #include "yql_ytflow_constants.h"
 
-#include <util/string/split.h>
+#include <yql/essentials/ast/yql_expr.h>
 #include <yql/essentials/utils/yql_panic.h>
 
+#include <util/string/cast.h>
 #include <util/string/join.h>
+#include <util/string/split.h>
 
 
 namespace NYql {
+
+TYtflowSettings::TConstPtr TYtflowConfiguration::Snapshot() const
+{
+    return std::make_shared<const TYtflowSettings>(*this);
+}
+
+void TYtflowConfiguration::FreezeZeroVersion()
+{
+    if (FrozenSettings_.empty()) {
+        FrozenSettings_.push_back(Snapshot());
+    }
+}
+
+void TYtflowConfiguration::PromoteVersion(const TExprNode& node)
+{
+    NodeIdToVer_[node.UniqueId()] = FrozenSettings_.size();
+    FrozenSettings_.push_back(Snapshot());
+}
+
+size_t TYtflowConfiguration::FindNodeVer(const TExprNode& node)
+{
+    if (const auto it = NodeIdToVer_.find(node.UniqueId()); it != NodeIdToVer_.end()) {
+        return it->second;
+    }
+
+    size_t version = 0;
+    for (const auto& child : node.Children()) {
+        version = Max(version, FindNodeVer(*child));
+    }
+    NodeIdToVer_.emplace(node.UniqueId(), version);
+    return version;
+}
+
+void TYtflowConfiguration::CopyNodeVer(const TExprNode& from, const TExprNode& to)
+{
+    const auto version = FindNodeVer(from);
+    NodeIdToVer_.emplace(to.UniqueId(), version);
+}
+
+TYtflowSettings::TConstPtr TYtflowConfiguration::GetSettingsForNode(const TExprNode& node)
+{
+    FreezeZeroVersion();
+    const auto version = FindNodeVer(node);
+    YQL_ENSURE(version < FrozenSettings_.size());
+    return FrozenSettings_[version];
+}
+
+void TYtflowConfiguration::ClearVersions()
+{
+    FrozenSettings_.clear();
+    NodeIdToVer_.clear();
+}
+
+TYtflowConfiguration::TState TYtflowConfiguration::GetState() const
+{
+    return {FrozenSettings_, NodeIdToVer_, Snapshot()};
+}
+
+void TYtflowConfiguration::RestoreState(TState&& state)
+{
+    FrozenSettings_ = std::move(state.FrozenSettings);
+    NodeIdToVer_ = std::move(state.NodeIdToVer);
+    static_cast<TYtflowSettings&>(*this) = *state.Snapshot;
+}
+
+NYtflow::EPipelineCreateMode TYtflowSettings::GetPipelineCreateMode() const
+{
+    return PipelineCreateMode.Get().GetOrElse(NYtflow::EPipelineCreateMode::Replace);
+}
 
 TString TYtflowSettings::GetRuntimeCluster() const
 {
@@ -56,21 +128,6 @@ bool TYtflowSettings::GetYtConsumerVital() const
     return YtConsumerVital.Get().GetOrElse(false);
 }
 
-TString TYtflowSettings::GetYtProducerPath() const
-{
-    if (auto ytProducerPath = YtProducerPath.Get()) {
-        return *ytProducerPath;
-    }
-
-    auto ytProducerDirectoryString = YtProducerDirectory.Get().GetOrElse(
-        Join('/', GetPipelinePath(), YTFLOW_SUBDIRECTORY, YT_PRODUCERS_SUBDIRECTORY));
-
-    auto ytProducerNameString = YtProducerName.Get().GetOrElse(
-        TString(DEFAULT_YT_PRODUCER_NAME));
-
-    return Join('/', ytProducerDirectoryString, ytProducerNameString);
-}
-
 bool TYtflowSettings::GetEnableComputationPatternResources() const
 {
     // Service configurations set this explicitly. Keep the conservative fallback
@@ -85,11 +142,20 @@ TYtflowConfiguration::TYtflowConfiguration()
     REGISTER_SETTING(*this, Cluster);
     REGISTER_SETTING(*this, PathPrefix);
 
+    REGISTER_SETTING(*this, ComputationNamePrefix);
+
     REGISTER_SETTING(*this, TabletCellBundle);
     REGISTER_SETTING(*this, Account);
     REGISTER_SETTING(*this, PrimaryMedium);
     REGISTER_SETTING(*this, Pool);
 
+    REGISTER_SETTING(*this, PipelineCreateMode)
+        .Parser([](const TString& value) {
+            return FromString<NYtflow::EPipelineCreateMode>(value);
+        })
+        .Serializer([](NYtflow::EPipelineCreateMode value) {
+            return ToString(value);
+        });
     REGISTER_SETTING(*this, GracefulUpdate);
     REGISTER_SETTING(*this, UpdateTimeout)
         .Lower(TDuration::Zero());
@@ -104,8 +170,16 @@ TYtflowConfiguration::TYtflowConfiguration()
         .Lower(TDuration::Zero());
 
     REGISTER_SETTING(*this, _ControllerConfig);
+    REGISTER_SETTING(*this, _ControllerConnectorConfig);
+    REGISTER_SETTING(*this, _EnablePortoResourceTracker);
+    REGISTER_SETTING(*this, _SolomonExporterConfig);
 
     REGISTER_SETTING(*this, _JobManagerConfig);
+    REGISTER_SETTING(*this, _ComputationConfig);
+    REGISTER_SETTING(*this, _YtQueueSourceUpdateInfoPeriod)
+        .Lower(TDuration::MilliSeconds(1));
+    REGISTER_SETTING(*this, _LogbrokerSourceUpdateInfoPeriod)
+        .Lower(TDuration::MilliSeconds(1));
 
     REGISTER_SETTING(*this, _FiniteStreams);
     REGISTER_SETTING(*this, _YtUseSourceWatermark);
@@ -207,6 +281,7 @@ TYtflowConfiguration::TYtflowConfiguration()
     REGISTER_SETTING(*this, LogbrokerResponsible);
 
     REGISTER_SETTING(*this, LogbrokerConsumerPath);
+    REGISTER_SETTING(*this, _LogbrokerReadFromTimestampSec);
     REGISTER_SETTING(*this, LogbrokerConsumerImportant);
     REGISTER_SETTING(*this, LogbrokerConsumerAvailabilityPeriodSeconds);
     // duplicate enum values to break dependencies from non opensource code
@@ -297,10 +372,6 @@ TYtflowConfiguration::TYtflowConfiguration()
     REGISTER_SETTING(*this, YtConsumerName);
     REGISTER_SETTING(*this, YtConsumerPath);
     REGISTER_SETTING(*this, YtConsumerVital);
-
-    REGISTER_SETTING(*this, YtProducerDirectory);
-    REGISTER_SETTING(*this, YtProducerName);
-    REGISTER_SETTING(*this, YtProducerPath);
 
     REGISTER_SETTING(*this, _RunVanillaOperation);
     REGISTER_SETTING(*this, _DumpPipelineSpecToDirectory);

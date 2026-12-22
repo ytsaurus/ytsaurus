@@ -64,6 +64,8 @@
 
 #include <yt/yt/ytlib/sequoia_client/public.h>
 
+#include <yt/yt/client/hydra/version.h>
+
 #include <yt/yt/core/concurrency/action_queue.h>
 
 #include <yt/yt/core/rpc/public.h>
@@ -73,6 +75,8 @@
 #include <yt/yt/core/https/public.h>
 
 #include <yt/yt/core/misc/public.h>
+
+#include <library/cpp/yt/memory/atomic_intrusive_ptr.h>
 
 namespace NYT::NCellMaster {
 
@@ -120,7 +124,8 @@ public:
     const NApi::NNative::IConnectionPtr& GetClusterConnection() const;
     const NApi::NNative::IClientPtr& GetRootClient() const;
     bool IsSequoiaConfigured() const;
-    const NSequoiaClient::ISequoiaConnectionPtr& GetSequoiaConnection() const;
+    NSequoiaClient::ISequoiaClientCachePtr GetSequoiaClientCache() const;
+    NSequoiaClient::ISequoiaClientPtr GetRootSequoiaClient() const;
     const NElection::TCellManagerPtr& GetCellManager() const;
     const NHydra::IChangelogStoreFactoryPtr& GetChangelogStoreFactory() const;
     const NHydra::ISnapshotStorePtr& GetSnapshotStore() const;
@@ -185,7 +190,9 @@ public:
         ESerializationDumpMode dumpMode,
         TSerializationDumpScopeFilter dumpScopeFilter,
         bool checkInvariants);
-    void ReplayChangelogs(std::vector<std::string> changelogFileNames);
+    void ReplayChangelogs(
+        std::vector<std::string> changelogFileNames,
+        std::optional<NHydra::TReachableState> targetState = {});
     void FinishRecoveryDryRun();
     void BuildSnapshot();
     void FinishDryRun();
@@ -222,6 +229,7 @@ protected:
     NRpc::IChannelPtr LocalRpcChannel_;
     NApi::NNative::IConnectionPtr ClusterConnection_;
     NApi::NNative::IClientPtr RootClient_;
+    TAtomicIntrusivePtr<NSequoiaClient::ISequoiaClientCache> SequoiaClientCache_;
     NMonitoring::IMonitoringManagerPtr MonitoringManager_;
     NHttp::IServerPtr HttpServer_;
     NHttp::IServerPtr HttpsServer_;
@@ -297,11 +305,14 @@ protected:
         ESerializationDumpMode dumpMode,
         TSerializationDumpScopeFilter dumpScopeFilter,
         bool checkInvariants);
-    void DoReplayChangelogs(const std::vector<std::string>& changelogFileNames);
+    void DoReplayChangelogs(
+        const std::vector<std::string>& changelogFileNames,
+        std::optional<NHydra::TReachableState> targetState);
     void DoFinishRecoveryDryRun();
     void DoBuildSnapshot();
     void DoFinishDryRun();
 
+    void OnSequoiaConnectionReconfigured(const NApi::NNative::TSequoiaConnectionConfigPtr& config);
     void OnDynamicConfigChanged(const TDynamicClusterConfigPtr& oldConfig);
 };
 

@@ -10,7 +10,7 @@
 
 #include <yt/yt_proto/yt/client/chunk_client/proto/chunk_meta.pb.h>
 
-#include <library/cpp/yt/threading/rw_spin_lock.h>
+#include <library/cpp/yt/system/rw_spin_lock.h>
 
 namespace NYT::NChunkClient {
 
@@ -193,7 +193,7 @@ public:
             // Errors can weight a lot, but they can appear in Extensions_ only in a short interval
             // between setting the future and calling OnExtensionsReceived.
             // To avoid items expiration because of heavy errors, we do not count their weight into the total.
-            if (extensionFuture.IsSet() && extensionFuture.GetOrCrash().IsOK() && extensionFuture.GetOrCrash().Value()) {
+            if (extensionFuture.IsSetOK() && extensionFuture.GetOrCrash().Value()) {
                 weight += extensionFuture.GetOrCrash().Value()->size();
             }
         }
@@ -202,7 +202,7 @@ public:
     }
 
 private:
-    mutable YT_DECLARE_SPIN_LOCK(NThreading::TReaderWriterSpinLock, Lock_);
+    mutable YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, Lock_);
 
     TRefCountedChunkMetaPtr MainMeta_;
 

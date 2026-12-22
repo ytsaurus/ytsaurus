@@ -9,6 +9,8 @@
 
 #include <library/cpp/yt/yson_string/public.h>
 
+#include <util/digest/multi.h>
+
 namespace NYT::NQueueClient {
 
 using namespace NYPath;
@@ -27,7 +29,7 @@ void AppendAttributes(TStringBuilderBase* builder, const IAttributeDictionary& a
 
     std::string attrString;
     TStdStringOutput output(attrString);
-    TYsonWriter attrWriter(&output, EYsonFormat::Text, EYsonType::MapFragment);
+    TBufferedYsonWriter attrWriter(&output, EYsonFormat::Text, EYsonType::MapFragment);
 
     std::ranges::sort(attributePairs, [] (const auto& lhs, const auto& rhs) {
         return lhs.first < rhs.first;
@@ -175,11 +177,11 @@ IAttributeDictionaryPtr MakeConsumerAttributes(const std::string& cluster, const
 size_t THash<NYT::NQueueClient::TTablePath>::operator()(
     const NYT::NQueueClient::TTablePath& path) const
 {
-    return ComputeHash(ToString(path));
+    return MultiHash(path.GetPath(), *path.GetCluster());
 }
 
 size_t THash<NYT::NQueueClient::TGenericObjectReference>::operator()(
     const NYT::NQueueClient::TGenericObjectReference& path) const
 {
-    return ComputeHash(ToString(path));
+    return MultiHash(path.GetPath(), *path.GetCluster(), path.GetQueueConsumerName().value_or(""));
 }

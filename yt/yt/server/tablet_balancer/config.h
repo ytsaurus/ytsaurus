@@ -78,7 +78,6 @@ struct TTabletBalancerDynamicConfig
     bool EnableParameterizedSizeReshard;
 
     bool PickReshardPivotKeys;
-    bool CancelActionIfPickPivotKeysFails;
     bool EnableReshardVerboseLogging;
     bool IgnoreTabletToCellRatio;
     std::optional<double> ReshardSlicingAccuracy;
@@ -98,6 +97,8 @@ struct TTabletBalancerDynamicConfig
     int MaxUnhealthyBundlesOnReplicaCluster;
 
     NConcurrency::TThroughputThrottlerConfigPtr MasterRequestThrottler;
+
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
 
     REGISTER_YSON_STRUCT(TTabletBalancerDynamicConfig);
 

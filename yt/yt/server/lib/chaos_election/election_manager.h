@@ -67,8 +67,20 @@ NLockElection::ILockElectionManagerPtr CreateChaosElectionManager(
     TChaosElectionManagerConfigPtr config,
     TChaosElectionManagerOptionsPtr options);
 
+inline constexpr TStringBuf LockKeyColumn = "lock_key";
+inline constexpr TStringBuf LeaderLeaseIdColumn = "leader_lease_id";
+inline constexpr TStringBuf LeaderNameColumn = "leader_name";
+inline constexpr TStringBuf LeaseTimeoutColumn = "lease_timeout";
+inline constexpr TStringBuf LastPingTimeColumn = "last_ping_time";
+
 //! Returns the schema required for the lock table used by the chaos election manager.
 NTableClient::TTableSchemaPtr GetChaosElectionLockTableSchema();
+
+//! Returns the name of the leader of #groupName, or null if the leader has not pinged within its lease timeout.
+std::optional<std::string> FindChaosElectionLeader(
+    const NApi::IClientPtr& client,
+    const NYPath::TYPath& lockTablePath,
+    TStringBuf groupName);
 
 ////////////////////////////////////////////////////////////////////////////////
 

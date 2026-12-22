@@ -64,7 +64,12 @@ i64 Extract(
     const std::string& pattern,
     const std::string& terminator = "\n")
 {
-    auto start = input.find(pattern) + pattern.length();
+    auto patternStart = input.find(pattern);
+    if (patternStart == input.npos) {
+        THROW_ERROR_EXCEPTION("Failed to extract pattern from porto statistics")
+            .With("pattern", pattern);
+    }
+    auto start = patternStart + pattern.length();
     auto end = input.find(terminator, start);
     return std::stol(input.substr(start, (end == input.npos) ? end : end - start));
 }
@@ -206,7 +211,7 @@ const THashMap<EStatField, TPortoStatRule> PortoStatRules = {
 
     // Example of net_limit_soft_stat:
     //   BytesForcedToFB: 0; BytesUntouched: 0; ConnectionMarks: 0; ConnectionUnmarks: 0; PacketsAboveGuarantee: 0; PacketsForcedToFB: 0; PacketsUntouched: 0
-    {EStatField::NetSoftLimitBytesForcedToFb, {"net_limit_soft_stat", GetStatByKeyExtractor("BytesForcedToFb:", ";")}},
+    {EStatField::NetSoftLimitBytesForcedToFb, {"net_limit_soft_stat", GetStatByKeyExtractor("BytesForcedToFB:", ";")}},
     {EStatField::NetSoftLimitBytesUntouched, {"net_limit_soft_stat", GetStatByKeyExtractor("BytesUntouched:", ";")}},
     {EStatField::NetSoftLimitPacketsAboveGuarantee, {"net_limit_soft_stat", GetStatByKeyExtractor("PacketsAboveGuarantee:", ";")}},
 };
@@ -573,15 +578,17 @@ public:
             return cpuUsage.Value() > cpuSystemUsage.Value() ? cpuUsage.Value() - cpuSystemUsage.Value() : 0;
         } else if (cpuUsage.IsOK()) {
             return TError("Missing property %Qlv in Porto response", EStatField::CpuSystemUsage)
-                .With("container", Name_);
+                .With("container", Name_)
+                .With(cpuSystemUsage);
         } else {
             return TError("Missing property %Qlv in Porto response", EStatField::CpuUsage)
-                .With("container", Name_);
+                .With("container", Name_)
+                .With(cpuUsage);
         }
     }
 
     TResourceUsage GetResourceUsage(
-        const std::vector<EStatField>& fields) const override
+        TRange<EStatField> fields) const override
     {
         std::vector<std::string> properties;
         properties.push_back("absolute_name");
@@ -934,12 +941,12 @@ private:
 
     bool Destroyed_ = false;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, ContextSwitchMapLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, ContextSwitchMapLock_);
     mutable i64 TotalContextSwitches_ = 0;
     mutable THashMap<std::string, i64> ContextSwitchMap_;
 
     TPortoInstance(std::string name, IPortoExecutorPtr executor)
-        : TPortoInstance(name, std::string(DefaultPortoNetworkInterface), executor)
+        : TPortoInstance(std::move(name), std::string(DefaultPortoNetworkInterface), std::move(executor))
     { }
 
     TPortoInstance(std::string name, std::string networkInterface, IPortoExecutorPtr executor)

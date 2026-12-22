@@ -20,6 +20,7 @@ get_built_tool_path(
 )
 
 add_subdirectory(logging)
+add_subdirectory(raw_io_interface)
 add_subdirectory(ut)
 
 add_library(cpp-mapreduce-interface)
@@ -39,10 +40,12 @@ target_link_libraries(cpp-mapreduce-interface PUBLIC
   contrib-libs-cxxsupp
   yutil
   cpp-protobuf-runtime
+  library-cpp-svnversion
   library-cpp-type_info
   cpp-threading-future
   cpp-yson-node
   mapreduce-interface-logging
+  mapreduce-interface-raw_io_interface
   yt_proto-yt-formats
   yt-library-tvm
   yt-yt-core
@@ -50,7 +53,6 @@ target_link_libraries(cpp-mapreduce-interface PUBLIC
 )
 
 target_sources(cpp-mapreduce-interface PRIVATE
-  ${PROJECT_SOURCE_DIR}/yt/cpp/mapreduce/interface/abortable_stream.cpp
   ${PROJECT_SOURCE_DIR}/yt/cpp/mapreduce/interface/batch_request.cpp
   ${PROJECT_SOURCE_DIR}/yt/cpp/mapreduce/interface/client.cpp
   ${PROJECT_SOURCE_DIR}/yt/cpp/mapreduce/interface/client_method_options.cpp

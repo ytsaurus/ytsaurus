@@ -8,6 +8,8 @@
 
 #include <yt/yt/core/ytree/helpers.h>
 
+#include <Core/SortDescription.h>
+
 #include <Storages/MergeTree/KeyCondition.h>
 
 #include <Planner/TableExpressionData.h>
@@ -37,6 +39,8 @@ struct TQueryAnalysisResult
     std::optional<int> KeyColumnCount;
     EPoolKind PoolKind;
     EReadInOrderMode ReadInOrderMode = EReadInOrderMode::None;
+    DB::SortDescription SubquerySortDescription;
+    DB::SortDescription CoordinatorSortDescription;
     bool EnableMinMaxOptimization = false;
     NYTree::IAttributeDictionaryPtr AnalysisVariables = NYTree::CreateEphemeralAttributes();
 };
@@ -69,7 +73,7 @@ public:
 
     TSecondaryQuery CreateSecondaryQuery(
         const TRange<TSubquery>& subqueries,
-        const THashMap<NChunkClient::TChunkId, NChunkClient::TRefCountedMiscExtPtr>& miscExtMap,
+        const TQueryInput& queryInput,
         int subqueryIndex,
         i64 inputStreamCount,
         bool isCompleteSubquery = false,
@@ -126,6 +130,7 @@ public:
     bool NeedOnlyDistinct() const;
 
     bool IsJoinedByKeyColumns() const;
+    bool ShouldFilterJoinedSubqueryBySortKey() const;
 
 private:
     const TStorageContext* StorageContext_;
@@ -165,6 +170,9 @@ private:
 
     EReadInOrderMode ReadInOrderMode_ = EReadInOrderMode::None;
 
+    DB::SortDescription SubquerySortDescription_;
+    DB::SortDescription CoordinatorSortDescription_;
+
     std::vector<DB::QueryTreeNodePtr> JoinKeyRightExpressions_;
 
     NTableClient::TOwningKeyBound PreviousUpperBound_;
@@ -176,7 +184,7 @@ private:
 
     void OptimizeQueryProcessingStage();
 
-    void InferReadInOrderMode(bool assumeNoNullKeys, bool assumeNoNanKeys);
+    void InferReadInOrderModeAndSortDescription(bool assumeNoNullKeys, bool assumeNoNanKeys);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

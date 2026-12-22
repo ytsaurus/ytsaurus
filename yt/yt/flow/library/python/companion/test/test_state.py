@@ -47,7 +47,12 @@ class _FakeState:
     def __init__(self):
         self.name = None
         self.schema = None
+        self.format = 0
+        self.proto_type = ""
         self.stateItems = []
+
+    def HasField(self, name):
+        return False
 
 
 def test_load_does_not_mark_modified():

@@ -52,7 +52,7 @@ public:
             return false;
         }
 
-        return ReadyEvent_.IsSet() && ReadyEvent_.GetOrCrash().IsOK();
+        return ReadyEvent_.IsSetOK();
     }
 
     TFuture<void> GetReadyEvent() override

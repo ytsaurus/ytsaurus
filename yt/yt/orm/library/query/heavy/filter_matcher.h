@@ -4,6 +4,8 @@
 
 #include <yt/yt/client/table_client/public.h>
 
+#include <yt/yt/core/actions/public.h>
+
 #include <yt/yt/core/yson/public.h>
 
 #include <yt/yt/library/query/base/query_preparer.h>
@@ -32,21 +34,27 @@ struct IFilterMatcher
     virtual TErrorOr<bool> Match(
         const TNonOwningAttributePayload& attributePayload,
         NTableClient::TRowBufferPtr rowBuffer = nullptr) const = 0;
+
+    //! See IExpressionEvaluator::GenerateCode.
+    virtual TFuture<void> GenerateCode(const IInvokerPtr& invoker) const = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(IFilterMatcher)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! Thread-safe; exception-safe.
 IFilterMatcherPtr CreateFilterMatcher(
     std::unique_ptr<NQueryClient::TParsedSource> parsedQuery,
-    std::vector<TTypedAttributePath> typedAttributePaths);
+    std::vector<TTypedAttributePath> typedAttributePaths,
+    EExpressionEvaluatorMode mode = EExpressionEvaluatorMode::SingleThread,
+    const TExpressionFunctionRegistry* functions = nullptr);
 
 //! Shortcut for paths of type Any.
 IFilterMatcherPtr CreateFilterMatcher(
     std::unique_ptr<NQueryClient::TParsedSource> parsedQuery,
-    std::vector<NYPath::TYPath> attributePaths = {""});
+    std::vector<NYPath::TYPath> attributePaths = {""},
+    EExpressionEvaluatorMode mode = EExpressionEvaluatorMode::SingleThread,
+    const TExpressionFunctionRegistry* functions = nullptr);
 
 ////////////////////////////////////////////////////////////////////////////////
 

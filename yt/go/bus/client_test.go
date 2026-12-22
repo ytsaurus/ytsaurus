@@ -2,6 +2,8 @@ package bus
 
 import (
 	"context"
+	"encoding/binary"
+	"io"
 	"net"
 	"sync"
 	"testing"
@@ -118,6 +120,7 @@ func TestClient_errors(t *testing.T) {
 		req := &testservice.TReqDoNothing{}
 
 		_, err := c.DoNothing(ctx, req, SendOptionAfterFunc(func(req *clientReq) {
+			require.Equal(t, 15*time.Second, *req.acknowledgementTimeout)
 			require.True(t, req.acked.Load())
 		}))
 		require.NoError(t, err)
@@ -456,6 +459,136 @@ func TestTestService(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, *req.Message, *rsp.Message)
 	})
+
+	t.Run("ResponseStream", func(t *testing.T) {
+		const blockCount = 1000
+
+		newStream := func(method string) *ResponseStream {
+			return NewResponseStream(context.Background(), func(ctx context.Context, opt SendOption) error {
+				req := &testservice.TReqStreamingStatistics{BlockCount: ptr.Int32(blockCount)}
+				return c.send(ctx, method, req, &testservice.TRspStreamingStatistics{}, opt)
+			})
+		}
+
+		t.Run("ReadAll", func(t *testing.T) {
+			stream := newStream("StreamingStatistics")
+			defer stream.Close()
+
+			for range blockCount {
+				block, err := stream.Next()
+				require.NoError(t, err)
+				require.Equal(t, "abacaba", string(block))
+			}
+
+			_, err := stream.Next()
+			require.Equal(t, io.EOF, err)
+		})
+
+		t.Run("Compression", func(t *testing.T) {
+			for _, codec := range []compression.CodecID{
+				compression.CodecIDSnappy,
+				compression.CodecIDZstd3,
+				compression.CodecIDBrotli6,
+			} {
+				t.Run(codec.String(), func(t *testing.T) {
+					stream := NewResponseStream(context.Background(), func(ctx context.Context, opt SendOption) error {
+						req := &testservice.TReqServerNotWriting{Sleep: ptr.Bool(false)}
+						return c.send(ctx, "ServerNotWriting", req, &testservice.TRspServerNotWriting{}, opt, WithResponseCodec(codec))
+					})
+					defer stream.Close()
+
+					block, err := stream.Next()
+					require.NoError(t, err)
+					require.Equal(t, "abacaba", string(block))
+
+					_, err = stream.Next()
+					require.Equal(t, io.EOF, err)
+				})
+			}
+		})
+
+		t.Run("Close", func(t *testing.T) {
+			stream := newStream("StreamingStatistics")
+
+			_, err := stream.Next()
+			require.NoError(t, err)
+
+			stream.Close()
+
+			_, err = stream.Next()
+			require.True(t, yterrors.ContainsErrorCode(err, yterrors.CodeCanceled), err)
+		})
+
+		t.Run("NoMethod", func(t *testing.T) {
+			stream := newStream("NonExistingMethod")
+			defer stream.Close()
+
+			_, err := stream.Next()
+			require.True(t, yterrors.ContainsErrorCode(err, yterrors.CodeNoSuchMethod), err)
+		})
+
+		t.Run("OutOfOrderPayloads", func(t *testing.T) {
+			stream := NewResponseStream(context.Background(), func(ctx context.Context, _ SendOption) error {
+				<-ctx.Done()
+				return ctx.Err()
+			})
+			defer stream.Close()
+
+			stream.push(1, [][]byte{[]byte("b")})
+			require.Empty(t, stream.queue)
+
+			stream.push(0, [][]byte{[]byte("a")})
+			require.Equal(t, [][]byte{[]byte("a"), []byte("b")}, stream.queue)
+		})
+
+		t.Run("DefaultTimeout", func(t *testing.T) {
+			requestTimeout := func(ctx context.Context) *int64 {
+				req := &clientReq{reqHeader: &rpc.TRequestHeader{}}
+				NewResponseStream(ctx, func(_ context.Context, opt SendOption) error {
+					opt.before(req)
+					return nil
+				}).Close()
+				return req.reqHeader.Timeout
+			}
+
+			defaultTimeout := ptr.Int64(durationToMicroseconds(defaultTotalStreamingTimeout))
+			require.Equal(t, defaultTimeout, requestTimeout(context.Background()))
+
+			ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+			defer cancel()
+			require.Nil(t, requestTimeout(ctx))
+		})
+	})
+}
+
+func TestClient_acknowledgement(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	lsn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = lsn.Close() }()
+
+	c := NewClient(context.Background(), lsn.Addr().String())
+	defer func() {
+		c.Close()
+		<-c.Done()
+	}()
+
+	conn, err := lsn.Accept()
+	require.NoError(t, err)
+
+	server := NewBus(conn, Options{})
+	defer server.Close()
+	require.NoError(t, server.establishEncryption(true))
+
+	packetID := guid.New()
+	msg := [][]byte{binary.LittleEndian.AppendUint32(nil, uint32(msgStreamFeedback))}
+	require.NoError(t, server.Send(packetID, msg, &busSendOptions{DeliveryTrackingLevel: DeliveryTrackingLevelFull}))
+
+	ack, err := server.Receive()
+	require.NoError(t, err)
+	require.Equal(t, packetAck, ack.fixHeader.typ)
+	require.Equal(t, packetID, ack.fixHeader.packetID)
 }
 
 func TestTestServiceWithTLS(t *testing.T) {

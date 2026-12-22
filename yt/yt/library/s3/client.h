@@ -130,6 +130,7 @@ struct TPutObjectRequest
     TSharedRef Data;
 
     std::optional<std::string> ContentMd5;
+    std::optional<std::string> StorageClass;
 
     void Serialize(THttpRequest* request) const;
 };
@@ -253,6 +254,8 @@ struct TCreateMultipartUploadRequest
 {
     std::string Bucket;
     std::string Key;
+
+    std::optional<std::string> StorageClass;
 
     void Serialize(THttpRequest* request) const;
 };

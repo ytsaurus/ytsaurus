@@ -6,8 +6,6 @@
 
 #include <yt/yt/core/ytree/yson_struct.h>
 
-#include <yt/yt/core/compression/public.h>
-
 #include <yt/yt/library/erasure/public.h>
 
 namespace NYT::NCypressServer {
@@ -44,6 +42,10 @@ struct TDynamicCypressManagerConfig
     //! This limit concerns the binary YSON representation of attributes.
     int MaxAttributeSize;
 
+    //! Maximum allowed size of a document fragment in bytes.
+    //! This limit concerns the serialized YSON representation of the submitted fragment.
+    std::optional<int> MaxDocumentFragmentSize;
+
     //! Maximum allowed length of keys in map nodes.
     int MaxMapNodeKeyLength;
 
@@ -54,8 +56,6 @@ struct TDynamicCypressManagerConfig
     TDuration ExpirationAttemptPersistPeriod;
     bool EnableAuthorizedExpiration;
 
-    NCompression::ECodec TreeSerializationCodec;
-
     TDuration RecursiveResourceUsageCacheExpirationTimeout;
 
     double DefaultExternalCellBias;
@@ -64,8 +64,11 @@ struct TDynamicCypressManagerConfig
 
     bool EnableSymlinkCyclicityCheck;
 
-    // COMPAT(h0pless): YT-26842. Remove in 25.4.
-    bool UseBetterCheckWhenRewritingPath;
+    //! Enqueue existing Cypress symlinks on switch toggle.
+    bool EnableSymlinkBackfill;
+
+    //! Maximum number of candidate link versions allowed in a backfill.
+    int SymlinkBackfillMaxLinkCount;
 
     TDuration ScionRemovalPeriod;
 
@@ -86,6 +89,9 @@ struct TDynamicCypressManagerConfig
     // COMPAT(koloshmet)
     bool EnablePreserveAclDuringMove;
 
+    // COMPAT(danilalexeev)
+    bool EnableAclResetOnCopyToSequoia;
+
     i64 MaxAttributeFilterSizeToLog;
 
     // COMPAT(h0pless)
@@ -102,10 +108,20 @@ struct TDynamicCypressManagerConfig
     // Instead of iterating over all known locks, check each transaction only once during conflict resolution.
     bool EnableEvenMoreEfficientConflictCheck;
 
+    // Disabling this triggers an alert.
+    // TODO(ivpiskarev): remove after making sure that new behaviour does not cause issues.
+    bool CheckPendingLocksAfterPrelockRelease;
+
+    // COMPAT(danilalexeev): YT-30240.
+    bool EnableRecursiveNodeRemovalLocking;
+
     NTableClient::EOptimizeFor DefaultOptimizeFor;
     NTableClient::EOptimizeFor DefaultDynamicTableOptimizeFor;
 
     bool IgnoreRootstockAbsenceOnScionRemoval;
+
+    // COMPAT(shakurov)
+    bool EnableSequoiaNodeStateValidationInCreateLock;
 
     REGISTER_YSON_STRUCT(TDynamicCypressManagerConfig);
 

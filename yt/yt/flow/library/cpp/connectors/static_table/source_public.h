@@ -9,13 +9,15 @@ namespace NYT::NFlow::NStaticTableConnector {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+DEFINE_ENUM(EPlannedTimestampOverride,
+    ((Disabled) (0))
+    ((System)   (1))
+    ((Both)     (2))
+);
+
 class TSourceController;
 
-DEFINE_ENUM(EMigrationMode,
-    ((V1)       (0))
-    ((Draining) (1))
-    ((V2)       (2))
-);
+DECLARE_REFCOUNTED_STRUCT(TTableReadState);
 
 DECLARE_REFCOUNTED_STRUCT(TTableTimestampLocatorSpec);
 DECLARE_REFCOUNTED_STRUCT(TTableSourceParameters);

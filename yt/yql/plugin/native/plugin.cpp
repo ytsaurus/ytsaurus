@@ -36,18 +36,21 @@
 #include <yql/essentials/providers/common/provider/yql_provider_names.h>
 #include <yql/essentials/providers/common/udf_resolve/yql_simple_udf_resolver.h>
 
+#include <yt/yql/providers/dq/common/yql_dq_clique.h>
 #include <contrib/ydb/library/yql/providers/dq/provider/yql_dq_gateway.h>
 #include <yt/yql/providers/dq/gateway/yql_dq_gateway_factory.h>
 #include <contrib/ydb/library/yql/providers/dq/provider/yql_dq_provider.h>
 #include <contrib/ydb/library/yql/providers/dq/provider/yql_dq_state.h>
 #include <contrib/ydb/library/yql/providers/dq/provider/exec/yql_dq_exectransformer.h>
 #include <contrib/ydb/library/yql/providers/dq/helper/yql_dq_helper_impl.h>
+#include <yt/yql/providers/dq/clique/yql_dq_clique_routing_gateway.h>
+#include <yt/yql/providers/dq/global_worker_manager/dq_gateway_with_uploader.h>
 
 #include <yql/essentials/ast/yql_expr.h>
 #include <contrib/ydb/library/yql/dq/comp_nodes/yql_common_dq_factory.h>
 #include <contrib/ydb/library/yql/dq/opt/dq_opt_join_cbo_factory.h>
 #include <yql/essentials/core/facade/yql_facade.h>
-#include <yql/essentials/core/file_storage/file_storage.h>
+#include <yql/essentials/core/file_storage/impl/file_storage.h>
 #include <yql/essentials/core/file_storage/proto/file_storage.pb.h>
 #include <yql/essentials/core/services/mounts/yql_mounts.h>
 #include <yql/essentials/core/services/yql_transform_pipeline.h>
@@ -76,12 +79,13 @@
 #include <yt/yt/library/program/config.h>
 #include <yt/yt/library/program/helpers.h>
 
+#include <yt/cpp/mapreduce/interface/config.h>
 #include <yt/cpp/mapreduce/interface/logging/logger.h>
 
 #include <yt/yt/core/misc/fs.h>
 #include <yt/yt/core/yson/protobuf_interop.h>
 
-#include <library/cpp/yt/threading/rw_spin_lock.h>
+#include <library/cpp/yt/system/rw_spin_lock.h>
 
 #include <library/cpp/yson/node/node_io.h>
 #include <library/cpp/yson/parser.h>
@@ -138,7 +142,7 @@ struct TQueryRepresentations
 {
     std::optional<TString> Plan;
     std::optional<TString> Ast;
-    YT_DECLARE_SPIN_LOCK(NThreading::TReaderWriterSpinLock, ReprSpinLock);
+    YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, ReprSpinLock);
 };
 DECLARE_REFCOUNTED_TYPE(TQueryRepresentations)
 DEFINE_REFCOUNTED_TYPE(TQueryRepresentations)
@@ -263,11 +267,11 @@ public:
         const NYT::TNode& item,
         const TVector<TString>& columns) override
     {
-        TMemoryUsageInfo memInfo("DqResOrPull");
-        TScopedAlloc alloc(__LOCATION__, NKikimr::TAlignedPagePoolCounters(), state->FunctionRegistry->SupportsSizedAllocators());
+        TMemoryUsageHolder memInfo("DqResOrPull");
+        TScopedAlloc alloc(__LOCATION__);
         THolderFactory holderFactory(alloc.Ref(), memInfo, state->FunctionRegistry);
         TTypeEnvironment env(alloc);
-        NYql::NCommon::TCodecContext codecCtx(env, *state->FunctionRegistry, &holderFactory);
+        NYql::NCommon::TCodecContext codecCtx(env, &holderFactory);
 
         auto skiffBuilder = MakeHolder<TSkiffExecuteResOrPull>(fillSettings.RowsLimitPerWrite, fillSettings.AllResultsBytesLimit, codecCtx, holderFactory, rowSpec, state->TypeCtx->OptLLVM.GetOrElse("OFF"), columns);
         if (item.IsList()) {
@@ -389,6 +393,7 @@ public:
     TYqlPlugin(TYqlNativePluginOptions options)
         : DqManagerConfig_(options.DqManagerConfig ? NYTree::ConvertTo<TDqManagerConfigPtr>(options.DqManagerConfig) : nullptr)
         , StartDqManager_(options.StartDqManager)
+        , EnableClique_(options.EnableClique)
     {
         try {
             if (StartDqManager_) {
@@ -497,6 +502,10 @@ public:
 
             auto* staticGatewayYtConfig = StaticGatewaysConfig_.MutableYt();
             staticGatewayYtConfig->SetMrJobBinMd5(CalculateMD5Checksum(staticGatewayYtConfig->GetMrJobBin()));
+            for (auto& entry : *staticGatewayYtConfig->MutableMrJobBinaries()) {
+                auto& binary = *entry.MutableBinary();
+                binary.SetMd5(CalculateMD5Checksum(binary.GetFile()));
+            }
             YQL_LOG(DEBUG) <<  "SetMrJobBinMd5 ready";
 
             TVector<TString> udfPaths;
@@ -526,7 +535,7 @@ public:
 
             if (DqManagerConfig_ && !DqManagerConfig_->YtBackends.empty()) {
                 DqManagerConfig_->FileStorage = FileStorage_;
-                DqManager_ = New<TDqManager>(DqManagerConfig_);
+                DqManager_ = New<TDqManager>(DqManagerConfig_, options.DqProfiler);
             }
 
             LoadYqlDefaultMounts(UserDataTable_);
@@ -581,6 +590,14 @@ public:
         YQL_LOG(INFO) << "YQL plugin initialized";
     }
 
+    ~TYqlPlugin() override
+    {
+        if (DqGateway_) {
+            DqGateway_->Stop();
+            DqGateway_.Reset();
+        }
+    }
+
     void Start() override
     {
         if (DqManager_ && StartDqManager_) {
@@ -590,10 +607,12 @@ public:
             // This pool is required for all DQ queries
             DqGatewayOffloadThreadPool_->Start(1);
         }
+        InitializeDqGateway();
     }
 
     TClustersResult GuardedGetUsedClusters(
         TQueryId queryId,
+        TUserContext userContext,
         TString queryText,
         TYsonString settings,
         std::vector<TQueryFile> files)
@@ -601,7 +620,7 @@ public:
         const auto queryConfig = GetQueryConfig(queryId);
         const auto& dynamicConfig = queryConfig->DynamicConfig;
         auto fictionalQueryId = TQueryId::Create();
-        auto factory = CreateProgramFactory(fictionalQueryId, *dynamicConfig);
+        auto factory = CreateProgramFactory(fictionalQueryId, *dynamicConfig, userContext);
         auto program = factory->Create("-memory-", queryText, ToString(fictionalQueryId));
 
         program->AddCredentials({
@@ -626,6 +645,9 @@ public:
         }
         sqlSettings.SyntaxVersion = 1;
         sqlSettings.V0Behavior = NSQLTranslation::EV0Behavior::Disable;
+        for (const auto& flag : dynamicConfig->GatewaysConfig.GetSqlCore().GetTranslationFlags()) {
+            sqlSettings.Flags.insert(flag);
+        }
 
         if (!program->ParseSql(sqlSettings)) {
             return TClustersResult{
@@ -671,7 +693,7 @@ public:
 
     TQueryResult GuardedRun(
         TQueryId queryId,
-        TString user,
+        TUserContext userContext,
         TString queryIdentityToken,
         TYsonString credentialsStr,
         TString queryText,
@@ -689,7 +711,7 @@ public:
 
         const auto queryConfig = GetQueryConfig(queryId);
         const auto& dynamicConfig = queryConfig->DynamicConfig;
-        auto factory = CreateProgramFactory(queryId, *dynamicConfig);
+        auto factory = CreateProgramFactory(queryId, *dynamicConfig, userContext);
         factory->SetUrlListerManager(MakeUrlListerManager({
             MakeYtUrlLister(MakeIntrusive<TConfigClusters>(dynamicConfig->GatewaysConfig.GetYt()))
         }));
@@ -748,7 +770,11 @@ public:
 
         program->SetOperationId(ToString(queryId));
         program->SetOperationUrl(sqlSettings.DefaultCluster);
-        program->SetAuthenticatedUser(user);
+        program->SetAuthenticatedUser(userContext.User);
+        program->SetIsAgent(userContext.IsAgent());
+        if (auto owner = userContext.GetAgentOwner()) {
+            program->SetAgentOwner(*owner);
+        }
 
         auto settingsMap = NodeFromYsonString(settings.ToString()).AsMap();
         if (auto parameters = settingsMap.FindPtr("declared_parameters")) {
@@ -761,7 +787,7 @@ public:
             };
         }
 
-        if (!program->Compile(user)) {
+        if (!program->Compile(userContext.User)) {
             return TQueryResult{
                 .YsonError = IssuesToYtErrorYson(program->Issues()),
             };
@@ -779,13 +805,13 @@ public:
         // NYT::NYqlClient::EExecuteMode (yt/yt/ytlib/yql_client/public.h)
         switch (executeMode) {
         case 0: // Validate.
-            futureStatus = program->ValidateAsync(user, nullptr);
+            futureStatus = program->ValidateAsync(userContext.User, nullptr);
             break;
         case 1: // Optimize.
-            futureStatus = program->OptimizeAsyncWithConfig(user, *pipelineConfigurator);
+            futureStatus = program->OptimizeAsyncWithConfig(userContext.User, *pipelineConfigurator);
             break;
         case 2: // Run.
-            futureStatus = program->RunAsyncWithConfig(user, *pipelineConfigurator);
+            futureStatus = program->RunAsyncWithConfig(userContext.User, *pipelineConfigurator);
             break;
         default: // Unknown.
             return TQueryResult{
@@ -833,7 +859,7 @@ public:
         TString progress;
 
         {
-            auto guard = ReaderGuard(ProgressSpinLock_);
+            auto guard = WriterGuard(ProgressSpinLock_);
 
             auto& activeQuery = GetActiveQuery(queryId);
             progress = activeQuery.ProgressMerger.ToYsonString();
@@ -853,7 +879,7 @@ public:
 
     TGetDeclaredParametersInfoResult GetDeclaredParametersInfo(
         TQueryId queryId,
-        TString user,
+        TUserContext userContext,
         TString queryIdentityToken,
         TString queryText,
         TYsonString settingsStr,
@@ -861,7 +887,7 @@ public:
     {
         const auto queryConfig = GetQueryConfig(queryId);
         const auto& dynamicConfig = queryConfig->DynamicConfig;
-        auto factory = CreateProgramFactory(queryId, *dynamicConfig);
+        auto factory = CreateProgramFactory(queryId, *dynamicConfig, userContext);
         auto [program, sqlSettings] = CreateProgramAndSqlSettingsFromParameters(
             queryId,
             queryText,
@@ -875,7 +901,7 @@ public:
             ythrow yexception() << IssuesToYtErrorYson(program->Issues());
         }
 
-        if (!program->Compile(user, true)) {
+        if (!program->Compile(userContext.User, true)) {
             ythrow yexception() << IssuesToYtErrorYson(program->Issues());
         }
 
@@ -890,6 +916,7 @@ public:
 
     TClustersResult GetUsedClusters(
         TQueryId queryId,
+        TUserContext userContext,
         TString queryText,
         TYsonString settings,
         std::vector<TQueryFile> files) noexcept override
@@ -899,7 +926,7 @@ public:
         auto coroutine = NConcurrency::TCoroutine<void()>(
             BIND([&](NConcurrency::TCoroutine<void()>& /*self*/){
                 try {
-                    result = GuardedGetUsedClusters(queryId, queryText, settings, files);
+                    result = GuardedGetUsedClusters(queryId, std::move(userContext), queryText, settings, files);
                 } catch (const std::exception& ex) {
                     result = TClustersResult{
                         .YsonError = MessageToYtErrorYson(ex.what()),
@@ -937,7 +964,7 @@ public:
 
     TQueryResult Run(
         TQueryId queryId,
-        TString user,
+        TUserContext userContext,
         TString queryIdentityToken,
         TYsonString credentials,
         TString queryText,
@@ -960,7 +987,7 @@ public:
                 });
 
                 try {
-                    result = GuardedRun(queryId, user, queryIdentityToken, credentials, queryText, settings, files, executeMode, queryType);
+                    result = GuardedRun(queryId, std::move(userContext), queryIdentityToken, credentials, queryText, settings, files, executeMode, queryType);
                 } catch (const std::exception& ex) {
                     YQL_LOG(DEBUG) << "Query " << ToString(queryId) << " finished with errors";
                     result = TQueryResult{
@@ -976,9 +1003,9 @@ public:
         return result;
     }
 
-    TQueryResult GetProgress(TQueryId queryId) noexcept override
+    TQueryResult GetProgress(TQueryId queryId, TProgressOptions /*progressOptions*/) noexcept override
     {
-        auto guard = ReaderGuard(ProgressSpinLock_);
+        auto guard = WriterGuard(ProgressSpinLock_);
         if (auto* activeQuery = GetActiveQueryPtr(queryId)) {
             TQueryResult result;
             if (activeQuery->ProgressMerger.HasChangesSinceLastFlush()) {
@@ -1189,7 +1216,10 @@ public:
 private:
     const TDqManagerConfigPtr DqManagerConfig_;
     const bool StartDqManager_;
+    const bool EnableClique_;
     TDqManagerPtr DqManager_;
+    NYql::IDqGateway::TPtr DqGateway_;
+    TVector<NYql::NProto::TDqConfig::TYtBackend> CliqueBackends_;
     THolder<IThreadPool> DqGatewayOffloadThreadPool_;
     TConfigClusters::TPtr YtClusters_;
     NYql::TFileStoragePtr FileStorage_;
@@ -1208,7 +1238,7 @@ private:
     TLangVersion MaxYqlLangVersionInitial_;
     TLangVersion DefaultYqlApiLangVersion_;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TReaderWriterSpinLock, ProgressSpinLock_);
+    YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, ProgressSpinLock_);
     THashMap<TQueryId, TActiveQuery> ActiveQueriesProgress_;
     TUserDataTable UserDataTable_;
 
@@ -1361,7 +1391,70 @@ private:
         return std::move(dynamicConfig);
     }
 
-    NYql::TProgramFactoryPtr CreateProgramFactory(TQueryId queryId, TDynamicConfig& dynamicConfig) {
+    void InitializeDqGateway()
+    {
+        if (!DqManagerConfig_) {
+            return;
+        }
+
+        NYql::NProto::TDqConfig dqConfig;
+        dqConfig.SetHost("localhost");
+        dqConfig.SetPort(DqManagerConfig_->GrpcPort);
+        dqConfig.SetOpenSessionTimeoutMs(TDuration::Minutes(60).MilliSeconds());
+        dqConfig.SetRequestTimeoutMs(TDuration::Max().MilliSeconds());
+
+        if (DqManager_) {
+            if (const auto& vanillaJobLite = DqManager_->GetVanillaJobLite()) {
+                auto* ytBackend = dqConfig.AddYtBackends();
+                ytBackend->SetVanillaJobLite(vanillaJobLite->GetPath());
+                ytBackend->SetVanillaJobLiteMd5(vanillaJobLite->GetMd5());
+            }
+            if (EnableClique_) {
+                const auto& backends = DqManager_->GetYtBackends();
+                CliqueBackends_.assign(backends.begin(), backends.end());
+            }
+        }
+
+        DqGateway_ = NYql::CreateDqGateway(dqConfig);
+        if (CliqueBackends_.empty()) {
+            return;
+        }
+
+        const auto resolveYtCluster = NYql::MakeYtBackendResolver(CliqueBackends_);
+        DqGateway_ = NYql::CreateDqCliqueRoutingGateway(DqGateway_, resolveYtCluster);
+
+        if (!StartDqManager_) {
+            return;
+        }
+
+        TResourceManagerOptions uploadOptions;
+        uploadOptions.YtBackend = CliqueBackends_.front();
+        uploadOptions.UploadPrefix = NYql::GetDqCliqueUploadPrefix(uploadOptions.YtBackend);
+
+        auto resolveUploadCluster = [backends = CliqueBackends_] (
+            TResourceManagerOptions* options,
+            const NYql::TDqSettings::TPtr& settings)
+        {
+            if (!settings || !settings->Clique.Get()) {
+                return false;
+            }
+            NYql::ConfigureDqCliqueUploadOptions(backends, *settings->Clique.Get(), options);
+            return true;
+        };
+
+        DqGateway_ = NYql::CreateDqGatewayWithUploader(
+            DqGateway_,
+            DqManager_->GetActorSystem(),
+            std::move(uploadOptions),
+            DqManager_->GetCoordinator(),
+            std::move(resolveUploadCluster));
+    }
+
+    NYql::TProgramFactoryPtr CreateProgramFactory(
+        TQueryId queryId,
+        TDynamicConfig& dynamicConfig,
+        const TUserContext& userContext)
+    {
         YQL_LOG_CTX_ROOT_SESSION_SCOPE(ToString(queryId));
 
         YQL_LOG(DEBUG) << __FUNCTION__ << ": start";
@@ -1370,6 +1463,12 @@ private:
         ytServices.FunctionRegistry = FuncRegistry_.Get();
         ytServices.FileStorage = FileStorage_;
         ytServices.Config = std::make_shared<NYql::TYtGatewayConfig>(dynamicConfig.GatewaysConfig.GetYt());
+        if (userContext.IsExternal()) {
+            for (auto& cluster : *ytServices.Config->MutableClusterMapping()) {
+                cluster.ClearYTToken();
+            }
+        }
+        ytServices.DisableAnonymousClusterAccess = userContext.IsExternal();
         ytServices.StaticConfig = std::make_shared<NYql::TYtStaticGatewayConfig>(StaticGatewaysConfig_.GetYt());
         ytServices.SecretMasker = CreateSecretMasker();
         ytServices.TvmClient = TvmClient_;
@@ -1378,23 +1477,12 @@ private:
 
         TVector<NYql::TDataProviderInitializer> dataProvidersInit;
         if (DqManagerConfig_) {
-            NYql::NProto::TDqConfig dqConfig;
-            dqConfig.SetPort(DqManagerConfig_->GrpcPort);
-            dqConfig.SetOpenSessionTimeoutMs(TDuration::Minutes(60).MilliSeconds());
-            dqConfig.SetRequestTimeoutMs(TDuration::Max().MilliSeconds());
+            YT_VERIFY(DqGateway_);
 
-            if (DqManager_) {
-                const auto vanillaJobLite = DqManager_->GetVanillaJobLite();
-                auto* ytBackend = dqConfig.AddYtBackends();
-                ytBackend->SetVanillaJobLite(vanillaJobLite->GetPath());
-                ytBackend->SetVanillaJobLiteMd5(vanillaJobLite->GetMd5());
-            }
-
-            auto dqGateway = NYql::CreateDqGateway(dqConfig);
             // NOTE: prevent deadlock upon thread joining
             // details in https://st.yandex-team.ru/YT-26302
             auto dqGatewayWithOffloading = CreateDqGatewayWithOffloading(
-                std::move(dqGateway),
+                DqGateway_,
                 DqGatewayOffloadThreadPool_.Get());
 
             auto dqCompFactory = NKikimr::NMiniKQL::GetCompositeWithBuiltinFactory({
@@ -1404,13 +1492,22 @@ private:
                 GetPgFactory()
             });
 
+            NYql::TDqCliqueValidator cliqueValidator;
+            if (!CliqueBackends_.empty()) {
+                cliqueValidator = [backends = CliqueBackends_] (const TString& value) {
+                    NYql::ValidateDqCliqueYtBackend(backends, value);
+                };
+            }
+
             dataProvidersInit.push_back(
                 GetDqDataProviderInitializer(
                     NYql::CreateDqExecTransformerFactory(MakeIntrusive<TSkiffConverter>()),
                     std::move(dqGatewayWithOffloading),
                     std::move(dqCompFactory),
                     {},
-                    FileStorage_));
+                    FileStorage_,
+                    /*externalUser*/ userContext.IsExternal(),
+                    std::move(cliqueValidator)));
         }
 
         auto ytNativeGateway = CreateYtNativeGateway(ytServices);
@@ -1428,12 +1525,17 @@ private:
         auto factory = MakeIntrusive<NYql::TProgramFactory>(
             false, FuncRegistry_.Get(), dynamicConfig.ExprContext.NextUniqueId, dataProvidersInit, "yql-agent");
         factory->AddUserDataTable(UserDataTable_);
-        factory->SetCredentials(MakeIntrusive<NYql::TCredentials>());
+        auto credentials = MakeIntrusive<NYql::TCredentials>();
+        credentials->SetGroups(std::unordered_set<TString>(userContext.Groups.begin(), userContext.Groups.end()));
+        credentials->SetIsRobot(userContext.IsRobot());
+        factory->SetCredentials(credentials);
         factory->SetModules(dynamicConfig.ModuleResolver);
         factory->SetUdfResolver(NYql::NCommon::CreateSimpleUdfResolver(FuncRegistry_.Get(), FileStorage_));
         factory->SetGatewaysConfig(&dynamicConfig.GatewaysConfig);
         factory->SetFileStorage(FileStorage_);
-        factory->SetUrlPreprocessing(MakeIntrusive<NYql::TUrlPreprocessing>(dynamicConfig.GatewaysConfig));
+        auto urlPreprocessing = MakeIntrusive<NYql::TUrlPreprocessing>();
+        urlPreprocessing->Configure(userContext.IsExternal(), dynamicConfig.GatewaysConfig);
+        factory->SetUrlPreprocessing(urlPreprocessing);
 
         YQL_LOG(DEBUG) << __FUNCTION__ << ": done";
         return std::move(factory);
@@ -1492,6 +1594,9 @@ private:
         }
         sqlSettings.SyntaxVersion = 1;
         sqlSettings.V0Behavior = NSQLTranslation::EV0Behavior::Disable;
+        for (const auto& flag : dynamicConfig->GatewaysConfig.GetSqlCore().GetTranslationFlags()) {
+            sqlSettings.Flags.insert(flag);
+        }
 
         return {program, sqlSettings};
     }

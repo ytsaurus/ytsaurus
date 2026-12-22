@@ -116,6 +116,7 @@ TEST(TPipelineTest, PayloadRoundTripsThroughCompanionInfoParser)
     // The worker-side client parses the payload with ConvertTo<TCompanionInfoPtr>;
     // an extra top-level key must not break it.
     auto parsed = ConvertTo<NCompanion::TCompanionInfoPtr>(payload);
+    EXPECT_TRUE(parsed->SupportsThrottlerCallbacks);
     ASSERT_EQ(std::ssize(parsed->Computations), 1);
     EXPECT_EQ(
         parsed->Computations["my_transform"]->CompanionComputationType,

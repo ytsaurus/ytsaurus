@@ -16,6 +16,7 @@
 #include <yt/yt/library/profiling/sensor.h>
 
 #include <deque>
+#include <map>
 
 namespace NYT::NFlow {
 
@@ -61,6 +62,10 @@ struct TDynamicStaticTableKeyVisitorJoinerSpec
     //! not attempted: every #List resolves immediately per ``unavailable_source_policy``; the
     //! first #List past the mark probes the source again.
     TDuration UnavailableSourceBackoff;
+    //! Table reader config sent with every source read. Unset fields, or an unset config, take
+    //! the library defaults. A changed value (compared by content) reopens the forward reader at
+    //! the cursor on the next #List.
+    NTableClient::TTableReaderConfigPtr TableReaderConfig;
 
     REGISTER_YSON_STRUCT(TDynamicStaticTableKeyVisitorJoinerSpec);
 
@@ -102,20 +107,20 @@ public:
 
     TFuture<TListResult> List(TFilter filter, i64 limit, std::optional<TKey> offsetExclusive) final;
 
+    //! Drops rows of keys skipped by the visitor.
+    void RetainListed(const TKeyRange& range, const std::set<TKey>& visitKeys) final;
+
 protected:
     //! Result of one sequential range read: row i is Keys[i] with payload Payloads[i], both
     //! described by StateSchema.
     struct TListedStates
     {
         std::vector<TKey> Keys;
+        i64 NextRowIndex = 0;
+        std::vector<bool> MatchesTimeFilter;
         TStateSchemaPtr StateSchema;
         std::vector<TPayload> Payloads;
     };
-
-    //! Sequential read of ``[filter.LowerKey, filter.UpperKey)`` returning key and payload
-    //! columns in key order, stopping after |limit| rows. Overridable so tests can script
-    //! the read without a real YT client.
-    virtual TFuture<TListedStates> DoListStates(TFilter filter, i64 limit);
 
     struct TListedRow
     {
@@ -123,11 +128,19 @@ protected:
         TStateSchemaPtr Schema;
     };
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, Lock_);
+    //! Node-based so that #RetainListed can take whole entries out and free them past #Lock_.
+    using TListedRows = std::map<TKey, TListedRow>;
 
-    THashMap<TKey, TListedRow> Listed_;
+    YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
+
+    TListedRows Listed_;
     THashMap<TKey, TStateHolderPtr> States_;
     std::vector<TKeyRange> ListedRanges_;
+
+    //! Sequential range read returning key and payload
+    //! columns in key order, stopping after |limit| rows. Overridable so tests can script
+    //! the read without a real YT client.
+    virtual TFuture<TListedStates> DoListStates(TFilter filter, i64 limit, std::optional<i64> rowIndex);
 
 private:
     const EUnavailableSourcePolicy UnavailableSourcePolicy_;
@@ -161,30 +174,37 @@ private:
 
     struct TBufferedRow
     {
+        i64 RowIndex = 0;
         TKey Key;
         TPayload Payload;
     };
 
     std::optional<TSchemaBundle> SchemaBundle_;
     NApi::ITableReaderPtr Reader_;
+    //! The ``table_reader_config`` #Reader_ was opened with.
+    NTableClient::TTableReaderConfigPtr ReaderConfig_;
     bool ReaderExhausted_ = false;
+    std::optional<i64> NextRowIndex_;
     std::deque<TBufferedRow> Overshoot_;
     std::optional<TKey> ServableFrom_;
-    bool ServableInclusive_ = false;
 
     //! Whether |key| falls in a range whose most recent list attempt succeeded.
     bool IsInListedRange(const TKey& key) const;
     //! Adds |range| to #ListedRanges_, keeping the stored ranges disjoint.
     void AddListedRange(const TKeyRange& range);
-    //! Applies #EUnavailableSourcePolicy to a failed list over ``[lower, upper)``: rethrows
-    //! |error| under ``retry``, retracts the range's coverage and returns empty otherwise.
-    TListResult HandleFailedList(TError error, const TKey& lower, const TKey& upper);
+    //! Rethrows |error| for `retry`. For `mark_unreadable`, retracts the range's coverage
+    //! and returns no keys with `Unreadable` set.
+    TListResult HandleFailedList(TError error, const TKey& lower, const TKey& upper, bool hasPartialKey);
 
     //! Reads ``@schema``, checks the table is static, validates the schema against the group-by
     //! key, and derives the cached layout.
     TSchemaBundle FetchSchemaBundle();
-    //! Opens a forward reader over ``[lower, max)`` with the bundle's columns pinned.
-    NApi::ITableReaderPtr OpenForwardReader(const TKey& lower, const TSchemaBundle& bundle);
+    //! Opens a forward reader at the requested lower bound.
+    NApi::ITableReaderPtr OpenForwardReader(
+        const TKey& lower,
+        std::optional<i64> rowIndex,
+        const TSchemaBundle& bundle,
+        const NTableClient::TTableReaderConfigPtr& config);
     //! Decodes a row, placing each value by its name-table column name.
     static TBufferedRow DecodeRow(
         NTableClient::TUnversionedRow row,

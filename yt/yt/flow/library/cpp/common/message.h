@@ -59,6 +59,12 @@ void FromProto(
     const NProto::TMessage& protoMessage,
     const TStreamSpecsPtr& specStorage);
 
+void FromProto(
+    TMessage* message,
+    const NProto::TMessage& protoMessage,
+    const TStreamSpecsPtr& specStorage,
+    const TProtobufString& serializedPayload);
+
 ////////////////////////////////////////////////////////////////////////////////
 
 NTableClient::TUnversionedValue GetColumn(const TMessage& message, int columnId);
@@ -111,8 +117,8 @@ TSystemTimestamp GetOrderingTimestamp(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! Maximum adequate value for SystemTimestamp, AlignmentTimestamp and EventTimestamp.
-constexpr TSystemTimestamp MaxAdequateTimestamp(4102434000); // 2100-01-01.
+//! Maximum adequate value of SystemTimestamp, AlignmentTimestamp and EventTimestamp.
+constexpr TSystemTimestamp MaxAdequateTimestamp(4102444800); // 2100-01-01T00:00:00Z.
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -146,9 +152,23 @@ struct TInputMessage
     TInputMessage(TMessage&& message, TKey key);
 
     const TMessageMeta& GetMeta() const final;
+
+    //! Source of the message as derived by the receiver; null when the receiver did not attach one.
+    virtual std::optional<TSourceId> GetSourceId() const;
 };
 
 DEFINE_REFCOUNTED_TYPE(TInputMessage);
+
+//! Input message with its source attached; built only for consumers that deduplicate by frontiers.
+struct TSourcedInputMessage
+    : public TInputMessage
+{
+    TSourceId SourceId;
+
+    TSourcedInputMessage(TMessage&& message, TKey key, TSourceId sourceId);
+
+    std::optional<TSourceId> GetSourceId() const override;
+};
 
 void FormatValue(TStringBuilderBase* builder, const TInputMessageConstPtr& message, TStringBuf /*spec*/);
 
@@ -176,7 +196,11 @@ struct TOutputMessage
 {
     i64 ByteSize;
 
-    TOutputMessage(TMessage&& message, const TComputationStreamSpecStoragePtr& specStorage);
+    //! |maxLocalMessageByteSize| permits larger messages for streams consumed only by local sinks.
+    TOutputMessage(
+        TMessage&& message,
+        const TComputationStreamSpecStoragePtr& specStorage,
+        std::optional<i64> maxLocalMessageByteSize = std::nullopt);
 
     const TMessageMeta& GetMeta() const final;
 };
@@ -188,6 +212,9 @@ DEFINE_REFCOUNTED_TYPE(TOutputMessage);
 TMessageId GenerateOrderedMessageId(const TUniqueSeqNo& uniqueSeqNo, const TStreamId& streamId, const TStringBuf& offset);
 TMessageId GenerateOrderedMessageId(const TUniqueSeqNo& uniqueSeqNo, const TStreamId& streamId, const TStringBuf& offset, const TStringBuf& secondaryOffset);
 TMessageId GenerateInheritedMessageId(const TMessageId& sourceMessageId, const TStreamId& streamId, const TStringBuf& offset);
+
+//! Source of the partition of |computationId| that owns |sourceKey|; stable across recreations of the partition.
+TSourceId ComputeSourceId(const TComputationId& computationId, const TKey& sourceKey);
 
 ////////////////////////////////////////////////////////////////////////////////
 

@@ -10,13 +10,14 @@ from yt.yt.flow.library.python.companion.computation import (
 )
 from yt.yt.flow.library.python.companion.context import PipelineContext, ResponseContext
 from yt.yt.flow.library.python.companion.job import JobContext
-from yt.yt.flow.library.python.companion.proto_mapper import _guid_to_str
+from yt.yt.flow.library.python.companion.proto_mapper import _guid_to_str, visit_from_proto
 from yt.yt.flow.library.python.companion.row import (
     Message,
 )
 from yt.yt.flow.library.python.companion.service import (
     CompanionRequestProcessor,
 )
+from yt.yt.flow.library.python.companion.wire_protocol import UnversionedRow, WireProtocolWriter
 
 
 class PassthroughFunction(RowFunction):
@@ -98,6 +99,15 @@ def _get_proto_modules():
 
 
 class TestProcessBatch:
+    @pytest.mark.parametrize("bound", [None, 0, 2**64 - 1])
+    def test_visit_timestamp_upper_bound(self, bound):
+        cs_pb2, _ = _get_proto_modules()
+        visit = cs_pb2.TReqProcessBatch().visits.add()
+        visit.key = WireProtocolWriter().write_unversioned_row(UnversionedRow(values=[]))
+        if bound is not None:
+            visit.timestamp_upper_bound = bound
+        assert visit_from_proto(visit, None).timestamp_upper_bound == bound
+
     def test_maps_distinct_request_and_job_ids(self):
         cs_pb2, msg_pb2 = _get_proto_modules()
 
@@ -138,6 +148,68 @@ class TestProcessBatch:
         assert result["status"] == "RS_OK"
         assert comp.request_context.request_id == _guid_to_str(request_id)
         assert comp.request_context.job_id == _guid_to_str(job_id)
+
+    @pytest.mark.parametrize(
+        "spec, reported_watermarks, min_watermark, min_reported_watermark",
+        [
+            (b"{}", [("input", 500), ("timer", 300)], 300, 300),
+            (b"{}", [("input", 300), ("input", 500)], 500, 300),
+            (b'{input_stream_ids = ["input"]}', [("input", 901), ("timer", 0)], 901, 0),
+            (b'{input_stream_ids = ["input"]}', [("timer", 300)], 0, 300),
+            (b'{input_stream_ids = ["input"]}', [("input", 300), ("input", 500)], 500, 300),
+            (b"{input_stream_ids = []}", [], 2**64 - 1, 2**63 - 1),
+            (b"{input_stream_ids = []}", [("source", 500)], 2**64 - 1, 500),
+            (b'{input_stream_ids = ["input"]}', [("input", 2**64 - 1)], 2**64 - 1, 2**63 - 1),
+        ],
+    )
+    def test_maps_watermarks(self, spec, reported_watermarks, min_watermark, min_reported_watermark):
+        cs_pb2, msg_pb2 = _get_proto_modules()
+        contexts = []
+
+        def record_context(message, output, ctx):
+            contexts.append(ctx)
+
+        comp = Computation(computation_id="mapper", process_function=record_context)
+        processor = CompanionRequestProcessor(_make_pipeline_context([comp]), JobContext())
+
+        request = cs_pb2.TReqProcessBatch()
+        request.request_id.CopyFrom(_make_guid_proto())
+        request.job_id.CopyFrom(_make_guid_proto())
+        request.computation_id = "mapper"
+        stream = _make_stream_proto(cs_pb2, "input", 0)
+        request.job_info.CopyFrom(_make_job_info(cs_pb2, streams=[stream], spec=spec))
+
+        empty_row = WireProtocolWriter().write_unversioned_row(UnversionedRow())
+        message = request.messages.add()
+        message.message.message_id = "message"
+        message.message.system_timestamp = 1
+        message.message.stream_spec_id = stream.stream_spec_id
+        message.message.payload = empty_row
+        message.key = empty_row
+
+        watermarks = dict(reported_watermarks)
+        system_watermarks = {}
+        for index, (stream_id, watermark) in enumerate(reported_watermarks, start=1):
+            proto_watermark = request.watermarks.add()
+            proto_watermark.stream_id = stream_id
+            proto_watermark.watermark = watermark
+            proto_watermark.system_watermark = index
+            system_watermarks[stream_id] = index
+
+        class ProtoModule:
+            TResponseData = cs_pb2.TResponseData
+            TNewTimer = cs_pb2.TNewTimer
+            TState = cs_pb2.TState
+            TStateItem = cs_pb2.TStateItem
+            TMessage = msg_pb2.TMessage
+
+        assert processor.process_batch(request, ProtoModule)["status"] == "RS_OK"
+        (ctx,) = contexts
+        for stream_id in ("input", "timer", "source"):
+            assert ctx.watermark(stream_id) == watermarks.get(stream_id)
+            assert ctx.system_watermark(stream_id) == system_watermarks.get(stream_id)
+        assert ctx.min_watermark == ctx.min_input_watermark == min_watermark
+        assert ctx.min_reported_watermark == min_reported_watermark
 
     def test_basic_with_job_info(self):
         cs_pb2, msg_pb2 = _get_proto_modules()

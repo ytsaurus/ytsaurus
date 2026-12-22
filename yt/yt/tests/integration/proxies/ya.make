@@ -6,6 +6,7 @@ PY_SRCS(
 )
 
 TEST_SRCS(
+    access_log_base.py
     proxy_format_config.py
     test_grpc_proxy.py
     test_http_proxy.py

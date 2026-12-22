@@ -36,16 +36,16 @@ namespace {
 
 class TFieldSerializer final
     : private TStringStream
-    , public TYsonWriter
+    , public TBufferedYsonWriter
 {
 public:
     TFieldSerializer()
-        : TYsonWriter(static_cast<TStringStream*>(this), EYsonFormat::Binary)
+        : TBufferedYsonWriter(static_cast<TStringStream*>(this), EYsonFormat::Binary)
     { }
 
     TString Build() &&
     {
-        TYsonWriter::Flush();
+        TBufferedYsonWriter::Flush();
         return TStringStream::Str();
     }
 };
@@ -311,7 +311,7 @@ TTableSchemaPtr GetYsonSchema(const TYsonStructPtr& ysonStruct)
             continue;
         }
         TStringStream parameterSchema;
-        TYsonWriter consumer(&parameterSchema);
+        TBufferedYsonWriter consumer(&parameterSchema);
         parameter->WriteTypeSchema(&consumer, {});
         consumer.Flush();
         auto logicalType = ConvertTo<TTypeV3LogicalTypeWrapper>(TYsonStringBuf(parameterSchema.Str())).LogicalType;

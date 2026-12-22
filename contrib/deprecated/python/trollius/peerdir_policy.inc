@@ -1,0 +1,15 @@
+PEERDIR_FROM_POLICY(
+    ALLOW
+    ads/nirvana/automl/lib/base_yt_processor
+    ads/nirvana/automl/lib/batch_processor
+    ads/nirvana/automl/lib/batch_pytorch
+    ads/nirvana/automl/lib/joiner
+    ads/nirvana/automl/lib/online_pytorch
+    ads/nirvana/automl/lib/preprocess_pytorch
+    ads/nirvana/automl/lib/pytorch
+    ads/nirvana/automl/lib/snapshotted_pytorch
+    ads/nirvana/automl/lib/util
+    ads/nirvana/vh_utils/event_loop_binding/py2/ut_py2
+    ads/nirvana/vh_utils/event_loop_binding/py2
+    ads/nirvana/vh_utils/event_loop_binding
+)

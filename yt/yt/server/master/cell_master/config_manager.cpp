@@ -8,6 +8,8 @@
 #include "serialize.h"
 #include "config.h"
 
+#include <yt/yt/server/master/chunk_server/config.h>
+
 #include <yt/yt/server/lib/hydra/local_hydra_janitor.h>
 
 #include <yt/yt/core/misc/serialize.h>
@@ -90,7 +92,7 @@ public:
 
         ReplicateConfigToSecondaryMasters();
 
-        YT_UNUSED_FUTURE(HydraManager_->Reconfigure(Config_->HydraManager));
+        HydraManager_->Reconfigure(Config_->HydraManager);
 
         const auto& janitor = Bootstrap_->GetHydraFacade()->GetLocalJanitor();
         janitor->Reconfigure(Config_->HydraManager);
@@ -148,6 +150,16 @@ private:
         auto newConfig = New<TDynamicClusterConfig>();
         newConfig->SetUnrecognizedStrategy(EUnrecognizedStrategy::KeepRecursive);
         Load(context, *newConfig);
+
+        // COMPAT(babenko)
+        if (context.GetVersion() < EMasterReign::XorAndEvenOddErasureCodecs_26_3 ||
+            (context.GetVersion() >= EMasterReign::Start_27_1 && context.GetVersion() < EMasterReign::XorAndEvenOddErasureCodecs))
+        {
+            auto& forbiddenCodecs = newConfig->ChunkManager->ForbiddenErasureCodecs;
+            forbiddenCodecs.insert(NErasure::ECodec::Xor_2_1);
+            forbiddenCodecs.insert(NErasure::ECodec::EvenOdd_4_2);
+        }
+
         DoSetConfig(std::move(newConfig));
     }
 
@@ -191,9 +203,8 @@ private:
         YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
         YT_VERIFY(!HasMutationContext());
 
-        // Wait for config to be applied, so that it has all overrides after LeaderActive call.
-        WaitFor(HydraManager_->Reconfigure(Config_->HydraManager))
-            .ThrowOnError();
+        // NB: Must not yield; called from Hydra lifetime callbacks.
+        HydraManager_->Reconfigure(Config_->HydraManager);
 
         ConfigChanged_.Fire(Config_);
     }

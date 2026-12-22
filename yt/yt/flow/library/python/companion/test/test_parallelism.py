@@ -570,7 +570,8 @@ def test_start_dispatches_single_process_when_n_is_one(monkeypatch):
     assert not serve_parent_called["value"], "n=1 must not fork via serve_parent"
 
 
-def test_env_config_delivers_companion_process_count(monkeypatch):
+@pytest.mark.parametrize("mode", ["Worker", "Controller"])
+def test_env_config_delivers_companion_process_count(monkeypatch, mode):
     """Pin the cross-language wire contract: the C++ manager serializes TCompanionConfig
     into the YT_FLOW_COMPANION_CONFIG env var (YSON text), and Python must read the count
     from the `companion_process_count` key of it. Guards the env var name, the YSON map
@@ -582,8 +583,8 @@ def test_env_config_delivers_companion_process_count(monkeypatch):
         PipelineContext,
     )
 
-    monkeypatch.setenv("YT_FLOW_MODE", "Worker")
-    monkeypatch.setenv("YT_FLOW_COMPANION_CONFIG", "{companion_process_count=4}")
+    monkeypatch.setenv("YT_FLOW_MODE", mode)
+    monkeypatch.setenv("YT_FLOW_COMPANION_CONFIG", "{port=4242;companion_process_count=4}")
 
     captured = {}
 
@@ -598,6 +599,7 @@ def test_env_config_delivers_companion_process_count(monkeypatch):
     exe.start()
 
     assert captured["configured"] == 4
+    assert exe.port == 4242
 
 
 def test_start_dispatches_fork_when_n_is_two(monkeypatch):

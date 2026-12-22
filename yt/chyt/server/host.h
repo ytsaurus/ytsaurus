@@ -20,6 +20,7 @@
 #include <yt/yt/core/actions/public.h>
 
 #include <yt/yt/core/ytree/permission.h>
+#include <yt/yt/core/ytree/public.h>
 
 #include <string>
 
@@ -39,17 +40,19 @@ public:
 
     THost(
         IInvokerPtr controlInvoker,
+        NApi::NNative::IConnectionPtr connection,
         TPorts ports,
-        TYtConfigPtr config,
-        NApi::NNative::TConnectionCompoundConfigPtr connectionConfig);
+        TYtConfigPtr config);
 
     virtual ~THost() override;
 
+    void Reconfigure(const TYtDynamicConfigPtr& dynamicConfig);
     void Start();
 
     void HandleIncomingGossip(const TString& instanceId, EInstanceState state);
 
     TFuture<void> StopDiscovery();
+    TFuture<void> StopElectionManager(TDuration timeout);
 
     void ValidateCliquePermission(const std::string& user, NYTree::EPermission permission) const;
 
@@ -112,6 +115,7 @@ public:
     NApi::NNative::IClientPtr GetDictionariesClient() const;
     NApi::NNative::IClientPtr GetSqlObjectsClient() const;
     NApi::NNative::IClientPtr CreateClient(const std::string& user) const;
+    NApi::NNative::IConnectionPtr GetConnection() const;
 
     //! Return nodes available through discovery service.
     //! In some cases local node can be out of discovery protocol
@@ -124,12 +128,16 @@ public:
     int GetInstanceCookie() const;
 
     //! Returns |true| if this instance currently holds the per-clique leader lock,
-    //! or if the election is not configured (in which case it always returns |true|).
+    //! or if the election is not configured.
     bool IsLeader() const;
+
+    //! Returns nullopt outside leadership, or a null transaction id if election is disabled.
+    std::optional<NTransactionClient::TTransactionId> GetLeadershipTransactionId() const;
 
     const NChunkClient::IMultiReaderMemoryManagerPtr& GetMultiReaderMemoryManager() const;
 
-    TYtConfigPtr GetConfig() const;
+    const TYtConfigPtr& GetConfig() const;
+    TYtConfigPtr GetEffectiveConfig() const;
 
     EInstanceState GetInstanceState() const;
 
@@ -153,6 +161,11 @@ public:
 
     NTableClient::TTableColumnarStatisticsCachePtr GetTableColumnarStatisticsCache() const;
 
+    //! Returns nullptr if chunk spec caching is disabled (TSubqueryConfig::ChunkSpecCache is unset).
+    TChunkSpecCachePtr GetChunkSpecCache() const;
+
+    NProfiling::TEventTimer& GetChunkSpecsFetchTimeCounter() const;
+
     bool HasUserDefinedSqlObjectStorage() const;
     IUserDefinedSqlObjectsYTStorage* GetUserDefinedSqlObjectStorage();
 
@@ -162,6 +175,8 @@ public:
     void ReloadDictionaryGlobally(const std::string& configPath) const;
 
     TCypressObjectRepositoryPtr GetCypressObjectRepository() const;
+
+    const TBrokerMetadataFetcherPtr& GetBrokerMetadataFetcher() const;
 
     TMaterializedViewCoordinatorPtr GetMaterializedViewCoordinator() const;
 

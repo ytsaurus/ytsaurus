@@ -21,6 +21,7 @@ DECLARE_REFCOUNTED_STRUCT(TJobTrackerContext)
 DECLARE_REFCOUNTED_STRUCT(IJobTracker)
 DECLARE_REFCOUNTED_STRUCT(IMessageDistributor)
 DECLARE_REFCOUNTED_STRUCT(IBufferStateManager)
+DECLARE_REFCOUNTED_STRUCT(TBufferDiagnostics)
 DECLARE_REFCOUNTED_STRUCT(IInputBuffer)
 DECLARE_REFCOUNTED_STRUCT(IInputManager)
 DECLARE_REFCOUNTED_CLASS(TLineageTracker)
@@ -70,13 +71,15 @@ DECLARE_REFCOUNTED_STRUCT(TDynamicJobSpec);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+using TStreamGrant = std::pair<ui32, i64>; // (Input stream ordinal, inflated bytes).
+
 // Per-message technical-overhead bytes accounted by the input/output buffers on top of
 // the raw payload. The input buffer charges this in its limit math (IsUsageWithinLimits,
-// inflatedFreeBytes); the distributor must charge the input-side cost against inflated_next_batch_byte_limits
+// inflatedFreeBytes); the distributor must charge the input-side cost against the granted bytes
 // for every message it sends so it stops sending before the buffer's inflated bookkeeping
 // overflows.
-constexpr i64 InputMessageExtraTechnicalMemoryCost = 1000;
-constexpr i64 OutputMessageExtraTechnicalMemoryCost = 2500;
+constexpr i64 InputMessageExtraTechnicalMemoryCost = 600;
+constexpr i64 OutputMessageExtraTechnicalMemoryCost = 1800;
 
 //! The single source of truth for an input message's inflated size — raw payload plus the
 //! input-side technical cost. Every input-side charge site (offer thinning, input-buffer

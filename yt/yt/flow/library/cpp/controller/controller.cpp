@@ -1,25 +1,32 @@
 #include "controller.h"
+#include "resource_instances.h"
 
 #include "private.h"
 
+#include "computation_duration_metrics.h"
 #include "config.h"
 #include "job_manager.h"
 #include "lease_manager.h"
 #include "lineage_aggregator.h"
 #include "persisted_state_manager.h"
+#include "stream_metrics.h"
 #include "throttler_host.h"
+#include "window_status.h"
 #include "worker.h"
 #include "worker_tracker.h"
 #include "yt_connector.h"
 
 #include <yt/yt/flow/library/cpp/client/public.h>
 
-#include <yt/yt/flow/library/cpp/common/checksum.h>
+#include <yt/yt/flow/library/cpp/common/computation_controller.h>
+#include <yt/yt/flow/library/cpp/common/dynamic_spec.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
+#include <yt/yt/flow/library/cpp/common/resource.h>
+#include <yt/yt/flow/library/cpp/common/resource_manager.h>
 #include <yt/yt/flow/library/cpp/common/schema.h>
 #include <yt/yt/flow/library/cpp/common/time_provider.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/api/client.h>
 #include <yt/yt/client/api/transaction.h>
@@ -42,9 +49,8 @@
 #include <yt/yt/core/ytree/service_combiner.h>
 #include <yt/yt/core/ytree/virtual.h>
 
-#include <yt/yt/build/build.h>
-
 #include <library/cpp/iterator/concatenate.h>
+#include <library/cpp/iterator/zip.h>
 #include <library/cpp/yson/node/node_io.h>
 
 #include <util/datetime/base.h>
@@ -68,42 +74,6 @@ constinit const auto Logger = ControllerLogger;
 //! extra time covers the RPC latency and the registration stampede of a large fleet.
 static constexpr int LeadershipWarmupPeriodFactor = 2;
 static constexpr auto LeadershipWarmupExtraTime = TDuration::Seconds(5);
-
-////////////////////////////////////////////////////////////////////////////////
-
-// FuncGauge-based lag gauge: computes lag as (Now() - LastWatermark) at read time.
-// Unlike TGauge, continues growing even if Update() stops being called (e.g. controller is stuck).
-// Returns -1 if no watermark has been set yet.
-class TLagGauge
-    : public TRefCounted
-{
-public:
-    static TIntrusivePtr<TLagGauge> Create(
-        const TProfiler& profiler,
-        const std::string& name)
-    {
-        auto gauge = New<TLagGauge>();
-        profiler.AddFuncGauge(name, gauge, [gauge = gauge.Get()] () -> double {
-            auto watermark = TSystemTimestamp(gauge->Watermark_.load(std::memory_order::relaxed));
-            if (watermark == ZeroSystemTimestamp) {
-                return -1.0;
-            }
-            auto now = static_cast<i64>(TInstant::Now().Seconds());
-            return static_cast<double>(std::max<i64>(0, now - static_cast<i64>(watermark.Underlying())));
-        });
-        return gauge;
-    }
-
-    void Update(TSystemTimestamp watermark)
-    {
-        Watermark_.store(watermark.Underlying(), std::memory_order::relaxed);
-    }
-
-private:
-    std::atomic<ui64> Watermark_{ZeroSystemTimestamp.Underlying()};
-};
-
-using TLagGaugePtr = TIntrusivePtr<TLagGauge>;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -148,55 +118,11 @@ class TControllerLeader
     : public TRefCounted
 {
 public:
-    class TStreamMetrics
-    {
-    public:
-        TStreamMetrics(const TStreamId& streamId, const TProfiler& profiler)
-            : Profiler_(profiler
-                    .WithPrefix("/streams")
-                    .WithRequiredTag("stream_id", streamId.Underlying()))
-            , TimeLagGauge_(TLagGauge::Create(Profiler_, "/time_lag"))
-            , EventTimeLagGauge_(TLagGauge::Create(Profiler_, "/event_time_lag"))
-            , LagGauge_(Profiler_.Gauge("/count_lag"))
-            , ByteSizeLagGauge_()
-        { }
-
-        void Apply(const TSystemTimestamp /*now*/, const TStreamTraverseDataPtr& stream)
-        {
-            TimeLagGauge_->Update(stream->SystemWatermark);
-            EventTimeLagGauge_->Update(stream->EventWatermark);
-
-            const auto& metrics = stream->InflightMetrics;
-            LagGauge_.Update(metrics->Count);
-
-            auto update = [&] (auto& gauge, const std::string& name, auto value) {
-                if (value) {
-                    if (!gauge) {
-                        gauge = Profiler_.Gauge(name);
-                    }
-                    gauge->Update(*value);
-                } else {
-                    gauge = {};
-                }
-            };
-
-            update(ByteSizeLagGauge_, "/byte_size_lag", metrics->ByteSize);
-        }
-
-    private:
-        TProfiler Profiler_;
-
-        TLagGaugePtr TimeLagGauge_;
-        TLagGaugePtr EventTimeLagGauge_;
-        TGauge LagGauge_;
-        std::optional<TGauge> ByteSizeLagGauge_;
-    };
-
-    struct TAggregatedStreamTraverseData
+    struct TAggregatedStreamInflightMetrics
     {
         int Count = 0;
-        TStreamTraverseDataPtr Total;
-        TStreamTraverseDataPtr Max;
+        TInflightMetricsPtr Total = New<TInflightMetrics>();
+        TInflightMetricsPtr Max = New<TInflightMetrics>();
     };
 
     class TComputationMetrics
@@ -259,7 +185,7 @@ public:
 
         void Apply(
             const TAggregatedNodeInputMetricsPtr& inputMetrics,
-            const THashMap<TStreamId, TAggregatedStreamTraverseData>& aggregatedStreamTraverseDatas,
+            const THashMap<TStreamId, TAggregatedStreamInflightMetrics>& aggregatedStreamMetrics,
             const THashMap<TStreamId, TStreamTraverseDataMetricsPtr>& streamsTraverseDataMetrics,
             const TComputationSpecPtr& computationSpec)
         {
@@ -277,14 +203,14 @@ public:
                 streamMetrics.PartitionInputBytesPerSecondAvg.Update(stream->Avg.BytesPerSecond);
             }
 
-            for (const auto& [streamId, aggregatedData] : aggregatedStreamTraverseDatas) {
+            for (const auto& [streamId, aggregatedData] : aggregatedStreamMetrics) {
                 if (computationSpec->InputStreamIds.contains(streamId)) {
                     continue;
                 }
                 streamIds.insert(streamId);
                 auto streamMetrics = StreamMetrics_.try_emplace(streamId, Profiler_, streamId).first->second;
-                const auto totalInflightMetrics = aggregatedData.Total->InflightMetrics;
-                const auto maxInflightMetrics = aggregatedData.Max->InflightMetrics;
+                const auto totalInflightMetrics = aggregatedData.Total;
+                const auto maxInflightMetrics = aggregatedData.Max;
                 streamMetrics.InputMessagesPerSecondTotal.Update(totalInflightMetrics->ProcessedCountPerSec.value_or(0.0));
                 streamMetrics.PartitionInputMessagesPerSecondMax.Update(maxInflightMetrics->ProcessedCountPerSec.value_or(0.0));
                 streamMetrics.PartitionInputMessagesPerSecondAvg.Update(totalInflightMetrics->ProcessedCountPerSec.value_or(0.0) / aggregatedData.Count);
@@ -454,10 +380,39 @@ public:
         , ComputationCountGauge_(Profiler_.Gauge("/computation_count"))
         , WorkerCountGauges_()
         , FlowCoreTargetMismatchWorkerCountGauge_(Profiler_.Gauge("/version_mismatch_worker_count"))
+        , FlowCoreTargetSelfMismatchGauge_(Profiler_.Gauge("/flow_core_target_self_mismatch"))
         , SpecVersion_(Profiler_.Gauge("/spec_version"))
         , DynamicSpecVersion_(Profiler_.Gauge("/dynamic_spec_version"))
         , StatusProfiler_(std::move(statusProfiler))
+        , SpecValidationErrorState_(StatusProfiler_->ErrorState("/spec_validation"))
     { }
+
+    TFuture<std::optional<TComputationResources>> FindComputationResources(
+        const TComputationId& computationId,
+        TVersion specVersion)
+    {
+        return BIND([this, this_ = MakeStrong(this), computationId, specVersion] () -> std::optional<TComputationResources> {
+            YT_ASSERT_INVOKER_AFFINITY(MainCycleInvoker_);
+
+            auto manager = JobManager_ ? JobManager_->FindResourceManager(specVersion) : nullptr;
+            if (!manager) {
+                return std::nullopt;
+            }
+
+            const auto& controllers = JobManager_->GetComputationControllers();
+            auto it = controllers.find(computationId);
+            if (it == controllers.end()) {
+                return std::nullopt;
+            }
+
+            return TComputationResources{
+                .ResourceManager = std::move(manager),
+                .CancelableContext = it->second->GetCancelableContext(),
+            };
+        })
+            .AsyncVia(MainCycleInvoker_)
+            .Run();
+    }
 
     const IVersionProviderPtr& GetVersionProvider() const
     {
@@ -517,7 +472,11 @@ public:
             .With("Active", flowView->State->Workers.size());
     }
 
-    void DoIteration(const TFlowViewPtr& flowView)
+    void DoIteration(
+        const TFlowViewPtr& flowView,
+        const TFlowViewPtr& committedFlowView,
+        const TJobInflightPoints& incoming,
+        const THashMap<TJobId, TJobStatusPtr>& jobReports)
     {
         YT_ASSERT_INVOKER_AFFINITY(MainCycleInvoker_);
 
@@ -530,12 +489,15 @@ public:
         SpecVersion_.Update(spec->GetVersion().Underlying());
         DynamicSpecVersion_.Update(dynamicSpec->GetVersion().Underlying());
 
+        ValidateSpecsOnChange(flowView);
+
         // TODO(mikari): revise order
         flowState->CurrentTimestamp = WaitFor(TimeProvider_->GetTimestamp(/*barrier*/ true))
             .ValueOrThrow();
 
         LineageAggregator_.Update(flowView);
 
+        const bool staticSpecChanged = flowState->ExecutionSpec->PipelineSpec->GetVersion() != spec->GetVersion();
         if (!UpdateSpecs(flowView, spec, dynamicSpec)) {
             YT_TLOG_WARNING("No job manager, fast stop");
             auto context = New<TJobManagerContext>();
@@ -553,6 +515,7 @@ public:
                 if (pipelineState != EPipelineState::Paused && pipelineState != EPipelineState::Stopped && pipelineState != EPipelineState::Completed) {
                     flowState->ExecutionSpec->PipelineState->TrySetValue(EPipelineState::Pausing, VersionProvider_);
                 }
+                JobManager_->BeginIteration(committedFlowView);
                 DoScheduling(flowView);
             } catch (const std::exception& ex) {
                 JobManager_ = nullptr;
@@ -562,15 +525,32 @@ public:
         } else {
             YT_VERIFY(JobManager_);
             YT_VERIFY(LeaseManager_);
+            ValidateJobManager();
 
-            JobManager_->CheckCompletedPartitions(flowView);
-            SyncTraverseDataWithSpec(flowView);
-            JobManager_->AggregateTraverseData(flowView);
-            JobManager_->UpdateInputStreamsTraverse(flowView);
-            JobManager_->UpdateWatermarkState(flowView);
+            // A static spec change accepted with force while jobs run: the layout built for the
+            // previous spec must not reach anything that reads it with the new one. The leases are
+            // attached first, or a fresh leader could not revoke those of the dropped jobs.
+            if (staticSpecChanged) {
+                YT_TLOG_EVENT(PublicControllerLogger, NLogging::ELogLevel::Info, "Static spec changed, resetting job layout")
+                    .With("JobCount", flowState->ExecutionSpec->Layout->Jobs.size());
+
+                LeaseManager_->CheckLeases(flowView);
+                ResetLayout(flowView);
+            }
+
+            JobManager_->BeginIteration(committedFlowView);
             JobManager_->UpdateResourceControllers(flowView);
+            JobManager_->CheckCompletedPartitions(flowView);
+            JobManager_->UpdatePartitionStatuses(flowView);
+            SyncTraverseDataWithSpec(flowView);
+            if (SpecValidationError_.IsOK() || spec->GetValue()->ExperimentalProgressMode == EProgressMode::Traverse) {
+                JobManager_->AggregateTraverseData(flowView, incoming, jobReports, committedFlowView->State.Get());
+                JobManager_->UpdateInputStreamsTraverse(flowView);
+                JobManager_->UpdateWatermarkState(flowView);
+            }
 
             bool flowCoreTargetMatched = CheckFlowCoreTarget(flowView, NodeInfo_->FlowCoreVersion);
+            FlowCoreTargetSelfMismatchGauge_.Update(flowCoreTargetMatched ? 0 : 1);
             if (flowCoreTargetMatched != FlowCoreTargetMatched_) {
                 const auto& flowCoreTarget = flowView->State->ExecutionSpec->FlowCoreTarget->GetValue();
                 if (flowCoreTargetMatched) {
@@ -585,14 +565,20 @@ public:
                 FlowCoreTargetMatched_ = flowCoreTargetMatched;
             }
 
-            if (flowCoreTargetMatched) {
+            if (flowCoreTargetMatched && SpecValidationError_.IsOK()) {
                 CheckTargetState(flowView);
             } else {
                 auto state = flowView->State->ExecutionSpec->PipelineState->GetValue();
                 if (state == EPipelineState::Working || state == EPipelineState::Draining) {
-                    YT_TLOG_WARNING("FlowCoreTarget mismatch, pausing pipeline")
-                        .With("Target", flowView->State->ExecutionSpec->FlowCoreTarget->GetValue())
-                        .With("Actual", NodeInfo_->FlowCoreVersion);
+                    if (!flowCoreTargetMatched) {
+                        YT_TLOG_WARNING("FlowCoreTarget mismatch, pausing pipeline")
+                            .With("Target", flowView->State->ExecutionSpec->FlowCoreTarget->GetValue())
+                            .With("Actual", NodeInfo_->FlowCoreVersion);
+                    } else {
+                        YT_TLOG_WARNING("Pipeline spec is invalid, pausing pipeline")
+                            .With(SpecValidationError_);
+                    }
+
                     flowView->State->ExecutionSpec->PipelineState->TrySetValue(EPipelineState::Pausing, VersionProvider_);
                 }
             }
@@ -600,6 +586,7 @@ public:
             DoScheduling(flowView);
 
             SyncJobManagerState(flowView);
+            ValidateJobManager();
 
             UpdateStreamStatistics(flowView);
             UpdateMessageTransferingInfo(flowView);
@@ -611,6 +598,18 @@ public:
         {
             CleanUpFlowView(flowView);
             DropMissingKeys(FinishedPartitionMetrics_, spec->GetValue()->Computations);
+        }
+
+        // Scheduling can replace an owner after progress was computed. Persist the previous
+        // GC frontier until all owners in the new layout have reported their system bounds.
+        if (flowState->Progress && (flowState->ExecutionSpec->Layout->GetUpdated() || flowState->Progress->Epoch != flowState->ExecutionSpec->GetEpoch()))
+        {
+            const auto& previous = committedFlowView->State;
+            const auto watermark = previous->Progress
+                ? previous->Progress->InputSystemWatermark
+                : previous->TraverseData->InputSystemWatermark;
+            flowState->Progress->InputSystemWatermark = watermark;
+            flowState->TraverseData->InputSystemWatermark = watermark;
         }
 
         flowState->Epoch = flowState->ExecutionSpec->GetEpoch();
@@ -657,43 +656,21 @@ public:
             auto now = WaitFor(TimeProvider_->GetTimestamp(/*barrier*/ false))
                 .ValueOrThrow();
 
-            auto registerStream = [&] (const auto& streamId, const auto& stream) {
-                auto& metrics = StreamMetrics_
-                    .emplace(streamId, TStreamMetrics(streamId, Profiler_))
-                    .first->second;
-                metrics.Apply(now, stream);
-            };
-
-            for (const auto& [streamId, stream] : traverseData->Streams) {
-                registerStream(streamId, stream);
-            }
-            static const TStreamId unitedStreamId = TStreamId("__united__");
-            registerStream(unitedStreamId, traverseData->UnitedStream);
-            static const TStreamId unitedSourceStreamId = TStreamId("__united_source__");
-            registerStream(unitedSourceStreamId, traverseData->UnitedSourceStream);
-            static const TStreamId unitedTimerStreamId = TStreamId("__united_timer__");
-            registerStream(unitedTimerStreamId, traverseData->UnitedTimerStream);
-            static const TStreamId unitedKeyVisitorStreamId = TStreamId("__united_key_visitor__");
-            registerStream(unitedKeyVisitorStreamId, traverseData->UnitedKeyVisitorStream);
-            static const TStreamId unitedOutputStreamId = TStreamId("__united_output__");
-            registerStream(unitedOutputStreamId, traverseData->UnitedOutputStream);
-
-            auto streamIds = ConcatVectors(
-                GetKeys(traverseData->Streams),
-                std::vector<TStreamId>{
-                    unitedStreamId,
-                    unitedSourceStreamId,
-                    unitedTimerStreamId,
-                    unitedKeyVisitorStreamId,
-                    unitedOutputStreamId});
-            DropMissingKeys(StreamMetrics_, THashSet<TStreamId>(streamIds.begin(), streamIds.end()));
+            UpdateStreamMetrics(
+                StreamMetrics_,
+                now,
+                traverseData,
+                CollectTimerStreamIds(pipelineSpec),
+                executionSpec->DynamicPipelineSpec->GetValue()->EnableUnitedStreamMetrics,
+                Profiler_);
         }
 
         const auto minJobStatusUpdateTime = TInstant::Now() -
             executionSpec->DynamicPipelineSpec->GetValue()->JobManager->LostJobTimeout;
         auto performanceMetrics = AggregatePerformanceMetrics(flowView, minJobStatusUpdateTime);
         auto inputMetrics = AggregateInputMetricsByComputation(flowView, minJobStatusUpdateTime);
-        auto streamTraverseDatas = AggregateStreamTraverseData(flowView, minJobStatusUpdateTime);
+        auto streamInflightMetrics = AggregateStreamInflightMetrics(flowView, minJobStatusUpdateTime);
+        UpdateComputationDurationMetrics(&ComputationDurationMetrics_, flowView, minJobStatusUpdateTime, Profiler_);
         for (const auto& [computationId, node] : traverseData->Computations) {
             auto& metrics = ComputationMetrics_.try_emplace(computationId, Profiler_, computationId).first->second;
             if (auto* computationPerformanceMetrics = performanceMetrics.FindPtr(computationId)) {
@@ -701,12 +678,16 @@ public:
             } else {
                 metrics.ResetPerformanceMetrics();
             }
-            if (auto* computationInputMetrics = inputMetrics.FindPtr(computationId)) {
+
+            // Traverse data and input metrics may lag behind a replaced spec until a successful leader iteration syncs them.
+            auto* computationInputMetrics = inputMetrics.FindPtr(computationId);
+            auto* computationSpec = pipelineSpec->Computations.FindPtr(computationId);
+            if (computationInputMetrics && computationSpec) {
                 metrics.Apply(
                     *computationInputMetrics,
-                    streamTraverseDatas[computationId],
+                    streamInflightMetrics[computationId],
                     flowView->EphemeralState->StreamTraverseDataMetrics[computationId],
-                    GetOrCrash(pipelineSpec->Computations, computationId));
+                    *computationSpec);
             } else {
                 metrics.ResetInputMetrics();
             }
@@ -762,10 +743,12 @@ private:
     TMutationMetrics MutationMetrics_;
     THashMap<TStreamId, TStreamMetrics> StreamMetrics_;
     THashMap<TComputationId, TComputationMetrics> ComputationMetrics_; // Updated from UpdateMetrics.
+    THashMap<TComputationId, TComputationDurationMetrics> ComputationDurationMetrics_;
     TGauge CurrentEpochGauge_;
     TGauge ComputationCountGauge_;
     THashMap<EWorkerState, TGauge> WorkerCountGauges_;
     TGauge FlowCoreTargetMismatchWorkerCountGauge_;
+    TGauge FlowCoreTargetSelfMismatchGauge_;
     THashMap<TComputationId, TComputationPartitionCountMetrics> PartitionCountMetrics_;       // Updated from UpdateMetrics.
     THashMap<TComputationId, TComputationJobStatusMetrics> JobStatusMetrics_;                 // Updated from UpdateMetrics -> UpdateJobStatusMetrics.
     THashMap<TComputationId, TComputationFinishedPartitionMetrics> FinishedPartitionMetrics_; // Updated from DoIteration.
@@ -775,14 +758,66 @@ private:
     TPipelineStateMetrics PipelineStateMetrics_;
 
     const IStatusProfilerPtr StatusProfiler_;
+    const IStatusErrorStatePtr SpecValidationErrorState_;
 
     bool FlowCoreTargetMatched_ = true;
+
+    //! Versions of the canonical specs that #SpecValidationError_ belongs to.
+    std::optional<std::pair<TVersion, TVersion>> ValidatedSpecVersions_;
+    TError SpecValidationError_;
+
+    //! Validates the canonical specs when their versions change; scheduling stays paused while they are invalid.
+    void ValidateSpecsOnChange(const TFlowViewPtr& flowView)
+    {
+        const auto& spec = flowView->CurrentSpec;
+        const auto& dynamicSpec = flowView->CurrentDynamicSpec;
+        auto versions = std::pair(spec->GetVersion(), dynamicSpec->GetVersion());
+        if (ValidatedSpecVersions_ == versions) {
+            return;
+        }
+
+        ValidatedSpecVersions_ = versions;
+
+        TError error;
+        try {
+            if (spec->GetVersion() != TVersion(0)) {
+                ValidatePipelineSpec(spec->GetValue(), {});
+            }
+
+            if (dynamicSpec->GetVersion() != TVersion(0)) {
+                ValidateDynamicPipelineSpec(dynamicSpec->GetValue());
+            }
+        } catch (const std::exception& ex) {
+            error = TError("Pipeline spec is invalid; the pipeline cannot run until the spec is fixed")
+                .With("spec_version", spec->GetVersion())
+                .With("dynamic_spec_version", dynamicSpec->GetVersion())
+                .With(TError(ex));
+        }
+
+        if (!error.IsOK()) {
+            if (SpecValidationError_.IsOK()) {
+                YT_TLOG_EVENT(PublicControllerLogger, NLogging::ELogLevel::Error, "Pipeline spec validation failed, pausing pipeline")
+                    .With(error);
+            }
+
+            SpecValidationErrorState_->SetError(error);
+        } else {
+            if (!SpecValidationError_.IsOK()) {
+                YT_TLOG_EVENT(PublicControllerLogger, NLogging::ELogLevel::Info, "Pipeline spec validation passed");
+            }
+
+            SpecValidationErrorState_->ClearError();
+        }
+
+        SpecValidationError_ = std::move(error);
+    }
 
     bool UpdateSpecs(const TFlowViewPtr& flowView, const TVersionedPipelineSpecPtr& spec, const TVersionedDynamicPipelineSpecPtr& dynamicSpec)
     {
         const auto& executionSpec = flowView->State->ExecutionSpec;
         const bool specVersionChanged = executionSpec->PipelineSpec->GetVersion() != spec->GetVersion();
         if (specVersionChanged) {
+            executionSpec->ResourceTargetRevisions->TrySetValue({}, VersionProvider_);
             ResetDynamicPartitionSpecs(flowView->EphemeralState);
         }
         if (specVersionChanged || !JobManager_) {
@@ -799,7 +834,9 @@ private:
                 context->TimeProvider = TimeProvider_;
                 context->VersionProvider = VersionProvider_;
                 context->StatusProfiler = StatusProfiler_->WithPrefix("/job_manager");
+                context->SpecVersion = spec->GetVersion();
                 JobManager_ = CreateJobManager(std::move(context), executionSpec->PipelineSpec->GetValue(), executionSpec->DynamicPipelineSpec->GetValue(), flowView->State->JobManagerState, PipelineAuthenticator_);
+                ValidateJobManager();
             } catch (const std::exception& ex) {
                 YT_TLOG_EVENT(PublicControllerLogger, NLogging::ELogLevel::Error, "Failed to create job manager")
                     .With(ex);
@@ -822,43 +859,27 @@ private:
         return JobManager_ != nullptr;
     }
 
-    bool CheckBinaryCompatibility(const TFlowViewPtr& flowView) const
-    {
-        const bool isBinaryVersionValid = !flowView->State->ExecutionSpec->PipelineSpec->GetValue()->ValidateBinaryVersion ||
-            flowView->State->ExecutionSpec->PipelineSpec->GetValue()->BinaryVersion == GetVersion();
-        const bool isBinaryChecksumValid = !flowView->State->ExecutionSpec->PipelineSpec->GetValue()->ValidateBinaryChecksum ||
-            flowView->State->ExecutionSpec->PipelineSpec->GetValue()->BinaryChecksum == GetBinaryChecksum();
-        return isBinaryVersionValid && isBinaryChecksumValid;
-    }
-
     void CheckTargetState(const TFlowViewPtr& flowView) const
     {
         const auto& executionSpec = flowView->State->ExecutionSpec;
         const auto& dynamicSpec = executionSpec->DynamicPipelineSpec->GetValue();
-        if (CheckBinaryCompatibility(flowView)) {
-            if (executionSpec->PipelineState->GetValue() != EPipelineState::Completed && executionSpec->PipelineState->GetValue() != dynamicSpec->TargetState) {
-                switch (dynamicSpec->TargetState) {
-                    case EPipelineState::Completed:
-                        if (executionSpec->PipelineState->GetValue() != EPipelineState::Working) {
-                            executionSpec->PipelineState->TrySetValue(EPipelineState::Working, VersionProvider_);
-                        }
-                        break;
-                    case EPipelineState::Stopped:
-                        if (executionSpec->PipelineState->GetValue() != EPipelineState::Draining) {
-                            executionSpec->PipelineState->TrySetValue(EPipelineState::Draining, VersionProvider_);
-                        }
-                        break;
-                    default:
-                        if (executionSpec->PipelineState->GetValue() != EPipelineState::Pausing && executionSpec->PipelineState->GetValue() != EPipelineState::Stopped && executionSpec->PipelineState->GetValue() != EPipelineState::Completed) {
-                            executionSpec->PipelineState->TrySetValue(EPipelineState::Pausing, VersionProvider_);
-                        }
-                        break;
-                }
-            }
-        } else {
-            YT_TLOG_WARNING("Binary compatibility mismatch");
-            if (executionSpec->PipelineState->GetValue() != EPipelineState::Completed && executionSpec->PipelineState->GetValue() != EPipelineState::Paused && executionSpec->PipelineState->GetValue() != EPipelineState::Stopped) {
-                executionSpec->PipelineState->TrySetValue(EPipelineState::Pausing, VersionProvider_);
+        if (executionSpec->PipelineState->GetValue() != EPipelineState::Completed && executionSpec->PipelineState->GetValue() != dynamicSpec->TargetState) {
+            switch (dynamicSpec->TargetState) {
+                case EPipelineState::Completed:
+                    if (executionSpec->PipelineState->GetValue() != EPipelineState::Working) {
+                        executionSpec->PipelineState->TrySetValue(EPipelineState::Working, VersionProvider_);
+                    }
+                    break;
+                case EPipelineState::Stopped:
+                    if (executionSpec->PipelineState->GetValue() != EPipelineState::Draining) {
+                        executionSpec->PipelineState->TrySetValue(EPipelineState::Draining, VersionProvider_);
+                    }
+                    break;
+                default:
+                    if (executionSpec->PipelineState->GetValue() != EPipelineState::Pausing && executionSpec->PipelineState->GetValue() != EPipelineState::Stopped && executionSpec->PipelineState->GetValue() != EPipelineState::Completed) {
+                        executionSpec->PipelineState->TrySetValue(EPipelineState::Pausing, VersionProvider_);
+                    }
+                    break;
             }
         }
     }
@@ -938,11 +959,9 @@ private:
 
                 strongLeader->MutationMetrics_.RemoveJobCounter.Increment();
 
-                auto& state = EphemeralState_->Partitions[oldJob->PartitionId];
-                if (!state) {
-                    state = New<TPartitionEphemeralState>();
-                }
+                const auto& state = EphemeralState_->GetPartitionState(oldJob->PartitionId);
                 state->PreviousJobFinishReason = reason;
+                state->ClearGracefulRebalance();
 
                 auto incarnationIt = EphemeralState_->WorkerIncarnationsJobs.find(oldJob->WorkerIncarnationId);
                 if (incarnationIt != EphemeralState_->WorkerIncarnationsJobs.end()) {
@@ -959,21 +978,38 @@ private:
         TFlowEphemeralStatePtr EphemeralState_;
     };
 
+    void ResetLayout(const TFlowViewPtr& flowView)
+    {
+        flowView->State->ExecutionSpec->ResourceTargetRevisions->TrySetValue({}, VersionProvider_);
+        JobManager_->StopAllJobs(flowView);
+        LeaseManager_->TerminateStrayLeases(flowView);
+        const auto& layout = flowView->State->ExecutionSpec->Layout;
+        std::vector<TResourceInstanceId> instanceIds;
+        for (const auto& [instanceId, _] : layout->ResourceInstances) {
+            instanceIds.push_back(instanceId);
+        }
+
+        for (auto instanceId : instanceIds) {
+            layout->ResourceInstances.erase(instanceId);
+        }
+
+        std::vector<std::string> addresses;
+        for (const auto& [address, _] : layout->WorkerSpecs) {
+            addresses.push_back(address);
+        }
+
+        for (const auto& address : addresses) {
+            layout->WorkerSpecs.erase(address);
+        }
+    }
+
     void DoScheduling(const TFlowViewPtr& flowView)
     {
-        JobManager_->BeginIteration();
-
         auto checkLeases = [&] {
             LeaseManager_->CheckLeases(flowView);
         };
-        auto stopJobsAndResetState = [&] (EPipelineState newState) {
-            // StopAllJobs empties the layout, which makes every lease stray, so the same call
-            // that revokes them everywhere else revokes them here. It has to happen before the
-            // new state becomes observable: a delayed worker that still holds a valid lease
-            // would commit state and output into a pipeline already seen as paused, stopped or
-            // completed.
-            JobManager_->StopAllJobs(flowView);
-            LeaseManager_->TerminateStrayLeases(flowView);
+        auto finishPipeline = [&] (EPipelineState newState) {
+            ResetLayout(flowView);
             flowView->State->ExecutionSpec->PipelineState->TrySetValue(newState, VersionProvider_);
         };
         auto manageJobs = [&] {
@@ -1015,11 +1051,11 @@ private:
         // never weakened, only liveness is.
         LeaseManager_->TerminateStrayLeases(flowView);
         if (state == EPipelineState::Working && JobManager_->CheckPipelineCompleted(flowView)) {
-            stopJobsAndResetState(EPipelineState::Completed);
+            finishPipeline(EPipelineState::Completed);
         } else if (state == EPipelineState::Draining && JobManager_->CheckPipelineStopped(flowView)) {
-            stopJobsAndResetState(EPipelineState::Stopped);
+            finishPipeline(EPipelineState::Stopped);
         } else if (state == EPipelineState::Pausing) {
-            stopJobsAndResetState(EPipelineState::Paused);
+            finishPipeline(EPipelineState::Paused);
         }
     }
 
@@ -1079,20 +1115,20 @@ private:
             const auto& status = statusIt->second;
             if (!status->CurrentJobStatus) {
                 handlePartitionWithoutJobStatus();
-            } else if (const auto& error = status->CurrentJobStatus->Error; !error.IsOK()) {
+            } else if (const auto& error = status->CurrentJobStatus->error(); error.code() != 0) {
                 // The job is done but still assigned: it is waiting for the controller to drop it
                 // (and, for a graceful move, to recreate it on the target worker). Both are regular
                 // lifecycle states, so keep them apart from a partition with no job at all.
-                if (error.FindMatching(NFlow::EErrorCode::GracefulShutdown)) {
+                if (NYT::FromProto<TError>(error).FindMatching(NFlow::EErrorCode::GracefulShutdown)) {
                     reasonCounters.GracefullyMoving += 1;
                 } else {
                     reasonCounters.Failed += 1;
                 }
-            } else if (!status->CurrentJobStatus->RetryableErrors.empty()) {
+            } else if (!status->CurrentJobStatus->retryable_errors().empty()) {
                 reasonCounters.WorkingWithRetryableError += 1;
-            } else if (!status->CurrentJobStatus->InitedTime.has_value()) {
+            } else if (!status->CurrentJobStatus->has_inited_time()) {
                 reasonCounters.Preparing += 1;
-            } else if (*status->CurrentJobStatus->InitedTime > youngWorkingJobThreshold) {
+            } else if (TInstant::MicroSeconds(status->CurrentJobStatus->inited_time()) > youngWorkingJobThreshold) {
                 reasonCounters.WorkingYoung += 1;
             } else {
                 reasonCounters.WorkingOld += 1;
@@ -1174,14 +1210,14 @@ private:
         TInstant minJobStatusUpdateTime)
     {
         const auto& flowLayout = flowView->State->ExecutionSpec->Layout;
-        THashMap<TComputationId, std::vector<TNodePerformanceMetricsPtr>> groupedMetrics;
+        THashMap<TComputationId, std::vector<const TJobStatus::TNodePerformanceMetrics*>> groupedMetrics;
         for (const auto& [partitionId, partition] : flowLayout->Partitions) {
             if (partition->State == EPartitionState::Executing || partition->State == EPartitionState::Completing || partition->State == EPartitionState::Interrupting) {
                 const auto& status = flowView->Feedback->GetFreshCurrentJobStatus(partitionId, minJobStatusUpdateTime);
-                if (!status || !status->PerformanceMetrics) {
+                if (!status || !status->has_performance_metrics()) {
                     continue;
                 }
-                groupedMetrics[partition->ComputationId].push_back(status->PerformanceMetrics);
+                groupedMetrics[partition->ComputationId].push_back(&status->performance_metrics());
             }
         }
         THashMap<TComputationId, TAggregatedNodePerformanceMetricsPtr> result;
@@ -1191,44 +1227,56 @@ private:
         return result;
     }
 
-    static THashMap<TComputationId, THashMap<TStreamId, TAggregatedStreamTraverseData>> AggregateStreamTraverseData(
+    static THashMap<TComputationId, THashMap<TStreamId, TAggregatedStreamInflightMetrics>> AggregateStreamInflightMetrics(
         const TFlowViewPtr& flowView,
         TInstant minJobStatusUpdateTime)
     {
-        const auto& flowLayout = flowView->State->ExecutionSpec->Layout;
-        THashMap<TComputationId, THashMap<TStreamId, std::vector<TStreamTraverseDataPtr>>> groupedMetrics;
-        for (const auto& [partitionId, partition] : flowLayout->Partitions) {
-            if (partition->State == EPartitionState::Executing || partition->State == EPartitionState::Completing || partition->State == EPartitionState::Interrupting) {
-                const auto& status = flowView->Feedback->GetFreshCurrentJobStatus(partitionId, minJobStatusUpdateTime);
-                if (!status || !status->FromPartitionTraverseData || !status->FromPartitionTraverseData->Node) {
+        const auto& execution = flowView->State->ExecutionSpec;
+        const bool useWindows = execution->PipelineSpec->GetValue()->ExperimentalProgressMode == EProgressMode::InflightWindows;
+        THashMap<TComputationId, THashMap<TStreamId, TAggregatedStreamInflightMetrics>> result;
+        auto metrics = New<TInflightMetrics>();
+        for (const auto& [partitionId, partition] : execution->Layout->Partitions) {
+            if (partition->State != EPartitionState::Executing && partition->State != EPartitionState::Completing && partition->State != EPartitionState::Interrupting) {
+                continue;
+            }
+            const auto& status = flowView->Feedback->GetFreshCurrentJobStatus(partitionId, minJobStatusUpdateTime);
+            if (!status) {
+                continue;
+            }
+            const auto& streams = useWindows ? status->stream_reports() : status->traverse().streams();
+            for (const auto& [streamId, stream] : Zip(streams.ids(), streams.values())) {
+                if (!stream.has_inflight_metrics()) {
                     continue;
                 }
-                for (const auto& [streamId, streamTraverseData] : status->FromPartitionTraverseData->Node->Streams) {
-                    groupedMetrics[partition->ComputationId][streamId].push_back(streamTraverseData);
-                }
-            }
-        }
-        THashMap<TComputationId, THashMap<TStreamId, TAggregatedStreamTraverseData>> result;
-        for (const auto& [computationId, streams] : groupedMetrics) {
-            for (const auto& [streamId, streamTraverseDatas] : streams) {
-                YT_VERIFY(!streamTraverseDatas.empty());
-
-                auto& data = result[computationId][streamId];
-                data.Count = streamTraverseDatas.size();
-                data.Total = MergeStreamTraverseData(streamTraverseDatas, EInflightMerge::Sum, /*allowPartial*/ true);
-                data.Max = MergeStreamTraverseData(streamTraverseDatas, EInflightMerge::Max, /*allowPartial*/ true);
+                FromProto(metrics.Get(), stream.inflight_metrics());
+                auto& aggregate = result[partition->ComputationId][TStreamId(streamId)];
+                ++aggregate.Count;
+                InPlaceMergeInflightMetrics(aggregate.Total, metrics, EInflightMerge::Sum, /*allowPartial*/ true);
+                InPlaceMergeInflightMetrics(aggregate.Max, metrics, EInflightMerge::Max, /*allowPartial*/ true);
             }
         }
         return result;
+    }
+
+    void ValidateJobManager()
+    {
+        try {
+            if (auto error = JobManager_->GetStatus()) {
+                error->ThrowOnError();
+            }
+        } catch (...) {
+            JobManager_ = nullptr;
+            throw;
+        }
     }
 
     void SyncJobManagerState(const TFlowViewPtr& flowView)
     {
         YT_VERIFY(JobManager_);
         auto currentJobManagerState = JobManager_->GetState();
-        if (!AreNodesEqual(ConvertToNode(currentJobManagerState), ConvertToNode(flowView->State->JobManagerState))) {
+        if (currentJobManagerState->Computations != flowView->State->JobManagerState->Computations) {
             YT_TLOG_INFO("Updating job manager state in flow view")
-                .With("NewState", NYson::ConvertToYsonString(currentJobManagerState, EYsonFormat::Text));
+                .With("ComputationCount", currentJobManagerState->Computations.size());
             flowView->State->JobManagerState = currentJobManagerState;
         }
     }
@@ -1380,6 +1428,23 @@ public:
         return FlowViewKeeper_;
     }
 
+    std::optional<TComputationResources> FindComputationResources(
+        const TComputationId& computationId,
+        TVersion specVersion) const override
+    {
+        EnsureIsLeader();
+        auto guard = Guard(StartLock_);
+        auto leader = WeakLeader_.Lock();
+        guard.Release();
+
+        if (!leader) {
+            return std::nullopt;
+        }
+
+        return WaitFor(leader->FindComputationResources(computationId, specVersion))
+            .ValueOrThrow();
+    }
+
     TNodeInfoPtr GetNodeInfo() const override
     {
         return NodeInfo_;
@@ -1396,8 +1461,14 @@ public:
     void RegisterJobStatus(const TJobId& jobId, TJobStatusPtr jobStatus) override
     {
         EnsureIsLeader();
+
+        auto history = ExtractInflightHistory(jobStatus.Get());
         auto guard = Guard(FreshStatusesLock_);
-        FreshJobStatuses_[jobId] = jobStatus;
+        if (!history.empty()) {
+            AppendPendingInflightPoints(&FreshInflightPoints_[jobId], history);
+        }
+        FreshInflightReports_[jobId] = jobStatus;
+        FreshJobStatuses_[jobId] = std::move(jobStatus);
     }
 
     void RegisterWorkerStatus(TStringBuf workerAddress, TWorkerStatusPtr status) override
@@ -1451,14 +1522,16 @@ private:
     const NObjectClient::TCellTag ClockClusterTag_;
     const IStatusProfilerPtr RootStatusProfiler_;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, StartLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, StartLock_);
     TCancelableContextPtr CancelableContext_;
     // Tracks the current leader; used for double-start detection and the post-stop watchdog.
     TWeakPtr<TControllerLeader> WeakLeader_;
     static constexpr TDuration LeaderStopTimeout = TDuration::Minutes(5);
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, FreshStatusesLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, FreshStatusesLock_);
     THashMap<TJobId, TJobStatusPtr> FreshJobStatuses_;
+    TJobInflightPoints FreshInflightPoints_;
+    THashMap<TJobId, TJobStatusPtr> FreshInflightReports_;
     THashMap<std::string, TWorkerStatusPtr> FreshWorkerStatuses_;
 
     DECLARE_THREAD_AFFINITY_SLOT(ControlThread);
@@ -1523,6 +1596,8 @@ private:
 
         auto schedulerActivityContext = TRegularActivityContext{.LeaderProfiler = leaderProfiler, .RootStatusProfiler = RootStatusProfiler_, .ActivityName = "schedule"};
         YT_UNUSED_FUTURE(BIND([this, this_ = MakeStrong(this), leader, schedulerActivityContext, leadershipEpoch] {
+            std::optional<TJobInflightPoints> incoming;
+            THashMap<TJobId, TJobStatusPtr> jobReports;
             auto dynamicSpecVersion = TVersion(-1);
             while (true) {
                 try {
@@ -1548,6 +1623,16 @@ private:
                     // stream so local bumps stay above them.
                     WaitFor(leader->InsertVersionBarrier())
                         .ThrowOnError();
+
+                    {
+                        // Recheck flags after a restart, including changes to spec defaults.
+                        auto current = PersistedStateManager_->RecoverDynamicSpec();
+                        auto refreshed = RefreshDynamicSpecPatchZeroDiff(current, leader->GetVersionProvider());
+                        if (refreshed->GetVersion() != current->GetVersion()) {
+                            PersistedStateManager_->PersistSpecs(std::nullopt, std::nullopt, refreshed, current->GetVersion());
+                            FlowViewKeeper_->SetSpecs(std::nullopt, refreshed);
+                        }
+                    }
 
                     YT_TLOG_INFO("Initialized. Sleep to WarmUp")
                         .With("WarmUpTime", Config_->WarmUpTime);
@@ -1592,7 +1677,9 @@ private:
                                 leader->SyncWorkers(newFlowView, WorkerTracker_->GetWorkers());
                                 YT_TLOG_INFO("Iteration sync workers finished")
                                     .With("Version", newFlowView->State->ExecutionSpec->PipelineState->GetVersion());
-                                leader->DoIteration(newFlowView);
+                                // Keep the same heartbeat batch until its scheduler iteration commits.
+                                CollectProgressReports(currentFlowView, &incoming, &jobReports);
+                                leader->DoIteration(newFlowView, currentFlowView, *incoming, jobReports);
                                 YT_TLOG_INFO("Iteration finished")
                                     .With("Version", newFlowView->State->ExecutionSpec->PipelineState->GetVersion());
 
@@ -1600,10 +1687,19 @@ private:
                                 YT_TLOG_INFO("Flow state persisted")
                                     .With("Version", newFlowView->State->ExecutionSpec->PipelineState->GetVersion());
                                 leader->Commit(newFlowView);
-                                PersistedStateManager_->AdvanceInputMessagesWatermark(newFlowView->State->TraverseData->InputSystemWatermark);
-                                YT_TLOG_INFO("Watermark advanced")
+                                const auto& state = newFlowView->State;
+                                const auto& pipelineSpec = state->ExecutionSpec->PipelineSpec->GetValue();
+                                if (pipelineSpec && pipelineSpec->ExperimentalProgressMode == EProgressMode::InflightWindows) {
+                                    if (state->Progress && state->Progress->InputSystemWatermark != ZeroSystemTimestamp) {
+                                        PersistedStateManager_->AdvanceInputMessagesWatermark(state->Progress->InputSystemWatermark);
+                                    }
+                                } else {
+                                    PersistedStateManager_->AdvanceInputMessagesWatermark(state->TraverseData->InputSystemWatermark);
+                                }
+                                YT_TLOG_INFO("Watermark publication attempts finished")
                                     .With("Version", newFlowView->State->ExecutionSpec->PipelineState->GetVersion());
                                 FlowViewKeeper_->SetStates(newFlowView->State, newFlowView->EphemeralState);
+                                incoming.reset();
                                 YT_TLOG_INFO("State and ephemeral state updated")
                                     .With("Version", newFlowView->State->ExecutionSpec->PipelineState->GetVersion());
 
@@ -1650,7 +1746,7 @@ private:
                                 .With(error);
                         }
                         TDelayedExecutor::WaitForDuration(pipelineState == EPipelineState::Unknown
-                                ? std::max(Config_->SchedulerPeriod, NoSpecIterationBackoff)
+                                ? std::max(Config_->SchedulerPeriod, Config_->NoSpecIterationBackoff)
                                 : Config_->SchedulerPeriod);
                         schedulerActivityContext.TotalIterations.Increment();
                     }
@@ -1658,7 +1754,7 @@ private:
                     auto error = TError(ex);
                     schedulerActivityContext.FailedIterations.Increment();
                     schedulerActivityContext.ErrorState->SetError(error);
-                    DoCleanUp();
+                    FlowViewKeeper_->Reset();
                     YT_TLOG_EVENT(PublicControllerLogger, NLogging::ELogLevel::Error, "Scheduler Executor thread failed and restarted")
                         .With(error);
                     TDelayedExecutor::WaitForDuration(Config_->SchedulerPeriod);
@@ -1774,13 +1870,58 @@ private:
         YT_ASSERT_THREAD_AFFINITY_ANY();
 
         FlowViewKeeper_->Reset();
+        auto guard = Guard(FreshStatusesLock_);
+        FreshInflightPoints_.clear();
+        FreshInflightReports_.clear();
+    }
+
+    void CollectProgressReports(
+        const TFlowViewPtr& view,
+        std::optional<TJobInflightPoints>* pendingPoints,
+        THashMap<TJobId, TJobStatusPtr>* jobReports)
+    {
+        const auto& execution = view->State->ExecutionSpec;
+        THashMap<TJobId, TJobStatusPtr> reports;
+        {
+            auto guard = Guard(FreshStatusesLock_);
+            if (!*pendingPoints) {
+                pendingPoints->emplace().swap(FreshInflightPoints_);
+            } else {
+                EraseNodesIf(FreshInflightPoints_, [&] (const auto& entry) {
+                    return !execution->Layout->Jobs.contains(entry.first);
+                });
+            }
+            reports.swap(FreshInflightReports_);
+        }
+
+        const auto& spec = execution->PipelineSpec->GetValue();
+        if (!spec || spec->ExperimentalProgressMode == EProgressMode::Traverse) {
+            jobReports->clear();
+            return;
+        }
+        EraseNodesIf(*jobReports, [&] (const auto& entry) {
+            return !execution->Layout->Jobs.contains(entry.first);
+        });
+        for (auto& [jobId, report] : reports) {
+            const auto* job = execution->Layout->Jobs.FindPtr(jobId);
+            if (!job) {
+                continue;
+            }
+            const auto& partition = GetOrCrash(execution->Layout->Partitions, (*job)->PartitionId);
+            if (partition->CurrentJobId == jobId) {
+                (*jobReports)[jobId] = std::move(report);
+            }
+        }
     }
 
     TFlowFeedbackPtr CollectFeedback(const TFlowViewPtr& flowView)
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
 
-        const auto& currentLayout = flowView->State->ExecutionSpec->Layout;
+        const auto& execution = flowView->State->ExecutionSpec;
+        const auto& currentLayout = execution->Layout;
+        const auto& spec = execution->PipelineSpec->GetValue();
+        const bool windowMode = spec && spec->ExperimentalProgressMode == EProgressMode::InflightWindows;
         const auto& currentPartitionJobStatuses = flowView->Feedback->PartitionJobStatuses;
 
         auto feedback = New<TFlowFeedback>();
@@ -1804,13 +1945,23 @@ private:
                 newStatus->CurrentJobId = partition->CurrentJobId;
                 newStatus->CurrentJobStatusUpdateTime = now;
                 newStatus->CurrentJobStatus = {};
+                if (windowMode) {
+                    newStatus->LastTraverseData = {};
+                    newStatus->LastCompletedOutputStreamIds.clear();
+                }
+            }
+            if (windowMode && newStatus->CurrentJobStatus &&
+                newStatus->CurrentJobStatus->epoch() != execution->GetEpoch())
+            {
+                newStatus->LastTraverseData = {};
+                newStatus->LastCompletedOutputStreamIds.clear();
             }
             feedback->PartitionJobStatuses.emplace(partitionId, newStatus);
         }
 
         for (auto& [jobId, status] : freshJobStatuses) {
             YT_VERIFY(status);
-            YT_VERIFY(jobId == status->JobId);
+            YT_VERIFY(jobId == NYT::FromProto<TJobId>(status->job_id()));
             const auto jobPtr = currentLayout->Jobs.FindPtr(jobId);
             if (!jobPtr) {
                 continue;
@@ -1830,24 +1981,48 @@ private:
             const auto previousJobStatus = partitionJobStatus->CurrentJobStatus;
             partitionJobStatus->CurrentJobStatus = status;
             partitionJobStatus->CurrentJobStatusUpdateTime = now;
-            if (status->FromPartitionTraverseData) {
-                partitionJobStatus->LastTraverseData = status->FromPartitionTraverseData;
+            const auto point = GetLatestInflightPoint(*status);
+            const bool staleEpoch = status->epoch() != execution->GetEpoch() ||
+                (point && point->epoch() != status->epoch());
+            if (windowMode && (status->error().code() != 0 || staleEpoch)) {
+                partitionJobStatus->LastTraverseData = {};
+                partitionJobStatus->LastCompletedOutputStreamIds.clear();
+            } else {
+                if (status->has_traverse()) {
+                    partitionJobStatus->LastTraverseData = TTraverseSnapshot(status);
+                }
+                if (windowMode && !status->stream_reports().ids().empty()) {
+                    auto& completed = partitionJobStatus->LastCompletedOutputStreamIds;
+                    completed.clear();
+                    if (const auto* computationSpec = spec->Computations.FindPtr(partition->ComputationId)) {
+                        for (const auto& streamId : (*computationSpec)->OutputStreamIds) {
+                            const auto* stream = FindJobStream(status->stream_reports(), streamId.Underlying());
+                            if (stream && stream->state() == TJobStatus::TStream::COMPLETED) {
+                                completed.insert(streamId);
+                            }
+                        }
+                    }
+                }
             }
-            if (status->PartitionStatus) {
-                partitionJobStatus->LastPartitionStatus = status->PartitionStatus;
+            if (status->has_partition_status()) {
+                partitionJobStatus->LastPartitionStatus = New<TSavedPartitionStatus>(status->partition_status());
             }
 
-            if (!previousJobStatus && status) {
+            if (!previousJobStatus) {
                 YT_TLOG_INFO("Received first job status")
                     .With("JobId", jobId)
                     .With("PartitionId", partition->PartitionId)
                     .With("ComputationId", partition->ComputationId);
             }
 
-            if (!status->IsFinished) {
-                for (const auto& [component, error] : status->RetryableErrors) {
-                    TError* currentError = previousJobStatus ? previousJobStatus->RetryableErrors.FindPtr(component) : nullptr;
-                    if (!currentError || *currentError != error) {
+            if (!status->is_finished()) {
+                const auto& previousErrors = previousJobStatus
+                    ? previousJobStatus->retryable_errors()
+                    : NFlow::NProto::TJobStatus::default_instance().retryable_errors();
+                for (const auto& [component, protoError] : status->retryable_errors()) {
+                    auto error = NYT::FromProto<TError>(protoError);
+                    auto it = previousErrors.find(component);
+                    if (it == previousErrors.end() || NYT::FromProto<TError>(it->second) != error) {
                         partitionJobStatus->LastRetryableErrorInstant = std::min(std::max(partitionJobStatus->LastRetryableErrorInstant, error.GetDatetime()), now);
                         YT_TLOG_EVENT(PublicControllerLogger, NLogging::ELogLevel::Warning, "Received job retryable error")
                             .With("Component", component)
@@ -1881,11 +2056,21 @@ private:
             workerStatus = newWorkerStatus;
         }
 
+        auto feedbackView = flowView->CopyPtr();
+        feedbackView->Feedback = feedback;
+        ProjectResourceInstanceStatuses(feedbackView);
         return feedback;
     }
 };
 
 ////////////////////////////////////////////////////////////////////////////////
+
+std::optional<TComputationResources> IController::FindComputationResources(
+    const TComputationId& /*computationId*/,
+    TVersion /*specVersion*/) const
+{
+    return std::nullopt;
+}
 
 IControllerPtr CreateController(
     TControllerConfigPtr config,
@@ -1933,7 +2118,6 @@ TDuration GetLeadershipWarmupTimeout(const TDynamicPipelineSpecPtr& dynamicSpec)
 
 TDuration GetLeadershipWarmupLeft(const TFlowViewPtr& flowView, TInstant publishTime, TInstant now)
 {
-    // A layout with no jobs has nothing to protect, so a starting pipeline is never delayed.
     if (flowView->State->ExecutionSpec->Layout->Jobs.size() == 0) {
         return TDuration::Zero();
     }

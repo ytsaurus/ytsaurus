@@ -11,6 +11,10 @@
 
 #include <yt/yt/core/misc/protobuf_helpers.h>
 
+#include <yt/yt/core/ytree/convert.h>
+
+#include <util/digest/city.h>
+
 namespace NYT::NFlow {
 
 using NYT::FromProto;
@@ -72,13 +76,22 @@ void FromProto(
     const NProto::TMessage& protoMessage,
     const TStreamSpecsPtr& specStorage)
 {
+    FromProto(message, protoMessage, specStorage, protoMessage.payload());
+}
+
+void FromProto(
+    TMessage* message,
+    const NProto::TMessage& protoMessage,
+    const TStreamSpecsPtr& specStorage,
+    const TProtobufString& serializedPayload)
+{
     YT_VERIFY(specStorage);
 
     message->MessageId = TMessageId(protoMessage.message_id());
     message->SystemTimestamp = FromProto<TSystemTimestamp>(protoMessage.system_timestamp());
     message->AlignmentTimestamp = FromProto<TSystemTimestamp>(protoMessage.alignment_timestamp());
     message->EventTimestamp = FromProto<TSystemTimestamp>(protoMessage.event_timestamp());
-    message->Payload = FromProto<TPayload>(protoMessage.payload());
+    message->Payload = FromProto<TPayload>(serializedPayload);
 
     const auto streamSpecId = FromProto<TStreamSpecId>(protoMessage.stream_spec_id());
     auto info = specStorage->GetStreamIdAndSchema(streamSpecId);
@@ -201,10 +214,11 @@ TError DoValidateMessage(const TMessage& message, const TValidatePayloadOptions&
         return error;
     }
     if (options.ValidateValues) {
-        if (GetMessageByteSize(message) > NTableClient::MaxStringValueLength) {
+        const i64 limit = options.MaxLocalMessageByteSize.value_or(NTableClient::MaxStringValueLength);
+        if (GetMessageByteSize(message) > limit) {
             return TError("Message is too big: size %v, limit %v",
                 GetMessageByteSize(message),
-                NTableClient::MaxStringValueLength);
+                limit);
         }
     }
     return DoValidatePayload("message.Payload", message.Payload, "message.PayloadSchema", message.PayloadSchema, options);
@@ -275,6 +289,21 @@ TInputMessage::TInputMessage(TMessage&& message, TKey key)
     ValidateMessage(*this, {.ValidateValues = false});
 }
 
+std::optional<TSourceId> TInputMessage::GetSourceId() const
+{
+    return std::nullopt;
+}
+
+TSourcedInputMessage::TSourcedInputMessage(TMessage&& message, TKey key, TSourceId sourceId)
+    : TInputMessage(std::move(message), std::move(key))
+    , SourceId(sourceId)
+{ }
+
+std::optional<TSourceId> TSourcedInputMessage::GetSourceId() const
+{
+    return SourceId;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 const TMessageMeta& TOutputMessage::GetMeta() const
@@ -282,12 +311,15 @@ const TMessageMeta& TOutputMessage::GetMeta() const
     return *this;
 }
 
-TOutputMessage::TOutputMessage(TMessage&& message, const TComputationStreamSpecStoragePtr& specStorage)
+TOutputMessage::TOutputMessage(
+    TMessage&& message,
+    const TComputationStreamSpecStoragePtr& specStorage,
+    std::optional<i64> maxLocalMessageByteSize)
     : TMessage(std::move(message))
     , ByteSize(GetMessageByteSize(*this))
 {
     YT_VERIFY(specStorage);
-    ValidateMessage(*this);
+    ValidateMessage(*this, {.MaxLocalMessageByteSize = maxLocalMessageByteSize});
     const auto expectedSchema = specStorage->GetSchema(StreamId);
     if (PayloadSchema.Get() != expectedSchema.Get() &&
         (!PayloadSchema || !expectedSchema || *PayloadSchema != *expectedSchema))
@@ -421,6 +453,15 @@ TMessageId GenerateInheritedMessageId(const TMessageId& sourceMessageId, const T
         WriteBytes(out, std::string_view(offset.data(), offset.size()));
         return out;
     });
+}
+
+TSourceId ComputeSourceId(const TComputationId& computationId, const TKey& sourceKey)
+{
+    std::string buffer(computationId.Underlying());
+    buffer += '\0';
+    buffer += NYson::ConvertToYsonString(sourceKey, NYson::EYsonFormat::Binary).AsStringBuf();
+    const auto hash = CityHash128(buffer.data(), buffer.size());
+    return TSourceId(TGuid(Uint128Low64(hash), Uint128High64(hash)));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

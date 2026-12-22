@@ -17,6 +17,10 @@ PEERDIR(
     yt/yt/core/test_framework
 )
 
-SIZE(SMALL)
+FORK_SUBTESTS()
+
+SPLIT_FACTOR(2)
+
+SIZE(MEDIUM)
 
 END()

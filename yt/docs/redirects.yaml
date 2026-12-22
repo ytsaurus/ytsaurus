@@ -4,6 +4,10 @@ common:
       to: /overview/about.md
       type: redirect
 
+    - from: /admin-guide/native-encryption.md
+      to: /admin-guide/native-encryption/index.md
+      type: redirect
+
     - from: /admin-guide/update/index.md
       to: /admin-guide/update/update_strategy.md
       type: redirect
@@ -26,6 +30,10 @@ common:
 
     - from: /api/python/index.md
       to: /api/python/start.md
+      type: redirect
+
+    - from: /flow/kotlin/index.md
+      to: /flow/kotlin/getting-started.md
       type: redirect
 
     - from: /user-guide/data-processing/index.md
@@ -175,6 +183,10 @@ common:
       to: /user-guide/dynamic-tables/overview.md
       type: redirect
 ru:
+    - from: /concepts/computation.md
+      to: /flow/concepts/computation.md
+      type: redirect
+
     - from: /api/c\+\+/c\+\+_api.md
       to: /api/cpp/description.md
       type: redirect
@@ -899,6 +911,31 @@ ru:
       to: /user-guide/problems/woodpeckers.md
       type: redirect
 
+    # YtSync
+    - from: /pando/yt_sync/legacy/index.md
+      to: /pando/yt_sync/index.md
+      type: redirect
+
+    - from: /pando/yt_sync/legacy/getting_started.md
+      to: /pando/yt_sync/getting_started.md
+      type: redirect
+
+    - from: /pando/yt_sync/legacy/usage.md
+      to: /pando/yt_sync/usage.md
+      type: redirect
+
+    - from: /pando/yt_sync/legacy/diff_test.md
+      to: /pando/yt_sync/diff_test.md
+      type: redirect
+
+    - from: /pando/yt_sync/legacy/settings.md
+      to: /pando/yt_sync/settings.md
+      type: redirect
+
+    - from: /pando/yt_sync/legacy/scenarios.md
+      to: /pando/yt_sync/scenarios.md
+      type: redirect
+
     # Flow published URL cleanup (YTFLOW-718)
     - from: /yandex-specific/flow/(.*)
       to: /flow/$1
@@ -1036,6 +1073,18 @@ ru:
       to: /flow/extensions/monium.md
       type: redirect
 
+    - from: /flow/extensions/logbroker-static-table-export.md
+      to: /flow/extensions/static-table-export.md
+      type: redirect
+
+    - from: /flow/file-providers/sandbox.md
+      to: /flow/extensions/sandbox.md
+      type: redirect
+
+    - from: /flow/file-providers/model-service.md
+      to: /flow/extensions/model-service.md
+      type: redirect
+
     - from: /flow/release/launch-vanilla.md
       to: /flow/devops/vanilla/initial-deploy.md
       type: redirect
@@ -1094,4 +1143,70 @@ ru:
 
     - from: /flow/yandex/(.*)
       to: /flow/$1
+      type: redirect
+
+    # ORM docs reorg
+    - from: /orm/description/api.md
+      to: /orm/api/object-service.md
+      type: redirect
+
+    - from: /orm/description/index.md
+      to: /orm/common/overview.md
+      type: redirect
+
+    - from: /orm/admin/index.md
+      to: /orm/admin/ops.md
+      type: redirect
+
+    - from: /orm/user-guide/index.md
+      to: /orm/user-guide/idm-integration-setup.md
+      type: redirect
+
+    - from: /orm/other/index.md
+      to: /orm/other/video.md
+      type: redirect
+
+en:
+    - from: /concepts/computation.md
+      to: /flow/concepts/computation.md
+      type: redirect
+
+    - from: /flow/release/auth.md
+      to: /flow/devops/vanilla/security.md
+      type: redirect
+
+    - from: /flow/release/basic-rules.md
+      to: /flow/devops/vanilla/releases.md#release-and-configure-basic-rules
+      type: redirect
+
+    - from: /flow/release/cli.md
+      to: /flow/tools/cli.md
+      type: redirect
+
+    - from: /flow/release/flow-core-target.md
+      to: /flow/devops/vanilla/releases.md#flow-core-target
+      type: redirect
+
+    - from: /flow/release/launch-vanilla.md
+      to: /flow/devops/vanilla/initial-deploy.md
+      type: redirect
+
+    - from: /flow/release/logs.md
+      to: /flow/devops/vanilla/diagnostics/logs.md
+      type: redirect
+
+    - from: /flow/release/pipeline-operations.md
+      to: /flow/devops/vanilla/pipeline-operations.md
+      type: redirect
+
+    - from: /flow/release/releases.md
+      to: /flow/devops/vanilla/releases.md
+      type: redirect
+
+    - from: /flow/release/security.md
+      to: /flow/devops/vanilla/security.md
+      type: redirect
+
+    - from: /flow/release/yt-sync-rules.md
+      to: /flow/devops/vanilla/releases.md#yt-sync
       type: redirect

@@ -15,7 +15,10 @@ SRCS(
     distributed_chunk_session_pool_ut.cpp
     distributed_chunk_session_seal_monitor_ut.cpp
     downed_cell_tracker_ut.cpp
+    dynamic_table_access_log_ut.cpp
+    encoded_row_stream_ut.cpp
     encoding_writer_ut.cpp
+    multi_chunk_writer_ut.cpp
     erasure_helpers_ut.cpp
     erasure_parts_reader_ut.cpp
     file_partition_utils_ut.cpp
@@ -24,11 +27,13 @@ SRCS(
     job_resources_ut.cpp
     journal_chunk_writer_ut.cpp
     memory_usage_tracker_ut.cpp
+    memory_writer_ut.cpp
     multi_reader_manager/multi_reader_manager_ut.cpp
     native_authenticator_ut.cpp
     native_replication_card_cache_ut.cpp
     object_service_cache_ut.cpp
     parallel_reader_memory_manager_ut.cpp
+    partition_tables_ut.cpp
     partitioner_ut.cpp
     permission_cache_ut.cpp
     protobuf_helpers_ut.cpp
@@ -56,6 +61,7 @@ ADDINCL(
 INCLUDE(${ARCADIA_ROOT}/yt/opensource.inc)
 
 PEERDIR(
+    yt/yt/library/arrow_metadata
     yt/yt/library/query/engine
     yt/yt/library/query/unittests/helpers
     yt/yt/library/query/row_comparer

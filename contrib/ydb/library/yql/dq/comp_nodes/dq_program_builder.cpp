@@ -7,6 +7,18 @@
 namespace NKikimr {
 namespace NMiniKQL {
 
+namespace {
+
+void ValidateHashJoinKeyColumns(EJoinKind joinKind, const TArrayRef<const ui32>& leftKeyColumns,
+                                const TArrayRef<const ui32>& rightKeyColumns) {
+    MKQL_ENSURE(leftKeyColumns.size() == rightKeyColumns.size(), "Key column count mismatch");
+    if (joinKind == EJoinKind::Cross) {
+        MKQL_ENSURE(leftKeyColumns.empty(), "Specifying key columns is not allowed for cross join");
+    }
+}
+
+} // namespace
+
 TDqProgramBuilder::TDqProgramBuilder(const TTypeEnvironment& env, const IFunctionRegistry& functionRegistry)
     : TProgramBuilder(env, functionRegistry)
 {}
@@ -137,9 +149,21 @@ TRuntimeNode::TList TDqProgramBuilder::MakeRowArgs(TRuntimeNode input, bool forc
     TRuntimeNode::TList args;
     args.reserve(columns.size());
     for (TType* column : columns) {
-        args.push_back(Arg(forceOptional && !column->IsOptional() ? NewOptionalType(column) : column));
+        args.push_back(Arg(forceOptional && !column->IsOptional() && !column->IsNull() ? NewOptionalType(column) : column));
     }
     return args;
+}
+
+TRuntimeNode TDqProgramBuilder::MakeHashJoinSettings(const TBlockHashJoinSettings& settings) {
+    TRuntimeNode::TList settingsNodes = {NewDataLiteral(static_cast<ui32>(settings.BuildSide))};
+    if (!settings.EqualNullsKeys.empty() || settings.Mark) {
+        settingsNodes.push_back(AsTuple(settings.EqualNullsKeys));
+    }
+    if (settings.Mark) {
+        settingsNodes.push_back(NewDataLiteral<bool>(true));
+        settingsNodes.push_back(AsTuple(settings.MarkKeys));
+    }
+    return NewTuple(settingsNodes);
 }
 
 void TDqProgramBuilder::AddJoinFilters(TCallableBuilder& callableBuilder, TRuntimeNode leftInput,
@@ -184,9 +208,7 @@ TRuntimeNode TDqProgramBuilder::DqBlockHashJoin(TRuntimeNode leftStream, TRuntim
                                                 const TJoinFilterLambda& rightFilter,
                                                 const TJoinCommonFilterLambda& commonFilter) {
 
-    MKQL_ENSURE(joinKind != EJoinKind::Cross, "Unsupported join kind");
-    MKQL_ENSURE(leftKeyColumns.size() == rightKeyColumns.size(), "Key column count mismatch");
-    MKQL_ENSURE(!leftKeyColumns.empty(), "At least one key column must be specified");
+    ValidateHashJoinKeyColumns(joinKind, leftKeyColumns, rightKeyColumns);
 
     TCallableBuilder callableBuilder(Env, __func__, returnType);
     callableBuilder.Add(leftStream);
@@ -196,7 +218,7 @@ TRuntimeNode TDqProgramBuilder::DqBlockHashJoin(TRuntimeNode leftStream, TRuntim
     callableBuilder.Add(AsTuple(rightKeyColumns));
     callableBuilder.Add(AsTuple(leftRenames));
     callableBuilder.Add(AsTuple(rightRenames));
-    callableBuilder.Add(NewTuple({NewDataLiteral(static_cast<ui32>(settings.BuildSide))}));
+    callableBuilder.Add(MakeHashJoinSettings(settings));
     AddJoinFilters(callableBuilder, leftStream, rightStream, joinKind, leftFilter, rightFilter, commonFilter);
 
     return TRuntimeNode(callableBuilder.Build(), false);
@@ -207,13 +229,12 @@ TRuntimeNode TDqProgramBuilder::DqScalarHashJoin(TRuntimeNode leftFlow, TRuntime
                                                  const TArrayRef<const ui32>& rightKeyColumns,
                                                  const TArrayRef<const ui32>& leftRenames,
                                                  const TArrayRef<const ui32>& rightRenames, TType* returnType,
+                                                 TBlockHashJoinSettings settings,
                                                  const TJoinFilterLambda& leftFilter,
                                                  const TJoinFilterLambda& rightFilter,
                                                  const TJoinCommonFilterLambda& commonFilter) {
 
-    MKQL_ENSURE(joinKind != EJoinKind::Cross, "Unsupported join kind");
-    MKQL_ENSURE(leftKeyColumns.size() == rightKeyColumns.size(), "Key column count mismatch");
-    MKQL_ENSURE(!leftKeyColumns.empty(), "At least one key column must be specified");
+    ValidateHashJoinKeyColumns(joinKind, leftKeyColumns, rightKeyColumns);
 
     TCallableBuilder callableBuilder(Env, __func__, returnType);
     callableBuilder.Add(leftFlow);
@@ -223,6 +244,7 @@ TRuntimeNode TDqProgramBuilder::DqScalarHashJoin(TRuntimeNode leftFlow, TRuntime
     callableBuilder.Add(AsTuple(rightKeyColumns));
     callableBuilder.Add(AsTuple(leftRenames));
     callableBuilder.Add(AsTuple(rightRenames));
+    callableBuilder.Add(MakeHashJoinSettings(settings));
     AddJoinFilters(callableBuilder, leftFlow, rightFlow, joinKind, leftFilter, rightFilter, commonFilter);
 
     return TRuntimeNode(callableBuilder.Build(), false);

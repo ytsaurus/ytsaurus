@@ -2,6 +2,7 @@
 
 #include <yt/yt/flow/library/cpp/common/flow_core_version.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
+#include <yt/yt/flow/library/cpp/common/job_proxy_client.h>
 
 #include <yt/yt/flow/library/cpp/misc/debug_build_warning.h>
 #include <yt/yt/flow/library/cpp/misc/node_address_provider.h>
@@ -31,6 +32,9 @@
 #include <util/generic/algorithm.h>
 
 #include <util/string/split.h>
+
+#include <util/system/env.h>
+#include <util/system/info.h>
 
 #include <cmath>
 
@@ -65,8 +69,52 @@ public:
 
         nodeInfo->RemoteShellCommand = GetRemoteShellCommand();
         nodeInfo->IncarnationId = GetIncarnationId();
-        nodeInfo->VcpuFactor = TryGetVCpuFactor();
+        if (auto value = GetEnv("YTFLOW_CPU_TO_VCPU_FACTOR"); !value.empty()) {
+            double factor = 0;
+            bool validFactor = TryFromString(value, factor) && std::isfinite(factor) && factor > 0;
+
+            if (!validFactor) {
+                THROW_ERROR_EXCEPTION("YTFLOW_CPU_TO_VCPU_FACTOR must be a positive finite number (got %Qv)",
+                    value);
+            }
+
+            nodeInfo->VcpuFactor = factor;
+        } else {
+            nodeInfo->VcpuFactor = TryGetVCpuFactor();
+        }
         nodeInfo->VcpuLimit = TryGetVCpuLimit(nodeInfo->VcpuFactor);
+        if (auto value = GetEnv("YTFLOW_CPU_LIMIT"); !value.empty()) {
+            i64 cpuLimit = 0;
+            bool validLimit = TryFromString(value, cpuLimit) && cpuLimit >= 0;
+
+            if (!validLimit) {
+                THROW_ERROR_EXCEPTION("YTFLOW_CPU_LIMIT must be a nonnegative integer in milli-vCPU (got %Qv)",
+                    value);
+            }
+
+            bool validFactor = !nodeInfo->VcpuFactor ||
+                (std::isfinite(*nodeInfo->VcpuFactor) && *nodeInfo->VcpuFactor > 0);
+            bool validAllocation = !nodeInfo->VcpuLimit ||
+                (std::isfinite(*nodeInfo->VcpuLimit) && *nodeInfo->VcpuLimit > 0);
+
+            if (!validFactor) {
+                THROW_ERROR_EXCEPTION("Cannot apply YTFLOW_CPU_LIMIT: resolved CPU-to-vCPU factor must be finite and positive (got %v)",
+                    nodeInfo->VcpuFactor);
+            }
+
+            if (!validAllocation) {
+                THROW_ERROR_EXCEPTION("Cannot apply YTFLOW_CPU_LIMIT: resolved CPU allocation must be finite and positive (got %v)",
+                    nodeInfo->VcpuLimit);
+            }
+
+            auto factor = nodeInfo->VcpuFactor.value_or(1.0);
+            auto limit = std::min<double>(cpuLimit, NSystemInfo::CachedNumberOfCpus() * (1000.0 * factor));
+            if (nodeInfo->VcpuLimit) {
+                limit = std::min(limit, *nodeInfo->VcpuLimit);
+            }
+            nodeInfo->VcpuFactor = factor;
+            nodeInfo->VcpuLimit = limit;
+        }
         nodeInfo->BuildVersion = GetVersion();
         nodeInfo->FlowCoreVersion = ResolveFlowCoreVersion();
         nodeInfo->BuildType = CurrentBuildTypeDisplayName();
@@ -243,8 +291,8 @@ protected:
         return TryGetDeployBoxFqdn().value_or(Format("%v.%v", BoxName_, PodFqdn_));
     }
 
-    //! Returns null when the cgroups cannot be read, so that a snapshot stage box
-    //! cannot be told from a classic one.
+    //! Returns null when the box name cannot be determined, so that a snapshot stage
+    //! box cannot be told from a classic one.
     const std::optional<std::string>& TryGetDeployBoxFqdn()
     {
         if (!BoxFqdnBuilt_) {
@@ -256,6 +304,14 @@ protected:
 
     std::optional<std::string> TryBuildDeployBoxFqdn()
     {
+        // On a snapshot stage the box is named "<box id>_sn_<snapshot id>" in DNS, while
+        // DEPLOY_BOX_ID carries the logical id; DEPLOY_BOX_DNS_NAME carries the DNS one.
+        if (BoxDnsName_) {
+            return Format("%v.%v", BoxDnsName_, PodFqdn_);
+        }
+
+        // COMPAT(timoninmaxim): snapshot stages on patcher revisions below 8 do not export
+        // DEPLOY_BOX_DNS_NAME; recover the snapshot id from the porto container name instead.
         std::optional<std::string> snapshotId;
         try {
             snapshotId = TryExtractDeploySnapshotId(GetProcessCgroups());
@@ -307,6 +363,7 @@ protected:
 private:
     const char* PodFqdn_ = std::getenv("DEPLOY_POD_PERSISTENT_FQDN");
     const char* BoxName_ = std::getenv("DEPLOY_BOX_ID");
+    const char* BoxDnsName_ = std::getenv("DEPLOY_BOX_DNS_NAME");
     const char* VcpuFactor_ = std::getenv("DEPLOY_CPU_TO_VCPU_FACTOR");
     const char* VcpuLimit_ = std::getenv("DEPLOY_VCPU_LIMIT");
 
@@ -394,7 +451,7 @@ protected:
             }
             if (CpuLimit_) {
                 // The launcher knows physical CPU; node info reports milli-vCPU.
-                const double value = FromString<double>(CpuLimit_) * vcpuFactor.value_or(1.0) * 1'000;
+                const double value = FromString<double>(CpuLimit_) * (1000.0 * vcpuFactor.value_or(1.0));
                 THROW_ERROR_EXCEPTION_UNLESS(value > 0 && std::isfinite(value),
                     "Invalid vanilla CPU limit %v",
                     value);
@@ -417,7 +474,11 @@ private:
         try {
             auto connection = NApi::NRpcProxy::CreateConnection(
                 NApi::NRpcProxy::TConnectionConfig::CreateFromClusterUrl(ClusterName_));
-            auto client = connection->CreateClient(NApi::GetClientOptionsFromEnvStatic());
+            auto client = GetJobProxyClient(
+                connection->CreateClient(NApi::GetClientOptionsFromEnvStatic()),
+                ClusterName_,
+                GetEnv("YT_FLOW_JOB_PROXY_CLUSTER"),
+                GetEnv("YT_JOB_PROXY_SOCKET_PATH"));
 
             NApi::TGetJobOptions options;
             options.Attributes = THashSet<std::string>{"address"};
@@ -519,6 +580,11 @@ NBus::NTcp::TBusServerConfigPtr CreateBusServerConfigWithIncarnationCertificate(
     const TLogger& logger)
 {
     const TLogger& Logger = logger;
+
+    THROW_ERROR_EXCEPTION_IF(
+        busServerConfig->EncryptionMode != NBus::EEncryptionMode::Disabled &&
+            static_cast<bool>(busServerConfig->CertificateChain) != static_cast<bool>(busServerConfig->PrivateKey),
+        "Bus server TLS requires both \"cert_chain\" and \"private_key\" to be configured together");
 
     bool hasConfiguredTlsMaterial = busServerConfig->CertificateChain && busServerConfig->PrivateKey;
     if (hasConfiguredTlsMaterial || busServerConfig->EncryptionMode == NBus::EEncryptionMode::Disabled) {

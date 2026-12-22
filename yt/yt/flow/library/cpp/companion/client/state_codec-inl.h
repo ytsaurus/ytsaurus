@@ -9,6 +9,10 @@
 #include <yt/yt/core/misc/error.h>
 #include <yt/yt/core/misc/protobuf_helpers.h>
 
+#include <yt/yt/core/rpc/public.h>
+
+#include <yt/yt/core/yson/protobuf_helpers.h>
+
 #include <library/cpp/yt/misc/cast.h>
 
 #include <yt/yt/core/ytree/convert.h>
@@ -54,11 +58,50 @@ TStatePayload GetProtoStatePayload(const TProtobufString& protoPayload)
     }
 }
 
+template <typename TStatePayload, typename TProtoItem>
+TStatePayload ParseStatePayload(const TProtoItem& item, const std::vector<TSharedRef>* attachments)
+{
+    if (!item.has_state_attachment()) {
+        return GetProtoStatePayload<TStatePayload>(item.state());
+    }
+
+    THROW_ERROR_EXCEPTION_UNLESS(attachments && !item.reset() && !item.has_state(), NRpc::EErrorCode::ProtocolError, "Invalid attached companion state value");
+
+    auto payload = GetBatchAttachment(*attachments, item.state_attachment());
+    if constexpr (std::is_same_v<TStatePayload, TSharedRef>) {
+        return payload;
+    } else {
+        return NYT::FromProto<TStatePayload>(TProtobufString(payload.Begin(), payload.Size()));
+    }
+}
+
 } // namespace NDetail
 
 template <typename TStatePayload, typename TProtoState>
 void SerializeStateHolder(
     TProtoState* protoState,
+    const TStateHolder<TStatePayload>& state,
+    EStateDirection direction)
+{
+    SerializeStateHolder(protoState, state, direction, nullptr);
+}
+
+template <typename TStatePayload, typename TProtoState>
+void SerializeStateHolder(
+    TProtoState* protoState,
+    const TStateHolder<TStatePayload>& state,
+    EStateDirection direction,
+    std::vector<TSharedRef>* attachments)
+{
+    TBatchAttachmentBuilder builder(attachments);
+    SerializeStateHolder(protoState, &builder, state, direction);
+    builder.Finish();
+}
+
+template <typename TStatePayload, typename TProtoState>
+void SerializeStateHolder(
+    TProtoState* protoState,
+    TBatchAttachmentBuilder* attachments,
     const TStateHolder<TStatePayload>& state,
     EStateDirection direction)
 {
@@ -74,6 +117,11 @@ void SerializeStateHolder(
     if (!state.ProtoType.empty()) {
         protoState->set_proto_type(NYT::ToProto<TProtobufString>(state.ProtoType));
     }
+
+    if (direction == EStateDirection::Request && state.Timestamp.Spec) {
+        ToProto(protoState->mutable_timestamp(), state.Timestamp);
+    }
+
     for (const auto& item : state.StateItems) {
         // An empty payload is legitimate for a proto state: a message whose
         // fields are all defaults serializes to zero bytes.
@@ -90,7 +138,16 @@ void SerializeStateHolder(
         NYT::ToProto(protoItem->mutable_key(), item.Key);
         protoItem->set_reset(item.Reset);
         if (!item.Reset) {
-            NDetail::SetProtoStatePayload(protoItem->mutable_state(), item.State);
+            if (attachments->IsEnabled()) {
+                auto* slice = protoItem->mutable_state_attachment();
+                if constexpr (std::is_same_v<TStatePayload, TSharedRef> || std::is_same_v<TStatePayload, std::string>) {
+                    attachments->Add(slice, item.State);
+                } else {
+                    attachments->AddEncoded(slice, NYT::ToProto<TProtobufString>(item.State));
+                }
+            } else {
+                NDetail::SetProtoStatePayload(protoItem->mutable_state(), item.State);
+            }
         }
     }
 }
@@ -100,10 +157,23 @@ TStateHolder<TStatePayload> ParseStateHolder(
     const TProtoState& protoState,
     EStateDirection direction)
 {
+    return ParseStateHolder<TStatePayload>(protoState, direction, nullptr);
+}
+
+template <typename TStatePayload, typename TProtoState>
+TStateHolder<TStatePayload> ParseStateHolder(
+    const TProtoState& protoState,
+    EStateDirection direction,
+    const std::vector<TSharedRef>* attachments)
+{
     TStateHolder<TStatePayload> holder;
-    holder.StateName = NYT::FromProto<std::string>(protoState.name());
+    holder.StateName = NYT::FromProto<TStateName>(protoState.name());
     holder.Format = CheckedEnumCast<EStateFormat>(protoState.format());
     holder.ProtoType = NYT::FromProto<std::string>(protoState.proto_type());
+    if (direction == EStateDirection::Request && protoState.has_timestamp()) {
+        FromProto(&holder.Timestamp, protoState.timestamp());
+    }
+
     if (direction == EStateDirection::Request &&
         protoState.has_schema() &&
         !protoState.schema().empty())
@@ -116,7 +186,7 @@ TStateHolder<TStatePayload> ParseStateHolder(
         auto item = TStateItem<TStatePayload>{
             .Key = NYT::FromProto<TKey>(protoItem.key()),
             .Reset = protoItem.reset(),
-            .State = NDetail::GetProtoStatePayload<TStatePayload>(protoItem.state()),
+            .State = NDetail::ParseStatePayload<TStatePayload>(protoItem, attachments),
         };
         // See SerializeStateHolder: a proto state may legitimately be empty.
         if (direction == EStateDirection::Response &&

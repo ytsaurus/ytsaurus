@@ -1,5 +1,7 @@
 #include "config.h"
 
+#include <yt/yt/flow/library/cpp/misc/node_info.h>
+
 #include <yt/yt/core/http/config.h>
 #include <yt/yt/core/https/config.h>
 
@@ -59,12 +61,27 @@ void TCompanionConfig::Register(TRegistrar registrar)
 
 void TCompanionExecutionConfig::Register(TRegistrar registrar)
 {
+    registrar.Parameter("transport", &TThis::Transport)
+        .Default(ECompanionTransport::Grpc)
+        .DontSerializeDefault();
+    registrar.Parameter("unix_domain_socket_path", &TThis::UnixDomainSocketPath)
+        .Default()
+        .DontSerializeDefault();
     registrar.Parameter("cluster_url", &TThis::ClusterUrl)
         .Default();
     registrar.Parameter("pipeline_path", &TThis::PipelinePath)
         .Default();
     registrar.Parameter("monitoring", &TThis::Monitoring)
         .DefaultNew();
+    registrar.Parameter("node_info", &TThis::NodeInfo)
+        .Default()
+        .DontSerializeDefault();
+    registrar.Parameter("worker_pid", &TThis::WorkerPid)
+        .Default()
+        .DontSerializeDefault();
+    registrar.Parameter("session_id", &TThis::SessionId)
+        .Default()
+        .DontSerializeDefault();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

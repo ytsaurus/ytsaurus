@@ -32,6 +32,7 @@ public:
 
     TClustersResult GetUsedClusters(
         TQueryId queryId,
+        TUserContext userContext,
         TString queryText,
         NYson::TYsonString settings,
         std::vector<TQueryFile> files) override;
@@ -40,7 +41,7 @@ public:
 
     TQueryResult Run(
         TQueryId queryId,
-        TString user,
+        TUserContext userContext,
         TString queryIdentityToken,
         NYson::TYsonString credentials,
         TString queryText,
@@ -51,13 +52,13 @@ public:
 
     TGetDeclaredParametersInfoResult GetDeclaredParametersInfo(
         TQueryId queryId,
-        TString user,
+        TUserContext userContext,
         TString queryIdentityToken,
         TString queryText,
         NYson::TYsonString settings,
         NYson::TYsonString credentials) override;
 
-    TQueryResult GetProgress(TQueryId queryId) override;
+    TQueryResult GetProgress(TQueryId queryId, TProgressOptions progressOptions) override;
 
     TAbortResult Abort(TQueryId queryId) override;
 
@@ -87,7 +88,7 @@ private:
     TFuture<void> ProcessFinishFuture_;
     std::optional<TQueryId> ActiveQueryId_;
     TDuration RunRequestTimeout_;
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, ActiveQueryIdLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, ActiveQueryIdLock_);
 
     std::shared_ptr<IRetryPolicy<const std::exception&>> StartPluginRetryPolicy_ = IRetryPolicy<const std::exception&>::GetExponentialBackoffPolicy(
         /*retryClassFunction*/ [](const std::exception&) {

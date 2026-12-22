@@ -1,17 +1,27 @@
 #include <yt/yt/core/test_framework/framework.h>
 
-#include <yt/yt/flow/library/cpp/companion/client/companion_singleton_state.h>
 #include <yt/yt/flow/library/cpp/companion/client/config.h>
+#include <yt/yt/flow/library/cpp/companion/manager/companion_entrypoint.h>
+#include <yt/yt/flow/library/cpp/companion/manager/companion_process_manager.h>
 #include <yt/yt/flow/library/cpp/companion/manager/process_manager_base.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/concurrency/context_switch.h>
 
+#include <yt/yt/core/ytree/convert.h>
+
 #include <yt/yt/library/process/process.h>
 
 #include <library/cpp/testing/common/network.h>
+
+#include <util/folder/path.h>
+#include <util/folder/tempdir.h>
+#include <util/stream/file.h>
+
+#include <util/system/fs.h>
+#include <util/system/getpid.h>
 
 #include <stdexcept>
 
@@ -28,6 +38,7 @@ class TFakeProcessManager
 public:
     TFakeProcessManager(
         const IInvokerPtr& invoker,
+        TCompanionExecutionConfigPtr companionConfig,
         TDuration startupGracePeriod,
         std::function<TError(int healthCheckIndex)> healthCheckScript,
         bool spawnFailingProcess = false,
@@ -47,7 +58,8 @@ public:
             /*metricsCollectionInterval*/ TDuration::Hours(1),
             NLogging::TLogger("FakeProcessManager"),
             NProfiling::TProfiler(),
-            statusProfiler)
+            statusProfiler,
+            std::move(companionConfig))
         , StatusProfiler_(std::move(statusProfiler))
         , HealthCheckScript_(std::move(healthCheckScript))
         , SpawnFailingProcess_(spawnFailingProcess)
@@ -69,6 +81,13 @@ public:
         return StatusProfiler_;
     }
 
+    //! Returns the session passed to each incarnation in its execution config.
+    std::vector<std::string> GetIncarnationSessionIds() const
+    {
+        auto guard = Guard(SessionLock_);
+        return IncarnationSessionIds_;
+    }
+
     //! Makes every health check hang on |future| instead of consulting the script.
     //! Must be called before Start().
     void SetHealthCheckFuture(TFuture<void> future)
@@ -84,9 +103,13 @@ protected:
         }
     }
 
-    TIntrusivePtr<TProcessBase> CreateProcessIncarnation() override
+    TIntrusivePtr<TProcessBase> CreateProcessIncarnation(const TCompanionExecutionConfigPtr& config) override
     {
         ++IncarnationCount_;
+        {
+            auto guard = Guard(SessionLock_);
+            IncarnationSessionIds_.push_back(config->SessionId);
+        }
         if (SpawnFailingProcess_) {
             // A process that exits immediately, emulating a companion that fails right after start.
             auto process = New<TSimpleProcess>("/bin/false", /*copyEnv*/ true);
@@ -115,9 +138,27 @@ private:
     const bool InvalidParameters_ = false;
     std::atomic<int> IncarnationCount_ = 0;
     std::atomic<int> HealthCheckCount_ = 0;
+    YT_DECLARE_SPIN_LOCK(TSpinLock, SessionLock_);
+    std::vector<std::string> IncarnationSessionIds_;
 };
 
 DEFINE_REFCOUNTED_TYPE(TFakeProcessManager);
+
+////////////////////////////////////////////////////////////////////////////////
+
+//! Companion process manager whose health checks always pass.
+class THealthyCompanionProcessManager
+    : public TCompanionProcessManager
+{
+public:
+    using TCompanionProcessManager::TCompanionProcessManager;
+
+protected:
+    TFuture<void> HealthCheck() override
+    {
+        return OKFuture;
+    }
+};
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -127,38 +168,24 @@ class TProcessManagerBaseTest
 protected:
     NConcurrency::TActionQueuePtr ActionQueue_ = New<NConcurrency::TActionQueue>("Test");
 
-    //! A manager captures the companion config at construction time, so install one
-    //! with a port before the test builds its manager — just like a configured worker.
-    //! The port is reserved by the test framework: Start() hunts for zombies on it, and
-    //! a hard-coded one would point that hunt at somebody else's live process.
+    TCompanionExecutionConfigPtr CompanionConfig_ = New<TCompanionExecutionConfig>();
+
+    //! Reserve a port so Start() only looks for stale processes on a test-owned port.
     void SetUp() override
     {
-        PreviousConfig_ = GetCompanionExecutionConfig();
         Port_ = NTesting::GetFreePort();
-        SetCompanionPort(static_cast<int>(Port_));
-    }
-
-    void TearDown() override
-    {
-        SetCompanionExecutionConfig(PreviousConfig_);
-    }
-
-    static void SetCompanionPort(int port)
-    {
-        auto config = New<TCompanionExecutionConfig>();
-        config->Port = port;
-        SetCompanionExecutionConfig(config);
+        CompanionConfig_->Port = Port_;
     }
 
 private:
     NTesting::TPortHolder Port_;
-    TCompanionExecutionConfigPtr PreviousConfig_;
 };
 
 TEST_F(TProcessManagerBaseTest, NoRestartsOnHealthCheckFailuresWithinStartupGracePeriod)
 {
     auto manager = New<TFakeProcessManager>(
         ActionQueue_->GetInvoker(),
+        CompanionConfig_,
         /*startupGracePeriod*/ TDuration::Minutes(1),
         [] (int /*healthCheckIndex*/) {
             return TError("Companion is not ready yet");
@@ -177,6 +204,7 @@ TEST_F(TProcessManagerBaseTest, SlowStartingCompanionRecoversWithinStartupGraceP
 {
     auto manager = New<TFakeProcessManager>(
         ActionQueue_->GetInvoker(),
+        CompanionConfig_,
         /*startupGracePeriod*/ TDuration::Minutes(1),
         [] (int healthCheckIndex) {
             // The companion answers only after a few failed checks, emulating a slow start.
@@ -198,6 +226,7 @@ TEST_F(TProcessManagerBaseTest, RestartsOnHealthCheckFailuresAfterStartupGracePe
 {
     auto manager = New<TFakeProcessManager>(
         ActionQueue_->GetInvoker(),
+        CompanionConfig_,
         /*startupGracePeriod*/ TDuration::Zero(),
         [] (int /*healthCheckIndex*/) {
             return TError("Companion is broken");
@@ -216,6 +245,7 @@ TEST_F(TProcessManagerBaseTest, ReportsRetryableErrorAfterStartFailure)
     // When the companion keeps failing to start, the manager surfaces a retryable error on the component status.
     auto manager = New<TFakeProcessManager>(
         ActionQueue_->GetInvoker(),
+        CompanionConfig_,
         /*startupGracePeriod*/ TDuration::Minutes(1),
         // Health checks never matter here: the process exits on its own immediately.
         [] (int /*healthCheckIndex*/) {
@@ -238,10 +268,148 @@ TEST_F(TProcessManagerBaseTest, ReportsRetryableErrorAfterStartFailure)
     manager->Shutdown();
 }
 
+TEST_F(TProcessManagerBaseTest, EachIncarnationGetsANewSessionThatFinishesOnExit)
+{
+    // The process exits right away, so the manager keeps spawning new incarnations.
+    auto manager = New<TFakeProcessManager>(
+        ActionQueue_->GetInvoker(),
+        CompanionConfig_,
+        /*startupGracePeriod*/ TDuration::Minutes(1),
+        [] (int /*healthCheckIndex*/) {
+            return TError();
+        },
+        /*spawnFailingProcess*/ true);
+    EXPECT_TRUE(manager->GetSessionId().empty());
+
+    // Shared with the callback, which may still run after the test body while a killed process exits.
+    struct TFinishedSessions
+    {
+        YT_DECLARE_SPIN_LOCK(TSpinLock, Lock);
+        std::vector<std::string> SessionIds;
+
+        std::vector<std::string> Get()
+        {
+            auto guard = Guard(Lock);
+            return SessionIds;
+        }
+    };
+
+    auto finishedSessions = std::make_shared<TFinishedSessions>();
+    manager->SubscribeSessionFinished(BIND([finishedSessions] (const std::string& sessionId) {
+        auto guard = Guard(finishedSessions->Lock);
+        finishedSessions->SessionIds.push_back(sessionId);
+    }));
+    manager->Start();
+
+    WaitForPredicate([&] {
+        return finishedSessions->Get().size() >= 3;
+    });
+    manager->Shutdown();
+
+    // An incarnation spawned during shutdown may still be running, so compare prefixes.
+    auto incarnationSessionIds = manager->GetIncarnationSessionIds();
+    auto finished = finishedSessions->Get();
+    ASSERT_LE(finished.size(), incarnationSessionIds.size());
+    for (int index = 0; index < std::ssize(finished); ++index) {
+        EXPECT_EQ(incarnationSessionIds[index], finished[index]);
+    }
+    EXPECT_EQ(incarnationSessionIds.back(), manager->GetSessionId());
+    THashSet<std::string> uniqueSessionIds(incarnationSessionIds.begin(), incarnationSessionIds.end());
+    EXPECT_EQ(incarnationSessionIds.size(), uniqueSessionIds.size());
+    EXPECT_FALSE(uniqueSessionIds.contains(""));
+}
+
+TEST_F(TProcessManagerBaseTest, RestartsPortlessCompanionAtTheSameSocket)
+{
+    TTempDir directory;
+    auto configPath = (directory.Path() / "config").GetPath();
+    auto socketDirectory = std::make_shared<TTempDir>();
+    auto socketPath = (socketDirectory->Path() / "rpc.sock").GetPath();
+    auto entrypoint = New<TCompanionEntrypoint>();
+    entrypoint->Executable = "/bin/sh";
+    // Leave a filesystem entry behind on SIGKILL and check that it is gone
+    // before publishing the new incarnation's config.
+    entrypoint->Args = {
+        "-c",
+        R"(test ! -e "$1" && touch "$1" && printenv YT_FLOW_COMPANION_CONFIG > "$2.tmp" && mv "$2.tmp" "$2" && exec sleep 30)",
+        "companion",
+        socketPath,
+        configPath,
+    };
+    CompanionConfig_->Port = 0;
+    CompanionConfig_->Transport = ECompanionTransport::YTRpc;
+    CompanionConfig_->UnixDomainSocketPath = socketPath;
+    auto statusProfiler = CreateSyncStatusProfiler();
+    auto manager = New<THealthyCompanionProcessManager>(
+        ActionQueue_->GetInvoker(),
+        /*companionClient*/ nullptr,
+        TExponentialBackoffOptions{
+            .MinBackoff = TDuration::MilliSeconds(20),
+            .MaxBackoff = TDuration::MilliSeconds(40),
+        },
+        /*restartDelay*/ TDuration::MilliSeconds(10),
+        /*healthCheckInterval*/ TDuration::Hours(1),
+        /*startupGracePeriod*/ TDuration::Minutes(1),
+        /*metricsCollectionInterval*/ TDuration::Hours(1),
+        NLogging::TLogger("CompanionProcessManager"),
+        NProfiling::TProfiler(),
+        statusProfiler,
+        entrypoint,
+        CompanionConfig_,
+        socketDirectory);
+    manager->Start();
+
+    auto readConfig = [&] {
+        return NYTree::ConvertTo<TCompanionExecutionConfigPtr>(
+            NYson::TYsonString(TUnbufferedFileInput(configPath).ReadAll()));
+    };
+    WaitForPredicate([&] {
+        return TFsPath(configPath).Exists();
+    });
+    auto config = readConfig();
+    EXPECT_FALSE(config->SessionId.empty());
+    EXPECT_EQ(manager->GetSessionId(), config->SessionId);
+    EXPECT_EQ(ECompanionTransport::YTRpc, config->Transport);
+    EXPECT_EQ(config->UnixDomainSocketPath, socketPath);
+    EXPECT_EQ(0, config->Port);
+    EXPECT_EQ(config->WorkerPid, GetPID());
+
+    ASSERT_TRUE(NFs::Remove(socketPath));
+    TFsPath(socketPath).MkDir();
+    auto blocker = TFsPath(socketPath) / "blocker";
+    TFileOutput(blocker.GetPath()).Finish();
+
+    manager->Restart();
+    WaitForPredicate([&] {
+        const auto& errors = statusProfiler->GetStatus().Errors;
+        for (const auto& [name, error] : errors) {
+            if (ToString(error).find("Cannot remove") != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    });
+    ASSERT_TRUE(NFs::Remove(blocker.GetPath()));
+    WaitForPredicate([&] {
+        return config->SessionId != readConfig()->SessionId;
+    });
+    auto restarted = readConfig();
+    EXPECT_EQ(manager->GetSessionId(), restarted->SessionId);
+    EXPECT_EQ(restarted->UnixDomainSocketPath, socketPath);
+
+    manager->Shutdown();
+    manager.Reset();
+    socketDirectory.reset();
+    WaitForPredicate([&] {
+        return !TFsPath(socketPath).Parent().Exists();
+    });
+}
+
 TEST_F(TProcessManagerBaseTest, ThrowsOnInvalidParameters)
 {
     auto manager = New<TFakeProcessManager>(
         ActionQueue_->GetInvoker(),
+        CompanionConfig_,
         /*startupGracePeriod*/ TDuration::Minutes(1),
         [] (int /*healthCheckIndex*/) {
             return TError("Companion is not ready yet");
@@ -269,9 +437,10 @@ TEST_F(TProcessManagerBaseTest, ThrowsOnInvalidParameters)
 
 TEST_F(TProcessManagerBaseTest, ThrowsWhenCompanionPortIsNotConfigured)
 {
-    SetCompanionPort(0);
+    CompanionConfig_->Port = 0;
     auto manager = New<TFakeProcessManager>(
         ActionQueue_->GetInvoker(),
+        CompanionConfig_,
         /*startupGracePeriod*/ TDuration::Minutes(1),
         [] (int /*healthCheckIndex*/) {
             return TError();
@@ -288,6 +457,7 @@ TEST_F(TProcessManagerBaseTest, ShutdownDoesNotContextSwitch)
     auto healthCheckPromise = NewPromise<void>();
     auto manager = New<TFakeProcessManager>(
         ActionQueue_->GetInvoker(),
+        CompanionConfig_,
         /*startupGracePeriod*/ TDuration::Minutes(1),
         [] (int /*healthCheckIndex*/) {
             return TError();

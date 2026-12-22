@@ -4,7 +4,7 @@
 #include <yt/yt/flow/library/cpp/common/schema.h>
 #include <yt/yt/flow/library/cpp/common/time_provider.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/api/client.h>
 #include <yt/yt/client/api/options.h>
@@ -24,6 +24,7 @@
 
 #include <yt/yt/core/yson/writer.h>
 
+#include <yt/yt/core/ytree/fluent.h>
 #include <yt/yt/core/ytree/yson_struct.h>
 
 #include <yt/yt/client/transaction_client/helpers.h>
@@ -42,6 +43,7 @@
 #include <util/generic/hash_set.h>
 
 #include <algorithm>
+#include <cmath>
 #include <optional>
 
 namespace NYT::NFlow::NStaticTableConnector {
@@ -126,6 +128,23 @@ void SetRowIndexRange(TRichYPath& path, i64 lower, i64 upper)
     path.SetRanges({remainedRange});
 }
 
+TSystemTimestamp ComputePlannedTimestamp(
+    i64 rowIndex,
+    std::pair<i64, i64> rowIndexRange,
+    TSystemTimestamp plannedTimestamp,
+    TDuration plannedReadDuration)
+{
+    auto [begin, end] = rowIndexRange;
+    if (begin == end) {
+        return TSystemTimestamp(plannedTimestamp.Underlying() + plannedReadDuration.Seconds());
+    }
+
+    auto offset = std::clamp(rowIndex, begin, end) - begin;
+    auto offsetSeconds = static_cast<ui64>(
+        static_cast<__int128>(plannedReadDuration.Seconds()) * offset / (end - begin));
+    return TSystemTimestamp(plannedTimestamp.Underlying() + offsetSeconds);
+}
+
 bool IsOneTable(TRichYPath& a, TRichYPath& b)
 {
     return a.GetCluster() == b.GetCluster() && a.GetPath() == b.GetPath();
@@ -165,7 +184,7 @@ TSource::TSource(
             GetDynamicPartitionSpec()->RowsPerSecond,
             GetDynamicParameters()->ThrottlerPeriod),
         Logger,
-        GetContext()->Profiler.WithPrefix("/throttler")))
+        GetContext()->Profiler.WithPrefix("/throttler").WithMemOnly()))
 {
     TDynamicTableSourcePartitionSpecPtr previousDynamicPartitionSpec = nullptr;
     SubscribeReconfigured(
@@ -176,8 +195,7 @@ TSource::TSource(
                 .With("newDynamicPartitionSpec", ConvertToYsonString(newDynamicPartitionSpec, EYsonFormat::Text));
             if (previousDynamicPartitionSpec) {
                 YT_VERIFY(newDynamicPartitionSpec->Table.GetPath() == previousDynamicPartitionSpec->Table.GetPath());
-                YT_VERIFY(newDynamicPartitionSpec->PlannedTimestamp.has_value() == previousDynamicPartitionSpec->PlannedTimestamp.has_value());
-                if (!newDynamicPartitionSpec->PlannedTimestamp) {
+                if (GetParameters()->PlannedTimestampOverride == EPlannedTimestampOverride::Disabled) {
                     YT_VERIFY(newDynamicPartitionSpec->EventTimestamp == previousDynamicPartitionSpec->EventTimestamp);
                     YT_VERIFY(newDynamicPartitionSpec->SystemTimestamp == previousDynamicPartitionSpec->SystemTimestamp);
                 }
@@ -193,7 +211,8 @@ TSource::TSource(
 void TSource::DoInit()
 {
     ReadErrorState_ = CreateAvailabilityErrorState("/read");
-    Client_ = CreateClient(GetContext(), GetDynamicPartitionSpec()->Table);
+    auto cluster = *GetDynamicPartitionSpec()->Table.GetCluster();
+    Client_ = GetContext()->ClientsCache->GetClient(cluster);
 }
 
 void TSource::DoTerminate()
@@ -204,8 +223,8 @@ void TSource::DoTerminate()
 void TSource::DoReportPersistedOffset(TOffset offsetExclusive)
 {
     PersistedOffsetExclusive_.store(OffsetToInt(offsetExclusive));
-    EraseIf(PendingPlannedTimestamps_, [&] (const auto& pending) {
-        return pending.first <= OffsetToInt(offsetExclusive);
+    EraseIf(PendingPlannedReads_, [&] (const auto& pending) {
+        return pending.EndOffset <= OffsetToInt(offsetExclusive);
     });
     auto [minOffsetInclusive, maxOffsetExclusive] = GetRowIndexRange(GetDynamicPartitionSpec()->Table);
     UpdatePartitionInfo(
@@ -218,13 +237,29 @@ void TSource::DoReportPersistedOffset(TOffset offsetExclusive)
 
 void TSource::AdjustInflight(const TInflightStreamTraverseDataPtr& inflight)
 {
-    if (auto timestamp = GetDynamicPartitionSpec()->PlannedTimestamp) {
-        // Already read batches retain their timestamps across a live replan until persisted.
-        for (const auto& [offset, pendingTimestamp] : PendingPlannedTimestamps_) {
+    const auto& spec = GetDynamicPartitionSpec();
+    auto [begin, end] = GetRowIndexRange(spec->Table);
+    auto persistedOffset = std::clamp(PersistedOffsetExclusive_.load(), begin, end);
+    auto mode = GetParameters()->PlannedTimestampOverride;
+    if (mode != EPlannedTimestampOverride::Disabled) {
+        std::optional<TSystemTimestamp> timestamp = ComputePlannedTimestamp(
+            persistedOffset,
+            {begin, end},
+            spec->PlannedTimestamp,
+            spec->PlannedReadDuration);
+        // Already read rows retain their plan across a live replan until persisted.
+        for (const auto& pending : PendingPlannedReads_) {
+            auto pendingTimestamp = ComputePlannedTimestamp(
+                std::max(PersistedOffsetExclusive_.load(), pending.BeginOffset),
+                GetRowIndexRange(pending.Spec->Table),
+                pending.Spec->PlannedTimestamp,
+                pending.Spec->PlannedReadDuration);
             timestamp = std::min(*timestamp, pendingTimestamp);
         }
         inflight->MinSystemTimestamp = inflight->Empty ? std::nullopt : timestamp;
-        inflight->MinEventTimestamp = inflight->Empty ? std::nullopt : timestamp;
+        if (mode == EPlannedTimestampOverride::Both) {
+            inflight->MinEventTimestamp = inflight->MinSystemTimestamp;
+        }
     }
 }
 
@@ -286,7 +321,8 @@ std::pair<NTableClient::TTableSchemaPtr, std::vector<int>> TSource::GetSchemaAnd
     const TSharedRange<TUnversionedRow>& unversionedRowRange,
     const NTableClient::TNameTablePtr& nameTable,
     const std::vector<EValueType>& wireTypes,
-    const THashMap<int, NComplexTypes::TYsonServerToClientConverter>& anyConverters)
+    const THashMap<int, NComplexTypes::TYsonServerToClientConverter>& anyConverters,
+    const std::optional<std::string>& tableMetaColumn)
 {
     std::vector<int> idToColumnIndex(nameTable->GetSize());
     // observedTypes tracks the most specific type seen for each column:
@@ -343,6 +379,12 @@ std::pair<NTableClient::TTableSchemaPtr, std::vector<int>> TSource::GetSchemaAnd
     }
 
     columns.push_back(TColumnSchema(SequenceNumberColumnName, EValueType::Int64));
+    if (tableMetaColumn) {
+        THROW_ERROR_EXCEPTION_IF(*tableMetaColumn == SequenceNumberColumnName || nameTable->FindId(*tableMetaColumn),
+            "Table metadata column %Qv is already present in the source schema",
+            *tableMetaColumn);
+        columns.emplace_back(*tableMetaColumn, EValueType::Any);
+    }
     return {New<NTableClient::TTableSchema>(columns), idToColumnIndex};
 }
 
@@ -356,7 +398,7 @@ NTableClient::TUnversionedValue TSource::ConvertCellToAny(
     }
     if (converter) {
         TStringOutput out(ysonBuffer);
-        TYsonWriter writer(&out);
+        TBufferedYsonWriter writer(&out);
         (*converter)(cell, &writer);
         writer.Flush();
         return MakeUnversionedAnyValue(TStringBuf(ysonBuffer), cell.Id);
@@ -407,7 +449,7 @@ void TSource::CancelReader(const TError& error)
     // is still seen by the check below.
     auto readerFuture = std::exchange(ReaderFuture_, {});
     readerFuture.Cancel(error);
-    if (readerFuture.IsSet() && readerFuture.GetOrCrash().IsOK()) {
+    if (readerFuture.IsSetOK()) {
         readerFuture.GetOrCrash().Value()->GetReadyEvent().Cancel(error);
     }
 }
@@ -501,13 +543,30 @@ TFuture<std::vector<TSource::TRecord>> TSource::DoReadNextBatch(const TMessageBa
     if (offsetLimit.has_value()) {
         maxRowsPerRead = std::min(maxRowsPerRead, *offsetLimit - CurrentOffset_);
     }
-    maxRowsPerRead = Throttler_->TryAcquireAvailable(maxRowsPerRead);
-
-    if (!maxRowsPerRead) {
+    auto acquired = Throttler_->TryAcquireAvailable(maxRowsPerRead);
+    if (!acquired) {
         // Idling on purpose while the reader is ready, so it must not be timed out for that.
         LastReadProgressInstant_ = TInstant::Now();
         return MakeFuture(std::vector<TSource::TRecord>{});
     }
+
+    auto getPlannedTimestamp = [&] (i64 rowOffset) {
+        return ComputePlannedTimestamp(
+            rowOffset,
+            {minOffsetInclusive, maxOffsetExclusive},
+            dynamicSourcePartitionSpec->PlannedTimestamp,
+            dynamicSourcePartitionSpec->PlannedReadDuration);
+    };
+    auto plannedTimestamp = getPlannedTimestamp(CurrentOffset_).Underlying();
+    auto now = TInstant::Now().Seconds();
+    if (dynamicSourcePartitionSpec->PlannedReadDuration != TDuration::Zero() &&
+        now > plannedTimestamp &&
+        now - plannedTimestamp > GetDynamicParameters()->CatchupLagThreshold.Seconds())
+    {
+        acquired = static_cast<i64>(std::min<double>(maxRowsPerRead, acquired * GetDynamicParameters()->CatchupSpeedupMultiplier));
+    }
+
+    maxRowsPerRead = acquired;
 
     auto unversionedRowBatch = reader->Read(TRowBatchReadOptions{
         .MaxRowsPerRead = maxRowsPerRead,
@@ -533,11 +592,35 @@ TFuture<std::vector<TSource::TRecord>> TSource::DoReadNextBatch(const TMessageBa
     std::vector<EValueType> wireTypes(nameTable->GetSize(), EValueType::Min);
     const auto anyConverters = InferTableSchema(nameTable, reader->GetTableSchema(), wireTypes);
 
-    const auto [payloadSchema, idToColumnIndex] = GetSchemaAndMappingIndex(unversionedRowRange, nameTable, wireTypes, anyConverters);
+    const auto& tableMetaColumn = GetParameters()->TableMetaColumn;
+    const auto [payloadSchema, idToColumnIndex] = GetSchemaAndMappingIndex(
+        unversionedRowRange,
+        nameTable,
+        wireTypes,
+        anyConverters,
+        tableMetaColumn);
     const int sequenceNumberId = payloadSchema->GetColumnIndexOrThrow(SequenceNumberColumnName);
+
+    std::optional<int> tableMetaId;
+    TYsonString tableMeta;
+    if (tableMetaColumn) {
+        tableMetaId = payloadSchema->GetColumnIndexOrThrow(*tableMetaColumn);
+        const auto& table = dynamicSourcePartitionSpec->Table;
+        // clang-format off
+        tableMeta = BuildYsonStringFluently()
+            .BeginMap()
+                .Item("cluster").Value(*table.GetCluster())
+                .Item("table_path").Value(table.Attributes().Find<TYPath>("original_path").value_or(table.GetPath()))
+                .Item("system_timestamp").Value(dynamicSourcePartitionSpec->SystemTimestamp.Underlying())
+                .Item("event_timestamp").Value(dynamicSourcePartitionSpec->EventTimestamp.Underlying())
+            .EndMap();
+        // clang-format on
+    }
+    const auto tableMetaSize = tableMeta ? tableMeta.AsStringBuf().size() : 0;
 
     std::vector<TRecord> records;
     records.reserve(unversionedRowRange.size());
+    auto mode = GetParameters()->PlannedTimestampOverride;
 
     for (auto row : unversionedRowRange) {
         i64 rowOffset = CurrentOffset_++;
@@ -545,7 +628,7 @@ TFuture<std::vector<TSource::TRecord>> TSource::DoReadNextBatch(const TMessageBa
         std::vector<TString> ysonBuffers(row.GetCount());
         std::vector<TUnversionedValue> adjustedCells;
         adjustedCells.reserve(row.GetCount());
-        size_t stringDataSize = 0;
+        size_t stringDataSize = tableMetaSize;
         for (ui32 i = 0; i < row.GetCount(); ++i) {
             const auto& cell = row[i];
             auto adjustedCell = anyConverters.contains(cell.Id)
@@ -576,6 +659,9 @@ TFuture<std::vector<TSource::TRecord>> TSource::DoReadNextBatch(const TMessageBa
                     payloadRow[cell.Id] = cell;
                 }
                 payloadRow[sequenceNumberId] = MakeUnversionedInt64Value(rowOffset, sequenceNumberId);
+                if (tableMetaId) {
+                    payloadRow[*tableMetaId] = MakeUnversionedAnyValue(tableMeta.AsStringBuf(), *tableMetaId);
+                }
             }));
 
         TRecord record = {
@@ -584,14 +670,21 @@ TFuture<std::vector<TSource::TRecord>> TSource::DoReadNextBatch(const TMessageBa
             .CreateTimestamp = dynamicSourcePartitionSpec->EventTimestamp,
             .Payloads = {std::move(payload)},
             .PayloadSchema = payloadSchema};
+        if (mode != EPlannedTimestampOverride::Disabled) {
+            record.WriteTimestamp = getPlannedTimestamp(rowOffset);
+            if (mode == EPlannedTimestampOverride::Both) {
+                record.CreateTimestamp = record.WriteTimestamp;
+            }
+        }
+
         records.push_back(std::move(record));
     }
 
-    if (auto timestamp = dynamicSourcePartitionSpec->PlannedTimestamp) {
-        if (!PendingPlannedTimestamps_.empty() && PendingPlannedTimestamps_.back().second == *timestamp) {
-            PendingPlannedTimestamps_.back().first = CurrentOffset_;
+    if (mode != EPlannedTimestampOverride::Disabled) {
+        if (!PendingPlannedReads_.empty() && PendingPlannedReads_.back().Spec == dynamicSourcePartitionSpec) {
+            PendingPlannedReads_.back().EndOffset = CurrentOffset_;
         } else {
-            PendingPlannedTimestamps_.emplace_back(CurrentOffset_, *timestamp);
+            PendingPlannedReads_.push_back({nextOffset, CurrentOffset_, dynamicSourcePartitionSpec});
         }
     }
     return MakeFuture(std::move(records));
@@ -604,9 +697,78 @@ bool TSource::IsFinite()
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TSourceControllerTable::SetLimit(i64 limit, TSystemTimestamp now)
+{
+    YT_VERIFY(limit >= 0);
+    const auto freeSlotCount = ReadState->NextRowIndex < RowCount
+        ? std::max<i64>(0, limit - std::ssize(ReadState->Ranges))
+        : 0;
+    while (std::ssize(ReadState->FreeSlotTimestamps) > freeSlotCount) {
+        ReadState->FreeSlotTimestamps.erase(std::prev(ReadState->FreeSlotTimestamps.end()));
+    }
+    while (std::ssize(ReadState->FreeSlotTimestamps) < freeSlotCount) {
+        ReadState->FreeSlotTimestamps.insert(now);
+    }
+}
+
+bool TSourceControllerTable::CanSchedule() const
+{
+    return !ReadState->FreeSlotTimestamps.empty();
+}
+
+void TSourceControllerTable::ScheduleRange(TRangeId rangeId, i64 maxRowCount, double plannedRowsPerSecond)
+{
+    YT_VERIFY(maxRowCount > 0 && plannedRowsPerSecond > 0);
+    YT_VERIFY(ReadState->NextRowIndex < RowCount);
+    YT_VERIFY(!ReadState->FreeSlotTimestamps.empty());
+    YT_VERIFY(!ReadState->Ranges.contains(rangeId));
+
+    auto slotIt = ReadState->FreeSlotTimestamps.begin();
+    auto rowCount = std::min(maxRowCount, RowCount - ReadState->NextRowIndex);
+    TReadRange range;
+    range.BeginRowIndex = ReadState->NextRowIndex;
+    range.EndRowIndex = ReadState->NextRowIndex + rowCount;
+    range.PlannedTimestamp = *slotIt;
+    range.PlannedReadDuration = TDuration::Seconds(std::ceil(rowCount / plannedRowsPerSecond));
+    ReadState->Ranges.emplace(rangeId, range);
+    ReadState->NextRowIndex = range.EndRowIndex;
+    LegacyDistributedRows = range.EndRowIndex;
+    LegacyDistributingRanges.emplace(rangeId, std::pair(range.BeginRowIndex, range.EndRowIndex));
+    ReadState->FreeSlotTimestamps.erase(slotIt);
+    if (ReadState->NextRowIndex == RowCount) {
+        ReadState->FreeSlotTimestamps.clear();
+    }
+}
+
+bool TSourceControllerTable::FinishRange(TRangeId rangeId)
+{
+    auto rangeIt = ReadState->Ranges.find(rangeId);
+    if (rangeIt == ReadState->Ranges.end()) {
+        return false;
+    }
+    auto nextTimestamp = rangeIt->second.GetPlannedEndTimestamp();
+    ReadState->Ranges.erase(rangeIt);
+    LegacyDistributingRanges.erase(rangeId);
+    if (ReadState->NextRowIndex < RowCount) {
+        ReadState->FreeSlotTimestamps.insert(nextTimestamp);
+    }
+    return true;
+}
+
+void TSourceControllerTable::SkipRemainingRows()
+{
+    ReadState->NextRowIndex = RowCount;
+    LegacyDistributedRows = RowCount;
+    ReadState->FreeSlotTimestamps.clear();
+    for (auto& [rangeId, range] : ReadState->Ranges) {
+        range.BeginRowIndex = range.EndRowIndex;
+        GetOrCrash(LegacyDistributingRanges, rangeId).first = range.EndRowIndex;
+    }
+}
+
 i64 TSourceControllerTable::GetNotDistributedRows() const
 {
-    return RowCount - DistributedRows;
+    return RowCount - ReadState->NextRowIndex;
 }
 
 std::tuple<i64, TSystemTimestamp, i64> TSourceControllerTable::GetOrderingKey() const
@@ -614,30 +776,10 @@ std::tuple<i64, TSystemTimestamp, i64> TSourceControllerTable::GetOrderingKey() 
     return {Era, EventTimestamp, EventOrdinal};
 }
 
-std::tuple<i64, TSystemTimestamp, TSystemTimestamp, std::string> TSourceControllerTable::GetV1OrderingKey() const
-{
-    return {Era, EventTimestamp, SystemTimestamp, Path.GetPath()};
-}
-
 std::string TSourceControllerTable::GetName() const
 {
     auto path = Path.Attributes().Find<NYPath::TYPath>("original_path").value_or(Path.GetPath());
     return NYPath::DirNameAndBaseName(path).second;
-}
-
-void TSourceControllerTable::SkipRemainingRows()
-{
-    // Mark all rows as distributed.
-    DistributedRows = RowCount;
-    // Make every range empty. It is imitation of trimming every partition range to nothing.
-    for (auto& [rangeId, range] : DistributingRanges) {
-        range.first = range.second;
-    }
-}
-
-TSystemTimestamp TSourceControllerTable::GetPlannedTimestamp(i64 rowIndex) const
-{
-    return TSystemTimestamp((*PlannedStartTime + PlannedReadDuration * (static_cast<double>(rowIndex - PlannedProcessedRows) / RowCount)).Seconds());
 }
 
 void TSourceControllerTable::Register(TRegistrar registrar)
@@ -663,19 +805,83 @@ void TSourceControllerTable::Register(TRegistrar registrar)
     registrar.Parameter("event_ordinal", &TThis::EventOrdinal)
         .Default(0);
 
-    registrar.Parameter("planned_start_time", &TThis::PlannedStartTime)
-        .Default();
-    registrar.Parameter("planned_read_duration", &TThis::PlannedReadDuration)
-        .Default();
-    registrar.Parameter("planned_processed_rows", &TThis::PlannedProcessedRows)
+    registrar.Parameter("read_state", &TThis::ReadState)
+        .DefaultNew();
+
+    registrar.Parameter("distributed_rows", &TThis::LegacyDistributedRows)
         .Default(0);
-    registrar.Parameter("planned_range_timestamps", &TThis::PlannedRangeTimestamps)
+    registrar.Parameter("distributing_ranges", &TThis::LegacyDistributingRanges)
         .Default();
 
-    registrar.Parameter("distributed_rows", &TThis::DistributedRows)
-        .Default(0);
-    registrar.Parameter("distributing_ranges", &TThis::DistributingRanges)
-        .Default();
+    registrar.Postprocessor([] (TThis* table) {
+        // COMPAT(mikari): trunk has no per-row plan; preserve its progress.
+        if (!table->IsSet("read_state")) {
+            table->ReadState = New<TTableReadState>();
+            table->ReadState->NextRowIndex = table->LegacyDistributedRows;
+            auto timestamp = table->SystemTimestamp != ZeroSystemTimestamp
+                ? table->SystemTimestamp
+                : TSystemTimestamp(TInstant::Now().Seconds());
+            for (const auto& [rangeId, bounds] : table->LegacyDistributingRanges) {
+                TReadRange range;
+                range.BeginRowIndex = bounds.first;
+                range.EndRowIndex = bounds.second;
+                range.PlannedTimestamp = timestamp;
+                table->ReadState->Ranges.emplace(rangeId, range);
+            }
+        }
+
+        table->LegacyDistributedRows = table->ReadState->NextRowIndex;
+        table->LegacyDistributingRanges.clear();
+        for (const auto& [rangeId, range] : table->ReadState->Ranges) {
+            table->LegacyDistributingRanges.emplace(rangeId, std::pair(range.BeginRowIndex, range.EndRowIndex));
+        }
+    });
+}
+
+i64 CalculateRemainingRowCount(
+    const TSourceControllerTable& table,
+    const THashMap<TRangeId, i64>& committedOffsets)
+{
+    auto rows = table.GetNotDistributedRows();
+    for (const auto& [rangeId, range] : table.ReadState->Ranges) {
+        auto offset = std::max(range.BeginRowIndex, GetOrDefault(committedOffsets, rangeId, i64(-1)));
+        rows += std::max<i64>(0, range.EndRowIndex - offset);
+    }
+    return rows;
+}
+
+bool IsReadFinished(const TSourceControllerTable& table)
+{
+    return table.GetNotDistributedRows() == 0 && table.ReadState->Ranges.empty();
+}
+
+bool HasUnreportedRanges(
+    const TTableReadState& state,
+    const THashMap<TRangeId, i64>& committedOffsets)
+{
+    return AnyOf(state.Ranges, [&] (const auto& range) {
+        return !committedOffsets.contains(range.first);
+    });
+}
+
+TSystemTimestamp CalculateFutureTimestamp(
+    const TSourceControllerTable& table,
+    const THashMap<TRangeId, i64>& committedOffsets,
+    TSystemTimestamp now)
+{
+    auto timestamp = now;
+    for (const auto& [rangeId, range] : table.ReadState->Ranges) {
+        if (!committedOffsets.contains(rangeId)) {
+            timestamp = std::min(timestamp, range.PlannedTimestamp);
+        }
+        if (table.GetNotDistributedRows() > 0) {
+            timestamp = std::min(timestamp, range.GetPlannedEndTimestamp());
+        }
+    }
+    if (!table.ReadState->FreeSlotTimestamps.empty()) {
+        timestamp = std::min(timestamp, *table.ReadState->FreeSlotTimestamps.begin());
+    }
+    return timestamp;
 }
 
 void TClusterProgress::Register(TRegistrar registrar)
@@ -733,8 +939,6 @@ void TSourceControllerState::Register(TRegistrar registrar)
     registrar.Parameter("active_cluster_unavailable_since", &TThis::ActiveClusterUnavailableSince)
         .Default(TInstant::Zero());
 
-    registrar.Parameter("mode", &TThis::Mode)
-        .Default();
     registrar.Parameter("cutover_era", &TThis::CutoverEra)
         .Default();
     registrar.Parameter("cutover_event_timestamp", &TThis::CutoverEventTimestamp)
@@ -761,8 +965,17 @@ TSourceController::TSourceController(
 void TSourceController::Init(IInitContextPtr initContext)
 {
     initContext->InitClient<TSourceControllerState>(State_, "v0");
-    const bool isNativeV2Source = GetContext()->SourceSpec->SourceClassName != TypeName<TSource>();
-    InitializeMigrationState(State_.Get(), isNativeV2Source);
+    if (!State_->EventNameOrder) {
+        State_->EventNameOrder = New<TEventNameOrder>();
+    }
+
+    if (!State_->ClusterProgress) {
+        State_->ClusterProgress = New<TClusterProgress>();
+    }
+
+    for (const auto& table : State_->PendingCleanupTables) {
+        table->SkipRemainingRows();
+    }
 }
 
 void TSourceController::Sync()
@@ -770,91 +983,6 @@ void TSourceController::Sync()
 
 void TSourceController::Commit()
 { }
-
-void TSourceController::InitializeMigrationState(
-    TSourceControllerState* state,
-    bool isNativeV2Source)
-{
-    if (!state->Mode) {
-        const bool hasV2State = state->EventNameOrder || state->ClusterProgress;
-        const bool hasV1Progress =
-            state->Inited ||
-            !state->DistributingTable->Path.GetPath().empty() ||
-            state->DistributionFinished ||
-            state->Era != 0 ||
-            state->EraStartInstant != TInstant::Zero() ||
-            state->PendingCount != 0 ||
-            state->PendingBytes != 0 ||
-            state->ProcessedTables != 0 ||
-            state->LostTables != 0;
-        state->Mode = hasV2State || (!hasV1Progress && isNativeV2Source)
-            ? EMigrationMode::V2
-            : EMigrationMode::V1;
-    }
-
-    if (!state->EventNameOrder) {
-        state->EventNameOrder = New<TEventNameOrder>();
-    }
-    if (!state->ClusterProgress) {
-        state->ClusterProgress = New<TClusterProgress>();
-    }
-}
-
-void TSourceController::UpdateMigrationState(
-    TSourceControllerState* state,
-    bool allowV1Migration,
-    const std::vector<TSourceControllerTablePtr>& tables,
-    const TLogger& publicLogger)
-{
-    if (*state->Mode == EMigrationMode::V1 && allowV1Migration) {
-        if (!state->Inited || state->DistributingTable->Path.GetPath().empty()) {
-            state->Mode = EMigrationMode::V2;
-        } else {
-            state->Mode = EMigrationMode::Draining;
-            state->CutoverEra = state->Era;
-            state->CutoverEventTimestamp = state->DistributingTable->EventTimestamp;
-            state->CutoverProcessedTableNames.clear();
-            YT_TLOG_EVENT(publicLogger, ELogLevel::Info, "Static table source V1-to-V2 migration started draining the current timestamp")
-                .With("CutoverEra", *state->CutoverEra)
-                .With("CutoverEventTimestamp", *state->CutoverEventTimestamp);
-        }
-    }
-
-    if (*state->Mode != EMigrationMode::Draining) {
-        return;
-    }
-
-    YT_VERIFY(state->CutoverEra.has_value());
-    YT_VERIFY(state->CutoverEventTimestamp.has_value());
-    const auto& current = state->DistributingTable;
-    for (const auto& table : tables) {
-        if (table->RowCount > 0 &&
-            table->Era == *state->CutoverEra &&
-            table->EventTimestamp == *state->CutoverEventTimestamp &&
-            table->GetV1OrderingKey() <= current->GetV1OrderingKey() &&
-            !Contains(state->CutoverProcessedTableNames, table->GetName()))
-        {
-            state->CutoverProcessedTableNames.push_back(table->GetName());
-        }
-    }
-
-    if (!state->DistributionFinished) {
-        return;
-    }
-
-    const bool hasRemainingV1CutoverTable = AnyOf(tables, [&] (const TSourceControllerTablePtr& table) {
-        return table->RowCount > 0 &&
-            table->Era == *state->CutoverEra &&
-            table->EventTimestamp == *state->CutoverEventTimestamp &&
-            current->GetV1OrderingKey() < table->GetV1OrderingKey();
-    });
-    if (!hasRemainingV1CutoverTable) {
-        state->Mode = EMigrationMode::V2;
-        YT_TLOG_EVENT(publicLogger, ELogLevel::Info, "Static table source V1-to-V2 migration switched to V2 ordering")
-            .With("CutoverEra", *state->CutoverEra)
-            .With("CutoverEventTimestamp", *state->CutoverEventTimestamp);
-    }
-}
 
 TSystemTimestamp TSourceController::ExtractTimestamp(
     const INodePtr& node,
@@ -884,6 +1012,9 @@ TSystemTimestamp TSourceController::ExtractTimestamp(
             THROW_ERROR_EXCEPTION_UNLESS(timestampNode->GetType() == ENodeType::Uint64, "Expected ui64 for milliseconds timestamp, got %v", timestampNode->GetType());
             instant = TInstant::MilliSeconds(timestampNode->AsUint64()->GetValue());
             return TSystemTimestamp(instant.Seconds());
+        case ETimestampFormat::Microseconds:
+            THROW_ERROR_EXCEPTION_UNLESS(timestampNode->GetType() == ENodeType::Uint64, "Expected ui64 for microseconds timestamp, got %v", timestampNode->GetType());
+            return TSystemTimestamp(TInstant::MicroSeconds(timestampNode->AsUint64()->GetValue()).Seconds());
     }
 }
 
@@ -923,7 +1054,6 @@ std::vector<TSourceControllerTablePtr> TSourceController::MakeTables(
     const TSourceControllerTablePtr& lastProcessingTable,
     i64 era,
     const TEventNameOrderPtr& nameOrder,
-    EMigrationMode mode,
     std::optional<i64> cutoverEra,
     std::optional<TSystemTimestamp> cutoverEventTimestamp,
     const std::vector<std::string>& cutoverProcessedTableNames)
@@ -968,11 +1098,10 @@ std::vector<TSourceControllerTablePtr> TSourceController::MakeTables(
         dynamicSourceSpec,
         lastProcessingTable,
         nameOrder,
-        mode,
         cutoverEra,
         cutoverEventTimestamp,
         cutoverProcessedTableNames);
-    SortTables(result, mode);
+    SortTables(result);
 
     return result;
 }
@@ -1019,24 +1148,10 @@ void TSourceController::FilterTables(
     const TDynamicTableSourceParametersPtr& dynamicSourceParameters,
     const TSourceControllerTablePtr& lastProcessingTable,
     const TEventNameOrderPtr& nameOrder,
-    EMigrationMode mode,
     std::optional<i64> cutoverEra,
     std::optional<TSystemTimestamp> cutoverEventTimestamp,
     const std::vector<std::string>& cutoverProcessedTableNames)
 {
-    if (mode != EMigrationMode::V2) {
-        EraseIf(tables, [&] (const TSourceControllerTablePtr& table) {
-            if (dynamicSourceParameters->MinEventTimestamp.has_value() && table->EventTimestamp.Underlying() < *dynamicSourceParameters->MinEventTimestamp) {
-                return true;
-            }
-            if (dynamicSourceParameters->MaxEventTimestamp.has_value() && table->EventTimestamp.Underlying() > *dynamicSourceParameters->MaxEventTimestamp) {
-                return true;
-            }
-            return false;
-        });
-        return;
-    }
-
     auto lastCoarseKey = std::tie(lastProcessingTable->Era, lastProcessingTable->EventTimestamp);
     EraseIf(tables, [&] (const TSourceControllerTablePtr& table) {
         if (dynamicSourceParameters->MinEventTimestamp.has_value() && table->EventTimestamp.Underlying() < *dynamicSourceParameters->MinEventTimestamp) {
@@ -1072,29 +1187,22 @@ void TSourceController::FilterTables(
 
 bool TSourceController::IsTableLess(
     const TSourceControllerTablePtr& lhs,
-    const TSourceControllerTablePtr& rhs,
-    EMigrationMode mode)
+    const TSourceControllerTablePtr& rhs)
 {
-    return mode == EMigrationMode::V2
-        ? lhs->GetOrderingKey() < rhs->GetOrderingKey()
-        : lhs->GetV1OrderingKey() < rhs->GetV1OrderingKey();
+    return lhs->GetOrderingKey() < rhs->GetOrderingKey();
 }
 
 bool TSourceController::IsSameTableKey(
     const TSourceControllerTablePtr& lhs,
-    const TSourceControllerTablePtr& rhs,
-    EMigrationMode mode)
+    const TSourceControllerTablePtr& rhs)
 {
-    return !IsTableLess(lhs, rhs, mode) && !IsTableLess(rhs, lhs, mode);
+    return !IsTableLess(lhs, rhs) && !IsTableLess(rhs, lhs);
 }
 
 void TSourceController::SortTables(
-    std::vector<TSourceControllerTablePtr>& tables,
-    EMigrationMode mode)
+    std::vector<TSourceControllerTablePtr>& tables)
 {
-    std::sort(tables.begin(), tables.end(), [&] (const auto& lhs, const auto& rhs) {
-        return IsTableLess(lhs, rhs, mode);
-    });
+    std::sort(tables.begin(), tables.end(), IsTableLess);
 }
 
 std::vector<TSourceControllerTablePtr> TSourceController::ListClusterTables(
@@ -1104,7 +1212,6 @@ std::vector<TSourceControllerTablePtr> TSourceController::ListClusterTables(
     i64 era,
     const TSourceControllerTablePtr& lastProcessingTable,
     const TEventNameOrderPtr& nameOrder,
-    EMigrationMode mode,
     std::optional<i64> cutoverEra,
     std::optional<TSystemTimestamp> cutoverEventTimestamp,
     const std::vector<std::string>& cutoverProcessedTableNames)
@@ -1123,7 +1230,6 @@ std::vector<TSourceControllerTablePtr> TSourceController::ListClusterTables(
         lastProcessingTable,
         era,
         nameOrder,
-        mode,
         cutoverEra,
         cutoverEventTimestamp,
         cutoverProcessedTableNames);
@@ -1135,16 +1241,10 @@ TListedTables TSourceController::GetTables(
     i64 era,
     const TSourceControllerTablePtr& lastProcessingTable,
     const TEventNameOrderPtr& nameOrder,
-    EMigrationMode mode,
     std::optional<i64> cutoverEra,
     std::optional<TSystemTimestamp> cutoverEventTimestamp,
     std::vector<std::string> cutoverProcessedTableNames)
 {
-    THROW_ERROR_EXCEPTION_IF(
-        mode != EMigrationMode::V2 && IsMultiCluster(sourceParameters),
-        "Multi-cluster input is not supported while static table source is in %Qlv migration mode",
-        mode);
-
     if (IsMultiCluster(sourceParameters)) {
         return GetMultiClusterTables(
             sourceParameters,
@@ -1152,7 +1252,6 @@ TListedTables TSourceController::GetTables(
             era,
             lastProcessingTable,
             nameOrder,
-            mode,
             cutoverEra,
             cutoverEventTimestamp,
             cutoverProcessedTableNames);
@@ -1163,7 +1262,6 @@ TListedTables TSourceController::GetTables(
         era,
         lastProcessingTable,
         nameOrder,
-        mode,
         cutoverEra,
         cutoverEventTimestamp,
         cutoverProcessedTableNames);
@@ -1175,7 +1273,6 @@ TListedTables TSourceController::GetMultiClusterTables(
     i64 era,
     const TSourceControllerTablePtr& lastProcessingTable,
     const TEventNameOrderPtr& nameOrder,
-    EMigrationMode mode,
     std::optional<i64> cutoverEra,
     std::optional<TSystemTimestamp> cutoverEventTimestamp,
     const std::vector<std::string>& cutoverProcessedTableNames)
@@ -1202,7 +1299,6 @@ TListedTables TSourceController::GetMultiClusterTables(
                     era,
                     lastProcessingTable,
                     nameOrder,
-                    mode,
                     cutoverEra,
                     cutoverEventTimestamp,
                     cutoverProcessedTableNames));
@@ -1229,7 +1325,6 @@ TListedTables TSourceController::GetSingleClusterTables(
     i64 era,
     const TSourceControllerTablePtr& lastProcessingTable,
     const TEventNameOrderPtr& nameOrder,
-    EMigrationMode mode,
     std::optional<i64> cutoverEra,
     std::optional<TSystemTimestamp> cutoverEventTimestamp,
     const std::vector<std::string>& cutoverProcessedTableNames)
@@ -1254,7 +1349,6 @@ TListedTables TSourceController::GetSingleClusterTables(
             lastProcessingTable,
             era,
             nameOrder,
-            mode,
             cutoverEra,
             cutoverEventTimestamp,
             cutoverProcessedTableNames),
@@ -1263,7 +1357,7 @@ TListedTables TSourceController::GetSingleClusterTables(
 
 void TSourceController::StashRangesForCleanup(TSourceControllerState* state, const TSourceControllerTablePtr& table)
 {
-    if (table->DistributingRanges.empty()) {
+    if (table->ReadState->Ranges.empty()) {
         return;
     }
     auto snapshot = NYTree::CloneYsonStruct(table);
@@ -1306,42 +1400,14 @@ void TSourceController::EnsureCurrentPresent(
 void TSourceController::ReconcileDistributingTable(TListedTables listed)
 {
     auto* state = State_.Get();
-    UpdateMigrationState(
-        state,
-        GetDynamicParameters()->AllowV1Migration,
-        listed.Tables,
-        GetContext()->PublicLogger);
-
-    const auto mode = *state->Mode;
     auto updateState = [&] {
-        UpdateControllerState(state, listed.Tables, GetContext()->PublicLogger, mode, [&] (const TSourceControllerTablePtr& table) {
-            if (GetParameters()->UsePlannedTimestamps) {
-                auto now = WaitFor(GetContext()->TimeProvider->GetTimestamp(/*barrier*/ false)).ValueOrThrow();
-                InitializePlannedTimestamps(GetDynamicParameters(), table, TInstant::Seconds(now.Underlying()));
-            }
-        });
+        UpdateControllerState(state, listed.Tables, GetContext()->PublicLogger);
     };
-    if (mode != EMigrationMode::V2) {
-        if (state->Inited) {
-            EraseIf(listed.Tables, [&] (const TSourceControllerTablePtr& table) {
-                return table->RowCount == 0 || IsTableLess(table, state->DistributingTable, mode);
-            });
-        } else {
-            EraseIf(listed.Tables, [] (const TSourceControllerTablePtr& table) {
-                return table->RowCount == 0;
-            });
-        }
-        SortTables(listed.Tables, mode);
-        updateState();
-        return;
-    }
-
     FilterTables(
         listed.Tables,
         GetDynamicParameters(),
         state->DistributingTable,
         state->EventNameOrder,
-        mode,
         state->CutoverEra,
         state->CutoverEventTimestamp,
         state->CutoverProcessedTableNames);
@@ -1351,10 +1417,10 @@ void TSourceController::ReconcileDistributingTable(TListedTables listed)
     AssignEventOrdinals(listed.Tables, state);
     if (state->Inited) {
         EraseIf(listed.Tables, [&] (const TSourceControllerTablePtr& table) {
-            return IsTableLess(table, state->DistributingTable, mode);
+            return IsTableLess(table, state->DistributingTable);
         });
     }
-    SortTables(listed.Tables, mode);
+    SortTables(listed.Tables);
 
     const auto& current = state->DistributingTable;
 
@@ -1387,9 +1453,9 @@ void TSourceController::ReconcileDistributingTable(TListedTables listed)
     }
 
     auto serving = FindReplicaServingCurrentTable(listed.Tables, current->GetName());
-    auto now = serving && current->PlannedStartTime
-        ? TInstant::Seconds(WaitFor(GetContext()->TimeProvider->GetTimestamp(/*barrier*/ false)).ValueOrThrow().Underlying())
-        : TInstant::Zero();
+    auto now = serving
+        ? WaitFor(GetContext()->TimeProvider->GetTimestamp(/*barrier*/ false)).ValueOrThrow()
+        : ZeroSystemTimestamp;
 
     if (serving &&
         serving->Path.GetCluster() == current->Path.GetCluster() &&
@@ -1425,7 +1491,7 @@ void TSourceController::ReconcileDistributingTable(TListedTables listed)
         .With("EventTimestamp", current->EventTimestamp)
         .With("FromCluster", decision->StashedCluster)
         .With("ToCluster", toCluster)
-        .With("ResumedDistributedRows", newTable->DistributedRows)
+        .With("ResumedDistributedRows", newTable->ReadState->NextRowIndex)
         .With("RowCount", newTable->RowCount);
 
     state->DistributingTable = newTable;
@@ -1482,7 +1548,7 @@ TSourceControllerTablePtr TSourceController::MakeFailoverTable(
     const TSourceControllerTablePtr& current,
     const TSourceControllerTablePtr& serving,
     const TSourceControllerTablePtr& resumeFrom,
-    TInstant now,
+    TSystemTimestamp now,
     const TDynamicTableSourceParametersPtr& dynamicParameters)
 {
     auto newTable = resumeFrom
@@ -1496,9 +1562,19 @@ TSourceControllerTablePtr TSourceController::MakeFailoverTable(
     newTable->Era = current->Era;
     newTable->EventTimestamp = current->EventTimestamp;
     newTable->EventOrdinal = current->EventOrdinal;
-    newTable->PlannedStartTime = current->PlannedStartTime;
-    if (newTable->PlannedStartTime) {
-        ReplanRemainingReads(dynamicParameters, newTable, now);
+    newTable->ReadState->FreeSlotTimestamps.clear();
+    if (!newTable->ReadState->Ranges.empty()) {
+        auto rangeRate = GetDesiredRangeRowsPerSecond(dynamicParameters, newTable.Get());
+        auto totalRate = std::min(
+            GetDesiredRowsPerSecond(dynamicParameters, newTable.Get()),
+            rangeRate * dynamicParameters->MaxPartitionCount);
+        auto rangeCount = std::min<i64>(dynamicParameters->MaxPartitionCount, std::ceil(totalRate / rangeRate));
+        auto rowsPerSecond = std::min(rangeRate, totalRate / std::max(rangeCount, std::ssize(newTable->ReadState->Ranges)));
+        for (auto& [rangeId, range] : newTable->ReadState->Ranges) {
+            range.PlannedTimestamp = now;
+            range.PlannedReadDuration = TDuration::Seconds(std::ceil(
+                (range.EndRowIndex - range.BeginRowIndex) / rowsPerSecond));
+        }
     }
 
     auto maxSystemTimestamp = std::max({
@@ -1516,7 +1592,7 @@ std::optional<TFailoverDecision> TSourceController::DecideFailover(
     const TSourceControllerTablePtr& servingReplica,
     const THashMap<std::string, TSourceControllerTablePtr>& stash,
     const TLogger& publicLogger,
-    TInstant now,
+    TSystemTimestamp now,
     const TDynamicTableSourceParametersPtr& dynamicParameters)
 {
     if (!servingReplica ||
@@ -1615,30 +1691,22 @@ void TSourceController::AssignEventOrdinals(
 void TSourceController::UpdateControllerState(
     TSourceControllerState* state,
     const std::vector<TSourceControllerTablePtr>& tables,
-    const TLogger& publicLogger,
-    EMigrationMode mode,
-    std::function<void(const TSourceControllerTablePtr&)> onTableStarted)
+    const TLogger& publicLogger)
 {
     if (state->EraStartInstant == TInstant::Zero()) {
         state->EraStartInstant = TInstant::Now();
     }
 
-    YT_VERIFY(std::is_sorted(tables.begin(), tables.end(), [&] (const auto& lhs, const auto& rhs) {
-        return IsTableLess(lhs, rhs, mode);
-    }));
+    YT_VERIFY(std::is_sorted(tables.begin(), tables.end(), IsTableLess));
     for (auto& table : tables) {
         YT_VERIFY(table->RowCount != 0, Format("Table %Qv is empty", table->Path));
-        if (mode == EMigrationMode::V2) {
-            YT_VERIFY(!IsTableLess(table, state->DistributingTable, mode), Format("Table %Qv has outdated ordering key (Key: %v, ThresholdKey: %v)", table->Path, table->GetOrderingKey(), state->DistributingTable->GetOrderingKey()));
-        } else {
-            YT_VERIFY(!IsTableLess(table, state->DistributingTable, mode), Format("Table %Qv has outdated ordering key (Key: %v, ThresholdKey: %v)", table->Path, table->GetV1OrderingKey(), state->DistributingTable->GetV1OrderingKey()));
-        }
+        YT_VERIFY(!IsTableLess(table, state->DistributingTable), Format("Table %Qv has outdated ordering key (Key: %v, ThresholdKey: %v)", table->Path, table->GetOrderingKey(), state->DistributingTable->GetOrderingKey()));
     }
 
     auto it = tables.begin();
 
     // Skip/check current.
-    if (it != tables.end() && IsSameTableKey(*it, state->DistributingTable, mode)) {
+    if (it != tables.end() && IsSameTableKey(*it, state->DistributingTable)) {
         ++it;
     } else {
         if (state->DistributingTable->GetNotDistributedRows() != 0) {
@@ -1658,9 +1726,6 @@ void TSourceController::UpdateControllerState(
 
     bool needStartNewTable = (it != tables.end() && state->DistributionFinished);
     if (needStartNewTable) {
-        if (onTableStarted) {
-            onTableStarted(*it);
-        }
         state->DistributingTable = *it;
         state->DistributingTable->Era = state->Era;
         state->DistributionFinished = false;
@@ -1672,6 +1737,15 @@ void TSourceController::UpdateControllerState(
     for (; it != tables.end(); ++it) {
         state->PendingCount += (*it)->RowCount;
         state->PendingBytes += (*it)->ByteSize;
+    }
+
+    if (state->CutoverEra && state->CutoverEventTimestamp &&
+        std::tie(state->DistributingTable->Era, state->DistributingTable->EventTimestamp) >
+            std::tie(*state->CutoverEra, *state->CutoverEventTimestamp))
+    {
+        state->CutoverEra.reset();
+        state->CutoverEventTimestamp.reset();
+        state->CutoverProcessedTableNames.clear();
     }
 
     if (needStartNewTable) {
@@ -1732,7 +1806,6 @@ bool TSourceController::CheckDistributingTable()
             State_->Era,
             State_->DistributingTable,
             NYTree::CloneYsonStruct(State_->EventNameOrder),
-            *State_->Mode,
             State_->CutoverEra,
             State_->CutoverEventTimestamp,
             State_->CutoverProcessedTableNames)
@@ -1780,7 +1853,7 @@ bool TSourceController::CheckDistributingTable()
 
 double TSourceController::GetDesiredRangeRowsPerSecond(
     const TDynamicTableSourceParametersPtr& dynamicParameters,
-    const TSourceControllerTablePtr& distributingTable)
+    const TSourceControllerTable* distributingTable)
 {
     double estimatedRowByteSize = std::max(1.0, static_cast<double>(distributingTable->ByteSize) / distributingTable->RowCount);
     return std::min<double>(
@@ -1788,26 +1861,31 @@ double TSourceController::GetDesiredRangeRowsPerSecond(
         dynamicParameters->DesiredPartitionBytesPerSecond / estimatedRowByteSize);
 }
 
-void TSourceController::ProcessPartitionStatuses(const THashMap<TKey, TExtendedSourcePartitionStatusPtr>& statuses)
+void TSourceController::UpdatePartitionStatuses(const THashMap<TKey, TExtendedSourcePartitionStatusPtr>& statuses)
 {
-    const auto& distributingTable = State_->DistributingTable;
     for (const auto& [key, status] : statuses) {
         YT_VERIFY(status->PartitionState != EPartitionState::Interrupting);
         auto rangeId = ExtractRangeId(key);
         if (status->PartitionState == EPartitionState::Completed) {
-            distributingTable->DistributingRanges.erase(rangeId);
-            distributingTable->PlannedRangeTimestamps.erase(rangeId);
             CommittedOffsetsExclusive_.erase(rangeId);
-            for (const auto& cleanupTable : State_->PendingCleanupTables) {
-                cleanupTable->DistributingRanges.erase(rangeId);
-                cleanupTable->PlannedRangeTimestamps.erase(rangeId);
-            }
         } else {
             CommittedOffsetsExclusive_[rangeId] = ConvertTo<TPartitionStatusPtr>(status->PartitionStatus)->CommittedOffsetExclusive;
         }
     }
+
+    for (const auto& [key, status] : statuses) {
+        if (status->PartitionState != EPartitionState::Completed) {
+            continue;
+        }
+        auto rangeId = ExtractRangeId(key);
+        State_->DistributingTable->FinishRange(rangeId);
+        for (const auto& table : State_->PendingCleanupTables) {
+            table->FinishRange(rangeId);
+        }
+    }
+
     EraseIf(State_->PendingCleanupTables, [] (const TSourceControllerTablePtr& table) {
-        return table->DistributingRanges.empty();
+        return IsReadFinished(*table);
     });
 }
 
@@ -1822,7 +1900,7 @@ void TSourceController::CheckDistributionFinished()
         state->DistributionFinished = true;
         return;
     }
-    if (distributingTable->GetNotDistributedRows() != 0 || !distributingTable->DistributingRanges.empty()) {
+    if (!IsReadFinished(*distributingTable)) {
         return;
     }
 
@@ -1845,59 +1923,9 @@ void TSourceController::CheckDistributionFinished()
         .With("Table", distributingTable->Path);
 }
 
-void TSourceController::InitializePlannedTimestamps(
-    const TDynamicTableSourceParametersPtr& dynamicParameters,
-    const TSourceControllerTablePtr& table,
-    TInstant now)
-{
-    if (table->PlannedStartTime || table->DistributedRows != 0 || table->RowCount == 0) {
-        return;
-    }
-
-    ReplanRemainingReads(dynamicParameters, table, now);
-}
-
-void TSourceController::ReplanRemainingReads(
-    const TDynamicTableSourceParametersPtr& dynamicParameters,
-    const TSourceControllerTablePtr& table,
-    TInstant now)
-{
-    auto rangeRate = GetDesiredRangeRowsPerSecond(dynamicParameters, table);
-    auto totalRate = std::min(GetDesiredRowsPerSecond(dynamicParameters, table),
-        rangeRate * dynamicParameters->MaxPartitionCount);
-    THROW_ERROR_EXCEPTION_UNLESS(totalRate > 0 && rangeRate > 0, "Planned read rate must be positive");
-    auto duration = TDuration::Seconds(table->RowCount / totalRate);
-    THROW_ERROR_EXCEPTION_UNLESS(duration > TDuration::Zero(), "Planned read duration must be positive");
-    table->PlannedStartTime = now;
-    table->PlannedReadDuration = duration;
-    table->PlannedProcessedRows = table->DistributedRows;
-    std::vector<std::pair<i64, TRangeId>> ranges;
-    for (const auto& [rangeId, range] : table->DistributingRanges) {
-        table->PlannedProcessedRows -= range.second - range.first;
-        ranges.emplace_back(range.first, rangeId);
-    }
-    Sort(ranges);
-    table->PlannedRangeTimestamps.clear();
-    auto plannedRow = table->PlannedProcessedRows;
-    for (const auto& [rangeBegin, rangeId] : ranges) {
-        table->PlannedRangeTimestamps[rangeId] = table->GetPlannedTimestamp(plannedRow);
-        plannedRow += GetOrCrash(table->DistributingRanges, rangeId).second - rangeBegin;
-    }
-}
-
-TSystemTimestamp TSourceController::GetFuturePlannedTimestamp(
-    const TSourceControllerTablePtr& table,
-    TSystemTimestamp now)
-{
-    if (table->PlannedStartTime && table->GetNotDistributedRows() > 0) {
-        return table->GetPlannedTimestamp(table->DistributedRows);
-    }
-    return now;
-}
-
 double TSourceController::GetDesiredRowsPerSecond(
     const TDynamicTableSourceParametersPtr& dynamicParameters,
-    const TSourceControllerTablePtr& distributingTable)
+    const TSourceControllerTable* distributingTable)
 {
     double estimatedRowByteSize = std::max(1.0, static_cast<double>(distributingTable->ByteSize) / distributingTable->RowCount);
     return std::min<double>({
@@ -1909,71 +1937,53 @@ double TSourceController::GetDesiredRowsPerSecond(
     });
 }
 
-i64 TSourceController::GetRemainingTableRows(
-    const TSourceControllerTablePtr& distributingTable,
-    const THashMap<TRangeId, i64>& committedOffsetsExclusive)
-{
-    i64 rows = distributingTable->GetNotDistributedRows();
-    for (const auto& [rangeId, range] : distributingTable->DistributingRanges) {
-        const auto& [rangeBeginInclusive, rangeEndExclusive] = range;
-        i64 localRemainingRows = rangeEndExclusive - std::max<i64>(rangeBeginInclusive, GetOrDefault(committedOffsetsExclusive, rangeId, -1));
-        rows += std::max<i64>(0, localRemainingRows);
-    }
-    return rows;
-}
-
 THashMap<TRangeId, IMapNodePtr> TSourceController::DoDistributing(
     const TDynamicTableSourceParametersPtr& dynamicParameters,
     double desiredRangeRowsPerSecond,
     const THashMap<TRangeId, i64>& committedOffsetsExclusive,
     const TSourceControllerTablePtr& distributingTable,
-    std::function<TRangeId()> rangeIdGenerator)
+    std::function<TRangeId()> rangeIdGenerator,
+    TSystemTimestamp now)
 {
     THROW_ERROR_EXCEPTION_IF(desiredRangeRowsPerSecond == 0, "Can not do partitioning with zero desired partition rows per second");
-
-    double desiredRowsPerSecond = GetDesiredRowsPerSecond(dynamicParameters, distributingTable);
-    // Apply indirect limitation.
-    desiredRowsPerSecond = std::min(desiredRowsPerSecond, desiredRangeRowsPerSecond * dynamicParameters->MaxPartitionCount);
-
-    const i64 desiredRangeCount = std::min<i64>(dynamicParameters->MaxPartitionCount, std::ceil(desiredRowsPerSecond / desiredRangeRowsPerSecond));
-
-    // Correct desiredRangeProcessTime if table can be processed faster than dynamicParameters->DesiredPartitionProcessTime.
-    // Correction can be made once for one table.
-    const auto desiredRangeProcessTimeSeconds = std::min(
-        dynamicParameters->DesiredPartitionProcessTime.SecondsFloat(),
-        GetRemainingTableRows(distributingTable, committedOffsetsExclusive) / desiredRowsPerSecond);
-
-    auto& distributingRanges = distributingTable->DistributingRanges;
-
-    while (distributingTable->GetNotDistributedRows() > 0 && std::ssize(distributingRanges) < desiredRangeCount) {
-        const i64 rows = std::max<i64>(1, desiredRangeRowsPerSecond * desiredRangeProcessTimeSeconds);
-        const i64 newDistributedRows = std::min(distributingTable->DistributedRows + rows, distributingTable->RowCount);
-        auto rangeId = rangeIdGenerator();
-        if (distributingTable->PlannedStartTime) {
-            distributingTable->PlannedRangeTimestamps[rangeId] = distributingTable->GetPlannedTimestamp(distributingTable->DistributedRows);
-        }
-        distributingRanges[rangeId] = {distributingTable->DistributedRows, newDistributedRows};
-        distributingTable->DistributedRows = newDistributedRows;
-    }
-
-    if (distributingRanges.empty()) {
+    if (distributingTable->RowCount == 0) {
         return {};
     }
 
-    double rangeRowsPerSecond = desiredRowsPerSecond / distributingRanges.size();
+    double desiredRowsPerSecond = std::min(
+        GetDesiredRowsPerSecond(dynamicParameters, distributingTable.Get()),
+        desiredRangeRowsPerSecond * dynamicParameters->MaxPartitionCount);
+    const i64 desiredRangeCount = std::min<i64>(dynamicParameters->MaxPartitionCount, std::ceil(desiredRowsPerSecond / desiredRangeRowsPerSecond));
+
+    const auto desiredRangeProcessTimeSeconds = std::min(
+        dynamicParameters->DesiredPartitionProcessTime.SecondsFloat(),
+        CalculateRemainingRowCount(*distributingTable, committedOffsetsExclusive) / desiredRowsPerSecond);
+
+    distributingTable->SetLimit(desiredRangeCount, now);
+    const i64 rows = std::max<i64>(1, desiredRangeRowsPerSecond * desiredRangeProcessTimeSeconds);
+    auto plannedRowsPerSecond = std::min(desiredRangeRowsPerSecond, desiredRowsPerSecond / desiredRangeCount);
+    while (distributingTable->CanSchedule()) {
+        distributingTable->ScheduleRange(rangeIdGenerator(), rows, plannedRowsPerSecond);
+    }
+    return BuildPartitionSpecs(distributingTable, desiredRowsPerSecond, desiredRangeRowsPerSecond);
+}
+
+THashMap<TRangeId, IMapNodePtr> TSourceController::BuildPartitionSpecs(
+    const TSourceControllerTablePtr& table,
+    double totalRowsPerSecond,
+    double rangeRowsPerSecond)
+{
+    const auto& ranges = table->ReadState->Ranges;
     THashMap<TRangeId, IMapNodePtr> result;
-    for (const auto& [rangeId, range] : distributingRanges) {
+    for (const auto& [rangeId, range] : ranges) {
         auto spec = New<TDynamicTableSourcePartitionSpec>();
-        spec->Table = distributingTable->Path;
-        SetRowIndexRange(spec->Table, range.first, range.second);
-        spec->EventTimestamp = distributingTable->EventTimestamp;
-        spec->SystemTimestamp = distributingTable->SystemTimestamp;
-        if (distributingTable->PlannedStartTime) {
-            spec->PlannedTimestamp = GetOrCrash(distributingTable->PlannedRangeTimestamps, rangeId);
-            spec->EventTimestamp = *spec->PlannedTimestamp;
-            spec->SystemTimestamp = *spec->PlannedTimestamp;
-        }
-        spec->RowsPerSecond = std::min(rangeRowsPerSecond, desiredRangeRowsPerSecond);
+        spec->Table = table->Path;
+        SetRowIndexRange(spec->Table, range.BeginRowIndex, range.EndRowIndex);
+        spec->EventTimestamp = table->EventTimestamp;
+        spec->SystemTimestamp = table->SystemTimestamp;
+        spec->PlannedTimestamp = range.PlannedTimestamp;
+        spec->PlannedReadDuration = range.PlannedReadDuration;
+        spec->RowsPerSecond = std::min(totalRowsPerSecond / ranges.size(), rangeRowsPerSecond);
         result[rangeId] = ConvertTo<IMapNodePtr>(spec);
     }
     return result;
@@ -1999,12 +2009,14 @@ TSystemTimestamp TSourceController::CalculateEventWatermark(
     return TSystemTimestamp(std::max(tableEventTimestamp.Underlying(), idleWatermark));
 }
 
-std::optional<THashMap<TKey, IMapNodePtr>> TSourceController::ListKeys()
+std::optional<TSourceObservation> TSourceController::ObservePartitions(const THashSet<TKey>& ownedKeys)
 {
     if (!CheckDistributingTable()) {
         return std::nullopt;
     }
 
+    auto now = WaitFor(GetContext()->TimeProvider->GetTimestamp(/*barrier*/ false))
+        .ValueOrThrow();
     UpdateMetrics();
 
     const auto& distributingTable = State_->DistributingTable;
@@ -2013,60 +2025,91 @@ std::optional<THashMap<TKey, IMapNodePtr>> TSourceController::ListKeys()
         return TRangeId(GetContext()->TimeProvider->GenerateSeqNo());
     };
 
-    THashMap<TKey, IMapNodePtr> result;
-    auto emit = [&] (const TSourceControllerTablePtr& table, const THashMap<TRangeId, i64>& committedOffsets) {
-        auto specs = DoDistributing(
-            GetDynamicParameters(),
-            GetDesiredRangeRowsPerSecond(GetDynamicParameters(), table),
-            committedOffsets,
-            table,
-            rangeIdGenerator);
+    TSourceObservation observation;
+    auto emit = [&] (const THashMap<TRangeId, IMapNodePtr>& specs) {
         for (const auto& [rangeId, spec] : specs) {
-            result[GenerateRangeKey(rangeId)] = spec;
+            observation.PartitionSpecs[GenerateRangeKey(rangeId)] = spec;
         }
     };
-
-    emit(distributingTable, CommittedOffsetsExclusive_);
+    emit(DoDistributing(
+        GetDynamicParameters(),
+        GetDesiredRangeRowsPerSecond(GetDynamicParameters(), distributingTable.Get()),
+        CommittedOffsetsExclusive_,
+        distributingTable,
+        rangeIdGenerator,
+        now));
 
     // Emit abandoned ranges so their partitions Complete and reclaim source key state.
-    for (const auto& cleanupTable : State_->PendingCleanupTables) {
-        emit(cleanupTable, /*committedOffsets*/ {});
+    for (const auto& table : State_->PendingCleanupTables) {
+        auto rangeRate = GetDesiredRangeRowsPerSecond(GetDynamicParameters(), table.Get());
+        auto totalRate = std::min(
+            GetDesiredRowsPerSecond(GetDynamicParameters(), table.Get()),
+            rangeRate * GetDynamicParameters()->MaxPartitionCount);
+        emit(BuildPartitionSpecs(table, totalRate, rangeRate));
     }
-    return result;
+    observation.Groups = GetPartitionGroups(observation.PartitionSpecs, ownedKeys);
+    try {
+        observation.FutureInflight = std::optional(BuildFutureInflight(now));
+    } catch (const std::exception& ex) {
+        observation.FutureInflight = TError(ex);
+    }
+    return observation;
 }
 
-std::optional<TStreamTraverseDataPtr> TSourceController::GetFutureKeysStreamTraverseData()
+TFutureStreamInflight TSourceController::BuildFutureInflight(TSystemTimestamp now) const
 {
     const auto& distributingTable = State_->DistributingTable;
     i64 notDistributedCount = distributingTable->GetNotDistributedRows() + State_->PendingCount;
+    auto hasUnreportedRanges = [&] (const TSourceControllerTablePtr& table) {
+        return HasUnreportedRanges(*table->ReadState, CommittedOffsetsExclusive_);
+    };
+    auto systemTimestamp = distributingTable->SystemTimestamp;
+    auto eventTimestamp = distributingTable->EventTimestamp;
+    bool hasUnreported = hasUnreportedRanges(distributingTable);
+    for (const auto& table : State_->PendingCleanupTables) {
+        if (hasUnreportedRanges(table)) {
+            hasUnreported = true;
+            systemTimestamp = std::min(systemTimestamp, table->SystemTimestamp);
+            eventTimestamp = std::min(eventTimestamp, table->EventTimestamp);
+        }
+    }
+
     bool noFuturePartitions = GetParameters()->Finite && State_->Inited && notDistributedCount == 0 &&
-        State_->PendingCleanupTables.empty() && State_->ClusterProgress->ByCluster.empty();
+        !hasUnreported && State_->PendingCleanupTables.empty() && State_->ClusterProgress->ByCluster.empty();
+    bool isIdle = State_->Inited && notDistributedCount == 0 && !hasUnreported;
 
-    auto now = NConcurrency::WaitFor(GetContext()->TimeProvider->GetTimestamp(/*barrier*/ false)).ValueOrThrow();
-
-    bool isIdle = (State_->Inited && notDistributedCount == 0);
+    auto systemWatermark = isIdle ? now : systemTimestamp;
     auto eventWatermark = CalculateEventWatermark(
-        distributingTable->EventTimestamp,
+        eventTimestamp,
         now,
         isIdle,
         GetParameters()->IdleWatermarkDelay);
-
-    auto sourceStream = New<TStreamTraverseData>();
-    sourceStream->Epoch = -1; // Will be fixed in universal controller.
-    sourceStream->State = noFuturePartitions ? EStreamState::Completed : EStreamState::Drained;
-    sourceStream->SystemWatermark = isIdle ? now : distributingTable->SystemTimestamp;
-    sourceStream->EventWatermark = eventWatermark;
-    if (distributingTable->PlannedStartTime || (GetParameters()->UsePlannedTimestamps && distributingTable->RowCount == 0)) {
-        auto plannedTimestamp = GetFuturePlannedTimestamp(distributingTable, now);
-        sourceStream->SystemWatermark = plannedTimestamp;
-        sourceStream->EventWatermark = plannedTimestamp;
+    auto mode = GetParameters()->PlannedTimestampOverride;
+    if (mode != EPlannedTimestampOverride::Disabled) {
+        auto plannedTimestamp = CalculateFutureTimestamp(*distributingTable, CommittedOffsetsExclusive_, now);
+        for (const auto& table : State_->PendingCleanupTables) {
+            plannedTimestamp = std::min(plannedTimestamp, CalculateFutureTimestamp(*table, CommittedOffsetsExclusive_, now));
+        }
+        systemWatermark = plannedTimestamp;
+        if (mode == EPlannedTimestampOverride::Both) {
+            eventWatermark = plannedTimestamp;
+        }
     }
-    auto infightMetrics = sourceStream->InflightMetrics;
-    infightMetrics->Count = notDistributedCount;
-    double notDistributedRatio = static_cast<double>(distributingTable->GetNotDistributedRows()) / distributingTable->RowCount;
-    infightMetrics->ByteSize = notDistributedRatio * distributingTable->ByteSize + State_->PendingBytes;
 
-    return sourceStream;
+    auto inflightMetrics = New<TInflightMetrics>();
+    inflightMetrics->Count = notDistributedCount;
+    double notDistributedRatio = distributingTable->RowCount > 0
+        ? static_cast<double>(distributingTable->GetNotDistributedRows()) / distributingTable->RowCount
+        : 0;
+    inflightMetrics->ByteSize = notDistributedRatio * distributingTable->ByteSize + State_->PendingBytes;
+
+    TFutureStreamInflight result;
+    result.Bounds.Empty = noFuturePartitions;
+    result.Bounds.Suspended = true;
+    result.Bounds.MinSystemTimestamp = systemWatermark;
+    result.Bounds.MinEventTimestamp = eventWatermark;
+    result.Metrics = std::move(inflightMetrics);
+    return result;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

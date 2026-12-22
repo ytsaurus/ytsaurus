@@ -19,6 +19,7 @@
 #include <yt/yt/server/lib/exec_node/helpers.h>
 
 #include <yt/yt/server/lib/controller_agent/helpers.h>
+#include <yt/yt/server/lib/controller_agent/job_statistics_wire.h>
 
 #include <yt/yt/server/lib/job_agent/config.h>
 #include <yt/yt/server/lib/job_agent/structs.h>
@@ -41,10 +42,13 @@
 #include <yt/yt/library/process/subprocess.h>
 
 #include <yt/yt/core/concurrency/periodic_executor.h>
+#include <yt/yt/core/concurrency/scheduler_api.h>
 
 #include <yt/yt/core/misc/backoff_strategy.h>
 #include <yt/yt/core/misc/process_exit_profiler.h>
 #include <yt/yt/core/misc/statistics.h>
+
+#include <yt/yt/core/rpc/dispatcher.h>
 
 #include <yt/yt/core/ytree/composite_map.h>
 #include <yt/yt/core/ytree/service_combiner.h>
@@ -176,26 +180,17 @@ public:
         clusterNodeMasterConnector->SubscribeMasterDisconnected(BIND_NO_PROPAGATE(&TJobController::OnMasterDisconnected, MakeWeak(this)));
     }
 
-    void Start() override
+    TFuture<void> Start() override
     {
         auto dynamicConfig = GetDynamicConfig();
 
         ProfilingExecutor_->Start();
         ResourceAdjustmentExecutor_->Start();
         RecentlyRemovedJobCleaner_->Start();
-        JobProxyBuildInfoUpdater_->Start();
-
-        // Get ready event before actual start.
-        auto buildInfoReadyEvent = JobProxyBuildInfoUpdater_->GetExecutedEvent();
-
-        // Actual start and fetch initial job proxy build info immediately. No need to call ScheduleOutOfBand.
+        auto buildInfoReadyFuture = JobProxyBuildInfoUpdater_->StartAndGetFirstExecutedEvent();
         JobProxyBuildInfoUpdater_->SetPeriod(dynamicConfig->JobProxyBuildInfoUpdatePeriod);
 
-        // Wait synchronously for one update in order to get some reasonable value in CachedJobProxyBuildInfo_.
-        // Note that if somebody manages to request orchid before this field is set, this will result to nullptr
-        // dereference.
-        WaitFor(buildInfoReadyEvent)
-            .ThrowOnError();
+        return buildInfoReadyFuture;
     }
 
     TJobPtr FindJob(TJobId jobId) const override
@@ -247,7 +242,7 @@ public:
         YT_TLOG_INFO("Node disconnected from master");
 
         YT_UNUSED_FUTURE(BIND(
-            &TJobController::AbortAllJobs,
+            &TJobController::AbortAllAllocations,
             MakeStrong(this),
             TError("Master disconnected")
                 .With("abort_reason", EAbortReason::NodeOffline))
@@ -370,7 +365,7 @@ public:
 
         StartAllocationsScheduled_ = true;
 
-        auto delay = GetDynamicConfig()->TestResourceAcquisitionDelay;
+        auto delay = GetDynamicConfig()->Testing->ResourceAcquisitionDelay;
         auto readyFuture = delay
             ? TDelayedExecutor::MakeDelayed(*delay)
             : OKFuture;
@@ -419,22 +414,21 @@ public:
             .With("abort_reason", NScheduler::EAbortReason::JobMemoryThrashing));
     }
 
-    TFuture<void> AbortAllJobs(const TError& error) override
+    TFuture<void> AbortAllAllocations(const TError& error) override
     {
         YT_ASSERT_THREAD_AFFINITY(JobThread);
 
-        YT_TLOG_INFO("Aborting all jobs")
+        YT_TLOG_INFO("Aborting all allocations")
             .With(error);
 
         TForbidContextSwitchGuard guard;
 
-        auto result = GetAllJobsCleanupFinishedFuture();
-
+        auto cleanupFinished = GetAllAllocationCleanupFinishedFuture();
         for (auto& [_, allocation] : IdToAllocations_) {
             allocation->Abort(error);
         }
 
-        return result;
+        return cleanupFinished;
     }
 
     void AbortAllocation(TAllocationId allocationId, TError error)
@@ -451,25 +445,35 @@ public:
         it->second->Abort(std::move(error));
     }
 
-    TFuture<void> GetAllJobsCleanupFinishedFuture() override
+    TFuture<void> GetAllAllocationCleanupFinishedFuture() override
     {
         YT_ASSERT_THREAD_AFFINITY(JobThread);
 
         TForbidContextSwitchGuard guard;
 
-        std::vector<TFuture<void>> jobResourceReleaseFutures;
-        jobResourceReleaseFutures.reserve(std::size(JobsWaitingForCleanup_) + std::size(IdToJob_));
+        std::vector<TFuture<void>> cleanupFutures;
+        cleanupFutures.reserve(
+            std::size(IdToAllocations_) +
+            std::size(AllocationCleanupFutures_));
 
-        for (const auto& job : JobsWaitingForCleanup_) {
-            jobResourceReleaseFutures.push_back(job->GetCleanupFinishedEvent());
+        for (const auto& [_, cleanupFinished] : AllocationCleanupFutures_) {
+            cleanupFutures.push_back(cleanupFinished);
         }
 
-        for (TForbidContextSwitchGuard guard; const auto& [_, job] : IdToJob_) {
-            jobResourceReleaseFutures.push_back(job->GetCleanupFinishedEvent());
+        for (const auto& [_, allocation] : IdToAllocations_) {
+            cleanupFutures.push_back(allocation->GetCleanupFinishedFuture());
         }
 
-        return AllSucceeded(std::move(jobResourceReleaseFutures))
+        return AllSucceeded(std::move(cleanupFutures))
             .AsVoid();
+    }
+
+    TFuture<void> GetJobCleanupDelayReleasedFuture() const override
+    {
+        YT_ASSERT_THREAD_AFFINITY_ANY();
+
+        auto guard = ReaderGuard(JobsLock_);
+        return JobCleanupDelaysReleased_.ToFuture().ToUncancelable();
     }
 
     void OnDynamicConfigChanged(
@@ -483,6 +487,21 @@ public:
         }
 
         DynamicConfig_.Store(newConfig);
+
+        if (newConfig->Testing->ReleaseJobCleanupDelays != oldConfig->Testing->ReleaseJobCleanupDelays) {
+            TPromise<void> promiseToRelease;
+            {
+                auto guard = WriterGuard(JobsLock_);
+                if (newConfig->Testing->ReleaseJobCleanupDelays) {
+                    promiseToRelease = JobCleanupDelaysReleased_;
+                } else {
+                    JobCleanupDelaysReleased_ = NewPromise<void>();
+                }
+            }
+            if (promiseToRelease) {
+                promiseToRelease.TrySet();
+            }
+        }
 
         ProfilingExecutor_->SetPeriod(
             newConfig->ProfilingPeriod);
@@ -569,14 +588,16 @@ private:
     // It is needed because cpu_to_vcpu_factor can change between preparing request and processing response.
     double LastHeartbeatCpuToVCpuFactor_ = 1.0;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TReaderWriterSpinLock, JobsLock_);
+    YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, JobsLock_);
 
     THashMap<TJobId, TJobPtr> IdToJob_;
     THashMap<TAllocationId, TAllocationPtr> IdToAllocations_;
+    THashMap<TAllocationId, TFuture<void>> AllocationCleanupFutures_;
     std::vector<TAllocationPtr> AllocationsWaitingForResources_;
     THashMap<TOperationId, THashSet<TJobPtr>> OperationIdToJobs_;
 
     THashSet<TJobPtr> JobsWaitingForCleanup_;
+    TPromise<void> JobCleanupDelaysReleased_ = NewPromise<void>();
 
     // Map of jobs to hold after remove. It is used to prolong lifetime of stderrs and job specs.
     struct TRecentlyRemovedJobRecord
@@ -618,7 +639,7 @@ private:
     TPeriodicExecutorPtr RecentlyRemovedJobCleaner_;
     TPeriodicExecutorPtr JobProxyBuildInfoUpdater_;
 
-    NThreading::TAtomicObject<TErrorOr<TBuildInfoPtr>> CachedJobProxyBuildInfo_;
+    TAtomicObject<TErrorOr<TBuildInfoPtr>> CachedJobProxyBuildInfo_;
 
     THashMap<TGuid, TFuture<void>> OutstandingThrottlingRequests_;
 
@@ -632,9 +653,16 @@ private:
 
         TForbidContextSwitchGuard guard;
 
-        EraseOrCrash(IdToAllocations_, allocation->GetId());
+        auto allocationId = allocation->GetId();
+        auto cleanupFinished = allocation->GetCleanupFinishedFuture();
+        EmplaceOrCrash(AllocationCleanupFutures_, allocationId, cleanupFinished);
+        cleanupFinished.Subscribe(BIND_NO_PROPAGATE([this, this_ = MakeStrong(this), allocationId] (const TError&) {
+            YT_ASSERT_THREAD_AFFINITY(JobThread);
 
-        allocation->Cleanup();
+            EraseOrCrash(AllocationCleanupFutures_, allocationId);
+        }).Via(Bootstrap_->GetJobInvoker()));
+
+        EraseOrCrash(IdToAllocations_, allocationId);
 
         const auto& schedulerConnector = Bootstrap_->GetExecNodeBootstrap()->GetSchedulerConnector();
         schedulerConnector->EnqueueFinishedAllocation(std::move(allocation));
@@ -717,7 +745,7 @@ private:
                         .With("IncarnationId", incarnationId);
 
                     auto error = TError(Message)
-                        .With("abort_reason", EAbortReason::Other);
+                        .With("abort_reason", EAbortReason::ControllerAgentDescriptorNotFound);
                     allocation->Abort(error);
                 }
                 continue;
@@ -998,20 +1026,44 @@ private:
 
         ToProto(request->mutable_controller_agent_incarnation_id(), agentDescriptor.IncarnationId);
 
-        auto getJobStatistics = [] (const TJobPtr& job) {
-            auto statistics = job->GetStatistics();
-            if (!statistics) {
+        auto tryFillJobStatistics = [&] (
+            const TJobPtr& job,
+            TNonNullPtr<NControllerAgent::NProto::TJobStatus> status,
+            bool throttleStatistics)
+        {
+            auto statistics = job->GetStatisticsForHeartbeat(context->JobStatisticsWireFlags);
+            auto hasJobStatistics = static_cast<bool>(statistics);
+            if (!hasJobStatistics) {
                 if (const auto& timeStatistics = job->GetTimeStatistics(); !timeStatistics.IsEmpty()) {
                     TStatistics timeStatisticsToSend;
                     timeStatisticsToSend.SetTimestamp(TInstant::Now());
 
                     timeStatistics.AddSamplesTo(&timeStatisticsToSend);
 
-                    statistics = NYson::ConvertToYsonString(timeStatisticsToSend);
+                    statistics = Any(context->JobStatisticsWireFlags & EJobStatisticsWireFlags::Compact)
+                        ? SerializeCompactStatistics(timeStatisticsToSend)
+                        : NYson::ConvertToYsonString(timeStatisticsToSend);
                 }
             }
 
-            return statistics;
+            if (!statistics) {
+                return false;
+            }
+            if (throttleStatistics && !context->StatisticsThrottler->TryAcquire(statistics.AsStringBuf().size())) {
+                return false;
+            }
+
+            if (hasJobStatistics) {
+                job->FillStatisticsForHeartbeat(status, context->JobStatisticsWireFlags);
+            } else {
+                EncodeJobStatisticsForHeartbeat(
+                    status,
+                    statistics,
+                    context->JobStatisticsWireFlags,
+                    /*inputDataStatisticsOmitted*/ false,
+                    /*outputDataStatisticsOmittedCount*/ 0);
+            }
+            return true;
         };
 
         auto addAllocationInfoToHeartbeatRequest = [&] (const TAllocationPtr& allocation) {
@@ -1039,10 +1091,8 @@ private:
 
             job->ResetStatisticsLastSendTime();
 
-            if (auto statistics = getJobStatistics(job)) {
-                auto statisticsString = statistics.ToString();
-                finishedJobsStatisticsSize += std::ssize(statisticsString);
-                jobStatus->set_statistics(std::move(statisticsString));
+            if (tryFillJobStatistics(job, GetPtr(*jobStatus), /*throttleStatistics*/ false)) {
+                finishedJobsStatisticsSize += jobStatus->statistics().size();
             }
         };
 
@@ -1181,15 +1231,11 @@ private:
 
             ++consideredRunningJobCount;
 
-            if (auto statistics = getJobStatistics(job)) {
-                auto statisticsString = statistics.ToString();
-                if (context->StatisticsThrottler->TryAcquire(statisticsString.size())) {
-                    ++reportedRunningJobCount;
+            if (tryFillJobStatistics(job, GetPtr(*jobStatus), /*throttleStatistics*/ true)) {
+                ++reportedRunningJobCount;
 
-                    runningJobsStatisticsSize += statisticsString.size();
-                    job->ResetStatisticsLastSendTime();
-                    jobStatus->set_statistics(std::move(statisticsString));
-                }
+                job->ResetStatisticsLastSendTime();
+                runningJobsStatisticsSize += jobStatus->statistics().size();
             }
         }
 
@@ -1307,7 +1353,7 @@ private:
                     YT_TLOG_DEBUG("Requested to remove running job; aborting job")
                         .With("JobId", jobId)
                         .With("JobState", job->GetState());
-                    AbortJob(job, EAbortReason::Other, /*graceful*/ false, /*requestNewJob*/ false);
+                    AbortJob(job, EAbortReason::JobRemovedByControllerAgent, /*graceful*/ false, /*requestNewJob*/ false);
                     RemoveJob(job, jobToRemove.ReleaseFlags);
                 }
             } else {
@@ -1645,8 +1691,9 @@ private:
     {
         YT_ASSERT_THREAD_AFFINITY(JobThread);
 
+        // COMPAT(pogorelov): Older schedulers omit the reason for an unknown allocation.
         auto error = TError(NExecNode::EErrorCode::AbortByScheduler, "Job aborted by scheduler")
-            .With("abort_reason", abortAttributes.AbortReason.value_or(EAbortReason::Unknown));
+            .With("abort_reason", abortAttributes.AbortReason.value_or(EAbortReason::JobNotKnown));
 
         allocation->Abort(std::move(error));
     }
@@ -1967,22 +2014,24 @@ private:
     {
         YT_ASSERT_THREAD_AFFINITY(JobThread);
 
-        // TODO(max42): not sure if running ytserver-job-proxy --build --yson from JobThread
-        // is a good idea; maybe delegate to another thread?
-
         TErrorOr<TBuildInfoPtr> buildInfo;
 
         try {
-            auto jobProxyPath = ResolveBinaryPath(JobProxyProgramName)
+            buildInfo = WaitFor(BIND([] {
+                auto jobProxyPath = ResolveBinaryPath(JobProxyProgramName)
+                    .ValueOrThrow();
+
+                TSubprocess jobProxy(jobProxyPath);
+                jobProxy.AddArguments({"--build", "--yson"});
+
+                auto result = jobProxy.Execute();
+                result.Status.ThrowOnError();
+
+                return ConvertTo<TBuildInfoPtr>(TYsonString(result.Output));
+            })
+                .AsyncVia(NRpc::TDispatcher::Get()->GetHeavyInvoker())
+                .Run())
                 .ValueOrThrow();
-
-            TSubprocess jobProxy(jobProxyPath);
-            jobProxy.AddArguments({"--build", "--yson"});
-
-            auto result = jobProxy.Execute();
-            result.Status.ThrowOnError();
-
-            buildInfo = ConvertTo<TBuildInfoPtr>(TYsonString(result.Output));
         } catch (const std::exception& ex) {
             buildInfo = TError(NExecNode::EErrorCode::JobProxyUnavailable, "Failed to receive job proxy build info")
                 .With(ex);

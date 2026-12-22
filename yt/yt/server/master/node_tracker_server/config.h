@@ -92,8 +92,6 @@ struct TDynamicNodeTrackerConfig
     TDuration TotalNodeStatisticsUpdatePeriod;
     TDuration LocalStateToNodeCountUpdatePeriod;
 
-    // COMPAT(aleksandra-zh).
-    TDuration FullNodeStatesGossipPeriod;
     TDuration NodeStatisticsGossipPeriod;
 
     int MaxConcurrentNodeRegistrations;
@@ -147,6 +145,7 @@ struct TDynamicNodeTrackerConfig
     TDuration NodeJobHeartbeatOutdateDuration;
 
     TDuration MaxNodeIncompleteStateDuration;
+    TDuration MaxNodeDisposeStateDuration;
 
     bool NoRestartingNodesDisposal;
 

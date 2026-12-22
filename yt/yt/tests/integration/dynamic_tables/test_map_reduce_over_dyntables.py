@@ -1,15 +1,14 @@
 from yt_env_setup import YTEnvSetup, parametrize_external, Restarter, NODES_SERVICE
 from yt_commands import (
-    authors, print_debug, wait, create, remove, get, set, copy, insert_rows, trim_rows,
+    authors, print_debug, wait, create, remove, get, set, copy, insert_rows, trim_rows, delete_rows,
     alter_table, write_file, read_table, write_table, map, sort, reduce, map_reduce, generate_timestamp,
     sync_create_cells, sync_mount_table, sync_unmount_table, merge, join_reduce,
     sync_freeze_table, sync_unfreeze_table, sync_reshard_table, sync_flush_table, sync_compact_table,
     create_dynamic_table, extract_statistic_v2, MinTimestamp, sorted_dicts, get_singular_chunk_id,
     lookup_rows, raises_yt_error, select_rows, generate_uuid, set_node_banned,
-    with_breakpoint, wait_breakpoint, release_breakpoint, get_job, create_domestic_medium,
     get_account_disk_space_limit, set_account_disk_space_limit)
 
-from yt_helpers import profiler_factory
+from yt_helpers import get_master_locate_counters, get_master_locate_count_delta
 
 from yt_type_helpers import (
     make_schema,
@@ -54,14 +53,6 @@ class TestMapOnDynamicTables(YTEnvSetup):
             attributes.update({"schema": schema})
         create_dynamic_table(path, **attributes)
 
-    def _get_master_locate_count(self, op, job_id):
-        node = get_job(op.id, job_id)["address"]
-        job_descriptor = op.get_job_node_orchid(job_id)["monitoring_descriptor"]
-        profiler = profiler_factory().at_job_proxy(
-            node,
-            fixed_tags={"job_descriptor": job_descriptor, "host": ""})
-        return profiler.get("connection/chunk_replica_cache/master_locate_chunks")
-
     @authors("atalmenev")
     @pytest.mark.parametrize("op_type", ["map", "reduce", "map_reduce"])
     def test_hunk_chunk_replica_prefetch_locates(self, op_type):
@@ -73,28 +64,22 @@ class TestMapOnDynamicTables(YTEnvSetup):
         sync_unmount_table("//tmp/t_in")
 
         create("table", "//tmp/t_out")
-        command = with_breakpoint("cat ; BREAKPOINT")
-        monitoring = {"monitoring": {"enable": True}}
         run_op = {
-            "map": partial(map, command=command, spec={"mapper": monitoring}),
-            "reduce": partial(reduce, command=command, reduce_by="key", spec={"reducer": monitoring}),
+            "map": partial(map, command="cat"),
+            "reduce": partial(reduce, command="cat", reduce_by="key"),
             "map_reduce": partial(
                 map_reduce,
-                mapper_command=command,
+                mapper_command="cat",
                 reducer_command="cat",
                 sort_by="key",
-                reduce_by="key",
-                spec={"mapper": monitoring}),
+                reduce_by="key"),
         }[op_type]
-        op = run_op(in_="//tmp/t_in", out="//tmp/t_out", track=False)
-        job_id = wait_breakpoint()[0]
 
-        time.sleep(10)
-        assert self._get_master_locate_count(op, job_id) == 0
+        locate_counters = get_master_locate_counters()
+        run_op(in_="//tmp/t_in", out="//tmp/t_out")
 
-        release_breakpoint()
-        op.track()
         assert_items_equal(read_table("//tmp/t_out"), rows)
+        assert get_master_locate_count_delta(locate_counters) == 0
 
     @authors("atalmenev")
     @pytest.mark.parametrize("path", [
@@ -114,19 +99,8 @@ class TestMapOnDynamicTables(YTEnvSetup):
         sync_unmount_table("//tmp/t_in")
 
         create("table", "//tmp/t_out")
-        op = map(
-            in_=path,
-            out="//tmp/t_out",
-            command=with_breakpoint("cat ; BREAKPOINT"),
-            spec={"mapper": {"monitoring": {"enable": True}}},
-            track=False)
-        job_id = wait_breakpoint()[0]
-
-        time.sleep(10)
-        assert self._get_master_locate_count(op, job_id) == 0
-
-        release_breakpoint()
-        op.track()
+        locate_counters = get_master_locate_counters()
+        map(in_=path, out="//tmp/t_out", command="cat")
 
         if "{key}" in path:
             expected_rows = [{"key": row["key"]} for row in rows]
@@ -137,6 +111,38 @@ class TestMapOnDynamicTables(YTEnvSetup):
         else:
             expected_rows = rows
         assert_items_equal(read_table("//tmp/t_out"), expected_rows)
+        assert get_master_locate_count_delta(locate_counters) == 0
+
+    @authors("atalmenev")
+    @pytest.mark.parametrize("op_type", ["merge", "sort"])
+    def test_hunk_chunk_replica_prefetch_specs(self, op_type):
+        sync_create_cells(1)
+        self._create_simple_dynamic_table("//tmp/t_in", max_inline_hunk_size=1)
+        sync_mount_table("//tmp/t_in")
+        rows = [{"key": i, "value": "x" * 100} for i in range(20)]
+        insert_rows("//tmp/t_in", rows)
+        sync_unmount_table("//tmp/t_in")
+
+        create("table", "//tmp/t_out")
+        run_op = {
+            "merge": partial(merge, force_transform=True),
+            "sort": partial(sort, sort_by=["key"]),
+        }[op_type]
+
+        locate_counters = get_master_locate_counters()
+        run_op(in_="//tmp/t_in", out="//tmp/t_out")
+
+        assert_items_equal(read_table("//tmp/t_out"), rows)
+        assert get_master_locate_count_delta(locate_counters) == 0
+
+    @staticmethod
+    def _make_map_input_row_batches():
+        return [
+            [{"key": i, "value": str(i)} for i in range(10)],
+            [{"key": i, "value": str(i + 1)} for i in range(3)],
+            [{"key": i, "value": str(i + 2)} for i in range(2, 6)],
+            [{"key": i, "value": str(i + 3)} for i in range(7, 8)],
+        ]
 
     @authors("savrus", "apollo1321")
     @parametrize_external
@@ -154,7 +160,7 @@ class TestMapOnDynamicTables(YTEnvSetup):
         set("//tmp/t/@min_compaction_store_count", 5)
         create("table", "//tmp/t_out")
 
-        rows = [{"key": i, "value": str(i)} for i in range(10)]
+        rows, rows1, rows2, rows3 = self._make_map_input_row_batches()
         sync_mount_table("//tmp/t")
         insert_rows("//tmp/t", rows)
         sync_unmount_table("//tmp/t")
@@ -163,17 +169,14 @@ class TestMapOnDynamicTables(YTEnvSetup):
 
         assert_items_equal(read_table("//tmp/t_out"), rows)
 
-        rows1 = [{"key": i, "value": str(i + 1)} for i in range(3)]
         sync_mount_table("//tmp/t")
         insert_rows("//tmp/t", rows1)
         sync_unmount_table("//tmp/t")
 
-        rows2 = [{"key": i, "value": str(i + 2)} for i in range(2, 6)]
         sync_mount_table("//tmp/t")
         insert_rows("//tmp/t", rows2)
         sync_unmount_table("//tmp/t")
 
-        rows3 = [{"key": i, "value": str(i + 3)} for i in range(7, 8)]
         sync_mount_table("//tmp/t")
         insert_rows("//tmp/t", rows3)
         sync_unmount_table("//tmp/t")
@@ -200,20 +203,82 @@ class TestMapOnDynamicTables(YTEnvSetup):
 
         assert_items_equal(read_table("//tmp/t_out"), rows)
 
-        if not ordered:
-            # Check explicitly set job counts for unordered operation.
-            for job_count in [1, 5, len(rows), len(rows) + 1]:
-                map(
-                    in_="//tmp/t",
-                    out="//tmp/t_out",
-                    ordered=ordered,
-                    command="cat",
-                    spec={
-                        "job_count": job_count,
-                    }
-                )
+    def _create_multi_chunk_map_input(self, external, sort_order, optimize_for):
+        sync_create_cells(1)
+        self._create_simple_dynamic_table(
+            "//tmp/t",
+            sort_order=sort_order,
+            optimize_for=optimize_for,
+            external=external,
+        )
+        set("//tmp/t/@min_compaction_store_count", 5)
 
-                assert_items_equal(read_table("//tmp/t_out"), rows)
+        row_batches = self._make_map_input_row_batches()
+        expected_rows = [row for row_batch in row_batches for row in row_batch]
+        if sort_order == "ascending":
+            latest_rows_by_key = {row["key"]: row for row in expected_rows}
+            expected_rows = list(latest_rows_by_key.values())
+
+        sync_mount_table("//tmp/t")
+        for row_batch in row_batches:
+            insert_rows("//tmp/t", row_batch)
+            sync_flush_table("//tmp/t")
+        sync_unmount_table("//tmp/t")
+
+        assert len(get("//tmp/t/@chunk_ids")) == 4
+        return expected_rows
+
+    @authors("savrus", "apollo1321")
+    @parametrize_external
+    @pytest.mark.parametrize("optimize_for", ["lookup", "scan"])
+    @pytest.mark.parametrize("sort_order", [None, "ascending"])
+    def test_map_on_dynamic_table_with_job_counts(self, external, sort_order, optimize_for):
+        expected_rows = self._create_multi_chunk_map_input(
+            external=external,
+            sort_order=sort_order,
+            optimize_for=optimize_for,
+        )
+
+        operations = []
+        for job_count in [1, 5]:
+            output = f"//tmp/t_out_{job_count}"
+            create("table", output)
+            op = map(
+                in_="//tmp/t",
+                out=output,
+                ordered=False,
+                command="cat",
+                track=False,
+                spec={
+                    "job_count": job_count,
+                }
+            )
+            operations.append((op, output))
+
+        for op, output in operations:
+            op.track()
+            assert_items_equal(read_table(output), expected_rows)
+
+    @authors("savrus", "apollo1321")
+    @parametrize_external
+    @pytest.mark.parametrize("optimize_for", ["lookup", "scan"])
+    @pytest.mark.parametrize("sort_order", [None, "ascending"])
+    @pytest.mark.parametrize("extra_job_count", [0, 1])
+    def test_map_on_dynamic_table_with_many_jobs(self, external, sort_order, optimize_for, extra_job_count):
+        expected_rows = self._create_multi_chunk_map_input(
+            external=external,
+            sort_order=sort_order,
+            optimize_for=optimize_for,
+        )
+        create("table", "//tmp/t_out")
+        map(
+            in_="//tmp/t",
+            out="//tmp/t_out",
+            ordered=False,
+            command="cat",
+            spec={"job_count": len(expected_rows) + extra_job_count},
+        )
+        assert_items_equal(read_table("//tmp/t_out"), expected_rows)
 
     @authors("savrus")
     @parametrize_external
@@ -810,16 +875,16 @@ class TestMapOnDynamicTables(YTEnvSetup):
         for i in range(1, 4):
             input_v_ts[i] = input_row_eq_timestamp[f"$timestamp:v{i}"]
 
-        def check_single_ts(i):
-            output = create_output_table(default_schema)
+        output = create_output_table(default_schema)
 
-            def checker(operation, **args):
-                operation(
-                    in_=f"{operation_read_options}{input}",
-                    out=f"{operation_write_options}{output}",
-                    **args,
-                )
+        def timestamp_checker(operation, **args):
+            operation(
+                in_=f"{operation_read_options}{input}",
+                out=f"{operation_write_options}{output}",
+                **args,
+            )
 
+            for i in range(1, 4):
                 row = select_rows(
                     f"k from [{output}] where [$timestamp:v{i}] = {input_v_ts[i]}",
                     versioned_read_options=versioned_read_options,
@@ -827,11 +892,7 @@ class TestMapOnDynamicTables(YTEnvSetup):
                 assert len(row) == 1
                 assert row[0]["k"] == eq_timestamp_rows_count
 
-            check_all_operations(checker)
-
-        check_single_ts(1)
-        check_single_ts(2)
-        check_single_ts(3)
+        check_all_operations(timestamp_checker)
 
         def chunk_view_timestamp_checker(input_query, input_schema_columns, no_ts_column):
             output = create_output_table(default_schema)
@@ -1149,6 +1210,89 @@ class TestMapOnDynamicTables(YTEnvSetup):
 
         assert_items_equal(read_table("//tmp/t_output"), [{"k": 1, "v": "c"}])
 
+    @authors("sabdenovch")
+    def test_index_deletions_preserved(self):
+        sync_create_cells(1)
+
+        create("table", "//tmp/indexed_table_snapshot")
+        write_table("//tmp/indexed_table_snapshot", [{"key": 1, "value": "foo"}])
+
+        create_dynamic_table(
+            "//tmp/index_table",
+            schema=[
+                {"name": "value", "type": "string", "sort_order": "ascending"},
+                {"name": "key", "type": "int64", "sort_order": "ascending"},
+                {"name": "$empty", "type": "int64"},
+            ],
+            mount_config={
+                "force_zero_major_timestamp": True,
+                "min_data_ttl": 0,
+                "max_data_ttl": 0,
+            })
+        sync_mount_table("//tmp/index_table")
+
+        ts = generate_timestamp()
+        delete_rows("//tmp/index_table", [{"value": "foo", "key": 1}])
+        insert_rows("//tmp/index_table", [{"value": "boo", "key": 1}])
+
+        sync_unmount_table("//tmp/index_table")
+        set("//tmp/index_table/@forced_compaction_revision", 0)
+        chunk_id = get("//tmp/index_table/@chunk_ids/0")
+        sync_mount_table("//tmp/index_table")
+
+        wait(lambda: chunk_id not in get("//tmp/index_table/@chunk_ids"))
+
+        assert select_rows("value from [//tmp/index_table]") == [{"value": "boo"}]
+        merge(
+            in_="//tmp/indexed_table_snapshot",
+            out=f"<append=%true;output_timestamp={ts}>//tmp/index_table",
+            mode="ordered")
+        assert select_rows("value from [//tmp/index_table]") == [{"value": "boo"}]
+
+    @authors("apollo1321")
+    def test_unavailable_versioned_chunk_skip_tactics(self):
+        sync_create_cells(1)
+
+        create_dynamic_table(
+            "//tmp/t_input",
+            schema=[
+                {"name": "k", "type": "int64", "sort_order": "ascending"},
+                {"name": "v", "type": "string"},
+            ],
+            replication_factor=1)
+        sync_mount_table("//tmp/t_input")
+        insert_rows("//tmp/t_input", [{"k": 1, "v": "a"}])
+        sync_unmount_table("//tmp/t_input")
+
+        chunk_id = get_singular_chunk_id("//tmp/t_input")
+        replicas = get(f"#{chunk_id}/@stored_replicas")
+        assert len(replicas) == 1
+        replica = str(replicas[0])
+
+        op = merge(
+            in_="//tmp/t_input",
+            out="<create=%true>//tmp/t_output",
+            mode="sorted",
+            track=False,
+            spec={
+                "suspend_operation_after_materialization": True,
+                "unavailable_chunk_strategy": "skip",
+                "unavailable_chunk_tactics": "skip",
+                "job_io": {
+                    "table_reader": {"retry_count": 1, "pass_count": 1},
+                },
+            })
+
+        wait(lambda: get(op.get_path() + "/@suspended"))
+        set_node_banned(replica, True)
+        try:
+            wait(lambda: get(f"#{chunk_id}/@replication_status/default/lost"))
+            op.resume()
+            with raises_yt_error("Dynamic table chunk .* became unavailable"):
+                op.track()
+        finally:
+            set_node_banned(replica, False)
+
 
 ##################################################################
 
@@ -1174,6 +1318,8 @@ class TestMapOnDynamicTablesPortal(TestMapOnDynamicTablesMulticell):
 
 
 class TestMapOnDynamicTablesSequoia(TestMapOnDynamicTablesMulticell):
+    NUM_TEST_PARTITIONS = 11
+
     ENABLE_MULTIDAEMON = True
     USE_SEQUOIA = True
     ENABLE_CYPRESS_TRANSACTIONS_IN_SEQUOIA = True
@@ -1895,20 +2041,15 @@ class TestHunkChunkReplicaPrefetchOnSeparateMedium(DynamicTablesBase):
 
     NUM_NODES = 5
     NUM_SCHEDULERS = 1
-    STORE_LOCATION_COUNT = 1
 
     HUNK_MEDIUM = "hunk_medium"
     HUNK_NODE_INDEX = 0
 
-    @classmethod
-    def on_masters_started(cls):
-        super(TestHunkChunkReplicaPrefetchOnSeparateMedium, cls).on_masters_started()
-        create_domestic_medium(cls.HUNK_MEDIUM)
-
-    @classmethod
-    def modify_node_config(cls, config, cluster_index):
-        if config["cypress_annotations"]["yt_env_index"] == cls.HUNK_NODE_INDEX:
-            config["data_node"]["store_locations"][0]["medium_name"] = cls.HUNK_MEDIUM
+    # NB: node #HUNK_NODE_INDEX comes first; a comprehension would not see the names of the class body.
+    MEDIUM_CONFIG = {
+        "default": {"locations_per_node": dict.fromkeys(range(HUNK_NODE_INDEX + 1, NUM_NODES), 1)},
+        HUNK_MEDIUM: {"locations_per_node": {HUNK_NODE_INDEX: 1}},
+    }
 
     @classmethod
     def setup_class(cls):

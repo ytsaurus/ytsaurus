@@ -1,6 +1,7 @@
 """State classes: State, ExternalState, StatesHolder."""
 
 from dataclasses import dataclass, field
+from enum import IntEnum
 from typing import Any, Callable, Dict, Generic, Optional, TypeVar
 
 from .row import Payload, TableSchema
@@ -54,6 +55,24 @@ class State:
         return True
 
 
+class StateFormat(IntEnum):
+    """External-state payload formats defined by the companion protocol."""
+
+    SIMPLE_ROW = 0
+    PROTO = 1
+
+
+@dataclass
+class ProtoExternalState:
+    """An external protobuf snapshot; empty bytes are a present value."""
+
+    reset: bool = False
+    state: Optional[bytes] = None
+
+    def sync_bytes(self) -> bool:
+        return False
+
+
 @dataclass
 class ExternalState:
     """Wrapper for external state backed by Payload."""
@@ -70,7 +89,37 @@ class ExternalState:
 EXTERNAL_STATE_RESET = ExternalState(reset=True, state=None)
 
 
-T = TypeVar("T", State, ExternalState)
+T = TypeVar("T", State, ExternalState, ProtoExternalState)
+
+
+@dataclass(frozen=True)
+class StateTimestamp:
+    """Binding of a state column or protobuf field to Unix seconds."""
+
+    column: str
+    units_per_second: int
+    proto_field_number: int = 0
+    read_only: bool = False
+
+    def __post_init__(self):
+        if self.units_per_second <= 0:
+            raise ValueError(f"Invalid state timestamp scale: {self.units_per_second}")
+
+    def decode(self, value: Optional[int]) -> int:
+        """Round a non-negative stored integer down to Unix seconds, returning zero for a missing value."""
+        if value is None:
+            return 0
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            raise ValueError(f"Expected a non-negative integer state timestamp in {self.column}")
+        return value // self.units_per_second
+
+    def encode(self, seconds: int) -> int:
+        """Convert non-negative whole seconds to storage units, rejecting writes to read-only fields."""
+        if self.read_only:
+            raise ValueError(f"State timestamp {self.column} is read-only")
+        if not isinstance(seconds, int) or isinstance(seconds, bool) or seconds < 0:
+            raise ValueError("State timestamp must be a non-negative integer number of seconds")
+        return seconds * self.units_per_second
 
 
 class StatesHolder(Generic[T]):
@@ -81,10 +130,17 @@ class StatesHolder(Generic[T]):
         name: str,
         key_schema: Optional[TableSchema] = None,
         state_schema: Optional[TableSchema] = None,
+        *,
+        state_format: StateFormat = StateFormat.SIMPLE_ROW,
+        proto_type: Optional[str] = None,
+        timestamp: Optional[StateTimestamp] = None,
     ):
         self.name = name
         self.key_schema = key_schema
         self.state_schema = state_schema
+        self.state_format = StateFormat(state_format)
+        self.proto_type = proto_type
+        self.timestamp = timestamp
         self._states: Dict[tuple, tuple[UnversionedRow, T]] = {}
         # Entries changed during the current epoch: via set() (writes from state accessors), or
         # in place through a mutable value, as found by collect_modified().
@@ -92,6 +148,12 @@ class StatesHolder(Generic[T]):
         # only modified states are sent back in the response.  The entry is kept, not just its
         # key: a state attached over a pending reset must not turn that reset into a write.
         self._modified: Dict[tuple, tuple[UnversionedRow, T]] = {}
+
+    def require_timestamp(self) -> StateTimestamp:
+        """Return the timestamp binding or raise ValueError if none was configured."""
+        if self.timestamp is None:
+            raise ValueError(f"State timestamp is not configured for {self.name}")
+        return self.timestamp
 
     def _row_key(self, row: UnversionedRow) -> tuple:
         """Create a hashable key from an UnversionedRow."""

@@ -25,8 +25,10 @@ func checkNotInsideJob(c *yt.Config) error {
 
 // NewClient creates new client from config.
 //
-// Note! Table and File clients have stub implementations.
+// Note! Table and File clients have stub implementations, except for ReadTable.
 // If you need one of those use http client instead.
+//
+// A ReadTable request without a context deadline times out in 15 minutes.
 func NewClient(c *yt.Config) (yt.Client, error) {
 	if err := checkNotInsideJob(c); err != nil {
 		return nil, err
@@ -41,7 +43,7 @@ func BuildHTTPClient(c *yt.Config) (*http.Client, error) {
 
 // NewTestClient creates new client from config to be used in integration tests.
 //
-// Note! Table and File clients have stub implementations.
+// Note! Table and File clients have stub implementations, except for ReadTable.
 // If you need one of those use http client instead.
 func NewTestClient(t testing.TB, c *yt.Config) (yt.Client, error) {
 	if err := checkNotInsideJob(c); err != nil {

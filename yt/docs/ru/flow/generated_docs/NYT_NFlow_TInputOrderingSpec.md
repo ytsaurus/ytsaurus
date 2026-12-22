@@ -8,8 +8,11 @@
 || `time_type` | **Тип**: [NYT::NFlow::ETimeType](./all_yson_structs#NYT_NFlow_ETimeType)
 **Значение по умолчанию**: `event_time`
 Время для сортировки: `event_time`, `system_time`, `real_time` ||
-|| `stream_delays` | **Тип**: `THashMap<NYT::NFlow::TStrongIdentifierTypedef<NYT::NFlow::TStreamIdTag>, `[TDuration](./all_yson_structs#TDuration)`>`
+|| `stream_delays` | **Тип**: `THashMap<`[NYT::NFlow::TStreamId](./all_yson_structs#NYT_NFlow_TStreamId)`, `[TDuration](./all_yson_structs#TDuration)`>`
 **Значение по умолчанию**: `{}`
-Задержки для входных потоков. Если поток не указан &mdash; то задержки не будет ||
+Задержки для входных потоков. Если поток не указан &mdash; то задержки не будет. Задержка не может превышать 100 лет ||
+|| `stream_priorities` | **Тип**: `THashMap<`[NYT::NFlow::TStreamId](./all_yson_structs#NYT_NFlow_TStreamId)`, int>`
+**Значение по умолчанию**: `{}`
+Приоритеты входных потоков, целые числа от -15 до 15. Чем больше значение, тем важнее поток; у неуказанных потоков приоритет 0. Сообщения менее приоритетного потока ждут, пока у более приоритетных потоков есть готовые сообщения, если только они не старше `stale_input_boost_age`. Подробнее см. в разделе [Приоритеты стримов](../concepts/ordering.md#stream-priorities) ||
 |#
 

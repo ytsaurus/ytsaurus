@@ -18,7 +18,7 @@ add_executable(action_queue)
 target_link_libraries(action_queue PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   yt-yt-core
 )

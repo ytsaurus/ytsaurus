@@ -6,6 +6,7 @@
 #include "server_context.h"
 
 #include <yt/yt/flow/library/cpp/companion/client/config.h>
+#include <yt/yt/flow/library/cpp/companion/client/public.h>
 
 #include <yt/yt/core/concurrency/public.h>
 
@@ -17,7 +18,7 @@ namespace NYT::NFlow::NCompanionServer {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! Owns the companion gRPC server, its worker thread pool and the process-wide
+//! Owns the companion YT RPC server, its worker thread pool and the process-wide
 //! #TCompanionServerContext (HTTP poller and clients).
 class TCompanionServer
     : public TRefCounted
@@ -27,7 +28,8 @@ public:
     TCompanionServer(
         NCompanion::TCompanionExecutionConfigPtr config,
         TPipeline pipeline,
-        NProfiling::TSolomonRegistryPtr registry = nullptr);
+        NProfiling::TSolomonRegistryPtr registry = nullptr,
+        size_t maxBatchRpcSize = NCompanion::MaxCompanionBatchRpcSize);
 
     void Start();
     void Stop();

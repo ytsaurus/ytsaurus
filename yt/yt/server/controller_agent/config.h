@@ -16,9 +16,13 @@
 
 #include <yt/yt/ytlib/chunk_client/config.h>
 
+#include <yt/yt/ytlib/distributed_chunk_session_client/public.h>
+
 #include <yt/yt/ytlib/event_log/public.h>
 
 #include <yt/yt/ytlib/node_tracker_client/public.h>
+
+#include <yt/yt/ytlib/push_based_shuffle_client/public.h>
 
 #include <yt/yt/ytlib/scheduler/cluster_name.h>
 #include <yt/yt/ytlib/scheduler/config.h>
@@ -30,6 +34,8 @@
 #include <yt/yt/library/server_program/config.h>
 
 #include <yt/yt/library/program/config.h>
+
+#include <yt/yt/library/nbd/journal/config.h>
 
 #include <yt/yt/library/re2/public.h>
 
@@ -75,6 +81,7 @@ struct TTestingOptions
     bool AbortOutputTransactionAfterCompletionTransactionCommit;
 
     bool EnableEventsOnFs;
+    bool EnableCypressSleepState;
 
     REGISTER_YSON_STRUCT(TTestingOptions);
 
@@ -292,11 +299,61 @@ DEFINE_REFCOUNTED_TYPE(TDataBalancerOptions)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TPushBasedShuffleOptions
+    : public NYTree::TYsonStruct
+{
+    bool Enable;
+
+    double SealFallbackCompressionRatio;
+    i64 SealFallbackRowCountPerRecord;
+
+    //! Controller-side estimates that size the partition job writer memory budget.
+    i64 PerPartitionMetadataEstimate;
+    i64 PerSequencerConnectionEstimate;
+    i64 TargetUncompressedRecordSize;
+
+    NPushBasedShuffleClient::TShuffleWriterConfigPtr ShuffleWriterConfig;
+    NPushBasedShuffleClient::TPartitionReaderConfigPtr PartitionReaderConfig;
+    NPushBasedShuffleClient::TSortReaderConfigPtr SortReaderConfig;
+    int SortThreadCount;
+
+    NApi::TJournalChunkWriterConfigPtr JournalWriterConfig;
+    NDistributedChunkSessionClient::TDistributedChunkSessionPoolConfigPtr SessionPoolConfig;
+    NDistributedChunkSessionClient::TDistributedChunkSessionControllerConfigPtr SessionControllerConfig;
+
+    REGISTER_YSON_STRUCT(TPushBasedShuffleOptions);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TPushBasedShuffleOptions)
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TJournalNbdOptions
+    : public NNbd::NJournal::TJournalBlockDeviceConfig
+{
+    //! RW NBD disks use the journal backend instead of the chunk backend.
+    bool Enable;
+
+    std::optional<i64> BlockSize;
+
+    REGISTER_YSON_STRUCT(TJournalNbdOptions);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TJournalNbdOptions)
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct TUserJobOptions
     : public NYTree::TYsonStruct
 {
     //! Thread limit for the user job container as a function of cpu (variable "cpu" = ceil(job cpu_limit)).
     TArithmeticFormula ThreadLimitFormula;
+
+    TJournalNbdOptionsPtr JournalNbd;
 
     REGISTER_YSON_STRUCT(TUserJobOptions);
 
@@ -529,6 +586,7 @@ struct TSortOperationOptionsBase
     int MaxPartitionCount;
     // Maximum partition count that single partition job can handle.
     int MaxPartitionFactor;
+    bool UseActualPartitionCountForMemoryEstimation;
     i32 MaxSampleSize;
     i64 CompressedBlockSize;
     i64 MinPartitionWeight;
@@ -542,6 +600,7 @@ struct TSortOperationOptionsBase
     TDataBalancerOptionsPtr DataBalancer;
     i64 DefaultPartitionDataWeightForMerging;
     bool EnableFinalPartitionsMergingByDefault;
+    TPushBasedShuffleOptionsPtr PushBasedShuffle;
 
     REGISTER_YSON_STRUCT(TSortOperationOptionsBase);
 
@@ -791,6 +850,8 @@ struct TPushBasedShuffleConfig
 {
     int ThreadCount;
 
+    NDistributedChunkSessionClient::TDistributedChunkSessionSealMonitorConfigPtr SealMonitor;
+
     REGISTER_YSON_STRUCT(TPushBasedShuffleConfig);
 
     static void Register(TRegistrar registrar);
@@ -880,6 +941,8 @@ struct TControllerAgentConfig
 
     //! Desired number of chunks to release in one batch.
     int DesiredChunkListsPerRelease;
+
+    bool EnableUnstageChunkTreesBatching;
 
     //! Number of the master cells to use for intermediate data storage.
     int IntermediateOutputMasterCellCount;
@@ -1323,6 +1386,8 @@ struct TControllerAgentConfig
 
     NRpc::TServerDynamicConfigPtr RpcServer;
 
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
+
     NCellMasterClient::TCellDirectorySynchronizerOverrideDynamicConfigPtr MasterCellDirectorySynchronizer;
 
     //! How many initial successive job aborts are needed to fail operation.
@@ -1361,6 +1426,14 @@ struct TControllerAgentConfig
 
     //! If |true|, operations on tables whose primary medium is S3 (offshore) are forbidden.
     bool ForbidOperationsOnOffshoreMedia;
+
+    //! If non-empty, layers (both user-specified and controller-provided) are required
+    //! to reside on one of these media. The check is performed by the primary_medium
+    //! attribute of the layer node at operation initialization. Empty = no restrictions.
+    std::vector<std::string> LayerMediaRestrictions;
+
+    // COMPAT(kvk1920)
+    bool UseLazyTransactionExternalization;
 
     REGISTER_YSON_STRUCT(TControllerAgentConfig);
 

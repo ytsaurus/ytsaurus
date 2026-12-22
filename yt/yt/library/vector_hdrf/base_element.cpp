@@ -49,7 +49,7 @@ bool TBaseCompositeElement::ShouldDistributeFreeVolumeAmongChildren() const
     return false;
 }
 
-bool TBaseCompositeElement::ShouldComputePromisedGuaranteeFairShare() const
+bool TBaseCompositeElement::IsPromisedGuaranteeFairShareComputationEnabled() const
 {
     return false;
 }
@@ -91,6 +91,16 @@ EIntegralGuaranteeType TBasePool::GetIntegralGuaranteeType() const
 bool TBaseOperationElement::IsGangLike() const
 {
     return false;
+}
+
+TInstant TBaseOperationElement::GetOperationStartTime() const
+{
+    return TInstant::Zero();
+}
+
+std::optional<std::vector<TDiscreteDemandStep>> TBaseOperationElement::GetDiscreteDemandSteps() const
+{
+    return std::nullopt;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

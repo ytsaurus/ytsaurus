@@ -1,5 +1,7 @@
 #include "host.h"
 
+#include "broker_topic.h"
+#include "chunk_spec_cache.h"
 #include "clickhouse_invoker.h"
 #include "clickhouse_service_proxy.h"
 #include "config.h"
@@ -25,8 +27,7 @@
 #include <yt/yt/server/lib/misc/address_helpers.h>
 
 #include <yt/yt/ytlib/api/native/client.h>
-
-#include <yt/yt/ytlib/node_tracker_client/node_directory_synchronizer.h>
+#include <yt/yt/ytlib/api/native/connection.h>
 
 #include <yt/yt/ytlib/table_client/table_columnar_statistics_cache.h>
 
@@ -56,6 +57,11 @@
 #include <yt/yt/core/rpc/bus/channel.h>
 #include <yt/yt/core/rpc/caching_channel_factory.h>
 
+#include <yt/yt/core/ytree/fluent.h>
+#include <yt/yt/core/ytree/ypath_client.h>
+
+#include <library/cpp/yt/memory/atomic_intrusive_ptr.h>
+
 #include <Access/AccessControl.h>
 #include <Access/User.h>
 
@@ -64,13 +70,14 @@
 #include <Common/StringUtils.h>
 #include <Common/ThreadStatus.h>
 
-#include <Interpreters/ProcessList.h>
 #include <Interpreters/ExternalDictionariesLoader.h>
+#include <Interpreters/ProcessList.h>
 
 #include <IO/HTTPCommon.h>
 
 #include <util/system/env.h>
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <vector>
@@ -122,14 +129,14 @@ public:
     TImpl(
         THost* owner,
         IInvokerPtr controlInvoker,
-        TYtConfigPtr config,
-        TConnectionCompoundConfigPtr connectionConfig,
-        TPorts ports)
+        NNative::IConnectionPtr connection,
+        TPorts ports,
+        TYtConfigPtr config)
         : Owner_(owner)
         , ControlInvoker_(std::move(controlInvoker))
         , Config_(std::move(config))
+        , Connection_(std::move(connection))
         , Ports_(ports)
-        , ConnectionConfig_(std::move(connectionConfig))
         , GossipExecutor_(New<TPeriodicExecutor>(
             ControlInvoker_,
             BIND(&TImpl::MakeGossip, MakeWeak(this)),
@@ -147,7 +154,9 @@ public:
         , TaskPullerThreadPool_(CreateThreadPool(Config_->TaskPullerThreadCount, "TaskPuller"))
         , ClickHouseTaskPullerInvoker_(CreateClickHouseInvoker(TaskPullerThreadPool_->GetInvoker()))
         , SystemLogTableExporterActionQueue_(New<TActionQueue>("SystemLogTableExporter"))
+        , EffectiveConfig_(Config_)
         , InstanceCookie_(std::stoi(GetEnv("YT_JOB_COOKIE", /*default =*/ "0")))
+        , BrokerMetadataFetcher_(New<TBrokerMetadataFetcher>(WorkerInvoker_, Config_->BrokerReader->MetadataRequestTimeout))
     {
         TableAttributesToFetch_ = TableAttributesToFetch;
         auto schemaAttribute = Config_->EnableSchemaIdFetching
@@ -176,7 +185,7 @@ public:
 
         if (Config_->CypressObjectRepository) {
             CypressObjectRepository_ = New<TCypressObjectRepository>(
-                DictionariesClient_,
+                SqlObjectsClient_,
                 Config_->CypressObjectRepository,
                 FetcherInvoker_);
         }
@@ -237,6 +246,16 @@ public:
             AttributeFetchTimeCounter_ = ClickHouseYtProfiler().Timer("/object_attribute_fetch/execution");
         }
         AttributeFetchBatchSizeCounter_ = ClickHouseYtProfiler().Summary("/object_attribute_fetch/batch_size");
+
+        if (timeHistogramConfig && timeHistogramConfig->ExponentialBounds) {
+            const auto& exponentialBounds = *timeHistogramConfig->ExponentialBounds;
+            ChunkSpecsFetchTimeCounter_ = ClickHouseYtProfiler().TimeHistogram("/chunk_specs_fetch/execution", exponentialBounds->Min, exponentialBounds->Max);
+        } else if (timeHistogramConfig && timeHistogramConfig->CustomBounds) {
+            const auto& customBounds = *timeHistogramConfig->CustomBounds;
+            ChunkSpecsFetchTimeCounter_ = ClickHouseYtProfiler().TimeHistogram("/chunk_specs_fetch/execution", customBounds);
+        } else {
+            ChunkSpecsFetchTimeCounter_ = ClickHouseYtProfiler().Timer("/chunk_specs_fetch/execution");
+        }
     }
 
     void SetContext(DB::ContextMutablePtr context_)
@@ -276,6 +295,18 @@ public:
     DB::ContextMutablePtr GetContext() const
     {
         return getContext();
+    }
+
+    void Reconfigure(const TYtDynamicConfigPtr& dynamicConfig)
+    {
+        YT_ASSERT_INVOKER_AFFINITY(GetControlInvoker());
+
+        auto config = CloneYsonStruct(Config_);
+        config->QuerySettings = dynamicConfig->QuerySettings;
+        if (dynamicConfig->ExportedErrorCodes) {
+            config->ExportedErrorCodes = *dynamicConfig->ExportedErrorCodes;
+        }
+        EffectiveConfig_.Store(std::move(config));
     }
 
     void Start()
@@ -331,6 +362,17 @@ public:
     {
         GossipExecutor_->ScheduleOutOfBand();
         return Discovery_->Leave();
+    }
+
+    TFuture<void> StopElectionManager(TDuration timeout)
+    {
+        if (!ElectionManager_) {
+            return OKFuture;
+        }
+
+        return ElectionManager_->Stop()
+            .ToUncancelable()
+            .WithTimeout(std::min(Config_->ElectionManager->TransactionPingPeriod, timeout));
     }
 
     void ValidateCliquePermission(const std::string& user, EPermission permission) const
@@ -629,7 +671,16 @@ public:
 
     bool IsLeader() const
     {
-        return !ElectionManager_ || ElectionManager_->IsLeader();
+        return GetLeadershipTransactionId().has_value();
+    }
+
+    std::optional<NTransactionClient::TTransactionId> GetLeadershipTransactionId() const
+    {
+        if (!ElectionManager_) {
+            return NTransactionClient::NullTransactionId;
+        }
+        auto transactionId = ElectionManager_->GetPrerequisiteTransactionId();
+        return transactionId ? std::optional(transactionId) : std::nullopt;
     }
 
     const IInvokerPtr& GetControlInvoker() const
@@ -678,7 +729,7 @@ public:
         if (DB::CurrentThread::isInitialized()) {
             auto& status = DB::CurrentThread::get();
             const auto& context = status.getQueryContext();
-            if (context) {
+            if (context && context->getHostContext()) {
                 const auto* queryContext = GetQueryContext(context);
                 WriteToStderr("*** Current user: ");
                 WriteToStderr(queryContext->User);
@@ -735,6 +786,11 @@ public:
         return ClientCache_->Get(identity, options);
     }
 
+    NApi::NNative::IConnectionPtr GetConnection() const
+    {
+        return Connection_;
+    }
+
     void HandleSigint()
     {
         ++SigintCounter_;
@@ -745,9 +801,14 @@ public:
         return QueryRegistry_;
     }
 
-    TYtConfigPtr GetConfig() const
+    const TYtConfigPtr& GetConfig() const
     {
         return Config_;
+    }
+
+    TYtConfigPtr GetEffectiveConfig() const
+    {
+        return EffectiveConfig_.Acquire();
     }
 
     EInstanceState GetInstanceState() const
@@ -777,6 +838,16 @@ public:
     NTableClient::TTableColumnarStatisticsCachePtr GetTableColumnarStatisticsCache() const
     {
         return TableColumnarStatisticsCache_;
+    }
+
+    TChunkSpecCachePtr GetChunkSpecCache() const
+    {
+        return ChunkSpecCache_;
+    }
+
+    NProfiling::TEventTimer& GetChunkSpecsFetchTimeCounter()
+    {
+        return ChunkSpecsFetchTimeCounter_;
     }
 
     bool HasUserDefinedSqlObjectStorage() const
@@ -895,6 +966,11 @@ public:
         return CypressObjectRepository_;
     }
 
+    const TBrokerMetadataFetcherPtr& GetBrokerMetadataFetcher() const
+    {
+        return BrokerMetadataFetcher_;
+    }
+
     TMaterializedViewCoordinatorPtr GetMaterializedViewCoordinator() const
     {
         THROW_ERROR_EXCEPTION_IF(
@@ -976,8 +1052,8 @@ private:
     THost* const Owner_;
     const IInvokerPtr ControlInvoker_;
     const TYtConfigPtr Config_;
+    const NNative::IConnectionPtr Connection_;
     TPorts Ports_;
-    const TConnectionCompoundConfigPtr ConnectionConfig_;
     THealthCheckerPtr HealthChecker_;
     TMemoryWatchdogPtr MemoryWatchdog_;
     TQueryRegistryPtr QueryRegistry_;
@@ -993,18 +1069,19 @@ private:
     IInvokerPtr ClickHouseTaskPullerInvoker_;
     TActionQueuePtr SystemLogTableExporterActionQueue_;
 
-    NApi::NNative::IConnectionPtr Connection_;
-
     NApi::NNative::IClientPtr RootClient_;
     NApi::NNative::IClientPtr CacheClient_;
     NApi::NNative::IClientPtr DictionariesClient_;
     NApi::NNative::IClientPtr SqlObjectsClient_;
     NApi::NNative::TClientCachePtr ClientCache_;
 
+    TAtomicIntrusivePtr<TYtConfig> EffectiveConfig_;
+
     TPermissionCachePtr PermissionCache_;
     TObjectAttributeCachePtr TableAttributeCache_;
     NTableClient::TTableColumnarStatisticsCachePtr TableColumnarStatisticsCache_;
     TTableSchemaCachePtr TableSchemaCache_;
+    TChunkSpecCachePtr ChunkSpecCache_;
 
     std::vector<std::string> TableAttributesToFetch_;
 
@@ -1020,30 +1097,21 @@ private:
 
     IMultiReaderMemoryManagerPtr ParallelReaderMemoryManager_;
 
+    const TBrokerMetadataFetcherPtr BrokerMetadataFetcher_;
+
     TCypressObjectRepositoryPtr CypressObjectRepository_;
     TMaterializedViewCoordinatorPtr MaterializedViewCoordinator_;
     IDictionaryAccessControlPtr DictionaryAccessControl_;
 
     NProfiling::TEventTimer AttributeFetchTimeCounter_;
     NProfiling::TSummary AttributeFetchBatchSizeCounter_;
+    NProfiling::TEventTimer ChunkSpecsFetchTimeCounter_;
 
     std::atomic<int> SigintCounter_ = {0};
 
     void InitializeClients()
     {
-        NApi::NNative::TConnectionOptions connectionOptions;
-        connectionOptions.RetryRequestQueueSizeLimitExceeded = true;
-        connectionOptions.CreateQueueConsumerRegistrationManager =
-            Config_->CypressObjectRepository && Config_->MaterializedViews;
-
-        Connection_ = NApi::NNative::CreateConnection(
-            ConnectionConfig_,
-            connectionOptions);
         ChannelFactory_ = Connection_->GetChannelFactory();
-
-        // Kick-start node directory synchronizing; otherwise it will start only with first query.
-        Connection_->GetNodeDirectorySynchronizer()->Start();
-
         ClientCache_ = New<NApi::NNative::TClientCache>(Config_->ClientCache, Connection_);
 
         auto getClientForUser = [&] (const std::string& user) {
@@ -1083,6 +1151,16 @@ private:
             TableSchemaCache_ = New<TTableSchemaCache>(
                 Config_->TableSchemaCache,
                 ClickHouseYtProfiler().WithPrefix("/table_schema_cache"));
+        }
+
+        if (Config_->Subquery->ChunkSpecCache) {
+            ChunkSpecCache_ = New<TChunkSpecCache>(
+                Config_->Subquery->ChunkSpecCache,
+                Config_->Subquery->MaxChunksPerFetch,
+                Config_->Subquery->MaxChunksPerLocateRequest,
+                FetcherInvoker_,
+                Logger(),
+                ClickHouseYtProfiler().WithPrefix("/chunk_specs_cache"));
         }
     }
 
@@ -1283,8 +1361,6 @@ private:
             GetRootClient(),
             SystemLogTableExporterActionQueue_->GetInvoker());
         RegisterDataTypeBoolean();
-        RegisterDataTypeTimestamp();
-        RegisterTzDataTypes();
     }
 };
 
@@ -1292,16 +1368,21 @@ private:
 
 THost::THost(
     IInvokerPtr controlInvoker,
+    NNative::IConnectionPtr connection,
     TPorts ports,
-    TYtConfigPtr config,
-    TConnectionCompoundConfigPtr connectionConfig)
+    TYtConfigPtr config)
     : Impl_(New<TImpl>(
         this,
         std::move(controlInvoker),
-        std::move(config),
-        std::move(connectionConfig),
-        ports))
+        std::move(connection),
+        ports,
+        std::move(config)))
 { }
+
+void THost::Reconfigure(const TYtDynamicConfigPtr& dynamicConfig)
+{
+    Impl_->Reconfigure(dynamicConfig);
+}
 
 void THost::Start()
 {
@@ -1316,6 +1397,11 @@ void THost::HandleIncomingGossip(const TString& instanceId, EInstanceState state
 TFuture<void> THost::StopDiscovery()
 {
     return Impl_->StopDiscovery();
+}
+
+TFuture<void> THost::StopElectionManager(TDuration timeout)
+{
+    return Impl_->StopElectionManager(timeout);
 }
 
 void THost::ValidateCliquePermission(const std::string& user, EPermission permission) const
@@ -1432,6 +1518,11 @@ bool THost::IsLeader() const
     return Impl_->IsLeader();
 }
 
+std::optional<NTransactionClient::TTransactionId> THost::GetLeadershipTransactionId() const
+{
+    return Impl_->GetLeadershipTransactionId();
+}
+
 void THost::HandleCrashSignal() const
 {
     return Impl_->HandleCrashSignal();
@@ -1467,6 +1558,11 @@ NApi::NNative::IClientPtr THost::CreateClient(const std::string& user) const
     return Impl_->CreateClient(user);
 }
 
+NApi::NNative::IConnectionPtr THost::GetConnection() const
+{
+    return Impl_->GetConnection();
+}
+
 TFuture<void> THost::GetIdleFuture() const
 {
     return Impl_->GetIdleFuture();
@@ -1477,9 +1573,14 @@ TQueryRegistryPtr THost::GetQueryRegistry() const
     return Impl_->GetQueryRegistry();
 }
 
-TYtConfigPtr THost::GetConfig() const
+const TYtConfigPtr& THost::GetConfig() const
 {
     return Impl_->GetConfig();
+}
+
+TYtConfigPtr THost::GetEffectiveConfig() const
+{
+    return Impl_->GetEffectiveConfig();
 }
 
 EInstanceState THost::GetInstanceState() const
@@ -1522,6 +1623,16 @@ NTableClient::TTableColumnarStatisticsCachePtr THost::GetTableColumnarStatistics
     return Impl_->GetTableColumnarStatisticsCache();
 }
 
+TChunkSpecCachePtr THost::GetChunkSpecCache() const
+{
+    return Impl_->GetChunkSpecCache();
+}
+
+NProfiling::TEventTimer& THost::GetChunkSpecsFetchTimeCounter() const
+{
+    return Impl_->GetChunkSpecsFetchTimeCounter();
+}
+
 THost::~THost() = default;
 
 bool THost::HasUserDefinedSqlObjectStorage() const
@@ -1552,6 +1663,11 @@ void THost::ReloadDictionaryGlobally(const std::string& configPath) const
 TCypressObjectRepositoryPtr THost::GetCypressObjectRepository() const
 {
     return Impl_->GetCypressObjectRepository();
+}
+
+const TBrokerMetadataFetcherPtr& THost::GetBrokerMetadataFetcher() const
+{
+    return Impl_->GetBrokerMetadataFetcher();
 }
 
 TMaterializedViewCoordinatorPtr THost::GetMaterializedViewCoordinator() const

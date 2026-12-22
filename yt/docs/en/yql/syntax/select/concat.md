@@ -61,6 +61,12 @@ All arguments of the functions described above can be declared separately using 
 
 To get the name of the source table from which you originally obtained each row, use T[ablePath()](../../builtins/basic.md#tablepath).
 
+## Early partition pruning {#early-partition-pruning}
+
+The [yt.EarlyPartitionPruning](../pragma/yt.md#early-partition-pruning) pragma enables early partition pruning for `PARTITIONS` and `PARTITION_LIST`. YQL can skip a table when the values of its extra columns rule out a match for the `WHERE` condition. This avoids loading the schema and other metadata needed to read the table.
+
+The pragma is off by default because pruning can change the result schema. See the [limitations](../pragma/yt.md#early-partition-pruning-limitations).
+
 ## Examples
 
 ```yql
@@ -153,16 +159,22 @@ SELECT * FROM some_cluster.PARTITION_LIST($part_list);
 -- SELECT 2 as idx, "2" as idx_str, t2.* WITHOUT idx, idx_str FROM some_cluster.`path/to/table2` AS t2
 ```
 
+In this example, tables with a numeric `event_id` column have paths of the form `//home/daily_logs/<date>/<company>/event_log`. The date format is `YYYY-MM-DD`. The query counts rows for each combination of `company` and `event_id`.
+
 ```yql
--- Let's assume that the //home/daily_log directory has the following structure: //home/daily_logs/<date in YYYY-MM-DD format>/<company name>/event_log
-use some_cluster;
+USE some_cluster;
 
-pragma yt.EarlyPartitionPruning;
+PRAGMA yt.EarlyPartitionPruning;
 
-SELECT company, event_id, count(*) as events_count
+SELECT company, event_id, COUNT(*) AS events_count
 FROM PARTITIONS(`//home/daily_logs`, "${event_date:Date}/${company}/event_log")
--- With yt.EarlyPartitionPruning, YQL will analyze the predicate in WHERE and exclude all tables older than 2025-01-01.
--- Metadata will not be loaded for excluded tables.
-WHERE event_date >= Date("2025-10-01") OR event_id = 123 AND event_date >= Date("2025-01-01")
+WHERE event_date >= Date("2025-10-01")
+    OR (event_id = 123 AND event_date >= Date("2025-01-01"))
 GROUP BY company, event_id;
 ```
+
+YQL checks the date in each partition path.
+
+* Before `2025-01-01`, both sides of `OR` are false. YQL can skip these tables.
+* From January through September 2025, YQL must read the data to check `event_id = 123`.
+* From `2025-10-01` onward, all rows match regardless of `event_id`.

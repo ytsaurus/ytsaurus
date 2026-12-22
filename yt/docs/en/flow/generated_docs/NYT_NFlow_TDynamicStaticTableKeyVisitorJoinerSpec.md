@@ -13,5 +13,8 @@ Budget of attempts for a single source read. A read that exhausts the budget is 
 How long an unsuccessful read marks the source as unavailable.
 While the marker is active, there are no accesses to the source: each read immediately resolves according to `unavailable_source_policy`.
 The first read after the window expires retries the source. ||
+|| `table_reader_config` | **Type**: `NYT::TIntrusivePtr<`[NYT::NTableClient::TTableReaderConfig](./all_yson_structs#NYT_NTableClient_TTableReaderConfig)`>`
+Read configuration passed with every read of the source table. Fields that are not set, or the whole parameter if it is not set, take their default values.
+When the value changes, the next read reopens the source table at the current position with the new configuration. ||
 |#
 

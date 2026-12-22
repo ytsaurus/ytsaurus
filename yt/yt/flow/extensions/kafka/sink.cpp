@@ -3,8 +3,10 @@
 #include "helpers.h"
 #include "kafka_client.h"
 #include "private.h"
+#include "transactional_writer.h"
 
 #include <yt/yt/flow/library/cpp/common/message.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/table_client/helpers.h>
 #include <yt/yt/client/table_client/unversioned_row.h>
@@ -28,7 +30,6 @@
 #include <util/datetime/base.h>
 
 #include <chrono>
-#include <limits>
 
 namespace NYT::NFlow {
 
@@ -52,9 +53,16 @@ i64 DecodeSeqNo(void* userData)
     return static_cast<i64>(reinterpret_cast<intptr_t>(userData));
 }
 
-//! Produces one message, retrying only the transient "local queue full" error (draining delivery
-//! reports between attempts). Any other error is thrown immediately instead of being retried blindly.
-void ProduceMessage(cppkafka::Producer& producer, const cppkafka::MessageBuilder& builder)
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
+i64 TKafkaMessageToWrite::GetByteSize() const
+{
+    return (Key ? std::ssize(*Key) : 0) + (Value ? std::ssize(*Value) : 0) + (MessageId ? std::ssize(*MessageId) : 0);
+}
+
+void ProduceKafkaMessage(cppkafka::Producer& producer, const cppkafka::MessageBuilder& builder)
 {
     for (int retry = 0;; ++retry) {
         try {
@@ -70,7 +78,25 @@ void ProduceMessage(cppkafka::Producer& producer, const cppkafka::MessageBuilder
     }
 }
 
-} // namespace
+cppkafka::MessageBuilder MakeKafkaMessageBuilder(
+    const std::string& topic,
+    const TKafkaMessageToWrite& record,
+    const std::string& messageIdHeader)
+{
+    cppkafka::MessageBuilder builder(topic);
+    if (record.Value) {
+        builder.payload(cppkafka::Buffer(*record.Value));
+    }
+    if (record.Key) {
+        builder.key(cppkafka::Buffer(*record.Key));
+    }
+    if (record.MessageId && !messageIdHeader.empty()) {
+        builder.header(cppkafka::Header<cppkafka::Buffer>(
+            messageIdHeader,
+            cppkafka::Buffer(*record.MessageId)));
+    }
+    return builder;
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -128,38 +154,25 @@ std::vector<int> GroupKafkaRecordRows(const std::vector<i64>& frameSizes, i64 ma
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TFuture<void> TKafkaWriteQueue::Enqueue(TKafkaMessageToWrite&& message)
-{
-    auto seqNo = message.SeqNo;
-    std::vector<TKafkaMessageToWrite> records;
-    records.push_back(std::move(message));
-    return Enqueue(seqNo, std::move(records));
-}
-
-TFuture<void> TKafkaWriteQueue::Enqueue(i64 seqNo, std::vector<TKafkaMessageToWrite> records)
+void TKafkaWriteQueue::Enqueue(std::vector<TKafkaMessageToWrite> records, TOnWritten onWritten)
 {
     YT_VERIFY(!records.empty());
 
-    auto promise = NewPromise<void>();
+    TError error;
     {
         auto guard = Guard(Lock_);
-        if (!FatalError_.IsOK()) {
-            // The writer can no longer make progress; fail fast instead of queueing a promise nothing
-            // will ever resolve.
-            return MakeFuture<void>(FatalError_);
-        }
-        if (NextSeqNoToResolve_ < 0) {
-            NextSeqNoToResolve_ = seqNo;
-        }
-        EmplaceOrCrash(Promises_, seqNo, promise);
-        if (std::ssize(records) > 1) {
-            EmplaceOrCrash(RemainingRecords_, seqNo, std::ssize(records));
-        }
-        for (auto& record : records) {
-            Pending_.push_back(std::move(record));
+        error = FatalError_;
+        if (error.IsOK()) {
+            i64 seqNo = FirstSeqNo_ + std::ssize(Completions_);
+            Completions_.push_back({std::ssize(records), std::move(onWritten)});
+            for (auto& record : records) {
+                record.SeqNo = seqNo;
+                Pending_.push_back(std::move(record));
+            }
+            return;
         }
     }
-    return promise.ToFuture();
+    onWritten(error);
 }
 
 std::deque<TKafkaMessageToWrite> TKafkaWriteQueue::TakePending()
@@ -168,93 +181,55 @@ std::deque<TKafkaMessageToWrite> TKafkaWriteQueue::TakePending()
     return std::exchange(Pending_, {});
 }
 
+std::deque<TKafkaMessageToWrite> TKafkaWriteQueue::TakePending(i64 maxCount, i64 maxByteSize)
+{
+    YT_VERIFY(maxCount > 0);
+    std::deque<TKafkaMessageToWrite> taken;
+    i64 byteSize = 0;
+    auto guard = Guard(Lock_);
+    while (!Pending_.empty() && std::ssize(taken) < maxCount) {
+        auto recordByteSize = Pending_.front().GetByteSize();
+        if (!taken.empty() && byteSize + recordByteSize > maxByteSize) {
+            break;
+        }
+        byteSize += recordByteSize;
+        taken.push_back(std::move(Pending_.front()));
+        Pending_.pop_front();
+    }
+    return taken;
+}
+
 void TKafkaWriteQueue::Complete(i64 seqNo, TError error)
 {
-    std::vector<std::pair<TPromise<void>, TError>> toResolve;
-    std::vector<TPromise<void>> poisoned;
-    TError poison;
+    std::vector<TOnWritten> completed;
     {
         auto guard = Guard(Lock_);
-        if (!FatalError_.IsOK()) {
-            // Every promise has already been failed; ignore late delivery reports instead of
-            // accumulating their results forever.
+        i64 index = seqNo - FirstSeqNo_;
+        if (!FatalError_.IsOK() || index < 0 || index >= std::ssize(Completions_)) {
             return;
         }
         if (error.IsOK()) {
-            // A multi-record seqNo completes only when its last record is acknowledged.
-            if (auto it = RemainingRecords_.find(seqNo); it != RemainingRecords_.end()) {
-                if (--it->second > 0) {
-                    return;
-                }
-                RemainingRecords_.erase(it);
-            }
-            // The first failure is sticky: a later OK report (another record of the split batch)
-            // must not overwrite it, or the base would persist past a record that never reached Kafka.
-            if (!CompletedResults_.emplace(seqNo, TError()).second) {
+            auto& remaining = Completions_[index].RemainingRecords;
+            if (remaining == 0) {
                 return;
             }
-        } else {
-            // The first failed record fails the whole seqNo. An error may overwrite a stored OK
-            // (the replay re-sends), never the other way around.
-            RemainingRecords_.erase(seqNo);
-            CompletedResults_[seqNo] = std::move(error);
-        }
-        if (NextSeqNoToResolve_ < 0) {
-            NextSeqNoToResolve_ = seqNo;
-        }
-        // Resolve the contiguous run of completed seqNos in order; a gap means an earlier write is still
-        // in flight, and later completions must wait for it.
-        while (true) {
-            auto it = CompletedResults_.find(NextSeqNoToResolve_);
-            if (it == CompletedResults_.end()) {
-                break;
-            }
-            auto resolvedSeqNo = it->first;
-            auto result = std::move(it->second);
-            CompletedResults_.erase(it);
-            ++NextSeqNoToResolve_;
 
-            bool failed = !result.IsOK();
-            if (failed) {
-                // Everything after a failed seqNo must fail too, or the sink base would persist a
-                // message id past the failure and deduplicate its replay away (see the class comment).
-                poison = TError("Kafka write failed; failing subsequent writes so the job replay re-sends them")
-                    .With(result);
-            }
-            if (auto promiseIt = Promises_.find(resolvedSeqNo); promiseIt != Promises_.end()) {
-                toResolve.emplace_back(promiseIt->second, std::move(result));
-                Promises_.erase(promiseIt);
-            }
-            if (failed) {
-                break;
+            --remaining;
+            while (!Completions_.empty() && Completions_.front().RemainingRecords == 0) {
+                completed.push_back(std::move(Completions_.front().OnWritten));
+                Completions_.pop_front();
+                ++FirstSeqNo_;
             }
         }
-        if (!poison.IsOK()) {
-            FatalError_ = poison;
-            poisoned.reserve(Promises_.size());
-            for (auto& [pendingSeqNo, promise] : Promises_) {
-                poisoned.push_back(std::move(promise));
-            }
-            Promises_.clear();
-            Pending_.clear();
-            CompletedResults_.clear();
-            RemainingRecords_.clear();
-        }
     }
-    for (auto& [promise, resolvedError] : toResolve) {
-        promise.TrySet(std::move(resolvedError));
-    }
-    for (auto& promise : poisoned) {
-        promise.TrySet(poison);
-    }
-}
 
-void TKafkaWriteQueue::Reject(i64 seqNo, TError error)
-{
-    YT_VERIFY(!error.IsOK());
-    // Complete already has rejection semantics: it anchors an unseen seqNo, stores the error, and
-    // poisons at resolution.
-    Complete(seqNo, std::move(error));
+    if (!error.IsOK()) {
+        Fail(error);
+    }
+
+    for (auto& onWritten : completed) {
+        onWritten(TError());
+    }
 }
 
 TError TKafkaWriteQueue::GetFatalError() const
@@ -265,39 +240,34 @@ TError TKafkaWriteQueue::GetFatalError() const
 
 void TKafkaWriteQueue::Fail(const TError& error)
 {
-    std::vector<TPromise<void>> orphaned;
+    std::deque<TCompletion> failed;
+    std::deque<TKafkaMessageToWrite> pending;
     {
         auto guard = Guard(Lock_);
-        FatalError_ = error;
-        orphaned.reserve(Promises_.size());
-        for (auto& [seqNo, promise] : Promises_) {
-            orphaned.push_back(std::move(promise));
+        if (!FatalError_.IsOK()) {
+            return;
         }
-        Promises_.clear();
-        Pending_.clear();
-        CompletedResults_.clear();
-        RemainingRecords_.clear();
+
+        FatalError_ = error;
+        failed = std::exchange(Completions_, {});
+        pending = std::exchange(Pending_, {});
     }
-    for (auto& promise : orphaned) {
-        promise.TrySet(error);
+
+    for (auto& completion : failed) {
+        completion.OnWritten(error);
     }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TFuture<void> TRetryableKafkaWriter::Write(TMessageToWrite&& message)
+void TRetryableKafkaWriter::WriteMany(std::vector<TMessageToWrite> records, TKafkaWriteQueue::TOnWritten onWritten)
 {
-    return Queue_.Enqueue(std::move(message));
+    Queue_.Enqueue(std::move(records), std::move(onWritten));
 }
 
-TFuture<void> TRetryableKafkaWriter::WriteMany(i64 seqNo, std::vector<TMessageToWrite> records)
+TError TRetryableKafkaWriter::GetFatalError() const
 {
-    return Queue_.Enqueue(seqNo, std::move(records));
-}
-
-void TRetryableKafkaWriter::Reject(i64 seqNo, TError error)
-{
-    Queue_.Reject(seqNo, std::move(error));
+    return Queue_.GetFatalError();
 }
 
 void TRetryableKafkaWriter::Run()
@@ -328,7 +298,7 @@ void TRetryableKafkaWriter::Run()
         Terminated_,
         KafkaHandleCreateBackoff);
     if (!producer) {
-        // Fail every queued and future write so no promise is orphaned when Run() exits early.
+        // Fail queued and future writes when Run() exits early.
         Queue_.Fail(TError("Kafka writer terminated before a producer could be created"));
         return;
     }
@@ -339,24 +309,13 @@ void TRetryableKafkaWriter::Run()
         bool produceFailed = false;
         for (const auto& message : batch) {
             try {
-                cppkafka::MessageBuilder builder(Topic_);
-                if (message.Value) {
-                    builder.payload(cppkafka::Buffer(*message.Value));
-                }
-                if (message.Key) {
-                    builder.key(cppkafka::Buffer(*message.Key));
-                }
-                if (message.MessageId) {
-                    builder.header(cppkafka::Header<cppkafka::Buffer>(
-                        MessageIdHeader_,
-                        cppkafka::Buffer(*message.MessageId)));
-                }
+                auto builder = MakeKafkaMessageBuilder(Topic_, message, MessageIdHeader_);
                 builder.user_data(EncodeSeqNo(message.SeqNo));
 
-                ProduceMessage(*producer, builder);
+                ProduceKafkaMessage(*producer, builder);
             } catch (const std::exception& ex) {
                 // produce() failed for this record; the delivery-report path will never fire for it,
-                // so resolve its promise here instead of dropping the rest of the batch.
+                // so report the failure here.
                 auto error = TError("Failed to produce Kafka message").With(ex);
                 YT_TLOG_ERROR("Offset dropped")
                     .With("SeqNo", message.SeqNo)
@@ -410,6 +369,11 @@ TCommonKafkaSink::TCommonKafkaSink(
 
 TCommonKafkaSink::~TCommonKafkaSink()
 {
+    TerminateWriter();
+}
+
+void TCommonKafkaSink::TerminateWriter()
+{
     if (Writer_) {
         // Terminate joins the writer thread (up to the final flush timeout); never block here — the
         // destructor runs on a fiber scheduler thread. The ref keeps the writer alive.
@@ -447,7 +411,7 @@ std::optional<std::string> GetOptionalColumnValue(const TOutputMessage& message,
 
 } // namespace
 
-TFuture<void> TCommonKafkaSink::Write(const TOutputMessageConstPtr& message, i64 seqNo)
+TKafkaMessageToWrite TCommonKafkaSink::MakeRecord(const TOutputMessageConstPtr& message, bool includeMessageId) const
 {
     auto value = GetOptionalColumnValue(*message, Parameters_->PayloadColumn);
     std::optional<std::string> key;
@@ -457,25 +421,14 @@ TFuture<void> TCommonKafkaSink::Write(const TOutputMessageConstPtr& message, i64
     // The message id is deterministic across replays, so a consumer can use the header to drop the
     // duplicates the at-least-once sink may produce after a restart.
     std::optional<std::string> messageId;
-    if (!Parameters_->MessageIdHeader.empty()) {
+    if (includeMessageId || !Parameters_->MessageIdHeader.empty()) {
         messageId = std::string(message->GetMeta().MessageId.Underlying());
     }
-    return Writer_->Write({
-        .SeqNo = seqNo,
+    return {
         .Key = std::move(key),
         .Value = std::move(value),
         .MessageId = std::move(messageId),
-    });
-}
-
-TFuture<void> TCommonKafkaSink::WriteRecords(i64 seqNo, std::vector<TKafkaMessageToWrite> records)
-{
-    return Writer_->WriteMany(seqNo, std::move(records));
-}
-
-void TCommonKafkaSink::Reject(i64 seqNo, TError error)
-{
-    Writer_->Reject(seqNo, std::move(error));
+    };
 }
 
 const std::string& TCommonKafkaSink::PayloadColumn() const
@@ -483,23 +436,175 @@ const std::string& TCommonKafkaSink::PayloadColumn() const
     return Parameters_->PayloadColumn;
 }
 
+const TKafkaClientPtr& TCommonKafkaSink::GetClient() const
+{
+    return Client_;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TKafkaSinkState::Register(TRegistrar registrar)
+{
+    registrar.Parameter("max_distributed_seq_no", &TThis::MaxDistributedSeqNo)
+        .Default(0);
+    registrar.Parameter("max_distributed_message_id", &TThis::MaxDistributedMessageId)
+        .Default();
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 TKafkaSink::TKafkaSink(
     TSinkContextPtr context,
     TDynamicSinkContextPtr dynamicContext)
-    : TOrderedAsyncSinkBase(std::move(context), std::move(dynamicContext))
-    , TCommonKafkaSink(GetContext(), GetParameters(), GetContext()->StatusProfiler, TOrderedAsyncSinkBase::Logger)
+    : TSinkBase(std::move(context), std::move(dynamicContext))
+    , TCommonKafkaSink(GetContext(), DynamicPointerCast<TCommonKafkaSinkParameters>(GetParametersBase()), GetContext()->StatusProfiler, TSinkBase::Logger)
 { }
 
-void TKafkaSink::DoInit(const std::string& producerId)
+TKafkaSink::~TKafkaSink()
 {
-    InitSession(producerId);
+    DoTerminate();
 }
 
-TFuture<void> TKafkaSink::DoDistribute(const TOutputMessageConstPtr& message, i64 seqNo)
+void TKafkaSink::DoTerminate()
 {
-    return Write(message, seqNo);
+    Terminated_ = true;
+    Pending_.clear();
+    TerminateWriter();
+    if (auto writer = std::exchange(TransactionalWriter_, {})) {
+        GetFinalizerInvoker()->Invoke(BIND([writer = std::move(writer)] {
+            writer->Terminate();
+        }));
+    }
+}
+
+void TKafkaSink::Init(IInitContextPtr initContext)
+{
+    THROW_ERROR_EXCEPTION_UNLESS(GetSpec()->InputStreamIds.size() == 1, "Kafka sink input stream count is invalid: expected 1, actual %v", std::ssize(GetSpec()->InputStreamIds));
+
+    initContext->InitClient(State_, "v0");
+    if (State_->ProducerId.empty()) {
+        State_->ProducerId = ToString(TGuid::Create());
+    }
+    LastMessageId_ = AcknowledgedMessageId_ = ReleaseMessageId_ = State_->MaxPersistedMessageId;
+    InitWriter(std::move(initContext));
+}
+
+void TKafkaSink::InitWriter(IInitContextPtr initContext)
+{
+    initContext->InitClient(TransactionalState_, "kafka_v0");
+    const auto& parameters = GetParameters();
+    if (parameters->DeliveryGuarantee == EKafkaDeliveryGuarantee::AtLeastOnce) {
+        TransactionalState_.Clear();
+        InitSession(State_->ProducerId);
+        return;
+    }
+
+    TransactionalWriter_ = New<TTransactionalKafkaWriter>(
+        GetClient(),
+        TTransactionalKafkaWriterOptions{
+            .Topic = parameters->Topic,
+            .TransactionalId = parameters->TransactionalIdPrefix + State_->ProducerId,
+            .MessageIdHeader = parameters->MessageIdHeader,
+            .TransactionTimeout = parameters->TransactionTimeout,
+            .MaxTransactionRecordCount = parameters->MaxTransactionRecordCount,
+            .MaxTransactionByteSize = parameters->MaxTransactionByteSize,
+            .AllowMissingProgressMarker = GetDynamicParameters()->AllowMissingProgressMarker,
+        },
+        TKafkaTransactionalRecovery{
+            .MaxPersistedMessageId = AcknowledgedMessageId_,
+            .MaxDistributedMessageId = TransactionalState_->MaxDistributedMessageId,
+            .MaxPersistedSeqNo = State_->MaxPersistedSeqNo,
+            .MaxDistributedSeqNo = TransactionalState_->MaxDistributedSeqNo,
+        },
+        Logger,
+        GetContext()->StatusProfiler->WithPrefix("/session"));
+    TransactionalWriter_->Start();
+}
+
+void TKafkaSink::ThrowIfFailed() const
+{
+    THROW_ERROR_EXCEPTION_IF(Terminated_, "Kafka sink terminated");
+
+    Error_.ThrowOnError();
+    (TransactionalWriter_ ? TransactionalWriter_->GetFatalError() : Writer_->GetFatalError())
+        .ThrowOnError();
+}
+
+void TKafkaSink::Distribute(const TOutputMessageConstPtr& message, TOnDistributedCallback onDistributed)
+{
+    YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(GetContext()->SerializedInvoker);
+    ThrowIfFailed();
+
+    YT_TLOG_DEBUG("MessageLifeCycle.Sink: message was registered")
+        .With("MessageId", message->MessageId)
+        .With("StreamId", message->StreamId)
+        .With("SystemTimestamp", message->SystemTimestamp)
+        .With("EventTimestamp", message->EventTimestamp)
+        .With("ByteSize", message->ByteSize);
+
+    if (message->MessageId <= State_->MaxPersistedMessageId) {
+        onDistributed();
+        return;
+    }
+
+    THROW_ERROR_EXCEPTION_UNLESS(message->MessageId > LastMessageId_, "Kafka sink message IDs must strictly increase: expected greater than %v, actual %v", LastMessageId_, message->MessageId);
+
+    LastMessageId_ = message->MessageId;
+    Pending_.push_back({message, std::move(onDistributed)});
+}
+
+void TKafkaSink::Sync(NApi::IDynamicTableTransactionPtr /*transaction*/)
+{
+    YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(GetContext()->SerializedInvoker);
+    ThrowIfFailed();
+    State_->MaxPersistedMessageId = AcknowledgedMessageId_;
+    if (!TransactionalWriter_) {
+        ReleaseMessageId_ = LastMessageId_;
+    } else if (TransactionalWriter_->GetStarted().IsSetOK()) {
+        // Startup establishes the marker; only a successful checkpoint may then release this bound.
+        ReleaseMessageId_ = std::max(TransactionalState_->MaxDistributedMessageId.value_or(TMessageId()), LastMessageId_);
+        TransactionalState_->MaxDistributedMessageId = ReleaseMessageId_;
+        TransactionalState_->MaxDistributedSeqNo = 0;
+    }
+}
+
+void TKafkaSink::Commit()
+{
+    YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(GetContext()->SerializedInvoker);
+    ThrowIfFailed();
+    try {
+        std::deque<TPendingMessage> pending;
+        std::vector<TKafkaMessageToWrite> records;
+        while (!Pending_.empty() && Pending_.front().Message->MessageId <= ReleaseMessageId_) {
+            auto& item = Pending_.front();
+            records.push_back(MakeRecord(item.Message, /*includeMessageId*/ TransactionalWriter_ != nullptr));
+            pending.push_back(std::move(item));
+            Pending_.pop_front();
+        }
+
+        if (pending.empty()) {
+            return;
+        }
+
+        auto onWritten = BIND([weakThis = MakeWeak(this), pending = std::move(pending)] (const TError& error) mutable {
+            if (auto sink = weakThis.Lock(); sink && !sink->Terminated_ && error.IsOK()) {
+                sink->AcknowledgedMessageId_ = pending.back().Message->MessageId;
+                for (auto& item : pending) {
+                    sink->ObserveEventLag(item.Message->StreamId, item.Message->EventTimestamp);
+                    item.OnDistributed();
+                }
+            }
+        }).Via(GetContext()->SerializedInvoker);
+
+        if (TransactionalWriter_) {
+            TransactionalWriter_->WriteMany(std::move(records), std::move(onWritten));
+        } else {
+            Writer_->WriteMany(std::move(records), std::move(onWritten));
+        }
+    } catch (const std::exception& ex) {
+        Error_ = TError("Failed to dispatch Kafka message").With(ex);
+        Error_.ThrowOnError();
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -520,14 +625,22 @@ void TAtLeastOnceKafkaSink::DoDistribute(
     NApi::IDynamicTableTransactionPtr /*transaction*/,
     const std::deque<TOutputMessageConstPtr>& messages)
 {
-    std::vector<TFuture<void>> futures;
-    futures.reserve(messages.size());
+    if (messages.empty()) {
+        return;
+    }
+
+    std::vector<TKafkaMessageToWrite> records;
+    records.reserve(messages.size());
     for (const auto& message : messages) {
-        futures.push_back(Write(message, ++SeqNo_));
+        records.push_back(MakeRecord(message));
     }
-    for (auto& future : futures) {
-        WaitFor(future).ThrowOnError();
-    }
+
+    auto promise = NewPromise<void>();
+    Writer_->WriteMany(std::move(records), BIND([promise] (const TError& error) {
+        promise.Set(error);
+    }));
+    WaitFor(promise.ToFuture())
+        .ThrowOnError();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

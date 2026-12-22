@@ -5,9 +5,10 @@ LICENSE(
     BSD-3-Clause
 )
 
-VERSION(v1.43.0)
+VERSION(v1.47.0)
 
 SRCS(
+    gen.go
     reuse_slice.go
 )
 
@@ -15,6 +16,8 @@ END()
 
 RECURSE(
     aggregate
+    attrnorm
+    finish
     observ
     reservoir
     x

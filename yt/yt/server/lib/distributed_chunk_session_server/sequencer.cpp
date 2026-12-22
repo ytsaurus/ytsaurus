@@ -11,7 +11,7 @@
 
 #include <yt/yt/core/concurrency/serialized_invoker.h>
 
-#include <library/cpp/yt/threading/spin_lock.h>
+#include <library/cpp/yt/system/spin_lock.h>
 
 #include <util/generic/hash.h>
 
@@ -203,8 +203,8 @@ public:
 
         // NB: A nonzero PendingSubmissionCount_ blocks TryClaimWriterClose, so
         // Writer_->Close() cannot be enqueued ahead of this submission and reject it;
-        // WriteRecord is noexcept, so the count cannot leak.
-        auto result = Writer_->WriteRecord(std::move(record))
+        // WriteReplicated is noexcept, so the count cannot leak.
+        auto result = Writer_->WriteReplicated(std::move(record))
             .Apply(BIND_NO_PROPAGATE(
                 &TDistributedChunkSessionSequencer::OnWriteFinished,
                 MakeStrong(this),
@@ -270,7 +270,7 @@ private:
     const TPromise<void> AllWritesFinishedPromise_ = NewPromise<void>();
     const TLogger Logger;
 
-    mutable YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, StateLock_);
+    mutable YT_DECLARE_SPIN_LOCK(TSpinLock, StateLock_);
     TDistributedChunkSessionProgress Progress_;
     //! Progress every accepted record would add up to, checked before submission.
     TDistributedChunkSessionProgress AcceptedProgress_;

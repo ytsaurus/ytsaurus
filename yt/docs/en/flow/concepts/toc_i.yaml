@@ -17,10 +17,16 @@ items:
     href: timers.md
   - name: Key Visitor Streams
     href: key_visitor.md
+  - name: State retention
+    href: state-retention.md
   - name: Processing guarantees
     href: guarantees.md
+  - name: Saving failed messages
+    href: failed-messages.md
   - name: Message ordering
     href: ordering.md
+  - name: Autoscaler
+    href: autoscaler.md
   - name: Lineage
     href: lineage.md
   - name: Companion

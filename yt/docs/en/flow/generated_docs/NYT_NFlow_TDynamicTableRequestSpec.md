@@ -14,5 +14,8 @@ Source: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/librar
 || `select_max_limit` | **Type**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
 **Default value**: `10K`
  ||
+|| `select_max_data_weight` | **Type**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
+**Default value**: `128M`
+Maximum total size in bytes per request for compact output messages (the `data` column) or frontier states (the `state` column). The table must have a nullable `data_size` column that stores the size of each value after compression. If `data_size` is `null` in an older row, Flow uses the maximum string length. Keys, `processed_mask` and other columns are excluded, so the response may exceed the limit. If a single row exceeds the limit, Flow reads it in a separate request. The `select_max_limit` setting caps the row count for both size queries and data reads. ||
 |#
 

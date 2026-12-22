@@ -2,6 +2,9 @@
 
 #include <yt/yt/server/master/cell_master/serialize.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
+
 namespace NYT::NNodeTrackerServer {
 
 using namespace NYTree;
@@ -23,21 +26,15 @@ TYPath TDataCenter::GetObjectPath() const
     return Format("//sys/data_centers/%v", NYPath::ToYPathLiteral(GetName()));
 }
 
-void TDataCenter::Save(NCellMaster::TSaveContext& context) const
+void TDataCenter::RegisterMetadata(auto&& registrar)
 {
-    TObject::Save(context);
+    registrar.template BaseType<TObject>();
 
-    using NYT::Save;
-    Save(context, Name_);
+    PHOENIX_REGISTER_FIELD(1, Name_);
 }
 
-void TDataCenter::Load(NCellMaster::TLoadContext& context)
-{
-    TObject::Load(context);
-
-    using NYT::Load;
-    Load(context, Name_);
-}
+PHOENIX_DEFINE_TYPE(TDataCenter);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TDataCenter);
 
 ////////////////////////////////////////////////////////////////////////////////
 

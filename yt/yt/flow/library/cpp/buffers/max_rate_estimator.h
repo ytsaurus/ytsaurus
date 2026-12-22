@@ -9,14 +9,9 @@ namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! Windowed-max rate estimator over a monotonic cumulative counter, in the
-//! style of TCP BBR (Bottleneck Bandwidth and Round-trip propagation time).
-//! The window is split into #BucketCount buckets of |bucketDuration| each; the
-//! estimate is the maximum per-bucket rate. Unlike an EMA, it does not decay
-//! during idle gaps or between bursts shorter than the window, so a bursty
-//! consumer (drain happens once per epoch) is estimated by its peak drain rate.
-//! |bucketDuration| is supplied by the caller on every update, so the window
-//! adapts to the consumer's measured cycle instead of a wall-clock constant.
+//! Finite recent drain measurements over a monotonic cumulative counter:
+//! bucket maximum, clean byte/time mean, and a peak observed at a finer cadence.
+//! Zero buckets expire old evidence; unfilled history contributes no samples.
 class TMaxRateEstimator
 {
 public:
@@ -25,18 +20,52 @@ public:
     //! Changing the count drops the collected buckets: the estimate restarts.
     void SetBucketCount(size_t count);
 
+    //! Marks eligibility for the observed interval, including non-closing ticks.
     //! |cumulative| must be monotonically non-decreasing.
-    void Update(double cumulative, TInstant now, TDuration bucketDuration);
+    void Update(
+        double cumulative,
+        TInstant now,
+        TDuration bucketDuration,
+        bool clean = true,
+        bool ownLimitReached = false,
+        TDuration observationDuration = TDuration::Zero(),
+        bool ownGrant = true);
 
     std::optional<double> GetMaxRate() const;
+    std::optional<double> GetMeanRate() const;
+    std::optional<double> GetMaxObservedRate() const;
+    //! Excludes intervals containing pool-cut or below-floor grants.
+    std::optional<double> GetMaxOwnGrantRate(bool includeObservations) const;
+    double GetMaxDelta() const;
+    bool HasRecentOwnLimitReached() const;
+    i64 GetFilledBucketCount() const;
 
 private:
-    std::vector<double> BucketRates_ = std::vector<double>(DefaultBucketCount);
+    struct TBucket
+    {
+        double Delta = 0;
+        double Seconds = 0;
+        bool Clean = true;
+        bool OwnLimitReached = false;
+        std::optional<double> ObservedPeak;
+        bool OwnGrant = true;
+        std::optional<double> OwnGrantObservedPeak;
+    };
+
+    std::vector<TBucket> Buckets_ = std::vector<TBucket>(DefaultBucketCount);
     size_t FilledBuckets_ = 0;
     size_t NextIndex_ = 0;
 
     std::optional<TInstant> BucketStart_;
     double BucketStartCumulative_ = 0;
+    bool BucketClean_ = true;
+    bool BucketOwnLimitReached_ = false;
+    bool BucketOwnGrant_ = true;
+    std::optional<TInstant> ObservationStart_;
+    double ObservationStartCumulative_ = 0;
+    std::optional<double> BucketObservedPeak_;
+    bool ObservationOwnGrant_ = true;
+    std::optional<double> BucketOwnGrantObservedPeak_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -1,5 +1,5 @@
 from collections import defaultdict
-from .test_lookup import TestLookupCache
+from . import test_lookup
 
 from yt_env_setup import find_ut_file, skip_if_rpc_driver_backend
 
@@ -11,7 +11,8 @@ from yt_commands import (
     alter_table, authors, create_dynamic_table, explain_query, wait, create, ls, get, set, move, create_user, make_ace,
     insert_rows, raises_yt_error, remount_table, select_rows, delete_rows, sorted_dicts, generate_timestamp, generate_uuid,
     write_local_file, reshard_table, sync_create_cells, sync_mount_table, sync_unmount_table, sync_flush_table,
-    WaitFailed, create_table_replica, sync_enable_table_replica)
+    WaitFailed, create_table_replica, sync_enable_table_replica, update_nodes_dynamic_config,
+    mount_table, freeze_table, unfreeze_table, wait_for_tablet_state)
 
 
 from yt_type_helpers import (
@@ -84,8 +85,12 @@ class TestQuery(DynamicTablesBase):
 
         sync_mount_table(path)
 
-        for i in range(chunks):
-            data = [{"a": (i * stripe + j), "b": (i * stripe + j) * 10} for j in range(1, 1 + stripe)]
+        data = [
+            {"a": (i * stripe + j), "b": (i * stripe + j) * 10}
+            for i in range(chunks)
+            for j in range(1, 1 + stripe)
+        ]
+        if data:
             insert_rows(path, data)
 
     def _create_table(self, path, schema, data, optimize_for="lookup"):
@@ -1234,8 +1239,7 @@ class TestQuery(DynamicTablesBase):
 
     @authors("lukyan")
     def test_udf_custom_path(self):
-        registry_path = "//home/udfs"
-        create("map_node", "//home")
+        registry_path = "//tmp/custom_udfs"
         create("map_node", registry_path)
 
         abs_path = os.path.join(registry_path, "abs_udf")
@@ -2071,6 +2075,68 @@ class TestQuery(DynamicTablesBase):
             select_rows("a from [//tmp/t] where b != 0 limit 3", use_canonical_null_relations=True),
             [{"a": 1}])
 
+    @authors("sabdenovch")
+    def test_union_all(self):
+        sync_create_cells(1)
+
+        self._create_table(
+            "//tmp/t1",
+            [
+                {"name": "o", "type": "int64", "sort_order": "ascending"},
+                {"name": "x", "type": "string"},
+                {"name": "y", "type": "int64"},
+            ],
+            [
+                {"o": 1, "x": "alpha", "y": 100},
+                {"o": 2, "x": "beta",  "y": 200},
+                {"o": 3, "x": "gamma", "y": 300},
+            ])
+
+        self._create_table(
+            "//tmp/t2",
+            [
+                {"name": "r", "type": "int64", "sort_order": "ascending"},
+                {"name": "b", "type": "string"},
+                {"name": "a", "type": "int64"},
+            ],
+            [
+                {"r": 1, "b": "delta",   "a": 400},
+                {"r": 2, "b": "epsilon", "a": 500},
+            ])
+
+        # Both subqueries project to (name string, value int64) — schemas match.
+        expected = [
+            {"name": "alpha", "value": 100},
+            {"name": "beta",  "value": 200},
+            {"name": "gamma", "value": 300},
+            {"name": "delta",   "value": 400},
+            {"name": "epsilon", "value": 500},
+        ]
+        actual = select_rows(
+            "name, value from ("
+            "  select x as name, y as value from [//tmp/t1] order by o desc limit 100"
+            "  union all"
+            "  select b as name, a as value from [//tmp/t2]"
+            ")")
+        assert_items_equal(actual, expected)
+
+        with raises_yt_error("UNION ALL subqueries name column"):
+            select_rows(
+                "v from ("
+                "  select x as v from [//tmp/t1]"
+                "  union all"
+                "  select a as w from [//tmp/t2]"
+                ")")
+
+        with raises_yt_error("UNION ALL subqueries have incompatible types"):
+            select_rows(
+                "v from ("
+                "  select x as v from [//tmp/t1]"
+                "  union all"
+                "  select a as v from [//tmp/t2]"
+                ")",
+            )
+
     @authors("lukyan")
     def test_read_without_merge_agg(self):
         sync_create_cells(1)
@@ -2099,6 +2165,8 @@ class TestQuery(DynamicTablesBase):
                 "single_column_group_by_default": False,
             })
 
+        set("//tmp/t/@mount_config/row_merger_type", "new")
+
         sync_mount_table("//tmp/t")
 
         insert_rows(
@@ -2109,6 +2177,8 @@ class TestQuery(DynamicTablesBase):
             ],
             update=True,
         )
+
+        sync_flush_table("//tmp/t")
 
         insert_rows(
             "//tmp/t",
@@ -2121,29 +2191,35 @@ class TestQuery(DynamicTablesBase):
         )
 
         def test_query(query):
-            res1 = select_rows(query, merge_versioned_rows=False)
-            res2 = select_rows(query, merge_versioned_rows=True)
+            res1 = select_rows(query, merge_versioned_rows=False, expression_builder_version=2)
+            res2 = select_rows(query, merge_versioned_rows=True, expression_builder_version=2)
             assert_items_equal(res1, res2)
 
-        test_query(
-            "k1, nk1_, sum(v1) as sv1, sum(v2) as sv2, sum(nv1_) as snv1, sum(nv2_) as snv2 "
-            "from [//tmp/t] array join nk1 as nk1_, nv1 as nv1_, nv2 as nv2_ "
-            "group by k1, nk1_")
+        is_first_nested = "nk1_ = try_get_int64(nk1, \"/0\") and nk2_ = try_get_int64(nk2, \"/0\")"
 
-        test_query(
-            "k2, nk1_, sum(v1) as sv1, sum(v2) as sv2, sum(nv1_) as snv1, sum(nv2_) as snv2 "
-            "from [//tmp/t] array join nk1 as nk1_, nv1 as nv1_, nv2 as nv2_ "
-            "group by k2, nk1_")
+        def make_query(gk, ngk):
+            base_query = (
+                "SELECT {}, {}_, "
+                "sum(if({}, v1, 0)) as sv1, "
+                "sum(if({}, v2, 0)) as sv2, "
+                "sum(nv1_) as snv1, sum(nv2_) as snv2 "
+                "FROM [//tmp/t] ARRAY JOIN nk1 as nk1_, nk2 as nk2_, nv1 as nv1_, nv2 as nv2_ "
+                "GROUP BY {}, {}_").format(gk, ngk, is_first_nested, is_first_nested, gk, ngk)
 
-        test_query(
-            "k1, nk2_, sum(v1) as sv1, sum(v2) as sv2, sum(nv1_) as snv1, sum(nv2_) as snv2 "
-            "from [//tmp/t] array join nk2 as nk2_, nv1 as nv1_, nv2 as nv2_ "
-            "group by k1, nk2_")
+            inner_query = (
+                "SELECT {}, sum(snv1__) as snv1_, sum(snv2__) as snv2_ "
+                "FROM (array_agg({}_, true) as {}, array_agg(snv1, true) as snv1__, array_agg(snv2, true) as snv2__) "
+                "GROUP BY {}").format(ngk, ngk, ngk, ngk)
 
-        test_query(
-            "k2, nk2_, sum(v1) as sv1, sum(v2) as sv2, sum(nv1_) as snv1, sum(nv2_) as snv2 "
-            "from [//tmp/t] array join nk2 as nk2_, nv1 as nv1_, nv2 as nv2_ "
-            "group by k2, nk2_")
+            return (
+                "{}, sum(sv1) as sv1_, sum(sv2) as sv2_, ({}) as x "
+                "FROM ({}) "
+                "GROUP BY {}").format(gk, inner_query, base_query, gk)
+
+        test_query(make_query("k1", "nk1"))
+        test_query(make_query("k2", "nk1"))
+        test_query(make_query("k1", "nk2"))
+        test_query(make_query("k2", "nk2"))
 
     @authors("sabdenovch")
     def test_array_join(self):
@@ -3093,6 +3169,286 @@ class TestQuery(DynamicTablesBase):
         )
         assert expected == actual
 
+    @authors("dgolear")
+    def test_hierarchical_join_orm_satellite_tables(self):
+        sync_create_cells(1)
+
+        object_key_schema = [
+            {
+                "name": "hash",
+                "type": "uint64",
+                "expression": "farm_hash([meta.publisher_id])",
+                "sort_order": "ascending",
+            },
+            {"name": "meta.publisher_id", "type": "int64", "sort_order": "ascending"},
+            {"name": "meta.id", "type": "int64", "sort_order": "ascending"},
+            {"name": "meta.id2", "type": "int64", "sort_order": "ascending"},
+        ]
+        satellite_schema = object_key_schema + [
+            {"name": "attribute_id", "type": "int64", "sort_order": "ascending"},
+            {"name": "map_key", "type": "string", "sort_order": "ascending"},
+            {"name": "value", "type": "uint64"},
+        ]
+
+        book_keys = [(1, 10, 100), (1, 11, 100), (2, 10, 100), (2, 10, 101)]
+        self._create_table(
+            "//tmp/books",
+            object_key_schema + [{"name": "spec.year", "type": "int64"}],
+            [
+                {"meta.publisher_id": p, "meta.id": i, "meta.id2": i2, "spec.year": 2000 + n}
+                for n, (p, i, i2) in enumerate(book_keys)
+            ],
+        )
+
+        warehouse_attribute_id = 0
+        other_attribute_id = 1
+        orphan_key = (2, 10, 102)
+        warehouse = {
+            (1, 10, 100): {"north": 10, "south": 20, "east": 30},
+            (2, 10, 100): {"west": 5},
+            orphan_key: {"north": 1},
+        }
+        other = {
+            (1, 10, 100): {"north": 999},
+            (2, 10, 101): {"lost": 7},
+        }
+        capacity = {
+            (1, 11, 100): {"a": 1, "b": 2},
+            (2, 10, 100): {"c": 3},
+        }
+
+        def satellite_rows(maps_by_attribute_id):
+            return [
+                {
+                    "meta.publisher_id": p,
+                    "meta.id": i,
+                    "meta.id2": i2,
+                    "attribute_id": attribute_id,
+                    "map_key": map_key,
+                    "value": yson.YsonUint64(value),
+                }
+                for attribute_id, maps in maps_by_attribute_id.items()
+                for (p, i, i2), entries in maps.items()
+                for map_key, value in entries.items()
+            ]
+
+        self._create_table(
+            "//tmp/books_warehouse",
+            satellite_schema,
+            satellite_rows({warehouse_attribute_id: warehouse, other_attribute_id: other}),
+        )
+        self._create_table(
+            "//tmp/books_capacity",
+            satellite_schema,
+            satellite_rows({0: capacity}),
+        )
+
+        def expected_map(maps, key):
+            return [{"s.map_key": k, "s.value": v} for k, v in sorted(maps.get(key, {}).items())]
+
+        expected = [
+            {
+                "publisher_id": p,
+                "id": i,
+                "id2": i2,
+                "warehouse": expected_map(warehouse, (p, i, i2)),
+                "other": expected_map(other, (p, i, i2)),
+                "capacity": expected_map(capacity, (p, i, i2)),
+            }
+            for p, i, i2 in sorted(book_keys)
+        ]
+
+        def satellite_subquery(name, table, attribute_id):
+            return f"""
+                (select s.map_key, s.value
+                    from (cast(make_list(b.`meta.id`) as `List<Int64>`) as {name}_id)
+                    join `{table}` as s
+                        on (b.`meta.publisher_id`, {name}_id, b.`meta.id2`, {attribute_id}) =
+                            (s.`meta.publisher_id`, s.`meta.id`, s.`meta.id2`, s.attribute_id)
+                ) as {name}
+            """
+
+        actual = select_rows(
+            f"""
+            b.`meta.publisher_id` as publisher_id,
+            b.`meta.id` as id,
+            b.`meta.id2` as id2,
+            {satellite_subquery("warehouse", "//tmp/books_warehouse", warehouse_attribute_id)},
+            {satellite_subquery("other", "//tmp/books_warehouse", other_attribute_id)},
+            {satellite_subquery("capacity", "//tmp/books_capacity", 0)}
+            from `//tmp/books` as b
+            """,
+            expression_builder_version=2,
+            syntax_version=2,
+        )
+
+        for row in actual:
+            for column in ("warehouse", "other", "capacity"):
+                row[column] = sorted(row[column], key=lambda entry: entry["s.map_key"])
+        actual.sort(key=lambda row: (row["publisher_id"], row["id"], row["id2"]))
+        assert expected == actual
+
+    @authors("dgolear")
+    @pytest.mark.parametrize("with_parent_table", [False, True])
+    def test_hierarchical_join_orm_repeated_view(self, with_parent_table):
+        sync_create_cells(1)
+
+        self._create_table(
+            "//tmp/authors",
+            [
+                {"name": "meta.id", "type": "utf8", "sort_order": "ascending"},
+                {"name": "spec.name", "type": "utf8"},
+            ],
+            [
+                {"meta.id": "a", "spec.name": "Alice"},
+                {"meta.id": "b", "spec.name": "Bob"},
+                {"meta.id": "c", "spec.name": "Carol"},
+            ],
+        )
+        self._create_table(
+            "//tmp/editions",
+            [
+                {"name": "meta.id", "type": "int64", "sort_order": "ascending"},
+                {"name": "meta.id2", "type": "int64", "sort_order": "ascending"},
+                {"name": "spec.name", "type": "utf8"},
+            ],
+            [
+                {"meta.id": 1, "meta.id2": 10, "spec.name": "E1"},
+                {"meta.id": 1, "meta.id2": 11, "spec.name": "E1b"},
+                {"meta.id": 2, "meta.id2": 20, "spec.name": "E2"},
+            ],
+        )
+        self._create_table(
+            "//tmp/books",
+            [
+                {
+                    "name": "hash",
+                    "type": "uint64",
+                    "expression": "farm_hash([meta.publisher_id])",
+                    "sort_order": "ascending",
+                },
+                {"name": "meta.publisher_id", "type": "int64", "sort_order": "ascending"},
+                {"name": "meta.id", "type": "int64", "sort_order": "ascending"},
+                {"name": "meta.id2", "type": "int64", "sort_order": "ascending"},
+                {"name": "spec.author_ids", "type": "any"},
+                {"name": "status.related_books_ids", "type": "any"},
+                {"name": "status.related_books_id2s", "type": "any"},
+            ],
+            [
+                {
+                    "meta.publisher_id": 100,
+                    "meta.id": 1,
+                    "meta.id2": 10,
+                    "spec.author_ids": ["c", "a", "c", "missing"],
+                    "status.related_books_ids": [2, 1, 1],
+                    "status.related_books_id2s": [20, 10, 12],
+                },
+                {
+                    "meta.publisher_id": 100,
+                    "meta.id": 1,
+                    "meta.id2": 20,
+                    "spec.author_ids": [],
+                    "status.related_books_ids": [],
+                    "status.related_books_id2s": [],
+                },
+                {
+                    "meta.publisher_id": 200,
+                    "meta.id": 3,
+                    "meta.id2": 10,
+                    "spec.author_ids": ["b"],
+                    "status.related_books_ids": [1],
+                    "status.related_books_id2s": [11],
+                },
+            ],
+        )
+
+        book_source = "`//tmp/books` as b"
+        if with_parent_table:
+            self._create_table(
+                "//tmp/books_to_publishers",
+                [
+                    {
+                        "name": "hash",
+                        "type": "uint64",
+                        "expression": "farm_hash([meta.id], [meta.id2])",
+                        "sort_order": "ascending",
+                    },
+                    {"name": "meta.id", "type": "int64", "sort_order": "ascending"},
+                    {"name": "meta.id2", "type": "int64", "sort_order": "ascending"},
+                    {"name": "meta.publisher_id", "type": "int64"},
+                ],
+                [
+                    {"meta.id": 1, "meta.id2": 10, "meta.publisher_id": 100},
+                    {"meta.id": 1, "meta.id2": 20, "meta.publisher_id": 100},
+                    {"meta.id": 3, "meta.id2": 10, "meta.publisher_id": 200},
+                ],
+            )
+            book_source = """
+                `//tmp/books_to_publishers` as p
+                join `//tmp/books` as b
+                    on (p.`meta.publisher_id`, p.`meta.id`, p.`meta.id2`) =
+                        (b.`meta.publisher_id`, b.`meta.id`, b.`meta.id2`)
+            """
+
+        actual = select_rows(
+            f"""
+            b.`meta.id` as id,
+            b.`meta.id2` as id2,
+            b.`meta.publisher_id` as publisher_id,
+            (select a.`spec.name` as author_name
+                from (cast(b.`spec.author_ids` as `List<String>`) as author_id)
+                join `//tmp/authors` as a on author_id = a.`meta.id`
+            ) as authors,
+            (select left_author_id, la.`spec.name` as left_author_name
+                from (cast(b.`spec.author_ids` as `List<String>`) as left_author_id)
+                left join `//tmp/authors` as la on left_author_id = la.`meta.id`
+            ) as authors_with_missing,
+            (select e.`spec.name` as edition_name
+                from (
+                    cast(b.`status.related_books_ids` as `List<Int64>`) as related_id,
+                    cast(b.`status.related_books_id2s` as `List<Int64>`) as related_id2)
+                join `//tmp/editions` as e on (related_id, related_id2) = (e.`meta.id`, e.`meta.id2`)
+            ) as related_books
+            from {book_source}
+            order by id, id2
+            limit 100
+            """,
+            expression_builder_version=2,
+            syntax_version=2,
+        )
+
+        assert actual == [
+            {
+                "id": 1,
+                "id2": 10,
+                "publisher_id": 100,
+                "authors": [{"author_name": "Carol"}, {"author_name": "Alice"}, {"author_name": "Carol"}],
+                "authors_with_missing": [
+                    {"left_author_id": "c", "left_author_name": "Carol"},
+                    {"left_author_id": "a", "left_author_name": "Alice"},
+                    {"left_author_id": "c", "left_author_name": "Carol"},
+                    {"left_author_id": "missing", "left_author_name": None},
+                ],
+                "related_books": [{"edition_name": "E2"}, {"edition_name": "E1"}],
+            },
+            {
+                "id": 1,
+                "id2": 20,
+                "publisher_id": 100,
+                "authors": [],
+                "authors_with_missing": [],
+                "related_books": [],
+            },
+            {
+                "id": 3,
+                "id2": 10,
+                "publisher_id": 200,
+                "authors": [{"author_name": "Bob"}],
+                "authors_with_missing": [{"left_author_id": "b", "left_author_name": "Bob"}],
+                "related_books": [{"edition_name": "E1b"}],
+            },
+        ]
+
     @authors("deep")
     def test_scan_order_in_statistics(self):
         sync_create_cells(1)
@@ -3125,15 +3481,248 @@ class TestQuery(DynamicTablesBase):
 
 class TestQueryRpcProxy(TestQuery):
     ENABLE_MULTIDAEMON = True
+    NUM_TEST_PARTITIONS = 3
     DRIVER_BACKEND = "rpc"
     ENABLE_RPC_PROXY = True
 
+    @authors("dtorilov")
+    def test_hierarchical_join_composite_key_top_distinct_values(self):
+        sync_create_cells(1)
+
+        self._create_table(
+            "//tmp/t",
+            [
+                {"name": "hash", "type": "uint64", "sort_order": "ascending",
+                 "expression": "farm_hash([meta.group_id])"},
+                {"name": "meta.group_id", "type": "uint64", "sort_order": "ascending"},
+                {"name": "meta.id", "type": "uint64", "sort_order": "ascending"},
+                {"name": "dummy", "type": "int64"},
+            ],
+            [{"meta.group_id": 1, "meta.id": key_id} for key_id in (10, 20, 30)],
+        )
+        foreign_rows = [
+            {"group_id": 1, "source_id": 10, "value_id": value_id}
+            for value_id in range(1, 103)
+        ] + [
+            {"group_id": 1, "source_id": 20, "value_id": 200},
+            {"group_id": 1, "source_id": 20, "value_id": 201},
+            {"group_id": 2, "source_id": 10, "value_id": 0},
+        ]
+        self._create_table(
+            "//tmp/foreign",
+            [
+                {"name": "hash", "type": "uint64", "sort_order": "ascending",
+                 "expression": "farm_hash([group_id])"},
+                {"name": "group_id", "type": "uint64", "sort_order": "ascending"},
+                {"name": "source_id", "type": "uint64", "sort_order": "ascending"},
+                {"name": "value_id", "type": "uint64", "sort_order": "ascending"},
+                {"name": "dummy", "type": "int64"},
+            ],
+            foreign_rows,
+        )
+
+        query = """
+        SELECT
+            t.`meta.id` AS key_id,
+            (
+                SELECT value_id
+                FROM (
+                    CAST(make_list(t.`meta.group_id`) AS `List<Uint64>`) AS group_id,
+                    CAST(make_list(t.`meta.id`) AS `List<Uint64>`) AS join_key
+                )
+                JOIN `//tmp/foreign` AS f
+                    ON (group_id, join_key) =
+                       (f.group_id, f.source_id)
+                GROUP BY f.value_id AS value_id
+                ORDER BY value_id ASC
+                LIMIT 100
+            ) AS value_ids
+        FROM `//tmp/t` AS t
+        """
+        # COMPAT(dtorilov): Remove after 26.2.
+        with self.RpcProxyDynamicConfig("/query_engine_config/enable_scalar_subquery_order_by_and_limit", True):
+            actual = select_rows(query, expression_builder_version=2, syntax_version=2)
+
+        expected = [
+            {"key_id": 10, "value_ids": [{"value_id": value_id} for value_id in range(1, 101)]},
+            {"key_id": 20, "value_ids": [{"value_id": 200}, {"value_id": 201}]},
+            {"key_id": 30, "value_ids": []},
+        ]
+        assert sorted(actual, key=lambda row: row["key_id"]) == expected
+
+    @authors("dtorilov")
+    def test_hierarchical_join_filtered_top_values(self):
+        sync_create_cells(1)
+
+        self._create_table(
+            "//tmp/t",
+            [
+                {"name": "hash", "type": "uint64", "sort_order": "ascending",
+                 "expression": "farm_hash([meta.id])"},
+                {"name": "meta.id", "type": "uint64", "sort_order": "ascending"},
+                {"name": "dummy", "type": "int64"},
+            ],
+            [{"meta.id": 1}, {"meta.id": 2}],
+        )
+        foreign_rows = [
+            {"id": 1, "kind": "selected", "name": f"item{index:02d}", "value": value}
+            for index, value in enumerate([5, 100, 20, 20, 10, 9, 8, 7, 6, 4, 3, 2], start=1)
+        ] + [
+            {"id": 1, "kind": "selected", "name": "negative", "value": -1},
+            {"id": 1, "kind": "selected", "name": "zero", "value": 0},
+            {"id": 1, "kind": "unrelated", "name": "other", "value": 1000},
+        ]
+        self._create_table(
+            "//tmp/foreign",
+            [
+                {"name": "hash", "type": "uint64", "sort_order": "ascending",
+                 "expression": "farm_hash([id])"},
+                {"name": "id", "type": "uint64", "sort_order": "ascending"},
+                {"name": "kind", "type": "string", "sort_order": "ascending"},
+                {"name": "name", "type": "string", "sort_order": "ascending"},
+                {"name": "value", "type": "int64", "aggregate": "sum", "lock": "value", "group": "value"},
+            ],
+            foreign_rows,
+        )
+
+        query = """
+        SELECT
+            t.`meta.id` AS key_id,
+            (
+                SELECT f.name AS item, f.value AS score
+                FROM (CAST(make_list(t.`meta.id`) AS `List<Uint64>`) AS join_key)
+                JOIN `//tmp/foreign` AS f
+                    ON join_key = f.id
+                WHERE
+                    f.kind = 'selected'
+                    AND f.value > 0
+                ORDER BY f.value DESC, f.name ASC
+                LIMIT 10
+            ) AS top_items
+        FROM `//tmp/t` AS t
+        """
+        # COMPAT(dtorilov): Remove after 26.2.
+        with self.RpcProxyDynamicConfig("/query_engine_config/enable_scalar_subquery_order_by_and_limit", True):
+            actual = select_rows(query, expression_builder_version=2, syntax_version=2)
+
+        expected = [
+            {"key_id": 1, "top_items": [
+                {"item": "item02", "score": 100},
+                {"item": "item03", "score": 20},
+                {"item": "item04", "score": 20},
+                {"item": "item05", "score": 10},
+                {"item": "item06", "score": 9},
+                {"item": "item07", "score": 8},
+                {"item": "item08", "score": 7},
+                {"item": "item09", "score": 6},
+                {"item": "item01", "score": 5},
+                {"item": "item10", "score": 4},
+            ]},
+            {"key_id": 2, "top_items": []},
+        ]
+        assert sorted(actual, key=lambda row: row["key_id"]) == expected
+
+    @authors("dtorilov")
+    def test_hierarchical_join_filtered_top_aggregates(self):
+        sync_create_cells(1)
+
+        self._create_table(
+            "//tmp/t",
+            [
+                {"name": "hash", "type": "uint64", "sort_order": "ascending",
+                 "expression": "farm_hash([meta.group_id])"},
+                {"name": "meta.group_id", "type": "uint64", "sort_order": "ascending"},
+                {"name": "meta.id", "type": "uint64", "sort_order": "ascending"},
+                {"name": "dummy", "type": "int64"},
+            ],
+            [{"meta.group_id": 1, "meta.id": key_id} for key_id in (10, 20, 30)],
+        )
+        foreign_rows = [
+            {"key_id": 10, "category_id": 1, "timestamp": 999, "amount": 1000.0, "count": 100},
+            {"key_id": 10, "category_id": 1, "timestamp": 1000, "amount": 40.25, "count": 2},
+            {"key_id": 10, "category_id": 1, "timestamp": 1999, "amount": 59.75, "count": 3},
+            {"key_id": 10, "category_id": 1, "timestamp": 2000, "amount": 1000.0, "count": 100},
+            {"key_id": 10, "category_id": 2, "timestamp": 1500, "amount": 100.0, "count": 4},
+        ] + [
+            {"key_id": 10, "category_id": category_id, "timestamp": 1500,
+             "amount": float(100 - category_id), "count": category_id}
+            for category_id in range(3, 13)
+        ] + [
+            {"key_id": 10, "category_id": 99, "timestamp": 1500, "amount": 1000.0, "count": 100},
+            {"key_id": 20, "category_id": 1, "timestamp": 1100, "amount": 1.5, "count": 1},
+            {"key_id": 20, "category_id": 1, "timestamp": 1200, "amount": 2.5, "count": 2},
+            {"key_id": 20, "category_id": 2, "timestamp": 1500, "amount": 4.0, "count": 5},
+            {"key_id": 30, "category_id": 1, "timestamp": 2000, "amount": 1000.0, "count": 100},
+        ]
+        self._create_table(
+            "//tmp/foreign",
+            [
+                {"name": "key_id", "type": "uint64", "sort_order": "ascending"},
+                {"name": "category_id", "type": "uint64", "sort_order": "ascending"},
+                {"name": "timestamp", "type": "uint64", "sort_order": "ascending"},
+                {"name": "amount", "type": "double"},
+                {"name": "count", "type": "int64"},
+            ],
+            foreign_rows,
+        )
+
+        query = """
+        SELECT
+            t.`meta.id` AS key_id,
+            (
+                SELECT
+                    category_id,
+                    sum(f.amount) AS amount,
+                    sum(f.count) AS total_count
+                FROM (CAST(make_list(t.`meta.id`) AS `List<Uint64>`) AS join_key)
+                JOIN `//tmp/foreign` AS f
+                    ON join_key = f.key_id
+                WHERE
+                    f.timestamp >= {from_time}
+                    AND f.timestamp < {to_time}
+                    AND f.category_id IN {category_ids}
+                GROUP BY f.category_id AS category_id
+                ORDER BY sum(f.amount) DESC, category_id ASC
+                LIMIT 10
+            ) AS top_groups
+        FROM `//tmp/t` AS t
+        """
+        # COMPAT(dtorilov): Remove after 26.2.
+        with self.RpcProxyDynamicConfig("/query_engine_config/enable_scalar_subquery_order_by_and_limit", True):
+            actual = select_rows(
+                query,
+                expression_builder_version=2,
+                syntax_version=2,
+                placeholder_values={
+                    "from_time": yson.YsonUint64(1000),
+                    "to_time": yson.YsonUint64(2000),
+                    "category_ids": [yson.YsonUint64(category_id) for category_id in range(1, 13)],
+                },
+            )
+
+        expected = [
+            {"key_id": 10, "top_groups": [
+                {"category_id": 1, "amount": 100.0, "total_count": 5},
+                {"category_id": 2, "amount": 100.0, "total_count": 4},
+            ] + [
+                {"category_id": category_id, "amount": float(100 - category_id), "total_count": category_id}
+                for category_id in range(3, 11)
+            ]},
+            {"key_id": 20, "top_groups": [
+                {"category_id": 1, "amount": 4.0, "total_count": 3},
+                {"category_id": 2, "amount": 4.0, "total_count": 5},
+            ]},
+            {"key_id": 30, "top_groups": []},
+        ]
+        assert sorted(actual, key=lambda row: row["key_id"]) == expected
+
     @authors("akozhikhov", "alexelexa")
     def test_detailed_select_profiling(self):
+        table_path = f"//tmp/{generate_uuid()}"
         sync_create_cells(1)
         create(
             "table",
-            "//tmp/t",
+            table_path,
             attributes={
                 "dynamic": True,
                 "schema": [
@@ -3143,12 +3732,12 @@ class TestQueryRpcProxy(TestQuery):
                 "enable_detailed_profiling": True,
             },
         )
-        sync_mount_table("//tmp/t")
+        sync_mount_table(table_path)
 
         rows = [{"key": 1, "value": "one"}]
-        insert_rows("//tmp/t", rows)
+        insert_rows(table_path, rows)
 
-        node_select_duration_histogram = profiler_factory().at_tablet_node("//tmp/t").histogram(
+        node_select_duration_histogram = profiler_factory().at_tablet_node(table_path).histogram(
             name="select/duration")
 
         rpc_proxy = ls("//sys/rpc_proxies")[0]
@@ -3160,7 +3749,7 @@ class TestQueryRpcProxy(TestQuery):
 
         proxy_select_duration_histogram = profiler_factory().at_rpc_proxy(rpc_proxy).histogram(
             name="rpc_proxy/detailed_table_statistics/select_duration",
-            fixed_tags={"table_path": "//tmp/t"})
+            fixed_tags={"table_path": table_path})
 
         def check(select_duration_histogram):
             prev_bin_counters_sum = sum(bin["count"] for bin in select_duration_histogram.get_bins(verbose=True))
@@ -3179,7 +3768,7 @@ class TestQueryRpcProxy(TestQuery):
                     if "No sensors have been collected so far" not in str(e):
                         raise e
 
-            assert select_rows("""* from [//tmp/t]""", driver=rpc_driver) == rows
+            assert select_rows(f"* from [{table_path}]", driver=rpc_driver) == rows
 
             try:
                 wait(lambda: _check(), iter=5, sleep_backoff=0.5)
@@ -3192,7 +3781,7 @@ class TestQueryRpcProxy(TestQuery):
 
         assert profiler_factory().at_rpc_proxy(rpc_proxy).get(
             name="rpc_proxy/detailed_table_statistics/select_mount_cache_wait_time",
-            tags={"table_path": "//tmp/t"},
+            tags={"table_path": table_path},
             postprocessor=lambda data: data.get('all_time_max'),
             summary_as_max_for_all_time=True,
             export_summary_as_max=True,
@@ -3331,6 +3920,215 @@ class TestQueryRpcProxy(TestQuery):
         assert all(map(lambda x : x == 0, statistics[:(length//2)]))
         assert statistics[length//2] != 0
         assert all(map(lambda x : x == 0, statistics[(length//2+3):]))
+
+    @pytest.fixture
+    def group_by_first_prefix_optimization(self):
+        def configure(enabled):
+            update_nodes_dynamic_config({
+                "query_engine_config": {"enable_group_by_split_limited_scan_into_union_scans_optimization": enabled},
+            })
+        configure(False)
+        try:
+            yield configure
+        finally:
+            configure(False)
+
+    @authors("dtorilov")
+    def test_group_by_first_prefix_tablet_boundaries(self, group_by_first_prefix_optimization):
+        group_by_first_prefix_optimization(True)
+        sync_create_cells(2)
+        tables = {False: "//tmp/plain", True: "//tmp/computed"}
+        for computed, path in tables.items():
+            schema = [
+                make_sorted_column("prefix", "int64"),
+                make_sorted_column("suffix", "int64"),
+                make_column("value", optional_type("int64"), aggregate="max"),
+            ]
+            if computed:
+                schema.insert(0, {
+                    "name": "bucket", "type": "int64", "sort_order": "ascending", "expression": "prefix % 2",
+                })
+            create("table", path, attributes={"dynamic": True, "schema": schema})
+
+            pivot = [10, 8]
+            if computed:
+                pivot.insert(0, 0)
+            reshard_table(path, [[], pivot])
+            mount_table(path)
+        prefixes = [10, 11, 1000, 1001]
+        rows = [
+            {
+                "prefix": prefix,
+                "suffix": suffix,
+                "value": yson.YsonEntity() if prefix == 1001 else prefix * 100,
+            }
+            for prefix in prefixes for suffix in range(32)
+        ]
+        for path in tables.values():
+            wait_for_tablet_state(path, "mounted")
+            insert_rows(path, rows)
+
+        expected = [
+            {"prefix": prefix, "value": yson.YsonEntity() if prefix == 1001 else prefix * 100}
+            for prefix in reversed(prefixes)
+        ]
+        # These options only affect reads; reuse the tables for the complete matrix.
+        for key_kind, ordered in product(["plain", "computed", "omitted_computed"], [False, True]):
+            path = tables[key_kind != "plain"]
+            group_by = "group by bucket, prefix" if key_kind == "computed" else "group by prefix"
+            order_by = "order by prefix desc" if ordered else ""
+            query = (
+                f"prefix, first(value) as value from [{path}] "
+                f"where prefix in (10, 11, 1000, 1001, 9999, 10) and suffix >= 2 "
+                f"{group_by} {order_by} limit 500"
+            )
+            for merge_versioned_rows, range_expansion_limit in product([False, True], [1, 1000]):
+                result = select_rows(
+                    query,
+                    merge_versioned_rows=merge_versioned_rows,
+                    new_range_inference=True,
+                    range_expansion_limit=range_expansion_limit,
+                )
+                if ordered:
+                    assert result == expected
+                else:
+                    assert_items_equal(result, expected)
+
+    @staticmethod
+    def _group_by_leaf_statistic(statistics, name):
+        children = statistics.get("inner_statistics", [])
+        if children:
+            return sum(TestQueryRpcProxy._group_by_leaf_statistic(child, name) for child in children)
+        return statistics[name]
+
+    def _prepare_group_by_prefix_read_weight_tables(self, prefixes, rows_per_prefix, tables):
+        sync_create_cells(1)
+        for path, storage, computed in tables:
+            schema = [
+                make_sorted_column("prefix", "int64"),
+                make_sorted_column("suffix", "int64"),
+                make_column("payload", "string", aggregate="max"),
+            ]
+            if computed:
+                schema.insert(0, {
+                    "name": "bucket", "type": "int64", "sort_order": "ascending", "expression": "prefix % 2",
+                })
+            # Rotation during insertion can duplicate locked rows across stores,
+            # inflating rows_read when merge_versioned_rows is false.
+            create("table", path, attributes={
+                "dynamic": True,
+                "schema": schema,
+                "optimize_for": "scan" if storage == "scan" else "lookup",
+                "enable_store_rotation": False,
+            })
+            mount_table(path)
+        for path, _, _ in tables:
+            wait_for_tablet_state(path, "mounted")
+
+        rows = [
+            {"prefix": prefix, "suffix": suffix, "payload": "x" * 128}
+            for prefix in prefixes for suffix in range(rows_per_prefix)
+        ]
+        # Overlap independent preparation, but finish every write before querying.
+        responses = [insert_rows(path, rows, return_response=True) for path, _, _ in tables]
+        for response in responses:
+            response.wait()
+            assert response.is_ok(), response.error()
+
+        flushed_paths = [path for path, storage, _ in tables if storage != "dynamic"]
+        for path in flushed_paths:
+            freeze_table(path)
+        for path in flushed_paths:
+            wait_for_tablet_state(path, "frozen")
+        for path in flushed_paths:
+            unfreeze_table(path)
+        for path in flushed_paths:
+            wait_for_tablet_state(path, "mounted")
+
+    @staticmethod
+    def _select_group_by_prefix_with_statistics(query, **options):
+        statistics = {}
+        rows = select_rows(
+            query,
+            enable_statistics=True,
+            statistics_aggregation="none",
+            response_parameters=statistics,
+            **options,
+        )
+        return rows, statistics
+
+    def _assert_group_by_prefix_read_statistics(self, baseline, optimized, prefix_count, rows_per_prefix):
+        def count_statistics(statistics):
+            return 1 + sum(count_statistics(child) for child in statistics.get("inner_statistics", []))
+
+        assert count_statistics(optimized) <= count_statistics(baseline)
+
+        before_rows = self._group_by_leaf_statistic(baseline, "rows_read")
+        after_rows = self._group_by_leaf_statistic(optimized, "rows_read")
+        assert before_rows == prefix_count * rows_per_prefix
+        assert 2 * prefix_count <= after_rows <= 3 * prefix_count
+
+        before_weight = self._group_by_leaf_statistic(baseline, "data_weight_read")
+        after_weight = self._group_by_leaf_statistic(optimized, "data_weight_read")
+        assert after_weight > 0
+        assert before_weight * after_rows == after_weight * before_rows
+
+    @authors("dtorilov")
+    @pytest.mark.parametrize("flush", [False, True])
+    def test_group_by_first_single_prefix_read_data_weight(self, flush, group_by_first_prefix_optimization):
+        rows_per_prefix = 4096
+        path = "//tmp/t"
+        self._prepare_group_by_prefix_read_weight_tables(
+            [0], rows_per_prefix, [(path, "lookup" if flush else "dynamic", False)])
+        keys = ", ".join(str(index * 1000) for index in range(500))
+        query = (
+            f"prefix, first(suffix) as suffix, first(payload) as payload from [{path}] "
+            f"where prefix in ({keys}) group by prefix limit 500"
+        )
+        baseline_rows, baseline = self._select_group_by_prefix_with_statistics(query)
+        group_by_first_prefix_optimization(True)
+        reduced_rows, reduced = self._select_group_by_prefix_with_statistics(query)
+        assert baseline_rows == reduced_rows == [{"prefix": 0, "suffix": 0, "payload": "x" * 128}]
+        self._assert_group_by_prefix_read_statistics(baseline, reduced, 1, rows_per_prefix)
+        assert self._group_by_leaf_statistic(reduced, "query_count") == 500
+
+    @authors("dtorilov")
+    def test_group_by_first_sparse_prefix_read_data_weight(self, group_by_first_prefix_optimization):
+        prefixes = [index * 1000 for index in range(8)]
+        rows_per_prefix = 4096
+        tables = [
+            (f"//tmp/t_{storage}_{computed}", storage, computed)
+            for storage, computed in product(["dynamic", "lookup", "scan"], [False, True])
+        ]
+        self._prepare_group_by_prefix_read_weight_tables(prefixes, rows_per_prefix, tables)
+        keys = ", ".join(str(index * 1000) for index in range(500))
+        baselines = {}
+        # Collect every baseline before enabling the optimization once for all cases.
+        for (path, storage, computed), ordered, merge_versioned_rows in product(tables, [False, True], [False, True]):
+            case = (storage, computed, ordered, merge_versioned_rows)
+            order_by = "order by payload desc, prefix desc" if ordered else ""
+            query = (
+                f"prefix, first(suffix) as suffix, first(payload) as payload from [{path}] "
+                f"where prefix in ({keys}) group by prefix {order_by} limit 500"
+            )
+            baseline_rows, baseline = self._select_group_by_prefix_with_statistics(
+                query, merge_versioned_rows=merge_versioned_rows)
+            baselines[case] = (query, baseline_rows, baseline)
+
+        group_by_first_prefix_optimization(True)
+        expected = [{"prefix": prefix, "suffix": 0, "payload": "x" * 128} for prefix in prefixes]
+        for case, (query, baseline_rows, baseline) in baselines.items():
+            _, _, ordered, merge_versioned_rows = case
+            result, optimized = self._select_group_by_prefix_with_statistics(
+                query, merge_versioned_rows=merge_versioned_rows)
+            assert_items_equal(baseline_rows, expected)
+            if ordered:
+                assert result == list(reversed(expected))
+            else:
+                assert_items_equal(result, expected)
+            # One tablet per query: local splitting must not turn the 500-key IN into RPC fanout.
+            assert len(baseline["inner_statistics"]) == len(optimized["inner_statistics"]) == 1
+            self._assert_group_by_prefix_read_statistics(baseline, optimized, len(prefixes), rows_per_prefix)
 
     @pytest.fixture
     def enable_heavy_range_inference_in_joins(self):
@@ -3922,8 +4720,9 @@ class TestQueryRpcProxy(TestQuery):
         ]
 
 
-class TestSelectWithRowCache(TestLookupCache):
+class TestSelectWithRowCache(test_lookup.TestLookupCache):
     ENABLE_MULTIDAEMON = True
+    NUM_TEST_PARTITIONS = 4
     COUNTER_NAME = "select"
 
     def _read(self, table, keys, column_names=None, **kwargs):

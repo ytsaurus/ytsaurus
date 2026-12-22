@@ -1,18 +1,21 @@
 #include "dry_run_hydra_manager.h"
 
-#include "decorated_automaton.h"
-#include "private.h"
 #include "changelog.h"
+#include "changelog_store_helpers.h"
 #include "config.h"
+#include "config_wrapper.h"
+#include "decorated_automaton.h"
 #include "private.h"
 #include "snapshot.h"
 #include "state_hash_checker.h"
 
 #include <yt/yt/server/lib/election/election_manager.h>
 
-#include <yt/yt/core/logging/log_manager.h>
-
 #include <yt/yt/ytlib/election/cell_manager.h>
+
+#include <yt/yt/ytlib/hydra/proto/hydra_manager.pb.h>
+
+#include <yt/yt/core/logging/log_manager.h>
 
 namespace NYT::NHydra {
 
@@ -145,6 +148,7 @@ public:
                 meta.state_hash(),
                 FromProto<TInstant>(meta.timestamp()),
                 TLogicalTime(meta.logical_time()),
+                TCausalTime(meta.has_causal_time() ? meta.causal_time() : meta.sequence_number()),
                 std::move(reader),
                 prepareState);
         WaitFor(loadSnapshotFuture)
@@ -168,7 +172,9 @@ public:
         YT_TLOG_INFO("Successfully finished checking invariants in dry run mode");
     }
 
-    void DryRunReplayChangelog(IChangelogPtr changelog) override
+    void DryRunReplayChangelog(
+        IChangelogPtr changelog,
+        std::optional<TReachableState> targetState) override
     {
         YT_ASSERT_THREAD_AFFINITY(ControlThread);
 
@@ -182,14 +188,40 @@ public:
         WaitFor(startLeadingFuture)
             .ThrowOnError();
 
-        int currentRecordId = 0;
-        while (currentRecordId < changelog->GetRecordCount()) {
+        auto endRecordId = changelog->GetRecordCount();
+        if (endRecordId == 0 && !targetState) {
+            return;
+        }
+
+        auto header = WaitFor(ReadFirstMutationFromChangelog(changelog))
+            .ValueOrThrow()
+            .first;
+        auto firstSequenceNumber = header.sequence_number();
+        auto currentRecordId = GetSequenceNumber() - firstSequenceNumber + 1;
+        if (currentRecordId < 0) {
+            THROW_ERROR_EXCEPTION("Missing changelog mutations between sequence numbers %v and %v",
+                GetSequenceNumber(),
+                firstSequenceNumber);
+        }
+
+        if (targetState) {
+            auto targetRecordId = targetState->SequenceNumber - firstSequenceNumber;
+            if (header.segment_id() != targetState->SegmentId || targetRecordId < 0 || targetRecordId >= endRecordId) {
+                THROW_ERROR_EXCEPTION("Target state %v is outside the final changelog", *targetState)
+                    .With("segment_id", header.segment_id())
+                    .With("first_sequence_number", firstSequenceNumber)
+                    .With("record_count", endRecordId);
+            }
+            endRecordId = targetRecordId + 1;
+        }
+
+        while (currentRecordId < endRecordId) {
             YT_TLOG_INFO("Started reading changelog records")
                 .With("FirstRecordId", currentRecordId);
 
             auto asyncRecordsData = changelog->Read(
                 currentRecordId,
-                Max<int>(),
+                endRecordId - currentRecordId,
                 Config_->Get()->MaxChangelogBytesPerRequest);
             auto recordsData = WaitFor(asyncRecordsData)
                 .ValueOrThrow();
@@ -309,11 +341,8 @@ public:
         YT_UNIMPLEMENTED();
     }
 
-    TFuture<void> Reconfigure(TDynamicDistributedHydraManagerConfigPtr /*config*/) override
-    {
-        // Just do nothing.
-        return OKFuture;
-    }
+    void Reconfigure(TDynamicDistributedHydraManagerConfigPtr /*config*/) override
+    { }
 
     ELogLevel GetMutationHandlerFailureLogLevel(TStringBuf mutationType) const override
     {
@@ -422,6 +451,11 @@ public:
         YT_UNIMPLEMENTED();
     }
 
+    TCausalState GetCausalStateOrThrow(std::optional<TCausalTime> causalTime) const override
+    {
+        return DecoratedAutomaton_->GetCausalStateOrThrow(causalTime);
+    }
+
     TLogicalTime GetLogicalTime() const override
     {
         YT_UNIMPLEMENTED();
@@ -434,7 +468,9 @@ public:
 
     i64 GetSequenceNumber() const override
     {
-        YT_UNIMPLEMENTED();
+        YT_ASSERT_THREAD_AFFINITY_ANY();
+
+        return DecoratedAutomaton_->GetSequenceNumber();
     }
 
     TError GetLastRestartError() const override

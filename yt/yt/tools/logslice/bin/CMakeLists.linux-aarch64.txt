@@ -31,14 +31,13 @@ target_link_libraries(logslice PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   tools-logslice-lib
   cpp-getopt-small
 )
 
 target_allocator(logslice
-  cpp-malloc-tcmalloc
-  libs-tcmalloc-default
+  system_allocator
 )
 
 target_link_options(logslice PRIVATE

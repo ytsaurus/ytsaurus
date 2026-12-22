@@ -16,22 +16,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, MutableMapping, Sequence
 from copy import deepcopy
 from typing import (
     TYPE_CHECKING,
     Any,
     Generic,
     NoReturn,
-    Optional,
-    Union,
     cast,
     overload,
 )
 
 from bson.codec_options import DEFAULT_CODEC_OPTIONS, CodecOptions
 from bson.dbref import DBRef
-from bson.timestamp import Timestamp
 from pymongo import _csot, common
 from pymongo.common import _ecoc_coll_name, _esc_coll_name
 from pymongo.database_shared import _check_name, _CodecDocumentType
@@ -45,8 +41,11 @@ from pymongo.synchronous.command_cursor import CommandCursor
 from pymongo.typings import _CollationIn, _DocumentType, _DocumentTypeArg, _Pipeline
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, MutableMapping, Sequence
+
     import bson
     import bson.codec_options
+    from bson.timestamp import Timestamp
     from pymongo.read_concern import ReadConcern
     from pymongo.synchronous.client_session import ClientSession
     from pymongo.synchronous.mongo_client import MongoClient
@@ -62,10 +61,10 @@ class Database(common.BaseObject, Generic[_DocumentType]):
         self,
         client: MongoClient[_DocumentType],
         name: str,
-        codec_options: Optional[CodecOptions[_DocumentTypeArg]] = None,
-        read_preference: Optional[_ServerMode] = None,
-        write_concern: Optional[WriteConcern] = None,
-        read_concern: Optional[ReadConcern] = None,
+        codec_options: CodecOptions[_DocumentTypeArg] | None = None,
+        read_preference: _ServerMode | None = None,
+        write_concern: WriteConcern | None = None,
+        read_concern: ReadConcern | None = None,
     ) -> None:
         """Get a database by client and name.
 
@@ -105,7 +104,7 @@ class Database(common.BaseObject, Generic[_DocumentType]):
            of :class:`~pymongo.collection.Collection` for attribute names
            with leading underscores. You must use dict-style lookups instead::
 
-               db['__my_collection__']
+               db["__my_collection__"]
 
            Not:
 
@@ -149,33 +148,33 @@ class Database(common.BaseObject, Generic[_DocumentType]):
     def with_options(
         self,
         codec_options: None = None,
-        read_preference: Optional[_ServerMode] = ...,
-        write_concern: Optional[WriteConcern] = ...,
-        read_concern: Optional[ReadConcern] = ...,
+        read_preference: _ServerMode | None = ...,
+        write_concern: WriteConcern | None = ...,
+        read_concern: ReadConcern | None = ...,
     ) -> Database[_DocumentType]: ...
 
     @overload
     def with_options(
         self,
         codec_options: bson.CodecOptions[_DocumentTypeArg],
-        read_preference: Optional[_ServerMode] = ...,
-        write_concern: Optional[WriteConcern] = ...,
-        read_concern: Optional[ReadConcern] = ...,
+        read_preference: _ServerMode | None = ...,
+        write_concern: WriteConcern | None = ...,
+        read_concern: ReadConcern | None = ...,
     ) -> Database[_DocumentTypeArg]: ...
 
     def with_options(
         self,
-        codec_options: Optional[CodecOptions[_DocumentTypeArg]] = None,
-        read_preference: Optional[_ServerMode] = None,
-        write_concern: Optional[WriteConcern] = None,
-        read_concern: Optional[ReadConcern] = None,
+        codec_options: CodecOptions[_DocumentTypeArg] | None = None,
+        read_preference: _ServerMode | None = None,
+        write_concern: WriteConcern | None = None,
+        read_concern: ReadConcern | None = None,
     ) -> Database[_DocumentType] | Database[_DocumentTypeArg]:
         """Get a clone of this database changing the specified settings.
 
           >>> db1.read_preference
           Primary()
           >>> from pymongo.read_preferences import Secondary
-          >>> db2 = db1.with_options(read_preference=Secondary([{'node': 'analytics'}]))
+          >>> db2 = db1.with_options(read_preference=Secondary([{"node": "analytics"}]))
           >>> db1.read_preference
           Primary()
           >>> db2.read_preference
@@ -209,12 +208,12 @@ class Database(common.BaseObject, Generic[_DocumentType]):
             read_concern or self.read_concern,
         )
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         if isinstance(other, Database):
             return self._client == other.client and self._name == other.name
         return NotImplemented
 
-    def __ne__(self, other: Any) -> bool:
+    def __ne__(self, other: object) -> bool:
         return not self == other
 
     def __hash__(self) -> int:
@@ -249,17 +248,16 @@ class Database(common.BaseObject, Generic[_DocumentType]):
     def get_collection(
         self,
         name: str,
-        codec_options: Optional[CodecOptions[_DocumentTypeArg]] = None,
-        read_preference: Optional[_ServerMode] = None,
-        write_concern: Optional[WriteConcern] = None,
-        read_concern: Optional[ReadConcern] = None,
+        codec_options: CodecOptions[_DocumentTypeArg] | None = None,
+        read_preference: _ServerMode | None = None,
+        write_concern: WriteConcern | None = None,
+        read_concern: ReadConcern | None = None,
     ) -> Collection[_DocumentType]:
-        """Get a :class:`~pymongo.collection.Collection` with the given name
-        and options.
+        """Get a :class:`~pymongo.collection.Collection`.
 
-        Useful for creating a :class:`~pymongo.collection.Collection` with
-        different codec options, read preference, and/or write concern from
-        this :class:`Database`.
+        The returned collection uses the given name and options. Useful for creating a
+        :class:`~pymongo.collection.Collection` with different codec
+        options, read preference, and/or write concern from this :class:`Database`.
 
           >>> db.read_preference
           Primary()
@@ -267,8 +265,7 @@ class Database(common.BaseObject, Generic[_DocumentType]):
           >>> coll1.read_preference
           Primary()
           >>> from pymongo import ReadPreference
-          >>> coll2 = db.get_collection(
-          ...     'test', read_preference=ReadPreference.SECONDARY)
+          >>> coll2 = db.get_collection("test", read_preference=ReadPreference.SECONDARY)
           >>> coll2.read_preference
           Secondary(tag_sets=None)
 
@@ -302,10 +299,10 @@ class Database(common.BaseObject, Generic[_DocumentType]):
 
     def _get_encrypted_fields(
         self, kwargs: Mapping[str, Any], coll_name: str, ask_db: bool
-    ) -> Optional[Mapping[str, Any]]:
+    ) -> Mapping[str, Any] | None:
         encrypted_fields = kwargs.get("encryptedFields")
         if encrypted_fields:
-            return cast(Mapping[str, Any], deepcopy(encrypted_fields))
+            return cast("Mapping[str, Any]", deepcopy(encrypted_fields))
         if (
             self.client.options.auto_encryption_opts
             and self.client.options.auto_encryption_opts._encrypted_fields_map
@@ -314,7 +311,7 @@ class Database(common.BaseObject, Generic[_DocumentType]):
             )
         ):
             return cast(
-                Mapping[str, Any],
+                "Mapping[str, Any]",
                 deepcopy(
                     self.client.options.auto_encryption_opts._encrypted_fields_map[
                         f"{self.name}.{coll_name}"
@@ -324,7 +321,7 @@ class Database(common.BaseObject, Generic[_DocumentType]):
         if ask_db and self.client.options.auto_encryption_opts:
             options = self[coll_name].options()
             if options.get("encryptedFields"):
-                return cast(Mapping[str, Any], deepcopy(options["encryptedFields"]))
+                return cast("Mapping[str, Any]", deepcopy(options["encryptedFields"]))
         return None
 
     # See PYTHON-3084.
@@ -344,18 +341,18 @@ class Database(common.BaseObject, Generic[_DocumentType]):
 
     def watch(
         self,
-        pipeline: Optional[_Pipeline] = None,
-        full_document: Optional[str] = None,
-        resume_after: Optional[Mapping[str, Any]] = None,
-        max_await_time_ms: Optional[int] = None,
-        batch_size: Optional[int] = None,
-        collation: Optional[_CollationIn] = None,
-        start_at_operation_time: Optional[Timestamp] = None,
-        session: Optional[ClientSession] = None,
-        start_after: Optional[Mapping[str, Any]] = None,
-        comment: Optional[Any] = None,
-        full_document_before_change: Optional[str] = None,
-        show_expanded_events: Optional[bool] = None,
+        pipeline: _Pipeline | None = None,
+        full_document: str | None = None,
+        resume_after: Mapping[str, Any] | None = None,
+        max_await_time_ms: int | None = None,
+        batch_size: int | None = None,
+        collation: _CollationIn | None = None,
+        start_at_operation_time: Timestamp | None = None,
+        session: ClientSession | None = None,
+        start_after: Mapping[str, Any] | None = None,
+        comment: Any | None = None,
+        full_document_before_change: str | None = None,
+        show_expanded_events: bool | None = None,
     ) -> DatabaseChangeStream[_DocumentType]:
         """Watch changes on this database.
 
@@ -477,16 +474,15 @@ class Database(common.BaseObject, Generic[_DocumentType]):
     def create_collection(
         self,
         name: str,
-        codec_options: Optional[CodecOptions[_DocumentTypeArg]] = None,
-        read_preference: Optional[_ServerMode] = None,
-        write_concern: Optional[WriteConcern] = None,
-        read_concern: Optional[ReadConcern] = None,
-        session: Optional[ClientSession] = None,
-        check_exists: Optional[bool] = True,
+        codec_options: CodecOptions[_DocumentTypeArg] | None = None,
+        read_preference: _ServerMode | None = None,
+        write_concern: WriteConcern | None = None,
+        read_concern: ReadConcern | None = None,
+        session: ClientSession | None = None,
+        check_exists: bool | None = True,
         **kwargs: Any,
     ) -> Collection[_DocumentType]:
-        """Create a new :class:`~pymongo.collection.Collection` in this
-        database.
+        """Create a new :class:`~pymongo.collection.Collection` in this database.
 
         Normally collection creation is automatic. This method should
         only be used to specify options on
@@ -634,7 +630,7 @@ class Database(common.BaseObject, Generic[_DocumentType]):
             return coll
 
     def aggregate(
-        self, pipeline: _Pipeline, session: Optional[ClientSession] = None, **kwargs: Any
+        self, pipeline: _Pipeline, session: ClientSession | None = None, **kwargs: Any
     ) -> CommandCursor[_DocumentType]:
         """Perform a database-level aggregation.
 
@@ -653,9 +649,12 @@ class Database(common.BaseObject, Generic[_DocumentType]):
         which case  :attr:`~pymongo.read_preferences.ReadPreference.PRIMARY`
         is used.
 
-        Cursors are closed automatically when they are exhausted (the last batch of data is retrieved from the database).
-        If a cursor is not exhausted, it will be closed automatically upon garbage collection, which leaves resources open but unused for a potentially long period of time.
-        To avoid this, best practice is to call :meth:`Cursor.close` when the cursor is no longer needed,
+        Cursors are closed automatically when they are exhausted (the last batch of data is
+        retrieved from the database).
+        If a cursor is not exhausted, it will be closed automatically upon garbage collection, which
+        leaves resources open but unused for a potentially long period of time.
+        To avoid this, best practice is to call :meth:`Cursor.close` when the cursor is no
+        longer needed,
         or use the cursor in a with statement.
 
         .. note:: This method does not support the 'explain' option. Please
@@ -720,15 +719,15 @@ class Database(common.BaseObject, Generic[_DocumentType]):
     def _command(
         self,
         conn: Connection,
-        command: Union[str, MutableMapping[str, Any]],
+        command: str | MutableMapping[str, Any],
         value: int = 1,
         check: bool = True,
-        allowable_errors: Optional[Sequence[Union[str, int]]] = None,
+        allowable_errors: Sequence[str | int] | None = None,
         read_preference: _ServerMode = ReadPreference.PRIMARY,
         codec_options: CodecOptions[dict[str, Any]] = DEFAULT_CODEC_OPTIONS,
-        write_concern: Optional[WriteConcern] = None,
+        write_concern: WriteConcern | None = None,
         parse_write_concern_error: bool = False,
-        session: Optional[ClientSession] = None,
+        session: ClientSession | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]: ...
 
@@ -736,35 +735,34 @@ class Database(common.BaseObject, Generic[_DocumentType]):
     def _command(
         self,
         conn: Connection,
-        command: Union[str, MutableMapping[str, Any]],
+        command: str | MutableMapping[str, Any],
         value: int = 1,
         check: bool = True,
-        allowable_errors: Optional[Sequence[Union[str, int]]] = None,
+        allowable_errors: Sequence[str | int] | None = None,
         read_preference: _ServerMode = ReadPreference.PRIMARY,
         codec_options: CodecOptions[_CodecDocumentType] = ...,
-        write_concern: Optional[WriteConcern] = None,
+        write_concern: WriteConcern | None = None,
         parse_write_concern_error: bool = False,
-        session: Optional[ClientSession] = None,
+        session: ClientSession | None = None,
         **kwargs: Any,
     ) -> _CodecDocumentType: ...
 
     def _command(
         self,
         conn: Connection,
-        command: Union[str, MutableMapping[str, Any]],
+        command: str | MutableMapping[str, Any],
         value: int = 1,
         check: bool = True,
-        allowable_errors: Optional[Sequence[Union[str, int]]] = None,
+        allowable_errors: Sequence[str | int] | None = None,
         read_preference: _ServerMode = ReadPreference.PRIMARY,
-        codec_options: Union[
-            CodecOptions[dict[str, Any]], CodecOptions[_CodecDocumentType]
-        ] = DEFAULT_CODEC_OPTIONS,
-        write_concern: Optional[WriteConcern] = None,
+        codec_options: CodecOptions[dict[str, Any]]
+        | CodecOptions[_CodecDocumentType] = DEFAULT_CODEC_OPTIONS,
+        write_concern: WriteConcern | None = None,
         parse_write_concern_error: bool = False,
-        session: Optional[ClientSession] = None,
+        session: ClientSession | None = None,
         **kwargs: Any,
-    ) -> Union[dict[str, Any], _CodecDocumentType]:
-        """Internal command helper."""
+    ) -> dict[str, Any] | _CodecDocumentType:
+        """Run an internal command."""
         if isinstance(command, str):
             command = {command: value}
 
@@ -786,44 +784,44 @@ class Database(common.BaseObject, Generic[_DocumentType]):
     @overload
     def command(
         self,
-        command: Union[str, MutableMapping[str, Any]],
+        command: str | MutableMapping[str, Any],
         value: Any = 1,
         check: bool = True,
-        allowable_errors: Optional[Sequence[Union[str, int]]] = None,
-        read_preference: Optional[_ServerMode] = None,
+        allowable_errors: Sequence[str | int] | None = None,
+        read_preference: _ServerMode | None = None,
         codec_options: None = None,
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]: ...
 
     @overload
     def command(
         self,
-        command: Union[str, MutableMapping[str, Any]],
+        command: str | MutableMapping[str, Any],
         value: Any = 1,
         check: bool = True,
-        allowable_errors: Optional[Sequence[Union[str, int]]] = None,
-        read_preference: Optional[_ServerMode] = None,
+        allowable_errors: Sequence[str | int] | None = None,
+        read_preference: _ServerMode | None = None,
         codec_options: CodecOptions[_CodecDocumentType] = ...,
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
     ) -> _CodecDocumentType: ...
 
     @_csot.apply
     def command(
         self,
-        command: Union[str, MutableMapping[str, Any]],
+        command: str | MutableMapping[str, Any],
         value: Any = 1,
         check: bool = True,
-        allowable_errors: Optional[Sequence[Union[str, int]]] = None,
-        read_preference: Optional[_ServerMode] = None,
-        codec_options: Optional[bson.codec_options.CodecOptions[_CodecDocumentType]] = None,
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
+        allowable_errors: Sequence[str | int] | None = None,
+        read_preference: _ServerMode | None = None,
+        codec_options: bson.codec_options.CodecOptions[_CodecDocumentType] | None = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
-    ) -> Union[dict[str, Any], _CodecDocumentType]:
+    ) -> dict[str, Any] | _CodecDocumentType:
         """Issue a MongoDB command.
 
         Send command `command` to the database and return the
@@ -894,7 +892,8 @@ class Database(common.BaseObject, Generic[_DocumentType]):
            when decoding the command response.
 
         .. note:: If this client has been configured to use MongoDB Stable
-           API (see `versioned API <https://www.mongodb.com/docs/manual/reference/stable-api/#what-is-the-stable-api--and-should-you-use-it->`_), then :meth:`command` will
+           API (see `versioned API <https://www.mongodb.com/docs/manual/reference/stable-api/#what-is-the-stable-api--and-should-you-use-it->`_),
+           then :meth:`command` will
            automatically add API versioning options to the given command.
            Explicitly adding API versioning options in the command and
            declaring an API version on the client is not supported.
@@ -926,11 +925,11 @@ class Database(common.BaseObject, Generic[_DocumentType]):
             read_preference = (session and session._txn_read_preference()) or ReadPreference.PRIMARY
 
         def inner(
-            session: Optional[ClientSession],
+            session: ClientSession | None,
             _server: Server,
             conn: Connection,
             read_preference: _ServerMode,
-        ) -> Union[dict[str, Any], _CodecDocumentType]:
+        ) -> dict[str, Any] | _CodecDocumentType:
             return self._command(
                 conn,
                 command,
@@ -950,13 +949,13 @@ class Database(common.BaseObject, Generic[_DocumentType]):
     @_csot.apply
     def cursor_command(
         self,
-        command: Union[str, MutableMapping[str, Any]],
+        command: str | MutableMapping[str, Any],
         value: Any = 1,
-        read_preference: Optional[_ServerMode] = None,
-        codec_options: Optional[CodecOptions[_CodecDocumentType]] = None,
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
-        max_await_time_ms: Optional[int] = None,
+        read_preference: _ServerMode | None = None,
+        codec_options: CodecOptions[_CodecDocumentType] | None = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
+        max_await_time_ms: int | None = None,
         **kwargs: Any,
     ) -> CommandCursor[_DocumentType]:
         """Issue a MongoDB command and parse the response as a cursor.
@@ -988,7 +987,8 @@ class Database(common.BaseObject, Generic[_DocumentType]):
           :class:`~pymongo.client_session.ClientSession`.
         :param comment: A user-provided comment to attach to future getMores for this
           command.
-        :param max_await_time_ms: The number of ms to wait for more data on future getMores for this command.
+        :param max_await_time_ms: The number of ms to wait for more data on future getMores for
+          this command.
         :param kwargs: additional keyword arguments will
           be added to the command document before it is sent
 
@@ -1000,7 +1000,8 @@ class Database(common.BaseObject, Generic[_DocumentType]):
            when decoding the command response.
 
         .. note:: If this client has been configured to use MongoDB Stable
-           API (see `versioned API <https://www.mongodb.com/docs/manual/reference/stable-api/#what-is-the-stable-api--and-should-you-use-it->`_), then :meth:`command` will
+           API (see `versioned API <https://www.mongodb.com/docs/manual/reference/stable-api/#what-is-the-stable-api--and-should-you-use-it->`_),
+           then :meth:`command` will
            automatically add API versioning options to the given command.
            Explicitly adding API versioning options in the command and
            declaring an API version on the client is not supported.
@@ -1020,7 +1021,7 @@ class Database(common.BaseObject, Generic[_DocumentType]):
                 ) or ReadPreference.PRIMARY
 
             def inner(
-                session: Optional[ClientSession],
+                session: ClientSession | None,
                 _server: Server,
                 conn: Connection,
                 read_preference: _ServerMode,
@@ -1057,15 +1058,15 @@ class Database(common.BaseObject, Generic[_DocumentType]):
 
     def _retryable_read_command(
         self,
-        command: Union[str, MutableMapping[str, Any]],
+        command: str | MutableMapping[str, Any],
         operation: str,
-        session: Optional[ClientSession] = None,
+        session: ClientSession | None = None,
     ) -> dict[str, Any]:
-        """Same as command but used for retryable read commands."""
+        """Run the given command as a retryable read."""
         read_preference = (session and session._txn_read_preference()) or ReadPreference.PRIMARY
 
         def _cmd(
-            session: Optional[ClientSession],
+            session: ClientSession | None,
             _server: Server,
             conn: Connection,
             read_preference: _ServerMode,
@@ -1082,13 +1083,13 @@ class Database(common.BaseObject, Generic[_DocumentType]):
     def _list_collections(
         self,
         conn: Connection,
-        session: Optional[ClientSession],
+        session: ClientSession | None,
         read_preference: _ServerMode,
         **kwargs: Any,
     ) -> CommandCursor[MutableMapping[str, Any]]:
-        """Internal listCollections helper."""
+        """Run the internal listCollections helper."""
         coll = cast(
-            Collection[MutableMapping[str, Any]],
+            "Collection[MutableMapping[str, Any]]",
             self.get_collection("$cmd", read_preference=read_preference),
         )
         cmd = {"listCollections": 1, "cursor": {}}
@@ -1109,9 +1110,9 @@ class Database(common.BaseObject, Generic[_DocumentType]):
 
     def _list_collections_helper(
         self,
-        session: Optional[ClientSession] = None,
-        filter: Optional[Mapping[str, Any]] = None,
-        comment: Optional[Any] = None,
+        session: ClientSession | None = None,
+        filter: Mapping[str, Any] | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
     ) -> CommandCursor[MutableMapping[str, Any]]:
         """Get a cursor over the collections of this database.
@@ -1140,7 +1141,7 @@ class Database(common.BaseObject, Generic[_DocumentType]):
             kwargs["comment"] = comment
 
         def _cmd(
-            session: Optional[ClientSession],
+            session: ClientSession | None,
             _server: Server,
             conn: Connection,
             read_preference: _ServerMode,
@@ -1153,16 +1154,19 @@ class Database(common.BaseObject, Generic[_DocumentType]):
 
     def list_collections(
         self,
-        session: Optional[ClientSession] = None,
-        filter: Optional[Mapping[str, Any]] = None,
-        comment: Optional[Any] = None,
+        session: ClientSession | None = None,
+        filter: Mapping[str, Any] | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
     ) -> CommandCursor[MutableMapping[str, Any]]:
         """Get a cursor over the collections of this database.
 
-        Cursors are closed automatically when they are exhausted (the last batch of data is retrieved from the database).
-        If a cursor is not exhausted, it will be closed automatically upon garbage collection, which leaves resources open but unused for a potentially long period of time.
-        To avoid this, best practice is to call :meth:`Cursor.close` when the cursor is no longer needed,
+        Cursors are closed automatically when they are exhausted (the last batch of data is
+        retrieved from the database).
+        If a cursor is not exhausted, it will be closed automatically upon garbage collection, which
+        leaves resources open but unused for a potentially long period of time.
+        To avoid this, best practice is to call :meth:`Cursor.close` when the cursor is no
+        longer needed,
         or use the cursor in a with statement::
 
             with database.list_collections() as cursor:
@@ -1190,9 +1194,9 @@ class Database(common.BaseObject, Generic[_DocumentType]):
 
     def _list_collection_names(
         self,
-        session: Optional[ClientSession] = None,
-        filter: Optional[Mapping[str, Any]] = None,
-        comment: Optional[Any] = None,
+        session: ClientSession | None = None,
+        filter: Mapping[str, Any] | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
     ) -> list[str]:
         if comment is not None:
@@ -1214,16 +1218,16 @@ class Database(common.BaseObject, Generic[_DocumentType]):
 
     def list_collection_names(
         self,
-        session: Optional[ClientSession] = None,
-        filter: Optional[Mapping[str, Any]] = None,
-        comment: Optional[Any] = None,
+        session: ClientSession | None = None,
+        filter: Mapping[str, Any] | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
     ) -> list[str]:
-        """Get a list of all the collection names in this database.
+        r"""Get a list of all the collection names in this database.
 
         For example, to list all non-system collections::
 
-            filter = {"name": {"$regex": r"^(?!system\\.)"}}
+            filter = {"name": {"$regex": r"^(?!system\.)"}}
             db.list_collection_names(filter=filter)
 
         :param session: a
@@ -1247,14 +1251,14 @@ class Database(common.BaseObject, Generic[_DocumentType]):
         return self._list_collection_names(session, filter, comment, **kwargs)
 
     def _drop_helper(
-        self, name: str, session: Optional[ClientSession] = None, comment: Optional[Any] = None
+        self, name: str, session: ClientSession | None = None, comment: Any | None = None
     ) -> dict[str, Any]:
         command = {"drop": name}
         if comment is not None:
             command["comment"] = comment
 
         def inner(
-            session: Optional[ClientSession], conn: Connection, _retryable_write: bool
+            session: ClientSession | None, conn: Connection, _retryable_write: bool
         ) -> dict[str, Any]:
             return self._command(
                 conn,
@@ -1270,10 +1274,10 @@ class Database(common.BaseObject, Generic[_DocumentType]):
     @_csot.apply
     def drop_collection(
         self,
-        name_or_collection: Union[str, Collection[_DocumentTypeArg]],
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
-        encrypted_fields: Optional[Mapping[str, Any]] = None,
+        name_or_collection: str | Collection[_DocumentTypeArg],
+        session: ClientSession | None = None,
+        comment: Any | None = None,
+        encrypted_fields: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Drop a collection.
 
@@ -1287,22 +1291,21 @@ class Database(common.BaseObject, Generic[_DocumentType]):
             Queryable Encryption. For example::
 
                 {
-                  "escCollection": "enxcol_.encryptedCollection.esc",
-                  "ecocCollection": "enxcol_.encryptedCollection.ecoc",
-                  "fields": [
-                      {
-                          "path": "firstName",
-                          "keyId": Binary.from_uuid(UUID('00000000-0000-0000-0000-000000000000')),
-                          "bsonType": "string",
-                          "queries": {"queryType": "equality"}
-                      },
-                      {
-                          "path": "ssn",
-                          "keyId": Binary.from_uuid(UUID('04104104-1041-0410-4104-104104104104')),
-                          "bsonType": "string"
-                      }
-                  ]
-
+                    "escCollection": "enxcol_.encryptedCollection.esc",
+                    "ecocCollection": "enxcol_.encryptedCollection.ecoc",
+                    "fields": [
+                        {
+                            "path": "firstName",
+                            "keyId": Binary.from_uuid(UUID("00000000-0000-0000-0000-000000000000")),
+                            "bsonType": "string",
+                            "queries": {"queryType": "equality"},
+                        },
+                        {
+                            "path": "ssn",
+                            "keyId": Binary.from_uuid(UUID("04104104-1041-0410-4104-104104104104")),
+                            "bsonType": "string",
+                        },
+                    ],
                 }
 
 
@@ -1347,12 +1350,12 @@ class Database(common.BaseObject, Generic[_DocumentType]):
 
     def validate_collection(
         self,
-        name_or_collection: Union[str, Collection[_DocumentTypeArg]],
+        name_or_collection: str | Collection[_DocumentTypeArg],
         scandata: bool = False,
         full: bool = False,
-        session: Optional[ClientSession] = None,
-        background: Optional[bool] = None,
-        comment: Optional[Any] = None,
+        session: ClientSession | None = None,
+        background: bool | None = None,
+        comment: Any | None = None,
     ) -> dict[str, Any]:
         """Validate a collection.
 
@@ -1412,7 +1415,7 @@ class Database(common.BaseObject, Generic[_DocumentType]):
                 raise CollectionInvalid(f"{name} invalid: {info}")
         # Sharded results
         elif "raw" in result:
-            for _, res in result["raw"].items():
+            for res in result["raw"].values():
                 if "result" in res:
                     info = res["result"]
                     if info.find("exception") != -1 or info.find("corrupt") != -1:
@@ -1432,12 +1435,11 @@ class Database(common.BaseObject, Generic[_DocumentType]):
     def dereference(
         self,
         dbref: DBRef,
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
-    ) -> Optional[_DocumentType]:
-        """Dereference a :class:`~bson.dbref.DBRef`, getting the
-        document it points to.
+    ) -> _DocumentType | None:
+        """Dereference a :class:`~bson.dbref.DBRef`, getting the document it points to.
 
         Raises :class:`TypeError` if `dbref` is not an instance of
         :class:`~bson.dbref.DBRef`. Returns a document, or ``None`` if

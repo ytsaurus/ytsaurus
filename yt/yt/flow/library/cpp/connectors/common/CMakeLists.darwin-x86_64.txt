@@ -33,16 +33,16 @@ target_link_libraries(cpp-connectors-common PUBLIC
   library-profiling-sensors_owner
   library-cpp-common
   library-cpp-misc
+  library-cpp-status_profiler
   cpp-digest-md5
   cpp-yt-misc
 )
 
 target_sources(cpp-connectors-common PRIVATE
-  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/connectors/common/async_at_most_once_sink_base.cpp
-  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/connectors/common/delegating_async_sink_base.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/connectors/common/flow_queue_meta.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/connectors/common/ordered_async_sink_base.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/connectors/common/ordered_batching_async_sink_base.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/connectors/common/ordered_delivery_queue.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/connectors/common/ordered_source_base.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/connectors/common/ordered_source.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/connectors/common/sink_base.cpp

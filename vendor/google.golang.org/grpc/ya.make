@@ -2,13 +2,24 @@ GO_LIBRARY()
 
 LICENSE(Apache-2.0)
 
-VERSION(v1.80.0)
+VERSION(v1.85.0)
+
+IF (GO_GRPC_NOTRACE)
+    SRCS(
+        trace_notrace.go
+    )
+ELSE()
+    SRCS(
+        trace_withtrace.go
+    )
+ENDIF()
 
 SRCS(
     backoff.go
     balancer_wrapper.go
     call.go
     clientconn.go
+    clientconn_disconnect_reason_noplan9.go
     codec.go
     dialoptions.go
     doc.go
@@ -22,7 +33,6 @@ SRCS(
     stream.go
     stream_interfaces.go
     trace.go
-    trace_withtrace.go
     version.go
 )
 

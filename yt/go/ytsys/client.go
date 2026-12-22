@@ -331,6 +331,29 @@ func (c *Client) GetDataNodeDiskInfos(ctx context.Context, node *Node) ([]DataNo
 	return diskInfos, nil
 }
 
+func (c *Client) HasDiskScope(ctx context.Context, node *Node) (bool, error) {
+	type hotswapConfig struct {
+		DiskScope *struct{} `yson:"disk_scope"`
+	}
+	var config hotswapConfig
+
+	path := node.GetCypressPath().Child("orchid/config")
+	if err := c.yc.GetNode(ctx, path.Child("hotswap_manager"), &config, nil); err != nil {
+		if !yterrors.ContainsResolveError(err) {
+			return false, err
+		}
+		// The section is optional, but the node config must be readable.
+		var nodeConfig struct {
+			HotswapManager hotswapConfig `yson:"hotswap_manager"`
+		}
+		if err := c.yc.GetNode(ctx, path, &nodeConfig, nil); err != nil {
+			return false, err
+		}
+		config = nodeConfig.HotswapManager
+	}
+	return config.DiskScope != nil, nil
+}
+
 func (c *Client) GetNodeStartTime(ctx context.Context, node *Node) (*yson.Time, error) {
 	path := node.GetCypressPath().Child("orchid/service/start_time")
 
@@ -1215,6 +1238,14 @@ func (c *Client) UnsetMaintenance(ctx context.Context, component Component, requ
 	}
 
 	return nil
+}
+
+func (c *Client) GetSystemMaintenanceRequests(ctx context.Context, node *Node) (SystemMaintenanceRequestMap, error) {
+	var requests SystemMaintenanceRequestMap
+	if err := c.yc.GetNode(ctx, node.GetCypressPath().Attr(maintenanceRequestsAttr), &requests, nil); err != nil {
+		return nil, err
+	}
+	return requests, nil
 }
 
 func (c *Client) HasMaintenanceAttr(ctx context.Context, component Component) (YTBool, error) {

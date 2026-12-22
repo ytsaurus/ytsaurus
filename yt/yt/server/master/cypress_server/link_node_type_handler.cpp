@@ -1,12 +1,14 @@
 #include "link_node_type_handler.h"
+
+#include "config.h"
+#include "cypress_manager.h"
 #include "link_node.h"
 #include "link_node_proxy.h"
-#include "shard.h"
+#include "node_detail.h"
 #include "private.h"
-#include "config.h"
+#include "shard.h"
 
-#include <yt/yt/server/master/cypress_server/cypress_manager.h>
-#include <yt/yt/server/master/cypress_server/node_detail.h>
+#include <yt/yt/server/master/cell_master/bootstrap.h>
 
 #include <yt/yt/server/master/object_server/path_resolver.h>
 
@@ -33,6 +35,32 @@ using namespace NSequoiaClient;
 using namespace NTableClient;
 
 constinit const auto Logger = CypressServerLogger;
+
+////////////////////////////////////////////////////////////////////////////////
+
+bool ShouldMirrorCypressLink(TBootstrap* bootstrap, const TLinkNode* node)
+{
+    auto shard = node->GetTrunkNode()->GetShard();
+    return shard &&
+        (bootstrap->IsPrimaryMaster() || shard != bootstrap->GetCypressManager()->GetRootCypressShard());
+}
+
+void EnqueueCypressLinkResolveRows(TBootstrap* bootstrap, TLinkNode* node)
+{
+    const auto& path = node->ImmutableSequoiaProperties()->Path;
+    auto transactionId = GetObjectId(node->GetTransaction());
+
+    const auto& queueManager = bootstrap->GetGroundUpdateQueueManager();
+    queueManager->EnqueueWrite(NRecords::TPathToNodeId{
+        .Key = {.Path = MangleSequoiaPath(TRealPath(path)), .TransactionId = transactionId},
+        .NodeId = node->GetId(),
+    });
+    queueManager->EnqueueWrite(NRecords::TNodeIdToPath{
+        .Key = {.NodeId = node->GetId(), .TransactionId = transactionId},
+        .Path = path,
+        .TargetPath = node->GetTargetPath(),
+    });
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -138,12 +166,11 @@ private:
         auto originalLinkPath = cypressManager->GetNodePath(context.ServiceTrunkNode, context.Transaction) + context.UnresolvedPathSuffix;
 
         auto enableSymlinkCyclicityCheck = GetDynamicCypressManagerConfig()->EnableSymlinkCyclicityCheck;
-        auto useBetterCheckWhenRewritingPath = GetDynamicCypressManagerConfig()->UseBetterCheckWhenRewritingPath;
         if (enableSymlinkCyclicityCheck) {
             //  Make sure originalLinkPath and originalTargetPath get resolved properly.
             auto* shard = context.Shard;
-            auto linkPath = shard->MaybeRewritePath(originalLinkPath, useBetterCheckWhenRewritingPath);
-            auto targetPath = shard->MaybeRewritePath(originalTargetPath, useBetterCheckWhenRewritingPath);
+            auto linkPath = shard->MaybeRewritePath(originalLinkPath);
+            auto targetPath = shard->MaybeRewritePath(originalTargetPath);
 
             static const std::string nullService;
             static const std::string nullMethod;
@@ -280,6 +307,10 @@ private:
     {
         TBase::DoSetReachable(node);
 
+        if (!ShouldMirrorCypressLink(GetBootstrap(), node)) {
+            return;
+        }
+
         const auto& cypressManager = GetBootstrap()->GetCypressManager();
         auto pathRootType = EPathRootType::Other;
         // TODO(danilalexeev): YT-20675. Forbid the usage of '\0' in YPath.
@@ -301,19 +332,7 @@ private:
             linkPath,
             node->GetParent()->GetId());
 
-        auto transactionId = GetObjectId(node->GetTransaction());
-
-        const auto& queueManager = GetBootstrap()->GetGroundUpdateQueueManager();
-        queueManager->EnqueueWrite(NRecords::TPathToNodeId{
-            .Key = {.Path = MangleSequoiaPath(TRealPath(linkPath)), .TransactionId = transactionId},
-            .NodeId = node->GetId(),
-        });
-        queueManager->EnqueueWrite(NRecords::TNodeIdToPath{
-            .Key = {.NodeId = node->GetId(), .TransactionId = transactionId},
-            .Path = linkPath,
-            .TargetPath = node->GetTargetPath(),
-        });
-
+        EnqueueCypressLinkResolveRows(GetBootstrap(), node);
         UpdateGroundUpdateQueueManagerSequenceNumber(node);
 
         YT_TLOG_DEBUG("Link is reachable")
@@ -325,7 +344,7 @@ private:
     {
         TBase::DoSetUnreachable(node);
 
-        if (!node->ImmutableSequoiaProperties()) {
+        if (!node->ImmutableSequoiaProperties() || !ShouldMirrorCypressLink(GetBootstrap(), node)) {
             return;
         }
 

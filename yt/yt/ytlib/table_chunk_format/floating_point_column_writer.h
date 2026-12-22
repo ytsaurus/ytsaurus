@@ -13,7 +13,7 @@ std::unique_ptr<IValueColumnWriter> CreateUnversionedFloatingPointColumnWriter(
     int columnIndex,
     TDataBlockWriter* blockWriter,
     IMemoryUsageTrackerPtr memoryUsageTracker,
-    int maxValueCount = DefaultMaxSegmentValueCount);
+    int maxValueCount);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -22,7 +22,7 @@ std::unique_ptr<IValueColumnWriter> CreateVersionedDoubleColumnWriter(
     const NTableClient::TColumnSchema& columnSchema,
     TDataBlockWriter* blockWriter,
     IMemoryUsageTrackerPtr memoryUsageTracker,
-    int maxValueCount = DefaultMaxSegmentValueCount);
+    int maxValueCount);
 
 ////////////////////////////////////////////////////////////////////////////////
 

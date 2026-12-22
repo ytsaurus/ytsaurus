@@ -149,12 +149,25 @@ public:
 
     void WriteVersionedValues(TRange<TVersionedRow> rows) override
     {
-        AddValues(rows);
+        AddValues(GetColumnValues(rows, ColumnIndex_));
     }
 
     void WriteUnversionedValues(TRange<TUnversionedRow> rows) override
     {
-        AddValues(rows);
+        AddValues(GetColumnValues(rows, ColumnIndex_));
+    }
+
+    void WriteColumnarValues(
+        const IUnversionedColumnarRowBatch::TColumn& column,
+        i64 startIndex,
+        i64 valueCount,
+        TFunctionRef<void(TUnversionedValue)> onValue) override
+    {
+        if (column.Dictionary || column.Rle) {
+            AddValues(GetColumnValues(column, startIndex, valueCount), onValue);
+            return;
+        }
+        AddColumnarValues(column, startIndex, valueCount, onValue);
     }
 
     i64 GetMemoryUsage() const
@@ -215,13 +228,42 @@ private:
         }
     }
 
-    template <class TRow>
-    void AddValues(TRange<TRow> rows)
+    void AddColumnarValues(
+        const IUnversionedColumnarRowBatch::TColumn& column,
+        i64 startIndex,
+        i64 valueCount,
+        TFunctionRef<void(TUnversionedValue)> onValue)
     {
-        for (auto row : rows) {
+        constexpr int WordBitCount = std::numeric_limits<ui64>::digits;
+
+        ui64 bits = 0;
+        AppendDenseColumnarValues(
+            column,
+            startIndex,
+            valueCount,
+            onValue,
+            [&] (i64 index, TUnversionedValue value) {
+                auto bitIndex = index % WordBitCount;
+                bool bit = value.Type != EValueType::Null && value.Data.Boolean;
+                bits |= static_cast<ui64>(bit) << bitIndex;
+                if (bitIndex + 1 == WordBitCount || index + 1 == valueCount) {
+                    Values_.AppendBits(bits, bitIndex + 1);
+                    bits = 0;
+                }
+            },
+            &NullBitmap_);
+        RowCount_ += valueCount;
+        MemoryGuard_.SetSize(GetMemoryUsage());
+    }
+
+    template <class TValues, class TOnValue = TIgnoreColumnValue>
+    void AddValues(const TValues& values, const TOnValue& onValue = {})
+    {
+        for (const auto& value : values) {
+            onValue(value);
+
             ++RowCount_;
 
-            const auto& value = GetUnversionedValue(row, ColumnIndex_);
             bool isNull = value.Type == EValueType::Null;
             bool data = isNull ? false : value.Data.Boolean;
             NullBitmap_.Append(isNull);

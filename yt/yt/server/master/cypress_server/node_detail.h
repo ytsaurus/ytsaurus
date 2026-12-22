@@ -32,6 +32,9 @@
 
 #include <yt/yt/core/misc/serialize.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
+
 #include <yt/yt/core/ytree/ephemeral_node_factory.h>
 #include <yt/yt/core/ytree/fluent.h>
 #include <yt/yt/core/ytree/node_detail.h>
@@ -552,21 +555,10 @@ public:
         return NDetail::TCypressScalarTypeTraits<TValue>::NodeType;
     }
 
-    void Save(NCellMaster::TSaveContext& context) const override
-    {
-        TCypressNode::Save(context);
+private:
+    PHOENIX_DECLARE_POLYMORPHIC_TEMPLATE_TYPE(TScalarNode, 0xe26ad9d5);
 
-        using NYT::Save;
-        Save(context, Value_);
-    }
-
-    void Load(NCellMaster::TLoadContext& context) override
-    {
-        TCypressNode::Load(context);
-
-        using NYT::Load;
-        Load(context, Value_);
-    }
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_TEMPLATE_MIXIN(TScalarNode);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -793,9 +785,6 @@ public:
 
     NYTree::ENodeType GetNodeType() const override;
 
-    void Save(NCellMaster::TSaveContext& context) const override;
-    void Load(NCellMaster::TLoadContext& context) override;
-
     void AssignChildren(const NObjectServer::TObjectPartCoWPtr<TChildren>& children);
 
     int GetGCWeight() const override;
@@ -813,6 +802,10 @@ protected:
     friend class TCypressMapNodeTypeHandlerImpl;
     template <class TImpl>
     friend class TSequoiaMapNodeTypeHandlerImpl;
+
+private:
+    PHOENIX_DECLARE_POLYMORPHIC_TEMPLATE_TYPE(TMapNodeImpl, 0x09718979);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_TEMPLATE_MIXIN(TMapNodeImpl);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -923,6 +916,13 @@ protected:
 
 using TSequoiaMapNodeTypeHandler = TSequoiaMapNodeTypeHandlerImpl<TSequoiaMapNode>;
 
+template <class TNonOwnedChild>
+void Serialize(const TMapNodeChildren<TNonOwnedChild>& children, NYson::IYsonConsumer* consumer);
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NCypressServer
+
+#define NODE_DETAIL_INL_H_
+#include "node_detail-inl.h"
+#undef NODE_DETAIL_INL_H_

@@ -1,6 +1,7 @@
 #include "unordered_chunk_pool.h"
 
 #include "helpers.h"
+#include "input_chunk_mapping.h"
 #include "job_size_adjuster.h"
 #include "job_manager.h"
 
@@ -13,6 +14,8 @@
 #include <yt/yt/ytlib/chunk_client/input_chunk.h>
 
 #include <yt/yt/library/random/bernoulli_sampler.h>
+
+#include <yt/yt/core/concurrency/context_switch.h>
 
 #include <yt/yt/core/logging/logger_owner.h>
 
@@ -49,7 +52,7 @@ DEFINE_ENUM(EFinishAddingStripesReason,
 class TUnorderedChunkPool
     : public TChunkPoolInputBase
     , public TChunkPoolOutputWithCountersBase
-    , public IPersistentChunkPool
+    , public IUnorderedChunkPool
     , public TJobSplittingBase
     , public virtual TLoggerOwner
 {
@@ -69,6 +72,7 @@ public:
         TInputStreamDirectory directory)
         : JobSizeConstraints_(options.JobSizeConstraints)
         , Sampler_(JobSizeConstraints_->GetSamplingRate(), JobSizeConstraints_->GetSamplingSeed())
+        , AdjustedDataWeightPerJob_(JobSizeConstraints_->GetDataWeightPerJob())
         , MinTeleportChunkSize_(options.MinTeleportChunkSize)
         , MinTeleportChunkDataWeight_(options.MinTeleportChunkDataWeight)
         , SliceErasureChunksByParts_(options.SliceErasureChunksByParts)
@@ -154,6 +158,7 @@ public:
         TChunkPoolInputBase::Finish();
 
         UpdateFreeJobCounter();
+        ConsiderAdjustingJobSize();
 
         // Option allows building only single job to allow job size adjuster adjust the size of future jobs.
         if (BuildFirstJobOnFinishedInput_ && AddJobToJobManager()) {
@@ -213,16 +218,7 @@ public:
 
         if (!ExtractedStripes_.contains(cookie)) {
             Register(cookie);
-            const auto& statistics = suspendableStripe.GetStatistics();
-
-            FreeDataWeightCounter_->AddSuspended(-statistics.DataWeight);
-            YT_VERIFY(FreeDataWeightCounter_->GetSuspended() >= 0);
-
-            FreeCompressedDataSizeCounter_->AddSuspended(-statistics.CompressedDataSize);
-            YT_VERIFY(FreeCompressedDataSizeCounter_->GetSuspended() >= 0);
-
-            FreeRowCounter_->AddSuspended(-statistics.RowCount);
-            YT_VERIFY(FreeRowCounter_->GetSuspended() >= 0);
+            SubtractSuspendedStripeStatistics(suspendableStripe.GetStatistics());
         }
 
         JobManager_->Resume(cookie);
@@ -318,13 +314,13 @@ public:
             RegisterChildCookies(jobSummary.Id, cookie, std::move(childCookies));
         }
 
-        //! If we don't have enough pending jobs - don't adjust data size per job.
-        if (JobSizeAdjuster_ && JobCounter_->GetPending() > JobCounter_->GetRunning()) {
+        JobManager_->Completed(cookie, jobSummary.InterruptionReason);
+
+        if (JobSizeAdjuster_) {
             JobSizeAdjuster_->UpdateStatistics(jobSummary);
-            UpdateFreeJobCounter();
         }
 
-        JobManager_->Completed(cookie, jobSummary.InterruptionReason);
+        ConsiderAdjustingJobSize();
         CheckCompleted();
     }
 
@@ -390,6 +386,22 @@ public:
         CheckCompleted();
     }
 
+    void TeleportRemainingChunks(const TInputChunkMappingPtr& chunkMapping) override
+    {
+        YT_VERIFY(Finished);
+        YT_VERIFY(JobCounter_->GetRunning() == 0);
+        YT_VERIFY(!JobSizeConstraints_->GetSamplingRate());
+
+        // Teleportation and input discard must be atomic.
+        NConcurrency::TForbidContextSwitchGuard guard;
+
+        for (const auto& dataSlice : GetRemainingInput(chunkMapping)) {
+            YT_VERIFY(TryTeleportChunk(dataSlice));
+        }
+
+        DiscardRemainingInput();
+    }
+
 private:
     //! A mapping between input cookies (that are returned and used by controllers) and internal smaller
     //! stripe cookies that are obtained by slicing the input stripes.
@@ -402,7 +414,9 @@ private:
     IJobSizeConstraintsPtr JobSizeConstraints_;
     //! Used both for stripe sampling and teleport chunk sampling.
     TBernoulliSampler Sampler_;
-    std::unique_ptr<IJobSizeAdjuster> JobSizeAdjuster_;
+
+    IJobSizeAdjusterPtr JobSizeAdjuster_;
+    i64 AdjustedDataWeightPerJob_ = 0;
 
     //! Indexes in #Stripes.
     THashSet<int> FreeStripes_;
@@ -446,6 +460,79 @@ private:
     ESingleChunkTeleportStrategy SingleChunkTeleportStrategy_ = ESingleChunkTeleportStrategy::Disabled;
 
     bool BuildFirstJobOnFinishedInput_ = false;
+
+    std::vector<TDataSlicePtr> GetRemainingInput(const TInputChunkMappingPtr& chunkMapping) const
+    {
+        YT_VERIFY(chunkMapping);
+
+        std::vector<TDataSlicePtr> slices;
+        for (const auto& [stripeIndex, stripe] : SEnumerate(Stripes_)) {
+            if (ExtractedStripes_.contains(stripeIndex) && !JobManager_->IsRemainingInput(stripeIndex)) {
+                continue;
+            }
+
+            auto mappedStripe = chunkMapping->GetMappedStripe(stripe.GetStripe());
+            std::ranges::copy(mappedStripe.Stripe->DataSlices(), std::back_inserter(slices));
+        }
+        return slices;
+    }
+
+    void DiscardRemainingInput()
+    {
+        YT_VERIFY(Finished);
+        YT_VERIFY(JobCounter_->GetRunning() == 0);
+
+        for (const auto& [stripeIndex, stripe] : SEnumerate(Stripes_)) {
+            if (ExtractedStripes_.contains(stripeIndex)) {
+                continue;
+            }
+
+            if (stripe.IsSuspended()) {
+                SubtractSuspendedStripeStatistics(stripe.GetStatistics());
+            } else {
+                Unregister(stripeIndex);
+            }
+
+            EmplaceOrCrash(ExtractedStripes_, stripeIndex);
+        }
+
+        for (const auto& counter : {FreeDataWeightCounter_, FreeCompressedDataSizeCounter_, FreeRowCounter_}) {
+            YT_VERIFY(counter->GetPending() == 0);
+            YT_VERIFY(counter->GetSuspended() == 0);
+        }
+
+        JobManager_->DiscardPendingJobs();
+        UpdateFreeJobCounter();
+        CheckCompleted();
+        YT_VERIFY(IsCompleted());
+    }
+
+    void SubtractSuspendedStripeStatistics(const TChunkStripeStatistics& statistics)
+    {
+        FreeDataWeightCounter_->AddSuspended(-statistics.DataWeight);
+        YT_VERIFY(FreeDataWeightCounter_->GetSuspended() >= 0);
+
+        FreeCompressedDataSizeCounter_->AddSuspended(-statistics.CompressedDataSize);
+        YT_VERIFY(FreeCompressedDataSizeCounter_->GetSuspended() >= 0);
+
+        FreeRowCounter_->AddSuspended(-statistics.RowCount);
+        YT_VERIFY(FreeRowCounter_->GetSuspended() >= 0);
+    }
+
+    void ConsiderAdjustingJobSize()
+    {
+        if (!JobSizeAdjuster_ ||
+            JobCounter_->GetPending() <= JobCounter_->GetRunning())
+        {
+            return;
+        }
+
+        AdjustedDataWeightPerJob_ = std::clamp<i64>(
+            JobSizeAdjuster_->GetDataWeightPerJob(),
+            1,
+            JobSizeConstraints_->GetMaxDataWeightPerJob());
+        UpdateFreeJobCounter();
+    }
 
     //! Teleport (move to destination pool) trivial (complete), unversioned, teleportable chunk.
     bool TryTeleportChunk(const TDataSlicePtr& dataSlice)
@@ -684,7 +771,7 @@ private:
     i64 GetAdjustedDataWeightPerJob() const
     {
         return std::clamp<i64>(
-            JobSizeAdjuster_ ? JobSizeAdjuster_->GetDataWeightPerJob() : JobSizeConstraints_->GetDataWeightPerJob(),
+            AdjustedDataWeightPerJob_,
             1,
             JobSizeConstraints_->GetMaxDataWeightPerJob());
     }
@@ -986,7 +1073,6 @@ private:
         }
     }
 
-    PHOENIX_DECLARE_FRIEND();
     PHOENIX_DECLARE_POLYMORPHIC_TYPE(TUnorderedChunkPool, 0xbacd26ad);
 };
 
@@ -1018,6 +1104,7 @@ void TUnorderedChunkPool::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(22, SingleChunkTeleportStrategy_);
     PHOENIX_REGISTER_FIELD(24, FreeCompressedDataSizeCounter_);
     PHOENIX_REGISTER_FIELD(25, BuildFirstJobOnFinishedInput_);
+    PHOENIX_REGISTER_FIELD(26, AdjustedDataWeightPerJob_);
 
 }
 
@@ -1035,7 +1122,7 @@ PHOENIX_DEFINE_TYPE(TUnorderedChunkPool::TLocalityEntry);
 
 ////////////////////////////////////////////////////////////////////////////////
 
-IPersistentChunkPoolPtr CreateUnorderedChunkPool(
+IUnorderedChunkPoolPtr CreateUnorderedChunkPool(
     const TUnorderedChunkPoolOptions& options,
     TInputStreamDirectory directory)
 {

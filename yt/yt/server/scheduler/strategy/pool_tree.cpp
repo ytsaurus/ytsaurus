@@ -54,7 +54,7 @@
 
 #include <library/cpp/yt/memory/atomic_intrusive_ptr.h>
 
-#include <library/cpp/yt/threading/spin_lock.h>
+#include <library/cpp/yt/system/spin_lock.h>
 
 namespace NYT::NScheduler::NStrategy {
 
@@ -89,6 +89,40 @@ struct TFairShareUpdateResult
 
     std::vector<TError> Errors;
 };
+
+////////////////////////////////////////////////////////////////////////////////
+
+TError CheckStaticConfigOptions(
+    const std::string& treeId,
+    const TStrategyTreeConfigPtr& runtimeConfig,
+    const TStrategyTreeConfigPtr& configuredConfig)
+{
+    std::vector<TError> errors;
+
+    auto checkOption = [&] (TStringBuf option, const auto& runtimeValue, const auto& configuredValue) {
+        if (runtimeValue != configuredValue) {
+            errors.push_back(TError("Static pool tree config option %Qv cannot be changed dynamically", option)
+                .With("option", option)
+                .With("runtime_value", runtimeValue)
+                .With("configured_value", configuredValue));
+        }
+    };
+
+    checkOption("policy_kind", runtimeConfig->PolicyKind, configuredConfig->PolicyKind);
+    checkOption(
+        "gpu_scheduling_policy/mode",
+        runtimeConfig->GpuSchedulingPolicy->Mode,
+        configuredConfig->GpuSchedulingPolicy->Mode);
+    checkOption(
+        "gpu_scheduling_policy/full_host_allocation_gpu_demand",
+        runtimeConfig->GpuSchedulingPolicy->FullHostAllocationGpuDemand,
+        configuredConfig->GpuSchedulingPolicy->FullHostAllocationGpuDemand);
+
+    return errors.empty()
+        ? TError()
+        : TError("Static config options of pool tree %Qv differ from their runtime values", treeId)
+            .With(std::move(errors));
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -189,7 +223,7 @@ private:
     TInstant LastLocalUpdateTime_;
 
     // This maps is updated rarely and accessed from Control thread.
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, Lock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
     THashMap<std::string, TResourceVolume> PoolToAccumulatedResourceUsage_;
     THashMap<TOperationId, TAccumulatedResourceDistribution> OperationIdToAccumulatedResourceDistribution_;
     TInstant LastUpdateTime_;
@@ -348,6 +382,12 @@ public:
         SchedulingPolicy_->Initialize();
         DryRunGpuSchedulingPolicy_->Initialize();
 
+        MinNodeResourceLimitsCheckExecutor_ = New<TPeriodicExecutor>(
+            StrategyHost_->GetControlInvoker(EControlQueue::Strategy),
+            BIND(&TPoolTree::CheckMinNodeResourceLimits, MakeWeak(this)),
+            Config_->MinNodeResourceLimitsCheckPeriod);
+        MinNodeResourceLimitsCheckExecutor_->Start();
+
         YT_TLOG_INFO("Pool tree created");
     }
 
@@ -390,7 +430,22 @@ public:
             ESchedulerAlertType::UnrecognizedPoolTreeConfigOptions,
             unrecognizedConfgOptionsError);
 
-        auto configNode = ConvertToNode(config);
+        auto staticConfigOptionsError = CheckStaticConfigOptions(TreeId_, Config_, config);
+        Host_->SetSchedulerTreeAlert(
+            TreeId_,
+            ESchedulerAlertType::StaticPoolTreeConfigMismatch,
+            staticConfigOptionsError);
+
+        auto effectiveConfig = config;
+        if (!staticConfigOptionsError.IsOK()) {
+            effectiveConfig = CloneYsonStruct(config);
+            effectiveConfig->PolicyKind = Config_->PolicyKind;
+            effectiveConfig->GpuSchedulingPolicy->Mode = Config_->GpuSchedulingPolicy->Mode;
+            effectiveConfig->GpuSchedulingPolicy->FullHostAllocationGpuDemand =
+                Config_->GpuSchedulingPolicy->FullHostAllocationGpuDemand;
+        }
+
+        auto configNode = ConvertToNode(effectiveConfig);
         if (AreNodesEqual(configNode, ConfigNode_)) {
             // Offload destroying config node.
             StrategyHost_->GetBackgroundInvoker()->Invoke(BIND([configNode = std::move(configNode)] { }));
@@ -399,13 +454,15 @@ public:
 
         auto oldConfig = Config_;
 
-        Config_ = config;
+        Config_ = std::move(effectiveConfig);
         ConfigNode_ = std::move(configNode);
         RootElement_->UpdateTreeConfig(Config_);
         ResourceTree_->UpdateConfig(Config_);
 
         SchedulingPolicy_->UpdateConfig(Config_);
         DryRunGpuSchedulingPolicy_->UpdateConfig(Config_);
+
+        MinNodeResourceLimitsCheckExecutor_->SetPeriod(Config_->MinNodeResourceLimitsCheckPeriod);
 
         auto pool = FindPool(Config_->DefaultParentPool);
         if (!pool && Config_->DefaultParentPool != RootPoolName) {
@@ -903,7 +960,11 @@ public:
                     if (pool->IsEmpty()) {
                         UnregisterPool(pool);
                     } else {
+                        bool lightweightOperationsEnabledBefore = pool->GetEffectiveLightweightOperationsEnabled();
                         pool->SetDefaultConfig();
+                        if (lightweightOperationsEnabledBefore != pool->GetEffectiveLightweightOperationsEnabled()) {
+                            ReaccountLightweightRunningOperationsInPool(pool);
+                        }
 
                         auto defaultParent = GetDefaultParentPoolForUser(updatePoolAction.Name);
                         if (pool->GetId() == defaultParent->GetId()) {  // Someone is deleting default pool.
@@ -1381,6 +1442,9 @@ private:
 
     const std::vector<IInvokerPtr> FeasibleInvokers_;
 
+    TPeriodicExecutorPtr MinNodeResourceLimitsCheckExecutor_;
+    THashMap<std::string, TInstant> NodeToResourceLimitsViolationStartTime_;
+
 
     INodePtr LastPoolsNodeUpdate_;
     TError LastPoolsNodeUpdateError_;
@@ -1838,6 +1902,102 @@ private:
     mutable TResourceDistributionAccumulator AccumulatedOperationsResourceDistributionForProfiling_;
     mutable TResourceDistributionAccumulator AccumulatedOperationsResourceDistributionForLogging_;
 
+    void CheckMinNodeResourceLimits()
+    {
+        YT_ASSERT_INVOKER_AFFINITY(StrategyHost_->GetControlInvoker(EControlQueue::Strategy));
+
+        static const int MaxViolatingNodesInError = 10;
+
+        if (!Host_->IsConnected()) {
+            return;
+        }
+
+        auto now = TInstant::Now();
+        auto gracePeriod = Config_->MinNodeResourceLimitsViolationTimeout;
+        auto minResourceLimits = ToJobResources(Config_->MinNodeResourceLimits, TJobResources());
+        i64 minDiskSpace = Config_->MinNodeResourceLimits->DiskSpace.value_or(0);
+
+        THashMap<std::string, TError> currentlyViolatingNodes;
+        for (const auto& descriptor : SchedulingPolicy_->GetNodeDescriptors()) {
+            // Ignore nodes with disabled jobs.
+            if (descriptor->ResourceLimits.GetUserSlots() == 0) {
+                continue;
+            }
+
+            i64 maxDiskSpace = 0;
+            for (const auto& locationResources : descriptor->DiskResources.DiskLocationResources) {
+                maxDiskSpace = std::max(maxDiskSpace, locationResources.Limit);
+            }
+
+            std::vector<TError> resourceErrors;
+            auto checkResource = [&] (TStringBuf resource, const auto& actualLimit, const auto& minLimit) {
+                if (actualLimit < minLimit) {
+                    resourceErrors.push_back(
+                        TError("Node %Qv limit is below the configured minimum", resource)
+                            .With("resource", resource)
+                            .With("resource_limit", actualLimit)
+                            .With("min_resource_limit", minLimit));
+                }
+            };
+
+            const auto& resourceLimits = descriptor->ResourceLimits;
+            checkResource("user_slots", resourceLimits.GetUserSlots(), minResourceLimits.GetUserSlots());
+            checkResource("cpu", resourceLimits.GetCpu(), minResourceLimits.GetCpu());
+            checkResource("gpu", resourceLimits.GetGpu(), minResourceLimits.GetGpu());
+            checkResource("memory", resourceLimits.GetMemory(), minResourceLimits.GetMemory());
+            checkResource("network", resourceLimits.GetNetwork(), minResourceLimits.GetNetwork());
+            checkResource("disk_space", maxDiskSpace, minDiskSpace);
+
+            if (!resourceErrors.empty()) {
+                const auto& address = descriptor->GetDefaultAddress();
+                currentlyViolatingNodes.emplace(
+                    address,
+                    TError("Node %Qv has insufficient resource limits", address)
+                        .With("node_address", address)
+                        .With(std::move(resourceErrors)));
+            }
+        }
+
+        std::vector<std::string> addressesToRemove;
+        for (const auto& [address, _] : NodeToResourceLimitsViolationStartTime_) {
+            if (!currentlyViolatingNodes.contains(address)) {
+                addressesToRemove.push_back(address);
+            }
+        }
+        for (const auto& address : addressesToRemove) {
+            NodeToResourceLimitsViolationStartTime_.erase(address);
+        }
+
+        for (const auto& [address, _] : currentlyViolatingNodes) {
+            NodeToResourceLimitsViolationStartTime_.emplace(address, now);
+        }
+
+        std::vector<std::string> violatingNodes;
+        for (const auto& [address, violationStartTime] : NodeToResourceLimitsViolationStartTime_) {
+            if (now >= violationStartTime + gracePeriod) {
+                violatingNodes.push_back(address);
+            }
+        }
+
+        TError error;
+        if (violatingNodes.size() > 0) {
+            error = TError("Found violating nodes in tree %Qv", TreeId_);
+            if (violatingNodes.size() > MaxViolatingNodesInError) {
+                violatingNodes.resize(MaxViolatingNodesInError);
+                error = error.With("violating_nodes_truncated", true);
+            }
+            error = error.With("violating_nodes", violatingNodes);
+
+            std::vector<TError> nodeErrors;
+            for (const auto& address : violatingNodes) {
+                nodeErrors.push_back(std::move(GetOrCrash(currentlyViolatingNodes, address)));
+            }
+            error = error.With(std::move(nodeErrors));
+        }
+
+        Host_->SetSchedulerTreeAlert(TreeId_, ESchedulerAlertType::NodesWithInsufficientResourceLimits, error);
+    }
+
     void ThrowOrchidIsNotReady() const
     {
         THROW_ERROR_EXCEPTION("Pool tree orchid is not ready yet")
@@ -1926,6 +2086,7 @@ private:
                             .IntegralPoolCapacitySaturationPeriod = config->IntegralGuarantees->PoolCapacitySaturationPeriod,
                             .IntegralSmoothPeriod = config->IntegralGuarantees->SmoothPeriod,
                             .EnableStepFunctionForGangOperations = config->EnableStepFunctionForGangOperations,
+                            .EnableDiscreteFairShareRedistribution = config->EnableDiscreteFairShareRedistribution,
                             .EnableFifoChildrenReorderingForGuaranteeUtilization =
                                 config->EnableFifoChildrenReorderingForGuaranteeUtilization,
                             .EnableImprovedFairShareByFitFactorComputation = config->EnableImprovedFairShareByFitFactorComputation,
@@ -1933,6 +2094,8 @@ private:
                                 config->EnableImprovedFairShareByFitFactorComputationDistributionGap,
                             .EnableFastFifoFairShareByFitFactorComputation =
                                 config->EnableFastFifoFairShareByFitFactorComputation,
+                            .EnablePromisedGuaranteeFairShareForLeafPoolsComputation =
+                                config->EnablePromisedGuaranteeFairShareForLeafPoolsComputation,
                         },
                         fairShareUpdateResult.ResourceLimits,
                         now,
@@ -3066,14 +3229,65 @@ private:
 
         YT_VERIFY(treeSnapshot);
 
-        StrategyHost_->LogAccumulatedUsageEventFluently(TInstant::Now())
-            .Item(EventLogPoolTreeKey).Value(TreeId_)
-            .Item("pools").BeginMap()
-                .Do(BIND(&TPoolTree::DoBuildPoolsStructureInfo, Unretained(this), ConstRef(treeSnapshot)))
-            .EndMap()
-            .Item("operations").BeginMap()
-                .Do(BIND(&TPoolTree::DoBuildOperationsAccumulatedResourceDistribution, Unretained(this), ConstRef(treeSnapshot)))
-            .EndMap();
+        auto accumulatedUsageInfoEventId = TGuid::Create();
+        auto now = TInstant::Now();
+
+        std::vector<TYsonString> splitPoolsInfo;
+        TYsonMapFragmentBatcher poolsConsumer(&splitPoolsInfo, treeSnapshot->TreeConfig()->MaxAccumulatedUsageLogPoolBatchSize);
+        BuildYsonMapFragmentFluently(&poolsConsumer)
+            .Do(BIND(&TPoolTree::DoBuildPoolsStructureInfo, Unretained(this), ConstRef(treeSnapshot)));
+        poolsConsumer.Flush();
+
+        std::vector<TYsonString> splitOperationsInfo;
+        TYsonMapFragmentBatcher operationsConsumer(&splitOperationsInfo, treeSnapshot->TreeConfig()->MaxAccumulatedUsageLogOperationBatchSize);
+        BuildYsonMapFragmentFluently(&operationsConsumer)
+            .Do(BIND(&TPoolTree::DoBuildOperationsAccumulatedResourceDistribution, Unretained(this), ConstRef(treeSnapshot)));
+        operationsConsumer.Flush();
+
+        bool splitEvent = splitPoolsInfo.size() > 1 || splitOperationsInfo.size() > 1;
+        auto logAccumulatedUsageEventFluently = [&] {
+            return StrategyHost_->LogAccumulatedUsageEventFluently(now)
+                .Item(EventLogPoolTreeKey).Value(TreeId_)
+                .Item("accumulated_usage_info_event_id").Value(accumulatedUsageInfoEventId)
+                .Item("tree_snapshot_id").Value(treeSnapshot->GetId())
+                .DoIf(splitEvent, [&] (TFluentMap fluent) {
+                    fluent
+                        .Item("pools_batch_count").Value(std::ssize(splitPoolsInfo))
+                        .Item("operations_batch_count").Value(std::ssize(splitOperationsInfo));
+                });
+        };
+
+        // Preserve the combined event for existing clients until batching is needed.
+        if (!splitEvent) {
+            logAccumulatedUsageEventFluently()
+                .Item("pools").BeginMap()
+                    .DoFor(splitPoolsInfo, [] (TFluentMap fluent, const TYsonString& batch) {
+                        fluent.Items(batch);
+                    })
+                .EndMap()
+                .Item("operations").BeginMap()
+                    .DoFor(splitOperationsInfo, [] (TFluentMap fluent, const TYsonString& batch) {
+                        fluent.Items(batch);
+                    })
+                .EndMap();
+            return;
+        }
+
+        for (int batchIndex = 0; batchIndex < std::ssize(splitPoolsInfo); ++batchIndex) {
+            logAccumulatedUsageEventFluently()
+                .Item("pools_batch_index").Value(batchIndex)
+                .Item("pools").BeginMap()
+                    .Items(splitPoolsInfo[batchIndex])
+                .EndMap();
+        }
+
+        for (int batchIndex = 0; batchIndex < std::ssize(splitOperationsInfo); ++batchIndex) {
+            logAccumulatedUsageEventFluently()
+                .Item("operations_batch_index").Value(batchIndex)
+                .Item("operations").BeginMap()
+                    .Items(splitOperationsInfo[batchIndex])
+                .EndMap();
+        }
     }
 
     void EssentialLogFairShareAt(TInstant now) const override
@@ -3479,6 +3693,10 @@ private:
             .Item("probing").Value(element->GetRuntimeParameters()->Probing)
             .Item("offloading").Value(element->GetRuntimeParameters()->Offloading)
             .Item("starving_since").Value(element->GetStarvingSince())
+            .Item("below_fair_share_since").Value(element->GetBelowFairShareSince())
+            .Item("below_promised_guarantee_share_since").Value(element->GetBelowPromisedGuaranteeShareSince())
+            .Item("below_fair_share_without_tolerance_since").Value(element->GetBelowFairShareWithoutToleranceSince())
+            .Item("below_promised_guarantee_share_without_tolerance_since").Value(element->GetBelowPromisedGuaranteeShareWithoutToleranceSince())
             .Item("lightweight").Value(element->IsLightweight())
             .Item("is_gang").Value(element->IsGang())
             .Item("disk_request_media").DoListFor(element->DiskRequestMedia(), [&] (TFluentList fluent, int mediumIndex) {
@@ -3507,6 +3725,7 @@ private:
         // Also rethink which scalar fields should be exported to Orchid.
         fluent
             .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "scheduling_status", element->GetStatus())
+            .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "scheduling_status_without_tolerance", element->GetStatusWithoutTolerance())
             .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "starvation_status", element->GetStarvationStatus())
             .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(
                 filter,
@@ -3590,6 +3809,9 @@ private:
             // COMPAT(eshcherbin, YT-24083): Deprecate old *_ratio and *_share terms.
             .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "fair_share_ratio", MaxComponent(attributes.FairShare.Total))
             .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "detailed_fair_share", attributes.FairShare)
+            .DoIf(treeSnapshot->TreeConfig()->EnableDiscreteFairShareRedistribution, [&] (TFluentMap fluent) {
+                fluent.ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "continuous_fair_share", attributes.ContinuousFairShare);
+            })
             .ITEM_DO_IF_SUITABLE_FOR_FILTER(
                 filter,
                 "detailed_dominant_fair_share",
@@ -3601,6 +3823,11 @@ private:
                 filter,
                 "detailed_dominant_promised_guarantee_fair_share",
                 std::bind(&SerializeDominant, std::cref(attributes.PromisedGuaranteeFairShare), std::placeholders::_1))
+            .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "promised_guarantee_deficit_share", element->PostUpdateAttributes().PromisedGuaranteeDeficitShare)
+            .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(
+                filter,
+                "promised_guarantee_deficit_resources",
+                element->GetTotalResourceLimits() * element->PostUpdateAttributes().PromisedGuaranteeDeficitShare)
 
             .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "estimated_guarantee_share", attributes.EstimatedGuaranteeShare)
             .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "dominant_estimated_guarantee_share", MaxComponent(attributes.EstimatedGuaranteeShare))

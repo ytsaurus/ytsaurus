@@ -20,7 +20,7 @@ public:
     void Configure(const TNativeAuthenticationManagerConfigPtr& config);
     void Reconfigure(const TNativeAuthenticationManagerDynamicConfigPtr& config);
 
-    IDynamicTvmServicePtr GetTvmService() const;
+    IDynamicTvmServicePtr TryGetTvmService() const;
     bool IsValidationEnabled() const;
     bool IsSubmissionEnabled() const;
     bool WarnOnUnauthenticated() const;

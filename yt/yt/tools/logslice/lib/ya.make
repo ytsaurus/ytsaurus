@@ -8,9 +8,10 @@ SRCS(
 )
 
 PEERDIR(
-    library/cpp/streams/zstd
+    yt/yt/library/log_parser
     library/cpp/yt/assert
     library/cpp/yt/error
+    library/cpp/yt/misc
 )
 
 END()

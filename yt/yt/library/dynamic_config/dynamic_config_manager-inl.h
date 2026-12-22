@@ -93,7 +93,7 @@ std::vector<TError> TDynamicConfigManagerBase<TConfig>::GetErrors() const
 }
 
 template <typename TConfig>
-std::vector<TError> TDynamicConfigManagerBase<TConfig>::LockedGetErrors(const TGuard<NThreading::TSpinLock>& /*guard*/) const
+std::vector<TError> TDynamicConfigManagerBase<TConfig>::LockedGetErrors(const TGuard<TSpinLock>& /*guard*/) const
 {
     std::vector<TError> errors;
     if (!UpdateError_.IsOK()) {
@@ -158,6 +158,22 @@ TFuture<void> TDynamicConfigManagerBase<TConfig>::GetConfigLoadedFuture() const
 }
 
 template <typename TConfig>
+bool TDynamicConfigManagerBase<TConfig>::LoadConfigFromSnapshot(const NYTree::IMapNodePtr& configNode)
+{
+    YT_ASSERT_INVOKER_AFFINITY(Invoker_);
+
+    try {
+        ApplyConfigNode(configNode, configNode);
+        ConfigLoadedPromise_.TrySet();
+        return true;
+    } catch (const std::exception& ex) {
+        YT_TLOG_WARNING("Failed to apply dynamic config from snapshot")
+            .With(ex);
+        return false;
+    }
+}
+
+template <typename TConfig>
 std::vector<std::string> TDynamicConfigManagerBase<TConfig>::GetInstanceTags() const
 {
     YT_UNIMPLEMENTED();
@@ -203,13 +219,22 @@ bool TDynamicConfigManagerBase<TConfig>::TryUpdateConfig()
     getOptions.SuppressTransactionCoordinatorSync = Options_.SuppressTransactionCoordinatorSync;
     auto configOrError = NConcurrency::WaitFor(Client_->GetNode(Options_.ConfigPath, getOptions));
 
+    auto fetch = TConfigFetch{
+        .Config = configOrError.IsOK() ? configOrError.Value() : NYson::TYsonString(),
+        .InstanceTags = Options_.ConfigIsTagged ? GetInstanceTags() : std::vector<std::string>(),
+    };
+    // The applied config depends only on the fetched config and tags.
+    if (configOrError.IsOK() && LastProcessedFetch_ == fetch) {
+        return false;
+    }
+
     NYTree::IMapNodePtr matchedConfigNode;
     NYTree::IMapNodePtr configNode;
     if (configOrError.IsOK()) {
         configNode = NYTree::ConvertTo<NYTree::IMapNodePtr>(configOrError.Value());
 
         if (Options_.ConfigIsTagged) {
-            auto instanceTags = GetInstanceTags();
+            const auto& instanceTags = fetch.InstanceTags;
             if (instanceTags != InstanceTags_) {
                 YT_TLOG_INFO("Instance tags list has changed")
                     .With("OldTagList", InstanceTags_)
@@ -277,16 +302,28 @@ bool TDynamicConfigManagerBase<TConfig>::TryUpdateConfig()
     }
 
     matchedConfigNode = PatchNode(BaseConfigNode_, matchedConfigNode)->AsMap();
-    if (AreNodesEqual(matchedConfigNode, AppliedConfigNode_)) {
+    auto changed = ApplyConfigNode(matchedConfigNode, configNode);
+    LastProcessedFetch_ = std::move(fetch);
+    return changed;
+}
+
+template <typename TConfig>
+bool TDynamicConfigManagerBase<TConfig>::ApplyConfigNode(
+    NYTree::IMapNodePtr configNode,
+    NYTree::IMapNodePtr sourceConfigNode)
+{
+    YT_ASSERT_INVOKER_AFFINITY(Invoker_);
+
+    if (AreNodesEqual(configNode, AppliedConfigNode_)) {
         auto guard = Guard(SpinLock_);
-        std::swap(LastAppliedConfigPatchNode_, configNode);
+        std::swap(LastAppliedConfigPatchNode_, sourceConfigNode);
         return false;
     }
 
     auto newConfig = New<TConfig>();
     newConfig->SetUnrecognizedStrategy(NYTree::EUnrecognizedStrategy::KeepRecursive);
     try {
-        newConfig->Load(matchedConfigNode);
+        newConfig->Load(configNode);
     } catch (const std::exception& ex) {
         THROW_ERROR_EXCEPTION(
             NDynamicConfig::EErrorCode::InvalidDynamicConfig,
@@ -319,9 +356,9 @@ bool TDynamicConfigManagerBase<TConfig>::TryUpdateConfig()
 
     {
         auto guard = Guard(SpinLock_);
-        std::swap(AppliedConfigNode_, matchedConfigNode);
+        std::swap(AppliedConfigNode_, configNode);
         std::swap(AppliedConfig_, newConfig);
-        std::swap(LastAppliedConfigPatchNode_, configNode);
+        std::swap(LastAppliedConfigPatchNode_, sourceConfigNode);
         LastConfigChangeTime_ = TInstant::Now();
     }
 

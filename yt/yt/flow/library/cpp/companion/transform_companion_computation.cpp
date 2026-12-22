@@ -21,7 +21,7 @@ void TCompanionDynamicParameters::Register(TRegistrar /*registrar*/)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TTransformCompanionComputation::ValidateSpec(const TComputationSpec& spec)
+void TTransformCompanionComputation::ValidateSpec(const TComputationSpec& spec, const TSpecValidationContext& /*context*/)
 {
     ValidateExternalStateManagersAutoPreload(spec);
 }
@@ -52,14 +52,20 @@ void TTransformCompanionComputation::DoInit(IJobInitContextPtr initContext)
         ValidateCompanionStateFormat(adapter->Describe());
         ExternalStateAdapters_[stateName] = std::move(adapter);
     }
-    for (const auto& stateName : GetKeys(GetSpec()->ExternalStateJoiners)) {
-        YT_TLOG_DEBUG("Initializing JoinedStateAdapter")
-            .With("StateName", stateName);
-        auto adapter = initContext->CreateJoinedCompanionStateAdapter(stateName);
-        ValidateCompanionStateFormat(adapter->Describe());
-        JoinedStateAdapters_[stateName] = std::move(adapter);
-    }
+
+    JoinedStateAdapters_ = CreateJoinedStateAdapters(initContext);
+
     YT_TLOG_DEBUG("DoInit finished");
+}
+
+void TTransformCompanionComputation::AddWatermarks(
+    const TCompanionProcessRequestPtr& request,
+    const TComputationSpec& spec,
+    const TWatermarkStatePtr& watermarkState)
+{
+    for (const auto& streamId : Concatenate(spec.InputStreamIds, GetKeys(spec.TimerStreams))) {
+        request->Watermarks.push_back(MakeStreamWatermark(watermarkState, streamId));
+    }
 }
 
 void TTransformCompanionComputation::DoProcess(
@@ -84,10 +90,10 @@ void TTransformCompanionComputation::DoProcess(
     THashMap<TMessageId, TInputVisitConstPtr> visitMap;
 
     // Map of Map to internal state accessors for the current epoch. Updated by companion response.
-    THashMap<std::string, THashMap<TKey, TStateAccessor<TCompanionState>>> internalStateMap;
+    THashMap<TStateName, THashMap<TKey, TStateAccessor<TCompanionState>>> internalStateMap;
     // Keys already encoded per external state; response items are validated against this set
     // and applied back through the adapters.
-    THashMap<std::string, THashSet<TKey>> externalStateKeys;
+    THashMap<TStateName, THashSet<TKey>> externalStateKeys;
 
     auto addInternalStatesForKey = [&] (const TKey& key) {
         for (const auto& [stateName, stateClient] : InternalStateClients_) {
@@ -122,6 +128,7 @@ void TTransformCompanionComputation::DoProcess(
             .Schema = descriptor.Schema,
             .Format = descriptor.Format,
             .ProtoType = descriptor.ProtoType,
+            .Timestamp = descriptor.Timestamp,
         };
         request->ExternalStates.emplace(stateName, std::move(holder));
     }
@@ -174,12 +181,7 @@ void TTransformCompanionComputation::DoProcess(
 
     AddJoinedExternalStates(request, JoinedStateAdapters_, input);
 
-    for (const auto& streamId : Concatenate(GetSpec()->InputStreamIds, GetKeys(GetSpec()->TimerStreams))) {
-        auto streamWatermark = GetEpochEventWatermark(streamId);
-        request->Watermarks.push_back(TStreamWatermark{
-            .StreamId = streamId,
-            .Watermark = streamWatermark});
-    }
+    AddWatermarks(request, *GetSpec(), GetEpochWatermarkState());
 
     // Request to Companion.
     auto response = DoProcessWithCompanion(request);

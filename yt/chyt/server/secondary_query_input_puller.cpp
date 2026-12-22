@@ -69,15 +69,17 @@ void TSecondaryQueryReadTaskPuller::DoPullAsync(std::vector<TPromise<TSecondaryQ
 {
     YT_ASSERT_INVOKER_AFFINITY(Invoker_);
 
-    using namespace NStatisticPath;
-    auto timeGuard = QueryContext_->CreateStatisticsTimerGuard("/secondary_query_read_task_puller/do_pull_task"_SP);
-
     std::string protoReadTaskString;
 
-    bool finished = Finished_.load(std::memory_order::acquire);
+    {
+        using namespace NStatisticPath;
+        auto timeGuard = QueryContext_->CreateStatisticsTimerGuard("/secondary_query_read_task_puller/do_pull_task"_SP);
 
-    if (!finished) {
-        protoReadTaskString = NextTaskCallback_();
+        bool finished = Finished_.load(std::memory_order::acquire);
+
+        if (!finished) {
+            protoReadTaskString = NextTaskCallback_();
+        }
     }
 
     if (protoReadTaskString.empty()) {
@@ -102,16 +104,15 @@ void TSecondaryQueryReadTaskPuller::DoPullAsync(std::vector<TPromise<TSecondaryQ
 ////////////////////////////////////////////////////////////////////////////////
 
 TSecondaryQueryReadTaskIterator::TSecondaryQueryReadTaskIterator(
-    int operandCount,
     const TRange<TSubquery>& subqueries,
-    const THashMap<NChunkClient::TChunkId, NChunkClient::TRefCountedMiscExtPtr>& miscExtMap)
+    const TQueryInput& queryInput)
 {
     EncodedReadTasks_.reserve(subqueries.size());
     for (const auto& subquery : subqueries) {
         TSecondaryQueryReadTask readTask;
-        for (int operandIndex = 0; operandIndex < operandCount; ++operandIndex) {
+        for (int operandIndex = 0; operandIndex < queryInput.OperandCount; ++operandIndex) {
             auto& operandReadTask = readTask.OperandInputs.emplace_back();
-            FillDataSliceDescriptors(operandReadTask, miscExtMap, subquery.StripeList->Stripes()[operandIndex]);
+            FillDataSliceDescriptors(operandReadTask, queryInput, subquery.StripeList->Stripes()[operandIndex]);
         }
 
         auto protoReadTask = NYT::ToProto<NProto::TSecondaryQueryReadTask>(readTask);

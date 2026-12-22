@@ -4,6 +4,8 @@
 
 #include <yt/yt/flow/library/cpp/companion/proto/companion_service.pb.h>
 
+#include <yt/yt/core/rpc/client.h>
+
 #include <yt/yt/core/rpc/grpc/channel.h>
 #include <yt/yt/core/rpc/grpc/config.h>
 
@@ -18,6 +20,13 @@ public:
     DEFINE_RPC_PROXY(TCompanionProxy, NYT.NFlow.NProto.NCompanion.CompanionService);
 
     DEFINE_RPC_PROXY_METHOD(NProto::NCompanion, ProcessBatch);
+
+    // YT RPC only. The gRPC companion protocol has no attachment streams.
+    DEFINE_RPC_PROXY_METHOD_GENERIC(
+        ProcessBatchWithCallbacks,
+        NProto::NCompanion::TReqProcessBatch,
+        NProto::NCompanion::TRspProcessBatch,
+        .SetStreamingEnabled(true));
 
     DEFINE_RPC_PROXY_METHOD(NProto::NCompanion, CompanionInfo);
 
@@ -45,6 +54,9 @@ THashMap<std::string, NYTree::INodePtr> BuildCompanionGrpcArguments();
 NRpc::NGrpc::TChannelConfigPtr BuildCompanionChannelConfig(const std::string& address);
 
 TCompanionProxy CreateCompanionProxy(const std::string& address);
+TCompanionProxy CreateCompanionProxy(const std::string& address, ECompanionTransport transport);
+TCompanionProxy CreateCompanionProxy(const TCompanionExecutionConfig& config, const std::string& address);
+TCompanionProxy CreateUnixSocketCompanionProxy(const std::string& socketPath);
 
 ////////////////////////////////////////////////////////////////////////////////
 

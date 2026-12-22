@@ -20,13 +20,15 @@ from yt_commands import (
     abandon_job, list_jobs, get_job, get_job_stderr, get_operation,
     sync_create_cells, get_singular_chunk_id,
     update_nodes_dynamic_config, set_node_banned, check_all_stderrs,
+    disable_write_sessions_on_node, enable_write_sessions_on_node,
     assert_statistics, assert_statistics_v2, extract_statistic_v2,
     heal_exec_node,
-    make_random_string, raises_yt_error, update_controller_agent_config,
-    remove_default_layer_path, update_scheduler_config,
-    get_supported_erasure_codecs)
+    make_random_string, raises_yt_error, update_controller_agent_config, update_scheduler_config,
+    get_supported_erasure_codecs, get_allocation_id_from_job_id)
 
 from yt_operations_archive_helpers import get_job_from_archive
+
+from yt_scheduler_helpers import scheduler_orchid_node_path, scheduler_orchid_operation_path
 
 from yt_io_tracking_base import TestIOTrackingBase
 
@@ -87,15 +89,15 @@ class TestSandboxPath(YTEnvSetup):
     }
 
     @authors("krasovav")
-    @pytest.mark.parametrize("has_root_fs", [False, True])
-    def test_sandbox_path(self, has_root_fs):
+    def test_sandbox_path(self):
         create("table", "//tmp/t_input")
         create("table", "//tmp/t_output")
-        write_table("//tmp/t_input", {"foo": "bar"})
-
-        if not has_root_fs:
-            # TODO(pogorelov): Remove rootless cases once every job has a root volume.
-            remove_default_layer_path()
+        write_table(
+            "//tmp/t_input",
+            {
+                "foo": "bar",
+            },
+        )
 
         op = map(
             command="[ -d tmpfs ] && findmnt -o FSTYPE -T tmpfs | grep tmpfs >&2",
@@ -122,6 +124,7 @@ class TestSandboxPath(YTEnvSetup):
 
 
 class TestSandboxTmpfs(YTEnvSetup):
+    NUM_TEST_PARTITIONS = 2
     NUM_MASTERS = 1
     NUM_NODES = 1
     NUM_SCHEDULERS = 1
@@ -201,7 +204,7 @@ class TestSandboxTmpfs(YTEnvSetup):
             track=False,
         )
 
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         full_spec = get_operation(op.id, attributes=["full_spec"])["full_spec"]
         task_spec = full_spec["tasks"]["task"]
@@ -221,6 +224,29 @@ class TestSandboxTmpfs(YTEnvSetup):
 
         assert len(tmpfs_volumes) == 1
         assert tmpfs_volumes[0]["disk_request"]["tmpfs_index"] == 0
+
+    @authors("krasovav")
+    def test_legacy_tmpfs_index_order(self):
+        op = run_test_vanilla(
+            with_breakpoint("test -d z_tmpfs && test -d a_tmpfs && BREAKPOINT"),
+            task_patch={
+                "tmpfs_volumes": [
+                    {"path": "z_tmpfs", "size": 1024 * 1024},
+                    {"path": "a_tmpfs", "size": 1024 * 1024},
+                ],
+            },
+        )
+        wait_breakpoint(op)
+        task_spec = get_operation(op.id, attributes=["full_spec"])["full_spec"]["tasks"]["task"]
+        volumes = task_spec["volumes"]
+        indices = {
+            mount["mount_path"]: volumes[mount["volume_id"]]["disk_request"]["tmpfs_index"]
+            for mount in task_spec["job_volume_mounts"]
+            if mount["mount_path"] != "/"
+        }
+        assert indices == {"z_tmpfs": 0, "a_tmpfs": 1}
+        release_breakpoint()
+        op.track()
 
     @authors("ignat")
     def test_tmpfs_profiling(self):
@@ -263,7 +289,7 @@ class TestSandboxTmpfs(YTEnvSetup):
             track=False,
         )
 
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         @wait_no_assert
         def check():
@@ -599,28 +625,28 @@ class TestSandboxTmpfs(YTEnvSetup):
         create("table", "//tmp/t_output")
         write_table("//tmp/t_input", {"foo": "bar"})
 
-        mapper = b"""#!/usr/bin/env python3
+        file_size_mb = 200
+        file_size = file_size_mb * 1024 * 1024
+        release_file = os.path.join(create_tmpdir("mapped_file"), "release")
 
-import mmap, time
-
-f = open('tmpfs/f', 'r+b')
-mm = mmap.mmap(f.fileno(), 0)
-
-s = mm.read()
-
-time.sleep(10)
-"""
-        create("file", "//tmp/mapper.py")
-        write_file("//tmp/mapper.py", mapper)
-        set("//tmp/mapper.py/@executable", True)
+        def make_mapped_file_command(wait_code, create_dir=False):
+            script = "\n".join([
+                "import mmap, os, time",
+                "f = open('tmpfs/f', 'r+b')",
+                "mm = mmap.mmap(f.fileno(), 0)",
+                "s = mm.read()",
+                wait_code,
+            ])
+            prefix = "mkdir tmpfs; " if create_dir else ""
+            return f'{prefix}fallocate -l {file_size_mb}M tmpfs/f; python3 -c "{script}"'
 
         # String is in process' memory twice: one copy is a mapped tmpfs file and one copy is a local variable s.
         # Process' mmap of tmpfs should not be counted.
         op = map(
-            command="fallocate -l 200M tmpfs/f; python3 mapper.py",
+            command=make_mapped_file_command(f"while not os.path.exists('{release_file}'): time.sleep(0.1)"),
             in_="//tmp/t_input",
             out="//tmp/t_output",
-            file="//tmp/mapper.py",
+            track=False,
             spec={
                 "mapper": {
                     "tmpfs_path": "tmpfs",
@@ -630,57 +656,74 @@ time.sleep(10)
                 "max_failed_job_count": 1,
             },
         )
+
+        def check_running_memory():
+            assert op.get_state() != "failed"
+            if not exists(op.get_path() + "/@progress/job_statistics_v2"):
+                return False
+            return assert_statistics_v2(
+                op,
+                "user_job.max_memory",
+                lambda max_memory: max_memory is not None and max_memory > file_size,
+                job_state="running")
+
+        wait(check_running_memory)
+        with open(release_file, "w"):
+            pass
         op.track()
         assert get(op.get_path() + "/@progress/jobs/aborted/total") == 0
 
-        wait(lambda: assert_statistics(op, "user_job.max_memory", lambda max_memory: max_memory > 200 * 1024 * 1024))
+        wait(lambda: assert_statistics(op, "user_job.max_memory", lambda max_memory: max_memory > file_size))
 
         # Smaps memory tracker is disabled. Job should fail.
-        with raises_yt_error("Memory limit exceeded"):
-            memory_limit = 430 * 1024 * 1024
-            op = map(
-                command="fallocate -l 200M tmpfs/f; python3 mapper.py",
-                in_="//tmp/t_input",
-                out="//tmp/t_output",
-                file="//tmp/mapper.py",
-                spec={
-                    "mapper": {
-                        "tmpfs_path": "tmpfs",
-                        "memory_limit": memory_limit,
-                        "use_smaps_memory_tracker": False,
-                    },
-                    "max_failed_job_count": 1,
+        memory_limit = 430 * 1024 * 1024
+        op = map(
+            command=make_mapped_file_command("time.sleep(1000)"),
+            in_="//tmp/t_input",
+            out="//tmp/t_output",
+            track=False,
+            spec={
+                "mapper": {
+                    "tmpfs_path": "tmpfs",
+                    "memory_limit": memory_limit,
+                    "use_smaps_memory_tracker": False,
                 },
-            )
-            wait(lambda: assert_statistics(
-                op,
-                "user_job.max_memory",
-                lambda max_memory: max_memory > memory_limit,
-                job_state="failed"))
+                "max_failed_job_count": 1,
+            },
+        )
+        with raises_yt_error("Memory limit exceeded"):
+            op.track()
+        # user_job.max_memory excludes tmpfs usage, while memory_limit includes it.
+        wait(lambda: assert_statistics(
+            op,
+            "user_job.max_memory",
+            lambda max_memory: max_memory > memory_limit - file_size,
+            job_state="failed"))
 
         # String is in memory twice: one copy is mapped non-tmpfs file and one copy is a local variable s.
         # Both allocations should be counted.
-        with raises_yt_error("Process exited with code .*"):
-            memory_limit = 300 * 1024 * 1024
-            op = map(
-                command="fallocate -l 200M tmpfs/f; python3 mapper.py",
-                in_="//tmp/t_input",
-                out="//tmp/t_output",
-                file="//tmp/mapper.py",
-                spec={
-                    "mapper": {
-                        "tmpfs_path": "other_tmpfs",
-                        "memory_limit": memory_limit,
-                        "use_smaps_memory_tracker": True,
-                    },
-                    "max_failed_job_count": 1,
+        memory_limit = 300 * 1024 * 1024
+        op = map(
+            command=make_mapped_file_command("time.sleep(1000)", create_dir=True),
+            in_="//tmp/t_input",
+            out="//tmp/t_output",
+            track=False,
+            spec={
+                "mapper": {
+                    "tmpfs_path": "other_tmpfs",
+                    "memory_limit": memory_limit,
+                    "use_smaps_memory_tracker": True,
                 },
-            )
-            wait(lambda: assert_statistics(
-                op,
-                "user_job.max_memory",
-                lambda max_memory: max_memory > memory_limit,
-                job_state="failed"))
+                "max_failed_job_count": 1,
+            },
+        )
+        with raises_yt_error("Memory limit exceeded"):
+            op.track()
+        wait(lambda: assert_statistics(
+            op,
+            "user_job.max_memory",
+            lambda max_memory: max_memory > memory_limit,
+            job_state="failed"))
 
     @authors("psushin")
     def test_inner_files(self):
@@ -818,15 +861,14 @@ time.sleep(10)
         assert ["file", "content_1", "file", "content_2"] == words
 
     @authors("ignat")
-    @pytest.mark.timeout(150)
     def test_vanilla(self):
         vanilla(
             spec={
                 "tasks": {
-                    "a": {"job_count": 2, "command": "sleep 5", "tmpfs_volumes": []},
+                    "a": {"job_count": 2, "command": "sleep 1", "tmpfs_volumes": []},
                     "b": {
                         "job_count": 1,
-                        "command": "sleep 10",
+                        "command": "sleep 1",
                         "tmpfs_volumes": [
                             {
                                 "path": "tmpfs",
@@ -836,7 +878,7 @@ time.sleep(10)
                     },
                     "c": {
                         "job_count": 3,
-                        "command": "sleep 15",
+                        "command": "sleep 1",
                         "tmpfs_volumes": [
                             {
                                 "path": "tmpfs",
@@ -940,6 +982,8 @@ class TestSandboxDiskUsage(YTEnvSetup):
         "exec_node": {
             "slot_manager": {
                 "disk_resources_update_period": 100,
+                "do_not_set_user_id": True,
+                "locations": [{"enable_disk_quota": False}],
             },
         },
         "data_node": {
@@ -949,8 +993,110 @@ class TestSandboxDiskUsage(YTEnvSetup):
         },
     }
 
+    @authors("krasovav")
+    @pytest.mark.parametrize("disable_rbind_root_volume", [False, True], ids=["rbind", "no_rbind"])
+    @pytest.mark.parametrize("has_layers", [False, True], ids=["no_layers", "layers"])
+    def test_total_disk_consumption(self, disable_rbind_root_volume, has_layers):
+        mib = 1024**2
+        root_disk_space = 32 * mib
+        non_root_disk_space = 64 * mib
+        total_disk_space = root_disk_space + non_root_disk_space
+
+        layers = []
+        if has_layers:
+            create("file", "//tmp/volume_layer", attributes={"replication_factor": 1})
+            with open("layers/test.tar.gz", "rb") as layer_file:
+                write_file("//tmp/volume_layer", layer_file.read())
+            layers = [{"path": "//tmp/volume_layer"}]
+        layer_file_check = "test -f" if has_layers else "test ! -e"
+
+        update_nodes_dynamic_config({"exec_node": {"slot_manager": {"check_disk_space_limit": True}}})
+        events = events_on_fs()
+        op = run_test_vanilla(
+            command=" && ".join(
+                [
+                    layer_file_check + " disk/test/somefile",
+                    layer_file_check + " tmpfs/test/somefile",
+                    events.breakpoint_cmd("before_disk_write"),
+                    "dd if=/dev/zero of=local_file bs=1M count=8 2>/dev/null",
+                    "dd if=/dev/zero of=disk/local_file bs=1M count=16 2>/dev/null",
+                    "dd if=/dev/zero of=tmpfs/local_file bs=1M count=8 2>/dev/null",
+                    events.breakpoint_cmd("disk_written"),
+                    "dd if=/dev/zero of=local_file bs=1M count=40 2>/dev/null",
+                    events.breakpoint_cmd("disk_overdraft"),
+                ]
+            ),
+            task_patch={
+                "volumes": {
+                    "root": {
+                        "disk_request": {"type": "local_disk", "disk_space": root_disk_space},
+                    },
+                    "disk": {
+                        "layers": layers,
+                        "disk_request": {"type": "local_disk", "disk_space": non_root_disk_space},
+                    },
+                    "tmpfs": {
+                        "layers": layers,
+                        "disk_request": {"type": "tmpfs", "disk_space": 32 * mib},
+                    },
+                },
+                "job_volume_mounts": [
+                    {"volume_id": "root", "mount_path": "/"},
+                    {"volume_id": "disk", "mount_path": "/slot/sandbox/disk"},
+                    {"volume_id": "tmpfs", "mount_path": "/slot/sandbox/tmpfs"},
+                ],
+            },
+            spec={
+                "enable_root_volume_disk_quota": disable_rbind_root_volume,
+                "max_failed_job_count": 1,
+            },
+        )
+
+        def get_disk_statistic(name):
+            return extract_statistic_v2(
+                op.get_statistics(),
+                key="user_job.disk." + name,
+                job_state="running",
+                job_type="task",
+                summary_type="max",
+            )
+
+        job_id, = wait_breakpoint(op, breakpoint_name="before_disk_write")
+        node, = ls("//sys/cluster_nodes")
+        allocation_id = get_allocation_id_from_job_id(job_id)
+        allocation_path = f"//sys/cluster_nodes/{node}/orchid/exec_node/job_controller/allocations/{allocation_id}"
+        assert get(allocation_path + "/base_resource_usage/disk_space_request") == total_disk_space
+        wait(
+            lambda: get(
+                scheduler_orchid_operation_path(op.id)
+                + "/disk_quota_usage/disk_space_without_medium"
+            ) == total_disk_space
+        )
+
+        wait(lambda: get_disk_statistic("limit") == total_disk_space)
+        initial_usage = get_disk_statistic("usage")
+        assert non_root_disk_space <= initial_usage < total_disk_space
+        events.release_breakpoint("before_disk_write")
+
+        wait_breakpoint(op, breakpoint_name="disk_written")
+        # Loop images are already counted at their full size; tmpfs consumes no disk.
+        wait(lambda: get_disk_statistic("usage") == initial_usage + 8 * mib)
+        events.release_breakpoint("disk_written")
+
+        with raises_yt_error("Disk usage overdraft occurred"):
+            op.track()
+
+        wait(lambda: not exists(allocation_path))
+        wait(
+            lambda: all(
+                location["usage"] == 0
+                for location in get(scheduler_orchid_node_path(node) + "/disk_resources/locations")
+            )
+        )
+
     @authors("abodrov")
-    def test_error_message(self):
+    @pytest.mark.parametrize("delay_before_report_result", [0, 5000])
+    def test_error_message(self, delay_before_report_result):
         update_nodes_dynamic_config({
             "exec_node": {
                 "slot_manager": {
@@ -959,19 +1105,27 @@ class TestSandboxDiskUsage(YTEnvSetup):
             },
         })
 
-        with raises_yt_error("Disk usage overdraft occurred"):
-            run_test_vanilla(
-                track=True,
-                command=" ; ".join([
-                    "dd if=/dev/zero of=local_file  bs=2M  count=1; sleep 5",
-                ]),
-                task_patch={
-                    "disk_request": {
-                        "disk_space": 1000 ** 2,
-                    },
+        op = run_test_vanilla(
+            command=with_breakpoint("dd if=/dev/zero of=local_file bs=2M count=1; BREAKPOINT"),
+            task_patch={
+                "disk_request": {
+                    "disk_space": 1000 ** 2,
                 },
-                spec={"max_failed_job_count": 1},
-            )
+            },
+            spec={
+                "max_failed_job_count": 1,
+                "job_testing_options": {
+                    "delay_before_report_result": delay_before_report_result,
+                },
+            },
+        )
+        wait(lambda: op.get_job_count("failed") > 0 or op.get_job_count("aborted") > 0)
+        assert op.get_job_count("aborted") == 0
+
+        with raises_yt_error("Disk usage overdraft occurred"):
+            op.track()
+
+        assert op.get_job_count("failed") == 1
 
 ##################################################################
 
@@ -1055,7 +1209,7 @@ class TestSandboxTmpfsOverflow(YTEnvSetup):
 
         op.ensure_running()
 
-        jobs = wait_breakpoint(timeout=datetime.timedelta(seconds=300))
+        jobs = wait_breakpoint(op, timeout=datetime.timedelta(seconds=300))
         assert len(jobs) == 1
         job = jobs[0]
 
@@ -1364,8 +1518,7 @@ class TestArtifactCacheBypass(YTEnvSetup):
 
     @pytest.mark.skip("Disk quota cannot be applied in CI due to running in tmpfs")
     @authors("krasovav")
-    @pytest.mark.parametrize("has_root_volume", [True, False])
-    def test_insufficient_rootfs_for_files(self, has_root_volume):
+    def test_insufficient_rootfs_for_files(self):
         """
         Test that map operation fails when rootfs size is insufficient
         for copying files from file_paths with copy_files=true.
@@ -1377,7 +1530,12 @@ class TestArtifactCacheBypass(YTEnvSetup):
         # Create input and output tables
         create("table", "//tmp/t_input")
         create("table", "//tmp/t_output")
-        write_table("//tmp/t_input", {"foo": "bar"})
+        write_table(
+            "//tmp/t_input",
+            {
+                "foo": "bar",
+            },
+        )
 
         # Create a file that's larger than the rootfs we'll allocate.
         # File size: 20 MB
@@ -1397,9 +1555,6 @@ class TestArtifactCacheBypass(YTEnvSetup):
             },
         }
 
-        if not has_root_volume:
-            remove_default_layer_path()
-
         with raises_yt_error('Failed to build file "large_file" in sandbox "user": disk space limit is too small'):
             map(
                 command="cat",
@@ -1409,11 +1564,16 @@ class TestArtifactCacheBypass(YTEnvSetup):
                     "mapper": {
                         "copy_files": True,
                         "volumes": volumes,
-                        "job_volume_mounts": [{"volume_id": "root", "mount_path": "/"}],
+                        "job_volume_mounts": [
+                            {
+                                "volume_id": "root",
+                                "mount_path": "/",
+                            },
+                        ],
                         "file_paths": ["//tmp/large_file"],
                     },
                     "max_failed_job_count": 1,
-                }
+                },
             )
 
         # Verify that no slot location was disabled.
@@ -1426,8 +1586,7 @@ class TestArtifactCacheBypass(YTEnvSetup):
 
     @authors("yuryalekseev", "krasovav")
     @pytest.mark.parametrize("volume_type", ["tmpfs", "local_disk"])
-    @pytest.mark.parametrize("has_root_volume", [True, False])
-    def test_insufficient_non_root_volume_for_files(self, has_root_volume, volume_type):
+    def test_insufficient_non_root_volume_for_files(self, volume_type):
         """
         Test that map operation fails when non-root volume size is insufficient
         for copying files from file_paths with copy_files=true.
@@ -1439,7 +1598,12 @@ class TestArtifactCacheBypass(YTEnvSetup):
         # Create input and output tables
         create("table", "//tmp/t_input")
         create("table", "//tmp/t_output")
-        write_table("//tmp/t_input", {"foo": "bar"})
+        write_table(
+            "//tmp/t_input",
+            {
+                "foo": "bar",
+            },
+        )
 
         # Create a file that's larger than the non-root volume we'll allocate.
         # File size: 20 MB
@@ -1460,14 +1624,17 @@ class TestArtifactCacheBypass(YTEnvSetup):
             },
         }
 
-        non_root_path = "/slot/sandbox" if has_root_volume else "/sandbox"
-        job_volume_mounts = [{"volume_id": "non-root", "mount_path": non_root_path}]
-
-        if has_root_volume:
-            volumes["root"] = {}
-            job_volume_mounts.append({"volume_id": "root", "mount_path": "/"})
-        else:
-            remove_default_layer_path()
+        volumes["root"] = {}
+        job_volume_mounts = [
+            {
+                "volume_id": "non-root",
+                "mount_path": "/slot/sandbox",
+            },
+            {
+                "volume_id": "root",
+                "mount_path": "/",
+            },
+        ]
 
         with raises_yt_error(code=yt_error_codes.VolumeSizeLimitExceeded):
             map(
@@ -1482,7 +1649,7 @@ class TestArtifactCacheBypass(YTEnvSetup):
                         "file_paths": ["//tmp/large_file"],
                     },
                     "max_failed_job_count": 1,
-                }
+                },
             )
 
         # Verify that no slot location was disabled.
@@ -1607,7 +1774,7 @@ assert hashlib.sha256(data.encode()).hexdigest() == '{hash_}'
                         },
                     },
                     "job_common": {
-                        "job_prepare_time_limit": 5000,
+                        "job_prepare_time_limit": 30000,
                     },
                 },
             },
@@ -1618,7 +1785,7 @@ assert hashlib.sha256(data.encode()).hexdigest() == '{hash_}'
 
         from_barrier = self.write_log_barrier(self.get_node_address())
 
-        with raises_yt_error("Failed to prepare job within timeout"):
+        with raises_yt_error("Failed to prepare job within timeout") as errors:
             vanilla(
                 spec={
                     "tasks": {
@@ -1631,6 +1798,11 @@ assert hashlib.sha256(data.encode()).hexdigest() == '{hash_}'
                 },
             )
 
+        timeout_error = errors[0].find_matching_error(
+            predicate=lambda error: error.message == "Failed to prepare job within timeout",
+        )
+        assert timeout_error.attributes["job_phase"] == "preparing_artifacts"
+
         raw_events = self.wait_for_raw_events(
             count=2,
             from_barrier=from_barrier,
@@ -1638,7 +1810,9 @@ assert hashlib.sha256(data.encode()).hexdigest() == '{hash_}'
         )
 
         # One pipe's worth of data was transferred.
-        assert all(event['bytes'] == 65536 for event in raw_events)
+        # NB: Linux's default pipe capacity is 64 KiB, but it might be reduced to 8 KiB if
+        # pipe-user-pages-soft was exceeded.
+        assert all(event["bytes"] in (8192, 65536) for event in raw_events), raw_events
 
 
 class TestUserJobIsolation(YTEnvSetup):
@@ -1700,13 +1874,10 @@ class TestUserJobIsolation(YTEnvSetup):
             authenticated_user="u1",
         )
 
-        job_id = wait_breakpoint()[0]
+        job_id = wait_breakpoint(op)[0]
         network_project_id, hostname, _ = get_job_stderr(op.id, job_id).split(b"\n")
         assert network_project_id == str(int("0xDEADBEEF", base=16)).encode("ascii")
-        hostname_prefix = b"slot_"
-        if self.Env.get_component_version("ytserver-job-proxy").abi > (25, 1):
-            hostname_prefix = b"slot-"
-        assert hostname.startswith(hostname_prefix)
+        assert re.match(rb"s\d+\.", hostname)
         release_breakpoint()
         op.track()
 
@@ -1724,7 +1895,7 @@ class TestUserJobIsolation(YTEnvSetup):
 
         # ip6tnl0 is some kind of technical interface used by porto.
         pattern = re.compile(b".: (lo|ip6tnl0)")
-        job_id = wait_breakpoint()[0]
+        job_id = wait_breakpoint(op)[0]
         interfaces = get_job_stderr(op.id, job_id)
         for line in interfaces.split(b'\n'):
             if line:
@@ -1748,7 +1919,7 @@ class TestUserJobIsolation(YTEnvSetup):
             task_patch={"network_project": "n"},
         )
 
-        job_id = wait_breakpoint()[0]
+        job_id = wait_breakpoint(op)[0]
         assert b"dead:beef" in get_job_stderr(op.id, job_id)
 
         release_breakpoint()
@@ -1829,7 +2000,7 @@ class TestUserJobIsolation(YTEnvSetup):
             task_patch={"enable_porto": "isolate", "restrict_porto_place": restrict_porto_place},
         )
 
-        job_id = wait_breakpoint()[0]
+        job_id = wait_breakpoint(op)[0]
 
         # Make sure that container fails to start.
         assert b"Cannot start container: LayerNotFound:(nonexistent_layer)" in get_job_stderr(op.id, job_id)
@@ -1846,7 +2017,7 @@ class TestUserJobIsolation(YTEnvSetup):
             task_patch={"enable_porto": "isolate", "restrict_porto_place": restrict_porto_place},
         )
 
-        job_id = wait_breakpoint()[0]
+        job_id = wait_breakpoint(op)[0]
 
         if restrict_porto_place:
             assert b"Cannot start container: Permission:(Place /home/slot is not permitted)\n" in get_job_stderr(op.id, job_id)
@@ -1859,16 +2030,27 @@ class TestUserJobIsolation(YTEnvSetup):
     @authors("yuryalekseev")
     @pytest.mark.parametrize("restrict_porto_place", [False, True])
     def test_create_volume_with_default_place(self, restrict_porto_place):
+        from porto import Connection
+
         op = run_test_vanilla(
-            # Here default place (no place) is used.
-            command=with_breakpoint("portoctl vcreate -A 1>&2; BREAKPOINT"),
+            command=with_breakpoint(
+                'portoctl get self place >&2; '
+                'volume=$(portoctl vcreate -A) && portoctl vlist -v "$volume" >&2; BREAKPOINT'
+            ),
             task_patch={"enable_porto": "isolate", "restrict_porto_place": restrict_porto_place},
         )
 
-        job_id = wait_breakpoint()[0]
+        job_id = wait_breakpoint(op)[0]
+        node_index = self.Env.get_node_index_by_address(op.get_node(job_id))
+        node = self.Env.get_node_container(node_index)
+        location, = self.Env.configs["node"][node_index]["exec_node"]["slot_manager"]["locations"]
+        slot = op.get_job_node_orchid(job_id)["slot_index"]
+        place = os.path.join(os.path.realpath(location["path"]), str(slot), "porto_place")
+        expected_place = Connection().ConvertPath(place, node.name, "/")
 
-        assert b"porto" in get_job_stderr(op.id, job_id)
-        assert b"volume" in get_job_stderr(op.id, job_id)
+        policy, volume_info = get_job_stderr(op.id, job_id).decode().split("\n", 1)
+        assert policy.split(";") == ([expected_place] if restrict_porto_place else [expected_place, "***"])
+        assert ["place", expected_place] in [line.split(maxsplit=1) for line in volume_info.splitlines()]
 
         release_breakpoint()
         op.track()
@@ -1882,7 +2064,7 @@ class TestUserJobIsolation(YTEnvSetup):
             task_patch={"enable_porto": "isolate", "restrict_porto_place": restrict_porto_place},
         )
 
-        job_id = wait_breakpoint()[0]
+        job_id = wait_breakpoint(op)[0]
 
         if restrict_porto_place:
             assert b"Can't create volume: Permission:(Place /home/slot is not permitted)\n" in get_job_stderr(op.id, job_id)
@@ -2005,7 +2187,7 @@ class TestFixedUser(YTEnvSetup):
                 "layer_paths": ["//tmp/base_layer", ROOTFS_LAYER_PATH],
             })
 
-        job_ids = wait_breakpoint(job_count=2)
+        job_ids = wait_breakpoint(op, job_count=2)
         assert len(job_ids) == 2
 
         for job_id in job_ids:
@@ -2054,8 +2236,8 @@ class TestJobProxyContainer(YTEnvSetup):
 
     @authors("ignat")
     def test_job_proxy_cpu_weight(self):
-        run_test_vanilla(command=with_breakpoint("BREAKPOINT"))
-        wait_breakpoint()
+        op = run_test_vanilla(command=with_breakpoint("BREAKPOINT"))
+        wait_breakpoint(op)
 
         assert self.get_job_proxy_container_property("cpu_weight") == "42"
 
@@ -2645,7 +2827,7 @@ class TestSecureVault(YTEnvSetup):
         cypress_info = str(op.get_path() + "/@")
         scheduler_info = str(get("//sys/scheduler/orchid/scheduler/operations/{0}".format(op.id)))
 
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         jobs = list(op.get_running_jobs())
         assert len(jobs) == 1
@@ -2676,7 +2858,7 @@ class TestSecureVault(YTEnvSetup):
     @authors("ignat")
     def test_secure_vault_with_revive(self):
         op = self.run_map_with_secure_vault()
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         with Restarter(self.Env, SCHEDULERS_SERVICE):
             pass
@@ -2838,7 +3020,7 @@ class TestTemporaryTokens(YTEnvSetup):
         op = run_test_vanilla(spec={"max_failed_job_count": 1, "issue_temporary_token": True}, command=command, authenticated_user="alice")
         op_path = op.get_path()
 
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         token_node_id = get(op_path + "/@temporary_token_node_id")
         token_hash = get(f"#{token_node_id}/@key")
@@ -2913,7 +3095,7 @@ class TestTemporaryTokens(YTEnvSetup):
 
         op = run_test_vanilla(spec={"max_failed_job_count": 1, "issue_temporary_token": True}, command=command, authenticated_user="alice")
 
-        wait_breakpoint("first_breakpoint")
+        wait_breakpoint(op, "first_breakpoint")
 
         assert len(list_user_tokens("alice")) == 1
 
@@ -2921,7 +3103,7 @@ class TestTemporaryTokens(YTEnvSetup):
             time.sleep(2)
 
         release_breakpoint("first_breakpoint")
-        wait_breakpoint("second_breakpoint")
+        wait_breakpoint(op, "second_breakpoint")
 
         # No new token should be created, value should still be in secure vault.
         assert len(list_user_tokens("alice")) == 1
@@ -2982,6 +3164,7 @@ class TestTemporaryTokens(YTEnvSetup):
 
 class TestUserJobMonitoring(YTEnvSetup):
     USE_DYNAMIC_TABLES = True
+    NUM_TEST_PARTITIONS = 2
     NUM_MASTERS = 1
     NUM_NODES = 3
     NUM_SCHEDULERS = 1
@@ -3067,7 +3250,7 @@ class TestUserJobMonitoring(YTEnvSetup):
                 "enable_gpu_layers": False,
             },
         )
-        job_id, = wait_breakpoint()
+        job_id, = wait_breakpoint(op)
         release_breakpoint()
 
         wait(lambda: "monitoring_descriptor" in get_job(op.id, job_id))
@@ -3125,7 +3308,7 @@ class TestUserJobMonitoring(YTEnvSetup):
             track=False,
             command=with_breakpoint("BREAKPOINT; for (( c=1; c>0; c++ )); do : ; done"),
         )
-        job_id, = wait_breakpoint()
+        job_id, = wait_breakpoint(op)
         release_breakpoint()
 
         wait(lambda: "monitoring_descriptor" in get_job(op.id, job_id))
@@ -3220,7 +3403,7 @@ class TestUserJobMonitoring(YTEnvSetup):
                     },
                 },
             )
-            wait_breakpoint(breakpoint_name=breakpoint_name, job_count=job_count)
+            wait_breakpoint(op, breakpoint_name=breakpoint_name, job_count=job_count)
             op.breakpoint_name = breakpoint_name
             return op
 
@@ -3275,7 +3458,7 @@ class TestUserJobMonitoring(YTEnvSetup):
 
         for job in list_jobs(next_op.id)["jobs"]:
             abort_job(job["id"])
-        wait_breakpoint(breakpoint_name=next_op.breakpoint_name, job_count=2)
+        wait_breakpoint(next_op, breakpoint_name=next_op.breakpoint_name, job_count=2)
 
         @wait_no_assert  # noqa: F811
         def no_alerts():  # noqa: F811
@@ -3334,7 +3517,7 @@ class TestUserJobMonitoring(YTEnvSetup):
             },
         )
 
-        job_id, = wait_breakpoint()
+        job_id, = wait_breakpoint(op)
 
         job_info = get_job(op.id, job_id)
         node = job_info["address"]
@@ -3355,7 +3538,7 @@ class TestUserJobMonitoring(YTEnvSetup):
                 },
             },
         )
-        job1_id, = wait_breakpoint()
+        job1_id, = wait_breakpoint(op)
 
         wait(lambda: "monitoring_descriptor" in get_job(op.id, job1_id))
 
@@ -3364,7 +3547,7 @@ class TestUserJobMonitoring(YTEnvSetup):
 
         abort_job(job1_id)
 
-        job1_id, = wait_breakpoint()
+        job1_id, = wait_breakpoint(op)
 
         wait(lambda: "monitoring_descriptor" in get_job(op.id, job1_id))
 
@@ -3388,7 +3571,7 @@ class TestUserJobMonitoring(YTEnvSetup):
             },
         )
 
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         with Restarter(self.Env, SCHEDULERS_SERVICE):
             pass
@@ -3413,7 +3596,7 @@ class TestUserJobMonitoring(YTEnvSetup):
             },
         )
 
-        job_id, = wait_breakpoint()
+        job_id, = wait_breakpoint(op)
 
         wait(lambda: "monitoring_descriptor" in get_job(op.id, job_id))
 
@@ -3538,6 +3721,9 @@ class TestHealExecNode(YTEnvSetup):
             "exec_node": {
                 "slot_manager": {
                     "enable_job_environment_resurrection": True
+                },
+                "job_controller": {
+                    "job_proxy_build_info_update_period": 1000,
                 },
                 "scheduler_connector": {
                     "heartbeat_executor": {
@@ -4088,7 +4274,7 @@ class TestIdleSlots(YTEnvSetup):
 
             all_operations_info += [(op, job_id, expected_cpu_policy)]
 
-            wait_breakpoint()
+            wait_breakpoint([info[0] for info in all_operations_info])
 
             wait(lambda: self._check_slot_count(node, common_used, idle_used))
 
@@ -4104,15 +4290,17 @@ class TestIdleSlots(YTEnvSetup):
         self._update_cpu_fraction(fraction=0.1)
         op = self._run_idle_operation(cpu_limit=1, breakpoint_id="1")
 
-        wait_breakpoint("1")
-        job_id, _ = self._get_job_info(op)
+        wait_breakpoint(op, "1")
+        job_id, node = self._get_job_info(op)
         release_breakpoint("1")
         op.track()
         assert self._get_actual_cpu_policy(op, job_id) == "idle"
 
         self._update_cpu_fraction(fraction=0.04)
+        # Applied dynamic config does not imply the job environment has recomputed its idle CPU limit.
+        wait(lambda: get(f"//sys/cluster_nodes/{node}/orchid/exec_node/slot_manager/idle_cpu_limit") < 1)
         op = self._run_idle_operation(cpu_limit=1, breakpoint_id="2")
-        wait_breakpoint("2")
+        wait_breakpoint(op, "2")
         job_id, _ = self._get_job_info(op)
         release_breakpoint("2")
         op.track()
@@ -4129,7 +4317,7 @@ class TestIdleSlots(YTEnvSetup):
 
         job_id, node = self._get_job_info(op)
 
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         self._check_slot_count(node, 1, 0)
 
@@ -4152,7 +4340,7 @@ class TestIdleSlots(YTEnvSetup):
         )
 
         job_id, node = self._get_job_info(op)
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         wait(lambda: self._check_slot_count(node, 0, 1))
 
@@ -4258,7 +4446,7 @@ class TestCpuSet(YTEnvSetup):
 
             all_operations_info += [(op, job_id, expected_cpu_set)]
 
-            wait_breakpoint()
+            wait_breakpoint([info[0] for info in all_operations_info])
             if numa_node_id is not None:
                 wait(lambda: self._get_numa_node_free_cpu_count(node, numa_node_id) == free_cpu_count_after)
 
@@ -4284,7 +4472,7 @@ class TestCpuSet(YTEnvSetup):
 
         job_id_with_numa_node, node_with_numa_node = self._get_job_info(op_with_numa_node)
 
-        wait_breakpoint("1")
+        wait_breakpoint(op_with_numa_node, "1")
         wait(lambda: self._get_numa_node_free_cpu_count(node_with_numa_node, 0) == 0.0)
         wait(lambda: self._get_numa_node_free_cpu_count(node_with_numa_node, 1) == 3.0)
 
@@ -4296,7 +4484,7 @@ class TestCpuSet(YTEnvSetup):
 
         job_id_without_numa_node, node_without_numa_node = self._get_job_info(op_without_numa_node)
 
-        wait_breakpoint("2")
+        wait_breakpoint(op_without_numa_node, "2")
 
         wait(lambda: self._get_numa_node_free_cpu_count(node_with_numa_node, 0) == 0.0)
         wait(lambda: self._get_numa_node_free_cpu_count(node_with_numa_node, 1) == 3.0)
@@ -4321,7 +4509,7 @@ class TestCpuSet(YTEnvSetup):
         )
 
         job_id_with_numa_node, node_with_numa_node = self._get_job_info(op_with_numa_node)
-        wait_breakpoint("3")
+        wait_breakpoint(op_with_numa_node, "3")
 
         wait(lambda: self._get_numa_node_free_cpu_count(node_with_numa_node, 0) == 0.0)
         wait(lambda: self._get_numa_node_free_cpu_count(node_with_numa_node, 1) == 3.0)
@@ -4340,7 +4528,7 @@ class TestCpuSet(YTEnvSetup):
         )
 
         job_id, node = self._get_job_info(op)
-        wait_breakpoint()
+        wait_breakpoint(op)
         release_breakpoint()
         op.track()
 
@@ -4415,6 +4603,113 @@ class TestCpuSetCri(YTEnvSetup):
             assert actual_cpu_set == expected_cpu_set
 
 
+class TestJobCleanup(YTEnvSetup):
+    NUM_MASTERS = 1
+    NUM_NODES = 1
+    NUM_SCHEDULERS = 1
+    USE_PORTO = True
+
+    DELTA_DYNAMIC_NODE_CONFIG = {
+        "%true": {
+            "exec_node": {
+                "slot_manager": {
+                    "abort_on_jobs_disabled": False,
+                },
+            },
+        },
+    }
+
+    DELTA_NODE_CONFIG = {
+        "job_resource_manager": {
+            "resource_limits": {
+                "cpu": 2,
+                "user_slots": 2,
+            },
+        },
+    }
+
+    @authors("dann239")
+    @pytest.mark.parametrize("delay_stage", ["before", "after"])
+    def test_abort_cancels_job_proxy_preparation(self, delay_stage):
+        op = run_test_vanilla(
+            with_breakpoint("BREAKPOINT"),
+            spec={"job_testing_options": {f"delay_{delay_stage}_run_job_proxy": 120000}},
+        )
+        wait(lambda: op.list_jobs())
+        job_id, = op.list_jobs()
+        job_phase = "spawning_job_proxy" if delay_stage == "before" else "running"
+        wait(lambda: op.get_job_phase(job_id) == job_phase, ignore_exceptions=True)
+        node_orchid_path = op.get_job_node_orchid_path(job_id)
+
+        op.abort()
+        wait(lambda: get(f"{node_orchid_path}/exec_node/slot_manager/free_slot_count") == 2)
+        assert not any(container.endswith("/jp") for container in self.Env.list_node_subcontainers(0))
+
+    @authors("dann239")
+    @pytest.mark.parametrize("job_phase", ["running", "preparing_artifacts"])
+    def test_job_cleanup_with_disabled_environment(self, job_phase):
+        from porto import Connection
+
+        update_nodes_dynamic_config(
+            {
+                "slot_manager": {
+                    "enable_job_environment_resurrection": False,
+                },
+                "job_controller": {
+                    "job_proxy": {
+                        "testing_config": {
+                            "halt_when_materializing_artifact": job_phase == "preparing_artifacts",
+                        },
+                    },
+                },
+            },
+            path="exec_node",
+        )
+
+        create("file", "//tmp/artifact", attributes={"replication_factor": 1})
+        write_file("//tmp/artifact", b"artifact")
+        op = run_test_vanilla(
+            with_breakpoint("BREAKPOINT"),
+            task_patch={"file_paths": ["<copy_file=%true>//tmp/artifact"]},
+        )
+        wait(lambda: op.list_jobs())
+        job_id, = op.list_jobs()
+        wait(lambda: op.get_job_phase(job_id) == job_phase, ignore_exceptions=True)
+
+        proxy_container, = [
+            container for container in self.Env.list_node_subcontainers(0)
+            if container.endswith("/jp")
+        ]
+        node = ls("//sys/cluster_nodes")[0]
+
+        try:
+            other_op = run_test_vanilla(
+                with_breakpoint("BREAKPOINT", breakpoint_name="disable_environment"),
+                spec={"max_failed_job_count": 1},
+            )
+            wait_breakpoint(other_op, breakpoint_name="disable_environment")
+
+            other_proxy_container, = [
+                container for container in self.Env.list_node_subcontainers(0)
+                if container.endswith("/jp") and container != proxy_container
+            ]
+            assert proxy_container in self.Env.list_node_subcontainers(0)
+
+            # Removing the slot container makes cleanup fail, causing the job environment to disable itself.
+            Connection().Destroy(other_proxy_container.rsplit("/", 1)[0])
+
+            wait(lambda: any(
+                alert["message"] == "Job environment is disabled"
+                for alert in get(f"//sys/cluster_nodes/{node}/@alerts")
+            ))
+
+            op.abort()
+            wait(lambda: proxy_container not in self.Env.list_node_subcontainers(0))
+        finally:
+            with Restarter(self.Env, NODES_SERVICE):
+                pass
+
+
 class TestSlotManagerResurrect(YTEnvSetup):
     NUM_MASTERS = 1
     NUM_NODES = 1
@@ -4443,9 +4738,6 @@ class TestSlotManagerResurrect(YTEnvSetup):
             "slot_manager": {
                 "job_environment": {
                     "type": "porto",
-                    "porto_executor": {
-                        "api_timeout": 1000
-                    },
                 },
             },
         },
@@ -4479,9 +4771,6 @@ class TestSlotManagerResurrect(YTEnvSetup):
             "enable_job_environment_resurrection": True,
             "job_environment": {
                 "type": "porto",
-                "porto_executor": {
-                    "api_timeout": 1000
-                },
             },
         }, path="exec_node/slot_manager")
 
@@ -4757,7 +5046,7 @@ class TestPortoFuseDevice(YTEnvSetup):
             },
         )
 
-        job_id = wait_breakpoint()[0]
+        job_id = wait_breakpoint(op)[0]
 
         assert b"FUSE_DEVICE_AVAILABLE" in get_job_stderr(op.id, job_id)
 
@@ -5070,6 +5359,216 @@ class TestJobInputCache(YTEnvSetup):
 
         assert read_table("//tmp/t2") == [{"a": "b"}] * 2
 
+    @staticmethod
+    def _extract_input_node_directory_addresses(job_spec):
+        items = job_spec["job_spec_ext"]["input_node_directory"]["items"]
+        assert len(items) == len({item["node_id"] for item in items})
+        return {
+            entry["address"]
+            for item in items
+            for entry in item["node_descriptor"]["addresses"]["entries"]
+            if entry["network"] == "default"
+        }
+
+    @authors("pavook")
+    def test_filter_input_node_directory_chunk_relocation(self):
+        update_nodes_dynamic_config(
+            value=False,
+            path="exec_node/job_input_cache/enabled",
+        )
+        update_nodes_dynamic_config(
+            value=True,
+            path="exec_node/job_controller/job_common/filter_input_node_directory",
+        )
+        banned_nodes = []
+        try:
+            create("table", "//tmp/input", attributes={
+                "replication_factor": 2,
+                "chunk_writer": {"block_size": 4096},
+            })
+            create("table", "//tmp/output")
+
+            chunk0_rows = [{"key": i, "value": "x" * 1024} for i in range(256)]
+            chunk1_rows = [{"key": 1000 + i, "value": f"v{i}"} for i in range(10)]
+            write_table("//tmp/input", chunk0_rows)
+            write_table("<append=%true>//tmp/input", chunk1_rows)
+
+            def replicas_of(cids):
+                return {str(r) for cid in cids for r in get(f"#{cid}/@stored_replicas")}
+
+            chunk_ids = get("//tmp/input/@chunk_ids")
+            assert len(chunk_ids) == 2
+            for chunk_id in chunk_ids:
+                wait(lambda: len(replicas_of([chunk_id])) == 2)
+
+            initial_replicas = replicas_of(chunk_ids)
+            assert len(initial_replicas) <= 4
+
+            exec_node = self.find_node_with_flavors(["exec"])
+            assert exec_node not in initial_replicas
+
+            op = map(
+                track=False,
+                in_="//tmp/input",
+                out="//tmp/output",
+                command=with_breakpoint("BREAKPOINT; cat"),
+                spec={
+                    "ordered": True,
+                    "job_count": 1,
+                    "max_failed_job_count": 1,
+                    "scheduling_tag_filter": exec_node,
+                    "job_io": {
+                        "table_reader": {
+                            "fail_on_unresolved_node_id": True,
+                            "window_size": 1024,
+                            "group_size": 1024,
+                            "max_buffer_size": 2048,
+                            "max_parallel_readers": 1,
+                        },
+                    },
+                },
+            )
+
+            (job_id,) = wait_breakpoint(op)
+
+            job_spec = yson.loads(get_job_spec(job_id, omit_node_directory=False))
+            spec_addresses = self._extract_input_node_directory_addresses(job_spec)
+            assert spec_addresses == initial_replicas
+            assert len(spec_addresses) < self.NUM_NODES
+
+            set("//tmp/input/@replication_factor", len(initial_replicas) + 2)
+            for chunk_id in chunk_ids:
+                wait(lambda: len(replicas_of([chunk_id]) - initial_replicas) >= 2)
+
+            for node in initial_replicas:
+                set_node_banned(node, True)
+                banned_nodes.append(node)
+
+            for chunk_id in chunk_ids:
+                wait(lambda: replicas_of([chunk_id]).isdisjoint(initial_replicas))
+
+            release_breakpoint()
+            op.track()
+
+            assert read_table("//tmp/output") == chunk0_rows + chunk1_rows
+        finally:
+            for node in banned_nodes:
+                set_node_banned(node, False)
+            for node in banned_nodes:
+                wait(lambda: get(f"//sys/cluster_nodes/{node}/@state") == "online")
+            update_nodes_dynamic_config(
+                value=False,
+                path="exec_node/job_controller/job_common/filter_input_node_directory",
+            )
+
+    @authors("pavook")
+    def test_filter_input_node_directory_with_job_input_cache_and_remote_input(self):
+        self._set_config()
+        update_nodes_dynamic_config(
+            value=True,
+            path="exec_node/job_controller/job_common/filter_input_node_directory",
+        )
+        try:
+            remote_driver = get_driver(cluster=self.REMOTE_CLUSTER_NAME)
+            exec_node = self.find_node_with_flavors(["exec"])
+
+            create("table", "//tmp/t_remote", driver=remote_driver)
+            write_table("//tmp/t_remote", [{"a": "remote"}], driver=remote_driver)
+
+            create("table", "//tmp/t_local", attributes={"replication_factor": 1})
+            write_table("//tmp/t_local", [{"a": "local"}])
+            local_chunk_id = get_singular_chunk_id("//tmp/t_local")
+            wait(lambda: len(get(f"#{local_chunk_id}/@stored_replicas")) == 1)
+            local_replica = str(get(f"#{local_chunk_id}/@stored_replicas/0"))
+            assert local_replica != exec_node
+
+            def run_map(in_, out, node, breakpoint_name=None, mapper_spec=None):
+                create("table", out)
+                spec = {
+                    "job_count": 1,
+                    "max_failed_job_count": 1,
+                    "scheduling_tag_filter": node,
+                    "job_io": {"table_reader": {"fail_on_unresolved_node_id": True}},
+                }
+                if mapper_spec is not None:
+                    spec["mapper"] = mapper_spec
+                if breakpoint_name is None:
+                    map(in_=in_, out=out, command="cat", spec=spec)
+                    return None
+                op = map(
+                    track=False,
+                    in_=in_,
+                    out=out,
+                    command=with_breakpoint("BREAKPOINT; cat", breakpoint_name=breakpoint_name),
+                    spec=spec,
+                )
+                (job_id,) = wait_breakpoint(op, breakpoint_name=breakpoint_name)
+                job_spec = yson.loads(get_job_spec(job_id, omit_node_directory=False))
+                addresses = self._extract_input_node_directory_addresses(job_spec)
+                release_breakpoint(breakpoint_name=breakpoint_name)
+                op.track()
+                return addresses
+
+            spec_addresses = run_map(
+                in_=[
+                    f"<cluster={self.REMOTE_CLUSTER_NAME}>//tmp/t_remote",
+                    "<read_via_exec_node=%true>//tmp/t_local",
+                ],
+                out="//tmp/t_out",
+                node=exec_node,
+                breakpoint_name="remote_and_local",
+                mapper_spec={
+                    "format": yson.loads(b"<line_prefix=tskv; enable_table_index=false>dsv"),
+                },
+            )
+            assert spec_addresses == {local_replica, exec_node}
+            assert len(spec_addresses) < self.NUM_NODES
+            assert sorted(read_table("//tmp/t_out"), key=lambda r: r["a"]) == [
+                {"a": "local"},
+                {"a": "remote"},
+            ]
+
+            hit_compressed_block_cache = self._seed_counter(
+                exec_node,
+                "exec_node/job_input_cache/block_cache/compressed_data/hit_count",
+            )
+            run_map("<read_via_exec_node=%true>//tmp/t_local", "//tmp/t_out2", exec_node)
+            assert read_table("//tmp/t_out2") == [{"a": "local"}]
+            wait(lambda: hit_compressed_block_cache.get_delta() > 0)
+
+            data_exec_node = self.find_node_with_flavors(["data", "exec"])
+            other_data_nodes = [
+                n for n in ls("//sys/cluster_nodes")
+                if n not in (exec_node, data_exec_node)
+            ]
+            for node in other_data_nodes:
+                disable_write_sessions_on_node(node)
+            try:
+                create("table", "//tmp/t_colocated", attributes={"replication_factor": 1})
+                write_table("//tmp/t_colocated", [{"a": "colocated"}])
+            finally:
+                for node in other_data_nodes:
+                    enable_write_sessions_on_node(node)
+
+            colocated_chunk_id = get_singular_chunk_id("//tmp/t_colocated")
+            wait(lambda: [str(r) for r in get(f"#{colocated_chunk_id}/@stored_replicas")] == [
+                data_exec_node,
+            ])
+
+            colocated_addresses = run_map(
+                "<read_via_exec_node=%true>//tmp/t_colocated",
+                "//tmp/t_out3",
+                data_exec_node,
+                breakpoint_name="colocated",
+            )
+            assert colocated_addresses == {data_exec_node}
+            assert read_table("//tmp/t_out3") == [{"a": "colocated"}]
+        finally:
+            update_nodes_dynamic_config(
+                value=False,
+                path="exec_node/job_controller/job_common/filter_input_node_directory",
+            )
+
 
 class TestJobStatistics(YTEnvSetup):
     NUM_MASTERS = 1
@@ -5217,12 +5716,12 @@ class TestUserJobDebugOptions(YTEnvSetup):
         command = with_breakpoint("BREAKPOINT; echo here are debug options:")
         task_patch = {"enable_debug_command_line_arguments": enable} if enable is not None else {}
 
-        run_test_vanilla(
+        op = run_test_vanilla(
             command=command,
             task_patch=task_patch
         )
 
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         output = subprocess.check_output(["ps", "aux"]).decode("utf-8")
 
@@ -5292,7 +5791,7 @@ class TestStatisticsReportingPeriod(YTEnvSetup):
         op = run_test_vanilla(
             with_breakpoint("BREAKPOINT"),
         )
-        (job_id,) = wait_breakpoint()
+        (job_id,) = wait_breakpoint(op)
 
         wait(lambda: get_job_from_archive(op.id, job_id) is not None)
 
@@ -5334,7 +5833,7 @@ class TestStatisticsReportingPeriod(YTEnvSetup):
             with_breakpoint("BREAKPOINT"),
         )
 
-        (job_id,) = wait_breakpoint()
+        (job_id,) = wait_breakpoint(op)
         wait(lambda: get_job_from_archive(op.id, job_id) is not None)
         initial_job = get_job_from_archive(op.id, job_id)
         initial_statistics = initial_job.get("statistics")
@@ -5420,7 +5919,7 @@ class TestDeletingConfigFile(YTEnvSetup):
             command=with_breakpoint("echo \"$HOME\" >&2; BREAKPOINT"),
         )
 
-        job_id = wait_breakpoint()[0]
+        job_id = wait_breakpoint(op)[0]
         sandbox_path = op.read_stderr(job_id).decode("utf-8").strip()
         slot_path = os.path.dirname(sandbox_path)
         print_debug(f"Looking for config files in {slot_path}...")

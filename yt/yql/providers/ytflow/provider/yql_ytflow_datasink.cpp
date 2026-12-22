@@ -50,6 +50,35 @@ public:
         return YtflowProviderName;
     }
 
+    bool GetTasksInfo(NYson::TYsonWriter& writer) override
+    {
+        for (const auto& task : State_->PipelineTasks) {
+            writer.OnListItem();
+            writer.OnBeginMap();
+            writer.OnKeyedItem("Category");
+            writer.OnStringScalar(YtflowProviderName);
+            writer.OnKeyedItem("Cluster");
+            writer.OnStringScalar(task.Cluster);
+            writer.OnKeyedItem("TaskId");
+            writer.OnStringScalar(task.PipelinePath);
+            if (task.Url) {
+                writer.OnKeyedItem("Url");
+                writer.OnStringScalar(*task.Url);
+            }
+
+            writer.OnKeyedItem("Flow");
+            writer.OnBeginMap();
+            writer.OnKeyedItem("Cluster");
+            writer.OnStringScalar(task.Cluster);
+            writer.OnKeyedItem("PipelinePath");
+            writer.OnStringScalar(task.PipelinePath);
+            writer.OnEndMap();
+            writer.OnEndMap();
+        }
+
+        return !State_->PipelineTasks.empty();
+    }
+
     bool CanParse(const TExprNode& node) override {
         return TypeAnnotationTransformer_->CanParse(node);
     }
@@ -118,6 +147,12 @@ public:
     }
 
     void GetRequiredChildren(const TExprNode& node, TExprNode::TListType& children) override {
+        if (auto persistentSink = TMaybeNode<TYtflowPersistentSink>(&node)) {
+            children.push_back(persistentSink.Cast().World().Ptr());
+            children.push_back(persistentSink.Cast().Output().Ptr());
+            return;
+        }
+
         if (CanExecute(node)) {
             children.push_back(node.ChildPtr(0));
         }
@@ -128,7 +163,8 @@ public:
     }
 
     bool HasCustomPlan(const TExprNode& node) override {
-        return TMaybeNode<TYtflowOpBase>(&node) || TMaybeNode<TYtflowPublish>(&node);
+        return TMaybeNode<TYtflowOpBase>(&node) || TMaybeNode<TYtflowPublish>(&node) ||
+            TMaybeNode<TYtflowPersistentSink>(&node);
     }
 
     void WriteDetails(const TExprNode& node, NYson::TYsonWriter& writer) override {
@@ -148,6 +184,8 @@ public:
                         children.push_back(maybeYtflowOutput.Cast().Operation().Ptr());
                     }
                 }
+            } else if (auto persistentSink = TMaybeNode<TYtflowPersistentSink>(&node)) {
+                children.push_back(persistentSink.Cast().Output().Operation().Ptr());
             }
         }
 
@@ -191,34 +229,23 @@ public:
     }
 
     ui32 GetOutputs(const TExprNode& node, TVector<TPinInfo>& outputs, bool withLimits) override {
-        auto maybeYtflowOpBase = TMaybeNode<TYtflowOpBase>(&node);
-        if (!maybeYtflowOpBase) {
+        auto maybePersistentSink = TMaybeNode<TYtflowPersistentSink>(&node);
+        if (!maybePersistentSink) {
             return 0;
         }
 
-        ui32 outputCount = 0;
-        for (auto sink: maybeYtflowOpBase.Cast().Sinks()) {
-            if (auto maybePersistentSink = sink.Maybe<TYtflowPersistentSink>()) {
-                auto writeWrap = maybePersistentSink.Cast().Input();
-                auto providerInput = writeWrap.Cast<TYtflowWriteWrap>().Input();
+        auto writeWrap = maybePersistentSink.Cast().Write();
+        auto providerInput = writeWrap.Cast<TYtflowWriteWrap>().Input();
 
-                auto dataProvider = GetDataProvider(providerInput.Ref(), *State_->Types);
-                YQL_ENSURE(dataProvider);
+        auto dataProvider = GetDataProvider(providerInput.Ref(), *State_->Types);
+        YQL_ENSURE(dataProvider);
 
-                ui32 providerOutputCount = dataProvider->GetPlanFormatter()
-                    .GetOutputs(providerInput.Ref(), outputs, withLimits);
+        auto outputCount = dataProvider->GetPlanFormatter()
+            .GetOutputs(providerInput.Ref(), outputs, withLimits);
 
-                // TODO(ngc224): drop fixup
-                for (
-                    ui32 outputIndex = outputCount;
-                    outputIndex < outputCount + providerOutputCount;
-                    ++outputIndex
-                ) {
-                    outputs[outputIndex].HideInBasicPlan = false;
-                }
-
-                outputCount += providerOutputCount;
-            }
+        // TODO(ngc224): drop fixup
+        for (ui32 outputIndex = 0; outputIndex < outputCount; ++outputIndex) {
+            outputs[outputIndex].HideInBasicPlan = false;
         }
 
         return outputCount;

@@ -376,6 +376,7 @@ type StartTxOptions struct {
 	Attributes                 map[string]any `http:"attributes,omitnil"`
 
 	*TransactionOptions
+	*MutatingOptions
 	*ReadRetryOptions
 }
 
@@ -535,13 +536,12 @@ type ReadTableOptions struct {
 	StartRowIndexOnly *bool `http:"start_row_index_only,omitnil"`
 
 	// Smart flag enables client side retries.
+	// ReadTable ignores Smart when Unordered or ControlAttributes is set.
 	//
 	// When used outside of transaction, ReadTable automatically creates new transaction and
 	// acquires table snapshot lock.
 	//
 	// When used inside of transaction, ReadTable does not create any additional transactions.
-	//
-	// Internal retries continue indefinitely. User must set appropriate timeout on request context.
 	//
 	// This is experimental option, that is currently off by default.
 	Smart *bool
@@ -596,6 +596,34 @@ type TablePartitionReader interface {
 	TableReader
 }
 
+type GetTableColumnarStatisticsOptions struct {
+	FetcherMode              *ColumnarStatisticsFetcherMode `http:"fetcher_mode,omitnil"`
+	MaxChunksPerNodeFetch    *int                           `http:"max_chunks_per_node_fetch,omitnil"`
+	EnableEarlyFinish        *bool                          `http:"enable_early_finish,omitnil"`
+	EnableReadSizeEstimation *bool                          `http:"enable_read_size_estimation,omitnil"`
+
+	*TransactionOptions
+	*TimeoutOptions
+	*ReadRetryOptions
+}
+
+// ColumnarStatistics holds per-column statistics of a single table (or table range).
+//
+// Maps are keyed by column name. Value statistics (min, max, non-null counts) and
+// estimated unique counts are present only when the table chunks carry them.
+type ColumnarStatistics struct {
+	ColumnDataWeights           map[string]int64 `yson:"column_data_weights"`
+	TimestampTotalWeight        *int64           `yson:"timestamp_total_weight,omitempty"`
+	LegacyChunksDataWeight      int64            `yson:"legacy_chunks_data_weight"`
+	ColumnMinValues             map[string]any   `yson:"column_min_values,omitempty"`
+	ColumnMaxValues             map[string]any   `yson:"column_max_values,omitempty"`
+	ColumnNonNullValueCounts    map[string]int64 `yson:"column_non_null_value_counts,omitempty"`
+	ColumnEstimatedUniqueCounts map[string]int64 `yson:"column_estimated_unique_counts,omitempty"`
+	ChunkRowCount               *int64           `yson:"chunk_row_count,omitempty"`
+	LegacyChunkRowCount         *int64           `yson:"legacy_chunk_row_count,omitempty"`
+	ReadSizeEstimate            *int64           `yson:"read_size_estimate,omitempty"`
+}
+
 type TableClient interface {
 	// WriteTable opens low-level table writer. Use yt.WriteTable() function instead of calling this method directly.
 	//
@@ -638,6 +666,20 @@ type TableClient interface {
 		cookie []byte,
 		options *ReadTablePartitionOptions,
 	) (r TablePartitionReader, err error)
+
+	// GetTableColumnarStatistics returns per-column statistics for each of the given tables.
+	//
+	// Columns are taken from the column selector of each path (e.g. ypath.Rich with Columns set).
+	// For a path without a column selector, statistics are reported for all columns of the table schema;
+	// such a path fails for a table without a schema.
+	//
+	// http:verb:"get_table_columnar_statistics"
+	// http:params:"paths"
+	GetTableColumnarStatistics(
+		ctx context.Context,
+		paths []ypath.YPath,
+		options *GetTableColumnarStatisticsOptions,
+	) (statistics []ColumnarStatistics, err error)
 }
 
 type StartOperationOptions struct {
@@ -1318,6 +1360,9 @@ type ReshardTableOptions struct {
 
 	PivotKeys   any  `http:"pivot_keys,omitnil"`
 	TabletCount *int `http:"tablet_count,omitnil"`
+
+	// Initial cumulative data weights for newly created tablets of an ordered table.
+	CumulativeDataWeights []int64 `http:"cumulative_data_weights,omitnil"`
 }
 
 type AlterTableOptions struct {
@@ -1331,6 +1376,8 @@ type AlterTableOptions struct {
 type AlterTableReplicaOptions struct {
 	Enabled *bool             `http:"enabled,omitnil"`
 	Mode    *TableReplicaMode `http:"mode,omitnil"`
+
+	*MutatingOptions
 }
 
 // Tx is high level API for master transactions.
@@ -1383,6 +1430,10 @@ type LookupRowsOptions struct {
 
 	// Columns filters columns in lookup result.
 	Columns []string `http:"column_names,omitnil"`
+
+	// VersionedReadOptions adds "$timestamp:columnName" to the result
+	// if ReadMode is VersionedReadModeLatestTimestamp.
+	VersionedReadOptions *VersionedReadOptions `http:"versioned_read_options,omitnil"`
 
 	*TransactionOptions
 }
@@ -1455,6 +1506,10 @@ type SelectRowsOptions struct {
 	UseCanonicalNullRelations *bool `http:"use_canonical_null_relations,omitnil"`
 
 	Timestamp *Timestamp `http:"timestamp,omitnil"`
+
+	// VersionedReadOptions adds "$timestamp:columnName" to the result
+	// if ReadMode is VersionedReadModeLatestTimestamp.
+	VersionedReadOptions *VersionedReadOptions `http:"versioned_read_options,omitnil"`
 
 	PlaceholderValues any `http:"placeholder_values,omitnil"`
 
@@ -1839,6 +1894,7 @@ type StartQueryOptions struct {
 	Secrets []Secret `http:"secrets,omitnil"`
 
 	*QueryTrackerOptions
+	*MutatingOptions
 }
 
 type AbortQueryOptions struct {
@@ -2022,6 +2078,7 @@ type Client interface {
 	FileClient
 	TableClient
 	DistributedWriteClient
+	DistributedWriteFileClient
 
 	// BeginTx creates new tx.
 	//
@@ -2149,6 +2206,12 @@ type FinishDistributedWriteSessionOptions struct{}
 type TableFragmentWriterOptions struct {
 	TableWriter any `http:"table_writer"`
 
+	// Format is YSON-serializable input format. If not specified "yson" will be used.
+	//
+	// Possible values:
+	//   - skiff.Format with a single *skiff.Schema (see skiff.FromTableSchema).
+	Format any `http:"input_format,omitnil"`
+
 	MaxRowBufferSize *int64 `http:"max_row_buffer_size,omitnil"`
 }
 
@@ -2198,4 +2261,100 @@ type DistributedWriteClient interface {
 		cookie WriteFragmentCookie,
 		options *TableFragmentWriterOptions,
 	) (w TableFragmentWriter, err error)
+}
+
+// Distributed file write session API.
+//
+// Works like the distributed table write API; FinishDistributedWriteFileSession concatenates
+// the fragments in the order of the passed results. See
+// https://ytsaurus.tech/docs/en/api/commands#start_distributed_write_file_session
+
+// DistributedWriteFileSession is an opaque signed descriptor of a distributed file write session.
+type DistributedWriteFileSession struct {
+	Header    string `yson:"header"`
+	Signature []byte `yson:"signature"`
+	Payload   []byte `yson:"payload"`
+}
+
+// WriteFileFragmentCookie is an opaque signed token that authorizes a participant to
+// write file fragments within a session. One cookie may be used for several fragments.
+type WriteFileFragmentCookie struct {
+	Header    string `yson:"header"`
+	Signature []byte `yson:"signature"`
+	Payload   []byte `yson:"payload"`
+}
+
+// WriteFileFragmentResult is an opaque signed result of a single WriteFileFragment call.
+type WriteFileFragmentResult struct {
+	Header    string `yson:"header"`
+	Signature []byte `yson:"signature"`
+	Payload   []byte `yson:"payload"`
+}
+
+// DistributedWriteFileSessionWithCookies is the result of StartDistributedWriteFileSession.
+type DistributedWriteFileSessionWithCookies struct {
+	Session DistributedWriteFileSession `yson:"session"`
+	Cookies []WriteFileFragmentCookie   `yson:"cookies"`
+}
+
+type StartDistributedWriteFileSessionOptions struct {
+	// CookieCount is the number of participant cookies to generate.
+	CookieCount *int `http:"cookie_count,omitnil"`
+	// SessionTimeout is how long the session lives without a ping (akin to a transaction timeout).
+	SessionTimeout *yson.Duration `http:"session_timeout,omitnil"`
+
+	*TransactionOptions
+}
+
+type PingDistributedWriteFileSessionOptions struct{}
+
+type FinishDistributedWriteFileSessionOptions struct{}
+
+type FileFragmentWriterOptions struct{}
+
+// FileFragmentWriter writes a single file fragment within a distributed write session.
+//
+// After a successful Close, Result returns the signed fragment result that must be
+// handed back to the coordinator for FinishDistributedWriteFileSession.
+type FileFragmentWriter interface {
+	io.WriteCloser
+
+	// Result returns the signed write fragment result. It is valid only after Close returns successfully.
+	Result() WriteFileFragmentResult
+}
+
+// DistributedWriteFileClient provides the distributed file write API.
+type DistributedWriteFileClient interface {
+	// http:verb:"start_distributed_write_file_session"
+	// http:params:"path"
+	StartDistributedWriteFileSession(
+		ctx context.Context,
+		path ypath.YPath,
+		options *StartDistributedWriteFileSessionOptions,
+	) (result DistributedWriteFileSessionWithCookies, err error)
+
+	// http:verb:"ping_distributed_write_file_session"
+	// http:params:"session"
+	PingDistributedWriteFileSession(
+		ctx context.Context,
+		session DistributedWriteFileSession,
+		options *PingDistributedWriteFileSessionOptions,
+	) (err error)
+
+	// http:verb:"finish_distributed_write_file_session"
+	// http:params:"session","results"
+	FinishDistributedWriteFileSession(
+		ctx context.Context,
+		session DistributedWriteFileSession,
+		results []WriteFileFragmentResult,
+		options *FinishDistributedWriteFileSessionOptions,
+	) (err error)
+
+	// http:verb:"write_file_fragment"
+	// http:params:"cookie"
+	WriteFileFragment(
+		ctx context.Context,
+		cookie WriteFileFragmentCookie,
+		options *FileFragmentWriterOptions,
+	) (w FileFragmentWriter, err error)
 }

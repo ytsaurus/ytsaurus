@@ -1,11 +1,13 @@
 #include "flow_view.h"
 
+#include "computation.h"
 #include "computation_statistics.h"
 
 #include "private.h"
 
 #include "checksum.h"
 #include "resource.h"
+#include "watermark_history.h"
 
 #include <yt/yt/core/ytree/convert.h>
 #include <yt/yt/core/ytree/ephemeral_node_factory.h>
@@ -44,6 +46,7 @@ using namespace NYson;
 
 static const TPersistedStateName FlowViewLayoutPartitionsStateName = "layout_partitions";
 static const TPersistedStateName FlowViewLayoutJobsStateName = "layout_jobs";
+static const TPersistedStateName FlowViewLayoutResourceInstancesStateName = "layout_resource_instances";
 static const TPersistedStateName FlowViewLayoutWorkerSpecsStateName = "layout_worker_specs";
 constinit const auto& Logger = FlowStateLogger;
 
@@ -238,6 +241,26 @@ void TJob::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TResourceInstance::Register(TRegistrar registrar)
+{
+    registrar.Parameter("resource_instance_id", &TThis::ResourceInstanceId);
+    registrar.Parameter("resource_id", &TThis::ResourceId);
+    registrar.Parameter("worker_address", &TThis::WorkerAddress);
+    registrar.Parameter("worker_incarnation_id", &TThis::WorkerIncarnationId);
+}
+
+void TResourceInstanceDynamicSpec::Register(TRegistrar registrar)
+{
+    registrar.Parameter("dynamic_resource_spec", &TThis::DynamicResourceSpec)
+        .DefaultNew();
+    registrar.Parameter("target_revision", &TThis::TargetRevision)
+        .Default();
+    registrar.Parameter("preload", &TThis::Preload)
+        .Default(false);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TNodePerformanceMetrics::Register(TRegistrar registrar)
 {
     registrar.Parameter("cpu_usage_current", &TThis::CpuUsageCurrent)
@@ -281,21 +304,21 @@ void TAggregatedNodePerformanceMetrics::Register(TRegistrar registrar)
 template <typename TAggregator>
 static void NodePerformanceMetricsApply(
     const TNodePerformanceMetricsPtr& result,
-    const TNodePerformanceMetricsPtr& metrics,
+    const TJobStatus::TNodePerformanceMetrics& metrics,
     TAggregator&& aggregator)
 {
-    result->CpuUsageCurrent = aggregator(result->CpuUsageCurrent.value_or(0), metrics->CpuUsageCurrent.value_or(0));
-    result->CpuUsage30s = aggregator(result->CpuUsage30s.value_or(0), metrics->CpuUsage30s.value_or(0));
-    result->CpuUsage10m = aggregator(result->CpuUsage10m.value_or(0), metrics->CpuUsage10m.value_or(0));
-    result->MemoryUsageCurrent = aggregator(result->MemoryUsageCurrent.value_or(0), metrics->MemoryUsageCurrent.value_or(0));
-    result->MemoryUsage30s = aggregator(result->MemoryUsage30s.value_or(0), metrics->MemoryUsage30s.value_or(0));
-    result->MemoryUsage10m = aggregator(result->MemoryUsage10m.value_or(0), metrics->MemoryUsage10m.value_or(0));
+    result->CpuUsageCurrent = aggregator(result->CpuUsageCurrent.value_or(0), metrics.cpu_usage_current());
+    result->CpuUsage30s = aggregator(result->CpuUsage30s.value_or(0), metrics.cpu_usage_30s());
+    result->CpuUsage10m = aggregator(result->CpuUsage10m.value_or(0), metrics.cpu_usage_10m());
+    result->MemoryUsageCurrent = aggregator(result->MemoryUsageCurrent.value_or(0), metrics.memory_usage_current());
+    result->MemoryUsage30s = aggregator(result->MemoryUsage30s.value_or(0), metrics.memory_usage_30s());
+    result->MemoryUsage10m = aggregator(result->MemoryUsage10m.value_or(0), metrics.memory_usage_10m());
     // The message rates stay unset unless some job reports them (older workers do not).
-    if (metrics->MessagesPerSecond30s) {
-        result->MessagesPerSecond30s = aggregator(result->MessagesPerSecond30s.value_or(0), *metrics->MessagesPerSecond30s);
+    if (metrics.has_messages_per_second_30s()) {
+        result->MessagesPerSecond30s = aggregator(result->MessagesPerSecond30s.value_or(0), metrics.messages_per_second_30s());
     }
-    if (metrics->MessagesPerSecond10m) {
-        result->MessagesPerSecond10m = aggregator(result->MessagesPerSecond10m.value_or(0), *metrics->MessagesPerSecond10m);
+    if (metrics.has_messages_per_second_10m()) {
+        result->MessagesPerSecond10m = aggregator(result->MessagesPerSecond10m.value_or(0), metrics.messages_per_second_10m());
     }
     // MetricsStartTime and the version fields describe a single job and have no aggregate.
 }
@@ -303,20 +326,20 @@ static void NodePerformanceMetricsApply(
 template <typename TAggregator>
 static void AggregateNodePerformanceMetrics(
     const TNodePerformanceMetricsPtr& result,
-    const std::vector<TNodePerformanceMetricsPtr>& metrics,
+    const std::vector<const TJobStatus::TNodePerformanceMetrics*>& metrics,
     TAggregator&& aggregator)
 {
     for (const auto& metricsElement : metrics) {
-        NodePerformanceMetricsApply(result, metricsElement, aggregator);
+        NodePerformanceMetricsApply(result, *metricsElement, aggregator);
     }
 }
 
-void NodePerformanceMetricsAdd(const TNodePerformanceMetricsPtr& result, const TNodePerformanceMetricsPtr& metrics)
+void NodePerformanceMetricsAdd(const TNodePerformanceMetricsPtr& result, const TJobStatus::TNodePerformanceMetrics& metrics)
 {
     NodePerformanceMetricsApply(result, metrics, std::plus<>());
 }
 
-TAggregatedNodePerformanceMetricsPtr AggregateNodePerformanceMetrics(const std::vector<TNodePerformanceMetricsPtr>& metrics)
+TAggregatedNodePerformanceMetricsPtr AggregateNodePerformanceMetrics(const std::vector<const TJobStatus::TNodePerformanceMetrics*>& metrics)
 {
     auto result = New<TAggregatedNodePerformanceMetrics>();
     AggregateNodePerformanceMetrics(result->Total, metrics, std::plus<>());
@@ -371,17 +394,17 @@ void TAggregatedNodeInputStreamMetrics::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TAggregatedNodeInputStreamMetricsPtr AggregateNodeInputStreamMetrics(const std::vector<TNodeInputStreamMetrics>& metrics)
+TAggregatedNodeInputStreamMetricsPtr AggregateNodeInputStreamMetrics(const std::vector<const TJobStatus::TInputStreamMetrics*>& metrics)
 {
     auto result = New<TAggregatedNodeInputStreamMetrics>();
 
     for (const auto& metric : metrics) {
-        result->Total.MessagesPerSecond += metric.MessagesPerSecond;
-        result->Total.BytesPerSecond += metric.BytesPerSecond;
-        result->Max.MessagesPerSecond = std::max(result->Max.MessagesPerSecond, metric.MessagesPerSecond);
-        result->Max.BytesPerSecond = std::max(result->Max.BytesPerSecond, metric.BytesPerSecond);
-        for (const auto& [part, key] : metric.HeavyHitters) {
-            result->Total.HeavyHitters.emplace_back(part * metric.MessagesPerSecond, key);
+        result->Total.MessagesPerSecond += metric->messages_per_second();
+        result->Total.BytesPerSecond += metric->bytes_per_second();
+        result->Max.MessagesPerSecond = std::max(result->Max.MessagesPerSecond, metric->messages_per_second());
+        result->Max.BytesPerSecond = std::max(result->Max.BytesPerSecond, metric->bytes_per_second());
+        for (const auto& entry : metric->heavy_hitters()) {
+            result->Total.HeavyHitters.emplace_back(entry.frequency() * metric->messages_per_second(), DecodeJobStatusKey(entry.key()));
         }
     }
     for (auto& [part, key] : result->Total.HeavyHitters) {
@@ -413,15 +436,15 @@ void TAggregatedNodeInputMetrics::Register(TRegistrar registrar)
         .Default();
 }
 
-TAggregatedNodeInputMetricsPtr AggregateNodeInputMetrics(const std::vector<TNodeInputMetricsPtr>& metrics)
+TAggregatedNodeInputMetricsPtr AggregateNodeInputMetrics(const std::vector<const TJobStatus::TInputMetrics*>& metrics)
 {
     auto result = New<TAggregatedNodeInputMetrics>();
-    std::vector<TNodeInputStreamMetrics> globals;
-    THashMap<TStreamId, std::vector<TNodeInputStreamMetrics>> streams;
+    std::vector<const TJobStatus::TInputStreamMetrics*> globals;
+    THashMap<TStreamId, std::vector<const TJobStatus::TInputStreamMetrics*>> streams;
     for (const auto& metric : metrics) {
-        globals.push_back(metric->Global);
-        for (const auto& [streamId, stream] : metric->Streams) {
-            streams[streamId].push_back(stream);
+        globals.push_back(&metric->global());
+        for (const auto& [streamId, stream] : metric->streams()) {
+            streams[TStreamId(streamId)].push_back(&stream);
         }
     }
     result->Global = AggregateNodeInputStreamMetrics(globals);
@@ -436,14 +459,14 @@ THashMap<TComputationId, TAggregatedNodeInputMetricsPtr> AggregateInputMetricsBy
     TInstant minJobStatusUpdateTime)
 {
     const auto& flowLayout = flowView->State->ExecutionSpec->Layout;
-    THashMap<TComputationId, std::vector<TNodeInputMetricsPtr>> groupedMetrics;
+    THashMap<TComputationId, std::vector<const TJobStatus::TInputMetrics*>> groupedMetrics;
     for (const auto& [partitionId, partition] : flowLayout->Partitions) {
         if (partition->State == EPartitionState::Executing || partition->State == EPartitionState::Completing || partition->State == EPartitionState::Interrupting) {
             const auto& status = flowView->Feedback->GetFreshCurrentJobStatus(partitionId, minJobStatusUpdateTime);
-            if (!status || !status->InputMetrics) {
+            if (!status) {
                 continue;
             }
-            groupedMetrics[partition->ComputationId].push_back(status->InputMetrics);
+            groupedMetrics[partition->ComputationId].push_back(&status->input_metrics());
         }
     }
     THashMap<TComputationId, TAggregatedNodeInputMetricsPtr> result;
@@ -472,64 +495,6 @@ void TJobEntityLimitStatus::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TJobStatus::Register(TRegistrar registrar)
-{
-    registrar.Parameter("job_id", &TThis::JobId);
-
-    registrar.Parameter("is_finished", &TThis::IsFinished)
-        .Default(false);
-
-    registrar.Parameter("error", &TThis::Error)
-        .Default();
-
-    registrar.Parameter("retryable_errors", &TThis::RetryableErrors)
-        .Default();
-
-    registrar.Parameter("start_time", &TThis::StartTime)
-        .Default();
-
-    registrar.Parameter("finish_time", &TThis::FinishTime)
-        .Default();
-
-    registrar.Parameter("update_time", &TThis::UpdateTime)
-        .Default();
-
-    registrar.Parameter("inited_time", &TThis::InitedTime)
-        .Default();
-
-    registrar.Parameter("epoch", &TThis::Epoch)
-        .Default(0);
-
-    registrar.Parameter("from_partition_traverse_data", &TThis::FromPartitionTraverseData)
-        .Default();
-    registrar.Parameter("processing_observation", &TThis::ProcessingObservation)
-        .DontSerializeDefault()
-        .Default();
-
-    registrar.Parameter("performance_metrics", &TThis::PerformanceMetrics)
-        .DefaultNew();
-
-    registrar.Parameter("input_metrics", &TThis::InputMetrics)
-        .DefaultNew();
-
-    registrar.Parameter("partition_status", &TThis::PartitionStatus)
-        .Default();
-
-    registrar.Parameter("epoch_part_times", &TThis::EpochPartTimes)
-        .DontSerializeDefault()
-        .Default();
-
-    registrar.Parameter("input_limits", &TThis::InputLimits)
-        .DontSerializeDefault()
-        .Default();
-
-    registrar.Parameter("output_limits", &TThis::OutputLimits)
-        .DontSerializeDefault()
-        .Default();
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
 void TMessageDistributorStatus::Register(TRegistrar registrar)
 {
     registrar.Parameter("stream_timestamp_statistics", &TThis::StreamTimestampStatistics)
@@ -554,6 +519,12 @@ void TFileSnapshotStatus::Register(TRegistrar registrar)
 
 void TWorkerResourceStatus::Register(TRegistrar registrar)
 {
+    registrar.Parameter("resource_id", &TThis::ResourceId)
+        .Default();
+    registrar.Parameter("load_state", &TThis::LoadState)
+        .Default(EResourceLoadState::NotLoaded);
+    registrar.Parameter("load_error", &TThis::LoadError)
+        .Default();
     registrar.Parameter("queue_size_30s", &TThis::QueueSize30s)
         .Default();
     registrar.Parameter("queue_size_10m", &TThis::QueueSize10m)
@@ -598,6 +569,8 @@ void TWorkerStatistics::Register(TRegistrar registrar)
 
 void TWorkerStatus::Register(TRegistrar registrar)
 {
+    registrar.Parameter("resource_instance_statuses", &TThis::ResourceInstanceStatuses)
+        .Default();
     registrar.Parameter("worker_incarnation_id", &TThis::WorkerIncarnationId)
         .Default();
     registrar.Parameter("previous_crash_error", &TThis::PreviousCrashError)
@@ -620,6 +593,8 @@ void TWorkerSpec::Register(TRegistrar registrar)
 {
     registrar.Parameter("preload_resources", &TThis::PreloadResources)
         .Default();
+    registrar.Parameter("preload_request_times", &TThis::PreloadRequestTimes)
+        .Default();
     registrar.Parameter("worker_incarnation_id", &TThis::WorkerIncarnationId)
         .Default();
 }
@@ -635,8 +610,7 @@ void TFlowLayout::Register(TRegistrar registrar)
 
 TVersion TFlowLayout::GetVersion() const
 {
-    // Any state can be used.
-    return TVersion{CommittedPartitions_->GetControlSequenceId().Underlying()};
+    return TVersion{(SnapshotSequenceId_ ? *SnapshotSequenceId_ : CommittedPartitions_->GetControlSequenceId()).Underlying()};
 };
 
 template <class TKey, class TValue>
@@ -650,9 +624,11 @@ void TFlowLayout::AttachToControl(TPersistedStateControlPtr<std::string> control
     PersistedStateControl_ = std::move(control);
     CreateStateCommon(CommittedPartitions_, PersistedStateControl_, FlowViewLayoutPartitionsStateName);
     CreateStateCommon(CommittedJobs_, PersistedStateControl_, FlowViewLayoutJobsStateName);
+    CreateStateCommon(CommittedResourceInstances_, PersistedStateControl_, FlowViewLayoutResourceInstancesStateName);
     CreateStateCommon(CommittedWorkerSpecs_, PersistedStateControl_, FlowViewLayoutWorkerSpecsStateName);
     Partitions.SetState(CommittedPartitions_);
     Jobs.SetState(CommittedJobs_);
+    ResourceInstances.SetState(CommittedResourceInstances_);
     WorkerSpecs.SetState(CommittedWorkerSpecs_);
 }
 
@@ -667,9 +643,11 @@ TFlowLayoutPtr TFlowLayout::Clone() const
     result->PersistedStateControl_ = PersistedStateControl_;
     result->CommittedPartitions_ = CommittedPartitions_;
     result->CommittedJobs_ = CommittedJobs_;
+    result->CommittedResourceInstances_ = CommittedResourceInstances_;
     result->CommittedWorkerSpecs_ = CommittedWorkerSpecs_;
     result->Partitions.SetState(result->CommittedPartitions_);
     result->Jobs.SetState(result->CommittedJobs_);
+    result->ResourceInstances.SetState(result->CommittedResourceInstances_);
     result->WorkerSpecs.SetState(result->CommittedWorkerSpecs_);
     // Remember the source's live (write) transaction so a later CreateSnapshot(/*committed*/ false)
     // can seed the snapshot with its still-uncommitted changes. Null when cloned outside a mutation.
@@ -685,6 +663,13 @@ void TFlowLayout::SerializeAsYson(NYson::IYsonConsumer* consumer)
     consumer->OnKeyedItem("partitions");
     consumer->OnBeginMap();
     for (const auto& [key, value] : Partitions) {
+        consumer->OnKeyedItem(ToString(key));
+        Serialize(value, consumer);
+    }
+    consumer->OnEndMap();
+    consumer->OnKeyedItem("resource_instances");
+    consumer->OnBeginMap();
+    for (const auto& [key, value] : ResourceInstances) {
         consumer->OnKeyedItem(ToString(key));
         Serialize(value, consumer);
     }
@@ -706,15 +691,17 @@ void TFlowLayout::Apply(const std::vector<TPersistedStateStorageRow<std::string>
 
 std::vector<TPersistedStateStorageRow<std::string>> TFlowLayout::Follow(TSequenceId from) const
 {
-    return PersistedStateControl_->Follow(from);
+    return PersistedStateControl_->Follow(from, std::numeric_limits<ssize_t>::max(), SnapshotSequenceId_);
 }
 
 void TFlowLayout::StartMutation(TFlowStateMutationNotifierPtr notifier)
 {
     YT_ASSERT(MutationNotifier_ == nullptr);
     MutationNotifier_ = std::move(notifier);
+    SnapshotSequenceId_.reset();
     Txn_ = PersistedStateControl_->StartTransaction();
     Jobs.SetTransaction(Txn_);
+    ResourceInstances.SetTransaction(Txn_);
     Partitions.SetTransaction(Txn_);
     WorkerSpecs.SetTransaction(Txn_);
     Updated_ = 0;
@@ -731,7 +718,9 @@ void TFlowLayout::CreateSnapshot(bool committed)
         Txn_ = PersistedStateControl_->StartTransaction(/*readOnly*/ true);
     }
     SourceWriteTransaction_ = nullptr;
+    SnapshotSequenceId_ = Txn_->GetReadSequenceId();
     Jobs.SetTransaction(Txn_);
+    ResourceInstances.SetTransaction(Txn_);
     Partitions.SetTransaction(Txn_);
     WorkerSpecs.SetTransaction(Txn_);
     Updated_ = 0;
@@ -742,6 +731,7 @@ void TFlowLayout::CommitMutation(TPersistedStateCommitContext* context)
     Txn_->Commit(context);
     Txn_ = nullptr;
     Jobs.SetTransaction(Txn_);
+    ResourceInstances.SetTransaction(Txn_);
     Partitions.SetTransaction(Txn_);
     WorkerSpecs.SetTransaction(Txn_);
     MutationNotifier_ = nullptr;
@@ -1076,6 +1066,9 @@ void TExecutionSpec::Register(TRegistrar registrar)
     registrar.Parameter("input_streams_traverse", &TThis::InputStreamsTraverse)
         .DefaultNew();
 
+    registrar.Parameter("input_streams_progress", &TThis::InputStreamsProgress)
+        .DefaultNew();
+
     registrar.Parameter("watermark_state", &TThis::WatermarkState)
         .DefaultNew();
 
@@ -1143,10 +1136,16 @@ void TExecutionSpecVersions::Register(TRegistrar registrar)
     registrar.Parameter("layout_version", &TThis::LayoutVersion)
         .Default();
 
+    registrar.Parameter("flow_core_target_version", &TThis::FlowCoreTargetVersion)
+        .Default();
+
     registrar.Parameter("stream_spec_storage_state_version", &TThis::StreamSpecStorageStateVersion)
         .Default();
 
     registrar.Parameter("input_traverse_data_version", &TThis::InputStreamsTraverseVersion)
+        .Default();
+
+    registrar.Parameter("input_streams_progress_version", &TThis::InputStreamsProgressVersion)
         .Default();
 
     registrar.Parameter("watermark_state_version", &TThis::WatermarkStateVersion)
@@ -1164,8 +1163,10 @@ TExecutionSpecVersionsPtr BuildExecutionSpecVersions(const TExecutionSpecPtr& ex
     versions->ExtendedPipelineSpecVersion = executionSpec->ExtendedPipelineSpec->GetVersion();
     versions->DynamicPipelineSpecVersion = executionSpec->DynamicPipelineSpec->GetVersion();
     versions->LayoutVersion = executionSpec->Layout->GetVersion();
+    versions->FlowCoreTargetVersion = executionSpec->FlowCoreTarget->GetVersion();
     versions->StreamSpecStorageStateVersion = executionSpec->StreamSpecStorageState->GetVersion();
     versions->InputStreamsTraverseVersion = executionSpec->InputStreamsTraverse->GetVersion();
+    versions->InputStreamsProgressVersion = executionSpec->InputStreamsProgress->GetVersion();
     versions->WatermarkStateVersion = executionSpec->WatermarkState->GetVersion();
     versions->ResourceTargetRevisionsVersion = executionSpec->ResourceTargetRevisions->GetVersion();
     return versions;
@@ -1184,8 +1185,10 @@ std::pair<TExecutionSpecPtr, std::vector<TPersistedStateStorageRow<std::string>>
     FLOW_VIEW_PREPARE_UPDATE(PipelineSpec);
     FLOW_VIEW_PREPARE_UPDATE(ExtendedPipelineSpec);
     FLOW_VIEW_PREPARE_UPDATE(DynamicPipelineSpec);
+    FLOW_VIEW_PREPARE_UPDATE(FlowCoreTarget);
     FLOW_VIEW_PREPARE_UPDATE(StreamSpecStorageState);
     FLOW_VIEW_PREPARE_UPDATE(InputStreamsTraverse);
+    FLOW_VIEW_PREPARE_UPDATE(InputStreamsProgress);
     FLOW_VIEW_PREPARE_UPDATE(WatermarkState);
     FLOW_VIEW_PREPARE_UPDATE(ResourceTargetRevisions);
 
@@ -1214,8 +1217,10 @@ TExecutionSpecPtr ApplyExecutionSpecUpdate(const TExecutionSpecPtr& current, con
     FLOW_VIEW_APPLY_UPDATE(PipelineSpec);
     FLOW_VIEW_APPLY_UPDATE(ExtendedPipelineSpec);
     FLOW_VIEW_APPLY_UPDATE(DynamicPipelineSpec);
+    FLOW_VIEW_APPLY_UPDATE(FlowCoreTarget);
     FLOW_VIEW_APPLY_UPDATE(StreamSpecStorageState);
     FLOW_VIEW_APPLY_UPDATE(InputStreamsTraverse);
+    FLOW_VIEW_APPLY_UPDATE(InputStreamsProgress);
     FLOW_VIEW_APPLY_UPDATE(WatermarkState);
     FLOW_VIEW_APPLY_UPDATE(ResourceTargetRevisions);
 
@@ -1274,6 +1279,9 @@ void TJobManagerState::Register(TRegistrar registrar)
 {
     registrar.Parameter("computations", &TThis::Computations)
         .Default();
+    registrar.Parameter("projected_legacy_sink_states", &TThis::ProjectedLegacySinkStates)
+        .Default()
+        .DontSerializeDefault();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1282,6 +1290,9 @@ void TPartitionJobStatus::Register(TRegistrar registrar)
 {
     registrar.BaseClassParameter("last_traverse_data", &TThis::LastTraverseData)
         .Default();
+    registrar.BaseClassParameter("last_completed_output_stream_ids", &TThis::LastCompletedOutputStreamIds)
+        .Default()
+        .DontSerializeDefault();
     registrar.BaseClassParameter("last_partition_status", &TThis::LastPartitionStatus)
         .Default();
     registrar.BaseClassParameter("current_job_id", &TThis::CurrentJobId)
@@ -1356,11 +1367,23 @@ void TDynamicPartitionSpec::Register(TRegistrar registrar)
 {
     registrar.Parameter("finish_after_current_epoch", &TThis::FinishAfterCurrentEpoch)
         .Default(false);
+    registrar.Parameter("blocked_output_streams", &TThis::BlockedOutputStreams)
+        .Default();
+    registrar.Parameter("availability_group_unavailable", &TThis::AvailabilityGroupUnavailable)
+        .Default(false);
+    registrar.Parameter("active_source", &TThis::ActiveSource)
+        .Default();
     registrar.Parameter("computation_partition_spec", &TThis::ComputationPartitionSpec)
         .Default();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+void TPartitionEphemeralState::ClearGracefulRebalance()
+{
+    PendingGracefulRebalanceWorkerAddress.reset();
+    DynamicPartitionSpec->FinishAfterCurrentEpoch = false;
+}
 
 void TPartitionEphemeralState::Register(TRegistrar registrar)
 {
@@ -1439,6 +1462,10 @@ void TFlowEphemeralState::Register(TRegistrar registrar)
         .DefaultNew();
     registrar.Parameter("pipeline_path", &TThis::PipelinePath)
         .Default();
+    registrar.Parameter("key_count_partitioning_blocked_computations", &TThis::KeyCountPartitioningBlockedComputations)
+        .Default();
+    registrar.Parameter("key_count_partitioning", &TThis::KeyCountPartitioning)
+        .Default();
     registrar.Parameter("traverse_uncovered_computations", &TThis::TraverseUncoveredComputations)
         .Default();
     registrar.Parameter("lineage_ratios", &TThis::LineageRatios)
@@ -1507,6 +1534,9 @@ void TFlowState::Register(TRegistrar registrar)
 
     registrar.Parameter("traverse_data", &TThis::TraverseData)
         .DefaultNew();
+    registrar.Parameter("progress", &TThis::Progress)
+        .Default()
+        .DontSerializeDefault();
 
     registrar.Parameter("job_manager_state", &TThis::JobManagerState)
         .DefaultNew();
@@ -1516,6 +1546,9 @@ void TFlowState::Register(TRegistrar registrar)
 
     registrar.Parameter("speed_statistics", &TThis::SpeedStatistics)
         .Default();
+
+    registrar.Parameter("watermark_history", &TThis::WatermarkHistory)
+        .DefaultNew();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1552,7 +1585,8 @@ TFlowViewPtr TFlowView::LoadFromNode(const NYTree::INodePtr& node, TPersistedSta
     auto layoutMap = layoutNode->AsMap();
     auto partitionsNode = layoutMap->FindChild("partitions");
     auto jobsNode = layoutMap->FindChild("jobs");
-    if (!partitionsNode && !jobsNode) {
+    auto resourcesNode = layoutMap->FindChild("resource_instances");
+    if (!partitionsNode && !jobsNode && !resourcesNode) {
         return flowView;
     }
 
@@ -1570,6 +1604,11 @@ TFlowViewPtr TFlowView::LoadFromNode(const NYTree::INodePtr& node, TPersistedSta
             // CreatePartition() forbids a pre-linked job; CreateJob() below restores the link.
             partition->CurrentJobId.reset();
             layout->CreatePartition(std::move(partition));
+        }
+    }
+    if (resourcesNode) {
+        for (auto& [instanceId, instance] : ConvertTo<THashMap<TResourceInstanceId, TResourceInstancePtr>>(resourcesNode)) {
+            layout->ResourceInstances.emplace(instanceId, std::move(instance));
         }
     }
     if (jobsNode) {
@@ -1738,6 +1777,16 @@ void TFlowViewKeeper::SetSpecs(
     std::swap(copy, FlowView_);
 }
 
+TFlowViewPtr TFlowViewKeeper::TryGetFlowView() const
+{
+    auto guard = Guard(Lock_);
+    if (!FlowView_ || !CachedYsonString_ || !CachedYsonIndex_ || !CachedCompressedFlowView_) {
+        return nullptr;
+    }
+
+    return FlowView_;
+}
+
 TFlowViewPtr TFlowViewKeeper::GetFlowView() const
 {
     auto guard = Guard(Lock_);
@@ -1808,7 +1857,7 @@ void TFlowViewKeeper::RebuildNodeCache(const IInvokerPtr& invoker)
     }
 }
 
-void TFlowViewKeeper::EnsureInit(TGuard<NThreading::TSpinLock>& /*guard*/) const
+void TFlowViewKeeper::EnsureInit(TGuard<TSpinLock>& /*guard*/) const
 {
     if (!FlowView_ || !CachedYsonString_ || !CachedYsonIndex_ || !CachedCompressedFlowView_) {
         THROW_ERROR_EXCEPTION(EErrorCode::FlowViewKeeperIsNotInitialized, "FlowViewKeeper is not initialized");

@@ -5,6 +5,8 @@ SRCS(
     inspector_client_msgbus.cpp
     worker_server.cpp
     worker_server_msgbus.cpp
+    inspector_protocol.cpp
+    worker_protocol.cpp
 )
 
 PEERDIR(
@@ -12,6 +14,7 @@ PEERDIR(
     library/cpp/logger/global
     library/cpp/messagebus
     library/cpp/messagebus/protobuf
+    yql/essentials/providers/common/metrics
     yql/tools/yqlworker/config
     yql/tools/yqlworker/misc
     yql/tools/yqlworker/proto

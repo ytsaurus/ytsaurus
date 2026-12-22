@@ -1,8 +1,8 @@
 """Python-side runner for Flow: launches the pipeline in a YT vanilla operation.
 
 Run as ``./my_pipeline --config pipeline.yson [--flow-bin <path/to/flow_server>]``. The runner
-enriches the pipeline config so the worker ships *this* python binary as the companion (unless
-every companion resource declares an entrypoint of the job environment, e.g. of the docker image),
+enriches the pipeline config to ship *this* Python binary to the Flow tasks that need it as a
+companion (a resource may also declare an entrypoint from the job environment),
 writes the extended config, then execs the given flow_server
 (``flow_server --config <extended>``). flow_server then performs the whole launch: bootstrap the
 files into YT, start the operation that runs flow_server (which in turn spawns the companions),
@@ -24,6 +24,8 @@ import tempfile
 
 from yt.wrapper import yson
 
+from .profile_state import patch_profile_states
+
 log = logging.getLogger(__name__)
 
 _PYTHON_COMPANION_NAME = "py_companion"
@@ -35,17 +37,25 @@ _FLOW_BIN_ENV_VAR = "YT_FLOW_BIN"
 
 def parse_launch_args(argv):
     """Return ``(config_path, flow_bin)`` from ``--config`` / ``--flow-bin`` (either may be None)."""
+    options = parse_launch_options(argv)
+    return options.config, options.flow_bin
+
+
+def parse_launch_options(argv):
+    """Read the companion launcher options from argv."""
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--config", default=None)
     parser.add_argument("--flow-bin", dest="flow_bin", default=None)
+    parser.add_argument("--dump-config", action="store_true")
     args, _ = parser.parse_known_args(argv[1:])
-    return args.config, args.flow_bin
+    return args
 
 
-def launch(config_path, flow_bin):
+def launch(config_path, flow_bin, *, dump_config=False, proto_external_states=None, joined_proto_external_states=None):
     """Enrich the pipeline config to ship this binary as the companion, then exec flow_server.
 
     ``flow_bin`` may be None: then ``$YT_FLOW_BIN`` is used.
+    Proto state declarations map computation ids to state names and protobuf message classes.
     """
     if not config_path:
         raise RuntimeError("--config <pipeline.yson> is required to launch the pipeline")
@@ -54,31 +64,34 @@ def launch(config_path, flow_bin):
     with open(config_path, "rb") as f:
         pipeline_config = yson.load(f)
 
+    patch_profile_states(
+        pipeline_config.get("spec", {}),
+        proto_external_states=proto_external_states,
+        joined_proto_external_states=joined_proto_external_states,
+    )
+
     vanilla = pipeline_config.get("vanilla")
-    if vanilla and vanilla.get("enable"):
+    if vanilla and _is_enabled(vanilla.get("enable")):
+        spec = pipeline_config.setdefault("spec", {})
+        companion_resources, shipped_resources = _patch_companion_resources(spec)
+        controller_resources = companion_resources & _required_resource_ids(spec, "controller")
+        controller_shipped_resources = controller_resources & shipped_resources
+        # Keep shipping to workers for legacy specs that leave a companion manager unreferenced.
+        worker_shipped_resources = shipped_resources - controller_resources
+        if controller_shipped_resources:
+            worker_shipped_resources |= controller_shipped_resources & _required_resource_ids(spec, "worker")
         worker = vanilla.setdefault("worker", {})
-        # One shipment serves every resource without an entrypoint; a resource that declares one
-        # keeps it, so a mixed spec still ships.
-        if _patch_companion_resources(pipeline_config.setdefault("spec", {})):
-            # Hand the worker this very binary; flow_server ships it into the job sandbox.
-            worker.setdefault("local_files", {})[_PYTHON_COMPANION_NAME] = os.path.abspath(sys.argv[0])
-        else:
-            log.info(
-                "Every companion resource declares its entrypoint: shipping no companion binary, "
-                "the job environment provides it"
-            )
-        # Python has no monitoring endpoint, so reserve only node RPC/monitoring and companion RPC.
-        port_count = worker.get("port_count")
-        if (
-            port_count is None
-            or isinstance(port_count, yson.YsonEntity)
-            or (isinstance(port_count, int) and port_count < _PYTHON_COMPANION_PORT_COUNT)
-        ):
-            worker["port_count"] = _PYTHON_COMPANION_PORT_COUNT
+        _configure_companion_task(worker, bool(worker_shipped_resources))
+        if controller_resources:
+            controller = vanilla.setdefault("controller", {"count": 1})
+            _configure_companion_task(controller, bool(controller_shipped_resources))
 
     extended_config = _write_temp_yson(pipeline_config, "extended-pipeline.yson")
     log.info("Launching %s with extended config %s", flow_bin, extended_config)
-    os.execv(flow_bin, [flow_bin, "--config", extended_config])
+    argv = [flow_bin, "--config", extended_config]
+    if dump_config:
+        argv.append("--dump-config")
+    os.execv(flow_bin, argv)
 
 
 def _resolve_flow_bin(flow_bin):
@@ -93,12 +106,14 @@ def _resolve_flow_bin(flow_bin):
 def _patch_companion_resources(spec):
     """Point every TCompanionManager resource without a declared entrypoint at the shipped binary.
 
-    Return whether some resource needs the shipped binary.
+    Return companion manager IDs and the subset that use the shipped binary.
     """
-    needs_shipped_binary = False
+    companion_resources = set()
+    shipped_resources = set()
     for resource_id, resource_def in spec.get("resources", {}).items():
         if resource_def.get("resource_class_name") != _COMPANION_MANAGER_CLASS:
             continue
+        companion_resources.add(resource_id)
         parameters = resource_def.setdefault("parameters", {})
         executable = _declared_executable(parameters)
         if executable:
@@ -107,9 +122,59 @@ def _patch_companion_resources(spec):
             )
             continue
         parameters["entrypoint"] = {"executable": _SHIPPED_EXECUTABLE}
-        needs_shipped_binary = True
+        shipped_resources.add(resource_id)
         log.info("Companion resource %s: entrypoint %s of the shipped binary", resource_id, _SHIPPED_EXECUTABLE)
-    return needs_shipped_binary
+    return companion_resources, shipped_resources
+
+
+def _required_resource_ids(spec, role):
+    """Return resources required by computations on the given node role, including dependencies."""
+    resources = spec.get("resources", {})
+    pending = [
+        resource_id
+        for computation in spec.get("computations", {}).values()
+        for resource_id, description in computation.get("required_resource_ids", {}).items()
+        if _is_enabled(description.get(role, True))
+    ]
+    visited = set()
+    while pending:
+        resource_id = pending.pop()
+        if resource_id not in visited:
+            visited.add(resource_id)
+            pending.extend(resources.get(resource_id, {}).get("dependencies", {}))
+    return visited
+
+
+def _is_enabled(value):
+    # Flow's YSON boolean deserializer also accepts the string and integer forms.
+    if isinstance(value, int):
+        return int(value) == 1
+    if isinstance(value, str):
+        return str(value) in ("true", "1")
+    if isinstance(value, bytes):
+        return bytes(value) in (b"true", b"1")
+    return False
+
+
+def _configure_companion_task(task, ship_binary):
+    if ship_binary:
+        if _PYTHON_COMPANION_NAME in task.get("cypress_files", {}):
+            raise ValueError(
+                f"cypress_files[{_PYTHON_COMPANION_NAME!r}] conflicts with the Python companion executable"
+            )
+        executable = os.path.abspath(sys.argv[0])
+        local_files = task.setdefault("local_files", {})
+        if local_files.setdefault(_PYTHON_COMPANION_NAME, executable) != executable:
+            raise ValueError(f"local_files[{_PYTHON_COMPANION_NAME!r}] conflicts with the Python companion executable")
+
+    # Reserve ports for node RPC, node monitoring, and companion RPC. Zero keeps the fixed ports.
+    port_count = task.get("port_count")
+    if (
+        port_count is None
+        or isinstance(port_count, yson.YsonEntity)
+        or (isinstance(port_count, int) and int(port_count) != 0 and port_count < _PYTHON_COMPANION_PORT_COUNT)
+    ):
+        task["port_count"] = _PYTHON_COMPANION_PORT_COUNT
 
 
 def _declared_executable(parameters):

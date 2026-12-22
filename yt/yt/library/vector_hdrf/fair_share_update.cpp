@@ -1,5 +1,7 @@
-#include "private.h"
 #include "fair_share_update.h"
+
+#include "discrete_fair_share_update.h"
+#include "private.h"
 
 #include <yt/yt/core/ytree/fluent.h>
 
@@ -19,10 +21,14 @@ using namespace NProfiling;
 void FormatValue(TStringBuilderBase* builder, const TDetailedFairShare& detailedFairShare, TStringBuf /*spec*/)
 {
     builder->AppendFormat(
-        "{StrongGuarantee: %.6g, IntegralGuarantee: %.6g, WeightProportional: %.6g}",
+        "{StrongGuarantee: %.6g, IntegralGuarantee: %.6g, WeightProportional: %.6g",
         detailedFairShare.StrongGuarantee,
         detailedFairShare.IntegralGuarantee,
         detailedFairShare.WeightProportional);
+    if (detailedFairShare.Redistributed) {
+        builder->AppendFormat(", Redistributed: %.6g", *detailedFairShare.Redistributed);
+    }
+    builder->AppendChar('}');
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -45,10 +51,27 @@ TDetailedFairShare& TSchedulableAttributes::GetFairShare(EFairShareType type)
 void TSchedulableAttributes::SetDetailedFairShare(const TResourceVector& totalFairShare, EFairShareType type)
 {
     auto& fairShare = GetFairShare(type);
+    // Copy the input first: |totalFairShare| may alias a component updated below.
     fairShare.Total = totalFairShare;
-    fairShare.StrongGuarantee = TResourceVector::Min(totalFairShare, StrongGuaranteeShare);
-    fairShare.IntegralGuarantee = TResourceVector::Min(totalFairShare - fairShare.StrongGuarantee, ProposedIntegralShare);
-    fairShare.WeightProportional = totalFairShare - fairShare.StrongGuarantee - fairShare.IntegralGuarantee;
+    fairShare.StrongGuarantee = TResourceVector::Min(fairShare.Total, StrongGuaranteeShare);
+    fairShare.IntegralGuarantee = TResourceVector::Min(fairShare.Total - fairShare.StrongGuarantee, ProposedIntegralShare);
+    fairShare.WeightProportional = fairShare.Total - fairShare.StrongGuarantee - fairShare.IntegralGuarantee;
+    fairShare.Redistributed.reset();
+}
+
+// Take both shares by value since either may alias a field of FairShare that we overwrite.
+void TSchedulableAttributes::SetDiscreteDetailedFairShare(
+    const TResourceVector baseFairShare,
+    const TResourceVector totalFairShare)
+{
+    YT_VERIFY(Dominates(baseFairShare, TResourceVector::Zero()));
+    YT_VERIFY(Dominates(totalFairShare, baseFairShare));
+
+    SetDetailedFairShare(baseFairShare);
+    FairShare.Total = totalFairShare;
+    if (totalFairShare != baseFairShare) {
+        FairShare.Redistributed = totalFairShare - baseFairShare;
+    }
 }
 
 TDetailedFairShare TSchedulableAttributes::* TSchedulableAttributes::GetFairShareField(EFairShareType type) const
@@ -106,6 +129,11 @@ bool TElement::IsOperation() const
 bool TElement::IsRoot() const
 {
     return false;
+}
+
+TCompositeElement* TElement::AsCompositeElement()
+{
+    return dynamic_cast<TCompositeElement*>(this);
 }
 
 TPool* TElement::AsPool()
@@ -182,6 +210,21 @@ TResourceVector TElement::ComputeLimitsShare(const TFairShareUpdateContext* cont
 void TElement::ResetFairShareFunctions()
 {
     AreFairShareFunctionsPrepared_ = false;
+}
+
+void TElement::ResetDiscreteDemand()
+{
+    auto& attributes = Attributes();
+    attributes.ContinuousFairShare = TResourceVector::Zero();
+    attributes.FairShare.Redistributed.reset();
+
+    LocallyDistributedFairShare_ = TResourceVector::Zero();
+    CurrentDiscreteFairShare_ = TResourceVector::Zero();
+    DiscreteRemainder_ = TResourceVector::Zero();
+    MinDiscreteStepShare_ = TResourceVector::Infinity();
+    MaxDiscreteStepShare_ = TResourceVector::Zero();
+    BestDiscreteCandidate_ = nullptr;
+    DiscreteHeapIndex_.reset();
 }
 
 std::optional<TFairShareFunctionsStatistics> TElement::GetFairShareFunctionsStatistics() const
@@ -302,6 +345,12 @@ void TElement::DistributeFreeVolume()
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TCompositeElement::ResetDiscreteDemand()
+{
+    TElement::ResetDiscreteDemand();
+    DiscreteCandidateHeap_.clear();
+}
+
 void TCompositeElement::DetermineInferredStrongGuaranteeResources(TFairShareUpdateContext* context)
 {
     TJobResources totalExplicitChildrenGuaranteeResources;
@@ -380,7 +429,14 @@ void TCompositeElement::DetermineImplicitInferredStrongGuaranteeResources(
         for (int childIndex = 0; childIndex < GetChildCount(); ++childIndex) {
             auto* child = GetChild(childIndex);
             if (const auto& childImplicitGuarantee = implicitGuarantees[childIndex]) {
-                SetResource(child->Attributes().InferredStrongGuaranteeResources, resourceType, *childImplicitGuarantee);
+                auto& resources = child->Attributes().InferredStrongGuaranteeResources;
+                if (resourceType == EJobResourceType::Cpu) {
+                    // Round down to avoid overcommitting the parent's CPU guarantee through rounding.
+                    // Otherwise, adjusting strong guarantees would also reduce GPU guarantees.
+                    resources.SetCpu(TCpuResource::FromDoubleWithFloor(*childImplicitGuarantee));
+                } else {
+                    SetResource(resources, resourceType, *childImplicitGuarantee);
+                }
             }
         }
     };
@@ -402,13 +458,17 @@ void TCompositeElement::UpdateCumulativeAttributes(TFairShareUpdateContext* cont
     Attributes().ResourceFlowRatio = GetSpecifiedResourceFlowRatio();
     Attributes().TotalResourceFlowRatio = Attributes().ResourceFlowRatio;
 
+    bool allChildrenAreOperations = true;
     for (int childIndex = 0; childIndex < GetChildCount(); ++childIndex) {
         auto* child = GetChild(childIndex);
         child->UpdateCumulativeAttributes(context);
 
         Attributes().TotalResourceFlowRatio += child->Attributes().TotalResourceFlowRatio;
         Attributes().TotalBurstRatio += child->Attributes().TotalBurstRatio;
+
+        allChildrenAreOperations &= child->IsOperation();
     }
+    IsLeaf_ = !IsRoot() && allChildrenAreOperations;
 
     TElement::UpdateCumulativeAttributes(context);
 
@@ -454,7 +514,8 @@ void TCompositeElement::PrepareFifoPool()
 //! |EffectiveFifoIndex|.
 void TCompositeElement::ReorderFifoChildrenForGuaranteeUtilization(TFairShareUpdateContext* context)
 {
-    if (!context->Options.EnableStepFunctionForGangOperations ||
+    if (context->Options.EnableDiscreteFairShareRedistribution ||
+        !context->Options.EnableStepFunctionForGangOperations ||
         !IsStepFunctionForGangOperationsEnabled() ||
         !context->Options.EnableFifoChildrenReorderingForGuaranteeUtilization ||
         !IsFifoChildrenReorderingForGuaranteeUtilizationEnabled())
@@ -466,7 +527,7 @@ void TCompositeElement::ReorderFifoChildrenForGuaranteeUtilization(TFairShareUpd
         return;
     }
 
-    auto reorderedChildren = GetReorderedFifoChildrenForGuaranteeUtilization();
+    auto reorderedChildren = GetReorderedFifoChildrenForGuaranteeUtilization(context);
     if (reorderedChildren == SortedChildren_) {
         return;
     }
@@ -487,8 +548,11 @@ void TCompositeElement::ReorderFifoChildrenForGuaranteeUtilization(TFairShareUpd
 }
 
 //! Walks the children in their FIFO order and greedily accepts those fitting into the strong guarantee,
-//! deferring pending gangs that do not fit.
-std::vector<TElement*> TCompositeElement::GetReorderedFifoChildrenForGuaranteeUtilization() const
+//! deferring operations that do not fit. Only the first non-fitting operation may cross the guarantee
+//! boundary if it is running or non-gang; accepting it ends packing. Packing also stops when any present
+//! resource guarantee is exhausted. Deferred children retain their FIFO order.
+std::vector<TElement*> TCompositeElement::GetReorderedFifoChildrenForGuaranteeUtilization(
+    const TFairShareUpdateContext* context) const
 {
     YT_VERIFY(GetMode() == ESchedulingMode::Fifo);
 
@@ -515,9 +579,7 @@ std::vector<TElement*> TCompositeElement::GetReorderedFifoChildrenForGuaranteeUt
         return TResourceVector::Min(attributes.DemandShare, attributes.LimitsShare);
     };
 
-    // Set once a non-gang that does not fit is reached. Everything behind such a child keeps its original
-    // position, so no child is ever deferred past it.
-    bool reorderingStopped = false;
+    bool encounteredNonFittingOperation = false;
 
     for (auto* child : SortedChildren_) {
         auto* operation = child->AsOperation();
@@ -525,18 +587,21 @@ std::vector<TElement*> TCompositeElement::GetReorderedFifoChildrenForGuaranteeUt
 
         auto limitedDemandShare = getLimitedDemandShare(operation);
 
-        // A running gang is never deferred: it is accepted even when it does not fit.
+        bool hasRemainingGuarantee = Dominates(
+            guaranteeShare - acceptedDemandShare,
+            context->AdaptiveEpsilon);
+        bool fits = Dominates(
+            guaranteeShare + context->AdaptiveEpsilon,
+            acceptedDemandShare + limitedDemandShare);
         bool running = child->GetResourceUsageAtUpdate() != TJobResources();
-        bool fits = Dominates(guaranteeShare + TResourceVector::Epsilon(), acceptedDemandShare + limitedDemandShare);
-        bool shouldDefer = reorderingStopped || (operation->IsGangLike() && !running && !fits);
+        bool canAcceptNonFittingOperation = !encounteredNonFittingOperation &&
+            (running || !operation->IsGangLike());
+        bool shouldDefer = !hasRemainingGuarantee || (!fits && !canAcceptNonFittingOperation);
+        encounteredNonFittingOperation = encounteredNonFittingOperation || !fits;
 
         if (shouldDefer) {
             deferredChildren.push_back(child);
             continue;
-        }
-
-        if (!fits && !operation->IsGangLike()) {
-            reorderingStopped = true;
         }
 
         reorderedChildren.push_back(child);
@@ -1253,9 +1318,15 @@ void TCompositeElement::ComputeAndSetFairShare(TResourceVector suggestedFairShar
     CheckFairShareFeasibility(fairShareType);
 }
 
+bool TCompositeElement::ShouldComputePromisedGuaranteeFairShare(const TFairShareUpdateContext* context) const
+{
+    return IsPromisedGuaranteeFairShareComputationEnabled() ||
+        (context->Options.EnablePromisedGuaranteeFairShareForLeafPoolsComputation && IsLeaf_);
+}
+
 void TCompositeElement::ComputePromisedGuaranteeFairShare(TFairShareUpdateContext* context)
 {
-    if (ShouldComputePromisedGuaranteeFairShare()) {
+    if (ShouldComputePromisedGuaranteeFairShare(context)) {
         if (context->Options.EnableImprovedFairShareByFitFactorComputation) {
             ComputeAndSetFairShare(FairShareBySuggestion_->ValueAt(0.0), EFairShareType::PromisedGuarantee, context);
         } else {
@@ -1290,10 +1361,10 @@ void TCompositeElement::ValidatePoolConfigs(TFairShareUpdateContext* context)
     // Restore flag.
     context->HasPriorityStrongGuaranteeAdjustmentDonorAncestor = hasDonorAncestor;
 
-    if (ShouldComputePromisedGuaranteeFairShare()) {
+    if (IsPromisedGuaranteeFairShareComputationEnabled()) {
         TCompositeElement* element = this;
         while (auto* parent = element->GetParentElement()) {
-            if (parent->ShouldComputePromisedGuaranteeFairShare()) {
+            if (parent->IsPromisedGuaranteeFairShareComputationEnabled()) {
                 context->NestedPromisedGuaranteeFairSharePools.push_back(this);
                 break;
             }
@@ -1611,6 +1682,26 @@ bool TOperationElement::IsOperation() const
     return true;
 }
 
+void TOperationElement::ResetDiscreteDemand()
+{
+    TElement::ResetDiscreteDemand();
+    DiscreteDemand_.reset();
+}
+
+void TOperationElement::UpdateCumulativeAttributes(TFairShareUpdateContext* context)
+{
+    TElement::UpdateCumulativeAttributes(context);
+
+    if (!context->Options.EnableDiscreteFairShareRedistribution) {
+        return;
+    }
+
+    if (const auto& steps = GetDiscreteDemandSteps()) {
+        DiscreteDemand_.emplace(*steps, context->TotalResourceLimits);
+        DiscreteDemand_->TrimToBudget(Attributes().LimitsShare);
+    }
+}
+
 void TOperationElement::PrepareFairShareByFitFactor(TFairShareUpdateContext* context)
 {
     TWallTimer timer;
@@ -1620,7 +1711,8 @@ void TOperationElement::PrepareFairShareByFitFactor(TFairShareUpdateContext* con
 
     TVectorPiecewiseLinearFunction::TBuilder builder;
 
-    if (context->Options.EnableStepFunctionForGangOperations &&
+    if (!DiscreteDemand_ &&
+        context->Options.EnableStepFunctionForGangOperations &&
         GetParentElement()->IsStepFunctionForGangOperationsEnabled() &&
         IsGangLike())
     {
@@ -1722,6 +1814,7 @@ TFairShareUpdateContext::TFairShareUpdateContext(
     const std::optional<TInstant> previousUpdateTime)
     : Options(options)
     , TotalResourceLimits(totalResourceLimits)
+    , AdaptiveEpsilon(TResourceVector::ComputeAdaptiveEpsilon(TotalResourceLimits))
     , Now(now)
     , PreviousUpdateTime(previousUpdateTime)
 { }
@@ -1766,6 +1859,8 @@ TFairShareUpdateExecutor::TFairShareUpdateExecutor(
 ///
 /// 8. Build fair share functions and compute final fair shares of all pools.
 ///   The weight proportional component emerges here.
+///
+/// 9. In discrete mode, save continuous shares, round down to whole steps and redistribute remainders bottom-up.
 void TFairShareUpdateExecutor::Run()
 {
     TWallTimer timer;
@@ -1804,6 +1899,14 @@ void TFairShareUpdateExecutor::Run()
 
     UpdateRootFairShare();
 
+    if (Context_->Options.EnableDiscreteFairShareRedistribution) {
+        TWallTimer timer;
+        TDiscreteFairShareUpdateExecutor discreteExecutor(RootElement_, Context_->AdaptiveEpsilon);
+        discreteExecutor.Initialize();
+        discreteExecutor.Run();
+        Context_->DiscreteFairShareTotalTime = timer.GetElapsedCpuTime();
+    }
+
     auto totalDuration = timer.GetElapsedCpuTime();
 
     YT_TLOG_DEBUG("Finished updating fair share")
@@ -1820,7 +1923,8 @@ void TFairShareUpdateExecutor::Run()
         .With("PointwiseMinTotalTime", CpuDurationToDuration(Context_->PointwiseMinTotalTime).MicroSeconds())
         .With("ComposeTotalTime", CpuDurationToDuration(Context_->ComposeTotalTime).MicroSeconds())
         .With("CompressFunctionTotalTime", CpuDurationToDuration(Context_->CompressFunctionTotalTime).MicroSeconds())
-        .With("ComputeAndSetFairShareTotalTime", CpuDurationToDuration(Context_->ComputeAndSetFairShareTotalTime).MicroSeconds());
+        .With("ComputeAndSetFairShareTotalTime", CpuDurationToDuration(Context_->ComputeAndSetFairShareTotalTime).MicroSeconds())
+        .With("DiscreteFairShareTotalTime", CpuDurationToDuration(Context_->DiscreteFairShareTotalTime).MicroSeconds());
 }
 
 void TFairShareUpdateExecutor::UpdateBurstPoolIntegralShares()

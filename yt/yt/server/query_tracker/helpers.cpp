@@ -60,7 +60,7 @@ TQuery PartialRecordToQuery(const auto& partialRecord)
     query.AccessControlObjects = partialRecord.AccessControlObjects.value_or(TYsonString(TString("[]")));
     query.State = partialRecord.State;
     query.ResultCount = partialRecord.ResultCount.value_or(std::nullopt);
-    query.Progress = TYsonString(partialRecord.Progress ? Decompress(partialRecord.Progress.value()) : std::string("{}"));
+    query.Progress = partialRecord.Progress ? TYsonString(Decompress(*partialRecord.Progress)) : TYsonString();
     query.Error = partialRecord.Error.value_or(std::nullopt);
     query.Annotations = partialRecord.Annotations.value_or(TYsonString());
     query.Secrets = partialRecord.Secrets.value_or(TYsonString(TString("[]")));
@@ -94,7 +94,7 @@ template TQuery PartialRecordToQuery<TFinishedQueryPartial>(const TFinishedQuery
 
 ////////////////////////////////////////////////////////////////////////////////
 
-THashSet<std::string> GetUserSubjects(const std::string& user, const IClientPtr& client)
+std::optional<THashSet<std::string>> TryGetUserSubjects(const std::string& user, const IClientPtr& client)
 {
     // Get all subjects for the user.
     TGetNodeOptions options;
@@ -104,12 +104,33 @@ THashSet<std::string> GetUserSubjects(const std::string& user, const IClientPtr&
     auto userSubjectsOrError = WaitFor(client->GetNode(path, options));
     if (!userSubjectsOrError.IsOK()) {
         if (userSubjectsOrError.FindMatching(NYTree::EErrorCode::ResolveError)) {
-            return {};
+            return std::nullopt;
         }
         THROW_ERROR_EXCEPTION("Error while fetching user membership for the user %Qv", user)
             .With(userSubjectsOrError);
     }
     return ConvertTo<THashSet<std::string>>(userSubjectsOrError.Value());
+}
+
+THashSet<std::string> GetUserSubjectsOrThrow(const std::string& user, const IClientPtr& client)
+{
+    if (auto userSubjects = TryGetUserSubjects(user, client)) {
+        return std::move(*userSubjects);
+    }
+
+    THROW_ERROR_EXCEPTION(NSecurityClient::EErrorCode::AuthorizationError,
+        "User %Qv does not exist on the Query Tracker cluster; "
+        "request access to an access control object (ACO) to provision the user before using ACOs",
+        user)
+        .With("user", user);
+}
+
+bool HasQueryTrackerAdminAccess(
+    const THashSet<std::string>& userSubjects,
+    const std::optional<std::string>& adminsGroup)
+{
+    return userSubjects.contains(SuperusersGroupName) ||
+        adminsGroup && userSubjects.contains(*adminsGroup);
 }
 
 void ConvertAcoToOldFormat(TQuery& query)
@@ -129,14 +150,17 @@ ESecurityAction CheckAccessControl(
     const std::string& user,
     const std::optional<TYsonString>& accessControlObjects,
     const IClientPtr& client,
-    EPermission permission)
+    EPermission permission,
+    const std::optional<std::string>& adminsGroup)
 {
-    auto userSubjects = GetUserSubjects(user, client);
-    if (userSubjects.contains(SuperusersGroupName)) {
+    auto accessControlObjectList = ConvertTo<std::optional<std::vector<std::string>>>(accessControlObjects);
+    auto userSubjects = accessControlObjectList && !accessControlObjectList->empty()
+        ? GetUserSubjectsOrThrow(user, client)
+        : TryGetUserSubjects(user, client).value_or(THashSet<std::string>{});
+    if (HasQueryTrackerAdminAccess(userSubjects, adminsGroup)) {
         return ESecurityAction::Allow;
     }
 
-    auto accessControlObjectList = ConvertTo<std::optional<std::vector<std::string>>>(accessControlObjects);
     if (!accessControlObjectList) {
         return ESecurityAction::Deny;
     }
@@ -185,12 +209,12 @@ std::string DoCompress(const std::string& data, int quality = 9)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-const std::string DefaultCompressedValue = DoCompress("{}");
+const std::string CompressedEmptyMap = DoCompress("{}");
 
 std::string Compress(const std::string& data, std::optional<ui64> maxCompressedStringSize, int quality)
 {
     auto compressedValue = DoCompress(data, quality);
-    return maxCompressedStringSize.has_value() && compressedValue.size() > maxCompressedStringSize.value() ? DefaultCompressedValue : compressedValue;
+    return maxCompressedStringSize.has_value() && compressedValue.size() > maxCompressedStringSize.value() ? CompressedEmptyMap : compressedValue;
 }
 
 std::string Decompress(const std::string& data)

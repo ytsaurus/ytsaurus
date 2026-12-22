@@ -6,12 +6,18 @@
 
 #include <yt/yt/server/master/node_tracker_server/node.h>
 
+#include <yt/yt/server/master/cell_master/serialize.h>
+
 #include <yt/yt/ytlib/node_tracker_client/helpers.h>
+
+#include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NChunkServer {
 
 using namespace NCellMaster;
 using namespace NChunkClient;
+using namespace NMaintenanceTrackerServer;
 using namespace NNodeTrackerClient;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -241,41 +247,46 @@ void TChunkLocation::ResetLoadScratchData()
     LoadScratchData_.reset();
 }
 
-void TChunkLocation::Save(NCellMaster::TSaveContext& context) const
+void TChunkLocation::RegisterMetadata(auto&& registrar)
 {
-    TObject::Save(context);
+    registrar.template BaseType<TObject>();
 
-    using NYT::Save;
-    Save(context, Node_);
-    Save(context, DestroyedReplicas_);
-    TSizeSerializer::Save(context, Replicas_.size());
-    Save(context, UnapprovedReplicas_);
-    Save(context, ReplicaEndorsements_);
-    Save(context, Uuid_);
-    Save(context, State_);
-    Save(context, MediumOverride_);
-    Save(context, Statistics_);
-    Save(context, LastSeenTime_);
-}
+    registrar.VirtualField(
+        /*tag*/ 11,
+        "MaintenanceTarget",
+        [] (TThis* this_, auto& context) {
+            NYT::Load(context, static_cast<TNontemplateMaintenanceTargetBase&>(*this_));
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, static_cast<const TNontemplateMaintenanceTargetBase&>(*this_));
+        })
+        .SinceVersion(EMasterReign::LocationSpecificMaintenance)();
 
-void TChunkLocation::Load(NCellMaster::TLoadContext& context)
-{
-    TObject::Load(context);
+    PHOENIX_REGISTER_FIELD(1, Node_);
+    PHOENIX_REGISTER_FIELD(2, DestroyedReplicas_);
 
-    using NYT::Load;
+    // NB: Replicas themselves are restored from chunks; only their count is persisted here.
+    registrar.template PropertyField<TSizeSerializer>(
+        /*tag*/ 3,
+        "ReplicaCount",
+        [] (const TThis* this_) {
+            return this_->Replicas_.size();
+        },
+        [] (TThis* this_, size_t replicaCount) {
+            this_->LoadScratchData_ = std::make_unique<TLoadScratchData>(replicaCount);
+        })();
 
-    Load(context, Node_);
-    Load(context, DestroyedReplicas_);
-    LoadScratchData_ = std::make_unique<TLoadScratchData>(TSizeSerializer::Load(context));
-    Load(context, UnapprovedReplicas_);
-    Load(context, ReplicaEndorsements_);
-    Load(context, Uuid_);
-    Load(context, State_);
-    Load(context, MediumOverride_);
-    Load(context, Statistics_);
-    Load(context, LastSeenTime_);
+    PHOENIX_REGISTER_FIELD(4, UnapprovedReplicas_);
+    PHOENIX_REGISTER_FIELD(5, ReplicaEndorsements_);
+    PHOENIX_REGISTER_FIELD(6, Uuid_);
+    PHOENIX_REGISTER_FIELD(7, State_);
+    PHOENIX_REGISTER_FIELD(8, MediumOverride_);
+    PHOENIX_REGISTER_FIELD(9, Statistics_);
+    PHOENIX_REGISTER_FIELD(10, LastSeenTime_);
 
-    ResetDestroyedReplicasIterator();
+    registrar.AfterLoad([] (TThis* this_, auto& /*context*/) {
+        this_->ResetDestroyedReplicasIterator();
+    });
 }
 
 i64 TChunkLocation::GetDestroyedReplicasCount() const
@@ -318,6 +329,11 @@ TChunkLocation::TDestroyedReplicasIterator TChunkLocation::GetDestroyedReplicasI
 {
     return TDestroyedReplicasIterator(DestroyedReplicas_[shardId], DestroyedReplicasIterators_[shardId]);
 }
+
+PHOENIX_DEFINE_TYPE(TChunkLocation);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkLocation);
+
+////////////////////////////////////////////////////////////////////////////////
 
 TChunkLocation::TDestroyedReplicasIterator::TDestroyedReplicasIterator(
     const TDestroyedReplicaSet& replicas,

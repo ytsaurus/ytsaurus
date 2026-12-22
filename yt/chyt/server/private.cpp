@@ -16,6 +16,8 @@ const std::vector<std::string> TableAttributesToFetch{
     "external",
     "external_cell_tag",
     "revision",
+    "content_revision",
+    "chunk_merger_info",
     "boundary_keys",
     "enable_dynamic_store_read",
     "chyt_banned",
@@ -26,7 +28,8 @@ const std::string TableSchemaIdAttribute("schema_id");
 
 const std::string ParamTransactionId("_yt_transaction_id");
 
-const TString LowCardinalityTag("$low_cardinality");
+const std::string LowCardinalityTag("$low_cardinality");
+const std::string TzAsTupleTag("$tz_as_tuple");
 
 ////////////////////////////////////////////////////////////////////////////////
 

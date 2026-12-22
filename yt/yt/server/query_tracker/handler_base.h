@@ -30,6 +30,13 @@ struct TRowset
     NYson::TYsonString FullResult;
 };
 
+struct TQueryResultData
+{
+    TErrorOr<TWireRowset> WireRowset;
+    NYson::TYsonString RawResult;
+    bool IsRawTruncated = false;
+};
+
 ////////////////////////////////////////////////////////////////////////////////
 
 class TQueryHandlerBase
@@ -66,7 +73,7 @@ protected:
 
     const NConcurrency::TPeriodicExecutorPtr ProgressWriter_;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, ProgressSpinLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, ProgressSpinLock_);
     NYson::TYsonString Progress_ = NYson::TYsonString(TString("{}"));
     int ProgressVersion_ = 0;
     int LastSavedProgressVersion_ = 0;
@@ -77,7 +84,7 @@ protected:
     std::optional<std::string> AssignedEngine_;
 
     void StartProgressWriter();
-    void StopProgressWriter();
+    TFuture<void> StopProgressWriter();
 
     void OnProgress(NYson::TYsonString progress);
 
@@ -86,10 +93,16 @@ protected:
     void OnQueryThrottled();
     void OnQueryFailed(const TError& error);
     void OnQueryCompleted(const std::vector<TErrorOr<TRowset>>& rowsetOrErrors);
-    void OnQueryCompletedWire(const std::vector<TErrorOr<TWireRowset>>& wireRowsetOrErrors);
+    void OnQueryCompletedWire(const std::vector<TQueryResultData>& results);
 
-    void TryWriteProgress();
-    bool TryWriteQueryState(EQueryState state, EQueryState previousState, const TError& error, const std::vector<TErrorOr<TWireRowset>>& wireRowsetOrErrors);
+    void WriteProgress();
+    virtual bool TryWriteProgress();
+    bool OnProgressWriteFailed(const std::exception& ex);
+    bool TryWriteQueryState(
+        EQueryState state,
+        EQueryState previousState,
+        const TError& error,
+        const std::vector<TQueryResultData>& results);
 
     NYson::TYsonString SetYsonAttribute(const NYson::TYsonString& to, const std::string& key, const NYson::TYsonString& value);
 };

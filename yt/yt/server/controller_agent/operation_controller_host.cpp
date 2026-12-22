@@ -207,6 +207,11 @@ const TPushBasedShuffleRegistryPtr& TOperationControllerHost::GetPushBasedShuffl
     return Bootstrap_->GetControllerAgent()->GetPushBasedShuffleRegistry();
 }
 
+const NDistributedChunkSessionClient::IDistributedChunkSessionSealMonitorPtr& TOperationControllerHost::GetPushBasedShuffleSealMonitor() const
+{
+    return Bootstrap_->GetControllerAgent()->GetPushBasedShuffleSealMonitor();
+}
+
 void TOperationControllerHost::Disconnect(const TError& error)
 {
     Bootstrap_->GetControlInvoker()->Invoke(BIND(&TControllerAgent::Disconnect, Bootstrap_->GetControllerAgent(), error));
@@ -547,9 +552,9 @@ TFuture<void> TOperationControllerHost::UpdateAccountResourceUsageLease(
     NSecurityClient::TAccountResourceUsageLeaseId leaseId,
     const TDiskQuota& diskQuota)
 {
-    return Bootstrap_->GetControllerAgent()->GetMasterConnector()->UpdateAccountResourceUsageLease(
-        leaseId,
-        diskQuota);
+    return BIND(&NControllerAgent::TMasterConnector::UpdateAccountResourceUsageLease, Bootstrap_->GetControllerAgent()->GetMasterConnector())
+        .AsyncVia(CancelableControlInvoker_)
+        .Run(leaseId, diskQuota);
 }
 
 std::shared_ptr<const THashMap<TClusterName, bool>> TOperationControllerHost::GetClusterToNetworkBandwidthAvailability() const

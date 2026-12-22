@@ -245,11 +245,12 @@ THashSet<std::string> GetDataCentersToPopulate(
             spareProxies,
             input);
 
-        bool perBundleForbidden = targetConfig->ForbiddenDataCenters.count(dataCenter) != 0;
+        bool perBundleForbidden = targetConfig->ForbiddenDataCenters.contains(dataCenter) ||
+            targetConfig->RpcProxiesForbiddenDataCenters.contains(dataCenter);
 
         dataCentersOrder.push_back({
             .Unfeasible = availableProxyCount < perDataCenterProxyCount,
-            .Forbidden = dataCenterInfo->Forbidden || perBundleForbidden,
+            .Forbidden = dataCenterInfo->Forbidden || dataCenterInfo->RpcProxiesForbidden || perBundleForbidden,
             .RequiredRpcProxyAssignmentCount = perDataCenterProxyCount - assignedProxyCount,
             .DataCenter = dataCenter,
         });

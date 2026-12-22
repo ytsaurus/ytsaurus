@@ -12,6 +12,8 @@
 
 #include <yt/yt/core/logging/log.h>
 
+#include <library/cpp/yt/memory/shared_range.h>
+
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 
@@ -19,6 +21,12 @@
 #include <vector>
 
 namespace NYT::NFlow {
+
+////////////////////////////////////////////////////////////////////////////////
+
+//! Grants in a PushMessages response identify streams by position in the destination's sorted input set.
+TSharedRange<TStreamId> BuildInputStreamOrder(const THashSet<TStreamId>& streamIds);
+std::optional<ui32> FindInputStreamIndex(TRange<TStreamId> order, const TStreamId& streamId);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -46,6 +54,7 @@ public:
     struct TComputationRouting
     {
         TSortedRoutes UpperKeyToRoute;
+        TSharedRange<TStreamId> InputStreamOrder;
         i64 ExecutingPartitionCount = 0;
     };
 
@@ -56,7 +65,10 @@ public:
         THashSet<TJobId> routableJobs,
         THashSet<TJobId> aliveJobs,
         THashSet<std::string> workers,
-        NLogging::TLogger logger);
+        NLogging::TLogger logger,
+        THashMap<TJobId, TSourceId> jobSourceIds = {},
+        std::optional<TVersion> layoutVersion = std::nullopt,
+        TInstant layoutObservedAt = TInstant::Now());
 
     //! The expensive, payload-parsing half of routing. nullopt for unknown computations.
     std::optional<TKey> ComputeMessageKey(const TComputationId& computationId, const TMessage& message) const;
@@ -64,6 +76,8 @@ public:
     //! The cheap half of routing; pairs with ComputeMessageKey. Null if no key range matches.
     //! Valid while this snapshot is alive.
     const TMessageRoute* FindRouteByKey(const TComputationId& computationId, const TKey& key) const;
+
+    TSharedRange<TStreamId> GetInputStreamOrder(const TComputationId& computationId) const;
 
     //! Number of executing partitions of the computation.
     i64 GetPartitionCount(const TComputationId& computationId) const;
@@ -76,6 +90,15 @@ public:
 
     const THashSet<std::string>& Workers() const;
 
+    //! Returns a null source ID if the job or its partition is missing from the layout.
+    TSourceId FindJobSourceId(TJobId jobId) const;
+
+    //! Version of the layout the snapshot is built from; nullopt before the first layout.
+    std::optional<TVersion> GetLayoutVersion() const;
+
+    //! When this worker first observed the current layout version.
+    TInstant GetLayoutObservedAt() const;
+
 private:
     // Captured at build time so key computation needs no per-message lock or refcount bump,
     // and so a concurrent reconfigure cannot swap the schema under an in-flight snapshot.
@@ -86,6 +109,9 @@ private:
     const THashSet<TJobId> AliveJobs_;
     const THashSet<std::string> Workers_;
     const NLogging::TLogger Logger;
+    const THashMap<TJobId, TSourceId> JobSourceIds_;
+    const std::optional<TVersion> LayoutVersion_;
+    const TInstant LayoutObservedAt_;
 };
 
 DEFINE_REFCOUNTED_TYPE(TJobDirectorySnapshot);

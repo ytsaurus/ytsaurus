@@ -7,6 +7,8 @@
 
 #include <yt/yt/core/compression/public.h>
 
+#include <yt/yt/core/misc/memory_usage_tracker.h>
+
 #include <yt/yt/core/concurrency/async_semaphore.h>
 #include <yt/yt/core/concurrency/nonblocking_queue.h>
 
@@ -69,7 +71,7 @@ private:
     std::atomic<i64> UncompressedSize_ = 0;
     std::atomic<i64> CompressedSize_ = 0;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TReaderWriterSpinLock, CodecTimeLock_);
+    YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, CodecTimeLock_);
     NChunkClient::TCodecDuration CodecTime_;
 
     int AddedBlockIndex_ = 0;
@@ -97,6 +99,7 @@ private:
         EBlockType blockType,
         int blockIndex,
         std::optional<int> groupIndex,
+        const TMemoryUsageTrackerGuard& memoryGuardHolder,
         NConcurrency::TAsyncSemaphoreGuard&& guard);
 
     void ProcessCompressedBlock(i64 delta);

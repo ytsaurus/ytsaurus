@@ -4,6 +4,7 @@
 
 #include <yql/essentials/core/type_ann/type_ann_expr.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
+#include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 
 #include <library/cpp/testing/gtest/gtest.h>
@@ -28,15 +29,20 @@ public:
     TExprNode::TPtr MakeTransformMap(
         TExprNode::TPtr source,
         TExprNode::TPtr world,
-        std::initializer_list<TStringBuf> groupByColumns,
-        std::initializer_list<ui32> outputIndices = {0})
+        ui32 outputCount = 1)
     {
-        auto map = MakeMap(std::move(source), std::move(world), outputIndices);
+        auto map = MakeMap(std::move(source), std::move(world), outputCount);
         auto children = map->ChildrenList();
-        children.push_back(MakeAtomList(
+        auto settings = MakeSettings(SHUFFLE_BY_MESSAGE_ID_SETTING);
+
+        children[TYtflowMapBase::idx_Settings] = AddSetting(
+            settings.Ref(),
             Position_,
-            TVector<TStringBuf>(groupByColumns),
-            Ctx_));
+            TString(ALLOW_SOURCE_MAP_FUSE_SETTING),
+            nullptr,
+            Ctx_);
+
+        children.push_back(Ctx_.NewList(Position_, {}));
 
         return Ctx_.NewCallable(
             Position_,
@@ -56,20 +62,6 @@ public:
         auto children = root->ChildrenList();
         children.push_back(std::move(node));
         root = Ctx_.NewCallable(Position_, "TestRoot", std::move(children));
-    }
-
-    TExprNode::TPtr MakeIntermediateSink(ui32 outputIndex)
-    {
-        return Build<TYtflowIntermediateSink>(Ctx_, Position_)
-            .Name()
-                .Value("")
-                .Build()
-            .OutputIndex()
-                .Value(outputIndex)
-                .Build()
-            .RowType<TCoVoid>()
-                .Build()
-            .Done().Ptr();
     }
 
 protected:
@@ -105,17 +97,16 @@ public:
         graph.SourceMap = MakeSourceMap(
             MakeReadWrap(),
             NewWorld(),
-            MakeSettings(INJECT_INPUT_MESSAGE_ID_SETTING));
+            MakeSettings());
 
         SetStreamStructType(graph.SourceMap->ChildPtr(TYtflowMapBase::idx_Lambda));
 
         graph.SourceOutput = MakeOutput(graph.SourceMap);
         graph.TransformMap = MakeTransformMap(
             graph.SourceOutput,
-            NewWorld(),
-            {YTFLOW_INPUT_MESSAGE_ID_FIELD});
+            NewWorld());
 
-        graph.Root = MakeRoot({graph.TransformMap});
+        graph.Root = MakeRoot({MakeOutput(graph.TransformMap)});
 
         return graph;
     }
@@ -149,14 +140,6 @@ public:
         ReconnectTransformMap(graph);
     }
 
-    void SetSourceMapSettings(
-        TTransformMapOverSourceMapGraph& graph,
-        TCoNameValueTupleList settings)
-    {
-        SetChild(graph.SourceMap, TYtflowMapBase::idx_Settings, settings.Ptr());
-        ReconnectSourceMap(graph);
-    }
-
     void SetTransformMapSettings(
         TTransformMapOverSourceMapGraph& graph,
         TCoNameValueTupleList settings)
@@ -176,6 +159,20 @@ public:
 
         SetChild(graph.SourceMap, TYtflowMapBase::idx_Settings, std::move(settings));
         ReconnectSourceMap(graph);
+    }
+
+    void AddTransformMapSetting(
+        TTransformMapOverSourceMapGraph& graph,
+        TStringBuf setting)
+    {
+        auto settings = AddSetting(
+            *graph.TransformMap->Child(TYtflowMapBase::idx_Settings),
+            Position_,
+            TString(setting),
+            nullptr,
+            Ctx_);
+
+        SetTransformMapSettings(graph, TCoNameValueTupleList(std::move(settings)));
     }
 
     void SetGroupByColumns(
@@ -200,17 +197,13 @@ public:
         ReconnectTransformMap(graph);
     }
 
-    void UseMultipleSourceMapSinks(TTransformMapOverSourceMapGraph& graph)
+    void AddSourceMapConsumer(TTransformMapOverSourceMapGraph& graph)
     {
-        auto sinks = graph.SourceMap->Child(TYtflowMapBase::idx_Sinks)->ChildrenList();
-        sinks.push_back(MakeIntermediateSink(0));
+        auto consumer = MakeTransformMap(
+            graph.SourceOutput,
+            NewWorld());
 
-        SetChild(
-            graph.SourceMap,
-            TYtflowMapBase::idx_Sinks,
-            Ctx_.NewList(Position_, std::move(sinks)));
-
-        ReconnectSourceMap(graph);
+        AddRoot(graph.Root, MakeOutput(std::move(consumer)));
     }
 
     void UseSourceMapOutput(TTransformMapOverSourceMapGraph& graph, ui32 index)
@@ -244,26 +237,12 @@ public:
             TYtflowMapBase::idx_Sources,
             Ctx_.NewList(Position_, {graph.SourceOutput}));
 
-        graph.Root = MakeRoot({graph.TransformMap});
-    }
-
-    void UseReorderedTransformOutputs(TTransformMapOverSourceMapGraph& graph)
-    {
-        graph.TransformMap = MakeTransformMap(
-            graph.SourceOutput,
-            NewWorld(),
-            {YTFLOW_INPUT_MESSAGE_ID_FIELD},
-            {0, 1});
-
-        graph.Root = MakeRootFromOutputs({
-            MakeOutput(graph.TransformMap, 1),
-            MakeOutput(graph.TransformMap, 0),
-        });
+        graph.Root = MakeRoot({MakeOutput(graph.TransformMap)});
     }
 
     void AddSourceMapOutputUsage(TTransformMapOverSourceMapGraph& graph)
     {
-        AddRoot(graph.Root, graph.SourceOutput);
+        AddRoot(graph.Root, MakeOutput(MakeMap(graph.SourceOutput, NewWorld())));
     }
 
     void AddSourceMapWorldUsage(TTransformMapOverSourceMapGraph& graph)
@@ -327,7 +306,7 @@ private:
 
     void ReconnectTransformMap(TTransformMapOverSourceMapGraph& graph)
     {
-        graph.Root = MakeRoot({graph.TransformMap});
+        graph.Root = MakeRoot({MakeOutput(graph.TransformMap)});
     }
 };
 
@@ -365,40 +344,54 @@ TEST(TYtflowTransformSourceMapFusion, PreservesWorldDependencies)
 TEST(TYtflowTransformSourceMapFusion, PreservesOutputIndices)
 {
     TTransformMapOverSourceMapSetup setup;
-
     auto graph = setup.MakeTransformMapOverSourceMapGraph();
-    setup.UseReorderedTransformOutputs(graph);
+    graph.TransformMap = setup.MakeTransformMap(
+        graph.SourceOutput,
+        setup.NewWorld(),
+        /*outputCount*/ 2);
+    graph.Root = setup.MakeRoot({
+        setup.MakeOutput(graph.TransformMap, 1),
+        setup.MakeOutput(graph.TransformMap, 0),
+    });
+    setup.AnnotateTypes(graph.Root);
 
-    auto fusedMap = setup.OptimizeAndGetFusedMap(graph);
+    setup.Optimize(graph.Root);
+    setup.AnnotateTypes(graph.Root);
 
-    EXPECT_EQ("1", TYtflowOutput(graph.Root->Child(0)).OutputIndex().Value());
-    EXPECT_EQ("0", TYtflowOutput(graph.Root->Child(1)).OutputIndex().Value());
-    EXPECT_EQ(fusedMap.Raw(), TYtflowOutput(graph.Root->Child(1)).Operation().Raw());
-    EXPECT_EQ(
-        graph.TransformMap->Child(TYtflowMapBase::idx_Sinks),
-        fusedMap.Sinks().Raw());
+    const auto first = TYtflowOutput(graph.Root->Child(0));
+    const auto second = TYtflowOutput(graph.Root->Child(1));
+    ASSERT_TRUE(first.Operation().Maybe<TYtflowTransformSourceMap>());
+    EXPECT_EQ(first.Operation().Raw(), second.Operation().Raw());
+    EXPECT_EQ(first.OutputIndex().Value(), "1");
+    EXPECT_EQ(second.OutputIndex().Value(), "0");
+    const auto fusedMap = first.Operation().Cast<TYtflowTransformSourceMap>();
+    const auto* itemType = fusedMap.Lambda().Ref().GetTypeAnn()
+        ->Cast<TStreamExprType>()->GetItemType();
+    ASSERT_EQ(itemType->GetKind(), ETypeAnnotationKind::Variant);
+    EXPECT_EQ(itemType->Cast<TVariantExprType>()->GetUnderlyingType()->Cast<TTupleExprType>()->GetSize(), 2);
 }
 
-TEST(TYtflowTransformSourceMapFusion, PreservesTransformInjection)
+TEST(TYtflowTransformSourceMapFusion, RemovesFusionAndShuffleSettings)
 {
     TTransformMapOverSourceMapSetup setup;
 
     auto graph = setup.MakeTransformMapOverSourceMapGraph();
+    auto fusedMap = setup.OptimizeAndGetFusedMap(graph);
+    EXPECT_FALSE(HasSetting(fusedMap.Settings().Ref(), SHUFFLE_BY_MESSAGE_ID_SETTING));
+    EXPECT_FALSE(HasSetting(fusedMap.Settings().Ref(), ALLOW_SOURCE_MAP_FUSE_SETTING));
+}
+
+TEST(TYtflowTransformSourceMapFusion, FusesOptedInTransformWithoutMessageIdShuffle)
+{
+    TTransformMapOverSourceMapSetup setup;
+
+    auto graph = setup.MakeTransformMapOverSourceMapGraph();
+    setup.SetGroupByColumns(graph, {"value"});
     setup.SetTransformMapSettings(
-        graph, setup.MakeSettings(INJECT_INPUT_MESSAGE_ID_SETTING));
+        graph, setup.MakeSettings(ALLOW_SOURCE_MAP_FUSE_SETTING));
 
     auto fusedMap = setup.OptimizeAndGetFusedMap(graph);
-    EXPECT_TRUE(HasSetting(fusedMap.Settings().Ref(), INJECT_INPUT_MESSAGE_ID_SETTING));
-}
-
-TEST(TYtflowTransformSourceMapFusion, RejectsMissingMessageIdInjection)
-{
-    TTransformMapOverSourceMapSetup setup;
-
-    auto graph = setup.MakeTransformMapOverSourceMapGraph();
-    setup.SetSourceMapSettings(graph, setup.MakeSettings());
-
-    setup.OptimizeAndExpectNotFused(graph);
+    EXPECT_FALSE(HasSetting(fusedMap.Settings().Ref(), ALLOW_SOURCE_MAP_FUSE_SETTING));
 }
 
 TEST(TYtflowTransformSourceMapFusion, RejectsUnsupportedSourceSetting)
@@ -416,27 +409,18 @@ TEST(TYtflowTransformSourceMapFusion, RejectsUnsupportedTransformSetting)
     TTransformMapOverSourceMapSetup setup;
 
     auto graph = setup.MakeTransformMapOverSourceMapGraph();
-    setup.SetTransformMapSettings(graph, setup.MakeSettings("unsupported"));
+    setup.AddTransformMapSetting(graph, "unsupported");
 
     setup.OptimizeAndExpectNotFused(graph);
 }
 
-TEST(TYtflowTransformSourceMapFusion, RejectsDifferentGroupKey)
+TEST(TYtflowTransformSourceMapFusion, RejectsShuffleWithoutFusionOptIn)
 {
     TTransformMapOverSourceMapSetup setup;
 
     auto graph = setup.MakeTransformMapOverSourceMapGraph();
-    setup.SetGroupByColumns(graph, {"key"});
-
-    setup.OptimizeAndExpectNotFused(graph);
-}
-
-TEST(TYtflowTransformSourceMapFusion, RejectsAdditionalGroupKey)
-{
-    TTransformMapOverSourceMapSetup setup;
-
-    auto graph = setup.MakeTransformMapOverSourceMapGraph();
-    setup.SetGroupByColumns(graph, {YTFLOW_INPUT_MESSAGE_ID_FIELD, "key"});
+    setup.SetTransformMapSettings(
+        graph, setup.MakeSettings(SHUFFLE_BY_MESSAGE_ID_SETTING));
 
     setup.OptimizeAndExpectNotFused(graph);
 }
@@ -451,12 +435,12 @@ TEST(TYtflowTransformSourceMapFusion, RejectsMultipleTransformSources)
     setup.OptimizeAndExpectNotFused(graph);
 }
 
-TEST(TYtflowTransformSourceMapFusion, RejectsMultipleSourceMapSinks)
+TEST(TYtflowTransformSourceMapFusion, RejectsMultipleSourceMapConsumers)
 {
     TTransformMapOverSourceMapSetup setup;
 
     auto graph = setup.MakeTransformMapOverSourceMapGraph();
-    setup.UseMultipleSourceMapSinks(graph);
+    setup.AddSourceMapConsumer(graph);
 
     setup.OptimizeAndExpectNotFused(graph);
 }
@@ -477,6 +461,7 @@ TEST(TYtflowTransformSourceMapFusion, RejectsSharedSourceMapOutput)
 
     auto graph = setup.MakeTransformMapOverSourceMapGraph();
     setup.AddSourceMapOutputUsage(graph);
+    setup.AnnotateTypes(graph.Root);
 
     setup.OptimizeAndExpectNotFused(graph);
 }
@@ -501,5 +486,5 @@ TEST(TYtflowTransformSourceMapFusion, RejectsVariantSourceMapOutput)
     setup.OptimizeAndExpectNotFused(graph);
 }
 
-}
+} // anonymous namespace
 } // namespace NYql::NYtflow::NTest

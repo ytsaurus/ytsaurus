@@ -32,7 +32,8 @@ using TCategoryPoolPair = std::pair<EMemoryCategory, std::optional<TPoolTag>>;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-constexpr int ReferenceAddressMapShardCount = 8192;
+constexpr int ReferenceAddressMapShardCountLog = 13;
+constexpr int ReferenceAddressMapShardCount = 1 << ReferenceAddressMapShardCountLog;
 constexpr int ReferenceAddressExpectedAlignmentLog = 4;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -150,7 +151,7 @@ private:
     const TLogger Logger;
     const TProfiler Profiler_;
 
-    YT_DECLARE_SPIN_LOCK(TSpinLock, SpinLock_);
+    YT_DECLARE_SPIN_LOCK(TPaddedSpinLock, SpinLock_);
 
     bool CheckPerCategoryLimitOvercommit_ = false;
 
@@ -195,10 +196,11 @@ private:
 
     using TReferenceKey = std::pair<uintptr_t, size_t>;
 
-    struct TReferenceAddressMapShard
+    // Aligned to a cache line to avoid false sharing between adjacent shards.
+    struct alignas(CacheLineSize) TReferenceAddressMapShard
     {
         THashMap<TReferenceKey, TState> Map;
-        YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, SpinLock);
+        YT_DECLARE_SPIN_LOCK(TSpinLock, SpinLock);
     };
 
     std::vector<TReferenceAddressMapShard> ReferenceAddressToState_;
@@ -914,7 +916,10 @@ TNodeMemoryTracker::TReferenceKey TNodeMemoryTracker::GetReferenceKey(TRef ref)
 
 TNodeMemoryTracker::TReferenceAddressMapShard& TNodeMemoryTracker::GetReferenceAddressMapShard(TReferenceKey key)
 {
-    return ReferenceAddressToState_[(key.first >> ReferenceAddressExpectedAlignmentLog) % ReferenceAddressMapShardCount];
+    // Fibonacci hashing. Sharding by raw address bits is prone to severe skew,
+    // since heap allocations are aligned to 16/32/64/...-byte boundaries.
+    auto hashedKey = (key.first >> ReferenceAddressExpectedAlignmentLog) * 0x9E3779B97F4A7C15ULL;
+    return ReferenceAddressToState_[hashedKey >> (64 - ReferenceAddressMapShardCountLog)];
 }
 
 TSharedRef TNodeMemoryTracker::Track(
@@ -968,6 +973,8 @@ void TNodeMemoryTracker::Start()
 
 void TNodeMemoryTracker::UpdateSystemCategories()
 {
+    YT_TLOG_DEBUG("Updating system categories memory usage");
+
     i64 bytesUsed = tcmalloc::MallocExtension::GetNumericProperty("generic.current_allocated_bytes").value_or(0);
     i64 bytesCommitted = tcmalloc::MallocExtension::GetNumericProperty("generic.heap_size").value_or(0);
     auto newFragmentation = std::max<i64>(0, bytesCommitted - bytesUsed);
@@ -1058,6 +1065,7 @@ void TNodeMemoryTracker::RemoveStateOrDecreaseUsageCounter(TRef rawReference, EM
 {
     auto key = GetReferenceKey(rawReference);
     auto& shard = GetReferenceAddressMapShard(key);
+
     auto guard = Guard(shard.SpinLock);
 
     auto it = GetIteratorOrCrash(shard.Map, key);
@@ -1082,17 +1090,15 @@ TError TNodeMemoryTracker::TryChangeCategoryPoolUsage(
     auto oldCategoryPoolPair = GetCategoryPoolByUsage(state->CategoryPoolPairToUsage);
     TCategoryPoolPair categoryPoolPair = {category, std::move(poolTag)};
 
-    if (state->CategoryPoolPairToUsage.contains(categoryPoolPair) &&
-        state->CategoryPoolPairToUsage[categoryPoolPair] + delta != 0)
-    {
-        state->CategoryPoolPairToUsage[categoryPoolPair] += delta;
+    auto [it, inserted] = state->CategoryPoolPairToUsage.try_emplace(std::move(categoryPoolPair), 0);
+    it->second += delta;
+
+    if (!inserted && it->second != 0) {
         return TError();
     }
 
-    state->CategoryPoolPairToUsage[categoryPoolPair] += delta;
-
-    if (state->CategoryPoolPairToUsage[categoryPoolPair] == 0) {
-        state->CategoryPoolPairToUsage.erase(categoryPoolPair);
+    if (it->second == 0) {
+        state->CategoryPoolPairToUsage.erase(it);
     }
 
     auto newCategoryPoolPair = GetCategoryPoolByUsage(state->CategoryPoolPairToUsage);
@@ -1531,7 +1537,7 @@ private:
     const IMemoryUsageTrackerPtr Underlying_;
     const TCounter MemoryUsageCounter_;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, SpinLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, SpinLock_);
 
     // Amount we allocated from Underlying_.
     i64 UnderlyingAllocatedSize_ = 0;

@@ -29,7 +29,7 @@
 
 #include <yt/yt/core/rpc/service_detail.h>
 
-#include <library/cpp/yt/threading/spin_lock.h>
+#include <library/cpp/yt/system/spin_lock.h>
 
 namespace NYT::NDistributedChunkSessionClient {
 namespace {
@@ -408,6 +408,7 @@ protected:
             Client_,
             std::move(config),
             TransactionId_,
+            /*cellTags*/ {TestCellTag},
             std::move(writerOptions),
             New<TJournalChunkWriterConfig>(),
             Invoker_);

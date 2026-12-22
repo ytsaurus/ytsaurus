@@ -19,6 +19,10 @@ public:
     TTabletStatistics GetTabletStatistics(bool fromAuxiliaryCell = false) const override;
 
     void ValidateReshard() const override;
+
+private:
+    PHOENIX_DECLARE_POLYMORPHIC_TYPE(THunkTablet, 0x6c125f46);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(THunkTablet);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

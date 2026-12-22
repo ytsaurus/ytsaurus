@@ -307,7 +307,9 @@ Each Computation and stream must have a unique ID that matches the IDs in the st
 | --- | --- |
 | `ctx.createMessageBuilder(streamId)` | Create a `MessageBuilder` for the specified output stream |
 | `ctx.getComputationParameters()` | Get the computation’s parameters from the spec |
-| `ctx.getEpochInputEventWatermark()` | Get the current [watermark](../../../flow/concepts/glossary.md#timestamps-and-watermarks) for the [epoch](../../../flow/concepts/glossary.md#epoch) |
+| `ctx.getEpochInputEventWatermark()` | Get the minimum [watermark](../../../flow/concepts/glossary.md#timestamps-and-watermarks) of the [epoch](../../../flow/concepts/glossary.md#epoch) across the input streams; `Long.MAX_VALUE` for a computation without input streams |
+| `ctx.getEpochEventWatermark(streamId)` | Get the [watermark](../../../flow/concepts/glossary.md#timestamps-and-watermarks) of a specific stream for the epoch (`null` if the stream carries none) |
+| `ctx.getEpochSystemWatermark(streamId)` | Get the [system watermark](../../../flow/concepts/watermarks.md#systemwatermark) of a specific stream for the epoch (`null` if the stream carries none) |
 | `ctx.getProtoStateAccessor(name, message, Class)` | Get the state as a protobuf object linked to the message’s [key](../../../flow/concepts/glossary.md#key) |
 | `ctx.getYsonStateAccessor(name, message, Class)` | Get the YSON state linked to the message’s [key](../../../flow/concepts/glossary.md#key) |
 | `ctx.getStateAccessor(name, message, Class, ser, deser)` | Get the state with custom serialization/deserialization |
@@ -342,7 +344,7 @@ output.addMessage(
                 .build());
 ```
 
-Default options use the message sequence number. Payload-hash and user-defined suffixes are supported only by Swift computations.
+See [Determinism requirement](../../../flow/concepts/swift.md#determinism) for when to choose a suffix and its restrictions.
 
 ## Spring Boot
 
@@ -418,6 +420,7 @@ To run a companion in Java or Kotlin, you must declare the `CompanionManager` re
     "resource_class_name" = "NYT::NFlow::NCompanion::TJavaCompanionManager";
     "parameters" = {
         "timeout" = "10s";
+        "process_batch_timeout" = "10m";
         "jdk_bin_path" = "/app/ytflow/jdk/bin/java";
         "main_class" = "tech.ytsaurus.flow.examples.waitclickjoin.PipelineMain";
         "classpath" = "/app/ytflow/lib/*";
@@ -425,6 +428,8 @@ To run a companion in Java or Kotlin, you must declare the `CompanionManager` re
     "dependencies" = {};
 };
 ```
+
+Use `parameters.process_batch_timeout` to set the [batch timeout](../../../flow/concepts/companion.md#timeouts) independently of `parameters.timeout` for control requests.
 
 The `resource_class_name` parameter specifies the resource class that will run the companion.
 For a Java or Kotlin companion, `resource_class_name` must always be `NYT::NFlow::NCompanion::TJavaCompanionManager` (it supports both languages via the JVM).

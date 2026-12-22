@@ -28,7 +28,7 @@
 
 #include <yt/yt/library/profiling/sensor.h>
 
-#include <library/cpp/yt/threading/atomic_object.h>
+#include <library/cpp/yt/system/atomic_object.h>
 
 #include <atomic>
 #include <map>
@@ -325,7 +325,9 @@ public:
     //! This method returns memory limit fraction.
     double GetMemoryLimitFractionForStartingNewSessions() const;
 
-    bool ShouldUseUncategorizedThrottler() const;
+    bool IsUncategorizedThrottlerEnabled() const;
+
+    bool IsIOFairShareEnabled() const;
 
     const TChunkStorePtr& GetChunkStore() const;
 
@@ -371,7 +373,7 @@ private:
 
     TLocationPerformanceCountersPtr PerformanceCounters_;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, ProbePutBlocksRequestsLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, ProbePutBlocksRequestsLock_);
     std::deque<TProbePutBlocksRequestSupplierPtr> ProbePutBlocksRequests_;
     THashSet<TSessionId> ProbePutBlocksSessionIds_;
 
@@ -391,7 +393,7 @@ private:
     NConcurrency::IReconfigurableThroughputThrottlerPtr ReconfigurableUncategorizedThrottler_;
     NConcurrency::IThroughputThrottlerPtr UncategorizedThrottler_;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, LockedChunksLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, LockedChunksLock_);
     THashSet<TChunkId> LockedChunkIds_;
 
     static EIOCategory ToIOCategory(const TWorkloadDescriptor& workloadDescriptor);
@@ -491,6 +493,13 @@ public:
     //! as unavailable.
     bool ScheduleDisable(const TError& reason) override;
 
+    //! Returns whether the master has disabled new write sessions for this location.
+    bool AreWriteSessionsDisabled() const;
+
+    //! Applies the location restriction received from the primary master.
+    //! Existing sessions and node-wide write restrictions are unaffected.
+    void SetWriteSessionsDisabled(bool disabled);
+
 private:
     const TStoreLocationConfigPtr StaticConfig_;
 
@@ -508,7 +517,7 @@ private:
         i64 DiskSpace;
     };
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, TrashMapSpinLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, TrashMapSpinLock_);
     std::multimap<TInstant, TTrashChunkEntry> TrashMap_;
     const NConcurrency::TPeriodicExecutorPtr TrashCheckExecutor_;
 
@@ -517,6 +526,8 @@ private:
 
     class TIOStatisticsProvider;
     const TIntrusivePtr<TIOStatisticsProvider> IOStatisticsProvider_;
+
+    std::atomic<bool> WriteSessionsDisabled_ = false;
 
     // NB: Shadows TChunkLocation::RuntimeConfig_ which has a narrower type.
     TAtomicPtr<TStoreLocationConfig, /*AcquireHazard*/ true> RuntimeConfig_;

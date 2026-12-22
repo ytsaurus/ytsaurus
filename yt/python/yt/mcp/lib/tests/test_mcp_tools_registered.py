@@ -11,7 +11,7 @@ from yt.mcp.lib.tool_runner_mcp import YTToolRunnerMCP
 from yt.mcp.lib.server import get_all_tool_names, get_tools_groups
 
 
-_TYPE_STUBS = {str: "stub", int: 0, float: 0.0, bool: False, list: [], dict: {}}
+_TYPE_STUBS = {str: "stub", int: 1, float: 0.0, bool: False, list: [], dict: {}}
 
 
 def _build_runner_and_mcp():
@@ -71,6 +71,9 @@ def test_tools_callable_through_mcp():
                 args[name] = info.default_factory()
             else:
                 annotation = info.annotation
+                if typing.get_origin(annotation) is typing.Literal:
+                    args[name] = typing.get_args(annotation)[0]
+                    continue
                 if typing.get_origin(annotation) is typing.Union:
                     non_none = [a for a in typing.get_args(annotation) if a is not type(None)]
                     annotation = non_none[0] if non_none else None

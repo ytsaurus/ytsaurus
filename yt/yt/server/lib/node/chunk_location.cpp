@@ -665,15 +665,19 @@ std::vector<TChunkDescriptor> TChunkLocationBase::DoScan()
 {
     YT_TLOG_INFO("Started scanning location");
 
-    NFS::CleanTempFiles(GetPath());
-    ForceHashDirectories(GetPath());
-
     THashSet<TChunkId> chunkIds;
     {
-        // Enumerate files under the location's directory.
-        // Note that these also include trash files but the latter are explicitly skipped.
         auto fileNames = NFS::EnumerateFiles(GetPath(), std::numeric_limits<int>::max());
         for (const auto& fileName : fileNames) {
+            // Clean temporary files even in directories excluded from chunk discovery.
+            if (fileName.ends_with(NFS::TempFileSuffix)) {
+                auto path = NFS::CombinePaths(GetPath(), fileName);
+                YT_TLOG_DEBUG("Removing file")
+                    .With("FileName", path);
+                NFS::Remove(path);
+                continue;
+            }
+
             if (ShouldSkipFileName(fileName)) {
                 continue;
             }
@@ -689,6 +693,8 @@ std::vector<TChunkDescriptor> TChunkLocationBase::DoScan()
             chunkIds.insert(chunkId);
         }
     }
+
+    ForceHashDirectories(GetPath());
 
     // Construct the list of chunk descriptors.
     // Also "repair" half-alive chunks (e.g. those having some of their essential parts missing)
@@ -757,6 +763,16 @@ void TChunkLocationBase::CreateDisableLockFile(const TError& reason)
     auto lockFilePath = NFS::CombinePaths(GetPath(), DisabledLockFileName);
 
     auto briefConfig = GetBriefConfigCallback_();
+
+    if (reason.FindMatching(NChunkClient::EErrorCode::LockFileIsFound).has_value() &&
+        NFS::Exists(lockFilePath))
+    {
+        YT_TLOG_FATAL_IF(
+            briefConfig.AbortOnLocationDisabled,
+            "Location is disabled; lock file already exists")
+            .With(reason);
+        return;
+    }
 
     try {
         TFile file(lockFilePath, CreateAlways | WrOnly | Seq | CloseOnExec);

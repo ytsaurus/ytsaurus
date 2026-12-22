@@ -7,9 +7,11 @@ from yt_commands import (
 
 from yt_helpers import profiler_factory
 
+from yt_driver_bindings import Driver
 
+from copy import deepcopy
 import time
-import threading
+from concurrent.futures import ThreadPoolExecutor
 
 
 class TestP2P(YTEnvSetup):
@@ -161,23 +163,13 @@ class TestP2P(YTEnvSetup):
                 for _ in range(4):
                     read_table(path)
 
-            readers = []
-            for i in range(3):
-                t = threading.Thread(target=run_reader)
-                t.start()
-                readers.append(t)
+            with ThreadPoolExecutor(max_workers=3) as executor:
+                futures = [executor.submit(run_reader) for _ in range(3)]
+                for future in futures:
+                    future.result()
 
-            for t in readers:
-                t.join()
-
-        threads = []
-        for i in range(3):
-            t = threading.Thread(target=stress_table, args=(i,))
-            t.start()
-            threads.append(t)
-
-        for t in threads:
-            t.join()
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            list(executor.map(stress_table, range(3)))
 
     @authors("prime")
     def test_dynamic_config(self):
@@ -293,6 +285,54 @@ class TestP2PWithoutNodeDirectorySynchronizer(YTEnvSetup):
 
         wait(check_peer_hit)
 
+    @authors("pavook")
+    def test_peer_reads_via_probe_block_set_without_node_directory_synchronizer(self):
+        create("table", "//tmp/t_rf2", force=True)
+        set("//tmp/t_rf2/@replication_factor", 2)
+        write_table("//tmp/t_rf2", [{"a": 1}])
+        chunk_id = get_singular_chunk_id("//tmp/t_rf2")
+        wait(lambda: len(get("#{0}/@stored_replicas".format(chunk_id))) == 2)
+
+        seeds = [str(r) for r in get("#{0}/@stored_replicas".format(chunk_id))]
+        non_seeds = [n for n in ls("//sys/cluster_nodes") if n not in seeds]
+        assert len(non_seeds) == 2
+
+        for seed in seeds:
+            eligible_nodes = profiler_factory().at_node(seed).gauge("data_node/p2p/eligible_nodes")
+            wait(lambda: eligible_nodes.get() is not None and eligible_nodes.get() > 0)
+
+        throttled = [self.peer_counter(seed, "data_node/p2p/throttled_bytes") for seed in seeds]
+        distributed = [self.peer_counter(seed, "data_node/p2p/distributed_bytes") for seed in seeds]
+        peer_hit = [self.peer_counter(peer, "data_node/p2p/hit_bytes") for peer in non_seeds]
+
+        # Fresh driver with an empty NodeDirectory and no NodeDirectorySynchronizer so
+        # non-seed peer descriptors must be fetched via ProbeBlockSet/GetBlockSet.
+        driver_config = deepcopy(self.Env.configs["driver"])
+        driver_config["api_version"] = 4
+        fresh_driver = Driver(driver_config)
+
+        def read_rf2():
+            return read_table(
+                "//tmp/t_rf2",
+                table_reader={
+                    "probe_peer_count": 2,
+                    "use_chunk_prober": True,
+                },
+                driver=fresh_driver,
+            )
+
+        def check_distribution_started():
+            assert read_rf2() == [{"a": 1}]
+            return sum(c.get_delta() for c in throttled) > 0 and sum(c.get_delta() for c in distributed) > 0
+
+        wait(check_distribution_started)
+
+        def check_peer_hit():
+            assert read_rf2() == [{"a": 1}]
+            return sum(c.get_delta() for c in peer_hit) > 0
+
+        wait(check_peer_hit)
+
 
 class TestNodeDirectorySynchronizationOnTableRead(YTEnvSetup):
     NUM_MASTERS = 1
@@ -379,4 +419,4 @@ class TestNodeDirectorySynchronizationOnTableRead(YTEnvSetup):
         wait(lambda: throttled.get_delta() > 0)
         wait(lambda: distributed.get_delta() > 0)
 
-        assert sum(c.get_delta() for c in peer_hit) > 0
+        wait(lambda: sum(c.get_delta() for c in peer_hit) > 0)

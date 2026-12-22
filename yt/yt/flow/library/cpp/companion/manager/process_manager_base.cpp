@@ -1,15 +1,24 @@
 #include "process_manager_base.h"
 
-#include <yt/yt/flow/library/cpp/companion/client/companion_singleton_state.h>
 #include <yt/yt/flow/library/cpp/companion/client/config.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/concurrency/periodic_executor.h>
+
+#include <yt/yt/core/misc/fs.h>
 #include <yt/yt/core/misc/proc.h>
+
+#include <yt/yt/core/net/address.h>
+
+#include <yt/yt/core/ytree/convert.h>
 #include <yt/yt/library/process/process.h>
 
+#include <library/cpp/yt/misc/guid.h>
+
+#include <util/string/ascii.h>
 #include <util/string/strip.h>
+#include <util/system/env.h>
 #include <util/system/getpid.h>
 #include <util/system/mem_info.h>
 #include <util/system/shellcommand.h>
@@ -65,9 +74,12 @@ TProcessManagerBase::TProcessManagerBase(
     const TDuration metricsCollectionInterval,
     const NLogging::TLogger logger,
     const NProfiling::TProfiler profiler,
-    const IStatusProfilerPtr& statusProfiler)
+    const IStatusProfilerPtr& statusProfiler,
+    TCompanionExecutionConfigPtr companionConfig,
+    std::shared_ptr<TTempDir> socketDirectory)
     : Invoker_(invoker)
     , CompanionClient_(companionClient)
+    , SocketDirectory_(std::move(socketDirectory))
     , BackoffOptions_(backoffOptions)
     , RestartDelay_(restartDelay)
     , HealthCheckInterval_(healthCheckInterval)
@@ -81,7 +93,7 @@ TProcessManagerBase::TProcessManagerBase(
         Invoker_,
         BIND(&TProcessManagerBase::CollectCompanionMetrics, MakeWeak(this)),
         MetricsCollectionInterval_))
-    , CompanionConfig_(GetCompanionExecutionConfig())
+    , CompanionConfig_(std::move(companionConfig))
     , Logger(logger)
     , Profiler_(profiler)
     , RestartCounter_(Profiler_.Counter("/restarts"))
@@ -104,12 +116,19 @@ void TProcessManagerBase::Start()
         RestartOnStop_ = true;
     }
 
-    // The port is captured at construction and never changes, so check it once here —
-    // and before KillZombieProcessesOnPort() probes it.
-    ValidateCompanionPort();
-
-    // Check if the companion port is already in use and kill any zombie process.
-    KillZombieProcessesOnPort();
+    if (const auto& socketPath = CompanionConfig_->UnixDomainSocketPath) {
+        THROW_ERROR_EXCEPTION_UNLESS(SocketDirectory_,
+            "Companion Unix domain socket directory is not configured");
+#if defined(_linux_) || defined(_darwin_)
+        NNet::TNetworkAddress::CreateUnixDomainSocketAddress(
+            NFS::GetShortestPath(*socketPath));
+#else
+        THROW_ERROR_EXCEPTION("Companion Unix domain sockets are not supported on this platform");
+#endif
+    } else {
+        ValidateCompanionPort();
+        KillZombieProcessesOnPort();
+    }
 
     YT_TLOG_DEBUG("Starting auto-restartable companion process");
     DoStart();
@@ -162,6 +181,44 @@ void TProcessManagerBase::Shutdown()
 
 //////////////////////////////////////////////////////////////////////////////////
 
+TFuture<void> TProcessManagerBase::GetProcessExitFuture()
+{
+    auto guard = Guard(Lock_);
+    return ProcessExitFuture_;
+}
+
+//////////////////////////////////////////////////////////////////////////////////
+
+TIntrusivePtr<TProcessBase> TProcessManagerBase::CreateProcessWithEnvironment(
+    const std::string& executable,
+    const THashMap<std::string, std::string>& extraEnvironment,
+    const TCompanionExecutionConfigPtr& config)
+{
+    auto process = New<TSimpleProcess>(executable, /*copyEnv*/ false);
+
+    // Spec values override inherited variables. The runtime config belongs to this incarnation.
+    auto environment = extraEnvironment;
+    IterateEnv([&] (TStringBuf name, TStringBuf value) {
+        environment.emplace(std::string(name), std::string(value));
+    });
+    // Flow nodes accept case-insensitive roles, while companion SDKs expect canonical names.
+    if (auto it = environment.find("YT_FLOW_MODE"); it != environment.end()) {
+        if (AsciiEqualsIgnoreCase(it->second, "Worker")) {
+            it->second = "Worker";
+        } else if (AsciiEqualsIgnoreCase(it->second, "Controller")) {
+            it->second = "Controller";
+        }
+    }
+    environment["YT_FLOW_COMPANION_CONFIG"] = NYson::ConvertToYsonString(config, NYson::EYsonFormat::Text).ToString();
+    // Do not log environment values: they may contain credentials.
+    for (const auto& [name, value] : environment) {
+        process->AddEnvVar(Format("%v=%v", name, value));
+    }
+    return process;
+}
+
+//////////////////////////////////////////////////////////////////////////////////
+
 TFuture<void> TProcessManagerBase::HealthCheck()
 {
     return BIND([this, weakThis = MakeWeak(this)] () {
@@ -196,8 +253,13 @@ void TProcessManagerBase::CheckCompanionAvailability()
     // The startup grace period is over: a failed health check now means the companion
     // is unhealthy and must be restarted, escalating the backoff on each attempt.
     auto backoffStrategy = TBackoffStrategy(BackoffOptions_);
-    while (IsStarted()) {
+    // A scheduled restart will handle failures before the next spawn. Until
+    // then, keep its error instead of replacing it with a connection error.
+    while (IsStarted() && !IsRestartPending()) {
         auto resultOrError = NConcurrency::WaitFor(HealthCheck());
+        if (IsRestartPending()) {
+            return;
+        }
         if (resultOrError.IsOK()) {
             YT_TLOG_DEBUG("Received heartbeat from companion");
             ErrorState_->ClearError();
@@ -219,10 +281,22 @@ void TProcessManagerBase::CheckCompanionAvailability()
     }
 }
 
+std::string TProcessManagerBase::GetSessionId()
+{
+    auto guard = Guard(Lock_);
+    return SessionId_;
+}
+
 bool TProcessManagerBase::IsStarted()
 {
     auto guard = Guard(Lock_);
     return Started_;
+}
+
+bool TProcessManagerBase::IsRestartPending()
+{
+    auto guard = Guard(Lock_);
+    return ProcessExitFuture_ && (!CurrentProcess_ || ProcessExitFuture_.IsSet());
 }
 
 bool TProcessManagerBase::IsWithinStartupGracePeriod()
@@ -250,6 +324,7 @@ void TProcessManagerBase::DoStart()
 {
     TFuture<void> spawnFuture;
     std::string commandLine;
+    std::string sessionId;
     {
         auto guard = Guard(Lock_);
         // Check if we should still start the process.
@@ -266,19 +341,42 @@ void TProcessManagerBase::DoStart()
             ErrorState_->SetError(error);
             THROW_ERROR error;
         }
-        auto processIncarnation = CreateProcessIncarnation();
+
+        // The first spawn owns a fresh directory. On restart the previous
+        // process has exited, but a hard exit can leave its socket behind.
+        if (const auto& socketPath = CompanionConfig_->UnixDomainSocketPath;
+            SocketDirectory_ && socketPath && NFS::Exists(*socketPath))
+        {
+            NFS::Remove(*socketPath);
+        }
+        SessionId_ = ToString(TGuid::Create());
+        sessionId = SessionId_;
+        auto config = NYTree::CloneYsonStruct(CompanionConfig_);
+        config->SessionId = sessionId;
+        if (SocketDirectory_) {
+            config->WorkerPid = GetPID();
+        }
+        auto processIncarnation = CreateProcessIncarnation(config);
         // Publish restarts metric.
         RestartCounter_.Increment();
         // Create process group for robust process termination.
         processIncarnation->CreateProcessGroup();
         CurrentProcess_ = processIncarnation;
         IncarnationSpawnTime_ = TInstant::Now();
-        CurrentSpawnFuture_ = processIncarnation->Spawn();
-        spawnFuture = CurrentSpawnFuture_;
+        spawnFuture = processIncarnation->Spawn();
+        ProcessExitFuture_ = spawnFuture;
         commandLine = processIncarnation->GetCommandLine();
     }
-    spawnFuture.Subscribe(BIND([this, weakThis = MakeWeak(this), commandLine] (const TError& error) {
+    spawnFuture.Subscribe(BIND([this, weakThis = MakeWeak(this), commandLine, sessionId, socketDirectory = SocketDirectory_] (const TError& error) {
+        // Shutdown does not wait for the child, so keep its directory alive until exit.
+        Y_UNUSED(socketDirectory);
         if (auto strongThis = weakThis.Lock()) {
+            // The exit is observed on a shared timer thread, which subscribers must not block.
+            Invoker_->Invoke(BIND([weakThis, sessionId] {
+                if (auto this_ = weakThis.Lock()) {
+                    this_->SessionFinished_.Fire(sessionId);
+                }
+            }));
             OnProcessStopped(error, commandLine);
             return;
         }
@@ -315,10 +413,10 @@ void TProcessManagerBase::OnProcessStopped(const TError& error, const std::strin
     // Schedule companion start even if it fails to avoid crashing worker.
     // User might be scared of worker coredump, instead we show error status in
     // UI through StatusProfiler.
-    ScheduleRestart();
+    ScheduleRestart(RestartDelay_, TBackoffStrategy(BackoffOptions_));
 }
 
-void TProcessManagerBase::ScheduleRestart()
+void TProcessManagerBase::ScheduleRestart(TDuration delay, TBackoffStrategy backoff)
 {
     // Check if we should still be restarting.
     bool shouldRestart = false;
@@ -331,29 +429,37 @@ void TProcessManagerBase::ScheduleRestart()
         // Note: DoStart() will re-check Started_ and RestartOnStop_ under lock
         // to handle race conditions with Shutdown().
         NConcurrency::TDelayedExecutor::Submit(
-            BIND([this, weakThis = MakeWeak(this)] () {
+            BIND([this, weakThis = MakeWeak(this), backoff] () mutable {
                 if (auto strongThis = weakThis.Lock()) {
-                    DoStart();
+                    try {
+                        DoStart();
+                    } catch (const std::exception& ex) {
+                        auto error = TError("Failed to restart companion process").With(ex);
+                        ErrorState_->SetError(error);
+                        YT_TLOG_WARNING("Companion restart failed, scheduling another attempt")
+                            .With(error);
+                        if (backoff.GetInvocationIndex() < backoff.GetInvocationCount()) {
+                            backoff.Next();
+                        }
+                        auto nextDelay = std::max(RestartDelay_, backoff.GetBackoff());
+                        ScheduleRestart(nextDelay, backoff);
+                    }
                 }
             }),
-            RestartDelay_);
+            delay,
+            Invoker_);
     }
 }
 
 void TProcessManagerBase::StopIncarnation()
 {
     TIntrusivePtr<TProcessBase> processToKill;
-    TFuture<void> spawnFutureToReset;
 
     {
         auto guard = Guard(Lock_);
         if (CurrentProcess_) {
             processToKill = CurrentProcess_;
             CurrentProcess_.Reset();
-        }
-        if (CurrentSpawnFuture_) {
-            spawnFutureToReset = CurrentSpawnFuture_;
-            CurrentSpawnFuture_.Reset();
         }
     }
 

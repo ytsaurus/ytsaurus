@@ -1,6 +1,8 @@
 #include "yql_ytflow_utils.h"
 #include "yql_ytflow_config_clusters.h"
 
+#include <contrib/ydb/library/yql/providers/pq/provider/yql_pq_helpers.h>
+
 #include <library/cpp/yt/string/format.h>
 
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
@@ -17,6 +19,18 @@
 namespace NYql::NYtflow::NPrivate {
 
 using namespace NNodes;
+
+std::pair<TString, TString> GetLogbrokerRuntimePaths(
+    const TString& database,
+    const TString& topicPath)
+{
+    auto physicalDatabase = database;
+    if (physicalDatabase == "/logbroker-federation/") {
+        // YT Flow topic clients require the physical database prefix, including /Root.
+        physicalDatabase = "/Root" + physicalDatabase;
+    }
+    return AdjustDatabaseAndTopicPaths(physicalDatabase, topicPath, {physicalDatabase});
+}
 
 void VisitExprCurrentEpoch(
     const TExprNode::TPtr& root, const TExprVisitPtrFunc& func)
@@ -58,8 +72,7 @@ NYT::NYPath::TRichYPath CanonizeYtRichPath(
     TString path,
     const TYtflowSettings& config)
 {
-    // TRichYPath rejects relative paths, while default consumer and producer
-    // paths derived from PipelinePath may be relative.
+    // TRichYPath rejects relative paths, while consumer and producer paths may be relative.
     if (!path.StartsWith('<')) {
         return NYT::NYPath::TRichYPath(
             CanonizeYtPath(std::move(path), config));
@@ -75,6 +88,32 @@ TString GetCanonicalPipelinePath(const TYtflowSettings& config)
     return CanonizeYtPath(config.GetPipelinePath(), config);
 }
 
+TString ResolveLogbrokerConsumerPath(const TYtflowSettings& config, TString path)
+{
+    if (!path.empty()) {
+        return path;
+    }
+
+    auto consumerPath = config.LogbrokerConsumerPath.Get();
+    YQL_ENSURE(consumerPath, "Ytflow.LogbrokerConsumerPath pragma is not set and CONSUMER hint is not specified");
+    return *consumerPath;
+}
+
+NYT::NYPath::TRichYPath MakeYtProducerRichPath(
+    TString path,
+    const TString& queueCluster,
+    const TYtflowSettings& config)
+{
+    YQL_ENSURE(!path.empty(),
+        "Writing to a YT queue outside the pipeline cluster requires "
+        "an explicit 'producer' hint");
+
+    auto producerPath = CanonizeYtRichPath(std::move(path), config);
+    producerPath.SetCluster(queueCluster);
+
+    return producerPath;
+}
+
 TString ResolvePipelineClusterName(
     const TYtflowSettings& config,
     const TConfigClusters& configClusters)
@@ -87,13 +126,21 @@ TString ResolvePipelineClusterName(
 
 NYT::NYPath::TRichYPath MakeYtConsumerRichPath(
     const TYtflowSettings& config,
-    const TConfigClusters& configClusters)
+    const TConfigClusters& configClusters,
+    TString path)
 {
+    bool explicitHint = !path.empty();
     auto consumerPath = CanonizeYtRichPath(
-        config.GetYtConsumerPath(), config);
+        explicitHint
+            ? std::move(path)
+            : config.GetYtConsumerPath(),
+        config);
 
     if (auto cluster = consumerPath.GetCluster()) {
-        consumerPath.SetCluster(configClusters.GetRealName(TString(*cluster)));
+        YQL_ENSURE(explicitHint,
+            "Consumer cluster cannot be set via pragmas; "
+            "use an explicit 'consumer' hint instead");
+
     } else {
         consumerPath.SetCluster(
             ResolvePipelineClusterName(config, configClusters));
@@ -173,14 +220,6 @@ NYT::TNode MakeOperationDescription(
 
     description["yql_pipeline_path"] = absolutePipelinePath;
     description["yql_pipeline_cluster"] = clusterRealName;
-
-    NYT::TNode& pipelineUrlNode = description["yql_pipeline_url"];
-    pipelineUrlNode = NYT::Format(
-        "/%v/flows/graph?path=%v",
-        clusterRealName,
-        config.GetPipelinePath());
-
-    pipelineUrlNode.Attributes()["_type_tag"] = "url";
 
     // TODO(ngc224): rewrite into pure Url option, for now it's not supported by UI
     if (auto url = operationOptions.Url;

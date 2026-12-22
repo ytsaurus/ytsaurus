@@ -47,6 +47,8 @@
 
 #include <yt/yt/core/misc/protobuf_helpers.h>
 
+#include <library/cpp/yt/compact_containers/compact_queue.h>
+
 namespace NYT::NChunkServer {
 
 using namespace NYTree;
@@ -194,7 +196,7 @@ std::optional<i64> GetJournalChunkStartRowIndex(const TChunk* chunk)
     return chunkList->CumulativeStatistics().GetPreviousSum(chunkIndex).RowCount;
 }
 
-TChunkList* GetUniqueParent(const TChunkTree* chunkTree)
+TChunkTree* GetUniqueParent(const TChunkTree* chunkTree)
 {
     switch (chunkTree->GetType()) {
         case EObjectType::Chunk:
@@ -209,7 +211,7 @@ TChunkList* GetUniqueParent(const TChunkTree* chunkTree)
             auto [parent, cardinality] = *parents.begin();
             YT_VERIFY(cardinality == 1);
             YT_VERIFY(parent->GetType() == EObjectType::ChunkList);
-            return parent->AsChunkList();
+            return parent;
         }
 
         case EObjectType::ChunkView: {
@@ -229,7 +231,7 @@ TChunkList* GetUniqueParent(const TChunkTree* chunkTree)
             }
             YT_VERIFY(parents.size() == 1);
             YT_VERIFY(parents[0]->GetType() == EObjectType::ChunkList);
-            return parents[0]->AsChunkList();
+            return parents[0];
         }
 
         case EObjectType::ChunkList: {
@@ -451,9 +453,10 @@ void DetachFromChunkList(
         // NB: We do not call this method to detach chunk lists from hunk roots.
         YT_VERIFY(!chunkList->IsHunkRoot());
 
-        auto rootChunkList = GetUniqueParent(chunkList);
-        YT_VERIFY(rootChunkList &&
-            rootChunkList->Parents().empty() &&
+        auto* rootChunkTree = GetUniqueParent(chunkList);
+        YT_VERIFY(rootChunkTree);
+        auto* rootChunkList = rootChunkTree->AsChunkList();
+        YT_VERIFY(rootChunkList->Parents().empty() &&
             rootChunkList->IsHunkRoot());
 
         for (auto child : children) {
@@ -615,7 +618,8 @@ void DetachFromChunkList(
     // Go upwards and recompute statistics.
     VisitUniqueAncestors(
         chunkList,
-        [&] (TChunkList* current, TChunkTree* child) {
+        [&] (TChunkTree* currentChunkTree, TChunkTree* child) {
+            auto* current = currentChunkTree->AsChunkList();
             TCumulativeStatisticsEntry cumulativeStatisticsDelta;
             if (hunkCumulativeStatisticsDelta) {
                 cumulativeStatisticsDelta -= *hunkCumulativeStatisticsDelta;
@@ -701,7 +705,7 @@ void ResetChunkTreeParent(TChunkTree* parent, TChunkTree* child)
             break;
 
         case EObjectType::ChunkList:
-            child->AsChunkList()->RemoveParent(parent->AsChunkList());
+            child->AsChunkList()->RemoveParent(parent);
             break;
 
         default:
@@ -843,15 +847,16 @@ void AccumulateUniqueAncestorsStatistics(
     // TODO(aleksandra-zh): remove copypaste.
     VisitUniqueAncestors(
         parent,
-        [&] (TChunkList* parent, TChunkTree* child) {
+        [&] (TChunkTree* parent, TChunkTree* child) {
+            auto* chunkList = parent->AsChunkList();
             ++mutableStatisticsDelta.Rank;
-            parent->Statistics().Accumulate(mutableStatisticsDelta);
+            chunkList->Statistics().Accumulate(mutableStatisticsDelta);
 
-            if (parent->HasCumulativeStatistics()) {
-                auto& cumulativeStatistics = parent->CumulativeStatistics();
+            if (chunkList->HasCumulativeStatistics()) {
+                auto& cumulativeStatistics = chunkList->CumulativeStatistics();
                 TCumulativeStatisticsEntry entry{mutableStatisticsDelta};
 
-                int index = GetChildIndex(parent, child);
+                int index = GetChildIndex(chunkList, child);
                 cumulativeStatistics.Update(index, entry);
             }
         },
@@ -883,10 +888,11 @@ void AccumulateHunkStatisticsInUniqueAncestors(
                 parent->AccumulateHunkStatistics(child->AsChunk());
             }
 
-            auto* grandparent = GetUniqueParent(parent);
-            if (!grandparent) {
+            auto* grandparentChunkTree = GetUniqueParent(parent);
+            if (!grandparentChunkTree) {
                 return;
             }
+            auto* grandparent = grandparentChunkTree->AsChunkList();
 
             YT_VERIFY(grandparent->IsHunkRoot());
             YT_VERIFY(grandparent->Parents().empty());
@@ -972,12 +978,12 @@ bool IsHunkChunkUniquelyPresentInChunkList(
             .With("ChunkListKind", chunkList->GetKind())
             .With("ChunkId", chunk->GetId());
 
-        for (auto grandparent : parent->AsChunkList()->Parents()) {
-            YT_VERIFY(grandparent->GetType() == EObjectType::ChunkList);
+        for (auto grandparentChunkTree : parent->AsChunkList()->Parents()) {
+            const auto* grandparent = grandparentChunkTree->AsChunkList();
             YT_VERIFY(grandparent->IsHunkRoot());
             YT_VERIFY(grandparent->Parents().empty());
 
-            if (grandparent->AsChunkList() == chunkList) {
+            if (grandparent == chunkList) {
                 if (++occurrenceCount > 1) {
                     return false;
                 }
@@ -1064,22 +1070,24 @@ void RecomputeChildToIndexMapping(TChunkList* chunkList)
     }
 }
 
-std::vector<TChunkOwnerBase*> GetOwningNodes(TChunkTree* chunkTree)
+namespace {
+
+void VisitChunkTreeAndAncestors(TChunkTree* chunkTree, auto functor)
 {
-    THashSet<TChunkOwnerBase*> owningNodes;
     THashSet<TChunkTree*> visitedTrees;
-    std::vector<TChunkTree*> queue{chunkTree};
+    TCompactQueue<TChunkTree*, 64> queue;
 
     auto visit = [&] (TChunkTree* chunkTree) {
         if (visitedTrees.insert(chunkTree).second) {
-            queue.push_back(chunkTree);
+            functor(chunkTree);
+            queue.Push(chunkTree);
         }
     };
 
     visit(chunkTree);
 
-    for (int index = 0; index < std::ssize(queue); ++index) {
-        chunkTree = queue[index];
+    while (!queue.Empty()) {
+        chunkTree = queue.Pop();
 
         switch (chunkTree->GetType()) {
             case EObjectType::Chunk:
@@ -1106,8 +1114,7 @@ std::vector<TChunkOwnerBase*> GetOwningNodes(TChunkTree* chunkTree)
             }
             case EObjectType::ChunkList: {
                 auto* chunkList = chunkTree->AsChunkList();
-                owningNodes.insert(chunkList->TrunkOwningNodes().begin(), chunkList->TrunkOwningNodes().end());
-                owningNodes.insert(chunkList->BranchedOwningNodes().begin(), chunkList->BranchedOwningNodes().end());
+
                 for (auto parent : chunkList->Parents()) {
                     visit(parent);
                 }
@@ -1117,11 +1124,7 @@ std::vector<TChunkOwnerBase*> GetOwningNodes(TChunkTree* chunkTree)
                 YT_ABORT();
         }
     }
-
-    return std::vector<TChunkOwnerBase*>(owningNodes.begin(), owningNodes.end());
 }
-
-namespace {
 
 TYsonString DoGetMulticellOwningNodes(
     NCellMaster::TBootstrap* bootstrap,
@@ -1220,6 +1223,21 @@ TYsonString DoGetMulticellOwningNodes(
 }
 
 } // namespace
+
+std::vector<TChunkOwnerBase*> GetOwningNodes(TChunkTree* chunkTree)
+{
+    THashSet<TChunkOwnerBase*> owningNodes;
+
+    VisitChunkTreeAndAncestors(chunkTree, [&] (const TChunkTree* currentChunkTree) {
+        if (currentChunkTree->IsChunkList()) {
+            const auto* chunkList = currentChunkTree->AsChunkList();
+            owningNodes.insert(chunkList->TrunkOwningNodes().begin(), chunkList->TrunkOwningNodes().end());
+            owningNodes.insert(chunkList->BranchedOwningNodes().begin(), chunkList->BranchedOwningNodes().end());
+        }
+    });
+
+    return std::vector<TChunkOwnerBase*>(owningNodes.begin(), owningNodes.end());
+}
 
 TFuture<TYsonString> GetMulticellOwningNodes(
     NCellMaster::TBootstrap* bootstrap,
@@ -1630,9 +1648,11 @@ std::vector<TChunkReplicaDescriptor> GetChunkReplicaDescriptors(
 
 void SerializeMediumDirectory(
     NChunkClient::NProto::TMediumDirectory* protoMediumDirectory,
-    const IChunkManagerPtr& chunkManager)
+    const IChunkManagerPtr& chunkManager,
+    const NChunkClient::NProto::TMediumDirectoryFilter* filter,
+    const TNode* node)
 {
-    for (auto [mediumId, medium] : chunkManager->Media()) {
+    auto serializeMedium = [&] (TMedium* medium) {
         auto* protoMediumDescriptor = protoMediumDirectory->add_medium_descriptors();
 
         protoMediumDescriptor->set_index(medium->GetIndex());
@@ -1645,6 +1665,40 @@ void SerializeMediumDirectory(
             auto* s3Medium = medium->As<TS3Medium>();
             auto* s3MediumDescriptor = protoMediumDescriptor->mutable_s3_medium_descriptor();
             s3MediumDescriptor->set_config(ConvertToYsonString(s3Medium->Config()).AsStringBuf());
+        }
+    };
+
+    if (filter && !node) {
+        YT_TLOG_ALERT("Cannot filter medium directory without a node");
+    }
+
+    // COMPAT(aleksandra-zh): Older nodes do not provide a filter.
+    if (!filter || !node) {
+        for (auto [_, medium] : chunkManager->Media()) {
+            serializeMedium(medium);
+        }
+        return;
+    }
+
+    THashSet<int> mediumIndexes;
+    for (auto mediumIndex : filter->applied_medium_indexes()) {
+        mediumIndexes.insert(mediumIndex);
+    }
+    for (const auto& mediumName : filter->statically_initialized_media()) {
+        auto* medium = chunkManager->FindMediumByName(mediumName, /*throwOnInvalidId*/ false);
+        if (IsObjectAlive(medium)) {
+            mediumIndexes.insert(medium->GetIndex());
+        }
+    }
+    for (auto location : node->ChunkLocations()) {
+        if (const auto& mediumOverride = location->MediumOverride()) {
+            mediumIndexes.insert(mediumOverride->GetIndex());
+        }
+    }
+
+    for (auto mediumIndex : mediumIndexes) {
+        if (auto* medium = chunkManager->FindMediumByIndex(mediumIndex); IsObjectAlive(medium)) {
+            serializeMedium(medium);
         }
     }
 }
@@ -1677,7 +1731,7 @@ void SerializeLocationIndexes(
     }
 }
 
-i8 GetChunkShardIndex(TChunkId chunkId)
+int GetChunkShardIndex(TChunkId chunkId)
 {
     return GetShardIndex<ChunkShardCount>(chunkId);
 }
@@ -1686,7 +1740,7 @@ NRecords::TChunkReplicasKey BuildChunkReplicasRecordKey(TChunkId chunkId)
 {
     return NRecords::TChunkReplicasKey{
         .CellTag = CellTagFromId(chunkId),
-        .ShardIndex = GetChunkShardIndex(chunkId),
+        .ShardIndex = static_cast<i8>(GetChunkShardIndex(chunkId)),
         .ChunkId = chunkId,
     };
 }
@@ -1859,7 +1913,7 @@ int EncodeRepairQueueKey(int mediumIndex, int priority)
 
 std::pair<int, int> DecodeRepairQueueKey(int key)
 {
-    return std::make_pair(
+    return std::pair(
         key / RepairPriorityCount,      // mediumIndex
         key % RepairPriorityCount);     // priority
 }
@@ -1930,7 +1984,8 @@ TChunkSequoiaConfig GetChunkSequoiaConfig(TChunkId chunkId, const TDynamicSequoi
 
 bool IsReplicaDecommissioned(TChunkLocation* replica)
 {
-    return replica->GetNode()->IsDecommissioned();
+    return replica->IsDecommissioned() ||
+        replica->GetNode()->IsDecommissioned();
 }
 
 int ComputeReplicaDeficit(

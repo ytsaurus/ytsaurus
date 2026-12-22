@@ -24,7 +24,7 @@
 
 #include <library/cpp/yt/misc/variant.h>
 
-#include <library/cpp/yt/threading/atomic_object.h>
+#include <library/cpp/yt/system/atomic_object.h>
 
 #include <util/random/random.h>
 
@@ -219,7 +219,7 @@ private:
     bool Finalized_ = false;
     TPromise<void> FinalizedPromise_ = NewPromise<void>();
 
-    NThreading::TAtomicObject<THashMap<int, TSessionDescriptor>> ReadySessions_;
+    TAtomicObject<THashMap<int, TSessionDescriptor>> ReadySessions_;
 
     std::optional<TChunkId> MaybeMarkSessionSealed(TNonNullPtr<TSessionEntry> entry) const
     {
@@ -937,6 +937,7 @@ IDistributedChunkSessionPoolPtr CreateDistributedChunkSessionPool(
     TDistributedChunkSessionPoolConfigPtr config,
     TDistributedChunkSessionControllerConfigPtr controllerConfig,
     TTransactionId transactionId,
+    TNonEmpty<TCellTagList> cellTags,
     int slotCount,
     NApi::TJournalChunkWriterOptionsPtr writerOptions,
     NApi::TJournalChunkWriterConfigPtr writerConfig,
@@ -951,6 +952,7 @@ IDistributedChunkSessionPoolPtr CreateDistributedChunkSessionPool(
         client,
         controllerConfig,
         transactionId,
+        cellTags = std::move(cellTags),
         writerOptions,
         writerConfig,
         invoker
@@ -959,6 +961,7 @@ IDistributedChunkSessionPoolPtr CreateDistributedChunkSessionPool(
             client,
             controllerConfig,
             transactionId,
+            cellTags,
             writerOptions,
             writerConfig,
             invoker);

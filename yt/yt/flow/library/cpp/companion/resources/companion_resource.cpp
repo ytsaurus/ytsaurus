@@ -3,18 +3,20 @@
 #include <yt/yt/flow/library/cpp/companion/client/companion_model.h>
 #include <yt/yt/flow/library/cpp/companion/manager/companion_manager.h>
 
-#include <yt/yt/flow/library/cpp/common/resource_manager.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/concurrency/delayed_executor.h>
 #include <yt/yt/core/concurrency/periodic_executor.h>
 #include <yt/yt/core/concurrency/scheduler_api.h>
 
 #include <yt/yt/core/misc/backoff_strategy.h>
+#include <yt/yt/core/misc/collection_helpers.h>
 
 #include <yt/yt/core/ytree/convert.h>
+
+#include <algorithm>
 
 namespace NYT::NFlow::NCompanion {
 
@@ -67,10 +69,16 @@ TCompanionResource::TCompanionResource(
     TResourceContextPtr context,
     TDynamicResourceContextPtr dynamicContext)
     : TResourceBase(std::move(context), std::move(dynamicContext))
+    , InitRetryCounter_(GetContext()->Profiler.Counter("/companion_resource/init_retry_count"))
 { }
 
 TCompanionResource::~TCompanionResource()
 {
+    if (DependencyChangedCallback_) {
+        for (const auto& dependency : CompanionDependencies_) {
+            dependency.Resource->UnsubscribeCompanionStateChanged(DependencyChangedCallback_);
+        }
+    }
     if (KeepAliveExecutor_) {
         YT_UNUSED_FUTURE(KeepAliveExecutor_->Stop());
     }
@@ -125,7 +133,7 @@ TCompanionResource::~TCompanionResource()
 TFuture<void> TCompanionResource::Load(const THashMap<TResourceId, IResourcePtr>& dependencies)
 {
     return BIND(&TCompanionResource::DoLoad, MakeStrong(this), dependencies)
-        .AsyncVia(GetContext()->Invoker)
+        .AsyncVia(GetBackgroundInvoker())
         .Run();
 }
 
@@ -140,13 +148,19 @@ ICompanionClientPtr TCompanionResource::CreateCompanionClient(
             .With("resource_id", GetContext()->ResourceId);
     }
     return it->second->As<TCompanionManager>()->CreateCompanionClient(
-        GetContext()->StatusProfiler->WithPrefix("/companion_resource_client"));
+        GetContext()->StatusProfiler->WithPrefix("/companion_resource_client"),
+        GetContext()->Profiler);
 }
 
 TFuture<TResourceRevisionPtr> TCompanionResource::PrepareResourceRevision(
     const TResourceRevisionPtr& targetRevision)
 {
     return MakeFuture(targetRevision);
+}
+
+const ICompanionClientPtr& TCompanionResource::GetCompanionClient() const
+{
+    return CompanionClient_;
 }
 
 void TCompanionResource::DoLoad(const THashMap<TResourceId, IResourcePtr>& dependencies)
@@ -166,7 +180,7 @@ void TCompanionResource::DoLoad(const THashMap<TResourceId, IResourcePtr>& depen
             CompanionDependencies_.push_back({
                 .ResourceId = resourceId,
                 .Alias = alias,
-                .InitialResource = MakeWeak(companionResource.Get()),
+                .Resource = std::move(companionResource),
             });
         }
     }
@@ -179,14 +193,12 @@ void TCompanionResource::DoLoad(const THashMap<TResourceId, IResourcePtr>& depen
 
     auto dynamicContext = GetDynamicContext();
     auto resourceRevision = NConcurrency::WaitFor(
-        PrepareResourceRevision(dynamicContext->TargetRevision))
+        PrepareResourceRevision(dynamicContext->TargetRevision).ToImmediatelyCancelable(false))
         .ValueOrThrow();
-    auto publicationState = TrySetPreparedPublicationState(
+    TrySetPreparedPublicationState(
         dynamicContext,
         resourceRevision,
-        std::nullopt,
-        false);
-    YT_VERIFY(publicationState);
+        std::nullopt);
 
     auto backoffStrategy = TBackoffStrategy(GetParameters()->InitBackoff);
     // Rethrows the exception in flight when the backoff is exhausted.
@@ -194,6 +206,7 @@ void TCompanionResource::DoLoad(const THashMap<TResourceId, IResourcePtr>& depen
         if (!backoffStrategy.Next()) {
             throw;
         }
+        InitRetryCounter_.Increment();
         auto backoff = backoffStrategy.GetBackoff();
         YT_TLOG_WARNING("Companion resource init failed, retrying")
             .With("ResourceId", GetContext()->ResourceId)
@@ -204,8 +217,7 @@ void TCompanionResource::DoLoad(const THashMap<TResourceId, IResourcePtr>& depen
     };
     while (true) {
         try {
-            InitGraphInCompanion(CompanionClient_, std::nullopt, &*publicationState);
-            MarkApplied(*publicationState);
+            PublishWithCurrentDependencies(/*onlyIfChanged*/ false);
             break;
         } catch (const TCompanionResourceCommandException& ex) {
             if (IsPermanentCommandStatus(ex.Status)) {
@@ -231,8 +243,18 @@ void TCompanionResource::DoLoad(const THashMap<TResourceId, IResourcePtr>& depen
     // Close the gap between the initial context snapshot and the subscription.
     ScheduleReconfiguration(GetDynamicContext());
 
+    if (!CompanionDependencies_.empty()) {
+        DependencyChangedCallback_ = BIND(&TCompanionResource::OnDependencyChanged, MakeWeak(this))
+            .Via(GetBackgroundInvoker());
+        for (const auto& dependency : CompanionDependencies_) {
+            dependency.Resource->SubscribeCompanionStateChanged(DependencyChangedCallback_);
+        }
+        // A dependency may have advanced during the initial init RPC.
+        OnDependencyChanged();
+    }
+
     KeepAliveExecutor_ = New<NConcurrency::TPeriodicExecutor>(
-        GetContext()->Invoker,
+        GetBackgroundInvoker(),
         BIND(&TCompanionResource::KeepAlive, MakeWeak(this)),
         GetParameters()->KeepAliveInterval);
     KeepAliveExecutor_->Start();
@@ -242,51 +264,193 @@ void TCompanionResource::InitInCompanion(
     const ICompanionClientPtr& client,
     std::optional<i64> companionProcessId) const
 {
-    GetCurrentResource()->InitGraphInCompanion(client, companionProcessId);
+    DoCaptureGraph(GetCompanionResourceGraph(), /*waitForDependencies*/ true)
+        .InitInCompanion(client, companionProcessId);
 }
 
-TCompanionResourcePtr TCompanionResource::GetCurrentResource() const
-{
-    auto resourceManager = GetContext()->ResourceManager.Lock();
-    if (!resourceManager) {
-        return MakeStrong(const_cast<TCompanionResource*>(this));
-    }
-    NConcurrency::WaitFor(resourceManager->Load(GetContext()->ResourceId))
-        .ThrowOnError();
-    return resourceManager->Get(GetContext()->ResourceId)->As<TCompanionResource>();
-}
-
-TCompanionResourcePtr TCompanionResource::GetCurrentDependencyResource(
-    const TCompanionDependency& dependency) const
-{
-    if (auto resourceManager = GetContext()->ResourceManager.Lock()) {
-        NConcurrency::WaitFor(resourceManager->Load(dependency.ResourceId))
-            .ThrowOnError();
-        return resourceManager->Get(dependency.ResourceId)->As<TCompanionResource>();
-    }
-
-    auto initialResource = dependency.InitialResource.Lock();
-    THROW_ERROR_EXCEPTION_UNLESS(initialResource,
-        "Companion resource dependency object is no longer available")
-        .With("resource_id", GetContext()->ResourceId)
-        .With("dependency_id", dependency.ResourceId);
-    return initialResource;
-}
-
-void TCompanionResource::InitGraphInCompanion(
-    const ICompanionClientPtr& client,
-    std::optional<i64> companionProcessId,
-    const TPublicationState* publicationState) const
+TCompanionResource::TGraphSnapshot TCompanionResource::CaptureGraph(
+    const std::vector<TCompanionResourcePtr>& roots)
 {
     THashSet<TResourceInstanceId> visiting;
     THashSet<TResourceInstanceId> collected;
     std::vector<TCompanionResourcePtr> graph;
-    BuildCompanionResourceGraph(&visiting, &collected, &graph);
-    for (const auto& resource : graph) {
-        auto state = resource.Get() == this && publicationState
-            ? *publicationState
-            : resource->GetAppliedPublicationState();
+    for (const auto& root : roots) {
+        root->BuildCompanionResourceGraph(&visiting, &collected, &graph);
+    }
+    return DoCaptureGraph(graph, /*waitForDependencies*/ true);
+}
+
+TCompanionResource::TGraphSnapshot TCompanionResource::DoCaptureGraph(
+    const std::vector<TCompanionResourcePtr>& graph,
+    bool waitForDependencies,
+    const TPublicationState* rootState)
+{
+    TGraphSnapshot snapshot;
+    snapshot.Capture(graph, waitForDependencies, rootState);
+    return snapshot;
+}
+
+std::optional<TDuration> TCompanionResource::TGraphSnapshot::NextBackoff(const TCompanionResourcePtr& resource)
+{
+    auto& backoff = Backoffs_.try_emplace(
+        resource->GetContext()->ResourceInstanceId,
+        resource->GetParameters()->InitBackoff)
+        .first->second;
+    if (!backoff.Next()) {
+        return std::nullopt;
+    }
+    return backoff.GetBackoff();
+}
+
+void TCompanionResource::TGraphSnapshot::Capture(
+    const std::vector<TCompanionResourcePtr>& graph,
+    bool waitForDependencies,
+    const TPublicationState* rootState)
+{
+    std::vector<std::pair<TCompanionResourcePtr, TPublicationState>> resources;
+    resources.reserve(graph.size());
+    THashMap<TResourceInstanceId, ui64> generations;
+    do {
+        resources.clear();
+        generations.clear();
+        for (const auto& resource : graph) {
+            auto state = rootState && resource == graph.back()
+                ? *rootState
+                : resource->GetAppliedPublicationStateGuarded(Guard(resource->PublicationLock_));
+            auto mismatch = std::ranges::find_if(state.Dependencies, [&] (const auto& dependency) {
+                return GetOrCrash(generations, dependency.IncarnationId) != dependency.ConfigurationGeneration;
+            });
+            if (mismatch != state.Dependencies.end()) {
+                // A job needs a coherent graph now. Primary publications instead
+                // retry with fresh dependencies on the next signal or keep-alive.
+                auto delay = waitForDependencies ? NextBackoff(resource) : std::nullopt;
+                if (!delay) {
+                    const auto& resourceId = resource->GetContext()->ResourceId;
+                    auto actualGeneration = GetOrCrash(generations, mismatch->IncarnationId);
+                    THROW_ERROR_EXCEPTION(
+                        "Companion resource %v has an inconsistent generation for dependency %v: expected %v, actual %v",
+                        resourceId,
+                        mismatch->ResourceId,
+                        mismatch->ConfigurationGeneration,
+                        actualGeneration)
+                        .With("resource_id", resourceId)
+                        .With("dependency_id", mismatch->ResourceId)
+                        .With("expected_generation", mismatch->ConfigurationGeneration)
+                        .With("actual_generation", actualGeneration);
+                }
+                NConcurrency::TDelayedExecutor::WaitForDuration(*delay);
+                break;
+            }
+            generations.emplace(resource->GetContext()->ResourceInstanceId, state.ConfigurationGeneration);
+            resources.emplace_back(resource, std::move(state));
+        }
+    } while (resources.size() != graph.size());
+    Resources_ = std::move(resources);
+}
+
+void TCompanionResource::PublishPreparedState(const TPublicationState& state)
+{
+    auto snapshot = DoCaptureGraph(GetCompanionResourceGraph(), /*waitForDependencies*/ false, &state);
+    std::optional<TBackoffStrategy> backoff;
+    IStatusErrorStatePtr errorState;
+    while (true) {
+        try {
+            snapshot.InitInCompanion(CompanionClient_, std::nullopt);
+            break;
+        } catch (const TCompanionResourceCommandException& ex) {
+            // A slow revision switch also needs another INIT to commit. A job
+            // replaying the old generation cannot drive that switch itself.
+            if (!ShouldRetryPublication(state, ex.Status)) {
+                throw;
+            }
+            if (!backoff) {
+                backoff.emplace(GetParameters()->InitBackoff);
+                errorState = GetContext()->StatusProfiler->ErrorState("/companion_resource/publish");
+            }
+            if (!backoff->Next()) {
+                throw;
+            }
+            errorState->SetError(TError(ex));
+            InitRetryCounter_.Increment();
+            auto delay = backoff->GetBackoff();
+            YT_TLOG_WARNING("Retrying companion resource update")
+                .With("ResourceId", GetContext()->ResourceId)
+                .With("ConfigurationGeneration", state.ConfigurationGeneration)
+                .With("SleepDuration", delay)
+                .With(ex);
+            NConcurrency::TDelayedExecutor::WaitForDuration(delay);
+            if (!ShouldRetryPublication(state, ex.Status)) {
+                return;
+            }
+        }
+    }
+    MarkApplied(state);
+}
+
+bool TCompanionResource::ShouldRetryPublication(
+    const TPublicationState& state,
+    ECompanionResourceExecuteStatus status) const
+{
+    if (IsPermanentCommandStatus(status)) {
+        return false;
+    }
+    auto guard = Guard(PublicationLock_);
+    if (Retired_.load() ||
+        state.ConfigurationGeneration != PreparedPublicationState_.ConfigurationGeneration ||
+        !AppliedPublicationState_ ||
+        state.ConfigurationGeneration <= AppliedPublicationState_->ConfigurationGeneration)
+    {
+        return false;
+    }
+    return status == ECompanionResourceExecuteStatus::ResourceNotInitialized ||
+        state.Dependencies != AppliedPublicationState_->Dependencies;
+}
+
+void TCompanionResource::TGraphSnapshot::InitInCompanion(
+    const ICompanionClientPtr& client,
+    std::optional<i64> companionProcessId) const
+{
+    for (const auto& [resource, state] : Resources_) {
         resource->InitSelfInCompanion(client, companionProcessId, state);
+    }
+}
+
+void TCompanionResource::TGraphSnapshot::InitForJob(
+    const ICompanionClientPtr& client,
+    std::optional<i64> companionProcessId,
+    const IStatusProfilerPtr& statusProfiler)
+{
+    IStatusErrorStatePtr errorState;
+    for (int index = 0; index < std::ssize(Resources_);) {
+        const auto& [resource, state] = Resources_[index];
+        try {
+            resource->InitSelfInCompanion(client, companionProcessId, state);
+            ++index;
+        } catch (const TCompanionResourceCommandException& ex) {
+            if (ex.Status != ECompanionResourceExecuteStatus::ResourceNotInitialized) {
+                throw;
+            }
+            auto delay = NextBackoff(resource);
+            if (!delay) {
+                throw;
+            }
+            if (!errorState) {
+                errorState = statusProfiler->ErrorState("/companion_resource/init");
+            }
+            errorState->SetError(TError(ex));
+            resource->InitRetryCounter_.Increment();
+            NConcurrency::TDelayedExecutor::WaitForDuration(*delay);
+
+            // The primary may have advanced while this channel was unavailable.
+            // Replay the whole graph so JobInfo describes precisely what succeeded.
+            std::vector<TCompanionResourcePtr> graph;
+            graph.reserve(Resources_.size());
+            for (const auto& entry : Resources_) {
+                graph.push_back(entry.first);
+            }
+            Capture(graph, /*waitForDependencies*/ true);
+            index = 0;
+        }
     }
 }
 
@@ -313,21 +477,24 @@ void TCompanionResource::InitSelfInCompanion(
 
 TCompanionResourceInstanceReference TCompanionResource::GetReference(std::optional<TResourceId> alias) const
 {
-    auto publicationState = GetAppliedPublicationState();
+    auto generation = GetAppliedPublicationStateGuarded(Guard(PublicationLock_)).ConfigurationGeneration;
+    return MakeReference(generation, std::move(alias));
+}
+
+TCompanionResourceInstanceReference TCompanionResource::MakeReference(
+    ui64 configurationGeneration,
+    std::optional<TResourceId> alias) const
+{
     TCompanionResourceInstanceReference reference;
     reference.ResourceId = GetContext()->ResourceId;
     reference.IncarnationId = GetContext()->ResourceInstanceId;
-    reference.ConfigurationGeneration = publicationState.ConfigurationGeneration;
+    reference.ConfigurationGeneration = configurationGeneration;
     reference.Alias = std::move(alias);
     return reference;
 }
 
 std::vector<TCompanionResourcePtr> TCompanionResource::GetCompanionResourceGraph() const
 {
-    auto current = GetCurrentResource();
-    if (current.Get() != this) {
-        return current->GetCompanionResourceGraph();
-    }
     THashSet<TResourceInstanceId> visiting;
     THashSet<TResourceInstanceId> collected;
     std::vector<TCompanionResourcePtr> result;
@@ -350,8 +517,7 @@ void TCompanionResource::BuildCompanionResourceGraph(
             .With("resource_instance_id", instanceId);
     }
     for (const auto& dependency : CompanionDependencies_) {
-        auto resource = GetCurrentDependencyResource(dependency);
-        resource->BuildCompanionResourceGraph(visiting, collected, result);
+        dependency.Resource->BuildCompanionResourceGraph(visiting, collected, result);
     }
     visiting->erase(instanceId);
     collected->insert(instanceId);
@@ -361,26 +527,75 @@ void TCompanionResource::BuildCompanionResourceGraph(
 std::vector<TCompanionResourceInstanceReference> TCompanionResource::GetCompanionResourceReferences(
     std::optional<TResourceId> alias) const
 {
-    auto current = GetCurrentResource();
-    auto resources = current->GetCompanionResourceGraph();
+    THashMap<TResourceInstanceId, TResourceId> aliases;
+    if (alias) {
+        aliases.emplace(GetContext()->ResourceInstanceId, *alias);
+    }
+    return DoCaptureGraph(GetCompanionResourceGraph(), /*waitForDependencies*/ false)
+        .GetReferences(aliases);
+}
+
+std::vector<TCompanionResourceInstanceReference> TCompanionResource::TGraphSnapshot::GetReferences(
+    const THashMap<TResourceInstanceId, TResourceId>& aliases) const
+{
     std::vector<TCompanionResourceInstanceReference> references;
-    references.reserve(resources.size());
-    for (const auto& resource : resources) {
-        references.push_back(resource->GetReference(
-            resource == current ? alias : std::nullopt));
+    references.reserve(Resources_.size());
+    for (const auto& [resource, state] : Resources_) {
+        auto it = aliases.find(resource->GetContext()->ResourceInstanceId);
+        references.push_back(resource->MakeReference(
+            state.ConfigurationGeneration,
+            it != aliases.end() ? std::make_optional(it->second) : std::nullopt));
     }
     return references;
 }
 
-TCompanionResource::TPublicationState TCompanionResource::GetPreparedPublicationState() const
+std::vector<TCompanionResourceInstanceReference> TCompanionResource::GetDependencyReferences() const
 {
-    auto guard = Guard(PublicationLock_);
-    return PreparedPublicationState_;
+    // Read under the parent's publication lock so a concurrent preparation cannot
+    // overwrite a newer dependency snapshot. Locks are taken only down the DAG.
+    std::vector<TCompanionResourceInstanceReference> references;
+    references.reserve(CompanionDependencies_.size());
+    for (const auto& dependency : CompanionDependencies_) {
+        references.push_back(dependency.Resource->GetReference(dependency.Alias));
+    }
+    return references;
 }
 
-TCompanionResource::TPublicationState TCompanionResource::GetAppliedPublicationState() const
+void TCompanionResource::PublishWithCurrentDependencies(bool onlyIfChanged)
 {
-    auto guard = Guard(PublicationLock_);
+    TPublicationState state;
+    {
+        auto guard = Guard(PublicationLock_);
+        auto dependencies = GetDependencyReferences();
+        if (PreparedPublicationState_.Dependencies != dependencies) {
+            PreparedPublicationState_.Dependencies = std::move(dependencies);
+            ++PreparedPublicationState_.ConfigurationGeneration;
+        } else if (onlyIfChanged) {
+            return;
+        }
+        state = PreparedPublicationState_;
+    }
+    PublishPreparedState(state);
+}
+
+void TCompanionResource::OnDependencyChanged()
+{
+    if (Retired_.load()) {
+        return;
+    }
+    try {
+        PublishWithCurrentDependencies(/*onlyIfChanged*/ true);
+    } catch (const std::exception& ex) {
+        YT_TLOG_WARNING("Failed to publish companion resource dependency change")
+            .With("ResourceId", GetContext()->ResourceId)
+            .With(ex);
+    }
+}
+
+const TCompanionResource::TPublicationState& TCompanionResource::GetAppliedPublicationStateGuarded(
+    const TGuard<TSpinLock>& /*guard*/) const
+{
+    YT_ASSERT_SPINLOCK_AFFINITY(PublicationLock_);
     THROW_ERROR_EXCEPTION_UNLESS(
         AppliedPublicationState_,
         "Companion resource has no applied publication state")
@@ -398,11 +613,7 @@ NYson::TYsonString TCompanionResource::BuildInitArgument(
     arg.IncarnationGeneration = GetContext()->ResourceIncarnationGeneration;
     arg.ConfigurationGeneration = state.ConfigurationGeneration;
     arg.ResourceRevision = state.ResourceRevision;
-    arg.Dependencies.reserve(CompanionDependencies_.size());
-    for (const auto& dependency : CompanionDependencies_) {
-        auto resource = GetCurrentDependencyResource(dependency);
-        arg.Dependencies.push_back(resource->GetReference(dependency.Alias));
-    }
+    arg.Dependencies = state.Dependencies;
     return NYson::ConvertToYsonString(arg);
 }
 
@@ -448,8 +659,7 @@ TResourceRevisionState TCompanionResource::GetRevisionState() const
 std::optional<TCompanionResource::TPublicationState> TCompanionResource::TrySetPreparedPublicationState(
     const TDynamicResourceContextPtr& dynamicContext,
     const TResourceRevisionPtr& resourceRevision,
-    std::optional<ui64> preparationEpoch,
-    bool advanceGeneration)
+    std::optional<ui64> preparationEpoch)
 {
     if (dynamicContext->TargetRevision) {
         THROW_ERROR_EXCEPTION_UNLESS(resourceRevision,
@@ -475,7 +685,8 @@ std::optional<TCompanionResource::TPublicationState> TCompanionResource::TrySetP
     }
     PreparedPublicationState_.DynamicContext = dynamicContext;
     PreparedPublicationState_.ResourceRevision = resourceRevision;
-    if (advanceGeneration) {
+    PreparedPublicationState_.Dependencies = GetDependencyReferences();
+    if (preparationEpoch) {
         ++PreparedPublicationState_.ConfigurationGeneration;
     }
     return PreparedPublicationState_;
@@ -486,13 +697,12 @@ void TCompanionResource::PrepareAndPublish(
     const TDynamicResourceContextPtr& dynamicContext)
 {
     auto resourceRevision = NConcurrency::WaitFor(
-        PrepareResourceRevision(dynamicContext->TargetRevision))
+        PrepareResourceRevision(dynamicContext->TargetRevision).ToImmediatelyCancelable(false))
         .ValueOrThrow();
     auto publicationState = TrySetPreparedPublicationState(
         dynamicContext,
         resourceRevision,
-        preparationEpoch,
-        true);
+        preparationEpoch);
     if (!publicationState) {
         YT_TLOG_DEBUG("Ignoring obsolete prepared companion resource revision")
             .With("ResourceId", GetContext()->ResourceId)
@@ -500,8 +710,7 @@ void TCompanionResource::PrepareAndPublish(
         return;
     }
 
-    InitGraphInCompanion(CompanionClient_, std::nullopt, &*publicationState);
-    MarkApplied(*publicationState);
+    PublishPreparedState(*publicationState);
 }
 
 void TCompanionResource::MarkApplied(const TPublicationState& state)
@@ -549,7 +758,7 @@ void TCompanionResource::ScheduleReconfiguration(
         PreparingDynamicContext_ = dynamicContext;
         preparationEpoch = ++PreparationEpoch_;
     }
-    GetContext()->Invoker->Invoke(BIND(
+    GetBackgroundInvoker()->Invoke(BIND(
         &TCompanionResource::OnReconfigured,
         MakeWeak(this),
         preparationEpoch,
@@ -588,20 +797,23 @@ void TCompanionResource::KeepAlive()
     try {
         auto dynamicContext = GetDynamicContext();
         bool needsPreparation;
+        bool pendingDependencies;
         {
             auto guard = Guard(PublicationLock_);
             needsPreparation = PreparedPublicationState_.DynamicContext != dynamicContext;
+            pendingDependencies = PreparedPublicationState_.Dependencies != AppliedPublicationState_->Dependencies;
         }
         if (needsPreparation) {
             ScheduleReconfiguration(dynamicContext);
-            return;
+            // A slow or failed preparation must not block retrying a dependency change.
+            if (!pendingDependencies) {
+                return;
+            }
         }
         // Idempotent: no-ops when the specs are already applied, retries a
         // previously failed reconfigure and heals the resource channel process
         // after a restart even when no batches flow.
-        auto publicationState = GetPreparedPublicationState();
-        InitGraphInCompanion(CompanionClient_, std::nullopt, &publicationState);
-        MarkApplied(publicationState);
+        PublishWithCurrentDependencies(/*onlyIfChanged*/ false);
     } catch (const TCompanionResourceCommandException& ex) {
         if (ex.Status == ECompanionResourceExecuteStatus::StaleResourceIncarnation) {
             Retired_.store(true);

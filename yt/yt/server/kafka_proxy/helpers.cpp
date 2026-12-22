@@ -158,7 +158,7 @@ TErrorOr<TRecordBatch> ConvertGenericQueueRowsToRecordBatch(
     recordBatch.BaseOffset = rowset->GetStartOffset();
 
     TBlobOutput blobOutput;
-    auto writer = TYsonWriter(
+    auto writer = TBufferedYsonWriter(
         &blobOutput,
         EYsonFormat::Binary,
         EYsonType::Node,

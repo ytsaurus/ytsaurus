@@ -109,7 +109,7 @@ public:
         auto guard = TCurrentTraceContextGuard(TraceContext_);
 
         return Reader_->Read(offset, length, options)
-            .Apply(BIND([this, this_ = MakeStrong(this), tagSet = TagSet_] (const TErrorOr<TSharedRef>& result) {
+            .Apply(BIND([this, this_ = MakeStrong(this)] (const TErrorOr<TSharedRef>& result) {
                 auto statistics = Reader_->GetStatistics();
                 TNbdProfilerCounters::Get()->GetCounter(TagSet_, "/device/read_block_bytes_from_cache")
                     .Increment(statistics.DataBytesReadFromCache);

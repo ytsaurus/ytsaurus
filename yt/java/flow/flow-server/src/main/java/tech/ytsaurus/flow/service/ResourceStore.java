@@ -1,10 +1,14 @@
 package tech.ytsaurus.flow.service;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
@@ -99,17 +103,22 @@ public class ResourceStore {
             }
             Map<String, FlowResource> resources = new HashMap<>();
             List<ResourceInstance> instances = new ArrayList<>(references.size());
+            Deque<ResourceSlot> pending = new ArrayDeque<>(references.size());
             for (var reference : references) {
                 ResourceSlot slot = slots.get(reference.resourceId());
-                ReadyResource ready = slot != null ? slot.ready : null;
-                if (ready == null || !ready.matches(reference)) {
+                if (slot == null || slot.ready == null || !slot.ready.matches(reference)) {
                     return null;
                 }
+                pending.add(slot);
+                ReadyResource ready = slot.ready;
                 instances.add(ready.instance());
                 String alias = reference.alias();
                 if (alias != null || dependencies) {
                     resources.put(alias != null ? alias : reference.resourceId(), ready.instance().resource());
                 }
+            }
+            if (!isGraphReady(pending)) {
+                return null;
             }
             // Validate and allocate before retaining anything. Publication cannot change until
             // every reference has been retained, so a failed acquisition needs no rollback hooks.
@@ -117,6 +126,35 @@ public class ResourceStore {
             instances.forEach(ResourceInstance::retainLocked);
             return lease;
         }
+    }
+
+    // INIT and partial acquisitions can name just the root. Check every reachable edge,
+    // sharing the visited set only while lifecycle keeps the publications stable.
+    private boolean isGraphReady(Deque<ResourceSlot> pending) {
+        assert Thread.holdsLock(lifecycle);
+        Set<ResourceSlot> checked = new HashSet<>();
+        while (!pending.isEmpty()) {
+            ResourceSlot slot = pending.pop();
+            if (!checked.add(slot)) {
+                continue;
+            }
+            ReadyResource ready = slot.ready;
+            if (ready == null) {
+                return false;
+            }
+            var references = Objects.requireNonNull(slot.protocol.applied()).dependencies();
+            for (int i = 0; i < references.size(); ++i) {
+                var reference = references.get(i);
+                ResourceSlot dependency = slots.get(reference.resourceId());
+                // Recovery can replace an instance without changing its wire reference.
+                if (dependency == null || dependency.ready == null || !dependency.ready.matches(reference)
+                        || dependency.ready.instance() != ready.instance().dependencyAt(i)) {
+                    return false;
+                }
+                pending.push(dependency);
+            }
+        }
+        return true;
     }
 
     /**
@@ -154,7 +192,7 @@ public class ResourceStore {
                     return closedOutcome();
                 }
                 history = slot.protocol;
-                ready = slot.ready != null;
+                ready = isGraphReady(new ArrayDeque<>(List.of(slot)));
             }
             // Commands on this slot are serialized. Compare potentially large spec payloads
             // outside the registry monitor; shutdown is checked again before any state change.
@@ -223,9 +261,12 @@ public class ResourceStore {
             if (lifecycle.isClosed()) {
                 return closedOutcome();
             }
-            // Transfer publication ownership to this command. Shutdown cannot unload its instance
-            // during the hook, and new batches cannot acquire a partially reconfigured resource.
-            instance = Objects.requireNonNull(withdraw(slot), "Reconfigure requires a ready resource");
+            // Another command can replace a dependency while decideInit compares the specs.
+            // Revalidate and transfer publication ownership in one critical section.
+            instance = isGraphReady(new ArrayDeque<>(List.of(slot))) ? withdraw(slot) : null;
+        }
+        if (instance == null) {
+            return create(resourceId, slot, arg, specs);
         }
         return FailureCollector.callWithCleanup(() -> {
             log.info("Reconfiguring companion resource: (ResourceId: {}, ConfigurationGeneration: {})",

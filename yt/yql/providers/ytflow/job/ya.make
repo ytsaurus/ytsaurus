@@ -1,6 +1,4 @@
-LIBRARY()
-
-YQL_LAST_ABI_VERSION()
+YQL_LIBRARY()
 
 GENERATE_ENUM_SERIALIZATION(yql_ytflow_computation_pattern.h)
 
@@ -9,9 +7,9 @@ PEERDIR(
     library/cpp/time_provider
 
     yql/essentials/minikql
-    yql/essentials/minikql/comp_nodes/no_llvm
-    yql/essentials/minikql/computation/no_llvm
-    yql/essentials/minikql/invoke_builtins/no_llvm
+    yql/essentials/minikql/comp_nodes/llvm16
+    yql/essentials/minikql/computation/llvm16
+    yql/essentials/minikql/invoke_builtins/llvm16
     yql/essentials/public/udf
     yql/essentials/sql/pg_dummy
     yql/essentials/utils
@@ -42,6 +40,7 @@ SRCS(
     yql_ytflow_message_holder.cpp
     yql_ytflow_metrics.cpp
     yql_ytflow_node_factory.cpp
+    yql_ytflow_output_message_writer.cpp
     yql_ytflow_source_transformer.cpp
     yql_ytflow_secure_params.cpp
     yql_ytflow_stream_value.cpp

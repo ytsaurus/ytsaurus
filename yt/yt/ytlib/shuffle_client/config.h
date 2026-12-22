@@ -42,6 +42,8 @@ struct TPushShuffleConfig
     NApi::TJournalChunkWriterConfigPtr JournalWriter;
     //! Distributed chunk session pool config, e.g. max_active_sessions_per_slot (server).
     NDistributedChunkSessionClient::TDistributedChunkSessionPoolConfigPtr SessionPool;
+    //! Number of chunk host master cells to spread the chunks of the shuffle over (server).
+    int MasterCellCount;
 
     REGISTER_YSON_STRUCT(TPushShuffleConfig);
 

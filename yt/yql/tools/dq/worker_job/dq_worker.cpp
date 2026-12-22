@@ -1,40 +1,54 @@
 #include "dq_worker.h"
+
 #include "child_environment.h"
 
 #include <yt/yql/tools/dq/job_config/job_config.h>
 
-#include <yql/essentials/utils/signals/signals.h>
-#include <yql/essentials/utils/network/bind_in_range.h>
-
-#include <yt/yql/providers/dq/stats_collector/pool_stats_collector.h>
-#include <yt/yql/providers/dq/actors/yt/nodeid_assigner.h>
 #include <yt/yql/providers/dq/actors/dynamic_nameserver.h>
-#include <yt/yql/providers/dq/service/interconnect_helpers.h>
+
+#include <yt/yql/providers/dq/actors/yt/nodeid_assigner.h>
+
 #include <yt/yql/providers/dq/global_worker_manager/coordination_helper.h>
 
 #include <yt/yql/providers/dq/runtime/file_cache.h>
+#include <yt/yql/providers/dq/runtime/pipe_factory_options.h>
+#include <yt/yql/providers/dq/runtime/porto.h>
 #include <yt/yql/providers/dq/runtime/task_runner_invoker_factory.h>
-#include <contrib/ydb/library/yql/providers/dq/runtime/runtime_data.h>
-#include <contrib/ydb/library/yql/providers/dq/worker_manager/local_worker_manager.h>
 
-#include <contrib/ydb/library/yql/dq/actors/spilling/spilling_file.h>
+#include <yt/yql/providers/dq/service/interconnect_helpers.h>
 
-#include <yql/essentials/utils/log/log.h>
-#include <yql/essentials/utils/log/tls_backend.h>
-#include <yql/essentials/utils/yql_panic.h>
-#include <yql/essentials/utils/range_walker.h>
+#include <yt/yql/providers/dq/stats_collector/pool_stats_collector.h>
+
+#include <yt/yql/providers/dq/task_runner_actor/task_runner_actor.h>
 
 #include <yt/yt/core/net/address.h>
 #include <yt/yt/core/net/config.h>
 
+#include <contrib/ydb/library/yql/dq/actors/spilling/spilling_file.h>
+
+#include <contrib/ydb/library/yql/providers/dq/runtime/runtime_data.h>
+
+#include <contrib/ydb/library/yql/providers/dq/worker_manager/local_worker_manager.h>
+
 #include <library/cpp/protobuf/util/pb_io.h>
 
-#include <util/system/fs.h>
+#include <yql/essentials/utils/range_walker.h>
+#include <yql/essentials/utils/yql_panic.h>
+
+#include <yql/essentials/utils/log/log.h>
+#include <yql/essentials/utils/log/tls_backend.h>
+
+#include <yql/essentials/utils/network/bind_in_range.h>
+
+#include <yql/essentials/utils/signals/signals.h>
+
 #include <util/stream/file.h>
-#include <util/system/env.h>
-#include <util/system/shellcommand.h>
+
 #include <util/string/type.h>
+
+#include <util/system/env.h>
 #include <util/system/execpath.h>
+#include <util/system/fs.h>
 
 using namespace NYql::NDqs;
 using namespace NYql::NDq::NJobConfig;
@@ -60,33 +74,6 @@ namespace {
         ShouldContinue.SetValue();
     }
 
-    void ConfigurePorto(const NYql::NProto::TDqConfig::TYtBackend& config, const TString portoCtl) {
-        TString settings[][2] = {
-            {"enable_porto", "isolate"},
-            {"respawn", "true"}
-        };
-        int nSettings = 2;
-        {
-            TShellCommand cmd(portoCtl, {"create", "Outer"});
-            cmd.Run().Wait();
-        }
-        for (int i = 0; i < nSettings; i++) {
-            TShellCommand cmd(portoCtl, {"set", "Outer", settings[i][0], settings[i][1]});
-            cmd.Run().Wait();
-        }
-        for (const auto& attr : config.GetPortoSettings().GetSetting()) {
-            TShellCommand cmd(portoCtl, {"set", "Outer", attr.GetName(), attr.GetValue()});
-            cmd.Run().Wait();
-        }
-        {
-            TShellCommand cmd(portoCtl, {"start", "Outer"});
-            cmd.Run().Wait();
-        }
-        {
-            TShellCommand cmd(portoCtl, {"wait", "Outer"});
-            cmd.Run().Wait();
-        }
-    }
 }
 
 namespace NYql::NDq::NWorker {
@@ -164,7 +151,7 @@ namespace NYql::NDq::NWorker {
 
         ApplyTokenFromVault(coordinatorConfig, backendConfig);
 
-        TRangeWalker<int> portWalker(startPort, startPort+100);
+        TRangeWalker<int> portWalker(startPort, startPort + 100);
         auto ports = BindInRange(portWalker);
 
         auto forceIPv4 = IsTrue(GetEnv(TString("YT_SECURE_VAULT_") + NCommonJobVars::YT_FORCE_IPV4, GetEnv(NCommonJobVars::YT_FORCE_IPV4, "")));
@@ -186,36 +173,19 @@ namespace NYql::NDq::NWorker {
             forceIPv4 ? AF_INET : AF_INET6
         );
 
-        auto coordinator = CreateCoordiantionHelper(coordinatorConfig, NProto::TDqConfig::TScheduler(), "worker_node", ports[forceIPv4 ? 0 : 1].Addr.GetPort(), host, ip);
+        auto& listeningPort = ports[forceIPv4 ? 0 : 1];
+        auto coordinator = CreateCoordiantionHelper(coordinatorConfig, NProto::TDqConfig::TScheduler(), "worker_node", listeningPort.Addr.GetPort(), host, ip);
         i64 cacheSize = backendConfig.HasCacheSize()
             ? backendConfig.GetCacheSize()
             : 16000000000L;
         TIntrusivePtr<IFileCache> fileCache = new TFileCache(fileCacheDir + "/cache", cacheSize);
         NFs::SymLink(fileCacheDir, "file_cache"); // COMPAT
-        TString layerDir = fileCacheDir + "/layer";
-        if (backendConfig.GetPortoLayer().size() > 0) {
-            NFs::MakeDirectoryRecursive(layerDir + "/mnt/work");
-            for (const auto& layerPath : backendConfig.GetPortoLayer()) {
-                auto pos = layerPath.rfind('/');
-                auto archive = layerPath.substr(pos+1);
-                TShellCommand cmd("tar", {"xf", archive, "-C", layerDir});
-                cmd.Run().Wait();
-                TMaybe<int> exitCode = cmd.GetExitCode();
-                if (!exitCode.Defined() || exitCode != 0) {
-                    const TString msg = TStringBuilder() << "'tar' exited with non-zero code, stderr: " << cmd.GetError();
-                    YQL_LOG(ERROR) << msg;
-                }
-            }
-        } else {
-            NFs::MakeDirectoryRecursive("mnt/work");
-            NFs::MakeDirectoryRecursive("usr/local/bin");
-        }
 
         int capacity = backendConfig.GetWorkerCapacity()
                 ? backendConfig.GetWorkerCapacity()
                 : 1;
 
-        NYql::NTaskRunnerProxy::TPipeFactoryOptions pfOptions;
+        auto pfOptions = NDq::MakePipeFactoryOptions(backendConfig);
         pfOptions.ExecPath = GetExecPath();
         pfOptions.FileCache = fileCache;
 
@@ -252,28 +222,32 @@ namespace NYql::NDq::NWorker {
         if (auto certFile = TryGetEnv("SSL_CERT_FILE")) {
             pfOptions.Env["SSL_CERT_FILE"] = *certFile;
         }
+        const bool useLocalReads = backendConfig.GetUseLocalJobProxyForTableReads();
+        const bool useLocalWrites = backendConfig.GetUseLocalJobProxyForTableWrites();
+        pfOptions.Env["YQL_YT_USE_LOCAL_JOB_PROXY_FOR_TABLE_READS"] = useLocalReads ? "true" : "false";
+        pfOptions.Env["YQL_YT_USE_LOCAL_JOB_PROXY_FOR_TABLE_WRITES"] = useLocalWrites ? "true" : "false";
+
+        if (useLocalReads || useLocalWrites) {
+            pfOptions.Env["YQL_YT_JOB_PROXY_ADDRESS"] = backendConfig.GetProxyAddress();
+        }
+        pfOptions.LocalJobProxy = NTaskRunnerProxy::ConfigureChildLocalJobProxy(
+            &pfOptions.Env,
+            useLocalReads || useLocalWrites,
+            backendConfig.GetProxyAddress(),
+            GetEnv("YT_JOB_PROXY_SOCKET_PATH"));
         if (backendConfig.GetEnforceJobYtIsolation()) {
             pfOptions.Env["YT_ALLOW_HTTP_REQUESTS_TO_YT_FROM_JOB"] = "0";
             pfOptions.Env["YT_FORBID_REQUESTS_FROM_JOB"] = "1";
         }
-        pfOptions.EnablePorto = enablePorto;
-        pfOptions.PortoLayer = backendConfig.GetPortoLayer().size() == 0 ? "" : layerDir;
         pfOptions.MaxProcesses = capacity*1.5;
-        pfOptions.ContainerName = "Outer";
+        const auto portoCtlToWatch = NDq::PrepareTaskRunnerPorto(
+            backendConfig, fileCacheDir, &pfOptions);
 
         TResourceManagerOptions rmOptions;
         rmOptions.YtBackend = backendConfig;
         rmOptions.FileCache = fileCache;
         rmOptions.TmpDir =  fileCacheDir + "/tmp";
-
-        if (NFs::Exists(layerDir + "/usr/bin/portoctl")) {
-            TString dst = fileCache->GetDir() + "/portoctl";
-            NFs::Copy(layerDir + "/usr/bin/portoctl", dst);
-            NFs::HardLink(layerDir + "/usr/bin/portoctl", layerDir + "/usr/sbin/portoctl"); // workaround PORTO-997
-            chmod(dst.c_str(), 0755);
-            pfOptions.PortoCtlPath = dst;
-            rmOptions.DieOnFileAbsence = dst; // die on file absence
-        }
+        rmOptions.DieOnFileAbsence = portoCtlToWatch;
 
         Cerr << host + ":" + ip << Endl;
 
@@ -299,11 +273,11 @@ namespace NYql::NDq::NWorker {
 
         Cerr << "My nodeId: " << nodeId << Endl;
 
-        Cerr << "Configure porto" << Endl;
-        if (backendConfig.GetEnablePorto() == "isolate") {
-            ConfigurePorto(backendConfig, pfOptions.PortoCtlPath);
+        if (enablePorto) {
+            Cerr << "Configure porto" << Endl;
+            NDq::ConfigureTaskRunnerPorto(backendConfig, pfOptions);
+            Cerr << "Configure porto done" << Endl;
         }
-        Cerr << "Configure porto done" << Endl;
 
         auto dqSensors = GetSensorsGroupFor(NSensorComponent::kDq);
         pfOptions.Counters = dqSensors->GetSubgroup("component", "task_runner_pipe");
@@ -312,8 +286,8 @@ namespace NYql::NDq::NWorker {
         std::tie(setup, logSettings) = BuildActorSetup(
             nodeId,
             ip,
-            ports[forceIPv4 ? 0 : 1].Addr.GetPort(),
-            ports[forceIPv4 ? 0 : 1].Socket->Release(),
+            listeningPort.Addr.GetPort(),
+            listeningPort.Socket->Release(),
             {},
             dqSensors,
             [](const TIntrusivePtr<NActors::TTableNameserverSetup>& setup) {
@@ -322,7 +296,7 @@ namespace NYql::NDq::NWorker {
             Nothing(),
             backendConfig.GetICSettings());
 
-        auto statsCollector = CreateStatsCollector(5, *setup.Get(), dqSensors);
+        auto statsCollector = CreateStatsCollector(5, *setup, dqSensors);
 
         auto actorSystem = MakeHolder<NActors::TActorSystem>(setup, nullptr, logSettings);
 

@@ -161,21 +161,11 @@ YT_PREVENT_TLS_CACHING void TIOEngineSensors::UpdateKernelStatistics()
 ////////////////////////////////////////////////////////////////////////////////
 
 TRequestStatsGuard::TRequestStatsGuard(TIOEngineSensors::TRequestSensors sensors)
-    : TRequestStatsGuard(std::move(sensors), false)
-{ }
-
-TRequestStatsGuard::TRequestStatsGuard(TIOEngineSensors::TRequestSensors sensors, bool usingHugePages)
     : Sensors_(std::move(sensors))
-    , UsingHugePages_(usingHugePages)
 {
     Sensors_.Counter.Increment();
     Sensors_.InflightCounter.Increment();
-
-    if (UsingHugePages_) {
-        Sensors_.HugePageInflightCounter.Increment();
-    }
 }
-
 
 TRequestStatsGuard::~TRequestStatsGuard()
 {
@@ -183,11 +173,6 @@ TRequestStatsGuard::~TRequestStatsGuard()
     Sensors_.ExecTimer.Record(duration);
     Sensors_.TotalTimeCounter.Add(duration);
     Sensors_.InflightCounter.Decrement();
-
-    if (UsingHugePages_) {
-        Sensors_.HugePageTimer.Record(duration);
-        Sensors_.HugePageInflightCounter.Decrement();
-    }
 }
 
 TDuration TRequestStatsGuard::GetElapsedTime() const
@@ -455,7 +440,10 @@ TCloseResponse TIOEngineBase::DoClose(const TCloseRequest& request, EWorkloadCat
     NFS::WrapIOErrors([&] {
         NTracing::TNullTraceContextGuard nullTraceContextGuard;
         if (request.Size) {
-            request.Handle->Resize(*request.Size);
+            YT_TLOG_ERROR_IF(!request.Handle->Resize(*request.Size), "Failed to resize file on close")
+                .With("handle", *request.Handle)
+                .With("size", request.Size)
+                .With(TError::FromSystem());
         }
         if (request.Flush && StaticConfig_->EnableSync) {
             TRequestStatsGuard statsGuard(Sensors_->SyncSensors[category]);
@@ -567,6 +555,22 @@ std::vector<TSharedRef> TIOEngineBase::PrepareDirectIOWriteBuffers(
     memset(current, 0, alignedSize - size);
 
     return {std::move(writeBlob)};
+}
+
+TSharedMutableRef TIOEngineBase::AllocateWriteStagingBlob(
+    i64 size,
+    i64 directIoBlockSize)
+{
+    auto hugePageBlob = AllocateHugeBlob();
+    if (hugePageBlob &&
+        reinterpret_cast<i64>(hugePageBlob.Begin()) % directIoBlockSize == 0 &&
+        static_cast<i64>(hugePageBlob.Size()) >= directIoBlockSize)
+    {
+        return hugePageBlob;
+    }
+
+    size = AlignUp(size, directIoBlockSize);
+    return TSharedMutableRef::AllocateAligned(size, directIoBlockSize, {.InitializeStorage = false}, {});
 }
 
 TSharedMutableRef TIOEngineBase::AllocateHugeBlob()
@@ -683,14 +687,12 @@ void TIOEngineBase::InitProfilerSensors()
     Sensors_->KernelReadBytesCounter = Profiler.Counter("/kernel_read_bytes");
 
     auto makeRequestSensors = [] (TProfiler profiler, TStringBuf execTimerName) {
-        TIOEngineSensors::TRequestSensors sensors;
-        sensors.ExecTimer = profiler.Timer(execTimerName);
-        sensors.HugePageTimer = profiler.Timer("/huge_page_time");
-        sensors.TotalTimeCounter = profiler.TimeCounter("/total_time");
-        sensors.Counter = profiler.Counter("/request_count");
-        sensors.InflightCounter = TInflightCounter::Create(profiler, "/inflight_count");
-        sensors.HugePageInflightCounter = TInflightCounter::Create(profiler, "/huge_page_inflight_count");
-        return sensors;
+        return TIOEngineSensors::TRequestSensors{
+            .ExecTimer = profiler.Timer(execTimerName),
+            .TotalTimeCounter = profiler.TimeCounter("/total_time"),
+            .Counter = profiler.Counter("/request_count"),
+            .InflightCounter = TInflightCounter::Create(profiler, "/inflight_count"),
+        };
     };
 
     auto makeReadWriteSensors = [&] (TProfiler profiler) {

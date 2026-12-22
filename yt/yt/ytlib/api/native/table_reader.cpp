@@ -108,7 +108,7 @@ public:
             THROW_ERROR_EXCEPTION(NTableClient::EErrorCode::ReaderDeadlineExpired, "Reader deadline expired");
         }
 
-        if (IsAborted() || !ReadyEvent_.IsSet() || !ReadyEvent_.GetOrCrash().IsOK()) {
+        if (IsAborted() || !ReadyEvent_.IsSetOK()) {
             return CreateEmptyUnversionedRowBatch();
         }
 
@@ -118,7 +118,7 @@ public:
 
     TFuture<void> GetReadyEvent() const override
     {
-        if (!ReadyEvent_.IsSet() || !ReadyEvent_.GetOrCrash().IsOK()) {
+        if (!ReadyEvent_.IsSetOK()) {
             return ReadyEvent_;
         }
 

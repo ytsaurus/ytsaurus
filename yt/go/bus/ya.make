@@ -7,13 +7,16 @@ DEPENDS(yt/yt/core/rpc/unittests/bin)
 SRCS(
     bus.go
     client.go
+    response_stream.go
     send_options.go
+    server.go
 )
 
 GO_TEST_SRCS(
     bus_test.go
     client_test.go
     null_checksum_test.go
+    server_test.go
     test_service_test.go
 )
 
@@ -33,7 +36,8 @@ ENDIF()
 END()
 
 RECURSE(
-    example
+    example_client
+    example_server
     gotest
     tcptest
 )

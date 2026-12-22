@@ -28,7 +28,7 @@
 
 #include <library/cpp/yt/memory/atomic_intrusive_ptr.h>
 
-#include <library/cpp/yt/threading/atomic_object.h>
+#include <library/cpp/yt/system/atomic_object.h>
 
 #include <library/cpp/iterator/functools.h>
 
@@ -343,7 +343,6 @@ private:
             subConsumerPartitionSnapshot->ProcessingLag = subConsumerPartitionSnapshot->NextRowCommitTime
                 ? TInstant::Now() - *subConsumerPartitionSnapshot->NextRowCommitTime
                 : TDuration::Zero();
-            subSnapshot->ReadRate += subConsumerPartitionSnapshot->ReadRate;
 
             if (enableVerboseLogging) {
                 YT_TLOG_DEBUG("New subconsumer snapshot")
@@ -357,6 +356,11 @@ private:
                     .With("NextRowCommitTime", subConsumerPartitionSnapshot->NextRowCommitTime.value_or(TInstant()))
                     .With("ProcessingLag", subConsumerPartitionSnapshot->ProcessingLag);
             }
+        }
+
+        auto aggregationTime = TInstant::Now();
+        for (const auto& partitionSnapshot : subSnapshot->PartitionSnapshots) {
+            subSnapshot->ReadRate.Merge(partitionSnapshot->ReadRate, aggregationTime);
         }
 
         return subSnapshot;
@@ -588,7 +592,7 @@ public:
 private:
     bool Leading_;
     TAtomicConsumerTableRowConstPtr ConsumerRow_;
-    NThreading::TAtomicObject<std::optional<TReplicatedTableMappingTableRow>> ReplicatedTableMappingRow_;
+    TAtomicObject<std::optional<TReplicatedTableMappingTableRow>> ReplicatedTableMappingRow_;
     const TConsumerReference ConsumerRef_;
     const IObjectStore* ObjectStore_;
     using TQueueControllerDynamicConfigAtomicPtr = TAtomicIntrusivePtr<TQueueControllerDynamicConfig>;

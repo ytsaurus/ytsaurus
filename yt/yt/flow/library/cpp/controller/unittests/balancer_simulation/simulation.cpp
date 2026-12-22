@@ -10,6 +10,8 @@
 
 namespace NYT::NFlow::NBalancer::NTesting {
 
+using NYT::ToProto;
+
 ////////////////////////////////////////////////////////////////////////////////
 
 static const NLogging::TLogger Logger("BalancerSimulation");
@@ -148,6 +150,9 @@ void TSimulation::Build()
 {
     BalancerSpec_ = MakeBalancerSpec(Scenario_.PlanningHorizonSeconds, Scenario_.ZeroQueueLatencySeconds);
     BalancerSpec_->RebalanceTargetDeviation = Scenario_.RebalanceTargetDeviation;
+    if (Scenario_.PreloadingTimeout) {
+        BalancerSpec_->PreloadingTimeout = *Scenario_.PreloadingTimeout;
+    }
 
     auto pipelineSpec = FlowView_->CurrentSpec->GetValue();
     for (int c = 0; c < Scenario_.ComputationCount; ++c) {
@@ -298,10 +303,10 @@ void TSimulation::Publish()
         used[GetOrCrash(WorkerIndex_, partition.Worker)][partition.Computation] = true;
         auto status = New<TPartitionJobStatus>();
         status->CurrentJobStatus = New<TJobStatus>();
-        status->CurrentJobStatus->StartTime = partition.StartTime;
+        status->CurrentJobStatus->set_start_time(partition.StartTime.MicroSeconds());
         auto inputMetrics = New<TNodeInputMetrics>();
         inputMetrics->Global.MessagesPerSecond = partition.MeasuredRps;
-        status->CurrentJobStatus->InputMetrics = inputMetrics;
+        ToProto(status->CurrentJobStatus->mutable_input_metrics(), *inputMetrics);
         feedback->PartitionJobStatuses[partition.Id] = status;
     }
 
@@ -310,6 +315,9 @@ void TSimulation::Publish()
         auto status = New<TWorkerStatus>();
         for (const auto& resourceId : worker.Preloaded) {
             status->PreloadedResourceStates[resourceId] = EPreloadedResourceState::Preloaded;
+        }
+        for (const auto& [resourceId, _] : worker.PreloadCompletesAtStep) {
+            status->PreloadedResourceStates[resourceId] = EPreloadedResourceState::Preloading;
         }
         for (int c = 0; c < Scenario_.ComputationCount; ++c) {
             auto& q = worker.Queues[c];
@@ -334,10 +342,10 @@ TWorkerResourceStatusPtr TSimulation::CollectResourceStatus(const TQueueStats& q
     status->QueueSize10m = q.Size.Average()[TenMinuteWindow];
     status->QueueGrowthRate30s = q.Size.GrowthRate()[ThirtySecondWindow];
     status->QueueGrowthRate10m = q.Size.GrowthRate()[TenMinuteWindow];
-    status->QueuePushRate30s = q.Push.GetRate(ThirtySecondWindow, now);
-    status->QueuePushRate10m = q.Push.GetRate(TenMinuteWindow, now);
-    status->QueueFetchRate30s = q.Fetch.GetRate(ThirtySecondWindow, now);
-    status->QueueFetchRate10m = q.Fetch.GetRate(TenMinuteWindow, now);
+    status->QueuePushRate30s = q.Push.GetDecayedRate(ThirtySecondWindow, now);
+    status->QueuePushRate10m = q.Push.GetDecayedRate(TenMinuteWindow, now);
+    status->QueueFetchRate30s = q.Fetch.GetDecayedRate(ThirtySecondWindow, now);
+    status->QueueFetchRate10m = q.Fetch.GetDecayedRate(TenMinuteWindow, now);
     return status;
 }
 
@@ -453,7 +461,7 @@ void TSimulation::Apply(const TRebalanceResult& result)
         auto& worker = Workers_[GetOrCrash(WorkerIndex_, action.WorkerAddress)];
         PreloadEvents_.push_back(TPreloadEvent{Step_, action.WorkerAddress, Format("%v", action.ResourceId), action.Type == ERebalanceActionType::Add});
         if (action.Type == ERebalanceActionType::Add) {
-            SetPreloadIssued(FlowView_, action.WorkerAddress, action.ResourceId);
+            SetPreloadIssued(FlowView_, action.WorkerAddress, action.ResourceId, Now());
             if (!worker.Preloaded.contains(action.ResourceId) && !worker.PreloadCompletesAtStep.contains(action.ResourceId)) {
                 worker.PreloadCompletesAtStep[action.ResourceId] = Step_ + Scenario_.PreloadDelaySteps;
             }

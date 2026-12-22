@@ -155,6 +155,34 @@ TEST(TYsonSerializeTest, YsonTableSchema)
     EXPECT_EQ(*schema, *expectedSchema);
 }
 
+TEST(TYsonSerializeTest, CollectionFields)
+{
+    auto schema = New<TTableSchema>(std::vector{
+        TColumnSchema("int_map", EValueType::Any),
+        TColumnSchema("string_list", EValueType::Any),
+    });
+
+    for (int count : {0, 1, 64, 1024}) {
+        SCOPED_TRACE(count);
+        auto value = New<TTestSchemaYsonStruct>();
+        for (int index = 0; index < count; ++index) {
+            auto key = std::to_string(index);
+            value->IntMap.emplace(key, index);
+            value->StringList.push_back(key + std::string(32, 'x'));
+        }
+
+        auto row = Serialize(value, schema);
+        ASSERT_EQ(row.GetCount(), 2);
+        EXPECT_EQ(
+            (ConvertTo<std::unordered_map<std::string, int>>(FromUnversionedValue<TYsonString>(row[0]))),
+            value->IntMap);
+        EXPECT_EQ(
+            ConvertTo<std::vector<std::string>>(FromUnversionedValue<TYsonString>(row[1])),
+            value->StringList);
+        EXPECT_EQ(*Deserialize<TTestSchemaYsonStruct>(row, schema), *value);
+    }
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 struct TTestSerializeYsonSub
@@ -348,6 +376,34 @@ struct TTestYsonStructWithProto
 };
 
 using TTestYsonStructWithProtoPtr = TIntrusivePtr<TTestYsonStructWithProto>;
+
+TEST(TYsonSerializeTest, ProtoMapInputToStringOutput)
+{
+    // clang-format off
+    auto input = BuildYsonNodeFluently()
+        .BeginMap()
+            .Item("string_proto").BeginMap()
+                .Item("Int32").Value(234)
+                .Item("String").Value("abcdef")
+            .EndMap()
+        .EndMap();
+    // clang-format on
+    auto message = New<TTestYsonStructWithProto>();
+    message->Load(input);
+
+    auto schema = GetYsonSchema(message);
+    const auto row = Serialize(message, schema);
+    EXPECT_EQ(schema->Columns()[0].GetWireType(), EValueType::String);
+    EXPECT_EQ(row[0].Type, EValueType::String);
+
+    NProto::TTestMessage proto;
+    const auto payload = FromUnversionedValue<TStringBuf>(row[0]);
+    ASSERT_TRUE(proto.ParseFromArray(payload.data(), payload.size()));
+    EXPECT_EQ(proto.int32(), 234);
+    EXPECT_EQ(proto.string(), "abcdef");
+    auto restored = Deserialize<TTestYsonStructWithProto>(row, schema);
+    EXPECT_TRUE(MessageDifferencer::Equals(restored->StringProto, proto));
+}
 
 TEST(TYsonSerializeTest, ProtoSerialize)
 {

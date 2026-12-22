@@ -40,7 +40,7 @@
 
 #include <library/cpp/yt/memory/atomic_intrusive_ptr.h>
 
-#include <library/cpp/yt/threading/atomic_object.h>
+#include <library/cpp/yt/system/atomic_object.h>
 
 #include <library/cpp/iterator/functools.h>
 
@@ -226,8 +226,8 @@ private:
 
         for (int index = 0; index < std::ssize(tabletInfos); ++index) {
             const auto& partitionSnapshot = partitionSnapshots[tabletIndexes[index]];
-            auto previousPartitionSnapshot = (index < std::ssize(PreviousQueueSnapshot_->PartitionSnapshots))
-                ? PreviousQueueSnapshot_->PartitionSnapshots[index]
+            auto previousPartitionSnapshot = (tabletIndexes[index] < std::ssize(PreviousQueueSnapshot_->PartitionSnapshots))
+                ? PreviousQueueSnapshot_->PartitionSnapshots[tabletIndexes[index]]
                 : nullptr;
             const auto& tabletInfo = tabletInfos[index];
             partitionSnapshot->UpperRowIndex = tabletInfo.TotalRowCount;
@@ -256,9 +256,10 @@ private:
             CollectCumulativeDataWeights();
         }
 
+        auto aggregationTime = TInstant::Now();
         for (int index = 0; index < std::ssize(tabletInfos); ++index) {
             const auto& partitionSnapshot = partitionSnapshots[tabletIndexes[index]];
-            QueueSnapshot_->WriteRate += partitionSnapshot->WriteRate;
+            QueueSnapshot_->WriteRate.Merge(partitionSnapshot->WriteRate, aggregationTime);
         }
 
         QueueSnapshot_->Registrations = Registrations_;
@@ -485,8 +486,8 @@ public:
 
 private:
     bool Leading_;
-    NThreading::TAtomicObject<TQueueTableRow> QueueRow_;
-    NThreading::TAtomicObject<std::optional<TReplicatedTableMappingTableRow>> ReplicatedTableMappingRow_;
+    TAtomicObject<TQueueTableRow> QueueRow_;
+    TAtomicObject<std::optional<TReplicatedTableMappingTableRow>> ReplicatedTableMappingRow_;
     const TTablePath QueuePath_;
     const IObjectStore* ObjectStore_;
 

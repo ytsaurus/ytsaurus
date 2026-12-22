@@ -13,6 +13,7 @@
 #include "sequoia_tree_visitor.h"
 
 #include <yt/yt/server/lib/security_server/access_log.h>
+#include <yt/yt/server/lib/security_server/access_log_helpers.h>
 
 #include <yt/yt/server/lib/misc/interned_attributes.h>
 
@@ -108,6 +109,12 @@ constinit const auto Logger = CypressProxyLogger;
 bool IsAccessLogEnabled(IBootstrap* bootstrap)
 {
     return bootstrap->GetDynamicConfigManager()->GetConfig()->EnableAccessLog;
+}
+
+bool IsRecursiveCopyAccessLogEnabled(IBootstrap* bootstrap)
+{
+    const auto& config = bootstrap->GetDynamicConfigManager()->GetConfig();
+    return config->EnableAccessLog && config->EnableRecursiveCopyAccessLog;
 }
 
 #define YT_LOG_ACCESS(context, id, path, ...) \
@@ -256,9 +263,6 @@ protected:
     DECLARE_YPATH_SERVICE_METHOD(NCypressClient::NProto, CalculateInheritedAttributes);
     DECLARE_YPATH_SERVICE_METHOD(NCypressClient::NProto, AssembleTreeCopy);
 
-    // COMPAT(h0pless): IntroduceNewPipelineForCrossCellCopy.
-    DECLARE_YPATH_SERVICE_METHOD(NCypressClient::NProto, BeginCopy);
-
     void BeforeInvoke(const ISequoiaServiceContextPtr& context) override
     {
         AccessTrackingOptions_ = {
@@ -313,8 +317,6 @@ protected:
             DISPATCH_YPATH_SERVICE_METHOD(UpdateStatistics);
             DISPATCH_YPATH_SERVICE_METHOD(Seal);
             DISPATCH_YPATH_SERVICE_METHOD(Truncate);
-
-            DISPATCH_YPATH_SERVICE_METHOD(BeginCopy);
 
             return false;
         };
@@ -396,21 +398,30 @@ protected:
     }
 
     void ValidateCopyFromSourcePermissions(
-        TNodeAncestry sourceAncestry,
+        const TSequoiaResolveResult& sourceResolveResult,
         const TSequoiaSession::TSubtree& sourceSubtree,
         ENodeCloneMode mode)
     {
+        THROW_ERROR_EXCEPTION_IF(sourceResolveResult.IsSnapshot() && mode == ENodeCloneMode::Move,
+            "Move operation cannot be performed for a snapshot branch with ID %v",
+            MakeVersionedNodeId(sourceResolveResult.Id));
+
+        // TODO(danilalexeev): YT-25988. Maintain effective ACL for unreachable nodes.
+        if (sourceResolveResult.IsSnapshot() && std::ssize(sourceResolveResult.NodeAncestry) == 1) {
+            return;
+        }
+
         ValidatePermissionForSubtree(
-            sourceAncestry,
+            sourceResolveResult.NodeAncestry,
             sourceSubtree,
             EPermission::FullRead);
         if (mode == ENodeCloneMode::Move) {
             ValidatePermissionForSubtree(
-                sourceAncestry,
+                sourceResolveResult.NodeAncestry,
                 sourceSubtree,
                 EPermission::Remove);
             ValidatePermissionForParent(
-                sourceAncestry,
+                sourceResolveResult.NodeAncestry,
                 EPermission::Write | EPermission::ModifyChildren);
         }
     }
@@ -759,6 +770,12 @@ protected:
         context->AnnotateRequest()
             .With("Recursive", recursive)
             .With("Force", force);
+
+        if (IsSnapshot()) {
+            THROW_ERROR_EXCEPTION("Cannot remove snapshot-locked node %v", Id_)
+                .With("node_id", Id_)
+                .With("cypress_transaction_id", SequoiaSession_->GetCurrentCypressTransactionId());
+        }
 
         ValidatePermissionForParent(
             ResolveResult_.NodeAncestry,
@@ -1504,7 +1521,8 @@ DEFINE_YPATH_SERVICE_METHOD(TNodeProxy, Copy)
         THROW_ERROR_EXCEPTION("Scion cannot be cloned");
     }
 
-    // NB: Rewriting in case there were links in the original source path.
+    // Rewriting in case there were links in the original source path.
+    // NB: Snapshot locks should be resolved by id, not by their path.
     const auto& sourceRootPath = resolvedSource->Path;
     ValidateEmptyUnresolvedSuffix(
         resolvedSource->UnresolvedSuffix,
@@ -1559,7 +1577,37 @@ DEFINE_YPATH_SERVICE_METHOD(TNodeProxy, Copy)
 
     ValidateAddChildPermissions(replace, options.PreserveAcl);
 
-    auto nodesToCopy = SequoiaSession_->FetchSubtree(sourceRootPath);
+    TSequoiaSession::TSubtree nodesToCopy;
+    if (IsSequoiaCompositeNodeType(TypeFromId(resolvedSource->Id))) {
+        nodesToCopy = SequoiaSession_->FetchSubtree(sourceRootPath);
+
+        // NB: Composite node snapshots do not prolong the life of their children and
+        // this can lead to many weird interactions.
+        // TODO(h0pless): prohibit this.
+        if (resolvedSource->IsSnapshot()) {
+            if (nodesToCopy.Nodes.empty()) {
+                YT_TLOG_ALERT("Snapshot-locked composite node resolved to a missing node during copy")
+                    .With("RequestedNodeId", resolvedSource->Id)
+                    .With("ResolvedPath", resolvedSource->Path)
+                    .With("OriginalPath", originalSourcePath);
+            } else if (resolvedSource->Id != nodesToCopy.Nodes[0].Id) {
+                YT_TLOG_ALERT("Snapshot-locked composite node resolved to a different node during copy")
+                    .With("RequestedNodeId", resolvedSource->Id)
+                    .With("ResolvedNodeId", nodesToCopy.Nodes[0].Id)
+                    .With("ResolvedPath", resolvedSource->Path)
+                    .With("OriginalPath", originalSourcePath)
+                    .With("IsResolvedNodeEmpty", nodesToCopy.Nodes.size() == 1);
+            } else {
+                YT_TLOG_ALERT("Copying a snapshot of a Sequoia composite node")
+                    .With("NodeId", resolvedSource->Id)
+                    .With("ResolvedPath", resolvedSource->Path)
+                    .With("OriginalPath", originalSourcePath)
+                    .With("IsEmpty", nodesToCopy.Nodes.size() == 1);
+            }
+        }
+    } else {
+        nodesToCopy.Nodes = {TCypressNodeDescriptor{.Id = resolvedSource->Id, .Path = resolvedSource->Path}};
+    }
 
     auto nodeAncestry = GetNodeAncestry(replace);
     auto sourceInheritableAttributes = SequoiaSession_->FetchInheritableAttributes(
@@ -1578,18 +1626,17 @@ DEFINE_YPATH_SERVICE_METHOD(TNodeProxy, Copy)
         &removedNodes);
 
     ValidateCopyFromSourcePermissions(
-        resolvedSource->NodeAncestry,
+        *resolvedSource,
         nodesToCopy,
         options.Mode);
 
-    // Select returns sorted entries and destination subtree cannot include source subtree.
-    // Thus to check that subtrees don't overlap it's enough to check source root with
-    // first and last elements of the destination subtree.
-    if (options.Mode == ENodeCloneMode::Move &&
-        (removedNodes.empty() ||
-         sourceRootPath < removedNodes.front().Path ||
-         removedNodes.back().Path < sourceRootPath))
-    {
+    // The removed subtree's root comes first in mangled-path order.
+    // Check containment explicitly since real-path order differs.
+    const bool sourceRemovedWithDestination =
+        !removedNodes.empty() &&
+        (sourceRootPath == removedNodes.front().Path ||
+         IsAncestorPath(removedNodes.front().Path, sourceRootPath));
+    if (options.Mode == ENodeCloneMode::Move && !sourceRemovedWithDestination) {
         auto sourceParentId = resolvedSource->ParentId;
         // Since source is not a scion (because they cannot be copied) it has at
         // least one ancestor in Sequoia.
@@ -1602,6 +1649,9 @@ DEFINE_YPATH_SERVICE_METHOD(TNodeProxy, Copy)
     }
 
     auto destinationRootPath = JoinNestedNodesToPath(Path_, destinationSuffixDirectoryTokens);
+    auto logSubtree = IsRecursiveCopyAccessLogEnabled(Bootstrap_) &&
+        !GetSuppressAccessLogging(context->RequestHeader());
+    std::vector<TNodeId> clonedNodeIds;
     auto destinationId = SequoiaSession_->CopySubtree(
         nodesToCopy,
         sourceInheritableAttributes,
@@ -1609,7 +1659,8 @@ DEFINE_YPATH_SERVICE_METHOD(TNodeProxy, Copy)
         destinationParentId,
         destinationInheritedAttributes.Get(),
         ResolvedPrerequisiteRevisions_,
-        options);
+        options,
+        logSubtree ? &clonedNodeIds : nullptr);
 
     ToProto(response->mutable_node_id(), destinationId);
 
@@ -1625,6 +1676,34 @@ DEFINE_YPATH_SERVICE_METHOD(TNodeProxy, Copy)
         {{"destination_id", ToString(destinationId)},
          {"destination_path", Path_.Underlying()}},
         options.Mode == ENodeCloneMode::Move ? "Move" : "Copy");
+
+    if (logSubtree) {
+        if (nodesToCopy.Nodes.size() != clonedNodeIds.size()) {
+            YT_TLOG_ALERT("Mismatched node counts while logging recursive copy")
+                .With("SourceNodeCount", nodesToCopy.Nodes.size())
+                .With("ClonedNodeCount", clonedNodeIds.size());
+        } else {
+            auto sourceRootPathLength = sourceRootPath.Underlying().size();
+            for (int i = 1; i < std::ssize(nodesToCopy.Nodes); ++i) {
+                const auto& sourceNode = nodesToCopy.Nodes[i];
+                if (!IsAccessLoggedType(TypeFromId(sourceNode.Id))) {
+                    continue;
+                }
+
+                auto relativePath = TYPathBuf(sourceNode.Path.Underlying()).SubStr(sourceRootPathLength);
+                YT_LOG_ACCESS(
+                    context,
+                    sourceNode.Id,
+                    sourceRootPath.Underlying(),
+                    {
+                        {"destination_id", ToString(clonedNodeIds[i])},
+                        {"destination_path", Path_.Underlying()},
+                    },
+                    options.Mode == ENodeCloneMode::Move ? "Move" : "Copy",
+                    relativePath);
+            }
+        }
+    }
 }
 
 DEFINE_YPATH_SERVICE_METHOD(TNodeProxy, Unlock)
@@ -1839,14 +1918,14 @@ DEFINE_YPATH_SERVICE_METHOD(TNodeProxy, LockCopyDestination)
 
     const auto& accountIdAttribute = EInternedAttributeKey::AccountId.Unintern();
 
-    auto asyncAccoundId = SequoiaSession_->FetchSingleObjectAttributes(
+    auto asyncAccountId = SequoiaSession_->FetchSingleObjectAttributes(
         parentNodeId,
         TAttributeFilter({accountIdAttribute}))
         .Apply(BIND([&] (const IConstAttributeDictionaryPtr& attributes) {
             return attributes->Get<TAccountId>(accountIdAttribute);
         }));
 
-    auto accountId = WaitFor(asyncAccoundId)
+    auto accountId = WaitFor(asyncAccountId)
         .ValueOrThrow();
 
     // TODO(h0pless): Maybe create all nodes all the way up to PARENT node? See LockCopyDestination in master.
@@ -1888,7 +1967,7 @@ DEFINE_YPATH_SERVICE_METHOD(TNodeProxy, LockCopySource)
     }
 
     ValidateCopyFromSourcePermissions(
-        ResolveResult_.NodeAncestry,
+        ResolveResult_,
         nodesToCopy,
         mode);
 
@@ -1939,6 +2018,27 @@ DEFINE_YPATH_SERVICE_METHOD(TNodeProxy, LockCopySource)
         .With("NodeCount", response->node_id_to_children_size());
 
     FinishSequoiaSessionAndReply(context, CellIdFromObjectId(Id_), /*commitSession*/ true);
+
+    if (IsRecursiveCopyAccessLogEnabled(Bootstrap_) &&
+        !GetSuppressAccessLogging(context->RequestHeader()))
+    {
+        auto rootPathLength = Path_.Underlying().size();
+        for (int i = 1; i < std::ssize(nodesToCopy.Nodes); ++i) {
+            const auto& node = nodesToCopy.Nodes[i];
+            if (!IsAccessLoggedType(TypeFromId(node.Id))) {
+                continue;
+            }
+
+            auto relativePath = TYPathBuf(node.Path.Underlying()).SubStr(rootPathLength);
+            YT_LOG_ACCESS(
+                context,
+                node.Id,
+                Path_.Underlying(),
+                /*additionalAttributes*/ {},
+                /*methodOverride*/ std::nullopt,
+                relativePath);
+        }
+    }
 }
 
 DEFINE_YPATH_SERVICE_METHOD(TNodeProxy, CalculateInheritedAttributes)
@@ -2098,16 +2198,35 @@ DEFINE_YPATH_SERVICE_METHOD(TNodeProxy, AssembleTreeCopy)
         context,
         rootNodeId,
         destinationRootPath.Underlying());
-}
 
-DEFINE_YPATH_SERVICE_METHOD(TNodeProxy, BeginCopy)
-{
-    context->AnnotateRequest()
-        .With("Mode", FromProto<ENodeCloneMode>(request->mode()));
+    if (IsRecursiveCopyAccessLogEnabled(Bootstrap_) &&
+        !GetSuppressAccessLogging(context->RequestHeader()))
+    {
+        VisitSubtreeWithRelativePaths(
+            rootNodeId,
+            [&] (TNodeId nodeId) {
+                const auto& childDescriptors = GetOrCrash(nodeIdToChildren, nodeId);
+                std::vector<std::pair<std::string, TNodeId>> children;
+                children.reserve(childDescriptors.size());
+                for (const auto& child : childDescriptors) {
+                    children.emplace_back(child.ChildKey, child.ChildId);
+                }
+                return children;
+            },
+            [&] (TNodeId nodeId, TYPathBuf relativePath) {
+                if (!IsAccessLoggedType(TypeFromId(nodeId))) {
+                    return;
+                }
 
-    THROW_ERROR_EXCEPTION(
-        NObjectClient::EErrorCode::BeginCopyDeprecated,
-        "BeginCopy verb is deprecated");
+                YT_LOG_ACCESS(
+                    context,
+                    nodeId,
+                    destinationRootPath.Underlying(),
+                    /*additionalAttributes*/ {},
+                    /*methodOverride*/ std::nullopt,
+                    relativePath);
+            });
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

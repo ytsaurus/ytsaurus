@@ -14,6 +14,8 @@
 #include <yt/yt/core/actions/public.h>
 #include <yt/yt/core/actions/signal.h>
 
+#include <library/cpp/yt/containers/non_empty.h>
+
 #include <optional>
 #include <variant>
 
@@ -121,6 +123,7 @@ IDistributedChunkSessionPoolPtr CreateDistributedChunkSessionPool(
     TDistributedChunkSessionPoolConfigPtr config,
     TDistributedChunkSessionControllerConfigPtr controllerConfig,
     NObjectClient::TTransactionId transactionId,
+    TNonEmpty<NObjectClient::TCellTagList> cellTags,
     int slotCount,
     NApi::TJournalChunkWriterOptionsPtr writerOptions,
     NApi::TJournalChunkWriterConfigPtr writerConfig,

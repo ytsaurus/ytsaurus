@@ -2,7 +2,7 @@ GO_LIBRARY()
 
 LICENSE(Apache-2.0)
 
-VERSION(v2.6.0)
+VERSION(v2.8.1)
 
 SRCS(
     charset_backcompat_deny.go

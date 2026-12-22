@@ -30,6 +30,10 @@ message TWatchLogOption
     // and allow aggregated attributes in selectors.
     // Otherwise, any store to an aggregated attribute is reported as a possible change.
     optional bool enable_aggregated_attribute_changes = 11;
+
+    // Store creation, removal, and finalization events, without update events.
+    // Selectors and required/excluded tags are not supported in this mode.
+    optional bool lifecycle_only = 12;
 }
 
 message THistoryAttribute
@@ -57,6 +61,8 @@ message THistoryTimeIndex
     optional EIndexMode mode = 6;
     // Included attributes are part of the index and can be used as selectors of select history query.
     repeated string included_attributes = 7;
+    // Hash column expression; mutually exclusive with hash_modulo.
+    optional string hash_expression = 8;
 }
 
 enum EMigrationState
@@ -173,6 +179,7 @@ message TAttributeSensor
     optional string path = 1;
     optional EAttributeSensorPolicy policy = 2;
     optional bool per_user = 3;
+    optional bool include_removed = 4;
 }
 
 message TAccessControlEntry
@@ -218,9 +225,8 @@ message TLocalAttributeMigration
 
 // Declares a satellite table keyed by the object, an attribute id and a map key.
 // The order of |attributes| is significant: an attribute's zero-based position is its persisted
-// attribute id. Reordering or removing attributes is a breaking on-disk change. Appending is safe
-// only while the appended attribute's value type matches the table's: a differing type collapses
-// the shared |value| column to "any" and orphans the rows written with the typed encoding.
+// attribute id. Reordering or removing attributes is a breaking on-disk change; deprecate them instead.
+// All attributes must share the map key type and, unless |merge_types| is set, the value type.
 message TSatelliteTable
 {
     message TSatelliteAttribute
@@ -235,10 +241,20 @@ message TSatelliteTable
     optional string name = 1;
     // Ordered list of attribute paths stored in this table. Position induces the attribute id.
     repeated TSatelliteAttribute attributes = 2;
+    // Data group of the |value| column. Key columns always use the default group.
     optional string values_data_group = 3;
-
-    // Instructs a satellite table to allow heterogeneous attributes even for attributes, now having a common type.
+    // Stores values in an "any" column, so attributes of different value types may share the table.
+    // Set it upfront if such an attribute may be appended later.
     optional bool merge_types = 4;
+
+    // Defaults to CRP_REMOVE. Only CRP_REMOVE, CRP_AWAIT_FOREIGN and CRP_FORBID are allowed.
+    // CRP_AWAIT_FOREIGN leaves a non-empty table in place under the `_orm_satellites` finalizer,
+    // which completes once the maps are drained with ordinary removals.
+    optional ECascadingRemovalPolicy removal_policy = 5;
+
+    // Aggregate function of the |value| column; incompatible with |merge_types|.
+    // Description: https://yt.yandex-team.ru/docs/user-guide/dynamic-tables/sorted-dynamic-tables#aggr_columns
+    optional string values_aggregate = 6;
 }
 
 // Next field number 62.
@@ -415,6 +431,8 @@ message TIndexOption
     // Drop the index entry when the owner enters finalizing state
     // (meta.finalization_time set) rather than at full removal.
     optional bool exclude_finalizing_objects = 13;
+    // Scalar attribute paths copied into value columns of this ORM-managed index.
+    repeated string included_attributes = 14;
 }
 
 enum EHistoryCommitTime
@@ -495,6 +513,14 @@ message TLockGroup
     optional int32 number = 2;
 }
 
+message TMultiConsumerOptions
+{
+    optional bool hash_column = 1 [default = true];
+
+    // Computed uint64 expression used when hash_column is enabled.
+    optional string hash_expression = 2 [default = "farm_hash(queue_consumer_name, queue_cluster, queue_path)"];
+}
+
 message TColumnsOptions
 {
     // Used as the field number offsets for the revision fields.
@@ -521,6 +547,8 @@ message TEditionFlagOptions
     optional bool initial_value = 3 [default = false];
     // Human-readable summary for self-describing code and automated reports/nudges.
     optional string description = 4;
+    // Export the resolved flag value through the generated C++ codegen feature interface.
+    optional bool expose_to_cpp = 5 [default = false];
 }
 
 // Options for options! Set a |project_flag| field option on a boolean file option to require each ORM
@@ -536,7 +564,7 @@ message TProjectFlagOptions
     optional string description = 2;
 }
 
-// Next field 30067.
+// Next field 30069.
 extend google.protobuf.FileOptions
 {
     repeated TObjectTypeOption object_type = 30000;
@@ -655,17 +683,10 @@ extend google.protobuf.FileOptions
     // If true, treats default value and field absence as equal.
     optional bool compare_absent_value_as_default = 30056;
 
-    // Adds the |tags| field to TAccessControlEntry. Edition flag: defaults on at edition 7+; an
-    // installation below edition 7 (or pinning it |= false|) keeps the field dropped.
-    optional bool enable_acl_entry_tags = 30066 [(edition_flag) = {
-        at_edition: 7
-        description: "Add the tags field to access control entries."
-    }];
-
     // Enables the |multi_consumer| system table and native multi-consumer support.
     // When enabled, ORM generates the |multi_consumer| table and allows
     // registering/advancing/reading queue progress via a single shared consumer table.
-    optional bool support_multi_consumer = 30061;
+    optional TMultiConsumerOptions multi_consumer = 30068;
 
     // Defaults applied by codegen to counter fields of counting references. Each is overridable per
     // field (|field_lock_group| / |field_data_group| / |is_multiple_referenceable|). If unset, codegen
@@ -673,6 +694,9 @@ extend google.protobuf.FileOptions
     optional string counter_field_lock_group = 30063;
     optional string counter_field_data_group = 30064;
     optional bool counter_is_multiple_referenceable = 30065;
+
+    // Generates the |leader_election_lock| system table used by the chaos election backend.
+    optional bool enable_chaos_election = 30067;
 }
 
 enum EGenerationPolicy
@@ -704,6 +728,13 @@ enum EGenerationPolicy
     // The field value will be assigned by user defined policy plugin.
     // A check will be made that policy plugin is provided.
     GP_CUSTOM = 6;
+
+    // Generates unique, nonmonotonic, noncontiguous uint64 IDs locally on the master.
+    // Can issue millions of IDs in a short burst without per-ID load on the YT cluster.
+    // IDs do not overlap with the YT timestamp range, allowing migration
+    // from timestamp-based IDs without collisions.
+    // Requires configuring tag allocation among masters.
+    GP_SNOWFLAKE = 7;
 }
 
 enum EUpdatePolicy
@@ -764,6 +795,8 @@ message TReferenceOption
         optional string counter_path = 1;
         optional int32 field_number = 2;
     }
+
+    message TPluginKeyStorageOption { }
 
     message TReferenceViewOption
     {
@@ -828,6 +861,15 @@ message TReferenceOption
         DP_ALLOW = 3;
     }
 
+    // Mirrors NObjects::EValidationMode. Parent key hints remain active in all modes.
+    // Validate new links and recheck existing links when a parent key component changes.
+    enum EValidationMode
+    {
+        VM_NONE = 0;
+        VM_REPORT = 1;
+        VM_THROW = 2;
+    }
+
     enum EReferenceMode
     {
         RM_DISABLED = 0;
@@ -854,6 +896,11 @@ message TReferenceOption
     // Codegen will figure out key storage or fail. Cannot be used with the |key_storage| options.
     repeated string key_paths = 10;
 
+    // Optional scalar paths on the owner, in foreign parent key order. Already available
+    // values are used as lookup hints for every referenced object.
+    repeated string parent_key_paths = 20;
+    optional EValidationMode parent_key_validation_mode = 21;
+
     oneof key_storage
     {
         // Deprecated in favor of key_paths.
@@ -862,6 +909,7 @@ message TReferenceOption
         TProtoKeyStorageOption proto_key_storage = 4;
         TTabularKeyStorageOption tabular_key_storage = 5;
         TCountingKeyStorageOption counting_key_storage = 9;
+        TPluginKeyStorageOption plugin_key_storage = 19;
     }
 
     optional TReferenceViewOption view = 7;
@@ -891,6 +939,8 @@ message TReferencesOption
 
     message TEndpoint
     {
+        extensions 1000 to 1999;
+
         // The object type that owns this side of the reference (snake_case).
         optional string object_type = 1;
 
@@ -906,10 +956,16 @@ message TReferencesOption
         // Effectively, part of the |key_storage| oneof.
         repeated string key_paths = 11;
 
+        // Optional scalar paths on the owner, in foreign parent key order. Already available
+        // values are used as lookup hints for every referenced object.
+        repeated string parent_key_paths = 27;
+        optional TReferenceOption.EValidationMode parent_key_validation_mode = 28;
+
         oneof key_storage
         {
             TReferenceOption.TTabularKeyStorageOption tabular_key_storage = 12;
             TReferenceOption.TCountingKeyStorageOption counting_key_storage = 13;
+            TReferenceOption.TPluginKeyStorageOption plugin_key_storage = 15;
             // One-sided reference: this side is not materialized.
             bool dummy = 14;
         }
@@ -980,12 +1036,31 @@ message TJoinedColumnOption
     optional string aggregation = 5;
 }
 
-// Next field 31067.
+message TProtobufStorageRawAliasOptions
+{
+    optional string name = 1;
+    optional int32 number = 2;
+    // Standard protobuf deprecation marker for the public raw alias field.
+    optional bool deprecated = 3;
+    // Whether the alias is omitted when its parent is read; overrides the owner's opaque option.
+    // Unset: the alias inherits the owner's visibility.
+    optional bool opaque = 4;
+}
+
+enum EMessageStorageFormat
+{
+    MSF_YSON = 0;
+    MSF_PROTOBUF = 1;
+    MSF_KEEP_STORED = 2;
+}
+
+// Next field 31069.
 extend google.protobuf.FieldOptions
 {
     optional bool column = 31001;
 
-    // Create a reference to this foreign type with this field as the key.
+    // COMPAT(dgolear): ORM codegen edition 14. Review the legacy foreign_key options.
+    // Remove their declarations together with the field and database option checks in codegen.
     optional string foreign_key = 31002;
     // Generate new-style reference in codegen output.
     optional bool convert_to_new_reference = 31057;
@@ -1154,6 +1229,20 @@ extend google.protobuf.FieldOptions
     // Single-field form of |raw_protobuf|: the storage column is not visible in the client proto.
     optional bool protobuf_storage = 31066;
 
+    // Expose a bytes (or repeated bytes) alias of a protobuf_storage field; each alias element
+    // is one serialized message. The alias may have any name: it always uses the owner's column.
+    // The alias shares its owner's storage and uses the owner's write mode.
+    // Not supported in messages that are not generated, e.g. from inplace packages.
+    optional TProtobufStorageRawAliasOptions protobuf_storage_raw_alias = 31067;
+
+    // Write format for singular/repeated message columns of type Any, at codegen edition 12+.
+    // Reads accept all supported YSON/protobuf representations regardless of this option;
+    // writes use the selected format, which defaults to MSF_YSON.
+    // MSF_KEEP_STORED preserves the previous format; in this mode, new messages use YSON
+    // when creating an object or replacing a null column value.
+    // Not supported on maps or on fixed-format protobuf_storage columns.
+    optional EMessageStorageFormat message_storage_format = 31068;
+
     // Each predicate is an ORM QL expression over field's attribute.
     // Alias `value` can be used instead of spelling out full attribute path in the expression.
     // Validation is performed only for mutating API calls, not for server-side plugins.
@@ -1235,8 +1324,7 @@ extend google.protobuf.EnumOptions
     // The file into which this enum should be exported.
     optional string enum_output_filename = 33006;
 
-    // For columnar enums there is DEFINE_ENUM generated.
-    // By default enum name is chosen. This option overrides it.
+    // Overrides the C++ type name of the DEFINE_ENUM generated for a columnar enum (the enum name by default).
     // TODO(dgolear): Get rid of DEFINE_ENUM.
     optional string enum_cpp_type_name = 33008;
 }

@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import calendar
 import datetime
-from typing import Any, Union, cast
+from typing import Any, cast
 
 from bson.codec_options import DEFAULT_CODEC_OPTIONS, CodecOptions, DatetimeConversion
 from bson.errors import InvalidBSON
@@ -41,8 +41,8 @@ class DatetimeMS:
 
     __slots__ = ("_value",)
 
-    def __init__(self, value: Union[int, datetime.datetime]):
-        """Represents a BSON UTC datetime.
+    def __init__(self, value: int | datetime.datetime):
+        """Represent a BSON UTC datetime.
 
         BSON UTC datetimes are defined as an int64 of milliseconds since the
         Unix epoch. The principal use of DatetimeMS is to represent
@@ -52,8 +52,9 @@ class DatetimeMS:
 
         To decode UTC datetimes as a ``DatetimeMS``, `datetime_conversion` in
         :class:`~bson.codec_options.CodecOptions` must be set to 'datetime_ms' or
-        'datetime_auto'. See `handling out of range datetimes <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/dates-and-times/#handling-out-of-range-datetimes>`_ for
-        details.
+        'datetime_auto'. See `handling out of range datetimes
+        <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/dates-and-times/#handling-out-of-range-datetimes>`_
+        for details.
 
         :param value: An instance of :class:`datetime.datetime` to be
             represented as milliseconds since the Unix epoch, or int of
@@ -74,26 +75,26 @@ class DatetimeMS:
     def __repr__(self) -> str:
         return type(self).__name__ + "(" + str(self._value) + ")"
 
-    def __lt__(self, other: Union[DatetimeMS, int]) -> bool:
+    def __lt__(self, other: DatetimeMS | int) -> bool:
         return self._value < other
 
-    def __le__(self, other: Union[DatetimeMS, int]) -> bool:
+    def __le__(self, other: DatetimeMS | int) -> bool:
         return self._value <= other
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         if isinstance(other, DatetimeMS):
             return self._value == other._value
         return False
 
-    def __ne__(self, other: Any) -> bool:
+    def __ne__(self, other: object) -> bool:
         if isinstance(other, DatetimeMS):
             return self._value != other._value
         return True
 
-    def __gt__(self, other: Union[DatetimeMS, int]) -> bool:
+    def __gt__(self, other: DatetimeMS | int) -> bool:
         return self._value > other
 
-    def __ge__(self, other: Union[DatetimeMS, int]) -> bool:
+    def __ge__(self, other: DatetimeMS | int) -> bool:
         return self._value >= other
 
     _type_marker = 9
@@ -108,7 +109,7 @@ class DatetimeMS:
             and ``tz_info``. Defaults to
             :const:`~bson.codec_options.DEFAULT_CODEC_OPTIONS`.
         """
-        return cast(datetime.datetime, _millis_to_datetime(self._value, codec_options))
+        return cast("datetime.datetime", _millis_to_datetime(self._value, codec_options))
 
     def __int__(self) -> int:
         return self._value
@@ -146,14 +147,12 @@ def _max_datetime_ms(tz: datetime.tzinfo = utc) -> int:
     return min(_MAX_UTC_MS, _MAX_UTC_MS - offset_millis)
 
 
-def _millis_to_datetime(
-    millis: int, opts: CodecOptions[Any]
-) -> Union[datetime.datetime, DatetimeMS]:
+def _millis_to_datetime(millis: int, opts: CodecOptions[Any]) -> datetime.datetime | DatetimeMS:
     """Convert milliseconds since epoch UTC to datetime."""
-    if (
-        opts.datetime_conversion == DatetimeConversion.DATETIME
-        or opts.datetime_conversion == DatetimeConversion.DATETIME_CLAMP
-        or opts.datetime_conversion == DatetimeConversion.DATETIME_AUTO
+    if opts.datetime_conversion in (
+        DatetimeConversion.DATETIME,
+        DatetimeConversion.DATETIME_CLAMP,
+        DatetimeConversion.DATETIME_AUTO,
     ):
         tz = opts.tzinfo or utc
         if opts.datetime_conversion == DatetimeConversion.DATETIME_CLAMP:

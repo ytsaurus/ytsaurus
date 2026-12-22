@@ -40,6 +40,14 @@ DEFINE_ENUM(EAllocationState,
     ((Finished)   (4))
 );
 
+DEFINE_ENUM(ESchedulingSkipReason,
+    ((Unknown)            (0))
+    ((WaitingAllocations) (1))
+    ((Throttling)         (2))
+);
+
+DEFINE_ENUM_UNKNOWN_VALUE(ESchedulingSkipReason, Unknown);
+
 ////////////////////////////////////////////////////////////////////////////////
 
 DEFINE_ENUM(ESchedulerAlertType,
@@ -67,6 +75,7 @@ DEFINE_ENUM(ESchedulerAlertType,
     ((NodesWithInsufficientResourceLimits)          (21))
     ((OperationStuckInRemoval)                      (22))
     ((InvalidDefaultParentPool)                     (23))
+    ((StaticPoolTreeConfigMismatch)                 (24))
 );
 
 DEFINE_ENUM(EOperationAlertType,

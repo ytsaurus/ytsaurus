@@ -18,14 +18,12 @@ void TCommonOperationParameters::Register(TRegistrar registrar)
 void TCommonMapParameters::Register(TRegistrar registrar)
 {
     registrar.Parameter("lambda_file", &TThis::LambdaFile);
-    registrar.Parameter("inject_input_message_id", &TThis::InjectInputMessageId)
-        .Default(false);
 
     registrar.Parameter("source_type", &TThis::SourceType)
         .Default(ESourceType::Yt);
 }
 
-void ValidateMapSpec(const NYT::NFlow::TComputationSpec& spec)
+void ValidateMapSpec(const NYT::NFlow::TComputationSpec& spec, const NYT::NFlow::TSpecValidationContext& /*context*/)
 {
     THROW_ERROR_EXCEPTION_IF(
         spec.InputStreamIds.size() > 1 &&

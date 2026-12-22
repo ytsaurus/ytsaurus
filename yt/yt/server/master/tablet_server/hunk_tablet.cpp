@@ -2,9 +2,17 @@
 
 #include <yt/yt/server/master/chunk_server/chunk_list.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
+
 namespace NYT::NTabletServer {
 
 ////////////////////////////////////////////////////////////////////////////////
+
+void THunkTablet::RegisterMetadata(auto&& registrar)
+{
+    registrar.template BaseType<TTabletBase>();
+}
 
 std::string THunkTablet::GetLowercaseObjectName() const
 {
@@ -32,11 +40,14 @@ void THunkTablet::ValidateReshard() const
     YT_VERIFY(!GetHunkChunkList());
 
     auto* chunkList = GetChunkList();
-    if (chunkList->HunkStatistics().ChunkCount > 0) {
+    if (!chunkList->Children().empty()) {
         THROW_ERROR_EXCEPTION("Non-empty hunk tablet %v cannot participate in reshard",
             chunkList->GetId());
     }
 }
+
+PHOENIX_DEFINE_TYPE(THunkTablet);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(THunkTablet);
 
 ////////////////////////////////////////////////////////////////////////////////
 

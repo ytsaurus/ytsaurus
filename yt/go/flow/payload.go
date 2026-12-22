@@ -52,13 +52,14 @@ func NewSchema(table schema.Schema) Schema {
 		if _, ok := s.byName[column.Name]; !ok {
 			s.byName[column.Name] = i
 		}
-		valueType, ok := columnValueType(column)
+		// YT also reports the legacy type "any" for composite columns.
+		columnType := column.ComplexType
+		if columnType == nil {
+			columnType = column.Type
+		}
+		valueType, ok := complexValueType(columnType)
 		if !ok {
 			if s.err == nil {
-				columnType := any(column.ComplexType)
-				if column.Type != "" {
-					columnType = column.Type
-				}
 				s.err = xerrors.Errorf(
 					"flow: %w: column %q has type %v",
 					ErrUnsupportedSchemaType,
@@ -113,13 +114,6 @@ func (s Schema) ColumnType(id int) (wire.ValueType, bool) {
 
 func (s Schema) validate() error {
 	return s.err
-}
-
-func columnValueType(column schema.Column) (wire.ValueType, bool) {
-	if column.Type != "" {
-		return primitiveValueType(column.Type)
-	}
-	return complexValueType(column.ComplexType)
 }
 
 func complexValueType(t schema.ComplexType) (wire.ValueType, bool) {
@@ -253,6 +247,16 @@ func (p Payload) Has(column string) bool {
 	return ok && v.Type != wire.TypeNull
 }
 
+// hasValues reports whether any cell carries a non-null value.
+func (p Payload) hasValues() bool {
+	for i := range p.row {
+		if p.row[i].Type != wire.TypeNull {
+			return true
+		}
+	}
+	return false
+}
+
 // Columns returns the names of non-null cells in row order.
 func (p Payload) Columns() []string {
 	var names []string
@@ -285,6 +289,25 @@ func (p Payload) toMap() map[string]any {
 		result[name] = value
 	}
 	return result
+}
+
+// Project re-lays the payload out on target, taking the cell of every target column by
+// name. A target column the payload has no cell for is an error.
+func (p Payload) Project(target Schema) (Payload, error) {
+	b := NewPayloadBuilder(target)
+	for id := range target.Len() {
+		name, _ := target.ColumnName(id)
+		value, ok := p.Value(name)
+		if !ok {
+			return Payload{}, xerrors.Errorf("flow: %w: %q is not in the payload", ErrColumnNotFound, name)
+		}
+		cell, err := goValue(value)
+		if err != nil {
+			return Payload{}, xerrors.Errorf("flow: column %q: %w", name, err)
+		}
+		b.Set(name, cell)
+	}
+	return b.Finish()
 }
 
 // ToBuilder returns a builder prefilled with this payload's cells.

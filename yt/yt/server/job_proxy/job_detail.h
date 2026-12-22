@@ -31,6 +31,7 @@ public:
 
     void Initialize() override;
     void PopulateInputNodeDirectory() const override;
+    void PrepareExecution(const IJobProxyEnvironmentPtr& environment) override;
 
     std::vector<NChunkClient::TChunkId> DumpInputContext(NTransactionClient::TTransactionId transactionId) override;
     NApi::TGetJobStderrResponse GetStderr(const NApi::TGetJobStderrOptions& options = {}) override;
@@ -91,6 +92,7 @@ public:
     std::vector<NChunkClient::TChunkId> GetFailedChunkIds() const override;
     NChunkClient::TInterruptDescriptor GetInterruptDescriptor() const override;
 
+    i64 GetReadRowCount() const override;
     TStatistics GetStatistics() const override;
 
     virtual bool ShouldSendBoundaryKeys() const;

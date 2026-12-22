@@ -58,7 +58,9 @@ bytes [#bytes]_                          binary         both
    the microsecond field is truncated.
 .. [#dt2] all datetime.datetime instances are encoded as UTC. By default, they
    are decoded as *naive* but timezone aware datetimes are also supported.
-   See `Dates and Times <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/dates-and-times/#dates-and-times>`_ for examples.
+   See `Dates and Times
+   <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/dates-and-times/#dates-and-times>`_
+   for examples.
 .. [#dt3] To enable decoding a bson UTC datetime to a :class:`~bson.datetime_ms.DatetimeMS`
    instance see `handling out of range datetimes <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/dates-and-times/#handling-out-of-range-datetimes>`_.
 .. [#uuid] For :py:class:`uuid.UUID` encoding and decoding behavior see `<https://www.mongodb.com/docs/languages/python/pymongo-driver/current/data-formats/uuid/#universally-unique-ids--uuids->`_.
@@ -82,17 +84,14 @@ import uuid
 from codecs import utf_8_decode as _utf_8_decode
 from codecs import utf_8_encode as _utf_8_encode
 from collections import abc as _abc
-from collections.abc import Generator, Iterator, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, MutableMapping, Sequence
 from typing import (
     IO,
     TYPE_CHECKING,
     Any,
     BinaryIO,
-    Callable,
     NoReturn,
-    Optional,
     TypeVar,
-    Union,
     cast,
     overload,
 )
@@ -248,7 +247,7 @@ def get_data_and_view(data: Any) -> tuple[Any, memoryview]:
     return data, memoryview(data)
 
 
-def _raw_as_bytes(raw: Union[bytes, bytearray, memoryview]) -> bytes:
+def _raw_as_bytes(raw: bytes | bytearray | memoryview) -> bytes:
     """Convert a raw BSON buffer (bytes, bytearray, or memoryview) to bytes."""
     return raw if isinstance(raw, bytes) else bytes(raw)
 
@@ -269,8 +268,8 @@ def _raw_slice(data: Any, view: memoryview, position: int, end: int, obj_size: i
 def _raise_unknown_type(element_type: int, element_name: str) -> NoReturn:
     """Unknown type helper."""
     raise InvalidBSON(
-        f"Detected unknown BSON type {chr(element_type).encode()!r} for fieldname '{element_name}'. Are "
-        "you using the latest driver version?"
+        f"Detected unknown BSON type {chr(element_type).encode()!r} for fieldname "
+        f"'{element_name}'. Are you using the latest driver version?"
     )
 
 
@@ -391,7 +390,7 @@ def _get_array(
 
 def _get_binary(
     data: Any, _view: Any, position: int, obj_end: int, opts: CodecOptions[Any], dummy1: Any
-) -> tuple[Union[Binary, uuid.UUID], int]:
+) -> tuple[Binary | uuid.UUID, int]:
     """Decode a BSON binary to bson.binary.Binary or python UUID."""
     length, subtype = _UNPACK_LENGTH_SUBTYPE_FROM(data, position)
     position += 5
@@ -449,7 +448,7 @@ def _get_boolean(
 
 def _get_date(
     data: Any, _view: Any, position: int, dummy0: int, opts: CodecOptions[Any], dummy1: Any
-) -> tuple[Union[datetime.datetime, DatetimeMS], int]:
+) -> tuple[datetime.datetime | DatetimeMS, int]:
     """Decode a BSON datetime to python datetime.datetime."""
     return _millis_to_datetime(_UNPACK_LONG_FROM(data, position)[0], opts), position + 8
 
@@ -607,7 +606,7 @@ if _USE_C:
         result: _T,
         raw_array: bool = False,
     ) -> _T:
-        return cast(_T, _cbson._raw_to_dict(data, position, obj_end, opts, result, raw_array))
+        return cast("_T", _cbson._raw_to_dict(data, position, obj_end, opts, result, raw_array))
 
 else:
 
@@ -621,7 +620,8 @@ else:
     ) -> _T:
         data, view = get_data_and_view(data)
         return cast(
-            _T, _elements_to_dict(data, view, position, obj_end, opts, result, raw_array=raw_array)
+            "_T",
+            _elements_to_dict(data, view, position, obj_end, opts, result, raw_array=raw_array),
         )
 
 
@@ -678,8 +678,9 @@ _LIST_NAMES = tuple((str(i) + "\x00").encode("utf8") for i in range(1000))
 
 
 def gen_list_name() -> Generator[bytes, None, None]:
-    """Generate "keys" for encoded lists in the sequence
-    b"0\x00", b"1\x00", b"2\x00", ...
+    r"""Generate "keys" for encoded lists.
+
+    The keys are the sequence b"0\x00", b"1\x00", b"2\x00", ...
 
     The first 1000 keys are returned from a pre-built cache. All
     subsequent keys are generated on the fly.
@@ -691,7 +692,7 @@ def gen_list_name() -> Generator[bytes, None, None]:
         yield (str(next(counter)) + "\x00").encode("utf8")
 
 
-def _make_c_string_check(string: Union[str, bytes]) -> bytes:
+def _make_c_string_check(string: str | bytes) -> bytes:
     """Make a 'C' string, checking for embedded NUL characters."""
     if isinstance(string, bytes):
         if b"\x00" in string:
@@ -709,7 +710,7 @@ def _make_c_string_check(string: Union[str, bytes]) -> bytes:
         return _utf_8_encode(string)[0] + b"\x00"
 
 
-def _make_c_string(string: Union[str, bytes]) -> bytes:
+def _make_c_string(string: str | bytes) -> bytes:
     """Make a 'C' string."""
     if isinstance(string, bytes):
         try:
@@ -953,7 +954,6 @@ def _name_value_to_bson(
     in_fallback_call: bool = False,
 ) -> bytes:
     """Encode a single name, value pair."""
-
     was_integer_overflow = False
 
     # First see if the type is already cached. KeyError will only ever
@@ -1094,8 +1094,8 @@ def decode(data: _ReadableBuffer, codec_options: CodecOptions[_DocumentType]) ->
 
 
 def decode(
-    data: _ReadableBuffer, codec_options: Optional[CodecOptions[_DocumentType]] = None
-) -> Union[dict[str, Any], _DocumentType]:
+    data: _ReadableBuffer, codec_options: CodecOptions[_DocumentType] | None = None
+) -> dict[str, Any] | _DocumentType:
     """Decode BSON to a document.
 
     By default, returns a BSON document represented as a Python
@@ -1124,7 +1124,7 @@ def decode(
     if not isinstance(opts, CodecOptions):
         raise _CODEC_OPTIONS_TYPE_ERROR
 
-    return cast("Union[dict[str, Any], _DocumentType]", _bson_to_dict(data, opts))
+    return cast("dict[str, Any] | _DocumentType", _bson_to_dict(data, opts))
 
 
 def _decode_all(data: _ReadableBuffer, opts: CodecOptions[_DocumentType]) -> list[_DocumentType]:
@@ -1133,15 +1133,17 @@ def _decode_all(data: _ReadableBuffer, opts: CodecOptions[_DocumentType]) -> lis
     data_len = len(data)
     docs: list[_DocumentType] = []
     position = 0
-    end = data_len - 1
     use_raw = _raw_document_class(opts.document_class)
     try:
-        while position < end:
+        while position < data_len:
+            # A document is at minimum 5 bytes: the 4-byte size and the EOO.
+            if data_len - position < 5:
+                raise InvalidBSON("not enough data for a BSON document")
             obj_size = _UNPACK_INT_FROM(data, position)[0]
+            if obj_size < 5:
+                raise InvalidBSON("invalid message size")
             if data_len - position < obj_size:
-                raise InvalidBSON(
-                    f"invalid object size: expected {obj_size}, got {data_len - position}"
-                )
+                raise InvalidBSON("objsize too large")
             obj_end = position + obj_size - 1
             if data[obj_end] != 0:
                 raise InvalidBSON("bad eoo")
@@ -1175,8 +1177,8 @@ def decode_all(
 
 
 def decode_all(
-    data: _ReadableBuffer, codec_options: Optional[CodecOptions[_DocumentType]] = None
-) -> Union[list[dict[str, Any]], list[_DocumentType]]:
+    data: _ReadableBuffer, codec_options: CodecOptions[_DocumentType] | None = None
+) -> list[dict[str, Any]] | list[_DocumentType]:
     """Decode BSON data to multiple documents.
 
     `data` must be a bytes-like object implementing the buffer protocol that
@@ -1230,7 +1232,7 @@ def _decode_selective(
     return doc
 
 
-def _array_of_documents_to_buffer(data: Union[memoryview, bytes]) -> bytes:
+def _array_of_documents_to_buffer(data: memoryview | bytes) -> bytes:
     # Extract the raw bytes of each document.
     position = 0
     view = memoryview(data)
@@ -1274,10 +1276,10 @@ def _convert_raw_document_lists_to_streams(document: Any) -> None:
 def _decode_all_selective(
     data: Any, codec_options: CodecOptions[_DocumentType], fields: Any
 ) -> list[_DocumentType]:
-    """Decode BSON data to a single document while using user-provided
-    custom decoding logic.
+    """Decode BSON data to a single document with custom decoding logic.
 
-    `data` must be a string representing a valid, BSON-encoded document.
+    The decoding logic is user-provided. `data` must be a string representing
+    a valid, BSON-encoded document.
 
     :param data: BSON data
     :param codec_options: An instance of
@@ -1327,8 +1329,8 @@ def decode_iter(
 
 
 def decode_iter(
-    data: bytes, codec_options: Optional[CodecOptions[_DocumentType]] = None
-) -> Union[Iterator[dict[str, Any]], Iterator[_DocumentType]]:
+    data: bytes, codec_options: CodecOptions[_DocumentType] | None = None
+) -> Iterator[dict[str, Any]] | Iterator[_DocumentType]:
     """Decode BSON data to multiple documents as a generator.
 
     Works similarly to the decode_all function, but yields one document at a
@@ -1363,20 +1365,20 @@ def decode_iter(
 
 @overload
 def decode_file_iter(
-    file_obj: Union[BinaryIO, IO[bytes]], codec_options: None = None
+    file_obj: BinaryIO | IO[bytes], codec_options: None = None
 ) -> Iterator[dict[str, Any]]: ...
 
 
 @overload
 def decode_file_iter(
-    file_obj: Union[BinaryIO, IO[bytes]], codec_options: CodecOptions[_DocumentType]
+    file_obj: BinaryIO | IO[bytes], codec_options: CodecOptions[_DocumentType]
 ) -> Iterator[_DocumentType]: ...
 
 
 def decode_file_iter(
-    file_obj: Union[BinaryIO, IO[bytes]],
-    codec_options: Optional[CodecOptions[_DocumentType]] = None,
-) -> Union[Iterator[dict[str, Any]], Iterator[_DocumentType]]:
+    file_obj: BinaryIO | IO[bytes],
+    codec_options: CodecOptions[_DocumentType] | None = None,
+) -> Iterator[dict[str, Any]] | Iterator[_DocumentType]:
     """Decode bson data from a file to multiple documents as a generator.
 
     Works similarly to the decode_all function, but reads from the file object
@@ -1496,7 +1498,7 @@ class BSON(bytes):
 
 
 def has_c() -> bool:
-    """Is the C extension installed?"""
+    """Return True if the C extension is installed."""
     return _USE_C
 
 

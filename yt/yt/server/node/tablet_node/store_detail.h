@@ -20,7 +20,7 @@
 
 #include <yt/yt/core/logging/log.h>
 
-#include <library/cpp/yt/threading/rw_spin_lock.h>
+#include <library/cpp/yt/system/rw_spin_lock.h>
 
 namespace NYT::NTabletNode {
 
@@ -115,10 +115,11 @@ public:
         TTablet* tablet,
         IStoreContextPtr context);
 
-    i64 Lock();
-    i64 Unlock();
-
     // IStore implementation.
+    bool IsDynamic() const final;
+    IDynamicStorePtr AsDynamic() override;
+    bool IsChunk() const final;
+
     TTimestamp GetMinTimestamp() const override;
     TTimestamp GetMaxTimestamp() const override;
 
@@ -136,16 +137,12 @@ public:
     void SetFlushState(EStoreFlushState state) override;
 
     i64 GetValueCount() const override;
-    i64 GetLockCount() const override;
 
     i64 GetPoolSize() const override;
     i64 GetPoolCapacity() const override;
 
     TInstant GetLastFlushAttemptTimestamp() const override;
     void UpdateFlushAttemptTimestamp() override;
-
-    bool IsDynamic() const override;
-    IDynamicStorePtr AsDynamic() override;
 
     void SetBackupCheckpointTimestamp(TTimestamp timestamp) override;
 
@@ -165,7 +162,6 @@ protected:
 
     bool OutOfBandRotationRequested_ = false;
 
-    i64 StoreLockCount_ = 0;
     i64 StoreValueCount_ = 0;
 
     void UpdateTimestampRange(TTimestamp commitTimestamp);
@@ -223,6 +219,10 @@ public:
     void Initialize() override;
 
     // IStore implementation.
+    bool IsDynamic() const final;
+    bool IsChunk() const final;
+    IChunkStorePtr AsChunk() override;
+
     TTimestamp GetMinTimestamp() const override;
     TTimestamp GetMaxTimestamp() const override;
 
@@ -261,9 +261,6 @@ public:
 
     void UpdateCompactionAttempt() override;
     TInstant GetLastCompactionTimestamp() const override;
-
-    bool IsChunk() const override;
-    IChunkStorePtr AsChunk() override;
 
     TBackendReaders GetBackendReaders(
         std::optional<EWorkloadCategory> workloadCategory) override;
@@ -322,7 +319,7 @@ protected:
     EStoreCompactionState CompactionState_ = EStoreCompactionState::None;
     TInstant LastCompactionTimestamp_;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TReaderWriterSpinLock, WeakCachedVersionedChunkMetaEntryLock_);
+    YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, WeakCachedVersionedChunkMetaEntryLock_);
     TWeakPtr<TVersionedChunkMetaCacheEntry> WeakCachedVersionedChunkMetaEntry_;
 
     // Cached for fast retrieval from ChunkMeta_.
@@ -354,7 +351,7 @@ private:
     const IBackendChunkReadersHolderPtr BackendReadersHolder_;
 
     std::atomic<bool> CachedReadersInvalidationNeeded_ = false;
-    YT_DECLARE_SPIN_LOCK(NThreading::TReaderWriterSpinLock, SpinLock_);
+    YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, SpinLock_);
     IDynamicStorePtr BackingStore_;
 
     NChunkClient::IBlockCachePtr DoGetBlockCache();

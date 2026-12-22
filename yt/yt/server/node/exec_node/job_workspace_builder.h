@@ -29,7 +29,27 @@
 
 #include <yt/yt/core/misc/public.h>
 
+#include <library/cpp/yt/misc/enum.h>
+
 namespace NYT::NExecNode {
+
+////////////////////////////////////////////////////////////////////////////////
+
+DEFINE_ENUM(EJobWorkspaceBuildingStep,
+    (PrepareLayers)
+    (BuildSlotRootDirectory)
+    (PrepareRootVolumes)
+    (PrepareNonRootVolumes)
+    (PrepareGpuCheckVolume)
+    (BindJobRootVolume)
+    (LinkVolumes)
+    (ValidateJobRootFS)
+    (PrepareSandboxDirectories)
+    (RunSetupCommand)
+    (RunCustomPreparations)
+    (ApplyNetworkPriority)
+    (RunGpuCheckCommand)
+);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -42,14 +62,12 @@ struct TJobWorkspaceBuildingContext
     TJobPtr Job;
     std::string CommandUser;
 
-    TArtifactDownloadOptions ArtifactDownloadOptions;
+    TArtifactDownloadContext ArtifactDownloadContext;
 
     TJobFSSecretaryPtr FSSecretary;
     std::vector<NContainers::TBind> Binds;
     std::vector<TShellCommandConfigPtr> SetupCommands;
     NContainers::NCri::TCriAuthConfigPtr DockerAuth;
-    std::vector<TVolumeResultPtr> PreparedNonRootVolumes;
-    std::vector<TVolumeResultPtr> ReusedNonRootVolumes;
 
     bool NeedGpu = false;
     std::optional<TGpuCheckOptions> GpuCheckOptions;
@@ -59,11 +77,8 @@ struct TJobWorkspaceBuildingContext
 
 struct TJobWorkspaceBuildingResult
 {
-    IVolumePtr RootVolume;
-    IVolumePtr GpuCheckVolume;
     std::optional<std::string> DockerImage;
     std::optional<std::string> DockerImageId;
-    std::vector<TVolumeResultPtr> PreparedNonRootVolumes;
     std::vector<NContainers::TBind> RootBinds;
     int SetupCommandCount = 0;
 
@@ -98,23 +113,11 @@ struct TJobWorkspaceBuilderTimePoints
 
 ////////////////////////////////////////////////////////////////////////////////
 
-class TJobWorkspaceBuilder;
-
-// A step is a pointer to a workspace building method of any builder class.
-template <auto Step>
-concept CWorkspaceBuilderStep = requires
-{
-    static_cast<TFuture<void>(TJobWorkspaceBuilder::*)()>(Step);
-};
-
-////////////////////////////////////////////////////////////////////////////////
-
 class TJobWorkspaceBuilder
     : public TRefCounted
 {
 public:
     DEFINE_SIGNAL(void(EJobPhase phase), UpdateBuilderPhase);
-    DEFINE_SIGNAL(void(i64 compressedDataSize, bool cacheHit, bool isLayer), UpdateArtifactStatistics);
     DEFINE_SIGNAL(void(TJobWorkspaceBuilderTimePoints), UpdateTimePoints);
 
 public:
@@ -128,6 +131,8 @@ public:
     TJobWorkspaceBuildingResult ExtractResult();
 
 protected:
+    using EStep = EJobWorkspaceBuildingStep;
+
     DECLARE_THREAD_AFFINITY_SLOT(JobThread);
 
     const IInvokerPtr Invoker_;
@@ -141,11 +146,13 @@ protected:
 
     const NLogging::TLogger& Logger;
 
+    IVolumePtr GetJobRootVolume() const;
+
     TFuture<void> DoBuildSlotRootDirectory();
 
     virtual TFuture<void> DoPrepareLayers() = 0;
 
-    virtual TFuture<void> DoPrepareRootVolume() = 0;
+    virtual TFuture<void> DoPrepareRootVolumes() = 0;
 
     virtual TFuture<void> DoPrepareNonRootVolumes() = 0;
 
@@ -153,11 +160,11 @@ protected:
     // the check volume. Other builders never run this step.
     virtual TFuture<void> DoPrepareGpuCheckVolume();
 
-    virtual TFuture<void> DoBindRootVolume() = 0;
+    virtual TFuture<void> DoBindJobRootVolume() = 0;
 
     virtual TFuture<void> DoLinkVolumes() = 0;
 
-    virtual TFuture<void> DoValidateRootFS() = 0;
+    virtual TFuture<void> DoValidateJobRootFS();
 
     virtual TFuture<void> DoPrepareSandboxDirectories() = 0;
 
@@ -174,11 +181,6 @@ protected:
 
     void SetJobPhase(EJobPhase phase);
 
-    void UpdateArtifactStatistics(
-        i64 compressedDataSize,
-        bool cacheHit,
-        bool isLayer);
-
     void MakeArtifactSymlinks();
 
     //! We first create files for artifact binds and then create actual container
@@ -188,44 +190,21 @@ protected:
 
     void SetNowTime(std::optional<TInstant>& timeField);
 
-    template <auto Step> requires CWorkspaceBuilderStep<Step>
+    template <EStep Step>
     TCallback<TFuture<void>()> MakeStep();
 
     TFuture<void> FinishRun(TFuture<void> future);
 
 private:
-    template <auto Step> requires CWorkspaceBuilderStep<Step>
-    TFuture<void> GuardedAction();
-
-    template <auto Step> requires CWorkspaceBuilderStep<Step>
-    constexpr const char* GetStepName();
+    TFuture<void> GuardedAction(EStep step);
 };
 
 DEFINE_REFCOUNTED_TYPE(TJobWorkspaceBuilder)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TJobWorkspaceBuilderPtr CreateSimpleJobWorkspaceBuilder(
-    IInvokerPtr invoker,
-    TJobWorkspaceBuildingContext context,
-    IJobDirectoryManagerPtr directoryManager);
-
-#ifdef _linux_
-
-TJobWorkspaceBuilderPtr CreatePortoJobWorkspaceBuilder(
-    IInvokerPtr invoker,
-    TJobWorkspaceBuildingContext context,
-    IJobDirectoryManagerPtr directoryManager,
-    TGpuManagerPtr gpuManager);
-
-#endif
-
-TJobWorkspaceBuilderPtr CreateCriJobWorkspaceBuilder(
-    IInvokerPtr invoker,
-    TJobWorkspaceBuildingContext context,
-    IJobDirectoryManagerPtr directoryManager,
-    NContainers::NCri::ICriImageCachePtr imageCache);
-
-////////////////////////////////////////////////////////////////////////////////
-
 } // namespace NYT::NExecNode
+
+#define JOB_WORKSPACE_BUILDER_INL_H_
+#include "job_workspace_builder-inl.h"
+#undef JOB_WORKSPACE_BUILDER_INL_H_

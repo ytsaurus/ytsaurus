@@ -31,13 +31,15 @@ On the Go side, the choice of constructor doesn’t select `Swift` versus `Trans
 | `flow.NewRowSourceComputation(id, fn)` | `Source` | `TSwiftOrderedSourceCompanionComputation` or `TTransformOrderedSourceCompanionComputation` |
 | `flow.NewBatchSourceComputation(id, fn)` | `Source` | `TSwiftOrderedSourceCompanionComputation` or `TTransformOrderedSourceCompanionComputation` |
 
+To receive timers or key visits, use `TTransformCompanionComputation`. A spec for `TSwiftMapCompanionComputation` fails validation if it declares timer streams (`timer_streams`) or key-visitor streams (`key_visitor_streams`). See [companion computation types](../../flow/concepts/companion.md#computation-types).
+
 For a source, `TSwiftOrderedSourceCompanionComputation` is suitable only for deterministic processing without user state. If a SourceComputation uses [internal state](state.md) or non-deterministic logic, specify `TTransformOrderedSourceCompanionComputation` in the spec: the worker materializes the output and commits it together with the state and the source offset. The internal state key in such a computation is the source partition key.
 
 ## Creating a Computation {#computation}
 
 A computation is created by a constructor and registered in `flow.Pipeline` through `pipeline.Add`. Here is an example from [Shuffle](examples/shuffle.md), where the companion serves both ends of the pipeline — the source and the transform:
 
-[Source code: `main.go`]({{source-root}}/yt/yt/flow/examples/go/shuffle/main.go)
+{% code '/yt/yt/flow/examples/go/shuffle/main.go' lang='go' lines='[BEGIN main]-[END main]' %}
 
 The constructors take two required parameters:
 
@@ -150,6 +152,8 @@ pipeline.AddStreams(
 )
 ```
 
+Every derived column is optional, and Go strings become the YT type `string`. If a stream needs required columns — for example, the spec is ported from C++ and a group-by column is declared with `required = %true` — register the stream via `flow.NewStream` with an explicit schema, or describe the schema directly in `pipeline.yson` without registering the stream in Go. Otherwise the deploy fails with an error like `Column "..." has inconsistent types in original and group-by schemas`: the derived optional column conflicts with the group-by schema.
+
 In the handler, the input is decoded into a structure, and the output is created and encoded without working with `Payload` and `MessageBuilder` directly:
 
 ```go
@@ -199,7 +203,7 @@ The function from [WordCount](examples/wordcount.md) counts the occurrences of e
 | `flow.RowTimerFunction` | `OnTimer(ctx, rt, timer, out)` | `flow.Timer` |
 | `flow.RowVisitFunction` | `OnVisit(ctx, rt, visit, out)` | `flow.Visit` |
 
-This is how handler optionality is expressed in Go: a computation declares only the methods it needs. The worker delivers timers and visits according to the computation’s spec, and the Go SDK skips those whose handler isn’t implemented. User structures implement these interfaces on a pointer, so that the value isn’t copied when the methods are called; the `var _ flow.RowFunction = (*myFunction)(nil)` check fixes the contract at compile time.
+This is how handler optionality is expressed in Go: a computation declares only the methods it needs. For `TTransformCompanionComputation`, the worker delivers timers and visits according to the computation’s spec, and the Go SDK skips those whose handler isn’t implemented. User structures implement these interfaces on a pointer, so that the value isn’t copied when the methods are called; the `var _ flow.RowFunction = (*myFunction)(nil)` check fixes the contract at compile time.
 
 ```go
 type urlDownloadFunction struct{}
@@ -237,7 +241,7 @@ For complete examples, see [URL Downloader](examples/url_downloader.md) and [Wai
 
 ### BatchFunction {#batch-function}
 
-`flow.BatchFunction` receives the whole batch of messages that arrived from the [worker](../../flow/concepts/glossary.md#worker) in a single call of the `OnMessages` method. Timers and visits are handled by the `flow.BatchTimerFunction` (`OnTimers`) and `flow.BatchVisitFunction` (`OnVisits`) interfaces.
+`flow.BatchFunction` receives the whole batch of messages that arrived from the [worker](../../flow/concepts/glossary.md#worker) in a single call of the `OnMessages` method. For `TTransformCompanionComputation`, use the `flow.BatchTimerFunction` (`OnTimers`) and `flow.BatchVisitFunction` (`OnVisits`) interfaces to handle timers and visits.
 
 A batch corresponds to one worker request and may contain messages with different [keys](../../flow/concepts/glossary.md#key); per-key grouping, if needed, is done in user code (see [Companion](../../flow/concepts/companion.md#schema)).
 
@@ -356,12 +360,14 @@ close(results)
 | Method | Description |
 | --- | --- |
 | `rt.MessageBuilder(streamID)` | Create a `MessageBuilder` for the given output [stream](../../flow/concepts/glossary.md#stream-and-computation) |
+| `rt.GetResource(alias)` | A [companion resource](#companion-resources) by alias or ID |
 | `rt.Parameters()` | Computation parameters from the static spec |
 | `rt.DynamicParameters()` | Computation parameters from the dynamic spec |
 | `rt.KeySchema()` | The schema of the [key](../../flow/concepts/glossary.md#key) the batch is grouped by |
 | `rt.StreamSpecs()` | The computation streams and their schemas |
 | `rt.MinWatermark()` | The minimum [watermark](../../flow/concepts/glossary.md#timestamps-and-watermarks) across all input streams |
 | `rt.Watermark(streamID)` | The [watermark](../../flow/concepts/glossary.md#timestamps-and-watermarks) of a specific stream |
+| `rt.SystemWatermark(streamID)` | The [system watermark](../../flow/concepts/watermarks.md#systemwatermark) of a specific stream |
 | `rt.InternalState(name)` | The holder of an internal [state](../../flow/concepts/glossary.md#state) |
 | `rt.ExternalState(name)` | The holder of an external state owned by the computation |
 | `rt.JoinedExternalState(name)` | The holder of a joined external state (read-only) |
@@ -415,9 +421,12 @@ minWatermark := rt.MinWatermark()
 
 // The watermark of a specific stream
 watermark, ok := rt.Watermark("stream_id")
+
+// The system watermark of a specific stream
+systemWatermark, ok := rt.SystemWatermark("stream_id")
 ```
 
-The second value returned by `rt.Watermark` tells whether the request reported the watermark of that stream. `rt.MinWatermark()` is zero if the request reported no watermarks at all: event time hasn’t moved yet.
+The second value returned by `rt.Watermark` and `rt.SystemWatermark` tells whether the request reported the watermarks of that stream. `rt.MinWatermark()` is the minimum across the input streams of the computation spec, as in C++: timer stream watermarks don’t count, an input stream the request reported no watermark for counts as zero, and a computation without input streams gets `math.MaxUint64`.
 
 ## OutputCollector {#output-collector}
 
@@ -527,14 +536,34 @@ To start a Go companion, declare the `CompanionManager` resource in the static s
 };
 ```
 
-The `resource_class_name` parameter points to the resource class that will start the companion.
-For a Go companion, `resource_class_name` must always be `NYT::NFlow::NCompanion::TCompanionManager`.
+Use `parameters.process_batch_timeout` to set the [batch timeout](../concepts/companion.md#timeouts) independently of `parameters.timeout` for control requests.
+
+To start a Go companion, set the manager’s `resource_class_name` to `NYT::NFlow::NCompanion::TCompanionManager`.
 
 The companion process is described by the `entrypoint` parameter (`executable`, `args`, `env`); the worker starts the companion itself and monitors its lifecycle. When [starting a pipeline from a host](getting-started.md#launch) through `pipeline.Run()`, you don’t need to fill in `entrypoint` manually: the Go binary writes `entrypoint = {"executable" = "./go_companion"}` itself, and `flow_server` delivers the binary to the job under that name.
 
 The `companion_process_count` parameter is accepted and validated by a Go companion but sets nothing: pre-forking is needed by Python because of the GIL, whereas a Go companion serves requests concurrently with goroutines. For details, see [Companion parallelism](getting-started.md#companion-process-count).
 
 For more on specs, see the [Spec, DynamicSpec, and Config](../../flow/concepts/spec.md) section.
+
+## Companion resources {#companion-resources}
+
+If several jobs need the same dictionary or connection pool, host it in the Go companion process. Jobs in that process share the instance, so it must support concurrent access from multiple goroutines.
+
+1. Implement `flow.Resource` with the method `Load(context.Context, *flow.ResourceContext) error`. The context provides the resource ID (`ResourceID`), static and dynamic parameters (`Parameters` and `DynamicParameters`), and dependencies by local alias (`Dependencies`).
+1. Before calling `pipeline.Run()`, register the type with `flow.AddResource[Dictionary](pipeline)`. The SDK creates instances with `new(Dictionary)`. The implementation name combines the package path and type name, for example, `main.Dictionary`. To set the name and factory explicitly, call `pipeline.AddResource("Dictionary", func() flow.Resource { return &Dictionary{} })`. The factory must return a fresh instance on every call. An earlier batch may still use the previous instance, and the SDK unloads it independently.
+1. [Wire the resource into the spec](../concepts/companion.md#companion-resources). Set `parameters.companion_resource_class` to the registered name. Go companions run only on workers. In each computation’s `required_resource_ids`, set `worker = %true` and `controller = %false` for the Go resource, its manager, and any resource that depends on either of them directly or indirectly. Flags in `dependencies` do not prevent the controller from loading a dependency.
+1. In the handler, look up the resource by its alias in `required_resource_ids`, for example, `dict, err := flow.UseResource[*Dictionary](rt, "dict")`. If you omit the alias, use the resource ID. Check the error: the type might not match, and you can detect an unavailable resource with `errors.Is(err, flow.ErrResourceNotAvailable)`. Look up the resource again for every batch.
+
+In `ResourceContext`, `IncarnationID` identifies the resource proxy on the worker. `IncarnationGeneration` orders incarnations of this resource within the worker’s resource manager. After recovery, a new object in the companion can have the same values.
+
+If the worker supplies a target revision, `TargetRevision` contains its `RevisionID` and an optional `Spec` of type `yson.RawValue`. Otherwise, `TargetRevision` is `nil`. The worker can change the spec when preparing the revision. If your resource uses revisions, apply the target before `Load` or `Reconfigure` returns successfully.
+
+To update the dynamic parameters or revision in place, implement `Reconfigure(context.Context, *flow.ResourceContext) error`. Without this method, such updates leave the object unchanged. When a dependency reference changes, the SDK creates a new instance of the dependent resource and calls `Load`. Batches already in progress can access the object during `Reconfigure`, so synchronize access to mutable data.
+
+To release external resources, implement `Unload()`. The SDK calls it after the last holder releases a retired instance and also when `Load` fails. Handle partially initialized objects.
+
+See the [dependency chain example]({{source-root}}/yt/yt/flow/tests/companion/resource/go/pipeline/main.go) and [its spec]({{source-root}}/yt/yt/flow/tests/companion/resource/go/pipeline/pipeline.yson). In computation tests, pass ready-to-use instances by alias in `flowtest.Options.Resources`.
 
 ## See also
 

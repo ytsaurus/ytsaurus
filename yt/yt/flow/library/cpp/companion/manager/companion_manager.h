@@ -4,12 +4,17 @@
 
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/resources/resource_base.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/core/concurrency/public.h>
 #include <yt/yt/core/misc/config.h>
 #include <yt/yt/core/ytree/yson_struct.h>
 
-#include <library/cpp/yt/threading/spin_lock.h>
+#include <library/cpp/yt/system/spin_lock.h>
+
+#include <util/folder/fwd.h>
+
+#include <memory>
 
 namespace NYT::NFlow::NCompanion {
 
@@ -19,8 +24,16 @@ namespace NYT::NFlow::NCompanion {
 struct TCompanionManagerParameters
     : public NYTree::TYsonStruct
 {
-    //! Timeout for individual RPC calls to the companion process.
+    //! Timeout for a single control request.
     TDuration Timeout;
+
+    //! Timeout for a single ProcessBatch attempt.
+    TDuration ProcessBatchTimeout;
+
+    ECompanionTransport Transport = ECompanionTransport::Grpc;
+
+    //! Selects a Unix domain socket instead of TCP when Transport is YT RPC.
+    bool UseUnixDomainSocket = true;
 
     //! Exponential backoff options used when retrying failed companion requests.
     TExponentialBackoffOptions Backoff;
@@ -59,11 +72,6 @@ DEFINE_REFCOUNTED_TYPE(TCompanionManagerParameters);
 
 //! Resource that launches and supervises a companion process described by a
 //! language-agnostic entrypoint and exposes an RPC client to it.
-/*!
- *  Resolves the companion port from the singleton state, constructs a gRPC client
- *  bound to the local companion address, and launches and supervises the companion
- *  process with auto-restart and health-checks.
- */
 class TCompanionManager
     : public TResourceBase
 {
@@ -74,11 +82,21 @@ public:
 
     ~TCompanionManager() override;
 
-    //! Creates a new companion RPC client with the given status profiler.
-    ICompanionClientPtr CreateCompanionClient(IStatusProfilerPtr statusProfiler);
+    //! Creates a new companion RPC client reporting to |statusProfiler| and |profiler|.
+    ICompanionClientPtr CreateCompanionClient(
+        IStatusProfilerPtr statusProfiler,
+        NProfiling::TProfiler profiler);
 
-    //! Starts the companion process and waits for it to become ready.
+    //! Starts the companion process. Later calls reuse a pending or successful startup and retry a failed one.
     TFuture<void> Load(const THashMap<TResourceId, IResourcePtr>& dependencies) override;
+
+    //! Returns the session of the most recently spawned companion process.
+    //! Available after #Load() is called.
+    std::string GetSessionId() const;
+
+    //! Fired on the manager's invoker with the session of a companion process once it exits.
+    //! Subscribers must not throw. Available after #Load() is called.
+    DECLARE_SIGNAL(void(const std::string& sessionId), SessionFinished);
 
     //! Records that |jobId|'s computation exists in this worker process.
     /*!
@@ -98,6 +116,15 @@ public:
      */
     void UnregisterLiveJob(const TJobId& jobId, const ICompanionClientPtr& client);
 
+    //! Authorizes callbacks from one ProcessBatch attempt of a live job.
+    TCompanionThrottlerAttempt OpenThrottlerAttempt(
+        const TJobId& jobId,
+        const ICompanionClientPtr& client,
+        const NDistributedThrottler::IJobThrottlerFactoryPtr& factory,
+        TInstant deadline);
+
+    static TCompanionProxy CreateLoadedCompanionProxy(int port);
+
 protected:
     //! Creates the process manager responsible for spawning and supervising the companion.
     virtual TProcessManagerBasePtr CreateProcessManager();
@@ -106,13 +133,15 @@ protected:
     //! computation no longer exists in this worker process.
     void ReconcileJobs();
 
-    //! Companion config with port, monitoring port, cluster url and pipeline path.
+    const std::shared_ptr<TTempDir> SocketDirectory_;
+
+    //! Companion config with its RPC endpoint, monitoring port, cluster URL and pipeline path.
     const TCompanionExecutionConfigPtr CompanionConfig_;
 
     //! Full local address (host:port) used to connect to the companion process.
     const std::string CompanionAddress_;
 
-    //! gRPC client used to send requests to the companion process.
+    //! RPC client used to send requests to the companion process.
     ICompanionClientPtr CompanionClient_;
 
     //! Profiler scoped to this companion manager instance.
@@ -122,9 +151,18 @@ protected:
     TProcessManagerBasePtr ProcessManager_;
 
 private:
+    struct TThrottlerAttempt
+    {
+        TFuture<void> SessionExit;
+        TCancelableContextPtr Cancellation;
+
+        void Cancel() const;
+    };
+
     struct TLiveJob
     {
         ICompanionClientPtr Client;
+        TThrottlerAttempt Attempt;
         //! Pid the client's channel last answered a ListJobs from; 0 until
         //! the first reply. Lets the reconcile pass query one client per
         //! companion process instead of one per job.
@@ -135,15 +173,9 @@ private:
         bool Removing = false;
     };
 
-    //! Lists the jobs one companion process holds and removes the orphans.
-    void ReconcileClient(ICompanionClientPtr client);
-    //! Removes listed jobs that are absent from the live set. The live
-    //! snapshot is taken here, strictly after the reply arrived: a job that
-    //! registered itself before the reply was built is either still live or
-    //! already destroyed, so the difference contains no live job.
-    void RemoveOrphanJobs(const ICompanionClientPtr& client, const TCompanionJobList& jobList);
+    TFuture<void> LoadFuture_;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, LiveJobsLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, LiveJobsLock_);
     THashMap<TJobId, TLiveJob> LiveJobs_;
     //! Rotates the representative queried within each per-pid client group.
     i64 ReconcilePassIndex_ = 0;
@@ -151,6 +183,19 @@ private:
     NConcurrency::TPeriodicExecutorPtr JobReconciliationExecutor_;
     NProfiling::TCounter OrphanJobRemovalCounter_;
     NProfiling::TCounter JobRemovalFailureCounter_;
+
+    void ClaimPort();
+    void ReleasePort();
+
+    void OnSessionFinished(const std::string& sessionId);
+
+    //! Lists the jobs one companion process holds and removes the orphans.
+    void ReconcileClient(ICompanionClientPtr client);
+    //! Removes listed jobs that are absent from the live set. The live
+    //! snapshot is taken here, strictly after the reply arrived: a job that
+    //! registered itself before the reply was built is either still live or
+    //! already destroyed, so the difference contains no live job.
+    void RemoveOrphanJobs(const ICompanionClientPtr& client, const TCompanionJobList& jobList);
 };
 
 DEFINE_REFCOUNTED_TYPE(TCompanionManager);

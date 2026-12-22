@@ -5,6 +5,7 @@
 #include "job_controller.h"
 #include "job_fs_secretary.h"
 #include "slot.h"
+#include "slot_manager.h"
 
 #include <yt/yt/server/node/cluster_node/config.h>
 
@@ -12,6 +13,7 @@
 
 #include <yt/yt/core/actions/new_with_offloaded_dtor.h>
 
+#include <yt/yt/core/misc/finally.h>
 #include <yt/yt/core/misc/protobuf_helpers.h>
 
 #include <yt/yt/core/ytree/composite_map.h>
@@ -208,9 +210,7 @@ TAllocation::TAllocation(
     , NetworkPriority_(networkPriority)
     , ControllerAgentConnector_(
         Bootstrap_->GetControllerAgentConnectorPool()->GetControllerAgentConnector(ControllerAgentInfo_.GetDescriptor()))
-    , FSSecretary_(New<TJobFSSecretary>(
-        Bootstrap_,
-        Logger))
+    , FSSecretary_(Bootstrap_->GetSlotManager()->CreateJobFSSecretary(Logger))
 {
     YT_VERIFY(bootstrap);
 
@@ -290,11 +290,11 @@ void TAllocation::Start()
     SettleJob(/*isJobFirst*/ true);
 }
 
-void TAllocation::Cleanup()
+TFuture<void> TAllocation::GetCleanupFinishedFuture() const
 {
     YT_ASSERT_THREAD_AFFINITY(JobThread);
 
-    YT_VERIFY(State_ == EAllocationState::Finished);
+    return CleanupFinished_.ToFuture().ToUncancelable();
 }
 
 TJobPtr TAllocation::EvictJob() noexcept
@@ -381,7 +381,6 @@ void TAllocation::Abort(TError error)
 
     TJobPtr lastJob;
     if (Job_) {
-        TransferResourcesToJob();
         lastJob = EvictJob();
         lastJob->Abort(FinishError_);
     } else {
@@ -406,7 +405,6 @@ void TAllocation::Complete(EAllocationFinishReason finishReason)
 
     TJobPtr lastJob;
     if (Job_) {
-        TransferResourcesToJob();
         lastJob = EvictJob();
     } else {
         YT_TLOG_DEBUG("Empty allocation completed");
@@ -605,12 +603,8 @@ void TAllocation::CreateAndSettleJob(
 {
     YT_ASSERT_THREAD_AFFINITY(JobThread);
 
-    const auto& resourceHolder = GetResourceHolder();
-    if (auto state = resourceHolder->GetState(); state == EResourcesState::Acquired) {
-        StaticPointerCast<IUserSlot>(GetResourceHolder()->GetUserSlot())->Prepare();
-    } else {
-        YT_VERIFY(state == EResourcesState::Pending);
-    }
+    auto resourceState = GetResourceHolder()->GetState();
+    YT_VERIFY(resourceState == EResourcesState::Acquired || resourceState == EResourcesState::Pending);
 
     auto job = CreateJob(
         jobId,
@@ -750,36 +744,33 @@ void TAllocation::OnAllocationFinished(
     EAllocationFinishReason finishReason,
     TJobPtr lastJob)
 {
-    YT_ASSERT_THREAD_AFFINITY_ANY();
+    YT_ASSERT_THREAD_AFFINITY(JobThread);
 
+    Cleanup(lastJob ? lastJob->GetCleanupFinishedEvent() : OKFuture);
+    AllocationFinished_.Fire(MakeStrong(this));
+    AllocationProfiler->OnAllocationFinished(TotalJobCount_, finishReason);
+}
+
+void TAllocation::Cleanup(const TFuture<void>& lastJobCleanupFinished)
+{
+    YT_ASSERT_THREAD_AFFINITY(JobThread);
+
+    YT_VERIFY(State_ == EAllocationState::Finished);
     YT_VERIFY(!Job_);
 
-    AllocationFinished_.Fire(MakeStrong(this));
+    GetResourceHolder()->PrepareResourcesRelease();
+    ResourceHolder_->ResetOwner({});
+    auto resourceHolder = std::move(ResourceHolder_);
 
-    NJobAgent::TResourceHolderPtr resourceHolder;
-    IUserSlotPtr userSlot;
-    if (ResourceHolder_) {
-        resourceHolder = ResourceHolder_;
-        userSlot = StaticPointerCast<IUserSlot>(ResourceHolder_->GetUserSlot());
-        ResourceHolder_->ResetOwner({});
-    }
+    auto fsSecretary = std::move(FSSecretary_);
 
-    ResourceHolder_.Reset();
-
-    auto fsSecretary = FSSecretary_;
-    auto allocationLogger = Logger;
-
-    // The resource holder is captured to keep the user slot alive (enabled and not
-    // returned to the slot pool) until porto place cleanup completes; otherwise the
-    // same SlotIndex may be picked by another allocation that would then race with
-    // our cleanup. The resource holder destructor releases base resources (calling
-    // UserSlot_->ResetState which requires JobThread affinity), so the callback
-    // runs on JobInvoker.
+    // Keep the slot reserved until the allocation workspace has been cleaned.
     auto cleanupAllocation =
-        [fsSecretary, allocationLogger, userSlot, resourceHolder = std::move(resourceHolder)] (const TError& error) {
-            const auto& Logger = allocationLogger;
-
-            YT_VERIFY(error.IsOK());
+        [fsSecretary = std::move(fsSecretary), Logger = Logger, resourceHolder = std::move(resourceHolder)] {
+            auto releaseResources = Finally([&] {
+                resourceHolder->ReleaseBaseResources();
+            });
+            resourceHolder->ReleaseNonSlotResources();
 
             for (auto& volume : fsSecretary->ReleaseVolumes()) {
                 if (!volume) {
@@ -792,27 +783,22 @@ void TAllocation::OnAllocationFinished(
                     .With(removeResult);
             }
 
-            fsSecretary->ReleasePreparedLayers();
+            fsSecretary->ReleaseWorkspaceResources();
             fsSecretary->ReleaseArtifacts();
 
-            if (userSlot) {
+            if (auto userSlot = StaticPointerCast<IUserSlot>(resourceHolder->GetUserSlot())) {
                 try {
-                    userSlot->CleanPortoPlace();
+                    userSlot->CleanAllocationWorkspace();
                 } catch (const std::exception& ex) {
-                    YT_TLOG_ERROR("Failed to clean porto place")
+                    YT_TLOG_ERROR("Failed to clean allocation workspace")
                         .With(ex);
                 }
             }
         };
 
-    auto cleanupTrigger = lastJob ? lastJob->GetCleanupFinishedEvent() : OKFuture;
-    cleanupTrigger.Subscribe(
+    CleanupFinished_.SetFrom(lastJobCleanupFinished.Apply(
         BIND_NO_PROPAGATE(std::move(cleanupAllocation))
-            .Via(Bootstrap_->GetJobInvoker()));
-
-    FSSecretary_.Reset();
-
-    AllocationProfiler->OnAllocationFinished(TotalJobCount_, finishReason);
+            .AsyncVia(Bootstrap_->GetJobInvoker())));
 }
 
 void TAllocation::OnJobPrepared(TJobPtr job)
@@ -874,7 +860,7 @@ void TAllocation::OnJobFinished(TJobPtr job)
     }();
 
     if (settleNewJob) {
-        AllSet(std::vector{job->GetCleanupFinishedEvent(), job->GetStoredEvent()})
+        AllSucceeded(std::vector{job->GetCleanupFinishedEvent(), job->GetStoredEvent()})
             .AsUnique().Subscribe(BIND([
                 jobId = job->GetId(),
                 this,
@@ -944,15 +930,6 @@ void TAllocation::OnJobFinished(TJobPtr job)
     }
 
     JobFinished_.Fire(std::move(job));
-}
-
-void TAllocation::TransferResourcesToJob()
-{
-    YT_ASSERT_THREAD_AFFINITY(JobThread);
-
-    YT_VERIFY(Job_);
-
-    OnResourcesTransferred();
 }
 
 void TAllocation::PrepareAllocation()

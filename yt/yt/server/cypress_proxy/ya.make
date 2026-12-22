@@ -12,6 +12,7 @@ SRCS(
     cypress_proxy_service_base.cpp
     cypress_transaction_service.cpp
     dynamic_config_manager.cpp
+    embedded_api_service.cpp
     helpers.cpp
     internal_api_service.cpp
     master_connector.cpp
@@ -39,6 +40,7 @@ PEERDIR(
     library/cpp/getopt
 
     yt/yt/library/dynamic_config
+    yt/yt/library/monitoring
     yt/yt/library/orchid
     yt/yt/library/server_program
 
@@ -48,8 +50,10 @@ PEERDIR(
     yt/yt/server/lib/misc
     yt/yt/server/lib/object_server
     yt/yt/server/lib/cypress_proxy
+    yt/yt/server/lib/api_service
     yt/yt/server/lib/security_server
     yt/yt/server/lib/sequoia
+    yt/yt/server/lib/table_server
     yt/yt/server/lib/cross_cluster_replicated_state
 )
 

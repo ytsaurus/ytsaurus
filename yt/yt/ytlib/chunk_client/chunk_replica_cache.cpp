@@ -5,8 +5,10 @@
 
 #include <yt/yt/ytlib/cell_master_client/cell_directory.h>
 
+#include <yt/yt/ytlib/node_tracker_client/node_directory_synchronizer.h>
+
 #include <yt/yt/ytlib/sequoia_client/client.h>
-#include <yt/yt/ytlib/sequoia_client/connection.h>
+#include <yt/yt/ytlib/sequoia_client/weak_client.h>
 #include <yt/yt/ytlib/sequoia_client/records/chunk_replicas.record.h>
 #include <yt/yt/ytlib/sequoia_client/records/unapproved_chunk_replicas.record.h>
 
@@ -15,7 +17,10 @@
 #include <yt/yt/client/table_client/row_buffer.h>
 #include <yt/yt/client/table_client/record_helpers.h>
 
+#include <yt/yt/core/concurrency/delayed_executor.h>
 #include <yt/yt/core/concurrency/periodic_executor.h>
+
+#include <yt/yt/core/rpc/authentication_identity.h>
 
 #include <util/thread/lfstack.h>
 
@@ -45,6 +50,10 @@ public:
         const TProfiler& profiler,
         IMemoryUsageTrackerPtr memoryUsageTracker)
         : Connection_(connection)
+        , SequoiaClient_(CreateWeakSequoiaClient(
+            connection->GetSequoiaConnection(),
+            NRpc::GetRootAuthenticationIdentity(),
+            SequoiaClientExpirationTimeout))
         , NodeDirectory_(connection->GetNodeDirectory())
         , Logger(connection->GetLogger())
         , HitsCounter_(profiler.Counter("/hits"))
@@ -112,6 +121,29 @@ public:
         return replicas;
     }
 
+    std::optional<NHydra::TRevision> FindReplicasRevision(TChunkId chunkId) override
+    {
+        YT_VERIFY(IsPhysicalChunkType(TypeFromId(chunkId)));
+
+        auto entriesGuard = ReaderGuard(EntriesLock_);
+        auto it = Entries_.find(chunkId);
+        if (it == Entries_.end()) {
+            return std::nullopt;
+        }
+
+        auto& entry = *it->second;
+        auto entryGuard = Guard(entry.Lock);
+        if (auto replicas = entry.Future.TryGet();
+            replicas &&
+            replicas->IsOK() &&
+            replicas->Value())
+        {
+            return replicas->Value().Revision;
+        }
+
+        return std::nullopt;
+    }
+
     std::vector<TFuture<TAllyReplicasInfo>> GetReplicas(
         const std::vector<TChunkId>& chunkIds) override
     {
@@ -177,7 +209,13 @@ public:
         MissesCounter_.Increment(missCount);
 
         if (!missingIndices.empty()) {
-            auto handler = EnableSequoiaReplicasLocate_.load(std::memory_order::relaxed)
+            auto connection = Connection_.Lock();
+            // Sequoia lookup returns bare node ids without node descriptors, so it requires
+            // an active node directory synchronizer. Fall back to master locate otherwise.
+            bool useSequoia = EnableSequoiaReplicasLocate_.load(std::memory_order::relaxed) &&
+                connection &&
+                HasActiveNodeDirectorySynchronizer(connection);
+            auto handler = useSequoia
                 ? &TChunkReplicaCache::SequoiaLocateReplicas
                 : &TChunkReplicaCache::MasterLocateReplicas;
             (this->*handler)(std::move(chunkIds), std::move(stillMissingIndices), std::move(stillMissingPromises));
@@ -321,7 +359,7 @@ public:
             SequoiaLocateCallsCounter_.Increment();
             SequoiaLocateChunksCounter_.Increment(std::ssize(currentChunkIds));
 
-            LookupReplicasInSequoia(connection, currentChunkIds)
+            LookupReplicasInSequoia(currentChunkIds)
                 .AsUnique().Subscribe(BIND(
                     &TChunkReplicaCache::OnSequoiaReplicasLocated,
                     MakeStrong(this),
@@ -491,7 +529,10 @@ public:
     }
 
 private:
+    static constexpr auto SequoiaClientExpirationTimeout = TDuration::Seconds(15);
+
     const TWeakPtr<NApi::NNative::IConnection> Connection_;
+    const ISequoiaClientPtr SequoiaClient_;
     const TNodeDirectoryPtr NodeDirectory_;
     const NLogging::TLogger Logger;
 
@@ -521,14 +562,14 @@ private:
 
     struct TEntry
     {
-        YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, Lock);
+        YT_DECLARE_SPIN_LOCK(TSpinLock, Lock);
         TInstant LastAccessTime;
         TPromise<TAllyReplicasInfo> Promise;
         TFuture<TAllyReplicasInfo> Future;
     };
 
     // TODO(babenko): maybe implement sharding
-    YT_DECLARE_SPIN_LOCK(NThreading::TReaderWriterSpinLock, EntriesLock_);
+    YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, EntriesLock_);
     THashMap<TChunkId, std::unique_ptr<TEntry>> Entries_;
     TMemoryUsageTrackerGuard MemoryGuard_;
 
@@ -601,11 +642,8 @@ private:
     }
 
     TFuture<std::vector<std::optional<TAllyReplicasInfo>>> LookupReplicasInSequoia(
-        const NApi::NNative::IConnectionPtr& connection,
         const std::vector<TChunkId>& chunkIds)
     {
-        auto client = connection->GetSequoiaConnection()->CreateClient(NRpc::GetRootAuthenticationIdentity());
-
         auto approvedReplicasFuture = [&] {
             std::vector<NSequoiaClient::NRecords::TChunkReplicasKey> recordKeys;
             recordKeys.reserve(chunkIds.size());
@@ -620,7 +658,7 @@ private:
             const auto& idMapping = NSequoiaClient::NRecords::TChunkReplicasDescriptor::Get()->GetIdMapping();
             TColumnFilter columnFilter{idMapping.StoredReplicas};
 
-            return client->LookupRows(recordKeys, columnFilter);
+            return SequoiaClient_->LookupRows(recordKeys, columnFilter);
         }();
 
         auto unapprovedReplicasFuture = [&] {
@@ -633,7 +671,7 @@ private:
             const auto& idMapping = NSequoiaClient::NRecords::TUnapprovedChunkReplicasDescriptor::Get()->GetIdMapping();
             TColumnFilter columnFilter{idMapping.StoredReplicas};
 
-            return client->LookupRows(recordKeys, columnFilter);
+            return SequoiaClient_->LookupRows(recordKeys, columnFilter);
         }();
 
         return AllSucceeded(std::vector{approvedReplicasFuture.AsVoid(), unapprovedReplicasFuture.AsVoid()})
@@ -873,7 +911,9 @@ private:
 
         ChunksRefreshedInCurrentGeneration_ += std::ssize(chunkIdsToRefresh);
 
-        if (EnableSequoiaReplicasRefresh_.load(std::memory_order::relaxed)) {
+        if (EnableSequoiaReplicasRefresh_.load(std::memory_order::relaxed) &&
+            HasActiveNodeDirectorySynchronizer(connection))
+        {
             const auto& idMapping = NSequoiaClient::NRecords::TChunkReplicasDescriptor::Get()->GetIdMapping();
             TColumnFilter columnFilter{idMapping.StoredReplicas};
 
@@ -883,7 +923,7 @@ private:
             SequoiaLocateCallsCounter_.Increment();
             SequoiaLocateChunksCounter_.Increment(std::ssize(chunkIdsToRefresh));
 
-            LookupReplicasInSequoia(connection, chunkIdsToRefresh)
+            LookupReplicasInSequoia(chunkIdsToRefresh)
                 .AsUnique().Subscribe(BIND(
                     &TChunkReplicaCache::OnSequoiaReplicasRefreshed,
                     MakeStrong(this),

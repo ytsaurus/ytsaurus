@@ -60,7 +60,7 @@ namespace NActors {
         const TSessionParams& GetParams() const override { return Params; }
         const TIntrusivePtr<NInterconnect::TStreamSocket>& GetSocket() const override { return Socket; }
         ui64 GetTotalOutputQueueSize() const override;
-        std::optional<ui8> GetXDCFlags() const override { return std::nullopt; }
+        std::optional<ui8> GetXDCFlags() const override;
         TDuration GetPingRTT() const override { return TDuration::FromValue(PingRTT->load()); }
         i64 GetClockSkew() const override { return ClockSkew->load(); }
         void GenerateHttpInfo(NMon::TEvHttpInfoRes::TPtr& ev) override;
@@ -110,6 +110,9 @@ namespace NActors {
 
         void AddSubscriber(const TActorId& actorId, ui64 cookie, ui32 activityIndex = Max<ui32>());
         IEventBase* MakeNodeConnectedEvent() const;
+
+        // Negotiated compression as passed to the engine: XDC compression needs the XDC socket in use.
+        TV2CompressionMode GetCompressionMode() const;
 
     private:
         TInterconnectProxyTCP* const Proxy;

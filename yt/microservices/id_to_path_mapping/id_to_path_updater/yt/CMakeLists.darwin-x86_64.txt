@@ -18,7 +18,7 @@ add_executable(id_to_path_updater)
 target_link_libraries(id_to_path_updater PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-roren-interface
   cpp-roren-yt

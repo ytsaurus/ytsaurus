@@ -10,6 +10,7 @@
 #include "job_splitter.h"
 #include "private.h"
 #include "probing_job_manager.h"
+#include "slow_start_manager.h"
 #include "speculative_job_manager.h"
 
 #include <yt/yt/server/controller_agent/tentative_tree_eligibility.h>
@@ -40,7 +41,9 @@
 
 #include <yt/yt/core/logging/serializable_logger.h>
 
-#include <library/cpp/yt/threading/rw_spin_lock.h>
+#include <library/cpp/yt/memory/non_null_ptr.h>
+
+#include <library/cpp/yt/system/rw_spin_lock.h>
 
 #include <expected>
 
@@ -112,6 +115,7 @@ public:
 
     virtual TCompositePendingJobCount GetPendingJobCount() const;
     TCompositePendingJobCount GetPendingJobCountDelta();
+    TCompositePendingJobCount GetPendingJobCountWithSlowStart() const;
     bool HasNoPendingJobs() const;
     bool HasNoPendingJobs(const std::string& poolTree) const;
 
@@ -127,6 +131,8 @@ public:
     bool IsStderrTableEnabled() const;
 
     bool IsCoreTableEnabled() const;
+
+    bool IsJournalNbdEnabled() const;
 
     virtual TDuration GetLocalityTimeout() const;
     virtual i64 GetLocality(NNodeTrackerClient::TNodeId nodeId) const;
@@ -347,7 +353,7 @@ protected:
         NNodeTrackerClient::TNodeDirectoryBuilder* directoryBuilder,
         NControllerAgent::NProto::TTableInputSpec* inputSpec,
         NChunkPools::TChunkStripePtr stripe,
-        THashSet<NChunkClient::TChunkId>* seenHunkChunks,
+        TNonNullPtr<THashSet<NChunkClient::TChunkId>> seenHunkChunks,
         NTableClient::TComparator comparator,
         NControllerAgent::NProto::TJobSpecExt* jobSpecExt);
 
@@ -442,6 +448,8 @@ private:
 
     THashMap<std::string, std::optional<i64>> MaximumUsedTmpfsSizes_;
 
+    i64 JournalNbdMemoryUsage_ = 0;
+
     mutable std::optional<TExtendedJobResources> CachedMinNeededResources_;
 
     bool CompletedFired_ = false;
@@ -460,6 +468,8 @@ private:
     TJobCollectiveManager JobCollectiveManager_;
     std::array<IExtraJobManager*, 4> JobManagers_ = {&SpeculativeJobManager_, &ProbingJobManager_, &ExperimentJobManager_, &JobCollectiveManager_};
 
+    std::unique_ptr<ISlowStartManager> SlowStartManager_;
+
     //! Time of first job scheduling.
     std::optional<TInstant> StartTime_;
 
@@ -474,7 +484,7 @@ private:
     // NB: This field is used in BuildJobSpecProto which is run in an non-serialized invoker,
     // so access it only under the following spinlock.
     THashMap<NTableClient::TTableSchemaPtr, TString> TableSchemaToProtobufTableSchema_;
-    YT_DECLARE_SPIN_LOCK(NThreading::TReaderWriterSpinLock, TableSchemaToProtobufTableSchemaLock_);
+    YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, TableSchemaToProtobufTableSchemaLock_);
 
     std::unique_ptr<IHistogram> EstimatedInputDataWeightHistogram_;
     std::unique_ptr<IHistogram> InputDataWeightHistogram_;
@@ -513,7 +523,7 @@ private:
 
     //! Availability of clusters read from by task.
     THashMap<NScheduler::TClusterName, bool> ClusterToNetworkBandwidthAvailability_;
-    YT_DECLARE_SPIN_LOCK(NThreading::TReaderWriterSpinLock, ClusterToNetworkBandwidthAvailabilityLock_);
+    YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, ClusterToNetworkBandwidthAvailabilityLock_);
 
     struct TOutputCookieInfo
     {
@@ -588,7 +598,6 @@ private:
         const std::optional<NTableClient::TRowsDigest>& rowsDigest,
         TJobId jobId);
 
-    PHOENIX_DECLARE_FRIEND();
     PHOENIX_DECLARE_POLYMORPHIC_TYPE(TTask, 0x81ab3cd3);
 };
 

@@ -15,7 +15,7 @@
 
 #include <library/cpp/yt/containers/intrusive_linked_list.h>
 
-#include <library/cpp/yt/threading/notification_handle.h>
+#include <library/cpp/yt/system/notification_handle.h>
 
 #include <util/generic/size_literals.h>
 #include <util/generic/xrange.h>
@@ -89,6 +89,7 @@ struct TUringIOEngineConfig
 
     double UserInteractiveRequestWeight;
     double UserRealtimeRequestWeight;
+    double SystemTabletLoggingRequestWeight;
     bool EnableIOUringLogging;
 
     REGISTER_YSON_STRUCT(TUringIOEngineConfig);
@@ -124,6 +125,10 @@ struct TUringIOEngineConfig
             .Default(100);
 
         registrar.Parameter("user_realtime_request_weight", &TThis::UserRealtimeRequestWeight)
+            .GreaterThanOrEqual(1)
+            .Default(200);
+
+        registrar.Parameter("system_tablet_logging_request_weight", &TThis::SystemTabletLoggingRequestWeight)
             .GreaterThanOrEqual(1)
             .Default(200);
 
@@ -477,6 +482,7 @@ struct TUringConfigProvider final
     YT_DECLARE_ATOMIC_FIELD(bool, EnableSlicing)
     YT_DECLARE_ATOMIC_FIELD(double, UserInteractiveRequestWeight)
     YT_DECLARE_ATOMIC_FIELD(double, UserRealtimeRequestWeight)
+    YT_DECLARE_ATOMIC_FIELD(double, SystemTabletLoggingRequestWeight)
 
     explicit TUringConfigProvider(const TUringIOEngineConfigPtr& config)
         : SimulatedMaxBytesPerRead(config->SimulatedMaxBytesPerRead)
@@ -500,6 +506,7 @@ struct TUringConfigProvider final
         YT_STORE_ATOMIC_FIELD(newConfig, EnableSlicing)
         YT_STORE_ATOMIC_FIELD(newConfig, UserInteractiveRequestWeight)
         YT_STORE_ATOMIC_FIELD(newConfig, UserRealtimeRequestWeight)
+        YT_STORE_ATOMIC_FIELD(newConfig, SystemTabletLoggingRequestWeight)
     }
 };
 
@@ -570,6 +577,9 @@ private:
     TIntrusiveLinkedList<TUringRequest, TUringRequest::TRequestToNode> UndersubmittedRequests_;
 
     int PendingSubmissionsCount_ = 0;
+    // Snapshot of the dynamic limit refreshed once per ThreadMainStep;
+    // keeps request notification read arming consistent with the limit.
+    int MaxConcurrentRequests_ = Config_->GetMaxConcurrentRequestsPerThread();
     bool RequestNotificationReadArmed_ = false;
 
     TNotificationHandle StopNotificationHandle_{true};
@@ -647,6 +657,8 @@ private:
             cqe = GetCqe(false);
         }
 
+        MaxConcurrentRequests_ = Config_->GetMaxConcurrentRequestsPerThread();
+
         while (UndersubmittedRequests_.GetSize() > 0 && CanHandleMoreSubmissions()) {
             YT_TLOG_DEBUG_IF(EnableIOUringLogging_, "Submitting extra request from undersubmitted list");
             auto* request = UndersubmittedRequests_.GetFront();
@@ -710,7 +722,7 @@ private:
 
     bool CanHandleMoreSubmissions()
     {
-        bool result = PendingSubmissionsCount_ < Config_->GetMaxConcurrentRequestsPerThread();
+        bool result = PendingSubmissionsCount_ < MaxConcurrentRequests_;
 
         YT_VERIFY(!result || Uring_.GetSQSpaceLeft() > 0);
 
@@ -780,7 +792,6 @@ private:
             return;
         }
 
-        YT_VERIFY(CanHandleMoreSubmissions());
         while (!request->PendingReadSubrequestIndexes.empty() && CanHandleMoreSubmissions())
         {
             auto subrequestIndex = request->PendingReadSubrequestIndexes.back();
@@ -1515,6 +1526,9 @@ private:
             case EWorkloadCategory::UserRealtime:
                 return Config_->GetUserRealtimeRequestWeight();
 
+            case EWorkloadCategory::SystemTabletLogging:
+                return Config_->GetSystemTabletLoggingRequestWeight();
+
             default:
                 return DefaultWeight;
         }
@@ -2046,6 +2060,13 @@ IIOEnginePtr CreateIOEngineUring(
             YT_ABORT();
     }
 
+#else
+    Y_UNUSED(engineType);
+    Y_UNUSED(ioConfig);
+    Y_UNUSED(locationId);
+    Y_UNUSED(hugePageManager);
+    Y_UNUSED(profiler);
+    Y_UNUSED(logger);
 #endif
     return { };
 }

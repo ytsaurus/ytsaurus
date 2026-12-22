@@ -5,6 +5,9 @@
 
 #include <yt/yt/server/master/cell_master/serialize.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
+
 namespace NYT::NChunkServer {
 
 using namespace NObjectServer;
@@ -19,31 +22,45 @@ constinit const auto Logger = ChunkServerLogger;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TChunkList::TMainTreeChunkListTraits::Persist(const NCellMaster::TPersistenceContext& context)
+void TChunkList::TMainTreeChunkListTraits::RegisterMetadata(auto&& registrar)
 {
-    YT_VERIFY(context.GetVersion() >= NCellMaster::EMasterReign::HunkChunkTreeStatisticsOverhaul);
+    PHOENIX_REGISTER_FIELD(1, Statistics);
+    PHOENIX_REGISTER_FIELD(2, PivotKey);
 
-    using NYT::Persist;
-    Persist(context, Statistics);
-    Persist(context, PivotKey);
+    registrar.AfterLoad([] (TThis* /*this_*/, auto& context) {
+        YT_VERIFY(context.GetVersion() >= EMasterReign::HunkChunkTreeStatisticsOverhaul);
+    });
 }
 
-void TChunkList::THunkTreeChunkListTraits::Persist(const NCellMaster::TPersistenceContext& context)
-{
-    YT_VERIFY(context.GetVersion() >= NCellMaster::EMasterReign::HunkChunkTreeStatisticsOverhaul);
+PHOENIX_DEFINE_TYPE(TChunkList::TMainTreeChunkListTraits);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkList::TMainTreeChunkListTraits);
 
-    using NYT::Persist;
-    Persist(context, Statistics);
+////////////////////////////////////////////////////////////////////////////////
+
+void TChunkList::THunkTreeChunkListTraits::RegisterMetadata(auto&& registrar)
+{
+    PHOENIX_REGISTER_FIELD(1, Statistics);
 
     // COMPAT(akozhikhov).
-    if (context.GetVersion() < EMasterReign::NewWayToStoreHunkChunkListStatistics_26_1 ||
-        (context.GetVersion() >= EMasterReign::Start_26_2 &&
-         context.GetVersion() < EMasterReign::NewWayToStoreHunkChunkListStatistics))
-    {
-        THashMap<TChunkId, int> hunkChunkIdToRefCount;
-        Persist(context, hunkChunkIdToRefCount);
-    }
+    registrar.VirtualField(
+        /*tag*/ 2,
+        "HunkChunkIdToRefCount",
+        [] (TThis* /*this_*/, auto& context) {
+            NYT::Load<THashMap<TChunkId, int>>(context);
+        })
+        .InVersions([] (EMasterReign version) {
+            return
+                version < EMasterReign::NewWayToStoreHunkChunkListStatistics_26_1 ||
+                (version >= EMasterReign::Start_26_2 && version < EMasterReign::NewWayToStoreHunkChunkListStatistics);
+        })();
+
+    registrar.AfterLoad([] (TThis* /*this_*/, auto& context) {
+        YT_VERIFY(context.GetVersion() >= EMasterReign::HunkChunkTreeStatisticsOverhaul);
+    });
 }
+
+PHOENIX_DEFINE_TYPE(TChunkList::THunkTreeChunkListTraits);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkList::THunkTreeChunkListTraits);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -84,17 +101,24 @@ void TChunkList::ValidateLastChunkSealed()
 
 void TChunkList::ValidateUniqueAncestors()
 {
-    const auto* current = this;
+    const TChunkTree* current = this;
     while (true) {
-        const auto& parents = current->Parents();
-        if (parents.Size() > 1) {
-            THROW_ERROR_EXCEPTION("Chunk list %v has more than one parent",
-                current->GetId());
+        if (current->IsChunkList()) {
+            auto parents = current->AsChunkList()->Parents();
+            if (parents.Size() > 1) {
+                THROW_ERROR_EXCEPTION("Chunk list %v has more than one parent",
+                    current->GetId());
+            }
+            if (parents.Empty()) {
+                break;
+            }
+            current = parents[0];
+        } else {
+            YT_TLOG_ALERT_AND_THROW("Chunk list has ancestor of invalid type")
+                .With("ChunkListId", GetId())
+                .With("AncestorId", current->GetId())
+                .With("AncestorType", current->GetType());
         }
-        if (parents.Empty()) {
-            break;
-        }
-        current = parents[0];
     }
 }
 
@@ -128,124 +152,152 @@ void TChunkList::CheckInvariants(TBootstrap* bootstrap) const
     }
     if (kind == EChunkListKind::SortedDynamicTablet || kind == EChunkListKind::OrderedDynamicTablet) {
         for (auto parent : Parents_) {
+            YT_VERIFY(parent->IsChunkList());
+            auto parentKind = parent->AsChunkList()->GetKind();
             if (kind == EChunkListKind::SortedDynamicTablet) {
-                auto parentKind = parent->GetKind();
                 YT_VERIFY(parentKind == EChunkListKind::SortedDynamicRoot || parentKind == EChunkListKind::SortedDynamicTablet);
             } else {
-                YT_VERIFY(parent->GetKind() == EChunkListKind::OrderedDynamicRoot);
+                YT_VERIFY(parentKind == EChunkListKind::OrderedDynamicRoot);
             }
         }
     }
     if (kind == EChunkListKind::Static) {
         for (auto parent : Parents_) {
-            YT_VERIFY(parent->GetKind() == EChunkListKind::Static);
+            YT_VERIFY(parent->IsChunkList());
+            YT_VERIFY(parent->AsChunkList()->GetKind() == EChunkListKind::Static);
         }
     }
     if (kind == EChunkListKind::Hunk) {
         for (auto parent : Parents_) {
-            YT_VERIFY(parent->GetKind() == EChunkListKind::HunkRoot);
+            YT_VERIFY(parent->IsChunkList());
+            YT_VERIFY(parent->AsChunkList()->GetKind() == EChunkListKind::HunkRoot);
         }
     }
     if (kind == EChunkListKind::HunkTablet) {
         for (auto parent : Parents_) {
-            YT_VERIFY(parent->GetKind() == EChunkListKind::HunkStorageRoot);
+            YT_VERIFY(parent->IsChunkList());
+            YT_VERIFY(parent->AsChunkList()->GetKind() == EChunkListKind::HunkStorageRoot);
         }
     }
 }
 
-void TChunkList::Save(NCellMaster::TSaveContext& context) const
-{
-    TChunkTree::Save(context);
+namespace {
 
-    using NYT::Save;
-    Save(context, Children_);
-    Save(context, Parents_);
-    Save(context, TrunkOwningNodes_);
-    Save(context, BranchedOwningNodes_);
-    Save(context, CumulativeStatistics_);
-    Save(context, Kind_);
-    Save(context, TrimmedChildCount_);
-    Save(context, ChunkListTraits_);
+// COMPAT(akozhikhov)
+bool ShouldApplyHunkTreeStatisticsOverhaulCompat(EMasterReign version)
+{
+    return
+        version < EMasterReign::HunkChunkTreeStatisticsOverhaul ||
+        (version >= EMasterReign::Start_26_2 && version < EMasterReign::HunkChunkTreeStatisticsOverhaul_26_2);
 }
 
-void TChunkList::Load(NCellMaster::TLoadContext& context)
+// COMPAT(akozhikhov)
+bool ShouldApplyHunkTreeStatisticsOverhaulCompatAgain(EMasterReign version)
 {
-    TChunkTree::Load(context);
+    return
+        version < EMasterReign::RecomputeHunkRelatedChunkStatisticsAgain ||
+        (version >= EMasterReign::Start_26_2 && version < EMasterReign::RecomputeHunkRelatedChunkStatisticsAgain_26_2);
+}
 
-    using NYT::Load;
-    Load(context, Children_);
-    Load(context, Parents_);
-    Load(context, TrunkOwningNodes_);
-    Load(context, BranchedOwningNodes_);
+} // namespace
 
-    // COMPAT(akozhikhov)
-    bool applyHunkTreeStatisticsOverhaulCompat = context.GetVersion() < NCellMaster::EMasterReign::HunkChunkTreeStatisticsOverhaul ||
-        (context.GetVersion() >= NCellMaster::EMasterReign::Start_26_2 &&
-         context.GetVersion() < NCellMaster::EMasterReign::HunkChunkTreeStatisticsOverhaul_26_2);
-    // COMPAT(akozhikhov)
-    bool applyHunkTreeStatisticsOverhaulCompatAgain = context.GetVersion() < NCellMaster::EMasterReign::RecomputeHunkRelatedChunkStatisticsAgain ||
-        (context.GetVersion() >= NCellMaster::EMasterReign::Start_26_2 &&
-         context.GetVersion() < NCellMaster::EMasterReign::RecomputeHunkRelatedChunkStatisticsAgain_26_2);
+void TChunkList::RegisterMetadata(auto&& registrar)
+{
+    registrar.template BaseType<TChunkTree>();
 
-    // COMPAT(akozhikhov)
-    TChunkTreeStatistics statistics;
-    if (applyHunkTreeStatisticsOverhaulCompat) {
-        Load(context, statistics);
-    }
+    PHOENIX_REGISTER_FIELD(1, Children_);
 
-    Load(context, CumulativeStatistics_);
-    Load(context, Kind_);
-    Load(context, TrimmedChildCount_);
+    registrar.VirtualField(
+        /*tag*/ 2,
+        "Parents_",
+        [] (TThis* this_, auto& context) {
+            // COMPAT(grphil)
+            if (context.GetVersion() < EMasterReign::ChunkListRefactoring) {
+                auto parentChunkLists = NYT::Load<std::vector<TChunkListRawPtr>>(context);
+                this_->Parents_.Reserve(parentChunkLists.size());
+                for (auto chunkList : parentChunkLists) {
+                    this_->Parents_.PushBack(chunkList);
+                }
+            } else {
+                NYT::Load(context, this_->Parents_);
+            }
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->Parents_);
+        })();
 
-    // COMPAT(akozhikhov)
-    TLegacyOwningKey pivotKey;
-    if (applyHunkTreeStatisticsOverhaulCompat) {
-        Load(context, pivotKey);
-    }
+    PHOENIX_REGISTER_FIELD(3, TrunkOwningNodes_);
+    PHOENIX_REGISTER_FIELD(4, BranchedOwningNodes_);
 
-    if (!applyHunkTreeStatisticsOverhaulCompat) {
-        Load(context, ChunkListTraits_);
-    }
-
-    // COMPAT(akozhikhov)
-    if (applyHunkTreeStatisticsOverhaulCompat) {
-        if (IsHunkRelated()) {
-            // NB: We will recalculate it from scratch.
-            ChunkListTraits_ = THunkTreeChunkListTraits{};
-        } else {
+    // COMPAT(akozhikhov): Legacy statistics are stashed into main tree traits
+    // and finalized in AfterLoad (once Kind_ is known).
+    registrar.VirtualField(
+        /*tag*/ 5,
+        "LegacyStatistics",
+        [] (TThis* this_, auto& context) {
             TMainTreeChunkListTraits chunkListTraits;
-            chunkListTraits.Statistics = std::move(statistics);
-            chunkListTraits.PivotKey = pivotKey;
-            ChunkListTraits_ = std::move(chunkListTraits);
-        }
-    }
+            NYT::Load(context, chunkListTraits.Statistics);
+            this_->ChunkListTraits_ = std::move(chunkListTraits);
+        })
+        .InVersions(ShouldApplyHunkTreeStatisticsOverhaulCompat)();
+
+    PHOENIX_REGISTER_FIELD(6, CumulativeStatistics_);
+    PHOENIX_REGISTER_FIELD(7, Kind_);
+    PHOENIX_REGISTER_FIELD(8, TrimmedChildCount_);
 
     // COMPAT(akozhikhov)
-    if (applyHunkTreeStatisticsOverhaulCompatAgain) {
-        if (!IsHunkRelated()) {
-            std::get<TMainTreeChunkListTraits>(ChunkListTraits_).Statistics.HunkErasureDiskSpace = 0;
-        }
-    }
+    registrar.VirtualField(
+        /*tag*/ 9,
+        "LegacyPivotKey",
+        [] (TThis* this_, auto& context) {
+            NYT::Load(context, std::get<TMainTreeChunkListTraits>(this_->ChunkListTraits_).PivotKey);
+        })
+        .InVersions(ShouldApplyHunkTreeStatisticsOverhaulCompat)();
 
-    if (HasChildToIndexMapping()) {
-        for (int index = 0; index < std::ssize(Children_); ++index) {
-            auto child = Children_[index];
-            YT_VERIFY(ChildToIndex_.emplace(child, index).second);
+    PHOENIX_REGISTER_FIELD(10, ChunkListTraits_,
+        .InVersions([] (EMasterReign version) {
+            return !ShouldApplyHunkTreeStatisticsOverhaulCompat(version);
+        })
+        // NB: Set by LegacyStatistics and LegacyPivotKey.
+        .KeepWhenMissing());
+
+    registrar.AfterLoad([] (TThis* this_, auto& context) {
+        // COMPAT(akozhikhov)
+        if (ShouldApplyHunkTreeStatisticsOverhaulCompat(context.GetVersion())) {
+            if (this_->IsHunkRelated()) {
+                // NB: We will recalculate it from scratch.
+                this_->ChunkListTraits_ = THunkTreeChunkListTraits{};
+            }
         }
-    }
+
+        // COMPAT(akozhikhov)
+        if (ShouldApplyHunkTreeStatisticsOverhaulCompatAgain(context.GetVersion())) {
+            if (!this_->IsHunkRelated()) {
+                std::get<TMainTreeChunkListTraits>(this_->ChunkListTraits_).Statistics.HunkErasureDiskSpace = 0;
+            }
+        }
+
+        if (this_->HasChildToIndexMapping()) {
+            for (int index = 0; index < std::ssize(this_->Children_); ++index) {
+                auto child = this_->Children_[index];
+                YT_VERIFY(this_->ChildToIndex_.emplace(child, index).second);
+            }
+        }
+    });
 }
 
-TRange<TChunkListRawPtr> TChunkList::Parents() const
+TRange<TChunkTreeRawPtr> TChunkList::Parents() const
 {
     return TRange(Parents_.begin(), Parents_.end());
 }
 
-void TChunkList::AddParent(TChunkList* parent)
+void TChunkList::AddParent(TChunkTree* parent)
 {
+    YT_VERIFY(parent->IsChunkList());
     Parents_.PushBack(parent);
 }
 
-void TChunkList::RemoveParent(TChunkList* parent)
+void TChunkList::RemoveParent(TChunkTree* parent)
 {
     Parents_.Remove(parent);
 }
@@ -339,11 +391,11 @@ TChunkList::TAppendTabletChunkLists TChunkList::GetAppendTabletChunkLists() cons
 
     TAppendTabletChunkLists appendTabletChunkLists{
         .OriginatingChunkList = Children_[0]->AsChunkList(),
-        .DeltaChunkList = Children_[1]->AsChunkList(),
+        .AppendDeltaChunkList = Children_[1]->AsChunkList(),
     };
 
     YT_VERIFY(appendTabletChunkLists.OriginatingChunkList->Kind_ == EChunkListKind::SortedDynamicTablet);
-    YT_VERIFY(appendTabletChunkLists.DeltaChunkList->Kind_ == EChunkListKind::SortedDynamicSubtablet);
+    YT_VERIFY(appendTabletChunkLists.AppendDeltaChunkList->Kind_ == EChunkListKind::SortedDynamicSubtablet);
 
     return appendTabletChunkLists;
 }
@@ -638,6 +690,9 @@ int TChunkList::GetRank() const
             YT_ABORT();
     }
 }
+
+PHOENIX_DEFINE_TYPE(TChunkList);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkList);
 
 ////////////////////////////////////////////////////////////////////////////////
 

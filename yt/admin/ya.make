@@ -12,8 +12,11 @@ IF (NOT OPENSOURCE)
         acl_dumper
         cms
         common
+        common/templates
         core
         core3
+        devcluster
+        devcluster/server
         devil-hulk
         drive_monitor
         gh_ci_vm_image_builder

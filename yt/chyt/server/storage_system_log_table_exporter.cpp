@@ -16,11 +16,17 @@
 #include <yt/yt/client/table_client/row_buffer.h>
 #include <yt/yt/client/table_client/schema.h>
 
+#include <yt/yt/core/actions/bind.h>
+
 #include <yt/yt/core/misc/error.h>
 #include <yt/yt/core/misc/statistics.h>
 
+#include <yt/yt/library/profiling/sensor.h>
+
 #include <Processors/Sinks/SinkToStorage.h>
+
 #include <Processors/Sources/SourceFromChunks.h>
+
 #include <Storages/IStorage.h>
 #include <Storages/StorageFactory.h>
 
@@ -94,7 +100,7 @@ private:
     i64 TotalBytes_ = 0;
     i64 TotalRows_ = 0;
 
-    mutable YT_DECLARE_SPIN_LOCK(NThreading::TReaderWriterSpinLock, SpinLock_);
+    mutable YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, SpinLock_);
     std::deque<DB::Chunk> Chunks_;
 };
 
@@ -362,8 +368,22 @@ public:
         , ColumnIndexToId_(GetColumnIndexToId(NameTable_, InputSchema_.GetColumnNames()))
         , OutputSchema_(BuildOutputSchema(InputSchema_, tableExtender, NameTable_))
         , TableExtender_(std::move(tableExtender))
+        , Profiler_(SystemLogTableExporterProfiler().WithTag("table_name", StorageId_.table_name))
+        , MountRetryCount_(Profiler_.Counter("/mount_retry_count"))
         , Logger(std::move(logger))
     { }
+
+    void Start()
+    {
+        TablePreparationFuture_ = BIND(&TSystemLogExporter::PrepareTable, MakeStrong(this))
+            .AsyncVia(Invoker_)
+            .Run();
+    }
+
+    void Stop()
+    {
+        TablePreparationFuture_.Cancel(TError("System log table exporter stopped"));
+    }
 
     void ConvertAndEnqueue(const DB::Block& header, const DB::Chunks& chunks)
     {
@@ -376,7 +396,7 @@ public:
             try {
                 auto block = header.cloneWithColumns(chunk.getColumns());
                 auto rowRange = ToMutableRowRange(
-                    block,
+                    {block},
                     block.getDataTypes(),
                     ColumnIndexToId_,
                     ConversionSettings_,
@@ -413,8 +433,12 @@ private:
 
     const ITableExtenderPtr TableExtender_;
 
+    const NProfiling::TProfiler Profiler_;
+    const NProfiling::TCounter MountRetryCount_;
+
     const TLogger Logger;
 
+    TFuture<void> TablePreparationFuture_;
     IArchiveReporterPtr ArchiveReporter_;
 
     static TTableSchema BuildOutputSchema(
@@ -441,12 +465,25 @@ private:
         return TTableSchema(std::move(columns), inputSchema.IsStrict(), inputSchema.IsUniqueKeys());
     }
 
+    void PrepareTable()
+    {
+        try {
+            EnsureTableReady();
+        } catch (const std::exception& ex) {
+            YT_TLOG_WARNING("Failed to prepare Cypress table during startup")
+                .With(ex);
+        }
+    }
+
     void EnsureInitialized()
     {
         // NB: System log flushing is performed in a single thread, so synchronization is not required.
         if (ArchiveReporter_) {
             return;
         }
+
+        WaitFor(TablePreparationFuture_)
+            .ThrowOnError();
 
         auto tablePath = EnsureTableReady();
 
@@ -462,7 +499,7 @@ private:
             StorageId_.getFullTableName(),
             Client_,
             Invoker_,
-            SystemLogTableExporterProfiler().WithTag("table_name", StorageId_.table_name));
+            Profiler_);
     }
 
     TYPath EnsureTableReady()
@@ -598,8 +635,20 @@ private:
         auto error = WaitFor(Client_->MountTable(GetVersionedTablePath(version)));
 
         auto innerError = error.FindMatching(NTabletClient::EErrorCode::InvalidTabletState);
-        if (innerError && innerError->Attributes().Contains("current_mount_transaction_id")) {
-            YT_TLOG_DEBUG("Mounting failed since table is locked by concurrent mount-unmount")
+        bool isConcurrentMountUnmount = innerError &&
+            (innerError->Attributes().Contains("current_mount_transaction_id") ||
+                innerError->Attributes().Find<ETabletState>("tablet_state") == ETabletState::Unmounting);
+
+        // COMPAT(buyval01): Masters predating typed mount-state errors.
+        if (isConcurrentMountUnmount || error.FindMatching([] (const TError& nestedError) {
+            const auto& message = nestedError.GetMessage();
+            return nestedError.GetCode() == NYT::EErrorCode::Generic &&
+                message.starts_with("Cannot mount tablet ") &&
+                message.ends_with(" in \"unmounting\" state");
+        }))
+        {
+            MountRetryCount_.Increment();
+            YT_TLOG_DEBUG("Mounting failed during concurrent mount-unmount")
                 .With("Version", version);
             return false;
         }
@@ -687,6 +736,20 @@ public:
     String getName() const override
     {
         return Name;
+    }
+
+    void startup() override
+    {
+        if (LogExporter_) {
+            LogExporter_->Start();
+        }
+    }
+
+    void shutdown(bool /*isDrop*/) override
+    {
+        if (LogExporter_) {
+            LogExporter_->Stop();
+        }
     }
 
     DB::Pipe read(

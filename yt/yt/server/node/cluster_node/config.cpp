@@ -521,6 +521,8 @@ void TClusterNodeDynamicConfig::Register(TRegistrar registrar)
         .DefaultNew();
     registrar.Parameter("master_connector", &TThis::MasterConnector)
         .DefaultNew();
+    registrar.Parameter("enable_network_throttler_ipc", &TThis::EnableNetworkThrottlerIpc)
+        .Default(true);
     registrar.Parameter("in_throttlers", &TThis::InThrottlers)
         .Default();
     registrar.Parameter("out_throttlers", &TThis::OutThrottlers)
@@ -563,6 +565,10 @@ void TClusterNodeDynamicConfig::Register(TRegistrar registrar)
         .DefaultNew();
     registrar.Parameter("fair_share_hierarchical_scheduler", &TThis::FairShareHierarchicalScheduler)
         .DefaultNew();
+
+    registrar.Parameter("connection_thread_pool_size", &TThis::ConnectionThreadPoolSize)
+        .GreaterThan(0)
+        .Optional();
 
     registrar.Postprocessor([] (TThis* config) {
         if (!config->JobResourceManager->CheckUserJobsCategoryLimitOnResourceUpdate) {

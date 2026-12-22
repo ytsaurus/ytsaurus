@@ -1,5 +1,7 @@
 #include "computation.h"
 
+#include "private.h"
+
 #include <yt/yt/flow/library/cpp/computation/swift_ordered_source_computation.h>
 
 #include <yt/yt/flow/library/cpp/common/registry.h>
@@ -8,6 +10,10 @@
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
 #include <yt/yt/flow/library/cpp/misc/retryable_client.h>
+
+#include <yt/yt/core/concurrency/thread_affinity.h>
+
+#include <yt/yt/core/misc/finally.h>
 
 namespace NYT::NFlow {
 
@@ -39,7 +45,9 @@ TProcessFunctionComputationBase<TBase>::TProcessFunctionComputationBase(
         this->GetContext()->StreamSpecStorage,
         this->GetKeySchema(),
         this->GetContext()->ConverterCache,
-        this->GetThrottlerFactory()))
+        this->GetThrottlerFactory(),
+        /*parameters*/ nullptr,
+        this->Tracer_))
 { }
 
 template <class TBase>
@@ -48,17 +56,26 @@ void TProcessFunctionComputationBase<TBase>::DoInit(IJobInitContextPtr initConte
     YT_VERIFY(!Function_);
 
     auto context = New<TProcessFunctionContext>();
+    context->ComputationSpec = this->GetSpec();
     context->InitContext = New<TRuntimeInitContext>(
         std::move(initContext),
         this->StateManager_,
         this->GetComputationId(),
         this->GetPartitionId(),
-        this->GetSpec()->ProcessingFunctionParameters,
-        TRegistry::Get()->ParseProcessFunctionParameters(this->GetSpec()),
+        RuntimeContext_->GetParametersNode(),
+        RuntimeContext_->GetParametersObject(),
         this->GetContext()->StaticResources,
         this->GetContext()->Profiler,
         this->GetContext()->HttpClient,
-        this->GetContext()->HttpsClient);
+        this->GetContext()->HttpsClient,
+        // The results are processed before DoProcess(), so their handlers refresh the context themselves.
+        // The epoch loop calls the handlers while the computation is alive and on its serialized invoker.
+        BIND([this] () -> IRuntimeContextPtr {
+            YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(this->GetContext()->SerializedInvoker);
+            RefreshRuntimeContext();
+            return RuntimeContext_;
+        }),
+        this->Tracer_);
     context->ClientsCache = this->GetContext()->ClientsCache;
     context->Invoker = this->GetContext()->SerializedInvoker;
     context->RetryableClient =
@@ -78,6 +95,11 @@ void TProcessFunctionComputationBase<TBase>::DoProcess(IInputContextPtr input, I
 {
     YT_VERIFY(Batch_);
     RefreshRuntimeContext();
+    RuntimeContext_->SetOutputSystemTimestampProvider(std::exchange(this->OutputSystemTimestampProvider_, {}));
+    auto resetTimestamp = Finally([runtimeContext = RuntimeContext_] {
+        runtimeContext->SetOutputSystemTimestampProvider({});
+    });
+    auto traceGuard = NDetail::CreateUserCodeTraceContextGuard();
     Batch_->Process(input, output, RuntimeContext_);
 }
 
@@ -106,6 +128,7 @@ template class TProcessFunctionComputationBase<TTransformComputation>;
 template class TProcessFunctionComputationBase<TSwiftMapComputation>;
 template class TProcessFunctionComputationBase<TTransformOrderedSourceComputation>;
 template class TProcessFunctionComputationBase<TSwiftOrderedSourceComputation>;
+template class TProcessFunctionComputationBase<TOrderedSourceComputationBase>;
 
 ////////////////////////////////////////////////////////////////////////////////
 

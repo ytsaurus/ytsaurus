@@ -3,7 +3,7 @@
 
 #include "retryable_client_spec.h"
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/api/client.h>
 #include <yt/yt/client/api/rpc_proxy/helpers.h>
@@ -13,6 +13,10 @@
 #include <yt/yt/client/transaction_client/timestamp_provider.h>
 
 #include <yt/yt/core/misc/backoff_strategy.h>
+
+#include <yt/yt/core/rpc/public.h>
+
+#include <yt/yt/core/ytree/public.h>
 
 namespace NYT::NFlow {
 
@@ -64,7 +68,7 @@ TFuture<TResult> ExecuteWithRetriesSyncImpl(
                 return makeNoMoreRetriesErrorFuture();
             }
             lastError = resultOrError;
-            if (!IsFlowRetriableError(lastError)) {
+            if (!IsFlowRetriableError(lastError).value_or(dynamicSpec->RetryUnknownErrors)) {
                 return MakeFuture<TResult>(makeError("Request attempt failed, error is not retryable").With(lastError));
             }
 
@@ -173,7 +177,7 @@ public:
     TRetryableClient(
         const NLogging::TLogger& logger,
         const TCommonStatePtr& state,
-        const std::string& component = "default")
+        const std::string& component = "/default")
         : IRetryableClient(state->UnderlyingClient)
         , Logger(logger)
         , Component_(component)
@@ -226,6 +230,12 @@ public:
             }));                                                                                  \
     }
 
+    RETRYING_METHOD(TFuture<NYson::TYsonString>, GetNode,
+        (
+            const NYPath::TYPath& path,
+            const TGetNodeOptions& options),
+        (path, options))
+
     RETRYING_METHOD(TFuture<TUnversionedLookupRowsResult>, LookupRows,
         (
             const NYPath::TYPath& path,
@@ -260,7 +270,7 @@ public:
             const TPullRowsOptions& options),
         (path, options))
 
-    RETRYING_METHOD(TFuture<NQueueClient::IQueueRowsetPtr>, PullQueue,
+    RETRYING_METHOD(TFuture<TPullQueueResult>, PullQueue,
         (
             const NYPath::TRichYPath& queuePath,
             i64 offset,
@@ -269,7 +279,7 @@ public:
             const TPullQueueOptions& options),
         (queuePath, offset, partitionIndex, rowBatchReadOptions, options))
 
-    RETRYING_METHOD(TFuture<NQueueClient::IQueueRowsetPtr>, PullQueueConsumer,
+    RETRYING_METHOD(TFuture<TPullQueueResult>, PullQueueConsumer,
         (
             const NYPath::TRichYPath& consumerPath,
             const NYPath::TRichYPath& queuePath,
@@ -313,9 +323,82 @@ IRetryableClientPtr CreateRetryableClient(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-bool IsFlowRetriableError(const TError& error, bool retryProxyBanned)
+namespace {
+
+bool HasFlowNonRetriableAttribute(const TError& error)
 {
-    return NApi::NRpcProxy::IsRetriableError(error, retryProxyBanned) ||
+    try {
+        return error.Attributes().Find<bool>(FlowNonRetriableAttribute).value_or(false);
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+bool IsMissingJobLease(const TError& error, NTransactionClient::TTransactionId jobLeaseId)
+{
+    if (!jobLeaseId || error.GetCode() != NYTree::EErrorCode::ResolveError) {
+        return false;
+    }
+    try {
+        return error.Attributes().Find<NTransactionClient::TTransactionId>("chaos_lease_id") == jobLeaseId;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+std::optional<bool> ClassifyPrerequisiteError(
+    const TError& error,
+    bool insidePrerequisite = false,
+    bool hasTransientExplanation = false)
+{
+    if (error.GetCode() == NObjectClient::EErrorCode::PrerequisiteCheckFailed) {
+        insidePrerequisite = true;
+        hasTransientExplanation = false;
+    } else if (insidePrerequisite) {
+        hasTransientExplanation |= error.GetCode() == NYT::EErrorCode::Timeout ||
+            error.GetCode() == NRpc::EErrorCode::TransportError ||
+            error.GetCode() == NRpc::EErrorCode::Unavailable;
+    }
+
+    if (error.InnerErrors().empty()) {
+        return insidePrerequisite ? std::optional(hasTransientExplanation) : std::nullopt;
+    }
+
+    std::optional<bool> result;
+    for (const auto& innerError : error.InnerErrors()) {
+        auto decision = ClassifyPrerequisiteError(innerError, insidePrerequisite, hasTransientExplanation);
+        if (decision == false) {
+            return false;
+        }
+        if (decision.has_value()) {
+            result = decision;
+        }
+    }
+    return result;
+}
+
+} // namespace
+
+std::optional<bool> IsFlowRetriableError(
+    const TError& error,
+    bool retryProxyBanned,
+    NTransactionClient::TTransactionId jobLeaseId)
+{
+    if (error.GetCode() == NYT::EErrorCode::Canceled ||
+        error.FindMatching([&] (const TError& node) {
+            return HasFlowNonRetriableAttribute(node) || IsMissingJobLease(node, jobLeaseId);
+        }))
+    {
+        return false;
+    }
+
+    // Only transient explanations within each prerequisite branch permit another lease-issuance attempt.
+    if (auto decision = ClassifyPrerequisiteError(error); decision.has_value()) {
+        return *decision;
+    }
+
+    if (NApi::NRpcProxy::IsRetriableError(error, retryProxyBanned) ||
+        error.FindMatching(NYT::EErrorCode::Timeout) ||
         error.FindMatching(NTabletClient::EErrorCode::AllWritesDisabled) ||
         error.FindMatching(NTabletClient::EErrorCode::InvalidMountRevision) ||
         error.FindMatching(NTabletClient::EErrorCode::SyncReplicaIsNotInSyncMode) ||
@@ -327,7 +410,12 @@ bool IsFlowRetriableError(const TError& error, bool retryProxyBanned)
         // wrapping an inner NoSuchTransaction; this aborts the 2PC, so the commit can be safely retried.
         error.FindMatching(NTransactionClient::EErrorCode::ParticipantFailedToPrepare) ||
         // During an in-place tablet reshard, reads can be redirected until the mount cache catches up.
-        error.FindMatching(NTabletClient::EErrorCode::TabletResharded);
+        error.FindMatching(NTabletClient::EErrorCode::TabletResharded))
+    {
+        return true;
+    }
+
+    return std::nullopt;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -23,11 +23,13 @@ PY_SRCS(
     tools/query_tracker.py
     tools/table.py
     tools/cypress.py
+    tools/flow.py
 )
 
 PEERDIR(
     yt/python/client
-    contrib/deprecated/python/starlette  # contrib/python/mcp
+    contrib/python/Jinja2
+    contrib/python/starlette  # contrib/python/mcp
     contrib/python/mcp
     contrib/python/pydantic/pydantic-2
 )

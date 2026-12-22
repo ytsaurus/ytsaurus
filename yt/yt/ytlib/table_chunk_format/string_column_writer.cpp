@@ -22,8 +22,6 @@ using namespace NYson;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-struct TStringColumnWriterBufferTag { };
-
 static const int MaxBufferSize = 32_MB;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -53,8 +51,8 @@ protected:
         DirectBuffer_ = std::make_unique<TChunkedOutputStream>(
             GetRefCountedTypeCookie<TStringColumnWriterBufferTag>(),
             MemoryUsageTracker_,
-            256_KB,
-            1_MB);
+            /*initialReserveSize*/ 4_KB,
+            /*maxReserveSize*/ 1_MB);
 
         MaxValueLength_ = 0;
         Values_.clear();
@@ -442,12 +440,21 @@ public:
 
     void WriteVersionedValues(TRange<TVersionedRow> rows) override
     {
-        DoWriteValues(rows);
+        DoWriteValues(GetColumnValues(rows, ColumnIndex_));
     }
 
     void WriteUnversionedValues(TRange<TUnversionedRow> rows) override
     {
-        DoWriteValues(rows);
+        DoWriteValues(GetColumnValues(rows, ColumnIndex_));
+    }
+
+    void WriteColumnarValues(
+        const IUnversionedColumnarRowBatch::TColumn& column,
+        i64 startIndex,
+        i64 valueCount,
+        TFunctionRef<void(TUnversionedValue)> onValue) override
+    {
+        DoWriteValues(GetColumnValues(column, startIndex, valueCount), onValue);
     }
 
     i64 GetUntrackedMemoryUsage() const
@@ -709,18 +716,19 @@ private:
         }
     }
 
-    template <class TRow>
-    void DoWriteValues(TRange<TRow> rows)
+    template <class TValues, class TOnValue = TIgnoreColumnValue>
+    void DoWriteValues(const TValues& values, const TOnValue& onValue = {})
     {
-        AddValues(rows);
+        AddValues(values, onValue);
         MemoryGuard_.SetSize(GetUntrackedMemoryUsage());
     }
 
-    template <class TRow>
-    void AddValues(TRange<TRow> rows)
+    template <class TValues, class TOnValue = TIgnoreColumnValue>
+    void AddValues(const TValues& values, const TOnValue& onValue = {})
     {
-        for (auto row : rows) {
-            const auto& unversionedValue = GetUnversionedValue(row, ColumnIndex_);
+        for (const auto& unversionedValue : values) {
+            onValue(unversionedValue);
+
             auto value = this->CaptureValue(unversionedValue);
             if (Values_.empty() || !this->AreValuesEqual(value, Values_.back())) {
                 DirectRleSize_ += value.length();

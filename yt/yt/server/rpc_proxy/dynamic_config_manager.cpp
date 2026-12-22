@@ -3,7 +3,7 @@
 #include "bootstrap.h"
 #include "config.h"
 
-#include <yt/yt/server/lib/rpc_proxy/proxy_coordinator.h>
+#include <yt/yt/server/lib/api_service/proxy_coordinator.h>
 
 #include <yt/yt/ytlib/api/native/client.h>
 #include <yt/yt/ytlib/api/native/connection.h>
@@ -58,7 +58,7 @@ private:
 
     std::vector<std::string> BaseTags_;
 
-    NThreading::TAtomicObject<std::string> ProxyRole_;
+    TAtomicObject<std::string> ProxyRole_;
 
     std::vector<std::string> GetInstanceTags() const override
     {

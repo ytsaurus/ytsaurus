@@ -20,10 +20,12 @@
 #include <Planner/PlannerContext.h>
 
 #include <Processors/Transforms/ExpressionTransform.h>
-#include <Processors/ResizeProcessor.h>
-#include <Processors/ISink.h>
-#include <Processors/ConcatProcessor.h>
+
 #include <Processors/Sources/RemoteSource.h>
+
+#include <Processors/ConcatProcessor.h>
+#include <Processors/ISink.h>
+#include <Processors/ResizeProcessor.h>
 
 #include <Interpreters/ExpressionActions.h>
 #include <Interpreters/InterpreterSelectQueryAnalyzer.h>
@@ -37,6 +39,9 @@ namespace DB::Setting {
 extern const SettingsBool extremes;
 
 extern const SettingsMaxThreads max_threads;
+
+extern const SettingsUInt64 limit;
+extern const SettingsUInt64 offset;
 
 extern const SettingsUInt64 max_network_bandwidth;
 extern const SettingsUInt64 max_network_bytes;
@@ -95,6 +100,15 @@ DB::Settings PrepareLeafJobSettings(const DB::Settings& settings)
     newSettings[DB::Setting::max_result_bytes] = 0;
     // Same as above.
     newSettings[DB::Setting::max_result_rows] = 0;
+
+    // Keep explicit zeros so they can override worker profiles.
+    for (const auto& setting : {DB::Setting::limit, DB::Setting::offset}) {
+        auto& value = newSettings[setting];
+        if (value) {
+            value = 0;
+            value.changed = false;
+        }
+    }
 
     // TODO(dakovalkov): Remove it after CHYT-670.
     // Disable query size limit for secondary queries manually
@@ -476,10 +490,20 @@ DB::Pipes TDistributedQueryExecutor::ExtractPipes()
 DB::Pipe TDistributedQueryExecutor::ExtractUnitedPipe()
 {
     auto pipe = DB::Pipe::unitePipes(std::move(Pipes_));
+    // This concat only makes sense for `ORDER BY ... LIMIT N` queries: since pipes are concatenated,
+    // a step above ReadFromYTCoordinator will read one pipe after another and stop the coordinator step
+    // execution as soon as its output reaches N rows, allowing to fire fewer secondary nodes and read less data.
+    //
+    // However, for `ORDER BY ...` queries without `LIMIT` this will prevent parallelization from happening and make
+    // secondary queries work one by one instead of simultaneously.
+    // TODO(ivanzhukov):
+    //   1. remove this concat for queries without LIMIT;
+    //   2. (optimization) dynamically decide if we should add it for LIMIT queries. E.g. it makes sense for LIMIT queries
+    //      without any WHERE filtering, but not so much for LIMIT N, where N is far greater than one secondary node
+    //      could process.
     if (QueryAnalysisResult_->ReadInOrderMode != EReadInOrderMode::None && !pipe.empty() && pipe.numOutputPorts() > 1) {
         pipe.addTransform(std::make_shared<DB::ConcatProcessor>(pipe.getHeader(), pipe.numOutputPorts()));
     }
-
     return pipe;
 }
 
@@ -543,6 +567,11 @@ std::vector<std::shared_ptr<IChytIndexStat>> TDistributedQueryExecutor::ExtractI
 DB::Header TDistributedQueryExecutor::GetOutputHeader() const
 {
     return DistributeInfo_.OutputHeader;
+}
+
+const DB::SortDescription& TDistributedQueryExecutor::GetSortDescription() const
+{
+    return DistributeInfo_.CoordinatorSortDescription;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import warnings
-from typing import Any, Optional
+from typing import Any
 
 from pymongo import ASCENDING
 from pymongo.common import MAX_MESSAGE_SIZE
@@ -33,11 +33,10 @@ _F_INDEX: dict[str, Any] = {"filename": ASCENDING, "uploadDate": ASCENDING}
 def _a_grid_in_property(
     field_name: str,
     docstring: str,
-    read_only: Optional[bool] = False,
-    closed_only: Optional[bool] = False,
+    read_only: bool | None = False,
+    closed_only: bool | None = False,
 ) -> Any:
     """Create a GridIn property."""
-
     warn_str = ""
     if docstring.startswith("DEPRECATED,"):
         warn_str = (
@@ -59,7 +58,8 @@ def _a_grid_in_property(
             warnings.warn(warn_str, stacklevel=2, category=DeprecationWarning)
         if self._closed:
             raise InvalidOperation(
-                "AsyncGridIn does not support __setattr__ after being closed(). Set the attribute before closing the file or use AsyncGridIn.set() instead"
+                "AsyncGridIn does not support __setattr__ after being closed(). "
+                "Set the attribute before closing the file or use AsyncGridIn.set() instead"
             )
         self._file[field_name] = value
 
@@ -96,8 +96,8 @@ def _a_grid_out_property(field_name: str, docstring: str) -> Any:
 def _grid_in_property(
     field_name: str,
     docstring: str,
-    read_only: Optional[bool] = False,
-    closed_only: Optional[bool] = False,
+    read_only: bool | None = False,
+    closed_only: bool | None = False,
 ) -> Any:
     """Create a GridIn property."""
     warn_str = ""

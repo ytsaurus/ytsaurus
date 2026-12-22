@@ -153,8 +153,14 @@ void TBundleControllerDynamicConfig::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("offline_instance_grace_period", &TThis::OfflineInstanceGracePeriod)
         .Default();
+    registrar.Parameter("decommissioned_node_drain_timeout", &TThis::DecommissionedNodeDrainTimeout)
+        .Default();
     registrar.Parameter("deallocate_offline_instance_after", &TThis::DeallocateOfflineInstanceAfter)
         .Default();
+
+    registrar.Parameter("max_stuck_allocations_to_retry", &TThis::MaxStuckAllocationsToRetry)
+        .GreaterThanOrEqual(0)
+        .Default(10);
 
     registrar.Parameter("max_concurrent_cypress_write_requests", &TThis::MaxConcurrentCypressWriteRequests)
         .Default(50);
@@ -181,6 +187,12 @@ void TBundleControllerDynamicConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("use_data_node_racks", &TThis::UseDataNodeRacks)
         .Default(false);
+
+    registrar.Parameter("use_zone_documents", &TThis::UseZoneDocuments)
+        .Default(false);
+
+    registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
+        .DefaultNew();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

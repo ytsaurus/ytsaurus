@@ -441,7 +441,7 @@ SELECT Udf(Foo::Bar, "4.5" as Cpu, "100M" as ExtraMem)(1);
 ```
 
 
-## CurrentUtc... {#current-utc}
+## CurrentUtc... {#current-utc} {#currentutcdate}
 
 `CurrentUtcDate()`, `CurrentUtcDatetime()` и `CurrentUtcTimestamp()` - получение текущей даты и/или времени в UTC. Тип данных результата указан в конце названия функции.
 
@@ -589,7 +589,7 @@ SELECT MIN_OF(1, 2, 3);
 ```
 
 
-## AsTuple, AsStruct, AsList, AsDict, AsSet, AsListStrict, AsDictStrict и AsSetStrict {#as-container}
+## AsTuple, AsStruct, AsList, AsDict, AsSet, AsListStrict, AsDictStrict и AsSetStrict {#as-container} {#aslist} {#asstruct} {#astuple}
 
 Создает контейнеры соответствующих типов. Также доступна [операторная запись](#containerliteral) литералов контейнеров.
 
@@ -897,7 +897,7 @@ Untag(Tagged<T, tagName>?)->T?
 
 ## TablePath {#tablepath}
 
-Доступ к текущему имени таблицы, что бывает востребовано при использовании [CONCAT](../syntax/select/concat.md#concat), [RANGE](../syntax/select/concat.md#range) и других подобных механизмов.
+Доступ к текущему имени таблицы, что бывает востребовано при использовании [CONCAT](../syntax/select/concat.md), [RANGE](../syntax/select/concat.md) и других подобных механизмов.
 
 #### Сигнатура
 
@@ -964,7 +964,7 @@ SELECT TableName(Path, "yt") FROM cluster.FOLDER(folder_name);
 TableRecordIndex()->Uint64
 ```
 
-Аргументов нет. При использовании в сочетании с [CONCAT](../syntax/select/concat.md#concat), [RANGE](../syntax/select/concat.md#range) и другими подобными механизмами нумерация начинается заново для каждой таблицы на входе. В случае использования в некорректном контексте возвращает 0.
+Аргументов нет. При использовании в сочетании с [CONCAT](../syntax/select/concat.md), [RANGE](../syntax/select/concat.md) и другими подобными механизмами нумерация начинается заново для каждой таблицы на входе. В случае использования в некорректном контексте возвращает 0.
 
 #### Пример
 
@@ -989,7 +989,54 @@ TableRow()->Struct
 SELECT TableRow() FROM my_table;
 ```
 
-## FileContent и FilePath {#file-content-path}
+## DynamicImport {#dynamicimport}
+
+Возвращает выражение из динамической библиотеки, объявленной в запросе. Например, если библиотека `example` экспортирует лямбда-функцию `$twice`, её можно получить вызовом `DynamicImport('example', '$twice')`.
+
+#### Сигнатура
+
+```yql
+DynamicImport('moduleName', 'symbol')
+```
+
+Сначала объявите библиотеку в запросе. Для этого передайте её имя и код в [`PRAGMA DynamicLibrary`](../syntax/pragma/file.md#dynamiclibrary).
+
+Оба аргумента `DynamicImport` должны быть непустыми строковыми литералами.
+
+* `moduleName` — имя библиотеки из первого аргумента `PRAGMA DynamicLibrary`. Укажите его без префикса `/dynlib/`. Имя не должно содержать символ `/`.
+* `symbol` — имя выражения, которое экспортирует библиотека. Оно должно в точности совпадать с именем в `EXPORT`. Для библиотек на SQL сохраните знак `$` в начале имени.
+
+#### Как использовать результат
+
+Результат можно присвоить именованному выражению. Способ вызова зависит от того, что вы импортировали.
+
+* Лямбда-функция — `$function(...)`.
+* Действие — `DO $action(...)`.
+* Шаблон подзапроса — `SELECT * FROM $query(...)`.
+
+Если YQL не найдёт библиотеку или она не экспортирует выражение с указанным именем, запрос завершится ошибкой.
+
+#### Доступность
+
+Функция доступна с версии языка [2026.03](../changelog/2026.03.md#dynamic-libraries).
+
+#### Пример
+
+Строка `$content` содержит код библиотеки. Функция `$twice` удваивает свой аргумент, а `EXPORT` делает её доступной для импорта.
+
+```yql
+$content = @@
+    $twice = ($x) -> { RETURN $x * 2; };
+    EXPORT $twice;
+@@;
+PRAGMA DynamicLibrary('example', $content);
+$twice = DynamicImport('example', '$twice');
+SELECT $twice(21);
+```
+
+`PRAGMA DynamicLibrary` связывает имя `example` с кодом из `$content`. Функция `DynamicImport` находит в этой библиотеке `$twice`. Запрос вызывает её с аргументом `21` и возвращает `42`.
+
+## FileContent и FilePath {#file-content-path} {#filecontent}
 
 Как {% if audience == "internal" %}[консольный]({{yql.link}}/docs/yt/interfaces/cli){% else %}консольный{% endif %}, так и {% if audience == "internal" %}[веб]({{yql.link}}/docs/yt/interfaces/web){% else %}веб{% endif %}-интерфейсы позволяют «прикладывать» к запросу произвольные именованные файлы. С помощью этих функций можно по имени приложенного файла получить его содержимое или путь в «песочнице» и в дальнейшем использовать в запросе произвольным образом.
 
@@ -1022,7 +1069,7 @@ FolderPath(String)->String
 
 Аргумент — строка с префиксом среди алиасов.
 
-Также см. [PRAGMA File](../syntax/pragma/file.md#file) и [PRAGMA Folder](../syntax/pragma/file.md#folder).
+Также см. [PRAGMA File](../syntax/pragma/file.md#file){% if audience == "internal" %} и [PRAGMA Folder](../syntax/pragma/file.md#folder){% endif %}.
 
 #### Примеры
 
@@ -1491,8 +1538,6 @@ SELECT
 ```yql
 TestBit(T, Uint8)->Bool
 TestBit(T?, Uint8)->Bool?
-TestBit(String, Uint8)->Bool?
-TestBit(String?, Uint8)->Bool?
 
 ClearBit(T, Uint8)->T
 ClearBit(T?, Uint8)->T?
@@ -1506,22 +1551,31 @@ FlipBit(T?, Uint8)->T?
 
 Аргументы:
 
-1. Беззнаковое число, над которым выполнять требуемую операцию. `TestBit` также реализован и для строк (см. ниже описание).
+1. Беззнаковое число. В `TestBit` также можно передать [строку](#testbit-strings).
 2. Номер бита.
 
-`TestBit` возвращает `true/false`. Остальные функции возвращают копию своего первого аргумента с проведенным соответствующим преобразованием.
+`TestBit` проверяет, установлен ли бит. Остальные функции возвращают копию первого аргумента с изменённым битом.
 
-`TestBit` для строковых аргументов работает следующим образом:
+### Строковые аргументы TestBit {#testbit-strings}
 
-1. По второму аргументу (номеру бита) выбирается соответствующий байт *с начала строки*.
-2. Затем в выбранном байте выбирается соответствующий младший бит.
+Для `String` и `Utf8` функция `TestBit` отсчитывает байты от начала строки, а биты в каждом байте — от младшего к старшему. Нумерация начинается с нуля. Если строка задана, но бита с таким номером нет, результат проверки — `false`.
+
+По умолчанию тип результата и обработка `NULL` зависят от версии языка.
+
+#|
+|| **Аргумент** | **До версии 2026.03** | **Начиная с версии [2026.03](../changelog/2026.03.md#testbit)** ||
+|| `String` или `Utf8` | `Bool?` | `Bool` ||
+|| `String?` или `Utf8?` | `Bool?`, для `NULL` — `Just(false)` | `Bool?`, для `NULL` — `NULL` ||
+|#
+
+Чтобы изменить это поведение, используйте прагму [TestBitStringSemantics](../syntax/pragma/global.md#testbitstringsemantics).
 
 #### Примеры
 
 ```yql
 SELECT
     TestBit(1u, 0), -- true
-    TestBit('ax', 12) -- true (второй байт, четвертый бит)
+    TestBit('ax', 12), -- true (второй байт, бит с номером 4)
     SetBit(8u, 0); -- 9
 ```
 

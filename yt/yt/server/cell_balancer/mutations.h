@@ -35,6 +35,7 @@ public:
 
     TIndexedEntries<TAllocationRequest> NewAllocations;
     TIndexedEntries<TAllocationRequest> ChangedAllocations;
+    TIndexedEntries<TStuckAllocation> NewStuckAllocations;
     TIndexedEntries<TDeallocationRequest> NewDeallocations;
     TIndexedEntries<TBundleControllerState> ChangedStates;
     TMutationMap<TBundleControllerInstanceAnnotations> ChangedNodeAnnotations;

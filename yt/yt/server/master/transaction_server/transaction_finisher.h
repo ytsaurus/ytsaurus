@@ -4,6 +4,9 @@
 
 #include <yt/yt/server/master/cell_master/public.h>
 
+#include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
+
 #include <yt/yt/core/rpc/authentication_identity.h>
 
 #include <yt/yt/library/profiling/producer.h>
@@ -17,7 +20,11 @@ struct TTransactionFinishRequestBase
     NRpc::TAuthenticationIdentity AuthenticationIdentity;
     NRpc::TMutationId MutationId;
 
-    void Persist(const NCellMaster::TPersistenceContext& context);
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    PHOENIX_DECLARE_TYPE(TTransactionFinishRequestBase, 0xcdcf15e5);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TTransactionFinishRequestBase);
 };
 
 struct TTransactionCommitRequest
@@ -25,20 +32,26 @@ struct TTransactionCommitRequest
 {
     std::vector<TTransactionId> PrerequisiteTransactionIds;
 
-    void Persist(const NCellMaster::TPersistenceContext& context);
+    PHOENIX_DECLARE_TYPE(TTransactionCommitRequest, 0xae48a82b);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TTransactionCommitRequest);
 };
 
 struct TTransactionAbortRequest
     : public TTransactionFinishRequestBase
 {
-    bool Force;
+    bool Force = false;
 
-    void Persist(const NCellMaster::TPersistenceContext& context);
+    PHOENIX_DECLARE_TYPE(TTransactionAbortRequest, 0xab72ad24);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TTransactionAbortRequest);
 };
 
 struct TTransactionExpirationRequest
 {
-    void Persist(const NCellMaster::TPersistenceContext& context);
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    PHOENIX_DECLARE_TYPE(TTransactionExpirationRequest, 0xd8c2e675);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TTransactionExpirationRequest);
 };
 
 using TTransactionFinishRequest = std::variant<
@@ -87,6 +100,8 @@ struct ITransactionFinisher
     virtual TFuture<void> EndRequestAndGetFailedCommitCompletionFuture(
         NRpc::TRequestId requestId,
         TTransactionId transactionId) = 0;
+
+    virtual NYTree::IYPathServicePtr GetOrchidService() = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(ITransactionFinisher)

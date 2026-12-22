@@ -12,7 +12,7 @@
 #include <yt/yt/core/concurrency/throughput_throttler.h>
 #include <yt/yt/core/profiling/timing.h>
 
-#include <library/cpp/yt/threading/spin_lock.h>
+#include <library/cpp/yt/system/spin_lock.h>
 
 namespace NYT::NNbd::NChunk {
 
@@ -37,6 +37,7 @@ public:
         IInvokerPtr invoker,
         IChannelPtr channel,
         TSessionId sessionId,
+        IMemoryUsageTrackerPtr pageCacheMemoryTracker,
         TLogger logger)
         : ExportId_(std::move(exportId))
         , Config_(std::move(config))
@@ -50,11 +51,13 @@ public:
             Invoker_,
             std::move(channel),
             sessionId,
+            std::move(pageCacheMemoryTracker),
             Logger))
     {
         TNbdProfilerCounters::Get()->GetCounter(
-            TNbdProfilerCounters::MakeTagSet(SensorTag_), "/device/created")
-                .Increment(1);
+            TNbdProfilerCounters::MakeTagSet(SensorTag_),
+            "/device/created")
+            .Increment(1);
 
         YT_TLOG_INFO("Created chunk block device")
             .With("Size", Config_->Size)
@@ -64,8 +67,9 @@ public:
     ~TChunkBlockDevice()
     {
         TNbdProfilerCounters::Get()->GetCounter(
-            TNbdProfilerCounters::MakeTagSet(SensorTag_), "/device/removed")
-                .Increment(1);
+            TNbdProfilerCounters::MakeTagSet(SensorTag_),
+            "/device/removed")
+            .Increment(1);
 
         YT_TLOG_INFO("Destructing chunk block device")
             .With("Size", Config_->Size)
@@ -528,6 +532,7 @@ private:
         IInvokerPtr invoker,
         IChannelPtr channel,
         TSessionId sessionId,
+        IMemoryUsageTrackerPtr pageCacheMemoryTracker,
         const TLogger& logger)
     {
         auto chunkHandler = CreateChunkHandler(
@@ -542,6 +547,7 @@ private:
                 config->PageCache,
                 std::move(chunkHandler),
                 invoker,
+                std::move(pageCacheMemoryTracker),
                 logger);
         }
         return chunkHandler;
@@ -597,6 +603,7 @@ IBlockDevicePtr CreateChunkBlockDevice(
     IInvokerPtr invoker,
     IChannelPtr channel,
     TSessionId sessionId,
+    IMemoryUsageTrackerPtr pageCacheMemoryTracker,
     TLogger logger)
 {
     return New<TChunkBlockDevice>(
@@ -607,6 +614,7 @@ IBlockDevicePtr CreateChunkBlockDevice(
         std::move(invoker),
         std::move(channel),
         sessionId,
+        std::move(pageCacheMemoryTracker),
         std::move(logger));
 }
 

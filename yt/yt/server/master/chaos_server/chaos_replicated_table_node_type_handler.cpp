@@ -117,6 +117,10 @@ private:
                 .With("constraints", constraints);
         }
 
+        if (combinedAttributes->Contains(EInternedAttributeKey::HunkStorageId.Unintern())) {
+            THROW_ERROR_EXCEPTION("Hunk storage is not supported for chaos replicated tables");
+        }
+
         const auto& tableManager = this->GetBootstrap()->GetTableManager();
         // NB: Chaos replicated table is always native.
         auto effectiveTableSchema = tableManager->ProcessSchemaFromAttributes(
@@ -255,7 +259,7 @@ private:
         TBase::DoClone(sourceNode, clonedTrunkNode, inheritedAttributes, factory, mode, account);
 
         const auto& chaosManager = GetBootstrap()->GetChaosManager();
-        chaosManager->SetChaosCellBundle(clonedTrunkNode, sourceNode->GetTrunkNode()->ChaosCellBundle().Get());
+        chaosManager->SetChaosCellBundle(clonedTrunkNode, sourceNode->GetChaosCellBundle());
 
         clonedTrunkNode->SetReplicationCardId(sourceNode->GetReplicationCardId());
         // NB: Cannot share ownership.
@@ -273,8 +277,7 @@ private:
         TBase::DoSerializeNode(node, context);
 
         using NYT::Save;
-        const auto& chaosCellBundle = node->GetTrunkNode()->ChaosCellBundle();
-        Save(*context, chaosCellBundle);
+        Save(*context, node->GetChaosCellBundle());
         Save(*context, node->GetReplicationCardId());
         Save(*context, node->GetOwnsReplicationCard());
     }

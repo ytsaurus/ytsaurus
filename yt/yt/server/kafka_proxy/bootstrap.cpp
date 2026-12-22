@@ -28,17 +28,19 @@
 
 #include <yt/yt/client/logging/dynamic_table_log_writer.h>
 
-#include <yt/yt/library/orchid/orchid_service.h>
-
 #include <yt/yt/library/auth_server/authentication_manager.h>
 
+#include <yt/yt/library/fusion/service_locator.h>
+
 #include <yt/yt/library/monitoring/http_integration.h>
+
+#include <yt/yt/library/orchid/orchid_service.h>
+
+#include <yt/yt/library/profiling/solomon/exporter.h>
 
 #include <yt/yt/library/program/build_attributes.h>
 #include <yt/yt/library/program/config.h>
 #include <yt/yt/library/program/helpers.h>
-
-#include <yt/yt/library/fusion/service_locator.h>
 
 #include <yt/yt/core/bus/tcp/server.h>
 
@@ -48,6 +50,8 @@
 #include <yt/yt/core/http/server.h>
 
 #include <yt/yt/core/https/server.h>
+
+#include <yt/yt/core/misc/configurable_singleton_def.h>
 
 #include <yt/yt/core/net/local_address.h>
 
@@ -59,22 +63,21 @@
 
 #include <yt/yt/core/ytree/virtual.h>
 
-#include <yt/yt/core/misc/configurable_singleton_def.h>
-
 namespace NYT::NKafkaProxy {
 
 using namespace NAdmin;
 using namespace NApi;
 using namespace NAuth;
-using namespace NBus;
 using namespace NBus::NTcp;
+using namespace NBus;
 using namespace NConcurrency;
+using namespace NFusion;
 using namespace NKafka;
 using namespace NMonitoring;
 using namespace NOrchid;
-using namespace NYTree;
-using namespace NFusion;
+using namespace NProfiling;
 using namespace NServer;
+using namespace NYTree;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -218,7 +221,7 @@ private:
             TCypressRegistrarOptions options{
                 .RootPath = Format("%v/%v", KafkaProxiesInstancesPath, NNet::BuildServiceAddress(
                     NNet::GetLocalHostName(),
-                    Config_->Port)),
+                    Config_->Server->Port)),
                 .OrchidRemoteAddresses = GetLocalAddresses(/*addresses*/ {}, Config_->RpcPort),
                 .ExpireSelf = true,
             };
@@ -274,9 +277,10 @@ private:
             groupCoordinatorManager);
 
         Server_ = CreateServer(
-            Config_,
+            Config_->Server,
             Poller_,
             Acceptor_,
+            GetControlInvoker(),
             RequestHandler_);
 
         RpcServer_ = NRpc::NBus::CreateBusServer(CreateBusServer(Config_->BusServer));
@@ -323,6 +327,7 @@ private:
         Acceptor_->SetThreadCount(newConfig->AcceptorThreadCount);
 
         RequestHandler_->OnDynamicConfigChanged(newConfig);
+        ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(newConfig->SolomonExporter);
     }
 };
 

@@ -7,6 +7,7 @@ import (
 	"go.ytsaurus.tech/yt/chyt/controller/internal/app"
 	"go.ytsaurus.tech/yt/chyt/controller/internal/chyt"
 	"go.ytsaurus.tech/yt/chyt/controller/internal/jupyt"
+	"go.ytsaurus.tech/yt/chyt/controller/internal/livy"
 	"go.ytsaurus.tech/yt/chyt/controller/internal/strawberry"
 )
 
@@ -24,17 +25,17 @@ func doInitCluster() error {
 	loadConfig(flagConfigPath, &config)
 	config.StrawberryRoot = getStrawberryRoot(config.StrawberryRoot)
 
-	if !slices.Contains(config.Families, "chyt") {
-		config.Families = append(config.Families, "chyt")
-	}
-
-	familyToInitializerFactory := map[string]strawberry.ClusterInitializerFactory{
-		"chyt": chyt.NewClusterInitializer,
+	familyToInitializerFactory := make(map[string]strawberry.ClusterInitializerFactory)
+	if slices.Contains(config.Families, "chyt") {
+		familyToInitializerFactory["chyt"] = chyt.NewClusterInitializer
 	}
 	if slices.Contains(config.Families, "jupyt") {
 		familyToInitializerFactory["jupyt"] = jupyt.NewClusterInitializer
 	}
-	registerDQClusterInitializer(familyToInitializerFactory, config.Families)
+	if slices.Contains(config.Families, "livy") {
+		familyToInitializerFactory["livy"] = livy.NewClusterInitializer
+	}
+	registerDQClusterInitializer(familyToInitializerFactory, config.Families, config.Proxy, config.Controllers["dq"])
 
 	clusterInitializer := app.NewClusterInitializer(&config, familyToInitializerFactory)
 	return clusterInitializer.InitCluster()

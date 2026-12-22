@@ -463,6 +463,9 @@ struct TClusterNodeDynamicConfig
     //! Master connector configuration.
     TMasterConnectorDynamicConfigPtr MasterConnector;
 
+    //! Whether network fair throttlers share quota with other processes via IPC.
+    bool EnableNetworkThrottlerIpc;
+
     //! Bucket configuration for in network throttlers.
     THashMap<std::string, NConcurrency::TFairThrottlerBucketConfigPtr> InThrottlers;
 
@@ -511,6 +514,8 @@ struct TClusterNodeDynamicConfig
     std::optional<int> AuxPollerThreadCount;
 
     NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
+
+    std::optional<int> ConnectionThreadPoolSize;
 
     REGISTER_YSON_STRUCT(TClusterNodeDynamicConfig);
 

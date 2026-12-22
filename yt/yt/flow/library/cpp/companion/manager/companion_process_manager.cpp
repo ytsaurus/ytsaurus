@@ -4,7 +4,7 @@
 
 #include <yt/yt/flow/library/cpp/companion/client/config.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/misc/fs.h>
 #include <yt/yt/library/process/process.h>
@@ -24,8 +24,22 @@ TCompanionProcessManager::TCompanionProcessManager(
     const NLogging::TLogger logger,
     const NProfiling::TProfiler profiler,
     const IStatusProfilerPtr& statusProfiler,
-    const TCompanionEntrypointPtr& entrypoint)
-    : TProcessManagerBase(invoker, companionClient, backoffOptions, restartDelay, healthCheckInterval, startupGracePeriod, metricsCollectionInterval, logger, profiler, statusProfiler)
+    const TCompanionEntrypointPtr& entrypoint,
+    TCompanionExecutionConfigPtr companionConfig,
+    std::shared_ptr<TTempDir> socketDirectory)
+    : TProcessManagerBase(
+        invoker,
+        companionClient,
+        backoffOptions,
+        restartDelay,
+        healthCheckInterval,
+        startupGracePeriod,
+        metricsCollectionInterval,
+        logger,
+        profiler,
+        statusProfiler,
+        std::move(companionConfig),
+        std::move(socketDirectory))
     , Entrypoint_(entrypoint)
 { }
 
@@ -45,23 +59,16 @@ void TCompanionProcessManager::ValidateParameters() const
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TIntrusivePtr<TProcessBase> TCompanionProcessManager::CreateProcessIncarnation()
+TIntrusivePtr<TProcessBase> TCompanionProcessManager::CreateProcessIncarnation(const TCompanionExecutionConfigPtr& config)
 {
     YT_TLOG_INFO("Spawning companion process")
         .With("Executable", Entrypoint_->Executable)
         .With("Args", Entrypoint_->Args)
-        .With("CompanionPort", CompanionConfig_->Port);
+        .With("CompanionPort", config->Port)
+        .With("UnixDomainSocketPath", config->UnixDomainSocketPath);
 
-    auto process = New<TSimpleProcess>(TString(Entrypoint_->Executable), /*copyEnv*/ true);
+    auto process = CreateProcessWithEnvironment(Entrypoint_->Executable, Entrypoint_->Env, config);
     process->AddArguments(Entrypoint_->Args);
-
-    // Not logged: the config may carry HTTPS client credentials.
-    auto configTxt = NYson::ConvertToYsonString(CompanionConfig_, NYson::EYsonFormat::Text);
-    process->AddEnvVar(Format("YT_FLOW_COMPANION_CONFIG=%v", configTxt));
-
-    for (const auto& [name, value] : Entrypoint_->Env) {
-        process->AddEnvVar(Format("%v=%v", name, value));
-    }
     return process;
 }
 

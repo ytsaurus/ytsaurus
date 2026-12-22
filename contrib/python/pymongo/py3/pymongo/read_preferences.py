@@ -22,7 +22,7 @@ from __future__ import annotations
 import warnings
 from collections import abc
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any
 
 from pymongo import max_staleness_selectors
 from pymongo.errors import ConfigurationError
@@ -55,7 +55,7 @@ _Hedge = Mapping[str, Any]
 _TagSets = Sequence[Mapping[str, Any]]
 
 
-def _validate_tag_sets(tag_sets: Optional[_TagSets]) -> Optional[_TagSets]:
+def _validate_tag_sets(tag_sets: _TagSets | None) -> _TagSets | None:
     """Validate tag sets for a MongoClient."""
     if tag_sets is None:
         return tag_sets
@@ -97,7 +97,7 @@ def _validate_max_staleness(max_staleness: Any) -> int:
     return max_staleness
 
 
-def _validate_hedge(hedge: Optional[_Hedge]) -> Optional[_Hedge]:
+def _validate_hedge(hedge: _Hedge | None) -> _Hedge | None:
     """Validate hedge."""
     if hedge is None:
         return None
@@ -106,7 +106,9 @@ def _validate_hedge(hedge: Optional[_Hedge]) -> Optional[_Hedge]:
         raise TypeError(f"hedge must be a dictionary, not {hedge!r}")
 
     warnings.warn(
-        "The read preference 'hedge' option is deprecated in PyMongo 4.12+ because hedged reads are deprecated in MongoDB version 8.0+. Support for 'hedge' will be removed in PyMongo 5.0.",
+        "The read preference 'hedge' option is deprecated in PyMongo 4.12+ because hedged reads "
+        "are deprecated in MongoDB version 8.0+. Support for 'hedge' will be removed in "
+        "PyMongo 5.0.",
         DeprecationWarning,
         stacklevel=4,
     )
@@ -121,9 +123,9 @@ class _ServerMode:
     def __init__(
         self,
         mode: int,
-        tag_sets: Optional[_TagSets] = None,
+        tag_sets: _TagSets | None = None,
         max_staleness: int = -1,
-        hedge: Optional[_Hedge] = None,
+        hedge: _Hedge | None = None,
     ) -> None:
         self.__mongos_mode = _MONGOS_MODES[mode]
         self.__mode = mode
@@ -160,16 +162,18 @@ class _ServerMode:
 
     @property
     def tag_sets(self) -> _TagSets:
-        """Set ``tag_sets`` to a list of dictionaries like [{'dc': 'ny'}] to
-        read only from members whose ``dc`` tag has the value ``"ny"``.
+        """Set ``tag_sets`` to a list of dictionaries like ``[{'dc': 'ny'}]``.
+
+        Reads only from members whose ``dc`` tag has the value ``"ny"``.
         To specify a priority-order for tag sets, provide a list of
         tag sets: ``[{'dc': 'ny'}, {'dc': 'la'}, {}]``. A final, empty tag
         set, ``{}``, means "read from any member that matches the mode,
         ignoring tags." MongoClient tries each set of tags in turn
         until it finds a set of tags with at least one matching member.
+
         For example, to only send a query to an analytic node::
 
-           Nearest(tag_sets=[{"node":"analytics"}])
+           Nearest(tag_sets=[{"node": "analytics"}])
 
         Or using :class:`SecondaryPreferred`::
 
@@ -182,15 +186,20 @@ class _ServerMode:
 
     @property
     def max_staleness(self) -> int:
-        """The maximum estimated length of time (in seconds) a replica set
-        secondary can fall behind the primary in replication before it will
-        no longer be selected for operations, or -1 for no maximum.
+        """The maximum estimated time (in seconds) a secondary can fall behind.
+
+        This is the estimated length of time a replica set secondary can fall
+        behind the primary in replication before it will no longer be selected
+        for operations, or -1 for no maximum.
         """
         return self.__max_staleness
 
     @property
-    def hedge(self) -> Optional[_Hedge]:
-        """**DEPRECATED** - The read preference 'hedge' option is deprecated in PyMongo 4.12+ because hedged reads are deprecated in MongoDB version 8.0+. Support for 'hedge' will be removed in PyMongo 5.0.
+    def hedge(self) -> _Hedge | None:
+        """**DEPRECATED** - The read preference 'hedge' option is deprecated in PyMongo 4.12+.
+
+        Hedged reads are deprecated in MongoDB version 8.0+. Support for 'hedge' will be removed
+        in PyMongo 5.0.
 
         The read preference ``hedge`` parameter.
 
@@ -214,7 +223,9 @@ class _ServerMode:
         """
         if self.__hedge is not None:
             warnings.warn(
-                "The read preference 'hedge' option is deprecated in PyMongo 4.12+ because hedged reads are deprecated in MongoDB version 8.0+. Support for 'hedge' will be removed in PyMongo 5.0.",
+                "The read preference 'hedge' option is deprecated in PyMongo 4.12+ because hedged "
+                "reads are deprecated in MongoDB version 8.0+. Support for 'hedge' will be removed "
+                "in PyMongo 5.0.",
                 DeprecationWarning,
                 stacklevel=2,
             )
@@ -234,9 +245,12 @@ class _ServerMode:
         return 0 if self.__max_staleness == -1 else 5
 
     def __repr__(self) -> str:
-        return f"{self.name}(tag_sets={self.__tag_sets!r}, max_staleness={self.__max_staleness!r}, hedge={self.__hedge!r})"
+        return (
+            f"{self.name}(tag_sets={self.__tag_sets!r}, "
+            f"max_staleness={self.__max_staleness!r}, hedge={self.__hedge!r})"
+        )
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         if isinstance(other, _ServerMode):
             return (
                 self.mode == other.mode
@@ -248,7 +262,7 @@ class _ServerMode:
 
     __hash__ = None  # type: ignore[assignment]
 
-    def __ne__(self, other: Any) -> bool:
+    def __ne__(self, other: object) -> bool:
         return not self == other
 
     def __getstate__(self) -> dict[str, Any]:
@@ -297,7 +311,7 @@ class Primary(_ServerMode):
     def __repr__(self) -> str:
         return "Primary()"
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         if isinstance(other, _ServerMode):
             return other.mode == _PRIMARY
         return NotImplemented
@@ -336,9 +350,9 @@ class PrimaryPreferred(_ServerMode):
 
     def __init__(
         self,
-        tag_sets: Optional[_TagSets] = None,
+        tag_sets: _TagSets | None = None,
         max_staleness: int = -1,
-        hedge: Optional[_Hedge] = None,
+        hedge: _Hedge | None = None,
     ) -> None:
         super().__init__(_PRIMARY_PREFERRED, tag_sets, max_staleness, hedge)
 
@@ -378,9 +392,9 @@ class Secondary(_ServerMode):
 
     def __init__(
         self,
-        tag_sets: Optional[_TagSets] = None,
+        tag_sets: _TagSets | None = None,
         max_staleness: int = -1,
-        hedge: Optional[_Hedge] = None,
+        hedge: _Hedge | None = None,
     ) -> None:
         super().__init__(_SECONDARY, tag_sets, max_staleness, hedge)
 
@@ -421,9 +435,9 @@ class SecondaryPreferred(_ServerMode):
 
     def __init__(
         self,
-        tag_sets: Optional[_TagSets] = None,
+        tag_sets: _TagSets | None = None,
         max_staleness: int = -1,
-        hedge: Optional[_Hedge] = None,
+        hedge: _Hedge | None = None,
     ) -> None:
         super().__init__(_SECONDARY_PREFERRED, tag_sets, max_staleness, hedge)
 
@@ -465,9 +479,9 @@ class Nearest(_ServerMode):
 
     def __init__(
         self,
-        tag_sets: Optional[_TagSets] = None,
+        tag_sets: _TagSets | None = None,
         max_staleness: int = -1,
-        hedge: Optional[_Hedge] = None,
+        hedge: _Hedge | None = None,
     ) -> None:
         super().__init__(_NEAREST, tag_sets, max_staleness, hedge)
 
@@ -522,7 +536,7 @@ _ALL_READ_PREFERENCES = (Primary, PrimaryPreferred, Secondary, SecondaryPreferre
 
 
 def make_read_preference(
-    mode: int, tag_sets: Optional[_TagSets], max_staleness: int = -1
+    mode: int, tag_sets: _TagSets | None, max_staleness: int = -1
 ) -> _ServerMode:
     if mode == _PRIMARY:
         if tag_sets not in (None, [{}]):
@@ -549,9 +563,11 @@ class ReadPreference:
 
     Apps can also create a custom read preference, for example::
 
-       Nearest(tag_sets=[{"node":"analytics"}])
+       Nearest(tag_sets=[{"node": "analytics"}])
 
-    See `Read and Write Settings <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/crud/configure/#read-and-write-settings>`_ for code examples.
+    See `Read and Write Settings
+    <https://www.mongodb.com/docs/languages/python/pymongo-driver/current/crud/configure/#read-and-write-settings>`_
+    for code examples.
 
     A read preference is used in three cases:
 
@@ -614,7 +630,7 @@ def read_pref_mode_from_name(name: str) -> int:
 class MovingAverage:
     """Tracks an exponentially-weighted moving average."""
 
-    average: Optional[float]
+    average: float | None
 
     def __init__(self) -> None:
         self.average = None
@@ -629,7 +645,7 @@ class MovingAverage:
             # average with alpha = 0.2.
             self.average = 0.8 * self.average + 0.2 * sample
 
-    def get(self) -> Optional[float]:
+    def get(self) -> float | None:
         """Get the calculated average, or None if no samples yet."""
         return self.average
 

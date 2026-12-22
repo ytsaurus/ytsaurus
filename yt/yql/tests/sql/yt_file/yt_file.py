@@ -7,8 +7,8 @@ import yql_utils
 import yatest.common
 from yql_utils import execute, get_tables, get_files, get_http_files, get_table_clusters, \
     KSV_ATTR, yql_binary_path, is_xfail, is_canonize_peephole, is_peephole_use_blocks, is_canonize_lineage, \
-    is_skip_forceblocks, get_param, normalize_source_code_path, replace_vals, get_gateway_cfg_suffix, \
-    do_custom_query_check, stable_result_file, stable_table_file, is_with_final_result_issues, get_langver, \
+    is_skip_forceblocks, get_param, normalize_source_code_path, replace_vals, \
+    do_custom_query_check, stable_result_file, stable_table_file, get_langver, \
     get_gateway_cfg_patch
 from yqlrun import YQLRun
 
@@ -17,7 +17,7 @@ from test_file_common import run_file, run_file_no_cache, get_gateways_config
 
 from yt.yql.tests.common.test_framework.test_utils import infer_yt_schema
 
-DEFAULT_LANG_VER = '2025.01'
+DEFAULT_LANG_VER = '2026.01'
 ASTDIFF_PATH = yql_binary_path('yql/essentials/tools/astdiff/astdiff')
 DATA_PATH = yatest.common.source_path('yt/yql/tests/sql/suites')
 
@@ -77,10 +77,7 @@ def run_test(suite, case, cfg, tmpdir, what, yql_http_file_server):
     if get_param('SQL_FLAGS'):
         if what == 'Debug' or what == 'Plan' or what == 'Peephole' or what == 'Lineage':
             pytest.skip('SKIP')
-    if get_gateway_cfg_suffix() != '' and what != 'Results':
-        pytest.skip('non-trivial gateways.conf')
-
-    ytfilerun_binary = yql_binary_path('yt/yql/tools/ytfilerun/ytfilerun')
+    ytfilerun_binary = yql_binary_path('yt/yql/tools/ytfilerun/impl/ytfilerun')
     config = get_config(suite, case, cfg, data_path=DATA_PATH)
     cfg_postprocess = add_table_clusters(suite, config)
 
@@ -131,11 +128,8 @@ def run_test(suite, case, cfg, tmpdir, what, yql_http_file_server):
                                               patch_cfg_file=patch_cfg_file)
         return None
 
-    extra_final_args = []
-    if is_with_final_result_issues(config):
-        extra_final_args += ['--with-final-issues']
     (res, tables_res) = run_file('yt', suite, case, cfg, config, yql_http_file_server, yqlrun_binary=ytfilerun_binary,
-                                 extra_args=extra_final_args, data_path=DATA_PATH, cfg_postprocess=cfg_postprocess, langver=langver, attr_postprocess=infer_yt_schema,
+                                 data_path=DATA_PATH, cfg_postprocess=cfg_postprocess, langver=langver, attr_postprocess=infer_yt_schema,
                                  patch_cfg_file=patch_cfg_file)
 
     to_canonize = []

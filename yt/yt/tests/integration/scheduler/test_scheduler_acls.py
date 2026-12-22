@@ -254,7 +254,7 @@ class TestSchedulerAclsBase(YTEnvSetup):
             authenticated_user=self.operation_authenticated_user,
             spec=spec,
         )
-        (job_id,) = wait_breakpoint(breakpoint_name=breakpoint_name)
+        (job_id,) = wait_breakpoint(op, breakpoint_name=breakpoint_name)
         if should_update_operation_parameters:
             update_op_parameters(op.id, parameters={"acl": self.spec["acl"]})
         release_breakpoint(breakpoint_name=breakpoint_name)
@@ -280,7 +280,7 @@ class TestSchedulerAclsBase(YTEnvSetup):
             spec=spec,
         )
         try:
-            (job_id,) = wait_breakpoint(breakpoint_name=breakpoint_name)
+            (job_id,) = wait_breakpoint(op, breakpoint_name=breakpoint_name)
             if should_update_operation_parameters:
                 update_op_parameters(op.id, parameters={"acl": saved_acl})
             wait(op.get_running_jobs)
@@ -584,7 +584,7 @@ class TestSchedulerAcls(TestSchedulerAclsBase):
             },
         )
 
-        wait_breakpoint(breakpoint_name=breakpoint_name)
+        wait_breakpoint(op, breakpoint_name=breakpoint_name)
 
         @wait_no_assert
         def transaction_and_intermediate_exist():
@@ -648,7 +648,7 @@ class TestSchedulerAcls(TestSchedulerAclsBase):
             command=with_breakpoint("BREAKPOINT"),
             spec=spec,
         )
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         if should_archive_operation:
             release_breakpoint()
@@ -670,7 +670,7 @@ class TestSchedulerAcls(TestSchedulerAclsBase):
             }
         )
 
-        (job_id,) = wait_breakpoint()
+        (job_id,) = wait_breakpoint(op)
 
         actions = [
             get_job_fail_context,
@@ -704,7 +704,7 @@ class TestSchedulerAcls(TestSchedulerAclsBase):
             }
         )
 
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         with raises_yt_error(code=yt_error_codes.Scheduler.CannotUseBothAclAndAco):
             update_op_parameters(op.id, parameters={"acl": acl})
@@ -772,7 +772,7 @@ class TestSchedulerAcls(TestSchedulerAclsBase):
             spec=spec,
         )
 
-        (job_id,) = wait_breakpoint()
+        (job_id,) = wait_breakpoint(op)
 
         if should_archive_operation:
             release_breakpoint()
@@ -799,7 +799,7 @@ class TestSchedulerAcls(TestSchedulerAclsBase):
             spec=spec,
         )
 
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         if should_archive_operation:
             release_breakpoint()
@@ -823,7 +823,7 @@ class TestSchedulerAcls(TestSchedulerAclsBase):
             spec=spec,
         )
         after_start_time = datetime.utcnow().strftime(YT_DATETIME_FORMAT_STRING)
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         if should_archive_operation:
             release_breakpoint()
@@ -905,7 +905,7 @@ class TestSchedulerAcls(TestSchedulerAclsBase):
             command=with_breakpoint("BREAKPOINT"),
             spec=self.spec,
         )
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         def validate_operations(list_result, expected):
             assert [op["id"] for op in list_result["operations"]] == expected
@@ -935,7 +935,7 @@ class TestSchedulerAcls(TestSchedulerAclsBase):
             command=with_breakpoint("BREAKPOINT"),
             spec=spec,
         )
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         def test_permission():
             # Test read permission
@@ -981,7 +981,7 @@ class TestSchedulerBaseAco(TestSchedulerAclsBase):
             command=with_breakpoint("BREAKPOINT"),
             spec=spec,
         )
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         def test_permission(should_have_manage_permission):
             self._validate_permission(self.global_readers, True, op.id, "read")
@@ -1000,6 +1000,21 @@ class TestSchedulerBaseAco(TestSchedulerAclsBase):
 
         remove_user(chill_guy)
         pop_base_aco()
+
+    @authors("bystrovserg")
+    @pytest.mark.parametrize("use_acl", [False, True])
+    def test_missing_base_aco(self, use_acl):
+        remove("//sys/access_control_object_namespaces/operations/base_aco")
+
+        spec = self.spec if use_acl else {"aco_name": "users"}
+        op = run_test_vanilla(command=with_breakpoint("BREAKPOINT"), spec=spec)
+        wait_breakpoint(op)
+
+        self._validate_permission(self.read_only_user, True, op.id, "read")
+        wait_no_assert(lambda: self._validate_permission(self.global_readers, False, op.id, "read"))
+
+        release_breakpoint()
+        op.track()
 
 
 class TestSchedulerAclsStrictMode(TestSchedulerAclsBase):
@@ -1021,7 +1036,7 @@ class TestSchedulerAclsStrictMode(TestSchedulerAclsBase):
             command=with_breakpoint("BREAKPOINT"),
             spec=spec,
         )
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         if should_archive_operation:
             release_breakpoint()
@@ -1045,7 +1060,7 @@ class TestSchedulerAclsStrictMode(TestSchedulerAclsBase):
             spec=spec,
         )
 
-        (job_id,) = wait_breakpoint()
+        (job_id,) = wait_breakpoint(op)
 
         if should_archive_operation:
             release_breakpoint()
@@ -1072,7 +1087,7 @@ class TestSchedulerAclsStrictMode(TestSchedulerAclsBase):
             spec=spec,
         )
 
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         if should_archive_operation:
             release_breakpoint()
@@ -1096,7 +1111,7 @@ class TestSchedulerAclsStrictMode(TestSchedulerAclsBase):
             spec=spec,
         )
         after_start_time = datetime.utcnow().strftime(YT_DATETIME_FORMAT_STRING)
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         if not use_acl:
             # list_operations does not work with aco_name as expected.
@@ -1182,7 +1197,7 @@ class TestSchedulerAclsStrictMode(TestSchedulerAclsBase):
             command=with_breakpoint("BREAKPOINT"),
             spec=self.spec,
         )
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         def validate_operations(list_result, expected):
             assert [op["id"] for op in list_result["operations"]] == expected

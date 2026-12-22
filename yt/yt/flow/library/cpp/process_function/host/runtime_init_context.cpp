@@ -1,9 +1,24 @@
 #include "runtime_init_context.h"
 
+#include "private.h"
+
 #include <yt/yt/core/ytree/ephemeral_node_factory.h>
 #include <yt/yt/core/ytree/node.h>
 
 namespace NYT::NFlow {
+
+////////////////////////////////////////////////////////////////////////////////
+
+namespace NDetail {
+
+NTracing::TTraceContextGuard CreateUserCodeTraceContextGuard()
+{
+    auto context = NTracing::CreateTraceContextFromCurrent("UserProcessing");
+    context->SetSampled(false);
+    return NTracing::TTraceContextGuard(std::move(context));
+}
+
+} // namespace NDetail
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -17,7 +32,9 @@ TRuntimeInitContext::TRuntimeInitContext(
     THashMap<TResourceId, IResourcePtr> staticResources,
     NProfiling::TProfiler profiler,
     NHttp::IClientPtr httpClient,
-    NHttp::IClientPtr httpsClient)
+    NHttp::IClientPtr httpsClient,
+    TCallback<IRuntimeContextPtr()> resultHandlerContextProvider,
+    IComputationTracerPtr tracer)
     : Underlying_(std::move(underlying))
     , StateManager_(std::move(stateManager))
     , ComputationId_(std::move(computationId))
@@ -28,11 +45,20 @@ TRuntimeInitContext::TRuntimeInitContext(
     , Profiler_(std::move(profiler))
     , HttpClient_(std::move(httpClient))
     , HttpsClient_(std::move(httpsClient))
+    , Tracer_(std::move(tracer))
+    , ResultHandlerContextProvider_(std::move(resultHandlerContextProvider))
 { }
 
 TFuture<IMutableStateKeyProviderPtr> TRuntimeInitContext::CreateMutableStateKeyProvider(std::function<IStateHolderPtr()> ctor) const
 {
     return Underlying_->CreateMutableStateKeyProvider(std::move(ctor));
+}
+
+TFuture<IMutableStateKeyProviderPtr> TRuntimeInitContext::CreateMutableStateKeyProviderWithOptions(
+    std::function<IStateHolderPtr()> ctor,
+    TMutableStateKeyClientOptions options) const
+{
+    return Underlying_->CreateMutableStateKeyProviderWithOptions(std::move(ctor), options);
 }
 
 TFuture<IJoinedStateKeyProviderPtr> TRuntimeInitContext::CreateJoinedStateKeyProvider(std::function<IStateHolderPtr()> ctor) const
@@ -62,10 +88,12 @@ IRuntimeInitContextPtr TRuntimeInitContext::WithPrefix(TStringBuf prefix) const
         StaticResources_,
         Profiler_,
         HttpClient_,
-        HttpsClient_);
+        HttpsClient_,
+        ResultHandlerContextProvider_,
+        Tracer_);
 }
 
-const std::string& TRuntimeInitContext::GetPrefix() const
+const TStateName& TRuntimeInitContext::GetPrefix() const
 {
     return Underlying_->GetPrefix();
 }
@@ -94,6 +122,11 @@ NProfiling::TProfiler TRuntimeInitContext::GetProfiler() const
     return Profiler_;
 }
 
+IComputationTracerPtr TRuntimeInitContext::GetComputationTracer() const
+{
+    return Tracer_;
+}
+
 NHttp::IClientPtr TRuntimeInitContext::GetHttpClient() const
 {
     if (!HttpClient_) {
@@ -120,12 +153,37 @@ TPartitionId TRuntimeInitContext::GetPartitionId() const
     return PartitionId_;
 }
 
-IExternalStateManagerPtr TRuntimeInitContext::GetExternalStateManagerOrThrow(const std::string& name) const
+void TRuntimeInitContext::RegisterAsyncProcessor(TAsyncProcessorDescriptorPtr descriptor) const
+{
+    // Without a provider the results would have no context, so the processor is rejected at Init.
+    if (!ResultHandlerContextProvider_) {
+        IRuntimeInitContext::RegisterAsyncProcessor(std::move(descriptor));
+        return;
+    }
+    descriptor->Start = BIND_NO_PROPAGATE([start = std::move(descriptor->Start)] (TYsonMessagePtr task) {
+        auto guard = NDetail::CreateUserCodeTraceContextGuard();
+        return start(std::move(task));
+    });
+    descriptor->ResultHandler = BIND_NO_PROPAGATE([
+        resultHandler = std::move(descriptor->ResultHandler)
+    ] (const TUntypedCompletedAsyncTaskPtr& task, IOutputCollectorPtr output) {
+        auto guard = NDetail::CreateUserCodeTraceContextGuard();
+        resultHandler(task, std::move(output));
+    });
+    Underlying_->RegisterAsyncProcessor(std::move(descriptor));
+}
+
+IRuntimeContextPtr TRuntimeInitContext::GetResultHandlerContext() const
+{
+    return ResultHandlerContextProvider_();
+}
+
+IExternalStateManagerPtr TRuntimeInitContext::GetExternalStateManagerOrThrow(const TStateName& name) const
 {
     return StateManager_->GetExternalStateManagerOrThrow(name);
 }
 
-IExternalStateJoinerPtr TRuntimeInitContext::GetExternalStateJoinerOrThrow(const std::string& name) const
+IExternalStateJoinerPtr TRuntimeInitContext::GetExternalStateJoinerOrThrow(const TStateName& name) const
 {
     return StateManager_->GetExternalStateJoinerOrThrow(name);
 }

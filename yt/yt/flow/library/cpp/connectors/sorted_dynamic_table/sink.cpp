@@ -11,7 +11,7 @@
 #include <yt/yt/flow/library/cpp/common/message_batcher.h>
 #include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/api/client.h>
 #include <yt/yt/client/api/transaction.h>
@@ -136,6 +136,7 @@ void TSyncSink::DoDistribute(NApi::IDynamicTableTransactionPtr transaction, cons
 
     NYT::NApi::TModifyRowsOptions options;
     options.RequireSyncReplica = GetParameters()->RequireSyncReplica;
+    options.AllowMissingKeyColumns = GetParameters()->AllowMissingKeyColumns;
     transaction->ModifyRows(GetParameters()->TablePath.GetPath(), NameTable_, std::move(modifications), options);
 }
 
@@ -178,6 +179,7 @@ bool TAsyncSink::TryWriteBatch(const std::vector<TOutputMessageConstPtr>& messag
 
         NApi::TModifyRowsOptions options;
         options.RequireSyncReplica = GetParameters()->RequireSyncReplica;
+        options.AllowMissingKeyColumns = GetParameters()->AllowMissingKeyColumns;
         transaction->ModifyRows(
             GetParameters()->TablePath.GetPath(),
             NameTable_,

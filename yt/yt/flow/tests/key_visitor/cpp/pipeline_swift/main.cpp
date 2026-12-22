@@ -83,10 +83,8 @@ public:
         // a visit happened after the last ingested payload, not on an earlier
         // pass.
         auto externalState = ExternalStateClient_.GetState(message->Key);
-        TPayloadBuilder builder(externalState->Schema);
-        builder.Set(std::string{}, "payload");
-        builder.Set(i64(0), "visit_count");
-        externalState->Payload = builder.Finish();
+        externalState->SetColumnValue("payload", std::string{});
+        externalState->SetColumnValue("visit_count", i64(0));
     }
 
     void DoProcessVisit(
@@ -101,10 +99,8 @@ public:
         auto externalState = ExternalStateClient_.GetState(visit.Key);
         i64 visitCount = externalState->GetColumnValue<std::optional<i64>>("visit_count").value_or(0);
 
-        TPayloadBuilder builder(externalState->Schema);
-        builder.Set(internalState->Payload, "payload");
-        builder.Set(visitCount + 1, "visit_count");
-        externalState->Payload = builder.Finish();
+        externalState->SetColumnValue("payload", internalState->Payload);
+        externalState->SetColumnValue("visit_count", visitCount + 1);
     }
 
 private:

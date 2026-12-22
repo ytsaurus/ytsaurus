@@ -18,6 +18,8 @@
 
 #include <yt/yt/core/logging/log.h>
 
+#include <yt/yt/core/ytree/node.h>
+
 #include <yt/yt/ytlib/object_client/object_service_proxy.h>
 #include <yt/yt/ytlib/table_client/table_ypath_proxy.h>
 
@@ -132,6 +134,10 @@ TTable::TTable(TRichYPath path, const IAttributeDictionaryPtr& attributes)
         : CellTagFromId(ObjectId);
     ChunkCount = attributes->Get<i64>("chunk_count", 0);
     Revision = attributes->Get<NHydra::TRevision>("revision");
+    ContentRevision = attributes->Get<NHydra::TRevision>("content_revision", Revision);
+    if (auto chunkMergerInfo = attributes->Find<INodePtr>("chunk_merger_info")) {
+        ChunkMergerRevision = chunkMergerInfo->AsMap()->FindChildValue<i64>("revision").value_or(0);
+    }
     RowCount = attributes->Find<i64>("row_count");
 
     SchemaId = attributes->Get<TObjectId>("schema_id", NullObjectId);
@@ -151,6 +157,19 @@ bool TTable::IsOrderedDynamic() const
     return Dynamic && !Schema->IsSorted();
 }
 
+TError TTable::CheckDynamicStoreRead() const
+{
+    if (!Dynamic || EnableDynamicStoreRead) {
+        return {};
+    }
+
+    return TError(
+        "Dynamic store read for table %v is disabled. "
+        "Set the \"enable_dynamic_store_read\" attribute to true and remount the table. "
+        "To read only flushed data, set chyt.dynamic_table.enable_dynamic_store_read = 0",
+        Path.GetPath());
+}
+
 void FormatValue(TStringBuilderBase* builder, const TTablePtr& table, TStringBuf spec)
 {
     FormatValue(builder, table->Path, spec);
@@ -164,10 +183,6 @@ void RemoveIncompatibleSortOrder(TTablePtr& table)
 
     auto hasIncompatibleSortOrder = [] (const TColumnSchema& column) -> bool {
         if (column.SortOrder()) {
-            // ESortOrder::Descending is not supported in ClickHouse.
-            if (column.SortOrder() != ESortOrder::Ascending) {
-                return true;
-            }
             // We convert 'any' values to yson-strings, so sort order is broken.
             if (*column.LogicalType() == *OptionalLogicalType(SimpleLogicalType(ESimpleLogicalValueType::Any))) {
                 return true;
@@ -265,21 +280,16 @@ std::vector<TTablePtr> FetchTables(
             continue;
         }
 
-        if (attributes->Get<bool>("dynamic", false) &&
-            enableDynamicStoreRead && !attributes->Get<bool>("enable_dynamic_store_read", false))
-        {
-            unsuitableErrors.push_back(TError(
-                "Dynamic store read for table %Qv is disabled; in order to read dynamic stores, "
-                "set attribute \"enable_dynamic_store_read\" to true and remount table; "
-                "if you indeed want to read only static part of dynamic table, "
-                "pass setting chyt.dynamic_table.enable_dynamic_store_read = 0",
-                path.GetPath()));
-            YT_TLOG_DEBUG("Skip table because it has disabled dynamic store read when required")
-                .With("Path", path);
-            continue;
+        auto table = New<TTable>(path, attributes);
+        if (enableDynamicStoreRead) {
+            if (auto error = table->CheckDynamicStoreRead(); !error.IsOK()) {
+                unsuitableErrors.push_back(std::move(error));
+                YT_TLOG_DEBUG("Skip table because it has disabled dynamic store read when required")
+                    .With("Path", path);
+                continue;
+            }
         }
 
-        auto& table = tables.emplace_back(New<TTable>(path, attributes));
         if (table->Dynamic) {
             ++dynamicTableCount;
         }
@@ -287,6 +297,7 @@ std::vector<TTablePtr> FetchTables(
         if (auto it = queryContext->SnapshotLocks.find(path.GetPath()); it != queryContext->SnapshotLocks.end()) {
             table->ExternalTransactionId = it->second.ExternalTransactionId;
         }
+        tables.push_back(std::move(table));
     }
 
     if (ignoreFetchErrors) {

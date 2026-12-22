@@ -5,15 +5,11 @@ RECURSE(
     auth
     chyt
     discovery
+    dq
     httpserver
     jupyt
+    livy
     monitoring
     sleep
     strawberry
 )
-
-IF (NOT OPENSOURCE)
-    RECURSE(
-        dq
-    )
-ENDIF()

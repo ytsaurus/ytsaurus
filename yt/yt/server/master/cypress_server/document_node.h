@@ -22,8 +22,9 @@ public:
 
     NYTree::ENodeType GetNodeType() const override;
 
-    void Save(NCellMaster::TSaveContext& context) const override;
-    void Load(NCellMaster::TLoadContext& context) override;
+private:
+    PHOENIX_DECLARE_POLYMORPHIC_TYPE(TDocumentNode, 0xc9cced8c);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TDocumentNode);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TDocumentNode)

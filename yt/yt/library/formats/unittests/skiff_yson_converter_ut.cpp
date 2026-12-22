@@ -13,12 +13,18 @@
 #include <library/cpp/skiff/skiff.h>
 #include <library/cpp/skiff/skiff_schema.h>
 
+#include <library/cpp/yt/coding/varint.h>
+
 #include <library/cpp/yt/string/stream.h>
 #include <library/cpp/yt/string/string.h>
 
+#include <util/string/cast.h>
 #include <util/string/hex.h>
 
 #include <util/stream/mem.h>
+
+#include <cmath>
+#include <limits>
 
 namespace NYT::NFormats {
 namespace {
@@ -79,7 +85,6 @@ std::string ConvertHexToTextYson(
 {
     auto converter = CreateSkiffToYsonConverter(TComplexTypeFieldDescriptor("test-field", logicalType), skiffSchema, config);
 
-
     TStdStringStream binaryOut;
     {
         std::string binaryString = HexDecode(hexString);
@@ -94,8 +99,9 @@ std::string ConvertHexToTextYson(
 
     TStdStringStream out;
     {
-        auto writer = TYsonWriter(&out, EYsonFormat::Text);
+        auto writer = TBufferedYsonWriter(&out, EYsonFormat::Text);
         ParseYsonStringBuffer(binaryOut.Str(), EYsonType::Node, &writer);
+        writer.Flush();
     }
     out.Finish();
 
@@ -113,7 +119,7 @@ std::string ConvertHexToTextYson(
     } while (0)
 
 
-TEST(TYsonSkiffConverterTest, TestSimpleTypes)
+TEST(TYsonSkiffConverterTest, SimpleTypes)
 {
     CHECK_BIDIRECTIONAL_CONVERSION(
         Int8(),
@@ -158,6 +164,36 @@ TEST(TYsonSkiffConverterTest, TestSimpleTypes)
         "03000000" "666f6f");
 
     CHECK_BIDIRECTIONAL_CONVERSION(
+        Int32(),
+        CreateSimpleTypeSchema(EWireType::VarInt32),
+        "-42",
+        "53");
+
+    CHECK_BIDIRECTIONAL_CONVERSION(
+        Int64(),
+        CreateSimpleTypeSchema(EWireType::VarInt64),
+        "-42",
+        "53");
+
+    CHECK_BIDIRECTIONAL_CONVERSION(
+        Float(),
+        CreateSimpleTypeSchema(EWireType::Float),
+        "0.",
+        "00000000");
+
+    CHECK_BIDIRECTIONAL_CONVERSION(
+        String(),
+        CreateSimpleTypeSchema(EWireType::StringVar),
+        "\"foo\"",
+        "06" "666f6f");
+
+    CHECK_BIDIRECTIONAL_CONVERSION(
+        String(),
+        CreateStringFixedSchema(3),
+        "\"foo\"",
+        "666f6f");
+
+    CHECK_BIDIRECTIONAL_CONVERSION(
         Null(),
         CreateSimpleTypeSchema(EWireType::Nothing),
         "#",
@@ -174,9 +210,109 @@ TEST(TYsonSkiffConverterTest, TestSimpleTypes)
         CreateSimpleTypeSchema(EWireType::String32),
         "\"\\xF0\\xF1\\xF2\\xF3\\xF4\\xF5\\xF6\\xF7\\xF8\\xF9\\xFA\\xFB\\xFC\\xFD\\xFE\\xFF\"",
         "10000000f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff");
+
+    CHECK_BIDIRECTIONAL_CONVERSION(
+        Yson(),
+        CreateSimpleTypeSchema(EWireType::Int64),
+        "-42",
+        "d6ffffff" "ffffffff");
+
+    CHECK_BIDIRECTIONAL_CONVERSION(
+        Date32(),
+        CreateSimpleTypeSchema(EWireType::Int8),
+        "-42",
+        "d6");
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        ConvertYsonHex(Date32(), CreateSimpleTypeSchema(EWireType::String32), "-42"),
+        "Unexpected wire type: expected one of \"int8\", \"int16\", \"int32\", \"int64\", "
+        "\"var_int32\", \"var_int64\", \"yson32\", got \"string32\"");
+    EXPECT_THROW_WITH_SUBSTRING(
+        ConvertHexToTextYson(Date32(), CreateSimpleTypeSchema(EWireType::String32), "00000000"),
+        "Unexpected wire type: expected one of \"int8\", \"int16\", \"int32\", \"int64\", "
+        "\"var_int32\", \"var_int64\", \"yson32\", got \"string32\"");
 }
 
-TEST(TYsonSkiffConverterTest, TestYson32)
+TEST(TYsonSkiffConverterTest, RejectsWrongLengthTzDatetimePayloads)
+{
+    const auto logicalType = TzDatetime();
+    const auto schema = CreateTupleSchema({
+        CreateSimpleTypeSchema(EWireType::Uint32),
+        CreateSimpleTypeSchema(EWireType::Uint16),
+    });
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        ConvertYsonHex(logicalType, schema, R"("abcde")"),
+        "Invalid length of TzType<unsigned int>: 5");
+    EXPECT_THROW_WITH_SUBSTRING(
+        ConvertYsonHex(logicalType, schema, R"("abcdefg")"),
+        "Invalid length of TzType<unsigned int>: 7");
+
+    for (auto hex : {"000000", "00000000", "0000000001"}) {
+        SCOPED_TRACE(hex);
+        EXPECT_THROW_WITH_SUBSTRING(
+            ConvertHexToTextYson(logicalType, schema, hex),
+            "Premature end of stream while parsing Skiff");
+    }
+}
+
+TEST(TYsonSkiffConverterTest, RejectsInvalidTzTupleChildren)
+{
+    const TComplexTypeFieldDescriptor field("datetime", TzDatetime());
+    const auto timeValueSchema = CreateSimpleTypeSchema(EWireType::Uint32);
+    const auto tzIdSchema = CreateSimpleTypeSchema(EWireType::Uint16);
+    const auto signedTzIdSchema = CreateSimpleTypeSchema(EWireType::Int16);
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        CreateYsonToSkiffConverter(field, CreateTupleSchema({timeValueSchema})),
+        R"(Wire type "tuple" must have two children, got 1)");
+    EXPECT_THROW_WITH_SUBSTRING(
+        CreateYsonToSkiffConverter(field, CreateTupleSchema({timeValueSchema, tzIdSchema, tzIdSchema})),
+        R"(Wire type "tuple" must have two children, got 3)");
+    EXPECT_THROW_WITH_SUBSTRING(
+        CreateYsonToSkiffConverter(field, CreateTupleSchema({timeValueSchema, signedTzIdSchema})),
+        R"(Second child must have wire type "uint16", got "int16")");
+}
+
+TEST(TYsonSkiffConverterTest, DoubleRejectsFloatWireType)
+{
+    const auto floatSchema = CreateSimpleTypeSchema(EWireType::Float);
+    const auto expectedError = R"(Unexpected wire type: expected one of "double", "yson32", got "float")";
+    EXPECT_THROW_WITH_SUBSTRING(ConvertYsonHex(Double(), floatSchema, "1."), expectedError);
+    EXPECT_THROW_WITH_SUBSTRING(ConvertHexToTextYson(Double(), floatSchema, "0000803f"), expectedError);
+
+    const auto listSchema = CreateRepeatedVariant8Schema({floatSchema});
+    EXPECT_THROW_WITH_SUBSTRING(ConvertYsonHex(List(Double()), listSchema, "[]"), expectedError);
+    EXPECT_THROW_WITH_SUBSTRING(ConvertHexToTextYson(List(Double()), listSchema, "ff"), expectedError);
+}
+
+TEST(TYsonSkiffConverterTest, FloatWireTypeRejectsFiniteOverflow)
+{
+    const auto logicalType = Optional(Yson());
+    const auto schema = SkiffOptional(CreateSimpleTypeSchema(EWireType::Float));
+    constexpr double maxFiniteFloat = std::numeric_limits<float>::max();
+    const double nextDoubleAboveMaxFloat = std::nextafter(maxFiniteFloat, std::numeric_limits<double>::infinity());
+
+    EXPECT_EQ(ConvertYsonHex(logicalType, schema, FloatToString(maxFiniteFloat)), "01" "ffff7f7f");
+    EXPECT_EQ(ConvertYsonHex(logicalType, schema, FloatToString(-maxFiniteFloat)), "01" "ffff7fff");
+    EXPECT_THROW_WITH_SUBSTRING(
+        ConvertYsonHex(logicalType, schema, FloatToString(nextDoubleAboveMaxFloat)),
+        R"(Value 3.402823466385289e+38 is out of range of wire type "float")");
+    EXPECT_THROW_WITH_SUBSTRING(
+        ConvertYsonHex(logicalType, schema, FloatToString(-nextDoubleAboveMaxFloat)),
+        R"(Value -3.402823466385289e+38 is out of range of wire type "float")");
+}
+
+TEST(TYsonSkiffConverterTest, NonFiniteValuesRoundTripAsFloat)
+{
+    const auto logicalType = Optional(Yson());
+    const auto schema = SkiffOptional(CreateSimpleTypeSchema(EWireType::Float));
+    for (const auto* value : {"%nan", "%inf", "%-inf"}) {
+        EXPECT_EQ(ConvertHexToTextYson(logicalType, schema, ConvertYsonHex(logicalType, schema, value)), value);
+    }
+}
+
+TEST(TYsonSkiffConverterTest, Yson32)
 {
     CHECK_BIDIRECTIONAL_CONVERSION(
         Yson(),
@@ -195,9 +331,15 @@ TEST(TYsonSkiffConverterTest, TestYson32)
         CreateSimpleTypeSchema(EWireType::Yson32),
         "[1;2;[3;];]",
         "0e000000" "5b02023b02043b5b02063b5d3b5d");
+
+    CHECK_BIDIRECTIONAL_CONVERSION(
+        Int64(),
+        CreateSimpleTypeSchema(EWireType::Yson32),
+        "-42",
+        "02000000" "0253");
 }
 
-TEST(TYsonSkiffConverterTest, TestOptionalTypes)
+TEST(TYsonSkiffConverterTest, OptionalTypes)
 {
     CHECK_BIDIRECTIONAL_CONVERSION(
         Optional(Int64()),
@@ -300,7 +442,7 @@ TEST(TYsonSkiffConverterTest, TestOptionalTypes)
         "value expected to be nonempty");
 }
 
-TEST(TYsonSkiffConverterTest, TestListTypes)
+TEST(TYsonSkiffConverterTest, ListTypesAsRepeatedVariant8)
 {
     CHECK_BIDIRECTIONAL_CONVERSION(
         List(Bool()),
@@ -321,7 +463,43 @@ TEST(TYsonSkiffConverterTest, TestListTypes)
         "00" "ff" "00" "0001ff" "00" "00010001ff" "ff");
 }
 
-TEST(TYsonSkiffConverterTest, TestStruct)
+TEST(TYsonSkiffConverterTest, ListTypesAsRepeatedBlockVar)
+{
+    CHECK_BIDIRECTIONAL_CONVERSION(
+        List(Bool()),
+        CreateRepeatedBlockVarSchema({CreateSimpleTypeSchema(EWireType::Boolean)}),
+        "[]",
+        "00");
+
+    CHECK_BIDIRECTIONAL_CONVERSION(
+        List(Bool()),
+        CreateRepeatedBlockVarSchema({CreateSimpleTypeSchema(EWireType::Boolean)}),
+        "[%true;%true;%true;]",
+        "02" "01" "02" "01" "02" "01" "00");
+
+    CHECK_BIDIRECTIONAL_CONVERSION(
+        List(List(Bool())),
+        CreateRepeatedBlockVarSchema({CreateRepeatedBlockVarSchema({CreateSimpleTypeSchema(EWireType::Boolean)})}),
+        "[[];[%true;];[%true;%true;];]",
+        "02" "00" "02" "020100" "02" "0201020100" "00");
+}
+
+TEST(TYsonSkiffConverterTest, ListTypesAsMixedWireTypes)
+{
+    CHECK_BIDIRECTIONAL_CONVERSION(
+        List(List(Bool())),
+        CreateRepeatedVariant8Schema({CreateRepeatedBlockVarSchema({CreateSimpleTypeSchema(EWireType::Boolean)})}),
+        "[[];[%true;];[%true;%true;];]",
+        "00" "00" "00" "020100" "00" "0201020100" "ff");
+
+    CHECK_BIDIRECTIONAL_CONVERSION(
+        List(List(Bool())),
+        CreateRepeatedBlockVarSchema({CreateRepeatedVariant8Schema({CreateSimpleTypeSchema(EWireType::Boolean)})}),
+        "[[];[%true;];[%true;%true;];]",
+        "02" "ff" "02" "0001ff" "02" "00010001ff" "00");
+}
+
+TEST(TYsonSkiffConverterTest, Struct)
 {
     CHECK_BIDIRECTIONAL_CONVERSION(
         Struct(
@@ -335,7 +513,7 @@ TEST(TYsonSkiffConverterTest, TestStruct)
         "04000000" "74727565" "01");
 }
 
-TEST(TYsonSkiffConverterTest, TestSkippedFields)
+TEST(TYsonSkiffConverterTest, SkippedFields)
 {
     std::string skiffString;
     skiffString = ConvertYsonHex(
@@ -387,7 +565,7 @@ TEST(TYsonSkiffConverterTest, TestSkippedFields)
         "0f000000" "00000000");
 }
 
-TEST(TYsonSkiffConverterTest, TestUnknownSkiffFields)
+TEST(TYsonSkiffConverterTest, UnknownSkiffFields)
 {
     std::string skiffString;
     skiffString = ConvertYsonHex(
@@ -452,7 +630,7 @@ TEST(TYsonSkiffConverterTest, TestUnknownSkiffFields)
     }
 }
 
-TEST(TYsonSkiffConverterTest, TestTuple)
+TEST(TYsonSkiffConverterTest, Tuple)
 {
     CHECK_BIDIRECTIONAL_CONVERSION(
         Tuple(String(), Bool()),
@@ -473,7 +651,7 @@ TEST(TYsonSkiffConverterTest, TestTuple)
         "02000000" "00000000" "01" "2a000000" "00000000");
 }
 
-TEST(TYsonSkiffConverterTest, TestTupleSkippedFields)
+TEST(TYsonSkiffConverterTest, TupleSkippedFields)
 {
     std::string skiffString;
     skiffString = ConvertYsonHex(
@@ -507,7 +685,69 @@ TEST(TYsonSkiffConverterTest, TestTupleSkippedFields)
     EXPECT_EQ(skiffString, "0f000000" "00000000"sv);
 }
 
-TEST(TYsonSkiffConverterTest, TestDict)
+TEST(TYsonSkiffConverterTest, DictAsRepeatedVariant8)
+{
+    CHECK_BIDIRECTIONAL_CONVERSION(
+        Dict(String(), Int64()),
+        CreateRepeatedVariant8Schema({
+            CreateTupleSchema({
+                CreateSimpleTypeSchema(EWireType::String32),
+                CreateSimpleTypeSchema(EWireType::Int64),
+            }),
+        }),
+        "[[\"one\";1;];[\"two\";2;];]",
+        "00" "03000000" "6f6e65" "01000000" "00000000"
+        "00" "03000000" "74776f" "02000000" "00000000"
+        "ff");
+}
+
+TEST(TYsonSkiffConverterTest, DictAsRepeatedBlockVar)
+{
+    CHECK_BIDIRECTIONAL_CONVERSION(
+        Dict(String(), Int64()),
+        CreateRepeatedBlockVarSchema({
+            CreateTupleSchema({
+                CreateSimpleTypeSchema(EWireType::String32),
+                CreateSimpleTypeSchema(EWireType::Int64),
+            }),
+        }),
+        "[[\"one\";1;];[\"two\";2;];]",
+        "02" "03000000" "6f6e65" "01000000" "00000000"
+        "02" "03000000" "74776f" "02000000" "00000000"
+        "00");
+}
+
+TEST(TYsonSkiffConverterTest, RepeatedBlockVarMultiItemBlocks)
+{
+    // The writer emits one-item blocks only, so these inputs cannot round-trip.
+    const auto listSkiffSchema = CreateRepeatedBlockVarSchema({CreateSimpleTypeSchema(EWireType::Boolean)});
+    EXPECT_EQ(
+        ConvertHexToTextYson(List(Bool()), listSkiffSchema, "04" "01" "00" "02" "01" "00"),
+        "[%true;%false;%true;]");
+
+    // Count -3, then byte size 3.
+    EXPECT_EQ(
+        ConvertHexToTextYson(List(Bool()), listSkiffSchema, "05" "06" "01" "01" "01" "00"),
+        "[%true;%true;%true;]");
+
+    const auto dictSkiffSchema = CreateRepeatedBlockVarSchema({
+        CreateTupleSchema({
+            CreateSimpleTypeSchema(EWireType::String32),
+            CreateSimpleTypeSchema(EWireType::Int64),
+        }),
+    });
+    EXPECT_EQ(
+        ConvertHexToTextYson(
+            Dict(String(), Int64()),
+            dictSkiffSchema,
+            "04"
+            "03000000" "6f6e65" "01000000" "00000000"
+            "03000000" "74776f" "02000000" "00000000"
+            "00"),
+        "[[\"one\";1;];[\"two\";2;];]");
+}
+
+TEST(TYsonSkiffConverterTest, MalformedDict)
 {
     const auto logicalType = Dict(String(), Int64());
     const auto skiffSchema = CreateRepeatedVariant8Schema({
@@ -517,24 +757,44 @@ TEST(TYsonSkiffConverterTest, TestDict)
         })
     });
 
-    CHECK_BIDIRECTIONAL_CONVERSION(
-        logicalType,
-        skiffSchema,
-        "[[\"one\";1;];[\"two\";2;];]",
-        "00" "03000000" "6f6e65" "01000000" "00000000"
-        "00" "03000000" "74776f" "02000000" "00000000"
-        "ff");
-
     EXPECT_THROW_WITH_SUBSTRING(
         ConvertHexToTextYson(logicalType, skiffSchema, "01" "01000000" "6f" "01000000" "00000000" "ff"),
-        "Unexpected \"repeated_variant8\" tag");
+        "Unexpected tag of wire type \"repeated_variant8\"");
 
     EXPECT_THROW_WITH_SUBSTRING(
         ConvertHexToTextYson(logicalType, skiffSchema, "00" "01000000" "6f" "01000000" "00000000"),
         "Premature end of stream");
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        ConvertYsonHex(logicalType, skiffSchema, "[1;]"),
+        "expected \"begin_list\" actual: \"int64_value\"");
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        ConvertYsonHex(logicalType, skiffSchema, "[[\"one\";1;2;];]"),
+        "expected \"end_list\" actual: \"int64_value\"");
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        ConvertYsonHex(
+            logicalType,
+            CreateRepeatedVariant8Schema({CreateSimpleTypeSchema(EWireType::String32)}),
+            "[]"),
+        "Unexpected wire type: expected \"tuple\", got \"string32\"");
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        ConvertYsonHex(
+            logicalType,
+            CreateRepeatedVariant8Schema({
+                CreateTupleSchema({
+                    CreateSimpleTypeSchema(EWireType::String32),
+                    CreateSimpleTypeSchema(EWireType::Int64),
+                    CreateSimpleTypeSchema(EWireType::Int64),
+                }),
+            }),
+            "[]"),
+        "Wire type \"tuple\" has unexpected child count: expected 2, got 3");
 }
 
-TEST(TYsonSkiffConverterTest, TestTagged)
+TEST(TYsonSkiffConverterTest, Tagged)
 {
     const auto logicalType = Tagged(
         "tag",
@@ -554,7 +814,7 @@ TEST(TYsonSkiffConverterTest, TestTagged)
         "ff");
 }
 
-TEST(TYsonSkiffConverterTest, TestOptionalVariantSimilarity)
+TEST(TYsonSkiffConverterTest, OptionalVariantSimilarity)
 {
     auto logicalType = Optional(
         VariantTuple(Null(), Int64()));
@@ -640,21 +900,30 @@ public:
             return CreateVariant8Schema(std::move(elements));
         } else if (wireType == EWireType::Variant16) {
             return CreateVariant16Schema(std::move(elements));
+        } else if (wireType == EWireType::VariantVar) {
+            return CreateVariantVarSchema(std::move(elements));
         }
-        Y_UNREACHABLE();
+        YT_ABORT();
     }
 
-    std::string VariantTagInfix() const
+    std::string MakeVariantTagHex(ui8 tag) const
     {
         auto [metatype, wireType] = GetParam();
-        if (wireType == EWireType::Variant16) {
-            return "00";
+        if (wireType == EWireType::Variant8) {
+            return AsciiStringToLower(HexEncode(&tag, sizeof(tag)));
+        } else if (wireType == EWireType::Variant16) {
+            ui16 variant16Tag = tag;
+            return AsciiStringToLower(HexEncode(&variant16Tag, sizeof(variant16Tag)));
+        } else if (wireType == EWireType::VariantVar) {
+            std::array<char, MaxVarInt32Size> buffer;
+            int size = WriteVarInt32(buffer.data(), tag);
+            return AsciiStringToLower(HexEncode(buffer.data(), size));
         }
-        return {};
+        YT_ABORT();
     }
 };
 
-TEST_P(TYsonSkiffConverterTestVariant, TestVariant)
+TEST_P(TYsonSkiffConverterTestVariant, Variant)
 {
     CHECK_BIDIRECTIONAL_CONVERSION(
         VariantLogicalType({
@@ -666,7 +935,7 @@ TEST_P(TYsonSkiffConverterTestVariant, TestVariant)
             CreateSimpleTypeSchema(EWireType::Boolean),
         }),
         "[0;42;]",
-        "00" + VariantTagInfix() + "2a000000" "00000000");
+        MakeVariantTagHex(0) + "2a000000" "00000000");
 
     CHECK_BIDIRECTIONAL_CONVERSION(
         VariantLogicalType({
@@ -678,10 +947,10 @@ TEST_P(TYsonSkiffConverterTestVariant, TestVariant)
             CreateSimpleTypeSchema(EWireType::Boolean),
         }),
         "[1;%true;]",
-        "01" + VariantTagInfix() + "01");
+        MakeVariantTagHex(1) + "01");
 }
 
-TEST_P(TYsonSkiffConverterTestVariant, TestMalformedVariants)
+TEST_P(TYsonSkiffConverterTestVariant, MalformedVariants)
 {
     auto logicalType = VariantLogicalType({
         Bool(),
@@ -696,8 +965,14 @@ TEST_P(TYsonSkiffConverterTestVariant, TestMalformedVariants)
     EXPECT_THROW_WITH_SUBSTRING(ConvertYsonHex(logicalType, skiffSchema, "[]"), "Yson to Skiff conversion error");
     EXPECT_THROW_WITH_SUBSTRING(ConvertYsonHex(logicalType, skiffSchema, "[0]"), "Yson to Skiff conversion error");
 
-    EXPECT_THROW_WITH_SUBSTRING(ConvertHexToTextYson(logicalType, skiffSchema, "02" + VariantTagInfix() + "00"),
+    EXPECT_THROW_WITH_SUBSTRING(ConvertHexToTextYson(logicalType, skiffSchema, MakeVariantTagHex(2) + "00"),
         "Skiff to Yson conversion error");
+
+    auto [metatype, wireType] = GetParam();
+    if (wireType == EWireType::VariantVar) {
+        EXPECT_THROW_WITH_SUBSTRING(ConvertHexToTextYson(logicalType, skiffSchema, "01" "00"),
+            "Variant tag -1 of wire type \"variant_var\" is out of range [0, 2)");
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -705,12 +980,12 @@ INSTANTIATE_TEST_SUITE_P(
     TYsonSkiffConverterTestVariant,
     ::testing::Combine(
         ::testing::ValuesIn({ELogicalMetatype::VariantStruct, ELogicalMetatype::VariantTuple}),
-        ::testing::ValuesIn({EWireType::Variant8, EWireType::Variant16}))
+        ::testing::ValuesIn({EWireType::Variant8, EWireType::Variant16, EWireType::VariantVar}))
 );
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST(TYsonSkiffConverterTest, TestAggregateState)
+TEST(TYsonSkiffConverterTest, AggregateState)
 {
     auto sumAggregate = AggregateState(EAggregateFunction::Sum, Int32());
     CHECK_BIDIRECTIONAL_CONVERSION(

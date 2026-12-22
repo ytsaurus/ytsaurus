@@ -10,6 +10,7 @@ TEST_SRCS(
     test_variations.py
     test_mcp_tools_registered.py
     test_security.py
+    test_flow.py
 )
 
 END()

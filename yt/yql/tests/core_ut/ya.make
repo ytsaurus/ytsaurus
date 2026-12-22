@@ -23,6 +23,7 @@ PEERDIR(
     yql/essentials/core/services
     yql/essentials/core/services/mounts
     yql/essentials/core/file_storage
+    yql/essentials/core/file_storage/impl
     yql/essentials/core/qplayer/storage/memory
     yql/essentials/minikql/runtime_settings
     yql/essentials/providers/common/udf_resolve

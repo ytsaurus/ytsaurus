@@ -1,5 +1,7 @@
 from .test_sorted_dynamic_tables import TestSortedDynamicTablesBase
 
+from yt_dynamic_tables_base import map_in_parallel
+
 from yt.sequoia_tools.descriptors import DESCRIPTORS
 
 from yt_env_setup import is_sanitizer_build, Restarter, NODES_SERVICE
@@ -16,7 +18,8 @@ from yt_commands import (
     sync_flush_table, sync_compact_table, update_nodes_dynamic_config, set_node_banned,
     get_cell_leader_address, get_tablet_leader_address, WaitFailed, raises_yt_error,
     wait_for_cells, build_snapshot, sort, merge, create_tablet_cell_bundle,
-    AsyncLastCommittedTimestamp, create_user, make_ace, enable_local_throttling)
+    AsyncLastCommittedTimestamp, create_user, make_ace, enable_local_throttling,
+    get_job_spec, with_breakpoint, wait_breakpoint, release_breakpoint, map as map_operation)
 
 from yt_type_helpers import make_schema
 
@@ -30,6 +33,7 @@ from yt_driver_bindings import Driver
 
 import pytest
 
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from random import randint, choice, sample, shuffle
 import random
@@ -195,6 +199,53 @@ class TestLookup(TestSortedDynamicTablesBase):
         _check(actual[0])
 
     @authors("savrus")
+    def test_lookup_versioned_column_filter_order(self):
+        sync_create_cells(1)
+
+        create_dynamic_table("//tmp/t", schema=[
+            {"name": "k0", "type": "int64", "sort_order": "ascending"},
+            {"name": "k1", "type": "int64", "sort_order": "ascending"},
+            {"name": "k2", "type": "int64", "sort_order": "ascending"},
+            {"name": "v", "type": "int64"},
+        ])
+        sync_mount_table("//tmp/t")
+
+        key = {"k0": 10, "k1": 11, "k2": 12}
+        insert_rows("//tmp/t", [{**key, "v": 13}])
+
+        valid_column_names = [
+            ["v"],
+            ["k2", "v"],
+            ["k2", "k0", "v"],
+            ["k2", "k0", "k1", "v"],
+        ]
+        for column_names in valid_column_names:
+            row = lookup_rows(
+                "//tmp/t",
+                [key],
+                column_names=column_names,
+                versioned=True,
+            )[0]
+            assert sorted(row.keys()) == sorted(column_names)
+            for column_name in column_names:
+                if column_name == "v":
+                    assert int(row[column_name][0]) == 13
+                else:
+                    assert row[column_name] == key[column_name]
+
+        invalid_column_names = [
+            ["v", "k2"],
+            ["v", "k2", "k0"],
+            ["k2", "v", "k0"],
+            ["v", "k2", "k0", "k1"],
+            ["k2", "v", "k0", "k1"],
+            ["k2", "k0", "v", "k1"],
+        ]
+        for column_names in invalid_column_names:
+            with raises_yt_error("Key columns must precede value columns in versioned lookup column filter"):
+                lookup_rows("//tmp/t", [key], column_names=column_names, versioned=True)
+
+    @authors("savrus")
     @pytest.mark.parametrize("optimize_for", ["lookup", "scan"])
     def test_lookup_versioned_filter_alter(self, optimize_for):
         sync_create_cells(1)
@@ -351,15 +402,23 @@ class TestLookup(TestSortedDynamicTablesBase):
         if enable_hash_chunk_index:
             self._enable_hash_chunk_index("//tmp/actual")
         sync_mount_table("//tmp/expected")
-        sync_mount_table("//tmp/actual")
         sync_compact_table("//tmp/actual")
 
-        for i in range(lookup_iters):
-            keys = [_random_key() for i in range(5)]
-            ts = random.choice(timestamps)
-            for versioned in True, False:
-                expected = lookup_rows("//tmp/expected", keys, versioned=versioned, timestamp=ts)
-                actual = lookup_rows("//tmp/actual", keys, versioned=versioned, timestamp=ts)
+        def _lookup(request):
+            table, keys, versioned, timestamp = request
+            return lookup_rows(table, keys, versioned=versioned, timestamp=timestamp)
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            for _ in range(lookup_iters):
+                keys = [_random_key() for _ in range(5)]
+                ts = random.choice(timestamps)
+                requests = [
+                    (table, keys, versioned, ts)
+                    for versioned in (True, False)
+                    for table in ("//tmp/expected", "//tmp/actual")
+                ]
+                expected_versioned, actual_versioned, expected, actual = executor.map(_lookup, requests)
+                assert expected_versioned == actual_versioned
                 assert expected == actual
 
     @authors("ifsmirnov")
@@ -643,27 +702,24 @@ class TestLookup(TestSortedDynamicTablesBase):
         wait(lambda: request_counter.get_delta() > 0)
 
     @authors("akozhikhov")
-    def test_lookup_row_count_sensors(self):
-        table_path = "//tmp/very_unique_t"
+    @pytest.mark.parametrize("query_type", ["lookup", "select"])
+    def test_lookup_row_count_sensors(self, query_type):
+        table_path = f"//tmp/{generate_uuid()}"
         sync_create_cells(1)
         self._create_simple_table(table_path)
         sync_mount_table(table_path)
 
         row_count_sensor = self._init_tablet_sensor(
             table_path,
-            "lookup/row_count",
+            f"{query_type}/row_count",
             fixed_tags={"table_path": table_path})
         missing_row_count_sensor = self._init_tablet_sensor(
             table_path,
-            "lookup/missing_row_count",
+            f"{query_type}/missing_row_count",
             fixed_tags={"table_path": table_path})
         unmerged_row_count_sensor = self._init_tablet_sensor(
             table_path,
-            "lookup/unmerged_row_count",
-            fixed_tags={"table_path": table_path})
-        unmerged_missing_row_count_sensor = self._init_tablet_sensor(
-            table_path,
-            "lookup/unmerged_missing_row_count",
+            f"{query_type}/unmerged_row_count",
             fixed_tags={"table_path": table_path})
 
         insert_rows(table_path, [{"key": 0, "value": "0"}, {"key": 2, "value": "2"}])
@@ -671,13 +727,27 @@ class TestLookup(TestSortedDynamicTablesBase):
 
         insert_rows(table_path, [{"key": 1, "value": "1"}, {"key": 2, "value": "22"}])
 
-        assert lookup_rows(table_path, [{"key": 0}, {"key": 1}, {"key": 2}, {"key": 3}]) == \
-            [{"key": 0, "value": "0"}, {"key": 1, "value": "1"}, {"key": 2, "value": "22"}]
+        if query_type == "lookup":
+            rows = lookup_rows(table_path, [{"key": 0}, {"key": 1}, {"key": 2}, {"key": 3}])
+        else:
+            rows = select_rows(f"* from [{table_path}] where key in (0, 1, 2, 3)")
+        assert_items_equal(rows, [
+            {"key": 0, "value": "0"},
+            {"key": 1, "value": "1"},
+            {"key": 2, "value": "22"}
+        ])
 
         wait(lambda: row_count_sensor.get_delta() == 3)
         wait(lambda: missing_row_count_sensor.get_delta() == 1)
         wait(lambda: unmerged_row_count_sensor.get_delta() == 4)
-        wait(lambda: unmerged_missing_row_count_sensor.get_delta() == 4)
+
+        profiling = self._get_table_profiling(table_path)
+        wait(lambda: profiling.get_counter(f"{query_type}/unmerged_data_weight") == 101)
+        if query_type == "lookup":
+            for store_type, data_weight in [("dynamic", 51), ("chunk", 50)]:
+                tags = {"store_type": store_type}
+                wait(lambda: profiling.get_counter("lookup/unmerged_row_count", tags) == 2)
+                wait(lambda: profiling.get_counter("lookup/unmerged_data_weight", tags) == data_weight)
 
     @authors("akozhikhov")
     def test_lookup_overflow(self):
@@ -1340,10 +1410,15 @@ class TestLookup(TestSortedDynamicTablesBase):
             return True
 
         def _make_lookup_queries():
+            lookup_queries = []
             for _ in range(100):
                 lookup_keys = [{"key": row["key"]} for row in rows]
                 random.shuffle(lookup_keys)
-                lookup_rows("//tmp/t", lookup_keys, versioned=is_versioned, verbose=False)
+                lookup_queries.append(lookup_keys)
+
+            map_in_parallel(
+                lambda lookup_keys: lookup_rows("//tmp/t", lookup_keys, versioned=is_versioned, verbose=False),
+                lookup_queries)
 
         sync_create_cells(1)
 
@@ -1995,7 +2070,7 @@ class TestLookupWithRelativeNetworkThrottler(TestSortedDynamicTablesBase):
 
 class TestLookupCache(TestSortedDynamicTablesBase):
     ENABLE_MULTIDAEMON = True
-    NUM_TEST_PARTITIONS = 2
+    NUM_TEST_PARTITIONS = 3
 
     DELTA_NODE_CONFIG = {
         "cluster_connection": {
@@ -2045,6 +2120,36 @@ class TestLookupCache(TestSortedDynamicTablesBase):
     def _setup_cell(self, peer_count):
         create_tablet_cell_bundle(self.TABLET_CELL_BUNDLE, attributes={"options": {"peer_count": peer_count}})
         return sync_create_cells(1, tablet_cell_bundle=self.TABLET_CELL_BUNDLE)[0]
+
+    @authors("savrus")
+    @pytest.mark.parametrize("flushed", [False, True])
+    def test_nested_value_select_without_key_columns(self, flushed):
+        self._setup_cell(peer_count=1)
+        list_type = {"type_name": "list", "item": "int64"}
+        create_dynamic_table(
+            "//tmp/t",
+            tablet_cell_bundle=self.TABLET_CELL_BUNDLE,
+            lookup_cache_rows_per_tablet=16,
+            mount_config={"row_merger_type": "new"},
+            schema=[
+                {"name": "key", "type": "int64", "sort_order": "ascending"},
+                {"name": "nk", "type_v3": list_type, "aggregate": "nested_key(n)", "lock": "nested"},
+                {"name": "nv", "type_v3": list_type, "aggregate": "nested_value(n, sum)", "lock": "nested"},
+            ],
+        )
+
+        sync_mount_table("//tmp/t")
+        insert_rows("//tmp/t", [{"key": 1, "nk": [1, 3], "nv": [10, 30]}])
+        insert_rows("//tmp/t", [{"key": 1, "nk": [2, 3], "nv": [20, 5]}], update=True, aggregate=True)
+        if flushed:
+            sync_flush_table("//tmp/t")
+
+        for use_lookup_cache in [False, True]:
+            for _ in range(2):
+                assert select_rows(
+                    "nv from [//tmp/t] where key = 1",
+                    use_lookup_cache=use_lookup_cache,
+                ) == [{"nv": [10, 20, 35]}]
 
     @authors("lukyan")
     @pytest.mark.parametrize("hunks", [False, True])
@@ -2303,6 +2408,7 @@ class TestLookupCache(TestSortedDynamicTablesBase):
     @pytest.mark.parametrize("hunks", [False, True])
     @pytest.mark.parametrize("peer_count", [1, 2])
     def test_lookup_cache_stress2(self, hunks, peer_count):
+        set("//sys/@config/chunk_manager/chunk_prolongator/enable", True)
         self._setup_cell(peer_count)
 
         def _make_value(i):
@@ -2548,6 +2654,7 @@ class TestLookupCache(TestSortedDynamicTablesBase):
 
 class TestLookupMulticell(TestLookup):
     ENABLE_MULTIDAEMON = True
+    NUM_TEST_PARTITIONS = 4
     NUM_SECONDARY_MASTER_CELLS = 2
 
     MASTER_CELL_DESCRIPTORS = {
@@ -2558,20 +2665,22 @@ class TestLookupMulticell(TestLookup):
 
 class TestLookupRpcProxy(TestLookup):
     ENABLE_MULTIDAEMON = True
+    NUM_TEST_PARTITIONS = 4
     DRIVER_BACKEND = "rpc"
     ENABLE_RPC_PROXY = True
 
     @authors("akozhikhov", "alexelexa")
     def test_detailed_lookup_profiling(self):
+        table_path = f"//tmp/{generate_uuid()}"
         sync_create_cells(1)
-        self._create_simple_table("//tmp/t")
-        set("//tmp/t/@enable_detailed_profiling", True)
-        sync_mount_table("//tmp/t")
+        self._create_simple_table(table_path)
+        set(f"{table_path}/@enable_detailed_profiling", True)
+        sync_mount_table(table_path)
 
         rows = [{"key": 1, "value": "one"}]
-        insert_rows("//tmp/t", rows)
+        insert_rows(table_path, rows)
 
-        node_lookup_duration_histogram = profiler_factory().at_tablet_node("//tmp/t").histogram(
+        node_lookup_duration_histogram = profiler_factory().at_tablet_node(table_path).histogram(
             name="lookup/duration")
 
         rpc_proxy = ls("//sys/rpc_proxies")[0]
@@ -2583,7 +2692,7 @@ class TestLookupRpcProxy(TestLookup):
 
         proxy_lookup_duration_histogram = profiler_factory().at_rpc_proxy(rpc_proxy).histogram(
             name="rpc_proxy/detailed_table_statistics/lookup_duration",
-            fixed_tags={"table_path": "//tmp/t", "user": "root"})
+            fixed_tags={"table_path": table_path, "user": "root"})
 
         def _check():
             def _check(lookup_duration_histogram):
@@ -2600,7 +2709,7 @@ class TestLookupRpcProxy(TestLookup):
                     if "No sensors have been collected so far" not in str(e):
                         raise e
 
-            assert lookup_rows("//tmp/t", [{"key": 1}], driver=rpc_driver) == rows
+            assert lookup_rows(table_path, [{"key": 1}], driver=rpc_driver) == rows
 
             try:
                 wait(lambda: _check(node_lookup_duration_histogram), iter=5, sleep_backoff=0.5)
@@ -2612,7 +2721,7 @@ class TestLookupRpcProxy(TestLookup):
         wait(lambda: _check())
         assert profiler_factory().at_rpc_proxy(rpc_proxy).get(
             name="rpc_proxy/detailed_table_statistics/lookup_mount_cache_wait_time",
-            tags={"table_path": "//tmp/t"},
+            tags={"table_path": table_path},
             postprocessor=lambda data: data.get('all_time_max'),
             summary_as_max_for_all_time=True,
             export_summary_as_max=True,
@@ -2657,7 +2766,7 @@ class TestLookupSequoia(TestLookup):
     ENABLE_CYPRESS_TRANSACTIONS_IN_SEQUOIA = True
     ENABLE_TMP_ROOTSTOCK = True
     NUM_SECONDARY_MASTER_CELLS = 2
-    NUM_TEST_PARTITIONS = 4
+    NUM_TEST_PARTITIONS = 6
 
     MASTER_CELL_DESCRIPTORS = {
         "10": {"roles": ["cypress_node_host"]},
@@ -2836,6 +2945,126 @@ class TestLookupSequoia(TestLookup):
         assert_items_equal(lookup_rows("//tmp/t", keys), rows)
         assert_items_equal(select_rows("* from [//tmp/t]"), rows)
         set_node_banned(banned_node, False)
+
+    @authors("pavook")
+    def test_map_chunk_relocation_with_sequoia_locate_and_filtered_node_directory(self):
+        update_nodes_dynamic_config(
+            value={
+                "enable_sequoia_replicas_locate": True,
+                "enable_sequoia_replicas_refresh": True,
+            },
+            path="cluster_connection/chunk_replica_cache",
+        )
+        update_nodes_dynamic_config(
+            value=True,
+            path="exec_node/job_controller/job_common/filter_input_node_directory",
+        )
+        banned_nodes = []
+        try:
+            create("table", "//tmp/t_seq", attributes={
+                "replication_factor": 1,
+                "chunk_writer": {"block_size": 4096},
+            })
+            create("table", "//tmp/t_seq_out")
+
+            chunk0_rows = [{"key": i, "value": "x" * 1024} for i in range(256)]
+            chunk1_rows = [{"key": 1000 + i, "value": f"v{i}"} for i in range(10)]
+            write_table("//tmp/t_seq", chunk0_rows)
+            write_table("<append=%true>//tmp/t_seq", chunk1_rows)
+
+            chunk_ids = get("//tmp/t_seq/@chunk_ids")
+            assert len(chunk_ids) == 2
+
+            def replicas_of(cids):
+                return {str(r) for cid in cids for r in get(f"#{cid}/@stored_replicas")}
+
+            def get_sequoia_replicas(chunk_id):
+                path = DESCRIPTORS.chunk_replicas.get_default_path()
+                for row in select_rows_from_ground(f"* from [{path}]"):
+                    if row["chunk_id"] == chunk_id:
+                        return list(row["stored_replicas"])
+                return []
+
+            initial_sequoia_replicas = {}
+            for chunk_id in chunk_ids:
+                wait(lambda: len(replicas_of([chunk_id])) == 1)
+                wait(lambda: len(get_sequoia_replicas(chunk_id)) == 1)
+                initial_sequoia_replicas[chunk_id] = get_sequoia_replicas(chunk_id)
+
+            initial_replicas = replicas_of(chunk_ids)
+            assert len(initial_replicas) <= 2
+            exec_node = next(n for n in ls("//sys/cluster_nodes") if n not in initial_replicas)
+
+            op = map_operation(
+                track=False,
+                in_="//tmp/t_seq",
+                out="//tmp/t_seq_out",
+                command=with_breakpoint("BREAKPOINT; cat"),
+                spec={
+                    "ordered": True,
+                    "job_count": 1,
+                    "max_failed_job_count": 1,
+                    "scheduling_tag_filter": exec_node,
+                    "job_io": {
+                        "table_reader": {
+                            "fail_on_unresolved_node_id": True,
+                            "window_size": 1024,
+                            "group_size": 1024,
+                            "max_buffer_size": 2048,
+                            "max_parallel_readers": 1,
+                        },
+                    },
+                },
+            )
+
+            (job_id,) = wait_breakpoint(op)
+
+            job_spec = yson.loads(get_job_spec(job_id, omit_node_directory=False))
+            items = job_spec["job_spec_ext"]["input_node_directory"]["items"]
+            assert len(items) == len({item["node_id"] for item in items})
+            spec_addresses = {
+                entry["address"]
+                for item in items
+                for entry in item["node_descriptor"]["addresses"]["entries"]
+                if entry["network"] == "default"
+            }
+            assert spec_addresses == initial_replicas
+            assert len(spec_addresses) < self.NUM_NODES
+
+            set("//tmp/t_seq/@replication_factor", len(initial_replicas) + 2)
+            for chunk_id in chunk_ids:
+                wait(lambda: len(replicas_of([chunk_id]) - initial_replicas) >= 2)
+
+            for node in initial_replicas:
+                set_node_banned(node, True)
+                banned_nodes.append(node)
+
+            set("//tmp/t_seq/@replication_factor", 2)
+
+            for chunk_id in chunk_ids:
+                wait(lambda: replicas_of([chunk_id]).isdisjoint(initial_replicas))
+                wait(lambda: (
+                    len(get_sequoia_replicas(chunk_id)) >= 1
+                    and all(
+                        r not in initial_sequoia_replicas[chunk_id]
+                        for r in get_sequoia_replicas(chunk_id)
+                    )
+                ))
+
+            release_breakpoint()
+            op.track()
+
+            assert read_table("//tmp/t_seq_out") == chunk0_rows + chunk1_rows
+        finally:
+            for node in banned_nodes:
+                set_node_banned(node, False)
+            for node in banned_nodes:
+                wait(lambda: get(f"//sys/cluster_nodes/{node}/@state") == "online")
+            wait(lambda: get("//sys/tablet_cell_bundles/default/@health") == "good")
+            update_nodes_dynamic_config(
+                value=False,
+                path="exec_node/job_controller/job_common/filter_input_node_directory",
+            )
 
 
 ################################################################################

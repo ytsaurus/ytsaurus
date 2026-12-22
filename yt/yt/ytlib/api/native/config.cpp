@@ -115,6 +115,7 @@ void TSequoiaRetriesConfig::Register(TRegistrar registrar)
         config->StartBackoff = TDuration::MilliSeconds(150); // Average duration of Sequoia tx.
         config->MaxBackoff = TDuration::Seconds(10);
         config->BackoffMultiplier = 2;
+        config->BackoffJitter = 0.2;
         config->RetryCount = 15;
     });
 }
@@ -262,6 +263,12 @@ void TConnectionDynamicConfig::Register(TRegistrar registrar)
         .GreaterThan(0)
         .Default(10'000);
     registrar.Parameter("max_chunk_specs_per_file_partition", &TThis::MaxChunkSpecsPerFilePartition)
+        .GreaterThan(0)
+        .Default(100'000);
+    registrar.Parameter("max_table_row_range_partition_count", &TThis::MaxTableRowRangePartitionCount)
+        .GreaterThan(0)
+        .Default(10'000);
+    registrar.Parameter("max_chunk_specs_per_table_row_range_partition_request", &TThis::MaxChunkSpecsPerTableRowRangePartitionRequest)
         .GreaterThan(0)
         .Default(100'000);
     registrar.Parameter("chunk_slice_fetcher", &TThis::ChunkSliceFetcher)
@@ -551,6 +558,12 @@ void TConnectionDynamicConfig::Register(TRegistrar registrar)
         .DefaultNew();
     registrar.Parameter("clock_manager", &TThis::ClockManager)
         .DefaultNew();
+    registrar.Parameter("replication_card_retry_count", &TThis::ReplicationCardRetryCount)
+        .GreaterThanOrEqual(0)
+        .Default(5);
+    registrar.Parameter("replication_card_retry_slack_period", &TThis::ReplicationCardRetrySlackPeriod)
+        .GreaterThan(TDuration::Zero())
+        .Default(TDuration::MilliSeconds(100));
     registrar.Parameter("replica_fallback_retry_count", &TThis::ReplicaFallbackRetryCount)
         .GreaterThanOrEqual(0)
         .Default(3);
@@ -614,6 +627,18 @@ void TConnectionDynamicConfig::Register(TRegistrar registrar)
     // COMPAT(atalmenev)
     registrar.Parameter("use_uniform_prepare_signatures", &TThis::UseUniformPrepareSignatures)
         .Default(false);
+
+    // COMPAT(ifsmirnov)
+    registrar.Parameter("use_two_phase_dynamicity_alter", &TThis::UseTwoPhaseDynamicityAlter)
+        .Default(false);
+
+    // COMPAT(shamteev)
+    registrar.Parameter("enable_chaos_lease_transaction_participants", &TThis::EnableChaosLeaseTransactionParticipants)
+        .Default(false);
+
+    // COMPAT(godgiven): Remove this flag after one release. (Now is 27.1)
+    registrar.Parameter("use_precomputed_input_size_in_partition_tables", &TThis::UsePrecomputedInputSizeInPartitionTables)
+        .Default(true);
 
     registrar.Postprocessor([] (TConnectionDynamicConfig* config) {
         if (!config->UploadTransactionPingPeriod.has_value()) {

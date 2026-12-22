@@ -153,6 +153,7 @@ public:
     DEFINE_SIGNAL_OVERRIDE(void(TArea* area), AreaDestroyed);
     DEFINE_SIGNAL_OVERRIDE(void(TArea* area), AreaNodeTagFilterChanged);
     DEFINE_SIGNAL_OVERRIDE(void(TCellBase* cell), CellCreated);
+    DEFINE_SIGNAL_OVERRIDE(void(TCellBase* cell), CellReconfigured);
     DEFINE_SIGNAL_OVERRIDE(void(TCellBase* cell), CellDecommissionStarted);
     DEFINE_SIGNAL_OVERRIDE(void(), CellPeersAssigned);
     DEFINE_SIGNAL_OVERRIDE(void(), AfterSnapshotLoaded);
@@ -646,12 +647,17 @@ public:
         }
     }
 
-    const TCellSet* FindAssignedCells(const std::string& address) const override
+    TCellSet FindAssignedCells(const std::string& address, ECellarType cellarType) const override
     {
-        auto it = AddressToCell_.find(address);
-        return it != AddressToCell_.end()
-            ? &it->second
-            : nullptr;
+        TCellSet assignedCells;
+        if (auto it = AddressToCell_.find(address); it != AddressToCell_.end()) {
+            for (const auto& [cell, peerId] : it->second) {
+                if (cell->GetCellarType() == cellarType) {
+                    assignedCells.emplace_back(cell, peerId);
+                }
+            }
+        }
+        return assignedCells;
     }
 
     const IBundleNodeTrackerPtr& GetBundleNodeTracker() override
@@ -1404,6 +1410,7 @@ private:
             }
 
             auto& health = cell->GossipStatus().Local().Health;
+            auto oldHealth = health;
             auto newHealth = cell->GetHealth();
 
             if (health != newHealth) {
@@ -1414,9 +1421,21 @@ private:
                 health = newHealth;
             }
 
-            if (multicellManager->IsMulticell() && multicellManager->IsPrimaryMaster()) {
-                cell->RecomputeClusterStatus();
-                tabletManager->RecomputeTabletCellStatistics(cell);
+            if (multicellManager->IsPrimaryMaster()) {
+                const auto& config = Bootstrap_->GetConfigManager()->GetConfig()->CellManager;
+
+                if (multicellManager->IsMulticell()) {
+                    oldHealth = cell->GossipStatus().Cluster().Health;
+                    cell->RecomputeClusterStatus();
+                    tabletManager->RecomputeTabletCellStatistics(cell);
+                    newHealth = cell->GossipStatus().Cluster().Health;
+                }
+
+                cell->UpdateHealthHistory(
+                    oldHealth,
+                    newHealth,
+                    config->CellHealthHistoryMaxSize,
+                    config->CellHealthHistoryExpirationTime);
             }
 
             cell->ExpireDiagnosticErrors(peerRevocationReasonDeadline);
@@ -1806,7 +1825,7 @@ private:
             int availableSlots = node->GetAvailableSlotCount(cellarType);
             auto it = AddressToCell_.find(address);
             if (it != AddressToCell_.end() && availableSlots > 0) {
-                for (auto [cell, peerId] : it->second) {
+                for (const auto& [cell, peerId] : it->second) {
                     if (!IsObjectAlive(cell) || cell->GetCellarType() != cellarType) {
                         continue;
                     }
@@ -1974,8 +1993,9 @@ private:
             revokedPeers.push_back(peerId);
         }
 
+        auto revokeReason = FromProto<TError>(request->reason());
         for (auto peerId : revokedPeers) {
-            DoRevokePeer(cell, peerId, FromProto<TError>(request->reason()));
+            DoRevokePeer(cell, peerId, revokeReason);
         }
 
         const auto& multicellManager = Bootstrap_->GetMulticellManager();
@@ -2116,6 +2136,8 @@ private:
         YT_TLOG_DEBUG("Cell reconfigured")
             .With("CellId", cell->GetId())
             .With("Version", cell->GetConfigVersion());
+
+        CellReconfigured_.Fire(cell);
     }
 
     void ReconfigureCellBundle(TCellBundle* cellBundle)
@@ -2654,19 +2676,19 @@ private:
 
         const auto& cypressManager = Bootstrap_->GetCypressManager();
         for (auto [nodeId, node] : cypressManager->Nodes()) {
-            // Also, tablet cell bundles are referenced by tablet owners in them...
-            if (IsTabletOwnerType(node->GetType())) {
-                auto* table = node->As<TTableNode>();
-                if (table->TabletCellBundle()) {
-                    ++refCounters[table->TabletCellBundle().Get()];
+            // Also, tablet cell bundles are referenced by trunk tablet owners in them...
+            if (IsTabletOwnerType(node->GetType()) && node->IsTrunk()) {
+                auto* tabletOwner = node->As<NTabletServer::TTabletOwnerBase>();
+                if (auto* cellBundle = tabletOwner->GetTabletCellBundle().Get()) {
+                    ++refCounters[cellBundle];
                 }
             }
 
-            // ... and chaos cell bundles are referenced by replicated chaos tables in them.
-            if (node->GetType() == EObjectType::ChaosReplicatedTable) {
+            // ... and chaos cell bundles are referenced by trunk replicated chaos tables in them.
+            if (node->GetType() == EObjectType::ChaosReplicatedTable && node->IsTrunk()) {
                 auto* table = node->As<TChaosReplicatedTableNode>();
-                if (table->ChaosCellBundle()) {
-                    ++refCounters[table->ChaosCellBundle().Get()];
+                if (auto* cellBundle = table->GetChaosCellBundle().Get()) {
+                    ++refCounters[cellBundle];
                 }
             }
 

@@ -41,7 +41,7 @@ class ResourceProtocolTest {
         var applied = known.applied(initial, initial.canonicalSpecs());
         var dependency = List.of(new CompanionResourceInstanceReference("dep", B, 1, "alias"));
         var changedRevision = new InitCommandArg(initial.spec(), initial.dynamicSpec(), A, 1, 2,
-                List.of(), YTree.stringNode("revision"));
+                List.of(), YTree.mapBuilder().key("revision_id").value(7).buildMap());
         return Stream.of(
                 Arguments.of("first init", ResourceProtocol.EMPTY, initial, false,
                         ResourceProtocol.Create.class, EResourceExecuteStatus.RES_OK),

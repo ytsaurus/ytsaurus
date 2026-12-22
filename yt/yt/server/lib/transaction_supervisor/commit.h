@@ -69,7 +69,7 @@ public:
     DEFINE_BYVAL_RO_PROPERTY(bool, InheritCommitTimestamp);
     DEFINE_BYVAL_RO_PROPERTY(NApi::ETransactionCoordinatorPrepareMode, CoordinatorPrepareMode);
     DEFINE_BYVAL_RO_PROPERTY(NApi::ETransactionCoordinatorCommitMode, CoordinatorCommitMode);
-    DEFINE_BYREF_RO_PROPERTY(TStrongOrderingTagsMap, StrongOrderingTags);
+    DEFINE_BYREF_RO_PROPERTY(TCellIdToStrongOrderingTagList, StrongOrderingTags);
 
     DEFINE_BYVAL_RW_PROPERTY(TTimestamp, MaxAllowedCommitTimestamp);
     DEFINE_BYVAL_RW_PROPERTY(bool, Persistent);
@@ -80,6 +80,10 @@ public:
     DEFINE_BYVAL_RW_PROPERTY(ECommitState, PersistentState, ECommitState::Start);
     DEFINE_BYREF_RW_PROPERTY(THashSet<TCellId>, RespondedCellIds);
     DEFINE_BYREF_RW_PROPERTY(NRpc::TAuthenticationIdentity, AuthenticationIdentity);
+
+    DEFINE_BYVAL_RW_PROPERTY(NHydra::TCausalTime, CausalTime, NHydra::TCausalTime(0));
+    //! Rebuilt from participant replies each leader epoch.
+    DEFINE_BYVAL_RW_PROPERTY(NHydra::TCausalTime, CausalDependency, NHydra::TCausalTime(0));
 
 public:
     explicit TCommit(TTransactionId transactionId);
@@ -96,7 +100,7 @@ public:
         bool inheritCommitTimestamp,
         NApi::ETransactionCoordinatorPrepareMode coordinatorPrepareMode,
         NApi::ETransactionCoordinatorCommitMode coordinatorCommitMode,
-        TStrongOrderingTagsMap strongOrderingTags,
+        TCellIdToStrongOrderingTagList strongOrderingTags,
         TTimestamp maxAllowedCommitTimestamp,
         NRpc::TAuthenticationIdentity identity);
 
@@ -112,6 +116,10 @@ public:
 
     bool IsStronglyOrderedForCell(TCellId cellId) const;
     std::vector<std::string> GetStrongOrderingTagsForCell(TCellId cellId) const;
+
+    // Unfortunately, new tags can appear during the phase one of the commit, and they need
+    // to be saved.
+    void AddStrongOrderingTagsForCell(const THashSet<std::string>& tags, TCellId cellId);
 
 private:
     TPromise<TSharedRefArray> ResponseMessagePromise_ = NewPromise<TSharedRefArray>();

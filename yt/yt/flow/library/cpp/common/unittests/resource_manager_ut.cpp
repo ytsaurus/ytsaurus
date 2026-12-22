@@ -1,3 +1,5 @@
+#include <yt/yt/flow/library/cpp/common/unittests/mock/resource.h>
+
 #include <yt/yt/core/test_framework/framework.h>
 
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
@@ -8,7 +10,9 @@
 
 #include <yt/yt/flow/library/cpp/common/resource_manager.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
+
+#include <yt/yt/library/profiling/solomon/registry.h>
 
 #include <yt/yt/core/logging/log.h>
 
@@ -37,7 +41,7 @@ YT_DEFINE_LEAKY_GLOBAL(NLogging::TLogger, Logger, "TestLogger");
 DECLARE_REFCOUNTED_CLASS(TSharedVector);
 
 class TSharedVector
-    : public IResource
+    : public TResourceMockBase
 {
 public:
     TSharedVector(TResourceContextPtr context, TDynamicResourceContextPtr /*dynamicContext*/)
@@ -48,9 +52,6 @@ public:
     {
         return OKFuture;
     }
-
-    void Reconfigure(const TDynamicResourceContextPtr& /*dynamicContext*/) override
-    { }
 
     void AddItem(std::string item)
     {
@@ -92,7 +93,7 @@ YT_FLOW_DEFINE_RESOURCE(TSharedVector);
 DECLARE_REFCOUNTED_CLASS(TTestResource);
 
 class TTestResource
-    : public IResource
+    : public TResourceMockBase
 {
 public:
     TTestResource(TResourceContextPtr context, TDynamicResourceContextPtr /*dynamicContext*/)
@@ -105,9 +106,6 @@ public:
         dependencies.at("base")->As<TSharedVector>()->AddItem(Name_);
         return OKFuture;
     }
-
-    void Reconfigure(const TDynamicResourceContextPtr& /*dynamicContext*/) override
-    { }
 
     size_t GetDependenciesCount() const
     {
@@ -143,21 +141,20 @@ YT_FLOW_DEFINE_RESOURCE(TTestResource);
 DECLARE_REFCOUNTED_CLASS(TReconfigurableResource);
 
 class TReconfigurableResource
-    : public IResource
+    : public TResourceMockBase
 {
 public:
     TReconfigurableResource(TResourceContextPtr context, TDynamicResourceContextPtr /*dynamicContext*/)
         : Spec_(context->ResourceSpec)
-    { }
+    {
+        SubscribeReconfigured(BIND([this] (const TDynamicResourceContextPtr&) {
+            ++ReconfigureCount_;
+        }));
+    }
 
     TFuture<void> Load(const THashMap<TResourceId, IResourcePtr>& /*dependencies*/) override
     {
         return OKFuture;
-    }
-
-    void Reconfigure(const TDynamicResourceContextPtr& /*dynamicContext*/) override
-    {
-        ++ReconfigureCount_;
     }
 
     int GetReconfigureCount() const
@@ -195,13 +192,14 @@ DECLARE_REFCOUNTED_CLASS(TSlowResource);
 
 // A resource whose Load() completes only when the test explicitly resolves the promise.
 class TSlowResource
-    : public IResource
+    : public TResourceMockBase
 {
 public:
     TSlowResource(TResourceContextPtr context, TDynamicResourceContextPtr /*dynamicContext*/)
         : ResourceId_(context->ResourceId)
         , ResourceInstanceId_(context->ResourceInstanceId)
         , ResourceIncarnationGeneration_(context->ResourceIncarnationGeneration)
+        , IsController_(context->IsController)
     {
         LastResource_.store(this);
         // Register by resource id so a test can address several slow resources at once.
@@ -223,12 +221,9 @@ public:
 
     TFuture<void> Load(const THashMap<TResourceId, IResourcePtr>& /*dependencies*/) override
     {
-        LoadStarted_ = true;
+        LoadStarted_.TrySet();
         return LoadPromise_.ToFuture();
     }
-
-    void Reconfigure(const TDynamicResourceContextPtr& /*dynamicContext*/) override
-    { }
 
     TResourceRevisionState GetRevisionState() const override
     {
@@ -257,7 +252,12 @@ public:
 
     bool IsLoadStarted() const
     {
-        return LoadStarted_;
+        return LoadStarted_.IsSet();
+    }
+
+    TFuture<void> GetLoadStartedFuture() const
+    {
+        return LoadStarted_.ToFuture();
     }
 
     TResourceInstanceId GetResourceInstanceId() const
@@ -268,6 +268,11 @@ public:
     ui64 GetResourceIncarnationGeneration() const
     {
         return ResourceIncarnationGeneration_;
+    }
+
+    bool IsController() const
+    {
+        return IsController_;
     }
 
     static TSlowResourcePtr GetLastResource()
@@ -288,15 +293,16 @@ private:
     const TResourceId ResourceId_;
     const TResourceInstanceId ResourceInstanceId_;
     const ui64 ResourceIncarnationGeneration_;
+    const bool IsController_;
     TPromise<void> LoadPromise_ = NewPromise<void>();
-    bool LoadStarted_ = false;
+    TPromise<void> LoadStarted_ = NewPromise<void>();
     static std::atomic<TSlowResource*> LastResource_;
-    static NThreading::TSpinLock InstancesLock_;
+    static TSpinLock InstancesLock_;
     static THashMap<TResourceId, TSlowResource*> Instances_;
 };
 
 std::atomic<TSlowResource*> TSlowResource::LastResource_;
-NThreading::TSpinLock TSlowResource::InstancesLock_;
+TSpinLock TSlowResource::InstancesLock_;
 THashMap<TResourceId, TSlowResource*> TSlowResource::Instances_;
 
 DEFINE_REFCOUNTED_TYPE(TSlowResource);
@@ -310,24 +316,23 @@ DECLARE_REFCOUNTED_CLASS(TRevisionAwareResource);
 // Records target revisions delivered through Reconfigure and reports an applied revision id:
 // by default the delivered one (instant switching), or an explicitly set lagging one.
 class TRevisionAwareResource
-    : public IResource
+    : public TResourceMockBase
 {
 public:
     TRevisionAwareResource(TResourceContextPtr context, TDynamicResourceContextPtr dynamicContext)
         : ResourceInstanceId_(context->ResourceInstanceId)
         , ResourceIncarnationGeneration_(context->ResourceIncarnationGeneration)
         , DynamicContext_(std::move(dynamicContext))
-    { }
+    {
+        SubscribeReconfigured(BIND([this] (const TDynamicResourceContextPtr& context) {
+            ++ReconfigureCount_;
+            DynamicContext_ = context;
+        }));
+    }
 
     TFuture<void> Load(const THashMap<TResourceId, IResourcePtr>& /*dependencies*/) override
     {
         return OKFuture;
-    }
-
-    void Reconfigure(const TDynamicResourceContextPtr& dynamicContext) override
-    {
-        ++ReconfigureCount_;
-        DynamicContext_ = dynamicContext;
     }
 
     TResourceRevisionState GetRevisionState() const override
@@ -593,6 +598,28 @@ TEST_F(TResourceManagerTest, ReconfigureBasic)
     resourceManager->Reconfigure(newDynamicSpecs, /*targetRevisions*/ {});
 
     ASSERT_EQ(resource->GetReconfigureCount(), 1);
+}
+
+TEST_F(TResourceManagerTest, ReconfigureIsolatesResourceErrors)
+{
+    auto manager = CreateManager({
+        {"first", BuildReconfigurableResourceSpec()},
+        {"second", BuildReconfigurableResourceSpec()},
+    });
+    int attempts = 0;
+    for (const auto& id : {TResourceId("first"), TResourceId("second")}) {
+        manager->Get(id)->SubscribeReconfigured(BIND([&] (const TDynamicResourceContextPtr&) {
+            ++attempts;
+            THROW_ERROR_EXCEPTION("Reconfiguration failed");
+        }));
+    }
+
+    THashMap<TResourceId, TDynamicResourceSpecPtr> specs{
+        {"first", BuildDynamicResourceSpec("updated")},
+        {"second", BuildDynamicResourceSpec("updated")},
+    };
+    EXPECT_NO_THROW(manager->Reconfigure(specs, /*targetRevisions*/ {}));
+    EXPECT_EQ(attempts, 2);
 }
 
 TEST_F(TResourceManagerTest, ReconfigureSkipsUnchangedSpec)
@@ -884,6 +911,10 @@ TEST_F(TResourceManagerTest, PreloadAddResource)
     auto states = resourceManager->GetPreloadedStates();
     ASSERT_EQ(states.size(), 1u);
     EXPECT_EQ(states.at("res"), EPreloadedResourceState::Preloading);
+
+    TSlowResource::GetLastResource()->CompleteLoad();
+    WaitFor(resourceManager->Load("res")).ThrowOnError();
+    DrainInvoker(actionQueue->GetInvoker());
 }
 
 TEST_F(TResourceManagerTest, PreloadResourceBecomesPreloaded)
@@ -1052,6 +1083,9 @@ TEST_F(TResourceManagerTest, PreloadRemoveRecreatesResource)
 
     // The resource object must have been replaced.
     EXPECT_NE(originalResource.Get(), newResource.Get());
+
+    originalResource->CompleteLoad();
+    DrainInvoker(actionQueue->GetInvoker());
 }
 
 TEST_F(TResourceManagerTest, PreloadRecreationAdvancesIncarnationGeneration)
@@ -1077,6 +1111,10 @@ TEST_F(TResourceManagerTest, PreloadRecreationAdvancesIncarnationGeneration)
     auto thirdResource = TSlowResource::GetLastResource();
     EXPECT_NE(secondResource->GetResourceInstanceId(), thirdResource->GetResourceInstanceId());
     EXPECT_EQ(2u, thirdResource->GetResourceIncarnationGeneration());
+
+    firstResource->CompleteLoad();
+    secondResource->CompleteLoad();
+    DrainInvoker(actionQueue->GetInvoker());
 }
 
 TEST_F(TResourceManagerTest, ManagerRecreationAdvancesIncarnationGeneration)
@@ -1173,6 +1211,10 @@ TEST_F(TResourceManagerTest, PreloadIdempotentUpdate)
     auto states = resourceManager->GetPreloadedStates();
     ASSERT_EQ(states.size(), 1u);
     EXPECT_EQ(states.at("res"), EPreloadedResourceState::Preloading);
+
+    TSlowResource::GetLastResource()->CompleteLoad();
+    WaitFor(resourceManager->Load("res")).ThrowOnError();
+    DrainInvoker(actionQueue->GetInvoker());
 }
 
 TEST_F(TResourceManagerTest, PreloadMultipleResources)
@@ -1203,6 +1245,10 @@ TEST_F(TResourceManagerTest, PreloadMultipleResources)
     states = resourceManager->GetPreloadedStates();
     EXPECT_EQ(states.at("res1"), EPreloadedResourceState::Preloading);
     EXPECT_EQ(states.at("res2"), EPreloadedResourceState::Preloaded);
+
+    TSlowResource::GetById("res1")->CompleteLoad();
+    WaitFor(resourceManager->Load("res1")).ThrowOnError();
+    DrainInvoker(actionQueue->GetInvoker());
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1235,6 +1281,10 @@ TEST_F(TResourceManagerTest, GetThrowsForPreloadRequiredNotLoaded)
 
     // State is Preloading — Get must throw.
     EXPECT_THROW(resourceManager->Get("res"), NYT::TErrorException);
+
+    TSlowResource::GetLastResource()->CompleteLoad();
+    WaitFor(resourceManager->Load("res")).ThrowOnError();
+    DrainInvoker(actionQueue->GetInvoker());
 }
 
 TEST_F(TResourceManagerTest, LoadThrowsForPreloadRequiredNotStarted)
@@ -1264,6 +1314,10 @@ TEST_F(TResourceManagerTest, LoadSuccessForPreloadRequiredNotLoaded)
     // State is Preloading — Load returns non ready future.
     auto future = resourceManager->Load("res");
     EXPECT_FALSE(future.IsSet());
+
+    TSlowResource::GetLastResource()->CompleteLoad();
+    WaitFor(future).ThrowOnError();
+    DrainInvoker(actionQueue->GetInvoker());
 }
 
 //! An always-on resource required by a computation is Load'ed eagerly at manager construction,
@@ -1290,6 +1344,9 @@ TEST_F(TResourceManagerTest, AlwaysOnResourceIsLoadedEagerly)
     auto resource = TSlowResource::GetLastResource();
     ASSERT_TRUE(resource);
     EXPECT_TRUE(resource->IsLoadStarted());
+
+    resource->CompleteLoad();
+    WaitFor(resourceManager->Load("always")).ThrowOnError();
 }
 
 //! An always_on resource's eager-load is scoped by the units on which some computation requires it
@@ -1353,6 +1410,11 @@ TEST_F(TResourceManagerTest, AlwaysOnRespectsUnitScope)
         EXPECT_TRUE(workerOnly->IsLoadStarted());
         EXPECT_TRUE(both->IsLoadStarted());
         EXPECT_FALSE(unreferenced->IsLoadStarted());
+
+        workerOnly->CompleteLoad();
+        both->CompleteLoad();
+        WaitFor(resourceManager->Load("worker_only")).ThrowOnError();
+        WaitFor(resourceManager->Load("both")).ThrowOnError();
     }
 
     // Controller manager: only both loads -- worker_only is required only on the worker and
@@ -1375,6 +1437,9 @@ TEST_F(TResourceManagerTest, AlwaysOnRespectsUnitScope)
         EXPECT_FALSE(workerOnly->IsLoadStarted());
         EXPECT_TRUE(both->IsLoadStarted());
         EXPECT_FALSE(unreferenced->IsLoadStarted());
+
+        both->CompleteLoad();
+        WaitFor(resourceManager->Load("both")).ThrowOnError();
     }
 }
 
@@ -1405,6 +1470,99 @@ TEST_F(TResourceManagerTest, FailedLoadStartsAfreshOnNextLoad)
     second->CompleteLoad();
     WaitFor(secondLoad).ThrowOnError();
     EXPECT_EQ(resourceManager->Get("res").Get(), static_cast<IResource*>(second.Get()));
+}
+
+TEST_F(TResourceManagerTest, StoppedDependencyIsReloadedWithItsDependent)
+{
+    auto dependencySpec = New<TResourceSpec>();
+    dependencySpec->ResourceClassName = TypeName<TSharedVector>();
+    auto manager = CreateManager({
+        {"base_global", dependencySpec},
+        {"main", BuildTestResourceSpec("main", {})},
+    });
+    WaitFor(manager->Load("main")).ThrowOnError();
+
+    auto dependency = manager->Get("base_global")->As<TSharedVector>();
+    auto dependent = manager->Get("main");
+    dependency->Stop(TError("Background failure"));
+
+    WaitFor(manager->Load("main")).ThrowOnError();
+    auto replacement = manager->Get("base_global")->As<TSharedVector>();
+    EXPECT_NE(dependency, replacement);
+    EXPECT_NE(dependent, manager->Get("main"));
+    EXPECT_EQ(replacement->GetItems(), std::vector<std::string>({"main"}));
+}
+
+TEST_F(TResourceManagerTest, StoppedPreloadIsUnavailableUntilItsReplacementLoads)
+{
+    auto queue = New<TActionQueue>();
+    auto manager = CreateManager({{"res", BuildPreloadRequiredSlowResourceSpec()}}, queue->GetInvoker());
+    manager->UpdatePreloadedResources({"res"});
+    TSlowResource::GetById("res")->CompleteLoad();
+    WaitFor(manager->Load("res")).ThrowOnError();
+    DrainInvoker(queue->GetInvoker());
+
+    manager->Get("res")->Stop(TError("Background failure"));
+    auto load = manager->Load("res");
+    ASSERT_EQ(manager->GetPreloadedStates().at("res"), EPreloadedResourceState::Preloading);
+    EXPECT_THROW(manager->Get("res"), TErrorException);
+
+    TSlowResource::GetById("res")->CompleteLoad();
+    WaitFor(load).ThrowOnError();
+    DrainInvoker(queue->GetInvoker());
+    EXPECT_EQ(manager->GetPreloadedStates().at("res"), EPreloadedResourceState::Preloaded);
+    EXPECT_NO_THROW(manager->Get("res"));
+}
+
+TEST_F(TResourceManagerTest, FailedDependentPreloadRestartsItsStoppedPreloadedDependency)
+{
+    auto queue = New<TActionQueue>();
+    auto manager = CreateManager({
+            {"dep", BuildPreloadRequiredSlowResourceSpec()},
+            {"main", BuildSlowResourceSpec({"dep"})},
+                                 },
+        queue->GetInvoker());
+    manager->UpdatePreloadedResources({"dep"});
+    auto dependency = TSlowResource::GetById("dep");
+    dependency->CompleteLoad();
+    WaitFor(manager->Load("dep")).ThrowOnError();
+    DrainInvoker(queue->GetInvoker());
+
+    manager->UpdatePreloadedResources({"dep", "main"});
+    auto load = manager->Load("main");
+    WaitFor(TSlowResource::GetById("main")->GetLoadStartedFuture()).ThrowOnError();
+    dependency->Stop(TError("Background failure"));
+    ASSERT_FALSE(WaitFor(load).IsOK());
+    DrainInvoker(queue->GetInvoker());
+
+    auto states = manager->GetPreloadedStates();
+    EXPECT_FALSE(states.contains("main"));
+    ASSERT_EQ(states.at("dep"), EPreloadedResourceState::Preloading);
+    EXPECT_THROW(manager->Get("dep"), TErrorException);
+    auto replacement = TSlowResource::GetById("dep");
+    ASSERT_NE(dependency, replacement);
+    replacement->CompleteLoad();
+    WaitFor(manager->Load("dep")).ThrowOnError();
+    DrainInvoker(queue->GetInvoker());
+    EXPECT_EQ(manager->GetPreloadedStates().at("dep"), EPreloadedResourceState::Preloaded);
+}
+
+TEST_F(TResourceManagerTest, ControllerKeepsFailedLoadUntilManagerRecreation)
+{
+    auto actionQueue = New<TActionQueue>();
+    auto resourceManager = CreateManager(
+        {{"res", BuildSlowResourceSpec()}},
+        actionQueue->GetInvoker(),
+        /*isController*/ true);
+
+    auto futureLoaded = resourceManager->Load("res");
+    DrainInvoker(actionQueue->GetInvoker());
+    auto resource = TSlowResource::GetById("res");
+    ASSERT_TRUE(resource);
+    resource->FailLoad(TError(TErrorCode(12345), "Controller resource failed"));
+    EXPECT_TRUE(WaitFor(futureLoaded).FindMatching(TErrorCode(12345)));
+    EXPECT_TRUE(WaitFor(resourceManager->Load("res")).FindMatching(TErrorCode(12345)));
+    EXPECT_EQ(resourceManager->Get("res").Get(), static_cast<IResource*>(resource.Get()));
 }
 
 TEST_F(TResourceManagerTest, SynchronouslyFailedLoadStartsAfreshOnNextLoad)
@@ -1481,8 +1639,8 @@ TEST_F(TResourceManagerTest, FailedDependencyLoadStartsAfreshWithDependent)
     EXPECT_TRUE(secondDep->IsLoadStarted());
 
     secondDep->CompleteLoad();
-    DrainInvoker(actionQueue->GetInvoker());
-    EXPECT_TRUE(secondMain->IsLoadStarted());
+    WaitFor(secondMain->GetLoadStartedFuture().WithTimeout(TDuration::Seconds(5)))
+        .ThrowOnError();
     secondMain->CompleteLoad();
     WaitFor(secondLoad).ThrowOnError();
 }
@@ -1553,8 +1711,8 @@ TEST_F(TResourceManagerTest, ReadyFutureAwaitsDependentAlwaysOnLoads)
     // Completing the dependency unblocks the dependent's load, but the ready future
     // still waits for the dependent itself.
     dep->CompleteLoad();
-    DrainInvoker(actionQueue->GetInvoker());
-    EXPECT_TRUE(main->IsLoadStarted());
+    WaitFor(main->GetLoadStartedFuture().WithTimeout(TDuration::Seconds(5)))
+        .ThrowOnError();
     EXPECT_FALSE(ready.IsSet());
 
     main->CompleteLoad();
@@ -1683,6 +1841,258 @@ TEST_F(TResourceManagerTest, PlainResourceReportsNoRevision)
     EXPECT_EQ(resource->GetReconfigureCount(), 0);
     auto statuses = manager->CollectResourceStatuses();
     EXPECT_FALSE(statuses.contains("plain"));
+}
+
+std::optional<double> ReadResourceGauge(
+    const NProfiling::TSolomonRegistryPtr& registry,
+    const std::string& name,
+    const std::string& resourceId)
+{
+    registry->ProcessRegistrations();
+    registry->Collect();
+    const auto dump = registry->DumpSensors();
+    for (const auto& cube : dump.cubes()) {
+        if (cube.name() != name) {
+            continue;
+        }
+        for (const auto& projection : cube.projections()) {
+            for (auto id : projection.tag_ids()) {
+                const auto& tag = dump.tags(id);
+                if (tag.key() == "resource" && tag.value() == resourceId && projection.has_gauge()) {
+                    return projection.gauge();
+                }
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<double> ReadResourceQueueSize(const NProfiling::TSolomonRegistryPtr& registry, const std::string& resourceId)
+{
+    return ReadResourceGauge(registry, "yt/test/resource/queue_size", resourceId);
+}
+
+IResourceManagerPtr CreateProfiledResourceManager(
+    const NProfiling::TSolomonRegistryPtr& registry,
+    const THashMap<TResourceId, TResourceSpecPtr>& resources,
+    IInvokerPtr invoker = nullptr)
+{
+    auto context = New<TResourceManagerContext>();
+    context->Invoker = invoker ? invoker : GetCurrentInvoker();
+    context->Logger = Logger();
+    context->StatusProfiler = CreateSyncStatusProfiler();
+    context->Profiler = NProfiling::TProfiler(registry, "/test");
+    return CreateResourceManager(std::move(context), resources, {});
+}
+
+TEST_F(TResourceManagerTest, FedQueueSizeExportedAsGauge)
+{
+    auto registry = New<NProfiling::TSolomonRegistry>();
+    registry->SetWindowSize(12);
+    auto manager = CreateProfiledResourceManager(
+        registry,
+        {
+            {"fed", BuildReconfigurableResourceSpec()},
+            {"silent", BuildReconfigurableResourceSpec()},
+        });
+    // Only a loaded resource feeds its status.
+    WaitFor(manager->Load("fed")).ThrowOnError();
+
+    manager->FeedStatus("fed", 5, 0);
+    manager->FeedStatus("fed", 2, 3);
+    EXPECT_EQ(ReadResourceQueueSize(registry, "fed"), std::optional<double>(4));
+
+    // A loaded resource keeps its sensor with an empty queue.
+    manager->FeedStatus("fed", 0, 4);
+    EXPECT_EQ(ReadResourceQueueSize(registry, "fed"), std::optional<double>(0));
+
+    // A resource that never reports its queue gets no sensor.
+    EXPECT_EQ(ReadResourceQueueSize(registry, "silent"), std::nullopt);
+}
+
+TEST_F(TResourceManagerTest, AssignedInstanceQueueSizeFollowsReplacement)
+{
+    auto registry = New<NProfiling::TSolomonRegistry>();
+    registry->SetWindowSize(12);
+    auto actionQueue = New<TActionQueue>();
+    auto context = New<TResourceManagerContext>();
+    context->Invoker = actionQueue->GetInvoker();
+    context->StatusProfiler = CreateSyncStatusProfiler();
+    context->Profiler = NProfiling::TProfiler(registry, "/test");
+    auto manager = CreateResourceManager(context);
+    THashMap<TResourceId, TResourceSpecPtr> specs{{"res", BuildReconfigurableResourceSpec()}};
+    auto instance = New<TResourceInstance>();
+    instance->ResourceId = TResourceId("res");
+    instance->ResourceInstanceId = TResourceInstanceId(TGuid::Create());
+    auto dynamicSpec = New<TResourceInstanceDynamicSpec>();
+    auto id = instance->ResourceInstanceId;
+    manager->ReconfigureInstances(specs, {{id, instance}}, {{id, dynamicSpec}});
+    WaitFor(manager->Load(THashSet<TResourceInstanceId>{id})).ThrowOnError();
+
+    manager->FeedStatus(id, 5, 0);
+    manager->FeedStatus(id, 2, 3);
+    EXPECT_EQ(ReadResourceQueueSize(registry, "res"), std::optional<double>(4));
+    manager->FeedStatus(id, 0, 4);
+    EXPECT_EQ(ReadResourceQueueSize(registry, "res"), std::optional<double>(0));
+    manager->FeedStatus(id, 7, 0);
+
+    auto replacement = New<TResourceInstance>();
+    replacement->ResourceId = instance->ResourceId;
+    replacement->ResourceInstanceId = TResourceInstanceId(TGuid::Create());
+    auto replacementId = replacement->ResourceInstanceId;
+    manager->ReconfigureInstances(specs, {{replacementId, replacement}}, {{replacementId, dynamicSpec}});
+    EXPECT_EQ(ReadResourceQueueSize(registry, "res"), std::nullopt);
+    WaitFor(manager->Load(THashSet<TResourceInstanceId>{replacementId})).ThrowOnError();
+    manager->FeedStatus(replacementId, 3, 1);
+    manager->FeedStatus(id, 0, 7);
+    EXPECT_EQ(ReadResourceQueueSize(registry, "res"), std::optional<double>(2));
+
+    manager->ReconfigureInstances({}, {}, {});
+    EXPECT_EQ(ReadResourceQueueSize(registry, "res"), std::nullopt);
+    manager->FeedStatus(replacementId, 0, 2);
+    EXPECT_EQ(ReadResourceQueueSize(registry, "res"), std::nullopt);
+}
+
+TEST_F(TResourceManagerTest, AssignedResourceExportsPreloadingAndPreloaded)
+{
+    auto registry = New<NProfiling::TSolomonRegistry>();
+    registry->SetWindowSize(12);
+    auto actionQueue = New<TActionQueue>();
+    auto context = New<TResourceManagerContext>();
+    context->Invoker = actionQueue->GetInvoker();
+    context->StatusProfiler = CreateSyncStatusProfiler();
+    context->Profiler = NProfiling::TProfiler(registry, "/test");
+    auto manager = CreateResourceManager(context);
+
+    THashMap<TResourceId, TResourceSpecPtr> specs{
+        {"dep", BuildSlowResourceSpec()},
+        {"res", BuildSlowResourceSpec({"dep"})},
+    };
+    specs.at("res")->PreloadRequired = true;
+    auto dependency = New<TResourceInstance>();
+    auto dependencyId = TResourceInstanceId(TGuid::Create());
+    dependency->ResourceId = TResourceId("dep");
+    dependency->ResourceInstanceId = dependencyId;
+    auto instance = New<TResourceInstance>();
+    instance->ResourceId = TResourceId("res");
+    auto id = TResourceInstanceId(TGuid::Create());
+    instance->ResourceInstanceId = id;
+    THashMap<TResourceInstanceId, TResourceInstancePtr> instances{{id, instance}, {dependencyId, dependency}};
+    auto regularSpec = New<TResourceInstanceDynamicSpec>();
+    auto preloadSpec = New<TResourceInstanceDynamicSpec>();
+    preloadSpec->Preload = true;
+
+    auto readState = [&] (const std::string& state) {
+        return ReadResourceGauge(registry, "yt/test/resource/" + state, "res");
+    };
+
+    manager->ReconfigureInstances(specs, instances, {{id, regularSpec}, {dependencyId, regularSpec}});
+    EXPECT_EQ(readState("preloading"), std::nullopt);
+    EXPECT_EQ(readState("preloaded"), std::nullopt);
+    EXPECT_EQ(readState("preload_state"), std::nullopt);
+
+    manager->ReconfigureInstances(specs, instances, {{id, preloadSpec}, {dependencyId, regularSpec}});
+    auto dependencyResource = TSlowResource::GetById("dep");
+    WaitFor(dependencyResource->GetLoadStartedFuture()).ThrowOnError();
+    auto resource = TSlowResource::GetById("res");
+    EXPECT_FALSE(resource->IsLoadStarted());
+    EXPECT_EQ(readState("preloading"), std::optional<double>(1));
+    EXPECT_EQ(readState("preloaded"), std::optional<double>(0));
+    EXPECT_EQ(readState("preload_state"), std::optional<double>(1));
+
+    dependencyResource->CompleteLoad();
+    WaitFor(resource->GetLoadStartedFuture()).ThrowOnError();
+    EXPECT_EQ(readState("preload_state"), std::optional<double>(1));
+    resource->CompleteLoad();
+    WaitFor(manager->Load(THashSet<TResourceInstanceId>{id})).ThrowOnError();
+    manager->ReconfigureInstances(specs, instances, {{id, regularSpec}, {dependencyId, regularSpec}});
+    EXPECT_EQ(readState("preloading"), std::optional<double>(0));
+    EXPECT_EQ(readState("preloaded"), std::optional<double>(1));
+    EXPECT_EQ(readState("preload_state"), std::optional<double>(2));
+
+    manager->ReconfigureInstances({}, {}, {});
+    EXPECT_EQ(readState("preloading"), std::nullopt);
+    EXPECT_EQ(readState("preloaded"), std::nullopt);
+    EXPECT_EQ(readState("preload_state"), std::nullopt);
+}
+
+TEST_F(TResourceManagerTest, DroppedPreloadLosesQueueSizeGaugeAfterDrain)
+{
+    auto registry = New<NProfiling::TSolomonRegistry>();
+    registry->SetWindowSize(12);
+    auto actionQueue = New<TActionQueue>();
+    auto manager = CreateProfiledResourceManager(
+        registry,
+        {{"res", BuildPreloadRequiredSlowResourceSpec()}},
+        actionQueue->GetInvoker());
+
+    manager->UpdatePreloadedResources({"res"});
+    auto resource = TSlowResource::GetLastResource();
+    auto loadFuture = manager->Load("res");
+    manager->FeedStatus("res", 5, 0);
+    EXPECT_EQ(ReadResourceQueueSize(registry, "res"), std::optional<double>(5));
+
+    // Requests of the dropped instance are still in flight.
+    manager->UpdatePreloadedResources({});
+    EXPECT_EQ(ReadResourceQueueSize(registry, "res"), std::optional<double>(5));
+
+    manager->FeedStatus("res", 0, 2);
+    EXPECT_EQ(ReadResourceQueueSize(registry, "res"), std::optional<double>(3));
+
+    manager->FeedStatus("res", 0, 3);
+    EXPECT_EQ(ReadResourceQueueSize(registry, "res"), std::nullopt);
+
+    resource->CompleteLoad();
+    EXPECT_FALSE(WaitFor(loadFuture).IsOK());
+    DrainInvoker(actionQueue->GetInvoker());
+}
+
+TEST_F(TResourceManagerTest, DroppedPreloadWithEmptyQueueLosesQueueSizeGauge)
+{
+    auto registry = New<NProfiling::TSolomonRegistry>();
+    registry->SetWindowSize(12);
+    auto actionQueue = New<TActionQueue>();
+    auto manager = CreateProfiledResourceManager(
+        registry,
+        {{"res", BuildPreloadRequiredSlowResourceSpec()}},
+        actionQueue->GetInvoker());
+
+    manager->UpdatePreloadedResources({"res"});
+    auto firstResource = TSlowResource::GetLastResource();
+    auto firstLoadFuture = manager->Load("res");
+    manager->FeedStatus("res", 4, 4);
+    EXPECT_EQ(ReadResourceQueueSize(registry, "res"), std::optional<double>(0));
+
+    manager->UpdatePreloadedResources({});
+    EXPECT_EQ(ReadResourceQueueSize(registry, "res"), std::nullopt);
+
+    // A preload issued again brings the sensor back.
+    manager->UpdatePreloadedResources({"res"});
+    auto secondResource = TSlowResource::GetLastResource();
+    auto secondLoadFuture = manager->Load("res");
+    manager->FeedStatus("res", 1, 0);
+    EXPECT_EQ(ReadResourceQueueSize(registry, "res"), std::optional<double>(1));
+
+    firstResource->CompleteLoad();
+    secondResource->CompleteLoad();
+    EXPECT_FALSE(WaitFor(firstLoadFuture).IsOK());
+    WaitFor(secondLoadFuture).ThrowOnError();
+    DrainInvoker(actionQueue->GetInvoker());
+}
+
+TEST_F(TResourceManagerTest, ResourceContextPropagatesIsController)
+{
+    EXPECT_FALSE(New<TResourceContext>()->IsController);
+
+    THashMap<TResourceId, TResourceSpecPtr> resources{
+        {"res", BuildSlowResourceSpec()},
+    };
+
+    auto workerManager = CreateManager(resources, /*invoker*/ nullptr, /*isController*/ false);
+    EXPECT_FALSE(workerManager->Get("res")->As<TSlowResource>()->IsController());
+
+    auto controllerManager = CreateManager(resources, /*invoker*/ nullptr, /*isController*/ true);
+    EXPECT_TRUE(controllerManager->Get("res")->As<TSlowResource>()->IsController());
 }
 
 ////////////////////////////////////////////////////////////////////////////////

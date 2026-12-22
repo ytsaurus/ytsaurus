@@ -45,10 +45,12 @@ h := flowtest.New(t, flow.NewRowComputation("mapper", &wordCountMapper{}), flowt
 | Поле | Описание |
 |------|----------|
 | `Streams` | Стримы, по которым компьютейшен обменивается сообщениями, по идентификатору стрима. Читать и писать компьютейшен может только перечисленные здесь стримы. |
+| `InputStreams` | Входные стримы спеки, по которым `rt.MinWatermark()` считает минимум, как в продакшене. Если поле равно nil, минимум берётся по всем вотермаркам, заданным через `h.SetWatermark`; пустой список, не равный nil, даёт `math.MaxUint64`, как у компьютейшена без входных стримов. |
 | `KeySchema` | Схема ключа, по которому сгруппированы входы. Компьютейшен без группировки оставляет поле пустым. |
 | `InternalStates` | Имена [внутренних стейтов](internal-state.md), которые объявляет компьютейшен, — они доезжают до него как `parameters.internal_states`. |
 | `ExternalStates` | Схемы [внешних стейтов](external-state.md), которыми компьютейшен владеет, по имени стейта. Имена — абсолютные пути, как того требует воркер. |
 | `JoinedExternalStates` | Схемы внешних стейтов, которые компьютейшен читает, не владея ими. |
+| `JoinerKeySchemas` | `join_on/key_schema_override` присоединённых стейтов, у которых он объявлен. Стейт, которого здесь нет, адресуется собственным ключом компьютейшена. |
 | `Parameters` | Карта `parameters` статической [спеки](../../flow/concepts/glossary.md#spec-and-dynamic-spec) — то, что компьютейшен читает через `rt.Parameters()`. |
 | `DynamicParameters` | Карта `parameters` динамической спеки. |
 
@@ -70,6 +72,7 @@ h := flowtest.New(t, flow.NewRowComputation("mapper", &wordCountMapper{}), flowt
 | `h.Timer(key, triggerTimestamp)` | Сработавший таймер ключа. |
 | `h.Visit(key)` | Визит ключа из key-visitor стрима. |
 | `h.SetWatermark(streamID, watermark)` | Вотермарк стрима; держится до следующей установки. |
+| `h.SetSystemWatermark(streamID, watermark)` | Системный вотермарк стрима; держится до следующей установки. |
 
 Каждому сообщению выдаётся собственный идентификатор, как это делает воркер. Таймстемпы остаются нулевыми: тесту, которому они нужны, достаточно проставить их на результате.
 
@@ -171,6 +174,28 @@ h.PutJoinedExternalState(referenceStateName, key, flowtest.Row{"key": uint64(1),
 ```
 
 Ключ, для которого строка не положена, до компьютейшена не доезжает — как и в проде, где воркер джойнит то, что нашёл, и ничего сверх того. Полный набор тестов — в [external_state_join]({{source-root}}/yt/yt/flow/examples/go/external_state_join/lookup_join_test.go).
+
+Джойнер с `join_on/key_schema_override` воркер ключует не ключом компьютейшена, а этим оверрайдом, поэтому в тесте он объявляется в `JoinerKeySchemas`, а ключ строится `h.JoinerKey(name, row)`:
+
+```go
+h := flowtest.New(t, flow.NewRowComputation("labeler", &labeler{}), flowtest.Options{
+    Streams:              map[string]flow.Schema{"words": flowtest.Schema("word:string")},
+    KeySchema:            flowtest.Schema("count:int64"),
+    JoinedExternalStates: map[string]flow.Schema{"/word-metadata": flowtest.Schema("label:string")},
+    JoinerKeySchemas: map[string]flow.Schema{
+        "/word-metadata": flowtest.JoinerKeySchema(
+            "hash uint64 required expression farm_hash(word)",
+            "word string required",
+        ),
+    },
+})
+
+h.PutJoinedExternalState("/word-metadata", h.JoinerKey("/word-metadata", flowtest.Row{"word": "hello"}), flowtest.Row{"label": "greeting"})
+```
+
+Колонку, которую считает выражение, можно не задавать: компьютейшен адресует стейт остальными колонками оверрайда, взятыми из payload сообщения (для таймера — из его ключа).
+
+Стейт, к строке которого не разрешился ни один вход батча, не читается вовсе, и `flow.OpenJoinedExternalState` возвращает `flow.ErrStateNotRead`, а не пустую строку, — так же, как в проде. Компьютейшен, который должен это пережить, разбирает этот sentinel так же, как [lookup_join]({{source-root}}/yt/yt/flow/examples/go/external_state_join/lookup_join.go).
 
 ## Анализ результатов {#analyzing-response}
 

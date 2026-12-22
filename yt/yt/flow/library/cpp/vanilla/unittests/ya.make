@@ -8,6 +8,7 @@ SRCS(
 
 PEERDIR(
     yt/yt/core/test_framework
+    yt/yt/flow/library/cpp/misc/testing
     yt/yt/flow/library/cpp/vanilla
 )
 

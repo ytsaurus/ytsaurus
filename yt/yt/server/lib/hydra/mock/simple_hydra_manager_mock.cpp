@@ -90,6 +90,14 @@ void TSimpleHydraManagerMock::SaveLoad()
     LoadSnapshot(snapshot);
 }
 
+void TSimpleHydraManagerMock::FireStopLeading()
+{
+    WaitFor(BIND(&TSimpleHydraManagerMock::DoFireStopLeading, MakeStrong(this))
+        .AsyncVia(AutomatonInvoker_)
+        .Run())
+        .ThrowOnError();
+}
+
 void TSimpleHydraManagerMock::DoApplyUpTo(int sequenceNumber)
 {
     YT_ASSERT_INVOKER_AFFINITY(AutomatonInvoker_);
@@ -108,9 +116,10 @@ void TSimpleHydraManagerMock::DoApplyUpTo(int sequenceNumber)
             /*randomSeed*/ 0,
             /*prevRandomSeed*/ 0,
             /*sequenceNumber*/ AppliedSequenceNumber_,
+            /*causalTime*/ TCausalTime(0),
             /*stateHash*/ 0,
             /*term*/ 0,
-            /*localHostNameOverride*/ TSharedRef::FromString(std::string("<mock-host>")));
+            /*localHostNameOverride*/ "<mock-host>");
 
         {
             TMutationContextGuard mutationContextGuard(&mutationContext);
@@ -155,7 +164,7 @@ void TSimpleHydraManagerMock::DoLoadSnapshot(const TSnapshot& snapshot)
 {
     YT_ASSERT_INVOKER_AFFINITY(AutomatonInvoker_);
 
-    StopLeading_.Fire();
+    DoFireStopLeading();
 
     Automaton_->Clear();
 
@@ -186,10 +195,17 @@ void TSimpleHydraManagerMock::DoLoadSnapshot(const TSnapshot& snapshot)
         TPhysicalVersion(),
         /*timestamp*/ TInstant::Zero(),
         /*randomSeed*/ 0,
-        /*localHostNameOverride*/ TSharedRef::FromString(std::string("<mock-host>")));
+        /*localHostNameOverride*/ "<mock-host>");
     THydraContextGuard guard(&hydraContext);
 
     Automaton_->PrepareState();
+}
+
+void TSimpleHydraManagerMock::DoFireStopLeading()
+{
+    YT_ASSERT_INVOKER_AFFINITY(AutomatonInvoker_);
+
+    StopLeading_.Fire();
 }
 
 TFuture<TMutationResponse> TSimpleHydraManagerMock::CommitMutation(TMutationRequest&& request)
@@ -244,11 +260,8 @@ TCancelableContextPtr TSimpleHydraManagerMock::GetAutomatonCancelableContext() c
     return CancelableContext;
 }
 
-TFuture<void> TSimpleHydraManagerMock::Reconfigure(TDynamicDistributedHydraManagerConfigPtr /*config*/)
-{
-    // Do nothing.
-    return OKFuture;
-}
+void TSimpleHydraManagerMock::Reconfigure(TDynamicDistributedHydraManagerConfigPtr /*config*/)
+{ }
 
 ELogLevel TSimpleHydraManagerMock::GetMutationHandlerFailureLogLevel(TStringBuf /*mutationType*/) const
 {

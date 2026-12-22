@@ -15,6 +15,8 @@ struct TSecurityManagerConfig
 {
     NDistributedThrottler::TDistributedThrottlerConfigPtr UserThrottler;
 
+    bool EnableAccessLogInRecovery;
+
     // COMPAT(gritukan): Remove after RecomputeAccountRefCounters.
     bool AlertOnAccountRefCounterMismatch;
 
@@ -53,8 +55,13 @@ struct TDynamicSecurityManagerConfig
 
     // COMPAT(h0pless): This is a panic button, in case account profiling breaks.
     bool EnableAccountsProfiling;
+    bool EnableDetailedMasterMemoryProfiling;
     bool EnableDelayedMembershipClosureRecomputation;
     bool EnableAccessLog;
+
+    //! Logs nodes below the subtree root during copy and move operations.
+    bool EnableRecursiveCopyAccessLog;
+
     TDuration MembershipClosureRecomputePeriod;
     bool EnableMasterMemoryUsageValidation;
     bool EnableMasterMemoryUsageAccountOvercommitValidation;
@@ -91,6 +98,14 @@ struct TDynamicSecurityManagerConfig
 
     // COMPAT(kvk1920): remove after 26.2.
     bool ForwardAuthenticatedUser;
+
+    // COMPAT(theevilbird): remove after 27.1.
+    // Increase clusterwide read/write limits to default for every user.
+    // Don’t turn it on unless you know what you’re doing.
+    bool SyncClusterwideAndDefaultLimits;
+
+    // COMPAT(kvk1920)
+    bool FixObjectTypeInAuthorizationError;
 
     REGISTER_YSON_STRUCT(TDynamicSecurityManagerConfig);
 

@@ -2,7 +2,7 @@ from .test_sorted_dynamic_tables import TestSortedDynamicTablesBase
 
 from yt_commands import (
     authors, create_tablet_cell_bundle, ls, wait, create, get, set, insert_rows, delete_rows, select_rows, lookup_rows,
-    alter_table, write_table,
+    alter_table, write_table, unmount_table,
     remount_table, get_tablet_leader_address, sync_create_cells, sync_mount_table, sync_unmount_table,
     sync_reshard_table, sync_flush_table, build_snapshot, sorted_dicts, sync_compact_table,
     sync_freeze_table, sync_unfreeze_table, get_singular_chunk_id, generate_uuid,
@@ -203,6 +203,23 @@ class TestCompactionPartitioning(TestSortedDynamicTablesBase):
         sync_flush_table("//tmp/t")
 
         _check(stores=3, overlaps=3)
+
+    @authors("ifsmirnov")
+    def test_unmount_with_zero_max_concurrent_flushes(self):
+        sync_create_cells(1)
+        self._create_simple_table("//tmp/t")
+        sync_mount_table("//tmp/t")
+
+        limit_path = "tablet_node/store_flusher/max_concurrent_flushes"
+        update_nodes_dynamic_config(0, path=limit_path)
+        insert_rows("//tmp/t", [{"key": 1, "value": "a"}])
+        unmount_table("//tmp/t")
+
+        sleep(5)
+        assert get("//tmp/t/@tablets/0/state") == "unmounting"
+
+        update_nodes_dynamic_config(1, path=limit_path)
+        wait(lambda: get("//tmp/t/@tablet_state") == "unmounted")
 
     @authors("babenko")
     def test_store_rotation(self):
@@ -1562,6 +1579,7 @@ class TestCompactionPartitioning(TestSortedDynamicTablesBase):
                 # 1500 is approximately equal to 1.5 * chunk_size.
                 "min_partitioning_data_size": 1500,
                 "backing_store_retention_time": 0,
+                "enable_compaction_and_partitioning": False,
                 "testing": {
                     "partitioning_delay": delays["partitioning"],
                     "compaction_delay": delays["compaction"]
@@ -1576,6 +1594,9 @@ class TestCompactionPartitioning(TestSortedDynamicTablesBase):
             sync_flush_table("//tmp/t")
 
         tablet_id = get("//tmp/t/@tablets/0/tablet_id")
+
+        set("//tmp/t/@mount_config/enable_compaction_and_partitioning", True)
+        remount_table("//tmp/t")
 
         wait(lambda: len(get(f"//sys/tablet_nodes/{cell_node}/orchid/store_compactor/partitioning_tasks/running_tasks")) > 0)
         wait(lambda: len(get(f"//sys/tablet_nodes/{cell_node}/orchid/store_compactor/compaction_tasks/running_tasks")) > 0)

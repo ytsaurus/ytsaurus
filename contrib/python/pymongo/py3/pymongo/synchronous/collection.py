@@ -18,16 +18,12 @@ from __future__ import annotations
 
 import warnings
 from collections import abc
-from collections.abc import Iterable, Iterator, Mapping, MutableMapping, Sequence
 from typing import (
     TYPE_CHECKING,
     Any,
-    Callable,
     Generic,
     NoReturn,
-    Optional,
     TypeVar,
-    Union,
     cast,
     overload,
 )
@@ -36,7 +32,6 @@ from bson.codec_options import DEFAULT_CODEC_OPTIONS, CodecOptions
 from bson.objectid import ObjectId
 from bson.raw_bson import RawBSONDocument
 from bson.son import SON
-from bson.timestamp import Timestamp
 from pymongo import ASCENDING, _csot, common, helpers_shared, message
 from pymongo.collation import validate_collation_or_none
 from pymongo.common import _ecoc_coll_name, _esc_coll_name
@@ -94,20 +89,21 @@ T = TypeVar("T")
 _FIND_AND_MODIFY_DOC_FIELDS = {"value": 1}
 
 
-_WriteOp = Union[
-    InsertOne[_DocumentType],
-    DeleteOne,
-    DeleteMany,
-    ReplaceOne[_DocumentType],
-    UpdateOne,
-    UpdateMany,
-]
+_WriteOp = (
+    InsertOne[_DocumentType]
+    | DeleteOne
+    | DeleteMany
+    | ReplaceOne[_DocumentType]
+    | UpdateOne
+    | UpdateMany
+)
 
 
 class ReturnDocument:
-    """An enum used with
-    :meth:`~pymongo.collection.Collection.find_one_and_replace` and
-    :meth:`~pymongo.collection.Collection.find_one_and_update`.
+    """An enum used with the find_one_and_replace and find_one_and_update methods.
+
+    See :meth:`~pymongo.collection.Collection.find_one_and_replace`
+    and :meth:`~pymongo.collection.Collection.find_one_and_update`.
     """
 
     BEFORE = False
@@ -119,7 +115,17 @@ class ReturnDocument:
 
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+        Iterable,
+        Iterator,
+        Mapping,
+        MutableMapping,
+        Sequence,
+    )
+
     import bson
+    from bson.timestamp import Timestamp
     from pymongo.collation import Collation
     from pymongo.read_concern import ReadConcern
     from pymongo.synchronous.aggregation import _AggregationCommand
@@ -136,12 +142,12 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         self,
         database: Database[_DocumentType],
         name: str,
-        create: Optional[bool] = False,
-        codec_options: Optional[CodecOptions[_DocumentTypeArg]] = None,
-        read_preference: Optional[_ServerMode] = None,
-        write_concern: Optional[WriteConcern] = None,
-        read_concern: Optional[ReadConcern] = None,
-        session: Optional[ClientSession] = None,
+        create: bool | None = False,
+        codec_options: CodecOptions[_DocumentTypeArg] | None = None,
+        read_preference: _ServerMode | None = None,
+        write_concern: WriteConcern | None = None,
+        read_concern: ReadConcern | None = None,
+        session: ClientSession | None = None,
         **kwargs: Any,
     ) -> None:
         """Get / create a Mongo collection.
@@ -211,7 +217,7 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
            names with leading underscores. You must use dict-style lookups
            instead::
 
-               collection['__my_collection__']
+               collection["__my_collection__"]
 
            Not:
 
@@ -254,7 +260,8 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         if create or kwargs:
             if _IS_SYNC:
                 warnings.warn(
-                    "The `create` and `kwargs` arguments to Collection are deprecated and will be removed in PyMongo 5.0",
+                    "The `create` and `kwargs` arguments to Collection are deprecated and "
+                    "will be removed in PyMongo 5.0",
                     DeprecationWarning,
                     stacklevel=2,
                 )
@@ -291,12 +298,12 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     def __repr__(self) -> str:
         return f"{type(self).__name__}({self._database!r}, {self._name!r})"
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         if isinstance(other, Collection):
             return self._database == other.database and self._name == other.name
         return NotImplemented
 
-    def __ne__(self, other: Any) -> bool:
+    def __ne__(self, other: object) -> bool:
         return not self == other
 
     def __hash__(self) -> int:
@@ -324,8 +331,10 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
 
     @property
     def database(self) -> Database[_DocumentType]:
-        """The :class:`~pymongo.database.Database` that this
-        :class:`Collection` is a part of.
+        """Return the collection's :class:`~pymongo.database.Database`.
+
+        This is the :class:`~pymongo.database.Database` that
+        this :class:`Collection` is a part of.
         """
         return self._database
 
@@ -333,26 +342,26 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     def with_options(
         self,
         codec_options: None = None,
-        read_preference: Optional[_ServerMode] = ...,
-        write_concern: Optional[WriteConcern] = ...,
-        read_concern: Optional[ReadConcern] = ...,
+        read_preference: _ServerMode | None = ...,
+        write_concern: WriteConcern | None = ...,
+        read_concern: ReadConcern | None = ...,
     ) -> Collection[_DocumentType]: ...
 
     @overload
     def with_options(
         self,
         codec_options: bson.CodecOptions[_DocumentTypeArg],
-        read_preference: Optional[_ServerMode] = ...,
-        write_concern: Optional[WriteConcern] = ...,
-        read_concern: Optional[ReadConcern] = ...,
+        read_preference: _ServerMode | None = ...,
+        write_concern: WriteConcern | None = ...,
+        read_concern: ReadConcern | None = ...,
     ) -> Collection[_DocumentTypeArg]: ...
 
     def with_options(
         self,
-        codec_options: Optional[bson.CodecOptions[_DocumentTypeArg]] = None,
-        read_preference: Optional[_ServerMode] = None,
-        write_concern: Optional[WriteConcern] = None,
-        read_concern: Optional[ReadConcern] = None,
+        codec_options: bson.CodecOptions[_DocumentTypeArg] | None = None,
+        read_preference: _ServerMode | None = None,
+        write_concern: WriteConcern | None = None,
+        read_concern: ReadConcern | None = None,
     ) -> Collection[_DocumentType] | Collection[_DocumentTypeArg]:
         """Get a clone of this collection changing the specified settings.
 
@@ -401,7 +410,7 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     next = __next__
 
     def __call__(self, *args: Any, **kwargs: Any) -> NoReturn:
-        """This is only here so that some API misusages are easier to debug."""
+        """Raise an error so that some API misusages are easier to debug."""
         if "." not in self._name:
             raise TypeError(
                 f"'{type(self).__name__}' object is not callable. If you "
@@ -417,18 +426,18 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
 
     def watch(
         self,
-        pipeline: Optional[_Pipeline] = None,
-        full_document: Optional[str] = None,
-        resume_after: Optional[Mapping[str, Any]] = None,
-        max_await_time_ms: Optional[int] = None,
-        batch_size: Optional[int] = None,
-        collation: Optional[_CollationIn] = None,
-        start_at_operation_time: Optional[Timestamp] = None,
-        session: Optional[ClientSession] = None,
-        start_after: Optional[Mapping[str, Any]] = None,
-        comment: Optional[Any] = None,
-        full_document_before_change: Optional[str] = None,
-        show_expanded_events: Optional[bool] = None,
+        pipeline: _Pipeline | None = None,
+        full_document: str | None = None,
+        resume_after: Mapping[str, Any] | None = None,
+        max_await_time_ms: int | None = None,
+        batch_size: int | None = None,
+        collation: _CollationIn | None = None,
+        start_at_operation_time: Timestamp | None = None,
+        session: ClientSession | None = None,
+        start_after: Mapping[str, Any] | None = None,
+        comment: Any | None = None,
+        full_document_before_change: str | None = None,
+        show_expanded_events: bool | None = None,
     ) -> CollectionChangeStream[_DocumentType]:
         """Watch changes on this collection.
 
@@ -560,18 +569,18 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         self,
         conn: Connection,
         command: MutableMapping[str, Any],
-        read_preference: Optional[_ServerMode] = None,
-        codec_options: Optional[CodecOptions[Mapping[str, Any]]] = None,
+        read_preference: _ServerMode | None = None,
+        codec_options: CodecOptions[Mapping[str, Any]] | None = None,
         check: bool = True,
-        allowable_errors: Optional[Sequence[Union[str, int]]] = None,
-        read_concern: Optional[ReadConcern] = None,
-        write_concern: Optional[WriteConcern] = None,
-        collation: Optional[_CollationIn] = None,
-        session: Optional[ClientSession] = None,
+        allowable_errors: Sequence[str | int] | None = None,
+        read_concern: ReadConcern | None = None,
+        write_concern: WriteConcern | None = None,
+        collation: _CollationIn | None = None,
+        session: ClientSession | None = None,
         retryable_write: bool = False,
-        user_fields: Optional[Any] = None,
+        user_fields: Any | None = None,
     ) -> Mapping[str, Any]:
-        """Internal command helper.
+        """Run a command (internal helper).
 
         :param conn` - A Connection instance.
         :param command` - The command itself, as a :class:`~bson.son.SON` instance.
@@ -618,12 +627,12 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         self,
         name: str,
         options: MutableMapping[str, Any],
-        collation: Optional[_CollationIn],
-        session: Optional[ClientSession],
-        encrypted_fields: Optional[Mapping[str, Any]] = None,
+        collation: _CollationIn | None,
+        session: ClientSession | None,
+        encrypted_fields: Mapping[str, Any] | None = None,
         qev2_required: bool = False,
     ) -> None:
-        """Sends a create command with the given options."""
+        """Send a create command with the given options."""
         cmd: dict[str, Any] = {"create": name}
         if encrypted_fields:
             cmd["encryptedFields"] = encrypted_fields
@@ -633,14 +642,13 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
                 options["size"] = float(options["size"])
             cmd.update(options)
 
-        def inner(
-            session: Optional[ClientSession], conn: Connection, _retryable_write: bool
-        ) -> None:
+        def inner(session: ClientSession | None, conn: Connection, _retryable_write: bool) -> None:
             if qev2_required and conn.max_wire_version < 21:
                 raise ConfigurationError(
                     "Driver support of Queryable Encryption is incompatible with server. "
                     "Upgrade server to use Queryable Encryption. "
-                    f"Got maxWireVersion {conn.max_wire_version} but need maxWireVersion >= 21 (MongoDB >=7.0)"
+                    f"Got maxWireVersion {conn.max_wire_version} but need "
+                    "maxWireVersion >= 21 (MongoDB >=7.0)"
                 )
 
             self._command(
@@ -657,7 +665,7 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     def _create(
         self,
         options: MutableMapping[str, Any],
-        session: Optional[ClientSession],
+        session: ClientSession | None,
     ) -> None:
         collation = validate_collation_or_none(options.pop("collation", None))
         encrypted_fields = options.pop("encryptedFields", None)
@@ -684,10 +692,10 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         self,
         requests: Sequence[_WriteOp[_DocumentType]],
         ordered: bool = True,
-        bypass_document_validation: Optional[bool] = None,
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
-        let: Optional[Mapping[str, Any]] = None,
+        bypass_document_validation: bool | None = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
+        let: Mapping[str, Any] | None = None,
     ) -> BulkWriteResult:
         """Send a batch of write operations to the server.
 
@@ -701,14 +709,15 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
 
           >>> for doc in db.test.find({}):
           ...     print(doc)
-          ...
           {'x': 1, '_id': ObjectId('54f62e60fba5226811f634ef')}
           {'x': 1, '_id': ObjectId('54f62e60fba5226811f634f0')}
           >>> # DeleteMany, UpdateOne, and UpdateMany are also available.
-          ...
           >>> from pymongo import InsertOne, DeleteOne, ReplaceOne
-          >>> requests = [InsertOne({'y': 1}), DeleteOne({'x': 1}),
-          ...             ReplaceOne({'w': 1}, {'z': 1}, upsert=True)]
+          >>> requests = [
+          ...     InsertOne({"y": 1}),
+          ...     DeleteOne({"x": 1}),
+          ...     ReplaceOne({"w": 1}, {"z": 1}, upsert=True),
+          ... ]
           >>> result = db.test.bulk_write(requests)
           >>> result.inserted_count
           1
@@ -720,7 +729,6 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
           {2: ObjectId('54f62ee28891e756a6e1abd5')}
           >>> for doc in db.test.find({}):
           ...     print(doc)
-          ...
           {'x': 1, '_id': ObjectId('54f62e60fba5226811f634f0')}
           {'y': 1, '_id': ObjectId('54f62ee2fba5226811f634f1')}
           {'z': 1, '_id': ObjectId('54f62ee28891e756a6e1abd5')}
@@ -782,12 +790,12 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         doc: Mapping[str, Any],
         ordered: bool,
         write_concern: WriteConcern,
-        op_id: Optional[int],
-        bypass_doc_val: Optional[bool],
-        session: Optional[ClientSession],
-        comment: Optional[Any] = None,
+        op_id: int | None,
+        bypass_doc_val: bool | None,
+        session: ClientSession | None,
+        comment: Any | None = None,
     ) -> Any:
-        """Internal helper for inserting a single document."""
+        """Insert a single document (internal helper)."""
         write_concern = write_concern or self.write_concern
         acknowledged = write_concern.acknowledged
         command = {"insert": self.name, "ordered": ordered, "documents": [doc]}
@@ -795,7 +803,7 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
             command["comment"] = comment
 
         def _insert_command(
-            session: Optional[ClientSession], conn: Connection, retryable_write: bool
+            session: ClientSession | None, conn: Connection, retryable_write: bool
         ) -> None:
             if bypass_doc_val is not None:
                 command["bypassDocumentValidation"] = bypass_doc_val
@@ -822,19 +830,19 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
 
     def insert_one(
         self,
-        document: Union[_DocumentType, RawBSONDocument],
-        bypass_document_validation: Optional[bool] = None,
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
+        document: _DocumentType | RawBSONDocument,
+        bypass_document_validation: bool | None = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
     ) -> InsertOneResult:
         """Insert a single document.
 
-          >>> db.test.count_documents({'x': 1})
+          >>> db.test.count_documents({"x": 1})
           0
-          >>> result = db.test.insert_one({'x': 1})
+          >>> result = db.test.insert_one({"x": 1})
           >>> result.inserted_id
           ObjectId('54f112defba522406c9cc208')
-          >>> db.test.find_one({'x': 1})
+          >>> db.test.find_one({"x": 1})
           {'x': 1, '_id': ObjectId('54f112defba522406c9cc208')}
 
         :param document: The document to insert. Must be a mutable mapping
@@ -887,17 +895,17 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     @_csot.apply
     def insert_many(
         self,
-        documents: Iterable[Union[_DocumentType, RawBSONDocument]],
+        documents: Iterable[_DocumentType | RawBSONDocument],
         ordered: bool = True,
-        bypass_document_validation: Optional[bool] = None,
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
+        bypass_document_validation: bool | None = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
     ) -> InsertManyResult:
         """Insert an iterable of documents.
 
           >>> db.test.count_documents({})
           0
-          >>> result = db.test.insert_many([{'x': i} for i in range(2)])
+          >>> result = db.test.insert_many([{"x": i} for i in range(2)])
           >>> result.inserted_ids
           [ObjectId('54f113fffba522406c9cc20e'), ObjectId('54f113fffba522406c9cc20f')]
           >>> db.test.count_documents({})
@@ -944,7 +952,7 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         inserted_ids: list[ObjectId] = []
 
         def gen() -> Iterator[tuple[int, Mapping[str, Any]]]:
-            """A generator that validates documents and handles _ids."""
+            """Validate documents and handle _ids."""
             for document in documents:
                 common.validate_is_document_type("document", document)
                 if not isinstance(document, RawBSONDocument):
@@ -963,23 +971,23 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         self,
         conn: Connection,
         criteria: Mapping[str, Any],
-        document: Union[Mapping[str, Any], _Pipeline],
+        document: Mapping[str, Any] | _Pipeline,
         upsert: bool = False,
         multi: bool = False,
-        write_concern: Optional[WriteConcern] = None,
-        op_id: Optional[int] = None,
+        write_concern: WriteConcern | None = None,
+        op_id: int | None = None,
         ordered: bool = True,
-        bypass_doc_val: Optional[bool] = None,
-        collation: Optional[_CollationIn] = None,
-        array_filters: Optional[Sequence[Mapping[str, Any]]] = None,
-        hint: Optional[_IndexKeyHint] = None,
-        session: Optional[ClientSession] = None,
+        bypass_doc_val: bool | None = None,
+        collation: _CollationIn | None = None,
+        array_filters: Sequence[Mapping[str, Any]] | None = None,
+        hint: _IndexKeyHint | None = None,
+        session: ClientSession | None = None,
         retryable_write: bool = False,
-        let: Optional[Mapping[str, Any]] = None,
-        sort: Optional[Mapping[str, Any]] = None,
-        comment: Optional[Any] = None,
-    ) -> Optional[Mapping[str, Any]]:
-        """Internal update / replace helper."""
+        let: Mapping[str, Any] | None = None,
+        sort: Mapping[str, Any] | None = None,
+        comment: Any | None = None,
+    ) -> Mapping[str, Any] | None:
+        """Update or replace a document (internal helper)."""
         validate_boolean("upsert", upsert)
         collation = validate_collation_or_none(collation)
         write_concern = write_concern or self.write_concern
@@ -1007,7 +1015,8 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         if sort is not None:
             if not acknowledged and conn.max_wire_version < 25:
                 raise ConfigurationError(
-                    "Must be connected to MongoDB 8.0+ to use sort on unacknowledged update commands."
+                    "Must be connected to MongoDB 8.0+ to use sort on unacknowledged "
+                    "update commands."
                 )
             common.validate_is_mapping("sort", sort)
             update_doc["sort"] = sort
@@ -1054,27 +1063,27 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     def _update_retryable(
         self,
         criteria: Mapping[str, Any],
-        document: Union[Mapping[str, Any], _Pipeline],
+        document: Mapping[str, Any] | _Pipeline,
         operation: str,
         upsert: bool = False,
         multi: bool = False,
-        write_concern: Optional[WriteConcern] = None,
-        op_id: Optional[int] = None,
+        write_concern: WriteConcern | None = None,
+        op_id: int | None = None,
         ordered: bool = True,
-        bypass_doc_val: Optional[bool] = None,
-        collation: Optional[_CollationIn] = None,
-        array_filters: Optional[Sequence[Mapping[str, Any]]] = None,
-        hint: Optional[_IndexKeyHint] = None,
-        session: Optional[ClientSession] = None,
-        let: Optional[Mapping[str, Any]] = None,
-        sort: Optional[Mapping[str, Any]] = None,
-        comment: Optional[Any] = None,
-    ) -> Optional[Mapping[str, Any]]:
-        """Internal update / replace helper."""
+        bypass_doc_val: bool | None = None,
+        collation: _CollationIn | None = None,
+        array_filters: Sequence[Mapping[str, Any]] | None = None,
+        hint: _IndexKeyHint | None = None,
+        session: ClientSession | None = None,
+        let: Mapping[str, Any] | None = None,
+        sort: Mapping[str, Any] | None = None,
+        comment: Any | None = None,
+    ) -> Mapping[str, Any] | None:
+        """Update or replace a document (internal helper)."""
 
         def _update(
-            session: Optional[ClientSession], conn: Connection, retryable_write: bool
-        ) -> Optional[Mapping[str, Any]]:
+            session: ClientSession | None, conn: Connection, retryable_write: bool
+        ) -> Mapping[str, Any] | None:
             return self._update(
                 conn,
                 criteria,
@@ -1107,41 +1116,39 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         filter: Mapping[str, Any],
         replacement: Mapping[str, Any],
         upsert: bool = False,
-        bypass_document_validation: Optional[bool] = None,
-        collation: Optional[_CollationIn] = None,
-        hint: Optional[_IndexKeyHint] = None,
-        session: Optional[ClientSession] = None,
-        let: Optional[Mapping[str, Any]] = None,
-        sort: Optional[Mapping[str, Any]] = None,
-        comment: Optional[Any] = None,
+        bypass_document_validation: bool | None = None,
+        collation: _CollationIn | None = None,
+        hint: _IndexKeyHint | None = None,
+        session: ClientSession | None = None,
+        let: Mapping[str, Any] | None = None,
+        sort: Mapping[str, Any] | None = None,
+        comment: Any | None = None,
     ) -> UpdateResult:
         """Replace a single document matching the filter.
 
           >>> for doc in db.test.find({}):
           ...     print(doc)
-          ...
           {'x': 1, '_id': ObjectId('54f4c5befba5220aa4d6dee7')}
-          >>> result = db.test.replace_one({'x': 1}, {'y': 1})
+          >>> result = db.test.replace_one({"x": 1}, {"y": 1})
           >>> result.matched_count
           1
           >>> result.modified_count
           1
           >>> for doc in db.test.find({}):
           ...     print(doc)
-          ...
           {'y': 1, '_id': ObjectId('54f4c5befba5220aa4d6dee7')}
 
         The *upsert* option can be used to insert a new document if a matching
         document does not exist.
 
-          >>> result = db.test.replace_one({'x': 1}, {'x': 1}, True)
+          >>> result = db.test.replace_one({"x": 1}, {"x": 1}, True)
           >>> result.matched_count
           0
           >>> result.modified_count
           0
           >>> result.upserted_id
           ObjectId('54f11e5c8891e756a6e1abd4')
-          >>> db.test.find_one({'x': 1})
+          >>> db.test.find_one({"x": 1})
           {'x': 1, '_id': ObjectId('54f11e5c8891e756a6e1abd4')}
 
         :param filter: A query that matches the document to replace.
@@ -1213,33 +1220,31 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     def update_one(
         self,
         filter: Mapping[str, Any],
-        update: Union[Mapping[str, Any], _Pipeline],
+        update: Mapping[str, Any] | _Pipeline,
         upsert: bool = False,
-        bypass_document_validation: Optional[bool] = None,
-        collation: Optional[_CollationIn] = None,
-        array_filters: Optional[Sequence[Mapping[str, Any]]] = None,
-        hint: Optional[_IndexKeyHint] = None,
-        session: Optional[ClientSession] = None,
-        let: Optional[Mapping[str, Any]] = None,
-        sort: Optional[Mapping[str, Any]] = None,
-        comment: Optional[Any] = None,
+        bypass_document_validation: bool | None = None,
+        collation: _CollationIn | None = None,
+        array_filters: Sequence[Mapping[str, Any]] | None = None,
+        hint: _IndexKeyHint | None = None,
+        session: ClientSession | None = None,
+        let: Mapping[str, Any] | None = None,
+        sort: Mapping[str, Any] | None = None,
+        comment: Any | None = None,
     ) -> UpdateResult:
         """Update a single document matching the filter.
 
           >>> for doc in db.test.find():
           ...     print(doc)
-          ...
           {'x': 1, '_id': 0}
           {'x': 1, '_id': 1}
           {'x': 1, '_id': 2}
-          >>> result = db.test.update_one({'x': 1}, {'$inc': {'x': 3}})
+          >>> result = db.test.update_one({"x": 1}, {"$inc": {"x": 3}})
           >>> result.matched_count
           1
           >>> result.modified_count
           1
           >>> for doc in db.test.find():
           ...     print(doc)
-          ...
           {'x': 4, '_id': 0}
           {'x': 1, '_id': 1}
           {'x': 1, '_id': 2}
@@ -1247,7 +1252,7 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         If ``upsert=True`` and no documents match the filter, create a
         new document based on the filter criteria and update modifications.
 
-          >>> result = db.test.update_one({'x': -10}, {'$inc': {'x': 3}}, upsert=True)
+          >>> result = db.test.update_one({"x": -10}, {"$inc": {"x": 3}}, upsert=True)
           >>> result.matched_count
           0
           >>> result.modified_count
@@ -1332,32 +1337,30 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     def update_many(
         self,
         filter: Mapping[str, Any],
-        update: Union[Mapping[str, Any], _Pipeline],
+        update: Mapping[str, Any] | _Pipeline,
         upsert: bool = False,
-        array_filters: Optional[Sequence[Mapping[str, Any]]] = None,
-        bypass_document_validation: Optional[bool] = None,
-        collation: Optional[_CollationIn] = None,
-        hint: Optional[_IndexKeyHint] = None,
-        session: Optional[ClientSession] = None,
-        let: Optional[Mapping[str, Any]] = None,
-        comment: Optional[Any] = None,
+        array_filters: Sequence[Mapping[str, Any]] | None = None,
+        bypass_document_validation: bool | None = None,
+        collation: _CollationIn | None = None,
+        hint: _IndexKeyHint | None = None,
+        session: ClientSession | None = None,
+        let: Mapping[str, Any] | None = None,
+        comment: Any | None = None,
     ) -> UpdateResult:
         """Update one or more documents that match the filter.
 
           >>> for doc in db.test.find():
           ...     print(doc)
-          ...
           {'x': 1, '_id': 0}
           {'x': 1, '_id': 1}
           {'x': 1, '_id': 2}
-          >>> result = db.test.update_many({'x': 1}, {'$inc': {'x': 3}})
+          >>> result = db.test.update_many({"x": 1}, {"$inc": {"x": 3}})
           >>> result.matched_count
           3
           >>> result.modified_count
           3
           >>> for doc in db.test.find():
           ...     print(doc)
-          ...
           {'x': 4, '_id': 0}
           {'x': 4, '_id': 1}
           {'x': 4, '_id': 2}
@@ -1431,9 +1434,9 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
 
     def drop(
         self,
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
-        encrypted_fields: Optional[Mapping[str, Any]] = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
+        encrypted_fields: Mapping[str, Any] | None = None,
     ) -> None:
         """Alias for :meth:`~pymongo.database.Database.drop_collection`.
 
@@ -1477,17 +1480,17 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         conn: Connection,
         criteria: Mapping[str, Any],
         multi: bool,
-        write_concern: Optional[WriteConcern] = None,
-        op_id: Optional[int] = None,
+        write_concern: WriteConcern | None = None,
+        op_id: int | None = None,
         ordered: bool = True,
-        collation: Optional[_CollationIn] = None,
-        hint: Optional[_IndexKeyHint] = None,
-        session: Optional[ClientSession] = None,
+        collation: _CollationIn | None = None,
+        hint: _IndexKeyHint | None = None,
+        session: ClientSession | None = None,
         retryable_write: bool = False,
-        let: Optional[Mapping[str, Any]] = None,
-        comment: Optional[Any] = None,
+        let: Mapping[str, Any] | None = None,
+        comment: Any | None = None,
     ) -> Mapping[str, Any]:
-        """Internal delete helper."""
+        """Delete documents (internal helper)."""
         common.validate_is_mapping("filter", criteria)
         write_concern = write_concern or self.write_concern
         acknowledged = write_concern.acknowledged
@@ -1528,19 +1531,19 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         self,
         criteria: Mapping[str, Any],
         multi: bool,
-        write_concern: Optional[WriteConcern] = None,
-        op_id: Optional[int] = None,
+        write_concern: WriteConcern | None = None,
+        op_id: int | None = None,
         ordered: bool = True,
-        collation: Optional[_CollationIn] = None,
-        hint: Optional[_IndexKeyHint] = None,
-        session: Optional[ClientSession] = None,
-        let: Optional[Mapping[str, Any]] = None,
-        comment: Optional[Any] = None,
+        collation: _CollationIn | None = None,
+        hint: _IndexKeyHint | None = None,
+        session: ClientSession | None = None,
+        let: Mapping[str, Any] | None = None,
+        comment: Any | None = None,
     ) -> Mapping[str, Any]:
-        """Internal delete helper."""
+        """Delete documents (internal helper)."""
 
         def _delete(
-            session: Optional[ClientSession], conn: Connection, retryable_write: bool
+            session: ClientSession | None, conn: Connection, retryable_write: bool
         ) -> Mapping[str, Any]:
             return self._delete(
                 conn,
@@ -1567,20 +1570,20 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     def delete_one(
         self,
         filter: Mapping[str, Any],
-        collation: Optional[_CollationIn] = None,
-        hint: Optional[_IndexKeyHint] = None,
-        session: Optional[ClientSession] = None,
-        let: Optional[Mapping[str, Any]] = None,
-        comment: Optional[Any] = None,
+        collation: _CollationIn | None = None,
+        hint: _IndexKeyHint | None = None,
+        session: ClientSession | None = None,
+        let: Mapping[str, Any] | None = None,
+        comment: Any | None = None,
     ) -> DeleteResult:
         """Delete a single document matching the filter.
 
-          >>> db.test.count_documents({'x': 1})
+          >>> db.test.count_documents({"x": 1})
           3
-          >>> result = db.test.delete_one({'x': 1})
+          >>> result = db.test.delete_one({"x": 1})
           >>> result.deleted_count
           1
-          >>> db.test.count_documents({'x': 1})
+          >>> db.test.count_documents({"x": 1})
           2
 
         :param filter: A query that matches the document to delete.
@@ -1632,20 +1635,20 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     def delete_many(
         self,
         filter: Mapping[str, Any],
-        collation: Optional[_CollationIn] = None,
-        hint: Optional[_IndexKeyHint] = None,
-        session: Optional[ClientSession] = None,
-        let: Optional[Mapping[str, Any]] = None,
-        comment: Optional[Any] = None,
+        collation: _CollationIn | None = None,
+        hint: _IndexKeyHint | None = None,
+        session: ClientSession | None = None,
+        let: Mapping[str, Any] | None = None,
+        comment: Any | None = None,
     ) -> DeleteResult:
         """Delete one or more documents matching the filter.
 
-          >>> db.test.count_documents({'x': 1})
+          >>> db.test.count_documents({"x": 1})
           3
-          >>> result = db.test.delete_many({'x': 1})
+          >>> result = db.test.delete_many({"x": 1})
           >>> result.deleted_count
           3
-          >>> db.test.count_documents({'x': 1})
+          >>> db.test.count_documents({"x": 1})
           0
 
         :param filter: A query that matches the documents to delete.
@@ -1695,8 +1698,8 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         )
 
     def find_one(
-        self, filter: Optional[Any] = None, *args: Any, **kwargs: Any
-    ) -> Optional[_DocumentType]:
+        self, filter: Any | None = None, *args: Any, **kwargs: Any
+    ) -> _DocumentType | None:
         """Get a single document from the database.
 
         All arguments to :meth:`find` are also valid arguments for
@@ -1748,9 +1751,12 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         improper type. Returns an instance of
         :class:`~pymongo.cursor.Cursor` corresponding to this query.
 
-        Cursors are closed automatically when they are exhausted (the last batch of data is retrieved from the database).
-        If a cursor is not exhausted, it will be closed automatically upon garbage collection, which leaves resources open but unused for a potentially long period of time.
-        To avoid this, best practice is to call :meth:`Cursor.close` when the cursor is no longer needed,
+        Cursors are closed automatically when they are exhausted (the last batch of data is
+        retrieved from the database).
+        If a cursor is not exhausted, it will be closed automatically upon garbage collection, which
+        leaves resources open but unused for a potentially long period of time.
+        To avoid this, best practice is to call :meth:`Cursor.close` when the cursor is no
+        longer needed,
         or use the cursor in a with statement::
 
             with collection.find() as cursor:
@@ -1971,13 +1977,13 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
 
     def _count_cmd(
         self,
-        session: Optional[ClientSession],
+        session: ClientSession | None,
         conn: Connection,
-        read_preference: Optional[_ServerMode],
+        read_preference: _ServerMode | None,
         cmd: dict[str, Any],
-        collation: Optional[Collation],
+        collation: Collation | None,
     ) -> int:
-        """Internal count command helper."""
+        """Run a count command (internal helper)."""
         res = self._command(
             conn,
             cmd,
@@ -1992,12 +1998,12 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     def _aggregate_one_result(
         self,
         conn: Connection,
-        read_preference: Optional[_ServerMode],
+        read_preference: _ServerMode | None,
         cmd: dict[str, Any],
-        collation: Optional[_CollationIn],
-        session: Optional[ClientSession],
-    ) -> Optional[Mapping[str, Any]]:
-        """Internal helper to run an aggregate that returns a single result."""
+        collation: _CollationIn | None,
+        session: ClientSession | None,
+    ) -> Mapping[str, Any] | None:
+        """Run an aggregate that returns a single result (internal helper)."""
         result = self._command(
             conn,
             cmd,
@@ -2014,9 +2020,10 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         batch = result["cursor"]["firstBatch"]
         return batch[0] if batch else None
 
-    def estimated_document_count(self, comment: Optional[Any] = None, **kwargs: Any) -> int:
-        """Get an estimate of the number of documents in this collection using
-        collection metadata.
+    def estimated_document_count(self, comment: Any | None = None, **kwargs: Any) -> int:
+        """Get an estimate of the number of documents in this collection.
+
+        Uses collection metadata.
 
         The :meth:`estimated_document_count` method is **not** supported in a
         transaction.
@@ -2034,7 +2041,8 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         .. versionchanged:: 4.2
            This method now always uses the `count`_ command. Due to an oversight in versions
            5.0.0-5.0.8 of MongoDB, the count command was not included in V1 of the
-           `versioned API <https://www.mongodb.com/docs/manual/reference/stable-api/#what-is-the-stable-api--and-should-you-use-it->`_. Users of the Stable API with estimated_document_count are
+           `versioned API <https://www.mongodb.com/docs/manual/reference/stable-api/#what-is-the-stable-api--and-should-you-use-it->`_.
+           Users of the Stable API with estimated_document_count are
            recommended to upgrade their server version to 5.0.9+ or set
            :attr:`pymongo.server_api.ServerApi.strict` to ``False`` to avoid encountering errors.
 
@@ -2047,10 +2055,10 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
             kwargs["comment"] = comment
 
         def _cmd(
-            session: Optional[ClientSession],
+            session: ClientSession | None,
             _server: Server,
             conn: Connection,
-            read_preference: Optional[_ServerMode],
+            read_preference: _ServerMode | None,
         ) -> int:
             cmd: dict[str, Any] = {"count": self._name}
             cmd.update(kwargs)
@@ -2061,8 +2069,8 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     def count_documents(
         self,
         filter: Mapping[str, Any],
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
     ) -> int:
         """Count the number of documents in this collection.
@@ -2133,10 +2141,10 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         collation = validate_collation_or_none(kwargs.pop("collation", None))
 
         def _cmd(
-            session: Optional[ClientSession],
+            session: ClientSession | None,
             _server: Server,
             conn: Connection,
-            read_preference: Optional[_ServerMode],
+            read_preference: _ServerMode | None,
         ) -> int:
             cmd: dict[str, Any] = {"aggregate": self._name, "pipeline": pipeline, "cursor": {}}
             cmd.update(kwargs)
@@ -2150,10 +2158,10 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     def _retryable_non_cursor_read(
         self,
         func: Callable[
-            [Optional[ClientSession], Server, Connection, Optional[_ServerMode]],
+            [ClientSession | None, Server, Connection, _ServerMode | None],
             T,
         ],
-        session: Optional[ClientSession],
+        session: ClientSession | None,
         operation: str,
     ) -> T:
         """Non-cursor read helper to handle implicit session creation."""
@@ -2164,15 +2172,14 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     def create_indexes(
         self,
         indexes: Sequence[IndexModel],
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
     ) -> list[str]:
         """Create one or more indexes on this collection.
 
           >>> from pymongo import IndexModel, ASCENDING, DESCENDING
-          >>> index1 = IndexModel([("hello", DESCENDING),
-          ...                      ("world", ASCENDING)], name="hello_world")
+          >>> index1 = IndexModel([("hello", DESCENDING), ("world", ASCENDING)], name="hello_world")
           >>> index2 = IndexModel([("goodbye", DESCENDING)])
           >>> db.test.create_indexes([index1, index2])
           ["hello_world", "goodbye_-1"]
@@ -2210,9 +2217,9 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
 
     @_csot.apply
     def _create_indexes(
-        self, indexes: Sequence[IndexModel], session: Optional[ClientSession], **kwargs: Any
+        self, indexes: Sequence[IndexModel], session: ClientSession | None, **kwargs: Any
     ) -> list[str]:
-        """Internal createIndexes helper.
+        """Create indexes (internal helper).
 
         :param indexes: A list of :class:`~pymongo.operations.IndexModel`
             instances.
@@ -2224,7 +2231,7 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         names = []
 
         def inner(
-            session: Optional[ClientSession], conn: Connection, _retryable_write: bool
+            session: ClientSession | None, conn: Connection, _retryable_write: bool
         ) -> list[str]:
             def gen_indexes() -> Iterator[Mapping[str, Any]]:
                 for index in indexes:
@@ -2253,11 +2260,11 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     def create_index(
         self,
         keys: _IndexKeyHint,
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
     ) -> str:
-        """Creates an index on this collection.
+        """Create an index on this collection.
 
         Takes either a single key or a list containing (key, direction) pairs
         or keys.  If no direction is given, :data:`~pymongo.ASCENDING` will
@@ -2370,11 +2377,11 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
 
     def drop_indexes(
         self,
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
     ) -> None:
-        """Drops all indexes on this collection.
+        """Drop all indexes on this collection.
 
         Can be used on non-existent collections or collections with no indexes.
         Raises OperationFailure on an error.
@@ -2404,11 +2411,11 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     def drop_index(
         self,
         index_or_name: _IndexKeyHint,
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
     ) -> None:
-        """Drops the specified index on this collection.
+        """Drop the specified index on this collection.
 
         Can be used on non-existent collections or collections with no
         indexes.  Raises OperationFailure on an error (e.g. trying to
@@ -2453,8 +2460,8 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     def _drop_index(
         self,
         index_or_name: _IndexKeyHint,
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
     ) -> None:
         name = index_or_name
@@ -2469,9 +2476,7 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         if comment is not None:
             cmd["comment"] = comment
 
-        def inner(
-            session: Optional[ClientSession], conn: Connection, _retryable_write: bool
-        ) -> None:
+        def inner(session: ClientSession | None, conn: Connection, _retryable_write: bool) -> None:
             self._command(
                 conn,
                 cmd,
@@ -2485,19 +2490,21 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
 
     def list_indexes(
         self,
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
     ) -> CommandCursor[MutableMapping[str, Any]]:
         """Get a cursor over the index documents for this collection.
 
           >>> for index in db.test.list_indexes():
           ...     print(index)
-          ...
           SON([('v', 2), ('key', SON([('_id', 1)])), ('name', '_id_')])
 
-        Cursors are closed automatically when they are exhausted (the last batch of data is retrieved from the database).
-        If a cursor is not exhausted, it will be closed automatically upon garbage collection, which leaves resources open but unused for a potentially long period of time.
-        To avoid this, best practice is to call :meth:`Cursor.close` when the cursor is no longer needed,
+        Cursors are closed automatically when they are exhausted (the last batch of data is
+        retrieved from the database).
+        If a cursor is not exhausted, it will be closed automatically upon garbage collection, which
+        leaves resources open but unused for a potentially long period of time.
+        To avoid this, best practice is to call :meth:`Cursor.close` when the cursor is no
+        longer needed,
         or use the cursor in a with statement::
 
             with collection.list_indexes() as cursor:
@@ -2523,18 +2530,18 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
 
     def _list_indexes(
         self,
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
     ) -> CommandCursor[MutableMapping[str, Any]]:
         codec_options: CodecOptions[Mapping[str, Any]] = CodecOptions(SON)
         coll = cast(
-            Collection[MutableMapping[str, Any]],
+            "Collection[MutableMapping[str, Any]]",
             self.with_options(codec_options=codec_options, read_preference=ReadPreference.PRIMARY),
         )
         read_pref = (session and session._txn_read_preference()) or ReadPreference.PRIMARY
 
         def _cmd(
-            session: Optional[ClientSession],
+            session: ClientSession | None,
             _server: Server,
             conn: Connection,
             read_preference: _ServerMode,
@@ -2570,8 +2577,8 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
 
     def index_information(
         self,
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
     ) -> MutableMapping[str, Any]:
         """Get information on this collection's indexes.
 
@@ -2612,16 +2619,19 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
 
     def list_search_indexes(
         self,
-        name: Optional[str] = None,
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
+        name: str | None = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
     ) -> CommandCursor[Mapping[str, Any]]:
         """Return a cursor over search indexes for the current collection.
 
-        Cursors are closed automatically when they are exhausted (the last batch of data is retrieved from the database).
-        If a cursor is not exhausted, it will be closed automatically upon garbage collection, which leaves resources open but unused for a potentially long period of time.
-        To avoid this, best practice is to call :meth:`Cursor.close` when the cursor is no longer needed,
+        Cursors are closed automatically when they are exhausted (the last batch of data is
+        retrieved from the database).
+        If a cursor is not exhausted, it will be closed automatically upon garbage collection, which
+        leaves resources open but unused for a potentially long period of time.
+        To avoid this, best practice is to call :meth:`Cursor.close` when the cursor is no
+        longer needed,
         or use the cursor in a with statement::
 
             with collection.list_search_indexes() as cursor:
@@ -2673,8 +2683,8 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
 
     def create_search_index(
         self,
-        model: Union[Mapping[str, Any], SearchIndexModel],
-        session: Optional[ClientSession] = None,
+        model: Mapping[str, Any] | SearchIndexModel,
+        session: ClientSession | None = None,
         comment: Any = None,
         **kwargs: Any,
     ) -> str:
@@ -2704,8 +2714,8 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     def create_search_indexes(
         self,
         models: list[SearchIndexModel],
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
     ) -> list[str]:
         """Create multiple search indexes for the current collection.
@@ -2728,8 +2738,8 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     def _create_search_indexes(
         self,
         models: list[SearchIndexModel],
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
     ) -> list[str]:
         if comment is not None:
@@ -2747,7 +2757,7 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         cmd.update(kwargs)
 
         def inner(
-            session: Optional[ClientSession], conn: Connection, _retryable_write: bool
+            session: ClientSession | None, conn: Connection, _retryable_write: bool
         ) -> list[str]:
             resp = self._command(
                 conn,
@@ -2765,8 +2775,8 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     def drop_search_index(
         self,
         name: str,
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
     ) -> None:
         """Delete a search index by index name.
@@ -2788,9 +2798,7 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         if comment is not None:
             cmd["comment"] = comment
 
-        def inner(
-            session: Optional[ClientSession], conn: Connection, _retryable_write: bool
-        ) -> None:
+        def inner(session: ClientSession | None, conn: Connection, _retryable_write: bool) -> None:
             self._command(
                 conn,
                 cmd,
@@ -2806,11 +2814,11 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         self,
         name: str,
         definition: Mapping[str, Any],
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
     ) -> None:
-        """Update a search index by replacing the existing index definition with the provided definition.
+        """Update a search index by replacing the index definition with the provided definition.
 
         :param name: The name of the search index to be updated.
         :param definition: The new search index definition.
@@ -2830,9 +2838,7 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         if comment is not None:
             cmd["comment"] = comment
 
-        def inner(
-            session: Optional[ClientSession], conn: Connection, _retryable_write: bool
-        ) -> None:
+        def inner(session: ClientSession | None, conn: Connection, _retryable_write: bool) -> None:
             self._command(
                 conn,
                 cmd,
@@ -2846,8 +2852,8 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
 
     def options(
         self,
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
     ) -> MutableMapping[str, Any]:
         """Get the options set on this collection.
 
@@ -2894,9 +2900,9 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         aggregation_command: type[_AggregationCommand],
         pipeline: _Pipeline,
         cursor_class: type[CommandCursor],  # type: ignore[type-arg]
-        session: Optional[ClientSession],
-        let: Optional[Mapping[str, Any]] = None,
-        comment: Optional[Any] = None,
+        session: ClientSession | None,
+        let: Mapping[str, Any] | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
     ) -> CommandCursor[_DocumentType]:
         if comment is not None:
@@ -2922,13 +2928,12 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     def aggregate(
         self,
         pipeline: _Pipeline,
-        session: Optional[ClientSession] = None,
-        let: Optional[Mapping[str, Any]] = None,
-        comment: Optional[Any] = None,
+        session: ClientSession | None = None,
+        let: Mapping[str, Any] | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
     ) -> CommandCursor[_DocumentType]:
-        """Perform an aggregation using the aggregation framework on this
-        collection.
+        """Perform an aggregation using the aggregation framework on this collection.
 
         The :meth:`aggregate` method obeys the :attr:`read_preference` of this
         :class:`Collection`, except when ``$out`` or ``$merge`` are used on
@@ -2943,9 +2948,12 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         .. note:: The :attr:`~pymongo.collection.Collection.write_concern` of
            this collection is automatically applied to this operation.
 
-        Cursors are closed automatically when they are exhausted (the last batch of data is retrieved from the database).
-        If a cursor is not exhausted, it will be closed automatically upon garbage collection, which leaves resources open but unused for a potentially long period of time.
-        To avoid this, best practice is to call :meth:`Cursor.close` when the cursor is no longer needed,
+        Cursors are closed automatically when they are exhausted (the last batch of data is
+        retrieved from the database).
+        If a cursor is not exhausted, it will be closed automatically upon garbage collection, which
+        leaves resources open but unused for a potentially long period of time.
+        To avoid this, best practice is to call :meth:`Cursor.close` when the cursor is no
+        longer needed,
         or use the cursor in a with statement::
 
             with collection.aggregate() as cursor:
@@ -2978,7 +2986,8 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
             returning aggregate results using a cursor.
           - `collation` (optional): An instance of
             :class:`~pymongo.collation.Collation`.
-          - `bypassDocumentValidation` (bool): If ``True``, allows the write to opt-out of document level validation.
+          - `bypassDocumentValidation` (bool): If ``True``, allows the write to opt-out of document
+            level validation.
 
 
         :return: A :class:`~pymongo.command_cursor.CommandCursor` over the result
@@ -3026,8 +3035,8 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     def aggregate_raw_batches(
         self,
         pipeline: _Pipeline,
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
     ) -> RawBatchCursor[_DocumentType]:
         """Perform an aggregation and retrieve batches of raw BSON.
@@ -3041,8 +3050,9 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         :mod:`bson` module.
 
           >>> import bson
-          >>> cursor = db.test.aggregate_raw_batches([
-          ...     {'$project': {'x': {'$multiply': [2, '$x']}}}])
+          >>> cursor = db.test.aggregate_raw_batches(
+          ...     [{"$project": {"x": {"$multiply": [2, "$x"]}}}]
+          ... )
           >>> for batch in cursor:
           ...     print(bson.decode_all(batch))
 
@@ -3060,7 +3070,7 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
             kwargs["comment"] = comment
         with self._database.client._tmp_session(session) as s:
             return cast(
-                RawBatchCursor[_DocumentType],
+                "RawBatchCursor[_DocumentType]",
                 self._aggregate(
                     _CollectionRawAggregationCommand,
                     pipeline,
@@ -3074,8 +3084,8 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     def rename(
         self,
         new_name: str,
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
     ) -> MutableMapping[str, Any]:
         """Rename this collection.
@@ -3125,7 +3135,7 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         client = self._database.client
 
         def inner(
-            session: Optional[ClientSession], conn: Connection, _retryable_write: bool
+            session: ClientSession | None, conn: Connection, _retryable_write: bool
         ) -> MutableMapping[str, Any]:
             return conn.command(
                 "admin",
@@ -3141,14 +3151,13 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     def distinct(
         self,
         key: str,
-        filter: Optional[Mapping[str, Any]] = None,
-        session: Optional[ClientSession] = None,
-        comment: Optional[Any] = None,
-        hint: Optional[_IndexKeyHint] = None,
+        filter: Mapping[str, Any] | None = None,
+        session: ClientSession | None = None,
+        comment: Any | None = None,
+        hint: _IndexKeyHint | None = None,
         **kwargs: Any,
     ) -> list[Any]:
-        """Get a list of distinct values for `key` among all documents
-        in this collection.
+        """Get a list of distinct values for `key` among all documents in this collection.
 
         Raises :class:`TypeError` if `key` is not an instance of
         :class:`str`.
@@ -3174,7 +3183,8 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
             command.
         :param hint: An index to use to support the query
             predicate specified either by its string name, or in the same
-            format as passed to :meth:`~pymongo.collection.Collection.create_index`
+            format as passed to
+            :meth:`~pymongo.collection.Collection.create_index`
             (e.g. ``[('field', ASCENDING)]``).
         :param kwargs: See list of options above.
 
@@ -3200,10 +3210,10 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
                 hint = helpers_shared._index_document(hint)
 
         def _cmd(
-            session: Optional[ClientSession],
+            session: ClientSession | None,
             _server: Server,
             conn: Connection,
-            read_preference: Optional[_ServerMode],
+            read_preference: _ServerMode | None,
         ) -> list:  # type: ignore[type-arg]
             cmd = {"distinct": self._name, "key": key}
             cmd.update(kwargs)
@@ -3228,21 +3238,22 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     def _find_and_modify(
         self,
         filter: Mapping[str, Any],
-        projection: Optional[Union[Mapping[str, Any], Iterable[str]]],
-        sort: Optional[_IndexList],
-        upsert: Optional[bool] = None,
+        projection: Mapping[str, Any] | Iterable[str] | None,
+        sort: _IndexList | None,
+        upsert: bool | None = None,
         return_document: bool = ReturnDocument.BEFORE,
-        array_filters: Optional[Sequence[Mapping[str, Any]]] = None,
-        hint: Optional[_IndexKeyHint] = None,
-        session: Optional[ClientSession] = None,
-        let: Optional[Mapping[str, Any]] = None,
+        array_filters: Sequence[Mapping[str, Any]] | None = None,
+        hint: _IndexKeyHint | None = None,
+        session: ClientSession | None = None,
+        let: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> Any:
-        """Internal findAndModify helper."""
+        """Run a findAndModify command (internal helper)."""
         common.validate_is_mapping("filter", filter)
         if not isinstance(return_document, bool):
-            raise ValueError(
-                f"return_document must be ReturnDocument.BEFORE or ReturnDocument.AFTER, not {type(return_document)}"
+            raise TypeError(
+                f"return_document must be ReturnDocument.BEFORE or ReturnDocument.AFTER, "
+                f"not {type(return_document)}"
             )
         collation = validate_collation_or_none(kwargs.pop("collation", None))
         if hint is not None:
@@ -3251,7 +3262,7 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         write_concern = self._write_concern_for_cmd(kwargs, session)
 
         def _find_and_modify_helper(
-            session: Optional[ClientSession], conn: Connection, retryable_write: bool
+            session: ClientSession | None, conn: Connection, retryable_write: bool
         ) -> Any:
             cmd = {"findAndModify": self._name, "query": filter, "new": return_document}
             if let is not None:
@@ -3298,42 +3309,40 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     def find_one_and_delete(
         self,
         filter: Mapping[str, Any],
-        projection: Optional[Union[Mapping[str, Any], Iterable[str]]] = None,
-        sort: Optional[_IndexList] = None,
-        hint: Optional[_IndexKeyHint] = None,
-        session: Optional[ClientSession] = None,
-        let: Optional[Mapping[str, Any]] = None,
-        comment: Optional[Any] = None,
+        projection: Mapping[str, Any] | Iterable[str] | None = None,
+        sort: _IndexList | None = None,
+        hint: _IndexKeyHint | None = None,
+        session: ClientSession | None = None,
+        let: Mapping[str, Any] | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
-    ) -> Optional[_DocumentType]:
-        """Finds a single document and deletes it, returning the document.
+    ) -> _DocumentType | None:
+        """Find a single document and delete it, returning the document.
 
-          >>> db.test.count_documents({'x': 1})
+          >>> db.test.count_documents({"x": 1})
           2
-          >>> db.test.find_one_and_delete({'x': 1})
+          >>> db.test.find_one_and_delete({"x": 1})
           {'x': 1, '_id': ObjectId('54f4e12bfba5220aa4d6dee8')}
-          >>> db.test.count_documents({'x': 1})
+          >>> db.test.count_documents({"x": 1})
           1
 
         Returns ``None`` if no document matches the filter.
 
-          >>> db.test.find_one_and_delete({'_exists': False})
+          >>> db.test.find_one_and_delete({"_exists": False})
 
         If multiple documents match *filter*, a *sort* can be applied.
 
-          >>> for doc in db.test.find({'x': 1}):
+          >>> for doc in db.test.find({"x": 1}):
           ...     print(doc)
-          ...
           {'x': 1, '_id': 0}
           {'x': 1, '_id': 1}
           {'x': 1, '_id': 2}
-          >>> db.test.find_one_and_delete(
-          ...     {'x': 1}, sort=[('_id', pymongo.DESCENDING)])
+          >>> db.test.find_one_and_delete({"x": 1}, sort=[("_id", pymongo.DESCENDING)])
           {'x': 1, '_id': 2}
 
         The *projection* option can be used to limit the fields returned.
 
-          >>> db.test.find_one_and_delete({'x': 1}, projection={'_id': False})
+          >>> db.test.find_one_and_delete({"x": 1}, projection={"_id": False})
           {'x': 1}
 
         :param filter: A query that matches the document to delete.
@@ -3392,30 +3401,31 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
         self,
         filter: Mapping[str, Any],
         replacement: Mapping[str, Any],
-        projection: Optional[Union[Mapping[str, Any], Iterable[str]]] = None,
-        sort: Optional[_IndexList] = None,
+        projection: Mapping[str, Any] | Iterable[str] | None = None,
+        sort: _IndexList | None = None,
         upsert: bool = False,
         return_document: bool = ReturnDocument.BEFORE,
-        hint: Optional[_IndexKeyHint] = None,
-        session: Optional[ClientSession] = None,
-        let: Optional[Mapping[str, Any]] = None,
-        comment: Optional[Any] = None,
+        hint: _IndexKeyHint | None = None,
+        session: ClientSession | None = None,
+        let: Mapping[str, Any] | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
-    ) -> Optional[_DocumentType]:
-        """Finds a single document and replaces it, returning either the
-        original or the replaced document.
+    ) -> _DocumentType | None:
+        """Find a single document and replace it.
 
-          >>> db.test.find_one({'x': 1})
+        Return either the original or the replaced document.
+
+          >>> db.test.find_one({"x": 1})
           {'_id': 0, 'x': 1}
-          >>> db.test.find_one_and_replace({'x': 1}, {'y': 2})
+          >>> db.test.find_one_and_replace({"x": 1}, {"y": 2})
           {'_id': 0, 'x': 1}
-          >>> db.test.find_one({'x': 1})
-          >>> db.test.find_one({'y': 2})
+          >>> db.test.find_one({"x": 1})
+          >>> db.test.find_one({"y": 2})
           {'_id': 0, 'y': 2}
 
         Returns ``None`` if no document matches the filter.
 
-          >>> db.test.find_one_and_replace({'_exists': False}, {'x': 1})
+          >>> db.test.find_one_and_replace({"_exists": False}, {"x": 1})
 
         The :meth:`find_one_and_replace` method differs from
         :meth:`find_one_and_update` by replacing the document matched by
@@ -3423,15 +3433,13 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
 
           >>> for doc in db.test.find({}):
           ...     print(doc)
-          ...
           {'x': 1, '_id': 0}
           {'x': 1, '_id': 1}
           {'x': 1, '_id': 2}
-          >>> db.test.find_one_and_replace({'x': 1}, {'y': 1})
+          >>> db.test.find_one_and_replace({"x": 1}, {"y": 1})
           {'x': 1, '_id': 0}
           >>> for doc in db.test.find({}):
           ...     print(doc)
-          ...
           {'y': 1, '_id': 0}
           {'x': 1, '_id': 1}
           {'x': 1, '_id': 2}
@@ -3510,33 +3518,34 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
     def find_one_and_update(
         self,
         filter: Mapping[str, Any],
-        update: Union[Mapping[str, Any], _Pipeline],
-        projection: Optional[Union[Mapping[str, Any], Iterable[str]]] = None,
-        sort: Optional[_IndexList] = None,
+        update: Mapping[str, Any] | _Pipeline,
+        projection: Mapping[str, Any] | Iterable[str] | None = None,
+        sort: _IndexList | None = None,
         upsert: bool = False,
         return_document: bool = ReturnDocument.BEFORE,
-        array_filters: Optional[Sequence[Mapping[str, Any]]] = None,
-        hint: Optional[_IndexKeyHint] = None,
-        session: Optional[ClientSession] = None,
-        let: Optional[Mapping[str, Any]] = None,
-        comment: Optional[Any] = None,
+        array_filters: Sequence[Mapping[str, Any]] | None = None,
+        hint: _IndexKeyHint | None = None,
+        session: ClientSession | None = None,
+        let: Mapping[str, Any] | None = None,
+        comment: Any | None = None,
         **kwargs: Any,
-    ) -> Optional[_DocumentType]:
-        """Finds a single document and updates it, returning either the
-        original or the updated document.
+    ) -> _DocumentType | None:
+        """Find a single document and update it.
 
-          >>> db.test.find_one({'_id': 665})
+        Return either the original or the updated document.
+
+          >>> db.test.find_one({"_id": 665})
           {'_id': 665, 'done': False, 'count': 25}
           >>> db.test.find_one_and_update(
-          ...    {'_id': 665}, {'$inc': {'count': 1}, '$set': {'done': True}})
+          ...     {"_id": 665}, {"$inc": {"count": 1}, "$set": {"done": True}}
+          ... )
           {'_id': 665, 'done': False, 'count': 25}
-          >>> db.test.find_one({'_id': 665})
+          >>> db.test.find_one({"_id": 665})
           {'_id': 665, 'done': True, 'count': 26}
 
         Returns ``None`` if no document matches the filter.
 
-          >>> db.test.find_one_and_update(
-          ...    {'_exists': False}, {'$inc': {'count': 1}})
+          >>> db.test.find_one_and_update({"_exists": False}, {"$inc": {"count": 1}})
 
         When the filter matches, by default :meth:`find_one_and_update`
         returns the original version of the document before the update was
@@ -3546,18 +3555,18 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
 
           >>> from pymongo import ReturnDocument
           >>> db.example.find_one_and_update(
-          ...     {'_id': 'userid'},
-          ...     {'$inc': {'seq': 1}},
-          ...     return_document=ReturnDocument.AFTER)
+          ...     {"_id": "userid"}, {"$inc": {"seq": 1}}, return_document=ReturnDocument.AFTER
+          ... )
           {'_id': 'userid', 'seq': 1}
 
         You can limit the fields returned with the *projection* option.
 
           >>> db.example.find_one_and_update(
-          ...     {'_id': 'userid'},
-          ...     {'$inc': {'seq': 1}},
-          ...     projection={'seq': True, '_id': False},
-          ...     return_document=ReturnDocument.AFTER)
+          ...     {"_id": "userid"},
+          ...     {"$inc": {"seq": 1}},
+          ...     projection={"seq": True, "_id": False},
+          ...     return_document=ReturnDocument.AFTER,
+          ... )
           {'seq': 2}
 
         The *upsert* option can be used to create the document if it doesn't
@@ -3566,24 +3575,23 @@ class Collection(common.BaseObject, Generic[_DocumentType]):
           >>> (db.example.delete_many({})).deleted_count
           1
           >>> db.example.find_one_and_update(
-          ...     {'_id': 'userid'},
-          ...     {'$inc': {'seq': 1}},
-          ...     projection={'seq': True, '_id': False},
+          ...     {"_id": "userid"},
+          ...     {"$inc": {"seq": 1}},
+          ...     projection={"seq": True, "_id": False},
           ...     upsert=True,
-          ...     return_document=ReturnDocument.AFTER)
+          ...     return_document=ReturnDocument.AFTER,
+          ... )
           {'seq': 1}
 
         If multiple documents match *filter*, a *sort* can be applied.
 
-          >>> for doc in db.test.find({'done': True}):
+          >>> for doc in db.test.find({"done": True}):
           ...     print(doc)
-          ...
           {'_id': 665, 'done': True, 'result': {'count': 26}}
           {'_id': 701, 'done': True, 'result': {'count': 17}}
           >>> db.test.find_one_and_update(
-          ...     {'done': True},
-          ...     {'$set': {'final': True}},
-          ...     sort=[('_id', pymongo.DESCENDING)])
+          ...     {"done": True}, {"$set": {"final": True}}, sort=[("_id", pymongo.DESCENDING)]
+          ... )
           {'_id': 701, 'done': True, 'result': {'count': 17}}
 
         :param filter: A query that matches the document to update.

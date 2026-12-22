@@ -449,14 +449,11 @@ private:
 
     std::optional<EDeactivationReason> CheckBlocked(const TPoolTreeOperationElement* element) const;
 
+    bool IsDefaultGpuFullHostOperation(const TPoolTreeOperationElement* element) const;
     bool IsSchedulingSegmentCompatibleWithNode(const TPoolTreeOperationElement* element) const;
 
     bool IsOperationResourceUsageOutdated(const TPoolTreeOperationElement* element) const;
     void UpdateOperationResourceUsage(TPoolTreeOperationElement* element);
-
-    bool HasAllocationsSatisfyingResourceLimits(
-        const TPoolTreeOperationElement* element,
-        TEnumIndexedArray<EJobResourceWithDiskQuotaType, bool>* unsatisfiedResources) const;
 
     TStrategyPackingConfigPtr GetPackingConfig() const;
     bool CheckPacking(const TPoolTreeOperationElement* element, const TPackingHeartbeatSnapshot& heartbeatSnapshot) const;
@@ -554,6 +551,7 @@ public:
     //! Node management.
     void RegisterNode(NNodeTrackerClient::TNodeId nodeId, const std::string& nodeAddress) override;
     void UnregisterNode(NNodeTrackerClient::TNodeId nodeId) override;
+    std::vector<TExecNodeDescriptorPtr> GetNodeDescriptors() const override;
 
     //! Scheduling.
     TFuture<void> ProcessSchedulingHeartbeat(
@@ -633,6 +631,10 @@ public:
 
     TFuture<void> Stop();
 
+    static bool IsDefaultGpuFullHostOperation(
+        const TPoolTreeOperationElement* element,
+        const TOperationState& operationState);
+
 private:
     const std::string TreeId_;
     const NLogging::TLogger Logger;
@@ -647,7 +649,6 @@ private:
     NProfiling::TProfiler Profiler_;
 
     NConcurrency::TPeriodicExecutorPtr SchedulingSegmentsManagementExecutor_;
-    NConcurrency::TPeriodicExecutorPtr MinNodeResourceLimitsCheckExecutor_;
 
     TEnumIndexedArray<EAllocationSchedulingStage, std::unique_ptr<TSchedulingStageProfilingCounters>> SchedulingStageProfilingCounters_;
 
@@ -684,13 +685,11 @@ private:
     // and we start building up-to-date persistent state.
     TInstant SchedulingSegmentsInitializationDeadline_;
     TPersistentStatePtr InitialPersistentState_ = New<TPersistentState>();
-    //! Updated once per scheduling segments management cycle and treated as immutable after publication.
+    // Treated as immutable after publication.
     NYTree::INodePtr CachedPersistentStateNode_;
 
     TPersistentNodeSchedulingSegmentStateMap InitialPersistentSchedulingSegmentNodeStates_;
     TPersistentOperationSchedulingSegmentStateMap InitialPersistentSchedulingSegmentOperationStates_;
-
-    THashMap<std::string, TInstant> NodeToResourceLimitsViolationStartTime_;
 
     DECLARE_THREAD_AFFINITY_SLOT(ControlThread);
 
@@ -807,8 +806,6 @@ private:
     void ApplyNodeSchedulingSegmentsChanges(const TSetNodeSchedulingSegmentOptionsList& movedNodes);
 
     void ManageSchedulingSegments();
-
-    void CheckMinNodeResourceLimits();
 
     bool IsGpuTree() const;
 };

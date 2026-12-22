@@ -213,9 +213,6 @@ void UpdateJobletFromSummary(
         "/job_proxy/estimated_memory"_SP,
         joblet->EstimatedResourceUsage.GetJobProxyMemory());
     controllerStatistics->ReplacePathWithSample(
-        "/job_proxy/memory_reserve"_SP,
-        jobProxyMemoryReserve);
-    controllerStatistics->ReplacePathWithSample(
         "/job_proxy/cumulative_estimated_memory"_SP,
         getCumulativeMemory(joblet->EstimatedResourceUsage.GetJobProxyMemory(), duration));
     controllerStatistics->ReplacePathWithSample(

@@ -12,6 +12,8 @@
 
 #include <yt/yt/library/profiling/sensor.h>
 
+#include <library/cpp/yt/compact_containers/compact_vector.h>
+
 namespace NYT::NFlow::NWorker {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -25,17 +27,19 @@ struct IInputBuffer
     using TConnectionStreamOffer = std::vector<TConnectionStreamOfferBucket>; // Sorted in reversed order.
     using TConnectionOffer = THashMap<TStreamId, TConnectionStreamOffer>;
 
-    virtual void Reconfigure(TDynamicComputationSpecPtr dynamicSpec) = 0;
+    using TConnectionLimits = std::vector<TStreamGrant>;
+    using TMessageBatches = TCompactVector<std::vector<TInputMessageConstPtr>, 1>;
+
+    struct TPushResult
+    {
+        std::vector<EMessageDeliveryState> DeliveryStates;
+        TConnectionLimits ConnectionLimits;
+    };
+
+    //! Applies the new batch settings and ends any delay before the next fetch.
+    virtual void Reconfigure(TDynamicComputationSpecPtr dynamicSpec, bool allInputsDrained) = 0;
     virtual void UpdateMessageTransferingInfo(TMessageTransferingInfoPtr messageTransferingInfo) = 0;
 
-    // Returns instant result (accepted/declined) and if accepted, calls #onProcessed when message is processed.
-    virtual TFuture<std::vector<EMessageDeliveryState>> AddMessages(
-        TGuid connectionId,
-        std::vector<TInputMessageConstPtr> messages,
-        TOnProcessedCallback onProcessed) = 0;
-
-    virtual void AddConnectionOffer(TGuid connectionId, TConnectionOffer offer) = 0;
-    virtual TFuture<THashMap<TStreamId, i64>> GetConnectionLimits(TGuid connectionId) = 0;
     // Pass-by-value so the caller can `std::move` ownership in; the implementation moves the
     // deque through Passed() into the SerializedInvoker BIND closure, avoiding a copy.
     virtual void MarkPersisted(std::deque<TMessageId> messageIds) = 0;
@@ -45,16 +49,30 @@ struct IInputBuffer
 
     virtual TFuture<std::vector<TInputMessageConstPtr>> GetInputBatch(const THashSet<TStreamId>& allowedStreams) = 0;
 
-    //! Returns the smallest stabilized event (alignment) timestamp across all
-    //! pending messages, or InfinitySystemTimestamp if the buffer is empty.
-    //! Reflects the logical time at which the job is currently lagging — used
-    //! as a priority key for distributed throttler clients.
+    //! Returns the smallest ordering key (stale bit, priority, stabilized timestamp) across the
+    //! fronts of the stream queues, or InfinitySystemTimestamp if the buffer is empty.
+    //! Reflects the stream priority and the logical time at which the job is currently
+    //! lagging — used as a priority key for distributed throttler clients.
     /*!
      *  \note Thread affinity: any
      */
-    virtual TSystemTimestamp GetMinStabilizedEventTimestamp() = 0;
+    virtual TSystemTimestamp GetMinOrderingKey() = 0;
 
     virtual const TComputationId& GetComputationId() = 0;
+
+    //! Whether to attach available source IDs to incoming messages for frontier deduplication.
+    /*!
+     *  \note Thread affinity: any
+     */
+    virtual bool NeedsMessageSources() const = 0;
+
+    //! Applies the offer, admits each batch in order and returns the resulting connection limits.
+    //! Calls |onProcessed| when accepted messages are processed.
+    virtual TFuture<TPushResult> PushMessages(
+        TGuid connectionId,
+        TConnectionOffer offer,
+        TMessageBatches batches,
+        TOnProcessedCallback onProcessed) = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(IInputBuffer);

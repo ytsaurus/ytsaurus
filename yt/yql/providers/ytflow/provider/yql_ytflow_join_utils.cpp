@@ -259,16 +259,6 @@ TMaybe<TJoinInput> BuildJoinNodeFromEquiJoinTupleImpl(
         syncList.size());
 
     const ui32 outputIndex = 0;
-    auto sink = Build<TYtflowIntermediateSink>(ctx, TPositionHandle{})
-        .Name()
-            .Value("")
-            .Build()
-        .OutputIndex()
-            .Value(outputIndex)
-            .Build()
-        .RowType(ExpandType(TPositionHandle{}, *joinResultType, ctx))
-        .Done();
-
     TVector<TString> columns;
     for (const auto& item : joinResultType->GetItems()) {
         columns.push_back(TString(item->GetName()));
@@ -318,9 +308,6 @@ TMaybe<TJoinInput> BuildJoinNodeFromEquiJoinTupleImpl(
         .World(MakeSyncNodeFromSyncList(syncList, position, ctx))
         .Sources()
             .Add(std::move(source))
-            .Build()
-        .Sinks()
-            .Add(std::move(sink))
             .Build()
         .Settings()
             .Build()
@@ -482,7 +469,7 @@ bool ValidateJoinLinkSettings(
             settings.begin(),
             settings.end(),
             std::back_inserter(unsupportedSettings),
-            [](const auto& setting) { return !EqualToOneOf(setting, "any"); });
+            [](const auto& setting) { return !EqualToOneOf(setting, "any", "unessential_any"); });
     };
 
     auto settings = GetEquiJoinLinkSettings(joinLinkSettings);

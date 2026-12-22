@@ -7,7 +7,7 @@
 
 #include <yt/yt/core/ytree/yson_struct.h>
 
-#include <library/cpp/yt/threading/spin_lock.h>
+#include <library/cpp/yt/system/spin_lock.h>
 
 namespace NYT::NJobProxy {
 
@@ -48,7 +48,8 @@ public:
     TMemoryTracker(
         TMemoryTrackerConfigPtr config,
         IUserJobEnvironmentPtr environment,
-        TTmpfsManagerPtr tmpfsManager);
+        TTmpfsManagerPtr tmpfsManager,
+        bool trackTmpfsVolumeUsage);
 
     void DumpMemoryUsageStatistics(
         TStatistics* statistics,
@@ -62,16 +63,20 @@ private:
     const TMemoryTrackerConfigPtr Config_;
     const IUserJobEnvironmentPtr Environment_;
     const TTmpfsManagerPtr TmpfsManager_;
+    const bool TrackTmpfsVolumeUsage_;
 
     std::atomic<i64> CumulativeMemoryUsageMBSec_ = 0;
     std::atomic<i64> MaxMemoryUsage_ = 0;
+    std::atomic<i64> MaxMemoryUsageIncludingTmpfs_ = 0;
     std::atomic<i64> PeakResidentAnon_ = 0;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, MemoryStatisticsLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, MemoryStatisticsLock_);
 
     TInstant LastMemoryMeasureTime_ = TInstant::Now();
 
     TJobMemoryStatisticsPtr CachedMemoryStatistics_;
+
+    i64 GetMemoryUsage(const TJobEnvironmentMemoryStatistics& statistics) const;
 };
 
 DEFINE_REFCOUNTED_TYPE(TMemoryTracker)

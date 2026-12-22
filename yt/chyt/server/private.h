@@ -64,7 +64,11 @@ extern const std::string TableSchemaIdAttribute;
 
 extern const std::string ParamTransactionId;
 
-extern const TString LowCardinalityTag;
+extern const std::string LowCardinalityTag;
+
+//! Columns with the YT tz_* types tagged with this tag are represented in CH as
+//! `Tuple(value <datetime type>, tz UInt16)` instead of a plain datetime type.
+extern const std::string TzAsTupleTag;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -84,11 +88,14 @@ class TQueryProgressValues;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+DECLARE_REFCOUNTED_STRUCT(IQueryExecution)
+
 DECLARE_REFCOUNTED_STRUCT(TEngineConfig)
 DECLARE_REFCOUNTED_STRUCT(TDictionarySourceYtConfig)
 DECLARE_REFCOUNTED_STRUCT(TDictionarySourceConfig)
 DECLARE_REFCOUNTED_STRUCT(TDictionaryConfig)
 DECLARE_REFCOUNTED_STRUCT(TClickHouseServerBootstrapConfig)
+DECLARE_REFCOUNTED_STRUCT(TClickHouseServerDynamicConfig)
 DECLARE_REFCOUNTED_STRUCT(TUserConfig)
 DECLARE_REFCOUNTED_STRUCT(TShowTablesConfig)
 DECLARE_REFCOUNTED_STRUCT(TSubqueryConfig)
@@ -99,6 +106,8 @@ DECLARE_REFCOUNTED_STRUCT(TPocoOpenSslConfig)
 DECLARE_REFCOUNTED_STRUCT(TQueryCacheConfig)
 DECLARE_REFCOUNTED_STRUCT(TUserDefinedSqlObjectsStorageConfig)
 DECLARE_REFCOUNTED_STRUCT(TCypressObjectRepositoryConfig)
+DECLARE_REFCOUNTED_STRUCT(TBrokerReaderConfig)
+DECLARE_REFCOUNTED_CLASS(TBrokerMetadataFetcher)
 DECLARE_REFCOUNTED_STRUCT(TMaterializedViewsConfig)
 DECLARE_REFCOUNTED_CLASS(TMaterializedViewCoordinator)
 DECLARE_REFCOUNTED_STRUCT(TDictionaryAccessControlConfig)
@@ -113,6 +122,8 @@ DECLARE_REFCOUNTED_CLASS(TQueryContext)
 DECLARE_REFCOUNTED_STRUCT(TStorageContext)
 DECLARE_REFCOUNTED_STRUCT(TClickHouseConfig)
 DECLARE_REFCOUNTED_STRUCT(TYtConfig)
+DECLARE_REFCOUNTED_STRUCT(TYtDynamicConfig)
+DECLARE_REFCOUNTED_CLASS(TDynamicConfigManager)
 DECLARE_REFCOUNTED_STRUCT(IClickHouseHost)
 DECLARE_REFCOUNTED_STRUCT(IClickHouseServer)
 DECLARE_REFCOUNTED_STRUCT(TQuerySettings)
@@ -145,11 +156,13 @@ DECLARE_REFCOUNTED_CLASS(TSecondaryQueryReadTaskIterator)
 DECLARE_REFCOUNTED_CLASS(TCypressObjectRepository)
 DECLARE_REFCOUNTED_CLASS(TTableSchemaCache)
 DECLARE_REFCOUNTED_CLASS(TCachedTableSchema)
+DECLARE_REFCOUNTED_CLASS(TChunkSpecCache)
 DECLARE_REFCOUNTED_STRUCT(IDictionaryAccessControl)
 DECLARE_REFCOUNTED_STRUCT(TExecutionProfilingConfig)
 
 struct TValue;
 struct TSubquerySpec;
+struct TQueryInput;
 struct TSubquery;
 struct TSecondaryQuery;
 struct TQueryAnalysisResult;
@@ -274,6 +287,8 @@ DEFINE_ENUM(EMaterializedViewSourceType,
     (StaticTable)
     (TableRange)
     (Queue)
+    (Query)
+    (BrokerTopic)
 );
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -315,6 +330,7 @@ extern const int INCOMPATIBLE_COLUMNS;
 extern const int LOGICAL_ERROR;
 extern const int NOT_IMPLEMENTED;
 extern const int NUMBER_OF_ARGUMENTS_DOESNT_MATCH;
+extern const int QUERY_WITH_SAME_ID_IS_ALREADY_RUNNING;
 extern const int TOO_FEW_ARGUMENTS_FOR_FUNCTION;
 extern const int TOO_MANY_ARGUMENTS_FOR_FUNCTION;
 extern const int UNKNOWN_TYPE;
@@ -331,12 +347,14 @@ extern const int NO_SUCH_COLUMN_IN_TABLE;
 ////////////////////////////////////////////////////////////////////////////////
 
 class AccessControl;
+class ASTCreateQuery;
 class Block;
 class ColumnsDescription;
 class Field;
 class IDatabase;
 class KeyCondition;
 class NamesAndTypesList;
+class Pipe;
 class StorageFactory;
 class VirtualColumnsDescription;
 class ActionsDAG;
@@ -346,6 +364,8 @@ struct ProcessListForUserInfo;
 struct QueryStatusInfo;
 struct SelectQueryInfo;
 struct Settings;
+struct RefreshSchedule;
+struct StorageID;
 
 class IQueryTreeNode;
 using QueryTreeNodePtr = std::shared_ptr<IQueryTreeNode>;

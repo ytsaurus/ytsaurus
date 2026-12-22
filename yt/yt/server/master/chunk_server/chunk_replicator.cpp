@@ -75,6 +75,7 @@
 #include <library/cpp/yt/compact_containers/compact_vector.h>
 
 #include <array>
+#include <ranges>
 
 namespace NYT::NChunkServer {
 
@@ -329,11 +330,6 @@ public:
         return Bootstrap_->GetChunkManager()->FindMediumByIndex(mediumIndex);
     }
 
-    const TReadOnlyEntityMap<TMedium>& GetMedia() const override
-    {
-        return Bootstrap_->GetChunkManager()->Media();
-    }
-
     TChunkRequisitionRegistry* GetChunkRequisitionRegistry() const override
     {
         return Bootstrap_->GetChunkManager()->GetChunkRequisitionRegistry();
@@ -429,11 +425,6 @@ TChunkReplicator::TChunkReplicator(
         ChunkRepairQueueBalancers_.emplace_back(
             Config_->RepairQueueBalancerWeightDecayFactor,
             Config_->RepairQueueBalancerWeightDecayInterval);
-
-        for (int medium = 0; medium < MaxMediumCount; ++medium) {
-            // We "balance" medium indexes, not the repair queues themselves.
-            ChunkRepairQueueBalancers_[priority].AddContender(medium);
-        }
     }
 
     const auto& configManager = Bootstrap_->GetConfigManager();
@@ -530,7 +521,7 @@ void TChunkReplicator::OnEpochFinished()
     ChunkListIdsWithFinishedRequisitionTraverse_.clear();
 
     for (int priority = 0; priority < RepairPriorityCount; ++priority) {
-        for (auto& queue : ChunkRepairQueues(priority)) {
+        for (auto& [_, queue] : ChunkRepairQueues(priority)) {
             for (auto chunkWithIndexes : queue) {
                 chunkWithIndexes.GetPtr()->SetRepairQueueIterator(
                     chunkWithIndexes.GetMediumIndex(),
@@ -798,7 +789,28 @@ EMisscheduleReason TChunkReplicator::TryScheduleReplicationJob(
     int temporarilyUnavailableReplicaCount = mediumStatistics.TemporarilyUnavailableReplicaCount[replicaIndex];
 
     if (Any(statistics.Status & ECrossMediumChunkStatus::Lost)) {
-        return EMisscheduleReason::None;
+        bool canReplicateLostChunk =
+            chunk->IsErasure() &&
+            chunk->IsSealed() &&
+            GetDynamicConfig()->EnableRepairViaReplication &&
+            GetDynamicConfig()->EnableRepairViaReplicationForLostChunks &&
+            !isPullReplicationJob &&
+            replicaCount == 0 &&
+            std::any_of(replicas.begin(), replicas.end(), [&] (TAugmentedStoredChunkReplicaPtr replica) {
+                auto* locationReplica = replica.As<EStoredReplicaType::ChunkLocation>();
+                if (!locationReplica ||
+                    replica.GetReplicaIndex() != replicaIndex ||
+                    replica.GetEffectiveMediumIndex() != targetMediumIndex)
+                {
+                    return false;
+                }
+
+                auto* location = locationReplica->AsChunkLocationPtr();
+                return location->GetNode() == sourceNode && IsReplicaDecommissioned(location);
+            });
+        if (!canReplicateLostChunk) {
+            return EMisscheduleReason::None;
+        }
     }
 
     if (replicaCount > replicationFactor) {
@@ -1108,6 +1120,7 @@ void TChunkReplicator::ScheduleReplicationJobs(IJobSchedulingContext* context)
 
     auto* node = context->GetNode();
     auto nodeHolder = TEphemeralObjectPtr<TNode>(node);
+    auto nodeRegistrationRevision = node->GetRegistrationRevision();
 
     const auto& resourceUsage = context->GetNodeResourceUsage();
     const auto& resourceLimits = context->GetNodeResourceLimits();
@@ -1172,6 +1185,10 @@ void TChunkReplicator::ScheduleReplicationJobs(IJobSchedulingContext* context)
     }
 
     auto pullReplicas = chunkReplicaFetcher->GetChunkReplicas(pullChunks, /*includeUnapproved*/ false);
+    // Replica fetching may switch context, allowing the node to be unregistered or removed.
+    if (!node->CheckDataNodeIsAliveAndUnchanged(nodeRegistrationRevision)) {
+        return;
+    }
 
     // Move CRP-enabled chunks from pull to push queues.
     for (const auto& [chunkId, replicasOrError] : pullReplicas) {
@@ -1206,7 +1223,7 @@ void TChunkReplicator::ScheduleReplicationJobs(IJobSchedulingContext* context)
             }
 
             auto desiredReplica = it->first;
-            auto& mediumIndexSet = it->second;
+            const auto& mediumIndexSet = it->second;
 
             for (const auto& replica : replicasOrError.Value()) {
                 auto* locationReplica = replica.As<EStoredReplicaType::ChunkLocation>();
@@ -1221,23 +1238,21 @@ void TChunkReplicator::ScheduleReplicationJobs(IJobSchedulingContext* context)
                     continue;
                 }
 
-                for (int mediumIndex = 0; mediumIndex < std::ssize(mediumIndexSet); ++mediumIndex) {
-                    if (mediumIndexSet.test(mediumIndex)) {
-                        if (pushNode->GetTargetReplicationNodeId(chunkId, mediumIndex) != InvalidNodeId) {
-                            // Replication is already planned with another node as a destination.
-                            continue;
-                        }
-
-                        if (desiredReplica.ReplicaIndex != replica.GetReplicaIndex()) {
-                            continue;
-                        }
-
-                        TChunkIdWithIndex chunkIdWithIndex(chunkId, replica.GetReplicaIndex());
-                        pushNode->AddToChunkPushReplicationQueue(chunkIdWithIndex, mediumIndex, priority);
-                        pushNode->AddTargetReplicationNodeId(chunkId, mediumIndex, node);
-
-                        node->RefChunkBeingPulled(chunkId, mediumIndex);
+                for (int mediumIndex : mediumIndexSet) {
+                    if (pushNode->GetTargetReplicationNodeId(chunkId, mediumIndex) != InvalidNodeId) {
+                        // Replication is already planned with another node as a destination.
+                        continue;
                     }
+
+                    if (desiredReplica.ReplicaIndex != replica.GetReplicaIndex()) {
+                        continue;
+                    }
+
+                    TChunkIdWithIndex chunkIdWithIndex(chunkId, replica.GetReplicaIndex());
+                    pushNode->AddToChunkPushReplicationQueue(chunkIdWithIndex, mediumIndex, priority);
+                    pushNode->AddTargetReplicationNodeId(chunkId, mediumIndex, node);
+
+                    node->RefChunkBeingPulled(chunkId, mediumIndex);
                 }
             }
 
@@ -1276,6 +1291,10 @@ void TChunkReplicator::ScheduleReplicationJobs(IJobSchedulingContext* context)
 
     // TODO(aleksandra-zh): maybe unite this with getting pull chunk replicas.
     auto chunkReplicas = chunkReplicaFetcher->GetChunkReplicas(chunksToReplicate, /*includeUnapproved*/ false);
+    // Replica fetching may switch context, allowing the node to be unregistered or removed.
+    if (!node->CheckDataNodeIsAliveAndUnchanged(nodeRegistrationRevision)) {
+        return;
+    }
 
     // Schedule replication jobs. Iterate chunks to preserve order.
     for (const auto& chunk : chunksToReplicate) {
@@ -1317,64 +1336,68 @@ void TChunkReplicator::ScheduleReplicationJobs(IJobSchedulingContext* context)
 
             auto& mediumIndexSet = it->second;
             const auto& replicas = replicasOrError.Value();
-            for (int mediumIndex = 0; mediumIndex < std::ssize(mediumIndexSet); ++mediumIndex) {
-                if (mediumIndexSet.test(mediumIndex)) {
-                    auto* medium = chunkManager->FindMediumByIndex(mediumIndex);
-                    if (!IsObjectAlive(medium)) {
-                        YT_TLOG_ALERT("Attempted to schedule replication job for non-existent medium, ignored")
-                            .With("ChunkId", chunk->GetId())
-                            .With("MediumIndex", mediumIndex);
-                        ++misscheduledPushReplicationJobsPerPriority[priority];
-                        ++MisscheduledJobs_[EJobType::ReplicateChunk][EMisscheduleReason::MissingMedium];
+            // Defer erasures to avoid invalidating TMediumSet iterators.
+            TCompactVector<int, TypicalMediumCount> mediumIndexesToRemove;
+            for (int mediumIndex : mediumIndexSet) {
+                auto* medium = chunkManager->FindMediumByIndex(mediumIndex);
+                if (!IsObjectAlive(medium)) {
+                    YT_TLOG_ALERT("Attempted to schedule replication job for non-existent medium, ignored")
+                        .With("ChunkId", chunk->GetId())
+                        .With("MediumIndex", mediumIndex);
+                    ++misscheduledPushReplicationJobsPerPriority[priority];
+                    ++MisscheduledJobs_[EJobType::ReplicateChunk][EMisscheduleReason::MissingMedium];
 
-                        // Something bad happened, let's try to forget it.
-                        mediumIndexSet.reset(mediumIndex);
+                    // Something bad happened, let's try to forget it.
+                    mediumIndexesToRemove.push_back(mediumIndex);
+                    ScheduleChunkRefresh(chunk.Get());
+                    continue;
+                }
+
+                if (medium->IsOffshore()) {
+                    YT_TLOG_ALERT("Attempted to schedule replication job for offshore medium, ignored")
+                        .With("ChunkId", chunk->GetId())
+                        .With("MediumIndex", medium->GetIndex())
+                        .With("MediumName", medium->GetName())
+                        .With("MediumType", medium->GetType());
+                    ++misscheduledPushReplicationJobsPerPriority[priority];
+                    ++MisscheduledJobs_[EJobType::ReplicateChunk][EMisscheduleReason::MissingMedium];
+
+                    // Something bad happened, let's try to forget it.
+                    mediumIndexesToRemove.push_back(mediumIndex);
+                    ScheduleChunkRefresh(chunk.Get());
+                    continue;
+                }
+
+                auto nodeId = node->GetTargetReplicationNodeId(chunkId, mediumIndex);
+                node->RemoveTargetReplicationNodeId(chunkId, mediumIndex);
+
+                auto misscheduleReason = TryScheduleReplicationJob(
+                    context,
+                    {chunk.Get(), chunkIdWithIndex.ReplicaIndex},
+                    medium->AsDomestic(),
+                    nodeId,
+                    replicas);
+                YT_VERBOSE_LOG_CHUNK_EVENT(chunk.Get(), "Misschedule reason when scheduling a job")
+                    .With("ChunkId", chunkIdWithIndex)
+                    .With("Reason", misscheduleReason);
+                if (misscheduleReason == EMisscheduleReason::None) {
+                    mediumIndexesToRemove.push_back(mediumIndex);
+                } else {
+                    ++MisscheduledJobs_[EJobType::ReplicateChunk][misscheduleReason];
+                    ++misscheduledPushReplicationJobsPerPriority[priority];
+                    if (nodeId != InvalidNodeId) {
+                        mediumIndexesToRemove.push_back(mediumIndex);
+                        // Move all CRP-enabled chunks with misscheduled jobs back to pull queue.
                         ScheduleChunkRefresh(chunk.Get());
-                        continue;
-                    }
-
-                    if (medium->IsOffshore()) {
-                        YT_TLOG_ALERT("Attempted to schedule replication job for offshore medium, ignored")
-                            .With("ChunkId", chunk->GetId())
-                            .With("MediumIndex", medium->GetIndex())
-                            .With("MediumName", medium->GetName())
-                            .With("MediumType", medium->GetType());
-                        ++misscheduledPushReplicationJobsPerPriority[priority];
-                        ++MisscheduledJobs_[EJobType::ReplicateChunk][EMisscheduleReason::MissingMedium];
-
-                        // Something bad happened, let's try to forget it.
-                        mediumIndexSet.reset(mediumIndex);
-                        ScheduleChunkRefresh(chunk.Get());
-                        continue;
-                    }
-
-                    auto nodeId = node->GetTargetReplicationNodeId(chunkId, mediumIndex);
-                    node->RemoveTargetReplicationNodeId(chunkId, mediumIndex);
-
-                    auto misscheduleReason = TryScheduleReplicationJob(
-                        context,
-                        {chunk.Get(), chunkIdWithIndex.ReplicaIndex},
-                        medium->AsDomestic(),
-                        nodeId,
-                        replicas);
-                    YT_VERBOSE_LOG_CHUNK_EVENT(chunk.Get(), "Misschedule reason when scheduling a job")
-                        .With("ChunkId", chunkIdWithIndex)
-                        .With("Reason", misscheduleReason);
-                    if (misscheduleReason == EMisscheduleReason::None) {
-                        mediumIndexSet.reset(mediumIndex);
-                    } else {
-                        ++MisscheduledJobs_[EJobType::ReplicateChunk][misscheduleReason];
-                        ++misscheduledPushReplicationJobsPerPriority[priority];
-                        if (nodeId != InvalidNodeId) {
-                            mediumIndexSet.reset(mediumIndex);
-                            // Move all CRP-enabled chunks with misscheduled jobs back to pull queue.
-                            ScheduleChunkRefresh(chunk.Get());
-                        }
                     }
                 }
             }
 
-            if (mediumIndexSet.none()) {
+            for (int mediumIndex : mediumIndexesToRemove) {
+                mediumIndexSet.erase(mediumIndex);
+            }
+
+            if (mediumIndexSet.empty()) {
                 queue.Erase(it);
             }
         }
@@ -1516,6 +1539,8 @@ void TChunkReplicator::ScheduleRepairJobs(IJobSchedulingContext* context)
     const auto& chunkReplicaFetcher = chunkManager->GetChunkReplicaFetcher();
 
     auto* node = context->GetNode();
+    auto nodeHolder = TEphemeralObjectPtr<TNode>(node);
+    auto nodeRegistrationRevision = node->GetRegistrationRevision();
 
     const auto& resourceUsage = context->GetNodeResourceUsage();
     const auto& resourceLimits = context->GetNodeResourceLimits();
@@ -1534,28 +1559,34 @@ void TChunkReplicator::ScheduleRepairJobs(IJobSchedulingContext* context)
     std::vector<TEphemeralObjectPtr<TChunk>> chunks;
     THashMap<TChunkId, std::vector<std::pair<int, int>>> chunkPartsInfo;
 
+    const auto mediumSet = node->GetMediumSet();
+
     // Schedule repair jobs.
     // NB: The order of the enum items is crucial! Part-missing chunks must
     // be repaired before part-decommissioned chunks.
     for (int priority = 0; priority < RepairPriorityCount; ++priority) {
-        TMediumMap<std::pair<TChunkRepairQueue::iterator, TChunkRepairQueue::iterator>> iteratorPerRepairQueue;
-        for (int mediumIndex = 0; mediumIndex < MaxMediumCount; ++mediumIndex) {
-            auto& chunkRepairQueue = ChunkRepairQueue(mediumIndex, priority);
-            if (!chunkRepairQueue.empty()) {
-                iteratorPerRepairQueue[mediumIndex] = std::pair(chunkRepairQueue.begin(), chunkRepairQueue.end());
+        // Keep medium indexes ordered to preserve tie-breaking between equal weights.
+        TCompactMediumMap<std::pair<TChunkRepairQueue::iterator, TChunkRepairQueue::iterator>> iteratorPerRepairQueue;
+        auto& chunkRepairQueues = ChunkRepairQueues(priority);
+        auto& chunkRepairQueueBalancer = ChunkRepairQueueBalancer(priority);
+
+        // Don't repair chunks on nodes without relevant medium.
+        // In particular, this avoids repairing non-cloud tables in the cloud.
+        for (auto mediumIndex : mediumSet) {
+            auto it = chunkRepairQueues.find(mediumIndex);
+            if (it != chunkRepairQueues.end() && !it->second.empty()) {
+                iteratorPerRepairQueue.emplace(mediumIndex, std::pair(it->second.begin(), it->second.end()));
+                chunkRepairQueueBalancer.TryAddContender(mediumIndex);
             }
         }
 
         while (std::ssize(chunks) < maxRepairJobs) {
-            auto winner = ChunkRepairQueueBalancer(priority).TakeWinnerIf(
-                [&] (int mediumIndex) {
-                    // Don't repair chunks on nodes without relevant medium.
-                    // In particular, this avoids repairing non-cloud tables in the cloud.
-                    const auto it = iteratorPerRepairQueue.find(mediumIndex);
-                    return node->HasMedium(mediumIndex)
-                        && it != iteratorPerRepairQueue.end()
-                        && it->second.first != it->second.second;
-                });
+            auto candidateMediumIndexes = iteratorPerRepairQueue
+                | std::views::filter([] (const auto& entry) {
+                    return entry.second.first != entry.second.second;
+                })
+                | std::views::keys;
+            auto winner = chunkRepairQueueBalancer.ChooseRangeWinner(candidateMediumIndexes);
 
             if (!winner) {
                 break; // Nothing to repair on relevant media.
@@ -1577,6 +1608,10 @@ void TChunkReplicator::ScheduleRepairJobs(IJobSchedulingContext* context)
     }
 
     auto replicas = chunkReplicaFetcher->GetChunkReplicas(chunks, /*includeUnapproved*/ false);
+    // Replica fetching may switch context, allowing the node to be unregistered or removed.
+    if (!node->CheckDataNodeIsAliveAndUnchanged(nodeRegistrationRevision)) {
+        return;
+    }
 
     // Schedule repair jobs.
     for (const auto& chunk : chunks) {
@@ -1729,9 +1764,19 @@ void TChunkReplicator::RefreshChunk(
         }
 
         if (!chunk->HasJobs()) {
-            if (Any(statistics.Status & EChunkStatus::Overreplicated) &&
-                None(allMediaStatistics.Status & (ECrossMediumChunkStatus::Deficient | ECrossMediumChunkStatus::MediumWiseLost)))
-            {
+            bool canRemoveReplicas = None(
+                allMediaStatistics.Status & (ECrossMediumChunkStatus::Deficient | ECrossMediumChunkStatus::MediumWiseLost));
+
+            bool canRemoveOverreplicatedLostErasurePart =
+                chunk->IsErasure() &&
+                config->EnableRepairViaReplication &&
+                config->EnableRepairViaReplicationForLostChunks &&
+                Any(allMediaStatistics.Status & ECrossMediumChunkStatus::Lost);
+
+            bool canRemoveOffRequisitionErasurePart =
+                chunk->IsErasure() && entry.Policy().GetReplicationFactor() == 0;
+
+            if (Any(statistics.Status & EChunkStatus::Overreplicated)) {
                 for (auto locationWithIndexes : statistics.DecommissionedRemovalReplicas) {
                     auto* location = locationWithIndexes.GetPtr();
                     auto node = location->GetNode();
@@ -1739,22 +1784,42 @@ void TChunkReplicator::RefreshChunk(
                         continue;
                     }
 
+                    // An erasure part may be overreplicated on this medium while still needed elsewhere.
+                    // Keep it until an active copy exists here, or on another medium if this one is unneeded.
+                    int replicaIndex = locationWithIndexes.GetReplicaIndex();
+                    if (!canRemoveReplicas) {
+                        bool hasActiveCopyOnOtherMedium =
+                            canRemoveOffRequisitionErasurePart &&
+                            std::any_of(replication.begin(), replication.end(), [&] (auto targetEntry) {
+                                return targetEntry.GetMediumIndex() != mediumIndex &&
+                                    allMediaStatistics.PerMediumStatistics[targetEntry.GetMediumIndex()]
+                                        .ReplicaCount[replicaIndex] > 0;
+                            });
+                        if (!(canRemoveOverreplicatedLostErasurePart && statistics.ReplicaCount[replicaIndex] > 0) &&
+                            !hasActiveCopyOnOtherMedium)
+                        {
+                            continue;
+                        }
+                    }
+
                     TChunkIdWithIndexes chunkIdWithIndexes(
                         chunkId,
-                        locationWithIndexes.GetReplicaIndex(),
+                        replicaIndex,
                         location->GetEffectiveMediumIndex());
                     location->AddToChunkRemovalQueue(chunkIdWithIndexes);
                 }
 
-                for (int replicaIndex : statistics.BalancingRemovalIndexes) {
-                    TChunkPtrWithReplicaAndMediumIndex chunkWithIndexes(chunk, replicaIndex, mediumIndex);
-                    auto* targetLocation = ChunkPlacement_->GetRemovalTarget(chunkWithIndexes, chunkReplicas);
-                    if (!targetLocation) {
-                        continue;
-                    }
+                if (canRemoveReplicas) {
+                    for (int replicaIndex : statistics.BalancingRemovalIndexes) {
+                        TChunkPtrWithReplicaAndMediumIndex chunkWithIndexes(chunk, replicaIndex, mediumIndex);
+                        auto* targetLocation = ChunkPlacement_->GetRemovalTarget(chunkWithIndexes, chunkReplicas);
+                        if (!targetLocation) {
+                            continue;
+                        }
 
-                    TChunkIdWithIndexes chunkIdWithIndexes(chunkId, replicaIndex, mediumIndex);
-                    targetLocation->AddToChunkRemovalQueue(chunkIdWithIndexes);
+                        TChunkIdWithIndexes chunkIdWithIndexes(chunkId, replicaIndex, mediumIndex);
+                        targetLocation->AddToChunkRemovalQueue(chunkIdWithIndexes);
+                    }
                 }
             }
 
@@ -1770,7 +1835,11 @@ void TChunkReplicator::RefreshChunk(
                     int replicaCount = statistics.ReplicaCount[replicaIndex];
                     int priority = std::max(std::min(replicaCount - 1, ReplicationPriorityCount - 1), 0);
 
-                    if (UsePullReplication(chunk)) {
+                    // Prefer missing CRP targets. Fall back to push replication to evacuate
+                    // decommissioned replicas only when there are no missing pull targets (YT-30387).
+                    bool hasDecommissionedReplicas = statistics.DecommissionedReplicaCount[replicaIndex] > 0;
+                    bool hasPullTargets = !statistics.MissingReplicas.empty();
+                    if (UsePullReplication(chunk) && (!hasDecommissionedReplicas || hasPullTargets)) {
                         for (auto replica : statistics.MissingReplicas) {
                             auto* node = replica.GetPtr();
                             if (!node->ReportedDataNodeHeartbeat()) {
@@ -1821,9 +1890,10 @@ void TChunkReplicator::RefreshChunk(
                 }
             }
 
-            if (None(statistics.Status & EChunkStatus::Lost) && chunk->IsSealed()) {
+            bool isLost = Any(statistics.Status & EChunkStatus::Lost);
+            if (chunk->IsSealed()) {
                 TChunkPtrWithMediumIndex chunkWithIndex(chunk, mediumIndex);
-                if (Any(statistics.Status & (EChunkStatus::DataMissing | EChunkStatus::ParityMissing))) {
+                if (!isLost && Any(statistics.Status & (EChunkStatus::DataMissing | EChunkStatus::ParityMissing))) {
                     const auto& codecParams = NErasure::GetCodecOrThrow(chunk->GetErasureCodec())->GetParams();
 
                     int missingPartCount = 0;
@@ -1838,9 +1908,13 @@ void TChunkReplicator::RefreshChunk(
                     int priority = std::min(canStillLose, RepairPriorityCount - 2);
                     AddToChunkRepairQueue(chunkWithIndex, priority);
                 } else if (Any(statistics.Status & (EChunkStatus::DataDecommissioned | EChunkStatus::ParityDecommissioned))) {
-                    AddToChunkRepairQueue(chunkWithIndex, ErasureChunkDecommissionPriority);
+                    if (!isLost) {
+                        AddToChunkRepairQueue(chunkWithIndex, ErasureChunkDecommissionPriority);
+                    }
 
-                    if (config->EnableRepairViaReplication) {
+                    if (config->EnableRepairViaReplication &&
+                        (!isLost || config->EnableRepairViaReplicationForLostChunks))
+                    {
                         for (auto replica : chunkReplicas) {
                             auto* locationReplica = replica.As<EStoredReplicaType::ChunkLocation>();
                             if (!locationReplica) {
@@ -1854,6 +1928,13 @@ void TChunkReplicator::RefreshChunk(
                             }
 
                             if (!IsReplicaDecommissioned(location)) {
+                                continue;
+                            }
+
+                            if ((Any(allMediaStatistics.Status & ECrossMediumChunkStatus::Lost) &&
+                                    replica.GetEffectiveMediumIndex() != mediumIndex) ||
+                                statistics.ReplicaCount[replica.GetReplicaIndex()] > 0)
+                            {
                                 continue;
                             }
 
@@ -2050,21 +2131,29 @@ void TChunkReplicator::ScheduleChunkRefresh(TChunk* chunk, std::optional<TDurati
         .With("Enqueued", enqueued);
 }
 
-void TChunkReplicator::ScheduleNodeRefresh(TNode* node)
+void TChunkReplicator::ScheduleLocationRefresh(TChunkLocation* location)
 {
     const auto& chunkManager = Bootstrap_->GetChunkManager();
+    const auto* medium = chunkManager->FindMediumByIndex(
+        location->GetEffectiveMediumIndex());
+    if (!medium) {
+        YT_TLOG_ALERT("Cannot refresh chunk location with unknown medium")
+            .With("LocationUuid", location->GetUuid())
+            .With("MediumIndex", location->GetEffectiveMediumIndex());
+        return;
+    }
 
+    for (auto replica : location->Replicas()) {
+        ScheduleChunkRefresh(replica.GetPtr());
+    }
+
+    ScheduleLocationRefreshSequoia(location);
+}
+
+void TChunkReplicator::ScheduleNodeRefresh(TNode* node)
+{
     for (auto location : node->ChunkLocations()) {
-        const auto* medium = chunkManager->FindMediumByIndex(location->GetEffectiveMediumIndex());
-        if (!medium) {
-            continue;
-        }
-
-        for (auto replica : location->Replicas()) {
-            ScheduleChunkRefresh(replica.GetPtr());
-        }
-
-        ScheduleLocationRefreshSequoia(location.Get());
+        ScheduleLocationRefresh(location);
     }
 }
 
@@ -2408,11 +2497,12 @@ void TChunkReplicator::TryRescheduleChunkRemoval(const TJobPtr& unsucceededJob)
         !unsucceededJob->Error().FindMatching(NChunkClient::EErrorCode::NoSuchChunk))
     {
         const auto& nodeTracker = Bootstrap_->GetNodeTracker();
-        auto* node = nodeTracker->GetNodeByAddress(unsucceededJob->NodeAddress());
-        // If job was aborted due to node unregistration, do not reschedule job.
-        if (!node->ReportedDataNodeHeartbeat()) {
+        auto* node = nodeTracker->FindNodeByAddress(unsucceededJob->NodeAddress());
+        // Do not reschedule the job if the node is dead or unregistered.
+        if (!IsObjectAlive(node) || !node->ReportedDataNodeHeartbeat()) {
             return;
         }
+
         const auto& replica = unsucceededJob->GetChunkIdWithIndexes();
         auto* removalJob = static_cast<TRemovalJob*>(unsucceededJob.Get());
         auto locationUuid = removalJob->ChunkLocationUuid();
@@ -2445,13 +2535,22 @@ void TChunkReplicator::OnProfiling(TSensorBuffer* buffer, TSensorBuffer* detaile
     buffer->AddGauge("/journal_refresh_queue_size", JournalRefreshScanner_->GetQueueSize());
     buffer->AddGauge("/journal_requisition_update_queue_size", JournalRequisitionUpdateScanner_->GetQueueSize());
 
+    const auto& chunkManager = Bootstrap_->GetChunkManager();
     for (int priority = 0; priority < RepairPriorityCount; ++priority) {
         TWithTagGuard tagGuard(buffer, "repair_queue_priority", ToString(priority));
 
         const auto& repairQueues = ChunkRepairQueues(priority);
-        for (int mediumIndex = 0; mediumIndex < std::ssize(repairQueues); ++mediumIndex) {
+        for (const auto& [_, medium] : chunkManager->Media()) {
+            if (!IsObjectAlive(medium)) {
+                continue;
+            }
+
+            auto mediumIndex = medium->GetIndex();
+            auto repairQueueIt = repairQueues.find(mediumIndex);
+            auto repairQueueSize = repairQueueIt == repairQueues.end() ? 0 : repairQueueIt->second.size();
+
             TWithTagGuard mediumIndexTagGuard(buffer, "medium_index", ToString(mediumIndex));
-            buffer->AddGauge("/repair_queue_size", repairQueues[mediumIndex].size());
+            buffer->AddGauge("/repair_queue_size", repairQueueSize);
         }
     }
     buffer->AddGauge("/awaiting_requisition_update_scheduling_chunk_count", ChunksAwaitingRequisitionUpdateScheduling_->GetQueueSize());
@@ -2563,7 +2662,11 @@ void TChunkReplicator::MaybeUpdateChunkRemovalLock(const TJobPtr& job)
     }
 
     const auto& nodeTracker = Bootstrap_->GetNodeTracker();
-    auto* node = nodeTracker->GetNodeByAddress(job->NodeAddress());
+    auto* node = nodeTracker->FindNodeByAddress(job->NodeAddress());
+    if (!IsObjectAlive(node)) {
+        return;
+    }
+
     auto& jobScheduledChunkIds = node->RemovalJobScheduledChunkIds();
     auto& awaitingChunkIds = node->AwaitingHeartbeatChunkIds();
 
@@ -2876,37 +2979,55 @@ TChunkRequisition TChunkReplicator::ComputeChunkRequisition(const TChunk* chunk)
     auto mark = TChunkList::GenerateVisitMark();
 
     // BFS queue.
-    TCompactQueue<TChunkList*, 64> queue;
+    TCompactQueue<TChunkTree*, 64> queue;
 
-    auto enqueue = [&] (TChunkList* chunkList) {
-        if (chunkList->GetVisitMark() != mark) {
+    auto enqueue = [&] (TChunkTree* chunkTree) {
+        if (chunkTree->IsChunkList()) {
+            auto* chunkList = chunkTree->AsChunkList();
+            if (chunkList->GetVisitMark() == mark) {
+                return;
+            }
             chunkList->SetVisitMark(mark);
-            queue.Push(chunkList);
+        }
+        queue.Push(chunkTree);
+    };
+
+    auto enqueueAdjusted = [&] (TChunkTree* chunkTree) {
+        // Skip chunk lists that have a single parent and no trunk owning nodes.
+        while (true) {
+            if (!chunkTree->IsChunkList()) {
+                enqueue(chunkTree);
+                return;
+            }
+            auto* chunkList = chunkTree->AsChunkList();
+
+            if (!chunkList->TrunkOwningNodes().empty()) {
+                enqueue(chunkTree);
+                return;
+            }
+
+            auto parents = chunkList->Parents();
+            auto parentCount = parents.Size();
+            if (parentCount == 0) {
+                return;
+            }
+            if (parentCount > 1) {
+                enqueue(chunkTree);
+                return;
+            }
+            chunkTree = *parents.begin();
         }
     };
 
-    auto enqueueAdjustedParent = [&] (TChunkList* parent) {
-        if (auto* adjustedParent = FollowParentLinks(parent)) {
-            enqueue(adjustedParent);
+    auto enqueueParents = [&] (const auto& parents) {
+        for (auto parent : parents) {
+            enqueueAdjusted(parent);
         }
     };
 
     // Put seeds into the queue.
     for (auto [parent, cardinality] : chunk->Parents()) {
-        switch (parent->GetType()) {
-            case EObjectType::ChunkList:
-                enqueueAdjustedParent(parent->AsChunkList());
-                break;
-
-            case EObjectType::ChunkView:
-                for (auto chunkViewParent : parent->AsChunkView()->Parents()) {
-                    enqueueAdjustedParent(chunkViewParent);
-                }
-                break;
-
-            default:
-                YT_ABORT();
-        }
+        enqueueAdjusted(parent);
     }
 
     const auto isHunkChunk = chunk->GetChunkType() == EChunkType::Hunk;
@@ -2914,31 +3035,46 @@ TChunkRequisition TChunkReplicator::ComputeChunkRequisition(const TChunk* chunk)
 
     // The main BFS loop.
     while (!queue.Empty()) {
-        auto* chunkList = queue.Pop();
-        // Examine owners, if any.
-        for (auto owningNode : chunkList->TrunkOwningNodes()) {
-            found = true;
-            auto isHunkChunkList = owningNode->GetHunkChunkList() == chunkList;
-
-            YT_TLOG_ALERT_IF(isHunkChunk && !isHunkChunkList, "Encountered a hunk chunk in non-hunk chunk list tree")
-                .With("NodeId", owningNode->GetId())
-                .With("ChunkId", chunk->GetId());
-            YT_TLOG_ALERT_IF(isHunkChunkList && !(isHunkChunk || isJournalChunk), "Encountered chunk of a wrong type in hunk chunk list tree")
-                .With("NodeId", owningNode->GetId())
-                .With("ChunkId", chunk->GetId())
-                .With("ChunkType", chunk->GetChunkType());
-
-            if (auto* account = owningNode->Account().Get()) {
-                const auto& replication = isHunkChunkList &&
-                    GetDynamicConfig()->UseHunkSpecificMediaForRequisitionUpdates
-                    ? owningNode->EffectiveHunkReplication()
-                    : owningNode->Replication();
-                requisition.AggregateWith(replication, account, true);
+        auto* chunkTree = queue.Pop();
+        switch (chunkTree->GetType()) {
+            case EObjectType::ChunkView: {
+                enqueueParents(chunkTree->AsChunkView()->Parents());
+                break;
             }
-        }
-        // Proceed to parents.
-        for (auto parent : chunkList->Parents()) {
-            enqueueAdjustedParent(parent);
+
+            case EObjectType::ChunkList: {
+                auto* chunkList = chunkTree->AsChunkList();
+                // Examine owners, if any.
+                for (auto owningNode : chunkList->TrunkOwningNodes()) {
+                    found = true;
+                    auto isHunkChunkList = owningNode->GetHunkChunkList() == chunkList;
+
+                    YT_TLOG_ALERT_IF(isHunkChunk && !isHunkChunkList, "Encountered a hunk chunk in non-hunk chunk list tree")
+                        .With("NodeId", owningNode->GetId())
+                        .With("ChunkId", chunk->GetId());
+                    YT_TLOG_ALERT_IF(isHunkChunkList && !(isHunkChunk || isJournalChunk), "Encountered chunk of a wrong type in hunk chunk list tree")
+                        .With("NodeId", owningNode->GetId())
+                        .With("ChunkId", chunk->GetId())
+                        .With("ChunkType", chunk->GetChunkType());
+
+                    if (auto* account = owningNode->Account().Get()) {
+                        const auto& replication = isHunkChunkList &&
+                            GetDynamicConfig()->UseHunkSpecificMediaForRequisitionUpdates
+                            ? owningNode->EffectiveHunkReplication()
+                            : owningNode->Replication();
+                        requisition.AggregateWith(replication, account, /*committed*/ true);
+                    }
+                }
+                // Proceed to parents.
+                enqueueParents(chunkList->Parents());
+                break;
+            }
+
+            default:
+                YT_TLOG_ALERT("Found unexpected chunk ancestor type while computing chunk requisition")
+                    .With("ChunkId", chunk->GetId())
+                    .With("ChunkTreeId", chunkTree->GetId())
+                    .With("ChunkTreeType", chunkTree->GetType());
         }
     }
 
@@ -3048,22 +3184,6 @@ void TChunkReplicator::OnFinishedRequisitionTraverseFlush()
     }
 }
 
-TChunkList* TChunkReplicator::FollowParentLinks(TChunkList* chunkList)
-{
-    while (chunkList->TrunkOwningNodes().Empty()) {
-        const auto& parents = chunkList->Parents();
-        auto parentCount = parents.Size();
-        if (parentCount == 0) {
-            return nullptr;
-        }
-        if (parentCount > 1) {
-            break;
-        }
-        chunkList = *parents.begin();
-    }
-    return chunkList;
-}
-
 void TChunkReplicator::AddToChunkRepairQueue(TChunkPtrWithMediumIndex chunkWithIndex, int priority)
 {
     auto* chunk = chunkWithIndex.GetPtr();
@@ -3084,7 +3204,7 @@ void TChunkReplicator::RemoveFromChunkRepairQueues(TChunk* chunk)
     // before the subsequent refresh. Which means that the requisition and
     // replication/repair/etc. queues may be inconsistent. Do not rely on the
     // requisition when dealing with replicator queues!
-    auto queueIterators = chunk->SelectRepairQueueIteratorMap();
+    auto queueIterators = chunk->GetRepairQueueIterators();
     for (auto [encodedKey, repairIt] : queueIterators) {
         auto [mediumIndex, priority] = DecodeRepairQueueKey(encodedKey);
 
@@ -3103,7 +3223,7 @@ void TChunkReplicator::TouchChunkInRepairQueues(TChunk* chunk)
 
     // NB: See RemoveFromChunkRepairQueues for the comment on why the chunk's
     // requisition should not be used here.
-    for (auto [encodedKey, repairIt] : chunk->SelectRepairQueueIteratorMap()) {
+    for (auto [encodedKey, repairIt] : chunk->GetRepairQueueIterators()) {
         auto [mediumIndex, priority] = DecodeRepairQueueKey(encodedKey);
 
         auto& repairQueue = ChunkRepairQueue(mediumIndex, priority);
@@ -3162,7 +3282,7 @@ TChunkRepairQueue& TChunkReplicator::ChunkRepairQueue(int mediumIndex, int prior
     return ChunkRepairQueues_[priority][mediumIndex];
 }
 
-std::array<TChunkRepairQueue, MaxMediumCount>& TChunkReplicator::ChunkRepairQueues(int priority)
+TMediumMap<TChunkRepairQueue>& TChunkReplicator::ChunkRepairQueues(int priority)
 {
     return ChunkRepairQueues_[priority];
 }
@@ -3205,7 +3325,7 @@ void TChunkReplicator::OnDynamicConfigChanged(const TDynamicClusterConfigPtr& ol
     }
 
     if (newConfig->TemporarilyUnavailableExtraFailureDomainTolerance !=
-            oldConfig->ChunkManager->TemporarilyUnavailableExtraFailureDomainTolerance)
+        oldConfig->ChunkManager->TemporarilyUnavailableExtraFailureDomainTolerance)
     {
         ScheduleGlobalChunkRefresh();
     }

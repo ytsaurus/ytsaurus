@@ -310,7 +310,9 @@
 | --- | --- |
 | `ctx.createMessageBuilder(streamId)` | Создать `MessageBuilder` для указанного output-стрима |
 | `ctx.getComputationParameters()` | Получить параметры компьютейшена из спеки |
-| `ctx.getEpochInputEventWatermark()` | Получить текущий [вотермарк](../../../flow/concepts/glossary.md#timestamps-and-watermarks) [эпохи](../../../flow/concepts/glossary.md#epoch) |
+| `ctx.getEpochInputEventWatermark()` | Получить минимальный [вотермарк](../../../flow/concepts/glossary.md#timestamps-and-watermarks) [эпохи](../../../flow/concepts/glossary.md#epoch) по входным стримам; `Long.MAX_VALUE` для компьютейшена без входных стримов |
+| `ctx.getEpochEventWatermark(streamId)` | Получить [вотермарк](../../../flow/concepts/glossary.md#timestamps-and-watermarks) конкретного стрима в эпохе (`null`, если у стрима его нет) |
+| `ctx.getEpochSystemWatermark(streamId)` | Получить [системный вотермарк](../../../flow/concepts/watermarks.md#systemwatermark) конкретного стрима в эпохе (`null`, если у стрима его нет) |
 | `ctx.getProtoStateAccessor(name, message, Class)` | Получить стейт в виде protobuf-объекта, привязанный к [ключу](../../../flow/concepts/glossary.md#key) сообщения |
 | `ctx.getYsonStateAccessor(name, message, Class)` | Получить YSON-стейт, привязанный к [ключу](../../../flow/concepts/glossary.md#key) сообщения |
 | `ctx.getStateAccessor(name, message, Class, ser, deser)` | Получить стейт с пользовательской сериализацией/десериализацией |
@@ -345,7 +347,7 @@ output.addMessage(
                 .build());
 ```
 
-Options по умолчанию используют порядковый номер сообщения. Хеш payload и пользовательский суффикс поддерживаются только Swift-компьютейшенами.
+Когда выбирать суффикс и какие ограничения у него есть, описано в разделе [Требование детерминированности](../../../flow/concepts/swift.md#determinism).
 
 ## Spring Boot
 
@@ -422,12 +424,15 @@ Options по умолчанию используют порядковый ном
     "parameters" = {
         "main_class" = "tech.ytsaurus.flow.examples.waitclickjoin.PipelineMain";
         "timeout" = "10s";
+        "process_batch_timeout" = "10m";
         "jdk_bin_path" = "/app/ytflow/jdk/bin/java";
         "classpath" = "/app/ytflow/lib/*";
     };
     "dependencies" = {};
 };
 ```
+
+Задайте `parameters.process_batch_timeout`, чтобы настроить [таймаут батча](../../../flow/concepts/companion.md#timeouts) независимо от таймаута служебных запросов `parameters.timeout`.
 
 Параметр `resource_class_name` указывает на класс ресурса, который будет осуществлять запуск компаньона.
 В случае компаньона на Java или Kotlin `resource_class_name` всегда должен быть `NYT::NFlow::NCompanion::TJavaCompanionManager` (поддерживает оба языка через JVM).

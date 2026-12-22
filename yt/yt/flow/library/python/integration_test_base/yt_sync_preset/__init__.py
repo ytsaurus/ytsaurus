@@ -14,10 +14,12 @@ def run_yt_sync(
     output_queue_tablet_count=1,
     output_queues=None,
     producer_names=None,
+    extra_consumers=None,
+    pipeline_name="pipeline",
 ):
     """Run yt_sync that bootstraps Cypress nodes for a flow integration test.
 
-    Always creates a single pipeline named ``pipeline``.
+    Creates a single pipeline named ``pipeline_name`` (``pipeline`` by default).
 
     If ``add_input_queue_and_consumer`` is set, additionally creates a queue
     named ``input_queue`` and a consumer named ``consumer`` attached to it.
@@ -26,10 +28,11 @@ def run_yt_sync(
     queue named ``output_queue`` via ``add_output_queue``, or as arbitrarily
     named ones via ``output_queues``: a list of dicts, each ``{"name": str,
     "schema": list, "tablet_count": int}`` (``tablet_count`` defaults to 1).
-    Queue producers are requested by name via ``producer_names``.
+    Queue producers are requested by name via ``producer_names``. Extra consumers are requested via
+    ``extra_consumers``: a dict from a consumer name to the names of the queues it is attached to.
     """
     pipelines = {
-        "pipeline": {
+        pipeline_name: {
             "default": {
                 "$merge_presets": ["builtin:pipeline_preset"],
                 "monitoring_project": "",
@@ -74,6 +77,13 @@ def run_yt_sync(
             "default": {
                 "$merge_presets": ["builtin:consumer_preset"],
                 "in_stage_queues": {"input_queue": {"vital": True}},
+            },
+        }
+    for name, queue_names in (extra_consumers or {}).items():
+        consumers[name] = {
+            "default": {
+                "$merge_presets": ["builtin:consumer_preset"],
+                "in_stage_queues": {queue_name: {"vital": True} for queue_name in queue_names},
             },
         }
 

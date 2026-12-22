@@ -1,7 +1,8 @@
 #include "index.h"
 
-#include <Storages/SelectQueryInfo.h>
 #include <Storages/MergeTree/MergeTreeIOSettings.h>
+
+#include <Storages/SelectQueryInfo.h>
 
 #include <Interpreters/ExpressionActions.h>
 

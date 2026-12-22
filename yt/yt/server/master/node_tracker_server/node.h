@@ -27,6 +27,8 @@
 
 #include <yt/yt/library/profiling/sensor.h>
 
+#include <yt/yt/core/phoenix/yson_decl.h>
+
 #include <library/cpp/yt/compact_containers/compact_vector.h>
 
 #include <library/cpp/yt/memory/ref_tracked.h>
@@ -92,10 +94,14 @@ struct TCellSlot
     //! Sum of `PreloadFailedStoreCount` over all tablets in slot.
     int PreloadFailedStoreCount = 0;
 
-    void Persist(const NCellMaster::TPersistenceContext& context);
-
     // Used in cell balancer to check peer state.
     bool IsWarmedUp() const;
+
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    PHOENIX_DECLARE_TYPE(TCellSlot, 0xd95e796a);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TCellSlot);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -143,8 +149,11 @@ public:
         ECellAggregatedStateReliability CellReliability = ECellAggregatedStateReliability::StaticallyKnown;
 
         bool IsReliable() const;
-        void Persist(const NCellMaster::TPersistenceContext& context);
+
+        PHOENIX_DECLARE_TYPE(TCellNodeDescriptor, 0xe506c2ed);
+        PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TCellNodeDescriptor);
     };
+
     using TMulticellDescriptors = THashMap<NObjectClient::TCellTag, TCellNodeDescriptor>;
     DEFINE_BYREF_RO_PROPERTY(TMulticellDescriptors, MulticellDescriptors);
 
@@ -375,9 +384,6 @@ public:
     std::string GetCapitalizedObjectName() const override;
     NYPath::TYPath GetObjectPath() const override;
 
-    void Save(NCellMaster::TSaveContext& context) const;
-    void Load(NCellMaster::TLoadContext& context);
-
     // Chunk Manager stuff.
     TChunkPtrWithReplicaInfo PickRandomReplica(int mediumIndex);
     void ClearReplicas();
@@ -404,6 +410,8 @@ public:
     // Returns true iff the node has at least one location belonging to the
     // specified medium.
     bool HasMedium(int mediumIndex) const;
+    //! Returns indexes of all media present on this node.
+    TMediumSet GetMediumSet() const;
 
     int GetHintedSessionCount(int mediumIndex, int chunkHostMasterCellCount) const;
 
@@ -456,6 +464,8 @@ public:
     i64 ComputeTotalChunkRemovalQueuesSize() const;
     i64 ComputeTotalDestroyedReplicaCount() const;
 
+    bool CheckDataNodeIsAliveAndUnchanged(NHydra::TRevision revision) const;
+
 private:
     NNodeTrackerClient::TNodeAddressMap NodeAddresses_;
     std::string DefaultAddress_;
@@ -506,6 +516,13 @@ private:
     // Sets the local state by dereferencing local descriptor pointer.
     // Should be used only from TNodeTracker.
     void SetLocalState(ENodeState state);
+
+    // NB: Disambiguates aliases inherited from TObject and TMaintenanceTarget.
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    PHOENIX_DECLARE_TYPE(TNode, 0x21db3cd6);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TNode);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TNode)

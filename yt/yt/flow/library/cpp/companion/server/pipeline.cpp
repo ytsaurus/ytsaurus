@@ -37,6 +37,7 @@ NCompanion::TCompanionInfoPtr TPipeline::BuildCompanionInfo() const
 {
     auto info = New<NCompanion::TCompanionInfo>();
     info->ProcessId = GetPID();
+    info->SupportsThrottlerCallbacks = true;
     for (const auto& [computationId, type] : Computations_) {
         auto computationInfo = New<NCompanion::TCompanionComputationInfo>();
         computationInfo->ComputationId = computationId;

@@ -92,10 +92,10 @@
 
 #include <yt/yt/library/coredumper/public.h>
 
+#include <yt/yt/library/profiling/solomon/exporter.h>
+
 #include <yt/yt/library/program/build_attributes.h>
 #include <yt/yt/library/program/helpers.h>
-
-#include <yt/yt/library/profiling/solomon/exporter.h>
 
 #include <yt/yt/library/monitoring/http_integration.h>
 #include <yt/yt/library/monitoring/monitoring_manager.h>
@@ -714,6 +714,8 @@ private:
     IReconfigurableThroughputThrottlerPtr LegacyRawTotalInThrottler_;
     IThroughputThrottlerPtr LegacyTotalInThrottler_;
 
+    TActionQueuePtr FairThrottlerQueue_;
+
     IFairThrottlerPtr InThrottler_;
     IThroughputThrottlerPtr DefaultInThrottler_;
     THashSet<std::string> EnabledInThrottlers_;
@@ -772,13 +774,13 @@ private:
     TError UnrecognizedOptionsAlert_;
 
     TObjectServiceCachePtr ObjectServiceCache_;
-    YT_DECLARE_SPIN_LOCK(NThreading::TReaderWriterSpinLock, CachingObjectServicesLock_);
+    YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, CachingObjectServicesLock_);
     THashMap<TCellTag, ICachingObjectServicePtr> CachingObjectServices_;
     THashMap<TCellTag, IServicePtr> ProxyingChunkServices_;
 
     NApi::NNative::TMasterConnectionConfigPtr PrimaryMaster_;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TReaderWriterSpinLock, SecondaryMasterConnectionLock_);
+    YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, SecondaryMasterConnectionLock_);
     TSecondaryMasterConnectionConfigs SecondaryMasterConnectionConfigs_;
 
     IIOTrackerPtr IOTracker_;
@@ -874,18 +876,23 @@ private:
             "StorageLight");
 
         if (Config_->EnableFairThrottler) {
+            FairThrottlerQueue_ = New<TActionQueue>("FairThrottler");
+            const auto& fairThrottlerInvoker = FairThrottlerQueue_->GetInvoker();
+
             Config_->InThrottler->TotalLimit = GetNetworkThrottlerLimit(nullptr, {});
             InThrottler_ = CreateFairThrottler(
                 Config_->InThrottler,
                 ClusterNodeLogger().WithTag("Direction", "In"),
-                ClusterNodeProfiler().WithPrefix("/in_throttler"));
+                ClusterNodeProfiler().WithPrefix("/in_throttler"),
+                fairThrottlerInvoker);
             DefaultInThrottler_ = CreateInThrottler("default");
 
             Config_->OutThrottler->TotalLimit = GetNetworkThrottlerLimit(nullptr, {});
             OutThrottler_ = CreateFairThrottler(
                 Config_->OutThrottler,
                 ClusterNodeLogger().WithTag("Direction", "Out"),
-                ClusterNodeProfiler().WithPrefix("/out_throttler"));
+                ClusterNodeProfiler().WithPrefix("/out_throttler"),
+                fairThrottlerInvoker);
             DefaultOutThrottler_ = CreateOutThrottler("default");
         } else {
             auto getThrottlerConfig = [&] (EDataNodeThrottlerKind kind) {
@@ -914,8 +921,8 @@ private:
         try {
             HugePageManager_ = CreateHugePageManager(
                 Config_->HugePageManager,
-                ClusterNodeProfiler().WithPrefix("/huge_page_manager"),
-                NodeMemoryUsageTracker_->WithCategory(EMemoryCategory::HugePage));
+                NodeMemoryUsageTracker_->WithCategory(EMemoryCategory::HugePage),
+                ClusterNodeProfiler().WithPrefix("/huge_page_manager"));
         } catch (const std::exception& ex) {
             YT_TLOG_WARNING("Failed to initialize huge page manager")
                 .With(ex);
@@ -1081,7 +1088,8 @@ private:
             portoExecutor->SubscribeFailed(BIND([this, this_ = MakeStrong(this)] (const TError& error) {
                 YT_TLOG_ERROR("Porto executor failed")
                     .With(error);
-                ExecNodeBootstrap_->GetSlotManager()->OnPortoExecutorFailed(error);
+                ExecNodeBootstrap_->GetSlotManager()->OnJobEnvironmentExecutorFailed(
+                    TError(NExecNode::EErrorCode::PortoExecutorFailure, "Porto executor failed").With(error));
             }));
 
             auto useDaemonSubcontainer = topLevelPortoConfig
@@ -1316,7 +1324,7 @@ private:
 
 #ifdef __linux__
         if (ContainerDevicesChecker_) {
-            ContainerDevicesChecker_->SubscribeCheck(BIND_NO_PROPAGATE(&TSlotManager::OnContainerDevicesCheckFinished, ExecNodeBootstrap_->GetSlotManager())
+            ContainerDevicesChecker_->SubscribeCheck(BIND_NO_PROPAGATE(&TBootstrap::OnContainerDevicesCheckFinished, MakeStrong(this))
                 .Via(GetControlInvoker()));
             ContainerDevicesChecker_->Start();
         }
@@ -1398,8 +1406,11 @@ private:
         std::optional<i64> netRxLimit)
     {
         {
-            auto throttlerConfig = New<TFairThrottlerConfig>();
+            auto throttlerConfig = CloneYsonStruct(Config_->InThrottler);
             throttlerConfig->TotalLimit = GetNetworkThrottlerLimit(newConfig, netRxLimit);
+            if (!newConfig->EnableNetworkThrottlerIpc) {
+                throttlerConfig->IpcPath.reset();
+            }
 
             THashMap<std::string, TFairThrottlerBucketConfigPtr> inBucketsConfig;
             for (const auto& bucket : EnabledInThrottlers_) {
@@ -1411,8 +1422,11 @@ private:
             InThrottler_->Reconfigure(throttlerConfig, inBucketsConfig);
         }
         {
-            auto throttlerConfig = New<TFairThrottlerConfig>();
+            auto throttlerConfig = CloneYsonStruct(Config_->OutThrottler);
             throttlerConfig->TotalLimit = GetNetworkThrottlerLimit(newConfig, netTxLimit);
+            if (!newConfig->EnableNetworkThrottlerIpc) {
+                throttlerConfig->IpcPath.reset();
+            }
             THashMap<std::string, TFairThrottlerBucketConfigPtr> outBucketsConfig;
             for (const auto& bucket : EnabledOutThrottlers_) {
                 outBucketsConfig[bucket] = Config_->OutThrottlers[bucket];
@@ -1445,6 +1459,33 @@ private:
 
         ClientBlockCache_->Reconfigure(blockCacheConfig);
         VersionedChunkMetaManager_->Reconfigure(versionedChunkMetaConfig);
+    }
+
+    void OnContainerDevicesCheckFinished(const TError& error)
+    {
+        auto config = DynamicConfigManager_->GetConfig()->ExecNode->SlotManager;
+
+        TError result;
+        if (config->EnableContainerDeviceChecker && !error.IsOK()) {
+            auto message = ToString(error);
+
+            if (error.FindMatching(NContainers::EErrorCode::FailedToStartContainer) &&
+                message.Contains("Operation not permitted: mknod"))
+            {
+                if (!IsDataNode() && !IsTabletNode() && config->RestartContainerAfterFailedDeviceCheck) {
+                    if (auto restartManager = GetRestartManager()) {
+                        YT_TLOG_ERROR("Request restart after test volume creation failed")
+                            .With(error);
+                        restartManager->RequestRestart();
+                    }
+                }
+
+                result = TError("Test container could not be created, snapshot container needs to be restarted")
+                    .With(error);
+            }
+        }
+
+        ExecNodeBootstrap_->GetSlotManager()->OnContainerDevicesCheckFinished(result);
     }
 
     void OnBundleDynamicConfigChanged(
@@ -1581,6 +1622,9 @@ private:
         }
 
         Connection_->GetMasterCellDirectorySynchronizer()->ApplyDynamicConfigOverride(newConfig->MasterCellDirectorySynchronizer);
+
+        ConnectionThreadPool_->SetThreadCount(newConfig->ConnectionThreadPoolSize.value_or(
+            Config_->ClusterConnection->Dynamic->ThreadPoolSize));
     }
 
     void PopulateAlerts(std::vector<TError>* alerts)

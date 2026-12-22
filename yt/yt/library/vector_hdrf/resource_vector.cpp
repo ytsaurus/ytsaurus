@@ -2,6 +2,8 @@
 
 #include <yt/yt/core/ytree/fluent.h>
 
+#include <algorithm>
+
 namespace NYT::NVectorHdrf {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -32,6 +34,15 @@ TResourceVector TResourceVector::FromJobResources(
     ITERATE_JOB_RESOURCES(XX)
     #undef XX
     return resultVector;
+}
+
+TResourceVector TResourceVector::ComputeAdaptiveEpsilon(const TJobResources& totalLimits)
+{
+    return Apply(
+        FromJobResources(TJobResources::Quantum(), totalLimits),
+        [] (double quantumShare) {
+            return quantumShare == 0.0 ? 0.0 : std::max(NVectorHdrf::Epsilon, quantumShare * 1e-3);
+        });
 }
 
 void Serialize(const TResourceVector& resourceVector, IYsonConsumer* consumer)

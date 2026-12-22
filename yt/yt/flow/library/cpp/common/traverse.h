@@ -32,6 +32,8 @@ struct TInflightMetrics
     std::optional<i64> ReadyByteSize;
     std::optional<double> OfferedCountPerSec;
     std::optional<double> OfferedBytesPerSec;
+    //! Estimated maximum read rate in rows per second, when the stream has a read limit.
+    std::optional<double> ReadRateLimit;
     std::optional<double> ProcessedCountPerSec;
     std::optional<double> ProcessedBytesPerSec;
 
@@ -41,6 +43,8 @@ struct TInflightMetrics
 };
 
 DEFINE_REFCOUNTED_TYPE(TInflightMetrics);
+
+TInflightMetricsPtr MakeCompletedInflightMetrics();
 
 void InPlaceMergeInflightMetrics(
     const TInflightMetricsPtr& current,
@@ -61,6 +65,15 @@ struct TStreamTraverseData
 
     // Approximate. Information about current inflight. So even with State == Active, InflightMetrics->Count could be equal 0.
     TInflightMetricsPtr InflightMetrics;
+
+    //! Minimum trigger timestamp over unprocessed timers of a timer stream.
+    std::optional<TSystemTimestamp> MinTriggerTimestamp;
+
+    //! Earliest instant at which some unprocessed message of the stream became ready for processing.
+    //! Resolved by the controller; unset with #ReadyWatermarkUnknown when it cannot be resolved,
+    //! unset without it when it was never resolved (#SystemWatermark applies then).
+    std::optional<TSystemTimestamp> ReadyWatermark;
+    bool ReadyWatermarkUnknown{};
 
     REGISTER_YSON_STRUCT(TStreamTraverseData);
 
@@ -112,7 +125,14 @@ constexpr auto LineageRetentionTime = TDuration::Minutes(50);
 
 TStreamTraverseDataPtr MakeCompletedStreamTraverseData(
     i64 epoch,
-    TSystemTimestamp timestamp);
+    TSystemTimestamp systemWatermark,
+    TSystemTimestamp eventWatermark);
+
+void InPlaceMergeStreamTraverseData(
+    const TStreamTraverseDataPtr& current,
+    const TStreamTraverseDataPtr& other,
+    EInflightMerge inflightMerge,
+    bool allowPartial);
 
 TStreamTraverseDataPtr MergeStreamTraverseData(
     const std::vector<TStreamTraverseDataPtr>& streams,
@@ -137,6 +157,7 @@ struct TInflightStreamTraverseData
 
     std::optional<TSystemTimestamp> MinSystemTimestamp;
     std::optional<TSystemTimestamp> MinEventTimestamp;
+    std::optional<TSystemTimestamp> MinTriggerTimestamp;
 
     // Approximate inflight metrics
     TInflightMetricsPtr InflightMetrics;
@@ -155,7 +176,8 @@ TStreamTraverseDataPtr ApplyInflightTraverseData(
     const TInflightStreamTraverseDataPtr& inflight);
 
 TInflightStreamTraverseDataPtr MergeInflightTraverseData(
-    const std::vector<TInflightStreamTraverseDataPtr>& inflights);
+    const std::vector<TInflightStreamTraverseDataPtr>& inflights,
+    bool allowPartial = false);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -224,11 +246,6 @@ void ValidateComputationInflights(
     const THashMap<TStreamId, TInflightStreamTraverseDataPtr>& inflights,
     const TComputationSpecPtr& spec);
 
-void ValidateFromPartitionTraverseData(
-    const TFromPartitionTraverseDataPtr& traverseData,
-    const TComputationSpecPtr& /*spec*/,
-    const TExtendedComputationSpecPtr& extendedSpec);
-
 void ValidateToPartitionTraverseData(
     const TToPartitionTraverseDataPtr& traverseData,
     const TComputationSpecPtr& spec,
@@ -255,6 +272,22 @@ struct TPipelineTraverseData
 };
 
 DEFINE_REFCOUNTED_TYPE(TPipelineTraverseData);
+
+////////////////////////////////////////////////////////////////////////////////
+
+std::optional<TSystemTimestamp> GetSourceIdleTimestamp(
+    TSystemTimestamp reportTime,
+    std::optional<TDuration> idleDuration,
+    std::optional<TSystemTimestamp> lastIdleTimestamp,
+    const TWatermarkGeneratorSpecPtr& generator,
+    bool relaxed = false);
+
+std::optional<TSystemTimestamp> GetPartitionLastIdleTimestamp(
+    const TNodeTraverseDataPtr& traverseData,
+    const TComputationSpecPtr& spec,
+    const TStreamId& sourceStreamId,
+    // Return true even if emptiness is not stable.
+    bool relaxed = false);
 
 ////////////////////////////////////////////////////////////////////////////////
 

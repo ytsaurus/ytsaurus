@@ -37,12 +37,13 @@ PEERDIR(
     yql/essentials/sql/pg
     yql/essentials/utils/log
     yql/essentials/core/file_storage/proto
+    yql/essentials/core/file_storage/impl
 )
 
 RESOURCE(
     yt/yql/providers/yt/fmr/cfg/local/fs.conf fs.conf
 )
 
-YQL_LAST_ABI_VERSION()
+YQL_CURRENT_ABI_VERSION()
 
 END()

@@ -6,6 +6,7 @@
 #include <yt/yt/ytlib/chunk_client/public.h>
 
 #include <Interpreters/Context.h>
+
 #include <base/types.h>
 
 namespace NYT::NClickHouseServer {
@@ -25,7 +26,7 @@ private:
     const IInvokerPtr Invoker_;
     const DB::ReadTaskCallback NextTaskCallback_;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, BufferLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, BufferLock_);
     std::vector<std::queue<TFuture<TSecondaryQueryReadDescriptors>>> Buffer_;
     int OperandCount_;
 
@@ -42,9 +43,8 @@ class TSecondaryQueryReadTaskIterator final
 {
 public:
     TSecondaryQueryReadTaskIterator(
-        int operandCount,
         const TRange<TSubquery>& subqueries,
-        const THashMap<NChunkClient::TChunkId, NChunkClient::TRefCountedMiscExtPtr>& miscExtMap);
+        const TQueryInput& queryInput);
 
     std::string NextTask();
 

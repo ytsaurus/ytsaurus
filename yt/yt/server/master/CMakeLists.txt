@@ -147,6 +147,7 @@ target_sources(yt-server-master PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/chaos_server/chaos_cell_proxy.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/chaos_server/chaos_cell_type_handler.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/chaos_server/chaos_cell.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/master/chaos_server/chaos_manager_cell_directory_synchronizer.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/chaos_server/chaos_manager.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/chaos_server/chaos_replicated_table_node_proxy.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/chaos_server/chaos_replicated_table_node_type_handler.cpp
@@ -170,6 +171,7 @@ target_sources(yt-server-master PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/chunk_server/chunk_owner_node_proxy.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/chunk_server/chunk_owner_type_handler.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/chunk_server/chunk_placement.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/master/chunk_server/chunk_prolongator.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/chunk_server/chunk_proxy.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/chunk_server/chunk_reincarnator.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/chunk_server/chunk_replacer.cpp
@@ -222,6 +224,7 @@ target_sources(yt-server-master PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/chunk_server/sequoia_chunk_refresher.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/chunk_server/sequoia_replicas_modifier.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/chunk_server/stored_chunk_replica.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/master/chunk_server/used_medium_index_set.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/cypress_server/access_control_object_namespace_type_handler.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/cypress_server/access_control_object_namespace.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/master/cypress_server/access_control_object_proxy.cpp

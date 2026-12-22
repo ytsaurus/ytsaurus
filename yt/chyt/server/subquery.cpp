@@ -1,5 +1,6 @@
 #include "subquery.h"
 
+#include "chunk_spec_cache.h"
 #include "config.h"
 #include "helpers.h"
 #include "host.h"
@@ -11,8 +12,6 @@
 #include "subquery_spec.h"
 #include "table.h"
 #include "virtual_column.h"
-
-#include <cmath>
 
 #include <yt/yt/server/lib/chunk_pools/helpers.h>
 #include <yt/yt/server/lib/chunk_pools/unordered_chunk_pool.h>
@@ -83,7 +82,10 @@
 #include <DataTypes/DataTypeNullable.h>
 
 #include <Storages/MergeTree/KeyCondition.h>
+
 #include <Storages/VirtualColumnsDescription.h>
+
+#include <cmath>
 
 namespace NYT::NClickHouseServer {
 
@@ -228,6 +230,9 @@ private:
 
     TMasterChunkSpecFetcherPtr MasterChunkSpecFetcher_;
     TTabletChunkSpecFetcherPtr TabletChunkSpecFetcher_;
+    TChunkSpecCachePtr ChunkSpecCache_;
+    std::vector<int> CachedTableIndices_;
+    std::vector<TChunkSpecCache::TRequest> CacheRequests_;
 
     TLogger Logger;
 
@@ -283,6 +288,13 @@ private:
     //! Fetch input tables. Result goes to ResultStripeList_.
     void DoFetch()
     {
+        if (QueryContext_->SessionSettings->DynamicTable->EnableDynamicStoreRead) {
+            for (const auto& table : InputTables_) {
+                table->CheckDynamicStoreRead()
+                    .ThrowOnError();
+            }
+        }
+
         DoFetchTablesAndStatistics();
 
         i64 totalFilteredRowCount = 0;
@@ -329,14 +341,11 @@ private:
             .With("StripeListStatistics", stripeListStatistics)
             .With("TotalFilteredRowCount", totalFilteredRowCount);
 
-        if (totalFilteredRowCount > 0) {
-            IndexStats_.push_back(CreateKeyConditionIndexStat(
-                stripeListStatistics.RowCount,
-                stripeListStatistics.DataWeight,
-                totalFilteredRowCount,
-                totalFilteredDataWeight
-            ));
-        }
+        IndexStats_.push_back(CreateKeyConditionIndexStat(
+            stripeListStatistics.RowCount,
+            stripeListStatistics.DataWeight,
+            totalFilteredRowCount,
+            totalFilteredDataWeight));
     }
 
     //! Create set index for present virtual columns.
@@ -690,10 +699,27 @@ private:
             std::move(options),
             Invoker_,
             Logger);
+
+        // GetChunkSpecCache() returns nullptr whenever TSubqueryConfig::ChunkSpecCache is unset.
+        ChunkSpecCache_ = QueryContext_->Host->GetChunkSpecCache();
     }
 
     void AddTableForFetching(const TTablePtr& table, int tableIndex)
     {
+        if (ChunkSpecCache_ && IsChunkSpecCacheEligible(table)) {
+            CachedTableIndices_.push_back(tableIndex);
+            CacheRequests_.push_back(TChunkSpecCache::TRequest{
+                .ObjectId = table->ObjectId,
+                .ExternalCellTag = table->ExternalCellTag,
+                .ChunkCount = table->ChunkCount,
+                .MinContentRevision = table->ContentRevision,
+                .MinChunkMergerRevision = table->ChunkMergerRevision,
+            });
+            return;
+        }
+
+        auto ranges = table->Path.GetNewRanges(table->Comparator, table->Schema->GetKeyColumnTypes());
+
         // TODO(achulkov2): Support ordered tables in tablet chunk spec fetcher?
         if (table->IsSortedDynamic() && QueryContext_->SessionSettings->DynamicTable->FetchFromTablets &&
             QueryContext_->SessionSettings->Execution->TableReadLockMode == ETableReadLockMode::None &&
@@ -703,7 +729,7 @@ private:
                 FromObjectId(table->ObjectId),
                 table->ChunkCount,
                 tableIndex,
-                table->Path.GetNewRanges(table->Comparator));
+                ranges);
         } else {
             MasterChunkSpecFetcher_->Add(
                 table->ObjectId,
@@ -711,8 +737,15 @@ private:
                 // XXX(achulkov2, babenko): YT-11825
                 table->IsOrderedDynamic() ? -1 : table->ChunkCount,
                 tableIndex,
-                table->Path.GetNewRanges(table->Comparator));
+                ranges);
         }
+    }
+
+    bool IsChunkSpecCacheEligible(const TTablePtr& table) const
+    {
+        return !table->Dynamic
+            && !table->ExternalTransactionId
+            && !table->Path.HasNontrivialRanges();
     }
 
     void FetchTableReadSpecs()
@@ -767,23 +800,45 @@ private:
                 if (OperandCount_ == 1 && !table->Path.HasNontrivialRanges() && !KeyReadRanges_.empty()) {
                     table->Path.SetRanges(KeyReadRanges_);
                 }
+
                 AddTableForFetching(table, tableIndex);
             }
         }
 
-        if (auto breakpointFilename = QueryContext_->SessionSettings->Testing->ChunkSpecFetcherBreakpoint) {
-            HandleBreakpoint(*breakpointFilename, Client_);
-            YT_TLOG_DEBUG("Chunk spec fetcher handled breakpoint")
-                .With("Breakpoint", *breakpointFilename);
+
+        std::vector<TErrorOr<std::vector<NChunkClient::NProto::TChunkSpec>>> cacheResults;
+        TDuration chunkSpecsFetchTime;
+
+        {
+            NProfiling::TWallTimer chunkSpecsFetchTimer;
+
+            auto cacheFuture = CachedTableIndices_.empty()
+                ? MakeFuture(std::vector<TErrorOr<std::vector<NChunkClient::NProto::TChunkSpec>>>())
+                : ChunkSpecCache_->GetChunkSpecs(
+                    std::move(CacheRequests_),
+                    Client_,
+                    *QueryContext_->SessionSettings->FetchChunksReadOptions);
+
+            if (auto breakpointFilename = QueryContext_->SessionSettings->Testing->ChunkSpecFetcherBreakpoint) {
+                HandleBreakpoint(*breakpointFilename, Client_);
+                YT_TLOG_DEBUG("Chunk spec fetcher handled breakpoint")
+                    .With("Breakpoint", *breakpointFilename);
+            }
+
+            std::vector<TFuture<void>> asyncResults = {
+                MasterChunkSpecFetcher_->Fetch(),
+                TabletChunkSpecFetcher_->Fetch(),
+                cacheFuture.AsVoid(),
+            };
+
+            WaitFor(AllSucceeded(asyncResults))
+                .ThrowOnError();
+
+            cacheResults = cacheFuture.GetOrCrash().ValueOrThrow();
+
+            chunkSpecsFetchTime = chunkSpecsFetchTimer.GetElapsedTime();
+            QueryContext_->Host->GetChunkSpecsFetchTimeCounter().Record(chunkSpecsFetchTime);
         }
-
-        std::vector<TFuture<void>> asyncResults = {
-            MasterChunkSpecFetcher_->Fetch(),
-            TabletChunkSpecFetcher_->Fetch()
-        };
-
-        WaitFor(AllSucceeded(asyncResults))
-            .ThrowOnError();
 
         int chunkCount = 0;
         for (auto& chunkSpec : Concatenate(
@@ -798,8 +853,26 @@ private:
             TableReadSpecs_[tableIndex].DataSliceDescriptors.emplace_back(TDataSliceDescriptor(std::move(chunkSpec)));
         }
 
-        YT_TLOG_INFO("Chunk specs fetched")
-            .With("ChunkCount", chunkCount);
+        YT_VERIFY(cacheResults.size() == CachedTableIndices_.size());
+        for (int index = 0; index < std::ssize(CachedTableIndices_); ++index) {
+            auto tableIndex = CachedTableIndices_[index];
+            auto& chunkSpecsOrError = cacheResults[index];
+            THROW_ERROR_EXCEPTION_IF_FAILED(
+                chunkSpecsOrError,
+                "Error fetching cached chunk specs for table %v",
+                InputTables_[tableIndex]->Path);
+            for (auto& chunkSpec : chunkSpecsOrError.Value()) {
+                chunkCount++;
+                TableReadSpecs_[tableIndex].DataSliceDescriptors.emplace_back(TDataSliceDescriptor(std::move(chunkSpec)));
+            }
+        }
+
+        {
+            using namespace NStatisticPath;
+            QueryContext_->AddStatisticsSample("/input_fetcher/chunk_specs_fetch_time_us"_SP, chunkSpecsFetchTime.MicroSeconds());
+        }
+
+        YT_LOG_INFO("Chunk specs fetched (ChunkCount: %v, FetchTime: %v)", chunkCount, chunkSpecsFetchTime);
     }
 
     //! Wrap chunk spec from data slice descriptor into data slice,
@@ -876,6 +949,15 @@ private:
             .With("UpperBound", upperBound)
             .With("MinKey", toFormattable(chKeys.MinKey.data(), usedKeyColumnCount))
             .With("MaxKey", toFormattable(chKeys.MaxKey.data(), usedKeyColumnCount));
+
+        if (keyCondition->getKeyOrder().compareTuples(
+                chKeys.MinKey.data(),
+                chKeys.MaxKey.data(),
+                usedKeyColumnCount) > 0)
+        {
+            // Bound conversion is approximate, so keep ranges with crossed bounds.
+            return BoolMask(true, true);
+        }
 
         YT_TLOG_TRACE("Checking if predicate can be true in range")
             .With("Scale", scale)
@@ -1055,6 +1137,7 @@ std::vector<TSubquery> BuildThreadSubqueries(
 
     IPersistentChunkPoolPtr chunkPool;
 
+    TComparator comparator;
     if (queryAnalysisResult.PoolKind == EPoolKind::Unordered) {
         chunkPool = CreateUnorderedChunkPool(
             TUnorderedChunkPoolOptions{
@@ -1065,7 +1148,7 @@ std::vector<TSubquery> BuildThreadSubqueries(
             TInputStreamDirectory({TInputStreamDescriptor(false /*isTeleportable*/, true /*isPrimary*/, false /*isVersioned*/)}));
     } else if (queryAnalysisResult.PoolKind == EPoolKind::Sorted) {
         YT_VERIFY(queryAnalysisResult.KeyColumnCount);
-        TComparator comparator(std::vector<ESortOrder>(*queryAnalysisResult.KeyColumnCount, ESortOrder::Ascending));
+        comparator = TComparator{std::vector<ESortOrder>(*queryAnalysisResult.KeyColumnCount, ESortOrder::Ascending)};
 
         // TODO(achulkov2): Make using this fetcher configurable? Not sure whether it could cause degradations. IMO it should make things better.
         auto chunkSliceFetcher = CreateChunkSliceFetcher(
@@ -1221,8 +1304,9 @@ std::vector<TSubquery> BuildThreadSubqueries(
 
     // TODO(dakovalkov): Should we do it for Unordered chunk pool for the sake of better caching?
     if (queryAnalysisResult.PoolKind == EPoolKind::Sorted) {
-        std::sort(subqueries.begin(), subqueries.end(), [] (const TSubquery& lhs, const TSubquery& rhs) {
-            return lhs.Cookie < rhs.Cookie;
+        // Data between jobs can not overlap (because of |EnableKeyGuarantee|), therefore we could sort by bounds.
+        std::sort(subqueries.begin(), subqueries.end(), [&] (const TSubquery& lhs, const TSubquery& rhs) {
+            return comparator.CompareKeyBounds(lhs.Bounds.first, rhs.Bounds.first) < 0;
         });
         LogSubqueryDebugInfo(subqueries, "AfterSort", Logger);
     }

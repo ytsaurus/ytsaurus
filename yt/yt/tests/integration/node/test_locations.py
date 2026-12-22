@@ -1,10 +1,11 @@
 from yt_env_setup import YTEnvSetup, Restarter, NODES_SERVICE
+from yt_porto_volume import PortoVolumeMixin
 
 from yt_helpers import profiler_factory, read_structured_log, write_log_barrier
 
 from yt_commands import (
     authors, read_table, wait, wait_no_assert, ls, set, get, map, update_nodes_dynamic_config, create,
-    write_file, write_table, merge, create_domestic_medium, exists,
+    write_file, write_table, merge, exists, raises_yt_error, update_controller_agent_config,
     set_account_disk_space_limit, get_account_disk_space_limit, remove,
     run_test_vanilla)
 
@@ -24,12 +25,10 @@ class TestLocationMisconfigured(YTEnvSetup):
     NUM_MASTERS = 1
     NUM_NODES = 1
     NUM_SCHEDULERS = 1
-    STORE_LOCATION_COUNT = 2
-
-    @classmethod
-    def modify_node_config(cls, config, cluster_index):
-        assert len(config["data_node"]["store_locations"]) == 2
-        config["data_node"]["store_locations"][1]["medium_name"] = "test"
+    MEDIUM_CONFIG = {
+        "default": {},
+        "test": {"create_at_master": False},
+    }
 
     @authors("don-dron")
     def test_location_medium_misconfigured(self):
@@ -48,11 +47,76 @@ class TestLocationMisconfigured(YTEnvSetup):
         wait(lambda: check_alerts())
 
 
+class TestDisabledStoreLocationOnStartup(YTEnvSetup):
+    ENABLE_MULTIDAEMON = False
+    NUM_MASTERS = 1
+    NUM_NODES = 1
+    NUM_SCHEDULERS = 0
+
+    @authors("shindo")
+    def test_scan_disables_store_location(self):
+        node = ls("//sys/cluster_nodes")[0]
+        store = self.Env.configs["node"][0]["data_node"]["store_locations"][0]["path"]
+        lock_path = os.path.join(store, "disabled")
+        journal_dir = os.path.join(store, "multiplexed")
+
+        try:
+            with Restarter(self.Env, NODES_SERVICE):
+                journals = builtins.set(os.listdir(journal_dir))
+                assert any(name.endswith(".log") for name in journals)
+                with open(lock_path, "x"):
+                    pass
+
+            def has_scan_alert():
+                alerts = get(f"//sys/cluster_nodes/{node}/@alerts")
+                return any(
+                    alert.get("attributes", {}).get("location_path") == store
+                    and any(
+                        error["message"] == "Empty lock file found"
+                        for error in alert.get("inner_errors", [])
+                    )
+                    for alert in alerts
+                )
+
+            assert builtins.set(os.listdir(journal_dir)) == journals
+            wait(has_scan_alert)
+        finally:
+            with Restarter(self.Env, NODES_SERVICE):
+                if os.path.exists(lock_path):
+                    os.remove(lock_path)
+
+
+class TestStoreLocationScan(YTEnvSetup):
+    ENABLE_MULTIDAEMON = False
+    NUM_MASTERS = 1
+    NUM_NODES = 1
+    NUM_SCHEDULERS = 0
+
+    @authors("jmvssnovikov")
+    def test_removes_temporary_files_on_restart(self):
+        create("table", "//tmp/t", attributes={"replication_factor": 1})
+        rows = [{"value": "persistent"}]
+        write_table("//tmp/t", rows)
+
+        store = self.Env.configs["node"][0]["data_node"]["store_locations"][0]["path"]
+        temporary_paths = [
+            os.path.join(store, "00", "leftover~"),
+            os.path.join(store, "trash", "00", "leftover~"),
+            os.path.join(store, "multiplexed", "leftover~"),
+        ]
+        with Restarter(self.Env, NODES_SERVICE):
+            for path in temporary_paths:
+                with open(path, "x"):
+                    pass
+
+        assert all(not os.path.exists(path) for path in temporary_paths)
+        assert read_table("//tmp/t") == rows
+
+
 class TestDisableCacheLocation(YTEnvSetup):
     NUM_MASTERS = 1
     NUM_NODES = 1
     NUM_SCHEDULERS = 1
-    STORE_LOCATION_COUNT = 1
 
     def teardown_method(self, method):
         chunk_cache = self.Env.configs["node"][0]["data_node"]["cache_locations"][0]["path"]
@@ -239,34 +303,20 @@ class TestPerLocationFullHeartbeats(YTEnvSetup):
     ENABLE_MULTIDAEMON = False
     NUM_MASTERS = 1
     NUM_NODES = 1
-    STORE_LOCATION_COUNT = 10
+    MEDIUM_CONFIG = {f"hdd{i}": {} for i in range(10)}
 
     @classmethod
     def setup_class(cls):
         super().setup_class()
 
         disk_space_limit = get_account_disk_space_limit("tmp", "default")
-        for i in range(cls.STORE_LOCATION_COUNT):
-            set_account_disk_space_limit("tmp", disk_space_limit, medium=f"hdd{i}")
+        for medium_name in cls.MEDIUM_CONFIG:
+            set_account_disk_space_limit("tmp", disk_space_limit, medium=medium_name)
 
     @classmethod
-    def modify_node_config(cls, config, cluster_index):
-        assert len(config["data_node"]["store_locations"]) == cls.STORE_LOCATION_COUNT
-
-        for i in range(cls.STORE_LOCATION_COUNT):
-            config["data_node"]["store_locations"][i]["medium_name"] = f"hdd{i}"
-
-    @classmethod
-    def on_masters_started(cls):
-        for i in range(cls.STORE_LOCATION_COUNT):
-            create_domestic_medium(f"hdd{i}")
-
-    @classmethod
-    def create_chunk_on_every_medium(self):
-        # Create chunk on every medium.
-        for i in range(self.STORE_LOCATION_COUNT):
+    def create_chunk_on_every_medium(cls):
+        for i, medium_name in enumerate(cls.MEDIUM_CONFIG):
             table_path = f"//tmp/t{i}"
-            medium_name = f"hdd{i}"
             create("table", table_path, recursive=True, attributes={
                 "replication_factor": 1,
                 "primary_medium": medium_name,
@@ -275,13 +325,13 @@ class TestPerLocationFullHeartbeats(YTEnvSetup):
             write_table(table_path, [{"key": "value"}])
 
     @classmethod
-    def check_chunk_on_every_medium(self):
-        for i in range(self.STORE_LOCATION_COUNT):
-            assert get(f"//tmp/t{i}/@primary_medium") == f"hdd{i}"
+    def check_chunk_on_every_medium(cls):
+        for i, medium_name in enumerate(cls.MEDIUM_CONFIG):
+            assert get(f"//tmp/t{i}/@primary_medium") == medium_name
 
     @classmethod
-    def remove_chunks_on_every_medium(self):
-        for i in range(self.STORE_LOCATION_COUNT):
+    def remove_chunks_on_every_medium(cls):
+        for i, _ in enumerate(cls.MEDIUM_CONFIG):
             remove(f"//tmp/t{i}")
 
     @authors("grphil")
@@ -454,9 +504,12 @@ class TestAsyncTrashLoad(YTEnvSetup):
     NUM_MASTERS = 1
     NUM_NODES = 1
     NUM_SCHEDULERS = 1
-    STORE_LOCATION_COUNT = 1
 
     MEDIUM_NAME = "test_async_trash_load"
+
+    MEDIUM_CONFIG = {
+        MEDIUM_NAME: {},
+    }
 
     PATCHED_NODE_CONFIGS = []
 
@@ -468,18 +521,11 @@ class TestAsyncTrashLoad(YTEnvSetup):
         set_account_disk_space_limit("tmp", disk_space_limit, medium=cls.MEDIUM_NAME)
 
     @classmethod
-    def on_masters_started(cls):
-        create_domestic_medium(cls.MEDIUM_NAME)
-
-    @classmethod
     def modify_node_config(cls, config, cluster_index):
         cls.PATCHED_NODE_CONFIGS.append(config)
 
-        assert len(config["data_node"]["store_locations"]) == cls.STORE_LOCATION_COUNT
-
-        for i in range(cls.STORE_LOCATION_COUNT):
-            config["data_node"]["store_locations"][i]["trash_check_period"] = 10000
-            config["data_node"]["store_locations"][i]["medium_name"] = cls.MEDIUM_NAME
+        for store_location in config["data_node"]["store_locations"]:
+            store_location["trash_check_period"] = 10000
 
     @authors("vvshlyaga")
     def test_async_trash_load(self):
@@ -519,8 +565,7 @@ class TestAsyncTrashLoad(YTEnvSetup):
 
         with Restarter(self.Env, NODES_SERVICE):
             for node_config in self.PATCHED_NODE_CONFIGS:
-                for i in range(self.STORE_LOCATION_COUNT):
-                    node_config["data_node"]["enable_trash_scanning_barrier"] = True
+                node_config["data_node"]["enable_trash_scanning_barrier"] = True
             self.Env.rewrite_node_configs()
 
         time.sleep(10)
@@ -553,37 +598,27 @@ class TestAsyncTrashLoad(YTEnvSetup):
         wait(lambda: wait_sensor_change('location/trash_chunk_count', trash_chunk_count))
 
 
-class CacheLocationOverflowBase(YTEnvSetup):
+class CacheLocationOverflowBase(PortoVolumeMixin, YTEnvSetup):
     USE_PORTO = True
     NUM_MASTERS = 1
     NUM_NODES = 1
     NUM_SCHEDULERS = 1
     NUM_CONTROLLER_AGENTS = 1
-    STORE_LOCATION_COUNT = 1
 
-    _VOLUME_SIZE = 10 * 1024 * 1024
+    PORTO_VOLUME_SIZE = 10 * 1024 * 1024
 
-    _BACKEND = None
     _EXPECTED_ERROR = None
 
-    @classmethod
-    def setup_class(cls):
-        import porto
-        vol = porto.Connection().CreateVolume(backend=cls._BACKEND, space_limit=str(cls._VOLUME_SIZE))
-        cls.cache_volume_path = vol.path
-        super().setup_class()
-
-    @classmethod
-    def teardown_class(cls):
-        super().teardown_class()
-
-        import porto
-        porto.Connection().UnlinkVolume(cls.cache_volume_path)
+    DELTA_SCHEDULER_CONFIG = {
+        "scheduler": {
+            "enable_allocation_abort_on_zero_user_slots": False,
+        },
+    }
 
     @classmethod
     def modify_node_config(cls, config, cluster_index):
         super().modify_node_config(config, cluster_index)
-        config["data_node"]["cache_locations"][0]["path"] = cls.cache_volume_path
+        config["data_node"]["cache_locations"][0]["path"] = cls.porto_volume_path
 
     def teardown_method(self, method):
         chunk_cache = self.Env.configs["node"][0]["data_node"]["cache_locations"][0]["path"]
@@ -595,17 +630,26 @@ class CacheLocationOverflowBase(YTEnvSetup):
 
     @authors("dann239")
     @pytest.mark.parametrize("multi_chunk", [False, True])
-    @pytest.mark.parametrize("disable_on_out_of_disk_space", [False, True])
-    def test_cache_location_overflow(self, multi_chunk, disable_on_out_of_disk_space):
-        update_nodes_dynamic_config({
-            "exec_node": {
-                "chunk_cache": {
-                    "test_disable_on_out_of_disk_space": disable_on_out_of_disk_space,
-                }
-            }
-        })
+    @pytest.mark.parametrize(
+        "enable_tracker, disable_on_out_of_disk_space",
+        [(False, False), (False, True), (True, True)],
+    )
+    def test_cache_location_overflow(
+        self,
+        multi_chunk,
+        enable_tracker,
+        disable_on_out_of_disk_space,
+    ):
+        update_nodes_dynamic_config(
+            {
+                "enable_pending_downloads_tracker": enable_tracker,
+                "test_disable_on_out_of_disk_space": disable_on_out_of_disk_space,
+                "enforce_cache_quota": False,
+            },
+            path="exec_node/chunk_cache",
+        )
 
-        artifact_size = self._VOLUME_SIZE + 2 * 1024 * 1024
+        artifact_size = self.PORTO_VOLUME_SIZE + 2 * 1024 * 1024
 
         create("file", "//tmp/big_file")
         write_file(
@@ -614,7 +658,7 @@ class CacheLocationOverflowBase(YTEnvSetup):
             file_writer={
                 "upload_replication_factor": 1,
                 "desired_chunk_size":
-                    self._VOLUME_SIZE // 4
+                    self.PORTO_VOLUME_SIZE // 4
                     if multi_chunk
                     else artifact_size * 2
             },
@@ -622,8 +666,8 @@ class CacheLocationOverflowBase(YTEnvSetup):
 
         node = ls("//sys/cluster_nodes")[0]
 
-        assert get(f"//sys/cluster_nodes/{node}/@resource_limits/user_slots") == 1
-        assert not os.path.exists(f"{self.cache_volume_path}/disabled")
+        wait(lambda: get(f"//sys/cluster_nodes/{node}/@resource_limits/user_slots") == 1)
+        assert not os.path.exists(f"{self.porto_volume_path}/disabled")
 
         controller_agent_address = ls("//sys/controller_agents/instances")[0]
         from_barrier = write_log_barrier(controller_agent_address)
@@ -635,9 +679,9 @@ class CacheLocationOverflowBase(YTEnvSetup):
             track=False,
         )
 
-        if disable_on_out_of_disk_space:
+        if disable_on_out_of_disk_space and not enable_tracker:
             wait(lambda: get(f"//sys/cluster_nodes/{node}/@resource_limits/user_slots") == 0)
-            wait(lambda: os.path.exists(f"{self.cache_volume_path}/disabled"))
+            wait(lambda: os.path.exists(f"{self.porto_volume_path}/disabled"))
             assert op.get_job_count("aborted") == 1
             to_barrier = write_log_barrier(controller_agent_address)
             op.abort()
@@ -647,15 +691,18 @@ class CacheLocationOverflowBase(YTEnvSetup):
             op.abort()
 
             assert get(f"//sys/cluster_nodes/{node}/@resource_limits/user_slots") == 1
-            assert not os.path.exists(f"{self.cache_volume_path}/disabled")
+            assert not os.path.exists(f"{self.porto_volume_path}/disabled")
 
-        leftover_temp_files = [
-            os.path.join(root, name)
-            for root, _, files in os.walk(self.cache_volume_path)
-            for name in files
-            if name.endswith("~")
-        ]
-        assert len(leftover_temp_files) == 0, leftover_temp_files
+        def check_no_temp_files():
+            leftover_temp_files = [
+                os.path.join(root, name)
+                for root, _, files in os.walk(self.porto_volume_path)
+                for name in files
+                if name.endswith("~")
+            ]
+            assert len(leftover_temp_files) == 0, leftover_temp_files
+
+        wait_no_assert(check_no_temp_files)
 
         def read_abort_entries():
             return read_structured_log(
@@ -670,52 +717,48 @@ class CacheLocationOverflowBase(YTEnvSetup):
             )
 
         wait(lambda: len(read_abort_entries()) > 0)
+        expected_error = (
+            "Cannot find a suitable location for artifact chunk"
+            if enable_tracker
+            else self._EXPECTED_ERROR
+        )
         for entry in read_abort_entries():
-            assert self._EXPECTED_ERROR in str(entry), entry
+            error = str(entry["error"])
+            assert "big_file" in error, entry
+            assert expected_error in error, entry
 
 
 class TestCacheLocationOverflow(CacheLocationOverflowBase):
-    _BACKEND = "tmpfs"
+    PORTO_VOLUME_BACKEND = "tmpfs"
     _EXPECTED_ERROR = "No space left on device"
 
 
 class TestCacheLocationQuotaOverflow(CacheLocationOverflowBase):
-    _BACKEND = "native"
+    PORTO_VOLUME_BACKEND = "native"
     _EXPECTED_ERROR = "Disk quota exceeded"
 
 
-class TestSlotLocationOverflow(YTEnvSetup):
+class TestSlotLocationOverflow(PortoVolumeMixin, YTEnvSetup):
     USE_PORTO = True
     NUM_MASTERS = 1
     NUM_NODES = 1
     NUM_SCHEDULERS = 1
     NUM_CONTROLLER_AGENTS = 1
 
-    _TMPFS_SIZE = 1024 * 1024 * 1024
-    _INODE_LIMIT = 1024
+    PORTO_VOLUME_BACKEND = "tmpfs"
+    PORTO_VOLUME_SIZE = 1024 * 1024 * 1024
+    PORTO_VOLUME_INODE_LIMIT = 1024
 
-    @classmethod
-    def setup_class(cls):
-        import porto
-        vol = porto.Connection().CreateVolume(
-            backend="tmpfs",
-            space_limit=str(cls._TMPFS_SIZE),
-            inode_limit=str(cls._INODE_LIMIT),
-        )
-        cls.slot_volume_path = vol.path
-        cls.slot_location_path = f"{vol.path}/location"
-        super().setup_class()
-
-    @classmethod
-    def teardown_class(cls):
-        super().teardown_class()
-
-        import porto
-        porto.Connection().UnlinkVolume(cls.slot_volume_path)
+    DELTA_SCHEDULER_CONFIG = {
+        "scheduler": {
+            "enable_allocation_abort_on_zero_user_slots": False,
+        },
+    }
 
     @classmethod
     def modify_node_config(cls, config, cluster_index):
         super().modify_node_config(config, cluster_index)
+        cls.slot_location_path = f"{cls.porto_volume_path}/location"
         config["exec_node"]["slot_manager"]["locations"][0]["path"] = cls.slot_location_path
 
     def setup_method(self, method):
@@ -724,7 +767,7 @@ class TestSlotLocationOverflow(YTEnvSetup):
         self.controller_agent_address = ls("//sys/controller_agents/instances")[0]
 
     def teardown_method(self, method):
-        shutil.rmtree(f"{self.slot_volume_path}/filler", ignore_errors=True)
+        shutil.rmtree(f"{self.porto_volume_path}/filler", ignore_errors=True)
         with self._restart_node():
             pass
         super().teardown_method(method)
@@ -739,15 +782,15 @@ class TestSlotLocationOverflow(YTEnvSetup):
             yield
 
     def _fill_inodes(self):
-        filler_dir = f"{self.slot_volume_path}/filler"
+        filler_dir = f"{self.porto_volume_path}/filler"
         os.makedirs(filler_dir, exist_ok=True)
-        for i in range(self._INODE_LIMIT):
+        for i in range(self.PORTO_VOLUME_INODE_LIMIT):
             try:
                 with open(f"{filler_dir}/{i}", "wb"):
                     pass
             except OSError:
                 break
-        assert os.statvfs(self.slot_volume_path).f_favail == 0
+        assert os.statvfs(self.porto_volume_path).f_favail == 0
 
     def _slot_location_alert(self):
         for alert in get(f"//sys/cluster_nodes/{self.node_address}/@alerts"):
@@ -790,7 +833,7 @@ class TestSlotLocationOverflow(YTEnvSetup):
 
         wait(lambda: get(f"//sys/cluster_nodes/{self.node_address}/@state") == "online")
         assert self._slot_location_alert() is None
-        assert get(f"//sys/cluster_nodes/{self.node_address}/@resource_limits/user_slots") == 1
+        wait(lambda: get(f"//sys/cluster_nodes/{self.node_address}/@resource_limits/user_slots") == 1)
 
         initial_enospc_count = self._get_enospc_count()
 
@@ -843,7 +886,7 @@ class TestSlotLocationOverflow(YTEnvSetup):
 
             wait(lambda: self._slot_location_alert() is not None)
             assert not self._get_slot_location()["enabled"]
-            assert get(f"//sys/cluster_nodes/{self.node_address}/@resource_limits/user_slots") == 0
+            wait(lambda: get(f"//sys/cluster_nodes/{self.node_address}/@resource_limits/user_slots") == 0)
 
             def check_abort_entries():
                 abort_entries = self._read_job_abort_entries(op.id, from_barrier, to_barrier)
@@ -916,3 +959,63 @@ class TestSlotLocationOverflow(YTEnvSetup):
         assert "Failed to initialize slot location" in str(error), error
         assert "No space left on device" in str(error), error
         assert not os.path.exists(self.slot_location_path)
+
+
+class TestPendingDownloadsTracker(PortoVolumeMixin, YTEnvSetup):
+    NUM_MASTERS = 1
+    NUM_NODES = 1
+    NUM_SCHEDULERS = 1
+
+    PORTO_VOLUME_BACKEND = "tmpfs"
+    PORTO_VOLUME_SIZE = 10 * 1024**2
+    _ARTIFACT_SIZE = 6 * 1024**2
+
+    DELTA_DYNAMIC_NODE_CONFIG = {
+        "%true": {
+            "exec_node": {
+                "chunk_cache": {
+                    "enable_pending_downloads_tracker": True,
+                    "enforce_cache_quota": True,
+                },
+            },
+        },
+    }
+
+    @classmethod
+    def modify_node_config(cls, config, cluster_index):
+        super().modify_node_config(config, cluster_index)
+        location = config["data_node"]["cache_locations"][0]
+        location["path"] = cls.porto_volume_path
+        location["quota"] = 64 * 1024**2
+
+    @authors("dann239")
+    def test_no_overcommit(self):
+        update_controller_agent_config(
+            "max_job_aborts_until_operation_failure/artifact_download_failed",
+            1,
+        )
+
+        # Keep the first download pending while the node considers the second.
+        update_nodes_dynamic_config({"limit": 0}, path="data_node/cache_location/in_throttler")
+
+        paths = ["//tmp/first", "//tmp/second"]
+        for path in paths:
+            create("file", path, attributes={"replication_factor": 1})
+            write_file(path, b"x" * self._ARTIFACT_SIZE)
+
+        with raises_yt_error("Cannot find a suitable location for artifact chunk"):
+            run_test_vanilla("true", task_patch={"file_paths": paths}, track=True)
+
+    @authors("dann239")
+    def test_reclaim(self):
+        # Both files fit under the cache quota, but only one fits on disk.
+        data = b"x" * self._ARTIFACT_SIZE
+        for path in ("//tmp/first", "//tmp/second"):
+            create("file", path, attributes={"replication_factor": 1, "compression_codec": "none"})
+            write_file(path, data)
+            run_test_vanilla(
+                "true",
+                task_patch={"file_paths": [path]},
+                spec={"fail_on_job_restart": True},
+                track=True,
+            )

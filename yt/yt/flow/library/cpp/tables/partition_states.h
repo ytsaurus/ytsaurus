@@ -4,7 +4,7 @@
 
 #include <yt/yt/library/profiling/sensor.h>
 
-#include <library/cpp/yt/threading/spin_lock.h>
+#include <library/cpp/yt/system/spin_lock.h>
 
 namespace NYT::NFlow::NTables {
 
@@ -16,7 +16,7 @@ struct IPartitionStates
     struct TTableKey
     {
         TPartitionId PartitionId;
-        std::string Name;
+        TStateName Name;
 
         bool operator==(const TTableKey& other) const = default;
     };
@@ -24,7 +24,7 @@ struct IPartitionStates
     struct TTableKeyFilter
     {
         std::optional<TPartitionId> PartitionId;
-        std::optional<std::string> Name;
+        std::optional<TStateName> Name;
     };
 
     struct TListResult
@@ -123,7 +123,7 @@ private:
     const NLogging::TLogger Logger;
     const std::string DefaultTag_;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, TagMetricsLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, TagMetricsLock_);
     THashMap<std::string, TTagMetrics> TagMetrics_;
 };
 

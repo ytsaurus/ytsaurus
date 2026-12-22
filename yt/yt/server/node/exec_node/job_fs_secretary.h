@@ -19,22 +19,19 @@ namespace NYT::NExecNode {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! Prepared overlay layer data, indexed by artifact key.
-struct TPreparedLayers
-{
-    THashMap<TArtifactKey, TOverlayData> ArtifactKeyToOverlayData;
-};
-
 struct TJobFSDescription
     : public TRefCounted
 {
     std::vector<TArtifactDescription> Artifacts;
     THashMap<std::string, int> UserArtifactNameToIndex;
     std::optional<std::string> DockerImage;
-    TBaseVolumeParamsPtr RootVolumeParams;
+    //! Alias of the main job's entry in AllRootVolumeParams; absent for jobs without a root volume.
+    TBaseVolumeParamsPtr JobRootVolumeParams;
+    std::vector<TBaseVolumeParamsPtr> AllRootVolumeParams;
     TBaseVolumeParamsPtr GpuCheckVolumeParams;
     std::vector<TBaseVolumeParamsPtr> NonRootVolumeParams;
     std::vector<TVolumeMountPtr> JobVolumeMounts;
+    bool HasJobVolumeRequests = false;
     THashMap<std::string, std::vector<TVolumeMountPtr>> SidecarsVolumeMounts;
     std::optional<i64> SandboxDiskSpace;
     std::optional<i64> SandboxInodeLimit;
@@ -71,9 +68,12 @@ public:
     const std::optional<std::string>& GetDockerImageId() const;
     void SetDockerImageId(std::optional<std::string> imageId);
 
-    const IVolumePtr& GetRootVolume() const;
-    void SetRootVolume(IVolumePtr volume);
-    IVolumePtr ReleaseRootVolume();
+    //! Returns the main job's root volume, if prepared.
+    IVolumePtr GetJobRootVolume() const;
+    const IVolumePtr& GetRootVolume(const std::string& volumeId) const;
+    const THashMap<std::string, TVolumeResultPtr>& GetRootVolumes() const;
+    void SetRootVolume(TVolumeResultPtr volume);
+    THashMap<std::string, TVolumeResultPtr> ReleaseNonReusableRootVolumes();
 
     const IVolumePtr& GetGpuCheckVolume() const;
     void SetGpuCheckVolume(IVolumePtr volume);
@@ -84,13 +84,18 @@ public:
     const THashSet<std::string>& GetNbdDeviceIds() const;
     THashSet<std::string> ReleaseNbdDeviceIds();
 
-    TBaseVolumeParamsPtr GetRootVolumeParams() const;
+    TBaseVolumeParamsPtr GetJobRootVolumeParams() const;
+    const std::vector<TBaseVolumeParamsPtr>& GetAllRootVolumeParams() const;
+
+    //! Returns job and sidecar root volume params that need preparation,
+    //! excluding already prepared reusable volumes. Shared roots are returned only once.
+    std::vector<TBaseVolumeParamsPtr> GetRootVolumesToPrepare() const;
 
     TBaseVolumeParamsPtr GetGpuCheckVolumeParams() const;
 
     const THashMap<std::string, TVolumeResultPtr>& GetNonRootVolumes() const;
     THashMap<std::string, TVolumeResultPtr> ReleaseNonReusableNonRootVolumes();
-    void SetNonRootVolumes(std::vector<TVolumeResultPtr> volumes);
+    void SetNonRootVolume(TVolumeResultPtr volume);
 
     //! Returns volume params that need preparation (excludes already prepared reusable volumes).
     std::vector<TBaseVolumeParamsPtr> GetNonRootVolumesToPrepare() const;
@@ -102,31 +107,22 @@ public:
 
     const std::optional<i64>& GetSandboxDiskSpace() const;
     const std::optional<i64>& GetSandboxInodeLimit() const;
-    bool IsRootVolumeReusable() const;
-    IVolumePtr ReleaseRootVolumeIfNeeded();
     std::vector<IVolumePtr> ReleaseVolumes();
 
     const std::vector<TBaseVolumeParamsPtr>& GetNonRootVolumeParams() const;
 
     const std::vector<TVolumeMountPtr>& GetJobVolumeMounts() const;
+    bool HasJobVolumeRequests() const;
 
     const THashMap<std::string, std::vector<TVolumeMountPtr>>& GetSidecarsVolumeMounts() const;
+
+    virtual THashMap<std::string, std::string> GetSidecarRootPaths() const;
 
     const TArtifactPtr& GetArtifactByName(const std::string& name) const;
 
     const TArtifactDescription& GetUserArtifactDescriptor(const std::string& name) const;
 
-    //! Adds prepared overlay layers to the allocation-scoped cache.
-    //! Crashes if any of the keys is already present.
-    void AddPreparedLayers(TPreparedLayers layers);
-
-    bool HasPreparedLayer(const TArtifactKey& key) const;
-
-    std::vector<TOverlayData> GetPreparedRootVolumeOverlayData() const;
-    std::vector<TOverlayData> GetPreparedGpuCheckVolumeOverlayData() const;
-    std::vector<TOverlayData> GetPreparedNonRootVolumeOverlayData(const TBaseVolumeParams& params) const;
-
-    void ReleasePreparedLayers();
+    virtual void ReleaseWorkspaceResources();
 
     //! Returns artifact descriptions that need to be cached
     //! (excludes artifacts that bypass cache or are accessed via virtual sandbox).
@@ -138,7 +134,22 @@ public:
 
     void ReleaseArtifacts();
 
+protected:
+    const NLogging::TLogger& GetLogger() const;
+
+    virtual THashMap<std::string, TVolumeResultPtr> ReleaseUnfinishedRootVolumes();
+    virtual THashMap<std::string, TVolumeResultPtr> ReleaseUnfinishedNonRootVolumes();
+
+    virtual void ConfigureVolumes(
+        TNonNullPtr<TJobFSDescription> description,
+        const NControllerAgent::NProto::TUserJobSpec* userJobSpec,
+        int userId);
+
+    virtual void OnNewJobStarted(TJobId jobId);
+
 private:
+    friend class TJobFSSecretaryTestPeer;
+
     TJobId JobId_;
     IBootstrap* const Bootstrap_;
     const NLogging::TLogger BaseLogger_;
@@ -147,9 +158,9 @@ private:
 
     std::optional<std::string> ActualDockerImage_;
     std::optional<std::string> DockerImageId_;
-    IVolumePtr RootVolume_;
     IVolumePtr GpuCheckVolume_;
     THashSet<std::string> NbdDeviceIds_;
+    THashMap<std::string, TVolumeResultPtr> RootVolumes_;
     THashMap<std::string, TVolumeResultPtr> NonRootVolumes_;
     std::optional<TVirtualSandboxOptions> VirtualSandboxOptions_;
     THashMap<std::string, TArtifactPtr> NameToPreparedArtifacts_;
@@ -157,14 +168,12 @@ private:
     bool ArtifactsCached_ = false;
 
     TIntrusivePtr<const TJobFSDescription> Description_ = New<const TJobFSDescription>();
-    TPreparedLayers PreparedLayers_;
 
     void ConfigureUserArtifacts(TNonNullPtr<TJobFSDescription> description, const NControllerAgent::NProto::TUserJobSpec* userJobSpec);
     void ConfigureGpuCheckVolume(TNonNullPtr<TJobFSDescription> description, const NControllerAgent::NProto::TUserJobSpec* userJobSpec, int userId);
     void ConfigureDockerImage(TNonNullPtr<TJobFSDescription> description, const NControllerAgent::NProto::TUserJobSpec* userJobSpec);
     void ConfigureUdfArtifacts(TNonNullPtr<TJobFSDescription> description, const NControllerAgent::NProto::TJobSpecExt& jobSpecExt);
     void ConfigureNbdDeviceIds(TNonNullPtr<TJobFSDescription> description);
-    void ConfigureVolumes(TNonNullPtr<TJobFSDescription> description, const NControllerAgent::NProto::TUserJobSpec* userJobSpec, int userId);
     void AddGpuToppingLayersIfNeeded(const NControllerAgent::NProto::TUserJobSpec* userJobSpec);
     void VerifyDescriptionMatchesApplied(const TJobFSDescriptionPtr& current) const;
     void ApplyDescription(TJobFSDescriptionPtr&& description);
@@ -174,10 +183,6 @@ private:
     void MarkArtifactsAccessedViaBind(TNonNullPtr<TJobFSDescription> description);
     bool CanBeAccessedViaVirtualSandbox(const TArtifactDescription& artifact, const NControllerAgent::NProto::TUserJobSpec* userJobSpec) const;
     bool CanBeAccessedViaBind(const TArtifactDescription& artifact) const;
-
-    void OnNewJobStarted(TJobId jobId);
-
-    std::vector<TOverlayData> GetPreparedOverlayData(const TBaseVolumeParams& params) const;
 };
 
 DEFINE_REFCOUNTED_TYPE(TJobFSSecretary)

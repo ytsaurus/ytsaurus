@@ -46,6 +46,7 @@
                 "key_visitor_streams" = {
                     "visit_iter" = {
                         "period" = "1s";
+                        "catchup_speedup_multiplier" = 1.5;
                     };
                 };
             };

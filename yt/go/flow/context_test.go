@@ -3,6 +3,7 @@ package flow
 import (
 	"context"
 	"iter"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -118,8 +119,55 @@ func TestRuntimeWatermarks(t *testing.T) {
 	require.Equal(t, uint64(100), r.MinWatermark())
 }
 
+func TestRuntimeSystemWatermarks(t *testing.T) {
+	r := testRuntime(t)
+
+	r.SetWatermark("clicks", 300)
+	r.SetSystemWatermark("clicks", 310)
+
+	watermark, ok := r.SystemWatermark("clicks")
+	require.True(t, ok)
+	require.Equal(t, uint64(310), watermark)
+
+	// The system watermark leaves the event ones intact.
+	watermark, ok = r.Watermark("clicks")
+	require.True(t, ok)
+	require.Equal(t, uint64(300), watermark)
+	require.Equal(t, uint64(300), r.MinWatermark())
+
+	_, ok = r.SystemWatermark("absent")
+	require.False(t, ok)
+}
+
 func TestRuntimeMinWatermarkIsZeroWithoutWatermarks(t *testing.T) {
 	require.Zero(t, testRuntime(t).MinWatermark())
+}
+
+func TestRuntimeMinWatermarkCoversOnlyInputStreams(t *testing.T) {
+	r := NewRequestRuntime(inputStreamsJob(t, `["clicks"; "shows"]`))
+
+	r.SetWatermark("clicks", 300)
+	r.SetWatermark("shows", 200)
+	// A timer stream watermark stays out of the minimum.
+	r.SetWatermark("timers", 100)
+
+	require.Equal(t, uint64(200), r.MinWatermark())
+}
+
+func TestRuntimeMinWatermarkCountsMissingInputWatermarkAsZero(t *testing.T) {
+	r := NewRequestRuntime(inputStreamsJob(t, `["clicks"; "shows"]`))
+
+	r.SetWatermark("clicks", 300)
+
+	require.Zero(t, r.MinWatermark())
+}
+
+func TestRuntimeMinWatermarkIsInfiniteWithoutInputStreams(t *testing.T) {
+	r := NewRequestRuntime(inputStreamsJob(t, `[]`))
+
+	r.SetWatermark("source", 300)
+
+	require.Equal(t, uint64(math.MaxUint64), r.MinWatermark())
 }
 
 func TestRuntimeRejectsUndeclaredInternalState(t *testing.T) {
@@ -975,6 +1023,48 @@ func TestExternalStateAccessorBuildsRowForUnseenKey(t *testing.T) {
 	count, err := values[0].Value.Int64("count")
 	require.NoError(t, err)
 	require.Equal(t, int64(1), count)
+}
+
+func TestExternalStateAccessorReportsAllNullRowAsAbsent(t *testing.T) {
+	r := testRuntime(t)
+	input := keyedInput(t, "ru")
+	nullRow, err := NewPayloadBuilder(externalStateSchema()).Finish()
+	require.NoError(t, err)
+	require.NoError(t, r.LoadExternalState(
+		"/state", externalStateSchema(), input.Key,
+		ExternalState{Value: nullRow}))
+
+	state, err := OpenExternalState(r, "/state", input)
+	require.NoError(t, err)
+
+	_, ok := state.Get()
+	require.False(t, ok)
+	require.Empty(t, modifiedStateNames(r.ModifiedExternalStates()))
+
+	seeded, err := state.Builder().Set("count", int64(1)).Finish()
+	require.NoError(t, err)
+	require.NoError(t, state.Set(seeded))
+
+	row, ok := state.Get()
+	require.True(t, ok)
+	count, err := row.Int64("count")
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+}
+
+func TestJoinedExternalStateAccessorReportsAllNullRowAsAbsent(t *testing.T) {
+	r := testRuntime(t)
+	input := keyedInput(t, "ru")
+	nullRow, err := NewPayloadBuilder(externalStateSchema()).Finish()
+	require.NoError(t, err)
+	require.NoError(t, r.LoadJoinedExternalState(
+		"/joined", externalStateSchema(), input.Key,
+		ExternalState{Value: nullRow}))
+
+	state, err := OpenJoinedExternalState(r, "/joined", input)
+	require.NoError(t, err)
+	_, ok := state.Get()
+	require.False(t, ok)
 }
 
 func TestExternalStateAccessorClearRequestsDeletion(t *testing.T) {

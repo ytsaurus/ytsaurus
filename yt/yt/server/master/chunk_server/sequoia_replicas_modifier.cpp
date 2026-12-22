@@ -6,13 +6,13 @@
 #include "helpers.h"
 
 #include <yt/yt/server/master/cell_master/bootstrap.h>
+#include <yt/yt/server/master/cell_master/config.h>
 #include <yt/yt/server/master/cell_master/hydra_facade.h>
 
 #include <yt/yt/server/master/node_tracker_server/node.h>
 #include <yt/yt/server/master/node_tracker_server/node_tracker.h>
 
 #include <yt/yt/ytlib/sequoia_client/client.h>
-#include <yt/yt/ytlib/sequoia_client/connection.h>
 #include <yt/yt/ytlib/sequoia_client/helpers.h>
 #include <yt/yt/ytlib/sequoia_client/table_descriptor.h>
 #include <yt/yt/ytlib/sequoia_client/transaction.h>
@@ -156,8 +156,10 @@ private:
 
         ProfileTime(ESequoiaReplicaModificationPhase::SemaphoreWait);
 
-        if (Config_->SleepDurationBeforeSequoiaReplicaModifications) {
-            TDelayedExecutor::WaitForDuration(*Config_->SleepDurationBeforeSequoiaReplicaModifications);
+        const auto& chunkManagerConfig = Bootstrap_->GetDynamicConfig()->ChunkManager;
+
+        if (chunkManagerConfig->Testing->SleepDurationBeforeSequoiaReplicaModifications) {
+            TDelayedExecutor::WaitForDuration(*chunkManagerConfig->Testing->SleepDurationBeforeSequoiaReplicaModifications);
         }
 
         ValidateRegistrationRevisions();
@@ -167,8 +169,7 @@ private:
         Profile_.StartedReplicaCount.Increment(ReplicaCount_);
 
         auto result = WaitFor(Bootstrap_
-            ->GetSequoiaConnection()
-            ->CreateClient(NRpc::GetRootAuthenticationIdentity())
+            ->GetRootSequoiaClient()
             ->StartTransaction(
                 TransactionType_,
                 {.CellTag = Bootstrap_->GetCellTag()})
@@ -529,7 +530,7 @@ private:
         ProfileTime(ESequoiaReplicaModificationPhase::GatherReplacedLocationReplicasDifference);
     }
 
-    bool IsSequoiaReplicasValidationCurrent() const
+    bool IsSequoiaReplicasValidationActual() const
     {
         auto nodeId = FromProto<TNodeId>(ReplaceLocationRequest_->node_id());
         auto registrationRevision = FromProto<NHydra::TRevision>(
@@ -565,7 +566,7 @@ private:
         auto nodeId = FromProto<TNodeId>(ReplaceLocationRequest_->node_id());
 
         if (!ModifiedReplicas_.empty()) {
-            if (!IsSequoiaReplicasValidationCurrent()) {
+            if (!IsSequoiaReplicasValidationActual()) {
                 YT_TLOG_DEBUG("Skipping obsolete Sequoia replicas validation result")
                     .With("NodeId", nodeId)
                     .With("LocationIndex", ReplaceLocationRequest_->location_index());

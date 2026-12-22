@@ -3,6 +3,7 @@
 #include "describe_traits.h"
 #include "external_state_manager.h"
 #include "public.h"
+#include "spec_validation.h"
 #include "yt_path_option.h"
 
 #include <library/cpp/yt/misc/preprocessor.h>
@@ -53,6 +54,52 @@ struct TComputationInvokesProcessFunctionSync<T, std::void_t<decltype(T::Invokes
     : public std::bool_constant<T::InvokesProcessFunctionSync>
 { };
 
+//! Detects the optional `static constexpr bool EmitsOriginOrderedOutput` marker a computation sets
+//! when its outputs of one origin are distributed and replayed in message id order (defaults to false).
+template <class T, class = void>
+struct TComputationEmitsOriginOrderedOutput
+    : public std::false_type
+{ };
+
+template <class T>
+struct TComputationEmitsOriginOrderedOutput<T, std::void_t<decltype(T::EmitsOriginOrderedOutput)>>
+    : public std::bool_constant<T::EmitsOriginOrderedOutput>
+{ };
+
+//! Detects the optional `static constexpr bool SupportsFrontierDeduplication` marker a computation sets
+//! when it deduplicates its input through the input store (defaults to false).
+template <class T, class = void>
+struct TComputationSupportsFrontierDeduplication
+    : public std::false_type
+{ };
+
+template <class T>
+struct TComputationSupportsFrontierDeduplication<T, std::void_t<decltype(T::SupportsFrontierDeduplication)>>
+    : public std::bool_constant<T::SupportsFrontierDeduplication>
+{ };
+
+//! Detects the optional `static constexpr bool ReplayStable` marker an ordered source sets when
+//! re-reading an offset range returns the same records (defaults to false).
+template <class T, class = void>
+struct TSourceIsReplayStable
+    : public std::false_type
+{ };
+
+template <class T>
+struct TSourceIsReplayStable<T, std::void_t<decltype(T::ReplayStable)>>
+    : public std::bool_constant<T::ReplayStable>
+{ };
+
+////////////////////////////////////////////////////////////////////////////////
+
+//! Parameters of sources and sinks parsed by #TRegistry::ValidatePipelineSpecParseability, keyed by
+//! (computation id, local stream or sink id). Entities that fail to parse are absent.
+struct TParsedPipelineParameters
+{
+    THashMap<std::pair<TComputationId, TStreamId>, NYTree::TYsonStructPtr> Sources;
+    THashMap<std::pair<TComputationId, TSinkId>, NYTree::TYsonStructPtr> Sinks;
+};
+
 ////////////////////////////////////////////////////////////////////////////////
 
 class TRegistry
@@ -91,6 +138,16 @@ public:
         const TComputationContextPtr& context,
         const TDynamicComputationContextPtr& dynamicContext);
 
+    EInputAcknowledgementPolicy GetInputAcknowledgementPolicy(TStringBuf typeName) const;
+
+    //! Whether the registered computation class |typeName| declares origin-ordered output; false
+    //! for an unregistered class.
+    bool EmitsOriginOrderedOutput(TStringBuf typeName) const;
+
+    //! Whether the registered computation class |typeName| supports frontier input deduplication; false
+    //! for an unregistered class.
+    bool SupportsFrontierDeduplication(TStringBuf typeName) const;
+
     //! Instantiates the process function registered under |name|. Throws if |name| is unknown.
     IProcessFunctionBasePtr CreateProcessFunction(
         const std::string& name,
@@ -100,9 +157,22 @@ public:
     //! registration of |name|. |function| must be an instance created by CreateProcessFunction(|name|).
     ISyncProcessFunction* ViewProcessFunctionAsSync(const std::string& name, const IProcessFunctionBasePtr& function) const;
 
+    //! Returns whether the registered process function |name| implements #ISyncProcessFunction.
+    bool IsSyncProcessFunction(const std::string& name) const;
+
     //! Parses |spec|'s static `processing_function_parameters` into the type its processing
     //! function registered (an absent block parses as an empty map).
     NYTree::TYsonStructPtr ParseProcessFunctionParameters(const TComputationSpecPtr& spec) const;
+
+    //! Throws if |parameters| are not valid static parameters of the process function |name|, including unknown fields.
+    void ValidateStaticProcessFunctionParameters(
+        const std::string& name,
+        const NYTree::IMapNodePtr& parameters) const;
+
+    //! Validates per-node dynamic parameters of a resolved process function graph |spec|.
+    void ValidateProcessFunctionGraphDynamicParameters(
+        const TComputationSpecPtr& spec,
+        const NYTree::IMapNodePtr& parameters) const;
 
     //! Parses a dynamic `processing_function_parameters` node into the type |spec|'s processing
     //! function registered (a null |parameters| parses as an empty map).
@@ -247,14 +317,17 @@ public:
     IDescribeTraitsPtr CreateExternalStateManagerDescribeTraits(TStringBuf typeName, const TDescribeTraitsContext& context) const;
     IDescribeTraitsPtr CreateExternalStateJoinerDescribeTraits(TStringBuf typeName, const TDescribeTraitsContext& context) const;
 
-    void ValidateComputationSpec(const TComputationSpecPtr& spec) const;
-    void ValidateSourceSpec(const TSourceSpecPtr& spec) const;
-    void ValidateSinkSpec(const TSinkSpecPtr& spec) const;
-    void ValidateResourceSpec(const TResourceSpecPtr& spec) const;
-    void ValidateFileProviderSpec(const TFileProviderSpecPtr& spec) const;
+    void ValidateComputationSpec(const TComputationSpecPtr& spec, const TSpecValidationContext& context = {}) const;
+    void ValidateSourceSpec(const TSourceSpecPtr& spec, const TSpecValidationContext& context = {}) const;
+    //! Whether the registered source class |typeName| declares replay stability; false for an
+    //! unregistered class.
+    bool IsSourceReplayStable(TStringBuf typeName) const;
+    void ValidateSinkSpec(const TSinkSpecPtr& spec, const TSpecValidationContext& context = {}) const;
+    void ValidateResourceSpec(const TResourceSpecPtr& spec, const TSpecValidationContext& context = {}) const;
+    void ValidateFileProviderSpec(const TFileProviderSpecPtr& spec, const TSpecValidationContext& context = {}) const;
     void ValidateStreamSpec(const TStreamSpecPtr& spec) const;
-    void ValidateExternalStateManagerSpec(const TExternalStateManagerSpecPtr& spec) const;
-    void ValidateExternalStateJoinerSpec(const TExternalStateJoinerSpecPtr& spec) const;
+    void ValidateExternalStateManagerSpec(const TExternalStateManagerSpecPtr& spec, const TSpecValidationContext& context = {}) const;
+    void ValidateExternalStateJoinerSpec(const TExternalStateJoinerSpecPtr& spec, const TSpecValidationContext& context = {}) const;
 
     //! Whether the registered joiner class |typeName| is visitor-driven; ``false`` for an
     //! unregistered class (its existence is reported by #ValidateComputationSpec separately).
@@ -262,14 +335,21 @@ public:
 
     //! Recursively walks the (already-parsed) parameters struct and collects every
     //! YT-path ownership claim declared on a path-typed field via
-    //! `.AddOption(EYTPathOwnership)`. Each claimed path is normalized.
-    std::vector<TYTPathClaim> CollectYTPathClaims(const NYTree::TYsonStructPtr& parameters) const;
+    //! `.AddOption(EYTPathOwnership)` or `.AddOption(TYTPathOwnershipResolver)`. Each claimed path is normalized.
+    //! A path yields one claim per cluster in the union of its `cluster` and `clusters` attributes, or a claim on
+    //! |pipelineCluster| if both are unset.
+    std::vector<TYTPathClaim> CollectYTPathClaims(
+        const NYTree::TYsonStructPtr& parameters,
+        const std::optional<std::string>& pipelineCluster = std::nullopt) const;
 
     void ValidateYsonMessageType(TStringBuf name, const TYsonMessagePtr& ysonMessage) const;
 
     // Validate spec and return list of errors.
     // Possible errors: failed parsing, unrecognized fields.
-    std::vector<TError> ValidatePipelineSpecParseability(const NYTree::IMapNodePtr& specNode) const;
+    std::vector<TError> ValidatePipelineSpecParseability(
+        const NYTree::IMapNodePtr& specNode,
+        TParsedPipelineParameters* parsedParameters = nullptr,
+        const TSpecValidationContext& context = {}) const;
     std::vector<TError> ValidateDynamicPipelineSpecParseability(const TPipelineSpecPtr& spec, const NYTree::IMapNodePtr& dynamicSpecNode) const;
 
 protected:
@@ -284,12 +364,15 @@ private:
         TParametersFactory DynamicParametersFactory;
         TParametersFactory DynamicPartitionSpecFactory;
         TDescribeTraitsFactory DescribeTraitsFactory;
-        std::function<void(const TComputationSpec&)> ValidateSpec;
+        std::function<void(const TComputationSpec&, const TSpecValidationContext&)> ValidateSpec;
         //! The computation hosts a process function, so its spec must name a registered
         //! `processing_function` (validated at spec-parse time).
         bool RequiresProcessingFunction = false;
         //! The computation runs the hosted function's sync phase (validated at spec-parse time).
         bool InvokesProcessFunctionSync = false;
+        bool EmitsOriginOrderedOutput = false;
+        bool SupportsFrontierDeduplication = false;
+        EInputAcknowledgementPolicy InputAcknowledgementPolicy = EInputAcknowledgementPolicy::Unknown;
     };
 
     struct TProcessFunctionDescriptor
@@ -310,7 +393,8 @@ private:
         TParametersFactory DynamicParametersFactory;
         TParametersFactory DynamicPartitionSpecFactory;
         TDescribeTraitsFactory DescribeTraitsFactory;
-        std::function<void(const TSourceSpec&)> ValidateSpec;
+        std::function<void(const TSourceSpec&, const TSpecValidationContext&)> ValidateSpec;
+        bool ReplayStable = false;
     };
 
     struct TSinkDescriptor
@@ -320,7 +404,7 @@ private:
         TParametersFactory ParametersFactory;
         TParametersFactory DynamicParametersFactory;
         TDescribeTraitsFactory DescribeTraitsFactory;
-        std::function<void(const TSinkSpec&)> ValidateSpec;
+        std::function<void(const TSinkSpec&, const TSpecValidationContext&)> ValidateSpec;
     };
 
     struct TResourceDescriptor
@@ -329,7 +413,7 @@ private:
         std::function<IResourceControllerPtr(const TResourceControllerContextPtr& context, const TDynamicResourceControllerContextPtr& dynamicContext)> ControllerFactory;
         TParametersFactory ParametersFactory;
         TParametersFactory DynamicParametersFactory;
-        std::function<void(const TResourceSpec&)> ValidateSpec;
+        std::function<void(const TResourceSpec&, const TSpecValidationContext&)> ValidateSpec;
         bool SupportsFileProviderDiscovery = false;
     };
 
@@ -341,7 +425,7 @@ private:
             Factory;
         TParametersFactory ParametersFactory;
         TParametersFactory DynamicParametersFactory;
-        std::function<void(const TFileProviderSpec&)> ValidateSpec;
+        std::function<void(const TFileProviderSpec&, const TSpecValidationContext&)> ValidateSpec;
     };
 
     struct TExternalStateManagerDescriptor
@@ -353,7 +437,7 @@ private:
         TParametersFactory ParametersFactory;
         TParametersFactory DynamicParametersFactory;
         TDescribeTraitsFactory DescribeTraitsFactory;
-        std::function<void(const TExternalStateManagerSpec&)> ValidateSpec;
+        std::function<void(const TExternalStateManagerSpec&, const TSpecValidationContext&)> ValidateSpec;
     };
 
     struct TExternalStateJoinerDescriptor
@@ -365,7 +449,7 @@ private:
         TParametersFactory ParametersFactory;
         TParametersFactory DynamicParametersFactory;
         TDescribeTraitsFactory DescribeTraitsFactory;
-        std::function<void(const TExternalStateJoinerSpec&)> ValidateSpec;
+        std::function<void(const TExternalStateJoinerSpec&, const TSpecValidationContext&)> ValidateSpec;
         bool VisitorDriven = false;
     };
 

@@ -12,6 +12,7 @@
 #include <yt/yt/flow/library/cpp/common/state_client.h>
 
 #include <yt/yt/flow/library/cpp/misc/public.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/core/concurrency/scheduler_api.h>
 
@@ -53,6 +54,7 @@ public:
         return ConstructProcessFunction<TFunction>(context);
     }
 
+    //! Initializes |function| as a new job does: the names of its async processors must be unique.
     void InitProcessFunction(const IProcessFunctionBasePtr& function);
     void InitProcessFunction(
         const IProcessFunctionBasePtr& function,
@@ -84,6 +86,10 @@ public:
     void SetInvoker(IInvokerPtr invoker);
     void SetPrimaryRetryableClient(IRetryableClientPtr client);
 
+    //! Sets the runtime context that the result handlers of async processors get;
+    //! #TProcessFunctionTestHarness runs their tasks.
+    void SetResultHandlerContext(IRuntimeContextPtr context);
+
     //! Persists pending state into the in-memory tables.
     void Sync();
 
@@ -96,7 +102,8 @@ public:
     void PreloadEpoch(const IInputContextPtr& input);
 
     //! Commits internal state and every registered external store, ending an epoch. |enrollSync|,
-    //! if given, is offered each store's transaction to enroll end-of-epoch writes.
+    //! if given, runs once before state is synchronized and joiners are reset, using the first
+    //! store's transaction or a test transaction when there are no stores.
     void CommitEpoch(const std::function<void(const IRetryableTransactionPtr&)>& enrollSync = {});
 
     //! Registers a commit run by CommitEpoch. The callback receives the epoch's transaction and
@@ -112,26 +119,37 @@ public:
     //! passes to InitExternalStateClient). Lets a test plug in any IExternalStateManager — the
     //! in-memory simple one, or a real manager (e.g. a serializable-profile TProfileManager)
     //! constructed over a mock YT client.
-    void RegisterExternalState(TStringBuf name, IExternalStateManagerPtr manager);
+    void RegisterExternalState(const TStateName& name, IExternalStateManagerPtr manager);
 
     //! Convenience over RegisterExternalState: builds an in-memory simple manager, synced at
     //! every CommitEpoch, and returns it so the test can read the resulting state back via
     //! GetState(key) after the function ran.
     TInMemorySimpleExternalStateManagerPtr RegisterExternalState(
-        TStringBuf name,
+        const TStateName& name,
         NTableClient::TTableSchemaPtr stateSchema,
         NTableClient::TTableSchemaPtr keySchema = nullptr);
+    TInMemorySimpleExternalStateManagerPtr RegisterExternalState(
+        const TStateName& name,
+        NTableClient::TTableSchemaPtr stateSchema,
+        NTableClient::TTableSchemaPtr keySchema,
+        TExternalStateTimestampSpecPtr timestampSpec);
 
     //! Registers an arbitrary external state joiner under |name| (the name the function passes
-    //! to InitExternalStateClient for a read-only TJoinedStateKeyClient).
-    void RegisterExternalStateJoiner(TStringBuf name, IExternalStateJoinerPtr joiner);
+    //! to InitExternalStateClient for a read-only TJoinedStateKeyClient). Preload is manual;
+    //! Sync and CommitEpoch reset the joiner.
+    void RegisterExternalStateJoiner(const TStateName& name, IExternalStateJoinerPtr joiner);
 
     //! Convenience over RegisterExternalStateJoiner: builds an in-memory simple joiner and
     //! returns it so the test can seed per-key state via GetMutableState before the function runs.
     TInMemorySimpleExternalStateJoinerPtr RegisterExternalStateJoiner(
-        TStringBuf name,
+        const TStateName& name,
         NTableClient::TTableSchemaPtr stateSchema,
         NTableClient::TTableSchemaPtr keySchema = nullptr);
+    TInMemorySimpleExternalStateJoinerPtr RegisterExternalStateJoiner(
+        const TStateName& name,
+        NTableClient::TTableSchemaPtr stateSchema,
+        NTableClient::TTableSchemaPtr keySchema,
+        TExternalStateTimestampSpecPtr timestampSpec);
 
     //! Registers an internal state joiner under |name| reading this environment's own
     //! computation's internal state |stateName| (so a test can run the producing function and the
@@ -141,8 +159,8 @@ public:
     //! itself. Returns the spec so the test can also place it in the runtime context's spec
     //! (`SetSpec`) for functions that read `GetSpec()->StateJoiners`.
     TStateJoinerSpecPtr RegisterStateJoiner(
-        TStringBuf name,
-        TStringBuf stateName,
+        const TStateName& name,
+        const TStateName& stateName,
         NTableClient::TTableSchemaPtr keySchemaOverride = nullptr);
 
     //! Reads back the key state named |name| for |key| after the function ran. Persists
@@ -150,7 +168,7 @@ public:
     //! tables, so it both verifies persistence and avoids the one-provider-per-name limit
     //! of the live manager.
     template <class TState>
-    TState ReadKeyState(TStringBuf name, const TKey& key)
+    TState ReadKeyState(const TStateName& name, const TKey& key)
     {
         auto initContext = MakeReloadedInitContext();
         auto client = NConcurrency::WaitFor(initContext->CreateMutableStateKeyClient<TState>(name)).ValueOrThrow();
@@ -160,7 +178,7 @@ public:
 
     template <class TState>
         requires std::derived_from<TState, TRefCounted>
-    TIntrusivePtr<TState> ReadRefCountedKeyState(TStringBuf name, const TKey& key)
+    TIntrusivePtr<TState> ReadRefCountedKeyState(const TStateName& name, const TKey& key)
     {
         auto initContext = MakeReloadedInitContext();
         auto client = NConcurrency::WaitFor(initContext->CreateMutableStateKeyClient<TState>(name)).ValueOrThrow();
@@ -172,9 +190,9 @@ public:
     //! Reads back external state of type |TState| for |key| from the manager registered under
     //! |name|, after the function ran. Symmetric to ReadKeyState (which reads internal state).
     template <class TState>
-    TState ReadExternalKeyState(TStringBuf name, const TKey& key)
+    TState ReadExternalKeyState(const TStateName& name, const TKey& key)
     {
-        auto it = ExternalManagers_->find(ExtendStateNamePrefix(/*prefix*/ {}, name));
+        auto it = ExternalManagers_->find(CanonicalizeStateName(name));
         YT_VERIFY(it != ExternalManagers_->end());
         auto holder = DynamicPointerCast<TStateHolder<TState>>(it->second->GetState(key));
         YT_VERIFY(holder);
@@ -182,8 +200,8 @@ public:
     }
 
 private:
-    using TExternalManagerMap = THashMap<std::string, IExternalStateManagerPtr>;
-    using TExternalJoinerMap = THashMap<std::string, IExternalStateJoinerPtr>;
+    using TExternalManagerMap = THashMap<TStateName, IExternalStateManagerPtr>;
+    using TExternalJoinerMap = THashMap<TStateName, IExternalStateJoinerPtr>;
     using TStaticResourceMap = THashMap<TResourceId, IResourcePtr>;
 
     TJobStateManagerContextPtr ManagerContext_;
@@ -191,6 +209,10 @@ private:
     std::shared_ptr<TExternalManagerMap> ExternalManagers_;
     std::shared_ptr<TExternalJoinerMap> ExternalJoiners_;
     std::shared_ptr<TStaticResourceMap> StaticResources_;
+    //! The async processors registered since the last InitProcessFunction().
+    std::shared_ptr<THashSet<std::string>> AsyncProcessorNames_;
+    //! Shared with the init contexts, so a context set after Init reaches the result handlers.
+    std::shared_ptr<IRuntimeContextPtr> ResultHandlerContext_;
     NProfiling::TProfiler Profiler_;
     NHttp::IClientPtr HttpClient_;
     NHttp::IClientPtr HttpsClient_;

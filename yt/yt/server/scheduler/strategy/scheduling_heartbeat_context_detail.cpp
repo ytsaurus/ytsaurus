@@ -128,12 +128,9 @@ bool TSchedulingHeartbeatContextBase::CanSatisfyResourceRequest(
 
 bool TSchedulingHeartbeatContextBase::CanStartAllocation(
     const TJobResourcesWithQuota& allocationResourcesWithQuota,
+    bool considerDiskUsage,
     TEnumIndexedArray<EJobResourceWithDiskQuotaType, bool>* unsatisfiedResources) const
 {
-    // TODO(eshcherbin): Remove |IsFullHostGpuAllocation| and make this decision in scheduling policy.
-    // NB(omgronny): We ignore disk usage in case of full host GPU allocation.
-    auto considerDiskUsage = !IsFullHostGpuAllocation(allocationResourcesWithQuota.ToJobResources());
-
     auto diskRequest = allocationResourcesWithQuota.DiskQuota();
     if (DiscountMediumIndex_ && considerDiskUsage) {
         if (DiskResources_.DefaultMediumIndex == *DiscountMediumIndex_ && diskRequest.DiskSpaceWithoutMedium) {
@@ -141,8 +138,14 @@ bool TSchedulingHeartbeatContextBase::CanStartAllocation(
             diskRequest.DiskSpaceWithoutMedium.reset();
         }
 
-        i64 totalDiskQuotaDiscount = Discount_.DiscountMediumDiskQuota;
-        diskRequest.DiskSpacePerMedium[*DiscountMediumIndex_] = std::max(diskRequest.DiskSpacePerMedium[*DiscountMediumIndex_] - totalDiskQuotaDiscount, 0l);
+        auto it = diskRequest.DiskSpacePerMedium.find(*DiscountMediumIndex_);
+        if (it != diskRequest.DiskSpacePerMedium.end()) {
+            i64& diskSpace = it->second;
+            diskSpace = std::max(diskSpace - Discount_.DiscountMediumDiskQuota, i64{0});
+        } else if (!diskRequest && DiskResources_.DefaultMediumIndex == *DiscountMediumIndex_) {
+            // An empty quota still requires nonnegative space in the default medium.
+            diskRequest.DiskSpacePerMedium.emplace(*DiscountMediumIndex_, 0);
+        }
     }
 
     std::vector<TDiskQuota> diskRequests(DiskRequests_);
@@ -262,15 +265,11 @@ TJobResources TSchedulingHeartbeatContextBase::GetNodeFreeResourcesWithDiscount(
     return ResourceLimits_ - ResourceUsage_ + Discount_.JobResources;
 }
 
-TDiskResources TSchedulingHeartbeatContextBase::GetNodeFreeDiskResourcesWithDiscount(const TJobResources& allocationResources) const
+TDiskResources TSchedulingHeartbeatContextBase::GetNodeFreeDiskResourcesWithDiscount() const
 {
     auto diskResources = DiskResources_;
 
-    if (IsFullHostGpuAllocation(allocationResources)) {
-        for (auto& diskLocation : diskResources.DiskLocationResources) {
-            diskLocation.Usage = 0;
-        }
-    } else if (DiscountMediumIndex_) {
+    if (DiscountMediumIndex_) {
         auto& diskLocation = diskResources.DiskLocationResources.front();
         diskLocation.Usage = std::max(0l, diskLocation.Usage - Discount_.DiscountMediumDiskQuota);
     }
@@ -343,11 +342,6 @@ i64 TSchedulingHeartbeatContextBase::GetDiscountMediumQuota(const TDiskQuota& di
     }
 
     return quota;
-}
-
-bool TSchedulingHeartbeatContextBase::IsFullHostGpuAllocation(const TJobResources& allocationResources)
-{
-    return allocationResources.GetGpu() == NPolicy::FullHostGpuAllocationGpuDemand;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

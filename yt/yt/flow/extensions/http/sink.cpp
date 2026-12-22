@@ -1,7 +1,9 @@
 #include "sink.h"
 
+#include "transport/helpers.h"
+
 #include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/table_client/schema.h>
 
@@ -13,7 +15,7 @@
 #include <yt/yt/core/https/config.h>
 #include <yt/yt/core/misc/error.h>
 
-#include <library/cpp/yt/threading/spin_lock.h>
+#include <library/cpp/yt/system/spin_lock.h>
 
 #include <util/random/random.h>
 #include <util/string/hex.h>
@@ -121,128 +123,6 @@ std::optional<std::string> ResolveRedirectLocation(
 }
 
 } // namespace
-
-class TOrderedDeliveryQueue
-    : public TRefCounted
-{
-public:
-    TOrderedDeliveryQueue() = default;
-
-    TFuture<void> Enqueue(TFuture<void> deliveryFuture)
-    {
-        auto promise = NewPromise<void>();
-        ui64 deliveryId;
-        bool subscribe = false;
-        bool processCompletedDeliveries = false;
-        {
-            auto guard = Guard(Lock_);
-            deliveryId = NextDeliveryId_++;
-            if (TerminalError_) {
-                CompletedDeliveries_.emplace_back(promise, *TerminalError_);
-                if (!ProcessingCompletedDeliveries_) {
-                    ProcessingCompletedDeliveries_ = true;
-                    processCompletedDeliveries = true;
-                }
-            } else {
-                PendingDeliveries_.push_back({
-                    .Id = deliveryId,
-                    .Promise = promise,
-                });
-                subscribe = true;
-            }
-        }
-        if (subscribe) {
-            deliveryFuture.Subscribe(BIND(&TOrderedDeliveryQueue::OnDeliveryFinished, MakeStrong(this), deliveryId));
-        }
-        if (processCompletedDeliveries) {
-            ProcessCompletedDeliveries();
-        }
-        return promise.ToFuture();
-    }
-
-    std::optional<TError> GetTerminalError()
-    {
-        auto guard = Guard(Lock_);
-        return TerminalError_;
-    }
-
-private:
-    struct TPendingDelivery
-    {
-        ui64 Id;
-        TPromise<void> Promise;
-        std::optional<TError> Result;
-    };
-
-    void OnDeliveryFinished(ui64 deliveryId, const TError& error)
-    {
-        bool processCompletedDeliveries = false;
-        {
-            auto guard = Guard(Lock_);
-            if (PendingDeliveries_.empty() || deliveryId < PendingDeliveries_.front().Id) {
-                return;
-            }
-
-            auto index = deliveryId - PendingDeliveries_.front().Id;
-            if (index >= PendingDeliveries_.size()) {
-                return;
-            }
-            PendingDeliveries_[index].Result = error;
-
-            while (!PendingDeliveries_.empty() && PendingDeliveries_.front().Result) {
-                auto delivery = std::move(PendingDeliveries_.front());
-                PendingDeliveries_.pop_front();
-                auto result = *delivery.Result;
-                CompletedDeliveries_.emplace_back(std::move(delivery.Promise), result);
-                if (!result.IsOK()) {
-                    TerminalError_ = result;
-                    for (auto& pendingDelivery : PendingDeliveries_) {
-                        CompletedDeliveries_.emplace_back(std::move(pendingDelivery.Promise), result);
-                    }
-                    PendingDeliveries_.clear();
-                    break;
-                }
-            }
-
-            if (!CompletedDeliveries_.empty() && !ProcessingCompletedDeliveries_) {
-                ProcessingCompletedDeliveries_ = true;
-                processCompletedDeliveries = true;
-            }
-        }
-
-        if (processCompletedDeliveries) {
-            ProcessCompletedDeliveries();
-        }
-    }
-
-    void ProcessCompletedDeliveries()
-    {
-        while (true) {
-            std::deque<std::pair<TPromise<void>, TError>> completedDeliveries;
-            {
-                auto guard = Guard(Lock_);
-                if (CompletedDeliveries_.empty()) {
-                    ProcessingCompletedDeliveries_ = false;
-                    return;
-                }
-                std::swap(completedDeliveries, CompletedDeliveries_);
-            }
-
-            for (auto& [promise, result] : completedDeliveries) {
-                promise.Set(std::move(result));
-            }
-        }
-    }
-
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, Lock_);
-    ui64 NextDeliveryId_ = 0;
-    std::optional<TError> TerminalError_;
-    std::deque<TPendingDelivery> PendingDeliveries_;
-    std::deque<std::pair<TPromise<void>, TError>> CompletedDeliveries_;
-    bool ProcessingCompletedDeliveries_ = false;
-};
-
-DEFINE_REFCOUNTED_TYPE(TOrderedDeliveryQueue);
 
 class TAsyncHttpRequest
     : public TRefCounted
@@ -464,15 +344,12 @@ TAsyncHttpClients CreateAsyncHttpClients(
     const TAsyncHttpSinkParameters& parameters,
     const NConcurrency::IPollerPtr& poller)
 {
+    const int maxIdleConnections = parameters.KeepAlive ? parameters.MaxIdleConnections : 0;
     auto httpConfig = New<NHttp::TClientConfig>();
-    httpConfig->MaxRedirectCount = 0;
-    httpConfig->MaxIdleConnections = parameters.KeepAlive ? parameters.MaxIdleConnections : 0;
-    httpConfig->OmitQuestionMarkForEmptyQuery = true;
+    ConfigureDirectHttpClient(*httpConfig, maxIdleConnections);
 
     auto httpsConfig = New<NHttps::TClientConfig>();
-    httpsConfig->MaxRedirectCount = 0;
-    httpsConfig->MaxIdleConnections = parameters.KeepAlive ? parameters.MaxIdleConnections : 0;
-    httpsConfig->OmitQuestionMarkForEmptyQuery = true;
+    ConfigureDirectHttpClient(*httpsConfig, maxIdleConnections);
 
     return {
         .Http = NHttp::CreateClient(std::move(httpConfig), poller),
@@ -482,9 +359,7 @@ TAsyncHttpClients CreateAsyncHttpClients(
 
 TFuture<void> DrainAsyncHttpResponse(const NHttp::IResponsePtr& response)
 {
-    return response->Read().Apply(BIND([response] (TSharedRef chunk) {
-        return chunk.Empty() ? OKFuture : DrainAsyncHttpResponse(response);
-    }));
+    return ReadHttpResponseBody(response);
 }
 
 TAsyncHttpRequestExecutor::TAsyncHttpRequestExecutor(
@@ -627,7 +502,7 @@ std::optional<i64> TAsyncHttpSinkController::GetReceiverChannelCount()
 TAsyncHttpSink::TAsyncHttpSink(
     TSinkContextPtr context,
     TDynamicSinkContextPtr dynamicContext)
-    : TDelegatingAsyncSinkBase(std::move(context), std::move(dynamicContext))
+    : TOrderedAsyncSinkBase(std::move(context), std::move(dynamicContext))
     , PayloadColumn_(GetParameters()->PayloadColumn)
 {
     if (GetSpec()->InputStreamIds.size() != 1) {
@@ -684,14 +559,14 @@ void TAsyncHttpSink::DoInit(const std::string& producerId)
     Y_UNUSED(producerId);
 }
 
-std::pair<TFuture<void>, ui64> TAsyncHttpSink::DoDistribute(
+TFuture<void> TAsyncHttpSink::DoDistribute(
     const TOutputMessageConstPtr& message,
     i64 seqNo)
 {
     Y_UNUSED(seqNo);
 
     if (auto terminalError = OrderedDeliveryQueue_->GetTerminalError()) {
-        return {MakeFuture<void>(std::move(*terminalError)), static_cast<ui64>(message->ByteSize)};
+        return MakeFuture<void>(std::move(*terminalError));
     }
 
     auto value = GetColumn(*message, PayloadColumn_);
@@ -707,7 +582,7 @@ std::pair<TFuture<void>, ui64> TAsyncHttpSink::DoDistribute(
         deliveryFuture = MakeFuture<void>(
             TError("Async HTTP payload column must contain a String or null value"));
     }
-    return {OrderedDeliveryQueue_->Enqueue(std::move(deliveryFuture)), static_cast<ui64>(message->ByteSize)};
+    return OrderedDeliveryQueue_->Enqueue(std::move(deliveryFuture));
 }
 
 } // namespace NYT::NFlow

@@ -22,6 +22,7 @@ PY_SRCS(
     yt_dashboards/bundle_ui/resources.py
     yt_dashboards/bundle_ui/user_load.py
     yt_dashboards/cache.py
+    yt_dashboards/chaos_bundle.py
     yt_dashboards/chyt.py
     yt_dashboards/cluster_resources.py
     yt_dashboards/cluster_workloads.py
@@ -43,6 +44,7 @@ PY_SRCS(
     yt_dashboards/flow/diagnostics.py
     yt_dashboards/flow/distributed_throttler.py
     yt_dashboards/flow/event_time.py
+    yt_dashboards/flow/frontier_deduplication.py
     yt_dashboards/flow/general.py
     yt_dashboards/flow/key_visitor.py
     yt_dashboards/flow/message_transfering.py
@@ -62,6 +64,7 @@ PY_SRCS(
     yt_dashboards/sequoia_replicas.py
     yt_dashboards/table_dispersion.py
     yt_dashboards/table_replication.py
+    yt_dashboards/tablet_balancer.py
     yt_dashboards/user_load.py
 )
 
@@ -75,6 +78,7 @@ ELSE()
     PY_SRCS(
         TOP_LEVEL
         yt_dashboards/common/settings.py
+        yt_dashboards/id_to_path_updater.py
         yt_dashboards/yandex_constants.py
     )
 ENDIF()

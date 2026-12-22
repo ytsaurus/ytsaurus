@@ -16,6 +16,7 @@ DEFINE_ENUM(EOrderRelation,
     (Equal)
     (GreaterOrEqual)
     (Greater)
+    (NotEqual)
 );
 
 struct TRangeFilterOptions
@@ -67,6 +68,10 @@ std::optional<NQueryClient::NAst::TLiteralValue> TryExtractSingleLiteralValue(
 std::vector<NQueryClient::NAst::TReference> ExtractAllReferences(const NQueryClient::NAst::TExpressionList& exprs);
 
 std::optional<NQueryClient::NAst::TReference> TryExtractReference(const NQueryClient::NAst::TExpressionList& exprs);
+
+bool HasScalarOperands(const NQueryClient::NAst::TBinaryOpExpression& binaryExpr);
+
+TError CheckScalarLogicalOperand(const NQueryClient::NAst::TExpressionList& operand);
 
 ////////////////////////////////////////////////////////////////////////////////
 

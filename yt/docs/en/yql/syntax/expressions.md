@@ -15,7 +15,7 @@ SELECT "fo" || "o";
 ```
 
 
-## Matching a string by pattern {#check-match}
+## Matching a string by pattern {#check-match} {#like} {#regexp} {#escape}
 
 `REGEXP` and `RLIKE` are aliases and offer a short way to record for a [Re2::Grep](../udf/list/re2.md#match) call. `MATCH` — similar to [Re2::Match](../udf/list/re2.md#match).
 
@@ -71,6 +71,16 @@ WHERE key LIKE 'foo%bar';
 The operators `+`, `-`, `*`, `/`, `%` are defined for [primitive data types](../types/primitive.md) that are variations of numbers.
 
 For the Decimal data type, bankers rounding is used (to the nearest even integer).
+
+Starting with language version [2026.02](../changelog/2026.02.md#expressions), arithmetic operators support operands of different `Decimal(N, M)` types. YQL automatically converts both operands to a common `Decimal` type.
+
+YQL takes the maximum number of digits on each side of the decimal point separately. For example, `Decimal(10, 3)` and `Decimal(10, 2)` require eight digits before the decimal point and three after it.
+
+```yql
+SELECT Decimal("10", 10, 3) + Decimal("10", 10, 2) AS sum; -- 20, type Decimal(11, 3)
+```
+
+The query fails if the common type requires more than 35 digits. For example, `Decimal(35, 0)` and `Decimal(35, 35)` require 35 digits before the decimal point and another 35 after it.
 
 #### Examples
 
@@ -436,7 +446,7 @@ Semantics of a table expression depends on the context where it is used. In YQL,
 
     In this case, table expressions work as expected: for example, `$input = SELECT a, b, c FROM T; SELECT * FROM $input` returns a table with three columns.
 
-    The table context also appears after [UNION [ALL]](select/operators.md#union), [INTERSECT [ALL]](select/operators.md#intersect), [EXCEPT [ALL]](select/operators.md#except), [JOIN](join.md#join), [PROCESS](process.md#process), and [REDUCE](reduce.md#reduce).
+    The table context also appears after [UNION [ALL]](select/operators.md#union), [INTERSECT [ALL]](select/operators.md#intersect), [EXCEPT [ALL]](select/operators.md#except), [JOIN](join.md), [PROCESS](process.md), and [REDUCE](reduce.md).
 
 * Vector context: after [IN](#in). In this context, the table expression must contain exactly one column (the name of this column doesn't affect the expression result in any way).
 
@@ -446,7 +456,7 @@ Semantics of a table expression depends on the context where it is used. In YQL,
 
 The order of rows in a table context, the order of elements in a vector context, and the rule for selecting a value from a scalar context (if multiple values are returned), aren't defined. This order also cannot be affected by `ORDER BY`: `ORDER BY` without `LIMIT` is ignored in table expressions with a warning, and `ORDER BY` with `LIMIT` defines a set of elements rather than the order within that set.
 
-There is an exception to this rule. A named expression containing [PROCESS](process.md#process), when used in scalar context, behaves as if it existed in table context:
+There is an exception to this rule. A named expression containing [PROCESS](process.md), when used in scalar context, behaves as if it existed in table context:
 
 ```yql
 $input = SELECT 1 AS key, 2 AS value;

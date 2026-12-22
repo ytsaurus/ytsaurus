@@ -6,8 +6,8 @@
 
 #include <yt/yt/ytlib/api/native/public.h>
 
-#include <library/cpp/yt/threading/atomic_object.h>
-#include <library/cpp/yt/threading/spin_lock.h>
+#include <library/cpp/yt/system/atomic_object.h>
+#include <library/cpp/yt/system/spin_lock.h>
 
 namespace NYT::NDynamicConfig {
 
@@ -81,6 +81,9 @@ public:
     //! is loaded for the first time.
     TFuture<void> GetConfigLoadedFuture() const;
 
+    //! Applies a saved effective config; returns false on failure.
+    bool LoadConfigFromSnapshot(const NYTree::IMapNodePtr& configNode);
+
     //! Schedules dynamic config out of band.
     TFuture<void> ScheduleOutOfBandUpdate() const;
 
@@ -89,6 +92,15 @@ protected:
     virtual std::vector<std::string> GetInstanceTags() const;
 
 private:
+    struct TConfigFetch
+    {
+        //! Null if absent.
+        NYson::TYsonString Config;
+        std::vector<std::string> InstanceTags;
+
+        bool operator==(const TConfigFetch& other) const = default;
+    };
+
     const TDynamicConfigManagerOptions Options_;
     const TDynamicConfigManagerConfigPtr Config_;
 
@@ -100,7 +112,7 @@ private:
 
     const NLogging::TLogger Logger;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, SpinLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, SpinLock_);
     TError UpdateError_;
     TError UnrecognizedOptionError_;
     NYTree::IMapNodePtr UnrecognizedOptions_;
@@ -113,6 +125,9 @@ private:
 
     std::vector<std::string> InstanceTags_;
 
+    //! The fetch behind #AppliedConfigNode_.
+    std::optional<TConfigFetch> LastProcessedFetch_;
+
     //! This promise becomes set when dynamic config was loaded
     //! for the first time.
     const TPromise<void> ConfigLoadedPromise_ = NewPromise<void>();
@@ -123,10 +138,12 @@ private:
     //! Throws on error.
     bool TryUpdateConfig();
 
+    bool ApplyConfigNode(NYTree::IMapNodePtr configNode, NYTree::IMapNodePtr sourceConfigNode);
+
     void DoBuildOrchid(NYson::IYsonConsumer* consumer) const;
 
     //! Returns the list of last config update attempt errors when spinlock is already guarded.
-    std::vector<TError> LockedGetErrors(const TGuard<NThreading::TSpinLock>& guard) const;
+    std::vector<TError> LockedGetErrors(const TGuard<TSpinLock>& guard) const;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

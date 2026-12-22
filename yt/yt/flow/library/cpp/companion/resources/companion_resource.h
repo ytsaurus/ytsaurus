@@ -11,7 +11,9 @@
 
 #include <yt/yt/core/concurrency/public.h>
 
+#include <yt/yt/core/misc/backoff_strategy.h>
 #include <yt/yt/core/misc/config.h>
+
 #include <yt/yt/core/ytree/yson_struct.h>
 
 #include <atomic>
@@ -33,7 +35,7 @@ struct TCompanionResourceParameters
     //! Interval between idempotent keep-alive init commands.
     TDuration KeepAliveInterval;
 
-    //! Backoff for retrying an init command that returned an error during Load.
+    //! Backoff for resource delivery and waiting for generations to agree.
     TExponentialBackoffOptions InitBackoff;
 
     REGISTER_YSON_STRUCT(TCompanionResourceParameters);
@@ -55,7 +57,44 @@ DEFINE_REFCOUNTED_TYPE(TCompanionResourceParameters);
 class TCompanionResource
     : public TResourceBase
 {
+    struct TPublicationState
+    {
+        TDynamicResourceContextPtr DynamicContext;
+        TResourceRevisionPtr ResourceRevision;
+        ui64 ConfigurationGeneration = 0;
+        std::vector<TCompanionResourceInstanceReference> Dependencies;
+    };
+
 public:
+    //! A consistent set of generations for both resource initialization and job info.
+    class TGraphSnapshot
+    {
+    public:
+        std::vector<TCompanionResourceInstanceReference> GetReferences(
+            const THashMap<TResourceInstanceId, TResourceId>& aliases) const;
+        void InitInCompanion(
+            const ICompanionClientPtr& client,
+            std::optional<i64> companionProcessId) const;
+
+        //! Initializes the job channel, refreshing the snapshot on transient unavailability.
+        void InitForJob(
+            const ICompanionClientPtr& client,
+            std::optional<i64> companionProcessId,
+            const IStatusProfilerPtr& statusProfiler);
+
+    private:
+        friend class TCompanionResource;
+
+        std::vector<std::pair<TCompanionResourcePtr, TPublicationState>> Resources_;
+        THashMap<TResourceInstanceId, TBackoffStrategy> Backoffs_;
+
+        void Capture(
+            const std::vector<TCompanionResourcePtr>& graph,
+            bool waitForDependencies,
+            const TPublicationState* rootState = nullptr);
+        std::optional<TDuration> NextBackoff(const TCompanionResourcePtr& resource);
+    };
+
     YT_FLOW_EXTEND_PARAMETERS(TCompanionResourceParameters);
 
     TCompanionResource(TResourceContextPtr context, TDynamicResourceContextPtr dynamicContext);
@@ -74,11 +113,6 @@ public:
         const ICompanionClientPtr& client,
         std::optional<i64> companionProcessId = std::nullopt) const;
 
-    //! Resolves the currently managed object for this resource id. A stale
-    //! object may remain referenced by a long-lived computation after preload
-    //! recreation, so graph traversal must not use it directly.
-    TCompanionResourcePtr GetCurrentResource() const;
-
     //! Returns the exact resource reference, optionally exposed under |alias|.
     TCompanionResourceInstanceReference GetReference(std::optional<TResourceId> alias = std::nullopt) const;
 
@@ -86,7 +120,9 @@ public:
     std::vector<TCompanionResourcePtr> GetCompanionResourceGraph() const;
 
     //! Returns exact references for the full dependency graph. Only this resource
-    //! is exposed under |alias|; dependency-local aliases stay private.
+    //! is exposed under |alias|; dependency-local aliases stay private. Throws
+    //! while a dependency change is still propagating through the graph. Retry
+    //! after backoff or use #CaptureGraph() from a fiber and call #TGraphSnapshot::GetReferences().
     std::vector<TCompanionResourceInstanceReference> GetCompanionResourceReferences(
         std::optional<TResourceId> alias = std::nullopt) const;
 
@@ -96,6 +132,10 @@ public:
 
     //! Fired after a new prepared generation is accepted by the primary companion.
     DEFINE_SIGNAL(void(), CompanionStateChanged);
+
+    //! Captures the applied generations of |roots| and their shared dependencies.
+    //! Waits for them to agree up to the configured init backoff limit. Must be called from a fiber.
+    static TGraphSnapshot CaptureGraph(const std::vector<TCompanionResourcePtr>& roots);
 
 protected:
     //! Resolves the companion manager among |dependencies| and mints the
@@ -112,32 +152,23 @@ protected:
     virtual TFuture<TResourceRevisionPtr> PrepareResourceRevision(
         const TResourceRevisionPtr& targetRevision);
 
+    //! Returns the client of the primary companion channel; set once #Load() completes.
+    const ICompanionClientPtr& GetCompanionClient() const;
+
 private:
     struct TCompanionDependency
     {
         TResourceId ResourceId;
         TResourceId Alias;
-        //! Fallback only for tests and standalone contexts without a resource manager.
-        TWeakPtr<TCompanionResource> InitialResource;
-    };
-
-    struct TPublicationState
-    {
-        TDynamicResourceContextPtr DynamicContext;
-        TResourceRevisionPtr ResourceRevision;
-        ui64 ConfigurationGeneration = 0;
+        TCompanionResourcePtr Resource;
     };
 
     void DoLoad(const THashMap<TResourceId, IResourcePtr>& dependencies);
-    TCompanionResourcePtr GetCurrentDependencyResource(
-        const TCompanionDependency& dependency) const;
-    //! Initializes this resource and its dependency graph in topological order.
-    //! |publicationState|, when given, applies to this resource only;
-    //! dependencies always init with their applied state.
-    void InitGraphInCompanion(
-        const ICompanionClientPtr& client,
-        std::optional<i64> companionProcessId,
-        const TPublicationState* publicationState = nullptr) const;
+    TCompanionResourceInstanceReference MakeReference(
+        ui64 configurationGeneration,
+        std::optional<TResourceId> alias) const;
+    void PublishPreparedState(const TPublicationState& state);
+    bool ShouldRetryPublication(const TPublicationState& state, ECompanionResourceExecuteStatus status) const;
     void InitSelfInCompanion(
         const ICompanionClientPtr& client,
         std::optional<i64> companionProcessId,
@@ -146,8 +177,10 @@ private:
         THashSet<TResourceInstanceId>* visiting,
         THashSet<TResourceInstanceId>* collected,
         std::vector<TCompanionResourcePtr>* result) const;
-    TPublicationState GetPreparedPublicationState() const;
-    TPublicationState GetAppliedPublicationState() const;
+    std::vector<TCompanionResourceInstanceReference> GetDependencyReferences() const;
+    void PublishWithCurrentDependencies(bool onlyIfChanged);
+    void OnDependencyChanged();
+    const TPublicationState& GetAppliedPublicationStateGuarded(const TGuard<TSpinLock>& guard) const;
     NYson::TYsonString BuildInitArgument(const TPublicationState& state) const;
     TCompanionResourceExecuteResponsePtr ExecuteCommand(
         const ICompanionClientPtr& client,
@@ -167,8 +200,7 @@ private:
     std::optional<TPublicationState> TrySetPreparedPublicationState(
         const TDynamicResourceContextPtr& dynamicContext,
         const TResourceRevisionPtr& resourceRevision,
-        std::optional<ui64> preparationEpoch,
-        bool advanceGeneration);
+        std::optional<ui64> preparationEpoch);
     void PrepareAndPublish(
         ui64 preparationEpoch,
         const TDynamicResourceContextPtr& dynamicContext);
@@ -178,15 +210,24 @@ private:
         std::optional<i64> companionProcessId) const;
     void KeepAlive();
 
+    static TGraphSnapshot DoCaptureGraph(
+        const std::vector<TCompanionResourcePtr>& graph,
+        bool waitForDependencies,
+        const TPublicationState* rootState = nullptr);
+
+private:
+    //! Retries of resource delivery to the companion.
+    const NProfiling::TCounter InitRetryCounter_;
     ICompanionClientPtr CompanionClient_;
     std::vector<TCompanionDependency> CompanionDependencies_;
+    TClosure DependencyChangedCallback_;
     NConcurrency::TPeriodicExecutorPtr KeepAliveExecutor_;
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, PublicationLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, PublicationLock_);
     TPublicationState PreparedPublicationState_;
     std::optional<TPublicationState> AppliedPublicationState_;
     ui64 PreparationEpoch_ = 0;
     TDynamicResourceContextPtr PreparingDynamicContext_;
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, CompanionClientsLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, CompanionClientsLock_);
     mutable THashMap<i64, ICompanionClientPtr> CompanionClientsByProcessId_;
     //! Accessed only from the resource invoker.
     bool FirstKeepAliveTickSkipped_ = false;

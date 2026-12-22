@@ -25,7 +25,7 @@ target_link_libraries(scheduler_simulator PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   yt-tools-scheduler_simulator
   cpp-yt-phdr_cache

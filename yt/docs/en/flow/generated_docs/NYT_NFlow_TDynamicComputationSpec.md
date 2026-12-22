@@ -7,29 +7,34 @@ Source: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/librar
 || **Parameter** | **Description** ||
 || `batch_duration` | **Type**: [TDuration](./all_yson_structs#TDuration)
 **Default value**: `1s`
-Maximum time to collect an input batch. ||
+Maximum time to collect an input batch. For {{product-name}} queues, a non-full batch keeps collecting until this time passes since the previous batch; after a non-full queue response, the next request is also made no earlier than that moment. ||
 || `max_rows_per_batch` | **Type**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
 **Default value**: `1K`
-Maximum size of an input batch in rows. Calculated separately for `input_streams`, `timer_streams`, and for each of the `source_streams`. ||
+Maximum size of an input batch in rows. Calculated separately for `input_streams`, `timer_streams`, and for each of the `source_streams`. For {{product-name}} queues, unpacked Flow messages are counted; a batch may exceed the limit by one queue row. ||
 || `max_bytes_per_batch` | **Type**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
 **Default value**: `10Mi`
-Maximum size of an input batch in bytes. Calculated similarly to `max_rows_per_batch`. ||
+Maximum size of an input batch in bytes. Calculated similarly to `max_rows_per_batch`. For {{product-name}} queues, the size of unpacked messages is counted; the limit may be exceeded as for `max_rows_per_batch`. ||
 || `max_keys_per_batch` | **Type**: `std::optional<`[NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)`>`
  ||
+|| `source_read_delay_estimator` | **Type**: `NYT::TIntrusivePtr<`[NYT::NFlow::TSourceReadDelayEstimatorSpec](./all_yson_structs#NYT_NFlow_TSourceReadDelayEstimatorSpec)`>`
+**Default value**: `{}`
+Controls Offered and eligible unread Ready estimation in Swift ordered sources with nonempty `watermark_alignment.read_delays`. Estimation always applies; this section only changes its parameters. Learning follows the source key across partition restarts. Unknown estimates remain unknown. ||
 || `draining` | **Type**: `bool`
 **Default value**: `false`
 The `Draining` mode is used to drain the pipeline. In this mode, the `Computation` stops running timers and fetching new events from the `Source`.
 
 The `stop-pipeline` command stops the entire pipeline through a full drain. You can set this mode for individual `Computation` nodes for debugging. ||
+|| `drained_batch_period` | **Type**: `std::optional<`[TDuration](./all_yson_structs#TDuration)`>`
+Limits the wait before the input buffer returns the next batch after a partial or empty batch. In `Draining` mode, once all input streams in the current generation are `Drained` or `Completed`, the buffer uses the shorter of `batch_duration` and `drained_batch_period`. If you omit `drained_batch_period`, the limit is 15 seconds. The minimum duration is 1 ms. Set `drained_batch_period` to `#` to disable this limit and use `batch_duration` alone. ||
 || `empty_batch_backoff` | **Type**: [TDuration](./all_yson_structs#TDuration)
 **Default value**: `250ms`
-If the epoch is empty, the `Computation` sleeps for the specified additional time. We do not recommend setting this parameter to less than 100 ms. ||
+Maximum additional wait after an empty epoch. Reconfiguring the computation or changing the state of an input stream can shorten or skip this wait. We recommend setting this parameter to at least 100 ms. ||
 || `lease_check_period` | **Type**: [TDuration](./all_yson_structs#TDuration)
 **Default value**: `1m`
  ||
 || `retryable_request` | **Type**: `NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicRetryableRequestSpec](./all_yson_structs#NYT_NFlow_TDynamicRetryableRequestSpec)`>`
 **Default value**: `{}`
- ||
+Retry policy for the main computation YT client and transaction manager. Separate clients created by extensions may use their own retry settings. ||
 || `tracer` | **Type**: `NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicPartitionTracerSpec](./all_yson_structs#NYT_NFlow_TDynamicPartitionTracerSpec)`>`
 **Default value**: `{}`
  ||
@@ -37,25 +42,28 @@ If the epoch is empty, the `Computation` sleeps for the specified additional tim
 **Default value**: `{}`
 Arbitrary dynamic parameters of the `Computation` class. ||
 || `processing_function_parameters` | **Type**: `NYT::TIntrusivePtr<NYT::NYTree::IMapNode>`
-Dynamic process-function parameters. Their type is declared in `YT_FLOW_DEFINE_PROCESS_FUNCTION` registration. ||
-|| `source_streams` | **Type**: `THashMap<NYT::NFlow::TStrongIdentifierTypedef<NYT::NFlow::TStreamIdTag>, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicSourceSpec](./all_yson_structs#NYT_NFlow_TDynamicSourceSpec)`>>`
+Dynamic process-function parameters. Their type is declared in `YT_FLOW_DEFINE_PROCESS_FUNCTION` registration. For a process function graph, it contains the dynamic parameters of the nodes in `nodes`. ||
+|| `source_streams` | **Type**: `THashMap<`[NYT::NFlow::TStreamId](./all_yson_structs#NYT_NFlow_TStreamId)`, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicSourceSpec](./all_yson_structs#NYT_NFlow_TDynamicSourceSpec)`>>`
 **Default value**: `{}`
 Dynamic parameters of all `Sources`. ||
-|| `key_visitor_streams` | **Type**: `THashMap<NYT::NFlow::TStrongIdentifierTypedef<NYT::NFlow::TStreamIdTag>, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicKeyVisitorStreamSpec](./all_yson_structs#NYT_NFlow_TDynamicKeyVisitorStreamSpec)`>>`
+|| `key_visitor_streams` | **Type**: `THashMap<`[NYT::NFlow::TStreamId](./all_yson_structs#NYT_NFlow_TStreamId)`, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicKeyVisitorStreamSpec](./all_yson_structs#NYT_NFlow_TDynamicKeyVisitorStreamSpec)`>>`
 **Default value**: `{}`
  ||
-|| `sinks` | **Type**: `THashMap<NYT::NFlow::TStrongIdentifierTypedef<NYT::NFlow::TSinkIdTag>, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicSinkSpec](./all_yson_structs#NYT_NFlow_TDynamicSinkSpec)`>>`
+|| `sinks` | **Type**: `THashMap<`[NYT::NFlow::TSinkId](./all_yson_structs#NYT_NFlow_TSinkId)`, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicSinkSpec](./all_yson_structs#NYT_NFlow_TDynamicSinkSpec)`>>`
 **Default value**: `{}`
 Dynamic parameters of all `Sinks`. ||
-|| `external_state_managers` | **Type**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicExternalStateManagerSpec](./all_yson_structs#NYT_NFlow_TDynamicExternalStateManagerSpec)`>>`
+|| `external_state_managers` | **Type**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicExternalStateManagerSpec](./all_yson_structs#NYT_NFlow_TDynamicExternalStateManagerSpec)`>>`
 **Default value**: `{}`
  ||
-|| `external_state_joiners` | **Type**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicExternalStateJoinerSpec](./all_yson_structs#NYT_NFlow_TDynamicExternalStateJoinerSpec)`>>`
+|| `external_state_joiners` | **Type**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicExternalStateJoinerSpec](./all_yson_structs#NYT_NFlow_TDynamicExternalStateJoinerSpec)`>>`
 **Default value**: `{}`
  ||
-|| `state_joiners` | **Type**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicStateJoinerSpec](./all_yson_structs#NYT_NFlow_TDynamicStateJoinerSpec)`>>`
+|| `state_joiners` | **Type**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicStateJoinerSpec](./all_yson_structs#NYT_NFlow_TDynamicStateJoinerSpec)`>>`
 **Default value**: `{}`
  ||
+|| `async_processors` | **Type**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicAsyncProcessorSpec](./all_yson_structs#NYT_NFlow_TDynamicAsyncProcessorSpec)`>>`
+**Default value**: `{}`
+Limits of the async processors of the `Computation` by processor name, that is, the name passed to `IJobInitContext::InitAsyncProcessor`, or to `IRuntimeInitContext::InitAsyncProcessor` in a process function. A processor without an entry uses the default limits. A job fails if an entry names a processor that the `Computation` does not register. ||
 || `state_manager` | **Type**: `NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicStateManagerSpec](./all_yson_structs#NYT_NFlow_TDynamicStateManagerSpec)`>`
 **Default value**: `{}`
  ||
@@ -74,22 +82,19 @@ Dynamic parameters of all `Sinks`. ||
 || `timer_store_byte_size_limit` | **Type**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
 **Default value**: `100Mi`
  ||
-|| `output_store_count_limit` | **Type**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
-**Default value**: `1G`
- ||
-|| `output_store_byte_size_limit` | **Type**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
-**Default value**: `100Gi`
- ||
 || `blocked_time_window` | **Type**: [TDuration](./all_yson_structs#TDuration)
 **Default value**: `10m`
 Averaging window for the share of time the job spent blocked on each limit (`blocked_share` in diagnostics). The share is normalized to the job lifetime, so a job blocked from the start shows `~1` regardless of its age. ||
-|| `input_rows_throttler_id` | **Type**: `std::optional<NYT::NFlow::TStrongIdentifierTypedef<NYT::NFlow::TThrottlerIdTag>>`
+|| `stale_input_boost_age` | **Type**: [TDuration](./all_yson_structs#TDuration)
+**Default value**: `2h`
+Input messages older than this by `SystemTimestamp` are processed before fresher messages, regardless of [stream priorities](../concepts/ordering.md#stream-priorities) and `stream_delays`; priority still applies among them. Under sustained overload, this can slow down higher-priority streams. `0` disables the boost and keeps priority strict. ||
+|| `input_rows_throttler_id` | **Type**: `std::optional<`[NYT::NFlow::TThrottlerId](./all_yson_structs#NYT_NFlow_TThrottlerId)`>`
 Throttler ID for limiting the message processing rate. If set, before each iteration the `Computation` waits for a quota equal to the number of messages in the input batch. The ID must be present in `dynamic_spec/throttlers`. For more information, see [Distributed Throttler](../concepts/distributed_throttler.md). ||
-|| `input_bytes_throttler_id` | **Type**: `std::optional<NYT::NFlow::TStrongIdentifierTypedef<NYT::NFlow::TThrottlerIdTag>>`
+|| `input_bytes_throttler_id` | **Type**: `std::optional<`[NYT::NFlow::TThrottlerId](./all_yson_structs#NYT_NFlow_TThrottlerId)`>`
 Similar to `input_rows_throttler_id`, but quotas the total `byte_size` of messages in the batch &mdash; the system size of their serialized representation. ||
-|| `input_rows_throttler_class_id` | **Type**: `std::optional<NYT::NFlow::TStrongIdentifierTypedef<NYT::NFlow::TQuotaClassIdTag>>`
+|| `input_rows_throttler_class_id` | **Type**: `std::optional<`[NYT::NFlow::TQuotaClassId](./all_yson_structs#NYT_NFlow_TQuotaClassId)`>`
 Quota class for the `input_rows_throttler_id` throttler. The class must be declared by that throttler; `default` selects the reserved class with weight `1.0`. Requires `input_rows_throttler_id` to be set. ||
-|| `input_bytes_throttler_class_id` | **Type**: `std::optional<NYT::NFlow::TStrongIdentifierTypedef<NYT::NFlow::TQuotaClassIdTag>>`
+|| `input_bytes_throttler_class_id` | **Type**: `std::optional<`[NYT::NFlow::TQuotaClassId](./all_yson_structs#NYT_NFlow_TQuotaClassId)`>`
 Quota class for the `input_bytes_throttler_id` throttler. The class must be declared by that throttler; `default` selects the reserved class with weight `1.0`. Requires `input_bytes_throttler_id` to be set. ||
 || `skip_if_expression` | **Type**: `std::optional<std::string>`
 YTQL predicate for filtering (skipping) input messages before `Computation` processing. A message is skipped (dropped) if the predicate evaluates to boolean `true`.
@@ -99,3 +104,15 @@ The predicate is evaluated on the message `payload` columns plus the meta-column
 Applies to both `input` and `source` streams. The number of skipped messages is exported via the `input_streams/skipped_by_expression_count` and `source_streams/skipped_by_expression_count` metrics. ||
 |#
 
+
+{% cut "**Additional parameters**" %}
+
+
+#|
+|| `input_stream_limit_idle_timeout` | **Type**: [TDuration](./all_yson_structs#TDuration)
+**Default value**: `10m`
+After this period of inactivity, the receiving job stops reporting the available byte limit for the input stream on that connection. Each nonempty offer from the sender or message accepted by the job resets the timeout. The first message after an idle period may take an extra send cycle. `0` disables the timeout. ||
+|#
+
+
+{% endcut %}

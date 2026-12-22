@@ -31,7 +31,7 @@ target_link_libraries(unittester-distributed-chunk-session-server PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   cpp-testing-gtest
   cpp-testing-gtest_main
   yt-core-test_framework

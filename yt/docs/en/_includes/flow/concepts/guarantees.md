@@ -30,6 +30,16 @@ Lease is a commit-time ownership barrier. By itself, it does not perform [input 
 #### 2. Input message deduplication {#input-dedup}
 
 - **Internal streams** (`input`): deduplication by `message_id` using the internal `input_messages` table or its compact variant `compact_input_messages`. The compact variant is selected automatically when `experimental_enable_non_uint_key` is disabled (partitioning is done exclusively by a `uint64` hash column); you can override this behavior with the `use_compact_input_messages` parameter. Older `message_id` values are removed from this table using [SystemWatermark](../../../flow/concepts/glossary.md#timestamps-and-watermarks).
+- **Frontier deduplication**. In `frontier` mode, each transform partition stores its own progress for its input streams and sources. After repartitioning, it saves references to predecessor rows and loads the relevant frontiers from them at startup. To enable frontiers for a stream, set `disable_frontier_deduplication` to `%false` on every producer of that stream. All producers must be Swift ordered sources, stable batch sources, transforms, or transform ordered sources. Otherwise, Flow uses `input_messages` for the entire stream. Frontiers reduce the number of keys Flow looks up in `input_messages`. If a batch includes messages from streams that do not qualify, Flow may still need to query the table.
+
+  Before switching to `frontier`, set the consumer’s [`input_deduplication`](../../../flow/generated_docs/all_yson_structs.md#NYT_NFlow_TComputationSpec) to `frontier_shadow`. In this mode, `input_messages` still decides which messages to process, and the worker compares its decisions with the frontiers. Check that the worker log lists the intended streams in `FrontierStreamIds`. Run a representative workload that includes restarts and repartitioning. `input_store/frontier_deduplication/missing_source`, `input_store/frontier_deduplication/order_violations`, and `input_store/frontier_deduplication/shadow_would_lose` should stay at zero. For both transitions, change modes when the pipeline is `Stopped` after a successful [drain](../../../flow/concepts/glossary.md#start-stop-pause-pipeline).
+
+  In `frontier` and `frontier_fallback` modes, a Swift source must [preserve each derived message’s key on replay](../../../flow/concepts/swift.md#determinism). Otherwise, the consumer may lose every version of that message.
+
+  **If a frontier row grows too large.** If either the compressed state or the list of references exceeds 16 MiB, YT rejects the write and the epoch cannot commit. To recover from `frontier` mode, pause the pipeline and wait for `Paused`. In the affected consumer’s static spec, change only `input_deduplication` to `frontier_fallback`. Apply the change with `set_pipeline_spec` and `force=True`, then start the pipeline. The installed Flow version must already support this mode.
+
+  Flow skips duplicates recorded in either the saved frontiers or the `input_messages` table (or `compact_input_messages`). It writes new markers only to that table. Preserve both histories and drain the pipeline successfully to `Stopped` before changing modes again.
+
 - **Sources** (`source`): deduplication by offsets — consumer offsets advance only after a successful [epoch](../../../flow/concepts/glossary.md#epoch) commit.
 - **[Timers](../../../flow/concepts/glossary.md#timer)**: the result of timer processing is committed in the same transaction as the timer’s deletion.
 
@@ -38,7 +48,7 @@ Lease is a commit-time ownership barrier. By itself, it does not perform [input 
 The way output messages are delivered depends on the [sink](../../../flow/concepts/glossary.md#sink) type:
 
 - **Synchronous sinks** (for example, `TSyncQueueSink`) write data to the target system in the same epoch transaction. The write and acknowledgment are atomic.
-- **Asynchronous sinks** (for example, `TAsyncQueueSink`{% if audience == "internal" %}, `TLogbrokerSink`{% endif %}) synchronously store messages in {{product-name}} in the `output_messages` table, then send messages to the target system after the epoch is committed, using the `(producer_id, seqNo)` pair for deduplication on the receiver side (Queue API{% if audience == "internal" %}, Logbroker{% endif %}). If sending fails, messages from `output_messages` are sent again with the same `seqNo`. This essentially implements the [transactional outbox](https://en.wikipedia.org/wiki/Inbox_and_outbox_pattern#The_outbox_pattern) pattern with deduplication in the target system, if it supports it.
+- **Asynchronous sinks** (for example, `TAsyncQueueSink`{% if audience == "internal" %}, `TLogbrokerSink`{% endif %}) synchronously store messages in {{product-name}} in the `output_messages` table, then deliver them after the epoch is committed, using durable progress in the target system for deduplication. `TAsyncQueueSink` skips replayed message IDs up to `last_message_id` in the producer session’s `user_meta`; IDs must strictly increase, and session sequence numbers are physical.{% if audience == "internal" %} `TLogbrokerSink` uses `(producer_id, seqNo)` and resends with the same `seqNo`.{% endif %} This implements the [transactional outbox](https://en.wikipedia.org/wiki/Inbox_and_outbox_pattern#The_outbox_pattern) pattern with deduplication in the target system, if it supports it.
 
 ### What the developer must do {#developer-responsibilities}
 
@@ -48,7 +58,7 @@ Flow’s exactly-once guarantees apply to the pipeline’s internal state and bu
 
 Determinism requirements depend on the computation type.
 
-- **For [Swift](../../../flow/concepts/swift.md) computations** (`TSwiftMapComputation`, `TSwiftOrderedSourceComputation`) determinism is strictly required. In Swift computations, computation results aren’t materialized between epochs and can be recalculated on restart. If different attempts to compute the same message yield different results, you might mix results from different attempts, or lose or duplicate data.
+- **For [Swift](../../../flow/concepts/swift.md) computations** (`TSwiftMapComputation`, `TSwiftOrderedSourceComputation`, `TSwiftStableBatchSourceComputation`) determinism is strictly required. In Swift computations, computation results aren’t materialized between epochs and can be recalculated on restart. If different attempts to compute the same message yield different results, you might mix results from different attempts, or lose or duplicate data.
 - **For regular computations** (`TTransformComputation`, `TTransformOrderedSourceComputation`) non-deterministic code is technically allowed: exactly one attempt (out of all attempts caused by job restarts) is applied atomically. No result mixing occurs. However, if your code produces different output on a rerun, it can lead to unexpected behavior — especially if it has side effects (like writing to external systems) or updates state based on non-deterministic values.
 
 {% note warning "What breaks determinism" %}
@@ -141,22 +151,7 @@ These sinks inherit from `TSyncSinkBase` and write to Logbroker directly during 
 
 At-most-once guarantees that each message is processed **no more than once**, but allows message loss.
 
-You achieve this semantics by configuring `at_most_once_strategy` on asynchronous sinks that support it.
-
-```
-"sinks" = {
-    "my_sink" = {
-        "at_most_once_strategy" = {
-            "enabled" = %true;
-            "total_queue_bytes_limit" = 104857600;  // 100 MB
-            "suspend_destruction_duration" = 60000;   // ms
-        };
-        ...
-    };
-};
-```
-
-**How it works**: messages are placed in an internal queue. If the queue is full (`total_queue_bytes_limit`), new messages **are dropped without an error**. Deduplication and delivery guarantees are absent.
+The asynchronous [YT Queue sink](../../../flow/connectors/queue.md) supports this mode. Enable it with the static parameter `at_most_once_strategy.enabled`. The dynamic `at_most_once_strategy` parameters control the queue byte limit (`total_queue_bytes_limit`) and the shutdown grace period (`suspend_destruction_duration`). Messages are acknowledged before delivery and may be dropped when the local queue is full or a write outcome is uncertain.
 
 **When to use it**: for telemetry, metrics, best-effort notifications — scenarios where losing some messages is acceptable and throughput is more important than reliability.
 
@@ -174,7 +169,7 @@ Each [connector](../../../flow/connectors/about.md) has its own set of guarantee
 
 - **Source**: exactly-once — consumer offsets advance only after epoch commit.
 - **Synchronous sink** (`TSyncQueueSink`): exactly-once — writing to the queue happens in the main epoch transaction. Works only on the main processing cluster.
-- **Asynchronous sink** (`TAsyncQueueSink`): exactly-once — messages are stored in `output_messages`, then delivered with `producer_id` + `seqNo`. Queue API deduplicates repeats. Works cross-cluster.
+- **Asynchronous sink** (`TAsyncQueueSink`): exactly-once — messages are stored in `output_messages`, then delivered through a Queue API producer session. Its `user_meta.last_message_id` stores the last written message ID, so replayed messages with IDs up to it are skipped. IDs must strictly increase; session sequence numbers are physical. Works cross-cluster.
 
 For more details, see [Queue](../../../flow/connectors/queue.md).
 
@@ -188,9 +183,17 @@ For more details, see [Static Table](../../../flow/connectors/static-table.md).
 ### HTTP {#http-guarantees}
 
 - **Source**: none.
-- **Asynchronous sink** (`TAsyncHttpSink`): at-least-once — POST requests run outside the epoch transaction, so the receiver must make the operation idempotent or deduplicate the stable message ID sent in `Idempotency-Key` by default. Enabling `at_most_once_strategy` makes spec loading fail.
+- **Asynchronous sink** (`TAsyncHttpSink`): at-least-once — POST requests run outside the epoch transaction, so the receiver must make the operation idempotent or deduplicate the stable message ID sent in `Idempotency-Key` by default.
 
 For more details, see [HTTP extension](../../../flow/extensions/http.md).
+
+### Kafka {#kafka-guarantees}
+
+- **Source**: exactly-once — offsets are stored in the pipeline state and advance only after epoch commit.
+- **Asynchronous sink** (`TKafkaSink`): exactly-once by default — messages are stored in `output_messages` and written after epoch commit in Kafka transactions together with a progress marker, and a restarted sink skips the messages the marker covers. Consumers must read with `isolation.level = read_committed`. If the marker is lost while messages may already be committed, the sink stops instead of writing possible duplicates. With `delivery_guarantee = at_least_once`, the sink writes with an idempotent producer without transactions, and a restart may write again messages that are already in Kafka.
+- **Synchronous sink** (`TAtLeastOnceKafkaSink`): at-least-once — each epoch waits for Kafka to acknowledge its records. If the epoch does not commit after a successful write, the same records are written again on restart.
+
+For more details, see [Kafka extension](../../../flow/extensions/kafka.md#guarantees).
 
 {% if audience == "internal" %}
 
@@ -212,15 +215,12 @@ For more details, see [Logbroker](../../../yandex-specific/flow/extensions/logbr
 
 {% endif %}
 
-{% if audience == "internal" %}
-
 ### ClickHouse {#clickhouse-guarantees}
 
-The ClickHouse extension provides three implementations; your choice directly affects message processing guarantees:
+The ClickHouse extension provides two guarantee levels across three sink classes; your choice directly affects message processing guarantees:
 
-- **Exactly-once sink** (`TClickHouseBatchingSink`, recommended by default): messages are stored in `output_messages`, deterministically grouped into batches by the same `MessageId` boundaries, and each batch is delivered with an `insert_deduplication_token` equal to the batch’s maximum `MessageId`. The deduplication token is derived from the batch content, so a byte-identical replay carries the **same** deduplication token even after `group_by` repartitioning, and exactly-once survives repartitioning. ClickHouse deduplicates the repeat by the deduplication token.
-- **At-least-once sink** (`TAtLeastOnceClickHouseSink`): the epoch batch is written synchronously during processing without intermediate storage and without a deduplication token. Lower latency and load on {{product-name}}. Losses are excluded: batch writing is retried until success, and the epoch isn’t committed until writing succeeds. On failure after a successful write but before epoch commit, the same batch is written again, so duplicates are possible.
-- **At-most-once sink** (`TAtMostOnceClickHouseSink`): per-message fire-and-forget via the sink’s limited in-memory queue; if it’s full (limit `total_queue_bytes_limit`), messages are silently dropped. Each message generates a separate `INSERT`, so to avoid creating many small parts in ClickHouse, you should aggregate the stream with batching upstream in the pipeline.
+- **Exactly-once sinks** (`TClickHouseBatchingSink`, recommended by default, and `TShardedClickHouseBatchingSink`): messages are stored in `output_messages` and deterministically grouped into batches by the same `MessageId` boundaries. In an unsharded sink, `insert_deduplication_token` equals the batch’s maximum `MessageId`. With `shard_hosts`, each shard receives that batch token with a `:<shard name>` suffix. A byte-identical replay carries the **same** deduplication token even after `group_by` repartitioning, so exactly-once survives repartitioning. ClickHouse deduplicates the repeat by the token.
+- **At-least-once sink** (`TAtLeastOnceClickHouseSink`): the epoch batch is written synchronously during processing without intermediate storage and without a deduplication token. Lower latency and load on {{product-name}}. A failed write prevents the epoch from committing, so messages are not lost. Known transient errors are retried without a limit; unclassified errors are attempted at most `max_insert_attempts` times in total (10 by default), and permanent errors fail immediately. On failure after a successful write but before epoch commit, the same batch is written again, so duplicates are possible.
 
 Exactly-once requires one of the ClickHouse table engines that deduplicate inserted blocks (see [Data Replication](https://clickhouse.com/docs/engines/table-engines/mergetree-family/replication) and [SharedMergeTree](https://clickhouse.com/docs/cloud/reference/shared-merge-tree) in the ClickHouse documentation):
 
@@ -230,22 +230,20 @@ Exactly-once requires one of the ClickHouse table engines that deduplicate inser
 - `ReplicatedAggregatingMergeTree`
 - `SharedMergeTree`
 
-A regular `MergeTree` is suitable only with an explicitly set `non_replicated_deduplication_window`. On a non-deduplicating table, the sink fails at `Init`. The deduplication window is finite and gets evicted: if a replay reaches ClickHouse later than the deduplication token’s eviction, exactly-once degrades to at-least-once. At `Init`, the sink compares the server window with the `replay_horizon` parameter, and if the window is shorter, it writes a `WARN`-level warning to the worker log, for example: `Server-default block dedup window 1d for db.tbl is shorter than the replay horizon 3d; a replay outliving the dedup token degrades exactly-once to at-least-once`.
+Each sink instance creates its writer session lazily on the first write and keeps it until the instance stops. Complete target metadata validation runs when that session starts. Dynamic reconfiguration recreates clients when the write timeout changes and updates the relevant deduplication-window checks, but it does not repeat engine, schema, or replication-identity validation. After changing the target table, pause and start the pipeline so new sink instances validate it. `Distributed` tables, engines outside the `MergeTree` family, and multi-host or failover targets within a shard that cannot be proven to identify the same logical table are rejected. A single-host, non-replicated `MergeTree` without block deduplication is accepted with a warning, but exactly-once degrades to at-least-once. The deduplication window is finite and gets evicted: if a replay reaches ClickHouse later than the deduplication token’s eviction, exactly-once also degrades to at-least-once. If a known deduplication window is shorter than `replay_horizon`, the sink writes a structured warning with the attributes `Database`, `Table`, `DedupWindowSetting`, `ReplayHorizon`, and `DedupWindow`.
 
 Summary table of guarantees by sink class:
 
 #|
-|| | **Exactly-once sink** | **At-least-once sink** | **At-most-once sink** ||
-|| Intermediate storage in {{product-name}} | Yes (`output_messages`) | No | No ||
-|| Deduplication in ClickHouse | `insert_deduplication_token` (max `MessageId`) | No | No ||
-|| Latency | Higher (extra write) | Lower | Lower ||
-|| Loss on failure | No | No | Possible ||
-|| Duplicates on failure | No | Possible | No ||
+|| | **Exactly-once sink** | **At-least-once sink** ||
+|| Intermediate storage in {{product-name}} | Yes (`output_messages`) | No ||
+|| Deduplication in ClickHouse | `insert_deduplication_token` (max `MessageId`; with `shard_hosts`, plus `:<shard name>`) | No ||
+|| Latency | Higher (extra write) | Lower ||
+|| Loss on failure | No | No ||
+|| Duplicates on failure | No | Possible ||
 |#
 
-For more details, see [ClickHouse extension](../../../yandex-specific/flow/extensions/clickhouse.md).
-
-{% endif %}
+For more details, see [ClickHouse extension](../../../flow/extensions/clickhouse.md).
 
 ### Service log {#servicelog-guarantees}
 

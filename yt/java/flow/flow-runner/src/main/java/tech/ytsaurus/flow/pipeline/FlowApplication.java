@@ -16,8 +16,8 @@ import tech.ytsaurus.flow.execution.GrpcServerExecution;
  * The entry point of a Flow pipeline binary: one {@code main} that serves the pipeline as a companion
  * or launches it as the runner, selected by {@code YT_FLOW_MODE}.
  *
- * <p>The worker exports {@code YT_FLOW_MODE=Worker} to the companion it spawns, so an unset variable
- * means the process was started by a user to launch the pipeline.
+ * <p>The host node exports its {@code Worker} or {@code Controller} role to the companion it spawns.
+ * An unset variable means the process was started by a user to launch the pipeline.
  *
  * <pre>
  * public final class PipelineMain {
@@ -67,12 +67,7 @@ public final class FlowApplication {
             return;
         }
 
-        if (runMode.get() != FlowRunMode.Worker) {
-            throw new IllegalStateException(
-                    "Controller mode is not supported yet, got %s".formatted(runMode.get()));
-        }
-
-        log.info("Selected companion mode");
+        log.info("Selected companion mode (host: {})", runMode.get());
         var spec = new CompanionExecutionSpec(context)
                 .setConfig(CompanionExecutionConfig.fromEnvironment(envReader));
         new GrpcServerExecution(spec).start();

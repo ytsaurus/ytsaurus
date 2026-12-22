@@ -2,6 +2,7 @@ package flow
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -277,6 +278,7 @@ func TestProcessBatchFromProtoDecodesTimersAndVisits(t *testing.T) {
 
 	require.Len(t, batch.Visits, 1)
 	visit := batch.Visits[0]
+	require.Nil(t, visit.TimestampUpperBound)
 	require.Equal(t, "v-1", visit.ID)
 	require.Equal(t, uint64(1750), visit.SystemTimestamp)
 	require.Zero(t, visit.EventTimestamp)
@@ -287,11 +289,20 @@ func TestProcessBatchFromProtoDecodesTimersAndVisits(t *testing.T) {
 	require.Equal(t, "user-1", userID)
 }
 
+func TestVisitTimestampUpperBound(t *testing.T) {
+	key := encodeRow(t, batchKey(t, 17, "user-1"))
+	for _, bound := range []uint64{0, ^uint64(0)} {
+		visit, err := visitFromProto(&common.TVisit{Key: key, TimestampUpperBound: proto.Uint64(bound)}, batchKeySchema())
+		require.NoError(t, err)
+		require.Equal(t, proto.Uint64(bound), visit.TimestampUpperBound)
+	}
+}
+
 func TestProcessBatchFromProtoComputesMinWatermark(t *testing.T) {
 	runtime, _ := processBatch(t, &companion.TReqProcessBatch{
 		Watermarks: []*companion.TWatermark{
-			{StreamId: proto.String("clicks"), Watermark: proto.Uint64(500)},
-			{StreamId: proto.String("shows"), Watermark: proto.Uint64(300)},
+			{StreamId: proto.String("clicks"), Watermark: proto.Uint64(500), SystemWatermark: proto.Uint64(510)},
+			{StreamId: proto.String("shows"), Watermark: proto.Uint64(300), SystemWatermark: proto.Uint64(310)},
 		},
 	})
 
@@ -301,11 +312,35 @@ func TestProcessBatchFromProtoComputesMinWatermark(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, uint64(500), watermark)
 
+	watermark, ok = runtime.SystemWatermark("clicks")
+	require.True(t, ok)
+	require.Equal(t, uint64(510), watermark)
+
 	_, ok = runtime.Watermark("unknown")
+	require.False(t, ok)
+
+	_, ok = runtime.SystemWatermark("unknown")
 	require.False(t, ok)
 
 	runtime, _ = processBatch(t, &companion.TReqProcessBatch{})
 	require.Zero(t, runtime.MinWatermark())
+}
+
+func TestProcessBatchFromProtoTakesMinWatermarkOverInputStreams(t *testing.T) {
+	info := protoJobInfo(t)
+	info.Spec = []byte(`{input_stream_ids = ["clicks"]}`)
+	job, err := jobFromProto(protoJobID, "counter", info)
+	require.NoError(t, err)
+
+	runtime, _, err := processBatchFromProto(&companion.TReqProcessBatch{
+		Watermarks: []*companion.TWatermark{
+			{StreamId: proto.String("clicks"), Watermark: proto.Uint64(500)},
+			{StreamId: proto.String("timers"), Watermark: proto.Uint64(300)},
+		},
+	}, job)
+	require.NoError(t, err)
+
+	require.Equal(t, uint64(500), runtime.MinWatermark())
 }
 
 func TestProcessBatchFromProtoLoadsStatesWithoutMarkingThemModified(t *testing.T) {
@@ -344,30 +379,45 @@ func TestProcessBatchFromProtoLoadsStatesWithoutMarkingThemModified(t *testing.T
 	require.Empty(t, data.GetExternalStates())
 }
 
-func TestProcessBatchFromProtoDistinguishesNullAndEmptyExternalStateRows(t *testing.T) {
-	absentKey := batchKey(t, 17, "absent")
-	emptyKey := batchKey(t, 18, "empty")
+func TestProcessBatchFromProtoTreatsRowsWithoutValuesAsAbsent(t *testing.T) {
+	unseededKey := batchKey(t, 17, "unseeded")
+	nilKey := batchKey(t, 18, "nil")
+	emptyKey := batchKey(t, 19, "empty")
+	nullRow, err := NewPayloadBuilder(externalStateSchema()).Finish()
+	require.NoError(t, err)
 	emptyRow, err := wire.MarshalRowProto(wire.Row{})
 	require.NoError(t, err)
 
 	runtime, batch := processBatch(t, &companion.TReqProcessBatch{
 		Messages: []*companion.TReqProcessBatch_TExtendedMessage{
-			clickMessage(t, "m-1", "http://a", absentKey),
-			clickMessage(t, "m-2", "http://b", emptyKey),
+			clickMessage(t, "m-1", "http://a", unseededKey),
+			clickMessage(t, "m-2", "http://b", nilKey),
+			clickMessage(t, "m-3", "http://c", emptyKey),
 		},
 		ExternalStates: []*companion.TState{{
 			Name:   proto.String("/state"),
 			Schema: encodeSchema(t, externalStateSchema()),
 			StateItems: []*companion.TStateItem{
-				protoStateItem(t, absentKey, nil, false),
+				// The worker delivers a key with no stored row as a row of nulls.
+				protoStateItem(t, unseededKey, encodeRow(t, nullRow), false),
+				protoStateItem(t, nilKey, nil, false),
 				protoStateItem(t, emptyKey, emptyRow, false),
 			},
 		}},
 	})
 
+	// The delivered row survives at the holder level...
+	holder, err := runtime.ExternalState("/state")
+	require.NoError(t, err)
+	stored, ok := holder.Get(batch.Messages[0].Key)
+	require.True(t, ok)
+	require.NotNil(t, stored.Value.Row())
+	require.False(t, stored.Value.Has("count"))
+
+	// ...but the accessor reports the key as absent.
 	absent, err := OpenExternalState(runtime, "/state", batch.Messages[0])
 	require.NoError(t, err)
-	_, ok := absent.Get()
+	_, ok = absent.Get()
 	require.False(t, ok)
 	fallback := externalStateRow(t, 7, "fallback")
 	require.Equal(t, fallback, absent.Or(fallback))
@@ -377,12 +427,22 @@ func TestProcessBatchFromProtoDistinguishesNullAndEmptyExternalStateRows(t *test
 	require.False(t, exists)
 	require.Equal(t, externalStateValue{Count: 7, Label: "unchanged"}, value)
 
-	present, err := OpenExternalState(runtime, "/state", batch.Messages[1])
+	// Writing after an absent read seeds the key.
+	seeded, err := absent.Builder().Set("count", int64(1)).Finish()
 	require.NoError(t, err)
-	row, ok := present.Get()
+	require.NoError(t, absent.Set(seeded))
+	row, ok := absent.Get()
 	require.True(t, ok)
-	require.NotNil(t, row.Row())
-	require.Empty(t, row.Row())
+	count, err := row.Int64("count")
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+
+	for i, name := range []string{"nil", "empty"} {
+		state, err := OpenExternalState(runtime, "/state", batch.Messages[i+1])
+		require.NoError(t, err)
+		_, ok := state.Get()
+		require.False(t, ok, "%s row must read as absent", name)
+	}
 }
 
 func TestProcessBatchFromProtoLoadsStateUnderTheInputKey(t *testing.T) {
@@ -450,6 +510,105 @@ func TestProcessBatchFromProtoReportsMalformedRows(t *testing.T) {
 
 	require.ErrorContains(t, err, "m-1")
 	require.ErrorContains(t, err, protoJobID.String())
+}
+
+func TestExternalStateTimestamp(t *testing.T) {
+	key := batchKey(t, 17, "user-1")
+	state := &companion.TState{
+		Name:       proto.String("/state"),
+		Schema:     encodeSchema(t, externalStateSchema()),
+		StateItems: []*companion.TStateItem{protoStateItem(t, key, encodeRow(t, externalStateRow(t, 5999, "gold")), false)},
+		Timestamp:  &companion.TStateTimestamp{Column: proto.String("count"), UnitsPerSecond: proto.Uint32(1000)},
+	}
+	joined := proto.Clone(state).(*companion.TState)
+	joined.Name = proto.String("/joined")
+	runtime, batch := processBatch(t, &companion.TReqProcessBatch{
+		Messages:             []*companion.TReqProcessBatch_TExtendedMessage{clickMessage(t, "m-1", "http://a", key)},
+		ExternalStates:       []*companion.TState{state},
+		JoinedExternalStates: []*companion.TState{joined},
+	})
+	a, err := OpenExternalState(runtime, "/state", batch.Messages[0])
+	require.NoError(t, err)
+	read, err := OpenJoinedExternalState(runtime, "/joined", batch.Messages[0])
+	require.NoError(t, err)
+	seconds, err := read.GetTimestamp()
+	require.NoError(t, err)
+	require.Equal(t, uint64(5), seconds)
+	require.NoError(t, a.AdvanceTimestamp(4))
+	require.NoError(t, a.AdvanceTimestamp(5))
+	require.Empty(t, modifiedStateNames(runtime.ModifiedExternalStates()))
+	require.NoError(t, a.AdvanceTimestamp(7))
+	data, err := ResponseDataToProto(runtime, nil)
+	require.NoError(t, err)
+	require.Len(t, data.GetExternalStates(), 1)
+	updated := data.GetExternalStates()[0]
+	require.Equal(t, "/state", updated.GetName())
+	require.Nil(t, updated.GetTimestamp())
+	require.Len(t, updated.GetStateItems(), 1)
+	item := updated.GetStateItems()[0]
+	require.False(t, item.GetReset_())
+	actualKey, err := payloadFromProto(item.GetKey(), batchKeySchema())
+	require.NoError(t, err)
+	require.Equal(t, key, actualKey)
+	actualRow, err := payloadFromProto(item.GetState(), externalStateSchema())
+	require.NoError(t, err)
+	require.Equal(t, externalStateRow(t, 7000, "gold"), actualRow)
+
+	require.NoError(t, a.SetTimestamp(6))
+	require.NoError(t, a.SetTimestamp(7))
+	require.Error(t, a.SetTimestamp(math.MaxInt64/1000+1))
+	require.Error(t, a.AdvanceTimestamp(math.MaxInt64/1000+1))
+	row, ok := a.Get()
+	require.True(t, ok)
+	require.Equal(t, externalStateRow(t, 7000, "gold"), row)
+	seconds, err = a.GetTimestamp()
+	require.NoError(t, err)
+	require.Equal(t, uint64(7), seconds)
+
+	require.NoError(t, a.SetTimestamp(0))
+	row, ok = a.Get()
+	require.True(t, ok)
+	require.False(t, row.Has("count"))
+	label, err := row.String("label")
+	require.NoError(t, err)
+	require.Equal(t, "gold", label)
+
+	require.NoError(t, a.Set(externalStateRow(t, -1, "bad")))
+	_, err = a.GetTimestamp()
+	require.Error(t, err)
+	require.Error(t, a.AdvanceTimestamp(8))
+	require.NoError(t, a.Clear())
+	seconds, err = a.GetTimestamp()
+	require.NoError(t, err)
+	require.Zero(t, seconds)
+}
+
+func TestExternalStateTimestampCreatesMissingRow(t *testing.T) {
+	key := batchKey(t, 17, "user-1")
+	for _, scale := range []uint32{1, 1000000} {
+		runtime, batch := processBatch(t, &companion.TReqProcessBatch{
+			Messages: []*companion.TReqProcessBatch_TExtendedMessage{clickMessage(t, "m-1", "http://a", key)},
+			ExternalStates: []*companion.TState{{
+				Name:      proto.String("/state"),
+				Schema:    encodeSchema(t, NewSchema(schema.Schema{Columns: []schema.Column{{Name: "ts", Type: schema.TypeUint64}}})),
+				Timestamp: &companion.TStateTimestamp{Column: proto.String("ts"), UnitsPerSecond: proto.Uint32(scale)},
+			}},
+		})
+		a, err := OpenExternalState(runtime, "/state", batch.Messages[0])
+		require.NoError(t, err)
+		seconds, err := a.GetTimestamp()
+		require.NoError(t, err)
+		require.Zero(t, seconds)
+		require.NoError(t, a.SetTimestamp(seconds))
+		_, present := a.Get()
+		require.False(t, present)
+		require.NoError(t, a.SetTimestamp(math.MaxUint64/uint64(scale)))
+		row, ok := a.Get()
+		require.True(t, ok)
+		value, err := row.Uint64("ts")
+		require.NoError(t, err)
+		require.Equal(t, math.MaxUint64/uint64(scale)*uint64(scale), value)
+	}
 }
 
 func TestJoinedExternalStateIsNeverMapped(t *testing.T) {
@@ -767,6 +926,41 @@ func TestResponseDataToProtoWritesExternalStateRows(t *testing.T) {
 	count, err := NewPayload(row, externalStateSchema()).Int64("count")
 	require.NoError(t, err)
 	require.Equal(t, int64(6), count)
+}
+
+func TestResponseDataToProtoUsesExternalStateTypeV3(t *testing.T) {
+	key := batchKey(t, 17, "user-1")
+	runtime, batch := processBatch(t, &companion.TReqProcessBatch{
+		Messages: []*companion.TReqProcessBatch_TExtendedMessage{clickMessage(t, "m-1", "http://a", key)},
+		ExternalStates: []*companion.TState{{
+			Name: proto.String("/state"),
+			Schema: []byte(`[
+				{name=tags;type=any;required=%true;type_v3={type_name=list;item=utf8}};
+				{name=labels;type=any;type_v3={type_name=optional;item={type_name=list;item=utf8}}};
+				{name=extra;type=any;type_v3={type_name=optional;item=yson}};
+			]`),
+			StateItems: []*companion.TStateItem{protoStateItem(t, key, nil, false)},
+		}},
+	})
+
+	state, err := OpenExternalState(runtime, "/state", batch.Messages[0])
+	require.NoError(t, err)
+	values := []string{"a", "b"}
+	require.NoError(t, state.ConvertFrom(struct {
+		Tags   []string `yson:"tags"`
+		Labels []string `yson:"labels"`
+		Extra  []string `yson:"extra"`
+	}{values, values, values}))
+
+	data, err := ResponseDataToProto(runtime, nil)
+	require.NoError(t, err)
+	item := data.GetExternalStates()[0].GetStateItems()[0]
+	row, err := wire.UnmarshalRowProto(item.GetState())
+	require.NoError(t, err)
+	require.Len(t, row, 3)
+	require.Equal(t, wire.TypeComposite, row[0].Type)
+	require.Equal(t, wire.TypeComposite, row[1].Type)
+	require.Equal(t, wire.TypeAny, row[2].Type)
 }
 
 func TestProcessBatchResponseSerializes(t *testing.T) {
