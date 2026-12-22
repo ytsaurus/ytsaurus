@@ -960,17 +960,18 @@ struct TWindowProgressTracker::TComputationHistory
                 continue;
             }
             const auto* report = observation->JobReports.FindPtr(owner.Job);
-            if (!report || !*report || (*report)->Epoch != epoch) {
+            if (!report || !*report || (*report)->epoch() != epoch) {
                 continue;
             }
-            const auto point = (*report)->GetLatestInflightPoint();
+            const auto point = GetLatestInflightPoint(**report);
             TEventObservation event{
                 .Time = observedAt,
-                .CommitTimestamp = point ? point->CommitTimestamp : NullTimestamp,
+                .CommitTimestamp = point ? TTimestamp(point->commit_timestamp()) : NullTimestamp,
                 .Unavailable = {},
             };
-            if (const auto* stream = (*report)->StreamReports.FindPtr(owner.Origin->StreamId)) {
-                event.Unavailable = (*stream)->InflightMetrics->UnavailableTimestamp;
+            const auto& streams = (*report)->stream_reports();
+            if (const auto* stream = FindJobStream(streams, owner.Origin->StreamId.Underlying())) {
+                event.Unavailable = YT_APPLY_PROTO_OPTIONAL(stream->inflight_metrics(), unavailable_timestamp, TSystemTimestamp);
             }
             auto& history = Jobs[owner.Job].Events;
             if (history.empty() || !history.back().SameAs(event)) {
@@ -1043,9 +1044,9 @@ struct TWindowProgressTracker::TComputationHistory
             const auto& point = *std::prev(next);
             if (result.MatchesCurrentReports) {
                 const auto* report = observation->JobReports.FindPtr(owner.Job);
-                const auto latest = report && *report ? (*report)->GetLatestInflightPoint() : nullptr;
-                result.MatchesCurrentReports = latest && (*report)->Epoch == point->Epoch &&
-                    latest->CommitTimestamp == point->CommitTimestamp;
+                const auto latest = report && *report ? GetLatestInflightPoint(**report) : nullptr;
+                result.MatchesCurrentReports = latest && (*report)->epoch() == point->Epoch &&
+                    latest->commit_timestamp() == point->CommitTimestamp.Underlying();
             }
             result.Epoch = std::min(result.Epoch, point->Epoch);
             result.LatestCommit = std::max(result.LatestCommit, point->CommitTimestamp);

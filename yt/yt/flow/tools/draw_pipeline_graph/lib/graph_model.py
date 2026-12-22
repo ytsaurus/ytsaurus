@@ -388,9 +388,12 @@ def _apply_job_statuses(flow_view, computations, raw_specs, to_stream_id, collec
         computation.max_cpu_usage = max(computation.max_cpu_usage, (cpu_usage_30s, partition_id))
         computation.retryable_errors.update(retryable_errors)
 
-        for stream_id, stream_traverse in partition_job_status["last_traverse_data"]["node"]["streams"].items():
+        streams = current_job_status.get("stream_reports")
+        if not streams:
+            streams = partition_job_status.get("last_traverse_data", {}).get("node", {}).get("streams", {})
+        for stream_id, stream in streams.items():
             if stream_id in raw_spec["output_stream_ids"] or stream_id in raw_spec["timer_streams"]:
-                computation.system_watermarks.update(stream_traverse["system_watermark"], partition_id)
+                computation.system_watermarks.update(stream["system_watermark"], partition_id)
 
         # Epoch part times.
         epoch_part_times = current_job_status.get("epoch_part_times", {})

@@ -2,6 +2,7 @@
 
 #include "watermark.h"
 
+#include <yt/yt/flow/library/cpp/common/job_status.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 #include <yt/yt/flow/library/cpp/common/traverse.h>
 
@@ -13,12 +14,12 @@ namespace NYT::NFlow::NController {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-using TNodesByAvailabilityGroup = THashMap<std::string, std::vector<TNodeTraverseDataPtr>>;
+using TNodesByAvailabilityGroup = THashMap<std::string, std::vector<TTraverseSnapshot>>;
 using TNodesByAvailabilityGroupBySource = THashMap<TStreamId, TNodesByAvailabilityGroup>;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-std::vector<TNodeTraverseDataPtr> ApplyEventWatermarkComputeRule(
+std::vector<TTraverseSnapshot> ApplyEventWatermarkComputeRule(
     const TNodesByAvailabilityGroupBySource& nodesByAvailabilityGroupBySource,
     const TComputationSpecPtr& spec,
     TSourceWatermarkPolicyResult* policy);

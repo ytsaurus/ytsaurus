@@ -205,8 +205,10 @@ void TPartitioningCoordinator::BeginIteration(const TFlowViewPtr& committedFlowV
                 continue;
             }
             const auto& status = committedFlowView->Feedback->GetFreshCurrentJobStatus(partitionId, TInstant::Zero());
-            if (status && status->JobId == *partition->CurrentJobId && status->ObservedKeys) {
-                IngestObservedKeys(stateIt->second, *status->ObservedKeys);
+            if (status && NYT::FromProto<TJobId>(status->job_id()) == *partition->CurrentJobId && status->has_observed_keys()) {
+                THashMap<TKey, TInstant> keys;
+                FromProto(&keys, status->observed_keys());
+                IngestObservedKeys(stateIt->second, keys);
             }
         }
     }
@@ -280,8 +282,8 @@ void TPartitioningCoordinator::ObserveSources(
         }
         auto status = New<TExtendedSourcePartitionStatus>();
         status->PartitionState = partition->State;
-        if (const auto& saved = (*feedback)->LastPartitionStatus; saved && saved->ActiveSourceStatus) {
-            status->PartitionStatus = *saved->ActiveSourceStatus;
+        if (const auto& saved = (*feedback)->LastPartitionStatus; saved && saved->has_active_source_status()) {
+            status->PartitionStatus = TryParsePartitionStatus(saved->active_source_status(), "active_source_status", partitionId);
         }
         statuses[streamId].emplace(std::move(key), std::move(status));
     }
@@ -1326,38 +1328,26 @@ void TPartitioningCoordinator::InputAutoPartitioningCalculateOptimalCount(
                 continue;
             }
             const auto& status = it->second->CurrentJobStatus;
-            if (status->PerformanceMetrics &&
-                (status->PerformanceMetrics->CpuUsage10m || status->PerformanceMetrics->CpuUsage30s))
-            {
-                averageCpuUsage.Add(
-                    partitionId,
-                    status->PerformanceMetrics->CpuUsage10m
-                        ? *status->PerformanceMetrics->CpuUsage10m
-                        : *status->PerformanceMetrics->CpuUsage30s);
+            const auto& metrics = status->performance_metrics();
+            if (metrics.has_cpu_usage_10m() || metrics.has_cpu_usage_30s()) {
+                averageCpuUsage.Add(partitionId, metrics.has_cpu_usage_10m() ? metrics.cpu_usage_10m() : metrics.cpu_usage_30s());
             }
-            if (status->PerformanceMetrics && status->PerformanceMetrics->MemoryUsage10m) {
-                averageMemoryUsage.Add(partitionId, *status->PerformanceMetrics->MemoryUsage10m);
+            if (metrics.has_memory_usage_10m()) {
+                averageMemoryUsage.Add(partitionId, metrics.memory_usage_10m());
             }
-            if (status->InputMetrics) {
-                averageMessagesPerSecond.Add(partitionId, status->InputMetrics->Global.MessagesPerSecond);
-                averageBytesPerSecond.Add(partitionId, status->InputMetrics->Global.BytesPerSecond);
+            if (status->has_input_metrics()) {
+                averageMessagesPerSecond.Add(partitionId, status->input_metrics().global().messages_per_second());
+                averageBytesPerSecond.Add(partitionId, status->input_metrics().global().bytes_per_second());
             }
-            auto addTimerCount = [&] (const auto& streams) {
+            if (windowMode ? !status->stream_reports().ids().empty() : status->has_traverse()) {
+                const auto& streams = windowMode ? status->stream_reports() : status->traverse().streams();
                 ssize_t timerCount = 0;
                 for (const auto& streamId : parameters.TimerStreamIds) {
-                    const auto* stream = streams.FindPtr(streamId);
-                    if (stream && *stream && (*stream)->InflightMetrics) {
-                        timerCount += (*stream)->InflightMetrics->Count;
+                    if (const auto* stream = FindJobStream(streams, streamId.Underlying())) {
+                        timerCount += stream->inflight_metrics().count();
                     }
                 }
                 averageTimerCount.Add(partitionId, timerCount);
-            };
-            if (windowMode) {
-                if (!status->StreamReports.empty()) {
-                    addTimerCount(status->StreamReports);
-                }
-            } else if (status->FromPartitionTraverseData && status->FromPartitionTraverseData->Node) {
-                addTimerCount(status->FromPartitionTraverseData->Node->Streams);
             }
         }
 
@@ -1663,8 +1653,8 @@ void TPartitioningCoordinator::InputAutoPartitioningBuildRanges(
     double totalMessagesPerSecond = 0;
     for (const auto& [partitionId, range] : oldSortedRanges) {
         auto it = partitionStatuses.find(partitionId);
-        if (it != partitionStatuses.end() && it->second->CurrentJobStatus && it->second->CurrentJobStatus->InputMetrics) {
-            totalMessagesPerSecond += it->second->CurrentJobStatus->InputMetrics->Global.MessagesPerSecond;
+        if (it != partitionStatuses.end() && it->second->CurrentJobStatus && it->second->CurrentJobStatus->has_input_metrics()) {
+            totalMessagesPerSecond += it->second->CurrentJobStatus->input_metrics().global().messages_per_second();
         } else {
             context.HasRequiredPivots = false;
         }
@@ -1676,11 +1666,11 @@ void TPartitioningCoordinator::InputAutoPartitioningBuildRanges(
         if (
             it == partitionStatuses.end() ||
             !it->second->CurrentJobStatus ||
-            !it->second->CurrentJobStatus->InputMetrics ||
-            it->second->CurrentJobStatus->InputMetrics->Global.Pivots.empty())
+            !it->second->CurrentJobStatus->has_input_metrics() ||
+            it->second->CurrentJobStatus->input_metrics().global().pivots().empty())
         {
-            if (it != partitionStatuses.end() && it->second->CurrentJobStatus && it->second->CurrentJobStatus->InputMetrics) {
-                const double rate = it->second->CurrentJobStatus->InputMetrics->Global.MessagesPerSecond;
+            if (it != partitionStatuses.end() && it->second->CurrentJobStatus && it->second->CurrentJobStatus->has_input_metrics()) {
+                const double rate = it->second->CurrentJobStatus->input_metrics().global().messages_per_second();
                 if (rate > 0 && rate >= pivotRateThreshold) {
                     context.HasRequiredPivots = false;
                 }
@@ -1688,15 +1678,16 @@ void TPartitioningCoordinator::InputAutoPartitioningBuildRanges(
             splitRanges.push_back({range, weight});
             continue;
         }
-        const auto& splitters = it->second->CurrentJobStatus->InputMetrics->Global.Pivots;
+        const auto& splitters = it->second->CurrentJobStatus->input_metrics().global().pivots();
         const double subWeight = weight / (std::ssize(splitters) + 1);
-        splitRanges.push_back({{range.Lower, splitters.front()}, subWeight});
-        weight -= subWeight;
-        for (ssize_t index = 0; index < std::ssize(splitters) - 1; ++index) {
-            splitRanges.push_back({{splitters[index], splitters[index + 1]}, subWeight});
+        auto lower = range.Lower;
+        for (const auto& pivot : splitters) {
+            auto upper = DecodeJobStatusKey(pivot);
+            splitRanges.push_back({{lower, upper}, subWeight});
             weight -= subWeight;
+            lower = std::move(upper);
         }
-        splitRanges.push_back({{splitters.back(), range.Upper}, weight});
+        splitRanges.push_back({{lower, range.Upper}, weight});
     }
 
     ssize_t nonEmptyCount = 0;

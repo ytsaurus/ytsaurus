@@ -9,6 +9,8 @@
 namespace NYT::NFlow {
 namespace {
 
+using NYT::ToProto;
+
 ////////////////////////////////////////////////////////////////////////////////
 
 const auto StartTime = TInstant::Seconds(10'000);
@@ -27,21 +29,20 @@ protected:
     TJobStatusPtr MakeStatus(int job, int second, int rate = 10, int epochSeconds = 10, int busyMilliseconds = 800)
     {
         auto status = New<TJobStatus>();
-        status->JobId = JobIds_[job];
-        status->Epoch = 7;
-        status->InitedTime = StartTime;
-        status->UpdateTime = At(second);
-        auto& observation = status->ProcessingObservation;
-        observation = New<TProcessingObservation>();
-        observation->SpecGeneration = 7;
-        observation->Sequence = second + 1;
-        observation->CapturedAt = status->UpdateTime;
-        observation->ObservationDuration = TDuration::Seconds(epochSeconds);
-        observation->ProcessedCount = rate * second;
-        observation->ProcessedByteSize = 10 * rate * second;
-        observation->ProcessingTime = TDuration::MilliSeconds(busyMilliseconds * second);
-        observation->InputWaitingTime = TDuration::MilliSeconds((900 - busyMilliseconds) * second);
-        observation->OutputWaitingTime = TDuration::MilliSeconds(100 * second);
+        ToProto(status->mutable_job_id(), JobIds_[job]);
+        status->set_epoch(7);
+        status->set_inited_time(StartTime.MicroSeconds());
+        status->set_update_time(At(second).MicroSeconds());
+        auto* observation = status->mutable_processing_observation();
+        observation->set_spec_generation(7);
+        observation->set_sequence(second + 1);
+        observation->set_captured_at(status->update_time());
+        observation->set_observation_duration(TDuration::Seconds(epochSeconds).MicroSeconds());
+        observation->set_processed_count(rate * second);
+        observation->set_processed_byte_size(10 * rate * second);
+        observation->set_processing_time(TDuration::MilliSeconds(busyMilliseconds * second).MicroSeconds());
+        observation->set_input_waiting_time((TDuration::MilliSeconds((900 - busyMilliseconds) * second)).MicroSeconds());
+        observation->set_output_waiting_time(TDuration::MilliSeconds(100 * second).MicroSeconds());
         return status;
     }
 
@@ -53,7 +54,7 @@ protected:
     void Add(int job, const TJobStatusPtr& status)
     {
         ASSERT_EQ(
-            Windows_[job].Add(*status, status->UpdateTime),
+            Windows_[job].Add(*status, TInstant::MicroSeconds(status->update_time())),
             EProcessingObservationAddResult::Accepted);
     }
 
@@ -124,7 +125,7 @@ TEST_F(TProcessingMeasurementTest, BusyPartitionShareUsesClippedTimeAndIncludesI
         auto& window = windows.emplace_back(id);
         auto add = [&] (int second, int busyMilliseconds) {
             auto status = MakeStatus(/*job*/ 0, second, /*rate*/ 10, /*epochSeconds*/ 10, busyMilliseconds);
-            status->JobId = id;
+            ToProto(status->mutable_job_id(), id);
             ASSERT_EQ(window.Add(*status, At(second)), EProcessingObservationAddResult::Accepted);
         };
         if (job == 0) {
@@ -164,10 +165,10 @@ TEST_F(TProcessingMeasurementTest, CapacityTracksTheBusiestJobAsItChanges)
                 processingSeconds += jobBusySeconds[step - 1];
             }
             auto status = MakeStatus(/*job*/ 0, 10 * step);
-            status->JobId = jobId;
-            status->ProcessingObservation->ProcessingTime = TDuration::Seconds(processingSeconds);
-            status->ProcessingObservation->InputWaitingTime = TDuration::Seconds(9 * step - processingSeconds);
-            ASSERT_EQ(window.Add(*status, status->UpdateTime), EProcessingObservationAddResult::Accepted);
+            ToProto(status->mutable_job_id(), jobId);
+            status->mutable_processing_observation()->set_processing_time(TDuration::Seconds(processingSeconds).MicroSeconds());
+            status->mutable_processing_observation()->set_input_waiting_time(TDuration::Seconds(9 * step - processingSeconds).MicroSeconds());
+            ASSERT_EQ(window.Add(*status, TInstant::MicroSeconds(status->update_time())), EProcessingObservationAddResult::Accepted);
         }
     }
     std::vector<const TProcessingObservationWindow*> cohort;
@@ -211,7 +212,7 @@ TEST_F(TProcessingMeasurementTest, HeartbeatSilenceDoesNotExpireTheCommittedWind
     Fill(/*job*/ 0);
     Fill(/*job*/ 1);
     auto status = MakeStatus(/*job*/ 0, /*second*/ 180);
-    status->UpdateTime = At(300);
+    status->set_update_time(At(300).MicroSeconds());
     EXPECT_EQ(Windows_[0].Add(*status, At(300)), EProcessingObservationAddResult::Repeated);
     auto result = Measure(300);
     ASSERT_TRUE(result);
@@ -226,9 +227,9 @@ TEST_F(TProcessingMeasurementTest, MissingProcessingTimeDoesNotInventCapacity)
     for (int job = 0; job < 2; ++job) {
         for (int second = 0; second <= 180; second += 10) {
             auto status = MakeStatus(job, second);
-            status->ProcessingObservation->ProcessingTime = TDuration::Zero();
-            status->ProcessingObservation->InputWaitingTime = TDuration::Seconds(second);
-            status->ProcessingObservation->OutputWaitingTime = TDuration::Zero();
+            status->mutable_processing_observation()->set_processing_time(TDuration::Zero().MicroSeconds());
+            status->mutable_processing_observation()->set_input_waiting_time(TDuration::Seconds(second).MicroSeconds());
+            status->mutable_processing_observation()->set_output_waiting_time(TDuration::Zero().MicroSeconds());
             Add(job, status);
         }
     }
@@ -244,9 +245,9 @@ TEST_F(TProcessingMeasurementTest, AbsentTimingDoesNotProduceCapacity)
     for (int job = 0; job < 2; ++job) {
         for (int second = 0; second <= 180; second += 10) {
             auto status = MakeStatus(job, second, /*rate*/ 0);
-            status->ProcessingObservation->ProcessingTime = TDuration::Zero();
-            status->ProcessingObservation->InputWaitingTime = TDuration::Zero();
-            status->ProcessingObservation->OutputWaitingTime = TDuration::Zero();
+            status->mutable_processing_observation()->set_processing_time(TDuration::Zero().MicroSeconds());
+            status->mutable_processing_observation()->set_input_waiting_time(TDuration::Zero().MicroSeconds());
+            status->mutable_processing_observation()->set_output_waiting_time(TDuration::Zero().MicroSeconds());
             Add(job, status);
         }
     }
@@ -285,7 +286,7 @@ TEST_F(TProcessingMeasurementTest, HeartbeatsKeepStaggeredLongEpochsMeasurable)
         auto id = TJobId(TGuid::Create());
         windows.emplace_back(id);
         auto status = MakeStatus(0, 45 * (job + 1), 1, 180);
-        status->JobId = id;
+        ToProto(status->mutable_job_id(), id);
         statuses.push_back(std::move(status));
     }
     std::vector<const TProcessingObservationWindow*> cohort;
@@ -302,13 +303,13 @@ TEST_F(TProcessingMeasurementTest, HeartbeatsKeepStaggeredLongEpochsMeasurable)
             }
             if ((second - first) % 180 == 0) {
                 auto status = MakeStatus(/*job*/ 0, second, /*rate*/ 1, /*epochSeconds*/ 180);
-                status->JobId = statuses[job]->JobId;
+                *status->mutable_job_id() = statuses[job]->job_id();
                 statuses[job] = std::move(status);
             }
             auto& status = statuses[job];
-            status->UpdateTime = At(second);
+            status->set_update_time(At(second).MicroSeconds());
             ASSERT_NE(windows[job].Add(*status, At(second)), EProcessingObservationAddResult::Rejected);
-            commonEnd = std::min(commonEnd, status->ProcessingObservation->CapturedAt);
+            commonEnd = std::min(commonEnd, TInstant::MicroSeconds(status->processing_observation().captured_at()));
         }
         if (second < 1080) {
             continue;
@@ -326,11 +327,11 @@ TEST_F(TProcessingMeasurementTest, AlternatingBusiestJobsUseMeanOfMaximumNotMaxi
 {
     auto add = [&] (int job, int second, i64 count, int processing) {
         auto status = MakeStatus(job, second);
-        auto& observation = status->ProcessingObservation;
-        observation->ProcessedCount = count;
-        observation->ProcessingTime = TDuration::Seconds(processing);
-        observation->InputWaitingTime = TDuration::Seconds(second - processing);
-        observation->OutputWaitingTime = TDuration::Zero();
+        auto* observation = status->mutable_processing_observation();
+        observation->set_processed_count(count);
+        observation->set_processing_time(TDuration::Seconds(processing).MicroSeconds());
+        observation->set_input_waiting_time(TDuration::Seconds(second - processing).MicroSeconds());
+        observation->set_output_waiting_time(TDuration::Zero().MicroSeconds());
         Add(job, status);
     };
     add(0, 0, 0, 0);
@@ -351,11 +352,11 @@ TEST_F(TProcessingMeasurementTest, WindowCropsAsynchronousReportsAndIncludesIdle
 {
     auto add = [&] (int job, int second, i64 count, int processing) {
         auto status = MakeStatus(job, second);
-        auto& observation = status->ProcessingObservation;
-        observation->ProcessedCount = count;
-        observation->ProcessingTime = TDuration::Seconds(processing);
-        observation->InputWaitingTime = TDuration::Seconds(second - processing);
-        observation->OutputWaitingTime = TDuration::Zero();
+        auto* observation = status->mutable_processing_observation();
+        observation->set_processed_count(count);
+        observation->set_processing_time(TDuration::Seconds(processing).MicroSeconds());
+        observation->set_input_waiting_time(TDuration::Seconds(second - processing).MicroSeconds());
+        observation->set_output_waiting_time(TDuration::Zero().MicroSeconds());
         Add(job, status);
     };
     add(0, 0, 0, 0);
@@ -399,10 +400,10 @@ TEST_F(TProcessingMeasurementTest, LongSmallBatchesDoNotDiluteCompletedFastWorkC
         }
         Add(0, MakeStatus(/*job*/ 0, /*second*/ 3420, /*rate*/ 0));
         auto fast = MakeStatus(/*job*/ 0, /*second*/ 3600, /*rate*/ 0);
-        fast->ProcessingObservation->ProcessedCount = 72'000;
+        fast->mutable_processing_observation()->set_processed_count(72'000);
         Add(0, fast);
         auto slow = MakeStatus(/*job*/ 1, /*second*/ 3600, /*rate*/ 0);
-        slow->ProcessingObservation->ProcessedCount = slowCount;
+        slow->mutable_processing_observation()->set_processed_count(slowCount);
         Add(1, slow);
         auto result = MeasureThroughputProcessing(New<TThroughputSpec>(), Cohort_, At(3600), TDuration::Minutes(3), StartTime);
         ASSERT_TRUE(result);
@@ -430,8 +431,8 @@ TEST_F(TProcessingMeasurementTest, BatchMeanUsesAllNonemptyEpochsAcrossJobsAndSk
 {
     auto add = [&] (int job, int second, i64 epochs, int duration) {
         auto status = MakeStatus(job, second, /*rate*/ 10, /*epochSeconds*/ 1);
-        status->ProcessingObservation->NonemptyEpochCount = epochs;
-        status->ProcessingObservation->NonemptyEpochDuration = TDuration::Seconds(duration);
+        status->mutable_processing_observation()->set_nonempty_epoch_count(epochs);
+        status->mutable_processing_observation()->set_nonempty_epoch_duration(TDuration::Seconds(duration).MicroSeconds());
         Add(job, status);
     };
     add(0, 0, 0, 0);
@@ -454,8 +455,8 @@ TEST_F(TProcessingMeasurementTest, OldNonemptyEpochsLeaveTheBoundedHistory)
     auto add = [&] (int second, i64 epochs, int duration) {
         for (int job = 0; job < 2; ++job) {
             auto status = MakeStatus(job, second, /*rate*/ 10, /*epochSeconds*/ 1);
-            status->ProcessingObservation->NonemptyEpochCount = epochs;
-            status->ProcessingObservation->NonemptyEpochDuration = TDuration::Seconds(duration);
+            status->mutable_processing_observation()->set_nonempty_epoch_count(epochs);
+            status->mutable_processing_observation()->set_nonempty_epoch_duration(TDuration::Seconds(duration).MicroSeconds());
             ASSERT_EQ(
                 Windows_[job].Add(*status, At(second), TDuration::Minutes(10)),
                 EProcessingObservationAddResult::Accepted);
@@ -475,11 +476,11 @@ TEST_F(TProcessingMeasurementTest, BatchMeanRecoversAfterIncompleteIntervalsExpi
 {
     auto add = [&] (int second, i64 sequence, std::optional<i64> epochs, int duration) {
         auto status = MakeStatus(/*job*/ 0, second);
-        status->ProcessingObservation->Sequence = sequence;
-        status->ProcessingObservation->NonemptyEpochCount = epochs;
-        status->ProcessingObservation->NonemptyEpochDuration = epochs
-            ? std::optional(TDuration::Seconds(duration))
-            : std::nullopt;
+        status->mutable_processing_observation()->set_sequence(sequence);
+        if (epochs) {
+            status->mutable_processing_observation()->set_nonempty_epoch_count(*epochs);
+            status->mutable_processing_observation()->set_nonempty_epoch_duration(TDuration::Seconds(duration).MicroSeconds());
+        }
         ASSERT_EQ(
             Windows_[0].Add(*status, At(second), TDuration::Seconds(20)),
             EProcessingObservationAddResult::Accepted);

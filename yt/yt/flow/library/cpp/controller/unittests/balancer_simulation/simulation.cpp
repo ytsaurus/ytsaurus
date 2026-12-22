@@ -10,6 +10,8 @@
 
 namespace NYT::NFlow::NBalancer::NTesting {
 
+using NYT::ToProto;
+
 ////////////////////////////////////////////////////////////////////////////////
 
 static const NLogging::TLogger Logger("BalancerSimulation");
@@ -301,10 +303,10 @@ void TSimulation::Publish()
         used[GetOrCrash(WorkerIndex_, partition.Worker)][partition.Computation] = true;
         auto status = New<TPartitionJobStatus>();
         status->CurrentJobStatus = New<TJobStatus>();
-        status->CurrentJobStatus->StartTime = partition.StartTime;
+        status->CurrentJobStatus->set_start_time(partition.StartTime.MicroSeconds());
         auto inputMetrics = New<TNodeInputMetrics>();
         inputMetrics->Global.MessagesPerSecond = partition.MeasuredRps;
-        status->CurrentJobStatus->InputMetrics = inputMetrics;
+        ToProto(status->CurrentJobStatus->mutable_input_metrics(), *inputMetrics);
         feedback->PartitionJobStatuses[partition.Id] = status;
     }
 

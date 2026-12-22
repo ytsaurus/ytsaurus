@@ -128,6 +128,12 @@ TStreamTraverseDataPtr MakeCompletedStreamTraverseData(
     TSystemTimestamp systemWatermark,
     TSystemTimestamp eventWatermark);
 
+void InPlaceMergeStreamTraverseData(
+    const TStreamTraverseDataPtr& current,
+    const TStreamTraverseDataPtr& other,
+    EInflightMerge inflightMerge,
+    bool allowPartial);
+
 TStreamTraverseDataPtr MergeStreamTraverseData(
     const std::vector<TStreamTraverseDataPtr>& streams,
     EInflightMerge inflightMerge,
@@ -240,11 +246,6 @@ void ValidateComputationInflights(
     const THashMap<TStreamId, TInflightStreamTraverseDataPtr>& inflights,
     const TComputationSpecPtr& spec);
 
-void ValidateFromPartitionTraverseData(
-    const TFromPartitionTraverseDataPtr& traverseData,
-    const TComputationSpecPtr& /*spec*/,
-    const TExtendedComputationSpecPtr& extendedSpec);
-
 void ValidateToPartitionTraverseData(
     const TToPartitionTraverseDataPtr& traverseData,
     const TComputationSpecPtr& spec,
@@ -273,6 +274,13 @@ struct TPipelineTraverseData
 DEFINE_REFCOUNTED_TYPE(TPipelineTraverseData);
 
 ////////////////////////////////////////////////////////////////////////////////
+
+std::optional<TSystemTimestamp> GetSourceIdleTimestamp(
+    TSystemTimestamp reportTime,
+    std::optional<TDuration> idleDuration,
+    std::optional<TSystemTimestamp> lastIdleTimestamp,
+    const TWatermarkGeneratorSpecPtr& generator,
+    bool relaxed = false);
 
 std::optional<TSystemTimestamp> GetPartitionLastIdleTimestamp(
     const TNodeTraverseDataPtr& traverseData,

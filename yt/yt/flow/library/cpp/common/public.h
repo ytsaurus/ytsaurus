@@ -13,13 +13,26 @@
 
 #include <yt/yt/core/actions/callback.h>
 
+#include <yt/yt/core/misc/public.h>
+
 #include <library/cpp/yt/memory/ref_counted.h>
 
 #include <library/cpp/yt/misc/enum.h>
 #include <library/cpp/yt/misc/guid.h>
 #include <library/cpp/yt/misc/strong_typedef.h>
 
+#include <memory>
 #include <variant>
+
+namespace google::protobuf {
+
+////////////////////////////////////////////////////////////////////////////////
+
+class Arena;
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace google::protobuf
 
 namespace NYT::NFlow {
 namespace NDistributedThrottler {
@@ -273,7 +286,22 @@ DECLARE_REFCOUNTED_STRUCT(TNodePerformanceMetrics);
 DECLARE_REFCOUNTED_STRUCT(TAggregatedNodePerformanceMetrics);
 DECLARE_REFCOUNTED_STRUCT(TNodeInputMetrics);
 DECLARE_REFCOUNTED_STRUCT(TAggregatedNodeInputMetrics);
-DECLARE_REFCOUNTED_STRUCT(TJobStatus);
+
+namespace NProto {
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TJobStatus;
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace NProto
+
+using TProtobufArenaPtr = std::shared_ptr<google::protobuf::Arena>;
+using TWorkerJobStatusPtr = std::shared_ptr<NProto::TJobStatus>;
+
+using TJobStatus = TRefCountedProto<NProto::TJobStatus>;
+using TJobStatusPtr = TIntrusivePtr<TJobStatus>;
 DECLARE_REFCOUNTED_STRUCT(TMessageDistributorStatus);
 DECLARE_REFCOUNTED_STRUCT(TWorkerResourceStatus);
 DECLARE_REFCOUNTED_STRUCT(TWorkerStatistics);

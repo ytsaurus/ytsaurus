@@ -2,6 +2,8 @@
 
 #include <yt/yt/flow/library/cpp/controller/controller.h>
 
+#include <yt/yt/flow/library/cpp/common/job_status.h>
+
 #include <library/cpp/testing/gtest_extensions/gtest_extensions.h>
 
 namespace NYT::NFlow::NController {
