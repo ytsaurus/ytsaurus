@@ -369,7 +369,9 @@ public:
             .With("WithIndex", withIndex);
 
         try {
-            WaitFor(IOEngine_->FlushFile({.Handle = DataFileHandle_, .Mode = EFlushFileMode::Data}))
+            WaitFor(IOEngine_->FlushFile(
+                {.Handle = DataFileHandle_, .Mode = EFlushFileMode::Data},
+                WorkloadDescriptor_.Category))
                 .ThrowOnError();
 
             Index_->SetFlushedDataRecordCount(GetRecordCount());
@@ -781,7 +783,9 @@ private:
             // Preallocate file if needed.
             if (Config_->PreallocateSize && currentFileOffset > CurrentFileSize_) {
                 auto newFileSize = std::max(CurrentFileSize_ + *Config_->PreallocateSize, currentFileOffset);
-                WaitFor(IOEngine_->Allocate({.Handle = DataFileHandle_, .Size = newFileSize}))
+                WaitFor(IOEngine_->Allocate(
+                    {.Handle = DataFileHandle_, .Size = newFileSize},
+                    WorkloadDescriptor_.Category))
                     .ThrowOnError();
                 CurrentFileSize_ = newFileSize;
             }
