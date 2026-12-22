@@ -683,13 +683,6 @@ extend google.protobuf.FileOptions
     // If true, treats default value and field absence as equal.
     optional bool compare_absent_value_as_default = 30056;
 
-    // Adds the |tags| field to TAccessControlEntry. Edition flag: defaults on at edition 7+; an
-    // installation below edition 7 (or pinning it |= false|) keeps the field dropped.
-    optional bool enable_acl_entry_tags = 30066 [(edition_flag) = {
-        at_edition: 7
-        description: "Add the tags field to access control entries."
-    }];
-
     // Enables the |multi_consumer| system table and native multi-consumer support.
     // When enabled, ORM generates the |multi_consumer| table and allows
     // registering/advancing/reading queue progress via a single shared consumer table.
