@@ -6,10 +6,17 @@ Use this sequence when a pipeline does not start, stops, or stops producing outp
 
 ```bash
 yt --proxy <cluster> flow get-pipeline-state //path/to/pipeline
+yt --proxy <cluster> flow describe-pipeline //path/to/pipeline --status-only
+```
+
+Check the pipeline state and read `status` and `messages` in the `describe-pipeline` response with `--status-only`. If they do not pinpoint the problem, locate the affected computation, stream, and partition.
+
+```bash
+yt --proxy <cluster> flow describe-pipeline //path/to/pipeline
 yt --proxy <cluster> flow get-flow-view //path/to/pipeline
 ```
 
-The state tells you whether the pipeline is working, draining, or paused. In the flow view, find the computation and partition whose progress stopped, along with their current jobs. If the CLI prints `working` but output is absent, compare the source state, output buffers, and errors of the affected jobs.
+Record the UTC time, pipeline state, and current job ID. Repeat the check after a typical batch interval. Compare the epoch number, queue size, and confirmed offset if the source reports one. If the job changes, keep both IDs and the reassignment time. For a past incident, use logs and metrics from the affected interval.
 
 ## Logs and available metrics {#logs-and-metrics}
 
