@@ -1,6 +1,7 @@
 #include "gpu_manager.h"
 #include "job_controller.h"
 #include "orchid.h"
+#include "scheduler_connector.h"
 #include "slot_manager.h"
 
 #include <yt/yt/library/profiling/solomon/exporter.h>
@@ -34,6 +35,9 @@ NYTree::IYPathServicePtr GetOrchidService(const IBootstrap* bootstrap)
     mapService->AddChild(
         "slot_manager",
         bootstrap->GetSlotManager()->GetOrchidService());
+    mapService->AddChild(
+        "scheduler_connector",
+        bootstrap->GetSchedulerConnector()->GetOrchidService());
     mapService->AddChild(
         "job_proxy_sensors",
         bootstrap->GetJobProxySolomonExporter()->GetSensorService());
