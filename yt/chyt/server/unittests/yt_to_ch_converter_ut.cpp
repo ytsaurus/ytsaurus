@@ -279,7 +279,9 @@ std::pair<TYTColumn, std::any> UnversionedValuesToYtColumn(TUnversionedValues va
         /*columnIndex*/ 0,
         columnSchema,
         &blockWriter,
-        GetNullMemoryUsageTracker());
+        GetNullMemoryUsageTracker(),
+        /*serializeFloatsAsDoubles*/ false,
+        /*maxValueCount*/ 128 * 1024);
 
     for (const auto& value : values) {
         TUnversionedRowBuilder builder;

@@ -61,15 +61,15 @@ std::unique_ptr<IValueColumnWriter> CreateUnversionedColumnWriter(
     const NTableClient::TColumnSchema& columnSchema,
     TDataBlockWriter* blockWriter,
     IMemoryUsageTrackerPtr memoryUsageTracker,
-    bool serializeFloatsAsDoubles = false,
-    int maxValueCount = DefaultMaxSegmentValueCount);
+    bool serializeFloatsAsDoubles,
+    int maxValueCount);
 
 std::unique_ptr<IValueColumnWriter> CreateVersionedColumnWriter(
     int columnId,
     const NTableClient::TColumnSchema& columnSchema,
     TDataBlockWriter* blockWriter,
     IMemoryUsageTrackerPtr memoryUsageTracker,
-    int maxValueCount = DefaultMaxSegmentValueCount);
+    int maxValueCount);
 
 ////////////////////////////////////////////////////////////////////////////////
 

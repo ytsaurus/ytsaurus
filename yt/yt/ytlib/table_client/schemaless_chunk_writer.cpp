@@ -832,7 +832,9 @@ public:
                 columnIndex,
                 columnSchema,
                 getBlockWriter(columnSchema),
-                Options_->MemoryUsageTracker));
+                Options_->MemoryUsageTracker,
+                /*serializeFloatsAsDoubles*/ false,
+                Config_->MaxSegmentValueCount));
         }
 
         if (!Schema_->IsStrict() || BlockWriters_.empty()) {

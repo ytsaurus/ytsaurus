@@ -13,14 +13,14 @@ std::unique_ptr<IValueColumnWriter> CreateVersionedInt64ColumnWriter(
     const NTableClient::TColumnSchema& columnSchema,
     TDataBlockWriter* dataBlockWriter,
     IMemoryUsageTrackerPtr memoryUsageTracker,
-    int maxValueCount = DefaultMaxSegmentValueCount);
+    int maxValueCount);
 
 std::unique_ptr<IValueColumnWriter> CreateVersionedUint64ColumnWriter(
     int columnId,
     const NTableClient::TColumnSchema& columnSchema,
     TDataBlockWriter* dataBlockWriter,
     IMemoryUsageTrackerPtr memoryUsageTracker,
-    int maxValueCount = DefaultMaxSegmentValueCount);
+    int maxValueCount);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -28,13 +28,13 @@ std::unique_ptr<IValueColumnWriter> CreateUnversionedInt64ColumnWriter(
     int columnIndex,
     TDataBlockWriter* dataBlockWriter,
     IMemoryUsageTrackerPtr memoryUsageTracker,
-    int maxValueCount = DefaultMaxSegmentValueCount);
+    int maxValueCount);
 
 std::unique_ptr<IValueColumnWriter> CreateUnversionedUint64ColumnWriter(
     int columnIndex,
     TDataBlockWriter* dataBlockWriter,
     IMemoryUsageTrackerPtr memoryUsageTracker,
-    int maxValueCount = DefaultMaxSegmentValueCount);
+    int maxValueCount);
 
 ////////////////////////////////////////////////////////////////////////////////
 
