@@ -5,6 +5,8 @@ from yt_commands import (
     create, exists, get, read_table, write_table,
     merge, map, reduce, join_reduce, map_reduce, sorted_dicts)
 
+from yt_helpers import skip_if_component_old
+
 import pytest
 
 
@@ -142,9 +144,10 @@ done
         assert completed["total"] >= 6
         assert interrupted["job_split"] >= 1
 
-    @authors("gritukan")
-    @pytest.mark.skip(reason="Job splitting + lost jobs = no way.")
+    @authors("gritukan", "pavook")
     def test_job_splitting(self):
+        skip_if_component_old(self.Env, (27, 1), "controller-agent")
+
         create("table", "//tmp/t_in")
         create("table", "//tmp/t_out")
         expected = []
@@ -172,17 +175,21 @@ done
             spec={
                 "mapper": {"format": "dsv"},
                 "reducer": {"format": "dsv"},
-                "data_size_per_map_job": 14 * 1024 * 1024,
+                "enable_job_interrupts": True,
+                "enable_intermediate_output_recalculation": False,
+                "data_size_per_map_job": 10**9,
                 "partition_count": 2,
                 "map_job_io": {
                     "buffer_row_count": 1,
                 },
-            })
+            },
+        )
 
-        assert get(op.get_path() + "/controller_orchid/progress/tasks/0/task_name") == "partition_map(0)"
-
-        path = op.get_path() + "/controller_orchid/progress/tasks/0/job_counter/completed/interrupted/job_split"
-        assert get(path) == 1
+        tasks = get(op.get_path() + "/@progress/tasks")
+        assert tasks[0]["task_name"] == "partition_map(0)"
+        completed = tasks[0]["job_counter"]["completed"]
+        assert completed["interrupted"]["job_split"] >= 1
+        assert completed["non-interrupted"] >= 2
 
         assert sorted_dicts(read_table("//tmp/t_out{a}", verbose=False)) == sorted_dicts(expected)
 

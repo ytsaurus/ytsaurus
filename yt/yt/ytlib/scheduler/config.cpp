@@ -2024,6 +2024,10 @@ void TSortOperationSpecBase::Register(TRegistrar registrar)
     registrar.Parameter("use_push_based_shuffle", &TThis::UsePushBasedShuffle)
         .Default(false);
 
+    registrar.Preprocessor([] (TSortOperationSpecBase* spec) {
+        spec->EnableJobInterrupts = false;
+    });
+
     registrar.Postprocessor([] (TSortOperationSpecBase* spec) {
         if (spec->UsePushBasedShuffle) {
             THROW_ERROR_EXCEPTION_IF(
