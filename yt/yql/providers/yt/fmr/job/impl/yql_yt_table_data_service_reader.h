@@ -3,7 +3,7 @@
 #include <queue>
 #include <util/generic/buffer.h>
 #include <util/stream/input.h>
-#include <yt/cpp/mapreduce/interface/io.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/io.h>
 #include <yt/yql/providers/yt/fmr/request_options/yql_yt_request_options.h>
 #include <yt/yql/providers/yt/fmr/table_data_service/interface/yql_yt_table_data_service.h>
 #include <yt/yql/providers/yt/fmr/utils/yql_yt_column_group_helpers.h>

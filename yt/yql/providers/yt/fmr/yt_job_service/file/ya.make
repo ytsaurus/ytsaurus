@@ -7,6 +7,7 @@ SRCS(
 PEERDIR(
     library/cpp/yson
     yt/cpp/mapreduce/interface
+    yt/cpp/mapreduce/interface/raw_io_interface
     yt/yql/providers/yt/gateway/file
     yt/yql/providers/yt/fmr/yt_job_service/interface
     yt/yql/providers/yt/lib/yson_helpers
