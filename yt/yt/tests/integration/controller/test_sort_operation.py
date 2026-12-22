@@ -8,7 +8,7 @@ from yt_commands import (
     create_account, create_user, assert_statistics, extract_statistic_v2, raises_yt_error, sorted_dicts,
     make_ace, start_transaction, commit_transaction, insert_rows, delete_rows, read_table, write_table, sort, erase, get_operation,
     sync_create_cells, sync_mount_table, sync_unmount_table, sync_flush_table, get_singular_chunk_id, create_dynamic_table,
-    update_controller_agent_config, map_reduce)
+    update_controller_agent_config, map_reduce, interrupt_job)
 
 from yt_type_helpers import (
     make_schema, normalize_schema, normalize_schema_v3, list_type, optional_type, make_column, make_sorted_column)
@@ -2758,6 +2758,98 @@ class TestSchedulerSortCommands(TestFastIntermediateMediumBase):
             assert read_table("//tmp/out") == [{"key": 1}, {"key": 2}]
         finally:
             set_nodes_banned(replicas, False)
+
+    @authors("pavook")
+    def test_interrupt_partition_job(self):
+        skip_if_component_old(self.Env, (26, 3), "controller-agent")
+
+        create("table", "//tmp/t_in")
+        create("table", "//tmp/t_out")
+        rows = [{"key": i} for i in reversed(range(25))]
+        for i in range(0, len(rows), 5):
+            write_table("<append=%true>//tmp/t_in", rows[i:i + 5])
+
+        op = sort(
+            track=False,
+            in_="//tmp/t_in",
+            out="//tmp/t_out",
+            sort_by="key",
+            spec={
+                "enable_job_interrupts": True,
+                "enable_intermediate_output_recalculation": False,
+                "enable_job_splitting": False,
+                "max_speculative_job_count_per_task": 0,
+                "partition_count": 2,
+                "data_weight_per_partition_job": 10**9,
+                "partition_job_io": {
+                    "testing_options": {"pipe_delay": 250},
+                    "buffer_row_count": 1,
+                },
+            },
+        )
+
+        job_id = None
+
+        def find_running_root_partition_job():
+            nonlocal job_id
+            for running_job_id, info in op.get_running_jobs().items():
+                if info.get("task_name") == "partition(0)" and info.get("progress", 0) >= 0.1:
+                    job_id = running_job_id
+                    return True
+            return False
+
+        wait(find_running_root_partition_job)
+        interrupt_job(job_id)
+        op.track()
+
+        assert read_table("//tmp/t_out") == sorted(rows, key=lambda row: row["key"])
+        completed = get(op.get_path() + "/@progress/partition/completed")
+        assert completed["interrupted"]["user_request"] == 1
+        assert completed["total"] >= 2
+
+    @authors("pavook")
+    def test_non_root_partition_task_not_interruptible(self):
+        skip_if_component_old(self.Env, (26, 3), "controller-agent")
+
+        create("table", "//tmp/t_in")
+        create("table", "//tmp/t_out")
+        rows = [{"key": i} for i in range(20)]
+        write_table("//tmp/t_in", rows)
+
+        op = sort(
+            track=False,
+            in_="//tmp/t_in",
+            out="//tmp/t_out",
+            sort_by="key",
+            spec={
+                "enable_job_interrupts": True,
+                "enable_intermediate_output_recalculation": False,
+                "enable_job_splitting": False,
+                "max_speculative_job_count_per_task": 0,
+                "pivot_keys": [[5], [10], [15]],
+                "max_partition_factor": 2,
+                "data_weight_per_partition_job": 10**9,
+                "partition_job_io": {
+                    "testing_options": {"pipe_delay": 250},
+                    "buffer_row_count": 1,
+                },
+            },
+        )
+
+        def find_non_root_partition_job():
+            for job_id, info in op.get_running_jobs().items():
+                if info.get("task_name") == "partition(1)":
+                    return job_id
+            return None
+
+        wait(lambda: find_non_root_partition_job() is not None)
+        job_id = find_non_root_partition_job()
+        with raises_yt_error("Error interrupting job"):
+            interrupt_job(job_id)
+        assert job_id in op.get_running_jobs()
+
+        op.track()
+        assert read_table("//tmp/t_out") == rows
 
 
 ##################################################################

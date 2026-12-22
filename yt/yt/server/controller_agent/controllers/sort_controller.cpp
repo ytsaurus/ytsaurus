@@ -991,7 +991,21 @@ protected:
 
         bool IsJobInterruptible() const override
         {
-            return false;
+            if (!TTask::IsJobInterruptible() ||
+                !IsRoot() ||
+                Controller_->IsPushBasedShuffleUsed() ||
+                Controller_->Spec_->EnablePartitionedDataBalancing ||
+                CanLoseJobs() ||
+                Controller_->RootPartitionPoolJobSizeConstraints_->IsExplicitJobCount())
+            {
+                return false;
+            }
+
+            i64 totalJobCount = Controller_->GetTotalJobCounter()->GetTotal();
+            i64 partitionJobCount = GetJobCounter()->GetTotal();
+            return
+                2 * static_cast<i64>(Controller_->Options_->MaxOutputTablesTimesJobsCount) > totalJobCount * Controller_->GetOutputTableCount() &&
+                2 * static_cast<i64>(Controller_->Options_->MaxPartitionJobCount) > partitionJobCount;
         }
 
         PHOENIX_DECLARE_POLYMORPHIC_TYPE(TPartitionTask, 0x63a4c761);

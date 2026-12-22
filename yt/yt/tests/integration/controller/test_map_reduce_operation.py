@@ -5,7 +5,7 @@ from yt_commands import (
     ls, get, sorted_dicts, make_random_string,
     set, remove, exists, create_user, make_ace, start_transaction, commit_transaction, write_file, read_table,
     write_table, map, reduce, map_reduce, sort, alter_table, start_op,
-    abandon_job, abort_job, get_operation,
+    abandon_job, abort_job, interrupt_job, get_operation,
     raises_yt_error, list_jobs, sync_create_cells,
     set_node_banned, disable_write_sessions_on_node, enable_write_sessions_on_node,
     get_table_columnar_statistics, update_controller_agent_config)
@@ -4117,6 +4117,115 @@ for line in sys.stdin:
 
         job_counter_path = op.get_path() + "/@progress/data_flow_graph/vertices/partition_map(0)/job_counter"
         assert get(job_counter_path + "/completed/total") <= max_map_job_count
+
+    @authors("pavook")
+    @pytest.mark.parametrize("ordered", [False, True])
+    def test_interrupt_partition_map_job(self, ordered):
+        skip_if_component_old(self.Env, (26, 3), "controller-agent")
+
+        create("table", "//tmp/t_in")
+        create("table", "//tmp/t_out")
+        rows = [{"key": i, "payload": "x" * (256 * 1024)} for i in range(10)]
+        for row in rows:
+            write_table("<append=%true>//tmp/t_in", row)
+
+        op = map_reduce(
+            track=False,
+            in_="//tmp/t_in",
+            out="//tmp/t_out",
+            sort_by="key",
+            reduce_by="key",
+            mapper_command=with_breakpoint('read ROW; echo "$ROW"; BREAKPOINT; cat'),
+            reducer_command="cat",
+            spec={
+                "mapper": {"format": "json"},
+                "reducer": {"format": "json"},
+                "ordered": ordered,
+                "enable_job_interrupts": True,
+                "enable_intermediate_output_recalculation": False,
+                "enable_job_splitting": False,
+                "max_speculative_job_count_per_task": 0,
+                "partition_count": 2,
+                "data_weight_per_map_job": 10**9,
+                "map_job_io": {"buffer_row_count": 1},
+            },
+        )
+
+        job_id, = wait_breakpoint(op)
+        try:
+            op.interrupt_job(job_id)
+        finally:
+            release_breakpoint()
+
+        op.track()
+        assert sorted_dicts(read_table("//tmp/t_out", verbose=False)) == sorted_dicts(rows)
+        completed = get(op.get_path() + "/@progress/partition_map/completed")
+        assert completed["interrupted"]["user_request"] == 1
+        assert completed["total"] >= 2
+
+    @authors("pavook")
+    @pytest.mark.parametrize(
+        "extra_spec",
+        [
+            {
+                "enable_intermediate_output_recalculation": False,
+                "data_weight_per_map_job": 10**9,
+            },
+            {
+                "enable_job_interrupts": True,
+                "enable_intermediate_output_recalculation": True,
+                "data_weight_per_map_job": 10**9,
+            },
+            {
+                "enable_job_interrupts": True,
+                "enable_intermediate_output_recalculation": False,
+                "map_job_count": 1,
+            },
+            {
+                "enable_job_interrupts": True,
+                "enable_intermediate_output_recalculation": False,
+                "enable_partitioned_data_balancing": True,
+                "data_weight_per_map_job": 10**9,
+            },
+        ],
+    )
+    def test_partition_map_interruption_disabled_by_guards(self, extra_spec):
+        skip_if_component_old(self.Env, (26, 3), "controller-agent")
+
+        create("table", "//tmp/t_in")
+        create("table", "//tmp/t_out")
+        rows = [{"key": i} for i in range(5)]
+        write_table("//tmp/t_in", rows)
+
+        op = map_reduce(
+            track=False,
+            in_="//tmp/t_in",
+            out="//tmp/t_out",
+            sort_by="key",
+            reduce_by="key",
+            mapper_command=with_breakpoint('read ROW; echo "$ROW"; BREAKPOINT; cat'),
+            reducer_command="cat",
+            spec={
+                "mapper": {"format": "json"},
+                "reducer": {"format": "json"},
+                "enable_job_splitting": False,
+                "max_speculative_job_count_per_task": 0,
+                "partition_count": 2,
+                "map_job_io": {"buffer_row_count": 1},
+                **extra_spec,
+            },
+        )
+
+        job_id, = wait_breakpoint(op)
+        try:
+            with raises_yt_error("Error interrupting job"):
+                interrupt_job(job_id)
+            assert job_id in op.get_running_jobs()
+        finally:
+            release_breakpoint()
+
+        op.track()
+        assert sorted_dicts(read_table("//tmp/t_out")) == sorted_dicts(rows)
 
 
 ##################################################################
