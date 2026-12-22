@@ -8,11 +8,16 @@
 
 #include <yt/yt/core/net/address.h>
 
+#include <library/cpp/yt/memory/range.h>
+
+#include <algorithm>
+#include <array>
+
 namespace NYT::NContainers {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-const std::vector<EStatField> InstanceStatFields{
+inline constexpr auto ContainerStatFields = std::to_array<EStatField>({
     EStatField::CpuBurstUsage,
     EStatField::CpuUsage,
     EStatField::CpuUserUsage,
@@ -62,11 +67,15 @@ const std::vector<EStatField> InstanceStatFields{
     EStatField::NetSoftLimitBytesForcedToFb,
     EStatField::NetSoftLimitBytesUntouched,
     EStatField::NetSoftLimitPacketsAboveGuarantee,
+});
 
-    EStatField::VolumeCounts,
-
-    EStatField::LayerCounts
-};
+inline constexpr auto InstanceStatFields = [] {
+    std::array<EStatField, ContainerStatFields.size() + 2> fields{};
+    std::copy(ContainerStatFields.begin(), ContainerStatFields.end(), fields.begin());
+    fields[ContainerStatFields.size()] = EStatField::VolumeCounts;
+    fields[ContainerStatFields.size() + 1] = EStatField::LayerCounts;
+    return fields;
+} ();
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -152,7 +161,7 @@ struct IInstance
     virtual void Respawn() = 0;
 
     virtual TResourceUsage GetResourceUsage(
-        const std::vector<EStatField>& fields = InstanceStatFields) const = 0;
+        TRange<EStatField> fields = InstanceStatFields) const = 0;
     virtual TResourceLimits GetResourceLimits() const = 0;
     virtual void SetCpuGuarantee(double cores) = 0;
     virtual void SetCpuLimit(double cores) = 0;
