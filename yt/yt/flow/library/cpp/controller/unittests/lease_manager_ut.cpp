@@ -19,13 +19,16 @@ using namespace NBalancer::NTesting;
 using namespace NConcurrency;
 
 using ::testing::_;
+using ::testing::Field;
 using ::testing::Return;
+using ::testing::ReturnPointee;
 using ::testing::SaveArg;
 using ::testing::StrictMock;
+using ::testing::WithoutArgs;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-class TChaosLeaseManagerTest
+class TPrerequisiteLeaseManagerTest
     : public ::testing::Test
 {
 protected:
@@ -35,13 +38,16 @@ protected:
     const TIntrusivePtr<StrictMock<TMockClient>> Client_ = New<StrictMock<TMockClient>>();
     const TActionQueuePtr ActionQueue_ = New<TActionQueue>("LeasePing");
 
+    TLeaseId LeaderLeaseId_ = TLeaseId(TGuid::Create());
     ILeaseManagerPtr LeaseManager_;
 
-    void SetUp() override
+    void CreateManager(EElectionBackend backend)
     {
         auto connector = New<StrictMock<TMockYTConnector>>();
         EXPECT_CALL(*connector, GetClient())
             .WillRepeatedly(Return(Client_));
+        EXPECT_CALL(*connector, GetPrerequisiteId())
+            .WillRepeatedly(ReturnPointee(&LeaderLeaseId_));
 
         auto config = New<TLeaseManagerConfig>();
         config->TerminationBackoff = {
@@ -54,7 +60,7 @@ protected:
         LeaseManager_ = CreateLeaseManager(
             connector,
             config,
-            EElectionBackend::Chaos,
+            backend,
             chaosConfig,
             /*maxWritesPerTransaction*/ 1,
             ActionQueue_->GetInvoker());
@@ -110,6 +116,79 @@ protected:
     }
 };
 
+TEST_F(TPrerequisiteLeaseManagerTest, FailedLeaderPingPreventsCypressLeaseTermination)
+{
+    CreateManager(EElectionBackend::Cypress);
+    ITransaction::TAbortedHandler aborted;
+    auto lease = MakeLease(LeaseId_, &aborted);
+    EXPECT_CALL(*Client_, AttachTransaction(LeaseId_, _))
+        .WillOnce(Return(lease));
+
+    auto flowView = MakeFlowView({LeaseId_});
+    flowView->State->StartMutation();
+    LeaseManager_->CheckLeases(flowView);
+    LeaseManager_->TerminateStrayLeases(flowView);
+    RemoveJobs(flowView);
+
+    auto leaderLease = New<StrictMock<TMockTransaction>>();
+    EXPECT_CALL(*Client_, AttachTransaction(LeaderLeaseId_, Field(&TTransactionAttachOptions::Ping, false)))
+        .WillOnce(Return(leaderLease));
+    EXPECT_CALL(*leaderLease, Ping(_))
+        .WillOnce(Return(MakeFuture(TError("Leader transaction is gone"))));
+    EXPECT_THROW_WITH_SUBSTRING(LeaseManager_->TerminateStrayLeases(flowView), "Leader transaction is gone");
+}
+
+class TChaosLeaseManagerTest
+    : public TPrerequisiteLeaseManagerTest
+{
+protected:
+    void SetUp() override
+    {
+        CreateManager(EElectionBackend::Chaos);
+    }
+};
+
+TEST_F(TChaosLeaseManagerTest, LostLeadershipPreventsRetry)
+{
+    ITransaction::TAbortedHandler aborted;
+    auto lease = MakeLease(LeaseId_, &aborted);
+    EXPECT_CALL(*Client_, AttachChaosLease(LeaseId_, _))
+        .WillOnce(Return(MakeFuture<IPrerequisitePtr>(lease)));
+    EXPECT_CALL(*Client_, AttachChaosLease(LeaderLeaseId_, Field(&TChaosLeaseAttachOptions::Ping, false)))
+        .WillOnce(Return(MakeFuture<IPrerequisitePtr>(New<StrictMock<TMockTransaction>>())))
+        .WillOnce(Return(MakeFuture<IPrerequisitePtr>(TransientError_)));
+    EXPECT_CALL(*lease, Abort(_))
+        .WillOnce(Return(MakeFuture(TransientError_)));
+
+    auto flowView = MakeFlowView({LeaseId_});
+    flowView->State->StartMutation();
+    LeaseManager_->CheckLeases(flowView);
+    RemoveJobs(flowView);
+    EXPECT_THROW_WITH_SUBSTRING(LeaseManager_->TerminateStrayLeases(flowView), "Chaos cell is unavailable");
+}
+
+TEST_F(TChaosLeaseManagerTest, PreviousLeaderCannotUseNewLeadership)
+{
+    ITransaction::TAbortedHandler aborted;
+    auto lease = MakeLease(LeaseId_, &aborted);
+    EXPECT_CALL(*Client_, AttachChaosLease(LeaseId_, _))
+        .WillOnce(Return(MakeFuture<IPrerequisitePtr>(lease)));
+    EXPECT_CALL(*Client_, AttachChaosLease(LeaderLeaseId_, _))
+        .WillOnce(WithoutArgs([this] {
+            LeaderLeaseId_ = TLeaseId(TGuid::Create());
+            return MakeFuture<IPrerequisitePtr>(New<StrictMock<TMockTransaction>>());
+        }))
+        .WillOnce(Return(MakeFuture<IPrerequisitePtr>(New<StrictMock<TMockTransaction>>())));
+
+    auto flowView = MakeFlowView({LeaseId_});
+    flowView->State->StartMutation();
+    LeaseManager_->CheckLeases(flowView);
+    RemoveJobs(flowView);
+    EXPECT_THROW_WITH_SUBSTRING(LeaseManager_->TerminateStrayLeases(flowView), "Controller leadership changed");
+    // The next sweep starts after the takeover.
+    EXPECT_THROW_WITH_SUBSTRING(LeaseManager_->TerminateStrayLeases(flowView), "Controller leadership changed");
+}
+
 TEST_F(TChaosLeaseManagerTest, StrayLeaseIsTerminatedWithinOneIteration)
 {
     auto aborted = std::make_shared<ITransaction::TAbortedHandler>();
@@ -124,6 +203,9 @@ TEST_F(TChaosLeaseManagerTest, StrayLeaseIsTerminatedWithinOneIteration)
     EXPECT_CALL(*Client_, AttachChaosLease(LeaseId_, _))
         .WillOnce(Return(MakeFuture<IPrerequisitePtr>(TransientError_)))
         .WillOnce(Return(MakeFuture<IPrerequisitePtr>(lease)));
+    EXPECT_CALL(*Client_, AttachChaosLease(LeaderLeaseId_, Field(&TChaosLeaseAttachOptions::Ping, false)))
+        .Times(2)
+        .WillRepeatedly(Return(MakeFuture<IPrerequisitePtr>(New<StrictMock<TMockTransaction>>())));
 
     auto flowView = MakeFlowView({LeaseId_});
     flowView->State->StartMutation();
