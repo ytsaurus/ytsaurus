@@ -2354,6 +2354,40 @@ class ProcessFileStorageTestMixin:
         return result["modification_times"]
 
 
+@authors("a-romanov")
+class TestYqlAgentProcessCancellation(TestQueriesYqlSimpleBase):
+    YQL_SUBPROCESS_COUNT = 1
+
+    @pytest.mark.timeout(600)
+    def test_repeated_cancellation_releases_slot(self, query_tracker, yql_agent):
+        create("table", "//tmp/input", attributes={
+            "schema": [{"name": "a", "type": "int64"}],
+        })
+        write_table("//tmp/input", [{"a": 42}])
+        create_pool("blocked", attributes={"resource_limits": {"user_slots": 0}})
+        address = yql_agent.yql_agent.addresses[0]
+        plugin_path = f"//sys/yql_agent/instances/{address}/orchid/yql_agent/yql_plugin"
+
+        def slot_is_available():
+            state = get(plugin_path)
+            return state["active_processes"] == 0 and state["standby_processes"] == 1
+
+        for _ in range(3):
+            wait(slot_is_available, timeout=120)
+            query = self.start_query(
+                "yql",
+                'pragma yt.StaticPool = "blocked"; select a+1 as result from primary.`//tmp/input`',
+            )
+            # Cover cancellation as soon as the subprocess is acquired, including
+            # preparation before Run has assigned ActiveQueryId.
+            wait(lambda: get(plugin_path + "/active_processes") == 1, timeout=120)
+            query.abort()
+            query.track(raise_on_unsuccess=False)
+            assert query.get_state() == "aborted"
+            wait(slot_is_available, timeout=120)
+            self._test_simple_query("select 1 as value", [{"value": 1}])
+
+
 @authors("staketd", "lucius")
 class TestYqlAgentWithProcesses(ProcessFileStorageTestMixin, TestYqlAgent):
     YQL_SUBPROCESS_COUNT = 8
