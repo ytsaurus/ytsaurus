@@ -1,3 +1,5 @@
+#include <yt/cpp/mapreduce/interface/raw_io_interface/io.h>
+
 #include <yt/yql/providers/yt/fmr/job/impl/yql_yt_table_data_service_reader.h>
 #include <yt/yql/providers/yt/fmr/job_preparer/impl/yql_yt_job_preparer_impl.h>
 #include <yt/yql/providers/yt/fmr/request_options/yql_yt_request_options.h>

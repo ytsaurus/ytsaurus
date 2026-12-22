@@ -21,6 +21,7 @@ PEERDIR(
     yt/cpp/mapreduce/client
     yt/cpp/mapreduce/common
     yt/cpp/mapreduce/interface
+    yt/cpp/mapreduce/interface/raw_io_interface
     yt/yql/providers/yt/fmr/request_options
     yt/yql/providers/yt/fmr/table_data_service/interface
     yt/yql/providers/yt/fmr/tvm/interface

@@ -1,4 +1,6 @@
 #include "yql_yt_table_input_streams.h"
+#include <yt/cpp/mapreduce/interface/raw_io_interface/io.h>
+
 #include <yt/yql/providers/yt/fmr/job/impl/yql_yt_table_data_service_reader.h>
 
 namespace NYql::NFmr {

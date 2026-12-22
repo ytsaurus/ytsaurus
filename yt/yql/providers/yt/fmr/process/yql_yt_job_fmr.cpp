@@ -1,5 +1,7 @@
 #include "yql_yt_job_fmr.h"
 
+#include <yt/cpp/mapreduce/interface/raw_io_interface/reader_impl_base.h>
+
 #include <yt/yql/providers/yt/common/yql_configuration.h>
 #include <yt/yql/providers/yt/fmr/job/impl/yql_yt_reduce_reader.h>
 #include <yt/yql/providers/yt/fmr/utils/yson_block_iterator/impl/yql_yt_key_hash_block_iterator.h>

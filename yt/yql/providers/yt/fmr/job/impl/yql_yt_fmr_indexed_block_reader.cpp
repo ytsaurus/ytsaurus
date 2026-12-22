@@ -1,5 +1,7 @@
 #include "yql_yt_fmr_indexed_block_reader.h"
 
+#include <set>
+
 namespace NYql::NFmr {
 
 int TFmrIndexedBlockReader::TSourceState::CompareTo(const TSourceState& rhs) const {
