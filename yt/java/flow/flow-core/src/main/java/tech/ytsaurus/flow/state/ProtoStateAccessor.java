@@ -128,7 +128,7 @@ public class ProtoStateAccessor<T extends Message> implements StateAccessor<T> {
     }
 
     /**
-     * Writes Unix seconds to the configured timestamp, preserving other fields.
+     * Writes Unix seconds to the configured field. Zero clears only that field.
      */
     public void setTimestamp(long seconds) {
         set(stateClass.cast(statesHolder.requireTimestamp().write(getOrDefault(), seconds)));

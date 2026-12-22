@@ -60,6 +60,10 @@ class ExternalStateAccessorTest {
         var joined = new ReadOnlyExternalStateAccessor(key(), holder);
         assertEquals(6, joined.getTimestamp());
         assertThrows(UnsupportedOperationException.class, () -> joined.setTimestamp(7));
+        state.setTimestamp(0);
+        assertNull(state.getOrDefault().get("updated", Long.class));
+        assertEquals(7L, state.getOrDefault().get("count", Long.class));
+        assertEquals(0, state.getTimestamp());
         state.clear();
         assertEquals(0, state.getTimestamp());
         state.setTimestamp(3);
