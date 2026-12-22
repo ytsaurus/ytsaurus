@@ -55,7 +55,7 @@ public class ExternalStateAccessor implements StateAccessor<Payload> {
     }
 
     /**
-     * Writes Unix seconds to the configured timestamp, preserving other fields.
+     * Writes Unix seconds to the configured column. Zero clears only that column.
      */
     public void setTimestamp(long seconds) {
         set(statesHolder.requireTimestamp().write(getOrDefault(), seconds));

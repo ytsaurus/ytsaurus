@@ -751,7 +751,7 @@ func (a ExternalStateAccessor) GetTimestamp() (uint64, error) {
 	return value / ts.unitsPerSecond, err
 }
 
-// SetTimestamp writes Unix seconds to the configured column, preserving other columns.
+// SetTimestamp writes Unix seconds to the configured column. Zero clears only that column.
 func (a ExternalStateAccessor) SetTimestamp(seconds uint64) error {
 	ts := a.holder.timestamp
 	if ts == nil {
@@ -766,7 +766,9 @@ func (a ExternalStateAccessor) SetTimestamp(seconds uint64) error {
 	}
 	raw := seconds * ts.unitsPerSecond
 	var value any = raw
-	if ts.signed {
+	if seconds == 0 {
+		value = nil
+	} else if ts.signed {
 		value = int64(raw)
 	}
 	row, err := a.Builder().Set(ts.column, value).Finish()
