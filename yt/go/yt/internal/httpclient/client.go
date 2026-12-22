@@ -143,7 +143,7 @@ func (c *httpClient) listHeavyProxies() ([]string, error) {
 	}
 
 	if len(proxies) == 0 {
-		return nil, xerrors.New("proxy list is empty")
+		return nil, xerrors.Errorf("proxy list is empty for role %q at %s", c.config.ProxyRole, c.clusterURL.Address)
 	}
 
 	if !withPort && c.config.UseTVMOnlyEndpoint {
