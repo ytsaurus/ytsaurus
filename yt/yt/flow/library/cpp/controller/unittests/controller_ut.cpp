@@ -479,6 +479,14 @@ public:
         client->SetTimestampProvider(timestampProvider);
         EXPECT_CALL(*client, AttachTransaction(_, _))
             .WillRepeatedly(Return(NApi::ITransactionPtr(transaction)));
+        auto leaderLeaseId = TLeaseId(TGuid::Create());
+        EXPECT_CALL(*YTConnector, GetPrerequisiteId())
+            .WillRepeatedly(Return(leaderLeaseId));
+        auto leaderLease = New<StrictMock<NApi::TMockTransaction>>();
+        EXPECT_CALL(*client, AttachTransaction(leaderLeaseId, _))
+            .WillRepeatedly(Return(NApi::ITransactionPtr(leaderLease)));
+        EXPECT_CALL(*leaderLease, Ping(_))
+            .WillRepeatedly(Return(OKFuture));
         EXPECT_CALL(*client, StartTransaction(_, _))
             .WillRepeatedly(Return(MakeFuture<NApi::ITransactionPtr>(transaction)));
         EXPECT_CALL(*YTConnector, GetClient())

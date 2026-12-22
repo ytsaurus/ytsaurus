@@ -66,6 +66,7 @@ public:
         TChaosElectionBackendConfigPtr chaosConfig,
         IInvokerPtr invoker)
         : Connector_(std::move(connector))
+        , LeaderLeaseId_(Connector_->GetPrerequisiteId())
         , Config_(std::move(config))
         , ChaosLeaseFactory_(chaosConfig
                 ? New<NChaosElection::TChaosLeaseFactory>(Connector_->GetClient(), chaosConfig->ChaosCellBundle)
@@ -224,6 +225,7 @@ public:
 
 private:
     const IYTConnectorPtr Connector_;
+    const TLeaseId LeaderLeaseId_;
     const TLeaseManagerConfigPtr Config_;
     //! Set for the chaos backend only; null selects master transaction leases.
     const NChaosElection::TChaosLeaseFactoryPtr ChaosLeaseFactory_;
@@ -316,6 +318,29 @@ private:
         return attachedLeases;
     }
 
+    void ValidateLeaderLease() const
+    {
+        auto client = Connector_->GetClient();
+        if (ChaosLeaseFactory_) {
+            TChaosLeaseAttachOptions options;
+            options.Ping = false;
+            WaitFor(client->AttachChaosLease(LeaderLeaseId_, options))
+                .ThrowOnError();
+        } else {
+            TTransactionAttachOptions options;
+            options.Ping = false;
+            auto transaction = client->AttachTransaction(LeaderLeaseId_, options);
+            WaitFor(transaction->Ping())
+                .ThrowOnError();
+        }
+
+        if (auto currentLeaderLeaseId = Connector_->GetPrerequisiteId(); currentLeaderLeaseId != LeaderLeaseId_) {
+            THROW_ERROR_EXCEPTION("Controller leadership changed: expected lease %v, actual %v",
+                LeaderLeaseId_,
+                currentLeaderLeaseId);
+        }
+    }
+
     std::vector<TError> TryTerminateStrayLeases(const THashSet<TLeaseId>& knownLeases, i64* terminatedLeases)
     {
         std::vector<TLeaseId> leasesToAttach;
@@ -352,6 +377,13 @@ private:
 
             leasesToTerminate.push_back(leaseId);
         }
+
+        if (leasesToTerminate.empty()) {
+            return {};
+        }
+
+        // Lease revocation cannot carry a prerequisite. Narrow the race with a leadership change on every attempt.
+        ValidateLeaderLease();
 
         TPrerequisiteAbortOptions abortOptions;
         // A chaos lease is aborted by removing its object: if it expired just now, the removal must
