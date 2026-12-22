@@ -524,6 +524,30 @@ protected:
     }
 };
 
+TEST_F(TSchemalessMultiChunkWriterTest, RespectsMaxSegmentValueCount)
+{
+    Config_->DesiredChunkWeight = 1_MB;
+    Config_->MaxSegmentValueCount = 2;
+
+    auto writer = CreateWriter();
+    for (int index = 0; index < 5; ++index) {
+        WriteRow(writer, index);
+    }
+    WaitFor(writer->Close())
+        .ThrowOnError();
+
+    ASSERT_EQ(1u, Sinks_.size());
+    const auto meta = GetProtoExtension<NProto::TColumnMetaExt>(Sinks_.front()->GetChunkMeta()->extensions());
+    ASSERT_EQ(2, meta.columns_size());
+    for (const auto& column : meta.columns()) {
+        ASSERT_EQ(3, column.segments_size());
+        EXPECT_EQ(2, column.segments(0).row_count());
+        EXPECT_EQ(2, column.segments(1).row_count());
+        EXPECT_EQ(1, column.segments(2).row_count());
+    }
+    EXPECT_EQ((std::vector<i64>{0, 1, 2, 3, 4}), ReadValues(Sinks_));
+}
+
 TEST_PI(
     TSchemalessMultiChunkWriterTest,
     MixedScalarAndColumnarReadback,
