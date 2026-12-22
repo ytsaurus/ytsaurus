@@ -50,7 +50,7 @@ EXPORT_USER = "alice"
 OTHER_EXPORT_USER = "bob"
 EXPORT_ROBOT = "access-log-export-robot"
 EXPORT_TIMEZONE_ATTRIBUTE = "_access_log_viewer_export_timezone"
-FULL_READ_PRINCIPAL = "//sys/access_control_object_namespaces/access_log_viewer/full_read/principal"
+FULL_EXPORT_PRINCIPAL = "//sys/access_control_object_namespaces/access_log_viewer/export_access_log_full/principal"
 CHYT_ACO_NAMESPACE = "//sys/access_control_object_namespaces/chyt"
 EXPORT_OPERATION_CLUSTER = "ytserver"
 
@@ -124,7 +124,7 @@ class TestAccessLogExport(ClickHouseTestBase):
             make_ace("allow", EXPORT_ROBOT, ["read", "write"]),
         )
         create_access_control_object_namespace("access_log_viewer", ignore_existing=True)
-        create_access_control_object("full_read", "access_log_viewer", ignore_existing=True)
+        create_access_control_object("export_access_log_full", "access_log_viewer", ignore_existing=True)
 
     def _write_access_log(self, yt_client, paths=None):
         begin = int(datetime(2024, 1, 2, 12, tzinfo=timezone.utc).timestamp())
@@ -346,7 +346,7 @@ class TestAccessLogExport(ClickHouseTestBase):
             export_operation_cluster=EXPORT_OPERATION_CLUSTER,
         )
 
-        # Without the use permission on the full_read ACO the export is denied and leaves no output.
+        # Without the use permission on the export_access_log_full ACO the export is denied and leaves no output.
         error = self._request(
             "POST",
             "export-access-log",
@@ -354,12 +354,12 @@ class TestAccessLogExport(ClickHouseTestBase):
             json=export_request("/", "denied"),
         ).json()
         assert error["message"] == (
-            "Access log export requires the use permission on the full_read access control object; "
+            "Access log export requires the use permission on the export_access_log_full access control object; "
             "export by the ACL tree is not configured"
         ), error
         assert not yt_client.exists(f"{EXPORT_OUTPUT_ROOT}/denied")
 
-        set(f"{FULL_READ_PRINCIPAL}/@acl/end", make_ace("allow", EXPORT_USER, "use"))
+        set(f"{FULL_EXPORT_PRINCIPAL}/@acl/end", make_ace("allow", EXPORT_USER, "use"))
 
         # The user's access does not compensate for missing robot permissions on the output
         # directory. The response contains the YT access denial of the failed robot request.
@@ -689,7 +689,7 @@ class TestAccessLogExport(ClickHouseTestBase):
         yt_client = YtClient(cluster_proxy_address, token=self._root_token)
         self._prepare_cluster()
         begin, end = self._write_access_log(yt_client)
-        set(f"{FULL_READ_PRINCIPAL}/@acl/end", make_ace("allow", EXPORT_USER, "use"))
+        set(f"{FULL_EXPORT_PRINCIPAL}/@acl/end", make_ace("allow", EXPORT_USER, "use"))
         self._start_access_log_viewer(
             cluster_proxy_address,
             export_operation_cluster=EXPORT_OPERATION_CLUSTER,
@@ -893,7 +893,7 @@ class TestAccessLogExport(ClickHouseTestBase):
         yt_client = YtClient(cluster_proxy_address, token=self._root_token)
         self._prepare_cluster()
         begin, end = self._write_access_log(yt_client)
-        set(f"{FULL_READ_PRINCIPAL}/@acl/end", make_ace("allow", EXPORT_USER, "use"))
+        set(f"{FULL_EXPORT_PRINCIPAL}/@acl/end", make_ace("allow", EXPORT_USER, "use"))
         self._start_access_log_viewer(
             cluster_proxy_address,
             export_operation_cluster=EXPORT_OPERATION_CLUSTER,
@@ -969,10 +969,11 @@ class TestAccessLogExport(ClickHouseTestBase):
             f"{home_ypath}/x\\/y",
             attributes={"acl": [make_ace("deny", EXPORT_USER, "read")]},
         )
-        # Bulk ACL Checker takes EXPORT_ROBOT from --debug-login as the caller, so the robot needs use on get_acl_tree.
+        # Bulk ACL Checker takes EXPORT_ROBOT from --debug-login as the caller, so the robot needs use on
+        # user_acl_tree_any.
         create_access_control_object_namespace("bulk_acl_checker")
         create_access_control_object(
-            "get_acl_tree",
+            "user_acl_tree_any",
             "bulk_acl_checker",
             attributes={"principal_acl": [make_ace("allow", EXPORT_ROBOT, "use")]},
         )

@@ -8,6 +8,7 @@ SRCS(
 
 PEERDIR(
     yt/yt_proto/yt/core
+    yt/yt/flow/library/cpp/common/proto
     yt/yt/flow/library/cpp/misc/proto
 )
 

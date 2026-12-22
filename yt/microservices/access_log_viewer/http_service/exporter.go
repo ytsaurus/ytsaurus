@@ -31,7 +31,7 @@ import (
 const (
 	exportAnnotationKey        = "access_log_export"
 	exportOperationAliasPrefix = "*access_log_viewer_export:"
-	fullReadPrincipal          = ypath.Path("//sys/access_control_object_namespaces/access_log_viewer/full_read/principal")
+	fullExportPrincipal        = ypath.Path("//sys/access_control_object_namespaces/access_log_viewer/export_access_log_full/principal")
 	sourceClientTimeout        = 5 * time.Second
 	exportRequestTimeout       = 2 * time.Minute
 	maxExportRequestBodySize   = 1 << 20
@@ -67,7 +67,7 @@ type AccessLogExporter struct {
 	logsLocation           *time.Location
 	operationClusterClient yt.Client
 	authorizer             *Authorizer
-	// bulkACLCheckerClient is nil when only the full_read access control object authorizes exports.
+	// bulkACLCheckerClient is nil when only the export_access_log_full access control object authorizes exports.
 	bulkACLCheckerClient *bacclient.Client
 
 	mutex sync.Mutex
@@ -176,7 +176,7 @@ func (e *AccessLogExporter) authorizeExport(
 	callerService string,
 	parameters *ExportParameters,
 ) (*exportAccess, error) {
-	allowed, err := e.checkFullRead(ctx, user, parameters.Cluster)
+	allowed, err := e.checkFullExport(ctx, user, parameters.Cluster)
 	e.logger.Info("Access log export authorization checked",
 		log.String("check_type", string(ExportCheckTypeAccessControlObject)),
 		log.Bool("allowed", allowed),
@@ -189,32 +189,32 @@ func (e *AccessLogExporter) authorizeExport(
 		return nil, yterrors.Err("access log export authorization is unavailable", yterrors.Attr("cluster", parameters.Cluster), err)
 	}
 	if allowed {
-		return &exportAccess{FullRead: true}, nil
+		return &exportAccess{FullExport: true}, nil
 	}
 	if e.bulkACLCheckerClient != nil {
 		return e.authorizeExportByACLTree(ctx, user, callerService, parameters)
 	}
 	denial := []any{
-		"access log export requires the use permission on the full_read access control object; export by the ACL tree is not configured",
+		"access log export requires the use permission on the export_access_log_full access control object; export by the ACL tree is not configured",
 		yterrors.Attr("user", user),
 		yterrors.Attr("permissions", []yt.Permission{yt.PermissionUse}),
-		yterrors.Attr("path", fullReadPrincipal.String()),
+		yterrors.Attr("path", fullExportPrincipal.String()),
 		yterrors.Attr("cluster", parameters.Cluster),
 	}
-	// A missing full_read ACO means that nobody has been granted the export on this cluster.
+	// A missing export_access_log_full ACO means that nobody has been granted the export on this cluster.
 	if err != nil {
 		denial = append(denial, err)
 	}
 	return nil, yterrors.Err(denial...)
 }
 
-func (e *AccessLogExporter) checkFullRead(ctx context.Context, user, cluster string) (bool, error) {
+func (e *AccessLogExporter) checkFullExport(ctx context.Context, user, cluster string) (bool, error) {
 	client, err := newYTClient(cluster, e.config.TokenEnvVariable, e.logger, sourceClientTimeout)
 	if err != nil {
 		return false, fmt.Errorf("cannot create a client for source cluster %q: %w", cluster, err)
 	}
 	defer client.Stop()
-	response, err := client.CheckPermission(ctx, user, yt.PermissionUse, fullReadPrincipal, nil)
+	response, err := client.CheckPermission(ctx, user, yt.PermissionUse, fullExportPrincipal, nil)
 	if err != nil {
 		return false, err
 	}
@@ -330,7 +330,7 @@ func (e *AccessLogExporter) startExport(
 		return nil, err
 	}
 	var transitions *AccessTransitions
-	if !access.FullRead {
+	if !access.FullExport {
 		if transitions, err = exportAccessTransitions(access, &parameters, maxAccessTransitions); err != nil {
 			return nil, err
 		}
@@ -372,7 +372,7 @@ func (e *AccessLogExporter) startExport(
 			Scope:       parameters.Scope,
 			UserType:    parameters.UserType,
 		},
-		FullRead: access.FullRead,
+		FullExport: access.FullExport,
 	}
 	// A strict export reads the whole subtree, so its rows need no check.
 	if !parameters.Strict {

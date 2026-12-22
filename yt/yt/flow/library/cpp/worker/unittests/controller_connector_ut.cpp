@@ -203,9 +203,9 @@ public:
     void CancelAllJobs(TError /*error*/) override
     { }
 
-    TFuture<std::vector<TJobStatusPtr>> GetStatuses() override
+    TFuture<std::vector<TWorkerJobStatusPtr>> GetStatuses(const TProtobufArenaPtr& /*arena*/) override
     {
-        return MakeFuture(std::vector<TJobStatusPtr>());
+        return MakeFuture(std::vector<TWorkerJobStatusPtr>{});
     }
 
     void FillRuntimeStatus(const TWorkerStatusPtr& /*status*/) override
@@ -645,6 +645,8 @@ private:
             return;
         }
         for (const auto& runningJob : request.running_jobs()) {
+            EXPECT_TRUE(runningJob.has_input_metrics());
+            EXPECT_TRUE(runningJob.has_performance_metrics());
             if (!Spec_->Layout->Jobs.contains(FromProto<TJobId>(runningJob.job_id()))) {
                 return;
             }

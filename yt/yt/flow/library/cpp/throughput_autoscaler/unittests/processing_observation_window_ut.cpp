@@ -5,6 +5,8 @@
 namespace NYT::NFlow {
 namespace {
 
+using NYT::ToProto;
+
 ////////////////////////////////////////////////////////////////////////////////
 
 const auto StartTime = TInstant::Seconds(1000);
@@ -20,28 +22,27 @@ protected:
     TJobStatusPtr MakeStatus(int seconds, i64 sequence, i64 count)
     {
         auto result = New<TJobStatus>();
-        result->JobId = JobId_;
-        result->Epoch = 7;
-        result->InitedTime = StartTime;
-        result->UpdateTime = StartTime + TDuration::Seconds(seconds);
-        auto& observation = result->ProcessingObservation;
-        observation = New<TProcessingObservation>();
-        observation->SpecGeneration = 7;
-        observation->Sequence = sequence;
-        observation->CapturedAt = result->UpdateTime;
-        observation->ProcessedCount = count;
-        observation->ProcessedByteSize = count * 10;
-        observation->ProcessingTime = TDuration::MilliSeconds(count);
-        observation->InputWaitingTime = TDuration::MilliSeconds(2 * count);
-        observation->OutputWaitingTime = TDuration::MilliSeconds(3 * count);
-        observation->OtherWaitingTime = TDuration::MilliSeconds(4 * count);
+        ToProto(result->mutable_job_id(), JobId_);
+        result->set_epoch(7);
+        result->set_inited_time(StartTime.MicroSeconds());
+        result->set_update_time((StartTime + TDuration::Seconds(seconds)).MicroSeconds());
+        auto* observation = result->mutable_processing_observation();
+        observation->set_spec_generation(7);
+        observation->set_sequence(sequence);
+        observation->set_captured_at(result->update_time());
+        observation->set_processed_count(count);
+        observation->set_processed_byte_size(count * 10);
+        observation->set_processing_time(TDuration::MilliSeconds(count).MicroSeconds());
+        observation->set_input_waiting_time(TDuration::MilliSeconds(2 * count).MicroSeconds());
+        observation->set_output_waiting_time(TDuration::MilliSeconds(3 * count).MicroSeconds());
+        observation->set_other_waiting_time(TDuration::MilliSeconds(4 * count).MicroSeconds());
         return result;
     }
 
     void Add(int seconds, i64 sequence, i64 count)
     {
         auto status = MakeStatus(seconds, sequence, count);
-        ASSERT_EQ(Window_.Add(*status, status->UpdateTime), EProcessingObservationAddResult::Accepted);
+        ASSERT_EQ(Window_.Add(*status, TInstant::MicroSeconds(status->update_time())), EProcessingObservationAddResult::Accepted);
     }
 };
 
@@ -49,19 +50,19 @@ TEST_F(TProcessingObservationWindowTest, RejectsMissingFailedAndFutureObservatio
 {
     auto status = MakeStatus(10, 1, 100);
     EXPECT_EQ(Window_.Add(*status, StartTime), EProcessingObservationAddResult::Rejected);
-    status->UpdateTime = StartTime;
+    status->set_update_time(StartTime.MicroSeconds());
     EXPECT_EQ(Window_.Add(*status, StartTime), EProcessingObservationAddResult::Rejected);
-    status->ProcessingObservation->CapturedAt = StartTime;
-    status->Error = TError("Failed epoch");
+    status->mutable_processing_observation()->set_captured_at(StartTime.MicroSeconds());
+    ToProto(status->mutable_error(), TError("Failed epoch"));
     EXPECT_EQ(Window_.Add(*status, StartTime), EProcessingObservationAddResult::Rejected);
-    status->Error = TError();
-    status->IsFinished = true;
+    status->clear_error();
+    status->set_is_finished(true);
     EXPECT_EQ(Window_.Add(*status, StartTime), EProcessingObservationAddResult::Rejected);
-    status->IsFinished = false;
-    status->RetryableErrors.emplace("source", TError("Retrying input"));
+    status->set_is_finished(false);
+    ToProto(&(*status->mutable_retryable_errors())["source"], TError("Retrying input"));
     EXPECT_EQ(Window_.Add(*status, StartTime), EProcessingObservationAddResult::Rejected);
-    status->RetryableErrors.clear();
-    status->ProcessingObservation.Reset();
+    status->clear_retryable_errors();
+    status->clear_processing_observation();
     EXPECT_EQ(Window_.Add(*status, StartTime), EProcessingObservationAddResult::Rejected);
     EXPECT_FALSE(Window_.GetCoverage());
 }
@@ -93,11 +94,11 @@ TEST_F(TProcessingObservationWindowTest, DuplicateReportsDoNotCreateIntervals)
     Add(0, 1, 100);
     EXPECT_TRUE(Window_.GetIntervals().empty());
     auto status = MakeStatus(10, 2, 200);
-    ASSERT_EQ(Window_.Add(*status, status->UpdateTime), EProcessingObservationAddResult::Accepted);
+    ASSERT_EQ(Window_.Add(*status, TInstant::MicroSeconds(status->update_time())), EProcessingObservationAddResult::Accepted);
     ASSERT_EQ(Window_.GetIntervals().size(), 1u);
     EXPECT_EQ(Window_.GetIntervals().front().Statistics.ProcessedCount, 100);
-    status->UpdateTime += TDuration::Seconds(30);
-    EXPECT_EQ(Window_.Add(*status, status->UpdateTime), EProcessingObservationAddResult::Repeated);
+    status->set_update_time(status->update_time() + TDuration::Seconds(30).MicroSeconds());
+    EXPECT_EQ(Window_.Add(*status, TInstant::MicroSeconds(status->update_time())), EProcessingObservationAddResult::Repeated);
     EXPECT_EQ(Window_.GetIntervals().size(), 1u);
     EXPECT_EQ(Window_.GetCoverage()->second, StartTime + TDuration::Seconds(10));
 }
@@ -106,8 +107,8 @@ TEST_F(TProcessingObservationWindowTest, SkippedReportsUseCumulativeDeltasRather
 {
     Add(0, 1, 0);
     auto status = MakeStatus(60, 7, 6000);
-    status->ProcessingObservation->ObservationDuration = TDuration::Seconds(10);
-    ASSERT_EQ(Window_.Add(*status, status->UpdateTime), EProcessingObservationAddResult::Accepted);
+    status->mutable_processing_observation()->set_observation_duration(TDuration::Seconds(10).MicroSeconds());
+    ASSERT_EQ(Window_.Add(*status, TInstant::MicroSeconds(status->update_time())), EProcessingObservationAddResult::Accepted);
     ASSERT_EQ(Window_.GetIntervals().size(), 1u);
     const auto& interval = Window_.GetIntervals().front();
     EXPECT_EQ(interval.End - interval.Begin, TDuration::Seconds(60));
@@ -120,7 +121,7 @@ TEST_F(TProcessingObservationWindowTest, RetentionKeepsTheBoundaryIntervalWithou
     Add(0, 1, 0);
     Add(10, 2, 100);
     auto status = MakeStatus(70, 3, 700);
-    ASSERT_EQ(Window_.Add(*status, status->UpdateTime, TDuration::Seconds(60)), EProcessingObservationAddResult::Accepted);
+    ASSERT_EQ(Window_.Add(*status, TInstant::MicroSeconds(status->update_time()), TDuration::Seconds(60)), EProcessingObservationAddResult::Accepted);
     ASSERT_EQ(Window_.GetIntervals().size(), 1u);
     EXPECT_EQ(Window_.GetCoverage()->first, StartTime + TDuration::Seconds(10));
     const auto& statistics = Window_.GetIntervals().front().Statistics;
@@ -133,14 +134,14 @@ TEST_F(TProcessingObservationWindowTest, RetentionKeepsTheBoundaryIntervalWithou
 TEST_F(TProcessingObservationWindowTest, LongEpochAfterEmptyEpochPreservesHistoryWithoutHeartbeats)
 {
     auto empty = MakeStatus(1, 1, 0);
-    empty->ProcessingObservation->ObservationDuration = TDuration::MilliSeconds(100);
-    ASSERT_EQ(Window_.Add(*empty, empty->UpdateTime), EProcessingObservationAddResult::Accepted);
+    empty->mutable_processing_observation()->set_observation_duration(TDuration::MilliSeconds(100).MicroSeconds());
+    ASSERT_EQ(Window_.Add(*empty, TInstant::MicroSeconds(empty->update_time())), EProcessingObservationAddResult::Accepted);
     EXPECT_EQ(Window_.Add(*empty, StartTime + TDuration::Minutes(4)), EProcessingObservationAddResult::Repeated);
     auto full = MakeStatus(241, 2, 24'000);
-    full->ProcessingObservation->ObservationDuration = TDuration::Minutes(4);
-    ASSERT_EQ(Window_.Add(*full, full->UpdateTime), EProcessingObservationAddResult::Accepted);
+    full->mutable_processing_observation()->set_observation_duration(TDuration::Minutes(4).MicroSeconds());
+    ASSERT_EQ(Window_.Add(*full, TInstant::MicroSeconds(full->update_time())), EProcessingObservationAddResult::Accepted);
     ASSERT_EQ(Window_.GetIntervals().size(), 1u);
-    EXPECT_EQ(Window_.GetCoverage()->first, empty->ProcessingObservation->CapturedAt);
+    EXPECT_EQ(Window_.GetCoverage()->first, TInstant::MicroSeconds(empty->processing_observation().captured_at()));
     EXPECT_EQ(Window_.GetIntervals().front().Statistics.ProcessedCount, 24'000);
 }
 
@@ -149,19 +150,20 @@ TEST_F(TProcessingObservationWindowTest, SpecPublicationDoesNotChangeTheCounterS
     Add(0, 1, 0);
     Add(60, 2, 600);
     auto status = MakeStatus(60, 2, 600);
-    status->Epoch = 8;
-    status->UpdateTime = StartTime + TDuration::Minutes(5);
-    EXPECT_EQ(Window_.Add(*status, status->UpdateTime), EProcessingObservationAddResult::Repeated);
+    status->set_epoch(8);
+    status->set_update_time((StartTime + TDuration::Minutes(5)).MicroSeconds());
+    EXPECT_EQ(Window_.Add(*status, TInstant::MicroSeconds(status->update_time())), EProcessingObservationAddResult::Repeated);
     EXPECT_EQ(Window_.GetCoverage()->second, StartTime + TDuration::Seconds(60));
     status = MakeStatus(301, 3, 1000);
-    status->Epoch = status->ProcessingObservation->SpecGeneration = 8;
-    EXPECT_EQ(Window_.Add(*status, status->UpdateTime), EProcessingObservationAddResult::Accepted);
+    status->set_epoch(8);
+    status->mutable_processing_observation()->set_spec_generation(8);
+    EXPECT_EQ(Window_.Add(*status, TInstant::MicroSeconds(status->update_time())), EProcessingObservationAddResult::Accepted);
     EXPECT_EQ(Window_.GetIntervals().back().Statistics.ProcessedCount, 400);
     status = MakeStatus(310, 4, 100);
-    EXPECT_EQ(Window_.Add(*status, status->UpdateTime), EProcessingObservationAddResult::Rejected);
+    EXPECT_EQ(Window_.Add(*status, TInstant::MicroSeconds(status->update_time())), EProcessingObservationAddResult::Rejected);
     status = MakeStatus(320, 5, 2000);
-    status->JobId = TJobId(TGuid::Create());
-    EXPECT_EQ(Window_.Add(*status, status->UpdateTime), EProcessingObservationAddResult::Rejected);
+    ToProto(status->mutable_job_id(), TJobId(TGuid::Create()));
+    EXPECT_EQ(Window_.Add(*status, TInstant::MicroSeconds(status->update_time())), EProcessingObservationAddResult::Rejected);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

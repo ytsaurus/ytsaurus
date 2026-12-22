@@ -20,8 +20,9 @@ type AccessTransitions struct {
 
 // exportAccess is the access of the user that authorizes an export.
 type exportAccess struct {
-	// FullRead is set when the full_read access control object authorizes the export; the other fields are then empty.
-	FullRead      bool
+	// FullExport is set when the export_access_log_full access control object authorizes the export; the other fields
+	// are then empty.
+	FullExport    bool
 	ACLSnapshotID string
 	ACLTree       *bac_lib.ACLTree
 }

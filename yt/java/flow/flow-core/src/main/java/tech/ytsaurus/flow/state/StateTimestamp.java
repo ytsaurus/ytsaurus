@@ -53,7 +53,7 @@ public record StateTimestamp(String column, int unitsPerSecond, int protoFieldNu
     Payload write(Payload row, long seconds) {
         int index = row.getSchema().findColumn(column);
         long value = encode(seconds, isUnsignedColumn(row, index) ? -1L : Long.MAX_VALUE);
-        return row.toBuilder().set(column, value).finish();
+        return row.toBuilder().set(column, seconds == 0 ? null : value).finish();
     }
 
     private FieldDescriptor field(Message message) {
@@ -87,6 +87,9 @@ public record StateTimestamp(String column, int unitsPerSecond, int protoFieldNu
             case UINT64, FIXED64 -> encode(seconds, -1L);
             default -> throw new IllegalArgumentException("Expected an integer timestamp field for " + column);
         };
+        if (seconds == 0) {
+            return message.toBuilder().clearField(field).build();
+        }
         return message.toBuilder().setField(field, value).build();
     }
 }

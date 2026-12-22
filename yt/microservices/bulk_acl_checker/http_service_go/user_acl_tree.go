@@ -18,7 +18,7 @@ import (
 	"go.ytsaurus.tech/yt/microservices/lib/go/ytmsvc/cypresspath"
 )
 
-const aclTreePrincipalPath = ypath.Path("//sys/access_control_object_namespaces/bulk_acl_checker/get_acl_tree/principal")
+const aclTreePrincipalPath = ypath.Path("//sys/access_control_object_namespaces/bulk_acl_checker/user_acl_tree_any/principal")
 
 // inheritanceModeDistances tells at which distances from the node with an ACE the ACE applies:
 // the node itself, its children, and the nodes two or more levels below it.
@@ -88,7 +88,7 @@ func createUserACLTreeHandler(callerAuthenticator CallerAuthenticator) ytmsvc.HT
 	}
 }
 
-// checkACLTreePermission requires use of the caller on the get_acl_tree ACO of the cluster. Decisions are cached;
+// checkACLTreePermission requires use of the caller on the user_acl_tree_any ACO of the cluster. Decisions are cached;
 // errors, including a missing ACO, are not.
 func checkACLTreePermission(ctx context.Context, cluster, caller string, ytClient yt.Client) error {
 	key := ACOCacheKey{Cluster: cluster, Caller: caller, Principal: aclTreePrincipalPath}
@@ -102,7 +102,7 @@ func checkACLTreePermission(ctx context.Context, cluster, caller string, ytClien
 		Cache.ACOLRU.Add(key, allowed)
 	}
 	if !allowed {
-		return yterrors.Err(yterrors.CodeAuthorizationError, "the caller has no use permission on the get_acl_tree access control object",
+		return yterrors.Err(yterrors.CodeAuthorizationError, "the caller has no use permission on the user_acl_tree_any access control object",
 			yterrors.Attr("caller", caller), yterrors.Attr("cluster", cluster), yterrors.Attr("principal", aclTreePrincipalPath))
 	}
 	return nil

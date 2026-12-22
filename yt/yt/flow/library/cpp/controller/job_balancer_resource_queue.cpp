@@ -120,12 +120,12 @@ TResourceBalanceContext CollectResourceContext(
 
             bool foundRps = false;
             if (const auto& status = flowView->Feedback->GetCurrentJobStatus(partitionId)) {
-                if (status->InputMetrics) {
-                    partitionInfo.Rps = status->InputMetrics->Global.MessagesPerSecond;
+                if (status->has_input_metrics()) {
+                    partitionInfo.Rps = status->input_metrics().global().messages_per_second();
                     foundRps = true;
                 }
-                partitionInfo.TimeSinceStart = now - status->StartTime;
-                if (status->StartTime == TInstant::Zero()) {
+                partitionInfo.TimeSinceStart = now - TInstant::MicroSeconds(status->start_time());
+                if (status->start_time() == 0) {
                     partitionInfo.TimeSinceStart = TDuration::Zero();
                 }
             }

@@ -81,6 +81,9 @@ public:
     //! is loaded for the first time.
     TFuture<void> GetConfigLoadedFuture() const;
 
+    //! Applies a saved effective config; returns false on failure.
+    bool LoadConfigFromSnapshot(const NYTree::IMapNodePtr& configNode);
+
     //! Schedules dynamic config out of band.
     TFuture<void> ScheduleOutOfBandUpdate() const;
 
@@ -134,6 +137,8 @@ private:
     //! Returns |true| if config was actually updated.
     //! Throws on error.
     bool TryUpdateConfig();
+
+    bool ApplyConfigNode(NYTree::IMapNodePtr configNode, NYTree::IMapNodePtr sourceConfigNode);
 
     void DoBuildOrchid(NYson::IYsonConsumer* consumer) const;
 

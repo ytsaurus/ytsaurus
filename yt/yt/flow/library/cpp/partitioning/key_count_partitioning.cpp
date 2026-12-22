@@ -140,8 +140,8 @@ TErrorOr<TKeyCountPartitioning::TResult> TKeyCountPartitioning::Partition(
             }
             const auto& status = flowView->Feedback->GetFreshCurrentJobStatus(job->PartitionId, TInstant::Zero());
             // Keep terminal overflow feedback until its partition can be split.
-            if (status && status->JobId == id && status->IsFinished &&
-                status->Error.FindMatching(EErrorCode::PartitionKeyLimitExceeded))
+            if (status && NYT::FromProto<TJobId>(status->job_id()) == id && status->is_finished() &&
+                NYT::FromProto<TError>(status->error()).FindMatching(EErrorCode::PartitionKeyLimitExceeded))
             {
                 continue;
             }
@@ -180,8 +180,8 @@ TErrorOr<TKeyCountPartitioning::TResult> TKeyCountPartitioning::Partition(
         for (const auto& [id, range] : ranges) {
             const auto& partition = GetOrCrash(layout->Partitions, id);
             const auto& status = flowView->Feedback->GetFreshCurrentJobStatus(id, TInstant::Zero());
-            if (partition->CurrentJobId && status && status->JobId == *partition->CurrentJobId &&
-                status->IsFinished && status->Error.FindMatching(EErrorCode::PartitionKeyLimitExceeded))
+            if (partition->CurrentJobId && status && NYT::FromProto<TJobId>(status->job_id()) == *partition->CurrentJobId &&
+                status->is_finished() && NYT::FromProto<TError>(status->error()).FindMatching(EErrorCode::PartitionKeyLimitExceeded))
             {
                 auto replacement = BuildKeyCountRanges(getSortedKeys(), range, maxKeys);
                 result.Ranges.insert(result.Ranges.end(), replacement.begin(), replacement.end());

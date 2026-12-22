@@ -296,7 +296,7 @@ func TestExportMapperGobPreservesACLTree(t *testing.T) {
 		},
 	}
 	var encoded bytes.Buffer
-	require.NoError(t, gob.NewEncoder(&encoded).Encode(&AccessLogExportMapper{FullRead: false, ACLTree: tree}))
+	require.NoError(t, gob.NewEncoder(&encoded).Encode(&AccessLogExportMapper{FullExport: false, ACLTree: tree}))
 	var mapper AccessLogExportMapper
 	require.NoError(t, gob.NewDecoder(&encoded).Decode(&mapper))
 	require.Equal(t, tree, mapper.ACLTree)
@@ -375,11 +375,11 @@ func TestExportMapperRootRowsWithoutCypressNode(t *testing.T) {
 	paths := []string{"//a", "#1-2-3-4", "#1-2-3-4/@path"}
 	for _, testCase := range []struct {
 		name          string
-		fullRead      bool
+		fullExport    bool
 		expectedPaths []string
 	}{
-		{name: "strict export authorized by the ACL tree skips them", fullRead: false, expectedPaths: []string{"//a"}},
-		{name: "export authorized by full_read keeps them", fullRead: true, expectedPaths: paths},
+		{name: "strict export authorized by the ACL tree skips them", fullExport: false, expectedPaths: []string{"//a"}},
+		{name: "export authorized by export_access_log_full keeps them", fullExport: true, expectedPaths: paths},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			input := &exportTestReader{}
@@ -393,7 +393,7 @@ func TestExportMapperRootRowsWithoutCypressNode(t *testing.T) {
 				Begin:        time.Date(2024, 1, 2, 15, 0, 0, 0, time.UTC).Unix(),
 				End:          time.Date(2024, 1, 2, 15, 0, 1, 0, time.UTC).Unix(),
 				LogsTimezone: "UTC",
-				FullRead:     testCase.fullRead,
+				FullExport:   testCase.fullExport,
 				ACLTree:      nil,
 			}
 			require.NoError(t, mapper.Do(nil, input, []mapreduce.Writer{output}))
@@ -621,7 +621,7 @@ func TestExportPoolRobotPermissionFailures(t *testing.T) {
 	}
 }
 
-func TestExportFullReadMissingUserReturnsCheckPermissionError(t *testing.T) {
+func TestFullExportMissingUserReturnsCheckPermissionError(t *testing.T) {
 	sourceCluster := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v4/check_permission" {
 			t.Errorf("unexpected source-cluster request: %s", r.URL.Path)
@@ -638,54 +638,55 @@ func TestExportFullReadMissingUserReturnsCheckPermissionError(t *testing.T) {
 	require.True(t, yterrors.ContainsErrorCode(err, yterrors.CodeAuthenticationError), "error: %v", err)
 }
 
-func TestAuthorizeExportChoosesFullReadOrBulkACLChecker(t *testing.T) {
+func TestAuthorizeExportChoosesFullExportOrBulkACLChecker(t *testing.T) {
 	readableTree := &bac_lib.ACLTree{Children: map[string]*bac_lib.ACLTree{
 		"a": {Access: &bac_lib.NodeAccess{Object: true, ImmediateDescendants: true, OtherDescendants: true}},
 	}}
 	for _, testCase := range []struct {
 		name string
-		// fullReadError is the X-YT-Error of the check of full_read; when empty, the check returns fullReadAction.
-		fullReadError     string
-		fullReadAction    string
+		// fullExportError is the X-YT-Error of the check of export_access_log_full; when empty, the check returns
+		// fullExportAction.
+		fullExportError   string
+		fullExportAction  string
 		bulkACLChecker    bool
 		expectedBACCalled bool
 		expectedAccess    *exportAccess
 		expectedMessage   string
 	}{
 		{
-			name:              "allow on full_read skips Bulk ACL Checker",
-			fullReadAction:    "allow",
+			name:              "allow on export_access_log_full skips Bulk ACL Checker",
+			fullExportAction:  "allow",
 			bulkACLChecker:    true,
 			expectedBACCalled: false,
-			expectedAccess:    &exportAccess{FullRead: true},
+			expectedAccess:    &exportAccess{FullExport: true},
 		},
 		{
-			name:              "deny on full_read falls through to Bulk ACL Checker",
-			fullReadAction:    "deny",
+			name:              "deny on export_access_log_full falls through to Bulk ACL Checker",
+			fullExportAction:  "deny",
 			bulkACLChecker:    true,
 			expectedBACCalled: true,
 			expectedAccess:    &exportAccess{ACLSnapshotID: "1-2", ACLTree: readableTree},
 		},
 		{
-			name:              "missing full_read falls through to Bulk ACL Checker",
-			fullReadError:     `{"code":500,"message":"Node has no child"}`,
+			name:              "missing export_access_log_full falls through to Bulk ACL Checker",
+			fullExportError:   `{"code":500,"message":"Node has no child"}`,
 			bulkACLChecker:    true,
 			expectedBACCalled: true,
 			expectedAccess:    &exportAccess{ACLSnapshotID: "1-2", ACLTree: readableTree},
 		},
 		{
-			name:              "error of the full_read check is returned without Bulk ACL Checker",
-			fullReadError:     `{"code":1,"message":"Master is unavailable"}`,
+			name:              "error of the export_access_log_full check is returned without Bulk ACL Checker",
+			fullExportError:   `{"code":1,"message":"Master is unavailable"}`,
 			bulkACLChecker:    true,
 			expectedBACCalled: false,
 			expectedMessage:   "Access log export authorization is unavailable",
 		},
 		{
-			name:              "deny on full_read without Bulk ACL Checker",
-			fullReadAction:    "deny",
+			name:              "deny on export_access_log_full without Bulk ACL Checker",
+			fullExportAction:  "deny",
 			bulkACLChecker:    false,
 			expectedBACCalled: false,
-			expectedMessage:   "Access log export requires the use permission on the full_read access control object; export by the ACL tree is not configured",
+			expectedMessage:   "Access log export requires the use permission on the export_access_log_full access control object; export by the ACL tree is not configured",
 		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -695,12 +696,12 @@ func TestAuthorizeExportChoosesFullReadOrBulkACLChecker(t *testing.T) {
 					w.WriteHeader(http.StatusNotFound)
 					return
 				}
-				if testCase.fullReadError != "" {
-					w.Header().Set("X-YT-Error", testCase.fullReadError)
+				if testCase.fullExportError != "" {
+					w.Header().Set("X-YT-Error", testCase.fullExportError)
 					w.WriteHeader(http.StatusBadRequest)
 					return
 				}
-				_, _ = fmt.Fprintf(w, `{"action"=%q}`, testCase.fullReadAction)
+				_, _ = fmt.Fprintf(w, `{"action"=%q}`, testCase.fullExportAction)
 			}))
 			defer sourceCluster.Close()
 			bacCalled := false

@@ -60,6 +60,7 @@ target_link_options(unittester-http-proxy PRIVATE
 target_sources(unittester-http-proxy PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/server/http_proxy/unittests/helpers_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/http_proxy/unittests/http_proxy_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/http_proxy/unittests/persistent_state_ut.cpp
 )
 
 

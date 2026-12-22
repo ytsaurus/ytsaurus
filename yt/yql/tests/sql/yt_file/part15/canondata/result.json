@@ -2011,9 +2011,9 @@
     ],
     "test.TestYtFile_sampling-insert-.test[Debug]": [
         {
-            "checksum": "811a1720c8a127f6919c80b6ba5c9afc",
-            "size": 2030,
-            "uri": "https://{canondata_backend}/1936947/aea6a1d9ccc71f3c6ddb08f5799fe4262c8cdd5d/resource.tar.gz#test.test_sampling-insert--Debug_/opt.yql"
+            "checksum": "00685665755ac446fc010a2b56013489",
+            "size": 2034,
+            "uri": "https://{canondata_backend}/1903280/7f75797e09dba91e2ec29036d8b82efd9447f857/resource.tar.gz#test.TestYtFile_sampling-insert-.test_Debug_/opt.yql"
         }
     ],
     "test.TestYtFile_sampling-insert-.test[Plan]": [
@@ -2023,32 +2023,18 @@
             "uri": "https://{canondata_backend}/1936947/aea6a1d9ccc71f3c6ddb08f5799fe4262c8cdd5d/resource.tar.gz#test.test_sampling-insert--Plan_/plan.txt"
         }
     ],
-    "test.TestYtFile_sampling-join_right_sample-default.txt.test[Debug]": [
+    "test.TestYtFile_sampling-mapjoin_right_sample-.test[Debug]": [
         {
-            "checksum": "4207944b7b76f925b00ec24b76c5de70",
-            "size": 4105,
-            "uri": "https://{canondata_backend}/1936947/aea6a1d9ccc71f3c6ddb08f5799fe4262c8cdd5d/resource.tar.gz#test.test_sampling-join_right_sample-default.txt-Debug_/opt.yql"
+            "checksum": "c91b311334ca611150c55a667b6d29cb",
+            "size": 2594,
+            "uri": "https://{canondata_backend}/1903280/7f75797e09dba91e2ec29036d8b82efd9447f857/resource.tar.gz#test.TestYtFile_sampling-mapjoin_right_sample-.test_Debug_/opt.yql"
         }
     ],
-    "test.TestYtFile_sampling-join_right_sample-default.txt.test[Plan]": [
-        {
-            "checksum": "d0302edc0fbe749906869bc43c9d635d",
-            "size": 6148,
-            "uri": "https://{canondata_backend}/1936947/aea6a1d9ccc71f3c6ddb08f5799fe4262c8cdd5d/resource.tar.gz#test.test_sampling-join_right_sample-default.txt-Plan_/plan.txt"
-        }
-    ],
-    "test.TestYtFile_sampling-mapjoin_left_sample-default.txt.test[Debug]": [
-        {
-            "checksum": "ce2d5791504e151c6a1f27f44e7fce68",
-            "size": 2586,
-            "uri": "https://{canondata_backend}/1936947/aea6a1d9ccc71f3c6ddb08f5799fe4262c8cdd5d/resource.tar.gz#test.test_sampling-mapjoin_left_sample-default.txt-Debug_/opt.yql"
-        }
-    ],
-    "test.TestYtFile_sampling-mapjoin_left_sample-default.txt.test[Plan]": [
+    "test.TestYtFile_sampling-mapjoin_right_sample-.test[Plan]": [
         {
             "checksum": "23f88f6b619447aec7ddd837cc0a9767",
             "size": 7642,
-            "uri": "https://{canondata_backend}/1936947/aea6a1d9ccc71f3c6ddb08f5799fe4262c8cdd5d/resource.tar.gz#test.test_sampling-mapjoin_left_sample-default.txt-Plan_/plan.txt"
+            "uri": "https://{canondata_backend}/1903280/7f75797e09dba91e2ec29036d8b82efd9447f857/resource.tar.gz#test.TestYtFile_sampling-mapjoin_right_sample-.test_Plan_/plan.txt"
         }
     ],
     "test.TestYtFile_sampling-subquery_default-default.txt.test[Debug]": [
@@ -2077,6 +2063,20 @@
             "checksum": "4864eddbcd0345d8aadb8684bc40bc85",
             "size": 4754,
             "uri": "https://{canondata_backend}/1936947/aea6a1d9ccc71f3c6ddb08f5799fe4262c8cdd5d/resource.tar.gz#test.test_sampling-subquery_mapjoin-default.txt-Plan_/plan.txt"
+        }
+    ],
+    "test.TestYtFile_sampling-take_with_sampling-.test[Debug]": [
+        {
+            "checksum": "ded0d013289d322c888855c8c0cbdd52",
+            "size": 1240,
+            "uri": "https://{canondata_backend}/1903280/7f75797e09dba91e2ec29036d8b82efd9447f857/resource.tar.gz#test.TestYtFile_sampling-take_with_sampling-.test_Debug_/opt.yql"
+        }
+    ],
+    "test.TestYtFile_sampling-take_with_sampling-.test[Plan]": [
+        {
+            "checksum": "83efe52856b5f682647ca567693104bc",
+            "size": 3654,
+            "uri": "https://{canondata_backend}/1903280/7f75797e09dba91e2ec29036d8b82efd9447f857/resource.tar.gz#test.TestYtFile_sampling-take_with_sampling-.test_Plan_/plan.txt"
         }
     ],
     "test.TestYtFile_schema-copy-yamred_dsv_raw.test[Debug]": [

@@ -41,7 +41,7 @@ func ParseArgsAndRunServer() {
 	rootCmd.Flags().Duration("cache-update-period", 30*time.Second, "Period between ACL cache updates")
 	rootCmd.Flags().Duration("acl-cache-ttl", defaultACLCacheTTL, "Time to live of the cached results of ACL checks performed by the master")
 	rootCmd.Flags().Duration("banned-cache-ttl", defaultBannedCacheTTL, "Time to live of the cached banned attribute of a user")
-	rootCmd.Flags().Duration("aco-cache-ttl", defaultACOCacheTTL, "Time to live of the cached use permission of a caller on the get_acl_tree access control object")
+	rootCmd.Flags().Duration("aco-cache-ttl", defaultACOCacheTTL, "Time to live of the cached use permission of a caller on the user_acl_tree_any access control object")
 
 	ytmsvc.Must0(rootCmd.Execute())
 }

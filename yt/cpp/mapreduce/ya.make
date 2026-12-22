@@ -7,6 +7,7 @@ RECURSE(
     http_client
     interface
     interface/logging
+    interface/raw_io_interface
     io
     library
     rpc_client

@@ -10,6 +10,7 @@ PEERDIR(
     contrib/ydb/library/yql/providers/dq/task_runner
     library/cpp/svnversion
     library/cpp/threading/task_scheduler
+    library/cpp/yt/system
     library/cpp/yson/node
     yql/essentials/core/dq_integration/transform
     yql/essentials/minikql/invoke_builtins

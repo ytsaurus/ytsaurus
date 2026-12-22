@@ -538,6 +538,13 @@
             "uri": "https://{canondata_backend}/1781765/89c52689cffb4d11de0edf0419716bafe187fa46/resource.tar.gz#test.test_sampling-map-keyfilter-Plan_/plan.txt"
         }
     ],
+    "test.TestDqFile_sampling-yql-14664_deps-.test[Plan]": [
+        {
+            "checksum": "edac0f9ce7979a8141e460ce243eb4c5",
+            "size": 8775,
+            "uri": "https://{canondata_backend}/1130705/c48be17d313d44a9fddb13013a10e8d30faa2ec3/resource.tar.gz#test.TestDqFile_sampling-yql-14664_deps-.test_Plan_/plan.txt"
+        }
+    ],
     "test.TestDqFile_schema-fake_column-default.txt.test[Plan]": [
         {
             "checksum": "d7b9579a24a8d0563814fba537a2d983",

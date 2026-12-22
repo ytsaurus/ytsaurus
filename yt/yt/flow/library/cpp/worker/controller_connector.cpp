@@ -516,13 +516,11 @@ private:
         request->set_heartbeat_seq_no(heartbeatSeqNo);
         request->set_execution_spec_versions(ToProto(ConvertToYsonString(BuildExecutionSpecVersions(ExecutionSpec_))));
 
-        auto statuses = WaitFor(JobTracker_->GetStatuses())
+        auto statuses = WaitFor(JobTracker_->GetStatuses(request->GetSharedArena()).AsUnique())
             .ValueOrThrow();
-
+        request->mutable_running_jobs()->Reserve(std::ssize(statuses));
         for (const auto& status : statuses) {
-            auto* protoJob = request->add_running_jobs();
-            ToProto(protoJob->mutable_job_id(), status->JobId);
-            protoJob->set_job_status(ToProto(ConvertToYsonString(status)));
+            request->AddRunningJob(status);
         }
 
         auto workerStatus = New<TWorkerStatus>();

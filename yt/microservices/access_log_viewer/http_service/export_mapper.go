@@ -51,9 +51,9 @@ type AccessLogExportMapper struct {
 	End          int64
 	LogsTimezone string
 	Filters      ExportFilters
-	// FullRead is set when the full_read access control object authorizes the export. Otherwise rows whose path
-	// does not name a Cypress node, such as #id, are skipped.
-	FullRead bool
+	// FullExport is set when the export_access_log_full access control object authorizes the export. Otherwise rows
+	// whose path does not name a Cypress node, such as #id, are skipped.
+	FullExport bool
 	// ACLTree is the read access of the user that each row must have; nil when rows are not checked.
 	ACLTree *bac_lib.ACLTree
 }
@@ -233,7 +233,7 @@ func (m *AccessLogExportMapper) Do(_ mapreduce.JobContext, input mapreduce.Reade
 		if !isPathInExportScope(m.Path, *row.Path) {
 			continue
 		}
-		if !m.FullRead {
+		if !m.FullExport {
 			// TODO(ilyaibraev): The master logs a field of a document node as a path under the document and checks read
 			// on the document itself, while this check takes the field for a child node.
 			if *row.Path != lastPath {

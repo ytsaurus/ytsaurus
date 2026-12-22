@@ -259,6 +259,7 @@ def test_external_timestamp(kind, scale, wire_type):
     rows = external_states_from_proto([state], "job", "req", KEY_SCHEMA)["/row"]
     accessor = ExternalStateAccessor(rows, KEY)
     assert accessor.get_timestamp() == 0
+    accessor.advance_timestamp(0)
     assert not rows.has_modified()
     initial = PayloadBuilder(schema(count="int64", changed=kind)).set("count", 7).set("changed", 4 * scale - 1).finish()
     state.stateItems.add(
@@ -269,8 +270,10 @@ def test_external_timestamp(kind, scale, wire_type):
     rows = external_states_from_proto([state], "job", "req", KEY_SCHEMA)["/row"]
     accessor = ExternalStateAccessor(rows, KEY)
     assert accessor.get_timestamp() == 3
+    accessor.advance_timestamp(2)
+    accessor.advance_timestamp(3)
     assert not rows.has_modified()
-    accessor.set_timestamp(6)
+    accessor.advance_timestamp(6)
     count, changed = WireProtocolReader(timestamp_update(rows)).read_unversioned_row().values
     assert (count.column_id, count.value) == (0, 7)
     assert (changed.column_id, changed.type, changed.value) == (1, wire_type, 6 * scale)
@@ -286,6 +289,11 @@ def test_external_timestamp(kind, scale, wire_type):
     assert joined.get_timestamp() == 6
     with pytest.raises(ReadOnlyExternalStateError):
         joined.set_timestamp(8)
+    accessor.set_timestamp(0)
+    count, changed = WireProtocolReader(timestamp_update(rows)).read_unversioned_row().values
+    assert count.value == 7
+    assert changed.type == ColumnValueType.NULL
+    assert accessor.get_timestamp() == 0
     accessor.clear()
     assert accessor.get_timestamp() == 0
 
@@ -299,7 +307,8 @@ def test_profile_timestamp_uses_field_number():
     accessor = ProtoExternalStateAccessor(rows, KEY, TJoinState)
     assert accessor.get_timestamp() == 0
     assert not rows.has_modified()
-    accessor.set_timestamp(42)
+    accessor.advance_timestamp(42)
+    accessor.advance_timestamp(41)
     assert TJoinState.FromString(timestamp_update(rows)) == TJoinState(show_time=42000, click_time=7)
     assert accessor.get() == TJoinState(show_time=42000, click_time=7)
     assert accessor.get_timestamp() == 42
@@ -308,11 +317,17 @@ def test_profile_timestamp_uses_field_number():
     assert accessor.get_timestamp() == 42
     with pytest.raises(ReadOnlyExternalStateError):
         ProtoExternalStateAccessor(rows, KEY, TJoinState, read_only=True).set_timestamp(1)
+    accessor.set_timestamp(0)
+    assert TJoinState.FromString(timestamp_update(rows)) == TJoinState(click_time=7)
+    assert not accessor.get().HasField("show_time")
+    assert accessor.get_timestamp() == 0
 
     state.timestamp.read_only = True
     rows = external_states_from_proto([state], "job", "req", KEY_SCHEMA)["/profile"]
     with pytest.raises(ValueError, match="read-only"):
         ProtoExternalStateAccessor(rows, KEY, TJoinState).set_timestamp(17)
+    with pytest.raises(ValueError, match="read-only"):
+        ProtoExternalStateAccessor(rows, KEY, TJoinState).set_timestamp(0)
     assert not rows.has_modified()
 
 

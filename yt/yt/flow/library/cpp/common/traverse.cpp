@@ -244,6 +244,30 @@ TStreamTraverseDataPtr MakeCompletedStreamTraverseData(
     return streamTraverseData;
 }
 
+void InPlaceMergeStreamTraverseData(
+    const TStreamTraverseDataPtr& current,
+    const TStreamTraverseDataPtr& other,
+    EInflightMerge inflightMerge,
+    bool allowPartial)
+{
+    // Use each stream's own system watermark before merging the two.
+    current->ReadyWatermarkUnknown |= other->ReadyWatermarkUnknown;
+    if (current->ReadyWatermarkUnknown) {
+        current->ReadyWatermark.reset();
+    } else if (current->ReadyWatermark || other->ReadyWatermark) {
+        current->ReadyWatermark = std::min(
+            current->ReadyWatermark.value_or(current->SystemWatermark),
+            other->ReadyWatermark.value_or(other->SystemWatermark));
+    }
+
+    current->Epoch = std::min(current->Epoch, other->Epoch);
+    current->SystemWatermark = std::min(current->SystemWatermark, other->SystemWatermark);
+    current->EventWatermark = std::min(current->EventWatermark, other->EventWatermark);
+    current->State = std::min(current->State, other->State);
+    MergeMin(&current->MinTriggerTimestamp, other->MinTriggerTimestamp);
+    InPlaceMergeInflightMetrics(current->InflightMetrics, other->InflightMetrics, inflightMerge, allowPartial);
+}
+
 TStreamTraverseDataPtr MergeStreamTraverseData(
     const std::vector<TStreamTraverseDataPtr>& streams,
     EInflightMerge inflightMerge,
@@ -259,31 +283,12 @@ TStreamTraverseDataPtr MergeStreamTraverseData(
         mergedStream->InflightMetrics = New<TInflightMetrics>();
     }
 
+    if (mergedStream->ReadyWatermarkUnknown) {
+        mergedStream->ReadyWatermark.reset();
+    }
     for (i64 i = 1; i < std::ssize(streams); ++i) {
-        const auto& stream = streams[i];
-        mergedStream->Epoch = std::min(mergedStream->Epoch, stream->Epoch);
-        mergedStream->SystemWatermark = std::min(mergedStream->SystemWatermark, stream->SystemWatermark);
-        mergedStream->EventWatermark = std::min(mergedStream->EventWatermark, stream->EventWatermark);
-        mergedStream->State = std::min(mergedStream->State, stream->State);
-        MergeMin(&mergedStream->MinTriggerTimestamp, stream->MinTriggerTimestamp);
-
-        InPlaceMergeInflightMetrics(mergedStream->InflightMetrics, stream->InflightMetrics, inflightMerge, allowPartial);
+        InPlaceMergeStreamTraverseData(mergedStream, streams[i], inflightMerge, allowPartial);
     }
-
-    // The minimum is undetermined if any input is unknown; inputs without a resolved value contribute their system watermark.
-    bool readyWatermarkUnknown = false;
-    bool hasReadyWatermark = false;
-    auto readyWatermark = InfinitySystemTimestamp;
-    for (const auto& stream : streams) {
-        readyWatermarkUnknown |= stream->ReadyWatermarkUnknown;
-        hasReadyWatermark |= stream->ReadyWatermark.has_value();
-        readyWatermark = std::min(readyWatermark, stream->ReadyWatermark.value_or(stream->SystemWatermark));
-    }
-
-    mergedStream->ReadyWatermarkUnknown = readyWatermarkUnknown;
-    mergedStream->ReadyWatermark = hasReadyWatermark && !readyWatermarkUnknown
-        ? std::optional(readyWatermark)
-        : std::nullopt;
 
     return mergedStream;
 }
@@ -570,25 +575,6 @@ void ValidateComputationInflights(
     }
 }
 
-void ValidateFromPartitionTraverseData(
-    const TFromPartitionTraverseDataPtr& traverseData,
-    const TComputationSpecPtr& /*spec*/,
-    const TExtendedComputationSpecPtr& extendedSpec)
-{
-    for (const auto& streamId : extendedSpec->AllStreamIds) {
-        if (!traverseData->Node->Streams.contains(streamId)) {
-            THROW_ERROR_EXCEPTION("Node traverse data does not contain stream %Qv",
-                streamId);
-        }
-    }
-    for (const auto& streamId : GetKeys(traverseData->Node->Streams)) {
-        if (!extendedSpec->AllStreamIds.contains(streamId)) {
-            THROW_ERROR_EXCEPTION("Node traverse data contains unknown stream %Qv",
-                streamId);
-        }
-    }
-}
-
 void ValidateToPartitionTraverseData(
     const TToPartitionTraverseDataPtr& traverseData,
     const TComputationSpecPtr& spec,
@@ -639,6 +625,25 @@ void TPipelineTraverseData::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+std::optional<TSystemTimestamp> GetSourceIdleTimestamp(
+    TSystemTimestamp reportTime,
+    std::optional<TDuration> idleDuration,
+    std::optional<TSystemTimestamp> lastIdleTimestamp,
+    const TWatermarkGeneratorSpecPtr& generator,
+    bool relaxed)
+{
+    if (!idleDuration || !generator->IdlePartitions) {
+        return reportTime;
+    }
+
+    THROW_ERROR_EXCEPTION_UNLESS(lastIdleTimestamp, "LastIdleTimestamp must not be nullopt if IdleDuration is set");
+
+    if (!relaxed && *idleDuration < generator->IdlePartitions->Duration) {
+        return std::nullopt;
+    }
+    return std::min(reportTime, *lastIdleTimestamp);
+}
+
 std::optional<TSystemTimestamp> GetPartitionLastIdleTimestamp(
     const TNodeTraverseDataPtr& traverseData,
     const TComputationSpecPtr& spec,
@@ -666,18 +671,13 @@ std::optional<TSystemTimestamp> GetPartitionLastIdleTimestamp(
         }
     }
 
-    TSystemTimestamp idleTimestamp = traverseData->ReportTime;
-
-    const auto& inflightMetrics = GetOrCrash(traverseData->Streams, sourceStreamId)->InflightMetrics;
-    if (inflightMetrics->IdleDuration && watermarkSpec->IdlePartitions) {
-        THROW_ERROR_EXCEPTION_UNLESS(inflightMetrics->LastIdleTimestamp, "LastIdleTimestamp must not be nullopt if IdleDuration is set");
-        idleTimestamp = std::min(idleTimestamp, *inflightMetrics->LastIdleTimestamp);
-        if (!relaxed && *inflightMetrics->IdleDuration < watermarkSpec->IdlePartitions->Duration) {
-            return std::nullopt;
-        }
-    }
-
-    return idleTimestamp;
+    const auto& metrics = GetOrCrash(traverseData->Streams, sourceStreamId)->InflightMetrics;
+    return GetSourceIdleTimestamp(
+        traverseData->ReportTime,
+        metrics->IdleDuration,
+        metrics->LastIdleTimestamp,
+        watermarkSpec,
+        relaxed);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -15,6 +15,8 @@
 
 namespace NYT::NFlow {
 
+using NYT::ToProto;
+
 using namespace NController;
 using namespace NConcurrency;
 using namespace NYTree;
@@ -244,16 +246,16 @@ public:
             }
             // Keep an existing failed status (so RemoveFailedJobs still fires); otherwise build an
             // OK status that only carries CPU.
-            if (!status->CurrentJobStatus || status->CurrentJobStatus->Error.IsOK()) {
+            if (!status->CurrentJobStatus || status->CurrentJobStatus->error().code() == 0) {
                 auto jobStatus = New<TJobStatus>();
-                jobStatus->JobId = *partition->CurrentJobId;
-                jobStatus->StartTime = TInstant::Now() - TDuration::Minutes(1);
+                ToProto(jobStatus->mutable_job_id(), *partition->CurrentJobId);
+                jobStatus->set_start_time((TInstant::Now() - TDuration::Minutes(1)).MicroSeconds());
                 status->CurrentJobId = *partition->CurrentJobId;
                 status->CurrentJobStatus = jobStatus;
             }
             status->CurrentJobStatusUpdateTime = TInstant::Now();
             double varied = 1.0 + static_cast<double>(THash<TPartitionId>()(partitionId) % 1000) / 50.0;
-            status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = varied;
+            status->CurrentJobStatus->mutable_performance_metrics()->set_cpu_usage_10m(varied);
         }
     }
 
@@ -271,16 +273,16 @@ public:
             if (!status) {
                 status = New<TPartitionJobStatus>();
             }
-            if (!status->CurrentJobStatus || status->CurrentJobStatus->Error.IsOK()) {
+            if (!status->CurrentJobStatus || status->CurrentJobStatus->error().code() == 0) {
                 auto jobStatus = New<TJobStatus>();
-                jobStatus->JobId = *partition->CurrentJobId;
-                jobStatus->StartTime = TInstant::Now() - TDuration::Minutes(1);
+                ToProto(jobStatus->mutable_job_id(), *partition->CurrentJobId);
+                jobStatus->set_start_time((TInstant::Now() - TDuration::Minutes(1)).MicroSeconds());
                 status->CurrentJobId = *partition->CurrentJobId;
                 status->CurrentJobStatus = jobStatus;
             }
             status->CurrentJobStatusUpdateTime = TInstant::Now();
             const auto& job = Layout()->Jobs.at(*partition->CurrentJobId);
-            status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = (job->WorkerAddress == hotWorker) ? 50.0 : 0.5;
+            status->CurrentJobStatus->mutable_performance_metrics()->set_cpu_usage_10m((job->WorkerAddress == hotWorker) ? 50.0 : 0.5);
         }
     }
 
@@ -334,9 +336,9 @@ public:
                 status = New<TPartitionJobStatus>();
             }
             auto jobStatus = New<TJobStatus>();
-            jobStatus->JobId = *partition->CurrentJobId;
-            jobStatus->IsFinished = true;
-            jobStatus->Error = TError("Commit attempt failed, error is not retryable");
+            ToProto(jobStatus->mutable_job_id(), *partition->CurrentJobId);
+            jobStatus->set_is_finished(true);
+            ToProto(jobStatus->mutable_error(), TError("Commit attempt failed, error is not retryable"));
             status->CurrentJobId = *partition->CurrentJobId;
             status->CurrentJobStatus = jobStatus;
             status->CurrentJobStatusUpdateTime = TInstant::Now();

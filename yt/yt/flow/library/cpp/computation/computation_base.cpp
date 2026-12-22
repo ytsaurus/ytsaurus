@@ -69,6 +69,8 @@
 
 #include <yt/yt/core/misc/collection_helpers.h>
 
+#include <library/cpp/yt/compact_containers/compact_vector.h>
+
 #include <util/generic/scope.h>
 #include <util/string/join.h>
 
@@ -1080,6 +1082,46 @@ void TUniversalComputationBase::CommitInitialSourceProgress()
     }
 }
 
+void TUniversalComputationBase::FillInflightBounds(
+    TInflightPoint::TBoundsMap* result,
+    TSystemTimestamp reportTime,
+    TSystemTimestamp outputSystemWatermark,
+    const THashMap<TStreamId, TInflightStreamTraverseDataPtr>& inflights) const
+{
+    // Insert in order to avoid shifting the tail for every stream in a wide computation.
+    using TEntry = THashMap<TStreamId, TInflightStreamTraverseDataPtr>::value_type;
+    TCompactVector<const TEntry*, 2> ordered;
+    ordered.reserve(inflights.size());
+
+    for (const auto& entry : inflights) {
+        ordered.push_back(&entry);
+    }
+
+    std::ranges::sort(ordered, {}, &TEntry::first);
+    result->reserve(ordered.size());
+
+    for (const auto* entry : ordered) {
+        const auto& [streamId, inflight] = *entry;
+        auto& bounds = (*result)[streamId];
+        bounds.Empty = inflight->Empty;
+        bounds.Suspended = inflight->Suspended;
+        bounds.MinEventTimestamp = inflight->MinEventTimestamp;
+        auto systemLimit = reportTime;
+
+        if (GetSpec()->InputStreamIds.contains(streamId)) {
+            systemLimit = GetInputStreamSystemWatermark(streamId);
+
+            if (InputStore_) {
+                systemLimit = std::min(systemLimit, InputStore_->GetSystemWatermark());
+            }
+        } else if (GetSpec()->OutputStreamIds.contains(streamId)) {
+            systemLimit = outputSystemWatermark;
+        }
+
+        bounds.MinSystemTimestamp = std::min(inflight->MinSystemTimestamp.value_or(systemLimit), systemLimit);
+    }
+}
+
 void TUniversalComputationBase::RecordInflightPoint(
     THashMap<TStreamId, TStreamProgressReportPtr> streamReports,
     TSystemTimestamp reportTime,
@@ -1095,22 +1137,7 @@ void TUniversalComputationBase::RecordInflightPoint(
         point = New<TInflightPoint>();
         point->Epoch = GetSpecGeneration();
         point->CommitTimestamp = *commitTimestamp;
-        for (const auto& [streamId, inflight] : inflights) {
-            auto& bounds = point->Bounds[streamId];
-            bounds.Empty = inflight->Empty;
-            bounds.Suspended = inflight->Suspended;
-            bounds.MinEventTimestamp = inflight->MinEventTimestamp;
-            auto systemLimit = reportTime;
-            if (GetSpec()->InputStreamIds.contains(streamId)) {
-                systemLimit = GetInputStreamSystemWatermark(streamId);
-                if (InputStore_) {
-                    systemLimit = std::min(systemLimit, InputStore_->GetSystemWatermark());
-                }
-            } else if (GetSpec()->OutputStreamIds.contains(streamId)) {
-                systemLimit = outputSystemWatermark;
-            }
-            bounds.MinSystemTimestamp = std::min(inflight->MinSystemTimestamp.value_or(systemLimit), systemLimit);
-        }
+        FillInflightBounds(&point->Bounds, reportTime, outputSystemWatermark, inflights);
 
         const auto& generator = GetSpec()->WatermarkStrategy->WatermarkGenerator;
         if (ActiveSourceStreamId_ && generator) {

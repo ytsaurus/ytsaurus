@@ -57,28 +57,27 @@ EProcessingObservationAddResult TProcessingObservationWindow::Add(
     TInstant now,
     TDuration retentionPeriod)
 {
-    const auto& observation = status.ProcessingObservation;
-    if (!Matches(status.JobId) ||
-        status.IsFinished || !status.Error.IsOK() || !status.RetryableErrors.empty() ||
-        !status.InitedTime || status.UpdateTime > now ||
-        !observation ||
-        observation->Sequence <= 0 || observation->CapturedAt > status.UpdateTime)
+    const auto& observation = status.processing_observation();
+    if (!Matches(NYT::FromProto<TJobId>(status.job_id())) ||
+        status.is_finished() || status.error().code() != 0 || !status.retryable_errors().empty() ||
+        !status.has_inited_time() || status.update_time() > now.MicroSeconds() ||
+        observation.sequence() <= 0 || observation.captured_at() > status.update_time())
     {
         return EProcessingObservationAddResult::Rejected;
     }
 
     TPoint point{
-        .Sequence = observation->Sequence,
-        .CapturedAt = observation->CapturedAt,
-        .ObservationDuration = observation->ObservationDuration,
+        .Sequence = observation.sequence(),
+        .CapturedAt = TInstant::MicroSeconds(observation.captured_at()),
+        .ObservationDuration = TDuration::MicroSeconds(observation.observation_duration()),
         .Statistics = {
-            .ProcessedCount = observation->ProcessedCount,
-            .NonemptyEpochCount = observation->NonemptyEpochCount,
-            .NonemptyEpochDuration = observation->NonemptyEpochDuration,
-            .ProcessingTime = observation->ProcessingTime,
-            .InputWaitingTime = observation->InputWaitingTime,
-            .OutputWaitingTime = observation->OutputWaitingTime,
-            .OtherWaitingTime = observation->OtherWaitingTime,
+            .ProcessedCount = observation.processed_count(),
+            .NonemptyEpochCount = YT_OPTIONAL_FROM_PROTO(observation, nonempty_epoch_count),
+            .NonemptyEpochDuration = YT_APPLY_PROTO_OPTIONAL(observation, nonempty_epoch_duration, TDuration::MicroSeconds),
+            .ProcessingTime = TDuration::MicroSeconds(observation.processing_time()),
+            .InputWaitingTime = TDuration::MicroSeconds(observation.input_waiting_time()),
+            .OutputWaitingTime = TDuration::MicroSeconds(observation.output_waiting_time()),
+            .OtherWaitingTime = TDuration::MicroSeconds(observation.other_waiting_time()),
         },
     };
     if (!Dominates(point.Statistics, {}) ||

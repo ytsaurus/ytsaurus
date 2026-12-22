@@ -1,13 +1,28 @@
 #include "tasks_runner_pipe_process.h"
 
+#include <library/cpp/yt/system/handle_eintr.h>
+
 #include <yql/essentials/utils/log/log.h>
+
+#include <util/generic/yexception.h>
 
 #include <cerrno>
 #include <csignal>
+#include <iterator>
+#include <poll.h>
 #include <sys/wait.h>
 #include <utility>
 
 namespace NYql::NTaskRunnerProxy::NPrivate {
+
+bool WaitForRunResponseData(PIPEHANDLE pipe, int wakeupFd)
+{
+    pollfd fds[] = {{pipe, POLLIN, 0}, {wakeupFd, POLLIN, 0}};
+    if (NYT::HandleEintr(::poll, fds, std::size(fds), /*timeout*/ -1) < 0) {
+        ythrow TSystemError() << "Cannot wait for pipe Run response";
+    }
+    return !fds[1].revents;
+}
 
 TChildProcessState::TChildProcessState()
     : TChildProcessState(::kill, ::waitpid)
