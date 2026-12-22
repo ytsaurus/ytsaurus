@@ -538,6 +538,13 @@
             "uri": "https://{canondata_backend}/1781765/6d9243fc5f0b7d1bf9f1b4fcfc89f302e8e9ef59/resource.tar.gz#test.test_sampling-subquery_limit-default.txt-Plan_/plan.txt"
         }
     ],
+    "test.TestDqFile_sampling-subquery_multiple_sample-.test[Plan]": [
+        {
+            "checksum": "b913ead12af51bc046e1f3344ff5134c",
+            "size": 3730,
+            "uri": "https://{canondata_backend}/995452/9c01e32b15c6a2b0f866065a7fa75e9f3c398912/resource.tar.gz#test.TestDqFile_sampling-subquery_multiple_sample-.test_Plan_/plan.txt"
+        }
+    ],
     "test.TestDqFile_sampling-zero_percentage-.test[Plan]": [
         {
             "checksum": "52153b39639de8b55659620856cfe364",

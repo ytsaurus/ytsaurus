@@ -454,6 +454,13 @@
             "uri": "https://{canondata_backend}/1781765/8477be1eb117ece848c04fa203acc79810ef3db8/resource.tar.gz#test.test_reserved_columns-write_legacy--Plan_/plan.txt"
         }
     ],
+    "test.TestDqFile_sampling-join_right_sample-.test[Plan]": [
+        {
+            "checksum": "27aaf18d48f6e7ec3cb1d01b6161a7ad",
+            "size": 6379,
+            "uri": "https://{canondata_backend}/1871102/3f2eeeade1d5b7f049ca684d6655f813f918ee88/resource.tar.gz#test.TestDqFile_sampling-join_right_sample-.test_Plan_/plan.txt"
+        }
+    ],
     "test.TestDqFile_sampling-subquery_filter-default.txt.test[Plan]": [
         {
             "checksum": "ea3566547fd69c4443285f94c03a15de",

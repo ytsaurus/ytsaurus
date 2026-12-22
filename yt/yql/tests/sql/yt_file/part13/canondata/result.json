@@ -2014,6 +2014,20 @@
             "uri": "https://{canondata_backend}/1925842/dbb4e92d52e48087346119cc6f8df7a97c45fe39/resource.tar.gz#test.test_sampling-subquery_limit-default.txt-Plan_/plan.txt"
         }
     ],
+    "test.TestYtFile_sampling-subquery_multiple_sample-.test[Debug]": [
+        {
+            "checksum": "04985164b026fabf151985758d4c6786",
+            "size": 1570,
+            "uri": "https://{canondata_backend}/1931696/8e375bff075ff5339ee5f5ab48c4efde4664809f/resource.tar.gz#test.TestYtFile_sampling-subquery_multiple_sample-.test_Debug_/opt.yql"
+        }
+    ],
+    "test.TestYtFile_sampling-subquery_multiple_sample-.test[Plan]": [
+        {
+            "checksum": "7b45205e6bfc47282fefc35f69e6f26e",
+            "size": 3849,
+            "uri": "https://{canondata_backend}/1931696/8e375bff075ff5339ee5f5ab48c4efde4664809f/resource.tar.gz#test.TestYtFile_sampling-subquery_multiple_sample-.test_Plan_/plan.txt"
+        }
+    ],
     "test.TestYtFile_sampling-zero_percentage-.test[Debug]": [
         {
             "checksum": "438b4e3615c101244c39d1b1c874668c",
