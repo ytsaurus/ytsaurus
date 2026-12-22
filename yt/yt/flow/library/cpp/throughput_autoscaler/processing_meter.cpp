@@ -69,7 +69,6 @@ TProcessingMeter::TObservations TProcessingMeter::Collect(
     {
         THashMap<TStreamId, TStreamAccumulator> Streams;
         THashMap<TPartitionId, TProcessingObservationWindow> Jobs;
-        i64 CompletedPartitionCount = 0;
         i64 UnchangedJobCount = 0;
         bool AllJobsHealthy = true;
     };
@@ -85,26 +84,17 @@ TProcessingMeter::TObservations TProcessingMeter::Collect(
         if (!registered) {
             continue;
         }
-        auto& sample = result[partition->ComputationId];
-        auto& accumulator = computationAccumulators[partition->ComputationId];
-        if (partition->State == EPartitionState::Interrupting) {
-            sample.Repartitioning = true;
-            continue;
-        }
-        if (partition->State == EPartitionState::Completed) {
-            ++accumulator.CompletedPartitionCount;
-            continue;
-        }
         if (!partition->IsWorking()) {
             continue;
         }
-        ++sample.PartitionCount;
+        auto& sample = result[partition->ComputationId];
         if (partition->State != EPartitionState::Executing) {
             sample.Repartitioning = true;
-            accumulator.AllJobsHealthy = false;
             continue;
         }
 
+        ++sample.PartitionCount;
+        auto& accumulator = computationAccumulators[partition->ComputationId];
         if (!partition->CurrentJobId) {
             accumulator.AllJobsHealthy = false;
             continue;
@@ -210,15 +200,6 @@ TProcessingMeter::TObservations TProcessingMeter::Collect(
             if (sample.AllJobsHealthy && streamAccumulator.ReportCount == sample.PartitionCount) {
                 stream.ReadRateLimit = streamAccumulator.ReadRateLimit.Sum;
                 stream.Processed = streamAccumulator.ProcessedCountRate.Sum;
-            }
-        }
-
-        if (sample.PartitionCount == 0 && !sample.Repartitioning && accumulator.CompletedPartitionCount > 0) {
-            for (const auto& [streamId, _] : registered.Spec->SourceStreams) {
-                sample.Streams[streamId] = {
-                    .Ready = 0,
-                    .Offered = 0,
-                };
             }
         }
 

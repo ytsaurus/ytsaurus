@@ -398,11 +398,13 @@ TEST_F(TThroughputAutoscalerTest, IdleSourceWithoutLineageAllowsDownstreamScaleU
     AddComputation(sink, {output});
 
     auto sample = MakePipeline(StartTime, {
-            {source, MakeComputation(1, {{external, MakeStream(0)}})},
+            {source, MakeComputation(0, {})},
             {merge, MakeComputation(2, {{idle, MakeStream(0)}, {active, MakeStream(100)}}, {{output, {{active, MakeLineageRatio(50)}}}})},
             {sink, MakeComputation(2, {{output, MakeStream(50)}})},
                                           });
     MeasureThroughWarmup(sample, {{merge, 60}, {sink, 30}});
+    EXPECT_EQ(Autoscaler_.FindTelemetry(source)->Demand, 0);
+    EXPECT_EQ(Autoscaler_.FindTelemetry(source)->SteadyDemand, 0);
     EXPECT_EQ(Autoscaler_.FindTelemetry(merge)->Demand, 100);
     EXPECT_EQ(Autoscaler_.FindTelemetry(sink)->Demand, 50);
     ASSERT_TRUE(Decision(merge));
@@ -410,8 +412,18 @@ TEST_F(TThroughputAutoscalerTest, IdleSourceWithoutLineageAllowsDownstreamScaleU
     ASSERT_TRUE(Decision(sink));
     EXPECT_GT(Decision(sink)->TargetPartitionCount, 2);
 
-    GetOrCrash(sample.Computations, source).Streams[external] = MakeStream(0, 100);
-    sample.Now += sample.Config->WarmupPeriod + TDuration::Seconds(1);
+    sample.Now += sample.Config->WarmupPeriod;
+    auto& observation = GetOrCrash(sample.Computations, source);
+    observation = MakeComputation(1, {});
+    Evaluate(sample);
+    EXPECT_FALSE(Autoscaler_.FindTelemetry(merge)->Demand);
+
+    observation.Streams[external] = MakeStream(0);
+    Evaluate(sample);
+    EXPECT_EQ(Autoscaler_.FindTelemetry(merge)->Demand, 100);
+
+    observation.Streams[external] = MakeStream(0, 100);
+    sample.Now += TDuration::Seconds(1);
     Evaluate(sample);
     EXPECT_EQ(Autoscaler_.FindTelemetry(sink)->SteadyDemand, 50);
     EXPECT_FALSE(Autoscaler_.FindTelemetry(sink)->Demand);
@@ -1394,7 +1406,7 @@ TEST_F(TThroughputCommittedObservationTest, ReplacementJobNeedsItsOwnWarmObserva
     EXPECT_EQ(Autoscaler_.FindTelemetry(ComputationId_)->Capacity, 2000);
 }
 
-TEST(TThroughputSampleTest, CompletedSourcePartitionsDoNotInflateDemand)
+TEST(TThroughputSampleTest, OnlyExecutingSourcePartitionsContributeToDemand)
 {
     const TComputationId sourceId("source");
     const TComputationId consumerId("consumer");
@@ -1448,6 +1460,7 @@ TEST(TThroughputSampleTest, CompletedSourcePartitionsDoNotInflateDemand)
         return partition;
     };
     auto activeSource = addPartition(sourceId, external, EPartitionState::Executing);
+    auto finishingSource = addPartition(sourceId, external, EPartitionState::Executing);
     addPartition(sourceId, external, EPartitionState::Completed);
     addPartition(consumerId, input, EPartitionState::Executing);
     flowView->EphemeralState->LineageRatios[input][MakeGlobalStreamId(sourceId, external, sourceSpec)] =
@@ -1474,15 +1487,30 @@ TEST(TThroughputSampleTest, CompletedSourcePartitionsDoNotInflateDemand)
         });
     };
     evaluate(0);
+    EXPECT_EQ(autoscaler.FindTelemetry(consumerId)->Demand, 200);
+
+    finishingSource->State = EPartitionState::Completing;
+    evaluate(10);
+    EXPECT_TRUE(autoscaler.FindTelemetry(sourceId)->Repartitioning);
+    EXPECT_EQ(autoscaler.FindTelemetry(sourceId)->PartitionCount, 1);
+    EXPECT_EQ(autoscaler.FindTelemetry(consumerId)->Demand, 100);
+
+    finishingSource->State = EPartitionState::Completed;
+    finishingSource->CurrentJobId.reset();
     evaluate(20);
     EXPECT_FALSE(autoscaler.FindDecision(sourceId));
     EXPECT_FALSE(autoscaler.FindDecision(consumerId));
     EXPECT_EQ(autoscaler.FindTelemetry(consumerId)->Demand, 100);
 
-    // Stale terminal-job feedback must not be sampled after the last source key completes.
+    // Ignore stale job feedback as soon as the last source stops executing.
+    activeSource->State = EPartitionState::Completing;
+    flowView->EphemeralState->LineageRatios.erase(input);
+    evaluate(30);
+    EXPECT_EQ(autoscaler.FindTelemetry(sourceId)->PartitionCount, 0);
+    EXPECT_EQ(autoscaler.FindTelemetry(consumerId)->Demand, 0);
+
     activeSource->State = EPartitionState::Completed;
     activeSource->CurrentJobId.reset();
-    flowView->EphemeralState->LineageRatios.erase(input);
     evaluate(40);
     EXPECT_FALSE(autoscaler.FindDecision(sourceId));
     EXPECT_FALSE(autoscaler.FindDecision(consumerId));
@@ -1491,9 +1519,18 @@ TEST(TThroughputSampleTest, CompletedSourcePartitionsDoNotInflateDemand)
     EXPECT_EQ(autoscaler.FindTelemetry(sourceId)->PartitionCount, 0);
     EXPECT_EQ(autoscaler.FindTelemetry(sourceId)->SteadyDemand, 0);
 
-    auto newSource = addPartition(sourceId, external, EPartitionState::Executing);
-    newSource->CurrentJobId.reset();
+    addPartition(sourceId, external, EPartitionState::Interrupting);
     evaluate(41);
+    EXPECT_TRUE(autoscaler.FindTelemetry(sourceId)->Repartitioning);
+    EXPECT_EQ(autoscaler.FindTelemetry(consumerId)->Demand, 0);
+
+    auto newSource = addPartition(sourceId, external, EPartitionState::Executing);
+    evaluate(42);
+    EXPECT_EQ(autoscaler.FindTelemetry(sourceId)->Demand, 100);
+
+    newSource->CurrentJobId.reset();
+    evaluate(43);
+    EXPECT_FALSE(autoscaler.FindTelemetry(sourceId)->Demand);
     EXPECT_FALSE(autoscaler.FindTelemetry(consumerId)->Demand);
 }
 
