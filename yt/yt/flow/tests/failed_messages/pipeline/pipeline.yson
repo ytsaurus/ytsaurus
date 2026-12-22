@@ -8,7 +8,7 @@
                 source_streams = {
                     queue = {
                         source_class_name = "NYT::NFlow::TQueueSource";
-                        parameters = { finite = %false; };
+                        parameters = { finite = %false; update_info_period = "1s"; };
                     };
                 };
                 watermark_strategy = {
@@ -53,6 +53,7 @@
         };
     };
     dynamic_spec = {
+        throttlers = { failed_messages = { limit = 10.0; }; };
         computations = {
             capture = {
                 batch_duration = 100;
