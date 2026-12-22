@@ -1107,6 +1107,9 @@ struct TDynamicComputationSpec
     //! Input messages older than this by SystemTimestamp are processed first; zero disables the boost.
     TDuration StaleInputBoostAge;
 
+    //! Stop reporting a stream's limit after this much inactivity on that stream and connection. Zero disables the timeout.
+    TDuration InputStreamLimitIdleTimeout;
+
     //! Optional throttlers for the input batch.
     //! Before each Process step the computation draws its batch row count
     //! and byte size from the respective throttler. Null means "no limit in

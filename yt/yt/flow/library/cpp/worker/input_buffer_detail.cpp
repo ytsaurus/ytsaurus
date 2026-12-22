@@ -3,6 +3,8 @@
 #include <yt/yt/flow/library/cpp/buffers/epoch_cycle_tracker.h>
 #include <yt/yt/flow/library/cpp/buffers/offered_rate_estimator.h>
 
+#include <yt/yt/flow/library/cpp/common/job_directory.h>
+
 #include <yt/yt/flow/library/cpp/misc/prefetch.h>
 
 #include <yt/yt/core/concurrency/delayed_executor.h>
@@ -134,6 +136,12 @@ TInputBuffer::TOrderedMessage TInputBuffer::TMessagesPriorityQueue::extract_fron
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TInputBuffer::TConnectionState::RecordActivity(TInstant now)
+{
+    HasActivity = true;
+    LastActivityTime = std::max(LastActivityTime, now);
+}
+
 void TInputBuffer::TConnectionState::Acquire(i64 inflatedSize)
 {
     FreshOffer = false;
@@ -171,17 +179,20 @@ TInputBuffer::TInputBuffer(
     , BatchLimiter_(dynamicSpec->MaxRowsPerBatch, dynamicSpec->MaxBytesPerBatch, dynamicSpec->MaxKeysPerBatch)
     , BatchDuration_(dynamicSpec->BatchDuration)
     , StaleInputBoostAge_(dynamicSpec->StaleInputBoostAge)
+    , InputStreamLimitIdleTimeout_(dynamicSpec->InputStreamLimitIdleTimeout)
     , EpochCycleTracker_(std::move(epochCycleTracker))
     , TimeProvider_(std::move(timeProvider))
     , MessageTransferingInfo_(New<TMessageTransferingInfo>())
     , MessageProcessingTimer_(profiler.Timer("/message_processing_time"))
 {
+    const auto inputStreamOrder = BuildInputStreamOrder(computationSpec->InputStreamIds);
     const auto now = TimeProvider_();
     for (const auto& streamId : computationSpec->InputStreamIds) {
         auto streamProfiler = profiler
             .WithPrefix("/input_streams")
             .WithTag("stream_id", streamId.Underlying());
         auto& streamState = StreamStates_[streamId];
+        streamState.StreamIndex = *FindInputStreamIndex(inputStreamOrder, streamId);
         streamState.OrderingParams.Priority = GetOrDefault(OrderingSpec_->StreamPriorities, streamId);
         streamState.OfferedMessagesRate.Update(0, now);
         streamState.OfferedBytesRate.Update(0, now);
@@ -203,7 +214,12 @@ TInputBuffer::TInputBuffer(
 
 TInputBuffer::~TInputBuffer() noexcept
 {
-    FinalizerPoolInvoker_->Invoke(BIND([messageStates = std::move(MessageStatesMap_), streamStates = std::move(StreamStates_)] () mutable {
+    FinalizerPoolInvoker_->Invoke(BIND([
+        messageStates = std::move(MessageStatesMap_),
+        streamStates = std::move(StreamStates_),
+        connectionIndex = std::move(ConnectionIndex_)
+    ] () mutable {
+        connectionIndex.clear();
         messageStates.clear();
         streamStates.clear();
     }));
@@ -227,6 +243,7 @@ void TInputBuffer::DoReconfigure(TDynamicComputationSpecPtr dynamicSpec, bool al
         BatchDuration_ = std::min(BatchDuration_, *dynamicSpec->DrainedBatchPeriod);
     }
     StaleInputBoostAge_ = dynamicSpec->StaleInputBoostAge;
+    InputStreamLimitIdleTimeout_ = dynamicSpec->InputStreamLimitIdleTimeout;
 
     NotFullBatchDeadline_.store(TInstant::Zero());
     if (auto interrupted = BatchDelayInterrupted_.Exchange(TPromise<void>())) {
@@ -248,21 +265,10 @@ void TInputBuffer::DoUpdateMessageTransferingInfo(TMessageTransferingInfoPtr mes
     MessageTransferingInfo_ = std::move(messageTransferingInfo);
 }
 
-TFuture<std::vector<EMessageDeliveryState>> TInputBuffer::AddMessages(
-    TGuid connectionId,
-    std::vector<TInputMessageConstPtr> messages,
-    TOnProcessedCallback onProcessed)
-{
-    auto now = TimeProvider_();
-    return BIND(&TInputBuffer::DoAddMessages, MakeStrong(this), connectionId, Passed(std::move(messages)), Passed(std::move(onProcessed)), now)
-        .AsyncVia(SerializedInvoker_)
-        .Run();
-}
-
 std::vector<EMessageDeliveryState> TInputBuffer::DoAddMessages(
     TGuid connectionId,
     std::vector<TInputMessageConstPtr> messages,
-    TOnProcessedCallback onProcessed,
+    const TOnProcessedCallback& onProcessed,
     TInstant now)
 {
     YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(SerializedInvoker_);
@@ -278,7 +284,7 @@ std::vector<EMessageDeliveryState> TInputBuffer::DoAddMessages(
         i64 OfferedBytes = 0;
     };
 
-    THashMap<TStreamId, TAcceptedStreamCounters> acceptedByStream;
+    THashMap<TStreamState*, TAcceptedStreamCounters> acceptedByStream;
 
     MakePrefetcher()
         .Add([] (const TInputMessageConstPtr& message) {
@@ -305,7 +311,7 @@ std::vector<EMessageDeliveryState> TInputBuffer::DoAddMessages(
             }
 
             auto& streamState = GetOrCrash(StreamStates_, message->StreamId);
-            auto& streamConnectionState = streamState.ConnectionStates[connectionId];
+            auto& streamConnectionState = GetOrCreateConnection(&streamState, connectionId);
 
             // Pre-accept check: a stream with room admits one message even if it alone exceeds the limit.
             if (!streamState.LimitUsageState->IsUsageWithinLimits(streamState.Usage)) {
@@ -313,11 +319,13 @@ std::vector<EMessageDeliveryState> TInputBuffer::DoAddMessages(
                 deliveryStates.push_back(EMessageDeliveryState::CongestionDeclined);
                 return;
             }
+
+            streamConnectionState.RecordActivity(now);
             streamConnectionState.Acquire(InflatedByteSize(message->ByteSize));
             streamState.Usage.CumulativeByteIn += message->ByteSize;
             ++streamState.Usage.CumulativeCountIn;
 
-            auto& accepted = acceptedByStream[message->StreamId];
+            auto& accepted = acceptedByStream[&streamState];
             accepted.InflatedBytes += InflatedByteSize(message->ByteSize);
             accepted.MaxAlignmentTimestamp = std::max<i64>(
                 accepted.MaxAlignmentTimestamp,
@@ -333,6 +341,10 @@ std::vector<EMessageDeliveryState> TInputBuffer::DoAddMessages(
                     .Subscribers = {onProcessed},
                     .RegisterTime = now,
                 });
+
+            if (streamState.Messages.empty()) {
+                NonemptyStreams_.push_back(&streamState);
+            }
 
             streamState.Messages.push(TOrderedMessage{
                 .AlignmentTimestamp = message->AlignmentTimestamp,
@@ -352,31 +364,81 @@ std::vector<EMessageDeliveryState> TInputBuffer::DoAddMessages(
 
     YT_VERIFY(deliveryStates.size() == messages.size());
 
-    for (const auto& [streamId, accepted] : acceptedByStream) {
-        auto& streamState = GetOrCrash(StreamStates_, streamId);
-        streamState.OfferedRateEstimator->RecordAccepted(
+    for (const auto& [streamState, accepted] : acceptedByStream) {
+        streamState->HasAcceptedMessages = true;
+        streamState->OfferedRateEstimator->RecordAccepted(
             accepted.InflatedBytes,
             accepted.MaxAlignmentTimestamp);
-        streamState.OfferedMessagesRate.Inc(accepted.OfferedCount, now);
-        streamState.OfferedBytesRate.Inc(accepted.OfferedBytes, now);
+        streamState->OfferedMessagesRate.Inc(accepted.OfferedCount, now);
+        streamState->OfferedBytesRate.Inc(accepted.OfferedBytes, now);
     }
 
     FulfillPendingFetch();
 
-    for (auto& [streamId, streamState] : StreamStates_) {
-        streamState.LimitUsageState->Update(streamState.Usage);
+    for (auto* streamState : NonemptyStreams_) {
+        if (!streamState->HasAcceptedMessages) {
+            streamState->LimitUsageState->RepublishIfPeakReset(streamState->Usage);
+        }
+    }
+
+    for (const auto& [streamState, _] : acceptedByStream) {
+        streamState->HasAcceptedMessages = false;
+        streamState->LimitUsageState->Update(streamState->Usage);
     }
 
     return deliveryStates;
 }
 
-void TInputBuffer::AddConnectionOffer(TGuid connectionId, TConnectionOffer offer)
+TFuture<IInputBuffer::TPushResult> TInputBuffer::PushMessages(
+    TGuid connectionId,
+    TConnectionOffer offer,
+    TMessageBatches batches,
+    TOnProcessedCallback onProcessed)
 {
-    SerializedInvoker_->Invoke(
-        BIND(&TInputBuffer::DoAddConnectionOffer, MakeStrong(this), connectionId, Passed(std::move(offer))));
+    return BIND([
+        this_ = MakeStrong(this),
+        connectionId,
+        offer = std::move(offer),
+        batches = std::move(batches),
+        onProcessed = std::move(onProcessed),
+        now = TimeProvider_()
+    ] () mutable {
+        this_->DoAddConnectionOffer(connectionId, std::move(offer), now);
+
+        TPushResult result;
+        // Keep congestion decisions and rate samples separate and try to fulfill a pending fetch after each record.
+        for (auto& batch : batches) {
+            auto states = this_->DoAddMessages(connectionId, std::move(batch), onProcessed, now);
+            if (result.DeliveryStates.empty()) {
+                result.DeliveryStates = std::move(states);
+            } else {
+                result.DeliveryStates.insert(result.DeliveryStates.end(), states.begin(), states.end());
+            }
+        }
+
+        result.ConnectionLimits = this_->DoGetConnectionLimits(connectionId, now);
+        return result;
+    })
+        .AsyncVia(SerializedInvoker_)
+        .Run();
 }
 
-void TInputBuffer::DoAddConnectionOffer(TGuid connectionId, TConnectionOffer offer)
+TInputBuffer::TConnectionState& TInputBuffer::GetOrCreateConnection(
+    TStreamState* streamState,
+    TGuid connectionId)
+{
+    auto [it, inserted] = streamState->ConnectionStates.try_emplace(connectionId);
+    auto& state = it->second;
+    if (inserted) {
+        auto& streams = ConnectionIndex_[connectionId];
+        state.IndexInConnection = std::ssize(streams);
+        streams.push_back({streamState->StreamIndex, &state});
+    }
+
+    return state;
+}
+
+void TInputBuffer::DoAddConnectionOffer(TGuid connectionId, TConnectionOffer offer, TInstant now)
 {
     YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(SerializedInvoker_);
     for (auto& [streamId, streamOffer] : offer) {
@@ -384,10 +446,15 @@ void TInputBuffer::DoAddConnectionOffer(TGuid connectionId, TConnectionOffer off
         if (streamStateIt == StreamStates_.end()) {
             continue;
         }
+
         auto& streamState = streamStateIt->second;
 
         {
-            auto& connectionState = streamState.ConnectionStates[connectionId];
+            auto& connectionState = GetOrCreateConnection(&streamState, connectionId);
+            if (!streamOffer.empty()) {
+                connectionState.RecordActivity(now);
+            }
+
             connectionState.Offer = std::move(streamOffer);
             connectionState.FreshOffer = true;
             connectionState.UpdateEpoch = streamState.Epoch;
@@ -401,30 +468,28 @@ void TInputBuffer::DoAddConnectionOffer(TGuid connectionId, TConnectionOffer off
         if (offerRoundElapsed ||
             streamState.LimitUsageState->GetLimitBytes() != streamState.LastRecalculatedLimitBytes)
         {
-            RecalculateStreamLimits(streamState, /*collectStaleConnections*/ offerRoundElapsed);
-            streamState.Usage.PendingInflatedBytes = GetPendingSize(streamState);
+            RecalculateStreamLimits(streamState, /*collectStaleConnections*/ offerRoundElapsed, &ConnectionIndex_);
             streamState.LimitUsageState->Update(streamState.Usage);
         }
     }
 }
 
-TFuture<THashMap<TStreamId, i64>> TInputBuffer::GetConnectionLimits(TGuid connectionId)
-{
-    return BIND(&TInputBuffer::DoGetConnectionLimits, MakeStrong(this), connectionId)
-        .AsyncVia(SerializedInvoker_)
-        .Run();
-}
-
-THashMap<TStreamId, i64> TInputBuffer::DoGetConnectionLimits(TGuid connectionId)
+IInputBuffer::TConnectionLimits TInputBuffer::DoGetConnectionLimits(TGuid connectionId, TInstant now)
 {
     YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(SerializedInvoker_);
-    THashMap<TStreamId, i64> result;
-    for (const auto& [streamId, streamState] : StreamStates_) {
-        auto it = streamState.ConnectionStates.find(connectionId);
-        if (it != streamState.ConnectionStates.end() && it->second.InflatedByteLimit > 0) {
-            result[streamId] = it->second.InflatedByteLimit;
+    TConnectionLimits result;
+    if (auto it = ConnectionIndex_.find(connectionId); it != ConnectionIndex_.end()) {
+        result.reserve(it->second.size());
+        for (const auto& [streamIndex, state] : it->second) {
+            if (state->InflatedByteLimit > 0 &&
+                (!InputStreamLimitIdleTimeout_ ||
+                    (state->HasActivity && now - state->LastActivityTime < InputStreamLimitIdleTimeout_)))
+            {
+                result.emplace_back(streamIndex, state->InflatedByteLimit);
+            }
         }
     }
+
     return result;
 }
 
@@ -678,11 +743,15 @@ std::vector<TInputMessageConstPtr> TInputBuffer::ExtractBatch(const THashSet<TSt
     if (!batch.empty()) {
         for (auto* streamState : extractionStreamStates) {
             RecalculateStreamLimits(*streamState, /*collectStaleConnections*/ false);
-            streamState->Usage.PendingInflatedBytes = GetPendingSize(*streamState);
         }
     }
 
+    NonemptyStreams_.clear();
     for (auto& [streamId, streamState] : StreamStates_) {
+        if (!streamState.Messages.empty()) {
+            NonemptyStreams_.push_back(&streamState);
+        }
+
         streamState.LimitUsageState->Update(streamState.Usage);
     }
 
@@ -702,7 +771,10 @@ std::vector<TInputMessageConstPtr> TInputBuffer::ExtractBatch(const THashSet<TSt
     return batch;
 }
 
-void TInputBuffer::RecalculateStreamLimits(TStreamState& streamState, bool collectStaleConnections)
+void TInputBuffer::RecalculateStreamLimits(
+    TStreamState& streamState,
+    bool collectStaleConnections,
+    TConnectionIndex* connectionIndex)
 {
     using THeapElement = std::pair<TConnectionState*, i64>; // (it, currentBucketIndex).
 
@@ -711,41 +783,62 @@ void TInputBuffer::RecalculateStreamLimits(TStreamState& streamState, bool colle
         diagnostics.emplace();
     }
 
-    // The announced backlog plus the accepted history estimate the producer's
-    // rate over its own alignment timestamps — an instant demand signal
-    // independent of both the issued limit (a limit-based measurement can never
-    // see demand above the limit) and the processing clock.
+    constexpr i64 lastEpochStoreCount = 5;
+    std::vector<THeapElement> heapElements;
     {
         TCompactVector<std::pair<i64, i64>, 16> pendingBuckets;
-        for (const auto& [connectionId, connectionState] : streamState.ConnectionStates) {
+        i64 pendingInflatedBytes = 0;
+        for (auto it = streamState.ConnectionStates.begin(); it != streamState.ConnectionStates.end();) {
+            auto& connectionState = it->second;
+
+            // Rate estimation includes expiring offers. Only live connections contribute to usage and grants.
+            i64 connectionBytes = 0;
             for (const auto& [minOrderTimestamp, inflatedByteSize] : connectionState.Offer) {
                 pendingBuckets.emplace_back(minOrderTimestamp.Underlying(), inflatedByteSize);
+                connectionBytes += inflatedByteSize;
             }
+
+            if (collectStaleConnections && connectionState.UpdateEpoch + lastEpochStoreCount < streamState.Epoch) {
+                if (int index = connectionState.IndexInConnection; index >= 0) {
+                    YT_VERIFY(connectionIndex);
+
+                    auto connectionIt = GetIteratorOrCrash(*connectionIndex, it->first);
+                    auto& streams = connectionIt->second;
+
+                    YT_VERIFY(streams[index].State == &connectionState);
+
+                    if (index + 1 != std::ssize(streams)) {
+                        streams[index] = streams.back();
+                        streams[index].State->IndexInConnection = index;
+                    }
+
+                    streams.pop_back();
+                    if (streams.empty()) {
+                        connectionIndex->erase(connectionIt);
+                    }
+                }
+
+                streamState.ConnectionStates.erase(it++);
+                continue;
+            }
+
+            pendingInflatedBytes += connectionBytes;
+            connectionState.InflatedByteLimit = 0;
+            if (!connectionState.Offer.empty()) {
+                heapElements.emplace_back(&connectionState, std::ssize(connectionState.Offer) - 1);
+            }
+
+            ++it;
         }
+
+        streamState.Usage.PendingInflatedBytes = pendingInflatedBytes;
+
         streamState.LimitUsageState->SetOfferedInflatedBytesPerSecond(
             streamState.OfferedRateEstimator->EstimateRate(
                 pendingBuckets,
                 diagnostics ? &diagnostics->OfferedRateEstimate : nullptr));
     }
 
-    constexpr i64 lastEpochStoreCount = 5; // TODO: something better? Configurable?
-
-    // Cleanup.
-    for (auto it = streamState.ConnectionStates.begin(); it != streamState.ConnectionStates.end();) {
-        if (collectStaleConnections && it->second.UpdateEpoch + lastEpochStoreCount < streamState.Epoch) {
-            streamState.ConnectionStates.erase(it++);
-        } else {
-            it->second.InflatedByteLimit = 0;
-            ++it;
-        }
-    }
-
-    std::vector<THeapElement> heapElements;
-    for (auto& connectionState : streamState.ConnectionStates) {
-        if (!connectionState.second.Offer.empty()) {
-            heapElements.emplace_back(THeapElement{&connectionState.second, std::ssize(connectionState.second.Offer) - 1});
-        }
-    }
     ShuffleRange(heapElements);
 
     static const auto comparator = [] (const THeapElement& lhs, const THeapElement& rhs) {
@@ -805,17 +898,6 @@ void TInputBuffer::RecalculateStreamLimits(TStreamState& streamState, bool colle
         streamState.Epoch += 1;
         streamState.RecalculateCounter = std::ssize(streamState.ConnectionStates);
     }
-}
-
-i64 TInputBuffer::GetPendingSize(const TStreamState& streamState)
-{
-    i64 result = 0;
-    for (auto& [connectionId, connectionState] : streamState.ConnectionStates) {
-        for (auto& [systemTimestamp, inflatedByteSize] : connectionState.Offer) {
-            result += inflatedByteSize;
-        }
-    }
-    return result;
 }
 
 const TComputationId& TInputBuffer::GetComputationId()

@@ -73,15 +73,28 @@ public:
         i64 UpdateEpoch{};
         TConnectionStreamOffer Offer;
         bool FreshOffer = false; // First bucket of offer can be accepted even if it is larger than available free space.
+        bool HasActivity = false;
+        int IndexInConnection = -1;
         i64 InflatedByteLimit = 0;
+        TInstant LastActivityTime;
 
+        void RecordActivity(TInstant now);
         void Acquire(i64 inflatedSize);
     };
+
+    struct TConnectionStream
+    {
+        ui32 StreamIndex = 0;
+        TConnectionState* State = nullptr;
+    };
+
+    using TConnectionIndex = THashMap<TGuid, std::vector<TConnectionStream>>;
 
     struct TStreamState
     {
         using TConnectionStates = THashMap<TGuid, TConnectionState>;
 
+        ui32 StreamIndex = 0;
         TConnectionStates ConnectionStates;
         i64 RecalculateCounter = 0;
         i64 Epoch = 0; // How many offer-driven recalculations (~ updates of all connections) were done.
@@ -104,6 +117,7 @@ public:
         NProfiling::TGauge NotPersistedMessageGauge;
 
         TStreamUsage Usage;
+        bool HasAcceptedMessages = false;
 
         NFlow::TStreamLimitUsageStatePtr LimitUsageState;
         NFlow::TOfferedRateEstimatorPtr OfferedRateEstimator = New<NFlow::TOfferedRateEstimator>();
@@ -128,12 +142,11 @@ public:
     void Reconfigure(TDynamicComputationSpecPtr dynamicSpec, bool allInputsDrained) override;
     void UpdateMessageTransferingInfo(TMessageTransferingInfoPtr messageTransferingInfo) override;
 
-    TFuture<std::vector<EMessageDeliveryState>> AddMessages(
+    TFuture<TPushResult> PushMessages(
         TGuid connectionId,
-        std::vector<TInputMessageConstPtr> messages,
+        TConnectionOffer offer,
+        TMessageBatches batches,
         TOnProcessedCallback onProcessed) override;
-    void AddConnectionOffer(TGuid connectionId, TConnectionOffer offer) override;
-    TFuture<THashMap<TStreamId, i64>> GetConnectionLimits(TGuid connectionId) override;
     void MarkPersisted(std::deque<TMessageId> messageIds) override;
     void MarkDeduplicated(std::deque<TMessageId> messageIds) override;
     TFuture<THashMap<TStreamId, TInflightMetricsPtr>> GetInflightMetrics() override;
@@ -145,8 +158,10 @@ public:
     // |collectStaleConnections| must be set only on the offer-driven cadence: connection GC is
     // measured in recalculation epochs, so high-frequency extraction regrants would otherwise
     // erase live connections between their offers.
-    static void RecalculateStreamLimits(TStreamState& streamState, bool collectStaleConnections = true);
-    static i64 GetPendingSize(const TStreamState& streamState);
+    static void RecalculateStreamLimits(
+        TStreamState& streamState,
+        bool collectStaleConnections = true,
+        TConnectionIndex* connectionIndex = nullptr);
 
     double ComputeStreamBias(TStreamId streamId, const TInputMessageConstPtr& frontMessage) const;
 
@@ -164,11 +179,15 @@ private:
 
     absl::flat_hash_map<TMessageId, TMessageState, ::THash<TMessageId>> MessageStatesMap_;
     THashMap<TStreamId, TStreamState> StreamStates_;
+    std::vector<TStreamState*> NonemptyStreams_;
+    // #THashMap rehashes by relinking nodes. Erase the index entry before erasing its node.
+    TConnectionIndex ConnectionIndex_;
     ui64 NextSeqNo_ = 0;
 
     TMessageBatchLimiter BatchLimiter_;
     TDuration BatchDuration_;
     TDuration StaleInputBoostAge_;
+    TDuration InputStreamLimitIdleTimeout_;
     // Fixed once per key evaluation pass: the merge heap re-evaluates the keys.
     TSystemTimestamp StaleBound_;
 
@@ -193,8 +212,8 @@ private:
     TAtomicObject<TPromise<void>> BatchDelayInterrupted_;
 
     const NFlow::TEpochCycleTrackerPtr EpochCycleTracker_;
-    //! Injected clock for status sampling (tests drive it with mock time); the batch-delay
-    //! scheduling stays on the wall clock, which #TDelayedExecutor requires.
+    //! Injected clock for status sampling and connection activity. Batch delays use
+    //! the wall clock required by #TDelayedExecutor.
     const std::function<TInstant()> TimeProvider_;
     // Drain-cycle sampling: a cycle spans consecutive non-empty batch extractions,
     // idle waits included (see the rationale in ExtractBatch).
@@ -209,10 +228,11 @@ private:
     std::vector<EMessageDeliveryState> DoAddMessages(
         TGuid connectionId,
         std::vector<TInputMessageConstPtr> messages,
-        TOnProcessedCallback onProcessed,
+        const TOnProcessedCallback& onProcessed,
         TInstant now);
-    void DoAddConnectionOffer(TGuid connectionId, TConnectionOffer offer);
-    THashMap<TStreamId, i64> DoGetConnectionLimits(TGuid connectionId);
+    TConnectionState& GetOrCreateConnection(TStreamState* streamState, TGuid connectionId);
+    void DoAddConnectionOffer(TGuid connectionId, TConnectionOffer offer, TInstant now);
+    TConnectionLimits DoGetConnectionLimits(TGuid connectionId, TInstant now);
     void DoAcknowledge(
         std::deque<TMessageId> messageIds,
         bool reportProcessed,

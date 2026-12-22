@@ -12,6 +12,8 @@
 
 #include <yt/yt/core/logging/log.h>
 
+#include <library/cpp/yt/memory/shared_range.h>
+
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 
@@ -19,6 +21,12 @@
 #include <vector>
 
 namespace NYT::NFlow {
+
+////////////////////////////////////////////////////////////////////////////////
+
+//! Grants in a PushMessages response identify streams by position in the destination's sorted input set.
+TSharedRange<TStreamId> BuildInputStreamOrder(const THashSet<TStreamId>& streamIds);
+std::optional<ui32> FindInputStreamIndex(TRange<TStreamId> order, const TStreamId& streamId);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -46,6 +54,7 @@ public:
     struct TComputationRouting
     {
         TSortedRoutes UpperKeyToRoute;
+        TSharedRange<TStreamId> InputStreamOrder;
         i64 ExecutingPartitionCount = 0;
     };
 
@@ -67,6 +76,8 @@ public:
     //! The cheap half of routing; pairs with ComputeMessageKey. Null if no key range matches.
     //! Valid while this snapshot is alive.
     const TMessageRoute* FindRouteByKey(const TComputationId& computationId, const TKey& key) const;
+
+    TSharedRange<TStreamId> GetInputStreamOrder(const TComputationId& computationId) const;
 
     //! Number of executing partitions of the computation.
     i64 GetPartitionCount(const TComputationId& computationId) const;

@@ -9,6 +9,7 @@ SRCDIR(
 SRCS(
     buffer_state_manager.cpp
     config.cpp
+    connection_grants.cpp
     controller_connector.cpp
     file_storage.cpp
     input_buffer.cpp

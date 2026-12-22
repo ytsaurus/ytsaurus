@@ -202,7 +202,9 @@ TEST(TJobDirectoryTest, ComputeDiff)
 
     auto flowState = MakeFlowState();
     auto jobA = AddExecutingJob(flowState, "abc", MakeUintKey(0), MakeUintKey(10));
-    jobDirectory->Reconfigure(flowState->ExecutionSpec->Layout, MakePipelineSpec());
+    auto specA = MakePipelineSpec({{"abc", nullptr}});
+    GetOrCrash(specA->Computations, "abc")->InputStreamIds = {"z", "stream"};
+    jobDirectory->Reconfigure(flowState->ExecutionSpec->Layout, specA);
     auto snapshotA = jobDirectory->GetSnapshot();
 
     {
@@ -217,8 +219,13 @@ TEST(TJobDirectoryTest, ComputeDiff)
     flowState->ExecutionSpec->Layout->RemoveJob(jobA, EJobFinishReason::Stopped);
     flowState->CommitMutation();
     auto jobB = AddExecutingJob(flowState, "abc", MakeUintKey(10), MakeUintKey(20));
-    jobDirectory->Reconfigure(flowState->ExecutionSpec->Layout, MakePipelineSpec());
+    auto specB = MakePipelineSpec({{"abc", nullptr}});
+    GetOrCrash(specB->Computations, "abc")->InputStreamIds = {"stream", "a"};
+    jobDirectory->Reconfigure(flowState->ExecutionSpec->Layout, specB);
     auto snapshotB = jobDirectory->GetSnapshot();
+
+    EXPECT_THAT(snapshotA->GetInputStreamOrder("abc").ToVector(), ::testing::ElementsAre(TStreamId("stream"), TStreamId("z")));
+    EXPECT_THAT(snapshotB->GetInputStreamOrder("abc").ToVector(), ::testing::ElementsAre(TStreamId("a"), TStreamId("stream")));
 
     {
         auto diff = ComputeJobDirectoryDiff(snapshotA, snapshotB);

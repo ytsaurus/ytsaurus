@@ -726,7 +726,8 @@ TEST_F(TKeyCountJobTest, EqualSizedInputBatchesHavePositiveByteRate)
         } else {
             ASSERT_EQ(message->ByteSize, firstByteSize);
         }
-        WaitFor(Job_->GetInputBuffer()->AddMessages(connectionId, {std::move(message)}, {})).ThrowOnError();
+        WaitFor(Job_->GetInputBuffer()->PushMessages(connectionId, /*offer*/ {}, {{std::move(message)}}, /*onProcessed*/ {}))
+            .ThrowOnError();
     };
 
     addMessage(1);
@@ -795,10 +796,17 @@ TEST_F(TKeyCountJobTest, InputBufferRunsIndependentlyAndChargesJobCpu)
     const TStreamId streamId("input");
     auto schema = New<NTableClient::TTableSchema>();
     auto connectionId = TGuid::Create();
-    buffer->AddConnectionOffer(connectionId, {{streamId, {{TSystemTimestamp(100), 1'000'000}}}});
-    auto limits = WaitFor(buffer->GetConnectionLimits(connectionId).WithTimeout(TDuration::Seconds(5))).ValueOrThrow();
-    EXPECT_GT(limits.at(streamId), 0);
-    std::vector<TInputMessageConstPtr> messages;
+    auto offer = WaitFor(buffer->PushMessages(
+        connectionId,
+        {{streamId, {{TSystemTimestamp(100), 1'000'000}}}},
+        /*batches*/ {},
+        /*onProcessed*/ {})
+            .WithTimeout(TDuration::Seconds(5)))
+        .ValueOrThrow();
+    EXPECT_THAT(offer.ConnectionLimits, ::testing::ElementsAre(::testing::Pair(0u, ::testing::Gt(0))));
+
+    IInputBuffer::TMessageBatches batches;
+    auto& messages = batches.emplace_back();
     for (int index = 0; index < messageCount; ++index) {
         TMessageBuilder builder(streamId, schema);
         builder.SetMessageId(TMessageId(Format("msg-%v", index)));
@@ -811,9 +819,10 @@ TEST_F(TKeyCountJobTest, InputBufferRunsIndependentlyAndChargesJobCpu)
     auto onProcessed = BIND([processed, threadId = serviceQueue->GetInvoker()->GetThreadId()] (TJobId, std::vector<TMessageId> ids) {
         processed.Set({std::ssize(ids), GetSystemThreadId() == threadId});
     });
-    auto states = WaitFor(buffer->AddMessages(connectionId, std::move(messages), onProcessed)
+    auto result = WaitFor(buffer->PushMessages(connectionId, /*offer*/ {}, std::move(batches), onProcessed)
             .WithTimeout(TDuration::Seconds(5)))
         .ValueOrThrow();
+    const auto& states = result.DeliveryStates;
     EXPECT_EQ(std::count(states.begin(), states.end(), EMessageDeliveryState::Accepted), messageCount);
     auto batch = WaitFor(buffer->GetInputBatch({streamId}).WithTimeout(TDuration::Seconds(5))).ValueOrThrow();
     ASSERT_EQ(std::ssize(batch), messageCount);
