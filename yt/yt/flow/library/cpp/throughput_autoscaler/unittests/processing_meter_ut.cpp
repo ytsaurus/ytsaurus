@@ -86,7 +86,7 @@ TEST(TProcessingMeterTest, SourceContributionsAreSummedWithoutExtrapolation)
     metrics->clear_read_rate_limit();
     metrics->clear_offered_count_per_sec();
     sample = collect();
-    EXPECT_FALSE(GetOrCrash(sample.Streams, second).Offered);
+    EXPECT_EQ(GetOrCrash(sample.Streams, second).Offered, 10);
     EXPECT_EQ(GetOrCrash(sample.Streams, second).Ready, 40);
     EXPECT_EQ(GetOrCrash(sample.Streams, first).Offered, 10);
 
@@ -100,7 +100,7 @@ TEST(TProcessingMeterTest, SourceContributionsAreSummedWithoutExtrapolation)
     EXPECT_EQ(GetOrCrash(sample.Streams, first).ReadRateLimit, 12);
     EXPECT_EQ(GetOrCrash(sample.Streams, first).Processed, 9);
     EXPECT_FALSE(GetOrCrash(sample.Streams, second).ReadRateLimit);
-    EXPECT_FALSE(GetOrCrash(sample.Streams, second).Offered);
+    EXPECT_EQ(GetOrCrash(sample.Streams, second).Offered, 10);
     EXPECT_EQ(GetOrCrash(sample.Streams, second).Ready, 40);
     EXPECT_EQ(GetOrCrash(sample.Streams, first).Offered, 10);
 

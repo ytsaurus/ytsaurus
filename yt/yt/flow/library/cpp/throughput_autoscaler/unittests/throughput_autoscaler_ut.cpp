@@ -1093,6 +1093,40 @@ TEST_F(TThroughputCommittedObservationTest, CompletedPartitionsAreNotMissingMeas
     EXPECT_EQ(telemetry->Processed, 150);
 }
 
+TEST_F(TThroughputCommittedObservationTest, MissingOfferedRatesPreserveKnownDemand)
+{
+    const TStreamId timer("timer");
+    const TStreamId visit("visit");
+    const auto& spec = GetOrCrash(Computations_, ComputationId_).Spec;
+    spec->TimerStreams[timer] = New<TTimerSpec>();
+    spec->KeyVisitorStreams[visit] = New<TKeyVisitorStreamSpec>();
+    for (const auto& job : Jobs_) {
+        auto* streams = job->mutable_traverse()->mutable_streams();
+        GetOrCreateJobStream(streams, timer.Underlying()).mutable_inflight_metrics()->set_ready_count(0);
+        GetOrCreateJobStream(streams, visit.Underlying()).mutable_inflight_metrics()->set_ready_count(0);
+    }
+    auto* streams = Jobs_[0]->mutable_traverse()->mutable_streams();
+    GetOrCreateJobStream(streams, visit.Underlying()).mutable_inflight_metrics()->set_offered_count_per_sec(500);
+    GetOrCreateJobStream(streams, timer.Underlying()).mutable_inflight_metrics()->set_ready_count(900);
+    GetOrCreateJobStream(streams, Input_.Underlying()).mutable_inflight_metrics()->clear_offered_count_per_sec();
+
+    for (int window = 0; window < 2; ++window) {
+        Now_ += TDuration::Minutes(3);
+        Publish(0, 100);
+        Publish(1, 300);
+        Poll();
+    }
+    const auto telemetry = Autoscaler_.FindTelemetry(ComputationId_);
+    EXPECT_EQ(telemetry->SteadyDemand, 510);
+    EXPECT_EQ(telemetry->Demand, 511);
+    ASSERT_TRUE(telemetry->TargetPartitionCount);
+    EXPECT_GT(*telemetry->TargetPartitionCount, 2);
+
+    GetOrCreateJobStream(streams, Input_.Underlying()).mutable_inflight_metrics()->clear_ready_count();
+    Poll();
+    EXPECT_FALSE(Autoscaler_.FindTelemetry(ComputationId_)->Demand);
+}
+
 TEST_F(TThroughputCommittedObservationTest, BatchingAllowanceUsesComputationWideNonemptyMean)
 {
     Autoscaler_ = TThroughputAutoscaler{};
