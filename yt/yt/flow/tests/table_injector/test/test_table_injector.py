@@ -123,11 +123,13 @@ class TestTableInjector(TestTableInjectorBase):
                 new_offset=len(trash_data),
             )
 
+        # A finite source can finish as soon as it sees an empty queue.
+        self.client.insert_rows(self.input_queue_path, data)
+
         with self.start_flow_process_federation(
             node_config=get_yson_config(NODE_CONFIG_PATH),
             pipeline_binary_args={"--config": pipeline_config_path},
         ):
-            self.client.insert_rows(self.input_queue_path, data)
             self.wait_pipeline_state("completed", timeout=180)
 
             expr = f"data from [{self.output_queue_path}] ORDER BY data LIMIT 100"
@@ -665,11 +667,12 @@ class TestTableInjectorWithRemoteQueue(TestTableInjectorBase):
         data = [{"data": f"hello_{str(i) * (i + 1)}"} for i in range(10)]
         pipeline_config_path = self.prepare_pipeline_config(select_limit=len(data))
 
+        self.cluster_name_to_client[self.input_queue_cluster_name].insert_rows(self.input_queue_path, data)
+
         with self.start_flow_process_federation(
             node_config=get_yson_config(NODE_CONFIG_PATH),
             pipeline_binary_args={"--config": pipeline_config_path},
         ):
-            self.cluster_name_to_client[self.input_queue_cluster_name].insert_rows(self.input_queue_path, data)
             self.wait_pipeline_state("completed", timeout=180)
 
             expr = f"data from [{self.output_queue_path}] ORDER BY data LIMIT 100"
