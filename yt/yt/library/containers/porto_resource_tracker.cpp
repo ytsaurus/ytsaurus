@@ -3,10 +3,12 @@
 
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/concurrency/periodic_executor.h>
+#include <yt/yt/core/concurrency/scheduler_api.h>
 
 #include <yt/yt/core/logging/log.h>
 
 #include <yt/yt/core/misc/error.h>
+#include <yt/yt/core/misc/finally.h>
 
 #include <yt/yt/core/net/address.h>
 
@@ -72,11 +74,13 @@ TPortoResourceTracker::TPortoResourceTracker(
     IInstancePtr instance,
     TDuration updatePeriod,
     bool isDeltaTracker,
-    bool isForceUpdate)
+    bool isForceUpdate,
+    TRange<EStatField> statFields)
     : Instance_(std::move(instance))
     , UpdatePeriod_(updatePeriod)
     , IsDeltaTracker_(isDeltaTracker)
     , IsForceUpdate_(isForceUpdate)
+    , StatFields_(statFields.begin(), statFields.end())
 {
     ResourceUsage_.ContainerStats = {
         {EStatField::IOReadByte, 0},
@@ -356,11 +360,61 @@ TInstant TPortoResourceTracker::GetLastUpdateTime() const
     return LastUpdateTime_.load();
 }
 
+void TPortoResourceTracker::Finalize()
+{
+    UpdateResourceUsageStatistics(/*finalize*/ true);
+}
+
+void TPortoResourceTracker::UpdateResourceUsageStatistics(bool finalize) const
+{
+    TPromise<void> promise;
+
+    while (true) {
+        TFuture<void> inFlightFuture;
+        {
+            auto guard = Guard(SpinLock_);
+            if (Finalized_) {
+                return;
+            }
+
+            if (UpdatePromise_) {
+                inFlightFuture = UpdatePromise_.ToFuture();
+            } else if (finalize || IsForceUpdate_ || AreResourceUsageStatisticsExpired()) {
+                promise = NewPromise<void>();
+                UpdatePromise_ = promise;
+                break;
+            } else {
+                return;
+            }
+        }
+
+        WaitFor(inFlightFuture.ToUncancelable())
+            .ThrowOnError();
+
+        if (!finalize) {
+            return;
+        }
+    }
+
+    auto finally = Finally([&] {
+        {
+            auto guard = Guard(SpinLock_);
+            if (finalize) {
+                Finalized_ = true;
+            }
+
+            UpdatePromise_.Reset();
+        }
+
+        promise.Set();
+    });
+
+    DoUpdateResourceUsage();
+}
+
 void TPortoResourceTracker::UpdateResourceUsageStatisticsIfExpired() const
 {
-    if (IsForceUpdate_ || AreResourceUsageStatisticsExpired()) {
-        DoUpdateResourceUsage();
-    }
+    UpdateResourceUsageStatistics(/*finalize*/ false);
 }
 
 TErrorOr<i64> TPortoResourceTracker::CalculateCounterDelta(
@@ -456,7 +510,7 @@ void TPortoResourceTracker::ReCalculateResourceUsage(const TResourceUsage& newRe
     TResourceUsage resourceUsageDelta;
 
     auto recalculateContainer = [&] <class T> (T TResourceUsage::* containerStats, auto deltaCounter) {
-        for (const auto& stat : InstanceStatFields) {
+        for (const auto& stat : StatFields_) {
             typename T::value_type::second_type oldValue;
             typename T::value_type::second_type newValue;
 
@@ -502,7 +556,7 @@ void TPortoResourceTracker::ReCalculateResourceUsage(const TResourceUsage& newRe
 void TPortoResourceTracker::DoUpdateResourceUsage() const
 {
     try {
-        ReCalculateResourceUsage(Instance_->GetResourceUsage());
+        ReCalculateResourceUsage(Instance_->GetResourceUsage(StatFields_));
     } catch (const std::exception& ex) {
         YT_TLOG_ERROR("Couldn't get metrics from Porto")
             .With(ex);

@@ -199,6 +199,8 @@ struct IUserJobEnvironment
 
     virtual TErrorOr<std::optional<TJobEnvironmentNetworkStatistics>> GetNetworkStatistics() const = 0;
 
+    virtual void FinalizeStatistics() = 0;
+
     virtual void CleanProcesses() = 0;
 
     virtual void SetIOThrottle(i64 operations) = 0;

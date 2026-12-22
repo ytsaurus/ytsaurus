@@ -62,7 +62,12 @@ public:
         IInstancePtr instance,
         TDuration updatePeriod,
         bool isDeltaTracker = false,
-        bool isForceUpdate = false);
+        bool isForceUpdate = false,
+        TRange<EStatField> statFields = InstanceStatFields);
+
+    //! Performs a final resource usage update and freezes cached statistics
+    //! so subsequent reads do not query a stopped container.
+    void Finalize();
 
     TCpuStatistics GetCpuStatistics() const;
 
@@ -83,10 +88,13 @@ private:
     const TDuration UpdatePeriod_;
     const bool IsDeltaTracker_;
     const bool IsForceUpdate_;
+    const std::vector<EStatField> StatFields_;
 
     mutable std::atomic<TInstant> LastUpdateTime_;
 
     YT_DECLARE_SPIN_LOCK(TSpinLock, SpinLock_);
+    mutable TPromise<void> UpdatePromise_;
+    mutable bool Finalized_ = false;
     mutable TResourceUsage ResourceUsage_;
     mutable TResourceUsage ResourceUsageDelta_;
 
@@ -122,6 +130,8 @@ private:
         const TErrorOr<std::vector<TResourceUsage::TTaggedStat>>& newValue);
 
     void ReCalculateResourceUsage(const TResourceUsage& newResourceUsage) const;
+
+    void UpdateResourceUsageStatistics(bool finalize) const;
 
     void UpdateResourceUsageStatisticsIfExpired() const;
 
