@@ -67,6 +67,7 @@ target_sources(library-cpp-common PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/checksum.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/companion_state_adapter.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/controller/channel_provider.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/controller/worker_tracker_service_proxy.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/controller_lifecycle.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/computation_controller.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/computation.cpp
@@ -87,6 +88,7 @@ target_sources(library-cpp-common PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/input_context.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/internal_urls.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/job_directory.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/job_status.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/key.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/key_column_names.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/lag.cpp

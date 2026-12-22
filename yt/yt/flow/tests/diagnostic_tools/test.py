@@ -54,8 +54,9 @@ class Test(FlowTestBase):
         for queue in (self.input_queue, self.channel_queue):
             batching_write_rows(ROWS, lambda batch, queue=queue: self.client.insert_rows(queue, batch), 10000)
 
-    def _prepare_pipeline_config(self):
+    def _prepare_pipeline_config(self, progress_mode):
         config = get_yson_config(PIPELINE_CONFIG_PATH)
+        config["spec"]["experimental_progress_mode"] = progress_mode
         computations = config["spec"]["computations"]
         computations["reader"]["source_streams"]["queue"]["parameters"].update(
             {
@@ -128,9 +129,10 @@ class Test(FlowTestBase):
         return all(statuses.get(partition_id, {}).get("current_job_status") for partition_id in partitions)
 
     @pytest.mark.authors(["pechatnov"])
-    def test_tools(self):
+    @pytest.mark.parametrize("progress_mode", ["traverse", "inflight_windows"])
+    def test_tools(self, progress_mode):
         self._prepare_environment()
-        pipeline_config_path = self._prepare_pipeline_config()
+        pipeline_config_path = self._prepare_pipeline_config(progress_mode)
         channel_label = f"yt:primary:{self.channel_queue}"
         with self.start_flow_process_federation(pipeline_binary_args={"--config": pipeline_config_path}):
             # Keep the finite source alive until both tools have observed complete job statuses.
@@ -154,7 +156,13 @@ class Test(FlowTestBase):
             )
 
             with open(job_investigation_output_path, "r") as f:
-                assert throttled_job_id in f.read()
+                jobs = f.read().split("=============== JOBS ===============")[1].splitlines()
+                header = jobs[1]
+                reader = next(line for line in jobs if line.lstrip().startswith(throttled_job_id))
+                # The throttled source still has unread messages.
+                for column in ("not_drained_streams", "message_lag"):
+                    end = header.index(column) + len(column)
+                    assert int(reader[header.index(column) : end]) > 0, reader
 
             draw_pipeline_graph_dot_output_path = os.path.join(self.path_to_flow_logs, "pipeline_graph.dot")
             yatest.common.execute(

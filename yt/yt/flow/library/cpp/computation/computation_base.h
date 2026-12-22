@@ -773,6 +773,11 @@ private:
     static std::vector<TStreamId> GetOutputEventLagStreamIds(const TComputationSpecPtr& spec);
 
     void RefreshSourceHealth();
+    void FillInflightBounds(
+        TInflightPoint::TBoundsMap* result,
+        TSystemTimestamp reportTime,
+        TSystemTimestamp outputSystemWatermark,
+        const THashMap<TStreamId, TInflightStreamTraverseDataPtr>& inflights) const;
     void RecordInflightPoint(
         THashMap<TStreamId, TStreamProgressReportPtr> streamReports,
         TSystemTimestamp reportTime,

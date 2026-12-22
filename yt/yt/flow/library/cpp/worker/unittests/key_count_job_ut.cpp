@@ -13,6 +13,7 @@
 
 #include <yt/yt/flow/library/cpp/common/computation.h>
 #include <yt/yt/flow/library/cpp/common/computation_statistics.h>
+#include <yt/yt/flow/library/cpp/common/job_status.h>
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/message.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
@@ -40,6 +41,8 @@
 
 #include <library/cpp/yt/system/thread_id.h>
 #include <library/cpp/yt/system/thread_name.h>
+
+#include <google/protobuf/arena.h>
 
 #include <util/system/event.h>
 
@@ -383,11 +386,11 @@ protected:
             .ThrowOnError();
     }
 
-    TJobStatusPtr WaitForFinished()
+    TWorkerJobStatusPtr WaitForFinished()
     {
         for (int iteration = 0; iteration < 100; ++iteration) {
             auto status = WaitFor(Job_->GetStatus()).ValueOrThrow();
-            if (status->IsFinished) {
+            if (status->is_finished()) {
                 return status;
             }
             WaitForDuration(TDuration::MilliSeconds(10));
@@ -410,8 +413,8 @@ protected:
                 .Run())
             .ThrowOnError();
         auto status = WaitForFinished();
-        EXPECT_TRUE(status->IsFinished);
-        EXPECT_TRUE(status->Error.FindMatching(TErrorCode(12345)));
+        EXPECT_TRUE(status->is_finished());
+        EXPECT_TRUE(NYT::FromProto<TError>(status->error()).FindMatching(TErrorCode(12345)));
         EXPECT_FALSE(Probe_.Constructed.load());
         auto reconfigureError = WaitFor(reconfigured.ToFuture().WithTimeout(TDuration::Seconds(1)));
         EXPECT_TRUE(reconfigureError.FindMatching(TErrorCode(12345)));
@@ -421,16 +424,23 @@ protected:
     {
         Start(std::move(className));
         auto before = WaitForFinished();
-        ASSERT_TRUE(before->IsFinished);
-        EXPECT_EQ(before->Error.GetCode(), errorCode);
-        ASSERT_TRUE(before->ObservedKeys);
+        ASSERT_TRUE(before->is_finished());
+        EXPECT_EQ(NYT::FromProto<TError>(before->error()).GetCode(), errorCode);
+        ASSERT_TRUE(before->has_observed_keys());
         Job_->Stop();
         for (int iteration = 0; iteration < 3; ++iteration) {
             auto after = WaitFor(Job_->GetStatus()).ValueOrThrow();
-            ASSERT_TRUE(after->ObservedKeys);
-            EXPECT_EQ(after->ObservedKeys->size(), 1200u);
-            EXPECT_EQ(after->ObservedKeys, before->ObservedKeys);
+            ASSERT_TRUE(after->has_observed_keys());
+            EXPECT_EQ(after->observed_keys().entries().size(), 1200u);
+            EXPECT_EQ(GetKeys(after), GetKeys(before));
         }
+    }
+
+    static THashMap<TKey, TInstant> GetKeys(const TWorkerJobStatusPtr& status)
+    {
+        THashMap<TKey, TInstant> keys;
+        FromProto(&keys, status->observed_keys());
+        return keys;
     }
 };
 
@@ -461,7 +471,7 @@ TEST_F(TKeyCountJobTest, DiscardingLastJobReferenceDestroysComputationOnFinalize
             .ThrowOnError();
         auto status = WaitFor(Job_->GetStatus().WithTimeout(timeout))
             .ValueOrThrow();
-        ASSERT_TRUE(status->IsFinished);
+        ASSERT_TRUE(status->is_finished());
         // Flush the Control callback that held a job reference while reading the status.
         WaitFor(BIND([] {
         })
@@ -522,7 +532,7 @@ TEST_F(TKeyCountJobTest, FinishedJobsReleaseCancellationContexts)
         Spec_->ComputationSpec->RequiredResourceIds[resourceId] = New<TResourceDescription>();
         WaitFor(Job_->Start())
             .ThrowOnError();
-        ASSERT_TRUE(WaitForFinished()->IsFinished);
+        ASSERT_TRUE(WaitForFinished()->is_finished());
         EXPECT_TRUE(Job_->GetCancelableContext()->IsCanceled());
         EXPECT_FALSE(resource->GetCancelableContext()->IsCanceled());
         auto weakContext = MakeWeak(Job_->GetCancelableContext());
@@ -569,8 +579,8 @@ TEST_F(TKeyCountJobTest, CancelableContextCanBeCanceledBeforeStart)
     WaitFor(Job_->Start())
         .ThrowOnError();
     auto status = WaitForFinished();
-    EXPECT_TRUE(status->IsFinished);
-    EXPECT_TRUE(status->Error.FindMatching(TErrorCode(12345)));
+    EXPECT_TRUE(status->is_finished());
+    EXPECT_TRUE(NYT::FromProto<TError>(status->error()).FindMatching(TErrorCode(12345)));
     EXPECT_FALSE(Probe_.Constructed.load());
 }
 
@@ -582,9 +592,35 @@ TEST_F(TKeyCountJobTest, CancelableContextStopsRunningJob)
     Job_->GetCancelableContext()->Cancel(TError(TErrorCode(12345), "External owner failed"));
     Job_->GetCancelableContext()->Cancel(TError(TErrorCode(12346), "Later failure"));
     auto status = WaitForFinished();
-    EXPECT_TRUE(status->IsFinished);
-    EXPECT_TRUE(status->Error.FindMatching(TErrorCode(12345)));
-    EXPECT_FALSE(status->Error.FindMatching(TErrorCode(12346)));
+    EXPECT_TRUE(status->is_finished());
+    EXPECT_TRUE(NYT::FromProto<TError>(status->error()).FindMatching(TErrorCode(12345)));
+    EXPECT_FALSE(NYT::FromProto<TError>(status->error()).FindMatching(TErrorCode(12346)));
+}
+
+TEST_F(TKeyCountJobTest, StatusKeepsArenaAliveAfterCancellation)
+{
+    Start(TypeName<TRunningKeySnapshotComputation>());
+    WaitFor(Probe_.Started.ToFuture()).ThrowOnError();
+
+    auto heapStatus = WaitFor(Job_->GetStatus()).ValueOrThrow();
+    EXPECT_EQ(heapStatus->GetArena(), nullptr);
+
+    auto arena = std::make_shared<google::protobuf::Arena>();
+    std::weak_ptr weakArena = arena;
+    // Cancel on the job's control queue before it can start collecting the status.
+    auto status = WaitFor(BIND([&] {
+        auto pending = Job_->GetStatus(std::move(arena));
+        EXPECT_FALSE(pending.IsSet());
+        pending.Cancel(TError("Heartbeat canceled"));
+        return pending;
+    }).AsyncVia(Queue_->GetInvoker())
+            .Run())
+        .ValueOrThrow();
+
+    ASSERT_FALSE(weakArena.expired());
+    EXPECT_EQ(status->GetArena(), weakArena.lock().get());
+    EXPECT_EQ(status->observed_keys().GetArena(), status->GetArena());
+    EXPECT_EQ(GetKeys(status), GetKeys(heapStatus));
 }
 
 TEST_F(TKeyCountJobTest, EveryRunningStatusReportsKeys)
@@ -592,17 +628,17 @@ TEST_F(TKeyCountJobTest, EveryRunningStatusReportsKeys)
     Start(TypeName<TRunningKeySnapshotComputation>());
     WaitFor(Probe_.Started.ToFuture()).ThrowOnError();
     auto first = WaitFor(Job_->GetStatus()).ValueOrThrow();
-    ASSERT_TRUE(first->ObservedKeys);
-    EXPECT_EQ(first->ObservedKeys->size(), 1200u);
+    ASSERT_TRUE(first->has_observed_keys());
+    EXPECT_EQ(first->observed_keys().entries().size(), 1200u);
     for (int iteration = 0; iteration < 3; ++iteration) {
         auto status = WaitFor(Job_->GetStatus()).ValueOrThrow();
-        EXPECT_FALSE(status->IsFinished);
-        EXPECT_EQ(status->ObservedKeys, first->ObservedKeys);
+        EXPECT_FALSE(status->is_finished());
+        EXPECT_EQ(GetKeys(status), GetKeys(first));
     }
     Probe_.Finish.Set();
     auto finished = WaitForFinished();
-    ASSERT_TRUE(finished->IsFinished);
-    EXPECT_EQ(finished->ObservedKeys, first->ObservedKeys);
+    ASSERT_TRUE(finished->is_finished());
+    EXPECT_EQ(GetKeys(finished), GetKeys(first));
 }
 
 class TInputBatchJobTest
@@ -735,8 +771,8 @@ TEST_F(TKeyCountJobTest, EqualSizedInputBatchesHavePositiveByteRate)
     bool firstBatchRegistered = false;
     for (int iteration = 0; iteration < 100; ++iteration) {
         auto status = WaitFor(Job_->GetStatus()).ValueOrThrow();
-        ASSERT_TRUE(status->Error.IsOK()) << ToString(status->Error);
-        if (status->InputMetrics && status->InputMetrics->Streams.contains(streamId)) {
+        ASSERT_TRUE(NYT::FromProto<TError>(status->error()).IsOK()) << ToString(NYT::FromProto<TError>(status->error()));
+        if (status->input_metrics().streams().contains(std::string(streamId.Underlying()))) {
             firstBatchRegistered = true;
             break;
         }
@@ -749,8 +785,11 @@ TEST_F(TKeyCountJobTest, EqualSizedInputBatchesHavePositiveByteRate)
     TNodeInputMetricsPtr metrics;
     for (int iteration = 0; iteration < 100; ++iteration) {
         auto status = WaitFor(Job_->GetStatus()).ValueOrThrow();
-        ASSERT_TRUE(status->Error.IsOK()) << ToString(status->Error);
-        metrics = status->InputMetrics;
+        ASSERT_TRUE(NYT::FromProto<TError>(status->error()).IsOK()) << ToString(NYT::FromProto<TError>(status->error()));
+        if (status->has_input_metrics()) {
+            metrics = New<TNodeInputMetrics>();
+            FromProto(metrics.Get(), status->input_metrics());
+        }
         if (metrics && metrics->Global.BytesPerSecond > 0) {
             break;
         }
@@ -847,8 +886,8 @@ TEST_F(TKeyCountJobTest, DisabledComputationOmitsKeys)
 {
     Start(TypeName<TSuccessfulKeySnapshotComputation>(), /*enable*/ false);
     auto finished = WaitForFinished();
-    ASSERT_TRUE(finished->IsFinished);
-    EXPECT_FALSE(finished->ObservedKeys);
+    ASSERT_TRUE(finished->is_finished());
+    EXPECT_FALSE(finished->has_observed_keys());
 }
 
 ////////////////////////////////////////////////////////////////////////////////
