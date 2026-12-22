@@ -110,6 +110,11 @@ TTypeErasedRow GetTypeErasedRow(const TRowModification& modification)
         });
 }
 
+bool IsVersionedRow(bool isVersionedWrite, const TTableMountInfoPtr& tableInfo)
+{
+    return isVersionedWrite && tableInfo->IsSorted();
+}
+
 TLockMask GetLocks(const TRowModification& modification)
 {
     return Visit(modification,
@@ -975,7 +980,7 @@ private:
                 auto& modificationData = ModificationsData_[modificationIndex];
 
                 auto isVersionedWrite = std::holds_alternative<NRowModifications::TVersionedWriteRow>(modification);
-                if (tableInfo->IsSorted() && isVersionedWrite) {
+                if (IsVersionedRow(isVersionedWrite, tableInfo)) {
                     auto capturedRow = rowBuffer->CaptureAndPermuteRow(
                         TVersionedRow(GetTypeErasedRow(modification)),
                         *primarySchema,
@@ -996,9 +1001,9 @@ private:
                 }
 
                 if (tableInfo->IsUsingHunkStorage()) {
-                    auto rowPayloads = ExtractHunks(
-                        TUnversionedRow(modificationData.CapturedRow),
-                        modificationSchema);
+                    auto rowPayloads = IsVersionedRow(isVersionedWrite, tableInfo)
+                        ? ExtractHunks(TVersionedRow(modificationData.CapturedRow), modificationSchema)
+                        : ExtractHunks(TUnversionedRow(modificationData.CapturedRow), modificationSchema);
                     modificationData.HunkCount = std::ssize(rowPayloads);
                     HunkPayloads_.insert(
                         HunkPayloads_.end(),
@@ -1181,7 +1186,7 @@ private:
                     if (modificationData.HunkCount != 0) {
                         PrepareHunks(
                             transaction.Get(),
-                            modificationData.CapturedRow,
+                            capturedRow,
                             modificationSchema,
                             modificationData.HunkCount,
                             session,
@@ -1234,13 +1239,23 @@ private:
                         TableSession_,
                         Options_.ReplicationStreamId);
                     if (modificationData.HunkCount != 0) {
-                        PrepareHunks(
-                            transaction.Get(),
-                            modificationData.CapturedRow,
-                            modificationSchema,
-                            modificationData.HunkCount,
-                            session,
-                            &currentHunkDescriptorIndex);
+                        if (tableInfo->IsSorted()) {
+                            PrepareHunks(
+                                transaction.Get(),
+                                TMutableVersionedRow(modificationData.CapturedRow),
+                                modificationSchema,
+                                modificationData.HunkCount,
+                                session,
+                                &currentHunkDescriptorIndex);
+                        } else {
+                            PrepareHunks(
+                                transaction.Get(),
+                                TMutableUnversionedRow(modificationData.CapturedRow),
+                                modificationSchema,
+                                modificationData.HunkCount,
+                                session,
+                                &currentHunkDescriptorIndex);
+                        }
                     }
 
                     session->SubmitVersionedRow(modificationData.CapturedRow);
@@ -1273,9 +1288,10 @@ private:
         std::vector<TRef> HunkPayloads_;
         std::vector<THunkDescriptor> HunkDescriptors_;
 
+        template <class TRow>
         void PrepareHunks(
             TTransaction* transaction,
-            TTypeErasedRow capturedRow,
+            TRow capturedRow,
             const TTableSchemaPtr& schema,
             int hunkCount,
             const ITabletCommitSessionPtr& session,
@@ -1310,7 +1326,7 @@ private:
             }
 
             ReplaceHunks(
-                TMutableUnversionedRow(capturedRow),
+                capturedRow,
                 schema,
                 descriptors,
                 HunkMemoryPool_);
