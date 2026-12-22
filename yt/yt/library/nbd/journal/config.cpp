@@ -129,9 +129,13 @@ void TJournalBlockFlusherConfig::Register(TRegistrar registrar)
     registrar.Parameter("dirty_block_pool_capacity", &TThis::DirtyBlockPoolCapacity)
         .Default(128_MB)
         .GreaterThan(0);
+    registrar.Parameter("max_in_flight_bytes", &TThis::MaxInFlightBytes)
+        .Default(256_MB)
+        .GreaterThanOrEqual(MaxNbdBlockSize);
     registrar.Parameter("dirty_fraction_threshold", &TThis::DirtyFractionThreshold)
         .Default(0.5)
-        .InRange(0.0, 1.0);
+        .GreaterThanOrEqual(0.0)
+        .LessThan(1.0);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -210,7 +214,8 @@ void TJournalBlockDeviceDynamicConfig::Register(TRegistrar registrar)
         .GreaterThan(0);
     registrar.Parameter("dirty_fraction_threshold", &TThis::DirtyFractionThreshold)
         .Default()
-        .InRange(0.0, 1.0);
+        .GreaterThanOrEqual(0.0)
+        .LessThan(1.0);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
