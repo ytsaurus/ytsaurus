@@ -78,6 +78,10 @@ class TBaseOperationElement
 {
 public:
     bool IsGangLike() const override;
+
+    TInstant GetOperationStartTime() const override;
+
+    std::optional<std::vector<TDiscreteDemandStep>> GetDiscreteDemandSteps() const override;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

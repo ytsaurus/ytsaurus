@@ -2,6 +2,7 @@
 
 #include "public.h"
 
+#include "discrete_demand.h"
 #include "job_resources.h"
 #include "resource_vector.h"
 #include "resource_volume.h"
@@ -11,12 +12,14 @@
 #include <yt/yt/core/profiling/timing.h>
 
 #include <library/cpp/yt/containers/enum_indexed_array.h>
+#include <library/cpp/yt/misc/property.h>
 
 namespace NYT::NVectorHdrf {
 
 ////////////////////////////////////////////////////////////////////////////////
 
 class TFairShareUpdateExecutor;
+class TDiscreteFairShareUpdateExecutor;
 struct TFairShareUpdateContext;
 
 class TElement;
@@ -33,6 +36,8 @@ struct TDetailedFairShare
     TResourceVector IntegralGuarantee = {};
     TResourceVector WeightProportional = {};
     TResourceVector Total = {};
+    //! Present only when redistribution contributed a nonzero share.
+    std::optional<TResourceVector> Redistributed = {};
 };
 
 void FormatValue(TStringBuilderBase* builder, const TDetailedFairShare& detailedFairShare, TStringBuf /*spec*/);
@@ -63,6 +68,8 @@ struct TSchedulableAttributes
 
     TDetailedFairShare FairShare;
     TDetailedFairShare PromisedGuaranteeFairShare;
+    //! Regular result before rounding; populated only when discrete mode is enabled.
+    TResourceVector ContinuousFairShare;
     TResourceVector UsageShare;
     TResourceVector DemandShare;
     TResourceVector LimitsShare;
@@ -94,6 +101,9 @@ struct TSchedulableAttributes
     const TDetailedFairShare& GetFairShare(EFairShareType type = EFairShareType::Regular) const;
     TDetailedFairShare& GetFairShare(EFairShareType type = EFairShareType::Regular);
     void SetDetailedFairShare(const TResourceVector& fairShare, EFairShareType type = EFairShareType::Regular);
+    void SetDiscreteDetailedFairShare(
+        TResourceVector baseFairShare,
+        TResourceVector totalFairShare);
 
 private:
     TDetailedFairShare TSchedulableAttributes::* GetFairShareField(EFairShareType type) const;
@@ -131,6 +141,7 @@ public:
 
     virtual bool IsRoot() const;
     virtual bool IsOperation() const;
+    TCompositeElement* AsCompositeElement();
     TPool* AsPool();
     TOperationElement* AsOperation();
 
@@ -139,8 +150,9 @@ public:
     virtual const NLogging::TLogger& GetLogger() const = 0;
     virtual bool AreDetailedLogsEnabled() const = 0;
 
-    // It is public for testing purposes.
+    // These methods are public for testing purposes.
     void ResetFairShareFunctions();
+    virtual void ResetDiscreteDemand();
 
     // Used for diagnostics.
     std::optional<TFairShareFunctionsStatistics> GetFairShareFunctionsStatistics() const;
@@ -154,6 +166,18 @@ private:
     std::optional<TVectorPiecewiseLinearFunction> FairShareByFitFactor_;
     std::optional<TVectorPiecewiseLinearFunction> FairShareBySuggestion_;
     std::optional<TScalarPiecewiseLinearFunction> MaxFitFactorBySuggestion_;
+
+    // Includes the rounded fair share and locally redistributed steps
+    // up to the pool's guarantees. Any excess and all steps funded
+    // by ancestors count as Redistributed.
+    TResourceVector LocallyDistributedFairShare_;
+    TResourceVector CurrentDiscreteFairShare_;
+    TResourceVector DiscreteRemainder_;
+    TResourceVector MinDiscreteStepShare_ = TResourceVector::Infinity();
+    TResourceVector MaxDiscreteStepShare_;
+
+    TOperationElement* BestDiscreteCandidate_ = nullptr;
+    std::optional<int> DiscreteHeapIndex_;
 
     virtual void PrepareFairShareFunctions(TFairShareUpdateContext* context);
     virtual void PrepareFairShareByFitFactor(TFairShareUpdateContext* context) = 0;
@@ -189,6 +213,7 @@ private:
     friend class TRootElement;
     friend class TOperationElement;
     friend class TFairShareUpdateExecutor;
+    friend class TDiscreteFairShareUpdateExecutor;
 };
 
 DECLARE_REFCOUNTED_CLASS(TElement)
@@ -224,11 +249,15 @@ public:
     virtual bool IsPriorityStrongGuaranteeAdjustmentEnabled() const = 0;
     virtual bool IsPriorityStrongGuaranteeAdjustmentDonorshipEnabled() const = 0;
 
+    void ResetDiscreteDemand() override;
+
 private:
     using TChildSuggestions = std::vector<double>;
     using TChildSuggestionShares = std::vector<TResourceVector>;
 
     std::vector<TElement*> SortedChildren_;
+
+    std::vector<TElement*> DiscreteCandidateHeap_;
 
     std::optional<std::vector<TVectorPiecewiseLinearFunction>> ChildFairSharesByFitFactor_;
 
@@ -290,6 +319,7 @@ private:
     friend class TPool;
     friend class TRootElement;
     friend class TFairShareUpdateExecutor;
+    friend class TDiscreteFairShareUpdateExecutor;
     friend class TFairShareUpdateTest;
 };
 
@@ -352,14 +382,32 @@ class TOperationElement
     : public virtual TElement
 {
 public:
+    //! Normalized #GetDiscreteDemandSteps(), greedily limited to the operation's effective limits.
+    //! Counts track units remaining after discrete allocation.
+    //! Only available after fair share update.
+    DEFINE_BYREF_RO_PROPERTY(std::optional<TDiscreteDemand>, DiscreteDemand);
+
+public:
     bool IsOperation() const override;
+    void ResetDiscreteDemand() override;
 
     virtual TResourceVector GetBestAllocationShare() const = 0;
+
+    // TODO(yaishenka): Switch to GetStartTime() and remove the YT scheduler wrapper.
+    // Update NDistBuild::NScheduler::NEmulator::TBuild::GetStartTime() to return TInstant by value and add override.
+    virtual TInstant GetOperationStartTime() const = 0;
 
     // TODO(eshcherbin): Choose better name.
     virtual bool IsGangLike() const = 0;
 
+    //! Returns std::nullopt if the operation does not use discrete allocation.
+    //! Otherwise, the sum of Resources * Count over all steps with positive Count
+    //! must equal #GetResourceDemand().
+    virtual std::optional<std::vector<TDiscreteDemandStep>> GetDiscreteDemandSteps() const = 0;
+
 private:
+    void UpdateCumulativeAttributes(TFairShareUpdateContext* context) override;
+
     void PrepareFairShareByFitFactor(TFairShareUpdateContext* context) override;
 
     void ComputeAndSetFairShare(double suggestion, EFairShareType fairShareType, TFairShareUpdateContext* context) override;
@@ -372,6 +420,7 @@ private:
     void ComputeStrongGuaranteeShareByTier(const TFairShareUpdateContext* context) override;
 
     friend class TFairShareUpdateExecutor;
+    friend class TDiscreteFairShareUpdateExecutor;
 };
 
 DECLARE_REFCOUNTED_CLASS(TOperationElement)
@@ -387,6 +436,7 @@ struct TFairShareUpdateOptions
     TDuration IntegralSmoothPeriod;
 
     bool EnableStepFunctionForGangOperations = false;
+    bool EnableDiscreteFairShareRedistribution = false;
     bool EnableFifoChildrenReorderingForGuaranteeUtilization = false;
     bool EnableImprovedFairShareByFitFactorComputation = false;
     bool EnableImprovedFairShareByFitFactorComputationDistributionGap = false;
@@ -428,6 +478,7 @@ struct TFairShareUpdateContext
     NProfiling::TCpuDuration ComposeTotalTime = {};
     NProfiling::TCpuDuration CompressFunctionTotalTime = {};
     NProfiling::TCpuDuration ComputeAndSetFairShareTotalTime = {};
+    NProfiling::TCpuDuration DiscreteFairShareTotalTime = {};
 
     std::vector<TPool*> RelaxedPools;
     std::vector<TPool*> BurstPools;

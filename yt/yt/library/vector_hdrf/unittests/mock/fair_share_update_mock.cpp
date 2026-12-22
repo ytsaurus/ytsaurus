@@ -292,6 +292,26 @@ void TOperationElementMock::SetGangFlag(bool value)
     IsGang_ = value;
 }
 
+TInstant TOperationElementMock::GetOperationStartTime() const
+{
+    return StartTime_;
+}
+
+void TOperationElementMock::SetStartTime(const TInstant startTime)
+{
+    StartTime_ = startTime;
+}
+
+std::optional<std::vector<TDiscreteDemandStep>> TOperationElementMock::GetDiscreteDemandSteps() const
+{
+    return DiscreteDemandSteps_;
+}
+
+void TOperationElementMock::SetDiscreteDemandSteps(std::optional<std::vector<TDiscreteDemandStep>> steps)
+{
+    DiscreteDemandSteps_ = std::move(steps);
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 TRootElementMock::TRootElementMock()
@@ -309,6 +329,16 @@ void ResetFairShareFunctionsRecursively(TCompositeElementMock* compositeElement)
             ResetFairShareFunctionsRecursively(childPool);
         } else {
             child->ResetFairShareFunctions();
+        }
+    }
+}
+
+void ResetDiscreteDemandRecursively(TElement* element)
+{
+    element->ResetDiscreteDemand();
+    if (auto* composite = element->AsCompositeElement()) {
+        for (int childIndex = 0; childIndex < composite->GetChildCount(); ++childIndex) {
+            ResetDiscreteDemandRecursively(composite->GetChild(childIndex));
         }
     }
 }
