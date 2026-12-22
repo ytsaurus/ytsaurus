@@ -645,19 +645,34 @@ private:
                 .With("Length", length)
                 .With("Flags", flags);
 
+            auto tagSet = TNbdProfilerCounters::MakeTagSet(Device_->GetProfileSensorTag());
             TEventTimerGuard readTimeGuard(
                 TNbdProfilerCounters::Get()->GetTimer(
-                    TNbdProfilerCounters::MakeTagSet(Device_->GetProfileSensorTag()),
+                    tagSet,
                     "/device/read_time"));
 
             TNbdProfilerCounters::Get()->GetCounter(
-                TNbdProfilerCounters::MakeTagSet(Device_->GetProfileSensorTag()),
+                tagSet,
                 "/device/read_count")
                 .Increment(1);
 
             Device_->Read(offset, length, {.Cookie = cookie})
                 .Subscribe(
-                    BIND([=, readTimeGuard = std::move(readTimeGuard), this, this_ = MakeStrong(this)] (const TErrorOr<TReadResponse>& result) mutable {
+                    BIND([
+                        weakThis = MakeWeak(this),
+                        weakDevice = MakeWeak(Device_),
+                        Logger = Logger,
+                        tagSet = std::move(tagSet),
+                        readTimeGuard = std::move(readTimeGuard),
+                        cookie,
+                        length
+                    ] (const TErrorOr<TReadResponse>& result) mutable {
+                        auto this_ = weakThis.Lock();
+                        auto device = weakDevice.Lock();
+                        if (!device) {
+                            return;
+                        }
+
                         auto duration = readTimeGuard.GetElapsedTime();
                         {
                             // Destroy readTimeGuard to finalize read time.
@@ -671,17 +686,19 @@ private:
                                 .With(result);
 
                             TNbdProfilerCounters::Get()->GetCounter(
-                                TNbdProfilerCounters::MakeTagSet(Device_->GetProfileSensorTag()),
+                                tagSet,
                                 "/device/read_errors")
                                 .Increment(1);
 
-                            WriteServerResponse(EServerError::NBD_EIO, cookie);
-                            Device_->SetError(result);
+                            if (this_) {
+                                this_->WriteServerResponse(EServerError::NBD_EIO, cookie);
+                            }
+                            device->SetError(result);
                             return;
                         }
 
                         TNbdProfilerCounters::Get()->GetCounter(
-                            TNbdProfilerCounters::MakeTagSet(Device_->GetProfileSensorTag()),
+                            tagSet,
                             "/device/read_bytes")
                             .Increment(length);
 
@@ -694,10 +711,12 @@ private:
 
                         const auto& payload = response.Data;
                         YT_VERIFY(payload.size() == length);
-                        WriteServerResponse(EServerError::NBD_OK, cookie, payload);
+                        if (this_) {
+                            this_->WriteServerResponse(EServerError::NBD_OK, cookie, payload);
+                        }
 
                         if (response.ShouldStopUsingDevice) {
-                            Device_->SetError(TError("Stop using device"));
+                            device->SetError(TError("Stop using device"));
                         }
                     }));
         }
@@ -774,19 +793,34 @@ private:
                 options.Flush = true;
             }
 
+            auto tagSet = TNbdProfilerCounters::MakeTagSet(Device_->GetProfileSensorTag());
             TEventTimerGuard writeTimeGuard(
                 TNbdProfilerCounters::Get()->GetTimer(
-                    TNbdProfilerCounters::MakeTagSet(Device_->GetProfileSensorTag()),
+                    tagSet,
                     "/device/write_time"));
 
             TNbdProfilerCounters::Get()->GetCounter(
-                TNbdProfilerCounters::MakeTagSet(Device_->GetProfileSensorTag()),
+                tagSet,
                 "/device/write_count")
                 .Increment(1);
 
             Device_->Write(offset, payload, options)
                 .Subscribe(
-                    BIND([=, writeTimeGuard = std::move(writeTimeGuard), this, this_ = MakeStrong(this)] (const TErrorOr<TWriteResponse>& result) mutable {
+                    BIND([
+                        weakThis = MakeWeak(this),
+                        weakDevice = MakeWeak(Device_),
+                        Logger = Logger,
+                        tagSet = std::move(tagSet),
+                        writeTimeGuard = std::move(writeTimeGuard),
+                        cookie,
+                        length
+                    ] (const TErrorOr<TWriteResponse>& result) mutable {
+                        auto this_ = weakThis.Lock();
+                        auto device = weakDevice.Lock();
+                        if (!device) {
+                            return;
+                        }
+
                         auto duration = writeTimeGuard.GetElapsedTime();
                         {
                             // Destroy writeTimeGuard to finalize write time.
@@ -800,17 +834,19 @@ private:
                                 .With(result);
 
                             TNbdProfilerCounters::Get()->GetCounter(
-                                TNbdProfilerCounters::MakeTagSet(Device_->GetProfileSensorTag()),
+                                tagSet,
                                 "/device/write_errors")
                                 .Increment(1);
 
-                            WriteServerResponse(EServerError::NBD_EIO, cookie);
-                            Device_->SetError(result);
+                            if (this_) {
+                                this_->WriteServerResponse(EServerError::NBD_EIO, cookie);
+                            }
+                            device->SetError(result);
                             return;
                         }
 
                         TNbdProfilerCounters::Get()->GetCounter(
-                            TNbdProfilerCounters::MakeTagSet(Device_->GetProfileSensorTag()),
+                            tagSet,
                             "/device/write_bytes")
                             .Increment(length);
 
@@ -821,10 +857,12 @@ private:
                             .With("ShouldStopUsingDevice", response.ShouldStopUsingDevice)
                             .With("Duration", duration);
 
-                        WriteServerResponse(EServerError::NBD_OK, cookie);
+                        if (this_) {
+                            this_->WriteServerResponse(EServerError::NBD_OK, cookie);
+                        }
 
                         if (response.ShouldStopUsingDevice) {
-                            Device_->SetError(TError("Stop using device"));
+                            device->SetError(TError("Stop using device"));
                         }
                     }));
         }
@@ -1047,7 +1085,7 @@ private:
 
         TSharedRef ReadBuffer(size_t size)
         {
-            auto buffer = TSharedMutableRef::Allocate<TNbdNetworkBufferTag>(size);
+            auto buffer = TSharedMutableRef::Allocate<TNbdNetworkBufferTag>(size, {.InitializeStorage = false});
             for (size_t offset = 0; offset < size; ) {
                 auto readSize = WaitFor(Connection_->Read(buffer.Slice(offset, size)))
                     .ValueOrThrow();

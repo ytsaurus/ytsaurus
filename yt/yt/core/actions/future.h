@@ -204,6 +204,9 @@ public:
     //! Checks if the value is set.
     bool IsSet() const;
 
+    //! Checks if the future completed successfully.
+    bool IsSetOK() const;
+
     //! Gets the value, blocking until it's set.
     /*!
      *  \note Consider using NConcurrency::WaitFor(future) instead to avoid blocking and potential deadlocks when using fibers.
@@ -524,6 +527,9 @@ public:
 
     //! Checks if the value is set.
     bool IsSet() const;
+
+    //! Checks if the promise was fulfilled successfully.
+    bool IsSetOK() const;
 
     //! Sets the value.
     /*!

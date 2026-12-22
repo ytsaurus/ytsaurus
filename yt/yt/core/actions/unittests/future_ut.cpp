@@ -36,6 +36,29 @@ struct TNonAssignable
     const int Value = 0;
 };
 
+TEST_F(TFutureTest, IsSetOK)
+{
+    auto promise = NewPromise<int>();
+    auto future = promise.ToFuture();
+    auto voidFuture = future.AsVoid();
+    EXPECT_FALSE(promise.IsSetOK());
+    EXPECT_FALSE(future.IsSetOK());
+    EXPECT_FALSE(voidFuture.IsSetOK());
+
+    promise.Set(42);
+    EXPECT_TRUE(promise.IsSetOK());
+    EXPECT_TRUE(future.IsSetOK());
+    EXPECT_TRUE(voidFuture.IsSetOK());
+    EXPECT_EQ(42, future.GetOrCrash().Value());
+
+    auto failedPromise = NewPromise<int>();
+    auto failed = failedPromise.ToFuture();
+    failedPromise.Set(TError("oops"));
+    EXPECT_FALSE(failedPromise.IsSetOK());
+    EXPECT_FALSE(failed.IsSetOK());
+    EXPECT_FALSE(failed.AsVoid().IsSetOK());
+}
+
 TEST_F(TFutureTest, UniqueVoidOK)
 {
     auto promise = NewPromise<void>();
@@ -1914,6 +1937,7 @@ TEST_F(TFutureTest, AbandonIsSet)
     auto future = promise.ToFuture();
     promise.Reset();
     EXPECT_TRUE(future.IsSet());
+    EXPECT_FALSE(future.IsSetOK());
 }
 
 TEST_F(TFutureTest, AbandonTryGet)
