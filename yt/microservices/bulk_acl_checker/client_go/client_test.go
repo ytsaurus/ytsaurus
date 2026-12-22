@@ -53,9 +53,9 @@ func TestGetUserACLTree(t *testing.T) {
 			name:            "YT error",
 			permission:      "",
 			status:          http.StatusBadRequest,
-			body:            `{"code":901,"message":"The caller has no use permission on the get_acl_tree access control object"}`,
+			body:            `{"code":901,"message":"The caller has no use permission on the user_acl_tree_any access control object"}`,
 			expectedQuery:   url.Values{"path": {`//home/a\/b`}, "username": {"alice"}},
-			errorContains:   "has no use permission on the get_acl_tree access control object",
+			errorContains:   "has no use permission on the user_acl_tree_any access control object",
 			expectedErrCode: yterrors.CodeAuthorizationError,
 		},
 		{
