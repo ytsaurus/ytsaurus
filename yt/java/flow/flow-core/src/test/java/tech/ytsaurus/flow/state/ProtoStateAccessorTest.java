@@ -61,6 +61,20 @@ class ProtoStateAccessorTest {
     }
 
     @Test
+    void advanceTimestampComparesUnsignedSeconds() {
+        var binding = new StateTimestamp("time", 1, TTestMessage.TIME_FIELD_NUMBER, false);
+        var holder = new StatesHolder(STATE_NAME, KEY_SCHEMA, null, StateFormat.PROTO, PROTO_TYPE, binding);
+        holder.load(key().getRow(), state(message(7)));
+        var state = accessor(holder);
+
+        state.advanceTimestamp(1);
+        assertTrue(holder.collectModifiedStates().isEmpty());
+        state.advanceTimestamp(Long.MIN_VALUE);
+        state.advanceTimestamp(Long.MAX_VALUE);
+        assertEquals(message(7).toBuilder().setTime(Long.MIN_VALUE).build(), state.get());
+    }
+
+    @Test
     void timestampUsesTheMappedFieldAndPreservesOtherFields() {
         var binding = new StateTimestamp("updated_at", 1_000_000, TTestMessage.TIME_FIELD_NUMBER, false);
         var holder = new StatesHolder(STATE_NAME, KEY_SCHEMA, null, StateFormat.PROTO, PROTO_TYPE, binding);

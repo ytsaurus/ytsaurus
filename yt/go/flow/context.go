@@ -778,6 +778,18 @@ func (a ExternalStateAccessor) SetTimestamp(seconds uint64) error {
 	return a.Set(row)
 }
 
+// AdvanceTimestamp writes Unix seconds only if they exceed the current timestamp.
+func (a ExternalStateAccessor) AdvanceTimestamp(seconds uint64) error {
+	current, err := a.GetTimestamp()
+	if err != nil {
+		return err
+	}
+	if seconds > current {
+		return a.SetTimestamp(seconds)
+	}
+	return nil
+}
+
 // Or returns the row stored for the key, or fallback if it has none.
 func (a ExternalStateAccessor) Or(fallback Payload) Payload {
 	if row, ok := a.Get(); ok {

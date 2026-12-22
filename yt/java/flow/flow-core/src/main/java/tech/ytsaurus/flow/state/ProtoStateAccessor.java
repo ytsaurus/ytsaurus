@@ -18,7 +18,7 @@ import tech.ytsaurus.flow.row.codec.ByteStringCodec;
  *
  * @param <T> protobuf message type of the state
  */
-public class ProtoStateAccessor<T extends Message> implements StateAccessor<T> {
+public class ProtoStateAccessor<T extends Message> extends TimestampedStateAccessor<T> {
     private final StatesHolder statesHolder;
     private final Payload key;
     private final Class<T> stateClass;
@@ -123,6 +123,7 @@ public class ProtoStateAccessor<T extends Message> implements StateAccessor<T> {
     /**
      * Reads the configured timestamp in Unix seconds, or zero for an absent value.
      */
+    @Override
     public long getTimestamp() {
         return statesHolder.requireTimestamp().read(getOrDefault());
     }
@@ -130,6 +131,7 @@ public class ProtoStateAccessor<T extends Message> implements StateAccessor<T> {
     /**
      * Writes Unix seconds to the configured field. Zero clears only that field.
      */
+    @Override
     public void setTimestamp(long seconds) {
         set(stateClass.cast(statesHolder.requireTimestamp().write(getOrDefault(), seconds)));
     }

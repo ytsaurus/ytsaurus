@@ -49,11 +49,14 @@ class ExternalStateAccessorTest {
         var holder = new StatesHolder(STATE_NAME, KEY_SCHEMA, schema, StateFormat.SIMPLE_ROW, null, binding);
         var state = accessor(holder);
         assertEquals(0, state.getTimestamp());
+        state.advanceTimestamp(0);
         assertTrue(holder.collectModifiedStates().isEmpty());
         state.set(new PayloadBuilder(schema).set("count", 7L).set("updated", 1999L).finish());
         assertEquals(1, state.getTimestamp());
-        state.setTimestamp(5);
-        state.setTimestamp(6);
+        state.advanceTimestamp(1);
+        assertEquals(1999L, state.getOrDefault().get("updated", Long.class));
+        state.advanceTimestamp(6);
+        state.advanceTimestamp(5);
         assertEquals(6000L, state.getOrDefault().get("updated", Long.class));
         assertEquals(7L, state.getOrDefault().get("count", Long.class));
         assertThrows(ArithmeticException.class, () -> state.setTimestamp(Long.MAX_VALUE));
