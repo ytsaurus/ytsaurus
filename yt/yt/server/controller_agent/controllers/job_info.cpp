@@ -237,6 +237,10 @@ void TJoblet::RegisterMetadata(auto&& registrar)
         .SinceVersion(ESnapshotVersion::DistributedJobManagers));
     PHOENIX_REGISTER_FIELD(49, JournalNbdChunkListId,
         .SinceVersion(ESnapshotVersion::JournalNbd));
+    PHOENIX_REGISTER_FIELD(50, JobInterruptible,
+        .SinceVersion(ESnapshotVersion::FixMissingFieldPersistence));
+    PHOENIX_REGISTER_FIELD(51, ArchiveTtl,
+        .SinceVersion(ESnapshotVersion::FixMissingFieldPersistence));
 
     registrar.AfterLoad([] (TThis* this_, auto& /*context*/) {
        this_->Revived = true;
