@@ -1359,6 +1359,39 @@
             "uri": "https://{canondata_backend}/1936947/6c39970e632b3cc11e59c93faf1e043f4d54ec26/resource.tar.gz#test.test_lineage-select_all-lineage2-Results_/Output.yqlrun.txt.attr"
         }
     ],
+    "test.TestYtFile_lineage-select_all_filter-lineage3.test[Debug]": [
+        {
+            "checksum": "c6692a1fae018492cd7678a248e8b752",
+            "size": 1483,
+            "uri": "https://{canondata_backend}/1920236/631c8a512a424c83e3e00ebef84a0b832a02b46f/resource.tar.gz#test.TestYtFile_lineage-select_all_filter-lineage3.test_Debug_/opt.yql"
+        }
+    ],
+    "test.TestYtFile_lineage-select_all_filter-lineage3.test[Lineage]": [
+        {
+            "checksum": "9e9995403429fece15b95420e0ae3e84",
+            "size": 1871,
+            "uri": "https://{canondata_backend}/1942100/e7b7fe61fc6e2d0b220a4cf0b7c3e49d5dec2deb/resource.tar.gz#test.TestYtFile_lineage-select_all_filter-lineage3.test_Lineage_/results.txt"
+        }
+    ],
+    "test.TestYtFile_lineage-select_all_filter-lineage3.test[Plan]": [
+        {
+            "checksum": "ce09828fe8336a1ea0179c9b551ef217",
+            "size": 5590,
+            "uri": "https://{canondata_backend}/1920236/631c8a512a424c83e3e00ebef84a0b832a02b46f/resource.tar.gz#test.TestYtFile_lineage-select_all_filter-lineage3.test_Plan_/plan.txt"
+        }
+    ],
+    "test.TestYtFile_lineage-select_all_filter-lineage3.test[Results]": [
+        {
+            "checksum": "90649d6b580a4253a508c4aeb0eb89b1",
+            "size": 254,
+            "uri": "https://{canondata_backend}/1920236/631c8a512a424c83e3e00ebef84a0b832a02b46f/resource.tar.gz#test.TestYtFile_lineage-select_all_filter-lineage3.test_Results_/Output.txt"
+        },
+        {
+            "checksum": "d21568701f01c6c6d0096ae574eb5637",
+            "size": 731,
+            "uri": "https://{canondata_backend}/1920236/631c8a512a424c83e3e00ebef84a0b832a02b46f/resource.tar.gz#test.TestYtFile_lineage-select_all_filter-lineage3.test_Results_/Output.yqlrun.txt.attr"
+        }
+    ],
     "test.TestYtFile_materialize-in_action-.test[Debug]": [
         {
             "checksum": "df46f7302e08d75f67edaef54135f19d",
