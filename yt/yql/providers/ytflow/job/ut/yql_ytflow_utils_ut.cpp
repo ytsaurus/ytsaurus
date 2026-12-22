@@ -62,16 +62,19 @@ TEST(TYtflowOutputInfos, GroupsStreamsAndAcceptsSchemasEqualByContent)
     auto sharedOutputIt = outputs.find(0);
     ASSERT_NE(outputs.end(), sharedOutputIt);
     const auto& sharedOutput = sharedOutputIt->second;
-    EXPECT_EQ(*firstSchema, *sharedOutput.Schema);
-    EXPECT_EQ(
-        (THashSet<TStreamId>{first, second}),
-        THashSet<TStreamId>(sharedOutput.StreamIds.begin(), sharedOutput.StreamIds.end()));
-    EXPECT_EQ(2, sharedOutput.StreamIds.size());
+    ASSERT_EQ(2, sharedOutput.size());
+    THashSet<TStreamId> streamIds;
+    for (const auto& [streamId, schema] : sharedOutput) {
+        streamIds.insert(streamId);
+        EXPECT_EQ(storage->GetSchema(streamId), schema);
+    }
+    EXPECT_EQ((THashSet<TStreamId>{first, second}), streamIds);
 
     auto thirdOutputIt = outputs.find(1);
     ASSERT_NE(outputs.end(), thirdOutputIt);
-    EXPECT_EQ(thirdSchema, thirdOutputIt->second.Schema);
-    EXPECT_EQ((TVector<TStreamId>{third}), thirdOutputIt->second.StreamIds);
+    ASSERT_EQ(1, thirdOutputIt->second.size());
+    EXPECT_EQ(third, thirdOutputIt->second.front().StreamId);
+    EXPECT_EQ(thirdSchema, thirdOutputIt->second.front().Schema);
 }
 
 TEST(TYtflowOutputInfos, RejectsDifferentSchemasForOneOutput)
