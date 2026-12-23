@@ -94,6 +94,9 @@ struct IChunkPoolOutput
     virtual void Completed(TCookie cookie, const NControllerAgent::TCompletedJobSummary& jobSummary) = 0;
     virtual void Failed(TCookie cookie) = 0;
     virtual void Aborted(TCookie cookie, NScheduler::EAbortReason reason) = 0;
+
+    //! Marks the job's output as lost.
+    //! If #Extract() returns a cookie for regenerating that output, it must return the same |cookie|.
     virtual void Lost(TCookie cookie) = 0;
 
     //! Must be called before finishing the pool's input.
