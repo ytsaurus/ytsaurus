@@ -2946,7 +2946,7 @@ private:
 
         YT_TLOG_DEBUG("Awaiting asynchronous part of columnar statistics fetching");
 
-        auto combinedResult = (earlyFinishTimeout ? AllSetWithTimeout(futures, *earlyFinishTimeout) : AllSet(futures));
+        auto combinedResult = AllSet(futures, {.Timeout = earlyFinishTimeout});
         context->SubscribeCanceled(BIND([Logger = Logger, combinedResult = combinedResult] (const TError& error) {
             YT_TLOG_DEBUG("Columnar statistics fetch cancelled, propagating cancellation to chunk meta reading");
             combinedResult.Cancel(error);

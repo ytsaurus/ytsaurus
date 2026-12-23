@@ -515,7 +515,7 @@ public:
 
         std::vector<TFuture<TDuration>> lastProbes;
         lastProbes.assign(Probes_.rbegin(), Probes_.rbegin() + Config_->ProbesPerRound);
-        auto results = WaitFor(AllSetWithTimeout(lastProbes, Config_->ProbeDeadline))
+        auto results = WaitFor(AllSet(lastProbes, {.Timeout = Config_->ProbeDeadline}))
             .Value();
 
         int failedRequestCount = 0;
