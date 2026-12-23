@@ -203,6 +203,18 @@ message TRspRequireCoolFeature
 
 ////////////////////////////////////////////////////////////////////////////////
 
+message TReqStreamingReply
+{
+    required int32 reply_count = 1;
+}
+
+message TRspStreamingReply
+{
+    optional int32 reply_index = 1;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 message TReqStreamingEcho
 {
     optional bool delayed = 1 [default = false];

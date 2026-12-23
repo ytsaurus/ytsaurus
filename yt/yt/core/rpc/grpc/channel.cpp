@@ -8,6 +8,7 @@
 #include <yt/yt/core/rpc/channel.h>
 #include <yt/yt/core/rpc/channel_detail.h>
 #include <yt/yt/core/rpc/message.h>
+#include <yt/yt/core/rpc/stream.h>
 #include <yt/yt_proto/yt/core/rpc/proto/rpc.pb.h>
 
 #include <yt/yt/core/ytree/fluent.h>
@@ -140,6 +141,8 @@ DEFINE_ENUM(EClientCallStage,
     (SendingRequest)
     (ReceivingInitialMetadata)
     (ReceivingResponse)
+    (ReceivingStreamingMessage)
+    (ReceivingStreamingStatus)
 );
 
 class TChannel
@@ -188,12 +191,14 @@ public:
             responseHandler->HandleError(std::move(error), EndpointAddress_);
             return nullptr;
         }
+        // The handler uses the request only during setup to avoid a reference cycle:
+        // request -> attachment streams -> abort callbacks -> handler -> request.
         auto callHandler = New<TCallHandler>(
             this,
             options,
-            std::move(request),
+            request,
             std::move(responseHandler));
-        callHandler->Initialize();
+        callHandler->Initialize(request);
         return callHandler;
     }
 
@@ -269,12 +274,17 @@ private:
         TCallHandler(
             TChannelPtr owner,
             const TSendOptions& options,
-            IClientRequestPtr request,
+            const IClientRequestPtr& request,
             IClientResponseHandlerPtr responseHandler)
             : TClientRequestPerformanceProfiler(request->GetService(), request->GetMethod())
             , Owner_(std::move(owner))
             , Options_(options)
-            , Request_(std::move(request))
+            , RequestId_(request->GetRequestId())
+            , RealmId_(request->GetRealmId())
+            , Service_(request->GetService())
+            , Method_(request->GetMethod())
+            , StreamingEnabled_(request->IsStreamingEnabled())
+            , StreamingWindowSize_(request->ServerAttachmentsStreamingParameters().WindowSize)
             , ResponseHandler_(std::move(responseHandler))
             , GuardedCompletionQueue_(TDispatcher::Get()->PickRandomGuardedCompletionQueue())
         {
@@ -286,13 +296,13 @@ private:
             Owner_->ConcurrentCallCount_.fetch_sub(1, std::memory_order::relaxed);
         }
 
-        void Initialize()
+        void Initialize(const IClientRequestPtr& request)
         {
-            Request_->Header().set_start_time(ToProto(TInstant::Now()));
+            request->Header().set_start_time(ToProto(TInstant::Now()));
 
             YT_TLOG_DEBUG("Sending request")
-                .With("RequestId", Request_->GetRequestId())
-                .WithFormat("Method", "%v.%v", Request_->GetService(), Request_->GetMethod())
+                .With("RequestId", request->GetRequestId())
+                .WithFormat("Method", "%v.%v", request->GetService(), request->GetMethod())
                 .With("Timeout", Options_.Timeout);
 
             {
@@ -323,24 +333,24 @@ private:
                 });
                 NYT::Ref(Tracer_.Get());
             }
-            InitialMetadataBuilder_.Add(RequestIdMetadataKey, ToString(Request_->GetRequestId()));
-            InitialMetadataBuilder_.Add(StartTimeMetadataKey, ToString(Request_->Header().start_time()));
-            if (Request_->GetUser() != RootUserName) {
-                InitialMetadataBuilder_.Add(UserMetadataKey, Request_->GetUser());
+            InitialMetadataBuilder_.Add(RequestIdMetadataKey, ToString(request->GetRequestId()));
+            InitialMetadataBuilder_.Add(StartTimeMetadataKey, ToString(request->Header().start_time()));
+            if (request->GetUser() != RootUserName) {
+                InitialMetadataBuilder_.Add(UserMetadataKey, request->GetUser());
             }
-            if (!Request_->GetUserTag().empty()) {
-                InitialMetadataBuilder_.Add(UserTagMetadataKey, Request_->GetUserTag());
+            if (!request->GetUserTag().empty()) {
+                InitialMetadataBuilder_.Add(UserTagMetadataKey, request->GetUserTag());
             }
 
             TProtocolVersion protocolVersion{
-                Request_->Header().protocol_version_major(),
-                Request_->Header().protocol_version_minor()
+                request->Header().protocol_version_major(),
+                request->Header().protocol_version_minor()
             };
 
             InitialMetadataBuilder_.Add(ProtocolVersionMetadataKey, ToString(protocolVersion));
 
-            if (Request_->Header().HasExtension(NRpc::NProto::TCredentialsExt::credentials_ext)) {
-                const auto& credentialsExt = Request_->Header().GetExtension(NRpc::NProto::TCredentialsExt::credentials_ext);
+            if (request->Header().HasExtension(NRpc::NProto::TCredentialsExt::credentials_ext)) {
+                const auto& credentialsExt = request->Header().GetExtension(NRpc::NProto::TCredentialsExt::credentials_ext);
                 if (credentialsExt.has_token()) {
                     InitialMetadataBuilder_.Add(AuthTokenMetadataKey, credentialsExt.token());
                 }
@@ -369,8 +379,8 @@ private:
                 }
             }
 
-            if (Request_->Header().HasExtension(NRpc::NProto::TCustomMetadataExt::custom_metadata_ext)) {
-                const auto& customMetadataExt = Request_->Header().GetExtension(NRpc::NProto::TCustomMetadataExt::custom_metadata_ext);
+            if (request->Header().HasExtension(NRpc::NProto::TCustomMetadataExt::custom_metadata_ext)) {
+                const auto& customMetadataExt = request->Header().GetExtension(NRpc::NProto::TCustomMetadataExt::custom_metadata_ext);
                 for (const auto& [key, value] : customMetadataExt.entries()) {
                     InitialMetadataBuilder_.Add(key.c_str(), value);
                 }
@@ -378,9 +388,9 @@ private:
 
             try {
                 THROW_ERROR_EXCEPTION_IF(
-                    Request_->IsAttachmentCompressionEnabled(),
+                    request->IsAttachmentCompressionEnabled(),
                     "Compression codecs are not supported in RPC over GRPC");
-                RequestBody_ = Request_->Serialize();
+                RequestBody_ = request->Serialize();
             } catch (const std::exception& ex) {
                 auto responseHandler = TryAcquireResponseHandler();
                 YT_VERIFY(responseHandler);
@@ -389,16 +399,17 @@ private:
                 return;
             }
 
-            if (Request_->Header().has_request_codec()) {
-                InitialMetadataBuilder_.Add(RequestCodecKey, ToString(Request_->Header().request_codec()));
+            if (request->Header().has_request_codec()) {
+                InitialMetadataBuilder_.Add(RequestCodecKey, ToString(request->Header().request_codec()));
             }
-            if (Request_->Header().has_response_codec()) {
-                InitialMetadataBuilder_.Add(ResponseCodecKey, ToString(Request_->Header().response_codec()));
+            if (request->Header().has_response_codec()) {
+                ResponseCodec_ = request->Header().response_codec();
+                InitialMetadataBuilder_.Add(ResponseCodecKey, ToString(*ResponseCodec_));
             }
 
             YT_VERIFY(RequestBody_.Size() >= 2);
             TMessageWithAttachments messageWithAttachments;
-            if (Request_->IsLegacyRpcCodecsEnabled()) {
+            if (request->IsLegacyRpcCodecsEnabled()) {
                 messageWithAttachments.Message = ExtractMessageFromEnvelopedMessage(RequestBody_[1]);
             } else {
                 messageWithAttachments.Message = RequestBody_[1];
@@ -412,9 +423,6 @@ private:
             if (!messageWithAttachments.Attachments.empty()) {
                 InitialMetadataBuilder_.Add(MessageBodySizeMetadataKey, ToString(messageWithAttachments.Message.Size()));
             }
-
-            Ref();
-            Stage_ = EClientCallStage::SendingRequest;
 
             std::array<grpc_op, 3> ops;
 
@@ -434,19 +442,19 @@ private:
             ops[2].flags = 0;
             ops[2].reserved = nullptr;
 
-            if (!TryStartBatch(ops)) {
-                Unref();
-            }
+            TryStartBatch(ops, EClientCallStage::SendingRequest);
         }
 
         // TCompletionQueueTag overrides
-        void Run(bool success, int /*cookie*/) override
+        void Run(bool success, int cookie) override
         {
+            // Release this batch's reference from TryStartBatch after its callback finishes.
+            auto finally = Finally([this] { Unref(); });
             const auto guard = TraceContext_.MakeTraceContextGuard();
 
             auto error = success ? TError() : Tracer_->GetError();
 
-            switch (Stage_) {
+            switch (static_cast<EClientCallStage>(cookie)) {
                 case EClientCallStage::SendingRequest:
                     OnRequestSent(error);
                     break;
@@ -457,6 +465,14 @@ private:
 
                 case EClientCallStage::ReceivingResponse:
                     OnResponseReceived(error);
+                    break;
+
+                case EClientCallStage::ReceivingStreamingMessage:
+                    OnStreamingMessageReceived(success);
+                    break;
+
+                case EClientCallStage::ReceivingStreamingStatus:
+                    OnStreamingStatusReceived(error);
                     break;
 
                 default:
@@ -471,7 +487,7 @@ private:
             YT_VERIFY(result == GRPC_CALL_OK);
 
             YT_TLOG_DEBUG("Request canceled")
-                .With("RequestId", Request_->GetRequestId());
+                .With("RequestId", RequestId_);
 
             NotifyError(
                 YT_TLOG_STATIC_ANCHOR_REF(),
@@ -479,20 +495,42 @@ private:
                 TError(NYT::EErrorCode::Canceled, "Request canceled"));
         }
 
-        TFuture<void> SendStreamingPayload(const TStreamingPayload& /*payload*/) override
+        TFuture<void> SendStreamingPayload(const TStreamingPayload& payload) override
         {
-            YT_UNIMPLEMENTED();
+            // The unary request was already half-closed by Initialize. Allow the
+            // input stream adapter to close its request stream, but reject data.
+            if (payload.Attachments.size() != 1 || payload.Attachments.front()) {
+                return MakeFuture(TError(NRpc::EErrorCode::StreamingNotSupported,
+                    "Client streaming is not supported in RPC over GRPC"));
+            }
+            if (auto handler = GetResponseHandler()) {
+                handler->HandleStreamingFeedback({.ReadPosition = 1});
+            }
+            return OKFuture;
         }
 
-        TFuture<void> SendStreamingFeedback(const TStreamingFeedback& /*feedback*/) override
+        TFuture<void> SendStreamingFeedback(const TStreamingFeedback& feedback) override
         {
-            YT_UNIMPLEMENTED();
+            {
+                auto guard = Guard(StreamingLock_);
+                StreamingReadPosition_ = std::max(StreamingReadPosition_, feedback.ReadPosition);
+            }
+            TryReceiveStreamingMessage();
+            return OKFuture;
         }
 
     private:
         const TChannelPtr Owner_;
         const TSendOptions Options_;
-        const IClientRequestPtr Request_;
+        // Streaming abort callbacks retain this control, so retaining the
+        // request (which owns those streams) would create a reference cycle.
+        const TRequestId RequestId_;
+        const TRealmId RealmId_;
+        const std::string Service_;
+        const std::string Method_;
+        const bool StreamingEnabled_;
+        const ssize_t StreamingWindowSize_;
+        std::optional<int> ResponseCodec_;
 
         const NLogging::TLogger& Logger = GrpcLogger();
 
@@ -513,10 +551,23 @@ private:
         grpc_status_code ResponseStatusCode_ = GRPC_STATUS_UNKNOWN;
         TGrpcSlice ResponseStatusDetails_;
 
-        EClientCallStage Stage_;
+        YT_DECLARE_SPIN_LOCK(TSpinLock, StreamingLock_);
+        ssize_t StreamingReadPosition_ = 0;
+        ssize_t StreamingReceivedPosition_ = 0;
+        int StreamingSequenceNumber_ = 0;
+        bool StreamingReadInFlight_ = false;
+        bool StreamingEof_ = false;
+        bool StreamingStatusReceived_ = false;
+        bool StreamingFinished_ = false;
 
         TGrpcMetadataArrayBuilder InitialMetadataBuilder_;
 
+
+        IClientResponseHandlerPtr GetResponseHandler()
+        {
+            auto guard = Guard(ResponseHandlerLock_);
+            return ResponseHandler_;
+        }
 
         IClientResponseHandlerPtr TryAcquireResponseHandler()
         {
@@ -538,17 +589,17 @@ private:
         {
             auto length =
                 1 + // slash
-                Request_->GetService().length() +
+                Service_.length() +
                 1 + // slash
-                Request_->GetMethod().length();
+                Method_.length();
             auto slice = grpc_slice_malloc(length);
             auto* ptr = GRPC_SLICE_START_PTR(slice);
             *ptr++ = '/';
-            ::memcpy(ptr, Request_->GetService().c_str(), Request_->GetService().length());
-            ptr += Request_->GetService().length();
+            ::memcpy(ptr, Service_.c_str(), Service_.length());
+            ptr += Service_.length();
             *ptr++ = '/';
-            ::memcpy(ptr, Request_->GetMethod().c_str(), Request_->GetMethod().length());
-            ptr += Request_->GetMethod().length();
+            ::memcpy(ptr, Method_.c_str(), Method_.length());
+            ptr += Method_.length();
             YT_ASSERT(ptr == GRPC_SLICE_END_PTR(slice));
             return slice;
         }
@@ -569,17 +620,14 @@ private:
                     YT_TLOG_STATIC_ANCHOR_REF(),
                     "Failed to send request"_sb,
                     error);
-                Unref();
                 return;
             }
 
             YT_TLOG_DEBUG("Request sent")
-                .With("RequestId", Request_->GetRequestId())
-                .WithFormat("Method", "%v.%v", Request_->GetService(), Request_->GetMethod());
+                .With("RequestId", RequestId_)
+                .WithFormat("Method", "%v.%v", Service_, Method_);
 
             ProfileRequest(RequestBody_);
-
-            Stage_ = EClientCallStage::ReceivingInitialMetadata;
 
             std::array<grpc_op, 1> ops;
 
@@ -588,9 +636,7 @@ private:
             ops[0].reserved = nullptr;
             ops[0].data.recv_initial_metadata.recv_initial_metadata = ResponseInitialMetadata_.Unwrap();
 
-            if (!TryStartBatch(ops)) {
-                Unref();
-            }
+            TryStartBatch(ops, EClientCallStage::ReceivingInitialMetadata);
         }
 
         void OnInitialMetadataReceived(const TError& error)
@@ -600,15 +646,21 @@ private:
                     YT_TLOG_STATIC_ANCHOR_REF(),
                     "Failed to receive initial response metadata"_sb,
                     error);
-                Unref();
                 return;
             }
 
             ProfileAcknowledgement();
             YT_TLOG_DEBUG("Initial response metadata received")
-                .With("RequestId", Request_->GetRequestId());
+                .With("RequestId", RequestId_);
 
-            Stage_ = EClientCallStage::ReceivingResponse;
+            if (StreamingEnabled_) {
+                std::array<grpc_op, 1> ops;
+                FillReceiveStatusOp(&ops[0]);
+                if (TryStartBatch(ops, EClientCallStage::ReceivingStreamingStatus)) {
+                    TryReceiveStreamingMessage();
+                }
+                return;
+            }
 
             std::array<grpc_op, 2> ops;
 
@@ -617,23 +669,153 @@ private:
             ops[0].reserved = nullptr;
             ops[0].data.recv_message.recv_message = ResponseBodyBuffer_.GetPtr();
 
-            ops[1].op = GRPC_OP_RECV_STATUS_ON_CLIENT;
-            ops[1].flags = 0;
-            ops[1].reserved = nullptr;
-            ops[1].data.recv_status_on_client.trailing_metadata = ResponseFinalMetadata_.Unwrap();
-            ops[1].data.recv_status_on_client.status = &ResponseStatusCode_;
-            ops[1].data.recv_status_on_client.status_details = ResponseStatusDetails_.Unwrap();
-            ops[1].data.recv_status_on_client.error_string = nullptr;
+            FillReceiveStatusOp(&ops[1]);
+            TryStartBatch(ops, EClientCallStage::ReceivingResponse);
+        }
 
-            if (!TryStartBatch(ops)) {
-                Unref();
+        void FillReceiveStatusOp(grpc_op* op)
+        {
+            op->op = GRPC_OP_RECV_STATUS_ON_CLIENT;
+            op->flags = 0;
+            op->reserved = nullptr;
+            op->data.recv_status_on_client.trailing_metadata = ResponseFinalMetadata_.Unwrap();
+            op->data.recv_status_on_client.status = &ResponseStatusCode_;
+            op->data.recv_status_on_client.status_details = ResponseStatusDetails_.Unwrap();
+            op->data.recv_status_on_client.error_string = nullptr;
+        }
+
+        TError GetResponseStatusError()
+        {
+            if (ResponseStatusCode_ == GRPC_STATUS_OK) {
+                return {};
             }
+            if (auto serializedError = ResponseFinalMetadata_.Find(ErrorMetadataKey)) {
+                return DeserializeError(*serializedError);
+            }
+            return TError(StatusCodeToErrorCode(ResponseStatusCode_), ResponseStatusDetails_.AsString(), TError::DisableFormat)
+                .With("status_code", ResponseStatusCode_);
+        }
+
+        void TryReceiveStreamingMessage()
+        {
+            {
+                auto guard = Guard(StreamingLock_);
+                if (StreamingFinished_ || StreamingEof_ || StreamingReadInFlight_ ||
+                    StreamingReceivedPosition_ - StreamingReadPosition_ >=
+                        std::max<ssize_t>(1, StreamingWindowSize_))
+                {
+                    return;
+                }
+                StreamingReadInFlight_ = true;
+            }
+
+            std::array<grpc_op, 1> ops;
+            ops[0].op = GRPC_OP_RECV_MESSAGE;
+            ops[0].flags = 0;
+            ops[0].reserved = nullptr;
+            ops[0].data.recv_message.recv_message = ResponseBodyBuffer_.GetPtr();
+            TryStartBatch(ops, EClientCallStage::ReceivingStreamingMessage);
+        }
+
+        void OnStreamingMessageReceived(bool success)
+        {
+            if (!success || !ResponseBodyBuffer_) {
+                {
+                    auto guard = Guard(StreamingLock_);
+                    StreamingReadInFlight_ = false;
+                    StreamingEof_ = true;
+                }
+                MaybeFinishStreamingResponse();
+                return;
+            }
+
+            TSharedRef message;
+            try {
+                message = ByteBufferToMessageWithAttachments(
+                    ResponseBodyBuffer_.Unwrap(),
+                    /*messageBodySize*/ std::nullopt,
+                    /*enveloped*/ false).Message;
+            } catch (const std::exception& ex) {
+                NotifyError(
+                    YT_TLOG_STATIC_ANCHOR_REF(),
+                    "Failed to receive streaming response message"_sb,
+                    TError(NRpc::EErrorCode::TransportError, "Failed to receive streaming response message").With(ex));
+                return;
+            }
+            ResponseBodyBuffer_.Reset();
+
+            TStreamingPayload payload{
+                .Codec = NCompression::ECodec::None,
+                .Attachments = {message},
+            };
+            {
+                auto guard = Guard(StreamingLock_);
+                if (StreamingFinished_) {
+                    return;
+                }
+                payload.SequenceNumber = StreamingSequenceNumber_++;
+                StreamingReceivedPosition_ += GetStreamingAttachmentSize(message);
+            }
+            if (auto handler = GetResponseHandler()) {
+                handler->HandleStreamingPayload(payload);
+            }
+
+            {
+                auto guard = Guard(StreamingLock_);
+                StreamingReadInFlight_ = false;
+            }
+            TryReceiveStreamingMessage();
+        }
+
+        void OnStreamingStatusReceived(const TError& error)
+        {
+            auto statusError = error.IsOK() ? GetResponseStatusError() : error;
+            if (!statusError.IsOK()) {
+                NotifyError(
+                    YT_TLOG_STATIC_ANCHOR_REF(),
+                    "Streaming request failed"_sb,
+                    statusError);
+                return;
+            }
+            {
+                auto guard = Guard(StreamingLock_);
+                StreamingStatusReceived_ = true;
+            }
+            MaybeFinishStreamingResponse();
+        }
+
+        void MaybeFinishStreamingResponse()
+        {
+            TStreamingPayload payload{
+                .Codec = NCompression::ECodec::None,
+                .Attachments = {TSharedRef()},
+            };
+            {
+                auto guard = Guard(StreamingLock_);
+                if (StreamingFinished_ || !StreamingEof_ || !StreamingStatusReceived_) {
+                    return;
+                }
+                StreamingFinished_ = true;
+                payload.SequenceNumber = StreamingSequenceNumber_++;
+            }
+            if (auto handler = GetResponseHandler()) {
+                handler->HandleStreamingPayload(payload);
+            }
+
+            // The response body is only a completion marker; all protobuf
+            // messages, including empty ones, were delivered through the stream.
+            NRpc::NProto::TResponseHeader responseHeader;
+            ToProto(responseHeader.mutable_request_id(), RequestId_);
+            ToProto(responseHeader.mutable_service(), Service_);
+            ToProto(responseHeader.mutable_method(), Method_);
+            responseHeader.set_codec(static_cast<int>(NCompression::ECodec::None));
+            auto responseMessage = CreateResponseMessage(responseHeader, TSharedRef::MakeEmpty(), {});
+            ProfileReply(responseMessage);
+            NotifyResponse(std::move(responseMessage));
         }
 
         void OnResponseReceived(const TError& error)
         {
-            auto guard = Finally([this] { Unref(); });
-
             if (!error.IsOK()) {
                 NotifyError(
                     YT_TLOG_STATIC_ANCHOR_REF(),
@@ -642,19 +824,11 @@ private:
                 return;
             }
 
-            if (ResponseStatusCode_ != GRPC_STATUS_OK) {
-                TError error;
-                auto serializedError = ResponseFinalMetadata_.Find(ErrorMetadataKey);
-                if (serializedError) {
-                    error = DeserializeError(*serializedError);
-                } else {
-                    error = TError(StatusCodeToErrorCode(ResponseStatusCode_), ResponseStatusDetails_.AsString(), TError::DisableFormat)
-                        .With("status_code", ResponseStatusCode_);
-                }
+            if (auto statusError = GetResponseStatusError(); !statusError.IsOK()) {
                 NotifyError(
                     YT_TLOG_STATIC_ANCHOR_REF(),
                     "Request failed"_sb,
-                    error);
+                    statusError);
                 return;
             }
 
@@ -685,11 +859,11 @@ private:
             }
 
             NRpc::NProto::TResponseHeader responseHeader;
-            ToProto(responseHeader.mutable_request_id(), Request_->GetRequestId());
-            ToProto(responseHeader.mutable_service(), Request_->GetService());
-            ToProto(responseHeader.mutable_method(), Request_->GetMethod());
-            if (Request_->Header().has_response_codec()) {
-                responseHeader.set_codec(Request_->Header().response_codec());
+            ToProto(responseHeader.mutable_request_id(), RequestId_);
+            ToProto(responseHeader.mutable_service(), Service_);
+            ToProto(responseHeader.mutable_method(), Method_);
+            if (ResponseCodec_) {
+                responseHeader.set_codec(*ResponseCodec_);
             }
 
             TMessageWithAttachments messageWithAttachments;
@@ -717,7 +891,7 @@ private:
         }
 
         template <class TOps>
-        bool TryStartBatch(const TOps& ops)
+        bool TryStartBatch(const TOps& ops, EClientCallStage stage)
         {
 
             auto completionQueueGuard = GuardedCompletionQueue_->TryLock();
@@ -729,11 +903,15 @@ private:
                 return false;
             }
 
+            // gRPC stores a raw completion tag. Hold one reference per pending batch:
+            // streaming message/status receives can overlap and outlive cancellation.
+            // Run releases this reference after processing the completion.
+            Ref();
             auto result = grpc_call_start_batch(
                 Call_.Unwrap(),
                 ops.data(),
                 ops.size(),
-                GetTag(),
+                GetTag(static_cast<int>(stage)),
                 nullptr);
             YT_VERIFY(result == GRPC_CALL_OK);
             return true;
@@ -749,11 +927,21 @@ private:
                 return;
             }
 
+            if (StreamingEnabled_) {
+                {
+                    auto guard = Guard(StreamingLock_);
+                    StreamingFinished_ = true;
+                }
+                if (Call_) {
+                    grpc_call_cancel(Call_.Unwrap(), nullptr);
+                }
+            }
+
             auto detailedError = error
-                .With("realm_id", Request_->GetRealmId())
-                .With("service", Request_->GetService())
-                .With("method", Request_->GetMethod())
-                .With("request_id", Request_->GetRequestId())
+                .With("realm_id", RealmId_)
+                .With("service", Service_)
+                .With("method", Method_)
+                .With("request_id", RequestId_)
                 .With(Owner_->GetEndpointAttributes());
             if (Options_.Timeout) {
                 detailedError = detailedError
@@ -766,7 +954,7 @@ private:
                 NLogging::ELogLevel::Debug,
                 anchorRef,
                 reason)
-                .With("RequestId", Request_->GetRequestId())
+                .With("RequestId", RequestId_)
                 .With(detailedError);
 
             responseHandler->HandleError(std::move(detailedError), Owner_->GetEndpointAddress());
@@ -781,8 +969,8 @@ private:
 
             auto elapsed = ProfileComplete();
             YT_TLOG_DEBUG("Response received")
-                .With("RequestId", Request_->GetRequestId())
-                .WithFormat("Method", "%v.%v", Request_->GetService(), Request_->GetMethod())
+                .With("RequestId", RequestId_)
+                .WithFormat("Method", "%v.%v", Service_, Method_)
                 .With("TotalTime", elapsed);
 
             responseHandler->HandleResponse(
