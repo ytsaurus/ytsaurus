@@ -807,7 +807,11 @@ def add_set_attribute_parser(add_parser):
 
 
 def add_remove_parser(add_parser):
-    parser = add_parser("remove", yt.remove)
+    parser = add_parser("remove", cli_impl._remove)
+    parser.add_argument("--to-trash", action="store_true",
+                        help="Move the node and its contents to its account's trash and record the original path.")
+    parser.add_argument("--trash-account", metavar="ACCOUNT",
+                        help="Override the account directory used by --to-trash. Defaults to the node's account.")
     add_ypath_argument(parser, "path", hybrid=True)
     parser.add_argument("-r", "--recursive", action="store_true")
     parser.add_argument("-f", "--force", action="store_true")
