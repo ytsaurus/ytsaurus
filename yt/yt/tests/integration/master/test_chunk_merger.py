@@ -1288,6 +1288,40 @@ class TestChunkMerger(YTEnvSetup):
         merged_rows = read_table("//tmp/t")
         assert _schematize_rows(rows, schema2) == _schematize_rows(merged_rows, schema2)
 
+    @authors("vvshlyaga")
+    @pytest.mark.parametrize("optimize_for", ["scan", "lookup"])
+    @pytest.mark.parametrize("merge_mode", ["deep", "auto"])
+    def test_renamed_column(self, optimize_for: str, merge_mode: str) -> None:
+        """Check that merging preserves values written before and after a column rename."""
+        schema1 = make_schema([
+            {"name": "key", "type": "int64"},
+            {"name": "value", "type": "string"},
+        ])
+        schema2 = make_schema([
+            {"name": "key", "type": "int64"},
+            {"name": "value_new", "stable_name": "value", "type": "string"},
+        ])
+
+        create("table", "//tmp/t", attributes={"schema": schema1, "optimize_for": optimize_for})
+        self._remove_merge_quotas("//tmp/t")
+
+        write_table("<append=true>//tmp/t", {"key": 1, "value": "a"})
+        alter_table("//tmp/t", schema=schema2)
+        write_table("<append=true>//tmp/t", {"key": 2, "value_new": "b"})
+        write_table("<append=true>//tmp/t", {"key": 3, "value_new": "c"})
+        assert read_table("//tmp/t") == [
+            {"key": 1, "value_new": "a"},
+            {"key": 2, "value_new": "b"},
+            {"key": 3, "value_new": "c"},
+        ]
+
+        _wait_for_merge("//tmp/t", merge_mode)
+
+        if merge_mode == "auto":
+            set("//tmp/t/@chunk_merger_mode", "none")
+            write_table("<append=true>//tmp/t", {"key": 4, "value_new": "d"})
+            _wait_for_merge("//tmp/t", "shallow")
+
     @authors("aleksandra-zh")
     def test_different_key_column_count(self):
         set("//sys/@config/chunk_manager/chunk_merger/max_chunk_count", 10)
