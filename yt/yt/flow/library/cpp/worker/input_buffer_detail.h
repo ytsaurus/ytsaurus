@@ -70,7 +70,6 @@ public:
 
     struct TConnectionState
     {
-        i64 UpdateEpoch{};
         TConnectionStreamOffer Offer;
         bool FreshOffer = false; // First bucket of offer can be accepted even if it is larger than available free space.
         bool HasActivity = false;
@@ -97,7 +96,7 @@ public:
         ui32 StreamIndex = 0;
         TConnectionStates ConnectionStates;
         i64 RecalculateCounter = 0;
-        i64 Epoch = 0; // How many offer-driven recalculations (~ updates of all connections) were done.
+        TInstant LastOfferRoundTime;
         i64 LastRecalculatedLimitBytes = -1;
 
         TMessagesPriorityQueue Messages;
@@ -146,7 +145,8 @@ public:
         TGuid connectionId,
         TConnectionOffer offer,
         TMessageBatches batches,
-        TOnProcessedCallback onProcessed) override;
+        TOnProcessedCallback onProcessed,
+        TOfferTiming offerTiming = GetDefaultOfferTiming()) override;
     void MarkPersisted(std::deque<TMessageId> messageIds) override;
     void MarkDeduplicated(std::deque<TMessageId> messageIds) override;
     TFuture<THashMap<TStreamId, TInflightMetricsPtr>> GetInflightMetrics() override;
@@ -155,13 +155,12 @@ public:
 
     TSystemTimestamp GetMinOrderingKey() override;
 
-    // |collectStaleConnections| must be set only on the offer-driven cadence: connection GC is
-    // measured in recalculation epochs, so high-frequency extraction regrants would otherwise
-    // erase live connections between their offers.
     static void RecalculateStreamLimits(
         TStreamState& streamState,
-        bool collectStaleConnections = true,
-        TConnectionIndex* connectionIndex = nullptr);
+        TInstant now,
+        TDuration gcTimeout,
+        TConnectionIndex* connectionIndex = nullptr,
+        TConnectionState* currentOffer = nullptr);
 
     double ComputeStreamBias(TStreamId streamId, const TInputMessageConstPtr& frontMessage) const;
 
@@ -188,6 +187,7 @@ private:
     TDuration BatchDuration_;
     TDuration StaleInputBoostAge_;
     TDuration InputStreamLimitIdleTimeout_;
+    TDuration OfferGCTimeout_;
     // Fixed once per key evaluation pass: the merge heap re-evaluates the keys.
     TSystemTimestamp StaleBound_;
 
@@ -230,8 +230,8 @@ private:
         std::vector<TInputMessageConstPtr> messages,
         const TOnProcessedCallback& onProcessed,
         TInstant now);
-    TConnectionState& GetOrCreateConnection(TStreamState* streamState, TGuid connectionId);
-    void DoAddConnectionOffer(TGuid connectionId, TConnectionOffer offer, TInstant now);
+    TConnectionState& GetOrCreateConnection(TStreamState* streamState, TGuid connectionId, TInstant now);
+    void DoAddConnectionOffer(TGuid connectionId, TConnectionOffer offer, TInstant now, TOfferTiming offerTiming);
     TConnectionLimits DoGetConnectionLimits(TGuid connectionId, TInstant now);
     void DoAcknowledge(
         std::deque<TMessageId> messageIds,

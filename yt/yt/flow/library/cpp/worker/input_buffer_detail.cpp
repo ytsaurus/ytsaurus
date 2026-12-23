@@ -311,7 +311,7 @@ std::vector<EMessageDeliveryState> TInputBuffer::DoAddMessages(
             }
 
             auto& streamState = GetOrCrash(StreamStates_, message->StreamId);
-            auto& streamConnectionState = GetOrCreateConnection(&streamState, connectionId);
+            auto& streamConnectionState = GetOrCreateConnection(&streamState, connectionId, now);
 
             // Pre-accept check: a stream with room admits one message even if it alone exceeds the limit.
             if (!streamState.LimitUsageState->IsUsageWithinLimits(streamState.Usage)) {
@@ -393,7 +393,8 @@ TFuture<IInputBuffer::TPushResult> TInputBuffer::PushMessages(
     TGuid connectionId,
     TConnectionOffer offer,
     TMessageBatches batches,
-    TOnProcessedCallback onProcessed)
+    TOnProcessedCallback onProcessed,
+    TOfferTiming offerTiming)
 {
     return BIND([
         this_ = MakeStrong(this),
@@ -401,9 +402,10 @@ TFuture<IInputBuffer::TPushResult> TInputBuffer::PushMessages(
         offer = std::move(offer),
         batches = std::move(batches),
         onProcessed = std::move(onProcessed),
+        offerTiming,
         now = TimeProvider_()
     ] () mutable {
-        this_->DoAddConnectionOffer(connectionId, std::move(offer), now);
+        this_->DoAddConnectionOffer(connectionId, std::move(offer), now, offerTiming);
 
         TPushResult result;
         // Keep congestion decisions and rate samples separate and try to fulfill a pending fetch after each record.
@@ -425,11 +427,13 @@ TFuture<IInputBuffer::TPushResult> TInputBuffer::PushMessages(
 
 TInputBuffer::TConnectionState& TInputBuffer::GetOrCreateConnection(
     TStreamState* streamState,
-    TGuid connectionId)
+    TGuid connectionId,
+    TInstant now)
 {
     auto [it, inserted] = streamState->ConnectionStates.try_emplace(connectionId);
     auto& state = it->second;
     if (inserted) {
+        state.LastActivityTime = now;
         auto& streams = ConnectionIndex_[connectionId];
         state.IndexInConnection = std::ssize(streams);
         streams.push_back({streamState->StreamIndex, &state});
@@ -438,9 +442,12 @@ TInputBuffer::TConnectionState& TInputBuffer::GetOrCreateConnection(
     return state;
 }
 
-void TInputBuffer::DoAddConnectionOffer(TGuid connectionId, TConnectionOffer offer, TInstant now)
+void TInputBuffer::DoAddConnectionOffer(TGuid connectionId, TConnectionOffer offer, TInstant now, TOfferTiming offerTiming)
 {
     YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(SerializedInvoker_);
+
+    // Extraction uses the timeout from the latest push to this buffer.
+    OfferGCTimeout_ = offerTiming.GCTimeout;
     for (auto& [streamId, streamOffer] : offer) {
         auto streamStateIt = StreamStates_.find(streamId);
         if (streamStateIt == StreamStates_.end()) {
@@ -448,27 +455,30 @@ void TInputBuffer::DoAddConnectionOffer(TGuid connectionId, TConnectionOffer off
         }
 
         auto& streamState = streamStateIt->second;
-
-        {
-            auto& connectionState = GetOrCreateConnection(&streamState, connectionId);
-            if (!streamOffer.empty()) {
-                connectionState.RecordActivity(now);
-            }
-
-            connectionState.Offer = std::move(streamOffer);
-            connectionState.FreshOffer = true;
-            connectionState.UpdateEpoch = streamState.Epoch;
+        auto& connectionState = GetOrCreateConnection(&streamState, connectionId, now);
+        connectionState.Offer = std::move(streamOffer);
+        connectionState.FreshOffer = true;
+        if (!connectionState.Offer.empty()) {
+            connectionState.RecordActivity(now);
         }
 
-        // Just double function amortized complexity. A manager-side limit change bypasses the
-        // amortization so the raised limit turns into grants on the first offer, not the Nth;
-        // the bypass must not advance the connection-GC epoch: the recomputed limit jitters on
-        // every manage tick, and the GC horizon must stay measured in offer rounds.
-        const bool offerRoundElapsed = --streamState.RecalculateCounter <= 0;
+        // A limit change needs an immediate regrant, but must not postpone the next offer round.
+        const bool offerRoundElapsed = --streamState.RecalculateCounter <= 0 ||
+            now - streamState.LastOfferRoundTime >= offerTiming.RecalculationPeriod;
         if (offerRoundElapsed ||
             streamState.LimitUsageState->GetLimitBytes() != streamState.LastRecalculatedLimitBytes)
         {
-            RecalculateStreamLimits(streamState, /*collectStaleConnections*/ offerRoundElapsed, &ConnectionIndex_);
+            RecalculateStreamLimits(
+                streamState,
+                now,
+                offerTiming.GCTimeout,
+                &ConnectionIndex_,
+                connectionState.Offer.empty() ? nullptr : &connectionState);
+            if (offerRoundElapsed) {
+                streamState.LastOfferRoundTime = std::max(streamState.LastOfferRoundTime, now);
+                streamState.RecalculateCounter = std::ssize(streamState.ConnectionStates);
+            }
+
             streamState.LimitUsageState->Update(streamState.Usage);
         }
     }
@@ -697,7 +707,8 @@ std::vector<TInputMessageConstPtr> TInputBuffer::ExtractBatch(const THashSet<TSt
     std::vector<TStreamState*> extractionStreamStates;
     size_t queuedMessageCount = 0;
 
-    StaleBound_ = GetStaleInputBoostBound(TimeProvider_(), StaleInputBoostAge_);
+    const auto now = TimeProvider_();
+    StaleBound_ = GetStaleInputBoostBound(now, StaleInputBoostAge_);
     for (auto& [streamId, streamState] : StreamStates_) {
         if (!streamState.Messages.empty() && allowedStreams.contains(streamId)) {
             streamState.OrderingParams.Bias = ComputeStreamBias(streamId, streamState.Messages.front().Message);
@@ -742,7 +753,7 @@ std::vector<TInputMessageConstPtr> TInputBuffer::ExtractBatch(const THashSet<TSt
     // PushMessages response carries fresh limits instead of waiting out the offer amortization.
     if (!batch.empty()) {
         for (auto* streamState : extractionStreamStates) {
-            RecalculateStreamLimits(*streamState, /*collectStaleConnections*/ false);
+            RecalculateStreamLimits(*streamState, now, OfferGCTimeout_, &ConnectionIndex_);
         }
     }
 
@@ -773,8 +784,10 @@ std::vector<TInputMessageConstPtr> TInputBuffer::ExtractBatch(const THashSet<TSt
 
 void TInputBuffer::RecalculateStreamLimits(
     TStreamState& streamState,
-    bool collectStaleConnections,
-    TConnectionIndex* connectionIndex)
+    TInstant now,
+    TDuration gcTimeout,
+    TConnectionIndex* connectionIndex,
+    TConnectionState* currentOffer)
 {
     using THeapElement = std::pair<TConnectionState*, i64>; // (it, currentBucketIndex).
 
@@ -783,7 +796,8 @@ void TInputBuffer::RecalculateStreamLimits(
         diagnostics.emplace();
     }
 
-    constexpr i64 lastEpochStoreCount = 5;
+    bool expiredGrant = false;
+    std::optional<ssize_t> currentOfferIndex;
     std::vector<THeapElement> heapElements;
     {
         TCompactVector<std::pair<i64, i64>, 16> pendingBuckets;
@@ -798,7 +812,13 @@ void TInputBuffer::RecalculateStreamLimits(
                 connectionBytes += inflatedByteSize;
             }
 
-            if (collectStaleConnections && connectionState.UpdateEpoch + lastEpochStoreCount < streamState.Epoch) {
+            if (now > connectionState.LastActivityTime + gcTimeout) {
+                if (connectionState.FreshOffer && !connectionState.Offer.empty() &&
+                    connectionState.InflatedByteLimit >= connectionState.Offer.back().second)
+                {
+                    expiredGrant = true;
+                }
+
                 if (int index = connectionState.IndexInConnection; index >= 0) {
                     YT_VERIFY(connectionIndex);
 
@@ -825,6 +845,10 @@ void TInputBuffer::RecalculateStreamLimits(
             pendingInflatedBytes += connectionBytes;
             connectionState.InflatedByteLimit = 0;
             if (!connectionState.Offer.empty()) {
+                if (&connectionState == currentOffer) {
+                    currentOfferIndex = std::ssize(heapElements);
+                }
+
                 heapElements.emplace_back(&connectionState, std::ssize(connectionState.Offer) - 1);
             }
 
@@ -838,14 +862,6 @@ void TInputBuffer::RecalculateStreamLimits(
                 pendingBuckets,
                 diagnostics ? &diagnostics->OfferedRateEstimate : nullptr));
     }
-
-    ShuffleRange(heapElements);
-
-    static const auto comparator = [] (const THeapElement& lhs, const THeapElement& rhs) {
-        return lhs.first->Offer[lhs.second].first > rhs.first->Offer[rhs.second].first;
-    };
-
-    std::priority_queue<THeapElement, std::vector<THeapElement>, decltype(comparator)> heap(comparator, std::move(heapElements));
 
     // Match the manager's accounting: limit is inflated, so used must be inflated too.
     i64 inflatedUsedBytes = streamState.Usage.GetInflatedInflightBytes(streamState.LimitUsageState->GetInflationPerMessage());
@@ -866,13 +882,34 @@ void TInputBuffer::RecalculateStreamLimits(
         diagnostics->ReadyBytes = streamState.ReadyByteSize;
         diagnostics->NotPersistedBytes = streamState.NotPersistedByteSize;
         diagnostics->InflatedFreeBytes = inflatedFreeBytes;
-        diagnostics->OfferingConnectionCount = std::ssize(heap);
+        diagnostics->OfferingConnectionCount = std::ssize(heapElements);
         streamState.LimitUsageState->PublishInputBufferDiagnostics(std::move(*diagnostics));
     }
 
-    while (!heap.empty() && inflatedFreeBytes > 0) {
-        auto [state, currentBucketIndex] = heap.top();
-        heap.pop();
+    // A returning sender can reclaim an expired grant before its successor polls.
+    // Grant the first bucket to the sender that can receive the replacement immediately.
+    std::optional<THeapElement> firstBucket;
+    if (expiredGrant && currentOfferIndex && inflatedUsedBytes == 0 && inflatedLimitBytes > 0) {
+        std::swap(heapElements[*currentOfferIndex], heapElements.back());
+        firstBucket = heapElements.back();
+        heapElements.pop_back();
+    }
+
+    ShuffleRange(heapElements);
+
+    static const auto comparator = [] (const THeapElement& lhs, const THeapElement& rhs) {
+        return lhs.first->Offer[lhs.second].first > rhs.first->Offer[rhs.second].first;
+    };
+
+    std::priority_queue<THeapElement, std::vector<THeapElement>, decltype(comparator)> heap(comparator, std::move(heapElements));
+
+    while ((firstBucket || !heap.empty()) && inflatedFreeBytes > 0) {
+        auto [state, currentBucketIndex] = firstBucket ? *firstBucket : heap.top();
+        if (firstBucket) {
+            firstBucket.reset();
+        } else {
+            heap.pop();
+        }
 
         const i64 inflatedBucketSize = state->Offer[currentBucketIndex].second;
         if (inflatedBucketSize > inflatedFreeBytes && !state->FreshOffer) {
@@ -892,11 +929,6 @@ void TInputBuffer::RecalculateStreamLimits(
         for (auto& [_, connectionState] : streamState.ConnectionStates) {
             connectionState.InflatedByteLimit += inflatedUniformBonusLimit;
         }
-    }
-
-    if (collectStaleConnections) {
-        streamState.Epoch += 1;
-        streamState.RecalculateCounter = std::ssize(streamState.ConnectionStates);
     }
 }
 

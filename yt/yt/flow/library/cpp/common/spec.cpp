@@ -1717,6 +1717,12 @@ void TDynamicMessageDistributorSpec::Register(TRegistrar registrar)
 
     registrar.Parameter("push_messages_timeout", &TThis::PushMessagesTimeout)
         .Default(TDuration::Seconds(10));
+    registrar.Parameter("offer_recalculation_period_multiplier", &TThis::OfferRecalculationPeriodMultiplier)
+        .GreaterThan(0)
+        .Default(3);
+    registrar.Parameter("offer_gc_timeout_multiplier", &TThis::OfferGCTimeoutMultiplier)
+        .GreaterThan(0)
+        .Default(2);
 
     registrar.Parameter("compression_codec", &TThis::CompressionCodec)
         .Default(NCompression::ECodec::Lz4);

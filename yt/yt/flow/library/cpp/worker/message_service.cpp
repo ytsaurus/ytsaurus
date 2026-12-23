@@ -140,6 +140,7 @@ std::pair<int, bool> ValidateRequest(const NProto::TReqPushMessages& request, co
 
 class TMessageService
     : public TServiceBase
+    , public IMessageService
 {
 public:
     TMessageService(
@@ -169,6 +170,13 @@ public:
             BIND(&TMessageService::CleanConnections, MakeWeak(this)),
             TPeriodicExecutorOptions::WithJitter(TDuration::Seconds(30)));
         Cleaner_->Start();
+    }
+
+    void Reconfigure(const TDynamicMessageDistributorSpec& spec) override
+    {
+        const auto timing = MakeOfferTiming(spec);
+        auto guard = Guard(ConnectionStateLock_);
+        OfferTiming_ = timing;
     }
 
 private:
@@ -202,6 +210,7 @@ private:
     const TStreamSpecStoragePtr StreamSpecStorage_;
 
     YT_DECLARE_SPIN_LOCK(TSpinLock, ConnectionStateLock_);
+    TOfferTiming OfferTiming_ = GetDefaultOfferTiming();
     THashMap<TGuid, TConnectionState> ConnectionIdToConnectionState_;
     TPeriodicExecutorPtr Cleaner_;
 
@@ -256,9 +265,11 @@ private:
         YT_VERIFY(maxProcessedBatchSize > 0);
 
         IInputBuffer::TOnProcessedCallback onProcessed;
+        TOfferTiming offerTiming;
 
         {
             auto guard = Guard(ConnectionStateLock_);
+            offerTiming = OfferTiming_;
             auto connectionStateIt = ConnectionIdToConnectionState_.find(connectionId);
             if (connectionStateIt == ConnectionIdToConnectionState_.end()) {
                 if (request->has_connection_id()) {
@@ -499,7 +510,8 @@ private:
                         connectionId,
                         std::move(push.Offer),
                         std::move(batches),
-                        onProcessed));
+                        onProcessed,
+                        offerTiming));
                 }
             }
         }
@@ -573,7 +585,7 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-IServicePtr CreateMessageService(
+IMessageServicePtr CreateMessageService(
     IInputManagerPtr inputManager,
     IJobDirectoryPtr jobDirectory,
     IAuthenticatorPtr authenticator,

@@ -617,6 +617,12 @@ private:
             jobTrackerContext->WorkerGroups.push_back(TWorkerGroupId(group));
         }
         jobTrackerContext->FileStorage = FileStorage_;
+        auto messageService = NWorker::CreateMessageService(
+            InputManager_,
+            JobDirectory_,
+            PipelineAuthenticator_->CreateSelfRpcAuthenticator(),
+            streamSpecStorage,
+            MessageServiceThreadPool_->GetInvoker());
         ControllerConnector_ = NWorker::CreateControllerConnector(
             NodeInfo_,
             workerGroups,
@@ -625,6 +631,7 @@ private:
             ControlQueue_->GetInvoker(NController::EControlQueue::Default),
             PipelineAuthenticator_->CreateSelfCredentialsInjectingChannelFactory(ChannelFactory_),
             MessageDistributor_,
+            messageService,
             JobDirectory_,
             streamSpecStorage,
             Config_->IgnoreSingletonsDynamicConfig,
@@ -648,12 +655,7 @@ private:
             "/job_tracker",
             CreateVirtualNode(JobTracker_->CreateOrchidService()->Via(ControlQueue_->GetInvoker(NController::EControlQueue::StaticOrchid))));
 
-        RpcServer_->RegisterService(NWorker::CreateMessageService(
-            InputManager_,
-            JobDirectory_,
-            PipelineAuthenticator_->CreateSelfRpcAuthenticator(),
-            streamSpecStorage,
-            MessageServiceThreadPool_->GetInvoker()));
+        RpcServer_->RegisterService(messageService);
     }
 
     void PrepareController()

@@ -1567,6 +1567,9 @@ struct TDynamicMessageDistributorSpec
     TDuration SendQueueBatchDuration;
 
     TDuration PushMessagesTimeout;
+    int OfferRecalculationPeriodMultiplier{};
+    int OfferGCTimeoutMultiplier{};
+
     NCompression::ECodec CompressionCodec{};
 
     int ThreadCount{};

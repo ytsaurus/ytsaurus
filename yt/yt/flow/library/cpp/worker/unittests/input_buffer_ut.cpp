@@ -19,6 +19,8 @@
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/concurrency/delayed_executor.h>
 
+#include <yt/yt/core/misc/collection_helpers.h>
+
 #include <yt/yt/core/rpc/local_channel.h>
 #include <yt/yt/core/rpc/local_server.h>
 #include <yt/yt/core/rpc/server.h>
@@ -50,7 +52,6 @@ NFlow::TStreamLimitUsageStatePtr MakeLimitState(i64 inflatedLimitBytes)
 TEST(TInputBufferConnectionStateTest, Acquire)
 {
     auto connectionState = TConnectionState{
-        .UpdateEpoch = 0,
         .Offer = {{TSystemTimestamp(10), 800}, {TSystemTimestamp(9), 400}, {TSystemTimestamp(6), 200}, {TSystemTimestamp(5), 100}},
         .FreshOffer = true,
         .InflatedByteLimit = 900,
@@ -72,13 +73,10 @@ TEST(TInputBufferRecalculateStreamLimitsTest, Empty)
 {
     TStreamState streamState = {
         .ConnectionStates = {},
-        .RecalculateCounter = 0,
-        .Epoch = 1,
         .LimitUsageState = MakeLimitState(1000),
     };
-    TInputBuffer::RecalculateStreamLimits(streamState);
-    EXPECT_EQ(2, streamState.Epoch);
-    EXPECT_EQ(0, streamState.RecalculateCounter);
+    TInputBuffer::RecalculateStreamLimits(streamState, TInstant::Zero(), TDuration::Max());
+    EXPECT_EQ(0, streamState.Usage.PendingInflatedBytes);
 }
 
 TEST(TInputBufferRecalculateStreamLimitsTest, Trivial)
@@ -89,21 +87,16 @@ TEST(TInputBufferRecalculateStreamLimitsTest, Trivial)
             {
                 connectionId,
                 TConnectionState{
-                    .UpdateEpoch = 0,
                     .Offer = {},
                     .FreshOffer = true,
                     .InflatedByteLimit = 0,
                 },
             },
         },
-        .RecalculateCounter = 0,
-        .Epoch = 1,
         .LimitUsageState = MakeLimitState(1000),
     };
-    TInputBuffer::RecalculateStreamLimits(streamState);
+    TInputBuffer::RecalculateStreamLimits(streamState, TInstant::Zero(), TDuration::Max());
     EXPECT_EQ(900, streamState.ConnectionStates.at(connectionId).InflatedByteLimit);
-    EXPECT_EQ(2, streamState.Epoch);
-    EXPECT_EQ(1, streamState.RecalculateCounter);
 }
 
 TEST(TInputBufferRecalculateStreamLimitsTest, Fresh)
@@ -115,16 +108,14 @@ TEST(TInputBufferRecalculateStreamLimitsTest, Fresh)
                 {
                     connectionId,
                     TConnectionState{
-                        .UpdateEpoch = 0,
                         .Offer = {{TSystemTimestamp(6), 200}},
                         .FreshOffer = freshOffer,
                     },
                 },
             },
-            .RecalculateCounter = 0,
             .LimitUsageState = MakeLimitState(100),
         };
-        TInputBuffer::RecalculateStreamLimits(streamState);
+        TInputBuffer::RecalculateStreamLimits(streamState, TInstant::Zero(), TDuration::Max());
         EXPECT_EQ(expectedByteLimit, streamState.ConnectionStates.at(connectionId).InflatedByteLimit);
     }
 }
@@ -137,23 +128,21 @@ TEST(TInputBufferRecalculateStreamLimitsTest, MinimalLimitGrantsFreshOfferToEmpt
             {
                 connectionId,
                 TConnectionState{
-                    .UpdateEpoch = 0,
                     .Offer = {{TSystemTimestamp(6), 200}},
                     .FreshOffer = true,
                 },
             },
         },
-        .RecalculateCounter = 0,
         .LimitUsageState = MakeLimitState(1),
     };
-    TInputBuffer::RecalculateStreamLimits(streamState);
+    TInputBuffer::RecalculateStreamLimits(streamState, TInstant::Zero(), TDuration::Max());
     EXPECT_EQ(200, streamState.ConnectionStates.at(connectionId).InflatedByteLimit);
 
     // A non-empty buffer grants no credit until it drains.
     streamState.Usage.CumulativeByteIn = 200;
     streamState.Usage.CumulativeCountIn = 1;
     streamState.ConnectionStates.at(connectionId).FreshOffer = true;
-    TInputBuffer::RecalculateStreamLimits(streamState);
+    TInputBuffer::RecalculateStreamLimits(streamState, TInstant::Zero(), TDuration::Max());
     EXPECT_EQ(0, streamState.ConnectionStates.at(connectionId).InflatedByteLimit);
 }
 
@@ -166,7 +155,6 @@ TEST(TInputBufferRecalculateStreamLimitsTest, InflatedByteLimit)
             {
                 connectionId1,
                 TConnectionState{
-                    .UpdateEpoch = 0,
                     .Offer = {{TSystemTimestamp(10), 800}, {TSystemTimestamp(9), 400}, {TSystemTimestamp(6), 200}, {TSystemTimestamp(5), 100}},
                     .FreshOffer = true,
                 },
@@ -174,18 +162,24 @@ TEST(TInputBufferRecalculateStreamLimitsTest, InflatedByteLimit)
             {
                 connectionId2,
                 TConnectionState{
-                    .UpdateEpoch = 0,
                     .Offer = {{TSystemTimestamp(12), 100}, {TSystemTimestamp(5), 200}},
                     .FreshOffer = true,
                 },
             },
         },
-        .RecalculateCounter = 0,
         .LimitUsageState = MakeLimitState(1000),
     };
-    TInputBuffer::RecalculateStreamLimits(streamState);
+    TInputBuffer::RecalculateStreamLimits(streamState, TInstant::Zero(), TDuration::Max());
     EXPECT_EQ(700, streamState.ConnectionStates.at(connectionId1).InflatedByteLimit);
     EXPECT_EQ(200, streamState.ConnectionStates.at(connectionId2).InflatedByteLimit);
+
+    auto idle = TGuid::Create();
+    streamState.ConnectionStates[idle] = {};
+    streamState.LimitUsageState->SetLimitBytes(3000);
+    TInputBuffer::RecalculateStreamLimits(streamState, TInstant::Zero(), TDuration::Max());
+    EXPECT_EQ(1800, GetOrCrash(streamState.ConnectionStates, connectionId1).InflatedByteLimit);
+    EXPECT_EQ(600, GetOrCrash(streamState.ConnectionStates, connectionId2).InflatedByteLimit);
+    EXPECT_EQ(300, GetOrCrash(streamState.ConnectionStates, idle).InflatedByteLimit);
 }
 
 TEST(TInputBufferRecalculateStreamLimitsTest, Cleanup)
@@ -197,28 +191,27 @@ TEST(TInputBufferRecalculateStreamLimitsTest, Cleanup)
             {
                 connectionId1,
                 TConnectionState{
-                    .UpdateEpoch = 100,
                     .Offer = {{TSystemTimestamp(10), 800}, {TSystemTimestamp(9), 400}, {TSystemTimestamp(6), 200}, {TSystemTimestamp(5), 100}},
                     .FreshOffer = true,
                     .InflatedByteLimit = 100500,
+                    .LastActivityTime = TInstant::Seconds(1),
                 },
             },
             {
                 connectionId2,
                 TConnectionState{
-                    .UpdateEpoch = 0,
                     .Offer = {{TSystemTimestamp(12), 100}, {TSystemTimestamp(5), 200}},
                     .FreshOffer = true,
                     .InflatedByteLimit = 100500,
                 },
             },
         },
-        .RecalculateCounter = 0,
-        .Epoch = 101,
         .LimitUsageState = MakeLimitState(0),
     };
     streamState.LimitUsageState->SetDiagnosticsEnabled(true);
-    TInputBuffer::RecalculateStreamLimits(streamState);
+    TInputBuffer::RecalculateStreamLimits(streamState, TInstant::Seconds(24), TDuration::Seconds(24));
+    EXPECT_EQ(1800, streamState.Usage.PendingInflatedBytes);
+    TInputBuffer::RecalculateStreamLimits(streamState, TInstant::Seconds(24) + TDuration::MicroSeconds(1), TDuration::Seconds(24));
 
     // Expiring offers count towards demand, but only live connections compete for grants.
     auto diagnostics = streamState.LimitUsageState->ReadInputBufferDiagnostics();
@@ -232,39 +225,32 @@ TEST(TInputBufferRecalculateStreamLimitsTest, Cleanup)
     EXPECT_EQ(0, streamState.ConnectionStates.at(connectionId1).InflatedByteLimit);
 }
 
-TEST(TInputBufferRecalculateStreamLimitsTest, RegrantKeepsStaleConnections)
+TEST(TInputBufferRecalculateStreamLimitsTest, OnlyUnusedGrantsGiveCurrentOfferPriority)
 {
-    auto staleConnectionId = TGuid::Create();
-    auto freshConnectionId = TGuid::Create();
-    TStreamState streamState = {
-        .ConnectionStates = {
-            {
-                staleConnectionId,
-                TConnectionState{
-                    .UpdateEpoch = 0,
-                    .Offer = {{TSystemTimestamp(12), 100}, {TSystemTimestamp(5), 200}},
-                    .InflatedByteLimit = 100500,
-                },
-            },
-            {
-                freshConnectionId,
-                TConnectionState{
-                    .UpdateEpoch = 100,
-                    .Offer = {{TSystemTimestamp(10), 800}, {TSystemTimestamp(9), 400}},
-                },
-            },
-        },
-        .RecalculateCounter = 42,
-        .Epoch = 101,
-        .LimitUsageState = MakeLimitState(1000),
-    };
-    TInputBuffer::RecalculateStreamLimits(streamState, /*collectStaleConnections*/ false);
-    EXPECT_EQ(1500, streamState.Usage.PendingInflatedBytes);
-    ASSERT_TRUE(streamState.ConnectionStates.contains(staleConnectionId));
-    EXPECT_EQ(200, streamState.ConnectionStates.at(staleConnectionId).InflatedByteLimit);
-    EXPECT_EQ(400, streamState.ConnectionStates.at(freshConnectionId).InflatedByteLimit);
-    EXPECT_EQ(101, streamState.Epoch);
-    EXPECT_EQ(42, streamState.RecalculateCounter);
+    for (bool empty : {false, true}) {
+        TStreamState streamState = {.LimitUsageState = MakeLimitState(1)};
+        auto& expired = streamState.ConnectionStates[TGuid::Create()];
+        expired.FreshOffer = true;
+        expired.InflatedByteLimit = 200;
+        if (!empty) {
+            expired.Offer = {{TSystemTimestamp(1), 200}};
+            expired.Acquire(100);
+        }
+
+        auto now = TInstant::Seconds(10) + TDuration::MicroSeconds(1);
+        auto& first = streamState.ConnectionStates[TGuid::Create()];
+        auto& current = streamState.ConnectionStates[TGuid::Create()];
+        first.Offer = {{TSystemTimestamp(2), 100}};
+        current.Offer = {{TSystemTimestamp(3), 100}};
+        for (auto* connection : {&first, &current}) {
+            connection->FreshOffer = true;
+            connection->RecordActivity(now);
+        }
+
+        TInputBuffer::RecalculateStreamLimits(streamState, now, TDuration::Seconds(10), /*connectionIndex*/ nullptr, &current);
+        EXPECT_EQ(100, first.InflatedByteLimit);
+        EXPECT_EQ(0, current.InflatedByteLimit);
+    }
 }
 
 TEST(TInputBufferRecalculateStreamLimitsTest, PendingSize)
@@ -289,7 +275,7 @@ TEST(TInputBufferRecalculateStreamLimitsTest, PendingSize)
         .LimitUsageState = MakeLimitState(1000),
     };
 
-    TInputBuffer::RecalculateStreamLimits(streamState);
+    TInputBuffer::RecalculateStreamLimits(streamState, TInstant::Zero(), TDuration::Max());
     EXPECT_EQ(1500, streamState.Usage.PendingInflatedBytes);
 }
 
@@ -346,14 +332,14 @@ TEST(TInputBufferOfferedRateTest, EstimatesProducerRateFromBacklogSpan)
     auto& second = streamState.ConnectionStates[TGuid::Create()];
     second.Offer = {{TSystemTimestamp(998), 10'000'000}};
 
-    TInputBuffer::RecalculateStreamLimits(streamState, /*collectStaleConnections*/ true);
+    TInputBuffer::RecalculateStreamLimits(streamState, TInstant::Zero(), TDuration::Max());
     EXPECT_DOUBLE_EQ(streamState.LimitUsageState->GetOfferedInflatedBytesPerSecond(), 30'000'000.0 / 8);
 
     // Empty backlog: no estimate.
     for (auto& [connectionId, connectionState] : streamState.ConnectionStates) {
         connectionState.Offer.clear();
     }
-    TInputBuffer::RecalculateStreamLimits(streamState, /*collectStaleConnections*/ true);
+    TInputBuffer::RecalculateStreamLimits(streamState, TInstant::Zero(), TDuration::Max());
     EXPECT_EQ(0, streamState.Usage.PendingInflatedBytes);
     EXPECT_DOUBLE_EQ(streamState.LimitUsageState->GetOfferedInflatedBytesPerSecond(), 0.0);
 }
@@ -367,7 +353,7 @@ TEST(TInputBufferOfferedRateTest, SingleTimestampBacklogIsCappedByAcceptedHistor
     // cold-start estimate claims the whole backlog per second.
     auto& connection = streamState.ConnectionStates[TGuid::Create()];
     connection.Offer = {{TSystemTimestamp(1000), 500'000'000}};
-    TInputBuffer::RecalculateStreamLimits(streamState, /*collectStaleConnections*/ true);
+    TInputBuffer::RecalculateStreamLimits(streamState, TInstant::Zero(), TDuration::Max());
     EXPECT_DOUBLE_EQ(streamState.LimitUsageState->GetOfferedInflatedBytesPerSecond(), 500'000'000.0);
 
     // With a steady 10 MB/s accepted history the same announcement is capped by
@@ -375,7 +361,7 @@ TEST(TInputBufferOfferedRateTest, SingleTimestampBacklogIsCappedByAcceptedHistor
     for (i64 ts = 700; ts <= 1000; ++ts) {
         streamState.OfferedRateEstimator->RecordAccepted(10'000'000, ts);
     }
-    TInputBuffer::RecalculateStreamLimits(streamState, /*collectStaleConnections*/ true);
+    TInputBuffer::RecalculateStreamLimits(streamState, TInstant::Zero(), TDuration::Max());
     const double capped = streamState.LimitUsageState->GetOfferedInflatedBytesPerSecond();
     EXPECT_GE(capped, 10'000'000.0);
     EXPECT_LE(capped, 100'000'000.0);
@@ -387,16 +373,16 @@ TEST(TInputBufferOfferedRateTest, DiagnosticsAreCollectedOnlyWhenEnabled)
     streamState.LimitUsageState = MakeLimitState(1000);
     streamState.ConnectionStates[TGuid::Create()].Offer = {{TSystemTimestamp(990), 200}};
 
-    TInputBuffer::RecalculateStreamLimits(streamState, /*collectStaleConnections*/ true);
+    TInputBuffer::RecalculateStreamLimits(streamState, TInstant::Zero(), TDuration::Max());
     EXPECT_FALSE(streamState.LimitUsageState->ReadInputBufferDiagnostics());
 
     streamState.LimitUsageState->SetDiagnosticsEnabled(true);
-    TInputBuffer::RecalculateStreamLimits(streamState, /*collectStaleConnections*/ true);
+    TInputBuffer::RecalculateStreamLimits(streamState, TInstant::Zero(), TDuration::Max());
     EXPECT_TRUE(streamState.LimitUsageState->ReadInputBufferDiagnostics());
 
     streamState.LimitUsageState->SetDiagnosticsEnabled(false);
     EXPECT_FALSE(streamState.LimitUsageState->ReadInputBufferDiagnostics());
-    TInputBuffer::RecalculateStreamLimits(streamState, /*collectStaleConnections*/ true);
+    TInputBuffer::RecalculateStreamLimits(streamState, TInstant::Zero(), TDuration::Max());
     EXPECT_FALSE(streamState.LimitUsageState->ReadInputBufferDiagnostics());
 }
 
@@ -509,11 +495,12 @@ protected:
     const TStreamId Other_{"other"};
     const TJobId JobId_{TGuid::Create()};
     const TGuid Connection_ = TGuid::Create();
-    const TStreamLimitUsageStatePtr InputUsage_ = MakeLimitState(10'000);
     const TStreamLimitUsageStatePtr OtherUsage_ = MakeLimitState(10'000);
     const std::shared_ptr<TInstant> Now_ = std::make_shared<TInstant>(TInstant::Zero());
 
+    TStreamLimitUsageStatePtr InputUsage_ = MakeLimitState(10'000);
     IInputBufferPtr Buffer_;
+    TOfferTiming OfferTiming_ = GetDefaultOfferTiming();
 
     void SetUp() override
     {
@@ -554,13 +541,45 @@ protected:
         IInputBuffer::TConnectionOffer offer = {},
         IInputBuffer::TMessageBatches batches = {})
     {
-        return NConcurrency::WaitFor(Buffer_->PushMessages(connectionId, std::move(offer), std::move(batches), /*onProcessed*/ {}))
+        return NConcurrency::WaitFor(Buffer_->PushMessages(connectionId, std::move(offer), std::move(batches), /*onProcessed*/ {}, OfferTiming_))
             .ValueOrThrow();
     }
 
     IInputBuffer::TPushResult Offer(TGuid connectionId, const TStreamId& streamId)
     {
         return Push(connectionId, {{streamId, {{TSystemTimestamp(100), 500}}}});
+    }
+
+    void StartOfferRounds(i64 limit, int multiplier = 3, TDuration period = TDuration::Seconds(2))
+    {
+        *Now_ = TInstant::Zero();
+        InputUsage_ = MakeLimitState(limit);
+        Buffer_ = CreateBuffer(JobId_, {{Input_, InputUsage_}, {Other_, OtherUsage_}}, GetSyncInvoker());
+        SetIdleTimeout(TDuration::Zero());
+        auto spec = New<TDynamicMessageDistributorSpec>();
+        spec->SendQueueBatchDuration = period;
+        spec->OfferRecalculationPeriodMultiplier = multiplier;
+        OfferTiming_ = MakeOfferTiming(*spec);
+    }
+
+    void RegisterIdlePeers()
+    {
+        Push(Connection_, {{Input_, {}}});
+        for (int index = 1; index < 32; ++index) {
+            Push(TGuid::Create(), {{Input_, {}}});
+        }
+    }
+
+    i64 Poll(TGuid connection, ui64 timestamp, i64 size)
+    {
+        auto result = Push(connection, {{Input_, {{TSystemTimestamp(timestamp), size}}}});
+        for (auto [stream, grant] : result.ConnectionLimits) {
+            if (stream == InputIndex) {
+                return grant;
+            }
+        }
+
+        return 0;
     }
 
     static TInputMessageConstPtr MakeMessage(const TStreamId& streamId, TStringBuf messageId, ui64 timestamp = 100)
@@ -574,8 +593,284 @@ protected:
     }
 };
 
+TEST_F(TInputBufferPushTest, SparseOffersWaitAtMostOnePeriod)
+{
+    auto message = MakeMessage(Input_, "a");
+    const auto size = InflatedByteSize(message->ByteSize);
+    for (int limit : {10'000, 1, 0}) {
+        StartOfferRounds(limit);
+        RegisterIdlePeers();
+        *Now_ = TInstant::Seconds(6) - TDuration::MicroSeconds(1);
+        EXPECT_EQ(limit == 10'000 ? 281 : 0, Poll(Connection_, /*timestamp*/ 100, size));
+        *Now_ = TInstant::Seconds(6);
+        if (limit == 0) {
+            EXPECT_EQ(0, Poll(Connection_, /*timestamp*/ 100, size));
+            InputUsage_->SetLimitBytes(1);
+        }
+
+        EXPECT_GE(Poll(Connection_, /*timestamp*/ 100, size), size);
+        EXPECT_THAT(Push(Connection_, /*offer*/ {}, {{message}}).DeliveryStates, ElementsAre(EMessageDeliveryState::Accepted));
+    }
+}
+
+TEST_F(TInputBufferPushTest, OnlyStreamOffersCountTowardsRound)
+{
+    StartOfferRounds(/*limit*/ 1);
+    RegisterIdlePeers();
+    for (int index = 1; index < 32; ++index) {
+        Push(Connection_);
+        EXPECT_EQ(0, Poll(Connection_, /*timestamp*/ 100, /*size*/ 600));
+    }
+
+    EXPECT_EQ(600, Poll(Connection_, /*timestamp*/ 100, /*size*/ 600));
+}
+
+TEST_F(TInputBufferPushTest, SilentOfferExpiresWithOrWithoutPolling)
+{
+    for (int interval : {2, 25}) {
+        StartOfferRounds(/*limit*/ 0);
+        RegisterIdlePeers();
+        auto silent = TGuid::Create();
+        InputUsage_->SetLimitBytes(1);
+        ASSERT_EQ(600, Poll(silent, /*timestamp*/ 1, /*size*/ 600));
+        Offer(silent, Other_);
+        const int grantTime = interval == 2 ? 30 : 25;
+        for (int second = 0; second < grantTime; second += interval) {
+            *Now_ = TInstant::Seconds(second);
+            EXPECT_EQ(0, Poll(Connection_, /*timestamp*/ 2, /*size*/ 600));
+        }
+
+        *Now_ = TInstant::Seconds(grantTime);
+        EXPECT_EQ(600, Poll(Connection_, /*timestamp*/ 2, /*size*/ 600));
+        EXPECT_EQ(600, InputUsage_->Read().PendingInflatedBytes);
+        EXPECT_THAT(Push(silent).ConnectionLimits, ElementsAre(Pair(OtherIndex, 9000)));
+    }
+}
+
+TEST_F(TInputBufferPushTest, TimingChangesUseExistingActivityAndRoundTimes)
+{
+    StartOfferRounds(/*limit*/ 1);
+    RegisterIdlePeers();
+    auto spec = New<TDynamicMessageDistributorSpec>();
+    spec->SendQueueBatchDuration = TDuration::Seconds(2);
+    *Now_ = TInstant::Seconds(4);
+    EXPECT_EQ(0, Poll(Connection_, /*timestamp*/ 1, /*size*/ 600));
+    spec->OfferRecalculationPeriodMultiplier = 2;
+    OfferTiming_ = MakeOfferTiming(*spec);
+    EXPECT_EQ(600, Poll(Connection_, /*timestamp*/ 1, /*size*/ 600));
+
+    auto peer = TGuid::Create();
+    *Now_ = TInstant::Seconds(3);
+    Poll(Connection_, /*timestamp*/ 1, /*size*/ 700);
+    *Now_ = TInstant::Seconds(7);
+    EXPECT_EQ(0, Poll(peer, /*timestamp*/ 2, /*size*/ 600));
+    EXPECT_EQ(600, InputUsage_->Read().PendingInflatedBytes);
+    spec->SendQueueBatchDuration = TDuration::Seconds(1);
+    OfferTiming_ = MakeOfferTiming(*spec);
+    EXPECT_EQ(0, Poll(peer, /*timestamp*/ 2, /*size*/ 600));
+    EXPECT_EQ(1300, InputUsage_->Read().PendingInflatedBytes);
+
+    spec->OfferGCTimeoutMultiplier = 1;
+    OfferTiming_ = MakeOfferTiming(*spec);
+    *Now_ = TInstant::Seconds(12);
+    EXPECT_EQ(0, Poll(peer, /*timestamp*/ 2, /*size*/ 600));
+    spec->PushMessagesTimeout = TDuration::Seconds(9);
+    OfferTiming_ = MakeOfferTiming(*spec);
+    *Now_ = TInstant::Seconds(14) + TDuration::MicroSeconds(1);
+    EXPECT_EQ(600, Poll(peer, /*timestamp*/ 2, /*size*/ 600));
+    EXPECT_EQ(600, InputUsage_->Read().PendingInflatedBytes);
+}
+
+TEST_F(TInputBufferPushTest, ZeroAndSaturatedOfferTiming)
+{
+    auto spec = New<TDynamicMessageDistributorSpec>();
+    spec->SendQueueBatchDuration = TDuration::Zero();
+    spec->PushMessagesTimeout = TDuration::Zero();
+    auto timing = MakeOfferTiming(*spec);
+    EXPECT_EQ(TDuration::Zero(), timing.RecalculationPeriod);
+    EXPECT_EQ(TDuration::Zero(), timing.GCTimeout);
+
+    InputUsage_->SetLimitBytes(1);
+    RegisterIdlePeers();
+    OfferTiming_ = timing;
+    EXPECT_EQ(600, Poll(Connection_, /*timestamp*/ 1, /*size*/ 600));
+    auto peer = TGuid::Create();
+    EXPECT_EQ(0, Poll(peer, /*timestamp*/ 2, /*size*/ 600));
+    *Now_ += TDuration::MicroSeconds(1);
+    EXPECT_EQ(600, Poll(peer, /*timestamp*/ 2, /*size*/ 600));
+
+    spec->SendQueueBatchDuration = TDuration::Max();
+    spec->PushMessagesTimeout = TDuration::Seconds(10);
+    timing = MakeOfferTiming(*spec);
+    EXPECT_EQ(TDuration::Max(), timing.RecalculationPeriod);
+    EXPECT_EQ(TDuration::Max(), timing.GCTimeout);
+}
+
+TEST_F(TInputBufferPushTest, ExtractionCollectsOnlyExpiredConnections)
+{
+    Offer(Connection_, Input_);
+    auto peer = TGuid::Create();
+    auto extract = [&] (TStringBuf messageId) {
+        Push(peer, /*offer*/ {}, {{MakeMessage(Input_, messageId)}});
+        NConcurrency::WaitFor(Buffer_->GetInputBatch({Input_}))
+            .ThrowOnError();
+    };
+
+    for (int index = 0; index < 20; ++index) {
+        extract(ToString(index));
+    }
+
+    EXPECT_THAT(Push(Connection_).ConnectionLimits, Contains(Pair(InputIndex, ::testing::Gt(0))));
+
+    OfferTiming_.GCTimeout += TDuration::Seconds(1);
+    *Now_ += OfferTiming_.GCTimeout;
+    extract("at-deadline");
+    EXPECT_THAT(Push(Connection_).ConnectionLimits, Contains(Pair(InputIndex, ::testing::Gt(0))));
+
+    *Now_ += TDuration::MicroSeconds(1);
+    extract("past-deadline");
+    EXPECT_TRUE(Push(Connection_).ConnectionLimits.empty());
+    EXPECT_THAT(Push(peer).ConnectionLimits, ElementsAre(Pair(InputIndex, 9000)));
+}
+
+TEST_F(TInputBufferPushTest, SlowSendersKeepTheEarliestGrant)
+{
+    auto message = MakeMessage(Input_, "a");
+    const auto size = InflatedByteSize(message->ByteSize);
+    std::vector<TGuid> connections;
+    for (int index = 0; index < 16; ++index) {
+        connections.push_back(TGuid::Create());
+    }
+
+    for (int multiplier : {3, 2}) {
+        StartOfferRounds(/*limit*/ 0, multiplier);
+        for (int second = 1; second <= 31; ++second) {
+            *Now_ = TInstant::Seconds(second);
+            if (second == 16) {
+                InputUsage_->SetLimitBytes(1);
+            }
+
+            const int sender = (second - 1) % 16 + 1;
+            const auto timestamp = sender % 2 == 1 ? 16 - sender : 16 + sender;
+            EXPECT_EQ(second == 31 ? size : 0, Poll(connections[sender - 1], timestamp, size));
+        }
+
+        EXPECT_THAT(Push(connections[14], /*offer*/ {}, {{message}}).DeliveryStates, ElementsAre(EMessageDeliveryState::Accepted));
+    }
+}
+
+TEST_F(TInputBufferPushTest, ExpiredWinnerYieldsToCurrentSender)
+{
+    auto message = MakeMessage(Input_, "a");
+    const auto size = InflatedByteSize(message->ByteSize);
+    auto senderA = TGuid::Create();
+    auto senderB = TGuid::Create();
+    auto senderC = TGuid::Create();
+    auto senderD = TGuid::Create();
+
+    auto check = [&] (int multiplier, int startB, int startC, int startD, int grantTime) {
+        StartOfferRounds(/*limit*/ 0, multiplier);
+        Poll(senderB, /*timestamp*/ 2, size);
+        Poll(senderC, /*timestamp*/ 3, size);
+        Poll(senderD, /*timestamp*/ 4, size);
+        Poll(senderD, /*timestamp*/ 4, size);
+
+        // Simulate in deciseconds until a sender receives the replacement grant.
+        for (int time = 1; time <= grantTime; ++time) {
+            *Now_ = TInstant::MilliSeconds(time * 100);
+            if (time == 25) {
+                InputUsage_->SetLimitBytes(1);
+            }
+
+            if (time == 10) {
+                EXPECT_EQ(0, Poll(senderA, /*timestamp*/ 1, size));
+            }
+
+            if (time % 50 == startB) {
+                EXPECT_EQ(0, Poll(senderB, /*timestamp*/ 2, size));
+            }
+
+            if ((time - startC) % 30 == 0) {
+                EXPECT_EQ(time == grantTime ? size : 0, Poll(senderC, /*timestamp*/ 3, size));
+            }
+
+            if ((time - startD) % 30 == 0) {
+                EXPECT_EQ(time == grantTime ? size : 0, Poll(senderD, /*timestamp*/ 4, size));
+            }
+        }
+
+        auto winner = (grantTime - startC) % 30 == 0 ? senderC : senderD;
+        EXPECT_THAT(Push(winner, /*offer*/ {}, {{message}}).DeliveryStates, ElementsAre(EMessageDeliveryState::Accepted));
+    };
+
+    check(/*multiplier*/ 3, /*startB*/ 21, /*startC*/ 25, /*startD*/ 30, /*grantTime*/ 265);
+    check(/*multiplier*/ 2, /*startB*/ 21, /*startC*/ 25, /*startD*/ 30, /*grantTime*/ 295);
+    check(/*multiplier*/ 3, /*startB*/ 11, /*startC*/ 2, /*startD*/ 12, /*grantTime*/ 282);
+}
+
+TEST_F(TInputBufferPushTest, FastSenderProgressesBetweenAlternatingSlowSenders)
+{
+    auto message = MakeMessage(Input_, "a");
+    const auto size = InflatedByteSize(message->ByteSize);
+    for (int multiplier : {3, 2}) {
+        StartOfferRounds(/*limit*/ 1, multiplier);
+        RegisterIdlePeers();
+        const int grantTime = multiplier == 3 ? 30 : 28;
+        for (int second = 0; second <= grantTime; second += 2) {
+            *Now_ = TInstant::Seconds(second);
+            if (second % 16 == 0) {
+                EXPECT_EQ(0, Poll(TGuid::Create(), second + 1, size));
+            }
+
+            EXPECT_EQ(second == grantTime ? size : 0, Poll(Connection_, /*timestamp*/ 100, size));
+        }
+
+        EXPECT_THAT(Push(Connection_, /*offer*/ {}, {{message}}).DeliveryStates, ElementsAre(EMessageDeliveryState::Accepted));
+    }
+}
+
+TEST_F(TInputBufferPushTest, RoundFrequency)
+{
+    auto countRounds = [&] (int periodMs, int intervalMs, int multiplier) {
+        StartOfferRounds(/*limit*/ 1, multiplier, TDuration::MilliSeconds(periodMs));
+
+        std::vector<TGuid> connections;
+        for (int index = 0; index < 100; ++index) {
+            connections.push_back(TGuid::Create());
+            Poll(connections.back(), /*timestamp*/ 1, /*size*/ 600);
+        }
+
+        // Finish the round that began with 64 connections.
+        for (int index = 0; index < 28; ++index) {
+            Poll(connections[index], /*timestamp*/ 1, /*size*/ 600);
+        }
+
+        int rounds = 0;
+        auto pending = InputUsage_->Read().PendingInflatedBytes;
+        for (int index = 1; index <= 10'000; ++index) {
+            *Now_ = TInstant::MilliSeconds(index * intervalMs / 100);
+            Poll(connections[index % 100], /*timestamp*/ 1, /*size*/ 600 + index);
+            auto nextPending = InputUsage_->Read().PendingInflatedBytes;
+            if (pending != nextPending) {
+                ++rounds;
+                pending = nextPending;
+            }
+        }
+
+        return rounds;
+    };
+
+    EXPECT_EQ(100, countRounds(/*periodMs*/ 100, /*intervalMs*/ 100, /*multiplier*/ 3));
+    EXPECT_EQ(100, countRounds(/*periodMs*/ 100, /*intervalMs*/ 300, /*multiplier*/ 3));
+    EXPECT_EQ(166, countRounds(/*periodMs*/ 100, /*intervalMs*/ 500, /*multiplier*/ 3));
+    EXPECT_EQ(250, countRounds(/*periodMs*/ 100, /*intervalMs*/ 500, /*multiplier*/ 2));
+    EXPECT_EQ(100, countRounds(/*periodMs*/ 2000, /*intervalMs*/ 5000, /*multiplier*/ 3));
+    EXPECT_EQ(125, countRounds(/*periodMs*/ 2000, /*intervalMs*/ 5000, /*multiplier*/ 2));
+}
+
 TEST_F(TInputBufferPushTest, IdleLimitExpiresPerConnectionAndStream)
 {
+    OfferTiming_.GCTimeout = TDuration::Minutes(11);
     Offer(Connection_, Input_);
     *Now_ += TDuration::Minutes(10) - TDuration::MicroSeconds(1);
     auto peer = TGuid::Create();
@@ -684,11 +979,13 @@ TEST_F(TInputBufferPushTest, ConnectionLimitsSurviveGrowthAndExpirePerStream)
         Offer(active, Input_);
     }
 
+    EXPECT_THAT(Push(Connection_).ConnectionLimits, Contains(Pair(InputIndex, ::testing::Gt(0))));
+
+    *Now_ += GetDefaultOfferTiming().GCTimeout + TDuration::MicroSeconds(1);
+    Offer(active, Input_);
     EXPECT_THAT(Push(Connection_).ConnectionLimits, ElementsAre(Pair(OtherIndex, 9000)));
 
-    for (int index = 0; index < 20; ++index) {
-        Offer(active, Other_);
-    }
+    Offer(active, Other_);
 
     EXPECT_TRUE(Push(Connection_).ConnectionLimits.empty());
 
@@ -714,6 +1011,62 @@ TEST_F(TInputBufferPushTest, PushReturnsDeliveryStatesInRecordOrder)
         {{MakeMessage(Input_, "a")}, {MakeMessage(Input_, "b")}});
     EXPECT_THAT(result.DeliveryStates, ElementsAre(EMessageDeliveryState::Accepted, EMessageDeliveryState::CongestionDeclined));
     EXPECT_TRUE(result.ConnectionLimits.empty());
+}
+
+TEST_F(TInputBufferPushTest, PushRpcUsesReceiverOfferTiming)
+{
+    auto queue = New<NConcurrency::TActionQueue>("MessageService");
+    InputUsage_->SetLimitBytes(1);
+    Buffer_ = CreateBuffer(JobId_, {{Input_, InputUsage_}, {Other_, OtherUsage_}}, queue->GetInvoker());
+    RegisterIdlePeers();
+    auto manager = CreateInputManager();
+    manager->AddJob(JobId_, Buffer_);
+    auto jobDirectory = CreateJobDirectory(/*converterCache*/ nullptr, NLogging::TLogger());
+    auto state = New<TVersionedStreamSpecStorageState>();
+    auto streamSpec = New<TStreamSpec>();
+    streamSpec->Schema = New<NTableClient::TTableSchema>();
+    state->GetValue()->StreamSpecs[Input_][TStreamSpecId(1)] = streamSpec;
+    auto storage = New<TStreamSpecStorage>(state, /*converterCache*/ nullptr);
+    auto service = CreateMessageService(manager, jobDirectory, /*authenticator*/ nullptr, storage, queue->GetInvoker());
+    auto server = NRpc::CreateLocalServer();
+    server->RegisterService(service);
+    server->Start();
+
+    TMessageServiceProxy proxy(NRpc::CreateLocalChannel(server));
+    auto poll = [&] (int timestamp) {
+        auto request = proxy.PushMessages();
+        auto* job = request->add_jobs();
+        NYT::ToProto(job->mutable_job_id(), JobId_);
+        auto* offer = job->add_offers();
+        offer->set_stream_spec_id(ToProto(TStreamSpecId(1)));
+        offer->add_min_order_timestamps(timestamp);
+        offer->add_inflated_byte_sizes(600);
+        request->Attachments().push_back(TMessageBatchSerializer(storage->GetStreamSpecs()).Finish());
+        auto reply = NConcurrency::WaitFor(request->Invoke())
+            .ValueOrThrow();
+        TConnectionGrants grants;
+        grants.AddJob(JobId_, BuildInputStreamOrder({Input_, Other_}));
+        return grants.Decode(reply->Attachments());
+    };
+
+    auto spec = New<TDynamicMessageDistributorSpec>();
+    spec->SendQueueBatchDuration = TDuration::Seconds(2);
+    service->Reconfigure(*spec);
+    *Now_ = TInstant::Seconds(4);
+    EXPECT_EQ(0, poll(/*timestamp*/ 200));
+    spec->OfferRecalculationPeriodMultiplier = 2;
+    service->Reconfigure(*spec);
+    EXPECT_EQ(1, poll(/*timestamp*/ 100));
+
+    spec->OfferGCTimeoutMultiplier = 1;
+    service->Reconfigure(*spec);
+    *Now_ = TInstant::Seconds(16);
+    EXPECT_EQ(0, poll(/*timestamp*/ 300));
+    *Now_ = TInstant::Seconds(20);
+    EXPECT_EQ(1, poll(/*timestamp*/ 400));
+
+    NConcurrency::WaitFor(server->Stop())
+        .ThrowOnError();
 }
 
 TEST_F(TInputBufferPushTest, PushRpcPreservesSlotsAcrossRepeatedAndUnknownJobs)

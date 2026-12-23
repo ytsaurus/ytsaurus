@@ -2,6 +2,7 @@
 #include <yt/yt/flow/library/cpp/worker/input_manager.h>
 #include <yt/yt/flow/library/cpp/worker/job_tracker.h>
 #include <yt/yt/flow/library/cpp/worker/message_distributor.h>
+#include <yt/yt/flow/library/cpp/worker/message_service.h>
 
 #include <yt/yt/flow/library/cpp/common/controller/worker_tracker_service_proxy.h>
 
@@ -277,6 +278,12 @@ protected:
             ControlQueue_->GetInvoker(),
             New<TFakeChannelFactory>(Server_),
             MessageDistributor_,
+            CreateMessageService(
+                CreateInputManager(),
+                JobDirectory_,
+                /*authenticator*/ nullptr,
+                StreamSpecStorage_,
+                ServiceQueue_->GetInvoker()),
             JobDirectory_,
             StreamSpecStorage_,
             /*ignoreSingletonsDynamicConfig*/ true,

@@ -18,6 +18,17 @@ namespace NYT::NFlow::NWorker {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TOfferTiming
+{
+    TDuration RecalculationPeriod;
+    TDuration GCTimeout;
+};
+
+TOfferTiming MakeOfferTiming(const TDynamicMessageDistributorSpec& spec);
+TOfferTiming GetDefaultOfferTiming();
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct IInputBuffer
     : public TRefCounted
 {
@@ -72,7 +83,8 @@ struct IInputBuffer
         TGuid connectionId,
         TConnectionOffer offer,
         TMessageBatches batches,
-        TOnProcessedCallback onProcessed) = 0;
+        TOnProcessedCallback onProcessed,
+        TOfferTiming offerTiming = GetDefaultOfferTiming()) = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(IInputBuffer);
