@@ -1058,34 +1058,53 @@ class TestReplicatedDynamicTables(TestReplicatedDynamicTablesBase):
 
     @authors("akozhikhov")
     @pytest.mark.parametrize("preserve_timestamps", [False, True])
-    def test_sorted_replication_ignores_hunk_storage(self, preserve_timestamps):
+    def test_sorted_replication_log_hunk_storage(self, preserve_timestamps):
         self._create_cells()
+
         schema = self._get_hunk_table_schema(self.SIMPLE_SCHEMA_SORTED, 8)
         self._create_replicated_table("//tmp/t", schema=schema, mount=False)
-        replica_id = create_table_replica(
-            "//tmp/t", self.REPLICA_CLUSTER_NAME, "//tmp/r",
-            attributes={"mode": "async", "preserve_timestamps": preserve_timestamps})
-        self._create_replica_table("//tmp/r", replica_id, schema, mount=False)
+        self._attach_hunk_storage("//tmp/t", "//tmp/h")
+        sync_mount_table("//tmp/t")
 
-        for path, driver in [("//tmp/t", self.primary_driver), ("//tmp/r", self.replica_driver)]:
-            self._attach_hunk_storage(path, "//tmp/h", driver=driver, mount=False)
-            sync_mount_table(path, driver=driver)
-        sync_enable_table_replica(replica_id)
+        replica_ids = {}
+        for mode in ["sync", "async"]:
+            path = f"//tmp/r_{mode}"
+            replica_ids[mode] = create_table_replica(
+                "//tmp/t", self.REPLICA_CLUSTER_NAME, path,
+                attributes={"mode": mode, "preserve_timestamps": preserve_timestamps})
+            replica_schema = schema if mode == "async" else self.SIMPLE_SCHEMA_SORTED
+            self._create_replica_table(path, replica_ids[mode], replica_schema, mount=False)
+            if mode == "async":
+                self._attach_hunk_storage(path, "//tmp/h", driver=self.replica_driver, mount=False)
+            sync_mount_table(path, driver=self.replica_driver)
+        sync_enable_table_replica(replica_ids["sync"])
 
-        rows = [{"key": i, "value1": "large payload" * 20, "value2": i} for i in range(3)]
-        insert_rows("//tmp/t", rows, require_sync_replica=False)
-        wait(lambda: lookup_rows("//tmp/r", [{"key": i} for i in range(3)], driver=self.replica_driver) == rows)
-        delete_rows("//tmp/t", [{"key": 1}], require_sync_replica=False)
-        expected = [rows[0], rows[2]]
-        query = "* from [//tmp/r] order by key limit 100"
-        wait(lambda: select_rows(query, driver=self.replica_driver) == expected)
+        def read_replica(mode):
+            return select_rows(f"* from [//tmp/r_{mode}] order by key limit 100", driver=self.replica_driver)
 
-        sync_unmount_table("//tmp/r", driver=self.replica_driver)
-        sync_mount_table("//tmp/r", driver=self.replica_driver)
-        assert select_rows(query, driver=self.replica_driver) == expected
-        for driver in [self.primary_driver, self.replica_driver]:
-            assert get("//tmp/h/@tablet_state", driver=driver) == "unmounted"
-            assert get("//tmp/h/@chunk_ids", driver=driver) == []
+        values = ["", "short", "boundary", "large payload" * 20, yson.YsonEntity()]
+        rows = [{"key": i, "value1": value, "value2": i} for i, value in enumerate(values)]
+        self._insert_rows_with_hunk_storage("//tmp/t", rows)
+
+        assert read_replica("sync") == rows
+        self._flush_and_check_hunk_chunk_refs("//tmp/t", values[2:4])
+        assert read_replica("async") == []
+        sync_enable_table_replica(replica_ids["async"])
+        wait(lambda: read_replica("async") == rows)
+
+        insert_rows("//tmp/t", [{"key": 3, "value1": "tiny"}], update=True)
+        rows[3]["value1"] = "tiny"
+        delete_rows("//tmp/t", [{"key": 2}])
+        expected = [row for row in rows if row["key"] != 2]
+        assert read_replica("sync") == expected
+        wait(lambda: read_replica("async") == expected)
+        self._flush_and_check_hunk_chunk_refs("//tmp/r_sync", [], driver=self.replica_driver)
+        sync_unmount_table("//tmp/r_async", driver=self.replica_driver)
+        sync_mount_table("//tmp/r_async", driver=self.replica_driver)
+        for mode in ["sync", "async"]:
+            assert read_replica(mode) == expected
+        assert get("//tmp/h/@tablet_state", driver=self.replica_driver) == "unmounted"
+        assert get("//tmp/h/@chunk_ids", driver=self.replica_driver) == []
 
     @authors("aozeritsky")
     @pytest.mark.parametrize("mode", ["async", "sync"])
