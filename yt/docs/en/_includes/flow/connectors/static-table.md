@@ -22,7 +22,11 @@ The `planned_timestamp_override` parameter selects which input message timestamp
 
 Table attributes determine the table order in every mode. The `idle_watermark_delay` setting applies in `disabled` and `system` modes.
 
-Plans survive restarts and rate changes. Switching replicas or rereading starts a new plan at the current time. Changing the mode after stopping also affects the unfinished table. Planned timestamps may be in the future. Messages with timestamps below an already published watermark are late.
+When the read rate changes, the controller recalculates the schedule for each active range from its original start time. If the rate decreases, the source may have to wait for the next unpublished row. If the rate increases, the lag may temporarily grow.
+
+After a restart, the source replays previously published rows on their original schedule and preserves their timestamps. Unpublished rows follow the updated schedule. The current rate limit applies to both. This behavior applies in all `planned_timestamp_override` modes.
+
+Switching replicas or rereading starts a new plan at the current time. Changing the mode after stopping also affects the unfinished table. Planned timestamps may be in the future. Messages with timestamps below an already published watermark are late.
 
 ### Table metadata {#table-meta}
 
