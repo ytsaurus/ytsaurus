@@ -83,9 +83,12 @@ A declarative declaration of [state](../cpp/state.md#state-joiner) joiners (read
 || `heavy_hitters` | **Type**: [NYT::NFlow::THeavyHittersSpec](./all_yson_structs#NYT_NFlow_THeavyHittersSpec)
 **Default value**: `{}`
 Settings for detecting high-frequency keys. ||
-|| `pivot_finder` | **Type**: [NYT::NFlow::TPivotFinderSpec](./all_yson_structs#NYT_NFlow_TPivotFinderSpec)
-**Default value**: `{}`
- ||
+|| `pivot_finder` | **Type**: `std::optional<`[NYT::NFlow::TPivotFinderSpec](./all_yson_structs#NYT_NFlow_TPivotFinderSpec)`>`
+Jobs compute pivot keys only from input stream keys. A job with only a source or only a key visitor produces no pivots, even with `pivot_finder = {}`.
+
+By default, jobs compute pivots when the controller needs them to split key ranges. Workers also compute pivots if `experimental_enable_non_uint_key` is enabled but the range partitioning settings are unavailable. Set `pivot_finder` to enable this calculation for any partitioning mode. An empty map (`{}`) uses the default settings. A `part_count` of 0 or 1 disables the calculation.
+
+Earlier versions saved the default `pivot_finder` settings in the static spec even when you omitted this field. Flow treats those settings as explicit. To use the new default after upgrading, reapply the original static spec without `pivot_finder`. ||
 || `input_ordering` | **Type**: `NYT::TIntrusivePtr<`[NYT::NFlow::TInputOrderingSpec](./all_yson_structs#NYT_NFlow_TInputOrderingSpec)`>`
 **Default value**: `{}`
 Settings for the processing order of input streams. ||

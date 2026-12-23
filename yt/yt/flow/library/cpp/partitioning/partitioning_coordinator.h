@@ -260,7 +260,7 @@ private:
         TDynamicPartitioningSpecPtr PartitioningSpec;
         THashSet<TStreamId> TimerStreamIds;
         bool FirstKeyIsUint = false;
-        bool EnableNonUintKey = false;
+        bool NeedsPivots = false;
     };
 
     struct TInputAutoPartitioningContext
@@ -335,7 +335,7 @@ private:
         const TFlowViewPtr& flowView);
 
     TRangePartitioningParameters BuildRangePartitioningParameters(
-        TDynamicPartitioningSpecPtr partitioningSpec,
+        const TPartitioningDescription::TRange& rangeDescription,
         const TComputationId& computationId,
         const TFlowViewPtr& flowView) const;
 

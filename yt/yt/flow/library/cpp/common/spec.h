@@ -710,7 +710,7 @@ struct TComputationSpec
 
 
     THeavyHittersSpec HeavyHitters;
-    TPivotFinderSpec PivotFinder;
+    std::optional<TPivotFinderSpec> PivotFinder;
 
     TInputOrderingSpecPtr InputOrdering;
 
@@ -731,6 +731,8 @@ struct TComputationSpec
     ETimerStoreBackend TimerStoreBackend{};
     NYTree::TSize TimerPageSize;
 
+    bool NeedsPivots(const TPartitioningSpecPtr& partitioning) const;
+    std::optional<TPivotFinderSpec> ResolvePivotFinder(const TPartitioningSpecPtr& partitioning) const;
     bool UsesRangePartitioning() const;
     void ValidateRangePartitioning() const;
 

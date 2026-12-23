@@ -696,10 +696,7 @@ void TPartitioningCoordinator::DoComputationPartitioning(
 
         TInputAutoPartitioningContext context(flowView, grouped.RangePartitions);
         context.MaxSinkChannelCount = rangeDescription->MaxSinkChannelCount;
-        auto parameters = BuildRangePartitioningParameters(
-            rangeDescription->DynamicPartitioningSpec,
-            computationId,
-            flowView);
+        auto parameters = BuildRangePartitioningParameters(*rangeDescription, computationId, flowView);
         if (rangeDescription->PartitioningSpec->KeyCountPartitioning->Enable) {
             auto result = state.KeyCount->Partition(
                 computationId,
@@ -929,13 +926,13 @@ void TPartitioningCoordinator::DoComputationPartitioning(
 
 TPartitioningCoordinator::TRangePartitioningParameters
 TPartitioningCoordinator::BuildRangePartitioningParameters(
-    TDynamicPartitioningSpecPtr partitioningSpec,
+    const TPartitioningDescription::TRange& rangeDescription,
     const TComputationId& computationId,
     const TFlowViewPtr& flowView) const
 {
     TRangePartitioningParameters parameters;
     parameters.ComputationId = computationId;
-    parameters.PartitioningSpec = std::move(partitioningSpec);
+    parameters.PartitioningSpec = rangeDescription.DynamicPartitioningSpec;
 
     const auto& computationSpec = GetOrCrash(
         flowView->State->ExecutionSpec->PipelineSpec->GetValue()->Computations,
@@ -947,8 +944,7 @@ TPartitioningCoordinator::BuildRangePartitioningParameters(
         NTableClient::ESimpleLogicalValueType::Uint64);
     parameters.FirstKeyIsUint =
         *computationSpec->GroupBySchema->Columns()[0].LogicalType() == *uintType;
-    parameters.EnableNonUintKey = computationSpec->ExperimentalEnableNonUintKey.value_or(
-        TComputationSpec::ExperimentalEnableNonUintKeyDefault);
+    parameters.NeedsPivots = computationSpec->NeedsPivots(rangeDescription.PartitioningSpec);
     return parameters;
 }
 
@@ -1630,7 +1626,7 @@ void TPartitioningCoordinator::InputAutoPartitioningBuildRanges(
 
     const auto& Logger = state.Logger;
 
-    if (!parameters.EnableNonUintKey) {
+    if (!parameters.NeedsPivots) {
         YT_VERIFY(parameters.FirstKeyIsUint);
         context.NewRanges = SplitUintKeyRange(UniversalKeyRange(), context.ProposedCount);
         return;

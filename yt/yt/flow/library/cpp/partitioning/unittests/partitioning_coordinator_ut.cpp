@@ -954,7 +954,7 @@ protected:
         TPartitioningTransactionTest::SetUp();
         const auto& computationSpec = GetOrCrash(Spec_->Computations, ComputationId_);
         computationSpec->ExperimentalEnableNonUintKey = true;
-        computationSpec->PivotFinder.PartCount = 2;
+        computationSpec->PivotFinder.emplace().PartCount = 2;
         FlowView_->State->ExecutionSpec->DynamicPipelineSpec->GetValue()
             ->JobManager->Partitioning->EnableThroughputAutoscaler = false;
         auto& spec = Controller_->PartitioningSpec;
