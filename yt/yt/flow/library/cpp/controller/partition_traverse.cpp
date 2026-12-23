@@ -222,7 +222,8 @@ TPartitionTraverseResult AggregatePartitionTraverse(
         preparedTraverseData = ApplyEventWatermarkComputeRule(
             grouped,
             spec,
-            &result.SourcePolicy);
+            &result.SourcePolicy,
+            sourceProgress.UnavailableGroups);
     } else {
         preparedTraverseData = GetValues(relevantTraverseData);
     }

@@ -233,6 +233,7 @@ TWindowObservations CollectWindowObservations(
             auto& source = snapshot.SourceProgress
                 .ValueOrThrow();
             observation.Groups = std::move(source.Groups);
+            observation.UnavailableGroups = std::move(source.UnavailableGroups);
             nodes.Future = std::move(source.FuturePartitions);
             nodes.ReadAlignmentExcludedKeys = std::move(source.ReadAlignmentExcludedKeys);
             const auto& sources = GetOrCrash(execution->PipelineSpec->GetValue()->Computations, computationId)->SourceStreams;
@@ -268,7 +269,10 @@ bool HasSameProgressCoverage(
     const TComputationProgressObservation& sampled,
     const TComputationProgressObservation& fresh)
 {
-    if (sampled.JobReports.size() != fresh.JobReports.size() || sampled.Groups != fresh.Groups) {
+    if (sampled.JobReports.size() != fresh.JobReports.size() ||
+        sampled.Groups != fresh.Groups ||
+        sampled.UnavailableGroups != fresh.UnavailableGroups)
+    {
         return false;
     }
     for (const auto& [jobId, report] : fresh.JobReports) {

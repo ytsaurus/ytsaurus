@@ -22,7 +22,8 @@ using TNodesByAvailabilityGroupBySource = THashMap<TStreamId, TNodesByAvailabili
 std::vector<TTraverseSnapshot> ApplyEventWatermarkComputeRule(
     const TNodesByAvailabilityGroupBySource& nodesByAvailabilityGroupBySource,
     const TComputationSpecPtr& spec,
-    TSourceWatermarkPolicyResult* policy);
+    TSourceWatermarkPolicyResult* policy,
+    const TUnavailableGroupsBySourceMap& unavailableGroups = {});
 
 struct TSourceWatermarkDiagnostics
 {

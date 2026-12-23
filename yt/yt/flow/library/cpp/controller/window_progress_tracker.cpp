@@ -73,11 +73,13 @@ struct TEventObservation
 {
     TTimestamp Time;
     TTimestamp CommitTimestamp = NullTimestamp;
+    TSystemTimestamp PartitionWitness = PhysicalTime(Time);
+    std::optional<TSystemTimestamp> PartitionUnavailable;
     std::optional<TSystemTimestamp> Unavailable;
 
-    bool SameAs(const TEventObservation& other) const
+    bool HasSamePartitionReport(const TEventObservation& other) const
     {
-        return CommitTimestamp == other.CommitTimestamp && Unavailable == other.Unavailable;
+        return CommitTimestamp == other.CommitTimestamp && PartitionUnavailable == other.PartitionUnavailable;
     }
 };
 
@@ -89,6 +91,7 @@ TEventObservation GetSourceObservation(const TInflightPoint& point, const TEvent
     return {
         .Time = point.CommitTimestamp,
         .CommitTimestamp = point.CommitTimestamp,
+        .PartitionUnavailable = point.UnavailableTimestamp,
         .Unavailable = point.UnavailableTimestamp,
     };
 }
@@ -301,7 +304,7 @@ public:
             health.UnavailableTimestamp = unavailable;
             HealthChanged_ = true;
         }
-        if (job->Point == point && job->Witness == witness) {
+        if (job->Point == point && job->Witness == witness && health.LateDataLimit == observation.PartitionWitness) {
             return;
         }
         if (job->Point) {
@@ -309,6 +312,7 @@ public:
         }
         job->Point = std::move(point);
         job->Witness = witness;
+        health.LateDataLimit = observation.PartitionWitness;
         Update(*job, /*add*/ true);
     }
 
@@ -368,12 +372,13 @@ private:
     void Update(const TIndexedJob& current, bool add)
     {
         const auto physical = PhysicalTime(current.Point->CommitTimestamp);
+        const auto healthFloor = std::min(current.Floor, current.Witness);
         auto watermark = InfinitySystemTimestamp;
         for (const auto& [streamId, bounds] : current.Point->Bounds) {
             auto event = CappedTimestamp(bounds.MinEventTimestamp, physical);
             if (IsAffectedBySourceWatermarkRules(Spec_, Source_, streamId)) {
                 watermark = std::min(watermark, event);
-                event = std::max(event, std::min(current.Floor, current.Witness));
+                event = std::max(event, healthFloor);
             }
             UpdateTimestamp(&Events_[streamId], event, add);
         }
@@ -383,7 +388,7 @@ private:
         watermark = std::max(watermark, current.Floor);
         auto& ranks = !Lower_.empty() && watermark <= *Lower_.rbegin() ? Lower_ : Upper_;
         UpdateTimestamp(&ranks, watermark, add);
-        UpdateTimestamp(&Witnesses_, current.Witness, add);
+        UpdateTimestamp(&Witnesses_, std::max(Health_[current.SourceIndex].LateDataLimit, healthFloor), add);
     }
 };
 
@@ -940,6 +945,7 @@ struct TWindowProgressTracker::TComputationHistory
             // subsequently identify its earlier commits in this same immutable layout epoch.
             return;
         }
+        const auto& generator = spec->WatermarkStrategy->WatermarkGenerator;
         TMembership members;
         members.Time = observedAt;
         members.Epoch = observation ? epoch : -1;
@@ -967,19 +973,29 @@ struct TWindowProgressTracker::TComputationHistory
             TEventObservation event{
                 .Time = observedAt,
                 .CommitTimestamp = point ? TTimestamp(point->commit_timestamp()) : NullTimestamp,
-                .Unavailable = {},
+                .Unavailable = generator && generator->UnavailablePartitionGroups
+                    ? FindGroupUnavailableTimestamp(observation->UnavailableGroups, owner.Origin->StreamId, owner.Origin->Group)
+                    : std::nullopt,
             };
             const auto& streams = (*report)->stream_reports();
             if (const auto* stream = FindJobStream(streams, owner.Origin->StreamId.Underlying())) {
-                event.Unavailable = YT_APPLY_PROTO_OPTIONAL(stream->inflight_metrics(), unavailable_timestamp, TSystemTimestamp);
+                event.PartitionUnavailable = YT_APPLY_PROTO_OPTIONAL(stream->inflight_metrics(), unavailable_timestamp, TSystemTimestamp);
+                event.Unavailable = std::max(event.Unavailable, event.PartitionUnavailable);
             }
             auto& history = Jobs[owner.Job].Events;
-            if (history.empty() || !history.back().SameAs(event)) {
-                history.push_back(event);
-                AddedEvents.push_back(owner.Job);
-                if (Index) {
-                    Index->MarkPending(owner.Job);
+            if (!history.empty() && history.back().HasSamePartitionReport(event)) {
+                if (history.back().Unavailable == event.Unavailable) {
+                    continue;
                 }
+
+                // Discovery can advance the group floor without refreshing the late-data witness.
+                event.PartitionWitness = history.back().PartitionWitness;
+            }
+
+            history.push_back(event);
+            AddedEvents.push_back(owner.Job);
+            if (Index) {
+                Index->MarkPending(owner.Job);
             }
         }
 
@@ -1067,6 +1083,7 @@ struct TWindowProgressTracker::TComputationHistory
                     .EventWatermark = eventBound,
                     .IdleTimestamp = point->IdleTimestamp,
                     .UnavailableTimestamp = event.Unavailable,
+                    .LateDataLimit = event.PartitionWitness,
                 });
             } else {
                 MergeBounds(&result.Streams, point->Bounds);

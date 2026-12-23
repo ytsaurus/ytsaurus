@@ -60,6 +60,7 @@ struct TSourceProgress
     THashSet<TKey> ReadAlignmentExcludedKeys;
     THashMap<TKey, TAvailabilityGroupOrigin> Groups;
     THashMap<TStreamId, TFutureStreamInflight> FuturePartitions;
+    TUnavailableGroupsBySourceMap UnavailableGroups;
 };
 
 struct TProgressSnapshot
