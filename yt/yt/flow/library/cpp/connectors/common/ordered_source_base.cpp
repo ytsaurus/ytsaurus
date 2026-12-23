@@ -257,6 +257,7 @@ void TOrderedSourceBase::Init(IInitContextPtr initContext)
     YT_VERIFY(GetCurrentInvoker() == GetContext()->SerializedInvoker);
 
     initContext->InitClient<TOrderedSourcePartitionState>(State_, "v0");
+    DoInitReplayState(initContext);
 
     NextReadOffset_ = State_->PersistedOffsetExclusive;
     ReadEventWatermark_ = State_->PersistedEventWatermark;
@@ -291,6 +292,7 @@ void TOrderedSourceBase::Sync()
     YT_VERIFY(GetCurrentInvoker() == GetContext()->SerializedInvoker);
     CleanUpInflightOffsets();
     FlushDelayedPartitionInfoUpdates();
+    DoSyncReplayState(State_->PersistedOffsetExclusive);
 
     if (State_->OffsetMemory->empty()) {
         State_->AlignmentTimestampMemory->clear();
@@ -437,6 +439,7 @@ void TOrderedSourceBase::MarkPublished(const TSourceMessageBatchCookie& cookie)
 
     const auto& cookieData = std::any_cast<const TMessageCookieData&>(cookie.Underlying());
     YT_VERIFY(cookieData.OffsetInfoIt->State == EMessageState::New);
+    DoMarkPublished(cookieData.OffsetInfoIt->Offset);
     cookieData.OffsetInfoIt->State = EMessageState::Published;
     TryIncrease(State_->PublishedOffsetExclusive, cookieData.OffsetInfoIt->NextOffset);
 }

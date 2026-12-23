@@ -124,10 +124,6 @@ void TTableSourceParameters::Register(TRegistrar registrar)
 
 void TDynamicTableSourceParameters::Register(TRegistrar registrar)
 {
-    registrar.Parameter("catchup_lag_threshold", &TThis::CatchupLagThreshold)
-        .Default(TDuration::Seconds(10))
-        .GreaterThanOrEqual(TDuration::Zero());
-
     registrar.Parameter("catchup_speedup_multiplier", &TThis::CatchupSpeedupMultiplier)
         .Default(1.2)
         .GreaterThanOrEqual(1.0);
@@ -168,6 +164,13 @@ void TDynamicTableSourceParameters::Register(TRegistrar registrar)
 
     registrar.Parameter("read_timeout", &TThis::ReadTimeout)
         .Default(TDuration::Minutes(5));
+
+    // COMPAT(mikari): accept old dynamic specs during strict validation.
+    registrar.Postprocessor([] (TThis* spec) {
+        if (auto unrecognized = spec->GetLocalUnrecognized()) {
+            unrecognized->RemoveChild("catchup_lag_threshold");
+        }
+    });
 }
 
 ////////////////////////////////////////////////////////////////////////////////

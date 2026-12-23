@@ -1,5 +1,7 @@
 #include "key_visitor_store.h"
 
+#include <yt/yt/flow/library/cpp/misc/read_plan.h>
+
 #include <yt/yt/client/table_client/public.h>
 
 #include <yt/yt/core/concurrency/scheduler_api.h>
@@ -457,10 +459,9 @@ ui64 TKeyVisitorStore::GetDueHashCount(TInstant now, TDuration period) const
         }
     }
 
-    // Round up so even a one-hash partition can finish within the round.
     const auto width = GetWidth({PartitionRange_.Lower, PartitionRange_.Upper});
-    const auto elapsed = now.MicroSeconds() % period.MicroSeconds();
-    const auto planned = static_cast<ui64>((ui128(width) * elapsed + period.MicroSeconds() - 1) / period.MicroSeconds());
+    const auto elapsed = now - TInstant::MicroSeconds(round);
+    const auto planned = ComputePlannedCount(width, elapsed, period);
     // Visiting an overdue hash also advances the current round.
     return std::max(overdue, planned - std::min(current, planned));
 }
