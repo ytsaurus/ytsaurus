@@ -69,6 +69,15 @@ public:
     {
         YT_VERIFY(node->IsNative());
 
+        // A zombie keeps its ACL until the garbage collector clears the owner.
+        if (node->IsTrunk() && node->IsSequoia()) {
+            WriteAclsForTrunkNode(node);
+        }
+
+        if (!IsObjectAlive(node->GetTrunkNode())) {
+            return;
+        }
+
         if (node->GetType() == EObjectType::Link) {
             ProcessCypressLinkNode(node->As<TLinkNode>());
             return;
@@ -121,13 +130,9 @@ private:
         YT_VERIFY(trunkNode->IsTrunk());
 
         if (trunkNode->GetReachable()) {
-            // If the trunk node is reachable, than the node is created outside of unfinished transaction.
-            // We should write info to NodeIdToPath table without any node forks.
             WriteNodeIdToPath(trunkNode, EForkKind::Regular);
             WritePathToNodeId(trunkNode);
         }
-
-        WriteAclsForTrunkNode(trunkNode);
     }
 
     void ProcessBranchedNode(const TCypressNode* branchedNode)
@@ -288,7 +293,7 @@ private:
     {
         YT_VERIFY(node->IsTrunk());
 
-        if (Consumer_->Acls) {
+        if (Consumer_->Acls && node->Acd().GetOwner()) {
             Consumer_->Acls->Consume(NRecords::TAcls{
                 .Key = {.NodeId = node->GetId()},
                 .Acl = ConvertToYsonString(node->Acd().Acl()),
@@ -299,8 +304,7 @@ private:
 
     void ProcessMapNode(const TSequoiaMapNode* mapNode)
     {
-        if (!mapNode->GetReachable()) {
-            YT_VERIFY(mapNode->KeyToChild().empty());
+        if (!Consumer_->ChildNodes && !Consumer_->ChildForks) {
             return;
         }
 
@@ -315,6 +319,10 @@ private:
     {
         YT_VERIFY(trunkNode->IsTrunk());
 
+        if (!trunkNode->GetReachable()) {
+            return;
+        }
+
         for (const auto& [key, childId] : trunkNode->KeyToChild()) {
             YT_VERIFY(childId, "Trunk node has empty child");
             WriteChildNode(trunkNode, key, childId);
@@ -326,25 +334,47 @@ private:
         YT_VERIFY(!branchedNode->IsTrunk());
         YT_VERIFY(branchedNode->GetTransaction());
 
-        const auto* originatorNode = branchedNode->GetOriginator()->As<TSequoiaMapNode>();
-        YT_VERIFY(originatorNode);
+        // Snapshot locks copy the visible children without writing any child rows.
+        if (branchedNode->GetLockMode() == NCypressServer::ELockMode::Snapshot) {
+            return;
+        }
+
+        // Recursive removal leaves child tombstones on the removed parent's branch.
+        if (!branchedNode->GetReachable() && !branchedNode->MutableSequoiaProperties()->Tombstone) {
+            return;
+        }
 
         for (const auto& [key, childId] : branchedNode->KeyToChild()) {
-            auto originatorChildId = GetChildId(originatorNode, key);
+            const auto* progenitor = FindChildProgenitor(branchedNode, key, childId);
+            if (!progenitor) {
+                // The child was created and removed in this transaction.
+                continue;
+            }
 
-            if (childId != originatorChildId ||
-                (childId == NullObjectId && GetOldestBranchingAncestorWithExistingChild(branchedNode, key) != nullptr)) {
-                // If childId is different from originator child id, than we definitely have child changed in current transaction
-                // and we should write both ChildNode and ChildFork rows.
+            WriteChildNode(branchedNode, key, childId);
+            WriteChildFork(branchedNode, key, childId, GetObjectId(progenitor->GetTransaction()));
+        }
+    }
 
-                // If childId is same as originator child, but we have NullObjectId record, we may still need to write these rows.
-                // That may happen if in the ancestor transactions the child was removed and recreated
-                // and in commited descendant transactions child was recreated and removed.
+    const TSequoiaMapNode* FindChildProgenitor(
+        const TSequoiaMapNode* parent,
+        const std::string& key,
+        NCypressServer::TNodeId childId)
+    {
+        // A key keeps its progenitor across replacements.
+        const TSequoiaMapNode* progenitor = childId ? parent : nullptr;
 
-                WriteChildNode(branchedNode, key, childId);
-                WriteChildFork(branchedNode, key, childId);
+        // A clone's unreachable trunk may still contain the source child IDs.
+        for (const auto* ancestor = parent->GetOriginator();
+            ancestor && ancestor->GetReachable();
+            ancestor = ancestor->GetOriginator())
+        {
+            const auto* mapNode = ancestor->As<TSequoiaMapNode>();
+            if (GetOrDefault(mapNode->KeyToChild(), key, NullObjectId)) {
+                progenitor = mapNode;
             }
         }
+        return progenitor;
     }
 
     void WriteChildNode(
@@ -365,58 +395,15 @@ private:
     void WriteChildFork(
         const TSequoiaMapNode* parent,
         const std::string& key,
-        NCypressServer::TNodeId childId)
+        NCypressServer::TNodeId childId,
+        NObjectClient::TTransactionId progenitorTransactionId)
     {
         if (Consumer_->ChildForks) {
-            auto childFork = NRecords::TChildFork{
+            Consumer_->ChildForks->Consume(NRecords::TChildFork{
                 .Key = {.TransactionId = parent->GetTransaction()->GetId(), .ParentId = parent->GetId(), .ChildKey = key},
                 .ChildId = childId,
-            };
-
-            const auto* oldestBranchingAncestorWithExistingChild = GetOldestBranchingAncestorWithExistingChild(parent, key);
-            YT_VERIFY(oldestBranchingAncestorWithExistingChild);
-
-            childFork.ProgenitorTransactionId = GetObjectId(oldestBranchingAncestorWithExistingChild->GetTransaction());
-
-            Consumer_->ChildForks->Consume(childFork);
-        }
-    }
-
-    const TSequoiaMapNode* GetOldestBranchingAncestorWithExistingChild(
-        const TSequoiaMapNode* node,
-        const std::string& key)
-    {
-        const TSequoiaMapNode* oldestBranchingAncestorWithExistingChild = nullptr;
-
-        while (true) {
-            if (auto childIt = node->KeyToChild().find(key);
-                childIt != node->KeyToChild().end() && childIt->second != NullObjectId)
-            {
-                oldestBranchingAncestorWithExistingChild = node;
-            }
-            if (node->IsTrunk()) {
-                break;
-            }
-
-            YT_VERIFY(node->GetTransaction());
-            node = node->GetOriginator()->As<TSequoiaMapNode>();
-        }
-        return oldestBranchingAncestorWithExistingChild;
-    }
-
-    NCypressServer::TNodeId GetChildId(const TSequoiaMapNode* parent, const std::string& key)
-    {
-        // We traverse through branching ancestors searching for an existing child.
-        // Found child can be either node or NullObjectId indicating tombstone child record.
-        // If no child is found in all branching ancestors up to trunk node, we return NullObjectId.
-        while (true) {
-            if (auto childIt = parent->KeyToChild().find(key); childIt != parent->KeyToChild().end()) {
-                return childIt->second;
-            }
-            if (parent->IsTrunk()) {
-                return NullObjectId;
-            }
-            parent = parent->GetOriginator()->As<TSequoiaMapNode>();
+                .ProgenitorTransactionId = progenitorTransactionId,
+            });
         }
     }
 
@@ -608,8 +595,7 @@ void ExecuteSequoiaReconstructorMap(
         ProcessObjects(
             bootstrap->GetCypressManager()->Nodes(),
             /*shouldProcessObject*/ [] (const auto* node) {
-                return IsObjectAlive(node->GetTrunkNode()) &&
-                    node->IsNative() &&
+                return node->IsNative() &&
                     (IsSequoiaId(node->GetId()) || node->GetType() == EObjectType::Link);
             },
             /*processObject*/ [&mapper] (const auto* node) {
