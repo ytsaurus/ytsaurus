@@ -215,13 +215,28 @@ TQueryResult TYqlExecutorProcess::GetProgress(TQueryId queryId, TProgressOptions
 
 TAbortResult TYqlExecutorProcess::Abort(TQueryId queryId)
 {
+    // A subprocess executes only one query. Do not retain it after cancellation,
+    // even if graceful abort fails (including aborts before execution starts).
+    TAbortResult result;
+    try {
+        result = DoAbort(queryId);
+    } catch (...) {
+        Stop();
+        throw;
+    }
+    Stop();
+    return result;
+}
+
+TAbortResult TYqlExecutorProcess::DoAbort(TQueryId queryId)
+{
     YT_TLOG_INFO("Aborting query")
         .With("SlotIndex", SlotIndex_)
         .With("QueryId", queryId);
     auto abortQueryReq = PluginProxy_.AbortQuery();
     ToProto(abortQueryReq->mutable_query_id(), queryId);
 
-    auto response = WaitFor(abortQueryReq->Invoke());
+    auto response = WaitFor(abortQueryReq->Invoke().ToImmediatelyCancelable());
     if (!response.IsOK()) {
         YT_TLOG_ERROR("Failed to abort query")
             .With("QueryId", queryId)
@@ -344,10 +359,17 @@ void TYqlExecutorProcess::Start()
 
 void TYqlExecutorProcess::Stop()
 {
-    if (ActiveQueryId_) {
-        Abort(*ActiveQueryId_);
+    if (StopRequested_.exchange(true)) {
+        return;
     }
-    YqlPluginProcess_->Kill(SIGKILL);
+    // This is also the fallback for an unresponsive AbortQuery RPC. Never try
+    // another graceful abort here: it can block on the same provider shutdown.
+    try {
+        YqlPluginProcess_->Kill(SIGKILL);
+    } catch (...) {
+        StopRequested_ = false;
+        throw;
+    }
 }
 
 void TYqlExecutorProcess::SubscribeOnFinish(TCallback<void (const TErrorOr<void>&)> callback)

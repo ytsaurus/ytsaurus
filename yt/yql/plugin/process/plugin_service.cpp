@@ -60,18 +60,23 @@ public:
             YqlPluginServiceLogger())
         , YqlPlugin_(std::move(yqlPlugin))
         , QueryActionQueue_(New<TActionQueue>("QueryRunner"))
+        , CleanupActionQueue_(New<TActionQueue>("QueryCleanup"))
     {
         RegisterMethod(RPC_SERVICE_METHOD_DESC(RunQuery)
             .SetCancelable(true)
             // Run in separate thread because RunQuery is long blocking call
             .SetInvoker(QueryActionQueue_->GetInvoker()));
-        RegisterMethod(RPC_SERVICE_METHOD_DESC(AbortQuery));
+        // Provider shutdown and program destruction can block an OS thread.
+        // Serialize them with each other, but keep the control queue responsive.
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(AbortQuery)
+            .SetInvoker(CleanupActionQueue_->GetInvoker()));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(GetQueryProgress));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(GetUsedClusters));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(GetClustersInfo));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(GetDeclaredParametersInfo));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(RegisterQuery));
-        RegisterMethod(RPC_SERVICE_METHOD_DESC(UnregisterQuery));
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(UnregisterQuery)
+            .SetInvoker(CleanupActionQueue_->GetInvoker()));
     }
 
     DECLARE_RPC_SERVICE_METHOD(NYqlPlugin::NProto, RunQuery)
@@ -223,6 +228,7 @@ public:
 private:
     const std::unique_ptr<IYqlPlugin> YqlPlugin_;
     const TActionQueuePtr QueryActionQueue_;
+    const TActionQueuePtr CleanupActionQueue_;
 
     std::vector<TQueryFile> ExtractFiles(const google::protobuf::RepeatedPtrField<TYqlQueryFile>& protoFiles)
     {

@@ -8,6 +8,8 @@
 
 #include <library/cpp/retry/retry.h>
 
+#include <atomic>
+
 
 namespace NYT::NYqlPlugin::NProcess {
 
@@ -69,6 +71,7 @@ public:
     void RegisterQuery(TQueryId queryId, NYson::TYsonString settings) override;
     void UnregisterQuery(TQueryId queryId) override;
 
+    //! Terminates the subprocess without waiting for graceful query cancellation.
     void Stop();
     void SubscribeOnFinish(TCallback<void (const TErrorOr<void>&)> callback);
 
@@ -88,6 +91,7 @@ private:
     TFuture<void> ProcessFinishFuture_;
     std::optional<TQueryId> ActiveQueryId_;
     TDuration RunRequestTimeout_;
+    std::atomic<bool> StopRequested_ = false;
     YT_DECLARE_SPIN_LOCK(TSpinLock, ActiveQueryIdLock_);
 
     std::shared_ptr<IRetryPolicy<const std::exception&>> StartPluginRetryPolicy_ = IRetryPolicy<const std::exception&>::GetExponentialBackoffPolicy(
@@ -103,6 +107,7 @@ private:
     T ToErrorResponse(const TFormatString<>& errorMessage, const TErrorOr<R>& response) const;
 
     void CheckReady();
+    TAbortResult DoAbort(TQueryId queryId);
 };
 
 DECLARE_REFCOUNTED_CLASS(TYqlExecutorProcess)
