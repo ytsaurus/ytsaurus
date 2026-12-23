@@ -259,9 +259,36 @@ class TestYtBinary(object):
         assert yt_cli.check_output(["yt", "read", "//home/wrapper_test/output_table", "--format", "dsv"]) == b"value=x\n"
         os.remove(script_file_path)
 
+    @authors("denvr")
+    @pytest.mark.parametrize("trash_account", [None, "custom_account"])
+    def test_remove_to_trash(self, yt_cli: YtCli, trash_account):
+        name = "trash_test_" + uuid.uuid4().hex
+        source = "//home/wrapper_test/" + name
+        yt.create("table", source)
+        account = yt.get_attribute(source, "account")
+        owner = yt.get_attribute(source, "owner")
+        directory = "//tmp/trash/by-account/{}/{}".format(trash_account or account, owner)
+        command = ["yt", "remove", "--path", source]
+        if trash_account:
+            command.extend(["--trash-account", trash_account])
+        before = int(time.time())
+        yt_cli.check_output(command + ["--to-trash"])
+        after = int(time.time())
+        assert not yt.exists(source)
+        matches = [key for key in yt.list(directory) if key.startswith(name + "_")]
+        assert len(matches) == 1
+        destination = directory + "/" + matches[0]
+        try:
+            assert matches[0] in {name + "_" + str(ts) for ts in range(before, after + 1)}
+            assert yt.get_attribute(destination, "account") == account
+            assert yt.get_attribute(destination, "_restore_path") == source
+            assert yt.get_attribute(destination, "type") == "table"
+            yt_cli.check_output(["yt", "remove", "--to-trash", "-f", source])
+        finally:
+            yt.remove(destination)
+
     @authors("ilyaibraev")
     def test_copy_move_link(self, yt_cli: YtCli):
-
         yt_cli.check_output(["yt", "create", "table", "//home/wrapper_test/table"])
         assert yt_cli.check_output(["yt", "list", "//home/wrapper_test"]) == b"table\n"
 
