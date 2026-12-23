@@ -1,6 +1,7 @@
 package rpcclient
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -31,9 +32,10 @@ var _ yt.Client = (*client)(nil)
 type client struct {
 	Encoder
 
-	conf        *yt.Config
-	clusterURL  yt.ClusterURL
-	credentials yt.Credentials
+	conf          *yt.Config
+	clusterURL    yt.ClusterURL
+	targetCluster string
+	credentials   yt.Credentials
 
 	log    log.Structured
 	tracer opentracing.Tracer
@@ -88,7 +90,20 @@ func NewClient(conf *yt.Config) (*client, error) {
 }
 
 func newClient(conf *yt.Config, getLocalHostName func() (string, error)) (*client, error) {
-	clusterURL, err := conf.GetClusterURL()
+	var clusterURL yt.ClusterURL
+	var targetCluster string
+	var err error
+	if conf.RPCProxyUnixSocket != "" {
+		if conf.RPCProxy != "" || conf.UseTLS {
+			return nil, xerrors.New("RPCProxyUnixSocket is incompatible with RPCProxy and UseTLS")
+		}
+		targetCluster = cmp.Or(conf.Proxy, os.Getenv("YT_PROXY"))
+		if targetCluster == "" {
+			return nil, xerrors.New("RPCProxyUnixSocket requires a cluster name in Config.Proxy or YT_PROXY")
+		}
+	} else {
+		clusterURL, err = conf.GetClusterURL()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -118,11 +133,12 @@ func newClient(conf *yt.Config, getLocalHostName func() (string, error)) (*clien
 	}
 
 	c := &client{
-		conf:       conf,
-		clusterURL: clusterURL,
-		log:        conf.GetLogger(),
-		tracer:     conf.GetTracer(),
-		stop:       internal.NewStopGroup(),
+		conf:          conf,
+		clusterURL:    clusterURL,
+		targetCluster: targetCluster,
+		log:           conf.GetLogger(),
+		tracer:        conf.GetTracer(),
+		stop:          internal.NewStopGroup(),
 	}
 
 	c.httpClient, err = BuildHTTPClient(conf)
@@ -149,13 +165,17 @@ func newClient(conf *yt.Config, getLocalHostName func() (string, error)) (*clien
 	}
 
 	c.connPool = NewConnPool(func(ctx context.Context, addr string) BusConn {
+		network := conf.GetIPVersion().Network()
+		if conf.RPCProxyUnixSocket != "" {
+			network = "unix"
+		}
 		clientOpts := []bus.ClientOption{
 			bus.WithLogger(c.log.Logger()),
 			bus.WithDefaultProtocolVersionMajor(ProtocolVersionMajor),
 			bus.WithFeatureIDFormatter(func(featureID int32) string {
 				return rpcProxyFeature(featureID).String()
 			}),
-			bus.WithNetwork(conf.GetIPVersion().Network()),
+			bus.WithNetwork(network),
 		}
 		if conf.UseTLS && transport.TLSClientConfig != nil {
 			busTLSConfig := transport.TLSClientConfig.Clone()
@@ -348,6 +368,10 @@ func (c *client) invoke(
 	}
 	if credentials != nil {
 		opts = append(opts, bus.WithCredentials(credentials))
+	}
+
+	if c.targetCluster != "" {
+		opts = append(opts, bus.WithMultiproxyTarget(c.targetCluster))
 	}
 
 	if call.Attachments != nil {

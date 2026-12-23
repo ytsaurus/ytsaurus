@@ -12,7 +12,7 @@ import (
 )
 
 func checkNotInsideJob(c *yt.Config) error {
-	if c.AllowRequestsFromJob {
+	if c.RPCProxyUnixSocket != "" || c.AllowRequestsFromJob {
 		return nil
 	}
 
