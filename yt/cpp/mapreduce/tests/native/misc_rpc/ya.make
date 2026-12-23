@@ -15,6 +15,7 @@ ENV(
 
 SRCS(
     ${MISC_SRCS}
+    raw_table_reader_statistics.cpp
     # NB(achains): Enable after r21543439
     # table_reader_timing.cpp
 )
@@ -23,6 +24,7 @@ PEERDIR(
     yt/cpp/mapreduce/client
     yt/cpp/mapreduce/common
     yt/cpp/mapreduce/interface
+    yt/cpp/mapreduce/rpc_client
     yt/cpp/mapreduce/tests/native/proto_lib
     yt/cpp/mapreduce/tests/yt_unittest_lib
     yt/cpp/mapreduce/tests/gtest_main
