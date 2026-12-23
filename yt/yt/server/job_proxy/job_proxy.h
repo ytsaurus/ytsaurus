@@ -125,8 +125,6 @@ private:
     // Job proxy cumulative memory usage in bytes * seconds.
     std::atomic<i64> CumulativeMemoryUsageMBSec_ = 0;
     TInstant LastMemoryMeasureTime_;
-    // If this limit for job proxy memory overcommit is exceeded, the job proxy is terminated.
-    std::optional<i64> JobProxyMemoryOvercommitLimit_;
 
     std::atomic<i64> UserJobCurrentMemoryUsage_ = 0;
 

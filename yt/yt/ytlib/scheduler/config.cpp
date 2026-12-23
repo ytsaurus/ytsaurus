@@ -879,10 +879,6 @@ void TOperationSpecBase::Register(TRegistrar registrar)
         .GreaterThanOrEqual(0)
         .LessThanOrEqual(150);
 
-    registrar.Parameter("job_proxy_memory_overcommit_limit", &TThis::JobProxyMemoryOvercommitLimit)
-        .Default()
-        .GreaterThanOrEqual(0);
-
     registrar.Parameter("job_proxy_ref_counted_tracker_log_period", &TThis::JobProxyRefCountedTrackerLogPeriod)
         .Default(TDuration::Seconds(5));
 

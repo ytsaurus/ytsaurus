@@ -195,7 +195,7 @@ while obtaining the rest of its filesystem from the configured layers.
 
 All resource subsystems report to `TJobProxy` and communicate with exec_node via the supervisor RPC channel:
 
-- **Memory** (`TMemoryTracker`): polls `IUserJobEnvironment::GetMemoryStatistics()` and `/proc` for per-process RSS. Tracks peak and cumulative (MB·sec) usage. `TJobProxy::CheckMemoryUsage()` runs periodically; if job_proxy's own memory exceeds `JobProxyMemoryOvercommitLimit_`, it calls `Abort(ResourceOverdraft)`.
+- **Memory** (`TMemoryTracker`): polls `IUserJobEnvironment::GetMemoryStatistics()` and `/proc` for per-process RSS. Tracks peak and cumulative (MB·sec) usage. `TJobProxy::CheckMemoryUsage()` runs periodically, logs proxy memory reserve overruns, and requests additional memory from exec_node. With `AlwaysAbortOnMemoryReserveOverdraft` enabled, a prepared user job is aborted with `ResourceOverdraft` if either the user job or job proxy exceeds its memory reserve.
 - **Tmpfs** (`TTmpfsManager`): tracks usage across all tmpfs volumes mounted in the job slot. Distinguishes tmpfs device IDs to exclude them from RSS accounting.
 - **CPU** (`TCpuMonitor`): periodically samples CPU usage, applies exponential smoothing, accumulates votes (Increase/Decrease/Keep), and calls `TJobProxy::TrySetCpuGuarantee()` to adjust the container's CPU limit dynamically. Prevents CPU overcommit while allowing bursting.
 - **Network throttlers** (`job_throttler.h`): `InBandwidth`, `OutBandwidth`, `OutRps`, and `ContainerCreation` throttlers. Each throttler proxies `Throttle()` calls to exec_node via RPC, so the node can coordinate total bandwidth across all jobs.
@@ -281,7 +281,7 @@ stateDiagram-v2
 
 1. **One job per process**: `TJobProxy` holds exactly one `IJob` at a time (`Job_` atomic ptr). Never attempt to run multiple jobs in one job_proxy instance.
 2. **Thread affinity**: Job execution runs on `JobThread_`; heartbeats and external RPC run on `ControlThread_`. Do not call job methods from `ControlThread_` without going through `GetControlInvoker()`.
-3. **Memory limit enforcement**: `JobProxyMemoryOvercommitLimit_` is a hard cap. Exceeding it causes immediate `Abort(ResourceOverdraft)`. Do not allocate large buffers without accounting for them.
+3. **Memory accounting**: `TJobProxy::CheckMemoryUsage()` tracks memory usage and requests reserve increases from exec_node, which may abort the job for resource overdraft. Do not allocate large buffers without accounting for them.
 4. **Supervisor channel is critical**: Loss of the supervisor channel (exec_node) is fatal. Job proxy must exit — it cannot operate without the ability to report results.
 5. **Cleanup must be best-effort**: `IJob::Cleanup()` is called during abnormal termination. It must not throw and must not block indefinitely.
 6. **Exit codes are meaningful**: `EJobProxyExitCode` values are parsed by exec_node to determine failure reason. Use the correct exit code; do not call `exit()` directly.
