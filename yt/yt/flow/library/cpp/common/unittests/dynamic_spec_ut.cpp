@@ -116,6 +116,26 @@ TDynamicSpecPatchChange MakeChange(std::string path, int value)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TEST_F(TDynamicSpecPatchTest, OfferTimingMultipliersAreIndependent)
+{
+    SetBase("{}");
+    const std::string period = "/message_distributor/offer_recalculation_period_multiplier";
+    const std::string timeout = "/message_distributor/offer_gc_timeout_multiplier";
+    EXPECT_EQ(3, GetInt(period));
+    EXPECT_EQ(2, GetInt(timeout));
+    for (const auto& path : {period, timeout}) {
+        Set(path, "4");
+        EXPECT_EQ(path == period ? 4 : 3, GetInt(period));
+        EXPECT_EQ(path == timeout ? 4 : 2, GetInt(timeout));
+        CancelPatch(State_->GetVersion());
+        EXPECT_EQ(3, GetInt(period));
+        EXPECT_EQ(2, GetInt(timeout));
+        for (auto invalid : {"0", "-1"}) {
+            EXPECT_THROW_WITH_SUBSTRING(Set(path, invalid), path.substr(path.rfind('/') + 1));
+        }
+    }
+}
+
 TEST_F(TDynamicSpecPatchTest, RepairedMessagesPollPeriodIsGlobalAndValidated)
 {
     SetBase("{}");

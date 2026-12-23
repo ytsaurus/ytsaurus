@@ -67,6 +67,7 @@ IControllerConnectorPtr CreateControllerConnector(
     IInvokerPtr controlInvoker,
     NRpc::IChannelFactoryPtr channelFactory,
     IMessageDistributorPtr messageDistributor,
+    IMessageServicePtr messageService,
     IJobDirectoryPtr jobDirectory,
     TStreamSpecStoragePtr streamSpecStorage,
     bool ignoreSingletonsDynamicConfig,
