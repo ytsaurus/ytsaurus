@@ -1,6 +1,7 @@
 #include "config.h"
 
-#include <yt/yt/core/ytree/node.h>
+#include <algorithm>
+#include <iterator>
 
 namespace NYT::NSequoiaReconstructor {
 
@@ -92,6 +93,15 @@ void TMulticellMapReduceSequoiaReconstructorConfig::Register(TRegistrar registra
         .Default(3.0);
     registrar.Parameter("max_failed_job_count", &TThis::MaxFailedJobCount)
         .Default(1);
+
+    registrar.Postprocessor([] (TThis* config) {
+        const auto deltaCount = std::ranges::count_if(QueueDeltaTables, [&] (const auto& entry) {
+            return config->TablePaths.contains(entry.Output);
+        });
+        if (deltaCount != 0 && deltaCount != std::ssize(QueueDeltaTables)) {
+            THROW_ERROR_EXCEPTION("All Ground queue delta tables must be configured together in table_paths");
+        }
+    });
 }
 
 ////////////////////////////////////////////////////////////////////////////////

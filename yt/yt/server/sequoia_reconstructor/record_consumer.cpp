@@ -24,6 +24,9 @@
 #include <library/cpp/yson/node/node_io.h>
 #include <library/cpp/yson/node/node_builder.h>
 
+#include <algorithm>
+#include <iterator>
+
 namespace NYT::NSequoiaReconstructor {
 
 using namespace NYson;
@@ -216,6 +219,11 @@ TRecordsConsumer CreateMapperRecordsConsumer(TYtMapJobConfigPtr config, TTableWr
     TRecordsConsumer recordsConsumer;
 
     for (const auto& [tableType, tableIndex] : config->TableIndexes) {
+        // The mapper writes queue deltas directly from the persisted queue.
+        if (std::ranges::find(QueueDeltaTables, tableType, &TQueueDeltaTable::Output) != std::end(QueueDeltaTables)) {
+            continue;
+        }
+
         switch (tableType) {
             case EOutputTableType::NodeIdToPath:
                 recordsConsumer.NodeIdToPath = std::make_unique<TTableRecordWriter<NRecords::TNodeIdToPath>>(tableWriter, tableIndex);

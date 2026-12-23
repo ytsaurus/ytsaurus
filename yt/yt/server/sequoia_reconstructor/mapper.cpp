@@ -18,6 +18,8 @@
 
 #include <yt/yt/server/master/security_server/group.h>
 
+#include <yt/yt/server/master/sequoia_server/ground_update_queue_manager.h>
+
 #include <yt/yt/server/master/transaction_server/transaction.h>
 
 #include <yt/yt/server/lib/sequoia/cypress_transaction.h>
@@ -34,13 +36,29 @@
 #include <yt/yt/ytlib/sequoia_client/records/transaction_replicas.record.h>
 #include <yt/yt/ytlib/sequoia_client/records/transactions.record.h>
 
+#include <yt/yt/ytlib/sequoia_client/table_descriptor.h>
 #include <yt/yt/ytlib/sequoia_client/ypath_detail.h>
 
 #include <yt/yt/client/object_client/helpers.h>
 
+#include <yt/yt/client/table_client/key.h>
+#include <yt/yt/client/table_client/name_table.h>
+#include <yt/yt/client/table_client/schema.h>
+
+#include <yt/yt/core/misc/collection_helpers.h>
+
 #include <yt/yt/core/ytree/convert.h>
 
 #include <yt/cpp/mapreduce/interface/client.h>
+
+#include <library/cpp/yson/node/node_builder.h>
+
+#include <library/cpp/yt/containers/enum_indexed_array.h>
+
+#include <library/cpp/yt/string/enum.h>
+
+#include <algorithm>
+#include <iterator>
 
 namespace NYT::NSequoiaReconstructor {
 
@@ -532,6 +550,49 @@ void ProcessObjects(
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void DumpQueueDeltas(
+    TBootstrap* bootstrap,
+    const THashMap<EOutputTableType, int>& tableIndexes,
+    TTableWriter<TNode>* writer)
+{
+    TEnumIndexedArray<ESequoiaTable, THashSet<NTableClient::TKey>> seenKeys;
+    auto visitRecord = [&] (ESequoiaTable table, NTableClient::TUnversionedRow row, EGroundUpdateAction action) {
+        auto it = std::ranges::find(QueueDeltaTables, table, &TQueueDeltaTable::Table);
+        if (it == std::end(QueueDeltaTables)) {
+            THROW_ERROR_EXCEPTION("Unsupported Ground update queue table %Qlv", table);
+        }
+        if (action != EGroundUpdateAction::Write && action != EGroundUpdateAction::Delete) {
+            THROW_ERROR_EXCEPTION("Unsupported Ground update queue action %Qlv", action);
+        }
+
+        // Writes replace the whole row. The first occurrence in reverse order determines its final state.
+        const auto* descriptor = ITableDescriptor::Get(table)->GetRecordDescriptor();
+        auto key = NTableClient::TKey::FromRow(row, descriptor->GetSchema()->GetKeyColumnCount());
+        if (!seenKeys[table].insert(key).second) {
+            return;
+        }
+
+        // Queue records omit computed keys. Sort evaluates them for both writes and deletes.
+        const auto& nameTable = descriptor->GetNameTable();
+        TNode delta;
+        TNodeBuilder builder(&delta);
+        builder.OnBeginMap();
+        for (const auto& value : row) {
+            builder.OnKeyedItem(nameTable->GetNameOrThrow(value.Id));
+            Serialize(value, &builder);
+        }
+        builder.OnEndMap();
+        delta["action"] = TString(FormatEnum(action));
+        writer->AddRow(delta, GetOrCrash(tableIndexes, it->Output));
+    };
+
+    bootstrap->GetGroundUpdateQueueManager()->VisitPendingRecordsInReverse(
+        EGroundUpdateQueue::Sequoia,
+        visitRecord);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 class TSequoiaReconstructorMapper
     : public IMapper<TTableReader<TNode>, TTableWriter<TNode>>
 {
@@ -546,6 +607,9 @@ public:
         auto config = getJobConfig(reader);
 
         auto consumer = CreateMapperRecordsConsumer(config, writer);
+        const bool dumpQueueDeltas = std::ranges::any_of(QueueDeltaTables, [&] (const auto& entry) {
+            return config->TableIndexes.contains(entry.Output);
+        });
 
         RunWithBootstrap(
             config->MasterConfigFile,
@@ -555,6 +619,10 @@ public:
             [&] (TBootstrap* bootstrap) {
                 for (auto& cursor : *reader) {
                     auto jobConfig = getJobConfig(&cursor);
+                    // Every shard loads the whole snapshot. Export the queue once per cell.
+                    if (dumpQueueDeltas && jobConfig->JobIndex == 0) {
+                        DumpQueueDeltas(bootstrap, config->TableIndexes, writer);
+                    }
                     ExecuteSequoiaReconstructorMap(
                         bootstrap,
                         &consumer,
