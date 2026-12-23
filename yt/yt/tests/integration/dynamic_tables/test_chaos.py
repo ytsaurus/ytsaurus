@@ -20,6 +20,7 @@ from yt_commands import (
     insert_rows, delete_rows, lookup_rows, select_rows, pull_rows, pull_queue, trim_rows, lock_rows,
     create_replication_card, create_chaos_lease, alter_table_replica, abort_transaction,
     build_snapshot, wait_for_cells, wait_for_chaos_cell, create_chaos_area,
+    is_active_primary_master_leader,
     sync_create_chaos_cell, create_chaos_cell_bundle, generate_chaos_cell_id,
     align_chaos_cell_tag, migrate_replication_cards, alter_replication_card,
     get_in_sync_replicas, generate_timestamp, MaxTimestamp, raises_yt_error,
@@ -7353,8 +7354,18 @@ class TestChaosMetaClusterNativeProxy(TestChaosMetaCluster):
         driver0 = self._get_drivers()[0]
 
         set("//sys/chaos_cell_bundles/c/@metadata_cell_id", cell_id)
-        wait(lambda: len(get(f"#{cell_id}/@peers")) != 0)
-        wait(lambda: get(f"#{cell_id}/@peers/0/state") == "leading")
+
+        # Hive and transaction prepare share the master's cell directory, which can lag behind peer assignment.
+        master_addresses = self.Env.configs["master"][0]["primary_master"]["addresses"]
+
+        def mailbox_connected():
+            return any(
+                is_active_primary_master_leader(master)
+                and get(f"//sys/primary_masters/{master}/orchid/hive/cell_mailboxes/{cell_id}/connected", default=False)
+                for master in master_addresses
+            )
+
+        wait(mailbox_connected)
 
         sorted_schema = self._get_schemas_by_name(["sorted_simple"])[0]
         create("chaos_replicated_table", "//tmp/crt", attributes={"chaos_cell_bundle": "c", "schema": sorted_schema})
