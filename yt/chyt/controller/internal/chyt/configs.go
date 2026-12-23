@@ -137,6 +137,16 @@ func (c *Controller) getPatchedClickHouseConfig(oplet *strawberry.Oplet, speclet
 		pruneSpecletConfig(configAsMap, ytCfgExclusionMapNode)
 	}
 
+	// A dedicated speclet option takes precedence over the legacy raw config.
+	// Keep existing per-clique raw settings when only a controller default is set.
+	if speclet.Timezone != nil {
+		configAsMap["timezone"] = *speclet.Timezone
+	} else if _, ok := configAsMap["timezone"]; !ok {
+		if timezone := c.config.getDefaultTimezone(); timezone != nil {
+			configAsMap["timezone"] = *timezone
+		}
+	}
+
 	if c.config.DefaultSpeclet != nil {
 		applyConfigDefaults(configAsMap, c.config.DefaultSpeclet.ClickHouseConfig)
 	}
