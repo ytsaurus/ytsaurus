@@ -426,7 +426,18 @@ TEST_F(TThroughputAutoscalerTest, IdleSourceWithoutLineageAllowsDownstreamScaleU
     sample.Now += TDuration::Seconds(1);
     Evaluate(sample);
     EXPECT_EQ(Autoscaler_.FindTelemetry(sink)->SteadyDemand, 50);
-    EXPECT_FALSE(Autoscaler_.FindTelemetry(sink)->Demand);
+    EXPECT_EQ(Autoscaler_.FindTelemetry(sink)->Demand, 50);
+
+    // The source rate may still be decaying when the lineage sample expires.
+    observation.Streams[external] = MakeStream(1e-50);
+    sample.Now += LineageRetentionTime;
+    MeasureThroughWarmup(sample, {{merge, 60}, {sink, 30}});
+    EXPECT_EQ(Autoscaler_.FindTelemetry(merge)->Demand, 100);
+    EXPECT_EQ(Autoscaler_.FindTelemetry(sink)->Demand, 50);
+    ASSERT_TRUE(Decision(merge));
+    EXPECT_GT(Decision(merge)->TargetPartitionCount, 2);
+    ASSERT_TRUE(Decision(sink));
+    EXPECT_GT(Decision(sink)->TargetPartitionCount, 2);
 }
 
 TEST_F(TThroughputAutoscalerTest, VisitReadRateLimitsUpstreamForecastAndWriterAddsItsOwnBacklog)
@@ -517,7 +528,7 @@ TEST_F(TThroughputAutoscalerTest, AtReadLimitOnlyTheLimitedStreamMayIgnoreLag)
     EXPECT_EQ(Decision(id)->TargetPartitionCount, 7);
 }
 
-TEST_F(TThroughputAutoscalerTest, MissingLineageHoldsOnlyDependentDemand)
+TEST_F(TThroughputAutoscalerTest, MissingLineagePreservesLocalBacklogUntilRatioArrives)
 {
     const TComputationId sourceId("source");
     const TComputationId dependentId("dependent");
@@ -542,7 +553,7 @@ TEST_F(TThroughputAutoscalerTest, MissingLineageHoldsOnlyDependentDemand)
             },
             {
                 dependentId,
-                MakeComputation(10, {{output, MakeStream(10)}}),
+                MakeComputation(10, {{output, MakeStream(10, 90)}}),
             },
             {
                 independentId,
@@ -552,7 +563,8 @@ TEST_F(TThroughputAutoscalerTest, MissingLineageHoldsOnlyDependentDemand)
     Evaluate(sample);
 
     EXPECT_EQ(Autoscaler_.FindTelemetry(sourceId)->Demand, 100);
-    EXPECT_FALSE(Autoscaler_.FindTelemetry(dependentId)->Demand);
+    EXPECT_EQ(Autoscaler_.FindTelemetry(dependentId)->SteadyDemand, 0);
+    EXPECT_EQ(Autoscaler_.FindTelemetry(dependentId)->Demand, 90 / sample.Config->CatchUpPeriod.SecondsFloat());
     EXPECT_EQ(Autoscaler_.FindTelemetry(independentId)->Demand, 100);
     GetOrCrash(sample.Computations, sourceId).LineageRatios[output][external] = MakeLineageRatio(50, 100);
     sample.Now += TDuration::Seconds(1);
