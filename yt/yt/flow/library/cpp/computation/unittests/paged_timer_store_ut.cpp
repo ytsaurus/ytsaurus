@@ -518,6 +518,63 @@ TEST_P(TTimerStoreStreamMetricsTest, RestartAndPreloadDoNotCountRegistrations)
     ExpectStreamCounters(Registry_, TimerStreamId, /*registered*/ 0, /*offered*/ TimerCount, /*unregistered*/ TimerCount);
 }
 
+TEST_P(TTimerStoreStreamMetricsTest, RestoreSkipsRemovedTimerStreams)
+{
+    const TStreamId removedStreamId("removed");
+    auto originalContext = MakeProfiledContext(/*deduplicateEqualTimestamps*/ true);
+    originalContext->TimerSpecs[removedStreamId] = GetOrCrash(originalContext->TimerSpecs, TimerStreamId);
+    originalContext->StreamsDependency[removedStreamId].insert(InputStreamId);
+    {
+        auto store = CreateStore(originalContext);
+        auto removed = MakeTimer("removed", /*key*/ 5, /*trigger*/ 10);
+        removed.StreamId = removedStreamId;
+        std::vector<TTimer> timers = {
+            removed,
+            MakeTimer("left", /*key*/ 5, /*trigger*/ 100, /*system*/ 20, /*event*/ 50),
+            MakeTimer("right", /*key*/ 75, /*trigger*/ 200, /*system*/ 40, /*event*/ 30),
+        };
+        Iterate(store, /*watermark*/ 0, std::move(timers));
+    }
+
+    // Restart once before the first epoch with the new spec commits.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        auto store = CreateStore(MakeProfiledContext(/*deduplicateEqualTimestamps*/ true));
+        EXPECT_EQ(store->GetCount(), 2);
+        auto inflight = store->BuildInflight();
+        EXPECT_FALSE(inflight.contains(removedStreamId));
+        const auto& active = GetOrCrash(inflight, TimerStreamId);
+        EXPECT_EQ(active->MinTriggerTimestamp, TSystemTimestamp(100));
+        EXPECT_EQ(active->MinSystemTimestamp, TSystemTimestamp(20));
+        EXPECT_EQ(active->MinEventTimestamp, TSystemTimestamp(30));
+        ExpectStreamCounters(Registry_, TimerStreamId, /*registered*/ 0, /*offered*/ 0, /*unregistered*/ 0);
+    }
+
+    for (int index = 0; index < 2; ++index) {
+        auto context = MakeProfiledContext(/*deduplicateEqualTimestamps*/ true);
+        context->Partition->LowerKey = MakeUintKey(index * 50);
+        context->Partition->UpperKey = MakeUintKey((index + 1) * 50);
+        auto store = CreateStore(context);
+        EXPECT_EQ(Ids(Iterate(store, /*watermark*/ 1000)), std::vector<std::string>{index == 0 ? "left" : "right"});
+    }
+
+    {
+        auto context = MakeProfiledContext();
+        context->TimerSpecs.clear();
+        context->StreamsDependency.clear();
+        auto store = CreateStore(context);
+        EXPECT_TRUE(store->IsEmpty());
+        EXPECT_TRUE(store->BuildInflight().empty());
+    }
+
+    auto restored = CreateStore(originalContext);
+    ASSERT_EQ(restored->GetCount(), 1);
+    WaitFor(restored->Preload())
+        .ThrowOnError();
+    SetWatermark(restored, /*timestamp*/ 1000);
+    auto batch = restored->GetNextBatch({TimerStreamId, removedStreamId}, /*maxRows*/ 10, /*maxByteSize*/ 1_MB);
+    EXPECT_EQ(Ids(batch), std::vector<std::string>{"removed"});
+}
+
 TEST_P(TTimerStoreStreamMetricsTest, BackendConversionDoesNotCountTimerLifecycle)
 {
     auto context = MakeProfiledContext();

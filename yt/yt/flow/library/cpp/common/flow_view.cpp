@@ -1466,6 +1466,8 @@ void TFlowEphemeralState::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("key_count_partitioning", &TThis::KeyCountPartitioning)
         .Default();
+    registrar.Parameter("partition_missing_traverse_data", &TThis::PartitionMissingTraverseData)
+        .Default();
     registrar.Parameter("traverse_uncovered_computations", &TThis::TraverseUncoveredComputations)
         .Default();
     registrar.Parameter("lineage_ratios", &TThis::LineageRatios)

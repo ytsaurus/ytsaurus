@@ -494,6 +494,7 @@ public:
     {
         auto timer = NProfiling::TEventTimerGuard(AggregateProgressTime_);
         ReadAlignmentEventWatermarks_.clear();
+        flowView->EphemeralState->PartitionMissingTraverseData = {};
         if (Spec_->ExperimentalProgressMode == EProgressMode::Traverse) {
             flowView->State->Progress.Reset();
             AggregatePartitionTraverses(flowView);
@@ -610,9 +611,12 @@ public:
             } else if (partition->State == EPartitionState::Executing || partition->State == EPartitionState::Completing || partition->State == EPartitionState::Interrupting) {
                 auto partitionJobStatusIt = currentPartitionJobStatuses.find(partitionId);
                 if (partitionJobStatusIt == currentPartitionJobStatuses.end() || !partitionJobStatusIt->second->LastTraverseData) {
-                    YT_TLOG_WARNING("Not all partitions has traverse data")
+                    flowView->EphemeralState->PartitionMissingTraverseData = partitionId;
+
+                    YT_TLOG_WARNING("Pipeline progress is waiting for partition traverse data")
                         .With("PartitionId", partitionId)
                         .With("ComputationId", partition->ComputationId);
+
                     return;
                 }
                 groupedPartitions[partition->ComputationId].push_back(partitionId);

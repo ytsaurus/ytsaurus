@@ -953,6 +953,7 @@ struct TFlowEphemeralState
     THashMap<TIncarnationId, THashSet<TJobId>> WorkerIncarnationsJobs;
     TMessageTransferingInfoPtr MessageTransferingInfo;
     NYPath::TRichYPath PipelinePath;
+    TPartitionId PartitionMissingTraverseData;
     THashSet<TComputationId> TraverseUncoveredComputations;
     THashSet<TComputationId> KeyCountPartitioningBlockedComputations;
     THashMap<TComputationId, NYTree::IMapNodePtr> KeyCountPartitioning;

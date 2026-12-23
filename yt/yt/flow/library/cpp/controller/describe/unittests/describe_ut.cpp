@@ -1256,6 +1256,21 @@ TEST_W(TDescribeTest, DescribePipelineAggregatesBestEffortCurrentResourceUsage)
     EXPECT_EQ(description.CurrentResourceUsage->MemoryUsage, 6);
 }
 
+TEST_W(TDescribeTest, DescribePipelineIdentifiesPartitionBlockingProgress)
+{
+    Prepare();
+    const auto [partitionId, partition] = *FlowView->State->ExecutionSpec->Layout->Partitions.begin();
+    FlowView->EphemeralState->PartitionMissingTraverseData = partitionId;
+
+    auto expected = Format("missing traverse data from partition %v of computation %v", partitionId, partition->ComputationId);
+    auto description = DescribeStatus();
+    auto it = std::find_if(description.Messages.begin(), description.Messages.end(), [&] (const TMessage& message) {
+        return message.Text.find(expected) != std::string::npos;
+    });
+    ASSERT_NE(it, description.Messages.end());
+    EXPECT_EQ(it->Level, ELogLevel::Warning);
+}
+
 TEST_W(TDescribeTest, DescribePipelineExposesControllerBuildType)
 {
     Prepare();

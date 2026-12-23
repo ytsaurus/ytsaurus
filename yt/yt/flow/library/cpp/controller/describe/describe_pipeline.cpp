@@ -711,6 +711,16 @@ TPipelineDescription DescribePipeline(const TDescribePipelineArguments& argument
     TParsedPipelineParameters parsedParameters;
     ValidateSpecs(pipelineSpec, pipelineDynamicSpec, pipeline.Messages, &parsedParameters);
 
+    if (auto partitionId = flowView->EphemeralState->PartitionMissingTraverseData) {
+        auto& partitions = executionSpec->Layout->Partitions;
+        if (auto it = partitions.find(partitionId); it != partitions.end()) {
+            auto& message = pipeline.Messages.emplace_back();
+            message.Level = ELogLevel::Warning;
+            const auto& computationId = it->second->ComputationId;
+            message.Text = Format("Progress blocked by missing traverse data from partition %v of computation %v", partitionId, computationId);
+        }
+    }
+
     {
         auto& message = pipeline.Messages.emplace_back();
         message.Text = Format("Pipeline common information and useful commands");
