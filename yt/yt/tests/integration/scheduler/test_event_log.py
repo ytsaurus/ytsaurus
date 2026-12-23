@@ -1,8 +1,8 @@
 from yt_env_setup import (
     YTEnvSetup)
 from yt_commands import (
-    authors, extract_statistic_v2, extract_deprecated_statistic, print_debug,
-    wait, wait_no_assert,
+    authors, extract_statistic_v2, extract_deprecated_statistic, get_statistics, print_debug,
+    wait, wait_no_assert, with_breakpoint, wait_breakpoint, release_breakpoint,
     create, ls, get, create_pool, read_table, write_table,
     map, run_test_vanilla, run_sleeping_vanilla,
     update_pool_tree_config, update_scheduler_config, update_pool_tree_config_option,
@@ -73,34 +73,41 @@ class TestEventLog(YTEnvSetup):
         op = map(
             in_="//tmp/t1",
             out="//tmp/t2",
-            command='cat; bash -c "for (( I=0 ; I<=100*1000 ; I++ )) ; do echo $(( I+I*I )); done; sleep 2" >/dev/null && python3 -c "import time; x = [i for i in range(2 * 10**6)]; time.sleep(2)"',
+            command=with_breakpoint("cat && python3 -c 'list(range(2 * 10**6))' && BREAKPOINT"),
+            track=False,
         )
+        wait_breakpoint(op)
 
-        def check_statistics(statistics, statistic_extractor):
-            assert statistic_extractor(statistics, "user_job.cpu.user") > 0
-            assert statistic_extractor(statistics, "user_job.max_memory") > 0
-            assert statistic_extractor(statistics, "user_job.block_io.bytes_read") is not None
-            assert statistic_extractor(statistics, "user_job.current_memory.rss") is not None
-            assert statistic_extractor(statistics, "user_job.cumulative_memory_mb_sec") > 0
-            assert statistic_extractor(statistics, "job_proxy.cpu.user") > 0
+        def check_statistics(statistics, statistic_extractor, job_state="completed"):
+            for key in (
+                "user_job.cpu.user",
+                "user_job.max_memory",
+                "user_job.cumulative_memory_mb_sec",
+                "job_proxy.cpu.user",
+            ):
+                value = statistic_extractor(statistics, key, job_state=job_state)
+                assert value is not None and value > 0, key
+            for key in ("user_job.block_io.bytes_read", "user_job.current_memory.rss"):
+                assert statistic_extractor(statistics, key, job_state=job_state) is not None, key
 
-        wait_no_assert(lambda: check_statistics(get(op.get_path() + "/@progress/job_statistics_v2"), extract_statistic_v2))
+        @wait_no_assert
+        def check_running_statistics():
+            statistics = get(op.get_path() + "/controller_orchid/progress/job_statistics_v2", default={})
+            check_statistics(statistics, extract_statistic_v2, job_state="running")
+
+        release_breakpoint()
+        op.track()
+
+        wait_no_assert(lambda: check_statistics(op.get_statistics(), extract_statistic_v2))
         wait_no_assert(lambda: check_statistics(get(op.get_path() + "/@progress/job_statistics"), extract_deprecated_statistic))
 
         @wait_no_assert
         def check():
-            def get_statistics(statistics, complex_key):
-                result = statistics
-                for part in complex_key.split("."):
-                    if part:
-                        if part not in result:
-                            return None
-                        result = result[part]
-                return result
-
             res = read_table("//sys/scheduler/event_log")
             event_types = builtins.set()
             for item in res:
+                if item.get("operation_id") != op.id:
+                    continue
                 event_types.add(item["event_type"])
                 if item["event_type"] == "job_completed":
                     stats = item["statistics"]
@@ -112,7 +119,7 @@ class TestEventLog(YTEnvSetup):
                     assert limits["cpu"] > 0
                     assert limits["user_memory"] > 0
                     assert limits["user_slots"] > 0
-            assert "operation_started" in event_types
+            assert {"operation_started", "job_started", "job_completed"} <= event_types
 
     @authors("ignat")
     def test_scheduler_event_log_buffering(self):

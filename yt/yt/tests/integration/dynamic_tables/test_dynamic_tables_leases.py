@@ -714,7 +714,7 @@ class TestDynamicTablesLeases(YTEnvSetup):
         wait(lambda: not exists(f"#{cell_id}"))
 
     @authors("kvk1920")
-    @with_additional_threads
+    @with_additional_threads(max_workers=50)
     def test_lease_revocation_timeout(self):
         cell_id = sync_create_cells(1)[0]
         tx = self._create_lease(cell_id)
@@ -741,12 +741,12 @@ class TestDynamicTablesLeases(YTEnvSetup):
                 yt_error_codes.RequestQueueSizeLimitExceeded)
 
         abort_requests = [
-            self.spawn_additional_thread(target=run_abort)
+            self.submit_additional_task(run_abort)
             for _ in range(50)
         ]
 
         for request in abort_requests:
-            request.join()
+            request.result()
 
         # NB: If all previous requests aren't stuck this request won't get
         # "RequestQueueSizeLimitExceeded" error.

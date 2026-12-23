@@ -3913,6 +3913,7 @@ class TestChaos(ChaosTestBase):
             wait(lambda: select_rows("key, value from [{0}]".format(replica["replica_path"]), driver=get_driver(cluster=replica["cluster_name"])) == data_values)
 
     @authors("savrus", "akozhikhov")
+    @pytest.mark.timeout(180)
     @pytest.mark.parametrize("snapshotting", ["none", "snapshot"])
     @pytest.mark.parametrize("migration", ["none", "migrate"])
     @pytest.mark.parametrize("max_sync", [1, 2])

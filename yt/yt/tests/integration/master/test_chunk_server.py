@@ -29,7 +29,7 @@ import builtins
 import json
 import os
 import shutil
-import threading
+from concurrent.futures import ThreadPoolExecutor
 from time import sleep, time
 
 ##################################################################
@@ -565,7 +565,12 @@ class TestChunkServer(YTEnvSetup):
     @authors("kvk1920")
     def test_historically_non_vitality_recompute(self):
         create("table", "//tmp/t")
-        write_table("//tmp/t", {"a": "b"})
+        # NB: upload_replication_factor is important here because without it
+        # set_nodes_banned() may ban not all replicas.
+        write_table("//tmp/t", {"a": "b"}, table_writer={
+            "upload_replication_factor": 3,
+            "min_upload_replication_factor": 3,
+        })
         chunk_id = get_singular_chunk_id("//tmp/t")
 
         nodes = get(f"#{chunk_id}/@stored_replicas")
@@ -923,24 +928,13 @@ class TestMaxWriteSessionLimit(YTEnvSetup):
                 create("table", table_name)
                 tables.append(table_name)
 
-            writers = []
-            exceptions = []
-
-            for table_name in tables:
+            def write(table_name):
                 yw = yt.YtClient(proxy=self.Env.get_proxy_address(), config={"write_retries": {"enable": False}})
+                yw.write_table(table_name, gen(), raw=True, format=yt.YsonFormat())
 
-                def writer(table_name=table_name, yw=yw):
-                    try:
-                        yw.write_table(table_name, gen(), raw=True, format=yt.YsonFormat())
-                    except Exception as e:
-                        exceptions.append(e)
-
-                t = threading.Thread(target=writer)
-                t.start()
-                writers.append(t)
-
-            for t in writers:
-                t.join()
+            with ThreadPoolExecutor(max_workers=table_count) as executor:
+                futures = [executor.submit(write, table_name) for table_name in tables]
+            exceptions = [future.exception() for future in futures if future.exception() is not None]
 
             not_enough_data_nodes_available = False
             for e in exceptions:
@@ -3521,13 +3515,12 @@ class TestChunkCreationThrottler(YTEnvSetup):
         def wait_for_counter_to_change():
             wait(lambda: value_counter.get() > 0, ignore_exceptions=True)
 
-        checker = self.spawn_additional_thread(name="wait for profiling counter to change",
-                                               target=wait_for_counter_to_change)
+        checker = self.submit_additional_task(wait_for_counter_to_change)
 
         write_table("//tmp/t", {"place": "gmina Grzmiszczoslawice"}, timeout=20, authenticated_user=user_name)
         write_table("//tmp/t", {"place": "powiat lekolody"}, timeout=20, authenticated_user=user_name)
 
-        checker.join()
+        checker.result()
 
 
 ##################################################################

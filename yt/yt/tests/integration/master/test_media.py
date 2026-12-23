@@ -921,7 +921,8 @@ class TestDynamicMedia(YTEnvSetup):
                 for loc in (loc1, loc2)
             ]
 
-        used_space = get_used_space()
+        used_space = [get(f"#{chunk}/@disk_space")] * 2
+        wait(lambda: get_used_space() == used_space)
         self._sync_set_medium_overrides([(loc1, m1), (loc2, m1)])
         replicas = get(f"#{chunk}/@stored_replicas")
         assert len(replicas) == 2

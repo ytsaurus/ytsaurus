@@ -228,6 +228,7 @@ class TestSchedulerExperiments(YTEnvSetup):
         # we mark all operations from this test with a unique random guid taken from created table id.
         guid = get("//tmp/t_in/@id")
         operation_count = 200
+        update_pool_tree_config("default", {"max_operation_count_per_pool": operation_count})
         for i in range(operation_count):
             map(in_=["//tmp/t_in"],
                 out=[],
@@ -244,7 +245,7 @@ class TestSchedulerExperiments(YTEnvSetup):
             include_archive=False,
         )["operations"]
 
-        assert len(operations) == 200
+        assert len(operations) == operation_count
 
         def extract_assignments(operation):
             assignment_names = operation["experiment_assignment_names"]

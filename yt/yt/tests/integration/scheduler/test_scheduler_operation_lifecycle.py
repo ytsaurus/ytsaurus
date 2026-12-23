@@ -79,8 +79,6 @@ class TestSchedulerFunctionality(YTEnvSetup, PrepareTables):
         }
     }
 
-    USE_PORTO = True
-
     @authors("ignat")
     def test_connection_time(self):
         connection_time_attr = parse_yt_time(get("//sys/scheduler/@connection_time"))

@@ -5168,12 +5168,11 @@ class TestAccountsStatisticsUpdatesGossipProfiling(YTEnvSetup):
             addrs = [address for address in secondary_cell_tags[tag]]
             secondary_profilers += [profiler_factory().at_secondary_master(tag, master_address) for master_address in addrs]
 
-        secondary_profilers_treads = []
+        secondary_profiler_futures = []
         for profiler in secondary_profilers:
             gauge = profiler.gauge("security/account_statistics_gossip_queue_size")
-            thread = self.spawn_additional_thread(name="wait for profiling counter to change",
-                                                  target=lambda: wait(lambda: gauge.get() > 5))
-            secondary_profilers_treads.append(thread)
+            future = self.submit_additional_task(lambda gauge=gauge: wait(lambda: gauge.get() > 5))
+            secondary_profiler_futures.append(future)
 
         for i in range(20):
             create(
@@ -5181,5 +5180,5 @@ class TestAccountsStatisticsUpdatesGossipProfiling(YTEnvSetup):
                 attributes={"account": f"caracara_{i % 5}", "external_cell_tag": 11 + i % 2})
             write_table(f"//tmp/table{i}", {"a": "b"})
 
-        for thread in secondary_profilers_treads:
-            thread.join()
+        for future in secondary_profiler_futures:
+            future.result()

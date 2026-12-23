@@ -11,7 +11,7 @@ from yt_driver_bindings import Driver
 
 from copy import deepcopy
 import time
-import threading
+from concurrent.futures import ThreadPoolExecutor
 
 
 class TestP2P(YTEnvSetup):
@@ -163,23 +163,13 @@ class TestP2P(YTEnvSetup):
                 for _ in range(4):
                     read_table(path)
 
-            readers = []
-            for i in range(3):
-                t = threading.Thread(target=run_reader)
-                t.start()
-                readers.append(t)
+            with ThreadPoolExecutor(max_workers=3) as executor:
+                futures = [executor.submit(run_reader) for _ in range(3)]
+                for future in futures:
+                    future.result()
 
-            for t in readers:
-                t.join()
-
-        threads = []
-        for i in range(3):
-            t = threading.Thread(target=stress_table, args=(i,))
-            t.start()
-            threads.append(t)
-
-        for t in threads:
-            t.join()
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            list(executor.map(stress_table, range(3)))
 
     @authors("prime")
     def test_dynamic_config(self):

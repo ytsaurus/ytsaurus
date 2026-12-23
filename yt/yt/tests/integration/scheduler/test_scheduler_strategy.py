@@ -19,7 +19,7 @@ from yt_commands import (
     update_pool_tree_config, update_user_to_default_pool_map,
     enable_op_detailed_logs, set_node_banned, set_all_nodes_banned,
     create_test_tables, PrepareTables, raises_yt_error,
-    update_pool_tree_config_option, update_scheduler_config, update_controller_agent_config)
+    update_pool_tree_config_option, update_scheduler_config, update_controller_agent_config, is_subdict)
 
 from yt_scheduler_helpers import (
     scheduler_orchid_pool_path, scheduler_orchid_default_pool_tree_path,
@@ -5514,15 +5514,15 @@ class TestMinSpareResources(YTEnvSetup):
 
     @authors("renadeen")
     def test_guaranteed_job_resources_config(self):
-        update_pool_tree_config_option("default", "guaranteed_job_resources", {"cpu": 1.0, "disk_space": 1000})
-        update_pool_tree_config_option("other", "guaranteed_job_resources", {"cpu": 2.0, "disk_space": 2000})
+        expected = {
+            "default": {"cpu": 1.0, "disk_space": 1000},
+            "other": {"cpu": 2.0, "disk_space": 2000},
+        }
+        for tree, resources in expected.items():
+            update_pool_tree_config_option(tree, "guaranteed_job_resources", resources)
 
-        wait(lambda: exists(scheduler_orchid_path() + "/scheduler/guaranteed_job_resources_per_pool_tree"))
-        data = get(scheduler_orchid_path() + "/scheduler/guaranteed_job_resources_per_pool_tree")
-        assert data["default"]["cpu"] == 1.0
-        assert data["default"]["disk_space"] == 1000
-        assert data["other"]["cpu"] == 2.0
-        assert data["other"]["disk_space"] == 2000
+        path = scheduler_orchid_path() + "/scheduler/guaranteed_job_resources_per_pool_tree"
+        wait(lambda: is_subdict(expected, get(path, default=None)))
 
 
 ##################################################################

@@ -3,7 +3,9 @@ from base import ClickHouseTestBase, Clique, enable_sequoia
 from yt_commands import (authors, abort_transaction, create, exists, lock, read_table, start_transaction,
                          sync_unmount_table, unmount_table, get, alter_table, write_table, print_debug, raises_yt_error)
 
-from yt.common import wait, update
+import yt_error_codes
+
+from yt.common import YtError, wait, update
 
 import yt.yson as yson
 
@@ -227,7 +229,17 @@ class TestQueryLog(ClickHouseTestBase):
             wait(lambda: get(table_path + "/@tablet_state") == "mounted")
             assert not read_table(table_path)
 
-            unmount_table(table_path)
+            def try_unmount():
+                try:
+                    unmount_table(table_path)
+                except YtError as error:
+                    state_error = error.find_matching_error(code=yt_error_codes.InvalidTabletState)
+                    if state_error is None or "current_mount_transaction_id" not in state_error.attributes:
+                        raise
+                    return False
+                return True
+
+            wait(try_unmount, error_message="Query log table remained locked by a mount transaction")
 
             result = clique.make_query(
                 'select a from "//tmp/t" order by a',
