@@ -137,6 +137,10 @@ private:
         ui64 reqSize = request.Data.ByteSizeLong() + request.Payload.size();
         WriteToFullResultTable(std::move(request));
         BytesReceived += reqSize;
+        if (ErrorMessage) {
+            // During shutdown the receiver waits for TEvGone, but its final write is queued behind the missing ACK.
+            PassAway();
+        }
     }
 
     void WriteToFullResultTable(TFullResultWriterWriteRequestOOB&& request) {
