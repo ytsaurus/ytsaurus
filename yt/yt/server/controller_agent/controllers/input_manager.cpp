@@ -113,6 +113,11 @@ int TInputManager::TInputChunkDescriptor::GetTableIndex() const
     return InputChunks[0]->GetTableIndex();
 }
 
+bool TInputManager::TInputChunkDescriptor::IsWaiting() const
+{
+    return State == EInputChunkState::Waiting || State == EInputChunkState::OnProbation;
+}
+
 void TInputManager::TInputChunkDescriptor::RegisterMetadata(auto&& registrar)
 {
     PHOENIX_REGISTER_FIELD(1, InputStripes);
@@ -1210,7 +1215,7 @@ void TInputManager::RegisterInputStripe(
         auto& chunkDescriptor = GetOrCrash(InputChunkMap_, chunkId);
         chunkDescriptor.InputStripes.push_back(stripeDescriptor);
 
-        if (chunkDescriptor.State == EInputChunkState::Waiting) {
+        if (chunkDescriptor.IsWaiting()) {
             ++stripeDescriptor->WaitingChunkCount;
         }
 
@@ -1296,7 +1301,7 @@ void TInputManager::OnInputChunkBatchLocated(
         YT_VERIFY(!descriptor.InputChunks.empty());
 
         if (chunkInfo.Availability == EChunkAvailability::Unavailable) {
-            OnInputChunkUnavailable(chunkInfo.ChunkId, &descriptor);
+            OnInputChunkUnavailable(chunkInfo.ChunkId, &descriptor, EChunkUnavailabilitySource::Scraper);
         } else {
             OnInputChunkAvailable(chunkInfo.ChunkId, chunkInfo.Replicas, &descriptor);
         }
@@ -1322,7 +1327,7 @@ void TInputManager::OnInputChunkAvailable(
 {
     YT_ASSERT_INVOKER_AFFINITY(Host_->GetCancelableInvoker(EOperationControllerQueue::Default));
 
-    if (descriptor->State != EInputChunkState::Waiting) {
+    if (!descriptor->IsWaiting()) {
         return;
     }
 
@@ -1348,11 +1353,33 @@ void TInputManager::OnInputChunkAvailable(
     }
 }
 
-void TInputManager::OnInputChunkUnavailable(TChunkId chunkId, TInputChunkDescriptor* descriptor)
+void TInputManager::OnInputChunkUnavailable(
+    TChunkId chunkId,
+    TInputChunkDescriptor* descriptor,
+    EChunkUnavailabilitySource source)
 {
     YT_ASSERT_INVOKER_POOL_AFFINITY(Host_->GetCancelableInvokerPool());
 
+    auto failOperation = [&] {
+        Host_->OnOperationFailed(TError(
+            NChunkClient::EErrorCode::ChunkUnavailable,
+            "Input chunk %v is unavailable",
+            chunkId));
+    };
+
+    bool probationEnabled = Host_->GetConfig()->EnableChunkProbationForFailTactics;
+    bool wasOnProbation = descriptor->State == EInputChunkState::OnProbation;
+    bool confirmedByScraper = wasOnProbation && source == EChunkUnavailabilitySource::Scraper;
+
     if (descriptor->State != EInputChunkState::Active) {
+        if (probationEnabled && confirmedByScraper) {
+            failOperation();
+        }
+
+        if (!probationEnabled && wasOnProbation) {
+            // The chunk entered probation before the flag was disabled.
+            failOperation();
+        }
         return;
     }
 
@@ -1360,9 +1387,12 @@ void TInputManager::OnInputChunkUnavailable(TChunkId chunkId, TInputChunkDescrip
 
     switch (Host_->GetSpec()->UnavailableChunkTactics) {
         case EUnavailableChunkAction::Fail:
-            MarkInputChunkWaiting(descriptor);
-            Host_->OnOperationFailed(TError(NChunkClient::EErrorCode::ChunkUnavailable, "Input chunk %v is unavailable",
-                chunkId));
+            if (probationEnabled) {
+                MarkInputChunkWaiting(descriptor, EInputChunkState::OnProbation);
+            } else {
+                MarkInputChunkWaiting(descriptor, EInputChunkState::Waiting);
+                failOperation();
+            }
             break;
 
         case EUnavailableChunkAction::Skip: {
@@ -1398,7 +1428,7 @@ void TInputManager::OnInputChunkUnavailable(TChunkId chunkId, TInputChunkDescrip
         }
 
         case EUnavailableChunkAction::Wait:
-            MarkInputChunkWaiting(descriptor);
+            MarkInputChunkWaiting(descriptor, EInputChunkState::Waiting);
             break;
 
         default:
@@ -1406,9 +1436,11 @@ void TInputManager::OnInputChunkUnavailable(TChunkId chunkId, TInputChunkDescrip
     }
 }
 
-void TInputManager::MarkInputChunkWaiting(TInputChunkDescriptor* descriptor)
+void TInputManager::MarkInputChunkWaiting(TInputChunkDescriptor* descriptor, EInputChunkState state)
 {
-    descriptor->State = EInputChunkState::Waiting;
+    YT_VERIFY(descriptor->State == EInputChunkState::Active);
+    descriptor->State = state;
+    YT_VERIFY(descriptor->IsWaiting());
     for (const auto& inputStripe : descriptor->InputStripes) {
         if (inputStripe->WaitingChunkCount == 0) {
             inputStripe->Task->GetChunkPoolInput()->Suspend(inputStripe->Cookie);
@@ -1423,7 +1455,7 @@ void TInputManager::RegisterUnavailableInputChunks(bool reportIfFound)
         cluster->UnavailableInputChunkIds().clear();
     }
     for (const auto& [chunkId, chunkDescriptor] : InputChunkMap_) {
-        if (chunkDescriptor.State == EInputChunkState::Waiting) {
+        if (chunkDescriptor.IsWaiting()) {
             RegisterUnavailableInputChunk(chunkId);
         }
     }
@@ -1500,14 +1532,17 @@ bool TInputManager::OnInputChunkFailed(TChunkId chunkId, TJobId jobId)
             .With("ChunkId", chunkId)
             .With("JobId", jobId);
         auto* descriptor = &it->second;
-        if (Host_->GetSpec()->UnavailableChunkTactics == EUnavailableChunkAction::Wait) {
-            // Scrap unavailable chunk only if we need it.
+        auto tactics = Host_->GetSpec()->UnavailableChunkTactics;
+        if (tactics == EUnavailableChunkAction::Wait ||
+            (tactics == EUnavailableChunkAction::Fail && Host_->GetConfig()->EnableChunkProbationForFailTactics))
+        {
+            // Scrape unavailable chunk only if we need it.
             auto scraper = GetClusterOrCrash(*descriptor)->ChunkScraper();
             YT_VERIFY(scraper);
             scraper->OnChunkBecameUnavailable(chunkId);
             scraper->Start();
         }
-        OnInputChunkUnavailable(chunkId, descriptor);
+        OnInputChunkUnavailable(chunkId, descriptor, EChunkUnavailabilitySource::Job);
         return true;
     }
     // This is an intermediate chunk.

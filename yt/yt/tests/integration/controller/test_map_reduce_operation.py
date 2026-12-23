@@ -4730,8 +4730,9 @@ fi
         assert get(op.get_path() + "/@progress/partition_reduce/total") == 2
         assert get(op.get_path() + "/@progress/partition_reduce/aborted/total") >= 1
 
-    @authors("apollo1321")
-    def test_map_job_lost_without_recalculation(self):
+    @authors("apollo1321", "dann239")
+    @pytest.mark.parametrize("enable_chunk_probation", [False, True])
+    def test_map_job_lost_without_recalculation(self, enable_chunk_probation):
         """
         Test that "partition_map" job output digest is not computed when
         recalculation is disabled.
@@ -4742,6 +4743,10 @@ fi
           [partition_reduce], partition 0 -> [{"x": 1, "y": 2}]
           [partition_reduce], partition 1 -> ERROR, CHUNK LOST
         """
+
+        if enable_chunk_probation:
+            skip_if_component_old(self.Env, (27, 1), "controller-agent")
+            update_controller_agent_config("enable_chunk_probation_for_fail_tactics", True)
 
         create("table", "//tmp/t_in")
         create("table", "//tmp/t_out")
@@ -4778,8 +4783,13 @@ fi
         )
 
         events_on_fs().wait_event("reducer_started", timeout=datetime.timedelta(1000))
+        update_controller_agent_config("chunk_location_throttler/limit", 0.0)
         self._ban_nodes_with_intermediate_chunks()
         events_on_fs().notify_event("continue_reducer")
+        if enable_chunk_probation:
+            count_path = op.get_path() + "/@progress/estimated_input_statistics/unavailable_chunk_count"
+            wait(lambda: get(count_path, default=0) > 0, timeout=60)
+            remove("//sys/controller_agents/config/chunk_location_throttler")
 
         with raises_yt_error("Intermediate chunk is unavailable"):
             op.track()

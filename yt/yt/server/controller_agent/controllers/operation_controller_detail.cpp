@@ -4382,7 +4382,7 @@ void TOperationControllerBase::OnChunkFailed(TChunkId chunkId, TJobId jobId)
             .With("ChunkId", chunkId)
             .With("JobId", jobId);
         IntermediateChunkScraper_->OnChunkBecameUnavailable(chunkId);
-        if (!OnIntermediateChunkUnavailable(chunkId)) {
+        if (!OnIntermediateChunkUnavailable(chunkId, EChunkUnavailabilitySource::Job)) {
             return;
         }
 
@@ -4406,7 +4406,7 @@ void TOperationControllerBase::SafeOnIntermediateChunkBatchLocated(
 
             case EChunkAvailability::Unavailable:
                 ++unavailableCount;
-                OnIntermediateChunkUnavailable(chunkInfo.ChunkId);
+                OnIntermediateChunkUnavailable(chunkInfo.ChunkId, EChunkUnavailabilitySource::Scraper);
                 break;
 
             case EChunkAvailability::Missing:
@@ -4421,7 +4421,9 @@ void TOperationControllerBase::SafeOnIntermediateChunkBatchLocated(
         .With("UnavailableCount", unavailableCount);
 }
 
-bool TOperationControllerBase::OnIntermediateChunkUnavailable(TChunkId chunkId)
+bool TOperationControllerBase::OnIntermediateChunkUnavailable(
+    TChunkId chunkId,
+    EChunkUnavailabilitySource source)
 {
     auto& completedJob = GetOrCrash(ChunkOriginMap_, chunkId);
 
@@ -4442,7 +4444,18 @@ bool TOperationControllerBase::OnIntermediateChunkUnavailable(TChunkId chunkId)
     // If completedJob->Restartable == false, that means that source pool/task don't support lost jobs
     // and we have to use scraper to find new replicas of intermediate chunks.
 
+    bool shouldFail = false;
     if (!completedJob->Restartable && Spec_->UnavailableChunkTactics == EUnavailableChunkAction::Fail) {
+        if (Config_->EnableChunkProbationForFailTactics) {
+            bool wasOnProbation = completedJob->UnavailableChunks.contains(chunkId);
+            bool confirmedByScraper = wasOnProbation && source == EChunkUnavailabilitySource::Scraper;
+            shouldFail = confirmedByScraper;
+        } else {
+            shouldFail = true;
+        }
+    }
+
+    if (shouldFail) {
         auto error = TError("Intermediate chunk is unavailable")
             .With("chunk_id", chunkId);
         OnOperationFailed(error, true);

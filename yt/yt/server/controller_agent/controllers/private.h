@@ -30,6 +30,11 @@ DEFINE_ENUM(EPredecessorType,
     (ResourceOverdraft)
 );
 
+DEFINE_ENUM(EChunkUnavailabilitySource,
+    (Job)
+    (Scraper)
+);
+
 DECLARE_REFCOUNTED_CLASS(TJobProfiler)
 DECLARE_REFCOUNTED_CLASS(TScheduleJobProfiler)
 
