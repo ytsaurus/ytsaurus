@@ -307,22 +307,20 @@ def build_resource_usage(component: str, add_component_to_title: bool, backend: 
         "but is the first to be dropped when the host is congested"
     )
 
-    # Anon memory is what the pod is killed on, so take usage and limit from
-    # porto at pod scope; the limit is equal on all hosts, hence one line.
-    # The cgroup fallback reads PAGE_COUNTER_MAX (~9.2e18) when unset.
-    pod_memory = None
     if backend == "monitoring":
-        memory_limit = (MonitoringExpr(sensor("yt.porto.memory.anon_limit"))
+        memory = (
+            MonitoringExpr(sensor("yt.porto.memory.memory_usage"))
             .value("container_category", "pod")
-            .series_min()
-            .alias("Anon Memory Limit"))
-        pod_memory = (MonitoringExpr(sensor("yt.porto.memory.anon_usage"))
-            .value("container_category", "pod")
-            .alias("Anon Memory Usage - {{host}}"))
+            .alias("Memory Usage - {{host}}")
+        )
     else:
-        memory_limit = (MonitoringExpr(sensor("yt.memory.cgroup.memory_limit"))
+        memory = MultiSensor(
+            MonitoringExpr(sensor("yt.resource_tracker.memory_usage.rss")).alias("RSS - {{host}}"),
+            # An unlimited cgroup reports PAGE_COUNTER_MAX (~9.2e18).
+            MonitoringExpr(sensor("yt.memory.cgroup.memory_limit"))
             .query_transformation("({query}) < 1e18")
-            .alias("Limit"))
+            .alias("Limit"),
+        )
 
     # The vcpu limit is exported by the porto resource tracker, so it exists only
     # in installations with porto, i.e. not on the grafana backend. All hosts
@@ -357,14 +355,7 @@ def build_resource_usage(component: str, add_component_to_title: bool, backend: 
                     .group_by_labels("host", "v -> group_lines(\"sum\", top_avg(1, v))")
                     .alias("{{thread}} - {{host}}")
                     .top(10))
-            .cell(
-                "Memory" + title_suffix,
-                MultiSensor(
-                    MonitoringExpr(sensor("yt.resource_tracker.memory_usage.rss"))
-                        .alias("RSS - {{host}}"),
-                    pod_memory,
-                    memory_limit)
-                    .unit("UNIT_BYTES_SI"))
+            .cell("Memory" + title_suffix, memory.unit("UNIT_BYTES_SI"))
             # Network usage is exported by the porto resource tracker, so it exists
             # only in installations with porto, i.e. not on the grafana backend.
             .cell(
