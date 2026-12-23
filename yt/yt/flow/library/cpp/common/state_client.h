@@ -158,6 +158,9 @@ class TJoinedStateKeyClient
 {
 public:
     TJoinedStateKeyClient() = default;
+
+    //! Direct construction with |T| = void supports #ExtractKeys() and #ResolveKey()
+    //! without binding a payload type. #InitExternalStateClient() requires the actual type.
     explicit TJoinedStateKeyClient(IJoinedStateKeyProviderPtr provider);
 
     TConstStateAccessor<T> GetState(const TKey& key) const;

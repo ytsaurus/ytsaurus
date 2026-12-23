@@ -1,9 +1,12 @@
 #include <yt/yt/core/test_framework/framework.h>
 
+#include <yt/yt/flow/library/cpp/common/input_context.h>
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 #include <yt/yt/flow/library/cpp/common/state.h>
 #include <yt/yt/flow/library/cpp/common/state_cache.h>
+#include <yt/yt/flow/library/cpp/common/state_client.h>
+#include <yt/yt/flow/library/cpp/common/timer.h>
 
 #include <yt/yt/flow/library/cpp/computation/simple_external_state_manager.h>
 
@@ -91,6 +94,30 @@ protected:
 };
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TEST_F(TSimpleExternalStateJoinerTest, DirectKeyOnlyClientDoesNotRequirePayloadType)
+{
+    auto joiner = MakeJoiner();
+    TJoinedStateKeyClient<void> keysOnly(joiner);
+    auto key = MakeKey(1ul, "abc");
+    TTimer timer;
+    timer.MessageId = TMessageId("timer");
+    timer.StreamId = TStreamId("timers");
+    timer.SystemTimestamp = TSystemTimestamp(1);
+    timer.AlignmentTimestamp = TSystemTimestamp(1);
+    timer.EventTimestamp = TSystemTimestamp(1);
+    timer.TriggerTimestamp = TSystemTimestamp(1);
+    timer.Key = key;
+    timer.KeySchema = joiner->GetKeySchema();
+    auto inputTimer = New<TInputTimer>(std::move(timer));
+    auto input = New<TInputContext>(
+        std::vector<TInputMessageConstPtr>{},
+        std::vector<TInputTimerConstPtr>{inputTimer});
+
+    EXPECT_EQ(keysOnly.ResolveKey(inputTimer), key);
+    EXPECT_EQ(keysOnly.ExtractKeys(input), THashSet<TKey>{key});
+    EXPECT_THROW_WITH_SUBSTRING((TJoinedStateKeyClient<int>(joiner)), "External state class mismatch");
+}
 
 // A key that was never preloaded used to abort the process, so a computation asking for the wrong
 // key — a spec with a key schema override was enough — took down every job on the worker.
