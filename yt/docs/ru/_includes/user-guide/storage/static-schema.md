@@ -305,6 +305,13 @@ $ yt --proxy {{prestable-cluster}} get //tmp/table_2/@schema
   yt.get("//home/tutorial/links_sorted_schematized/@schema")
   ```
 
+- C++
+
+  ```c++
+  auto schema = client->Get("//home/tutorial/links_sorted_schematized/@schema");
+  Cout << schema << Endl;
+  ```
+
 ### Создание таблицы со схемой
 
 
