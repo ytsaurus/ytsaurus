@@ -48,7 +48,7 @@ public:
         TExternalStateManagerContextPtr context,
         TDynamicExternalStateManagerContextPtr dynamicContext);
 
-    void ValidateStateClass(const std::type_info& expectedStateType) const final;
+    void ValidateStateClass(const std::type_info& expectedStateType) const override;
 
     TParametersPtr GetParametersBase() const final;
     TDynamicParametersPtr GetDynamicParametersBase() const final;
@@ -89,7 +89,7 @@ public:
         TExternalStateJoinerContextPtr context,
         TDynamicExternalStateJoinerContextPtr dynamicContext);
 
-    void ValidateStateClass(const std::type_info& expectedStateType) const final;
+    void ValidateStateClass(const std::type_info& expectedStateType) const override;
 
     TParametersPtr GetParametersBase() const final;
     TDynamicParametersPtr GetDynamicParametersBase() const final;

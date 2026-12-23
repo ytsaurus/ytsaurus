@@ -71,7 +71,6 @@ public:
     void InitExternalStateClient(TMutableStateKeyClient<TStateHolder>& client) const
     {
         auto manager = GetExternalStateManagerOrThrow(GetPrefix());
-        manager->ValidateStateClass(typeid(TStateHolder));
         client = TMutableStateKeyClient<TStateHolder>(std::move(manager));
     }
 
@@ -79,7 +78,9 @@ public:
     void InitExternalStateClient(TJoinedStateKeyClient<TStateHolder>& client) const
     {
         auto joiner = GetExternalStateJoinerOrThrow(GetPrefix());
-        joiner->ValidateStateClass(typeid(TStateHolder));
+        if constexpr (std::is_void_v<TStateHolder>) {
+            joiner->ValidateStateClass(typeid(TStateHolder));
+        }
         client = TJoinedStateKeyClient<TStateHolder>(std::move(joiner));
     }
 
