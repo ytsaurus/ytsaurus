@@ -306,11 +306,11 @@ void WriteUpdateStateLambda(TTempFileHandle& file)
     });
 }
 
-void WritePostprocessLambda(TTempFileHandle& file)
+void WritePostprocessLambda(TTempFileHandle& file, bool includeKey = true)
 {
     using namespace NKikimr::NMiniKQL;
 
-    NTest::WriteRuntimeNode(file, [](TProgramBuilder& programBuilder) {
+    NTest::WriteRuntimeNode(file, [includeKey](TProgramBuilder& programBuilder) {
         const auto& env = programBuilder.GetTypeEnvironment();
         auto* dataType = programBuilder.NewDataType(NUdf::TDataType<ui64>::Id);
         auto* stateType = programBuilder.NewListType(dataType);
@@ -335,6 +335,9 @@ void WritePostprocessLambda(TTempFileHandle& file)
             state,
             programBuilder.NewDataLiteral<bool>(false),
         });
+        if (!includeKey) {
+            return programBuilder.Seq({maxHopStartTime, output}, output.GetStaticType());
+        }
         return programBuilder.Seq(
             {key, maxHopStartTime, output},
             output.GetStaticType());
@@ -466,12 +469,13 @@ private:
 
 class THoppingComputationPatternTestBuilder {
 public:
-    explicit THoppingComputationPatternTestBuilder(TString optLLVM)
+    explicit THoppingComputationPatternTestBuilder(TString optLLVM, bool includeKey = true)
         : OptLLVM_(std::move(optLLVM))
+        , IncludeKey_(includeKey)
         , Schema(MakeMapSchema())
     {
         WriteUpdateStateLambda(UpdateStateLambdaFile);
-        WritePostprocessLambda(PostprocessLambdaFile);
+        WritePostprocessLambda(PostprocessLambdaFile, IncludeKey_);
     }
 
     TIntrusivePtr<TComputationPatternHolder> BuildUpdateStatePattern(
@@ -548,7 +552,9 @@ public:
         ASSERT_FALSE(updateStateOutput.State.empty());
 
         postprocessGraph.SetInput(
-            NYT::NFlow::MakeKey(ui64{0}, ui64{7}),
+            IncludeKey_
+                ? NYT::NFlow::MakeKey(ui64{0}, ui64{7})
+                : NYT::NFlow::MakeKey(ui64{0}),
             updateStateOutput.State,
             /*maxHopStartTime*/ 0);
         auto postprocessOutput = postprocessGraph.GetOutput();
@@ -561,6 +567,7 @@ public:
 
 private:
     const TString OptLLVM_;
+    const bool IncludeKey_;
     TTempFileHandle UpdateStateLambdaFile;
     TTempFileHandle PostprocessLambdaFile;
     NYT::NTableClient::TTableSchemaPtr Schema;
@@ -1629,6 +1636,24 @@ TEST_P(THoppingComputationPatternTest, NoPatternResourcesKeepLegacyExecution)
     auto postprocessGraph = builder.BuildPostprocessGraph();
 
     builder.Execute(*updateStateGraph, *postprocessGraph);
+}
+
+TEST_P(THoppingComputationPatternTest, WholeStreamPostprocessDoesNotRequireInputKey)
+{
+    THoppingComputationPatternTestBuilder builder(GetOptLLVM(), /*includeKey*/ false);
+    auto updateStateGraph = builder.BuildUpdateStateGraph();
+    auto postprocessGraph = builder.BuildPostprocessGraph();
+    builder.Execute(*updateStateGraph, *postprocessGraph);
+
+    auto registryHolder = CreateFunctionRegistryHolder({});
+    auto postprocessPattern = builder.BuildPostprocessPattern(registryHolder);
+    ASSERT_TRUE(postprocessPattern->GetSuitableForCache());
+
+    auto sharedPostprocessGraph = builder.BuildPostprocessGraph({
+        .PatternHolder = postprocessPattern,
+        .FunctionRegistryHolder = registryHolder,
+    });
+    builder.Execute(*updateStateGraph, *sharedPostprocessGraph);
 }
 
 INSTANTIATE_TEST_SUITE_P(

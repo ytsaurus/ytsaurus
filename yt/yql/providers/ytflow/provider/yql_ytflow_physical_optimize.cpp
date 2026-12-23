@@ -634,7 +634,9 @@ private:
             TVector<TExprBase> outputItems;
 
             const auto& keysList = keysDescription.GetKeysList(ctx, node.Pos());
-            if (keysList.size() > 1) {
+            if (keysList.empty()) {
+                combineKeyType = ctx.MakeType<TDataExprType>(EDataSlot::Uint32);
+            } else if (keysList.size() > 1) {
                 TVector<const TTypeAnnotationNode*> keyTypes;
 
                 for (const auto& [index, key] : Enumerate(keysList)) {

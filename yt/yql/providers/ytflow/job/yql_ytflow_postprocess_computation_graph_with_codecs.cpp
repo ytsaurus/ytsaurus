@@ -77,12 +77,14 @@ public:
     {
         auto guard = Guard(Alloc);
 
-        const auto& compositeKey = key.Underlying().Elements();
+        if (KeyNode) {
+            const auto& compositeKey = key.Underlying().Elements();
 
-        KeyNode->SetValue(
-            ComputationGraph->GetContext(),
-            // first key item is hash, hence slicing is needed
-            ConvertKey(compositeKey.Slice(1, compositeKey.Size())));
+            KeyNode->SetValue(
+                ComputationGraph->GetContext(),
+                // First key item is hash, hence slicing is needed.
+                ConvertKey(compositeKey.Slice(1, compositeKey.Size())));
+        }
 
         auto stateValue = NYT::NTableClient::MakeUnversionedCompositeValue(state);
 
@@ -179,12 +181,13 @@ private:
         const auto* streamItemType = static_cast<
             const NKikimr::NMiniKQL::TStreamType*>(streamType)->GetItemType();
 
-        const auto* keyType = InputTypes.at(TString(YtflowInputKeyCallableName));
-
-        KeyInputCodec = CreateValueInputCodec(
-            keyType,
-            ConvertType(keyType),
-            NYql::NYtflow::NCodec::TConvertOptions().WithAllowExtraYtFields(true));
+        if (auto it = InputTypes.find(TString(YtflowInputKeyCallableName)); it != InputTypes.end()) {
+            const auto* keyType = it->second;
+            KeyInputCodec = CreateValueInputCodec(
+                keyType,
+                ConvertType(keyType),
+                NYql::NYtflow::NCodec::TConvertOptions().WithAllowExtraYtFields(true));
+        }
 
         const auto* stateType = InputTypes.at(TString(YtflowInputStateCallableName));
 
@@ -207,7 +210,9 @@ private:
     }
 
     void SetupProcessing() {
-        KeyNode = YtflowInputNodes.at(TString(YtflowInputKeyCallableName));
+        if (auto it = YtflowInputNodes.find(TString(YtflowInputKeyCallableName)); it != YtflowInputNodes.end()) {
+            KeyNode = it->second;
+        }
         StateNode = YtflowInputNodes.at(TString(YtflowInputStateCallableName));
         MaxHopStartTimeNode = YtflowInputNodes.at(
             TString(YtflowInputMaxHopStartTimeCallableName));

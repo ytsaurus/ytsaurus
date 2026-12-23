@@ -694,15 +694,6 @@ private:
 
         auto keys = ParseTupleOfAtoms(*keysNode);
 
-        if (keys.empty()) {
-            ctx.AddError(TIssue(
-                ctx.GetPosition(input->Pos()),
-                TStringBuilder()
-                    << "Whole stream hopping aggregate is not supported yet"));
-
-            return TStatus::Error;
-        }
-
         TVector<TString> unknownKeys;
         for (const auto& key : keys) {
             if (!sourceStructType->FindItem(key)) {
