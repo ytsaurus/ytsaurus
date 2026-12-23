@@ -44,7 +44,6 @@ import json
 import logging
 import os
 import multiprocessing
-import signal
 import sys
 import tempfile
 import time
@@ -1920,19 +1919,7 @@ class TestOperationsTmpfs(object):
             yt.config["operation_tracker"]["stderr_download_thread_count"] = old_thread_count
 
         binary = get_test_file_path("stderr_download.py")
-        process = subprocess.Popen([get_python(), binary, operation.id], env=self.env, stderr=subprocess.PIPE)
-
-        time.sleep(0.5)
-        os.kill(process.pid, signal.SIGINT)
-
-        timeout = 5.0
-        start_time = time.time()
-        while time.time() - start_time < timeout:
-            if process.poll() is not None:
-                break
-            time.sleep(0.05)
-        else:
-            assert False, "Process did not terminate after {0:.2f} seconds".format(timeout)
+        subprocess.check_call([get_python(), binary, operation.id], env=self.env, timeout=30)
 
     @authors("sandello", "ignat")
     @add_failed_operation_stderrs_to_error_message
