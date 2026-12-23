@@ -59,6 +59,7 @@ NCypressClient::TNodeId CopyNode(
     const NSequoiaClient::NRecords::TNodeIdToPath& sourceNode,
     NSequoiaClient::TAbsolutePathBuf destinationNodePath,
     NCypressClient::TNodeId destinationParentId,
+    int childCount,
     NCypressClient::TTransactionId cypressTransactionId,
     const TCopyOptions& options,
     const NYTree::IAttributeDictionary* inheritedAttributes,
