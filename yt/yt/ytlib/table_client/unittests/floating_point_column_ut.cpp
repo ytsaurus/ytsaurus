@@ -143,7 +143,7 @@ protected:
                 ColumnSchema_,
                 blockWriter,
                 std::move(memoryTracker),
-                DefaultMaxSegmentValueCount);
+                /*maxValueCount*/ 128 * 1024);
         };
         switch (GetParam()) {
             case ESimpleLogicalValueType::Float:
@@ -245,7 +245,7 @@ protected:
                 ColumnIndex,
                 blockWriter,
                 std::move(memoryTracker),
-                DefaultMaxSegmentValueCount);
+                /*maxValueCount*/ 128 * 1024);
         };
         switch (GetParam()) {
             case ESimpleLogicalValueType::Float:
