@@ -9,10 +9,11 @@ from yt_commands import (
     copy, remove, exists, create_account, create_user, create_proxy_role, make_ace, start_transaction, commit_transaction, ping_transaction,
     create_access_control_object_namespace, create_access_control_object,
     insert_rows, select_rows,
-    lookup_rows, alter_table, explain_query, read_file, write_file,
+    lookup_rows, get_tablet_infos, alter_table, explain_query, read_file, write_file,
     read_table, write_table, map,
     map_reduce, sort, dump_job_context, sync_create_cells,
     sync_mount_table, sync_unmount_table, update_op_parameters, set_node_banned,
+    get_cell_leader_address, update_nodes_dynamic_config,
     set_account_disk_space_limit, create_dynamic_table, execute_command, Operation, raises_yt_error,
     issue_token, discover_proxies, get_driver, create_table_replica, sync_enable_table_replica)
 
@@ -47,6 +48,7 @@ from typing import Any
 class TestRpcProxy(YTEnvSetup):
     DRIVER_BACKEND = "rpc"
     ENABLE_RPC_PROXY = True
+    USE_DYNAMIC_TABLES = True
 
     NUM_RPC_PROXIES = 1
 
@@ -67,6 +69,45 @@ class TestRpcProxy(YTEnvSetup):
     def test_non_sticky_transactions_dont_stick(self):
         tx = start_transaction(timeout=1000)
         wait(lambda: not exists("//sys/transactions/" + tx))
+
+    @authors("atalmenev")
+    def test_rpc_client_server_remote_wait_time_profiling(self):
+        cell_id = sync_create_cells(1)[0]
+        create_dynamic_table(
+            "//tmp/t",
+            schema=[
+                {"name": "key", "type": "int64", "sort_order": "ascending"},
+                {"name": "value", "type": "int64"},
+            ],
+        )
+        sync_mount_table("//tmp/t")
+
+        proxy_name = ls("//sys/rpc_proxies")[0]
+        tags = {"yt_service": "QueryService", "method": "GetTabletInfo"}
+        profiler = profiler_factory().at_rpc_proxy(proxy_name, fixed_tags=tags)
+        remote_wait_time = profiler.summary("rpc/client/request_time/server_remote_wait")
+
+        get_tablet_infos("//tmp/t", [0])
+        wait(lambda: remote_wait_time.get_count(tags={"recognized": "true"}))
+
+        node_profiler = profiler_factory().at_node(get_cell_leader_address(cell_id), fixed_tags=tags)
+        queue_size = node_profiler.gauge("rpc/server/request_queue_size", fixed_tags={"queue": "Aggr"})
+        timed_out = profiler.counter("rpc/client/timed_out_request_count")
+        cancelled = profiler.counter("rpc/client/cancelled_request_count")
+        old_config = get("//sys/cluster_nodes/@config")
+        try:
+            update_nodes_dynamic_config(
+                {"concurrency_limit": 0},
+                path="rpc_server/services/QueryService/methods/GetTabletInfo",
+            )
+            with raises_yt_error(code=yt_error_codes.Timeout):
+                get_tablet_infos("//tmp/t", [0], timeout=1000)
+            wait(lambda: timed_out.get_delta() > 0 or cancelled.get_delta() > 0)
+            wait(lambda: queue_size.get(default=0) > 0)
+        finally:
+            set("//sys/cluster_nodes/@config", old_config)
+
+        wait(lambda: remote_wait_time.get_count(tags={"recognized": "false"}))
 
     @authors("prime")
     def test_dynamic_config(self):
