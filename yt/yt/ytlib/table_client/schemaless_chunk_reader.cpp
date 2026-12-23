@@ -65,6 +65,8 @@ using NChunkClient::TDataSliceDescriptor;
 using NChunkClient::TReadLimit;
 using NChunkClient::TReadRange;
 
+constinit const auto Logger = TableClientLogger;
+
 ////////////////////////////////////////////////////////////////////////////////
 
 namespace {
@@ -2754,6 +2756,31 @@ struct TReaderParams
             THROW_ERROR_EXCEPTION(NTableClient::EErrorCode::NameTableUpdateFailed, "Failed to update name table for schemaless chunk reader")
                 .With("chunk_id", chunkId)
                 .With(ex);
+        }
+
+        // NB: Columnar reader expects a column meta entry for non-schema columns if any are mapped.
+        if (chunkMeta->GetChunkFormat() == EChunkFormat::TableUnversionedColumnar) {
+            int chunkSchemaColumnCount = chunkMeta->ChunkSchema()->GetColumnCount();
+            const auto& columnMeta = chunkMeta->ColumnMeta();
+            int columnMetaCount = columnMeta ? columnMeta->columns_size() : 0;
+            if (!columnMeta || columnMetaCount < chunkSchemaColumnCount) {
+                YT_TLOG_ALERT_AND_THROW("Columnar chunk meta is incomplete")
+                    .With("ChunkId", chunkId)
+                    .With("ChunkSchemaColumnCount", chunkSchemaColumnCount)
+                    .With("ColumnMetaCount", columnMetaCount);
+            }
+
+            if (columnMetaCount <= chunkSchemaColumnCount &&
+                HasColumnsInMapping(TRange(ChunkToReaderIdMapping).Slice(
+                    static_cast<size_t>(chunkSchemaColumnCount),
+                    ChunkToReaderIdMapping.size())))
+            {
+                YT_TLOG_ALERT_AND_THROW("Chunk name table contains columns missing from columnar chunk meta")
+                    .With("ChunkId", chunkId)
+                    .With("ChunkSchemaColumnCount", chunkSchemaColumnCount)
+                    .With("ColumnMetaCount", columnMetaCount)
+                    .With("ChunkNameTableSize", std::ssize(ChunkToReaderIdMapping));
+            }
         }
 
         auto chunkSortColumnNames = GetColumnNames(
