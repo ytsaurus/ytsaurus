@@ -4,7 +4,7 @@
 
 #include <yt/yt/server/lib/io/public.h>
 
-#include <yt/yt/client/misc/public.h>
+#include <yt/yt/client/misc/workload.h>
 
 #include <yt/yt/core/misc/memory_usage_tracker.h>
 
@@ -13,6 +13,11 @@
 namespace NYT::NHydra {
 
 ////////////////////////////////////////////////////////////////////////////////
+
+struct TFileChangelogCreateOptions
+{
+    TWorkloadDescriptor WorkloadDescriptor;
+};
 
 //! Provides a factory for creating new and opening existing file changelogs.
 //! Manages a background thread that flushes changelogs.
@@ -27,8 +32,8 @@ struct IFileChangelogDispatcher
         int id,
         const std::string& path,
         const NProto::TChangelogMeta& meta,
-        const TWorkloadDescriptor& workloadDescriptor,
-        const TFileChangelogConfigPtr& config) = 0;
+        const TFileChangelogConfigPtr& config,
+        TFileChangelogCreateOptions options = {}) = 0;
 
     //! Synchronously opens an existing changelog.
     virtual TFuture<IFileChangelogPtr> OpenChangelog(

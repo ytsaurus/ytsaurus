@@ -56,15 +56,14 @@ class TUnbufferedFileChangelog
 public:
     TUnbufferedFileChangelog(
         IIOEnginePtr ioEngine,
-        IMemoryUsageTrackerPtr memoryUsageTracker,
         std::string fileName,
-        const TWorkloadDescriptor& workloadDescriptor,
-        TFileChangelogConfigPtr config)
+        TFileChangelogConfigPtr config,
+        TUnbufferedFileChangelogOptions options)
         : IOEngine_(std::move(ioEngine))
-        , MemoryUsageTracker_(std::move(memoryUsageTracker))
+        , MemoryUsageTracker_(std::move(options.MemoryUsageTracker))
         , FileName_(std::move(fileName))
         , Config_(std::move(config))
-        , WorkloadDescriptor_(workloadDescriptor)
+        , WorkloadDescriptor_(std::move(options.WorkloadDescriptor))
         , Logger(HydraLogger().WithTag("Path", FileName_))
         , Index_(MakeIndex(MakeIndexFileName()))
     { }
@@ -1151,17 +1150,15 @@ private:
 
 IUnbufferedFileChangelogPtr CreateUnbufferedFileChangelog(
     IIOEnginePtr ioEngine,
-    IMemoryUsageTrackerPtr memoryUsageTracker,
     std::string fileName,
-    const TWorkloadDescriptor& workloadDescriptor,
-    TFileChangelogConfigPtr config)
+    TFileChangelogConfigPtr config,
+    TUnbufferedFileChangelogOptions options)
 {
     return New<TUnbufferedFileChangelog>(
         std::move(ioEngine),
-        std::move(memoryUsageTracker),
         std::move(fileName),
-        workloadDescriptor,
-        std::move(config));
+        std::move(config),
+        std::move(options));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -4,6 +4,7 @@
 #include "chunk_store.h"
 #include "journal_chunk.h"
 #include "journal_dispatcher.h"
+#include "journal_manager.h"
 #include "location.h"
 
 #include <yt/yt/server/node/cluster_node/bootstrap.h>
@@ -34,8 +35,10 @@ TFuture<void> TJournalSession::DoStart()
     auto changelogFuture = dispatcher->CreateJournal(
         Location_,
         GetChunkId(),
-        Options_.EnableMultiplexing,
-        Options_.WorkloadDescriptor);
+        {
+            .WorkloadDescriptor = Options_.WorkloadDescriptor,
+            .EnableMultiplexing = Options_.EnableMultiplexing,
+        });
 
     return changelogFuture.Apply(BIND([=, this, this_ = MakeStrong(this)] (const IFileChangelogPtr& changelog) {
         YT_ASSERT_INVOKER_AFFINITY(SessionInvoker_);
