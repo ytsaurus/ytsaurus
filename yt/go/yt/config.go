@@ -36,10 +36,22 @@ type Config struct {
 	//
 	// If set, proxy discovery is disabled and provided value is used for all requests.
 	//
-	// If left empty, RPC proxies are discovered via HTTP using Proxy setting.
+	// If both RPCProxy and RPCProxyUnixSocket are empty, RPC proxies are discovered via HTTP using Proxy setting.
 	//
 	// Only relevant for RPC client.
 	RPCProxy string
+
+	// RPCProxyUnixSocket pins unix domain socket of YT RPC proxy running inside job proxy.
+	//
+	// If set, proxy discovery is disabled and provided socket is used for all requests.
+	//
+	// If enable_rpc_proxy_in_job_proxy is set in the spec, the job gets socket path in YT_JOB_PROXY_SOCKET_PATH.
+	//
+	// Proxy must be equal to cluster name. E.g. hahn or markov.
+	// Can't be used together with RPCProxy or UseTLS.
+	//
+	// Only relevant for RPC client.
+	RPCProxyUnixSocket string
 
 	// ClockClusterTag configures the clock cluster used to generate timestamps.
 	//
