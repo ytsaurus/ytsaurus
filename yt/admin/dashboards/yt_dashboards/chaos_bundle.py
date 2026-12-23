@@ -1,11 +1,11 @@
-from yt_dashboard_generator.backends.monitoring import MonitoringLabelDashboardParameter, MonitoringTag
+from yt_dashboard_generator.backends.monitoring import MonitoringLabelDashboardParameter
 from yt_dashboard_generator.backends.monitoring.sensors import MonitoringExpr
 from yt_dashboard_generator.dashboard import Dashboard, Rowset
 from yt_dashboard_generator.sensor import MultiSensor
 from yt_dashboard_generator.specific_tags.tags import TemplateTag
 from yt_dashboard_generator.taggable import NotEquals
 
-from .common.sensors import Master, Node, NodeCpu, NodeTablet, TabNodeCpu
+from .common.sensors import ChaosNode, ChaosNodeCpu, ChaosNodeTablet, Master, NodeTablet, TabNodeCpu
 
 
 MAX_MEANINGFUL_REPLICATION_LAG_SECONDS = 10 * 365 * 24 * 60 * 60
@@ -16,7 +16,7 @@ DEFAULT_TABLET_CELL_BUNDLE = "grut-stable"
 
 def _replication_card_lag():
     lag = (
-        NodeTablet("yt.chaos_node.replication_card.lag_time")
+        ChaosNodeTablet("yt.chaos_node.replication_card.lag_time")
         .value("cluster", TemplateTag("chaos_cluster"))
         .value("chaos_cell_bundle", TemplateTag("chaos_cell_bundle"))
         .value("host", NotEquals("Aggr"))
@@ -114,7 +114,7 @@ def _table_puller_errors():
 def _replica_mode_switches():
     return (
         MonitoringExpr(
-            NodeTablet("yt.chaos_node.rtt.replica_mode_switch_count.rate")
+            ChaosNodeTablet("yt.chaos_node.rtt.replica_mode_switch_count.rate")
             .value("cluster", TemplateTag("chaos_cluster"))
             .value("chaos_cell_bundle", TemplateTag("chaos_cell_bundle"))
             .value("host", "Aggr")
@@ -231,7 +231,7 @@ def build_chaos_bundle_overview():
 
 def _thread_cpu(sensor, thread, alias):
     expression = (
-        NodeCpu(sensor)
+        ChaosNodeCpu(sensor)
         .value("cluster", TemplateTag("chaos_cluster"))
         .value("chaos_cell_bundle", TemplateTag("chaos_cell_bundle"))
         .value("host", NotEquals("Aggr"))
@@ -246,7 +246,7 @@ def _thread_cpu(sensor, thread, alias):
 
 def _action_queue_time():
     expression = (
-        NodeCpu("yt.action_queue.time.cumulative.rate")
+        ChaosNodeCpu("yt.action_queue.time.cumulative.rate")
         .value("cluster", TemplateTag("chaos_cluster"))
         .value("chaos_cell_bundle", TemplateTag("chaos_cell_bundle"))
         .value("host", "Aggr")
@@ -259,7 +259,7 @@ def _action_queue_time():
 
 def _changelog_write_rate():
     expression = (
-        NodeTablet("yt.chaos_node.media_written_bytes_counter.rate")
+        ChaosNodeTablet("yt.chaos_node.media_written_bytes_counter.rate")
         .value("cluster", TemplateTag("chaos_cluster"))
         .value("chaos_cell_bundle", TemplateTag("chaos_cell_bundle"))
         .value("host", "Aggr")
@@ -269,7 +269,7 @@ def _changelog_write_rate():
 
 def _remote_changelog_lag(sensor, stage):
     expression = (
-        NodeTablet(sensor)
+        ChaosNodeTablet(sensor)
         .value("cluster", TemplateTag("chaos_cluster"))
         .value("chaos_cell_bundle", TemplateTag("chaos_cell_bundle"))
         .value("host", NotEquals("Aggr"))
@@ -299,8 +299,7 @@ def _remote_changelog_lags():
 
 def _chaos_cell_moves_and_node_restarts():
     node_restarts = (
-        Node("yt.server.restarted")
-        .value(MonitoringTag("service"), "node")
+        ChaosNode("yt.server.restarted")
         .value("cluster", TemplateTag("chaos_cluster"))
         .value("host", "Aggr")
         .value("window", "1min")
@@ -319,7 +318,7 @@ def _chaos_cell_moves_and_node_restarts():
 
 def _process_thread_cpu(thread, sensor):
     expression = (
-        NodeCpu(sensor)
+        ChaosNodeCpu(sensor)
         .value("cluster", TemplateTag("chaos_cluster"))
         .value("host", NotEquals("Aggr"))
         .value("thread", thread)
