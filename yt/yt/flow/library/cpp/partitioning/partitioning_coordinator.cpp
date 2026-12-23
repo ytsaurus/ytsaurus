@@ -1426,19 +1426,19 @@ void TPartitioningCoordinator::InputAutoPartitioningCalculateOptimalCount(
             YT_TLOG_INFO("Partitioning: peak-hold smoothed criterion proposals")
                 .With("RawToSmoothed", smoothingReport.Flush());
         }
-        for (auto& suggestion : suggestions) {
-            if (suggestion.Count < std::ssize(context.PartitionRanges)) {
-                suggestion.Count = std::min(
-                    suggestion.Count * 3,
-                    std::ssize(context.PartitionRanges));
-            }
-        }
         if (EnableThroughputAutoscaler_) {
             throughputWeights = std::move(averageMessagesPerSecond.Weights);
+        } else {
+            // Leave room for a rebound in traffic. The throughput autoscaler already reserves
+            // capacity for recent peaks when scaling down.
+            for (auto& suggestion : suggestions) {
+                if (suggestion.Count < currentPartitionCount) {
+                    suggestion.Count = std::min(suggestion.Count * 3, currentPartitionCount);
+                }
+            }
         }
     }
 
-    // The throughput target already includes its downscale reserve.
     if (throughputDecision) {
         suggestions.emplace_back(
             throughputDecision->TargetPartitionCount,
