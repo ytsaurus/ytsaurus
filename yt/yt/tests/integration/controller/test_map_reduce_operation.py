@@ -3,7 +3,7 @@ from yt_env_setup import NODES_SERVICE, Restarter, YTEnvSetup
 from yt_commands import (
     authors, print_debug, update_nodes_dynamic_config, wait, release_breakpoint, wait_breakpoint, with_breakpoint, events_on_fs, create, create_tmpdir,
     ls, get, sorted_dicts, make_random_string,
-    set, remove, exists, create_user, make_ace, start_transaction, commit_transaction, write_file, read_table,
+    set, remove, exists, create_user, make_ace, write_file, read_table,
     write_table, map, reduce, map_reduce, sort, alter_table, start_op,
     abandon_job, abort_job, interrupt_job, get_operation,
     raises_yt_error, list_jobs, sync_create_cells,
@@ -235,23 +235,21 @@ for key, rows in groupby(read_table(), lambda row: row["word"]):
     print("word=%s\\tcount=%s" % (key, count))
 """
 
-        tx = start_transaction(timeout=60000)
-
-        create("table", "//tmp/t_in", tx=tx)
-        create("table", "//tmp/t_map_out", tx=tx)
-        create("table", "//tmp/t_reduce_in", tx=tx)
-        create("table", "//tmp/t_out", tx=tx)
+        create("table", "//tmp/t_in")
+        create("table", "//tmp/t_map_out")
+        create("table", "//tmp/t_reduce_in")
+        create("table", "//tmp/t_out")
 
         text = self.remove_punctiation(self.TEXT_EXAMPLE)
         for line in text.split("\n"):
-            write_table("<append=true>//tmp/t_in", {"line": line}, tx=tx)
+            write_table("<append=true>//tmp/t_in", {"line": line})
 
         create("file", "//tmp/yt_streaming.py")
         create("file", "//tmp/mapper.py")
         create("file", "//tmp/reducer.py")
 
-        write_file("//tmp/mapper.py", self.TEXT_MAPPER, tx=tx)
-        write_file("//tmp/reducer.py", reducer, tx=tx)
+        write_file("//tmp/mapper.py", self.TEXT_MAPPER)
+        write_file("//tmp/reducer.py", reducer)
 
         if method == "map_sort_reduce":
             map(
@@ -260,10 +258,9 @@ for key, rows in groupby(read_table(), lambda row: row["word"]):
                 command="python3 mapper.py",
                 file=["//tmp/mapper.py", "//tmp/yt_streaming.py"],
                 spec={"mapper": {"format": "dsv"}},
-                tx=tx,
             )
 
-            sort(in_="//tmp/t_map_out", out="//tmp/t_reduce_in", sort_by="word", tx=tx)
+            sort(in_="//tmp/t_map_out", out="//tmp/t_reduce_in", sort_by="word")
 
             reduce(
                 in_="//tmp/t_reduce_in",
@@ -272,7 +269,6 @@ for key, rows in groupby(read_table(), lambda row: row["word"]):
                 command="python3 reducer.py",
                 file=["//tmp/reducer.py", "//tmp/yt_streaming.py"],
                 spec={"reducer": {"format": "dsv"}},
-                tx=tx,
             )
         elif method == "map_reduce":
             map_reduce(
@@ -293,7 +289,6 @@ for key, rows in groupby(read_table(), lambda row: row["word"]):
                     "reducer": {"format": "dsv"},
                     "data_size_per_sort_job": 10,
                 },
-                tx=tx,
             )
         elif method == "map_reduce_1p":
             map_reduce(
@@ -309,7 +304,6 @@ for key, rows in groupby(read_table(), lambda row: row["word"]):
                     "mapper": {"format": "dsv"},
                     "reducer": {"format": "dsv"},
                 },
-                tx=tx,
             )
         elif method == "reduce_combiner_dev_null":
             map_reduce(
@@ -329,7 +323,6 @@ for key, rows in groupby(read_table(), lambda row: row["word"]):
                     "reducer": {"format": "dsv"},
                     "data_size_per_sort_job": 10,
                 },
-                tx=tx,
             )
         elif method == "force_reduce_combiners":
             map_reduce(
@@ -349,7 +342,6 @@ for key, rows in groupby(read_table(), lambda row: row["word"]):
                     "reducer": {"format": "dsv"},
                     "force_reduce_combiners": True,
                 },
-                tx=tx,
             )
         elif method == "ordered_map_reduce":
             map_reduce(
@@ -371,7 +363,6 @@ for key, rows in groupby(read_table(), lambda row: row["word"]):
                     "data_size_per_sort_job": 10,
                     "ordered": True,
                 },
-                tx=tx,
             )
         elif method == "map_reduce_with_hierarchical_partitions":
             map_reduce(
@@ -393,12 +384,9 @@ for key, rows in groupby(read_table(), lambda row: row["word"]):
                     "reducer": {"format": "dsv"},
                     "data_size_per_sort_job": 10,
                 },
-                tx=tx,
             )
         else:
             assert False
-
-        commit_transaction(tx)
 
         # count the desired output
         expected = defaultdict(int)
