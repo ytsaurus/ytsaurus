@@ -2,9 +2,20 @@
 
 #include <yt/yt/library/profiling/sensor.h>
 
+#include <string_view>
+#include <unordered_set>
+
 namespace NYT::NExecNode {
 
 using namespace NProfiling;
+
+////////////////////////////////////////////////////////////////////////////////
+
+static const std::unordered_set<std::string_view> MemOnlyVolumeMetrics = {
+    "/count",
+    "/created",
+    "/removed",
+};
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -19,7 +30,10 @@ TCounter TVolumeProfilerCounters::GetCounter(const TTagSet& tagSet, const std::s
     auto guard = Guard(Lock_);
     auto [it, inserted] = Counters_.emplace(key, TCounter());
     if (inserted) {
-        it->second = VolumeProfiler_.WithTags(tagSet).Counter(name);
+        auto profiler = MemOnlyVolumeMetrics.contains(name)
+            ? VolumeProfiler_.WithMemOnly()
+            : VolumeProfiler_;
+        it->second = profiler.WithTags(tagSet).Counter(name);
     }
 
     return it->second;
@@ -32,7 +46,10 @@ TGauge TVolumeProfilerCounters::GetGauge(const TTagSet& tagSet, const std::strin
     auto guard = Guard(Lock_);
     auto [it, inserted] = Gauges_.emplace(key, TGauge());
     if (inserted) {
-        it->second = VolumeProfiler_.WithTags(tagSet).Gauge(name);
+        auto profiler = MemOnlyVolumeMetrics.contains(name)
+            ? VolumeProfiler_.WithMemOnly()
+            : VolumeProfiler_;
+        it->second = profiler.WithTags(tagSet).Gauge(name);
     }
 
     return it->second;
