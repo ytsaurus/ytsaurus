@@ -66,7 +66,8 @@ TSourceWatermarkPartition GetSourceWatermarkPartition(
     const TTraverseSnapshot& node,
     const TComputationSpecPtr& spec,
     const TStreamId& source,
-    const std::string& group)
+    const std::string& group,
+    std::optional<TSystemTimestamp> groupTimestamp)
 {
     const auto& generator = spec->WatermarkStrategy->WatermarkGenerator;
     const auto& streams = node->streams();
@@ -99,7 +100,7 @@ TSourceWatermarkPartition GetSourceWatermarkPartition(
             generator);
     }
     if (generator->UnavailablePartitionGroups) {
-        partition.UnavailableTimestamp = YT_OPTIONAL_FROM_PROTO(metrics, unavailable_timestamp, TSystemTimestamp);
+        partition.UnavailableTimestamp = std::max(groupTimestamp, YT_OPTIONAL_FROM_PROTO(metrics, unavailable_timestamp, TSystemTimestamp));
     }
     return partition;
 }
@@ -172,7 +173,8 @@ void TSourceWatermarkDiagnostics::Publish(
 std::vector<TTraverseSnapshot> ApplyEventWatermarkComputeRule(
     const TNodesByAvailabilityGroupBySource& nodesByAvailabilityGroupBySource,
     const TComputationSpecPtr& spec,
-    TSourceWatermarkPolicyResult* policy)
+    TSourceWatermarkPolicyResult* policy,
+    const TUnavailableGroupsBySourceMap& unavailableGroups)
 {
     const auto& generator = spec->WatermarkStrategy->WatermarkGenerator;
     *policy = {};
@@ -188,8 +190,9 @@ std::vector<TTraverseSnapshot> ApplyEventWatermarkComputeRule(
         std::vector<TSourceWatermarkPartition> partitions;
         auto first = std::ssize(prepared);
         auto addGroup = [&] (const std::string& group, const std::vector<TTraverseSnapshot>& nodes) {
+            const auto groupTimestamp = FindGroupUnavailableTimestamp(unavailableGroups, source, group);
             for (const auto& node : nodes) {
-                partitions.push_back(GetSourceWatermarkPartition(node, spec, source, group));
+                partitions.push_back(GetSourceWatermarkPartition(node, spec, source, group, groupTimestamp));
                 prepared.push_back(node);
             }
         };

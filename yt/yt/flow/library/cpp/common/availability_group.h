@@ -16,6 +16,7 @@ struct TAvailabilityGroupOrigin
     bool operator==(const TAvailabilityGroupOrigin&) const = default;
 };
 
+using TUnavailableGroupsBySourceMap = THashMap<TStreamId, THashMap<std::string, TSystemTimestamp>>;
 using TSuppressedAvailabilityGroupsBySource = THashMap<TStreamId, THashSet<std::string>>;
 
 TSuppressedAvailabilityGroupsBySource MigrateLegacySuppressedAvailabilityGroups(

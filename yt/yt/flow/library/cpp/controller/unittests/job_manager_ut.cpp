@@ -3266,6 +3266,11 @@ TEST_F(TInputSystemWatermarkTest, UnavailableSourceAdvancesItsOutputWithoutAnoth
 
     auto& observed = GetOrCrash(observations, TComputationId("source"));
     const auto& report = GetOrCrash(observed.JobReports, GetOrCrash(jobs, TComputationId("source")));
+    const auto previous = observed;
+    observed.UnavailableGroups["queue"]["0"] = TSystemTimestamp(120);
+    EXPECT_FALSE(HasSameProgressCoverage(previous, observed));
+    const auto discovered = GetOrCrash(process(130), sourceId);
+    EXPECT_EQ(GetOrCrash(discovered, TStreamId("plain"))->Progress->EventWatermark, TSystemTimestamp(115));
     GetOrCreateJobStream(report->mutable_stream_reports(), "queue").mutable_inflight_metrics()->set_unavailable_timestamp(150);
     const auto updated = GetOrCrash(process(160), TComputationId("source"));
     const auto& queue = GetOrCrash(updated, TStreamId("queue"));
@@ -3284,6 +3289,7 @@ TEST_F(TInputSystemWatermarkTest, UnavailableSourceAdvancesItsOutputWithoutAnoth
     EXPECT_EQ(GetOrCrash(constrained, TStreamId("plain"))->Progress->EventWatermark, TSystemTimestamp(130));
 
     GetOrCreateJobStream(report->mutable_stream_reports(), "queue").mutable_inflight_metrics()->clear_unavailable_timestamp();
+    observed.UnavailableGroups.clear();
     process(180);
     process(220);
 
@@ -3303,7 +3309,8 @@ TEST_F(TInputSystemWatermarkTest, UnavailableSourceAdvancesItsOutputWithoutAnoth
         const auto streams = process(clockOffset + cut);
         return GetOrCrash(GetOrCrash(streams, subscriberId), TStreamId("plain"))->Progress->EventWatermark;
     };
-    EXPECT_EQ(historicalEvent(159), TSystemTimestamp(20));
+    EXPECT_EQ(historicalEvent(129), TSystemTimestamp(20));
+    EXPECT_EQ(historicalEvent(159), TSystemTimestamp(115));
     EXPECT_EQ(historicalEvent(160), TSystemTimestamp(145));
     // The healthy owner can take over or relinquish the historical minimum between health reports.
     EXPECT_EQ(historicalEvent(161), TSystemTimestamp(110));
@@ -3485,6 +3492,23 @@ TEST_F(TInputSystemWatermarkTest, ArchivedLateDataWatermarkTracksChangingPartiti
     // The subscriber uses the last available sample until the next partition commit.
     EXPECT_EQ(query(620)->EventWatermark, TSystemTimestamp(55));
     EXPECT_EQ(query(640)->EventWatermark, TSystemTimestamp(15));
+
+    // Disabled group reports must not refresh the witness for a late partition.
+    auto lateOnly = CloneYsonStruct(spec);
+    GetOrCrash(lateOnly->Computations, sourceId)->WatermarkStrategy->WatermarkGenerator->UnavailablePartitionGroups.Reset();
+    TWindowProgressTracker lateTracker(*lateOnly, *extended);
+    addPoint(sourceId, jobs[0], /*second*/ 1000, TSystemTimestamp(20));
+    lateTracker.Process(*state, batch, observations, NTransactionClient::TimestampFromUnixTime(1000));
+    lateTracker.Commit();
+    batch.clear();
+
+    for (int index = 1; index < 4; ++index) {
+        addPoint(sourceId, jobs[index], /*second*/ 1200, TSystemTimestamp(1200));
+    }
+
+    observations[sourceId].UnavailableGroups[queue]["even"] = TSystemTimestamp(1200);
+    const auto result = lateTracker.Process(*state, batch, observations, NTransactionClient::TimestampFromUnixTime(1200));
+    EXPECT_EQ(GetOrCrash(GetOrCrash(result.Streams, sourceId), output)->Progress->EventWatermark, TSystemTimestamp(1000));
 }
 
 TEST_F(TInputSystemWatermarkTest, SourceCoverageAfterOwnerChangeAndKeyDiscovery)

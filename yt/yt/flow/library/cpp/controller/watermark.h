@@ -14,6 +14,7 @@ struct TSourceWatermarkPartition
     TSystemTimestamp EventWatermark;
     std::optional<TSystemTimestamp> IdleTimestamp;
     std::optional<TSystemTimestamp> UnavailableTimestamp;
+    TSystemTimestamp LateDataLimit = InfinitySystemTimestamp;
 };
 
 struct TPartitionRuleCounters
@@ -44,6 +45,11 @@ struct TLateDataCutoff
     TSystemTimestamp Threshold;
     TSystemTimestamp LowerBound;
 };
+
+std::optional<TSystemTimestamp> FindGroupUnavailableTimestamp(
+    const TUnavailableGroupsBySourceMap& unavailableGroups,
+    const TStreamId& source,
+    const std::string& group);
 
 bool HasSourceWatermarkRules(const TWatermarkGeneratorSpecPtr& spec);
 

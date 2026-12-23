@@ -130,6 +130,29 @@ TEST(TApplyAvailabilityGroupsEventWatermarkComputeRuleTest, Simple)
     const auto defaultNode = TTraverseSnapshot::FromNode(*available);
     const auto unavailableNode = TTraverseSnapshot::FromNode(*unavailable);
 
+    {
+        const auto silent = CloneYsonStruct(available);
+        silent->Streams["bigb_profile_hit"]->EventWatermark = outdatedTimestamp;
+        const auto stale = CloneYsonStruct(unavailable);
+        stale->Streams[sourceStreamId]->InflightMetrics->UnavailableTimestamp = outdatedTimestamp;
+        const auto silentNode = TTraverseSnapshot::FromNode(*silent);
+        const auto staleNode = TTraverseSnapshot::FromNode(*stale);
+        TSourceWatermarkPolicyResult policy;
+        auto nodes = ApplyEventWatermarkComputeRule(
+            {{sourceStreamId, {{"sas", {defaultNode}}, {"vla", {silentNode, staleNode}}}}},
+            spec,
+            &policy,
+            {{sourceStreamId, {{"vla", now}}}});
+        EXPECT_EQ(GetOrCrash(policy.SuppressedGroups, sourceStreamId), THashSet<std::string>{"vla"});
+        ASSERT_EQ(nodes.size(), 3u);
+
+        for (const auto& node : nodes) {
+            EXPECT_EQ(TSystemTimestamp(node.GetStream("bigb_profile_hit").event_watermark()), node == defaultNode ? now : hiddenWatermark);
+        }
+
+        EXPECT_FALSE(silentNode.GetStream(sourceStreamId).inflight_metrics().has_unavailable_timestamp());
+    }
+
     // One availability group, partially unavailable. Do nothing.
     {
         auto availablePartitionNodes = ApplyAvailabilityGroupsEventWatermarkComputeRule(

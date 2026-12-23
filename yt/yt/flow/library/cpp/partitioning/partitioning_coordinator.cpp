@@ -357,6 +357,10 @@ TProgressSnapshot TPartitioningCoordinator::ObserveSourceProgress(
         for (const auto& [key, group] : observation->Groups) {
             data.Groups.emplace(MakeUniversalPartitionKey(streamId, key), TAvailabilityGroupOrigin{.StreamId = streamId, .Group = group});
         }
+        const auto& generator = computation.Spec->WatermarkStrategy->WatermarkGenerator;
+        if (generator && generator->UnavailablePartitionGroups && !observation->UnavailableGroups.empty()) {
+            EmplaceOrCrash(data.UnavailableGroups, streamId, observation->UnavailableGroups);
+        }
         if (const auto& future = observation->FutureInflight.Value()) {
             auto& stored = EmplaceOrCrash(data.FuturePartitions, streamId, *future)->second;
             if (!stored.Metrics) {
