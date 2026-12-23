@@ -423,6 +423,16 @@ def _apply_job_statuses(flow_view, computations, raw_specs, to_stream_id, collec
     return is_full, job_counts, input_edges, output_edges
 
 
+def _buffer_message_tooltip(message):
+    text = message.get("text", "")
+    if text.startswith("buffers: "):
+        return text
+    if text.startswith("Buffers: "):
+        details = (message.get("markdown_text") or "").replace("**", "")
+        return text + "\n" + details if details else text
+    return None
+
+
 def _build_from_describe(describe, flow_view):
     """The model from describe-pipeline, enriched from the flow view where describe lacks the data: source and sink
     specs for dot, the processing mode, and the per-job CPU usage, retryable errors, epoch part times and watermarks."""
@@ -499,9 +509,10 @@ def _build_from_describe(describe, flow_view):
                 if stream_id is None:
                     continue
                 for message in edge.get("messages", []):
-                    if message.get("text", "").startswith("buffers: "):
+                    tooltip = _buffer_message_tooltip(message)
+                    if tooltip is not None:
                         info = edges.setdefault((computation_id, stream_id), EdgeLimitInfo())
-                        info.buffer_info = message["text"]
+                        info.buffer_info = tooltip
                         break
 
     _fill_stream_specs(streams, {k: v for k, v in raw_specs.items() if k in computations}, to_stream_id)
