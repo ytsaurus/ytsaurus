@@ -1119,8 +1119,6 @@ struct TOperationSpecBase
     //! Maximum number of saved coredumps info per job type.
     int MaxCoreInfoCount;
 
-    std::optional<i64> JobProxyMemoryOvercommitLimit;
-
     TDuration JobProxyRefCountedTrackerLogPeriod;
 
     //! An arbitrary user-provided string that is, however, logged by the scheduler.

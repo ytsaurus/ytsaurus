@@ -1132,10 +1132,6 @@ TJobResult TJobProxy::RunJob()
             }
         }
 
-        JobProxyMemoryOvercommitLimit_ = jobSpecExt.has_job_proxy_memory_overcommit_limit()
-            ? std::make_optional(jobSpecExt.job_proxy_memory_overcommit_limit())
-            : std::nullopt;
-
         RefCountedTrackerLogPeriod_ = FromProto<TDuration>(jobSpecExt.job_proxy_ref_counted_tracker_log_period());
 
         if (environment) {
@@ -2067,14 +2063,6 @@ void TJobProxy::CheckMemoryUsage()
 
     if (usage > JobProxyEstimatedMemory_) {
         OnMemoryEstimationExceeded(usage);
-    }
-
-    if (JobProxyMemoryOvercommitLimit_ && jobProxyMemoryUsage > JobProxyMemoryReserve_ + *JobProxyMemoryOvercommitLimit_) {
-        YT_TLOG_FATAL("Job proxy exceeded the memory overcommit limit")
-            .With("JobProxyMemoryUsage", jobProxyMemoryUsage)
-            .With("JobProxyMemoryReserve", JobProxyMemoryReserve_)
-            .With("MemoryOvercommitLimit", JobProxyMemoryOvercommitLimit_)
-            .With("RefCountedTracker", TRefCountedTracker::Get()->GetDebugInfo(2 /*sortByColumn*/));
     }
 
     i64 totalMemoryUsage = UserJobCurrentMemoryUsage_ + jobProxyMemoryUsage;

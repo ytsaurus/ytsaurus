@@ -2243,9 +2243,6 @@ TSharedRef TTask::BuildJobSpecProto(TJobletPtr joblet, const std::optional<NSche
     TaskHost_->CustomizeJobSpec(joblet, jobSpec.get());
 
     auto* jobSpecExt = jobSpec->MutableExtension(TJobSpecExt::job_spec_ext);
-    if (TaskHost_->GetSpec()->JobProxyMemoryOvercommitLimit) {
-        jobSpecExt->set_job_proxy_memory_overcommit_limit(*TaskHost_->GetSpec()->JobProxyMemoryOvercommitLimit);
-    }
     jobSpecExt->set_job_proxy_ref_counted_tracker_log_period(ToProto(TaskHost_->GetSpec()->JobProxyRefCountedTrackerLogPeriod));
     jobSpecExt->set_abort_job_if_account_limit_exceeded(TaskHost_->GetSpec()->SuspendOperationIfAccountLimitExceeded);
     jobSpecExt->set_allow_idle_cpu_policy(TaskHost_->IsIdleCpuPolicyAllowedInTree(joblet->TreeId));
