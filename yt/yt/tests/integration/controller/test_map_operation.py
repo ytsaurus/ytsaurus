@@ -1,5 +1,6 @@
 from yt_env_setup import (
     YTEnvSetup,
+    with_cypress_dir,
     skip_if_porto,
     is_asan_build,
 )
@@ -7,7 +8,7 @@ from yt_env_setup import (
 from yt_commands import (
     authors, events_on_fs, print_debug, raises_yt_error, remove, set_nodes_banned, wait,
     wait_breakpoint, release_breakpoint, with_breakpoint, create,
-    ls, get, sorted_dicts, check_permission,
+    ls, get, link, sorted_dicts, check_permission,
     set, exists, create_user, make_ace, alter_table, write_file, read_table, write_table,
     map, merge, sort, interrupt_job, get_first_chunk_id, abort_job, abandon_job,
     get_job, get_operation, get_singular_chunk_id, check_all_stderrs, make_random_string,
@@ -3265,6 +3266,24 @@ class TestSchedulerMapCommandsSysOperationsRootstock(TestSchedulerMapCommandsSha
 class TestSchedulerMapCommandsSequoia(TestSchedulerMapCommandsSysOperationsRootstock):
     ENABLE_MULTIDAEMON = True
     ENABLE_TMP_ROOTSTOCK = True
+
+    @authors("babenko")
+    @with_cypress_dir
+    def test_input_locks_with_links_outside_sequoia(self):
+        inputs = []
+        rows = [{"index": i} for i in range(12)]
+        for i, row in enumerate(rows):
+            path = f"//tmp/in{i}"
+            target = f"//cypress/in{i}" if i % 2 else path
+            create("table", target)
+            write_table(target, [row])
+            if target != path:
+                link(target, path)
+            inputs.append(path)
+
+        create("table", "//tmp/out")
+        merge(mode="ordered", in_=inputs, out="//tmp/out")
+        assert read_table("//tmp/out") == rows
 
 
 ##################################################################

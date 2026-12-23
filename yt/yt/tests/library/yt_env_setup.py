@@ -107,6 +107,21 @@ def with_portals_dir(func):
     return func
 
 
+def with_cypress_dir(func):
+    """Provide //cypress outside Sequoia even when //tmp is a rootstock."""
+    func.requires_cypress_dir = True
+    return func
+
+
+def _get_extra_test_dirs(method, cluster_index):
+    if cluster_index != 0:
+        return
+    if getattr(method, "requires_portals_dir", False):
+        yield "//portals"
+    if getattr(method, "requires_cypress_dir", False):
+        yield "//cypress"
+
+
 def with_additional_threads(func=None, *, max_workers=None):
     if func is None:
         return lambda func: with_additional_threads(func, max_workers=max_workers)
@@ -2063,10 +2078,10 @@ class YTEnvSetup(object):
                 driver=driver,
             )
 
-        if getattr(method, "requires_portals_dir", False) and cluster_index == 0:
+        for path in _get_extra_test_dirs(method, cluster_index):
             yt_commands.create(
                 "map_node",
-                "//portals",
+                path,
                 attributes={
                     "account": "tmp",
                     "acl": [
@@ -2242,8 +2257,8 @@ class YTEnvSetup(object):
                 # XXX(babenko): portals
                 wait(lambda: not yt_commands.exists("//tmp&", driver=driver))
 
-        if getattr(method, "requires_portals_dir", False) and cluster_index == 0:
-            yt_commands.remove("//portals", recursive=True, force=True, driver=driver)
+        for path in _get_extra_test_dirs(method, cluster_index):
+            yt_commands.remove(path, recursive=True, force=True, driver=driver)
 
         self._remove_objects(
             enable_secondary_cells_cleanup=self.get_param("ENABLE_SECONDARY_CELLS_CLEANUP", cluster_index),
