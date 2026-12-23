@@ -1113,8 +1113,6 @@ void ProcessGroupBySchema(
         opBase.Settings().Ref(),
         SHUFFLE_BY_MESSAGE_ID_SETTING);
 
-    YQL_ENSURE(!groupByColumns.empty() || shuffleByMessageId);
-
     {
         const auto& sources = opBase.Sources();
         YQL_ENSURE(sources.Size() >= 1);
@@ -1143,7 +1141,9 @@ void ProcessGroupBySchema(
                 "hash", NYT::NTableClient::ESimpleLogicalValueType::Uint64)
             .SetRequired(true)
             .SetExpression(
-                NYT::Format("farm_hash(%v)", JoinSeq(",", hashExpressionParts))));
+                hashExpressionParts.empty()
+                    ? "0u"
+                    : NYT::Format("farm_hash(%v)", JoinSeq(",", hashExpressionParts))));
 
         auto groupBySchema = NYT::New<NYT::NTableClient::TTableSchema>(
             std::move(groupByColumnSchemas));
