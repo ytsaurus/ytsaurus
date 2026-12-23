@@ -145,6 +145,7 @@ DEFINE_ENUM(ESnapshotVersion,
     ((AutoMergeRemainingInput)               (302504))
     ((FixMissingFieldPersistence)            (302505))
     ((InputChunkProbation)                   (302506))
+    ((StableChunkPoolOutputCookies)          (302507))
 );
 
 ////////////////////////////////////////////////////////////////////////////////
