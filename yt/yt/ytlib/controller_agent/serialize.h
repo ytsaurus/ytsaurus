@@ -144,6 +144,7 @@ DEFINE_ENUM(ESnapshotVersion,
     ((UseReadLimitInInputChunk)              (302503))
     ((AutoMergeRemainingInput)               (302504))
     ((FixMissingFieldPersistence)            (302505))
+    ((InputChunkProbation)                   (302506))
 );
 
 ////////////////////////////////////////////////////////////////////////////////

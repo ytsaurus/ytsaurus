@@ -70,6 +70,7 @@ DEFINE_ENUM(EInputChunkState,
     (Active)
     (Skipped)
     (Waiting)
+    (OnProbation)
 );
 
 struct TFetchInputTablesStatistics
@@ -261,6 +262,7 @@ private:
         EInputChunkState State = EInputChunkState::Active;
 
         int GetTableIndex() const;
+        bool IsWaiting() const;
 
         PHOENIX_DECLARE_TYPE(TInputChunkDescriptor, 0x7d5a21e4);
     };
@@ -283,12 +285,13 @@ private:
         const std::vector<NChunkClient::TScrapedChunkInfo>& chunkBatch);
     void OnInputChunkUnavailable(
         NChunkClient::TChunkId chunkId,
-        TInputChunkDescriptor* descriptor);
+        TInputChunkDescriptor* descriptor,
+        EChunkUnavailabilitySource source);
     void OnInputChunkAvailable(
         NChunkClient::TChunkId chunkId,
         const NChunkClient::TChunkReplicaList& replicas,
         TInputChunkDescriptor* descriptor);
-    void MarkInputChunkWaiting(TInputChunkDescriptor* descriptor);
+    void MarkInputChunkWaiting(TInputChunkDescriptor* descriptor, EInputChunkState state);
 
     void RegisterUnavailableInputChunk(NChunkClient::TChunkId chunkId);
     void UnregisterUnavailableInputChunk(NChunkClient::TChunkId chunkId);
