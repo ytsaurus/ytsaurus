@@ -429,6 +429,27 @@
             "uri": "file://test.TestYtFile_file-parse_file_in_select_as_uint64-.test_Results_/extracted"
         }
     ],
+    "test.TestYtFile_flatten_by-empty_union-.test[Debug]": [
+        {
+            "checksum": "5944da846beb5e3c29d746af1eff024f",
+            "size": 2721,
+            "uri": "https://{canondata_backend}/1777230/42f044a4cf5274b271134f9d339df8aeefbec22b/resource.tar.gz#test.TestYtFile_flatten_by-empty_union-.test_Debug_/opt.yql"
+        }
+    ],
+    "test.TestYtFile_flatten_by-empty_union-.test[Plan]": [
+        {
+            "checksum": "8d86bebcac847bafafd8726daa03096f",
+            "size": 5704,
+            "uri": "https://{canondata_backend}/1777230/42f044a4cf5274b271134f9d339df8aeefbec22b/resource.tar.gz#test.TestYtFile_flatten_by-empty_union-.test_Plan_/plan.txt"
+        }
+    ],
+    "test.TestYtFile_flatten_by-empty_union-.test[Results]": [
+        {
+            "checksum": "d320c95ff4b09356a296ea8e0a6870d8",
+            "size": 1559,
+            "uri": "https://{canondata_backend}/1777230/42f044a4cf5274b271134f9d339df8aeefbec22b/resource.tar.gz#test.TestYtFile_flatten_by-empty_union-.test_Results_/results.txt"
+        }
+    ],
     "test.TestYtFile_flatten_by-flatten_dict-.test[Debug]": [
         {
             "checksum": "b8e048fd63c0c9de7a8deb4d29dc41e7",
