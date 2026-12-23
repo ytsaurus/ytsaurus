@@ -3,11 +3,6 @@
 #include "mapper.h"
 #include "reducer.h"
 
-#include <yt/yt/client/object_client/public.h>
-
-#include <yt/yt/client/table_client/schema.h>
-#include <yt/yt/client/table_client/comparator.h>
-
 #include <yt/yt/ytlib/sequoia_client/records/acls.record.h>
 #include <yt/yt/ytlib/sequoia_client/records/child_forks.record.h>
 #include <yt/yt/ytlib/sequoia_client/records/child_nodes.record.h>
@@ -20,6 +15,11 @@
 #include <yt/yt/ytlib/sequoia_client/records/transaction_descendants.record.h>
 #include <yt/yt/ytlib/sequoia_client/records/transaction_replicas.record.h>
 #include <yt/yt/ytlib/sequoia_client/records/transactions.record.h>
+
+#include <yt/yt/ytlib/sequoia_client/table_descriptor.h>
+
+#include <yt/yt/client/table_client/comparator.h>
+#include <yt/yt/client/table_client/schema.h>
 
 #include <yt/yt/core/ytree/node.h>
 #include <yt/yt/core/ytree/convert.h>
@@ -47,6 +47,20 @@ constinit const auto Logger = SequoiaReconstructorLogger;
 namespace {
 
 constexpr auto CommandSuffix = " --component ytserver-sequoia-reconstructor";
+
+NTableClient::TTableSchemaPtr CreateQueueDeltaSchema(const NTableClient::TTableSchema& table)
+{
+    auto columns = table.Columns();
+    for (auto& column : columns) {
+        if (!column.SortOrder()) {
+            // Deletes carry only the key.
+            column.SetRequired(false);
+        }
+    }
+    columns.emplace_back("action", NTableClient::EValueType::String);
+    // Keep overlapping deltas visible to the comparison.
+    return New<NTableClient::TTableSchema>(std::move(columns));
+}
 
 IClientPtr CreateYtClient(TMulticellMapReduceSequoiaReconstructorConfigPtr config)
 {
@@ -122,6 +136,11 @@ private:
 
     NTableClient::TTableSchemaPtr GetTableClientSchema(EOutputTableType tableType)
     {
+        for (auto [table, delta] : QueueDeltaTables) {
+            if (tableType == delta) {
+                return CreateQueueDeltaSchema(*ITableDescriptor::Get(table)->GetPrimarySchema());
+            }
+        }
         switch (tableType) {
             case EOutputTableType::NodeIdToPath:
                 return NRecords::TNodeIdToPathDescriptor::Get()->GetPrimaryTableSchema();
@@ -175,7 +194,7 @@ private:
         auto schemaYson = NYson::ConvertToYsonString(tableClientSchema);
         auto clientSchema = TTableSchema::FromNode(NodeFromYsonString(schemaYson.ToString()));
 
-        clientSchema.UniqueKeys(sorted && Config_->RequireUniqueKeys);
+        clientSchema.UniqueKeys(tableClientSchema->IsUniqueKeys() && Config_->RequireUniqueKeys);
 
         return TRichYPath(path).Schema(clientSchema);
     }

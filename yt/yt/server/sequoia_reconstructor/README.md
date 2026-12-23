@@ -40,4 +40,17 @@ YT_SPEC="$(cat mapper-spec.json)" \
 For comparison with a Ground backup, make all twelve reconstructed tables
 available on the main cluster. [Run sequoia-tool compare-ground][compare].
 
+To export pending Ground updates, add all three entries to `table_paths`.
+
+```yson
+acls_delta = "//tmp/sequoia-reconstruction/RUN/reconstructed/acls_delta";
+node_id_to_path_delta = "//tmp/sequoia-reconstruction/RUN/reconstructed/node_id_to_path_delta";
+path_to_node_id_delta = "//tmp/sequoia-reconstruction/RUN/reconstructed/path_to_node_id_delta";
+```
+
+Each cell emits the last pending command per key. A `write` carries the
+full row and a `delete` carries only the key. The reconstructor publishes
+the deltas and reconstructed tables together. With export enabled, an
+ongoing Sequoia flush in any snapshot fails the run before publication.
+
 [compare]: ../../scripts/master/sequoia_tool/README.md#compare-ground

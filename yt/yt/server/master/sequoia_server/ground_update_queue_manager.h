@@ -8,6 +8,8 @@
 
 #include <yt/yt/client/table_client/unversioned_row.h>
 
+#include <util/generic/function_ref.h>
+
 namespace NYT::NSequoiaServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -32,6 +34,15 @@ struct IGroundUpdateQueueManager
 
     virtual i64 GetLastRecordSequenceNumber(NSequoiaClient::EGroundUpdateQueue queue) const = 0;
     virtual i64 GetLastFlushedSequenceNumber(NSequoiaClient::EGroundUpdateQueue queue) const = 0;
+
+    // Fails if a flush is in progress. Rows remain valid throughout the visit.
+    // The visitor must not modify the queue.
+    virtual void VisitPendingRecordsInReverse(
+        NSequoiaClient::EGroundUpdateQueue queue,
+        TFunctionRef<void(
+            NSequoiaClient::ESequoiaTable table,
+            NTableClient::TUnversionedRow row,
+            EGroundUpdateAction action)> visitor) const = 0;
 
     virtual TFuture<void> Sync(
         NSequoiaClient::EGroundUpdateQueue queue,
