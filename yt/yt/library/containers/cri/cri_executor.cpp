@@ -2,19 +2,24 @@
 #include "private.h"
 
 #include <yt/yt/core/actions/bind.h>
+#include <yt/yt/core/actions/future.h>
 
 #include <yt/yt/core/rpc/grpc/channel.h>
 
 #include <yt/yt/core/rpc/retrying_channel.h>
 
+#include <yt/yt/core/misc/backoff_strategy.h>
 #include <yt/yt/core/misc/error.h>
 #include <yt/yt/core/misc/fs.h>
 #include <yt/yt/core/misc/proc.h>
 #include <yt/yt/core/misc/protobuf_helpers.h>
 
+#include <yt/yt/core/concurrency/delayed_executor.h>
 #include <yt/yt/core/concurrency/periodic_executor.h>
 
 #include <yt/yt/library/re2/re2.h>
+
+#include <tuple>
 
 namespace NYT::NContainers::NCri {
 
@@ -75,6 +80,35 @@ static TError DecodeExitCode(int exitCode, const std::string& reason)
         exitCode)
         .With("exit_code", exitCode)
         .With("reason", reason);
+}
+
+bool IsContainerNotStoppedError(const TError& error)
+{
+    // Workaround for containerd stopContainer races (internal/cri/server/container_stop.go):
+    // 1) If a container is still CREATED/STARTING when StopContainer runs, stopContainer
+    //    returns nil without stopping it; an in-flight StartContainer can then move it to
+    //    RUNNING before RemoveContainer runs.
+    // 2) If a container exits concurrently right before StopContainer, Task() returns
+    //    ErrNotFound and stopContainer returns nil without waiting for containerd's async
+    //    exit monitor to flip Status to EXITED.
+    // Retrying RemoveContainer alone cannot resolve case (1); CleanPodSandbox must re-run
+    // StopContainer before retrying RemoveContainer.
+    static const re2::RE2 ContainerNotStoppedPattern(
+        "^failed to set removing state for container .*: "
+        "(container is still running, to stop first|container state is unknown, to stop first)");
+    if (error.GetCode() == NYT::EErrorCode::Generic &&
+        re2::RE2::PartialMatch(error.GetMessage(), ContainerNotStoppedPattern))
+    {
+        return true;
+    }
+    if (error.GetCode() == NRpc::EErrorCode::Unavailable) {
+        for (const auto& innerError : error.InnerErrors()) {
+            if (IsContainerNotStoppedError(innerError)) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -570,32 +604,100 @@ public:
 
     void CleanPodSandbox(const TCriPodDescriptorPtr& podDescriptor) override
     {
-        auto containers = WaitFor(ListContainers([=] (NProto::ContainerFilter& filter) {
-                filter.set_pod_sandbox_id(podDescriptor->Id);
-            }))
-            .ValueOrThrow();
-
+        std::vector<TCriDescriptor> initialContainers;
         {
-            std::vector<TFuture<void>> futures;
-            futures.reserve(containers->containers_size());
-            for (const auto& container : containers->containers()) {
-                TCriDescriptor containerDescriptor{.Name = container.metadata().name(), .Id = container.id()};
-                futures.push_back(StopContainer(containerDescriptor, TDuration::Zero()));
+            auto listedContainers = WaitFor(ListContainers([=] (NProto::ContainerFilter& filter) {
+                    filter.set_pod_sandbox_id(podDescriptor->Id);
+                }))
+                .ValueOrThrow();
+            initialContainers.reserve(listedContainers->containers_size());
+            for (const auto& container : listedContainers->containers()) {
+                initialContainers.push_back(TCriDescriptor{
+                    .Name = container.metadata().name(),
+                    .Id = container.id(),
+                });
             }
-            WaitFor(AllSucceeded(std::move(futures)))
-                .ThrowOnError();
         }
 
+        auto withRetries = [&] (
+            std::vector<TCriDescriptor> containers,
+            auto&& action)
         {
-            std::vector<TFuture<void>> futures;
-            futures.reserve(containers->containers_size());
-            for (const auto& container : containers->containers()) {
-                TCriDescriptor containerDescriptor{.Name = container.metadata().name(), .Id = container.id()};
-                futures.push_back(RemoveContainer(containerDescriptor));
+            auto backoffStrategy = TBackoffStrategy(Config_->RetryBackoff);
+            auto deadline = Config_->RetryTimeout
+                ? TInstant::Now() + *Config_->RetryTimeout
+                : TInstant::Max();
+
+            int attempt = 0;
+            while (!containers.empty()) {
+                ++attempt;
+
+                std::optional<TError> firstError;
+                std::tie(containers, firstError) = action(std::move(containers));
+                if (containers.empty()) {
+                    break;
+                }
+
+                auto retryAttemptsExhausted = false;
+                auto backoffTime = TDuration::Zero();
+                if (Config_->EnableExponentialRetryBackoffs) {
+                    retryAttemptsExhausted = !backoffStrategy.Next();
+                    backoffTime = backoffStrategy.GetBackoff();
+                } else {
+                    retryAttemptsExhausted = attempt >= Config_->RetryAttempts;
+                    backoffTime = Config_->RetryBackoffTime;
+                }
+
+                if (retryAttemptsExhausted || TInstant::Now() + backoffTime > deadline) {
+                    firstError->ThrowOnError();
+                }
+
+                YT_TLOG_WARNING("Failed to remove containers from pod sandbox; retrying stop and remove")
+                    .With("Pod", *podDescriptor)
+                    .With("RemainingContainerCount", containers.size())
+                    .With("Attempt", attempt)
+                    .With("BackoffTime", backoffTime)
+                    .With("FirstError", *firstError);
+
+                if (backoffTime > TDuration::Zero()) {
+                    TDelayedExecutor::WaitForDuration(backoffTime);
+                }
             }
-            WaitFor(AllSucceeded(std::move(futures)))
-                .ThrowOnError();
-        }
+        };
+
+        withRetries(std::move(initialContainers), [&] (std::vector<TCriDescriptor>&& containers) {
+            std::vector<TFuture<void>> removals;
+            removals.reserve(containers.size());
+            for (const auto& container : containers) {
+                removals.push_back(StopContainer(container, TDuration::Zero())
+                    .Apply(BIND(&TCriExecutor::RemoveContainer, MakeStrong(this), container)));
+            }
+            auto removalResults = WaitFor(AllSet(std::move(removals)))
+                .ValueOrThrow();
+
+            size_t aliveCount = 0;
+            std::optional<TError> firstError;
+            for (size_t index = 0; index < containers.size(); ++index) {
+                const auto& res = removalResults[index];
+                if (res.IsOK()) {
+                    continue;
+                }
+                if (IsContainerNotStoppedError(res)) {
+                    if (aliveCount != index) {
+                        containers[aliveCount] = std::move(containers[index]);
+                    }
+                    ++aliveCount;
+                    if (!firstError) {
+                        firstError = res;
+                    }
+                    continue;
+                }
+                res.ThrowOnError();
+            }
+            containers.resize(aliveCount);
+
+            return std::pair(std::move(containers), std::move(firstError));
+        });
     }
 
     TFuture<TCriImageApi::TRspListImagesPtr> ListImages(
@@ -763,11 +865,13 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-ICriExecutorPtr CreateCriExecutor(TCriExecutorConfigPtr config)
+ICriExecutorPtr CreateCriExecutor(
+    TCriExecutorConfigPtr config,
+    NRpc::IChannelFactoryPtr channelFactory)
 {
     return New<TCriExecutor>(
         std::move(config),
-        GetDefaultGrpcChannelFactory());
+        channelFactory ? std::move(channelFactory) : GetDefaultGrpcChannelFactory());
 }
 
 ////////////////////////////////////////////////////////////////////////////////
