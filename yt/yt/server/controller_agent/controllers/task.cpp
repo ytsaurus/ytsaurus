@@ -1298,6 +1298,11 @@ void TTask::RegisterMetadata(auto&& registrar)
 
     PHOENIX_REGISTER_FIELD(40, SlowStartManager_);
 
+    PHOENIX_REGISTER_FIELD(41, MaximumUsedTmpfsSizes_,
+        .SinceVersion(ESnapshotVersion::FixMissingFieldPersistence));
+    PHOENIX_REGISTER_FIELD(42, ReceivedDigestCount_,
+        .SinceVersion(ESnapshotVersion::FixMissingFieldPersistence));
+
     registrar.AfterLoad([] (TThis* this_, auto& /*context*/) {
         // COMPAT(galtsev)
         if (this_->TaskHost_->GetSpec()->JobExperiment) {

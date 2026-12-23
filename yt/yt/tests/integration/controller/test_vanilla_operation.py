@@ -1063,6 +1063,24 @@ class TestVanillaOperationRevival(YTEnvSetup):
         },
     }
 
+    @authors("dann239")
+    def test_interrupt_revived_job(self):
+        op = run_test_vanilla(
+            with_breakpoint("trap 'exit 0' SIGTERM; BREAKPOINT"),
+            task_patch={"interruption_signal": "SIGTERM", "signal_root_process_only": True},
+        )
+        job_id, = wait_breakpoint(op)
+        op.wait_for_fresh_snapshot()
+
+        with Restarter(self.Env, CONTROLLER_AGENTS_SERVICE):
+            pass
+
+        op.wait_for_job_revival_finished()
+        op.wait_for_state("running")
+        assert job_id in op.get_running_jobs()
+        interrupt_job(job_id)
+        op.track()
+
     @authors("pogorelov")
     def test_simple_revive(self):
         started_job_profiler = JobCountProfiler(

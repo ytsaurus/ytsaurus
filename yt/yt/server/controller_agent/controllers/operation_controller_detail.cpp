@@ -1688,6 +1688,7 @@ TOperationControllerReviveResult TOperationControllerBase::Revive(bool suspended
 
     // XXX(namorniradnug): duplication (see SafeMaterialize)
     // Probably something like "StartExecutors" would make sense
+    PeakMemoryUsageUpdateExecutor_->Start();
     CheckTimeLimitExecutor_->Start();
     ProgressBuildExecutor_->Start();
     ExecNodesCheckExecutor_->Start();
@@ -11760,6 +11761,9 @@ void TOperationControllerBase::RegisterMetadata(auto&& registrar)
             TMapSerializer<TDefaultSerializer, TDefaultSerializer, TUnsortedTag>,
             TUnsortedTag>>()
         .SinceVersion(ESnapshotVersion::JournalNbd));
+
+    PHOENIX_REGISTER_FIELD(84, PeakMemoryUsage_,
+        .SinceVersion(ESnapshotVersion::FixMissingFieldPersistence));
 
     // NB: Keep this at the end of persist as it requires some of the previous
     // fields to be already initialized.
