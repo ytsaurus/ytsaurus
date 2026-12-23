@@ -20,6 +20,7 @@ import time
 import builtins
 import math
 import pytest
+import shlex
 
 
 ##################################################################
@@ -73,7 +74,12 @@ class TestEventLog(YTEnvSetup):
         op = map(
             in_="//tmp/t1",
             out="//tmp/t2",
-            command=with_breakpoint("cat && python3 -c 'list(range(2 * 10**6))' && BREAKPOINT"),
+            command=(
+                "cat && python3 -c 'import subprocess, sys; "
+                "data = list(range(2 * 10**6)); "
+                "subprocess.check_call([\"bash\", \"-c\", sys.argv[1]])' "
+                + shlex.quote(with_breakpoint("BREAKPOINT"))
+            ),
             track=False,
         )
         wait_breakpoint(op)
