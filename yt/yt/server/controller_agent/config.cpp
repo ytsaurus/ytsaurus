@@ -1241,6 +1241,8 @@ void TControllerAgentConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("chunk_scraper", &TThis::ChunkScraper)
         .DefaultNew();
+    registrar.Parameter("enable_chunk_probation_for_fail_tactics", &TThis::EnableChunkProbationForFailTactics)
+        .Default(false);
 
     registrar.Parameter("max_total_slice_count", &TThis::MaxTotalSliceCount)
         .Default((i64) 10'000'000)

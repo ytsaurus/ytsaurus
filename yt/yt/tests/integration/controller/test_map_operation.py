@@ -2662,8 +2662,17 @@ for row in sys.stdin.buffer:
         release_breakpoint()
         op.track()
 
-    @authors("coteeq")
-    def test_map_unavailable_chunk_on_job(self):
+    @authors("coteeq", "dann239")
+    @pytest.mark.parametrize("tactics,restore_before_scrape", [
+        ("wait", False),
+        ("fail", True),
+        ("fail", False),
+    ])
+    def test_map_unavailable_chunk_on_job(self, tactics, restore_before_scrape):
+        if tactics == "fail":
+            skip_if_component_old(self.Env, (27, 1), "controller-agent")
+            update_controller_agent_config("enable_chunk_probation_for_fail_tactics", True)
+
         create("table", "//tmp/t_in", attributes={
             "schema": [
                 {"name": "key", "type": "int64", "sort_order": "ascending"},
@@ -2706,6 +2715,7 @@ for row in sys.stdin.buffer:
                         "build_job_spec_proto_delay": 2000,
                     },
                     "scheduling_tag_filter": scheduling_filter,
+                    "unavailable_chunk_tactics": tactics,
                     "job_io": {
                         "table_reader": {
                             # Fail fast
@@ -2734,12 +2744,22 @@ for row in sys.stdin.buffer:
                 return path
             assert get(op.get_path() + get_unavailable_chunks_orchid()) == [chunk_ids[0]]
 
+            if restore_before_scrape:
+                set_nodes_banned(table_nodes, False)
+                wait(lambda: not get(f"#{chunk_ids[0]}/@replication_status/default/lost"))
+
             # Allow to locate chunk
             remove("//sys/controller_agents/config/chunk_location_throttler")
 
             # Allow jobs to finish
             events_on_fs().notify_event("run_job")
-            set_nodes_banned(table_nodes, False)
+            if tactics == "fail" and not restore_before_scrape:
+                with raises_yt_error(f"Input chunk {chunk_ids[0]} is unavailable"):
+                    op.track()
+                return
+
+            if not restore_before_scrape:
+                set_nodes_banned(table_nodes, False)
             op.track()
 
         finally:
@@ -3614,8 +3634,13 @@ class TestJobSizeAdjuster(YTEnvSetup):
             int(row["lines"]) > 5 for row in counts
         )
 
-    @authors("ignat")
-    def test_map_unavailable_chunk(self):
+    @authors("ignat", "dann239")
+    @pytest.mark.parametrize("tactics", ["wait", "fail"])
+    def test_map_unavailable_chunk(self, tactics):
+        if tactics == "fail":
+            skip_if_component_old(self.Env, (27, 1), "controller-agent")
+            update_controller_agent_config("enable_chunk_probation_for_fail_tactics", True)
+
         create("table", "//tmp/t_input", attributes={"replication_factor": 1})
         original_data = [{"index": "%05d" % i} for i in range(20)]
         write_table("<append=true>//tmp/t_input", original_data[0], verbose=False)
@@ -3646,7 +3671,10 @@ class TestJobSizeAdjuster(YTEnvSetup):
             command="sleep $YT_JOB_INDEX; cat",
             in_="//tmp/t_input",
             out="//tmp/t_output",
-            spec={"data_size_per_job": chunk_size * 2},
+            spec={
+                "data_size_per_job": chunk_size * 2,
+                "unavailable_chunk_tactics": tactics,
+            },
         )
 
         wait(lambda: op.get_job_count("completed") > 3)
