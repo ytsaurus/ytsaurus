@@ -3701,18 +3701,30 @@ TEST_F(TInputSystemWatermarkTest, DoesNotAdvanceWithoutPartitionTraverseData)
     ASSERT_NO_FATAL_FAILURE(SetPartitionTraverseData("consumer", {currentEpoch - 3, currentEpoch - 4}, {TSystemTimestamp(400), TSystemTimestamp(300)}));
     FlowView->State->TraverseData->InputSystemWatermark = TSystemTimestamp(100);
 
+    TPartitionId missingPartitionId;
     for (const auto& [partitionId, partition] : FlowView->State->ExecutionSpec->Layout->Partitions) {
         if (partition->ComputationId == TComputationId("consumer")) {
             ASSERT_EQ(partition->State, EPartitionState::Executing);
-            GetOrCrash(FlowView->Feedback->PartitionJobStatuses, partitionId)->LastTraverseData = {};
+            missingPartitionId = partitionId;
             break;
         }
     }
 
+    ASSERT_TRUE(missingPartitionId);
+    auto& snapshot = GetOrCrash(FlowView->Feedback->PartitionJobStatuses, missingPartitionId)->LastTraverseData;
+    auto savedSnapshot = std::exchange(snapshot, {});
+
     JobManager->AggregateTraverseData(FlowView);
 
+    EXPECT_EQ(FlowView->EphemeralState->PartitionMissingTraverseData, missingPartitionId);
     EXPECT_TRUE(FlowView->EphemeralState->TraverseUncoveredComputations.empty());
     EXPECT_EQ(FlowView->State->TraverseData->InputSystemWatermark, TSystemTimestamp(100));
+
+    snapshot = std::move(savedSnapshot);
+    JobManager->AggregateTraverseData(FlowView);
+
+    EXPECT_FALSE(FlowView->EphemeralState->PartitionMissingTraverseData);
+    EXPECT_EQ(FlowView->State->TraverseData->InputSystemWatermark, TSystemTimestamp(250));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
