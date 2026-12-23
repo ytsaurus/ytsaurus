@@ -315,6 +315,87 @@ TEST(TSpecTest, RangePartitioningPreconditions)
     }
 }
 
+TEST(TSpecTest, ImplicitPivotFinderRequiresAutoRangePartitioning)
+{
+    auto spec = New<TComputationSpec>();
+    auto partitioning = New<TPartitioningSpec>();
+    spec->InputStreamIds.insert("input");
+    EXPECT_FALSE(spec->ResolvePivotFinder(partitioning));
+    EXPECT_FALSE(spec->ResolvePivotFinder(nullptr));
+
+    spec->ExperimentalEnableNonUintKey = true;
+    EXPECT_TRUE(spec->ResolvePivotFinder(nullptr));
+    auto pivotFinder = spec->ResolvePivotFinder(partitioning);
+    ASSERT_TRUE(pivotFinder);
+    EXPECT_EQ(pivotFinder->PartCount, 16);
+    EXPECT_EQ(pivotFinder->WindowSize, 16384);
+
+    partitioning->KeyCountPartitioning->Enable = true;
+    EXPECT_FALSE(spec->ResolvePivotFinder(partitioning));
+}
+
+TEST(TSpecTest, KeyVisitorOnlyUsesRangePivotsWithoutInputSampling)
+{
+    auto spec = New<TComputationSpec>();
+    spec->KeyVisitorStreams.emplace(TStreamId("visitor"), New<TKeyVisitorStreamSpec>());
+    spec->ExperimentalEnableNonUintKey = true;
+    auto partitioning = New<TPartitioningSpec>();
+    EXPECT_TRUE(spec->NeedsPivots(partitioning));
+    EXPECT_FALSE(spec->ResolvePivotFinder(partitioning));
+}
+
+TEST(TSpecTest, PivotFinderAfterSpecRoundTrip)
+{
+    auto partitioning = New<TPartitioningSpec>();
+    partitioning->KeyCountPartitioning->Enable = true;
+    auto resolve = [&] (TStringBuf field) {
+        auto spec = ConvertTo<TComputationSpecPtr>(TYsonString(Format(R"({
+            computation_class_name = "NYT::NFlow::TNullComputation";
+            input_stream_ids = [input];
+            experimental_enable_non_uint_key = %%true;
+            %v
+        })",
+            field)));
+        auto roundTripped = ConvertTo<TComputationSpecPtr>(ConvertToYsonString(spec));
+        return roundTripped->ResolvePivotFinder(partitioning);
+    };
+
+    EXPECT_FALSE(resolve(""));
+    EXPECT_FALSE(resolve("pivot_finder = #;"));
+    auto pivotFinder = resolve("pivot_finder = {};");
+    ASSERT_TRUE(pivotFinder);
+    EXPECT_EQ(pivotFinder->PartCount, 16);
+    EXPECT_EQ(pivotFinder->WindowSize, 16384);
+}
+
+TEST(TSpecTest, ExplicitPivotFinderOverridesPartitioning)
+{
+    auto spec = New<TComputationSpec>();
+    spec->InputStreamIds.insert("input");
+    auto partitioning = New<TPartitioningSpec>();
+    auto& settings = spec->PivotFinder.emplace();
+    EXPECT_FALSE(spec->NeedsPivots(partitioning));
+    EXPECT_TRUE(spec->ResolvePivotFinder(partitioning));
+
+    settings.PartCount = 4;
+    settings.WindowSize = 512;
+    spec->ExperimentalEnableNonUintKey = true;
+    partitioning->KeyCountPartitioning->Enable = true;
+    EXPECT_FALSE(spec->NeedsPivots(partitioning));
+    auto pivotFinder = spec->ResolvePivotFinder(partitioning);
+    ASSERT_TRUE(pivotFinder);
+    EXPECT_EQ(pivotFinder->PartCount, 4);
+    EXPECT_EQ(pivotFinder->WindowSize, 512);
+
+    partitioning->KeyCountPartitioning->Enable = false;
+    settings.PartCount = 1;
+    EXPECT_FALSE(spec->ResolvePivotFinder(nullptr));
+    EXPECT_TRUE(spec->NeedsPivots(partitioning));
+    EXPECT_FALSE(spec->ResolvePivotFinder(partitioning));
+    settings.PartCount = 0;
+    EXPECT_FALSE(spec->ResolvePivotFinder(partitioning));
+}
+
 TEST(TSpecTest, ValidateInputOrdering)
 {
     auto makeSpec = [] (TStringBuf inputOrdering) {

@@ -512,6 +512,26 @@ void TKeyCountPartitioningSpec::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+bool TComputationSpec::NeedsPivots(const TPartitioningSpecPtr& partitioning) const
+{
+    return UsesRangePartitioning() &&
+        ExperimentalEnableNonUintKey.value_or(ExperimentalEnableNonUintKeyDefault) &&
+        (!partitioning || !partitioning->KeyCountPartitioning->Enable);
+}
+
+std::optional<TPivotFinderSpec> TComputationSpec::ResolvePivotFinder(const TPartitioningSpecPtr& partitioning) const
+{
+    if (PivotFinder) {
+        return PivotFinder->PartCount >= 2 ? PivotFinder : std::nullopt;
+    }
+
+    if (!InputStreamIds.empty() && NeedsPivots(partitioning)) {
+        return TPivotFinderSpec{};
+    }
+
+    return std::nullopt;
+}
+
 bool TComputationSpec::UsesRangePartitioning() const
 {
     return SourceStreams.empty() && (!InputStreamIds.empty() || !KeyVisitorStreams.empty());

@@ -192,11 +192,6 @@ public:
         ThrottlerFactory_->SetQuotaClasses(DynamicJobSpec_->DynamicComputationSpec->GetThrottlerQuotaClasses());
 
         ReconfigureInputBuffer(/*specChanged*/ false);
-
-        const auto& pivotFinder = JobSpec_->ComputationSpec->PivotFinder;
-        if (pivotFinder.PartCount >= 2) {
-            RemedianSplitter_.emplace(pivotFinder.PartCount, pivotFinder.WindowSize);
-        }
     }
 
     TFuture<void> Start() override
@@ -692,8 +687,8 @@ private:
 
     TFuture<void> ExecutorFiberFuture_;
 
-    // Serializes RegisterInputBatch off the executor fiber. Every sketch field below through
-    // RemedianSplitter_ is mutated only under this invoker.
+    // #JobSerializedInvoker_ initializes #RemedianSplitter_ before #IComputation::Run().
+    // #MetricsInvoker_ serializes subsequent sketch updates off the executor fiber.
     const IInvokerPtr MetricsInvoker_;
     TKeyHeavyHittersCounterPtr GlobalHeavyHittersCounter_;
     THashMap<TStreamId, TKeyHeavyHittersCounterPtr> StreamHeavyHittersCounters_;
@@ -743,6 +738,12 @@ private:
             Logger,
             Profiler,
             JobRootStatusProfiler_);
+
+        const auto partitioning = DynamicPointerCast<TPartitioningSpec>(Computation_->GetParametersBase());
+        if (auto pivotFinder = JobSpec_->ComputationSpec->ResolvePivotFinder(partitioning)) {
+            RemedianSplitter_.emplace(pivotFinder->PartCount, pivotFinder->WindowSize);
+        }
+
         // Cancellation may finish the executor future before initialization returns.
         InitializePromise_.TrySet();
         YT_TLOG_INFO("Computation::Run started");

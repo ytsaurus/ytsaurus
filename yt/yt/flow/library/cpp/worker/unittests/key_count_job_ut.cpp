@@ -71,6 +71,8 @@ struct TKeySnapshotProbe
     TPromise<void> Finish = NewPromise<void>();
     std::atomic<bool> Constructed = false;
     bool Enable = true;
+    IComputation::TParametersPtr Parameters;
+    TNodeTraverseDataPtr NodeTraverse;
     TIntrusivePtr<TComputationDestructionProbe> Destruction;
 };
 
@@ -99,7 +101,7 @@ public:
 
     TParametersPtr GetParametersBase() const override
     {
-        return nullptr;
+        return Probe_->Parameters;
     }
 
     TDynamicParametersPtr GetDynamicParametersBase() const override
@@ -132,6 +134,7 @@ public:
     TComputationStatusPtr GetStatus() override
     {
         auto status = New<TComputationStatus>();
+        status->NodeTraverse = Probe_->NodeTraverse;
         if (Probe_->Enable) {
             status->ObservedKeys = Keys_;
         }
@@ -396,6 +399,54 @@ protected:
             WaitForDuration(TDuration::MilliSeconds(10));
         }
         return WaitFor(Job_->GetStatus()).ValueOrThrow();
+    }
+
+    void CheckInputPivots(bool keyCountPartitioning, ssize_t expectedPivotCount)
+    {
+        const TStreamId streamId("input");
+        const auto windowSize = TPivotFinderSpec{}.WindowSize;
+        Dynamic_->DynamicComputationSpec->MaxRowsPerBatch = NYTree::TSize(windowSize);
+        auto parameters = New<TCombinedYsonStruct<IComputation::TParameters, TPartitioningSpec>>();
+        parameters->KeyCountPartitioning->Enable = keyCountPartitioning;
+        Probe_.Parameters = parameters;
+        Probe_.NodeTraverse = New<TNodeTraverseData>();
+        Create(TypeName<TRunningKeySnapshotComputation>(), /*enable*/ false, /*resourceManager*/ nullptr, /*input*/ true);
+        Spec_->ComputationSpec->ExperimentalEnableNonUintKey = true;
+        WaitFor(Job_->Start())
+            .ThrowOnError();
+        auto context = WaitFor(Probe_.RunContext.ToFuture().WithTimeout(TDuration::Seconds(5)))
+            .ValueOrThrow();
+        Job_->UpdateMessageTransferingInfo(New<TMessageTransferingInfo>());
+
+        auto schema = New<NTableClient::TTableSchema>();
+        IInputBuffer::TMessageBatches batches;
+        auto& messages = batches.emplace_back();
+        messages.reserve(windowSize);
+
+        for (ssize_t index = 0; index < windowSize; ++index) {
+            TMessageBuilder builder(streamId, schema);
+            builder.SetMessageId(TMessageId(Format("msg-%v", index)));
+            builder.SetSystemTimestamp(TSystemTimestamp(100));
+            builder.SetAlignmentTimestamp(TSystemTimestamp(100));
+            builder.SetEventTimestamp(TSystemTimestamp(100));
+            messages.push_back(New<TInputMessage>(builder.Finish(), MakeKey(Format("key-%v", index))));
+        }
+
+        // Fetch the whole window in one batch so the first published stream metrics cover all keys.
+        WaitFor(Job_->GetInputBuffer()->PushMessages(TGuid::Create(), /*offer*/ {}, std::move(batches), /*onProcessed*/ {}))
+            .ThrowOnError();
+        auto batch = WaitFor(context->GetNextBatch({streamId}).WithTimeout(TDuration::Seconds(5)))
+            .ValueOrThrow();
+        ASSERT_EQ(std::ssize(batch), windowSize);
+
+        TWorkerJobStatusPtr status;
+        WaitForPredicate([&] {
+            status = WaitFor(Job_->GetStatus())
+                .ValueOrThrow();
+            return status->input_metrics().streams().contains(std::string(streamId.Underlying()));
+        },
+            "Input metrics were not published");
+        EXPECT_EQ(status->input_metrics().global().pivots_size(), expectedPivotCount);
     }
 
     void CheckStopBeforeExecutorStarts()
@@ -740,6 +791,16 @@ INSTANTIATE_TEST_SUITE_P(
     [] (const auto& info) {
         return ToString(info.param);
     });
+
+TEST_F(TKeyCountJobTest, AutoPartitioningReportsPivotsForStringKeys)
+{
+    CheckInputPivots(/*keyCountPartitioning*/ false, TPivotFinderSpec{}.PartCount - 1);
+}
+
+TEST_F(TKeyCountJobTest, KeyCountPartitioningSkipsPivotsForStringKeys)
+{
+    CheckInputPivots(/*keyCountPartitioning*/ true, /*expectedPivotCount*/ 0);
+}
 
 TEST_F(TKeyCountJobTest, EqualSizedInputBatchesHavePositiveByteRate)
 {
