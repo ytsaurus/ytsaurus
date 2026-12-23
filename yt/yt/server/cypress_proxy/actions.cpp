@@ -276,6 +276,7 @@ TNodeId CopyNode(
     const NRecords::TNodeIdToPath& sourceNode,
     TAbsolutePathBuf destinationNodePath,
     TNodeId destinationParentId,
+    int childCount,
     TTransactionId cypressTransactionId,
     const TCopyOptions& options,
     const IAttributeDictionary* inheritedAttributes,
@@ -310,6 +311,10 @@ TNodeId CopyNode(
     ToProto(reqCloneNode.mutable_options(), options);
     ToProto(reqCloneNode.mutable_dst_parent_id(), destinationParentId);
     ToProto(reqCloneNode.mutable_transaction_id(), cypressTransactionId);
+
+    if (sourceNodeType == EObjectType::SequoiaMapNode) {
+        reqCloneNode.set_child_count(childCount);
+    }
 
     if (inheritedAttributes) {
         ToProto(reqCloneNode.mutable_inherited_attributes(), *inheritedAttributes);
