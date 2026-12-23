@@ -62,9 +62,9 @@ class FlowTest(unittest.TestCase):
         self.assertTrue(pr["description"].startswith(state["draft"]["pr_summary"]))
         self.assertNotIn("Сохранили оговорку YT", pr["description"])
         self.assertIn("Сохранили оговорку YT", pr["report"])
-        self.assertEqual(self.agent.calls, ["analyze", "research", "edit", "verify"])
+        self.assertEqual(self.agent.calls, ["analyze", "plan", "research", "edit", "verify"])
         self.assertEqual(self.run_to(), state)
-        self.assertEqual(len(self.agent.calls), 4)
+        self.assertEqual(len(self.agent.calls), 5)
 
     def test_summary_lists_distinct_sources_even_without_article_changes(self):
         items = [{"pr_id": x, "commit": CHANGE} for x in (42, 42, 43, None)]
@@ -230,7 +230,7 @@ class FlowTest(unittest.TestCase):
         url = "https://yql.yandex-team.ru/Operations/"
         hunk["diff"] = f"-Нужно выбрать хост. [Пример]({url}old)\n+Можно указать хост. [Пример]({url}new)\n"
         result = self.run_to("research", state, "analyze")
-        self.assertEqual(self.agent.calls, ["analyze", "research"])
+        self.assertEqual(self.agent.calls, ["analyze", "plan", "research"])
         self.assertEqual([r["kind"] for r in result["claims"]], ["stand_link", "product"])
         self.assertEqual([r["public"]["decision"] for r in result["decisions"]], ["skip", "transfer"])
         self.assertIn(url + "new", hunk["diff"])
@@ -248,7 +248,7 @@ class FlowTest(unittest.TestCase):
         self.repo.data[SYNC_RULES] = "Правило с закреплённой ревизии"
         self.run_to()
         self.assertEqual(
-            seen, dict.fromkeys(("analyze", "research", "edit", "verify"), self.repo.data[SYNC_RULES])
+            seen, dict.fromkeys(("analyze", "plan", "research", "edit", "verify"), self.repo.data[SYNC_RULES])
         )
 
     def test_failed_proof_keeps_verified_prefix(self):
@@ -295,11 +295,11 @@ class FlowTest(unittest.TestCase):
         self.agent = request_review
         hunk = state["batch"]["items"][0]["hunks"][0]
         hunk["diff"] = "-цввет\n+цвет"
-        fixed = self.run_to("research", copy.deepcopy(state), "research")
+        fixed = self.run_to("research", copy.deepcopy(state), "plan")
         self.assertEqual(fixed["decisions"][0]["public"]["decision"], "adapt")
         self.assertEqual(fixed["claims"][0]["kind"], "editorial")
         hunk["diff"] = "-Нужно выбрать цвет, допустим только красный.\n+Выберите цвет."
-        guarded = self.run_to("research", state, "research")
+        guarded = self.run_to("research", state, "plan")
         self.assertEqual(guarded["decisions"][0]["public"]["decision"], "transfer")
         self.assertTrue(guarded["decisions"][0]["public"]["evidence"])
 

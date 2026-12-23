@@ -86,7 +86,7 @@ class CIContractTest(unittest.TestCase):
 
     def test_graph_executes_seven_independent_processes(self):
         flow = yaml.safe_load((ROOT / "ci/flow.a.yaml").read_text())["ci"]["flows"]["yql-docs-sync-v2"]
-        self.assertEqual(STAGES, ("discover", "analyze", "research", "edit", "verify", "publish"))
+        self.assertEqual(STAGES, ("discover", "analyze", "plan", "research", "edit", "verify", "publish"))
         self.assertEqual(list(flow["jobs"]), list(STAGES))
         with tempfile.TemporaryDirectory() as tmp:
             previous = None
@@ -108,7 +108,18 @@ class CIContractTest(unittest.TestCase):
                     TASKLET_RESULT_PATH=str(Path(tmp) / stage),
                     SYNC_STAGE=config["prepare"]["environment"]["values"]["SYNC_STAGE"],
                 )
-                if previous:
+                if stage == "research":
+                    self.assertEqual(
+                        job["multiply"]["by"], "${to_json(single(tasks.plan.result_output.status.strings)).jobs}"
+                    )
+                    env["SYNC_JOB"] = "1"
+                if stage == "edit":
+                    self.assertEqual(job["needs-type"], "all-complete")
+                    self.assertIn("tasks.plan.resources", config["prepare"]["sandbox"]["resources"])
+                    self.assertIn("SYNC_PART_", config["prepare"]["environment"]["sources"])
+                    env["SYNC_INPUT"] = str(Path(tmp) / "plan/result.json")
+                    env["SYNC_PART_1"] = str(previous)
+                elif previous:
                     source = config["prepare"]["sandbox"]["resources"]["input"]["filter"]["id"]
                     self.assertIn(f"tasks.{STAGES[index-1]}.resources", source)
                     env["SYNC_INPUT"] = str(previous)
@@ -141,7 +152,7 @@ class CIContractTest(unittest.TestCase):
                 previous = output / config["result"]["files"]["data"]["path"]
             result = json.loads(previous.read_bytes())
             self.assertEqual(result["state"]["proposal"]["status"], "ready")
-            self.assertEqual(len(result["attempts"]), 4)
+            self.assertEqual(len(result["attempts"]), 5)
             self.assertNotIn("publication", result["state"])
             self.assertIn("Локальная оговорка", (previous.parent / "proposal.diff").read_text())
             preview = config["result"]["files"]["preview"]["path"]

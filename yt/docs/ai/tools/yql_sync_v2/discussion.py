@@ -50,6 +50,8 @@ def questions(state, calls):
             raise ValueError("Нужен конкретный вопрос")
 
     for claim, row in zip(state["claims"], state["decisions"], strict=True):
+        if row.get("technical_failure"):
+            continue
         if batch.get("repair"):
             if row["status"] != "manual":
                 continue

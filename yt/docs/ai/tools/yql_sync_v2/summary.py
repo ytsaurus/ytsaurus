@@ -113,6 +113,11 @@ def stage_lines(stage, state):
     items = batch["items"]
     deferred = batch.get("deferred", {})
     repair = batch.get("repair")
+    if stage == "plan":
+        yield f"Заданий для проверки — {len(state['plan'])}."
+        for number, job in enumerate(state["plan"], 1):
+            yield f"research-{number} · {job['goal']}"
+        return
     if repair:
         yield f"Исправление конфликта в PR {repair['id']}. Файлов с конфликтами — {len(batch['parent_conflicts'])}."
         if stage in ("discover", "analyze"):
@@ -134,7 +139,7 @@ def stage_lines(stage, state):
     elif stage == "analyze":
         claims = state["claims"] + deferred.get("analyzed_claims", [])
         if claims:
-            yield "Изменения в документации YQL. Применимость к YT проверит следующий этап."
+            yield "Изменения в документации YQL. План проверок смотрите в plan."
         for item in items + deferred.get("items", []):
             if item.get("analysis_error"):
                 yield f"{source(item)} — не удалось разобрать. {item['analysis_error']}"
@@ -151,6 +156,10 @@ def stage_lines(stage, state):
             yield "Нет новых PR для разбора."
     elif stage == "research":
         decisions = {r["id"]: r for r in state["decisions"]}
+        if state.get("plan"):
+            yield state["plan"][0]["goal"]
+            commits = {c["commit"] for c in state["claims"]}
+            items = [i for i in items if i["commit"] in commits]
         if not items:
             yield "Нет утверждений для проверки."
         for item in items:
@@ -174,6 +183,9 @@ def stage_lines(stage, state):
             if len(blocked) > 2:
                 yield f"Ещё вопросов в полном разборе — {len(blocked) - 2}."
     if stage == "edit":
+        for row in deferred.get("decisions", []):
+            if row.get("technical_failure"):
+                yield row["research_error"]
         draft = state["draft"]
         yield f"Подготовлено файлов — {len(draft['files'])}."
         for group in draft.get("groups", []):

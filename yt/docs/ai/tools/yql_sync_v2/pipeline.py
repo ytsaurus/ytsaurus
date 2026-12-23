@@ -14,8 +14,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 
-from . import conflicts, grouping
-from .agent import Calls, CODE_PREFIX, DOC_PREFIX, Eliza, Offline, code_file, digest, proof_format, write_json, writing_skill
+from . import conflicts, grouping, planning
+from .agent import Calls, DOC_PREFIX, Eliza, Offline, code_file, digest, proof_format, write_json, writing_skill
 from .doc_checks import (
     ReviewFormatError,
     YQL_STAND,
@@ -29,7 +29,7 @@ from .discover import CHECKPOINT, HASH, SOURCE, discover
 from .labels import outcome_field
 from .repository import Repository, TARGET, EN, INTERNAL, editable, safe_path
 
-STAGES = ("discover", "analyze", "research", "edit", "verify", "publish")
+STAGES = ("discover", "analyze", "plan", "research", "edit", "verify", "publish")
 SYNC_RULES = "yt/docs/ai/tools/yql_sync_v2/sync_rules.md"
 RULES = (
     "yt/docs/AGENTS.md",
@@ -420,6 +420,7 @@ def research(repo, state, calls, feedback=None, selected=None):
     sources = {h["id"]: h for i in state["batch"]["items"] for h in i["hunks"]}
 
     previous = {r["id"]: r for r in state.get("decisions", [])}
+    assignments = {i: job for job in state["plan"] for i in job["ids"]}
 
     def make_decision(claim, action, reason):
         return dict(
@@ -518,60 +519,45 @@ def research(repo, state, calls, feedback=None, selected=None):
             grouped = len(group) > 1
 
             def validate(answer):
+                if grouped and answer.get("split") is True:
+                    require(isinstance(answer.get("reason"), str) and answer["reason"].strip(), "Обоснуй разделение")
+                    return
                 rows = indexed(answer["items"], [c["id"] for c in group]).values() if grouped else [answer]
                 for row in rows:
                     validate_row(row)
 
+            job = assignments[claim["id"]]
+            parts = dict.fromkeys(k for c in group for k in c["hunks"])
             args = {
                 "claims": group,
                 "sync_rules": rules,
-                "hunks": [model_fragment(sources[k]) for k in claim["hunks"]],
+                "hunks": [model_fragment(sources[k]) for k in parts],
                 "code_revision": snap,
                 "code_map": repo.read(snap, RULES[-1]),
             }
-            if isinstance(repo, Repository):
-                # Только навигация. Не подставляем поисковые совпадения как доказательства.
-                identifiers = re.findall(
-                    r"(?<![A-Za-z])(?:[A-Z][a-z]+){2,}[A-Za-z0-9_]*", " ".join(c["claim"] for c in group)
-                )
-                hints = {}
-                for name in list(dict.fromkeys(identifiers))[:2]:
-                    try:
-                        hints[name] = repo.search(CODE_PREFIX, name)
-                    except (subprocess.SubprocessError, OSError):
-                        continue
-                args["search_hints"] = hints
+            if job["level"] in planning.BUDGETS:
+                args["investigation"] = {k: job[k] for k in ("goal", "component", "paths")}
+                args["budget"] = planning.BUDGETS[job["level"]]
             if feedback:
                 args["feedback"] = feedback
-            args["replies"] = state["batch"].get("replies", {}).get(claim["commit"], [])
+            replies = state["batch"].get("replies", {})
+            args["replies"] = {c["commit"]: replies[c["commit"]] for c in group if c["commit"] in replies}
             if retry:
                 args["feedback"] = retry
-            for attempt in range(1 if selected is not None else (2 if retry else 3)):
-                answer = calls.ask("research_group" if grouped else "research", claim["id"], args, validate)
-                if grouped or "reclassify" in answer:
-                    rows = {r["id"]: r for r in answer["items"]} if grouped else {claim["id"]: answer}
-                    product_parts = {k for c in group if "reclassify" not in rows[c["id"]] for k in c["hunks"]}
-                    for c in group:
-                        row = rows[c["id"]]
-                        if "reclassify" in row:
-                            revised = reconsider(c, row, product_parts)
-                            rows[c["id"]] = (
-                                revised
-                                or one([c], {"issues": ["Пересмотр не подтвердил редактуру. Проверь по коду."]})[0]
-                            )
-                        elif any(row[a]["decision"] == "manual" for a in ("public", "internal")):
-                            rows[c["id"]] = one([c], row)[0]
-                    return [rows[c["id"]] for c in group]
-                if all(answer[a]["decision"] != "manual" for a in ("public", "internal")):
-                    break
-                args = {
-                    **args,
-                    "feedback": {
-                        "previous": answer,
-                        "attempt": attempt + 1,
-                        "request": "Проверь оставшийся вопрос другим способом. Не угадывай.",
-                    },
-                }
+            answer = calls.ask("research_group" if grouped else "research", claim["id"], args, validate)
+            if grouped and answer.get("split") is True:
+                return [one([c], {"issues": [answer["reason"]]})[0] for c in group]
+            if grouped or "reclassify" in answer:
+                rows = {r["id"]: r for r in answer["items"]} if grouped else {claim["id"]: answer}
+                product_parts = {k for c in group if "reclassify" not in rows[c["id"]] for k in c["hunks"]}
+                for c in group:
+                    row = rows[c["id"]]
+                    if "reclassify" in row:
+                        revised = reconsider(c, row, product_parts)
+                        rows[c["id"]] = (
+                            revised or one([c], {"issues": ["Пересмотр не подтвердил редактуру. Проверь по коду."]})[0]
+                        )
+                return [rows[c["id"]] for c in group]
         else:
             decision, reason = {
                 "metadata": ("skip", "Служебная ревизия источника"),
@@ -583,7 +569,9 @@ def research(repo, state, calls, feedback=None, selected=None):
 
     groups = {}
     for c in state["claims"]:
-        key = (c["commit"], tuple(sorted(c["hunks"]))) if c["kind"] == "product" and selected is None else c["id"]
+        key = c["id"]
+        if c["kind"] == "product" and selected is None:
+            key = tuple(assignments[key]["ids"])
         groups.setdefault(key, []).append(c)
     with ThreadPoolExecutor(max_workers=3) as pool:
         rows = {r["id"]: r for group in pool.map(one, groups.values()) for r in group}
@@ -1145,6 +1133,7 @@ def proposal(repo, state):
 OUTPUTS = {
     "discover": "batch",
     "analyze": "claims",
+    "plan": "plan",
     "research": "decisions",
     "edit": "draft",
     "verify": "verification",
@@ -1168,7 +1157,11 @@ def run_stage(
         calls = Calls(work, backend, identity)
         if stage == "verify":
             require(state["draft"]["files_hash"] == digest(state["draft"]["files"]), "Черновик изменился")
-        if batch.get("repair"):
+        if stage == "plan":
+            needed = {h for c in state["claims"] if c.get("kind") == "product" for h in c["hunks"]}
+            fragments = [model_fragment(h) for i in batch["items"] for h in i.get("hunks", []) if h["id"] in needed]
+            result = planning.plan(repo, state, calls, SYNC_RULES, RULES[-1], fragments)
+        elif batch.get("repair"):
             if stage == "analyze":
                 result = conflicts.inspect_files(repo, batch)
             elif stage == "research":

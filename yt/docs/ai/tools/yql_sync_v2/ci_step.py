@@ -9,6 +9,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from . import planning
 from .agent import Eliza, Offline, write_json
 from .labels import sync_labels
 from .pipeline import STAGES, run_stage
@@ -192,6 +193,19 @@ def main():
             raise ValueError("В рабочем режиме доступен только непрерывный интервал trunk")
         previous_path = os.environ.get("SYNC_INPUT")
         previous = json.loads(Path(previous_path).read_bytes()) if previous_path else {}
+        if stage == "research":
+            number = int(os.environ["SYNC_JOB"])
+            plan_id = planning.fingerprint(previous)
+            previous = dict(previous, state=planning.select(previous["state"], number), attempts=[], stages=[])
+            event["job"] = number
+            print(f"research-{number} · {previous['state']['plan'][0]['goal'][:200]}", flush=True)
+        if stage == "edit" and previous.get("stage") == "plan":
+            parts = {
+                int(k.removeprefix("SYNC_PART_")): json.loads(Path(v).read_bytes())
+                for k, v in os.environ.items()
+                if k.startswith("SYNC_PART_")
+            }
+            previous = planning.collect(previous, parts)
         if profile == "example":
             from .example import ExampleRepository, ExampleAgent, SNAP
 
@@ -243,6 +257,11 @@ def main():
         if failures:
             event["analysis_errors"] = failures
         state = result["state"]
+        if stage == "plan":
+            event["jobs"] = list(range(1, len(state["plan"]) + 1))
+        if stage == "research":
+            result.update(job=number, plan_id=plan_id)
+            event["model_calls"] = sum(1 for a in attempts for u in a.get("usage", []) if "request_id" in u)
         if stage == "discover":
             batch = state["batch"]
             event["has_work"] = bool(batch["items"] or batch.get("repair"))
@@ -253,7 +272,12 @@ def main():
             for claim, row in zip(part.get("claims", []), part.get("decisions", [])):
                 if row.get("research_error"):
                     research_errors.append(
-                        {"pr": claim["pr_id"], "claim": claim["id"], "reason": row["research_error"]}
+                        {
+                            "pr": claim["pr_id"],
+                            "claim": claim["id"],
+                            "reason": row["research_error"],
+                            "technical_failure": row.get("technical_failure", False),
+                        }
                     )
         if research_errors:
             event["research_errors"] = research_errors
@@ -301,6 +325,9 @@ def main():
                 for failure in research_errors:
                     pr = failure["pr"]
                     link = f"[PR {pr}](https://a.yandex-team.ru/review/{pr})" if pr else failure["claim"]
+                    if failure.get("technical_failure"):
+                        preview += f"- {link} — сбой задания исследования. Номер задания указан в `research_errors`.\n"
+                        continue
                     preview += f"- {link} — проверка доказательств не прошла. Подробности в `research_errors` в `status.json`.\n"
             if prop.get("questions") and prop["status"] == "ready":
                 preview += "\n## Вопросы по следующему интервалу\n" + "\n\n".join(q["text"] for q in prop["questions"])
@@ -322,6 +349,9 @@ def main():
     if event["status"] == "passed":
         result["status"] = "passed"
         result["stages"] = [*previous.get("stages", []), event]
+        if stage == "research":
+            # Полный вход уже есть в плане. Не размножаем исходные diff и историю по всем веткам.
+            result["state"] = {k: state[k] for k in ("claims", "decisions")}
         write_json(dest / "result.json", result)
     else:
         write_json(
@@ -334,7 +364,7 @@ def main():
                 "rejected": rejected,
             },
         )
-    write_summary(dest, stage, event, result["state"] if event["status"] == "passed" else {})
+    write_summary(dest, stage, event, state if event["status"] == "passed" else {})
     write_json(dest / "status.json", event)
     print(json.dumps(event, ensure_ascii=False), flush=True)
     return 0 if event["status"] == "passed" else 1

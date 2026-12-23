@@ -81,6 +81,13 @@ class ExampleAgent:
         if stage == "analyze":
             hunks = [] if self.bad == "coverage" else [h["id"] for h in payload["hunks"]]
             answer = {"claims": [{"kind": "product", "hunks": hunks, "claim": "Feature X"}]}
+        elif stage == "plan":
+            answer = dict(
+                jobs=[
+                    dict(ids=[c["id"]], goal=c["claim"], component="YQL", paths=[], level="simple")
+                    for c in payload["claims"]
+                ]
+            )
         elif stage == "research":
             evidence = [{"component": k, "path": v, "line": 1, "quote": "enable_x();"} for k, v in CODE.items()]
             if self.bad == "quote":

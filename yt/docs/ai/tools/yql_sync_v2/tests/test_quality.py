@@ -188,7 +188,7 @@ class QualityTest(unittest.TestCase):
                 self.assertIn("Internal", payload["feedback"]["issues"][0])
 
         self.assertEqual(self.flow(change)["proposal"]["status"], "ready")
-        self.assertEqual(stages, ["analyze", "research", "edit", "research", "edit", "verify"])
+        self.assertEqual(stages, ["analyze", "plan", "research", "edit", "research", "edit", "verify"])
 
     def test_repeated_disagreement_leaves_question_instead_of_public_edit(self):
         def change(stage, a, payload):
@@ -318,7 +318,7 @@ class QualityTest(unittest.TestCase):
                 answer["local_review"] = [row]
 
         state = self.flow(change)
-        self.assertEqual(calls, ["analyze", "research", "edit", "verify", "verify"])
+        self.assertEqual(calls, ["analyze", "plan", "research", "edit", "verify", "verify"])
         self.assertEqual(state["proposal"]["review_evidence"][0]["quote"], "enable_x();")
 
     def test_title_is_short_and_cannot_inject_metadata(self):
@@ -490,6 +490,7 @@ class QualityTest(unittest.TestCase):
 
         claims = [dict(id=str(n), commit=CHANGE, kind="product", hunks=["abc"], claim="Fact") for n in range(2)]
         state = dict(claims=claims, batch=dict(snapshot=SNAP, items=[dict(hunks=[dict(id="abc")])]))
+        state["plan"] = [dict(ids=["0", "1"], goal="Проверить функцию", component="YT", paths=[], level="medium")]
         seen = []
 
         def backend(stage, key, payload, identity):
@@ -507,7 +508,8 @@ class QualityTest(unittest.TestCase):
         backend.model = "group"
         with tempfile.TemporaryDirectory() as work:
             result = research(ExampleRepository(), state, Calls(Path(work), backend, {}))
-        self.assertEqual(seen, ["research_group", "research"])
+        self.assertEqual(seen, ["research_group"])
+        self.assertEqual([r["public"]["decision"] for r in result], ["transfer", "manual"])
         self.assertEqual([r["id"] for r in result], ["0", "1"])
 
     def test_only_contiguous_prefix_can_move_cursor(self):

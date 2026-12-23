@@ -6,6 +6,7 @@ TEST_SRCS(
     test_discover.py
     test_labels.py
     test_pipeline.py
+    test_planning.py
     test_publication.py
     test_quality.py
     test_topics.py

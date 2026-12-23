@@ -128,9 +128,9 @@ ci:
                     ELIZA_TOKEN: *model-token
               run: *run
               result: *result
-        research:
+        plan:
           <<: *job
-          title: Проверить применимость к YQL over YT по коду и тестам
+          title: Составить план проверки по коду и тестам
           needs: analyze
           if: *has-work
           input:
@@ -148,17 +148,22 @@ ci:
                 environment:
                   values:
                     <<: *parameters
-                    SYNC_STAGE: research
+                    SYNC_STAGE: plan
                   sources:
                     ARC_TOKEN: *arc-token
                     SYNC_INPUT: *input-resource
                     ELIZA_TOKEN: *model-token
               run: *run
               result: *result
-        edit:
+        research:
           <<: *job
-          title: Подготовить правки по статьям и функциям
-          needs: research
+          title: Проверить применимость к YQL over YT по коду и тестам
+          needs: plan
+          attempts: 2
+          multiply:
+            by: ${to_json(single(tasks.plan.result_output.status.strings)).jobs}
+            title: Исследование ${index} из ${size}
+            max-jobs: 100
           if: *has-work
           input:
             config:
@@ -171,15 +176,45 @@ ci:
                   resources:
                     input:
                       filter:
-                        id: ${tasks.research.resources[?type == 'OTHER_RESOURCE'].id | single(@)}
+                        id: ${tasks.plan.resources[?type == 'OTHER_RESOURCE'].id | single(@)}
                 environment:
                   values:
                     <<: *parameters
-                    SYNC_STAGE: edit
+                    SYNC_STAGE: research
+                    SYNC_JOB: ${to_string(by)}
                   sources:
                     ARC_TOKEN: *arc-token
                     SYNC_INPUT: *input-resource
                     ELIZA_TOKEN: *model-token
+              run: *run
+              result: *result
+        edit:
+          <<: *job
+          title: Подготовить правки по статьям и функциям
+          needs: research
+          needs-type: all-complete
+          if: *has-work
+          input:
+            config:
+              prepare:
+                arc: *arc
+                secrets:
+                  reader: *reader
+                  model: *model
+                sandbox:
+                  resources: >-
+                    ${merge({input: {filter: {id: single(tasks.plan.resources[?type == 'OTHER_RESOURCE'].id)}}},
+                    items2dict(dict2items(tasks)[?starts_with(key, 'research-') && value.resources[?type == 'OTHER_RESOURCE']].{
+                    key: key, value: {filter: {id: single(value.resources[?type == 'OTHER_RESOURCE'].id)}}}))}
+                environment:
+                  values:
+                    <<: *parameters
+                    SYNC_STAGE: edit
+                  sources: >-
+                    ${merge({ARC_TOKEN: {secret: {label: 'reader'}}, ELIZA_TOKEN: {secret: {label: 'model'}},
+                    SYNC_INPUT: {sandbox: {resource: {label: 'input'}}}},
+                    items2dict(dict2items(tasks)[?starts_with(key, 'research-') && value.resources[?type == 'OTHER_RESOURCE']].{
+                    key: replace(key, 'research-', 'SYNC_PART_'), value: {sandbox: {resource: {label: key}}}}))}
               run: *run
               result: *result
         verify:

@@ -11,6 +11,7 @@ PY_SRCS(
     grouping.py
     labels.py
     pipeline.py
+    planning.py
     publisher.py
     report.py
     repository.py

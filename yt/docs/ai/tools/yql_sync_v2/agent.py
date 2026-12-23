@@ -25,6 +25,8 @@ def writing_skill(repo, snapshot):
 
 RESEARCH = """Исследуй каждое продуктовое утверждение на закреплённой ревизии. Найди реализацию и тесты,
 проследи доступность именно для YQL over YT, существенные настройки, версии, условия и ограничения.
+План investigation — предположение. Исправляй его, расширяй поиск и проверяй исходные условия.
+Для manual сформулируй в reason конкретный открытый вопрос и укажи, что удалось проверить.
 Сам выбери релевантные компоненты. Объясни, как доказательства подтверждают вывод для каждой аудитории.
 Карта помогает искать, но ничего не доказывает. Присутствие кода само по себе не доказывает доступность.
 Используй search для навигации и find/read по файлу. В evidence указывай номера прочитанных
@@ -96,6 +98,15 @@ preimport_yt), matches_in_preimport_yt показывает совпадающи
     + """
 Сверь обе стороны, choices, change_from_preimport_yt и результат через read/find. Проверь классификацию
 product_change, отклони неподтверждённое изменение. Верни {"verdict":"accept|reject","reason":"...","local_review":[]}.""",
+    "plan": """Спланируй исследование применимости к YQL over YT. Сначала сверь карту кода,
+поищи реализации и тесты через search_code, find и read. Ограничь разведку 8 обращениями.
+Сгруппируй по общей реализации и доказательствам, даже между разными PR. Одинаковое имя,
+страница или PR сами по себе не повод объединять. Разделяй политику сервиса и поведение движка.
+Для каждой группы сформулируй проверяемый вопрос с условиями, границы поиска, предполагаемый
+компонент и пути к коду или тестам (до 10, [] если неизвестны). Не принимай решений о переносе.
+simple — один факт, medium — ограничения и версии, complex — взаимодействие нескольких компонентов.
+Каждый id включи ровно один раз. Верни {"jobs":[{"ids":["claim-1"],"goal":"Что проверить",
+"component":"Где искать","paths":[],"level":"simple|medium|complex"}]}.""",
     "analyze": """Разбери смысл исходного изменения YQL, включая замены и удаления, и выдели затронутые
 особенности YT. Разделяй независимые факты в одной строке. Покрой все id из hunks. Особенности YT запиши в local_context исходного факта, не создавай для них отдельный claim.
 Следуй sync_rules. Адреса с пометкой YQL_STAND уже исключены по этим правилам. Не создавай для них
@@ -123,7 +134,9 @@ product_change, отклони неподтверждённое изменени
     "research_group": RESEARCH
     + RECLASSIFY
     + """
-Исследуй общую реализацию для группы утверждений из одного фрагмента за один проход.
+Исследуй общую реализацию для группы утверждений за один проход. Если вопросы независимы и
+общих доказательств нет, можно запросить отдельные проверки через {"split":true,"reason":"почему"}.
+Учитывай привязку каждого утверждения к своим исходным фрагментам и ответам автора.
 Верни {"items":[{"id":"id утверждения","public":{"decision":"transfer|skip|manual","reason":"...","evidence":[]},
 "internal":{"decision":"transfer|skip|manual","reason":"...","evidence":[]}}]}.
 Для каждого id и каждой аудитории обоснуй решение. Доказательства можно использовать повторно.
@@ -142,7 +155,8 @@ product_change, отклони неподтверждённое изменени
 поздняя правка заменила предыдущую. Сначала подготовь русский текст, затем согласованный перевод.
 Если вместо text дан preview, найди и прочти нужный раздел через find и read. Не заменяй файл выдержкой.
 Для repetition проверь, есть ли такой же повтор в YT. Не удаляй уникальные местные сведения.
-Если решению о доступности противоречат найденные данные, вместо патча верни
+Сопоставь решения исследователей по одной теме, включая разные PR. Проверь условия и аудитории.
+Если решения противоречат друг другу или найденным данным, вместо патча верни
 {"research_again":["id спорных утверждений"],"issues":["что именно нужно перепроверить и почему"]}.
 Для существующих файлов вместо полного after предпочитай replacements:[{"before":"точная уникальная
 цитата из страницы","after":"новый фрагмент","reason":"зачем"}] внутри записи files.
@@ -332,7 +346,7 @@ def map_claim_ids(data, mapping):
     for k, v in data.items():
         if k == "id" and isinstance(v, str):
             result[k] = mapping.get(v, v)
-        elif k in ("research_again", "hunks") and isinstance(v, list):
+        elif k in ("research_again", "hunks", "ids") and isinstance(v, list):
             result[k] = [mapping.get(i, i) if isinstance(i, str) else map_claim_ids(i, mapping) for i in v]
         else:
             result[k] = map_claim_ids(v, mapping)
@@ -500,12 +514,36 @@ read_id — метка прочитанного файла, line — номер 
         messages = [{"role": "system", "content": prompt}, {"role": "user", "content": encoded(payload).decode()}]
         reads = {}
         corrections = 0
-        for turn in range(35):
-            if turn == 32:
+        budget = payload.get("budget") if stage in ("research", "research_group") else None
+        turns, seconds = budget or ((8, 300) if stage == "plan" else (32, None))
+        deadline = time.monotonic() + seconds if seconds else None
+        extended = False
+        finish = None
+        # Даже после продления поиска оставляем не более трёх ходов на ответ и исправления.
+        for turn in range(turns + (turns // 2 if budget else 0) + 3):
+            if finish is None and (turn >= turns or (deadline and time.monotonic() >= deadline)):
+                if budget and not extended and reads:
+                    # Продолжение того же диалога сохраняет read_id и прочитанные строки.
+                    extended = True
+                    turns = turn + turns // 2
+                    deadline = time.monotonic() + seconds // 2
+                    usage[-1].update(extension_at_turn=turn, extra_seconds=seconds // 2)
+                    messages.append(
+                        {"role": "user", "content": "Продолжай с найденными данными. Проверь только пробелы."}
+                    )
+                else:
+                    finish = turn
+            if finish is not None and turn >= finish + 3:
+                break
+            if turn == finish:
                 messages.append(
                     {
                         "role": "user",
-                        "content": "Лимит чтения исчерпан. Верни итоговый JSON. Для неподтверждённого факта поставь manual с объяснением пробела.",
+                        "content": (
+                            "Заверши план сейчас, для неизвестных путей оставь []."
+                            if stage == "plan"
+                            else "Лимит чтения исчерпан. Верни итоговый JSON. Для неподтверждённого факта поставь manual с объяснением пробела."
+                        ),
                     }
                 )
             request = urllib.request.Request(
@@ -517,12 +555,16 @@ read_id — метка прочитанного файла, line — номер 
                     "Content-Type": "application/json",
                 },
             )
+            started = time.monotonic()
+            if stage in ("plan", "research", "research_group"):
+                print(f"{stage} · запрос {turn + 1}, прочитано строк {len(reads)}", flush=True)
             result = self.request(request, usage)
             completion = result.get("response", result)
             if not isinstance(completion, dict) or not completion.get("choices"):
                 raise ValueError(f"Eliza не вернула completion (request_id={result.get('request_id')})")
             measurement = dict(completion.get("usage") or result.get("usage") or {})
             measurement["request_id"] = result.get("request_id")
+            measurement["request_seconds"] = round(time.monotonic() - started, 3)
             measurement["cost_usd"] = result.get("cost")
             usage.append(measurement)
             response_text = completion["choices"][0]["message"]["content"]
@@ -536,7 +578,7 @@ read_id — метка прочитанного файла, line — номер 
                         validate(reply)
                     return reply, usage
                 except (KeyError, ValueError, TypeError) as error:
-                    if hasattr(error, "answer") or corrections >= 2 or turn == 34:
+                    if hasattr(error, "answer") or corrections >= 2 or (finish is not None and turn == finish + 2):
                         error.rejected = reply
                         raise
                     corrections += 1
@@ -551,6 +593,14 @@ read_id — метка прочитанного файла, line — номер 
                         ]
                     )
                     continue
+            if finish is not None:
+                messages.extend(
+                    [
+                        {"role": "assistant", "content": response_text},
+                        {"role": "user", "content": "Чтение завершено. Верни итоговый ответ без вызова инструмента."},
+                    ]
+                )
+                continue
             try:
                 if stage in ("edit", "resolve_conflict") and reply["tool"]["op"] == "article_guide":
                     name = reply["tool"]["name"]
