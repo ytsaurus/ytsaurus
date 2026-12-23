@@ -265,18 +265,19 @@ void TThroughputAutoscaler::PropagateDemand(const TThroughputSpecPtr& config)
             for (const auto& parentStreamId : *parents) {
                 const auto* lineage = lineageRatios ? lineageRatios->FindPtr(parentStreamId) : nullptr;
                 const auto parent = getTarget(*producer, parentStreamId);
-                auto convert = [&] (const std::optional<double>& demand) {
-                    if (demand == 0.0) {
+                auto convert = [&] (const std::optional<double>& demand) -> std::optional<double> {
+                    if (!demand || *demand == 0.0) {
                         return demand;
                     }
-                    std::optional<double> result;
-                    const auto ratio = lineage ? lineage->Count : std::nullopt;
-                    if (ratio && ratio->Weight > 0 &&
-                        FilterInvalidValue(ratio->Ratio) && demand)
-                    {
-                        result = FilterInvalidValue(*demand * ratio->Ratio);
+                    // A residual input rate can outlive its lineage sample. Keep the forecast from other inputs.
+                    if (!lineage || !lineage->Count) {
+                        return 0.0;
                     }
-                    return result;
+                    const auto& ratio = *lineage->Count;
+                    if (ratio.Weight > 0 && FilterInvalidValue(ratio.Ratio)) {
+                        return FilterInvalidValue(*demand * ratio.Ratio);
+                    }
+                    return std::nullopt;
                 };
                 add(&forecast.CatchUpDemand, convert(parent.CatchUpDemand));
                 add(&forecast.SteadyDemand, convert(parent.SteadyDemand));
