@@ -406,7 +406,7 @@ func (c *serverConn) handleRequest(parts [][]byte) error {
 
 	requestID := misc.NewGUIDFromProto(header.RequestId)
 	c.log.Trace("Request received",
-		log.String("request_id", requestID.String()),
+		log.Stringer("request_id", requestID),
 		log.String("service", header.GetService()),
 		log.String("method", header.GetMethod()))
 
@@ -436,7 +436,7 @@ func (c *serverConn) handleCancel(parts [][]byte) error {
 	}
 
 	requestID := misc.NewGUIDFromProto(header.RequestId)
-	c.log.Trace("Cancelation received", log.String("request_id", requestID.String()))
+	c.log.Trace("Cancelation received", log.Stringer("request_id", requestID))
 
 	c.cancelRequest(requestID)
 	return nil
@@ -516,8 +516,8 @@ func (c *serverConn) processRequest(ctx context.Context, header *rpc.TRequestHea
 
 	packetID := guid.New()
 	c.log.Trace("Sending response",
-		log.String("id", packetID.String()),
-		log.String("request_id", misc.NewGUIDFromProto(header.RequestId).String()))
+		log.Stringer("id", packetID),
+		log.Stringer("request_id", misc.NewGUIDFromProto(header.RequestId)))
 
 	if err := c.send(packetID, msg); err != nil {
 		// The connection is broken; close it to terminate the receive loop.
