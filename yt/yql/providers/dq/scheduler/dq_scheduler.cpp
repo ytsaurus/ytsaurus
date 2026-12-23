@@ -7,6 +7,7 @@
 
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/intrlist.h>
 
 #include <yql/essentials/utils/log/log.h>
@@ -200,6 +201,9 @@ public:
         , HistoryKeepingTime(TDuration::Minutes(config.GetHistoryKeepingTime()))
         , MaxOperations(config.GetMaxOperations())
         , MaxOperationsPerUser(config.GetMaxOperationsPerUser())
+        , IgnoreMaxOperationsForUsers(
+            config.GetIgnoreMaxOperationsForUsers().begin(),
+            config.GetIgnoreMaxOperationsForUsers().end())
         , EnablePerUserMetrics(config.GetEnablePerUserMetrics())
         , GraphTaskLimit(CalculateGraphTaskLimit(targetCapacity, targetReservedSlots, config))
         , RunningTasksPerUserLimit(CalculateRunningTasksPerUserLimit(
@@ -410,7 +414,7 @@ private:
                     .Limit = MaxOperationsPerUser,
                 };
             }
-            if (LargeWaitList.size() >= MaxOperations) {
+            if (LargeWaitList.size() >= MaxOperations && !IgnoreMaxOperationsForUsers.contains(user)) {
                 if (Counters) {
                     *Counters->GlobalQueueLimitRejections += 1;
                 }
@@ -674,6 +678,7 @@ private:
     const TDuration HistoryKeepingTime;
     const size_t MaxOperations;
     const size_t MaxOperationsPerUser;
+    const THashSet<TString> IgnoreMaxOperationsForUsers;
     const bool EnablePerUserMetrics;
     const TGraphTaskLimit GraphTaskLimit;
     const size_t RunningTasksPerUserLimit;

@@ -683,6 +683,36 @@ Y_UNIT_TEST_SUITE(TSchedulerTest) {
         UNIT_ASSERT_VALUES_EQUAL(counters->FindCounter("GlobalQueueLimitRejections")->Val(), 1);
     }
 
+    Y_UNIT_TEST(IgnoreMaxOperationsKeepsPerUserLimitAndQueueOrder) {
+        NYql::NProto::TDqConfig::TScheduler cfg;
+        cfg.SetMaxOperations(1);
+        cfg.SetMaxOperationsPerUser(1);
+        cfg.AddIgnoreMaxOperationsForUsers("ci");
+        cfg.AddIgnoreMaxOperationsForUsers("monitor");
+        const auto scheduler = IScheduler::Make(cfg);
+        const auto suspend = [&](const TString& user) {
+            return scheduler->Suspend({MakeRequest(2U, user), {}});
+        };
+
+        UNIT_ASSERT(suspend("user").Status == ESuspendStatus::Accepted);
+        UNIT_ASSERT(suspend("ci-other").Status == ESuspendStatus::GlobalLimit);
+        UNIT_ASSERT(suspend("ci").Status == ESuspendStatus::Accepted);
+        UNIT_ASSERT(suspend("ci").Status == ESuspendStatus::PerUserLimit);
+        UNIT_ASSERT(suspend("monitor").Status == ESuspendStatus::Accepted);
+
+        const auto rejected = suspend("ci-other");
+        UNIT_ASSERT(rejected.Status == ESuspendStatus::GlobalLimit);
+        UNIT_ASSERT_VALUES_EQUAL(rejected.WaitingOperations, 3U);
+
+        std::vector<TString> order;
+        scheduler->Process(/*totalWorkersCount*/ 8U, /*freeWorkersCount*/ 8U, [&] (const IScheduler::TWaitInfo& info) {
+            order.push_back(info.Request.GetUser());
+            return true;
+        });
+        const std::vector<TString> expected = {"user", "ci", "monitor"};
+        UNIT_ASSERT_VALUES_EQUAL(order, expected);
+    }
+
     Y_UNIT_TEST(ZeroPerUserOperationLimitRejectsNewUser) {
         NYql::NProto::TDqConfig::TScheduler cfg;
         cfg.SetMaxOperationsPerUser(0);
