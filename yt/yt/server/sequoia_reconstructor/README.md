@@ -1,9 +1,8 @@
 # Reconstruct Sequoia tables from master snapshots
 
 Copy [reconstruction.example.yson](reconstruction.example.yson) to
-`reconstruction.yson` and [mapper-spec.example.json](mapper-spec.example.json)
-to `mapper-spec.json`. Replace `//tmp/sequoia-reconstruction/RUN` with a fresh
-Cypress path. The example requests twelve sorted tables under
+`reconstruction.yson` and replace `//tmp/sequoia-reconstruction/RUN` with a
+fresh Cypress path. The example requests twelve sorted tables under
 `RUN/reconstructed` and runs in the `flask` pool on `kolmogorov`.
 
 Add one `cells` entry per `(cell_id, snapshot_id)` from the same read-only
@@ -16,13 +15,15 @@ Add one `cells` entry per `(cell_id, snapshot_id)` from the same read-only
 - `config_ypath` points to a copy of that cell's peer config from
   `//sys/primary_masters/<host:port>/orchid/config` or
   `//sys/secondary_masters/<tag>/<host:port>/orchid/config`. Use the config from
-  capture time. Set `expected_localhost_name` to the peer's hostname and keep
-  its `rpc_port`. Any `address_resolver.localhost_name_override` must match.
+  capture time. Keep the peer's `rpc_port` and set `expected_localhost_name` to
+  its hostname. An explicit `address_resolver.localhost_name_override` takes
+  precedence. The reconstructor disables TVM and file logging locally. Remove
+  any secrets before staging the config.
 
-Each mapper loads one cell snapshot using 6 CPUs. The examples use the small
-profile. Set memory and time in `reconstruction.yson` and
-`mapper.disk_request.disk_space` in `mapper-spec.json`. The `flask` account
-supplies scratch space on `ssd_slots_physical`.
+Each mapper job loads a full cell snapshot. The example uses one job per cell
+with 6 CPUs and the small profile below. Both `mapper.memory_limit` and
+`mapper.disk_request.disk_space` are in bytes. For local scratch on `freud`,
+omit `pool`, `medium_name` and `account`.
 
 | Source installation | Memory (GiB) | Time limit | SSD request |
 | --- | ---: | ---: | ---: |
@@ -30,11 +31,12 @@ supplies scratch space on `ssd_slots_physical`.
 | `kolmogorov` (large) | 200 | `5h` | 300 GiB (`322122547200` bytes) |
 
 Save the snapshot-producing binary as `ytserver-sequoia-reconstructor` and run
-it with your operation-cluster credentials.
+it with your operation-cluster credentials. If the same binary is already in
+Cypress, set `job_binary_ypath` to its immutable path. Both map and reduce jobs
+will use it directly. Otherwise the launcher uploads itself.
 
 ```bash
-YT_SPEC="$(cat mapper-spec.json)" \
-    ./ytserver-sequoia-reconstructor --map-reduce "$(cat reconstruction.yson)"
+./ytserver-sequoia-reconstructor --map-reduce "$(cat reconstruction.yson)"
 ```
 
 For comparison with a Ground backup, make all twelve reconstructed tables

@@ -85,14 +85,34 @@ DEFINE_REFCOUNTED_TYPE(TCellConfig);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+DECLARE_REFCOUNTED_STRUCT(TJobConfig);
+
+struct TJobConfig
+    : public NYTree::TYsonStruct
+{
+    int JobCount;
+    double CpuLimit;
+    TDuration TimeLimit;
+    i64 MemoryLimit;
+    NYTree::IMapNodePtr DiskRequest;
+
+    REGISTER_YSON_STRUCT(TJobConfig);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TJobConfig);
+
+////////////////////////////////////////////////////////////////////////////////
+
 DECLARE_REFCOUNTED_STRUCT(TMulticellMapReduceSequoiaReconstructorConfig);
 
 struct TMulticellMapReduceSequoiaReconstructorConfig
     : public NYTree::TYsonStruct
 {
     std::string ClusterName;
-    NYTree::INodePtr RpcConnectionConfig;
     std::optional<std::string> Pool;
+    std::optional<TYPath> JobBinaryYPath;
 
     std::vector<TCellConfigPtr> Cells;
 
@@ -101,10 +121,7 @@ struct TMulticellMapReduceSequoiaReconstructorConfig
 
     bool RequireUniqueKeys;
 
-    int MapperJobCount;
-    double MapperCpuLimit;
-    TDuration MapperTimeLimit;
-    double MapperMemoryLimitGb;
+    TJobConfigPtr Mapper;
     int MaxFailedJobCount;
 
     REGISTER_YSON_STRUCT(TMulticellMapReduceSequoiaReconstructorConfig);
