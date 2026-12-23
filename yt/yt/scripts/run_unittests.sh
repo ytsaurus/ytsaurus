@@ -17,6 +17,20 @@ function retry {
     return 0
 }
 
+function run_gtest {
+    local report="$1"
+    shift
+    local filter=()
+    if [[ ${YT_CMAKE_BLACKHOLE_NETNS:-} == 1 && ${1##*/} == unittester-core-bus ]]; then
+        local blackhole_tests=TBusTest.BlackHole:TSslTest.BlackHole
+        # A TCP socket filter requires CAP_NET_ADMIN in the user namespace that owns the socket's network namespace.
+        unshare --user --map-root-user --net sh -ec 'ip link set lo up; exec "$@"' sh \
+            "$@" --gtest_filter="${blackhole_tests}" --gtest_output="xml:${report%.xml}-blackhole.xml" || return $?
+        filter=(--gtest_filter="-${blackhole_tests}")
+    fi
+    "$@" "${filter[@]}" --gtest_output="xml:${report}"
+}
+
 # unittester-containers requires porto to be installed.
 for unittester_binary in $(find . -name "unittester-*" -type f); do
     if [[ ${unittester_binary} =~ "unittester-containers" ]]; then
@@ -24,7 +38,7 @@ for unittester_binary in $(find . -name "unittester-*" -type f); do
     fi
     echo "Running ${unittester_binary}"
     unittester_name="$(basename ${unittester_binary})"
-    retry ${unittester_binary} --gtest_output="xml:junit-${unittester_name}.xml"
+    retry run_gtest "junit-${unittester_name}.xml" "${unittester_binary}"
 done
 
 for unittester_binary in $(find . -name "*-ut" -type f); do
