@@ -17,6 +17,7 @@ type File struct {
 	Executable          bool       `yson:"executable,attr,omitempty"`
 	BypassArtifactCache bool       `yson:"bypass_artifact_cache,attr,omitempty"`
 	OriginalPath        ypath.Path `yson:"original_path,attr,omitempty"`
+	TransactionID       *yt.TxID   `yson:"transaction_id,attr,omitempty"`
 
 	CypressPath ypath.Path `yson:",value"`
 }
@@ -64,11 +65,28 @@ type VolumeMount struct {
 	ReadOnly bool   `yson:"is_read_only,omitempty"`
 }
 
+// JobBinary is an executable: a local file or a Cypress node.
+type JobBinary struct {
+	// The file at LocalPath must stay unchanged until the call that starts the operation returns.
+	LocalPath string
+	// MD5CheckSum is the hexadecimal MD5 of the local file. A cache hit skips reading the file.
+	MD5CheckSum string
+
+	CypressPath ypath.Path
+	// TransactionID is the transaction in which CypressPath is visible.
+	TransactionID *yt.TxID
+}
+
 type UserScript struct {
 	// Command specifies shell command that would be executed inside job.
 	//
 	// mapreduce package uses command for it's own purpose. User should not set this field.
 	Command string `yson:"command"`
+
+	// JobBinary selects the executable that runs the job. If nil, the job runs the current executable.
+	//
+	// The binary must be built for the job platform and register the same jobs.
+	JobBinary *JobBinary `yson:"-"`
 
 	// DockerImage runs the job inside this image (requires a CRI job environment).
 	//

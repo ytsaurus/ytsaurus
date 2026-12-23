@@ -104,6 +104,29 @@ func (p *prepare) uploadCachedFile(
 	return lockedFile, err
 }
 
+func (p *prepare) uploadJobBinary(userScript *spec.UserScript) prepareAction {
+	return func(ctx context.Context, p *prepare) error {
+		binary := userScript.JobBinary
+		var file spec.File
+		switch {
+		case binary.LocalPath != "" && binary.CypressPath == "" && binary.TransactionID == nil:
+			var err error
+			file, err = p.uploadLocalFile(ctx, binary.LocalPath, LocalFileOptions{MD5CheckSum: binary.MD5CheckSum})
+			if err != nil {
+				return xerrors.Errorf("mr: upload job binary %q: %w", binary.LocalPath, err)
+			}
+		case binary.CypressPath != "" && binary.LocalPath == "" && binary.MD5CheckSum == "":
+			file = spec.File{CypressPath: binary.CypressPath, TransactionID: binary.TransactionID}
+		default:
+			return xerrors.New("mr: job binary must be a local path with an optional MD5 or a Cypress path with an optional transaction")
+		}
+		file.FileName = "go-binary"
+		file.Executable = true
+		userScript.FilePaths = append(userScript.FilePaths, file)
+		return nil
+	}
+}
+
 func (p *prepare) uploadJobState(userScript *spec.UserScript, state *jobState) prepareAction {
 	return func(ctx context.Context, p *prepare) error {
 		jobStateDir := p.mr.config.JobStateDirPath
@@ -439,14 +462,22 @@ func (p *prepare) prepare(opts []OperationOption) error {
 		}
 	}
 
-	if !skipSelfUpload {
+	var selfUploadScripts []*spec.UserScript
+	p.spec.VisitUserScripts(func(us *spec.UserScript) {
+		if us.JobBinary != nil {
+			p.actions = append(p.actions, p.uploadJobBinary(us))
+		} else if !skipSelfUpload {
+			selfUploadScripts = append(selfUploadScripts, us)
+		}
+	})
+	if len(selfUploadScripts) > 0 {
 		file, err := p.uploadSelf(p.ctx)
 		if err != nil {
 			return err
 		}
-		p.spec.VisitUserScripts(func(us *spec.UserScript) {
+		for _, us := range selfUploadScripts {
 			us.FilePaths = append(us.FilePaths, file)
-		})
+		}
 	}
 
 	if p.spec.SecureVault == nil {
