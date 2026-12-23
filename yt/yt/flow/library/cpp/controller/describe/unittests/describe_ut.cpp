@@ -2020,17 +2020,28 @@ TEST_F(TDescribeTest, FillExtendedStreams)
 {
     Prepare();
 
-    auto loaded = MakeStreamGraphId(TStreamId("loaded"));
+    auto loaded = MakeStreamGraphId(TStreamId("Computation_1/_loaded_"));
     auto calm = MakeStreamGraphId(TStreamId("calm"));
+    auto fillPartition = TPartitionId(TGuid::FromString("1-1-1-1"));
+    auto writerPartition = TPartitionId(TGuid::FromString("2-2-2-2"));
+    auto blockedPartition = TPartitionId(TGuid::FromString("3-3-3-3"));
 
     TPipelineComputationDescription comp;
     comp.InputStreams.insert(loaded);
     comp.OutputStreams.insert(calm);
-    comp.InputLimitStats[loaded]["buffer"].Max.Used = 90; // fill 0.9 -> backpressure -> warning.
-    comp.InputLimitStats[loaded]["buffer"].Max.Limit = 100;
-    comp.OutputLimitStats[calm]["buffer"].Max.Used = 10; // fill 0.1 -> info.
-    comp.OutputLimitStats[calm]["buffer"].Max.Limit = 100;
+    auto& inputStats = comp.InputLimitStats[loaded]["input_buffer_bytes"];
+    inputStats.Max.Limit = 5_MB;
+    inputStats.Max.Used = inputStats.Max.Limit * 71 / 100;
+    inputStats.Max.Pending = inputStats.Max.Limit * 4 / 100;
+    inputStats.MaxPartitionId = fillPartition;
+    inputStats.MaxBlockedTimeShare = 0.31;
+    inputStats.MaxBlockedPartitionId = blockedPartition;
+    comp.OutputLimitStats[calm]["output_buffer_bytes"].Max.Used = 10;
+    comp.OutputLimitStats[calm]["output_buffer_bytes"].Max.Limit = 100;
     Pipeline.Computations[TComputationId("Computation_1")] = comp;
+    auto& writerStats = Pipeline.Computations[TComputationId("writer")].OutputLimitStats[loaded]["output_buffer_bytes"];
+    writerStats.MaxBlockedTimeShare = 0.96;
+    writerStats.MaxBlockedPartitionId = writerPartition;
 
     FillExtendedStreams(FlowView, Pipeline);
     const auto& filled = Pipeline.Computations[TComputationId("Computation_1")];
@@ -2039,16 +2050,54 @@ TEST_F(TDescribeTest, FillExtendedStreams)
     const auto& loadedMsg = filled.ExtendedInputStreams[0].Messages[0];
     EXPECT_TRUE(filled.ExtendedInputStreams[0].BackpressureDetected);
     EXPECT_EQ(loadedMsg.Level, ELogLevel::Warning);
-    EXPECT_THAT(loadedMsg.MarkdownText.value(), AllOf(HasSubstr("buffers"), HasSubstr("**")));
+    EXPECT_EQ(loadedMsg.Text, "Buffers: Computation_1/_loaded_");
+    ASSERT_TRUE(loadedMsg.MarkdownText);
+    const auto& loadedDetails = *loadedMsg.MarkdownText;
+    EXPECT_EQ(loadedDetails, Format("input_buffer_bytes{blocked_share=**0.31**, limit=5.0MB, used=**71%%**, pending=4%%, backpressured_partition=%v}, writer{blocked_share=**0.96**}; Buffer sizing window: 60s (configured); Batch duration: 1s", fillPartition));
+    EXPECT_THAT(loadedDetails, Not(HasSubstr(ToString(writerPartition))));
+    EXPECT_THAT(loadedDetails, Not(HasSubstr(ToString(blockedPartition))));
+    EXPECT_THAT(loadedDetails, Not(HasSubstr("Computation_1/_loaded_")));
+    EXPECT_THAT(loadedDetails, Not(HasSubstr("Buffers:")));
+    EXPECT_THAT(loadedDetails, Not(HasSubstr("buffers:")));
 
     ASSERT_EQ(filled.ExtendedOutputStreams.size(), 1u);
     const auto& calmMsg = filled.ExtendedOutputStreams[0].Messages[0];
     EXPECT_FALSE(filled.ExtendedOutputStreams[0].BackpressureDetected);
     EXPECT_EQ(calmMsg.Level, ELogLevel::Info);
-    EXPECT_THAT(calmMsg.MarkdownText.value(), AllOf(HasSubstr("buffers"), Not(HasSubstr("**"))));
+    EXPECT_EQ(calmMsg.Text, "Buffers: calm");
+    ASSERT_TRUE(calmMsg.MarkdownText);
+    EXPECT_EQ(*calmMsg.MarkdownText, "output_buffer_bytes{limit=100B, used=10%}");
 
     ASSERT_FALSE(filled.Messages.empty());
     EXPECT_EQ(filled.Messages.back().Level, ELogLevel::Warning);
+
+    inputStats.MaxBlockedTimeShare = 0.6;
+    auto& countStats = comp.OutputLimitStats[calm]["in_flight_count"];
+    countStats.Max.Used = 1200;
+    countStats.Max.Pending = 200;
+    auto& zeroStats = comp.OutputLimitStats[calm]["zero_bytes"];
+    zeroStats.Max.Used = 1_KB;
+    zeroStats.Max.Pending = 256;
+    auto& controllerStats = comp.OutputLimitStats[calm]["controller"];
+    controllerStats.MaxBlockedTimeShare = 0.6;
+    controllerStats.MaxBlockedPartitionId = blockedPartition;
+    auto& hiddenStats = comp.OutputLimitStats[calm]["hidden_count"];
+    hiddenStats.Max.Limit = 1000;
+    hiddenStats.Max.Pending = 100;
+    Pipeline.Computations[TComputationId("Computation_1")] = comp;
+    FillExtendedStreams(FlowView, Pipeline);
+
+    const auto& updated = Pipeline.Computations[TComputationId("Computation_1")];
+    ASSERT_TRUE(updated.ExtendedInputStreams[0].Messages[0].MarkdownText);
+    const auto& blockedDetails = *updated.ExtendedInputStreams[0].Messages[0].MarkdownText;
+    EXPECT_THAT(blockedDetails, HasSubstr(Format("backpressured_partition=%v", blockedPartition)));
+    EXPECT_THAT(blockedDetails, Not(HasSubstr(ToString(fillPartition))));
+    ASSERT_TRUE(updated.ExtendedOutputStreams[0].Messages[0].MarkdownText);
+    const auto& zeroDetails = *updated.ExtendedOutputStreams[0].Messages[0].MarkdownText;
+    EXPECT_THAT(zeroDetails, HasSubstr("in_flight_count{limit=0, used=**1.2K**, pending=200"));
+    EXPECT_THAT(zeroDetails, HasSubstr("zero_bytes{limit=0B, used=**1.0KB**, pending=256B"));
+    EXPECT_THAT(zeroDetails, HasSubstr(Format("controller{blocked_share=**0.60**, backpressured_partition=%v}", blockedPartition)));
+    EXPECT_THAT(zeroDetails, Not(HasSubstr("hidden_count")));
 }
 
 TEST_F(TDescribeTest, BuildBuffersAndBackpressureMessage)
@@ -2285,10 +2334,12 @@ TEST_F(TDescribeTest, BufferSizingWindowsUsePerSideSettingsWithoutFeedback)
     const auto& output = GetOrCrash(description.Computations, TComputationId("producer")).ExtendedOutputStreams.front();
     ASSERT_EQ(input.Messages.size(), 1u);
     ASSERT_EQ(output.Messages.size(), 1u);
-    EXPECT_THAT(input.Messages.front().Text, HasSubstr("buffers: Buffer sizing window: 3s (automatic)"));
-    EXPECT_THAT(output.Messages.front().Text, HasSubstr("Buffer sizing window: 6s (automatic)"));
-    EXPECT_THAT(output.Messages.front().Text, HasSubstr("Cumulative batch duration: 107s"));
-    EXPECT_THAT(input.Messages.front().Text, HasSubstr("Batch duration: 3s"));
+    EXPECT_EQ(input.Messages.front().Text, "Buffers: stream");
+    EXPECT_EQ(output.Messages.front().Text, "Buffers: stream");
+    ASSERT_TRUE(input.Messages.front().MarkdownText);
+    EXPECT_EQ(*input.Messages.front().MarkdownText, "Buffer sizing window: 3s (automatic); Batch duration: 3s");
+    ASSERT_TRUE(output.Messages.front().MarkdownText);
+    EXPECT_EQ(*output.Messages.front().MarkdownText, "Buffer sizing window: 6s (automatic); Cumulative batch duration: 107s");
     const auto& secondInput = GetOrCrash(description.Computations, TComputationId("second_consumer")).ExtendedInputStreams.front();
     EXPECT_TRUE(MessagesContain(secondInput.Messages, "Buffer sizing window: 7s (automatic)"));
     EXPECT_EQ(output.Messages.front().Level, ELogLevel::Info);
@@ -2426,6 +2477,9 @@ TEST_F(TDescribeTest, SourceStreamLimitsReachDescribe)
     ASSERT_EQ(computation.ExtendedSourceStreams.size(), 1u);
     EXPECT_EQ(computation.ExtendedSourceStreams[0].StreamGraphEntityId, sourceStreamId);
     EXPECT_TRUE(computation.ExtendedSourceStreams[0].BackpressureDetected);
+    ASSERT_TRUE(computation.ExtendedSourceStreams[0].Messages[0].MarkdownText);
+    const auto& details = *computation.ExtendedSourceStreams[0].Messages[0].MarkdownText;
+    EXPECT_THAT(details, HasSubstr(Format("max_read_window_seconds{limit=2m, used=**100%%**, backpressured_partition=%v}", limitedPartitionId)));
 
     // The source edge is drawn with the limit and highlighted.
     auto diagram = BuildMermaidComputationsGraph(Pipeline);
@@ -2476,6 +2530,9 @@ TEST_F(TDescribeTest, AsyncProcessorBlockedTimeShareReachesDescribe)
     ASSERT_EQ(computation.ExtendedTimerStreams.size(), 1u);
     EXPECT_EQ(computation.ExtendedTimerStreams[0].StreamGraphEntityId, timerStreamId);
     EXPECT_TRUE(computation.ExtendedTimerStreams[0].BackpressureDetected);
+    ASSERT_TRUE(computation.ExtendedTimerStreams[0].Messages[0].MarkdownText);
+    const auto& details = *computation.ExtendedTimerStreams[0].Messages[0].MarkdownText;
+    EXPECT_THAT(details, HasSubstr(Format("async_processor/fetcher{blocked_share=**0.60**, backpressured_partition=%v}", blockedPartitionId)));
 
     const TMessage* message = nullptr;
     for (const auto& candidate : computation.Messages) {

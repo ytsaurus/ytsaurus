@@ -610,12 +610,12 @@ void FillExtendedStreams(const TFlowViewPtr& flowView, TPipelineDescription& pip
             return label;
         };
 
-        auto label = appendDuration(appendWriterBlocked(MakeEdgeLabel(limitStats, streamId), /*bold*/ false));
+        auto label = appendDuration(appendWriterBlocked(MakeEdgeLabel(limitStats, streamId, /*boldOverThreshold*/ true), /*bold*/ true));
         if (!label.empty()) {
+            auto streamName = streamId.Underlying().substr(StreamPrefix.size());
             auto& message = edge.Messages.emplace_back();
-            message.Text = "buffers: " + label;
-            message.MarkdownText = "buffers: " +
-                appendDuration(appendWriterBlocked(MakeEdgeLabel(limitStats, streamId, /*boldOverThreshold*/ true), /*bold*/ true));
+            message.Text = Format("Buffers: %v", streamName);
+            message.MarkdownText = std::move(label);
             message.Level = edge.BackpressureDetected ? ELogLevel::Warning : ELogLevel::Info;
         }
         return edge;
