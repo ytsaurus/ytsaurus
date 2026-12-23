@@ -555,9 +555,16 @@ public:
         FlowView->State->CommitMutation();
     }
 
-    void SetThroughputFeedback(double cpuUsage, i64 offered, i64 processed, i64 capacity, i64 sequence, i64 readyCount = 0)
+    void SetThroughputFeedback(
+        double cpuUsage,
+        i64 offered,
+        i64 processed,
+        i64 capacity,
+        i64 sequence,
+        i64 readyCount = 0,
+        double memoryUsage = 0)
     {
-        SetFeedback(cpuUsage, 0, 0, 0);
+        SetFeedback(cpuUsage, memoryUsage, 0, 0);
         auto now = TInstant::Seconds(FlowView->State->CurrentTimestamp.Underlying());
         for (const auto& [partitionId, partition] : FlowView->State->ExecutionSpec->Layout->Partitions) {
             if (!partition->CurrentJobId) {
@@ -874,13 +881,32 @@ TEST_F(TPartitioning, LegacyGrowthKeepsItsDelayDuringThroughputWarmup)
 
 TEST_F(TPartitioning, ThroughputDownscaleWaitsForHourlyBatchBeforeChangingLayout)
 {
-    for (double cpuUsage : {0.0, 0.02}) {
+    struct TCase
+    {
+        double PeakCpu;
+        double SteadyCpu;
+        i64 MemoryUsage;
+        i64 ExpectedCount;
+    };
+
+    for (const auto& [peakCpu, steadyCpu, memoryUsage, expectedCount] : std::vector<TCase>{
+            {0.0, 0.0, 0, 10},
+            {0.045, 0.02, 0, 10},
+            {0.07, 0.02, 0, 12},
+            {0.08, 0.08, 0, 16},
+            {0.1, 0.1, 0, 20},
+            {0.02, 0.02, 30'000'000, 10},
+            {0.02, 0.02, 80'000'000, 16},
+         }) {
+        SCOPED_TRACE(peakCpu);
+        SCOPED_TRACE(memoryUsage);
         Reset();
         Prepare(20);
         DynamicSpec->JobManager->Partitioning->EnableThroughputAutoscaler = true;
         JobManager->Reconfigure(DynamicSpec);
         auto parameters = DynamicSpec->Computations[ComputationId]->Parameters;
         parameters->AddChild("max_partition_count", ConvertToNode(20));
+        parameters->AddChild("desired_average_partition_memory_used", ConvertToNode(100'000'000));
         parameters->RemoveChild("partition_count_half_delay");
         parameters->AddChild("partition_count_half_delay", ConvertToNode(TDuration::Minutes(200)));
         JobManager->Reconfigure(DynamicSpec);
@@ -888,20 +914,34 @@ TEST_F(TPartitioning, ThroughputDownscaleWaitsForHourlyBatchBeforeChangingLayout
         ASSERT_EQ(GetExecutingPartitionCount(ComputationId), 20);
 
         CreatePartitionJobs();
-        SetThroughputFeedback(cpuUsage, /*offered*/ 10, /*processed*/ 10, /*capacity*/ 100, /*sequence*/ 1);
+        SetThroughputFeedback(peakCpu, /*offered*/ 10, /*processed*/ 10, /*capacity*/ 100, /*sequence*/ 1, /*readyCount*/ 0, memoryUsage);
         RunPartitioning();
         ASSERT_EQ(GetExecutingPartitionCount(ComputationId), 20);
 
         for (i64 sequence = 2; sequence <= 67 && GetExecutingPartitionCount(ComputationId) == 20; ++sequence) {
             FlowView->State->CurrentTimestamp.Underlying() += TDuration::Minutes(1).Seconds();
-            SetThroughputFeedback(cpuUsage, /*offered*/ 10, /*processed*/ 10, /*capacity*/ 100, sequence);
+            SetThroughputFeedback(steadyCpu, /*offered*/ 10, /*processed*/ 10, /*capacity*/ 100, sequence, /*readyCount*/ 0, memoryUsage);
             RunPartitioning();
             if (sequence <= 60) {
                 EXPECT_EQ(GetExecutingPartitionCount(ComputationId), 20);
             }
         }
-        EXPECT_EQ(GetExecutingPartitionCount(ComputationId), cpuUsage == 0 ? 10 : 12);
+        EXPECT_EQ(GetExecutingPartitionCount(ComputationId), expectedCount);
     }
+}
+
+TEST_F(TPartitioning, CpuDownscaleKeepsReserveWithoutThroughputAutoscaler)
+{
+    Prepare(20);
+    DynamicSpec->JobManager->Partitioning->EnableThroughputAutoscaler = false;
+    JobManager->Reconfigure(DynamicSpec);
+    RunPartitioning();
+    ASSERT_EQ(GetExecutingPartitionCount(ComputationId), 20);
+
+    AdvanceClock();
+    SetFeedback(/*cpuUsage*/ 0.02, 0, 0, 0);
+    RunPartitioning();
+    EXPECT_EQ(GetExecutingPartitionCount(ComputationId), 12);
 }
 
 TEST_F(TPartitioning, ThroughputMultiplierKeepsIndependentCpuDelay)
@@ -965,8 +1005,8 @@ TEST_F(TPartitioning, RefusedRecalibrationCannotPromoteTheLargerLayout)
 
     for (i64 sequence = 1; sequence <= 15; ++sequence) {
         FlowView->State->CurrentTimestamp.Underlying() += TDuration::Minutes(1).Seconds();
-        // The legacy reserve selects 30, but the 10% deadband rejects 32 -> 30.
-        SetThroughputFeedback(/*cpuUsage*/ 0.03125, /*offered*/ 100, /*processed*/ 100, /*capacity*/ 100, sequence, /*readyCount*/ 60'000);
+        // CPU requires 30 partitions, so the 10% deadband rejects 32 -> 30.
+        SetThroughputFeedback(/*cpuUsage*/ 0.09375, /*offered*/ 100, /*processed*/ 100, /*capacity*/ 100, sequence, /*readyCount*/ 60'000);
         RunPartitioning();
         ASSERT_EQ(GetExecutingPartitionCount(ComputationId), 32);
     }
@@ -1004,12 +1044,12 @@ TEST_F(TPartitioning, RestoredProbeRollsBackAndPublishesComputationWarning)
     RecreateJobManager(/*syncState*/ false);
     CreatePartitionJobs();
 
-    SetThroughputFeedback(/*cpuUsage*/ 0, /*offered*/ 100, /*processed*/ 50, /*capacity*/ 50, /*sequence*/ 1, /*readyCount*/ 60'000);
+    SetThroughputFeedback(/*cpuUsage*/ 0.025, /*offered*/ 100, /*processed*/ 50, /*capacity*/ 50, /*sequence*/ 1, /*readyCount*/ 60'000);
     RunPartitioning();
     EXPECT_TRUE(StatusProfiler->GetStatus().Errors.empty());
     for (i64 sequence = 2; sequence <= 7 && GetExecutingPartitionCount(ComputationId) == 16; ++sequence) {
         FlowView->State->CurrentTimestamp.Underlying() += TDuration::Minutes(1).Seconds();
-        SetThroughputFeedback(/*cpuUsage*/ 0, /*offered*/ 100, /*processed*/ 50, /*capacity*/ 50, sequence, /*readyCount*/ 60'000);
+        SetThroughputFeedback(/*cpuUsage*/ 0.025, /*offered*/ 100, /*processed*/ 50, /*capacity*/ 50, sequence, /*readyCount*/ 60'000);
         RunPartitioning();
     }
     EXPECT_EQ(GetExecutingPartitionCount(ComputationId), 4);
