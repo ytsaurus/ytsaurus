@@ -3607,13 +3607,12 @@ void TCypressMapNodeProxy::Clear()
     auto keyToChildList = SortHashMapByKeys(keyToChildMap);
 
     // Take exclusive locks for the removed subtrees.
-    auto recursive = GetDynamicCypressManagerConfig()->EnableRecursiveNodeRemovalLocking;
     using TChild = std::pair<TKey, TCypressNode*>;
     std::vector<TChild> children;
     children.reserve(keyToChildList.size());
     for (const auto& [key, child] : keyToChildList) {
         LockThisImpl(TLockRequest::MakeSharedChild(key));
-        auto* childImpl = LockImpl(child, ELockMode::Exclusive, recursive);
+        auto* childImpl = LockImpl(child, ELockMode::Exclusive, true);
         children.emplace_back(key, childImpl);
     }
 
