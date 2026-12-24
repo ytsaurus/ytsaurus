@@ -3,14 +3,21 @@ LIBRARY()
 INCLUDE(${ARCADIA_ROOT}/yt/yt/flow/flow.make.inc)
 
 SRCS(
+    bytes.cpp
+    checksum_avx2.cpp
     codec.cpp
+    columns.cpp
+    fields.cpp
+    match.cpp
+    output.cpp
+    quick.cpp
 )
 
 PEERDIR(
-    library/cpp/yt/coding
+    contrib/libs/protobuf
+    contrib/libs/xxhash
+    library/cpp/containers/stack_vector
     library/cpp/yt/error
-    library/cpp/yt/farmhash
-    library/cpp/yt/misc
 )
 
 END()

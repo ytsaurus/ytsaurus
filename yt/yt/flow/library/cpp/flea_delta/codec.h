@@ -8,14 +8,31 @@
 #include <string>
 #include <string_view>
 
+namespace google::protobuf {
+
+class Descriptor;
+
+} // namespace google::protobuf
+
 namespace NYT::NFleaDelta {
 
 ////////////////////////////////////////////////////////////////////////////////
+
+enum class EEncoderMode
+{
+    Fast,
+    Compact,
+};
 
 struct TEncoderOptions
 {
     // Maximum hash chain depth (1 to 256). The predicted position is checked separately.
     int MaxMatchProbes = 32;
+
+    EEncoderMode Mode = EEncoderMode::Fast;
+
+    // Optional schema of the serialized value, borrowed only during encoding.
+    const google::protobuf::Descriptor* Descriptor = nullptr;
 };
 
 constexpr size_t MaxValueSize = 64_MB;

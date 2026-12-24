@@ -13,7 +13,6 @@ SRCS(
 PEERDIR(
     library/cpp/yt/assert
     library/cpp/yt/error
-    library/cpp/yt/farmhash
     yt/yt/flow/library/cpp/flea_delta
 )
 

@@ -1,86 +1,95 @@
-# FleaDelta binary delta codec
+# FleaDelta
 
-The codec treats a protobuf message or binary YSON value as a byte string.
-Every patch references the current base directly. Applying a patch to the
-result of the previous update would use the wrong source.
+FleaDelta stores an update as a binary patch against one base. Always apply
+the patch to that base, even after several updates. The codec preserves the
+exact bytes of Protobuf, binary YSON and other inputs. It has no training
+step or persistent state.
 
-## API
+## Encoding and decoding
 
 ```cpp
-auto patch = NYT::NFleaDelta::ComputePatch(base, value, {
-    .MaxMatchProbes = 32,
-});
-auto restored = NYT::NFleaDelta::ApplyPatch(base, patch);
+#include <yt/yt/flow/library/cpp/flea_delta/codec.h>
+
+using namespace NYT::NFleaDelta;
+
+auto patch = ComputePatch(base, value);
+auto restored = ApplyPatch(base, patch, maxDecodedSize);
 ```
 
-`ComputePatch` returns `std::nullopt` when the two strings are equal.
-Preserve the distinction between an absent cell and a present empty string.
+- `Fast` (default) prioritizes CPU time. It finds byte edits and uses short
+  codes for repeated commands and values. With a descriptor it can also
+  recognize shifts shared by several packed arrays. It copies matches from
+  the base. A new repeating pattern absent from the base can cost nearly
+  its full length, unless it is a run of one byte.
+- `Compact` prioritizes size. It considers the wire structure even without a
+  descriptor, reuses edit positions across columns and range-codes changes
+  to numbers, fields and byte strings. It can cost more CPU in both directions.
+
+Both modes can encode a single word change or a repeated column update
+directly. A literal frame bounds the patch size at the value size plus
+10 bytes. The decoder reads the representation from the patch. It never
+needs the encoder settings.
+
+```cpp
+TEncoderOptions options{
+    .Mode = EEncoderMode::Compact,
+    .Descriptor = message.GetDescriptor(),
+};
+auto patch = ComputePatch(base, value, options);
+```
+
+Pass a descriptor for the serialized value itself, not the row containing
+it. This optional hint is borrowed for the call. It helps distinguish
+nested messages and packed numbers from opaque bytes. The descriptor can
+lag behind the writer of the data. The encoder records the interpretation
+in the patch and falls back to byte edits when the structure cannot be
+used. Neither side parses and reserializes the value to compute the delta.
+Unknown fields, duplicate tags and physical field order survive unchanged.
+`MaxMatchProbes` limits the hash chain search to 1–256 probes (default 32).
+
+`ComputePatch` returns `std::nullopt` exactly when the inputs are equal.
 An absent patch returns the base. A present empty string is invalid.
+Changing a nonempty base to an empty value produces a nonempty patch.
 
-For callers that own a `TBuffer`, `ComputePatchToBuffer(base, value, &patch)`
-and `ApplyPatchToBuffer(base, patchView, &result)` write
-directly into the supplied buffer. The buffer must be separate from both
-inputs. Equal inputs clear the patch buffer. Pass `std::nullopt` to the
-decoder in this case.
+`ComputePatchToBuffer(base, value, &patch, options)` and
+`ApplyPatchToBuffer(base, patchView, &result, maxDecodedSize)` accept
+`TBuffer` destinations separate from the inputs. Equal inputs clear the
+patch buffer. Pass `std::nullopt` to the decoder in that case. Decoding
+replaces the destination only on success.
 
-The search depth limits the number of indexed base positions considered
-per word (1 to 256, default 32). It can change the bytes produced by
-the encoder. The decoder only needs the patch, the base and the output limit.
+## Frame and validation
 
-## Frame format
+The experimental layout replaces earlier development snapshots. They are
+incompatible even if their version byte is the same. Do not mix them.
 
-| Bytes | Contents |
+| Part | Size | Meaning |
+|---|---:|---|
+| Version | 1 byte | `0x01` |
+| Marker | 1 byte | Highest set bit selects the representation. Lower bits carry payload. |
+| Payload | Variable | Remaining bytes of that representation |
+| Checksum | 8 bytes | Little-endian checksum over the base and frame, including version and marker |
+
+| Marker bit | Representation |
 |---|---|
-| 1 | Version (0x01) |
-| 2 to decoded size + 2 | Instructions |
-| 8 | Little-endian checksum |
+| `0x00` | Literal value |
+| `0x02` | Repeated-byte insertion |
+| `0x04` | Quick byte edits with repeated commands and values |
+| `0x08` | Single word delta |
+| `0x10` | Broadcast update |
+| `0x20` | Range-coded byte edits |
+| `0x40` | Row update |
+| `0x80` | Range-coded fields and arrays |
 
-The decoder rejects any version other than V1 before parsing instructions.
+All representations use `XXH3_64bits_withSeed(frame, seed)`. The seed is
+`XXH3_64bits(base) XOR 0x466c656144656c74`, which identifies this layout.
+Here the frame excludes the checksum itself. These checks detect accidental
+corruption and mismatched bases. They do not authenticate data.
 
-The checksum is `FarmFingerprint(FarmFingerprint(base), FarmFingerprint(header_and_instructions))`
-using the stable 64-bit byte string and two-integer overloads from YT.
-It covers all base bytes, even those replaced by the patch. It detects
-accidental corruption with a small collision risk. It provides no
-authentication or protection against replay of another valid patch for
-the same base. An absent cell carries no checksum.
+The base and the decoded value are limited to 64 MiB each. A caller may
+lower the decoded size limit, including for an absent patch. The decoder
+checks length, version and checksum before interpreting commands. It checks
+bounds while producing the output and throws `TErrorException` on invalid
+frames or exceeded limits.
 
-Base and decoded value are limited to 64 MiB each. To lower the output
-limit, pass `maxDecodedSize` as the last argument to either decoder.
-The limit applies even when the patch is absent. The decoder checks the
-frame size and checksum, then parses the entire instruction stream to
-verify lengths, copy ranges and output size before allocating the result.
-Invalid input raises `TErrorException`. Any outer compression layer must
-enforce its own size bound before decompressing the frame.
-
-## Instructions
-
-Both cursors start at zero. Read a tag
-`2 * keep + block` and copy the next `keep` bytes of the base. A zero
-low bit replaces one base byte with the next patch byte. Repeat until
-the patch ends (copy the remaining base) or the low bit is set (switch
-to blocks for the rest of the patch). At least one block must follow the switch.
-
-Each block starts with a byte `kklllmmm`, most significant bit first.
-A zero byte replaces the entire remaining tail with the rest of the patch.
-An empty tail is legal only when the base cursor is strictly before the
-end of the base. Other tokens with `k = 0` are invalid.
-For nonzero `k`, read the literal length `l` and match length `m + 4`. For each
-three-bit field equal to seven, add one extension integer to that length,
-in field order. Next read the address if required, then the literal bytes.
-
-Append the literals and advance the base cursor by their length. This
-predicts the source position for a match, which may be outside the base.
-
-| k | Address | Match source |
-|---|---|---|
-| 1 | None | Predicted position in the base |
-| 2 | Zigzag-encoded signed offset | Predicted position plus the offset in the base |
-| 3 | Backward distance minus one | Bytes already written to the output, allowing overlap |
-
-After a base match, move the base cursor to the end of the match. After
-an output match, advance the predicted position by the match length.
-Stop at the end of the patch without copying any remaining base bytes.
-
-Tags, extensions and addresses use the shortest little-endian base-128
-encoding. The encoder can always write a single literal tail for two
-bytes of overhead. The decoder enforces this bound.
+See the [benchmark](../../../yandex/benchmarks/flea_delta/README.md)
+for reproducible size and CPU measurements with and without a descriptor.
