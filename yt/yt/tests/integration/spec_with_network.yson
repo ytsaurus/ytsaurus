@@ -1,5 +1,5 @@
 {
-    cluster=kolmogorov;
+    cluster=vanga;
     pool="yt-integration-tests";
     pool_trees=[
         "physical";
@@ -34,7 +34,6 @@
             "//porto_layers/delta/fuse/porto_delta_layer_ubuntu_jammy_libfuse2_2024-11-22.tar.gz"; 
             "//porto_layers/base/jammy/porto_layer_search_ubuntu_jammy_app_lastest.tar.gz";
         ];
-        network_project="cluster_job_nets";
     };
     run_as_root=%true;
     enable_network=%true;
