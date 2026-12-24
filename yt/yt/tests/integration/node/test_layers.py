@@ -5825,9 +5825,9 @@ class TestRWNbdDisk(TestNbdDiskBase):
     @pytest.mark.parametrize("main_root_type", ["local_disk", "nbd"])
     def test_sidecar_nbd_root_volumes(self, backend, main_root_type):
         update_nodes_dynamic_config({
-            "resource_limits": {"overrides": {"cpu": 1}},
             "exec_node": {"job_controller": {"allocation": {"enable_multiple_jobs": True}}},
         })
+
         set_account_disk_space_limit("tmp", 10 * 1024 * 1024 * 1024, "ssd_nbd")
         self._configure_nbd_backend(backend)
         self._create_squashfs_layer()
@@ -5899,6 +5899,7 @@ class TestRWNbdDisk(TestNbdDiskBase):
         op = vanilla(spec={
             "max_failed_job_count": 1,
             "enable_multiple_jobs_in_allocation": True,
+            "resource_limits": {"user_slots": 1},
             "tasks": {"master": task},
         })
         assert op.get_job_count("completed") == 2
