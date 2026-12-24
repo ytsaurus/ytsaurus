@@ -10,13 +10,14 @@ import org.junit.jupiter.params.provider.MethodSource;
 import tech.ytsaurus.core.GUID;
 import tech.ytsaurus.flow.internal.resource.CompanionResourceInstanceReference;
 import tech.ytsaurus.flow.rpc.EResourceExecuteStatus;
+import tech.ytsaurus.flow.utils.YsonUtils;
 import tech.ytsaurus.ysontree.YTree;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class ResourceProtocolTest {
     private static final GUID A = GUID.valueOf("1-2-3-4");
@@ -37,7 +38,7 @@ class ResourceProtocolTest {
 
     static Stream<Arguments> decisions() {
         var initial = arg(A, 1, 2, "s", "d", List.of());
-        var known = new ResourceProtocol(new ResourceProtocol.Incarnation(A, 1, false), null);
+        var known = new ResourceProtocol(new ResourceProtocol.Incarnation(A, 1), 1L, null);
         var applied = known.applied(initial, initial.canonicalSpecs());
         var dependency = List.of(new CompanionResourceInstanceReference("dep", B, 1, "alias"));
         var changedRevision = new InitCommandArg(initial.spec(), initial.dynamicSpec(), A, 1, 2,
@@ -53,9 +54,11 @@ class ResourceProtocolTest {
                         ResourceProtocol.Reply.class, EResourceExecuteStatus.RES_STALE_RESOURCE_INCARNATION),
                 Arguments.of("conflicting incarnation id", applied, arg(B, 1, 2, "s", "d", List.of()), true,
                         ResourceProtocol.Reply.class, EResourceExecuteStatus.RES_STALE_RESOURCE_INCARNATION),
-                Arguments.of("retired id stays retired", applied.unload(A), arg(A, 2, 3, "s", "d", List.of()), false,
+                Arguments.of("retired generation stays retired", applied.unload(new ResourceProtocol.Incarnation(A, 1)),
+                        arg(A, 1, 3, "s", "d", List.of()), false,
                         ResourceProtocol.Reply.class, EResourceExecuteStatus.RES_STALE_RESOURCE_INCARNATION),
-                Arguments.of("tombstone allows successor", ResourceProtocol.EMPTY.unload(A),
+                Arguments.of("tombstone allows successor",
+                        ResourceProtocol.EMPTY.unload(new ResourceProtocol.Incarnation(A, 1)),
                         arg(B, 2, 0, "s", "d", List.of()), false,
                         ResourceProtocol.Create.class, EResourceExecuteStatus.RES_OK),
                 Arguments.of("static conflict", applied, arg(A, 1, 3, "s2", "d", List.of()), true,
@@ -99,14 +102,15 @@ class ResourceProtocolTest {
     @Test
     void unloadRetainsOnlyTheIncarnationFenceAndIsIdempotent() {
         var arg = arg(A, 1, 2, "s", "d", List.of());
-        var history = new ResourceProtocol(new ResourceProtocol.Incarnation(A, 1, false), null)
+        var history = new ResourceProtocol(new ResourceProtocol.Incarnation(A, 1), 1L, null)
                 .applied(arg, arg.canonicalSpecs());
-        assertSame(history, history.unload(B));
-        var retired = history.unload(A);
-        assertTrue(retired.incarnation().retired());
-        assertEquals(1, retired.incarnation().generation());
+        var target = new ResourceProtocol.Incarnation(A, 1);
+        assertSame(history, history.unload(new ResourceProtocol.Incarnation(B, 1)));
+        var retired = history.unload(target);
+        assertNull(retired.incarnation());
+        assertEquals(1L, retired.highestGeneration());
         assertNull(retired.applied());
-        assertSame(retired, retired.unload(A));
+        assertSame(retired, retired.unload(target));
     }
 
     @Test
@@ -125,7 +129,7 @@ class ResourceProtocolTest {
     @Test
     void rebuildingRetainsAppliedHistoryButANewerIncarnationStartsWithoutIt() {
         var initial = arg(A, 1, 2, "s", "d", List.of());
-        var history = new ResourceProtocol(new ResourceProtocol.Incarnation(A, 1, false), null)
+        var history = new ResourceProtocol(new ResourceProtocol.Incarnation(A, 1), 1L, null)
                 .applied(initial, initial.canonicalSpecs());
 
         var rebuild = assertInstanceOf(ResourceProtocol.Create.class,
@@ -135,27 +139,62 @@ class ResourceProtocolTest {
         var successor = arg(A, 2, 0, "new static spec", "new dynamic spec", List.of());
         var replacement = assertInstanceOf(ResourceProtocol.Create.class,
                 history.decideInit("r", successor, successor.canonicalSpecs(), true));
-        assertEquals(new ResourceProtocol.Incarnation(A, 2, false), replacement.history().incarnation());
+        assertEquals(new ResourceProtocol.Incarnation(A, 2), replacement.history().incarnation());
         assertNull(replacement.history().applied());
     }
 
     @Test
-    void unloadBeforeInitRemembersTheRetiredIdWithoutFencingOtherIds() {
-        var retired = ResourceProtocol.EMPTY.unload(A);
-        assertEquals(new ResourceProtocol.Incarnation(A, 0, true), retired.incarnation());
-        assertNull(retired.applied());
-        assertSame(retired, retired.unload(A));
-        assertSame(retired, retired.unload(B));
-
-        var lateInit = arg(A, 2, 0, "s", "d", List.of());
+    void unloadWithoutGenerationFencesZero() {
+        var wire = YsonUtils.protoFromYTree(YTree.mapBuilder().key("incarnation_id").value(A.toString()).buildMap());
+        var history = ResourceProtocol.EMPTY.unload(InitCommandArg.parseUnload(wire));
+        var first = arg(A, 0, 0, "s", "d", List.of());
         var rejected = assertInstanceOf(ResourceProtocol.Reply.class,
-                retired.decideInit("r", lateInit, lateInit.canonicalSpecs(), false));
+                history.decideInit("r", first, first.canonicalSpecs(), false));
         assertEquals(EResourceExecuteStatus.RES_STALE_RESOURCE_INCARNATION, rejected.outcome().status());
+        var next = arg(A, 1, 0, "s", "d", List.of());
+        assertInstanceOf(ResourceProtocol.Create.class, history.decideInit("r", next, next.canonicalSpecs(), false));
+    }
 
-        var successor = arg(B, 2, 0, "s", "d", List.of());
-        var accepted = assertInstanceOf(ResourceProtocol.Create.class,
-                retired.decideInit("r", successor, successor.canonicalSpecs(), false));
-        assertEquals(new ResourceProtocol.Incarnation(B, 2, false), accepted.history().incarnation());
+    @Test
+    void unloadOrdersGenerationsAsUnsignedIntegers() {
+        var wire = YsonUtils.protoFromYTree(YTree.mapBuilder()
+                .key("incarnation_id").value(A.toString())
+                .key("incarnation_generation").unsignedValue(Long.MIN_VALUE)
+                .buildMap());
+        var history = ResourceProtocol.EMPTY.unload(new ResourceProtocol.Incarnation(B, Long.MAX_VALUE))
+                .unload(InitCommandArg.parseUnload(wire));
+        for (var late : List.of(
+                arg(B, Long.MAX_VALUE, 0, "s", "d", List.of()),
+                arg(A, Long.MIN_VALUE, 0, "s", "d", List.of()))) {
+            var rejected = assertInstanceOf(ResourceProtocol.Reply.class,
+                    history.decideInit("r", late, late.canonicalSpecs(), false));
+            assertEquals(EResourceExecuteStatus.RES_STALE_RESOURCE_INCARNATION, rejected.outcome().status());
+        }
+        var next = arg(A, Long.MIN_VALUE + 1, 0, "s", "d", List.of());
+        assertInstanceOf(ResourceProtocol.Create.class, history.decideInit("r", next, next.canonicalSpecs(), false));
+    }
+
+    @Test
+    void unloadRejectsSignedNegativeGenerations() {
+        var wire = ResourceInitArgBuilder.buildUnload(A, -1);
+        assertThrows(IllegalArgumentException.class, () -> InitCommandArg.parseUnload(wire));
+    }
+
+    @Test
+    void earlyUnloadPreservesTheCurrentConfigurationAndFencesNewAdmissions() {
+        var initial = arg(A, 0, 0, "s", "d", List.of());
+        var history = new ResourceProtocol(new ResourceProtocol.Incarnation(A, 0), 0L, null)
+                .applied(initial, initial.canonicalSpecs());
+        var fenced = history.unload(new ResourceProtocol.Incarnation(B, 2));
+        assertSame(history.incarnation(), fenced.incarnation());
+        assertSame(history.applied(), fenced.applied());
+
+        var updated = arg(A, 0, 1, "s", "d2", List.of());
+        var applied = fenced.applied(updated, updated.canonicalSpecs());
+        var late = arg(B, 2, 0, "s", "d", List.of());
+        var rejected = assertInstanceOf(ResourceProtocol.Reply.class,
+                applied.decideInit("r", late, late.canonicalSpecs(), true));
+        assertEquals(EResourceExecuteStatus.RES_STALE_RESOURCE_INCARNATION, rejected.outcome().status());
     }
 
     private static InitCommandArg arg(

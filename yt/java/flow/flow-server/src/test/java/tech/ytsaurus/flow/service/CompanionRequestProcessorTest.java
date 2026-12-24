@@ -964,7 +964,8 @@ public class CompanionRequestProcessorTest {
                         var resource = (TestResource) ctx.getResource(RESOURCE_ALIAS);
                         // Retire the resource while this very batch is running.
                         processorRef.get().getResourceStore().execute(
-                                RESOURCE_ID, EResourceCommand.RC_UNLOAD_VALUE, unloadArg());
+                                RESOURCE_ID, EResourceCommand.RC_UNLOAD_VALUE,
+                                ResourceInitArgBuilder.buildUnload(INCARNATION, 1));
                         seenResource.set(resource);
                         unloadedDuringBatch.set(resource.unloaded);
                     })
@@ -1065,12 +1066,6 @@ public class CompanionRequestProcessorTest {
                     () -> processor.processBatch(resourceRequest(0))));
             assertSame(batchFailure, fatal.getSuppressed()[0]);
             assertTrue(store.shutdown());
-        }
-
-        private ByteString unloadArg() {
-            return YsonUtils.protoFromYTree(YTree.builder().beginMap()
-                    .key("incarnation_id").value(INCARNATION.toString())
-                    .endMap().build());
         }
 
         static class TestResource implements FlowResource {

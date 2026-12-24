@@ -719,8 +719,13 @@ TEST(TCompanionResourceModelTest, UnloadResourceCommandArgRoundTrip)
     TUnloadResourceCommandArg arg;
     arg.IncarnationId = TResourceInstanceId(TGuid::Create());
 
+    arg.IncarnationGeneration = 17;
     auto parsed = ConvertTo<TUnloadResourceCommandArg>(ConvertToYsonString(arg));
     EXPECT_EQ(arg.IncarnationId, parsed.IncarnationId);
+    EXPECT_EQ(arg.IncarnationGeneration, parsed.IncarnationGeneration);
+
+    auto initial = ConvertTo<TUnloadResourceCommandArg>(TYsonString(TStringBuf(R"({incarnation_id="1-2-3-4";})")));
+    EXPECT_EQ(0u, initial.IncarnationGeneration);
 }
 
 TEST(TCompanionResourceModelTest, ResourceReferenceThrowsOnUnrecognized)

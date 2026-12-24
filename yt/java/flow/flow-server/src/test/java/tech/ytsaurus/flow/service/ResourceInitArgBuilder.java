@@ -28,6 +28,13 @@ final class ResourceInitArgBuilder {
         this.incarnationId = incarnationId;
     }
 
+    static ByteString buildUnload(GUID incarnationId, long generation) {
+        return YsonUtils.protoFromYTree(YTree.mapBuilder()
+                .key("incarnation_id").value(incarnationId.toString())
+                .key("incarnation_generation").value(generation)
+                .buildMap());
+    }
+
     ResourceInitArgBuilder setIncarnationId(GUID incarnationId) {
         this.incarnationId = incarnationId;
         return this;

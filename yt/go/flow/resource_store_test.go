@@ -163,8 +163,12 @@ func initArg(t *testing.T, spec initSpec) []byte {
 }
 
 func unloadArg(t *testing.T, incarnationID string) []byte {
+	return unloadGenerationArg(t, incarnationID, 1)
+}
+
+func unloadGenerationArg(t *testing.T, incarnationID string, generation uint64) []byte {
 	t.Helper()
-	argument, err := yson.Marshal(map[string]any{"incarnation_id": incarnationID})
+	argument, err := yson.Marshal(map[string]any{"incarnation_id": incarnationID, "incarnation_generation": generation})
 	require.NoError(t, err)
 	return argument
 }
@@ -476,7 +480,7 @@ func TestResourceStoreUnloadBeforeSuccessorInit(t *testing.T) {
 	// UNLOAD is a fence even if the caller stopped waiting.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	require.Equal(t, resOK, f.store.execute(ctx, "r", commandUnload, unloadArg(t, incarnationB)).status)
+	require.Equal(t, resOK, f.store.execute(ctx, "r", commandUnload, unloadGenerationArg(t, incarnationB, 2)).status)
 	next := defaultInitSpec()
 	next.incarnationID = incarnationB
 	next.incarnationGeneration = 2
@@ -492,15 +496,44 @@ func TestResourceStoreUnloadBeforeSuccessorInit(t *testing.T) {
 	require.Equal(t, 1, f.instances[0].unloadCount)
 }
 
-func TestResourceStoreMismatchingUnloadDoesNotFenceFutureSuccessor(t *testing.T) {
+func TestResourceStoreUnloadOrdersGenerationsIndependentlyOfCurrentInstance(t *testing.T) {
 	f := newResourceFixture()
-	require.Equal(t, resOK, f.execute("r", commandUnload, unloadArg(t, incarnationA)).status)
+	defer f.store.shutdown()
+	init := func(id string, generation uint64) companion.EResourceExecuteStatus {
+		spec := defaultInitSpec()
+		spec.incarnationID = id
+		spec.incarnationGeneration = generation
+		return f.execute("r", commandInit, initArg(t, spec)).status
+	}
+	unload := func(id string, generation uint64) {
+		require.Equal(t, resOK, f.execute("r", commandUnload, unloadGenerationArg(t, id, generation)).status)
+	}
+	require.Equal(t, resOK, init(incarnationA, 0))
+	unload(incarnationB, 2)
+	unload(incarnationB, 0)
+	require.Equal(t, resOK, init(incarnationA, 0))
+	require.Same(t, f.instances[0], acquiredResource(t, f.store, storeReference(t, "r", incarnationA, 0)))
+	unload(incarnationA, 0)
+	require.Equal(t, 1, f.instances[0].unloadCount)
+	require.Equal(t, resStaleIncarnation, init(incarnationA, 1))
+	require.Equal(t, resStaleIncarnation, init(incarnationB, 2))
+	require.Equal(t, resOK, init(incarnationA, 3))
+	unload(incarnationA, 0)
+	require.Len(t, f.instances, 2)
+	require.Same(t, f.instances[1], acquiredResource(t, f.store, storeReference(t, "r", incarnationA, 0)))
+	unload(incarnationA, 3)
+	require.Equal(t, 1, f.instances[1].unloadCount)
+}
 
-	// The tombstone fences only its own incarnation.
-	next := defaultInitSpec()
-	next.incarnationID = incarnationB
-	next.incarnationGeneration = 2
-	require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, next)).status)
+func TestResourceStoreUnloadWithoutGenerationFencesZero(t *testing.T) {
+	f := newResourceFixture()
+	arg, err := yson.Marshal(map[string]any{"incarnation_id": incarnationA})
+	require.NoError(t, err)
+	require.Equal(t, resOK, f.execute("r", commandUnload, arg).status)
+	first := defaultInitSpec()
+	first.incarnationGeneration = 0
+	require.Equal(t, resStaleIncarnation, f.execute("r", commandInit, initArg(t, first)).status)
+	require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, defaultInitSpec())).status)
 }
 
 func TestResourceStoreUnloadBeforeInitCreatesTombstone(t *testing.T) {

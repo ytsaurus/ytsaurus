@@ -11,10 +11,12 @@ import tech.ytsaurus.flow.rpc.EResourceExecuteStatus;
 /**
  * Worker protocol history. Contains no live resource objects and performs no user-code calls.
  */
-record ResourceProtocol(@Nullable Incarnation incarnation, @Nullable AppliedConfiguration applied) {
-    static final ResourceProtocol EMPTY = new ResourceProtocol(null, null);
+record ResourceProtocol(
+        @Nullable Incarnation incarnation, @Nullable Long highestGeneration, @Nullable AppliedConfiguration applied
+) {
+    static final ResourceProtocol EMPTY = new ResourceProtocol(null, null, null);
 
-    record Incarnation(GUID id, long generation, boolean retired) {
+    record Incarnation(GUID id, long generation) {
     }
 
     record AppliedConfiguration(
@@ -42,64 +44,33 @@ record ResourceProtocol(@Nullable Incarnation incarnation, @Nullable AppliedConf
     InitDecision decideInit(
             String resourceId, InitCommandArg request, AppliedSpecs requestedSpecs, boolean resourceReady
     ) {
-        if (incarnation == null) {
-            return createNewIncarnation(request);
+        var requested = new Incarnation(request.incarnationId(), request.incarnationGeneration());
+        if (requested.equals(incarnation)) {
+            return decideConfiguration(resourceId, request, requestedSpecs, resourceReady);
         }
-
-        long requestedGeneration = request.incarnationGeneration();
-        long currentGeneration = incarnation.generation();
-
-        // An older generation must not replace the current incarnation.
-        if (requestedGeneration < currentGeneration) {
-            return staleIncarnation(resourceId, request, incarnation);
+        if (highestGeneration != null && Long.compareUnsigned(requested.generation(), highestGeneration) <= 0) {
+            return reply(EResourceExecuteStatus.RES_STALE_RESOURCE_INCARNATION,
+                    "Resource '%s' incarnation %s is stale".formatted(resourceId, requested.id()));
         }
-
-        boolean sameIncarnationId = request.incarnationId().equals(incarnation.id());
-
-        // Equal generations must name the same incarnation.
-        if (requestedGeneration == currentGeneration) {
-            if (!sameIncarnationId) {
-                return staleIncarnation(resourceId, request, incarnation);
-            }
-        }
-
-        // A retired id cannot be revived, even by a request with a larger generation.
-        if (sameIncarnationId) {
-            if (incarnation.retired()) {
-                return staleIncarnation(resourceId, request, incarnation);
-            }
-        }
-
-        if (requestedGeneration > currentGeneration) {
-            return createNewIncarnation(request);
-        }
-
-        // The request belongs to the current, non-retired incarnation.
-        return decideConfiguration(resourceId, request, requestedSpecs, resourceReady);
+        return new Create(new ResourceProtocol(requested, requested.generation(), null));
     }
 
     ResourceProtocol applied(InitCommandArg request, AppliedSpecs specs) {
         var configuration = new AppliedConfiguration(
                 request.configurationGeneration(), specs, List.copyOf(request.dependencies()));
-        return new ResourceProtocol(incarnation, configuration);
+        return new ResourceProtocol(incarnation, highestGeneration, configuration);
     }
 
-    ResourceProtocol unload(GUID incarnationId) {
-        if (incarnation == null) {
-            // Unload carries no generation; remember its id to reject a late init of that id.
-            var retiredIncarnation = new Incarnation(incarnationId, 0, true);
-            return new ResourceProtocol(retiredIncarnation, null);
+    ResourceProtocol unload(Incarnation target) {
+        if (target.equals(incarnation)) {
+            return new ResourceProtocol(null, highestGeneration, null);
         }
-        if (incarnation.retired()) {
-            return this;
+        // UNLOAD can overtake INIT. Fence new admissions without disturbing a different
+        // incarnation, including its in-flight hooks and applied configuration.
+        if (highestGeneration == null || Long.compareUnsigned(target.generation(), highestGeneration) > 0) {
+            return new ResourceProtocol(incarnation, target.generation(), applied);
         }
-        if (!incarnation.id().equals(incarnationId)) {
-            // A late unload of another incarnation must not retire the current one.
-            return this;
-        }
-
-        var retiredIncarnation = new Incarnation(incarnation.id(), incarnation.generation(), true);
-        return new ResourceProtocol(retiredIncarnation, null);
+        return this;
     }
 
     private InitDecision decideConfiguration(
@@ -166,18 +137,6 @@ record ResourceProtocol(@Nullable Incarnation incarnation, @Nullable AppliedConf
 
         // Only a newer configuration of a ready instance can be applied in place.
         return new Reconfigure();
-    }
-
-    private static Create createNewIncarnation(InitCommandArg request) {
-        var nextIncarnation = new Incarnation(request.incarnationId(), request.incarnationGeneration(), false);
-        var newHistory = new ResourceProtocol(nextIncarnation, null);
-        return new Create(newHistory);
-    }
-
-    private static Reply staleIncarnation(String resourceId, InitCommandArg request, Incarnation current) {
-        return reply(EResourceExecuteStatus.RES_STALE_RESOURCE_INCARNATION,
-                "Resource '%s' incarnation %s is stale; current incarnation is %s".formatted(
-                        resourceId, request.incarnationId(), current.id()));
     }
 
     private static Reply conflict(String resourceId, InitCommandArg request, String what) {
