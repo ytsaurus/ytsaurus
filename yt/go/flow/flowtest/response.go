@@ -75,7 +75,7 @@ func (r *Response) Timers() []flow.TimerRequest {
 }
 
 // InternalStateRaw returns the bytes an internal state holds for a key.
-func (r *Response) InternalStateRaw(name string, key flow.Payload) ([]byte, bool) {
+func (r *Response) InternalStateRaw(name string, key flow.Payload) (data []byte, ok bool) {
 	state, ok := r.internalHolder(name).Get(key)
 	if !ok || state.Reset {
 		return nil, false
@@ -130,7 +130,7 @@ func (r *Response) InternalStateWritten(name string) bool {
 }
 
 // ExternalState returns the row an external state the computation owns holds for a key.
-func (r *Response) ExternalState(name string, key flow.Payload) (flow.Payload, bool) {
+func (r *Response) ExternalState(name string, key flow.Payload) (row flow.Payload, ok bool) {
 	return externalState(r.externalHolder(name), key)
 }
 
@@ -169,7 +169,7 @@ func (r *Response) ExternalStateWritten(name string) bool {
 }
 
 // JoinedExternalState returns the row a joined external state holds for a key.
-func (r *Response) JoinedExternalState(name string, key flow.Payload) (flow.Payload, bool) {
+func (r *Response) JoinedExternalState(name string, key flow.Payload) (row flow.Payload, ok bool) {
 	return externalState(r.joinedHolder(name), key)
 }
 

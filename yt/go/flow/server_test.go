@@ -939,16 +939,16 @@ func TestServerStopUnloadsHostedResources(t *testing.T) {
 func startResourceTestServer(
 	t *testing.T,
 	computation *Computation,
-) (*Server, companion.CompanionServiceClient) {
+) (server *Server, client companion.CompanionServiceClient) {
 	t.Helper()
 
-	s := NewServer(Config{}, withoutCPUAccounting(), withoutMemoryAccounting())
-	require.NoError(t, s.Register(computation))
-	require.NoError(t, s.RegisterResource("TrackingResource", func() Resource { return &trackingResource{} }))
-	require.NoError(t, s.StartAsync())
-	t.Cleanup(s.Stop)
+	server = NewServer(Config{}, withoutCPUAccounting(), withoutMemoryAccounting())
+	require.NoError(t, server.Register(computation))
+	require.NoError(t, server.RegisterResource("TrackingResource", func() Resource { return &trackingResource{} }))
+	require.NoError(t, server.StartAsync())
+	t.Cleanup(server.Stop)
 
-	return s, dial(t, s.Port())
+	return server, dial(t, server.Port())
 }
 
 func resourceReadingComputation(observed chan Resource) *Computation {
@@ -978,15 +978,18 @@ func resourceProcessBatchRequest(t *testing.T, configurationGeneration uint64) *
 	return req
 }
 
-func startTestServer(t *testing.T, computations ...*Computation) (*Server, companion.CompanionServiceClient) {
+func startTestServer(
+	t *testing.T,
+	computations ...*Computation,
+) (server *Server, client companion.CompanionServiceClient) {
 	t.Helper()
 
-	s := NewServer(Config{}, withoutCPUAccounting(), withoutMemoryAccounting())
-	require.NoError(t, s.Register(computations...))
-	require.NoError(t, s.StartAsync())
-	t.Cleanup(s.Stop)
+	server = NewServer(Config{}, withoutCPUAccounting(), withoutMemoryAccounting())
+	require.NoError(t, server.Register(computations...))
+	require.NoError(t, server.StartAsync())
+	t.Cleanup(server.Stop)
 
-	return s, dial(t, s.Port())
+	return server, dial(t, server.Port())
 }
 
 func withoutCPUAccounting() ServerOption {

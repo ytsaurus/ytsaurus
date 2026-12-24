@@ -38,9 +38,7 @@ func externalStateRow(t *testing.T, count int64, label string) Payload {
 	return row
 }
 
-func collectStates[T any](seq iter.Seq2[Payload, T]) ([]Payload, []T) {
-	var keys []Payload
-	var values []T
+func collectStates[T any](seq iter.Seq2[Payload, T]) (keys []Payload, values []T) {
 	for key, value := range seq {
 		keys = append(keys, key)
 		values = append(values, value)

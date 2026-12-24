@@ -60,15 +60,15 @@ type memoryProfile struct {
 }
 
 type memoryProbe interface {
-	ReadRSS() (int64, error)
-	GCCycles() (uint64, error)
-	ReadHeapProfile() (memoryProfile, error)
+	ReadRSS() (rssBytes int64, err error)
+	GCCycles() (cycles uint64, err error)
+	ReadHeapProfile() (heap memoryProfile, err error)
 	ForceGC()
 }
 
 type runtimeMemoryProbe struct{}
 
-func (runtimeMemoryProbe) ReadRSS() (int64, error) {
+func (runtimeMemoryProbe) ReadRSS() (rssBytes int64, err error) {
 	data, err := os.ReadFile("/proc/self/statm")
 	if err != nil {
 		return 0, xerrors.Errorf("read /proc/self/statm: %w", err)
@@ -88,7 +88,7 @@ func (runtimeMemoryProbe) ReadRSS() (int64, error) {
 	return pages * pageSize, nil
 }
 
-func (runtimeMemoryProbe) GCCycles() (uint64, error) {
+func (runtimeMemoryProbe) GCCycles() (cycles uint64, err error) {
 	samples := []runtimemetrics.Sample{{Name: "/gc/cycles/total:gc-cycles"}}
 	runtimemetrics.Read(samples)
 	if samples[0].Value.Kind() != runtimemetrics.KindUint64 {
@@ -97,7 +97,7 @@ func (runtimeMemoryProbe) GCCycles() (uint64, error) {
 	return samples[0].Value.Uint64(), nil
 }
 
-func (runtimeMemoryProbe) ReadHeapProfile() (memoryProfile, error) {
+func (runtimeMemoryProbe) ReadHeapProfile() (heap memoryProfile, err error) {
 	profile := pprof.Lookup("heap")
 	if profile == nil {
 		return memoryProfile{}, xerrors.Errorf("flow: Go heap profile is unavailable")
@@ -307,12 +307,12 @@ func (t *memoryTracker) Usage(jobID guid.GUID) int64 {
 	return 0
 }
 
-func (t *memoryTracker) beginJob(jobID guid.GUID) (uint32, bool) {
+func (t *memoryTracker) beginJob(jobID guid.GUID) (slot uint32, hasSlot bool) {
 	t.mu.Lock()
 	job := t.ensureJobLocked(jobID)
 	job.inFlight++
-	slot := job.slot
-	hasSlot := job.hasSlot
+	slot = job.slot
+	hasSlot = job.hasSlot
 	reportExhaustion := !hasSlot && !t.slotsExhausted
 	if reportExhaustion {
 		t.slotsExhausted = true

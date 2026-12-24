@@ -121,8 +121,9 @@ func (h *StatesHolder[T]) Len() int {
 	return len(h.entries)
 }
 
-// Get returns the entry stored for key.
-func (h *StatesHolder[T]) Get(key Payload) (T, bool) {
+// Get returns the entry stored for key. After Clear, ok is still true and
+// the returned InternalState or ExternalState has Reset set.
+func (h *StatesHolder[T]) Get(key Payload) (value T, ok bool) {
 	var zero T
 	rowKey, err := encodeStateKey(key)
 	if err != nil {

@@ -91,21 +91,21 @@ func (s Schema) Len() int {
 }
 
 // FindColumn returns the id of the named column.
-func (s Schema) FindColumn(name string) (int, bool) {
-	id, ok := s.byName[name]
+func (s Schema) FindColumn(name string) (id int, ok bool) {
+	id, ok = s.byName[name]
 	return id, ok
 }
 
 // ColumnName returns the name of the column with the given id.
-func (s Schema) ColumnName(id int) (string, bool) {
+func (s Schema) ColumnName(id int) (name string, ok bool) {
 	if id < 0 || id >= len(s.table.Columns) {
 		return "", false
 	}
 	return s.table.Columns[id].Name, true
 }
 
-// ColumnType returns the wire type values of the column with the given id are written as.
-func (s Schema) ColumnType(id int) (wire.ValueType, bool) {
+// ColumnType returns the wire type of the column and whether the column has a supported type.
+func (s Schema) ColumnType(id int) (valueType wire.ValueType, ok bool) {
 	if id < 0 || id >= len(s.types) || !s.valid[id] {
 		return wire.TypeNull, false
 	}
@@ -179,13 +179,13 @@ func (p Payload) Schema() Schema {
 	return p.schema
 }
 
-// Value returns the named cell, copying byte data.
-func (p Payload) Value(column string) (wire.Value, bool) {
+// Value returns the named cell, copying byte data. An explicit null counts as a present cell.
+func (p Payload) Value(column string) (value wire.Value, ok bool) {
 	id, ok := p.schema.FindColumn(column)
 	if !ok {
 		return wire.Value{}, false
 	}
-	value, ok := p.valueByID(id)
+	value, ok = p.valueByID(id)
 	return cloneValue(value), ok
 }
 
@@ -241,7 +241,7 @@ func cloneValue(value wire.Value) wire.Value {
 	return cloned
 }
 
-// Has reports whether the named column carries a non-null value.
+// Has reports whether the named column carries a non-null value, including numeric zero.
 func (p Payload) Has(column string) bool {
 	v, ok := p.Value(column)
 	return ok && v.Type != wire.TypeNull

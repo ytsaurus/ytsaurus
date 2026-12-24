@@ -91,7 +91,7 @@ func (s JoinerKeySchema) Stripped() Schema {
 // It reports false for a key that is not laid out on the wire schema, which then stays
 // addressable exactly as it came: a joiner may share its name with a state the worker
 // keyed on something else.
-func (s JoinerKeySchema) strip(key Payload) (Payload, bool) {
+func (s JoinerKeySchema) strip(key Payload) (stripped Payload, ok bool) {
 	if len(key.row) != s.wire.Len() {
 		return Payload{}, false
 	}
@@ -199,7 +199,7 @@ func (j *Job) DynamicParameters() Parameters {
 }
 
 // inputStreams returns the input stream IDs and whether the static spec lists them.
-func (j *Job) inputStreams() ([]string, bool) {
+func (j *Job) inputStreams() (ids []string, specified bool) {
 	return j.inputStreamIDs, j.hasInputStreamIDs
 }
 
@@ -226,8 +226,8 @@ func (j *Job) CompanionResources() []CompanionResourceReference {
 
 // JoinerKeySchema returns the key layout a joiner declares via join_on/key_schema_override.
 // A joiner declaring none is addressed by the input's own key and reports false.
-func (j *Job) JoinerKeySchema(name string) (JoinerKeySchema, bool) {
-	keySchema, ok := j.joinerKeySchemas[name]
+func (j *Job) JoinerKeySchema(name string) (keySchema JoinerKeySchema, ok bool) {
+	keySchema, ok = j.joinerKeySchemas[name]
 	return keySchema, ok
 }
 

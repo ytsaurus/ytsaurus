@@ -225,12 +225,18 @@ func TestPayloadUnknownColumn(t *testing.T) {
 }
 
 func TestPayloadNullAndMissingCells(t *testing.T) {
-	full := finish(t, NewPayloadBuilder(testSchema()).Set("count", 1).Set("word", nil))
+	full := finish(t, NewPayloadBuilder(testSchema()).Set("count", 0).Set("word", nil))
+	short := NewPayload(wire.Row{wire.NewInt64(2, 0)}, testSchema())
 
-	short := NewPayload(wire.Row{wire.NewInt64(2, 1)}, testSchema())
+	cell, ok := full.Value("word")
+	require.True(t, ok)
+	require.Equal(t, wire.TypeNull, cell.Type)
+	_, ok = short.Value("word")
+	require.False(t, ok)
 
 	for name, p := range map[string]Payload{"explicit_null": full, "missing_cell": short} {
 		t.Run(name, func(t *testing.T) {
+			require.True(t, p.Has("count"))
 			require.False(t, p.Has("word"))
 			require.False(t, p.Has("ratio"))
 
@@ -238,7 +244,7 @@ func TestPayloadNullAndMissingCells(t *testing.T) {
 			require.ErrorIs(t, err, ErrNullValue)
 
 			require.Equal(t, []string{"count"}, p.Columns())
-			require.Equal(t, map[string]any{"count": int64(1)}, p.toMap())
+			require.Equal(t, map[string]any{"count": int64(0)}, p.toMap())
 		})
 	}
 }

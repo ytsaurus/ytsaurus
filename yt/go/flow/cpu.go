@@ -165,7 +165,7 @@ func (t *cpuTracker) consume(data []byte) error {
 	return nil
 }
 
-func cpuTimeByJob(profile *pprofprofile.Profile) (map[guid.GUID]int64, error) {
+func cpuTimeByJob(profile *pprofprofile.Profile) (cpuNanosByJob map[guid.GUID]int64, err error) {
 	cpuIndex := -1
 	for index, sampleType := range profile.SampleType {
 		if sampleType.Type == "cpu" && sampleType.Unit == "nanoseconds" {
@@ -177,7 +177,7 @@ func cpuTimeByJob(profile *pprofprofile.Profile) (map[guid.GUID]int64, error) {
 		return nil, xerrors.Errorf("flow: CPU profile has no cpu/nanoseconds sample type")
 	}
 
-	result := make(map[guid.GUID]int64)
+	cpuNanosByJob = make(map[guid.GUID]int64)
 	for _, sample := range profile.Sample {
 		if cpuIndex >= len(sample.Value) || sample.Value[cpuIndex] <= 0 {
 			continue
@@ -190,9 +190,9 @@ func cpuTimeByJob(profile *pprofprofile.Profile) (map[guid.GUID]int64, error) {
 		if err != nil {
 			continue
 		}
-		result[jobID] += sample.Value[cpuIndex]
+		cpuNanosByJob[jobID] += sample.Value[cpuIndex]
 	}
-	return result, nil
+	return cpuNanosByJob, nil
 }
 
 func withJobCPU(ctx context.Context, jobID guid.GUID, f func(context.Context)) {

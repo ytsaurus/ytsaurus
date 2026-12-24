@@ -97,7 +97,7 @@ func ParseArgs(argv []string) (Args, error) {
 
 // ResolveFlowBin returns the absolute path of flow_server: flowBin if not empty, else
 // $YT_FLOW_BIN.
-func ResolveFlowBin(flowBin string) (string, error) {
+func ResolveFlowBin(flowBin string) (absPath string, err error) {
 	if flowBin == "" {
 		flowBin = os.Getenv(FlowBinEnvVar)
 	}
@@ -105,11 +105,11 @@ func ResolveFlowBin(flowBin string) (string, error) {
 		return "", xerrors.Errorf("flow/runner: %w", ErrMissingFlowBin)
 	}
 
-	abs, err := filepath.Abs(flowBin)
+	absPath, err = filepath.Abs(flowBin)
 	if err != nil {
 		return "", xerrors.Errorf("flow/runner: resolve %q: %w", flowBin, err)
 	}
-	return abs, nil
+	return absPath, nil
 }
 
 // Launch enriches the config and replaces the process with flow_server.
@@ -153,7 +153,11 @@ func Launch(args Args, streamSchemas map[string]schema.Schema) error {
 // Enrich configures vanilla workers to run companionPath. A companion resource that declares its
 // entrypoint keeps it, and when every one does, companionPath is not shipped: the job environment,
 // e.g. the docker image, provides the companion.
-func Enrich(pipelineConfig []byte, companionPath string, streamSchemas map[string]schema.Schema) ([]byte, error) {
+func Enrich(
+	pipelineConfig []byte,
+	companionPath string,
+	streamSchemas map[string]schema.Schema,
+) (extendedConfig []byte, err error) {
 	var config any
 	if err := yson.Unmarshal(pipelineConfig, &config); err != nil {
 		return nil, xerrors.Errorf("flow/runner: parse pipeline config: %w", err)
@@ -180,11 +184,11 @@ func Enrich(pipelineConfig []byte, companionPath string, streamSchemas map[strin
 		ensureCompanionPortCount(vanilla)
 	}
 
-	extended, err := yson.MarshalFormat(config, yson.FormatPretty)
+	extendedConfig, err = yson.MarshalFormat(config, yson.FormatPretty)
 	if err != nil {
 		return nil, xerrors.Errorf("flow/runner: serialize pipeline config: %w", err)
 	}
-	return extended, nil
+	return extendedConfig, nil
 }
 
 func patchStreamSchemas(spec map[string]any, schemas map[string]schema.Schema) error {
@@ -371,13 +375,13 @@ func asMap(node any) (map[string]any, bool) {
 }
 
 // The config must outlive exec, so it stays in an owner-only temporary directory.
-func writeExtendedConfig(extended []byte) (string, error) {
+func writeExtendedConfig(extended []byte) (path string, err error) {
 	dir, err := os.MkdirTemp("", "flow_runner_")
 	if err != nil {
 		return "", xerrors.Errorf("flow/runner: create temporary directory: %w", err)
 	}
 
-	path := filepath.Join(dir, "extended-pipeline.yson")
+	path = filepath.Join(dir, "extended-pipeline.yson")
 	if err := os.WriteFile(path, extended, 0o600); err != nil {
 		return "", xerrors.Errorf("flow/runner: write extended pipeline config: %w", err)
 	}

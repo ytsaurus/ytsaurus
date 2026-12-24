@@ -75,17 +75,17 @@ func putJobFromProto(req *companion.TReqPutJob) (*Job, error) {
 	return jobFromProto(misc.NewGUIDFromProto(req.GetJobId()), req.GetComputationId(), req.GetJobInfo())
 }
 
-func processBatchFromProto(req *companion.TReqProcessBatch, job *Job) (*RequestRuntime, Batch, error) {
-	runtime, batch, err := readProcessBatch(req, job)
+func processBatchFromProto(req *companion.TReqProcessBatch, job *Job) (rt *RequestRuntime, batch Batch, err error) {
+	rt, batch, err = readProcessBatch(req, job)
 	if err != nil {
 		return nil, Batch{}, xerrors.Errorf("flow: request %v of job %v: %w",
 			misc.NewGUIDFromProto(req.GetRequestId()), misc.NewGUIDFromProto(req.GetJobId()), err)
 	}
-	return runtime, batch, nil
+	return rt, batch, nil
 }
 
-func readProcessBatch(req *companion.TReqProcessBatch, job *Job) (*RequestRuntime, Batch, error) {
-	runtime := NewRequestRuntime(job)
+func readProcessBatch(req *companion.TReqProcessBatch, job *Job) (rt *RequestRuntime, batch Batch, err error) {
+	rt = NewRequestRuntime(job)
 
 	// Source input streams are request-scoped.
 	if len(req.GetStreams()) > 0 {
@@ -93,18 +93,18 @@ func readProcessBatch(req *companion.TReqProcessBatch, job *Job) (*RequestRuntim
 		if err != nil {
 			return nil, Batch{}, err
 		}
-		runtime.SetStreamSpecs(streams)
+		rt.SetStreamSpecs(streams)
 	}
 
 	for _, watermark := range req.GetWatermarks() {
-		runtime.SetWatermark(watermark.GetStreamId(), watermark.GetWatermark())
-		runtime.SetSystemWatermark(watermark.GetStreamId(), watermark.GetSystemWatermark())
+		rt.SetWatermark(watermark.GetStreamId(), watermark.GetWatermark())
+		rt.SetSystemWatermark(watermark.GetStreamId(), watermark.GetSystemWatermark())
 	}
 
 	keySchema := job.GroupBySchema()
-	streams := runtime.StreamSpecs()
+	streams := rt.StreamSpecs()
 
-	batch := Batch{
+	batch = Batch{
 		Messages: make([]ExtendedMessage, 0, len(req.GetMessages())),
 		Timers:   make([]Timer, 0, len(req.GetTimers())),
 		Visits:   make([]Visit, 0, len(req.GetVisits())),
@@ -134,11 +134,11 @@ func readProcessBatch(req *companion.TReqProcessBatch, job *Job) (*RequestRuntim
 		batch.Visits = append(batch.Visits, visit)
 	}
 
-	if err := loadStates(runtime, req, keySchema); err != nil {
+	if err := loadStates(rt, req, keySchema); err != nil {
 		return nil, Batch{}, err
 	}
 
-	return runtime, batch, nil
+	return rt, batch, nil
 }
 
 // ResponseDataToProto renders computation output for the worker.
