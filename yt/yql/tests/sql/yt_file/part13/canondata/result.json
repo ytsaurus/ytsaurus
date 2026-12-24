@@ -201,9 +201,9 @@
     ],
     "test.TestYtFile_aggregate-group_by_session_aliases-.test[Debug]": [
         {
-            "checksum": "e01a0cc82704833751a5637b2a91174a",
-            "size": 4218,
-            "uri": "https://{canondata_backend}/1925842/dbb4e92d52e48087346119cc6f8df7a97c45fe39/resource.tar.gz#test.test_aggregate-group_by_session_aliases--Debug_/opt.yql"
+            "checksum": "68551a85b9606b024ad640b3eaa01496",
+            "size": 3974,
+            "uri": "https://{canondata_backend}/1937027/70b30b4f9da663412038fa56c79fd0be4dd659f2/resource.tar.gz#test.TestYtFile_aggregate-group_by_session_aliases-.test_Debug_/opt.yql"
         }
     ],
     "test.TestYtFile_aggregate-group_by_session_aliases-.test[Plan]": [
