@@ -26,15 +26,16 @@ from yt_dashboard_generator.sensor import Sensor, MultiSensor, Text
 from yt_dashboard_generator.taggable import NotEquals, SystemFields
 from yt_dashboard_generator.specific_tags.tags import TemplateTag
 
-from yt_dashboard_generator.backends.grafana import GrafanaTextboxDashboardParameter
-from yt_dashboard_generator.backends.monitoring import MonitoringLabelDashboardParameter, MonitoringExpr
+from yt_dashboard_generator.backends.grafana import GrafanaTag, GrafanaTextboxDashboardParameter, PrometheusDiscoverValues
+from yt_dashboard_generator.backends.monitoring import MonitoringTag, MonitoringLabelDashboardParameter, MonitoringExpr
 
 from functools import partial
 
 
 def _build_sensor(name, sensor, hidden=False):
     return DatNodeAll(sensor)               \
-        .value("host", TemplateTag("host")) \
+        .value(MonitoringTag("host"), TemplateTag("host")) \
+        .value(GrafanaTag("pod"), TemplateTag("pod")) \
         .name(name)
 
 
@@ -611,9 +612,13 @@ def build_data_nodes_common(backend="monitoring"):
     )
 
     d.add_parameter(
-        "host",
-        "Host",
-        GrafanaTextboxDashboardParameter(DATA_NODES_COMMON_DASHBOARD_DEFAULT_HOST),
+        "pod",
+        "Pod",
+        GrafanaTextboxDashboardParameter(
+            ".*",
+            default_for_ui=".*",
+            discover_values=PrometheusDiscoverValues("pod", '{cluster=~"$cluster", service=~"yt-data-node.*"}'),
+        ),
         backends=["grafana"],
     )
 
