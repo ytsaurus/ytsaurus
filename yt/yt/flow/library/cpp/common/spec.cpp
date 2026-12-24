@@ -356,7 +356,7 @@ void TDynamicKeyVisitorStreamSpec::Register(TRegistrar registrar)
         .Default(TDuration::Minutes(1));
     registrar.Parameter("catchup_speedup_multiplier", &TThis::CatchupSpeedupMultiplier)
         .GreaterThan(1.0)
-        .Default(1.2);
+        .Default(1.5);
     registrar.Parameter("finite", &TThis::Finite)
         .Default(true);
     registrar.Parameter("full_final_pass", &TThis::FullFinalPass)
