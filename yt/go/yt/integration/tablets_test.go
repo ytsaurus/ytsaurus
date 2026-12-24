@@ -21,6 +21,7 @@ import (
 	"go.ytsaurus.tech/yt/go/migrate"
 	"go.ytsaurus.tech/yt/go/schema"
 	"go.ytsaurus.tech/yt/go/ypath"
+	"go.ytsaurus.tech/yt/go/yson"
 	"go.ytsaurus.tech/yt/go/yt"
 	"go.ytsaurus.tech/yt/go/yt/ythttp"
 	"go.ytsaurus.tech/yt/go/yt/ytrpc"
@@ -198,10 +199,10 @@ func (s *Suite) TestTabletTxDuration(ctx context.Context, t *testing.T, yc yt.Cl
 		&testRow{"foo", "1"},
 	}
 
-	tx, err := yc.BeginTabletTx(ctx, nil)
+	tx, err := yc.BeginTabletTx(ctx, &yt.StartTabletTxOptions{Timeout: ptr.T(yson.Duration(10 * time.Second))})
 	require.NoError(t, err)
 
-	time.Sleep(time.Second * 20)
+	time.Sleep(time.Second * 15)
 
 	require.NoError(t, tx.InsertRows(ctx, testTable, rows, nil))
 	require.NoError(t, tx.Commit())

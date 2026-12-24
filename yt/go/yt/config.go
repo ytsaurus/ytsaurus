@@ -205,7 +205,7 @@ type Config struct {
 	//
 	// YT transaction is aborted by server after not receiving pings from client for TxTimeout seconds.
 	//
-	// TxTimeout of zero means default timeout of 15 seconds.
+	// TxTimeout of zero means default timeout of 30 seconds.
 	TxTimeout time.Duration
 
 	// TxPingPeriod specifies period of pings for YT transactions.
@@ -493,7 +493,7 @@ type ClusterURL struct {
 
 const (
 	DefaultLightRequestTimeout = 5 * time.Minute
-	DefaultTxTimeout           = 15 * time.Second
+	DefaultTxTimeout           = 30 * time.Second
 	DefaultTxPingPeriod        = 3 * time.Second
 )
 
