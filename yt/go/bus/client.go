@@ -55,7 +55,9 @@ type clientReq struct {
 	reqHeader *rpc.TRequestHeader
 	rspHeader *rpc.TResponseHeader
 
+	// The caller reuses request and reply once Send returns, so only Send may access them.
 	request, reply proto.Message
+	reqMsg, rspMsg [][]byte
 
 	reqAttachments [][]byte
 	rspAttachments [][]byte
@@ -63,6 +65,7 @@ type clientReq struct {
 
 	acknowledgementTimeout *time.Duration
 	acked                  atomic.Bool
+	finished               atomic.Bool
 
 	done chan error
 }
@@ -237,6 +240,11 @@ func (c *ClientConn) runSender() {
 		select {
 		case req := <-c.cancelQueue:
 			c.l.Lock()
+			// The id may already belong to a retry of the request.
+			if c.reqs[req.id] != req {
+				c.l.Unlock()
+				continue
+			}
 			delete(c.reqs, req.id)
 			c.l.Unlock()
 
@@ -279,9 +287,7 @@ func (c *ClientConn) runSender() {
 			}
 
 		case req := <-c.sendQueue:
-			msg, err := c.buildMsg(req, msgRequest)
-			if err != nil {
-				req.done <- err
+			if req.finished.Load() {
 				continue
 			}
 
@@ -303,7 +309,7 @@ func (c *ClientConn) runSender() {
 				log.String("id", packetID.String()),
 				log.String("request_id", misc.NewGUIDFromProto(req.reqHeader.RequestId).String()))
 
-			if err := c.bus.Send(packetID, msg, opts); err != nil {
+			if err := c.bus.Send(packetID, req.reqMsg, opts); err != nil {
 				c.fail(err)
 				return
 			}
@@ -480,14 +486,14 @@ func (c *ClientConn) handleMsg(msg [][]byte) error {
 	}
 
 	req.rspHeader = &rsp
-	if replyErr := misc.NewErrorFromProto(req.rspHeader.Error); replyErr != nil {
-		req.done <- replyErr
-		return nil
-	}
+	req.rspMsg = msg
+	req.done <- misc.NewErrorFromProto(req.rspHeader.Error)
+	return nil
+}
 
-	if len(msg) < 2 {
-		req.done <- fmt.Errorf("bus: reply body is missing")
-		return nil
+func (c *ClientConn) parseReply(req *clientReq) error {
+	if len(req.rspMsg) < 2 {
+		return fmt.Errorf("bus: reply body is missing")
 	}
 
 	codecID := compression.CodecIDNone
@@ -496,27 +502,23 @@ func (c *ClientConn) handleMsg(msg [][]byte) error {
 	}
 
 	codec := compression.NewCodec(codecID)
-	reply, err := codec.Decompress(msg[1])
+	reply, err := codec.Decompress(req.rspMsg[1])
 	if err != nil {
-		req.done <- err
-		return nil
+		return err
 	}
 
 	if err := proto.Unmarshal(reply, req.reply); err != nil {
-		req.done <- err
-		return nil
+		return err
 	}
 
-	for _, a := range msg[2:] {
+	for _, a := range req.rspMsg[2:] {
 		decompressed, err := codec.Decompress(a)
 		if err != nil {
-			req.done <- err
-			return nil
+			return err
 		}
 		req.rspAttachments = append(req.rspAttachments, decompressed)
 	}
 
-	req.done <- nil
 	return nil
 }
 
@@ -624,6 +626,11 @@ func (c *ClientConn) Send(
 		}
 	}
 
+	var err error
+	if req.reqMsg, err = c.buildMsg(req, msgRequest); err != nil {
+		return err
+	}
+
 	select {
 	case c.sendQueue <- req:
 
@@ -659,6 +666,9 @@ loop:
 		return c.err
 
 	case err := <-req.done:
+		if err == nil {
+			err = c.parseReply(req)
+		}
 		if err != nil {
 			c.enrichClientRequestErrorWithFeatureName(err)
 			return err
@@ -703,6 +713,8 @@ loop:
 }
 
 func (c *ClientConn) finishReq(req *clientReq) {
+	req.finished.Store(true)
+
 	select {
 	case c.cancelQueue <- req:
 	default:
