@@ -355,6 +355,7 @@ func NewDisconnectingRPCConnDialer(disconnect chan struct{}) rpcclient.Dialer {
 
 func TestTxAbortedDuringNetworkPartition(t *testing.T) {
 	env := yttest.New(t)
+	lowTimeout := yson.Duration(5 * time.Second)
 
 	for _, tc := range []struct {
 		name    string
@@ -370,7 +371,7 @@ func TestTxAbortedDuringNetworkPartition(t *testing.T) {
 				}
 				ctx := httpclient.WithRoundTripper(env.Ctx, drt)
 
-				tx, err := yc.BeginTx(ctx, nil)
+				tx, err := yc.BeginTx(ctx, &yt.StartTxOptions{Timeout: &lowTimeout})
 				require.NoError(t, err)
 
 				return tx, drt.disconnect
@@ -385,7 +386,7 @@ func TestTxAbortedDuringNetworkPartition(t *testing.T) {
 				dialer := NewDisconnectingRPCConnDialer(disconnect)
 				ctx := rpcclient.WithDialer(env.Ctx, dialer)
 
-				tx, err := yc.BeginTx(ctx, nil)
+				tx, err := yc.BeginTx(ctx, &yt.StartTxOptions{Timeout: &lowTimeout})
 				require.NoError(t, err)
 
 				return tx, disconnect
