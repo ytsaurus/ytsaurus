@@ -1969,10 +1969,7 @@ public:
                 THROW_ERROR std::move(error).Error;
             });
 
-        auto enableRecursiveNodeRemovalLocking = GetDynamicConfig()->EnableRecursiveNodeRemovalLocking;
-        if ((!transaction || !recursive || !enableRecursiveNodeRemovalLocking) &&
-            IsLockRedundant(trunkNode, transaction, request))
-        {
+        if ((!transaction || !recursive) && IsLockRedundant(trunkNode, transaction, request)) {
             return GetVersionedNode(trunkNode, transaction);
         }
 
