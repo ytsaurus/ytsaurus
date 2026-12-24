@@ -236,7 +236,10 @@ func TestHarnessReportsClearedInternalState(t *testing.T) {
 		InternalStates: []string{"words"},
 	})
 	key := h.Key(Row{"word": "hello"})
+	other := h.Key(Row{"word": "world"})
 	h.PutInternalStateYSON("words", key, counterState{Count: 1})
+	h.PutInternalStateYSON("words", other, counterState{Count: 2})
+	h.PutInternalStateYSON("words", other, counterState{Count: 7})
 
 	r := h.Process(h.Timer(key, 100))
 
@@ -244,10 +247,16 @@ func TestHarnessReportsClearedInternalState(t *testing.T) {
 	require.False(t, ok)
 	require.True(t, r.InternalStateReset("words", key))
 
-	next := h.Process(h.KeyedMessage("words", key, Row{"word": "hello"}))
-	var state counterState
-	require.True(t, next.InternalStateYSON("words", key, &state))
-	require.Equal(t, int64(1), state.Count)
+	hello := h.KeyedMessage("words", key, Row{"word": "hello"})
+	world := h.KeyedMessage("words", other, Row{"word": "world"})
+	require.Equal(t, []Row{
+		{"word": "hello", "count": int64(1)},
+		{"word": "world", "count": int64(8)},
+	}, h.Process(hello, world).Rows())
+	require.Equal(t, []Row{
+		{"word": "world", "count": int64(9)},
+		{"word": "hello", "count": int64(2)},
+	}, h.Process(world, hello).Rows())
 }
 
 type timerRecorder struct {

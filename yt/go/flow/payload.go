@@ -271,26 +271,6 @@ func (p Payload) Columns() []string {
 	return names
 }
 
-func (p Payload) toMap() map[string]any {
-	result := make(map[string]any)
-	for i := range p.row {
-		v := p.row[i]
-		if v.Type == wire.TypeNull {
-			continue
-		}
-		name, ok := p.schema.ColumnName(int(v.ID))
-		if !ok {
-			continue
-		}
-		value, err := goValue(v)
-		if err != nil {
-			continue
-		}
-		result[name] = value
-	}
-	return result
-}
-
 // Project re-lays the payload out on target, taking the cell of every target column by
 // name. A target column the payload has no cell for is an error.
 func (p Payload) Project(target Schema) (Payload, error) {
@@ -405,13 +385,9 @@ func (p Payload) ConvertTo(dst any) error {
 
 // Any deserializes an any- or composite-typed column into dst.
 func (p Payload) Any(column string, dst any) error {
-	id, ok := p.schema.FindColumn(column)
-	if !ok {
-		return xerrors.Errorf("flow: %w: %q", ErrColumnNotFound, column)
-	}
-	v, ok := p.valueByID(id)
-	if !ok || v.Type == wire.TypeNull {
-		return xerrors.Errorf("flow: %w: column %q", ErrNullValue, column)
+	v, err := p.requiredValue(column)
+	if err != nil {
+		return err
 	}
 	if v.Type != wire.TypeAny && v.Type != wire.TypeComposite {
 		return xerrors.Errorf("flow: %w: column %q holds %v, want any", ErrTypeMismatch, column, v.Type)
@@ -419,7 +395,7 @@ func (p Payload) Any(column string, dst any) error {
 	return yson.Unmarshal(v.Bytes(), dst)
 }
 
-func (p Payload) typedValue(column string, want wire.ValueType) (wire.Value, error) {
+func (p Payload) requiredValue(column string) (wire.Value, error) {
 	id, ok := p.schema.FindColumn(column)
 	if !ok {
 		return wire.Value{}, xerrors.Errorf("flow: %w: %q", ErrColumnNotFound, column)
@@ -427,6 +403,14 @@ func (p Payload) typedValue(column string, want wire.ValueType) (wire.Value, err
 	v, ok := p.valueByID(id)
 	if !ok || v.Type == wire.TypeNull {
 		return wire.Value{}, xerrors.Errorf("flow: %w: column %q", ErrNullValue, column)
+	}
+	return v, nil
+}
+
+func (p Payload) typedValue(column string, want wire.ValueType) (wire.Value, error) {
+	v, err := p.requiredValue(column)
+	if err != nil {
+		return wire.Value{}, err
 	}
 	if v.Type != want {
 		return wire.Value{}, xerrors.Errorf("flow: %w: column %q holds %v, want %v", ErrTypeMismatch, column, v.Type, want)

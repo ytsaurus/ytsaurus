@@ -521,7 +521,7 @@ func (s *YSONState[T]) Clear() {
 	s.value = zero
 }
 
-// ReadOnly returns a view of the same value that is never written back.
+// ReadOnly returns a view of the same value without marking it for writeback.
 func (s *YSONState[T]) ReadOnly() ReadOnlyYSONState[T] {
 	return ReadOnlyYSONState[T]{state: s}
 }
@@ -540,7 +540,8 @@ func (s *YSONState[T]) flush() error {
 	return setTrackedState(s.raw, s.initial, data)
 }
 
-// ReadOnlyYSONState reads a YSON internal state without writing it back.
+// ReadOnlyYSONState shares its value with the mutable state. Do not modify the
+// returned value: changes can be written back if the mutable state is also used.
 type ReadOnlyYSONState[T any] struct {
 	state *YSONState[T]
 }
@@ -642,7 +643,7 @@ func (s *ProtoState[T, PT]) Clear() {
 	s.value = nil
 }
 
-// ReadOnly returns a view of the same message that is never written back.
+// ReadOnly returns a view of the same message without marking it for writeback.
 func (s *ProtoState[T, PT]) ReadOnly() ReadOnlyProtoState[T, PT] {
 	return ReadOnlyProtoState[T, PT]{state: s}
 }
@@ -671,7 +672,8 @@ func (s *ProtoState[T, PT]) flush() error {
 	return setTrackedState(s.raw, s.initial, data)
 }
 
-// ReadOnlyProtoState reads a protobuf internal state without writing it back.
+// ReadOnlyProtoState shares its message with the mutable state. Do not modify the
+// returned message: changes can be written back if the mutable state is also used.
 type ReadOnlyProtoState[T any, PT ProtoStateValue[T]] struct {
 	state *ProtoState[T, PT]
 }

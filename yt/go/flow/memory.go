@@ -100,7 +100,7 @@ func (runtimeMemoryProbe) GCCycles() (cycles uint64, err error) {
 func (runtimeMemoryProbe) ReadHeapProfile() (heap memoryProfile, err error) {
 	profile := pprof.Lookup("heap")
 	if profile == nil {
-		return memoryProfile{}, xerrors.Errorf("flow: Go heap profile is unavailable")
+		return memoryProfile{}, xerrors.New("flow: Go heap profile is unavailable")
 	}
 	var encoded bytes.Buffer
 	if err := profile.WriteTo(&encoded, 0); err != nil {
@@ -126,7 +126,7 @@ func memoryProfileFromPprof(profile *pprofprofile.Profile) (memoryProfile, error
 		}
 	}
 	if inUseIndex == -1 {
-		return memoryProfile{}, xerrors.Errorf("flow: heap profile has no inuse_space/bytes sample type")
+		return memoryProfile{}, xerrors.New("flow: heap profile has no inuse_space/bytes sample type")
 	}
 
 	result := memoryProfile{inUseBySlot: make(map[uint32]int64)}
@@ -150,19 +150,6 @@ func memorySlotFromProfileSample(sample *pprofprofile.Sample) (uint32, bool) {
 				if line.Function != nil {
 					yield(line.Function.Name)
 				}
-			}
-		}
-	})
-}
-
-func memorySlotFromStack(stack []uintptr) (uint32, bool) {
-	return memorySlotFromFunctionNames(func(yield func(string)) {
-		frames := runtime.CallersFrames(stack)
-		for {
-			frame, more := frames.Next()
-			yield(frame.Function)
-			if !more {
-				return
 			}
 		}
 	})

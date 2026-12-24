@@ -174,7 +174,7 @@ func cpuTimeByJob(profile *pprofprofile.Profile) (cpuNanosByJob map[guid.GUID]in
 		}
 	}
 	if cpuIndex == -1 {
-		return nil, xerrors.Errorf("flow: CPU profile has no cpu/nanoseconds sample type")
+		return nil, xerrors.New("flow: CPU profile has no cpu/nanoseconds sample type")
 	}
 
 	cpuNanosByJob = make(map[guid.GUID]int64)
