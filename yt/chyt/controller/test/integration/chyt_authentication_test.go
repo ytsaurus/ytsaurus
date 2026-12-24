@@ -2,7 +2,9 @@ package integration
 
 import (
 	"context"
+	"errors"
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -11,6 +13,7 @@ import (
 	"go.ytsaurus.tech/yt/chyt/controller/internal/chyt"
 	"go.ytsaurus.tech/yt/chyt/controller/internal/strawberry"
 	"go.ytsaurus.tech/yt/chyt/controller/test/helpers"
+	"go.ytsaurus.tech/yt/go/guid"
 	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yson"
 	"go.ytsaurus.tech/yt/go/yt"
@@ -33,6 +36,19 @@ func (c *chytIdleOperationClient) StartOperation(ctx context.Context, typ yt.Ope
 	id, err := c.Client.StartOperation(ctx, typ, c.spec, opts)
 	c.operationID = id
 	return id, err
+}
+
+type chytCredentialReadFailureClient struct {
+	yt.Client
+	path ypath.YPath
+	err  error
+}
+
+func (c *chytCredentialReadFailureClient) NodeExists(ctx context.Context, path ypath.YPath, opts *yt.NodeExistsOptions) (bool, error) {
+	if path == c.path {
+		return false, c.err
+	}
+	return c.Client.NodeExists(ctx, path, opts)
 }
 
 func TestCHYTClusterSecretPublication(t *testing.T) {
@@ -58,6 +74,58 @@ func TestCHYTClusterSecretPublication(t *testing.T) {
 		Attributes: map[string]any{"value": map[string]any{"CHYT_CLUSTER_SECRET": "user-supplied"}},
 	})
 	require.NoError(t, err)
+	// Broad rights on the clique must not expose or allow replacing service keys.
+	manager := "manager-" + alias
+	_, err = env.YT.CreateObject(env.Ctx, yt.NodeUser, &yt.CreateObjectOptions{
+		Attributes: map[string]any{"name": manager},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = env.YT.RemoveNode(context.Background(), ypath.Path("//sys/users").Child(manager), &yt.RemoveNodeOptions{Force: true})
+	})
+	require.NoError(t, env.YT.SetNode(env.Ctx, root.Attr("acl"), []yt.ACE{{
+		Action: yt.ActionAllow, Subjects: []string{manager},
+		Permissions: []yt.Permission{yt.PermissionRead, yt.PermissionWrite, yt.PermissionRemove, yt.PermissionAdminister},
+	}}, nil))
+	managerClient, err := ythttp.NewTestClient(t, &yt.Config{ImpersonationUser: manager})
+	require.NoError(t, err)
+	t.Cleanup(managerClient.Stop)
+	// The family root is controller-managed, even though managers may change
+	// individual clique nodes. Its binding metadata must not be writable by them.
+	require.NoError(t, env.YT.SetNode(env.Ctx, env.StrawberryRoot.Attr("inherit_acl"), false, nil))
+	require.NoError(t, env.YT.SetNode(env.Ctx, env.StrawberryRoot.Attr("acl"), []yt.ACE{{
+		Action: yt.ActionAllow, Subjects: []string{"users"}, Permissions: []yt.Permission{yt.PermissionRead},
+	}}, nil))
+	require.Error(t, managerClient.SetNode(env.Ctx, env.StrawberryRoot.Attr("chyt_cluster_secret_roots"), map[string]any{}, nil))
+
+	// Even service-owned, apparently well-formed nodes are not proof that the
+	// controller initialized this subtree: users may have had write access.
+	unsafeACL := []yt.ACE{{Action: yt.ActionAllow, Subjects: []string{manager, "root"},
+		Permissions: []yt.Permission{yt.PermissionRead, yt.PermissionWrite, yt.PermissionRemove, yt.PermissionAdminister}}}
+	privateRoot := root.Child("cluster_secrets")
+	var oldRootID yt.NodeID
+	for _, path := range []ypath.Path{privateRoot, privateRoot.Child("pending"), privateRoot.Child("operations")} {
+		id, err := env.YT.CreateNode(env.Ctx, path, yt.NodeMap, &yt.CreateNodeOptions{
+			Attributes: map[string]any{"inherit_acl": false, "acl": unsafeACL},
+		})
+		require.NoError(t, err)
+		if path == privateRoot {
+			oldRootID = id
+		}
+	}
+	var cliqueID yt.NodeID
+	require.NoError(t, env.YT.GetNode(env.Ctx, root.Attr("id"), &cliqueID, nil))
+	forged := strings.Repeat("a", 64)
+	_, err = managerClient.CreateNode(env.Ctx, privateRoot.JoinChild("pending", cliqueID.String()+"-1"), yt.NodeDocument, &yt.CreateNodeOptions{
+		Attributes: map[string]any{"value": forged, "inherit_acl": false, "acl": unsafeACL},
+	})
+	require.NoError(t, err)
+	forgedOperationPath := privateRoot.JoinChild("operations", guid.New().String())
+	_, err = managerClient.CreateNode(env.Ctx, forgedOperationPath, yt.NodeDocument, &yt.CreateNodeOptions{
+		Attributes: map[string]any{"value": forged, "inherit_acl": false, "acl": unsafeACL},
+	})
+	require.NoError(t, err)
+
 	rawConfig, err := yson.Marshal(chyt.Config{LocalBinariesDir: ptr.String(t.TempDir())})
 	require.NoError(t, err)
 	controller := chyt.NewController(env.L.Logger(), env.YT, env.StrawberryRoot, "testing", rawConfig)
@@ -81,6 +149,13 @@ func TestCHYTClusterSecretPublication(t *testing.T) {
 	secret := client.spec["secure_vault"].(map[string]any)["CHYT_CLUSTER_SECRET"].(string)
 	require.Len(t, secret, 64)
 	require.NotEqual(t, "user-supplied", secret)
+	require.NotEqual(t, forged, secret)
+	var newRootID yt.NodeID
+	require.NoError(t, env.YT.GetNode(env.Ctx, privateRoot.Attr("id"), &newRootID, nil))
+	require.NotEqual(t, oldRootID, newRootID)
+	forgedExists, err := env.YT.NodeExists(env.Ctx, forgedOperationPath, nil)
+	require.NoError(t, err)
+	require.False(t, forgedExists)
 	path := root.JoinChild("cluster_secrets", "operations", client.operationID.String())
 	var published string
 	require.NoError(t, env.YT.GetNode(env.Ctx, path, &published, nil))
@@ -92,27 +167,11 @@ func TestCHYTClusterSecretPublication(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, yt.ActionDeny, write.Action)
 
-	// Broad rights on the clique must not expose or allow replacing service keys.
-	manager := "manager-" + alias
-	_, err = env.YT.CreateObject(env.Ctx, yt.NodeUser, &yt.CreateObjectOptions{
-		Attributes: map[string]any{"name": manager},
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		_ = env.YT.RemoveNode(context.Background(), ypath.Path("//sys/users").Child(manager), &yt.RemoveNodeOptions{Force: true})
-	})
-	require.NoError(t, env.YT.SetNode(env.Ctx, root.Attr("acl"), []yt.ACE{{
-		Action: yt.ActionAllow, Subjects: []string{manager},
-		Permissions: []yt.Permission{yt.PermissionRead, yt.PermissionWrite, yt.PermissionRemove, yt.PermissionAdminister},
-	}}, nil))
 	for _, permission := range []yt.Permission{yt.PermissionRead, yt.PermissionWrite, yt.PermissionRemove, yt.PermissionAdminister} {
 		result, err := env.YT.CheckPermission(env.Ctx, manager, permission, path, nil)
 		require.NoError(t, err)
 		require.Equal(t, yt.ActionDeny, result.Action, "permission %s", permission)
 	}
-	managerClient, err := ythttp.NewTestClient(t, &yt.Config{ImpersonationUser: manager})
-	require.NoError(t, err)
-	t.Cleanup(managerClient.Stop)
 	var forbidden string
 	require.Error(t, managerClient.GetNode(env.Ctx, path, &forbidden, nil))
 	require.Error(t, managerClient.SetNode(env.Ctx, path, "replacement", nil))
@@ -138,13 +197,49 @@ func TestCHYTClusterSecretPublication(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, string(contents), secret)
 
+	// A transient metadata failure must not terminate a healthy operation.
+	temporaryError := errors.New("temporary Cypress failure")
+	failingController := chyt.NewController(env.L.Logger(), &chytCredentialReadFailureClient{
+		Client: env.YT, path: path, err: temporaryError,
+	}, env.StrawberryRoot, "testing", rawConfig)
+	failedState, err := failingController.CheckState(env.Ctx, oplet)
+	require.ErrorIs(t, err, temporaryError)
+	require.False(t, failedState.NeedsRestart)
+
 	// Missing credentials of a protected operation must not become legacy keys.
 	require.NoError(t, env.YT.RemoveNode(env.Ctx, path, nil))
-	_, err = controller.CheckState(env.Ctx, oplet)
-	require.ErrorContains(t, err, "credentials are missing")
+	state, err := controller.CheckState(env.Ctx, oplet)
+	require.NoError(t, err)
+	require.True(t, state.NeedsRestart)
+	require.Contains(t, state.Reason, "credentials are missing")
 	exists, err := env.YT.NodeExists(env.Ctx, path, nil)
 	require.NoError(t, err)
 	require.False(t, exists)
+
+	previousID := client.operationID
+	require.NoError(t, oplet.EnsureOperationInValidState(env.Ctx))
+	require.NotEqual(t, previousID, client.operationID)
+	nextSecret := client.spec["secure_vault"].(map[string]any)["CHYT_CLUSTER_SECRET"].(string)
+	require.NotEqual(t, secret, nextSecret)
+	nextPath := root.JoinChild("cluster_secrets", "operations", client.operationID.String())
+	require.NoError(t, proxyClient.GetNode(env.Ctx, nextPath, &published, nil))
+	require.Equal(t, nextSecret, published)
+	state, err = controller.CheckState(env.Ctx, oplet)
+	require.NoError(t, err)
+	require.False(t, state.NeedsRestart)
+
+	// Losing a key must not revive an explicitly stopped clique.
+	require.NoError(t, env.YT.RemoveNode(env.Ctx, nextPath, nil))
+	require.NoError(t, env.YT.SetNode(env.Ctx, root.JoinChild("speclet", "active"), false, nil))
+	oplet.OnCypressNodeChanged()
+	require.NoError(t, oplet.EnsureUpdatedFromCypress(env.Ctx))
+	require.False(t, oplet.Active())
+	state, err = controller.CheckState(env.Ctx, oplet)
+	require.NoError(t, err)
+	require.False(t, state.NeedsRestart)
+	stoppedID := client.operationID
+	require.NoError(t, oplet.EnsureOperationInValidState(env.Ctx))
+	require.Equal(t, stoppedID, client.operationID)
 
 	// Removing a clique also removes its private credential subtree.
 	require.NoError(t, env.YT.RemoveNode(env.Ctx, root, &yt.RemoveNodeOptions{Recursive: true}))

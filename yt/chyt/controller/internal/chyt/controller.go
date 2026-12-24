@@ -163,17 +163,18 @@ type chytOpletInfo struct {
 }
 
 type Controller struct {
-	ytc                      yt.Client
-	dc                       atomic.Value // yt.DiscoveryClient
-	l                        log.Logger
-	cachedClusterConnection  map[string]any
-	root                     ypath.Path
-	cluster                  string
-	tvmSecret                string
-	config                   Config
-	secrets                  map[string][]byte
-	snapshot                 controllerSnapshot
-	lastClusterSecretCleanup time.Time
+	ytc                         yt.Client
+	dc                          atomic.Value // yt.DiscoveryClient
+	l                           log.Logger
+	cachedClusterConnection     map[string]any
+	root                        ypath.Path
+	cluster                     string
+	tvmSecret                   string
+	config                      Config
+	secrets                     map[string][]byte
+	snapshot                    controllerSnapshot
+	lastClusterSecretCleanup    time.Time
+	clusterSecretCleanupRunning atomic.Bool
 }
 
 func (c *Controller) prepareTvmSecret() {
@@ -562,6 +563,15 @@ const (
 func (c *Controller) CheckState(ctx context.Context, oplet *strawberry.Oplet) (state strawberry.ControllerOpletState, err error) {
 	operationID, operationState := oplet.OperationInfo()
 	if err = c.reconcileClusterSecret(ctx, oplet.CypressNode(), operationID, operationState); err != nil {
+		if yterrors.ContainsErrorCode(err, codeClusterSecretMissing) {
+			state.Health = strawberry.OpletHealthGood
+			if oplet.Active() {
+				state.NeedsRestart = true
+				state.Health = strawberry.OpletHealthPending
+				state.Reason = "Operation credentials are missing; replacing the operation."
+			}
+			err = nil
+		}
 		return
 	}
 	state.NeedsRestart, err = c.needsRestart(ctx, oplet)
@@ -579,12 +589,7 @@ func (c *Controller) CheckState(ctx context.Context, oplet *strawberry.Oplet) (s
 }
 
 func (c *Controller) UpdateState() (changed bool, err error) {
-	if time.Since(c.lastClusterSecretCleanup) >= 10*time.Minute {
-		c.lastClusterSecretCleanup = time.Now()
-		if err := c.cleanupClusterSecrets(context.Background()); err != nil {
-			c.l.Warn("failed to clean up obsolete CHYT cluster credentials", log.Error(err))
-		}
-	}
+	c.scheduleClusterSecretCleanup()
 	c.initDiscoveryClient(context.Background())
 	connectionChanged, err := c.updateClusterConnection(context.Background())
 	if err != nil {
