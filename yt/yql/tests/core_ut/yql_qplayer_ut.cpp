@@ -483,7 +483,7 @@ IQStoragePtr CopyLineageCapture(const IQStoragePtr& source, bool legacy, bool co
             continue;
         }
         if (item->Key.Component == "Lineage") {
-            if (item->Key.Label == "LineageFlags") {
+            if (item->Key.Label == "LineageFlags" || item->Key.Label == "LineageSettings") {
                 if (legacy) {
                     continue;
                 }
@@ -533,7 +533,7 @@ void CheckLineageReplay(TRunSettings capture, const TRunSettings& replay, bool e
     });
 }
 
-NYT::TNode CaptureLineage(const TString& query, TRunSettings settings) {
+NYT::TNode CaptureLineage(const TString& query, TRunSettings settings, NYT::TNode* capturedSettings = nullptr) {
     NYT::TNode lineage;
     WithTables([&](const auto& tables) {
         settings.Tables = tables;
@@ -545,6 +545,11 @@ NYT::TNode CaptureLineage(const TString& query, TRunSettings settings) {
         const auto saved = storage->MakeReader("foo", {})->Get({.Component = "Lineage", .Label = label}).GetValueSync();
         UNIT_ASSERT(saved);
         lineage = NYT::NodeFromYsonString(saved->Value);
+        if (capturedSettings) {
+            const auto savedSettings = storage->MakeReader("foo", {})->Get({.Component = "Lineage", .Label = "LineageSettings"}).GetValueSync();
+            UNIT_ASSERT_C(savedSettings, "LineageSettings was not captured");
+            *capturedSettings = NYT::NodeFromYsonString(savedSettings->Value);
+        }
     });
     return lineage;
 }
@@ -582,6 +587,27 @@ void CheckDistinctReadSchemas(const NYT::TNode& lineage) {
 }
 
 Y_UNIT_TEST_SUITE(QPlayerLineageFlags) {
+    Y_UNIT_TEST(CapturedReplaySettings) {
+        for (bool standalone : {false, true}) {
+            for (ui32 version : {1U, 2U, 3U}) {
+                for (bool ysonTypeFormat : {false, true}) {
+                    auto capture = MakeLineageRunSettings(standalone, {}, standalone ? 1 : version);
+                    capture.OperationAttrsYson = NYT::NodeToYsonString(NYT::TNode()("lineage_version", ToString(version))("lineage_yson_type", ToString(ysonTypeFormat)));
+                    NYT::TNode captured;
+                    CaptureLineage("SELECT 1 AS value", capture, &captured);
+                    const auto expected = NYT::TNode()("Version", static_cast<i64>(version))("YsonTypeFormat", standalone && ysonTypeFormat);
+                    UNIT_ASSERT(captured == expected);
+                    auto replay = MakeLineageRunSettings(standalone, {});
+                    replay.OperationAttrsYson = "{lineage_version=0;lineage_yson_type=0;}";
+                    NYT::TNode statistics;
+                    replay.Statistics = &statistics;
+                    CheckLineageReplay(capture, replay, true, false, false, "SELECT 1 AS value");
+                    UNIT_ASSERT_VALUES_EQUAL(statistics["ExecutionStatistics"]["Lineage"]["Version"]["count"].AsInt64(), version);
+                }
+            }
+        }
+    }
+
     Y_UNIT_TEST(SavedYsonTypeFormatIgnoresCurrentAttributeType) {
         for (ui32 version : {1U, 2U}) {
             for (bool ysonTypeFormat : {false, true}) {
