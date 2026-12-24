@@ -142,7 +142,7 @@ DEFINE_ENUM(ESnapshotVersion,
     ((UseReadLimitInInputChunk)              (302411))
     ((AutoMergeRemainingInput)               (302412))
     ((FixMissingFieldPersistence)            (302413))
-    ((InputChunkProbation)                   (302506))
+    ((InputChunkProbation)                   (302414))
 );
 
 ////////////////////////////////////////////////////////////////////////////////
