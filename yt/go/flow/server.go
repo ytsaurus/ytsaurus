@@ -222,6 +222,12 @@ func (s *Server) runUntilShutdown(ctx context.Context, gracePeriod time.Duration
 	case <-ctx.Done():
 	}
 
+	// A resource hook may itself be waiting for its lifetime to end.
+	s.mu.Lock()
+	if s.grpcServer == grpcServer {
+		s.resources.stop()
+	}
+	s.mu.Unlock()
 	go grpcServer.GracefulStop()
 	forceStop := time.AfterFunc(gracePeriod, grpcServer.Stop)
 	defer forceStop.Stop()
@@ -271,6 +277,9 @@ func (s *Server) detachGeneration(match *grpc.Server) (grpcServer *grpc.Server, 
 	cpuTracker := s.cpuTracker
 	memoryTracker := s.memoryTracker
 	resources := s.resources
+	if resources != nil {
+		resources.stop()
+	}
 	s.grpcServer = nil
 	s.listener = nil
 	s.cpuTracker = nil

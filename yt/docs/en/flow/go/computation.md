@@ -557,11 +557,19 @@ If several jobs need the same dictionary or connection pool, host it in the Go c
 
 In `ResourceContext`, `IncarnationID` identifies the resource proxy on the worker. `IncarnationGeneration` orders incarnations of this resource within the worker’s resource manager. After recovery, a new object in the companion can have the same values.
 
+Use `rctx.Lifetime` from `*flow.ResourceContext` for background work. Each resource instance has its own `context.Context`. It stays active after the RPC ends and across successful calls to `Reconfigure`. After recovery, the new instance gets a fresh context even if the incarnation ID and generation stay the same.
+
+The SDK cancels the context when it unloads or replaces the instance, when `Load` or `Reconfigure` fails, or during graceful shutdown of the companion server. Cancellation propagates to all resources that depend on the instance directly or indirectly.
+
+Pass `rctx.Lifetime` to operations that support cancellation or use `<-rctx.Lifetime.Done()` in a `select`. A long-running `Load` can also stop on this signal. Give `Load` its own timeout: when a dependency updates successfully in place, the SDK waits for the current `Load` to finish before reloading with the new reference.
+
+When stopping or restarting a companion, the worker can terminate the process with `SIGKILL`. The resource might never receive the cancellation signal, and the SDK might never call `Unload`. If the resource holds an external lock, make sure the lock can be released even if the process dies, for example by setting an expiration time.
+
 If the worker supplies a target revision, `TargetRevision` contains its `RevisionID` and an optional `Spec` of type `yson.RawValue`. Otherwise, `TargetRevision` is `nil`. The worker can change the spec when preparing the revision. If your resource uses revisions, apply the target before `Load` or `Reconfigure` returns successfully.
 
 To update the dynamic parameters or revision in place, implement `Reconfigure(context.Context, *flow.ResourceContext) error`. Without this method, such updates leave the object unchanged. When a dependency reference changes, the SDK creates a new instance of the dependent resource and calls `Load`. Batches already in progress can access the object during `Reconfigure`, so synchronize access to mutable data.
 
-To release external resources, implement `Unload()`. The SDK calls it after the last holder releases a retired instance and also when `Load` fails. Handle partially initialized objects.
+To release external resources, implement `Unload()`. The SDK calls it after the last holder releases a retired instance and also when `Load` fails. If cancellation occurs while the factory is running, the SDK can call `Unload` without calling `Load`. Cleanup must work both without a saved `ResourceContext` and after partial initialization.
 
 See the [dependency chain example]({{source-root}}/yt/yt/flow/tests/companion/resource/go/pipeline/main.go) and [its spec]({{source-root}}/yt/yt/flow/tests/companion/resource/go/pipeline/pipeline.yson). In computation tests, pass ready-to-use instances by alias in `flowtest.Options.Resources`.
 
