@@ -426,6 +426,13 @@
             "uri": "https://{canondata_backend}/1781765/5bfda71e2bff5eeb2e717af5e52b3bd43fceef36/resource.tar.gz#test.test_optimizers-yql-18300-flatmap-over-extend-default.txt-Plan_/plan.txt"
         }
     ],
+    "test.TestDqFile_optimizers-yql-9297_publish_ytcopy-dq_sort_processing.test[Plan]": [
+        {
+            "checksum": "30163770b502df0b2b5b747c02d5a704",
+            "size": 15666,
+            "uri": "https://{canondata_backend}/1931696/b3d8000cd6414fbb778051c266e19c16e9237319/resource.tar.gz#test.TestDqFile_optimizers-yql-9297_publish_ytcopy-dq_sort_processing.test_Plan_/plan.txt"
+        }
+    ],
     "test.TestDqFile_optimizers-yql_5830_fuse_outer_with_extra_deps-.test[Plan]": [
         {
             "checksum": "72f8ffa0d7a0fccb615fbd82d95e6361",

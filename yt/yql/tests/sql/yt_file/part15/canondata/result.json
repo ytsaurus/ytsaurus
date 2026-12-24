@@ -1568,6 +1568,37 @@
             "uri": "file://test.TestYtFile_optimizers-yql-2171_aggregate_desc_sort_and_extract-.test_Results_/extracted"
         }
     ],
+    "test.TestYtFile_optimizers-yql-9297_publish_ytcopy-dq_sort_processing.test[Debug]": [
+        {
+            "checksum": "0c711c92d74b36c4e17681a49f68ba0b",
+            "size": 3668,
+            "uri": "https://{canondata_backend}/1031349/2260c2be203aea408a358dbdb952a4544c12f963/resource.tar.gz#test.TestYtFile_optimizers-yql-9297_publish_ytcopy-dq_sort_processing.test_Debug_/opt.yql"
+        }
+    ],
+    "test.TestYtFile_optimizers-yql-9297_publish_ytcopy-dq_sort_processing.test[Plan]": [
+        {
+            "checksum": "f0a6384e7373087c8933f21fca1bd10d",
+            "size": 13966,
+            "uri": "https://{canondata_backend}/1031349/2260c2be203aea408a358dbdb952a4544c12f963/resource.tar.gz#test.TestYtFile_optimizers-yql-9297_publish_ytcopy-dq_sort_processing.test_Plan_/plan.txt"
+        }
+    ],
+    "test.TestYtFile_optimizers-yql-9297_publish_ytcopy-dq_sort_processing.test[Results]": [
+        {
+            "checksum": "6b634d4a9e7ce27990c6fee5b807dae1",
+            "size": 1414,
+            "uri": "https://{canondata_backend}/1031349/2260c2be203aea408a358dbdb952a4544c12f963/resource.tar.gz#test.TestYtFile_optimizers-yql-9297_publish_ytcopy-dq_sort_processing.test_Results_/results.txt"
+        },
+        {
+            "checksum": "1a084819759a6104944a71780cbba201",
+            "size": 256,
+            "uri": "https://{canondata_backend}/1031349/2260c2be203aea408a358dbdb952a4544c12f963/resource.tar.gz#test.TestYtFile_optimizers-yql-9297_publish_ytcopy-dq_sort_processing.test_Results_/Output.txt"
+        },
+        {
+            "checksum": "b493a71a68283ea836061ebee4b36a43",
+            "size": 1462,
+            "uri": "https://{canondata_backend}/1031349/2260c2be203aea408a358dbdb952a4544c12f963/resource.tar.gz#test.TestYtFile_optimizers-yql-9297_publish_ytcopy-dq_sort_processing.test_Results_/Output.yqlrun.txt.attr"
+        }
+    ],
     "test.TestYtFile_optimizers-yql_5830_fuse_outer_with_extra_deps-.test[Debug]": [
         {
             "checksum": "018b7f75ec9f775eb15a7b6900505190",
