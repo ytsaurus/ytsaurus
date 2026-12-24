@@ -1,9 +1,9 @@
 #include "buffer_state_manager.h"
 #include "job_spec.h"
+#include "lineage_tracker.h"
 
 #include "private.h"
 
-#include <yt/yt/flow/library/cpp/buffers/epoch_cycle_tracker.h>
 #include <yt/yt/flow/library/cpp/buffers/max_rate_estimator.h>
 #include <yt/yt/flow/library/cpp/buffers/offered_rate_estimator.h>
 
@@ -19,6 +19,9 @@
 
 #include <library/cpp/yt/memory/atomic_intrusive_ptr.h>
 #include <library/cpp/yt/memory/new.h>
+
+#include <util/generic/algorithm.h>
+#include <util/generic/function_ref.h>
 
 #include <cmath>
 
@@ -38,6 +41,52 @@ constexpr i64 SideInflation(bool isInput)
 
 constexpr double MaxSaneIORatio = 1000.0;
 
+struct TInputRatio
+{
+    TDecayedSum Input;
+    TDecayedSum Output;
+    TInstant LastInput;
+
+    explicit TInputRatio(TDuration window)
+        : Input(window)
+        , Output(window)
+    { }
+};
+
+struct TProductionRate
+{
+    std::optional<TInstant> Start;
+    double Bytes = 0;
+    double Previous = 0;
+    double Confirmed = 0;
+
+    void Update(double bytes, TInstant now, TDuration interval)
+    {
+        // Bytes already present at the first observation have no known time interval.
+        if (!Start) {
+            Start = now;
+            return;
+        }
+
+        Bytes += bytes;
+        auto elapsed = now - *Start;
+        if (elapsed >= interval && elapsed > TDuration::Zero()) {
+            double rate = Bytes / elapsed.SecondsFloat();
+            // A single burst cannot establish steady production across the ACK chain.
+            Confirmed = std::min(Previous, rate);
+            Previous = rate;
+            Start = now;
+            Bytes = 0;
+        }
+    }
+};
+
+struct TOutputProjection
+{
+    THashMap<TStreamId, TInputRatio> Ratios;
+    TProductionRate Production;
+};
+
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -55,8 +104,6 @@ private:
         TSimpleEmaCounter PushDemand;
         //! Raw bytes rate: drained for inputs, produced for outputs; feeds /io_ratio.
         TSimpleEmaCounter RawBytesRate;
-        //! Output side only: produced inflated bytes rate for the I/O ratio fast path.
-        std::optional<TSimpleEmaCounter> ProducedInflatedBytesRate;
         TStreamUsage LastReportedUsage;
 
         NProfiling::TGauge LimitBytesGauge;
@@ -74,9 +121,35 @@ private:
         NProfiling::TGauge IORatioGauge;
     };
 
+    struct TStreamMeasurements
+    {
+        TStreamData* StreamData = nullptr;
+        ui64 UpdateVersion = 0;
+        std::optional<double> OverrideLimit;
+        double InflatedDrainedTotal = 0;
+        double Baseline = 0;
+        double StableDemand = 0;
+        double SustainedRate = 0;
+        double FastPathDemand = 0;
+        double ProjectedBytes = 0;
+        double OfferedRate = 0;
+        double V1Demand = 0;
+        double PeakInflightBytes = 0;
+        //! Current in-flight snapshot, NOT the peak: peaks of different
+        //! streams are not simultaneous, so summing them over-counts the pool
+        //! (a burst that filled and drained within one tick would keep its
+        //! peak bytes charged) and starves small streams; the snapshot also
+        //! stays visible for a stream whose buffer saw no Update() at all.
+        double UsedInflatedBytes = 0;
+        double PendingInflatedBytes = 0;
+        bool HasBacklog = false;
+        double BacklogHint = 0;
+    };
+
     struct TSideState
     {
         THashMap<TStreamId, TStreamData> Streams;
+        THashMap<TStreamId, TStreamMeasurements> Measurements;
     };
 
     struct TGrant
@@ -90,7 +163,8 @@ private:
     //! V2 issuance state of one stream-side limit entity.
     struct TIssuanceState
     {
-        //! Windowed-max drain rate; the bucket adapts to the job's epoch cycle.
+        double ObservationSeconds = 0;
+        double DrainSeconds = 0;
         TMaxRateEstimator MaxDrainRate;
         //! Headroom above the used peak; what probes beyond measured demand.
         i64 Headroom = 0;
@@ -125,11 +199,8 @@ private:
         TSideState Output;
         THashMap<TStreamId, TIssuanceState> InputIssuance;
         THashMap<TStreamId, TIssuanceState> OutputIssuance;
-        TEpochCycleTrackerPtr InputEpochCycleTracker;
-        NProfiling::TGauge EpochCycleGauge;
-        //! Slow EMA of the median cycle for the persisted warmup (see
-        //! TIssuanceState::SmoothedDemand for the rationale).
-        double SmoothedEpochCycleSeconds = 0;
+        TBufferIOTrackerPtr IOTracker;
+        THashMap<TStreamId, TOutputProjection> Projections;
         bool SeededFromWarmup = false;
     };
 
@@ -147,7 +218,11 @@ private:
         double PeakInflightBytes = 0;
         double UsedInflatedBytes = 0;
         double PendingInflatedBytes = 0;
-        double EpochCycleSeconds = 0;
+        double BatchSeconds = 0;
+        double Horizon = 0;
+        double StructuralBytes = 0;
+        double IndependentDemand = 0;
+        double ProjectedBytes = 0;
         double MaxDurationSeconds = 0;
         bool AutomaticDurationApplied = false;
         bool Constrained = false;
@@ -204,8 +279,6 @@ public:
                 if (isInput) {
                     streamData.OfferedRateEstimator = New<TOfferedRateEstimator>(demandWindow);
                     streamData.LimitUsageState->SetDiagnosticsEnabled(DynamicSpec_->EnableOrchidDiagnostics);
-                } else {
-                    streamData.ProducedInflatedBytesRate.emplace(demandWindow);
                 }
                 streamData.PushDemand.SetWindow(demandWindow);
                 streamData.RawBytesRate.SetWindow(demandWindow);
@@ -236,8 +309,6 @@ public:
             .ComputationId = computationId,
             .Input = seedSide(jobSpec->ComputationSpec->InputStreamIds, DynamicSpec_->InputBuffer->JobGuarantee, /*isInput*/ true, "/input"),
             .Output = seedSide(jobSpec->ComputationSpec->OutputStreamIds, DynamicSpec_->OutputBuffer->JobGuarantee, /*isInput*/ false, "/output"),
-            .InputEpochCycleTracker = New<TEpochCycleTracker>(),
-            .EpochCycleGauge = computationProfiler.Gauge("/input_epoch_cycle_median"),
         };
         TJobStreamLimitUsageStates states;
         auto exportStates = [] (const TSideState& side) {
@@ -250,7 +321,11 @@ public:
         };
         states.Input = exportStates(jobState.Input);
         states.Output = exportStates(jobState.Output);
-        states.InputEpochCycleTracker = jobState.InputEpochCycleTracker;
+        if (!states.Input.empty() && !states.Output.empty()) {
+            jobState.IOTracker = New<TBufferIOTracker>();
+            jobState.IOTracker->Reset(DynamicSpec_->EnableV2);
+            states.IOTracker = jobState.IOTracker;
+        }
         for (const auto& [streamId, streamData] : jobState.Input.Streams) {
             states.InputOfferedRateEstimators.emplace(streamId, streamData.OfferedRateEstimator);
         }
@@ -299,9 +374,6 @@ public:
         };
         fillDemands(jobState.Input, warmup.InputSpeeds);
         fillDemands(jobState.Output, warmup.OutputSpeeds);
-        if (jobState.SmoothedEpochCycleSeconds > 0) {
-            warmup.EpochCycleSeconds = jobState.SmoothedEpochCycleSeconds;
-        }
         return warmup;
     }
 
@@ -316,10 +388,6 @@ public:
         SeedFromWarmup(it->second, bufferWarmup);
     }
 
-    //! Warm start: seed headroom (and the epoch cycle) from the persisted converged
-    //! sizing of this partition (delivered with the partition spec), so the first
-    //! manage tick issues the previous steady-state limits instead of ramping from
-    //! the floor.
     void SeedFromWarmup(TJobState& jobState, const TPartitionBufferWarmup& warmup)
     {
         if (!DynamicSpec_->EnableV2 ||
@@ -328,21 +396,6 @@ public:
             return;
         }
         jobState.SeededFromWarmup = true;
-        // Sanitize the persisted cycle: a hand-corrupted YSON could carry NaN or a
-        // huge value that would poison the sizing math or overflow TDuration.
-        const double epochCycleSeconds =
-            std::isfinite(warmup.EpochCycleSeconds) && warmup.EpochCycleSeconds > 0
-            ? std::min(
-                warmup.EpochCycleSeconds,
-                (IsAutomaticBufferDurationEnabled(DynamicSpec_->InputBuffer) || IsAutomaticBufferDurationEnabled(DynamicSpec_->OutputBuffer))
-                    ? std::max(DynamicSpec_->InputBuffer->MaxDuration.SecondsFloat(), DynamicSpec_->OutputBuffer->MaxDuration.SecondsFloat())
-                    : DynamicSpec_->InputBuffer->MaxDuration.SecondsFloat())
-            : 0.0;
-        const double epochSeconds = std::max(epochCycleSeconds, DynamicSpec_->ManagePeriod.SecondsFloat());
-        if (epochCycleSeconds > 0) {
-            jobState.InputEpochCycleTracker->RecordCycle(TDuration::Seconds(epochCycleSeconds));
-            jobState.SmoothedEpochCycleSeconds = epochCycleSeconds;
-        }
         auto seedIssuance = [&] (
             TIssuanceState& issuance,
             TSideState& sideState,
@@ -362,7 +415,7 @@ public:
 
             const i64 jobLimit = std::max<i64>(spec->JobGuarantee, spec->JobLimit);
             issuance.Headroom = static_cast<i64>(std::min<double>(
-                DynamicSpec_->V2GainEpochs * demand * std::min(epochSeconds, ComputeBufferDurationSeconds(spec, FindDurationEstimate(streamId, jobState.ComputationId, isInput))),
+                demand * ComputeDurations(streamId, jobState.ComputationId, spec, isInput).Horizon,
                 static_cast<double>(jobLimit)));
             issuance.LastProbeDemand = demand;
             issuance.SeedDemand = demand;
@@ -432,7 +485,14 @@ public:
                 streamData.LimitUsageState->SetDemandBytes(std::nullopt);
                 streamData.PushDemand.SetWindow(demandWindow);
                 streamData.RawBytesRate.SetWindow(demandWindow);
-                streamData.ProducedInflatedBytesRate->SetWindow(demandWindow);
+            }
+            if (jobState.IOTracker &&
+                (dynamicSpec->EnableV2 != DynamicSpec_->EnableV2 ||
+                    dynamicSpec->DemandWindow != demandWindow ||
+                    dynamicSpec->ManagePeriod != DynamicSpec_->ManagePeriod))
+            {
+                jobState.IOTracker->Reset(DynamicSpec_->EnableV2);
+                jobState.Projections.clear();
             }
         }
     }
@@ -488,20 +548,41 @@ public:
     }
 
 private:
-    const TStreamBufferDurationEstimate* FindDurationEstimate(
+    struct TDurations
+    {
+        double Batch = 0;
+        double Observation = 0;
+        double Drain = 0;
+        double Horizon = 0;
+        double Window = 0;
+        bool Automatic = false;
+    };
+
+    TDurations ComputeDurations(
         const TStreamId& streamId,
         const TComputationId& computationId,
+        const TDynamicBufferStateManagerSpec::TOneSideBufferSpecPtr& spec,
         bool isInput) const
     {
         YT_ASSERT_SPINLOCK_AFFINITY(Lock_);
 
-        if (!DurationSnapshot_) {
-            return nullptr;
-        }
-
-        return isInput
-            ? DurationSnapshot_->InputDurations.FindPtr(computationId)
-            : DurationSnapshot_->Streams.FindPtr(streamId);
+        const auto* local = DurationSnapshot_ ? DurationSnapshot_->InputDurations.FindPtr(computationId) : nullptr;
+        const auto* chain = isInput || !DurationSnapshot_ ? local : DurationSnapshot_->Streams.FindPtr(streamId);
+        const double batch = local && local->ChainSeconds > 0
+            ? local->ChainSeconds
+            : DynamicSpec_->ManagePeriod.SecondsFloat();
+        const double window = DynamicSpec_->EnableV2
+            ? ComputeBufferDurationSeconds(spec, chain)
+            : spec->MaxDuration.SecondsFloat();
+        const double observation = std::min(batch, window);
+        return {
+            .Batch = batch,
+            .Observation = observation,
+            .Drain = std::min(std::max(batch, chain ? chain->ChainSeconds : batch), window),
+            .Horizon = std::min(window, DynamicSpec_->V2GainEpochs * observation),
+            .Window = window,
+            .Automatic = DynamicSpec_->EnableV2 && chain && IsAutomaticBufferDurationEnabled(spec),
+        };
     }
 
     void UpdatePoolCapacityGauges()
@@ -562,25 +643,32 @@ private:
             return (it->second.ProcessedBytesPerSecond + it->second.ProcessedMessagesPerSecond * static_cast<double>(inflationPerMessage)) / partitionCount;
         };
 
-        struct TStreamMeasurements
+        struct TSideMeasurements
         {
-            TStreamData* StreamData = nullptr;
-            ui64 UpdateVersion = 0;
-            std::optional<double> OverrideLimit;
-            double InflatedDrainedTotal = 0;
-            double Baseline = 0;
-            double OfferedRate = 0;
-            double V1Demand = 0;
-            double PeakInflightBytes = 0;
-            //! Current in-flight snapshot, NOT the peak: peaks of different
-            //! streams are not simultaneous, so summing them over-counts the pool
-            //! (a burst that filled and drained within one tick would keep its
-            //! peak bytes charged) and starves small streams; the snapshot also
-            //! stays visible for a stream whose buffer saw no Update() at all.
-            double UsedInflatedBytes = 0;
-            double PendingInflatedBytes = 0;
-            bool HasBacklog = false;
-            double BacklogHint = 0;
+            THashMap<TStreamId, TStreamMeasurements>& ByStream;
+            const TStreamId* SingleId = nullptr;
+            TStreamMeasurements Single;
+
+            const TStreamMeasurements* Find(const TStreamId& streamId) const
+            {
+                if (SingleId) {
+                    return streamId == *SingleId ? &Single : nullptr;
+                }
+
+                return ByStream.FindPtr(streamId);
+            }
+
+            void ForEach(TFunctionRef<void(const TStreamId&, TStreamMeasurements*)> callback)
+            {
+                if (SingleId) {
+                    callback(*SingleId, &Single);
+                    return;
+                }
+
+                for (auto& [streamId, measurements] : ByStream) {
+                    callback(streamId, &measurements);
+                }
+            }
         };
 
         std::vector<TStreamPlan> plans;
@@ -595,7 +683,10 @@ private:
             const TComputationId& computationId,
             bool isInput) {
             i64 inflationPerMessage = SideInflation(isInput);
-            THashMap<TStreamId, TStreamMeasurements> measurements;
+            TSideMeasurements measurements{
+                .ByStream = side.Measurements,
+                .SingleId = side.Streams.size() == 1 ? &side.Streams.begin()->first : nullptr,
+            };
             for (auto& [streamId, streamData] : side.Streams) {
                 auto observation = DynamicSpec_->EnableV2
                     ? streamData.LimitUsageState->ReadAndResetUsageObservation()
@@ -606,11 +697,6 @@ private:
                 streamData.RawBytesRate.Update(
                     static_cast<double>(isInput ? usage.CumulativeByteOut : usage.CumulativeByteIn),
                     now);
-                if (!isInput) {
-                    streamData.ProducedInflatedBytesRate->Update(
-                        static_cast<double>(usage.CumulativeByteIn) + usage.CumulativeCountIn * inflationPerMessage,
-                        now);
-                }
                 double measured = streamData.PushDemand.GetLastRate().value_or(0.0);
                 double baseline = baselineDemand(streamId, computationId, inflationPerMessage);
                 double demand = std::max(measured, baseline);
@@ -631,7 +717,8 @@ private:
                 i64 currentLimit = streamData.LimitUsageState->GetLimitBytes();
                 streamData.UtilizationGauge.Update(
                     currentLimit > 0 ? static_cast<double>(maxInflightBytes) / static_cast<double>(currentLimit) : 0.0);
-                measurements[streamId] = TStreamMeasurements{
+                auto& entry = measurements.SingleId ? measurements.Single : measurements.ByStream[streamId];
+                entry = TStreamMeasurements{
                     .StreamData = &streamData,
                     .UpdateVersion = observation.UpdateVersion,
                     .OverrideLimit = GetOverrideLimit(spec, computationId, streamId),
@@ -651,30 +738,31 @@ private:
         };
 
         // Phase B: assemble per-stream limit plans.
+        auto updateIntervals = [] (TIssuanceState* issuance, const TDurations& durations, TOutputProjection* projection) {
+            if (!issuance || (issuance->ObservationSeconds == durations.Observation && issuance->DrainSeconds == durations.Drain)) {
+                return;
+            }
+
+            issuance->ObservationSeconds = durations.Observation;
+            issuance->DrainSeconds = durations.Drain;
+            issuance->MaxDrainRate = {};
+
+            if (projection) {
+                projection->Production = {};
+            }
+        };
+
         //! Returns the planned demand of the stream.
         auto planStream = [&] (
-            const TStreamId& streamId,
-            const TComputationId& computationId,
-            TStreamMeasurements& streamMeasurements,
+            const TDurations& durations,
+            TStreamMeasurements* streamMeasurements,
             TIssuanceState* issuance,
             const TDynamicBufferStateManagerSpec::TOneSideBufferSpecPtr& spec,
             bool isInput,
-            double epochCycleSeconds,
             double* totalDemand,
             TBufferStreamDiagnostics* streamDiagnostics) -> double {
-            // Distrust guard: the measured cycle never acts beyond the configured
-            // buffered-time cap of this side.
-            const auto* estimate = FindDurationEstimate(streamId, computationId, isInput);
-            const bool automaticApplied = issuance && IsAutomaticBufferDurationEnabled(spec) && estimate;
-            const double maxDurationSeconds = issuance
-                ? ComputeBufferDurationSeconds(spec, estimate)
-                : spec->MaxDuration.SecondsFloat();
-            epochCycleSeconds = std::min(epochCycleSeconds, maxDurationSeconds);
-            double chainSeconds = estimate
-                ? std::min(estimate->ChainSeconds, maxDurationSeconds)
-                : epochCycleSeconds;
-            double drainBucketSeconds = isInput ? epochCycleSeconds : std::max(epochCycleSeconds, chainSeconds);
-            double demand = streamMeasurements.V1Demand;
+            double independentDemand = 0;
+            double demand = streamMeasurements->V1Demand;
             double stableDemand = demand;
             bool reachedLimit = false;
             bool constrained = false;
@@ -682,15 +770,15 @@ private:
             std::optional<double> meanDrainRate;
             std::optional<double> ownGrantPeakDrainRate;
             if (issuance) {
-                const auto previousGrant = issuance->GetPreviousGrant(streamMeasurements.StreamData->LimitUsageState);
+                const auto previousGrant = issuance->GetPreviousGrant(streamMeasurements->StreamData->LimitUsageState);
                 // The preceding accepted resident snapshot starts this interval,
                 // even if its peak was consumed before a drain-only update.
                 double activeBytes = std::max({
                     static_cast<double>(issuance->PreviousObservedUsedInflatedBytes),
-                    streamMeasurements.PeakInflightBytes,
-                    streamMeasurements.UsedInflatedBytes,
+                    streamMeasurements->PeakInflightBytes,
+                    streamMeasurements->UsedInflatedBytes,
                 });
-                issuance->PreviousObservedUsedInflatedBytes = static_cast<i64>(streamMeasurements.UsedInflatedBytes);
+                issuance->PreviousObservedUsedInflatedBytes = static_cast<i64>(streamMeasurements->UsedInflatedBytes);
                 reachedLimit = activeBytes > 0 && activeBytes >= previousGrant.Limit;
                 i64 streamFloor = std::min<i64>(DynamicSpec_->V2Floor, std::max<i64>(spec->JobLimit, spec->JobGuarantee));
                 bool clean = !reachedLimit;
@@ -702,17 +790,17 @@ private:
                     bool reachedOther = activeBytes > 0 && activeBytes >= other->Limit;
                     clean &= !reachedOther;
                     ownGrant &= other->IssuedUncut && other->Limit >= streamFloor;
-                    bool endsAtLimit = streamMeasurements.UsedInflatedBytes > 0 && streamMeasurements.UsedInflatedBytes >= previousGrant.Limit;
+                    bool endsAtLimit = streamMeasurements->UsedInflatedBytes > 0 && streamMeasurements->UsedInflatedBytes >= previousGrant.Limit;
                     ownLimitReached = ownGrant && ((reachedLimit && reachedOther) || endsAtLimit);
                 }
                 issuance->MaxDrainRate.SetBucketCount(DynamicSpec_->MaxRateEstimatorBuckets);
                 issuance->MaxDrainRate.Update(
-                    streamMeasurements.InflatedDrainedTotal,
+                    streamMeasurements->InflatedDrainedTotal,
                     now,
-                    TDuration::Seconds(drainBucketSeconds),
+                    TDuration::Seconds(durations.Drain),
                     clean,
                     ownLimitReached,
-                    TDuration::Seconds(epochCycleSeconds),
+                    TDuration::Seconds(durations.Observation),
                     ownGrant);
                 maxDrainRate = issuance->MaxDrainRate.GetMaxRate();
                 meanDrainRate = issuance->MaxDrainRate.GetMeanRate();
@@ -731,13 +819,20 @@ private:
                 auto withIndependentDemand = [&] (double rate) {
                     return std::max({
                         rate,
-                        streamMeasurements.Baseline,
-                        DynamicSpec_->V2UseOfferedRate ? streamMeasurements.OfferedRate : 0.0,
+                        streamMeasurements->Baseline,
+                        DynamicSpec_->V2UseOfferedRate ? streamMeasurements->OfferedRate : 0.0,
                         issuance->SeedDemand,
                     });
                 };
                 stableDemand = withIndependentDemand(stableDrainRate.value_or(0.0));
-                demand = isInput ? withIndependentDemand(maxDrainRate.value_or(0.0)) : stableDemand;
+                independentDemand = isInput ? withIndependentDemand(maxDrainRate.value_or(0.0)) : stableDemand;
+                demand = std::max(independentDemand, streamMeasurements->FastPathDemand);
+                streamMeasurements->StableDemand = stableDemand;
+                streamMeasurements->SustainedRate = std::max({
+                    streamMeasurements->Baseline,
+                    meanDrainRate.value_or(0.0),
+                    DynamicSpec_->V2UseOfferedRate ? streamMeasurements->OfferedRate : 0.0,
+                });
             }
             if (issuance) {
                 // The persisted warmup must carry the sizing v2 actually uses,
@@ -747,27 +842,27 @@ private:
                     1.0,
                     DynamicSpec_->ManagePeriod.SecondsFloat() / std::max(DynamicSpec_->DemandWindow.SecondsFloat(), 1.0));
                 issuance->SmoothedDemand += (demand - issuance->SmoothedDemand) * alpha;
-                streamMeasurements.StreamData->LimitUsageState->SetEstimatedInflatedSpeed(issuance->SmoothedDemand);
+                streamMeasurements->StreamData->LimitUsageState->SetEstimatedInflatedSpeed(issuance->SmoothedDemand);
             }
-            if (!streamMeasurements.OverrideLimit.has_value()) {
+            if (!streamMeasurements->OverrideLimit.has_value()) {
                 *totalDemand += demand;
             }
 
             if (streamDiagnostics) {
-                streamDiagnostics->MeasuredDemand = streamMeasurements.StreamData->PushDemand.GetLastRate().value_or(0.0);
+                streamDiagnostics->MeasuredDemand = streamMeasurements->StreamData->PushDemand.GetLastRate().value_or(0.0);
                 if (isInput) {
-                    streamDiagnostics->BaselineDemand = streamMeasurements.Baseline;
-                    streamDiagnostics->InputBuffer = streamMeasurements.StreamData->LimitUsageState->ReadInputBufferDiagnostics();
+                    streamDiagnostics->BaselineDemand = streamMeasurements->Baseline;
+                    streamDiagnostics->InputBuffer = streamMeasurements->StreamData->LimitUsageState->ReadInputBufferDiagnostics();
                 }
 
-                streamDiagnostics->OfferedRate = streamMeasurements.OfferedRate;
+                streamDiagnostics->OfferedRate = streamMeasurements->OfferedRate;
                 streamDiagnostics->Demand = demand;
                 if (issuance) {
                     streamDiagnostics->MaxDrainRate = maxDrainRate;
                     streamDiagnostics->MeanDrainRate = meanDrainRate;
                     streamDiagnostics->ObservedPeakDrainRate = issuance->MaxDrainRate.GetMaxObservedRate();
                     streamDiagnostics->OwnGrantPeakDrainRate = ownGrantPeakDrainRate;
-                    streamDiagnostics->DrainBucketSeconds = drainBucketSeconds;
+                    streamDiagnostics->DrainBucketSeconds = durations.Drain;
                     streamDiagnostics->StableDemand = stableDemand;
                     streamDiagnostics->Constrained = constrained;
                     streamDiagnostics->MaxDrainRateFilledBucketCount = issuance->MaxDrainRate.GetFilledBucketCount();
@@ -777,35 +872,38 @@ private:
             }
 
             plans.push_back({
-                .StreamData = streamMeasurements.StreamData,
+                .StreamData = streamMeasurements->StreamData,
                 .Issuance = issuance,
-                .UpdateVersion = streamMeasurements.UpdateVersion,
+                .UpdateVersion = streamMeasurements->UpdateVersion,
                 .Spec = &spec,
                 .Demand = demand,
-                .OverrideLimit = streamMeasurements.OverrideLimit,
+                .OverrideLimit = streamMeasurements->OverrideLimit,
                 .TotalDemand = totalDemand,
                 .IsInput = isInput,
-                .HasBacklog = streamMeasurements.HasBacklog,
-                .PeakInflightBytes = streamMeasurements.PeakInflightBytes,
-                .UsedInflatedBytes = streamMeasurements.UsedInflatedBytes,
-                .PendingInflatedBytes = streamMeasurements.PendingInflatedBytes,
-                .EpochCycleSeconds = epochCycleSeconds,
-                .MaxDurationSeconds = maxDurationSeconds,
-                .AutomaticDurationApplied = automaticApplied,
+                .HasBacklog = streamMeasurements->HasBacklog,
+                .PeakInflightBytes = streamMeasurements->PeakInflightBytes,
+                .UsedInflatedBytes = streamMeasurements->UsedInflatedBytes,
+                .PendingInflatedBytes = streamMeasurements->PendingInflatedBytes,
+                .BatchSeconds = durations.Batch,
+                .Horizon = durations.Horizon,
+                .StructuralBytes = isInput ? 0 : std::max(streamMeasurements->Baseline, meanDrainRate.value_or(0.0)) * durations.Drain,
+                .IndependentDemand = independentDemand,
+                .ProjectedBytes = streamMeasurements->ProjectedBytes,
+                .MaxDurationSeconds = durations.Window,
+                .AutomaticDurationApplied = durations.Automatic,
                 .Constrained = constrained,
                 .ReachedLimit = reachedLimit,
                 .BacklogHint = isInput
-                    ? std::max(streamMeasurements.PeakInflightBytes, streamMeasurements.UsedInflatedBytes) + streamMeasurements.PendingInflatedBytes
-                    : streamMeasurements.BacklogHint,
+                    ? std::max(streamMeasurements->PeakInflightBytes, streamMeasurements->UsedInflatedBytes) + streamMeasurements->PendingInflatedBytes
+                    : streamMeasurements->BacklogHint,
                 .DrainSupport = issuance
-                    ? std::max(issuance->MaxDrainRate.GetMaxDelta(), meanDrainRate.value_or(0.0) * chainSeconds)
+                    ? std::max(issuance->MaxDrainRate.GetMaxDelta(), meanDrainRate.value_or(0.0) * durations.Drain)
                     : 0,
                 .Diagnostics = streamDiagnostics,
             });
             return stableDemand;
         };
 
-        const double managePeriodSeconds = DynamicSpec_->ManagePeriod.SecondsFloat();
         if (diagnostics) {
             diagnostics->Jobs.reserve(JobIdToState_.size());
         }
@@ -819,31 +917,17 @@ private:
                 jobDiagnostics->OutputStreams.reserve(jobState.Output.Streams.size());
             }
 
-            jobState.InputEpochCycleTracker->SetWindow(DynamicSpec_->EpochCycleWindowSamples);
-            double epochCycleSeconds = managePeriodSeconds;
-            auto medianCycle = jobState.InputEpochCycleTracker->GetMedianCycle();
-            if (medianCycle) {
-                epochCycleSeconds = std::max(epochCycleSeconds, medianCycle->SecondsFloat());
-                jobState.EpochCycleGauge.Update(medianCycle->SecondsFloat());
-                const double alpha = std::min(
-                    1.0,
-                    DynamicSpec_->ManagePeriod.SecondsFloat() / std::max(DynamicSpec_->DemandWindow.SecondsFloat(), 1.0));
-                jobState.SmoothedEpochCycleSeconds = jobState.SmoothedEpochCycleSeconds > 0
-                    ? jobState.SmoothedEpochCycleSeconds + (medianCycle->SecondsFloat() - jobState.SmoothedEpochCycleSeconds) * alpha
-                    : medianCycle->SecondsFloat();
-            }
-
             auto inputMeasurements = computeMeasurements(jobState.Input, DynamicSpec_->InputBuffer, jobState.ComputationId, /*isInput*/ true);
             auto outputMeasurements = computeMeasurements(jobState.Output, DynamicSpec_->OutputBuffer, jobState.ComputationId, /*isInput*/ false);
 
             double jobInputDemand = 0;
-            double jobInputBacklog = 0;
-            for (auto& [streamId, streamMeasurements] : inputMeasurements) {
+            inputMeasurements.ForEach([&] (const TStreamId& streamId, TStreamMeasurements* streamMeasurements) {
                 auto* issuance = DynamicSpec_->EnableV2 ? &jobState.InputIssuance[streamId] : nullptr;
                 auto* streamDiagnostics = jobDiagnostics ? &jobDiagnostics->InputStreams[streamId] : nullptr;
-                jobInputDemand += planStream(streamId, jobState.ComputationId, streamMeasurements, issuance, DynamicSpec_->InputBuffer, /*isInput*/ true, epochCycleSeconds, &totalInputDemand, streamDiagnostics);
-                jobInputBacklog += streamMeasurements.UsedInflatedBytes + streamMeasurements.PendingInflatedBytes;
-            }
+                auto durations = ComputeDurations(streamId, jobState.ComputationId, DynamicSpec_->InputBuffer, /*isInput*/ true);
+                updateIntervals(issuance, durations, /*projection*/ nullptr);
+                jobInputDemand += planStream(durations, streamMeasurements, issuance, DynamicSpec_->InputBuffer, /*isInput*/ true, &totalInputDemand, streamDiagnostics);
+            });
 
             double totalInputRawRate = 0;
             double totalInputInflatedRate = 0;
@@ -853,41 +937,74 @@ private:
             }
 
             if (jobDiagnostics) {
-                jobDiagnostics->MedianEpochCycleSeconds = medianCycle
-                    ? std::optional(medianCycle->SecondsFloat())
-                    : std::nullopt;
-                jobDiagnostics->SmoothedEpochCycleSeconds = jobState.SmoothedEpochCycleSeconds;
                 jobDiagnostics->InputDemand = jobInputDemand;
                 jobDiagnostics->InputInflatedRate = totalInputInflatedRate;
             }
 
-            for (auto& [streamId, streamMeasurements] : outputMeasurements) {
+            auto committed = DynamicSpec_->EnableV2 && jobState.IOTracker
+                ? jobState.IOTracker->TakeCommitted()
+                : TBufferIOTracker::TCommitted{};
+            outputMeasurements.ForEach([&] (const TStreamId& streamId, TStreamMeasurements* streamMeasurements) {
                 auto* issuance = DynamicSpec_->EnableV2 ? &jobState.OutputIssuance[streamId] : nullptr;
                 auto* streamDiagnostics = jobDiagnostics ? &jobDiagnostics->OutputStreams[streamId] : nullptr;
                 if (streamDiagnostics) {
-                    streamDiagnostics->BaselineDemand = streamMeasurements.Baseline;
+                    streamDiagnostics->BaselineDemand = streamMeasurements->Baseline;
                 }
 
-                if (issuance) {
-                    // Propagate stable input demand so one short peak is not multiplied
-                    // into an independent demand claim on every output.
-                    double producedInflatedRate = streamMeasurements.StreamData->ProducedInflatedBytesRate->GetLastRate().value_or(0.0);
-                    // The cap only guards against a degenerate ratio when the input
-                    // rate measurement is vanishingly small.
-                    double ratio = totalInputInflatedRate > 0
-                        ? std::min(producedInflatedRate / totalInputInflatedRate, MaxSaneIORatio)
-                        : 0.0;
-                    streamMeasurements.Baseline = std::max(streamMeasurements.Baseline, ratio * jobInputDemand);
-                    streamMeasurements.BacklogHint = ratio * jobInputBacklog;
+                auto durations = ComputeDurations(streamId, jobState.ComputationId, DynamicSpec_->OutputBuffer, /*isInput*/ false);
+                auto* projection = issuance && jobState.IOTracker ? &jobState.Projections[streamId] : nullptr;
+                updateIntervals(issuance, durations, projection);
+
+                if (projection) {
+                    const auto window = std::max(DynamicSpec_->DemandWindow, DynamicSpec_->ManagePeriod);
+                    const auto retention = std::max(window, TDuration::Seconds(durations.Drain));
+                    EraseNodesIf(projection->Ratios, [&] (const auto& pair) {
+                        return now - pair.second.LastInput > retention;
+                    });
+
+                    double produced = 0;
+                    committed.ForEachInput(streamId, [&] (const TStreamId& parent, TBufferIOTracker::TVolumes volumes) {
+                        // Exclude timers and visits, including their shares of multi-parent outputs.
+                        if (!inputMeasurements.Find(parent)) {
+                            return;
+                        }
+                        auto& ratio = projection->Ratios.try_emplace(parent, window).first->second;
+                        ratio.Input.Add(volumes.Input, now);
+                        ratio.Output.Add(volumes.Output, now);
+                        ratio.LastInput = now;
+                        produced += volumes.Output;
+                    });
+                    projection->Production.Update(produced, now, TDuration::Seconds(durations.Observation));
+
+                    double projectedRate = 0;
+                    for (const auto& [parent, ratio] : projection->Ratios) {
+                        const auto* input = inputMeasurements.Find(parent);
+
+                        YT_VERIFY(input);
+
+                        const double factor = std::min(ratio.Output.GetLastValue() / ratio.Input.GetLastValue(), MaxSaneIORatio);
+                        streamMeasurements->FastPathDemand += factor * input->StableDemand;
+                        projectedRate += factor * input->SustainedRate;
+                        streamMeasurements->BacklogHint += factor * (input->UsedInflatedBytes + input->PendingInflatedBytes);
+                        if (streamDiagnostics && projection->Ratios.size() == 1) {
+                            streamDiagnostics->IORatio = factor;
+                        }
+                    }
+
+                    const double supportedBytes = streamMeasurements->UsedInflatedBytes + streamMeasurements->BacklogHint;
+                    streamMeasurements->ProjectedBytes = std::min(
+                        projectedRate * durations.Drain,
+                        std::max(supportedBytes, projection->Production.Confirmed * durations.Drain));
                     if (streamDiagnostics) {
-                        streamDiagnostics->IORatio = ratio;
-                        streamDiagnostics->FastPathDemand = ratio * jobInputDemand;
+                        streamDiagnostics->FastPathDemand = streamMeasurements->FastPathDemand;
+                        streamDiagnostics->ProjectedRate = projectedRate;
+                        streamDiagnostics->SupportedBytes = supportedBytes;
+                        streamDiagnostics->ProductionRate = projection->Production.Confirmed;
                     }
                 }
-                // The producer cycle still sets the BDP floor; acknowledgements use
-                // their separate structural bucket in planStream.
-                planStream(streamId, jobState.ComputationId, streamMeasurements, issuance, DynamicSpec_->OutputBuffer, /*isInput*/ false, epochCycleSeconds, &totalOutputDemand, streamDiagnostics);
-            }
+
+                planStream(durations, streamMeasurements, issuance, DynamicSpec_->OutputBuffer, /*isInput*/ false, &totalOutputDemand, streamDiagnostics);
+            });
 
             for (auto& [streamId, streamData] : jobState.Output.Streams) {
                 double producedRawRate = streamData.RawBytesRate.GetLastRate().value_or(0.0);
@@ -966,12 +1083,13 @@ private:
             issuance.Headroom = std::clamp(issuance.Headroom, minimumHeadroom, jobLimit);
 
             const int side = entry.IsInput ? 0 : 1;
+            const double shortTermBytes = entry.Demand * entry.Horizon;
             const i64 bdp = static_cast<i64>(std::min<double>(
                 jobLimit,
-                DynamicSpec_->V2GainEpochs * entry.Demand * entry.EpochCycleSeconds));
+                std::max({shortTermBytes, entry.StructuralBytes, entry.ProjectedBytes})));
             const i64 demandCap = static_cast<i64>(std::min<double>(
                 jobLimit,
-                std::max(entry.Demand * entry.MaxDurationSeconds, entry.PendingInflatedBytes)));
+                std::max({entry.IndependentDemand * entry.MaxDurationSeconds, entry.PendingInflatedBytes, static_cast<double>(bdp)})));
             const double probe = isProbingOutput(entry) && outputProbeCount > 0
                 ? pools[side] / (2 * outputProbeCount)
                 : 0;
@@ -1028,6 +1146,9 @@ private:
             if (entry.Diagnostics) {
                 entry.Diagnostics->ActiveBytes = active;
                 entry.Diagnostics->Utilization = utilization;
+                entry.Diagnostics->ShortTermBytes = shortTermBytes;
+                entry.Diagnostics->StructuralBytes = entry.StructuralBytes;
+                entry.Diagnostics->ProjectedBytes = entry.ProjectedBytes;
                 entry.Diagnostics->DemandFloor = bdp;
                 entry.Diagnostics->DemandDrainCap = demandCap;
                 entry.Diagnostics->FairShareProbe = probe;
@@ -1040,52 +1161,57 @@ private:
         std::array<std::array<double, 3>, 2> targetScales{};
         std::array<std::array<double, 3>, 2> growthScales{};
         std::array<double, 2> growthRoom{};
-        std::array<double, 2> growthAllocated{};
+        std::array<double, 2> remainingTargets = pools;
         for (int side = 0; side < 2; ++side) {
-            double remaining = pools[side];
-            for (int tier = 0; tier < 3; ++tier) {
-                double room = tier == 2 ? std::min(remaining, pools[side] / 2) : remaining;
-                double scale = totals[side][tier] > room ? room / totals[side][tier] : 1;
-                targetScales[side][tier] = scale;
-                for (auto& entry : plans) {
-                    if (entry.OverrideLimit || (entry.IsInput ? 0 : 1) != side) {
-                        continue;
-                    }
-                    entry.Targets[tier] = static_cast<i64>(entry.Claims[tier] * scale);
-                    remaining -= entry.Targets[tier];
-                }
-                remaining = std::max(remaining, 0.0);
+            growthRoom[side] = std::max(pools[side] - used[side], 0.0);
+        }
+
+        auto remainingGrowth = growthRoom;
+        for (int tier = 0; tier < 3; ++tier) {
+            for (int side = 0; side < 2; ++side) {
+                double room = tier == 2 ? std::min(remainingTargets[side], pools[side] / 2) : remainingTargets[side];
+                targetScales[side][tier] = totals[side][tier] > room ? room / totals[side][tier] : 1;
             }
 
-            // Targets may fall below occupied bytes; only acknowledged releases create growth room.
-            growthRoom[side] = std::max(pools[side] - used[side], 0.0);
-            remaining = growthRoom[side];
-            for (int tier = 0; tier < 3; ++tier) {
-                double total = 0;
-                for (auto& entry : plans) {
-                    if (entry.OverrideLimit || (entry.IsInput ? 0 : 1) != side) {
-                        continue;
-                    }
-                    i64 prefix = 0;
-                    for (int previous = 0; previous <= tier; ++previous) {
-                        prefix += entry.Targets[previous];
-                    }
-                    double previousGrowth = std::max(prefix - entry.Targets[tier] - entry.UsedInflatedBytes, 0.0);
-                    entry.Growth[tier] = static_cast<i64>(std::max(prefix - entry.UsedInflatedBytes, 0.0) - previousGrowth);
-                    total += entry.Growth[tier];
+            std::array<double, 2> totalGrowth{};
+            for (auto& entry : plans) {
+                if (entry.OverrideLimit) {
+                    continue;
                 }
-                double scale = total > remaining ? remaining / total : 1;
-                growthScales[side][tier] = scale;
-                for (auto& entry : plans) {
-                    if (entry.OverrideLimit || (entry.IsInput ? 0 : 1) != side) {
-                        continue;
-                    }
-                    entry.Growth[tier] = static_cast<i64>(entry.Growth[tier] * scale);
-                    remaining -= entry.Growth[tier];
+
+                const int side = entry.IsInput ? 0 : 1;
+                entry.Targets[tier] = static_cast<i64>(entry.Claims[tier] * targetScales[side][tier]);
+                remainingTargets[side] -= entry.Targets[tier];
+
+                // Targets may fall below occupied bytes; only acknowledged releases create growth room.
+                i64 prefix = 0;
+                for (int previous = 0; previous <= tier; ++previous) {
+                    prefix += entry.Targets[previous];
                 }
-                remaining = std::max(remaining, 0.0);
+
+                double previousGrowth = std::max(prefix - entry.Targets[tier] - entry.UsedInflatedBytes, 0.0);
+                entry.Growth[tier] = static_cast<i64>(std::max(prefix - entry.UsedInflatedBytes, 0.0) - previousGrowth);
+                totalGrowth[side] += entry.Growth[tier];
             }
-            growthAllocated[side] = growthRoom[side] - remaining;
+
+            for (int side = 0; side < 2; ++side) {
+                remainingTargets[side] = std::max(remainingTargets[side], 0.0);
+                growthScales[side][tier] = totalGrowth[side] > remainingGrowth[side] ? remainingGrowth[side] / totalGrowth[side] : 1;
+            }
+
+            for (auto& entry : plans) {
+                if (entry.OverrideLimit) {
+                    continue;
+                }
+
+                const int side = entry.IsInput ? 0 : 1;
+                entry.Growth[tier] = static_cast<i64>(entry.Growth[tier] * growthScales[side][tier]);
+                remainingGrowth[side] -= entry.Growth[tier];
+            }
+
+            for (int side = 0; side < 2; ++side) {
+                remainingGrowth[side] = std::max(remainingGrowth[side], 0.0);
+            }
         }
 
         if (diagnostics) {
@@ -1099,7 +1225,7 @@ private:
                 pool.FloorScale = targetScales[side][1];
                 pool.SpeculativeScale = targetScales[side][2];
                 pool.GrowthRoom = growthRoom[side];
-                pool.AllocatedGrowth = growthAllocated[side];
+                pool.AllocatedGrowth = growthRoom[side] - remainingGrowth[side];
                 pool.DemandGrowthScale = growthScales[side][0];
                 pool.FloorGrowthScale = growthScales[side][1];
                 pool.SpeculativeGrowthScale = growthScales[side][2];
@@ -1120,7 +1246,6 @@ private:
                                                 : entry.WantedLimitReason;
             if (!entry.OverrideLimit) {
                 wanted = std::min(target, static_cast<i64>(entry.UsedInflatedBytes) + increment);
-                issuance.PoolCut = wanted < entry.WantedLimit;
                 if (wanted < target) {
                     decision = EBufferLimitDecision::PoolRoom;
                 } else if (target < entry.WantedLimit) {
@@ -1128,12 +1253,14 @@ private:
                         : entry.Targets[1] < entry.Claims[1]      ? EBufferLimitDecision::FloorScale
                                                                   : EBufferLimitDecision::SpeculativeScale;
                 }
-                if (entry.WantedLimit > entry.UsedInflatedBytes && increment == 0 &&
-                    wanted > 0 && wanted == entry.UsedInflatedBytes)
+                if (increment == 0 && wanted > 0 && wanted == entry.UsedInflatedBytes &&
+                    (entry.WantedLimit > entry.UsedInflatedBytes || growthRoom[side] == 0))
                 {
                     --wanted;
                     decision = EBufferLimitDecision::ResidentMinusOne;
                 }
+
+                issuance.PoolCut = wanted < entry.WantedLimit;
                 if (const i64 guarantee = (*entry.Spec)->JobGuarantee; wanted < guarantee) {
                     wanted = guarantee;
                     decision = EBufferLimitDecision::JobGuarantee;
@@ -1177,7 +1304,7 @@ private:
     static void FillPlanDiagnostics(const TStreamPlan& entry)
     {
         auto& diagnostics = *entry.Diagnostics;
-        diagnostics.EpochCycleSeconds = entry.EpochCycleSeconds;
+        diagnostics.BatchSeconds = entry.BatchSeconds;
         diagnostics.MaxDurationSeconds = entry.MaxDurationSeconds;
         diagnostics.AutomaticDurationApplied = entry.AutomaticDurationApplied;
         diagnostics.OverrideLimit = entry.OverrideLimit;
@@ -1232,6 +1359,18 @@ void TBufferStreamDiagnostics::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("fast_path_demand", &TThis::FastPathDemand)
         .Default();
+    registrar.Parameter("projected_rate", &TThis::ProjectedRate)
+        .Default();
+    registrar.Parameter("supported_bytes", &TThis::SupportedBytes)
+        .Default();
+    registrar.Parameter("production_rate", &TThis::ProductionRate)
+        .Default();
+    registrar.Parameter("short_term_bytes", &TThis::ShortTermBytes)
+        .Default();
+    registrar.Parameter("structural_bytes", &TThis::StructuralBytes)
+        .Default();
+    registrar.Parameter("projected_bytes", &TThis::ProjectedBytes)
+        .Default();
     registrar.Parameter("offered_rate", &TThis::OfferedRate)
         .Default();
     registrar.Parameter("max_drain_rate", &TThis::MaxDrainRate)
@@ -1258,7 +1397,7 @@ void TBufferStreamDiagnostics::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("smoothed_demand", &TThis::SmoothedDemand)
         .Default();
-    registrar.Parameter("epoch_cycle_seconds", &TThis::EpochCycleSeconds)
+    registrar.Parameter("batch_seconds", &TThis::BatchSeconds)
         .Default();
     registrar.Parameter("max_duration_seconds", &TThis::MaxDurationSeconds)
         .Default();
@@ -1347,10 +1486,6 @@ void TBufferPoolDiagnostics::Register(TRegistrar registrar)
 void TJobBufferDiagnostics::Register(TRegistrar registrar)
 {
     registrar.Parameter("computation_id", &TThis::ComputationId)
-        .Default();
-    registrar.Parameter("median_epoch_cycle_seconds", &TThis::MedianEpochCycleSeconds)
-        .Default();
-    registrar.Parameter("smoothed_epoch_cycle_seconds", &TThis::SmoothedEpochCycleSeconds)
         .Default();
     registrar.Parameter("input_demand", &TThis::InputDemand)
         .Default();

@@ -8,6 +8,8 @@
 
 #include <library/cpp/yt/system/spin_lock.h>
 
+#include <util/generic/function_ref.h>
+
 namespace NYT::NFlow::NWorker {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -54,10 +56,59 @@ DEFINE_REFCOUNTED_TYPE(TLineageTracker);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Per-job input and attributed output bytes, published only after the epoch commits.
+class TBufferIOTracker
+    : public TRefCounted
+{
+public:
+    struct TVolumes
+    {
+        double Input = 0;
+        double Output = 0;
+    };
+
+    using TInputVolumeMap = THashMap<TStreamId, TVolumes>;
+    using TOutputVolumeMap = THashMap<TStreamId, TInputVolumeMap>;
+
+    struct TEdge
+    {
+        TStreamId Output;
+        TStreamId Parent;
+        TVolumes Volumes;
+    };
+
+    struct TCommitted
+    {
+        std::optional<TEdge> Edge;
+        TLineageDelta Single;
+        TOutputVolumeMap Totals;
+
+        void ForEachInput(
+            const TStreamId& output,
+            TFunctionRef<void(const TStreamId&, TVolumes)> callback) const;
+    };
+
+    void Reset(bool enabled);
+    void SetPendingDelta(TLineageDelta delta);
+    void Commit();
+    TCommitted TakeCommitted();
+
+private:
+    YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
+    bool Enabled_ = false;
+    TLineageDelta Pending_;
+    TCommitted Committed_;
+};
+
+DEFINE_REFCOUNTED_TYPE(TBufferIOTracker);
+
+////////////////////////////////////////////////////////////////////////////////
+
 IJobLineageTrackerPtr CreateJobLineageTracker(
     TLineageTrackerPtr lineageTracker,
     TComputationId computationId,
-    TComputationSpecPtr computationSpec);
+    TComputationSpecPtr computationSpec,
+    TBufferIOTrackerPtr ioTracker = nullptr);
 
 ////////////////////////////////////////////////////////////////////////////////
 

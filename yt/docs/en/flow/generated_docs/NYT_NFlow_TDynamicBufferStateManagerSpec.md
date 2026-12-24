@@ -31,7 +31,7 @@ Adapts buffer limits to the load on each stream. Set to `false` to use V1. ||
 #|
 || `epoch_cycle_window_samples` | **Type**: `int`
 **Default value**: `16`
-Number of recent job epochs used to estimate the typical epoch duration. ||
+Deprecated. This parameter has no effect on buffer limits. ||
 || `max_rate_estimator_buckets` | **Type**: `int`
 **Default value**: `8`
 Number of recent intervals used to estimate drain rates in V2. Changing this value resets the estimates. ||
@@ -40,7 +40,7 @@ Number of recent intervals used to estimate drain rates in V2. Changing this val
 Minimum interval between checks for updated buffer estimates to save for job restarts. ||
 || `v2_gain_epochs` | **Type**: `double`
 **Default value**: `2.0`
-Target number of epochs of data to buffer in V2. ||
+Number of `batch_duration` intervals V2 uses to estimate short-term buffer needs. Omitting `batch_duration` uses its default of one second. Setting it to zero makes V2 use `manage_period` instead. The total duration cannot exceed the sizing window for the stream. ||
 || `v2_use_offered_rate` | **Type**: `bool`
 **Default value**: `true`
 Includes the estimated incoming data rate in V2 demand estimates. For input buffers, the worker calculates this rate from data volumes and timestamps. For source output buffers, it uses the rate reported by the source, if available. Disable if the rate is consistently overestimated. ||

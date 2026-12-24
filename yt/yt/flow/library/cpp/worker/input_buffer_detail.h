@@ -127,7 +127,6 @@ public:
     TInputBuffer(
         TJobId jobId,
         NFlow::TStreamLimitUsageStateMap streamLimitUsageStates,
-        NFlow::TEpochCycleTrackerPtr epochCycleTracker,
         THashMap<TStreamId, NFlow::TOfferedRateEstimatorPtr> offeredRateEstimators,
         TComputationSpecPtr computationSpec,
         TComputationId computationId,
@@ -211,13 +210,9 @@ private:
     std::atomic<TInstant> NotFullBatchDeadline_ = TInstant::Zero();
     TAtomicObject<TPromise<void>> BatchDelayInterrupted_;
 
-    const NFlow::TEpochCycleTrackerPtr EpochCycleTracker_;
     //! Injected clock for status sampling and connection activity. Batch delays use
     //! the wall clock required by #TDelayedExecutor.
     const std::function<TInstant()> TimeProvider_;
-    // Drain-cycle sampling: a cycle spans consecutive non-empty batch extractions,
-    // idle waits included (see the rationale in ExtractBatch).
-    std::optional<TInstant> PrevBatchInstant_;
 
     TMessageTransferingInfoPtr MessageTransferingInfo_;
 

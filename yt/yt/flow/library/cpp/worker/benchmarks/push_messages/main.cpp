@@ -4,8 +4,6 @@
 #include <yt/yt/flow/library/cpp/worker/message_service.h>
 #include <yt/yt/flow/library/cpp/worker/traced_invoker.h>
 
-#include <yt/yt/flow/library/cpp/buffers/epoch_cycle_tracker.h>
-
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/job_directory.h>
 #include <yt/yt/flow/library/cpp/common/message_batch.h>
@@ -122,7 +120,6 @@ public:
             auto buffer = CreateInputBuffer(
                 jobId,
                 std::move(usage),
-                New<TEpochCycleTracker>(),
                 /*offeredRateEstimators*/ {},
                 computation,
                 ComputationId,

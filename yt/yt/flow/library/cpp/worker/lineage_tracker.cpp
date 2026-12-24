@@ -16,22 +16,50 @@ public:
     TJobLineageTracker(
         TLineageTrackerPtr lineageTracker,
         TComputationId computationId,
-        TComputationSpecPtr computationSpec)
+        TComputationSpecPtr computationSpec,
+        TBufferIOTrackerPtr ioTracker)
         : LineageTracker_(std::move(lineageTracker))
         , ComputationId_(std::move(computationId))
         , ComputationSpec_(std::move(computationSpec))
+        , IOTracker_(std::move(ioTracker))
     { }
 
     void Add(TLineageDelta delta) override
     {
         LineageTracker_->Add(ComputationId_, ComputationSpec_, delta);
+        if (IOTracker_) {
+            IOTracker_->SetPendingDelta(std::move(delta));
+        }
     }
 
 private:
     const TLineageTrackerPtr LineageTracker_;
     const TComputationId ComputationId_;
     const TComputationSpecPtr ComputationSpec_;
+    const TBufferIOTrackerPtr IOTracker_;
 };
+
+TBufferIOTracker::TVolumes GetVolumes(const TLineageDeltaValue& value)
+{
+    return {
+        .Input = value.InputByteSize + value.InputCount * InputMessageExtraTechnicalMemoryCost,
+        .Output = value.ByteSize + value.Count * OutputMessageExtraTechnicalMemoryCost,
+    };
+}
+
+void AccumulateInputs(
+    TBufferIOTracker::TInputVolumeMap* totals,
+    const THashMap<TStreamId, TLineageDeltaValue>& parents)
+{
+    for (const auto& [parent, value] : parents) {
+        auto volumes = GetVolumes(value);
+        if (volumes.Input > 0) {
+            auto& total = (*totals)[parent];
+            total.Input += volumes.Input;
+            total.Output += volumes.Output;
+        }
+    }
+}
 
 } // namespace
 
@@ -143,15 +171,132 @@ TLineageRatios TLineageTracker::DoGetRatios(TInstant now)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TBufferIOTracker::Reset(bool enabled)
+{
+    auto guard = Guard(Lock_);
+    Enabled_ = enabled;
+    Pending_.clear();
+    Committed_ = {};
+}
+
+void TBufferIOTracker::SetPendingDelta(TLineageDelta delta)
+{
+    auto guard = Guard(Lock_);
+    if (Enabled_) {
+        // Transform and SwiftMap each register one result per serialized iteration.
+        Pending_.swap(delta);
+    }
+}
+
+void TBufferIOTracker::Commit()
+{
+    TLineageDelta first;
+    TLineageDelta delta;
+    auto guard = Guard(Lock_);
+    if (Pending_.empty()) {
+        return;
+    }
+
+    delta.swap(Pending_);
+    if (Committed_.Single.empty() && Committed_.Totals.empty()) {
+        // Keep a lone edge inline so the job can release its delta before the manager tick.
+        auto& edge = Committed_.Edge;
+        if (delta.size() == 1 && delta.begin()->second.size() == 1) {
+            const auto& [output, parents] = *delta.begin();
+            const auto& [parent, value] = *parents.begin();
+            auto volumes = GetVolumes(value);
+            if (!(volumes.Input > 0)) {
+                return;
+            }
+
+            if (!edge) {
+                edge = TEdge{
+                    .Output = output,
+                    .Parent = parent,
+                    .Volumes = volumes,
+                };
+                return;
+            }
+
+            if (edge->Output == output && edge->Parent == parent) {
+                edge->Volumes.Input += volumes.Input;
+                edge->Volumes.Output += volumes.Output;
+                return;
+            }
+        }
+
+        // A single commit between ticks needs no second copy of the edge map.
+        if (!edge) {
+            Committed_.Single.swap(delta);
+            return;
+        }
+
+        Committed_.Totals[edge->Output][edge->Parent] = edge->Volumes;
+        edge.reset();
+    }
+
+    first.swap(Committed_.Single);
+    for (const auto* batch : {&first, &delta}) {
+        for (const auto& [output, parents] : *batch) {
+            AccumulateInputs(&Committed_.Totals[output], parents);
+        }
+    }
+}
+
+TBufferIOTracker::TCommitted TBufferIOTracker::TakeCommitted()
+{
+    auto guard = Guard(Lock_);
+    return std::exchange(Committed_, {});
+}
+
+void TBufferIOTracker::TCommitted::ForEachInput(
+    const TStreamId& output,
+    TFunctionRef<void(const TStreamId&, TVolumes)> callback) const
+{
+    if (Edge) {
+        if (Edge->Output == output) {
+            callback(Edge->Parent, Edge->Volumes);
+        }
+        return;
+    }
+
+    const auto* inputs = Totals.FindPtr(output);
+    TInputVolumeMap totals;
+    if (const auto* parents = Single.FindPtr(output)) {
+        if (parents->size() == 1) {
+            const auto& [parent, value] = *parents->begin();
+            auto volumes = GetVolumes(value);
+            if (volumes.Input > 0) {
+                callback(parent, volumes);
+            }
+            return;
+        }
+
+        // Match the summation order of the aggregated path for multiple parents.
+        AccumulateInputs(&totals, *parents);
+        inputs = &totals;
+    }
+
+    if (inputs) {
+        for (const auto& [parent, volumes] : *inputs) {
+            callback(parent, volumes);
+        }
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 IJobLineageTrackerPtr CreateJobLineageTracker(
     TLineageTrackerPtr lineageTracker,
     TComputationId computationId,
-    TComputationSpecPtr computationSpec)
+    TComputationSpecPtr computationSpec,
+    TBufferIOTrackerPtr ioTracker)
 {
     return New<TJobLineageTracker>(
         std::move(lineageTracker),
         std::move(computationId),
-        std::move(computationSpec));
+        std::move(computationSpec),
+        std::move(ioTracker));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

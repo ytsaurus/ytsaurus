@@ -10,7 +10,6 @@
 #include "private.h"
 #include <yt/yt/flow/library/cpp/computation/stores/output_store.h>
 
-#include <yt/yt/flow/library/cpp/buffers/epoch_cycle_tracker.h>
 #include <yt/yt/flow/library/cpp/common/computation.h>
 #include <yt/yt/flow/library/cpp/common/distributing_tracker.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
@@ -164,7 +163,6 @@ public:
             CreateInputBuffer(
                 JobSpec_->Job->JobId,
                 StreamLimitUsageStates_.Input,
-                StreamLimitUsageStates_.InputEpochCycleTracker,
                 StreamLimitUsageStates_.InputOfferedRateEstimators,
                 JobSpec_->ComputationSpec,
                 JobSpec_->Partition->ComputationId,
@@ -634,6 +632,10 @@ public:
 
     void Commit()
     {
+        if (StreamLimitUsageStates_.IOTracker) {
+            StreamLimitUsageStates_.IOTracker->Commit();
+        }
+
         CommittedEpochCount_.fetch_add(1, std::memory_order::relaxed);
         std::deque<TDistributorOutputMessage> toDistribute;
         {
@@ -871,7 +873,8 @@ private:
         computationContext->JobLineageTracker = CreateJobLineageTracker(
             jobContext->LineageTracker,
             jobSpec->Partition->ComputationId,
-            jobSpec->ComputationSpec);
+            jobSpec->ComputationSpec,
+            StreamLimitUsageStates_.IOTracker);
         auto dynamicComputationContext = New<TDynamicComputationContext>();
         dynamicComputationContext->SpecGeneration = specGeneration;
         dynamicComputationContext->DynamicComputationSpec = dynamicJobSpec->DynamicComputationSpec;

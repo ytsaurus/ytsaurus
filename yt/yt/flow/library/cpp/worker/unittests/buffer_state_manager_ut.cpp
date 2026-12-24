@@ -1,7 +1,7 @@
 #include <yt/yt/flow/library/cpp/worker/buffer_state_manager.h>
 #include <yt/yt/flow/library/cpp/worker/job_spec.h>
+#include <yt/yt/flow/library/cpp/worker/lineage_tracker.h>
 
-#include <yt/yt/flow/library/cpp/buffers/epoch_cycle_tracker.h>
 #include <yt/yt/flow/library/cpp/common/buffer_warmup.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/job_directory.h>
@@ -243,6 +243,33 @@ protected:
         manager->ManageBuffers();
     }
 
+    TBufferStreamDiagnostics ManageAndGetOutput(const IBufferStateManagerPtr& manager, TJobId jobId)
+    {
+        Manage(manager);
+        return GetOrCrash(GetOrCrash(manager->GetDiagnostics()->Jobs, jobId).OutputStreams, TStreamId("output"));
+    }
+
+    static TStreamBufferDurationSnapshotPtr MakeDurations(double batch, double chain)
+    {
+        auto snapshot = std::make_shared<TStreamBufferDurationSnapshot>();
+        snapshot->InputDurations[TComputationId("computation")].ChainSeconds = batch;
+        snapshot->Streams[TStreamId("output")].ChainSeconds = chain;
+        return snapshot;
+    }
+
+    static void CommitPair(const TJobStreamLimitUsageStates& states, double inputBytes, double outputBytes, double count = 0)
+    {
+        TLineageDelta delta;
+        delta[TStreamId("output")][TStreamId("input")] = {
+            .Count = count,
+            .ByteSize = outputBytes,
+            .InputCount = count,
+            .InputByteSize = inputBytes,
+        };
+        states.IOTracker->SetPendingDelta(std::move(delta));
+        states.IOTracker->Commit();
+    }
+
     static TStreamLimitUsageStatePtr RegisterOutput(
         const IBufferStateManagerPtr& manager,
         const char* name,
@@ -424,6 +451,9 @@ TScenarioResult RunScenario(const TScenarioOptions& options)
         timeProvider->GetProvider(),
         /*workerGroups*/ {},
         /*enablePeriodicManagement*/ false);
+    auto snapshot = std::make_shared<TStreamBufferDurationSnapshot>();
+    snapshot->InputDurations[TComputationId("computation")].ChainSeconds = options.EpochCycle.SecondsFloat();
+    manager->Reconfigure(spec, snapshot);
     TPartitionBufferWarmup warmup;
     if (options.SeedWarmup) {
         // The previous incarnation converged on the offered rate and this epoch cycle.
@@ -468,7 +498,6 @@ TScenarioResult RunScenario(const TScenarioOptions& options)
             }
             if (drained > 0) {
                 result.DrainedInLastEpoch = drained;
-                states.InputEpochCycleTracker->RecordCycle(options.EpochCycle);
             }
         }
 
@@ -572,10 +601,6 @@ TEST(TBufferStrategyComparison, LatencyBoundEpochs)
     auto v2 = RunScenario(options);
     PrintComparison("LatencyBoundEpochs", v1, v2);
 
-    // v2 settles on full steady epoch batches; v1 oscillates around the decayed
-    // EMA and loses input overall. The demand is measured on the job's own epoch
-    // (no wall-clock window), so a cold ramp costs about one epoch — within the
-    // 1-2 epoch cold-start goal — and is still faster than v1's oscillation.
     // The cold ramp leaves a backlog, so an epoch may drain a catch-up batch.
     const double idealEpochBatch = options.OfferedBytesPerSec * options.EpochCycle.SecondsFloat();
     EXPECT_GE(v2.DrainedInLastEpoch, static_cast<i64>(0.9 * idealEpochBatch));
@@ -584,17 +609,12 @@ TEST(TBufferStrategyComparison, LatencyBoundEpochs)
     ASSERT_TRUE(v1.TimeToSustained.has_value());
     EXPECT_LE(*v2.TimeToSustained, options.EpochCycle);
     EXPECT_LT(*v2.TimeToSustained, *v1.TimeToSustained);
-    // Both strategies drain full epochs at steady state here, so totals are close;
-    // v2's honest per-epoch ramp costs a couple percent up front (its edge is the
-    // faster sustain checked above, not raw total in this v1-survivable scenario).
     EXPECT_GE(v2.TotalAccepted, static_cast<i64>(0.95 * v1.TotalAccepted));
 }
 
 TEST(TBufferWarmupBehaviour, SeededRestartLatencyBound)
 {
-    // Warm restart of a latency-bound partition: with persisted demand and epoch
-    // cycle the very first issuance matches the previous steady state, so full
-    // throughput resumes within one epoch and without the bootstrap overshoot.
+    // Combine the persisted speed with the configured batch duration on the first tick.
     // A latency-bound pipeline is expected to raise max_duration above its epoch;
     // otherwise the seeded headroom is capped by the default 1 minute.
     TScenarioOptions options{
@@ -753,18 +773,63 @@ TEST_F(TBufferManagerTest, FullPoolEqualityClosesAdmissionBeforeGuarantees)
             for (int index = 0; index < 2; ++index) {
                 auto job = manager->RegisterJob(TJobId(TGuid::Create()), CreateJobSpec(TStreamId("input"), TStreamId("output")));
                 auto state = GetSideState(job, input, TStreamId(input ? "input" : "output"));
-                state->SetOfferedRawRate(100, 0);
                 state->Update(usage);
                 states.push_back(state);
             }
-            Manage(manager);
-            for (const auto& state : states) {
-                EXPECT_EQ(state->GetLimitBytes(), guarantee > 0 ? guarantee : 49);
-                EXPECT_EQ(state->IsUsageWithinLimits(usage), guarantee > 0);
+
+            for (i64 offered : {100, 50}) {
+                for (const auto& state : states) {
+                    state->SetOfferedRawRate(offered, /*messagesPerSecond*/ 0);
+                }
+
+                Manage(manager);
+
+                for (const auto& state : states) {
+                    EXPECT_EQ(state->GetLimitBytes(), guarantee > 0 ? guarantee : 49);
+                    EXPECT_EQ(state->IsUsageWithinLimits(usage), guarantee > 0);
+                }
             }
+
+            states[0]->Update(TStreamUsage{.CumulativeByteIn = 50, .CumulativeByteOut = 1});
+            Manage(manager);
+            EXPECT_EQ(states[1]->GetLimitBytes(), guarantee > 0 ? guarantee : 50);
+            EXPECT_TRUE(states[1]->IsUsageWithinLimits(usage));
         }
         side->JobGuarantee = NYTree::TSize(0);
     }
+}
+
+TEST_F(TBufferManagerTest, FullPoolEqualityDoesNotTurnAcksIntoOwnLimitDemand)
+{
+    Spec_->V2Floor = NYTree::TSize(1);
+    Spec_->OutputBuffer->FairSharePool = NYTree::TSize(100);
+    Spec_->OutputBuffer->JobLimit = NYTree::TSize(100);
+    Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(1);
+    auto manager = CreateManager();
+    const std::array outputs{RegisterOutput(manager, "first"), RegisterOutput(manager, "second")};
+    for (const auto& output : outputs) {
+        output->Update({.CumulativeByteIn = 50});
+        output->SetOfferedRawRate(100, /*messagesPerSecond*/ 0);
+    }
+
+    Manage(manager);
+
+    for (const auto& output : outputs) {
+        output->SetOfferedRawRate(50, /*messagesPerSecond*/ 0);
+    }
+
+    Manage(manager);
+
+    for (const auto& output : outputs) {
+        ASSERT_EQ(output->GetLimitBytes(), 49);
+        output->Update({.CumulativeByteIn = 50, .CumulativeByteOut = 50});
+        output->SetOfferedRawRate(/*bytesPerSecond*/ 0, /*messagesPerSecond*/ 0);
+    }
+
+    auto peer = RegisterOutput(manager, "peer");
+    peer->SetOfferedRawRate(100, /*messagesPerSecond*/ 0);
+    Manage(manager);
+    EXPECT_EQ(peer->GetLimitBytes(), 100);
 }
 
 TEST_F(TBufferManagerTest, DrainOnlyAfterAcceptedResidentDoesNotBecomeCleanPoolCutDemand)
@@ -1010,11 +1075,19 @@ TEST_F(TBufferManagerTest, LocalLimitDecisionReportsBindingDemandFloorAndDrainCa
     Spec_->OutputBuffer->FairSharePool = NYTree::TSize(1_GB);
     Spec_->V2Floor = NYTree::TSize(64_KB);
     for (bool drainCap : {false, true}) {
-        Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(drainCap ? 1 : 10);
+        Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(10);
+        Spec_->OutputBuffer->MinDuration = TDuration::Seconds(1);
+        Spec_->OutputBuffer->DurationMultiplier = 1;
         auto manager = CreateManager();
         auto jobId = TJobId(TGuid::Create());
         auto output = RegisterOutput(manager, "output", jobId);
         output->SetOfferedRawRate(1_MB, 0);
+        if (drainCap) {
+            auto snapshot = std::make_shared<TStreamBufferDurationSnapshot>();
+            snapshot->Streams[TStreamId("output")].ChainSeconds = 1;
+            manager->Reconfigure(Spec_, snapshot);
+            output->Update({.CumulativeByteIn = 2_MB});
+        }
         Manage(manager);
         const auto& stream = GetOrCrash(GetOrCrash(manager->GetDiagnostics()->Jobs, jobId).OutputStreams, TStreamId("output"));
         EXPECT_EQ(stream.LimitDecision, drainCap ? EBufferLimitDecision::DrainCap : EBufferLimitDecision::DemandFloor);
@@ -1276,6 +1349,7 @@ TEST_F(TBufferManagerTest, StableInputProjectionDoesNotReplicateSynchronousPeaks
             inputUsage.CumulativeByteOut = inputUsage.CumulativeByteIn;
             outputUsage.CumulativeByteIn += 1_MB;
             output->Update(outputUsage);
+            CommitPair(states, /*inputBytes*/ 1_MB, /*outputBytes*/ 1_MB);
             outputUsage.CumulativeByteOut = outputUsage.CumulativeByteIn;
         }
         input->Update(inputUsage);
@@ -1308,13 +1382,19 @@ TEST_F(TBufferManagerTest, MixedEpochNeighborsStaySane)
     auto manager = CreateManager();
 
     auto fastStates = manager->RegisterJob(TJobId(TGuid::Create()), CreateJobSpec(TStreamId("input"), TStreamId("output")));
-    auto slowStates = manager->RegisterJob(TJobId(TGuid::Create()), CreateJobSpec(TStreamId("input"), TStreamId("output")));
+    auto slowSpec = CreateJobSpec(TStreamId("input"), TStreamId("output"));
+    slowSpec->Partition->ComputationId = TComputationId("slow");
+    auto slowStates = manager->RegisterJob(TJobId(TGuid::Create()), slowSpec);
     auto fast = fastStates.Input.at(TStreamId("input"));
     auto slow = slowStates.Input.at(TStreamId("input"));
 
     constexpr i64 FastRate = 10_MB; // Per second, drained continuously; epoch 0.5 s.
     constexpr i64 SlowRate = 1_MB;  // Per second, drained in one burst per 180 s.
     constexpr int SlowEpoch = 180;
+    auto snapshot = std::make_shared<TStreamBufferDurationSnapshot>();
+    snapshot->InputDurations[TComputationId("computation")].ChainSeconds = 0.5;
+    snapshot->InputDurations[TComputationId("slow")].ChainSeconds = SlowEpoch;
+    manager->Reconfigure(Spec_, snapshot);
 
     TStreamUsage fastUsage;
     TStreamUsage slowUsage;
@@ -1327,7 +1407,6 @@ TEST_F(TBufferManagerTest, MixedEpochNeighborsStaySane)
         TimeProvider_->Set(Now_);
 
         // Fast job: full epoch twice a second, drains everything it admits.
-        fastStates.InputEpochCycleTracker->RecordCycle(TDuration::MilliSeconds(500));
         fastUsage.PendingInflatedBytes = 50_MB;
         while (fast->IsUsageWithinLimits(fastUsage) &&
             fastUsage.CumulativeByteIn - fastUsage.CumulativeByteOut < FastRate)
@@ -1355,7 +1434,6 @@ TEST_F(TBufferManagerTest, MixedEpochNeighborsStaySane)
             slowDrained += slowUsage.CumulativeByteIn - slowUsage.CumulativeByteOut;
             slowUsage.CumulativeByteOut = slowUsage.CumulativeByteIn;
             slow->Update(slowUsage);
-            slowStates.InputEpochCycleTracker->RecordCycle(TDuration::Seconds(SlowEpoch));
         }
 
         manager->ManageBuffers();
@@ -1374,8 +1452,7 @@ TEST_F(TBufferManagerTest, MixedEpochNeighborsStaySane)
     Cout << "MixedEpochNeighbors: fastLimit=" << fastLimit << " slowLimitBeforeDrain=" << slowLimit
          << " slowDrainedShare=" << static_cast<double>(slowDrained) / slowProduced << Endl;
 
-    // Fast job: needs ~gain*rate*epoch(=manage period floor) = 20 MB; must not be
-    // starved by the slow neighbor and must not balloon.
+    // The short horizon covers one second even though the fast batch lasts 0.5 s.
     EXPECT_GE(fastLimit, static_cast<i64>(10_MB));
     EXPECT_LE(fastLimit, static_cast<i64>(200_MB));
 
@@ -1400,6 +1477,9 @@ TEST_F(TBufferManagerTest, SlowProducerFeedsFastConsumer)
     Spec_->InputBuffer->FairSharePool = NYTree::TSize(3_GB);
     Spec_->InputBuffer->JobLimit = NYTree::TSize(500_MB);
     auto manager = CreateManager();
+    auto snapshot = std::make_shared<TStreamBufferDurationSnapshot>();
+    snapshot->InputDurations[TComputationId("computation")].ChainSeconds = 0.5;
+    manager->Reconfigure(Spec_, snapshot);
 
     auto states = manager->RegisterJob(TJobId(TGuid::Create()), CreateJobSpec(TStreamId("input"), TStreamId("output")));
     auto fast = states.Input.at(TStreamId("input"));
@@ -1439,7 +1519,6 @@ TEST_F(TBufferManagerTest, SlowProducerFeedsFastConsumer)
         }
         usage.PendingInflatedBytes = pendingBytes;
         usage.CumulativeByteOut = usage.CumulativeByteIn;
-        states.InputEpochCycleTracker->RecordCycle(TDuration::MilliSeconds(500));
         fast->Update(usage);
 
         manager->ManageBuffers();
@@ -1572,6 +1651,7 @@ TEST_F(TBufferManagerTest, SaturatedOutputKeepsProbingWithStableInputRatio)
         inputUsage.CumulativeByteIn += Rate;
         inputUsage.CumulativeByteOut = inputUsage.CumulativeByteIn;
         input->Update(inputUsage);
+        CommitPair(states, Rate, Rate);
         usage.CumulativeByteIn += Rate;
         usage.CumulativeByteOut = usage.CumulativeByteIn;
         output->Update(usage);
@@ -1587,6 +1667,7 @@ TEST_F(TBufferManagerTest, SaturatedOutputKeepsProbingWithStableInputRatio)
             inputUsage.CumulativeByteIn += Rate;
             inputUsage.CumulativeByteOut = inputUsage.CumulativeByteIn;
             input->Update(inputUsage);
+            CommitPair(states, Rate, Rate);
             usage.CumulativeByteIn += Rate;
             output->Update(usage);
         }
@@ -1774,12 +1855,12 @@ TEST_F(TBufferManagerTest, AutomaticWarmupKeepsDistinctInputAndOutputDurations)
     warmup.OutputSpeeds[TStreamId("output")] = Rate;
     manager->SeedJob(jobId, warmup);
     manager->SeedJob(secondJobId, warmup);
-    EXPECT_EQ(manager->GetJobWarmup(jobId).EpochCycleSeconds, 100);
+    EXPECT_EQ(manager->GetJobWarmup(jobId).EpochCycleSeconds, 0);
     GetOrCrash(states.Input, TStreamId("input"))->Update(TStreamUsage{.CumulativeByteIn = 1_MB});
     GetOrCrash(secondStates.Input, TStreamId("input"))->Update(TStreamUsage{.CumulativeByteIn = 1_MB});
     Manage(manager);
     EXPECT_EQ(GetOrCrash(states.Input, TStreamId("input"))->GetLimitBytes(), 2 * Rate);
-    EXPECT_EQ(GetOrCrash(states.Output, TStreamId("output"))->GetLimitBytes(), 20 * Rate);
+    EXPECT_EQ(GetOrCrash(states.Output, TStreamId("output"))->GetLimitBytes(), 4 * Rate);
     EXPECT_EQ(GetOrCrash(secondStates.Input, TStreamId("input"))->GetLimitBytes(), 7 * Rate);
 
     auto updatedSnapshot = std::make_shared<TStreamBufferDurationSnapshot>(*snapshot);
@@ -1795,10 +1876,11 @@ TEST_F(TBufferManagerTest, AutomaticSideSettingsReconfigureWithoutResettingWarmu
     constexpr i64 Rate = 1_MB;
     Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(100);
     Spec_->OutputBuffer->MinDuration = TDuration::Seconds(1);
-    Spec_->OutputBuffer->DurationMultiplier = 1;
+    Spec_->OutputBuffer->DurationMultiplier = 0.2;
     auto manager = CreateManager();
     auto snapshot = std::make_shared<TStreamBufferDurationSnapshot>();
-    snapshot->Streams[TStreamId("output")].ChainSeconds = 2;
+    snapshot->InputDurations[TComputationId("computation")].ChainSeconds = 10;
+    snapshot->Streams[TStreamId("output")].ChainSeconds = 10;
     manager->Reconfigure(Spec_, snapshot);
     auto jobId = TJobId(TGuid::Create());
     auto output = GetOrCrash(
@@ -1812,7 +1894,7 @@ TEST_F(TBufferManagerTest, AutomaticSideSettingsReconfigureWithoutResettingWarmu
     EXPECT_EQ(output->GetLimitBytes(), 2 * Rate);
 
     auto changed = NYTree::CloneYsonStruct(Spec_);
-    changed->OutputBuffer->DurationMultiplier = 3;
+    changed->OutputBuffer->DurationMultiplier = 0.6;
     manager->Reconfigure(changed, snapshot);
     Manage(manager);
     EXPECT_EQ(output->GetLimitBytes(), 6 * Rate);
@@ -2311,8 +2393,6 @@ TEST_F(TBufferManagerTest, StalledOutputsReleasePoolOnlyAfterRealAcknowledgement
     EXPECT_GE(healthy->GetLimitBytes(), Pool / 4);
 }
 
-// The input side does know its extraction cycle and keeps the explicit
-// demand * max_duration safety cap.
 TEST_F(TBufferManagerTest, InputProbeStillRespectsMaxDuration)
 {
     constexpr i64 Rate = 1_MB;
@@ -2340,6 +2420,227 @@ TEST_F(TBufferManagerTest, InputProbeStillRespectsMaxDuration)
     EXPECT_LE(input->GetLimitBytes(), Rate * Spec_->InputBuffer->MaxDuration.Seconds());
 }
 
+TEST_F(TBufferManagerTest, ConfiguredBatchControlsShortHorizonAndResetsPeak)
+{
+    Spec_->EnableOrchidDiagnostics = true;
+    Spec_->OutputBuffer->JobLimit = NYTree::TSize(3_MB);
+    Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(20);
+    auto manager = CreateManager();
+    auto jobId = TJobId(TGuid::Create());
+    auto output = RegisterOutput(manager, "output", jobId);
+    auto reconfigure = [&] (double batch, double chain) {
+        manager->Reconfigure(Spec_, MakeDurations(batch, chain));
+        return ManageAndGetOutput(manager, jobId);
+    };
+
+    output->SetOfferedRawRate(1_MB, /*messagesPerSecond*/ 0);
+    auto first = reconfigure(/*batch*/ 0, /*chain*/ 301);
+    EXPECT_EQ(first.DemandFloor, 2_MB);
+    EXPECT_EQ(first.DrainBucketSeconds, 20);
+    output->Update({.CumulativeByteIn = 2_MB});
+    output->Update({.CumulativeByteIn = 2_MB, .CumulativeByteOut = 2_MB});
+    EXPECT_EQ(reconfigure(/*batch*/ 0, /*chain*/ 301).ObservedPeakDrainRate, 2_MB);
+    auto shorter = reconfigure(/*batch*/ 0.25, /*chain*/ 301);
+    EXPECT_FALSE(shorter.ObservedPeakDrainRate);
+    EXPECT_EQ(shorter.DemandFloor, 512_KB);
+    EXPECT_EQ(reconfigure(/*batch*/ 0.25, /*chain*/ 301).ObservedPeakDrainRate, 0);
+    EXPECT_FALSE(reconfigure(/*batch*/ 0.25, /*chain*/ 2).ObservedPeakDrainRate);
+
+    auto info = New<TMessageTransferingInfo>();
+    info->SpeedStatistics.StreamSpeed1d[TStreamId("output")].ProcessedBytesPerSecond = 1_MB + 1;
+    manager->UpdateMessageTransferingInfo(info);
+    auto capped = reconfigure(/*batch*/ 0.25, /*chain*/ 4);
+    EXPECT_EQ(capped.ShortTermBytes, 512_KB + 0.5);
+    EXPECT_EQ(capped.StructuralBytes, 4_MB + 4);
+    EXPECT_EQ(capped.ProjectedBytes, 0);
+    EXPECT_EQ(capped.DemandFloor, 3_MB);
+}
+
+TEST_F(TBufferManagerTest, ProjectionBeyondSupportedBytesRequiresConsecutiveProduction)
+{
+    Spec_->EnableOrchidDiagnostics = true;
+    Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(900);
+    Spec_->DemandWindow = TDuration::Seconds(900);
+    Spec_->OutputBuffer->FairSharePool = NYTree::TSize(32_MB);
+    auto manager = CreateManager();
+    manager->Reconfigure(Spec_, MakeDurations(/*batch*/ 1, /*chain*/ 301));
+    auto jobId = TJobId(TGuid::Create());
+    auto states = manager->RegisterJob(jobId, CreateJobSpec(TStreamId("input"), TStreamId("output")));
+    auto input = GetOrCrash(states.Input, TStreamId("input"));
+    auto output = GetOrCrash(states.Output, TStreamId("output"));
+    auto peer = RegisterOutput(manager, "peer");
+    peer->SetOfferedRawRate(8_MB, /*messagesPerSecond*/ 0);
+    input->SetOfferedInflatedBytesPerSecond(1_MB);
+
+    CommitPair(states, /*inputBytes*/ 1_MB, /*outputBytes*/ 1_MB);
+    output->Update({.CumulativeByteIn = 1_MB});
+    auto first = ManageAndGetOutput(manager, jobId);
+    EXPECT_EQ(first.ProjectedBytes, 1_MB);
+    EXPECT_EQ(first.DemandFloor, 2_MB);
+    EXPECT_EQ(first.DemandDrainCap, 2_MB);
+    EXPECT_EQ(peer->GetLimitBytes(), 16_MB);
+
+    // Bytes committed before the first tick must not fill the following idle interval.
+    EXPECT_EQ(ManageAndGetOutput(manager, jobId).ProductionRate, 0);
+    CommitPair(states, /*inputBytes*/ 1_MB, /*outputBytes*/ 1_MB);
+    output->Update({.CumulativeByteIn = 2_MB});
+    auto isolated = ManageAndGetOutput(manager, jobId);
+    EXPECT_EQ(isolated.ProductionRate, 0);
+    EXPECT_EQ(isolated.ProjectedBytes, 2_MB);
+    EXPECT_EQ(peer->GetLimitBytes(), 16_MB);
+    CommitPair(states, /*inputBytes*/ 1_MB, /*outputBytes*/ 10'000);
+    output->Update({.CumulativeByteIn = 2_MB + 10'000});
+    auto second = ManageAndGetOutput(manager, jobId);
+    EXPECT_EQ(second.ProductionRate, 10'000);
+    EXPECT_EQ(second.ProjectedBytes, 3'010'000);
+    EXPECT_EQ(second.DemandFloor, 3'010'000);
+    EXPECT_EQ(ManageAndGetOutput(manager, jobId).ProductionRate, 0);
+    EXPECT_EQ(ManageAndGetOutput(manager, jobId).ProjectedBytes, 2_MB + 10'000);
+
+    CommitPair(states, /*inputBytes*/ 1_MB, /*outputBytes*/ 1_MB);
+    output->Update({.CumulativeByteIn = 3_MB + 10'000});
+    Manage(manager);
+    CommitPair(states, /*inputBytes*/ 1_MB, /*outputBytes*/ 1_MB);
+    output->Update({.CumulativeByteIn = 4_MB + 10'000});
+    auto active = ManageAndGetOutput(manager, jobId);
+    ASSERT_EQ(active.ProductionRate, 1_MB);
+
+    manager->Reconfigure(Spec_, MakeDurations(/*batch*/ 2, /*chain*/ 301));
+    auto reset = ManageAndGetOutput(manager, jobId);
+    EXPECT_EQ(reset.ProductionRate, 0);
+    EXPECT_EQ(reset.IORatio, active.IORatio);
+    EXPECT_EQ(reset.ProjectedBytes, 4_MB + 10'000);
+}
+
+TEST_F(TBufferManagerTest, SparseFanoutLeavesPeerRoomUntilProductionContinues)
+{
+    Spec_->OutputBuffer->FairSharePool = NYTree::TSize(16_MB);
+    Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(900);
+    auto manager = CreateManager();
+    manager->Reconfigure(Spec_, MakeDurations(/*batch*/ 1, /*chain*/ 301));
+    std::vector<TJobStreamLimitUsageStates> jobs;
+    for (int index = 0; index < 8; ++index) {
+        auto& job = jobs.emplace_back(manager->RegisterJob(
+            TJobId(TGuid::Create()),
+            CreateJobSpec(TStreamId("input"), TStreamId("output"))));
+        GetOrCrash(job.Input, TStreamId("input"))->SetOfferedInflatedBytesPerSecond(10'000'000);
+    }
+
+    Manage(manager);
+    auto peer = RegisterOutput(manager, "peer");
+    peer->SetOfferedRawRate(8_MB, /*messagesPerSecond*/ 0);
+    for (const auto& job : jobs) {
+        CommitPair(job, /*inputBytes*/ 19'200'000, /*outputBytes*/ 19'200);
+        GetOrCrash(job.Output, TStreamId("output"))->Update({.CumulativeByteIn = 19'200});
+    }
+
+    for (int second = 0; second < 10; ++second) {
+        Manage(manager);
+        EXPECT_GE(peer->GetLimitBytes(), 15_MB);
+        for (const auto& job : jobs) {
+            auto output = GetOrCrash(job.Output, TStreamId("output"));
+            EXPECT_EQ(output->GetDemandBytes(), 20'000);
+            EXPECT_GT(output->GetLimitBytes(), 19'200);
+        }
+    }
+
+    TStreamUsage usage{.CumulativeByteIn = 19'200, .CumulativeByteOut = 19'200};
+    for (int batch = 1; batch <= 2; ++batch) {
+        usage.CumulativeByteIn += 9600;
+        for (const auto& job : jobs) {
+            CommitPair(job, /*inputBytes*/ 9'600'000, /*outputBytes*/ 9600);
+            GetOrCrash(job.Output, TStreamId("output"))->Update(usage);
+        }
+
+        Manage(manager);
+    }
+
+    EXPECT_GT(peer->GetLimitBytes(), 6_MB);
+    for (const auto& job : jobs) {
+        auto output = GetOrCrash(job.Output, TStreamId("output"));
+        EXPECT_EQ(output->GetDemandBytes(), 9600 * 301);
+        EXPECT_GT(output->GetLimitBytes(), 1_MB);
+    }
+}
+
+TEST_F(TBufferManagerTest, FirstCommitProjectsOnlyRelatedInputsAndExpires)
+{
+    Spec_->EnableOrchidDiagnostics = true;
+    Spec_->DemandWindow = TDuration::Seconds(900);
+    auto manager = CreateManager();
+    auto jobId = TJobId(TGuid::Create());
+    auto jobSpec = CreateJobSpec(TStreamId("input"), TStreamId("output"));
+    jobSpec->ComputationSpec->InputStreamIds.insert(TStreamId("other"));
+    auto states = manager->RegisterJob(jobId, jobSpec);
+    GetOrCrash(states.Input, TStreamId("other"))->SetOfferedInflatedBytesPerSecond(1_GB);
+    auto input = GetOrCrash(states.Input, TStreamId("input"));
+    input->SetOfferedInflatedBytesPerSecond(10'000'000);
+    input->Update({.PendingInflatedBytes = 20'000'000});
+
+    TLineageDelta delta;
+    auto& parents = delta[TStreamId("output")];
+    parents[TStreamId("input")] = {.Count = 4, .ByteSize = 2400, .InputCount = 10'000, .InputByteSize = 3'600'000};
+    parents[TStreamId("timer")] = {.Count = 5000, .InputCount = 1};
+    states.IOTracker->SetPendingDelta(std::move(delta));
+    EXPECT_EQ(ManageAndGetOutput(manager, jobId).FastPathDemand, 0);
+    states.IOTracker->Commit();
+    auto first = ManageAndGetOutput(manager, jobId);
+    EXPECT_DOUBLE_EQ(first.IORatio, 0.001);
+    EXPECT_DOUBLE_EQ(first.FastPathDemand, 10'000);
+    EXPECT_DOUBLE_EQ(first.SupportedBytes, 20'000);
+    CommitPair(states, /*inputBytes*/ 9'600'000, /*outputBytes*/ 0);
+    CommitPair(states, /*inputBytes*/ 0, /*outputBytes*/ 1_GB);
+    EXPECT_NEAR(ManageAndGetOutput(manager, jobId).FastPathDemand, 4'997, 1);
+    Now_ += TDuration::Seconds(900);
+    CommitPair(states, /*inputBytes*/ 1_MB, /*outputBytes*/ 1_MB);
+    EXPECT_EQ(ManageAndGetOutput(manager, jobId).IORatio, 1);
+    CommitPair(states, /*inputBytes*/ 1_MB, /*outputBytes*/ 1_MB);
+    auto changed = NYTree::CloneYsonStruct(Spec_);
+    changed->DemandWindow = TDuration::Seconds(10);
+    manager->Reconfigure(changed, {});
+    EXPECT_EQ(ManageAndGetOutput(manager, jobId).FastPathDemand, 0);
+
+    auto other = GetOrCrash(states.Input, TStreamId("other"));
+    input->SetOfferedInflatedBytesPerSecond(8_MB);
+    other->SetOfferedInflatedBytesPerSecond(2_MB);
+    input->Update({.PendingInflatedBytes = 4_MB});
+    other->Update({.PendingInflatedBytes = 3_MB});
+
+    TLineageDelta shared;
+    auto& inputs = shared[TStreamId("output")];
+    inputs[TStreamId("input")] = {.ByteSize = 250, .InputByteSize = 1000};
+    inputs[TStreamId("other")] = {.ByteSize = 2000, .InputByteSize = 1000};
+    states.IOTracker->SetPendingDelta(std::move(shared));
+    states.IOTracker->Commit();
+
+    auto combined = ManageAndGetOutput(manager, jobId);
+    EXPECT_DOUBLE_EQ(combined.FastPathDemand, 6_MB);
+    EXPECT_DOUBLE_EQ(combined.ProjectedRate, 6_MB);
+    EXPECT_DOUBLE_EQ(combined.SupportedBytes, 7_MB);
+}
+
+TEST_F(TBufferManagerTest, PartialAckAbovePoolKeepsAdmissionClosedBetweenTicks)
+{
+    Spec_->OutputBuffer->FairSharePool = NYTree::TSize(1_MB);
+    auto manager = CreateManager();
+    auto output = RegisterOutput(manager, "output");
+    TStreamUsage usage{.CumulativeByteIn = 8_MB, .CumulativeCountIn = 2};
+    output->Update(usage);
+    Manage(manager);
+    EXPECT_LE(output->GetLimitBytes(), 1_MB);
+    EXPECT_FALSE(output->IsUsageWithinLimits(usage));
+
+    usage.CumulativeByteOut = 1_MB;
+    usage.CumulativeCountOut = 1;
+    output->Update(usage);
+    EXPECT_FALSE(output->IsUsageWithinLimits(output->Read()));
+
+    usage.CumulativeByteOut = 8_MB;
+    usage.CumulativeCountOut = 2;
+    output->Update(usage);
+    EXPECT_TRUE(output->IsUsageWithinLimits(output->Read()));
+}
+
 // The output demand follows the job's current input demand through the measured
 // production ratio: an input speedup opens the output budget the same tick, an
 // epoch before the output drain would show it.
@@ -2359,6 +2660,7 @@ TEST_F(TBufferManagerTest, RatioFastPathFollowsInputStep)
         outputUsage.CumulativeByteIn += outputBytes;
         outputUsage.CumulativeByteOut = outputUsage.CumulativeByteIn;
         output->Update(outputUsage);
+        CommitPair(states, inputBytes, outputBytes);
         Manage(manager);
     };
     // Warm a stable production ratio of 0.5 (input 20 MB/s, output 10 MB/s).
@@ -2393,6 +2695,7 @@ TEST_F(TBufferManagerTest, PendingInputRaisesEmptyOutputLimitUpToFloor)
         outputUsage.CumulativeByteIn += 8_KB;
         outputUsage.CumulativeByteOut = outputUsage.CumulativeByteIn;
         output->Update(outputUsage);
+        CommitPair(states, /*inputBytes*/ 16_KB, /*outputBytes*/ 8_KB);
         Manage(manager);
     };
 
@@ -2436,6 +2739,7 @@ TEST_F(TBufferManagerTest, RatioFastPathIncludesPerMessageMemory)
         outputUsage.CumulativeCountIn += MessagesPerSecond;
         outputUsage.CumulativeCountOut = outputUsage.CumulativeCountIn;
         output->Update(outputUsage);
+        CommitPair(states, InputRawBytesPerSecond, OutputRawBytesPerSecond, MessagesPerSecond);
         Manage(manager);
     }
 
@@ -2464,7 +2768,6 @@ TEST_F(TBufferManagerTest, WarmupStaysStableUnderSteadyJitter)
         usage.CumulativeByteOut = usage.CumulativeByteIn;
         input->Update(usage);
         input->SetOfferedInflatedBytesPerSecond(second % 2 == 0 ? 30e6 : 1e6);
-        states.InputEpochCycleTracker->RecordCycle(second % 2 == 0 ? TDuration::Seconds(2) : TDuration::Seconds(1));
         Manage(manager);
     };
 
@@ -2678,6 +2981,9 @@ TEST_F(TBufferManagerTest, WarmupRoundTripSurvivesRestart)
     constexpr i64 RatePerSecond = 2_MB;
 
     auto manager = CreateManager();
+    auto snapshot = std::make_shared<TStreamBufferDurationSnapshot>();
+    snapshot->InputDurations[TComputationId("computation")].ChainSeconds = EpochSeconds;
+    manager->Reconfigure(Spec_, snapshot);
     auto jobId = TJobId(TGuid::Create());
     auto states = manager->RegisterJob(jobId, CreateJobSpec(TStreamId("input"), TStreamId("output")));
     auto state = states.Input.at(TStreamId("input"));
@@ -2698,7 +3004,6 @@ TEST_F(TBufferManagerTest, WarmupRoundTripSurvivesRestart)
         if (second % EpochSeconds == 0) {
             usage.CumulativeByteOut = usage.CumulativeByteIn;
             state->Update(usage);
-            states.InputEpochCycleTracker->RecordCycle(TDuration::Seconds(EpochSeconds));
         }
         manager->ManageBuffers();
     }
@@ -2706,11 +3011,12 @@ TEST_F(TBufferManagerTest, WarmupRoundTripSurvivesRestart)
     const i64 steadyLimit = state->GetLimitBytes();
     auto warmup = manager->GetJobWarmup(jobId);
     ASSERT_TRUE(warmup.InputSpeeds.contains(TStreamId("input")));
-    EXPECT_NEAR(warmup.EpochCycleSeconds, EpochSeconds, 1e-6);
+    EXPECT_EQ(warmup.EpochCycleSeconds, 0);
     // The persisted speed reflects the burst drain rate, not a decayed mean.
     EXPECT_GE(warmup.InputSpeeds.at(TStreamId("input")), 0.5 * RatePerSecond);
 
     auto restarted = CreateManager();
+    restarted->Reconfigure(Spec_, snapshot);
     auto restartedJobId = TJobId(TGuid::Create());
     auto restartedState = restarted->RegisterJob(restartedJobId, CreateJobSpec(TStreamId("input"), TStreamId("output")))
         .Input.at(TStreamId("input"));
@@ -2813,6 +3119,9 @@ TEST_F(TBufferManagerTest, SeededLimitSurvivesStaleOfferedRate)
     Spec_->InputBuffer->FairSharePool = NYTree::TSize(2_GB);
     Spec_->InputBuffer->JobLimit = NYTree::TSize(500_MB);
     auto manager = CreateManager();
+    auto snapshot = std::make_shared<TStreamBufferDurationSnapshot>();
+    snapshot->InputDurations[TComputationId("computation")].ChainSeconds = 5;
+    manager->Reconfigure(Spec_, snapshot);
     auto jobId = TJobId(TGuid::Create());
     auto state = manager->RegisterJob(jobId, CreateJobSpec(TStreamId("input"), TStreamId("output")))
         .Input.at(TStreamId("input"));

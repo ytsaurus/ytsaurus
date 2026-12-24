@@ -26,12 +26,12 @@ TEST(TBufferWarmupTest, SmallDriftIsNotWorthPersisting)
     EXPECT_FALSE(WarmupDiffers(oldWarmup, MakeWarmup(1.1e6, 2.2e6, 11)));
 }
 
-TEST(TBufferWarmupTest, LargeDriftOfAnyComponentIsPersisted)
+TEST(TBufferWarmupTest, OnlySpeedDriftTriggersPersistence)
 {
     auto oldWarmup = MakeWarmup(/*inputSpeed*/ 1e6, /*outputSpeed*/ 2e6, /*epochCycleSeconds*/ 10);
     EXPECT_TRUE(WarmupDiffers(oldWarmup, MakeWarmup(2e6, 2e6, 10)));
     EXPECT_TRUE(WarmupDiffers(oldWarmup, MakeWarmup(1e6, 4e6, 10)));
-    EXPECT_TRUE(WarmupDiffers(oldWarmup, MakeWarmup(1e6, 2e6, 30)));
+    EXPECT_FALSE(WarmupDiffers(oldWarmup, MakeWarmup(1e6, 2e6, 0)));
 }
 
 TEST(TBufferWarmupTest, AppearingAndVanishingStreamsCount)
