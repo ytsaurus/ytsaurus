@@ -39,7 +39,7 @@ Tables whose EventTimestamp is less than MinEventTimestamp are not processed. ||
 Ignored legacy parameter retained for compatibility with saved dynamic specs. Before upgrading, complete migration of static table sources to V2. Recovery from V1 or Draining checkpoints is unsupported. ||
 || `max_partition_count` | **Type**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
 **Default value**: `10K`
-Not recommended to change. An upper limit on the number of concurrently active partitions. ||
+Maximum number of partitions the controller schedules concurrently. The minimum is 1. When you lower the limit, partitions finish their assigned ranges. We recommend keeping the default. ||
 || `throttler_period` | **Type**: [TDuration](./all_yson_structs#TDuration)
 **Default value**: `10s`
 Not recommended to change. Adjusts the window in which the read speed from a partition is controlled. ||
