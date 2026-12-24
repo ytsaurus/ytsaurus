@@ -1,11 +1,14 @@
 """Обсуждения автосинка. Сетевые операции доступны только исполнителю CI."""
 
+import difflib
 import json
 import os
 import re
 import urllib.request
 
 from .agent import NoRedirect, digest, encoded
+from .discover import CHECKPOINT, HASH
+from .repository import REMOTE_IMPORT_BRANCH, editable, metadata
 
 ROBOT = "robot-infradocs-exp"
 BASE = "https://a.yandex-team.ru/api"
@@ -16,17 +19,49 @@ def targets(state):
     batch = state["batch"]
     if batch.get("repair"):
         return {r["path"]: batch["repair"]["id"] for r in state["claims"]}
-    return {r["commit"]: r.get("pr_id") for r in batch["items"] + batch.get("deferred", {}).get("items", [])}
+    return {}  # В исходных PR YQL нет обсуждений нового импорта.
 
 
 def marker(key):
     return "<!-- yql-sync-v2-" + digest(key)[:24] + " -->"
 
 
+def location(outcome, before, after):
+    """Цитата обязана однозначно указывать на изменённую строку, а не на соседний контекст."""
+    side = outcome.get("side", "new")
+    quote = outcome.get("quote")
+    if side not in ("new", "old") or not isinstance(quote, str) or not quote.strip() or len(quote.splitlines()) != 1:
+        raise ValueError("Для proposed укажи уникальную цитату из одной изменённой строки")
+    old, new = (before or "").splitlines(), (after or "").splitlines()
+    lines = new if side == "new" else old
+    matches = [i for i, line in enumerate(lines) if quote in line]
+    if len(matches) != 1:
+        raise ValueError(f"Цитата для вопроса в {outcome['path']} должна встречаться ровно в одной строке")
+    pos = matches[0]
+    for tag, a, b, c, d in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
+        if tag != "equal" and (c <= pos < d if side == "new" else a <= pos < b):
+            return dict(path=outcome["path"], line=pos + 1, side=side, quote=quote)
+    raise ValueError("Цитата вопроса вне изменённых строк")
+
+
+def claim_key(claim, decision):
+    # Номер claim зависит от порядка ответа модели. Факт и область неопределённости — нет.
+    return digest(
+        [
+            claim["commit"],
+            sorted(claim["hunks"]),
+            " ".join(claim["claim"].split()),
+            [a for a in ("public", "internal") if decision[a]["decision"] == "manual"],
+        ]
+    )
+
+
 def questions(state, calls):
     batch = state["batch"]
     destinations = targets(state)
     result = []
+    outcomes = {r["id"]: r for r in state.get("draft", {}).get("outcomes", [])}
+    files = {f["path"]: f for f in state.get("draft", {}).get("files", [])}
 
     def validate(answer, source):
         for key in FIELDS:
@@ -49,7 +84,13 @@ def questions(state, calls):
         ):
             raise ValueError("Нужен конкретный вопрос")
 
-    for claim, row in zip(state["claims"], state["decisions"], strict=True):
+    decisions = state["decisions"]
+    if not batch.get("repair"):
+        by_id = {d["id"]: d for d in decisions}
+        if len(by_id) != len(decisions) or set(by_id) != {c["id"] for c in state["claims"]}:
+            raise ValueError("Для вопросов нужны решения по всем утверждениям")
+        decisions = [by_id[c["id"]] for c in state["claims"]]
+    for claim, row in zip(state["claims"], decisions, strict=True):
         if row.get("technical_failure"):
             continue
         if batch.get("repair"):
@@ -62,8 +103,15 @@ def questions(state, calls):
             if not any(row[a]["decision"] == "manual" for a in ("public", "internal")):
                 continue
             key = claim["commit"]
-            subject = {"claim": claim, "research": {k: v for k, v in row.items() if k != "research_error"}}
-            topic = [key, sorted(claim["hunks"]), claim["id"]]
+            outcome = outcomes[claim["id"]]
+            file = files[outcome["path"]]
+            fragment = location(outcome, file["before"], file["after"])
+            subject = {
+                "claim": claim,
+                "research": {k: v for k, v in row.items() if k != "research_error"},
+                "fragment": fragment,
+            }
+            topic = claim_key(claim, row)
 
         def check_draft(answer):
             if not all(isinstance(answer.get(k), str) and answer[k].strip() for k in FIELDS):
@@ -74,11 +122,17 @@ def questions(state, calls):
         answer = calls.ask(
             "review_question", str(topic), {"source": subject, "draft": draft}, lambda a: validate(a, source)
         )
-        pr = destinations[key]
+        pr = destinations.get(key)
         body = ["**Вопрос по документации YQL over YT**", *(answer[k].strip() for k in FIELDS)]
         if batch.get("repair"):
             body.append(f"[Страница в YT](https://a.yandex-team.ru/arcadia/{key}?rev={batch['repair']['base']})")
         else:
+            audience = " и ".join(a.title() for a in ("public", "internal") if row[a]["decision"] == "manual")
+            body[0] += f" · {audience}"
+            if claim.get("pr_id"):
+                body.append(
+                    f"[Исходный PR YQL {int(claim['pr_id'])}](https://a.yandex-team.ru/review/{int(claim['pr_id'])})"
+                )
             body.append(f"[Изменение YQL](https://a.yandex-team.ru/arcadia/commit/{key})")
             evidence = {
                 f"[{ev['path']}:{ev['line']}](https://a.yandex-team.ru/arcadia/{ev['path']}?rev={batch['snapshot']}#L{ev['line']})"
@@ -86,31 +140,26 @@ def questions(state, calls):
                 for ev in row[a]["evidence"]
             }
             body.extend(sorted(evidence)[:3])
+        item = dict(key=key)
+        if batch.get("repair"):
+            item["pr"] = pr
+        else:
+            item.update(
+                fragment,
+                source_pr=claim.get("pr_id"),
+                claim_id=claim["id"],
+                claim_key=topic,
+                audience=audience,
+                import_revision=batch["items"][-1]["commit"],
+            )
+            topic = [topic, fragment["path"], fragment["side"], fragment["quote"], answer["question"].strip()]
         body.append(marker(topic))
-        item = dict(pr=pr, key=key, marker=marker(topic), text="\n\n".join(body))
+        item.update(question=answer["question"].strip(), marker=marker(topic), text="\n\n".join(body))
         if batch.get("repair") and len(claim["blocks"]) == 1:
             item["line"] = claim["blocks"][0]["first"] + 1
         result.append(item)
-    for item in batch.get("items", []):
-        error = item.get("analysis_error")
-        if not error:
-            continue
-        key = item["commit"]
-        tag = marker(["analysis", key])
-        reason = (
-            "Сервис отклонил запрос на разбор правки."
-            if error.startswith("HTTP")
-            else "Не удалось подтвердить, что разбор охватывает все изменения."
-        )
-        text = (
-            "**Вопрос по документации YQL over YT**\n\n"
-            f"{reason} Повторная попытка с меньшим объёмом текста тоже не помогла. "
-            "Правка остаётся в очереди. Следующие изменения подождут, чтобы сохранить порядок переноса.\n\n"
-            "Какие изменения в этом PR важны для пользователей YT и в каком разделе их можно проверить?\n\n"
-            f"[Изменение YQL](https://a.yandex-team.ru/arcadia/commit/{key})\n\n{tag}"
-        )
-        result.append(dict(pr=destinations[key], key=key, marker=tag, text=text))
-        break
+    if len({q["marker"] for q in result}) != len(result):
+        raise ValueError("Неоднозначная привязка обсуждений")
     return result
 
 
@@ -133,7 +182,7 @@ def comments(pr):
 
 
 def author(comment):
-    user = comment.get("user") or {}
+    user = comment.get("user") or comment.get("author") or {}
     return user.get("login") or user.get("name")
 
 
@@ -150,51 +199,157 @@ def replies(state):
     return result
 
 
-def anchor(pr, question):
-    if not question.get("line"):
-        return
-    diff = request(f"/v1/pull-requests/{pr}/active-diff?fields=id")
-    diff_id = int(diff["id"])
-    files = request(f"/v2/public/diff/{diff_id}/changelist?fields=path,entry_id")
-    entries = [f["entry_id"] for f in files if f["path"] == question["key"]]
-    if len(entries) == 1:
-        return diff_id, dict(entry_id=entries[0], side="new", line=question["line"], size=1)
+def draft_diff(pr):
+    versions = request(f"/v1/review-requests/{pr}?fields=diff_sets(id,status)")["diff_sets"]
+    if not versions or versions[-1]["status"] != "draft":
+        raise ValueError(f"PR {pr} не подтверждён как черновик. Проверьте незаписанные замечания")
+    return int(versions[-1]["id"])
 
 
-def publish_questions(state, repo=None):
-    destinations = targets(state)
+def manifest(questions, stack):
+    # Перестановка утверждений в ответе модели не должна менять состав вопросов при повторе.
+    threads = [{k: v for k, v in q.items() if k != "claim_id"} for q in questions]
+    threads.sort(key=lambda q: q["marker"])
+    if stack:
+        threads.append(parent_issue(stack[-1]))
+    return threads
+
+
+def import_record(repo, pr, head, source):
+    record = json.loads(repo.arc("pr", "status", "--json", str(pr)))
+    if (
+        record.get("id") != pr
+        or record.get("status") != "open"
+        or record.get("author") != ROBOT
+        or record.get("to_branch") != "trunk"
+        or record.get("from_id") != head
+        or not HASH.fullmatch(head)
+        or not HASH.fullmatch(source)
+        or record.get("from_branch") != REMOTE_IMPORT_BRANCH + source
+        or metadata(record["description"], "YQL_DOC_SYNC_SOURCE_REVISION") != source
+    ):
+        raise ValueError(f"Не подтверждена версия импортного PR {pr}")
+    return record
+
+
+def parent_issue(parent):
+    tag = marker(["parent", parent["id"], parent["head"]])
+    return dict(
+        path=CHECKPOINT,
+        side="new",
+        line=1,
+        marker=tag,
+        parent=parent["id"],
+        text=f"Сначала влейте [родительский импорт](https://a.yandex-team.ru/review/{parent['id']}). "
+        f"Закройте это замечание после проверки порядка вливания.\n\n{tag}",
+    )
+
+
+def publish_questions(repo, pr, head, source, questions):
+    """Пишем только в проверенный импорт YT. При ошибке привязки общего комментария не будет."""
+    if not questions:
+        return []
+    if len({q["marker"] for q in questions}) != len(questions):
+        raise ValueError("Повтор маркера замечания")
+    import_record(repo, pr, head, source)
+    current = request(
+        f"/v2/public/pull-request/{pr}/comment?fields=id,author(name),content,is_draft,issue_status,anchor(destination_path,line,side)"
+    )
     posted = []
-    for q in state["proposal"]["questions"]:
-        if not q["pr"] and not destinations[q["key"]] and not state["batch"].get("repair"):
-            continue  # У коммита без PR вопрос останется в отчёте CI.
-        if not q["pr"] or q["pr"] != destinations[q["key"]]:
-            raise ValueError("Нет связанного PR для вопроса")
-        pr = int(q["pr"])
-        if any(
-            author(c) == ROBOT and q["marker"] in (c.get("content") or "") and not c.get("is_draft")
-            for c in comments(pr)
-        ):
+    missing = []
+    for q in questions:
+        if not (editable(q["path"]) or (q["path"] == CHECKPOINT and q.get("parent"))):
+            raise ValueError("Замечание за пределами импорта")
+        if not q.get("parent") and (q["import_revision"] != source or str(q.get("source_pr")) == str(pr)):
+            raise ValueError("Вопрос относится к другому источнику")
+        existing = [c for c in current if author(c) == ROBOT and q["marker"] in (c.get("content") or "")]
+        if not existing:
+            missing.append(q)
             continue
-        route = f"pull-request/{pr}"
-        data = {"content": q["text"], "is_draft": False}
-        node = state["batch"].get("repair")
-        if node:
-            if state["batch"].get("historical"):
-                raise ValueError("Нельзя комментировать исторический PR")
-            location = anchor(pr, q)
-            if location:
-                diff_id, position = location
-                route = f"diff/{diff_id}"
-                data.update(position)
-            current = json.loads(repo.arc("pr", "status", "--json", str(pr)))
-            if (
-                current.get("from_id") != node["head"]
-                or current.get("status") != "open"
-                or current.get("author") != ROBOT
-            ):
-                raise ValueError("Версия импортного PR изменилась")
-        item = request(f"/v2/public/{route}/comment?fields=id,is_draft", data)
-        if item.get("is_draft") or not item.get("id"):
-            raise ValueError("Нет подтверждения публикации вопроса")
-        posted.append(item["id"])
+        entry = existing[0]
+        if (
+            len(existing) != 1
+            or entry["content"].strip() != q["text"].strip()
+            or entry.get("is_draft") is not False
+            or entry.get("issue_status") not in ("open", "resolved", "dropped")
+        ):
+            raise ValueError(f"Маркер вопроса в PR {pr} уже занят другим обсуждением")
+        confirm_anchor(entry, q)
+        posted.append(binding(q, entry, "existing"))
+    if not missing:
+        return posted
+    diff_id = draft_diff(pr)
+    files = request(f"/v2/public/diff/{diff_id}/changelist?fields=path,entry_id")
+    entries = {}
+    for q in missing:
+        matches = [f["entry_id"] for f in files if f["path"] == q["path"]]
+        if len(matches) != 1 or not matches[0]:
+            raise ValueError(f"Не найден файл замечания в diff PR {pr}: {q['path']}")
+        entries[q["path"]] = matches[0]
+    for q in missing:
+        import_record(repo, pr, head, source)
+        data = dict(
+            content=q["text"],
+            entry_id=entries[q["path"]],
+            side=q["side"],
+            line=q["line"],
+            size=1,
+            is_draft=False,
+            is_issue=True,
+        )
+        entry = request(
+            f"/v2/public/diff/{diff_id}/comment?fields=id,content,is_draft,issue_status,anchor(destination_path,line,side)",
+            data,
+        )
+        if entry.get("issue_status") != "open" or entry.get("is_draft") is not False:
+            raise ValueError(f"Arcanum не подтвердил открытое замечание в PR {pr}")
+        if (entry.get("content") or "").strip() != q["text"].strip():
+            raise ValueError(f"Arcanum не подтвердил текст замечания в PR {pr}")
+        confirm_anchor(entry, q)
+        posted.append(binding(q, entry, "created"))
     return posted
+
+
+def confirm_anchor(entry, q):
+    a = entry.get("anchor") or {}
+    if not entry.get("id") or (a.get("destination_path"), a.get("line"), a.get("side")) != (
+        q["path"],
+        q["line"],
+        q["side"],
+    ):
+        raise ValueError("Arcanum не подтвердил привязку замечания к строке")
+
+
+def binding(q, entry, status):
+    return dict(
+        marker=q["marker"],
+        claim_key=q.get("claim_key"),
+        comment_id=entry["id"],
+        status=status,
+        path=q["path"],
+        line=q["line"],
+        side=q["side"],
+        issue_status=entry["issue_status"],
+    )
+
+
+def resume(repo, node):
+    """После обрыва восстанавливаем только вопросы из проверенного коммита самого робота."""
+    head, source = node["head"], node["end"]
+    record = import_record(repo, node["id"], head, source)
+    commit = json.loads(repo.arc("log", "-n", "1", "--json-lines", head))
+    raw = metadata(commit["message"], "YQL_DOC_SYNC_THREADS")
+    if not raw:
+        # После ручных правок старые номера строк использовать нельзя.
+        return []
+    threads = json.loads(raw)
+    if (
+        commit.get("author") != ROBOT
+        or commit.get("commit") != head
+        or commit.get("parents") != [node["base"]]
+        or digest(threads) != node["threads_hash"]
+        or metadata(record["description"], "YQL_DOC_SYNC_THREADS_HASH") != node["threads_hash"]
+        or metadata(commit["message"], "YQL_DOC_SYNC_SOURCE_REVISION") != source
+    ):
+        raise ValueError(f"Не подтверждены исходные вопросы PR {node['id']}")
+    return publish_questions(repo, node["id"], head, source, threads)

@@ -12,7 +12,9 @@ MONTHS = "января февраля марта апреля мая июня и
 ACTIONS = {"transfer": "перенести", "adapt": "адаптировать", "skip": "пропустить", "manual": "нужно уточнить"}
 OUTCOMES = {
     "empty": "За выбранный период новых правок нет.",
-    "ready": "Пакет готов к ревью.",
+    "ready": "Проверены правки для черновиков.",
+    "skipped": "Правки в статьях YT не требуются.",
+    "incomplete": "Проверенных изменений нет. Импорт отложен.",
     "research_only": "Только отчёт. Перед этим периодом остались необработанные правки.",
     "needs_review": "Нужно уточнить применимость к YT.",
     "blocked_parent": "Публикацию блокирует конфликт в предыдущем PR.",
@@ -126,6 +128,8 @@ def stage_lines(stage, state):
             for row in state["decisions"]:
                 yield f"{row['path']} — {row['reason']}"
     elif stage == "discover":
+        for entry in batch.get("resumed", []):
+            yield f"PR YT {entry['pr']} — восстановлено замечаний — {len(entry['issues'])}."
         if batch.get("period"):
             yield from period_lines(batch)
         for item in items:
@@ -193,13 +197,19 @@ def stage_lines(stage, state):
             yield f"{pages} — {', '.join(group['sources'])}"
         counts = Counter(r["action"] for r in draft.get("outcomes", []))
         if counts:
-            yield f"Изменено — {counts['edited']}, уже описано — {counts['already']}, пропущено — {counts['skipped']}."
+            yield (
+                f"Подтверждено — {counts['edited']}, предварительных правок — {counts['proposed']}, "
+                f"уже описано — {counts['already']}, пропущено — {counts['skipped']}."
+            )
         if draft.get("pending"):
             yield "Редактура отложена до уточнения фактов."
     elif stage == "verify":
         check = state["verification"]
         if check.get("questions"):
-            yield "Есть открытые вопросы. Публикация остановлена."
+            if repair:
+                yield "Остались вопросы по конфликту. Исправление отложено."
+            else:
+                yield f"Проверены предварительные правки. Вопросов к строкам — {len(check['questions'])}."
         elif repair:
             yield f"Принято исправлений — {sum(r['verdict'] == 'accept' for r in check['items'])} из {len(check['items'])}."
         elif items:
@@ -211,7 +221,14 @@ def stage_lines(stage, state):
     elif stage == "publish":
         proposal = state["proposal"]
         url = (state.get("publication") or {}).get("url")
-        yield f"Импортный PR — {url}" if url else OUTCOMES[proposal["status"]]
+        if state.get("publications"):
+            for pr in state["publications"]:
+                yield (
+                    f"YQL {pr['source_pr'] or pr['source'][:12]} → черновик YT {pr['pr']}. "
+                    f"Вопросов — {len(pr['questions'])}. {pr['url']}"
+                )
+        else:
+            yield f"Импортный PR — {url}" if url else OUTCOMES[proposal["status"]]
         if proposal.get("questions"):
             yield f"Вопросов для уточнения — {len(proposal['questions'])}."
     if deferred.get("items"):
@@ -232,7 +249,7 @@ def write_summary(dest, stage, event, state):
             id="yql-" + stage,
             module="DOCS",
             status="FAILED" if failed else "SUCCESSFUL",
-            text=brief(" · ".join(lines), 240),
+            text=brief(" · ".join(lines), 200),
         )
     ]
     if not failed:
@@ -255,11 +272,19 @@ def write_summary(dest, stage, event, state):
                     )
                 )
         elif stage == "publish":
-            url = (state.get("publication") or {}).get("url", "")
-            if re.fullmatch(r"https://a\.yandex-team\.ru/review/\d+/?", url):
-                badges.append(
-                    dict(id="import", module="ARCADIA", status="SUCCESSFUL", url=url, text="Открыть PR в YT")
-                )
+            for pr in state.get("publications") or [state.get("publication") or {}]:
+                url = pr.get("url", "")
+                if re.fullmatch(r"https://a\.yandex-team\.ru/review/\d+/?", url):
+                    name = f"Черновик YT {pr['pr']}" if "pr" in pr else "Открыть PR в YT"
+                    badges.append(
+                        dict(
+                            id="import-" + url.rstrip("/").split("/")[-1],
+                            module="ARCADIA",
+                            status="SUCCESSFUL",
+                            url=url,
+                            text=name,
+                        )
+                    )
     (dest / "badges.jsonl").write_text(
         "".join(json.dumps(badge, ensure_ascii=False) + "\n" for badge in badges), encoding="utf-8"
     )

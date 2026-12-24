@@ -178,6 +178,9 @@ class Repository:
                 parent_id=int(parent) if parent else None,
                 parent_head=parent_head,
             )
+            threads_hash = metadata(text, "YQL_DOC_SYNC_THREADS_HASH")
+            if threads_hash:
+                node["threads_hash"] = threads_hash
             if node["id"] in nodes or not self.ancestor(node["start"], end) or not self.ancestor(end, snapshot):
                 raise ValueError("Некорректный диапазон открытого импорта")
             nodes[node["id"]] = node

@@ -34,21 +34,22 @@ def summarize(artifacts, audits=(), as_of=None):
             for q in prop.get("questions", []):
                 question_ids.add(q["marker"])
                 manual.add(q["key"])
-            if prop["status"] in ("ready", "research_only", "needs_review"):
-                commits = {i["commit"] for i in batch["items"]}
-                if prop["status"] == "needs_review":
-                    blocked.update(commits)
-                else:
-                    completed.update(commits)
-                blocked.update(i["commit"] for i in tail.get("items", []))
-            proposals[
-                (
-                    batch["range_start"],
-                    batch.get("repair", {}).get("head"),
-                    tuple(i["commit"] for i in batch["items"]),
-                    prop["patch_sha256"],
+            blocked.update(i["commit"] for i in tail.get("items", []))
+            for part in prop.get("imports", [prop]):
+                commits = tuple(
+                    i["commit"]
+                    for i in batch["items"]
+                    if "imports" not in prop
+                    or i["commit"] == part["source"]
+                    or (part.get("source_pr") and i.get("pr_id") == part["source_pr"])
                 )
-            ] = prop["status"]
+                if part["status"] == "needs_review":
+                    blocked.update(commits)
+                elif part["status"] in ("ready", "research_only", "skipped"):
+                    completed.update(commits)
+                proposals[
+                    (batch["range_start"], batch.get("repair", {}).get("head"), commits, part["patch_sha256"])
+                ] = part["status"]
     accuracy = Counter()
     coverage = Counter()
     opened, merged, reviewed_sources = {}, {}, set()

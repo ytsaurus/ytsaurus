@@ -9,11 +9,11 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import planning
+from . import discussion, planning, series
 from .agent import Eliza, Offline, write_json
 from .labels import sync_labels
 from .pipeline import STAGES, run_stage
-from .publisher import IMPORT_EDITOR, publish_pr, publish_repair, share_import
+from .publisher import IMPORT_EDITOR, publish_imports, publish_repair, share_import
 from .repository import Repository
 from .summary import write_summary
 
@@ -26,11 +26,12 @@ def build_candidate(repo, state, work):
 
     batch, review = state["batch"], state["verification"]
     files = review.get("revised_files", state["draft"]["files"])
-    if not files or review.get("questions"):
+    parts = [d["files"] for d in state["draft"].get("parts", [dict(files=files)])]
+    if not any(parts):
         return None
     if batch.get("repair") and any(r["verdict"] != "accept" for r in review["items"]):
         return None
-    if not all(editable(f["path"]) for f in files):
+    if not all(editable(f["path"]) for part in parts for f in part):
         raise ValueError("Недопустимый путь сборки")
     if os.environ.get("SYNC_BUILD_DOCS") != "yes" or os.environ.get("SYNC_STAGE") != "verify":
         raise ValueError("Сборка требует отдельной копии CI для verify")
@@ -40,12 +41,30 @@ def build_candidate(repo, state, work):
     repo.arc("checkout", base)
     if repo.arc("rev-parse", "HEAD").decode().strip() != base:
         raise ValueError("Не удалось закрепить базу сборки")
-    stage_files(repo, files)
-    target = "yt/docs/yandex-specific" if all(f["path"].startswith(INTERNAL + "/") for f in files) else "yt/docs"
+    staged, targets = [], []
+    for i, part in enumerate(parts):
+        if not part:
+            continue
+        staged.append(dict(files=part))
+        expected = {f["path"] for f in series.combined(staged)}
+        stage_files(repo, part, expected)
+        target = "yt/docs/yandex-specific" if all(f["path"].startswith(INTERNAL + "/") for f in part) else "yt/docs"
+        build_docs(repo, target, work / f"docs-{i}")
+        targets.append(target)
+    return dict(
+        base=base,
+        target=", ".join(dict.fromkeys(targets)),
+        files_hash=digest(files),
+        parts_hash=digest(parts),
+        count=len(targets),
+    )
+
+
+def build_docs(repo, target, dest):
     env = {k: v for k, v in os.environ.items() if k not in ("ELIZA_TOKEN", "YT_TOKEN", "QT_TOKEN")}
     with tempfile.TemporaryFile() as log:
         proc = subprocess.run(
-            [str(repo.path / "ya"), "make", target, "-o", str(work / "docs")],
+            [str(repo.path / "ya"), "make", target, "-o", str(dest)],
             cwd=repo.path,
             env=env,
             stdout=log,
@@ -60,7 +79,6 @@ def build_candidate(repo, state, work):
                 if b"error" in line.lower() or b"fail" in line.lower()
             ]
             raise ValueError(f"Ошибка сборки {target} ({proc.returncode}): " + " ".join(lines[:3])[:1100])
-    return {"base": base, "target": target, "files_hash": digest(files)}
 
 
 def require_built(state):
@@ -68,9 +86,13 @@ def require_built(state):
     from .discover import CHECKPOINT
 
     files = [f for f in state["proposal"]["files"] if f["path"] != CHECKPOINT]
-    if not files:
-        return
+    proposals = state["proposal"].get("imports", [state["proposal"]])
+    parts = [[f for f in p["files"] if f["path"] != CHECKPOINT] for p in proposals]
+    if not any(parts):
+        raise ValueError("Нельзя создать импорт без изменений в документации")
     receipt = state["verification"].get("build") or {}
+    if "imports" in state["proposal"] and receipt.get("parts_hash") != digest(parts):
+        raise ValueError("Нет успешной сборки каждой версии документов")
     if receipt.get("base") != state["batch"]["target_revision"] or receipt.get("files_hash") != digest(files):
         raise ValueError("Нет успешной сборки точной версии документов")
 
@@ -105,10 +127,6 @@ def run_job(
     if idx and previous["config"] != config:
         raise ValueError("Конфигурация пакета изменилась")
     state = previous.get("state", {})
-    if profile == "live" and stage == "analyze" and not state["batch"].get("repair"):
-        from .discussion import replies
-
-        state["batch"]["replies"] = replies(state)
     state = run_stage(
         stage,
         state,
@@ -129,6 +147,12 @@ def run_job(
         and not (source_pr or date_from or date_to)
         and os.environ.get("SYNC_ALLOW_PUBLISH") == "yes"
     ):
+        for node in state["batch"]["stack"]:
+            if node.get("threads_hash"):
+                resumed = discussion.resume(repo, node)
+                created = [b for b in resumed if b["status"] == "created"]
+                if created:
+                    state["batch"].setdefault("resumed", []).append(dict(pr=node["id"], issues=created))
         sharing.extend(share_import(node["id"], node["end"]) for node in state["batch"]["stack"])
         updates.append(sync_labels(repo, revision))
     if profile == "live" and source_pr and state["batch"].get("repair"):
@@ -136,22 +160,21 @@ def run_job(
     if profile in ("live", "shadow") and stage == "verify":
         state["verification"]["build"] = build_candidate(repo, state, work)
     if profile == "live" and stage == "analyze" and state["batch"].get("repair"):
-        from .discussion import replies
-
-        state["batch"]["replies"] = replies(state)
+        state["batch"]["replies"] = discussion.replies(state)
     if publish:
         if stage != "publish" or profile != "live" or not isinstance(backend, Eliza):
             raise ValueError("Публикация доступна только в отдельном последнем задании live")
-        if state["proposal"].get("questions") and (state["batch"]["contiguous"] or state["batch"].get("repair")):
-            from .discussion import publish_questions
-
-            state["comment_ids"] = publish_questions(state, repo)
-        if state["proposal"]["status"] == "ready":
+        if state["proposal"]["status"] in ("ready", "needs_review") and state["batch"]["contiguous"]:
             require_built(state)
-            state["publication"] = publish_pr(repo, state["batch"], state["proposal"], state["decisions"])
-            pr = int(state["publication"]["url"].rstrip("/").split("/")[-1])
-            sharing.append(share_import(pr, state["batch"]["items"][-1]["commit"]))
-            updates.append(sync_labels(repo, revision, state["publication"]))
+            state["publications"] = []
+            state["comment_ids"] = []
+            for result in publish_imports(repo, state):
+                state["publications"].append(result)
+                state["comment_ids"].extend(b["comment_id"] for b in result["questions"])
+                sharing.append(share_import(result["pr"], result["source"]))
+                updates.append(sync_labels(repo, revision, result))
+            if len(state["publications"]) == 1:
+                state["publication"] = state["publications"][0]
         elif state["proposal"]["status"] == "repair_ready":
             require_built(state)
             state["publication"] = publish_repair(repo, state)
@@ -285,8 +308,10 @@ def main():
             prop = result["state"]["proposal"]
             (dest / "proposal.diff").write_text(prop["patch"])
             labels = {
-                "needs_review": "Вопросы по применимости к YT",
-                "ready": "Пакет готов к ревью",
+                "needs_review": "Предварительные правки и вопросы для ревью",
+                "ready": "Правки для черновиков проверены",
+                "skipped": "Правки в статьях YT не требуются",
+                "incomplete": "Не удалось проверить первый исходный PR",
                 "repair_ready": "Проверено исправление конфликтов импортного PR",
                 "repair_replay": "Историческая проверка разрешения конфликтов",
                 "repair_published": "Проверенное исправление уже находится в импортном PR",
@@ -296,9 +321,19 @@ def main():
                 "empty": "Новых изменений документации YQL нет",
             }
             preview = "# " + labels[prop["status"]] + "\n\n" + prop.get("report", prop["description"])
-            published = result["state"].get("publication") or {}
-            if published.get("url"):
-                preview = f"[Открыть импортный PR]({published['url']})\n\n" + preview
+            imports = state.get("publications", [])
+            if imports:
+                preview = (
+                    "\n".join(
+                        f"- YQL {r['source_pr'] or r['source'][:12]} → [черновик YT {r['pr']}]({r['url']})"
+                        f" · вопросов — {len(r['questions'])}"
+                        for r in imports
+                    )
+                    + "\n\n"
+                    + preview
+                )
+            elif state.get("publication"):
+                preview = f"[Открыть импортный PR]({state['publication']['url']})\n\n" + preview
             for entry in result["sharing"]:
                 pr = entry["pr"]
                 link = f"[PR {pr}](https://a.yandex-team.ru/review/{pr})"
@@ -329,13 +364,23 @@ def main():
                         preview += f"- {link} — сбой задания исследования. Номер задания указан в `research_errors`.\n"
                         continue
                     preview += f"- {link} — проверка доказательств не прошла. Подробности в `research_errors` в `status.json`.\n"
-            if prop.get("questions") and prop["status"] == "ready":
-                preview += "\n## Вопросы по следующему интервалу\n" + "\n\n".join(q["text"] for q in prop["questions"])
+            if prop.get("questions"):
+                preview += "\n## Вопросы\n\n" + "\n\n".join(q["text"] for q in prop["questions"])
             if prop["patch"]:
                 preview += "\n## Предложенные правки\n\n```diff\n" + prop["patch"] + "\n```\n"
             (dest / "proposal.md").write_text(preview)
             event["outcome"] = prop["status"]
-            event["publication"] = result["state"].get("publication")
+            event["publications"] = [
+                dict(
+                    pr=r["pr"],
+                    url=r["url"],
+                    source_pr=r["source_pr"],
+                    questions=len(r["questions"]),
+                    guards=len(r["guards"]),
+                )
+                for r in imports
+            ]
+            event["publication"] = event["publications"][0] if len(imports) == 1 else state.get("publication")
             event["questions"] = len(prop.get("questions", []))
             event["comment_ids"] = result["state"].get("comment_ids", [])
             event["build"] = result["state"]["verification"].get("build")

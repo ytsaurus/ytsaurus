@@ -10,7 +10,7 @@ from yt.docs.ai.tools.yql_sync_v2.ci_step import run_job
 from yt.docs.ai.tools.yql_sync_v2.discover import CHECKPOINT, SOURCE
 from yt.docs.ai.tools.yql_sync_v2.example import PAGE, SNAP, ExampleAgent, ExampleRepository
 from yt.docs.ai.tools.yql_sync_v2.grouping import feature_key
-from yt.docs.ai.tools.yql_sync_v2.pipeline import STAGES, SYNC_RULES, run_stage
+from yt.docs.ai.tools.yql_sync_v2.pipeline import STAGES, SYNC_RULES, run_stage, sha
 from yt.docs.ai.tools.yql_sync_v2.repository import EN, TARGET
 from yt.docs.ai.tools.yql_sync_v2.summary import write_summary
 
@@ -53,7 +53,8 @@ class TopicAgent(ExampleAgent):
                 path = TARGET + "/joint.md" if self.collide else original
                 en = EN + path[len(TARGET) :]
                 for name, text in [(path, "Используйте функцию."), (en, "Use the function.")]:
-                    files[name] = dict(path=name, after=text, before_sha256=None)
+                    old = identity.get("reviewed_pages", {}).get(name)
+                    files[name] = dict(path=name, after=(old or "") + text + "\n", before_sha256=sha(old))
                 outcomes.append(
                     dict(
                         id=item["commit"] + ":1",
@@ -98,7 +99,7 @@ class TopicTest(unittest.TestCase):
 
     def test_interleaved_articles_and_one_feature_across_pages(self):
         state = self.flow(date_from="2026-09-10")
-        self.assertEqual(self.model.edited, [["3", "5", "6"], ["4"], ["7"]])
+        self.assertEqual(self.model.edited, [[str(n)] for n in range(3, 8)])
         self.assertEqual([x[0] for x in self.model.checked], self.model.edited)
         for _, diff in self.model.checked:
             self.assertIn("Используйте функцию.", diff)
@@ -109,14 +110,17 @@ class TopicTest(unittest.TestCase):
         self.assertEqual(len(state["proposal"]["files"]), 9)
         self.assertEqual(state["draft"]["files_hash"], digest(state["draft"]["files"]))
         self.assertNotIn("editing", state)
-        self.assertEqual(self.model.calls.count("summarize"), 1)
-        self.assertEqual(state["proposal"]["title"], "[YQL → YT] Функции YQL")
+        self.assertEqual(self.model.calls.count("summarize"), 0)
+        self.assertEqual([p["source_pr"] for p in state["proposal"]["imports"]], list("34567"))
+        self.assertEqual(state["proposal"]["imports"][0]["title"], "[YQL → YT] Описание функции")
 
-    def test_overlapping_destination_causes_joint_reedit(self):
+    def test_overlapping_destination_keeps_each_parent(self):
         self.model.collide = True
         state = self.flow(date_to="2026-09-10")
-        self.assertEqual(self.model.edited[-1], ["3", "4", "5", "6", "7"])
-        self.assertEqual(len(self.model.checked), 1)
+        self.assertEqual(self.model.edited, [[str(n)] for n in range(3, 8)])
+        self.assertEqual(len(self.model.checked), 5)
+        for i, change in enumerate(state["proposal"]["imports"]):
+            self.assertEqual(change["files"][0]["after"].count("функцию"), i + 1)
         self.assertEqual(len(state["draft"]["files"]), 2)
 
     def test_explicit_interval_after_gap_is_read_only(self):
@@ -150,7 +154,7 @@ class TopicTest(unittest.TestCase):
         state = dict(batch=dict(contiguous=False), proposal=dict(status="needs_review", questions=[{}]))
         with patch.object(ci_step, "run_stage", return_value=state), patch.object(
             discussion, "publish_questions"
-        ) as comments, patch.object(ci_step, "publish_pr") as publish:
+        ) as comments, patch.object(ci_step, "publish_imports") as publish:
             run_job("publish", "live", self.repo, backend, SNAP, prev, self.work, publish=True, date_from="2026-09-10")
             comments.assert_not_called()
             publish.assert_not_called()

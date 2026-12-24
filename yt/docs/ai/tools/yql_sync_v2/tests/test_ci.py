@@ -67,9 +67,7 @@ class CIContractTest(unittest.TestCase):
         repo.stack_conflicts = lambda *_: [PAGE]
         with tempfile.TemporaryDirectory() as tmp, patch.dict(
             os.environ, dict(SYNC_PROFILE="example", TASKLET_RESULT_PATH=tmp), clear=True
-        ), patch.object(example, "ExampleRepository", return_value=repo), patch.object(
-            sys, "argv", ["ci", "discover"]
-        ):
+        ), patch.object(example, "ExampleRepository", return_value=repo), patch.object(sys, "argv", ["ci", "discover"]):
             self.assertEqual(ci_step.main(), 0)
             self.assertIs(json.loads((Path(tmp) / "status.json").read_bytes())["has_work"], True)
             self.assertIn("Исправление конфликта в PR 17", (Path(tmp) / "summary.txt").read_text())
@@ -156,7 +154,7 @@ class CIContractTest(unittest.TestCase):
             self.assertNotIn("publication", result["state"])
             self.assertIn("Локальная оговорка", (previous.parent / "proposal.diff").read_text())
             preview = config["result"]["files"]["preview"]["path"]
-            self.assertIn("Пакет готов к ревью", (previous.parent / preview).read_text())
+            self.assertIn("Правки для черновиков проверены", (previous.parent / preview).read_text())
 
     def test_missing_upstream_fails_with_reason(self):
         with tempfile.TemporaryDirectory() as tmp:

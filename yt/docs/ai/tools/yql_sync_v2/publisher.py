@@ -6,6 +6,9 @@ import re
 import tempfile
 from pathlib import Path
 
+from . import discussion, series
+from .agent import digest
+from .labels import import_fields
 from .discover import CHECKPOINT, HASH
 from .conflicts import exact_repair, reviewed_paths
 from .discussion import ROBOT, request
@@ -60,7 +63,7 @@ def proof_files(evidence):
     return {path for ev in evidence for path in (ev["path"], ev.get("included_by")) if path}
 
 
-def stage_files(repo, files):
+def stage_files(repo, files, expected=None):
     selected = {f["path"] for f in files}
     for f in files:
         p = repo.path / f["path"]
@@ -72,17 +75,29 @@ def stage_files(repo, files):
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(f["after"].encode())
             repo.arc("add", f["path"])
-    if set(repo.arc("diff", "--cached", "--name-only").decode().splitlines()) != selected:
+    if set(repo.arc("diff", "--cached", "--name-only").decode().splitlines()) != (
+        selected if expected is None else expected
+    ):
         raise ValueError("Состав коммита расходится с проверенным патчем")
 
 
 def publish_pr(repo, batch, prepared, decisions):
-    if prepared["status"] != "ready" or not batch["contiguous"] or not batch["open_import_prs_checked"]:
+    if (
+        prepared["status"] not in ("ready", "needs_review")
+        or not batch["contiguous"]
+        or not batch["open_import_prs_checked"]
+    ):
         raise ValueError("Для публикации нужен проверенный непрерывный интервал")
     title = prepared["title"]
     patch_hash = prepared["patch_sha256"]
     source = batch["items"][-1]["commit"]
     branch = IMPORT_BRANCH + source
+    if not any(f["path"] != CHECKPOINT for f in prepared["files"]):
+        raise ValueError("Для черновика нужна проверенная правка документации")
+    if bool(prepared["questions"]) != (prepared["status"] == "needs_review"):
+        raise ValueError("Статус черновика не соответствует списку вопросов")
+    threads = discussion.manifest(prepared["questions"], batch["stack"])
+    threads_hash = digest(threads) if threads else None
 
     def existing():
         records = [
@@ -94,7 +109,14 @@ def publish_pr(repo, batch, prepared, decisions):
             raise ValueError("Обнаружен конкурирующий результат публикации")
         if records[0]["status"] in ("discarded", "closed"):
             raise ValueError("Импортный PR был закрыт, требуется решение человека")
-        return {"status": "existing", "url": records[0]["url"]}
+        record = records[0]
+        if (
+            record["status"] != "open"
+            or metadata(record["description"], "YQL_DOC_SYNC_THREADS_HASH") != threads_hash
+            or metadata(record["description"], "YQL_DOC_SYNC_VALIDATION_BASE") != batch["target_revision"]
+        ):
+            raise ValueError("Импорт уже завершён или изменился состав вопросов либо родитель")
+        return {"status": "existing", "url": record["url"], "head": record["from_id"]}
 
     def fresh():
         repo.arc("fetch", "trunk")
@@ -132,8 +154,13 @@ def publish_pr(repo, batch, prepared, decisions):
     with tempfile.TemporaryDirectory() as tmp:
         message = Path(tmp) / "pr.md"
         fields = "\n".join([f"YQL_DOC_SYNC_PATCH: {patch_hash}", *prepared["metadata"]])
+        if threads:
+            fields += f"\nYQL_DOC_SYNC_THREADS_HASH: {threads_hash}"
         message.write_text(f"{title}\n\n{prepared['description']}\n\n<!--\n{fields}\n-->\n")
-        repo.arc("commit", "--no-edit", "-F", str(message), "--", *sorted(selected))
+        commit = Path(tmp) / "commit.txt"
+        manifest = json.dumps(threads, ensure_ascii=False, separators=(",", ":"))
+        commit.write_text(message.read_text() + ("\nYQL_DOC_SYNC_THREADS: " + manifest + "\n" if threads else ""))
+        repo.arc("commit", "--no-edit", "-F", str(commit), "--", *sorted(selected))
         if repo.arc("rev-parse", "HEAD~1").decode().strip() != base:
             raise ValueError("Неожиданный родитель коммита")
         for f in files:
@@ -151,8 +178,11 @@ def publish_pr(repo, batch, prepared, decisions):
             "create",
             "--push",
             "users/robot-infradocs-exp/" + branch,
-            "--publish",
+            "--publish=disabled",
+            "--wait",
             "--code-review",
+            "--reviewer",
+            IMPORT_EDITOR,
             "--no-edit",
             "--no-commits",
             "--to",
@@ -166,12 +196,10 @@ def publish_pr(repo, batch, prepared, decisions):
         if duplicate:
             return duplicate
         raise ValueError("Команда создания PR завершилась без подтверждённого URL")
-    return {"status": "created", "url": match.group()}
+    return {"status": "created", "url": match.group(), "head": repo.arc("rev-parse", "HEAD").decode().strip()}
 
 
 def publish_repair(repo, state):
-    from .agent import digest
-
     batch, prepared = state["batch"], state["proposal"]
     node = batch["repair"]
     files = prepared["files"]
@@ -251,7 +279,72 @@ def publish_repair(repo, state):
     ):
         raise ValueError("В полном изменении ветки есть файлы вне документации YQL")
     fresh()
-    repo.arc("push", "--wait", "--publish", branch + ":" + pr["from_branch"])
+    repo.arc("push", "--wait", branch + ":" + pr["from_branch"])
     if record()["from_id"] != commit:
         raise ValueError("Arcanum не подтвердил новую версию импортного PR")
     return {"status": "updated", "url": pr["url"], "commit": commit}
+
+
+def publish_imports(repo, state):
+    """Назначаем фактическую базу ребёнка только после подтверждения родительского PR."""
+    batch = state["batch"]
+    proposals = state["proposal"].get("imports", [state["proposal"]])
+    stack = list(batch["stack"])
+    pending = []
+    for items, prepared in zip(series.sources(batch["items"]), proposals, strict=True):
+        source = items[-1]["commit"]
+        if prepared["source"] != source:
+            raise ValueError("Нарушен порядок проверенных импортов")
+        pending.extend(items)
+        if prepared["status"] == "skipped":
+            continue
+        base = stack[-1]["head"] if stack else batch["target_revision"]
+        sources = {i["commit"] for i in pending}
+        claims = [c for c in state["claims"] if c["commit"] in sources]
+        ids = {c["id"] for c in claims}
+        decisions = [d for d in state["decisions"] if d["id"] in ids]
+        current = dict(batch, items=pending, stack=stack, target_revision=base)
+        prepared["metadata"] = import_fields(current, claims, state["draft"]["outcomes"])
+        result = publish_pr(repo, current, prepared, decisions)
+        pr = int(result["url"].rstrip("/").split("/")[-1])
+        head = result["head"]
+        record = discussion.import_record(repo, pr, head, source)
+        threads = discussion.manifest(prepared["questions"], stack)
+        if (
+            not all(field in record["description"].splitlines() for field in prepared["metadata"])
+            or metadata(record["description"], "YQL_DOC_SYNC_PATCH") != prepared["patch_sha256"]
+            or metadata(record["description"], "YQL_DOC_SYNC_VALIDATION_BASE") != base
+            or metadata(record["description"], "YQL_DOC_SYNC_THREADS_HASH") != (digest(threads) if threads else None)
+            or any(repo.optional(head, f["path"]) != f["after"] for f in prepared["files"])
+        ):
+            raise ValueError(f"Содержимое или описание PR {pr} не совпало с проверенной правкой")
+        try:
+            bindings = discussion.publish_questions(repo, pr, head, source, threads)
+        except (OSError, http.client.HTTPException) as error:
+            raise OSError(f"Проверьте замечания в черновике {result['url']}. Повторите publish. {error}") from error
+        if result["status"] == "created":
+            if not threads:
+                discussion.draft_diff(pr)
+            if record.get("reviewers") != [IMPORT_EDITOR]:
+                raise ValueError(f"В черновике {pr} не подтверждён единственный ревьюер {IMPORT_EDITOR}")
+        yield dict(
+            result,
+            pr=pr,
+            source=source,
+            source_pr=prepared["source_pr"],
+            questions=[b for b in bindings if b["claim_key"]],
+            guards=[b for b in bindings if not b["claim_key"]],
+        )
+        node = dict(
+            id=pr,
+            base=base,
+            head=head,
+            start=stack[-1]["end"] if stack else batch["merged_checkpoint"],
+            end=source,
+            parent_id=stack[-1]["id"] if stack else None,
+            parent_head=base if stack else None,
+        )
+        if threads:
+            node["threads_hash"] = digest(threads)
+        stack.append(node)
+        pending = []

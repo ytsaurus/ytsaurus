@@ -190,7 +190,7 @@ ci:
               result: *result
         edit:
           <<: *job
-          title: Подготовить правки по статьям и функциям
+          title: Подготовить правки для каждого исходного PR
           needs: research
           needs-type: all-complete
           if: *has-work
@@ -247,7 +247,7 @@ ci:
               result: *result
         publish:
           <<: *job
-          title: Открыть импортный PR на ревью и сохранить отчёт
+          title: Создать черновики PR в YT и поставить замечания
           needs: verify
           if: *has-work
           input:

@@ -7,7 +7,6 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from yt.docs.ai.tools.yql_sync_v2 import discussion
 from yt.docs.ai.tools.yql_sync_v2.agent import Eliza, encoded, read_tool
 from yt.docs.ai.tools.yql_sync_v2.discover import CHECKPOINT, SOURCE
 from yt.docs.ai.tools.yql_sync_v2.pipeline import STAGES, SYNC_RULES, analyze, model_sources, pr_description, run_stage
@@ -170,7 +169,7 @@ class FlowTest(unittest.TestCase):
                     source_versions={"source_before": PARENT, "source_after": CHANGE},
                 )
 
-    def test_failed_analysis_keeps_only_verified_prefix_and_one_question(self):
+    def test_failed_analysis_keeps_verified_prefix_and_diagnostic(self):
         for n in (4, 5):
             self.repo.rows.append(
                 dict(self.repo.rows[0], commit=str(n) * 40, revision=n, attributes={"pr.id": str(39 + n)})
@@ -187,23 +186,16 @@ class FlowTest(unittest.TestCase):
         self.assertIn("verify", self.agent.calls)
         self.assertEqual(pr["files"][-1]["after"], CHANGE + ";" + SOURCE + "\n")
         self.assertNotIn("review/43", pr["description"])
-        (question,) = pr["questions"]
-        self.assertEqual(question["pr"], "43")
-        self.assertIn("остаётся в очереди", question["text"])
-        existing = dict(user=dict(login=discussion.ROBOT), content=question["text"])
-        with patch.object(discussion, "comments", return_value=[existing]), patch.object(
-            discussion, "request"
-        ) as post:
-            self.assertEqual(discussion.publish_questions(state), [])
-            post.assert_not_called()
+        self.assertEqual(pr["questions"], [])
+        self.assertTrue(batch["deferred"]["items"][0]["analysis_error"])
 
     def test_first_failure_does_not_create_import(self):
         self.agent = RejectAnalysis("42")
         state = self.run_to()
-        self.assertEqual(state["proposal"]["status"], "needs_review")
+        self.assertEqual(state["proposal"]["status"], "incomplete")
         self.assertFalse(state["proposal"]["files"])
         self.assertEqual(state["batch"]["remaining_source_changes"], 1)
-        self.assertEqual(state["proposal"]["questions"][0]["pr"], "42")
+        self.assertEqual(state["proposal"]["questions"], [])
         self.assertEqual(self.agent.calls, [])
 
     def test_access_error_is_not_treated_as_source_problem(self):
@@ -222,7 +214,8 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(result["claims"][0]["kind"], "stand_link")
         self.assertEqual(result["draft"]["files"], [])
         self.assertIn("Ссылки на стенд YQL", result["proposal"]["report"])
-        self.assertEqual(result["proposal"]["status"], "ready")
+        self.assertEqual(result["proposal"]["status"], "skipped")
+        self.assertFalse(result["proposal"]["files"])
 
     def test_same_line_keeps_instruction_and_skips_stand_url(self):
         state = self.run_to("discover")
@@ -273,7 +266,7 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(len(failures), 2)
         self.assertEqual(result["proposal"]["status"], "ready")
         self.assertEqual(result["proposal"]["files"][-1]["after"], CHANGE + ";" + SOURCE + "\n")
-        self.assertEqual([q["pr"] for q in result["proposal"]["questions"]], ["43"])
+        self.assertFalse(result["proposal"]["questions"])
         self.assertIn("verify", backend.calls)
         tail = result["batch"]["deferred"]
         self.assertEqual([i["pr_id"] for i in tail["items"]], ["43", "44"])
@@ -313,13 +306,15 @@ class FlowTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "цитата"):
             self.run_to()
 
-    def test_unknown_applicability_blocks_draft(self):
+    def test_unknown_applicability_creates_preliminary_draft(self):
         self.agent.bad = "manual"
         pr = self.run_to()["proposal"]
         self.assertEqual(pr["status"], "needs_review")
-        self.assertFalse(pr["files"])
+        self.assertTrue(pr["files"])
         self.assertIn("С какой версии", pr["description"])
-        self.assertNotIn("edit", self.agent.calls)
+        self.assertIn("edit", self.agent.calls)
+        self.assertIn("verify", self.agent.calls)
+        self.assertEqual(pr["questions"][0]["source_pr"], "42")
 
     def test_service_file_rejected(self):
         self.agent.bad = "metadata"

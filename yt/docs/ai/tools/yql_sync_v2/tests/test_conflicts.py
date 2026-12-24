@@ -185,9 +185,7 @@ class RepairTest(unittest.TestCase):
             if args[0] == "commit":
                 local[0] = commit
             if args[0] == "push":
-                self.assertEqual(
-                    args, ("push", "--wait", "--publish", "yql-repair-" + PARENT + ":" + record["from_branch"])
-                )
+                self.assertEqual(args, ("push", "--wait", "yql-repair-" + PARENT + ":" + record["from_branch"]))
                 record["from_id"] = commit
             return b""
 

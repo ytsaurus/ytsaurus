@@ -190,14 +190,14 @@ class QualityTest(unittest.TestCase):
         self.assertEqual(self.flow(change)["proposal"]["status"], "ready")
         self.assertEqual(stages, ["analyze", "plan", "research", "edit", "research", "edit", "verify"])
 
-    def test_repeated_disagreement_leaves_question_instead_of_public_edit(self):
+    def test_repeated_disagreement_requires_review_of_preliminary_edit(self):
         def change(stage, a, payload):
-            if stage == "edit":
+            if stage == "edit" and a["outcomes"][0]["action"] == "edited":
                 a["outcomes"][0]["audience"] = "internal"
 
         state = self.flow(change)
         self.assertEqual(len(state["proposal"]["questions"]), 1)
-        self.assertEqual(state["proposal"]["files"], [])
+        self.assertEqual(state["draft"]["outcomes"][0]["action"], "proposed")
 
     def flow(self, change):
         class Model(ExampleAgent):
@@ -390,32 +390,38 @@ class QualityTest(unittest.TestCase):
         self.assertEqual(len(self.flow(change)["verification"]["history"]), 2)
         self.assertEqual(len(calls), 3)
 
-    def test_review_comment_and_retry(self):
+    def test_verifier_cannot_pass_a_proposal_as_confirmed(self):
+        def change(stage, a, payload):
+            if stage == "research":
+                a["public"]["decision"] = "manual"
+            elif stage == "verify":
+                a["items"][0].pop("preliminary")
+
+        with self.assertRaisesRegex(ValueError, "предварительные"):
+            self.flow(change)
+
+    def test_preliminary_edit_and_question_match(self):
         def change(stage, a, payload):
             if stage == "research":
                 a["public"]["decision"] = "manual"
 
         state = self.flow(change)
-        self.assertFalse(state["proposal"]["files"])
+        self.assertTrue(state["proposal"]["files"])
         (q,) = state["proposal"]["questions"]
         self.assertNotIn("manual", q["text"])
         self.assertIn("С какой версии", q["text"])
-        with patch.object(discussion, "comments", return_value=[]) as comments, patch.object(
-            discussion, "request", return_value={"id": 7}
-        ) as post:
-            self.assertEqual(discussion.publish_questions(state), [7])
-            comments.return_value = [
-                dict(id=7, content=q["text"], user=dict(login=discussion.ROBOT)),
-                dict(id=8, content="Уточнение", user=dict(login="reviewer"), reply_to_id=7),
-            ]
-            self.assertEqual(discussion.publish_questions(state), [])
-            post.assert_called_once()
-            self.assertEqual(discussion.replies(state)[CHANGE][0]["answer"], "Уточнение")
+        self.assertEqual(q["claim_id"], state["claims"][0]["id"])
+        self.assertTrue(state["verification"]["review"]["items"][0]["preliminary"])
+        self.assertEqual(q["path"], PAGE)
+        self.assertEqual(q["quote"], state["draft"]["files"][0]["after"].splitlines()[q["line"] - 1])
+        with patch.object(discussion, "request") as api:
+            self.assertEqual(discussion.replies(state), {})
+            api.assert_not_called()
 
     def test_arcanum_comments_with_name_only(self):
         marker = discussion.marker([CHANGE])
         question = dict(key=CHANGE, pr=42, marker=marker, text="Вопрос " + marker)
-        state = dict(batch=dict(items=[dict(commit=CHANGE, pr_id=42)]), proposal=dict(questions=[question]))
+        state = dict(batch=dict(repair=dict(id=111)), claims=[dict(path=PAGE)])
         rows = [
             dict(id=1, user=dict(name=discussion.ROBOT), content=question["text"]),
             dict(id=2, user=dict(name="reviewer"), reply_to_id=1, content="Ответ"),
@@ -425,8 +431,8 @@ class QualityTest(unittest.TestCase):
             dict(id=6, user=dict(name="reviewer"), reply_to_id=1, content="Черновик", is_draft=True),
         ]
         with patch.object(discussion, "request", return_value=rows) as api:
-            self.assertEqual(discussion.replies(state), {CHANGE: [dict(question=question["text"], answer="Ответ")]})
-            self.assertEqual(discussion.publish_questions(state), [])
+            self.assertEqual(discussion.replies(state), {PAGE: [dict(question=question["text"], answer="Ответ")]})
+            self.assertIn("/111/", api.call_args.args[0])
             self.assertTrue(all(len(call.args) == 1 for call in api.call_args_list))
         self.assertEqual(discussion.author(dict(user=dict(login="reviewer", name=discussion.ROBOT))), "reviewer")
 
@@ -522,6 +528,7 @@ class QualityTest(unittest.TestCase):
             decisions=[
                 dict(
                     id=c,
+                    technical_failure=c == "b",
                     public=dict(decision="manual" if c == "b" else "transfer"),
                     internal=dict(decision="transfer"),
                 )
@@ -533,12 +540,13 @@ class QualityTest(unittest.TestCase):
         self.assertEqual([r["id"] for r in state["batch"]["deferred"]["decisions"]], ["b", "c"])
         self.assertEqual(state["batch"]["remaining_source_changes"], 3)
 
-    def test_discussion_anchor_follows_active_diff(self):
-        with patch.object(discussion, "request", side_effect=[{"id": 123}, [{"path": PAGE, "entry_id": "abc"}]]):
-            self.assertEqual(
-                discussion.anchor(77, dict(key=PAGE, line=15)),
-                (123, dict(entry_id="abc", line=15, side="new", size=1)),
-            )
+    def test_only_latest_unpublished_iteration_can_receive_new_issues(self):
+        diff_sets = [dict(id=11, status="published"), dict(id=12, status="draft")]
+        with patch.object(discussion, "request", return_value={"diff_sets": diff_sets}):
+            self.assertEqual(discussion.draft_diff(77), 12)
+            diff_sets[-1]["status"] = "published"
+            with self.assertRaisesRegex(ValueError, "черновик"):
+                discussion.draft_diff(77)
 
     def test_targeted_replacement_preserves_rest(self):
         def change(stage, a, payload):

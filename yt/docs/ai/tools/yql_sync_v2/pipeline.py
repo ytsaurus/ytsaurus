@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 
-from . import conflicts, grouping, planning
+from . import conflicts, discussion, grouping, planning
 from .agent import Calls, DOC_PREFIX, Eliza, Offline, code_file, digest, proof_format, write_json, writing_skill
 from .doc_checks import (
     ReviewFormatError,
@@ -26,7 +26,7 @@ from .doc_checks import (
     product_wording,
 )
 from .discover import CHECKPOINT, HASH, SOURCE, discover
-from .labels import outcome_field
+from .labels import import_fields
 from .repository import Repository, TARGET, EN, INTERNAL, editable, safe_path
 
 STAGES = ("discover", "analyze", "plan", "research", "edit", "verify", "publish")
@@ -400,9 +400,7 @@ def check_evidence(repo, revision, evidence):
     block = [s.strip() for s in quote.strip().splitlines()]
 
     def matches_at(i):
-        return 1 <= i <= len(lines) - len(block) + 1 and all(
-            lines[i - 1 + j].strip() == s for j, s in enumerate(block)
-        )
+        return 1 <= i <= len(lines) - len(block) + 1 and all(lines[i - 1 + j].strip() == s for j, s in enumerate(block))
 
     if len(quote.strip()) >= 16 and not matches_at(n):
         matches = [i for i, line in enumerate(lines, 1) if line.strip() == block[0] and matches_at(i)]
@@ -600,15 +598,11 @@ class UnresolvedDraft(ValueError):
 def keep_checked_prefix(state):
     """Отложенный хвост сохраняется в артефакте. Правки никогда не перескакивают через пробел."""
     batch = state["batch"]
-    blocked = {
-        d["id"] for d in state["decisions"] if any(d[a]["decision"] == "manual" for a in ("public", "internal"))
-    }
+    blocked = {d["id"] for d in state["decisions"] if d.get("technical_failure") or d.get("research_error")}
     if not blocked:
         return
     commits = {c["commit"] for c in state["claims"] if c["id"] in blocked}
     first = next(i for i, item in enumerate(batch["items"]) if item["commit"] in commits)
-    if first == 0:
-        return
     prior_tail = batch.get("deferred", {})
     deferred = {**prior_tail, "items": batch["items"][first:]}
     ids = {c["id"] for c in state["claims"] if c["commit"] in {i["commit"] for i in deferred["items"]}}
@@ -655,14 +649,13 @@ def edit(repo, state, calls, feedback=None):
         answer = calls.ask("summarize", "topics", {"topics": topics}, check_description)
         draft.update(pr_title=answer["pr_title"].strip(), pr_summary=answer["pr_summary"].strip())
     draft["files_hash"] = digest(draft["files"])
+    if "reviewed_pages" in calls.identity:
+        draft.update(source=state["batch"]["items"][-1]["commit"], base_hash=digest(calls.identity["reviewed_pages"]))
     return draft
 
 
 def draft_once(repo, state, calls, feedback):
-    keep_checked_prefix(state)
-    if not state["claims"] or any(
-        d[a]["decision"] == "manual" for d in state["decisions"] for a in ("public", "internal")
-    ):
+    if not state["claims"]:
         return draft_group(repo, state, calls, feedback)
 
     extra = []
@@ -720,9 +713,7 @@ def draft_group(repo, state, calls, feedback):
     def audience_results(r):
         return {r[a]["decision"] for a in ("public", "internal")}
 
-    manual = [r["id"] for r in decisions if "manual" in audience_results(r)]
-    if manual:
-        return {"files": [], "outcomes": [], "pending": manual, "patch_sha256": sha("")}
+    manual = {r["id"] for r in decisions if "manual" in audience_results(r)}
     transfer = {r["id"] for r in decisions if audience_results(r) & {"transfer", "adapt"}}
     paths = {
         root + h["target"][len(TARGET) :]
@@ -751,7 +742,9 @@ def draft_group(repo, state, calls, feedback):
         disputed = [
             key
             for key, row in rows.items()
-            if row.get("audience") == "internal" and by_id[key]["public"]["decision"] == "transfer"
+            if row.get("audience") == "internal"
+            and by_id[key]["public"]["decision"] == "transfer"
+            and key not in manual
         ]
         if disputed:
             raise ReviewRejected(
@@ -798,10 +791,17 @@ def draft_group(repo, state, calls, feedback):
             permitted = {"edited", "already"} if key in transfer else {"skipped"}
             if "adapt" in audience_results(by_id[key]) and "transfer" not in audience_results(by_id[key]):
                 permitted.add("skipped")
+            if key in manual:
+                permitted = {"proposed"}
             require(row["reason"].strip() and action in permitted, "Некорректный результат редактора")
-            if action == "edited":
+            if action in ("edited", "proposed"):
                 paths = set(row.get("paths") or [row["path"]])
                 ru = row["path"]
+                if action == "proposed":
+                    require(
+                        ru in paths and ru in files and not ru.startswith(EN + "/"), "Нужна правка в русской статье"
+                    )
+                    discussion.location(row, repo.optional(base, ru), final_text[ru])
                 if ru not in paths:
                     require(
                         row.get("audience") == "public"
@@ -816,8 +816,8 @@ def draft_group(repo, state, calls, feedback):
                 public = by_id[key]["public"]["decision"]
                 audience = row.get("audience")
                 require(audience in ("public", "internal"), "Укажи аудиторию изменения")
-                require(public != "transfer" or audience == "public", "Пропущена публичная версия")
-                require(by_id[key][audience]["decision"] in ("transfer", "adapt"), "Запрет этой аудитории")
+                require(public not in ("transfer", "manual") or audience == "public", "Пропущена публичная версия")
+                require(by_id[key][audience]["decision"] in ("transfer", "adapt", "manual"), "Запрет этой аудитории")
                 if audience == "public":
                     require(row["path"].startswith(TARGET + "/"), "Нужна публичная RU страница")
                     for path in paths:
@@ -857,7 +857,7 @@ def draft_group(repo, state, calls, feedback):
         if files:
             check_description(answer)
 
-    if transfer:
+    if transfer or manual:
         payload = {
             "changes": model_sources(batch["items"]),
             "claims": claims,
@@ -917,6 +917,9 @@ def verify(repo, state, calls, review_feedback=None):
     changes = changes_to_review(draft["files"])
     link_report = check_links(repo, batch["target_revision"], draft["files"])
 
+    questions = discussion.questions(state, calls)
+    provisional = {r["id"] for r in draft["outcomes"] if r["action"] == "proposed"}
+    indexed([{"id": q["claim_id"]} for q in questions], provisional)
     groups = draft.get("groups", [])
     require(
         sorted(k for g in groups for k in g["ids"]) == sorted(c["id"] for c in state["claims"])
@@ -926,7 +929,13 @@ def verify(repo, state, calls, review_feedback=None):
     reader = Calls(
         calls.work,
         calls.backend,
-        {**calls.identity, "reviewed_pages": {f["path"]: f["after"] for f in draft["files"]}},
+        {
+            **calls.identity,
+            "reviewed_pages": {
+                **calls.identity.get("reviewed_pages", {}),
+                **{f["path"]: f["after"] for f in draft["files"]},
+            },
+        },
     )
     review = {"verdict": "accept", "items": [], "issues": [], "local_review": [], "notes": []}
     rules = {p: repo.read(batch["snapshot"], p) for p in RULES[:-1]} if groups else {}
@@ -945,6 +954,10 @@ def verify(repo, state, calls, review_feedback=None):
             ):
                 require(set(a.get("research_again", [])) <= set(group["ids"]), "Чужой id исследования")
                 raise ReviewRejected(dict(a, group_ids=group["ids"]))
+            require(
+                all(r.get("preliminary", False) is (k in provisional) for k, r in rows.items()),
+                "Проверяющий не отделил предварительные изменения от подтверждённых",
+            )
             check_preservation(local, a, files, lambda ev: check_evidence(repo, batch["snapshot"], ev))
 
         answer = reader.ask(
@@ -952,6 +965,7 @@ def verify(repo, state, calls, review_feedback=None):
             group["ids"][0],
             {
                 "sources": model_sources(part["batch"]["items"]),
+                "questions": [q for q in questions if q["claim_id"] in group["ids"]],
                 "claims": part["claims"],
                 "decisions": part["decisions"],
                 "draft": {
@@ -972,7 +986,8 @@ def verify(repo, state, calls, review_feedback=None):
             review[field].extend(answer.get(field) or [])
     indexed(review["items"], [c["id"] for c in state["claims"]])
     return {
-        "input_hash": digest([batch, state["claims"], state["decisions"], draft]),
+        "questions": questions,
+        "input_hash": digest([batch, state["claims"], state["decisions"], draft, questions]),
         "patch_sha256": draft["patch_sha256"],
         "review": review,
         "links": link_report,
@@ -980,27 +995,19 @@ def verify(repo, state, calls, review_feedback=None):
 
 
 def verified_state(repo, state, calls):
-    from .discussion import questions
-
     history = []
     review_feedback = None
     for attempt in range(3):
-        if state["draft"].get("pending"):
-            return {"questions": questions(state, calls), "history": history}
         try:
-            result = verify(repo, state, calls, review_feedback)
-            if "deferred" in state["batch"]:
-                tail = state["batch"]["deferred"]
-                field = "deferred_questions" if state["batch"]["items"] else "questions"
-                result[field] = questions({**tail, "batch": {**state["batch"], "items": tail["items"]}}, calls)
-            return {**result, "history": history}
+            return {**verify(repo, state, calls, review_feedback), "history": history}
         except (ValueError, KeyError, TypeError) as error:
             if attempt == 2:
                 if isinstance(error, ReviewRejected) and error.answer.get("research_again"):
                     selected = set(error.answer["research_again"])
                     require(selected <= {c["id"] for c in state["claims"]}, "Чужой id исследования")
-                    pending = unresolved_decisions(state, selected, error.answer["issues"])
-                    return {"questions": questions({**state, "decisions": pending}, calls), "history": history}
+                    state["decisions"] = unresolved_decisions(state, selected, error.answer["issues"])
+                    state["draft"] = edit(repo, state, calls, error.answer)
+                    return {**verify(repo, state, calls), "history": [*history, error.answer]}
                 raise
             feedback = error.answer if isinstance(error, ReviewRejected) else {"issues": [str(error)]}
             feedback = {**feedback, "revision_attempt": attempt + 1}
@@ -1029,40 +1036,63 @@ def pr_description(items, draft):
     return summary + "\n\n**Источники в YQL**\n\n" + ", ".join(sources)
 
 
-def proposal(repo, state):
-    batch, draft, review = state["batch"], state["draft"], state["verification"]
-    if review.get("questions"):
-        return dict(
-            status="needs_review",
-            files=[],
-            patch="",
-            patch_sha256=sha(""),
-            description="\n\n".join(q["text"] for q in review["questions"]),
-            questions=review["questions"],
-        )
+def check_stack(repo, batch, proposals):
+    merged, stack = repo.stack(batch["snapshot"])
+    original = batch["stack"]
+    extra = stack[len(original) :]
+    # Повтор последнего кубика допускает только уже созданное начало той же последовательности.
+    expected = [p["source"] for p in proposals if p["status"] in ("ready", "needs_review")]
     require(
-        review["input_hash"] == digest([batch, state["claims"], state["decisions"], draft]), "Вход проверки изменился"
+        merged == batch["merged_checkpoint"]
+        and stack[: len(original)] == original
+        and [n.get("end") for n in extra] == expected[: len(extra)],
+        "Стек изменился после подготовки",
+    )
+
+
+def proposal(repo, state, validate_stack=True):
+    batch, draft, review = state["batch"], state["draft"], state["verification"]
+    questions = review["questions"]
+    require(
+        review["input_hash"] == digest([batch, state["claims"], state["decisions"], draft, questions]),
+        "Вход проверки изменился",
     )
     require(
         review["review"]["verdict"] == "accept" and review["patch_sha256"] == sha(patch_text(draft["files"])),
         "Нет положительного вердикта",
     )
-    merged, stack = repo.stack(batch["snapshot"])
-    require(merged == batch["merged_checkpoint"] and stack == batch["stack"], "Стек изменился после подготовки")
     if not batch["items"]:
-        return {"status": "empty", "files": [], "patch": "", "description": "Новых изменений нет."}
+        if validate_stack:
+            check_stack(repo, batch, [])
+        failed = bool(batch.get("deferred"))
+        return {
+            "status": "incomplete" if failed else "empty",
+            "files": [],
+            "questions": [],
+            "patch": "",
+            "patch_sha256": sha(""),
+            "description": "Нет проверенных исходных PR." if failed else "Новых изменений нет.",
+        }
     last = batch["items"][-1]["commit"]
-    metadata = [f"YQL_DOC_SYNC_SOURCE_REVISION: {last}", f"YQL_DOC_SYNC_VALIDATION_BASE: {batch['target_revision']}"]
-    metadata.append(outcome_field(batch["items"], state["claims"], draft["outcomes"]))
-    if stack:
-        metadata.extend(
-            [f"YQL_DOC_SYNC_PARENT_ID: {stack[-1]['id']}", f"YQL_DOC_SYNC_PARENT_HEAD: {stack[-1]['head']}"]
-        )
+    metadata = import_fields(batch, state["claims"], draft["outcomes"])
     description = pr_description(batch["items"], draft)
+    if questions:
+        description += (
+            f"\n\n**Предварительные правки. Вопросов — {len(questions)}.** "
+            "До публикации проверьте, что у каждого вопроса есть замечание в diff. "
+            "Перед вливанием проверьте ответы и закройте замечания."
+        )
+        for q in questions:
+            description += f"\n- `{q['path']}`, строка {q['line']} ({q['audience']}) — {q['question']}"
     lines = [description, "", "## Подробности проверки"]
     claims = {r["id"]: r for r in state["claims"]}
     decisions = {r["id"]: r for r in state["decisions"]}
-    actions = {"edited": "Обновлено", "already": "Уже описано", "skipped": "Пропущено"}
+    actions = {
+        "proposed": "Предварительная правка",
+        "edited": "Обновлено",
+        "already": "Уже описано",
+        "skipped": "Пропущено",
+    }
     for out in draft["outcomes"]:
         key = out["id"]
         audience = {"public": " · Public", "internal": " · Internal"}.get(out.get("audience"), "")
@@ -1095,7 +1125,7 @@ def proposal(repo, state):
             fragment = fragments[row["id"]]
             lines.append(f"- {fragment['path']}:{fragment['line']} — {row['reason']}")
     files = list(draft["files"])
-    if batch["contiguous"]:
+    if batch["contiguous"] and files:
         files.append(
             {
                 "path": CHECKPOINT,
@@ -1112,11 +1142,15 @@ def proposal(repo, state):
             ]
         )
     patch = patch_text(files)
-    return {
+    prepared = {
         "status": (
             "research_only"
             if not batch["contiguous"]
-            else "blocked_parent" if batch.get("parent_conflicts") else "ready"
+            else (
+                "blocked_parent"
+                if batch.get("parent_conflicts")
+                else "needs_review" if questions else "ready" if files else "skipped"
+            )
         ),
         "title": "[YQL → YT] " + (draft["pr_title"] if draft["files"] else "Синхронизация без правок в статьях"),
         "patch": patch,
@@ -1124,10 +1158,15 @@ def proposal(repo, state):
         "description": description,
         "metadata": metadata,
         "report": "\n".join(lines) + "\n",
-        "questions": review.get("deferred_questions", []),
+        "questions": questions,
+        "source": last,
+        "source_pr": batch["items"][-1].get("pr_id"),
         "review_evidence": [ev for row in local_review for ev in row.get("evidence", [])],
         "patch_sha256": sha(patch),
     }
+    if validate_stack:
+        check_stack(repo, batch, [prepared])
+    return prepared
 
 
 OUTPUTS = {
@@ -1172,13 +1211,20 @@ def run_stage(
                 result = conflicts.review(repo, state, calls, RULES, check_evidence)
             else:
                 result = conflicts.proposal(repo, state, patch_text)
-        elif stage == "publish":
-            result = proposal(repo, state)
         else:
+            from . import series
+
             state = dict(state)
-            result = {"analyze": analyze, "research": research, "edit": edit, "verify": verified_state}[stage](
-                repo, state, calls
-            )
+            if stage == "edit":
+                keep_checked_prefix(state)
+            if stage in ("edit", "verify", "publish") and len(state["batch"]["items"]) > 1:
+                result = series.run(stage, repo, state, calls)
+            elif stage == "publish":
+                result = proposal(repo, state)
+            else:
+                result = {"analyze": analyze, "research": research, "edit": edit, "verify": verified_state}[stage](
+                    repo, state, calls
+                )
     return {**state, OUTPUTS[stage]: result}
 
 

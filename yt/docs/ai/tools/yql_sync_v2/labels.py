@@ -21,7 +21,7 @@ ERRORS = (OSError, http.client.HTTPException, ValueError, TypeError, KeyError, s
 def outcome_field(items, claims, outcomes):
     """Фиксируем решение по каждому PR только из проверенной части пакета."""
     actions = {r["id"]: r["action"] for r in outcomes}
-    covered = {c["commit"] for c in claims if actions[c["id"]] in ("edited", "already")}
+    covered = {c["commit"] for c in claims if actions[c["id"]] in ("edited", "proposed", "already")}
     results = {}
     for item in items:
         if item.get("pr_id"):
@@ -30,6 +30,19 @@ def outcome_field(items, claims, outcomes):
             if item["commit"] in covered:
                 results[pr] = "done"
     return FIELD + ": " + json.dumps(results, sort_keys=True, separators=(",", ":"))
+
+
+def import_fields(batch, claims, outcomes):
+    items = batch["items"]
+    fields = [
+        f"YQL_DOC_SYNC_SOURCE_REVISION: {items[-1]['commit']}",
+        f"YQL_DOC_SYNC_VALIDATION_BASE: {batch['target_revision']}",
+        outcome_field(items, claims, outcomes),
+    ]
+    if batch["stack"]:
+        parent = batch["stack"][-1]
+        fields.extend([f"YQL_DOC_SYNC_PARENT_ID: {parent['id']}", f"YQL_DOC_SYNC_PARENT_HEAD: {parent['head']}"])
+    return fields
 
 
 def read_labels(pr):

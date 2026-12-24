@@ -94,6 +94,7 @@ class PublicationTest(unittest.TestCase):
                 {
                     "summary": "Новое название после ревью",
                     "description": body,
+                    "from_id": SNAP,
                     "status": "open",
                     "url": result["url"],
                 }
@@ -173,12 +174,16 @@ class SharingTest(unittest.TestCase):
             revision=SNAP,
             config=dict(date_from="", date_to="", source_pr=None, backend=backend.model),
         )
-        state = dict(proposal=dict(status="ready"), batch=dict(items=[dict(commit=CHANGE)]), decisions=[])
-        publication = dict(url="https://a.yandex-team.ru/review/111", status="created")
+        state = dict(
+            proposal=dict(status="ready"), batch=dict(contiguous=True, items=[dict(commit=CHANGE)]), decisions=[]
+        )
+        publication = dict(
+            url="https://a.yandex-team.ru/review/111", status="created", source=CHANGE, pr=111, questions=[]
+        )
         with tempfile.TemporaryDirectory() as work, patch.object(
             ci_step, "run_stage", return_value=state
         ), patch.object(ci_step, "require_built"), patch.object(
-            ci_step, "publish_pr", return_value=publication
+            ci_step, "publish_imports", return_value=[publication]
         ), patch.object(
             ci_step, "sync_labels", return_value={}
         ), patch.object(

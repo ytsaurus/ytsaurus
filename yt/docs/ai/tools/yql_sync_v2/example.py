@@ -123,6 +123,8 @@ class ExampleAgent:
                     }
                 ],
             }
+            if any(payload["decisions"][0][a]["decision"] == "manual" for a in ("public", "internal")):
+                answer["outcomes"][0].update(action="proposed", quote="Добавлена возможность X.")
         elif stage == "summarize":
             answer = dict(pr_title="Функции YQL", pr_summary="Уточнили описание функций.")
         elif stage == "question":
@@ -140,7 +142,13 @@ class ExampleAgent:
                 "verdict": "reject" if self.bad == "reject" else "accept",
                 "issues": [],
                 "items": [
-                    {"id": c["id"], "verdict": "accept", "reason": "Проверен итог и код"} for c in payload["claims"]
+                    {
+                        "id": c["id"],
+                        "verdict": "accept",
+                        "reason": "Проверен итог и код",
+                        "preliminary": any(q["claim_id"] == c["id"] for q in payload.get("questions", [])),
+                    }
+                    for c in payload["claims"]
                 ],
             }
         else:

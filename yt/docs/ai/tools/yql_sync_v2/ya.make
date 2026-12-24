@@ -15,6 +15,7 @@ PY_SRCS(
     publisher.py
     report.py
     repository.py
+    series.py
     summary.py
 )
 
