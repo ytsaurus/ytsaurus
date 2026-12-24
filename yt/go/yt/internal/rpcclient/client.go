@@ -19,6 +19,7 @@ import (
 	"go.ytsaurus.tech/library/go/core/xerrors"
 	"go.ytsaurus.tech/yt/go/bus"
 	"go.ytsaurus.tech/yt/go/compression"
+	"go.ytsaurus.tech/yt/go/guid"
 	"go.ytsaurus.tech/yt/go/proto/client/api/rpc_proxy"
 	"go.ytsaurus.tech/yt/go/proto/core/misc"
 	"go.ytsaurus.tech/yt/go/ypath"
@@ -414,6 +415,7 @@ func (c *client) invoke(
 }
 
 type requestWithTransactionalOptions interface {
+	TransactionalRequest
 	GetTransactionalOptions() *rpc_proxy.TTransactionalOptions
 }
 
@@ -440,6 +442,8 @@ func (c *client) invokeInTx(
 		txOpts.SuppressTransactionCoordinatorSync = protoTxOpts.GetSuppressTransactionCoordinatorSync()
 		txOpts.SuppressUpstreamSync = protoTxOpts.GetSuppressUpstreamSync()
 	}
+	// The command puts its own transaction into the request, but a retry must start from the same parent.
+	defer req.SetTxOptions(&TransactionOptions{TransactionOptions: txOpts})
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -450,8 +454,11 @@ func (c *client) invokeInTx(
 	}
 
 	commandCall := *call
+	// Otherwise a late response to a failed attempt is taken for the response to the next one.
+	commandCall.CallID = guid.New()
 	commandCall.DisableRetries = true
 	if err := tx.(*TxInterceptor).Invoke(ctx, &commandCall, rsp, opts...); err != nil {
+		_ = tx.Abort()
 		return err
 	}
 

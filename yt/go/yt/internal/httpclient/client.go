@@ -438,15 +438,14 @@ func (c *httpClient) doInTx(ctx context.Context, call *internal.Call) (res *inte
 		panic("doInTx: params has no TransactionOptions()")
 	}
 
-	var txOpts yt.TransactionOptions
-	if *params.TransactionOptions() != nil {
-		txOpts = **params.TransactionOptions()
-	}
+	// The command puts its own transaction into params, but a retry must start from the same parent.
+	parent := *params.TransactionOptions()
+	defer func() { *params.TransactionOptions() = parent }()
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	tx, err := c.BeginTx(ctx, &yt.StartTxOptions{TransactionOptions: &txOpts})
+	tx, err := c.BeginTx(ctx, &yt.StartTxOptions{TransactionOptions: parent})
 	if err != nil {
 		return nil, err
 	}
@@ -455,6 +454,7 @@ func (c *httpClient) doInTx(ctx context.Context, call *internal.Call) (res *inte
 	commandCall.DisableRetries = true
 	res, err = tx.(*internal.TxInterceptor).Invoke(ctx, &commandCall)
 	if err != nil {
+		_ = tx.Abort()
 		return
 	}
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"path"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yt"
 	"go.ytsaurus.tech/yt/go/yt/clienttest"
+	"go.ytsaurus.tech/yt/go/yt/internal"
 	"go.ytsaurus.tech/yt/go/yt/internal/httpclient"
 	"go.ytsaurus.tech/yt/go/yt/internal/rpcclient"
 	"go.ytsaurus.tech/yt/go/yttest"
@@ -181,6 +183,56 @@ func TestCrossCellCopyingInTx(t *testing.T) {
 	}
 }
 
+func TestCrossCellCopyingRetryAfterLostResponse(t *testing.T) {
+	env := yttest.New(t)
+
+	portalEntrance := ypath.Path("//home/some-portal-retry")
+	portalCellID := 3
+	yc := clienttest.NewHTTPClient(t, env.L)
+	_, err := yc.CreateNode(env.Ctx, portalEntrance, yt.NodePortalEntrance,
+		&yt.CreateNodeOptions{Attributes: map[string]any{"exit_cell_tag": portalCellID}})
+	require.NoError(t, err)
+
+	srcPath := portalEntrance.Child("src-table")
+	_, err = yc.CreateNode(env.Ctx, srcPath, yt.NodeTable, nil)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name string
+		yc   yt.Client
+		inTx bool
+	}{
+		{"http", clienttest.NewHTTPClient(t, env.L), false},
+		{"http-in-tx", clienttest.NewHTTPClient(t, env.L), true},
+		{"rpc", clienttest.NewRPCClient(t, env.L), false},
+		{"rpc-in-tx", clienttest.NewRPCClient(t, env.L), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var yc yt.CypressClient = tc.yc
+			if tc.inTx {
+				tx, err := tc.yc.BeginTx(env.Ctx, nil)
+				require.NoError(t, err)
+				defer tx.Abort()
+				yc = tx
+			}
+
+			dstPath := env.TmpPath()
+			transport := &lossyTransport{}
+			_, err := yc.CopyNode(withLossyTransport(env.Ctx, transport), srcPath, dstPath, nil)
+			require.NoError(t, err)
+			require.Greater(t, transport.copies.Load(), uint32(2))
+
+			exists, err := yc.NodeExists(env.Ctx, dstPath, nil)
+			require.NoError(t, err)
+			require.True(t, exists)
+
+			exists, err = tc.yc.NodeExists(env.Ctx, dstPath, nil)
+			require.NoError(t, err)
+			require.Equal(t, !tc.inTx, exists)
+		})
+	}
+}
+
 type timeoutNetError struct {
 }
 
@@ -286,4 +338,60 @@ func newDisconnectedRPCConnDialer(t *testing.T, connect chan struct{}, retriesCo
 		retriesCount.Add(1)
 		return newDisconnectedRPCConn(ctx, addr, connect)
 	}
+}
+
+func withLossyTransport(ctx context.Context, transport *lossyTransport) context.Context {
+	ctx = httpclient.WithRoundTripper(ctx, &lossyRoundTripper{transport})
+	return rpcclient.WithDialer(ctx, func(ctx context.Context, addr string) rpcclient.BusConn {
+		return &lossyRPCConn{BusConn: rpcclient.DefaultDial(ctx, addr), lossyTransport: transport}
+	})
+}
+
+// lossyTransport loses the response to the first copy in a new transaction and slows down the abort of that transaction.
+type lossyTransport struct {
+	copies atomic.Uint32
+}
+
+func (l *lossyTransport) onRequest(command string) (loseResponse bool) {
+	switch command {
+	case string(internal.VerbAbortTransaction), string(rpcclient.MethodAbortTransaction):
+		time.Sleep(2 * time.Second) // Longer than the pause between attempts.
+	case string(internal.VerbCopy), string(rpcclient.MethodCopyNode):
+		// The first copy fails with a cross-cell error, only the second one runs in a new transaction.
+		return l.copies.Add(1) == 2
+	}
+	return false
+}
+
+type lossyRoundTripper struct {
+	*lossyTransport
+}
+
+func (l *lossyRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	loseResponse := l.onRequest(path.Base(req.URL.Path))
+	rsp, err := http.DefaultClient.Do(req)
+	if err == nil && loseResponse {
+		_ = rsp.Body.Close()
+		return nil, &timeoutNetError{}
+	}
+	return rsp, err
+}
+
+type lossyRPCConn struct {
+	rpcclient.BusConn
+	*lossyTransport
+}
+
+func (c *lossyRPCConn) Send(
+	ctx context.Context,
+	service, method string,
+	request, reply proto.Message,
+	opts ...bus.SendOption,
+) error {
+	loseResponse := c.onRequest(method)
+	err := c.BusConn.Send(ctx, service, method, request, reply, opts...)
+	if err == nil && loseResponse {
+		return &timeoutNetError{}
+	}
+	return err
 }
