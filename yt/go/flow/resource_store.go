@@ -712,28 +712,8 @@ func (s *resourceStore) doInit(
 			resourceID, current.configurationGeneration)
 	}
 
-	if current.applied != nil && !bytes.Equal(current.applied.spec, arg.applied.spec) {
-		return resourceFailure(companion.EResourceExecuteStatus_RES_ERROR,
-			"Static resource spec changed within resource %q incarnation %v",
-			resourceID, arg.incarnationID)
-	}
-
-	if arg.configurationGeneration == current.configurationGeneration {
-		// Conflicts are detectable only against successfully applied specs;
-		// after a failed init there is nothing to conflict with and the retry
-		// must be allowed to rebuild.
-		if current.applied != nil {
-			if !bytes.Equal(current.applied.dynamicSpec, arg.applied.dynamicSpec) {
-				return resourceFailure(companion.EResourceExecuteStatus_RES_ERROR,
-					"Resource %q incarnation %v has conflicting dynamic specs at configuration generation %d",
-					resourceID, arg.incarnationID, arg.configurationGeneration)
-			}
-			if !bytes.Equal(current.applied.revision, arg.applied.revision) {
-				return resourceFailure(companion.EResourceExecuteStatus_RES_ERROR,
-					"Resource %q incarnation %v has conflicting revisions at configuration generation %d",
-					resourceID, arg.incarnationID, arg.configurationGeneration)
-			}
-		}
+	if err := arg.validateSpecs(resourceID, current.applied, current.configurationGeneration); err != nil {
+		return resourceError(err)
 	}
 
 	if !canReuse || !slices.Equal(arg.dependencies, current.dependencies) {
@@ -743,6 +723,35 @@ func (s *resourceStore) doInit(
 		return resourceOK()
 	}
 	return s.applyReconfigure(ctx, resourceID, entry, arg)
+}
+
+// The static spec is fixed for the incarnation. The dynamic spec and revision
+// may change when the configuration generation advances.
+func (arg *resourceInitArg) validateSpecs(
+	resourceID string,
+	applied *appliedSpecs,
+	appliedGeneration uint64,
+) error {
+	if applied == nil {
+		// A failed first load leaves no applied specs to compare on retry.
+		return nil
+	}
+	if !bytes.Equal(applied.spec, arg.applied.spec) {
+		return xerrors.Errorf("Static resource spec changed within resource %q incarnation %v",
+			resourceID, arg.incarnationID)
+	}
+	if arg.configurationGeneration != appliedGeneration {
+		return nil
+	}
+	if !bytes.Equal(applied.dynamicSpec, arg.applied.dynamicSpec) {
+		return xerrors.Errorf("Resource %q incarnation %v has conflicting dynamic specs at configuration generation %d",
+			resourceID, arg.incarnationID, arg.configurationGeneration)
+	}
+	if !bytes.Equal(applied.revision, arg.applied.revision) {
+		return xerrors.Errorf("Resource %q incarnation %v has conflicting revisions at configuration generation %d",
+			resourceID, arg.incarnationID, arg.configurationGeneration)
+	}
+	return nil
 }
 
 func (s *resourceStore) initializeCleanInstance(
@@ -765,34 +774,14 @@ func (s *resourceStore) initializeCleanInstance(
 			className)
 	}
 
-	s.mu.Lock()
-	outcome := s.checkLocked(resourceID, entry, arg)
+	handle, outcome := s.beginLoad(resourceID, entry, arg)
 	if outcome.status != companion.EResourceExecuteStatus_RES_OK {
-		s.mu.Unlock()
 		return outcome
 	}
-	detached := entry.detachLocked()
-	s.mu.Unlock()
-	detached.release()
 
-	// Pin dependencies and link cancellation in the same critical section.
-	s.mu.Lock()
-	if outcome = s.checkLocked(resourceID, entry, arg); outcome.status != companion.EResourceExecuteStatus_RES_OK {
-		s.mu.Unlock()
-		return outcome
-	}
-	dependencyHandles := s.acquireLocked(arg.dependencies)
-	if dependencyHandles == nil {
-		s.mu.Unlock()
-		return resourceFailure(companion.EResourceExecuteStatus_RES_RESOURCE_NOT_INITIALIZED,
-			"Companion dependencies are not initialized for resource %q: %v", resourceID, arg.dependencies)
-	}
-	handle := newResourceHandleLocked(resourceID, s.logger, dependencyHandles)
-	entry.handle = handle
-	s.mu.Unlock()
 	dependencies := make(map[string]Resource, len(arg.dependencies))
 	for i, ref := range arg.dependencies {
-		dependencies[ref.aliasOrID()] = dependencyHandles[i].resource
+		dependencies[ref.aliasOrID()] = handle.dependencyHandles[i].resource
 	}
 
 	rctx := arg.resourceContext(resourceID, arg.specParameters, dependencies, handle.lifetime)
@@ -803,6 +792,41 @@ func (s *resourceStore) initializeCleanInstance(
 		log.UInt64("configuration_generation", arg.configurationGeneration))
 	err := handle.load(ctx, factory, rctx)
 	return s.finishInit(resourceID, entry, arg, handle, rctx, err, false)
+}
+
+// beginLoad replaces the old instance with a pending handle owned by INIT.
+// Unload runs outside the lock, so recheck the incarnation before pinning dependencies.
+func (s *resourceStore) beginLoad(
+	resourceID string,
+	entry *resourceEntry,
+	arg *resourceInitArg,
+) (handle *resourceHandle, outcome resourceCommandOutcome) {
+	s.mu.Lock()
+	outcome = s.checkLocked(resourceID, entry, arg)
+	if outcome.status != companion.EResourceExecuteStatus_RES_OK {
+		s.mu.Unlock()
+		return nil, outcome
+	}
+	detached := entry.detachLocked()
+	s.mu.Unlock()
+	detached.release()
+
+	// Pin dependencies and link cancellation in the same critical section.
+	s.mu.Lock()
+	if outcome = s.checkLocked(resourceID, entry, arg); outcome.status != companion.EResourceExecuteStatus_RES_OK {
+		s.mu.Unlock()
+		return nil, outcome
+	}
+	dependencyHandles := s.acquireLocked(arg.dependencies)
+	if dependencyHandles == nil {
+		s.mu.Unlock()
+		return nil, resourceFailure(companion.EResourceExecuteStatus_RES_RESOURCE_NOT_INITIALIZED,
+			"Companion dependencies are not initialized for resource %q: %v", resourceID, arg.dependencies)
+	}
+	handle = newResourceHandleLocked(resourceID, s.logger, dependencyHandles)
+	entry.handle = handle
+	s.mu.Unlock()
+	return handle, resourceOK()
 }
 
 func (s *resourceStore) applyReconfigure(

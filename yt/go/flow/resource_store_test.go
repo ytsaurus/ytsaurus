@@ -429,6 +429,18 @@ func TestResourceStoreConflictingDynamicSpecsAtSameGenerationRejected(t *testing
 	outcome := f.execute("r", commandInit, initArg(t, next))
 	require.Equal(t, resError, outcome.status)
 	require.Contains(t, outcome.errorMessage, "conflicting dynamic specs")
+
+	// Check conflicts in order: static spec, dynamic spec, then revision.
+	next.revision = map[string]any{"revision_id": 1}
+	outcome = f.execute("r", commandInit, initArg(t, next))
+	require.Equal(t, resError, outcome.status)
+	require.Contains(t, outcome.errorMessage, "conflicting dynamic specs")
+
+	next.parameters = map[string]any{"changed": true}
+	outcome = f.execute("r", commandInit, initArg(t, next))
+	require.Equal(t, resError, outcome.status)
+	require.Contains(t, outcome.errorMessage, "Static resource spec changed")
+	require.Same(t, f.instances[0], acquiredResource(t, f.store, storeReference(t, "r", incarnationA, 0)))
 }
 
 func TestResourceStoreUnloadBarsNewAcquisition(t *testing.T) {
@@ -581,6 +593,7 @@ func TestResourceStoreConfigurationGenerationsConverge(t *testing.T) {
 	// An older generation converges without touching the newer state.
 	older := defaultInitSpec()
 	older.configurationGeneration = 1
+	older.parameters = map[string]any{"obsolete": true}
 	older.dynamicParameters = map[string]any{"v": "1"}
 	require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, older)).status)
 	require.NotNil(t, acquiredResource(t, f.store, storeReference(t, "r", incarnationA, 2)))
@@ -743,6 +756,25 @@ func TestResourceStoreMissingAndStaleDependenciesAreRejected(t *testing.T) {
 	spec.dependencies = []map[string]any{dependencyNode("dep", 5, "")}
 	outcome = f.execute("r", commandInit, initArg(t, spec))
 	require.Equal(t, resNotInitialized, outcome.status)
+}
+
+func TestResourceStoreMissingDependencyDoesNotPinOtherResources(t *testing.T) {
+	f := newResourceFixture()
+	require.Equal(t, resOK, f.execute("dep", commandInit, initArg(t, defaultInitSpec())).status)
+	spec := defaultInitSpec()
+	spec.dependencies = []map[string]any{
+		dependencyNode("dep", 0, "source"),
+		dependencyNode("missing", 0, ""),
+	}
+
+	outcome := f.execute("r", commandInit, initArg(t, spec))
+	require.Equal(t, resNotInitialized, outcome.status)
+	require.Contains(t, outcome.errorMessage, "missing")
+	require.Len(t, f.instances, 1)
+	require.NoError(t, f.instances[0].rctx.Lifetime.Err())
+	require.False(t, f.instances[0].unloaded)
+	require.Equal(t, resOK, f.execute("dep", commandUnload, unloadArg(t, incarnationA)).status)
+	require.Equal(t, 1, f.instances[0].unloadCount)
 }
 
 func TestResourceStoreDependencyReferenceChangeRecreatesDependent(t *testing.T) {
