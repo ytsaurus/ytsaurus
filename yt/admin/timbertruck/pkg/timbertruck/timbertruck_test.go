@@ -234,11 +234,15 @@ func TestSimpleRestartServer(t *testing.T) {
 
 	cancel()
 	err = <-serveEndChan
-	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, ctx.Err())
 
 	tt = newTimberTruck()
 	ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	defer func() {
+		cancel()
+		err := <-serveEndChan
+		require.ErrorIs(t, err, ctx.Err())
+	}()
 	go func() {
 		err := tt.Serve(ctx)
 		serveEndChan <- err
@@ -295,17 +299,22 @@ func TestMoveWhenStopped(t *testing.T) {
 
 		cancel()
 		err = <-serveEndChan
-		require.ErrorIs(t, err, context.Canceled)
+		require.ErrorIs(t, err, ctx.Err())
 	}()
 
 	err = os.Rename(logFile, logFile+".1")
 	require.NoError(t, err)
 	f, err := os.Create(logFile)
 	require.NoError(t, err)
+	defer f.Close()
 
 	tt = newTimberTruck()
 	ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	defer func() {
+		cancel()
+		err := <-serveEndChan
+		require.ErrorIs(t, err, ctx.Err())
+	}()
 	go func() {
 		err := tt.Serve(ctx)
 		serveEndChan <- err
