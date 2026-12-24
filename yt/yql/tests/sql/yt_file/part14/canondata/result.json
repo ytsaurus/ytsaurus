@@ -332,9 +332,9 @@
             "uri": "https://{canondata_backend}/1880306/144b205fe668e2bfdcc1d11e6cb1aa5d02fa8d77/resource.tar.gz#test.test_column_group-hint_append2--Results_/Output3.txt"
         },
         {
-            "checksum": "36b45c4be3b8824abff59e4b5b9d5310",
-            "size": 1317,
-            "uri": "https://{canondata_backend}/1880306/144b205fe668e2bfdcc1d11e6cb1aa5d02fa8d77/resource.tar.gz#test.test_column_group-hint_append2--Results_/Output3.yqlrun.txt.attr"
+            "checksum": "5aade5941d895adac9649fd485e8e3fd",
+            "size": 1113,
+            "uri": "https://{canondata_backend}/1777230/2fa77d543478b7238cdbc45e86448911ff03f562/resource.tar.gz#test.TestYtFile_column_group-hint_append2-.test_Results_/Output3.yqlrun.txt.attr"
         }
     ],
     "test.TestYtFile_column_order-insert_reorder_without_columnorder-.test[Debug]": [

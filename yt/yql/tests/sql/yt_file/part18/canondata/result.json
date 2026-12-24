@@ -580,9 +580,9 @@
             "uri": "https://{canondata_backend}/1925842/d5d7fdd687384a902c450c7ee37b9e96f51abcea/resource.tar.gz#test.test_column_group-hint_append--Results_/Output3.txt"
         },
         {
-            "checksum": "4466a5d340b8df86ddca96fd3ec4161c",
-            "size": 1317,
-            "uri": "https://{canondata_backend}/1925842/d5d7fdd687384a902c450c7ee37b9e96f51abcea/resource.tar.gz#test.test_column_group-hint_append--Results_/Output3.yqlrun.txt.attr"
+            "checksum": "000b1362f7ba6a00e408478d1aa5bb60",
+            "size": 1113,
+            "uri": "https://{canondata_backend}/1899731/3bf72c879e30dac69f2dbb21fcf80aacae83d991/resource.tar.gz#test.TestYtFile_column_group-hint_append-.test_Results_/Output3.yqlrun.txt.attr"
         }
     ],
     "test.TestYtFile_column_group-length-single.test[Debug]": [
