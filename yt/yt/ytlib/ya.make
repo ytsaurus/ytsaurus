@@ -869,6 +869,7 @@ PEERDIR(
     yt/yt/library/min_hash_digest
     yt/yt/library/numeric
     yt/yt/library/quantile_digest
+    yt/yt/library/re2
     yt/yt/library/tvm/service
     yt/yt/library/xor_filter
     yt/yt/client

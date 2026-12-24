@@ -14,6 +14,8 @@
 
 #include <yt/yt/ytlib/dynamic_table_access_log/config.h>
 
+#include <yt/yt/ytlib/hive/public.h>
+
 #include <yt/yt/ytlib/node_tracker_client/public.h>
 
 #include <yt/yt/ytlib/security_client/config.h>
@@ -195,6 +197,8 @@ struct TProxyDynamicConfig
     NDynamicTableAccessLog::TAccessLoggerConfigPtr AccessLogger;
 
     NApi::NNative::TConnectionDynamicConfigPtr ClusterConnection;
+
+    std::vector<NHiveClient::TRemoteClusterConnectionPatchRulePtr> RemoteClusterConnectionPatches;
 
     NBus::NTcp::TBusServerDynamicConfigPtr BusServer;
     NRpc::TServerDynamicConfigPtr RpcServer;
