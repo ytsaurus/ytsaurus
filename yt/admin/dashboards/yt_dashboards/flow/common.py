@@ -308,10 +308,14 @@ def build_resource_usage(component: str, add_component_to_title: bool, backend: 
     )
 
     if backend == "monitoring":
-        memory = (
+        memory = MultiSensor(
             MonitoringExpr(sensor("yt.porto.memory.memory_usage"))
             .value("container_category", "pod")
-            .alias("Memory Usage - {{host}}")
+            .alias("Memory Usage - {{host}}"),
+            MonitoringExpr(sensor("yt.porto.memory.memory_limit"))
+            .value("container_category", "pod")
+            .series_min()
+            .alias("Memory Limit (min across pods)"),
         )
     else:
         memory = MultiSensor(
