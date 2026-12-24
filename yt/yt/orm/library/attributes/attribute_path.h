@@ -33,6 +33,10 @@ TSplitResult GetAttributePathRoot(NYPath::TYPathBuf path, int rootLength = 1);
 TIndexParseResult ParseListIndexFromPath(NYPath::TTokenizer* tokenizer, int count);
 
 bool PathContainsAsterisk(NYPath::TYPathBuf path);
+
+std::optional<std::pair<NYPath::TYPathBuf, NYPath::TYPathBuf>> TrySplitPatternByAsterisk(
+    NYPath::TYPathBuf path Y_LIFETIME_BOUND);
+
 // Split pattern by asterisk. Always return first part, optional part is set if there is asterisk.
 std::pair<NYPath::TYPath, std::optional<NYPath::TYPath>> SplitPatternByAsterisk(NYPath::TYPathBuf path);
 
