@@ -6566,7 +6566,8 @@ class TestControllerInfo(TestQueueAgentBase):
         })
 
         pass_index = bad_object_orchid.get_pass_index()
-        wait(lambda: bad_object_orchid.get_pass_index() - pass_index >= 2)
+        # NB(apachee): Two delayed passes take at least 2 * CONTROLLER_DELAY_SECONDS, which is equal to the default wait timeout.
+        wait(lambda: bad_object_orchid.get_pass_index() - pass_index >= 2, timeout=3 * self.CONTROLLER_DELAY_SECONDS)
         good_object_orchid.wait_fresh_pass()
 
         min_ts = get_timestamps()[0]
