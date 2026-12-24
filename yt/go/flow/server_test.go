@@ -808,6 +808,11 @@ func testCompanionShutdown(t *testing.T, force bool) {
 	}
 
 	shutdown()
+	select {
+	case <-resource.rctx.Lifetime.Done():
+	case <-rpcCtx.Done():
+		t.Fatal("shutdown waited for the batch before canceling the resource")
+	}
 	if force {
 		select {
 		case <-canceled:

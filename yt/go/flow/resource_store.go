@@ -3,10 +3,14 @@ package flow
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"go.ytsaurus.tech/library/go/core/log"
 	"go.ytsaurus.tech/library/go/core/xerrors"
@@ -69,6 +73,7 @@ func (arg *resourceInitArg) resourceContext(
 	resourceID string,
 	parameters Parameters,
 	dependencies map[string]Resource,
+	lifetime context.Context,
 ) *ResourceContext {
 	return &ResourceContext{
 		ResourceID:            resourceID,
@@ -78,6 +83,7 @@ func (arg *resourceInitArg) resourceContext(
 		IncarnationID:         arg.incarnationID,
 		IncarnationGeneration: arg.incarnationGeneration,
 		TargetRevision:        arg.targetRevision,
+		Lifetime:              lifetime,
 	}
 }
 
@@ -103,27 +109,26 @@ type rawResourceUnloadArg struct {
 	IncarnationGeneration uint64  `yson:"incarnation_generation"`
 }
 
-// canonicalYSON re-marshals a parsed value into canonical binary YSON; an
-// absent value canonicalizes to an entity.
-func canonicalYSON(raw yson.RawValue) ([]byte, error) {
+// canonicalYSON re-marshals a parsed value into canonical binary YSON.
+func canonicalYSON(raw yson.RawValue) (data []byte, err error) {
 	var value any
-	if raw != nil {
-		if err := yson.Unmarshal(raw, &value); err != nil {
-			return nil, err
-		}
+	if err = yson.Unmarshal(raw, &value); err != nil {
+		return nil, err
 	}
 	return yson.MarshalFormat(value, yson.FormatBinary)
 }
 
-func specParameters(raw yson.RawValue) (Parameters, error) {
-	if raw == nil {
-		return Parameters{}, nil
-	}
-	var spec struct {
+// specParameters rejects an absent or non-map spec: an INIT without one must not
+// be admitted, let alone advance the incarnation fence.
+func specParameters(raw yson.RawValue) (parameters Parameters, err error) {
+	var spec *struct {
 		Parameters Parameters `yson:"parameters"`
 	}
-	if err := yson.Unmarshal(raw, &spec); err != nil {
+	if err = yson.Unmarshal(raw, &spec); err != nil {
 		return nil, err
+	}
+	if spec == nil {
+		return nil, xerrors.New("expected a resource spec map")
 	}
 	if spec.Parameters == nil {
 		return Parameters{}, nil
@@ -131,12 +136,12 @@ func specParameters(raw yson.RawValue) (Parameters, error) {
 	return spec.Parameters, nil
 }
 
-func parseResourceInitArg(argument []byte) (*resourceInitArg, error) {
+func parseResourceInitArg(argument []byte) (arg *resourceInitArg, err error) {
 	if len(argument) == 0 {
 		return nil, xerrors.New("resource command argument is required")
 	}
 	var raw rawResourceInitArg
-	if err := yson.Unmarshal(argument, &raw); err != nil {
+	if err = yson.Unmarshal(argument, &raw); err != nil {
 		return nil, xerrors.Errorf("parsing init argument: %w", err)
 	}
 
@@ -145,7 +150,7 @@ func parseResourceInitArg(argument []byte) (*resourceInitArg, error) {
 		return nil, xerrors.Errorf("parsing incarnation id %q: %w", raw.IncarnationID, err)
 	}
 
-	arg := &resourceInitArg{
+	arg = &resourceInitArg{
 		incarnationID:           incarnationID,
 		incarnationGeneration:   raw.IncarnationGeneration,
 		configurationGeneration: raw.ConfigurationGeneration,
@@ -214,18 +219,9 @@ func parseResourceUnloadArg(argument []byte) (incarnationID guid.GUID, incarnati
 	return incarnationID, raw.IncarnationGeneration, nil
 }
 
-type resourceState int
-
-const (
-	resourceStateRegistered resourceState = iota
-	resourceStateInitialized
-	resourceStateReconfiguring
-	resourceStateReconfigureFailed
-)
-
 // resourceHandle is a reference-counted holder of one hosted instance.
 //
-// Keeps the instance usable until its last holder lets go, then runs the unload
+// Keeps the instance alive until its last holder lets go, then runs the unload
 // hook exactly once. The store holds one reference while the instance is
 // published, and every acquisition adds one.
 type resourceHandle struct {
@@ -234,30 +230,55 @@ type resourceHandle struct {
 	logger     log.Structured
 
 	references atomic.Int64
+	lifetime   context.Context
+	cancel     context.CancelFunc
 
 	// dependencyHandles are the references this instance holds on the
 	// dependencies it was built from. They are dropped only after this
 	// instance's own hook has run, so a dependency outlives its dependents.
 	dependencyHandles []*resourceHandle
+	// Reverse links propagate cancellation, including to pending loads.
+	// Guarded by resourceStore.mu.
+	dependents map[*resourceHandle]struct{}
 }
 
-func newResourceHandle(
-	resource Resource,
+func newResourceHandleLocked(
 	resourceID string,
 	logger log.Structured,
 	dependencyHandles []*resourceHandle,
 ) *resourceHandle {
 	h := &resourceHandle{
-		resource:          resource,
 		resourceID:        resourceID,
 		logger:            logger,
 		dependencyHandles: dependencyHandles,
 	}
 	h.references.Store(1)
+	h.lifetime, h.cancel = context.WithCancel(context.Background())
+	for _, dependency := range dependencyHandles {
+		if dependency.dependents == nil {
+			dependency.dependents = make(map[*resourceHandle]struct{})
+		}
+		dependency.dependents[h] = struct{}{}
+	}
 	return h
 }
 
-// The caller holds stateMu, so the store still owns a reference.
+// Break reverse links immediately. The forward references keep dependencies
+// alive until this instance's Unload returns.
+func (h *resourceHandle) cancelLocked() {
+	if h == nil || h.lifetime.Err() != nil {
+		return
+	}
+	h.cancel()
+	for _, dependency := range h.dependencyHandles {
+		delete(dependency.dependents, h)
+	}
+	for dependent := range h.dependents {
+		dependent.cancelLocked()
+	}
+}
+
+// The caller holds resourceStore.mu, so the store still owns a reference.
 func (h *resourceHandle) retain() {
 	h.references.Add(1)
 }
@@ -277,7 +298,7 @@ func releaseAll(handles []*resourceHandle) {
 	}
 }
 
-// resourceLease keeps the instances a batch resolved usable until it is
+// resourceLease keeps the instances a batch resolved alive until it is
 // released, whatever happened to the resources meanwhile.
 type resourceLease struct {
 	resources map[string]Resource
@@ -305,62 +326,39 @@ func (l *resourceLease) Release() {
 	releaseAll(handles)
 }
 
-// resourceEntry is the per-resource-id store entry.
-//
-// lifecycleMu admits one lifecycle command at a time (Load may block) and guards
-// the first group of fields, which only a lifecycle command touches. stateMu
-// guards the second group, read by the batch hot path and written by the drain,
-// which holds no lifecycleMu — so a lifecycle command must read that group
-// through snapshot() rather than bare, or it races the drain.
+// All fields are guarded by resourceStore.mu. UNLOAD never waits for the hook
+// of an INIT that is still running on this entry.
 type resourceEntry struct {
+	// lifecycleMu admits one INIT at a time: Load may block, so an identical
+	// retry waits for the previous command instead of loading twice.
 	lifecycleMu chan struct{}
-
-	// UNLOAD can arrive before INIT. Only new incarnations must clear this
-	// fence; an already admitted incarnation can have a lower generation.
+	// Both UNLOAD and a newer INIT can withdraw a publication outside
+	// lifecycleMu. Later INITs must wait for that synchronous release.
+	retiring chan struct{}
+	// UNLOAD can overtake INIT. Its generation fences new admissions
+	// without retiring a different instance that is already admitted.
 	highestGeneration uint64
 	hasGeneration     bool
+	resourceIncarnation
+}
 
-	incarnationGeneration uint64
-	reloadThrough         uint64
-	applied               *appliedSpecs
-	dependencies          []CompanionResourceReference
-	context               *ResourceContext
-
-	stateMu                 sync.Mutex
-	state                   resourceState
-	handle                  *resourceHandle
+// A command snapshots this state before running hooks outside the store lock.
+type resourceIncarnation struct {
 	incarnationID           guid.GUID
-	configurationGeneration uint64
+	incarnationGeneration   uint64
 	hasIncarnation          bool
-}
-
-// publishedSnapshot is the stateMu-guarded part of an entry, read in one go.
-type publishedSnapshot struct {
-	handle                  *resourceHandle
-	state                   resourceState
-	incarnationID           guid.GUID
 	configurationGeneration uint64
-	hasIncarnation          bool
+	reloadThrough           uint64
+	applied                 *appliedSpecs
+	dependencies            []CompanionResourceReference
+	// Install the handle before calling the factory so UNLOAD can cancel it.
+	// INIT owns the reference while publishedContext is nil. A successful
+	// hook transfers ownership to the store by publishing its context.
+	handle           *resourceHandle
+	publishedContext *ResourceContext
 }
 
-// snapshot reads the stateMu-guarded fields under that lock. A lifecycle command
-// may not read them bare: shutdown updates state holding stateMu only,
-// so an unsynchronized read races it even though lifecycleMu serializes the
-// commands against each other.
-func (e *resourceEntry) snapshot() publishedSnapshot {
-	e.stateMu.Lock()
-	defer e.stateMu.Unlock()
-
-	return publishedSnapshot{
-		handle:                  e.handle,
-		state:                   e.state,
-		incarnationID:           e.incarnationID,
-		configurationGeneration: e.configurationGeneration,
-		hasIncarnation:          e.hasIncarnation,
-	}
-}
-
-// advanceGeneration is called under lifecycleMu. Generation zero is valid.
+// advanceGeneration is called under resourceStore.mu. Generation zero is valid.
 func (e *resourceEntry) advanceGeneration(generation uint64) bool {
 	if e.hasGeneration && generation <= e.highestGeneration {
 		return false
@@ -370,24 +368,32 @@ func (e *resourceEntry) advanceGeneration(generation uint64) bool {
 	return true
 }
 
-func (e *resourceEntry) current(published publishedSnapshot, id guid.GUID, generation uint64) bool {
-	return published.hasIncarnation && published.incarnationID == id && e.incarnationGeneration == generation
+func (e *resourceEntry) current(id guid.GUID, generation uint64) bool {
+	return e.hasIncarnation && e.incarnationID == id && e.incarnationGeneration == generation
 }
 
-// resetApplied clears the incarnation's history on retirement or replacement.
-func (e *resourceEntry) resetApplied() {
-	e.applied = nil
-	e.dependencies = nil
-	e.context = nil
-	e.reloadThrough = 0
-}
-
-// detachLocked transfers the store's reference to the caller. Release it
-// outside stateMu because the last release runs user code.
 func (e *resourceEntry) detachLocked() *resourceHandle {
-	handle := e.handle
+	e.handle.cancelLocked()
+	var published *resourceHandle
+	if e.publishedContext != nil {
+		published = e.handle
+	}
 	e.handle = nil
-	return handle
+	e.publishedContext = nil
+	e.dependencies = nil
+	return published
+}
+
+// retireLocked cancels the current incarnation even if its INIT is running.
+// Only a published handle needs a separate wait: the INIT slot already covers
+// cleanup of an instance being loaded or reconfigured.
+func (e *resourceEntry) retireLocked() *resourceHandle {
+	detached := e.detachLocked()
+	e.resourceIncarnation = resourceIncarnation{}
+	if detached != nil {
+		e.retiring = make(chan struct{})
+	}
+	return detached
 }
 
 // resourceStore is the process-wide store of the resources hosted inside this
@@ -417,6 +423,15 @@ func newResourceStore(factories map[string]func() Resource, logger log.Structure
 	}
 }
 
+func (s *resourceStore) getOrCreateEntryLocked(resourceID string) *resourceEntry {
+	entry := s.entries[resourceID]
+	if entry == nil {
+		entry = &resourceEntry{lifecycleMu: make(chan struct{}, 1)}
+		s.entries[resourceID] = entry
+	}
+	return entry
+}
+
 // execute dispatches one ResourceExecute command. User-code failures are
 // reported in-band; the caller sees an error status only on companion bugs.
 func (s *resourceStore) execute(
@@ -429,216 +444,291 @@ func (s *resourceStore) execute(
 		return resourceFailure(companion.EResourceExecuteStatus_RES_UNSUPPORTED,
 			"Unsupported resource command %d", command)
 	}
-
-	// Refuses and creates under one lock: an entry created after the drain would
-	// never be drained again.
-	entry := s.getOrCreateEntry(resourceID)
-	if entry == nil {
-		return resourceFailure(companion.EResourceExecuteStatus_RES_ERROR, resourceStoreClosedMessage)
-	}
-	// An expired INIT must not queue behind a slow hook. UNLOAD still has
-	// to fence the incarnation even after its caller stops waiting.
+	// Parsed before admission: a malformed command must not interrupt a valid load.
 	if command == companion.EResourceCommand_RC_UNLOAD {
-		entry.lifecycleMu <- struct{}{}
-		defer func() { <-entry.lifecycleMu }()
-		return s.doUnload(resourceID, entry, argument)
+		return s.doUnload(resourceID, argument)
 	}
-	select {
-	case entry.lifecycleMu <- struct{}{}:
-		defer func() { <-entry.lifecycleMu }()
-	case <-ctx.Done():
-		return resourceError(ctx.Err())
-	}
-	if err := ctx.Err(); err != nil {
-		return resourceError(err)
-	}
-	return s.doInit(ctx, resourceID, entry, argument)
-}
-
-// acquireHandle checks the generation and pins the instance under the same
-// lock so a concurrent unload or reconfiguration cannot slip between them.
-func (s *resourceStore) acquireHandle(reference CompanionResourceReference) *resourceHandle {
-	s.mu.Lock()
-	entry := s.entries[reference.ResourceID]
-	s.mu.Unlock()
-	if entry == nil {
-		return nil
-	}
-
-	entry.stateMu.Lock()
-	defer entry.stateMu.Unlock()
-
-	if entry.state == resourceStateInitialized &&
-		entry.hasIncarnation &&
-		entry.incarnationID == reference.IncarnationID &&
-		entry.configurationGeneration == reference.ConfigurationGeneration {
-		entry.handle.retain()
-		return entry.handle
-	}
-	return nil
-}
-
-// acquire resolves the aliased references to their exact initialized instances
-// and keeps every one of them alive until the lease is released.
-//
-// It returns nil when any reference (aliased or not) no longer matches its
-// initialized instance — an in-band retryable condition.
-func (s *resourceStore) acquire(references []CompanionResourceReference) *resourceLease {
-	// The overwhelmingly common case: the job requires no resources at all.
-	if len(references) == 0 {
-		return emptyResourceLease
-	}
-	resources := make(map[string]Resource, len(references))
-	handles := make([]*resourceHandle, 0, len(references))
-	pinned := make(map[*resourceHandle]bool, len(references))
-	for _, reference := range references {
-		handle := s.acquireHandle(reference)
-		if handle == nil {
-			releaseAll(handles)
-			return nil
-		}
-		handles = append(handles, handle)
-		pinned[handle] = true
-		if reference.HasAlias {
-			resources[reference.Alias] = handle.resource
-		}
-	}
-	// JobInfo includes the whole graph. Recovery can replace an instance
-	// without advancing its wire generation. Every edge must lead to the
-	// same instance we pinned for that dependency in this batch.
-	for _, handle := range handles {
-		for _, dependency := range handle.dependencyHandles {
-			if !pinned[dependency] {
-				releaseAll(handles)
-				return nil
-			}
-		}
-	}
-	return &resourceLease{resources: resources, handles: handles}
-}
-
-// shutdown drops the store's reference to every hosted instance.
-//
-// An active batch keeps its instances until it releases its lease.
-func (s *resourceStore) shutdown() {
-	s.mu.Lock()
-	s.closed = true
-	entries := make([]*resourceEntry, 0, len(s.entries))
-	for _, entry := range s.entries {
-		entries = append(entries, entry)
-	}
-	clear(s.entries)
-	s.mu.Unlock()
-
-	for _, entry := range entries {
-		// Only the batch hot path fields are touched: the rest belongs to
-		// lifecycleMu, which a command still running user code may hold for as
-		// long as that code takes.
-		entry.stateMu.Lock()
-		detached := entry.detachLocked()
-		entry.state = resourceStateRegistered
-		entry.hasIncarnation = false
-		entry.stateMu.Unlock()
-		detached.release()
-	}
-}
-
-// isClosed reports whether shutdown has drained the store.
-func (s *resourceStore) isClosed() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	return s.closed
-}
-
-// getOrCreateEntry returns the entry of the resource, creating it on first use,
-// or nil once the store is closed: an entry created after the drain would never
-// be drained again.
-func (s *resourceStore) getOrCreateEntry(resourceID string) *resourceEntry {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.closed {
-		return nil
-	}
-	entry, ok := s.entries[resourceID]
-	if !ok {
-		entry = &resourceEntry{lifecycleMu: make(chan struct{}, 1)}
-		s.entries[resourceID] = entry
-	}
-	return entry
-}
-
-func (s *resourceStore) doInit(
-	ctx context.Context,
-	resourceID string,
-	entry *resourceEntry,
-	argument []byte,
-) resourceCommandOutcome {
 	arg, err := parseResourceInitArg(argument)
 	if err != nil {
 		s.logger.Warn("flow: companion resource init failed",
 			log.String("resource_id", resourceID), log.Error(err))
 		return resourceError(err)
 	}
-
-	published := entry.snapshot()
-
-	// NB: Incarnation generations are monotone only within one companion
-	// process lifetime: the store is in-memory and the worker-side generation
-	// counter resets on worker restart. This is sound because the companion
-	// process is always worker-managed, so a restarted worker always talks to
-	// a freshly spawned companion with an empty store.
-	if !entry.current(published, arg.incarnationID, arg.incarnationGeneration) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return resourceFailure(companion.EResourceExecuteStatus_RES_ERROR, resourceStoreClosedMessage)
+	}
+	// An expired INIT neither advances the fence nor queues behind a slow hook.
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return resourceError(err)
+	}
+	entry := s.getOrCreateEntryLocked(resourceID)
+	var detached *resourceHandle
+	advanced := !entry.current(arg.incarnationID, arg.incarnationGeneration)
+	if advanced {
 		if !entry.advanceGeneration(arg.incarnationGeneration) {
-			return resourceFailure(companion.EResourceExecuteStatus_RES_STALE_RESOURCE_INCARNATION,
-				"Resource %q incarnation %v at generation %d is stale",
-				resourceID, arg.incarnationID, arg.incarnationGeneration)
+			s.mu.Unlock()
+			return staleResource(resourceID, arg)
 		}
-		entry.stateMu.Lock()
-		detached := entry.detachLocked()
-		entry.state = resourceStateRegistered
-		entry.incarnationID = arg.incarnationID
-		entry.configurationGeneration = 0
-		entry.hasIncarnation = true
-		entry.stateMu.Unlock()
-		entry.incarnationGeneration = arg.incarnationGeneration
-		entry.resetApplied()
-		detached.release()
+		// Advance the fence even while the previous command's hook is still
+		// running: the successor cancels that hook instead of waiting it out.
+		detached = entry.retireLocked()
+		entry.resourceIncarnation = resourceIncarnation{
+			hasIncarnation:        true,
+			incarnationID:         arg.incarnationID,
+			incarnationGeneration: arg.incarnationGeneration,
+		}
+	}
+	retiring := entry.retiring
+	s.mu.Unlock()
+	if detached != nil {
+		s.releaseRetired(entry, detached)
+	} else if retiring != nil {
+		select {
+		case <-retiring:
+		case <-ctx.Done():
+			return resourceError(ctx.Err())
+		}
+	}
+	if advanced {
 		s.logger.Info("flow: advancing companion resource incarnation",
 			log.String("resource_id", resourceID),
 			log.String("incarnation_id", arg.incarnationID.String()),
 			log.UInt64("incarnation_generation", arg.incarnationGeneration),
 			log.UInt64("configuration_generation", arg.configurationGeneration))
-		return s.initializeCleanInstance(ctx, resourceID, entry, arg)
 	}
+	// A retry waits within its own deadline, then checks the publication.
+	// If the previous attempt failed, the retry can start a fresh load.
+	select {
+	case entry.lifecycleMu <- struct{}{}:
+		defer func() { <-entry.lifecycleMu }()
+	case <-ctx.Done():
+		return resourceError(ctx.Err())
+	}
+	return s.doInit(ctx, resourceID, entry, arg)
+}
 
-	if arg.configurationGeneration < published.configurationGeneration {
-		if published.state == resourceStateInitialized {
+// Wait only for the store's release. If a batch or dependent holds the
+// instance, its last release will run Unload independently.
+func (s *resourceStore) releaseRetired(entry *resourceEntry, detached *resourceHandle) {
+	defer func() {
+		s.mu.Lock()
+		close(entry.retiring)
+		entry.retiring = nil
+		s.mu.Unlock()
+	}()
+	detached.release()
+}
+
+// doUnload fences the incarnation and retires its instance without waiting for
+// the hook of a running INIT: that hook observes the cancellation and unwinds.
+func (s *resourceStore) doUnload(resourceID string, argument []byte) resourceCommandOutcome {
+	incarnationID, generation, err := parseResourceUnloadArg(argument)
+	if err != nil {
+		return resourceError(err)
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return resourceFailure(companion.EResourceExecuteStatus_RES_ERROR, resourceStoreClosedMessage)
+	}
+	entry := s.getOrCreateEntryLocked(resourceID)
+	entry.advanceGeneration(generation)
+	var detached *resourceHandle
+	if entry.current(incarnationID, generation) {
+		detached = entry.retireLocked()
+	}
+	s.mu.Unlock()
+	if detached != nil {
+		s.releaseRetired(entry, detached)
+		s.logger.Info("flow: companion resource unloaded",
+			log.String("resource_id", resourceID),
+			log.String("incarnation_id", incarnationID.String()))
+	}
+	return resourceOK()
+}
+
+func staleResource(resourceID string, arg *resourceInitArg) resourceCommandOutcome {
+	return resourceFailure(companion.EResourceExecuteStatus_RES_STALE_RESOURCE_INCARNATION,
+		"Resource %q incarnation %v at generation %d is stale",
+		resourceID, arg.incarnationID, arg.incarnationGeneration)
+}
+
+func (s *resourceStore) resolveLocked(ref CompanionResourceReference) *resourceEntry {
+	entry := s.entries[ref.ResourceID]
+	if entry == nil || entry.publishedContext == nil || entry.incarnationID != ref.IncarnationID ||
+		entry.configurationGeneration != ref.ConfigurationGeneration {
+		return nil
+	}
+	return entry
+}
+
+// A command can name just the root. Check every edge against the same set of
+// publications, including replacements behind unchanged wire references.
+func (s *resourceStore) graphReadyLocked(pending []*resourceEntry) bool {
+	checked := make(map[*resourceEntry]bool)
+	for len(pending) > 0 {
+		entry := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if entry.publishedContext == nil || entry.handle.lifetime.Err() != nil {
+			return false
+		}
+		if checked[entry] {
+			continue
+		}
+		checked[entry] = true
+		// Replacement cancels the consumer; in-place updates can change a generation.
+		for _, ref := range entry.dependencies {
+			dependency := s.resolveLocked(ref)
+			if dependency == nil {
+				return false
+			}
+			pending = append(pending, dependency)
+		}
+	}
+	return true
+}
+
+func (s *resourceStore) acquireLocked(references []CompanionResourceReference) []*resourceHandle {
+	pending := make([]*resourceEntry, 0, len(references))
+	handles := make([]*resourceHandle, 0, len(references))
+	for _, ref := range references {
+		entry := s.resolveLocked(ref)
+		if entry == nil {
+			return nil
+		}
+		pending = append(pending, entry)
+		handles = append(handles, entry.handle)
+	}
+	if !s.graphReadyLocked(pending) {
+		return nil
+	}
+	// Validate before retaining, so a failed acquisition needs no cleanup.
+	for _, handle := range handles {
+		handle.retain()
+	}
+	return handles
+}
+
+// acquire pins the exact instances for a batch, exposing only aliased resources.
+func (s *resourceStore) acquire(references []CompanionResourceReference) *resourceLease {
+	if len(references) == 0 {
+		return emptyResourceLease
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	handles := s.acquireLocked(references)
+	s.mu.Unlock()
+	if handles == nil {
+		return nil
+	}
+	resources := make(map[string]Resource, len(references))
+	for i, ref := range references {
+		if ref.HasAlias {
+			resources[ref.Alias] = handles[i].resource
+		}
+	}
+	return &resourceLease{resources: resources, handles: handles}
+}
+
+// Stop pending hooks before gRPC waits for them. Leases and the final
+// shutdown still govern when it is safe to run user cleanup.
+func (s *resourceStore) stop() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	s.closed = true
+	for _, entry := range s.entries {
+		entry.handle.cancelLocked()
+	}
+}
+
+func (s *resourceStore) shutdown() {
+	s.mu.Lock()
+	s.closed = true
+	handles := make([]*resourceHandle, 0, len(s.entries))
+	for _, entry := range s.entries {
+		handles = append(handles, entry.detachLocked())
+	}
+	clear(s.entries)
+	s.mu.Unlock()
+	releaseAll(handles)
+}
+
+func (s *resourceStore) checkLocked(resourceID string, entry *resourceEntry, arg *resourceInitArg) resourceCommandOutcome {
+	if s.closed {
+		return resourceFailure(companion.EResourceExecuteStatus_RES_ERROR, resourceStoreClosedMessage)
+	}
+	if !entry.current(arg.incarnationID, arg.incarnationGeneration) {
+		return staleResource(resourceID, arg)
+	}
+	return resourceOK()
+}
+
+// doInit classifies the INIT against the entry whose lifecycleMu the caller holds.
+func (s *resourceStore) doInit(
+	ctx context.Context,
+	resourceID string,
+	entry *resourceEntry,
+	arg *resourceInitArg,
+) resourceCommandOutcome {
+	s.mu.Lock()
+	// Winning the slot can race with RPC cancellation. Leave the current
+	// publication intact if the caller gave up while waiting.
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return resourceError(err)
+	}
+	// UNLOAD may have retired the incarnation while this command waited.
+	if outcome := s.checkLocked(resourceID, entry, arg); outcome.status != companion.EResourceExecuteStatus_RES_OK {
+		s.mu.Unlock()
+		return outcome
+	}
+	current := entry.resourceIncarnation
+	advancing := arg.configurationGeneration > current.configurationGeneration
+	var canReuse bool
+	if advancing {
+		// Retry a failed target from scratch even if a batch restored the old generation.
+		// Otherwise applyReconfigure checks the graph just before withdrawal.
+		canReuse = current.publishedContext != nil && arg.configurationGeneration > current.reloadThrough
+	} else {
+		canReuse = s.graphReadyLocked([]*resourceEntry{entry})
+	}
+	s.mu.Unlock()
+
+	if arg.configurationGeneration < current.configurationGeneration {
+		if canReuse {
 			return resourceOK()
 		}
 		return resourceFailure(companion.EResourceExecuteStatus_RES_RESOURCE_NOT_INITIALIZED,
 			"Resource %q is not initialized at configuration generation %d",
-			resourceID, published.configurationGeneration)
+			resourceID, current.configurationGeneration)
 	}
 
-	if entry.applied != nil && !bytes.Equal(entry.applied.spec, arg.applied.spec) {
+	if current.applied != nil && !bytes.Equal(current.applied.spec, arg.applied.spec) {
 		return resourceFailure(companion.EResourceExecuteStatus_RES_ERROR,
 			"Static resource spec changed within resource %q incarnation %v",
 			resourceID, arg.incarnationID)
 	}
 
-	if arg.configurationGeneration == published.configurationGeneration {
+	if arg.configurationGeneration == current.configurationGeneration {
 		// Conflicts are detectable only against successfully applied specs;
 		// after a failed init there is nothing to conflict with and the retry
 		// must be allowed to rebuild.
-		if entry.applied != nil {
-			if !bytes.Equal(entry.applied.dynamicSpec, arg.applied.dynamicSpec) {
+		if current.applied != nil {
+			if !bytes.Equal(current.applied.dynamicSpec, arg.applied.dynamicSpec) {
 				return resourceFailure(companion.EResourceExecuteStatus_RES_ERROR,
 					"Resource %q incarnation %v has conflicting dynamic specs at configuration generation %d",
 					resourceID, arg.incarnationID, arg.configurationGeneration)
 			}
-			if !bytes.Equal(entry.applied.revision, arg.applied.revision) {
+			if !bytes.Equal(current.applied.revision, arg.applied.revision) {
 				return resourceFailure(companion.EResourceExecuteStatus_RES_ERROR,
 					"Resource %q incarnation %v has conflicting revisions at configuration generation %d",
 					resourceID, arg.incarnationID, arg.configurationGeneration)
@@ -646,65 +736,13 @@ func (s *resourceStore) doInit(
 		}
 	}
 
-	// Restoring the applied generation for a batch must not lose the
-	// requirement to load a failed target from scratch on the next retry.
-	advancing := arg.configurationGeneration > published.configurationGeneration
-	if published.state != resourceStateInitialized ||
-		(advancing && arg.configurationGeneration <= entry.reloadThrough) ||
-		!slices.Equal(arg.dependencies, entry.dependencies) ||
-		!s.dependenciesMatch(arg.dependencies, published.handle) {
+	if !canReuse || !slices.Equal(arg.dependencies, current.dependencies) {
 		return s.initializeCleanInstance(ctx, resourceID, entry, arg)
 	}
 	if !advancing {
 		return resourceOK()
 	}
 	return s.applyReconfigure(ctx, resourceID, entry, arg)
-}
-
-// The same wire reference may now resolve to a rebuilt instance.
-func (s *resourceStore) dependenciesMatch(references []CompanionResourceReference, handle *resourceHandle) bool {
-	for i, reference := range references {
-		current := s.acquireHandle(reference)
-		current.release()
-		if current != handle.dependencyHandles[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func (s *resourceStore) doUnload(
-	resourceID string,
-	entry *resourceEntry,
-	argument []byte,
-) resourceCommandOutcome {
-	incarnationID, generation, err := parseResourceUnloadArg(argument)
-	if err != nil {
-		return resourceError(err)
-	}
-
-	entry.advanceGeneration(generation)
-	if !entry.current(entry.snapshot(), incarnationID, generation) {
-		return resourceOK()
-	}
-
-	entry.stateMu.Lock()
-	entry.state = resourceStateRegistered
-	detached := entry.detachLocked()
-	entry.hasIncarnation = false
-	entry.stateMu.Unlock()
-	if detached != nil {
-		s.logger.Info("flow: companion resource unloaded",
-			log.String("resource_id", resourceID),
-			log.String("incarnation_id", incarnationID.String()))
-	}
-	// Detached means the entry serves nothing: it must not keep the retired
-	// instance's context, dependencies and parameters reachable either.
-	entry.resetApplied()
-	// Bars new acquisitions immediately; the hook itself waits for the batches
-	// that already hold the instance.
-	detached.release()
-	return resourceOK()
 }
 
 func (s *resourceStore) initializeCleanInstance(
@@ -727,83 +765,44 @@ func (s *resourceStore) initializeCleanInstance(
 			className)
 	}
 
-	entry.stateMu.Lock()
+	s.mu.Lock()
+	outcome := s.checkLocked(resourceID, entry, arg)
+	if outcome.status != companion.EResourceExecuteStatus_RES_OK {
+		s.mu.Unlock()
+		return outcome
+	}
 	detached := entry.detachLocked()
-	entry.state = resourceStateRegistered
-	entry.stateMu.Unlock()
-	// Dropped at the detach, not at each failure: from here the entry serves
-	// nothing, and every way out before a new instance is published — a missing
-	// dependency, a stale reference, a failing factory or load — must leave the
-	// retired instance's dependency objects and parameters unreachable. The
-	// applied specs stay: they are this incarnation's static-spec history, and
-	// the immutability check needs them even when a replacement fails.
-	entry.context = nil
+	s.mu.Unlock()
 	detached.release()
 
-	// Hold a reference on every dependency for as long as the instance built
-	// from it lives, so a retired dependency is torn down only after its
-	// dependents are.
-	dependencies := make(map[string]Resource, len(arg.dependencies))
-	dependencyHandles := make([]*resourceHandle, 0, len(arg.dependencies))
-	var missingDependencyIDs []string
-	for _, reference := range arg.dependencies {
-		handle := s.acquireHandle(reference)
-		if handle == nil {
-			missingDependencyIDs = append(missingDependencyIDs, reference.ResourceID)
-			continue
-		}
-		dependencyHandles = append(dependencyHandles, handle)
-		dependencies[reference.aliasOrID()] = handle.resource
+	// Pin dependencies and link cancellation in the same critical section.
+	s.mu.Lock()
+	if outcome = s.checkLocked(resourceID, entry, arg); outcome.status != companion.EResourceExecuteStatus_RES_OK {
+		s.mu.Unlock()
+		return outcome
 	}
-	if len(missingDependencyIDs) > 0 {
-		releaseAll(dependencyHandles)
+	dependencyHandles := s.acquireLocked(arg.dependencies)
+	if dependencyHandles == nil {
+		s.mu.Unlock()
 		return resourceFailure(companion.EResourceExecuteStatus_RES_RESOURCE_NOT_INITIALIZED,
-			"Companion dependencies %v are not initialized for resource %q",
-			missingDependencyIDs, resourceID)
+			"Companion dependencies are not initialized for resource %q: %v", resourceID, arg.dependencies)
+	}
+	handle := newResourceHandleLocked(resourceID, s.logger, dependencyHandles)
+	entry.handle = handle
+	s.mu.Unlock()
+	dependencies := make(map[string]Resource, len(arg.dependencies))
+	for i, ref := range arg.dependencies {
+		dependencies[ref.aliasOrID()] = dependencyHandles[i].resource
 	}
 
-	rctx := arg.resourceContext(resourceID, arg.specParameters, dependencies)
+	rctx := arg.resourceContext(resourceID, arg.specParameters, dependencies, handle.lifetime)
 	s.logger.Info("flow: loading companion resource",
 		log.String("resource_id", resourceID),
 		log.String("resource_class", className),
 		log.String("incarnation_id", arg.incarnationID.String()),
 		log.UInt64("configuration_generation", arg.configurationGeneration))
-	resource, err := s.buildAndLoadResource(ctx, resourceID, factory, rctx)
-	if err != nil {
-		s.logger.Warn("flow: companion resource load failed",
-			log.String("resource_id", resourceID), log.Error(err))
-		releaseAll(dependencyHandles)
-		return resourceError(err)
-	}
-
-	entry.applied = &arg.applied
-	entry.dependencies = arg.dependencies
-	entry.context = rctx
-	// The handle takes over the dependency references from here on.
-	handle := newResourceHandle(resource, resourceID, s.logger, dependencyHandles)
-	entry.stateMu.Lock()
-	// Checked under the same lock the drain takes, so either the drain sees this
-	// handle or this command sees the closed store. Both publish gates nest
-	// stateMu → s.mu, and only they do; the drain releases s.mu before it locks
-	// any entry, so the nesting cannot close a cycle.
-	published := !s.isClosed()
-	if published {
-		entry.handle = handle
-		entry.configurationGeneration = arg.configurationGeneration
-		entry.state = resourceStateInitialized
-	}
-	entry.stateMu.Unlock()
-	if !published {
-		// The store was drained while this command ran user code; the entry is
-		// unreachable, so publishing would strand the instance.
-		handle.release()
-		return resourceFailure(companion.EResourceExecuteStatus_RES_ERROR, resourceStoreClosedMessage)
-	}
-	s.logger.Info("flow: companion resource initialized",
-		log.String("resource_id", resourceID),
-		log.String("incarnation_id", arg.incarnationID.String()),
-		log.UInt64("configuration_generation", arg.configurationGeneration))
-	return resourceOK()
+	err := handle.load(ctx, factory, rctx)
+	return s.finishInit(resourceID, entry, arg, handle, rctx, err, false)
 }
 
 func (s *resourceStore) applyReconfigure(
@@ -812,59 +811,110 @@ func (s *resourceStore) applyReconfigure(
 	entry *resourceEntry,
 	arg *resourceInitArg,
 ) resourceCommandOutcome {
-	rctx := arg.resourceContext(resourceID, entry.context.Parameters, entry.context.Dependencies)
-	// Bar new acquisitions while the hook mutates the live instance, so no batch
-	// starts against half-applied parameters. The reference is taken under the
-	// same lock the drain takes, so the hook never runs on an unloaded instance.
-	entry.stateMu.Lock()
+	s.mu.Lock()
+	outcome := s.checkLocked(resourceID, entry, arg)
+	if outcome.status != companion.EResourceExecuteStatus_RES_OK {
+		s.mu.Unlock()
+		return outcome
+	}
+	// A dependency may have changed since we compared the payloads.
+	if !s.graphReadyLocked([]*resourceEntry{entry}) {
+		s.mu.Unlock()
+		return s.initializeCleanInstance(ctx, resourceID, entry, arg)
+	}
+	// Transfer the publication reference to the hook until it commits.
 	handle := entry.handle
-	if handle == nil {
-		entry.stateMu.Unlock()
-		return resourceFailure(companion.EResourceExecuteStatus_RES_ERROR, resourceStoreClosedMessage)
-	}
-	handle.retain()
-	entry.state = resourceStateReconfiguring
-	entry.stateMu.Unlock()
-	defer handle.release()
+	previous := entry.publishedContext
+	entry.publishedContext = nil
+	s.mu.Unlock()
+	rctx := arg.resourceContext(resourceID, previous.Parameters, previous.Dependencies, handle.lifetime)
+	err := reconfigureResource(ctx, handle.resource, rctx)
+	return s.finishInit(resourceID, entry, arg, handle, rctx, err, true)
+}
 
-	if err := reconfigureResource(ctx, handle.resource, rctx); err != nil {
-		s.logger.Warn("flow: companion resource reconfigure failed",
-			log.String("resource_id", resourceID), log.Error(err))
-		entry.stateMu.Lock()
-		detached := entry.detachLocked()
-		entry.state = resourceStateReconfigureFailed
-		entry.stateMu.Unlock()
-		// Discard the quarantined object graph, but keep the last applied
-		// specs to enforce the incarnation's static spec on recovery.
-		entry.context = nil
-		entry.dependencies = nil
-		entry.reloadThrough = arg.configurationGeneration
-		detached.release()
-		return resourceError(err)
+// A joined error can contain both cancellation and an independent failure.
+// Check each cause before using errors.Is or status.Code, which match any branch.
+func isCancellationOnly(err error) bool {
+	if cause := errors.Unwrap(err); cause != nil {
+		return isCancellationOnly(cause)
 	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		causes := joined.Unwrap()
+		for _, cause := range causes {
+			if !isCancellationOnly(cause) {
+				return false
+			}
+		}
+		return len(causes) > 0
+	}
+	return errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled
+}
 
-	entry.stateMu.Lock()
-	// The closed store is checked besides the handle, not only when the handle
-	// changed: the drain walks the entries one by one, so it can reach here with
-	// this entry still undrained and its handle intact — committing then would
-	// report OK for a configuration generation already unreachable. Either way
-	// the drain owns the detach, so nothing is released here.
-	published := !s.isClosed() && entry.handle == handle
-	if published {
-		entry.configurationGeneration = arg.configurationGeneration
-		entry.state = resourceStateInitialized
+// Transfer the hook's reference to the publication on success. On failure,
+// cancel before cleanup and never modify a successor's state.
+func (s *resourceStore) finishInit(
+	resourceID string,
+	entry *resourceEntry,
+	arg *resourceInitArg,
+	handle *resourceHandle,
+	rctx *ResourceContext,
+	err error,
+	reconfigure bool,
+) resourceCommandOutcome {
+	// Classify and format user errors outside the store lock. A hook that
+	// returns its canceled lifetime has the same outcome as a normal return.
+	hookFailed := err != nil && (handle.lifetime.Err() == nil || !isCancellationOnly(err))
+	var failure resourceCommandOutcome
+	if hookFailed {
+		failure = resourceError(err)
+		if reconfigure {
+			s.logger.Warn("flow: companion resource reconfigure failed",
+				log.String("resource_id", resourceID), log.Error(err))
+		} else {
+			s.logger.Warn("flow: companion resource load failed",
+				log.String("resource_id", resourceID), log.Error(err))
+		}
 	}
-	entry.stateMu.Unlock()
-	if !published {
-		return resourceFailure(companion.EResourceExecuteStatus_RES_ERROR, resourceStoreClosedMessage)
+	s.mu.Lock()
+	outcome := s.checkLocked(resourceID, entry, arg)
+	if outcome.status == companion.EResourceExecuteStatus_RES_OK {
+		switch {
+		case hookFailed:
+			// A hook's own error still requires a clean retry if a dependency
+			// retired while the hook was running.
+			if reconfigure {
+				entry.reloadThrough = arg.configurationGeneration
+			}
+			outcome = failure
+		case handle.lifetime.Err() != nil:
+			// A dependency can retire between a successful hook and publication.
+			outcome = resourceFailure(companion.EResourceExecuteStatus_RES_RESOURCE_NOT_INITIALIZED,
+				"Dependency retired while initializing resource %q", resourceID)
+		}
 	}
-	// Reconfigure applies the target synchronously. Commit its metadata only
-	// after publication succeeds, so a refusal preserves the previous history.
+	if outcome.status != companion.EResourceExecuteStatus_RES_OK {
+		if entry.handle == handle {
+			entry.detachLocked()
+		}
+		s.mu.Unlock()
+		handle.release()
+		return outcome
+	}
+	entry.configurationGeneration = arg.configurationGeneration
 	entry.applied = &arg.applied
-	entry.context = rctx
-	s.logger.Info("flow: companion resource reconfigured",
-		log.String("resource_id", resourceID),
-		log.UInt64("configuration_generation", arg.configurationGeneration))
+	entry.dependencies = arg.dependencies
+	entry.publishedContext = rctx
+	s.mu.Unlock()
+	if reconfigure {
+		s.logger.Info("flow: companion resource reconfigured",
+			log.String("resource_id", resourceID),
+			log.UInt64("configuration_generation", arg.configurationGeneration))
+	} else {
+		s.logger.Info("flow: companion resource initialized",
+			log.String("resource_id", resourceID),
+			log.String("incarnation_id", arg.incarnationID.String()),
+			log.UInt64("configuration_generation", arg.configurationGeneration))
+	}
 	return resourceOK()
 }
 
@@ -885,32 +935,30 @@ func runUnloadHook(resource Resource, resourceID string, logger log.Structured) 
 	unloadable.Unload()
 }
 
-// buildAndLoadResource builds a fresh instance and loads it, recovering user
-// panics into errors. A failed attempt is unloaded here: the worker retries
-// init, so it must leave nothing behind.
-func (s *resourceStore) buildAndLoadResource(
+// Keep even a partially loaded object so cancellation precedes cleanup.
+func (h *resourceHandle) load(
 	ctx context.Context,
-	resourceID string,
 	factory func() Resource,
 	rctx *ResourceContext,
-) (resource Resource, err error) {
+) (err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			err = xerrors.Errorf("companion resource load panicked: %v", recovered)
 		}
-		if err != nil && resource != nil {
-			runUnloadHook(resource, resourceID, s.logger)
-			resource = nil
-		}
 	}()
-
-	// Releasing the previous instance may have blocked in its unload hook.
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return err
 	}
-	resource = factory()
-	err = resource.Load(ctx, rctx)
-	return resource, err
+	if h.lifetime.Err() != nil {
+		return nil
+	}
+	h.resource = factory()
+	if h.lifetime.Err() != nil {
+		// Publication reports whether the store closed, the incarnation was
+		// retired or a dependency stopped during construction.
+		return nil
+	}
+	return h.resource.Load(ctx, rctx)
 }
 
 // reconfigureResource applies an updated dynamic spec to the live instance,

@@ -2,12 +2,14 @@ package flow
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"go.ytsaurus.tech/library/go/core/log"
@@ -22,6 +24,7 @@ import (
 const (
 	incarnationA = "1-2-3-4"
 	incarnationB = "5-6-7-8"
+	incarnationC = "9-a-b-c"
 )
 
 var (
@@ -45,18 +48,29 @@ type trackingResource struct {
 	rctx             *ResourceContext
 	failLoad         bool
 	failReconfigure  bool
+	onLoad           func()
+	onReconfigure    func() error
+	onUnload         func()
 }
 
 func (r *trackingResource) Load(_ context.Context, rctx *ResourceContext) error {
+	r.rctx = rctx
+	if r.onLoad != nil {
+		r.onLoad()
+	}
 	if r.failLoad {
 		return xerrors.New("load failed")
 	}
 	r.loaded = true
-	r.rctx = rctx
 	return nil
 }
 
 func (r *trackingResource) Reconfigure(_ context.Context, rctx *ResourceContext) error {
+	if r.onReconfigure != nil {
+		if err := r.onReconfigure(); err != nil {
+			return err
+		}
+	}
 	if r.failReconfigure {
 		return xerrors.New("reconfigure failed")
 	}
@@ -66,6 +80,9 @@ func (r *trackingResource) Reconfigure(_ context.Context, rctx *ResourceContext)
 }
 
 func (r *trackingResource) Unload() {
+	if r.onUnload != nil {
+		r.onUnload()
+	}
 	r.unloaded = true
 	r.unloadCount++
 }
@@ -490,10 +507,12 @@ func TestResourceStoreUnloadBeforeSuccessorInit(t *testing.T) {
 	require.Len(t, f.instances, 1)
 	require.Same(t, f.instances[0], acquiredResource(t, f.store, storeReference(t, "r", incarnationA, 0)))
 
-	next.incarnationID = "9-a-b-c"
+	require.NoError(t, f.instances[0].rctx.Lifetime.Err())
+	next.incarnationID = incarnationC
 	next.incarnationGeneration = 3
 	require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, next)).status)
 	require.Equal(t, 1, f.instances[0].unloadCount)
+	require.ErrorIs(t, f.instances[0].rctx.Lifetime.Err(), context.Canceled)
 }
 
 func TestResourceStoreUnloadOrdersGenerationsIndependentlyOfCurrentInstance(t *testing.T) {
@@ -508,6 +527,10 @@ func TestResourceStoreUnloadOrdersGenerationsIndependentlyOfCurrentInstance(t *t
 	unload := func(id string, generation uint64) {
 		require.Equal(t, resOK, f.execute("r", commandUnload, unloadGenerationArg(t, id, generation)).status)
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.Equal(t, resError, f.store.execute(ctx, "r", commandInit, initArg(t, defaultInitSpec())).status)
+	require.Empty(t, f.store.entries)
 	require.Equal(t, resOK, init(incarnationA, 0))
 	unload(incarnationB, 2)
 	unload(incarnationB, 0)
@@ -515,6 +538,7 @@ func TestResourceStoreUnloadOrdersGenerationsIndependentlyOfCurrentInstance(t *t
 	require.Same(t, f.instances[0], acquiredResource(t, f.store, storeReference(t, "r", incarnationA, 0)))
 	unload(incarnationA, 0)
 	require.Equal(t, 1, f.instances[0].unloadCount)
+	require.ErrorIs(t, f.instances[0].rctx.Lifetime.Err(), context.Canceled)
 	require.Equal(t, resStaleIncarnation, init(incarnationA, 1))
 	require.Equal(t, resStaleIncarnation, init(incarnationB, 2))
 	require.Equal(t, resOK, init(incarnationA, 3))
@@ -523,6 +547,7 @@ func TestResourceStoreUnloadOrdersGenerationsIndependentlyOfCurrentInstance(t *t
 	require.Same(t, f.instances[1], acquiredResource(t, f.store, storeReference(t, "r", incarnationA, 0)))
 	unload(incarnationA, 3)
 	require.Equal(t, 1, f.instances[1].unloadCount)
+	require.ErrorIs(t, f.instances[1].rctx.Lifetime.Err(), context.Canceled)
 }
 
 func TestResourceStoreUnloadWithoutGenerationFencesZero(t *testing.T) {
@@ -537,11 +562,13 @@ func TestResourceStoreUnloadWithoutGenerationFencesZero(t *testing.T) {
 }
 
 func TestResourceStoreUnloadBeforeInitCreatesTombstone(t *testing.T) {
-	f := newResourceFixture()
-	require.Equal(t, resOK, f.execute("r", commandUnload, unloadArg(t, incarnationA)).status)
-
-	outcome := f.execute("r", commandInit, initArg(t, defaultInitSpec()))
-	require.Equal(t, resStaleIncarnation, outcome.status)
+	for _, generation := range []uint64{0, 1} {
+		f := newResourceFixture()
+		spec := defaultInitSpec()
+		spec.incarnationGeneration = generation
+		require.Equal(t, resOK, f.execute("r", commandUnload, unloadGenerationArg(t, incarnationA, generation)).status)
+		require.Equal(t, resStaleIncarnation, f.execute("r", commandInit, initArg(t, spec)).status)
+	}
 }
 
 func TestResourceStoreConfigurationGenerationsConverge(t *testing.T) {
@@ -582,6 +609,7 @@ func TestResourceStoreFailedReconfigureQuarantinesAndRecreatesResource(t *testin
 	require.Equal(t, int64(17), f.instances[1].rctx.TargetRevision.RevisionID)
 	require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, next)).status)
 	require.Len(t, f.instances, 3)
+	require.ErrorIs(t, f.instances[1].rctx.Lifetime.Err(), context.Canceled)
 	require.Equal(t, int64(18), f.instances[2].rctx.TargetRevision.RevisionID)
 	require.Same(t, f.instances[2], acquiredResource(t, f.store, storeReference(t, "r", incarnationA, 1)))
 }
@@ -631,6 +659,25 @@ func TestResourceStoreRebuildsDependentsAfterSameGenerationRecovery(t *testing.T
 	for _, retired := range f.instances[:3] {
 		require.Equal(t, 1, retired.unloadCount)
 	}
+}
+
+func TestResourceStoreRejectsStaleTransitiveConfiguration(t *testing.T) {
+	f := newResourceFixture()
+	defer f.store.shutdown()
+	leaf := defaultInitSpec()
+	middle := defaultInitSpec()
+	middle.dependencies = []map[string]any{dependencyNode("leaf", 0, "")}
+	root := defaultInitSpec()
+	root.dependencies = []map[string]any{dependencyNode("middle", 0, "")}
+	require.Equal(t, resOK, f.execute("leaf", commandInit, initArg(t, leaf)).status)
+	require.Equal(t, resOK, f.execute("middle", commandInit, initArg(t, middle)).status)
+	require.Equal(t, resOK, f.execute("root", commandInit, initArg(t, root)).status)
+	ref := storeReference(t, "root", incarnationA, 0)
+	require.Same(t, f.instances[2], acquiredResource(t, f.store, ref))
+	leaf.configurationGeneration = 1
+	require.Equal(t, resOK, f.execute("leaf", commandInit, initArg(t, leaf)).status)
+	require.Nil(t, acquiredResource(t, f.store, ref))
+	require.Equal(t, resNotInitialized, f.execute("root", commandInit, initArg(t, root)).status)
 }
 
 func TestResourceStoreUnknownClass(t *testing.T) {
@@ -731,12 +778,14 @@ func TestResourceStoreDependencyReferenceChangeRecreatesDependent(t *testing.T) 
 
 // blockingResource blocks in Load until released.
 type blockingResource struct {
-	loading chan struct{}
-	proceed chan struct{}
-	loaded  bool
+	lifetime context.Context
+	loading  chan struct{}
+	proceed  chan struct{}
+	loaded   bool
 }
 
-func (r *blockingResource) Load(context.Context, *ResourceContext) error {
+func (r *blockingResource) Load(_ context.Context, rctx *ResourceContext) error {
+	r.lifetime = rctx.Lifetime
 	close(r.loading)
 	<-r.proceed
 	r.loaded = true
@@ -773,44 +822,589 @@ func TestResourceStoreConcurrentInitLoadsOnce(t *testing.T) {
 }
 
 func TestResourceStoreCanceledInitDoesNotWaitForLoad(t *testing.T) {
-	blocked := &blockingResource{loading: make(chan struct{}), proceed: make(chan struct{})}
-	resume := sync.OnceFunc(func() { close(blocked.proceed) })
+	for _, action := range []string{"retry", "replace"} {
+		t.Run(action, func(t *testing.T) {
+			blocked := &blockingResource{loading: make(chan struct{}), proceed: make(chan struct{})}
+			resume := sync.OnceFunc(func() { close(blocked.proceed) })
+			f := newResourceFixture()
+			defer f.store.shutdown()
+			defer resume()
+			f.store.factories["Blocked"] = func() Resource { return blocked }
+			spec := defaultInitSpec()
+			spec.resourceClass = "Blocked"
+			first := initArg(t, spec)
+			ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stop()
+			done := make(chan resourceCommandOutcome, 1)
+			go func() { done <- f.store.execute(ctx, "r", commandInit, first) }()
+			select {
+			case <-blocked.loading:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+
+			arg := first
+			if action == "replace" {
+				next := defaultInitSpec()
+				next.incarnationID = incarnationB
+				next.incarnationGeneration = 2
+				arg = initArg(t, next)
+			}
+			waiter, cancel := context.WithCancel(ctx)
+			defer cancel()
+			retry := &initRetryContext{Context: waiter, waiting: make(chan struct{})}
+			result := make(chan resourceCommandOutcome, 1)
+			go func() { result <- f.store.execute(retry, "r", commandInit, arg) }()
+			select {
+			case <-retry.waiting:
+				cancel()
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			select {
+			case out := <-result:
+				require.Equal(t, resError, out.status)
+				require.Contains(t, out.errorMessage, context.Canceled.Error())
+			case <-ctx.Done():
+				t.Fatal("canceled INIT is still waiting for the first load")
+			}
+			require.Empty(t, f.instances)
+			resume()
+			if action == "retry" {
+				require.NoError(t, blocked.lifetime.Err())
+				require.Equal(t, resOK, (<-done).status)
+				require.Same(t, blocked, acquiredResource(t, f.store, storeReference(t, "r", incarnationA, 0)))
+			} else {
+				// Admission of the successor survives the cancellation of its RPC.
+				require.ErrorIs(t, blocked.lifetime.Err(), context.Canceled)
+				require.Equal(t, resStaleIncarnation, (<-done).status)
+				require.Equal(t, resStaleIncarnation, f.execute("r", commandInit, first).status)
+				require.Equal(t, resOK, f.execute("r", commandInit, arg).status)
+				require.Len(t, f.instances, 1)
+				require.Same(t, f.instances[0], acquiredResource(t, f.store, storeReference(t, "r", incarnationB, 0)))
+			}
+		})
+	}
+}
+
+// Observing Done lets the test release the hook only after the retry has
+// reached its cancellable wait.
+type initRetryContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (ctx *initRetryContext) Done() <-chan struct{} {
+	ctx.once.Do(func() { close(ctx.waiting) })
+	return ctx.Context.Done()
+}
+
+func TestResourceStoreCanceledUpdateAfterSlotHandoff(t *testing.T) {
+	f := newResourceFixture()
+	defer f.store.shutdown()
+	require.Equal(t, resOK, f.execute("dep", commandInit, initArg(t, defaultInitSpec())).status)
+	parent := defaultInitSpec()
+	parent.dependencies = []map[string]any{dependencyNode("dep", 0, "")}
+	require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, parent)).status)
+
+	// Recovery and keep-alive both hold this permit while checking generation 0.
+	permit := f.store.entries["dep"].lifecycleMu
+	permit <- struct{}{}
+	update := defaultInitSpec()
+	update.configurationGeneration = 1
+	arg := initArg(t, update)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	retry := &initRetryContext{Context: ctx, waiting: make(chan struct{})}
+	done := make(chan resourceCommandOutcome, 1)
+	go func() { done <- f.store.execute(retry, "dep", commandInit, arg) }()
+	select {
+	case <-retry.waiting:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	// Let the update win the select, but hold off its publication lookup.
+	func() {
+		f.store.mu.Lock()
+		defer f.store.mu.Unlock()
+		<-permit
+		require.Eventually(t, func() bool { return len(permit) == 1 }, time.Second, time.Millisecond)
+		cancel()
+	}()
+	outcome := <-done
+	require.Equal(t, resError, outcome.status)
+	require.Contains(t, outcome.errorMessage, context.Canceled.Error())
+	require.Zero(t, f.instances[0].reconfigureCount)
+	for i, id := range []string{"dep", "r"} {
+		require.NoError(t, f.instances[i].rctx.Lifetime.Err())
+		require.Same(t, f.instances[i], acquiredResource(t, f.store, storeReference(t, id, incarnationA, 0)))
+	}
+}
+
+func TestResourceStoreRetrySpansLoadCompletion(t *testing.T) {
+	loading := make(chan struct{})
+	proceed := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(proceed) })
 	defer resume()
-	calls := 0
+	loads := 0
 	store := newResourceStore(map[string]func() Resource{
 		"TrackingResource": func() Resource {
-			calls++
-			return blocked
+			loads++
+			return &blockingResource{loading: loading, proceed: proceed}
 		},
 	}, nopLogger())
-	first := initArg(t, defaultInitSpec())
-	done := make(chan resourceCommandOutcome, 1)
-	go func() { done <- store.execute(context.Background(), "r", commandInit, first) }()
-	select {
-	case <-blocked.loading:
-	case <-time.After(5 * time.Second):
-		t.Fatal("first load did not start")
-	}
-	next := defaultInitSpec()
-	next.incarnationID = incarnationB
-	next.incarnationGeneration = 2
-	arg := initArg(t, next)
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer store.shutdown()
+	argument := initArg(t, defaultInitSpec())
+	first, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	retry := make(chan resourceCommandOutcome, 1)
-	go func() { retry <- store.execute(ctx, "r", commandInit, arg) }()
+	outcomes := make(chan resourceCommandOutcome, 2)
+	run := func(ctx context.Context) { outcomes <- store.execute(ctx, "r", commandInit, argument) }
+	go run(first)
 	select {
-	case outcome := <-retry:
-		require.Equal(t, resError, outcome.status)
-		require.Contains(t, outcome.errorMessage, context.DeadlineExceeded.Error())
-	case <-time.After(5 * time.Second):
-		t.Fatal("expired INIT is still waiting for the first load")
+	case <-loading:
+	case out := <-outcomes:
+		t.Fatalf("first load failed: %v", out)
+	}
+	cancel()
+	ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	retry := &initRetryContext{Context: ctx, waiting: make(chan struct{})}
+	go run(retry)
+	select {
+	case <-retry.waiting:
+	case out := <-outcomes:
+		t.Fatalf("retry returned before load: %v", out)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
 	resume()
-	require.Equal(t, resOK, (<-done).status)
-	require.Equal(t, resError, store.execute(ctx, "r", commandInit, arg).status)
-	require.Equal(t, 1, calls)
-	require.Same(t, blocked, acquiredResource(t, store, storeReference(t, "r", incarnationA, 0)))
+	for range 2 {
+		select {
+		case out := <-outcomes:
+			require.Equal(t, resOK, out.status)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	require.Equal(t, 1, loads)
+}
+
+type rpcBoundResource struct {
+	trackingResource
+	reconfigure bool
+	onDeadline  func()
+	failure     error
+	cleanup     chan struct{}
+	resume      chan struct{}
+}
+
+func (r *rpcBoundResource) Load(ctx context.Context, rctx *ResourceContext) error {
+	if r.reconfigure {
+		return r.trackingResource.Load(ctx, rctx)
+	}
+	<-ctx.Done()
+	if r.onDeadline != nil {
+		r.onDeadline()
+	}
+	if r.failure != nil {
+		return r.failure
+	}
+	return xerrors.Errorf("loading: %w", ctx.Err())
+}
+
+func (r *rpcBoundResource) Reconfigure(ctx context.Context, _ *ResourceContext) error {
+	<-ctx.Done()
+	return xerrors.Errorf("reconfiguring: %w", status.FromContextError(ctx.Err()).Err())
+}
+
+func (r *rpcBoundResource) Unload() {
+	close(r.cleanup)
+	<-r.resume
+}
+
+func TestResourceStoreInitWaitsForSynchronousUnload(t *testing.T) {
+	for _, action := range []string{"replace", "unload"} {
+		t.Run(action, func(t *testing.T) {
+			first := &rpcBoundResource{reconfigure: true, cleanup: make(chan struct{}), resume: make(chan struct{})}
+			resume := sync.OnceFunc(func() { close(first.resume) })
+			created := 0
+			store := newResourceStore(map[string]func() Resource{
+				"First": func() Resource { return first },
+				"TrackingResource": func() Resource {
+					created++
+					return &trackingResource{}
+				},
+			}, nopLogger())
+			defer store.shutdown()
+			defer resume()
+			ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stop()
+			spec := defaultInitSpec()
+			spec.resourceClass = "First"
+			require.Equal(t, resOK, store.execute(ctx, "r", commandInit, initArg(t, spec)).status)
+			next := defaultInitSpec()
+			next.incarnationID = incarnationB
+			next.incarnationGeneration = 2
+			arg := initArg(t, next)
+			owner, cancel := context.WithCancel(ctx)
+			defer cancel()
+			original := make(chan resourceCommandOutcome, 1)
+			command, argument := commandInit, arg
+			want := resError
+			if action == "unload" {
+				command, argument = commandUnload, unloadArg(t, incarnationA)
+				want = resOK
+			}
+			go func() { original <- store.execute(owner, "r", command, argument) }()
+			select {
+			case <-first.cleanup:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			require.ErrorIs(t, first.rctx.Lifetime.Err(), context.Canceled)
+			cancel()
+			// The first RPC is gone, but its synchronous unload still owns the slot.
+			retry, expire := context.WithTimeout(ctx, 100*time.Millisecond)
+			defer expire()
+			out := store.execute(retry, "r", commandInit, arg)
+			require.Equal(t, resError, out.status)
+			require.Contains(t, out.errorMessage, context.DeadlineExceeded.Error())
+			require.Zero(t, created)
+			require.Nil(t, acquiredResource(t, store, storeReference(t, "r", incarnationB, 0)))
+			resume()
+			require.Equal(t, want, (<-original).status)
+			require.Equal(t, resOK, store.execute(ctx, "r", commandInit, arg).status)
+			require.Equal(t, 1, created)
+			require.NotNil(t, acquiredResource(t, store, storeReference(t, "r", incarnationB, 0)))
+		})
+	}
+}
+
+func TestResourceStoreUnloadDuringRebuildSkipsFactory(t *testing.T) {
+	f := newResourceFixture()
+	defer f.store.shutdown()
+	arg := initArg(t, defaultInitSpec())
+	require.Equal(t, resOK, f.execute("dep", commandInit, arg).status)
+	require.Equal(t, resOK, f.execute("r", commandInit, arg).status)
+	first := f.instances[1]
+	first.onUnload = func() {
+		require.ErrorIs(t, first.rctx.Lifetime.Err(), context.Canceled)
+		require.Equal(t, resOK, f.execute("r", commandUnload, unloadArg(t, incarnationA)).status)
+	}
+
+	// A new dependency forces a rebuild within the same incarnation.
+	parent := defaultInitSpec()
+	parent.configurationGeneration++
+	parent.dependencies = []map[string]any{dependencyNode("dep", 0, "")}
+	require.Equal(t, resStaleIncarnation, f.execute("r", commandInit, initArg(t, parent)).status)
+	require.Equal(t, 1, first.unloadCount)
+	require.Len(t, f.instances, 2)
+	require.Nil(t, acquiredResource(t, f.store, storeReference(t, "r", incarnationA, 1)))
+}
+
+func TestResourceStoreRetryAfterOwnerDeadline(t *testing.T) {
+	for _, scenario := range []string{"load", "reconfigure", "failure", "retired", "dependency"} {
+		t.Run(scenario, func(t *testing.T) {
+			first := &rpcBoundResource{reconfigure: scenario == "reconfigure", cleanup: make(chan struct{}), resume: make(chan struct{})}
+			if scenario == "failure" {
+				first.failure = xerrors.New("resource failed")
+			}
+			resume := sync.OnceFunc(func() { close(first.resume) })
+			loads := 0
+			store := newResourceStore(map[string]func() Resource{
+				"Dependency": func() Resource { return &trackingResource{} },
+				"TrackingResource": func() Resource {
+					loads++
+					if loads == 1 {
+						return first
+					}
+					return &trackingResource{}
+				},
+			}, nopLogger())
+			defer store.shutdown()
+			defer resume()
+			ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stop()
+			spec := defaultInitSpec()
+			if first.reconfigure {
+				require.Equal(t, resOK, store.execute(ctx, "r", commandInit, initArg(t, spec)).status)
+				spec.configurationGeneration++
+			}
+			if scenario == "dependency" {
+				dep := defaultInitSpec()
+				dep.resourceClass = "Dependency"
+				require.Equal(t, resOK, store.execute(ctx, "dep", commandInit, initArg(t, dep)).status)
+				spec.dependencies = []map[string]any{dependencyNode("dep", 0, "")}
+				unload := unloadArg(t, incarnationA)
+				first.onDeadline = func() { store.execute(ctx, "dep", commandUnload, unload) }
+			}
+			argument := initArg(t, spec)
+			owner, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+			defer cancel()
+			original := make(chan resourceCommandOutcome, 1)
+			go func() { original <- store.execute(owner, "r", commandInit, argument) }()
+			select {
+			case <-first.cleanup:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case out := <-original:
+				t.Fatalf("hook not reached: %v", out)
+			}
+			retry := &initRetryContext{Context: ctx, waiting: make(chan struct{})}
+			response := make(chan resourceCommandOutcome, 1)
+			go func() { response <- store.execute(retry, "r", commandInit, argument) }()
+			select {
+			case <-retry.waiting:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case out := <-response:
+				t.Fatalf("retry did not wait for cleanup: %v", out)
+			}
+			if scenario == "retired" {
+				require.Equal(t, resOK, store.execute(ctx, "r", commandUnload, unloadArg(t, incarnationA)).status)
+			}
+			resume()
+			require.Equal(t, resError, (<-original).status)
+			out := <-response
+			require.NoError(t, ctx.Err())
+			switch scenario {
+			case "dependency":
+				require.Equal(t, resNotInitialized, out.status)
+				require.Equal(t, 1, loads)
+			case "retired":
+				require.Equal(t, resStaleIncarnation, out.status)
+				require.Equal(t, 1, loads)
+			default:
+				// The retry waits for the owner's cleanup, then runs a hook of its own.
+				require.Equal(t, resOK, out.status)
+				require.Equal(t, 2, loads)
+				require.NotNil(t, acquiredResource(t, store, storeReference(t, "r", incarnationA, spec.configurationGeneration)))
+			}
+		})
+	}
+}
+
+type waitingResource struct {
+	trackingResource
+	started chan *ResourceContext
+	failure func(context.Context) error
+}
+
+func (r *waitingResource) Load(_ context.Context, rctx *ResourceContext) error {
+	r.started <- rctx
+	select {
+	case <-rctx.Lifetime.Done():
+		if r.failure != nil {
+			return r.failure(rctx.Lifetime)
+		}
+		return nil
+	case <-time.After(5 * time.Second):
+		return xerrors.New("load was not canceled")
+	}
+}
+
+func TestResourceStoreCancelsPendingLoad(t *testing.T) {
+	for _, action := range []string{
+		"unload", "replace", "dependency", "dependency-canceled", "dependency-grpc", "dependency-failed", "stop", "shutdown",
+	} {
+		t.Run(action, func(t *testing.T) {
+			blocked := &waitingResource{started: make(chan *ResourceContext, 1)}
+			switch action {
+			case "dependency-canceled":
+				blocked.failure = func(lifetime context.Context) error { return xerrors.Errorf("initializing: %w", lifetime.Err()) }
+			case "dependency-grpc":
+				blocked.failure = func(lifetime context.Context) error { return status.FromContextError(lifetime.Err()).Err() }
+			case "dependency-failed":
+				blocked.failure = func(context.Context) error { return xerrors.New("unrelated failure") }
+			}
+			store := newResourceStore(map[string]func() Resource{
+				"TrackingResource": func() Resource { return &trackingResource{failReconfigure: true} },
+				"Waiting":          func() Resource { return blocked },
+			}, nopLogger())
+			defer store.shutdown()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			require.Equal(t, resOK, store.execute(ctx, "dep", commandInit, initArg(t, defaultInitSpec())).status)
+			spec := defaultInitSpec()
+			spec.resourceClass = "Waiting"
+			spec.dependencies = []map[string]any{dependencyNode("dep", 0, "")}
+			arg := initArg(t, spec)
+			original := make(chan resourceCommandOutcome, 1)
+			go func() { original <- store.execute(ctx, "r", commandInit, arg) }()
+			var rctx *ResourceContext
+			select {
+			case rctx = <-blocked.started:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			next := defaultInitSpec()
+			next.incarnationID = incarnationB
+			next.incarnationGeneration = 2
+			successor := initArg(t, next)
+			expired, expire := context.WithCancel(ctx)
+			expire()
+			require.Equal(t, resError, store.execute(expired, "r", commandInit, successor).status)
+			require.Equal(t, resOK, store.execute(ctx, "r", commandUnload, unloadArg(t, incarnationC)).status)
+			next.incarnationGeneration = 1
+			require.Equal(t, resStaleIncarnation, store.execute(ctx, "r", commandInit, initArg(t, next)).status)
+			malformed := []byte("{incarnation_id=\"" + incarnationB + "\";incarnation_generation=2;}")
+			require.Equal(t, resError, store.execute(ctx, "r", commandInit, malformed).status)
+			require.NoError(t, rctx.Lifetime.Err())
+
+			retry := &initRetryContext{Context: ctx, waiting: make(chan struct{})}
+			response := make(chan resourceCommandOutcome, 1)
+			go func() { response <- store.execute(retry, "r", commandInit, arg) }()
+			select {
+			case <-retry.waiting:
+			case out := <-response:
+				t.Fatalf("retry returned before cancellation: %v", out)
+			case out := <-original:
+				t.Fatalf("init returned before cancellation: %v", out)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			want := resStaleIncarnation
+			switch action {
+			case "unload":
+				require.Equal(t, resOK, store.execute(expired, "r", commandUnload, unloadArg(t, incarnationA)).status)
+			case "replace":
+				// The successor cancels the pending load, waits for it to unwind and loads.
+				require.Equal(t, resOK, store.execute(ctx, "r", commandInit, successor).status)
+			case "dependency-grpc":
+				update := defaultInitSpec()
+				update.configurationGeneration++
+				require.Equal(t, resError, store.execute(ctx, "dep", commandInit, initArg(t, update)).status)
+				want = resNotInitialized
+			case "dependency", "dependency-canceled", "dependency-failed":
+				require.Equal(t, resOK, store.execute(ctx, "dep", commandUnload, unloadArg(t, incarnationA)).status)
+				want = resNotInitialized
+			case "stop":
+				store.stop()
+				// An accepted batch without resources can still finish during drain.
+				require.Same(t, emptyResourceLease, store.acquire(nil))
+				want = resError
+			case "shutdown":
+				store.shutdown()
+				want = resError
+			}
+			require.ErrorIs(t, rctx.Lifetime.Err(), context.Canceled)
+			check := func(result <-chan resourceCommandOutcome, expected companion.EResourceExecuteStatus) {
+				t.Helper()
+				select {
+				case out := <-result:
+					require.Equal(t, expected, out.status)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			// Only the owner sees the hook failure; the retry sees the missing dependency.
+			if action == "dependency-failed" {
+				check(original, resError)
+			} else {
+				check(original, want)
+			}
+			check(response, want)
+			require.NoError(t, ctx.Err())
+			require.Equal(t, 1, blocked.unloadCount)
+			if action == "replace" {
+				require.Equal(t, resStaleIncarnation, store.execute(ctx, "r", commandInit, arg).status)
+				require.Equal(t, resOK, store.execute(ctx, "r", commandInit, successor).status)
+			}
+		})
+	}
+}
+
+func TestResourceStoreDependencyReconfiguredDuringLoad(t *testing.T) {
+	f := newResourceFixture()
+	defer f.store.shutdown()
+	require.Equal(t, resOK, f.execute("dep", commandInit, initArg(t, defaultInitSpec())).status)
+	dependency := f.instances[0]
+	first := &trackingResource{}
+	second := &trackingResource{}
+	created := 0
+	f.store.factories["Parent"] = func() Resource {
+		created++
+		if created == 1 {
+			return first
+		}
+		return second
+	}
+	first.onLoad = func() {
+		update := defaultInitSpec()
+		update.configurationGeneration++
+		require.Equal(t, resOK, f.execute("dep", commandInit, initArg(t, update)).status)
+		require.Equal(t, 1, dependency.reconfigureCount)
+		require.NoError(t, first.rctx.Lifetime.Err())
+	}
+	parent := defaultInitSpec()
+	parent.resourceClass = "Parent"
+	parent.dependencies = []map[string]any{dependencyNode("dep", 0, "")}
+	require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, parent)).status)
+	require.True(t, first.loaded)
+	require.NoError(t, first.rctx.Lifetime.Err())
+	require.Zero(t, first.unloadCount)
+	require.Nil(t, acquiredResource(t, f.store, storeReference(t, "r", incarnationA, 0)))
+
+	parent.configurationGeneration++
+	parent.dependencies = []map[string]any{dependencyNode("dep", 1, "")}
+	require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, parent)).status)
+	require.ErrorIs(t, first.rctx.Lifetime.Err(), context.Canceled)
+	require.Equal(t, 1, first.unloadCount)
+	require.Equal(t, 2, created)
+	require.Same(t, second, acquiredResource(t, f.store, storeReference(t, "r", incarnationA, 1)))
+	require.Same(t, dependency, second.rctx.Dependencies["dep"])
+	require.NoError(t, second.rctx.Lifetime.Err())
+}
+
+func TestResourceStoreLifetimeFollowsPhysicalInstance(t *testing.T) {
+	f := newResourceFixture()
+	defer f.store.shutdown()
+	first := initArg(t, defaultInitSpec())
+	ctx, cancel := context.WithCancel(context.Background())
+	require.Equal(t, resOK, f.store.execute(ctx, "leaf", commandInit, first).status)
+	cancel()
+	leaf := f.instances[0]
+	lifetime := leaf.rctx.Lifetime
+	next := defaultInitSpec()
+	next.configurationGeneration = 1
+	require.Equal(t, resOK, f.execute("leaf", commandInit, initArg(t, next)).status)
+	require.Same(t, lifetime, leaf.rctx.Lifetime)
+	require.NoError(t, lifetime.Err())
+
+	middle := defaultInitSpec()
+	middle.dependencies = []map[string]any{dependencyNode("leaf", 1, "")}
+	root := defaultInitSpec()
+	root.dependencies = []map[string]any{dependencyNode("middle", 0, "")}
+	require.Equal(t, resOK, f.execute("middle", commandInit, initArg(t, middle)).status)
+	require.Equal(t, resOK, f.execute("root", commandInit, initArg(t, root)).status)
+	refs := []CompanionResourceReference{
+		storeReference(t, "root", incarnationA, 0),
+		storeReference(t, "middle", incarnationA, 0),
+		storeReference(t, "leaf", incarnationA, 1),
+	}
+	lease := f.store.acquire(refs)
+	require.NotNil(t, lease)
+	defer lease.Release()
+	leaf.failReconfigure = true
+	next.configurationGeneration = 2
+	require.Equal(t, resError, f.execute("leaf", commandInit, initArg(t, next)).status)
+	for _, r := range f.instances {
+		require.ErrorIs(t, r.rctx.Lifetime.Err(), context.Canceled)
+		require.False(t, r.unloaded)
+	}
+	require.Nil(t, f.store.acquire(refs))
+	next.configurationGeneration = 1
+	require.Equal(t, resOK, f.execute("leaf", commandInit, initArg(t, next)).status)
+	require.Equal(t, resOK, f.execute("middle", commandInit, initArg(t, middle)).status)
+	require.Equal(t, resOK, f.execute("root", commandInit, initArg(t, root)).status)
+	lease.Release()
+	for _, r := range f.instances[:3] {
+		require.Equal(t, 1, r.unloadCount)
+	}
+	for _, r := range f.instances[3:] {
+		require.NoError(t, r.rctx.Lifetime.Err())
+	}
 }
 
 func TestResourceStoreAcquireResolvesAliases(t *testing.T) {
@@ -839,6 +1433,7 @@ func TestResourceStoreAcquireResolvesAliases(t *testing.T) {
 
 func TestResourceStoreUnloadWaitsForBatchesHoldingTheInstance(t *testing.T) {
 	f := newResourceFixture()
+	defer f.store.shutdown()
 	require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, defaultInitSpec())).status)
 	resource := f.instances[0]
 
@@ -847,10 +1442,14 @@ func TestResourceStoreUnloadWaitsForBatchesHoldingTheInstance(t *testing.T) {
 	require.NotNil(t, lease)
 	require.Same(t, resource, lease.Resources()["view"])
 
-	// Retiring the instance bars new acquisitions at once, but the batch still
-	// holding it keeps a usable object.
 	require.Equal(t, resOK, f.execute("r", commandUnload, unloadArg(t, incarnationA)).status)
 	require.Nil(t, f.store.acquire([]CompanionResourceReference{view}))
+	require.ErrorIs(t, resource.rctx.Lifetime.Err(), context.Canceled)
+	next := defaultInitSpec()
+	next.incarnationID = incarnationB
+	next.incarnationGeneration = 2
+	require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, next)).status)
+	require.Same(t, f.instances[1], acquiredResource(t, f.store, storeReference(t, "r", incarnationB, 0)))
 	require.False(t, resource.unloaded)
 
 	lease.Release()
@@ -872,6 +1471,7 @@ func TestResourceStoreReplacingInstanceWaitsForBatchesHoldingIt(t *testing.T) {
 	next.incarnationID = incarnationB
 	next.incarnationGeneration = 2
 	require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, next)).status)
+	require.ErrorIs(t, old.rctx.Lifetime.Err(), context.Canceled)
 	require.False(t, old.unloaded)
 	require.Same(t, old, lease.Resources()["view"])
 
@@ -891,6 +1491,8 @@ func TestResourceStoreDependencyOutlivesItsDependent(t *testing.T) {
 	// Retiring the dependency must not tear it down while a dependent that
 	// captured it is still alive.
 	require.Equal(t, resOK, f.execute("dep", commandUnload, unloadArg(t, incarnationA)).status)
+	require.ErrorIs(t, dependent.rctx.Lifetime.Err(), context.Canceled)
+	require.Nil(t, acquiredResource(t, f.store, storeReference(t, "r", incarnationA, 0)))
 	require.False(t, dependency.unloaded)
 
 	require.Equal(t, resOK, f.execute("r", commandUnload, unloadArg(t, incarnationA)).status)
@@ -920,11 +1522,39 @@ func (o *unloadOrder) snapshot() []string {
 type orderRecordingResource struct {
 	trackingResource
 	order *unloadOrder
+	id    string
 }
 
 func (r *orderRecordingResource) Unload() {
-	r.order.record(r.rctx.ResourceID)
+	id := r.id
+	if r.rctx != nil {
+		id = r.rctx.ResourceID
+	}
+	r.order.record(id)
 	r.trackingResource.Unload()
+}
+
+func TestResourceStoreShutdownDuringFactory(t *testing.T) {
+	order := &unloadOrder{}
+	dependency := &orderRecordingResource{order: order}
+	candidate := &orderRecordingResource{order: order, id: "candidate"}
+	var store *resourceStore
+	store = newResourceStore(map[string]func() Resource{
+		"TrackingResource": func() Resource { return dependency },
+		"Candidate": func() Resource {
+			store.shutdown()
+			return candidate
+		},
+	}, nopLogger())
+	ctx := context.Background()
+	require.Equal(t, resOK, store.execute(ctx, "dep", commandInit, initArg(t, defaultInitSpec())).status)
+	spec := defaultInitSpec()
+	spec.resourceClass = "Candidate"
+	spec.dependencies = []map[string]any{dependencyNode("dep", 0, "")}
+	require.Equal(t, resError, store.execute(ctx, "r", commandInit, initArg(t, spec)).status)
+	require.False(t, candidate.loaded)
+	require.Nil(t, candidate.rctx)
+	require.Equal(t, []string{"candidate", "dep"}, order.snapshot())
 }
 
 func TestResourceStoreDependencyIsUnloadedAfterItsDependentWhateverTheLeaseOrder(t *testing.T) {
@@ -961,14 +1591,19 @@ func TestResourceStoreDependencyIsUnloadedAfterItsDependentWhateverTheLeaseOrder
 }
 
 func TestResourceStoreFailedLoadUnloadsTheHalfBuiltInstance(t *testing.T) {
-	f := newResourceFixture()
-	f.failLoad = true
-	require.Equal(t, resError, f.execute("r", commandInit, initArg(t, defaultInitSpec())).status)
+	resource := &trackingResource{failLoad: true}
+	var errAtUnload error
+	resource.onUnload = func() { errAtUnload = resource.rctx.Lifetime.Err() }
+	store := newResourceStore(map[string]func() Resource{
+		"TrackingResource": func() Resource { return resource },
+	}, nopLogger())
+	defer store.shutdown()
+	require.Equal(t, resError, store.execute(context.Background(), "r", commandInit, initArg(t, defaultInitSpec())).status)
 
 	// The worker retries init forever, so anything the failed load opened has
 	// to be released instead of piling up per attempt.
-	require.Len(t, f.instances, 1)
-	require.True(t, f.instances[0].unloaded)
+	require.Equal(t, 1, resource.unloadCount)
+	require.ErrorIs(t, errAtUnload, context.Canceled)
 }
 
 func TestResourceStorePanickingFactoryDoesNotStrandDependencyReferences(t *testing.T) {
@@ -1105,28 +1740,52 @@ func TestResourceStoreShutdownWaitsForBatchesHoldingTheInstance(t *testing.T) {
 	require.True(t, resource.unloaded)
 }
 
-// shutdownDuringLoadResource tears the store down from inside its own load hook.
-type shutdownDuringLoadResource struct {
-	trackingResource
-	drain func()
-}
-
-func (r *shutdownDuringLoadResource) Load(ctx context.Context, rctx *ResourceContext) error {
-	r.drain()
-	return r.trackingResource.Load(ctx, rctx)
+func TestResourceStoreDependencyRetiredBeforeCommit(t *testing.T) {
+	f := newResourceFixture()
+	defer f.store.shutdown()
+	require.Equal(t, resOK, f.execute("dep", commandInit, initArg(t, defaultInitSpec())).status)
+	dependency := f.instances[0]
+	candidate := &trackingResource{}
+	retired := make(chan struct{})
+	candidate.onLoad = func() {
+		// Let dependency retirement win the store mutex. The hook can finish
+		// successfully, but publication must observe the cancellation.
+		f.store.mu.Lock()
+		go func() {
+			detached := f.store.entries["dep"].detachLocked()
+			f.store.mu.Unlock()
+			detached.release()
+			close(retired)
+		}()
+	}
+	f.store.factories["Candidate"] = func() Resource { return candidate }
+	spec := defaultInitSpec()
+	spec.resourceClass = "Candidate"
+	spec.configurationGeneration = 1
+	spec.dependencies = []map[string]any{dependencyNode("dep", 0, "")}
+	outcome := f.execute("r", commandInit, initArg(t, spec))
+	<-retired
+	require.True(t, candidate.loaded)
+	require.Equal(t, resNotInitialized, outcome.status)
+	entry := f.store.entries["r"]
+	require.Nil(t, entry.handle)
+	require.Nil(t, entry.applied)
+	require.Zero(t, entry.configurationGeneration)
+	require.Equal(t, 1, candidate.unloadCount)
+	require.Equal(t, 1, dependency.unloadCount)
 }
 
 func TestResourceStoreInitFinishingAfterShutdownDoesNotStrandTheInstance(t *testing.T) {
 	var store *resourceStore
-	var instances []*shutdownDuringLoadResource
+	var instances []*trackingResource
 	drained := false
 
 	store = newResourceStore(map[string]func() Resource{
 		"TrackingResource": func() Resource {
-			r := &shutdownDuringLoadResource{}
+			r := &trackingResource{}
 			// Stands in for a command still running user code when the serving
 			// generation is torn down: the transport does not wait for handlers.
-			r.drain = func() {
+			r.onLoad = func() {
 				store.shutdown()
 				drained = true
 			}
@@ -1166,54 +1825,23 @@ func TestResourceStoreCommandsAreRefusedOnceTheStoreIsShutDown(t *testing.T) {
 	}))
 }
 
-// reconfigureObservingResource runs a callback from inside its reconfigure hook.
-type reconfigureObservingResource struct {
-	trackingResource
-	observe func()
-}
-
-func (r *reconfigureObservingResource) Reconfigure(ctx context.Context, rctx *ResourceContext) error {
-	r.observe()
-	return r.trackingResource.Reconfigure(ctx, rctx)
-}
-
 func TestResourceStoreReconfigureBarsAcquisitionsWhileItRuns(t *testing.T) {
-	var store *resourceStore
-	var duringOld, duringNew *resourceLease
-	observed := false
-
-	store = newResourceStore(map[string]func() Resource{
-		"TrackingResource": func() Resource {
-			r := &reconfigureObservingResource{}
-			r.observe = func() {
-				duringOld = store.acquire([]CompanionResourceReference{
-					storeReference(t, "r", incarnationA, 0),
-				})
-				duringNew = store.acquire([]CompanionResourceReference{
-					storeReference(t, "r", incarnationA, 1),
-				})
-				observed = true
-			}
-			return r
-		},
-	}, nopLogger())
-	ctx := context.Background()
-
-	require.Equal(t, resOK, store.execute(ctx, "r", commandInit, initArg(t, defaultInitSpec())).status)
-
+	f := newResourceFixture()
+	defer f.store.shutdown()
+	require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, defaultInitSpec())).status)
+	f.instances[0].onReconfigure = func() error {
+		// No batch may start against half-applied parameters, at either generation.
+		for _, generation := range []uint64{0, 1} {
+			require.Nil(t, acquiredResource(t, f.store, storeReference(t, "r", incarnationA, generation)))
+		}
+		return nil
+	}
 	next := defaultInitSpec()
 	next.configurationGeneration = 1
 	next.dynamicParameters = map[string]any{"v": "2"}
-	require.Equal(t, resOK, store.execute(ctx, "r", commandInit, initArg(t, next)).status)
-
-	// No batch may start against half-applied parameters, at either generation.
-	require.True(t, observed)
-	require.Nil(t, duringOld)
-	require.Nil(t, duringNew)
-
-	lease := store.acquire([]CompanionResourceReference{storeReference(t, "r", incarnationA, 1)})
-	require.NotNil(t, lease)
-	lease.Release()
+	require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, next)).status)
+	require.Equal(t, 1, f.instances[0].reconfigureCount)
+	require.Same(t, f.instances[0], acquiredResource(t, f.store, storeReference(t, "r", incarnationA, 1)))
 }
 
 func TestCompanionResourceGUIDTextProtoMapping(t *testing.T) {
@@ -1227,68 +1855,25 @@ func TestCompanionResourceGUIDTextProtoMapping(t *testing.T) {
 	require.Equal(t, parsed, fromProto)
 }
 
-type shutdownDuringReconfigureResource struct {
-	trackingResource
-	drain              func()
-	unloadedDuringHook bool
-}
-
-func (r *shutdownDuringReconfigureResource) Reconfigure(ctx context.Context, rctx *ResourceContext) error {
-	r.drain()
-	r.unloadedDuringHook = r.unloaded
-	return r.trackingResource.Reconfigure(ctx, rctx)
-}
-
-func TestResourceStoreReconfigureRunningAtShutdownKeepsItsInstanceAlive(t *testing.T) {
-	var store *resourceStore
-	var instances []*shutdownDuringReconfigureResource
-
-	store = newResourceStore(map[string]func() Resource{
-		"TrackingResource": func() Resource {
-			r := &shutdownDuringReconfigureResource{}
-			// Stands in for a hook still running when the serving generation is
-			// torn down: the drain does not hold the lifecycle lock.
-			r.drain = func() { store.shutdown() }
-			instances = append(instances, r)
-			return r
-		},
-	}, nopLogger())
-
-	require.Equal(t, resOK, store.execute(
-		context.Background(), "r", commandInit, initArg(t, defaultInitSpec())).status)
-
-	spec := defaultInitSpec()
-	spec.configurationGeneration = 1
-	spec.dynamicParameters = map[string]any{"v": "2"}
-	outcome := store.execute(context.Background(), "r", commandInit, initArg(t, spec))
-
-	require.Len(t, instances, 1)
-	// User code must never run against an instance already unloaded.
-	require.False(t, instances[0].unloadedDuringHook)
-	require.Equal(t, 1, instances[0].reconfigureCount)
-	// Nothing to publish afterwards: the entry is unreachable.
-	require.Equal(t, resError, outcome.status)
-	require.Contains(t, outcome.errorMessage, "shut down")
-	require.True(t, instances[0].unloaded)
-	require.Nil(t, store.acquire([]CompanionResourceReference{
-		storeReference(t, "r", incarnationA, 1),
-	}))
-}
-
 func TestResourceStoreUnloadDropsTheRetiredContext(t *testing.T) {
 	f := newResourceFixture()
+	defer f.store.shutdown()
 	require.Equal(t, resOK, f.execute("dep", commandInit, initArg(t, defaultInitSpec())).status)
 	spec := defaultInitSpec()
 	spec.dependencies = []map[string]any{dependencyNode("dep", 0, "")}
 	require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, spec)).status)
 	entry := f.store.entries["r"]
-	require.NotNil(t, entry.context)
+	require.NotNil(t, entry.publishedContext)
+	retired := entry.handle
+	dependency := f.store.entries["dep"].handle
+	require.Contains(t, dependency.dependents, retired)
 
 	require.Equal(t, resOK, f.execute("r", commandUnload, unloadArg(t, incarnationA)).status)
+	require.NotContains(t, dependency.dependents, retired)
 
 	// The entry outlives the instance, so a retained context would keep the retired
 	// dependency instances and parsed parameters reachable for the process's life.
-	require.Nil(t, entry.context)
+	require.Nil(t, entry.publishedContext)
 	require.Nil(t, entry.applied)
 	require.Nil(t, entry.dependencies)
 }
@@ -1300,7 +1885,7 @@ func TestResourceStoreFailedReplacementDropsTheRetiredContext(t *testing.T) {
 	spec.dependencies = []map[string]any{dependencyNode("dep", 0, "")}
 	require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, spec)).status)
 	entry := f.store.entries["r"]
-	require.NotNil(t, entry.context)
+	require.NotNil(t, entry.publishedContext)
 
 	// Same incarnation, changed dependency references: the entry detaches its
 	// instance and then fails on the unavailable dependency, so it must keep
@@ -1309,7 +1894,7 @@ func TestResourceStoreFailedReplacementDropsTheRetiredContext(t *testing.T) {
 	absent.dependencies = []map[string]any{dependencyNode("absent", 0, "")}
 	require.Equal(t, resNotInitialized, f.execute("r", commandInit, initArg(t, absent)).status)
 
-	require.Nil(t, entry.context)
+	require.Nil(t, entry.publishedContext)
 	// The static-spec history survives: the immutability check needs it even when
 	// a replacement fails.
 	require.NotNil(t, entry.applied)
@@ -1320,7 +1905,7 @@ func TestResourceStoreFailedReconfigureDropsTheQuarantinedContext(t *testing.T) 
 	f.failReconfigure = true
 	require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, defaultInitSpec())).status)
 	entry := f.store.entries["r"]
-	require.NotNil(t, entry.context)
+	require.NotNil(t, entry.publishedContext)
 
 	next := defaultInitSpec()
 	next.configurationGeneration = 1
@@ -1329,7 +1914,7 @@ func TestResourceStoreFailedReconfigureDropsTheQuarantinedContext(t *testing.T) 
 
 	// The failed hook detached the instance, so the entry serves nothing and must
 	// not keep the quarantined generation's dependencies and parameters reachable.
-	require.Nil(t, entry.context)
+	require.Nil(t, entry.publishedContext)
 	require.Nil(t, entry.dependencies)
 	changed := next
 	changed.parameters = map[string]any{"new": "static"}
@@ -1340,61 +1925,112 @@ func TestResourceStoreFailedReconfigureDropsTheQuarantinedContext(t *testing.T) 
 	require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, next)).status)
 }
 
-// closingReconfigureResource closes the store from inside its reconfigure hook,
-// leaving this entry undrained with its handle intact — the state shutdown is in
-// between marking the store closed and reaching this entry in its drain loop.
-type closingReconfigureResource struct {
-	trackingResource
-	close func()
-}
-
-func (r *closingReconfigureResource) Reconfigure(ctx context.Context, rctx *ResourceContext) error {
-	r.close()
-	return r.trackingResource.Reconfigure(ctx, rctx)
-}
-
-func TestResourceStoreReconfigureCommitRefusedOnceTheStoreIsClosed(t *testing.T) {
-	var store *resourceStore
-	closed := false
-
-	store = newResourceStore(map[string]func() Resource{
-		"TrackingResource": func() Resource {
-			r := &closingReconfigureResource{}
-			// Marks the store closed without draining this entry: shutdown drains
-			// entries one by one, so an earlier entry's blocking unload hook leaves
-			// later ones exactly here.
-			r.close = func() {
-				store.mu.Lock()
-				store.closed = true
-				store.mu.Unlock()
-				closed = true
+func TestResourceStoreRetirementDuringReconfigure(t *testing.T) {
+	for _, action := range []string{"stop", "shutdown", "unload"} {
+		t.Run(action, func(t *testing.T) {
+			f := newResourceFixture()
+			store := f.store
+			defer store.shutdown()
+			require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, defaultInitSpec())).status)
+			resource := f.instances[0]
+			lifetime := resource.rctx.Lifetime
+			resource.onReconfigure = func() error {
+				switch action {
+				case "stop":
+					store.stop()
+				case "shutdown":
+					store.shutdown()
+				case "unload":
+					require.Equal(t, resOK, f.execute("r", commandUnload, unloadArg(t, incarnationA)).status)
+				}
+				require.ErrorIs(t, lifetime.Err(), context.Canceled)
+				require.False(t, resource.unloaded)
+				return nil
 			}
-			return r
-		},
-	}, nopLogger())
+			next := defaultInitSpec()
+			next.configurationGeneration = 1
+			next.dynamicParameters = map[string]any{"v": "2"}
+			outcome := f.execute("r", commandInit, initArg(t, next))
+			require.Len(t, f.instances, 1)
+			require.Equal(t, 1, resource.reconfigureCount)
+			if action != "unload" {
+				require.Equal(t, resError, outcome.status)
+				require.Contains(t, outcome.errorMessage, "shut down")
+			} else {
+				require.Equal(t, resStaleIncarnation, outcome.status)
+			}
+			require.Same(t, lifetime, resource.rctx.Lifetime)
+			require.Equal(t, 1, resource.unloadCount)
+			require.Nil(t, acquiredResource(t, store, storeReference(t, "r", incarnationA, 1)))
+		})
+	}
+}
 
-	require.Equal(t, resOK,
-		store.execute(context.Background(), "r", commandInit, initArg(t, defaultInitSpec())).status)
+func TestResourceStoreDependencyRetiredDuringReconfigure(t *testing.T) {
+	failure := errors.New("reconfigure failed")
+	grpcCanceled := status.FromContextError(context.Canceled).Err()
+	for _, tc := range []struct {
+		name string
+		err  error
+		want companion.EResourceExecuteStatus
+	}{
+		{"return", nil, resNotInitialized},
+		{"fail", failure, resError},
+		{"mixed", errors.Join(failure, context.Canceled), resError},
+		{"wrapped-mixed-grpc", xerrors.Errorf("applying: %w", errors.Join(grpcCanceled, failure)), resError},
+		{"canceled", errors.Join(context.Canceled, grpcCanceled), resNotInitialized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newResourceFixture()
+			defer f.store.shutdown()
+			dep := initArg(t, defaultInitSpec())
+			require.Equal(t, resOK, f.execute("dep", commandInit, dep).status)
+			f.instances[0].failReconfigure = true
+			initial := defaultInitSpec()
+			initial.dependencies = []map[string]any{dependencyNode("dep", 0, "")}
+			require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, initial)).status)
+			parent := f.instances[1]
+			parent.onReconfigure = func() error {
+				update := defaultInitSpec()
+				update.configurationGeneration++
+				require.Equal(t, resError, f.execute("dep", commandInit, initArg(t, update)).status)
+				require.ErrorIs(t, parent.rctx.Lifetime.Err(), context.Canceled)
+				require.False(t, parent.unloaded)
+				return tc.err
+			}
+			next := initial
+			next.configurationGeneration++
+			update := initArg(t, next)
+			outcome := f.execute("r", commandInit, update)
+			require.Equal(t, tc.want, outcome.status)
+			if tc.want == resError {
+				require.Contains(t, outcome.errorMessage, failure.Error())
+			}
+			require.Equal(t, 1, parent.unloadCount)
 
-	next := defaultInitSpec()
-	next.configurationGeneration = 1
-	next.dynamicParameters = map[string]any{"v": "2"}
-	outcome := store.execute(context.Background(), "r", commandInit, initArg(t, next))
-
-	require.True(t, closed)
-	// Committing here would report OK for a configuration generation already
-	// unreachable from the closed store.
-	require.Equal(t, resError, outcome.status)
-	require.Contains(t, outcome.errorMessage, "shut down")
-	require.Nil(t, acquiredResource(t, store, storeReference(t, "r", incarnationA, 1)))
+			// Restore generation 0 for a batch, then retry the target. Only
+			// the parent's own hook failure requires another clean load.
+			require.Equal(t, resOK, f.execute("dep", commandInit, dep).status)
+			require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, initial)).status)
+			require.Len(t, f.instances, 4)
+			restored := f.instances[3]
+			require.Equal(t, resOK, f.execute("r", commandInit, update).status)
+			current := acquiredResource(t, f.store, storeReference(t, "r", incarnationA, 1))
+			if tc.want == resError {
+				require.Equal(t, 1, restored.unloadCount)
+				require.Zero(t, restored.reconfigureCount)
+				require.Len(t, f.instances, 5)
+				require.Same(t, f.instances[4], current)
+			} else {
+				require.Equal(t, 1, restored.reconfigureCount)
+				require.Same(t, restored, current)
+			}
+		})
+	}
 }
 
 func TestResourceStoreShutdownRacingALifecycleCommand(t *testing.T) {
-	// The drain writes the published fields holding stateMu only and never takes
-	// lifecycleMu, so a lifecycle command that reads them bare races it. The
-	// converging no-op is the sharpest case: it answers from those fields alone
-	// and returns without ever taking stateMu, so nothing launders the read.
-	// Meaningful under -race; the repetition is what makes the two overlap.
+	// Exercise a converged init racing shutdown under the race detector.
 	for attempt := 0; attempt < 200; attempt++ {
 		f := newResourceFixture()
 		require.Equal(t, resOK, f.execute("r", commandInit, initArg(t, defaultInitSpec())).status)
