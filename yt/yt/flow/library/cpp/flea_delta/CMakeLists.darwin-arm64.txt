@@ -30,13 +30,20 @@ target_compile_options(library-cpp-flea_delta PRIVATE
 target_link_libraries(library-cpp-flea_delta PUBLIC
   contrib-libs-cxxsupp
   yutil
-  cpp-yt-coding
+  contrib-libs-protobuf
+  contrib-libs-xxhash
+  cpp-containers-stack_vector
   cpp-yt-error
-  cpp-yt-farmhash
-  cpp-yt-misc
 )
 
 target_sources(library-cpp-flea_delta PRIVATE
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/flea_delta/bytes.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/flea_delta/checksum_avx2.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/flea_delta/codec.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/flea_delta/columns.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/flea_delta/fields.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/flea_delta/match.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/flea_delta/output.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/flea_delta/quick.cpp
 )
 
