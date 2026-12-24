@@ -426,10 +426,12 @@ NYson::TYsonString BuildInitArgument(
 }
 
 NYson::TYsonString BuildUnloadArgument(
-    const TResourceInstanceId& incarnationId = DefaultIncarnationId)
+    const TResourceInstanceId& incarnationId = DefaultIncarnationId,
+    ui64 incarnationGeneration = 0)
 {
     NCompanion::TUnloadResourceCommandArg arg;
     arg.IncarnationId = incarnationId;
+    arg.IncarnationGeneration = incarnationGeneration;
     return NYson::ConvertToYsonString(arg);
 }
 
@@ -513,6 +515,23 @@ protected:
             }
         }
         return outcome;
+    }
+
+    ECompanionResourceExecuteStatus InitDictionary(TResourceInstanceId incarnationId, ui64 incarnationGeneration)
+    {
+        auto argument = BuildInitArgument(
+            BuildResourceSpec(TypeName<TUnittestDictionaryResource>()),
+            BuildDynamicResourceSpec(),
+            incarnationId,
+            /*configurationGeneration*/ 1,
+            incarnationGeneration);
+        return Execute("dict", ECompanionResourceCommand::Init, argument).Status;
+    }
+
+    ECompanionResourceExecuteStatus UnloadDictionary(TResourceInstanceId incarnationId, ui64 incarnationGeneration)
+    {
+        auto argument = BuildUnloadArgument(incarnationId, incarnationGeneration);
+        return Execute("dict", ECompanionResourceCommand::Unload, argument).Status;
     }
 
     IResourcePtr Find(const std::string& resourceId)
@@ -628,15 +647,10 @@ TEST_F(TResourceStoreTest, RetirementCancelsInstanceBackgroundWork)
 {
     for (int retirement = 0; retirement < 3; ++retirement) {
         SCOPED_TRACE(retirement);
+        const ui64 generation = 2 * retirement + 1;
         auto incarnationId = MakeIncarnationId();
-        auto spec = BuildResourceSpec(TypeName<TUnittestDictionaryResource>());
-        ASSERT_EQ(Execute(
-            "resource",
-            ECompanionResourceCommand::Init,
-            BuildInitArgument(spec, BuildDynamicResourceSpec(), incarnationId, 1, 2 * retirement + 1))
-                .Status,
-            ECompanionResourceExecuteStatus::Ok);
-        auto resource = Find("resource")->As<TUnittestDictionaryResource>();
+        ASSERT_EQ(InitDictionary(incarnationId, generation), ECompanionResourceExecuteStatus::Ok);
+        auto resource = Find("dict")->As<TUnittestDictionaryResource>();
         auto started = NewPromise<void>();
         auto gate = NewPromise<void>();
         auto work = resource->StartBackgroundWork(started, gate.ToFuture());
@@ -644,10 +658,9 @@ TEST_F(TResourceStoreTest, RetirementCancelsInstanceBackgroundWork)
         auto destroyed = resource->GetDestroyedFuture();
 
         if (retirement == 0) {
-            EXPECT_EQ(Execute("resource", ECompanionResourceCommand::Unload, BuildUnloadArgument(incarnationId)).Status, ECompanionResourceExecuteStatus::Ok);
+            EXPECT_EQ(UnloadDictionary(incarnationId, generation), ECompanionResourceExecuteStatus::Ok);
         } else if (retirement == 1) {
-            EXPECT_EQ(Execute("resource", ECompanionResourceCommand::Init, BuildInitArgument(spec, BuildDynamicResourceSpec(), MakeIncarnationId(), 1, 2 * retirement + 2)).Status,
-                ECompanionResourceExecuteStatus::Ok);
+            EXPECT_EQ(InitDictionary(MakeIncarnationId(), generation + 1), ECompanionResourceExecuteStatus::Ok);
         } else {
             Store_.Reset();
         }
@@ -664,32 +677,11 @@ TEST_F(TResourceStoreTest, ReinitAfterUnloadCreatesFreshInstance)
 {
     auto firstIncarnationId = MakeIncarnationId();
     auto successorIncarnationId = MakeIncarnationId();
-    auto argument = BuildInitArgument(
-        BuildResourceSpec(TypeName<TUnittestDictionaryResource>()),
-        BuildDynamicResourceSpec(),
-        firstIncarnationId);
-    EXPECT_EQ(Execute("dict", ECompanionResourceCommand::Init, argument).Status, ECompanionResourceExecuteStatus::Ok);
+    EXPECT_EQ(InitDictionary(firstIncarnationId, /*incarnationGeneration*/ 0), ECompanionResourceExecuteStatus::Ok);
     auto old = Find("dict");
 
-    EXPECT_EQ(
-        Execute(
-            "dict",
-            ECompanionResourceCommand::Unload,
-            BuildUnloadArgument(firstIncarnationId))
-            .Status,
-        ECompanionResourceExecuteStatus::Ok);
-    EXPECT_EQ(
-        Execute(
-            "dict",
-            ECompanionResourceCommand::Init,
-            BuildInitArgument(
-                BuildResourceSpec(TypeName<TUnittestDictionaryResource>()),
-                BuildDynamicResourceSpec(),
-                successorIncarnationId,
-                1,
-                1))
-            .Status,
-        ECompanionResourceExecuteStatus::Ok);
+    EXPECT_EQ(UnloadDictionary(firstIncarnationId, /*incarnationGeneration*/ 0), ECompanionResourceExecuteStatus::Ok);
+    EXPECT_EQ(InitDictionary(successorIncarnationId, /*incarnationGeneration*/ 1), ECompanionResourceExecuteStatus::Ok);
 
     auto fresh = Find("dict");
     ASSERT_TRUE(fresh);
@@ -701,77 +693,49 @@ TEST_F(TResourceStoreTest, LateUnloadCannotRetireSuccessor)
 {
     auto firstIncarnationId = MakeIncarnationId();
     auto successorIncarnationId = MakeIncarnationId();
-    auto spec = BuildResourceSpec(TypeName<TUnittestDictionaryResource>());
 
-    EXPECT_EQ(
-        Execute(
-            "dict",
-            ECompanionResourceCommand::Init,
-            BuildInitArgument(spec, BuildDynamicResourceSpec(), firstIncarnationId))
-            .Status,
-        ECompanionResourceExecuteStatus::Ok);
-    EXPECT_EQ(
-        Execute(
-            "dict",
-            ECompanionResourceCommand::Init,
-            BuildInitArgument(
-                spec,
-                BuildDynamicResourceSpec(),
-                successorIncarnationId,
-                1,
-                1))
-            .Status,
-        ECompanionResourceExecuteStatus::Ok);
-
-    EXPECT_EQ(
-        Execute(
-            "dict",
-            ECompanionResourceCommand::Unload,
-            BuildUnloadArgument(firstIncarnationId))
-            .Status,
-        ECompanionResourceExecuteStatus::Ok);
+    EXPECT_EQ(InitDictionary(firstIncarnationId, /*incarnationGeneration*/ 0), ECompanionResourceExecuteStatus::Ok);
+    EXPECT_EQ(InitDictionary(successorIncarnationId, /*incarnationGeneration*/ 1), ECompanionResourceExecuteStatus::Ok);
+    EXPECT_EQ(UnloadDictionary(firstIncarnationId, /*incarnationGeneration*/ 0), ECompanionResourceExecuteStatus::Ok);
     EXPECT_TRUE(Store_->FindInitializedResource(
         MakeReference("dict", successorIncarnationId, 1)));
 }
 
-TEST_F(TResourceStoreTest, MismatchingUnloadDoesNotFenceFutureSuccessor)
+TEST_F(TResourceStoreTest, UnloadBeforeFirstInitFencesGenerationZero)
 {
-    auto currentIncarnationId = MakeIncarnationId();
-    auto successorIncarnationId = MakeIncarnationId();
-    auto spec = BuildResourceSpec(TypeName<TUnittestDictionaryResource>());
+    auto incarnationId = MakeIncarnationId();
+    EXPECT_EQ(UnloadDictionary(incarnationId, /*incarnationGeneration*/ 0), ECompanionResourceExecuteStatus::Ok);
+    EXPECT_EQ(InitDictionary(incarnationId, /*incarnationGeneration*/ 0), ECompanionResourceExecuteStatus::StaleResourceIncarnation);
+    EXPECT_EQ(InitDictionary(incarnationId, /*incarnationGeneration*/ 1), ECompanionResourceExecuteStatus::Ok);
+}
 
-    EXPECT_EQ(
-        Execute(
-            "dict",
-            ECompanionResourceCommand::Init,
-            BuildInitArgument(spec, BuildDynamicResourceSpec(), currentIncarnationId))
-            .Status,
-        ECompanionResourceExecuteStatus::Ok);
-    auto currentResource = Find("dict");
+TEST_F(TResourceStoreTest, UnloadFencesNewAdmissionsButRetiresOnlyTheMatchingIncarnation)
+{
+    auto reusedIncarnationId = MakeIncarnationId();
+    auto fencedIncarnationId = MakeIncarnationId();
 
-    EXPECT_EQ(
-        Execute(
-            "dict",
-            ECompanionResourceCommand::Unload,
-            BuildUnloadArgument(successorIncarnationId))
-            .Status,
-        ECompanionResourceExecuteStatus::Ok);
-    EXPECT_EQ(Find("dict"), currentResource);
+    ASSERT_EQ(InitDictionary(reusedIncarnationId, /*incarnationGeneration*/ 0), ECompanionResourceExecuteStatus::Ok);
+    auto original = Find("dict");
+    ASSERT_TRUE(original);
+    EXPECT_EQ(UnloadDictionary(fencedIncarnationId, /*incarnationGeneration*/ 2), ECompanionResourceExecuteStatus::Ok);
+    EXPECT_EQ(UnloadDictionary(fencedIncarnationId, /*incarnationGeneration*/ 0), ECompanionResourceExecuteStatus::Ok);
+    EXPECT_EQ(InitDictionary(reusedIncarnationId, /*incarnationGeneration*/ 0), ECompanionResourceExecuteStatus::Ok);
+    EXPECT_EQ(Find("dict"), original);
+    EXPECT_FALSE(original->GetCancelableContext()->IsCanceled());
+    EXPECT_EQ(InitDictionary(fencedIncarnationId, /*incarnationGeneration*/ 2), ECompanionResourceExecuteStatus::StaleResourceIncarnation);
 
-    EXPECT_EQ(
-        Execute(
-            "dict",
-            ECompanionResourceCommand::Init,
-            BuildInitArgument(
-                spec,
-                BuildDynamicResourceSpec(),
-                successorIncarnationId,
-                1,
-                1))
-            .Status,
-        ECompanionResourceExecuteStatus::Ok);
-    EXPECT_TRUE(Store_->FindInitializedResource(
-        MakeReference("dict", successorIncarnationId, 1)));
+    EXPECT_EQ(UnloadDictionary(reusedIncarnationId, /*incarnationGeneration*/ 0), ECompanionResourceExecuteStatus::Ok);
+    EXPECT_FALSE(Find("dict"));
+    EXPECT_EQ(InitDictionary(MakeIncarnationId(), /*incarnationGeneration*/ 1), ECompanionResourceExecuteStatus::StaleResourceIncarnation);
+    EXPECT_EQ(InitDictionary(fencedIncarnationId, /*incarnationGeneration*/ 2), ECompanionResourceExecuteStatus::StaleResourceIncarnation);
+    EXPECT_EQ(InitDictionary(reusedIncarnationId, /*incarnationGeneration*/ 3), ECompanionResourceExecuteStatus::Ok);
+    auto successor = Find("dict");
+    ASSERT_TRUE(successor);
+    EXPECT_NE(successor, original);
+    EXPECT_EQ(UnloadDictionary(reusedIncarnationId, /*incarnationGeneration*/ 0), ECompanionResourceExecuteStatus::Ok);
+    EXPECT_EQ(Find("dict"), successor);
+    EXPECT_EQ(UnloadDictionary(reusedIncarnationId, /*incarnationGeneration*/ 3), ECompanionResourceExecuteStatus::Ok);
+    EXPECT_FALSE(Find("dict"));
 }
 
 TEST_F(TResourceStoreTest, OutOfOrderInitConvergesToNewestIncarnation)
@@ -779,38 +743,10 @@ TEST_F(TResourceStoreTest, OutOfOrderInitConvergesToNewestIncarnation)
     auto firstIncarnationId = MakeIncarnationId();
     auto middleIncarnationId = MakeIncarnationId();
     auto newestIncarnationId = MakeIncarnationId();
-    auto spec = BuildResourceSpec(TypeName<TUnittestDictionaryResource>());
 
-    EXPECT_EQ(
-        Execute(
-            "dict",
-            ECompanionResourceCommand::Init,
-            BuildInitArgument(spec, BuildDynamicResourceSpec(), firstIncarnationId))
-            .Status,
-        ECompanionResourceExecuteStatus::Ok);
-    EXPECT_EQ(
-        Execute(
-            "dict",
-            ECompanionResourceCommand::Init,
-            BuildInitArgument(
-                spec,
-                BuildDynamicResourceSpec(),
-                newestIncarnationId,
-                1,
-                2))
-            .Status,
-        ECompanionResourceExecuteStatus::Ok);
-
-    auto stale = Execute(
-        "dict",
-        ECompanionResourceCommand::Init,
-        BuildInitArgument(
-            spec,
-            BuildDynamicResourceSpec(),
-            middleIncarnationId,
-            1,
-            1));
-    EXPECT_EQ(stale.Status, ECompanionResourceExecuteStatus::StaleResourceIncarnation);
+    EXPECT_EQ(InitDictionary(firstIncarnationId, /*incarnationGeneration*/ 0), ECompanionResourceExecuteStatus::Ok);
+    EXPECT_EQ(InitDictionary(newestIncarnationId, /*incarnationGeneration*/ 2), ECompanionResourceExecuteStatus::Ok);
+    EXPECT_EQ(InitDictionary(middleIncarnationId, /*incarnationGeneration*/ 1), ECompanionResourceExecuteStatus::StaleResourceIncarnation);
 }
 
 TEST_F(TResourceStoreTest, RetiredIncarnationCannotBeRevived)
@@ -824,29 +760,12 @@ TEST_F(TResourceStoreTest, RetiredIncarnationCannotBeRevived)
     EXPECT_EQ(
         Execute("dict", ECompanionResourceCommand::Init, retiredArgument).Status,
         ECompanionResourceExecuteStatus::Ok);
-    EXPECT_EQ(
-        Execute(
-            "dict",
-            ECompanionResourceCommand::Unload,
-            BuildUnloadArgument(retiredIncarnationId))
-            .Status,
-        ECompanionResourceExecuteStatus::Ok);
+    EXPECT_EQ(UnloadDictionary(retiredIncarnationId, /*incarnationGeneration*/ 0), ECompanionResourceExecuteStatus::Ok);
     EXPECT_EQ(
         Execute("dict", ECompanionResourceCommand::Init, retiredArgument).Status,
         ECompanionResourceExecuteStatus::StaleResourceIncarnation);
 
-    EXPECT_EQ(
-        Execute(
-            "dict",
-            ECompanionResourceCommand::Init,
-            BuildInitArgument(
-                spec,
-                BuildDynamicResourceSpec(),
-                successorIncarnationId,
-                1,
-                1))
-            .Status,
-        ECompanionResourceExecuteStatus::Ok);
+    EXPECT_EQ(InitDictionary(successorIncarnationId, /*incarnationGeneration*/ 1), ECompanionResourceExecuteStatus::Ok);
     EXPECT_TRUE(Find("dict"));
 }
 
@@ -1338,11 +1257,19 @@ TEST_F(TResourceStoreTest, RetirementReleasesDependentCancellationContexts)
         ECompanionResourceExecuteStatus::Ok);
     auto dependency = Find("dependency")->As<TUnittestDictionaryResource>();
     for (int iteration = 0; iteration < 3; ++iteration) {
+        const ui64 generation = iteration + 1;
         auto incarnationId = MakeIncarnationId();
-        ASSERT_EQ(Execute("dependent", ECompanionResourceCommand::Init, BuildInitArgument(spec, BuildDynamicResourceSpec(), incarnationId, 1, iteration + 1, {GetReference("dependency")})).Status,
+        auto argument = BuildInitArgument(
+            spec,
+            BuildDynamicResourceSpec(),
+            incarnationId,
+            /*configurationGeneration*/ 1,
+            generation,
+            {GetReference("dependency")});
+        ASSERT_EQ(Execute("dependent", ECompanionResourceCommand::Init, argument).Status,
             ECompanionResourceExecuteStatus::Ok);
         auto weakContext = MakeWeak(Find("dependent")->GetCancelableContext());
-        ASSERT_EQ(Execute("dependent", ECompanionResourceCommand::Unload, BuildUnloadArgument(incarnationId)).Status,
+        ASSERT_EQ(Execute("dependent", ECompanionResourceCommand::Unload, BuildUnloadArgument(incarnationId, generation)).Status,
             ECompanionResourceExecuteStatus::Ok);
         EXPECT_TRUE(weakContext.IsExpired());
         EXPECT_TRUE(dependency->GetStatus().Error.IsOK());
@@ -1732,7 +1659,7 @@ TEST_F(TResourceStoreTest, QueuedSuccessorDoesNotExposePredecessor)
     auto futureCommands = BIND([store = Store_, successor, successorId] {
         auto futureInit = store->Execute(TResourceId("r"), ECompanionResourceCommand::Init, successor);
         EXPECT_FALSE(store->FindInitializedResource(MakeReference("r", successorId, 1)));
-        auto futureUnload = store->Execute(TResourceId("r"), ECompanionResourceCommand::Unload, BuildUnloadArgument(successorId));
+        auto futureUnload = store->Execute(TResourceId("r"), ECompanionResourceCommand::Unload, BuildUnloadArgument(successorId, /*incarnationGeneration*/ 1));
         EXPECT_EQ(WaitForStatus(futureInit), ECompanionResourceExecuteStatus::StaleResourceIncarnation);
         EXPECT_EQ(WaitForStatus(futureUnload), ECompanionResourceExecuteStatus::Ok);
     }).AsyncVia(Queue_->GetInvoker())

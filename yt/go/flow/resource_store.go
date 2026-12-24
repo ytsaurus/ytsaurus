@@ -99,7 +99,8 @@ type rawResourceInitArg struct {
 }
 
 type rawResourceUnloadArg struct {
-	IncarnationID *string `yson:"incarnation_id"`
+	IncarnationID         *string `yson:"incarnation_id"`
+	IncarnationGeneration uint64  `yson:"incarnation_generation"`
 }
 
 // canonicalYSON re-marshals a parsed value into canonical binary YSON; an
@@ -195,22 +196,22 @@ func parseResourceInitArg(argument []byte) (*resourceInitArg, error) {
 	return arg, nil
 }
 
-func parseResourceUnloadArg(argument []byte) (guid.GUID, error) {
+func parseResourceUnloadArg(argument []byte) (incarnationID guid.GUID, incarnationGeneration uint64, err error) {
 	if len(argument) == 0 {
-		return guid.GUID{}, xerrors.New("resource command argument is required")
+		return guid.GUID{}, 0, xerrors.New("resource command argument is required")
 	}
 	var raw rawResourceUnloadArg
-	if err := yson.Unmarshal(argument, &raw); err != nil {
-		return guid.GUID{}, xerrors.Errorf("parsing unload argument: %w", err)
+	if err = yson.Unmarshal(argument, &raw); err != nil {
+		return guid.GUID{}, 0, xerrors.Errorf("parsing unload argument: %w", err)
 	}
 	if raw.IncarnationID == nil {
-		return guid.GUID{}, xerrors.New("unload argument does not carry an incarnation id")
+		return guid.GUID{}, 0, xerrors.New("unload argument does not carry an incarnation id")
 	}
-	incarnationID, err := guid.ParseString(*raw.IncarnationID)
+	incarnationID, err = guid.ParseString(*raw.IncarnationID)
 	if err != nil {
-		return guid.GUID{}, xerrors.Errorf("parsing incarnation id %q: %w", *raw.IncarnationID, err)
+		return guid.GUID{}, 0, xerrors.Errorf("parsing incarnation id %q: %w", *raw.IncarnationID, err)
 	}
-	return incarnationID, nil
+	return incarnationID, raw.IncarnationGeneration, nil
 }
 
 type resourceState int
@@ -314,9 +315,10 @@ func (l *resourceLease) Release() {
 type resourceEntry struct {
 	lifecycleMu chan struct{}
 
-	// UNLOAD carries no generation. Only an INIT can tell us whether an
-	// unmatched ID is older than the current incarnation.
-	unmatchedUnloads map[guid.GUID]struct{}
+	// UNLOAD can arrive before INIT. Only new incarnations must clear this
+	// fence; an already admitted incarnation can have a lower generation.
+	highestGeneration uint64
+	hasGeneration     bool
 
 	incarnationGeneration uint64
 	reloadThrough         uint64
@@ -330,7 +332,6 @@ type resourceEntry struct {
 	incarnationID           guid.GUID
 	configurationGeneration uint64
 	hasIncarnation          bool
-	retired                 bool
 }
 
 // publishedSnapshot is the stateMu-guarded part of an entry, read in one go.
@@ -340,11 +341,10 @@ type publishedSnapshot struct {
 	incarnationID           guid.GUID
 	configurationGeneration uint64
 	hasIncarnation          bool
-	retired                 bool
 }
 
 // snapshot reads the stateMu-guarded fields under that lock. A lifecycle command
-// may not read them bare: shutdown writes state and retired holding stateMu only,
+// may not read them bare: shutdown updates state holding stateMu only,
 // so an unsynchronized read races it even though lifecycleMu serializes the
 // commands against each other.
 func (e *resourceEntry) snapshot() publishedSnapshot {
@@ -357,8 +357,21 @@ func (e *resourceEntry) snapshot() publishedSnapshot {
 		incarnationID:           e.incarnationID,
 		configurationGeneration: e.configurationGeneration,
 		hasIncarnation:          e.hasIncarnation,
-		retired:                 e.retired,
 	}
+}
+
+// advanceGeneration is called under lifecycleMu. Generation zero is valid.
+func (e *resourceEntry) advanceGeneration(generation uint64) bool {
+	if e.hasGeneration && generation <= e.highestGeneration {
+		return false
+	}
+	e.highestGeneration = generation
+	e.hasGeneration = true
+	return true
+}
+
+func (e *resourceEntry) current(published publishedSnapshot, id guid.GUID, generation uint64) bool {
+	return published.hasIncarnation && published.incarnationID == id && e.incarnationGeneration == generation
 }
 
 // resetApplied clears the incarnation's history on retirement or replacement.
@@ -524,7 +537,7 @@ func (s *resourceStore) shutdown() {
 		entry.stateMu.Lock()
 		detached := entry.detachLocked()
 		entry.state = resourceStateRegistered
-		entry.retired = true
+		entry.hasIncarnation = false
 		entry.stateMu.Unlock()
 		detached.release()
 	}
@@ -576,34 +589,18 @@ func (s *resourceStore) doInit(
 	// counter resets on worker restart. This is sound because the companion
 	// process is always worker-managed, so a restarted worker always talks to
 	// a freshly spawned companion with an empty store.
-	if _, retired := entry.unmatchedUnloads[arg.incarnationID]; retired {
-		if published.hasIncarnation && arg.incarnationGeneration <= entry.incarnationGeneration {
-			// The generation fence now rejects this ID on its own.
-			delete(entry.unmatchedUnloads, arg.incarnationID)
-		}
-		return resourceFailure(companion.EResourceExecuteStatus_RES_STALE_RESOURCE_INCARNATION,
-			"Resource %q incarnation %v was already unloaded", resourceID, arg.incarnationID)
-	}
-	if published.hasIncarnation {
-		if arg.incarnationGeneration < entry.incarnationGeneration ||
-			(arg.incarnationGeneration == entry.incarnationGeneration &&
-				arg.incarnationID != published.incarnationID) ||
-			(arg.incarnationID == published.incarnationID && published.retired) {
+	if !entry.current(published, arg.incarnationID, arg.incarnationGeneration) {
+		if !entry.advanceGeneration(arg.incarnationGeneration) {
 			return resourceFailure(companion.EResourceExecuteStatus_RES_STALE_RESOURCE_INCARNATION,
-				"Resource %q incarnation %v is stale; current incarnation is %v",
-				resourceID, arg.incarnationID, published.incarnationID)
+				"Resource %q incarnation %v at generation %d is stale",
+				resourceID, arg.incarnationID, arg.incarnationGeneration)
 		}
-	}
-
-	newIncarnation := !published.hasIncarnation || arg.incarnationGeneration > entry.incarnationGeneration
-	if newIncarnation {
 		entry.stateMu.Lock()
 		detached := entry.detachLocked()
 		entry.state = resourceStateRegistered
 		entry.incarnationID = arg.incarnationID
 		entry.configurationGeneration = 0
 		entry.hasIncarnation = true
-		entry.retired = false
 		entry.stateMu.Unlock()
 		entry.incarnationGeneration = arg.incarnationGeneration
 		entry.resetApplied()
@@ -681,28 +678,20 @@ func (s *resourceStore) doUnload(
 	entry *resourceEntry,
 	argument []byte,
 ) resourceCommandOutcome {
-	incarnationID, err := parseResourceUnloadArg(argument)
+	incarnationID, generation, err := parseResourceUnloadArg(argument)
 	if err != nil {
 		return resourceError(err)
 	}
 
-	published := entry.snapshot()
-
-	if !published.hasIncarnation || incarnationID != published.incarnationID {
-		if entry.unmatchedUnloads == nil {
-			entry.unmatchedUnloads = make(map[guid.GUID]struct{})
-		}
-		entry.unmatchedUnloads[incarnationID] = struct{}{}
-		return resourceOK()
-	}
-	if published.retired {
+	entry.advanceGeneration(generation)
+	if !entry.current(entry.snapshot(), incarnationID, generation) {
 		return resourceOK()
 	}
 
 	entry.stateMu.Lock()
 	entry.state = resourceStateRegistered
 	detached := entry.detachLocked()
-	entry.retired = true
+	entry.hasIncarnation = false
 	entry.stateMu.Unlock()
 	if detached != nil {
 		s.logger.Info("flow: companion resource unloaded",

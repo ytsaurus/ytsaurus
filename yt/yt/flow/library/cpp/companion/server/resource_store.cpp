@@ -61,16 +61,15 @@ TResourceCommandOutcome ErrorOutcome(TError error)
 
 TResourceCommandOutcome StaleIncarnationOutcome(
     const TResourceId& resourceId,
-    const TResourceInstanceId& requestedIncarnationId,
-    const TResourceInstanceId& currentIncarnationId)
+    const TInitResourceCommandArg& arg)
 {
     return TResourceCommandOutcome{
         .Status = ECompanionResourceExecuteStatus::StaleResourceIncarnation,
         .Error = TError(
-            "Resource %Qv incarnation %v is stale; current incarnation is %v",
+            "Resource %Qv incarnation %v at generation %v is stale",
             resourceId,
-            requestedIncarnationId,
-            currentIncarnationId),
+            arg.IncarnationId,
+            arg.IncarnationGeneration),
     };
 }
 
@@ -81,7 +80,7 @@ TResourceCommandOutcome StaleIncarnationOutcome(
 bool TResourceStore::TEntry::IsActiveIncarnation() const
 {
     YT_ASSERT_SPINLOCK_AFFINITY(Lock);
-    return !Retired && ActiveIncarnationGeneration == IncarnationGeneration;
+    return IncarnationGeneration && ActiveIncarnationGeneration == IncarnationGeneration;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -119,12 +118,16 @@ TFuture<TResourceCommandOutcome> TResourceStore::Execute(
     // Parse before admission: a malformed command must not interrupt a valid load.
     std::optional<TInitResourceCommandArg> init;
     TResourceInstanceId incarnationId;
+    ui64 incarnationGeneration;
     try {
         if (command == ECompanionResourceCommand::Init) {
             init = ParseArgument<TInitResourceCommandArg>(argument);
             incarnationId = init->IncarnationId;
+            incarnationGeneration = init->IncarnationGeneration;
         } else {
-            incarnationId = ParseArgument<TUnloadResourceCommandArg>(argument).IncarnationId;
+            auto unload = ParseArgument<TUnloadResourceCommandArg>(argument);
+            incarnationId = unload.IncarnationId;
+            incarnationGeneration = unload.IncarnationGeneration;
         }
     } catch (const std::exception& ex) {
         return MakeFuture(ErrorOutcome(TError(ex)));
@@ -132,38 +135,26 @@ TFuture<TResourceCommandOutcome> TResourceStore::Execute(
 
     auto entry = GetOrCreateEntry(resourceId);
     IResourcePtr loading;
-    ui64 incarnationGeneration;
     {
         auto guard = Guard(entry->Lock);
-        if (init) {
-            // Generations are monotone within a companion process. Restarting
-            // the worker also starts a fresh companion with an empty store.
-            if (entry->HasIncarnation &&
-                (init->IncarnationGeneration < entry->IncarnationGeneration ||
-                    (init->IncarnationGeneration == entry->IncarnationGeneration && incarnationId != entry->IncarnationId) ||
-                    (incarnationId == entry->IncarnationId && entry->Retired)))
-            {
-                return MakeFuture(StaleIncarnationOutcome(resourceId, incarnationId, entry->IncarnationId));
+        bool current = entry->IncarnationGeneration == incarnationGeneration && entry->IncarnationId == incarnationId;
+        if (!current) {
+            if (incarnationGeneration > entry->HighestIncarnationGeneration) {
+                entry->HighestIncarnationGeneration = incarnationGeneration;
+            } else if (init) {
+                return MakeFuture(StaleIncarnationOutcome(resourceId, *init));
             }
 
-            if (!entry->HasIncarnation || init->IncarnationGeneration > entry->IncarnationGeneration) {
-                entry->HasIncarnation = true;
-                entry->IncarnationId = incarnationId;
-                entry->IncarnationGeneration = init->IncarnationGeneration;
-                entry->Retired = false;
-            }
-        } else {
-            if (entry->HasIncarnation && entry->IncarnationId != incarnationId) {
+            if (!init) {
                 return MakeFuture(TResourceCommandOutcome{});
             }
 
-            // An unload before the first init leaves a tombstone.
-            entry->HasIncarnation = true;
             entry->IncarnationId = incarnationId;
-            entry->Retired = true;
+            entry->IncarnationGeneration = incarnationGeneration;
+        } else if (!init) {
+            entry->IncarnationGeneration.reset();
         }
 
-        incarnationGeneration = entry->IncarnationGeneration;
         if (entry->State == EResourceEntryState::Loading && !entry->IsActiveIncarnation()) {
             loading = entry->Resource;
         }
@@ -246,8 +237,8 @@ TResourceCommandOutcome TResourceStore::DoInit(
         {
             auto guard = Guard(entry->Lock);
             // Retirement also fences retries queued behind the interrupted load.
-            if (entry->Retired || entry->IncarnationGeneration != arg.IncarnationGeneration) {
-                return StaleIncarnationOutcome(resourceId, arg.IncarnationId, entry->IncarnationId);
+            if (entry->IncarnationGeneration != arg.IncarnationGeneration) {
+                return StaleIncarnationOutcome(resourceId, arg);
             }
 
             newIncarnation = entry->ActiveIncarnationGeneration != arg.IncarnationGeneration;
@@ -505,7 +496,7 @@ TResourceCommandOutcome TResourceStore::InitializeCleanInstance(
     {
         auto guard = Guard(entry->Lock);
         if (!entry->IsActiveIncarnation()) {
-            return StaleIncarnationOutcome(resourceId, arg.IncarnationId, entry->IncarnationId);
+            return StaleIncarnationOutcome(resourceId, arg);
         }
         entry->Resource = resource;
         entry->State = EResourceEntryState::Loading;
@@ -549,7 +540,7 @@ TResourceCommandOutcome TResourceStore::InitializeCleanInstance(
         auto guard = Guard(entry->Lock);
         // A successful load can race with retirement before #Stop runs.
         if (!entry->IsActiveIncarnation()) {
-            return StaleIncarnationOutcome(resourceId, arg.IncarnationId, entry->IncarnationId);
+            return StaleIncarnationOutcome(resourceId, arg);
         }
         entry->ConfigurationGeneration = arg.ConfigurationGeneration;
         entry->State = EResourceEntryState::Initialized;

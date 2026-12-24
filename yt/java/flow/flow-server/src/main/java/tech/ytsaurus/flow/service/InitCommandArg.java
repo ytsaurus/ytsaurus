@@ -84,7 +84,7 @@ record InitCommandArg(
                 GUID.valueOf(incarnationIdNode.stringValue()),
                 // The generations default to zero rather than being required, matching the wire
                 // contract's defaults on the sending side.
-                YsonUtils.toLongOrDefault(parsed.get("incarnation_generation"), 0),
+                incarnationGeneration(parsed),
                 YsonUtils.toLongOrDefault(parsed.get("configuration_generation"), 0),
                 List.copyOf(dependencies),
                 parsed.get("resource_revision")
@@ -102,12 +102,24 @@ record InitCommandArg(
         return parsed;
     }
 
-    static GUID parseUnload(@Nullable ByteString argument) {
-        YTreeNode id = parseArgument(argument).asMap().get("incarnation_id");
+    private static long incarnationGeneration(Map<String, YTreeNode> parsed) {
+        var generation = parsed.get("incarnation_generation");
+        if (generation == null) {
+            return 0;
+        }
+        if (!generation.isIntegerNode() || (generation.integerNode().isSigned() && generation.longValue() < 0)) {
+            throw new IllegalArgumentException("Incarnation generation must fit in an unsigned 64-bit integer");
+        }
+        return generation.longValue();
+    }
+
+    static ResourceProtocol.Incarnation parseUnload(@Nullable ByteString argument) {
+        var parsed = parseArgument(argument).asMap();
+        YTreeNode id = parsed.get("incarnation_id");
         if (id == null) {
             throw new IllegalArgumentException("Unload argument does not carry an incarnation id");
         }
-        return GUID.valueOf(id.stringValue());
+        return new ResourceProtocol.Incarnation(GUID.valueOf(id.stringValue()), incarnationGeneration(parsed));
     }
 
     private static YTreeNode required(Map<String, YTreeNode> parsed, String key) {

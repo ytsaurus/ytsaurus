@@ -478,10 +478,12 @@ protected:
         return context;
     }
 
-    TTestCompanionResourcePtr CreateLoadedResource(const TFakeCompanionClientPtr& client)
+    TTestCompanionResourcePtr CreateLoadedResource(
+        const TFakeCompanionClientPtr& client,
+        TResourceContextPtr context = nullptr)
     {
         auto resource = New<TTestCompanionResource>(
-            CreateResourceContext(),
+            context ? std::move(context) : CreateResourceContext(),
             CreateDynamicResourceContext(42),
             client);
         NConcurrency::WaitFor(resource->Load({}))
@@ -1175,7 +1177,9 @@ TEST_F(TCompanionResourceTest, KeepAliveReplaysPreparedRevisionAndGeneration)
 TEST_F(TCompanionResourceTest, DestructorSendsBestEffortUnload)
 {
     auto client = New<TFakeCompanionClient>();
-    auto resource = CreateLoadedResource(client);
+    auto context = CreateResourceContext();
+    context->ResourceIncarnationGeneration = 7;
+    auto resource = CreateLoadedResource(client, context);
 
     resource.Reset();
 
@@ -1185,8 +1189,9 @@ TEST_F(TCompanionResourceTest, DestructorSendsBestEffortUnload)
     auto calls = client->GetCalls();
     const auto& unloadCall = calls.back();
     EXPECT_EQ(TResourceId("my_resource"), unloadCall.ResourceId);
-    auto argument = ConvertTo<TUnloadResourceCommandArg>(unloadCall.Argument);
-    EXPECT_NE(TResourceInstanceId{}, argument.IncarnationId);
+    auto argument = ConvertTo<IMapNodePtr>(unloadCall.Argument);
+    EXPECT_EQ(context->ResourceInstanceId, argument->GetChildValueOrThrow<TResourceInstanceId>("incarnation_id"));
+    EXPECT_EQ(context->ResourceIncarnationGeneration, argument->GetChildValueOrThrow<ui64>("incarnation_generation"));
 }
 
 TEST_F(TCompanionResourceTest, DestructorUnloadsEveryInitializedCompanionProcess)

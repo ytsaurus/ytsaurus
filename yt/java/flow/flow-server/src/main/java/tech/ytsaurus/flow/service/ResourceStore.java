@@ -294,9 +294,9 @@ public class ResourceStore {
     }
 
     private ExecuteOutcome unload(ResourceSlot slot, @Nullable ByteString argument) {
-        GUID incarnationId;
+        ResourceProtocol.Incarnation target;
         try {
-            incarnationId = InitCommandArg.parseUnload(argument);
+            target = InitCommandArg.parseUnload(argument);
         } catch (Exception error) {
             return new ExecuteOutcome(EResourceExecuteStatus.RES_ERROR, errorMessage(error));
         }
@@ -305,11 +305,11 @@ public class ResourceStore {
             if (lifecycle.isClosed()) {
                 return closedOutcome();
             }
-            ResourceProtocol history = slot.protocol.unload(incarnationId);
-            if (history == slot.protocol) {
+            var current = slot.protocol.incarnation();
+            slot.protocol = slot.protocol.unload(target);
+            if (!target.equals(current)) {
                 return ExecuteOutcome.ok();
             }
-            slot.protocol = history;
             retired = withdraw(slot);
         }
         if (retired != null) {

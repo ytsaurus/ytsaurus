@@ -98,9 +98,10 @@ private:
         //! The incarnation fence advances at admission, even while the lifecycle
         //! invoker is waiting for #IResource::Load. Protected by |Lock|.
         TResourceInstanceId IncarnationId;
-        ui64 IncarnationGeneration = 0;
-        bool HasIncarnation = false;
-        bool Retired = false;
+        std::optional<ui64> IncarnationGeneration;
+        //! An unload can precede its init. It fences new admissions but does
+        //! not retire a different incarnation that is already admitted.
+        std::optional<ui64> HighestIncarnationGeneration;
 
         //! Published under |Lock| for cross-thread readers; mutated only from
         //! |LifecycleInvoker|. The active generation can lag the admission fence.
