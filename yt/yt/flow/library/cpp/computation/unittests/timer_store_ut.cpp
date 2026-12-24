@@ -12,6 +12,7 @@
 #include <yt/yt/core/misc/collection_helpers.h>
 #include <yt/yt/core/misc/guid.h>
 #include <yt/yt/core/test_framework/framework.h>
+#include <yt/yt/core/ytree/convert.h>
 
 #include <yt/yt/library/profiling/solomon/registry.h>
 
@@ -579,6 +580,30 @@ TEST_F(TTimerStoreTest, ReportsMinTriggerTimestampAndReadyVolume)
     EXPECT_FALSE(inflight->MinTriggerTimestamp);
     EXPECT_EQ(inflight->InflightMetrics->ReadyCount, 0);
     EXPECT_EQ(inflight->InflightMetrics->ReadyByteSize, 0);
+}
+
+TEST_F(TTimerStoreTest, RestoresScalarAnyKey)
+{
+    auto table = New<NTables::TInMemoryTimers>();
+    auto context = MakeContext(table);
+    context->KeySchema = New<TTableSchema>(std::vector<TColumnSchema>{
+        {"hash", EValueType::Uint64},
+        {"id", EValueType::Any},
+    });
+
+    // Reproduce the YSON round trip performed by TTimers::Write and TTimers::Load.
+    auto timer = MakeTimer("timer-1", /*triggerTimestamp*/ 50);
+    auto key = MakeKey(ui64(17), NYson::ConvertToYsonString(ui64(42)));
+    timer.Key = NYTree::ConvertTo<TKey>(NYson::ConvertToYsonString(key.Underlying()));
+    ASSERT_EQ(timer.Key.Underlying()[1].Type, EValueType::Uint64);
+    table->Write(nullptr, ComputationId, {timer});
+
+    auto store = CreateTimerStore(context, MakeDynamicContext());
+    WaitFor(store->Init()).ThrowOnError();
+    SetWatermark(store, /*timestamp*/ 100);
+    auto batch = store->GetNextBatch({TimerStreamId}, /*maxRows*/ 1, /*maxByteSize*/ 1_MB);
+    ASSERT_EQ(std::ssize(batch), 1);
+    EXPECT_EQ(batch.front()->Key, key);
 }
 
 TEST_F(TTimerStoreTest, RestoredTimerBecomesReadyOnlyAfterTrigger)

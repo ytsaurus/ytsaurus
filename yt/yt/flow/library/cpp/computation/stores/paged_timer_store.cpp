@@ -843,9 +843,7 @@ private:
     void ConvertRowForm(const TStreamId& streamId, const TFamilyState& family, TPageState* page, bool target)
     {
         YT_VERIFY(!page->Resident);
-        auto rows = WaitFor(Tables_->ReadPage(page->Meta, std::nullopt)).ValueOrThrow();
-        Metrics_.PageReads.Increment();
-        ++PageReads_;
+        auto rows = ReadPage(page->Meta, std::nullopt);
         // An empty once-shared page is the collector's: a flag written after its collection
         // would resurrect the metadata row. A page with a nonzero count is flipped even when
         // the read is empty, so that the partitions waiting for its row form are released.
@@ -1264,16 +1262,26 @@ private:
         }
     }
 
+    std::vector<TTimerPageRow> ReadPage(const TTimerPageMeta& meta, std::optional<TKeyRange> keyRange)
+    {
+        auto rows = WaitFor(Tables_->ReadPage(meta, keyRange).AsUnique())
+            .ValueOrThrow();
+        Metrics_.PageReads.Increment();
+        ++PageReads_;
+        for (auto& row : rows) {
+            RestoreTimerKey(&row.Timer, Context_->KeySchema);
+            row.RowKey.Key = row.Timer.Key;
+        }
+        return rows;
+    }
+
     void LoadPage(TFamilyState* family, TPageState* page)
     {
         std::optional<TKeyRange> keyRange;
         if (!page->IsOwned()) {
             keyRange = PartitionRange_;
         }
-        auto rows = WaitFor(Tables_->ReadPage(page->Meta, keyRange).AsUnique())
-            .ValueOrThrow();
-        Metrics_.PageReads.Increment();
-        ++PageReads_;
+        auto rows = ReadPage(page->Meta, keyRange);
         OverlayPendingRows(*page, &rows);
         for (const auto& row : rows) {
             family->Data.Insert(row.Timer);

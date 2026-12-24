@@ -313,7 +313,7 @@ public:
     {
         NConcurrency::TForbidContextSwitchGuard contextSwitchGuard;
         for (auto& timer : timers) {
-            timer.KeySchema = Context_->KeySchema;
+            RestoreTimerKey(&timer, Context_->KeySchema);
         }
         YT_TLOG_DEBUG("Timers loaded")
             .With("Count", timers.size());

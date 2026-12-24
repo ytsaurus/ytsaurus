@@ -12,7 +12,12 @@
 #include <yt/yt/flow/library/cpp/tables/timers.h>
 #include <yt/yt/flow/library/cpp/tables/transaction_manager.h>
 
+#include <yt/yt/client/table_client/helpers.h>
+#include <yt/yt/client/table_client/schema.h>
+
 #include <yt/yt/core/concurrency/scheduler_api.h>
+
+#include <algorithm>
 
 namespace NYT::NFlow {
 
@@ -36,6 +41,37 @@ NTables::ITimers::TFilter MakePartitionFilter(const TTimerStoreContext& context)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void RestoreTimerKey(TTimer* timer, const NTableClient::TTableSchemaPtr& keySchema)
+{
+    using namespace NTableClient;
+
+    timer->KeySchema = keySchema;
+    // A YSON list stores a scalar Any just like a typed scalar. Only the key
+    // schema tells us which values to wrap back into Any after deserialization.
+    auto needsWrapping = [&] (const TUnversionedValue& value) {
+        return IsPrimitiveType(value.Type) &&
+            value.Id < keySchema->Columns().size() &&
+            keySchema->Columns()[value.Id].GetWireType() == EValueType::Any;
+    };
+    const auto& key = timer->Key.Underlying();
+    if (!keySchema || !key || std::ranges::none_of(key, needsWrapping)) {
+        return;
+    }
+
+    TUnversionedOwningRowBuilder builder;
+    for (const auto& value : key) {
+        if (needsWrapping(value)) {
+            auto yson = UnversionedValueToYson(value);
+            builder.AddValue(MakeUnversionedAnyValue(yson.AsStringBuf(), value.Id, value.Flags));
+        } else {
+            builder.AddValue(value);
+        }
+    }
+    timer->Key = TKey(TKey::TUnderlying(builder.FinishRow()));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void ImportTimersIntoPages(const TTimerStoreContextPtr& context, const IPagedTimerStorePtr& pagedStore)
 {
     const auto& Logger = context->Logger;
@@ -55,7 +91,7 @@ void ImportTimersIntoPages(const TTimerStoreContextPtr& context, const IPagedTim
             if (!context->TimerSpecs.contains(timer.StreamId)) {
                 continue;
             }
-            timer.KeySchema = context->KeySchema;
+            RestoreTimerKey(&timer, context->KeySchema);
             timers.push_back(std::move(timer));
             keys.push_back(std::move(tableKey));
         }
