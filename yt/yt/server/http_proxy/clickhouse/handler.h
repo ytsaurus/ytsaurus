@@ -36,7 +36,7 @@ public:
 
     NScheduler::TOperationId GetOperationId(const std::string& alias) const;
 
-    TFuture<std::string> GetClusterSecret(NScheduler::TOperationId operationId);
+    TFuture<std::string> GetClusterSecret(const std::string& alias, NScheduler::TOperationId operationId);
 
 private:
     TBootstrap* const Bootstrap_;
@@ -55,7 +55,7 @@ private:
     NSecurityClient::TPermissionCachePtr PermissionCache_;
     //! Used for instance discovery.
     TDiscoveryCachePtr DiscoveryCache_;
-    TIntrusivePtr<TAsyncExpiringCache<NScheduler::TOperationId, std::string>> ClusterSecretCache_;
+    TIntrusivePtr<TAsyncExpiringCache<std::pair<std::string, NScheduler::TOperationId>, std::string>> ClusterSecretCache_;
 
     NProfiling::TCounter QueryCount_;
     NProfiling::TCounter ForceUpdateCount_;

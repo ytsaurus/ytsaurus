@@ -561,7 +561,7 @@ const (
 
 func (c *Controller) CheckState(ctx context.Context, oplet *strawberry.Oplet) (state strawberry.ControllerOpletState, err error) {
 	operationID, operationState := oplet.OperationInfo()
-	if err = c.reconcileClusterSecret(ctx, operationID, operationState); err != nil {
+	if err = c.reconcileClusterSecret(ctx, oplet.CypressNode(), operationID, operationState); err != nil {
 		return
 	}
 	state.NeedsRestart, err = c.needsRestart(ctx, oplet)

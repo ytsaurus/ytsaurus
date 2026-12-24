@@ -143,45 +143,6 @@ func (initializer *ClusterInitializer) setUpCHYTSQLObjectsUser(ctx context.Conte
 	)
 }
 
-func (initializer *ClusterInitializer) setUpClusterSecrets(ctx context.Context, robotUsername string) error {
-	if robotUsername == "" {
-		identity, err := initializer.ytc.WhoAmI(ctx, nil)
-		if err != nil {
-			return err
-		}
-		robotUsername = identity.Login
-	}
-	if robotUsername == CHYTHTTPProxyUser {
-		return fmt.Errorf("CHYT controller and HTTP proxy must use different service identities")
-	}
-	acl := []yt.ACE{
-		{Action: yt.ActionAllow, Subjects: []string{robotUsername, "superusers"}, Permissions: []yt.Permission{
-			yt.PermissionRead, yt.PermissionWrite, yt.PermissionRemove, yt.PermissionAdminister,
-		}},
-		{Action: yt.ActionAllow, Subjects: []string{CHYTHTTPProxyUser}, Permissions: []yt.Permission{yt.PermissionRead}},
-	}
-	_, err := initializer.ytc.CreateNode(ctx, clusterSecretsPath, yt.NodeMap, &yt.CreateNodeOptions{
-		IgnoreExisting: true,
-		Attributes:     map[string]any{"inherit_acl": false, "acl": acl},
-	})
-	if err != nil {
-		return err
-	}
-	// IgnoreExisting does not update attributes of an existing node.
-	if err := initializer.ytc.SetNode(ctx, clusterSecretsPath.Attr("inherit_acl"), false, nil); err != nil {
-		return err
-	}
-	if err := initializer.ytc.SetNode(ctx, clusterSecretsPath.Attr("acl"), acl, nil); err != nil {
-		return err
-	}
-	for _, name := range []string{"pending", "operations"} {
-		if _, err := initializer.ytc.CreateNode(ctx, clusterSecretsPath.Child(name), yt.NodeMap, &yt.CreateNodeOptions{IgnoreExisting: true}); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (initializer *ClusterInitializer) InitializeCluster(robotUsername string) error {
 	ctx := context.Background()
 	if err := initializer.createNodesIfNotExist(ctx); err != nil {
@@ -205,8 +166,8 @@ func (initializer *ClusterInitializer) InitializeCluster(robotUsername string) e
 	if err := initializer.createUserIfNotExists(ctx, CHYTHTTPProxyUser); err != nil {
 		return err
 	}
-	if err := initializer.setUpClusterSecrets(ctx, robotUsername); err != nil {
-		return err
+	if robotUsername == CHYTHTTPProxyUser {
+		return fmt.Errorf("CHYT controller and HTTP proxy must use different service identities")
 	}
 	return initializer.setUpRobotPermissions(ctx, robotUsername)
 }

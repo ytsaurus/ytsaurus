@@ -21,6 +21,15 @@ type clusterSecretClient struct {
 	yt.Client
 	nodes     map[ypath.YPath]any
 	operation *yt.OperationStatus
+	login     string
+}
+
+func (c *clusterSecretClient) WhoAmI(_ context.Context, _ *yt.WhoAmIOptions) (*yt.WhoAmIResult, error) {
+	login := c.login
+	if login == "" {
+		login = "controller"
+	}
+	return &yt.WhoAmIResult{Login: login}, nil
 }
 
 func (c *clusterSecretClient) CreateNode(_ context.Context, path ypath.YPath, _ yt.NodeType, opts *yt.CreateNodeOptions) (yt.NodeID, error) {
@@ -135,7 +144,7 @@ func TestClusterSecretSurvivesStartRetries(t *testing.T) {
 	operationID := yt.OperationID(guid.New())
 	oplet.SetSecret("CHYT_CLUSTER_SECRET", first)
 	require.NoError(t, controller.OnOperationStarted(ctx, oplet, operationID))
-	operationPath := clusterSecretsPath.Child("operations").Child(operationID.String())
+	operationPath := clusterSecretsPath(path).Child("operations").Child(operationID.String())
 	require.Equal(t, first, client.nodes[operationPath])
 
 	// Crash after publication but before Strawberry state is flushed: a retry
@@ -153,11 +162,12 @@ func TestClusterSecretSurvivesStartRetries(t *testing.T) {
 	oplet.SetSecret("CHYT_CLUSTER_SECRET", next)
 	require.NoError(t, controller.OnOperationStarted(ctx, oplet, nextID))
 	require.NotEqual(t, client.nodes[operationPath],
-		client.nodes[clusterSecretsPath.Child("operations").Child(nextID.String())])
+		client.nodes[clusterSecretsPath(path).Child("operations").Child(nextID.String())])
 }
 
 func TestLegacyOperationClusterSecret(t *testing.T) {
 	ctx := context.Background()
+	cliquePath := ypath.Path("//tmp/clique")
 	id := yt.OperationID(guid.New())
 	client := &clusterSecretClient{
 		nodes: map[ypath.YPath]any{},
@@ -166,21 +176,21 @@ func TestLegacyOperationClusterSecret(t *testing.T) {
 		}},
 	}
 	controller := &Controller{ytc: client}
-	require.NoError(t, controller.reconcileClusterSecret(ctx, id, yt.StateRunning))
-	path := clusterSecretsPath.Child("operations").Child(id.String())
+	require.NoError(t, controller.reconcileClusterSecret(ctx, cliquePath, id, yt.StateRunning))
+	path := clusterSecretsPath(cliquePath).Child("operations").Child(id.String())
 	secret := client.nodes[path]
 	require.Len(t, secret, 64)
-	require.NoError(t, controller.reconcileClusterSecret(ctx, id, yt.StateRunning))
+	require.NoError(t, controller.reconcileClusterSecret(ctx, cliquePath, id, yt.StateRunning))
 	require.Equal(t, secret, client.nodes[path])
 
 	// Legacy provisioning must not conceal a lost protected operation's key.
 	delete(client.nodes, path)
 	client.operation.RuntimeParameters.Annotations["chyt_cluster_secret_required"] = true
-	require.ErrorContains(t, controller.reconcileClusterSecret(ctx, id, yt.StateRunning), "credentials are missing")
+	require.ErrorContains(t, controller.reconcileClusterSecret(ctx, cliquePath, id, yt.StateRunning), "credentials are missing")
 	require.NotContains(t, client.nodes, path)
 
 	client.nodes[path] = secret
-	require.NoError(t, controller.reconcileClusterSecret(ctx, id, yt.StateCompleted))
+	require.NoError(t, controller.reconcileClusterSecret(ctx, cliquePath, id, yt.StateCompleted))
 	require.NotContains(t, client.nodes, path)
 }
 
@@ -189,20 +199,25 @@ func TestObsoleteClusterSecretsAreRemoved(t *testing.T) {
 	id := yt.OperationID(guid.New())
 	removedOwner := guid.New().String()
 	liveOwner := guid.New().String()
-	operationPath := clusterSecretsPath.Child("operations").Child(id.String())
-	orphanPath := clusterSecretsPath.Child("pending").Child(removedOwner + "-1")
-	livePath := clusterSecretsPath.Child("pending").Child(liveOwner + "-1")
+	root := ypath.Path("//tmp")
+	cliquePath := root.Child("clique")
+	path := clusterSecretsPath(cliquePath)
+	operationPath := path.Child("operations").Child(id.String())
+	orphanPath := path.Child("pending").Child(removedOwner + "-1")
+	livePath := path.Child("pending").Child(liveOwner + "-1")
 	client := &clusterSecretClient{
 		nodes: map[ypath.YPath]any{
-			clusterSecretsPath:          nil,
-			operationPath:               "operation-secret",
-			orphanPath:                  "orphan-secret",
-			livePath:                    "live-secret",
-			ypath.Path("#" + liveOwner): nil,
+			cliquePath:                        nil,
+			path:                              nil,
+			operationPath:                     "operation-secret",
+			orphanPath:                        "orphan-secret",
+			livePath:                          "live-secret",
+			ypath.Path("#" + liveOwner):       nil,
+			root.Child("without_credentials"): nil,
 		},
 		operation: &yt.OperationStatus{State: yt.StateCompleted},
 	}
-	controller := &Controller{ytc: client}
+	controller := &Controller{ytc: client, root: root}
 	require.NoError(t, controller.cleanupClusterSecrets(ctx))
 	require.NotContains(t, client.nodes, operationPath)
 	require.NotContains(t, client.nodes, orphanPath)
@@ -210,20 +225,45 @@ func TestObsoleteClusterSecretsAreRemoved(t *testing.T) {
 }
 
 func TestClusterSecretRegistryPermissions(t *testing.T) {
+	cliquePath := ypath.Path("//tmp/clique")
+	path := clusterSecretsPath(cliquePath)
 	client := &clusterSecretClient{nodes: map[ypath.YPath]any{
-		clusterSecretsPath:                     nil,
-		clusterSecretsPath.Attr("inherit_acl"): true,
-		clusterSecretsPath.Attr("acl"): []yt.ACE{
+		path:                     nil,
+		path.Attr("inherit_acl"): true,
+		path.Attr("acl"): []yt.ACE{
 			{Action: yt.ActionAllow, Subjects: []string{"users"}, Permissions: []yt.Permission{yt.PermissionRead}},
 		},
 	}}
-	initializer := &ClusterInitializer{ytc: client}
-	require.NoError(t, initializer.setUpClusterSecrets(context.Background(), "controller"))
-	require.Equal(t, false, client.nodes[clusterSecretsPath.Attr("inherit_acl")])
-	acl := client.nodes[clusterSecretsPath.Attr("acl")].([]yt.ACE)
+	controller := &Controller{ytc: client}
+	require.NoError(t, controller.ensureClusterSecrets(context.Background(), cliquePath))
+	require.Equal(t, false, client.nodes[path.Attr("inherit_acl")])
+	acl := client.nodes[path.Attr("acl")].([]yt.ACE)
 	require.Len(t, acl, 2)
 	require.Contains(t, acl[0].Subjects, "controller")
 	require.Equal(t, []string{CHYTHTTPProxyUser}, acl[1].Subjects)
 	require.Equal(t, []yt.Permission{yt.PermissionRead}, acl[1].Permissions)
-	require.ErrorContains(t, initializer.setUpClusterSecrets(context.Background(), CHYTHTTPProxyUser), "different service identities")
+	client.login = CHYTHTTPProxyUser
+	require.ErrorContains(t, controller.ensureClusterSecrets(context.Background(), cliquePath), "different service identities")
+}
+
+func TestClusterSecretsAreScopedToClique(t *testing.T) {
+	ctx := context.Background()
+	client := &clusterSecretClient{
+		nodes: map[ypath.YPath]any{},
+		operation: &yt.OperationStatus{RuntimeParameters: yt.OperationRuntimeParameters{
+			Annotations: map[string]any{},
+		}},
+	}
+	controller := &Controller{ytc: client}
+	id := yt.OperationID(guid.New())
+	first := ypath.Path("//tmp/first")
+	second := ypath.Path("//tmp/second")
+	require.NoError(t, controller.reconcileClusterSecret(ctx, first, id, yt.StateRunning))
+	require.NoError(t, controller.reconcileClusterSecret(ctx, second, id, yt.StateRunning))
+	firstPath := clusterSecretsPath(first).JoinChild("operations", id.String())
+	secondPath := clusterSecretsPath(second).JoinChild("operations", id.String())
+	require.NotEqual(t, client.nodes[firstPath], client.nodes[secondPath])
+	require.NoError(t, controller.reconcileClusterSecret(ctx, first, id, yt.StateCompleted))
+	require.NotContains(t, client.nodes, firstPath)
+	require.Contains(t, client.nodes, secondPath)
 }

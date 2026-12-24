@@ -83,28 +83,35 @@ DEFINE_ENUM(ERetryState,
     (Success)
 );
 
+using TClusterSecretKey = std::pair<std::string, TOperationId>;
+
 class TClusterSecretCache
-    : public TAsyncExpiringCache<TOperationId, std::string>
+    : public TAsyncExpiringCache<TClusterSecretKey, std::string>
 {
 public:
     TClusterSecretCache(
         TAsyncExpiringCacheConfigPtr config,
         IInvokerPtr invoker,
-        NApi::IClientPtr client)
+        NApi::IClientPtr client,
+        NYPath::TYPath strawberryPath)
         : TAsyncExpiringCache(
             std::move(config),
             std::move(invoker),
             ClickHouseUnstructuredLogger().WithTag("Cache", "ClusterSecret"),
             ClickHouseProxyProfiler().WithPrefix("/cluster_secret_cache"))
         , Client_(std::move(client))
+        , StrawberryPath_(std::move(strawberryPath))
     { }
 
 private:
     const NApi::IClientPtr Client_;
+    const NYPath::TYPath StrawberryPath_;
 
-    TFuture<std::string> DoGet(const TOperationId& operationId, bool /*isPeriodicUpdate*/) noexcept override
+    TFuture<std::string> DoGet(const TClusterSecretKey& key, bool /*isPeriodicUpdate*/) noexcept override
     {
-        return Client_->GetNode(Format("//sys/clickhouse/cluster_secrets/operations/%v", operationId))
+        const auto& [alias, operationId] = key;
+        return Client_->GetNode(Format("%v/%v/cluster_secrets/operations/%v",
+            StrawberryPath_, ToYPathLiteral(alias), operationId))
             .Apply(BIND([] (const TYsonString& value) {
                 // Do not attach parser errors: they can contain the secret.
                 std::string secret;
@@ -419,7 +426,7 @@ private:
                 }
             }
 
-            auto clusterSecret = WaitFor(Handler_->GetClusterSecret(OperationId_));
+            auto clusterSecret = WaitFor(Handler_->GetClusterSecret(*CliqueAlias_, OperationId_));
             if (!clusterSecret.IsOK()) {
                 ReplyWithError(EStatusCode::ServiceUnavailable,
                     TError("Failed to obtain clique credentials")
@@ -1358,12 +1365,13 @@ TClickHouseHandler::TClickHouseHandler(TBootstrap* bootstrap)
         std::move(secretCacheConfig),
         ControlInvoker_,
         Bootstrap_->GetRootClient()->GetConnection()->CreateClient(
-            NApi::TClientOptions::FromUser("chyt-http-proxy")));
+            NApi::TClientOptions::FromUser("chyt-http-proxy")),
+        Config_->ChytStrawberryPath);
 }
 
-TFuture<std::string> TClickHouseHandler::GetClusterSecret(TOperationId operationId)
+TFuture<std::string> TClickHouseHandler::GetClusterSecret(const std::string& alias, TOperationId operationId)
 {
-    return ClusterSecretCache_->Get(operationId);
+    return ClusterSecretCache_->Get({alias, operationId});
 }
 
 void TClickHouseHandler::Start()

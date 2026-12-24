@@ -14,6 +14,7 @@ import (
 	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yson"
 	"go.ytsaurus.tech/yt/go/yt"
+	"go.ytsaurus.tech/yt/go/yt/ythttp"
 )
 
 // Exercise the real Strawberry start/publication path without requiring a CHYT
@@ -67,7 +68,7 @@ func TestCHYTClusterSecretPublication(t *testing.T) {
 		if client.operationID != yt.NullOperationID {
 			_ = env.YT.AbortOperation(context.Background(), client.operationID, nil)
 			_ = env.YT.RemoveNode(context.Background(),
-				ypath.Path("//sys/clickhouse/cluster_secrets/operations").Child(client.operationID.String()),
+				root.JoinChild("cluster_secrets", "operations", client.operationID.String()),
 				&yt.RemoveNodeOptions{Force: true})
 		}
 	})
@@ -80,7 +81,7 @@ func TestCHYTClusterSecretPublication(t *testing.T) {
 	secret := client.spec["secure_vault"].(map[string]any)["CHYT_CLUSTER_SECRET"].(string)
 	require.Len(t, secret, 64)
 	require.NotEqual(t, "user-supplied", secret)
-	path := ypath.Path("//sys/clickhouse/cluster_secrets/operations").Child(client.operationID.String())
+	path := root.JoinChild("cluster_secrets", "operations", client.operationID.String())
 	var published string
 	require.NoError(t, env.YT.GetNode(env.Ctx, path, &published, nil))
 	require.Equal(t, secret, published)
@@ -90,6 +91,45 @@ func TestCHYTClusterSecretPublication(t *testing.T) {
 	write, err := env.YT.CheckPermission(env.Ctx, "chyt-http-proxy", yt.PermissionWrite, path, nil)
 	require.NoError(t, err)
 	require.Equal(t, yt.ActionDeny, write.Action)
+
+	// Broad rights on the clique must not expose or allow replacing service keys.
+	manager := "manager-" + alias
+	_, err = env.YT.CreateObject(env.Ctx, yt.NodeUser, &yt.CreateObjectOptions{
+		Attributes: map[string]any{"name": manager},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = env.YT.RemoveNode(context.Background(), ypath.Path("//sys/users").Child(manager), &yt.RemoveNodeOptions{Force: true})
+	})
+	require.NoError(t, env.YT.SetNode(env.Ctx, root.Attr("acl"), []yt.ACE{{
+		Action: yt.ActionAllow, Subjects: []string{manager},
+		Permissions: []yt.Permission{yt.PermissionRead, yt.PermissionWrite, yt.PermissionRemove, yt.PermissionAdminister},
+	}}, nil))
+	for _, permission := range []yt.Permission{yt.PermissionRead, yt.PermissionWrite, yt.PermissionRemove, yt.PermissionAdminister} {
+		result, err := env.YT.CheckPermission(env.Ctx, manager, permission, path, nil)
+		require.NoError(t, err)
+		require.Equal(t, yt.ActionDeny, result.Action, "permission %s", permission)
+	}
+	managerClient, err := ythttp.NewTestClient(t, &yt.Config{ImpersonationUser: manager})
+	require.NoError(t, err)
+	t.Cleanup(managerClient.Stop)
+	var forbidden string
+	require.Error(t, managerClient.GetNode(env.Ctx, path, &forbidden, nil))
+	require.Error(t, managerClient.SetNode(env.Ctx, path, "replacement", nil))
+	// Recursive reads of the public clique subtree must not disclose secrets.
+	var public yson.RawValue
+	require.NoError(t, managerClient.GetNode(env.Ctx, root, &public, nil))
+	require.NotContains(t, string(public), secret)
+	var userSecrets map[string]any
+	require.NoError(t, env.YT.GetNode(env.Ctx, root.Child("secrets"), &userSecrets, nil))
+	require.Equal(t, "user-supplied", userSecrets["CHYT_CLUSTER_SECRET"])
+
+	proxyClient, err := ythttp.NewTestClient(t, &yt.Config{ImpersonationUser: chyt.CHYTHTTPProxyUser})
+	require.NoError(t, err)
+	t.Cleanup(proxyClient.Stop)
+	require.NoError(t, proxyClient.GetNode(env.Ctx, path, &published, nil))
+	require.Equal(t, secret, published)
+	require.Error(t, proxyClient.SetNode(env.Ctx, path, "replacement", nil))
 
 	artifact, err := env.YT.ReadFile(env.Ctx, root.JoinChild("artifacts", "config.yson"), nil)
 	require.NoError(t, err)
@@ -103,6 +143,12 @@ func TestCHYTClusterSecretPublication(t *testing.T) {
 	_, err = controller.CheckState(env.Ctx, oplet)
 	require.ErrorContains(t, err, "credentials are missing")
 	exists, err := env.YT.NodeExists(env.Ctx, path, nil)
+	require.NoError(t, err)
+	require.False(t, exists)
+
+	// Removing a clique also removes its private credential subtree.
+	require.NoError(t, env.YT.RemoveNode(env.Ctx, root, &yt.RemoveNodeOptions{Recursive: true}))
+	exists, err = env.YT.NodeExists(env.Ctx, root.Child("cluster_secrets"), nil)
 	require.NoError(t, err)
 	require.False(t, exists)
 }

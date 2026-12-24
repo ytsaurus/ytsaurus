@@ -320,7 +320,9 @@ class Clique(object):
         self.spec = simplify_structure(spec_builder.build(client=self.yt_client))
         self.cluster_secret = self.spec["secure_vault"]["CHYT_CLUSTER_SECRET"]
         create_user("chyt-http-proxy", ignore_existing=True)
-        create("map_node", "//sys/clickhouse/cluster_secrets", ignore_existing=True, attributes={
+        self.cluster_secrets_root = f"//sys/strawberry/chyt/{self.alias}/cluster_secrets"
+        create("map_node", f"//sys/strawberry/chyt/{self.alias}", recursive=True, ignore_existing=True)
+        create("map_node", self.cluster_secrets_root, ignore_existing=True, attributes={
             "inherit_acl": False,
             "acl": [
                 make_ace("allow", "root", ["read", "write", "remove", "administer"]),
@@ -328,12 +330,12 @@ class Clique(object):
             ],
         })
         # Test cleanup recreates service users between cases; refresh their ACL identities.
-        yt_set("//sys/clickhouse/cluster_secrets/@inherit_acl", False)
-        yt_set("//sys/clickhouse/cluster_secrets/@acl", [
+        yt_set(self.cluster_secrets_root + "/@inherit_acl", False)
+        yt_set(self.cluster_secrets_root + "/@acl", [
             make_ace("allow", "root", ["read", "write", "remove", "administer"]),
             make_ace("allow", "chyt-http-proxy", "read"),
         ])
-        create("map_node", "//sys/clickhouse/cluster_secrets/operations", ignore_existing=True)
+        create("map_node", self.cluster_secrets_root + "/operations", ignore_existing=True)
 
         for key, value in Clique.tls_secrets.items():
             self.spec.setdefault("secure_vault", {})
@@ -488,7 +490,7 @@ class Clique(object):
 
     def __enter__(self):
         self.op = start_op("vanilla", spec=self.spec, track=False)
-        self.cluster_secret_path = "//sys/clickhouse/cluster_secrets/operations/" + self.op.id
+        self.cluster_secret_path = self.cluster_secrets_root + "/operations/" + self.op.id
         create("document", self.cluster_secret_path, attributes={"value": self.cluster_secret})
 
         self.log_root_alternative = os.path.realpath(

@@ -4,7 +4,7 @@ from helpers import get_scheduling_options
 
 from yt_commands import (get, write_table, authors, raises_yt_error, abort_job, update_op_parameters, print_debug,
                          create, sync_create_cells, create_user, create_group, add_member, ls,
-                         make_ace, set as yt_set)
+                         make_ace, remove, set as yt_set)
 
 from yt.common import wait, YtError
 
@@ -183,6 +183,25 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
                 clique.make_query_via_proxy("select 1")
             yt_set(clique.cluster_secret_path, clique.cluster_secret)
             wait(lambda: clique.make_query_via_proxy("select 1 as value") == [{"value": 1}], ignore_exceptions=True)
+
+    @authors("a-romanov")
+    def test_http_proxy_secret_operation_binding(self):
+        alias = "secret-operation-binding"
+        with Clique(1, alias=alias) as first:
+            assert first.make_query_via_proxy("select 1 as value") == [{"value": 1}]
+            old_id, old_secret = first.op.id, first.cluster_secret
+        with Clique(1, alias=alias) as second:
+            assert second.op.id != old_id
+            assert second.cluster_secret != old_secret
+            # A previous operation's record under the same alias must not suffice.
+            stale_path = second.cluster_secrets_root + "/operations/" + old_id
+            create("document", stale_path, attributes={"value": old_secret})
+            remove(second.cluster_secret_path)
+            with raises_yt_error("Failed to obtain clique credentials"):
+                second.make_query_via_proxy("select 1")
+            create("document", second.cluster_secret_path, attributes={"value": second.cluster_secret})
+            wait(lambda: second.make_query_via_proxy("select 1 as value") == [{"value": 1}], ignore_exceptions=True)
+            remove(stale_path)
 
     def _get_proxy_metric(self, metric_name):
         return profiler_factory().at_http_proxy(self.Env.get_http_proxy_address()).counter(metric_name)

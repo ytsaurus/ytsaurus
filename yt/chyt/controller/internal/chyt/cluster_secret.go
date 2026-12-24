@@ -15,7 +15,47 @@ import (
 	"go.ytsaurus.tech/yt/go/yterrors"
 )
 
-const clusterSecretsPath ypath.Path = "//sys/clickhouse/cluster_secrets"
+func clusterSecretsPath(cliquePath ypath.Path) ypath.Path {
+	return cliquePath.Child("cluster_secrets")
+}
+
+// The clique ACL is managed by its users. Credentials must never inherit it.
+func (c *Controller) ensureClusterSecrets(ctx context.Context, cliquePath ypath.Path) error {
+	identity, err := c.ytc.WhoAmI(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if identity.Login == CHYTHTTPProxyUser {
+		return fmt.Errorf("CHYT controller and HTTP proxy must use different service identities")
+	}
+	path := clusterSecretsPath(cliquePath)
+	acl := []yt.ACE{
+		{Action: yt.ActionAllow, Subjects: []string{identity.Login, "superusers"}, Permissions: []yt.Permission{
+			yt.PermissionRead, yt.PermissionWrite, yt.PermissionRemove, yt.PermissionAdminister,
+		}},
+		{Action: yt.ActionAllow, Subjects: []string{CHYTHTTPProxyUser}, Permissions: []yt.Permission{yt.PermissionRead}},
+	}
+	_, err = c.ytc.CreateNode(ctx, path, yt.NodeMap, &yt.CreateNodeOptions{
+		IgnoreExisting: true,
+		Attributes:     map[string]any{"inherit_acl": false, "acl": acl},
+	})
+	if err != nil {
+		return err
+	}
+	// IgnoreExisting does not update attributes of an existing node.
+	if err := c.ytc.SetNode(ctx, path.Attr("inherit_acl"), false, nil); err != nil {
+		return err
+	}
+	if err := c.ytc.SetNode(ctx, path.Attr("acl"), acl, nil); err != nil {
+		return err
+	}
+	for _, name := range []string{"pending", "operations"} {
+		if _, err := c.ytc.CreateNode(ctx, path.Child(name), yt.NodeMap, &yt.CreateNodeOptions{IgnoreExisting: true}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func newClusterSecret() (string, error) {
 	var secret [32]byte
@@ -50,10 +90,13 @@ func (c *Controller) pendingClusterSecretPath(ctx context.Context, oplet *strawb
 	if err := c.ytc.GetNode(ctx, oplet.CypressNode().Attr("id"), &nodeID, nil); err != nil {
 		return "", err
 	}
-	return clusterSecretsPath.Child("pending").Child(fmt.Sprintf("%s-%d", nodeID.String(), oplet.NextIncarnationIndex())), nil
+	return clusterSecretsPath(oplet.CypressNode()).Child("pending").Child(fmt.Sprintf("%s-%d", nodeID.String(), oplet.NextIncarnationIndex())), nil
 }
 
 func (c *Controller) prepareClusterSecret(ctx context.Context, oplet *strawberry.Oplet) (string, error) {
+	if err := c.ensureClusterSecrets(ctx, oplet.CypressNode()); err != nil {
+		return "", err
+	}
 	path, err := c.pendingClusterSecretPath(ctx, oplet)
 	if err != nil {
 		return "", err
@@ -81,7 +124,7 @@ func (c *Controller) OnOperationStarted(ctx context.Context, oplet *strawberry.O
 	if !ok || len(secret) < 32 {
 		return fmt.Errorf("missing prepared CHYT cluster credentials")
 	}
-	err := c.createClusterSecret(ctx, clusterSecretsPath.Child("operations").Child(operationID.String()), secret)
+	err := c.createClusterSecret(ctx, clusterSecretsPath(oplet.CypressNode()).Child("operations").Child(operationID.String()), secret)
 	if err != nil {
 		return err
 	}
@@ -94,16 +137,16 @@ func (c *Controller) OnOperationStarted(ctx context.Context, oplet *strawberry.O
 	}
 	previousID, _ := oplet.OperationInfo()
 	if previousID != yt.NullOperationID && previousID != operationID {
-		return c.ytc.RemoveNode(ctx, clusterSecretsPath.Child("operations").Child(previousID.String()), &yt.RemoveNodeOptions{Force: true})
+		return c.ytc.RemoveNode(ctx, clusterSecretsPath(oplet.CypressNode()).Child("operations").Child(previousID.String()), &yt.RemoveNodeOptions{Force: true})
 	}
 	return nil
 }
 
-func (c *Controller) reconcileClusterSecret(ctx context.Context, operationID yt.OperationID, state yt.OperationState) error {
+func (c *Controller) reconcileClusterSecret(ctx context.Context, cliquePath ypath.Path, operationID yt.OperationID, state yt.OperationState) error {
 	if operationID == yt.NullOperationID {
 		return nil
 	}
-	path := clusterSecretsPath.Child("operations").Child(operationID.String())
+	path := clusterSecretsPath(cliquePath).Child("operations").Child(operationID.String())
 	if state.IsFinished() {
 		return c.ytc.RemoveNode(ctx, path, &yt.RemoveNodeOptions{Force: true})
 	}
@@ -123,6 +166,9 @@ func (c *Controller) reconcileClusterSecret(ctx context.Context, operationID yt.
 		return yterrors.Err("CHYT operation credentials are missing", yterrors.Attr("operation_id", operationID))
 	}
 	// A legacy process does not validate HTTP keys and needs no environment change.
+	if err := c.ensureClusterSecrets(ctx, cliquePath); err != nil {
+		return err
+	}
 	secret, err := newClusterSecret()
 	if err != nil {
 		return err
@@ -131,14 +177,31 @@ func (c *Controller) reconcileClusterSecret(ctx context.Context, operationID yt.
 	return err
 }
 
-// cleanupClusterSecrets also handles operations whose Strawberry node was deleted.
+// Deleted clique nodes take their credentials with them. For surviving cliques,
+// remove completed operation records and abandoned launch attempts.
 func (c *Controller) cleanupClusterSecrets(ctx context.Context) error {
-	exists, err := c.ytc.NodeExists(ctx, clusterSecretsPath, nil)
+	var aliases []string
+	if err := c.ytc.ListNode(ctx, c.root, &aliases, nil); err != nil {
+		return err
+	}
+	for _, alias := range aliases {
+		err := c.cleanupCliqueClusterSecrets(ctx, c.root.Child(alias))
+		// A clique may be removed concurrently with this pass.
+		if err != nil && !yterrors.ContainsResolveError(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Controller) cleanupCliqueClusterSecrets(ctx context.Context, cliquePath ypath.Path) error {
+	path := clusterSecretsPath(cliquePath)
+	exists, err := c.ytc.NodeExists(ctx, path, nil)
 	if err != nil || !exists {
 		return err
 	}
 	var operations []string
-	if err := c.ytc.ListNode(ctx, clusterSecretsPath.Child("operations"), &operations, nil); err != nil {
+	if err := c.ytc.ListNode(ctx, path.Child("operations"), &operations, nil); err != nil {
 		return err
 	}
 	for _, name := range operations {
@@ -153,13 +216,13 @@ func (c *Controller) cleanupClusterSecrets(ctx context.Context) error {
 			return err
 		}
 		if missing || operation.State.IsFinished() {
-			if err := c.ytc.RemoveNode(ctx, clusterSecretsPath.Child("operations").Child(name), &yt.RemoveNodeOptions{Force: true}); err != nil {
+			if err := c.ytc.RemoveNode(ctx, path.Child("operations").Child(name), &yt.RemoveNodeOptions{Force: true}); err != nil {
 				return err
 			}
 		}
 	}
 	var pending []string
-	if err := c.ytc.ListNode(ctx, clusterSecretsPath.Child("pending"), &pending, nil); err != nil {
+	if err := c.ytc.ListNode(ctx, path.Child("pending"), &pending, nil); err != nil {
 		return err
 	}
 	for _, name := range pending {
@@ -172,7 +235,7 @@ func (c *Controller) cleanupClusterSecrets(ctx context.Context) error {
 			return err
 		}
 		if !exists {
-			if err := c.ytc.RemoveNode(ctx, clusterSecretsPath.Child("pending").Child(name), &yt.RemoveNodeOptions{Force: true}); err != nil {
+			if err := c.ytc.RemoveNode(ctx, path.Child("pending").Child(name), &yt.RemoveNodeOptions{Force: true}); err != nil {
 				return err
 			}
 		}
