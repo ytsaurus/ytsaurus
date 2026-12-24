@@ -549,6 +549,11 @@ TEST(TStaticTableSourceTest, ReadLimitFollowsRoundedPlannedDuration)
 
 TEST(TStaticTableSourceTest, ReadLimitsMustBePositive)
 {
+    EXPECT_THROW_WITH_SUBSTRING(
+        ConvertTo<TDynamicTableSourceParametersPtr>(TYsonStringBuf("{max_partition_count=0}")),
+        "max_partition_count");
+    EXPECT_NO_THROW(ConvertTo<TDynamicTableSourceParametersPtr>(TYsonStringBuf("{max_partition_count=1}")));
+
     for (const auto* name : {"max_rows_per_second", "max_bytes_per_second"}) {
         for (double limit : {0.0, -1.0}) {
             // clang-format off
