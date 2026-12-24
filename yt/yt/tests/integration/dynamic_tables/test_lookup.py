@@ -2348,6 +2348,7 @@ class TestLookupCache(TestSortedDynamicTablesBase):
     @pytest.mark.timeout(200)
     @pytest.mark.parametrize("hunks", [False, True])
     def test_lookup_cache_stress(self, hunks):
+        set("//sys/@config/chunk_manager/chunk_prolongator/enable", True)
         self._setup_cell(1)
 
         def _make_value(i):
@@ -2363,6 +2364,7 @@ class TestLookupCache(TestSortedDynamicTablesBase):
                 {"name": "c", "type": "int64"},
                 {"name": "s", "type": "string", "max_inline_hunk_size": 12 if hunks else None},
                 {"name": "t", "type": "string", "max_inline_hunk_size": 12 if hunks else None}],
+            mount_config={"enable_chunk_prolongation": True},
             lookup_cache_rows_per_tablet=100,
             tablet_cell_bundle=self.TABLET_CELL_BUNDLE,
         )
@@ -2426,6 +2428,7 @@ class TestLookupCache(TestSortedDynamicTablesBase):
                 {"name": "s", "type": "string", "max_inline_hunk_size": 12 if hunks else None},
                 {"name": "t", "type": "string", "max_inline_hunk_size": 12 if hunks else None},
                 {"name": "md5", "type": "string"}],
+            mount_config={"enable_chunk_prolongation": True},
             lookup_cache_rows_per_tablet=100,
             tablet_cell_bundle=self.TABLET_CELL_BUNDLE,
         )
