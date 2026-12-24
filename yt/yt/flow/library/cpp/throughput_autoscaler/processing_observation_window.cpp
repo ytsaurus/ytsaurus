@@ -59,7 +59,7 @@ EProcessingObservationAddResult TProcessingObservationWindow::Add(
 {
     const auto& observation = status.processing_observation();
     if (!Matches(NYT::FromProto<TJobId>(status.job_id())) ||
-        status.is_finished() || status.error().code() != 0 || !status.retryable_errors().empty() ||
+        status.is_finished() || status.error().code() != 0 ||
         !status.has_inited_time() || status.update_time() > now.MicroSeconds() ||
         observation.sequence() <= 0 || observation.captured_at() > status.update_time())
     {
