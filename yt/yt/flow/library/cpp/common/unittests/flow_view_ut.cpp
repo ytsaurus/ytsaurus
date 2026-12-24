@@ -1026,27 +1026,62 @@ TFlowViewPtr CreateSyncedFlowView()
     return New<TFlowView>();
 }
 
+TExecutionSpecPtr RunExecutionSpecHeartbeat(const TExecutionSpecPtr& controller, TExecutionSpecPtr* worker)
+{
+    auto versions = ConvertTo<TExecutionSpecVersionsPtr>(ConvertToYsonString(BuildExecutionSpecVersions(*worker)));
+    auto [update, rows] = PrepareExecutionSpecUpdate(controller, versions);
+    auto decodedUpdate = ConvertTo<TExecutionSpecPtr>(ConvertToYsonString(update));
+    *worker = ApplyExecutionSpecUpdate(*worker, decodedUpdate, rows);
+    return decodedUpdate;
+}
+
 TEST(TFlowCoreTargetTest, FollowsExecutionSpecUpdates)
 {
     auto controllerSpec = New<TExecutionSpec>();
     auto workerSpec = New<TExecutionSpec>();
-    auto synchronize = [&] {
-        auto versions = ConvertTo<TExecutionSpecVersionsPtr>(ConvertToYsonString(BuildExecutionSpecVersions(workerSpec)));
-        auto [update, rows] = PrepareExecutionSpecUpdate(controllerSpec, versions);
-        update = ConvertTo<TExecutionSpecPtr>(ConvertToYsonString(update));
-        workerSpec = ApplyExecutionSpecUpdate(workerSpec, update, rows);
-    };
 
     for (const auto& target : {"first-core-target", "second-core-target", ""}) {
         controllerSpec->FlowCoreTarget->TrySetValue(TFlowCoreTarget(target), TestVersionProvider());
-        synchronize();
+        RunExecutionSpecHeartbeat(controllerSpec, &workerSpec);
         EXPECT_EQ(workerSpec->FlowCoreTarget->GetValue(), controllerSpec->FlowCoreTarget->GetValue());
         EXPECT_EQ(workerSpec->FlowCoreTarget->GetVersion(), controllerSpec->FlowCoreTarget->GetVersion());
 
-        synchronize();
+        RunExecutionSpecHeartbeat(controllerSpec, &workerSpec);
         EXPECT_EQ(workerSpec->FlowCoreTarget->GetValue(), controllerSpec->FlowCoreTarget->GetValue());
         EXPECT_EQ(workerSpec->FlowCoreTarget->GetVersion(), controllerSpec->FlowCoreTarget->GetVersion());
     }
+}
+
+TEST(TExecutionSpecEpochTest, DynamicSpecUpdateAdvancesEpochPastNewerPipelineState)
+{
+    auto controller = ConvertTo<TExecutionSpecPtr>(TYsonStringBuf(R"({
+        pipeline_state={version=102};
+        dynamic_pipeline_spec={version=100};
+    })"));
+    auto worker = New<TExecutionSpec>();
+    auto heartbeat = [&] {
+        auto update = RunExecutionSpecHeartbeat(controller, &worker);
+        EXPECT_EQ(worker->DynamicPipelineSpec->GetVersion(), controller->DynamicPipelineSpec->GetVersion());
+        EXPECT_EQ(worker->PipelineState->GetVersion(), TVersion(102));
+        EXPECT_EQ(worker->GetEpoch(), controller->GetEpoch());
+        EXPECT_EQ(BuildExecutionSpecVersions(worker)->GetEpoch(), controller->GetEpoch());
+        return update->ExecutionConfigVersion;
+    };
+
+    EXPECT_EQ(heartbeat(), TVersion(0));
+    EXPECT_EQ(worker->GetEpoch(), 102);
+
+    controller->DynamicPipelineSpec = ConvertTo<TVersionedDynamicPipelineSpecPtr>(TYsonStringBuf("{version=101}"));
+    controller->ExecutionConfigVersion = TVersion(103);
+    EXPECT_EQ(heartbeat(), TVersion(103));
+    EXPECT_EQ(heartbeat(), TVersion(0));
+    EXPECT_EQ(worker->GetEpoch(), 103);
+
+    worker = New<TExecutionSpec>();
+    EXPECT_EQ(heartbeat(), TVersion(103));
+    auto versions = BuildExecutionSpecVersions(worker);
+    versions->LayoutVersion = TVersion(1);
+    EXPECT_EQ(versions->GetEpoch(), 104);
 }
 
 TEST(TExecutionSpecEpochTest, InputProgressFollowsHeartbeatsWithoutChangingEpoch)
@@ -1054,12 +1089,10 @@ TEST(TExecutionSpecEpochTest, InputProgressFollowsHeartbeatsWithoutChangingEpoch
     const TStreamId streamId("input");
     auto controller = New<TExecutionSpec>();
     auto worker = New<TExecutionSpec>();
+    controller->ExecutionConfigVersion = TVersion(123);
     const auto epoch = controller->GetEpoch();
     auto heartbeat = [&] {
-        auto versions = ConvertTo<TExecutionSpecVersionsPtr>(ConvertToYsonString(BuildExecutionSpecVersions(worker)));
-        auto [update, rows] = PrepareExecutionSpecUpdate(controller, versions);
-        update = ConvertTo<TExecutionSpecPtr>(ConvertToYsonString(update));
-        worker = ApplyExecutionSpecUpdate(worker, update, rows);
+        auto update = RunExecutionSpecHeartbeat(controller, &worker);
         EXPECT_EQ(controller->GetEpoch(), epoch);
         EXPECT_EQ(worker->GetEpoch(), epoch);
         EXPECT_EQ(BuildExecutionSpecVersions(worker)->GetEpoch(), epoch);

@@ -968,36 +968,51 @@ TSystemTimestamp TWatermarkState::GetAlignmentSystemWatermark(const TWatermarkAl
 
 namespace {
 
-i64 ComputeExecutionSpecEpoch(
-    i64 pipelineStateVersion,
-    i64 pipelineSpecVersion,
-    i64 extendedPipelineSpecVersion,
-    i64 dynamicPipelineSpecVersion,
-    i64 layoutVersion)
+TVersion ResolveExecutionConfigVersion(
+    TVersion executionConfigVersion,
+    TVersion pipelineStateVersion,
+    TVersion pipelineSpecVersion,
+    TVersion extendedPipelineSpecVersion,
+    TVersion dynamicPipelineSpecVersion)
 {
-    const auto clockVersion = std::max({
+    if (executionConfigVersion != TVersion(0)) {
+        return executionConfigVersion;
+    }
+
+    // Preserve the epoch of snapshots written before execution config versioning.
+    return std::max({
         pipelineStateVersion,
         pipelineSpecVersion,
         extendedPipelineSpecVersion,
         dynamicPipelineSpecVersion,
     });
-    YT_VERIFY(layoutVersion >= 0);
-    YT_VERIFY(clockVersion <= std::numeric_limits<i64>::max() - layoutVersion);
-    return clockVersion + layoutVersion;
+}
+
+i64 ComputeExecutionSpecEpoch(TVersion executionConfigVersion, TVersion layoutVersion)
+{
+    YT_VERIFY(layoutVersion >= TVersion(0));
+    YT_VERIFY(executionConfigVersion.Underlying() <= std::numeric_limits<i64>::max() - layoutVersion.Underlying());
+
+    return executionConfigVersion.Underlying() + layoutVersion.Underlying();
 }
 
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TVersion TExecutionSpec::GetEffectiveExecutionConfigVersion() const
+{
+    return ResolveExecutionConfigVersion(
+        ExecutionConfigVersion,
+        PipelineState->GetVersion(),
+        PipelineSpec->GetVersion(),
+        ExtendedPipelineSpec->GetVersion(),
+        DynamicPipelineSpec->GetVersion());
+}
+
 i64 TExecutionSpec::GetEpoch() const
 {
-    return ComputeExecutionSpecEpoch(
-        PipelineState->GetVersion().Underlying(),
-        PipelineSpec->GetVersion().Underlying(),
-        ExtendedPipelineSpec->GetVersion().Underlying(),
-        DynamicPipelineSpec->GetVersion().Underlying(),
-        Layout->GetVersion().Underlying());
+    return ComputeExecutionSpecEpoch(GetEffectiveExecutionConfigVersion(), Layout->GetVersion());
 }
 
 void TExecutionSpec::AttachToControl(TPersistedStateControlPtr<std::string> control)
@@ -1042,6 +1057,9 @@ void TExecutionSpec::CommitMutation(TPersistedStateCommitContext* context)
 
 void TExecutionSpec::Register(TRegistrar registrar)
 {
+    registrar.Parameter("execution_config_version", &TThis::ExecutionConfigVersion)
+        .Default();
+
     registrar.Parameter("pipeline_state", &TThis::PipelineState)
         .DefaultNew();
 
@@ -1111,16 +1129,20 @@ bool CheckFlowCoreTarget(const TFlowViewPtr& flowView, const std::string& actual
 
 i64 TExecutionSpecVersions::GetEpoch() const
 {
-    return ComputeExecutionSpecEpoch(
-        PipelineStateVersion.Underlying(),
-        PipelineSpecVersion.Underlying(),
-        ExtendedPipelineSpecVersion.Underlying(),
-        DynamicPipelineSpecVersion.Underlying(),
-        LayoutVersion.Underlying());
+    auto configVersion = ResolveExecutionConfigVersion(
+        ExecutionConfigVersion,
+        PipelineStateVersion,
+        PipelineSpecVersion,
+        ExtendedPipelineSpecVersion,
+        DynamicPipelineSpecVersion);
+    return ComputeExecutionSpecEpoch(configVersion, LayoutVersion);
 }
 
 void TExecutionSpecVersions::Register(TRegistrar registrar)
 {
+    registrar.Parameter("execution_config_version", &TThis::ExecutionConfigVersion)
+        .Default();
+
     registrar.Parameter("pipeline_state_version", &TThis::PipelineStateVersion)
         .Default();
 
@@ -1158,6 +1180,7 @@ void TExecutionSpecVersions::Register(TRegistrar registrar)
 TExecutionSpecVersionsPtr BuildExecutionSpecVersions(const TExecutionSpecPtr& executionSpec)
 {
     auto versions = New<TExecutionSpecVersions>();
+    versions->ExecutionConfigVersion = executionSpec->ExecutionConfigVersion;
     versions->PipelineStateVersion = executionSpec->PipelineState->GetVersion();
     versions->PipelineSpecVersion = executionSpec->PipelineSpec->GetVersion();
     versions->ExtendedPipelineSpecVersion = executionSpec->ExtendedPipelineSpec->GetVersion();
@@ -1175,6 +1198,10 @@ TExecutionSpecVersionsPtr BuildExecutionSpecVersions(const TExecutionSpecPtr& ex
 std::pair<TExecutionSpecPtr, std::vector<TPersistedStateStorageRow<std::string>>> PrepareExecutionSpecUpdate(const TExecutionSpecPtr& current, const TExecutionSpecVersionsPtr& versions)
 {
     auto update = New<TExecutionSpec>();
+
+    if (versions->ExecutionConfigVersion != current->ExecutionConfigVersion) {
+        update->ExecutionConfigVersion = current->ExecutionConfigVersion;
+    }
 
 #define FLOW_VIEW_PREPARE_UPDATE(Field)                             \
     if (versions->Field##Version != current->Field->GetVersion()) { \
@@ -1205,6 +1232,10 @@ std::pair<TExecutionSpecPtr, std::vector<TPersistedStateStorageRow<std::string>>
 TExecutionSpecPtr ApplyExecutionSpecUpdate(const TExecutionSpecPtr& current, const TExecutionSpecPtr& update, const std::vector<TPersistedStateStorageRow<std::string>>& stateUpdate)
 {
     auto newExecutionSpec = New<TExecutionSpec>();
+
+    newExecutionSpec->ExecutionConfigVersion = update->ExecutionConfigVersion != TVersion(0)
+        ? update->ExecutionConfigVersion
+        : current->ExecutionConfigVersion;
 
 #define FLOW_VIEW_APPLY_UPDATE(Field)                 \
     if (update->Field->GetVersion() != TVersion(0)) { \

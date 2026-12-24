@@ -620,6 +620,8 @@ DEFINE_REFCOUNTED_TYPE(TVersionedResourceTargetRevisions);
 struct TExecutionSpec
     : public NYTree::TYsonStruct
 {
+    TVersion ExecutionConfigVersion;
+
     TVersionedPipelineStatePtr PipelineState;
 
     TVersionedPipelineSpecPtr PipelineSpec; // It is not ground of truth, it is just replica.
@@ -632,8 +634,6 @@ struct TExecutionSpec
     //! Flow core binary target explicitly set by user.
     TVersionedFlowCoreTargetPtr FlowCoreTarget;
 
-    i64 GetEpoch() const;
-
     TVersionedStreamSpecStorageStatePtr StreamSpecStorageState;
 
     TVersionedStreamsTraversePtr InputStreamsTraverse;
@@ -642,6 +642,9 @@ struct TExecutionSpec
 
     //! Target revisions published by the resource controllers, delivered to every worker.
     TVersionedResourceTargetRevisionsPtr ResourceTargetRevisions;
+
+    TVersion GetEffectiveExecutionConfigVersion() const;
+    i64 GetEpoch() const;
 
     void AttachToControl(TPersistedStateControlPtr<std::string> control);
     void SetAsSlave();
@@ -667,7 +670,7 @@ bool CheckFlowCoreTarget(const TFlowViewPtr& flowView, const std::string& actual
 struct TExecutionSpecVersions
     : public NYTree::TYsonStruct
 {
-    i64 GetEpoch() const;
+    TVersion ExecutionConfigVersion;
 
     TVersion PipelineStateVersion;
 
@@ -684,6 +687,8 @@ struct TExecutionSpecVersions
     TVersion InputStreamsProgressVersion;
     TVersion WatermarkStateVersion;
     TVersion ResourceTargetRevisionsVersion;
+
+    i64 GetEpoch() const;
 
     REGISTER_YSON_STRUCT(TExecutionSpecVersions);
 
