@@ -61,14 +61,33 @@ void TCellConfig::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TJobConfig::Register(TRegistrar registrar)
+{
+    registrar.UnrecognizedStrategy(NYTree::EUnrecognizedStrategy::Throw);
+    registrar.Parameter("job_count", &TThis::JobCount)
+        .Default(10)
+        .GreaterThan(0);
+    registrar.Parameter("cpu_limit", &TThis::CpuLimit)
+        .Default(1.0)
+        .GreaterThan(0);
+    registrar.Parameter("time_limit", &TThis::TimeLimit)
+        .Default(TDuration::Minutes(90));
+    registrar.Parameter("memory_limit", &TThis::MemoryLimit)
+        .Default(3_GB)
+        .GreaterThan(0);
+    registrar.Parameter("disk_request", &TThis::DiskRequest)
+        .Default();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TMulticellMapReduceSequoiaReconstructorConfig::Register(TRegistrar registrar)
 {
+    registrar.UnrecognizedStrategy(NYTree::EUnrecognizedStrategy::Throw);
     registrar.Parameter("cluster_name", &TThis::ClusterName);
-
-    registrar.Parameter("rpc_connection_config", &TThis::RpcConnectionConfig)
-        .Default();
-
     registrar.Parameter("pool", &TThis::Pool)
+        .Default();
+    registrar.Parameter("job_binary_ypath", &TThis::JobBinaryYPath)
         .Default();
 
     registrar.Parameter("cells", &TThis::Cells)
@@ -81,15 +100,8 @@ void TMulticellMapReduceSequoiaReconstructorConfig::Register(TRegistrar registra
     registrar.Parameter("require_unique_keys", &TThis::RequireUniqueKeys)
         .Default(true);
 
-    registrar.Parameter("mapper_job_count", &TThis::MapperJobCount)
-        .Default(10)
-        .GreaterThan(0);
-    registrar.Parameter("mapper_cpu_limit", &TThis::MapperCpuLimit)
-        .Default(1.0);
-    registrar.Parameter("mapper_time_limit", &TThis::MapperTimeLimit)
-        .Default(TDuration::Minutes(90));
-    registrar.Parameter("mapper_memory_limit_gb", &TThis::MapperMemoryLimitGb)
-        .Default(3.0);
+    registrar.Parameter("mapper", &TThis::Mapper)
+        .DefaultNew();
     registrar.Parameter("max_failed_job_count", &TThis::MaxFailedJobCount)
         .Default(1);
 }

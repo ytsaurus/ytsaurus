@@ -92,6 +92,9 @@ struct TDynamicCypressManagerConfig
     // COMPAT(koloshmet)
     bool EnablePreserveAclDuringMove;
 
+    // COMPAT(danilalexeev)
+    bool EnableAclResetOnCopyToSequoia;
+
     i64 MaxAttributeFilterSizeToLog;
 
     // COMPAT(h0pless)
