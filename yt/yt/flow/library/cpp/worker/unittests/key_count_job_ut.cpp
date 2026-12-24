@@ -13,6 +13,7 @@
 
 #include <yt/yt/flow/library/cpp/common/computation.h>
 #include <yt/yt/flow/library/cpp/common/computation_statistics.h>
+#include <yt/yt/flow/library/cpp/common/job_status.h>
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/message.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
@@ -41,6 +42,8 @@
 #include <library/cpp/yt/system/thread_id.h>
 #include <library/cpp/yt/system/thread_name.h>
 
+#include <google/protobuf/arena.h>
+
 #include <util/system/event.h>
 
 #include <atomic>
@@ -64,9 +67,12 @@ struct TComputationDestructionProbe
 struct TKeySnapshotProbe
 {
     TPromise<void> Started = NewPromise<void>();
+    TPromise<IComputationRunContextPtr> RunContext = NewPromise<IComputationRunContextPtr>();
     TPromise<void> Finish = NewPromise<void>();
     std::atomic<bool> Constructed = false;
     bool Enable = true;
+    IComputation::TParametersPtr Parameters;
+    TNodeTraverseDataPtr NodeTraverse;
     TIntrusivePtr<TComputationDestructionProbe> Destruction;
 };
 
@@ -95,7 +101,7 @@ public:
 
     TParametersPtr GetParametersBase() const override
     {
-        return nullptr;
+        return Probe_->Parameters;
     }
 
     TDynamicParametersPtr GetDynamicParametersBase() const override
@@ -128,6 +134,7 @@ public:
     TComputationStatusPtr GetStatus() override
     {
         auto status = New<TComputationStatus>();
+        status->NodeTraverse = Probe_->NodeTraverse;
         if (Probe_->Enable) {
             status->ObservedKeys = Keys_;
         }
@@ -192,8 +199,12 @@ class TRunningKeySnapshotComputation
 public:
     using TTerminalKeySnapshotComputation::TTerminalKeySnapshotComputation;
 
-    void Run(const IComputationRunContextPtr&) override
+    void SetInputProgress(THashMap<TStreamId, TStreamProgressPtr>) override
+    { }
+
+    void Run(const IComputationRunContextPtr& context) override
     {
+        Probe_->RunContext.Set(context);
         Probe_->Started.Set();
         WaitFor(Probe_->Finish.ToFuture()).ThrowOnError();
     }
@@ -304,7 +315,9 @@ protected:
         std::string className,
         bool enable = true,
         IResourceManagerPtr resourceManager = nullptr,
-        bool input = false)
+        bool input = false,
+        TDuration batchDuration = TDuration::Zero(),
+        TJobInputProgress inputProgress = New<TToPartitionTraverseData>())
     {
         auto jobContext = New<TJobContext>();
         jobContext->ThrottlerFactory = NDistributedThrottler::CreateWorkerThrottlerFactory(
@@ -336,7 +349,7 @@ protected:
             const TStreamId streamId("input");
             spec->ComputationSpec->InputStreamIds.insert(streamId);
             spec->ComputationSpec->HeavyHitters.Window = TDuration::MilliSeconds(10);
-            Dynamic_->DynamicComputationSpec->BatchDuration = TDuration::Zero();
+            Dynamic_->DynamicComputationSpec->BatchDuration = batchDuration;
             streamLimits.Input.emplace(streamId, New<TStreamLimitUsageState>());
         }
         Probe_.Enable = enable;
@@ -347,7 +360,17 @@ protected:
         spec->Job = New<TJob>();
         spec->Job->JobId = TJobId(TGuid::Create());
         spec->Job->PartitionId = spec->Partition->PartitionId;
-        Job_ = CreateJob(jobContext, std::move(streamLimits), 1, spec, Dynamic_, New<TToPartitionTraverseData>(), New<TWatermarkState>());
+        if (std::holds_alternative<TInputProgress>(inputProgress)) {
+            spec->ProgressMode = EProgressMode::InflightWindows;
+        }
+        Job_ = CreateJob(
+            jobContext,
+            std::move(streamLimits),
+            /*specGeneration*/ 1,
+            spec,
+            Dynamic_,
+            std::move(inputProgress),
+            New<TWatermarkState>());
     }
 
     void Start(std::string className, bool enable = true, bool input = false)
@@ -366,16 +389,64 @@ protected:
             .ThrowOnError();
     }
 
-    TJobStatusPtr WaitForFinished()
+    TWorkerJobStatusPtr WaitForFinished()
     {
         for (int iteration = 0; iteration < 100; ++iteration) {
             auto status = WaitFor(Job_->GetStatus()).ValueOrThrow();
-            if (status->IsFinished) {
+            if (status->is_finished()) {
                 return status;
             }
             WaitForDuration(TDuration::MilliSeconds(10));
         }
         return WaitFor(Job_->GetStatus()).ValueOrThrow();
+    }
+
+    void CheckInputPivots(bool keyCountPartitioning, ssize_t expectedPivotCount)
+    {
+        const TStreamId streamId("input");
+        const auto windowSize = TPivotFinderSpec{}.WindowSize;
+        Dynamic_->DynamicComputationSpec->MaxRowsPerBatch = NYTree::TSize(windowSize);
+        auto parameters = New<TCombinedYsonStruct<IComputation::TParameters, TPartitioningSpec>>();
+        parameters->KeyCountPartitioning->Enable = keyCountPartitioning;
+        Probe_.Parameters = parameters;
+        Probe_.NodeTraverse = New<TNodeTraverseData>();
+        Create(TypeName<TRunningKeySnapshotComputation>(), /*enable*/ false, /*resourceManager*/ nullptr, /*input*/ true);
+        Spec_->ComputationSpec->ExperimentalEnableNonUintKey = true;
+        WaitFor(Job_->Start())
+            .ThrowOnError();
+        auto context = WaitFor(Probe_.RunContext.ToFuture().WithTimeout(TDuration::Seconds(5)))
+            .ValueOrThrow();
+        Job_->UpdateMessageTransferingInfo(New<TMessageTransferingInfo>());
+
+        auto schema = New<NTableClient::TTableSchema>();
+        IInputBuffer::TMessageBatches batches;
+        auto& messages = batches.emplace_back();
+        messages.reserve(windowSize);
+
+        for (ssize_t index = 0; index < windowSize; ++index) {
+            TMessageBuilder builder(streamId, schema);
+            builder.SetMessageId(TMessageId(Format("msg-%v", index)));
+            builder.SetSystemTimestamp(TSystemTimestamp(100));
+            builder.SetAlignmentTimestamp(TSystemTimestamp(100));
+            builder.SetEventTimestamp(TSystemTimestamp(100));
+            messages.push_back(New<TInputMessage>(builder.Finish(), MakeKey(Format("key-%v", index))));
+        }
+
+        // Fetch the whole window in one batch so the first published stream metrics cover all keys.
+        WaitFor(Job_->GetInputBuffer()->PushMessages(TGuid::Create(), /*offer*/ {}, std::move(batches), /*onProcessed*/ {}))
+            .ThrowOnError();
+        auto batch = WaitFor(context->GetNextBatch({streamId}).WithTimeout(TDuration::Seconds(5)))
+            .ValueOrThrow();
+        ASSERT_EQ(std::ssize(batch), windowSize);
+
+        TWorkerJobStatusPtr status;
+        WaitForPredicate([&] {
+            status = WaitFor(Job_->GetStatus())
+                .ValueOrThrow();
+            return status->input_metrics().streams().contains(std::string(streamId.Underlying()));
+        },
+            "Input metrics were not published");
+        EXPECT_EQ(status->input_metrics().global().pivots_size(), expectedPivotCount);
     }
 
     void CheckStopBeforeExecutorStarts()
@@ -393,8 +464,8 @@ protected:
                 .Run())
             .ThrowOnError();
         auto status = WaitForFinished();
-        EXPECT_TRUE(status->IsFinished);
-        EXPECT_TRUE(status->Error.FindMatching(TErrorCode(12345)));
+        EXPECT_TRUE(status->is_finished());
+        EXPECT_TRUE(NYT::FromProto<TError>(status->error()).FindMatching(TErrorCode(12345)));
         EXPECT_FALSE(Probe_.Constructed.load());
         auto reconfigureError = WaitFor(reconfigured.ToFuture().WithTimeout(TDuration::Seconds(1)));
         EXPECT_TRUE(reconfigureError.FindMatching(TErrorCode(12345)));
@@ -404,16 +475,23 @@ protected:
     {
         Start(std::move(className));
         auto before = WaitForFinished();
-        ASSERT_TRUE(before->IsFinished);
-        EXPECT_EQ(before->Error.GetCode(), errorCode);
-        ASSERT_TRUE(before->ObservedKeys);
+        ASSERT_TRUE(before->is_finished());
+        EXPECT_EQ(NYT::FromProto<TError>(before->error()).GetCode(), errorCode);
+        ASSERT_TRUE(before->has_observed_keys());
         Job_->Stop();
         for (int iteration = 0; iteration < 3; ++iteration) {
             auto after = WaitFor(Job_->GetStatus()).ValueOrThrow();
-            ASSERT_TRUE(after->ObservedKeys);
-            EXPECT_EQ(after->ObservedKeys->size(), 1200u);
-            EXPECT_EQ(after->ObservedKeys, before->ObservedKeys);
+            ASSERT_TRUE(after->has_observed_keys());
+            EXPECT_EQ(after->observed_keys().entries().size(), 1200u);
+            EXPECT_EQ(GetKeys(after), GetKeys(before));
         }
+    }
+
+    static THashMap<TKey, TInstant> GetKeys(const TWorkerJobStatusPtr& status)
+    {
+        THashMap<TKey, TInstant> keys;
+        FromProto(&keys, status->observed_keys());
+        return keys;
     }
 };
 
@@ -444,7 +522,7 @@ TEST_F(TKeyCountJobTest, DiscardingLastJobReferenceDestroysComputationOnFinalize
             .ThrowOnError();
         auto status = WaitFor(Job_->GetStatus().WithTimeout(timeout))
             .ValueOrThrow();
-        ASSERT_TRUE(status->IsFinished);
+        ASSERT_TRUE(status->is_finished());
         // Flush the Control callback that held a job reference while reading the status.
         WaitFor(BIND([] {
         })
@@ -505,7 +583,7 @@ TEST_F(TKeyCountJobTest, FinishedJobsReleaseCancellationContexts)
         Spec_->ComputationSpec->RequiredResourceIds[resourceId] = New<TResourceDescription>();
         WaitFor(Job_->Start())
             .ThrowOnError();
-        ASSERT_TRUE(WaitForFinished()->IsFinished);
+        ASSERT_TRUE(WaitForFinished()->is_finished());
         EXPECT_TRUE(Job_->GetCancelableContext()->IsCanceled());
         EXPECT_FALSE(resource->GetCancelableContext()->IsCanceled());
         auto weakContext = MakeWeak(Job_->GetCancelableContext());
@@ -552,8 +630,8 @@ TEST_F(TKeyCountJobTest, CancelableContextCanBeCanceledBeforeStart)
     WaitFor(Job_->Start())
         .ThrowOnError();
     auto status = WaitForFinished();
-    EXPECT_TRUE(status->IsFinished);
-    EXPECT_TRUE(status->Error.FindMatching(TErrorCode(12345)));
+    EXPECT_TRUE(status->is_finished());
+    EXPECT_TRUE(NYT::FromProto<TError>(status->error()).FindMatching(TErrorCode(12345)));
     EXPECT_FALSE(Probe_.Constructed.load());
 }
 
@@ -565,9 +643,35 @@ TEST_F(TKeyCountJobTest, CancelableContextStopsRunningJob)
     Job_->GetCancelableContext()->Cancel(TError(TErrorCode(12345), "External owner failed"));
     Job_->GetCancelableContext()->Cancel(TError(TErrorCode(12346), "Later failure"));
     auto status = WaitForFinished();
-    EXPECT_TRUE(status->IsFinished);
-    EXPECT_TRUE(status->Error.FindMatching(TErrorCode(12345)));
-    EXPECT_FALSE(status->Error.FindMatching(TErrorCode(12346)));
+    EXPECT_TRUE(status->is_finished());
+    EXPECT_TRUE(NYT::FromProto<TError>(status->error()).FindMatching(TErrorCode(12345)));
+    EXPECT_FALSE(NYT::FromProto<TError>(status->error()).FindMatching(TErrorCode(12346)));
+}
+
+TEST_F(TKeyCountJobTest, StatusKeepsArenaAliveAfterCancellation)
+{
+    Start(TypeName<TRunningKeySnapshotComputation>());
+    WaitFor(Probe_.Started.ToFuture()).ThrowOnError();
+
+    auto heapStatus = WaitFor(Job_->GetStatus()).ValueOrThrow();
+    EXPECT_EQ(heapStatus->GetArena(), nullptr);
+
+    auto arena = std::make_shared<google::protobuf::Arena>();
+    std::weak_ptr weakArena = arena;
+    // Cancel on the job's control queue before it can start collecting the status.
+    auto status = WaitFor(BIND([&] {
+        auto pending = Job_->GetStatus(std::move(arena));
+        EXPECT_FALSE(pending.IsSet());
+        pending.Cancel(TError("Heartbeat canceled"));
+        return pending;
+    }).AsyncVia(Queue_->GetInvoker())
+            .Run())
+        .ValueOrThrow();
+
+    ASSERT_FALSE(weakArena.expired());
+    EXPECT_EQ(status->GetArena(), weakArena.lock().get());
+    EXPECT_EQ(status->observed_keys().GetArena(), status->GetArena());
+    EXPECT_EQ(GetKeys(status), GetKeys(heapStatus));
 }
 
 TEST_F(TKeyCountJobTest, EveryRunningStatusReportsKeys)
@@ -575,17 +679,127 @@ TEST_F(TKeyCountJobTest, EveryRunningStatusReportsKeys)
     Start(TypeName<TRunningKeySnapshotComputation>());
     WaitFor(Probe_.Started.ToFuture()).ThrowOnError();
     auto first = WaitFor(Job_->GetStatus()).ValueOrThrow();
-    ASSERT_TRUE(first->ObservedKeys);
-    EXPECT_EQ(first->ObservedKeys->size(), 1200u);
+    ASSERT_TRUE(first->has_observed_keys());
+    EXPECT_EQ(first->observed_keys().entries().size(), 1200u);
     for (int iteration = 0; iteration < 3; ++iteration) {
         auto status = WaitFor(Job_->GetStatus()).ValueOrThrow();
-        EXPECT_FALSE(status->IsFinished);
-        EXPECT_EQ(status->ObservedKeys, first->ObservedKeys);
+        EXPECT_FALSE(status->is_finished());
+        EXPECT_EQ(GetKeys(status), GetKeys(first));
     }
     Probe_.Finish.Set();
     auto finished = WaitForFinished();
-    ASSERT_TRUE(finished->IsFinished);
-    EXPECT_EQ(finished->ObservedKeys, first->ObservedKeys);
+    ASSERT_TRUE(finished->is_finished());
+    EXPECT_EQ(GetKeys(finished), GetKeys(first));
+}
+
+class TInputBatchJobTest
+    : public TKeyCountJobTest
+    , public ::testing::WithParamInterface<EProgressMode>
+{ };
+
+TEST_P(TInputBatchJobTest, OnlySpecAndDrainTransitionsInterruptBatchDelay)
+{
+    const TStreamId streamId("input");
+    const auto timeout = TDuration::Seconds(5);
+    auto makeProgress = [&] (i64 epoch, EStreamState state, TSystemTimestamp watermark) -> TJobInputProgress {
+        if (GetParam() == EProgressMode::InflightWindows) {
+            auto input = New<TStreamProgress>();
+            input->Epoch = epoch;
+            input->State = state;
+            input->SystemWatermark = watermark;
+            return TInputProgress{{streamId, input}};
+        }
+        auto traverse = New<TToPartitionTraverseData>();
+        auto input = MakeCompletedStreamTraverseData(epoch, /*systemWatermark*/ watermark, /*eventWatermark*/ watermark);
+        input->State = state;
+        traverse->InputStreams.emplace(streamId, input);
+        return traverse;
+    };
+
+    Dynamic_->DynamicComputationSpec->Draining = true;
+    Dynamic_->DynamicComputationSpec->DrainedBatchPeriod = TDuration::MilliSeconds(20);
+    Create(
+        TypeName<TRunningKeySnapshotComputation>(),
+        /*enable*/ false,
+        /*resourceManager*/ nullptr,
+        /*input*/ true,
+        /*batchDuration*/ TDuration::Minutes(5),
+        makeProgress(/*epoch*/ 1, EStreamState::Drained, TSystemTimestamp(1)));
+    WaitFor(Job_->Start())
+        .ThrowOnError();
+    auto context = WaitFor(Probe_.RunContext.ToFuture().WithTimeout(timeout))
+        .ValueOrThrow();
+    auto read = [&] {
+        return WaitFor(context->GetNextBatch({streamId}).WithTimeout(timeout))
+            .ValueOrThrow();
+    };
+
+    // Initial progress already permits the short delay.
+    EXPECT_TRUE(read().empty());
+    EXPECT_TRUE(read().empty());
+
+    // The old Drained observation no longer applies in the new generation.
+    WaitFor(Job_->Reconfigure(/*specGeneration*/ 2, Dynamic_))
+        .ThrowOnError();
+    EXPECT_TRUE(read().empty());
+    auto futureBatch = context->GetNextBatch({streamId});
+    auto unchanged = NYTree::CloneYsonStruct(Dynamic_);
+    WaitFor(Job_->Reconfigure(/*specGeneration*/ 2, unchanged))
+        .ThrowOnError();
+    WaitFor(Job_->UpdateInputProgress(makeProgress(/*epoch*/ 1, EStreamState::Drained, TSystemTimestamp(2))))
+        .ThrowOnError();
+    WaitFor(Job_->UpdateInputProgress(makeProgress(/*epoch*/ 2, EStreamState::Active, TSystemTimestamp(3))))
+        .ThrowOnError();
+    WaitFor(Job_->UpdateInputProgress(makeProgress(/*epoch*/ 2, EStreamState::Active, TSystemTimestamp(4))))
+        .ThrowOnError();
+    WaitFor(Job_->GetInputBuffer()->GetInflightMetrics())
+        .ThrowOnError();
+    WaitForDuration(TDuration::MilliSeconds(100));
+    EXPECT_FALSE(futureBatch.IsSet());
+
+    WaitFor(Job_->UpdateInputProgress(makeProgress(/*epoch*/ 2, EStreamState::Completed, TSystemTimestamp(4))))
+        .ThrowOnError();
+    auto batch = WaitFor(futureBatch.WithTimeout(timeout))
+        .ValueOrThrow();
+    EXPECT_TRUE(batch.empty());
+    EXPECT_TRUE(read().empty());
+
+    auto regular = NYTree::CloneYsonStruct(Dynamic_);
+    regular->DynamicComputationSpec->DrainedBatchPeriod.reset();
+    WaitFor(Job_->Reconfigure(/*specGeneration*/ 2, regular))
+        .ThrowOnError();
+    EXPECT_TRUE(read().empty());
+    auto futureRegularBatch = context->GetNextBatch({streamId});
+    WaitFor(Job_->UpdateInputProgress(makeProgress(/*epoch*/ 2, EStreamState::Completed, TSystemTimestamp(5))))
+        .ThrowOnError();
+    WaitFor(Job_->GetInputBuffer()->GetInflightMetrics())
+        .ThrowOnError();
+    WaitForDuration(TDuration::MilliSeconds(100));
+    EXPECT_FALSE(futureRegularBatch.IsSet());
+    WaitFor(Job_->Reconfigure(/*specGeneration*/ 2, Dynamic_))
+        .ThrowOnError();
+    auto regularBatch = WaitFor(futureRegularBatch.WithTimeout(timeout))
+        .ValueOrThrow();
+    EXPECT_TRUE(regularBatch.empty());
+    EXPECT_TRUE(read().empty());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ,
+    TInputBatchJobTest,
+    ::testing::Values(EProgressMode::Traverse, EProgressMode::InflightWindows),
+    [] (const auto& info) {
+        return ToString(info.param);
+    });
+
+TEST_F(TKeyCountJobTest, AutoPartitioningReportsPivotsForStringKeys)
+{
+    CheckInputPivots(/*keyCountPartitioning*/ false, TPivotFinderSpec{}.PartCount - 1);
+}
+
+TEST_F(TKeyCountJobTest, KeyCountPartitioningSkipsPivotsForStringKeys)
+{
+    CheckInputPivots(/*keyCountPartitioning*/ true, /*expectedPivotCount*/ 0);
 }
 
 TEST_F(TKeyCountJobTest, EqualSizedInputBatchesHavePositiveByteRate)
@@ -609,7 +823,8 @@ TEST_F(TKeyCountJobTest, EqualSizedInputBatchesHavePositiveByteRate)
         } else {
             ASSERT_EQ(message->ByteSize, firstByteSize);
         }
-        WaitFor(Job_->GetInputBuffer()->AddMessages(connectionId, {std::move(message)}, {})).ThrowOnError();
+        WaitFor(Job_->GetInputBuffer()->PushMessages(connectionId, /*offer*/ {}, {{std::move(message)}}, /*onProcessed*/ {}))
+            .ThrowOnError();
     };
 
     addMessage(1);
@@ -617,8 +832,8 @@ TEST_F(TKeyCountJobTest, EqualSizedInputBatchesHavePositiveByteRate)
     bool firstBatchRegistered = false;
     for (int iteration = 0; iteration < 100; ++iteration) {
         auto status = WaitFor(Job_->GetStatus()).ValueOrThrow();
-        ASSERT_TRUE(status->Error.IsOK()) << ToString(status->Error);
-        if (status->InputMetrics && status->InputMetrics->Streams.contains(streamId)) {
+        ASSERT_TRUE(NYT::FromProto<TError>(status->error()).IsOK()) << ToString(NYT::FromProto<TError>(status->error()));
+        if (status->input_metrics().streams().contains(std::string(streamId.Underlying()))) {
             firstBatchRegistered = true;
             break;
         }
@@ -631,8 +846,11 @@ TEST_F(TKeyCountJobTest, EqualSizedInputBatchesHavePositiveByteRate)
     TNodeInputMetricsPtr metrics;
     for (int iteration = 0; iteration < 100; ++iteration) {
         auto status = WaitFor(Job_->GetStatus()).ValueOrThrow();
-        ASSERT_TRUE(status->Error.IsOK()) << ToString(status->Error);
-        metrics = status->InputMetrics;
+        ASSERT_TRUE(NYT::FromProto<TError>(status->error()).IsOK()) << ToString(NYT::FromProto<TError>(status->error()));
+        if (status->has_input_metrics()) {
+            metrics = New<TNodeInputMetrics>();
+            FromProto(metrics.Get(), status->input_metrics());
+        }
         if (metrics && metrics->Global.BytesPerSecond > 0) {
             break;
         }
@@ -678,10 +896,17 @@ TEST_F(TKeyCountJobTest, InputBufferRunsIndependentlyAndChargesJobCpu)
     const TStreamId streamId("input");
     auto schema = New<NTableClient::TTableSchema>();
     auto connectionId = TGuid::Create();
-    buffer->AddConnectionOffer(connectionId, {{streamId, {{TSystemTimestamp(100), 1'000'000}}}});
-    auto limits = WaitFor(buffer->GetConnectionLimits(connectionId).WithTimeout(TDuration::Seconds(5))).ValueOrThrow();
-    EXPECT_GT(limits.at(streamId), 0);
-    std::vector<TInputMessageConstPtr> messages;
+    auto offer = WaitFor(buffer->PushMessages(
+        connectionId,
+        {{streamId, {{TSystemTimestamp(100), 1'000'000}}}},
+        /*batches*/ {},
+        /*onProcessed*/ {})
+            .WithTimeout(TDuration::Seconds(5)))
+        .ValueOrThrow();
+    EXPECT_THAT(offer.ConnectionLimits, ::testing::ElementsAre(::testing::Pair(0u, ::testing::Gt(0))));
+
+    IInputBuffer::TMessageBatches batches;
+    auto& messages = batches.emplace_back();
     for (int index = 0; index < messageCount; ++index) {
         TMessageBuilder builder(streamId, schema);
         builder.SetMessageId(TMessageId(Format("msg-%v", index)));
@@ -694,9 +919,10 @@ TEST_F(TKeyCountJobTest, InputBufferRunsIndependentlyAndChargesJobCpu)
     auto onProcessed = BIND([processed, threadId = serviceQueue->GetInvoker()->GetThreadId()] (TJobId, std::vector<TMessageId> ids) {
         processed.Set({std::ssize(ids), GetSystemThreadId() == threadId});
     });
-    auto states = WaitFor(buffer->AddMessages(connectionId, std::move(messages), onProcessed)
+    auto result = WaitFor(buffer->PushMessages(connectionId, /*offer*/ {}, std::move(batches), onProcessed)
             .WithTimeout(TDuration::Seconds(5)))
         .ValueOrThrow();
+    const auto& states = result.DeliveryStates;
     EXPECT_EQ(std::count(states.begin(), states.end(), EMessageDeliveryState::Accepted), messageCount);
     auto batch = WaitFor(buffer->GetInputBatch({streamId}).WithTimeout(TDuration::Seconds(5))).ValueOrThrow();
     ASSERT_EQ(std::ssize(batch), messageCount);
@@ -721,8 +947,8 @@ TEST_F(TKeyCountJobTest, DisabledComputationOmitsKeys)
 {
     Start(TypeName<TSuccessfulKeySnapshotComputation>(), /*enable*/ false);
     auto finished = WaitForFinished();
-    ASSERT_TRUE(finished->IsFinished);
-    EXPECT_FALSE(finished->ObservedKeys);
+    ASSERT_TRUE(finished->is_finished());
+    EXPECT_FALSE(finished->has_observed_keys());
 }
 
 ////////////////////////////////////////////////////////////////////////////////

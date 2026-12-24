@@ -34,9 +34,11 @@ void TConfigFlags::Enumerate(const TEnumerateCallback& callback) const {
     TVector<TStringBuf> names;
     names.reserve(Flags_.size());
     for (const auto& [name, flag] : Flags_) {
-        if (!flag.System) {
-            names.push_back(name);
+        // EmptyStructDistinctFix is exposed through its dedicated SQL pragma.
+        if (flag.System || name == "EmptyStructDistinctFix") {
+            continue;
         }
+        names.push_back(name);
     }
     Sort(names);
     for (const auto name : names) {
@@ -457,6 +459,9 @@ void TConfigFlags::InitFlags() {
     AddFlag("UseBlocks", "DisableUseBlocks", /*system=*/false, /*allowInProjectSettings=*/false, 0, 0,
             ToggleHandler(&Types_.UseBlocks, "UseBlocks"));
 
+    AddFlag("SimulateUseBlocks", {}, /*system=*/true, /*allowInProjectSettings=*/false, 0, 0,
+            BoolHandler(&Types_.SimulateUseBlocks, /*value=*/true));
+
     AddFlag("DebugPositions", "DisableDebugPositions", /*system=*/false, /*allowInProjectSettings=*/false, 0, 0,
             ToggleHandler(&Types_.DebugPositions, "DebugPositions"));
 
@@ -555,6 +560,16 @@ void TConfigFlags::InitFlags() {
             ctx.AddError(TIssue(pos, TStringBuilder() << "Expected `disable|auto|force', but got: " << args[0]));
             return false;
         }
+        return true;
+    });
+
+    AddFlag("EmptyStructDistinctFix", {}, /*system=*/false, /*allowInProjectSettings=*/false, 1, 1, [this](TStringBuf, const TPosition& pos, const TVector<TStringBuf>& args, TExprContext& ctx) {
+        EEmptyStructDistinctMode mode;
+        if (!TryFromString(args[0], mode)) {
+            ctx.AddError(TIssue(pos, TStringBuilder() << "Expected legacy, fail or new for EmptyStructDistinctFix, got " << args[0]));
+            return false;
+        }
+        Types_.EmptyStructDistinctMode = mode;
         return true;
     });
 

@@ -1,5 +1,6 @@
 #include "yql_ytflow_postprocess_computation_graph_with_codecs.h"
 #include "yql_ytflow_computation_graph_with_codecs_base.h"
+#include "yql_ytflow_output_message_writer.h"
 #include "yql_ytflow_timing_guard.h"
 #include "yql_ytflow_utils.h"
 
@@ -16,7 +17,6 @@
 
 #include <util/generic/hash.h>
 #include <util/generic/string.h>
-#include <util/string/join.h>
 #include <util/system/guard.h>
 
 #include <memory>
@@ -37,7 +37,7 @@ class TPostprocessComputationGraphWithCodecs
 public:
     TPostprocessComputationGraphWithCodecs(
         TString lambdaFile,
-        TVector<TOutputStreamInfo> outputStreamInfos,
+        THashMap<ui32, TOutputInfo> outputInfosByOutputIndex,
         TVector<TString> udfPaths,
         TLangVersion langVersion,
         TString optLLVM,
@@ -53,7 +53,6 @@ public:
             std::move(runtimeSettings),
             std::move(resources),
             profiler)
-        , OutputStreamInfos(std::move(outputStreamInfos))
         , ConverterCache(std::move(converterCache))
         , Profiler(std::move(profiler))
         , CpuToVcpuFactor(TryGetCpuToVCpuFactor())
@@ -65,7 +64,7 @@ public:
     {
         auto guard = Guard(Alloc);
 
-        InitCodecs();
+        InitCodecs(std::move(outputInfosByOutputIndex));
 
         SetupProcessing();
     }
@@ -78,12 +77,14 @@ public:
     {
         auto guard = Guard(Alloc);
 
-        const auto& compositeKey = key.Underlying().Elements();
+        if (KeyNode) {
+            const auto& compositeKey = key.Underlying().Elements();
 
-        KeyNode->SetValue(
-            ComputationGraph->GetContext(),
-            // first key item is hash, hence slicing is needed
-            ConvertKey(compositeKey.Slice(1, compositeKey.Size())));
+            KeyNode->SetValue(
+                ComputationGraph->GetContext(),
+                // First key item is hash, hence slicing is needed.
+                ConvertKey(compositeKey.Slice(1, compositeKey.Size())));
+        }
 
         auto stateValue = NYT::NTableClient::MakeUnversionedCompositeValue(state);
 
@@ -123,7 +124,6 @@ public:
         }
 
         StateRowBuffer->Clear();
-        MessageRowBuffer->Clear();
 
         return output;
     }
@@ -148,7 +148,6 @@ private:
         TVector<NYT::NFlow::TMessage>& messages)
     {
         NYql::NUdf::TUnboxedValue item;
-        NYT::NTableClient::TUnversionedRow unversionedRow;
 
         while (true) {
             auto status = streamValue.Fetch(item);
@@ -159,26 +158,11 @@ private:
                 break;
             }
 
-            {
-                auto outputCodecGuard = TSimpleTimingGuard(OutputCodecCpuVCpuTimeCounter);
-                unversionedRow = MessageOutputCodec->Convert(std::move(item));
-            }
-
-            NYT::NFlow::TMessage message;
-            message.Payload = NYT::NFlow::TPayload(
-                NYT::NFlow::TCompactUnversionedOwningRow(unversionedRow));
-            message.PayloadSchema = OutputSchema;
-
-            for (const auto& outputStreamInfo : OutputStreamInfos) {
-                message.StreamId = outputStreamInfo.StreamId;
-                messages.push_back(message);
-            }
-
-            MessageRowBuffer->Clear();
+            OutputMessageWriter->Write(std::move(item), messages);
         }
     }
 
-    void InitCodecs() {
+    void InitCodecs(THashMap<ui32, TOutputInfo> outputInfosByOutputIndex) {
         MKQL_ENSURE(
             OutputType->IsTuple(),
             "Unexpected output type: " << OutputType->GetKindAsStr());
@@ -190,15 +174,20 @@ private:
             "Unexpected output type element count: " << outputElements.size());
 
         const auto* streamType = outputElements.at(0);
+        MKQL_ENSURE(
+            streamType->IsStream(),
+            "Unexpected output messages type: " << streamType->GetKindAsStr());
+
         const auto* streamItemType = static_cast<
             const NKikimr::NMiniKQL::TStreamType*>(streamType)->GetItemType();
 
-        const auto* keyType = InputTypes.at(TString(YtflowInputKeyCallableName));
-
-        KeyInputCodec = CreateValueInputCodec(
-            keyType,
-            ConvertType(keyType),
-            NYql::NYtflow::NCodec::TConvertOptions().WithAllowExtraYtFields(true));
+        if (auto it = InputTypes.find(TString(YtflowInputKeyCallableName)); it != InputTypes.end()) {
+            const auto* keyType = it->second;
+            KeyInputCodec = CreateValueInputCodec(
+                keyType,
+                ConvertType(keyType),
+                NYql::NYtflow::NCodec::TConvertOptions().WithAllowExtraYtFields(true));
+        }
 
         const auto* stateType = InputTypes.at(TString(YtflowInputStateCallableName));
 
@@ -207,35 +196,10 @@ private:
             ConvertType(stateType),
             NYql::NYtflow::NCodec::TConvertOptions().WithAllowExtraYtFields(true));
 
-        MKQL_ENSURE(
-            streamType->IsStream(),
-            "Unexpected output messages type: " << streamType->GetKindAsStr());
-
-        TVector<NYT::NTableClient::TTableSchemaPtr> outputSchemas;
-        for (const auto& outputStreamInfo : OutputStreamInfos) {
-            outputSchemas.push_back(outputStreamInfo.OutputSchema);
-        }
-
-        outputSchemas.erase(
-            UniqueBy(
-                outputSchemas.begin(),
-                outputSchemas.end(),
-                [](const auto& schema) {
-                    return *schema;
-                }),
-            outputSchemas.end());
-
-        MKQL_ENSURE(outputSchemas.size() == 1, "Expected one unique output schema, but got "
-            << outputSchemas.size() << " (" << JoinSeq(", ", outputSchemas) << ")");
-
-        OutputSchema = outputSchemas.front();
-
-        MessageRowBuffer = NYT::New<NYT::NTableClient::TRowBuffer>();
-        MessageOutputCodec = CreateRowOutputCodec(
+        OutputMessageWriter = MakeHolder<TOutputMessageWriter>(
             streamItemType,
-            OutputSchema,
-            MessageRowBuffer,
-            NYql::NYtflow::NCodec::TConvertOptions().WithAllowExtraYtFields(true));
+            std::move(outputInfosByOutputIndex),
+            Profiler);
 
         StateRowBuffer = NYT::New<NYT::NTableClient::TRowBuffer>();
         StateOutputCodec = CreateValueOutputCodec(
@@ -246,14 +210,15 @@ private:
     }
 
     void SetupProcessing() {
-        KeyNode = YtflowInputNodes.at(TString(YtflowInputKeyCallableName));
+        if (auto it = YtflowInputNodes.find(TString(YtflowInputKeyCallableName)); it != YtflowInputNodes.end()) {
+            KeyNode = it->second;
+        }
         StateNode = YtflowInputNodes.at(TString(YtflowInputStateCallableName));
         MaxHopStartTimeNode = YtflowInputNodes.at(
             TString(YtflowInputMaxHopStartTimeCallableName));
     }
 
 private:
-    TVector<TOutputStreamInfo> OutputStreamInfos;
     NYT::NFlow::IPayloadConverterCachePtr ConverterCache;
     NYT::NProfiling::TProfiler Profiler;
 
@@ -263,13 +228,10 @@ private:
     NYT::NProfiling::TTimeCounter OutputCodecVCpuTimeCounter;
     TCpuVCpuTimeCounter OutputCodecCpuVCpuTimeCounter;
 
-    NYT::NTableClient::TTableSchemaPtr OutputSchema;
-
     THolder<NYql::NYtflow::NCodec::IValueInputCodec> KeyInputCodec;
     THolder<NYql::NYtflow::NCodec::IValueInputCodec> StateInputCodec;
-    THolder<NYql::NYtflow::NCodec::IRowOutputCodec> MessageOutputCodec;
+    THolder<TOutputMessageWriter> OutputMessageWriter;
     THolder<NYql::NYtflow::NCodec::IValueOutputCodec> StateOutputCodec;
-    NYT::NTableClient::TRowBufferPtr MessageRowBuffer;
     NYT::NTableClient::TRowBufferPtr StateRowBuffer;
 
     NKikimr::NMiniKQL::IComputationExternalNode* KeyNode = nullptr;
@@ -283,7 +245,7 @@ namespace NYql::NYtflow {
 
 THolder<IPostprocessComputationGraphWithCodecs> CreatePostprocessComputationGraphWithCodecs(
     TString lambdaFile,
-    TVector<TOutputStreamInfo> outputStreamInfos,
+    THashMap<ui32, TOutputInfo> outputInfosByOutputIndex,
     TVector<TString> udfPaths,
     TLangVersion langVersion,
     TString optLLVM,
@@ -294,7 +256,7 @@ THolder<IPostprocessComputationGraphWithCodecs> CreatePostprocessComputationGrap
 {
     return MakeHolder<NPrivate::TPostprocessComputationGraphWithCodecs>(
         std::move(lambdaFile),
-        std::move(outputStreamInfos),
+        std::move(outputInfosByOutputIndex),
         std::move(udfPaths),
         langVersion,
         std::move(optLLVM),

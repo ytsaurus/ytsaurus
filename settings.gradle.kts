@@ -64,4 +64,5 @@ include("yt:yt:flow:examples:kotlin:retryable_async_request:retryable_async_requ
 include("yt:yt:flow:examples:kotlin:url_downloader:url_downloader")
 include("yt:yt:flow:examples:kotlin:word_count:wordcount")
 include("yt:yt:flow:extensions:ydb:test:proto")
+include("yt:yt:flow:library:cpp:computation:stores:proto")
 include("yt:yt:flow:library:cpp:misc:proto")

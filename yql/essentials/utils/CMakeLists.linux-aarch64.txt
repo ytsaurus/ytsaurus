@@ -65,6 +65,7 @@ target_sources(yql-essentials-utils PRIVATE
   ${PROJECT_SOURCE_DIR}/yql/essentials/utils/std_allocator.cpp
   ${PROJECT_SOURCE_DIR}/yql/essentials/utils/unaligned_read.cpp
   ${PROJECT_SOURCE_DIR}/yql/essentials/utils/utf8.cpp
+  ${PROJECT_SOURCE_DIR}/yql/essentials/utils/thread_count_linux.cpp
   ${PROJECT_SOURCE_DIR}/yql/essentials/utils/cast.h
   ${PROJECT_SOURCE_DIR}/yql/essentials/utils/chunked_buffer.h
   ${PROJECT_SOURCE_DIR}/yql/essentials/utils/debug_info.h

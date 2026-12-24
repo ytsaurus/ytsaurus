@@ -167,15 +167,15 @@ EBalanceResource PickBottleneckResource(const TResourceVector& weights, const TR
 i64 ComputeJobInputBufferBytes(const TJobStatusPtr& jobStatus)
 {
     // Input payloads are allocated outside the job's allocation tag; output buffers are already measured.
-    const auto* streams = jobStatus->InputLimits.FindPtr(InputBufferBytesLimitType);
-    if (!streams) {
+    auto it = jobStatus->input_limits().find(InputBufferBytesLimitType);
+    if (it == jobStatus->input_limits().end()) {
         return 0;
     }
     i64 result = 0;
-    for (const auto& [streamId, limitStatus] : *streams) {
+    for (const auto& [streamId, limitStatus] : it->second.streams()) {
         // Resident bytes floor the demand: a stream over its shrunken limit, or one reporting no
         // demand (v1 buffer manager, an override, a job before its first manage tick), still holds them.
-        result += std::max(limitStatus.Demand.value_or(0), limitStatus.Used);
+        result += std::max(limitStatus.demand(), limitStatus.used());
     }
     return result;
 }
@@ -1591,32 +1591,32 @@ void TPartitionDistributionData::CollectPartitions(
             info.Movable = maturity >= 1. || IsJobFreshlyStarted(currentJobStatus, now);
         }
         if (currentJobStatus) {
-            const auto& metrics = currentJobStatus->PerformanceMetrics;
-            if (metrics->CpuUsage10m && (!useHistory || AreJobMetricsSteady(currentJobStatus))) {
-                info.InputCpuUsage = metrics->CpuUsage10m;
+            const auto& metrics = currentJobStatus->performance_metrics();
+            if (metrics.has_cpu_usage_10m() && (!useHistory || AreJobMetricsSteady(currentJobStatus))) {
+                info.InputCpuUsage = metrics.cpu_usage_10m();
             } else if (!useHistory) {
-                info.InputCpuUsage = metrics->CpuUsage30s ? metrics->CpuUsage30s : metrics->CpuUsageCurrent;
+                info.InputCpuUsage = metrics.has_cpu_usage_30s() ? metrics.cpu_usage_30s() : YT_OPTIONAL_FROM_PROTO(metrics, cpu_usage_current);
             }
             if (useHistory) {
                 // Until the 10-minute rate exists the partition lives on its history; then the
                 // job's own value takes over linearly during one more window.
                 info.MetricsSwitchShare = maturity;
             }
-            if (currentJobStatus->PerformanceMetrics->MemoryUsage10m) {
-                info.InputMemoryUsage = *currentJobStatus->PerformanceMetrics->MemoryUsage10m;
-            } else if (currentJobStatus->PerformanceMetrics->MemoryUsage30s) {
-                info.InputMemoryUsage = *currentJobStatus->PerformanceMetrics->MemoryUsage30s;
+            if (metrics.has_memory_usage_10m()) {
+                info.InputMemoryUsage = metrics.memory_usage_10m();
+            } else if (metrics.has_memory_usage_30s()) {
+                info.InputMemoryUsage = metrics.memory_usage_30s();
             } else {
-                info.InputMemoryUsage = currentJobStatus->PerformanceMetrics->MemoryUsageCurrent;
+                info.InputMemoryUsage = YT_OPTIONAL_FROM_PROTO(metrics, memory_usage_current);
             }
             // Preserve computation-average estimation for partitions without memory metrics.
             if (info.InputMemoryUsage) {
                 *info.InputMemoryUsage += ComputeJobInputBufferBytes(currentJobStatus);
             }
-            info.TimeSinceStart = TInstant::Now() - currentJobStatus->StartTime;
+            info.TimeSinceStart = TInstant::Now() - TInstant::MicroSeconds(currentJobStatus->start_time());
 
             //! It is not always practical to set up StartTime in UT, therefore for uninited startTime we will consider TimeSinceStart 0.
-            if (currentJobStatus->StartTime == TInstant::Zero()) {
+            if (currentJobStatus->start_time() == 0) {
                 info.TimeSinceStart = TDuration::Zero();
             }
         }
@@ -1819,15 +1819,15 @@ void UpdateWorkerCoefs(const TFlowViewPtr& flowView, const TDynamicJobBalancerSp
         }
         auto job = layout->Jobs.at(*partition->CurrentJobId);
         const auto& history = GetOrCrash(histories, partition->PartitionId);
-        const auto& metrics = status->PerformanceMetrics;
+        const auto& metrics = status->performance_metrics();
         // Comparing CPU per message across a code or binary change would attribute the change
         // to the hardware.
-        bool sameImplementation = history->FlowCoreVersion && history->FlowCoreVersion == metrics->FlowCoreVersion &&
-            history->PipelineSpecVersion && history->PipelineSpecVersion == metrics->PipelineSpecVersion;
-        bool comparable = sameImplementation && history->MessagesPerSecond && metrics->MessagesPerSecond10m;
+        bool sameImplementation = history->FlowCoreVersion && history->FlowCoreVersion == YT_OPTIONAL_FROM_PROTO(metrics, flow_core_version) &&
+            history->PipelineSpecVersion && history->PipelineSpecVersion == YT_APPLY_PROTO_OPTIONAL(metrics, pipeline_spec_version, TVersion);
+        bool comparable = sameImplementation && history->MessagesPerSecond && metrics.has_messages_per_second_10m();
         std::optional<double> observation;
         if (comparable) {
-            observation = estimator.MakeObservation(history->CpuUsage, *history->MessagesPerSecond, *metrics->CpuUsage10m, *metrics->MessagesPerSecond10m);
+            observation = estimator.MakeObservation(history->CpuUsage, *history->MessagesPerSecond, metrics.cpu_usage_10m(), metrics.messages_per_second_10m());
         }
         if (observation) {
             // One partition speaks for its worker with the weight of one of its partitions.
@@ -1840,8 +1840,8 @@ void UpdateWorkerCoefs(const TFlowViewPtr& flowView, const TDynamicJobBalancerSp
                 .With("To", job->WorkerAddress)
                 .With("CpuBefore", history->CpuUsage)
                 .With("RateBefore", *history->MessagesPerSecond)
-                .With("CpuAfter", *metrics->CpuUsage10m)
-                .With("RateAfter", *metrics->MessagesPerSecond10m)
+                .With("CpuAfter", metrics.cpu_usage_10m())
+                .With("RateAfter", metrics.messages_per_second_10m())
                 .With("Observation", *observation)
                 .With("Weight", weight);
         } else if (comparable) {
@@ -1851,8 +1851,8 @@ void UpdateWorkerCoefs(const TFlowViewPtr& flowView, const TDynamicJobBalancerSp
                 .With("To", job->WorkerAddress)
                 .With("CpuBefore", history->CpuUsage)
                 .With("RateBefore", *history->MessagesPerSecond)
-                .With("CpuAfter", *metrics->CpuUsage10m)
-                .With("RateAfter", *metrics->MessagesPerSecond10m);
+                .With("CpuAfter", metrics.cpu_usage_10m())
+                .With("RateAfter", metrics.messages_per_second_10m());
         }
         // Taken into account exactly once; the balancer runs on the job's own metrics from now on.
         histories.erase(partition->PartitionId);
@@ -2067,6 +2067,9 @@ void TDistributionEmulation::CalculateTargetValues()
         double coef = workerMight / workerMightSums[EBalanceResource::Cpu];
         for (const auto& [computationId, info] : InfoByComputations_) {
             auto apply = [&coef, &workerMightSums] (TEmulationTarget& target, const TEmulationPartitionSet& info) {
+                if (info.Count == 0) {
+                    return;
+                }
                 target.Count = info.Count * coef;
                 for (auto resource : TEnumTraits<EBalanceResource>::GetDomainValues()) {
                     target.Usage[resource] = info.Usage[resource] / workerMightSums[resource];
@@ -2587,19 +2590,25 @@ TRebalanceActions TBalancer::DistributeStrayPartitionsPhase2(EPartitionState par
             return result;
         }
 
-        // Choose the worker that minimizes the deep-balancing score after placing this partition.
         Emulation_.DelStrayPartition(partitionId, info);
         std::optional<std::string> bestWorkerAddress;
-        double bestScore = 0;
-        bool found = false;
+        std::pair<double, double> bestScore;
         for (const auto& workerAddress : workerCandidates) {
-            Emulation_.AddPartition(partitionId, info, workerAddress);
-            double score = GetScore(computationId);
-            Emulation_.DelPartition(partitionId, info, workerAddress);
-            if (!found || score < bestScore) {
+            // Only executing partitions contribute to the load score.
+            double loadScore = 0.;
+            if (partitionState == EPartitionState::Executing) {
+                Emulation_.AddPartition(partitionId, info, workerAddress);
+                loadScore = GetScore(computationId);
+                Emulation_.DelPartition(partitionId, info, workerAddress);
+            }
+
+            // Break ties by the projected job count for this phase, weighted by worker speed.
+            const auto& worker = workers.at(workerAddress);
+            int count = (worker.InfoOverall.*infoType).Count;
+            auto score = std::pair(loadScore, (count + 1) * worker.WorkerCoef);
+            if (!bestWorkerAddress || score < bestScore) {
                 bestScore = score;
                 bestWorkerAddress = workerAddress;
-                found = true;
             }
         }
         YT_VERIFY(bestWorkerAddress);
@@ -2976,6 +2985,10 @@ bool TBalancer::WorkerLoadUneven() const
 double TBalancer::GetScore([[maybe_unused]] const TComputationId& computationId)
 {
     double totalSize = Emulation_.GetInfo().Executing.Count;
+    if (totalSize == 0) {
+        return 0.;
+    }
+
     double computationSize = Emulation_.GetInfo(computationId).Executing.Count;
     return Emulation_.GetRelativeDeviation() + Emulation_.GetRelativeDeviation(computationId) * computationSize / totalSize;
 }
@@ -3172,11 +3185,14 @@ void TBalancer::ApplyAll(const TRebalanceActions& actions)
 
 double TBalancer::GetTotalScore() const
 {
-    double result = Emulation_.GetRelativeDeviation();
     double totalSize = Emulation_.GetInfo().Executing.Count;
+    if (totalSize == 0) {
+        return 0.;
+    }
 
+    double result = Emulation_.GetRelativeDeviation();
     for (const auto& [computationId, computationInfo] : Emulation_.ComputationInfos()) {
-        double computationSize = Emulation_.GetInfo(computationId).Executing.Count;
+        double computationSize = computationInfo.Executing.Count;
         result += Emulation_.GetRelativeDeviation(computationId) * computationSize / totalSize;
     }
 

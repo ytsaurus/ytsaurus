@@ -44,7 +44,6 @@ import json
 import logging
 import os
 import multiprocessing
-import signal
 import sys
 import tempfile
 import time
@@ -696,10 +695,6 @@ print(op.id)
 
     @authors("ignat")
     def test_retrying_operation_count_limit_exceeded(self):
-        # TODO(ignat): Rewrite test without sleeps.
-        old_value = yt.config["start_operation_request_timeout"]
-        yt.config["start_operation_request_timeout"] = 2000
-
         # COMPAT(renadeen): add yt/yt master branch commit hash with user managed pools
         if yt.get("//sys/pool_trees/@type") == "map_node":
             yt.create("map_node", "//sys/pools/with_operation_count_limit", attributes={"max_operation_count": 1})
@@ -709,36 +704,57 @@ print(op.id)
                 "pool_tree": "default",
                 "max_operation_count": 1
             })
-        time.sleep(1)
+        pool_path = ("//sys/scheduler/orchid/scheduler/scheduling_info_per_pool_tree/default/"
+                     "fair_share_info/pools/with_operation_count_limit")
+        wait(lambda: yt.exists(pool_path) and yt.get(pool_path + "/max_operation_count") == 1)
 
-        try:
+        with set_config_option("start_operation_retries/total_timeout", 120000):
             table = TEST_DIR + "/table"
             yt.write_table(table, [{"x": 1}, {"x": 2}])
 
-            def run_operation(index):
-                return yt.run_map(
-                    "cat; sleep 5",
-                    table,
-                    TEST_DIR + "/output_" + str(index),
-                    # File is used to test toucher.
-                    local_files=get_test_file_path("capitalize_b.py"),
-                    sync=False,
-                    spec={"pool": "with_operation_count_limit"})
+            job_events = create_job_events()
 
-            ops = []
-            start_time = time.time()
-            ops.append(run_operation(1))
-            assert time.time() - start_time < 5.0
-            ops.append(run_operation(2))
-            assert time.time() - start_time > 5.0
+            class RetryingMapSpecBuilder(MapSpecBuilder):
+                retried = False
 
-            for op in ops:
-                op.wait()
+                def get_toucher(self, client=None):
+                    touch = super().get_toucher(client=client)
 
-            assert time.time() - start_time > 10.0
+                    def on_retry():
+                        touch()
+                        if not self.retried:
+                            job_events.release_breakpoint()
+                            self.retried = True
 
-        finally:
-            yt.config["start_operation_request_timeout"] = old_value
+                    return on_retry
+
+            second_spec = (
+                RetryingMapSpecBuilder()
+                .input_table_paths(table)
+                .output_table_paths(TEST_DIR + "/output_2")
+                .pool("with_operation_count_limit")
+                .begin_mapper()
+                .command("cat")
+                .file_paths(yt.LocalFile(get_test_file_path("capitalize_b.py")))
+                .end_mapper()
+            )
+            first = yt.run_map(
+                job_events.with_breakpoint("BREAKPOINT; cat"),
+                table,
+                TEST_DIR + "/output_1",
+                sync=False,
+                spec={"pool": "with_operation_count_limit"},
+            )
+            try:
+                job_events.wait_breakpoint()
+                second = yt.run_operation(second_spec, sync=False)
+            finally:
+                if not second_spec.retried:
+                    job_events.release_breakpoint()
+
+            assert second_spec.retried
+            first.wait(timeout=120000)
+            second.wait(timeout=120000)
 
     @authors("ignat")
     def test_enable_logging_failed_operation(self):
@@ -1920,19 +1936,7 @@ class TestOperationsTmpfs(object):
             yt.config["operation_tracker"]["stderr_download_thread_count"] = old_thread_count
 
         binary = get_test_file_path("stderr_download.py")
-        process = subprocess.Popen([get_python(), binary, operation.id], env=self.env, stderr=subprocess.PIPE)
-
-        time.sleep(0.5)
-        os.kill(process.pid, signal.SIGINT)
-
-        timeout = 5.0
-        start_time = time.time()
-        while time.time() - start_time < timeout:
-            if process.poll() is not None:
-                break
-            time.sleep(0.05)
-        else:
-            assert False, "Process did not terminate after {0:.2f} seconds".format(timeout)
+        subprocess.check_call([get_python(), binary, operation.id], env=self.env, timeout=30)
 
     @authors("sandello", "ignat")
     @add_failed_operation_stderrs_to_error_message

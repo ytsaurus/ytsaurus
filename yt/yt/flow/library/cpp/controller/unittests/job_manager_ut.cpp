@@ -47,6 +47,8 @@
 namespace NYT::NFlow::NController {
 namespace {
 
+using NYT::ToProto;
+
 constexpr TDuration MaxBalanceWait = TDuration::Seconds(10);
 constexpr TDuration MinBalanceStep = TDuration::MilliSeconds(100);
 constexpr int MaxThreads = 50;
@@ -1040,11 +1042,11 @@ public:
             if (!status->CurrentJobStatus) {
                 status->CurrentJobStatus = New<TJobStatus>();
             }
-            status->CurrentJobStatus->JobId = *partition->CurrentJobId;
-            status->CurrentJobStatus->IsFinished = true;
-            status->CurrentJobStatus->Error = TError(NFlow::EErrorCode::GracefulShutdown, "Job finished by graceful shutdown signal");
-            status->CurrentJobStatus->Epoch = 1;
-            status->CurrentJobStatus->UpdateTime = TInstant::Now();
+            ToProto(status->CurrentJobStatus->mutable_job_id(), *partition->CurrentJobId);
+            status->CurrentJobStatus->set_is_finished(true);
+            ToProto(status->CurrentJobStatus->mutable_error(), TError(NFlow::EErrorCode::GracefulShutdown, "Job finished by graceful shutdown signal"));
+            status->CurrentJobStatus->set_epoch(1);
+            status->CurrentJobStatus->set_update_time(TInstant::Now().MicroSeconds());
         }
 
         FlowView->State->StartMutation();
@@ -1159,11 +1161,15 @@ public:
         auto partitionJobStatus = New<TPartitionJobStatus>();
         partitionJobStatus->CurrentJobStatus = New<TJobStatus>();
         auto& status = partitionJobStatus->CurrentJobStatus;
-        status->JobId = GetJob(partitionId)->JobId;
-        status->StartTime = startTime;
-        status->PerformanceMetrics->CpuUsage10m = cpuUsage10m;
-        status->PerformanceMetrics->CpuUsage30s = cpuUsage10m.value_or(BaseCpuLoad) * 2;
-        status->PerformanceMetrics->MetricsStartTime = metricsStartTime;
+        ToProto(status->mutable_job_id(), GetJob(partitionId)->JobId);
+        status->set_start_time(startTime.MicroSeconds());
+        if (cpuUsage10m) {
+            status->mutable_performance_metrics()->set_cpu_usage_10m(*cpuUsage10m);
+        }
+        status->mutable_performance_metrics()->set_cpu_usage_30s(cpuUsage10m.value_or(BaseCpuLoad) * 2);
+        if (metricsStartTime) {
+            status->mutable_performance_metrics()->set_metrics_start_time(metricsStartTime->MicroSeconds());
+        }
         FlowView->Feedback->PartitionJobStatuses[partitionId] = partitionJobStatus;
         return status;
     }
@@ -1175,9 +1181,9 @@ public:
     {
         for (const auto& partitionId : GetPartitionIds()) {
             auto status = SetJobStatus(partitionId, cpuUsage, TInstant::Now() - TDuration::Hours(1), TInstant::Now() - TDuration::Minutes(25));
-            status->PerformanceMetrics->MessagesPerSecond10m = messagesPerSecond;
-            status->PerformanceMetrics->FlowCoreVersion = TestFlowCoreVersion;
-            status->PerformanceMetrics->PipelineSpecVersion = pipelineSpecVersion;
+            status->mutable_performance_metrics()->set_messages_per_second_10m(messagesPerSecond);
+            status->mutable_performance_metrics()->set_flow_core_version(std::string(TestFlowCoreVersion));
+            status->mutable_performance_metrics()->set_pipeline_spec_version(pipelineSpecVersion.Underlying());
         }
     }
 
@@ -1254,7 +1260,7 @@ public:
                 continue;
             }
             auto partitionJobStatus = FlowView->Feedback->PartitionJobStatuses.at(job->PartitionId);
-            result[job->WorkerAddress] += *(partitionJobStatus->CurrentJobStatus->PerformanceMetrics->CpuUsage10m);
+            result[job->WorkerAddress] += partitionJobStatus->CurrentJobStatus->performance_metrics().cpu_usage_10m();
         }
         return result;
     }
@@ -1264,9 +1270,9 @@ public:
         for (const auto& [jobId, job] : FlowView->State->ExecutionSpec->Layout->Jobs) {
             auto partitionJobStatus = New<TPartitionJobStatus>();
             partitionJobStatus->CurrentJobStatus = New<TJobStatus>();
-            partitionJobStatus->CurrentJobStatus->JobId = jobId;
-            partitionJobStatus->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = BaseCpuLoad;
-            partitionJobStatus->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
+            ToProto(partitionJobStatus->CurrentJobStatus->mutable_job_id(), jobId);
+            partitionJobStatus->CurrentJobStatus->mutable_performance_metrics()->set_cpu_usage_10m(BaseCpuLoad);
+            partitionJobStatus->CurrentJobStatus->set_start_time((TInstant::Now() - TDuration::Hours(1)).MicroSeconds());
 
             FlowView->Feedback->PartitionJobStatuses[job->PartitionId] = partitionJobStatus;
         }
@@ -1314,9 +1320,9 @@ public:
         return std::ranges::max(range) - std::ranges::min(range);
     }
 
-    static TJobEntityLimitStatus& GetInputBufferLimit(const TJobStatusPtr& status, TStringBuf streamId)
+    static TJobStatus::TJobEntityLimitStatus& GetInputBufferLimit(const TJobStatusPtr& status, TStringBuf streamId)
     {
-        return status->InputLimits[std::string(InputBufferBytesLimitType)][TStreamId(streamId)];
+        return (*(*status->mutable_input_limits())[std::string(InputBufferBytesLimitType)].mutable_streams())[std::string(streamId)];
     }
 
     void BalanceWithMemoryWeight(const std::function<void(const TJobPtr&, const TJobStatusPtr&)>& fill)
@@ -1330,9 +1336,9 @@ public:
             for (const auto& [jobId, job] : FlowView->State->ExecutionSpec->Layout->Jobs) {
                 auto status = New<TPartitionJobStatus>();
                 status->CurrentJobStatus = New<TJobStatus>();
-                status->CurrentJobStatus->JobId = jobId;
-                status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = BaseCpuLoad;
-                status->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
+                ToProto(status->CurrentJobStatus->mutable_job_id(), jobId);
+                status->CurrentJobStatus->mutable_performance_metrics()->set_cpu_usage_10m(BaseCpuLoad);
+                status->CurrentJobStatus->set_start_time((TInstant::Now() - TDuration::Hours(1)).MicroSeconds());
                 fill(job, status->CurrentJobStatus);
                 FlowView->Feedback->PartitionJobStatuses[job->PartitionId] = status;
             }
@@ -1353,13 +1359,13 @@ public:
         for (const auto& [jobId, job] : FlowView->State->ExecutionSpec->Layout->Jobs) {
             auto partitionJobStatus = New<TPartitionJobStatus>();
             partitionJobStatus->CurrentJobStatus = New<TJobStatus>();
-            partitionJobStatus->CurrentJobStatus->JobId = jobId;
+            ToProto(partitionJobStatus->CurrentJobStatus->mutable_job_id(), jobId);
             if (slowWorkerAddresses.contains(job->WorkerAddress)) {
-                partitionJobStatus->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = slowWorkerFactor * BaseCpuLoad;
+                partitionJobStatus->CurrentJobStatus->mutable_performance_metrics()->set_cpu_usage_10m(slowWorkerFactor * BaseCpuLoad);
             } else {
-                partitionJobStatus->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = BaseCpuLoad;
+                partitionJobStatus->CurrentJobStatus->mutable_performance_metrics()->set_cpu_usage_10m(BaseCpuLoad);
             }
-            partitionJobStatus->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
+            partitionJobStatus->CurrentJobStatus->set_start_time((TInstant::Now() - TDuration::Hours(1)).MicroSeconds());
 
             FlowView->Feedback->PartitionJobStatuses[job->PartitionId] = partitionJobStatus;
         }
@@ -1431,9 +1437,9 @@ public:
 
             auto partitionJobStatus = New<TPartitionJobStatus>();
             partitionJobStatus->CurrentJobStatus = New<TJobStatus>();
-            partitionJobStatus->CurrentJobStatus->JobId = GetCurrentJobId(partitionId);
-            partitionJobStatus->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = (GetOrDefault(deviatingPartitions, partitionId, 1.0)) * BaseCpuLoad;
-            partitionJobStatus->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
+            ToProto(partitionJobStatus->CurrentJobStatus->mutable_job_id(), GetCurrentJobId(partitionId));
+            partitionJobStatus->CurrentJobStatus->mutable_performance_metrics()->set_cpu_usage_10m((GetOrDefault(deviatingPartitions, partitionId, 1.0)) * BaseCpuLoad);
+            partitionJobStatus->CurrentJobStatus->set_start_time((TInstant::Now() - TDuration::Hours(1)).MicroSeconds());
 
             FlowView->Feedback->PartitionJobStatuses[partitionId] = partitionJobStatus;
         }
@@ -1626,10 +1632,8 @@ public:
         JobManager->DoPartitioning(FlowView);
 
         for (const auto& [partitionId, partition] : FlowView->State->ExecutionSpec->Layout->Partitions) {
-            auto traverseData = New<TFromPartitionTraverseData>();
-            traverseData->Node = MakeInputNode(/*epoch*/ 1, TSystemTimestamp(100));
             auto status = New<TPartitionJobStatus>();
-            status->LastTraverseData = std::move(traverseData);
+            status->LastTraverseData = TTraverseSnapshot::FromNode(*MakeInputNode(/*epoch*/ 1, TSystemTimestamp(100)));
             FlowView->Feedback->PartitionJobStatuses[partitionId] = std::move(status);
         }
     }
@@ -1742,8 +1746,8 @@ TEST_F(TTraverseIsolationTest, SuccessfulComputationDoesNotRegressWatermark)
         if (partition->ComputationId != TComputationId("healthy")) {
             continue;
         }
-        FlowView->Feedback->PartitionJobStatuses.at(partitionId)->LastTraverseData->Node =
-            MakeInputNode(/*epoch*/ 1, TSystemTimestamp(50));
+        GetOrCrash(FlowView->Feedback->PartitionJobStatuses, partitionId)->LastTraverseData =
+            TTraverseSnapshot::FromNode(*MakeInputNode(/*epoch*/ 1, TSystemTimestamp(50)));
     }
 
     JobManager->AggregateTraverseData(FlowView);
@@ -1854,8 +1858,7 @@ public:
 
         for (size_t index = 0; index < partitionIds.size(); ++index) {
             const auto& partitionId = partitionIds[index];
-            auto traverseData = New<TFromPartitionTraverseData>();
-            traverseData->Node = New<TNodeTraverseData>();
+            auto node = New<TNodeTraverseData>();
             const auto& extendedSpec = GetOrCrash(
                 FlowView->State->ExecutionSpec->ExtendedPipelineSpec->GetValue()->Computations,
                 computationId);
@@ -1864,11 +1867,11 @@ public:
                 stream->Epoch = epochs[index];
                 stream->SystemWatermark = watermarks[index];
                 stream->EventWatermark = watermarks[index];
-                traverseData->Node->Streams[streamId] = std::move(stream);
+                node->Streams[streamId] = std::move(stream);
             }
 
             auto status = New<TPartitionJobStatus>();
-            status->LastTraverseData = std::move(traverseData);
+            status->LastTraverseData = TTraverseSnapshot::FromNode(*node);
             FlowView->Feedback->PartitionJobStatuses[partitionId] = std::move(status);
         }
     }
@@ -1968,20 +1971,21 @@ TEST_F(TInputSystemWatermarkTest, DrainRequiresEverySourceToSuspendAndEveryOutpu
             feedback->CurrentJobId = partition->CurrentJobId;
             feedback->CurrentJobStatusUpdateTime = TInstant::Now();
             auto& report = feedback->CurrentJobStatus = New<TJobStatus>();
-            report->JobId = *partition->CurrentJobId;
-            report->Epoch = execution->GetEpoch();
-            auto& input = report->StreamReports["input"] = New<TStreamProgressReport>();
-            input->SystemWatermark = TSystemTimestamp(900);
-            input->EventWatermark = TSystemTimestamp(800);
-            report->StreamReports["output"] = New<TStreamProgressReport>();
+            ToProto(report->mutable_job_id(), *partition->CurrentJobId);
+            report->set_epoch(execution->GetEpoch());
+            auto& input = GetOrCreateJobStream(report->mutable_stream_reports(), "input");
+            input.mutable_inflight_metrics();
+            input.set_system_watermark(900);
+            input.set_event_watermark(800);
+            GetOrCreateJobStream(report->mutable_stream_reports(), "output").mutable_inflight_metrics();
             auto point = New<TInflightPoint>();
-            point->Epoch = report->Epoch;
+            point->Epoch = report->epoch();
             point->CommitTimestamp = NTransactionClient::TTimestamp(JobManagerContext->TimeProvider->GenerateSeqNo());
             point->Bounds["input"].Empty = partitionId == first;
             point->Bounds["input"].Suspended = partitionId != first || suspended;
             point->Bounds["output"].Empty = partitionId != first || empty;
-            report->InflightHistory = {point};
-            AppendPendingInflightPoints(&batch[report->JobId], {point});
+            SetInflightHistory(report.Get(), std::array{point});
+            AppendPendingInflightPoints(&batch[*partition->CurrentJobId], {point});
         }
         JobManager->AggregateTraverseData(FlowView, batch);
         JobManager->Commit(FlowView);
@@ -2021,10 +2025,10 @@ TEST_F(TInputSystemWatermarkTest, PublishesCommitPointsWithIndependentPartitionT
         feedback->CurrentJobStatusUpdateTime = TInstant::Now();
         feedback->CurrentJobStatus = New<TJobStatus>();
         auto& report = feedback->CurrentJobStatus;
-        report->JobId = *partition->CurrentJobId;
-        report->Epoch = epoch;
+        ToProto(report->mutable_job_id(), *partition->CurrentJobId);
+        report->set_epoch(epoch);
         for (const auto& streamId : GetOrCrash(execution->ExtendedPipelineSpec->GetValue()->Computations, partition->ComputationId)->AllStreamIds) {
-            report->StreamReports[streamId] = New<TStreamProgressReport>();
+            GetOrCreateJobStream(report->mutable_stream_reports(), streamId.Underlying()).mutable_inflight_metrics();
         }
         FlowView->Feedback->PartitionJobStatuses[partitionId] = std::move(feedback);
     }
@@ -2063,13 +2067,13 @@ TEST_F(TInputSystemWatermarkTest, PublishesCommitPointsWithIndependentPartitionT
         point->Epoch = execution->GetEpoch();
         point->CommitTimestamp = timestamp(second, 17);
         auto& report = GetOrCrash(FlowView->Feedback->PartitionJobStatuses, partitionId)->CurrentJobStatus;
-        report->InflightHistory = {point};
         for (const auto& localId : GetOrCrash(execution->ExtendedPipelineSpec->GetValue()->Computations, computation)->AllStreamIds) {
             auto& bounds = point->Bounds[localId];
             bounds.MinEventTimestamp = TSystemTimestamp(event);
             bounds.Empty = streamState == EStreamState::Completed || (streamState == EStreamState::Drained && localId == TStreamId("stream"));
             bounds.Suspended = streamState >= EStreamState::Drained && localId == TStreamId("source");
         }
+        SetInflightHistory(report.Get(), std::array{point});
         batch[*GetOrCrash(layout->Partitions, partitionId)->CurrentJobId].push_back({std::move(point)});
     };
     auto publish = [&] {
@@ -2123,9 +2127,8 @@ TEST_F(TInputSystemWatermarkTest, PublishesCommitPointsWithIndependentPartitionT
     EXPECT_EQ(publish()->GetEventWatermark("result"), TSystemTimestamp(65));
 
     const auto& firstProducer = GetOrCrash(partitions, TComputationId("producer")).front();
-    auto& waiting = GetOrCrash(FlowView->Feedback->PartitionJobStatuses, firstProducer)->CurrentJobStatus->InflightHistory;
-    waiting.back() = CloneYsonStruct(waiting.back());
-    waiting.back()->CommitTimestamp = timestamp(107, 17);
+    auto& waiting = GetOrCrash(FlowView->Feedback->PartitionJobStatuses, firstProducer)->CurrentJobStatus;
+    waiting->mutable_inflight_history(0)->set_commit_timestamp(timestamp(107, 17).Underlying());
     // The current heartbeat identifies a commit whose delta is missing. The old event
     // witness still bounds the child and covers its epoch for drain. GC waits for confirmation.
     EXPECT_EQ(publish()->GetEventWatermark("result"), TSystemTimestamp(65));
@@ -2168,8 +2171,7 @@ TEST_F(TInputSystemWatermarkTest, PublishesCommitPointsWithIndependentPartitionT
 
     add("slow", 0, 110, 200);
     add("slow", 1, 110, 200);
-    waiting.back() = CloneYsonStruct(waiting.back());
-    waiting.back()->CommitTimestamp = timestamp(111, 17);
+    waiting->mutable_inflight_history(0)->set_commit_timestamp(timestamp(111, 17).Underlying());
     publish();
     EXPECT_EQ(FlowView->State->Progress->InputSystemWatermark, TSystemTimestamp(40));
     add("producer", 0, 111, 101, EStreamState::Completed);
@@ -2185,8 +2187,8 @@ TEST_F(TInputSystemWatermarkTest, PublishesCommitPointsWithIndependentPartitionT
     };
     prepareRetry();
     auto& fresh = GetOrCrash(FlowView->Feedback->PartitionJobStatuses, firstProducer)->CurrentJobStatus;
-    fresh = CloneYsonStruct(fresh);
-    fresh->InflightHistory.back()->CommitTimestamp = timestamp(112, 17);
+    fresh = New<TJobStatus>(*fresh);
+    fresh->mutable_inflight_history(0)->set_commit_timestamp(timestamp(112, 17).Underlying());
     publish();
     EXPECT_EQ(GetOrCrash(FlowView->State->Progress->Streams, TStreamId("result"))->Progress->State, EStreamState::Drained);
     EXPECT_EQ(FlowView->State->Progress->InputSystemWatermark, TSystemTimestamp(110));
@@ -2198,9 +2200,11 @@ TEST_F(TInputSystemWatermarkTest, PublishesCommitPointsWithIndependentPartitionT
 
     // A new record revokes the old empty output all the way through the consumer input.
     prepareRetry();
-    fresh = CloneYsonStruct(fresh);
-    fresh->InflightHistory.back()->CommitTimestamp = timestamp(116, 17);
-    fresh->InflightHistory.back()->Bounds["stream"].Empty = false;
+    fresh = New<TJobStatus>(*fresh);
+    auto changed = DecodeInflightPoint(*fresh, fresh->inflight_history(0));
+    changed->CommitTimestamp = timestamp(116, 17);
+    changed->Bounds["stream"].Empty = false;
+    SetInflightHistory(fresh.Get(), std::array{changed});
     publish();
     EXPECT_FALSE(JobManager->CheckPipelineStopped(FlowView));
     EXPECT_EQ(GetOrCrash(FlowView->State->Progress->Streams, TStreamId("result"))->Progress->State, EStreamState::Active);
@@ -2212,8 +2216,8 @@ TEST_F(TInputSystemWatermarkTest, PublishesCommitPointsWithIndependentPartitionT
     // A fresh report without a point revokes drain even if the attempt being retried had complete coverage.
     prepareRetry();
     auto withPoint = fresh;
-    fresh = CloneYsonStruct(fresh);
-    fresh->InflightHistory.clear();
+    fresh = New<TJobStatus>(*fresh);
+    SetInflightHistory(fresh.Get(), {});
     publish();
     EXPECT_FALSE(JobManager->CheckPipelineStopped(FlowView));
 
@@ -2300,23 +2304,22 @@ TEST_F(TJobManagerTest, ParallelWindowScansMatchSerialObservationsAndPublishedSt
             auto& feedback = FlowView->Feedback->PartitionJobStatuses[job->PartitionId] = New<TPartitionJobStatus>();
             auto& report = feedback->CurrentJobStatus = New<TJobStatus>();
             feedback->CurrentJobId = job->JobId;
-            report->JobId = job->JobId;
+            ToProto(report->mutable_job_id(), job->JobId);
             auto point = New<TInflightPoint>();
             point->CommitTimestamp = NTransactionClient::TimestampFromUnixTime(10 + owner);
             point->Bounds.reserve(owner == 0 ? StreamCount : StreamCount * 8);
-            report->StreamReports.reserve(owner == 0 ? StreamCount * 8 : StreamCount);
             int streamIndex = computationId == TComputationId("left") ? 1 : 7;
             for (const auto& stream : computation->AllStreamIds) {
                 auto& bounds = point->Bounds[stream];
                 bounds.Empty = owner == 0 || streamIndex % 2 == 0;
                 bounds.Suspended = owner == 1 || streamIndex % 3 == 0;
-                auto& live = report->StreamReports[stream] = New<TStreamProgressReport>();
-                live->SystemWatermark = TSystemTimestamp(streamIndex + owner);
-                live->EventWatermark = TSystemTimestamp(streamIndex + 2 * owner);
-                live->InflightMetrics->Count = streamIndex + owner;
+                auto& live = GetOrCreateJobStream(report->mutable_stream_reports(), stream.Underlying());
+                live.set_system_watermark(streamIndex + owner);
+                live.set_event_watermark(streamIndex + 2 * owner);
+                live.mutable_inflight_metrics()->set_count(streamIndex + owner);
                 ++streamIndex;
             }
-            report->InflightHistory.push_back(std::move(point));
+            SetInflightHistory(report.Get(), std::array{point});
         }
     }
     FlowView->State->CommitMutation();
@@ -2325,8 +2328,8 @@ TEST_F(TJobManagerTest, ParallelWindowScansMatchSerialObservationsAndPublishedSt
     const auto epoch = execution->GetEpoch();
     for (const auto& [_, status] : FlowView->Feedback->PartitionJobStatuses) {
         status->CurrentJobStatusUpdateTime = TInstant::Max();
-        status->CurrentJobStatus->Epoch = epoch;
-        status->CurrentJobStatus->InflightHistory.back()->Epoch = epoch;
+        status->CurrentJobStatus->set_epoch(epoch);
+        status->CurrentJobStatus->mutable_inflight_history(0)->set_epoch(epoch);
     }
     auto storage = New<TStateManagerMock>();
     auto coordinator = New<NPartitioning::TPartitioningCoordinator>(
@@ -2379,7 +2382,11 @@ TEST_F(TJobManagerTest, ParallelWindowScansMatchSerialObservationsAndPublishedSt
 
         const auto& [partitionId, feedback] = *FlowView->Feedback->PartitionJobStatuses.begin();
         const auto& computationId = GetOrCrash(execution->Layout->Partitions, partitionId)->ComputationId;
-        feedback->CurrentJobStatus->StreamReports.erase(TStreamId("visitor"));
+        auto* reports = feedback->CurrentJobStatus->mutable_stream_reports();
+        ASSERT_GT(reports->ids_size(), 0);
+        ASSERT_EQ(reports->ids(reports->ids_size() - 1), "visitor");
+        reports->mutable_ids()->RemoveLast();
+        reports->mutable_values()->RemoveLast();
         const auto incomplete = CollectWindowObservations(FlowView, coordinator.Get(), {});
         EXPECT_FALSE(incomplete.PartitionReports.contains(computationId));
         EXPECT_EQ(std::ssize(incomplete.PartitionReports), 1);
@@ -2408,11 +2415,11 @@ TEST_F(TInputSystemWatermarkTest, AddsWorkInFuturePartitionsToPublishedMetrics)
     auto& reports = observations.PartitionReports[producer];
     auto partition = New<TJobStatus>();
     for (const auto& streamId : GetOrCrash(execution->ExtendedPipelineSpec->GetValue()->Computations, producer)->AllStreamIds) {
-        partition->StreamReports[streamId] = New<TStreamProgressReport>();
+        GetOrCreateJobStream(partition->mutable_stream_reports(), streamId.Underlying()).mutable_inflight_metrics();
     }
-    const auto& current = GetOrCrash(partition->StreamReports, stream)->InflightMetrics;
-    current->Count = 3;
-    current->ByteSize = 120;
+    auto* current = GetOrCreateJobStream(partition->mutable_stream_reports(), stream.Underlying()).mutable_inflight_metrics();
+    current->set_count(3);
+    current->set_byte_size(120);
     reports.Current.emplace(TPartitionId(TGuid::Create()), std::move(partition));
     auto& future = reports.Future[stream];
     future.Metrics = New<TInflightMetrics>();
@@ -2482,11 +2489,11 @@ protected:
             point->CommitTimestamp = NTransactionClient::TimestampFromUnixTime(second);
             auto& report = Observations_[computation].JobReports[job];
             report = New<TJobStatus>();
-            report->Epoch = point->Epoch;
-            report->InflightHistory = {point};
+            report->set_epoch(point->Epoch);
             for (const auto& stream : extended->AllStreamIds) {
                 point->Bounds[stream].MinEventTimestamp = TSystemTimestamp(second);
             }
+            SetInflightHistory(report.Get(), std::array{point});
             AppendPendingInflightPoints(&Batch_[job], {point});
         }
     }
@@ -2652,13 +2659,13 @@ TEST_F(TInputSystemWatermarkTest, UsesLastKnownSourcePointAcrossMissingCommits)
         }
         const auto& job = GetOrCrash(jobs, computationId);
         const auto& report = GetOrCrash(GetOrCrash(observations, computationId).JobReports, job);
-        report->Epoch = point->Epoch;
+        report->set_epoch(point->Epoch);
         if (delivered) {
-            auto heartbeat = report->InflightHistory;
+            auto heartbeat = ExtractInflightHistory(report.Get());
             heartbeat.push_back(point);
             AppendPendingInflightPoints(&batch[job], heartbeat);
         }
-        report->InflightHistory = {point};
+        SetInflightHistory(report.Get(), std::array{point});
     };
     auto event = [&] (const TWindowProgressResult& result, const TComputationId& computationId) {
         return GetOrCrash(GetOrCrash(result.Streams, computationId), output)->Progress->EventWatermark;
@@ -2772,17 +2779,18 @@ TEST_F(TWindowHistoryTest, PublishesOldestOwnerEpochThroughJobManager)
     auto producerEpoch = epoch;
     for (const auto& [partitionId, partition] : execution->Layout->Partitions) {
         const auto& report = GetOrCrash(Observations_[partition->ComputationId].JobReports, *partition->CurrentJobId);
-        report->JobId = *partition->CurrentJobId;
+        ToProto(report->mutable_job_id(), *partition->CurrentJobId);
         if (partition->ComputationId == producer) {
-            report->Epoch = --producerEpoch;
+            report->set_epoch(--producerEpoch);
         }
-        const auto point = report->GetLatestInflightPoint();
-        point->Epoch = report->Epoch;
+        const auto& point = Batch_[*partition->CurrentJobId].back().Point;
+        point->Epoch = report->epoch();
         point->CommitTimestamp = NTransactionClient::TTimestamp(1);
         for (auto& [stream, bounds] : point->Bounds) {
             bounds.Empty = true;
-            report->StreamReports[stream] = New<TStreamProgressReport>();
+            GetOrCreateJobStream(report->mutable_stream_reports(), stream.Underlying()).mutable_inflight_metrics();
         }
+        SetInflightHistory(report.Get(), std::array{point});
         auto& feedback = FlowView->Feedback->PartitionJobStatuses[partitionId] = New<TPartitionJobStatus>();
         feedback->CurrentJobId = partition->CurrentJobId;
         feedback->CurrentJobStatus = report;
@@ -2823,9 +2831,9 @@ TEST_F(TWindowHistoryTest, DrainWaitsForCurrentEpochAlongTheParentChain)
     addEmptyCommit("producer", 706);
     // The report is newer than the points that cover the parent's cut.
     auto& report = Observations_[TComputationId("producer")].JobReports[job];
-    auto later = CloneYsonStruct(report->InflightHistory.back());
+    auto later = DecodeInflightPoint(*report, report->inflight_history(0));
     later->CommitTimestamp = NTransactionClient::TimestampFromUnixTime(708);
-    report->InflightHistory = {later};
+    SetInflightHistory(report.Get(), std::array{later});
     const auto covered = streamState(711);
     EXPECT_EQ(covered->Epoch, epoch);
     EXPECT_EQ(covered->State, EStreamState::Completed);
@@ -3059,8 +3067,8 @@ TEST_F(TWindowHistoryTest, KeepsParentCommitLimitsWhenOnlyOtherStreamBoundsChang
             bounds.MinEventTimestamp = stream == noise ? noiseEvent : event;
         }
         auto& report = Observations_[computationId].JobReports[job] = New<TJobStatus>();
-        report->Epoch = point->Epoch;
-        report->InflightHistory = {point};
+        report->set_epoch(point->Epoch);
+        SetInflightHistory(report.Get(), std::array{point});
         AppendPendingInflightPoints(&Batch_[job], {point});
     };
     auto addAll = [&] (const TComputationId& computationId, ui64 second, TSystemTimestamp event, TSystemTimestamp noiseEvent) {
@@ -3223,30 +3231,30 @@ TEST_F(TInputSystemWatermarkTest, UnavailableSourceAdvancesItsOutputWithoutAnoth
         point->Epoch = execution->GetEpoch();
         point->CommitTimestamp = timestamp(computationId == TComputationId("external") ? 90 : 100);
         auto report = New<TJobStatus>();
-        report->Epoch = point->Epoch;
-        report->InflightHistory = {point};
+        report->set_epoch(point->Epoch);
         for (const auto& local : GetOrCrash(extended->Computations, computationId)->AllStreamIds) {
             point->Bounds[local].MinEventTimestamp = local == TStreamId("side") ? TSystemTimestamp(65) : TSystemTimestamp(20);
-            report->StreamReports[local] = New<TStreamProgressReport>();
+            GetOrCreateJobStream(report->mutable_stream_reports(), local.Underlying()).mutable_inflight_metrics();
         }
+        SetInflightHistory(report.Get(), std::array{point});
         batch[job].push_back({std::move(point)});
         GetOrCrash(observations, computationId).JobReports.emplace(job, std::move(report));
     }
     auto& healthyReport = observations[sourceId].JobReports[healthyJob] = New<TJobStatus>();
-    healthyReport->Epoch = execution->GetEpoch();
+    healthyReport->set_epoch(execution->GetEpoch());
     ui64 nextHealthyCommit = 100;
     auto process = [&] (ui64 now) {
         for (; nextHealthyCommit <= now; ++nextHealthyCommit) {
             auto point = New<TInflightPoint>();
             point->CommitTimestamp = timestamp(nextHealthyCommit);
-            point->Epoch = healthyReport->Epoch;
+            point->Epoch = healthyReport->epoch();
             for (const auto& stream : GetOrCrash(extended->Computations, sourceId)->AllStreamIds) {
                 auto& bounds = point->Bounds[stream];
                 if (nextHealthyCommit >= 161 && nextHealthyCommit < 165) {
                     bounds.MinEventTimestamp = TSystemTimestamp(110);
                 }
             }
-            healthyReport->InflightHistory = {point};
+            SetInflightHistory(healthyReport.Get(), std::array{point});
             batch[healthyJob].push_back({std::move(point)});
         }
         auto result = tracker.Process(*state, batch, observations, timestamp(now));
@@ -3258,13 +3266,18 @@ TEST_F(TInputSystemWatermarkTest, UnavailableSourceAdvancesItsOutputWithoutAnoth
 
     auto& observed = GetOrCrash(observations, TComputationId("source"));
     const auto& report = GetOrCrash(observed.JobReports, GetOrCrash(jobs, TComputationId("source")));
-    GetOrCrash(report->StreamReports, TStreamId("queue"))->InflightMetrics->UnavailableTimestamp = TSystemTimestamp(150);
+    const auto previous = observed;
+    observed.UnavailableGroups["queue"]["0"] = TSystemTimestamp(120);
+    EXPECT_FALSE(HasSameProgressCoverage(previous, observed));
+    const auto discovered = GetOrCrash(process(130), sourceId);
+    EXPECT_EQ(GetOrCrash(discovered, TStreamId("plain"))->Progress->EventWatermark, TSystemTimestamp(115));
+    GetOrCreateJobStream(report->mutable_stream_reports(), "queue").mutable_inflight_metrics()->set_unavailable_timestamp(150);
     const auto updated = GetOrCrash(process(160), TComputationId("source"));
     const auto& queue = GetOrCrash(updated, TStreamId("queue"));
     EXPECT_EQ(queue->Progress->EventWatermark, TSystemTimestamp(145));
     EXPECT_EQ(queue->Bounds.MinEventTimestamp, TSystemTimestamp(145));
     EXPECT_EQ(queue->Bounds.MinSystemTimestamp, TSystemTimestamp(100));
-    EXPECT_EQ(GetOrCrash(report->InflightHistory.back()->Bounds, TStreamId("queue")).MinEventTimestamp, TSystemTimestamp(20));
+    EXPECT_EQ(GetOrCrash(DecodeInflightPoint(*report, report->inflight_history(0))->Bounds, TStreamId("queue")).MinEventTimestamp, TSystemTimestamp(20));
     EXPECT_EQ(GetOrCrash(updated, TStreamId("plain"))->Progress->EventWatermark, TSystemTimestamp(145));
     EXPECT_EQ(GetOrCrash(updated, TStreamId("plain"))->Progress->SystemWatermark, TSystemTimestamp(100));
     EXPECT_EQ(GetOrCrash(updated, TStreamId("limited"))->Progress->EventWatermark, TSystemTimestamp(65));
@@ -3275,7 +3288,8 @@ TEST_F(TInputSystemWatermarkTest, UnavailableSourceAdvancesItsOutputWithoutAnoth
     EXPECT_EQ(GetOrCrash(constrained, TStreamId("queue"))->Bounds.MinEventTimestamp, TSystemTimestamp(130));
     EXPECT_EQ(GetOrCrash(constrained, TStreamId("plain"))->Progress->EventWatermark, TSystemTimestamp(130));
 
-    GetOrCrash(report->StreamReports, TStreamId("queue"))->InflightMetrics->UnavailableTimestamp.reset();
+    GetOrCreateJobStream(report->mutable_stream_reports(), "queue").mutable_inflight_metrics()->clear_unavailable_timestamp();
+    observed.UnavailableGroups.clear();
     process(180);
     process(220);
 
@@ -3290,12 +3304,13 @@ TEST_F(TInputSystemWatermarkTest, UnavailableSourceAdvancesItsOutputWithoutAnoth
         for (const auto& local : GetOrCrash(extended->Computations, subscriberId)->AllStreamIds) {
             point->Bounds[local] = {};
         }
-        subscriberReport->InflightHistory = {point};
+        SetInflightHistory(subscriberReport.Get(), std::array{point});
         batch[subscriberJob].push_back({std::move(point)});
         const auto streams = process(clockOffset + cut);
         return GetOrCrash(GetOrCrash(streams, subscriberId), TStreamId("plain"))->Progress->EventWatermark;
     };
-    EXPECT_EQ(historicalEvent(159), TSystemTimestamp(20));
+    EXPECT_EQ(historicalEvent(129), TSystemTimestamp(20));
+    EXPECT_EQ(historicalEvent(159), TSystemTimestamp(115));
     EXPECT_EQ(historicalEvent(160), TSystemTimestamp(145));
     // The healthy owner can take over or relinquish the historical minimum between health reports.
     EXPECT_EQ(historicalEvent(161), TSystemTimestamp(110));
@@ -3307,7 +3322,7 @@ TEST_F(TInputSystemWatermarkTest, UnavailableSourceAdvancesItsOutputWithoutAnoth
     observed.FutureBounds.clear();
     process(490);
     const auto& sourceJob = GetOrCrash(jobs, TComputationId("source"));
-    const auto initialPoint = report->InflightHistory.back();
+    const auto initialPoint = DecodeInflightPoint(*report, report->inflight_history(0));
     for (int second = 500; second <= 900; ++second) {
         auto point = CloneYsonStruct(initialPoint);
         point->CommitTimestamp = timestamp(second);
@@ -3316,7 +3331,7 @@ TEST_F(TInputSystemWatermarkTest, UnavailableSourceAdvancesItsOutputWithoutAnoth
         }
         batch[sourceJob].push_back({std::move(point)});
         if (second == 700 || second == 900) {
-            report->InflightHistory = {batch[sourceJob].back().Point};
+            SetInflightHistory(report.Get(), std::array{batch[sourceJob].back().Point});
             process(second + 1);
         }
     }
@@ -3407,11 +3422,11 @@ TEST_F(TInputSystemWatermarkTest, ArchivedLateDataWatermarkTracksChangingPartiti
             point->Bounds[stream].MinEventTimestamp = event;
         }
         const auto& report = GetOrCrash(observations[computationId].JobReports, job);
-        auto heartbeat = report->InflightHistory;
+        auto heartbeat = ExtractInflightHistory(report.Get());
         heartbeat.push_back(point);
         AppendPendingInflightPoints(&batch[job], heartbeat);
-        report->Epoch = point->Epoch;
-        report->InflightHistory = {point};
+        report->set_epoch(point->Epoch);
+        SetInflightHistory(report.Get(), std::array{point});
     };
     auto process = [&] (ui64 second) {
         auto result = tracker.Process(*state, batch, observations, NTransactionClient::TimestampFromUnixTime(second));
@@ -3453,11 +3468,13 @@ TEST_F(TInputSystemWatermarkTest, ArchivedLateDataWatermarkTracksChangingPartiti
     // The unavailable group raises the percentile. The healthy owners still have witnesses at 115.
     const auto setUnavailable = [&] (std::optional<TSystemTimestamp> timestamp) {
         for (int index : {1, 3}) {
-            auto& report = GetOrCrash(observations[sourceId].JobReports, jobs[index])->StreamReports[queue];
-            if (!report) {
-                report = New<TStreamProgressReport>();
+            const auto& report = GetOrCrash(observations[sourceId].JobReports, jobs[index]);
+            auto* metrics = GetOrCreateJobStream(report->mutable_stream_reports(), queue.Underlying()).mutable_inflight_metrics();
+            if (timestamp) {
+                metrics->set_unavailable_timestamp(timestamp->Underlying());
+            } else {
+                metrics->clear_unavailable_timestamp();
             }
-            report->InflightMetrics->UnavailableTimestamp = timestamp;
         }
     };
     setUnavailable(TSystemTimestamp(240));
@@ -3475,6 +3492,23 @@ TEST_F(TInputSystemWatermarkTest, ArchivedLateDataWatermarkTracksChangingPartiti
     // The subscriber uses the last available sample until the next partition commit.
     EXPECT_EQ(query(620)->EventWatermark, TSystemTimestamp(55));
     EXPECT_EQ(query(640)->EventWatermark, TSystemTimestamp(15));
+
+    // Disabled group reports must not refresh the witness for a late partition.
+    auto lateOnly = CloneYsonStruct(spec);
+    GetOrCrash(lateOnly->Computations, sourceId)->WatermarkStrategy->WatermarkGenerator->UnavailablePartitionGroups.Reset();
+    TWindowProgressTracker lateTracker(*lateOnly, *extended);
+    addPoint(sourceId, jobs[0], /*second*/ 1000, TSystemTimestamp(20));
+    lateTracker.Process(*state, batch, observations, NTransactionClient::TimestampFromUnixTime(1000));
+    lateTracker.Commit();
+    batch.clear();
+
+    for (int index = 1; index < 4; ++index) {
+        addPoint(sourceId, jobs[index], /*second*/ 1200, TSystemTimestamp(1200));
+    }
+
+    observations[sourceId].UnavailableGroups[queue]["even"] = TSystemTimestamp(1200);
+    const auto result = lateTracker.Process(*state, batch, observations, NTransactionClient::TimestampFromUnixTime(1200));
+    EXPECT_EQ(GetOrCrash(GetOrCrash(result.Streams, sourceId), output)->Progress->EventWatermark, TSystemTimestamp(1000));
 }
 
 TEST_F(TInputSystemWatermarkTest, SourceCoverageAfterOwnerChangeAndKeyDiscovery)
@@ -3520,11 +3554,11 @@ TEST_F(TInputSystemWatermarkTest, SourceCoverageAfterOwnerChangeAndKeyDiscovery)
         auto point = New<TInflightPoint>();
         point->Epoch = execution->GetEpoch();
         point->CommitTimestamp = NTransactionClient::TimestampFromUnixTime(second);
-        point->Bounds.try_emplace(queue);
-        point->Bounds.try_emplace(output);
+        point->Bounds.emplace(queue, TStreamInflightBounds{});
+        point->Bounds.emplace(output, TStreamInflightBounds{});
         report = New<TJobStatus>();
-        report->Epoch = point->Epoch;
-        report->InflightHistory = {point};
+        report->set_epoch(point->Epoch);
+        SetInflightHistory(report.Get(), std::array{point});
         batch[job].push_back({std::move(point)});
     };
     auto process = [&] (ui64 second) {
@@ -3590,9 +3624,10 @@ TEST_F(TInputSystemWatermarkTest, SourceCoverageAfterOwnerChangeAndKeyDiscovery)
     observed.FutureBounds.clear();
     for (auto job : {replacement, secondJob}) {
         addPoint(job, 115);
-        auto& bounds = GetOrCrash(observed.JobReports, job)->InflightHistory.back()->Bounds;
-        bounds[queue].Empty = true;
-        bounds[output].Empty = true;
+        const auto& point = batch[job].back().Point;
+        point->Bounds[queue].Empty = true;
+        point->Bounds[output].Empty = true;
+        SetInflightHistory(GetOrCrash(observed.JobReports, job).Get(), std::array{point});
     }
     EXPECT_EQ(GetOrCrash(process(120), output)->Progress->State, EStreamState::Active);
 }
@@ -3666,18 +3701,30 @@ TEST_F(TInputSystemWatermarkTest, DoesNotAdvanceWithoutPartitionTraverseData)
     ASSERT_NO_FATAL_FAILURE(SetPartitionTraverseData("consumer", {currentEpoch - 3, currentEpoch - 4}, {TSystemTimestamp(400), TSystemTimestamp(300)}));
     FlowView->State->TraverseData->InputSystemWatermark = TSystemTimestamp(100);
 
+    TPartitionId missingPartitionId;
     for (const auto& [partitionId, partition] : FlowView->State->ExecutionSpec->Layout->Partitions) {
         if (partition->ComputationId == TComputationId("consumer")) {
             ASSERT_EQ(partition->State, EPartitionState::Executing);
-            GetOrCrash(FlowView->Feedback->PartitionJobStatuses, partitionId)->LastTraverseData = nullptr;
+            missingPartitionId = partitionId;
             break;
         }
     }
 
+    ASSERT_TRUE(missingPartitionId);
+    auto& snapshot = GetOrCrash(FlowView->Feedback->PartitionJobStatuses, missingPartitionId)->LastTraverseData;
+    auto savedSnapshot = std::exchange(snapshot, {});
+
     JobManager->AggregateTraverseData(FlowView);
 
+    EXPECT_EQ(FlowView->EphemeralState->PartitionMissingTraverseData, missingPartitionId);
     EXPECT_TRUE(FlowView->EphemeralState->TraverseUncoveredComputations.empty());
     EXPECT_EQ(FlowView->State->TraverseData->InputSystemWatermark, TSystemTimestamp(100));
+
+    snapshot = std::move(savedSnapshot);
+    JobManager->AggregateTraverseData(FlowView);
+
+    EXPECT_FALSE(FlowView->EphemeralState->PartitionMissingTraverseData);
+    EXPECT_EQ(FlowView->State->TraverseData->InputSystemWatermark, TSystemTimestamp(250));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -3761,18 +3808,17 @@ public:
         const auto& extendedSpec = GetOrCrash(
             FlowView->State->ExecutionSpec->ExtendedPipelineSpec->GetValue()->Computations,
             computationId);
-        auto traverseData = New<TFromPartitionTraverseData>();
-        traverseData->Node = New<TNodeTraverseData>();
+        auto node = New<TNodeTraverseData>();
         for (const auto& streamId : extendedSpec->AllStreamIds) {
             auto stream = New<TStreamTraverseData>();
             stream->Epoch = FlowView->State->ExecutionSpec->GetEpoch();
             stream->SystemWatermark = stream->EventWatermark = FlowView->State->CurrentTimestamp;
             fillStream(streamId, stream);
-            traverseData->Node->Streams[streamId] = std::move(stream);
+            node->Streams[streamId] = std::move(stream);
         }
 
         auto status = New<TPartitionJobStatus>();
-        status->LastTraverseData = std::move(traverseData);
+        status->LastTraverseData = TTraverseSnapshot::FromNode(*node);
         FlowView->Feedback->PartitionJobStatuses[partitionId] = std::move(status);
     }
 
@@ -3860,6 +3906,11 @@ TEST_F(TTimerReadyWatermarkTest, ResolvesCurrentTimeTimersPerPartition)
     EXPECT_EQ(timerStream->ReadyWatermark, TSystemTimestamp(700));
     EXPECT_FALSE(timerStream->ReadyWatermarkUnknown);
     EXPECT_EQ(GetStream(EventTimerStreamId)->ReadyWatermark, TSystemTimestamp(800));
+    EXPECT_FALSE(GetStream(EventTimerStreamId)->MinTriggerTimestamp);
+    const auto& metrics = GetOrCrash(FlowView->EphemeralState->StreamTraverseDataMetrics, ConsumerId);
+    EXPECT_EQ(GetOrCrash(metrics, TimerStreamId)->SystemWatermarkMinMaxDifference, 400);
+    EXPECT_EQ(GetOrCrash(metrics, EventTimerStreamId)->SystemWatermarkMinMaxDifference, 100);
+    EXPECT_EQ(GetOrCrash(metrics, TimerStreamId)->EventWatermarkMinMaxDifference, 0);
     EXPECT_FALSE(GetOrCrash(FlowView->State->TraverseData->Streams, InputStreamId)->ReadyWatermark);
 
     const auto& traverseData = FlowView->State->TraverseData;
@@ -3883,11 +3934,11 @@ TEST_F(TTimerReadyWatermarkTest, WindowReportsResolveEachPartitionBeforeMergingT
     auto add = [&] (ui64 system, ui64 trigger) {
         auto report = New<TJobStatus>();
         for (const auto& streamId : ids) {
-            report->StreamReports[streamId] = New<TStreamProgressReport>();
+            GetOrCreateJobStream(report->mutable_stream_reports(), streamId.Underlying()).mutable_inflight_metrics();
         }
-        const auto& timer = GetOrCrash(report->StreamReports, TimerStreamId);
-        timer->SystemWatermark = TSystemTimestamp(system);
-        timer->MinTriggerTimestamp = TSystemTimestamp(trigger);
+        auto& timer = GetOrCreateJobStream(report->mutable_stream_reports(), TimerStreamId.Underlying());
+        timer.set_system_watermark(system);
+        timer.set_min_trigger_timestamp(trigger);
         current.emplace(TPartitionId(TGuid::Create()), std::move(report));
     };
     add(100, 2000);
@@ -3917,23 +3968,23 @@ TEST_F(TTimerReadyWatermarkTest, WindowMetricsMatchTheStreamMajorFold)
             continue;
         }
         report = New<TJobStatus>();
-        report->StreamReports.reserve(partitionIndex % 2 == 0 ? 17 : 127);
         for (const auto& streamId : streamIds) {
             const auto offset = streamId == TimerStreamId ? 5 : 45;
-            auto& stream = report->StreamReports[streamId] = New<TStreamProgressReport>();
-            stream->SystemWatermark = TSystemTimestamp(offset + partitionIndex);
-            stream->EventWatermark = TSystemTimestamp(offset - 1 + partitionIndex);
-            stream->MinTriggerTimestamp = TSystemTimestamp(offset + 2 * partitionIndex);
+            auto& stream = GetOrCreateJobStream(report->mutable_stream_reports(), streamId.Underlying());
+            stream.set_system_watermark(offset + partitionIndex);
+            stream.set_event_watermark(offset - 1 + partitionIndex);
+            stream.set_min_trigger_timestamp(offset + 2 * partitionIndex);
+            auto* metrics = stream.mutable_inflight_metrics();
             if (partitionIndex % 2 == 0) {
-                stream->InflightMetrics->Count = partitionIndex;
-                stream->InflightMetrics->ByteSize = offset;
-                stream->InflightMetrics->UnavailableTimestamp = TSystemTimestamp(partitionIndex);
+                metrics->set_count(partitionIndex);
+                metrics->set_byte_size(offset);
+                metrics->set_unavailable_timestamp(partitionIndex);
             } else {
-                stream->InflightMetrics->ReadyCount = partitionIndex;
-                stream->InflightMetrics->IdleDuration = TDuration::Seconds(partitionIndex);
-                stream->InflightMetrics->LastIdleTimestamp = TSystemTimestamp(offset + partitionIndex);
+                metrics->set_ready_count(partitionIndex);
+                metrics->set_idle_duration(TDuration::Seconds(partitionIndex).MicroSeconds());
+                metrics->set_last_idle_timestamp(offset + partitionIndex);
             }
-            stream->InflightMetrics->ProcessedBytesPerSec = partitionIndex == 1 ? 1e17 : offset;
+            metrics->set_processed_bytes_per_sec(partitionIndex == 1 ? 1e17 : offset);
         }
     }
     auto& future = nodes.Future[TimerStreamId];
@@ -3946,7 +3997,11 @@ TEST_F(TTimerReadyWatermarkTest, WindowMetricsMatchTheStreamMajorFold)
     auto expected = New<TInflightMetrics>();
     auto completed = MakeCompletedInflightMetrics();
     for (const auto& [_, report] : nodes.Current) {
-        const auto& other = report ? GetOrCrash(report->StreamReports, TimerStreamId)->InflightMetrics : completed;
+        auto other = completed;
+        if (report) {
+            other = New<TInflightMetrics>();
+            FromProto(other.Get(), FindJobStream(report->stream_reports(), TimerStreamId.Underlying())->inflight_metrics());
+        }
         InPlaceMergeInflightMetrics(expected, other, EInflightMerge::Sum, /*allowPartial*/ true);
     }
     InPlaceMergeInflightMetrics(expected, future.Metrics, EInflightMerge::Sum, /*allowPartial*/ true);
@@ -4209,6 +4264,38 @@ TEST_F(TJobBalancerTest, SlowBalancingSpreadsConcentratedOnePartitionComputation
         << " single-partition computations piled on one worker";
 }
 
+TEST_F(TJobBalancerTest, SpreadJobsWithEqualLoadScores)
+{
+    for (auto state : {EPartitionState::Executing, EPartitionState::Completing, EPartitionState::Interrupting}) {
+        SCOPED_TRACE(ToString(state));
+        Reset();
+        PrepareBalancerTest(4, std::vector<TComputationDescription>(40, {.PartitionCount = 1}));
+
+        if (state == EPartitionState::Executing) {
+            // With memory as the only resource, new jobs have no load estimates.
+            auto dynamicSpec = FlowView->CurrentDynamicSpec->GetValue();
+            dynamicSpec->JobManager->BalanceWeights[EBalanceResource::Cpu] = 0.;
+            dynamicSpec->JobManager->BalanceWeights[EBalanceResource::Memory] = 1.;
+            JobManager->Reconfigure(dynamicSpec);
+        } else {
+            const auto& layout = FlowView->State->ExecutionSpec->Layout;
+            FlowView->State->StartMutation();
+            for (const auto& id : GetPartitionIds()) {
+                auto partition = CloneYsonStruct(GetOrCrash(layout->Partitions, id));
+                partition->State = state;
+                layout->UpdatePartition(partition);
+            }
+            FlowView->State->CommitMutation();
+        }
+
+        DistributeJobs();
+        auto counts = GetJobCountOnWorker();
+        for (int i = 0; i < WorkerCount; ++i) {
+            EXPECT_EQ(counts[GetWorkerAddress(i)], 10);
+        }
+    }
+}
+
 //! Many computations with a single partition each. Per-computation balance is trivial (one
 //! partition), but the partitions must still be spread across all workers. The fast-path stray
 //! distribution used to pick a worker by this-computation load only, which cannot distinguish
@@ -4227,9 +4314,9 @@ TEST_F(TJobBalancerTest, StrayManyOnePartitionComputations)
     for (const auto& [partitionId, partition] : FlowView->State->ExecutionSpec->Layout->Partitions) {
         auto status = New<TPartitionJobStatus>();
         status->CurrentJobStatus = New<TJobStatus>();
-        status->CurrentJobStatus->JobId = GetCurrentJobId(partitionId);
-        status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = BaseCpuLoad;
-        status->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
+        ToProto(status->CurrentJobStatus->mutable_job_id(), GetCurrentJobId(partitionId));
+        status->CurrentJobStatus->mutable_performance_metrics()->set_cpu_usage_10m(BaseCpuLoad);
+        status->CurrentJobStatus->set_start_time((TInstant::Now() - TDuration::Hours(1)).MicroSeconds());
         FlowView->Feedback->PartitionJobStatuses[partitionId] = status;
     }
 
@@ -4274,10 +4361,10 @@ TEST_F(TJobBalancerTest, MemoryWeightedBalancingSpreadsMemoryHeavyPartitions)
         for (const auto& [jobId, job] : FlowView->State->ExecutionSpec->Layout->Jobs) {
             auto status = New<TPartitionJobStatus>();
             status->CurrentJobStatus = New<TJobStatus>();
-            status->CurrentJobStatus->JobId = jobId;
-            status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = BaseCpuLoad;
-            status->CurrentJobStatus->PerformanceMetrics->MemoryUsage30s = memoryByPartition.at(job->PartitionId);
-            status->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
+            ToProto(status->CurrentJobStatus->mutable_job_id(), jobId);
+            status->CurrentJobStatus->mutable_performance_metrics()->set_cpu_usage_10m(BaseCpuLoad);
+            status->CurrentJobStatus->mutable_performance_metrics()->set_memory_usage_30s(memoryByPartition.at(job->PartitionId));
+            status->CurrentJobStatus->set_start_time((TInstant::Now() - TDuration::Hours(1)).MicroSeconds());
             FlowView->Feedback->PartitionJobStatuses[job->PartitionId] = status;
         }
     };
@@ -4336,8 +4423,8 @@ TEST_F(TJobBalancerTest, MemoryWeightedBalancingCountsBufferDemand)
 
     // The measured memory is even everywhere, so only the demand can open the even-load gate.
     BalanceWithMemoryWeight([&] (const TJobPtr& job, const TJobStatusPtr& status) {
-        status->PerformanceMetrics->MemoryUsage30s = UniformMemory;
-        GetInputBufferLimit(status, "input").Demand = GetOrCrash(demandByPartition, job->PartitionId);
+        status->mutable_performance_metrics()->set_memory_usage_30s(UniformMemory);
+        GetInputBufferLimit(status, "input").set_demand(GetOrCrash(demandByPartition, job->PartitionId));
     });
 
     EXPECT_EQ(GetMinMaxDiffJobCount(), 0) << "The workers must still hold two partitions each";
@@ -4356,8 +4443,8 @@ TEST_F(TJobBalancerTest, MemoryWeightedBalancingAddsBufferDemandToMeasuredMemory
 
     BalanceWithMemoryWeight([&] (const TJobPtr& job, const TJobStatusPtr& status) {
         i64 memory = GetOrCrash(memoryByPartition, job->PartitionId);
-        status->PerformanceMetrics->MemoryUsage30s = memory;
-        GetInputBufferLimit(status, "input").Demand = FullMemory - memory;
+        status->mutable_performance_metrics()->set_memory_usage_30s(memory);
+        GetInputBufferLimit(status, "input").set_demand(FullMemory - memory);
     });
 
     EXPECT_EQ(GetWorkerByPartition(), initialWorkerByPartition)
@@ -4378,16 +4465,16 @@ TEST_F(TJobBalancerTest, MemoryWeightedBalancingSumsOnlyInputBufferDemand)
     auto outputByPartition = SplitByWorker(/*onWorker0*/ HeavyDemand, /*elsewhere*/ LightDemand);
 
     BalanceWithMemoryWeight([&] (const TJobPtr& job, const TJobStatusPtr& status) {
-        status->PerformanceMetrics->MemoryUsage30s = UniformMemory;
+        status->mutable_performance_metrics()->set_memory_usage_30s(UniformMemory);
         auto& first = GetInputBufferLimit(status, "first");
-        first.Demand = GetOrCrash(firstDemandByPartition, job->PartitionId);
-        first.Used = GetOrCrash(residentByPartition, job->PartitionId);
+        first.set_demand(GetOrCrash(firstDemandByPartition, job->PartitionId));
+        first.set_used(GetOrCrash(residentByPartition, job->PartitionId));
         auto& second = GetInputBufferLimit(status, "second");
-        second.Demand = GetOrCrash(secondDemandByPartition, job->PartitionId);
-        second.Used = LightDemand;
-        auto& output = status->OutputLimits[std::string(OutputBufferBytesLimitType)][TStreamId("output")];
-        output.Demand = GetOrCrash(outputByPartition, job->PartitionId);
-        output.Used = GetOrCrash(outputByPartition, job->PartitionId);
+        second.set_demand(GetOrCrash(secondDemandByPartition, job->PartitionId));
+        second.set_used(LightDemand);
+        auto& output = (*(*status->mutable_output_limits())[std::string(OutputBufferBytesLimitType)].mutable_streams())["output"];
+        output.set_demand(GetOrCrash(outputByPartition, job->PartitionId));
+        output.set_used(GetOrCrash(outputByPartition, job->PartitionId));
     });
 
     EXPECT_EQ(GetWorkerByPartition(), initialWorkerByPartition)
@@ -4404,8 +4491,8 @@ TEST_F(TJobBalancerTest, MemoryWeightedBalancingChargesOverriddenStreamsWhatThey
     auto usedByPartition = SplitByWorker(/*onWorker0*/ HeavyUsed, /*elsewhere*/ LightUsed);
 
     BalanceWithMemoryWeight([&] (const TJobPtr& job, const TJobStatusPtr& status) {
-        status->PerformanceMetrics->MemoryUsage30s = UniformMemory;
-        GetInputBufferLimit(status, "input").Used = GetOrCrash(usedByPartition, job->PartitionId);
+        status->mutable_performance_metrics()->set_memory_usage_30s(UniformMemory);
+        GetInputBufferLimit(status, "input").set_used(GetOrCrash(usedByPartition, job->PartitionId));
     });
 
     EXPECT_EQ(GetMinMaxDiffJobCount(), 0) << "The workers must still hold two partitions each";
@@ -4424,10 +4511,10 @@ TEST_F(TJobBalancerTest, MemoryWeightedBalancingChargesResidentBytesAboveDemand)
     auto usedByPartition = SplitByWorker(/*onWorker0*/ HeavyUsed, /*elsewhere*/ LightUsed);
 
     BalanceWithMemoryWeight([&] (const TJobPtr& job, const TJobStatusPtr& status) {
-        status->PerformanceMetrics->MemoryUsage30s = UniformMemory;
+        status->mutable_performance_metrics()->set_memory_usage_30s(UniformMemory);
         auto& input = GetInputBufferLimit(status, "input");
-        input.Demand = UniformDemand;
-        input.Used = GetOrCrash(usedByPartition, job->PartitionId);
+        input.set_demand(UniformDemand);
+        input.set_used(GetOrCrash(usedByPartition, job->PartitionId));
     });
 
     EXPECT_EQ(GetMinMaxDiffJobCount(), 0) << "The workers must still hold two partitions each";
@@ -4445,8 +4532,8 @@ TEST_F(TJobBalancerTest, MemoryWeightedBalancingIgnoresBufferLimitWithoutDemand)
     auto limitByPartition = SplitByWorker(/*onWorker0*/ HeavyLimit, /*elsewhere*/ LightLimit);
 
     BalanceWithMemoryWeight([&] (const TJobPtr& job, const TJobStatusPtr& status) {
-        status->PerformanceMetrics->MemoryUsage30s = UniformMemory;
-        GetInputBufferLimit(status, "input").Limit = GetOrCrash(limitByPartition, job->PartitionId);
+        status->mutable_performance_metrics()->set_memory_usage_30s(UniformMemory);
+        GetInputBufferLimit(status, "input").set_limit(GetOrCrash(limitByPartition, job->PartitionId));
     });
 
     EXPECT_EQ(GetMinMaxDiffJobCount(), 0) << "The workers must still hold two partitions each";
@@ -4462,7 +4549,7 @@ TEST_F(TJobBalancerTest, MemoryWeightedBalancingIgnoresBufferDemandWithoutMemory
     auto demandByPartition = SplitByWorker(/*onWorker0*/ HeavyDemand, /*elsewhere*/ LightDemand);
 
     BalanceWithMemoryWeight([&] (const TJobPtr& job, const TJobStatusPtr& status) {
-        GetInputBufferLimit(status, "input").Demand = GetOrCrash(demandByPartition, job->PartitionId);
+        GetInputBufferLimit(status, "input").set_demand(GetOrCrash(demandByPartition, job->PartitionId));
     });
 
     EXPECT_EQ(GetMinMaxDiffJobCount(), 0) << "The workers must still hold two partitions each";
@@ -4492,10 +4579,10 @@ TEST_F(TJobBalancerTest, CpuUnweightedConfigBalancesByMemory)
         for (const auto& [jobId, job] : FlowView->State->ExecutionSpec->Layout->Jobs) {
             auto status = New<TPartitionJobStatus>();
             status->CurrentJobStatus = New<TJobStatus>();
-            status->CurrentJobStatus->JobId = jobId;
-            status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = BaseCpuLoad;
-            status->CurrentJobStatus->PerformanceMetrics->MemoryUsage30s = memoryByPartition.at(job->PartitionId);
-            status->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
+            ToProto(status->CurrentJobStatus->mutable_job_id(), jobId);
+            status->CurrentJobStatus->mutable_performance_metrics()->set_cpu_usage_10m(BaseCpuLoad);
+            status->CurrentJobStatus->mutable_performance_metrics()->set_memory_usage_30s(memoryByPartition.at(job->PartitionId));
+            status->CurrentJobStatus->set_start_time((TInstant::Now() - TDuration::Hours(1)).MicroSeconds());
             FlowView->Feedback->PartitionJobStatuses[job->PartitionId] = status;
         }
     };
@@ -4548,8 +4635,8 @@ TEST_F(TJobBalancerTest, WarmupProtectionHoldsMemoryOnlyMovesUntilCpuMetricsMatu
     auto setLoads = [&] (std::optional<double> cpuUsage10m, TDuration jobAge, bool metricsSteadyPending) {
         for (const auto& [jobId, job] : FlowView->State->ExecutionSpec->Layout->Jobs) {
             auto status = SetJobStatus(job->PartitionId, cpuUsage10m, TInstant::Now() - jobAge, TInstant::Now() - jobAge);
-            status->PerformanceMetrics->MemoryUsage30s = memoryByPartition.at(job->PartitionId);
-            status->PerformanceMetrics->MetricsSteadyPending = metricsSteadyPending;
+            status->mutable_performance_metrics()->set_memory_usage_30s(memoryByPartition.at(job->PartitionId));
+            status->mutable_performance_metrics()->set_metrics_steady_pending(metricsSteadyPending);
         }
     };
 
@@ -4622,10 +4709,10 @@ TEST_F(TJobBalancerTest, MemoryReliefSpreadsSinglePartitionComputations)
         for (const auto& [jobId, job] : FlowView->State->ExecutionSpec->Layout->Jobs) {
             auto status = New<TPartitionJobStatus>();
             status->CurrentJobStatus = New<TJobStatus>();
-            status->CurrentJobStatus->JobId = jobId;
-            status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = BaseCpuLoad;
-            status->CurrentJobStatus->PerformanceMetrics->MemoryUsage30s = memoryByPartition.at(job->PartitionId);
-            status->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
+            ToProto(status->CurrentJobStatus->mutable_job_id(), jobId);
+            status->CurrentJobStatus->mutable_performance_metrics()->set_cpu_usage_10m(BaseCpuLoad);
+            status->CurrentJobStatus->mutable_performance_metrics()->set_memory_usage_30s(memoryByPartition.at(job->PartitionId));
+            status->CurrentJobStatus->set_start_time((TInstant::Now() - TDuration::Hours(1)).MicroSeconds());
             FlowView->Feedback->PartitionJobStatuses[job->PartitionId] = status;
         }
     };
@@ -4721,10 +4808,10 @@ TEST_F(TJobBalancerTest, MemoryReliefSkipsCappedComputationCandidate)
         for (const auto& [partitionId, memory] : memoryByPartition) {
             auto status = New<TPartitionJobStatus>();
             status->CurrentJobStatus = New<TJobStatus>();
-            status->CurrentJobStatus->JobId = GetCurrentJobId(partitionId);
-            status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = BaseCpuLoad;
-            status->CurrentJobStatus->PerformanceMetrics->MemoryUsage30s = memory;
-            status->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
+            ToProto(status->CurrentJobStatus->mutable_job_id(), GetCurrentJobId(partitionId));
+            status->CurrentJobStatus->mutable_performance_metrics()->set_cpu_usage_10m(BaseCpuLoad);
+            status->CurrentJobStatus->mutable_performance_metrics()->set_memory_usage_30s(memory);
+            status->CurrentJobStatus->set_start_time((TInstant::Now() - TDuration::Hours(1)).MicroSeconds());
             FlowView->Feedback->PartitionJobStatuses[partitionId] = status;
         }
     };
@@ -4819,11 +4906,11 @@ TEST_F(TJobBalancerTest, MemoryReliefDoesNotClashWithPersistedSlowActions)
         for (const auto& [partitionId, load] : loadByPartition) {
             auto status = New<TPartitionJobStatus>();
             status->CurrentJobStatus = New<TJobStatus>();
-            status->CurrentJobStatus->JobId = GetCurrentJobId(partitionId);
-            status->CurrentJobStatus->PerformanceMetrics->CpuUsage30s = load.first;
-            status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = load.first;
-            status->CurrentJobStatus->PerformanceMetrics->MemoryUsage30s = load.second;
-            status->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
+            ToProto(status->CurrentJobStatus->mutable_job_id(), GetCurrentJobId(partitionId));
+            status->CurrentJobStatus->mutable_performance_metrics()->set_cpu_usage_30s(load.first);
+            status->CurrentJobStatus->mutable_performance_metrics()->set_cpu_usage_10m(load.first);
+            status->CurrentJobStatus->mutable_performance_metrics()->set_memory_usage_30s(load.second);
+            status->CurrentJobStatus->set_start_time((TInstant::Now() - TDuration::Hours(1)).MicroSeconds());
             FlowView->Feedback->PartitionJobStatuses[partitionId] = status;
         }
     };
@@ -4918,10 +5005,10 @@ TEST_F(TJobBalancerTest, ForeignStrayPartitionsDoNotReleaseTheRebalanceBuffer)
         for (const auto& partitionId : balancedPartitions) {
             auto status = New<TPartitionJobStatus>();
             status->CurrentJobStatus = New<TJobStatus>();
-            status->CurrentJobStatus->JobId = GetCurrentJobId(partitionId);
-            status->CurrentJobStatus->PerformanceMetrics->CpuUsage30s = BaseCpuLoad;
-            status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = BaseCpuLoad;
-            status->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
+            ToProto(status->CurrentJobStatus->mutable_job_id(), GetCurrentJobId(partitionId));
+            status->CurrentJobStatus->mutable_performance_metrics()->set_cpu_usage_30s(BaseCpuLoad);
+            status->CurrentJobStatus->mutable_performance_metrics()->set_cpu_usage_10m(BaseCpuLoad);
+            status->CurrentJobStatus->set_start_time((TInstant::Now() - TDuration::Hours(1)).MicroSeconds());
             feedback->PartitionJobStatuses[partitionId] = status;
         }
         FlowView->Feedback = std::move(feedback);
@@ -5018,10 +5105,10 @@ TEST_F(TJobBalancerTest, MemoryReliefConvergesAcrossThreeWorkers)
         for (const auto& [partitionId, memory] : memoryByPartition) {
             auto status = New<TPartitionJobStatus>();
             status->CurrentJobStatus = New<TJobStatus>();
-            status->CurrentJobStatus->JobId = GetCurrentJobId(partitionId);
-            status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = BaseCpuLoad;
-            status->CurrentJobStatus->PerformanceMetrics->MemoryUsage30s = memory;
-            status->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
+            ToProto(status->CurrentJobStatus->mutable_job_id(), GetCurrentJobId(partitionId));
+            status->CurrentJobStatus->mutable_performance_metrics()->set_cpu_usage_10m(BaseCpuLoad);
+            status->CurrentJobStatus->mutable_performance_metrics()->set_memory_usage_30s(memory);
+            status->CurrentJobStatus->set_start_time((TInstant::Now() - TDuration::Hours(1)).MicroSeconds());
             FlowView->Feedback->PartitionJobStatuses[partitionId] = status;
         }
     };
@@ -5095,10 +5182,10 @@ TEST_F(TJobBalancerTest, OvercountKickEvictsAlongOverloadedResource)
     for (const auto& partitionId : partitionIds) {
         auto status = New<TPartitionJobStatus>();
         status->CurrentJobStatus = New<TJobStatus>();
-        status->CurrentJobStatus->JobId = GetCurrentJobId(partitionId);
-        status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = BaseCpuLoad;
-        status->CurrentJobStatus->PerformanceMetrics->MemoryUsage30s = partitionId == monsterId ? MonsterMemory : LightMemory;
-        status->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
+        ToProto(status->CurrentJobStatus->mutable_job_id(), GetCurrentJobId(partitionId));
+        status->CurrentJobStatus->mutable_performance_metrics()->set_cpu_usage_10m(BaseCpuLoad);
+        status->CurrentJobStatus->mutable_performance_metrics()->set_memory_usage_30s(partitionId == monsterId ? MonsterMemory : LightMemory);
+        status->CurrentJobStatus->set_start_time((TInstant::Now() - TDuration::Hours(1)).MicroSeconds());
         FlowView->Feedback->PartitionJobStatuses[partitionId] = status;
     }
 
@@ -5167,10 +5254,10 @@ TEST_F(TJobBalancerTest, StrayPlacementRoutesByPartitionShape)
     auto setLoad = [&] (const TPartitionId& partitionId, double cpu, double memory) {
         auto status = New<TPartitionJobStatus>();
         status->CurrentJobStatus = New<TJobStatus>();
-        status->CurrentJobStatus->JobId = GetCurrentJobId(partitionId);
-        status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = cpu;
-        status->CurrentJobStatus->PerformanceMetrics->MemoryUsage30s = memory;
-        status->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
+        ToProto(status->CurrentJobStatus->mutable_job_id(), GetCurrentJobId(partitionId));
+        status->CurrentJobStatus->mutable_performance_metrics()->set_cpu_usage_10m(cpu);
+        status->CurrentJobStatus->mutable_performance_metrics()->set_memory_usage_30s(memory);
+        status->CurrentJobStatus->set_start_time((TInstant::Now() - TDuration::Hours(1)).MicroSeconds());
         FlowView->Feedback->PartitionJobStatuses[partitionId] = status;
     };
     setLoad(partitionsByComputation.at(GetComputationId(0))[0], CpuFactor * BaseCpuLoad, LightMemory);
@@ -5256,10 +5343,10 @@ TEST_F(TJobBalancerTest, SlowBalancingSwapPartnerFollowsBottleneckResource)
         for (const auto& [partitionId, memory] : memoryByPartition) {
             auto status = New<TPartitionJobStatus>();
             status->CurrentJobStatus = New<TJobStatus>();
-            status->CurrentJobStatus->JobId = GetCurrentJobId(partitionId);
-            status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = BaseCpuLoad;
-            status->CurrentJobStatus->PerformanceMetrics->MemoryUsage30s = memory;
-            status->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
+            ToProto(status->CurrentJobStatus->mutable_job_id(), GetCurrentJobId(partitionId));
+            status->CurrentJobStatus->mutable_performance_metrics()->set_cpu_usage_10m(BaseCpuLoad);
+            status->CurrentJobStatus->mutable_performance_metrics()->set_memory_usage_30s(memory);
+            status->CurrentJobStatus->set_start_time((TInstant::Now() - TDuration::Hours(1)).MicroSeconds());
             FlowView->Feedback->PartitionJobStatuses[partitionId] = status;
         }
     };
@@ -5312,10 +5399,10 @@ TEST_F(TJobBalancerTest, MemoryUnweightedBalancingIgnoresMemory)
         for (const auto& [jobId, job] : FlowView->State->ExecutionSpec->Layout->Jobs) {
             auto status = New<TPartitionJobStatus>();
             status->CurrentJobStatus = New<TJobStatus>();
-            status->CurrentJobStatus->JobId = jobId;
-            status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = BaseCpuLoad;
-            status->CurrentJobStatus->PerformanceMetrics->MemoryUsage30s = memoryByPartition.at(job->PartitionId);
-            status->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
+            ToProto(status->CurrentJobStatus->mutable_job_id(), jobId);
+            status->CurrentJobStatus->mutable_performance_metrics()->set_cpu_usage_10m(BaseCpuLoad);
+            status->CurrentJobStatus->mutable_performance_metrics()->set_memory_usage_30s(memoryByPartition.at(job->PartitionId));
+            status->CurrentJobStatus->set_start_time((TInstant::Now() - TDuration::Hours(1)).MicroSeconds());
             FlowView->Feedback->PartitionJobStatuses[job->PartitionId] = status;
         }
     };
@@ -5467,7 +5554,7 @@ TEST_F(TJobBalancerTest, HistoryHoldsPartitionWeightUntilMetricsMature)
     EXPECT_NEAR(complexities.at(heavyId) / complexities.at(otherId), 20.0, 1e-6);
 
     // A 10-minute rate of a first iteration that outlived the window is initialization, not weight.
-    SetJobStatus(heavyId, 40 * BaseCpuLoad)->PerformanceMetrics->MetricsSteadyPending = true;
+    SetJobStatus(heavyId, 40 * BaseCpuLoad)->mutable_performance_metrics()->set_metrics_steady_pending(true);
     complexities = GetComplexities();
     EXPECT_NEAR(complexities.at(heavyId) / complexities.at(otherId), 20.0, 1e-6);
     SetJobStatus(heavyId, /*cpuUsage10m*/ std::nullopt, /*startTime*/ TInstant::Now());
@@ -5590,9 +5677,9 @@ TEST_F(TJobBalancerTest, JobRemovalSavesMetricsHistory)
     auto immatureId = partitionIds[4];
     auto matureWorker = GetJob(matureId)->WorkerAddress;
     SetJobStatus(immatureId, 8 * BaseCpuLoad, TInstant::Now() - TDuration::Hours(1), TInstant::Now() - TDuration::Minutes(15));
-    SetJobStatus(matureId, 7 * BaseCpuLoad)->PerformanceMetrics->MessagesPerSecond10m = 42;
+    SetJobStatus(matureId, 7 * BaseCpuLoad)->mutable_performance_metrics()->set_messages_per_second_10m(42);
     SetJobStatus(youngId, std::nullopt, TInstant::Now());
-    SetJobStatus(initializingId, 9 * BaseCpuLoad)->PerformanceMetrics->MetricsSteadyPending = true;
+    SetJobStatus(initializingId, 9 * BaseCpuLoad)->mutable_performance_metrics()->set_metrics_steady_pending(true);
     SetJobStatus(stoppedId, 5 * BaseCpuLoad);
 
     FlowView->State->StartMutation();
@@ -5788,7 +5875,7 @@ TEST_F(TJobBalancerTest, PartitionIsMovableOnceMetricsMature)
     SetJobStatus(partitionId, BaseCpuLoad);
     EXPECT_TRUE(movable());
     // A first iteration longer than the windows: the rate exists but describes initialization.
-    SetJobStatus(partitionId, BaseCpuLoad)->PerformanceMetrics->MetricsSteadyPending = true;
+    SetJobStatus(partitionId, BaseCpuLoad)->mutable_performance_metrics()->set_metrics_steady_pending(true);
     EXPECT_FALSE(movable());
 
     SetJobStatus(partitionId, std::nullopt);
@@ -6415,12 +6502,10 @@ TEST_F(TJobBalancerTest, WorkerGroupAsync)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-// Helper: simulate a job finishing for a given partition with the supplied error.
-// Sets IsFinished=true and records the JobId in the status so CheckCompletedPartitions can pick it up.
-[[maybe_unused]] void SimulateJobFinished(
+void SimulateJobFinished(
     const TFlowViewPtr& flowView,
     const TPartitionId& partitionId,
-    TError error = {})
+    const TError& error)
 {
     const auto& layout = flowView->State->ExecutionSpec->Layout;
     const auto& partition = layout->Partitions.at(partitionId);
@@ -6434,12 +6519,12 @@ TEST_F(TJobBalancerTest, WorkerGroupAsync)
     if (!status->CurrentJobStatus) {
         status->CurrentJobStatus = New<TJobStatus>();
     }
-    status->CurrentJobStatus->JobId = jobId;
-    status->CurrentJobStatus->IsFinished = true;
-    status->CurrentJobStatus->Error = std::move(error);
+    ToProto(status->CurrentJobStatus->mutable_job_id(), jobId);
+    status->CurrentJobStatus->set_is_finished(true);
+    ToProto(status->CurrentJobStatus->mutable_error(), error);
     // Epoch must be non-zero: UpdatePartition asserts StateEpoch != 0.
-    status->CurrentJobStatus->Epoch = 1;
-    status->CurrentJobStatus->UpdateTime = TInstant::Now();
+    status->CurrentJobStatus->set_epoch(1);
+    status->CurrentJobStatus->set_update_time(TInstant::Now().MicroSeconds());
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -6462,13 +6547,13 @@ TEST_F(TJobBalancerTest, KeyCountFailureSnapshotSurvivesOrdinaryCleanup)
     SimulateJobFinished(FlowView, partition->PartitionId, TError(NFlow::EErrorCode::PartitionKeyLimitExceeded, "Key limit"));
     auto& status = FlowView->Feedback->PartitionJobStatuses[partition->PartitionId]->CurrentJobStatus;
     const auto key = *partition->LowerKey == MinKey() ? MakeKey(0u) : *partition->LowerKey;
-    status->ObservedKeys = THashMap<TKey, TInstant>{{key, TInstant::Now()}};
+    ToProto(status->mutable_observed_keys(), THashMap<TKey, TInstant>{{key, TInstant::Now()}});
     FlowView->State->StartMutation();
     JobManager->BeginIteration(FlowView);
     JobManager->RemoveFailedJobs(FlowView);
     FlowView->State->CommitMutation();
     EXPECT_TRUE(layout->Jobs.contains(jobId));
-    EXPECT_EQ(status->ObservedKeys->size(), 1u);
+    EXPECT_EQ(status->observed_keys().entries().size(), 1u);
 }
 
 TEST_F(TJobBalancerTest, GracefulShutdownErrorJobCompletesOnTargetWorker)
@@ -7465,11 +7550,11 @@ TEST_F(TJobBalancerTest, PreloadAddActionAppliedToWorkerSpecs)
         // Add partition job status so the balancer has metrics.
         auto partitionJobStatus = New<TPartitionJobStatus>();
         partitionJobStatus->CurrentJobStatus = New<TJobStatus>();
-        partitionJobStatus->CurrentJobStatus->JobId = job->JobId;
-        partitionJobStatus->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
+        ToProto(partitionJobStatus->CurrentJobStatus->mutable_job_id(), job->JobId);
+        partitionJobStatus->CurrentJobStatus->set_start_time((TInstant::Now() - TDuration::Hours(1)).MicroSeconds());
         auto inputMetrics = New<TNodeInputMetrics>();
         inputMetrics->Global.MessagesPerSecond = 1.0;
-        partitionJobStatus->CurrentJobStatus->InputMetrics = inputMetrics;
+        ToProto(partitionJobStatus->CurrentJobStatus->mutable_input_metrics(), *inputMetrics);
         FlowView->Feedback->PartitionJobStatuses[partitionId] = partitionJobStatus;
     }
 
@@ -7714,11 +7799,11 @@ TEST_F(TJobBalancerTest, PreloadAddPreservesExistingResources)
 
         auto partitionJobStatus = New<TPartitionJobStatus>();
         partitionJobStatus->CurrentJobStatus = New<TJobStatus>();
-        partitionJobStatus->CurrentJobStatus->JobId = job->JobId;
-        partitionJobStatus->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
+        ToProto(partitionJobStatus->CurrentJobStatus->mutable_job_id(), job->JobId);
+        partitionJobStatus->CurrentJobStatus->set_start_time((TInstant::Now() - TDuration::Hours(1)).MicroSeconds());
         auto inputMetrics = New<TNodeInputMetrics>();
         inputMetrics->Global.MessagesPerSecond = 1.0;
-        partitionJobStatus->CurrentJobStatus->InputMetrics = inputMetrics;
+        ToProto(partitionJobStatus->CurrentJobStatus->mutable_input_metrics(), *inputMetrics);
         FlowView->Feedback->PartitionJobStatuses[partitionId] = partitionJobStatus;
     }
 

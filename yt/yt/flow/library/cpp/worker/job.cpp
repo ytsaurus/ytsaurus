@@ -14,6 +14,7 @@
 #include <yt/yt/flow/library/cpp/common/computation.h>
 #include <yt/yt/flow/library/cpp/common/distributing_tracker.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
+#include <yt/yt/flow/library/cpp/common/job_status.h>
 #include <yt/yt/flow/library/cpp/common/message.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/resource.h>
@@ -63,6 +64,7 @@ namespace NYT::NFlow::NWorker {
 
 using namespace NApi;
 using namespace NConcurrency;
+using NYT::ToProto;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -189,10 +191,7 @@ public:
 
         ThrottlerFactory_->SetQuotaClasses(DynamicJobSpec_->DynamicComputationSpec->GetThrottlerQuotaClasses());
 
-        const auto& pivotFinder = JobSpec_->ComputationSpec->PivotFinder;
-        if (pivotFinder.PartCount >= 2) {
-            RemedianSplitter_.emplace(pivotFinder.PartCount, pivotFinder.WindowSize);
-        }
+        ReconfigureInputBuffer(/*specChanged*/ false);
     }
 
     TFuture<void> Start() override
@@ -213,6 +212,7 @@ public:
 
         StartTime_ = TInstant::Now();
         YT_TLOG_INFO("Job execution started");
+
         ExecutorFiberFuture_ = BIND(&TJob::ExecutorFiber, MakeStrong(this))
             .AsyncVia(JobSerializedInvoker_)
             .Run()
@@ -231,6 +231,7 @@ public:
                 YT_TLOG_ERROR("Job execution failed")
                     .With(result);
             }
+
             InitializePromise_.TrySet(result);
             IsFinished_ = true;
             FinishTime_ = TInstant::Now();
@@ -264,6 +265,7 @@ public:
             .With("NewSpecGeneration", specGeneration)
             .With("Draining", dynamicJobSpec->DynamicComputationSpec->Draining);
 
+        const bool specChanged = *DynamicJobSpec_->DynamicComputationSpec != *dynamicJobSpec->DynamicComputationSpec;
         SpecGeneration_ = specGeneration;
         DynamicJobSpec_ = std::move(dynamicJobSpec);
         YT_VERIFY(InitializePromise_.IsSet());
@@ -278,7 +280,7 @@ public:
         YT_VERIFY(Computation_);
         Computation_->Reconfigure(dynamicComputationContext);
 
-        InputBuffer_->Reconfigure(DynamicJobSpec_->DynamicComputationSpec);
+        ReconfigureInputBuffer(specChanged);
 
         YT_TLOG_DEBUG("Job reconfiguration completed")
             .With("Draining", DynamicJobSpec_->DynamicComputationSpec->Draining);
@@ -323,7 +325,11 @@ public:
         YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(ControlSerializedInvoker_);
 
         YT_VERIFY(InitializePromise_.IsSet());
-        SetInputProgress(Computation_, progress);
+
+        InputProgress_ = std::move(progress);
+        SetInputProgress(Computation_, InputProgress_);
+        ReconfigureInputBuffer(/*specChanged*/ false);
+
         YT_TLOG_DEBUG("Input progress updated");
     }
 
@@ -392,29 +398,33 @@ public:
         return InputBuffer_->GetMinOrderingKey();
     }
 
-    TFuture<TJobStatusPtr> GetStatus() override
+    TFuture<TWorkerJobStatusPtr> GetStatus(TProtobufArenaPtr arena) override
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
 
-        return BIND_NO_PROPAGATE(&TJob::GetStatusSync, MakeStrong(this))
+        return BIND_NO_PROPAGATE(&TJob::GetStatusSync, MakeStrong(this), std::move(arena))
             .AsyncVia(ControlSerializedInvoker_)
             .Run()
             .ToUncancelable();
     }
 
-    TJobStatusPtr GetStatusSync()
+    TWorkerJobStatusPtr GetStatusSync(const TProtobufArenaPtr& arena)
     {
         YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(ControlSerializedInvoker_);
 
-        auto status = New<TJobStatus>();
-        status->JobId = GetJobId();
-        status->IsFinished = IsFinished_;
-        status->StartTime = StartTime_;
-        status->FinishTime = FinishTime_;
-        status->UpdateTime = TInstant::Now();
-        status->Error = ResultError_;
-
-        status->Epoch = SpecGeneration_;
+        auto status = CreateWorkerJobStatus(arena);
+        ToProto(status->mutable_job_id(), GetJobId());
+        status->set_is_finished(IsFinished_);
+        status->set_start_time(StartTime_.MicroSeconds());
+        if (FinishTime_) {
+            status->set_finish_time(FinishTime_->MicroSeconds());
+        }
+        auto now = TInstant::Now();
+        status->set_update_time(now.MicroSeconds());
+        status->set_epoch(SpecGeneration_);
+        if (!ResultError_.IsOK()) {
+            ToProto(status->mutable_error(), ResultError_);
+        }
 
         if (InitializePromise_.IsSetOK()) {
             try {
@@ -422,66 +432,65 @@ public:
                 if (!computationStatus->InflightHistory.empty()) {
                     Computation_->TrimInflightHistory(computationStatus->InflightHistory.back()->CommitTimestamp);
                 }
-                if (JobSpec_->ProgressMode == EProgressMode::InflightWindows && status->Error.IsOK()) {
-                    status->InflightHistory = std::move(computationStatus->InflightHistory);
-                    status->StreamReports = std::move(computationStatus->StreamReports);
-                }
-                status->ObservedKeys = std::move(computationStatus->ObservedKeys);
+                FillJobStatus(status.get(), *computationStatus, JobSpec_->ProgressMode);
                 RuntimeCounters_->NonEmptyIterationCount.store(computationStatus->NonEmptyIterationCount);
-                if (computationStatus->NodeTraverse) {
-                    auto traverseData = New<TFromPartitionTraverseData>();
-                    traverseData->Node = std::move(computationStatus->NodeTraverse);
-                    status->FromPartitionTraverseData = std::move(traverseData);
+                if (status->has_traverse()) {
                     YT_TLOG_INFO("Report status")
-                        .With("TraverseData", ConvertToYsonString(status->FromPartitionTraverseData, NYson::EYsonFormat::Text));
+                        .With("TraverseData", ConvertToYsonString(status->traverse(), NYson::EYsonFormat::Text));
                 }
-                if (status->FromPartitionTraverseData || !status->StreamReports.empty()) {
-                    if (!FirstProgressReportTime_.has_value()) {
-                        FirstProgressReportTime_ = status->UpdateTime;
+                if (status->has_traverse() || !status->stream_reports().ids().empty()) {
+                    if (!FirstProgressReportTime_) {
+                        FirstProgressReportTime_ = now;
                     }
-                    status->InitedTime = FirstProgressReportTime_;
+                    status->set_inited_time(FirstProgressReportTime_->MicroSeconds());
 
                     if (!JobSpec_->ComputationSpec->InputStreamIds.empty()) {
-                        auto guard = Guard(Lock_);
-                        status->InputMetrics = JobInputMetrics_;
+                        TNodeInputMetricsPtr metrics;
+                        {
+                            auto guard = Guard(Lock_);
+                            metrics = JobInputMetrics_;
+                        }
+                        ToProto(status->mutable_input_metrics(), *metrics);
                     }
                 }
-                status->ProcessingObservation = std::move(computationStatus->ProcessingObservation);
-                status->PartitionStatus = computationStatus->PartitionStatus;
-                status->EpochPartTimes = computationStatus->EpochPartTimes;
-                // Get internal computation limits. Will be enriched later.
-                status->InputLimits = computationStatus->InputLimits;
-                status->OutputLimits = computationStatus->OutputLimits;
-
-                status->RetryableErrors = std::move(JobRootStatusProfiler_->GetStatus().Errors);
+                for (const auto& [component, error] : JobRootStatusProfiler_->GetStatus().Errors) {
+                    ToProto(&(*status->mutable_retryable_errors())[component], error);
+                }
 
                 // Limit/Used/Pending/Demand are all reported in inflated bytes (raw payload plus the
                 // per-message technical cost), so back-pressure and status read in the same units.
-                auto fillBufferLimits = [] (const auto& name, const NFlow::TStreamLimitUsageStateMap& states, auto& allLimits) {
+                auto fillBufferLimits = [] (const auto& name, const NFlow::TStreamLimitUsageStateMap& states, auto* allLimits) {
                     if (states.empty()) {
                         return;
                     }
-                    auto& limits = allLimits[name];
+                    auto* limits = (*allLimits)[std::string(name)].mutable_streams();
                     for (const auto& [streamId, state] : states) {
                         auto usage = state->Read();
-                        auto& entityLimitStatus = limits[streamId];
-                        entityLimitStatus.Limit = state->GetLimitBytes();
-                        entityLimitStatus.Used = usage.GetInflatedInflightBytes(state->GetInflationPerMessage());
-                        entityLimitStatus.Pending = usage.PendingInflatedBytes;
-                        entityLimitStatus.Demand = state->GetDemandBytes();
+                        auto& limit = (*limits)[std::string(streamId.Underlying())];
+                        limit.set_limit(state->GetLimitBytes());
+                        limit.set_used(usage.GetInflatedInflightBytes(state->GetInflationPerMessage()));
+                        limit.set_pending(usage.PendingInflatedBytes);
+                        if (auto demand = state->GetDemandBytes()) {
+                            limit.set_demand(*demand);
+                        } else {
+                            limit.clear_demand();
+                        }
                     }
                 };
 
-                fillBufferLimits(InputBufferBytesLimitType, StreamLimitUsageStates_.Input, status->InputLimits);
-                fillBufferLimits(OutputBufferBytesLimitType, StreamLimitUsageStates_.Output, status->OutputLimits);
+                fillBufferLimits(InputBufferBytesLimitType, StreamLimitUsageStates_.Input, status->mutable_input_limits());
+                fillBufferLimits(OutputBufferBytesLimitType, StreamLimitUsageStates_.Output, status->mutable_output_limits());
             } catch (const std::exception& ex) {
-                status->Error = TError(ex);
-                status->FromPartitionTraverseData = nullptr;
-                status->InflightHistory.clear();
-                status->StreamReports.clear();
-                CancelableContext_->Cancel(status->Error);
+                auto error = TError(ex);
+                ToProto(status->mutable_error(), error);
+                status->clear_traverse();
+                status->clear_inflight_history();
+                status->clear_stream_ids();
+                status->clear_stream_reports();
+                CancelableContext_->Cancel(error);
             }
         }
+
         return status;
     }
 
@@ -645,7 +654,8 @@ private:
     i64 SpecGeneration_;
     const TJobSpecPtr JobSpec_;
     TDynamicJobSpecPtr DynamicJobSpec_;
-    const TJobInputProgress InputProgress_;
+    TJobInputProgress InputProgress_;
+    bool AllInputsDrained_ = false;
     TWatermarkStatePtr WatermarkState_;
 
     TPromise<void> InitializePromise_ = NewPromise<void>();
@@ -677,8 +687,8 @@ private:
 
     TFuture<void> ExecutorFiberFuture_;
 
-    // Serializes RegisterInputBatch off the executor fiber. Every sketch field below through
-    // RemedianSplitter_ is mutated only under this invoker.
+    // #JobSerializedInvoker_ initializes #RemedianSplitter_ before #IComputation::Run().
+    // #MetricsInvoker_ serializes subsequent sketch updates off the executor fiber.
     const IInvokerPtr MetricsInvoker_;
     TKeyHeavyHittersCounterPtr GlobalHeavyHittersCounter_;
     THashMap<TStreamId, TKeyHeavyHittersCounterPtr> StreamHeavyHittersCounters_;
@@ -728,6 +738,12 @@ private:
             Logger,
             Profiler,
             JobRootStatusProfiler_);
+
+        const auto partitioning = DynamicPointerCast<TPartitioningSpec>(Computation_->GetParametersBase());
+        if (auto pivotFinder = JobSpec_->ComputationSpec->ResolvePivotFinder(partitioning)) {
+            RemedianSplitter_.emplace(pivotFinder->PartCount, pivotFinder->WindowSize);
+        }
+
         // Cancellation may finish the executor future before initialization returns.
         InitializePromise_.TrySet();
         YT_TLOG_INFO("Computation::Run started");
@@ -824,6 +840,9 @@ private:
     {
         auto computationContext = New<TComputationContext>();
         computationContext->ComputationSpec = jobSpec->ComputationSpec;
+        if (jobSpec->ExtendedComputationSpec) {
+            computationContext->FrontierDeduplicationInputStreamIds = jobSpec->ExtendedComputationSpec->FrontierDeduplicationInputStreamIds;
+        }
         computationContext->FailureHandlerEnabled = jobSpec->FailureHandlerEnabled;
         computationContext->ProgressMode = jobSpec->ProgressMode;
         computationContext->FlowCoreTarget = jobContext->FlowCoreTarget;
@@ -896,6 +915,44 @@ private:
         SetInputProgress(computation, inputProgress);
 
         return computation;
+    }
+
+    template <class TInputs>
+    bool IsEveryInputDrained(const TInputs& inputs) const
+    {
+        for (const auto& streamId : JobSpec_->ComputationSpec->InputStreamIds) {
+            auto it = inputs.find(streamId);
+            if (it == inputs.end() ||
+                it->second->Epoch != SpecGeneration_ ||
+                it->second->State < EStreamState::Drained)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool IsEveryInputDrained() const
+    {
+        if (JobSpec_->ComputationSpec->InputStreamIds.empty()) {
+            return false;
+        }
+
+        if (const auto* progress = std::get_if<TInputProgress>(&InputProgress_)) {
+            return IsEveryInputDrained(*progress);
+        }
+        return IsEveryInputDrained(std::get<TToPartitionTraverseDataPtr>(InputProgress_)->InputStreams);
+    }
+
+    void ReconfigureInputBuffer(bool specChanged)
+    {
+        const bool allInputsDrained = IsEveryInputDrained();
+        if (!specChanged && allInputsDrained == AllInputsDrained_) {
+            return;
+        }
+
+        AllInputsDrained_ = allInputsDrained;
+        InputBuffer_->Reconfigure(DynamicJobSpec_->DynamicComputationSpec, allInputsDrained);
     }
 
     static void SetInputProgress(const IComputationPtr& computation, const TJobInputProgress& progress)

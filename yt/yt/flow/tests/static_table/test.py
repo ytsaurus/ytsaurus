@@ -219,7 +219,7 @@ class Test(FlowTestBase):
         finite: bool = True,
         desired_table_process_time: datetime.timedelta = datetime.timedelta(seconds=1),
         add_bad_source: bool = False,
-        use_planned_timestamps: bool = False,
+        planned_timestamp_override: str = "disabled",
     ):
         config_path, sink_computation = {
             "swift": (PIPELINE_SWIFT_CONFIG_PATH, "reader"),
@@ -229,7 +229,7 @@ class Test(FlowTestBase):
 
         source_parameters = pipeline_config["spec"]["computations"]["reader"]["source_streams"]["table"]["parameters"]
         source_parameters["finite"] = finite
-        source_parameters["use_planned_timestamps"] = use_planned_timestamps
+        source_parameters["planned_timestamp_override"] = planned_timestamp_override
         if process_directory:
             source_parameters["tables_path"] = f"<cluster=primary>{self.input_dir}"
         else:
@@ -250,7 +250,7 @@ class Test(FlowTestBase):
             }
         )
 
-        if use_planned_timestamps:
+        if planned_timestamp_override != "disabled":
             pipeline_config["dynamic_spec"]["computations"]["reader"]["source_streams"]["table"]["parameters"].update(
                 {
                     "desired_partition_rows_per_second": EVENT_COUNT / 8,
@@ -321,7 +321,7 @@ class Test(FlowTestBase):
         self.prepare_input_table(self.first_input_table)
         pipeline_config_path = self.prepare_pipeline_config(
             pipeline_type=pipeline_type,
-            use_planned_timestamps=True,
+            planned_timestamp_override="both",
             desired_table_process_time=datetime.timedelta(seconds=4),
         )
         before_start = int(datetime.datetime.now(datetime.timezone.utc).timestamp())

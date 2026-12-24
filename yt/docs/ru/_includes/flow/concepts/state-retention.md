@@ -10,7 +10,7 @@
 
 Визитор и аксессор стейта используют одну и ту же колонку. `GetTimestamp()` читает её значение, а `SetTimestamp()` записывает новое. При чтении Flow переводит время в целые секунды Unix, при записи — в единицы, заданные в `format`.
 
-Сообщения могут приходить не по порядку. Чтобы запоздавшее сообщение не сократило срок хранения стейта, сохраняйте максимальный `EventTimestamp` по ключу.
+Сообщения могут приходить не по порядку. Передавайте `EventTimestamp` каждого сообщения в `AdvanceTimestamp()`. Метод обновляет время в стейте, только если новое значение больше текущего. Так запоздавшее сообщение не сократит срок хранения стейта.
 
 {% list tabs group=interface %}
 
@@ -20,17 +20,14 @@
 
   ```cpp
   auto state = State_.GetState(message);
-  if (message->EventTimestamp > state.GetTimestamp()) {
-      state.SetTimestamp(message->EventTimestamp);
-  }
+  state.AdvanceTimestamp(message->EventTimestamp);
   ```
 
 - Python
 
   ```python
   state = ctx.external_state("/user-state", message)
-  if message.event_timestamp > state.get_timestamp():
-      state.set_timestamp(message.event_timestamp)
+  state.advance_timestamp(message.event_timestamp)
   ```
 
 - Go
@@ -40,32 +37,21 @@
   if err != nil {
       return err
   }
-  timestamp, err := state.GetTimestamp()
-  if err != nil {
-      return err
-  }
-  if message.EventTimestamp > timestamp {
-      return state.SetTimestamp(message.EventTimestamp)
-  }
-  return nil
+  return state.AdvanceTimestamp(message.EventTimestamp)
   ```
 
 - Java
 
   ```java
   var state = ctx.getState(StateDescriptors.external("/user-state"), message);
-  if (Long.compareUnsigned(message.getEventTimestamp(), state.getTimestamp()) > 0) {
-      state.setTimestamp(message.getEventTimestamp());
-  }
+  state.advanceTimestamp(message.getEventTimestamp());
   ```
 
 - Kotlin
 
   ```kotlin
   val state = ctx.getState(StateDescriptors.external("/user-state"), message)
-  if (message.eventTimestamp.toULong() > state.getTimestamp().toULong()) {
-      state.setTimestamp(message.eventTimestamp)
-  }
+  state.advanceTimestamp(message.eventTimestamp)
   ```
 
 {% endlist %}

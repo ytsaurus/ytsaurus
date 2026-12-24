@@ -455,6 +455,7 @@ SRCS(
     security_client/proto/user_ypath.proto
 
     sequoia_client/client.cpp
+    sequoia_client/client_cache.cpp
     sequoia_client/connection.cpp
     sequoia_client/helpers.cpp
     sequoia_client/ground_channel_wrapper.cpp
@@ -464,6 +465,7 @@ SRCS(
     sequoia_client/table_descriptor.cpp
     sequoia_client/transaction.cpp
     sequoia_client/transaction_options.cpp
+    sequoia_client/weak_client.cpp
     sequoia_client/write_set.cpp
     sequoia_client/ypath_detail.cpp
 

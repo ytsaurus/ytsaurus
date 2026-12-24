@@ -1899,7 +1899,6 @@ TFuture<TSharedRef> TTabletLookupRequest::RunTabletLookupSession(
 
             YT_VERIFY(lookupSession->VersionedReadOptions_.ReadMode == EVersionedIOMode::Default);
 
-
             TVersionedAdapter adapter(
                 tabletSnapshot,
                 columnMappingInfo,

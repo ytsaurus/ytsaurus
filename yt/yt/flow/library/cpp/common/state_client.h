@@ -69,6 +69,8 @@ public:
 
     //! Writes Unix seconds in the state's configured timestamp format.
     void SetTimestamp(TSystemTimestamp timestamp);
+    //! Writes |timestamp| only if it is later than #GetTimestamp() in Unix seconds.
+    void AdvanceTimestamp(TSystemTimestamp timestamp);
     void Clear();
 };
 
@@ -156,6 +158,9 @@ class TJoinedStateKeyClient
 {
 public:
     TJoinedStateKeyClient() = default;
+
+    //! Direct construction with |T| = void supports #ExtractKeys() and #ResolveKey()
+    //! without binding a payload type. #InitExternalStateClient() requires the actual type.
     explicit TJoinedStateKeyClient(IJoinedStateKeyProviderPtr provider);
 
     TConstStateAccessor<T> GetState(const TKey& key) const;

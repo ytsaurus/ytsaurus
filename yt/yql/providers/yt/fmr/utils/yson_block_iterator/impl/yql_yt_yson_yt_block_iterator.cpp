@@ -1,5 +1,7 @@
 #include "yql_yt_yson_yt_block_iterator.h"
 
+#include <yt/cpp/mapreduce/interface/raw_io_interface/io.h>
+
 #include <yt/yql/providers/yt/fmr/utils/yql_yt_parser_fragment_list_index.h>
 #include <yt/yql/providers/yt/codec/yt_codec_io.h>
 #include <yql/essentials/providers/common/codec/yql_codec.h>

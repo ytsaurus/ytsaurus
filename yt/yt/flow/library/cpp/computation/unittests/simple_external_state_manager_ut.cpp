@@ -23,6 +23,9 @@
 #include <yt/yt/library/query/base/query_preparer.h>
 
 #include <yt/yt/core/concurrency/action_queue.h>
+
+#include <yt/yt/core/misc/collection_helpers.h>
+
 #include <yt/yt/core/ytree/convert.h>
 #include <yt/yt/core/ytree/fluent.h>
 
@@ -356,7 +359,7 @@ TEST(TExternalStateTimestampTest, SetTimestampPreservesOtherColumns)
     EXPECT_THROW(state.SetTimestamp(InfinitySystemTimestamp), std::exception);
     EXPECT_EQ(state.GetTimestamp(), TSystemTimestamp(2));
     state.SetTimestamp(ZeroSystemTimestamp);
-    EXPECT_EQ(state.GetColumnValue<i64>("updated_at"), 0);
+    EXPECT_EQ(state.GetColumn("updated_at").Type, EValueType::Null);
     EXPECT_EQ(state.GetColumnValue<std::string>("data"), "value");
 }
 
@@ -656,14 +659,18 @@ TEST_F(TSimpleExternalStateManagerTest, SyncWithoutPreloadIsNoOp)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TPipelineSpecPtr MakeTwoStateManagersSpec(TStringBuf firstPath, TStringBuf secondPath)
+TPipelineSpecPtr MakeTwoStateManagersSpec(
+    TStringBuf firstPath,
+    TStringBuf secondPath,
+    TStringBuf hashExpression = "farm_hash(key)")
 {
     return ConvertTo<TPipelineSpecPtr>(NYson::TYsonStringBuf(Format(R""""({
         computations = {
             c = {
                 computation_class_name = "NYT::NFlow::TPassthroughComputation";
                 group_by_schema = [
-                    { name = hash; expression = "farm_hash(key)"; type = uint64; required = %%true; sort_order = ascending; };
+                    { name = hash; expression = %Qv; type = uint64;
+                        required = %%true; sort_order = ascending; };
                     { name = key; type = string; sort_order = ascending; };
                 ];
                 key_visitor_streams = { visit = {}; };
@@ -684,6 +691,7 @@ TPipelineSpecPtr MakeTwoStateManagersSpec(TStringBuf firstPath, TStringBuf secon
             t = { schema = [ { name = key; type = string; } ]; };
         };
     })"""",
+        hashExpression,
         firstPath,
         secondPath)));
 }
@@ -693,6 +701,34 @@ TEST(TSimpleExternalStateManagerSpecTest, ExplicitAndImplicitPipelineClusterPath
     EXPECT_THROW_WITH_SUBSTRING(
         ValidatePipelineSpec(MakeTwoStateManagersSpec("<cluster=c>//tmp/state", "//tmp/state"), TSpecValidationContext("c")),
         "claimed for writing");
+}
+
+TEST(TSimpleExternalStateManagerSpecTest, RejectsMessageMetaInGroupingKey)
+{
+    auto spec = MakeTwoStateManagersSpec(
+        "//tmp/first_state",
+        "//tmp/second_state",
+        "farm_hash([$message_id])");
+
+    const auto& computation = GetOrCrash(spec->Computations, TComputationId("c"));
+    auto& managers = computation->ExternalStateManagers;
+
+    for (const auto& [_, manager] : managers) {
+        manager->AutoPreload = false;
+    }
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        ValidatePipelineSpec(spec, {}),
+        "does not support virtual message metadata");
+
+    managers.clear();
+    EXPECT_NO_THROW(ValidatePipelineSpec(spec, {}));
+}
+
+TEST(TSimpleExternalStateManagerSpecTest, AcceptsPayloadOnlyGroupingKey)
+{
+    auto spec = MakeTwoStateManagersSpec("//tmp/first_state", "//tmp/second_state");
+    EXPECT_NO_THROW(ValidatePipelineSpec(spec, {}));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

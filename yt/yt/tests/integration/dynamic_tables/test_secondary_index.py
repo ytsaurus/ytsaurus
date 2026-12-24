@@ -14,6 +14,12 @@ from yt_commands import (
 
 from yt_sequoia_helpers import not_implemented_in_sequoia
 
+from yt_type_helpers import (
+    make_column,
+    make_sorted_column,
+    optional_type,
+)
+
 from yt.test_helpers import assert_items_equal
 
 from yt_chaos_test_base import ChaosTestBase
@@ -476,6 +482,24 @@ class TestSecondaryIndexMaster(TestSecondaryIndexBase):
         self._mount("//tmp/table")
         with raises_yt_error("Cannot create index on a mounted table"):
             self._create_secondary_index()
+
+    @authors("sabdenovch")
+    def test_projection_injective_correspondence(self):
+        schema = [
+            make_sorted_column("key", "int64"),
+            make_column("value", optional_type("int64"), aggregate="sum"),
+        ]
+        self._create_table("//tmp/table", schema)
+        self._create_table("//tmp/secondary", schema)
+
+        with raises_yt_error("cannot have.*injective"):
+            self._create_secondary_index(
+                kind="projection",
+                table_to_index_correspondence="injective")
+
+        index_id, _ = self._create_secondary_index(kind="projection")
+        with raises_yt_error("cannot have.*injective"):
+            set(f"#{index_id}/@table_to_index_correspondence", "injective")
 
     @authors("sabdenovch")
     def test_predicate_and_locks(self):
@@ -1597,6 +1621,53 @@ class TestSecondaryIndexModifications(TestSecondaryIndexBase):
             {"key1": 1, "key2": 2}
         ])
         self._expect_from_index([])
+
+    @authors("sabdenovch")
+    def test_projection_modifications(self):
+        table_schema = [
+            make_sorted_column("keyA", "int64"),
+            make_sorted_column("keyB", "string"),
+            make_column("value", optional_type("int64"), aggregate="sum"),
+            make_column("peak", optional_type("int64"), aggregate="max"),
+            make_column("note", optional_type("string")),
+        ]
+        index_schema = [
+            make_sorted_column("keyB", "string"),
+            make_sorted_column("shard", optional_type("int64")),
+            make_column("value", optional_type("int64"), aggregate="sum"),
+            make_column("peak", optional_type("int64"), aggregate="max"),
+        ]
+        self._create_basic_tables(
+            table_schema=table_schema,
+            index_schema=index_schema,
+            kind="projection",
+            evaluated_columns_schema=[
+                make_column("shard", optional_type("int64"), expression="keyA % 2"),
+            ],
+            mount=True)
+
+        self._insert_rows([
+            {"keyA": 1, "keyB": "x", "value": 2, "peak": 7, "note": "plain"},
+            {"keyA": 3, "keyB": "x", "value": 5, "peak": 4},
+            {"keyA": 2, "keyB": "x", "value": 1, "peak": 9},
+        ], aggregate=True)
+        self._expect_from_index([
+            {"keyB": "x", "shard": 0, "value": 1, "peak": 9},
+            {"keyB": "x", "shard": 1, "value": 7, "peak": 7},
+        ])
+
+        self._insert_rows([
+            {"keyA": 1, "keyB": "x", "value": -3},
+        ], aggregate=True, update=True)
+        self._expect_from_index([
+            {"keyB": "x", "shard": 0, "value": 1, "peak": 9},
+            {"keyB": "x", "shard": 1, "value": 4, "peak": 7},
+        ])
+
+        with raises_yt_error("accepts only aggregate deltas"):
+            self._insert_rows([{"keyA": 5, "keyB": "x", "value": 10}])
+        with raises_yt_error("Cannot delete rows from a table with projection index"):
+            self._delete_rows([{"keyA": 1, "keyB": "x"}])
 
 
 ##################################################################

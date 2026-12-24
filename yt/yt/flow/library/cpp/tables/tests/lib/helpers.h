@@ -2,6 +2,8 @@
 
 #include <yt/yt/flow/library/cpp/pipeline_tables/public.h>
 
+#include <yt/yt/flow/library/cpp/tables/public.h>
+
 #include <yt/yt/client/api/client.h>
 #include <yt/yt/client/api/transaction.h>
 
@@ -10,6 +12,11 @@
 namespace NYT::NFlow::NTables::NTesting {
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TContextPtr CreateTablesContext(
+    const NApi::IClientPtr& client,
+    const NYPath::TYPath& pipelinePath,
+    const NLogging::TLogger& logger);
 
 //! Creates and mounts table |name| under |pipelinePath| from a catalogue definition.
 void CreatePipelineTable(

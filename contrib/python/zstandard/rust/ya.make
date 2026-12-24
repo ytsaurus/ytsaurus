@@ -6,9 +6,9 @@ LICENSE(BSD-3-Clause)
 
 LICENSE_TEXTS(.yandex_meta/licenses.list.txt)
 
-VERSION(0.25.0)
+VERSION(0.26.0)
 
-ORIGINAL_SOURCE(https://files.pythonhosted.org/packages/source/z/zstandard/zstandard-0.25.0.tar.gz)
+ORIGINAL_SOURCE(https://files.pythonhosted.org/packages/source/z/zstandard/zstandard-0.26.0.tar.gz)
 
 NO_COMPILER_WARNINGS()
 

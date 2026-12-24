@@ -51,13 +51,17 @@ bool AreIndexedProtoMessagesEqualByPath(
 
     bool lhsMissing = lhsIndex.IsOutOfBounds(std::ssize(lhs));
     bool rhsMissing = rhsIndex.IsOutOfBounds(std::ssize(rhs));
-    if (lhsMissing || rhsMissing) {
-        return lhsMissing && rhsMissing;
+    if (lhsMissing && rhsMissing) {
+        return true;
+    }
+    if ((lhsMissing || rhsMissing) && suffix.empty()) {
+        return false;
     }
 
+    // As in YSON, a subfield of a missing element equals an absent one.
     return AreScalarAttributesEqualByPath(
-        lhs[lhsIndex.Index],
-        rhs[rhsIndex.Index],
+        lhsMissing ? T::default_instance() : lhs[lhsIndex.Index],
+        rhsMissing ? T::default_instance() : rhs[rhsIndex.Index],
         suffix,
         options);
 }

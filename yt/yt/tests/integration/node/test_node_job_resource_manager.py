@@ -172,7 +172,7 @@ class TestMemoryPressureAtJobProxy(YTEnvSetup):
 
         op = run_sleeping_vanilla()
 
-        wait(lambda: op.get_job_count(state="aborted") > 0, timeout=10)
+        wait(lambda: op.get_job_count(state="aborted") > 0)
         wait(lambda: aborted_job_profiler.get_job_count_delta() == 1)
 
 
@@ -293,6 +293,43 @@ class TestWaitingAllocationsOnResourceAvailabilityChange(YTEnvSetup):
         # resources under the lowered limits and fails. Only a failed attempt arms the
         # retry that a subsequent resource limit increase triggers.
         time.sleep(self.RESOURCE_ACQUISITION_DELAY / 1000 + 2)
+
+    @authors("pogorelov")
+    def test_scheduler_heartbeats_while_allocation_is_waiting(self):
+        node, = ls("//sys/cluster_nodes")
+        update_nodes_dynamic_config({
+            "exec_node": {
+                "job_controller": {
+                    "testing": {
+                        "resource_acquisition_delay": 30000,
+                    },
+                },
+                "scheduler_connector": {
+                    "heartbeat_executor": {
+                        "period": 100,
+                        "min_backoff": 30000,
+                        "max_backoff": 30000,
+                        "backoff_jitter": 0.0,
+                    },
+                },
+            },
+        })
+
+        op = run_sleeping_vanilla()
+        try:
+            allocation_ids = self._wait_for_allocations(node, count=1)
+            self._wait_for_waiting_allocations(node, allocation_ids)
+
+            # The scheduler must see both updates before the allocation starts or a retry backoff expires.
+            cpu_path = f"//sys/scheduler/orchid/scheduler/nodes/{node}/resource_limits/cpu"
+            for cpu in (1, 2):
+                update_nodes_dynamic_config({
+                    "cpu": cpu,
+                }, path="resource_limits/overrides")
+                wait(lambda expected=float(cpu): get(cpu_path) == expected, timeout=10)
+            assert self._get_allocation_states(node, allocation_ids) == ["waiting"]
+        finally:
+            op.abort()
 
     @authors("pogorelov")
     def test_waiting_allocations_retried_after_user_jobs_limit_increase(self):

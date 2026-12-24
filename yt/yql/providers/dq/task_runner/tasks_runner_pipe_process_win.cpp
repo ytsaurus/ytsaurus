@@ -1,8 +1,15 @@
 #include "tasks_runner_pipe_process.h"
 
+#include <util/generic/yexception.h>
+
 #include <utility>
 
 namespace NYql::NTaskRunnerProxy::NPrivate {
+
+bool WaitForRunResponseData(PIPEHANDLE /*pipe*/, int /*wakeupFd*/)
+{
+    ythrow yexception() << "Pipe task runner is not supported on Windows";
+}
 
 TChildProcessState::TChildProcessState() = default;
 

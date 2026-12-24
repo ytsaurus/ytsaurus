@@ -156,9 +156,11 @@ TDirectReadSessionManager::TDirectReadSessionManager(
     IDirectReadSessionControlCallbacks::TPtr controlCallbacks,
     NYdbGrpc::IQueueClientContextPtr clientContext,
     IDirectReadProcessorFactoryPtr processorFactory,
-    TLog log
+    TLog log,
+    std::shared_ptr<TReaderMetrics> readerMetrics
 )
     : ReadSessionSettings(settings)
+    , ReaderMetrics(std::move(readerMetrics))
     , ServerSessionId(std::move(serverSessionId))
     , ClientContext(clientContext)
     , ProcessorFactory(processorFactory)
@@ -182,7 +184,7 @@ TDirectReadSessionContextPtr TDirectReadSessionManager::CreateDirectReadSession(
         ControlCallbacks,
         ClientContext->CreateContext(),
         ProcessorFactory,
-        Log);
+        Log, ReaderMetrics);
 }
 
 void TDirectReadSessionManager::Close() {
@@ -329,10 +331,12 @@ TDirectReadSession::TDirectReadSession(
     IDirectReadSessionControlCallbacks::TPtr controlCallbacks,
     NYdbGrpc::IQueueClientContextPtr clientContext,
     IDirectReadProcessorFactoryPtr processorFactory,
-    TLog log
+    TLog log,
+    std::shared_ptr<TReaderMetrics> readerMetrics
 )
     : ClientContext(clientContext)
     , ReadSessionSettings(settings)
+    , ReaderMetrics(std::move(readerMetrics))
     , ServerSessionId(std::move(serverSessionId))
     , ProcessorFactory(processorFactory)
     , NodeId(nodeId)
@@ -535,9 +539,13 @@ void TDirectReadSession::OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t c
                     LOG_LAZY(Log, TLOG_DEBUG, GetLogPrefix() << "subsession got message = DirectReadResponse EMPTY");
                 } else {
                     const auto& firstBatch = data.batches(0);
-                    const auto firstOffset = firstBatch.message_data(0).offset();
+                    const auto firstOffset = firstBatch.encoded_batch_size() > 0
+                        ? firstBatch.encoded_batch(0).offsets().start()
+                        : firstBatch.message_data(0).offset();
                     const auto& lastBatch = data.batches(data.batches_size() - 1);
-                    const auto lastOffset = lastBatch.message_data(lastBatch.message_data_size() - 1).offset();
+                    const auto lastOffset = lastBatch.encoded_batch_size() > 0
+                        ? lastBatch.encoded_batch(lastBatch.encoded_batch_size() - 1).offsets().end() - 1
+                        : lastBatch.message_data(lastBatch.message_data_size() - 1).offset();
                     auto partitionId = partitionSessionIt == PartitionSessions.end() ? -1 : partitionSessionIt->second.PartitionId;
                     LOG_LAZY(Log, TLOG_DEBUG, GetLogPrefix() << "subsession got message = DirectReadResponse"
                         << " partitionSessionId = " << partitionSessionId
@@ -564,6 +572,9 @@ void TDirectReadSession::OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t c
                     OnReadDoneImpl(std::move(*ServerMessage->mutable_stop_direct_read_partition_session()), deferred);
                     break;
                 case TDirectReadServerMessage::kDirectReadResponse:
+                    if (ReaderMetrics) {
+                        ReaderMetrics->AddReceivedBytes(ServerMessage->direct_read_response().bytes_size());
+                    }
                     partitionSessionId = ServerMessage->mutable_direct_read_response()->partition_session_id();
                     OnReadDoneImpl(std::move(*ServerMessage->mutable_direct_read_response()), deferred);
                     break;
@@ -968,6 +979,10 @@ bool TDirectReadSession::Reconnect(const TPlainStatus& status) {
                 LOG_LAZY(Log, TLOG_EMERG, GetLogPrefix() << "Got BAD_REQUEST, replace it with OVERLOADED");
             }
             TMaybe<TDuration> nextDelay = RetryState->GetNextRetryDelay(status.Status == EStatus::BAD_REQUEST ? EStatus::OVERLOADED : status.Status);
+            if (ReaderMetrics && !ClientContext->IsCancelled()) {
+                ReaderMetrics->RecordSessionError(
+                    nextDelay ? ESessionErrorRetryDecision::Retry : ESessionErrorRetryDecision::Stop, status.Status);
+            }
             if (!nextDelay) {
                 return false;
             }

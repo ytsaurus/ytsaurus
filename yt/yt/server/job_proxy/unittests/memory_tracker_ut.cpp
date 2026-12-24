@@ -31,6 +31,7 @@ public:
     MOCK_METHOD(std::optional<TDuration>, GetBlockIOWatchdogPeriod, (), (const, override));
     MOCK_METHOD(TErrorOr<std::optional<TJobEnvironmentMemoryStatistics>>, GetMemoryStatistics, (), (const, override));
     MOCK_METHOD(TErrorOr<std::optional<TJobEnvironmentNetworkStatistics>>, GetNetworkStatistics, (), (const, override));
+    MOCK_METHOD(void, FinalizeStatistics, (), (override));
     MOCK_METHOD(void, CleanProcesses, (), (override));
     MOCK_METHOD(void, SetIOThrottle, (i64), (override));
     MOCK_METHOD(
@@ -42,7 +43,7 @@ public:
     MOCK_METHOD(std::optional<pid_t>, GetJobRootPid, (), (const, override));
     MOCK_METHOD(std::vector<pid_t>, GetJobPids, (), (const, override));
     MOCK_METHOD(bool, IsPidNamespaceIsolationEnabled, (), (const, override));
-    MOCK_METHOD(const std::vector<std::string>&, GetEnvironmentVariables, (), (const, override));
+    MOCK_METHOD(void, ApplyEnvironmentVariables, (TEnvironmentVariableSetter), (const, override));
     MOCK_METHOD(i64, GetMajorPageFaultCount, (), (const, override));
     MOCK_METHOD(std::optional<i64>, GetJobOomKillCount, (), (const, noexcept, override));
     MOCK_METHOD(bool, HasRootFS, (), (const, override));
@@ -133,7 +134,6 @@ TEST(TMemoryTrackerTest, CombinedPeakRespectsMappedFilesSetting)
     TStatistics statistics;
     tracker->DumpMemoryUsageStatistics(&statistics, "/user_job"_SP);
     EXPECT_EQ(FindNumericValue(statistics, "/user_job/max_memory_including_tmpfs"_SP), 120);
-    // Preserve the historical statistic independently of the enforcement setting.
     EXPECT_EQ(FindNumericValue(statistics, "/user_job/max_memory"_SP), 400);
 }
 
@@ -203,7 +203,6 @@ TEST(TMemoryTrackerTest, PreparationSamplesAreNotCachedAcrossStartup)
     // hitting a cached preparation-era zero-process sample.
     EXPECT_EQ(tracker->GetMemoryUsage(), 400);
 
-    // Subsequent calls within the cache period reuse the live process sample.
     EXPECT_EQ(tracker->GetMemoryUsage(), 400);
 
     TStatistics statistics;

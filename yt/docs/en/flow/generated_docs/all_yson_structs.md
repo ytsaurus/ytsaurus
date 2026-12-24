@@ -68,6 +68,8 @@ This file contains descriptions of all specs and configs used for {{product-name
 
 {% include [_](./NYT_NFlow_EFramingFormat.md) %}
 
+{% include [_](./NYT_NFlow_EInputDeduplication.md) %}
+
 {% include [_](./NYT_NFlow_EJobBalancerType.md) %}
 
 {% include [_](./NYT_NFlow_EKafkaDeliveryGuarantee.md) %}
@@ -111,6 +113,8 @@ This file contains descriptions of all specs and configs used for {{product-name
 {% include [_](./NYT_NFlow_NDeltaCodecs_ECodec.md) %}
 
 {% include [_](./NYT_NFlow_NFileStorage_TFileStorageConfig.md) %}
+
+{% include [_](./NYT_NFlow_NStaticTableConnector_EPlannedTimestampOverride.md) %}
 
 {% include [_](./NYT_NFlow_NStaticTableConnector_TTableTimestampLocatorSpec.md) %}
 

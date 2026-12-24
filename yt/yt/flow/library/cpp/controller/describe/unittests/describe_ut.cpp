@@ -55,6 +55,8 @@
 namespace NYT::NFlow::NDescribe {
 namespace {
 
+using NYT::ToProto;
+
 using namespace NController;
 using namespace NLogging;
 using namespace NYson;
@@ -309,7 +311,7 @@ public:
             auto& jobStatus = partitionJobStatus->CurrentJobStatus;
             jobStatus = New<TJobStatus>();
 
-            jobStatus->PerformanceMetrics = ConvertTo<TNodePerformanceMetricsPtr>(
+            auto performance = ConvertTo<TNodePerformanceMetricsPtr>(
                 TYsonString(TStringBuf(R""""(
                     {
                         "cpu_usage_10m" = 3.;
@@ -320,14 +322,15 @@ public:
                         "memory_usage_current" = 1;
                     }
                 )"""")));
+            ToProto(jobStatus->mutable_performance_metrics(), *performance);
             if (partition->ComputationId == "Computation_1") {
-                jobStatus->PerformanceMetrics->CpuUsage10m = 30;
-                jobStatus->PerformanceMetrics->MemoryUsage10m = 20;
+                jobStatus->mutable_performance_metrics()->set_cpu_usage_10m(30);
+                jobStatus->mutable_performance_metrics()->set_memory_usage_10m(20);
 
                 auto metrics = New<TNodeInputMetrics>();
                 metrics->Global.MessagesPerSecond = 100;
                 metrics->Global.BytesPerSecond = 1000;
-                jobStatus->InputMetrics = std::move(metrics);
+                ToProto(jobStatus->mutable_input_metrics(), *metrics);
             }
         }
     }
@@ -464,14 +467,14 @@ TEST_W(TDescribeTest, MakeComputationDescriptions)
 
     {
         for (const auto& [partitionId, partition] : FlowView->State->ExecutionSpec->Layout->Partitions) {
-            FlowView->Feedback->PartitionJobStatuses[partitionId]->CurrentJobStatus->RetryableErrors["test"] = TError("error");
+            ToProto(&(*FlowView->Feedback->PartitionJobStatuses[partitionId]->CurrentJobStatus->mutable_retryable_errors())["test"], TError("error"));
         }
 
         computations = makeComputationDescriptions();
         EXPECT_EQ(computations["Computation_1"].Status, ELogLevel::Warning) << ConvertToYsonString(computations["Computation_1"], EYsonFormat::Text).ToString();
 
         for (const auto& [partitionId, partition] : FlowView->State->ExecutionSpec->Layout->Partitions) {
-            FlowView->Feedback->PartitionJobStatuses[partitionId]->CurrentJobStatus->RetryableErrors.clear();
+            FlowView->Feedback->PartitionJobStatuses[partitionId]->CurrentJobStatus->clear_retryable_errors();
         }
 
         computations = makeComputationDescriptions();
@@ -529,7 +532,7 @@ TEST_W(TDescribeTest, PartitionsStatsCountByJobState)
 {
     Prepare();
     for (const auto& [partitionId, partition] : FlowView->State->ExecutionSpec->Layout->Partitions) {
-        FlowView->Feedback->PartitionJobStatuses[partitionId]->CurrentJobStatus->InitedTime = TInstant::Now();
+        FlowView->Feedback->PartitionJobStatuses[partitionId]->CurrentJobStatus->set_inited_time(TInstant::Now().MicroSeconds());
     }
 
     auto statsOf = [&] (const TComputationId& computationId) {
@@ -693,8 +696,11 @@ TEST_W(TDescribeTest, FillTopHeavyHittersMessages)
             auto partitionId = route->PartitionId;
             topHeavyHitters.emplace_back(ratio, key, partitionId);
 
-            FlowView->Feedback->PartitionJobStatuses[partitionId]->CurrentJobStatus->InputMetrics->Global.HeavyHitters.emplace_back(ratio, key);
-            FlowView->Feedback->PartitionJobStatuses[partitionId]->CurrentJobStatus->InputMetrics->Global.MessagesPerSecond = 1000;
+            auto* metrics = FlowView->Feedback->PartitionJobStatuses[partitionId]->CurrentJobStatus->mutable_input_metrics()->mutable_global();
+            auto* entry = metrics->add_heavy_hitters();
+            entry->set_frequency(ratio);
+            ToProto(entry->mutable_key(), key.Underlying());
+            metrics->set_messages_per_second(1000);
         }
 
         if (topHeavyHitters.empty()) {
@@ -1199,7 +1205,7 @@ TEST_W(TDescribeTest, DescribePipelineUsesProvidedNow)
     const auto now = TInstant::Seconds(1'000'000);
     for (const auto& [partitionId, status] : FlowView->Feedback->PartitionJobStatuses) {
         Y_UNUSED(partitionId);
-        status->CurrentJobStatus->InitedTime = now - TDuration::Minutes(1);
+        status->CurrentJobStatus->set_inited_time((now - TDuration::Minutes(1)).MicroSeconds());
     }
 
     auto describeAt = [&] (TInstant describeNow) {
@@ -1229,13 +1235,13 @@ TEST_W(TDescribeTest, DescribePipelineAggregatesBestEffortCurrentResourceUsage)
     auto partitionIt = FlowView->State->ExecutionSpec->Layout->Partitions.begin();
 
     auto missingCpuPartitionId = partitionIt++->first;
-    FlowView->Feedback->GetCurrentJobStatus(missingCpuPartitionId)->PerformanceMetrics->CpuUsageCurrent.reset();
+    FlowView->Feedback->GetCurrentJobStatus(missingCpuPartitionId)->mutable_performance_metrics()->clear_cpu_usage_current();
 
     auto missingStatusPartitionId = partitionIt++->first;
     FlowView->Feedback->PartitionJobStatuses[missingStatusPartitionId]->CurrentJobStatus = nullptr;
 
     auto finishedPartitionId = partitionIt++->first;
-    FlowView->Feedback->GetCurrentJobStatus(finishedPartitionId)->IsFinished = true;
+    FlowView->Feedback->GetCurrentJobStatus(finishedPartitionId)->set_is_finished(true);
 
     auto& partitionWithoutJob = partitionIt++->second;
     partitionWithoutJob->CurrentJobId.reset();
@@ -1248,6 +1254,21 @@ TEST_W(TDescribeTest, DescribePipelineAggregatesBestEffortCurrentResourceUsage)
     ASSERT_TRUE(description.CurrentResourceUsage);
     EXPECT_DOUBLE_EQ(description.CurrentResourceUsage->CpuUsageCores, 5.0);
     EXPECT_EQ(description.CurrentResourceUsage->MemoryUsage, 6);
+}
+
+TEST_W(TDescribeTest, DescribePipelineIdentifiesPartitionBlockingProgress)
+{
+    Prepare();
+    const auto [partitionId, partition] = *FlowView->State->ExecutionSpec->Layout->Partitions.begin();
+    FlowView->EphemeralState->PartitionMissingTraverseData = partitionId;
+
+    auto expected = Format("missing traverse data from partition %v of computation %v", partitionId, partition->ComputationId);
+    auto description = DescribeStatus();
+    auto it = std::find_if(description.Messages.begin(), description.Messages.end(), [&] (const TMessage& message) {
+        return message.Text.find(expected) != std::string::npos;
+    });
+    ASSERT_NE(it, description.Messages.end());
+    EXPECT_EQ(it->Level, ELogLevel::Warning);
 }
 
 TEST_W(TDescribeTest, DescribePipelineExposesControllerBuildType)
@@ -1775,42 +1796,41 @@ TEST_W(TDescribeTest, FillPerformanceMessage)
         desc.PartitionJobStatus->CurrentJobStatus = New<TJobStatus>();
 
         // Add epoch part times.
-        desc.PartitionJobStatus->CurrentJobStatus->EpochPartTimes = {
-            {"component_a", 0.3 + i * 0.1},
-            {"component_b", 0.2 + i * 0.05},
-            {"component_c", 0.1 + i * 0.02},
-        };
+        auto& times = *desc.PartitionJobStatus->CurrentJobStatus->mutable_epoch_part_times();
+        times["component_a"] = 0.3 + i * 0.1;
+        times["component_b"] = 0.2 + i * 0.05;
+        times["component_c"] = 0.1 + i * 0.02;
 
         // Add input limits.
         {
-            auto& limits = desc.PartitionJobStatus->CurrentJobStatus->InputLimits["buffer"];
+            auto& limits = *(*desc.PartitionJobStatus->CurrentJobStatus->mutable_input_limits())["buffer"].mutable_streams();
             NFlow::TJobEntityLimitStatus limit1;
             limit1.Limit = 100 + i * 50;
             limit1.Used = 10 + i * 5;
             limit1.Pending = 200;
-            limits[TStreamId("stream1")] = limit1;
+            ToProto(&limits["stream1"], limit1);
 
             NFlow::TJobEntityLimitStatus limit2;
             limit2.Limit = 150 + i * 75;
             limit2.Used = 15 + i * 8;
             limit2.Pending = 300;
-            limits[TStreamId("stream2")] = limit2;
+            ToProto(&limits["stream2"], limit2);
         }
 
         // Add output limits.
         {
-            auto& limits = desc.PartitionJobStatus->CurrentJobStatus->OutputLimits["buffer"];
+            auto& limits = *(*desc.PartitionJobStatus->CurrentJobStatus->mutable_output_limits())["buffer"].mutable_streams();
             NFlow::TJobEntityLimitStatus limit1;
             limit1.Limit = 80 + i * 40;
             limit1.Used = 8 + i * 4;
             limit1.Pending = 160;
-            limits[TStreamId("stream1")] = limit1;
+            ToProto(&limits["stream1"], limit1);
 
             NFlow::TJobEntityLimitStatus limit2;
             limit2.Limit = 120 + i * 60;
             limit2.Used = 12 + i * 6;
             limit2.Pending = 240;
-            limits[TStreamId("stream2")] = limit2;
+            ToProto(&limits["stream2"], limit2);
         }
     }
 
@@ -1852,8 +1872,8 @@ TEST_W(TDescribeTest, FillPerformanceMessageReportsPartitionsWithoutJobStatus)
         limit.Pending = 200;
         // Both sections must be non-empty, so that the note is the one rendered under a real
         // table rather than the placeholder for a section with no data at all.
-        desc.PartitionJobStatus->CurrentJobStatus->InputLimits["buffer"][TStreamId("stream1")] = limit;
-        desc.PartitionJobStatus->CurrentJobStatus->OutputLimits["buffer"][TStreamId("stream1")] = limit;
+        ToProto(&(*(*desc.PartitionJobStatus->CurrentJobStatus->mutable_input_limits())["buffer"].mutable_streams())["stream1"], limit);
+        ToProto(&(*(*desc.PartitionJobStatus->CurrentJobStatus->mutable_output_limits())["buffer"].mutable_streams())["stream1"], limit);
     }
 
     FillPerformanceMessage(description, intermediateDescriptions);
@@ -1923,8 +1943,7 @@ TEST_W(TDescribeTest, FillStreamStateMessage)
     // Add job status with traverse data for example partitions.
     for (const auto& [partitionId, partition] : FlowView->State->ExecutionSpec->Layout->Partitions) {
         if (partition->ComputationId == "Computation_1") {
-            FlowView->Feedback->PartitionJobStatuses[partitionId]->CurrentJobStatus->FromPartitionTraverseData =
-                ConvertTo<TFromPartitionTraverseDataPtr>(TYsonStringBuf(TStringBuf(R""""({
+            auto traverse = ConvertTo<TFromPartitionTraverseDataPtr>(TYsonStringBuf(TStringBuf(R""""({
                         "node" = {
                             "streams" = {
                                 "output_stream" = {
@@ -1939,6 +1958,7 @@ TEST_W(TDescribeTest, FillStreamStateMessage)
                             }
                         }
                     })"""")));
+            ToProto(FlowView->Feedback->PartitionJobStatuses[partitionId]->CurrentJobStatus->mutable_traverse(), *traverse->Node);
         }
     }
 
@@ -2015,17 +2035,28 @@ TEST_F(TDescribeTest, FillExtendedStreams)
 {
     Prepare();
 
-    auto loaded = MakeStreamGraphId(TStreamId("loaded"));
+    auto loaded = MakeStreamGraphId(TStreamId("Computation_1/_loaded_"));
     auto calm = MakeStreamGraphId(TStreamId("calm"));
+    auto fillPartition = TPartitionId(TGuid::FromString("1-1-1-1"));
+    auto writerPartition = TPartitionId(TGuid::FromString("2-2-2-2"));
+    auto blockedPartition = TPartitionId(TGuid::FromString("3-3-3-3"));
 
     TPipelineComputationDescription comp;
     comp.InputStreams.insert(loaded);
     comp.OutputStreams.insert(calm);
-    comp.InputLimitStats[loaded]["buffer"].Max.Used = 90; // fill 0.9 -> backpressure -> warning.
-    comp.InputLimitStats[loaded]["buffer"].Max.Limit = 100;
-    comp.OutputLimitStats[calm]["buffer"].Max.Used = 10; // fill 0.1 -> info.
-    comp.OutputLimitStats[calm]["buffer"].Max.Limit = 100;
+    auto& inputStats = comp.InputLimitStats[loaded]["input_buffer_bytes"];
+    inputStats.Max.Limit = 5_MB;
+    inputStats.Max.Used = inputStats.Max.Limit * 71 / 100;
+    inputStats.Max.Pending = inputStats.Max.Limit * 4 / 100;
+    inputStats.MaxPartitionId = fillPartition;
+    inputStats.MaxBlockedTimeShare = 0.31;
+    inputStats.MaxBlockedPartitionId = blockedPartition;
+    comp.OutputLimitStats[calm]["output_buffer_bytes"].Max.Used = 10;
+    comp.OutputLimitStats[calm]["output_buffer_bytes"].Max.Limit = 100;
     Pipeline.Computations[TComputationId("Computation_1")] = comp;
+    auto& writerStats = Pipeline.Computations[TComputationId("writer")].OutputLimitStats[loaded]["output_buffer_bytes"];
+    writerStats.MaxBlockedTimeShare = 0.96;
+    writerStats.MaxBlockedPartitionId = writerPartition;
 
     FillExtendedStreams(FlowView, Pipeline);
     const auto& filled = Pipeline.Computations[TComputationId("Computation_1")];
@@ -2034,16 +2065,54 @@ TEST_F(TDescribeTest, FillExtendedStreams)
     const auto& loadedMsg = filled.ExtendedInputStreams[0].Messages[0];
     EXPECT_TRUE(filled.ExtendedInputStreams[0].BackpressureDetected);
     EXPECT_EQ(loadedMsg.Level, ELogLevel::Warning);
-    EXPECT_THAT(loadedMsg.MarkdownText.value(), AllOf(HasSubstr("buffers"), HasSubstr("**")));
+    EXPECT_EQ(loadedMsg.Text, "Buffers: Computation_1/_loaded_");
+    ASSERT_TRUE(loadedMsg.MarkdownText);
+    const auto& loadedDetails = *loadedMsg.MarkdownText;
+    EXPECT_EQ(loadedDetails, Format("input_buffer_bytes{blocked_share=**0.31**, limit=5.0MB, used=**71%%**, pending=4%%, backpressured_partition=%v}, writer{blocked_share=**0.96**}; Buffer sizing window: 60s (configured); Batch duration: 1s", fillPartition));
+    EXPECT_THAT(loadedDetails, Not(HasSubstr(ToString(writerPartition))));
+    EXPECT_THAT(loadedDetails, Not(HasSubstr(ToString(blockedPartition))));
+    EXPECT_THAT(loadedDetails, Not(HasSubstr("Computation_1/_loaded_")));
+    EXPECT_THAT(loadedDetails, Not(HasSubstr("Buffers:")));
+    EXPECT_THAT(loadedDetails, Not(HasSubstr("buffers:")));
 
     ASSERT_EQ(filled.ExtendedOutputStreams.size(), 1u);
     const auto& calmMsg = filled.ExtendedOutputStreams[0].Messages[0];
     EXPECT_FALSE(filled.ExtendedOutputStreams[0].BackpressureDetected);
     EXPECT_EQ(calmMsg.Level, ELogLevel::Info);
-    EXPECT_THAT(calmMsg.MarkdownText.value(), AllOf(HasSubstr("buffers"), Not(HasSubstr("**"))));
+    EXPECT_EQ(calmMsg.Text, "Buffers: calm");
+    ASSERT_TRUE(calmMsg.MarkdownText);
+    EXPECT_EQ(*calmMsg.MarkdownText, "output_buffer_bytes{limit=100B, used=10%}");
 
     ASSERT_FALSE(filled.Messages.empty());
     EXPECT_EQ(filled.Messages.back().Level, ELogLevel::Warning);
+
+    inputStats.MaxBlockedTimeShare = 0.6;
+    auto& countStats = comp.OutputLimitStats[calm]["in_flight_count"];
+    countStats.Max.Used = 1200;
+    countStats.Max.Pending = 200;
+    auto& zeroStats = comp.OutputLimitStats[calm]["zero_bytes"];
+    zeroStats.Max.Used = 1_KB;
+    zeroStats.Max.Pending = 256;
+    auto& controllerStats = comp.OutputLimitStats[calm]["controller"];
+    controllerStats.MaxBlockedTimeShare = 0.6;
+    controllerStats.MaxBlockedPartitionId = blockedPartition;
+    auto& hiddenStats = comp.OutputLimitStats[calm]["hidden_count"];
+    hiddenStats.Max.Limit = 1000;
+    hiddenStats.Max.Pending = 100;
+    Pipeline.Computations[TComputationId("Computation_1")] = comp;
+    FillExtendedStreams(FlowView, Pipeline);
+
+    const auto& updated = Pipeline.Computations[TComputationId("Computation_1")];
+    ASSERT_TRUE(updated.ExtendedInputStreams[0].Messages[0].MarkdownText);
+    const auto& blockedDetails = *updated.ExtendedInputStreams[0].Messages[0].MarkdownText;
+    EXPECT_THAT(blockedDetails, HasSubstr(Format("backpressured_partition=%v", blockedPartition)));
+    EXPECT_THAT(blockedDetails, Not(HasSubstr(ToString(fillPartition))));
+    ASSERT_TRUE(updated.ExtendedOutputStreams[0].Messages[0].MarkdownText);
+    const auto& zeroDetails = *updated.ExtendedOutputStreams[0].Messages[0].MarkdownText;
+    EXPECT_THAT(zeroDetails, HasSubstr("in_flight_count{limit=0, used=**1.2K**, pending=200"));
+    EXPECT_THAT(zeroDetails, HasSubstr("zero_bytes{limit=0B, used=**1.0KB**, pending=256B"));
+    EXPECT_THAT(zeroDetails, HasSubstr(Format("controller{blocked_share=**0.60**, backpressured_partition=%v}", blockedPartition)));
+    EXPECT_THAT(zeroDetails, Not(HasSubstr("hidden_count")));
 }
 
 TEST_F(TDescribeTest, BuildBuffersAndBackpressureMessage)
@@ -2280,10 +2349,12 @@ TEST_F(TDescribeTest, BufferSizingWindowsUsePerSideSettingsWithoutFeedback)
     const auto& output = GetOrCrash(description.Computations, TComputationId("producer")).ExtendedOutputStreams.front();
     ASSERT_EQ(input.Messages.size(), 1u);
     ASSERT_EQ(output.Messages.size(), 1u);
-    EXPECT_THAT(input.Messages.front().Text, HasSubstr("buffers: Buffer sizing window: 3s (automatic)"));
-    EXPECT_THAT(output.Messages.front().Text, HasSubstr("Buffer sizing window: 6s (automatic)"));
-    EXPECT_THAT(output.Messages.front().Text, HasSubstr("Cumulative batch duration: 107s"));
-    EXPECT_THAT(input.Messages.front().Text, HasSubstr("Batch duration: 3s"));
+    EXPECT_EQ(input.Messages.front().Text, "Buffers: stream");
+    EXPECT_EQ(output.Messages.front().Text, "Buffers: stream");
+    ASSERT_TRUE(input.Messages.front().MarkdownText);
+    EXPECT_EQ(*input.Messages.front().MarkdownText, "Buffer sizing window: 3s (automatic); Batch duration: 3s");
+    ASSERT_TRUE(output.Messages.front().MarkdownText);
+    EXPECT_EQ(*output.Messages.front().MarkdownText, "Buffer sizing window: 6s (automatic); Cumulative batch duration: 107s");
     const auto& secondInput = GetOrCrash(description.Computations, TComputationId("second_consumer")).ExtendedInputStreams.front();
     EXPECT_TRUE(MessagesContain(secondInput.Messages, "Buffer sizing window: 7s (automatic)"));
     EXPECT_EQ(output.Messages.front().Level, ELogLevel::Info);
@@ -2321,10 +2392,10 @@ TEST_F(TDescribeTest, BlockedTimeShareReachesDescribeFromJobStatus)
             continue;
         }
         auto& jobStatus = FlowView->Feedback->PartitionJobStatuses[partitionId]->CurrentJobStatus;
-        auto& limitStatus = jobStatus->OutputLimits["output_buffer_bytes"][TStreamId("output_stream")];
-        limitStatus.Limit = 100_MB;
-        limitStatus.Used = 10_MB;
-        limitStatus.BlockedTimeShare = 0.75;
+        auto& limitStatus = (*(*jobStatus->mutable_output_limits())["output_buffer_bytes"].mutable_streams())["output_stream"];
+        limitStatus.set_limit(100_MB);
+        limitStatus.set_used(10_MB);
+        limitStatus.set_blocked_time_share(0.75);
         blockedPartitionId = partitionId;
         break;
     }
@@ -2394,9 +2465,9 @@ TEST_F(TDescribeTest, SourceStreamLimitsReachDescribe)
         }
 
         auto& jobStatus = FlowView->Feedback->PartitionJobStatuses[partitionId]->CurrentJobStatus;
-        auto& limitStatus = jobStatus->InputLimits["max_read_window_seconds"][TStreamId("Source")];
-        limitStatus.Limit = 120;
-        limitStatus.Used = 120;
+        auto& limitStatus = (*(*jobStatus->mutable_input_limits())["max_read_window_seconds"].mutable_streams())["Source"];
+        limitStatus.set_limit(120);
+        limitStatus.set_used(120);
         limitedPartitionId = partitionId;
         break;
     }
@@ -2421,6 +2492,9 @@ TEST_F(TDescribeTest, SourceStreamLimitsReachDescribe)
     ASSERT_EQ(computation.ExtendedSourceStreams.size(), 1u);
     EXPECT_EQ(computation.ExtendedSourceStreams[0].StreamGraphEntityId, sourceStreamId);
     EXPECT_TRUE(computation.ExtendedSourceStreams[0].BackpressureDetected);
+    ASSERT_TRUE(computation.ExtendedSourceStreams[0].Messages[0].MarkdownText);
+    const auto& details = *computation.ExtendedSourceStreams[0].Messages[0].MarkdownText;
+    EXPECT_THAT(details, HasSubstr(Format("max_read_window_seconds{limit=2m, used=**100%%**, backpressured_partition=%v}", limitedPartitionId)));
 
     // The source edge is drawn with the limit and highlighted.
     auto diagram = BuildMermaidComputationsGraph(Pipeline);
@@ -2448,8 +2522,8 @@ TEST_F(TDescribeTest, AsyncProcessorBlockedTimeShareReachesDescribe)
             continue;
         }
         auto& jobStatus = FlowView->Feedback->PartitionJobStatuses[partitionId]->CurrentJobStatus;
-        auto& limitStatus = jobStatus->InputLimits[MakeAsyncProcessorLimitType("fetcher")][TStreamId("timer_stream")];
-        limitStatus.BlockedTimeShare = 0.6;
+        auto& limitStatus = (*(*jobStatus->mutable_input_limits())[MakeAsyncProcessorLimitType("fetcher")].mutable_streams())["timer_stream"];
+        limitStatus.set_blocked_time_share(0.6);
         blockedPartitionId = partitionId;
         break;
     }
@@ -2471,6 +2545,9 @@ TEST_F(TDescribeTest, AsyncProcessorBlockedTimeShareReachesDescribe)
     ASSERT_EQ(computation.ExtendedTimerStreams.size(), 1u);
     EXPECT_EQ(computation.ExtendedTimerStreams[0].StreamGraphEntityId, timerStreamId);
     EXPECT_TRUE(computation.ExtendedTimerStreams[0].BackpressureDetected);
+    ASSERT_TRUE(computation.ExtendedTimerStreams[0].Messages[0].MarkdownText);
+    const auto& details = *computation.ExtendedTimerStreams[0].Messages[0].MarkdownText;
+    EXPECT_THAT(details, HasSubstr(Format("async_processor/fetcher{blocked_share=**0.60**, backpressured_partition=%v}", blockedPartitionId)));
 
     const TMessage* message = nullptr;
     for (const auto& candidate : computation.Messages) {

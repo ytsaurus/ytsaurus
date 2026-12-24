@@ -300,6 +300,7 @@ void TTableNodeProxy::ListSystemAttributes(std::vector<TAttributeDescriptor>* de
         .SetWritable(true)
         .SetExternal(isExternal)
         .SetPresent(isDynamic && trunkTable->GetReplicationCardId()));
+
     if (isChaosTable) {
         descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::Era)
             .SetExternal(isExternal));
@@ -313,6 +314,7 @@ void TTableNodeProxy::ListSystemAttributes(std::vector<TAttributeDescriptor>* de
             .SetExternal(isExternal)
             .SetOpaque(true));
     }
+
     descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::ReplicationProgress)
         .SetExternal(isExternal)
         .SetPresent(isDynamic)

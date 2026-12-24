@@ -56,6 +56,7 @@ message TReqCloneNode
     optional NYT.NProto.TGuid transaction_id = 5;
     optional NYT.NProto.TGuid dst_parent_id = 6;
     optional NYT.NYTree.NProto.TAttributeDictionary inherited_attributes = 7;
+    optional int32 child_count = 8;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

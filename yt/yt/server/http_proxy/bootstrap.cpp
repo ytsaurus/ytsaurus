@@ -7,6 +7,7 @@
 #include "api.h"
 #include "helpers.h"
 #include "http_authenticator.h"
+#include "persistent_state.h"
 #include "private.h"
 #include "solomon_proxy.h"
 
@@ -430,6 +431,16 @@ void TBootstrap::DoInitialize()
     HttpProxyHeapUsageProfiler_ = New<TProxyHeapUsageProfiler>(
         GetControlInvoker(),
         Config_->HeapProfiler);
+
+    if (Config_->PersistentStatePath) {
+        PersistentStateManager_ = New<TPersistentStateManager>(
+            *Config_->PersistentStatePath,
+            Config_->VersionedBlobStorage,
+            RootClient_,
+            GetControlInvoker());
+        DynamicConfigManager_->SubscribeAfterConfigChanged(
+            BIND_NO_PROPAGATE(&TBootstrap::OnDynamicConfigApplied, MakeWeak(this)));
+    }
 }
 
 bool TBootstrap::IsChytApiServerAddress(const NNet::TNetworkAddress& address) const
@@ -516,6 +527,22 @@ void TBootstrap::OnDynamicConfigChanged(
     ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(newConfig->SolomonExporter);
 }
 
+void TBootstrap::OnDynamicConfigApplied(const TProxyDynamicConfigPtr& /*oldConfig*/)
+{
+    PersistentStateManager_->UpdateDynamicConfig(DynamicConfigManager_->GetConfigNode());
+}
+
+void TBootstrap::OnInitialDynamicConfigLoaded(const TError& error)
+{
+    if (!error.IsOK()) {
+        YT_TLOG_WARNING("Failed to load initial dynamic config for HTTP proxy snapshot")
+            .With(error);
+        return;
+    }
+
+    PersistentStateManager_->UpdateDynamicConfig(DynamicConfigManager_->GetConfigNode());
+}
+
 void TBootstrap::HandleRequest(
     const NHttp::IRequestPtr& req,
     const NHttp::IResponseWriterPtr& rsp)
@@ -546,6 +573,29 @@ void TBootstrap::DoStart()
 {
     DynamicConfigManager_->Start();
 
+    if (PersistentStateManager_) {
+        auto updateError = WaitFor(DynamicConfigManager_->GetConfigLoadedFuture()
+            .ToUncancelable()
+            .WithTimeout(Config_->PersistentStateMasterCheckTimeout));
+        if (!updateError.IsOK()) {
+            YT_TLOG_WARNING("Failed to complete initial dynamic config update")
+                .With(updateError);
+        }
+
+        if (!DynamicConfigManager_->IsConfigLoaded()) {
+            if (auto state = PersistentStateManager_->Load()) {
+                if (DynamicConfigManager_->LoadConfigFromSnapshot(state->DynamicConfig)) {
+                    PersistentStateManager_->MarkSnapshotApplied();
+                }
+            }
+        }
+
+        PersistentStateManager_->Start();
+        DynamicConfigManager_->GetConfigLoadedFuture().Subscribe(
+            BIND(&TBootstrap::OnInitialDynamicConfigLoaded, MakeWeak(this))
+                .Via(GetControlInvoker()));
+    }
+
     MonitoringServer_->Start();
     if (MonitoringHttpsServer_) {
         YT_TLOG_INFO("Listening for HTTPS monitoring requests")
@@ -553,7 +603,6 @@ void TBootstrap::DoStart()
         MonitoringHttpsServer_->Start();
     }
 
-    // Apply the first dynamic config before starting key rotation.
     // NB(pavook):
     // We don't wait for key rotation completion anywhere in bootstrap, because proxy bootstrap
     // should be possible even in master read-only mode.

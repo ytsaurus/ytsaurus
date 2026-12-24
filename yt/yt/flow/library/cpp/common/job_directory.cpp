@@ -15,8 +15,34 @@
 #include <util/generic/algorithm.h>
 
 #include <algorithm>
+#include <limits>
 
 namespace NYT::NFlow {
+
+////////////////////////////////////////////////////////////////////////////////
+
+TSharedRange<TStreamId> BuildInputStreamOrder(const THashSet<TStreamId>& streamIds)
+{
+    constexpr auto MaxStreamCount = std::numeric_limits<ui32>::max();
+
+    THROW_ERROR_EXCEPTION_IF(streamIds.size() > MaxStreamCount, "Invalid input stream count: expected at most %v, actual %v",
+        /*maximum*/ MaxStreamCount,
+        /*actual*/ streamIds.size());
+
+    std::vector<TStreamId> order(streamIds.begin(), streamIds.end());
+    std::sort(order.begin(), order.end());
+    return MakeSharedRange(std::move(order));
+}
+
+std::optional<ui32> FindInputStreamIndex(TRange<TStreamId> order, const TStreamId& streamId)
+{
+    auto it = std::lower_bound(order.begin(), order.end(), streamId);
+    if (it == order.end() || *it != streamId) {
+        return std::nullopt;
+    }
+
+    return it - order.begin();
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -36,7 +62,10 @@ TJobDirectorySnapshot::TJobDirectorySnapshot(
     THashSet<TJobId> routableJobs,
     THashSet<TJobId> aliveJobs,
     THashSet<std::string> workers,
-    NLogging::TLogger logger)
+    NLogging::TLogger logger,
+    THashMap<TJobId, TSourceId> jobSourceIds,
+    std::optional<TVersion> layoutVersion,
+    TInstant layoutObservedAt)
     : GroupBySchemas_(std::move(groupBySchemas))
     , ConverterCache_(std::move(converterCache))
     , Computations_(std::move(computations))
@@ -44,6 +73,9 @@ TJobDirectorySnapshot::TJobDirectorySnapshot(
     , AliveJobs_(std::move(aliveJobs))
     , Workers_(std::move(workers))
     , Logger(std::move(logger))
+    , JobSourceIds_(std::move(jobSourceIds))
+    , LayoutVersion_(layoutVersion)
+    , LayoutObservedAt_(layoutObservedAt)
 { }
 
 std::optional<TKey> TJobDirectorySnapshot::ComputeMessageKey(
@@ -61,13 +93,7 @@ std::optional<TKey> TJobDirectorySnapshot::ComputeMessageKey(
         return std::nullopt;
     }
 
-    auto key = ConvertPayloadToNewSchema(
-        message.Payload,
-        message.PayloadSchema,
-        it->second,
-        ConverterCache_);
-
-    return TKey(std::move(key).Underlying());
+    return ConverterCache_->ComputeGroupingKey(message, it->second);
 }
 
 const TMessageRoute* TJobDirectorySnapshot::FindRouteByKey(const TComputationId& computationId, const TKey& key) const
@@ -92,6 +118,13 @@ const TMessageRoute* TJobDirectorySnapshot::FindRouteByKey(const TComputationId&
     return &it->second;
 }
 
+TSharedRange<TStreamId> TJobDirectorySnapshot::GetInputStreamOrder(const TComputationId& computationId) const
+{
+    YT_ASSERT_THREAD_AFFINITY_ANY();
+
+    return GetOrCrash(Computations_, computationId).InputStreamOrder;
+}
+
 i64 TJobDirectorySnapshot::GetPartitionCount(const TComputationId& computationId) const
 {
     YT_ASSERT_THREAD_AFFINITY_ANY();
@@ -113,6 +146,23 @@ const THashSet<TJobId>& TJobDirectorySnapshot::RoutableJobs() const
 const THashSet<std::string>& TJobDirectorySnapshot::Workers() const
 {
     return Workers_;
+}
+
+TSourceId TJobDirectorySnapshot::FindJobSourceId(TJobId jobId) const
+{
+    YT_ASSERT_THREAD_AFFINITY_ANY();
+    auto it = JobSourceIds_.find(jobId);
+    return it == JobSourceIds_.end() ? TSourceId() : it->second;
+}
+
+std::optional<TVersion> TJobDirectorySnapshot::GetLayoutVersion() const
+{
+    return LayoutVersion_;
+}
+
+TInstant TJobDirectorySnapshot::GetLayoutObservedAt() const
+{
+    return LayoutObservedAt_;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -180,6 +230,7 @@ public:
         THashMap<TComputationId, TJobDirectorySnapshot::TComputationRouting> computations;
         THashSet<TJobId> routableJobs;
         THashSet<TJobId> aliveJobs;
+        THashMap<TJobId, TSourceId> jobSourceIds;
         THashSet<std::string> workers;
 
         for (const auto& [partitionId, partition] : flowLayout->Partitions) {
@@ -196,6 +247,18 @@ public:
             aliveJobs.insert(jobId);
 
             auto partitionIt = flowLayout->Partitions.find(job->PartitionId);
+            if (partitionIt != flowLayout->Partitions.end()) {
+                const auto& partition = partitionIt->second;
+                // A source key keeps one partition at a time, and its recreated partition continues
+                // the same source. A key-range partition is its own source: a split child must not
+                // share the source of its parent that may still drain its output.
+                jobSourceIds.emplace(
+                    jobId,
+                    partition->SourceKey
+                        ? ComputeSourceId(partition->ComputationId, *partition->SourceKey)
+                        : TSourceId(partition->PartitionId.Underlying()));
+            }
+
             if (partitionIt == flowLayout->Partitions.end() || partitionIt->second->State != EPartitionState::Executing) {
                 continue;
             }
@@ -226,11 +289,17 @@ public:
 
         // Jobs are iterated in unspecified order; sort each computation's routes by upper key for binary search.
         for (auto& [computationId, routing] : computations) {
+            if (const auto* spec = pipelineSpec->Computations.FindPtr(computationId)) {
+                routing.InputStreamOrder = BuildInputStreamOrder((*spec)->InputStreamIds);
+            }
+
             SortBy(routing.UpperKeyToRoute, [] (const auto& entry) -> const auto& {
                 return entry.first;
             });
         }
 
+        const auto previous = GetSnapshot();
+        const auto version = flowLayout->GetVersion();
         auto snapshot = New<TJobDirectorySnapshot>(
             std::move(groupBySchemas),
             ConverterCache_,
@@ -238,7 +307,10 @@ public:
             std::move(routableJobs),
             std::move(aliveJobs),
             std::move(workers),
-            Logger);
+            Logger,
+            std::move(jobSourceIds),
+            version,
+            previous->GetLayoutVersion() == version ? previous->GetLayoutObservedAt() : TInstant::Now());
         Snapshot_.Store(snapshot);
         SnapshotPublished_.Fire(snapshot);
     }

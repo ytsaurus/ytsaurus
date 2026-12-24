@@ -26,6 +26,7 @@
 #include <yt/yt/library/cgroup/process.h>
 #include <yt/yt/library/cgroup/statistics.h>
 
+#include <yt/yt/library/containers/config.h>
 #include <yt/yt/library/containers/instance.h>
 #include <yt/yt/library/containers/porto_executor.h>
 #endif
@@ -98,6 +99,35 @@ std::vector<TBind> MakePrivateDirectoryMaskBinds(const std::string& slotPath)
         },
     };
 }
+
+struct TPortoNetworkOptions
+{
+    std::optional<std::string> HostName;
+    std::vector<TIP6Address> Addresses;
+    bool EnableNat64;
+    bool DisableNetwork;
+
+    void ApplyTo(const IInstanceLauncherPtr& launcher) const
+    {
+        if (HostName) {
+            launcher->SetHostName(*HostName);
+        }
+
+        if (DisableNetwork) {
+            launcher->DisableNetwork();
+        } else if (!Addresses.empty()) {
+            launcher->SetIPAddresses(Addresses, EnableNat64);
+        }
+
+        launcher->SetNetworkInterface(std::string(JobNetworkInterface));
+    }
+};
+
+struct TPortoSidecarOptions
+{
+    TAbsoluteNormalizedPath RootPath;
+    std::optional<TPortoNetworkOptions> Network;
+};
 #endif
 
 template <class T>
@@ -236,6 +266,19 @@ TErrorOr<TJobEnvironmentNetworkStatistics> ExtractJobEnvironmentNetworkStatistic
 
 ////////////////////////////////////////////////////////////////////////////////
 
+THashMap<std::string, std::string> TSidecarStartInfo::GetEnvironment() const
+{
+    THashMap<std::string, std::string> result;
+    for (const auto& [name, value] : Environment) {
+        if (value) {
+            result.emplace(name, *value);
+        }
+    }
+    return result;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 TSidecarEnvironmentBase::TSidecarEnvironmentBase(
     std::string name,
     NScheduler::TSidecarJobSpecPtr spec,
@@ -305,17 +348,7 @@ public:
         , Options_(options)
         , SlotContainerName_(slotContainerName)
         , PortoExecutor_(std::move(portoExecutor))
-    {
-        if (Options_.EnableCudaGpuCoreDump && Options_.SlotCoreWatcherDirectory) {
-            auto slotGpuCorePipeFile = NFS::CombinePaths(*Options_.SlotCoreWatcherDirectory, CudaGpuCoreDumpPipeName);
-            Environment_.push_back("CUDA_ENABLE_COREDUMP_ON_EXCEPTION=1");
-            Environment_.push_back(Format("CUDA_COREDUMP_FILE=%v", slotGpuCorePipeFile));
-        }
-        for (const auto& networkAddress : Options_.NetworkAddresses) {
-            // TODO(babenko): migrate to std::string
-            Environment_.push_back(Format("YT_IP_ADDRESS_%v=%v", to_upper(TString(networkAddress->Name)), networkAddress->Address));
-        }
-    }
+    { }
 
     TErrorOr<std::optional<TJobEnvironmentCpuStatistics>> GetCpuStatistics() const override
     {
@@ -360,15 +393,24 @@ public:
         return Config_->BlockIOWatchdogPeriod;
     }
 
+    void FinalizeStatistics() override
+    {
+        if (auto resourceTracker = ResourceTracker_.Acquire()) {
+            resourceTracker->Finalize();
+        }
+    }
+
     void CleanProcesses() override
     {
-        try {
-            if (auto instance = GetUserJobInstance()) {
+        if (auto instance = GetUserJobInstance()) {
+            FinalizeStatistics();
+
+            try {
                 instance->Stop();
+            } catch (const std::exception& ex) {
+                YT_TLOG_WARNING("Failed to stop user container")
+                    .With(ex);
             }
-        } catch (const std::exception& ex) {
-            YT_TLOG_WARNING("Failed to stop user container")
-                .With(ex);
         }
     }
 
@@ -488,25 +530,16 @@ public:
             launcher->SetCoreDumpHandler(std::nullopt);
         }
 
-        if (Options_.HostName) {
-            launcher->SetHostName(*Options_.HostName);
+        TPortoNetworkOptions networkOptions{
+            .HostName = Options_.HostName,
+            .EnableNat64 = Options_.EnableNat64,
+            .DisableNetwork = Options_.DisableNetwork,
+        };
+        networkOptions.Addresses.reserve(Options_.NetworkAddresses.size());
+        for (const auto& address : Options_.NetworkAddresses) {
+            networkOptions.Addresses.push_back(address->Address);
         }
-
-        //! There is no HBF in test environment, so setting IP addresses to
-        //! user job will cause multiple problems during container startup.
-        if (Options_.DisableNetwork) {
-            launcher->DisableNetwork();
-        } else if (!Options_.NetworkAddresses.empty()) {
-            std::vector<TIP6Address> addresses;
-            addresses.reserve(Options_.NetworkAddresses.size());
-            for (const auto& address : Options_.NetworkAddresses) {
-                addresses.push_back(address->Address);
-            }
-
-            launcher->SetIPAddresses(addresses, Options_.EnableNat64);
-        }
-
-        launcher->SetNetworkInterface(std::string(JobNetworkInterface));
+        networkOptions.ApplyTo(launcher);
 
         launcher->SetEnablePorto(Options_.EnablePorto);
         launcher->SetIsolate(Options_.EnablePorto != NContainers::EEnablePorto::Full);
@@ -535,10 +568,16 @@ public:
 
         auto finishedFuture = instance->Wait();
 
-        Instance_.Store(instance);
+        // Publish the resource tracker before the instance so any cleanup
+        // that observes the instance is guaranteed to observe its tracker.
+        ResourceTracker_.Store(New<TPortoResourceTracker>(
+            instance,
+            ResourceUsageUpdatePeriod,
+            /*isDeltaTracker*/ false,
+            /*isForceUpdate*/ false,
+            ContainerStatFields));
 
-        // Now instance is finally created and we can instantiate resource tracker.
-        ResourceTracker_.Store(New<TPortoResourceTracker>(instance, ResourceUsageUpdatePeriod));
+        Instance_.Store(std::move(instance));
         return finishedFuture;
     }
 
@@ -547,9 +586,15 @@ public:
         return Instance_.Acquire();
     }
 
-    const std::vector<std::string>& GetEnvironmentVariables() const override
+    void ApplyEnvironmentVariables(TEnvironmentVariableSetter setVariable) const override
     {
-        return Environment_;
+        if (Options_.EnableCudaGpuCoreDump && Options_.SlotCoreWatcherDirectory) {
+            setVariable("CUDA_ENABLE_COREDUMP_ON_EXCEPTION", "1", EEnvironmentVariableTarget::JobOnly);
+            setVariable(
+                "CUDA_COREDUMP_FILE",
+                NFS::CombinePaths(*Options_.SlotCoreWatcherDirectory, CudaGpuCoreDumpPipeName),
+                EEnvironmentVariableTarget::JobOnly);
+        }
     }
 
     std::vector<pid_t> GetJobPids() const override
@@ -597,8 +642,6 @@ private:
     const std::string SlotContainerName_;
     const IPortoExecutorPtr PortoExecutor_;
 
-    std::vector<std::string> Environment_;
-
     TAtomicIntrusivePtr<IInstance> Instance_;
     TAtomicIntrusivePtr<TPortoResourceTracker> ResourceTracker_;
 };
@@ -618,7 +661,8 @@ public:
         TWeakPtr<IJobProxyEnvironment> jobProxy,
         std::function<void(TError)> failedSidecarCallback,
         IPortoExecutorPtr portoExecutor,
-        const TRootFS& rootFS)
+        const TRootFS& rootFS,
+        const std::optional<TPortoNetworkOptions>& networkOptions)
         : TSidecarEnvironmentBase(std::move(name), std::move(spec), std::move(jobProxy), std::move(failedSidecarCallback))
         , Invoker_(GetCurrentInvoker())
         , Launcher_(CreatePortoInstanceLauncher(Name_, std::move(portoExecutor)))
@@ -627,13 +671,17 @@ public:
         Launcher_->SetRoot(rootFS);
         Launcher_->SetBinds(MakePrivateDirectoryMaskBinds("/slot"));
         Launcher_->SetCwd(NFS::CombinePaths("/slot", GetSandboxRelPath(ESandboxKind::User)));
+
+        if (networkOptions) {
+            networkOptions->ApplyTo(Launcher_);
+        }
     }
 
-    TFuture<void> StartSidecar() final
+    TFuture<void> StartSidecar(const THashMap<std::string, std::string>& environment) final
     {
         YT_VERIFY(!Instance_);
 
-        return Launcher_->Launch("/bin/bash", {"-c", Spec_->Command}, {})
+        return Launcher_->Launch("/bin/bash", {"-c", Spec_->Command}, environment)
             .Apply(
                 BIND([this, this_ = MakeStrong(this)] (IInstancePtr instance) {
                     auto guard = WaitFor(TAsyncLockWriterGuard::Acquire(&InstanceLock_))
@@ -755,15 +803,20 @@ public:
     TPortoJobProxyEnvironment(
         TPortoJobEnvironmentConfigPtr config,
         IInvokerPtr invoker,
-        THashMap<std::string, TAbsoluteNormalizedPath> sidecarRootPaths,
+        THashMap<std::string, TPortoSidecarOptions> sidecarOptions,
         std::function<void(TError)> failedSidecarCallback)
         : Config_(std::move(config))
         , PortoExecutor_(CreatePortoExecutor(Config_->PortoExecutor, "environ"))
         , Self_(GetSelfPortoInstance(PortoExecutor_))
-        , ResourceTracker_(New<TPortoResourceTracker>(Self_, ResourceUsageUpdatePeriod))
+        , ResourceTracker_(New<TPortoResourceTracker>(
+            Self_,
+            ResourceUsageUpdatePeriod,
+            /*isDeltaTracker*/ false,
+            /*isForceUpdate*/ false,
+            ContainerStatFields))
         , SlotContainerName_(*Self_->GetParentName())
         , Invoker_(std::move(invoker))
-        , SidecarRootPaths_(std::move(sidecarRootPaths))
+        , SidecarOptions_(std::move(sidecarOptions))
         , FailedSidecarCallback_(std::move(failedSidecarCallback))
     {
         PortoExecutor_->SubscribeFailed(BIND_NO_PROPAGATE(&TPortoJobProxyEnvironment::OnFatalError, MakeWeak(this)));
@@ -834,23 +887,17 @@ public:
             PortoExecutor_);
     }
 
-    void StartSidecars(const NControllerAgent::NProto::TJobSpecExt& jobSpecExt) override
+    void StartSidecars(const THashMap<std::string, TSidecarStartInfo>& sidecars) override
     {
-        if (!jobSpecExt.has_user_job_spec()) {
-            return;
-        }
-
         std::vector<TFuture<void>> futures;
-        futures.reserve(jobSpecExt.user_job_spec().sidecars().size());
-        RunningSidecars_.reserve(jobSpecExt.user_job_spec().sidecars().size());
-        for (const auto& [name, sidecar]: jobSpecExt.user_job_spec().sidecars()) {
+        futures.reserve(sidecars.size());
+        RunningSidecars_.reserve(sidecars.size());
+        for (const auto& [name, sidecar] : sidecars) {
             ValidatePortoContainerNameComponent(name);
 
-            auto sidecarSpec = New<TSidecarJobSpec>();
-            FromProto(sidecarSpec.Get(), sidecar);
-
+            const auto& options = GetOrCrash(SidecarOptions_, name);
             TRootFS rootFS{
-                .RootPath = GetOrCrash(SidecarRootPaths_, name).Path().string(),
+                .RootPath = options.RootPath.Path().string(),
                 .IsRootReadOnly = false,
             };
             for (const auto& bind : Config_->TestSidecarBinds) {
@@ -863,13 +910,14 @@ public:
 
             auto newSidecar = New<TPortoSidecarEnvironment>(
                 Format("%v/sd-%v-%v", SlotContainerName_, RunningSidecars_.size(), name),
-                sidecarSpec,
+                sidecar.Spec,
                 MakeWeak(this),
                 FailedSidecarCallback_,
                 PortoExecutor_,
-                rootFS);
+                rootFS,
+                options.Network);
 
-            futures.push_back(std::move(newSidecar->StartSidecar()));
+            futures.push_back(newSidecar->StartSidecar(sidecar.GetEnvironment()));
             RunningSidecars_.push_back(std::move(newSidecar));
         }
 
@@ -910,7 +958,7 @@ private:
     const TPortoResourceTrackerPtr ResourceTracker_;
     const std::string SlotContainerName_;
     const IInvokerPtr Invoker_;
-    const THashMap<std::string, TAbsoluteNormalizedPath> SidecarRootPaths_;
+    const THashMap<std::string, TPortoSidecarOptions> SidecarOptions_;
 
     std::function<void(TError)> FailedSidecarCallback_;
 
@@ -964,6 +1012,9 @@ public:
     {
         return {};
     }
+
+    void FinalizeStatistics() override
+    { }
 
     void CleanProcesses() override
     {
@@ -1028,13 +1079,6 @@ public:
     bool IsPidNamespaceIsolationEnabled() const override
     {
         return false;
-    }
-
-    //! Returns the list of environment-specific environment variables in key=value format.
-    const std::vector<std::string>& GetEnvironmentVariables() const override
-    {
-        static std::vector<std::string> emptyEnvironment;
-        return emptyEnvironment;
     }
 
     i64 GetMajorPageFaultCount() const override
@@ -1135,7 +1179,7 @@ public:
         return New<TSimpleUserJobEnvironment>();
     }
 
-    void StartSidecars(const NControllerAgent::NProto::TJobSpecExt& /*jobSpecExt*/) override
+    void StartSidecars(const THashMap<std::string, TSidecarStartInfo>& /*sidecars*/) override
     {
         YT_UNIMPLEMENTED();
     }
@@ -1221,11 +1265,7 @@ class TCriUserJobEnvironment
 public:
     TCriUserJobEnvironment(IJobProxyEnvironmentPtr jobProxyEnvironment)
         : JobProxyEnvironment_(std::move(jobProxyEnvironment))
-    {
-        auto username = ::GetUsername();
-        Environment_.push_back("USER=" + username);
-        Environment_.push_back("LOGNAME=" + username);
-    }
+    { }
 
     std::optional<TDuration> GetBlockIOWatchdogPeriod() const override
     {
@@ -1252,6 +1292,9 @@ public:
     {
         return {};
     }
+
+    void FinalizeStatistics() override
+    { }
 
     void CleanProcesses() override
     {
@@ -1320,10 +1363,11 @@ public:
         return false;
     }
 
-    //! Returns the list of environment-specific environment variables in key=value format.
-    const std::vector<std::string>& GetEnvironmentVariables() const override
+    void ApplyEnvironmentVariables(TEnvironmentVariableSetter setVariable) const override
     {
-        return Environment_;
+        auto username = ::GetUsername();
+        setVariable("USER", username, EEnvironmentVariableTarget::JobOnly);
+        setVariable("LOGNAME", username, EEnvironmentVariableTarget::JobOnly);
     }
 
     i64 GetMajorPageFaultCount() const override
@@ -1344,7 +1388,6 @@ public:
 private:
     const IJobProxyEnvironmentPtr JobProxyEnvironment_;
     TAtomicIntrusivePtr<TProcessBase> Process_;
-    std::vector<std::string> Environment_;
 };
 
 DECLARE_REFCOUNTED_CLASS(TCriUserJobEnvironment)
@@ -1502,19 +1545,17 @@ public:
 
     void PrepareSidecar(
         const std::string& sidecarName,
-        const NControllerAgent::NProto::TSidecarJobSpec& sidecarJobSpecProto)
+        const TSidecarStartInfo& sidecar)
     {
         const auto& podDescriptor = CriJobEnvironmentConfig_->PodDescriptor;
         const auto& podSpec = CriJobEnvironmentConfig_->PodSpec;
-
-        // Prepare the sidecar job spec.
-        auto sidecarSpec = New<TSidecarJobSpec>();
-        FromProto(sidecarSpec.Get(), sidecarJobSpecProto);
+        const auto& sidecarSpec = sidecar.Spec;
 
         // Prepare the sidecar container spec.
         auto containerSpec = New<NCri::TCriContainerSpec>();
 
         containerSpec->Name = Format("sidecar-%v-%v-%v", podDescriptor->Name, podSpec->Name, sidecarName);
+        containerSpec->Environment = sidecar.GetEnvironment();
 
         // If no Docker image is provided, use the one from the main job; fallback to the
         // job proxy image if none is available.
@@ -1597,13 +1638,9 @@ public:
         };
     }
 
-    void StartSidecars(const NControllerAgent::NProto::TJobSpecExt& jobSpecExt) override
+    void StartSidecars(const THashMap<std::string, TSidecarStartInfo>& sidecars) override
     {
-        if (!jobSpecExt.has_user_job_spec()) {
-            return;
-        }
-
-        for (const auto& [name, sidecar]: jobSpecExt.user_job_spec().sidecars()) {
+        for (const auto& [name, sidecar] : sidecars) {
             PrepareSidecar(name, sidecar);
             StartSidecar(name);
         }
@@ -1734,15 +1771,34 @@ IJobProxyEnvironmentPtr CreateJobProxyEnvironment(
     switch (config->JobEnvironment.GetType()) {
 #ifdef _linux_
         case EJobEnvironmentType::Porto: {
-            THashMap<std::string, TAbsoluteNormalizedPath> sidecarRootPaths;
-            sidecarRootPaths.reserve(config->SidecarRootPaths.size());
+            auto portoConfig = config->JobEnvironment.GetConcrete<TPortoJobEnvironmentConfig>();
+            const bool hasIsolatedNetwork = config->DisableNetwork ||
+                (!config->NetworkAddresses.empty() && portoConfig->PortoExecutor->EnableNetworkIsolation);
+
+            THashMap<std::string, TPortoSidecarOptions> sidecarOptions;
+            sidecarOptions.reserve(config->SidecarRootPaths.size());
             for (const auto& [name, path] : config->SidecarRootPaths) {
-                EmplaceOrCrash(sidecarRootPaths, name, TAbsoluteNormalizedPath(path));
+                TPortoSidecarOptions options{.RootPath = TAbsoluteNormalizedPath(path)};
+                if (hasIsolatedNetwork) {
+                    auto& network = options.Network.emplace();
+                    network.HostName = config->HostName;
+                    network.EnableNat64 = config->EnableNat64;
+                    network.DisableNetwork = config->DisableNetwork;
+                    if (!network.DisableNetwork) {
+                        const auto* addresses = config->SidecarNetworkAddresses.FindPtr(name);
+                        if (!addresses || addresses->empty()) {
+                            THROW_ERROR_EXCEPTION("No IPv6 addresses assigned to sidecar %Qv", name);
+                        }
+                        YT_VERIFY(addresses->size() == config->NetworkAddresses.size());
+                        network.Addresses = *addresses;
+                    }
+                }
+                EmplaceOrCrash(sidecarOptions, name, std::move(options));
             }
             return New<TPortoJobProxyEnvironment>(
-                config->JobEnvironment.GetConcrete<TPortoJobEnvironmentConfig>(),
+                std::move(portoConfig),
                 invoker,
-                std::move(sidecarRootPaths),
+                std::move(sidecarOptions),
                 failedSidecarCallback);
         }
 #endif

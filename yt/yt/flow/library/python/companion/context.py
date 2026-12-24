@@ -6,8 +6,9 @@ StateAccessor, ResponseContext, RequestContext.
 import copy
 import logging
 import os
+from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, final
 
 from google.protobuf.message import DecodeError, EncodeError, Message as ProtoMessage
 
@@ -303,7 +304,21 @@ class ProtoStateAccessor(StateAccessor):
         return value.SerializeToString()
 
 
-class ExternalStateAccessor(Payload):
+class _TimestampedStateAccessor(ABC):
+    @abstractmethod
+    def get_timestamp(self) -> int: ...
+
+    @abstractmethod
+    def set_timestamp(self, seconds: int) -> None: ...
+
+    @final
+    def advance_timestamp(self, seconds: int) -> None:
+        """Write Unix seconds only if they exceed the current timestamp."""
+        if seconds > self.get_timestamp():
+            self.set_timestamp(seconds)
+
+
+class ExternalStateAccessor(Payload, _TimestampedStateAccessor):
     """Accessor for external state that behaves as a Payload.
 
     Returned by ``ctx.external_state(name, message)``.  You can read
@@ -336,7 +351,7 @@ class ExternalStateAccessor(Payload):
         return timestamp.decode(self._resolve().get(timestamp.column))
 
     def set_timestamp(self, seconds: int) -> None:
-        """Write Unix seconds to the configured column, preserving other columns."""
+        """Write Unix seconds to the configured column. Zero clears only that column."""
         timestamp = self._states_holder.require_timestamp()
         value = timestamp.encode(seconds)
         row = self._resolve()
@@ -348,7 +363,7 @@ class ExternalStateAccessor(Payload):
             raise ValueError(f"Expected an integer state timestamp column: {timestamp.column}")
         if value >= 1 << (63 if kind == ColumnValueType.INT64 else 64):
             raise OverflowError(f"State timestamp out of range for {timestamp.column}")
-        updated = row.to_builder().set(timestamp.column, value).finish()
+        updated = row.to_builder().set(timestamp.column, None if seconds == 0 else value).finish()
         self.set(updated)
         self.row = updated.row
 
@@ -383,7 +398,7 @@ class ReadOnlyExternalStateAccessor(ExternalStateAccessor):
         raise ReadOnlyExternalStateError("joined external state is read-only; joiners never write back")
 
 
-class ProtoExternalStateAccessor:
+class ProtoExternalStateAccessor(_TimestampedStateAccessor):
     """External protobuf state with explicit snapshot writes through set().
 
     get() returns an independent message or None. Editing it has no effect until set().
@@ -448,12 +463,15 @@ class ProtoExternalStateAccessor:
         return timestamp.decode(getattr(message, field.name))
 
     def set_timestamp(self, seconds: int) -> None:
-        """Write Unix seconds to the configured field, preserving the rest of the profile."""
+        """Write Unix seconds to the configured field. Zero clears only that field."""
         self._validate_writable()
         timestamp, field = self._timestamp_field()
         value = timestamp.encode(seconds)
         message = self.get_or_default()
-        setattr(message, field.name, value)
+        if seconds == 0:
+            message.ClearField(field.name)
+        else:
+            setattr(message, field.name, value)
         self.set(message)
 
     def set(self, value):

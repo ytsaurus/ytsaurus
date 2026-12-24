@@ -34,6 +34,7 @@ PEERDIR(
     contrib/ydb/core/tx/general_cache
     contrib/ydb/core/tx/scheme_board
     contrib/ydb/core/tx/schemeshard
+    contrib/ydb/core/tx/schemeshard/sql_backup/impl
     contrib/ydb/core/util
     contrib/ydb/library/actors/dnsresolver
     contrib/ydb/library/keys

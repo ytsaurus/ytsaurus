@@ -76,8 +76,6 @@
 
 #include <yt/yt/ytlib/security_client/public.h>
 
-#include <yt/yt/ytlib/node_tracker_client/node_directory_builder.h>
-
 #include <yt/yt/library/containers/public.h>
 
 #include <yt/yt/client/node_tracker_client/node_directory.h>
@@ -128,6 +126,8 @@
 #include <library/cpp/yt/error/error_helpers.h>
 
 #include <library/cpp/yt/system/handle_eintr.h>
+
+#include <library/cpp/iterator/concatenate.h>
 
 #include <limits>
 
@@ -1323,7 +1323,7 @@ void TJob::SetResourceUsage(const NClusterNode::TJobResources& newUsage)
     YT_ASSERT_THREAD_AFFINITY(JobThread);
 
     auto phase = JobPhase_.load();
-    bool accountTmpfsDuringPreparation = UserJobSpec_ && UserJobSpec_->enable_tmpfs_reservation_overcommit() &&
+    bool accountTmpfsDuringPreparation = UserJobSpec_ && UserJobSpec_->enable_adaptive_tmpfs_memory_reserve() &&
         (phase == EJobPhase::PreparingArtifacts || phase == EJobPhase::PreparingJob);
     if (phase == EJobPhase::Running || accountTmpfsDuringPreparation) {
         ResourceHolder_->SetBaseResourceUsage(newUsage);
@@ -1509,7 +1509,7 @@ void TJob::SetStatistics(
     YT_ASSERT_THREAD_AFFINITY(JobThread);
 
     auto phase = JobPhase_.load();
-    bool accountTmpfsDuringPreparation = UserJobSpec_ && UserJobSpec_->enable_tmpfs_reservation_overcommit() &&
+    bool accountTmpfsDuringPreparation = UserJobSpec_ && UserJobSpec_->enable_adaptive_tmpfs_memory_reserve() &&
         (phase == EJobPhase::PreparingArtifacts || phase == EJobPhase::PreparingJob);
     if (phase != EJobPhase::Running && phase != EJobPhase::FinalizingJobProxy && !accountTmpfsDuringPreparation) {
         // A final result can arrive while cleanup waits for job proxy.
@@ -3282,6 +3282,52 @@ std::unique_ptr<NNodeTrackerClient::NProto::TNodeDirectory> TJob::PrepareNodeDir
     });
 
     const auto& nodeDirectory = Bootstrap_->GetNodeDirectory();
+    bool filterInputNodeDirectory = CommonConfig_->FilterInputNodeDirectory;
+    auto localNodeId = Bootstrap_->GetNodeId();
+
+    // Remote node ids are resolved by job proxy via remote_input_clusters or master.
+    // COMPAT(pavook): Include hunk chunks only when filterInputNodeDirectory is enabled to preserve legacy validation.
+    auto inputNodeIds = CollectLocalInputNodeIds(
+        jobSpecExt,
+        maybeDataSourceDirectory,
+        /*includeHunkChunks*/ filterInputNodeDirectory);
+
+    bool selfNodeIsNeeded = inputNodeIds.erase(localNodeId) > 0;
+
+    // NB: No need to add these descriptors to the input node directory.
+    THashSet<TNodeId> artifactNodeIds;
+    auto collectArtifact = [&] (const auto& chunkSpecs) {
+        for (const auto& chunkSpec : chunkSpecs) {
+            for (auto replica : GetReplicasFromChunkSpec(chunkSpec)) {
+                if (auto nodeId = replica.GetNodeId(); nodeId != OffshoreNodeId) {
+                    artifactNodeIds.insert(nodeId);
+                }
+            }
+        }
+    };
+
+    auto collectVolume = [&] (const TBaseVolumeParamsPtr& volumeParams) {
+        if (!volumeParams) {
+            return;
+        }
+
+        for (const auto& artifactKey : volumeParams->LayerArtifactKeys.GetAll()) {
+            collectArtifact(artifactKey.chunk_specs());
+        }
+    };
+
+    for (const auto& artifact : FSSecretary_->GetArtifactDescriptors()) {
+        collectArtifact(artifact.Key.chunk_specs());
+    }
+
+    for (const auto& volumeParams : Concatenate(
+        FSSecretary_->GetAllRootVolumeParams(),
+        FSSecretary_->GetNonRootVolumeParams()))
+    {
+        collectVolume(volumeParams);
+    }
+
+    collectVolume(FSSecretary_->GetGpuCheckVolumeParams());
 
     for (int attempt = 1;; ++attempt) {
         if (JobPhase_.load() != EJobPhase::PreparingNodeDirectory) {
@@ -3289,72 +3335,10 @@ std::unique_ptr<NNodeTrackerClient::NProto::TNodeDirectory> TJob::PrepareNodeDir
         }
 
         std::optional<TNodeId> unresolvedNodeId;
-
-        auto validateNodeIds = [&] (
-            const ::google::protobuf::RepeatedPtrField<NChunkClient::NProto::TChunkSpec>& chunkSpecs,
-            const TNodeDirectoryPtr& nodeDirectory,
-            bool isInputTableChunk)
-        {
-            for (const auto& chunkSpec : chunkSpecs) {
-                // Only input table indices refer to the data source directory.
-                // Artifact and layer chunk specs have independent table indices.
-                bool isTableRemote = false;
-                if (isInputTableChunk && maybeDataSourceDirectory) {
-                    auto tableIndex = chunkSpec.table_index();
-                    isTableRemote = !IsLocal(maybeDataSourceDirectory->DataSources()[tableIndex]->GetClusterName());
-                }
-                if (isTableRemote) {
-                    // NB(coteeq): We cannot come to this branch if data source was missing,
-                    // so there is a chance that we will try to resolve remote node ids.
-                    // In this case, there is nothing we can do other than keep retrying.
-                    // Retries will eventually be drained and we will skip such nodes.
-
-                    // Node cannot resolve remote node id.
-                    // JP will either receive descriptors in remote_input_clusters
-                    // or the reader will fetch them from master.
-                    continue;
-                }
-                auto replicas = GetReplicasFromChunkSpec(chunkSpec);
-                for (auto replica : replicas) {
-                    auto nodeId = replica.GetNodeId();
-                    const auto* descriptor = nodeDirectory->FindDescriptor(nodeId);
-                    if (!descriptor) {
-                        unresolvedNodeId = nodeId;
-                        return;
-                    }
-                }
-            }
-        };
-
-        auto validateTableSpecs = [&] (const ::google::protobuf::RepeatedPtrField<TTableInputSpec>& tableSpecs) {
-            for (const auto& tableSpec : tableSpecs) {
-                validateNodeIds(tableSpec.chunk_specs(), nodeDirectory, /*isInputTableChunk*/ true);
-            }
-        };
-
-        validateTableSpecs(jobSpecExt.input_table_specs());
-        validateTableSpecs(jobSpecExt.foreign_input_table_specs());
-
-        // NB: No need to add these descriptors to the input node directory.
-        for (const auto& artifact : FSSecretary_->GetArtifactDescriptors()) {
-            validateNodeIds(artifact.Key.chunk_specs(), nodeDirectory, /*isInputTableChunk*/ false);
-        }
-
-        for (const auto& rootVolumeParams : FSSecretary_->GetAllRootVolumeParams()) {
-            for (const auto& artifactKey : rootVolumeParams->LayerArtifactKeys.GetAll()) {
-                validateNodeIds(artifactKey.chunk_specs(), nodeDirectory, /*isInputTableChunk*/ false);
-            }
-        }
-
-        if (auto gpuVolumeParams = FSSecretary_->GetGpuCheckVolumeParams(); gpuVolumeParams) {
-            for (const auto& artifactKey : gpuVolumeParams->LayerArtifactKeys.GetAll()) {
-                validateNodeIds(artifactKey.chunk_specs(), nodeDirectory, /*isInputTableChunk*/ false);
-            }
-        }
-
-        for (const auto& nonRootVolumeParams : FSSecretary_->GetNonRootVolumeParams()) {
-            for (const auto& artifactKey : nonRootVolumeParams->LayerArtifactKeys.GetAll()) {
-                validateNodeIds(artifactKey.chunk_specs(), nodeDirectory, /*isInputTableChunk*/ false);
+        for (auto nodeId : Concatenate(inputNodeIds, artifactNodeIds)) {
+            if (!nodeDirectory->FindDescriptor(nodeId)) {
+                unresolvedNodeId = nodeId;
+                break;
             }
         }
 
@@ -3374,16 +3358,39 @@ std::unique_ptr<NNodeTrackerClient::NProto::TNodeDirectory> TJob::PrepareNodeDir
         TDelayedExecutor::WaitForDuration(CommonConfig_->NodeDirectoryPrepareBackoffTime);
     }
 
-    auto protoNodeDirectory = std::make_unique<NNodeTrackerClient::NProto::TNodeDirectory>();
-    nodeDirectory->DumpTo(protoNodeDirectory.get());
-
     if (JobInputCache_->IsEnabled()) {
         UseJobInputCache_.store(true);
         auto chunkSpecs = GetProxiableChunkSpecs(jobSpecExt, GetType());
+        selfNodeIsNeeded |= !chunkSpecs.empty();
         ProxiableChunks_.Store(chunkSpecs);
         JobInputCache_->RegisterJobChunks(
             Id_,
             std::move(chunkSpecs));
+    }
+
+    auto protoNodeDirectory = std::make_unique<NNodeTrackerClient::NProto::TNodeDirectory>();
+    if (filterInputNodeDirectory) {
+        bool addSelfDescriptor = selfNodeIsNeeded && localNodeId != InvalidNodeId;
+        protoNodeDirectory->mutable_items()->Reserve(
+            std::ssize(inputNodeIds) + (addSelfDescriptor ? 1 : 0));
+
+        auto addDescriptor = [&] (TNodeId nodeId, const NNodeTrackerClient::TNodeDescriptor& descriptor) {
+            auto* item = protoNodeDirectory->add_items();
+            item->set_node_id(ToProto(nodeId));
+            ToProto(item->mutable_node_descriptor(), descriptor);
+        };
+
+        for (auto nodeId : inputNodeIds) {
+            if (const auto* descriptor = nodeDirectory->FindDescriptor(nodeId)) {
+                addDescriptor(nodeId, *descriptor);
+            }
+        }
+
+        if (addSelfDescriptor) {
+            addDescriptor(localNodeId, Bootstrap_->GetLocalDescriptor());
+        }
+    } else {
+        nodeDirectory->DumpTo(protoNodeDirectory.get());
     }
 
     YT_TLOG_INFO("Finish preparing node directory");
@@ -3619,6 +3626,30 @@ TJobProxyInternalConfigPtr TJob::CreateConfig()
         proxyInternalConfig->EnableNat64 = NetworkProject_->EnableNat64;
         proxyInternalConfig->DisableNetwork = NetworkProject_->DisableNetwork;
         proxyInternalConfig->HostName = NetworkAttributes_.HostName;
+
+        if (!NetworkProject_->DisableNetwork) {
+            // Host IDs [0, slotCount) belong to jobs. Each subsequent block has one address per slot.
+            const ui64 slotCount = Bootstrap_->GetSlotManager()->GetSlotCount();
+            const auto slotIndex = GetUserSlot()->GetSlotIndex();
+            const auto sidecarCount = UserJobSpec_->sidecars_size();
+            const auto lastHost = slotIndex + slotCount * sidecarCount;
+            if (lastHost > std::numeric_limits<ui32>::max()) {
+                THROW_ERROR_EXCEPTION("Sidecar host ID %v exceeds the 32-bit MTN host range", lastHost)
+                    .With("slot_index", slotIndex)
+                    .With("slot_count", slotCount)
+                    .With("sidecar_count", sidecarCount);
+            }
+
+            ui64 host = slotIndex;
+            for (auto it : GetSortedIterators(UserJobSpec_->sidecars())) {
+                host += slotCount;
+                auto& addresses = proxyInternalConfig->SidecarNetworkAddresses[it->first];
+                addresses.reserve(ipAddresses.size());
+                for (const auto& address : ipAddresses) {
+                    addresses.push_back(TMtnAddress{address}.SetHost(host).ToIP6Address());
+                }
+            }
+        }
     } else {
         for (const auto& [_, address] : ResolvedNodeAddresses_) {
             ipAddresses.push_back(address);

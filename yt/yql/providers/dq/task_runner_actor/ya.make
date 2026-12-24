@@ -15,6 +15,7 @@ PEERDIR(
     contrib/ydb/library/yql/providers/dq/runtime
     contrib/ydb/library/yql/providers/dq/task_runner
     contrib/ydb/library/yql/utils/actors
+    yt/yql/providers/dq/task_runner
 )
 
 END()

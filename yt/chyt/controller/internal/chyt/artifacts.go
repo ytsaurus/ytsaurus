@@ -76,7 +76,7 @@ func (c *Controller) resolveArtifact(ctx context.Context, artifact artifact) (pa
 
 func (c *Controller) buildArtifacts(speclet *Speclet) []artifact {
 	artifacts := []artifact{
-		{"ytserver-clickhouse", CHYTBinaryDirectory.Child(speclet.CHYTVersionOrDefault())},
+		{"ytserver-clickhouse", CHYTBinaryDirectory.Child(speclet.CHYTVersionOrDefault(c.config.CHYTVersionOrDefault()))},
 		{"clickhouse-trampoline", TrampolineBinaryDirectory.Child(speclet.TrampolineVersionOrDefault())},
 	}
 

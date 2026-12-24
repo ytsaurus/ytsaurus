@@ -5,6 +5,7 @@
 #include "message_filter.h"
 #include "meta_setter.h"
 #include "stores/compact_output_store.h"
+#include "stores/frontier_deduplication_store.h"
 #include "stores/input_store.h"
 #include "stores/output_store.h"
 #include "stores/repair_reader.h"
@@ -30,6 +31,7 @@
 #include <yt/yt/flow/library/cpp/tables/compact_partition_output_messages.h>
 #include <yt/yt/flow/library/cpp/tables/context.h>
 #include <yt/yt/flow/library/cpp/tables/failed_messages.h>
+#include <yt/yt/flow/library/cpp/tables/frontier_deduplication.h>
 #include <yt/yt/flow/library/cpp/tables/input_messages.h>
 #include <yt/yt/flow/library/cpp/tables/repaired_messages.h>
 #include <yt/yt/flow/library/cpp/tables/timer_pages.h>
@@ -61,10 +63,13 @@
 #include <yt/yt/flow/library/cpp/client/public.h>
 
 #include <yt/yt/core/concurrency/context_switch.h>
+#include <yt/yt/core/concurrency/scheduler_api.h>
 
 #include <yt/yt/core/ytree/convert.h>
 
 #include <yt/yt/core/misc/collection_helpers.h>
+
+#include <library/cpp/yt/compact_containers/compact_vector.h>
 
 #include <util/generic/scope.h>
 #include <util/string/join.h>
@@ -86,6 +91,25 @@ TDynamicSourceSpecPtr GetPatchedDynamicSourceSpec(const TDynamicComputationSpecP
     patchedDynamicSourceSpec->Draining = dynamicSpec->Draining;
     return patchedDynamicSourceSpec;
 }
+
+////////////////////////////////////////////////////////////////////////////////
+
+namespace {
+
+////////////////////////////////////////////////////////////////////////////////
+
+std::pair<EStreamState, i64> GetInputState(const auto& inputs, const TStreamId& streamId)
+{
+    const auto* input = inputs.FindPtr(streamId);
+    if (!input || (*input)->State == EStreamState::Active) {
+        return {EStreamState::Active, 0};
+    }
+    return {(*input)->State, (*input)->Epoch};
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -146,6 +170,7 @@ void TComputationBase::Reconfigure(TDynamicComputationContextPtr dynamicContext)
     YT_ASSERT_THREAD_AFFINITY_ANY();
 
     PendingDynamicContext_ = std::move(dynamicContext);
+    StateChanged_.Load().TrySet();
 }
 
 void TComputationBase::UpdateWatermarkState(TWatermarkStatePtr watermarkState)
@@ -155,18 +180,34 @@ void TComputationBase::UpdateWatermarkState(TWatermarkStatePtr watermarkState)
     PendingWatermarkState_ = std::move(watermarkState);
 }
 
+template <class TInputs>
+void TComputationBase::SetPendingInputs(const TInputs& current, std::optional<TInputs>* pending, TInputs inputs)
+{
+    std::optional<TInputs> previous;
+    auto guard = Guard(InputsLock_);
+    previous.swap(*pending);
+    const auto& next = pending->emplace(std::move(inputs));
+    for (const auto& streamId : GetSpec()->InputStreamIds) {
+        if (GetInputState(current, streamId) != GetInputState(next, streamId)) {
+            guard.Release();
+            StateChanged_.Load().TrySet();
+            return;
+        }
+    }
+}
+
 void TComputationBase::SetInputTraverse(THashMap<TStreamId, TStreamTraverseDataPtr> inputStreams)
 {
     YT_ASSERT_THREAD_AFFINITY_ANY();
 
-    PendingInputTraverse_.Store(std::move(inputStreams));
+    SetPendingInputs(InputTraverse_, &PendingInputTraverse_, std::move(inputStreams));
 }
 
 void TComputationBase::SetInputProgress(THashMap<TStreamId, TStreamProgressPtr> inputStreams)
 {
     YT_ASSERT_THREAD_AFFINITY_ANY();
 
-    PendingInputProgress_.Store(std::move(inputStreams));
+    SetPendingInputs(InputProgress_, &PendingInputProgress_, std::move(inputStreams));
 }
 
 const TComputationContextPtr& TComputationBase::GetContext() const
@@ -393,14 +434,27 @@ TNodeTraverseDataPtr TComputationBase::GetNodeTraverse()
 void TComputationBase::ApplyPendingStates()
 {
     YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(GetContext()->SerializedInvoker);
+
+    // Arm the next wakeup before consuming pending updates.
+    if (StateChanged_.Load().IsSet()) {
+        StateChanged_.Store(NewPromise<void>());
+    }
+
     if (auto pending = PendingWatermarkState_.Exchange(nullptr)) {
         WatermarkState_ = std::move(pending);
     }
-    if (auto pending = PendingInputTraverse_.Exchange(std::nullopt)) {
-        InputTraverse_ = std::move(*pending);
-    }
-    if (auto pending = PendingInputProgress_.Exchange(std::nullopt)) {
-        InputProgress_ = std::move(*pending);
+    {
+        std::optional<TStreamsTraverse> traverse;
+        std::optional<TInputProgress> progress;
+        auto guard = Guard(InputsLock_);
+        traverse.swap(PendingInputTraverse_);
+        progress.swap(PendingInputProgress_);
+        if (traverse) {
+            InputTraverse_.swap(*traverse);
+        }
+        if (progress) {
+            InputProgress_.swap(*progress);
+        }
     }
     if (auto pending = PendingDynamicContext_.Exchange(nullptr)) {
         EWatchReconfigure mask = EWatchReconfigure::Never;
@@ -434,6 +488,11 @@ void TComputationBase::ApplyPendingStates()
             }
         }
     }
+}
+
+TFuture<void> TComputationBase::GetStateChangedFuture() const
+{
+    return StateChanged_.Load().ToFuture();
 }
 
 void TComputationBase::SubscribeOnReconfigure(NYT::TCallback<void()> callback, IComputation::EWatchReconfigure watchReconfigureMask)
@@ -568,6 +627,7 @@ TRootOutputCollector::TRootOutputCollector(
     , MetaSetter_(std::move(metaSetter))
     , SupportsDistribute_(supportsDistribute)
     , FailureHandlerMode_(failureHandlerMode)
+    , FrontierDeduplicationAllowed_(Spec_ && Spec_->AllowsFrontierDeduplicationOfOutputs())
 { }
 
 IOutputCollectorPtr TRootOutputCollector::SetParents(
@@ -590,7 +650,20 @@ void TRootOutputCollector::AddMessage(
         // out of the output but still let it advance the watermark — handled below.)
         return;
     }
+
+    // The meta setter rejects suffixes the computation cannot use at all, as in transforms.
     auto setterResult = MetaSetter_->Fill(message, parents, messageIdSuffix);
+
+    // Frontiers require stable keys, count and order on replay. Other suffix modes permit these to vary.
+    const auto suffixMode = messageIdSuffix.GetMode();
+    const auto* suffixName = suffixMode == TOutputMessageIdSuffix::EMode::PayloadHash ? "payload_hash" : "user_defined";
+    THROW_ERROR_EXCEPTION_IF(
+        FrontierDeduplicationAllowed_ && suffixMode != TOutputMessageIdSuffix::EMode::SequenceNumber,
+        "Output message ID suffix %Qv requires \"disable_frontier_deduplication\" in the computation spec",
+        suffixName)
+        .With("computation_class_name", Spec_->ComputationClassName)
+        .With("stream_id", message.StreamId);
+
     if (distribute) {
         LineageAccumulator_.Add(message, setterResult.ActualParentMessageIds);
     }
@@ -908,35 +981,23 @@ THashMap<std::string, THashMap<TStreamId, TJobEntityLimitStatus>> TUniversalComp
     return {};
 }
 
-TBlockedTimeAccountant::TBlockedTimeAccountant(TInstant startTime)
-    : StartTime_(startTime)
-{ }
-
 void TBlockedTimeAccountant::Account(TInstant now, TDuration window, const std::vector<TBlockedLimit>& blocked)
 {
-    const auto previousUpdate = LastUpdate_.value_or(StartTime_);
-    const double elapsed = LastUpdate_ ? (now - previousUpdate).SecondsFloat() : 0.0;
-    if (!LastUpdate_) {
-        Lifetime_.Update(0, StartTime_);
-    }
-    LastUpdate_ = now;
-    Lifetime_.SetWindow(window);
-    Lifetime_.Inc(elapsed, now);
+    const auto elapsed = Window_.Advance(now, window);
 
     THashSet<std::pair<TStringBuf, TStreamId>> blockedPairs;
     for (const auto& [limitType, streamId] : blocked) {
         blockedPairs.emplace(limitType, streamId);
-        auto [it, inserted] = Counters_[std::string(limitType)].try_emplace(streamId, window);
-        if (inserted) {
-            // Preserve the common warm-up origin, including known idle history.
-            it->second.Update(0, StartTime_);
-            it->second.Update(0, previousUpdate);
-        }
+        Counters_[std::string(limitType)].try_emplace(streamId);
     }
+    if (!elapsed) {
+        return;
+    }
+
     for (auto& [limitType, streamCounters] : Counters_) {
         for (auto& [streamId, counter] : streamCounters) {
-            counter.SetWindow(window);
-            counter.Inc(blockedPairs.contains(std::pair<TStringBuf, TStreamId>{limitType, streamId}) ? elapsed : 0, now);
+            const bool isBlocked = blockedPairs.contains(std::pair<TStringBuf, TStreamId>{limitType, streamId});
+            counter.Inc(isBlocked ? elapsed.SecondsFloat() : 0.0, Window_);
         }
     }
 }
@@ -946,28 +1007,12 @@ void TBlockedTimeAccountant::FillShares(
 {
     for (const auto& [limitType, streamCounters] : Counters_) {
         for (const auto& [streamId, counter] : streamCounters) {
-            // A stream that never blocked must not conjure a limit entry.
-            if (auto share = GetShare(counter); share > 0) {
-                (*limits)[limitType][streamId].BlockedTimeShare = share;
+            const auto share = counter.GetRate(Window_);
+            if (share > 0) {
+                (*limits)[limitType][streamId].BlockedTimeShare = std::min(share, 1.0);
             }
         }
     }
-}
-
-//! The blocked rate is divided by the lifetime rate rather than used as is: both
-//! counters warm up from zero over their first window, and the ratio cancels that
-//! warm-up, so a job blocked all along reports ~1 instead of ~0.86. Until the
-//! rates are available at all, the same ratio is taken over the totals.
-double TBlockedTimeAccountant::GetShare(const TSimpleEmaCounter& blocked) const
-{
-    auto blockedRate = blocked.GetLastRate();
-    auto lifetimeRate = Lifetime_.GetLastRate();
-    if (blockedRate && lifetimeRate && *lifetimeRate > 0) {
-        return std::min(*blockedRate / *lifetimeRate, 1.0);
-    }
-    return Lifetime_.GetTotal() > 0
-        ? std::min(blocked.GetTotal() / Lifetime_.GetTotal(), 1.0)
-        : 0.0;
 }
 
 void TUniversalComputationBase::TrimInflightHistory(NTransactionClient::TTimestamp timestamp)
@@ -1037,6 +1082,46 @@ void TUniversalComputationBase::CommitInitialSourceProgress()
     }
 }
 
+void TUniversalComputationBase::FillInflightBounds(
+    TInflightPoint::TBoundsMap* result,
+    TSystemTimestamp reportTime,
+    TSystemTimestamp outputSystemWatermark,
+    const THashMap<TStreamId, TInflightStreamTraverseDataPtr>& inflights) const
+{
+    // Insert in order to avoid shifting the tail for every stream in a wide computation.
+    using TEntry = THashMap<TStreamId, TInflightStreamTraverseDataPtr>::value_type;
+    TCompactVector<const TEntry*, 2> ordered;
+    ordered.reserve(inflights.size());
+
+    for (const auto& entry : inflights) {
+        ordered.push_back(&entry);
+    }
+
+    std::ranges::sort(ordered, {}, &TEntry::first);
+    result->reserve(ordered.size());
+
+    for (const auto* entry : ordered) {
+        const auto& [streamId, inflight] = *entry;
+        auto& bounds = (*result)[streamId];
+        bounds.Empty = inflight->Empty;
+        bounds.Suspended = inflight->Suspended;
+        bounds.MinEventTimestamp = inflight->MinEventTimestamp;
+        auto systemLimit = reportTime;
+
+        if (GetSpec()->InputStreamIds.contains(streamId)) {
+            systemLimit = GetInputStreamSystemWatermark(streamId);
+
+            if (InputStore_) {
+                systemLimit = std::min(systemLimit, InputStore_->GetSystemWatermark());
+            }
+        } else if (GetSpec()->OutputStreamIds.contains(streamId)) {
+            systemLimit = outputSystemWatermark;
+        }
+
+        bounds.MinSystemTimestamp = std::min(inflight->MinSystemTimestamp.value_or(systemLimit), systemLimit);
+    }
+}
+
 void TUniversalComputationBase::RecordInflightPoint(
     THashMap<TStreamId, TStreamProgressReportPtr> streamReports,
     TSystemTimestamp reportTime,
@@ -1052,22 +1137,7 @@ void TUniversalComputationBase::RecordInflightPoint(
         point = New<TInflightPoint>();
         point->Epoch = GetSpecGeneration();
         point->CommitTimestamp = *commitTimestamp;
-        for (const auto& [streamId, inflight] : inflights) {
-            auto& bounds = point->Bounds[streamId];
-            bounds.Empty = inflight->Empty;
-            bounds.Suspended = inflight->Suspended;
-            bounds.MinEventTimestamp = inflight->MinEventTimestamp;
-            auto systemLimit = reportTime;
-            if (GetSpec()->InputStreamIds.contains(streamId)) {
-                systemLimit = GetInputStreamSystemWatermark(streamId);
-                if (InputStore_) {
-                    systemLimit = std::min(systemLimit, InputStore_->GetSystemWatermark());
-                }
-            } else if (GetSpec()->OutputStreamIds.contains(streamId)) {
-                systemLimit = outputSystemWatermark;
-            }
-            bounds.MinSystemTimestamp = std::min(inflight->MinSystemTimestamp.value_or(systemLimit), systemLimit);
-        }
+        FillInflightBounds(&point->Bounds, reportTime, outputSystemWatermark, inflights);
 
         const auto& generator = GetSpec()->WatermarkStrategy->WatermarkGenerator;
         if (ActiveSourceStreamId_ && generator) {
@@ -1374,7 +1444,25 @@ IInputStorePtr TUniversalComputationBase::CreateInputStore()
             context->InputMessagesTable = New<NTables::TInputMessages>(tableContext);
         }
     }
+    context->InputDeduplication = GetSpec()->InputDeduplication;
+    if (context->InputDeduplication != EInputDeduplication::InputMessages) {
+        context->FrontierDeduplicationInputStreamIds = GetContext()->FrontierDeduplicationInputStreamIds;
+        context->FrontierDeduplicationTable = CreateFrontierDeduplicationTable(GetDynamicSpec()->InputStore->TableRequest);
+    }
     return NFlow::CreateInputStore(context, GetDynamicSpec()->InputStore);
+}
+
+NTables::IFrontierDeduplicationTablePtr TUniversalComputationBase::CreateFrontierDeduplicationTable(
+    TDynamicTableRequestSpecPtr tableRequest) const
+{
+    auto tableContext = New<NTables::TContext>();
+    tableContext->Client = GetRetryableClient()->WithErrorComponent("/frontier_deduplication");
+    tableContext->PipelinePath = GetContext()->PipelinePath;
+    tableContext->LoadThroughputThrottler = GetContext()->LoadThroughputThrottler;
+    tableContext->Logger = Logger;
+    tableContext->Profiler = GetContext()->Profiler.WithPrefix("/tables");
+    tableContext->Tag = Format("%v:frontier_deduplication", GetContext()->Partition->ComputationId);
+    return NTables::CreateFrontierDeduplicationTable(std::move(tableContext), std::move(tableRequest));
 }
 
 ITimerStorePtr TUniversalComputationBase::CreateTimerStore()
@@ -1992,6 +2080,9 @@ void TUniversalComputationBase::Commit(
         TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("PostCommit"));
         ObserveEpochEventLags(TInstant::Now());
         OutputStore_->Commit();
+        if (InputStore_) {
+            InputStore_->Commit();
+        }
         context->Commit();
         if (ActiveSource_) {
             ActiveSource_->Commit();
@@ -2155,6 +2246,19 @@ void TUniversalComputationBase::RegisterResults(
     }
 }
 
+void TUniversalComputationBase::WaitForEpochBackoff(TDuration delay) const
+{
+    if (!delay) {
+        return;
+    }
+
+    auto futureStateChanged = GetStateChangedFuture();
+    WaitUntilSet(futureStateChanged, TWaitOptions{.AlwaysYieldFiber = false}.WithTimeout(delay));
+    if (auto error = futureStateChanged.TryGet(); error && !error->IsOK()) {
+        throw TFiberCanceledException();
+    }
+}
+
 void TUniversalComputationBase::WaitForBackoff(
     const TDynamicComputationSpecPtr& dynamicSpec,
     const TCheckOutputLimitsResult& outputLimitsCheckResult,
@@ -2163,15 +2267,18 @@ void TUniversalComputationBase::WaitForBackoff(
     if (outputLimitsCheckResult.OutputBufferOverflow) {
         TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Distribute.OutputBufferOverflow", EEpochPartKind::WaitingForOutput));
         YT_TLOG_INFO("Output buffer overflow epoch");
-        TDelayedExecutor::WaitForDuration(dynamicSpec->EmptyBatchBackoff);
+
+        WaitForEpochBackoff(dynamicSpec->EmptyBatchBackoff);
     } else if (outputLimitsCheckResult.BlockedByController) {
         TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Distribute.BlockedByController", EEpochPartKind::WaitingForOutput));
         YT_TLOG_INFO("Blocked by controller epoch");
-        TDelayedExecutor::WaitForDuration(dynamicSpec->EmptyBatchBackoff);
+
+        WaitForEpochBackoff(dynamicSpec->EmptyBatchBackoff);
     } else if (emptyInput) {
         TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Input.Empty", EEpochPartKind::WaitingForInput));
         YT_TLOG_INFO("Empty epoch");
-        TDelayedExecutor::WaitForDuration(dynamicSpec->EmptyBatchBackoff);
+
+        WaitForEpochBackoff(dynamicSpec->EmptyBatchBackoff);
     }
 }
 
@@ -2408,7 +2515,7 @@ void TUniversalComputationBase::DrainOutputMessages(const IComputationRunContext
         isFinished = UpdateStatus(/*reportTime*/ now, /*systemWatermark*/ now, BuildInflights(context, now));
         FinishRunIteration();
         TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Distribute.DrainingPartitionOutputMessages", EEpochPartKind::Waiting));
-        TDelayedExecutor::WaitForDuration(dynamicSpec->EmptyBatchBackoff);
+        WaitForEpochBackoff(dynamicSpec->EmptyBatchBackoff);
     }
 }
 
@@ -2488,6 +2595,17 @@ void TUniversalComputationBase::DoCleanup(const IComputationRunContextPtr& conte
         }
     }
 
+    // A completed partition owns its range and nothing is redelivered to it, so its frontiers and the
+    // retired rows it owns are no longer needed.
+    NTables::IFrontierDeduplicationTablePtr frontierDeduplicationTable;
+    std::vector<TPartitionId> frontierDeduplicationRowsToErase;
+    if (eraseOwnedState && GetSpec()->InputDeduplication != EInputDeduplication::InputMessages) {
+        frontierDeduplicationTable = CreateFrontierDeduplicationTable(GetDynamicSpec()->InputStore->TableRequest);
+        frontierDeduplicationRowsToErase = ListFrontierDeduplicationRowsToErase(
+            frontierDeduplicationTable,
+            *GetContext()->Partition);
+    }
+
     {
         auto transaction = PrepareTransaction(context);
         // Release local state owners after draining callbacks; flushing them here would undo the erases.
@@ -2496,6 +2614,9 @@ void TUniversalComputationBase::DoCleanup(const IComputationRunContextPtr& conte
         partitionStates->Erase(transaction, partitionsToErase);
         if (!keyVisitorMutations.empty()) {
             keyVisitorStates->Write(transaction, keyVisitorMutations);
+        }
+        if (frontierDeduplicationTable) {
+            frontierDeduplicationTable->Delete(transaction, GetComputationId(), frontierDeduplicationRowsToErase);
         }
         WaitFor(GetTransactionManager()->CommitTransaction(transaction)).ThrowOnError();
     }

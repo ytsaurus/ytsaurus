@@ -27,6 +27,7 @@ struct TComputationProgressObservation
     TStreamBoundsMap FutureBounds;
     THashMap<TJobId, TJobStatusPtr> JobReports;
     bool HasCurrentPoints = true;
+    TUnavailableGroupsBySourceMap UnavailableGroups;
 };
 
 struct TWindowProgressResult

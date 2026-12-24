@@ -20,6 +20,7 @@ from yt_commands import (
     insert_rows, delete_rows, lookup_rows, select_rows, pull_rows, pull_queue, trim_rows, lock_rows,
     create_replication_card, create_chaos_lease, alter_table_replica, abort_transaction,
     build_snapshot, wait_for_cells, wait_for_chaos_cell, create_chaos_area,
+    is_active_primary_master_leader,
     sync_create_chaos_cell, create_chaos_cell_bundle, generate_chaos_cell_id,
     align_chaos_cell_tag, migrate_replication_cards, alter_replication_card,
     get_in_sync_replicas, generate_timestamp, MaxTimestamp, raises_yt_error,
@@ -1017,6 +1018,79 @@ class TestChaos(ChaosTestBase):
         async_rows = _pull_rows(1, True)
         sync_rows = _pull_rows(2, True)
         assert async_rows == sync_rows
+
+    @authors("akozhikhov")
+    def test_sorted_replication_log_hunk_storage(self):
+        cell_id = self._sync_create_chaos_bundle_and_cell()
+        replicas = [
+            {"cluster_name": "primary", "content_type": "queue", "mode": "sync",
+             "enabled": True, "replica_path": "//tmp/q"},
+            {"cluster_name": "remote_0", "content_type": "queue", "mode": "async",
+             "enabled": True, "replica_path": "//tmp/r"},
+            {"cluster_name": "primary", "content_type": "data", "mode": "async",
+             "enabled": False, "replica_path": "//tmp/t"},
+        ]
+        schema = [
+            {"name": "key", "type": "int64", "sort_order": "ascending"},
+            {"name": "value", "type": "string"},
+            {"name": "extra_value", "type": "string"},
+        ]
+
+        card_id, replica_ids = self._create_chaos_tables(
+            cell_id, replicas, create_replica_tables=False, sync_replication_era=False)
+        for index, replica in enumerate(replicas):
+            replica_schema = deepcopy(schema)
+            if replica["content_type"] == "queue":
+                replica_schema[1]["max_inline_hunk_size"] = 8
+            if index == 0:
+                replica_schema[2]["max_inline_hunk_size"] = 8
+            self._create_replica_tables(
+                [replica], [replica_ids[index]], schema=replica_schema, mount_tables=False)
+        self._mount_replicas_with_hunk_storage(replicas[:2])
+        sync_mount_table("//tmp/t")
+
+        self._sync_replication_era(card_id, replicas)
+        create("chaos_replicated_table", "//tmp/crt", attributes={
+            "replication_card_id": card_id, "chaos_cell_bundle": "c", "schema": schema,
+        })
+
+        self._sync_alter_replica(card_id, replicas, replica_ids, 1, enabled=False)
+
+        values = ["", "short", "boundary", "large payload" * 20, yson.YsonEntity()]
+        rows = [{"key": i, "value": value, "extra_value": "extra payload" * 20}
+                for i, value in enumerate(values)]
+        for path, batch in [("//tmp/q", rows[:2]), ("//tmp/crt", rows[2:])]:
+            self._insert_rows_with_hunk_storage(path, batch)
+
+        source_payloads = values[2:4] + [row["extra_value"] for row in rows]
+        self._flush_and_check_hunk_chunk_refs("//tmp/q", source_payloads)
+        self._sync_alter_replica(card_id, replicas, replica_ids, 1, enabled=True)
+
+        driver = get_driver(cluster="remote_0")
+
+        def read_log(path, replica_id, driver=None):
+            return pull_rows(path, upstream_replica_id=replica_id, driver=driver, replication_progress={
+                "segments": [{"lower_key": [], "timestamp": 0}], "upper_key": MAX_KEY,
+            })
+
+        source_rows = read_log("//tmp/q", replica_ids[0])
+        wait(lambda: read_log("//tmp/r", replica_ids[1], driver) == source_rows)
+        self._flush_and_check_hunk_chunk_refs("//tmp/r", values[2:4], driver=driver)
+        assert read_log("//tmp/r", replica_ids[1], driver) == source_rows
+
+        self._sync_alter_replica(card_id, replicas, replica_ids, 1, mode="sync")
+        self._sync_alter_replica(card_id, replicas, replica_ids, 0, enabled=False)
+        self._sync_alter_replica(card_id, replicas, replica_ids, 2, enabled=True)
+        query = "* from [//tmp/t] order by key limit 100"
+        wait(lambda: select_rows(query) == rows)
+
+        insert_rows("//tmp/r", [{"key": 3, "value": "tiny"}], update=True, driver=driver)
+        rows[3]["value"] = "tiny"
+        delete_rows("//tmp/r", [{"key": 2}], driver=driver)
+        expected = [row for row in rows if row["key"] != 2]
+        wait(lambda: select_rows(query) == expected)
+        self._flush_and_check_hunk_chunk_refs("//tmp/t", [])
+        assert select_rows(query) == expected
 
     @authors("akozhikhov")
     @pytest.mark.parametrize("content_type", ["queue", "data"])
@@ -7280,8 +7354,18 @@ class TestChaosMetaClusterNativeProxy(TestChaosMetaCluster):
         driver0 = self._get_drivers()[0]
 
         set("//sys/chaos_cell_bundles/c/@metadata_cell_id", cell_id)
-        wait(lambda: len(get(f"#{cell_id}/@peers")) != 0)
-        wait(lambda: get(f"#{cell_id}/@peers/0/state") == "leading")
+
+        # Hive and transaction prepare share the master's cell directory, which can lag behind peer assignment.
+        master_addresses = self.Env.configs["master"][0]["primary_master"]["addresses"]
+
+        def mailbox_connected():
+            return any(
+                is_active_primary_master_leader(master)
+                and get(f"//sys/primary_masters/{master}/orchid/hive/cell_mailboxes/{cell_id}/connected", default=False)
+                for master in master_addresses
+            )
+
+        wait(mailbox_connected)
 
         sorted_schema = self._get_schemas_by_name(["sorted_simple"])[0]
         create("chaos_replicated_table", "//tmp/crt", attributes={"chaos_cell_bundle": "c", "schema": sorted_schema})

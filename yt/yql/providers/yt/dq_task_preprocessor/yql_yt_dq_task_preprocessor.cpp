@@ -18,7 +18,7 @@
 
 #include <yt/cpp/mapreduce/client/client.h>
 #include <yt/cpp/mapreduce/interface/client_method_options.h>
-#include <yt/cpp/mapreduce/interface/io.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/io.h>
 
 #include <library/cpp/yson/node/node.h>
 #include <library/cpp/yson/node/node_io.h>
@@ -53,7 +53,7 @@ public:
         const TString& spec,
         const TString& clusterUrl,
         const TString& queryToken,
-        bool useRpcWriter)
+        const NYT::TNode& dqWriterOptions)
         : FuncRegistry_(std::move(funcRegistry))
         , Alloc(__LOCATION__)
         , TypeEnv(Alloc)
@@ -64,11 +64,12 @@ public:
     {
         Specs.SetUseSkiff("");
         Specs.Init(CodecContext, spec);
+        const bool useRpcWriter = NDqs::ShouldUseRpcWriter(dqWriterOptions["use_rpc_writer"].AsBool());
         if (useRpcWriter) {
             auto richPath = NYT::TRichYPath{path};
             richPath.TransactionId(tx->GetId());
             OutStream = NDqs::CreateRpcTableWriter(
-                clusterUrl, queryToken, richPath, Specs.MakeOutputFormat(), NYT::TNode());
+                clusterUrl, queryToken, richPath, Specs.MakeOutputFormat(), NYT::TNode(), dqWriterOptions);
         } else {
             OutStream = tx->CreateRawWriter(
                 NYT::TRichYPath{path}, Specs.MakeOutputFormat(), NYT::TTableWriterOptions());
@@ -313,12 +314,7 @@ public:
         if (auto p = GraphParams_.FindPtr("yt.full_result_table")) {
             try {
                 auto params = NYT::NodeFromYsonString(*p);
-                TMaybe<bool> rpcRequested;
-                if (params.HasKey("writer_options")) {
-                    YQL_ENSURE(params["writer_options"].IsString(),
-                        "YT full-result writer_options must be a serialized string");
-                    rpcRequested = NDqs::ParseDqWriterOptions(params["writer_options"].AsString());
-                }
+                const auto dqWriterOptions = NDqs::NDetail::GetFullResultWriterOptions(params);
                 if (YtEmulationMode_) {
                     return MakeHolder<TFileFullResultWriter>(FuncRegistry_, params["path"].AsString(), params["codecSpec"].AsString(), params["tableAttrs"].AsString());
                 } else {
@@ -359,10 +355,9 @@ public:
 
                     TFailureInjector::Reach("full_result_fail_create", [&] { throw yexception() << "full_result_fail_create"; });
 
-                    const bool useRpcWriter = NDqs::ShouldUseRpcWriter(NDqs::ResolveRpcWriterSetting(rpcRequested));
                     return MakeHolder<TYtFullResultWriter>(
                         FuncRegistry_, subTx, path, params["codecSpec"].AsString(),
-                        server, token ? SecureParams_.Value(token, "") : TString(), useRpcWriter);
+                        server, token ? SecureParams_.Value(token, "") : TString(), dqWriterOptions);
                 }
             }
             catch (const NYT::TErrorResponse& e) {

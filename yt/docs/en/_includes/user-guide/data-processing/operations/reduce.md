@@ -50,8 +50,13 @@ yt reduce --src <teleport=%true>//fat_table --src //small/table --dst //results 
 
 ## Reduce with foreign tables { #foreign_tables }
 
-Reduce with foreign tables is a modified Reduce operation where part of the input tables are marked as foreign (`foreign`) tables and act as directories, with their data being added to the data stream from "regular" (`primary`) tables. For foreign tables, a special set of `join_by` key columns is used, which should be set as the prefix for the `reduce_by` column set. Records with the same `join_by` key, but different `reduce_by` keys may end up in different jobs — in this case, the corresponding records from foreign tables are passed in to all the jobs, and therefore processed more than once.
-The reverse is also possible in cases where the directory table can contain more different combinations of values than the main table. If a foreign table record matches none of the main table records, that record may not go to any job at all.
+Reduce with foreign tables is a modified Reduce operation where part of the input tables are marked as foreign (`foreign`) tables and act as directories, with their data being added to the data stream from "regular" (`primary`) tables. For foreign tables, a special set of `join_by` key columns is used, which should be set as the prefix for the `reduce_by` column set.
+
+There is exactly one guarantee for processing foreign tables: for each primary row, the job is guaranteed to receive all foreign rows with the same `join_by` key. As a result, foreign rows may behave in unexpected ways:
+
+* Records with the same `join_by` key but different `reduce_by` keys may end up in different jobs. In this case, the corresponding records from foreign tables are passed to all these jobs and therefore processed more than once.
+* The reverse is also possible when the lookup table contains more distinct combinations of values than the primary table. If a foreign table record matches none of the primary table records, that record may not go to any job at all.
+* A job may also receive a foreign table record that does not match any primary table row in that job.
 
 {% note warning "Attention!" %}
 

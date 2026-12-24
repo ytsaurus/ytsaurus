@@ -106,7 +106,10 @@ TEST_F(TTableSchemaTest, ReplicationLogColumnCountWithColumnAttributes)
             /*uniqueKeys*/ sorted,
             ETableSchemaModification::None,
             {TDeletedColumn(TColumnStableName("deleted_value"))});
-        EXPECT_EQ(schema.ToReplicationLog()->GetColumnCount(), schema.GetReplicationLogColumnCount());
+        auto logSchema = schema.ToReplicationLog();
+        EXPECT_EQ(logSchema->GetColumnCount(), schema.GetReplicationLogColumnCount());
+        EXPECT_EQ(logSchema->GetColumnOrThrow("value:hunk_value").MaxInlineHunkSize(), 128);
+        EXPECT_EQ(logSchema->GetHunkColumnIds().size(), 1u);
     }
 }
 

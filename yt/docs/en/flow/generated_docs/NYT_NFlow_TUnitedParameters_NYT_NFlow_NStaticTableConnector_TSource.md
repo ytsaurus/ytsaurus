@@ -16,13 +16,15 @@ Path to a directory with static tables, including either one cluster or an order
 Regular expression to filter tables by name: only tables whose name matches the expression are read. The expression syntax is [RE2](https://github.com/google/re2/wiki/Syntax). ||
 || `event_timestamp_locator` | **Type**: `NYT::TIntrusivePtr<`[NYT::NFlow::NStaticTableConnector::TTableTimestampLocatorSpec](./all_yson_structs#NYT_NFlow_NStaticTableConnector_TTableTimestampLocatorSpec)`>`
 **Default value**: `{'attribute': 'key'}`
-By default, takes the timestamp from the table name. This time corresponds to the data creation time and is forwarded to the EventTimestamp of messages. Tables with the same timestamp are ordered persistently; new tables must not appear behind the already processed event-time frontier. ||
+The time of the data in the table, taken from the table name by default. It determines the table order in every mode and sets `EventTimestamp` in `disabled` and `system` modes. The source preserves the order of tables with equal timestamps and skips new tables with timestamps earlier than the current table. ||
 || `system_timestamp_locator` | **Type**: `NYT::TIntrusivePtr<`[NYT::NFlow::NStaticTableConnector::TTableTimestampLocatorSpec](./all_yson_structs#NYT_NFlow_NStaticTableConnector_TTableTimestampLocatorSpec)`>`
 **Default value**: `{'attribute': 'creation_time'}`
-By default, takes the timestamp from the table creation time. This time corresponds to when the data is written to the source. That is, the moment when the pipeline can see this data and start reading. This time is forwarded to the SystemTimestamp of messages. ||
-|| `use_planned_timestamps` | **Type**: `bool`
-**Default value**: `false`
-Use each row's planned read time for both input message timestamps. ||
+The time the table became available, taken from the `creation_time` attribute by default. It sets `SystemTimestamp` in `disabled` mode and helps order new tables with equal event timestamps in all modes. ||
+|| `planned_timestamp_override` | **Type**: [NYT::NFlow::NStaticTableConnector::EPlannedTimestampOverride](./all_yson_structs#NYT_NFlow_NStaticTableConnector_EPlannedTimestampOverride)
+**Default value**: `disabled`
+Which input message timestamps and corresponding watermarks follow the row read schedule. ||
+|| `table_meta_column` | **Type**: `std::optional<std::string>`
+Name of the optional `any` column containing a YSON map with `cluster`, `table_path`, `system_timestamp`, and `event_timestamp`. Both timestamps retain their original values in all `planned_timestamp_override` modes. By default, the source omits this column. ||
 || `ignore_symlinks` | **Type**: `bool`
 **Default value**: `false`
 A flag that allows ignoring symlinks inside the table folder. ||
@@ -31,7 +33,7 @@ A flag that allows ignoring symlinks inside the table folder. ||
 Skip non-table nodes in the input directory instead of failing. ||
 || `idle_watermark_delay` | **Type**: `std::optional<`[TDuration](./all_yson_structs#TDuration)`>`
 **Default value**: `3600000`
-The delay for advancing the watermark from the current time while the source is not reading a table. A table immediately advances the watermark to its event timestamp without subtracting this delay. Set this field to `#` to disable clock-based advancement; new tables still advance the watermark. ||
+In `disabled` and `system` modes, the delay of the event watermark relative to the current time while the source is idle. When the source reads a table, the watermark advances to its event time without this delay. Set `#` to disable advancement while idle. ||
 || `failover_delay` | **Type**: [TDuration](./all_yson_structs#TDuration)
 **Default value**: `5m`
 For replicated input, how long the active cluster must stay unavailable before the current table fails over. ||

@@ -82,7 +82,6 @@ PEERDIR(
     contrib/ydb/core/testlib/actors
     contrib/ydb/core/testlib/basics
     contrib/ydb/core/testlib/tablet_helpers
-    contrib/ydb/core/tx/cdc_aggregator/tablet
     contrib/ydb/core/tx/columnshard
     contrib/ydb/core/tx/conveyor/service
     contrib/ydb/core/tx/conveyor/usage

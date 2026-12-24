@@ -38,10 +38,9 @@ TBootstrapPtr InitializeMasterBootstrap(
     masterConfig->SetUnrecognizedStrategy(NYTree::EUnrecognizedStrategy::KeepRecursive);
     masterConfig->Load(masterConfigNode);
 
-    ConfigureSingletons(masterConfig);
-
-    TweakConfigForDryRun(masterConfig, /*skipTvmServiceEnvValidation*/ false);
     masterConfig->SetSingletonConfig(NLogging::TLogManagerConfig::CreateQuiet());
+    TweakConfigForDryRun(masterConfig, /*skipTvmServiceEnvValidation*/ true);
+    ConfigureSingletons(masterConfig);
 
     auto bootstrap = CreateMasterBootstrap(
         masterConfig,

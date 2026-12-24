@@ -8,6 +8,7 @@ PY_NAMESPACE(yt.flow.library.cpp.common.proto)
 
 SRCS(
     admin_service.proto
+    job_status.proto
     message.proto
     timer.proto
     visit.proto

@@ -672,6 +672,8 @@ class TestFailedMessages(FlowTestBase):
             if not problems:
                 dynamic_spec = self.client.get_pipeline_dynamic_spec(self.pipeline_path)
                 dynamic_spec["spec"].setdefault("throttlers", {})["failed_messages"] = {"limit": 1000.0}
+                # The second repair can arrive just after an empty read in check_replay_and_restart.
+                dynamic_spec["spec"].setdefault("failure_handler", {})["repaired_messages_poll_period"] = "1s"
                 self.client.set_pipeline_dynamic_spec(
                     self.pipeline_path, dynamic_spec["spec"], expected_version=dynamic_spec["version"]
                 )

@@ -345,6 +345,27 @@ def check_secondary_indices():
     create("table", "//tmp/index_table", attributes=attributes)
     index_id = create_secondary_index("//tmp/main_table", "//tmp/index_table", "full_sync", "bijective")
 
+    projection_table_id = create_dynamic_table(
+        "//tmp/projection_main_table",
+        schema=[
+            {"name": "key", "type": "int64", "sort_order": "ascending"},
+            {"name": "value", "type": "int64", "aggregate": "sum"},
+        ],
+    )
+    projection_attributes = {
+        "dynamic": True,
+        "schema": [
+            {"name": "key", "type": "int64", "sort_order": "ascending"},
+            {"name": "value", "type": "int64", "aggregate": "sum"},
+        ],
+    }
+    if exists(f"#{projection_table_id}/@external_cell_tag"):
+        projection_attributes["external_cell_tag"] = get(f"#{projection_table_id}/@external_cell_tag")
+
+    create("table", "//tmp/projection_index_table", attributes=projection_attributes)
+    projection_index_id = create_secondary_index(
+        "//tmp/projection_main_table", "//tmp/projection_index_table", "projection", "bijective")
+
     yield
 
     assert exists(f"#{index_id}")
@@ -360,6 +381,15 @@ def check_secondary_indices():
         "table_path": "//tmp/main_table",
         "kind": "full_sync",
         "table_to_index_correspondence": "bijective",
+    }
+    assert exists(f"#{projection_index_id}")
+    assert get(f"#{projection_index_id}/@kind") == "projection"
+    assert get("//tmp/projection_main_table/@secondary_indices") == {
+        projection_index_id: {
+            "index_path": "//tmp/projection_index_table",
+            "kind": "projection",
+            "table_to_index_correspondence": "bijective",
+        }
     }
 
 

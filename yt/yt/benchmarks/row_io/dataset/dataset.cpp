@@ -15,6 +15,7 @@
 #include <yt/yt/ytlib/table_client/schemaless_chunk_reader.h>
 #include <yt/yt/ytlib/table_client/schemaless_chunk_writer.h>
 
+#include <yt/yt/client/table_client/key.h>
 #include <yt/yt/client/table_client/name_table.h>
 #include <yt/yt/client/table_client/row_batch.h>
 #include <yt/yt/client/table_client/schema.h>
@@ -37,6 +38,7 @@
 
 #include <util/stream/file.h>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <map>
@@ -156,6 +158,48 @@ TDataset LoadDataset(const TFsPath& path)
         .RowCount = rowCount,
         .LogicalBytes = writer->GetDataWeight() - rowCount,
     };
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TDataset SortDataset(TDataset dataset)
+{
+    YT_VERIFY(dataset.Schema->GetColumnCount() >= 2);
+
+    std::vector<TUnversionedOwningRow> rows;
+    auto reader = CreateReader(dataset.Schema, dataset.Source);
+    while (auto batch = reader->Read()) {
+        for (auto row : batch->MaterializeRows()) {
+            rows.emplace_back(row);
+        }
+
+        WaitFor(reader->GetReadyEvent())
+            .ThrowOnError();
+    }
+
+    dataset.Schema = dataset.Schema->ToSorted({
+        {dataset.Schema->Columns()[0].Name(), ESortOrder::Ascending},
+        {dataset.Schema->Columns()[1].Name(), ESortOrder::Descending},
+    });
+    auto comparator = dataset.Schema->ToComparator();
+    std::stable_sort(rows.begin(), rows.end(), [&] (const auto& lhs, const auto& rhs) {
+        return comparator.CompareKeys(
+            TKey::FromRow(lhs, /*length*/ 2),
+            TKey::FromRow(rhs, /*length*/ 2)) < 0;
+    });
+
+    dataset.Source = New<TMemoryWriter>();
+    auto writer = CreateWriter(dataset.Schema, dataset.Source, EOptimizeFor::Scan);
+    for (const auto& row : rows) {
+        if (!writer->Write({row.Get()})) {
+            WaitFor(writer->GetReadyEvent())
+                .ThrowOnError();
+        }
+    }
+
+    WaitFor(writer->Close())
+        .ThrowOnError();
+    return dataset;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -313,27 +357,31 @@ i64 GetEncodedSize(const TMemoryWriterPtr& sink)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TDataset GenerateRandomDataset(int columnCount, int rowCount)
+TDataset GenerateRandomDataset(int columnCount, int rowCount, bool sortKeys)
 {
     auto schema = CreateRandomSchema(columnCount);
     auto source = CreateDataset(schema, rowCount);
     i64 logicalBytes = rowCount * (columnCount / 2 * (sizeof(i64) + StringLength));
-    return {
+    TDataset dataset{
         .Schema = std::move(schema),
         .Source = std::move(source),
         .RowCount = rowCount,
         .LogicalBytes = logicalBytes,
     };
+    return sortKeys ? SortDataset(std::move(dataset)) : std::move(dataset);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TDataset ReadLocalDataset(const std::string& path)
+TDataset ReadLocalDataset(const std::string& path, bool sortKeys)
 {
-    static std::map<std::string, TDataset> Cache;
-    auto& dataset = Cache[path];
+    static std::map<std::pair<std::string, bool>, TDataset> Cache;
+    auto& dataset = Cache[{path, sortKeys}];
     if (!dataset.Source) {
         dataset = LoadDataset(TFsPath(path));
+        if (sortKeys) {
+            dataset = SortDataset(std::move(dataset));
+        }
     }
     return dataset;
 }

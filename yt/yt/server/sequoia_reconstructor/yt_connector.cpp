@@ -3,11 +3,6 @@
 #include "mapper.h"
 #include "reducer.h"
 
-#include <yt/yt/client/object_client/public.h>
-
-#include <yt/yt/client/table_client/schema.h>
-#include <yt/yt/client/table_client/comparator.h>
-
 #include <yt/yt/ytlib/sequoia_client/records/acls.record.h>
 #include <yt/yt/ytlib/sequoia_client/records/child_forks.record.h>
 #include <yt/yt/ytlib/sequoia_client/records/child_nodes.record.h>
@@ -21,16 +16,22 @@
 #include <yt/yt/ytlib/sequoia_client/records/transaction_replicas.record.h>
 #include <yt/yt/ytlib/sequoia_client/records/transactions.record.h>
 
-#include <yt/yt/core/ytree/node.h>
-#include <yt/yt/core/ytree/convert.h>
+#include <yt/yt/ytlib/sequoia_client/table_descriptor.h>
 
-#include <yt/cpp/mapreduce/util/ypath_join.h>
+#include <yt/yt/client/table_client/comparator.h>
+#include <yt/yt/client/table_client/schema.h>
+
+#include <yt/yt/core/ytree/convert.h>
+#include <yt/yt/core/ytree/node.h>
 
 #include <yt/cpp/mapreduce/interface/client.h>
 #include <yt/cpp/mapreduce/interface/config.h>
 
 #include <yt/cpp/mapreduce/library/operation_tracker/operation_tracker.h>
 
+#include <yt/cpp/mapreduce/util/ypath_join.h>
+
+#include <library/cpp/yson/node/node_builder.h>
 #include <library/cpp/yson/node/node_io.h>
 
 namespace NYT::NSequoiaReconstructor {
@@ -46,14 +47,22 @@ constinit const auto Logger = SequoiaReconstructorLogger;
 
 namespace {
 
-constexpr auto CommandSuffix = " --component ytserver-sequoia-reconstructor";
+NTableClient::TTableSchemaPtr CreateQueueDeltaSchema(const NTableClient::TTableSchema& table)
+{
+    auto columns = table.Columns();
+    for (auto& column : columns) {
+        if (!column.SortOrder()) {
+            // Deletes carry only the key.
+            column.SetRequired(false);
+        }
+    }
+    columns.emplace_back("action", NTableClient::EValueType::String);
+    // Keep overlapping deltas visible to the comparison.
+    return New<NTableClient::TTableSchema>(std::move(columns));
+}
 
 IClientPtr CreateYtClient(TMulticellMapReduceSequoiaReconstructorConfigPtr config)
 {
-    if (config->RpcConnectionConfig) {
-        THROW_ERROR_EXCEPTION("Config for rpc connection is not supported yet");
-    }
-
     auto clientConfig = MakeIntrusive<TConfig>(*TConfig::Get());
     if (config->Pool) {
         clientConfig->Pool = *config->Pool;
@@ -120,8 +129,23 @@ private:
 
     TOperationTracker SortTracker_;
 
+    TUserJobSpec CreateJobSpec() const
+    {
+        TUserJobSpec spec;
+        spec.JobCommandSuffix(" --component ytserver-sequoia-reconstructor");
+        if (Config_->JobBinaryYPath) {
+            spec.JobBinaryCypressPath(*Config_->JobBinaryYPath);
+        }
+        return spec;
+    }
+
     NTableClient::TTableSchemaPtr GetTableClientSchema(EOutputTableType tableType)
     {
+        for (auto [table, delta] : QueueDeltaTables) {
+            if (tableType == delta) {
+                return CreateQueueDeltaSchema(*ITableDescriptor::Get(table)->GetPrimarySchema());
+            }
+        }
         switch (tableType) {
             case EOutputTableType::NodeIdToPath:
                 return NRecords::TNodeIdToPathDescriptor::Get()->GetPrimaryTableSchema();
@@ -175,7 +199,7 @@ private:
         auto schemaYson = NYson::ConvertToYsonString(tableClientSchema);
         auto clientSchema = TTableSchema::FromNode(NodeFromYsonString(schemaYson.ToString()));
 
-        clientSchema.UniqueKeys(sorted && Config_->RequireUniqueKeys);
+        clientSchema.UniqueKeys(tableClientSchema->IsUniqueKeys() && Config_->RequireUniqueKeys);
 
         return TRichYPath(path).Schema(clientSchema);
     }
@@ -228,7 +252,8 @@ private:
             .Force_ = true,
         });
 
-        TUserJobSpec mapperSpec;
+        const auto& mapper = Config_->Mapper;
+        auto mapperSpec = CreateJobSpec();
         std::vector<std::string> changelogFiles;
         for (const auto& changelogYPath : cellConfig->ChangelogYPaths) {
             const auto& fileName = changelogFiles.emplace_back(Format("changelog-%v.log", changelogFiles.size()));
@@ -239,13 +264,13 @@ private:
         Transaction_->Create(jobConfigsTablePath, ENodeType::NT_TABLE);
         auto writer = Transaction_->CreateTableWriter<TNode>(jobConfigsTablePath);
 
-        for (int jobIndex = 0; jobIndex < Config_->MapperJobCount; ++jobIndex) {
+        for (int jobIndex = 0; jobIndex < mapper->JobCount; ++jobIndex) {
             auto jobConfig = New<TYtMapJobConfig>();
             jobConfig->MasterConfigFile = "config";
             jobConfig->SnapshotFile = "snapshot";
             jobConfig->ChangelogFiles = changelogFiles;
             jobConfig->ConsistentState = cellConfig->ConsistentState;
-            jobConfig->JobCount = Config_->MapperJobCount;
+            jobConfig->JobCount = mapper->JobCount;
             jobConfig->JobIndex = jobIndex;
             jobConfig->TableIndexes = tableIndexes;
 
@@ -266,14 +291,13 @@ private:
                 TRichYPath(cellConfig->SnapshotYPath)
                     .FileName("snapshot")
                     .BypassArtifactCache(true))
-            .CpuLimit(Config_->MapperCpuLimit)
-            .JobCommandSuffix(CommandSuffix)
-            .JobTimeLimit(Config_->MapperTimeLimit)
-            .MemoryLimit(Config_->MapperMemoryLimitGb * 1_GB);
+            .CpuLimit(mapper->CpuLimit)
+            .JobTimeLimit(mapper->TimeLimit)
+            .MemoryLimit(mapper->MemoryLimit);
 
         auto operationSpec = TMapOperationSpec()
             .MapperSpec(mapperSpec)
-            .JobCount(Config_->MapperJobCount)
+            .JobCount(mapper->JobCount)
             .DataSizePerJob(1)
             .MaxFailedJobCount(Config_->MaxFailedJobCount)
             .Title(Format("Sequoia reconstructor mapper for cell %Qv", cellConfig->CellTag));
@@ -290,15 +314,21 @@ private:
         YT_TLOG_INFO("Starting map operation")
             .With("CellTag", cellConfig->CellTag);
 
-        auto options = TOperationOptions().Wait(false);
+        auto mapperOptions = TNode::CreateMap();
+        if (mapper->DiskRequest) {
+            TNodeBuilder builder(&mapperOptions["disk_request"]);
+            Serialize(mapper->DiskRequest, &builder);
+        }
         if (!changelogFiles.empty()) {
             // Hydra opens the staged files for writing while rebuilding their indexes.
-            options.Spec(TNode()("mapper", TNode()("copy_files", true)));
+            mapperOptions["copy_files"] = true;
         }
         return Transaction_->Map(
             operationSpec,
             CreateYtMapper(),
-            options);
+            TOperationOptions()
+                .Wait(false)
+                .Spec(TNode()("mapper", std::move(mapperOptions))));
     }
 
     IOperationPtr SortTable(EOutputTableType tableType, TYPath outputPath)
@@ -386,7 +416,7 @@ private:
         TReduceOperationSpec spec;
         spec.ReduceBy("path");
         spec.AddInput<TNode>(pathToNodeChangesOutput);
-        spec.ReducerSpec(TUserJobSpec().JobCommandSuffix(CommandSuffix));
+        spec.ReducerSpec(CreateJobSpec());
 
         std::vector<std::function<IOperationPtr()>> sortProducers;
         int tableOutputIndex = 0;

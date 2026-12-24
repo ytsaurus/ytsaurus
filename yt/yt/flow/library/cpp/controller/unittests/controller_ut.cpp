@@ -18,6 +18,7 @@
 
 #include <yt/yt/flow/library/cpp/common/checksum.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
+#include <yt/yt/flow/library/cpp/common/job_status.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/unittests/mock/authenticator.h>
 
@@ -55,6 +56,7 @@
 
 #include <yt/yt/core/rpc/local_channel.h>
 #include <yt/yt/core/rpc/local_server.h>
+#include <yt/yt/core/rpc/null_channel.h>
 #include <yt/yt/core/rpc/server.h>
 #include <yt/yt/core/rpc/service.h>
 #include <yt/yt/core/test_framework/framework.h>
@@ -65,8 +67,12 @@
 
 #include <util/system/type_name.h>
 
+#include <array>
+
 namespace NYT::NFlow::NController {
 namespace {
+
+using NYT::ToProto;
 
 using namespace NApi;
 using namespace NClient::NCache;
@@ -473,6 +479,14 @@ public:
         client->SetTimestampProvider(timestampProvider);
         EXPECT_CALL(*client, AttachTransaction(_, _))
             .WillRepeatedly(Return(NApi::ITransactionPtr(transaction)));
+        auto leaderLeaseId = TLeaseId(TGuid::Create());
+        EXPECT_CALL(*YTConnector, GetPrerequisiteId())
+            .WillRepeatedly(Return(leaderLeaseId));
+        auto leaderLease = New<StrictMock<NApi::TMockTransaction>>();
+        EXPECT_CALL(*client, AttachTransaction(leaderLeaseId, _))
+            .WillRepeatedly(Return(NApi::ITransactionPtr(leaderLease)));
+        EXPECT_CALL(*leaderLease, Ping(_))
+            .WillRepeatedly(Return(OKFuture));
         EXPECT_CALL(*client, StartTransaction(_, _))
             .WillRepeatedly(Return(MakeFuture<NApi::ITransactionPtr>(transaction)));
         EXPECT_CALL(*YTConnector, GetClient())
@@ -1249,14 +1263,14 @@ TEST_F(TControllerTest, InputMessagesWatermarkRequiresCurrentReportAfterPersiste
         }));
         const auto epoch = view()->State->ExecutionSpec->GetEpoch();
         auto report = New<TJobStatus>();
-        report->JobId = job->JobId;
-        report->Epoch = epoch;
+        ToProto(report->mutable_job_id(), job->JobId);
+        report->set_epoch(epoch);
         for (const auto& streamId : {TStreamId("source"), TStreamId("output")}) {
-            report->StreamReports[streamId] = New<TStreamProgressReport>();
+            GetOrCreateJobStream(report->mutable_stream_reports(), streamId.Underlying()).mutable_inflight_metrics();
         }
         auto heartbeat = [&] {
-            report->UpdateTime = TInstant::Now();
-            Controller->RegisterJobStatus(job->JobId, CloneYsonStruct(report));
+            report->set_update_time(TInstant::Now().MicroSeconds());
+            Controller->RegisterJobStatus(job->JobId, New<TJobStatus>(*report));
         };
         heartbeat();
         ASSERT_TRUE(WaitForCondition([&] {
@@ -1272,13 +1286,14 @@ TEST_F(TControllerTest, InputMessagesWatermarkRequiresCurrentReportAfterPersiste
             auto point = New<TInflightPoint>();
             point->Epoch = epoch;
             point->CommitTimestamp = NTransactionClient::TimestampFromUnixTime(time.Underlying());
-            for (const auto& [streamId, stream] : report->StreamReports) {
-                point->Bounds[streamId].MinSystemTimestamp = watermark;
-                stream->SystemWatermark = watermark;
+            auto* streams = report->mutable_stream_reports();
+            for (int index = 0; index < streams->ids_size(); ++index) {
+                point->Bounds[TStreamId(streams->ids(index))].MinSystemTimestamp = watermark;
+                streams->mutable_values(index)->set_system_watermark(watermark.Underlying());
             }
             return point;
         };
-        report->InflightHistory = {setCommit(view()->State->CurrentTimestamp, TSystemTimestamp(100))};
+        SetInflightHistory(report.Get(), std::array{setCommit(view()->State->CurrentTimestamp, TSystemTimestamp(100))});
         heartbeat();
         ASSERT_TRUE(WaitForCondition([&] {
             return failedAt.IsSet();
@@ -1288,7 +1303,7 @@ TEST_F(TControllerTest, InputMessagesWatermarkRequiresCurrentReportAfterPersiste
 
         // The owner cannot identify its current commit while the controller retries persistence.
         const auto second = setCommit(failedTime, TSystemTimestamp(200));
-        report->InflightHistory.clear();
+        SetInflightHistory(report.Get(), {});
         heartbeat();
         retry.Set();
         ASSERT_TRUE(WaitForCondition([&] {
@@ -1297,7 +1312,7 @@ TEST_F(TControllerTest, InputMessagesWatermarkRequiresCurrentReportAfterPersiste
         EXPECT_EQ(view()->State->Progress->InputSystemWatermark, ZeroSystemTimestamp);
         EXPECT_FALSE(advanced.IsSet());
 
-        report->InflightHistory = {second};
+        SetInflightHistory(report.Get(), std::array{second});
         heartbeat();
         EXPECT_TRUE(WaitForCondition([&] {
             return advanced.IsSet();
@@ -1411,45 +1426,45 @@ TEST_F(TControllerTest, KeyCountLatestStatusSurvivesPersistenceRetry)
         const auto observedAt = TInstant::Now();
         const THashMap<TKey, TInstant> keys{{MakeKey(17u), observedAt}, {MakeKey(18u), observedAt}};
         auto report = New<TJobStatus>();
-        report->JobId = job->JobId;
-        report->Epoch = 1;
-        report->UpdateTime = observedAt;
-        report->ObservedKeys = THashMap<TKey, TInstant>{{MakeKey(17u), observedAt}};
+        ToProto(report->mutable_job_id(), job->JobId);
+        report->set_epoch(1);
+        report->set_update_time(observedAt.MicroSeconds());
+        ToProto(report->mutable_observed_keys(), THashMap<TKey, TInstant>{{MakeKey(17u), observedAt}});
         Controller->RegisterJobStatus(job->JobId, report);
-        auto heartbeat = CloneYsonStruct(report);
-        heartbeat->UpdateTime += TDuration::MicroSeconds(1);
+        auto heartbeat = New<TJobStatus>(*report);
+        heartbeat->set_update_time(heartbeat->update_time() + 1);
         Controller->RegisterJobStatus(job->JobId, heartbeat);
         auto waitForHeartbeat = [&] {
             return waitFor([&] {
                 auto view = Controller->GetFlowViewKeeper()->GetFlowView();
                 const auto* feedback = view->Feedback->PartitionJobStatuses.FindPtr(partition->PartitionId);
                 return feedback && (*feedback)->CurrentJobStatus &&
-                    (*feedback)->CurrentJobStatus->UpdateTime == heartbeat->UpdateTime &&
-                    (*feedback)->CurrentJobStatus->ObservedKeys == heartbeat->ObservedKeys;
+                    (*feedback)->CurrentJobStatus->update_time() == heartbeat->update_time() &&
+                    (*feedback)->CurrentJobStatus->observed_keys().SerializeAsString() == heartbeat->observed_keys().SerializeAsString();
             });
         };
         ASSERT_TRUE(waitForHeartbeat());
-        heartbeat = CloneYsonStruct(heartbeat);
-        heartbeat->UpdateTime += TDuration::MicroSeconds(1);
+        heartbeat = New<TJobStatus>(*heartbeat);
+        heartbeat->set_update_time(heartbeat->update_time() + 1);
         Controller->RegisterJobStatus(job->JobId, heartbeat);
         ASSERT_TRUE(waitForHeartbeat());
 
         auto stale = New<TJobStatus>();
-        stale->JobId = TJobId(TGuid::Create());
-        stale->ObservedKeys = THashMap<TKey, TInstant>{{MakeKey(99u), observedAt}};
-        Controller->RegisterJobStatus(stale->JobId, stale);
+        ToProto(stale->mutable_job_id(), TJobId(TGuid::Create()));
+        ToProto(stale->mutable_observed_keys(), THashMap<TKey, TInstant>{{MakeKey(99u), observedAt}});
+        Controller->RegisterJobStatus(NYT::FromProto<TJobId>(stale->job_id()), stale);
 
         auto terminal = New<TJobStatus>();
-        terminal->JobId = job->JobId;
-        terminal->IsFinished = true;
-        terminal->Epoch = 1;
-        terminal->UpdateTime = TInstant::Now();
-        terminal->ObservedKeys = keys;
+        ToProto(terminal->mutable_job_id(), job->JobId);
+        terminal->set_is_finished(true);
+        terminal->set_epoch(1);
+        terminal->set_update_time(TInstant::Now().MicroSeconds());
+        ToProto(terminal->mutable_observed_keys(), keys);
         Controller->RegisterJobStatus(job->JobId, terminal);
         ASSERT_TRUE(waitFor([&] {
             auto view = Controller->GetFlowViewKeeper()->GetFlowView();
             const auto* feedback = view->Feedback->PartitionJobStatuses.FindPtr(partition->PartitionId);
-            return feedback && (*feedback)->CurrentJobStatus && (*feedback)->CurrentJobStatus->IsFinished;
+            return feedback && (*feedback)->CurrentJobStatus && (*feedback)->CurrentJobStatus->is_finished();
         }));
         retry.Set();
         ASSERT_TRUE(waitFor([&] {
@@ -1658,11 +1673,11 @@ TEST_F(TControllerTest, StaleJobStatusIsIgnoredAfterReassignment)
 
         const auto feedbackUpdateTime = Controller->GetFlowViewKeeper()->GetFlowView()->Feedback->UpdateTime;
         auto staleStatus = New<TJobStatus>();
-        staleStatus->JobId = oldJobId;
-        staleStatus->IsFinished = true;
-        staleStatus->ObservedKeys = THashMap<TKey, TInstant>{{MakeKey(1u), TInstant::Now()}};
-        staleStatus->Epoch = 100;
-        staleStatus->UpdateTime = TInstant::Now();
+        ToProto(staleStatus->mutable_job_id(), oldJobId);
+        staleStatus->set_is_finished(true);
+        ToProto(staleStatus->mutable_observed_keys(), THashMap<TKey, TInstant>{{MakeKey(1u), TInstant::Now()}});
+        staleStatus->set_epoch(100);
+        staleStatus->set_update_time(TInstant::Now().MicroSeconds());
         Controller->RegisterJobStatus(oldJobId, staleStatus);
 
         waitForFeedback([&] {
@@ -3834,9 +3849,6 @@ TEST(TWorkerTrackerServiceTest, HeartbeatDeliversDynamicSpecsOfLateWorkerJobs)
         request->set_worker_status(ToProto(ConvertToYsonString(New<TWorkerStatus>())));
         auto* job = request->add_running_jobs();
         ToProto(job->mutable_job_id(), lateJobId);
-        auto status = New<TJobStatus>();
-        status->JobId = lateJobId;
-        job->set_job_status(ToProto(ConvertToYsonString(status)));
         return WaitFor(request->Invoke());
     };
     auto response = sendHeartbeat(connection, 2)
@@ -3878,6 +3890,52 @@ TEST(TWorkerTrackerServiceTest, HeartbeatDeliversDynamicSpecsOfLateWorkerJobs)
         "Wrong worker connection incarnation id");
 
     YT_UNUSED_FUTURE(server->Stop());
+}
+
+TEST(TWorkerTrackerServiceTest, HeartbeatCloneOwnsItsArena)
+{
+    using NYT::FromProto;
+    using NYT::ToProto;
+
+    TWorkerTrackerServiceProxy proxy(NRpc::CreateNullChannel("worker"));
+    auto request = proxy.Heartbeat();
+    request->set_worker_rpc_address("worker");
+    ToProto(request->mutable_connection_incarnation_id(), TGuid::Create());
+    request->set_heartbeat_seq_no(1);
+
+    auto jobId = TJobId(TGuid::Create());
+    auto status = CreateWorkerJobStatus(request->GetSharedArena());
+    ToProto(status->mutable_job_id(), jobId);
+    GetOrCreateJobStream(status->mutable_stream_reports(), "out").mutable_inflight_metrics();
+    request->AddRunningJob(status);
+    ASSERT_EQ(&request->running_jobs(0), status.get());
+    status.reset();
+    ASSERT_TRUE(request->GetArena());
+    ASSERT_EQ(request->running_jobs(0).stream_reports().ids_size(), 1);
+    EXPECT_EQ(request->running_jobs(0).stream_reports().values(0).GetArena(), request->GetArena());
+
+    auto clone = DynamicPointerCast<TWorkerTrackerServiceProxy::TReqHeartbeat>(request->Clone());
+    ASSERT_TRUE(clone);
+    ASSERT_TRUE(clone->GetArena());
+    EXPECT_NE(clone->GetArena(), request->GetArena());
+    request.Reset();
+
+    ASSERT_EQ(clone->running_jobs_size(), 1);
+    EXPECT_EQ(clone->running_jobs(0).GetArena(), clone->GetArena());
+    TJobStatusPtr decoded;
+    {
+        NProto::TReqHeartbeat received;
+        ASSERT_TRUE(received.ParseFromString(clone->SerializeAsString()));
+        ASSERT_EQ(received.running_jobs_size(), 1);
+        auto& job = *received.mutable_running_jobs(0);
+        ASSERT_EQ(job.stream_reports().ids_size(), 1);
+        ValidateJobStatus(job);
+        const auto* stream = FindJobStream(job.stream_reports(), "out");
+        decoded = New<TJobStatus>(std::move(job));
+        EXPECT_EQ(FindJobStream(decoded->stream_reports(), "out"), stream);
+    }
+    EXPECT_EQ(FromProto<TJobId>(decoded->job_id()), jobId);
+    EXPECT_TRUE(FindJobStream(decoded->stream_reports(), "out"));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

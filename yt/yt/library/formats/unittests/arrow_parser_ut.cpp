@@ -10,8 +10,9 @@
 #include <yt/yt/client/table_client/validate_logical_type.h>
 #include <yt/yt/client/table_client/value_consumer.h>
 
+#include <yt/yt/library/arrow_metadata/constants.h>
+
 #include <yt/yt/library/formats/arrow_columnar_converter.h>
-#include <yt/yt/library/formats/arrow_metadata_constants.h>
 #include <yt/yt/library/formats/arrow_parser.h>
 #include <yt/yt/library/formats/format.h>
 
@@ -34,6 +35,7 @@
 namespace NYT::NFormats {
 namespace {
 
+using namespace NArrow;
 using namespace NTableClient;
 using namespace NYTree;
 using namespace NYson;
@@ -1727,16 +1729,20 @@ TEST(TArrowColumnarParserTest, MissingAndRequiredColumns)
     }
 }
 
-TEST(TArrowColumnarParserTest, RejectsUnsupportedSchemasAtCreation)
+TEST(TArrowColumnarParserTest, AcceptsSortedSchema)
 {
     auto sorted = New<TTableSchema>(std::vector{
         TColumnSchema("integer", EValueType::Int64).SetSortOrder(ESortOrder::Ascending),
     });
     TArrowColumnarBatchCollector sortedConsumer(sorted);
-    EXPECT_THROW_WITH_SUBSTRING(
-        CreateParserForArrow(&sortedConsumer, {.UseColumnarBatch = true}),
-        "sorted schemas");
+    auto sortedParser = CreateParserForArrow(&sortedConsumer, {.UseColumnarBatch = true});
+    sortedParser->Read(MakeIntegerArrow({1, 2}));
+    sortedParser->Finish();
+    ASSERT_EQ(1u, sortedConsumer.Batches.size());
+}
 
+TEST(TArrowColumnarParserTest, RejectsUnsupportedSchemasAtCreation)
+{
     auto computed = New<TTableSchema>(std::vector{
         TColumnSchema("integer", EValueType::Int64).SetExpression("1"),
     });

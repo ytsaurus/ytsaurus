@@ -31,7 +31,6 @@ namespace {
 
 // Throughput sensors use the same hash blocks as THashRangeThrottler.
 constexpr ui64 HashBlockSize = 1ULL << 20;
-constexpr double MaxCatchupSpeedup = 1.2;
 
 ui64 GetRangeHashSpan(const TKeyRange& range)
 {
@@ -325,7 +324,7 @@ THashMap<TStreamId, TInflightStreamTraverseDataPtr> TKeyVisitor::BuildInflight(T
     metrics->NewCountPerSec = FinalPassCommitted_ ? std::optional(0.0) : GetDesiredVisitRate();
     metrics->OfferedCountPerSec = metrics->NewCountPerSec;
     if (auto offered = metrics->OfferedCountPerSec) {
-        metrics->ReadRateLimit = *offered * GetCatchupSpeedup();
+        metrics->ReadRateLimit = *offered * DynamicContext_->DynamicSpec->CatchupSpeedupMultiplier;
     }
     metrics->ProcessedCountPerSec = ProcessedRate_.GetDecayedRate();
     if (!inflight->Empty) {
@@ -381,15 +380,11 @@ void TKeyVisitor::Commit()
     PendingJoinerKeys_.clear();
 }
 
-double TKeyVisitor::GetCatchupSpeedup() const
-{
-    return std::min(MaxCatchupSpeedup, DynamicContext_->DynamicSpec->CatchupSpeedupMultiplier);
-}
-
 long double TKeyVisitor::ComputeMaxScanRate() const
 {
+    const auto& spec = DynamicContext_->DynamicSpec;
     return static_cast<long double>(GetRangeHashSpan(Context_->PartitionRange)) *
-        GetCatchupSpeedup() / DynamicContext_->DynamicSpec->Period.SecondsFloat();
+        spec->CatchupSpeedupMultiplier / spec->Period.SecondsFloat();
 }
 
 void TKeyVisitor::RefillScanBudget(TInstant now)

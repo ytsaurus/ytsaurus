@@ -304,21 +304,21 @@ void TAggregatedNodePerformanceMetrics::Register(TRegistrar registrar)
 template <typename TAggregator>
 static void NodePerformanceMetricsApply(
     const TNodePerformanceMetricsPtr& result,
-    const TNodePerformanceMetricsPtr& metrics,
+    const TJobStatus::TNodePerformanceMetrics& metrics,
     TAggregator&& aggregator)
 {
-    result->CpuUsageCurrent = aggregator(result->CpuUsageCurrent.value_or(0), metrics->CpuUsageCurrent.value_or(0));
-    result->CpuUsage30s = aggregator(result->CpuUsage30s.value_or(0), metrics->CpuUsage30s.value_or(0));
-    result->CpuUsage10m = aggregator(result->CpuUsage10m.value_or(0), metrics->CpuUsage10m.value_or(0));
-    result->MemoryUsageCurrent = aggregator(result->MemoryUsageCurrent.value_or(0), metrics->MemoryUsageCurrent.value_or(0));
-    result->MemoryUsage30s = aggregator(result->MemoryUsage30s.value_or(0), metrics->MemoryUsage30s.value_or(0));
-    result->MemoryUsage10m = aggregator(result->MemoryUsage10m.value_or(0), metrics->MemoryUsage10m.value_or(0));
+    result->CpuUsageCurrent = aggregator(result->CpuUsageCurrent.value_or(0), metrics.cpu_usage_current());
+    result->CpuUsage30s = aggregator(result->CpuUsage30s.value_or(0), metrics.cpu_usage_30s());
+    result->CpuUsage10m = aggregator(result->CpuUsage10m.value_or(0), metrics.cpu_usage_10m());
+    result->MemoryUsageCurrent = aggregator(result->MemoryUsageCurrent.value_or(0), metrics.memory_usage_current());
+    result->MemoryUsage30s = aggregator(result->MemoryUsage30s.value_or(0), metrics.memory_usage_30s());
+    result->MemoryUsage10m = aggregator(result->MemoryUsage10m.value_or(0), metrics.memory_usage_10m());
     // The message rates stay unset unless some job reports them (older workers do not).
-    if (metrics->MessagesPerSecond30s) {
-        result->MessagesPerSecond30s = aggregator(result->MessagesPerSecond30s.value_or(0), *metrics->MessagesPerSecond30s);
+    if (metrics.has_messages_per_second_30s()) {
+        result->MessagesPerSecond30s = aggregator(result->MessagesPerSecond30s.value_or(0), metrics.messages_per_second_30s());
     }
-    if (metrics->MessagesPerSecond10m) {
-        result->MessagesPerSecond10m = aggregator(result->MessagesPerSecond10m.value_or(0), *metrics->MessagesPerSecond10m);
+    if (metrics.has_messages_per_second_10m()) {
+        result->MessagesPerSecond10m = aggregator(result->MessagesPerSecond10m.value_or(0), metrics.messages_per_second_10m());
     }
     // MetricsStartTime and the version fields describe a single job and have no aggregate.
 }
@@ -326,20 +326,20 @@ static void NodePerformanceMetricsApply(
 template <typename TAggregator>
 static void AggregateNodePerformanceMetrics(
     const TNodePerformanceMetricsPtr& result,
-    const std::vector<TNodePerformanceMetricsPtr>& metrics,
+    const std::vector<const TJobStatus::TNodePerformanceMetrics*>& metrics,
     TAggregator&& aggregator)
 {
     for (const auto& metricsElement : metrics) {
-        NodePerformanceMetricsApply(result, metricsElement, aggregator);
+        NodePerformanceMetricsApply(result, *metricsElement, aggregator);
     }
 }
 
-void NodePerformanceMetricsAdd(const TNodePerformanceMetricsPtr& result, const TNodePerformanceMetricsPtr& metrics)
+void NodePerformanceMetricsAdd(const TNodePerformanceMetricsPtr& result, const TJobStatus::TNodePerformanceMetrics& metrics)
 {
     NodePerformanceMetricsApply(result, metrics, std::plus<>());
 }
 
-TAggregatedNodePerformanceMetricsPtr AggregateNodePerformanceMetrics(const std::vector<TNodePerformanceMetricsPtr>& metrics)
+TAggregatedNodePerformanceMetricsPtr AggregateNodePerformanceMetrics(const std::vector<const TJobStatus::TNodePerformanceMetrics*>& metrics)
 {
     auto result = New<TAggregatedNodePerformanceMetrics>();
     AggregateNodePerformanceMetrics(result->Total, metrics, std::plus<>());
@@ -394,17 +394,17 @@ void TAggregatedNodeInputStreamMetrics::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TAggregatedNodeInputStreamMetricsPtr AggregateNodeInputStreamMetrics(const std::vector<TNodeInputStreamMetrics>& metrics)
+TAggregatedNodeInputStreamMetricsPtr AggregateNodeInputStreamMetrics(const std::vector<const TJobStatus::TInputStreamMetrics*>& metrics)
 {
     auto result = New<TAggregatedNodeInputStreamMetrics>();
 
     for (const auto& metric : metrics) {
-        result->Total.MessagesPerSecond += metric.MessagesPerSecond;
-        result->Total.BytesPerSecond += metric.BytesPerSecond;
-        result->Max.MessagesPerSecond = std::max(result->Max.MessagesPerSecond, metric.MessagesPerSecond);
-        result->Max.BytesPerSecond = std::max(result->Max.BytesPerSecond, metric.BytesPerSecond);
-        for (const auto& [part, key] : metric.HeavyHitters) {
-            result->Total.HeavyHitters.emplace_back(part * metric.MessagesPerSecond, key);
+        result->Total.MessagesPerSecond += metric->messages_per_second();
+        result->Total.BytesPerSecond += metric->bytes_per_second();
+        result->Max.MessagesPerSecond = std::max(result->Max.MessagesPerSecond, metric->messages_per_second());
+        result->Max.BytesPerSecond = std::max(result->Max.BytesPerSecond, metric->bytes_per_second());
+        for (const auto& entry : metric->heavy_hitters()) {
+            result->Total.HeavyHitters.emplace_back(entry.frequency() * metric->messages_per_second(), DecodeJobStatusKey(entry.key()));
         }
     }
     for (auto& [part, key] : result->Total.HeavyHitters) {
@@ -436,15 +436,15 @@ void TAggregatedNodeInputMetrics::Register(TRegistrar registrar)
         .Default();
 }
 
-TAggregatedNodeInputMetricsPtr AggregateNodeInputMetrics(const std::vector<TNodeInputMetricsPtr>& metrics)
+TAggregatedNodeInputMetricsPtr AggregateNodeInputMetrics(const std::vector<const TJobStatus::TInputMetrics*>& metrics)
 {
     auto result = New<TAggregatedNodeInputMetrics>();
-    std::vector<TNodeInputStreamMetrics> globals;
-    THashMap<TStreamId, std::vector<TNodeInputStreamMetrics>> streams;
+    std::vector<const TJobStatus::TInputStreamMetrics*> globals;
+    THashMap<TStreamId, std::vector<const TJobStatus::TInputStreamMetrics*>> streams;
     for (const auto& metric : metrics) {
-        globals.push_back(metric->Global);
-        for (const auto& [streamId, stream] : metric->Streams) {
-            streams[streamId].push_back(stream);
+        globals.push_back(&metric->global());
+        for (const auto& [streamId, stream] : metric->streams()) {
+            streams[TStreamId(streamId)].push_back(&stream);
         }
     }
     result->Global = AggregateNodeInputStreamMetrics(globals);
@@ -459,14 +459,14 @@ THashMap<TComputationId, TAggregatedNodeInputMetricsPtr> AggregateInputMetricsBy
     TInstant minJobStatusUpdateTime)
 {
     const auto& flowLayout = flowView->State->ExecutionSpec->Layout;
-    THashMap<TComputationId, std::vector<TNodeInputMetricsPtr>> groupedMetrics;
+    THashMap<TComputationId, std::vector<const TJobStatus::TInputMetrics*>> groupedMetrics;
     for (const auto& [partitionId, partition] : flowLayout->Partitions) {
         if (partition->State == EPartitionState::Executing || partition->State == EPartitionState::Completing || partition->State == EPartitionState::Interrupting) {
             const auto& status = flowView->Feedback->GetFreshCurrentJobStatus(partitionId, minJobStatusUpdateTime);
-            if (!status || !status->InputMetrics) {
+            if (!status) {
                 continue;
             }
-            groupedMetrics[partition->ComputationId].push_back(status->InputMetrics);
+            groupedMetrics[partition->ComputationId].push_back(&status->input_metrics());
         }
     }
     THashMap<TComputationId, TAggregatedNodeInputMetricsPtr> result;
@@ -491,78 +491,6 @@ void TJobEntityLimitStatus::Register(TRegistrar registrar)
     registrar.Parameter("blocked_time_share", &TThis::BlockedTimeShare)
         .DontSerializeDefault()
         .Default(0.0);
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
-TInflightPointPtr TJobStatus::GetLatestInflightPoint() const
-{
-    return InflightHistory.empty() ? nullptr : InflightHistory.back();
-}
-
-void TJobStatus::Register(TRegistrar registrar)
-{
-    registrar.Parameter("job_id", &TThis::JobId);
-
-    registrar.Parameter("is_finished", &TThis::IsFinished)
-        .Default(false);
-
-    registrar.Parameter("error", &TThis::Error)
-        .Default();
-
-    registrar.Parameter("retryable_errors", &TThis::RetryableErrors)
-        .Default();
-
-    registrar.Parameter("start_time", &TThis::StartTime)
-        .Default();
-
-    registrar.Parameter("finish_time", &TThis::FinishTime)
-        .Default();
-
-    registrar.Parameter("update_time", &TThis::UpdateTime)
-        .Default();
-
-    registrar.Parameter("inited_time", &TThis::InitedTime)
-        .Default();
-
-    registrar.Parameter("epoch", &TThis::Epoch)
-        .Default(0);
-
-    registrar.Parameter("from_partition_traverse_data", &TThis::FromPartitionTraverseData)
-        .Default();
-    registrar.Parameter("stream_reports", &TThis::StreamReports)
-        .Default()
-        .DontSerializeDefault();
-    registrar.Parameter("inflight_history", &TThis::InflightHistory)
-        .Default()
-        .DontSerializeDefault();
-    registrar.Parameter("observed_keys", &TThis::ObservedKeys)
-        .Optional()
-        .DontSerializeDefault();
-    registrar.Parameter("processing_observation", &TThis::ProcessingObservation)
-        .DontSerializeDefault()
-        .Default();
-
-    registrar.Parameter("performance_metrics", &TThis::PerformanceMetrics)
-        .DefaultNew();
-
-    registrar.Parameter("input_metrics", &TThis::InputMetrics)
-        .DefaultNew();
-
-    registrar.Parameter("partition_status", &TThis::PartitionStatus)
-        .Default();
-
-    registrar.Parameter("epoch_part_times", &TThis::EpochPartTimes)
-        .DontSerializeDefault()
-        .Default();
-
-    registrar.Parameter("input_limits", &TThis::InputLimits)
-        .DontSerializeDefault()
-        .Default();
-
-    registrar.Parameter("output_limits", &TThis::OutputLimits)
-        .DontSerializeDefault()
-        .Default();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1537,6 +1465,8 @@ void TFlowEphemeralState::Register(TRegistrar registrar)
     registrar.Parameter("key_count_partitioning_blocked_computations", &TThis::KeyCountPartitioningBlockedComputations)
         .Default();
     registrar.Parameter("key_count_partitioning", &TThis::KeyCountPartitioning)
+        .Default();
+    registrar.Parameter("partition_missing_traverse_data", &TThis::PartitionMissingTraverseData)
         .Default();
     registrar.Parameter("traverse_uncovered_computations", &TThis::TraverseUncoveredComputations)
         .Default();

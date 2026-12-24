@@ -86,6 +86,9 @@ void ValidateUserDefinedEntityId(TStringBuf entityKind, TStringBuf id)
 
 namespace {
 
+constexpr TStringBuf SimpleExternalStateManagerClassName =
+    "NYT::NFlow::TSimpleExternalStateManager";
+
 template <class TMap>
 void ValidateDeclarationIds(TStringBuf entityKind, const TMap& declarations)
 {
@@ -353,7 +356,7 @@ void TDynamicKeyVisitorStreamSpec::Register(TRegistrar registrar)
         .Default(TDuration::Minutes(1));
     registrar.Parameter("catchup_speedup_multiplier", &TThis::CatchupSpeedupMultiplier)
         .GreaterThan(1.0)
-        .Default(1.2);
+        .Default(1.5);
     registrar.Parameter("finite", &TThis::Finite)
         .Default(true);
     registrar.Parameter("full_final_pass", &TThis::FullFinalPass)
@@ -422,7 +425,7 @@ void TExternalStateManagerSpec::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("external_state_manager_class_name", &TThis::ExternalStateManagerClassName)
         .Alias("class_name")
-        .Default("NYT::NFlow::TSimpleExternalStateManager");
+        .Default(std::string(SimpleExternalStateManagerClassName));
     registrar.Parameter("auto_preload", &TThis::AutoPreload)
         .Default(true);
     registrar.Parameter("parameters", &TThis::Parameters)
@@ -509,6 +512,26 @@ void TKeyCountPartitioningSpec::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+bool TComputationSpec::NeedsPivots(const TPartitioningSpecPtr& partitioning) const
+{
+    return UsesRangePartitioning() &&
+        ExperimentalEnableNonUintKey.value_or(ExperimentalEnableNonUintKeyDefault) &&
+        (!partitioning || !partitioning->KeyCountPartitioning->Enable);
+}
+
+std::optional<TPivotFinderSpec> TComputationSpec::ResolvePivotFinder(const TPartitioningSpecPtr& partitioning) const
+{
+    if (PivotFinder) {
+        return PivotFinder->PartCount >= 2 ? PivotFinder : std::nullopt;
+    }
+
+    if (!InputStreamIds.empty() && NeedsPivots(partitioning)) {
+        return TPivotFinderSpec{};
+    }
+
+    return std::nullopt;
+}
+
 bool TComputationSpec::UsesRangePartitioning() const
 {
     return SourceStreams.empty() && (!InputStreamIds.empty() || !KeyVisitorStreams.empty());
@@ -543,6 +566,11 @@ void TComputationSpec::ValidateRangePartitioning() const
             }
         }
     }
+}
+
+bool TComputationSpec::AllowsFrontierDeduplicationOfOutputs() const
+{
+    return !DisableFrontierDeduplication && TRegistry::Get()->EmitsOriginOrderedOutput(ComputationClassName);
 }
 
 void TComputationSpec::Register(TRegistrar registrar)
@@ -628,6 +656,10 @@ void TComputationSpec::Register(TRegistrar registrar)
 
     registrar.Parameter("use_compact_input_messages", &TThis::UseCompactInputMessages)
         .Default();
+    registrar.Parameter("disable_frontier_deduplication", &TThis::DisableFrontierDeduplication)
+        .Default(true);
+    registrar.Parameter("input_deduplication", &TThis::InputDeduplication)
+        .Default(EInputDeduplication::InputMessages);
 
     registrar.Parameter("timer_store_backend", &TThis::TimerStoreBackend)
         .Default(TComputationSpec::DefaultTimerStoreBackend);
@@ -918,6 +950,8 @@ void TExtendedComputationSpec::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("subscribers_new", &TThis::Subscribers)
         .Default();
+    registrar.Parameter("frontier_deduplication_input_stream_ids", &TThis::FrontierDeduplicationInputStreamIds)
+        .Default();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -941,10 +975,26 @@ TExtendedPipelineSpecPtr BuildExtendedPipelineSpec(const TPipelineSpecPtr& spec)
         }
     }
 
+    // A frontier is exact only on direct edges from producers that distribute and replay the outputs of
+    // each source in message id order; anything else, swift maps included, falls back to input_messages.
+    THashMap<TStreamId, bool> frontierEligibleStreams;
+    for (const auto& [computationId, computationSpec] : spec->Computations) {
+        const bool eligible = computationSpec->AllowsFrontierDeduplicationOfOutputs();
+        for (const auto& streamId : computationSpec->OutputStreamIds) {
+            auto it = frontierEligibleStreams.emplace(streamId, eligible).first;
+            it->second = it->second && eligible;
+        }
+    }
+
     for (const auto& [computationId, computationSpec] : spec->Computations) {
         auto extendedComputationSpec = New<TExtendedComputationSpec>();
         for (const auto& streamId : computationSpec->InputStreamIds) {
             extendedComputationSpec->AllStreamIds.insert(streamId);
+            if (computationSpec->InputDeduplication != EInputDeduplication::InputMessages &&
+                GetOrDefault(frontierEligibleStreams, streamId, false))
+            {
+                extendedComputationSpec->FrontierDeduplicationInputStreamIds.insert(streamId);
+            }
         }
 
         for (const auto& streamId : computationSpec->OutputStreamIds) {
@@ -1039,8 +1089,15 @@ void TDynamicStateManagerSpec::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TDynamicInputStoreSpec::Register(TRegistrar /*registrar*/)
-{ }
+void TDynamicInputStoreSpec::Register(TRegistrar registrar)
+{
+    registrar.Parameter("table_request", &TThis::TableRequest)
+        .DefaultNew();
+    registrar.Parameter("state_codec", &TThis::StateCodec)
+        .Default(NCompression::ECodec::Zstd_1);
+    registrar.Parameter("retired_frontier_deduplication_delay", &TThis::RetiredFrontierDeduplicationDelay)
+        .Default(TDuration::Hours(1));
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -1146,6 +1203,10 @@ void TDynamicComputationSpec::Register(TRegistrar registrar)
     registrar.Parameter("draining", &TThis::Draining)
         .Default(false);
 
+    registrar.Parameter("drained_batch_period", &TThis::DrainedBatchPeriod)
+        .Default(TDuration::Seconds(15))
+        .GreaterThanOrEqual(TDuration::MilliSeconds(1));
+
     registrar.Parameter("empty_batch_backoff", &TThis::EmptyBatchBackoff)
         .Default(TDuration::MilliSeconds(250));
 
@@ -1204,6 +1265,9 @@ void TDynamicComputationSpec::Register(TRegistrar registrar)
 
     registrar.Parameter("stale_input_boost_age", &TThis::StaleInputBoostAge)
         .Default(TDuration::Hours(2));
+
+    registrar.Parameter("input_stream_limit_idle_timeout", &TThis::InputStreamLimitIdleTimeout)
+        .Default(TDuration::Minutes(10));
 
     registrar.Parameter("input_rows_throttler_id", &TThis::InputRowsThrottlerId)
         .Default();
@@ -1673,6 +1737,12 @@ void TDynamicMessageDistributorSpec::Register(TRegistrar registrar)
 
     registrar.Parameter("push_messages_timeout", &TThis::PushMessagesTimeout)
         .Default(TDuration::Seconds(10));
+    registrar.Parameter("offer_recalculation_period_multiplier", &TThis::OfferRecalculationPeriodMultiplier)
+        .GreaterThan(0)
+        .Default(3);
+    registrar.Parameter("offer_gc_timeout_multiplier", &TThis::OfferGCTimeoutMultiplier)
+        .GreaterThan(0)
+        .Default(2);
 
     registrar.Parameter("compression_codec", &TThis::CompressionCodec)
         .Default(NCompression::ECodec::Lz4);
@@ -2400,6 +2470,15 @@ void ValidatePipelineSpec(
                     "and require the full key otherwise");
             }
 
+            if (computationSpec->InputDeduplication != EInputDeduplication::InputMessages) {
+                THROW_ERROR_EXCEPTION_UNLESS(
+                    TRegistry::Get()->SupportsFrontierDeduplication(computationSpec->ComputationClassName),
+                    "\"input_deduplication\" = %Qlv requires a transform computation, but computation %Qv has class %Qv",
+                    computationSpec->InputDeduplication,
+                    computationId,
+                    computationSpec->ComputationClassName);
+            }
+
             auto validateExternalStateKey = [] (TStringBuf kind, const TStateName& name) {
                 try {
                     ValidateStateName(name);
@@ -2412,6 +2491,22 @@ void ValidatePipelineSpec(
             };
             for (const auto& name : GetKeys(computationSpec->ExternalStateManagers)) {
                 validateExternalStateKey("external_state_managers", name);
+                const auto& manager =
+                    GetOrCrash(computationSpec->ExternalStateManagers, name);
+                TStringBuf className = manager->ExternalStateManagerClassName;
+                if (className == SimpleExternalStateManagerClassName) {
+                    auto evaluation =
+                        BuildGroupByEvaluationSchema(computationSpec->GroupBySchema);
+
+                    if (!evaluation.MessageMetaColumnIndices.empty()) {
+                        constexpr TStringBuf ErrorFormat =
+                            "Simple external state manager %Qv does not support virtual "
+                            "message metadata in \"group_by_schema\" expressions";
+
+                        THROW_ERROR_EXCEPTION(ErrorFormat,
+                            name);
+                    }
+                }
             }
             for (const auto& [name, joinerSpec] : computationSpec->ExternalStateJoiners) {
                 validateExternalStateKey("external_state_joiners", name);

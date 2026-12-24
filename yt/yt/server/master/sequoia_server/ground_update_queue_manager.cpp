@@ -24,7 +24,6 @@
 #include <yt/yt/ytlib/transaction_client/action.h>
 #include <yt/yt/ytlib/transaction_client/transaction_manager.h>
 
-#include <yt/yt/ytlib/sequoia_client/connection.h>
 #include <yt/yt/ytlib/sequoia_client/client.h>
 #include <yt/yt/ytlib/sequoia_client/transaction.h>
 
@@ -38,6 +37,8 @@
 #include <yt/yt/library/profiling/producer.h>
 
 #include <yt/yt/library/numeric/algorithm_helpers.h>
+
+#include <ranges>
 
 namespace NYT::NSequoiaServer {
 
@@ -238,6 +239,24 @@ public:
 
         const auto& queueState = QueueStates_[queue];
         return queueState.LastFlushedSequenceNumber;
+    }
+
+    void VisitPendingRecordsInReverse(
+        EGroundUpdateQueue queue,
+        TFunctionRef<void(ESequoiaTable, TUnversionedRow, EGroundUpdateAction)> visitor) const override
+    {
+        VerifyPersistentStateRead();
+
+        const auto& queueState = QueueStates_[queue];
+        if (queueState.OngoingFlushTransactionId) {
+            THROW_ERROR_EXCEPTION("Ground update queue %Qlv has an ongoing flush", queue)
+                .With("cell_id", Bootstrap_->GetCellId())
+                .With("transaction_id", queueState.OngoingFlushTransactionId);
+        }
+
+        for (const auto& record : std::views::reverse(queueState.Records)) {
+            visitor(record.Table, record.Row.Get(), record.Action);
+        }
     }
 
     TFuture<void> Sync(
@@ -450,8 +469,7 @@ private:
         }
 
         Y_UNUSED(WaitFor(Bootstrap_
-            ->GetSequoiaConnection()
-            ->CreateClient(NRpc::GetRootAuthenticationIdentity())
+            ->GetRootSequoiaClient()
             ->StartTransaction(
                 ESequoiaTransactionType::GroundUpdateQueueFlush,
                 /*options*/ {},

@@ -18,7 +18,7 @@ Typical use cases:
 1. **Registration**. The computation calls `output.add_timer` / `output.addTimer` / `output->AddTimer`, passing `TriggerTimestamp` and `EventTimestamp`.
 2. **Storage**. The timer is reliably stored in {{product-name}} and additionally cached in the process memory.
 3. **Triggering**. When the [EventWatermark](../../../flow/concepts/watermarks.md#event-watermark) (or another configured watermark) exceeds `TriggerTimestamp`, the timer is delivered to the computation.
-4. **Processing and deletion**. The processing result and the timer deletion are recorded in a single transaction — this ensures exactly-once guarantees (see [Deduplication](../../../flow/concepts/glossary.md#deduplication)).
+4. **Processing and deletion**. In transform mode, the processing result and the timer deletion are recorded in a single transaction — this ensures exactly-once guarantees (see [Deduplication](../../../flow/concepts/glossary.md#deduplication)).
 
 ### Timer fields {#timer-fields}
 
@@ -34,7 +34,7 @@ The timer is also bound to the **[grouping key](../../../flow/concepts/glossary.
 | Process-function adapter | Timer support |
 |---|---|
 | `TProcessFunctionComputation` | ✓ |
-| `TProcessFunctionSwiftMapComputation` | ✗ |
+| `TProcessFunctionSwiftMapComputation` | ✓, state updates only |
 | `TProcessFunctionSourceComputation` | ✗ |
 | `TProcessFunctionTransformOrderedSourceComputation` | ✗ |
 
@@ -72,6 +72,8 @@ To change `timer_store_backend`, stop the pipeline and update its spec. At the n
 
 Timers of computations and timer streams removed from the spec are not deleted automatically.
 
+Replaying Swift-map input can register a timer again with either backend. Such a timer can fire after timers with later `TriggerTimestamp` values and can fire more than once. With `paged`, rewriting a timer in a nonresident page can overestimate the page's timer count. After repartitioning, empty shared pages can remain in the catalogue, causing extra reads at startup and during periodic catalogue cleanup.
+
 #### Rolling back to a version without paged support {#timer-store-rollback}
 
 A rollback is allowed only when all computations use `timer_store_backend: in_memory` and the transfer of timers out of pages has completed.
@@ -80,7 +82,7 @@ If the pipeline has used `paged`, stop it and switch the affected computations t
 
 ## Processing order {#timer-ordering}
 
-Within one timer stream, timers for the same key are processed in `TriggerTimestamp` order.
+Within one timer stream, timers for the same key are processed in `TriggerTimestamp` order. Timers registered again during Swift-map input replay are an exception; see [Timer store](#timer-store-backend).
 
 Processing order across timer streams is not guaranteed. For `event_time` and `system_time` timers, to make timer A fire after timer B, add stream B to the `streams` field in timer A's spec. Timer A will then wait for stream B's watermark to advance.
 
@@ -99,6 +101,8 @@ For every stream, including timer streams and united streams (`__united__`, `__u
 - `time_lag`, `count_lag`, `byte_size_lag` — include all registered timers. A timer's lag starts at its creation, so timers scheduled far in the future produce a constant lag "shelf" even when processing keeps up.
 - `ready_time_lag` — the longest time an unprocessed timer has been due: time since the earliest due moment among timers that are not processed yet. A `current_time` timer is due at `TriggerTimestamp + delay`. A timer whose `TriggerTimestamp` is zero is due immediately. For `event_time` and `system_time`, the controller finds the moment when the watermarks of the streams the timer waits for first reached `TriggerTimestamp` plus their delays, using a persisted history of these watermarks. The history is thinned over time, so for timers that became due long ago the lag can be over-reported by up to `1 / watermark_history_thinning_factor` (25% by default), but it is never under-reported.
 - `ready_count_lag`, `ready_byte_size_lag` — the number and size of timers that have triggered but are not processed yet. Timers that have not triggered are excluded.
+
+A timer whose trigger condition is met may not have triggered yet. With paged storage, its page must be loaded before it can trigger. Such a timer contributes to `ready_time_lag` but not yet to `ready_count_lag` or `ready_byte_size_lag`. A difference between the total and ready backlog alone therefore does not indicate a stalled watermark.
 
 For streams without timers, `ready_*` equal `time_lag`, `count_lag`, and `byte_size_lag`. The `ready_*` metrics never exceed the corresponding regular lags.
 
@@ -225,7 +229,7 @@ Example implementation of a join with wait (impression + click, 30-minute timeou
 
 {% endnote %}
 
-- Swift-map mode doesn’t support timers. If you need timer functionality, run the process function under `TProcessFunctionComputation`.
+- In [Swift-map mode](../../../flow/concepts/swift.md), timer handlers can update state but cannot emit output messages.
 - Timestamps are transmitted in nanoseconds (uint64).
 
 ## See also

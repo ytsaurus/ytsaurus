@@ -70,7 +70,8 @@ def get_args():
         type=int,
         required=False,
         default=10,
-        help="base tablets per computation for pipeline tables (per key visitor stream for key_visitor_states);"
+        help="base tablets per computation for pipeline tables (per key visitor stream for key_visitor_states;"
+        " frontier_deduplication_ranges always gets one per computation);"
         " the total tablet count for an --external-table (which has no computations). Raised when needed"
         " to honor a plain table's tablet_balancer_config.min_tablet_count",
     )
@@ -89,6 +90,8 @@ def get_args():
             "partition_transactions",
             "leases",
             "key_visitor_states",
+            "frontier_deduplication",
+            "frontier_deduplication_ranges",
         ],
         default=None,
         help="table to reshard",
@@ -1276,6 +1279,27 @@ def plan_leases_table(client, computations, path, tablet_count, infer_unused=Tru
     return full_width
 
 
+def plan_frontier_deduplication_table(computations, path, tablet_count, min_tablet_count=0):
+    # Keyed by farm_hash(partition_id), like partition_states.
+    return plan_partition_table(computations, f"{path}/frontier_deduplication", tablet_count, min_tablet_count)
+
+
+def plan_frontier_deduplication_ranges_table(computations, path, min_tablet_count=0):
+    """One tablet per computation: the rows are tiny, and a new partition scans all rows of its computation."""
+    table = f"{path}/frontier_deduplication_ranges"
+    if len(computations) == 0:
+        logging.info(f"Skip {table} because there are no computations")
+        return None
+    if min_tablet_count > len(computations):
+        logging.warning(
+            f"Skipping {table}: one tablet per computation cannot satisfy min_tablet_count={min_tablet_count}"
+        )
+        return None
+    computations = sorted(computations)
+    pivot_keys = [[]] + [[computation_id] for computation_id in computations[1:]]
+    return ReshardRequest(table, {"pivot_keys": pivot_keys}, tuple(computations))
+
+
 def reshard_tables(args):
     logging.basicConfig(
         format="%(asctime)s - %(levelname)s - %(message)s", level=logging.DEBUG if args.verbose else logging.INFO
@@ -1362,6 +1386,7 @@ def plan_pipeline_tables(client, args):
     sources = []
     computations = []
     key_visitor_streams = []
+    frontier_computations = []
 
     for computation_id, computation in spec.get("computations", {}).items():
         # Controllers built before key_visitor_streams was added to the spec omit the field.
@@ -1378,6 +1403,8 @@ def plan_pipeline_tables(client, args):
             sources.append(computation_id)
             # An unknown source key need not start with a uint64 hash.
             source_keys[computation_id] = []
+        if computation.get("input_deduplication", "input_messages") != "input_messages":
+            frontier_computations.append(computation_id)
         for stream_id in computation.get("key_visitor_streams", {}):
             key_visitor_streams.append((computation_id, stream_id))
         computations.append(computation_id)
@@ -1464,6 +1491,31 @@ def plan_pipeline_tables(client, args):
         plans.append(
             plan_key_visitor_states_table(
                 key_visitor_streams, path, tablet_count, minimum("key_visitor_states", key_visitor_streams)
+            )
+        )
+
+    def frontier_table_exists(table):
+        # Pipelines created before frontier deduplication have no such tables.
+        if frontier_computations and not client.exists(f"{path}/{table}"):
+            logging.info(f"Skip {path}/{table} because it does not exist")
+            return False
+        return True
+
+    if args.table in (None, "frontier_deduplication") and frontier_table_exists("frontier_deduplication"):
+        plans.append(
+            plan_frontier_deduplication_table(
+                frontier_computations,
+                path,
+                tablet_count,
+                minimum("frontier_deduplication", frontier_computations),
+            )
+        )
+    if args.table in (None, "frontier_deduplication_ranges") and frontier_table_exists("frontier_deduplication_ranges"):
+        plans.append(
+            plan_frontier_deduplication_ranges_table(
+                frontier_computations,
+                path,
+                minimum("frontier_deduplication_ranges", frontier_computations),
             )
         )
     return [plan for plan in plans if plan is not None]

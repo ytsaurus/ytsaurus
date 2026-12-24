@@ -1,7 +1,7 @@
 #pragma once
 
 #include <util/system/tempfile.h>
-#include <yt/cpp/mapreduce/interface/io.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/fwd.h>
 #include <yt/cpp/mapreduce/interface/raw_client.h>
 #include <yt/yql/providers/yt/fmr/request_options/yql_yt_request_options.h>
 #include <yt/cpp/mapreduce/interface/distributed_session.h>

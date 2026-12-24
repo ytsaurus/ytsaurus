@@ -1,24 +1,23 @@
 #include "arrow.h"
 
-#include <yt/yt/library/formats/arrow_helpers.h>
-#include <yt/yt/library/formats/arrow_metadata_constants.h>
+#include <yt/yt/library/arrow_metadata/constants.h>
+#include <yt/yt/library/arrow_metadata/find_yt_type.h>
 
 #include <yt/yt/core/misc/error.h>
 
 #include <library/cpp/yt/assert/assert.h>
 
 #include <contrib/libs/apache/arrow_next/cpp/src/arrow/api.h>
+
 #include <contrib/libs/apache/arrow_next/cpp/src/arrow/io/memory.h>
+
 #include <contrib/libs/apache/arrow_next/cpp/src/arrow/ipc/api.h>
 
 namespace NYT {
 
 namespace {
 
-////////////////////////////////////////////////////////////////////////////////
-
 using namespace NArrow;
-using namespace NFormats;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -114,7 +113,7 @@ NTi::TTypePtr GetYTType(const std::shared_ptr<arrow20::DataType>& arrowType, con
 
 NTi::TTypePtr GetYTType(const std::shared_ptr<arrow20::Field>& arrowField)
 {
-    NTi::TTypePtr resultType = GetYTType(arrowField->type(), GetArrowMetadataYTType(arrowField));
+    NTi::TTypePtr resultType = GetYTType(arrowField->type(), FindYTTypeInMetadata(arrowField));
     // YT type Optional<Null> will not be correctly denullified.
     if (arrowField->nullable() && !resultType->IsNull()) {
         return NTi::Optional(resultType);

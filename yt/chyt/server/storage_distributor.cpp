@@ -30,8 +30,12 @@
 
 #include <yt/yt/ytlib/table_client/table_columnar_statistics_cache.h>
 
+#include <yt/yt/client/object_client/helpers.h>
+
 #include <yt/yt/client/table_client/logical_type.h>
 #include <yt/yt/client/table_client/name_table.h>
+
+#include <yt/yt/client/tablet_client/table_mount_cache.h>
 
 #include <yt/yt/client/ypath/rich.h>
 
@@ -1207,8 +1211,15 @@ public:
 
         auto* storageContext = queryContext->GetOrRegisterStorageContext(this, context);
         const auto& dynamicTableSettings = storageContext->Settings->DynamicTable;
-        ITransactionPtr dynamicTableWriteTransaction;
-        if (queryContext->QueryKind == EQueryKind::InitialQuery) {
+        auto dynamicTablePath = path;
+        auto dynamicTableWriteTransaction = queryContext->FindExternalDynamicTableWriteTransaction();
+        if (dynamicTableWriteTransaction) {
+            THROW_ERROR_EXCEPTION_UNLESS(
+                table->Dynamic,
+                "A dynamic table write transaction requires a dynamic output table");
+
+            dynamicTablePath.SetPath(NObjectClient::FromObjectId(table->TableMountInfo->TableId));
+        } else if (queryContext->QueryKind == EQueryKind::InitialQuery) {
             if (table->Dynamic && dynamicTableSettings->UseSingleTransaction) {
                 THROW_ERROR_EXCEPTION_IF(
                     dynamicTableSettings->TransactionAtomicity != EAtomicity::Full,
@@ -1274,7 +1285,7 @@ public:
 
         if (table->Dynamic) {
             outputSink = CreateSinkToDynamicTable(
-                path,
+                std::move(dynamicTablePath),
                 Schema_,
                 dataTypes,
                 dynamicTableSettings,
@@ -1328,7 +1339,9 @@ public:
         }
 
         const auto& table = Tables_.back();
-        if (table->Dynamic && storageContext->Settings->DynamicTable->UseSingleTransaction) {
+        if (queryContext->FindExternalDynamicTableWriteTransaction() ||
+            (table->Dynamic && storageContext->Settings->DynamicTable->UseSingleTransaction))
+        {
             return std::nullopt;
         }
 

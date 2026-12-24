@@ -10,7 +10,7 @@ The computation needs read-write access to the state. In the state manager's [`t
 
 The visitor and the state accessor use the same column. `GetTimestamp()` reads its value, and `SetTimestamp()` updates it. Both methods use whole Unix seconds. Flow converts the value to seconds on reads and to the units specified by `format` on writes.
 
-Messages may arrive out of order. To prevent a late message from shortening the retention period, keep the maximum `EventTimestamp` for each key.
+Messages may arrive out of order. Pass each message's `EventTimestamp` to `AdvanceTimestamp()`. The method updates the timestamp only if the new value is greater than the current one. This keeps late messages from shortening the retention period.
 
 {% list tabs group=interface %}
 
@@ -20,17 +20,14 @@ Messages may arrive out of order. To prevent a late message from shortening the 
 
   ```cpp
   auto state = State_.GetState(message);
-  if (message->EventTimestamp > state.GetTimestamp()) {
-      state.SetTimestamp(message->EventTimestamp);
-  }
+  state.AdvanceTimestamp(message->EventTimestamp);
   ```
 
 - Python
 
   ```python
   state = ctx.external_state("/user-state", message)
-  if message.event_timestamp > state.get_timestamp():
-      state.set_timestamp(message.event_timestamp)
+  state.advance_timestamp(message.event_timestamp)
   ```
 
 - Go
@@ -40,32 +37,21 @@ Messages may arrive out of order. To prevent a late message from shortening the 
   if err != nil {
       return err
   }
-  timestamp, err := state.GetTimestamp()
-  if err != nil {
-      return err
-  }
-  if message.EventTimestamp > timestamp {
-      return state.SetTimestamp(message.EventTimestamp)
-  }
-  return nil
+  return state.AdvanceTimestamp(message.EventTimestamp)
   ```
 
 - Java
 
   ```java
   var state = ctx.getState(StateDescriptors.external("/user-state"), message);
-  if (Long.compareUnsigned(message.getEventTimestamp(), state.getTimestamp()) > 0) {
-      state.setTimestamp(message.getEventTimestamp());
-  }
+  state.advanceTimestamp(message.getEventTimestamp());
   ```
 
 - Kotlin
 
   ```kotlin
   val state = ctx.getState(StateDescriptors.external("/user-state"), message)
-  if (message.eventTimestamp.toULong() > state.getTimestamp().toULong()) {
-      state.setTimestamp(message.eventTimestamp)
-  }
+  state.advanceTimestamp(message.eventTimestamp)
   ```
 
 {% endlist %}

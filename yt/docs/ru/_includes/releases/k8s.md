@@ -8,6 +8,62 @@
 
 **Релизы:**
 
+{% cut "**v0.37.0**" %}
+
+**Дата релиза:** 2026-12-18
+
+
+**Страница релиза:** [v0.37.0](https://github.com/ytsaurus/ytsaurus-k8s-operator/releases/tag/v0.37.0)
+
+
+**Helm-чарт:** [0.37.0](https://github.com/orgs/ytsaurus/packages/container/ytop-chart/1797357897?tag=0.37.0)
+
+
+#### Что изменилось
+* Заданы master max_changelog/snapshot_size_to_keep, автор @koct9i, https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/878
+* Добавлена опция tablet-node для задания слотов таблет-селла, автор @koct9i, https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/875
+* Добавлен HTTPS-сертификат джоба, автор @koct9i, https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/886
+* Добавлена поддержка кластера без медиума по умолчанию от @koct9i в https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/887
+* Пакет сертификатов CA шины всегда передаётся прокси джоба, если он задан, автор @koct9i, https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/889
+* Добавлены опции для пропускной способности сети джоба и диапазона портов, автор @koct9i, https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/893
+* Добавлены опции для плагинов NRI в CRI-окружении джоба, автор @koct9i, https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/895
+* Автоматизирована настройка cgroup для сайдкара CRI-сервиса, автор @koct9i, https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/908
+* Добавлена опция useDateTimeSuffix для логирования, автор @koct9i, https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/888
+* Добавлена валидация конфигурации логирования, автор @koct9i, https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/905
+* Добавлена обработка нижнего порога для мест хранения логов, автор @koct9i, https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/916
+* Добавлен обход ошибки в статическом менеджере CPU kubelet, автор @koct9i, https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/917
+* Отключено выведение таблет-селлов из эксплуатации при их удалении, автор @koct9i, https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/873
+* API: добавлена опциональная возможность удаления таблет-селлов при обновлении Tablet Nodes, автор @koct9i, https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/920
+* Data Nodes: при поэтапном обновлении ожидать, пока каждый обновлённый узел повторно присоединится к кластеру, автор @qurname2, https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/933
+* Инициализирован //sys/client_config/default, автор @koct9i, https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/927
+* CRD SPYT актуализирован с учётом последних изменений в движке QT SPYT, автор @alextokarew, https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/921
+* CHYT, SPYT: разрешена инициализация релиза в состоянии UpdateBlocked, автор @temich-nosov, https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/935
+
+#### Второстепенные изменения
+* генерация спецификаций, автор @koct9i, https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/874
+* Не настраивать queue-agent во время технического обслуживания, автор @koct9i, https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/880
+* Обработана остановка на техническое обслуживание в клиентском компоненте YTsaurus от @koct9i в https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/881
+* Задан cluster_connection/secondary_masters при размещении мастер-селлов от @koct9i в https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/883
+* Настроено имя логгера для контроллеров от @koct9i в https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/879
+* Выполнен рефакторинг переопределений конфигурации — добавлен YAML от @koct9i в https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/867
+* Добавлены переопределения конфигурации верхнего и нижнего колонтитулов от @koct9i в https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/891
+* Обновлён README.md от @koct9i в https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/896
+* Задан "proxy_address" в конфигурации бэкенда YT для DQ от @koct9i в https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/894
+* Добавлен Guide: @koct9i в https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/897
+* Исправлена конфигурация YQL DQ для HTTPS от @koct9i в https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/902
+* Исправление e2e-тестов от @koct9i в https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/910
+* Попытка исправить некоторые e2e-тесты от @qurname2 в https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/924
+* api: обновлены комментарии для YQL-агента и параметров DQ от @koct9i в https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/926
+
+#### Новые участники
+* @alextokarew впервые внёс вклад в https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/921
+* @temich-nosov внёс свой первый вклад в https://github.com/ytsaurus/ytsaurus-k8s-operator/pull/935
+
+**Полный список изменений**: https://github.com/ytsaurus/ytsaurus-k8s-operator/compare/v0.36.0...v0.37.0
+
+{% endcut %}
+
+
 {% cut "**v0.36.0**" %}
 
 **Дата релиза:** 2026-08-20

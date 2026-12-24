@@ -55,8 +55,11 @@ void TTableSourceParameters::Register(TRegistrar registrar)
     registrar.Parameter("system_timestamp_locator", &TThis::SystemTimestampLocator)
         .DefaultNew();
 
-    registrar.Parameter("use_planned_timestamps", &TThis::UsePlannedTimestamps)
-        .Default(false);
+    registrar.Parameter("planned_timestamp_override", &TThis::PlannedTimestampOverride)
+        .Default(EPlannedTimestampOverride::Disabled);
+
+    registrar.Parameter("table_meta_column", &TThis::TableMetaColumn)
+        .Default();
 
     registrar.Parameter("ignore_symlinks", &TThis::IgnoreSymlinks)
         .Default(false);
@@ -76,6 +79,12 @@ void TTableSourceParameters::Register(TRegistrar registrar)
     });
 
     registrar.Postprocessor([] (TThis* spec) {
+        if (spec->TableMetaColumn) {
+            THROW_ERROR_EXCEPTION_IF(spec->TableMetaColumn->empty(), "Table metadata column name must not be empty");
+            THROW_ERROR_EXCEPTION_IF(spec->TableMetaColumn == spec->WriteTimeColumn,
+                "Table metadata and write time columns must have different names");
+        }
+
         if (spec->Tables.has_value()) {
             THROW_ERROR_EXCEPTION_IF(spec->TablesPath.has_value(), "`TablesPath` cannot be set with `Tables`");
             for (const auto& table : *spec->Tables) {
@@ -115,12 +124,8 @@ void TTableSourceParameters::Register(TRegistrar registrar)
 
 void TDynamicTableSourceParameters::Register(TRegistrar registrar)
 {
-    registrar.Parameter("catchup_lag_threshold", &TThis::CatchupLagThreshold)
-        .Default(TDuration::Seconds(10))
-        .GreaterThanOrEqual(TDuration::Zero());
-
     registrar.Parameter("catchup_speedup_multiplier", &TThis::CatchupSpeedupMultiplier)
-        .Default(1.2)
+        .Default(1.5)
         .GreaterThanOrEqual(1.0);
 
     registrar.Parameter("desired_table_process_time", &TThis::DesiredTableProcessTime)
@@ -159,6 +164,13 @@ void TDynamicTableSourceParameters::Register(TRegistrar registrar)
 
     registrar.Parameter("read_timeout", &TThis::ReadTimeout)
         .Default(TDuration::Minutes(5));
+
+    // COMPAT(mikari): accept old dynamic specs during strict validation.
+    registrar.Postprocessor([] (TThis* spec) {
+        if (auto unrecognized = spec->GetLocalUnrecognized()) {
+            unrecognized->RemoveChild("catchup_lag_threshold");
+        }
+    });
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -177,8 +189,6 @@ void TDynamicTableSourcePartitionSpec::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("planned_read_duration", &TThis::PlannedReadDuration)
         .Default();
-    registrar.Parameter("use_planned_timestamps", &TThis::UsePlannedTimestamps)
-        .Default(false);
 
     registrar.Parameter("rows_per_second", &TThis::RowsPerSecond)
         .Default(1.0);

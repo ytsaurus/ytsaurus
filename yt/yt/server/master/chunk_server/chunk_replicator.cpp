@@ -1377,7 +1377,7 @@ void TChunkReplicator::ScheduleReplicationJobs(IJobSchedulingContext* context)
                     medium->AsDomestic(),
                     nodeId,
                     replicas);
-                YT_VERBOSE_LOG_CHUNK_EVENT(chunk.Get(), "Misschedule reason when scheduling a job")
+                YT_TLOG_DEBUG("Job was misscheduled")
                     .With("ChunkId", chunkIdWithIndex)
                     .With("Reason", misscheduleReason);
                 if (misscheduleReason == EMisscheduleReason::None) {

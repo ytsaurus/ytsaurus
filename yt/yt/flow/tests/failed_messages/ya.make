@@ -21,6 +21,10 @@ REQUIREMENTS(
 
 TAG(ya:huge_logs)
 
+# Run each of the three long test_capture variants in a separate chunk.
+FORK_SUBTESTS(MODULO)
+SPLIT_FACTOR(3)
+
 SIZE(MEDIUM)
 
 END()

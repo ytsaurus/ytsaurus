@@ -9,6 +9,8 @@
 namespace NYT::NFlow {
 namespace {
 
+using NYT::ToProto;
+
 TEST(TProcessingMeterTest, SourceContributionsAreSummedWithoutExtrapolation)
 {
     const TComputationId computationId("source");
@@ -29,13 +31,13 @@ TEST(TProcessingMeterTest, SourceContributionsAreSummedWithoutExtrapolation)
         partition->CurrentJobId = TJobId(TGuid::Create());
         flowView->State->ExecutionSpec->Layout->Partitions.emplace(partition->PartitionId, partition);
         auto job = New<TJobStatus>();
-        job->JobId = *partition->CurrentJobId;
-        job->InitedTime = TInstant::Seconds(1);
-        job->UpdateTime = TInstant::Seconds(100);
-        job->ProcessingObservation = New<TProcessingObservation>();
-        job->ProcessingObservation->Sequence = 1;
-        job->ProcessingObservation->CapturedAt = TInstant::Seconds(100);
-        job->FromPartitionTraverseData = New<TFromPartitionTraverseData>();
+        ToProto(job->mutable_job_id(), *partition->CurrentJobId);
+        job->set_inited_time(TInstant::Seconds(1).MicroSeconds());
+        job->set_update_time(TInstant::Seconds(100).MicroSeconds());
+        job->mutable_processing_observation();
+        job->mutable_processing_observation()->set_sequence(1);
+        job->mutable_processing_observation()->set_captured_at(TInstant::Seconds(100).MicroSeconds());
+        auto node = New<TNodeTraverseData>();
         for (const auto& streamId : {first, second}) {
             auto stream = New<TStreamTraverseData>();
             stream->InflightMetrics = New<TInflightMetrics>();
@@ -44,8 +46,9 @@ TEST(TProcessingMeterTest, SourceContributionsAreSummedWithoutExtrapolation)
             stream->InflightMetrics->OfferedCountPerSec = active ? 10 : 0;
             stream->InflightMetrics->ReadRateLimit = active ? 12 : 0;
             stream->InflightMetrics->ProcessedCountPerSec = active ? 9 : 0;
-            job->FromPartitionTraverseData->Node->Streams[streamId] = stream;
+            node->Streams[streamId] = stream;
         }
+        ToProto(job->mutable_traverse(), *node);
         auto status = New<TPartitionJobStatus>();
         status->CurrentJobId = partition->CurrentJobId;
         status->CurrentJobStatus = job;
@@ -79,32 +82,32 @@ TEST(TProcessingMeterTest, SourceContributionsAreSummedWithoutExtrapolation)
     EXPECT_EQ(GetOrCrash(sample.Streams, second).ReadRateLimit, 24);
     EXPECT_EQ(GetOrCrash(sample.Streams, second).Processed, 18);
 
-    jobs[1]->FromPartitionTraverseData->Node->Streams[second]->InflightMetrics->ReadRateLimit.reset();
-    jobs[1]->FromPartitionTraverseData->Node->Streams[second]->InflightMetrics->OfferedCountPerSec.reset();
+    auto* metrics = GetOrCreateJobStream(jobs[1]->mutable_traverse()->mutable_streams(), second.Underlying()).mutable_inflight_metrics();
+    metrics->clear_read_rate_limit();
+    metrics->clear_offered_count_per_sec();
     sample = collect();
-    EXPECT_FALSE(GetOrCrash(sample.Streams, second).Offered);
+    EXPECT_EQ(GetOrCrash(sample.Streams, second).Offered, 10);
     EXPECT_EQ(GetOrCrash(sample.Streams, second).Ready, 40);
     EXPECT_EQ(GetOrCrash(sample.Streams, first).Offered, 10);
 
     flowView->State->ExecutionSpec->PipelineSpec->GetValue()->ExperimentalProgressMode = EProgressMode::InflightWindows;
     for (const auto& job : jobs) {
-        for (const auto& [streamId, stream] : job->FromPartitionTraverseData->Node->Streams) {
-            auto report = New<TStreamProgressReport>();
-            report->InflightMetrics = stream->InflightMetrics;
-            job->StreamReports.emplace(streamId, std::move(report));
-        }
-        job->FromPartitionTraverseData.Reset();
+        job->mutable_stream_reports()->Swap(job->mutable_traverse()->mutable_streams());
+        job->clear_traverse();
     }
     sample = collect();
     EXPECT_TRUE(sample.AllJobsHealthy);
     EXPECT_EQ(GetOrCrash(sample.Streams, first).ReadRateLimit, 12);
     EXPECT_EQ(GetOrCrash(sample.Streams, first).Processed, 9);
     EXPECT_FALSE(GetOrCrash(sample.Streams, second).ReadRateLimit);
-    EXPECT_FALSE(GetOrCrash(sample.Streams, second).Offered);
+    EXPECT_EQ(GetOrCrash(sample.Streams, second).Offered, 10);
     EXPECT_EQ(GetOrCrash(sample.Streams, second).Ready, 40);
     EXPECT_EQ(GetOrCrash(sample.Streams, first).Offered, 10);
 
-    jobs[0]->StreamReports.erase(first);
+    auto* streams = jobs[0]->mutable_stream_reports();
+    ASSERT_EQ(streams->ids(0), first.Underlying());
+    streams->mutable_ids()->DeleteSubrange(0, 1);
+    streams->mutable_values()->DeleteSubrange(0, 1);
     sample = collect();
     EXPECT_FALSE(GetOrCrash(sample.Streams, first).ReadRateLimit);
 

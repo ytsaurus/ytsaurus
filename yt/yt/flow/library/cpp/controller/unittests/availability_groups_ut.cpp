@@ -50,7 +50,7 @@ TEST(TAvailabilityGroupHelpersTest, DuplicateOriginsAreNotAmbiguous)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-std::vector<TNodeTraverseDataPtr> ApplyAvailabilityGroupsEventWatermarkComputeRule(
+std::vector<TTraverseSnapshot> ApplyAvailabilityGroupsEventWatermarkComputeRule(
     const TNodesByAvailabilityGroup& groups,
     const TStreamId& source,
     const TComputationSpecPtr& spec,
@@ -98,7 +98,7 @@ TEST(TApplyAvailabilityGroupsEventWatermarkComputeRuleTest, Simple)
     const auto now = TSystemTimestamp(TInstant::ParseIso8601("2024-01-01T15:00:00Z").Seconds());
     const auto outdatedTimestamp = TSystemTimestamp(now.Underlying() - 15);
     const auto hiddenWatermark = TSystemTimestamp(now.Underlying() - 1);
-    const TNodeTraverseDataPtr defaultNode = ConvertTo<TNodeTraverseDataPtr>(TYsonString(TStringBuf(R"""(
+    const TNodeTraverseDataPtr available = ConvertTo<TNodeTraverseDataPtr>(TYsonString(TStringBuf(R"""(
         {
             "streams" = {
                 "bigb__profile-hit-log" = {
@@ -119,13 +119,39 @@ TEST(TApplyAvailabilityGroupsEventWatermarkComputeRuleTest, Simple)
             };
         }
     )""")));
-    defaultNode->ReportTime = now;
-    defaultNode->Streams["bigb__profile-hit-log"]->InflightMetrics->UnavailableTimestamp = std::nullopt;
-    defaultNode->Streams["bigb_profile_hit"]->EventWatermark = now;
+    available->ReportTime = now;
+    available->Streams["bigb__profile-hit-log"]->InflightMetrics->UnavailableTimestamp = std::nullopt;
+    available->Streams["bigb_profile_hit"]->EventWatermark = now;
 
-    const auto unavailableNode = CloneYsonStruct(defaultNode);
-    unavailableNode->Streams["bigb__profile-hit-log"]->InflightMetrics->UnavailableTimestamp = now;
-    unavailableNode->Streams["bigb_profile_hit"]->EventWatermark = outdatedTimestamp;
+    const auto unavailable = CloneYsonStruct(available);
+    unavailable->Streams["bigb__profile-hit-log"]->InflightMetrics->UnavailableTimestamp = now;
+    unavailable->Streams["bigb_profile_hit"]->EventWatermark = outdatedTimestamp;
+
+    const auto defaultNode = TTraverseSnapshot::FromNode(*available);
+    const auto unavailableNode = TTraverseSnapshot::FromNode(*unavailable);
+
+    {
+        const auto silent = CloneYsonStruct(available);
+        silent->Streams["bigb_profile_hit"]->EventWatermark = outdatedTimestamp;
+        const auto stale = CloneYsonStruct(unavailable);
+        stale->Streams[sourceStreamId]->InflightMetrics->UnavailableTimestamp = outdatedTimestamp;
+        const auto silentNode = TTraverseSnapshot::FromNode(*silent);
+        const auto staleNode = TTraverseSnapshot::FromNode(*stale);
+        TSourceWatermarkPolicyResult policy;
+        auto nodes = ApplyEventWatermarkComputeRule(
+            {{sourceStreamId, {{"sas", {defaultNode}}, {"vla", {silentNode, staleNode}}}}},
+            spec,
+            &policy,
+            {{sourceStreamId, {{"vla", now}}}});
+        EXPECT_EQ(GetOrCrash(policy.SuppressedGroups, sourceStreamId), THashSet<std::string>{"vla"});
+        ASSERT_EQ(nodes.size(), 3u);
+
+        for (const auto& node : nodes) {
+            EXPECT_EQ(TSystemTimestamp(node.GetStream("bigb_profile_hit").event_watermark()), node == defaultNode ? now : hiddenWatermark);
+        }
+
+        EXPECT_FALSE(silentNode.GetStream(sourceStreamId).inflight_metrics().has_unavailable_timestamp());
+    }
 
     // One availability group, partially unavailable. Do nothing.
     {
@@ -163,7 +189,7 @@ TEST(TApplyAvailabilityGroupsEventWatermarkComputeRuleTest, Simple)
             &suppressedGroups);
         ASSERT_EQ(availablePartitionNodes.size(), 2u);
         for (const auto& node : availablePartitionNodes) {
-            ASSERT_EQ(node->Streams["bigb_profile_hit"]->EventWatermark, hiddenWatermark);
+            ASSERT_EQ(TSystemTimestamp(node.GetStream("bigb_profile_hit").event_watermark()), hiddenWatermark);
         }
         // The group was skipped, so its errors are redundant and may be silenced.
         ASSERT_EQ(suppressedGroups, THashSet<std::string>{"default"});
@@ -217,7 +243,7 @@ TEST(TApplyAvailabilityGroupsEventWatermarkComputeRuleTest, Simple)
         ASSERT_EQ(availablePartitionNodes.size(), 4u);
         for (const auto& node : availablePartitionNodes) {
             if (node != defaultNode) {
-                ASSERT_EQ(node->Streams["bigb_profile_hit"]->EventWatermark, hiddenWatermark);
+                ASSERT_EQ(TSystemTimestamp(node.GetStream("bigb_profile_hit").event_watermark()), hiddenWatermark);
             }
         }
     }
@@ -274,7 +300,7 @@ TEST(TApplyAvailabilityGroupsEventWatermarkComputeRuleTest, Simple)
         ASSERT_EQ(availablePartitionNodes.size(), 6u);
         for (const auto& node : availablePartitionNodes) {
             if (node != defaultNode) {
-                ASSERT_EQ(node->Streams["bigb_profile_hit"]->EventWatermark, now);
+                ASSERT_EQ(TSystemTimestamp(node.GetStream("bigb_profile_hit").event_watermark()), now);
             }
         }
     }
@@ -334,7 +360,7 @@ TEST(TApplyAvailabilityGroupsEventWatermarkComputeRuleTest, MultipleSources)
         outputStream->EventWatermark = unavailable ? outdatedTimestamp : now;
         outputStream->InflightMetrics = New<TInflightMetrics>();
         node->Streams["output"] = std::move(outputStream);
-        return node;
+        return TTraverseSnapshot::FromNode(*node);
     };
 
     const auto firstDown = makeNode("first", true);
@@ -366,7 +392,7 @@ TEST(TApplyAvailabilityGroupsEventWatermarkComputeRuleTest, MultipleSources)
     ASSERT_EQ(GetOrCrash(policy.SuppressedGroups, "second"), THashSet<std::string>{"down"});
     ASSERT_EQ(preparedNodes.size(), 4u);
     for (const auto& node : preparedNodes) {
-        EXPECT_EQ(node->Streams["output"]->EventWatermark, now);
+        EXPECT_EQ(TSystemTimestamp(node.GetStream("output").event_watermark()), now);
     }
 }
 

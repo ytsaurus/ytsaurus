@@ -683,13 +683,6 @@ extend google.protobuf.FileOptions
     // If true, treats default value and field absence as equal.
     optional bool compare_absent_value_as_default = 30056;
 
-    // Adds the |tags| field to TAccessControlEntry. Edition flag: defaults on at edition 7+; an
-    // installation below edition 7 (or pinning it |= false|) keeps the field dropped.
-    optional bool enable_acl_entry_tags = 30066 [(edition_flag) = {
-        at_edition: 7
-        description: "Add the tags field to access control entries."
-    }];
-
     // Enables the |multi_consumer| system table and native multi-consumer support.
     // When enabled, ORM generates the |multi_consumer| table and allows
     // registering/advancing/reading queue progress via a single shared consumer table.
@@ -868,6 +861,15 @@ message TReferenceOption
         DP_ALLOW = 3;
     }
 
+    // Mirrors NObjects::EValidationMode. Parent key hints remain active in all modes.
+    // Validate new links and recheck existing links when a parent key component changes.
+    enum EValidationMode
+    {
+        VM_NONE = 0;
+        VM_REPORT = 1;
+        VM_THROW = 2;
+    }
+
     enum EReferenceMode
     {
         RM_DISABLED = 0;
@@ -893,6 +895,11 @@ message TReferenceOption
     // Paths within this object that comprise the key of the reference. All asterisks are required.
     // Codegen will figure out key storage or fail. Cannot be used with the |key_storage| options.
     repeated string key_paths = 10;
+
+    // Optional scalar paths on the owner, in foreign parent key order. Already available
+    // values are used as lookup hints for every referenced object.
+    repeated string parent_key_paths = 20;
+    optional EValidationMode parent_key_validation_mode = 21;
 
     oneof key_storage
     {
@@ -948,6 +955,11 @@ message TReferencesOption
         // Proto or columnar inline storage is automatically deduced.
         // Effectively, part of the |key_storage| oneof.
         repeated string key_paths = 11;
+
+        // Optional scalar paths on the owner, in foreign parent key order. Already available
+        // values are used as lookup hints for every referenced object.
+        repeated string parent_key_paths = 27;
+        optional TReferenceOption.EValidationMode parent_key_validation_mode = 28;
 
         oneof key_storage
         {

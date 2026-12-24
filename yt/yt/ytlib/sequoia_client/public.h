@@ -95,6 +95,7 @@ struct TChunkRefreshQueue;
 
 DECLARE_REFCOUNTED_STRUCT(ISequoiaConnection)
 DECLARE_REFCOUNTED_STRUCT(ISequoiaClient)
+DECLARE_REFCOUNTED_STRUCT(ISequoiaClientCache)
 DECLARE_REFCOUNTED_STRUCT(ISequoiaTransaction)
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -7,6 +7,7 @@ ALLOCATOR(TCMALLOC)
 SRCS(
     helpers_ut.cpp
     http_proxy_ut.cpp
+    persistent_state_ut.cpp
 )
 
 ADDINCL(

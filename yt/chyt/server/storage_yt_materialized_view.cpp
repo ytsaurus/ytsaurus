@@ -14,6 +14,10 @@
 
 #include <yt/yt/client/cypress_client/public.h>
 
+#include <yt/yt/client/object_client/helpers.h>
+
+#include <yt/yt/client/transaction_client/public.h>
+
 #include <yt/yt/core/concurrency/scheduler.h>
 
 #include <yt/yt/core/ypath/public.h>
@@ -441,12 +445,12 @@ TMaterializedViewConfiguration BuildMaterializedViewConfiguration(
         materializedView->ResolveTargetDistributor(context),
         "target");
     auto targetPath = targetTable->GetPath();
-    if (targetTable->Dynamic) {
-        THROW_ERROR_EXCEPTION("Materialized view target table must be static")
-            .With("target_path", targetPath);
-    }
-
     if (clonedCreate.refresh_strategy) {
+        THROW_ERROR_EXCEPTION_IF(targetTable->Dynamic,
+            "Materialized view target table %v must be static",
+            targetPath)
+            .With("target_path", targetPath);
+
         std::optional<TInstant> nextRefreshTime;
         std::optional<TInstant> lastCompletedTimeslot;
         if (clonedCreate.is_create_empty) {
@@ -467,6 +471,15 @@ TMaterializedViewConfiguration BuildMaterializedViewConfiguration(
     }
 
     auto source = GetMaterializedViewSource(clonedCreate, context);
+    if (targetTable->Dynamic) {
+        auto atomicity = ConvertTo<NTransactionClient::EAtomicity>(WaitFor(queryContext->Client()->GetNode(
+            FromObjectId(targetTable->ObjectId) + "/@atomicity"))
+            .ValueOrThrow());
+        THROW_ERROR_EXCEPTION_IF(atomicity != NTransactionClient::EAtomicity::Full,
+            "Materialized view target table %v requires full atomicity",
+            targetPath);
+    }
+
     if (!source.TableId) {
         return {
             .CreateStatement = DB::getObjectDefinitionFromCreateQuery(cloned),
@@ -475,6 +488,7 @@ TMaterializedViewConfiguration BuildMaterializedViewConfiguration(
             .SourcePath = source.TableRangePath,
             .TargetPath = targetPath,
             .SourceObjectId = GetTableRangeObjectId(queryContext, source.TableRangePath),
+            .TargetDynamic = targetTable->Dynamic,
             .Populate = populate,
         };
     }
@@ -499,6 +513,7 @@ TMaterializedViewConfiguration BuildMaterializedViewConfiguration(
             .SourceType = EMaterializedViewSourceType::BrokerTopic,
             .TargetPath = targetPath,
             .SourceObjectId = brokerTable->ObjectId,
+            .TargetDynamic = targetTable->Dynamic,
             .Populate = populate,
             .BrokerSnapshot = std::move(snapshot),
             .BrokerSourceIdentity = std::move(brokerTable->SourceIdentity),
@@ -509,6 +524,9 @@ TMaterializedViewConfiguration BuildMaterializedViewConfiguration(
         std::dynamic_pointer_cast<IStorageDistributor>(sourceStorage),
         "source");
     auto sourcePath = sourceTable->GetPath();
+    THROW_ERROR_EXCEPTION_IF(sourceTable->ObjectId == targetTable->ObjectId,
+        "Materialized view target table %v cannot also be its source",
+        targetPath);
     if (sourceTable->Dynamic) {
         if (sourceTable->Schema->IsSorted()) {
             THROW_ERROR_EXCEPTION("Materialized view dynamic source must be an ordered table")
@@ -529,6 +547,7 @@ TMaterializedViewConfiguration BuildMaterializedViewConfiguration(
         .SourcePath = sourcePath,
         .TargetPath = targetPath,
         .SourceObjectId = sourceTable->ObjectId,
+        .TargetDynamic = targetTable->Dynamic,
         .Populate = populate,
     };
 }

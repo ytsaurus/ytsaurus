@@ -111,6 +111,9 @@ struct TJournalBlockFlusherConfig
     //! count is kept around this level.
     double DirtyFractionThreshold;
 
+    //! Payload budget for outstanding drains. Completed writes count until earlier drains retire.
+    i64 MaxInFlightBytes;
+
     REGISTER_YSON_STRUCT(TJournalBlockFlusherConfig);
 
     static void Register(TRegistrar registrar);

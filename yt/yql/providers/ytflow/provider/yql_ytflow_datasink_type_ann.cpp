@@ -24,10 +24,6 @@ namespace NYql {
 
 using namespace NNodes;
 
-const THashSet<TStringBuf> SPECIAL_GROUPBY_COLUMNS {
-    YTFLOW_INPUT_MESSAGE_ID_FIELD
-};
-
 
 class TYtflowDataSinkTypeAnnotationTransformer: public TVisitorTransformerBase {
 public:
@@ -285,13 +281,21 @@ private:
             TYtflowTransformMap::Match(input.Get()) || TYtflowSwiftMap::Match(input.Get());
 
         THashSet<TStringBuf> supportedSettings = {
-            INJECT_INPUT_MESSAGE_ID_SETTING,
             HAS_PERSISTENT_SINK_SETTING,
             // For testing purposes only
             SYNTHETIC_SETTING,
         };
+
         if (supportsExtendSetting) {
             supportedSettings.insert(EXTEND_SETTING);
+        }
+
+        if (supportsExtendSetting || TYtflowExtend::Match(input.Get())) {
+            supportedSettings.insert(SHUFFLE_BY_MESSAGE_ID_SETTING);
+        }
+
+        if (TYtflowTransformMap::Match(input.Get())) {
+            supportedSettings.insert(ALLOW_SOURCE_MAP_FUSE_SETTING);
         }
 
         if (!EnsureValidSettings(
@@ -488,8 +492,12 @@ private:
             return TStatus::Error;
         }
 
+        auto hasShuffleByMessageId = HasSetting(
+            *input->Child(TYtflowMapBase::idx_Settings),
+            SHUFFLE_BY_MESSAGE_ID_SETTING);
+
         auto groupByColumns = ParseTupleOfAtoms(*groupByColumnsNode);
-        if (groupByColumns.empty()) {
+        if (groupByColumns.empty() && !hasShuffleByMessageId) {
             ctx.AddError(TIssue(
                 ctx.GetPosition(input->Pos()),
                 TStringBuilder()
@@ -509,9 +517,7 @@ private:
 
         TVector<TString> unknownGroupByColumns;
         for (const auto& column : groupByColumns) {
-            if (!sourceItemType->FindItem(column) &&
-                !SPECIAL_GROUPBY_COLUMNS.contains(column)
-            ) {
+            if (!sourceItemType->FindItem(column)) {
                 unknownGroupByColumns.push_back(column);
             }
         }
@@ -687,15 +693,6 @@ private:
         }
 
         auto keys = ParseTupleOfAtoms(*keysNode);
-
-        if (keys.empty()) {
-            ctx.AddError(TIssue(
-                ctx.GetPosition(input->Pos()),
-                TStringBuilder()
-                    << "Whole stream hopping aggregate is not supported yet"));
-
-            return TStatus::Error;
-        }
 
         TVector<TString> unknownKeys;
         for (const auto& key : keys) {
@@ -946,7 +943,7 @@ private:
         auto* postprocessedFramesItemType = postprocessedFramesType
             ->Cast<TStreamExprType>()->GetItemType();
 
-        if (!EnsureStructType(input->Pos(), *postprocessedFramesItemType, ctx)) {
+        if (!EnsureYtflowOutputItemType(input->Pos(), *postprocessedFramesItemType, ctx)) {
             return TStatus::Error;
         }
 

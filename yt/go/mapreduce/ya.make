@@ -70,5 +70,8 @@ RECURSE(
 )
 
 IF (NOT OPENSOURCE)
-    RECURSE(integration)
+    RECURSE(
+        integration
+        integration_multicluster
+    )
 ENDIF()

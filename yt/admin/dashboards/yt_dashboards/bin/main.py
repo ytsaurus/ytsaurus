@@ -417,6 +417,15 @@ dashboards = {
             "args": ["grafana"],
         },
     },
+    "flow-frontier-deduplication": {
+        "func": flow.build_flow_frontier_deduplication,
+        "monitoring": {
+            "args": ["monitoring"],
+        },
+        "grafana": {
+            "args": ["grafana"],
+        },
+    },
     "queue-metrics": {
         "func": queue_and_consumer_metrics.build_queue_metrics,
         "monitoring": {

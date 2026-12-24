@@ -92,6 +92,7 @@ public:
     static constexpr bool RequiresProcessingFunction = true;
     static constexpr bool InvokesProcessFunctionSync = true;
     static constexpr auto InputAcknowledgementPolicy = EInputAcknowledgementPolicy::AfterDependentOutputs;
+    static constexpr bool EmitsOriginOrderedOutput = true;
 
     void DoSync(IRetryableTransactionPtr transaction) override;
 

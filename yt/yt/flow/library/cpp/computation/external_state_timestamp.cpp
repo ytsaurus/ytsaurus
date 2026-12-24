@@ -103,6 +103,11 @@ void SetProtoStateTimestamp(
 {
     using TField = google::protobuf::FieldDescriptor;
     const auto* reflection = message->GetReflection();
+    if (timestamp == ZeroSystemTimestamp) {
+        reflection->ClearField(message, field);
+        return;
+    }
+
     switch (field->cpp_type()) {
         case TField::CPPTYPE_INT32:
             return reflection->SetInt32(message, field, EncodeTimestamp<i32>(timestamp, format));

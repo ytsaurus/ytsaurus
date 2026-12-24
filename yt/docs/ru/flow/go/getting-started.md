@@ -36,7 +36,7 @@ if err := pipeline.Run(); err != nil {
 
 `Pipeline` собирается из одной горутины и после этого передаётся в `Run`. Набор компьютейшенов фиксируется на старте сервера: воркер запрашивает его один раз, поэтому компьютейшен, добавленный после старта, воркеру уже не виден.
 
-Типизированные YSON-стримы регистрируются через `pipeline.AddStreams(flow.NewYSONStream[T](id))`. Структура `T` встраивает `flow.YSONMessage`, а колонки схемы выводятся из её `yson`-тегов. При запуске с хоста `Run` добавляет эти схемы в `spec.streams`; вручную дублировать их в `pipeline.yson` не нужно. Подробнее — в разделе [Типизированные YSON-сообщения](computation.md#typed-yson-messages).
+Типизированные YSON-стримы регистрируются через `pipeline.AddStreams(flow.NewYSONStream[T](id))`. Структура `T` встраивает `flow.YSONMessage`, а колонки схемы выводятся из её `yson`-тегов. При запуске с хоста `Run` добавляет эти схемы в `spec.streams`; вручную дублировать их в `pipeline.yson` не нужно. Все выведенные колонки — optional; про обязательные колонки и подробности — в разделе [Типизированные YSON-сообщения](computation.md#typed-yson-messages).
 
 ## Computation и SourceComputation {#computation-and-source}
 

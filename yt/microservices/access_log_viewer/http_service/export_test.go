@@ -16,15 +16,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"go.ytsaurus.tech/library/go/core/log"
 	"go.ytsaurus.tech/library/go/core/log/zap"
+	"go.ytsaurus.tech/library/go/ptr"
 	"go.ytsaurus.tech/yt/go/guid"
+	"go.ytsaurus.tech/yt/go/mapreduce"
 	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yson"
 	"go.ytsaurus.tech/yt/go/yt"
 	"go.ytsaurus.tech/yt/go/yterrors"
+	bac_lib "go.ytsaurus.tech/yt/microservices/bulk_acl_checker/lib_go"
 	"go.ytsaurus.tech/yt/microservices/lib/go/ytmsvc"
 )
 
@@ -283,6 +287,121 @@ func TestExportMapperGobPreservesMetadataFilter(t *testing.T) {
 	}
 }
 
+// An explicit access without read must survive the job state: a lost one would inherit the access of an ancestor.
+func TestExportMapperGobPreservesACLTree(t *testing.T) {
+	tree := &bac_lib.ACLTree{
+		Access: &bac_lib.NodeAccess{Object: true, ImmediateDescendants: true, OtherDescendants: true},
+		Children: map[string]*bac_lib.ACLTree{
+			"secret": {Access: &bac_lib.NodeAccess{Object: false, ImmediateDescendants: false, OtherDescendants: false}},
+		},
+	}
+	var encoded bytes.Buffer
+	require.NoError(t, gob.NewEncoder(&encoded).Encode(&AccessLogExportMapper{FullExport: false, ACLTree: tree}))
+	var mapper AccessLogExportMapper
+	require.NoError(t, gob.NewDecoder(&encoded).Decode(&mapper))
+	require.Equal(t, tree, mapper.ACLTree)
+	require.False(t, mapper.ACLTree.EffectiveAccess([]string{"secret"}).Object)
+}
+
+func TestCypressNodeComponents(t *testing.T) {
+	for _, testCase := range []struct {
+		path       string
+		components []string
+		ok         bool
+	}{
+		{path: "/", components: nil, ok: true},
+		{path: "/@acl/0", components: nil, ok: true},
+		{path: "//a/b", components: []string{"a", "b"}, ok: true},
+		{path: "//a/b/@acl/0", components: []string{"a", "b"}, ok: true},
+		{path: "//a/b&", components: []string{"a", "b"}, ok: true},
+		{path: "//a/b&/@target_path", components: []string{"a", "b"}, ok: true},
+		{path: "//a/b&&/@target_path", components: []string{"a", "b"}, ok: true},
+		{path: `//a/b\&&`, components: []string{"a", `b\&`}, ok: true},
+		{path: `//a/b\\&`, components: []string{"a", `b\\`}, ok: true},
+		{path: `//a/b\&`, components: []string{"a", `b\&`}, ok: true},
+		{path: `//a/b*c`, components: []string{"a", `b\*c`}, ok: true},
+		{path: `//a/\@acl`, components: []string{"a", `\@acl`}, ok: true},
+		{path: `//a/b\/c`, components: []string{"a", `b\/c`}, ok: true},
+		{path: `//a/b\x2fc`, components: []string{"a", `b\/c`}, ok: true},
+		{path: "#1-2-3-4", components: nil, ok: false},
+		{path: "#1-2-3-4/@path", components: nil, ok: false},
+		{path: "", components: nil, ok: false},
+		{path: "home", components: nil, ok: false},
+		{path: "//", components: nil, ok: false},
+		{path: "//a//b", components: nil, ok: false},
+		{path: `//a/b\`, components: nil, ok: false},
+	} {
+		components, ok := cypressNodeComponents(testCase.path)
+		require.Equal(t, testCase.ok, ok, "path: %q", testCase.path)
+		require.Equal(t, testCase.components, components, "path: %q", testCase.path)
+	}
+}
+
+type exportTestReader struct {
+	mapreduce.Reader
+	rows  []AccessLogExportRow
+	index int
+}
+
+func (r *exportTestReader) Next() bool {
+	r.index++
+	return r.index <= len(r.rows)
+}
+
+func (r *exportTestReader) Scan(value any) error {
+	*value.(*AccessLogExportRow) = r.rows[r.index-1]
+	return nil
+}
+
+func (r *exportTestReader) TableIndex() int {
+	return 0
+}
+
+func (r *exportTestReader) RowIndex() int64 {
+	return int64(r.index - 1)
+}
+
+type exportTestWriter struct {
+	mapreduce.Writer
+	paths []string
+}
+
+func (w *exportTestWriter) Write(value any) error {
+	w.paths = append(w.paths, *value.(*AccessLogExportRow).Path)
+	return nil
+}
+
+func TestExportMapperRootRowsWithoutCypressNode(t *testing.T) {
+	paths := []string{"//a", "#1-2-3-4", "#1-2-3-4/@path"}
+	for _, testCase := range []struct {
+		name          string
+		fullExport    bool
+		expectedPaths []string
+	}{
+		{name: "strict export authorized by the ACL tree skips them", fullExport: false, expectedPaths: []string{"//a"}},
+		{name: "export authorized by export_access_log_full keeps them", fullExport: true, expectedPaths: paths},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			input := &exportTestReader{}
+			for _, path := range paths {
+				input.rows = append(input.rows, AccessLogExportRow{Path: ptr.String(path), Instant: ptr.String("2024-01-02 15:00:00")})
+			}
+			output := &exportTestWriter{}
+			// A strict export of a readable subtree passes no ACL tree to the mapper.
+			mapper := &AccessLogExportMapper{
+				Path:         "/",
+				Begin:        time.Date(2024, 1, 2, 15, 0, 0, 0, time.UTC).Unix(),
+				End:          time.Date(2024, 1, 2, 15, 0, 1, 0, time.UTC).Unix(),
+				LogsTimezone: "UTC",
+				FullExport:   testCase.fullExport,
+				ACLTree:      nil,
+			}
+			require.NoError(t, mapper.Do(nil, input, []mapreduce.Writer{output}))
+			require.Equal(t, testCase.expectedPaths, output.paths)
+		})
+	}
+}
+
 type exportTestClient struct {
 	yt.Client
 	getNode         func(context.Context, ypath.YPath, any, *yt.GetNodeOptions) error
@@ -502,7 +621,7 @@ func TestExportPoolRobotPermissionFailures(t *testing.T) {
 	}
 }
 
-func TestExportFullReadMissingUserReturnsCheckPermissionError(t *testing.T) {
+func TestFullExportMissingUserReturnsCheckPermissionError(t *testing.T) {
 	sourceCluster := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v4/check_permission" {
 			t.Errorf("unexpected source-cluster request: %s", r.URL.Path)
@@ -514,9 +633,101 @@ func TestExportFullReadMissingUserReturnsCheckPermissionError(t *testing.T) {
 	}))
 	defer sourceCluster.Close()
 	exporter := newTestExporter(t)
-	err := exporter.authorizeExport(context.Background(), "alice", "", &ExportParameters{Cluster: sourceCluster.URL, Path: "/"})
+	_, err := exporter.authorizeExport(context.Background(), "alice", "", &ExportParameters{Cluster: sourceCluster.URL, Path: "/"})
 	require.ErrorContains(t, err, "access log export authorization is unavailable")
 	require.True(t, yterrors.ContainsErrorCode(err, yterrors.CodeAuthenticationError), "error: %v", err)
+}
+
+func TestAuthorizeExportChoosesFullExportOrBulkACLChecker(t *testing.T) {
+	readableTree := &bac_lib.ACLTree{Children: map[string]*bac_lib.ACLTree{
+		"a": {Access: &bac_lib.NodeAccess{Object: true, ImmediateDescendants: true, OtherDescendants: true}},
+	}}
+	for _, testCase := range []struct {
+		name string
+		// fullExportError is the X-YT-Error of the check of export_access_log_full; when empty, the check returns
+		// fullExportAction.
+		fullExportError   string
+		fullExportAction  string
+		bulkACLChecker    bool
+		expectedBACCalled bool
+		expectedAccess    *exportAccess
+		expectedMessage   string
+	}{
+		{
+			name:              "allow on export_access_log_full skips Bulk ACL Checker",
+			fullExportAction:  "allow",
+			bulkACLChecker:    true,
+			expectedBACCalled: false,
+			expectedAccess:    &exportAccess{FullExport: true},
+		},
+		{
+			name:              "deny on export_access_log_full falls through to Bulk ACL Checker",
+			fullExportAction:  "deny",
+			bulkACLChecker:    true,
+			expectedBACCalled: true,
+			expectedAccess:    &exportAccess{ACLSnapshotID: "1-2", ACLTree: readableTree},
+		},
+		{
+			name:              "missing export_access_log_full falls through to Bulk ACL Checker",
+			fullExportError:   `{"code":500,"message":"Node has no child"}`,
+			bulkACLChecker:    true,
+			expectedBACCalled: true,
+			expectedAccess:    &exportAccess{ACLSnapshotID: "1-2", ACLTree: readableTree},
+		},
+		{
+			name:              "error of the export_access_log_full check is returned without Bulk ACL Checker",
+			fullExportError:   `{"code":1,"message":"Master is unavailable"}`,
+			bulkACLChecker:    true,
+			expectedBACCalled: false,
+			expectedMessage:   "Access log export authorization is unavailable",
+		},
+		{
+			name:              "deny on export_access_log_full without Bulk ACL Checker",
+			fullExportAction:  "deny",
+			bulkACLChecker:    false,
+			expectedBACCalled: false,
+			expectedMessage:   "Access log export requires the use permission on the export_access_log_full access control object; export by the ACL tree is not configured",
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			sourceCluster := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/v4/check_permission" {
+					t.Errorf("unexpected source-cluster request: %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if testCase.fullExportError != "" {
+					w.Header().Set("X-YT-Error", testCase.fullExportError)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				_, _ = fmt.Fprintf(w, `{"action"=%q}`, testCase.fullExportAction)
+			}))
+			defer sourceCluster.Close()
+			bacCalled := false
+			bulkACLChecker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				bacCalled = true
+				assert.NoError(t, json.NewEncoder(w).Encode(bac_lib.UserACLTreeResponse{Path: "//a", ACLSnapshotID: "1-2", ACLTree: readableTree}))
+			}))
+			defer bulkACLChecker.Close()
+			exporter := newTestExporter(t)
+			if testCase.bulkACLChecker {
+				exporter.bulkACLCheckerClient = newTestBulkACLCheckerClient(t, bulkACLChecker.URL)
+			}
+
+			access, err := exporter.authorizeExport(context.Background(), "alice", "", &ExportParameters{Cluster: sourceCluster.URL, Path: "//a"})
+
+			require.Equal(t, testCase.expectedBACCalled, bacCalled)
+			if testCase.expectedMessage == "" {
+				require.NoError(t, err)
+				require.Equal(t, testCase.expectedAccess, access)
+				return
+			}
+			var ytError *yterrors.Error
+			require.ErrorAs(t, err, &ytError)
+			require.Equal(t, testCase.expectedMessage, ytError.Message)
+		})
+	}
 }
 
 func TestExportInputDirectoriesMissingOrEmpty(t *testing.T) {
@@ -1074,12 +1285,15 @@ func TestNewAccessLogExporterOptionalPoolAndTree(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			// The fake client has no handlers, so any request to the operation cluster would panic.
 			exporter, err := NewAccessLogExporter(AccessLogExporterConfig{
-				OperationCluster:   "ytserver",
-				LogsTimezone:       "UTC",
-				DefaultPool:        testCase.pool,
-				PoolTree:           testCase.tree,
-				MaxInputTableCount: 1000,
-			}, &exportTestClient{}, nil, nil)
+				OperationCluster:           "ytserver",
+				LogsTimezone:               "UTC",
+				DefaultPool:                testCase.pool,
+				PoolTree:                   testCase.tree,
+				MaxInputTableCount:         1000,
+				MaxAccessTransitions:       10000,
+				MaxACLTreeSize:             16 << 20,
+				MaxStartsInProgressPerUser: 2,
+			}, &exportTestClient{}, nil, nil, nil)
 			if testCase.invalid {
 				require.ErrorContains(t, err, "must be a scheduler name")
 				require.Nil(t, exporter)
@@ -1103,10 +1317,13 @@ func TestNewAccessLogExporterValidatesOperationClusterName(t *testing.T) {
 		{operationCluster: "http://ytserver:80", valid: false},
 	} {
 		exporter, err := NewAccessLogExporter(AccessLogExporterConfig{
-			OperationCluster:   testCase.operationCluster,
-			LogsTimezone:       "UTC",
-			MaxInputTableCount: 1000,
-		}, &exportTestClient{}, nil, nil)
+			OperationCluster:           testCase.operationCluster,
+			LogsTimezone:               "UTC",
+			MaxInputTableCount:         1000,
+			MaxAccessTransitions:       10000,
+			MaxACLTreeSize:             16 << 20,
+			MaxStartsInProgressPerUser: 2,
+		}, &exportTestClient{}, nil, nil, nil)
 		if testCase.valid {
 			require.NoError(t, err, "operation cluster: %q", testCase.operationCluster)
 			require.NotNil(t, exporter)
@@ -1123,14 +1340,17 @@ func newTestExporter(t *testing.T) *AccessLogExporter {
 	logger = testLogger
 	authorizer := newAuthorizer(testLogger, &AuthorizerConfig{debugLogin: "alice"})
 	exporter, err := NewAccessLogExporter(AccessLogExporterConfig{
-		OperationCluster:   "ytserver",
-		SnapshotRoot:       "//logs",
-		LogsTimezone:       "UTC",
-		TokenEnvVariable:   "YT_ACCESS_LOG_VIEWER_TOKEN",
-		DefaultPool:        "access-log-export-pool",
-		PoolTree:           "default",
-		MaxInputTableCount: 1000,
-	}, &exportTestClient{}, authorizer, testLogger)
+		OperationCluster:           "ytserver",
+		SnapshotRoot:               "//logs",
+		LogsTimezone:               "UTC",
+		TokenEnvVariable:           "YT_ACCESS_LOG_VIEWER_TOKEN",
+		DefaultPool:                "access-log-export-pool",
+		PoolTree:                   "default",
+		MaxInputTableCount:         1000,
+		MaxAccessTransitions:       10000,
+		MaxACLTreeSize:             16 << 20,
+		MaxStartsInProgressPerUser: 2,
+	}, &exportTestClient{}, authorizer, nil, testLogger)
 	require.NoError(t, err)
 	return exporter
 }
@@ -1318,6 +1538,16 @@ func TestStartExportRejectsInvalidRequests(t *testing.T) {
 			errorText: "Path must be / or an absolute Cypress path",
 		},
 		{
+			name: "negative max_access_transitions", contentType: "application/json",
+			body:      `{"cluster": "ytserver", "begin": 1, "output_path": "//tmp/o", "path": "/", "max_access_transitions": -1}`,
+			errorText: "The value of max_access_transitions must not be negative and must not exceed the limit",
+		},
+		{
+			name: "max_access_transitions over --export-max-access-transitions", contentType: "application/json",
+			body:      `{"cluster": "ytserver", "begin": 1, "output_path": "//tmp/o", "path": "/", "max_access_transitions": 10001}`,
+			errorText: "The value of max_access_transitions must not be negative and must not exceed the limit",
+		},
+		{
 			name: "cluster that is not served", contentType: "application/json",
 			body:      `{"cluster": "unknown", "begin": 1, "output_path": "//tmp/o", "path": "/"}`,
 			errorText: "is not served",
@@ -1333,6 +1563,66 @@ func TestStartExportRejectsInvalidRequests(t *testing.T) {
 			require.Equal(t, "no-store", recorder.Header().Get("Cache-Control"))
 		})
 	}
+}
+
+func TestStartExportLimitsStartsInProgressOfUser(t *testing.T) {
+	setTestClusterStates(t, map[string]clusterState{"ytserver": {}})
+	exporter := newTestExporter(t)
+	// Cancellation on return also releases blocked starts when the test fails.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// The robot lookup is the first request of a start, so a blocked lookup keeps the start in progress.
+	started, release := make(chan struct{}), make(chan struct{})
+	exporter.operationClusterClient = &exportTestClient{whoAmI: func(ctx context.Context, _ *yt.WhoAmIOptions) (*yt.WhoAmIResult, error) {
+		select {
+		case started <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		select {
+		case <-release:
+			return nil, errors.New("robot lookup failed")
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}}
+	startExport := func() *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, "/export-access-log",
+			strings.NewReader(`{"cluster": "ytserver", "begin": 1, "output_path": "//tmp/o", "path": "/"}`)).WithContext(ctx)
+		request.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		exporter.handleStart(response, request)
+		return response
+	}
+	errorMessage := func(response *httptest.ResponseRecorder) string {
+		var publicError yterrors.Error
+		require.NoError(t, json.Unmarshal(response.Body.Bytes(), &publicError))
+		return publicError.Message
+	}
+	waitStarted := func() {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal("the start did not reach the robot lookup")
+		}
+	}
+
+	responses := make(chan *httptest.ResponseRecorder, 2)
+	for range 2 {
+		go func() { responses <- startExport() }()
+		waitStarted()
+	}
+	rejected := startExport()
+	require.Equal(t, http.StatusBadRequest, rejected.Code)
+	require.Equal(t, "The user has too many access log export starts in progress", errorMessage(rejected))
+
+	close(release)
+	for range 2 {
+		require.Equal(t, "Could not get the service robot login", errorMessage(<-responses))
+	}
+	go func() { responses <- startExport() }()
+	waitStarted()
+	require.Equal(t, "Could not get the service robot login", errorMessage(<-responses))
 }
 
 func TestExportStatusRejectsMalformedOrOtherClusterIDs(t *testing.T) {

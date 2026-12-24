@@ -13,6 +13,8 @@
 
 #include <yt/yt/client/hydra/public.h>
 
+#include <yt/yt/core/actions/future.h>
+
 #include <yt/yt/core/concurrency/periodic_executor.h>
 #include <yt/yt/core/concurrency/thread_affinity.h>
 
@@ -176,7 +178,9 @@ private:
     std::optional<TArtifactKey> DriverLayerKey_;
     std::string DriverVersionString_;
     TAtomicIntrusivePtr<NGpu::IGpuInfoProvider> GpuInfoProvider_;
-    NGpu::TNetworkPriority CurrentNetworkPriority_ = DefaultNetworkPriority;
+
+    std::atomic<std::optional<NGpu::TNetworkPriority>> CurrentNetworkPriority_;
+    TFuture<void> FirstRdmaPollFinished_;
 
     DECLARE_THREAD_AFFINITY_SLOT(JobThread);
 
@@ -196,6 +200,8 @@ private:
     void BuildOrchid(NYson::IYsonConsumer* consumer) const;
 
     bool ShouldDiscoverNewGpuDevices() const;
+
+    friend class TGpuManagerTestPeer;
 };
 
 DEFINE_REFCOUNTED_TYPE(TGpuManager)

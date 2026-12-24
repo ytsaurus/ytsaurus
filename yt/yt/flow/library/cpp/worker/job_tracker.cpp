@@ -15,6 +15,7 @@
 
 #include <yt/yt/flow/library/cpp/common/external_metrics_reporter.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
+#include <yt/yt/flow/library/cpp/common/job_status.h>
 #include <yt/yt/flow/library/cpp/common/message.h>
 #include <yt/yt/flow/library/cpp/common/payload_converter.h>
 #include <yt/yt/flow/library/cpp/common/resource_manager.h>
@@ -56,6 +57,7 @@ namespace NYT::NFlow::NWorker {
 
 using namespace NApi;
 using namespace NConcurrency;
+using NYT::ToProto;
 using namespace NQueryClient;
 using namespace NTracing;
 using namespace NYPath;
@@ -163,16 +165,17 @@ struct TFailedJob
         return RuntimeCounters_;
     }
 
-    TFuture<TJobStatusPtr> GetStatus() override
+    TFuture<TWorkerJobStatusPtr> GetStatus(TProtobufArenaPtr arena) override
     {
-        auto status = New<TJobStatus>();
-        status->JobId = GetJobId();
-        status->IsFinished = true;
-        status->StartTime = Timestamp_;
-        status->FinishTime = Timestamp_;
-        status->UpdateTime = TInstant::Now();
-        status->Error = Error_;
-        return MakeFuture(status);
+        auto status = CreateWorkerJobStatus(arena);
+        ToProto(status->mutable_job_id(), GetJobId());
+        status->set_epoch(0);
+        status->set_is_finished(true);
+        status->set_start_time(Timestamp_.MicroSeconds());
+        status->set_finish_time(Timestamp_.MicroSeconds());
+        status->set_update_time(TInstant::Now().MicroSeconds());
+        ToProto(status->mutable_error(), Error_);
+        return MakeFuture(std::move(status));
     }
 
 private:
@@ -252,10 +255,7 @@ int GetJobThreadPoolSize(const TDynamicPipelineSpecPtr& dynamicSpec, const TNode
     if (auto size = dynamicSpec->JobTracker->JobThreads) {
         return *size;
     }
-    if (nodeInfo->VcpuFactor && nodeInfo->VcpuLimit) {
-        return std::ceil(*nodeInfo->VcpuLimit / 1000.0 / *nodeInfo->VcpuFactor);
-    }
-    return TDynamicJobTrackerSpec::DefaultJobThreads;
+    return nodeInfo->GetCpuCount().value_or(TDynamicJobTrackerSpec::DefaultJobThreads);
 }
 
 bool ShouldMarkPerformanceCountersSteady(i64 nonEmptyIterations, i64 inputMessages, TDuration jobAge)
@@ -328,12 +328,13 @@ public:
         }
     }
 
-    TFuture<std::vector<TJobStatusPtr>> GetStatuses() override
+    TFuture<std::vector<TWorkerJobStatusPtr>> GetStatuses(const TProtobufArenaPtr& arena) override
     {
         YT_ASSERT_THREAD_AFFINITY(Control);
         UpdateMetrics();
 
-        std::vector<TFuture<TJobStatusPtr>> futures;
+        std::vector<TFuture<TWorkerJobStatusPtr>> futures;
+        futures.reserve(JobIdToRuntimeState_.size());
         {
             TForbidContextSwitchGuard contextSwitchGuard;
             bool markSteadyAfterFirstIteration = ExecutionSpec_ &&
@@ -343,15 +344,17 @@ public:
                 performanceMetrics->MetricsSteadyPending = markSteadyAfterFirstIteration && !state.MetricsSteady;
                 performanceMetrics->FlowCoreVersion = Context_->WorkerNodeInfo->FlowCoreVersion;
                 performanceMetrics->PipelineSpecVersion = state.PipelineSpecVersion;
-                futures.push_back(state.Job->GetStatus().Apply(BIND([performanceMetrics] (const TJobStatusPtr& status) {
-                    // TODO(gryzlov-ad): Move status filling from Job to JobTracker.
-                    status->PerformanceMetrics = performanceMetrics;
+                auto attachMetrics = BIND_NO_PROPAGATE([performanceMetrics = std::move(performanceMetrics)] (const TWorkerJobStatusPtr& status) {
+                    ToProto(status->mutable_performance_metrics(), *performanceMetrics);
+                    // FlowView consumers expect input metrics even for jobs without inputs.
+                    status->mutable_input_metrics();
                     return status;
-                })));
+                });
+                futures.push_back(state.Job->GetStatus(arena).Apply(std::move(attachMetrics)));
             }
         }
 
-        return AllSucceeded(futures);
+        return AllSucceeded(std::move(futures));
     }
 
     void FillRuntimeStatus(const TWorkerStatusPtr& status) override

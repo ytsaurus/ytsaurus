@@ -2,6 +2,7 @@
 #include <yt/yt/flow/library/cpp/worker/input_manager.h>
 #include <yt/yt/flow/library/cpp/worker/job_tracker.h>
 #include <yt/yt/flow/library/cpp/worker/message_distributor.h>
+#include <yt/yt/flow/library/cpp/worker/message_service.h>
 
 #include <yt/yt/flow/library/cpp/common/controller/worker_tracker_service_proxy.h>
 
@@ -203,9 +204,9 @@ public:
     void CancelAllJobs(TError /*error*/) override
     { }
 
-    TFuture<std::vector<TJobStatusPtr>> GetStatuses() override
+    TFuture<std::vector<TWorkerJobStatusPtr>> GetStatuses(const TProtobufArenaPtr& /*arena*/) override
     {
-        return MakeFuture(std::vector<TJobStatusPtr>());
+        return MakeFuture(std::vector<TWorkerJobStatusPtr>{});
     }
 
     void FillRuntimeStatus(const TWorkerStatusPtr& /*status*/) override
@@ -277,6 +278,12 @@ protected:
             ControlQueue_->GetInvoker(),
             New<TFakeChannelFactory>(Server_),
             MessageDistributor_,
+            CreateMessageService(
+                CreateInputManager(),
+                JobDirectory_,
+                /*authenticator*/ nullptr,
+                StreamSpecStorage_,
+                ServiceQueue_->GetInvoker()),
             JobDirectory_,
             StreamSpecStorage_,
             /*ignoreSingletonsDynamicConfig*/ true,
@@ -645,6 +652,8 @@ private:
             return;
         }
         for (const auto& runningJob : request.running_jobs()) {
+            EXPECT_TRUE(runningJob.has_input_metrics());
+            EXPECT_TRUE(runningJob.has_performance_metrics());
             if (!Spec_->Layout->Jobs.contains(FromProto<TJobId>(runningJob.job_id()))) {
                 return;
             }

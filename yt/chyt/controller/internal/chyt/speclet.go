@@ -59,7 +59,6 @@ const (
 	ClusterConnectionFromStaticConfig ClusterConnectionDynamicConfigMode = "from_static_config"
 	ClusterConnectionFromDirectory    ClusterConnectionDynamicConfigMode = "from_cluster_directory"
 
-	DefaultCHYTVersion       = "ytserver-clickhouse"
 	DefaultTrampolineVersion = "clickhouse-trampoline"
 
 	DefaultGeodataPath = ypath.Path("//sys/clickhouse/geodata/geodata.tgz")
@@ -76,11 +75,11 @@ func (speclet *Speclet) ClusterConnectionDynamicConfigModeOrDefault(defaultValue
 	return defaultValue
 }
 
-func (speclet *Speclet) CHYTVersionOrDefault() string {
+func (speclet *Speclet) CHYTVersionOrDefault(defaultValue string) string {
 	if speclet.CHYTVersion != nil {
 		return *speclet.CHYTVersion
 	}
-	return DefaultCHYTVersion
+	return defaultValue
 }
 
 func (speclet *Speclet) TrampolineVersionOrDefault() string {

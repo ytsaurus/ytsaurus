@@ -79,7 +79,10 @@ void TSimpleExternalState::SetTimestamp(TSystemTimestamp timestamp)
 {
     THROW_ERROR_EXCEPTION_UNLESS(TimestampFormat_ && TimestampColumnIndex_ >= 0, "State timestamp is not configured");
     const auto& column = Schema_->Columns()[TimestampColumnIndex_];
-    SetColumn(TimestampColumnIndex_, MakeStateTimestampValue(timestamp, *TimestampFormat_, column.GetWireType()));
+    auto value = timestamp == ZeroSystemTimestamp
+        ? MakeUnversionedNullValue()
+        : MakeStateTimestampValue(timestamp, *TimestampFormat_, column.GetWireType());
+    SetColumn(TimestampColumnIndex_, value);
 }
 
 int TSimpleExternalState::GetColumnCount() const

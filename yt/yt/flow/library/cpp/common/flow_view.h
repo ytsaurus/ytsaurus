@@ -2,6 +2,7 @@
 
 #include "public.h"
 
+#include "job_status.h"
 #include "key.h"
 #include "persisted_state_control.h"
 #include "progress.h"
@@ -207,7 +208,7 @@ struct TNodePerformanceMetrics
 
 DEFINE_REFCOUNTED_TYPE(TNodePerformanceMetrics);
 
-void NodePerformanceMetricsAdd(const TNodePerformanceMetricsPtr& result, const TNodePerformanceMetricsPtr& metric);
+void NodePerformanceMetricsAdd(const TNodePerformanceMetricsPtr& result, const TJobStatus::TNodePerformanceMetrics& metric);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -225,7 +226,7 @@ struct TAggregatedNodePerformanceMetrics
 
 DEFINE_REFCOUNTED_TYPE(TAggregatedNodePerformanceMetrics);
 
-TAggregatedNodePerformanceMetricsPtr AggregateNodePerformanceMetrics(const std::vector<TNodePerformanceMetricsPtr>& metrics);
+TAggregatedNodePerformanceMetricsPtr AggregateNodePerformanceMetrics(const std::vector<const TJobStatus::TNodePerformanceMetrics*>& metrics);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -261,7 +262,7 @@ struct TAggregatedNodeInputStreamMetrics
 
 DEFINE_REFCOUNTED_TYPE(TAggregatedNodeInputStreamMetrics);
 
-TAggregatedNodeInputStreamMetricsPtr AggregateNodeInputStreamMetrics(const std::vector<TNodeInputStreamMetrics>& metrics);
+TAggregatedNodeInputStreamMetricsPtr AggregateNodeInputStreamMetrics(const std::vector<const TJobStatus::TInputStreamMetrics*>& metrics);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -295,21 +296,21 @@ struct TAggregatedNodeInputMetrics
 
 DEFINE_REFCOUNTED_TYPE(TAggregatedNodeInputMetrics);
 
-TAggregatedNodeInputMetricsPtr AggregateNodeInputMetrics(const std::vector<TNodeInputMetricsPtr>& metrics);
+TAggregatedNodeInputMetricsPtr AggregateNodeInputMetrics(const std::vector<const TJobStatus::TInputMetrics*>& metrics);
 THashMap<TComputationId, TAggregatedNodeInputMetricsPtr> AggregateInputMetricsByComputation(
     const TFlowViewPtr& flowView,
     TInstant minJobStatusUpdateTime);
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! Keys of the per-limit maps in #TJobStatus::InputLimits and OutputLimits.
+//! Keys of the per-limit maps in #NProto::TJobStatus input and output limits.
 inline constexpr TStringBuf InputBufferBytesLimitType = "input_buffer_bytes";
 inline constexpr TStringBuf OutputBufferBytesLimitType = "output_buffer_bytes";
 //! Not a buffer: the controller withholding a stream. Carries a blocked-time
 //! share and nothing else.
 inline constexpr TStringBuf ControllerLimitType = "controller";
 //! Not a buffer either: a saturated async processor holding back a swift timer stream. The limit type
-//! is the prefix with the name of the processor; its entries are in #TJobStatus::InputLimits.
+//! is the prefix with the name of the processor; its entries are in #NProto::TJobStatus input limits.
 inline constexpr TStringBuf AsyncProcessorLimitTypePrefix = "async_processor/";
 
 inline std::string MakeAsyncProcessorLimitType(TStringBuf processorName)
@@ -335,59 +336,14 @@ struct TJobEntityLimitStatus
     //! Excludes speculative output probes. Absent for an override, in v1 mode and before the
     //! first manage tick of a job.
     std::optional<i64> Demand;
-    //! Share of the time the job spent with this buffer blocking the epoch loop,
-    //! averaged over the window from the spec. Normalized by the job lifetime, so
-    //! a job blocked since its start reports ~1 however young it is.
+    //! Exponentially weighted share of observed time this buffer blocked the epoch loop.
+    //! Available from the first measured interval.
     double BlockedTimeShare{};
 
     REGISTER_YSON_STRUCT_LITE(TJobEntityLimitStatus);
 
     static void Register(TRegistrar registrar);
 };
-
-////////////////////////////////////////////////////////////////////////////////
-
-struct TJobStatus
-    : public NYTree::TYsonStruct
-{
-    TJobId JobId;
-
-    bool IsFinished{};
-    TError Error;
-    // Component -> error.
-    THashMap<std::string, TError> RetryableErrors;
-    TInstant StartTime;
-    std::optional<TInstant> FinishTime;
-    TInstant UpdateTime;
-    std::optional<TInstant> InitedTime;
-
-    i64 Epoch{};
-
-    TFromPartitionTraverseDataPtr FromPartitionTraverseData;
-    THashMap<TStreamId, TStreamProgressReportPtr> StreamReports;
-    std::vector<TInflightPointPtr> InflightHistory;
-    TProcessingObservationPtr ProcessingObservation;
-    std::optional<THashMap<TKey, TInstant>> ObservedKeys;
-
-    TNodePerformanceMetricsPtr PerformanceMetrics;
-    TNodeInputMetricsPtr InputMetrics;
-
-    TComputationPartitionStatusPtr PartitionStatus;
-
-    THashMap<std::string, double> EpochPartTimes;
-    // Limits of input buffer. Source buffers and the async processors that hold back swift timers may be added.
-    THashMap<std::string, THashMap<TStreamId, TJobEntityLimitStatus>> InputLimits;
-    // Output buffer limits and controller blocking. Sink buffers may be added.
-    THashMap<std::string, THashMap<TStreamId, TJobEntityLimitStatus>> OutputLimits;
-
-    TInflightPointPtr GetLatestInflightPoint() const;
-
-    REGISTER_YSON_STRUCT(TJobStatus);
-
-    static void Register(TRegistrar registrar);
-};
-
-DEFINE_REFCOUNTED_TYPE(TJobStatus);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -834,12 +790,15 @@ DEFINE_REFCOUNTED_TYPE(TJobManagerState);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+using TSavedPartitionStatus = TRefCountedProto<NProto::TJobStatus::TPartitionStatus>;
+
 struct TPartitionJobStatusBase
 {
-    TFromPartitionTraverseDataPtr LastTraverseData;
+    TTraverseSnapshot LastTraverseData;
     //! Outputs reported complete by the current job in the current window epoch.
     THashSet<TStreamId> LastCompletedOutputStreamIds;
-    TComputationPartitionStatusPtr LastPartitionStatus;
+    //! Retained across job changes until the next partition report.
+    TIntrusivePtr<TSavedPartitionStatus> LastPartitionStatus;
     std::optional<TJobId> CurrentJobId;
     TInstant CurrentJobStatusUpdateTime; // max(statusInstanceCreateTime, actualStatusReceivingTime).
     TJobStatusPtr CurrentJobStatus;      // Can be nullptr.
@@ -994,6 +953,7 @@ struct TFlowEphemeralState
     THashMap<TIncarnationId, THashSet<TJobId>> WorkerIncarnationsJobs;
     TMessageTransferingInfoPtr MessageTransferingInfo;
     NYPath::TRichYPath PipelinePath;
+    TPartitionId PartitionMissingTraverseData;
     THashSet<TComputationId> TraverseUncoveredComputations;
     THashSet<TComputationId> KeyCountPartitioningBlockedComputations;
     THashMap<TComputationId, NYTree::IMapNodePtr> KeyCountPartitioning;

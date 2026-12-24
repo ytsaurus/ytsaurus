@@ -6,6 +6,7 @@ import tech.ytsaurus.core.tables.TableSchema;
 import tech.ytsaurus.flow.row.Payload;
 import tech.ytsaurus.flow.row.PayloadBuilder;
 import tech.ytsaurus.flow.row.codec.ByteStringCodec;
+import tech.ytsaurus.flow.test.TOptionalTestMessage;
 import tech.ytsaurus.flow.test.TTestMessage;
 import tech.ytsaurus.typeinfo.TiType;
 
@@ -60,6 +61,20 @@ class ProtoStateAccessorTest {
     }
 
     @Test
+    void advanceTimestampComparesUnsignedSeconds() {
+        var binding = new StateTimestamp("time", 1, TTestMessage.TIME_FIELD_NUMBER, false);
+        var holder = new StatesHolder(STATE_NAME, KEY_SCHEMA, null, StateFormat.PROTO, PROTO_TYPE, binding);
+        holder.load(key().getRow(), state(message(7)));
+        var state = accessor(holder);
+
+        state.advanceTimestamp(1);
+        assertTrue(holder.collectModifiedStates().isEmpty());
+        state.advanceTimestamp(Long.MIN_VALUE);
+        state.advanceTimestamp(Long.MAX_VALUE);
+        assertEquals(message(7).toBuilder().setTime(Long.MIN_VALUE).build(), state.get());
+    }
+
+    @Test
     void timestampUsesTheMappedFieldAndPreservesOtherFields() {
         var binding = new StateTimestamp("updated_at", 1_000_000, TTestMessage.TIME_FIELD_NUMBER, false);
         var holder = new StatesHolder(STATE_NAME, KEY_SCHEMA, null, StateFormat.PROTO, PROTO_TYPE, binding);
@@ -73,12 +88,29 @@ class ProtoStateAccessorTest {
     }
 
     @Test
+    void zeroTimestampClearsOptionalField() {
+        var empty = TOptionalTestMessage.getDefaultInstance();
+        var binding = new StateTimestamp("updated_at", 1000, TOptionalTestMessage.COUNT_FIELD_NUMBER, false);
+        var holder = new StatesHolder(
+                STATE_NAME, KEY_SCHEMA, null, StateFormat.PROTO, empty.getDescriptorForType().getFullName(), binding);
+        var state = new ProtoStateAccessor<>(
+                key(), holder, TOptionalTestMessage.class, empty, ProtoStateAccessor.codecOf(STATE_NAME, empty));
+
+        state.setTimestamp(7);
+        assertTrue(state.get().hasCount());
+        state.setTimestamp(0);
+        assertFalse(state.get().hasCount());
+        assertEquals(0, state.getTimestamp());
+    }
+
+    @Test
     void revisionTimestampIsReadOnly() {
         var binding = new StateTimestamp("revision", 1, TTestMessage.TIME_FIELD_NUMBER, true);
         var holder = new StatesHolder(STATE_NAME, KEY_SCHEMA, null, StateFormat.PROTO, PROTO_TYPE, binding);
         holder.load(key().getRow(), state(message(7)));
         assertEquals(1, accessor(holder).getTimestamp());
         assertThrows(UnsupportedOperationException.class, () -> accessor(holder).setTimestamp(3));
+        assertThrows(UnsupportedOperationException.class, () -> accessor(holder).setTimestamp(0));
         assertTrue(holder.collectModifiedStates().isEmpty());
     }
 

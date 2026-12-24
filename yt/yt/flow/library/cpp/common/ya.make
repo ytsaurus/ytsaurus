@@ -11,6 +11,7 @@ SRCS(
     checksum.cpp
     companion_state_adapter.cpp
     controller/channel_provider.cpp
+    controller/worker_tracker_service_proxy.cpp
     controller_lifecycle.cpp
     computation_controller.cpp
     computation.cpp
@@ -31,11 +32,13 @@ SRCS(
     input_context.cpp
     internal_urls.cpp
     job_directory.cpp
+    job_status.cpp
     key.cpp
     key_column_names.cpp
     lag.cpp
     message_batch.cpp
     message_batcher.cpp
+    message_meta_columns.cpp
     message_migration.cpp
     message.cpp
     message_trace_context.cpp

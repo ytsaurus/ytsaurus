@@ -61,6 +61,7 @@ ADDINCL(
 INCLUDE(${ARCADIA_ROOT}/yt/opensource.inc)
 
 PEERDIR(
+    yt/yt/library/arrow_metadata
     yt/yt/library/query/engine
     yt/yt/library/query/unittests/helpers
     yt/yt/library/query/row_comparer

@@ -35,6 +35,7 @@ In addition to the general parameters (see [Testing (C++)](../../../flow/cpp/tes
 || `DUMP_BACKTRACES_IF_HANGS` | `0` | `0`, `1` | Write backtraces of threads and fibers from running Flow processes to disk when an unhandled `WaitFailed` occurs during shutdown. ||
 || `FLOW_BINARY_PATH` | | Absolute path | Use a fixed pipeline binary — for example, one built with a thread sanitizer. ||
 || `ERROR_BACKTRACE_ENRICHER_LEVEL` | `enabled_for_not_native_errors` | [see enum]({{source-root}}/yt/yt/flow/cpp/misc/error_backtrace_enricher.h) | Controls whether backtraces are added to errors in the logs. ||
+|| `YTFLOW_CPU_LIMIT`, `YTFLOW_CPU_TO_VCPU_FACTOR` | | | [CPU budget](../../../flow/concepts/spec.md#cpu-budget): automatic pool sizing and override precedence. ||
 |#
 
 Examples:

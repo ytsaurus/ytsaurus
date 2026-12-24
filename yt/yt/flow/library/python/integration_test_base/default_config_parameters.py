@@ -17,6 +17,16 @@ CONTROLLER_CONNECTOR_DEFAULT_CONFIG = {
 
 FLOW_NODE_DEFAULT_CONFIG = {
     "enable_porto_resource_tracker": False,
+    "rpc_dispatcher": {
+        "heavy_pool_size": 6,
+        "compression_pool_size": 6,
+    },
+    "tcp_dispatcher": {
+        "thread_pool_size": 6,
+    },
+    "chunk_client_dispatcher": {
+        "chunk_reader_pool_size": 6,
+    },
     "solomon_exporter": {
         "enable_self_profiling": False,
     },

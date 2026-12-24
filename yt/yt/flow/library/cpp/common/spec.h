@@ -710,7 +710,7 @@ struct TComputationSpec
 
 
     THeavyHittersSpec HeavyHitters;
-    TPivotFinderSpec PivotFinder;
+    std::optional<TPivotFinderSpec> PivotFinder;
 
     TInputOrderingSpecPtr InputOrdering;
 
@@ -720,14 +720,23 @@ struct TComputationSpec
 
     bool AllowTimerSelfDependency{};
     std::optional<bool> UseCompactInputMessages;
+    //! Forbids consumers to deduplicate this computation's outputs by per-source frontiers; required
+    //! to emit output message id suffixes other than sequence numbers.
+    bool DisableFrontierDeduplication{};
+    //! Input deduplication of a transform; frontier modes apply to eligible input streams only.
+    EInputDeduplication InputDeduplication{};
 
     //! Timer store backend and page size. A backend change is applied by a conversion at
     //! the next job start; pages are split and merged gradually to approach the configured page size.
     ETimerStoreBackend TimerStoreBackend{};
     NYTree::TSize TimerPageSize;
 
+    bool NeedsPivots(const TPartitioningSpecPtr& partitioning) const;
+    std::optional<TPivotFinderSpec> ResolvePivotFinder(const TPartitioningSpecPtr& partitioning) const;
     bool UsesRangePartitioning() const;
     void ValidateRangePartitioning() const;
+
+    bool AllowsFrontierDeduplicationOfOutputs() const;
 
     REGISTER_YSON_STRUCT(TComputationSpec);
 
@@ -808,6 +817,9 @@ struct TExtendedComputationSpec
 {
     THashSet<TStreamId> AllStreamIds;
     THashMap<TStreamId, THashSet<TComputationId>> Subscribers;
+    //! Input streams deduplicated by frontiers: every producer emits source-ordered output and allows it.
+    //! Filled only for computations with frontier input deduplication.
+    THashSet<TStreamId> FrontierDeduplicationInputStreamIds;
 
     REGISTER_YSON_STRUCT(TExtendedComputationSpec);
 
@@ -930,6 +942,12 @@ DEFINE_REFCOUNTED_TYPE(TDynamicStateManagerSpec);
 struct TDynamicInputStoreSpec
     : public NYTree::TYsonStruct
 {
+    //! Frontier deduplication only.
+    TDynamicTableRequestSpecPtr TableRequest;
+    NCompression::ECodec StateCodec{};
+    //! How long a successor keeps a retired predecessor row after its newest entry passed the watermark.
+    TDuration RetiredFrontierDeduplicationDelay;
+
     REGISTER_YSON_STRUCT(TDynamicInputStoreSpec);
 
     static void Register(TRegistrar registrar);
@@ -1038,6 +1056,9 @@ struct TDynamicComputationSpec
 
     // TODO(mikari): revise parameters
 
+    // Caps the input buffer delay while draining after all upstream streams have drained.
+    std::optional<TDuration> DrainedBatchPeriod;
+
     // Would sleep for EmptyBatchBackoff if batch is empty.
     TDuration EmptyBatchBackoff;
 
@@ -1087,6 +1108,9 @@ struct TDynamicComputationSpec
 
     //! Input messages older than this by SystemTimestamp are processed first; zero disables the boost.
     TDuration StaleInputBoostAge;
+
+    //! Stop reporting a stream's limit after this much inactivity on that stream and connection. Zero disables the timeout.
+    TDuration InputStreamLimitIdleTimeout;
 
     //! Optional throttlers for the input batch.
     //! Before each Process step the computation draws its batch row count
@@ -1545,6 +1569,9 @@ struct TDynamicMessageDistributorSpec
     TDuration SendQueueBatchDuration;
 
     TDuration PushMessagesTimeout;
+    int OfferRecalculationPeriodMultiplier{};
+    int OfferGCTimeoutMultiplier{};
+
     NCompression::ECodec CompressionCodec{};
 
     int ThreadCount{};

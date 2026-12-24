@@ -10,6 +10,8 @@ from ..common.sensors import FlowController, FlowWorker
 from .common import (
     create_dashboard,
     build_resource_usage,
+    add_ready_backlog_count_cell,
+    add_ready_backlog_size_cell,
 )
 
 from .computation import ComputationCellGenerator
@@ -120,14 +122,19 @@ def build_lags():
         .all("stream_id")
         .row()
             .cell(
-                "Stream Time Lag",
-                MonitoringExpr(FlowController("yt.flow.controller.streams.time_lag"))
+                "Ready time lag",
+                MonitoringExpr(FlowController("yt.flow.controller.streams.ready_time_lag"))
                     .value("stream_id", NotEquals("__united*__"))
                     .alias("{{stream_id}}")
                     .unit("UNIT_SECONDS")
-                    .precision(1))
+                    .precision(1),
+                description=(
+                    "Estimated longest time an unprocessed message has been ready for processing. "
+                    "No value is shown if this wait cannot be estimated. "
+                    "For timer details, see [documentation]"
+                    "(https://yt.yandex-team.ru/docs/flow/concepts/timers#monitoring)."))
             .cell(
-                "Event Watermark Lag",
+                "Event watermark lag",
                 MultiSensor(
                     MonitoringExpr(FlowController("yt.flow.controller.streams.user_time_lag"))
                         .all("user_timestamp_id")
@@ -137,16 +144,8 @@ def build_lags():
                 )
                     .unit("UNIT_SECONDS")
                     .precision(1))
-            .cell(
-                "Stream count lags",
-                MonitoringExpr(FlowController("yt.flow.controller.streams.count_lag"))
-                    .alias("{{stream_id}}")
-                    .unit("UNIT_COUNT"))
-            .cell(
-                "Stream size lags",
-                MonitoringExpr(FlowController("yt.flow.controller.streams.byte_size_lag"))
-                    .alias("{{stream_id}}")
-                    .unit("UNIT_BYTES_SI"))
+            .apply_func(add_ready_backlog_count_cell)
+            .apply_func(add_ready_backlog_size_cell)
     )
 
 

@@ -64,6 +64,7 @@
 #include <util/generic/cast.h>
 #include <util/generic/ylimits.h>
 
+#include <array>
 #include <utility>
 
 namespace NYT::NTableClient {
@@ -138,7 +139,7 @@ void ValidateColumnarWriteSchema(
     const TTableSchemaPtr& schema,
     const TChunkWriterOptionsPtr& options)
 {
-    if (!schema->IsStrict() || schema->IsSorted() || schema->HasComputedColumns() ||
+    if (!schema->IsStrict() || schema->HasComputedColumns() ||
         schema->HasHunkColumns() || options->EnableSkynetSharing ||
         options->SchemaModification != ETableSchemaModification::None ||
         options->VersionedWriteOptions.WriteMode != EVersionedIOMode::Default ||
@@ -146,6 +147,20 @@ void ValidateColumnarWriteSchema(
     {
         THROW_ERROR_EXCEPTION("Unsupported schema or mode for columnar writes");
     }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TUnversionedOwningRow MaterializeRow(
+    TRange<const IUnversionedColumnarRowBatch::TColumn*> columns,
+    int rowIndex)
+{
+    TUnversionedOwningRowBuilder builder;
+    for (const auto* column : columns) {
+        builder.AddValue(ReadColumnarValue(*column, rowIndex));
+    }
+
+    return builder.FinishRow();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -388,6 +403,22 @@ protected:
             }
         }
         return weights;
+    }
+
+    void CaptureColumnarBoundaryKeys(
+        TRange<const IUnversionedColumnarRowBatch::TColumn*> columns,
+        int startIndex,
+        int endIndex)
+    {
+        if (!IsSorted() || startIndex == endIndex) {
+            return;
+        }
+
+        auto keyColumns = columns.Slice(0, Schema_->GetKeyColumnCount());
+        auto firstKey = MaterializeRow(keyColumns, startIndex);
+        auto lastKey = MaterializeRow(keyColumns, endIndex - 1);
+        std::array<TUnversionedRow, 2> rows{firstKey, lastKey};
+        CaptureBoundaryKeys(rows);
     }
 
     TColumnarStatisticsAccumulator CreateColumnarStatisticsAccumulator()
@@ -801,7 +832,9 @@ public:
                 columnIndex,
                 columnSchema,
                 getBlockWriter(columnSchema),
-                Options_->MemoryUsageTracker));
+                Options_->MemoryUsageTracker,
+                /*serializeFloatsAsDoubles*/ false,
+                Config_->MaxSegmentValueCount));
         }
 
         if (!Schema_->IsStrict() || BlockWriters_.empty()) {
@@ -837,9 +870,10 @@ public:
             }
 
             WriteColumnarRange(columns, startIndex, endIndex - startIndex, &statistics);
+            CaptureColumnarBoundaryKeys(columns, startIndex, endIndex);
             RowCount_.fetch_add(endIndex - startIndex, std::memory_order::relaxed);
             startIndex = endIndex;
-            TryFlushBlock(TUnversionedRow());
+            TryFlushBlock(LastKey_.Get());
         }
         statistics.Finish(rowCount);
         EmitColumnarSamples(columns, rowCount);
@@ -1437,12 +1471,15 @@ protected:
             }
             ordered[id] = column;
         }
-        return New<TReorderedColumnarRowBatch>(
+        auto result = New<TReorderedColumnarRowBatch>(
             std::move(batch),
             Schema_,
             ordered,
             Options_->CastAnyToComposite,
             Options_->CastCompositeToAny);
+        ProcessColumnarKeys(result);
+
+        return result;
     }
 
     std::vector<TUnversionedRow> ReorderAndValidateRows(TRange<TUnversionedRow> rows)
@@ -1645,7 +1682,79 @@ private:
 
     void ValidateSortOrderAndUniqueness(const std::vector<TUnversionedRow>& rows)
     {
-        if (!Options_->ValidateSorted || rows.empty()) {
+        ValidateSortOrderAndUniqueness(std::ssize(rows), [&] (int index) {
+            return rows[index];
+        });
+    }
+
+    void ProcessColumnarKeys(const IUnversionedColumnarRowBatchPtr& batch)
+    {
+        ValidateColumnarKeys(batch);
+
+        if (BoundaryKeysProcessor_ && Schema_->IsSorted() && !batch->IsEmpty()) {
+            auto keyColumns = batch->MaterializeColumns().Slice(0, Schema_->GetKeyColumnCount());
+            auto firstKey = MaterializeRow(keyColumns, /*rowIndex*/ 0);
+            auto lastKey = MaterializeRow(keyColumns, batch->GetRowCount() - 1);
+            BoundaryKeysProcessor_(TKey::FromRow(firstKey), TKey::FromRow(lastKey));
+        }
+    }
+
+    void ValidateColumnarKeys(const IUnversionedColumnarRowBatchPtr& batch)
+    {
+        if ((!Options_->ValidateSorted && !Options_->ValidateKeyWeight) ||
+            !Schema_->IsSorted() || batch->IsEmpty())
+        {
+            return;
+        }
+
+        auto columns = batch->MaterializeColumns();
+        auto keyColumnCount = Schema_->GetKeyColumnCount();
+        auto buffer = New<TRowBuffer>();
+
+        // Comparisons of rows (0, 1), (1, 2), etc. share a key.
+        // Store each key in slot rowIndex % 2, so consecutive rows use different slots.
+        // When moving to the next pair, overwrite the older key and keep the shared key.
+        // Check the cached row index to avoid reading and validating a key twice.
+        std::array keyRows{
+            buffer->AllocateUnversioned(keyColumnCount),
+            buffer->AllocateUnversioned(keyColumnCount),
+        };
+        std::array<int, 2> cachedIndexes{-1, -1};
+        auto getAndValidateRow = [&] (int rowIndex) {
+            auto slot = rowIndex % 2;
+            if (cachedIndexes[slot] != rowIndex) {
+                i64 keyWeight = 1;
+                for (int index = 0; index < keyColumnCount; ++index) {
+                    auto value = ReadColumnarValue(*columns[index], rowIndex);
+                    ValidateStaticValue(value);
+                    ValidateValueType(
+                        value,
+                        Schema_->Columns()[index],
+                        /*typeAnyAcceptsAllValues*/ true,
+                        /*ignoreRequired*/ false,
+                        Options_->ValidateAnyIsValidYson);
+                    keyRows[slot][index] = value;
+                    keyWeight += GetDataWeight(value);
+                }
+                ValidateKeyWeight(keyWeight, Config_, Options_);
+
+                cachedIndexes[slot] = rowIndex;
+            }
+
+            return TUnversionedRow(keyRows[slot]);
+        };
+        if (Options_->ValidateSorted) {
+            ValidateSortOrderAndUniqueness(batch->GetRowCount(), getAndValidateRow);
+        } else {
+            for (int rowIndex = 0; rowIndex < batch->GetRowCount(); ++rowIndex) {
+                getAndValidateRow(rowIndex);
+            }
+        }
+    }
+
+    void ValidateSortOrderAndUniqueness(int rowCount, const NMpl::CInvocable<TUnversionedRow(int)> auto& getRow)
+    {
+        if (!Options_->ValidateSorted || rowCount == 0) {
             return;
         }
 
@@ -1661,7 +1770,7 @@ private:
             }
 
             if (tableSchema->IsSorted()) {
-                auto firstKey = TKey::FromRow(rows.front(), tableSchema->GetKeyColumnCount());
+                auto firstKey = TKey::FromRow(getRow(0), tableSchema->GetKeyColumnCount());
                 ValidateSortOrderAndUniqueness(
                     *LastKey_,
                     firstKey,
@@ -1671,7 +1780,7 @@ private:
         } else if (LastKey_) {
             YT_VERIFY(!IsFirstRow_);
             if (Schema_->IsSorted()) {
-                auto firstKey = TKey::FromRow(rows.front(), Schema_->GetKeyColumnCount());
+                auto firstKey = TKey::FromRow(getRow(0), Schema_->GetKeyColumnCount());
                 ValidateSortOrderAndUniqueness(
                     *LastKey_,
                     firstKey,
@@ -1681,17 +1790,18 @@ private:
         }
 
         if (Schema_->IsSorted()) {
-            for (int rowIndex = 0; rowIndex + 1 < std::ssize(rows); ++rowIndex) {
-                auto currentKey = TKey::FromRow(rows[rowIndex], Schema_->GetKeyColumnCount());
-                auto nextKey = TKey::FromRow(rows[rowIndex + 1], Schema_->GetKeyColumnCount());
+            auto comparator = Schema_->ToComparator();
+            for (int rowIndex = 0; rowIndex + 1 < rowCount; ++rowIndex) {
+                auto currentKey = TKey::FromRow(getRow(rowIndex), Schema_->GetKeyColumnCount());
+                auto nextKey = TKey::FromRow(getRow(rowIndex + 1), Schema_->GetKeyColumnCount());
                 ValidateSortOrderAndUniqueness(
                     currentKey,
                     nextKey,
-                    Schema_->ToComparator(),
+                    comparator,
                     Schema_->IsUniqueKeys());
             }
 
-            const auto& lastKey = rows.back();
+            auto lastKey = getRow(rowCount - 1);
             for (int keyColumnIndex = 0; keyColumnIndex < Schema_->GetKeyColumnCount(); ++keyColumnIndex) {
                 KeyBuilder_.AddValue(lastKey[keyColumnIndex]);
             }

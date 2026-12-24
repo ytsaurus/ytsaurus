@@ -9,6 +9,9 @@
 #include <yt/yql/providers/ytflow/integration/proto/yt.pb.h>
 
 #include <yt/yql/providers/ytflow/provider/yql_ytflow_configuration.h>
+#include <yt/yql/providers/ytflow/provider/yql_ytflow_constants.h>
+
+#include <yql/essentials/core/yql_opt_utils.h>
 
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 
@@ -187,14 +190,33 @@ protected:
         return output;
     }
 
-    TExprNode::TPtr MakeMap(const TExprNode::TPtr& output)
+    TExprNode::TPtr MakeMap(
+        const TExprNode::TPtr& output,
+        bool shuffleByMessageId = false,
+        bool groupByPayload = true)
     {
+        auto settings = Ctx_.NewList(Pos_, {});
+
+        if (shuffleByMessageId) {
+            settings = AddSetting(
+                *settings,
+                Pos_,
+                TString(SHUFFLE_BY_MESSAGE_ID_SETTING),
+                nullptr,
+                Ctx_);
+        }
+
+        TVector<TStringBuf> groupByColumns;
+        if (groupByPayload) {
+            groupByColumns.push_back("payload");
+        }
+
         return Build<TYtflowSwiftMap>(Ctx_, Pos_)
             .World(Ctx_.NewWorld(Pos_))
             .Sources().Add(TExprBase(output)).Build()
-            .Settings().Build()
+            .Settings(TCoNameValueTupleList(std::move(settings)))
             .Lambda(MakeLambda())
-            .GroupByColumns().Add<TCoAtom>().Value("payload").Build().Build()
+            .GroupByColumns(MakeAtomList(Pos_, groupByColumns, Ctx_))
             .Done().Ptr();
     }
 
@@ -319,6 +341,61 @@ protected:
         }
     }
 };
+
+TEST_F(TPipelineStreamsTest, MessageIdShuffleOnlyChangesGroupingHash)
+{
+    auto source = MakeOutput(MakeSourceMap());
+    auto payloadShuffle = MakeOutput(MakeMap(source));
+    auto uniformShuffle = MakeOutput(MakeMap(
+        source,
+        /*shuffleByMessageId=*/ true,
+        /*groupByPayload=*/ false));
+
+    auto payloadAndUniformShuffle = MakeOutput(MakeMap(
+        source,
+        /*shuffleByMessageId=*/ true));
+
+    auto spec = BuildSpec({
+        MakeSink(payloadShuffle),
+        MakeSink(uniformShuffle),
+        MakeSink(payloadAndUniformShuffle),
+    });
+
+    THashSet<std::string> expressions;
+    for (auto& [_, computation] : spec->Computations) {
+        if (computation->ComputationClassName != "NYql::NYtflow::TSwiftMap") {
+            continue;
+        }
+
+        auto& columns = computation->GroupBySchema->Columns();
+
+        ASSERT_FALSE(columns.empty());
+        ASSERT_TRUE(columns.front().Expression());
+        EXPECT_EQ(columns.front().Name(), "hash");
+
+        auto& expression = *columns.front().Expression();
+        expressions.insert(expression);
+
+        if (expression == "farm_hash([$message_id])") {
+            EXPECT_EQ(columns.size(), 1u);
+        } else {
+            ASSERT_EQ(columns.size(), 2u);
+            EXPECT_EQ(columns.back().Name(), "payload");
+        }
+    }
+
+    EXPECT_EQ(expressions, (THashSet<std::string>{
+        "farm_hash([payload])",
+        "farm_hash([$message_id])",
+        "farm_hash([payload],[$message_id])",
+    }));
+
+    ASSERT_FALSE(spec->Streams.empty());
+    for (auto& [_, stream] : spec->Streams) {
+        ASSERT_EQ(stream->Schema->Columns().size(), 1u);
+        EXPECT_EQ(stream->Schema->Columns().front().Name(), "payload");
+    }
+}
 
 TEST_F(TPipelineStreamsTest, ComputationPrefixAppliesAcrossFanOut)
 {
@@ -742,8 +819,12 @@ void PrepareTransformForPipelineValidation(
     // This key-visitor-only input is a minimal validation harness, not planner output
     // intended for execution. It avoids introducing unrelated global stream wiring.
     computationSpec->GroupBySchema = NYT::New<TTableSchema>(std::vector<TColumnSchema>{
-        TColumnSchema("hash", EValueType::Uint64, ESortOrder::Ascending),
+        TColumnSchema(
+            "hash",
+            EValueType::Uint64,
+            NYT::NTableClient::ESortOrder::Ascending),
     });
+
     computationSpec->KeyVisitorStreams.emplace(
         NYT::NFlow::TStreamId("validation-input"),
         NYT::New<NYT::NFlow::TKeyVisitorStreamSpec>());

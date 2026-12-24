@@ -1043,6 +1043,14 @@ public:
                 !BridgeProxyGroupId && !BridgePileId;
         }
 
+        bool NeedsMirror3dcRecoveryBeforeBridgeConversion() const {
+            using NKikimrBlobStorage::TDataCenterState;
+            using NKikimrBlobStorage::TGroupState;
+            const auto config = GetMirror3dcConfiguration();
+            return ErasureSpecies == TErasureType::ErasureMirror3dc && (config.State != TGroupState::NORMAL ||
+                std::ranges::any_of(config.Realms, [](auto state) { return state != TDataCenterState::INCLUDED; }));
+        }
+
         // the bridged group being made ordinary one (its pool is not bridged anymore) keeps its authority part only,
         // the part in the pile is going away then
         bool IsBridgePartDropped(TBridgePileId bridgePileId, bool poolBridgeMode) const {
@@ -1468,7 +1476,18 @@ public:
         Table::DDisk::Type DDisk = false;
         Table::PersistentBufferAllocationMode::Type PersistentBufferAllocationMode = NKikimrBlobStorage::BALANCED;
         TMaybe<Table::VDiskHeapAllocatorNumLeadingDisks::Type> VDiskHeapAllocatorNumLeadingDisks;
+        TMaybe<Table::VDiskFreshLogoBlobBTreeNumLeadingDisks::Type> VDiskFreshLogoBlobBTreeNumLeadingDisks;
         TMaybe<Table::TargetInvariant::Type> TargetInvariant;
+        TMaybe<Table::MinHugeBlobSizeInBytes::Type> MinHugeBlobSizeInBytes;
+
+        void FillVDiskOverrides(auto *pb) const {
+            if (VDiskHeapAllocatorNumLeadingDisks) {
+                pb->SetVDiskHeapAllocatorNumLeadingDisks(*VDiskHeapAllocatorNumLeadingDisks);
+            }
+            if (VDiskFreshLogoBlobBTreeNumLeadingDisks) {
+                pb->SetVDiskFreshLogoBlobBTreeNumLeadingDisks(*VDiskFreshLogoBlobBTreeNumLeadingDisks);
+            }
+        }
 
         void SetGroupGeometry(const NKikimrBlobStorage::TGroupGeometry& geometry) {
             RealmLevelBegin = geometry.GetRealmLevelBegin();
@@ -1590,8 +1609,10 @@ public:
                     Table::BackupPileName,
                     Table::DDisk,
                     Table::VDiskHeapAllocatorNumLeadingDisks,
+                    Table::VDiskFreshLogoBlobBTreeNumLeadingDisks,
                     Table::PersistentBufferAllocationMode,
                     Table::TargetInvariant,
+                    Table::MinHugeBlobSizeInBytes,
                     TInlineTable<TUserIds, Schema::BoxStoragePoolUser>
                 > adapter(
                     &TStoragePoolInfo::Name,
@@ -1622,8 +1643,10 @@ public:
                     &TStoragePoolInfo::BackupPileName,
                     &TStoragePoolInfo::DDisk,
                     &TStoragePoolInfo::VDiskHeapAllocatorNumLeadingDisks,
+                    &TStoragePoolInfo::VDiskFreshLogoBlobBTreeNumLeadingDisks,
                     &TStoragePoolInfo::PersistentBufferAllocationMode,
                     &TStoragePoolInfo::TargetInvariant,
+                    &TStoragePoolInfo::MinHugeBlobSizeInBytes,
                     &TStoragePoolInfo::UserIds
                 );
             callback(&adapter);
@@ -2171,6 +2194,7 @@ public:
     TActorId GroupStateActorId;
     using TGroupPolicyStepResult = std::expected<std::optional<TMirror3dcGroupConfiguration>, TString>;
     TGroupPolicyStepResult GetGroupPolicyStep(const TGroupInfo& group, const TMirror3dcGroupConfiguration& current) const;
+    bool AllowsMirror3dcStateManagement(const TGroupInfo& group, const TStoragePoolInfo& pool) const;
     void UpdateGroupStateActor(TGroupId groupId);
 
     TActorId ClusterBalanceActorId;
@@ -3167,6 +3191,7 @@ public:
     };
 
     std::map<TGroupId, TStaticGroupInfo> StaticGroups;
+    NKikimrBridge::EStorageMode StaticStorageMode = NKikimrBridge::STORAGE_MODE_UNSPECIFIED;
 
     struct TStaticVSlotInfo {
         const TVDiskID VDiskId;

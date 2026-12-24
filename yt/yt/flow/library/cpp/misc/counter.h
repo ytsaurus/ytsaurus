@@ -1,11 +1,53 @@
 #pragma once
 
-#include <yt/yt/core/misc/ema_counter.h>
+#include <util/datetime/base.h>
+
+#include <optional>
 
 namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Common observation history for counters updated at the same timestamps.
+class TEmaWindow
+{
+public:
+    //! Advance once before updating all values. Returns the time since the previous observation.
+    TDuration Advance(TInstant now, TDuration window);
+
+    TDuration GetObservedTime() const;
+    TInstant GetLastUpdate() const;
+
+private:
+    friend class TEmaCounterValue;
+
+    std::optional<TInstant> LastUpdate_;
+    TDuration ObservedTime_;
+    TDuration LastInterval_;
+    double ObservedWindows_ = 0;
+    double ObservedWeight_ = 0;
+    double Decay_ = 1;
+    double IntervalWeight_ = 0;
+};
+
+//! A new value has zero increments throughout the window's previous history.
+class TEmaCounterValue
+{
+public:
+    void Update(double total, const TEmaWindow& window);
+    void Inc(double delta, const TEmaWindow& window);
+
+    double GetTotal() const;
+    double GetRate(const TEmaWindow& window) const;
+
+private:
+    double Total_ = 0;
+    double Rate_ = 0;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+//! Rates are normalized over the observed history and become available after one full window.
 class TSimpleEmaCounter
 {
 public:
@@ -29,8 +71,10 @@ public:
     void SetWindow(TDuration window);
 
 private:
+    TDuration WindowDuration_;
+    TEmaWindow Window_;
+    TEmaCounterValue Value_;
     double Total_ = 0;
-    NYT::TEmaCounter<double, 1> Counter_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -7,6 +7,8 @@
 #include <yt/yt/flow/library/cpp/common/job_directory.h>
 #include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
 
+#include <yt/yt/core/misc/collection_helpers.h>
+
 namespace NYT::NFlow::NDescribe {
 
 using namespace NLogging;
@@ -213,7 +215,7 @@ void FillPerformanceMessage(
         auto partitionId = partitionDesc.Partition->PartitionId;
 
         if (partitionDesc.PartitionJobStatus && partitionDesc.PartitionJobStatus->CurrentJobStatus) {
-            const auto& ept = partitionDesc.PartitionJobStatus->CurrentJobStatus->EpochPartTimes;
+            const auto& ept = partitionDesc.PartitionJobStatus->CurrentJobStatus->epoch_part_times();
             if (!ept.empty()) {
                 double sum = 0.0;
                 for (const auto& [part, value] : ept) {
@@ -287,18 +289,22 @@ void FillPerformanceMessage(
         markdown.AppendString("\n");
     }
 
-    // Helper structure to store partition limit data.
-    struct TPartitionLimitData
+    struct TLimitSummary
     {
-        TPartitionId PartitionId;
-        TJobEntityLimitStatus LimitStatus;
+        i64 Used = 0;
+        i64 Pending = 0;
+        i64 Limit = 0;
+        TPartitionId MaxPartitionId;
+        std::string_view MaxStreamId;
+        double MaxUsage = 0;
+        const TJobStatus::TJobEntityLimitStatus* MaxStatus = nullptr;
     };
 
     // Helper function to collect and process limits (both input and output).
     auto collectAndProcessLimits = [&] (
-        const std::function<const THashMap<std::string, THashMap<TStreamId, TJobEntityLimitStatus>>&(const TPartitionIntermediateDescription&)>& limitsGetter,
+        const auto& limitsGetter,
         const TString& sectionName) {
-        THashMap<TLimitType, std::vector<TPartitionLimitData>> limitsByType;
+        THashMap<TLimitType, TLimitSummary> limitsByType;
         i64 partitionCount = 0;
         i64 partitionsWithoutJobStatus = 0;
 
@@ -312,8 +318,23 @@ void FillPerformanceMessage(
             if (partitionDesc.PartitionJobStatus && partitionDesc.PartitionJobStatus->CurrentJobStatus) {
                 const auto& limits = limitsGetter(partitionDesc);
                 for (const auto& [limitType, streamLimits] : limits) {
-                    for (const auto& [streamId, limitStatus] : streamLimits) {
-                        limitsByType[limitType].push_back({partitionDesc.Partition->PartitionId, limitStatus});
+                    for (const auto& [streamId, limitStatus] : streamLimits.streams()) {
+                        auto& summary = limitsByType[limitType];
+                        summary.Used += limitStatus.used();
+                        summary.Pending += limitStatus.pending();
+                        summary.Limit += limitStatus.limit();
+
+                        // Break ties within the first maximal partition independently of protobuf map order.
+                        auto usage = computeUsage(limitStatus.used(), limitStatus.limit());
+                        const auto partitionId = partitionDesc.Partition->PartitionId;
+                        if (!summary.MaxStatus || usage > summary.MaxUsage ||
+                            (usage == summary.MaxUsage && partitionId == summary.MaxPartitionId && std::string_view(streamId) > summary.MaxStreamId))
+                        {
+                            summary.MaxUsage = usage;
+                            summary.MaxPartitionId = partitionId;
+                            summary.MaxStreamId = streamId;
+                            summary.MaxStatus = &limitStatus;
+                        }
                     }
                 }
             } else {
@@ -345,18 +366,9 @@ void FillPerformanceMessage(
         markdown.AppendString("|------------|---------|------|---------|-------|\n");
 
         for (const auto& limitType : sortedLimitTypes) {
-            i64 totalUsed = 0;
-            i64 totalPending = 0;
-            i64 totalLimit = 0;
-
-            for (const auto& data : limitsByType[limitType]) {
-                totalUsed += data.LimitStatus.Used;
-                totalPending += data.LimitStatus.Pending.value_or(0);
-                totalLimit += data.LimitStatus.Limit;
-            }
-
-            TString usageStr = formatUsagePercentage(computeUsage(totalUsed, totalLimit));
-            markdown.AppendFormat("| %v | %v | %v | %v | %v |\n", limitType, usageStr, totalUsed, totalPending, totalLimit);
+            const auto& summary = GetOrCrash(limitsByType, limitType);
+            auto usage = formatUsagePercentage(computeUsage(summary.Used, summary.Limit));
+            markdown.AppendFormat("| %v | %v | %v | %v | %v |\n", limitType, usage, summary.Used, summary.Pending, summary.Limit);
         }
         markdown.AppendString("\n");
 
@@ -366,19 +378,14 @@ void FillPerformanceMessage(
         markdown.AppendString("|------------|---------|-----------------------------|------|---------|-------|\n");
 
         for (const auto& limitType : sortedLimitTypes) {
-            YT_VERIFY(!limitsByType[limitType].empty());
-            const auto& data = *MaxElementBy(
-                limitsByType[limitType],
-                [&computeUsage] (const TPartitionLimitData& data) -> double {
-                    return computeUsage(data.LimitStatus.Used, data.LimitStatus.Limit);
-                });
+            const auto& summary = GetOrCrash(limitsByType, limitType);
             markdown.AppendFormat("| %v | %v | %v | %v | %v | %v |\n",
                 limitType,
-                formatUsagePercentage(computeUsage(data.LimitStatus.Used, data.LimitStatus.Limit)),
-                data.PartitionId,
-                data.LimitStatus.Used,
-                data.LimitStatus.Pending.value_or(0),
-                data.LimitStatus.Limit);
+                formatUsagePercentage(summary.MaxUsage),
+                summary.MaxPartitionId,
+                summary.MaxStatus->used(),
+                summary.MaxStatus->pending(),
+                summary.MaxStatus->limit());
         }
         markdown.AppendString("\n");
         appendSkippedNote();
@@ -387,13 +394,13 @@ void FillPerformanceMessage(
     // Process input and output limits using the helper function.
     collectAndProcessLimits(
         [] (const TPartitionIntermediateDescription& desc) -> const auto& {
-            return desc.PartitionJobStatus->CurrentJobStatus->InputLimits;
+            return desc.PartitionJobStatus->CurrentJobStatus->input_limits();
         },
         "Input");
 
     collectAndProcessLimits(
         [] (const TPartitionIntermediateDescription& desc) -> const auto& {
-            return desc.PartitionJobStatus->CurrentJobStatus->OutputLimits;
+            return desc.PartitionJobStatus->CurrentJobStatus->output_limits();
         },
         "Output");
 

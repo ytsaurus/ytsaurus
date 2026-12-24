@@ -69,6 +69,7 @@ public:
 
 public:
     static constexpr auto InputAcknowledgementPolicy = EInputAcknowledgementPolicy::AfterDependentOutputs;
+    static constexpr bool EmitsOriginOrderedOutput = true;
 
     TComputationStatusPtr GetStatus() override;
 

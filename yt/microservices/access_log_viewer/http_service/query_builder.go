@@ -299,9 +299,9 @@ func GetFromClause(request AccessLogRequest, snapshotRoot, logsTimezone string) 
 		return
 	}
 	if int64(request.End) > 0 {
-		clause = fmt.Sprintf("  ytTables(ytListLogTables('%s/%s', toDateTime(%d, '%s'), toDateTime(%d, '%s')))", snapshotRoot, request.Cluster, int64(request.Begin), logsTimezone, int64(request.End), logsTimezone)
+		clause = fmt.Sprintf("  ytTables(ytListLogTables('%s/%s', toString(toDateTime(%d, '%s')), toString(toDateTime(%d, '%s'))))", snapshotRoot, request.Cluster, int64(request.Begin), logsTimezone, int64(request.End), logsTimezone)
 	} else {
-		clause = fmt.Sprintf("  ytTables(ytListLogTables('%s/%s', toDateTime(%d, '%s')))", snapshotRoot, request.Cluster, int64(request.Begin), logsTimezone)
+		clause = fmt.Sprintf("  ytTables(ytListLogTables('%s/%s', toString(toDateTime(%d, '%s'))))", snapshotRoot, request.Cluster, int64(request.Begin), logsTimezone)
 	}
 	return
 }

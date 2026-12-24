@@ -231,7 +231,7 @@ TEST_F(TJournalTest, Write)
     for (bool multiplexed : {true, false}) {
         auto journalId = MakeRandomId(NObjectClient::EObjectType::JournalChunk, NObjectClient::TCellTag(1));
 
-        auto changelog = WaitForFast(journalManager->CreateChangelog(journalId, multiplexed, TWorkloadDescriptor{}))
+        auto changelog = WaitForFast(journalManager->CreateChangelog(journalId, {.EnableMultiplexing = multiplexed}))
             .ValueOrThrow();
 
         auto r0 = TSharedRef::FromString(std::string("r0"));
@@ -257,7 +257,7 @@ TEST_F(TJournalTest, SealReplicaAfterRecoveringOrphanedSeal)
 
     location = ChunkStore_->Locations().front();
     auto journalManager = location->GetJournalManager();
-    auto changelog = WaitFor(journalManager->CreateChangelog(descriptor.Id, /*enableMultiplexing*/ false, {}))
+    auto changelog = WaitFor(journalManager->CreateChangelog(descriptor.Id))
         .ValueOrThrow();
     WaitFor(changelog->Close())
         .ThrowOnError();
@@ -275,7 +275,7 @@ class TMockJournalDispatcher
 {
 public:
     MOCK_METHOD(TFuture<NHydra::IFileChangelogPtr>, OpenJournal, (const TStoreLocationPtr&, TChunkId), (override));
-    MOCK_METHOD(TFuture<NHydra::IFileChangelogPtr>, CreateJournal, (const TStoreLocationPtr&, TChunkId, bool, const TWorkloadDescriptor&), (override));
+    MOCK_METHOD(TFuture<NHydra::IFileChangelogPtr>, CreateJournal, (const TStoreLocationPtr&, TChunkId, const TCreateJournalOptions&), (override));
     MOCK_METHOD(TFuture<void>, RemoveJournal, (const TJournalChunkPtr&, bool), (override));
     MOCK_METHOD(bool, IsJournalSealed, (const TStoreLocationPtr&, TChunkId), (const, override));
     MOCK_METHOD(TFuture<void>, SealJournal, (TJournalChunkPtr), (override));
@@ -382,7 +382,7 @@ TEST_F(TChunkFragmentPreparationTest, ConcurrentPrepareToReadChunkFragments)
     auto location = ChunkStore_->Locations().front();
     NNode::TChunkDescriptor descriptor;
     descriptor.Id = MakeRandomId(NObjectClient::EObjectType::JournalChunk, NObjectClient::TCellTag(1));
-    auto changelog = WaitFor(location->GetJournalManager()->CreateChangelog(descriptor.Id, /*enableMultiplexing*/ false, {}))
+    auto changelog = WaitFor(location->GetJournalManager()->CreateChangelog(descriptor.Id))
         .ValueOrThrow();
     WaitFor(changelog->Append({TSharedRef::FromString(std::string("fragment"))})).ThrowOnError();
     WaitFor(changelog->Flush()).ThrowOnError();
@@ -420,7 +420,7 @@ TEST_F(TChunkFragmentPreparationTest, PrepareRetriesAfterOpenFailure)
     auto location = ChunkStore_->Locations().front();
     NNode::TChunkDescriptor descriptor;
     descriptor.Id = MakeRandomId(NObjectClient::EObjectType::JournalChunk, NObjectClient::TCellTag(1));
-    auto changelog = WaitFor(location->GetJournalManager()->CreateChangelog(descriptor.Id, /*enableMultiplexing*/ false, {}))
+    auto changelog = WaitFor(location->GetJournalManager()->CreateChangelog(descriptor.Id))
         .ValueOrThrow();
     WaitFor(changelog->Append({TSharedRef::FromString(std::string("fragment"))})).ThrowOnError();
     WaitFor(changelog->Flush()).ThrowOnError();
@@ -511,7 +511,7 @@ TEST_F(TChunkFragmentPreparationTest, PrepareReusesWeakChangelog)
     auto location = ChunkStore_->Locations().front();
     NNode::TChunkDescriptor descriptor;
     descriptor.Id = MakeRandomId(NObjectClient::EObjectType::JournalChunk, NObjectClient::TCellTag(1));
-    auto changelog = WaitFor(location->GetJournalManager()->CreateChangelog(descriptor.Id, /*enableMultiplexing*/ false, {}))
+    auto changelog = WaitFor(location->GetJournalManager()->CreateChangelog(descriptor.Id))
         .ValueOrThrow();
     WaitFor(changelog->Append({TSharedRef::FromString(std::string("fragment"))})).ThrowOnError();
     WaitFor(changelog->Flush()).ThrowOnError();
@@ -550,7 +550,7 @@ TEST_F(TChunkFragmentPreparationTest, ReadBlockRangeAndPreparePreservePublishedC
     NNode::TChunkDescriptor descriptor;
     descriptor.Id = MakeRandomId(NObjectClient::EObjectType::JournalChunk, NObjectClient::TCellTag(1));
     auto createChangelog = [&] (TChunkId id, std::string payload) {
-        auto changelog = WaitFor(location->GetJournalManager()->CreateChangelog(id, false, {}))
+        auto changelog = WaitFor(location->GetJournalManager()->CreateChangelog(id))
             .ValueOrThrow();
         WaitFor(changelog->Append({TSharedRef::FromString(std::move(payload))})).ThrowOnError();
         WaitFor(changelog->Flush()).ThrowOnError();

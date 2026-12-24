@@ -375,6 +375,12 @@ enum class EBlockEngineMode {
     Force /* "force" */,
 };
 
+enum class EEmptyStructDistinctMode {
+    Legacy /* "legacy" */,
+    Fail /* "fail" */,
+    New /* "new" */,
+};
+
 enum class EDecimalConversionMode {
     WithoutCommonTypeFixup /* "without_common_type_fixup" */,
     WithCommonTypeFixup /* "with_common_type_fixup" */,
@@ -416,6 +422,10 @@ struct TEvaluationStats {
 struct TLineageSettings {
     bool DistinctReadSchemas() const {
         return Flags.contains("distinctreadschemas");
+    }
+
+    bool FixFlattenColumns() const {
+        return Flags.contains("fixflattencolumns");
     }
 
     THashSet<TString> Flags;
@@ -525,6 +535,8 @@ struct TTypeAnnotationContext: public TThrRefBase {
     bool WindowNewPipeline = true;
     bool ForceDq = false;
     bool DqCaptured = false; // TODO: Add before/after recapture transformers
+    // The current run or the recorded capture encountered DQ fallback.
+    bool IsDqFallback = false;
     bool EnableEvaluateExprCache = false;
     EFallbackPolicy DqFallbackPolicy = EFallbackPolicy::Default;
     bool StrictTableProps = true;
@@ -533,7 +545,9 @@ struct TTypeAnnotationContext: public TThrRefBase {
     bool CaseInsensitiveNamedArgs = false;
     ui32 FolderSubDirsLimit = 1000;
     bool UseBlocks = false;
+    bool SimulateUseBlocks = false;
     EBlockEngineMode BlockEngineMode = EBlockEngineMode::Disable;
+    TMaybe<EEmptyStructDistinctMode> EmptyStructDistinctMode;
     TMaybe<bool> PgEmitAggApply;
     IArrowResolver::TPtr ArrowResolver;
     TFileStoragePtr FileStorage;
@@ -566,6 +580,8 @@ struct TTypeAnnotationContext: public TThrRefBase {
     NYT::TNode FlexibleStats = NYT::TNode::CreateMap();
     TLineageStats LineageStats;
     TLineageSettings LineageSettings;
+    // Report comparison failures after stages that can trigger DQ fallback.
+    bool HasLineageReplayMismatch = false;
     bool FuzzUntypedLambda = false;
     bool FuzzUniversal = false;
     TRuntimeSettings::TConstPtr RuntimeSettings;

@@ -443,6 +443,7 @@ impl<'a> DCtx<'a> {
     }
 }
 
+/// zstd writes the parameters it selected (`k`, `d`, ...) back into `params`.
 pub fn train_dictionary_fastcover(
     dict_buffer: &mut Vec<u8>,
     samples_buffer: &[u8],
@@ -456,7 +457,7 @@ pub fn train_dictionary_fastcover(
             samples_buffer.as_ptr() as *const _,
             samples_sizes.as_ptr(),
             samples_sizes.len() as _,
-            params,
+            params as *mut _,
         )
     };
     if unsafe { zstd_sys::ZDICT_isError(zresult) } != 0 {

@@ -31,6 +31,7 @@
 #include <yt/yt/core/misc/proc.h>
 
 #include <yt/yt/core/concurrency/periodic_executor.h>
+#include <yt/yt/core/concurrency/scheduler_api.h>
 
 #include <util/string/strip.h>
 
@@ -249,7 +250,7 @@ void TGpuManager::Start()
         TestGpuInfoUpdateExecutor_->Start();
     }
 
-    RdmaDeviceInfoUpdateExecutor_->Start();
+    FirstRdmaPollFinished_ = RdmaDeviceInfoUpdateExecutor_->StartAndGetFirstExecutedEvent();
 
     Bootstrap_->SubscribePopulateAlerts(
         BIND_NO_PROPAGATE(&TGpuManager::PopulateAlerts, MakeStrong(this)));
@@ -617,10 +618,11 @@ void TGpuManager::BuildOrchid(NYson::IYsonConsumer* consumer) const
 {
     YT_ASSERT_THREAD_AFFINITY_ANY();
 
+    auto networkPriority = CurrentNetworkPriority_.load(std::memory_order::relaxed);
     BuildYsonFluently(consumer).BeginMap()
         .Item("gpu_infos").Value(GetGpuInfoMap())
         .Item("rdma_devices").Value(GetRdmaDevices())
-        .Item("current_network_priority").Value(CurrentNetworkPriority_)
+        .Item("current_network_priority").Value(networkPriority)
     .EndMap();
 }
 
@@ -788,21 +790,31 @@ void TGpuManager::ApplyNetworkPriority(std::optional<TNetworkPriority> networkPr
         return;
     }
 
-    TNetworkPriority newNetworkPriority = networkPriority.value_or(DefaultNetworkPriority);
+    const bool testResource = StaticConfig_->Testing->TestResource;
+    if (!testResource && FirstRdmaPollFinished_ && !FirstRdmaPollFinished_.IsSet()) {
+        WaitUntilSet(
+            FirstRdmaPollFinished_,
+            TWaitOptions{.AlwaysYieldFiber = false}.WithTimeout(config->ApplyNetworkServiceLevelTimeout));
+    }
+
+    // The allocating GPU policy assigns nonzero SL only to full-host allocations,
+    // which reserve all GPUs on the node for one job at a time.
+    auto newNetworkPriority = networkPriority.value_or(DefaultNetworkPriority);
+    auto currentNetworkPriority = CurrentNetworkPriority_.load(std::memory_order::relaxed);
 
     YT_TLOG_DEBUG("Applying network priority")
-        .With("Old", CurrentNetworkPriority_)
+        .With("Old", currentNetworkPriority)
         .With("New", networkPriority);
 
-    if (newNetworkPriority == CurrentNetworkPriority_) {
+    if (newNetworkPriority == currentNetworkPriority) {
         return;
     }
     // TODO(renadeen): Move this to testing GPU provider.
-    if (StaticConfig_->Testing->TestResource) {
+    if (testResource) {
         NLogging::LogStructuredEventFluently(Logger(), NLogging::ELogLevel::Info)
             .Item("event_type").Value("apply_network_priority_in_test")
             .Item("network_priority").Value(newNetworkPriority);
-        CurrentNetworkPriority_ = newNetworkPriority;
+        CurrentNetworkPriority_.store(newNetworkPriority, std::memory_order::relaxed);
         return;
     }
 
@@ -814,6 +826,12 @@ void TGpuManager::ApplyNetworkPriority(std::optional<TNetworkPriority> networkPr
             rdmaDeviceIds.push_back(device.DeviceId);
         }
     }
+    if (rdmaDeviceIds.empty()) {
+        return;
+    }
+
+    // The provider may apply the new priority even if the request times out.
+    CurrentNetworkPriority_.store(std::nullopt, std::memory_order::relaxed);
     try {
         GpuInfoProvider_.Acquire()->ApplyNetworkServiceLevel(
             std::move(rdmaDeviceIds),
@@ -825,7 +843,7 @@ void TGpuManager::ApplyNetworkPriority(std::optional<TNetworkPriority> networkPr
         return;
     }
 
-    CurrentNetworkPriority_ = newNetworkPriority;
+    CurrentNetworkPriority_.store(newNetworkPriority, std::memory_order::relaxed);
 }
 
 std::vector<std::string> TGpuManager::GetRequiredHostPaths() const

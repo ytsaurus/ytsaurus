@@ -54,6 +54,30 @@ struct TComputationInvokesProcessFunctionSync<T, std::void_t<decltype(T::Invokes
     : public std::bool_constant<T::InvokesProcessFunctionSync>
 { };
 
+//! Detects the optional `static constexpr bool EmitsOriginOrderedOutput` marker a computation sets
+//! when its outputs of one origin are distributed and replayed in message id order (defaults to false).
+template <class T, class = void>
+struct TComputationEmitsOriginOrderedOutput
+    : public std::false_type
+{ };
+
+template <class T>
+struct TComputationEmitsOriginOrderedOutput<T, std::void_t<decltype(T::EmitsOriginOrderedOutput)>>
+    : public std::bool_constant<T::EmitsOriginOrderedOutput>
+{ };
+
+//! Detects the optional `static constexpr bool SupportsFrontierDeduplication` marker a computation sets
+//! when it deduplicates its input through the input store (defaults to false).
+template <class T, class = void>
+struct TComputationSupportsFrontierDeduplication
+    : public std::false_type
+{ };
+
+template <class T>
+struct TComputationSupportsFrontierDeduplication<T, std::void_t<decltype(T::SupportsFrontierDeduplication)>>
+    : public std::bool_constant<T::SupportsFrontierDeduplication>
+{ };
+
 //! Detects the optional `static constexpr bool ReplayStable` marker an ordered source sets when
 //! re-reading an offset range returns the same records (defaults to false).
 template <class T, class = void>
@@ -115,6 +139,14 @@ public:
         const TDynamicComputationContextPtr& dynamicContext);
 
     EInputAcknowledgementPolicy GetInputAcknowledgementPolicy(TStringBuf typeName) const;
+
+    //! Whether the registered computation class |typeName| declares origin-ordered output; false
+    //! for an unregistered class.
+    bool EmitsOriginOrderedOutput(TStringBuf typeName) const;
+
+    //! Whether the registered computation class |typeName| supports frontier input deduplication; false
+    //! for an unregistered class.
+    bool SupportsFrontierDeduplication(TStringBuf typeName) const;
 
     //! Instantiates the process function registered under |name|. Throws if |name| is unknown.
     IProcessFunctionBasePtr CreateProcessFunction(
@@ -338,6 +370,8 @@ private:
         bool RequiresProcessingFunction = false;
         //! The computation runs the hosted function's sync phase (validated at spec-parse time).
         bool InvokesProcessFunctionSync = false;
+        bool EmitsOriginOrderedOutput = false;
+        bool SupportsFrontierDeduplication = false;
         EInputAcknowledgementPolicy InputAcknowledgementPolicy = EInputAcknowledgementPolicy::Unknown;
     };
 

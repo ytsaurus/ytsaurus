@@ -2,6 +2,8 @@
 
 #include <yt/yt/core/test_framework/framework.h>
 
+#include <cmath>
+
 namespace NYT::NFlow {
 namespace {
 
@@ -49,8 +51,7 @@ TEST(TSimpleEmaCounterTest, ResetRatePreservesTotalAndConfiguredWindow)
             EXPECT_EQ(counter.GetLastRate(), reference.GetLastRate());
         }
         ASSERT_TRUE(counter.GetLastRate());
-        EXPECT_GT(*counter.GetLastRate(), 80);
-        EXPECT_LT(*counter.GetLastRate(), 100);
+        EXPECT_DOUBLE_EQ(*counter.GetLastRate(), 100);
         EXPECT_DOUBLE_EQ(counter.GetTotal(), 19000);
     }
 }
@@ -84,10 +85,13 @@ TEST(TSimpleEmaCounterTest, ExplicitZeroObservationReducesRate)
     counter.Inc(30000, start + TDuration::Seconds(30));
     ASSERT_TRUE(counter.GetLastRate());
     const auto before = *counter.GetLastRate();
-    ASSERT_GT(before, 800);
-    counter.Inc(0, start + TDuration::Seconds(30 * 2));
-    EXPECT_LT(*counter.GetLastRate(), before / 7);
-    EXPECT_GT(*counter.GetLastRate(), before / 8);
+    EXPECT_DOUBLE_EQ(before, 1000);
+    const auto now = start + TDuration::Seconds(60);
+    const auto decayed = counter.GetDecayedRate(now);
+    counter.Inc(0, now);
+    ASSERT_TRUE(counter.GetLastRate());
+    EXPECT_DOUBLE_EQ(*counter.GetLastRate(), before / (1 + std::exp(2.0)));
+    EXPECT_EQ(counter.GetLastRate(), decayed);
     EXPECT_DOUBLE_EQ(counter.GetTotal(), 30000);
 }
 
@@ -101,8 +105,8 @@ TEST(TSimpleEmaCounterTest, UnchangedTotalIsAZeroObservation)
     ASSERT_TRUE(counter.GetLastRate());
     const auto before = *counter.GetLastRate();
     counter.Update(30000, start + period * 2);
-    EXPECT_LT(*counter.GetLastRate(), before / 7);
-    EXPECT_GT(*counter.GetLastRate(), before / 8);
+    ASSERT_TRUE(counter.GetLastRate());
+    EXPECT_DOUBLE_EQ(*counter.GetLastRate(), before / (1 + std::exp(2.0)));
     EXPECT_EQ(counter.GetLastRate(), counter.GetDecayedRate(start + period * 2));
     EXPECT_DOUBLE_EQ(counter.GetTotal(), 30000);
 }
@@ -133,11 +137,66 @@ TEST(TSimpleEmaCounterTest, IrregularObservationsUseTheirWholeIntervals)
     for (int i = 0; i < 100; ++i) {
         elapsed += i % 2 ? 18 : 12;
         counter.Update(300000.0 * elapsed, start + TDuration::Seconds(elapsed));
-        if (i >= 20) {
+        if (elapsed < 30) {
+            EXPECT_FALSE(counter.GetLastRate());
+        } else {
             ASSERT_TRUE(counter.GetLastRate());
-            EXPECT_NEAR(*counter.GetLastRate(), 300000, 1);
+            EXPECT_NEAR(*counter.GetLastRate(), 300000, 1e-8);
         }
     }
+}
+
+TEST(TSimpleEmaCounterTest, WindowChangePreservesObservedWeights)
+{
+    const auto start = TInstant::Zero();
+    TSimpleEmaCounter counter(TDuration::Seconds(10));
+    counter.Update(0, start);
+    counter.Inc(1000, start + TDuration::Seconds(10));
+    counter.SetWindow(TDuration::Seconds(30));
+    EXPECT_FALSE(counter.GetLastRate());
+
+    const auto now = start + TDuration::Seconds(30);
+    counter.Inc(1500, now);
+    counter.Inc(500, now);
+    ASSERT_TRUE(counter.GetLastRate());
+    EXPECT_DOUBLE_EQ(*counter.GetLastRate(), 100);
+    EXPECT_EQ(counter.GetDecayedRate(start), counter.GetLastRate());
+}
+
+TEST(TSimpleEmaCounterTest, RepeatedTimestampAddsToLastIntervalWithoutExtraDecay)
+{
+    const auto start = TInstant::Zero();
+    const auto window = TDuration::Seconds(30);
+    TSimpleEmaCounter counter(window);
+    counter.Update(0, start);
+    counter.Inc(300, start + window);
+
+    auto singleUpdate = counter;
+    const auto now = start + 2 * window;
+    singleUpdate.Inc(90, now);
+    counter.Inc(60, now);
+    counter.Inc(30, now);
+    ASSERT_TRUE(counter.GetLastRate());
+    ASSERT_TRUE(singleUpdate.GetLastRate());
+    EXPECT_DOUBLE_EQ(*counter.GetLastRate(), *singleUpdate.GetLastRate());
+}
+
+TEST(TSimpleEmaCounterTest, OlderObservationDoesNotChangeRateBaseline)
+{
+    const auto start = TInstant::Zero();
+    const auto window = TDuration::Seconds(30);
+    TSimpleEmaCounter counter(window);
+    counter.Update(0, start);
+    counter.Update(300, start + window);
+
+    auto reference = counter;
+    counter.Update(500, start);
+    EXPECT_DOUBLE_EQ(counter.GetTotal(), 500);
+    EXPECT_EQ(counter.GetDecayedRate(start + 2 * window), reference.GetDecayedRate(start + 2 * window));
+
+    counter.Update(600, start + 2 * window);
+    reference.Update(600, start + 2 * window);
+    EXPECT_EQ(counter.GetLastRate(), reference.GetLastRate());
 }
 
 TEST(TSimpleEmaCounterTest, ResumedWorkDoesNotEraseObservedIdle)

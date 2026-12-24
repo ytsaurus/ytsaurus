@@ -603,6 +603,30 @@ func TestTestServiceWithTLS(t *testing.T) {
 	})
 }
 
+func TestClient_CppWithoutChecksums(t *testing.T) {
+	for _, network := range []string{"tcp", "unix"} {
+		t.Run(network, func(t *testing.T) {
+			var config BusServerConfig
+			if network == "tcp" {
+				config.GenerateChecksums = ptr.Bool(false)
+			}
+			addr, stop := StartTestServiceWithConfig(t, network, config)
+			defer stop()
+			c := NewTestServiceClient(addr, WithNetwork(network))
+			defer func() {
+				c.Close()
+				<-c.conn.Done()
+			}()
+
+			var attachments [][]byte
+			_, err := c.RegularAttachments(t.Context(), &testservice.TReqRegularAttachments{},
+				WithAttachmentStrings("one", "two"), WithResponseAttachments(&attachments))
+			require.NoError(t, err)
+			require.Equal(t, [][]byte{[]byte("one_"), []byte("two_")}, attachments)
+		})
+	}
+}
+
 func TestClient_WithNetwork(t *testing.T) {
 	defer goleak.VerifyNone(t)
 

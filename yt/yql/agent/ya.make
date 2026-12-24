@@ -51,6 +51,7 @@ PEERDIR(
     yt/yql/library/token_service
     yt/yql/plugin
     yt/yql/plugin/native
+    yt/yql/plugin/process
     yt/yql/plugin/qtworker
 
     yql/essentials/public/langver

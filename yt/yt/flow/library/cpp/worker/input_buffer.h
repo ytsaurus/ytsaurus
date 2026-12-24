@@ -12,7 +12,20 @@
 
 #include <yt/yt/library/profiling/sensor.h>
 
+#include <library/cpp/yt/compact_containers/compact_vector.h>
+
 namespace NYT::NFlow::NWorker {
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TOfferTiming
+{
+    TDuration RecalculationPeriod;
+    TDuration GCTimeout;
+};
+
+TOfferTiming MakeOfferTiming(const TDynamicMessageDistributorSpec& spec);
+TOfferTiming GetDefaultOfferTiming();
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -25,17 +38,19 @@ struct IInputBuffer
     using TConnectionStreamOffer = std::vector<TConnectionStreamOfferBucket>; // Sorted in reversed order.
     using TConnectionOffer = THashMap<TStreamId, TConnectionStreamOffer>;
 
-    virtual void Reconfigure(TDynamicComputationSpecPtr dynamicSpec) = 0;
+    using TConnectionLimits = std::vector<TStreamGrant>;
+    using TMessageBatches = TCompactVector<std::vector<TInputMessageConstPtr>, 1>;
+
+    struct TPushResult
+    {
+        std::vector<EMessageDeliveryState> DeliveryStates;
+        TConnectionLimits ConnectionLimits;
+    };
+
+    //! Applies the new batch settings and ends any delay before the next fetch.
+    virtual void Reconfigure(TDynamicComputationSpecPtr dynamicSpec, bool allInputsDrained) = 0;
     virtual void UpdateMessageTransferingInfo(TMessageTransferingInfoPtr messageTransferingInfo) = 0;
 
-    // Returns instant result (accepted/declined) and if accepted, calls #onProcessed when message is processed.
-    virtual TFuture<std::vector<EMessageDeliveryState>> AddMessages(
-        TGuid connectionId,
-        std::vector<TInputMessageConstPtr> messages,
-        TOnProcessedCallback onProcessed) = 0;
-
-    virtual void AddConnectionOffer(TGuid connectionId, TConnectionOffer offer) = 0;
-    virtual TFuture<THashMap<TStreamId, i64>> GetConnectionLimits(TGuid connectionId) = 0;
     // Pass-by-value so the caller can `std::move` ownership in; the implementation moves the
     // deque through Passed() into the SerializedInvoker BIND closure, avoiding a copy.
     virtual void MarkPersisted(std::deque<TMessageId> messageIds) = 0;
@@ -55,6 +70,21 @@ struct IInputBuffer
     virtual TSystemTimestamp GetMinOrderingKey() = 0;
 
     virtual const TComputationId& GetComputationId() = 0;
+
+    //! Whether to attach available source IDs to incoming messages for frontier deduplication.
+    /*!
+     *  \note Thread affinity: any
+     */
+    virtual bool NeedsMessageSources() const = 0;
+
+    //! Applies the offer, admits each batch in order and returns the resulting connection limits.
+    //! Calls |onProcessed| when accepted messages are processed.
+    virtual TFuture<TPushResult> PushMessages(
+        TGuid connectionId,
+        TConnectionOffer offer,
+        TMessageBatches batches,
+        TOnProcessedCallback onProcessed,
+        TOfferTiming offerTiming = GetDefaultOfferTiming()) = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(IInputBuffer);

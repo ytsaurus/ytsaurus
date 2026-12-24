@@ -44,19 +44,19 @@ void AccumulateLimits(
 // Stream ids the spec does not declare for this computation (absent from |streamGraphIds|) are
 // skipped, so partitions of different computations sharing a global stream never collide.
 void AggregateLimits(
-    const THashMap<std::string, THashMap<TStreamId, TJobEntityLimitStatus>>& jobLimits,
+    const auto& jobLimits,
     const TPartitionId& partitionId,
     const THashMap<TStreamId, TGraphEntityId>& streamGraphIds,
     THashMap<TGraphEntityId, THashMap<std::string, TStreamLimitStats>>& computationStats)
 {
     for (const auto& [limitType, streamLimits] : jobLimits) {
-        for (const auto& [rawStreamId, status] : streamLimits) {
-            const auto* streamGraphId = streamGraphIds.FindPtr(rawStreamId);
+        for (const auto& [rawStreamId, status] : streamLimits.streams()) {
+            const auto* streamGraphId = streamGraphIds.FindPtr(TStreamId(rawStreamId));
             if (!streamGraphId) {
                 continue;
             }
 
-            AccumulateLimits(computationStats[*streamGraphId][limitType], status, partitionId);
+            AccumulateLimits(computationStats[*streamGraphId][limitType], NYT::FromProto<TJobEntityLimitStatus>(status), partitionId);
         }
     }
 }
@@ -115,8 +115,8 @@ void FillGraphLimits(
             }
             const auto& partitionId = partitionDescription.Partition->PartitionId;
             const auto& jobStatus = *partitionDescription.PartitionJobStatus->CurrentJobStatus;
-            AggregateLimits(jobStatus.InputLimits, partitionId, inputStreamGraphIds, computation.InputLimitStats);
-            AggregateLimits(jobStatus.OutputLimits, partitionId, outputStreamGraphIds, computation.OutputLimitStats);
+            AggregateLimits(jobStatus.input_limits(), partitionId, inputStreamGraphIds, computation.InputLimitStats);
+            AggregateLimits(jobStatus.output_limits(), partitionId, outputStreamGraphIds, computation.OutputLimitStats);
         }
     }
 }
@@ -610,12 +610,12 @@ void FillExtendedStreams(const TFlowViewPtr& flowView, TPipelineDescription& pip
             return label;
         };
 
-        auto label = appendDuration(appendWriterBlocked(MakeEdgeLabel(limitStats, streamId), /*bold*/ false));
+        auto label = appendDuration(appendWriterBlocked(MakeEdgeLabel(limitStats, streamId, /*boldOverThreshold*/ true), /*bold*/ true));
         if (!label.empty()) {
+            auto streamName = streamId.Underlying().substr(StreamPrefix.size());
             auto& message = edge.Messages.emplace_back();
-            message.Text = "buffers: " + label;
-            message.MarkdownText = "buffers: " +
-                appendDuration(appendWriterBlocked(MakeEdgeLabel(limitStats, streamId, /*boldOverThreshold*/ true), /*bold*/ true));
+            message.Text = Format("Buffers: %v", streamName);
+            message.MarkdownText = std::move(label);
             message.Level = edge.BackpressureDetected ? ELogLevel::Warning : ELogLevel::Info;
         }
         return edge;

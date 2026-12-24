@@ -24,6 +24,7 @@ from yt.yt.tools.pod_size_actualization.optimization.scripts.shared import (
 MEDIUM = ContainerType(name="medium", cpu_limit=16.0, mem_limit=100.0, net_limit=400.0)
 EXPECTED_PRODUCTION_CLUSTERS = {
     "arnold",
+    "euler",
     "freud",
     "hahn",
     "keynes",
@@ -31,6 +32,8 @@ EXPECTED_PRODUCTION_CLUSTERS = {
     "markov",
     "pythia",
     "seneca-klg",
+    "seneca-moz",
+    "seneca-nrg",
     "seneca-sas",
     "seneca-vla",
     "vanga",
@@ -63,6 +66,17 @@ def test_every_cluster_group_is_priced(group):
 
 def test_all_production_clusters_are_configured():
     assert set(cfg.cluster_to_group_map()) == EXPECTED_PRODUCTION_CLUSTERS
+    assert cfg.ACTIVE_CLUSTERS == {
+        "euler",
+        "kolmogorov",
+        "markov",
+        "pythia",
+        "seneca-klg",
+        "seneca-moz",
+        "seneca-nrg",
+        "seneca-vla",
+        "vanga",
+    }
 
 
 def test_the_most_used_resource_is_the_most_expensive():

@@ -27,8 +27,8 @@ DEFINE_REFCOUNTED_TYPE(TVersionedBlobStorageConfig)
 
 struct TStoredBlob
 {
-    ui32 FormatVersion;
-    ui64 Generation;
+    ui32 FormatVersion = 0;
+    ui64 Generation = 0;
     std::string Data;
 };
 
@@ -45,6 +45,7 @@ public:
 private:
     const std::string Path_;
     const TVersionedBlobStorageConfigPtr Config_;
+
     bool DirectoryPrepared_ = false;
 
     void Rotate(ui64 currentGeneration) const;

@@ -37,8 +37,7 @@ public:
         AddHandler(0, &TCoFilterNullMembers::Match, HNDL(FilterNullMembers<TCoFilterNullMembers>));
         AddHandler(0, &TCoSkipNullMembers::Match, HNDL(FilterNullMembers<TCoSkipNullMembers>));
         AddHandler(1, &TYtflowReadWrap::Match, HNDL(ExtractMembersOverReadWrapMultiUsage));
-        AddHandler(1, &TYtflowMap::Match, HNDL(MapOverHoppingAggregate));
-        AddHandler(1, &TYtflowTransformMap::Match, HNDL(TransformCombineMapOverSourceMap));
+        AddHandler(1, &TYtflowTransformMap::Match, HNDL(TransformMapOverSourceMap));
         AddHandler(1, &TCoExtractMembers::Match, HNDL(ExtractMembersOverOutput));
         AddHandler(1, &TCoNth::Match, HNDL(NthOverOutput));
         AddHandler(1, &TYtflowPersistentSink::Match, HNDL(PersistentSinkWithSortedYtSink));
@@ -48,17 +47,16 @@ public:
     }
 
 private:
-    TMaybeNode<TExprBase> TransformCombineMapOverSourceMap(
+    TMaybeNode<TExprBase> TransformMapOverSourceMap(
         TExprBase node, TExprContext& ctx, const TGetParents& getParents
     ) {
         auto outerTransformMap = node.Cast<TYtflowTransformMap>();
+        auto& transformSettings = outerTransformMap.Settings().Ref();
         if (outerTransformMap.Sources().Size() != 1) {
             return node;
         }
 
-        if (outerTransformMap.GroupByColumns().Size() != 1 ||
-            outerTransformMap.GroupByColumns().Item(0).Value() != YTFLOW_INPUT_MESSAGE_ID_FIELD
-        ) {
+        if (!HasSetting(transformSettings, ALLOW_SOURCE_MAP_FUSE_SETTING)) {
             return node;
         }
 
@@ -108,19 +106,19 @@ private:
             return node;
         }
 
-        if (!HasSetting(innerSourceMap.Settings().Ref(), INJECT_INPUT_MESSAGE_ID_SETTING)) {
+        auto sourceSettings = RemoveSetting(
+            innerSourceMap.Settings().Ref(), HAS_PERSISTENT_SINK_SETTING, ctx);
+
+        auto fusedSettings = RemoveSettings(
+            transformSettings,
+            {SHUFFLE_BY_MESSAGE_ID_SETTING, ALLOW_SOURCE_MAP_FUSE_SETTING},
+            ctx);
+
+        auto otherSettings = RemoveSetting(
+            *fusedSettings, HAS_PERSISTENT_SINK_SETTING, ctx);
+
+        if (!sourceSettings->Children().empty() || !otherSettings->Children().empty()) {
             return node;
-        }
-
-        for (const auto& settings : {innerSourceMap.Settings(), outerTransformMap.Settings()}) {
-            auto filteredSettings = RemoveSettings(
-                settings.Ref(),
-                {INJECT_INPUT_MESSAGE_ID_SETTING, HAS_PERSISTENT_SINK_SETTING},
-                ctx);
-
-            if (!filteredSettings->Children().empty()) {
-                return node;
-            }
         }
 
         return Build<TYtflowTransformSourceMap>(ctx, node.Pos())
@@ -128,7 +126,7 @@ private:
                 .Add({outerTransformMap.World(), innerSourceMap.World()})
                 .Build()
             .Sources(innerSourceMap.Sources())
-            .Settings(outerTransformMap.Settings())
+            .Settings(TCoNameValueTupleList(std::move(fusedSettings)))
             .Lambda<TCoLambda>()
                 .Args({"stream"})
                 .Body<TExprApplier>()
@@ -279,94 +277,6 @@ private:
             .Done();
     }
 
-    TMaybeNode<TExprBase> MapOverHoppingAggregate(
-        TExprBase node, TExprContext& ctx, const TGetParents& getParents
-    ) {
-        // TODO(ngc224): generalize code and move it into physical finalizing stage
-        auto outerMap = node.Cast<TYtflowMap>();
-
-        if (outerMap.Sources().Size() != 1) {
-            return node;
-        }
-
-        if (!IsSingleOutput(outerMap)) {
-            return node;
-        }
-
-        auto maybeInnerHoppingAggregate = outerMap.Sources().Item(0)
-            .Maybe<TYtflowOutput>().Operation()
-            .Maybe<TYtflowHoppingAggregate>();
-
-        if (!maybeInnerHoppingAggregate) {
-            return node;
-        }
-
-        auto innerHoppingAggregate = maybeInnerHoppingAggregate.Cast();
-
-        const auto* parents = getParents();
-        if (parents->at(innerHoppingAggregate.Raw()).size() != 1) {
-            return node;
-        }
-
-        const auto consumers = GetConsumersUnordered(innerHoppingAggregate, *parents);
-        if (!consumers || consumers->size() != 1) {
-            return node;
-        }
-
-        auto postprocessHelperLambda = Build<TCoLambda>(ctx, node.Pos())
-            .Args({"applyResult"})
-            .Body<TExprList>()
-                .Add<TExprApplier>()
-                    .Apply(outerMap.Lambda())
-                        .With<TCoNth>(0)
-                            .Tuple("applyResult")
-                            .Index()
-                                .Value(0)
-                                .Build()
-                            .Build()
-                        .Build()
-                .Add<TCoNth>()
-                    .Tuple("applyResult")
-                    .Index()
-                        .Value(1)
-                        .Build()
-                    .Build()
-                .Add<TCoNth>()
-                    .Tuple("applyResult")
-                    .Index()
-                        .Value(2)
-                        .Build()
-                    .Build()
-                .Build()
-            .Done();
-
-        return Build<TYtflowHoppingAggregate>(ctx, node.Pos())
-            .InitFrom(innerHoppingAggregate)
-            .World<TCoSync>()
-                .Add({outerMap.World(), innerHoppingAggregate.World()})
-                .Build()
-            .Sources(innerHoppingAggregate.Sources())
-            .Settings()
-                .Add(MergeSettings(
-                        innerHoppingAggregate.Settings().Ref(),
-                        outerMap.Settings().Ref(),
-                        ctx))
-                .Build()
-            .PostprocessLambda<TCoLambda>()
-                .Args({"key", "savedState", "maxHopStartTime"})
-                .Body<TExprApplier>()
-                    .Apply(postprocessHelperLambda)
-                        .With<TExprApplier>(0)
-                            .Apply(TCoLambda(innerHoppingAggregate.PostprocessLambda()))
-                                .With(0, "key")
-                                .With(1, "savedState")
-                                .With(2, "maxHopStartTime")
-                                .Build()
-                        .Build()
-                .Build()
-            .Done().Ptr();
-    }
-
     TMaybeNode<TExprBase> PersistentSinkWithSortedYtSink(TExprBase node, TExprContext& ctx) {
         auto persistentSink = node.Cast<TYtflowPersistentSink>();
 
@@ -390,12 +300,16 @@ private:
 
         if (auto maybeTransformMap = persistentSink.Output().Operation().Maybe<TYtflowTransformMap>()) {
             auto transformMap = maybeTransformMap.Cast();
+            auto& settings = transformMap.Settings().Ref();
             TVector<TString> groupByColumns;
             for (const auto& column : transformMap.GroupByColumns()) {
                 groupByColumns.push_back(column.StringValue());
             }
 
-            if (groupByColumns == keyColumns && IsIdentityLambda(transformMap.Lambda().Ref())) {
+            if (groupByColumns == keyColumns &&
+                !HasSetting(settings, SHUFFLE_BY_MESSAGE_ID_SETTING) &&
+                IsIdentityLambda(transformMap.Lambda().Ref()))
+            {
                 return node;
             }
         }

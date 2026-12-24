@@ -46,6 +46,7 @@ public:
 
     THashMap<std::string, std::shared_ptr<NYdb::NTopic::TTopicClient>> GetTopicClients();
     THashMap<std::string, TYdbClusterSnapshot> GetClusters();
+    const THashMap<std::string, TSystemTimestamp>& GetUnavailableClusters() const;
     std::optional<bool> IsFederated() const;
 
     const std::string& GetDatabase() const;
@@ -87,6 +88,7 @@ private:
     THashMap<std::string, std::shared_ptr<NYdb::NTopic::TTopicClient>> TopicClients_;
     // In-memory mirror of the last discovery answer, kept to log availability transitions once.
     THashSet<std::string> ReadOnlyEndpoints_;
+    THashMap<std::string, TSystemTimestamp> UnavailableClusters_;
     std::optional<bool> Federated_;
 
     NConcurrency::TPeriodicExecutorPtr Executor_;

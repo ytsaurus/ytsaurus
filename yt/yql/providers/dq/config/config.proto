@@ -188,6 +188,9 @@ message TDqConfig {
         // Values above 100 are logged and clamped to 100.
         // A zero target capacity disables the limit.
         optional uint32 LimitRunningTasksPerUserPercent = 10 [default = 0];
+
+        // Large requests from these users still count towards both limits and must satisfy MaxOperationsPerUser.
+        repeated string IgnoreMaxOperationsForUsers = 11;
     }
 
     optional TScheduler Scheduler = 10;

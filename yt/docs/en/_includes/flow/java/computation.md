@@ -344,7 +344,7 @@ output.addMessage(
                 .build());
 ```
 
-Default options use the message sequence number. Payload-hash and user-defined suffixes are supported only by Swift computations.
+See [Determinism requirement](../../../flow/concepts/swift.md#determinism) for when to choose a suffix and its restrictions.
 
 ## Spring Boot
 

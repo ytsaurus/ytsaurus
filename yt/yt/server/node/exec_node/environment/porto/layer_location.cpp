@@ -1618,7 +1618,7 @@ void TLayerLocation::RemoveLayers(
             /*async*/ false));
     }
 
-    auto removeResults = WaitFor(AllSetWithTimeout(std::move(removeFutures), timeout))
+    auto removeResults = WaitFor(AllSet(std::move(removeFutures), {.Timeout = timeout}))
         .ValueOrThrow();
 
     for (const auto& removeError : removeResults) {

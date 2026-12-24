@@ -15,7 +15,7 @@ namespace NKikimr::NPQ::NMLP {
 namespace {
 
 bool IsKafkaBatchDataChunk(const NKikimrPQClient::TDataChunk& proto) {
-    return proto.HasCodec() && proto.GetCodec() + 1 == static_cast<i32>(Ydb::Topic::CODEC_KAFKA_BATCH);
+    return proto.HasCodec() && proto.GetCodec() + 1 == static_cast<i32>(Ydb::Topic::CODEC_BATCH_KAFKA);
 }
 
 } // namespace
@@ -146,6 +146,7 @@ void TReaderActor::Handle(TEvPQ::TEvMLPReadResponse::TPtr& ev) {
 
     auto response = std::make_unique<TEvReadResponse>();
     response->BalancerTabletId = Info->Description.GetBalancerTabletID();
+    response->WaitDuration = TDuration::MilliSeconds(ev->Get()->Record.GetWaitDurationMs());
     for (auto& message : *ev->Get()->Record.MutableMessage()) {
         NKikimrPQClient::TDataChunk proto;
         bool res = proto.ParseFromString(message.GetData());

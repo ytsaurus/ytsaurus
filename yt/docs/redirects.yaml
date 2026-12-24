@@ -911,6 +911,31 @@ ru:
       to: /user-guide/problems/woodpeckers.md
       type: redirect
 
+    # YtSync
+    - from: /pando/yt_sync/legacy/index.md
+      to: /pando/yt_sync/index.md
+      type: redirect
+
+    - from: /pando/yt_sync/legacy/getting_started.md
+      to: /pando/yt_sync/getting_started.md
+      type: redirect
+
+    - from: /pando/yt_sync/legacy/usage.md
+      to: /pando/yt_sync/usage.md
+      type: redirect
+
+    - from: /pando/yt_sync/legacy/diff_test.md
+      to: /pando/yt_sync/diff_test.md
+      type: redirect
+
+    - from: /pando/yt_sync/legacy/settings.md
+      to: /pando/yt_sync/settings.md
+      type: redirect
+
+    - from: /pando/yt_sync/legacy/scenarios.md
+      to: /pando/yt_sync/scenarios.md
+      type: redirect
+
     # Flow published URL cleanup (YTFLOW-718)
     - from: /yandex-specific/flow/(.*)
       to: /flow/$1

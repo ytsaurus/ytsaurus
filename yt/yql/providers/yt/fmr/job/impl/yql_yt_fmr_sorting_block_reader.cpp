@@ -1,5 +1,7 @@
 #include "yql_yt_fmr_sorting_block_reader.h"
 
+#include <util/generic/array_ref.h>
+
 namespace NYql::NFmr {
 
 TFmrSortingBlockReader::TFmrSortingBlockReader(

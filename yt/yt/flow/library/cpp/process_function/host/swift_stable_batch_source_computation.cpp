@@ -276,13 +276,15 @@ void TSwiftStableBatchSourceComputation::DoExecute(const IComputationRunContextP
                 TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Input.WatermarkAlignment", EEpochPartKind::Waiting));
                 YT_TLOG_INFO("Watermark unaligned epoch")
                     .With("PartitionReadWatermark", partitionReadWatermark);
-                TDelayedExecutor::WaitForDuration(dynamicSpec->EmptyBatchBackoff);
+
+                WaitForEpochBackoff(dynamicSpec->EmptyBatchBackoff);
             } else if (!windowCheck) {
                 TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Input.ReadWindow", EEpochPartKind::Waiting));
                 YT_TLOG_INFO("Read window by alignment timestamp is too long")
                     .With("Window", OrderedSource_->GetAlignmentTimestampWindow())
                     .With("MaxWindow", GetDynamicParameters()->MaxReadWindow);
-                TDelayedExecutor::WaitForDuration(dynamicSpec->EmptyBatchBackoff);
+
+                WaitForEpochBackoff(dynamicSpec->EmptyBatchBackoff);
             } else {
                 WaitForBackoff(dynamicSpec, outputLimitsCheckResult, /*emptyInput*/ true);
             }

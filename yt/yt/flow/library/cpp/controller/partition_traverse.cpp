@@ -5,6 +5,8 @@
 
 #include <yt/yt/flow/library/cpp/partitioning/partitioning_coordinator.h>
 
+#include <algorithm>
+
 namespace NYT::NFlow::NController {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -13,7 +15,7 @@ namespace {
 
 void ResolveTimerReadyWatermarks(
     const TComputationSpecPtr& spec,
-    const std::vector<TNodeTraverseDataPtr>& partitionTraverseData,
+    const std::vector<TTraverseSnapshot>& partitionTraverseData,
     const TNodeTraverseDataPtr& acceptedTraverseData,
     const TPipelineWatermarkHistory& watermarkHistory,
     TSystemTimestamp now)
@@ -25,8 +27,13 @@ void ResolveTimerReadyWatermarks(
         // Resolved per partition: merging trigger timestamps across partitions first would pair
         // one partition's due timers with another partition's creation times.
         for (const auto& node : partitionTraverseData) {
-            const auto& stream = GetOrCrash(node->Streams, streamId);
-            auto candidate = ResolvePartitionReadyWatermark(condition, stream->MinTriggerTimestamp, stream->SystemWatermark, watermarkHistory, now);
+            const auto& stream = node.GetStream(streamId);
+            auto candidate = ResolvePartitionReadyWatermark(
+                condition,
+                YT_OPTIONAL_FROM_PROTO(stream, min_trigger_timestamp, TSystemTimestamp),
+                TSystemTimestamp(stream.system_watermark()),
+                watermarkHistory,
+                now);
             if (!candidate) {
                 unknown = true;
                 break;
@@ -44,60 +51,60 @@ void ResolveTimerReadyWatermarks(
     }
 }
 
-THashMap<TStreamId, TStreamTraverseDataMetricsPtr> ComputeStreamMetrics(
-    const std::vector<TNodeTraverseDataPtr>& traverseData)
+TNodeTraverseDataPtr MergePartitions(
+    const std::vector<TTraverseSnapshot>& nodes,
+    THashMap<TStreamId, TStreamTraverseDataMetricsPtr>* metrics)
 {
-    struct TMinMaxTimestamps
-    {
-        TSystemTimestamp Min = InfinitySystemTimestamp;
-        TSystemTimestamp Max = ZeroSystemTimestamp;
+    auto merged = New<TNodeTraverseData>();
+    if (nodes.empty()) {
+        return merged;
+    }
+
+    // All reports have the same sorted stream IDs. Only the aggregate outlives this pass.
+    const auto& streams = nodes.front()->streams();
+    merged->ReportTime = TSystemTimestamp(nodes.front()->report_time());
+    for (const auto& node : nodes) {
+        merged->ReportTime = std::min(merged->ReportTime, TSystemTimestamp(node->report_time()));
+
+        THROW_ERROR_EXCEPTION_UNLESS(node->streams().values_size() == streams.ids_size(), "Different streams sizes");
+    }
+
+    auto difference = [] (TSystemTimestamp min, TSystemTimestamp max) -> double {
+        if (min == InfinitySystemTimestamp || min == ZeroSystemTimestamp) {
+            return -1;
+        }
+        return max.Underlying() - min.Underlying();
     };
 
-    THashMap<TStreamId, TStreamTraverseDataMetricsPtr> metrics;
-
-    auto computeMinMaxDifference = [&] (auto&& getter, auto&& setter) {
-        THashMap<TStreamId, TMinMaxTimestamps> streamTimestamps;
-        for (const auto& nodeTraverseData : traverseData) {
-            for (const auto& [streamId, streamTraverseData] : nodeTraverseData->Streams) {
-                auto& timestamps = streamTimestamps[streamId];
-                timestamps.Min = std::min(timestamps.Min, getter(streamTraverseData));
-                timestamps.Max = std::max(timestamps.Max, getter(streamTraverseData));
-            }
+    auto scratch = New<TStreamTraverseData>();
+    for (int index = 0; index < streams.ids_size(); ++index) {
+        auto streamId = TStreamId(streams.ids(index));
+        auto stream = New<TStreamTraverseData>();
+        FromProto(stream.Get(), streams.values(index));
+        if (stream->ReadyWatermarkUnknown) {
+            stream->ReadyWatermark.reset();
         }
-        for (const auto& [streamId, timestamps] : streamTimestamps) {
-            auto& streamMetrics = metrics[streamId];
-            if (!streamMetrics) {
-                streamMetrics = New<TStreamTraverseDataMetrics>();
-            }
-            if (timestamps.Min == InfinitySystemTimestamp || timestamps.Min == ZeroSystemTimestamp) {
-                // If there is no partitions or some partitions has uninitialized watermark.
-                setter(streamMetrics, -1);
-            } else {
-                setter(streamMetrics, timestamps.Max.Underlying() - timestamps.Min.Underlying());
-            }
-        }
-    };
-    computeMinMaxDifference(
-        [] (const auto& streamTraverseData) {
-            return streamTraverseData->SystemWatermark;
-        },
-        [] (auto& metrics, double value) {
-            metrics->SystemWatermarkMinMaxDifference = value;
-        });
-    computeMinMaxDifference(
-        [] (const auto& streamTraverseData) {
-            return streamTraverseData->EventWatermark;
-        },
-        [] (auto& metrics, double value) {
-            metrics->EventWatermarkMinMaxDifference = value;
-        });
 
-    return metrics;
+        auto maxSystem = stream->SystemWatermark;
+        auto maxEvent = stream->EventWatermark;
+        for (int partitionIndex = 1; partitionIndex < std::ssize(nodes); ++partitionIndex) {
+            FromProto(scratch.Get(), nodes[partitionIndex]->streams().values(index));
+            maxSystem = std::max(maxSystem, scratch->SystemWatermark);
+            maxEvent = std::max(maxEvent, scratch->EventWatermark);
+            InPlaceMergeStreamTraverseData(stream, scratch, EInflightMerge::Sum, /*allowPartial*/ true);
+        }
+        auto spread = New<TStreamTraverseDataMetrics>();
+        spread->SystemWatermarkMinMaxDifference = difference(stream->SystemWatermark, maxSystem);
+        spread->EventWatermarkMinMaxDifference = difference(stream->EventWatermark, maxEvent);
+        metrics->emplace(streamId, std::move(spread));
+        merged->Streams.emplace(streamId, std::move(stream));
+    }
+    return merged;
 }
 
 std::optional<TSystemTimestamp> ComputeReadAlignmentEventWatermark(
     const TComputationSpecPtr& spec,
-    const THashMap<TPartitionId, TNodeTraverseDataPtr>& traverseData,
+    const THashMap<TPartitionId, TTraverseSnapshot>& traverseData,
     const TNodeTraverseDataPtr& acceptedTraverseData,
     const THashSet<TKey>& excludedKeys,
     const TFlowViewPtr& flowView)
@@ -121,11 +128,11 @@ std::optional<TSystemTimestamp> ComputeReadAlignmentEventWatermark(
         }
         hasEligiblePartitions = true;
         for (const auto& outputStreamId : spec->OutputStreamIds) {
-            auto streamIt = node->Streams.find(outputStreamId);
-            if (streamIt == node->Streams.end()) {
+            const auto* stream = FindJobStream(node->streams(), outputStreamId.Underlying());
+            if (!stream) {
                 return std::nullopt;
             }
-            eligibleEventWatermark = std::min(eligibleEventWatermark, streamIt->second->EventWatermark);
+            eligibleEventWatermark = std::min(eligibleEventWatermark, TSystemTimestamp(stream->event_watermark()));
         }
     }
     if (!hasExcludedPartitions || !hasEligiblePartitions) {
@@ -175,13 +182,13 @@ TNodeTraverseDataPtr MakeFuturePartitionsTraverse(
 
 TPartitionTraverseResult AggregatePartitionTraverse(
     const TComputationId& computationId,
-    const THashMap<TPartitionId, TNodeTraverseDataPtr>& traverseData,
+    const THashMap<TPartitionId, TTraverseSnapshot>& traverseData,
     const TNodeTraverseDataPtr& currentTraverseData,
     const TFlowViewPtr& flowView,
     const NPartitioning::TSourceProgress& sourceProgress)
 {
     const auto& spec = GetOrCrash(flowView->State->ExecutionSpec->PipelineSpec->GetValue()->Computations, computationId);
-    THashMap<TPartitionId, TNodeTraverseDataPtr> relevantTraverseData;
+    THashMap<TPartitionId, TTraverseSnapshot> relevantTraverseData;
     const bool usesSourcePartitioning = !spec->SourceStreams.empty();
     auto& partitions = flowView->State->ExecutionSpec->Layout->Partitions;
     for (const auto& [partitionId, node] : traverseData) {
@@ -203,7 +210,7 @@ TPartitionTraverseResult AggregatePartitionTraverse(
         computationId);
 
     TPartitionTraverseResult result;
-    std::vector<TNodeTraverseDataPtr> preparedTraverseData;
+    std::vector<TTraverseSnapshot> preparedTraverseData;
     if (!spec->SourceStreams.empty() && spec->WatermarkStrategy->WatermarkGenerator) {
         TNodesByAvailabilityGroupBySource grouped;
         for (const auto& [partitionId, node] : relevantTraverseData) {
@@ -215,15 +222,21 @@ TPartitionTraverseResult AggregatePartitionTraverse(
         preparedTraverseData = ApplyEventWatermarkComputeRule(
             grouped,
             spec,
-            &result.SourcePolicy);
+            &result.SourcePolicy,
+            sourceProgress.UnavailableGroups);
     } else {
         preparedTraverseData = GetValues(relevantTraverseData);
     }
     if (futurePartitionsTraverse) {
-        preparedTraverseData.push_back(std::move(futurePartitionsTraverse));
+        auto future = TTraverseSnapshot::FromNode(*futurePartitionsTraverse);
+        if (!preparedTraverseData.empty()) {
+            const bool sameStreams = std::ranges::equal(future->streams().ids(), preparedTraverseData.front()->streams().ids());
+
+            THROW_ERROR_EXCEPTION_UNLESS(sameStreams, "Future partitions have different streams");
+        }
+        preparedTraverseData.push_back(std::move(future));
     }
-    result.StreamMetrics = ComputeStreamMetrics(preparedTraverseData);
-    auto merged = MergeNodeTraverseData(preparedTraverseData);
+    auto merged = MergePartitions(preparedTraverseData, &result.StreamMetrics);
     result.AcceptedTraverseData = AdvanceNodeTraverseData(currentTraverseData, merged);
     ResolveTimerReadyWatermarks(
         spec,

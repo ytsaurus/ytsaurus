@@ -16,6 +16,7 @@ PEERDIR(
 )
 
 SRCS(
+    gpu_manager_ut.cpp
     pending_downloads_tracker_ut.cpp
 )
 

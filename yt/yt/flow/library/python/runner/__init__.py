@@ -37,14 +37,21 @@ _FLOW_BIN_ENV_VAR = "YT_FLOW_BIN"
 
 def parse_launch_args(argv):
     """Return ``(config_path, flow_bin)`` from ``--config`` / ``--flow-bin`` (either may be None)."""
+    options = parse_launch_options(argv)
+    return options.config, options.flow_bin
+
+
+def parse_launch_options(argv):
+    """Read the companion launcher options from argv."""
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--config", default=None)
     parser.add_argument("--flow-bin", dest="flow_bin", default=None)
+    parser.add_argument("--dump-config", action="store_true")
     args, _ = parser.parse_known_args(argv[1:])
-    return args.config, args.flow_bin
+    return args
 
 
-def launch(config_path, flow_bin, *, proto_external_states=None, joined_proto_external_states=None):
+def launch(config_path, flow_bin, *, dump_config=False, proto_external_states=None, joined_proto_external_states=None):
     """Enrich the pipeline config to ship this binary as the companion, then exec flow_server.
 
     ``flow_bin`` may be None: then ``$YT_FLOW_BIN`` is used.
@@ -81,7 +88,10 @@ def launch(config_path, flow_bin, *, proto_external_states=None, joined_proto_ex
 
     extended_config = _write_temp_yson(pipeline_config, "extended-pipeline.yson")
     log.info("Launching %s with extended config %s", flow_bin, extended_config)
-    os.execv(flow_bin, [flow_bin, "--config", extended_config])
+    argv = [flow_bin, "--config", extended_config]
+    if dump_config:
+        argv.append("--dump-config")
+    os.execv(flow_bin, argv)
 
 
 def _resolve_flow_bin(flow_bin):

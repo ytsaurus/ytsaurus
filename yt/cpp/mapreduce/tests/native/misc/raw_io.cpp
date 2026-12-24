@@ -1,11 +1,16 @@
 #include <yt/cpp/mapreduce/tests/yt_unittest_lib/yt_unittest_lib.h>
 
-#include <yt/cpp/mapreduce/interface/client.h>
 #include <yt/cpp/mapreduce/common/helpers.h>
+
+#include <yt/cpp/mapreduce/interface/client.h>
+#include <yt/cpp/mapreduce/interface/errors.h>
 
 #include <library/cpp/testing/gtest/gtest.h>
 
 #include <util/generic/maybe.h>
+
+#include <exception>
+#include <stdexcept>
 
 using namespace NYT;
 using namespace NYT::NTesting;
@@ -124,6 +129,25 @@ TEST(RawIo, RetryBeforeRead)
         EXPECT_EQ(res.AsList(),
             TNode::TListType(testFixture.GetData().begin() + 5, testFixture.GetData().end()));
     }
+}
+
+TEST(RawIo, RetryAfterAbort)
+{
+    TTestRawReaderFixture fixture(1);
+    auto reader = fixture.GetClient()->CreateRawReader(fixture.GetWorkingDir() + "/table", TFormat::YsonBinary());
+    char byte;
+    ASSERT_EQ(reader->Read(&byte, 1), 1u);
+    reader->Abort();
+    const auto aborted = reader->GetStatistics();
+    auto error = std::make_exception_ptr(std::runtime_error("Retry after abort"));
+
+    // With an active retry policy, cancellation is detected before sleeping.
+    EXPECT_THROW(reader->Retry(Nothing(), Nothing(), error), TInputStreamAbortedError);
+
+    // ResetRetries skips the backoff. Reopening must still fail before ReadTable.
+    reader->ResetRetries();
+    EXPECT_FALSE(reader->Retry(Nothing(), Nothing(), error));
+    EXPECT_TRUE(reader->GetStatistics() == aborted);
 }
 
 TEST(RawIo, RetryAfterRead)

@@ -11,6 +11,10 @@
 
 #include <yt/yt/core/misc/protobuf_helpers.h>
 
+#include <yt/yt/core/ytree/convert.h>
+
+#include <util/digest/city.h>
+
 namespace NYT::NFlow {
 
 using NYT::FromProto;
@@ -285,6 +289,21 @@ TInputMessage::TInputMessage(TMessage&& message, TKey key)
     ValidateMessage(*this, {.ValidateValues = false});
 }
 
+std::optional<TSourceId> TInputMessage::GetSourceId() const
+{
+    return std::nullopt;
+}
+
+TSourcedInputMessage::TSourcedInputMessage(TMessage&& message, TKey key, TSourceId sourceId)
+    : TInputMessage(std::move(message), std::move(key))
+    , SourceId(sourceId)
+{ }
+
+std::optional<TSourceId> TSourcedInputMessage::GetSourceId() const
+{
+    return SourceId;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 const TMessageMeta& TOutputMessage::GetMeta() const
@@ -434,6 +453,15 @@ TMessageId GenerateInheritedMessageId(const TMessageId& sourceMessageId, const T
         WriteBytes(out, std::string_view(offset.data(), offset.size()));
         return out;
     });
+}
+
+TSourceId ComputeSourceId(const TComputationId& computationId, const TKey& sourceKey)
+{
+    std::string buffer(computationId.Underlying());
+    buffer += '\0';
+    buffer += NYson::ConvertToYsonString(sourceKey, NYson::EYsonFormat::Binary).AsStringBuf();
+    const auto hash = CityHash128(buffer.data(), buffer.size());
+    return TSourceId(TGuid(Uint128Low64(hash), Uint128High64(hash)));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

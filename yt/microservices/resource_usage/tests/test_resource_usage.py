@@ -59,6 +59,14 @@ class TestResourceUsage(YTEnvSetup):
     ENABLE_RPC_PROXY = True
     NUM_RPC_PROXIES = 1
 
+    # With this option enabled, repeated ProcessSessions calls pile up in the ObjectService queue of the master,
+    # and GCCollect requests between tests wait behind them until they time out.
+    DELTA_DYNAMIC_MASTER_CONFIG = {
+        "object_service": {
+            "minimize_execute_latency": False,
+        },
+    }
+
     NUM_TEST_PARTITIONS = 2
     CLASS_TEST_LIMIT = 24 * 60
 

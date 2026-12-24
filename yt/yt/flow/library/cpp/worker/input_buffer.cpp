@@ -6,6 +6,28 @@ namespace NYT::NFlow::NWorker {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TOfferTiming MakeOfferTiming(const TDynamicMessageDistributorSpec& spec)
+{
+    auto scale = [] (TDuration duration, int multiplier) {
+        return duration.MicroSeconds() > TDuration::Max().MicroSeconds() / multiplier
+            ? TDuration::Max()
+            : duration * multiplier;
+    };
+
+    return {
+        .RecalculationPeriod = scale(spec.SendQueueBatchDuration, spec.OfferRecalculationPeriodMultiplier),
+        .GCTimeout = scale(spec.SendQueueBatchDuration + spec.PushMessagesTimeout, spec.OfferGCTimeoutMultiplier),
+    };
+}
+
+TOfferTiming GetDefaultOfferTiming()
+{
+    static const auto DefaultTiming = MakeOfferTiming(*New<TDynamicMessageDistributorSpec>());
+    return DefaultTiming;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 IInputBufferPtr CreateInputBuffer(
     TJobId jobId,
     NFlow::TStreamLimitUsageStateMap streamLimitUsageStates,

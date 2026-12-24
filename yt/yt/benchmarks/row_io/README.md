@@ -23,7 +23,7 @@ because its source chunk is written directly by a single-chunk writer.
 `<use_columnar_batch=%true;enable_integral_type_conversion=%false>arrow`.
 It converts referenced dictionary entries directly into batch-owned buffers.
 
-Columnar parsing requires a strict, unsorted schema without computed or hunk columns.
+Columnar parsing requires a strict schema without computed or hunk columns.
 Disable consumer type conversions and `enable_complex_types`; nested values must
 arrive as opaque YSON.
 
@@ -45,10 +45,11 @@ unused trailing sessions. The sequence overload of `ValidateOutput` checks check
 and keeps one expected-row cursor across chunks.
 
 The helper uses scan encoding, 256 KiB blocks, one compression worker, no compression
-or erasure, and disables computed columns, Skynet sharing, and digests. Its default
-desired chunk size is 256 MiB (the production non-erasure 2x size rule still applies).
-Other production thresholds remain active, including the 100 GiB desired chunk weight
-and 30 MiB maximum metadata size.
+or erasure, and disables computed columns, Skynet sharing, and digests. Sortedness
+is checked, and uniqueness is enforced when the supplied schema has unique keys.
+Its default desired chunk size is 256 MiB (the production non-erasure 2x size rule
+still applies). Other default thresholds remain active, including the 100 GiB
+desired chunk weight and 30 MiB maximum metadata size.
 
 Initial session construction remains outside manual timing. Parsing, validation,
 encoding, consumer flush, mid-stream rotations, and final close

@@ -6,7 +6,7 @@
         <tmp_path>/program.sql:<main>:7:6: Warning: At function: AssumeColumnOrderPartial, At function: Aggregate
         	FROM Input4
 	     ^
-            <tmp_path>/program.sql:<main>:7:6: Warning: At function: FlatMap, At lambda, At function: AsList, At function: AddMember
+            <tmp_path>/program.sql:<main>:7:6: Warning: At function: FlatMap, At lambda, At function: AsList, At function: AddMember, At function: PersistableRepr
             	FROM Input4
 	     ^
                 <tmp_path>/program.sql:<main>:8:33: Warning: At function: %

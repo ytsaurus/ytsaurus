@@ -8,7 +8,9 @@ from yt_commands import (
     start_transaction, commit_transaction, get_singular_chunk_id, write_file, read_hunks, remote_copy,
     write_journal, update_nodes_dynamic_config, raises_yt_error, copy, move, get_tablet_infos,
     get_account_disk_space_limit, set_account_disk_space_limit, create_dynamic_table, create_user, wait_for_tablet_state,
-    freeze_table, unmount_table, sync_control_chunk_replicator, sync_freeze_table, sync_unfreeze_table)
+    freeze_table, unmount_table, sync_control_chunk_replicator,
+    sync_freeze_table, sync_unfreeze_table,
+    set_node_banned, get_job_spec, with_breakpoint, wait_breakpoint, release_breakpoint)
 
 from yt_type_helpers import make_schema
 
@@ -5289,6 +5291,139 @@ class TestHunkValuesDictionaryCompression(TestSortedDynamicTablesHunks):
             command="cat",
         )
         assert read_table("//tmp/t_out") == rows
+
+    @authors("pavook")
+    def test_filter_input_node_directory_hunks_and_dictionary_compression(self):
+        update_nodes_dynamic_config(
+            value=True,
+            path="exec_node/job_controller/job_common/filter_input_node_directory",
+        )
+        banned_nodes = []
+        try:
+            sync_create_cells(1)
+            self._create_table(chunk_format="table_versioned_simple", replication_factor=1)
+            self._setup_for_value_dictionary_compression("//tmp/t")
+            sync_mount_table("//tmp/t")
+
+            hunk_rows = [{"key": i, "value": "value" + str(i) + "x" * 100} for i in range(100)]
+            insert_rows("//tmp/t", hunk_rows)
+            sync_flush_table("//tmp/t")
+
+            self._wait_value_dictionaries_built("//tmp/t", 1)
+            self._perform_forced_compaction("//tmp/t", "compaction")
+
+            store_chunk_ids = self._get_store_chunk_ids("//tmp/t")
+            data_hunk_chunk_ids = self._find_data_hunk_chunks("//tmp/t")
+            dictionary_chunk_ids = self._find_referenced_dictionary_hunk_chunks("//tmp/t", 2)
+            assert len(store_chunk_ids) >= 1
+            assert len(data_hunk_chunk_ids) >= 1
+            assert len(dictionary_chunk_ids) == 2
+
+            sync_unmount_table("//tmp/t")
+
+            prefetched_hunk_chunk_ids = {
+                ref["chunk_id"]
+                for cid in store_chunk_ids
+                for ref in get(f"#{cid}/@hunk_chunk_refs")
+            }
+            assert len(prefetched_hunk_chunk_ids) >= 1
+
+            create("table", "//tmp/t_prefix", attributes={
+                "replication_factor": 1,
+                "chunk_writer": {"block_size": 4096},
+            })
+            prefix_rows = [{"key": 1000 + i, "value": "p" * 1024} for i in range(256)]
+            write_table("//tmp/t_prefix", prefix_rows)
+            prefix_chunk_ids = get("//tmp/t_prefix/@chunk_ids")
+
+            def replicas_of(chunk_ids):
+                return {str(r) for cid in chunk_ids for r in get(f"#{cid}/@stored_replicas")}
+
+            expected_spec_chunk_ids = {
+                *prefix_chunk_ids,
+                *store_chunk_ids,
+                *prefetched_hunk_chunk_ids,
+            }
+            all_chunk_ids = expected_spec_chunk_ids | {*data_hunk_chunk_ids, *dictionary_chunk_ids}
+            for cid in all_chunk_ids:
+                wait(lambda: len(replicas_of([cid])) >= 1)
+
+            expected_spec_addresses = replicas_of(expected_spec_chunk_ids)
+            initial_replicas = replicas_of(all_chunk_ids)
+            exec_node = next(n for n in ls("//sys/cluster_nodes") if n not in initial_replicas)
+
+            create("table", "//tmp/t_out")
+            op = map(
+                track=False,
+                in_=["//tmp/t_prefix", "//tmp/t"],
+                out="//tmp/t_out",
+                command=with_breakpoint("BREAKPOINT; cat"),
+                spec={
+                    "ordered": True,
+                    "job_count": 1,
+                    "max_failed_job_count": 1,
+                    "scheduling_tag_filter": exec_node,
+                    "mapper": {"enable_input_table_index": False},
+                    "job_io": {
+                        "table_reader": {
+                            "fail_on_unresolved_node_id": True,
+                            "window_size": 1024,
+                            "group_size": 1024,
+                            "max_buffer_size": 2048,
+                            "max_parallel_readers": 1,
+                        },
+                    },
+                },
+            )
+
+            (job_id,) = wait_breakpoint(op)
+
+            job_spec = yson.loads(get_job_spec(job_id, omit_node_directory=False))
+            hunk_chunk_specs_count = sum(
+                len(ts.get("hunk_chunk_specs", []))
+                for ts in job_spec["job_spec_ext"]["input_table_specs"]
+            )
+            assert hunk_chunk_specs_count == len(prefetched_hunk_chunk_ids)
+
+            items = job_spec["job_spec_ext"]["input_node_directory"]["items"]
+            assert len(items) == len({item["node_id"] for item in items})
+            spec_addresses = {
+                entry["address"]
+                for item in items
+                for entry in item["node_descriptor"]["addresses"]["entries"]
+                if entry["network"] == "default"
+            }
+            assert spec_addresses == expected_spec_addresses
+            assert len(spec_addresses) < self.NUM_NODES
+            assert exec_node not in spec_addresses
+
+            target_rf = len(initial_replicas) + 2
+            set("//tmp/t_prefix/@replication_factor", target_rf)
+            set("//tmp/t/@replication_factor", target_rf)
+            for cid in all_chunk_ids:
+                wait(lambda: len(replicas_of([cid]) - initial_replicas) >= 2)
+
+            for node in initial_replicas:
+                set_node_banned(node, True)
+                banned_nodes.append(node)
+
+            for cid in all_chunk_ids:
+                wait(lambda: replicas_of([cid]).isdisjoint(initial_replicas))
+
+            release_breakpoint()
+            op.track()
+
+            assert_items_equal(read_table("//tmp/t_out"), prefix_rows + hunk_rows)
+        finally:
+            for node in banned_nodes:
+                set_node_banned(node, False)
+            for node in banned_nodes:
+                wait(lambda: get(f"//sys/cluster_nodes/{node}/@state") == "online")
+            wait(lambda: get("//sys/tablet_cell_bundles/default/@health") == "good")
+            update_nodes_dynamic_config(
+                value=False,
+                path="exec_node/job_controller/job_common/filter_input_node_directory",
+            )
 
     @authors("akozhikhov")
     @pytest.mark.parametrize("chunk_format", CHUNK_FORMATS)

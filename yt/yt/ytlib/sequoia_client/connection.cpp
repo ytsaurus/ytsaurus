@@ -42,12 +42,13 @@ public:
 
             auto guard = WriterGuard(Lock_);
             if (appliedConfig == Config_.Acquire()) {
-                DoReconfigure(std::move(groundClientFuture));
+                std::swap(GroundClientFuture_, groundClientFuture);
                 break;
             }
         }
 
         OnReconfigured_.Fire(appliedConfig);
+        LastReconfigurationTime_.store(TInstant::Now(), std::memory_order::release);
         YT_TLOG_DEBUG("Sequoia connection reconfigured");
     }
 
@@ -66,7 +67,7 @@ public:
 
     TInstant GetLastReconfigurationTime() const override
     {
-        return LastReconfigurationTime_.load(std::memory_order::relaxed);
+        return LastReconfigurationTime_.load(std::memory_order::acquire);
     }
 
     DEFINE_SIGNAL_OVERRIDE(void(const TSequoiaConnectionConfigPtr&), OnReconfigured);
@@ -77,7 +78,7 @@ private:
 
     YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, Lock_);
     TFuture<IClientPtr> GroundClientFuture_;
-    std::atomic<TInstant> LastReconfigurationTime_ = {};
+    std::atomic<TInstant> LastReconfigurationTime_ = TInstant::Now();
 
     TFuture<IClientPtr> GetGroundClientFuture()
     {
@@ -102,16 +103,9 @@ private:
                 continue;
             }
 
-            DoReconfigure(std::move(groundClientFuture));
+            std::swap(GroundClientFuture_, groundClientFuture);
             return GroundClientFuture_;
         }
-    }
-
-    void DoReconfigure(TFuture<IClientPtr>&& groundClientFuture)
-    {
-        YT_ASSERT_WRITER_SPINLOCK_AFFINITY(Lock_);
-        std::swap(GroundClientFuture_, groundClientFuture);
-        LastReconfigurationTime_.store(TInstant::Now(), std::memory_order::relaxed);
     }
 
     TFuture<IClientPtr> CreateGroundClientFuture(const TSequoiaConnectionConfigPtr& config) const

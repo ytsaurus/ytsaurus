@@ -1699,6 +1699,10 @@ private:
         }
         for (auto& candidate : firing) {
             auto inputTimer = New<TInputTimer>(std::move(candidate.Timer), Context_->KeySchema);
+            if (!stream->Triggered.Insert(inputTimer)) {
+                continue;
+            }
+
             stream->Offered.insert(inputTimer->MessageId);
             stream->ReadyByteSize += inputTimer->ByteSize;
             stream->OfferedCounter.Inc();
@@ -1707,7 +1711,6 @@ private:
             YT_TLOG_DEBUG("MessageLifeCycle.TimerStore: timer was triggered")
                 .With("MessageId", inputTimer->MessageId)
                 .With("StreamId", streamId);
-            InsertOrCrash(stream->Triggered, std::move(inputTimer));
         }
     }
 
@@ -1917,8 +1920,8 @@ private:
         }
         auto& page = *location.Page;
 
-        // A duplicate in a page that is not resident rewrites its row; the count of the page is
-        // reconciled when the page is loaded.
+        // Rewriting a cold row overcounts it. Only never-shared pages are reconciled on load;
+        // an overcount can retain empty shared pages in the catalogue.
         if (page.Resident) {
             i64 bytes = location.Family->Data.GetByteSize();
             if (!location.Family->Data.Insert(timer)) {

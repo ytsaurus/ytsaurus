@@ -260,15 +260,17 @@ private:
                 .Add(std::move(sources))
                 .Build()
             .Settings()
+                .Add<TCoNameValueTuple>()
+                    .Name()
+                        .Value(SHUFFLE_BY_MESSAGE_ID_SETTING)
+                        .Build()
+                    .Build()
                 .Build()
             .Lambda()
                 .Args({"stream"})
                 .Body("stream")
                 .Build()
             .GroupByColumns()
-                .Add<TCoAtom>()
-                    .Value(YTFLOW_INPUT_MESSAGE_ID_FIELD)
-                    .Build()
                 .Build()
             .Done();
 
@@ -632,7 +634,9 @@ private:
             TVector<TExprBase> outputItems;
 
             const auto& keysList = keysDescription.GetKeysList(ctx, node.Pos());
-            if (keysList.size() > 1) {
+            if (keysList.empty()) {
+                combineKeyType = ctx.MakeType<TDataExprType>(EDataSlot::Uint32);
+            } else if (keysList.size() > 1) {
                 TVector<const TTypeAnnotationNode*> keyTypes;
 
                 for (const auto& [index, key] : Enumerate(keysList)) {
@@ -984,10 +988,6 @@ private:
                         .Add(0, std::move(timeExtractorMapSource))
                         .Seal()
                     .List(2)
-                        .List(0)
-                            .Atom(0, "inject_input_message_id")
-                            .Atom(1, "")
-                            .Seal()
                         .Seal()
                     .Lambda(3)
                         .Param("stream")
@@ -1031,18 +1031,17 @@ private:
                 .Settings()
                     .Add<TCoNameValueTuple>()
                         .Name()
-                            .Value(INJECT_INPUT_MESSAGE_ID_SETTING)
+                            .Value(SHUFFLE_BY_MESSAGE_ID_SETTING)
                             .Build()
-                        .Value<TCoAtom>()
-                            .Value("")
+                        .Build()
+                    .Add<TCoNameValueTuple>()
+                        .Name()
+                            .Value(ALLOW_SOURCE_MAP_FUSE_SETTING)
                             .Build()
                         .Build()
                     .Build()
                 .Lambda(TCoLambda(combineLambda))
                 .GroupByColumns()
-                    .Add<TCoAtom>()
-                        .Value(YTFLOW_INPUT_MESSAGE_ID_FIELD)
-                        .Build()
                     .Build()
                 .Done();
 
@@ -1067,12 +1066,14 @@ private:
                     .Add(std::move(combineStatesMapSource))
                     .Build()
                 .Settings()
+                    .Add<TCoNameValueTuple>()
+                        .Name()
+                            .Value(SHUFFLE_BY_MESSAGE_ID_SETTING)
+                            .Build()
+                        .Build()
                     .Build()
                 .Lambda(TCoLambda(combineStatesLambda))
                 .GroupByColumns()
-                    .Add<TCoAtom>()
-                        .Value(YTFLOW_INPUT_MESSAGE_ID_FIELD)
-                        .Build()
                     .Build()
                 .Done();
 

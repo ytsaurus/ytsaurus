@@ -7,7 +7,9 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,7 +27,9 @@ type PemBlobConfig struct {
 }
 
 type BusServerConfig struct {
-	Port int `yson:"port"`
+	Port                 int    `yson:"port,omitempty"`
+	UnixDomainSocketPath string `yson:"unix_domain_socket_path,omitempty"`
+	GenerateChecksums    *bool  `yson:"generate_checksums,omitempty"`
 
 	EncryptionMode   *EncryptionMode `yson:"encryption_mode,omitempty"`
 	CA               *PemBlobConfig  `yson:"ca,omitempty"`
@@ -33,16 +37,24 @@ type BusServerConfig struct {
 	PrivateKey       *PemBlobConfig  `yson:"private_key,omitempty"`
 }
 
-func StartTestServiceWithConfig(t *testing.T, config BusServerConfig) (addr string, stop func()) {
+func StartTestServiceWithConfig(t *testing.T, network string, config BusServerConfig) (addr string, stop func()) {
 	t.Helper()
 
 	binary := GetTestServiceBinary(t)
-
-	port, err := tcptest.GetFreePort()
-	require.NoError(t, err, "unable to get free port")
-	addr = net.JoinHostPort("localhost", strconv.Itoa(port))
-
-	config.Port = port
+	if network == "unix" {
+		// Resolve relative paths before unixSocketPath changes the working directory.
+		path, err := exec.LookPath(binary)
+		require.NoError(t, err)
+		binary, err = filepath.Abs(path)
+		require.NoError(t, err)
+		addr = unixSocketPath(t)
+		config.UnixDomainSocketPath = addr
+	} else {
+		port, err := tcptest.GetFreePort()
+		require.NoError(t, err, "unable to get free port")
+		addr = net.JoinHostPort("localhost", strconv.Itoa(port))
+		config.Port = port
+	}
 
 	configText, err := yson.Marshal(&config)
 	require.NoError(t, err, "cannot marshal config")
@@ -54,28 +66,28 @@ func StartTestServiceWithConfig(t *testing.T, config BusServerConfig) (addr stri
 
 	require.NoError(t, cmd.Start())
 
-	done := make(chan error)
-	go func() {
-		done <- cmd.Wait()
-	}()
-
-	stop = func() {
+	stop = sync.OnceFunc(func() {
 		_ = cmd.Process.Kill()
-		<-done
-	}
+		_ = cmd.Wait()
+	})
+	t.Cleanup(stop)
 
-	if err = tcptest.WaitForPort(port, time.Second*30); err != nil {
-		stop()
-	}
+	require.Eventually(t, func() bool {
+		conn, err := net.DialTimeout(network, addr, time.Second)
+		if err != nil {
+			return false
+		}
+		_ = conn.Close()
+		return true
+	}, 30*time.Second, 100*time.Millisecond, "waiting for %s service at %s", network, addr)
 
-	require.NoError(t, err)
-	t.Logf("started service on port %d", port)
+	t.Logf("started service at %s", addr)
 
 	return
 }
 
 func StartTestService(t *testing.T) (addr string, stop func()) {
-	return StartTestServiceWithConfig(t, BusServerConfig{})
+	return StartTestServiceWithConfig(t, "tcp", BusServerConfig{})
 }
 
 func StartTestServiceWithTLS(t *testing.T) (string, *tls.Config, func()) {
@@ -91,7 +103,7 @@ func StartTestServiceWithTLS(t *testing.T) (string, *tls.Config, func()) {
 		PrivateKey:       &PemBlobConfig{Value: string(keyPEM)},
 	}
 
-	addr, stop := StartTestServiceWithConfig(t, config)
+	addr, stop := StartTestServiceWithConfig(t, "tcp", config)
 
 	tlsConfig := &tls.Config{
 		ServerName: "localhost",

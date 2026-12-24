@@ -5,6 +5,7 @@
 #include "job.h"
 #include "job_tracker.h"
 #include "message_distributor.h"
+#include "message_service.h"
 #include "private.h"
 
 #include <yt/yt/core/concurrency/periodic_executor.h>
@@ -73,6 +74,7 @@ public:
         IInvokerPtr controlInvoker,
         IChannelFactoryPtr channelFactory,
         IMessageDistributorPtr messageDistributor,
+        IMessageServicePtr messageService,
         IJobDirectoryPtr jobDirectory,
         TStreamSpecStoragePtr streamSpecStorage,
         bool ignoreSingletonsDynamicConfig,
@@ -83,6 +85,7 @@ public:
         , ControlInvoker_(std::move(controlInvoker))
         , ChannelFactory_(std::move(channelFactory))
         , MessageDistributor_(std::move(messageDistributor))
+        , MessageService_(std::move(messageService))
         , JobDirectory_(std::move(jobDirectory))
         , StreamSpecStorage_(std::move(streamSpecStorage))
         , Groups_(std::move(groups))
@@ -230,6 +233,7 @@ public:
 
             JobDirectory_->Reconfigure(ExecutionSpec_->Layout, ExecutionSpec_->PipelineSpec->GetValue());
             MessageDistributor_->Reconfigure(ExecutionSpec_->PipelineSpec->GetValue(), dynamicSpec);
+            MessageService_->Reconfigure(*dynamicSpec->MessageDistributor);
 
             // NB: Advance the epoch only on success so that a failed block is retried in full.
             ExecutionSpecEpoch_ = newExecutionSpecEpoch;
@@ -248,6 +252,7 @@ private:
 
     const IChannelFactoryPtr ChannelFactory_;
     const IMessageDistributorPtr MessageDistributor_;
+    const IMessageServicePtr MessageService_;
     const IJobDirectoryPtr JobDirectory_;
     const TStreamSpecStoragePtr StreamSpecStorage_;
     const std::vector<std::string> Groups_;
@@ -516,13 +521,11 @@ private:
         request->set_heartbeat_seq_no(heartbeatSeqNo);
         request->set_execution_spec_versions(ToProto(ConvertToYsonString(BuildExecutionSpecVersions(ExecutionSpec_))));
 
-        auto statuses = WaitFor(JobTracker_->GetStatuses())
+        auto statuses = WaitFor(JobTracker_->GetStatuses(request->GetSharedArena()).AsUnique())
             .ValueOrThrow();
-
+        request->mutable_running_jobs()->Reserve(std::ssize(statuses));
         for (const auto& status : statuses) {
-            auto* protoJob = request->add_running_jobs();
-            ToProto(protoJob->mutable_job_id(), status->JobId);
-            protoJob->set_job_status(ToProto(ConvertToYsonString(status)));
+            request->AddRunningJob(status);
         }
 
         auto workerStatus = New<TWorkerStatus>();
@@ -673,6 +676,7 @@ IControllerConnectorPtr CreateControllerConnector(
     IInvokerPtr controlInvoker,
     IChannelFactoryPtr channelFactory,
     IMessageDistributorPtr messageDistributor,
+    IMessageServicePtr messageService,
     IJobDirectoryPtr jobDirectory,
     TStreamSpecStoragePtr streamSpecStorage,
     bool ignoreSingletonsDynamicConfig,
@@ -687,6 +691,7 @@ IControllerConnectorPtr CreateControllerConnector(
         std::move(controlInvoker),
         std::move(channelFactory),
         std::move(messageDistributor),
+        std::move(messageService),
         std::move(jobDirectory),
         std::move(streamSpecStorage),
         ignoreSingletonsDynamicConfig,

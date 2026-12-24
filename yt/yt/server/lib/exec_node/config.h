@@ -600,6 +600,8 @@ struct TJobCommonConfig
 
     TDuration NodeDirectoryPrepareBackoffTime;
 
+    bool FilterInputNodeDirectory;
+
     TDuration JobProxyPreparationTimeout;
 
     TDuration WaitingForJobCleanupTimeout;

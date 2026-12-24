@@ -29,6 +29,13 @@ class DashboardMeta:
     short_name: str
     name: str
     title: str
+    listed: bool = True
+
+
+# Dashboards under evaluation: built and submitted like the others, but not linked from them yet.
+UNLISTED_DASHBOARDS = [
+    "frontier-deduplication",
+]
 
 
 def get_dashboards_meta():
@@ -46,11 +53,13 @@ def get_dashboards_meta():
         "state-cache",
         "companion-manager",
         "distributed-throttler",
+        *UNLISTED_DASHBOARDS,
     ]:
         dashboards[short_name] = DashboardMeta(
             short_name=short_name,
             name=f"ytsaurus-flow-{short_name}",
             title=short_name.replace('-', ' ').capitalize(),
+            listed=short_name not in UNLISTED_DASHBOARDS,
         )
     return dashboards
 
@@ -107,6 +116,7 @@ def build_dashboard_links(dashboard_short_name: str):
                         },
                     }
                     for meta in DASHBOARDS_META.values()
+                    if meta.listed
                 ],
                 "title": "Dashboards",
             },
@@ -165,7 +175,7 @@ def build_versions(worker_host_aggr: bool = True, backend: str = "monitoring"):
     description_rows = ["&#128196; [Diagnosis and problem solving documentation](https://yt.yandex-team.ru/docs/flow/release/problems)"] + [
         f"&#128200; [{dashboard_meta.title} dashboard]({url(dashboard_meta.name)})"
         for dashboard_meta in DASHBOARDS_META.values()
-        if backend != "monitoring" or dashboard_meta.short_name not in YT_UI_DASHBOARD_TABS
+        if dashboard_meta.listed and (backend != "monitoring" or dashboard_meta.short_name not in YT_UI_DASHBOARD_TABS)
     ]
     description_text = "\n".join(description_rows)
 
@@ -196,6 +206,30 @@ def build_versions(worker_host_aggr: bool = True, backend: str = "monitoring"):
                 description="Spikes mean that [dynamic] spec has been changed")
             .cell("", Text(description_text))
     ).owner
+
+
+def add_ready_backlog_count_cell(row):
+    return row.cell(
+        "Ready backlog (messages)",
+        MonitoringExpr(FlowController("yt.flow.controller.streams.ready_count_lag"))
+            .alias("{{stream_id}}")
+            .unit("UNIT_COUNT"),
+        description=(
+            "Number of unprocessed messages ready for processing. "
+            "For timer details, see [documentation]"
+            "(https://yt.yandex-team.ru/docs/flow/concepts/timers#monitoring)."))
+
+
+def add_ready_backlog_size_cell(row):
+    return row.cell(
+        "Ready backlog (bytes)",
+        MonitoringExpr(FlowController("yt.flow.controller.streams.ready_byte_size_lag"))
+            .alias("{{stream_id}}")
+            .unit("UNIT_BYTES_SI"),
+        description=(
+            "Sum of available size estimates in bytes for unprocessed messages ready for processing. "
+            "For timer details, see [documentation]"
+            "(https://yt.yandex-team.ru/docs/flow/concepts/timers#monitoring)."))
 
 
 def build_event_lag_percentile(metric: str, percentile: str, computation_id, group_labels: list, backend: str):
@@ -273,22 +307,20 @@ def build_resource_usage(component: str, add_component_to_title: bool, backend: 
         "but is the first to be dropped when the host is congested"
     )
 
-    # Anon memory is what the pod is killed on, so take usage and limit from
-    # porto at pod scope; the limit is equal on all hosts, hence one line.
-    # The cgroup fallback reads PAGE_COUNTER_MAX (~9.2e18) when unset.
-    pod_memory = None
     if backend == "monitoring":
-        memory_limit = (MonitoringExpr(sensor("yt.porto.memory.anon_limit"))
+        memory = (
+            MonitoringExpr(sensor("yt.porto.memory.memory_usage"))
             .value("container_category", "pod")
-            .series_min()
-            .alias("Anon Memory Limit"))
-        pod_memory = (MonitoringExpr(sensor("yt.porto.memory.anon_usage"))
-            .value("container_category", "pod")
-            .alias("Anon Memory Usage - {{host}}"))
+            .alias("Memory Usage - {{host}}")
+        )
     else:
-        memory_limit = (MonitoringExpr(sensor("yt.memory.cgroup.memory_limit"))
+        memory = MultiSensor(
+            MonitoringExpr(sensor("yt.resource_tracker.memory_usage.rss")).alias("RSS - {{host}}"),
+            # An unlimited cgroup reports PAGE_COUNTER_MAX (~9.2e18).
+            MonitoringExpr(sensor("yt.memory.cgroup.memory_limit"))
             .query_transformation("({query}) < 1e18")
-            .alias("Limit"))
+            .alias("Limit"),
+        )
 
     # The vcpu limit is exported by the porto resource tracker, so it exists only
     # in installations with porto, i.e. not on the grafana backend. All hosts
@@ -323,14 +355,7 @@ def build_resource_usage(component: str, add_component_to_title: bool, backend: 
                     .group_by_labels("host", "v -> group_lines(\"sum\", top_avg(1, v))")
                     .alias("{{thread}} - {{host}}")
                     .top(10))
-            .cell(
-                "Memory" + title_suffix,
-                MultiSensor(
-                    MonitoringExpr(sensor("yt.resource_tracker.memory_usage.rss"))
-                        .alias("RSS - {{host}}"),
-                    pod_memory,
-                    memory_limit)
-                    .unit("UNIT_BYTES_SI"))
+            .cell("Memory" + title_suffix, memory.unit("UNIT_BYTES_SI"))
             # Network usage is exported by the porto resource tracker, so it exists
             # only in installations with porto, i.e. not on the grafana backend.
             .cell(

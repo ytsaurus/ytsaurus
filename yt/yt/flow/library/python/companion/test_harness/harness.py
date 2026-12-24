@@ -21,6 +21,9 @@ from ..state import ExternalState, ProtoExternalState, State, StateFormat, State
 from ..stream import RawStream, StreamIdsMapping, StreamSpecs
 from .response import ProcessResponse
 
+# Swift-map hosting parameter permitting multi-parent output groups.
+ALLOW_BATCHING_PARAMETER = "allow_batching_with_relaxed_guarantees"
+
 
 def _patch_binary_values(payload: Payload, fields: dict):
     """Ensure non-UTF-8 bytes survive Payload.__getitem__ access.
@@ -85,8 +88,12 @@ class ComputationHarness:
         parameters: Optional[Dict[str, Any]] = None,
         resources: Optional[Dict[str, Any]] = None,
         source: bool = False,
+        swift_map: bool = False,
         computation_id: str = "test",
     ):
+        """With ``swift_map=True``, inputs must be messages and timers cannot be set.
+        Each output group needs a parent. Set ``allow_batching_with_relaxed_guarantees`` to allow multiple parents.
+        """
         self._computation_id = computation_id
         self._key_schema = key_schema or EMPTY_SCHEMA
         self._internal_state_names = internal_states or set()
@@ -123,6 +130,8 @@ class ComputationHarness:
             if unknown:
                 raise ValueError(f"Input streams {unknown} are not in streams")
         self._input_streams = input_streams
+        self._swift_map = swift_map
+        self._allow_batching = self._parameters.get(ALLOW_BATCHING_PARAMETER) is True
 
         # Build stream infrastructure.
         self._stream_schemas = streams
@@ -249,6 +258,12 @@ class ComputationHarness:
         external_states: Dict[str, Dict[Payload, Any]],
         joined_external_states: Dict[str, Dict[Payload, Any]],
     ):
+        if self._swift_map and (timers or visits):
+            raise ValueError(
+                "swift map hosting delivers only messages to the computation, "
+                f"got {len(timers)} timers and {len(visits)} visits"
+            )
+
         # Build static_spec for Job.
         static_params = dict(self._parameters)
         if self._internal_state_names:
@@ -346,7 +361,23 @@ class ComputationHarness:
         # Pick up the values changed in place, as the response path does before serializing.
         for holder in response_ctx.internal_states.values():
             holder.collect_modified()
+        if self._swift_map:
+            self._check_swift_map_results(response_ctx.transform_results)
         return response_ctx, joined_holders
+
+    def _check_swift_map_results(self, transform_results):
+        """Mirror the worker-side lineage rules of swift-map hosting."""
+        for result in transform_results:
+            if result.timers:
+                raise ValueError("timers are not supported in a swift map computation")
+            if not result.parent_ids:
+                raise ValueError("swift map hosting requires at least one parent message per output group")
+            if len(result.parent_ids) > 1 and not self._allow_batching:
+                raise ValueError(
+                    f"output group merges {len(result.parent_ids)} parents; a swift map job rejects "
+                    'such output with "Message should have exactly one parent message (not timer)" '
+                    f'unless the computation parameter "{ALLOW_BATCHING_PARAMETER}" is set to true'
+                )
 
     @staticmethod
     def _coerce_internal_state(value) -> State:

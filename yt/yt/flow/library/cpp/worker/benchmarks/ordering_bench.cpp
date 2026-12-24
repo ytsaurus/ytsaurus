@@ -10,6 +10,8 @@
 
 #include <yt/yt/core/ytree/convert.h>
 
+#include <util/generic/size_literals.h>
+
 namespace NYT::NFlow::NWorker {
 namespace {
 
@@ -94,7 +96,10 @@ void BM_InputBufferExtractBatch(benchmark::State& state)
             [] {
                 return Now;
             });
-        Y_UNUSED(NConcurrency::WaitFor(buffer->AddMessages(TGuid::Create(), messages, /*onProcessed*/ {})));
+        IInputBuffer::TMessageBatches batches;
+        batches.push_back(messages);
+        NConcurrency::WaitFor(buffer->PushMessages(TGuid::Create(), /*offer*/ {}, std::move(batches), /*onProcessed*/ {}))
+            .ThrowOnError();
         state.ResumeTiming();
 
         while (true) {
@@ -159,20 +164,30 @@ void BM_SelectTasksToSend(benchmark::State& state)
         };
     }
 
-    THashMap<std::pair<TJobId, TStreamId>, i64> limits;
+    constexpr i64 Unlimited = 1_TBs;
+    THashSet<TStreamId> streamIds;
+    std::vector<TStreamGrant> limits;
     for (int stream = 0; stream < streamCount; ++stream) {
-        limits[std::pair(TJobId(), GetStreamId(stream))] = 1LL << 40;
+        streamIds.insert(GetStreamId(stream));
+        limits.emplace_back(stream, Unlimited);
     }
-    auto iterate = [&] (auto&& callback) {
+
+    TConnectionGrants grants;
+    grants.AddJob(TJobId(), BuildInputStreamOrder(streamIds));
+    grants.Decode({{}, SerializeConnectionGrants({limits})});
+    auto iterate = [&] (TConnectionGrants* table, auto&& callback) {
+        auto* job = table->FindJob(TJobId());
+        std::fill(job->Limits.begin(), job->Limits.end(), Unlimited);
         for (int stream = 0; stream < streamCount; ++stream) {
-            callback(TJobId(), GetStreamId(stream), taskSets[stream]);
+            const auto& streamId = taskSets[stream].begin()->Task.Message->StreamId;
+            callback(TJobId(), taskSets[stream], job->Find(streamId));
         }
     };
 
     i64 selected = 0;
     for (auto _ : state) {
         TWorkerConnection::TBatchLimiter batcher(1e9, 1LL << 40);
-        SelectTasksToSend(iterate, orderingParams, Now, limits, batcher, [&] (const TJobId&, const TRoutedTask&) {
+        SelectTasksToSend(iterate, orderingParams, Now, &grants, batcher, [&] (const TJobId&, const TRoutedTask&) {
             ++selected;
         });
     }

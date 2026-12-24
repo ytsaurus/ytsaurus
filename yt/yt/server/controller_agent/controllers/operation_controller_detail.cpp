@@ -1688,6 +1688,7 @@ TOperationControllerReviveResult TOperationControllerBase::Revive(bool suspended
 
     // XXX(namorniradnug): duplication (see SafeMaterialize)
     // Probably something like "StartExecutors" would make sense
+    PeakMemoryUsageUpdateExecutor_->Start();
     CheckTimeLimitExecutor_->Start();
     ProgressBuildExecutor_->Start();
     ExecNodesCheckExecutor_->Start();
@@ -4381,7 +4382,7 @@ void TOperationControllerBase::OnChunkFailed(TChunkId chunkId, TJobId jobId)
             .With("ChunkId", chunkId)
             .With("JobId", jobId);
         IntermediateChunkScraper_->OnChunkBecameUnavailable(chunkId);
-        if (!OnIntermediateChunkUnavailable(chunkId)) {
+        if (!OnIntermediateChunkUnavailable(chunkId, EChunkUnavailabilitySource::Job)) {
             return;
         }
 
@@ -4405,7 +4406,7 @@ void TOperationControllerBase::SafeOnIntermediateChunkBatchLocated(
 
             case EChunkAvailability::Unavailable:
                 ++unavailableCount;
-                OnIntermediateChunkUnavailable(chunkInfo.ChunkId);
+                OnIntermediateChunkUnavailable(chunkInfo.ChunkId, EChunkUnavailabilitySource::Scraper);
                 break;
 
             case EChunkAvailability::Missing:
@@ -4420,7 +4421,9 @@ void TOperationControllerBase::SafeOnIntermediateChunkBatchLocated(
         .With("UnavailableCount", unavailableCount);
 }
 
-bool TOperationControllerBase::OnIntermediateChunkUnavailable(TChunkId chunkId)
+bool TOperationControllerBase::OnIntermediateChunkUnavailable(
+    TChunkId chunkId,
+    EChunkUnavailabilitySource source)
 {
     auto& completedJob = GetOrCrash(ChunkOriginMap_, chunkId);
 
@@ -4441,7 +4444,18 @@ bool TOperationControllerBase::OnIntermediateChunkUnavailable(TChunkId chunkId)
     // If completedJob->Restartable == false, that means that source pool/task don't support lost jobs
     // and we have to use scraper to find new replicas of intermediate chunks.
 
+    bool shouldFail = false;
     if (!completedJob->Restartable && Spec_->UnavailableChunkTactics == EUnavailableChunkAction::Fail) {
+        if (Config_->EnableChunkProbationForFailTactics) {
+            bool wasOnProbation = completedJob->UnavailableChunks.contains(chunkId);
+            bool confirmedByScraper = wasOnProbation && source == EChunkUnavailabilitySource::Scraper;
+            shouldFail = confirmedByScraper;
+        } else {
+            shouldFail = true;
+        }
+    }
+
+    if (shouldFail) {
         auto error = TError("Intermediate chunk is unavailable")
             .With("chunk_id", chunkId);
         OnOperationFailed(error, true);
@@ -10973,17 +10987,6 @@ void TOperationControllerBase::InitUserJobSpecTemplate(
     // Local environment.
     fillEnvironment(jobSpecConfig->Environment);
 
-    jobSpec->add_environment(Format("YT_OPERATION_ID=%v", OperationId_));
-
-    if (jobSpecConfig->ExtraEnvironment.contains(EExtraEnvironment::DiscoveryServerAddresses)) {
-        auto addresses = ConvertToYsonString(Client_->GetNativeConnection()->GetDiscoveryServerAddresses(), EYsonFormat::Text);
-        jobSpec->add_environment(Format("YT_DISCOVERY_ADDRESSES=%v", addresses));
-    }
-
-    if (jobSpecConfig->DockerImage) {
-        jobSpec->add_environment(Format("YT_JOB_DOCKER_IMAGE=%v", *jobSpecConfig->DockerImage));
-    }
-
     BuildFileSpecs(jobSpec, files, jobSpecConfig, Config_->EnableBypassArtifactCache);
 
     if (jobSpecConfig->Monitoring->Enable) {
@@ -11047,6 +11050,17 @@ void TOperationControllerBase::InitUserJobSpecTemplate(
         }
     }
 
+    AddSharedJobEnvironmentVariable(jobSpec, "YT_OPERATION_ID", ToString(OperationId_));
+
+    if (jobSpecConfig->ExtraEnvironment.contains(EExtraEnvironment::DiscoveryServerAddresses)) {
+        auto addresses = ConvertToYsonString(Client_->GetNativeConnection()->GetDiscoveryServerAddresses(), EYsonFormat::Text);
+        AddSharedJobEnvironmentVariable(jobSpec, "YT_DISCOVERY_ADDRESSES", addresses.AsStringBuf());
+    }
+
+    if (jobSpecConfig->DockerImage) {
+        AddSharedJobEnvironmentVariable(jobSpec, "YT_JOB_DOCKER_IMAGE", *jobSpecConfig->DockerImage);
+    }
+
     // If any of the Docker images from the main job or from the sidecars requires Docker auth,
     // generate it now.
     if (needDockerAuth) {
@@ -11097,6 +11111,7 @@ void TOperationControllerBase::InitUserJobSpec(
     }
 
     jobSpec->set_memory_reserve(joblet->UserJobMemoryReserve);
+    jobSpec->set_enable_adaptive_tmpfs_memory_reserve(Spec_->EnableAdaptiveTmpfsMemoryReserve);
     jobSpec->set_job_proxy_memory_reserve(
         joblet->EstimatedResourceUsage.GetFootprintMemory() +
         joblet->EstimatedResourceUsage.GetJobProxyMemory() * joblet->JobProxyMemoryReserveFactor.value());
@@ -11107,6 +11122,11 @@ void TOperationControllerBase::InitUserJobSpec(
             joblet->EstimatedResourceUsage.GetJobProxyMemory() +
             joblet->EstimatedResourceUsage.GetFootprintMemory() +
             Options_->SlotContainerMemoryOverhead);
+    }
+
+    // COMPAT(krasovav): Older snapshots only store the template environment on the main job.
+    if (!jobSpec->sidecars().empty()) {
+        RestoreSidecarTemplateEnvironments(jobSpec, *joblet->Task->GetUserJobSpec());
     }
 
     auto fillEnvironment = [&] (const auto& setEnvironmentVariable) {
@@ -11124,11 +11144,11 @@ void TOperationControllerBase::InitUserJobSpec(
     };
 
     fillEnvironment([&jobSpec] (TStringBuf key, TStringBuf value) {
-        jobSpec->add_environment(Format("%v=%v", key, value));
+        AddSharedJobEnvironmentVariable(jobSpec, key, value);
     });
 
     if (joblet->StartRowIndex >= 0) {
-        jobSpec->add_environment(Format("YT_START_ROW_INDEX=%v", joblet->StartRowIndex));
+        AddSharedJobEnvironmentVariable(jobSpec, "YT_START_ROW_INDEX", ToString(joblet->StartRowIndex));
     }
 
     if (jobSpec->has_gpu_check_binary_path()) {
@@ -11757,6 +11777,9 @@ void TOperationControllerBase::RegisterMetadata(auto&& registrar)
             TMapSerializer<TDefaultSerializer, TDefaultSerializer, TUnsortedTag>,
             TUnsortedTag>>()
         .SinceVersion(ESnapshotVersion::JournalNbd));
+
+    PHOENIX_REGISTER_FIELD(84, PeakMemoryUsage_,
+        .SinceVersion(ESnapshotVersion::FixMissingFieldPersistence));
 
     // NB: Keep this at the end of persist as it requires some of the previous
     // fields to be already initialized.

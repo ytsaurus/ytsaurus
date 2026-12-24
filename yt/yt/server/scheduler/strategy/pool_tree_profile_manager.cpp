@@ -262,6 +262,9 @@ void TPoolTreeProfileManager::ProfileElement(
         writer->AddGauge(prefix + "/strong_guarantee", MaxComponent(fairShare.StrongGuarantee));
         writer->AddGauge(prefix + "/integral_guarantee", MaxComponent(fairShare.IntegralGuarantee));
         writer->AddGauge(prefix + "/weight_proportional", MaxComponent(fairShare.WeightProportional));
+        if (fairShare.Redistributed) {
+            writer->AddGauge(prefix + "/redistributed", MaxComponent(*fairShare.Redistributed));
+        }
         writer->AddGauge(prefix + "/total", MaxComponent(fairShare.Total));
     };
 
@@ -344,6 +347,13 @@ void TPoolTreeProfileManager::ProfileElement(
                 profiledResources,
                 fairShare.WeightProportional,
                 prefix + "/weight_proportional");
+            if (fairShare.Redistributed) {
+                ProfileResourceVector(
+                    writer,
+                    profiledResources,
+                    *fairShare.Redistributed,
+                    prefix + "/redistributed");
+            }
             ProfileResourceVector(
                 writer,
                 profiledResources,

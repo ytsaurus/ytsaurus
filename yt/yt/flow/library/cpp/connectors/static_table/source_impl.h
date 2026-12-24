@@ -22,6 +22,10 @@
 
 #include <yt/yt/client/queue_client/public.h>
 
+#include <yt/yt/library/profiling/sensor.h>
+
+#include <map>
+
 namespace NYT::NFlow::NStaticTableConnector {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -37,6 +41,35 @@ struct TPartitionStatus
 };
 
 DEFINE_REFCOUNTED_TYPE(TPartitionStatus);
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TPlannedRead
+    : public NYTree::TYsonStructLite
+{
+    i64 EndOffset{};
+    TReadRange Plan;
+
+    REGISTER_YSON_STRUCT_LITE(TPlannedRead);
+
+    static void Register(TRegistrar registrar);
+};
+
+struct TPlannedReads
+    : public NYTree::TYsonStructLite
+{
+    // Filtering can publish a later row first, leaving gaps between intervals.
+    std::map<i64, TPlannedRead> ByBeginOffset;
+
+    const TPlannedRead* Find(i64 offset) const;
+    i64 SkipPublished(i64 offset) const;
+    void Add(i64 begin, i64 end, const TReadRange& plan);
+    void Trim(i64 offset);
+
+    REGISTER_YSON_STRUCT_LITE(TPlannedReads);
+
+    static void Register(TRegistrar registrar);
+};
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -79,7 +112,8 @@ public:
         const TSharedRange<NTableClient::TUnversionedRow>& unversionedRowRange,
         const NTableClient::TNameTablePtr& nameTable,
         const std::vector<NTableClient::EValueType>& wireTypes,
-        const THashMap<int, NComplexTypes::TYsonServerToClientConverter>& anyConverters);
+        const THashMap<int, NComplexTypes::TYsonServerToClientConverter>& anyConverters,
+        const std::optional<std::string>& tableMetaColumn = std::nullopt);
 
     // Converts a cell to an Any cell using the provided converter.
     // If |converter| is non-null: calls the |converter| to produce named-format YSON in |ysonBuffer|.
@@ -107,8 +141,14 @@ public:
 private:
     void AdjustInflight(const TInflightStreamTraverseDataPtr& inflight) final;
 
+    void DoInitReplayState(const IInitContextPtr& initContext) final;
+    void DoMarkPublished(const TOffset& offset) final;
+    void DoSyncReplayState(const TOffset& persistedOffsetExclusive) final;
+
     void DoInit() final;
     void DoTerminate() final;
+
+    void ReconfigureThrottler();
 
     // Reports |error| and discards the reader so that the next read recreates it.
     void DropReader(const TError& error);
@@ -131,19 +171,16 @@ protected:
     const NLogging::TLogger Logger;
 
 private:
-    struct TPendingPlannedRead
-    {
-        i64 BeginOffset{};
-        i64 EndOffset{};
-        TDynamicTableSourcePartitionSpecPtr Spec;
-    };
+    const NProfiling::TCounter ReadRowsCounter_;
+    const NProfiling::TGauge ReadRateLimitGauge_;
 
     IStatusErrorStatePtr ReadErrorState_;
     NApi::IClientPtr Client_;
     NConcurrency::IReconfigurableThroughputThrottlerPtr Throttler_;
 
     std::atomic<i64> PersistedOffsetExclusive_ = -1;
-    std::vector<TPendingPlannedRead> PendingPlannedReads_;
+    TPlannedReads PendingPlannedReads_;
+    TMutableStateClient<TPlannedReads> PublishedReads_;
     TFuture<NApi::ITableReaderPtr> ReaderFuture_;
     i64 CurrentOffset_ = 0;
 
@@ -341,14 +378,12 @@ public:
         const THashMap<TRangeId, i64>& committedOffsetsExclusive,
         const TSourceControllerTablePtr& distributingTable,
         std::function<TRangeId()> rangeIdGenerator,
-        bool usePlannedTimestamps,
         TSystemTimestamp now);
 
     static THashMap<TRangeId, NYTree::IMapNodePtr> BuildPartitionSpecs(
         const TSourceControllerTablePtr& table,
         double totalRowsPerSecond,
-        double rangeRowsPerSecond,
-        bool usePlannedTimestamps);
+        double rangeRowsPerSecond);
 
     static void FilterTables(
         std::vector<TSourceControllerTablePtr>& tables,

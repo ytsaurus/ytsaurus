@@ -4,6 +4,8 @@
 
 #include <yt/yt/core/misc/collection_helpers.h>
 
+#include <library/cpp/iterator/zip.h>
+
 namespace NYT::NFlow::NController {
 
 using namespace NProfiling;
@@ -60,19 +62,47 @@ void UpdateLateDataPartitionsSensors(
     sensors.Ignored.Update(counters.Ignored);
 }
 
-TSystemTimestamp GetPartitionEventWatermark(
-    const TNodeTraverseDataPtr& node,
+TSourceWatermarkPartition GetSourceWatermarkPartition(
+    const TTraverseSnapshot& node,
     const TComputationSpecPtr& spec,
-    const TStreamId& sourceStreamId)
+    const TStreamId& source,
+    const std::string& group,
+    std::optional<TSystemTimestamp> groupTimestamp)
 {
-    TSystemTimestamp partitionWatermark = InfinitySystemTimestamp;
-    for (const auto& [streamId, stream] : node->Streams) {
-        if (!IsAffectedBySourceWatermarkRules(spec, sourceStreamId, streamId)) {
+    const auto& generator = spec->WatermarkStrategy->WatermarkGenerator;
+    const auto& streams = node->streams();
+    TSourceWatermarkPartition partition{
+        .Origin = {.StreamId = source, .Group = group},
+        .EventWatermark = InfinitySystemTimestamp,
+    };
+    bool idle = static_cast<bool>(generator->IdlePartitions);
+    for (const auto& [streamIdString, stream] : Zip(streams.ids(), streams.values())) {
+        auto streamId = TStreamId(streamIdString);
+        if (IsAffectedBySourceWatermarkRules(spec, source, streamId)) {
+            partition.EventWatermark = std::min(partition.EventWatermark, TSystemTimestamp(stream.event_watermark()));
+        }
+        if (spec->SourceStreams.contains(streamId) && streamId != source) {
             continue;
         }
-        partitionWatermark = std::min(partitionWatermark, stream->EventWatermark);
+        if (stream.inflight_metrics().count() != 0 ||
+            (spec->InputStreamIds.contains(streamId) && stream.state() != TJobStatus::TStream::COMPLETED))
+        {
+            idle = false;
+        }
     }
-    return partitionWatermark;
+
+    const auto& metrics = node.GetStream(source).inflight_metrics();
+    if (idle) {
+        partition.IdleTimestamp = GetSourceIdleTimestamp(
+            TSystemTimestamp(node->report_time()),
+            YT_APPLY_PROTO_OPTIONAL(metrics, idle_duration, TDuration::MicroSeconds),
+            YT_OPTIONAL_FROM_PROTO(metrics, last_idle_timestamp, TSystemTimestamp),
+            generator);
+    }
+    if (generator->UnavailablePartitionGroups) {
+        partition.UnavailableTimestamp = std::max(groupTimestamp, YT_OPTIONAL_FROM_PROTO(metrics, unavailable_timestamp, TSystemTimestamp));
+    }
+    return partition;
 }
 
 } // namespace
@@ -140,14 +170,15 @@ void TSourceWatermarkDiagnostics::Publish(
     UpdateLateDataPartitionsSensors(result.LateData, Sensors);
 }
 
-std::vector<TNodeTraverseDataPtr> ApplyEventWatermarkComputeRule(
+std::vector<TTraverseSnapshot> ApplyEventWatermarkComputeRule(
     const TNodesByAvailabilityGroupBySource& nodesByAvailabilityGroupBySource,
     const TComputationSpecPtr& spec,
-    TSourceWatermarkPolicyResult* policy)
+    TSourceWatermarkPolicyResult* policy,
+    const TUnavailableGroupsBySourceMap& unavailableGroups)
 {
     const auto& generator = spec->WatermarkStrategy->WatermarkGenerator;
     *policy = {};
-    std::vector<TNodeTraverseDataPtr> prepared;
+    std::vector<TTraverseSnapshot> prepared;
     for (const auto& [source, groups] : nodesByAvailabilityGroupBySource) {
         if (!HasSourceWatermarkRules(generator)) {
             for (const auto& [_, nodes] : groups) {
@@ -158,20 +189,16 @@ std::vector<TNodeTraverseDataPtr> ApplyEventWatermarkComputeRule(
 
         std::vector<TSourceWatermarkPartition> partitions;
         auto first = std::ssize(prepared);
-        auto addGroup = [&] (const std::string& group, const std::vector<TNodeTraverseDataPtr>& nodes) {
+        auto addGroup = [&] (const std::string& group, const std::vector<TTraverseSnapshot>& nodes) {
+            const auto groupTimestamp = FindGroupUnavailableTimestamp(unavailableGroups, source, group);
             for (const auto& node : nodes) {
-                partitions.push_back({
-                    .Origin = {.StreamId = source, .Group = group},
-                    .EventWatermark = GetPartitionEventWatermark(node, spec, source),
-                    .IdleTimestamp = generator->IdlePartitions ? GetPartitionLastIdleTimestamp(node, spec, source) : std::nullopt,
-                    .UnavailableTimestamp = generator->UnavailablePartitionGroups ? GetOrCrash(node->Streams, source)->InflightMetrics->UnavailableTimestamp : std::nullopt,
-                });
+                partitions.push_back(GetSourceWatermarkPartition(node, spec, source, group, groupTimestamp));
                 prepared.push_back(node);
             }
         };
         if (generator->UnavailablePartitionGroups && generator->IdlePartitions) {
             // Traverse breaks idle quota ties by the iteration order of its nonempty availability groups.
-            THashMap<std::string, const std::vector<TNodeTraverseDataPtr>*> nonemptyGroups;
+            THashMap<std::string, const std::vector<TTraverseSnapshot>*> nonemptyGroups;
             for (const auto& [group, nodes] : groups) {
                 if (!nodes.empty()) {
                     nonemptyGroups.emplace(group, &nodes);
@@ -193,12 +220,16 @@ std::vector<TNodeTraverseDataPtr> ApplyEventWatermarkComputeRule(
                 continue;
             }
             auto& node = prepared[first + index];
-            node = NYTree::CloneYsonStruct(node);
-            for (const auto& [streamId, stream] : node->Streams) {
-                if (IsAffectedBySourceWatermarkRules(spec, source, streamId)) {
-                    stream->EventWatermark = std::max(stream->EventWatermark, watermark);
+            NFlow::NProto::TJobStatus adjusted;
+            *adjusted.mutable_traverse() = *node;
+            auto* streams = adjusted.mutable_traverse()->mutable_streams();
+            for (int streamIndex = 0; streamIndex < streams->ids_size(); ++streamIndex) {
+                if (IsAffectedBySourceWatermarkRules(spec, source, TStreamId(streams->ids(streamIndex)))) {
+                    auto* stream = streams->mutable_values(streamIndex);
+                    stream->set_event_watermark(std::max<ui64>(stream->event_watermark(), watermark.Underlying()));
                 }
             }
+            node = TTraverseSnapshot(New<TJobStatus>(std::move(adjusted)));
         }
     }
 

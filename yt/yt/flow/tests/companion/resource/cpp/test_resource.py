@@ -5,13 +5,16 @@ process function through ``IRuntimeInitContext::GetStaticResource``; the
 worker lifecycle scenario lives in ``CompanionResourceTestBase``.
 """
 
+import logging
+import math
+from collections import Counter
 from pathlib import Path
 
 import pytest
 import yatest.common
 
 from yt.common import wait
-
+from yt.wrapper import yson
 from yt.yt.flow.library.python.integration_test_base.helpers import get_yson_config
 from yt.yt.flow.library.python.integration_test_base.yt_flow_cpp_base import (
     FlowTestCppCompanionBase,
@@ -122,3 +125,68 @@ class TestCompanionResource(CompanionResourceTestBase, FlowTestCppCompanionBase)
             assert not preview["committed"]
             assert preview["matched_states"]["external_key_states"]["total"] == 1
             assert find_companion_pids(self.COMPANION_CMDLINE_MARKER, controller_port) == pids
+
+    @pytest.mark.authors(["pechatnov"])
+    @pytest.mark.parametrize(
+        "cpu_limit, cpu_factor, job_threads",
+        [(None, "1", None), (0, "1", None), (3000, "1", None), (6000, "1.5", None), (3000, "1.5", 12)],
+    )
+    def test_thread_pool_defaults(self, monkeypatch, cpu_limit, cpu_factor, job_threads):
+        for name in ("YTFLOW_CPU_LIMIT", "YTFLOW_CPU_TO_VCPU_FACTOR"):
+            monkeypatch.delenv(name, raising=False)
+        # These cases isolate environment defaults; the vanilla test covers CLI parameter precedence.
+        get_param = yatest.common.get_param
+        monkeypatch.setattr(
+            yatest.common,
+            "get_param",
+            lambda name, default=None: (
+                default if name in ("YTFLOW_CPU_LIMIT", "YTFLOW_CPU_TO_VCPU_FACTOR") else get_param(name, default)
+            ),
+        )
+        self.prepare_queues()
+        pipeline_config = get_yson_config(self.prepare_pipeline_config())
+        pipeline_config["dynamic_spec"].setdefault("job_tracker", {}).pop("job_threads", None)
+        if job_threads is not None:
+            pipeline_config["dynamic_spec"]["job_tracker"]["job_threads"] = job_threads
+        pipeline_config_path = self.dump_config_to_log_dir(pipeline_config, "thread_pools.yson")
+        additional_env = {"YTFLOW_CPU_TO_VCPU_FACTOR": cpu_factor}
+        if cpu_limit is not None:
+            additional_env["YTFLOW_CPU_LIMIT"] = str(cpu_limit)
+        with self.start_flow_process_federation(
+            pipeline_binary_args={"--config": pipeline_config_path},
+            additional_env=additional_env,
+        ) as federation:
+            self.insert_until_output("pools", lambda row: True, timeout=240)
+            companion_pid = find_companion_pids(COMPANION_BINARY, federation.workers[0].companion_port)[0]
+
+            def pool_counts(pid):
+                names = [path.read_text().strip() for path in Path(f"/proc/{pid}/task").glob("*/comm")]
+                return Counter(name.rsplit(":", 1)[0] for name in names)
+
+            expected_limit = 6000 if cpu_limit is None else cpu_limit
+            environment = dict(
+                entry.split(b"=", 1)
+                for entry in Path(f"/proc/{companion_pid}/environ").read_bytes().split(b"\0")
+                if b"=" in entry
+            )
+            assert environment[b"YTFLOW_CPU_LIMIT"] == str(expected_limit).encode()
+            assert environment[b"YTFLOW_CPU_TO_VCPU_FACTOR"] == cpu_factor.encode()
+            execution_config = yson.loads(environment[b"YT_FLOW_COMPANION_CONFIG"])
+            assert execution_config["node_info"]["vcpu_factor"] == float(cpu_factor)
+            node_info = execution_config["node_info"]
+            if cpu_limit == 0:
+                assert node_info["vcpu_limit"] == 0.0
+            expected_threads = max(1, math.ceil(node_info["vcpu_limit"] / (1000 * node_info["vcpu_factor"])))
+            wait(lambda: pool_counts(companion_pid)["Companion"] == expected_threads)
+            expected_job_threads = expected_threads if job_threads is None else job_threads
+            wait(lambda: pool_counts(federation.workers[0].pid)["Jobs"] == expected_job_threads)
+            companion_pools = pool_counts(companion_pid)
+            worker_pools = pool_counts(federation.workers[0].pid)
+            logging.info("Companion thread groups: %s; worker thread groups: %s", companion_pools, worker_pools)
+            assert companion_pools["Companion"] == expected_threads
+            assert worker_pools["Jobs"] == expected_job_threads
+            for pool in ("RpcHeavy", "BusXferFS"):
+                assert worker_pools[pool] == 6, (pool, worker_pools)
+            for pool in ("Compression", "FSCompression", "ChunkReader"):
+                if pool in worker_pools:
+                    assert worker_pools[pool] == 6, (pool, worker_pools)

@@ -1962,6 +1962,20 @@
             "uri": "https://{canondata_backend}/1781765/3c463e6e68e723be4e5eb4b6e340bc60a38f34b8/resource.tar.gz#test.test_sampling-bind_expr-default.txt-Plan_/plan.txt"
         }
     ],
+    "test.TestYtFile_sampling-bind_with_schema-.test[Debug]": [
+        {
+            "checksum": "76bff54a72f47bc070dd3c217d912490",
+            "size": 1318,
+            "uri": "https://{canondata_backend}/1931696/a7eb3cda9e59103b1b8950901ed50e81f9abd2c4/resource.tar.gz#test.TestYtFile_sampling-bind_with_schema-.test_Debug_/opt.yql"
+        }
+    ],
+    "test.TestYtFile_sampling-bind_with_schema-.test[Plan]": [
+        {
+            "checksum": "83efe52856b5f682647ca567693104bc",
+            "size": 3654,
+            "uri": "https://{canondata_backend}/1931696/a7eb3cda9e59103b1b8950901ed50e81f9abd2c4/resource.tar.gz#test.TestYtFile_sampling-bind_with_schema-.test_Plan_/plan.txt"
+        }
+    ],
     "test.TestYtFile_sampling-sample-default.txt.test[Debug]": [
         {
             "checksum": "893ffe408d09c8caa8eeda099f0dc4cc",

@@ -60,6 +60,8 @@ struct IStateHolder
 
     virtual TSystemTimestamp GetTimestamp() const = 0;
     virtual void SetTimestamp(TSystemTimestamp timestamp) = 0;
+
+    void AdvanceTimestamp(TSystemTimestamp timestamp);
 };
 
 DEFINE_REFCOUNTED_TYPE(IStateHolder);

@@ -36,6 +36,7 @@ PEERDIR(
     yt/yt/client/arrow
     yt/yt/client/driver
 
+    yt/yt/library/arrow_metadata
     yt/yt/library/dynamic_config
     yt/yt/library/clickhouse_discovery
     yt/yt/library/coredumper

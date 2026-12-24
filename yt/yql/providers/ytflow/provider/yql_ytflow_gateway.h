@@ -14,6 +14,8 @@
 #include <util/generic/maybe.h>
 #include <util/generic/ptr.h>
 
+#include <optional>
+
 namespace NYql {
 
 class IYtflowGateway: public TThrRefBase {
@@ -74,11 +76,26 @@ public:
         OPTION_FIELD(TUserDataTable, UserDataBlocks);
     };
 
+    struct TPipelineTask
+    {
+        TString Cluster;
+        TString PipelinePath;
+        std::optional<TString> Url;
+    };
+
+    struct TPublishResult
+        : public NCommon::TOperationResult
+    {
+        std::optional<TPipelineTask> Task;
+    };
+
     virtual void OpenSession(const TOpenSessionOptions& options) = 0;
     virtual NThreading::TFuture<void> CloseSession(const TCloseSessionOptions& options) = 0;
 
-    virtual NThreading::TFuture<NCommon::TOperationResult> Run(
-        const TExprNode::TPtr& node, const TRunOptions& options, TExprContext& ctx) = 0;
+    virtual NThreading::TFuture<TPublishResult> Run(
+        const TExprNode::TPtr& node,
+        const TRunOptions& options,
+        TExprContext& ctx) = 0;
 };
 
 } // namespace NYql

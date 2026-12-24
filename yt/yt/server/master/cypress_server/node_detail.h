@@ -894,14 +894,6 @@ protected:
         TImpl* originatingNode,
         TImpl* branchedNode) override;
 
-    void DoClone(
-        TImpl* sourceNode,
-        TImpl* clonedTrunkNode,
-        NYTree::IAttributeDictionary* inheritedAttributes,
-        ICypressNodeFactory* factory,
-        ENodeCloneMode mode,
-        NSecurityServer::TAccount* account) override;
-
     bool HasBranchedChangesImpl(
         TImpl* originatingNode,
         TImpl* branchedNode) override;

@@ -17,25 +17,26 @@
 #include <yt/yt/client/table_client/schema.h>
 #include <yt/yt/client/table_client/value_consumer.h>
 
-#include <yt/yt/library/formats/arrow_helpers.h>
-#include <yt/yt/library/formats/arrow_metadata_constants.h>
-#include <yt/yt/library/formats/arrow_parser.h>
-
 #include <yt/yt/library/arrow_adapter/public.h>
 
-#include <yt/yt/core/crypto/crypto.h>
+#include <yt/yt/library/arrow_metadata/constants.h>
+#include <yt/yt/library/arrow_metadata/find_yt_type.h>
 
-#include <yt/yt/core/concurrency/action_queue.h>
+#include <yt/yt/library/formats/arrow_parser.h>
 
 #include <yt/yt/core/bus/tcp/config.h>
 #include <yt/yt/core/bus/tcp/dispatcher.h>
+
+#include <yt/yt/core/concurrency/action_queue.h>
+
+#include <yt/yt/core/crypto/crypto.h>
 
 #include <yt/yt/core/http/client.h>
 #include <yt/yt/core/http/helpers.h>
 #include <yt/yt/core/http/http.h>
 
-#include <yt/yt/core/json/json_writer.h>
 #include <yt/yt/core/json/json_parser.h>
+#include <yt/yt/core/json/json_writer.h>
 
 #include <yt/yt/core/ytree/ypath_client.h>
 #include <yt/yt/core/ytree/ypath_resolver.h>
@@ -47,16 +48,18 @@
 
 #include <pyspark/sql/connect/proto/base.grpc.pb.h>
 
-#include <contrib/libs/apache/arrow_next/cpp/src/arrow/api.h>
-#include <contrib/libs/apache/arrow_next/cpp/src/arrow/ipc/api.h>
-#include <contrib/libs/apache/arrow_next/cpp/src/arrow/io/memory.h>
-
-#include <grpcpp/grpcpp.h>
-
 #include <util/generic/guid.h>
 
 #include <util/string/ascii.h>
 #include <util/string/subst.h>
+
+#include <contrib/libs/apache/arrow_next/cpp/src/arrow/api.h>
+
+#include <contrib/libs/apache/arrow_next/cpp/src/arrow/io/memory.h>
+
+#include <contrib/libs/apache/arrow_next/cpp/src/arrow/ipc/api.h>
+
+#include <grpcpp/grpcpp.h>
 
 namespace NYT::NQueryTracker {
 
@@ -86,7 +89,7 @@ TTableSchemaPtr CreateSpytResultSchema(const TArrowSchemaPtr& arrowSchema, const
     auto schema = CreateYTTableSchemaFromArrowSchema(arrowSchema);
     auto columns = schema->Columns();
     for (const auto& [index, field] : NFuncTools::Enumerate(arrowSchema->fields())) {
-        if (GetArrowMetadataYTType(field) != YTTypeMetadataValueYson) {
+        if (FindYTTypeInMetadata(field) != YTTypeMetadataValueYson) {
             continue;
         }
 

@@ -4,6 +4,8 @@
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
+#include <yt/yt/library/profiling/producer.h>
+
 #include <yt/yt/core/misc/collection_helpers.h>
 #include <yt/yt/core/tracing/trace_context.h>
 
@@ -26,9 +28,11 @@ public:
     TComputationTracer(TComputationContextPtr context, TComputationSpecPtr spec, TDynamicPartitionTracerSpecPtr dynamicSpec)
         : Context_(std::move(context))
         , Spec_(std::move(spec))
+        , SensorProducer_(New<TSensorProducer>(MakeWeak(this)))
     {
         DoReconfigure(dynamicSpec);
         SubscribeReconfigured(BIND(&TComputationTracer::DoReconfigure, MakeWeak(this)));
+        Context_->Profiler.WithMemOnly().AddProducer(/*prefix*/ "", SensorProducer_);
     }
 
     TTraceContextPtr CreateInitTraceContext() override
@@ -123,8 +127,28 @@ public:
     }
 
 private:
+    class TSensorProducer
+        : public ISensorProducer
+    {
+    public:
+        explicit TSensorProducer(TWeakPtr<TComputationTracer> tracer)
+            : Tracer_(std::move(tracer))
+        { }
+
+        void CollectSensors(ISensorWriter* writer) override
+        {
+            if (auto tracer = Tracer_.Lock()) {
+                tracer->CollectSensors(writer);
+            }
+        }
+
+    private:
+        const TWeakPtr<TComputationTracer> Tracer_;
+    };
+
     const TComputationContextPtr Context_;
     const TComputationSpecPtr Spec_;
+    const ISensorProducerPtr SensorProducer_;
 
     //! Reconfigurable.
     std::atomic<double> TraceProbability_ = 0;
@@ -147,6 +171,7 @@ private:
         TPartState* State = nullptr;
         TPartState* KindState = nullptr;
         EEpochPartKind Kind = EEpochPartKind::Processing;
+        TDuration Duration = TDuration::Zero();
     };
 
     std::list<TActivePart> Parts_;
@@ -194,16 +219,28 @@ private:
         }
         auto& kindState = PartStatesByKind_[kind];
         Parts_.push_back({std::move(context), &it->second, &kindState, kind});
-        guard.Release();
-        if (emplaced) {
-            // Use func counter to provide properties:
-            // 1) If one part hungs, this part is continuously reported.
-            // 2) Metric is as smooth as possible.
-            Context_->Profiler.WithTag("part", partName).WithMemOnly().AddFuncCounter("/epoch_parts_time", MakeStrong(this), [this, partPtr = &it->second] {
-                auto guard = Guard(Lock_);
-                Flush(guard);
-                return partPtr->TotalDuration.MilliSeconds();
-            });
+    }
+
+    void CollectSensors(ISensorWriter* writer)
+    {
+        auto guard = Guard(Lock_);
+        Flush(guard);
+
+        for (const auto& [partName, state] : PartStates_) {
+            // Sample long unfinished parts before the registry collects timers.
+            auto ongoingDuration = TDuration::Zero();
+            for (const auto& part : Parts_) {
+                if (part.State == &state) {
+                    ongoingDuration = std::max(ongoingDuration, part.Duration);
+                }
+            }
+
+            if (ongoingDuration >= TDuration::Seconds(1)) {
+                state.Timer.Record(ongoingDuration);
+            }
+
+            TWithTagGuard tagGuard(writer, /*tagKey*/ "part", /*tagValue*/ partName);
+            writer->AddCounter("/epoch_parts_time", state.TotalDuration.MilliSeconds());
         }
     }
 
@@ -225,12 +262,19 @@ private:
 
         auto halfDecayPeriod = TDuration::Seconds(WallTimeHalfDecayPeriodSeconds_.load(std::memory_order::relaxed));
 
-        auto incrementDurations = [&] (auto& part, TInstant instant) {
+        auto incrementDurations = [&] (TActivePart* part, TInstant instant) {
             const auto delta = instant - FlushInstant_;
-            part.TotalDuration += delta;
+            part->Duration += delta;
 
-            DecayWallTime(part, instant, halfDecayPeriod);
-            part.WallTimeEma += halfDecayPeriod / std::log(2.) * (1 - GetWallTimeDecayCoefficient(delta, halfDecayPeriod));
+            for (auto* state : {part->State, part->KindState}) {
+                state->TotalDuration += delta;
+                state->MaxDuration = std::max(state->MaxDuration, part->Duration);
+
+                DecayWallTime(*state, instant, halfDecayPeriod);
+                state->WallTimeEma += halfDecayPeriod / std::log(2.) * (1 - GetWallTimeDecayCoefficient(delta, halfDecayPeriod));
+            }
+
+            FlushInstant_ = instant;
         };
 
         // We account time for active span that was added most recently.
@@ -240,34 +284,26 @@ private:
             auto context = it->TraceContext;
             if (!context->IsFinished()) {
                 if (now > FlushInstant_) {
-                    for (auto* state : {it->State, it->KindState}) {
-                        incrementDurations(*state, now);
-                        state->MaxDuration = std::max(state->MaxDuration, now - context->GetStartTime());
-                    }
-                    FlushInstant_ = now;
+                    incrementDurations(&*it, now);
                 }
                 break;
             }
-            for (auto* state : {it->State, it->KindState}) {
-                state->MaxDuration = std::max(state->MaxDuration, context->GetDuration());
-                state->Timer.Record(context->GetDuration());
-            }
             auto finishTime = context->GetStartTime() + context->GetDuration();
             if (finishTime > FlushInstant_) {
-                for (auto* state : {it->State, it->KindState}) {
-                    incrementDurations(*state, finishTime);
-                }
-                FlushInstant_ = finishTime;
+                incrementDurations(&*it, finishTime);
             }
+
+            it->State->Timer.Record(it->Duration);
             Parts_.erase(it);
         }
         if (now > FlushInstant_) {
             FlushInstant_ = now;
         }
-        // Cleanup old not interesting spans.
+        // Defer spans that finished concurrently after the accounting boundary to the next flush.
         for (auto it = Parts_.begin(); it != Parts_.end();) {
             auto context = it->TraceContext;
-            if (context->IsFinished()) {
+            if (context->IsFinished() && context->GetStartTime() + context->GetDuration() <= FlushInstant_) {
+                it->State->Timer.Record(it->Duration);
                 Parts_.erase(it++);
             } else {
                 ++it;

@@ -421,10 +421,10 @@ private:
                 id,
                 path,
                 meta,
+                Config_,
                 // TODO(krock21): Propagate the actual local Hydra writer workload
                 // descriptor instead of hardcoding the legacy fallback here.
-                TWorkloadDescriptor(EWorkloadCategory::UserBatch),
-                Config_))
+                {.WorkloadDescriptor = TWorkloadDescriptor(EWorkloadCategory::UserBatch)}))
                 .ValueOrThrow();
 
             YT_TLOG_INFO("Local changelog created")
