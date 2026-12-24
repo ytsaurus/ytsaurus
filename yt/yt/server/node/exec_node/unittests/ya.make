@@ -34,6 +34,7 @@ TAG(
     ya:yt
     ya:fat
     ya:large_tests_on_single_slots
+    ya:strip_global_resources
 )
 
 ENV(ASAN_OPTIONS="detect_leaks=0")

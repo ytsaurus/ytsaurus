@@ -27,6 +27,7 @@ TAG(
     ya:fat
     ya:huge_logs
     ya:large_tests_on_single_slots
+    ya:strip_global_resources
 )
 
 SIZE(LARGE)

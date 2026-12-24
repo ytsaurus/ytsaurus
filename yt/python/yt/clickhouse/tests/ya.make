@@ -39,7 +39,7 @@ IF (SANITIZER_TYPE)
     REQUIREMENTS(ram:20)
 ENDIF()
 
-TAG(ya:yt ya:fat)
+TAG(ya:yt ya:fat ya:strip_global_resources)
 INCLUDE(${ARCADIA_ROOT}/yt/yt/tests/integration/yt_spec.inc)
 SIZE(LARGE)
 
