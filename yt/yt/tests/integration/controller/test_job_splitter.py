@@ -10,6 +10,24 @@ from yt_helpers import skip_if_component_old
 import pytest
 
 
+def _slow_cat(slow_delay, fast_delay, *, job_id_env="YT_JOB_INDEX"):
+    # Large rows keep the job proxy from buffering all input. Bash's read would read them one byte at a time.
+    return f"""
+python3 -c '
+import os
+import sys
+import time
+
+delay = {slow_delay} if os.environ["{job_id_env}"] == "0" else {fast_delay}
+for row in sys.stdin.buffer:
+    if delay:
+        time.sleep(delay)
+    sys.stdout.buffer.write(row)
+    sys.stdout.buffer.flush()
+'
+"""
+
+
 class TestJobSplitter(YTEnvSetup):
     ENABLE_MULTIDAEMON = True
     NUM_TEST_PARTITIONS = 3
@@ -102,16 +120,11 @@ class TestJobSplitter(YTEnvSetup):
         create("table", output)
 
         command = with_breakpoint(
-            """
+            f"""
 if [ "$YT_JOB_INDEX" == 0 ]; then
     BREAKPOINT
 fi
-while read ROW; do
-    if [ "$YT_JOB_INDEX" == 0 ]; then
-        sleep 3
-    fi
-    echo "$ROW"
-done
+{_slow_cat(slow_delay=3, fast_delay=0)}
 """
         )
 
@@ -156,20 +169,10 @@ done
             write_table("<append=%true>//tmp/t_in", row)
             expected.append({"a": str(i)})
 
-        slow_cat = """
-while read ROW; do
-    if [ "$YT_JOB_COOKIE" == 0 ]; then
-        sleep 5
-    else
-        sleep 0.1
-    fi
-    echo "$ROW"
-done
-"""
         op = map_reduce(
             in_="//tmp/t_in",
             out="//tmp/t_out",
-            mapper_command=slow_cat,
+            mapper_command=_slow_cat(slow_delay=5, fast_delay=0.1, job_id_env="YT_JOB_COOKIE"),
             reducer_command="cat",
             sort_by=["key"],
             spec={
@@ -203,20 +206,10 @@ done
             write_table("<append=%true>//tmp/t_in", row)
             expected.append({"a": str(i)})
 
-        mapper = """
-while read ROW; do
-    if [ "$YT_JOB_INDEX" == 0 ]; then
-        sleep 5
-    else
-        sleep 0.1
-    fi
-    echo "$ROW"
-done
-"""
         op = map_reduce(
             in_="//tmp/t_in",
             out="//tmp/t_out",
-            mapper_command=mapper,
+            mapper_command=_slow_cat(slow_delay=5, fast_delay=0.1),
             reducer_command="cat",
             sort_by=["a"],
             spec={
@@ -250,23 +243,12 @@ done
         output = "//tmp/output"
         create("table", output)
 
-        command = """
-while read ROW; do
-    if [ "$YT_JOB_INDEX" == 0 ]; then
-        sleep 10
-    else
-        sleep 0.1
-    fi
-    echo "$ROW"
-done
-"""
-
         op = map(
             ordered=ordered,
             track=False,
             in_=input_,
             out=output,
-            command=command,
+            command=_slow_cat(slow_delay=10, fast_delay=0.1),
             spec={
                 "mapper": {
                     "format": "dsv",
