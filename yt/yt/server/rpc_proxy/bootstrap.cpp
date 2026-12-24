@@ -581,6 +581,8 @@ void TBootstrap::OnDynamicConfigChanged(
     const TProxyDynamicConfigPtr& oldConfig,
     const TProxyDynamicConfigPtr& newConfig)
 {
+    Connection_->GetClusterDirectory()->Reconfigure(newConfig->RemoteClusterConnectionPatches);
+
     TSingletonManager::Reconfigure(newConfig);
 
     TraceSampler_->UpdateConfig(newConfig->Tracing);
