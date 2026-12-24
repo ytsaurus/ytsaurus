@@ -339,6 +339,13 @@ class TestSandboxTmpfs(YTEnvSetup):
                 }
             )
 
+    def _prepare_dot_tmpfs_path_files(self):
+        create("table", "//tmp/t_input")
+        create("table", "//tmp/t_output")
+        write_table("//tmp/t_input", {"foo": "bar"})
+        create("file", "//tmp/test_file")
+        write_file("//tmp/test_file", b"0" * (1024 * 1024 + 1))
+
     @authors("ignat")
     def test_dot_tmpfs_path(self):
         create("table", "//tmp/t_input")
@@ -363,8 +370,10 @@ class TestSandboxTmpfs(YTEnvSetup):
         words = content.strip().split()
         assert ["file", "content"] == words
 
-        create("file", "//tmp/test_file")
-        write_file("//tmp/test_file", b"".join([b"0"] * (1024 * 1024 + 1)))
+    @authors("ignat")
+    @pytest.mark.parametrize("tmpfs_path", [".", "./"])
+    def test_dot_tmpfs_path_read_file(self, tmpfs_path):
+        self._prepare_dot_tmpfs_path_files()
         map(
             command="cat",
             in_="//tmp/t_input",
@@ -372,25 +381,15 @@ class TestSandboxTmpfs(YTEnvSetup):
             spec={
                 "mapper": {
                     "tmpfs_size": 1024 * 1024,
-                    "tmpfs_path": ".",
+                    "tmpfs_path": tmpfs_path,
                     "file_paths": ["//tmp/test_file"],
                 }
             },
         )
 
-        map(
-            command="cat",
-            in_="//tmp/t_input",
-            out="//tmp/t_output",
-            spec={
-                "mapper": {
-                    "tmpfs_size": 1024 * 1024,
-                    "tmpfs_path": "./",
-                    "file_paths": ["//tmp/test_file"],
-                }
-            },
-        )
-
+    @authors("ignat")
+    def test_dot_tmpfs_path_executable(self):
+        self._prepare_dot_tmpfs_path_files()
         script = (
             b"#!/usr/bin/env python3\n"
             b"import sys\n"
@@ -418,6 +417,9 @@ class TestSandboxTmpfs(YTEnvSetup):
             },
         )
 
+    @authors("ignat")
+    def test_dot_tmpfs_path_local_copy_overflow(self):
+        self._prepare_dot_tmpfs_path_files()
         with raises_yt_error("Process exited with code .*"):
             map(
                 command="cat; cp test_file local_file;",
@@ -433,6 +435,9 @@ class TestSandboxTmpfs(YTEnvSetup):
                 },
             )
 
+    @authors("ignat")
+    def test_dot_tmpfs_path_copied_file_statistics(self):
+        self._prepare_dot_tmpfs_path_files()
         op = map(
             command="cat",
             in_="//tmp/t_input",
@@ -453,6 +458,13 @@ class TestSandboxTmpfs(YTEnvSetup):
             "user_job.tmpfs_volumes.0.max_size",
             lambda tmpfs_size: 0.9 * 1024 * 1024 <= tmpfs_size <= 1.1 * 1024 * 1024))
 
+    @authors("ignat")
+    @pytest.mark.parametrize("copy_files, file_path", [
+        (True, "//tmp/test_file"),
+        (False, "<copy_file=%true>//tmp/test_file"),
+    ])
+    def test_dot_tmpfs_path_copied_file_overflow(self, copy_files, file_path):
+        self._prepare_dot_tmpfs_path_files()
         with raises_yt_error("No space left on device"):
             map(
                 command="cat",
@@ -462,29 +474,16 @@ class TestSandboxTmpfs(YTEnvSetup):
                     "mapper": {
                         "tmpfs_size": 1024 * 1024,
                         "tmpfs_path": ".",
-                        "file_paths": ["//tmp/test_file"],
-                        "copy_files": True,
+                        "file_paths": [file_path],
+                        "copy_files": copy_files,
                     },
                     "max_failed_job_count": 1,
                 },
             )
 
-        # Per-file `copy_file' attribute has higher priority than `copy_files' in spec.
-        with raises_yt_error("No space left on device"):
-            map(
-                command="cat",
-                in_="//tmp/t_input",
-                out="//tmp/t_output",
-                spec={
-                    "mapper": {
-                        "tmpfs_size": 1024 * 1024,
-                        "tmpfs_path": ".",
-                        "file_paths": ["<copy_file=%true>//tmp/test_file"],
-                        "copy_files": False,
-                    },
-                    "max_failed_job_count": 1,
-                },
-            )
+    @authors("ignat")
+    def test_dot_tmpfs_path_disable_file_copy(self):
+        self._prepare_dot_tmpfs_path_files()
         map(
             command="cat",
             in_="//tmp/t_input",
