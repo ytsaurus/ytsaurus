@@ -454,8 +454,14 @@ public:
 
     void Do(const TInputMessage& row, TOutput<TRowAfterMap>& output)
     {
-        // The master exports an object ID for a node unreachable from the root in the view of the row's transaction,
-        // so the row has no Cypress path to place its ACL at.
+        // The master computes the path of a branch in the view of its transaction: outside of it, the path may be
+        // absent or belong to another node. The trunk row of the node has the same ACL.
+        if (row.HasCypressTransactionId()) {
+            return;
+        }
+
+        // The master exports an object ID for a node unreachable from the root, so the row has no Cypress path
+        // to place its ACL at.
         if (row.GetPath().StartsWith('#')) {
             return;
         }
