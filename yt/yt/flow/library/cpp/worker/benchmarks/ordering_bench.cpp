@@ -86,7 +86,6 @@ void BM_InputBufferExtractBatch(benchmark::State& state)
         auto buffer = New<TInputBuffer>(
             TJobId(TGuid::Create()),
             std::move(limits),
-            /*epochCycleTracker*/ nullptr,
             THashMap<TStreamId, NFlow::TOfferedRateEstimatorPtr>{},
             computationSpec,
             TComputationId("computation"),

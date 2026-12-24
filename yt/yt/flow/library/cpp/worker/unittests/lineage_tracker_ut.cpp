@@ -40,6 +40,87 @@ TLineageRatio GetRatio(const TLineageTrackerPtr& tracker, TInstant now)
     return tracker->GetRatios(now).at(TStreamId("output")).at(TStreamId("input"));
 }
 
+TEST(TLineageTrackerTest, BufferObservationsAreCommitScopedAndCoalesced)
+{
+    auto io = New<TBufferIOTracker>();
+    io->Reset(/*enabled*/ true);
+    auto job = CreateJobLineageTracker(New<TLineageTracker>(), TComputationId("mapper"), MakeComputationSpec(), io);
+    auto take = [&] {
+        std::optional<TBufferIOTracker::TVolumes> result;
+        io->TakeCommitted().ForEachInput(TStreamId("output"), [&] (const TStreamId& parent, TBufferIOTracker::TVolumes volumes) {
+            EXPECT_EQ(TStreamId("input"), parent);
+            EXPECT_FALSE(result);
+            result = volumes;
+        });
+        return result;
+    };
+
+    job->Add(MakeDelta(10));
+    EXPECT_FALSE(take());
+    io->Commit();
+    job->Add(MakeDelta(20, /*ratio*/ 0));
+    io->Commit();
+    auto edge = take();
+    ASSERT_TRUE(edge);
+    EXPECT_EQ(edge->Input, 30 * (10 + InputMessageExtraTechnicalMemoryCost));
+    EXPECT_EQ(edge->Output, 20 * (20 + OutputMessageExtraTechnicalMemoryCost));
+    EXPECT_FALSE(take());
+
+    job->Add(MakeDelta(5, /*ratio*/ 0));
+    io->Commit();
+    job->Add(MakeDelta(100));
+    edge = take();
+    ASSERT_TRUE(edge);
+    EXPECT_EQ(edge->Input, 5 * (10 + InputMessageExtraTechnicalMemoryCost));
+    EXPECT_EQ(edge->Output, 0);
+    job.Reset();
+    EXPECT_FALSE(take());
+}
+
+TEST(TLineageTrackerTest, BufferObservationsPreserveParentOrderAcrossCommitCounts)
+{
+    auto io = New<TBufferIOTracker>();
+    io->Reset(/*enabled*/ true);
+    TLineageDelta delta;
+    const auto output = TStreamId("output");
+    for (int parentIndex = 0; parentIndex < 10; ++parentIndex) {
+        delta[output][TStreamId(std::to_string(parentIndex))] = {
+            .Count = 1.0 / 3,
+            .InputCount = static_cast<double>(parentIndex),
+        };
+    }
+
+    auto collect = [&] (int count) {
+        for (int commitIndex = 0; commitIndex < count; ++commitIndex) {
+            io->SetPendingDelta(delta);
+            io->Commit();
+        }
+
+        std::vector<TStreamId> parents;
+        io->TakeCommitted().ForEachInput(output, [&] (const TStreamId& parent, TBufferIOTracker::TVolumes volumes) {
+            EXPECT_NE(TStreamId("0"), parent);
+            EXPECT_DOUBLE_EQ(volumes.Output, count * (OutputMessageExtraTechnicalMemoryCost / 3.0));
+            parents.push_back(parent);
+        });
+        return parents;
+    };
+
+    auto single = collect(1);
+    EXPECT_EQ(single.size(), 9u);
+    EXPECT_EQ(single, collect(3));
+
+    TLineageDelta other;
+    other[output][TStreamId("other")] = {.Count = 1.0 / 3, .InputCount = 1};
+    io->SetPendingDelta(std::move(other));
+    io->Commit();
+    EXPECT_EQ(collect(1).size(), 10u);
+
+    io->SetPendingDelta(delta);
+    io->Commit();
+    io->Reset(/*enabled*/ true);
+    EXPECT_TRUE(collect(0).empty());
+}
+
 TEST(TLineageTrackerTest, FirstBatchHasRatioAndWeight)
 {
     auto tracker = New<TLineageTracker>();

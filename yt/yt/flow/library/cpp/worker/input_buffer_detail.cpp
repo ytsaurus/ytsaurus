@@ -1,6 +1,5 @@
 #include "input_buffer_detail.h"
 
-#include <yt/yt/flow/library/cpp/buffers/epoch_cycle_tracker.h>
 #include <yt/yt/flow/library/cpp/buffers/offered_rate_estimator.h>
 
 #include <yt/yt/flow/library/cpp/common/job_directory.h>
@@ -162,7 +161,6 @@ void TInputBuffer::TConnectionState::Acquire(i64 inflatedSize)
 TInputBuffer::TInputBuffer(
     TJobId jobId,
     NFlow::TStreamLimitUsageStateMap streamLimitUsageStates,
-    NFlow::TEpochCycleTrackerPtr epochCycleTracker,
     THashMap<TStreamId, NFlow::TOfferedRateEstimatorPtr> offeredRateEstimators,
     TComputationSpecPtr computationSpec,
     TComputationId computationId,
@@ -180,7 +178,6 @@ TInputBuffer::TInputBuffer(
     , BatchDuration_(dynamicSpec->BatchDuration)
     , StaleInputBoostAge_(dynamicSpec->StaleInputBoostAge)
     , InputStreamLimitIdleTimeout_(dynamicSpec->InputStreamLimitIdleTimeout)
-    , EpochCycleTracker_(std::move(epochCycleTracker))
     , TimeProvider_(std::move(timeProvider))
     , MessageTransferingInfo_(New<TMessageTransferingInfo>())
     , MessageProcessingTimer_(profiler.Timer("/message_processing_time"))
@@ -764,19 +761,6 @@ std::vector<TInputMessageConstPtr> TInputBuffer::ExtractBatch(const THashSet<TSt
         }
 
         streamState.LimitUsageState->Update(streamState.Usage);
-    }
-
-    if (!batch.empty()) {
-        // The epoch estimate only raises the BDP floor (gain_epochs × demand ×
-        // epoch), boxed below by the used peak and above by max_duration, so its
-        // precision does not matter: record every inter-extraction interval,
-        // including an idle wait, rather than gate on leftover backlog. The gate
-        // used to silence latency-bound jobs that drain their whole buffer.
-        auto extractionInstant = TimeProvider_();
-        if (EpochCycleTracker_ && PrevBatchInstant_) {
-            EpochCycleTracker_->RecordCycle(extractionInstant - *PrevBatchInstant_);
-        }
-        PrevBatchInstant_ = extractionInstant;
     }
 
     return batch;

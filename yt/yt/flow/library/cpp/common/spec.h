@@ -1510,7 +1510,7 @@ struct TDynamicBufferStateManagerSpec
     TDuration ManagePeriod;
     TDuration DemandWindow;
 
-    //! Sample window of the per-job epoch-cycle median.
+    //! Ignored. Kept for spec compatibility.
     int EpochCycleWindowSamples{};
     //! Bucket count of the windowed-max drain-rate estimator; changing it
     //! restarts the estimate.
@@ -1521,18 +1521,9 @@ struct TDynamicBufferStateManagerSpec
     TOneSideBufferSpecPtr InputBuffer;
     TOneSideBufferSpecPtr OutputBuffer;
 
-    //! V2 strategy: target floor = v2_gain_epochs × demand × epoch cycle (the
-    //! bandwidth-delay product, BDP), issued gradually (used + headroom, growth
-    //! gated on utilization). The demand × buffer-sizing window cap (max_duration,
-    //! or the automatic window when enabled) is raised by announced input backlog
-    //! or, for a producing output without automatic window selection, by its equal
-    //! share of half the worker pool; demand-backed limits are allocated before
-    //! speculative probes. Every non-override stream is issued at least
-    //! job_guarantee on top of the pool, so per side
-    //! Σissued ≤ pool + N_streams × job_guarantee.
+    //! Adaptive demand-based sizing with shared worker pools.
     bool EnableV2{};
-    //! Target buffered time as a count of epochs (the BDP floor is this many
-    //! epochs of demand): headroom for speed and latency spikes.
+    //! Short-term demand horizon in configured batch durations.
     double V2GainEpochs{};
     //! Include the announced-backlog offered rate in the demand estimate. Can be
     //! disabled if a producer's announced backlog over-reports the sustainable rate.

@@ -94,7 +94,6 @@ DEFINE_REFCOUNTED_TYPE(IInputBuffer);
 IInputBufferPtr CreateInputBuffer(
     TJobId jobId,
     NFlow::TStreamLimitUsageStateMap streamLimitUsageStates,
-    NFlow::TEpochCycleTrackerPtr epochCycleTracker,
     THashMap<TStreamId, NFlow::TOfferedRateEstimatorPtr> offeredRateEstimators,
     TComputationSpecPtr computationSpec,
     TComputationId computationId,
