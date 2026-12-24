@@ -59,12 +59,16 @@ TEST_F(TProcessingObservationWindowTest, RejectsMissingFailedAndFutureObservatio
     status->set_is_finished(true);
     EXPECT_EQ(Window_.Add(*status, StartTime), EProcessingObservationAddResult::Rejected);
     status->set_is_finished(false);
-    ToProto(&(*status->mutable_retryable_errors())["source"], TError("Retrying input"));
-    EXPECT_EQ(Window_.Add(*status, StartTime), EProcessingObservationAddResult::Rejected);
-    status->clear_retryable_errors();
     status->clear_processing_observation();
     EXPECT_EQ(Window_.Add(*status, StartTime), EProcessingObservationAddResult::Rejected);
     EXPECT_FALSE(Window_.GetCoverage());
+}
+
+TEST_F(TProcessingObservationWindowTest, AcceptsCommittedObservationDuringRetry)
+{
+    auto status = MakeStatus(0, 1, 100);
+    ToProto(&(*status->mutable_retryable_errors())["source"], TError("Retrying input"));
+    EXPECT_EQ(Window_.Add(*status, StartTime), EProcessingObservationAddResult::Accepted);
 }
 
 TEST_F(TProcessingObservationWindowTest, DelayedReportDoesNotReplaceNewerCounters)
