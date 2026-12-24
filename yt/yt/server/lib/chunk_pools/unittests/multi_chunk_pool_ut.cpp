@@ -3,6 +3,7 @@
 #include <yt/yt/server/lib/chunk_pools/chunk_pool.h>
 #include <yt/yt/server/lib/chunk_pools/input_chunk_mapping.h>
 #include <yt/yt/server/lib/chunk_pools/multi_chunk_pool.h>
+#include <yt/yt/server/lib/chunk_pools/vanilla_chunk_pool.h>
 
 #include <yt/yt/server/lib/controller_agent/progress_counter.h>
 #include <yt/yt/server/lib/controller_agent/structs.h>
@@ -506,6 +507,29 @@ TEST_F(TMultiChunkPoolOutputTest, TestLost)
     Pool_->Lost(0);
     Pool_->Lost(1);
     Pool_->Lost(2);
+}
+
+TEST_F(TMultiChunkPoolOutputTest, LostJobCookiesWithPoolHints)
+{
+    Pool_ = CreateMultiChunkPoolOutput({
+        CreateVanillaChunkPool({.JobCount = 1}),
+        CreateVanillaChunkPool({.JobCount = 1}),
+    });
+    Pool_->Finalize();
+
+    auto firstCookie = Pool_->ExtractFromPool(/*underlyingPoolIndexHint*/ 0);
+    auto secondCookie = Pool_->Extract();
+    ASSERT_NE(IChunkPoolOutput::NullCookie, firstCookie);
+    ASSERT_NE(IChunkPoolOutput::NullCookie, secondCookie);
+    ASSERT_NE(firstCookie, secondCookie);
+
+    Pool_->Completed(firstCookie, TCompletedJobSummary{});
+    Pool_->Completed(secondCookie, TCompletedJobSummary{});
+    Pool_->Lost(secondCookie);
+    Pool_->Lost(firstCookie);
+
+    EXPECT_EQ(secondCookie, Pool_->ExtractFromPool(/*underlyingPoolIndexHint*/ 1));
+    EXPECT_EQ(firstCookie, Pool_->Extract());
 }
 
 TEST_F(TMultiChunkPoolOutputTest, TestCookieMapping)

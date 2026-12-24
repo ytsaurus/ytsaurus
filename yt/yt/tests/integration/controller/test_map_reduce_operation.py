@@ -5,7 +5,7 @@ from yt_commands import (
     ls, get, sorted_dicts, make_random_string,
     set, remove, exists, create_user, make_ace, start_transaction, commit_transaction, write_file, read_table,
     write_table, map, reduce, map_reduce, sort, alter_table, start_op,
-    abandon_job, abort_job, interrupt_job, get_operation,
+    abandon_job, abort_job, interrupt_job, get_job_spec, get_operation,
     raises_yt_error, list_jobs, sync_create_cells,
     set_node_banned, disable_write_sessions_on_node, enable_write_sessions_on_node,
     get_table_columnar_statistics, update_controller_agent_config)
@@ -5485,6 +5485,46 @@ for line in sys.stdin:
 
         assert progress["partitions"]["completed"] == 2
         assert progress["partitions"]["total"] == 2
+
+    @authors("dann239")
+    def test_lost_combiner_output_in_merged_partitions(self):
+        create("table", "//tmp/t_in")
+        # The reducer must be able to write its output with two of the three nodes banned.
+        create("table", "//tmp/t_out", attributes={"replication_factor": 1})
+        rows = [{"x": i} for i in range(100)]
+        write_table("//tmp/t_in", rows)
+
+        op = map_reduce(
+            in_="//tmp/t_in",
+            out="//tmp/t_out",
+            reduce_by=["x"],
+            mapper_command="cat",
+            reduce_combiner_command=with_breakpoint("BREAKPOINT; cat"),
+            reducer_command="cat",
+            spec={
+                "map_job_count": 1,
+                "enable_final_partitions_merging": True,
+                "partition_data_weight": 100,
+                "partition_data_weight_for_merging": 10000,
+                "force_reduce_combiners": True,
+                "intermediate_data_replication_factor": 1,
+            },
+            track=False,
+        )
+
+        combiner, = wait_breakpoint(op)
+        assert len(yson.loads(get_job_spec(combiner))["job_spec_ext"]["partition_tags"]) > 1
+
+        # Keep the reducer from reading the combiner's output before we lose it.
+        op.suspend()
+        release_breakpoint()
+        wait(lambda: get(op.get_path() + "/@progress/reduce_combiner/completed/total", default=0) == 1)
+        self._ban_nodes_with_intermediate_chunks(ban_all=True)
+        op.resume()
+        op.track(timeout=datetime.timedelta(minutes=1))
+
+        assert get(op.get_path() + "/@progress/reduce_combiner/lost") > 0
+        assert_items_equal(read_table("//tmp/t_out"), rows)
 
     @authors("apollo1321")
     @pytest.mark.parametrize("data_weight_per_sort_job", [500, 2100, 30000])

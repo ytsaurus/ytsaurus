@@ -262,16 +262,7 @@ public:
             return IChunkPoolOutput::NullCookie;
         }
 
-        TCookieDescriptor cookieDescriptor(poolIndex, cookie);
-        auto cookieIt = CookieDescriptorToExternalCookie_.find(cookieDescriptor);
-        if (cookieIt == CookieDescriptorToExternalCookie_.end()) {
-            auto externalCookie = Cookies_.size();
-            Cookies_.emplace_back(poolIndex, cookie);
-            YT_VERIFY(CookieDescriptorToExternalCookie_.emplace(cookieDescriptor, externalCookie).second);
-            return externalCookie;
-        } else {
-            return cookieIt->second;
-        }
+        return GetOrCreateExternalCookie({poolIndex, cookie});
     }
 
     TExternalCookie ExtractFromPool(int underlyingPoolIndexHint, TNodeId nodeId) override
@@ -290,12 +281,9 @@ public:
         auto cookie = pool->Extract(nodeId);
         if (cookie == IChunkPoolOutput::NullCookie) {
             return Extract(nodeId);
-        } else {
-            auto externalCookie = Cookies_.size();
-            Cookies_.emplace_back(underlyingPoolIndexHint, cookie);
-
-            return externalCookie;
         }
+
+        return GetOrCreateExternalCookie({underlyingPoolIndexHint, cookie});
     }
 
     TChunkStripeListPtr GetStripeList(TExternalCookie externalCookie) override
@@ -454,6 +442,16 @@ private:
     TCookieDescriptor GetCookie(TExternalCookie externalCookie) const
     {
         return Cookies_[externalCookie];
+    }
+
+    TExternalCookie GetOrCreateExternalCookie(TCookieDescriptor cookieDescriptor)
+    {
+        auto [it, inserted] = CookieDescriptorToExternalCookie_.try_emplace(cookieDescriptor, std::ssize(Cookies_));
+        if (inserted) {
+            Cookies_.push_back(cookieDescriptor);
+        }
+
+        return it->second;
     }
 
     void CheckCompleted()
