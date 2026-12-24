@@ -71,20 +71,7 @@ func companionResourcesFromProto(
 	return references
 }
 
-func putJobFromProto(req *companion.TReqPutJob) (*Job, error) {
-	return jobFromProto(misc.NewGUIDFromProto(req.GetJobId()), req.GetComputationId(), req.GetJobInfo())
-}
-
 func processBatchFromProto(req *companion.TReqProcessBatch, job *Job) (rt *RequestRuntime, batch Batch, err error) {
-	rt, batch, err = readProcessBatch(req, job)
-	if err != nil {
-		return nil, Batch{}, xerrors.Errorf("flow: request %v of job %v: %w",
-			misc.NewGUIDFromProto(req.GetRequestId()), misc.NewGUIDFromProto(req.GetJobId()), err)
-	}
-	return rt, batch, nil
-}
-
-func readProcessBatch(req *companion.TReqProcessBatch, job *Job) (rt *RequestRuntime, batch Batch, err error) {
 	rt = NewRequestRuntime(job)
 
 	// Source input streams are request-scoped.

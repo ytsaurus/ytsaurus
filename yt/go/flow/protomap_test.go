@@ -172,19 +172,6 @@ func TestJobFromProtoParsesJobInfo(t *testing.T) {
 	require.Equal(t, 200, windowSize)
 }
 
-func TestPutJobFromProtoReadsRequestFields(t *testing.T) {
-	job, err := putJobFromProto(&companion.TReqPutJob{
-		RequestId:     misc.NewProtoFromGUID(guid.FromHalves(7, 8)),
-		JobId:         misc.NewProtoFromGUID(protoJobID),
-		ComputationId: proto.String("counter"),
-		JobInfo:       protoJobInfo(t),
-	})
-	require.NoError(t, err)
-
-	require.Equal(t, protoJobID, job.ID())
-	require.Equal(t, "counter", job.ComputationID())
-}
-
 func TestProcessBatchFromProtoDecodesMessages(t *testing.T) {
 	key := batchKey(t, 17, "user-1")
 	_, batch := processBatch(t, &companion.TReqProcessBatch{
@@ -496,20 +483,6 @@ func TestProcessBatchFromProtoRejectsUndeclaredState(t *testing.T) {
 		}},
 	}, protoJob(t))
 	require.ErrorIs(t, err, ErrUnknownState)
-}
-
-func TestProcessBatchFromProtoReportsMalformedRows(t *testing.T) {
-	message := clickMessage(t, "m-1", "http://a", batchKey(t, 17, "user-1"))
-	message.Key = []byte{0xff}
-
-	_, _, err := processBatchFromProto(&companion.TReqProcessBatch{
-		RequestId: misc.NewProtoFromGUID(guid.FromHalves(7, 8)),
-		JobId:     misc.NewProtoFromGUID(protoJobID),
-		Messages:  []*companion.TReqProcessBatch_TExtendedMessage{message},
-	}, protoJob(t))
-
-	require.ErrorContains(t, err, "m-1")
-	require.ErrorContains(t, err, protoJobID.String())
 }
 
 func TestExternalStateTimestamp(t *testing.T) {
