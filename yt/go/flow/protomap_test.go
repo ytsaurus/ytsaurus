@@ -114,11 +114,11 @@ func protoStateItem(t *testing.T, key Payload, state []byte, reset bool) *compan
 	}
 }
 
-func processBatch(t *testing.T, req *companion.TReqProcessBatch) (*RequestRuntime, Batch) {
+func processBatch(t *testing.T, req *companion.TReqProcessBatch) (rt *RequestRuntime, batch Batch) {
 	t.Helper()
-	runtime, batch, err := processBatchFromProto(req, protoJob(t))
+	rt, batch, err := processBatchFromProto(req, protoJob(t))
 	require.NoError(t, err)
-	return runtime, batch
+	return rt, batch
 }
 
 func TestStreamSpecsFromProtoResolvesStreams(t *testing.T) {

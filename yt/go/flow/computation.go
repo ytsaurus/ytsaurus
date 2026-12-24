@@ -43,35 +43,35 @@ type Runtime interface {
 	StreamSpecs() StreamSpecs
 
 	// MessageBuilder returns a builder for messages of an output stream.
-	MessageBuilder(streamID string) (*MessageBuilder, error)
+	MessageBuilder(streamID string) (builder *MessageBuilder, err error)
 
 	// MinWatermark returns the lowest event watermark across input_stream_ids of the spec,
 	// math.MaxUint64 if the computation has no input streams.
 	MinWatermark() uint64
 
-	// Watermark returns the event watermark of one input stream.
-	Watermark(streamID string) (uint64, bool)
+	// Watermark returns the event watermark for the input stream and whether it was set.
+	Watermark(streamID string) (watermark uint64, ok bool)
 
-	// SystemWatermark returns the system watermark of one input stream.
-	SystemWatermark(streamID string) (uint64, bool)
+	// SystemWatermark returns the system watermark for the input stream and whether it was set.
+	SystemWatermark(streamID string) (watermark uint64, ok bool)
 
 	// InternalState returns the holder of a state declared in parameters.internal_states.
-	InternalState(name string) (*StatesHolder[InternalState], error)
+	InternalState(name string) (holder *StatesHolder[InternalState], err error)
 
 	// ExternalState returns the holder of a state declared in external_state_managers.
-	ExternalState(name string) (*StatesHolder[ExternalState], error)
+	ExternalState(name string) (holder *StatesHolder[ExternalState], err error)
 
 	// JoinedExternalState returns a joined external state.
-	JoinedExternalState(name string) (*StatesHolder[ExternalState], error)
+	JoinedExternalState(name string) (holder *StatesHolder[ExternalState], err error)
 
 	// GetResource returns a required resource by alias or, if omitted, by ID.
 	// Look it up on every batch: the worker can retire the instance between batches.
-	GetResource(alias string) (Resource, error)
+	GetResource(alias string) (resource Resource, err error)
 
-	getTrackedState(trackedStateKey, func() (trackedState, error)) (trackedState, error)
+	getTrackedState(key trackedStateKey, create func() (trackedState, error)) (state trackedState, err error)
 	resetTrackedStates()
 	flushTrackedStates() error
-	joinerKey(name string, input Input) (Payload, error)
+	joinerKey(name string, input Input) (key Payload, err error)
 }
 
 // RowFunction handles messages one at a time.
@@ -173,10 +173,9 @@ func (c *Computation) ID() string {
 }
 
 // Process runs one batch and returns its output groups.
-func (c *Computation) Process(ctx context.Context, rt Runtime, batch Batch) ([]OutputGroup, error) {
+func (c *Computation) Process(ctx context.Context, rt Runtime, batch Batch) (groups []OutputGroup, err error) {
 	root := newRootCollector()
 
-	var err error
 	if c.row != nil {
 		err = c.processRows(ctx, rt, batch, root)
 	} else {
@@ -187,10 +186,10 @@ func (c *Computation) Process(ctx context.Context, rt Runtime, batch Batch) ([]O
 		return nil, err
 	}
 
-	results := root.CollectResults()
+	groups = root.CollectResults()
 	if c.typ == computationTypeTransform {
-		for _, result := range results {
-			if len(result.Distribute) != 0 {
+		for _, group := range groups {
+			if len(group.Distribute) != 0 {
 				rt.resetTrackedStates()
 				return nil, xerrors.Errorf("computation %q: %w", c.id, ErrDistributeOnTransform)
 			}
@@ -201,7 +200,7 @@ func (c *Computation) Process(ctx context.Context, rt Runtime, batch Batch) ([]O
 		return nil, xerrors.Errorf("computation %q: flush states: %w", c.id, err)
 	}
 
-	return results, nil
+	return groups, nil
 }
 
 func (c *Computation) processRows(ctx context.Context, rt Runtime, batch Batch, root *rootCollector) error {

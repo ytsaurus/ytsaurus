@@ -104,15 +104,15 @@ func (r CompanionResourceReference) aliasOrID() string {
 // Call it on every batch: the instance is served per batch, and one cached
 // across batches keeps being used after the worker retired it and its unload
 // hook ran.
-func UseResource[T Resource](rt Runtime, alias string) (T, error) {
+func UseResource[T Resource](rt Runtime, alias string) (resource T, err error) {
 	var zero T
-	resource, err := rt.GetResource(alias)
+	raw, err := rt.GetResource(alias)
 	if err != nil {
 		return zero, err
 	}
-	typed, ok := resource.(T)
+	resource, ok := raw.(T)
 	if !ok {
-		return zero, xerrors.Errorf("flow: companion resource %q is %T, want %v", alias, resource, reflect.TypeFor[T]())
+		return zero, xerrors.Errorf("flow: companion resource %q is %T, want %v", alias, raw, reflect.TypeFor[T]())
 	}
-	return typed, nil
+	return resource, nil
 }

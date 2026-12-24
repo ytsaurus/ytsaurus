@@ -260,14 +260,14 @@ func (s *Server) Stop() {
 // returns the detached gRPC server plus a function stopping the generation's
 // trackers and resources. A non-nil match detaches only if it is still the
 // current generation; nil detaches whatever is current.
-func (s *Server) detachGeneration(match *grpc.Server) (*grpc.Server, func()) {
+func (s *Server) detachGeneration(match *grpc.Server) (grpcServer *grpc.Server, stopResources func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if match != nil && s.grpcServer != match {
 		return nil, func() {}
 	}
-	grpcServer := s.grpcServer
+	grpcServer = s.grpcServer
 	cpuTracker := s.cpuTracker
 	memoryTracker := s.memoryTracker
 	resources := s.resources
@@ -316,7 +316,7 @@ func (s *Server) Running() bool {
 	return s.running
 }
 
-func (s *Server) listen(opts ...grpc.ServerOption) (*grpc.Server, net.Listener, error) {
+func (s *Server) listen(opts ...grpc.ServerOption) (grpcServer *grpc.Server, listener net.Listener, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -324,13 +324,13 @@ func (s *Server) listen(opts ...grpc.ServerOption) (*grpc.Server, net.Listener, 
 		return nil, nil, xerrors.Errorf("flow: start companion server: %w", ErrServerRunning)
 	}
 
-	listener, err := net.Listen("tcp", net.JoinHostPort("::", strconv.Itoa(s.config.Port)))
+	listener, err = net.Listen("tcp", net.JoinHostPort("::", strconv.Itoa(s.config.Port)))
 	if err != nil {
 		return nil, nil, xerrors.Errorf("flow: listen on port %d: %w", s.config.Port, err)
 	}
 
 	// Rejecting a worker-accepted batch by size would make it retry forever.
-	grpcServer := grpc.NewServer(append(opts,
+	grpcServer = grpc.NewServer(append(opts,
 		grpc.MaxRecvMsgSize(math.MaxInt32),
 		grpc.MaxSendMsgSize(math.MaxInt32),
 	)...)
@@ -638,15 +638,15 @@ func (s *companionService) GetJfr(
 	}, nil
 }
 
-func (s *companionService) job(req *companion.TReqProcessBatch) (*Job, bool, error) {
+func (s *companionService) job(req *companion.TReqProcessBatch) (job *Job, ok bool, err error) {
 	jobID := misc.NewGUIDFromProto(req.GetJobId())
 
 	if req.GetJobInfo() == nil {
-		job, ok := s.jobs.Get(jobID)
+		job, ok = s.jobs.Get(jobID)
 		return job, ok, nil
 	}
 
-	job, err := jobFromProto(jobID, req.GetComputationId(), req.GetJobInfo())
+	job, err = jobFromProto(jobID, req.GetComputationId(), req.GetJobInfo())
 	if err != nil {
 		return nil, false, err
 	}

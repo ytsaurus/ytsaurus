@@ -220,15 +220,15 @@ type fakeMemoryProbe struct {
 	forcedGCs    int
 }
 
-func (p *fakeMemoryProbe) ReadRSS() (int64, error) {
+func (p *fakeMemoryProbe) ReadRSS() (rssBytes int64, err error) {
 	return p.rss, p.rssErr
 }
 
-func (p *fakeMemoryProbe) GCCycles() (uint64, error) {
+func (p *fakeMemoryProbe) GCCycles() (cycles uint64, err error) {
 	return p.gcCycles, nil
 }
 
-func (p *fakeMemoryProbe) ReadHeapProfile() (memoryProfile, error) {
+func (p *fakeMemoryProbe) ReadHeapProfile() (heap memoryProfile, err error) {
 	p.profileReads++
 	return p.profile, nil
 }
