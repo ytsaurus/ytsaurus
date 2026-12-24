@@ -6,7 +6,7 @@ Source: [yt/yt/flow/library/cpp/common/registry-inl.h]({{source-root}}/yt/yt/flo
 #|
 || **Parameter** | **Description** ||
 || `catchup_speedup_multiplier` | **Type**: `double`
-**Default value**: `1.2`
+**Default value**: `1.5`
 Maximum read rate relative to the target rate while catching up. Set to 1 to disable acceleration. ||
 || `desired_table_process_time` | **Type**: [TDuration](./all_yson_structs#TDuration)
 **Default value**: `1h`

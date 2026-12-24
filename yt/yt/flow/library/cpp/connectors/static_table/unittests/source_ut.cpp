@@ -2926,7 +2926,7 @@ TEST_F(TStaticTableThrottlingTest, LimitsCatchupToDueRowsAndConfiguredRate)
 
         // Legacy ranges without a plan keep the base rate.
         check(/*lagSeconds*/ 3600, TDuration::Zero(), /*multiplier*/ std::nullopt, /*expectedRows*/ 5);
-        check(/*lagSeconds*/ 1001, duration, /*multiplier*/ std::nullopt, /*expectedRows*/ 6);
+        check(/*lagSeconds*/ 1001, duration, /*multiplier*/ std::nullopt, /*expectedRows*/ 7);
         check(/*lagSeconds*/ 1001, duration, /*multiplier*/ 1.0, /*expectedRows*/ 5);
         check(/*lagSeconds*/ 1001, duration, /*multiplier*/ 1.6, /*expectedRows*/ 8);
         check(/*lagSeconds*/ 1001, duration, /*multiplier*/ std::numeric_limits<double>::infinity(), /*expectedRows*/ 10);
@@ -2947,7 +2947,7 @@ TEST_F(TStaticTableThrottlingTest, CatchesUpWithSingleRowBatches)
         EPlannedTimestampOverride::Disabled);
     BatcherSettings_->MaxRowsPerBatch = TSize(1);
 
-    for (int index = 0; index < 6; ++index) {
+    for (int index = 0; index < 7; ++index) {
         EXPECT_THAT(ReadRows(source), ElementsAre(std::pair<i64, i64>(index, index)));
     }
 
@@ -2961,17 +2961,17 @@ TEST_F(TStaticTableThrottlingTest, ChargesOnlyRowsRead)
     EXPECT_CALL(*reader, GetReadyEvent()).WillRepeatedly(Return(OKFuture));
     {
         testing::InSequence sequence;
-        EXPECT_CALL(*reader, Read(testing::Field(&TRowBatchReadOptions::MaxRowsPerRead, 6)))
+        EXPECT_CALL(*reader, Read(testing::Field(&TRowBatchReadOptions::MaxRowsPerRead, 7)))
             .WillOnce(Return(MakeRowBatch({}, valueId)))
             .WillOnce(Return(MakeRowBatch({0}, valueId)));
-        EXPECT_CALL(*reader, Read(testing::Field(&TRowBatchReadOptions::MaxRowsPerRead, 5)))
-            .WillOnce(Return(MakeRowBatch({1, 2, 3, 4, 5}, valueId)));
+        EXPECT_CALL(*reader, Read(testing::Field(&TRowBatchReadOptions::MaxRowsPerRead, 6)))
+            .WillOnce(Return(MakeRowBatch({1, 2, 3, 4, 5, 6}, valueId)));
     }
 
     auto source = MakeThrottledSource(reader, /*lagSeconds*/ 1001, TDuration::Seconds(1000), EPlannedTimestampOverride::Disabled);
     EXPECT_TRUE(ReadRows(source).empty());
     EXPECT_EQ(ReadRows(source).size(), 1u);
-    EXPECT_EQ(ReadRows(source).size(), 5u);
+    EXPECT_EQ(ReadRows(source).size(), 6u);
     EXPECT_TRUE(ReadRows(source).empty());
 }
 

@@ -21,7 +21,7 @@ Source: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/librar
 **Default value**: `1m`
  ||
 || `catchup_speedup_multiplier` | **Type**: `double`
-**Default value**: `1.2`
+**Default value**: `1.5`
  ||
 || `finite` | **Type**: `bool`
 **Default value**: `true`

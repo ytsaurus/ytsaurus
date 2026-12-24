@@ -229,7 +229,6 @@ private:
     EIterationOutcome DoRunBackgroundFillIteration();
     EIterationOutcome DoRunBackgroundFillIterationGuarded();
     std::optional<double> GetDesiredVisitRate() const;
-    double GetCatchupSpeedup() const;
     long double ComputeMaxScanRate() const;
     void RefillScanBudget(TInstant now);
 };

@@ -1048,7 +1048,7 @@ TEST_F(TKeyVisitorTest, OneHashPassKeepsCreditUntilDueAndRotates)
     StopOnQueue(visitor);
 }
 
-TEST_F(TKeyVisitorTest, ThirteenSecondsOfDebtUsesCappedCatchupRate)
+TEST_F(TKeyVisitorTest, ThirteenSecondsOfDebtUsesConfiguredCatchupRate)
 {
     const auto range = MakeUintKeyRange(0, 10'000);
     auto store = New<TKeyVisitorStore>(ComputationId, StreamId, range, /*bucketCount*/ 1, KeyVisitorStates_, NLogging::TLogger("Test"));
@@ -1079,10 +1079,8 @@ TEST_F(TKeyVisitorTest, ThirteenSecondsOfDebtUsesCappedCatchupRate)
     StopOnQueue(visitor);
     ASSERT_EQ(listed.size(), 1u);
     EXPECT_EQ(listed.front().Lower, prefix.Upper);
-    // One tick at normal speed earns 100 hashes. The cap allows 120, rounded down to whole hashes.
-    const auto upper = *ExtractFirstUintFromKey(listed.front().Upper);
-    EXPECT_GE(upper, 1'119u);
-    EXPECT_LE(upper, 1'120u);
+    // One tick earns 100 hashes at the normal rate and 200 at twice that rate.
+    EXPECT_EQ(*ExtractFirstUintFromKey(listed.front().Upper), 1'200u);
 
     WaitFor(BIND([visitor, this] {
         auto first = visitor->GetNextBatch(1);
@@ -1094,7 +1092,10 @@ TEST_F(TKeyVisitorTest, ThirteenSecondsOfDebtUsesCappedCatchupRate)
         EXPECT_EQ(inflight->MinSystemTimestamp, TSystemTimestamp(124));
         visitor->Commit();
         inflight = GetOrCrash(visitor->BuildInflight(TSystemTimestamp(124)), StreamId);
-        EXPECT_EQ(inflight->MinSystemTimestamp, TSystemTimestamp(124));
+        // Two keys in 200 hashes imply one visit per second. One visit is still due.
+        EXPECT_EQ(inflight->InflightMetrics->ReadyCount, 1);
+        EXPECT_DOUBLE_EQ(inflight->InflightMetrics->OfferedCountPerSec.value_or(-1), 1.0);
+        EXPECT_EQ(inflight->MinSystemTimestamp, TSystemTimestamp(123));
         auto second = visitor->GetNextBatch(1);
         ASSERT_EQ(second.size(), 1u);
         EXPECT_EQ(second.front().SystemTimestamp, first.front().SystemTimestamp);
@@ -1129,9 +1130,9 @@ TEST_F(TKeyVisitorTest, ShortDebtUsesCatchupRateAcrossSmallRanges)
     WaitFor(visitor->Init())
         .ThrowOnError();
 
-    // A 100 ms fill can spend its hash budget on twelve gaps. One gap per tick would only cover 500 hashes in five seconds.
+    // A 100 ms fill can spend its hash budget on fifteen gaps. One gap per tick would only cover 500 hashes in five seconds.
     ui64 scanned = 0;
-    while (scanned < 1'200 && TInstant::Now() - start < TDuration::Seconds(5)) {
+    while (scanned < 1'500 && TInstant::Now() - start < TDuration::Seconds(5)) {
         TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(10));
         for (const auto& listed : TScriptedVisitorDrivenJoiner::TakeListedRanges()) {
             scanned += *ExtractFirstUintFromKey(listed.Upper) - *ExtractFirstUintFromKey(listed.Lower);
@@ -1139,8 +1140,8 @@ TEST_F(TKeyVisitorTest, ShortDebtUsesCatchupRateAcrossSmallRanges)
     }
     const auto elapsed = TInstant::Now() - start;
     StopOnQueue(visitor);
-    EXPECT_GE(scanned, 1'200u);
-    EXPECT_LE(scanned, std::ceil(1'200 * elapsed.SecondsFloat()));
+    EXPECT_GE(scanned, 1'500u);
+    EXPECT_LE(scanned, std::ceil(1'500 * elapsed.SecondsFloat()));
 }
 
 TEST_F(TKeyVisitorTest, InternalStateManagerRejectsTimestampFiltering)
@@ -2178,7 +2179,7 @@ TEST_F(TKeyVisitorTest, ReadyIncludesUnscannedWorkOnlyFromTheCurrentPass)
     EXPECT_EQ(ReadMetricsOnQueue(visitor, TSystemTimestamp(1000))->ReadyCount, 9);
     const auto slowMetrics = ReadMetricsOnQueue(visitor, TSystemTimestamp(1000));
     EXPECT_DOUBLE_EQ(slowMetrics->OfferedCountPerSec.value_or(-1), 0.1);
-    EXPECT_DOUBLE_EQ(slowMetrics->ReadRateLimit.value_or(-1), 0.12);
+    EXPECT_DOUBLE_EQ(slowMetrics->ReadRateLimit.value_or(-1), 0.15);
     ReconfigureOnQueue(visitor, MakeDynamicContext(
         /*period*/ TDuration::MilliSeconds(10),
         /*bufferRowLimit*/ 1,
