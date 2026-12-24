@@ -68,6 +68,19 @@ func TestDistributeMemorySharesRSSWithoutHeapWeights(t *testing.T) {
 	require.InDelta(t, got[first], got[second], 1)
 }
 
+func memorySlotFromStack(stack []uintptr) (uint32, bool) {
+	return memorySlotFromFunctionNames(func(yield func(string)) {
+		frames := runtime.CallersFrames(stack)
+		for {
+			frame, more := frames.Next()
+			yield(frame.Function)
+			if !more {
+				return
+			}
+		}
+	})
+}
+
 func TestGoPreservesMemoryMarker(t *testing.T) {
 	for digit := uint32(0); digit < 16; digit++ {
 		slot := digit * 0x111111

@@ -80,7 +80,9 @@ func (r OutputGroup) IsEmpty() bool {
 
 // OutputCollector collects output for one group.
 type OutputCollector interface {
-	// AddMessage collects a message and publishes it downstream.
+	// AddMessage collects a message. By default, it distributes the message
+	// downstream and Swift uses a sequence number as the message ID suffix.
+	// AddMessage panics if given more than one options argument.
 	AddMessage(msg Message, options ...AddMessageOptions)
 
 	// AddUndistributedMessage collects a source message without publishing it downstream.
@@ -142,12 +144,10 @@ func (c *groupCollector) addMessage(msg Message, options AddMessageOptions) {
 	distribute := options.Distribute != DoNotDistributeMessage
 
 	// An empty flag list means distribute all.
-	if len(group.Distribute) == 0 {
-		if !distribute {
-			group.Distribute = make([]bool, len(group.Messages)-1, len(group.Messages))
-			for i := range group.Distribute {
-				group.Distribute[i] = true
-			}
+	if len(group.Distribute) == 0 && !distribute {
+		group.Distribute = make([]bool, len(group.Messages)-1, len(group.Messages))
+		for i := range group.Distribute {
+			group.Distribute[i] = true
 		}
 	}
 	if group.Distribute != nil {
@@ -155,10 +155,8 @@ func (c *groupCollector) addMessage(msg Message, options AddMessageOptions) {
 	}
 
 	// An empty selector list means sequence numbers for all messages.
-	if len(group.MessageIDSuffixes) == 0 {
-		if options.MessageIDSuffix.mode != MessageIDSuffixSequenceNumber {
-			group.MessageIDSuffixes = make([]MessageIDSuffix, len(group.Messages)-1, len(group.Messages))
-		}
+	if len(group.MessageIDSuffixes) == 0 && options.MessageIDSuffix.mode != MessageIDSuffixSequenceNumber {
+		group.MessageIDSuffixes = make([]MessageIDSuffix, len(group.Messages)-1, len(group.Messages))
 	}
 	if group.MessageIDSuffixes != nil {
 		group.MessageIDSuffixes = append(group.MessageIDSuffixes, options.MessageIDSuffix)

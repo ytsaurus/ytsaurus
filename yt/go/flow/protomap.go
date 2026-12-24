@@ -304,7 +304,7 @@ func groupToProto(result OutputGroup, streams StreamSpecs) (*companion.TResponse
 		return nil, errNoParentIDs
 	}
 	if len(result.MessageIDSuffixes) > 0 && len(result.MessageIDSuffixes) != len(result.Messages) {
-		return nil, xerrors.Errorf("message ID suffixes count must match output messages count")
+		return nil, xerrors.New("message ID suffixes count must match output messages count")
 	}
 
 	group := &companion.TResponseData_TGroup{

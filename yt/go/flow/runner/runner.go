@@ -173,15 +173,17 @@ func Enrich(
 		return nil, err
 	}
 	if vanilla, ok := asMap(root["vanilla"]); ok && enabled(vanilla) {
+		worker := ensureMap(vanilla, "worker")
 		// One shipment serves every resource without an entrypoint; a resource that declares one
 		// keeps it, so a mixed spec still ships.
 		if patchCompanionResources(spec) {
-			addLocalFile(vanilla, CompanionFileName, companionPath)
+			localFiles := ensureMap(worker, "local_files")
+			localFiles[CompanionFileName] = companionPath
 		} else {
 			log.Print("flow/runner: every companion resource declares its entrypoint: shipping no companion binary, the job environment provides it")
 		}
 		// The worker talks to the companion over a port either way.
-		ensureCompanionPortCount(vanilla)
+		ensureCompanionPortCount(worker)
 	}
 
 	extendedConfig, err = yson.MarshalFormat(config, yson.FormatPretty)
@@ -195,17 +197,9 @@ func patchStreamSchemas(spec map[string]any, schemas map[string]schema.Schema) e
 	if spec == nil || len(schemas) == 0 {
 		return nil
 	}
-	streams, ok := asMap(spec["streams"])
-	if !ok {
-		streams = map[string]any{}
-		spec["streams"] = streams
-	}
+	streams := ensureMap(spec, "streams")
 	for id, table := range schemas {
-		definition, ok := asMap(streams[id])
-		if !ok {
-			definition = map[string]any{}
-			streams[id] = definition
-		}
+		definition := ensureMap(streams, id)
 		if configured, ok := definition["schema"]; ok {
 			raw, err := yson.Marshal(configured)
 			if err != nil {
@@ -294,11 +288,7 @@ func patchCompanionResources(spec map[string]any) bool {
 			continue
 		}
 
-		parameters, ok := asMap(resource["parameters"])
-		if !ok {
-			parameters = map[string]any{}
-			resource["parameters"] = parameters
-		}
+		parameters := ensureMap(resource, "parameters")
 		parameters["run_process"] = true
 		if executable := declaredExecutable(parameters); executable != "" {
 			log.Printf("flow/runner: companion resource %s: entrypoint %s from the job environment, as declared", id, executable)
@@ -326,28 +316,7 @@ func declaredExecutable(parameters map[string]any) string {
 	return executable
 }
 
-func addLocalFile(vanilla map[string]any, name, path string) {
-	worker, ok := asMap(vanilla["worker"])
-	if !ok {
-		worker = map[string]any{}
-		vanilla["worker"] = worker
-	}
-
-	localFiles, ok := asMap(worker["local_files"])
-	if !ok {
-		localFiles = map[string]any{}
-		worker["local_files"] = localFiles
-	}
-	localFiles[name] = path
-}
-
-func ensureCompanionPortCount(vanilla map[string]any) {
-	worker, ok := asMap(vanilla["worker"])
-	if !ok {
-		worker = map[string]any{}
-		vanilla["worker"] = worker
-	}
-
+func ensureCompanionPortCount(worker map[string]any) {
 	switch portCount := yson.ValueOf(worker["port_count"]).(type) {
 	case int64:
 		if portCount >= companionWorkerPortCount {
@@ -372,6 +341,15 @@ func enabled(vanilla map[string]any) bool {
 func asMap(node any) (map[string]any, bool) {
 	m, ok := yson.ValueOf(node).(map[string]any)
 	return m, ok
+}
+
+func ensureMap(parent map[string]any, key string) map[string]any {
+	child, ok := asMap(parent[key])
+	if !ok {
+		child = map[string]any{}
+		parent[key] = child
+	}
+	return child
 }
 
 // The config must outlive exec, so it stays in an owner-only temporary directory.

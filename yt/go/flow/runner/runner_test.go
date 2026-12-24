@@ -310,6 +310,18 @@ func TestEnrichRejectsMalformedYSON(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestEnrichLeavesMissingSpecAbsent(t *testing.T) {
+	registered := map[string]schema.Schema{"visits": {}}
+	extended, err := Enrich([]byte(`{vanilla = {enable = %true}}`), "/build/my_pipeline", registered)
+	require.NoError(t, err)
+
+	var config map[string]any
+	require.NoError(t, yson.Unmarshal(extended, &config))
+	require.NotContains(t, config, "spec")
+	worker := asMap2(t, asMap2(t, config, "vanilla"), "worker")
+	require.NotContains(t, worker, "local_files")
+}
+
 func TestEnrichAddsRegisteredStreamSchemas(t *testing.T) {
 	registered := map[string]schema.Schema{
 		"visits": {
@@ -317,12 +329,22 @@ func TestEnrichAddsRegisteredStreamSchemas(t *testing.T) {
 		},
 	}
 
-	extended, err := Enrich([]byte(`{spec = {streams = {keys = {schema = []}}}}`), "/build/my_pipeline", registered)
+	extended, err := Enrich([]byte(`{
+		spec = {
+			streams = <version = 1>{
+				keys = {schema = []};
+				visits = <owner = "test">{};
+			};
+		};
+	}`), "/build/my_pipeline", registered)
 	require.NoError(t, err)
 
 	var config map[string]any
 	require.NoError(t, yson.Unmarshal(extended, &config))
-	streams := asMap2(t, asMap2(t, config, "spec"), "streams")
+	spec := asMap2(t, config, "spec")
+	require.Equal(t, int64(1), yson.AttrsOf(spec["streams"])["version"])
+	streams := asMap2(t, spec, "streams")
+	require.Equal(t, "test", yson.AttrsOf(streams["visits"])["owner"])
 	visits := asMap2(t, streams, "visits")
 
 	var got schema.Schema
