@@ -568,7 +568,11 @@ TEST_F(TFastZstdDecoderTest, DecodesTwoByteEmptySequencesSections)
 
 TEST_F(TFastZstdDecoderTest, RejectsCompressedBlocksDecodingBeyondWindow)
 {
-    auto data = MakeShortPeriodData(4000, /*seed*/ 11);
+    constexpr size_t DataSize = 4000;
+    constexpr size_t SmallWindowSize = 1_KB;
+    constexpr size_t CoveringWindowSize = std::bit_ceil(DataSize);
+    static_assert(SmallWindowSize < DataSize);
+    auto data = MakeShortPeriodData(DataSize, /*seed*/ 11);
     auto frame = CompressWithLibzstd(data, /*level*/ 3, /*checksum*/ false, /*rawLiterals*/ true);
     auto headerSize = ZSTD_frameHeaderSize(frame.data(), frame.size());
     ASSERT_FALSE(ZSTD_isError(headerSize));
@@ -577,9 +581,15 @@ TEST_F(TFastZstdDecoderTest, RejectsCompressedBlocksDecodingBeyondWindow)
     ui32 blockHeader = static_cast<ui8>(blocks[0]) | (static_cast<ui8>(blocks[1]) << 8) | (static_cast<ui8>(blocks[2]) << 16);
     ASSERT_EQ(blockHeader & 1, 1u);
     ASSERT_EQ((blockHeader >> 1) & 3, 2u);
-    ASSERT_LE(blockHeader >> 3, 1024u);
-    auto windowed = MakeWindowedFrameHeader(data.size(), /*windowLog*/ 10) + blocks;
-    EXPECT_TRUE(DecompressesWithLibzstd(windowed, data.size()));
+    ASSERT_LE(blockHeader >> 3, SmallWindowSize);
+    // The same block is valid in a frame whose window covers it, so the rejections below are due to the window alone.
+    auto covered = MakeWindowedFrameHeader(data.size(), /*windowLog*/ std::countr_zero(CoveringWindowSize)) + blocks;
+    EXPECT_TRUE(DecompressesWithLibzstd(covered, data.size()));
+    EXPECT_TRUE(DecompressesWithLibzstdStreaming(covered, data.size()));
+    ExpectDecodes(covered, data);
+
+    auto windowed = MakeWindowedFrameHeader(data.size(), /*windowLog*/ std::countr_zero(SmallWindowSize)) + blocks;
+    EXPECT_FALSE(DecompressesWithLibzstd(windowed, data.size()));
     EXPECT_FALSE(DecompressesWithLibzstdStreaming(windowed, data.size()));
     ExpectCorrupt(windowed, data.size());
 }
