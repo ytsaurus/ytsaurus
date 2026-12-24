@@ -388,7 +388,11 @@ public:
         }
 
         // If the path doesn't exist and the function isn't strict, we return Null.
-        if (!Strict || arguments[0].type->isNullable() || arguments[1].type->isNullable() || arguments[2].type->isNullable()) {
+        if (!Strict ||
+            arguments[0].type->isNullable() ||
+            arguments[1].type->isNullable() ||
+            (arguments.size() == 3 && arguments[2].type->isNullable()))
+        {
             return makeNullable(std::make_shared<DataTypeString>());
         } else {
             return std::make_shared<DataTypeString>();
