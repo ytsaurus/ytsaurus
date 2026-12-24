@@ -395,11 +395,7 @@ func ReadTableRaw(
 		r.options = *options
 	}
 
-	var parentTx *TransactionOptions
-	if r.options.TransactionOptions != nil {
-		parentTx = ptr.T(*r.options.TransactionOptions)
-	}
-	tx, err := ycTx.BeginTx(ctx, &StartTxOptions{TransactionOptions: parentTx})
+	tx, err := ycTx.BeginTx(ctx, &StartTxOptions{TransactionOptions: r.options.TransactionOptions})
 	if err != nil {
 		return nil, xerrors.Errorf("yt: failed to start read transaction: %w", err)
 	}

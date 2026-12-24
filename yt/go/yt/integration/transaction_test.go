@@ -201,6 +201,13 @@ func (s *Suite) TestNestedTransactions(ctx context.Context, t *testing.T, yc yt.
 	ok, err = yc.NodeExists(ctx, p, nil)
 	require.NoError(t, err)
 	require.False(t, ok)
+
+	options := &yt.StartTxOptions{TransactionOptions: &yt.TransactionOptions{TransactionID: rootTx.ID()}}
+	tx, err := yc.BeginTx(ctx, options)
+	require.NoError(t, err)
+	_, err = tx.BeginTx(ctx, options)
+	require.NoError(t, err)
+	require.Equal(t, rootTx.ID(), options.TransactionID)
 }
 
 func (s *Suite) TestExecTx_retries(ctx context.Context, t *testing.T, yc yt.Client) {

@@ -51,17 +51,13 @@ func BeginTx(
 	config *yt.Config,
 	opts *yt.StartTxOptions,
 ) (yt.Tx, error) {
-	if opts == nil {
-		opts = &yt.StartTxOptions{}
-	}
-
-	updatedOptions := *opts
+	opts = internal.CopyStartTxOptions(opts)
 	if opts.Timeout == nil {
 		txTimeout := yson.Duration(config.GetTxTimeout())
-		updatedOptions.Timeout = &txTimeout
+		opts.Timeout = &txTimeout
 	}
 
-	txID, err := e.StartTx(ctx, &updatedOptions)
+	txID, err := e.StartTx(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -71,7 +67,7 @@ func BeginTx(
 		pingOpts.TransactionID = yt.TxID{}
 	}
 
-	tx, err := newTx(ctx, e, log, stop, config, txID, time.Duration(*updatedOptions.Timeout), pingOpts)
+	tx, err := newTx(ctx, e, log, stop, config, txID, time.Duration(*opts.Timeout), pingOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -158,9 +154,7 @@ func (t *TxInterceptor) BeginTx(
 		return
 	}
 
-	if opts == nil {
-		opts = &yt.StartTxOptions{}
-	}
+	opts = internal.CopyStartTxOptions(opts)
 	if opts.TransactionOptions == nil {
 		opts.TransactionOptions = &yt.TransactionOptions{}
 	}
