@@ -561,22 +561,30 @@
     ],
     "test.TestYtFile_blocks-table_content_empty_projection-.test[Debug]": [
         {
-            "uri": "file://test.TestYtFile_blocks-table_content_empty_projection-.test_Debug_/opt.yql"
+            "checksum": "3f3590af36b8d1b91aeb050efb5761e5",
+            "size": 1788,
+            "uri": "https://{canondata_backend}/1597364/ce633096cb0737701bf58e52a31f2374cf12a684/resource.tar.gz#test.TestYtFile_blocks-table_content_empty_projection-.test_Debug_/opt.yql"
         }
     ],
     "test.TestYtFile_blocks-table_content_empty_projection-.test[Peephole]": [
         {
-            "uri": "file://test.TestYtFile_blocks-table_content_empty_projection-.test_Peephole_/opt.yql"
+            "checksum": "1c923004d3002eb18bf0ef701b445734",
+            "size": 1500,
+            "uri": "https://{canondata_backend}/1597364/ce633096cb0737701bf58e52a31f2374cf12a684/resource.tar.gz#test.TestYtFile_blocks-table_content_empty_projection-.test_Peephole_/opt.yql"
         }
     ],
     "test.TestYtFile_blocks-table_content_empty_projection-.test[Plan]": [
         {
-            "uri": "file://test.TestYtFile_blocks-table_content_empty_projection-.test_Plan_/plan.txt"
+            "checksum": "e0ddab4c8cb74a9f3590efee5c79eb10",
+            "size": 3308,
+            "uri": "https://{canondata_backend}/1597364/ce633096cb0737701bf58e52a31f2374cf12a684/resource.tar.gz#test.TestYtFile_blocks-table_content_empty_projection-.test_Plan_/plan.txt"
         }
     ],
     "test.TestYtFile_blocks-table_content_empty_projection-.test[Results]": [
         {
-            "uri": "file://test.TestYtFile_blocks-table_content_empty_projection-.test_Results_/results.txt"
+            "checksum": "6ffe2ebb9c695b0d410c3867da6bf7d5",
+            "size": 691,
+            "uri": "https://{canondata_backend}/1597364/ce633096cb0737701bf58e52a31f2374cf12a684/resource.tar.gz#test.TestYtFile_blocks-table_content_empty_projection-.test_Results_/results.txt"
         }
     ],
     "test.TestYtFile_column_group-bigtzdates-.test[Debug]": [
