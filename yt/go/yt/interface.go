@@ -570,6 +570,7 @@ type ReadTableOptions struct {
 }
 
 type PartitionTablesOptions struct {
+	// DataWeightPerPartition is the desired data weight of a partition, it must be positive.
 	DataWeightPerPartition int64          `http:"data_weight_per_partition"`
 	MaxPartitionCount      *int           `http:"max_partition_count,omitnil"`
 	PartitionMode          *PartitionMode `http:"partition_mode,omitnil"`
@@ -579,6 +580,9 @@ type PartitionTablesOptions struct {
 	*AccessTrackingOptions
 }
 
+// PartitionStatistics are aggregate statistics of a partition.
+//
+// The RPC client does not fill ValueCount and CompressedDataSize.
 type PartitionStatistics struct {
 	ChunkCount         int64 `yson:"chunk_count"`
 	DataWeight         int64 `yson:"data_weight"`
@@ -604,6 +608,13 @@ type ReadTablePartitionOptions struct {
 	// TableSchema is used by the client-side Skiff decoder for strongly typed
 	// complex values. It is not sent to the server.
 	TableSchema *schema.Schema
+
+	// TableReader is YSON-serializable table reader config.
+	//
+	// Only the RPC client supports it, the HTTP command has no such parameter.
+	TableReader any
+
+	ControlAttributes any `http:"control_attributes,omitnil"`
 
 	*TransactionOptions
 	*AccessTrackingOptions

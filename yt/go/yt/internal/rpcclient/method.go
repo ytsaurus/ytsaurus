@@ -19,6 +19,8 @@ const (
 	MethodCheckPermissionByACL       Method = "CheckPermissionByAcl"
 	MethodCheckOperationPermission   Method = "CheckOperationPermission"
 	MethodReadTable                  Method = "ReadTable"
+	MethodPartitionTables            Method = "PartitionTables"
+	MethodReadTablePartition         Method = "ReadTablePartition"
 	MethodSelectRows                 Method = "SelectRows"
 	MethodLookupRows                 Method = "LookupRows"
 	MethodMultiLookup                Method = "MultiLookup"
