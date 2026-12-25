@@ -20,6 +20,8 @@ As usual, many of the settings include certain optimizations that are enabled by
 
    - `default_yson_format` [`binary`]: The default format for representing YSON strings. Possible values are `binary, text, and pretty`. Note that options other than `binary` are less efficient, because they require an explicit conversion from binary format. [Functions for working with YSON](../../../../../user-guide/data-processing/chyt/reference/functions.md) work with any of the possible YSON formats.
 
+- `conversion.tz_types_as_tuples` [`%false`] — Selects the [read mode for `tz_*` columns](../../../../../user-guide/data-processing/chyt/reference/data-types.md#time-zones). Set it to `0` for plain values or `1` for tuples with time zone IDs. Tuple mode is incompatible with `chyt.conversion.low_cardinality` — leave `mode` set to `none` or `string_only` and `regexp` unset.
+
 - `dynamic_table`: A section with settings related to working with dynamic tables.
 
    - `enable_dynamic_store_read` [`%true`]: Work with dynamic tables by reading data from dynamic stores. If you enable this option, you cannot read a table that was not mounted with the `enable_dynamic_store_read = %true` attribute. Attempting to read will cause an error. If this option is disabled, any query will forcibly read only data from chunk stores, i.e. not including the most recent data from memory store (regardless of whether the table is mounted with `enable_dynamic_store_read = %true` or not).
