@@ -15,6 +15,7 @@
 #include <yql/essentials/utils/string/trim_indent.h>
 
 #include <library/cpp/yson/node/node_io.h>
+#include <library/cpp/threading/future/future.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -24,6 +25,7 @@
 #include <util/system/tempfile.h>
 
 #include <stdexcept>
+#include <utility>
 
 using namespace NYql;
 
@@ -59,6 +61,19 @@ enum class EDqFallbackStage {
     None,
     AfterTypeAnnotation,
     AfterOptimize,
+    AfterOptimizeAsync,
+};
+
+class TAsyncBarrier final: public TAsyncCallbackTransformer<TAsyncBarrier> {
+public:
+    std::pair<TStatus, TAsyncTransformCallbackFuture> CallbackTransform(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext&) {
+        output = input;
+        return {TStatus::Async, NThreading::MakeFuture(TAsyncTransformCallback(
+                                    [](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext&) {
+                                        output = input;
+                                        return TStatus::Ok;
+                                    }))};
+    }
 };
 
 struct TRunSettings {
@@ -74,6 +89,7 @@ struct TRunSettings {
     TVector<std::pair<TString, TCredential>> Credentials;
     TGatewaysConfig GatewaysConfig;
     TMaybe<THashSet<TString>> ExpectedLineageFlags;
+    TMaybe<bool> ExpectedMayChangeLineage;
     EDqFallbackStage DqFallbackStage = EDqFallbackStage::None;
     NYT::TNode* Statistics = nullptr;
     TString* Errors = nullptr;
@@ -95,7 +111,10 @@ struct TLineageContextCapture final: IPipelineConfigurator {
     }
 
     void AfterOptimize(TTransformationPipeline* pipeline) const override {
-        if (DqFallbackStage == EDqFallbackStage::AfterOptimize) {
+        if (DqFallbackStage == EDqFallbackStage::AfterOptimize || DqFallbackStage == EDqFallbackStage::AfterOptimizeAsync) {
+            if (DqFallbackStage == EDqFallbackStage::AfterOptimizeAsync) {
+                pipeline->Add(new TAsyncBarrier(), "WaitBeforeFallback");
+            }
             AddDqFallback(pipeline);
         }
     }
@@ -240,6 +259,10 @@ bool RunProgram(bool replay, const TString& query, const TQContext& qContext, co
     if (runSettings.ExpectedLineageFlags) {
         UNIT_ASSERT(lineageContext.Types);
         UNIT_ASSERT(lineageContext.Types->LineageSettings.Flags == *runSettings.ExpectedLineageFlags);
+    }
+    if (runSettings.ExpectedMayChangeLineage) {
+        UNIT_ASSERT(lineageContext.Types);
+        UNIT_ASSERT_VALUES_EQUAL(lineageContext.Types->MayChangeLineage, *runSettings.ExpectedMayChangeLineage);
     }
 
     return status == TProgram::TStatus::Ok;
@@ -474,20 +497,28 @@ TRunSettings MakeLineageRunSettings(bool standalone, const TVector<TString>& fla
 }
 
 IQStoragePtr CopyLineageCapture(const IQStoragePtr& source, bool legacy, bool corrupt,
-                                const TMaybe<NYT::TNode>& readSchema) {
+                                const TMaybe<NYT::TNode>& readSchema, const TMaybe<bool>& capturedDqFallback,
+                                const TMaybe<NYT::TNode>& lineageSettings) {
     auto storage = MakeMemoryQStorage();
     auto writer = storage->MakeWriter("foo", {});
     auto iterator = source->MakeIterator("foo", {});
     while (auto item = iterator->Next().GetValueSync()) {
-        if (legacy && item->Key.Component == "Facade" && item->Key.Label == "IsDqFallback") {
+        if (item->Key.Component == "Facade" && item->Key.Label == "IsDqFallback" && (legacy || capturedDqFallback)) {
             continue;
         }
         if (item->Key.Component == "Lineage") {
-            if (item->Key.Label == "LineageFlags" || item->Key.Label == "LineageSettings") {
+            if (item->Key.Label == "LineageSettings") {
                 if (legacy) {
                     continue;
                 }
-            } else if (corrupt || readSchema) {
+                if (lineageSettings) {
+                    item->Value = NYT::NodeToYsonString(*lineageSettings);
+                }
+            } else if (item->Key.Label == "LineageFlags") {
+                if (legacy && NYT::NodeFromYsonString(item->Value).AsList().empty()) {
+                    continue;
+                }
+            } else if ((item->Key.Label == "LineageResult" || item->Key.Label == "StandaloneLineage") && (corrupt || readSchema)) {
                 auto lineage = NYT::NodeFromYsonString(item->Value);
                 UNIT_ASSERT(!lineage["Reads"].AsList().empty());
                 auto& read = lineage["Reads"][0];
@@ -505,6 +536,9 @@ IQStoragePtr CopyLineageCapture(const IQStoragePtr& source, bool legacy, bool co
         }
         writer->Put(item->Key, item->Value).GetValueSync();
     }
+    if (capturedDqFallback) {
+        writer->Put({.Component = "Facade", .Label = "IsDqFallback"}, *capturedDqFallback ? "1" : "0").GetValueSync();
+    }
     writer->Commit().GetValueSync();
     return storage;
 }
@@ -513,21 +547,26 @@ void CheckLineageReplay(TRunSettings capture, const TRunSettings& replay, bool e
                         bool legacy = false, bool corrupt = true,
                         const TString& query = "SELECT key FROM plato.Input",
                         const TMaybe<NYT::TNode>& readSchema = {},
-                        const TMaybe<bool>& capturedDqFallback = {}) {
+                        const TMaybe<bool>& capturedDqFallback = {},
+                        const TMaybe<NYT::TNode>& lineageSettings = {}) {
     WithTables([&](const auto& tables) {
         capture.Tables = tables;
         auto storage = MakeMemoryQStorage();
         TQContext saving(storage->MakeWriter("foo", {}));
         UNIT_ASSERT(RunProgram(false, query, saving, capture));
-        if (capturedDqFallback) {
-            saving.GetWriter()->Put({"Facade", "IsDqFallback"}, *capturedDqFallback ? "1" : "0").GetValueSync();
-        }
         saving.GetWriter()->Commit().GetValueSync();
         const TString label = capture.Lineage ? "StandaloneLineage" : "LineageResult";
         auto reader = storage->MakeReader("foo", {});
         UNIT_ASSERT(reader->Get({.Component = "Lineage", .Label = label}).GetValueSync());
-        UNIT_ASSERT(reader->Get({.Component = "Lineage", .Label = "LineageFlags"}).GetValueSync());
-        auto replayStorage = CopyLineageCapture(storage, legacy, corrupt, readSchema);
+        const auto settings = reader->Get({.Component = "Lineage", .Label = "LineageSettings"}).GetValueSync();
+        UNIT_ASSERT(settings);
+        UNIT_ASSERT(NYT::NodeFromYsonString(settings->Value).IsMap());
+        const auto flags = reader->Get({.Component = "Lineage", .Label = "LineageFlags"}).GetValueSync();
+        UNIT_ASSERT(flags);
+        const auto capturedFlags = NYT::NodeFromYsonString(flags->Value);
+        UNIT_ASSERT(capturedFlags.IsList());
+        UNIT_ASSERT(!capturedFlags.HasAttributes());
+        auto replayStorage = CopyLineageCapture(storage, legacy, corrupt, readSchema, capturedDqFallback, lineageSettings);
         TQContext loading(replayStorage->MakeReader("foo", {}));
         UNIT_ASSERT_VALUES_EQUAL(RunProgram(true, "", loading, replay), expected);
     });
@@ -595,7 +634,7 @@ Y_UNIT_TEST_SUITE(QPlayerLineageFlags) {
                     capture.OperationAttrsYson = NYT::NodeToYsonString(NYT::TNode()("lineage_version", ToString(version))("lineage_yson_type", ToString(ysonTypeFormat)));
                     NYT::TNode captured;
                     CaptureLineage("SELECT 1 AS value", capture, &captured);
-                    const auto expected = NYT::TNode()("Version", static_cast<i64>(version))("YsonTypeFormat", standalone && ysonTypeFormat);
+                    const auto expected = NYT::TNode()("Version", static_cast<i64>(version))("YsonTypeFormat", standalone && ysonTypeFormat)("MayChangeLineage", false);
                     UNIT_ASSERT(captured == expected);
                     auto replay = MakeLineageRunSettings(standalone, {});
                     replay.OperationAttrsYson = "{lineage_version=0;lineage_yson_type=0;}";
@@ -604,6 +643,45 @@ Y_UNIT_TEST_SUITE(QPlayerLineageFlags) {
                     CheckLineageReplay(capture, replay, true, false, false, "SELECT 1 AS value");
                     UNIT_ASSERT_VALUES_EQUAL(statistics["ExecutionStatistics"]["Lineage"]["Version"]["count"].AsInt64(), version);
                 }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(ReplaySettingsWithoutOptimizerMarker) {
+        for (bool standalone : {false, true}) {
+            for (ui32 version : {1U, 2U, 3U}) {
+                const auto capture = MakeLineageRunSettings(standalone, {}, version);
+                const auto settings = NYT::TNode()("Version", static_cast<i64>(version))("YsonTypeFormat", false);
+                CheckLineageReplay(capture, MakeLineageRunSettings(standalone, {}), true, false, false,
+                                   "SELECT key FROM plato.Input", {}, {}, settings);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(SavedVersionReplacesCurrentSettings) {
+        for (bool standalone : {false, true}) {
+            for (ui32 capturedVersion : {1U, 2U, 3U}) {
+                const auto capture = MakeLineageRunSettings(standalone, {}, capturedVersion);
+                for (ui32 currentVersion : {1U, 2U, 3U}) {
+                    auto replay = MakeLineageRunSettings(standalone, {}, currentVersion);
+                    NYT::TNode statistics;
+                    replay.Statistics = &statistics;
+                    CheckLineageReplay(capture, replay, true, false, false, "SELECT 1 AS value");
+                    UNIT_ASSERT_VALUES_EQUAL(statistics["ExecutionStatistics"]["Lineage"]["Version"]["count"].AsInt64(), capturedVersion);
+                    CheckLineageReplay(capture, replay, false);
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(SavedVersionOverridesCurrentAttribute) {
+        for (ui32 capturedVersion : {1U, 2U, 3U}) {
+            auto capture = MakeLineageRunSettings(true, {});
+            capture.OperationAttrsYson = Sprintf("{lineage_version=\"%u\";}", capturedVersion);
+            for (const TStringBuf value : {"\"1\"", "\"2\"", "\"3\"", "%true", "#", "\"invalid\""}) {
+                auto replay = MakeLineageRunSettings(true, {});
+                replay.OperationAttrsYson = "{lineage_version=" + TString(value) + ";}";
+                CheckLineageReplay(capture, replay, true, false, false, "SELECT 1 AS value");
             }
         }
     }
@@ -632,8 +710,8 @@ Y_UNIT_TEST_SUITE(QPlayerLineageFlags) {
                 for (const TString query : {"SELECT 1 AS value", "SELECT * FROM plato.Input",
                                             "SELECT * FROM AS_TABLE(AsList(AsStruct()))"}) {
                     CheckLineageReplay(capture, replay, true, false, false, query);
+                    CheckLineageReplay(capture, replay, true, true, false, query);
                 }
-                CheckLineageReplay(capture, replay, true, true, false, "SELECT 1 AS value");
                 CheckLineageReplay(capture, replay, false);
             }
         }
@@ -727,6 +805,19 @@ Y_UNIT_TEST_SUITE(QPlayerLineageFlags) {
         }
     }
 
+    Y_UNIT_TEST(LegacyCaptureReplaysSavedFlags) {
+        for (bool standalone : {false, true}) {
+            const auto capture = MakeLineageRunSettings(standalone, {"SavedOnly"}, 3);
+            auto replay = MakeLineageRunSettings(standalone, {"CurrentOnly"});
+            replay.ExpectedLineageFlags = THashSet<TString>{"savedonly"};
+            NYT::TNode statistics;
+            replay.Statistics = &statistics;
+            CheckLineageReplay(capture, replay, true, true, false);
+            UNIT_ASSERT_VALUES_EQUAL(statistics["ExecutionStatistics"]["Lineage"]["Version"]["count"].AsInt64(), 3);
+            CheckLineageReplay(capture, replay, false, true);
+        }
+    }
+
     Y_UNIT_TEST(FlagCaseOrderAndDuplicatesDoNotMatter) {
         for (bool standalone : {false, true}) {
             auto capture = MakeLineageRunSettings(standalone, {"LineageFixB", "LineageFixA"});
@@ -771,6 +862,119 @@ Y_UNIT_TEST_SUITE(QPlayerLineageFlags) {
     }
 } // Y_UNIT_TEST_SUITE(QPlayerLineageFlags)
 
+TRunSettings WithSomeTraitsPruning(TRunSettings settings, TMaybe<ui32> activation = {}, bool enabled = true) {
+    auto* optimizerFlags = settings.GatewaysConfig.MutableYqlCore()->AddFlags();
+    optimizerFlags->SetName("OptimizerFlags");
+    optimizerFlags->AddArgs(enabled ? "PushdownStructSubsetFieldsOverAggregate" : "DisablePushdownStructSubsetFieldsOverAggregate");
+    optimizerFlags->AddArgs(enabled ? "PropagateSomeTraitsUnusedColumns" : "DisablePropagateSomeTraitsUnusedColumns");
+    if (activation) {
+        optimizerFlags->MutableActivation()->SetPercentage(*activation);
+    }
+    return settings;
+}
+
+TRunSettings WithoutSomeTraitsPruning(TRunSettings settings) {
+    return WithSomeTraitsPruning(std::move(settings), {}, false);
+}
+
+void CheckSomeTraitsReplay(const TRunSettings& capture, TRunSettings replay, bool expected,
+                           const TString& query, ui64 expectedSkips,
+                           bool expectedMayChangeLineage = true, bool corrupt = true) {
+    NYT::TNode statistics;
+    replay.Statistics = &statistics;
+    replay.ExpectedMayChangeLineage = expectedMayChangeLineage;
+    CheckLineageReplay(capture, replay, expected, false, corrupt, query);
+    const auto& lineage = statistics["ExecutionStatistics"]["Lineage"];
+    UNIT_ASSERT_VALUES_EQUAL(lineage["ReplaySkipped"]["count"].AsInt64(), expectedSkips);
+}
+
+Y_UNIT_TEST_SUITE(QPlayerLineageAggregatePruning) {
+    const TString StructSomeQuery = R"sql(
+        USE plato;
+        PRAGMA DisableEmitAggApply;
+        INSERT INTO @tmp
+        SELECT row.key AS key FROM (
+            SELECT SOME(TableRow()) AS row FROM plato.Input
+        );
+    )sql";
+
+    Y_UNIT_TEST(StructSomeReplay) {
+        for (bool standalone : {false, true}) {
+            for (ui32 version : {1, 2}) {
+                const auto settings = MakeLineageRunSettings(standalone, {}, version);
+                const auto replay = WithSomeTraitsPruning(settings);
+                for (const auto& capture : {settings, WithoutSomeTraitsPruning(settings), replay, WithSomeTraitsPruning(settings, 0), WithSomeTraitsPruning(settings, 100)}) {
+                    CheckSomeTraitsReplay(capture, replay, true, StructSomeQuery, 1);
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(CaptureOnlyPruningSkipsMismatch) {
+        for (bool standalone : {false, true}) {
+            for (ui32 version : {1, 2}) {
+                const auto settings = MakeLineageRunSettings(standalone, {}, version);
+                const auto replay = WithoutSomeTraitsPruning(settings);
+                auto capture = WithSomeTraitsPruning(settings);
+                capture.ExpectedMayChangeLineage = true;
+                CheckSomeTraitsReplay(capture, replay, true, StructSomeQuery, 1);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(FlagsWithoutPruningKeepComparison) {
+        for (bool standalone : {false, true}) {
+            for (ui32 version : {1, 2}) {
+                const auto capture = MakeLineageRunSettings(standalone, {}, version);
+                CheckSomeTraitsReplay(capture, WithSomeTraitsPruning(capture), false,
+                                      "USE plato; INSERT INTO @tmp SELECT key FROM plato.Input", 0, false);
+                CheckSomeTraitsReplay(capture, WithSomeTraitsPruning(capture), false, R"sql(
+                    USE plato;
+                    PRAGMA DisableEmitAggApply;
+                    INSERT INTO @tmp SELECT SOME(TableRow()) AS row FROM plato.Input;
+                )sql", 0, false);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(DisabledPruningKeepsComparison) {
+        for (bool standalone : {false, true}) {
+            for (ui32 version : {1, 2}) {
+                const auto settings = WithoutSomeTraitsPruning(MakeLineageRunSettings(standalone, {}, version));
+                CheckSomeTraitsReplay(settings, settings, false, StructSomeQuery, 0, false);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(PruningDoesNotSkipCalculationErrors) {
+        for (bool standalone : {false, true}) {
+            const auto settings = MakeLineageRunSettings(standalone, {});
+            const auto withoutPruning = WithoutSomeTraitsPruning(settings);
+            const auto withPruning = WithSomeTraitsPruning(settings);
+            for (bool capturedPruning : {false, true}) {
+                const auto capture = capturedPruning ? withPruning : withoutPruning;
+                auto replay = capturedPruning ? withoutPruning : withPruning;
+                TString errors;
+                replay.Errors = &errors;
+                auto* limit = replay.GatewaysConfig.MutableYqlCore()->AddFlags();
+                limit->SetName("LineageOutputLimit");
+                limit->AddArgs("0");
+                CheckSomeTraitsReplay(capture, replay, false, StructSomeQuery, 0);
+                UNIT_ASSERT_STRING_CONTAINS(errors, "Lineage is too large");
+            }
+        }
+    }
+
+    Y_UNIT_TEST(MatchingLineageIsNotSkipped) {
+        for (bool standalone : {false, true}) {
+            for (ui32 version : {1, 2}) {
+                const auto settings = WithSomeTraitsPruning(MakeLineageRunSettings(standalone, {}, version));
+                CheckSomeTraitsReplay(settings, settings, true, StructSomeQuery, 0, true, false);
+            }
+        }
+    }
+} // Y_UNIT_TEST_SUITE(QPlayerLineageAggregatePruning)
+
 Y_UNIT_TEST_SUITE(QPlayerLineageDqFallback) {
     Y_UNIT_TEST(ReplayFallbackAfterLineageMismatch) {
         auto capture = MakeLineageRunSettings(false, {});
@@ -807,6 +1011,14 @@ Y_UNIT_TEST_SUITE(QPlayerLineageDqFallback) {
             capture.Statistics = &statistics;
             CheckLineageReplay(capture, MakeLineageRunSettings(standalone, {}), true);
             UNIT_ASSERT_VALUES_EQUAL(statistics["ExecutionStatistics"]["system"]["Fallback"]["count"].AsInt64(), 1);
+        }
+    }
+
+    Y_UNIT_TEST(LateCapturedFallbackIsRecorded) {
+        for (auto stage : {EDqFallbackStage::AfterOptimize, EDqFallbackStage::AfterOptimizeAsync}) {
+            auto capture = MakeLineageRunSettings(false, {});
+            capture.DqFallbackStage = stage;
+            CheckLineageReplay(capture, MakeLineageRunSettings(false, {}), true);
         }
     }
 
