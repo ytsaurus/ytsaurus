@@ -2121,6 +2121,36 @@ class TestLookupCache(TestSortedDynamicTablesBase):
         create_tablet_cell_bundle(self.TABLET_CELL_BUNDLE, attributes={"options": {"peer_count": peer_count}})
         return sync_create_cells(1, tablet_cell_bundle=self.TABLET_CELL_BUNDLE)[0]
 
+    @authors("savrus")
+    @pytest.mark.parametrize("flushed", [False, True])
+    def test_nested_value_select_without_key_columns(self, flushed):
+        self._setup_cell(peer_count=1)
+        list_type = {"type_name": "list", "item": "int64"}
+        create_dynamic_table(
+            "//tmp/t",
+            tablet_cell_bundle=self.TABLET_CELL_BUNDLE,
+            lookup_cache_rows_per_tablet=16,
+            mount_config={"row_merger_type": "new"},
+            schema=[
+                {"name": "key", "type": "int64", "sort_order": "ascending"},
+                {"name": "nk", "type_v3": list_type, "aggregate": "nested_key(n)", "lock": "nested"},
+                {"name": "nv", "type_v3": list_type, "aggregate": "nested_value(n, sum)", "lock": "nested"},
+            ],
+        )
+
+        sync_mount_table("//tmp/t")
+        insert_rows("//tmp/t", [{"key": 1, "nk": [1, 3], "nv": [10, 30]}])
+        insert_rows("//tmp/t", [{"key": 1, "nk": [2, 3], "nv": [20, 5]}], update=True, aggregate=True)
+        if flushed:
+            sync_flush_table("//tmp/t")
+
+        for use_lookup_cache in [False, True]:
+            for _ in range(2):
+                assert select_rows(
+                    "nv from [//tmp/t] where key = 1",
+                    use_lookup_cache=use_lookup_cache,
+                ) == [{"nv": [10, 20, 35]}]
+
     @authors("lukyan")
     @pytest.mark.parametrize("hunks", [False, True])
     @pytest.mark.parametrize("peer_count", [1, 2])
