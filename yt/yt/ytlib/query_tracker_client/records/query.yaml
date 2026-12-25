@@ -107,6 +107,7 @@ types:
         column_type: String
         lock: query_tracker_progress
 
+      # Deprecated: use Issues. Does not contain all warnings.
       - cpp_name: Error
         cpp_type: std::optional<TError>
         column_name: error
@@ -156,6 +157,13 @@ types:
         cpp_type: bool
         column_name: is_tutorial
         column_type: Boolean
+
+      # All issues reported for the query, including all warnings.
+      - cpp_name: Issues
+        cpp_type: std::optional<TError>
+        column_name: issues
+        column_type: Any
+        lock: query_tracker_progress
 
 
   - type_name: TFinishedQuery
@@ -220,6 +228,7 @@ types:
         column_name: progress
         column_type: String
 
+      # Deprecated: use Issues. Does not contain all warnings.
       - cpp_name: Error
         cpp_type: std::optional<TError>
         column_name: error
@@ -266,6 +275,12 @@ types:
         cpp_type: std::optional<ui64>
         column_name: $ttl
         column_type: Uint64
+
+      # All issues reported for the query, including all warnings.
+      - cpp_name: Issues
+        cpp_type: std::optional<TError>
+        column_name: issues
+        column_type: Any
 
 
   - type_name: TFinishedQueryByStartTime

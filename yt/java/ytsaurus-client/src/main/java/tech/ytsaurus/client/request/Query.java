@@ -46,6 +46,8 @@ public class Query {
     private final YTsaurusError error;
     private final YTreeNode annotations;
     private final Map<String, YTreeNode> otherAttributes;
+    @Nullable
+    private final YTsaurusError issues;
 
     public Query(TQuery query) {
         this.id = RpcUtil.fromProto(query.getId());
@@ -75,6 +77,7 @@ public class Query {
                         TAttribute::getKey,
                         attribute -> RpcUtil.parseByteString(attribute.getValue())
                 ));
+        this.issues = query.hasIssues() ? new YTsaurusError(query.getIssues()) : null;
     }
 
     /**
@@ -188,10 +191,12 @@ public class Query {
     }
 
     /**
-     * Get result error if present.
+     * Get query errors if present.
      *
      * @return error if present.
+     * @deprecated use {@link #getIssues()}. Does not contain all warnings.
      */
+    @Deprecated
     public Optional<YTsaurusError> getError() {
         return Optional.ofNullable(error);
     }
@@ -212,5 +217,14 @@ public class Query {
      */
     public Map<String, YTreeNode> getOtherAttributes() {
         return otherAttributes;
+    }
+
+    /**
+     * Get all issues reported for the query, including all warnings, if present.
+     *
+     * @return issues if present.
+     */
+    public Optional<YTsaurusError> getIssues() {
+        return Optional.ofNullable(issues);
     }
 }

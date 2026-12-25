@@ -344,6 +344,7 @@ TGetQueryTrackerInfoResult TClient::DoGetQueryTrackerInfo(const TGetQueryTracker
             supportedFeraturesMap->AddChild("declare_params_on_proxies", ConvertToNode(true));
             supportedFeraturesMap->AddChild("tutorials_on_proxies", ConvertToNode(true));
             supportedFeraturesMap->AddChild("progress_v2_on_proxies", ConvertToNode(true));
+            supportedFeraturesMap->AddChild("issues_on_proxies", ConvertToNode(true));
             mergedSupportedFeatures = ConvertToYsonString(supportedFeraturesMap);
         }
     }

@@ -432,6 +432,7 @@ private:
 
         if (acquisitionError) {
             newRecord.Error = acquisitionError;
+            newRecord.Issues = acquisitionError;
             newRecord.FinishTime = TInstant::Now();
         }
 
@@ -474,7 +475,7 @@ private:
             } catch (const std::exception& ex) {
                 YT_TLOG_INFO("Unrecoverable error on query start, finishing query")
                     .With(ex);
-                FinishQueryLoop(queryId, TError(ex), EQueryState::Failed);
+                FinishQueryLoop(queryId, TError(ex), EQueryState::Failed, TError(ex));
                 return;
             }
             InsertOrCrash(AcquiredQueries_, std::pair{queryId, TAcquiredQuery{
@@ -535,7 +536,7 @@ private:
                 LookupActiveQuery(
                     queryId,
                     transaction->GetStartTimestamp(),
-                    {idMapping.Incarnation, idMapping.State, idMapping.AbortRequest, idMapping.Error}))
+                    {idMapping.Incarnation, idMapping.State, idMapping.AbortRequest, idMapping.Error, idMapping.Issues}))
                 .ValueOrThrow();
 
             if (!activeQueryRecord) {
@@ -547,6 +548,7 @@ private:
             if (IsFinishingState(activeQueryRecord->State)) {
                 YT_TLOG_INFO("Query is in pre-terminating state, pinging stopped");
                 TError error;
+                std::optional<TError> issues;
                 EQueryState finalState;
                 switch (activeQueryRecord->State) {
                     case EQueryState::Aborting:
@@ -560,6 +562,7 @@ private:
                         break;
                     case EQueryState::Failing:
                         error = *activeQueryRecord->Error;
+                        issues = std::move(activeQueryRecord->Issues);
                         finalState = EQueryState::Failed;
                         YT_TLOG_INFO("Query failed")
                             .With(error);
@@ -571,7 +574,7 @@ private:
                     default:
                         YT_ABORT();
                 }
-                FinishQueryLoop(queryId, error, finalState);
+                FinishQueryLoop(queryId, std::move(error), finalState, std::move(issues));
                 DetachQuery(queryId);
                 return false;
             }
@@ -624,18 +627,21 @@ private:
         }));
     }
 
-    void FinishQueryLoop(TQueryId queryId, TError error, EQueryState finalState)
+    void FinishQueryLoop(TQueryId queryId, TError error, EQueryState finalState, std::optional<TError> issues)
     {
         YT_ASSERT_INVOKER_AFFINITY(ControlInvoker_);
 
         if (finalState == EQueryState::Aborted || finalState == EQueryState::Failed) {
-            error = TError("Query %v %lv", queryId, finalState)
-                .With(error)
+            auto queryError = TError("Query %v %lv", queryId, finalState)
                 .With("query_id", queryId);
+            if (finalState == EQueryState::Failed) {
+                issues = queryError.With(issues && !issues->IsOK() ? std::move(*issues) : error);
+            }
+            error = std::move(queryError).With(std::move(error));
         }
 
         while (true) {
-            if (!TryFinishQuery(queryId, error, finalState)) {
+            if (!TryFinishQuery(queryId, error, finalState, issues)) {
                 break;
             }
             auto backoffDuration = RandomDuration(Config_->QueryFinishBackoff) + Config_->QueryFinishBackoff / 2.0;
@@ -646,7 +652,7 @@ private:
     //! Finishes query by atomically moving its record from active to finished query table.
     //! Returns true if finishing was not successful and must be retried, and false otherwise
     //! (including situations when we lost lease and finishing must not be retried).
-    bool TryFinishQuery(TQueryId queryId, TError error, EQueryState finalState)
+    bool TryFinishQuery(TQueryId queryId, TError error, EQueryState finalState, const std::optional<TError>& issues)
     {
         YT_ASSERT_INVOKER_AFFINITY(ControlInvoker_);
 
@@ -695,7 +701,7 @@ private:
                 // We must copy all fields of active query except for incarnation, ping time, assigned query and abort request
                 // (which do not matter for finished query) and filter factors field (which goes to finished_queries_by_start_time,
                 // finished_queries_by_user_and_start_time, finished_queries_by_aco_and_start_time tables).
-                static_assert(TActiveQueryDescriptor::FieldCount == 23 && TFinishedQueryDescriptor::FieldCount == 19);
+                static_assert(TActiveQueryDescriptor::FieldCount == 24 && TFinishedQueryDescriptor::FieldCount == 20);
                 TFinishedQueryPartial newRecord{
                     .Key = {.QueryId = queryId},
                     .Engine = activeQueryRecord->Engine,
@@ -715,6 +721,7 @@ private:
                     .AssignedTracker = activeQueryRecord->AssignedTracker,
                     .IsIndexed = activeQueryRecord->IsIndexed,
                     .IsTutorial = activeQueryRecord->IsTutorial,
+                    .Issues = issues.value_or(activeQueryRecord->Issues.value_or(TError())),
                 };
 
                 if (notIndexedQueryTtl) {

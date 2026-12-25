@@ -138,8 +138,7 @@ class TestQueriesMock(QueriesTestBase):
         q = start_query("mock", "run_forever")
         wait(lambda: q.get_state() == "running")
         q.abort()
-        with raises_yt_error("Query .* aborted"):
-            q.track()
+        q.track()
         assert q.get_state() == "aborted"
 
     @authors("ngc224")
@@ -403,8 +402,7 @@ class TestQueriesMock(QueriesTestBase):
         assert q.get()["settings"]["tokens"] == {"yql_auth_data": "secret_auth_data"}
 
         q.abort()
-        with raises_yt_error("Query .* aborted"):
-            q.track()
+        q.track()
 
         assert "tokens" not in q.get()["settings"]
         assert "tokens" not in self._get_stored_finished_query_settings(q.id)
@@ -417,8 +415,7 @@ class TestQueriesMock(QueriesTestBase):
 
         if finished:
             q.abort()
-            with raises_yt_error("Query .* aborted"):
-                q.track()
+            q.track()
 
         assert get_query(q.id)["progress"] == {}
         assert get_query(q.id, progress_options={})["progress"] == {}
@@ -663,14 +660,16 @@ class TestQueryTrackerQueryRestart(QueriesTestBase):
             "start_time": 0,
             "execution_start_time": 0,
             "progress": "",
+            "issues": {"code": 0, "message": "", "attributes": {}},
             "annotations": {},
             "state": state,
             "settings": settings,
         }
         if is_abort:
             query["abort_request"] = {"attributes": {}, "code": 100, "message": error}
-        else:
+        elif error:
             query["error"] = {"attributes": {}, "code": 100, "message": error}
+            query["issues"] = query["error"]
 
         insert_rows("//sys/query_tracker/active_queries", [query])
         return guid
@@ -681,12 +680,12 @@ class TestQueryTrackerQueryRestart(QueriesTestBase):
         guid = self._insert_query("aborting", error, is_abort=True)
 
         query = Query(guid)
-        with raises_yt_error("Query .* aborted"):
-            query.track()
+        query.track()
+        assert query.get_state() == "aborted"
 
     @authors("mpereskokova")
     def test_query_tracker_failing_query(self, query_tracker):
-        guid = self._insert_query("failing")
+        guid = self._insert_query("failing", error="Test query failed")
 
         query = Query(guid)
         with raises_yt_error("Query .* failed"):
@@ -1058,6 +1057,8 @@ class TestGetQueryTrackerInfo(QueriesTestBase):
         'tutorials_on_proxies': True,
         'progress_v2': True,
         'progress_v2_on_proxies': True,
+        'issues': True,
+        'issues_on_proxies': True,
     }
 
     @authors("aleksandr.gaev", "kirsiv40", "mpereskokova")
@@ -1914,6 +1915,7 @@ class TestGetQueryTrackerInfoRpcProxy(TestGetQueryTrackerInfo):
         'tutorials': True,
         'progress_v2': True,
         'progress_v2_on_proxies': True,
+        'issues': True,
     }
 
 
