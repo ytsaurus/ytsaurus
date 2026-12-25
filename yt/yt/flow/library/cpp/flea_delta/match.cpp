@@ -102,7 +102,7 @@ private:
         const ui32 size = Base_.size();
         const ui32 stride = std::max(Stride_, (size + MaxEntries - 1) / MaxEntries);
         const ui32 count = (size - KeySize) / stride + 1;
-        Shift_ = 32 - std::clamp(std::bit_width(count), 6, 18);
+        Shift_ = 32 - std::clamp<ui32>(std::bit_width(count), 6, 18);
         const ui32 slots = 1u << (32 - Shift_);
         Index_ = std::make_unique_for_overwrite<TLink[]>(slots + count);
         auto* heads = Index_.get();

@@ -13,8 +13,12 @@ class TLiteralModel
     {
         TModel<16, 8> High[16];
         TModel<16, 8> Low[16];
-        TModel<2> Hit[3] = {{1, 2}, {1, 2}, {1, 4}};
+        TModel<2> Hit[3];
         std::array<ui16, 1024> Next{};
+
+        TByteModel()
+            : Hit{{1, 2}, {1, 2}, {1, 4}}
+        { }
 
         // A literal transmitted verbatim must train the same model on the reader.
         template <class TStream, class TByte>
