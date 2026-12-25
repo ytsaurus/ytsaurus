@@ -8,7 +8,7 @@ namespace NYT::NApi::NInternalProxy {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-struct TQueueExportRunnerConfig
+struct TQueueExportConfig
     : public NYTree::TYsonStruct
 {
     //! Hard limit on the number of static tables a single export call may create.
@@ -18,12 +18,12 @@ struct TQueueExportRunnerConfig
     //! Maximum number of hunk chunks in a batch to fetch their attributes from master.
     int MaxHunkChunkCountPerFetch;
 
-    REGISTER_YSON_STRUCT(TQueueExportRunnerConfig);
+    REGISTER_YSON_STRUCT(TQueueExportConfig);
 
     static void Register(TRegistrar registrar);
 };
 
-DEFINE_REFCOUNTED_TYPE(TQueueExportRunnerConfig)
+DEFINE_REFCOUNTED_TYPE(TQueueExportConfig)
 
 ////////////////////////////////////////////////////////////////////////////////
 

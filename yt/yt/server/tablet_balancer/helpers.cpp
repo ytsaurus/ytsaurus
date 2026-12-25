@@ -9,7 +9,6 @@
 #include <yt/yt/ytlib/api/internal_proxy/internal_api_service_proxy.h>
 
 #include <yt/yt/ytlib/api/native/client.h>
-#include <yt/yt/ytlib/api/native/connection.h>
 
 #include <yt/yt/ytlib/object_client/object_service_proxy.h>
 
@@ -27,8 +26,6 @@
 #include <yt/yt/core/actions/future.h>
 
 #include <yt/yt/core/concurrency/scheduler_api.h>
-
-#include <yt/yt/core/rpc/helpers.h>
 
 #include <util/string/join.h>
 
@@ -57,15 +54,7 @@ void PrepareInternalApiRequests(
     const NNative::IClientPtr& client,
     THashMap<TCellTag, TCellTagRequest>* batchRequests)
 {
-    auto channel = client->GetNativeConnection()->GetCypressProxyChannel();
-    THROW_ERROR_EXCEPTION_UNLESS(channel, "Cypress proxy is not configured for the Internal API");
-
-    const auto& options = client->GetOptions();
-    channel = NRpc::CreateAuthenticatedChannel(std::move(channel), options.GetAuthenticationIdentity());
-    if (const auto& wrapper = options.ChannelWrapper) {
-        channel = wrapper(std::move(channel));
-    }
-    NInternalProxy::TInternalApiServiceProxy proxy(std::move(channel));
+    auto proxy = NInternalProxy::CreateInternalApiServiceProxy(client);
 
     for (auto& [cellTag, batchRequest] : *batchRequests) {
         auto request = proxy.GetTableBalancingAttributes();

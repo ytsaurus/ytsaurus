@@ -249,6 +249,7 @@ private:
 
     NBus::IBusServerPtr BusServer_;
     NRpc::IServerPtr RpcServer_;
+    NRpc::IChannelPtr LocalRpcChannel_;
     NHttp::IServerPtr HttpServer_;
     NHttp::IServerPtr HttpsServer_;
 
@@ -291,6 +292,7 @@ private:
         BusServer_ = NBus::NTcp::CreateBusServer(Config_->BusServer);
         RpcServer_ = NRpc::NBus::CreateBusServer(BusServer_);
         RpcServer_->Configure(Config_->RpcServer);
+        LocalRpcChannel_ = NRpc::CreateLocalChannel(RpcServer_);
         HttpServer_ = NHttp::CreateServer(Config_->CreateMonitoringHttpServerConfig());
         if (auto httpsConfig = Config_->CreateMonitoringHttpsServerConfig()) {
             HttpsServer_ = NHttps::CreateServer(httpsConfig, /*pollerThreadCount*/ 1);
@@ -388,12 +390,12 @@ private:
         BanService_ = CreateBanService(this);
         RpcServer_->RegisterService(ObjectService_->GetService());
         RpcServer_->RegisterService(CreateCypressTransactionService(this));
-        RpcServer_->RegisterService(CreateInternalApiService(this));
+        RpcServer_->RegisterService(CreateInternalApiService(this, LocalRpcChannel_));
         RpcServer_->RegisterService(BanService_->GetService());
         ApiService_ = CreateEmbeddedApiService(
             this,
             std::move(apiServiceProxyCoordinator),
-            NRpc::CreateLocalChannel(RpcServer_));
+            LocalRpcChannel_);
         RpcServer_->RegisterService(ApiService_);
         SetNodeByYPath(
             OrchidRoot_,

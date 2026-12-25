@@ -7,10 +7,13 @@
 
 #include <yt/yt/ytlib/api/internal_proxy/config.h>
 #include <yt/yt/ytlib/api/internal_proxy/export_queue.h>
+#include <yt/yt/ytlib/api/internal_proxy/internal_api_service_proxy.h>
 
 #include <yt/yt/ytlib/cypress_client/rpc_helpers.h>
 
 #include <yt/yt/ytlib/object_client/object_service_proxy.h>
+
+#include <yt/yt/ytlib/queue_client/protobuf_helpers.h>
 
 #include <yt/yt/client/queue_client/config.h>
 #include <yt/yt/client/queue_client/queue_export.h>
@@ -78,6 +81,49 @@ TQueueExportSchedule GetExportSchedule(const TQueueStaticExportConfigPtr& export
     }
 
     return TQueueExportSchedule(TQueueExportCronExpression(*exportConfig->ExportCronSchedule));
+}
+
+//! Same as #NInternalProxy::ExportQueueIntoStaticTable, but the export is performed by the cypress proxy
+//! behind #proxy.
+TFuture<TExportQueueIntoStaticTableResult> ExportQueueViaCypressProxy(
+    TInternalApiServiceProxy proxy,
+    TYPath queuePath,
+    TYPath exportDirectory,
+    THashMap<i64, TChunkId> lastExportedChunkIds,
+    THashMap<i64, i64> startOffsets,
+    TTimestamp startTimestamp,
+    TQueueExportSchedule schedule,
+    TExportQueueIntoStaticTableOptions options,
+    TLogger logger)
+{
+    const auto& Logger = logger;
+
+    auto req = proxy.ExportQueueIntoStaticTable();
+    req->set_queue_path(std::move(queuePath));
+    req->set_export_directory(std::move(exportDirectory));
+    ToProto(req->mutable_last_exported_chunk_ids(), lastExportedChunkIds);
+    ToProto(req->mutable_start_offsets(), startOffsets);
+    req->set_start_timestamp(ToProto(startTimestamp));
+    ToProto(req->mutable_schedule(), schedule);
+
+    ToProto(req->mutable_transaction_id(), options.TransactionId);
+    YT_OPTIONAL_SET_PROTO(req, table_count_limit, options.TableCountLimit);
+    req->set_export_ttl(ToProto(options.ExportTtl));
+    req->set_output_table_name_pattern(std::move(options.OutputTableNamePattern));
+    req->set_use_upper_bound_for_table_names(options.UseUpperBoundForTableNames);
+    req->set_enable_export_from_queue_with_hunks(options.EnableExportFromQueueWithHunks);
+
+    YT_TLOG_DEBUG("Sending export request to cypress proxy")
+        .With("RequestId", req->GetRequestId());
+
+    return req->Invoke().Apply(BIND([] (const TInternalApiServiceProxy::TRspExportQueueIntoStaticTablePtr& rsp) {
+        TExportQueueIntoStaticTableResult result;
+        FromProto(&result.Tables, rsp->tables());
+        result.HasMore = rsp->has_more();
+        result.PreparedTableCount = rsp->prepared_table_count();
+        FromProto(&result.TabletOffsetMismatchErrors, rsp->tablet_offset_mismatch_errors());
+        return result;
+    }));
 }
 
 
@@ -157,6 +203,7 @@ public:
     TQueueExportTask(
         NNative::IClientPtr client,
         IInvokerPtr invoker,
+        std::string cluster,
         TYPath queue,
         TQueueStaticExportConfigPtr exportConfig,
         TQueueExporterDynamicConfig dynamicConfig,
@@ -166,6 +213,7 @@ public:
         : Client_(std::move(client))
         , Invoker_(std::move(invoker))
         , ProfilingCounters_(std::move(profilingCounters))
+        , Cluster_(std::move(cluster))
         , Queue_(std::move(queue))
         , ExportConfig_(std::move(exportConfig))
         , DynamicConfig_(std::move(dynamicConfig))
@@ -199,6 +247,7 @@ private:
     const IInvokerPtr Invoker_;
     const TQueueExportProfilingCountersPtr ProfilingCounters_;
 
+    const std::string Cluster_;
     const TYPath Queue_;
     const TQueueStaticExportConfigPtr ExportConfig_;
     const TQueueExporterDynamicConfig DynamicConfig_;
@@ -238,7 +287,7 @@ private:
     //!   5) For tables with hunk chunks drops groups starting with the first one that has a reference to an unsealed hunk chunk.
     //!   6) Creates at most MaxExportedTableCountPerTask exported tables, stopping at the first failure.
     //!
-    //! NB: Steps 3-6 are performed by #TQueueExportRunner.
+    //! NB: Steps 3-6 are performed by #NInternalProxy::ExportQueueIntoStaticTable.
     //!
     //! NB: We use the host's physical time to compute the unix ts of the next table to export.
     //! We rely on this time being mostly monotonous and not too different from the cluster time obtained via timestamp generation.
@@ -443,22 +492,44 @@ private:
 
         auto startTimestamp = TimestampFromUnixTime(currentExportProgress->LastExportUnixTs);
 
-        auto exporterConfig = New<TQueueExportRunnerConfig>();
-        exporterConfig->MaxTableCountPerCall = DynamicConfig_.MaxExportedTableCountPerTask;
-        exporterConfig->MaxHunkChunkCountPerFetch = DynamicConfig_.MaxHunkChunkCountPerFetch;
-        TQueueExportRunner exporter(std::move(exporterConfig));
-
         // NB: The queue is addressed by its id, since the path may have changed after it has been locked.
-        return WaitFor(exporter.ExportQueueIntoStaticTable(
-            Client_,
-            FromObjectId(QueueObjectId_),
-            ExportConfig_->ExportDirectory,
-            std::move(lastExportedChunkIds),
-            std::move(startOffsets),
-            startTimestamp,
-            GetExportSchedule(ExportConfig_),
-            std::move(options),
-            Logger))
+        auto queuePath = FromObjectId(QueueObjectId_);
+
+        TFuture<TExportQueueIntoStaticTableResult> exportFuture;
+        if (DynamicConfig_.ExportViaCypressProxyClusters.contains(Cluster_)) {
+            auto proxy = CreateInternalApiServiceProxy(Client_);
+            // NB: The default timeout of the cypress proxy channel is too short for an export.
+            proxy.SetDefaultTimeout(DynamicConfig_.CypressProxyExportTimeout);
+
+            exportFuture = ExportQueueViaCypressProxy(
+                std::move(proxy),
+                std::move(queuePath),
+                ExportConfig_->ExportDirectory,
+                std::move(lastExportedChunkIds),
+                std::move(startOffsets),
+                startTimestamp,
+                GetExportSchedule(ExportConfig_),
+                std::move(options),
+                Logger);
+        } else {
+            auto exportConfig = New<TQueueExportConfig>();
+            exportConfig->MaxTableCountPerCall = DynamicConfig_.MaxExportedTableCountPerTask;
+            exportConfig->MaxHunkChunkCountPerFetch = DynamicConfig_.MaxHunkChunkCountPerFetch;
+
+            exportFuture = NInternalProxy::ExportQueueIntoStaticTable(
+                Client_,
+                std::move(exportConfig),
+                std::move(queuePath),
+                ExportConfig_->ExportDirectory,
+                std::move(lastExportedChunkIds),
+                std::move(startOffsets),
+                startTimestamp,
+                GetExportSchedule(ExportConfig_),
+                std::move(options),
+                Logger);
+        }
+
+        return WaitFor(exportFuture)
             .ValueOrThrow();
     }
 
@@ -773,6 +844,7 @@ private:
         TQueueExportTaskPtr exportTask = New<TQueueExportTask>(
             QueueExportManager_->GetQueueExportClientDirectory()->GetClientOrThrow(Queue_.GetCluster().value()),
             Invoker_,
+            Queue_.GetCluster().value(),
             Queue_.GetPath(),
             exportConfig,
             std::move(dynamicConfig),
