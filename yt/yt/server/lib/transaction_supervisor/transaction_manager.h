@@ -70,6 +70,13 @@ void FromProto(
 struct ITransactionManager
     : public virtual TRefCounted
 {
+    virtual bool ParticipatesInCoordinatorCommitBarrier(
+        TTransactionId /*transactionId*/,
+        const TCellIdToStrongOrderingTagList& /*strongOrderingTags*/) const
+    {
+        return false;
+    }
+
     virtual TFuture<void> GetReadyToPrepareTransactionCommit(
         const std::vector<TTransactionId>& prerequisiteTransactionIds,
         const std::vector<TCellId>& cellIdsToSyncWith) = 0;

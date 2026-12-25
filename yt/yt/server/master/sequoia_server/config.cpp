@@ -77,6 +77,11 @@ void TDynamicSequoiaManagerConfig::Register(TRegistrar registrar)
     registrar.Parameter("enable_ground_update_queues", &TThis::EnableGroundUpdateQueues)
         .Default(false);
 
+    registrar.Parameter("max_snapshot_capture_pause", &TThis::MaxSnapshotCapturePause)
+        .Default(TDuration::Seconds(5))
+        .GreaterThan(TDuration::Zero())
+        .DontSerializeDefault();
+
     registrar.Parameter("enable_async_sequoia_transaction_start", &TThis::EnableAsyncSequoiaTransactionStart)
         .Default(false)
         .DontSerializeDefault();

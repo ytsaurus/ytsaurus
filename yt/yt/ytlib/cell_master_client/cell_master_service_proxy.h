@@ -16,6 +16,9 @@ public:
         .SetAcceptsBaggage(false));
 
     DEFINE_RPC_PROXY_METHOD(NProto, ResetDynamicallyPropagatedMasterCells);
+
+    DEFINE_RPC_PROXY_METHOD(NProto, BeginSequoiaSnapshotCapture);
+    DEFINE_RPC_PROXY_METHOD(NProto, CompleteSequoiaSnapshotCapture);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

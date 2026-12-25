@@ -1791,6 +1791,25 @@ public:
     }
 
     // ITransactionManager implementation.
+    bool ParticipatesInCoordinatorCommitBarrier(
+        TTransactionId transactionId,
+        const TCellIdToStrongOrderingTagList& strongOrderingTags) const override
+    {
+        auto type = TypeFromId(transactionId);
+        if (type != EObjectType::AtomicTabletTransaction) {
+            // The controller uses ordered system transactions to merge mirrored Cypress branches into trunk.
+            return type == EObjectType::SystemTransaction && !strongOrderingTags.empty();
+        }
+
+        // Cypress commits can be untagged. Replica actions add no other tags at prepare.
+        bool replicaOnly = !strongOrderingTags.empty() &&
+            std::ranges::all_of(strongOrderingTags, [] (const auto& entry) {
+                const auto& tags = entry.second;
+                return tags.size() == 1 && tags.front() == NApi::NNative::SequoiaReplicasOrderingTag;
+            });
+        return !replicaOnly;
+    }
+
     TFuture<void> GetReadyToPrepareTransactionCommit(
         const std::vector<TTransactionId>& prerequisiteTransactionIds,
         const std::vector<TCellId>& cellIdsToSyncWith) override

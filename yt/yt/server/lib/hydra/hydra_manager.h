@@ -252,7 +252,7 @@ struct IHydraManager
     /*!
      *  \note Thread affinity: AutomatonThread
      */
-    virtual TCausalState GetCausalStateOrThrow(std::optional<TCausalTime> causalTime) const = 0;
+    virtual TCausalState GetCausalStateOrThrow(std::optional<TCausalTime> causalTime = std::nullopt) const = 0;
 
     virtual bool IsDiscombobulated() const = 0;
 

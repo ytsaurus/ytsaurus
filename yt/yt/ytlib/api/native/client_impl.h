@@ -766,6 +766,9 @@ public: \
     IMPLEMENT_METHOD(TCellIdToConsistentStateMap, GetMasterConsistentState, (
         const TGetMasterConsistentStateOptions& options),
         (options))
+    IMPLEMENT_METHOD(TSequoiaSnapshotCutoff, CaptureSequoiaSnapshotCutoff, (
+        const TCaptureSequoiaSnapshotCutoffOptions& options),
+        (options))
     IMPLEMENT_METHOD(void, ExitReadOnly, (
         NObjectClient::TCellId cellId,
         const TExitReadOnlyOptions& options),

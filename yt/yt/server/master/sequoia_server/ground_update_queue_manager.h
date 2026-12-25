@@ -21,6 +21,8 @@ struct IGroundUpdateQueueManager
 
     virtual NYTree::IYPathServicePtr GetOrchidService() = 0;
 
+    virtual void SetFlushPausedForSnapshot(bool paused) = 0;
+
     template <typename TRecord>
     void EnqueueWrite(const TRecord& record);
     template <typename TRecordKey>
