@@ -50,7 +50,8 @@ IRandomAccessFileReaderPtr CreateRandomAccessFileReader(
     std::string path,
     NChunkClient::TChunkReaderHostPtr readerHost,
     IInvokerPtr invoker,
-    NLogging::TLogger logger);
+    NLogging::TLogger logger,
+    const NChunkClient::TReplicationReaderConfigPtr& readerConfig = nullptr);
 
 ////////////////////////////////////////////////////////////////////////////////
 
