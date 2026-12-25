@@ -26,7 +26,7 @@ void ValidateSortedPaths(const TRange& paths, TPathProj pathProj, TIsEtcProj etc
     while ((begin = std::ranges::adjacent_find(
         begin,
         paths.end(),
-        [] (const NYPath::TYPath& lhs, const NYPath::TYPath& rhs) {
+        [] (NYPath::TYPathBuf lhs, NYPath::TYPathBuf rhs) {
             return NYPath::HasPrefix(rhs, lhs);
         },
         pathProj)) != paths.end())

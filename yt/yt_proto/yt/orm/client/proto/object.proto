@@ -867,6 +867,9 @@ message TReferenceOption
     {
         VM_NONE = 0;
         VM_REPORT = 1;
+        // Validate existing links before enabling VM_THROW, including via a config override.
+        // Switching modes does not recheck stored links. A view JOIN can return a missing
+        // member if the parent key hint is incorrect.
         VM_THROW = 2;
     }
 
