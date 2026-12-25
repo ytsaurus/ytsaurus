@@ -5,6 +5,7 @@
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_opt_utils.h>
+#include <yql/essentials/providers/result/expr_nodes/yql_res_expr_nodes.h>
 
 #include <yt/yql/providers/ytflow/expr_nodes/yql_ytflow_expr_nodes.h>
 #include <yt/yql/providers/ytflow/provider/yql_ytflow_utils.h>
@@ -155,23 +156,16 @@ public:
     TStatus DoTransform(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) final {
         output = input;
 
-        // The logical optimizer has combined writes to multiple outputs into one publish.
-        const auto publishes = FindNodes(input, [](const TExprNode::TPtr& node) {
-            return TYtflowPublish::Match(node.Get());
-        });
-        if (!publishes.empty() && State_->Types->EvaluationInProgress) {
-            ctx.AddError(TIssue(ctx.GetPosition(publishes.front()->Pos()),
-                "A pipeline cannot be deployed during expression evaluation"));
-            return TStatus::Error;
-        }
-        if (publishes.size() > 1) {
-            ctx.AddError(TIssue(ctx.GetPosition(publishes[1]->Pos()),
-                "A YtFlow query allows at most one deployment"));
+        if (!ValidateDeployments(input, ctx)) {
             return TStatus::Error;
         }
 
         TParentsMap parentsMap;
         GatherParents(*input, parentsMap);
+
+        if (!ValidateLimitedOutputConsumers(parentsMap, ctx)) {
+            return TStatus::Error;
+        }
 
         if (auto status = UpdateHasPersistentSink(output, output, parentsMap, ctx); status != TStatus::Ok) {
             return status;
@@ -193,7 +187,230 @@ public:
             return status;
         }
 
+        if (auto status = FinalizeResults(output, output, ctx); status != TStatus::Ok) {
+            return status;
+        }
+
         return TStatus::Ok;
+    }
+
+    TStatus FinalizeResults(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) {
+        // Result finalization can turn nested ResWrite nodes into ResPull over
+        // several restarts. Wait for the whole chain before forming run groups.
+        bool hasPendingWrites = false;
+        VisitExprByFirst(input, [&] (const TExprNode::TPtr& node) {
+            if (auto write = TMaybeNode<TResWrite>(node)) {
+                hasPendingWrites |= IsYtflowProviderInput(write.Cast().Data().Ref());
+            }
+            return true;
+        });
+
+        if (hasPendingWrites) {
+            output = input;
+            return TStatus::Ok;
+        }
+
+        TExprNode::TListType pulls;
+        TNodeSet resultCommits;
+        VisitExprByFirst(input, [] (const TExprNode::TPtr&) { return true; }, [&] (const TExprNode::TPtr& node) {
+            auto commit = TMaybeNode<TCoCommit>(node);
+            if (!commit || !commit.DataSink().Maybe<TResultDataSink>()) {
+                return true;
+            }
+
+            auto maybeFill = commit.World().Maybe<TResFill>();
+            if (maybeFill && IsPureIsolatedLambda(maybeFill.Cast().Data().Ref())) {
+                // A constant result does not affect the pipeline inputs.
+                resultCommits.insert(node.Get());
+                return true;
+            }
+
+            auto maybePull = commit.World().Maybe<TResPull>();
+            if (!maybePull) {
+                return true;
+            }
+
+            auto pull = maybePull.Cast();
+            if (pull.DelegatedSource().Value() == YtflowProviderName &&
+                pull.Data().Maybe<TYtflowOutput>())
+            {
+                pulls.push_back(pull.Ptr());
+                resultCommits.insert(node.Get());
+            }
+
+            return true;
+        });
+
+        if (pulls.empty()) {
+            return TStatus::Ok;
+        }
+
+        TExprNode::TListType resultSinks;
+        for (size_t index = 0; index < pulls.size(); ++index) {
+            const auto pull = TResPull(pulls[index]);
+            resultSinks.push_back(Build<TYtflowResultSink>(ctx, pull.Pos())
+                .World(pull.World())
+                .Output(pull.Data().Cast<TYtflowOutput>())
+                .OutputName()
+                    .Value(TStringBuilder() << "output_" << index)
+                    .Build()
+                .Done().Ptr());
+        }
+
+        auto resultSinkNodes = ctx.NewList(input->Pos(), std::move(resultSinks));
+        if (auto status = RemoveResultWorldDependencies(resultSinkNodes, resultSinkNodes, resultCommits, ctx); status != TStatus::Ok) {
+            return status;
+        }
+
+        TExprNode::TListType worlds;
+        TExprNode::TListType resultOutputs;
+        for (const auto& resultSink : resultSinkNodes->Children()) {
+            worlds.push_back(Build<TCoLeft>(ctx, resultSink->Pos())
+                .Input(resultSink)
+                .Done().Ptr());
+
+            resultOutputs.push_back(Build<TCoRight>(ctx, resultSink->Pos())
+                .Input(resultSink)
+                .Done().Ptr());
+        }
+
+        auto runWorld = Build<TCoSync>(ctx, input->Pos())
+            .Add(std::move(worlds))
+            .Done().Ptr();
+
+        auto run = Build<TYtflowResultRun>(ctx, input->Pos())
+            .World(runWorld)
+            .ResultSinks()
+                .Add(std::move(resultOutputs))
+                .Build()
+            .Settings()
+                .Build()
+            .Done();
+
+        TNodeOnNodeOwnedMap remaps;
+        for (size_t index = 0; index < pulls.size(); ++index) {
+            const auto pull = TResPull(pulls[index]);
+            auto resultOutput = Build<TYtflowResultOutput>(ctx, pull.Pos())
+                .Run(run)
+                .OutputName()
+                    .Value(TStringBuilder() << "output_" << index)
+                    .Build()
+                .Done();
+
+            // Keep the original World chain, only the source of data changes.
+            remaps.emplace(pull.Raw(), ctx.ChangeChild(pull.Ref(), TResPull::idx_Data, resultOutput.Ptr()));
+        }
+
+        YQL_CLOG(INFO, ProviderYtflow) << "PhysicalFinalizing-FinalizeResults";
+
+        auto settings = TOptimizeExprSettings(State_->Types);
+        settings.VisitChanges = true;
+
+        auto status = RemapExpr(input, output, remaps, ctx, settings);
+        YQL_ENSURE(status == TStatus::Ok || status == TStatus::Error, "Unexpected status: " << status);
+        if (status == TStatus::Error) {
+            return status;
+        }
+
+        State_->IsResultRun = true;
+        return TStatus(TStatus::Repeat, /*hasRestart*/ true);
+    }
+
+    TStatus RemoveResultWorldDependencies(
+        const TExprNode::TPtr& input,
+        TExprNode::TPtr& output,
+        const TNodeSet& resultCommits,
+        TExprContext& ctx)
+    {
+        auto settings = TOptimizeExprSettings(State_->Types);
+        settings.VisitChanges = true;
+        settings.VisitChecker = [&](const TExprNode& node) {
+            if (node.IsLambda()) {
+                return false;
+            }
+
+            if (!TCoCommit::Match(&node)) {
+                return true;
+            }
+
+            return resultCommits.contains(&node);
+        };
+
+        auto status = OptimizeExpr(input, output, [&](const TExprNode::TPtr& node, TExprContext&) {
+            auto maybeCommit = TMaybeNode<TCoCommit>(node);
+            if (!maybeCommit) {
+                return node;
+            }
+
+            auto commit = maybeCommit.Cast();
+            if (!commit.DataSink().Maybe<TResultDataSink>()) {
+                return node;
+            }
+
+            if (!commit.World().Maybe<TResPull>() && !commit.World().Maybe<TResFill>()) {
+                return node;
+            }
+
+            return commit.World().Cast<TResWriteBase>().World().Ptr();
+        }, ctx, settings);
+
+        if (status == TStatus::Error) {
+            return status;
+        }
+
+        bool hasRemainingResultCommitDependency = false;
+        VisitExpr(output, [&] (const TExprNode::TPtr& node) {
+            hasRemainingResultCommitDependency |= resultCommits.contains(node.Get());
+            return !node->IsLambda();
+        });
+
+        if (hasRemainingResultCommitDependency) {
+            ctx.AddError(TIssue(ctx.GetPosition(input->Pos()),
+                "Failed to remove dependencies on result commits from ytflow result sinks"));
+            return TStatus::Error;
+        }
+
+        return TStatus::Ok;
+    }
+
+    bool ValidateDeployments(const TExprNode::TPtr& root, TExprContext& ctx) const {
+        TExprNode::TListType publishes;
+        TExprNode::TListType resultRuns;
+        VisitExpr(root, [&](const TExprNode::TPtr& node) {
+            if (TYtflowPublish::Match(node.Get())) {
+                publishes.push_back(node);
+            } else if (TYtflowResultRun::Match(node.Get())) {
+                resultRuns.push_back(node);
+            }
+            return true;
+        });
+
+        auto allDeployments = publishes;
+        allDeployments.insert(allDeployments.end(), resultRuns.begin(), resultRuns.end());
+
+        if (State_->Types->EvaluationInProgress && !allDeployments.empty()) {
+            ctx.AddError(TIssue(ctx.GetPosition(allDeployments.front()->Pos()),
+                "A pipeline cannot be deployed during expression evaluation"));
+            return false;
+        }
+
+        // The logical optimizer combines writes into one Publish. Result runs skip that Publish,
+        // so the plan may contain one node of each kind.
+        if (publishes.size() > 1) {
+            ctx.AddError(TIssue(ctx.GetPosition(publishes[1]->Pos()),
+                "A YtFlow query allows at most one deployment"));
+            return false;
+        }
+
+        if (resultRuns.size() > 1) {
+            YQL_ENSURE(State_->IsResultRun, "Ytflow result run flag is not set");
+
+            ctx.AddError(TIssue(ctx.GetPosition(resultRuns[1]->Pos()),
+                "A YtFlow query allows at most one result run"));
+            return false;
+        }
+
+        return true;
     }
 
     TStatus UpdateHasPersistentSink(
@@ -219,7 +436,7 @@ public:
 
             const bool hasPersistentSink = std::any_of(
                 consumers->begin(), consumers->end(), [] (const TYtflowConsumer& consumer) {
-                    return TYtflowPersistentSink::Match(consumer.first);
+                    return TYtflowPersistentSinkBase::Match(consumer.first);
                 });
 
             if (HasSetting(operation.Settings().Ref(), HAS_PERSISTENT_SINK_SETTING) == hasPersistentSink) {
@@ -310,6 +527,8 @@ public:
 
                 newSources.push_back(Build<TYtflowOutput>(ctx, originalOutput.Pos())
                     .Operation(std::move(identityMap))
+                    .Settings()
+                        .Build()
                     .OutputIndex()
                         .Value(0)
                         .Build()
@@ -822,6 +1041,34 @@ private:
         }
 
         return result;
+    }
+
+private:
+    static bool ValidateLimitedOutputConsumers(const TParentsMap& parentsMap, TExprContext& ctx) {
+        for (const auto& [node, parents] : parentsMap) {
+            const auto outputSettings = TMaybeNode<TYtflowOutput>(node).Settings();
+            if (!outputSettings || !HasSetting(outputSettings.Cast().Ref(), TAKE_SETTING)) {
+                continue;
+            }
+
+            for (const auto* parent : parents) {
+                const auto result = TMaybeNode<TResWriteBase>(parent);
+                if (result && result.Cast().Data().Raw() == node) {
+                    continue;
+                }
+
+                const auto sink = TMaybeNode<TYtflowResultSink>(parent);
+                if (sink && sink.Cast().Output().Raw() == node) {
+                    continue;
+                }
+
+                ctx.AddError(TIssue(ctx.GetPosition(node->Pos()),
+                    "YtflowOutput with take is supported only by result consumers"));
+                return false;
+            }
+        }
+
+        return true;
     }
 
 private:

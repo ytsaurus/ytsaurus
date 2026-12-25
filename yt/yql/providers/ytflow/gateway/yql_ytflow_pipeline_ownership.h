@@ -9,6 +9,7 @@
 #include <yt/yt/core/actions/public.h>
 
 #include <yt/yt/core/ypath/public.h>
+#include <yt/yt/core/ytree/public.h>
 
 #include <library/cpp/yt/error/public.h>
 
@@ -19,6 +20,8 @@
 namespace NYql::NYtflow::NPrivate {
 
 ////////////////////////////////////////////////////////////////////////////////
+
+NYT::NYTree::IAttributeDictionaryPtr MakeYqlPipelineRootAttributes();
 
 struct TYqlPipelineRootInfo
 {

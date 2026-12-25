@@ -282,6 +282,7 @@ TYtflowConfiguration::TYtflowConfiguration()
 
     REGISTER_SETTING(*this, LogbrokerConsumerPath);
     REGISTER_SETTING(*this, _LogbrokerReadFromTimestampSec);
+    REGISTER_SETTING(*this, LogbrokerTmpPath);
     REGISTER_SETTING(*this, LogbrokerConsumerImportant);
     REGISTER_SETTING(*this, LogbrokerConsumerAvailabilityPeriodSeconds);
     // duplicate enum values to break dependencies from non opensource code
@@ -325,6 +326,8 @@ TYtflowConfiguration::TYtflowConfiguration()
             return res;
         });
     REGISTER_SETTING(*this, _LogbrokerConfigManagerPollingPeriod);
+    REGISTER_SETTING(*this, _LogbrokerPollingTimeout)
+        .Lower(TDuration::MicroSeconds(1));
 
     REGISTER_SETTING(*this, _LogbrokerMirrorToCluster)
         .Parser([](const TString& v) {
@@ -374,6 +377,23 @@ TYtflowConfiguration::TYtflowConfiguration()
     REGISTER_SETTING(*this, YtConsumerVital);
 
     REGISTER_SETTING(*this, _RunVanillaOperation);
+    REGISTER_SETTING(*this, ResultTimeout);
+    REGISTER_SETTING(*this, _ResultTransactionTimeout);
+    REGISTER_SETTING(*this, _ResultRowsLimit);
+    REGISTER_SETTING(*this, _ResultReadMaxRowCount)
+        .Lower(1);
+    REGISTER_SETTING(*this, _ResultReadMaxDataWeight)
+        .Lower(1);
+    REGISTER_SETTING(*this, _ResultReadPollInterval)
+        .Lower(TDuration::MilliSeconds(1));
+    REGISTER_SETTING(*this, _ResultTransactionPingPeriod);
+
+    REGISTER_SETTING(*this, _ResultCleanupBackoffInvocationCount);
+    REGISTER_SETTING(*this, _ResultCleanupBackoffMin);
+    REGISTER_SETTING(*this, _ResultCleanupBackoffMax);
+    REGISTER_SETTING(*this, _ResultCleanupBackoffMultiplier);
+    REGISTER_SETTING(*this, _ResultCleanupBackoffJitter);
+
     REGISTER_SETTING(*this, _DumpPipelineSpecToDirectory);
 }
 

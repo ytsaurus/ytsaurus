@@ -122,10 +122,7 @@ TFuture<TPipelineRoot> CreatePipelineRoot(
         TCreateNodeOptions options;
         options.Timeout = rpcTimeout;
         options.Recursive = true;
-        options.Attributes = CreateEphemeralAttributes();
-        options.Attributes->Set(
-            NFlow::PipelineFormatVersionAttribute,
-            NFlow::CurrentPipelineFormatVersion);
+        options.Attributes = MakeYqlPipelineRootAttributes();
         return transaction->CreateNode(path, EObjectType::MapNode, options);
     }).AsyncVia(invoker).Run()
         .Apply(BIND([
@@ -310,6 +307,15 @@ TFuture<std::optional<TPipelineRoot>> FindOrCreatePipelineRoot(
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
+
+NYT::NYTree::IAttributeDictionaryPtr MakeYqlPipelineRootAttributes()
+{
+    auto attributes = CreateEphemeralAttributes();
+    attributes->Set(
+        NFlow::PipelineFormatVersionAttribute,
+        NFlow::CurrentPipelineFormatVersion);
+    return attributes;
+}
 
 bool TYqlPipelineRootInfo::IsExistingYqlPipeline() const
 {

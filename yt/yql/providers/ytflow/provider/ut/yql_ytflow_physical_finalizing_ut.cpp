@@ -28,6 +28,14 @@ protected:
             .Done().Ptr();
     }
 
+    TExprNode::TPtr MakeResultRun() {
+        return Build<TYtflowResultRun>(Ctx_, Position_)
+            .World(NewWorld())
+            .ResultSinks().Build()
+            .Settings().Build()
+            .Done().Ptr();
+    }
+
     IGraphTransformer::TStatus Finalize(const TExprNode::TPtr& root) {
         TExprNode::TPtr output;
         return CreateYtflowPhysicalFinalizingTransformer(State_)->Transform(root, output, Ctx_);
@@ -47,6 +55,28 @@ TEST_F(TDeploymentTest, RejectsDeploymentDuringExpressionEvaluation)
     Types_.EvaluationInProgress = 1;
     EXPECT_TRUE(Finalize(NewWorld()) == IGraphTransformer::TStatus::Ok);
     EXPECT_TRUE(Finalize(MakePublish()) == IGraphTransformer::TStatus::Error);
+    EXPECT_TRUE(Ctx_.IssueManager.GetIssues().ToString().Contains("cannot be deployed during expression evaluation"));
+}
+
+TEST_F(TDeploymentTest, AllowsOnePublishAlongsideResultRun)
+{
+    const auto run = MakeResultRun();
+    EXPECT_TRUE(Finalize(MakeSync({MakePublish(), run, run})) == IGraphTransformer::TStatus::Ok);
+    EXPECT_TRUE(Finalize(MakeSync({MakePublish(), run, MakePublish()})) == IGraphTransformer::TStatus::Error);
+    EXPECT_TRUE(Ctx_.IssueManager.GetIssues().ToString().Contains("at most one deployment"));
+}
+
+TEST_F(TDeploymentTest, RejectsMultipleResultRuns)
+{
+    State_->IsResultRun = true;
+    EXPECT_TRUE(Finalize(MakeSync({MakeResultRun(), MakeResultRun()})) == IGraphTransformer::TStatus::Error);
+    EXPECT_TRUE(Ctx_.IssueManager.GetIssues().ToString().Contains("at most one result run"));
+}
+
+TEST_F(TDeploymentTest, RejectsResultRunDuringExpressionEvaluation)
+{
+    Types_.EvaluationInProgress = 1;
+    EXPECT_TRUE(Finalize(MakeResultRun()) == IGraphTransformer::TStatus::Error);
     EXPECT_TRUE(Ctx_.IssueManager.GetIssues().ToString().Contains("cannot be deployed during expression evaluation"));
 }
 

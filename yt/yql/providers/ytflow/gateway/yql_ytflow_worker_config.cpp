@@ -1,5 +1,6 @@
 #include "yql_ytflow_worker_config.h"
 #include "yql_ytflow_config_clusters.h"
+#include "yql_ytflow_prepare_common.h"
 #include "yql_ytflow_utils.h"
 
 #include <library/cpp/yson/node/node_io.h>
@@ -314,13 +315,21 @@ NYT::TNode MakeWorkerConfig(
     const TConfigClusters& configClusters,
     const TUserDataTable& userDataBlocks,
     const TVector<TFile>& files,
-    const NYT::NFlow::TPipelineSpecPtr& pipelineSpec)
+    const NYT::NFlow::TPipelineSpecPtr& pipelineSpec,
+    bool isResultRun,
+    TStringBuf sessionId,
+    NYT::NTransactionClient::TTransactionId operationTransactionId)
 {
     auto logsDirectory = config._LogsDirectory.Get();
     YQL_ENSURE(logsDirectory, "Ytflow._LogsDirectory system setting is not set");
 
     auto clusterRealName = NPrivate::ResolvePipelineClusterName(config, configClusters);
-    auto absolutePipelinePath = NPrivate::GetCanonicalPipelinePath(config);
+    const auto pipelinePath = isResultRun
+        ? TMaybe<TString>(NPrepare::NPrivate::GetTemporaryPipelinePath(config, sessionId))
+        : Nothing();
+    auto absolutePipelinePath = pipelinePath
+        ? NPrivate::CanonizeYtPath(*pipelinePath, config)
+        : NPrivate::GetCanonicalPipelinePath(config);
 
     auto gracefulUpdate = config.GracefulUpdate.Get();
     YQL_ENSURE(gracefulUpdate, "Ytflow.GracefulUpdate pragma is not set");
@@ -400,6 +409,10 @@ NYT::TNode MakeWorkerConfig(
             clusterRealName,
             *logsDirectory));
 
+    if (operationTransactionId) {
+        workerConfig["operation_transaction_id"] = NYT::ToString(operationTransactionId);
+    }
+
     if (auto pool = config.Pool.Get()) {
         workerConfig = workerConfig
             ("pool", *pool);
@@ -478,7 +491,11 @@ NYT::TNode MakeWorkerConfig(
     workerConfig = workerConfig
         ("title", NPrivate::MakeOperationTitle(operationOptions))
         ("description", NPrivate::MakeOperationDescription(
-            operationOptions, config, configClusters));
+            operationOptions,
+            config,
+            configClusters,
+            pipelinePath,
+            isResultRun));
 
     return workerConfig;
 }

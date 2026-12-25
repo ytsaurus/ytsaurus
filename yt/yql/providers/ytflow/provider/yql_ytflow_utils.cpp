@@ -4,6 +4,7 @@
 #include <yql/essentials/core/expr_nodes_gen/yql_expr_nodes_gen.h>
 #include <yql/essentials/core/yql_expr_csee.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
+#include <yql/essentials/providers/result/expr_nodes/yql_res_expr_nodes.h>
 
 #include <yt/yql/providers/ytflow/expr_nodes/yql_ytflow_expr_nodes.h>
 #include <yt/yql/providers/ytflow/integration/interface/yql_ytflow_integration.h>
@@ -57,6 +58,20 @@ TMaybe<TVector<TYtflowConsumer>> GetConsumersUnorderedImpl(
 
         const auto output = TYtflowOutput(parent);
         for (const auto* consumer : parents->second) {
+            if (auto result = TMaybeNode<TResWriteBase>(consumer);
+                result && result.Cast().Data().Raw() == parent)
+            {
+                consumers.emplace_back(consumer, output);
+                continue;
+            }
+
+            if (auto sink = TMaybeNode<TYtflowResultSink>(consumer);
+                sink && sink.Cast().Output().Raw() == parent)
+            {
+                consumers.emplace_back(consumer, output);
+                continue;
+            }
+
             if (TYtflowPersistentSink::Match(consumer)) {
                 consumers.emplace_back(consumer, output);
                 continue;

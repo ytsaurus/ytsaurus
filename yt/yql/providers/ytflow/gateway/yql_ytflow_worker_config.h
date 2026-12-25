@@ -5,6 +5,8 @@
 #include <yql/essentials/core/yql_type_annotation.h>
 #include <yql/essentials/core/yql_user_data.h>
 
+#include <yt/yt/client/transaction_client/public.h>
+
 #include <yt/yql/providers/ytflow/gateway/yql_ytflow_pipeline_spec.h>
 
 #include <util/generic/maybe.h>
@@ -44,6 +46,9 @@ NYT::TNode MakeWorkerConfig(
     const TConfigClusters& configClusters,
     const TUserDataTable& userDataBlocks,
     const TVector<TFile>& files,
-    const NYT::NFlow::TPipelineSpecPtr& pipelineSpec);
+    const NYT::NFlow::TPipelineSpecPtr& pipelineSpec,
+    bool isResultRun = false,
+    TStringBuf sessionId = {},
+    NYT::NTransactionClient::TTransactionId operationTransactionId = {});
 
 } // namespace NYql::NYtflow

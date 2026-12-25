@@ -125,6 +125,7 @@ public:
 
     NCommon::TConfSetting<TString, Static> LogbrokerConsumerPath;
     NCommon::TConfSetting<uint64_t, Static> _LogbrokerReadFromTimestampSec;
+    NCommon::TConfSetting<TString, Static> LogbrokerTmpPath;
     NCommon::TConfSetting<bool, Static> LogbrokerConsumerImportant;
     NCommon::TConfSetting<uint64_t, Static> LogbrokerConsumerAvailabilityPeriodSeconds;
     NCommon::TConfSetting<TString, Static> LogbrokerConsumerLimitsMode;
@@ -132,6 +133,7 @@ public:
     NCommon::TConfSetting<TString, Static> LogbrokerSubject;
     NCommon::TConfSetting<TSet<TString>, Static> LogbrokerSupportedCodecs;
     NCommon::TConfSetting<TDuration, Static> _LogbrokerConfigManagerPollingPeriod;
+    NCommon::TConfSetting<TDuration, Static> _LogbrokerPollingTimeout;
 
     NCommon::TConfSetting<uint64_t, Static> LogbrokerTopicPartitionCount;
     NCommon::TConfSetting<uint64_t, Static> LogbrokerTopicRetentionPeriodSeconds;
@@ -168,6 +170,18 @@ public:
     NCommon::TConfSetting<uint64_t, Static> _SwitchComputationNodeBufferSizeBytes;
 
     NCommon::TConfSetting<bool, Static> _RunVanillaOperation;
+    NCommon::TConfSetting<TDuration, Static> ResultTimeout;
+    NCommon::TConfSetting<TDuration, Static> _ResultTransactionTimeout;
+    NCommon::TConfSetting<uint64_t, Static> _ResultRowsLimit;
+    NCommon::TConfSetting<uint64_t, Static> _ResultReadMaxRowCount;
+    NCommon::TConfSetting<NSize::TSize, Static> _ResultReadMaxDataWeight;
+    NCommon::TConfSetting<TDuration, Static> _ResultReadPollInterval;
+    NCommon::TConfSetting<TDuration, Static> _ResultTransactionPingPeriod;
+    NCommon::TConfSetting<int, Static> _ResultCleanupBackoffInvocationCount;
+    NCommon::TConfSetting<TDuration, Static> _ResultCleanupBackoffMin;
+    NCommon::TConfSetting<TDuration, Static> _ResultCleanupBackoffMax;
+    NCommon::TConfSetting<double, Static> _ResultCleanupBackoffMultiplier;
+    NCommon::TConfSetting<double, Static> _ResultCleanupBackoffJitter;
     NCommon::TConfSetting<TString, Static> _DumpPipelineSpecToDirectory;
 
 public:

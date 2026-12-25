@@ -2,6 +2,7 @@
 
 #include <yt/yql/providers/ytflow/provider/yql_ytflow_utils.h>
 
+#include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
 #include <yql/essentials/utils/yql_panic.h>
 
 #include <library/cpp/testing/gtest/gtest.h>
