@@ -7,6 +7,11 @@ TEST_SRCS(
     test_portal.py
     test_common.py
     test_quota_removal.py
+    test_node_weights.py
+)
+
+PY_SRCS(
+    ${ARCADIA_ROOT}/yt/cron/clear_tmp/__main__.py=clear_tmp_impl
 )
 
 PEERDIR(
