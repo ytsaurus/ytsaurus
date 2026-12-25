@@ -31,6 +31,15 @@ func (c *client) AttachTx(
 	return AttachTx(ctx, c.Encoder, c.log, c.stop, c.conf, txID, opts)
 }
 
+func (c *client) Concatenate(
+	ctx context.Context,
+	sources []ypath.YPath,
+	destination ypath.YPath,
+	opts *yt.ConcatenateOptions,
+) (err error) {
+	return internal.Concatenate(ctx, &c.Encoder, c.BeginTx, sources, destination, opts)
+}
+
 var _ yt.Tx = (*TxInterceptor)(nil)
 
 type TxInterceptor struct {
@@ -173,6 +182,15 @@ func (t *TxInterceptor) Commit() (err error) {
 	return t.pinger.TryAbort(func() error {
 		return t.Client.CommitTx(t.pinger.Ctx(), t.pinger.ID(), nil)
 	})
+}
+
+func (t *TxInterceptor) Concatenate(
+	ctx context.Context,
+	sources []ypath.YPath,
+	destination ypath.YPath,
+	opts *yt.ConcatenateOptions,
+) (err error) {
+	return internal.Concatenate(ctx, &t.Encoder, t.BeginTx, sources, destination, opts)
 }
 
 func (t *TxInterceptor) ReadTable(

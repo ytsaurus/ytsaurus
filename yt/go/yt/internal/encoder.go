@@ -217,6 +217,17 @@ func (e *Encoder) LinkNode(
 	return
 }
 
+func (e *Encoder) Concatenate(
+	ctx context.Context,
+	sources []ypath.YPath,
+	destination ypath.YPath,
+	options *yt.ConcatenateOptions,
+) (err error) {
+	call := e.newCall(NewConcatenateParams(sources, destination, options))
+	// The server rejects retries by mutation id, so every attempt needs its own transaction.
+	return e.doInTx(ctx, call, noopResultDecoder)
+}
+
 func (e *Encoder) LockNode(
 	ctx context.Context,
 	path ypath.YPath,
