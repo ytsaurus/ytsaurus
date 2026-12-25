@@ -17,9 +17,11 @@ auto restored = ApplyPatch(base, patch, maxDecodedSize);
 ```
 
 - `Fast` (default) prioritizes CPU time. It finds byte edits and uses short
-  codes for repeated commands and values. With a descriptor it can also
-  recognize shifts shared by several packed arrays. It copies matches from
-  the base. A new repeating pattern absent from the base can cost nearly
+  codes for repeated commands and values. It detects parallel arrays of
+  fixed-width values indexed by a packed key vector, and runs or regular
+  strides of 32-bit changes. Neither requires a descriptor. A descriptor can
+  also identify shifts shared by packed arrays with other layouts. Fast copies
+  matches from the base. A new repeating pattern absent from the base can cost nearly
   its full length, unless it is a run of one byte.
 - `Compact` prioritizes size. It considers the wire structure even without a
   descriptor, reuses edit positions across columns and range-codes changes
@@ -72,6 +74,7 @@ incompatible even if their version byte is the same. Do not mix them.
 | Marker bit | Representation |
 |---|---|
 | `0x00` | Literal value |
+| `0x01` | Parallel array edits or a series of word changes |
 | `0x02` | Repeated-byte insertion |
 | `0x04` | Quick byte edits with repeated commands and values |
 | `0x08` | Single word delta |
@@ -79,6 +82,11 @@ incompatible even if their version byte is the same. Do not mix them.
 | `0x20` | Range-coded byte edits |
 | `0x40` | Row update |
 | `0x80` | Range-coded fields and arrays |
+
+A structured payload starts with one command byte. Values 0–35 encode the
+initial skip and array operation. An escape byte 0xff introduces a count
+and a bit stream of word changes. The decoder bounds the number of commands,
+checks offsets and run lengths, and verifies the final padding.
 
 All representations use `XXH3_64bits_withSeed(frame, seed)`. The seed is
 `XXH3_64bits(base) XOR 0x466c656144656c74`, which identifies this layout.

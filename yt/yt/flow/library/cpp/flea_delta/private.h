@@ -16,6 +16,7 @@ namespace NYT::NFleaDelta::NDetail {
 enum class EMode : ui8
 {
     Literal = 0x00,
+    Structured = 0x01,
     Run = 0x02,
     Quick = 0x04,
     Word = 0x08,
@@ -72,6 +73,14 @@ class TRangeReader;
 inline constexpr ui64 FrameSeed = 0x466c656144656c74ULL;
 
 ui64 ComputeChecksum(std::string_view base, std::string_view frame);
+
+// The second byte stores either the first array command or the series marker.
+inline constexpr ui8 SeriesMarker = 0xff;
+
+std::string EncodeSeries(std::string_view base, std::string_view value);
+void DecodeSeries(std::string_view base, std::string_view padded, TOutput& out);
+std::string EncodeArrays(std::string_view base, std::string_view value, ui32 probes);
+void DecodeArrays(std::string_view base, std::string_view padded, TOutput& out);
 
 bool HasColumns(std::string_view wire, const google::protobuf::Descriptor* descriptor);
 std::string EncodeQuick(std::string_view base, std::string_view value, ui32 maxProbes);

@@ -3,6 +3,7 @@ LIBRARY()
 INCLUDE(${ARCADIA_ROOT}/yt/yt/flow/flow.make.inc)
 
 SRCS(
+    arrays.cpp
     bytes.cpp
     checksum_avx2.cpp
     codec.cpp
@@ -11,6 +12,7 @@ SRCS(
     match.cpp
     output.cpp
     quick.cpp
+    series.cpp
 )
 
 PEERDIR(

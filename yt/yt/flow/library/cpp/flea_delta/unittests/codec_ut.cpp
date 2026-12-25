@@ -1,6 +1,8 @@
 #include <yt/yt/flow/library/cpp/flea_delta/codec.h>
 #include <yt/yt/flow/library/cpp/flea_delta/private.h>
 
+#include <yt/yt/flow/library/cpp/flea_delta/unittests/proto/current.pb.h>
+
 #include <contrib/libs/xxhash/xxhash.h>
 
 #include <library/cpp/testing/gtest/gtest.h>
@@ -76,6 +78,91 @@ void CheckRoundTrip(std::string_view base, std::string_view value, TEncoderOptio
         if (!value.empty()) {
             CheckDecodeError(base, patch, value.size() - 1);
         }
+    }
+}
+
+void CheckStructuredPatch(std::string_view base, std::string_view value, bool series)
+{
+    auto patch = ComputePatch(base, value);
+    ASSERT_TRUE(patch);
+    ASSERT_GT(patch->size(), 10u);
+    ASSERT_EQ(NDetail::FrameMode((*patch)[1]), NDetail::EMode::Structured);
+    EXPECT_EQ(static_cast<ui8>((*patch)[2]) == NDetail::SeriesMarker, series);
+    CheckRoundTrip(base, value);
+    EXPECT_EQ(ApplyPatch(base, patch), value);
+    CheckDecodeError(value, patch);
+
+    auto body = patch->substr(1, patch->size() - 1 - sizeof(ui64));
+    CheckDecodeError(base, MakeFrame(base, body + "x"));
+    body.pop_back();
+    CheckDecodeError(base, MakeFrame(base, body));
+    patch->back() ^= 1;
+    CheckDecodeError(base, patch);
+}
+
+TEST(TFleaDeltaTest, ParallelArrays)
+{
+    auto make = [] (bool change) {
+        NTest::TCurrent message;
+        for (ui32 i = 1; i <= 14; ++i) {
+            auto* row = message.add_rows();
+            row->set_key(i);
+            for (ui32 j = 0; j < 20; ++j) {
+                if (i == 10 && j == (change ? 2 : 5)) {
+                    continue;
+                }
+                row->add_keys(200 * j);
+                row->add_weights(i == 11 && j == 4 && change ? -0.0f : j);
+                row->add_metrics((ui64{i} << 48) + j);
+            }
+        }
+        return message;
+    };
+
+    auto base = make(false);
+    auto value = make(true);
+    CheckStructuredPatch(base.SerializeAsString(), value.SerializeAsString(), /*series*/ false);
+    value.mutable_rows()->SwapElements(11, 13);
+    value.mutable_rows()->RemoveLast();
+    CheckStructuredPatch(base.SerializeAsString(), value.SerializeAsString(), /*series*/ false);
+    CheckStructuredPatch(value.SerializeAsString(), base.SerializeAsString(), /*series*/ false);
+
+    // Non-monotone keys and a change of layout must still round-trip.
+    value.mutable_rows(9)->set_keys(3, 0);
+    value.mutable_rows(10)->clear_weights();
+    CheckRoundTrip(base.SerializeAsString(), value.SerializeAsString());
+}
+
+TEST(TFleaDeltaTest, RepeatedAndStridedWordEdits)
+{
+    for (ui32 step : {0, 4, 31, 128}) {
+        std::string base = "x";
+        auto value = base;
+        for (ui32 i = 0; i < 145; ++i) {
+            const ui32 old = i % 7 == 0 ? 0u : (0x3f000000u + (i % 31) * 15773);
+            const ui32 delta = i % 19 == 0 ? 0x80000001u : (i % 3 == 0 ? -1857u : 1877u);
+            const ui32 from = HostToLittle(old);
+            const ui32 to = HostToLittle(old + delta);
+            for (ui32 k = 0; k < (i == 0 ? 137u : 1u); ++k) {
+                base.append(reinterpret_cast<const char*>(&from), sizeof(from));
+                value.append(reinterpret_cast<const char*>(&to), sizeof(to));
+            }
+            base.append(step, 'z');
+            value.append(step, 'z');
+        }
+        base.append(4_KB, 'a');
+        value.append(4_KB, 'a');
+        CheckStructuredPatch(base, value, /*series*/ true);
+    }
+}
+
+TEST(TFleaDeltaTest, MalformedStructuredCommands)
+{
+    using namespace std::literals;
+    constexpr auto Base = "abcdefgh"sv;
+    // Invalid array header, missing base field, invalid count and a 33-bit word.
+    for (auto body : {"\x01\x24\x00"sv, "\x01\x00\x00"sv, "\x01\xff\x00"sv, "\x01\xff\x01\xfb"sv}) {
+        CheckDecodeError(Base, MakeFrame(Base, body));
     }
 }
 
