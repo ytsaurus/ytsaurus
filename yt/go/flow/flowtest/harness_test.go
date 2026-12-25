@@ -967,6 +967,34 @@ func TestHarnessResolvesAJoinedStateByItsKeySchemaOverride(t *testing.T) {
 	require.Equal(t, []Row{{"word": "hello", "label": "greeting", "plan": "gold"}}, r.Rows())
 }
 
+func TestHarnessMatchesCompositeJoinKeysAcrossEncodings(t *testing.T) {
+	const name = "/profiles"
+	ids := flow.NewSchema(schema.Schema{Columns: []schema.Column{
+		{Name: "ids", ComplexType: schema.List{Item: schema.TypeInt64}},
+	}})
+	computation := flow.NewRowComputation("lookup", flow.RowFunc(
+		func(_ context.Context, rt flow.Runtime, msg flow.ExtendedMessage, _ flow.OutputCollector) error {
+			label, err := joinedString(rt, name, msg, "label")
+			require.NoError(t, err)
+			require.Equal(t, "hit", label)
+			return nil
+		}))
+	h := New(t, computation, Options{
+		Streams:              map[string]flow.Schema{"in": ids},
+		KeySchema:            Schema("bucket:int64"),
+		JoinedExternalStates: map[string]flow.Schema{name: Schema("label:string")},
+		JoinerKeySchemas:     map[string]flow.Schema{name: ids},
+	})
+	key := h.JoinerKey(name, Row{"ids": []byte("[1;]")})
+	h.PutJoinedExternalState(name, key, Row{"label": "hit"})
+	group := h.Key(Row{"bucket": int64(1)})
+	result := h.Process(
+		h.KeyedMessage("in", group, Row{"ids": []int64{1}}),
+		h.KeyedMessage("in", group, Row{"ids": []byte("[1;]")}),
+	)
+	require.Equal(t, Row{"label": "hit"}, result.JoinedExternalStateRow(name, key))
+}
+
 func TestHarnessIgnoresTheExpressionColumnOfAKeySchemaOverride(t *testing.T) {
 	h := labelerHarness(t)
 	// The worker fills the hash in; a message it is not resolvable from still addresses the state.

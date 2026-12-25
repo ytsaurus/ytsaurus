@@ -3,6 +3,7 @@ package flow
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"runtime"
 	"testing"
@@ -64,8 +65,69 @@ func TestDistributeMemorySharesRSSWithoutHeapWeights(t *testing.T) {
 
 	got := distributeMemory(101, memoryProfile{}, []memoryJobShare{{id: first}, {id: second}})
 
-	require.EqualValues(t, 101, got[first]+got[second])
-	require.InDelta(t, got[first], got[second], 1)
+	require.Equal(t, map[guid.GUID]int64{first: 51, second: 50}, got)
+}
+
+func TestDistributeMemoryRoundsWithoutNegativeShares(t *testing.T) {
+	first := guid.FromHalves(1, 0)
+	second := guid.FromHalves(2, 0)
+	third := guid.FromHalves(3, 0)
+	jobs := []memoryJobShare{
+		{id: first, slot: 0, hasSlot: true},
+		{id: second, slot: 1, hasSlot: true},
+		{id: third, slot: 2, hasSlot: true},
+	}
+	profile := memoryProfile{
+		inUseBySlot: map[uint32]int64{0: 0, 1: 1, 2: 8191},
+		totalInUse:  8192,
+	}
+
+	for _, test := range []struct {
+		name    string
+		rss     int64
+		profile memoryProfile
+		want    map[guid.GUID]int64
+	}{
+		{
+			name:    "rounding overshoot",
+			rss:     4096,
+			profile: profile,
+			want:    map[guid.GUID]int64{first: 0, second: 1, third: 4095},
+		},
+		{
+			name:    "equal weights",
+			rss:     2,
+			profile: memoryProfile{inUseBySlot: map[uint32]int64{0: 1, 1: 1, 2: 1}, totalInUse: 3},
+			want:    map[guid.GUID]int64{first: 1, second: 0, third: 1},
+		},
+		{
+			name: "no profile",
+			rss:  2,
+			want: map[guid.GUID]int64{first: 1, second: 0, third: 1},
+		},
+		{
+			name:    "zero RSS",
+			profile: profile,
+			want:    map[guid.GUID]int64{first: 0, second: 0, third: 0},
+		},
+		{
+			name:    "maximum RSS",
+			rss:     math.MaxInt64,
+			profile: memoryProfile{inUseBySlot: map[uint32]int64{1: 1}, totalInUse: 1},
+			want:    map[guid.GUID]int64{first: 0, second: math.MaxInt64, third: 0},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			for _, order := range [][]memoryJobShare{
+				{jobs[0], jobs[1], jobs[2]},
+				{jobs[2], jobs[0], jobs[1]},
+			} {
+				got := distributeMemory(test.rss, test.profile, order)
+				require.Equal(t, test.want, got)
+			}
+		})
+	}
+	require.Empty(t, distributeMemory(4096, profile, nil))
 }
 
 func memorySlotFromStack(stack []uintptr) (uint32, bool) {

@@ -16,6 +16,10 @@ type Meta struct {
 	StreamSpecID int64
 }
 
+func (m Meta) inputStreamID() string {
+	return m.StreamID
+}
+
 // Message is an input or output message of a computation.
 type Message struct {
 	Meta

@@ -569,7 +569,7 @@ func (h *Harness) joinerKeys(name string, batch flow.Batch, keys []flow.Payload)
 		resolved = append(resolved, key)
 	}
 	addProjected := func(source flow.Payload) {
-		key, err := source.Project(keySchema.Stripped())
+		key, err := keySchema.Project(source)
 		if err != nil {
 			// The input carries no such key; the lookup itself reports that to the computation.
 			return
@@ -693,7 +693,7 @@ func (h *Harness) joinerStateKey(name string, key flow.Payload) string {
 			"build the key with JoinerKey", name)
 		return ""
 	}
-	stripped, err := key.Project(keySchema.Stripped())
+	stripped, err := keySchema.Project(key)
 	if err != nil {
 		h.tb.Fatalf("flowtest: joined external state %q: %v", name, err)
 		return ""

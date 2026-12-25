@@ -71,7 +71,7 @@ type Runtime interface {
 	getTrackedState(key trackedStateKey, create func() (trackedState, error)) (state trackedState, err error)
 	resetTrackedStates()
 	flushTrackedStates() error
-	joinerKey(name string, input Input) (key Payload, err error)
+	joinerForInput(name string, input Input) (joinerConfig, error)
 }
 
 // RowFunction handles messages one at a time.
