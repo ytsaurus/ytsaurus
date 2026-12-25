@@ -151,29 +151,28 @@ func TestWriteTableFragmentRejectsUnsupportedFormat(t *testing.T) {
 	}
 }
 
-func TestReadTablePartitionRejectsSchemaWithoutSkiff(t *testing.T) {
+func TestReadTablePartitionRejectsUnsupportedOptions(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		format any
+		name     string
+		options  *yt.ReadTablePartitionOptions
+		errorMsg string
 	}{
-		{name: "default YSON"},
-		{name: "explicit YSON", format: "yson"},
+		{name: "YSON", options: &yt.ReadTablePartitionOptions{Format: "yson"}, errorMsg: "unexpected output format"},
+		{name: "schema without format", options: &yt.ReadTablePartitionOptions{TableSchema: &schema.Schema{}}, errorMsg: "unexpected output format"},
+		{name: "table reader config", options: &yt.ReadTablePartitionOptions{TableReader: map[string]any{}}, errorMsg: "TableReader"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			encoder := &Encoder{
 				StartCall: func() *Call { return &Call{} },
 				InvokeReadRow: func(_ context.Context, _ *Call) (yt.TableReader, error) {
-					t.Fatal("reader must not be invoked for a non-Skiff format with a table schema")
+					t.Fatal("reader must not be invoked for unsupported options")
 					return nil, nil
 				},
 			}
 
-			_, err := encoder.ReadTablePartition(context.Background(), []byte("partition-cookie"), &yt.ReadTablePartitionOptions{
-				Format:      tc.format,
-				TableSchema: &schema.Schema{},
-			})
+			_, err := encoder.ReadTablePartition(context.Background(), []byte("partition-cookie"), tc.options)
 
-			require.ErrorContains(t, err, "unexpected output format")
+			require.ErrorContains(t, err, tc.errorMsg)
 		})
 	}
 }

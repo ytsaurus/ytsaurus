@@ -581,17 +581,46 @@ func (e *Encoder) WriteTable(
 func (e *Encoder) PartitionTables(
 	ctx context.Context,
 	paths []ypath.YPath,
-	options *yt.PartitionTablesOptions,
+	opts *yt.PartitionTablesOptions,
 ) (partitions yt.MultiTablePartitions, err error) {
-	return yt.MultiTablePartitions{}, xerrors.New("implement me")
-}
+	if opts == nil {
+		opts = &yt.PartitionTablesOptions{}
+	}
 
-func (e *Encoder) ReadTablePartition(
-	ctx context.Context,
-	cookie []byte,
-	options *yt.ReadTablePartitionOptions,
-) (r yt.TablePartitionReader, err error) {
-	return nil, xerrors.New("implement me")
+	mode, err := convertPartitionMode(opts.PartitionMode)
+	if err != nil {
+		return
+	}
+
+	req := &rpc_proxy.TReqPartitionTables{
+		PartitionMode:     mode,
+		MaxPartitionCount: intPtrToInt32Ptr(opts.MaxPartitionCount),
+		// The server takes an unset flag for false and then fails a request that exceeds MaxPartitionCount.
+		AdjustDataWeightPerPartition: ptr.Bool(true),
+		EnableCookies:                opts.EnableCookies,
+		TransactionalOptions:         convertTransactionOptions(opts.TransactionOptions),
+	}
+	// The server makes a partition of every row if it gets zero weight.
+	if opts.DataWeightPerPartition != 0 {
+		req.DataWeightPerPartition = &opts.DataWeightPerPartition
+	}
+	for _, path := range paths {
+		rawPath, err := convertRichPath(path)
+		if err != nil {
+			return partitions, xerrors.Errorf("unable to serialize path: %w", err)
+		}
+		req.Paths = append(req.Paths, rawPath)
+	}
+
+	call := e.newCall(MethodPartitionTables, NewPartitionTablesRequest(req), nil)
+
+	var rsp rpc_proxy.TRspPartitionTables
+	if err = e.Invoke(ctx, call, &rsp); err != nil {
+		return
+	}
+
+	partitions.Partitions, err = makeTablePartitions(rsp.GetPartitions())
+	return
 }
 
 func (e *Encoder) GetTableColumnarStatistics(

@@ -99,6 +99,55 @@ func (e *Encoder) ReadTable(
 	return internal.NewTableReader(rows, opts.Format, tableSchema, rspParams)
 }
 
+func (e *Encoder) ReadTablePartition(
+	ctx context.Context,
+	cookie []byte,
+	opts *yt.ReadTablePartitionOptions,
+) (r yt.TablePartitionReader, err error) {
+	if opts == nil {
+		opts = &yt.ReadTablePartitionOptions{}
+	}
+	if err = internal.ValidatePartitionFormat(opts); err != nil {
+		return nil, err
+	}
+
+	var attrs rpc_proxy.TReqReadTable
+	if err = convertControlAttributes(opts.ControlAttributes, &attrs); err != nil {
+		return nil, err
+	}
+
+	req := &rpc_proxy.TReqReadTablePartition{
+		Cookie:              cookie,
+		EnableTableIndex:    attrs.EnableTableIndex,
+		EnableRowIndex:      attrs.EnableRowIndex,
+		EnableRangeIndex:    attrs.EnableRangeIndex,
+		DesiredRowsetFormat: rpc_proxy.ERowsetFormat_RF_FORMAT.Enum(),
+		Format:              []byte("<format=binary>yson"),
+	}
+	if opts.Format != nil {
+		if req.Format, err = yson.Marshal(opts.Format); err != nil {
+			return nil, xerrors.Errorf("unable to serialize format: %w", err)
+		}
+	}
+	if opts.TableReader != nil {
+		if req.Config, err = yson.Marshal(opts.TableReader); err != nil {
+			return nil, xerrors.Errorf("unable to serialize table reader config: %w", err)
+		}
+	}
+
+	call := e.newCall(MethodReadTablePartition, NewReadTablePartitionRequest(req), nil)
+	stream := bus.NewResponseStream(ctx, func(ctx context.Context, opt bus.SendOption) error {
+		return e.InvokeStream(ctx, call, &rpc_proxy.TRspReadTablePartition{}, opt)
+	})
+
+	// The first attachment is TRspReadTablePartitionMeta, it has no fields.
+	if _, err = stream.Next(); err != nil {
+		stream.Close()
+		return nil, err
+	}
+	return internal.NewTableReader(&rowStreamReader{stream: stream, withoutStatistics: true}, opts.Format, opts.TableSchema, nil)
+}
+
 func convertControlAttributes(attrs any, req *rpc_proxy.TReqReadTable) error {
 	if attrs == nil {
 		return nil
@@ -134,8 +183,9 @@ func convertControlAttributes(attrs any, req *rpc_proxy.TReqReadTable) error {
 
 // rowStreamReader joins the rows of the stream blocks into a single YSON list fragment.
 type rowStreamReader struct {
-	stream *bus.ResponseStream
-	rows   []byte
+	stream            *bus.ResponseStream
+	withoutStatistics bool
+	rows              []byte
 }
 
 func (r *rowStreamReader) Read(p []byte) (int, error) {
@@ -144,7 +194,7 @@ func (r *rowStreamReader) Read(p []byte) (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		if r.rows, err = unpackRows(block); err != nil {
+		if r.rows, err = unpackRows(block, r.withoutStatistics); err != nil {
 			return 0, err
 		}
 	}
@@ -160,11 +210,11 @@ func (r *rowStreamReader) Close() error {
 }
 
 // unpackRows is the inverse of SerializeRowStreamBlockEnvelope in yt/yt/client/api/rpc_proxy/row_stream.cpp:
-// the block is the rowset and its statistics, the rowset is the descriptor and the rows.
-func unpackRows(block []byte) ([]byte, error) {
+// the block is the rowset and its statistics or just the rowset, the rowset is the descriptor and the rows.
+func unpackRows(block []byte, withoutStatistics bool) ([]byte, error) {
 	parts, err := unpackPair(block)
-	if err != nil {
-		return nil, err
+	if err != nil || withoutStatistics {
+		return parts[1], err
 	}
 	parts, err = unpackPair(parts[0])
 	return parts[1], err

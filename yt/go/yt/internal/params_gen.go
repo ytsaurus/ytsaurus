@@ -1073,6 +1073,10 @@ func writeReadTablePartitionOptions(w *yson.Writer, o *yt.ReadTablePartitionOpti
 		w.MapKeyString("output_format")
 		w.Any(o.Format)
 	}
+	if o.ControlAttributes != nil {
+		w.MapKeyString("control_attributes")
+		w.Any(o.ControlAttributes)
+	}
 	writeTransactionOptions(w, o.TransactionOptions)
 	writeAccessTrackingOptions(w, o.AccessTrackingOptions)
 }
@@ -1084,6 +1088,9 @@ func logReadTablePartitionOptions(o *yt.ReadTablePartitionOptions) []log.Field {
 	fields := []log.Field{}
 	if o.Format != nil {
 		fields = append(fields, log.Any("output_format", o.Format))
+	}
+	if o.ControlAttributes != nil {
+		fields = append(fields, log.Any("control_attributes", o.ControlAttributes))
 	}
 	fields = append(fields, logTransactionOptions(o.TransactionOptions)...)
 	fields = append(fields, logAccessTrackingOptions(o.AccessTrackingOptions)...)
@@ -4672,9 +4679,7 @@ func (p *ReadTablePartitionParams) YPath() (ypath.YPath, bool) {
 	return nil, false
 }
 func (p *ReadTablePartitionParams) Log() []log.Field {
-	fields := []log.Field{
-		log.Any("cookie", p.cookie),
-	}
+	fields := []log.Field{}
 	fields = append(fields, logReadTablePartitionOptions(p.options)...)
 	return fields
 }
