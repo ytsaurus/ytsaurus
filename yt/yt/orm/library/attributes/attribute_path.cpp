@@ -105,7 +105,7 @@ bool IsAttributePath(TStringBuf path)
         }
     }
 
-    TTokenizerWithoutLiteralValues tokenizer(
+    TTokenizerWithoutDecoding tokenizer(
         maxAttributeDepth == 0
         ? path
         : ysonTokenizer.GetCurrentSuffix());
@@ -131,7 +131,7 @@ bool IsSingleSegmentAttributePath(TYPathBuf path)
     if (path.empty()) {
         return false;
     }
-    TTokenizerWithoutLiteralValues tokenizer(path);
+    TTokenizerWithoutDecoding tokenizer(path);
     tokenizer.Advance();
     tokenizer.Expect(ETokenType::Slash);
     tokenizer.Advance();
@@ -145,7 +145,7 @@ bool IsSingleSegmentAttributePath(TYPathBuf path)
 
 void ValidateAttributePath(TYPathBuf path)
 {
-    TTokenizerWithoutLiteralValues tokenizer(path);
+    TTokenizerWithoutDecoding tokenizer(path);
     while (tokenizer.Advance() != ETokenType::EndOfStream) {
         tokenizer.Expect(ETokenType::Slash);
         tokenizer.Advance();
@@ -183,8 +183,8 @@ EAttributePathMatchResult MatchAttributePathToPattern(TYPathBuf pattern, TYPathB
 TSplitResult TryConsumePrefix(TYPathBuf pattern, TYPathBuf path)
 {
     auto notFound = TSplitResult(std::nullopt, "");
-    TTokenizerWithoutLiteralValues patternTokenizer(pattern);
-    TTokenizerWithoutLiteralValues pathTokenizer(path);
+    TTokenizerWithoutDecoding patternTokenizer(pattern);
+    TTokenizerWithoutDecoding pathTokenizer(path);
 
     auto patternToken = patternTokenizer.Advance();
     auto pathToken = pathTokenizer.Advance();
@@ -230,7 +230,7 @@ TSplitResult TryConsumePrefix(TYPathBuf pattern, TYPathBuf path)
 TSplitResult GetAttributePathRoot(TYPathBuf path, int length)
 {
     int partsFound = 0;
-    TTokenizerWithoutLiteralValues tokenizer(path);
+    TTokenizerWithoutDecoding tokenizer(path);
     while (tokenizer.GetType() != ETokenType::EndOfStream) {
         auto prev = tokenizer.GetType();
         auto next = tokenizer.Advance();
@@ -261,7 +261,7 @@ TIndexParseResult ParseListIndexFromPath(TTokenizer* tokenizer, int count)
 
 bool PathContainsAsterisk(TYPathBuf path)
 {
-    TTokenizerWithoutLiteralValues tokenizer(path);
+    TTokenizerWithoutDecoding tokenizer(path);
     while (tokenizer.Advance() != ETokenType::EndOfStream) {
         if (tokenizer.GetType() == ETokenType::Asterisk) {
             return true;
@@ -272,7 +272,7 @@ bool PathContainsAsterisk(TYPathBuf path)
 
 std::optional<std::pair<TYPathBuf, TYPathBuf>> TrySplitPatternByAsterisk(TYPathBuf path Y_LIFETIME_BOUND)
 {
-    TTokenizerWithoutLiteralValues tokenizer(path);
+    TTokenizerWithoutDecoding tokenizer(path);
     while (tokenizer.GetType() != ETokenType::EndOfStream) {
         auto prev = tokenizer.GetType();
         auto prefix = tokenizer.GetPrefix();
