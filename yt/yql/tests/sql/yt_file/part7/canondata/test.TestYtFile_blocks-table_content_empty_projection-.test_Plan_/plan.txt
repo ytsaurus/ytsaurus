@@ -1,0 +1,139 @@
+{
+    "Detailed" = {
+        "Operations" = [
+            {
+                "Id" = 8u;
+                "Name" = "YtReadTable!";
+                "InputsCount" = 1u;
+                "Inputs" = [
+                    [
+                        1u;
+                        1u
+                    ]
+                ];
+                "InputColumns" = [
+                    "key"
+                ]
+            };
+            {
+                "Id" = 7u;
+                "Name" = "ResFill!";
+                "DependsOn" = [
+                    8u
+                ]
+            };
+            {
+                "Id" = 9u;
+                "Name" = "YtReadTable!";
+                "InputsCount" = 1u;
+                "Inputs" = [
+                    [
+                        1u;
+                        1u
+                    ]
+                ];
+                "InputColumns" = []
+            };
+            {
+                "Id" = 3u;
+                "Name" = "ResFill!";
+                "DependsOn" = [
+                    7u;
+                    9u
+                ]
+            };
+            {
+                "Id" = 1u;
+                "Name" = "Commit!";
+                "DependsOn" = [
+                    3u
+                ]
+            }
+        ];
+        "OperationRoot" = 1u;
+        "Providers" = [
+            {
+                "Id" = 1u;
+                "Name" = "yt";
+                "Cluster" = "plato";
+                "Pins" = [
+                    {
+                        "Id" = 1u;
+                        "Table" = "Input"
+                    }
+                ]
+            }
+        ];
+        "OperationStats" = {
+            "Commit!" = 1u;
+            "ResFill!" = 2u;
+            "YtReadTable!" = 2u
+        }
+    };
+    "Basic" = {
+        "nodes" = [
+            {
+                "id" = 10u;
+                "level" = 1u;
+                "name" = "plato.`Input`";
+                "type" = "in"
+            };
+            {
+                "id" = 8u;
+                "level" = 2u;
+                "name" = "YtReadTable!";
+                "type" = "op"
+            };
+            {
+                "id" = 7u;
+                "level" = 3u;
+                "name" = "ResFill!";
+                "type" = "op"
+            };
+            {
+                "id" = 9u;
+                "level" = 2u;
+                "name" = "YtReadTable!";
+                "type" = "op"
+            };
+            {
+                "id" = 3u;
+                "level" = 4u;
+                "name" = "ResFill!";
+                "type" = "op"
+            };
+            {
+                "id" = 1u;
+                "level" = 5u;
+                "name" = "Commit! on plato #1";
+                "type" = "op"
+            }
+        ];
+        "links" = [
+            {
+                "source" = 10u;
+                "target" = 8u
+            };
+            {
+                "source" = 8u;
+                "target" = 7u
+            };
+            {
+                "source" = 10u;
+                "target" = 9u
+            };
+            {
+                "source" = 7u;
+                "target" = 3u
+            };
+            {
+                "source" = 9u;
+                "target" = 3u
+            };
+            {
+                "source" = 3u;
+                "target" = 1u
+            }
+        ]
+    }
+}

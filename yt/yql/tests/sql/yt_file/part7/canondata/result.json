@@ -559,6 +559,26 @@
             "uri": "https://{canondata_backend}/1781765/3c463e6e68e723be4e5eb4b6e340bc60a38f34b8/resource.tar.gz#test.test_blocks-string_filter--Results_/results.txt"
         }
     ],
+    "test.TestYtFile_blocks-table_content_empty_projection-.test[Debug]": [
+        {
+            "uri": "file://test.TestYtFile_blocks-table_content_empty_projection-.test_Debug_/opt.yql"
+        }
+    ],
+    "test.TestYtFile_blocks-table_content_empty_projection-.test[Peephole]": [
+        {
+            "uri": "file://test.TestYtFile_blocks-table_content_empty_projection-.test_Peephole_/opt.yql"
+        }
+    ],
+    "test.TestYtFile_blocks-table_content_empty_projection-.test[Plan]": [
+        {
+            "uri": "file://test.TestYtFile_blocks-table_content_empty_projection-.test_Plan_/plan.txt"
+        }
+    ],
+    "test.TestYtFile_blocks-table_content_empty_projection-.test[Results]": [
+        {
+            "uri": "file://test.TestYtFile_blocks-table_content_empty_projection-.test_Results_/results.txt"
+        }
+    ],
     "test.TestYtFile_column_group-bigtzdates-.test[Debug]": [
         {
             "checksum": "4d714638289e07a3bb1313c762f72320",
