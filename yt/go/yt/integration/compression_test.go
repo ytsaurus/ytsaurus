@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -117,6 +118,38 @@ func TestClientCompression(t *testing.T) {
 	}
 }
 
+func TestClientCompressionBlockSize(t *testing.T) {
+	t.Parallel()
+
+	env := yttest.New(t)
+
+	rows := make([]testRow, 3000)
+	for i := range rows {
+		rows[i] = testRow{Key: fmt.Sprintf("%05d", i), Value: strings.Repeat("v", 1024)}
+	}
+
+	sentBytes := map[int]int64{}
+	for _, blockSize := range []int{1024, 1024 * 1024} {
+		t.Run(fmt.Sprint(blockSize), func(t *testing.T) {
+			yc, err := ythttp.NewClient(&yt.Config{
+				CompressionBlockSize: blockSize,
+				Logger:               env.L,
+			})
+			require.NoError(t, err)
+
+			rt := &bodyCountingRoundTripper{}
+			tmpPath := env.TmpPath()
+			require.NoError(t, yttest.UploadSlice(httpclient.WithRoundTripper(env.Ctx, rt), yc, tmpPath, rows))
+			sentBytes[blockSize] = rt.sent.Load()
+
+			var read []testRow
+			require.NoError(t, env.DownloadSlice(tmpPath, &read))
+			require.Equal(t, rows, read)
+		})
+	}
+	require.Greater(t, sentBytes[1024], sentBytes[1024*1024])
+}
+
 type rawTableWriter interface {
 	WriteTableRaw(ctx context.Context, path ypath.YPath, options *yt.WriteTableOptions, body *bytes.Buffer) error
 }
@@ -133,4 +166,27 @@ func (r *uploadEncodingRecorder) RoundTrip(req *http.Request) (*http.Response, e
 		r.mu.Unlock()
 	}
 	return http.DefaultTransport.RoundTrip(req)
+}
+
+type bodyCountingRoundTripper struct {
+	sent atomic.Int64
+}
+
+func (r *bodyCountingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		req = req.Clone(req.Context())
+		req.Body = &countingReader{req.Body, &r.sent}
+	}
+	return http.DefaultTransport.RoundTrip(req)
+}
+
+type countingReader struct {
+	io.ReadCloser
+	n *atomic.Int64
+}
+
+func (r *countingReader) Read(buf []byte) (int, error) {
+	n, err := r.ReadCloser.Read(buf)
+	r.n.Add(int64(n))
+	return n, err
 }
