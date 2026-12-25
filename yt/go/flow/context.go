@@ -107,25 +107,24 @@ func (r *RequestRuntime) LoadJoinedExternalState(name string, stateSchema Schema
 		return err
 	}
 
-	// The worker keys a joiner declaring an override on the override schema, which the
-	// companion cannot rebuild; index the entry under the projection a lookup produces too.
-	keySchema, hasOverride := r.job.JoinerKeySchema(name)
-	if hasOverride {
-		// The caller bound the row to the group-by schema, under which its cells read as
-		// the wrong columns; rebind it to the layout the worker actually sent.
-		if len(key.row) == keySchema.Wire().Len() {
-			key = NewPayload(key.row, keySchema.Wire())
-		}
+	return r.loadJoinedEntry(holder, key, value)
+}
+
+func (r *RequestRuntime) loadJoinedEntry(holder *StatesHolder[ExternalState], key Payload, value ExternalState) error {
+	keySchema, hasOverride := r.job.JoinerKeySchema(holder.Name())
+	if !hasOverride || len(key.row) != keySchema.Wire().Len() {
+		return holder.Load(key, value)
 	}
 
+	// The caller bound the row to the group-by schema. Rebind it to the wire layout
+	// before projecting the same lookup key as for messages and timers.
+	key = NewPayload(key.row, keySchema.Wire())
 	if err := holder.Load(key, value); err != nil {
 		return err
 	}
-	if !hasOverride {
-		return nil
-	}
-	alias, ok := keySchema.strip(key)
-	if !ok {
+	alias, err := keySchema.Project(key)
+	if err != nil {
+		// A namesake state may use a different key layout. Keep its original key.
 		return nil
 	}
 	return holder.LoadAlias(alias, key)
@@ -251,26 +250,43 @@ func (r *RequestRuntime) JoinedExternalState(name string) (holder *StatesHolder[
 	return externalHolder(r.joined, name, r.job.ValidateJoinedExternalStateName)
 }
 
-// joinerKey returns the key a joined state is addressed by for one input.
-//
-// Mirrors what the worker preloads: a message joins on its payload and a timer on its
-// key, both projected onto the override, while a visit already carries the bucket key
-// and is never projected. Resolving a message from the partition key would keep missing
-// whenever the override names a column the group-by schema does not carry.
-func (r *RequestRuntime) joinerKey(name string, input Input) (key Payload, err error) {
-	keySchema, ok := r.job.JoinerKeySchema(name)
-	if !ok {
-		return input.PartitionKey(), nil
+// Check the stream before looking for a holder: a batch with only excluded
+// inputs may have no rows for this joiner.
+func (r *RequestRuntime) joinerForInput(name string, input Input) (joinerConfig, error) {
+	joiner := r.job.joiners[name]
+	if streams := joiner.keyProviderStreams; streams != nil {
+		if err := validateExternalStateName(name); err != nil {
+			return joinerConfig{}, err
+		}
+		source, ok := input.(interface{ inputStreamID() string })
+		if !ok {
+			return joinerConfig{}, xerrors.Errorf("flow: joined external state %q: cannot check key_provider_streams for %T", name, input)
+		}
+		if id := source.inputStreamID(); !streams[id] {
+			return joinerConfig{}, xerrors.Errorf("flow: joined external state %q: stream %q is not in key_provider_streams", name, id)
+		}
 	}
-	if _, isVisit := input.(Visit); isVisit {
-		return input.PartitionKey(), nil
-	}
+	return joiner, nil
+}
 
-	source := input.PartitionKey()
-	if message, ok := input.(ExtendedMessage); ok {
-		source = message.Payload
+// The worker projects a message's payload and a timer's key onto the override.
+// A visit already carries the bucket key.
+func (joiner joinerConfig) keyForInput(name string, input Input) (key Payload, err error) {
+	if joiner.keySchema == nil {
+		return input.PartitionKey(), nil
 	}
-	key, err = source.Project(keySchema.Stripped())
+	var source Payload
+	switch input := input.(type) {
+	case Visit, *Visit:
+		return input.PartitionKey(), nil
+	case ExtendedMessage:
+		source = input.Payload
+	case *ExtendedMessage:
+		source = input.Payload
+	default:
+		source = input.PartitionKey()
+	}
+	key, err = joiner.keySchema.Project(source)
 	if err != nil {
 		return Payload{}, xerrors.Errorf("flow: joined external state %q: %w", name, err)
 	}
@@ -848,12 +864,17 @@ type JoinedExternalStateAccessor struct {
 }
 
 // OpenJoinedExternalState binds a joined external state to an input key.
+// If the joiner declares key_provider_streams, the input must come from a listed stream.
 func OpenJoinedExternalState(rt Runtime, name string, input Input) (JoinedExternalStateAccessor, error) {
+	joiner, err := rt.joinerForInput(name, input)
+	if err != nil {
+		return JoinedExternalStateAccessor{}, err
+	}
 	holder, err := rt.JoinedExternalState(name)
 	if err != nil {
 		return JoinedExternalStateAccessor{}, err
 	}
-	key, err := rt.joinerKey(name, input)
+	key, err := joiner.keyForInput(name, input)
 	if err != nil {
 		return JoinedExternalStateAccessor{}, err
 	}

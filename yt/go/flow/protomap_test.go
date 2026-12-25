@@ -584,6 +584,239 @@ func TestExternalStateTimestampCreatesMissingRow(t *testing.T) {
 	}
 }
 
+func TestProcessBatchFromProtoLoadsJoinedStateWithComputedKey(t *testing.T) {
+	const name = "/word-metadata"
+	direct := countKeyedRuntime(t)
+	msg := joinerMessage(t, direct, "hello", 3)
+	key := wireKey(t, direct, "hello", 42)
+	joined := externalStateRow(t, 1, "greeting")
+	owned := externalStateRow(t, 2, "owned")
+	loadJoined(t, direct, name, key, "greeting")
+
+	runtime, batch, err := processBatchFromProto(&companion.TReqProcessBatch{
+		Streams: []*companion.TStream{protoStream(t, "words", clicksSpecID, messageSchema())},
+		Messages: []*companion.TReqProcessBatch_TExtendedMessage{{
+			Message: &common.TMessage{
+				MessageId:       proto.String("m-1"),
+				SystemTimestamp: proto.Uint64(1700),
+				Payload:         encodeRow(t, msg.Payload),
+				StreamSpecId:    proto.Int64(clicksSpecID),
+			},
+			Key: encodeRow(t, msg.Key),
+		}},
+		JoinedExternalStates: []*companion.TState{{
+			Name:       proto.String(name),
+			Schema:     encodeSchema(t, externalStateSchema()),
+			StateItems: []*companion.TStateItem{protoStateItem(t, key, encodeRow(t, joined), false)},
+		}},
+		ExternalStates: []*companion.TState{{
+			Name:       proto.String(name),
+			Schema:     encodeSchema(t, externalStateSchema()),
+			StateItems: []*companion.TStateItem{protoStateItem(t, msg.Key, encodeRow(t, owned), false)},
+		}},
+	}, direct.job)
+	require.NoError(t, err)
+	require.Len(t, batch.Messages, 1)
+
+	for _, test := range []struct {
+		name    string
+		runtime *RequestRuntime
+	}{
+		{name: "direct", runtime: direct},
+		{name: "protobuf", runtime: runtime},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			holder, err := test.runtime.JoinedExternalState(name)
+			require.NoError(t, err)
+			full, ok := holder.Get(key)
+			require.True(t, ok)
+			require.Equal(t, joined.Row(), full.Value.Row())
+			require.Equal(t, 1, holder.Len())
+			require.False(t, holder.HasModified())
+
+			state, err := OpenJoinedExternalState(test.runtime, name, batch.Messages[0])
+			require.NoError(t, err)
+			row, ok := state.Get()
+			require.True(t, ok, "projected lookup must find the wire entry")
+			require.Equal(t, full.Value.Row(), row.Row())
+
+			keys, _ := collectStates(holder.All())
+			require.Equal(t, []string{"hash", "word"}, columnNames(keys[0].Schema()))
+			unknown, err := OpenJoinedExternalState(test.runtime, name, joinerMessage(t, direct, "unknown", 3))
+			require.NoError(t, err)
+			_, ok = unknown.Get()
+			require.False(t, ok)
+		})
+	}
+
+	holder, err := runtime.ExternalState(name)
+	require.NoError(t, err)
+	require.Equal(t, 1, holder.Len())
+	require.False(t, holder.HasModified())
+	keys, _ := collectStates(holder.All())
+	require.Equal(t, []string{"count"}, columnNames(keys[0].Schema()))
+	entry, ok := holder.Get(msg.Key)
+	require.True(t, ok)
+	require.Equal(t, owned.Row(), entry.Value.Row())
+	_, ok = holder.Get(key)
+	require.False(t, ok)
+}
+
+func protoJoinedState(t *testing.T, name string, key Payload, label string) *companion.TState {
+	t.Helper()
+	row := encodeRow(t, externalStateRow(t, 1, label))
+	return &companion.TState{
+		Name:       proto.String(name),
+		Schema:     encodeSchema(t, externalStateSchema()),
+		StateItems: []*companion.TStateItem{protoStateItem(t, key, row, false)},
+	}
+}
+
+func TestJoinedStateKeyProviderStreams(t *testing.T) {
+	const name = "/word-metadata"
+	job, err := NewJob(protoJobID, "counter", StreamSpecs{}, []byte(`{
+		group_by_schema = [{name=word;type=string}];
+		external_state_joiners = {
+			"/word-metadata" = {join_on = {
+				key_provider_streams = [lookup];
+				key_schema_override = [
+					{name=hash;type=uint64;expression="farm_hash(word)"};
+					{name=word;type=string};
+				];
+			}};
+		};
+	}`), []byte(`{}`))
+	require.NoError(t, err)
+
+	group := finish(t, NewPayloadBuilder(job.GroupBySchema()).Set("word", "x"))
+	t.Run("no joined rows", func(t *testing.T) {
+		rt, batch, err := processBatchFromProto(&companion.TReqProcessBatch{
+			Timers: []*common.TTimer{{StreamId: []byte("tick"), Key: encodeRow(t, group)}},
+			JoinedExternalStates: []*companion.TState{{
+				Name:   proto.String(name),
+				Schema: encodeSchema(t, externalStateSchema()),
+			}},
+		}, job)
+		require.NoError(t, err)
+		timer := batch.Timers[0]
+		_, err = OpenJoinedExternalState(rt, name, timer)
+		require.ErrorContains(t, err, "key_provider_streams")
+		require.NotErrorIs(t, err, ErrStateNotRead)
+
+		_, err = OpenJoinedExternalState(rt, "/unknown", timer)
+		require.ErrorIs(t, err, ErrUnknownState)
+		_, err = OpenJoinedExternalState(rt, "invalid", timer)
+		require.ErrorIs(t, err, ErrInvalidStateName)
+		// The allowed input still reports the missing state before attempting projection.
+		allowed := ExtendedMessage{Message: Message{Meta: Meta{StreamID: "lookup"}}}
+		_, err = OpenJoinedExternalState(rt, name, allowed)
+		require.ErrorIs(t, err, ErrStateNotRead)
+	})
+
+	// Keep the excluded inputs at x while the lookup stream loads either x or y.
+	for _, word := range []string{"x", "y"} {
+		t.Run(word, func(t *testing.T) {
+			key := wireKey(t, NewRequestRuntime(job), word, 42)
+			payload := finish(t, NewPayloadBuilder(job.GroupBySchema()).Set("word", word))
+			rt, batch, err := processBatchFromProto(&companion.TReqProcessBatch{
+				Streams: []*companion.TStream{
+					protoStream(t, "lookup", 1, job.GroupBySchema()),
+					protoStream(t, "other", 2, job.GroupBySchema()),
+				},
+				Messages: []*companion.TReqProcessBatch_TExtendedMessage{{
+					Message: &common.TMessage{StreamSpecId: proto.Int64(1), Payload: encodeRow(t, payload)},
+					Key:     encodeRow(t, payload),
+				}, {
+					Message: &common.TMessage{StreamSpecId: proto.Int64(2), Payload: encodeRow(t, group)},
+					Key:     encodeRow(t, group),
+				}},
+				Timers:               []*common.TTimer{{StreamId: []byte("tick"), Key: encodeRow(t, group)}},
+				Visits:               []*common.TVisit{{StreamId: []byte("visitor"), Key: encodeRow(t, group)}},
+				JoinedExternalStates: []*companion.TState{protoJoinedState(t, name, key, word)},
+			}, job)
+			require.NoError(t, err)
+			holder, err := rt.JoinedExternalState(name)
+			require.NoError(t, err)
+			_, ok := holder.Get(key)
+			require.True(t, ok)
+
+			msg := batch.Messages[0]
+			for _, input := range []Input{msg, &msg} {
+				state, err := OpenJoinedExternalState(rt, name, input)
+				require.NoError(t, err)
+				label, ok := joinedLabel(t, state)
+				require.True(t, ok)
+				require.Equal(t, word, label)
+			}
+			other, timer, visit := batch.Messages[1], batch.Timers[0], batch.Visits[0]
+			for _, input := range []Input{timer, &timer, visit, &visit, other, &other} {
+				_, err := OpenJoinedExternalState(rt, name, input)
+				require.ErrorContains(t, err, "key_provider_streams", "%T", input)
+			}
+		})
+	}
+}
+
+func TestJoinedStateCompositeKeyEncodings(t *testing.T) {
+	const name = "/profiles"
+	job, err := NewJob(protoJobID, "counter", StreamSpecs{}, []byte(`{
+		group_by_schema = [{name=bucket;type=int64}];
+		external_state_joiners = {
+			"/profiles" = {join_on = {key_schema_override = [
+				{name=hash;type=uint64;expression="farm_hash(word)"};
+				{name=word;type=string};
+				{name=ids;type=any;type_v3={type_name=list;item=int64}};
+			]}};
+		};
+	}`), []byte(`{}`))
+	require.NoError(t, err)
+	layout, ok := job.JoinerKeySchema(name)
+	require.True(t, ok)
+	group := finish(t, NewPayloadBuilder(job.GroupBySchema()).Set("bucket", 7))
+	message := func(t *testing.T, id string, ids any) *companion.TReqProcessBatch_TExtendedMessage {
+		t.Helper()
+		payload := finish(t, NewPayloadBuilder(layout.Stripped()).Set("word", "x").Set("ids", ids))
+		return &companion.TReqProcessBatch_TExtendedMessage{
+			Message: &common.TMessage{MessageId: proto.String(id), StreamSpecId: proto.Int64(1), Payload: encodeRow(t, payload)},
+			Key:     encodeRow(t, group),
+		}
+	}
+	text, binary := []byte("[1;]"), []int64{1}
+	for _, tc := range []struct {
+		name          string
+		first, second any
+	}{
+		{"text first", text, binary},
+		{"binary first", binary, text},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := finish(t, NewPayloadBuilder(layout.Wire()).Set("hash", uint64(42)).Set("word", "x").Set("ids", tc.first))
+			rt, batch, err := processBatchFromProto(&companion.TReqProcessBatch{
+				Streams: []*companion.TStream{protoStream(t, "lookup", 1, layout.Stripped())},
+				Messages: []*companion.TReqProcessBatch_TExtendedMessage{
+					message(t, "a", tc.first), message(t, "b", tc.second), message(t, "other", []int64{2}),
+				},
+				JoinedExternalStates: []*companion.TState{protoJoinedState(t, name, key, "hit")},
+			}, job)
+			require.NoError(t, err)
+			holder, err := rt.JoinedExternalState(name)
+			require.NoError(t, err)
+			_, ok := holder.Get(key)
+			require.True(t, ok)
+			require.Equal(t, 1, holder.Len())
+			for _, msg := range batch.Messages {
+				state, err := OpenJoinedExternalState(rt, name, msg)
+				require.NoError(t, err)
+				label, found := joinedLabel(t, state)
+				require.Equal(t, msg.ID != "other", found, "message %s", msg.ID)
+				if found {
+					require.Equal(t, "hit", label)
+				}
+			}
+		})
+	}
+}
+
 func TestJoinedExternalStateIsNeverMapped(t *testing.T) {
 	key := batchKey(t, 17, "user-1")
 	runtime, _ := processBatch(t, &companion.TReqProcessBatch{

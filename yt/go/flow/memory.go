@@ -485,15 +485,26 @@ func distributeMemory(rss int64, profile memoryProfile, jobs []memoryJobShare) m
 	}
 	attributedRSS := float64(rss) * coverage
 	residualPerJob := (float64(rss) - attributedRSS) / float64(len(jobs))
-	assigned := int64(0)
-	for index, job := range jobs {
-		value := residualPerJob
+	// Round cumulative shares so each job receives the difference between adjacent
+	// rounded totals. Use the exact RSS at the final boundary.
+	var cumulative float64
+	var assigned int64
+	for index, job := range jobs[:len(jobs)-1] {
+		share := residualPerJob
 		if knownInUse > 0 {
-			value += attributedRSS * float64(weights[index]) / float64(knownInUse)
+			share += attributedRSS * float64(weights[index]) / float64(knownInUse)
 		}
-		result[job.id] = int64(math.Round(value))
-		assigned += result[job.id]
+		cumulative += share
+		rounded := math.Round(cumulative)
+		// Cap the boundary before converting to int64. Near MaxInt64, float64(rss)
+		// can round up to a value that does not fit in int64.
+		boundary := rss
+		if rounded < float64(rss) {
+			boundary = int64(rounded)
+		}
+		result[job.id] = boundary - assigned
+		assigned = boundary
 	}
-	result[jobs[0].id] += rss - assigned
+	result[jobs[len(jobs)-1].id] = rss - assigned
 	return result
 }
