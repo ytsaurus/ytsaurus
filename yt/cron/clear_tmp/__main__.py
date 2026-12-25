@@ -373,7 +373,6 @@ def collect_objects_to_remove(
         if args.remove_empty and empty:
             reasons.append(RemovalReason.EMPTY_OBJECT)
 
-        # NB: bottleneck (ypath_dirname).
         obj_dir = yt.ypath_dirname(yt.YPath(obj_name, simplify=False))
         dir_node_count = dir_childrens_count.get(obj_dir, 0)
         if dir_node_count > args.max_dir_node_count:
@@ -409,6 +408,9 @@ def main():
     parser.add_argument("--max-node-count-per-owner", type=int, default=None)
     parser.add_argument("--account-usage-ratio-save-per-owner", type=float, default=None)
     parser.add_argument("--account-usage-ratio-save-total", type=float, default=0.5)
+    parser.add_argument("--account-node-usage-ratio-save-total", type=float,
+                        help="Fraction of the account node limit to keep. Defaults to --account-usage-ratio-save-total. "
+                             "An explicit --max-node-count takes precedence.")
     # NB: default node count limit for `map_node` is 50000
     parser.add_argument("--max-dir-node-count", type=int, default=40000)
     parser.add_argument("--remove-batch-size", type=int)
@@ -456,7 +458,8 @@ def main():
         if args.max_disk_space is None:
             args.max_disk_space = int(account_disk_space * args.account_usage_ratio_save_total)
         if args.max_node_count is None:
-            args.max_node_count = int(account_node_count * args.account_usage_ratio_save_total)
+            node_ratio = get_value(args.account_node_usage_ratio_save_total, args.account_usage_ratio_save_total)
+            args.max_node_count = int(account_node_count * node_ratio)
         if args.max_chunk_count is None:
             args.max_chunk_count = int(account_chunk_count * args.account_usage_ratio_save_total)
 
@@ -658,8 +661,7 @@ def main():
     else:
         logger.info("Start removing empty dirs")
 
-    # Directory nodes affect only empty-directory cleanup, not table selection.
-    # Add them once, before any directory removal passes.
+    # Count directories only when deciding which empty directories to remove.
     total_resources.node_count += len(dirs)
     logger.debug(f"Nodes occupied by dirs: {len(dirs):_}")
 
