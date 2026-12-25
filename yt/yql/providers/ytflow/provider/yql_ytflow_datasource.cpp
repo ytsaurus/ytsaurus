@@ -168,6 +168,12 @@ public:
         return ExecTransformer_->CanExec(node);
     }
 
+    bool CanPullResult(const TExprNode& node, TSyncMap& syncList, bool& canRef) override {
+        Y_UNUSED(syncList);
+        canRef = false;
+        return TYtflowOutput::Match(&node);
+    }
+
     IGraphTransformer& GetCallableExecutionTransformer() override {
         return *ExecTransformer_;
     }

@@ -12,6 +12,68 @@
 namespace NYql::NYtflow::NPrivate {
 namespace {
 
+TEST(TCancelablePreparation, WrapsTypedContinuation)
+{
+    auto context = NYT::New<NYT::TCancelableContext>();
+    auto input = NYT::NewPromise<int>();
+    bool called = false;
+    auto future = input.ToFuture().Apply(WrapCancelableAction(context, BIND([&] (int value) {
+        called = true;
+        return NYT::MakeFuture(value + 1);
+    })));
+    context->Cancel(NYT::TError("stopped"));
+    input.Set(42);
+    EXPECT_FALSE(future.GetOrCrash().IsOK());
+    EXPECT_FALSE(called);
+}
+
+TEST(TCancelablePreparation, DoesNotInvokeCanceledAction)
+{
+    auto context = NYT::New<NYT::TCancelableContext>();
+    bool called = false;
+    context->Cancel(NYT::TError("stopped"));
+    EXPECT_ANY_THROW(InvokeCancelableAction(context, BIND([&] {
+        called = true;
+    })));
+    EXPECT_FALSE(called);
+}
+
+TEST(TCancelablePreparation, DrainsAfterFailure)
+{
+    auto context = NYT::New<NYT::TCancelableContext>();
+    auto first = NYT::NewPromise<void>();
+    auto second = NYT::NewPromise<void>();
+    bool canceled = false;
+
+    second.OnCanceled(BIND([&] (const NYT::TError&) { canceled = true; }));
+    auto future = AwaitCompletion({first.ToFuture(), second.ToFuture()}, context);
+
+    first.Set(NYT::TError("request failed"));
+    EXPECT_TRUE(context->IsCanceled());
+    EXPECT_FALSE(future.IsSet());
+
+    future.Cancel(NYT::TError("stop waiting"));
+    EXPECT_FALSE(future.IsSet());
+    EXPECT_FALSE(canceled);
+    second.Set();
+
+    EXPECT_EQ(future.GetOrCrash().GetMessage(), "request failed");
+}
+
+TEST(TCancelablePreparation, WaitsForSuccess)
+{
+    auto context = NYT::New<NYT::TCancelableContext>();
+    EXPECT_TRUE(AwaitCompletion({}, context).GetOrCrash().IsOK());
+
+    auto pending = NYT::NewPromise<void>();
+    auto future = AwaitCompletion({NYT::OKFuture, pending.ToFuture()}, context);
+    EXPECT_FALSE(future.IsSet());
+
+    pending.Set();
+    EXPECT_TRUE(future.GetOrCrash().IsOK());
+    EXPECT_FALSE(context->IsCanceled());
+}
+
 ::testing::AssertionResult DispatchSetting(
     TYtflowConfiguration& config,
     TString name,

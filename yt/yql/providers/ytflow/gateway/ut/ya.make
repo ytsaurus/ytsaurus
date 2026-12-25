@@ -26,6 +26,10 @@ SRCS(
     yql_ytflow_pipeline_runtime_ut.cpp
     yql_ytflow_pipeline_spec_ut.cpp
     yql_ytflow_pipeline_tables_ut.cpp
+    yql_ytflow_prepare_yt_ut.cpp
+    yql_ytflow_result_execution_ut.cpp
+    yql_ytflow_result_gateway_ut.cpp
+    yql_ytflow_result_reader_ut.cpp
     yql_ytflow_utils_ut.cpp
     yql_ytflow_worker_config_ut.cpp
 )

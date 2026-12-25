@@ -14,6 +14,7 @@ PEERDIR(
     yql/essentials/core/file_storage
     yql/essentials/minikql
     yql/essentials/providers/common/gateway
+    yql/essentials/providers/common/codec
     yql/essentials/providers/common/mkql
     yql/essentials/providers/common/proto
     yql/essentials/providers/common/provider
@@ -22,6 +23,7 @@ PEERDIR(
     yql/essentials/utils/log
 
     yt/yql/providers/ytflow/common
+    yt/yql/providers/ytflow/codec
     yt/yql/providers/ytflow/expr_nodes
     yt/yql/providers/ytflow/integration/interface
     yt/yql/providers/ytflow/integration/proto
@@ -49,10 +51,13 @@ SRCS(
     yql_ytflow_pipeline_spec.cpp
     yql_ytflow_prepare_common.cpp
     yql_ytflow_prepare_yt.cpp
+    yql_ytflow_result_execution.cpp
+    yql_ytflow_result_reader.cpp
     yql_ytflow_schema.cpp
     yql_ytflow_yt_clients_cache.cpp
     yql_ytflow_utils.cpp
     yql_ytflow_worker_config.cpp
+    yql_ytflow_worker_runner.cpp
 )
 
 IF (NOT OPENSOURCE)

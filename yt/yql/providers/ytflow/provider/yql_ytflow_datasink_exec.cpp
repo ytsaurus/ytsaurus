@@ -13,11 +13,30 @@
 
 #include <yt/yql/providers/ytflow/expr_nodes/yql_ytflow_expr_nodes.h>
 
+#include <library/cpp/yson/writer.h>
+
+#include <util/stream/str.h>
+
+#include <memory>
+
+
 namespace NYql {
 
 using namespace NNodes;
 
 namespace {
+
+TString SerializeResultPayload(const IYtflowGateway::TResultOutput& payload) {
+    TStringStream data;
+    NYson::TYsonWriter writer(&data, NYson::EYsonFormat::Binary, NYson::EYsonType::Node, true);
+    writer.OnBeginMap();
+    writer.OnKeyedItem("Data");
+    writer.OnRaw(payload.Data);
+    writer.OnKeyedItem("Truncated");
+    writer.OnBooleanScalar(payload.Truncated);
+    writer.OnEndMap();
+    return data.Str();
+}
 
 class TExtendImplementationPipelineConfigurator final : public IPipelineConfigurator {
 public:
@@ -83,7 +102,16 @@ public:
             RequireAllOf({TYtflowOpBase::idx_World, TYtflowOpBase::idx_Sources}),
             HANDLER(OpBase));
 
-        AddHandler({TYtflowPublish::CallableName()}, RequireFirst(), HANDLER(Publish));
+        AddHandler(
+            {TYtflowResultSink::CallableName()},
+            RequireAllOf({TYtflowResultSink::idx_World, TYtflowResultSink::idx_Output}),
+            Pass());
+        AddHandler(
+            {TYtflowPublish::CallableName()},
+            RequireFirst(), HANDLER(Publish));
+        AddHandler(
+            {TYtflowResultRun::CallableName()},
+            RequireFirst(), HANDLER(ResultRun));
 
 #undef HANDLER
     }
@@ -140,7 +168,11 @@ private:
         return SyncStatus(DoPeepHoleOptimization(input, output, ctx));
     }
 
-    TStatusCallbackPair HandlePublish(const TExprNode::TPtr& node, TExprContext& ctx) {
+    TStatusCallbackPair PrepareRun(
+        const TExprNode::TPtr& node,
+        TExprContext& ctx,
+        IYtflowGateway::TRunOptions& options
+    ) {
         auto userFilesDownloadFilter = [](const TString& /*url*/) {
             return true;
         };
@@ -154,25 +186,77 @@ private:
             return statusCallbackPair;
         }
 
-        auto options = IYtflowGateway::TRunOptions()
+        options = IYtflowGateway::TRunOptions()
             .SessionId(State->SessionId)
+            .IsResultRun(State->IsResultRun)
             .PublicId(State->Types->TranslateOperationId(node->UniqueId()))
             .Config(State->Configuration->Snapshot())
             .VersionedConfig(State->Configuration)
             .Types(State->Types)
             .UserDataBlocks(std::move(files));
 
+        return SyncStatus(TStatus::Ok);
+    }
+
+    TStatusCallbackPair HandlePublish(const TExprNode::TPtr& node, TExprContext& ctx) {
+        if (State->IsResultRun) {
+            auto issue = TIssue(ctx.GetPosition(node->Pos()),
+                "Skipping writes to persistent outputs because the query returns YtFlow results");
+            issue.SetCode(TIssuesIds::INFO, TSeverityIds::S_INFO);
+            ctx.IssueManager.RaiseIssue(issue);
+            return ExecPass(node, ctx);
+        }
+
+        IYtflowGateway::TRunOptions options;
+        if (auto status = PrepareRun(node, ctx, options); status.first != TStatus::Ok) {
+            return status;
+        }
         return WrapFuture(
-            State->Gateway->Run(node, options, ctx),
-            [state = State] (
-                const IYtflowGateway::TPublishResult& result,
-                const TExprNode::TPtr& input,
-                TExprContext& ctx) {
+            State->Gateway->Publish(node, options, ctx),
+            [state = State] (const IYtflowGateway::TPublishResult& result, const TExprNode::TPtr& input, TExprContext& ctx) {
                 if (result.Task) {
                     state->PipelineTasks.push_back(*result.Task);
                 }
-
                 return ctx.NewWorld(input->Pos());
+            });
+    }
+
+    TStatusCallbackPair HandleResultRun(const TExprNode::TPtr& node, TExprContext& ctx) {
+        IYtflowGateway::TRunOptions options;
+        if (auto status = PrepareRun(node, ctx, options); status.first != TStatus::Ok) {
+            return status;
+        }
+
+        auto resultSinks = TYtflowResultRun(node).ResultSinks();
+        return WrapFutureCallback(
+            State->Gateway->ResultRun(node, options, ctx),
+            [resultSinks](
+                IYtflowGateway::TResultRunOperationResult result, const TExprNode::TPtr& input,
+                TExprNode::TPtr& output, TExprContext& ctx
+            ) {
+                output = input;
+
+                // Publish all payloads together on the run, without modifying its inputs.
+                YQL_ENSURE(result.Outputs.size() == resultSinks.Ref().ChildrenSize(), "Unexpected result output count");
+                TVector<TExprNode::TPtr> payloads;
+                for (const auto& right : resultSinks) {
+                    const auto resultSink = right.Cast<TCoRight>()
+                        .Input().Cast<TYtflowResultSink>();
+
+                    const auto name = resultSink.OutputName().Value();
+                    YQL_ENSURE(result.Outputs.contains(name), "Missing result output: " << name);
+
+                    const auto& payload = result.Outputs.at(name);
+                    payloads.push_back(ctx.NewList(resultSink.Pos(), {
+                        ctx.NewAtom(resultSink.Pos(), name),
+                        ctx.NewAtom(resultSink.Pos(), SerializeResultPayload(payload))
+                    }));
+                }
+
+                input->SetState(TExprNode::EState::ExecutionComplete);
+                input->SetResult(ctx.NewList(input->Pos(), std::move(payloads)));
+
+                return IGraphTransformer::TStatus(IGraphTransformer::TStatus::Ok);
             });
     }
 

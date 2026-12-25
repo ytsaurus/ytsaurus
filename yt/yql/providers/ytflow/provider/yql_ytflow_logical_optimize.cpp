@@ -338,6 +338,8 @@ private:
                 .Build()
             .Output<TYtflowOutput>()
                 .Operation(std::move(transformMap))
+                .Settings()
+                    .Build()
                 .OutputIndex()
                     .Value(0)
                     .Build()
@@ -400,6 +402,8 @@ private:
 
         return Build<TYtflowOutput>(ctx, node.Pos())
             .Operation(std::move(extractMembersMap))
+            .Settings()
+                .Build()
             .OutputIndex()
                 .Value(0)
                 .Build()
@@ -420,6 +424,8 @@ private:
         return Build<TYtflowOutput>(ctx, node.Pos())
             .Operation(maybeInput.Cast())
             .OutputIndex(nth.Index())
+            .Settings()
+                .Build()
             .Done();
     }
 

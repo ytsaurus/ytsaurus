@@ -14,6 +14,7 @@
 #include <yt/yt/core/ytree/node.h>
 
 #include <utility>
+#include <vector>
 
 
 namespace NYql::NYtflow::NPrivate {
@@ -30,6 +31,33 @@ std::pair<TString, TString> GetLogbrokerRuntimePaths(
         physicalDatabase = "/Root" + physicalDatabase;
     }
     return AdjustDatabaseAndTopicPaths(physicalDatabase, topicPath, {physicalDatabase});
+}
+
+void ThrowIfCanceled(const NYT::TCancelableContextPtr& context)
+{
+    if (context->IsCanceled()) {
+        THROW_ERROR_EXCEPTION(NYT::EErrorCode::Canceled, "Preparation canceled")
+            .With(context->GetCancelationError());
+    }
+}
+
+NYT::TFuture<void> AwaitCompletion(
+    TVector<NYT::TFuture<void>> futures,
+    NYT::TCancelableContextPtr context)
+{
+    auto succeeded = NYT::AllSucceeded(futures, {.CancelInputOnShortcut = false});
+    return succeeded.Apply(BIND([
+        futures = std::move(futures),
+        context = std::move(context)
+    ] (const NYT::TError& error) mutable -> NYT::TFuture<void> {
+        if (error.IsOK()) {
+            return NYT::OKFuture;
+        }
+        context->Cancel(error);
+        return NYT::AllSet(std::move(futures)).Apply(BIND([error] (const std::vector<NYT::TError>&) {
+            return NYT::MakeFuture<void>(error);
+        }));
+    })).ToUncancelable();
 }
 
 void VisitExprCurrentEpoch(
@@ -205,10 +233,14 @@ TString MakeOperationTitle(const TYqlOperationOptions& operationOptions)
 NYT::TNode MakeOperationDescription(
     const TYqlOperationOptions& operationOptions,
     const TYtflowSettings& config,
-    const TConfigClusters& configClusters)
+    const TConfigClusters& configClusters,
+    TMaybe<TString> pipelinePath,
+    bool isResultRun)
 {
     auto clusterRealName = ResolvePipelineClusterName(config, configClusters);
-    auto absolutePipelinePath = GetCanonicalPipelinePath(config);
+    auto absolutePipelinePath = pipelinePath
+        ? CanonizeYtPath(*pipelinePath, config)
+        : GetCanonicalPipelinePath(config);
 
     NYT::TNode description = NYT::TNode::CreateMap();
 
@@ -263,6 +295,10 @@ NYT::TNode MakeOperationDescription(
                 description[TString("yql_") + keyBuf] = value;
             }
         }
+    }
+
+    if (isResultRun) {
+        description["yql_is_result_run"] = true;
     }
 
     return description;

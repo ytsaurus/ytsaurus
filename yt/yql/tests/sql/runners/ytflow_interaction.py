@@ -71,6 +71,26 @@ Ytflow {
     }
 
     DefaultSettings {
+        Name: "_ResultRowsLimit"
+        Value: "1000"
+    }
+
+    DefaultSettings {
+        Name: "_ResultReadMaxRowCount"
+        Value: "1024"
+    }
+
+    DefaultSettings {
+        Name: "_ResultReadMaxDataWeight"
+        Value: "4M"
+    }
+
+    DefaultSettings {
+        Name: "_ResultReadPollInterval"
+        Value: "100ms"
+    }
+
+    DefaultSettings {
         Name: "_MasterLockTimeout"
         Value: "2m"
     }

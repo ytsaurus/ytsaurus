@@ -1,4 +1,5 @@
 #include "yql_ytflow_prepare_yt.h"
+#include "yql_ytflow_pipeline_ownership.h"
 #include "yql_ytflow_prepare.h"
 #include "yql_ytflow_prepare_common.h"
 #include "yql_ytflow_schema.h"
@@ -19,12 +20,16 @@
 #include <yt/yql/providers/ytflow/provider/yql_ytflow_utils.h>
 #include <yt/yt/flow/library/cpp/pipeline_tables/public.h>
 #include <yt/yt/client/api/client.h>
+#include <yt/yt/client/cypress_client/public.h>
 #include <yt/yt/client/tablet_client/public.h>
 #include <yt/yt/core/actions/bind.h>
 #include <yt/yt/core/actions/future.h>
+#include <yt/yt/core/concurrency/delayed_executor.h>
+#include <yt/yt/core/misc/backoff_strategy.h>
 #include <yt/yt/core/ytree/fluent.h>
 
 #include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
 #include <util/string/join.h>
 #include <util/system/guard.h>
 #include <util/system/spinlock.h>
@@ -41,8 +46,15 @@ using namespace NNodes;
 
 class TYtMixin
     : public virtual TConfigMixin
+    , public virtual TPrepareAction
 {
 public:
+    using TPrepareAction::Init;
+
+    explicit TYtMixin(IYtClientsCachePtr clientsCache)
+        : ClientsCache(std::move(clientsCache))
+    { }
+
     struct TField
     {
         TString Name;
@@ -66,12 +78,7 @@ public:
 
         RpcTimeout = *rpcTimeout;
 
-        ClientsCache = CreateYtClientsCache(ConfigClusters);
-    }
-
-    uint64_t GetYtConsumerVital() const
-    {
-        return GetConfig()->GetYtConsumerVital();
+        YQL_ENSURE(ClientsCache);
     }
 
     uint64_t GetYtPartitionCount() const
@@ -115,8 +122,13 @@ public:
 
         options.Timeout = RpcTimeout;
 
-        return client->GetNode(path, options)
-            .Apply(BIND([=](const NYT::NYson::TYsonString& value) {
+        return WrapRequest(BIND([&] {
+            return client->GetNode(path, options);
+        }))()
+            .Apply(WrapRequest(BIND([
+                =,
+                rpcTimeout = RpcTimeout
+            ](const NYT::NYson::TYsonString& value) {
                 YQL_LOG_CTX_ROOT_SESSION_SCOPE(logCtx);
 
                 auto node = NYT::NYTree::ConvertTo<NYT::NYTree::INodePtr>(value);
@@ -146,7 +158,7 @@ public:
                     << "Updating attributes of yt node " << path << " ...";
 
                 NYT::NApi::TMultisetAttributesNodeOptions multisetAttributesNodeOptions;
-                multisetAttributesNodeOptions.Timeout = RpcTimeout;
+                multisetAttributesNodeOptions.Timeout = rpcTimeout;
 
                 return client->MultisetAttributesNode(
                     NYT::Format("%v/@", path),
@@ -157,9 +169,8 @@ public:
 
                         YQL_CLOG(INFO, ProviderYtflow)
                             << "Updated attributes of yt node " << path;
-
                     }).AsyncVia(invoker));
-            }).AsyncVia(invoker));
+            })).AsyncVia(invoker));
     }
 
     NYT::TFuture<void> EnsureYtTableMounted(
@@ -174,8 +185,10 @@ public:
         options.Attributes = NYT::NYTree::TAttributeFilter({"tablet_state"});
         options.Timeout = RpcTimeout;
 
-        return client->GetNode(path, std::move(options))
-            .Apply(BIND([
+        return WrapRequest(BIND([&] {
+            return client->GetNode(path, std::move(options));
+        }))()
+            .Apply(WrapRequest(BIND([
                 =,
                 this,
                 this_ = NYT::MakeStrong(this)
@@ -209,7 +222,7 @@ public:
                         YQL_CLOG(INFO, ProviderYtflow)
                             << "Mounted table " << path;
                     }).AsyncVia(invoker));
-            }).AsyncVia(invoker));
+            })).AsyncVia(invoker));
     }
 
     NYT::TFuture<void> CreateYtNode(
@@ -251,8 +264,10 @@ public:
         NYT::NApi::TNodeExistsOptions nodeExistsOptions;
         nodeExistsOptions.Timeout = RpcTimeout;
 
-        return client->NodeExists(path, std::move(nodeExistsOptions))
-            .Apply(BIND([
+        return WrapRequest(BIND([&] {
+            return client->NodeExists(path, std::move(nodeExistsOptions));
+        }))()
+            .Apply(WrapRequest(BIND([
                 =,
                 this,
                 this_ = NYT::MakeStrong(this)
@@ -269,7 +284,7 @@ public:
                         client,
                         logCtx,
                         invoker)
-                        .Apply(BIND([
+                        .Apply(WrapRequest(BIND([
                             =,
                             this,
                             this_ = NYT::MakeStrong(this)
@@ -288,7 +303,7 @@ public:
                             }
 
                             return NYT::OKFuture;
-                        }));
+                        })));
                 }
 
                 auto combinedAttributes = NYT::NYTree::CreateEphemeralAttributes();
@@ -302,7 +317,7 @@ public:
                 createNodeOptions.Timeout = RpcTimeout;
 
                 return client->CreateNode(path, type, std::move(createNodeOptions))
-                    .Apply(BIND([
+                    .Apply(WrapRequest(BIND([
                         =,
                         this,
                         this_ = NYT::MakeStrong(this)
@@ -315,14 +330,14 @@ public:
                         }
 
                         return NYT::OKFuture;
-                    }).AsyncVia(invoker))
+                    })).AsyncVia(invoker))
                     .Apply(BIND([=] {
                         YQL_LOG_CTX_ROOT_SESSION_SCOPE(logCtx);
 
                         YQL_CLOG(INFO, ProviderYtflow)
                             << "Created yt node " << path;
                     }).AsyncVia(invoker));
-            }).AsyncVia(invoker));
+            })).AsyncVia(invoker));
     }
 
     static NYT::NYTree::IAttributeDictionaryPtr BuildTableAttributes(
@@ -382,64 +397,67 @@ protected:
         return ClientsCache->GetClient(cluster, token);
     }
 
+    NYT::NYPath::TRichYPath GetYtQueueRichPath(const NProto::TYtQueueSourceMessage& settings) const
+    {
+        auto path = NYT::NYPath::TRichYPath(::NYql::NYtflow::NPrivate::CanonizeYtPath(
+            settings.GetPath(), *GetConfig()));
+        path.SetCluster(ConfigClusters->GetRealName(settings.GetCluster()));
+        return path;
+    }
+
 protected:
     TConfigClusters::TPtr ConfigClusters;
     TDuration RpcTimeout;
 
 private:
-    IYtClientsCachePtr ClientsCache;
+    const IYtClientsCachePtr ClientsCache;
 };
 
-class TOutputTablesAction
-    : public IAction
-    , public TYtMixin
+class TCancelableYtMixin
+    : public TYtMixin
+    , public TResultRunConfigMixin
+    , public TCancelableAction
 {
 public:
-    TOutputTablesAction()
-    { }
+    using TYtMixin::TYtMixin;
+    using IAction::Init;
+
+    void Init(TContext& prepareCtx)
+    {
+        InitCancelationContext(prepareCtx.CancelationContext);
+        TYtMixin::Init(prepareCtx);
+    }
+};
+
+template <class TMixin>
+class TOutputTablesActionBase
+    : public TMixin
+{
+public:
+    using TMixin::AwaitRequests;
+    using TMixin::ConfigClusters;
+    using TMixin::CreateYtNode;
+    using TMixin::EnsureYtTableMounted;
+    using TMixin::GetAuth;
+    using TMixin::GetClient;
+    using TMixin::GetConfig;
+    using TMixin::GetSessionId;
+    using TMixin::TMixin;
 
     struct TOutputTable
     {
         TString Cluster;
         TString Path;
-        bool DoesExist;
-        bool Truncate;
+        // Set only when the table needs to be created or recreated.
+        TMaybe<ui64> TabletCount;
         TVector<TString> KeyColumns;
         NYT::NTableClient::TTableSchemaPtr Schema;
     };
 
     void Init(TExprNode::TPtr node, TContext& prepareCtx) override
     {
-        TYtMixin::Init(prepareCtx);
-
-        VisitPersistentSinkSettings(node, prepareCtx, [this, &prepareCtx](const ::google::protobuf::Any& sinkSettings) {
-            if (sinkSettings.Is<NProto::TYtQueueSinkMessage>()) {
-                NProto::TYtQueueSinkMessage settings;
-                sinkSettings.UnpackTo(&settings);
-
-                OutputTables.push_back({
-                    .Cluster = settings.GetCluster(),
-                    .Path = settings.GetPath(),
-                    .DoesExist = settings.GetDoesExist(),
-                    .Truncate = settings.GetTruncate(),
-                    .Schema = BuildTableSchema(::NYql::NCommon::ParseTypeFromYson(
-                        TStringBuf(settings.GetRowType()), prepareCtx.ExprContext)),
-                });
-            } else if (sinkSettings.Is<NProto::TYtSortedTableSinkMessage>()) {
-                NProto::TYtSortedTableSinkMessage settings;
-                sinkSettings.UnpackTo(&settings);
-
-                OutputTables.push_back({
-                    .Cluster = settings.GetCluster(),
-                    .Path = settings.GetPath(),
-                    .DoesExist = settings.GetDoesExist(),
-                    .Truncate = settings.GetTruncate(),
-                    .KeyColumns = {settings.GetKeyColumns().begin(), settings.GetKeyColumns().end()},
-                    .Schema = BuildTableSchema(::NYql::NCommon::ParseTypeFromYson(
-                        TStringBuf(settings.GetRowType()), prepareCtx.ExprContext)),
-                });
-            }
-        });
+        TMixin::Init(prepareCtx);
+        OutputTables = GetOutputTables(node, prepareCtx);
     }
 
     NYT::TFuture<void> Run(NYT::IInvokerPtr invoker) override
@@ -453,7 +471,7 @@ public:
 
         for (ssize_t index = 0; index < std::ssize(OutputTables); ++index) {
             auto future = BIND(
-                &TOutputTablesAction::PrepareYtOutputTable,
+                &TOutputTablesActionBase::PrepareYtOutputTable,
                 NYT::MakeStrong(this),
                 index,
                 invoker
@@ -464,7 +482,7 @@ public:
             futures.push_back(std::move(future));
         }
 
-        return NYT::AllSucceeded(std::move(futures))
+        return AwaitRequests(std::move(futures))
             .Apply(BIND([
                 this,
                 this_ = NYT::MakeStrong(this)
@@ -476,7 +494,14 @@ public:
             }).AsyncVia(invoker));
     }
 
+protected:
+    virtual TVector<TOutputTable> GetOutputTables(
+        const TExprNode::TPtr& node,
+        TContext& prepareCtx) const = 0;
+
 private:
+    TVector<TOutputTable> OutputTables;
+
     NYT::TFuture<void> PrepareYtOutputTable(ssize_t sinkIndex, NYT::IInvokerPtr invoker)
     {
         YQL_LOG_CTX_ROOT_SESSION_SCOPE(GetSessionId());
@@ -490,7 +515,7 @@ private:
             << "Preparing output yt " << tableKind << " table " << settings.Path
             << " ...";
 
-        if (settings.DoesExist && !settings.Truncate) {
+        if (!settings.TabletCount) {
             YQL_CLOG(INFO, ProviderYtflow)
                 << "Skipped prepare of output yt " << tableKind << " table " << settings.Path;
 
@@ -515,7 +540,7 @@ private:
         auto attributes = NYT::NYTree::CreateEphemeralAttributes();
         attributes->Set("dynamic", true);
         attributes->Set("schema", schema);
-        attributes->Set("tablet_count", GetYtPartitionCount());
+        attributes->Set("tablet_count", *settings.TabletCount);
 
         if (auto ttl = GetConfig()->YtTtl.Get()) {
             attributes->Set("max_data_versions", 1);
@@ -536,7 +561,8 @@ private:
             *GetConfig(),
             /*force*/ true,
             NYql::NLog::CurrentLogContextPath(),
-            invoker)
+            invoker
+        )
             .Apply(BIND([
                 this,
                 this_ = NYT::MakeStrong(this),
@@ -550,9 +576,95 @@ private:
                     << "Prepared output yt " << tableKind << " table " << settings.Path;
             }).AsyncVia(invoker));
     }
+};
+
+class TOutputTablesAction
+    : public TOutputTablesActionBase<TYtMixin>
+{
+public:
+    using TOutputTablesActionBase<TYtMixin>::TOutputTablesActionBase;
+
+protected:
+    TVector<TOutputTable> GetOutputTables(
+        const TExprNode::TPtr& node,
+        TContext& prepareCtx) const override
+    {
+        YQL_ENSURE(!IsResultRun());
+
+        TVector<TOutputTable> outputTables;
+
+        VisitPersistentSinkSettings(node, prepareCtx, [&](const ::google::protobuf::Any& sinkSettings) {
+            if (sinkSettings.Is<NProto::TYtQueueSinkMessage>()) {
+                NProto::TYtQueueSinkMessage settings;
+                sinkSettings.UnpackTo(&settings);
+
+                outputTables.push_back({
+                    .Cluster = settings.GetCluster(),
+                    .Path = settings.GetPath(),
+                    .TabletCount = GetOutputTabletCount(settings.GetDoesExist(), settings.GetTruncate()),
+                    .Schema = BuildTableSchema(::NYql::NCommon::ParseTypeFromYson(
+                        TStringBuf(settings.GetRowType()),
+                        prepareCtx.ExprContext)),
+                });
+            } else if (sinkSettings.Is<NProto::TYtSortedTableSinkMessage>()) {
+                NProto::TYtSortedTableSinkMessage settings;
+                sinkSettings.UnpackTo(&settings);
+
+                outputTables.push_back({
+                    .Cluster = settings.GetCluster(),
+                    .Path = settings.GetPath(),
+                    .TabletCount = GetOutputTabletCount(settings.GetDoesExist(), settings.GetTruncate()),
+                    .KeyColumns = {settings.GetKeyColumns().begin(), settings.GetKeyColumns().end()},
+                    .Schema = BuildTableSchema(::NYql::NCommon::ParseTypeFromYson(
+                        TStringBuf(settings.GetRowType()),
+                        prepareCtx.ExprContext)),
+                });
+            }
+        });
+
+        return outputTables;
+    }
 
 private:
-    TVector<TOutputTable> OutputTables;
+    TMaybe<ui64> GetOutputTabletCount(bool doesExist, bool truncate) const
+    {
+        if (doesExist && !truncate) {
+            return Nothing();
+        }
+
+        return GetYtPartitionCount();
+    }
+};
+
+class TResultOutputTablesAction
+    : public TOutputTablesActionBase<TCancelableYtMixin>
+{
+public:
+    using TOutputTablesActionBase<TCancelableYtMixin>::TOutputTablesActionBase;
+
+protected:
+    TVector<TOutputTable> GetOutputTables(
+        const TExprNode::TPtr& node,
+        TContext& prepareCtx) const override
+    {
+        TVector<TOutputTable> outputTables;
+
+        ::NYql::NYtflow::NPrivate::VisitExprCurrentEpoch(node, [&](const TExprNode::TPtr& child) {
+            if (auto sink = TMaybeNode<TYtflowResultSink>(child)) {
+                const auto* rowType = sink.Cast().Output().Ref().GetTypeAnn()->Cast<TListExprType>()->GetItemType();
+                outputTables.push_back({
+                    .Cluster = GetCluster(),
+                    .Path = GetResultOutputPath(prepareCtx.RunOptions, sink.Cast().OutputName().Value()),
+                    .TabletCount = 1,
+                    .Schema = BuildTableSchema(rowType),
+                });
+            }
+
+            return true;
+        });
+
+        return outputTables;
+    }
 };
 
 TVector<std::pair<TString, NYT::NFlow::TPipelineNodeDefinition>> BuildYqlPipelineNodeDefinitions()
@@ -594,20 +706,33 @@ TVector<std::pair<TString, NYT::NYTree::IAttributeDictionaryPtr>> BuildYqlPipeli
     return result;
 }
 
-class TPipelineNodeAction
-    : public IAction
-    , public TYtMixin
+template <class TMixin>
+class TPipelineNodeActionBase
+    : public TMixin
 {
 public:
-    TPipelineNodeAction()
-    { }
+    using TMixin::AwaitRequests;
+    using TMixin::CreateYtNode;
+    using TMixin::GetCluster;
+    using TMixin::GetConfig;
+    using TMixin::GetSessionId;
+    using TMixin::TMixin;
 
     void Init(TExprNode::TPtr /*node*/, TContext& prepareCtx) override
     {
-        TYtMixin::Init(prepareCtx);
+        TMixin::Init(prepareCtx);
     }
 
     NYT::TFuture<void> Run(NYT::IInvokerPtr invoker) override
+    {
+        return PreparePipeline(GetPipelinePath(), invoker);
+    }
+
+protected:
+    virtual TString GetPipelinePath() const = 0;
+
+private:
+    NYT::TFuture<void> PreparePipeline(const TString& path, NYT::IInvokerPtr invoker)
     {
         YQL_LOG_CTX_ROOT_SESSION_SCOPE(GetSessionId());
 
@@ -620,10 +745,13 @@ public:
             =,
             this,
             this_ = NYT::MakeStrong(this),
-            path = GetPipelinePath(),
             cluster = GetCluster(),
             config = GetConfig()
         ]() mutable {
+            auto attributes = NYT::NYTree::CreateEphemeralAttributes();
+            if (this->IsResultRun()) {
+                attributes = ::NYql::NYtflow::NPrivate::MakeYqlPipelineRootAttributes();
+            }
             auto extraAttributes = NYT::NYTree::CreateEphemeralAttributes();
 
             if (auto monitoringProject = config->_MonitoringProject.Get()) {
@@ -637,7 +765,7 @@ public:
             return CreateYtNode(
                 NYT::NObjectClient::EObjectType::MapNode,
                 std::move(path),
-                NYT::NYTree::CreateEphemeralAttributes(),
+                std::move(attributes),
                 std::move(extraAttributes),
                 std::move(cluster),
                 *config,
@@ -653,7 +781,6 @@ public:
                 =,
                 this,
                 this_ = NYT::MakeStrong(this),
-                path = GetPipelinePath(),
                 cluster = GetCluster(),
                 config = GetConfig()
             ] {
@@ -685,7 +812,6 @@ public:
                 =,
                 this,
                 this_ = NYT::MakeStrong(this),
-                path = GetPipelinePath(),
                 cluster = GetCluster(),
                 config = GetConfig()
             ] {
@@ -721,7 +847,7 @@ public:
                     futures.push_back(std::move(future));
                 }
 
-                return NYT::AllSucceeded(std::move(futures));
+                return AwaitRequests(std::move(futures));
             }).AsyncVia(invoker))
             .Apply(BIND([logCtx] {
                 YQL_LOG_CTX_ROOT_SESSION_SCOPE(logCtx);
@@ -738,25 +864,150 @@ public:
     }
 };
 
-class TYtConsumersAction
-    : public IAction
-    , public TYtMixin
+class TPipelineNodeAction
+    : public TPipelineNodeActionBase<TYtMixin>
 {
 public:
-    TYtConsumersAction()
-    { }
+    using TPipelineNodeActionBase<TYtMixin>::TPipelineNodeActionBase;
+
+protected:
+    TString GetPipelinePath() const override
+    {
+        YQL_ENSURE(!IsResultRun());
+
+        return TConfigMixin::GetPipelinePath();
+    }
+};
+
+class TResultPipelineNodeAction
+    : public TPipelineNodeActionBase<TCancelableYtMixin>
+{
+public:
+    using TPipelineNodeActionBase<TCancelableYtMixin>::TPipelineNodeActionBase;
 
     void Init(TExprNode::TPtr node, TContext& prepareCtx) override
     {
-        TYtMixin::Init(prepareCtx);
+        TPipelineNodeActionBase<TCancelableYtMixin>::Init(std::move(node), prepareCtx);
+        YQL_ENSURE(prepareCtx.RunOptions.IsResultRun());
 
-        VisitPersistentSourceSettings(node, prepareCtx, [this](const ::google::protobuf::Any& sourceSettings) {
+        CleanupBackoffOptions_ = GetResultCleanupBackoffOptions(*GetConfig());
+        CleanupPath_ = ::NYql::NYtflow::NPrivate::CanonizeYtPath(
+            GetPipelinePath(), *GetConfig());
+
+        const auto cluster = GetCluster();
+        CleanupClient_ = GetClient(ConfigClusters->GetRealName(cluster), GetAuth(cluster));
+    }
+
+    NYT::TFuture<void> Cleanup(NYT::IInvokerPtr invoker)
+    {
+        YQL_ENSURE(CleanupClient_);
+        return BIND(
+            &TResultPipelineNodeAction::RemovePipeline,
+            NYT::MakeStrong(this),
+            invoker,
+            NYT::TBackoffStrategy(CleanupBackoffOptions_)
+        )
+            .AsyncVia(invoker)
+            .Run()
+            .ToUncancelable();
+    }
+
+protected:
+    TString GetPipelinePath() const override
+    {
+        return GetTemporaryPipelinePath();
+    }
+
+private:
+    NYT::TFuture<void> RemovePipeline(
+        NYT::IInvokerPtr invoker,
+        NYT::TBackoffStrategy backoff)
+    {
+        YQL_LOG_CTX_ROOT_SESSION_SCOPE(GetSessionId());
+
+        NYT::NApi::TRemoveNodeOptions options;
+        options.Recursive = true;
+        options.Force = true;
+        options.Timeout = RpcTimeout;
+
+        return CleanupClient_->RemoveNode(CleanupPath_, options)
+            .Apply(BIND([
+                this,
+                this_ = NYT::MakeStrong(this),
+                invoker,
+                backoff = std::move(backoff)
+            ](const NYT::TError& error) mutable {
+                YQL_LOG_CTX_ROOT_SESSION_SCOPE(GetSessionId());
+
+                if (error.IsOK()) {
+                    YQL_CLOG(INFO, ProviderYtflow)
+                        << "Cleaned up result pipeline " << CleanupPath_;
+
+                    return NYT::OKFuture;
+                }
+
+                if (!error.FindMatching(NYT::NCypressClient::EErrorCode::ConcurrentTransactionLockConflict)
+                    && !error.FindMatching(NYT::NCypressClient::EErrorCode::PendingLockConflict)
+                ) {
+                    return NYT::MakeFuture<void>(NYT::TError("Failed to clean up result pipeline %v", CleanupPath_)
+                        .With(error));
+                }
+
+                if (!backoff.Next()) {
+                    return NYT::MakeFuture<void>(NYT::TError("Retry limit exceeded cleaning up result pipeline %v", CleanupPath_)
+                        .With(error));
+                }
+
+                YQL_CLOG(DEBUG, ProviderYtflow)
+                    << "Result pipeline is locked, retrying cleanup: " << CleanupPath_;
+
+                return NYT::NConcurrency::TDelayedExecutor::MakeDelayed(backoff.GetBackoff())
+                    .Apply(BIND(
+                        &TResultPipelineNodeAction::RemovePipeline,
+                        this_,
+                        invoker,
+                        std::move(backoff)
+                    ).AsyncVia(invoker));
+            }).AsyncVia(invoker));
+    }
+
+private:
+    NYT::TExponentialBackoffOptions CleanupBackoffOptions_;
+    NYT::NApi::IClientPtr CleanupClient_;
+    TString CleanupPath_;
+};
+
+template <class TMixin>
+class TYtConsumersActionBase
+    : public TMixin
+{
+public:
+    using TMixin::AwaitRequests;
+    using TMixin::BuildTableAttributes;
+    using TMixin::ConfigClusters;
+    using TMixin::CreateYtNode;
+    using TMixin::GetAuth;
+    using TMixin::GetClient;
+    using TMixin::GetCluster;
+    using TMixin::GetConfig;
+    using TMixin::GetSessionId;
+    using TMixin::GetYtQueueRichPath;
+    using TMixin::RpcTimeout;
+    using TMixin::TMixin;
+    using TMixin::WrapRequest;
+    using TField = typename TMixin::TField;
+
+    void Init(TExprNode::TPtr node, TContext& prepareCtx) override
+    {
+        TMixin::Init(prepareCtx);
+
+        using TQueueIdentity = std::pair<TString, TString>;
+        THashSet<std::pair<TQueueIdentity, TQueueIdentity>> registrations;
+        VisitPersistentSourceSettings(node, prepareCtx, [this, &registrations](const ::google::protobuf::Any& sourceSettings) {
             if (sourceSettings.Is<NProto::TYtQueueSourceMessage>()) {
-                auto& settings = YtQueueSourceSettings.emplace_back();
+                NProto::TYtQueueSourceMessage settings;
                 sourceSettings.UnpackTo(&settings);
-
-                auto consumerPath = ::NYql::NYtflow::NPrivate::MakeYtConsumerRichPath(
-                    *GetConfig(), *ConfigClusters, settings.GetConsumerPath());
+                auto consumerPath = GetYtConsumerRichPath(settings);
 
                 bool isConsumerOnPipelineCluster =
                     ConfigClusters->GetRealName(GetCluster()) == *consumerPath.GetCluster();
@@ -770,6 +1021,17 @@ public:
                         TString(*consumerPath.GetCluster()),
                         TString(consumerPath.GetPath())),
                     std::move(clusterAlias));
+
+                // Deduplicate registrations, while allowing different consumers for the same queue.
+                auto queueIdentity = TQueueIdentity(
+                    ConfigClusters->GetRealName(settings.GetCluster()),
+                    ::NYql::NYtflow::NPrivate::CanonizeYtPath(settings.GetPath(), *GetConfig()));
+                auto consumerIdentity = TQueueIdentity(
+                    TString(*consumerPath.GetCluster()),
+                    TString(consumerPath.GetPath()));
+                if (registrations.emplace(std::move(queueIdentity), std::move(consumerIdentity)).second) {
+                    YtQueueSourceSettings.push_back(std::move(settings));
+                }
             }
         });
     }
@@ -789,7 +1051,7 @@ public:
                 PrepareYtConsumer(clusterAlias, consumerPath.second, invoker));
         }
 
-        return NYT::AllSucceeded(std::move(futures)).Apply(BIND([
+        return AwaitRequests(std::move(futures)).Apply(BIND([
             =,
             this,
             this_ = NYT::MakeStrong(this)
@@ -797,10 +1059,19 @@ public:
             TVector<NYT::TFuture<void>> futures;
 
             for (ssize_t index = 0; index < std::ssize(YtQueueSourceSettings); ++index) {
-                futures.push_back(RegisterYtConsumer(index, invoker));
+                auto future = BIND(
+                    &TYtConsumersActionBase::RegisterYtConsumer,
+                    NYT::MakeStrong(this),
+                    index,
+                    invoker
+                )
+                    .AsyncVia(invoker)
+                    .Run();
+
+                futures.push_back(std::move(future));
             }
 
-            return NYT::AllSucceeded(std::move(futures));
+            return AwaitRequests(std::move(futures));
         }).AsyncVia(invoker))
         .Apply(BIND([=] {
             YQL_LOG_CTX_ROOT_SESSION_SCOPE(logCtx);
@@ -809,6 +1080,10 @@ public:
                 << "Prepared yt consumers";
         }).AsyncVia(invoker));
     }
+
+protected:
+    virtual NYT::NYPath::TRichYPath GetYtConsumerRichPath(const NProto::TYtQueueSourceMessage& settings) const = 0;
+    virtual bool GetYtConsumerVital() const = 0;
 
 private:
     NYT::TFuture<void> PrepareYtConsumer(TString cluster, TString path, NYT::IInvokerPtr invoker)
@@ -879,17 +1154,8 @@ private:
 
         const auto& settings = YtQueueSourceSettings[sourceIndex];
 
-        auto cluster = settings.GetCluster();
-        auto clusterRealName = ConfigClusters->GetRealName(cluster);
-
-        auto sourcePath = ::NYql::NYtflow::NPrivate::CanonizeYtPath(
-            settings.GetPath(), *GetConfig());
-
-        auto richSourcePath = NYT::NYPath::TRichYPath(std::move(sourcePath));
-        richSourcePath.SetCluster(clusterRealName);
-
-        auto richConsumerPath = ::NYql::NYtflow::NPrivate::MakeYtConsumerRichPath(
-            *GetConfig(), *ConfigClusters, settings.GetConsumerPath());
+        auto richSourcePath = GetYtQueueRichPath(settings);
+        auto richConsumerPath = GetYtConsumerRichPath(settings);
 
         YQL_CLOG(INFO, ProviderYtflow)
             << "Registering yt consumer " << richConsumerPath.GetPath()
@@ -897,17 +1163,19 @@ private:
             << " ...";
 
         auto client = GetClient(
-            clusterRealName,
-            GetAuth(cluster));
+            TString(*richSourcePath.GetCluster()),
+            GetAuth(settings.GetCluster()));
 
         NYT::NApi::TListQueueConsumerRegistrationsOptions listQueueConsumerRegistrationsOptions;
         listQueueConsumerRegistrationsOptions.Timeout = RpcTimeout;
 
-        return client->ListQueueConsumerRegistrations(
-            richSourcePath,
-            richConsumerPath,
-            std::move(listQueueConsumerRegistrationsOptions))
-            .Apply(BIND([
+        return WrapRequest(BIND([&] {
+            return client->ListQueueConsumerRegistrations(
+                richSourcePath,
+                richConsumerPath,
+                std::move(listQueueConsumerRegistrationsOptions));
+        }))()
+            .Apply(WrapRequest(BIND([
                 this,
                 this_ = NYT::MakeStrong(this),
                 richSourcePath = std::move(richSourcePath),
@@ -944,25 +1212,139 @@ private:
                             << "Registered yt consumer " << richConsumerPath.GetPath()
                             << " to queue " << richSourcePath.GetPath();
                     }).AsyncVia(invoker));
-            }).AsyncVia(invoker));
+            })).AsyncVia(invoker));
     }
 
-private:
+protected:
     TVector<NProto::TYtQueueSourceMessage> YtQueueSourceSettings;
     THashMap<std::pair<TString, TString>, TString> ConsumerPaths;
 };
 
-class TYtProducersAction
-    : public IAction
-    , public TYtMixin
+class TYtConsumersAction
+    : public TYtConsumersActionBase<TYtMixin>
 {
 public:
-    TYtProducersAction()
-    { }
+    using TYtConsumersActionBase<TYtMixin>::TYtConsumersActionBase;
+
+protected:
+    NYT::NYPath::TRichYPath GetYtConsumerRichPath(const NProto::TYtQueueSourceMessage& settings) const override
+    {
+        YQL_ENSURE(!IsResultRun());
+
+        return ::NYql::NYtflow::NPrivate::MakeYtConsumerRichPath(
+            *GetConfig(), *ConfigClusters, settings.GetConsumerPath());
+    }
+
+    bool GetYtConsumerVital() const override
+    {
+        return GetConfig()->GetYtConsumerVital();
+    }
+};
+
+class TResultYtConsumersAction
+    : public TYtConsumersActionBase<TCancelableYtMixin>
+{
+public:
+    using TYtConsumersActionBase<TCancelableYtMixin>::TYtConsumersActionBase;
+
+    NYT::TFuture<void> Cleanup(NYT::IInvokerPtr invoker)
+    {
+        std::vector<NYT::TFuture<void>> futures;
+        for (const auto& settings : YtQueueSourceSettings) {
+            auto future = BIND([
+                this,
+                this_ = NYT::MakeStrong(this),
+                settings,
+                invoker
+            ] {
+                auto queuePath = GetYtQueueRichPath(settings);
+                auto consumerPath = GetYtConsumerRichPath(settings);
+
+                auto client = GetClient(
+                    TString(*queuePath.GetCluster()),
+                    GetAuth(settings.GetCluster()));
+
+                NYT::NApi::TListQueueConsumerRegistrationsOptions listQueueConsumerRegistrationsOptions;
+                listQueueConsumerRegistrationsOptions.Timeout = RpcTimeout;
+
+                return client->ListQueueConsumerRegistrations(
+                    queuePath,
+                    consumerPath,
+                    std::move(listQueueConsumerRegistrationsOptions))
+                    .Apply(BIND([
+                        client,
+                        queuePath = std::move(queuePath),
+                        consumerPath = std::move(consumerPath),
+                        timeout = RpcTimeout
+                    ](
+                        const std::vector<NYT::NApi::TListQueueConsumerRegistrationsResult>& registrations
+                    ) {
+                        if (registrations.empty()) {
+                            return NYT::OKFuture;
+                        }
+
+                        NYT::NApi::TUnregisterQueueConsumerOptions unregisterQueueConsumerOptions;
+                        unregisterQueueConsumerOptions.Timeout = timeout;
+
+                        return client->UnregisterQueueConsumer(
+                            queuePath,
+                            consumerPath,
+                            std::move(unregisterQueueConsumerOptions));
+                    }).AsyncVia(invoker));
+            })
+                .AsyncVia(invoker)
+                .Run();
+
+            futures.push_back(std::move(future));
+        }
+
+        return NYT::AllSet(std::move(futures))
+            .Apply(BIND([](const std::vector<NYT::TError>& errors) {
+                auto result = NYT::TError("Failed to unregister temporary YT consumers");
+                for (const auto& error : errors) {
+                    if (!error.IsOK()) {
+                        result = result.With(error);
+                    }
+                }
+
+                auto resultFuture = NYT::OKFuture;
+                if (!result.InnerErrors().empty()) {
+                    resultFuture = NYT::MakeFuture<void>(result);
+                }
+
+                return resultFuture;
+            }));
+    }
+
+protected:
+    NYT::NYPath::TRichYPath GetYtConsumerRichPath(const NProto::TYtQueueSourceMessage& /*settings*/) const override
+    {
+        auto path = NYT::NYPath::TRichYPath(::NYql::NYtflow::NPrivate::CanonizeYtPath(
+            GetResultConsumerPath(),
+            *GetConfig()));
+
+        path.SetCluster(::NYql::NYtflow::NPrivate::ResolvePipelineClusterName(
+            *GetConfig(),
+            *ConfigClusters));
+        return path;
+    }
+
+    bool GetYtConsumerVital() const override
+    {
+        return false;
+    }
+};
+
+class TYtProducersAction
+    : public TYtMixin
+{
+public:
+    using TYtMixin::TYtMixin;
 
     void Init(TExprNode::TPtr node, TContext& prepareCtx) override
     {
         TYtMixin::Init(prepareCtx);
+        YQL_ENSURE(!IsResultRun());
 
         VisitPersistentSinkSettings(node, prepareCtx, [this](const ::google::protobuf::Any& sinkSettings) {
             if (!sinkSettings.Is<NProto::TYtQueueSinkMessage>()) {
@@ -973,7 +1355,8 @@ public:
             sinkSettings.UnpackTo(&settings);
             if (ConfigClusters->GetRealName(settings.GetCluster()) !=
                 ::NYql::NYtflow::NPrivate::ResolvePipelineClusterName(
-                    *GetConfig(), *ConfigClusters))
+                    *GetConfig(),
+                    *ConfigClusters))
             {
                 auto producerPath = ::NYql::NYtflow::NPrivate::MakeYtProducerRichPath(
                     settings.GetProducerPath(),
@@ -1087,30 +1470,181 @@ private:
     THashMap<std::pair<TString, TString>, TString> ProducerPaths;
 };
 
+class TYtPrepareAction
+    : public IAction
+{
+public:
+    explicit TYtPrepareAction(IYtClientsCachePtr clientsCache)
+        : IndependentActions{
+            CreatePipelineNodeAction(clientsCache),
+            CreateOutputTablesAction(clientsCache)
+        }
+        , DependentActions{
+            CreateYtConsumersAction(clientsCache),
+            CreateYtProducersAction(clientsCache)
+        }
+    { }
+
+    void Init(TExprNode::TPtr node, TContext& prepareCtx) override
+    {
+        YQL_ENSURE(!prepareCtx.RunOptions.IsResultRun());
+
+        for (const auto& action : IndependentActions) {
+            action->Init(node, prepareCtx);
+        }
+        for (const auto& action : DependentActions) {
+            action->Init(node, prepareCtx);
+        }
+    }
+
+    NYT::TFuture<void> Run(NYT::IInvokerPtr invoker) override
+    {
+        return RunActions(IndependentActions, invoker)
+            .Apply(BIND([
+                this,
+                this_ = NYT::MakeStrong(this),
+                invoker
+            ] {
+                return RunActions(DependentActions, invoker);
+            }).AsyncVia(invoker));
+    }
+
+private:
+    const TVector<IActionPtr> IndependentActions;
+    const TVector<IActionPtr> DependentActions;
+
+    static NYT::TFuture<void> RunActions(const TVector<IActionPtr>& actions, NYT::IInvokerPtr invoker)
+    {
+        TVector<NYT::TFuture<void>> futures;
+        for (const auto& action : actions) {
+            futures.push_back(
+                BIND([action, invoker] {
+                    return action->Run(invoker);
+                }).AsyncVia(invoker)
+                    .Run());
+        }
+
+        return NYT::AllSucceeded(std::move(futures));
+    }
+};
+
+class TResultYtPrepareAction
+    : public IResultPrepareAction
+    , public TCancelableAction
+{
+public:
+    explicit TResultYtPrepareAction(IYtClientsCachePtr clientsCache)
+        : PipelineNode(NYT::New<TResultPipelineNodeAction>(clientsCache))
+        , Consumers(NYT::New<TResultYtConsumersAction>(clientsCache))
+        , Actions{
+            PipelineNode,
+            CreateResultOutputTablesAction(std::move(clientsCache)),
+            Consumers
+        }
+    { }
+
+    void Init(TExprNode::TPtr node, TContext& prepareCtx) override
+    {
+        YQL_ENSURE(prepareCtx.RunOptions.IsResultRun());
+        InitCancelationContext(prepareCtx.CancelationContext);
+
+        for (const auto& action : Actions) {
+            action->Init(node, prepareCtx);
+        }
+    }
+
+    NYT::TFuture<void> Run(NYT::IInvokerPtr invoker) override
+    {
+        auto future = NYT::OKFuture;
+        for (const auto& action : Actions) {
+            future = future.Apply(WrapRequest(BIND([action, invoker] {
+                return action->Run(invoker);
+            })).AsyncVia(invoker));
+        }
+
+        return AwaitRequests({std::move(future)});
+    }
+
+    NYT::TFuture<void> Cleanup(NYT::IInvokerPtr invoker) override
+    {
+        return Consumers->Cleanup(invoker).Apply(BIND([pipelineNode = PipelineNode, invoker] (const NYT::TError& registrationError) {
+            return pipelineNode->Cleanup(invoker).Apply(BIND([registrationError] (const NYT::TError& pipelineError) {
+                if (!registrationError.IsOK() && !pipelineError.IsOK()) {
+                    return NYT::MakeFuture<void>(NYT::TError("Failed to clean up temporary YT resources")
+                        .With(registrationError)
+                        .With(pipelineError));
+                }
+
+                auto resultFuture = NYT::OKFuture;
+                if (!registrationError.IsOK()) {
+                    resultFuture = NYT::MakeFuture<void>(registrationError);
+                }
+                if (!pipelineError.IsOK()) {
+                    resultFuture = NYT::MakeFuture<void>(pipelineError);
+                }
+
+                return resultFuture;
+            }));
+        })
+            .AsyncVia(invoker))
+            .ToUncancelable();
+    }
+
+private:
+    const NYT::TIntrusivePtr<TResultPipelineNodeAction> PipelineNode;
+    const NYT::TIntrusivePtr<TResultYtConsumersAction> Consumers;
+    const TVector<IActionPtr> Actions;
+};
+
 } // namespace NYql::NYtflow::NPrepare::NPrivate
 
 namespace NYql::NYtflow::NPrepare {
 
 DEFINE_REFCOUNTED_TYPE(IAction);
 
-IActionPtr CreateOutputTablesAction()
+IActionPtr CreateYtPrepareAction(IYtClientsCachePtr clientsCache)
 {
-    return NYT::New<NPrivate::TOutputTablesAction>();
+    return NYT::New<NPrivate::TYtPrepareAction>(std::move(clientsCache));
 }
 
-IActionPtr CreatePipelineNodeAction()
+IResultPrepareActionPtr CreateResultYtPrepareAction(IYtClientsCachePtr clientsCache)
 {
-    return NYT::New<NPrivate::TPipelineNodeAction>();
+    return NYT::New<NPrivate::TResultYtPrepareAction>(std::move(clientsCache));
 }
 
-IActionPtr CreateYtConsumersAction()
+IActionPtr CreateOutputTablesAction(IYtClientsCachePtr clientsCache)
 {
-    return NYT::New<NPrivate::TYtConsumersAction>();
+    return NYT::New<NPrivate::TOutputTablesAction>(std::move(clientsCache));
 }
 
-IActionPtr CreateYtProducersAction()
+IActionPtr CreateResultOutputTablesAction(IYtClientsCachePtr clientsCache)
 {
-    return NYT::New<NPrivate::TYtProducersAction>();
+    return NYT::New<NPrivate::TResultOutputTablesAction>(std::move(clientsCache));
+}
+
+IActionPtr CreatePipelineNodeAction(IYtClientsCachePtr clientsCache)
+{
+    return NYT::New<NPrivate::TPipelineNodeAction>(std::move(clientsCache));
+}
+
+IActionPtr CreateResultPipelineNodeAction(IYtClientsCachePtr clientsCache)
+{
+    return NYT::New<NPrivate::TResultPipelineNodeAction>(std::move(clientsCache));
+}
+
+IActionPtr CreateYtConsumersAction(IYtClientsCachePtr clientsCache)
+{
+    return NYT::New<NPrivate::TYtConsumersAction>(std::move(clientsCache));
+}
+
+IActionPtr CreateResultYtConsumersAction(IYtClientsCachePtr clientsCache)
+{
+    return NYT::New<NPrivate::TResultYtConsumersAction>(std::move(clientsCache));
+}
+
+IActionPtr CreateYtProducersAction(IYtClientsCachePtr clientsCache)
+{
+    return NYT::New<NPrivate::TYtProducersAction>(std::move(clientsCache));
 }
 
 } // namespace NYql::NYtflow::NPrepare

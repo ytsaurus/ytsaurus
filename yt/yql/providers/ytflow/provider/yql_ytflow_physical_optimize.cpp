@@ -13,6 +13,7 @@
 #include <yql/essentials/core/yql_opt_hopping.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/providers/common/transform/yql_optimize.h>
+#include <yql/essentials/providers/result/expr_nodes/yql_res_expr_nodes.h>
 #include <yql/essentials/utils/log/log_component.h>
 
 #include <yt/yql/providers/ytflow/expr_nodes/yql_ytflow_expr_nodes.h>
@@ -72,6 +73,10 @@ public:
         AddHandler(0, &TCoExtend::Match, HNDL(Extend));
         AddHandler(0, &TCoEquiJoin::Match, HNDL(EquiJoin));
         AddHandler(0, &TYtflowWriteWrap::Match, HNDL(WriteWrapWithReadWrap));
+        AddHandler(0, &TResWrite::Match, HNDL(ResWriteWithReadWrap));
+        AddHandler(0, &TResWrite::Match, HNDL(ResWriteWithRowsLimit));
+        AddHandler(0, &TCoTake::Match, HNDL(TakeOverReadWrap));
+        AddHandler(0, &TCoTake::Match, HNDL(TakeOverOutput));
         AddHandler(1, &TYtflowWriteWrap::Match, HNDL(WriteWrapOverOutput));
         AddHandler(0, &TCoAggregate::Match, HNDL(Aggregate));
 #undef HNDL
@@ -174,6 +179,8 @@ private:
 
         auto output = Build<TYtflowOutput>(ctx, node.Pos())
             .Operation(std::move(map))
+            .Settings()
+                .Build()
             .OutputIndex()
                 .Value(0)
                 .Build()
@@ -213,6 +220,8 @@ private:
 
         return Build<TYtflowOutput>(ctx, position)
             .Operation(std::move(sourceMap))
+            .Settings()
+                .Build()
             .OutputIndex()
                 .Value(0)
                 .Build()
@@ -276,6 +285,8 @@ private:
 
         return Build<TYtflowOutput>(ctx, node.Pos())
             .Operation(std::move(operation))
+            .Settings()
+                .Build()
             .OutputIndex()
                 .Value(0)
                 .Build()
@@ -457,12 +468,125 @@ private:
 
         auto output = Build<TYtflowOutput>(ctx, node.Pos())
             .Operation(std::move(renameMap))
+            .Settings()
+                .Build()
             .OutputIndex()
                 .Value(outputIndex)
                 .Build()
             .Done().Ptr();
 
         return output;
+    }
+
+    TMaybeNode<TExprBase> TakeOverReadWrap(TExprBase node, TExprContext& ctx) {
+        const auto take = node.Cast<TCoTake>();
+        const auto maybeRead = take.Input().Maybe<TYtflowReadWrap>();
+        if (!maybeRead) {
+            return node;
+        }
+
+        if (!take.Count().Maybe<TCoUint64>()) {
+            return node;
+        }
+
+        auto output = BuildPassthroughSourceMapOutput(maybeRead.Cast(), take.Pos(), ctx);
+        if (!output) {
+            return {};
+        }
+
+        return Build<TCoTake>(ctx, take.Pos())
+            .InitFrom(take)
+            .Input(std::move(output))
+            .Done();
+    }
+
+    TMaybeNode<TExprBase> TakeOverOutput(TExprBase node, TExprContext& ctx) {
+        const auto take = node.Cast<TCoTake>();
+        const auto maybeOutput = take.Input().Maybe<TYtflowOutput>();
+        if (!maybeOutput) {
+            return node;
+        }
+
+        const auto maybeCount = take.Count().Maybe<TCoUint64>();
+        if (!maybeCount) {
+            return node;
+        }
+
+        const auto output = maybeOutput.Cast();
+        auto limit = FromString<ui64>(maybeCount.Cast().Literal().Value());
+        if (const auto outputTake = GetSetting(output.Settings().Ref(), TAKE_SETTING)) {
+            const auto outputLimit = FromString<ui64>(outputTake->Child(1)->Content());
+            limit = Min(outputLimit, limit);
+        }
+
+        return Build<TYtflowOutput>(ctx, node.Pos())
+            .InitFrom(output)
+            .Settings(ReplaceSetting(
+                output.Settings().Ref(),
+                node.Pos(),
+                TString(TAKE_SETTING),
+                ctx.NewAtom(node.Pos(), ToString(limit)),
+                ctx))
+            .Done();
+    }
+
+    TMaybeNode<TExprBase> ResWriteWithReadWrap(TExprBase node, TExprContext& ctx) {
+        auto write = node.Cast<TResWrite>();
+        auto maybeRead = write.Data().Maybe<TYtflowReadWrap>();
+        if (!maybeRead) {
+            return node;
+        }
+
+        auto output = BuildPassthroughSourceMapOutput(maybeRead.Cast(), node.Pos(), ctx);
+        if (!output) {
+            return {};
+        }
+
+        return Build<TResWrite>(ctx, write.Pos())
+            .InitFrom(write)
+            .Data(std::move(output))
+            .Done();
+    }
+
+    TMaybeNode<TExprBase> ResWriteWithRowsLimit(TExprBase node, TExprContext& ctx) {
+        const auto write = node.Cast<TResWrite>();
+
+        // The global PRAGMA ResultRowsLimit is translated into the take setting on ResWrite.
+        const auto take = GetSetting(write.Settings().Ref(), TAKE_SETTING);
+        if (!take) {
+            return node;
+        }
+        YQL_ENSURE(take->ChildrenSize() == 2,
+            "Expected two elements in the ResWrite take setting, got " << take->ChildrenSize());
+
+        const auto maybeOutput = write.Data().Maybe<TYtflowOutput>();
+        if (!maybeOutput) {
+            return node;
+        }
+
+        const auto output = maybeOutput.Cast();
+        auto limit = FromString<ui64>(take->Child(1)->Content());
+        if (const auto outputTake = GetSetting(output.Settings().Ref(), TAKE_SETTING)) {
+            const auto outputLimit = FromString<ui64>(outputTake->Child(1)->Content());
+            limit = Min(outputLimit, limit);
+
+            if (limit == outputLimit) {
+                return node;
+            }
+        }
+
+        return Build<TResWrite>(ctx, write.Pos())
+            .InitFrom(write)
+            .Data<TYtflowOutput>()
+                .InitFrom(output)
+                .Settings(ReplaceSetting(
+                    output.Settings().Ref(),
+                    take->Pos(),
+                    TString(TAKE_SETTING),
+                    ctx.NewAtom(take->Child(1)->Pos(), ToString(limit)),
+                    ctx))
+                .Build()
+            .Done();
     }
 
     TMaybeNode<TExprBase> WriteWrapWithReadWrap(TExprBase node, TExprContext& ctx) {
@@ -1014,6 +1138,8 @@ private:
 
             auto timeExtractorMapOutput = Build<TYtflowOutput>(ctx, node.Pos())
                 .Operation(TYtflowMapBase(timeExtractorMap))
+                .Settings()
+                    .Build()
                 .OutputIndex()
                     .Value(0)
                     .Build()
@@ -1047,6 +1173,8 @@ private:
 
             combineMapOutput = Build<TYtflowOutput>(ctx, node.Pos())
                 .Operation(combineMap)
+                .Settings()
+                    .Build()
                 .OutputIndex()
                     .Value(0)
                     .Build()
@@ -1079,6 +1207,8 @@ private:
 
             combineStatesMapOutput = Build<TYtflowOutput>(ctx, node.Pos())
                 .Operation(combineStatesMap)
+                .Settings()
+                    .Build()
                 .OutputIndex()
                     .Value(0)
                     .Build()
@@ -1254,6 +1384,8 @@ private:
 
         auto output = Build<TYtflowOutput>(ctx, node.Pos())
             .Operation(hoppingAggregate.Ptr())
+            .Settings()
+                .Build()
             .OutputIndex()
                 .Value(0)
                 .Build()

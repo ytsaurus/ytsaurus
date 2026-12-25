@@ -155,6 +155,7 @@ protected:
         if (config->RunVanilla) {
             NYT::NFlow::TFlowVanillaOptions vanillaOptions;
             vanillaOptions.NodeConfig = config;
+            vanillaOptions.TransactionId = config->OperationTransactionId;
             vanillaOptions.Controller = MakeControllerVanillaTask(config);
             vanillaOptions.Worker = MakeWorkerVanillaTask(config);
             vanillaOptions.Pool = config->Pool;

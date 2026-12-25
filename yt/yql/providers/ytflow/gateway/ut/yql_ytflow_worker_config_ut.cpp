@@ -168,4 +168,75 @@ TEST(TPreviousOperationDiscoveryTest, MatchesCanonicalPipelineIdentity)
         configClusters));
 }
 
+TEST(TWorkerConfigPaths, TemporaryPipelineIsUsedForLogsAndOperationIdentity)
+{
+    auto config = MakeIntrusive<TYtflowConfiguration>();
+    for (const auto& [name, value] : TVector<std::pair<TString, TString>>{
+        {"Cluster", "primary"},
+        {"PipelinePath", "pipeline"},
+        {"PathPrefix", "//prefix/"},
+        {"_LogsDirectory", "logs"},
+        {"GracefulUpdate", "false"},
+        {"ControllerCount", "1"},
+        {"ControllerCpuLimit", "1.0"},
+        {"ControllerMemoryLimit", "1024"},
+        {"ControllerRpcPort", "10001"},
+        {"ControllerMonitoringPort", "10002"},
+        {"WorkerCount", "1"},
+        {"WorkerCpuLimit", "1.0"},
+        {"WorkerMemoryLimit", "1024"},
+        {"WorkerRpcPort", "10003"},
+        {"WorkerMonitoringPort", "10004"},
+        {"_ControllerLogLevel", "info"},
+        {"_ControllerWriteFullLogsToYT", "true"},
+        {"_ControllerWriteLogsToFile", "false"},
+        {"_WorkerLogLevel", "info"},
+        {"_WorkerWriteLogsToYT", "true"},
+        {"_WorkerWriteLogsToFile", "false"},
+    })
+    {
+        SetConfigSetting(*config, name, value);
+    }
+
+    TYtflowGatewayConfig gatewayConfig;
+    auto* cluster = gatewayConfig.AddClusterMapping();
+    cluster->SetName("primary");
+    cluster->SetRealName("real-primary");
+
+    TConfigClusters clusters(gatewayConfig);
+    auto pipelineSpec = NYT::New<NYT::NFlow::TPipelineSpec>();
+    auto worker = MakeWorkerConfig(
+        /*operationOptions*/ {},
+        *config,
+        clusters,
+        /*userDataBlocks*/ {},
+        /*files*/ {},
+        pipelineSpec,
+        /*isResultRun*/ true,
+        /*sessionId*/ "session");
+
+    const TString temporaryPipelinePath = "//prefix/pipeline/yql_ytflow_tmp/pipeline_session";
+    EXPECT_EQ(worker["path"].AsString(), temporaryPipelinePath);
+    EXPECT_TRUE(worker["controller_log_manager_config"]["writers"]["ControllerFullLogWriter"]["queue_path"]
+        .AsString().Contains(temporaryPipelinePath + "/controller_logs"));
+    EXPECT_TRUE(worker["worker_log_manager_config"]["writers"]["WorkerLogWriter"]["queue_path"]
+        .AsString().Contains(temporaryPipelinePath + "/worker_logs"));
+    EXPECT_EQ(worker["description"]["yql_pipeline_path"].AsString(), temporaryPipelinePath);
+    ASSERT_TRUE(worker["description"].HasKey("yql_is_result_run"));
+    EXPECT_TRUE(worker["description"]["yql_is_result_run"].AsBool());
+    EXPECT_FALSE(DoesOperationDescriptionMatchPipeline(
+        ConvertDescriptionToMap(worker["description"]), *config, clusters));
+
+    auto ordinaryWorker = MakeWorkerConfig(
+        /*operationOptions*/ {},
+        *config,
+        clusters,
+        /*userDataBlocks*/ {},
+        /*files*/ {},
+        pipelineSpec);
+    EXPECT_FALSE(ordinaryWorker["description"].HasKey("yql_is_result_run"));
+    EXPECT_TRUE(DoesOperationDescriptionMatchPipeline(
+        ConvertDescriptionToMap(ordinaryWorker["description"]), *config, clusters));
+}
+
 } // namespace NYql::NYtflow::NPrivate
