@@ -1696,7 +1696,8 @@ class TestCypressLinksMulticell(YTEnvSetup):
         self._pause_sequoia_queue()
 
         create("map_node", "//tmp/m1")
-        link("//tmp/m1", "//tmp/m2")
+        # TODO(shakurov): replace ignore_result with suppress_guqm_sync once it's implemented.
+        link("//tmp/m1", "//tmp/m2", ignore_result=True)
 
         build_master_snapshots()
 
@@ -1721,7 +1722,8 @@ class TestCypressLinksMulticell(YTEnvSetup):
 
         self._pause_sequoia_queue()
 
-        remove("//tmp/m2")
+        # TODO(shakurov): replace ignore_result with suppress_guqm_sync once it's implemented.
+        remove("//tmp/m2", ignore_result=True)
 
         build_master_snapshots()
 
