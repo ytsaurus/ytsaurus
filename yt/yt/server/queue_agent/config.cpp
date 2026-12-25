@@ -102,6 +102,11 @@ void TQueueExporterDynamicConfig::Register(TRegistrar registrar)
         .Default(1000)
         .GreaterThan(0)
         .DontSerializeDefault();
+    registrar.Parameter("export_via_cypress_proxy_clusters", &TThis::ExportViaCypressProxyClusters)
+        .Default();
+    registrar.Parameter("cypress_proxy_export_timeout", &TThis::CypressProxyExportTimeout)
+        .Default(TDuration::Minutes(1))
+        .GreaterThan(TDuration::Zero());
 
     registrar.Postprocessor([] (TQueueExporterDynamicConfig* config) {
         THROW_ERROR_EXCEPTION_UNLESS(config->RetryBackoff.InvocationCount == DefaultRetryBackoff.InvocationCount, "Invalid value of \"invocation_count\"");

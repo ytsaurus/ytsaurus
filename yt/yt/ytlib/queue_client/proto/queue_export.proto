@@ -1,0 +1,61 @@
+package NYT.NQueueClient.NProto;
+
+import "yt_proto/yt/core/misc/proto/error.proto";
+import "yt_proto/yt/core/misc/proto/guid.proto";
+
+////////////////////////////////////////////////////////////////////////////////
+
+message TQueueExportSchedule
+{
+    oneof value {
+        string cron_expression = 1;
+        uint64 period = 2; // TDuration
+    }
+}
+
+message TQueueTabletExport
+{
+    optional int64 start_offset = 1;
+    optional int64 finish_offset = 2;
+    optional int64 chunk_count = 3;
+    optional uint64 max_timestamp = 4;
+    optional NYT.NProto.TGuid last_chunk = 5;
+}
+
+message TQueueExportStaticTable
+{
+    optional uint64 start_timestamp = 1;
+    optional uint64 finish_timestamp = 2;
+    map<int64, TQueueTabletExport> tablets = 3; // Key: tablet index
+    optional string table_name = 4;
+    optional NYT.NProto.TError error = 5;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+message TReqExportQueueIntoStaticTable
+{
+    optional string queue_path = 1; // YPath
+    optional string export_directory = 2; // YPath
+    map<int64, NYT.NProto.TGuid> last_exported_chunk_ids = 3; // Key: tablet index
+    map<int64, int64> start_offsets = 4; // Key: tablet index
+    optional uint64 start_timestamp = 5;
+    optional TQueueExportSchedule schedule = 6;
+
+    optional NYT.NProto.TGuid transaction_id = 7;
+    optional int64 table_count_limit = 8;
+    optional uint64 export_ttl = 9; // TDuration
+    optional string output_table_name_pattern = 10;
+    optional bool use_upper_bound_for_table_names = 11;
+    optional bool enable_export_from_queue_with_hunks = 12;
+}
+
+message TRspExportQueueIntoStaticTable
+{
+    repeated TQueueExportStaticTable tables = 1;
+    optional bool has_more = 2;
+    optional int64 prepared_table_count = 3;
+    repeated NYT.NProto.TError tablet_offset_mismatch_errors = 4;
+}
+
+////////////////////////////////////////////////////////////////////////////////

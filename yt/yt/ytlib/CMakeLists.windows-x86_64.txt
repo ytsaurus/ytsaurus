@@ -105,6 +105,7 @@ target_sources(yt-yt-ytlib PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/api/connection.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/api/internal_proxy/config.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/api/internal_proxy/export_queue.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/api/internal_proxy/internal_api_service_proxy.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/api/native/backup_session.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/api/native/bundle_controller_client_impl.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/api/native/cell_commit_session.cpp
@@ -395,6 +396,7 @@ target_sources(yt-yt-ytlib PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/queue_client/dynamic_state.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/queue_client/helpers.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/queue_client/path.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/queue_client/protobuf_helpers.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/queue_client/queue_producer_init.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/queue_client/registration_manager.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/queue_client/registration_manager_base.cpp
@@ -667,6 +669,7 @@ target_sources(yt-yt-ytlib PRIVATE
   ${PROJECT_BINARY_DIR}/yt/yt/ytlib/object_client/proto/object_service.pb.h
   ${PROJECT_BINARY_DIR}/yt/yt/ytlib/object_client/proto/object_ypath.pb.h
   ${PROJECT_BINARY_DIR}/yt/yt/ytlib/object_client/proto/user_directory.pb.h
+  ${PROJECT_BINARY_DIR}/yt/yt/ytlib/queue_client/proto/queue_export.pb.h
   ${PROJECT_BINARY_DIR}/yt/yt/ytlib/replicated_table_tracker_client/proto/replicated_table_tracker_client.pb.h
   ${PROJECT_BINARY_DIR}/yt/yt/ytlib/scheduler/proto/allocation.pb.h
   ${PROJECT_BINARY_DIR}/yt/yt/ytlib/scheduler/proto/input_query.pb.h
@@ -760,6 +763,7 @@ target_proto_messages(yt-yt-ytlib PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/object_client/proto/object_service.proto
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/object_client/proto/object_ypath.proto
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/object_client/proto/user_directory.proto
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/queue_client/proto/queue_export.proto
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/replicated_table_tracker_client/proto/replicated_table_tracker_client.proto
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/scheduler/proto/allocation.proto
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/scheduler/proto/input_query.proto

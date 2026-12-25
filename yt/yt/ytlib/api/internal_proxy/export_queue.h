@@ -28,30 +28,21 @@ ui64 GetLastExportPeriod(ui64 exportUnixTs, const NQueueClient::TQueueExportSche
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! Exports deltas of the queue data into static tables in-process.
-class TQueueExportRunner
-{
-public:
-    explicit TQueueExportRunner(TQueueExportRunnerConfigPtr config);
-
-    //! Exports a delta of the queue data into static tables, using #client for all the requests.
-    //! Each tablet is exported right after its chunk in #lastExportedChunkIds, or from the beginning if there is none.
-    //! #startOffsets are only used for verification.
-    TFuture<NQueueClient::TExportQueueIntoStaticTableResult> ExportQueueIntoStaticTable(
-        NNative::IClientPtr client,
-        NYPath::TYPath queuePath,
-        NYPath::TYPath exportDirectory,
-        THashMap<i64, NChunkClient::TChunkId> lastExportedChunkIds,
-        THashMap<i64, i64> startOffsets,
-        NTransactionClient::TTimestamp startTimestamp,
-        NQueueClient::TQueueExportSchedule schedule,
-        NQueueClient::TExportQueueIntoStaticTableOptions options,
-        NLogging::TLogger logger,
-        IInvokerPtr invoker = GetCurrentInvoker()) const;
-
-private:
-    const TQueueExportRunnerConfigPtr Config_;
-};
+//! Exports a delta of the queue data into static tables in-process, using #client for all the requests.
+//! Each tablet is exported right after its chunk in #lastExportedChunkIds, or from the beginning if there is none.
+//! #startOffsets are only used for verification.
+TFuture<NQueueClient::TExportQueueIntoStaticTableResult> ExportQueueIntoStaticTable(
+    NNative::IClientPtr client,
+    TQueueExportConfigPtr config,
+    NYPath::TYPath queuePath,
+    NYPath::TYPath exportDirectory,
+    THashMap<i64, NChunkClient::TChunkId> lastExportedChunkIds,
+    THashMap<i64, i64> startOffsets,
+    NTransactionClient::TTimestamp startTimestamp,
+    NQueueClient::TQueueExportSchedule schedule,
+    NQueueClient::TExportQueueIntoStaticTableOptions options,
+    NLogging::TLogger logger,
+    IInvokerPtr invoker = GetCurrentInvoker());
 
 ////////////////////////////////////////////////////////////////////////////////
 
