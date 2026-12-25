@@ -19,7 +19,7 @@ namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-constexpr size_t MaxFuzzSize = 4_KB;
+constexpr size_t MaxFuzzSize = 16_KB;
 
 void ExpectInvalid(std::string_view base, std::string_view patch, size_t limit)
 {
@@ -64,7 +64,8 @@ void FuzzOneInput(std::string_view input)
     auto control = static_cast<ui8>(input[0]);
     auto split = static_cast<ui8>(input[1]);
     input.remove_prefix(2);
-    auto base = input.substr(0, split * input.size() / 255);
+    // Give equal-size series a reachable split even on large inputs.
+    auto base = input.substr(0, split == 128 ? input.size() / 2 : split * input.size() / 255);
     auto value = input.substr(base.size());
 
     CheckDecoder(base, value);
@@ -94,6 +95,13 @@ void FuzzOneInput(std::string_view input)
             auto wrongBase = std::string(base);
             wrongBase[index % base.size()] ^= 1;
             ExpectInvalid(wrongBase, *patch, MaxFuzzSize);
+        }
+
+        if (NDetail::FrameMode((*patch)[1]) == NDetail::EMode::Structured) {
+            // Recompute the checksum to exercise command validation after a mutation.
+            auto body = patch->substr(1, patch->size() - 1 - sizeof(ui64));
+            body[1 + index % (body.size() - 1)] ^= 1 << (control % 8);
+            CheckDecoder(base, body);
         }
 
         (*patch)[index % patch->size()] ^= 1 << (control % 8);

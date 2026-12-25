@@ -37,6 +37,7 @@ target_link_libraries(library-cpp-flea_delta PUBLIC
 )
 
 target_sources(library-cpp-flea_delta PRIVATE
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/flea_delta/arrays.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/flea_delta/bytes.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/flea_delta/checksum_avx2.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/flea_delta/codec.cpp
@@ -45,5 +46,6 @@ target_sources(library-cpp-flea_delta PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/flea_delta/match.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/flea_delta/output.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/flea_delta/quick.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/flea_delta/series.cpp
 )
 

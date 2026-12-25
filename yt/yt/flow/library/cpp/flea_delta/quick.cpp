@@ -1,3 +1,4 @@
+#include "bits.h"
 #include "match.h"
 #include "output.h"
 
@@ -18,131 +19,6 @@ namespace {
 ////////////////////////////////////////////////////////////////////////////////
 
 constexpr ui32 Marker = static_cast<ui8>(EMode::Quick);
-
-class TBitWriter
-{
-public:
-    explicit TBitWriter(ui32 count)
-    {
-        Y_ASSERT(count && count <= MaxEdits);
-        Local_[0] = static_cast<char>(Marker | std::min(count - 1, 3u));
-        if (count >= 4) {
-            WriteLong(count - 4);
-        }
-    }
-
-    Y_FORCE_INLINE void Put(ui32 value, ui32 bits)
-    {
-        Y_ASSERT(bits <= 32 && !(static_cast<ui64>(value) >> bits));
-        Pending_ |= static_cast<ui64>(value) << Used_;
-        Used_ += bits;
-        if (Used_ >= 32) {
-            Store(4);
-            Used_ -= 32;
-            Pending_ >>= 32;
-        }
-    }
-
-    void WriteLong(ui32 value)
-    {
-        while (value >= 128) {
-            Put((value & 127) | 128, 8);
-            value >>= 7;
-        }
-        Put(value, 8);
-    }
-
-    std::string Finish() &&
-    {
-        if (Used_) {
-            Store((Used_ + 7) / 8);
-        }
-        Bytes_.append(Local_, Cursor_);
-        return std::move(Bytes_);
-    }
-
-private:
-    Y_FORCE_INLINE void Store(ui32 count)
-    {
-        if (Y_UNLIKELY(Cursor_ + 4 > sizeof(Local_))) {
-            Flush();
-        }
-        WriteUnaligned<ui32>(Local_ + Cursor_, HostToLittle(static_cast<ui32>(Pending_)));
-        Cursor_ += count;
-    }
-
-    Y_NO_INLINE void Flush()
-    {
-        Bytes_.append(Local_, Cursor_);
-        Cursor_ = 0;
-    }
-
-    std::string Bytes_;
-    char Local_[256]{};
-    ui32 Cursor_ = 1;
-    ui64 Pending_ = 0;
-    ui32 Used_ = 0;
-};
-
-class TBitReader
-{
-public:
-    explicit TBitReader(std::string_view padded)
-        : Data_(padded.data())
-    {
-        Require(padded.size() >= sizeof(ui64));
-        End_ = (padded.size() - sizeof(ui64)) * 8;
-    }
-
-    Y_FORCE_INLINE ui64 Look() const
-    {
-        // The verified checksum provides eight readable bytes after the payload.
-        return LittleToHost(ReadUnaligned<ui64>(Data_ + (Pos_ >> 3))) >> (Pos_ & 7);
-    }
-
-    Y_FORCE_INLINE void Advance(ui32 bits)
-    {
-        Pos_ += bits;
-        Require(Pos_ <= End_);
-    }
-
-    Y_FORCE_INLINE ui32 Get(ui32 bits)
-    {
-        Y_ASSERT(bits <= 32);
-        const auto word = Look();
-        Advance(bits);
-        return word & ((ui64{1} << bits) - 1);
-    }
-
-    ui32 ReadLong()
-    {
-        ui32 value = 0;
-        for (ui32 shift = 0; shift < 28; shift += 7) {
-            const auto byte = Get(8);
-            value |= (byte & 127) << shift;
-            if (byte < 128) {
-                return value;
-            }
-        }
-        InvalidPatch();
-    }
-
-    ui32 BitsLeft() const
-    {
-        return End_ - Pos_;
-    }
-
-    void Finish()
-    {
-        const auto padding = BitsLeft();
-        Require(padding < 8 && !Get(padding));
-    }
-
-private:
-    const char* Data_;
-    ui32 End_;
-    ui32 Pos_ = 0;
-};
 
 // Canonical Huffman codes in least-significant-bit first order.
 template <ui32 N, ui32 Bits>
@@ -333,8 +209,12 @@ class TQuickWriter
 {
 public:
     explicit TQuickWriter(ui32 count)
-        : Out_(count)
+        : Out_(Marker | std::min(count - 1, 3u))
     {
+        Y_ASSERT(count && count <= MaxEdits);
+        if (count >= 4) {
+            Out_.WriteLong(count - 4);
+        }
     }
 
     void Write(const TEdit& edit, const char* before, const char* bytes)

@@ -96,6 +96,20 @@ std::string EncodeBody(std::string_view base, std::string_view value, const TEnc
             body = std::move(candidate);
         }
     };
+    const bool fast = options.Mode == EEncoderMode::Fast;
+    if (fast && base.size() >= 256) {
+        // Long series can also arise from a shift. Compare those with the ordinary encodings.
+        if (base.size() == value.size() && base.size() >= 4_KB) {
+            consider(NDetail::EncodeSeries(base, value));
+            if (!body.empty() && body.size() <= 4_KB + 1) {
+                return body;
+            }
+        }
+        consider(NDetail::EncodeArrays(base, value, options.MaxMatchProbes));
+        if (!body.empty() && body.size() <= 1_KB + 1) {
+            return body;
+        }
+    }
     if (base.size() == value.size()) {
         consider(NDetail::EncodeColumn(base, value));
         if (limit <= 4 && !body.empty()) {
@@ -106,11 +120,11 @@ std::string EncodeBody(std::string_view base, std::string_view value, const TEnc
     if (value.size() >= base.size() + 8) {
         auto run = EncodeRun(base, value);
         if (!run.empty()) {
-            return run;
+            consider(std::move(run));
+            return body;
         }
     }
 
-    const bool fast = options.Mode == EEncoderMode::Fast;
     const auto change = std::max(base.size(), value.size()) - std::min(base.size(), value.size());
     // Substantial shifts across packed columns often share an edit layout.
     if (!fast || (change >= 64 && change > base.size() / 48 && NDetail::HasColumns(base, options.Descriptor))) {
@@ -172,7 +186,7 @@ void DoComputePatch(
     WriteUnaligned<ui64>(data + 1 + size, HostToLittle(NDetail::ComputeChecksum(base, {data, 1 + size})));
 }
 
-// The checksum remains available as read-ahead padding for Quick.
+// Bit readers use the verified checksum as read-ahead padding.
 std::string_view ValidateFrame(std::string_view base, std::string_view frame, size_t limit)
 {
     THROW_ERROR_EXCEPTION_IF(frame.size() < FrameOverhead || frame.size() > MaxValueSize + FrameOverhead,
@@ -189,6 +203,15 @@ std::string_view ValidateFrame(std::string_view base, std::string_view frame, si
 void DecodeBody(std::string_view base, std::string_view patch, std::string_view body, NDetail::TOutput& out)
 {
     switch (FrameMode(body.front())) {
+        case EMode::Structured:
+            NDetail::Require(body.size() >= 3);
+            if (static_cast<ui8>(body[1]) == NDetail::SeriesMarker) {
+                DecodeSeries(base, patch.substr(3), out);
+            } else {
+                out.Reserve(std::min<size_t>(base.size() + std::min<size_t>(2 * body.size(), 16_KB), 256_KB));
+                DecodeArrays(base, patch.substr(2), out);
+            }
+            break;
         case EMode::Run:
             DecodeRun(base, body, out);
             break;
