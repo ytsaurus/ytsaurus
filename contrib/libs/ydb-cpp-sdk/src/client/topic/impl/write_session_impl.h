@@ -2,6 +2,7 @@
 
 #include "transaction.h"
 #include "deferred_publication_ack_tracker.h"
+#include "writer_metrics.h"
 
 #include <src/client/topic/common/callback_context.h>
 #include <src/client/topic/impl/common.h>
@@ -523,6 +524,9 @@ private:
     const bool CloseOnInactivePartition;
     std::shared_ptr<TTopicClient::TImpl> Client;
     std::shared_ptr<TGRpcConnectionsImpl> Connections;
+    // The lease refers to the registry in Connections and the name in Settings.
+    TWriterNameLease WriterNameLease;
+    std::shared_ptr<TWriterMetrics> WriterMetrics;
 
     std::shared_ptr<IWriteSessionConnectionProcessorFactory> ConnectionFactory;
     TDbDriverStatePtr DbDriverState;

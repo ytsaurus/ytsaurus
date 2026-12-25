@@ -22,6 +22,7 @@
 
 namespace NYdb::inline V3::NTopic {
 
+//! Wire codec identifiers used by topic messages and topic configuration.
 enum class ECodec : uint32_t {
     RAW = 1,
     GZIP = 2,
@@ -39,6 +40,7 @@ inline constexpr bool IsBatchCodec(ECodec codec) {
     return codecId >= MinBatchCodecId && codecId <= MaxBatchCodecId;
 }
 
+//! Returns the legacy one-byte ID for RAW, GZIP, LZOP, or ZSTD.
 inline const std::string& GetCodecId(const ECodec codec) {
     static std::unordered_map<ECodec, std::string> idByCodec{
         {ECodec::RAW, std::string(1, '\0')},
@@ -50,6 +52,7 @@ inline const std::string& GetCodecId(const ECodec codec) {
     return idByCodec[codec];
 }
 
+//! Inputs and output buffers for encoding a write block.
 struct TWriteBlockCompression {
     ECodec Codec = ECodec::RAW;
     std::vector<std::string_view>& Payloads;
@@ -75,12 +78,14 @@ struct TDecompressedMessageMeta {
     i64 TimestampDelta;
 };
 
+//! Decoded payload and optional metadata extracted from an encoded record batch.
 struct TDecompressedMessage {
     std::string Data;
     std::optional<TDecompressedMessageMeta> Meta;
     std::vector<std::pair<std::string, std::string>> MessageMeta = {};
 };
 
+//! Decoded records and optional base metadata from an encoded batch.
 struct TDecompressionResult {
     std::vector<TDecompressedMessage> Messages;
     //! Populated when codec expands one blob into many messages (Kafka batch).
@@ -89,12 +94,17 @@ struct TDecompressionResult {
     std::optional<i64> BatchBaseTimestampMs;
 };
 
+//! Interface for encoding and decoding topic message payloads.
 class ICodec {
 public:
     virtual ~ICodec() = default;
+    //! Decodes a payload into one message body.
     virtual std::string Decompress(const std::string& data) const = 0;
+    //! Decodes a payload into one or more messages with optional per-record metadata.
     virtual TDecompressionResult DecompressData(const std::string& data) const;
+    //! Returns a stream that writes encoded bytes into result using the supplied compression quality.
     virtual std::unique_ptr<IOutputStream> CreateCoder(TBuffer& result, int quality) const = 0;
+    //! Encodes a write block and updates its wire codec ID and compression state.
     virtual void CompressWriteBlock(TWriteBlockCompression& ctx) const;
 };
 
@@ -127,6 +137,7 @@ public:
     void CompressWriteBlock(TWriteBlockCompression& ctx) const override;
 };
 
+//! Process-wide registry of SDK topic payload codecs.
 class TCodecMap {
 public:
     static TCodecMap& GetTheCodecMap() {
@@ -134,12 +145,14 @@ public:
         return instance;
     }
 
+    //! Registers a codec implementation for the supplied wire ID. Configure codecs before sessions use them.
     void Set(uint32_t codecId, std::unique_ptr<ICodec>&& codecImpl) {
         with_lock(Lock) {
             Codecs[codecId] = std::move(codecImpl);
         }
     }
 
+    //! Returns a borrowed codec pointer. Throws if the wire ID is unregistered.
     const ICodec* GetOrThrow(uint32_t codecId) const {
         with_lock(Lock) {
             if (!Codecs.contains(codecId)) {
@@ -174,6 +187,7 @@ private:
     TAdaptiveLock Lock;
 };
 
+//! Moves out the first decoded payload. Throws if there are no decoded messages.
 inline std::string TakeFirstDecompressedMessage(TDecompressionResult&& result) {
     if (result.Messages.empty()) {
         throw yexception() << "empty decompression result";
