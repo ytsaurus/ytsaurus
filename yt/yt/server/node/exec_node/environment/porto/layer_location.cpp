@@ -21,6 +21,7 @@
 #include <yt/yt/server/lib/misc/private.h>
 
 #include <yt/yt/library/containers/porto_executor.h>
+#include <yt/yt/library/containers/porto_helpers.h>
 
 #include <yt/yt/core/concurrency/delayed_executor.h>
 
@@ -51,12 +52,6 @@ using namespace NYTree;
 namespace {
 
 constexpr TDuration LayerArchiveLockRetryInterval = TDuration::MilliSeconds(100);
-
-std::string MakePortoPlacePath(const std::string& path)
-{
-    // See PORTO-460 for "//" prefix.
-    return path.starts_with("//") ? path : "//" + path;
-}
 
 } // namespace
 

@@ -1020,6 +1020,10 @@ private:
         const std::string& path,
         const THashMap<std::string, std::string>& properties)
     {
+        if (auto it = properties.find("place"); it != properties.end()) {
+            YT_VERIFY(it->second.starts_with("///"));
+        }
+
         auto volume = TString(path);
         TMap<TString, TString> propertyMap(properties.begin(), properties.end());
         ExecuteApiCall(
@@ -1101,6 +1105,7 @@ private:
         const std::string& place,
         const std::string& container)
     {
+        YT_VERIFY(place.empty() || place.starts_with("///"));
         ExecuteApiCall(
             [&] (Porto::TPortoApi* api) { return api->ImportLayer(TString(layerId), TString(archivePath), false, TString(place), "", TString(container)); },
             "ImportLayer",
@@ -1110,6 +1115,7 @@ private:
 
     void DoRemoveLayer(const std::string& layerId, const std::string& place, bool async)
     {
+        YT_VERIFY(place.empty() || place.starts_with("///"));
         ExecuteApiCall(
             [&] (Porto::TPortoApi* api) { return api->RemoveLayer(TString(layerId), TString(place), async); },
             "RemoveLayer",
@@ -1119,6 +1125,7 @@ private:
 
     std::vector<std::string> DoListLayers(const std::string& place)
     {
+        YT_VERIFY(place.empty() || place.starts_with("///"));
         TVector<TString> layers;
         ExecuteApiCall(
             [&] (Porto::TPortoApi* api) { return api->ListLayers(layers, TString(place)); },
