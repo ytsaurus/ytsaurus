@@ -242,9 +242,7 @@ std::pair<std::shared_ptr<TDbInfo>, EStatus> SelectDatabaseImpl(
     |-------------+-----------------+-------------+---------------+-------------|
     | set         | not found       | -           | any           | NOT_FOUND   |
     | set         | available       | -           | any           | preferred   |
-    | set         | unavailable     | -           | false         | UNAVAILABLE |
     | set         | unavailable     | -           | true          | by hash     |
-    | unset       | -               | not found   | false         | NOT_FOUND   |
     | unset       | -               | not found   | true          | by hash     |
     | unset       | -               | available   | any           | local       |
     | unset       | -               | unavailable | false         | UNAVAILABLE |
@@ -264,9 +262,6 @@ std::pair<std::shared_ptr<TDbInfo>, EStatus> SelectDatabaseImpl(
             return AsciiEqualsIgnoreCase(selfLocation, db->location());
         });
         if (it == end(dbInfos)) {
-            if (!settings.AllowFallback_) {
-                return {nullptr, EStatus::NOT_FOUND};
-            }
             return SelectDatabaseByHashImpl(settings, dbInfos);
         }
     }
@@ -274,9 +269,6 @@ std::pair<std::shared_ptr<TDbInfo>, EStatus> SelectDatabaseImpl(
     auto db = *it;
     if (db->status() == TDbInfo::Status::DatabaseInfo_Status_AVAILABLE) {
         return {db, EStatus::SUCCESS};
-    }
-    if (!settings.AllowFallback_) {
-        return {nullptr, EStatus::UNAVAILABLE};
     }
     return SelectDatabaseByHashImpl(settings, dbInfos);
 }
