@@ -3276,6 +3276,37 @@ class TestNbdSquashFSLayers(TestNbdDiskBase):
         set("//tmp/squashfs.img/@filesystem", "squashfs")
 
     @authors("yuryalekseev")
+    def test_nbd_layer_reader_timeout(self) -> None:
+        """Check the RPC log to verify that new layers use the configured block request timeout."""
+        def check_new_layer(timeout_ms):
+            # A new chunk avoids reusing the device or a previously cached block.
+            path = f"//tmp/layer_{timeout_ms}"
+            create("file", path, attributes={"filesystem": "squashfs", "access_method": "nbd"})
+            with open("layers/squashfs.img", "rb") as image:
+                write_file(path, image.read())
+            chunk_id = get(path + "/@chunk_ids/0")
+
+            vanilla(spec={
+                "max_failed_job_count": 1,
+                "tasks": {
+                    "main": {
+                        "job_count": 1,
+                        "command": "test -e /dir/squash_file",
+                        "layer_paths": [path, ROOTFS_LAYER_PATH],
+                    },
+                },
+            })
+
+            wait(lambda: any(
+                f"ChunkId: {chunk_id}" in line and f"Timeout: {timeout_ms * 1000}us" in line
+                for line in self._get_node_debug_logs("Method: DataNodeService.GetBlockSet")
+            ))
+
+        check_new_layer(120_000)
+        update_nodes_dynamic_config(value=17_000, path="exec_node/nbd/reader/block_rpc_timeout")
+        check_new_layer(17_000)
+
+    @authors("yuryalekseev")
     @pytest.mark.timeout(180)
     @pytest.mark.parametrize("use_disk_request", [True, False])
     @pytest.mark.parametrize("access_method", ["from_user_spec", "from_cypress"])

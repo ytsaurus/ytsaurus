@@ -10,6 +10,8 @@
 
 #include <yt/yt/library/signature/components/config.h>
 
+#include <yt/yt/client/chunk_client/config.h>
+
 #include <yt/yt/core/misc/config.h>
 
 #include <yt/yt/core/ytree/convert.h>
@@ -890,6 +892,8 @@ void TNbdConfig::Register(TRegistrar registrar)
         .DefaultNew();
     registrar.Parameter("server", &TThis::Server)
         .DefaultNew();
+    registrar.Parameter("reader", &TThis::Reader)
+        .Default();
     registrar.Parameter("block_cache_compressed_data_capacity", &TThis::BlockCacheCompressedDataCapacity)
         .Default(512_MB);
     registrar.Parameter("page_cache", &TThis::PageCache)
