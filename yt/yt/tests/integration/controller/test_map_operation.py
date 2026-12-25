@@ -4017,6 +4017,18 @@ class TestSlowStartManager(YTEnvSetup):
             remaining_available_job_count=14,
         )
 
+    @authors("dann239")
+    def test_slow_start_simple_sort(self):
+        create("table", "//tmp/in")
+        write_table("//tmp/in", [{"key": 1}])
+        op = sort(
+            in_="//tmp/in",
+            out="<create=%true>//tmp/out",
+            sort_by="key",
+            spec={"partition_count": 1, "slow_start": {"enable": True}},
+        )
+        assert get(f"{op.get_path()}/@progress/tasks/0/slow_start/completed_job_count") == 1
+
 
 ##################################################################
 

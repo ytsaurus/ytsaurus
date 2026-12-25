@@ -1064,15 +1064,6 @@ protected:
             return result;
         }
 
-        EJobType GetJobType() const override
-        {
-            if (IsFinal()) {
-                return Controller_->GetFinalSortJobType();
-            } else {
-                return Controller_->GetIntermediateSortJobType();
-            }
-        }
-
         bool IsSimpleTask() const override
         {
             return false;
@@ -1293,6 +1284,15 @@ protected:
             , MultiChunkPoolOutput_(CreateMultiChunkPoolOutput(/*underlyingPools*/ {}))
         { }
 
+        EJobType GetJobType() const override
+        {
+            if (IsFinal()) {
+                return Controller_->GetFinalSortJobType();
+            } else {
+                return Controller_->GetIntermediateSortJobType();
+            }
+        }
+
         TDuration GetLocalityTimeout() const override
         {
             // Locality for one-job partition is not important.
@@ -1476,6 +1476,14 @@ protected:
                 controller->GetInputStreamDirectory()))
         {
             GetChunkPoolOutput()->GetDataWeightCounter()->AddParent(Controller_->SortDataWeightCounter_);
+        }
+
+        EJobType GetJobType() const override
+        {
+            // GetJobType() may be called before SetIsFinalSort().
+            auto jobType = Controller_->GetIntermediateSortJobType();
+            YT_VERIFY(jobType == Controller_->GetFinalSortJobType());
+            return jobType;
         }
 
         TDuration GetLocalityTimeout() const override
