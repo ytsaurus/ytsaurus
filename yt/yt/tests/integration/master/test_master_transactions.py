@@ -1315,7 +1315,8 @@ class TestMasterTransactionsMirroredTx(TestMasterTransactionsShardedTx):
         set("//sys/@config/ground_update_queue_manager/queues/sequoia", {"pause_flush": True})
 
         try:
-            link("//tmp/file", "//tmp/link")
+            # TODO(shakurov): replace ignore_result with suppress_guqm_sync once it's implemented.
+            link("//tmp/file", "//tmp/link", ignore_result=True)
 
             tx = start_transaction()
 
