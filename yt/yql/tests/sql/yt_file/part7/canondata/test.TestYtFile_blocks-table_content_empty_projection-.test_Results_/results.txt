@@ -1,0 +1,29 @@
+[
+    {
+        "Unordered" = "true";
+        "Write" = [
+            {
+                "Data" = [
+                    [
+                        "10"
+                    ]
+                ];
+                "Type" = [
+                    "ListType";
+                    [
+                        "StructType";
+                        [
+                            [
+                                "n";
+                                [
+                                    "DataType";
+                                    "Uint64"
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            }
+        ]
+    }
+]
