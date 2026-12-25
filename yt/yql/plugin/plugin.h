@@ -77,6 +77,9 @@ struct TQueryResult
 
     //! YSON representation of a YT error.
     std::optional<TString> YsonError;
+
+    //! YSON representation of a YT error containing all query issues, including all warnings.
+    std::optional<TString> YsonIssues;
 };
 
 struct TClustersResult

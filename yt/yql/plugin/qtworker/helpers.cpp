@@ -254,11 +254,15 @@ TQueryResult TaskResultToYqlResult(
 
     FillResults(result, &queryResult, checkRevision(EProgressPart::YqlTaskInfo));
 
+    if (result.IssuesSize() > 0) {
+        NYql::TIssues issues;
+        IssuesFromMessage(result.GetIssues(), issues);
+        queryResult.YsonIssues = IssuesToYtErrorYson(issues);
+    }
+
     if (result.GetStatus() == NYql::NProto::ETaskStatus::ERROR) {
         if (result.IssuesSize() > 0) {
-            NYql::TIssues issues;
-            IssuesFromMessage(result.GetIssues(), issues);
-            queryResult.YsonError = IssuesToYtErrorYson(issues);
+            queryResult.YsonError = queryResult.YsonIssues;
         } else {
             queryResult.YsonError = MessageToYtErrorYson("Query finished with ERROR status on worker");
         }

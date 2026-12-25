@@ -874,6 +874,7 @@ public:
             .Progress = progress,
             .TaskInfo = MaybeToOptional(program->GetTasksInfo()),
             .Ast = MaybeToOptional(program->GetQueryAst()),
+            .YsonIssues = program->Issues().Empty() ? std::nullopt : std::make_optional(IssuesToYtErrorYson(program->Issues())),
         };
     }
 

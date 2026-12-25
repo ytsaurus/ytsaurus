@@ -40,9 +40,9 @@ std::string BuildFilterFactors(const std::string& query, const TYsonString& anno
 
 TQuery PartialRecordToQuery(const auto& partialRecord)
 {
-    static_assert(pfr::tuple_size<TQuery>::value == 18);
-    static_assert(TActiveQueryDescriptor::FieldCount == 23);
-    static_assert(TFinishedQueryDescriptor::FieldCount == 19);
+    static_assert(pfr::tuple_size<TQuery>::value == 19);
+    static_assert(TActiveQueryDescriptor::FieldCount == 24);
+    static_assert(TFinishedQueryDescriptor::FieldCount == 20);
 
     TQuery query;
     // Note that some of the fields are twice optional.
@@ -62,6 +62,7 @@ TQuery PartialRecordToQuery(const auto& partialRecord)
     query.ResultCount = partialRecord.ResultCount.value_or(std::nullopt);
     query.Progress = partialRecord.Progress ? TYsonString(Decompress(*partialRecord.Progress)) : TYsonString();
     query.Error = partialRecord.Error.value_or(std::nullopt);
+    query.Issues = partialRecord.Issues.value_or(std::nullopt);
     query.Annotations = partialRecord.Annotations.value_or(TYsonString());
     query.Secrets = partialRecord.Secrets.value_or(TYsonString(TString("[]")));
     query.IsIndexed = partialRecord.IsIndexed;

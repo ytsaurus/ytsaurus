@@ -573,7 +573,7 @@ TQueryId TQueryTrackerProxy::StartQuery(
     if (options.Draft) {
         std::string filterFactors;
         {
-            static_assert(TFinishedQueryDescriptor::FieldCount == 19);
+            static_assert(TFinishedQueryDescriptor::FieldCount == 20);
             TFinishedQueryPartial newRecord{
                 .Key = {.QueryId = queryId},
                 .Engine = engine,
@@ -614,7 +614,7 @@ TQueryId TQueryTrackerProxy::StartQuery(
             }
         }
     } else {
-        static_assert(TActiveQueryDescriptor::FieldCount == 23);
+        static_assert(TActiveQueryDescriptor::FieldCount == 24);
 
         TActiveQueryPartial newRecord{
             .Key = {.QueryId = queryId},
@@ -1263,6 +1263,7 @@ TGetQueryTrackerInfoResult TQueryTrackerProxy::GetQueryTrackerInfo(
                 .Item("declare_params").Value(true)
                 .Item("tutorials").Value(true)
                 .Item("progress_v2").Value(true)
+                .Item("issues").Value(true)
             .EndMap();
     }
 
