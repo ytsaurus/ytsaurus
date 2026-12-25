@@ -64,7 +64,7 @@ protected:
         const TJobResources& resourceDemand = {},
         const TJobResources& resourceUsage = {});
 
-    TJobResources CreateTotalResourceLimitsWith100CPU();
+    TJobResources CreateTotalResourceLimitsWith100Cpu();
 
     TResourceVolume GetHugeVolume();
 

@@ -10,7 +10,7 @@ namespace NYT::NVectorHdrf {
 
 namespace {
 
-TJobResources CreateResources(const double cpu, const i64 memory)
+TJobResources CreateResources(double cpu, i64 memory)
 {
     TJobResources resources;
     resources.SetCpu(cpu);
