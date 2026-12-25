@@ -135,6 +135,34 @@ class TestComposite(ClickHouseTestBaseWithSharedClique):
                 assert actual[b"items"] == []
 
     @authors("ivanzhukov")
+    def test_tz_tuple_with_low_cardinality(self, clique: Clique) -> None:
+        """Only reject tuple conversion and low cardinality on the same column."""
+        table = f"{self.tmp_path}/tz_source"
+        schema = [
+            {"name": "label", "type_v3": "string"},
+            {"name": "ts", "type_v3": "tz_timestamp"},
+        ]
+        create("table", table, attributes={"schema": schema})
+        write_table(table, [{"label": "a", "ts": struct.pack(">QH", 42, 1)}])
+
+        query = f'select toTypeName(label) as label_type, toTypeName(ts) as ts_type from "{table}"'
+        settings = {
+            "chyt.conversion.tz_types_as_tuples": 1,
+            "chyt.conversion.low_cardinality.regexp": "label",
+            "print_pretty_type_names": 0,
+        }
+        assert clique.make_query(query, settings=settings) == [
+            {"label_type": "LowCardinality(String)", "ts_type": "Tuple(value DateTime64(6), tz UInt16)"}
+        ]
+
+        settings["chyt.conversion.low_cardinality.regexp"] = "ts"
+        with raises_yt_error(
+            r"cannot be used simultaneously on a column \"ts\"",
+            code=QueryFailedError,
+        ):
+            clique.make_query(query, settings=settings)
+
+    @authors("ivanzhukov")
     @pytest.mark.parametrize("as_list", [False, True], ids=["scalar", "list"])
     @pytest.mark.parametrize(
         "value",
