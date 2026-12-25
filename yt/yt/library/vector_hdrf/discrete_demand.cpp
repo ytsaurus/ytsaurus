@@ -18,7 +18,7 @@ int ComputeFittingStepCount(
     const TResourceVector& allocatedShare,
     const TResourceVector& budget)
 {
-    auto fits = [&] (const int count) {
+    auto fits = [&] (int count) {
         return Dominates(budget, allocatedShare + step.Resources * count);
     };
 
@@ -120,7 +120,7 @@ int TDiscreteDemand::GetStepCount() const
     return std::ssize(Steps_);
 }
 
-const TDiscreteDemandStepShare& TDiscreteDemand::GetStep(const int index) const
+const TDiscreteDemandStepShare& TDiscreteDemand::GetStep(int index) const
 {
     YT_VERIFY(index >= 0 && index < GetStepCount());
 
@@ -147,7 +147,7 @@ std::pair<TResourceVector, TResourceVector> TDiscreteDemand::ComputeStepShareBou
     return {minShare, maxShare};
 }
 
-void TDiscreteDemand::Consume(const int index, const int count)
+void TDiscreteDemand::Consume(int index, int count)
 {
     YT_VERIFY(index >= 0 && index < GetStepCount());
 
@@ -198,7 +198,7 @@ TResourceVector TDiscreteDemand::ConsumeFittingShare(
     return PackSteps(budget + epsilon, /*discardNonFitting*/ false);
 }
 
-void TDiscreteDemand::SelectBestStep(const int startIndex)
+void TDiscreteDemand::SelectBestStep(int startIndex)
 {
     for (int index = startIndex; index < GetStepCount(); ++index) {
         if (Steps_[index].Count > 0) {
@@ -212,7 +212,7 @@ void TDiscreteDemand::SelectBestStep(const int startIndex)
 
 TResourceVector TDiscreteDemand::PackSteps(
     const TResourceVector& budget,
-    const bool discardNonFitting)
+    bool discardNonFitting)
 {
     TResourceVector packedShare;
     for (int index = 0; index < GetStepCount(); ++index) {

@@ -66,7 +66,7 @@ TEST_P(TFairShareUpdateParametrizedTest, Simple)
 {
     constexpr int OperationCount = 4;
 
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto poolA = CreateSimplePool("PoolA");
@@ -129,7 +129,7 @@ TEST_P(TFairShareUpdateParametrizedTest, Simple)
 
 TEST_P(TFairShareUpdateParametrizedTest, ResourceLimits)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto poolA = CreateSimplePool("PoolA");
@@ -197,7 +197,7 @@ TEST_P(TFairShareUpdateParametrizedTest, FractionalResourceLimits)
 
 TEST_P(TFairShareUpdateParametrizedTest, EmptyTree)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
     auto poolA = CreateSimplePool("PoolA");
     poolA->AttachParent(rootElement.Get());
@@ -216,7 +216,7 @@ TEST_P(TFairShareUpdateParametrizedTest, EmptyTree)
 
 TEST_P(TFairShareUpdateParametrizedTest, OneLargeOperation)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
 
     // Create a tree with 2 pools
     auto rootElement = CreateRootElement();
@@ -245,7 +245,7 @@ TEST_P(TFairShareUpdateParametrizedTest, OneLargeOperation)
 
 TEST_P(TFairShareUpdateParametrizedTest, OneSmallOperation)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
 
     // Create a tree with 2 pools
     auto rootElement = CreateRootElement();
@@ -273,7 +273,7 @@ TEST_P(TFairShareUpdateParametrizedTest, OneSmallOperation)
 
 TEST_P(TFairShareUpdateParametrizedTest, TwoComplementaryOperations)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
 
     // Create a tree with 2 pools
     auto rootElement = CreateRootElement();
@@ -309,7 +309,7 @@ TEST_P(TFairShareUpdateParametrizedTest, TwoComplementaryOperations)
 
 TEST_P(TFairShareUpdateParametrizedTest, ComplexCase)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
 
     // Create a tree with 2 pools
     auto rootElement = CreateRootElement();
@@ -505,7 +505,7 @@ TEST_P(TFairShareUpdateParametrizedTest, ImpreciseComposition)
 
 TEST_P(TFairShareUpdateParametrizedTest, PromisedGuaranteeFairShare)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
 
     auto rootElement = CreateRootElement();
     auto poolA = CreateSimplePool("poolA", /*strongGuaranteeCpu*/ 30.0);
@@ -561,7 +561,7 @@ TEST_P(TFairShareUpdateParametrizedTest, PromisedGuaranteeFairShare)
 
 TEST_P(TFairShareUpdateParametrizedTest, NestedPromisedGuaranteeFairSharePools)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
 
     auto rootElement = CreateRootElement();
     auto poolA = CreateSimplePool("poolA");
@@ -596,7 +596,7 @@ TEST_P(TFairShareUpdateParametrizedTest, NestedPromisedGuaranteeFairSharePools)
 
 TEST_P(TFairShareUpdateParametrizedTest, PromisedGuaranteeFairShareForLeafPools)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
 
     auto rootElement = CreateRootElement();
     auto poolA = CreateSimplePool("poolA", /*strongGuaranteeCpu*/ 30.0);
@@ -636,7 +636,7 @@ TEST_P(TFairShareUpdateParametrizedTest, PromisedGuaranteeFairShareForLeafPools)
 
 TEST_P(TFairShareUpdateParametrizedTest, PromisedGuaranteeFairShareForLeafPoolsDisabledByDefault)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
 
     auto rootElement = CreateRootElement();
     auto poolA = CreateSimplePool("poolA", /*strongGuaranteeCpu*/ 30.0);
@@ -666,7 +666,7 @@ TEST_P(TFairShareUpdateParametrizedTest, PromisedGuaranteeFairShareForLeafPoolsD
 
 TEST_P(TFairShareUpdateParametrizedTest, PromisedGuaranteeFairShareLeafPoolUnderMarkedPool)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
 
     auto rootElement = CreateRootElement();
     auto poolA = CreateSimplePool("poolA", /*strongGuaranteeCpu*/ 30.0);
@@ -698,7 +698,7 @@ TEST_P(TFairShareUpdateParametrizedTest, PromisedGuaranteeFairShareLeafPoolUnder
 
 TEST_P(TFairShareUpdateParametrizedTest, RelaxedPoolFairShareSimple)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto relaxedPool = CreateRelaxedPool("relaxed", /*flowCpu*/ 10.0, /*strongGuaranteeCpu*/ 10.0);
@@ -727,7 +727,7 @@ TEST_P(TFairShareUpdateParametrizedTest, RelaxedPoolFairShareSimple)
 
 TEST_P(TFairShareUpdateParametrizedTest, RelaxedPoolWithIncreasedMultiplierLimit)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto defaultRelaxedPool = CreateRelaxedPool("defaultRelaxed", /*flowCpu*/ 10.0);
@@ -756,7 +756,7 @@ TEST_P(TFairShareUpdateParametrizedTest, RelaxedPoolWithIncreasedMultiplierLimit
 
 TEST_P(TFairShareUpdateParametrizedTest, BurstPoolFairShareSimple)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto burstPool = CreateBurstPool("burst", /*flowCpu*/ 10.0, /*burstCpu*/ 10.0, /*strongGuaranteeCpu*/ 10.0);
@@ -785,7 +785,7 @@ TEST_P(TFairShareUpdateParametrizedTest, BurstPoolFairShareSimple)
 
 TEST_P(TFairShareUpdateParametrizedTest, AccumulatedVolumeProvidesMore)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto relaxedPool = CreateRelaxedPool("relaxed", /*flowCpu*/ 10.0);
@@ -823,7 +823,7 @@ TEST_P(TFairShareUpdateParametrizedTest, AccumulatedVolumeProvidesMore)
 
 TEST_P(TFairShareUpdateParametrizedTest, StrongGuaranteePoolVsBurstPool)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto burstPool = CreateBurstPool("burst", /*flowCpu*/ 100.0, /*burstCpu*/ 50.0);
@@ -855,7 +855,7 @@ TEST_P(TFairShareUpdateParametrizedTest, StrongGuaranteePoolVsBurstPool)
 
 TEST_P(TFairShareUpdateParametrizedTest, StrongGuaranteePoolVsRelaxedPool)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto strongPool = CreateSimplePool("strong", /*strongGuaranteeCpu*/ 50.0);
@@ -887,7 +887,7 @@ TEST_P(TFairShareUpdateParametrizedTest, StrongGuaranteePoolVsRelaxedPool)
 
 TEST_P(TFairShareUpdateParametrizedTest, BurstGetsAll_RelaxedNone)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto burstPool = CreateBurstPool("burst", /*flowCpu*/ 100.0, /*burstCpu*/ 100.0);
@@ -917,7 +917,7 @@ TEST_P(TFairShareUpdateParametrizedTest, BurstGetsAll_RelaxedNone)
 
 TEST_P(TFairShareUpdateParametrizedTest, BurstGetsBurstGuaranteeOnly_RelaxedGetsRemaining)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto burstPool = CreateBurstPool("burst", /*flowCpu*/ 100.0, /*burstCpu*/ 50.0);
@@ -949,7 +949,7 @@ TEST_P(TFairShareUpdateParametrizedTest, BurstGetsBurstGuaranteeOnly_RelaxedGets
 
 TEST_P(TFairShareUpdateParametrizedTest, AllKindsOfPoolsShareWeightProportionalComponent)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto strongPool = CreateSimplePool("strong", /*strongGuaranteeCpu*/ 10.0);
@@ -997,7 +997,7 @@ TEST_P(TFairShareUpdateParametrizedTest, AllKindsOfPoolsShareWeightProportionalC
 
 TEST_P(TFairShareUpdateParametrizedTest, TwoRelaxedPoolsGetShareRatioProportionalToVolume)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto relaxedPoolA = CreateRelaxedPool("relaxedA", /*flowCpu*/ 100.0);
@@ -1034,7 +1034,7 @@ TEST_P(TFairShareUpdateParametrizedTest, TwoRelaxedPoolsGetShareRatioProportiona
 
 TEST_P(TFairShareUpdateParametrizedTest, StrongGuaranteeAdjustmentToTotalResources)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto strongPoolA = CreateSimplePool("strongA", /*strongGuaranteeCpu*/ 30.0);
@@ -1061,7 +1061,7 @@ TEST_P(TFairShareUpdateParametrizedTest, StrongGuaranteeAdjustmentToTotalResourc
 
 TEST_P(TFairShareUpdateParametrizedTest, StrongGuaranteeAdjustmentToTotalResourcesWithLargePool)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto strongPoolA = CreateSimplePool("strongA", /*strongGuaranteeCpu*/ 30.0);
@@ -1088,7 +1088,7 @@ TEST_P(TFairShareUpdateParametrizedTest, StrongGuaranteeAdjustmentToTotalResourc
 
 TEST_P(TFairShareUpdateParametrizedTest, StrongGuaranteePlusBurstGuaranteeAdjustmentToTotalResources)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto strongPool = CreateSimplePool("strong", /*strongGuaranteeCpu*/ 90.0);
@@ -1116,7 +1116,7 @@ TEST_P(TFairShareUpdateParametrizedTest, StrongGuaranteePlusBurstGuaranteeAdjust
 
 TEST_P(TFairShareUpdateParametrizedTest, LimitsLowerThanStrongGuarantee)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto strongPoolParent = CreateSimplePool("strongParent", /*strongGuaranteeCpu*/ 100.0);
@@ -1141,7 +1141,7 @@ TEST_P(TFairShareUpdateParametrizedTest, LimitsLowerThanStrongGuarantee)
 
 TEST_P(TFairShareUpdateParametrizedTest, ParentWithoutGuaranteeAndHisLimitsLowerThanChildBurstShare)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto limitedParent = CreateSimplePool("limitedParent", /*strongGuaranteeCpu*/ 0.0);
@@ -1164,7 +1164,7 @@ TEST_P(TFairShareUpdateParametrizedTest, ParentWithoutGuaranteeAndHisLimitsLower
 
 TEST_P(TFairShareUpdateParametrizedTest, ParentWithStrongGuaranteeAndHisLimitsLowerThanChildBurstShare)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto limitedParent = CreateSimplePool("limitedParent", /*strongGuaranteeCpu*/ 50.0);
@@ -1188,7 +1188,7 @@ TEST_P(TFairShareUpdateParametrizedTest, ParentWithStrongGuaranteeAndHisLimitsLo
 
 TEST_P(TFairShareUpdateParametrizedTest, StrongGuaranteeAndRelaxedPoolVsRelaxedPool)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto strongAndRelaxedPool = CreateRelaxedPool("strong_and_relaxed", /*flowCpu*/ 100.0, /*strongGuaranteeCpu*/ 40.0);
@@ -1220,7 +1220,7 @@ TEST_P(TFairShareUpdateParametrizedTest, StrongGuaranteeAndRelaxedPoolVsRelaxedP
 
 TEST_P(TFairShareUpdateParametrizedTest, EstimatedGuaranteeShareIgnoresIntegralPools)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto burstPoolParent = CreateSimplePool("burstParent");
@@ -1249,7 +1249,7 @@ TEST_P(TFairShareUpdateParametrizedTest, EstimatedGuaranteeShareIgnoresIntegralP
 
 TEST_P(TFairShareUpdateParametrizedTest, IntegralPoolsWithParent)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto limitedParent = CreateIntegralPool("parent", EIntegralGuaranteeType::None, /*flowCpu*/ 100.0, /*burstCpu*/ 100.0);
@@ -1390,7 +1390,7 @@ TEST_P(TFairShareUpdateParametrizedTest, ProposedIntegralSharePrecisionError)
 
 TEST_P(TFairShareUpdateParametrizedTest, CrashInAdjustProposedIntegralShareOnUpdateBurstPoolIntegralShares)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto limitedStrongGuaranteeParent = CreateSimplePool("parent", /*strongGuaranteeCpu*/ 50.0);
@@ -1435,7 +1435,7 @@ TEST_P(TFairShareUpdateParametrizedTest, CrashInAdjustProposedIntegralShareOnUpd
 
 TEST_F(TFairShareUpdateTest, GangOperations)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
 
     // Create a tree with 2 pools
     auto rootElement = CreateRootElement();
@@ -1509,7 +1509,7 @@ TEST_F(TFairShareUpdateTest, GangOperations)
 
 TEST_F(TFairShareUpdateTest, GangOperationsWithImprovedFairShareByFitFactorComputation)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
 
     // Create a tree with 2 pools
     auto rootElement = CreateRootElement();
@@ -1540,7 +1540,7 @@ TEST_F(TFairShareUpdateTest, GangOperationsWithImprovedFairShareByFitFactorCompu
 
 TEST_F(TFairShareUpdateTest, GangOperationsWithSkewedResources)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
 
     // Create a tree with 2 pools
     auto rootElement = CreateRootElement();
@@ -1576,7 +1576,7 @@ TEST_F(TFairShareUpdateTest, GangOperationsWithSkewedResources)
 
 TEST_F(TFairShareUpdateTest, MultipleGangOperations)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
 
     // Create a tree with 2 pools
     auto rootElement = CreateRootElement();
@@ -1881,7 +1881,7 @@ TEST_F(TFairShareUpdateTest, FifoReorderingChecksAdaptiveEpsilonComponentwise)
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilization)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     // The FIFO pool's head gang demands the whole cluster and can never fit into the pool's guarantee,
@@ -1939,7 +1939,7 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilization)
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationDisabled)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto fifoPool = CreateSimplePool("FifoPool", /*strongGuaranteeCpu*/ 60.0);
@@ -1980,7 +1980,7 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationDisabl
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationForgetsEffectiveOrder)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto fifoPool = CreateSimplePool("FifoPool", /*strongGuaranteeCpu*/ 60.0);
@@ -2021,7 +2021,7 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationForget
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationRequiresTreeToAllowIt)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto fifoPool = CreateSimplePool("FifoPool", /*strongGuaranteeCpu*/ 60.0);
@@ -2056,7 +2056,7 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationRequir
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationRequiresStepFunction)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto fifoPool = CreateSimplePool("FifoPool", /*strongGuaranteeCpu*/ 60.0);
@@ -2095,7 +2095,7 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationRequir
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationRejectsOvershoot)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto fifoPool = CreateSimplePool("FifoPool", /*strongGuaranteeCpu*/ 60.0);
@@ -2133,7 +2133,7 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationReject
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationChecksResourcesComponentwise)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto fifoPool = CreateSimplePool("FifoPool", /*strongGuaranteeCpu*/ 60.0);
@@ -2174,7 +2174,7 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationChecks
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationAcceptsRunningGangAtBoundary)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     // No competitor: fair share beyond the guarantee makes the tail order observable.
@@ -2239,7 +2239,7 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationAccept
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationDefersLaterNonFittingOperations)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto fifoPool = CreateSimplePool("FifoPool", /*strongGuaranteeCpu*/ 60.0);
@@ -2297,7 +2297,7 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationDefers
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationStopsAtNonGang)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     // Contended, so the pool gets exactly its guarantee and the packing decides who is served.
@@ -2336,7 +2336,7 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationStopsA
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationKeepsOrderBehindNonGang)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     // No competitor here: the pool may claim the whole cluster, which makes the order of the children that
@@ -2376,7 +2376,7 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationKeepsO
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationChargesLimitsShare)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto fifoPool = CreateSimplePool("FifoPool", /*strongGuaranteeCpu*/ 60.0);
@@ -2416,7 +2416,7 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationCharge
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationChargesNothingForLimitedGang)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto fifoPool = CreateSimplePool("FifoPool", /*strongGuaranteeCpu*/ 60.0);
@@ -2457,7 +2457,7 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationCharge
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationAcrossFifoModes)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto fifoPool = CreateSimplePool("FifoPool", /*strongGuaranteeCpu*/ 60.0);
@@ -2511,7 +2511,7 @@ TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationAcross
 
 TEST_F(TFairShareUpdateTest, FifoChildrenReorderingForGuaranteeUtilizationUnderIntegralPool)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     // An integral pool prepares and caches fair share functions for its whole subtree and resets only
@@ -2711,7 +2711,7 @@ TEST_P(TFairShareUpdateParametrizedTest, FifoGangReceivesFullGpuGuaranteeAfterCp
 
 TEST_F(TFairShareUpdateTest, FifoFastPathEquivalence)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto fifoPool = CreateSimplePool("FifoPool");
@@ -2787,7 +2787,7 @@ TEST_F(TFairShareUpdateTest, FifoFastPathEquivalence)
 
 TEST_F(TFairShareUpdateTest, FifoFastPathEdgeCases)
 {
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
 
     auto makeResources = [] (int userSlots, double cpu, i64 memory) {
         TJobResources result;
@@ -2858,7 +2858,7 @@ TEST_F(TFairShareUpdateTest, FifoFastPathScaling)
 {
     constexpr int OperationCount = 2000;
 
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     auto fifoPool = CreateSimplePool("FifoPoolLarge");
@@ -2979,7 +2979,7 @@ TEST_P(TFairShareUpdateParametrizedTest, RelaxedPoolWithGuaranteeOvercommitment)
     // causes negative availableShare in UpdateRelaxedPoolIntegralShares.
     // Before the fix, this would violate the precondition of FloatingPointInverseLowerBound.
 
-    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100Cpu();
     auto rootElement = CreateRootElement();
 
     // Create pools with strong guarantees that sum to more than 100% when combined with demand
