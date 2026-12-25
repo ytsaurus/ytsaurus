@@ -152,6 +152,13 @@ public:
             ->Via(Bootstrap_->GetHydraFacade()->GetGuardedAutomatonInvoker(EAutomatonThreadQueue::GroundUpdateQueueManager));
     }
 
+    void SetFlushPausedForSnapshot(bool paused) override
+    {
+        YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
+
+        FlushPausedForSnapshot_ = paused;
+    }
+
     void BuildOrchid(IYsonConsumer* consumer) const
     {
         YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
@@ -264,6 +271,7 @@ public:
 private:
     TEnumIndexedArray<EGroundUpdateQueue, TPeriodicExecutorPtr> FlushExecutors_;
     TEnumIndexedArray<EGroundUpdateQueue, TTableUpdateQueueState> QueueStates_;
+    bool FlushPausedForSnapshot_ = false;
 
     TPeriodicExecutorPtr ProfilingExecutor_;
     TBufferedProducerPtr BufferedProducer_;
@@ -413,6 +421,7 @@ private:
             }
         }
         FlushExecutors_ = {};
+        FlushPausedForSnapshot_ = false;
     }
 
     void OnQueueFlush(EGroundUpdateQueue queue)
@@ -420,7 +429,7 @@ private:
         const auto& config = GetDynamicConfig();
         const auto& queueConfig = config->GetQueueConfig(queue);
 
-        if (queueConfig->PauseFlush) {
+        if (queueConfig->PauseFlush || FlushPausedForSnapshot_) {
             return;
         }
 
@@ -440,7 +449,7 @@ private:
             .Apply(BIND([queue, this, this_ = MakeStrong(this)] (const ISequoiaTransactionPtr& transaction) {
                 auto& queueState = QueueStates_[queue];
 
-                if (!queueState.IsFlushNeeded()) {
+                if (FlushPausedForSnapshot_ || !queueState.IsFlushNeeded()) {
                     return OKFuture;
                 }
 

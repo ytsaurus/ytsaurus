@@ -2409,6 +2409,12 @@ TFuture<TCellIdToConsistentStateMap> TClient::GetMasterConsistentState(const TGe
     ThrowUnimplemented("GetMasterConsistentState");
 }
 
+TFuture<TSequoiaSnapshotCutoff> TClient::CaptureSequoiaSnapshotCutoff(
+    const TCaptureSequoiaSnapshotCutoffOptions& /*options*/)
+{
+    ThrowUnimplemented("CaptureSequoiaSnapshotCutoff");
+}
+
 TFuture<void> TClient::ExitReadOnly(
     NHydra::TCellId cellId,
     const TExitReadOnlyOptions& options)
