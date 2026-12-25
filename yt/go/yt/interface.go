@@ -263,6 +263,10 @@ type LinkNodeOptions struct {
 	*PrerequisiteOptions
 }
 
+type ConcatenateOptions struct {
+	*TransactionOptions
+}
+
 type CypressClient interface {
 	// http:verb:"create"
 	// http:params:"path","type"
@@ -363,6 +367,21 @@ type CypressClient interface {
 		link ypath.YPath,
 		options *LinkNodeOptions,
 	) (id NodeID, err error)
+
+	// Concatenate concatenates tables or files into destination, which is created if it does not exist.
+	//
+	// Destination is overwritten, unless it has the append attribute.
+	//
+	// Many sources are concatenated in several batches, so for a sorted destination they must go in key order.
+	//
+	// http:verb:"concatenate"
+	// http:params:"source_paths","destination_path"
+	Concatenate(
+		ctx context.Context,
+		sources []ypath.YPath,
+		destination ypath.YPath,
+		options *ConcatenateOptions,
+	) (err error)
 }
 
 type StartTxOptions struct {

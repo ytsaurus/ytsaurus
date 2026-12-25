@@ -225,6 +225,15 @@ func (t *TxInterceptor) WriteRow(ctx context.Context, call *Call, next WriteRowI
 	return next(ctx, call)
 }
 
+func (t *TxInterceptor) Concatenate(
+	ctx context.Context,
+	sources []ypath.YPath,
+	destination ypath.YPath,
+	options *yt.ConcatenateOptions,
+) (err error) {
+	return Concatenate(ctx, &t.Encoder, t.BeginTx, sources, destination, options)
+}
+
 func (t *TxInterceptor) ReadTable(
 	ctx context.Context,
 	path ypath.YPath,

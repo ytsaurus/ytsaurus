@@ -497,6 +497,42 @@ func (e *Encoder) LinkNode(
 	return
 }
 
+func (e *Encoder) Concatenate(
+	ctx context.Context,
+	sources []ypath.YPath,
+	destination ypath.YPath,
+	opts *yt.ConcatenateOptions,
+) (err error) {
+	if opts == nil {
+		opts = &yt.ConcatenateOptions{}
+	}
+
+	srcPaths := make([][]byte, 0, len(sources))
+	for _, source := range sources {
+		srcPath, err := convertRichPath(source)
+		if err != nil {
+			return xerrors.Errorf("unable to serialize source path: %w", err)
+		}
+		srcPaths = append(srcPaths, srcPath)
+	}
+
+	dstPath, err := convertRichPath(destination)
+	if err != nil {
+		return xerrors.Errorf("unable to serialize destination path: %w", err)
+	}
+
+	req := &rpc_proxy.TReqConcatenateNodes{
+		SrcPaths:             srcPaths,
+		DstPath:              dstPath,
+		TransactionalOptions: convertTransactionOptions(opts.TransactionOptions),
+	}
+
+	call := e.newCall(MethodConcatenateNodes, NewConcatenateNodesRequest(req), nil)
+
+	// The server rejects retries by mutation id, so every attempt needs its own transaction.
+	return e.InvokeInTx(ctx, call, &rpc_proxy.TRspConcatenateNodes{})
+}
+
 var _ yt.FileClient = (*client)(nil)
 
 func (e *Encoder) WriteFile(
