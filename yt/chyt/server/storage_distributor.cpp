@@ -364,8 +364,16 @@ TTableSchemaPtr BuildTzAsTupleSchema(TTableSchemaPtr schema)
     std::vector<TColumnSchema> modifiedColumns = schema->Columns();
     bool modified = false;
     for (auto& column : modifiedColumns) {
-        if (HasTzType(column.LogicalType())) {
-            column.SetLogicalType(TaggedLogicalType(TzAsTupleTag, column.LogicalType()));
+        auto logicalType = column.LogicalType();
+
+        if (HasTzType(logicalType)) {
+            if (logicalType->GetMetatype() == ELogicalMetatype::Tagged && logicalType->AsTaggedTypeRef().GetTag() == LowCardinalityTag) {
+                THROW_ERROR_EXCEPTION(
+                    "\"tz_types_as_tuples\" and \"low_cardinality\" cannot be used simultaneously on a column %Qv",
+                    column.Name());
+            }
+
+            column.SetLogicalType(TaggedLogicalType(TzAsTupleTag, logicalType));
             modified = true;
         }
     }
@@ -926,10 +934,6 @@ public:
         }
 
         if (settings->LowCardinality->Mode != ELowCardinalityMode::None || settings->LowCardinality->RegExp) {
-            if (settings->TzTypesAsTuples) {
-                THROW_ERROR_EXCEPTION("\"tz_types_as_tuples\" and \"low_cardinality\" cannot be used simultaneously");
-            }
-
             Schema_ = BuildLowCardinalitySchema(storageContext, Schema_, Tables_);
         }
 
