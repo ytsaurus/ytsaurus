@@ -12,6 +12,11 @@ using namespace NYTree;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+std::string_view TRack::GetNameView() const
+{
+    return Name_;
+}
+
 std::string TRack::GetLowercaseObjectName() const
 {
     return Format("rack %Qv", GetName());

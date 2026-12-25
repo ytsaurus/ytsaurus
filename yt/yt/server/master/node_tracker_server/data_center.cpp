@@ -11,6 +11,11 @@ using namespace NYTree;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+std::string_view TDataCenter::GetNameView() const
+{
+    return Name_;
+}
+
 std::string TDataCenter::GetLowercaseObjectName() const
 {
     return Format("data center %Qv", GetName());

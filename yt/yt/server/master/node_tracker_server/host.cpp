@@ -15,6 +15,11 @@ using namespace NYTree;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+std::string_view THost::GetNameView() const
+{
+    return Name_;
+}
+
 std::string THost::GetLowercaseObjectName() const
 {
     return Format("host %Qv", GetName());
