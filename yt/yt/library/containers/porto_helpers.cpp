@@ -26,6 +26,13 @@ bool ContainsPathTraversal(TStringBuf value)
 
 } // namespace
 
+std::string MakePortoPlacePath(const std::string& path)
+{
+    YT_VERIFY(path.starts_with('/'));
+    // See PORTO-460 for the "///" prefix.
+    return path.starts_with("///") ? path : "//" + path;
+}
+
 TError CheckPortoContainerNameComponent(TStringBuf component)
 {
     if (component.Contains('/')) {

@@ -320,6 +320,9 @@ void TJobProxyInternalConfig::Register(TRegistrar registrar)
     registrar.Parameter("root_path", &TThis::RootPath)
         .Default();
 
+    registrar.Parameter("job_root_path_on_host", &TThis::JobRootPathOnHost)
+        .Default();
+
     registrar.Parameter("sidecar_root_paths", &TThis::SidecarRootPaths)
         .Default();
 

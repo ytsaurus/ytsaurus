@@ -1826,9 +1826,8 @@ IUserJobEnvironmentPtr TJobProxy::CreateUserJobEnvironment(const TJobSpecEnviron
         .Places = {NFS::CombinePaths(Config_->SlotPath, GetSandboxRelPath(ESandboxKind::PortoPlace))},
     };
 
-    if (!Config_->RestrictPortoPlace) {
-        // COMPAT(yuryalekseev): Remove this after tasklets move to using default place.
-        environmentOptions.Places.push_back(AnyTarget);
+    if (!Config_->RestrictPortoPlace && Config_->JobRootPathOnHost) {
+        environmentOptions.Places.push_back(NFS::CombinePaths(*Config_->JobRootPathOnHost, AnyTarget));
     }
 
     if (options.EnableCoreDumps) {

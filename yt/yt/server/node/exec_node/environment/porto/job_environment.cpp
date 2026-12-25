@@ -653,8 +653,11 @@ private:
 
     void EnrichJobEnvironmentConfig(int /*slotIndex*/, TNonNullPtr<NJobProxy::TJobProxyInternalConfig> jobProxyConfig) const override
     {
-        // Porto uses the first entry in the job's place policy verbatim for volumes with no explicit place.
+        // Porto interprets paths in the job's place policy in the host namespace.
         jobProxyConfig->SlotPath = NFS::JoinPaths(RootPathOnHost_, jobProxyConfig->SlotPath);
+        if (jobProxyConfig->RootPath) {
+            jobProxyConfig->JobRootPathOnHost = NFS::JoinPaths(RootPathOnHost_, *jobProxyConfig->RootPath);
+        }
     }
 
     TJobWorkspaceBuilderPtr CreateJobWorkspaceBuilder(

@@ -218,6 +218,30 @@ class TestPortoUserJobRootLayers(TestPortoLayersBase):
         )
 
     @authors("krasovav")
+    def test_vanilla_porto_place_with_root_layer(self):
+        from porto import Connection
+
+        op = run_test_vanilla(
+            with_breakpoint("portoctl get self absolute_name >&2 && portoctl get self place >&2 && BREAKPOINT"),
+            task_patch={
+                "layer_paths": [ROOTFS_LAYER_PATH],
+                "enable_porto": "isolate",
+                "restrict_porto_place": False,
+            },
+        )
+
+        job_id, = wait_breakpoint(op)
+        try:
+            wait(lambda: op.read_stderr(job_id).count(b"\n") >= 2)
+            container, policy = op.read_stderr(job_id).decode().splitlines()
+            slot_place, root_place = policy.split(";")
+            assert slot_place.endswith("/porto_place")
+            assert root_place == os.path.join(Connection().ConvertPath("/", container, "/"), "***")
+        finally:
+            release_breakpoint(job_id=job_id)
+        op.track()
+
+    @authors("krasovav")
     def test_sandbox_disk_quota_requires_job_root_layers(self):
         op = run_test_vanilla(
             events_on_fs().notify_event_cmd("quota_job_started"),

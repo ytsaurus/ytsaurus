@@ -435,6 +435,9 @@ struct TJobProxyInternalConfig
     //! Path for container root, if root volume is already prepared.
     std::optional<std::string> RootPath;
 
+    //! Absolute path to the root filesystem of the user job container on the Porto host.
+    std::optional<std::string> JobRootPathOnHost;
+
     //! Prepared root volume paths indexed by sidecar name.
     THashMap<std::string, std::string> SidecarRootPaths;
 

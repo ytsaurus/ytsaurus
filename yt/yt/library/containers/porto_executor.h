@@ -62,7 +62,7 @@ struct TRunnableContainerSpec
     std::optional<TRootFS> RootFS;
     std::vector<TBind> Binds;
 
-    //! Allowed places for creation of volumes and layers. "***" means any place.
+    //! Paths or masks in the Porto host namespace. The first entry is the default place.
     std::vector<std::string> Places;
 };
 
@@ -114,6 +114,7 @@ struct IPortoExecutor
     // Starts polling a given container, returns future with exit code of finished process.
     virtual TFuture<int> PollContainer(const std::string& container) = 0;
 
+    //! An explicit "place" property uses Porto's "///" prefix for the calling container's root.
     virtual TFuture<std::string> CreateVolume(
         const std::string& path,
         const THashMap<std::string, std::string>& properties) = 0;
@@ -128,6 +129,7 @@ struct IPortoExecutor
     virtual TFuture<std::vector<std::string>> ListVolumePaths() = 0;
     virtual TFuture<std::vector<TVolumeSpec>> GetVolumes() = 0;
 
+    //! Layer requests take a "///"-prefixed place, or an empty string for the default.
     virtual TFuture<void> ImportLayer(
         const std::string& archivePath,
         const std::string& layerId,
