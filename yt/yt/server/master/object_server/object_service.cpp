@@ -2100,23 +2100,29 @@ private:
         const auto& context = subrequest->RpcContext;
 
         if (response.Origin != EMutationResponseOrigin::Commit) {
-            const auto& responseKeeper = Bootstrap_->GetHydraFacade()->GetResponseKeeper();
-            auto mutationId = context->GetMutationId();
-            if (mutationId != NullMutationId) {
+            if (auto mutationId = context->GetMutationId(); mutationId != NullMutationId) {
+                const auto& responseKeeper = Bootstrap_->GetHydraFacade()->GetResponseKeeper();
                 auto sequenceNumber = responseKeeper->GetGroundUpdateQueueSequenceNumber(mutationId);
-                if (sequenceNumber) {
+                if (sequenceNumber == response.GroundUpdateQueueSequenceNumber) {
+                    if (sequenceNumber) {
+                        subrequest->GroundUpdateQueueSequenceNumber = *sequenceNumber;
+                    }
+                } else {
                     // We should have patched it before.
                     if (!response.GroundUpdateQueueSequenceNumber) {
-                        YT_LOG_ALERT("Mutation response is missing GroundUpdateQueueSequenceNumber "
-                            "(MutationId: %v: GroundUpdateQueueSequenceNumber: %v, Origin: %v)",
+                        YT_LOG_ALERT("Mutation response is missing GroundUpdateQueueSequenceNumber (MutationId: %v, ResponseKeeperGroundUpdateQueueSequenceNumber: %v, Origin: %v)",
                             mutationId,
                             sequenceNumber,
                             response.Origin);
                         subrequest->GroundUpdateQueueSequenceNumber = *sequenceNumber;
-                    }
-                    if (response.GroundUpdateQueueSequenceNumber && response.GroundUpdateQueueSequenceNumber != sequenceNumber) {
-                        YT_LOG_ALERT("GroundUpdateQueueSequenceNumber is different in response keeper and mutation response"
-                            "(MutationId: %v: ResponserGroundUpdateQueueSequenceNumber: %v, ResponseKeeperGroundUpdateQueueSequenceNumber: %v)",
+                    } else if (!sequenceNumber) {
+                        YT_LOG_ALERT("Response keeper is missing GroundUpdateQueueSequenceNumber (MutationId: %v, MutationResponseGroundUpdateQueueSequenceNumber: %v, Origin: %v)",
+                            mutationId,
+                            response.GroundUpdateQueueSequenceNumber,
+                            response.Origin);
+                        subrequest->GroundUpdateQueueSequenceNumber = *response.GroundUpdateQueueSequenceNumber;
+                    } else {
+                        YT_LOG_ALERT("GroundUpdateQueueSequenceNumber differs between response keeper and mutation response (MutationId: %v, MutationResponseGroundUpdateQueueSequenceNumber: %v, ResponseKeeperGroundUpdateQueueSequenceNumber: %v)",
                             mutationId,
                             response.GroundUpdateQueueSequenceNumber,
                             sequenceNumber);
@@ -2130,7 +2136,7 @@ private:
             context->SetRequestInfo();
             context->SetResponseInfo("KeptResponse: %v", true);
             context->Reply(response.Data);
-        }  else if (response.GroundUpdateQueueSequenceNumber) {
+        } else if (response.GroundUpdateQueueSequenceNumber) {
             subrequest->GroundUpdateQueueSequenceNumber = *response.GroundUpdateQueueSequenceNumber;
         }
 
