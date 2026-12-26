@@ -133,6 +133,61 @@ TEST(TFleaDeltaTest, ParallelArrays)
     CheckRoundTrip(base.SerializeAsString(), value.SerializeAsString());
 }
 
+TEST(TFleaDeltaTest, InsertedArrayWorkBudget)
+{
+    auto make = [] (ui32 count) {
+        NTest::TRow row;
+        row.set_key(count);
+        for (ui32 index = 1; index <= count; ++index) {
+            row.add_keys(index);
+            row.add_weights(index);
+            row.add_metrics(index);
+        }
+        NTest::TCurrent message;
+        for (int rowIndex = 0; rowIndex < 128; ++rowIndex) {
+            *message.add_rows() = row;
+        }
+        return message.SerializeAsString();
+    };
+
+    const auto base = make(1);
+    const auto value = make(512);
+    const auto body = NDetail::EncodeArrays(base, value, TEncoderOptions{}.MaxMatchProbes);
+    ASSERT_FALSE(body.empty());
+    EXPECT_EQ(ApplyPatch(base, MakeFrame(base, body)), value);
+
+    // Reusing a larger template and writing the inserted cells together exceed the budget.
+    const auto larger = make(64);
+    EXPECT_TRUE(NDetail::EncodeArrays(larger, value, TEncoderOptions{}.MaxMatchProbes).empty());
+    CheckDecodeError(larger, MakeFrame(larger, body));
+    EXPECT_EQ(ApplyPatch(larger, ComputePatch(larger, value), value.size()), value);
+}
+
+TEST(TFleaDeltaTest, ShiftedWordSeries)
+{
+    auto make = [] (ui32 start) {
+        std::string data(4_KB, 'x');
+        for (ui32 index = start; index < start + 250; ++index) {
+            const ui64 word = HostToLittle(ui64{index} * 0x010101);
+            data.append(reinterpret_cast<const char*>(&word), sizeof(word));
+        }
+        return data;
+    };
+
+    auto check = [] (std::string_view base, std::string_view value) {
+        const auto patch = ComputePatch(base, value);
+        ASSERT_TRUE(patch);
+        EXPECT_EQ(ApplyPatch(base, patch), value);
+        // Two edits suffice to shift the whole sequence by one record.
+        EXPECT_LE(patch->size(), 32u);
+    };
+
+    const auto first = make(1);
+    const auto second = make(2);
+    check(first, second);
+    check(second, first);
+}
+
 TEST(TFleaDeltaTest, RepeatedAndStridedWordEdits)
 {
     for (ui32 step : {0, 4, 31, 128}) {

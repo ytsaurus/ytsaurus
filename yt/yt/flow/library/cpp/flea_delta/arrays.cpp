@@ -61,18 +61,11 @@ struct TColumn
             if (k == MaxPath || data.size() < 4 * count + 2) {
                 break;
             }
-            // A short wrapper has one tag byte and one length byte.
-            const auto tag = static_cast<ui8>(data[0]);
-            if (tag >= 8 && (tag & 0x87) == 2 && data.size() < 130 && static_cast<ui8>(data[1]) == data.size() - 2) {
-                Tags[k] = tag;
-                data.remove_prefix(2);
-            } else {
-                std::string_view next;
-                if (!ReadArray(data, Tags[k], next) || !data.empty()) {
-                    break;
-                }
-                data = next;
+            std::string_view next;
+            if (!ReadArray(data, Tags[k], next) || !data.empty()) {
+                break;
             }
+            data = next;
         }
         return Depth != 0;
     }
@@ -226,6 +219,11 @@ struct TTable
         return false;
     }
 
+    ui32 GetCellCount(ui32 rows) const
+    {
+        return rows * (Size + 1);
+    }
+
     bool SameShape(const TTable& other) const
     {
         if (KeyTag != other.KeyTag || Size != other.Size || Suffix != other.Suffix) {
@@ -247,23 +245,19 @@ struct TTable
         if (!wire.starts_with(base.Prefix)) {
             return false;
         }
-        Prefix = base.Prefix;
-        wire.remove_prefix(Prefix.size());
+        wire.remove_prefix(base.Prefix.size());
         TField key{};
         if (!ReadWireField(wire, key) || key.Tag != base.KeyTag) {
             return false;
         }
-        KeyTag = key.Tag;
         Keys = key.Payload();
         if (Keys == base.Keys) {
             Rows = base.Rows;
         } else if (!CountKeys(Keys)) {
             return false;
         }
-        Size = base.Size;
-        for (ui32 c = 0; c < Size; ++c) {
+        for (ui32 c = 0; c < base.Size; ++c) {
             const auto& pattern = base.Columns[c];
-            auto& col = Columns[c];
             std::string_view span;
             for (ui32 k = 0; k < pattern.Depth; ++k) {
                 ui32 tag;
@@ -276,10 +270,9 @@ struct TTable
             if (span.size() != Rows * pattern.Width) {
                 return false;
             }
-            col.Data = span;
-            col.Width = pattern.Width;
+            Columns[c].Data = span;
+            Columns[c].Width = pattern.Width;
         }
-        Suffix = wire;
         return wire == base.Suffix;
     }
 };
@@ -387,23 +380,17 @@ enum EArrayAction : ui32
 
 // For unchanged keys, patch a copy in place. Otherwise merge the sorted keys
 // and rebuild the columns in scratch storage while writing the key vector.
-template <bool Paired, bool Fixed = false, class TStream>
+template <bool Paired, class TStream>
 Y_NO_INLINE bool TransferColumns(TStream& s, TArrayEdits& codec, const TTable& base,
-    const TTable* value, TOutput* out, std::string_view wire, TWorkBudget& budget)
+    const TTable* value, TOutput* out, const TField& field, TWorkBudget& budget)
 {
     constexpr bool Reading = TStream::Reading;
     const ui32 columns = Paired ? 2 : base.Size;
     const ui32 n = base.Rows;
     const ui32 m = value ? value->Rows : 0;
     const ui32 all = (1u << columns) - 1;
-    bool shifts = value && base.Keys != value->Keys;
-    if constexpr (Fixed) {
-        s.Advance(1);
-        shifts = false;
-    } else {
-        shifts = s.Bits(shifts, 1);
-    }
-    if (!budget.Take((Reading ? n : (n + m)) * (columns + 1))) {
+    const bool shifts = s.Bits(value && base.Keys != value->Keys, 1);
+    if (!budget.Take(base.GetCellCount(n + m))) {
         return false;
     }
 
@@ -419,12 +406,15 @@ Y_NO_INLINE bool TransferColumns(TStream& s, TArrayEdits& codec, const TTable& b
     ui32 offsets[MaxColumns]{};
     ui32 stride = 0;
     auto keys = base.Keys;
-    size_t length = 0;
+    size_t fieldLength = 0;
+    size_t keysLength = 0;
     if constexpr (Reading) {
         if (shifts) {
+            AppendNumber(*out, field.Tag, 0);
+            fieldLength = out->BeginLength();
             out->Append(base.Prefix);
             AppendNumber(*out, base.KeyTag, 0);
-            length = out->BeginLength();
+            keysLength = out->BeginLength();
             for (ui32 k = 0; k < columns; ++k) {
                 offsets[k] = stride * MaxRows;
                 stride += base.Columns[k].GetWidth<Paired>();
@@ -432,8 +422,8 @@ Y_NO_INLINE bool TransferColumns(TStream& s, TArrayEdits& codec, const TTable& b
             codec.Scratch.Resize(stride * MaxRows);
             scratch = codec.Scratch.Data();
         } else {
-            direct = out->Extend(wire.size());
-            std::memcpy(direct, wire.data(), wire.size());
+            direct = out->Extend(field.Size);
+            std::memcpy(direct, field.Data, field.Size);
         }
     }
 
@@ -544,7 +534,7 @@ Y_NO_INLINE bool TransferColumns(TStream& s, TArrayEdits& codec, const TTable& b
         if (insert) {
             const ui64 key = codec.Key(s, value ? newKeys[j] : 0);
             if constexpr (Reading) {
-                Require(budget.Take(columns + 1));
+                Require(budget.Take(base.GetCellCount(1)));
                 AppendNumber(*out, key, 0);
             }
         } else if constexpr (Reading) {
@@ -562,7 +552,7 @@ Y_NO_INLINE bool TransferColumns(TStream& s, TArrayEdits& codec, const TTable& b
             const auto next = value ? value->Columns[k].At<Paired>(j) : 0;
             const auto word = edit ? codec.Word(s, k, col.GetWidth<Paired>(), old, next) : old;
             if constexpr (Reading) {
-                auto* dst = shifts ? scratch + offsets[k] : direct + (col.Data.data() - wire.data());
+                auto* dst = shifts ? scratch + offsets[k] : direct + (col.Data.data() - field.Data);
                 if (col.GetWidth<Paired>() == 4) {
                     WriteUnaligned<ui32>(dst + 4 * j, HostToLittle(static_cast<ui32>(word)));
                 } else {
@@ -577,30 +567,16 @@ Y_NO_INLINE bool TransferColumns(TStream& s, TArrayEdits& codec, const TTable& b
         if (shifts) {
             copy(n - i);
             Require(keys.empty() && j);
-            out->EndLength(length);
+            out->EndLength(keysLength);
             for (ui32 k = 0; k < columns; ++k) {
                 const auto& col = base.Columns[k];
                 col.Write(*out, {scratch + offsets[k], j * col.GetWidth<Paired>()});
             }
             out->Append(base.Suffix);
+            out->EndLength(fieldLength);
         }
     }
     return true;
-}
-
-template <class TStream>
-bool TransferTable(TStream& s, TArrayEdits& codec, const TTable& base,
-    const TTable* value, TOutput* out, std::string_view wire, TWorkBudget& budget)
-{
-    if constexpr (TStream::Reading) {
-        if (base.Size == 2 && base.Columns[0].Width == 4 && base.Columns[1].Width == 4) {
-            if (!(s.Look() & 1)) {
-                return TransferColumns<true, true>(s, codec, base, value, out, wire, budget);
-            }
-            return TransferColumns<true>(s, codec, base, value, out, wire, budget);
-        }
-    }
-    return TransferColumns<false>(s, codec, base, value, out, wire, budget);
 }
 
 constexpr ui32 LongSkip = 8;
@@ -703,14 +679,13 @@ std::string EncodeArrays(std::string_view base, std::string_view value, ui32 pro
         }
         gap = 0;
     };
-    bool waste = false;
     auto span = [&] (ui32 oldCount, ui32 newCount) {
         header(Span);
         s.Number(oldCount, 3);
         s.Put(newCount != 0, 1);
         if (!newCount) {
             src += oldCount;
-            return;
+            return true;
         }
         TTable added;
         TStackVec<ui64, 32> keys;
@@ -719,9 +694,8 @@ std::string EncodeArrays(std::string_view base, std::string_view value, ui32 pro
             added.Prefix.size() <= 32 && pattern.SameShape(added) && added.GetKeys(keys);
         s.Put(insert, 1);
         if (insert) {
-            if (!budget.Take(before[sample].Size)) {
-                waste = true;
-                return;
+            if (!budget.Take(before[sample].Size + pattern.GetCellCount(added.Rows))) {
+                return false;
             }
             if (!havePattern) {
                 s.WriteLong(before[sample].Data - base.data());
@@ -744,16 +718,15 @@ std::string EncodeArrays(std::string_view base, std::string_view value, ui32 pro
             used = true;
             src += oldCount;
             ++dst;
-            return;
+            return true;
         }
         const auto old = GetWireRange(before, src, src + oldCount);
         const auto next = GetWireRange(after, dst, dst + newCount);
-        auto data = old.empty() || next.empty() ? std::string{} : EncodeQuick(old, next, probes);
+        auto data = old.empty() ? std::string{} : EncodeQuick(old, next, probes);
         const bool raw = data.empty() || data.size() >= next.size();
         const std::string_view bytes = raw ? next : std::string_view(data);
         if (raw && bytes.size() > 96) {
-            waste = true;
-            return;
+            return false;
         }
         s.Put(raw, 1);
         s.WriteLong(bytes.size());
@@ -762,11 +735,12 @@ std::string EncodeArrays(std::string_view base, std::string_view value, ui32 pro
         }
         src += oldCount;
         dst += newCount;
+        return true;
     };
     TTable table;
     TTable fresh;
     while (src < before.size() || dst < after.size()) {
-        if (waste || !budget.Take()) {
+        if (!budget.Take()) {
             return {};
         }
         if (src < before.size() && dst < after.size() && before[src].Wire() == after[dst].Wire()) {
@@ -786,26 +760,25 @@ std::string EncodeArrays(std::string_view base, std::string_view value, ui32 pro
                 while (b < after.size() && after[b].Tag == tag) {
                     ++b;
                 }
-                span(a - src, b - dst);
+                if (!span(a - src, b - dst)) {
+                    return {};
+                }
                 continue;
             }
         }
         tail.Update(before, src);
         const auto [act, count] = Choose(before, after, src, dst, tail.End, /*matchByKey*/ true);
-        if (act == Remove) {
-            span(count, 0);
-            continue;
-        }
         if (act != Update && act != TakeFromTail) {
-            if (after[dst].Tag != group || count > 16) {
-                span(0, count);
-            } else {
+            if (act == Remove) {
+                span(count, 0);
+            } else if (after[dst].Tag == group && count <= 16) {
                 for (ui32 i = 0; i < count; ++i) {
-                    span(0, 1);
-                    if (waste) {
+                    if (!span(0, 1)) {
                         return {};
                     }
                 }
+            } else if (!span(0, count)) {
+                return {};
             }
             continue;
         }
@@ -824,7 +797,7 @@ std::string EncodeArrays(std::string_view base, std::string_view value, ui32 pro
                 s.WriteLong(before[from].Data - base.data());
             }
             if (!copy) {
-                if (!TransferTable(s, edits, table, &fresh, nullptr, original.Payload(), budget)) {
+                if (!TransferColumns<false>(s, edits, table, &fresh, nullptr, original, budget)) {
                     return {};
                 }
                 used = true;
@@ -846,10 +819,12 @@ std::string EncodeArrays(std::string_view base, std::string_view value, ui32 pro
                 ++b;
             }
         }
-        span(a - src, b - dst);
+        if (!span(a - src, b - dst)) {
+            return {};
+        }
     }
     s.Put(0, 1);
-    return used && !waste ? std::move(s).Finish() : std::string{};
+    return used ? std::move(s).Finish() : std::string{};
 }
 
 void DecodeArrays(std::string_view base, std::string_view padded, TOutput& out)
@@ -912,7 +887,6 @@ void DecodeArrays(std::string_view base, std::string_view padded, TOutput& out)
                     auto source = base.substr(offset);
                     Require(ReadWireField(source, sample) && sample.Kind() == 2 && pattern.Parse(sample.Payload()));
                 }
-                Require(budget.Take(sample.Size));
                 AppendNumber(out, sample.Tag, 0);
                 const auto length = out.BeginLength();
                 const ui32 size = s.Number(0, 3);
@@ -921,7 +895,7 @@ void DecodeArrays(std::string_view base, std::string_view padded, TOutput& out)
                     *out.Extend(1) = s.Get(8);
                 }
                 const auto num = s.Number(0, 2) + 1;
-                Require(num <= MaxRows);
+                Require(num <= MaxRows && budget.Take(sample.Size + pattern.GetCellCount(num)));
                 AppendNumber(out, pattern.KeyTag, 0);
                 const auto start = out.BeginLength();
                 for (ui32 i = 0; i < num; ++i) {
@@ -977,13 +951,10 @@ void DecodeArrays(std::string_view base, std::string_view padded, TOutput& out)
             out.Append(field.Wire());
         } else {
             Require(field.Kind() == 2 && table.Parse(field.Payload()));
-            if (s.Look() & 1) {
-                AppendNumber(out, field.Tag, 0);
-                const auto length = out.BeginLength();
-                Require(TransferTable(s, edits, table, nullptr, &out, field.Payload(), budget));
-                out.EndLength(length);
+            if (table.Size == 2 && table.Columns[0].Width == 4 && table.Columns[1].Width == 4) {
+                Require(TransferColumns<true>(s, edits, table, nullptr, &out, field, budget));
             } else {
-                Require(TransferTable(s, edits, table, nullptr, &out, field.Wire(), budget));
+                Require(TransferColumns<false>(s, edits, table, nullptr, &out, field, budget));
             }
         }
     } while (s.Get(1));

@@ -98,10 +98,22 @@ std::string EncodeBody(std::string_view base, std::string_view value, const TEnc
     };
     const bool fast = options.Mode == EEncoderMode::Fast;
     if (fast && base.size() >= 256) {
-        // Long series can also arise from a shift. Compare those with the ordinary encodings.
         if (base.size() == value.size() && base.size() >= 4_KB) {
             consider(NDetail::EncodeSeries(base, value));
             if (!body.empty() && body.size() <= 4_KB + 1) {
+                // A shift can look like a regular series. Look in both directions
+                // within the number of literal bytes the series would cost.
+                constexpr size_t MinMatch = 16;
+                if (body.size() > MinMatch) {
+                    const auto offset = NDetail::CommonPrefix(base, value);
+                    const auto before = base.substr(offset, body.size());
+                    const auto after = value.substr(offset, body.size());
+                    if (before.find(after.substr(0, MinMatch)) != std::string_view::npos ||
+                        after.find(before.substr(0, MinMatch)) != std::string_view::npos)
+                    {
+                        consider(NDetail::EncodeQuick(base, value, options.MaxMatchProbes));
+                    }
+                }
                 return body;
             }
         }
