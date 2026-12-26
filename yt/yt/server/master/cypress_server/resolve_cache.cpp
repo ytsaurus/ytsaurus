@@ -134,7 +134,7 @@ std::optional<TResolveCache::TResolveResult> TResolveCache::TryResolve(const TYP
                 return std::nullopt;
             }
 
-            auto key = tokenizer.GetToken();
+            const auto& key = tokenizer.GetLiteralValue();
             auto it = mapPayload->KeyToChild.find(key);
             if (it == mapPayload->KeyToChild.end()) {
                 return std::nullopt;
