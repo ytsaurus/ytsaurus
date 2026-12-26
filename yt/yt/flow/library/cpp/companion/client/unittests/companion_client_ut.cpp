@@ -75,6 +75,7 @@ TEST(TCompanionClientTest, ParseTCompanionStatus)
         }
     )"""")));
     EXPECT_FALSE(result->SupportsThrottlerCallbacks);
+    EXPECT_EQ(result->MaxBatchRequestSize, MaxCompanionBatchRpcSize);
     auto computation1 = result->Computations[TComputationId("computation_id_1")];
     EXPECT_EQ(ECompanionComputationType::Source, computation1->CompanionComputationType);
     auto computation2 = result->Computations[TComputationId("computation_id_2")];
@@ -365,21 +366,21 @@ TEST(TCompanionClientTest, StreamingRetryPreservesRequestForLateSerialization)
     }
 }
 
+class TMetricsReporter
+    : public IExternalPerformanceMetricsReporter
+{
+public:
+    void SetMemoryUsage(size_t /*memoryUsage*/) override
+    { }
+
+    void AddCpuTime(TDuration /*cpuTime*/) override
+    { }
+};
+
 TEST_F(TCompanionAttemptTest, BindsEachRetryAndJobRecoverySeparately)
 {
     auto client = CreateClient(/*retries*/ 2, TDuration::Seconds(20));
     EXPECT_TRUE(client->GetCompanionInfo()->SupportsThrottlerCallbacks);
-
-    class TMetricsReporter
-        : public IExternalPerformanceMetricsReporter
-    {
-    public:
-        void SetMemoryUsage(size_t /*memoryUsage*/) override
-        { }
-
-        void AddCpuTime(TDuration /*cpuTime*/) override
-        { }
-    };
 
     auto reporter = New<TMetricsReporter>();
     auto request = New<TCompanionProcessRequest>();
@@ -457,6 +458,7 @@ public:
     TBatchSizeLimitTestService()
         : TServiceBase(GetSyncInvoker(), TCompanionProxy::GetDescriptor(), NLogging::TLogger("BatchSizeLimitTest"))
     {
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(CompanionInfo));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(ProcessBatch));
     }
 
@@ -468,10 +470,26 @@ public:
 private:
     std::atomic<int> AttemptCount_ = 0;
 
+    DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, CompanionInfo)
+    {
+        response->set_status(NProto::NCompanion::RS_OK);
+        response->set_payload("{max_batch_request_size=512;}");
+        context->Reply();
+    }
+
     DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, ProcessBatch)
     {
         ++AttemptCount_;
         *response->mutable_request_id() = request->request_id();
+        if (request->Attachments().empty()) {
+            *response->mutable_job_id() = request->job_id();
+            response->mutable_metrics()->set_allocated_bytes(0);
+            response->mutable_metrics()->set_cpu_time_ns(0);
+            response->set_status(NProto::NCompanion::RS_OK);
+            response->Attachments().push_back(TSharedRef::FromString(std::string(1_KB, 'x')));
+            context->Reply();
+            return;
+        }
         response->Attachments().push_back(TSharedRef::FromString(std::string("payload")));
         const auto bodySize = response->ByteSizeLong();
         ValidateCompanionBatchRpcSize(bodySize, response->Attachments(), bodySize);
@@ -553,6 +571,18 @@ TEST(TCompanionClientTest, AggregateRequestLimitAndRemoteBatchSizeLimitError)
         client->DoProcessWithCompanionSync(request, nullptr),
         EErrorCode::CompanionBatchTooLarge);
     EXPECT_EQ(service->GetAttemptCount(), 1);
+
+    // The peer's smaller receive budget only limits requests, including metadata.
+    EXPECT_EQ(client->GetCompanionInfo()->MaxBatchRequestSize, SmallLimit);
+    EXPECT_THROW_WITH_ERROR_CODE(
+        client->DoProcessWithCompanionSync(request, nullptr),
+        EErrorCode::CompanionBatchTooLarge);
+    EXPECT_EQ(service->GetAttemptCount(), 1);
+
+    request->ExternalStates.clear();
+    auto response = client->DoProcessWithCompanionSync(request, New<TMetricsReporter>());
+    EXPECT_EQ(response->Status, ECompanionResponseStatus::Ok);
+    EXPECT_EQ(service->GetAttemptCount(), 2);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

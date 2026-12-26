@@ -27,6 +27,8 @@
 
 #include <library/cpp/yt/yson_string/convert.h>
 
+#include <algorithm>
+
 namespace NYT::NFlow::NCompanion {
 
 using NYT::FromProto;
@@ -51,6 +53,10 @@ void TCompanionInfo::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("supports_throttler_callbacks", &TThis::SupportsThrottlerCallbacks)
         .Default(false);
+    registrar.Parameter("max_batch_request_size", &TThis::MaxBatchRequestSize)
+        .Default(MaxCompanionBatchRpcSize)
+        .DontSerializeDefault()
+        .GreaterThan(0);
     registrar.Parameter("computations", &TThis::Computations)
         .Default();
 }
@@ -198,6 +204,7 @@ TCompanionClient::TCompanionClient(
     size_t maxBatchRpcSize)
     : Transport_(config.Transport)
     , MaxBatchRpcSize_(maxBatchRpcSize)
+    , MaxBatchRequestSize_(maxBatchRpcSize)
     , Timeout_(timeout)
     , ProcessBatchTimeout_(processBatchTimeout)
     , BackoffOptions_(backoffOptions)
@@ -337,7 +344,10 @@ TCompanionResponsePtr TCompanionClient::DoProcessWithCompanionSync(
     }
 
     if (useAttachments) {
-        ValidateCompanionBatchRpcSize(request->ByteSizeLong(), request->Attachments(), MaxBatchRpcSize_);
+        ValidateCompanionBatchRpcSize(
+            request->ByteSizeLong(),
+            request->Attachments(),
+            MaxBatchRequestSize_.load());
     }
 
     bool invoked = false;
@@ -490,7 +500,8 @@ TCompanionInfoPtr TCompanionClient::GetCompanionInfo()
     YT_TLOG_DEBUG("Received companion info response from companion")
         .With("Status", responseStatus)
         .With("YsonPayload", ysonPayload);
-    TCompanionInfoPtr result = NYT::NYTree::ConvertTo<TCompanionInfoPtr>(ysonPayload);
+    auto result = NYT::NYTree::ConvertTo<TCompanionInfoPtr>(ysonPayload);
+    MaxBatchRequestSize_.store(std::min(MaxBatchRpcSize_, result->MaxBatchRequestSize));
     return result;
 }
 

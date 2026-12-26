@@ -104,7 +104,7 @@ func (p *Pipeline) Run(opts ...ServerOption) error {
 	if err != nil {
 		return err
 	}
-	if len(p.resources) == 0 {
+	if len(p.resources) == 0 && server.config.WorkerPID == 0 {
 		return server.Start()
 	}
 

@@ -8,13 +8,13 @@ This page describes **unit testing** of the [computations](../../flow/concepts/g
 
 ## General testing architecture {#architecture}
 
-In production, the C++ [worker](../../flow/concepts/glossary.md#worker) sends gRPC requests to the [companion](../../flow/concepts/companion.md), passing [messages](../../flow/concepts/glossary.md#message), [timers](../../flow/concepts/glossary.md#timer), visits, [states](state.md), and [watermarks](../../flow/concepts/watermarks.md). The companion parses the request, builds a `flow.Job` and a `flow.Runtime` from it, and calls the Process Function of the registered computation.
+In production, the C++ [worker](../../flow/concepts/glossary.md#worker) sends RPC requests to the [companion](../../flow/concepts/companion.md), passing [messages](../../flow/concepts/glossary.md#message), [timers](../../flow/concepts/glossary.md#timer), visits, [states](state.md), and [watermarks](../../flow/concepts/watermarks.md). The companion parses the request, builds a `flow.Job` and a `flow.Runtime` from it, and calls the Process Function of the registered computation.
 
 In unit tests, the worker’s place is taken by `flowtest.Harness` from the [`flowtest`]({{source-root}}/yt/go/flow/flowtest) package. The harness stores what the worker reports to the companion — the streams, the key schema, the declared states, and the parameters — and runs the computation through the same job, the same runtime, and the same dispatching as the companion server does, down to rendering the response into the wire format. As a result, a message to an undeclared stream or a key that cannot be encoded fails in the unit test rather than in the job.
 
 The value under test is the same `*flow.Computation` that is registered in the pipeline: the harness is given the result of `flow.NewRowComputation` or a related constructor, and a source differs from a transform only in what created it — you don’t need to tell the harness about that separately.
 
-Unit tests need no cluster, no gRPC connection, and no `flow_server`. Tests are written with the standard `testing` package; the examples use [testify](https://github.com/stretchr/testify) (`require`) for assertions.
+Unit tests need no cluster, no RPC connection, and no `flow_server`. Tests are written with the standard `testing` package; the examples use [testify](https://github.com/stretchr/testify) (`require`) for assertions.
 
 ## Dependencies {#dependencies}
 
@@ -281,7 +281,7 @@ The test inherits from `FlowTestGoBase` and sets the `GO_COMPANION_BINARY` attri
 | Attribute | Description |
 |---------|----------|
 | `GO_COMPANION_BINARY` | The path to the Go pipeline binary: the same binary is both the runner and the companion. |
-| `VANILLA_WORKER_PORT_COUNT` | The number of ports per worker; `3` by default — rpc, monitoring, and the port the worker brings the companion up on. |
+| `VANILLA_WORKER_PORT_COUNT` | The number of ports per worker; `3` by default for RPC, monitoring, and the companion's TCP listener. A companion using a Unix domain socket leaves the third port unused. |
 
 The pipeline is started by the `start_flow_process_federation` method, which is given the spec through the `--config` argument; the base class sets `--flow-bin` itself. For a local federation, it also writes the path to the built binary into the companion resources, so that the worker starts it from disk.
 

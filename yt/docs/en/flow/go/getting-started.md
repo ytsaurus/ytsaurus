@@ -1,6 +1,6 @@
 # Getting started with {{product-name}} Flow (Go)
 
-Go computation support in Flow is built on the [companion](../../flow/concepts/glossary.md#companion) mechanism. Go code runs in a separate gRPC process that interacts with the C++ [worker](../../flow/concepts/glossary.md#worker).
+Go computation support in Flow is built on the [companion](../../flow/concepts/glossary.md#companion) mechanism. Go code runs in a separate process that interacts with the C++ [worker](../../flow/concepts/glossary.md#worker).
 
 [Go SDK source code for Flow]({{source-root}}/yt/go/flow)
 
@@ -20,7 +20,7 @@ The Go pipeline binary plays two roles: started from a host, it acts as the runn
 
 ## Pipeline API {#pipeline-api}
 
-The Go SDK provides a single way to configure the companion — the `flow.Pipeline` type. It lets you register [computations](../../flow/concepts/glossary.md#stream-and-computation) and start the companion gRPC server:
+The Go SDK provides a single way to configure the companion — the `flow.Pipeline` type. It lets you register [computations](../../flow/concepts/glossary.md#stream-and-computation) and start the companion server:
 
 ```go
 pipeline := flow.NewPipeline()
@@ -108,13 +108,33 @@ If your functions need additional resources (a dictionary, a cache, an HTTP clie
 `pipeline.Run()` has two modes, selected automatically by the pair of environment variables `YT_FLOW_MODE` and `YT_FLOW_COMPANION_CONFIG`:
 
 - Neither is set — nobody told the process what to serve, so this is a start from a host. `Run()` enriches the pipeline spec (see [Starting a pipeline](#launch)) and hands control over to `flow_server`, so `Run()` never returns.
-- At least one is set — `flow_server` has already started this same binary in a job as a companion. `Run()` brings up the companion gRPC server and serves the registered computations until the worker stops it.
+- At least one is set — `flow_server` has already started this same binary in a job as a companion. `Run()` brings up the companion server and serves the registered computations until the worker stops it.
 
 The decision is made by the pair, not by a single config: a process for which the worker set `YT_FLOW_MODE` but passed no config is an underconfigured companion, and it must refuse to serve rather than take the runner branch and fail on a command line it was never given.
 
 The same binary therefore both starts the pipeline and works as a companion inside a job — the companion doesn’t need a separate deployment.
 
 If you need to manage the server lifecycle yourself (in tests, for example), use `pipeline.Server(opts...)` instead of `Run()`: it builds a `flow.Server` from the config in the environment. By default, the server writes request errors to `stderr`; the `flow.WithLogger` option replaces that logger.
+
+## Companion transport {#transport}
+
+When upgrading the Go SDK, replace positional literals such as `flow.Config{1234}` with `flow.Config{Port: 1234}`. The new configuration fields make the positional form fail to compile.
+
+Go companions use gRPC by default. To use YT RPC over a Unix domain socket, set `transport` in the `parameters` of the `TCompanionManager` resource in the pipeline spec:
+
+```yson
+parameters = {
+    transport = "yt_rpc";
+};
+```
+
+For YT RPC, the worker creates a private directory in the job sandbox and passes an absolute `unix_domain_socket_path` to the companion in `YT_FLOW_COMPANION_CONFIG`. The companion listens on that socket even if the config also contains a port. No changes to the computation code are necessary.
+
+If you launch the companion through a shell script, use `exec` so it runs as a direct child of the worker. In Unix socket mode, `Pipeline.Run` checks the parent process ID against `worker_pid` and shuts down when the worker exits.
+
+To use YT RPC over TCP, add `use_unix_domain_socket = %false;` to the same `parameters` block. The worker must provide a positive `port`. Stop the pipeline jobs before changing these settings.
+
+With YT RPC, message payloads and state values travel as attachments in both directions. The Go companion reports a 512 MiB limit for `ProcessBatch` requests. The worker checks this limit before sending the request. The response limit is 1 GiB. Both limits include the protobuf body and all attachments. If a batch exceeds either limit, the worker reports `CompanionBatchTooLarge` (3312) without retrying the RPC.
 
 ## Companion parallelism {#companion-process-count}
 
@@ -219,7 +239,7 @@ The Go runner adds registered stream schemas to `spec.streams` when they are not
 
 - The pipeline binary is added to `vanilla.worker.local_files` under the name `go_companion` — `flow_server` delivers it to the job sandbox under that name.
 - Every resource with `resource_class_name = "NYT::NFlow::NCompanion::TCompanionManager"` without a declared `parameters.entrypoint.executable` (or with `./go_companion`) gets `parameters.entrypoint.executable = "./go_companion"`, so the worker starts the companion from the sandbox itself. A declared one is kept, and when every such resource declares one, the binary is not shipped.
-- `vanilla.worker.port_count` is raised to at least `3` for the companion.
+- The runner reserves at least three worker ports (`vanilla.worker.port_count`). The companion uses the third port only for TCP.
 
 {% note info %}
 
