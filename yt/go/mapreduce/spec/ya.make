@@ -6,4 +6,6 @@ SRCS(
     spec.go
 )
 
+GO_TEST_SRCS(spec_test.go)
+
 END()

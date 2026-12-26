@@ -84,6 +84,7 @@ func TestOperation(t *testing.T) {
 func init() {
 	// Register jobs for Vanilla operation tests
 	mapreduce.Register(&simpleVanillaJob{})
+	mapreduce.Register(&statisticsJob{})
 }
 
 type simpleVanillaJob struct {
@@ -92,6 +93,60 @@ type simpleVanillaJob struct {
 
 func (j *simpleVanillaJob) Do(ctx mapreduce.JobContext, in mapreduce.Reader, out []mapreduce.Writer) error {
 	return nil
+}
+
+type statisticsJob struct {
+	mapreduce.Untyped
+}
+
+// Exceed the server default of 128 custom statistics per job.
+const jobStatisticsCountLimit = 129
+
+func (*statisticsJob) Do(ctx mapreduce.JobContext, _ mapreduce.Reader, _ []mapreduce.Writer) error {
+	samples := map[string]int64{"rows_skipped": 7}
+	for i := 1; i < jobStatisticsCountLimit; i++ {
+		samples[fmt.Sprintf("metric_%d", i)] = int64(i)
+	}
+	return mapreduce.WriteStatistics(ctx, samples)
+}
+
+func TestOperationJobStatistics(t *testing.T) {
+	t.Parallel()
+
+	env := yttest.New(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	const taskName = "statistics"
+	operation := spec.Vanilla().AddVanillaTask(taskName, 2)
+	operation.Tasks[taskName].CustomStatisticsCountLimit = ptr.Int(jobStatisticsCountLimit)
+	op, err := env.MR.Vanilla(operation, map[string]mapreduce.Job{taskName: &statisticsJob{}})
+	require.NoError(t, err)
+	require.NoError(t, op.Wait())
+
+	status, err := env.YT.GetOperation(ctx, op.ID(), &yt.GetOperationOptions{Attributes: []string{"progress"}})
+	require.NoError(t, err)
+
+	for _, check := range []struct {
+		name string
+		sum  int64
+	}{
+		{name: "rows_skipped", sum: 14},
+		{name: "metric_128", sum: 256},
+	} {
+		statistics, err := status.JobStatistics("custom", check.name)
+		require.NoError(t, err, "reading %s", check.name)
+
+		var sum, count int64
+		for _, statistic := range statistics {
+			if statistic.Tags.JobState == yt.JobCompleted && statistic.Tags.TaskName == taskName {
+				sum += statistic.Summary.Sum
+				count += statistic.Summary.Count
+			}
+		}
+		require.Equal(t, check.sum, sum, "sum for %s", check.name)
+		require.EqualValues(t, 2, count, "count for %s", check.name)
+	}
 }
 
 // setSpecParameter sets a parameter on UserScript by field name using reflection.
