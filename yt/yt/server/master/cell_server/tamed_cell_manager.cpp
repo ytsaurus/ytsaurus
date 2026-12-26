@@ -93,6 +93,8 @@
 
 #include <yt/yt/core/yson/protobuf_helpers.h>
 
+#include <library/cpp/yt/containers/enum_indexed_array.h>
+
 #include <algorithm>
 
 namespace NYT::NCellServer {
@@ -1096,10 +1098,9 @@ private:
     TEntityMap<TCellBase, TEntityMapTypeTraits<TCellBase>> CellMap_;
     TEntityMap<TArea> AreaMap_;
 
-    THashMap<ECellarType, THashSet<TCellBundle*>> CellBundlesPerTypeMap_;
-    THashMap<ECellarType, THashSet<TCellBase*>> CellsPerTypeMap_;
-
-    THashMap<ECellarType, THashMap<std::string, TCellBundle*>> NameToCellBundleMap_;
+    TEnumIndexedArray<ECellarType, THashSet<TCellBundle*>> CellBundlesPerTypeMap_;
+    TEnumIndexedArray<ECellarType, THashSet<TCellBase*>> CellsPerTypeMap_;
+    TEnumIndexedArray<ECellarType, THashMap<std::string, TCellBundle*>> NameToCellBundleMap_;
 
     THashMap<TCellTag, TCellBase*> CellTagToCell_;
     THashMap<std::string, TCellSet> AddressToCell_;
@@ -1184,12 +1185,20 @@ private:
         }
     }
 
+    void ClearPerTypeIndexes()
+    {
+        for (auto cellarType : TEnumTraits<ECellarType>::GetDomainValues()) {
+            CellBundlesPerTypeMap_[cellarType].clear();
+            CellsPerTypeMap_[cellarType].clear();
+            NameToCellBundleMap_[cellarType].clear();
+        }
+    }
+
     void OnAfterSnapshotLoaded() override
     {
         TMasterAutomatonPart::OnAfterSnapshotLoaded();
 
-        NameToCellBundleMap_.clear();
-        CellBundlesPerTypeMap_.clear();
+        ClearPerTypeIndexes();
         for (auto [_, bundle] : CellBundleMap_) {
             if (!IsObjectAlive(bundle)) {
                 continue;
@@ -1220,7 +1229,6 @@ private:
         }
 
         AddressToCell_.clear();
-        CellsPerTypeMap_.clear();
         for (auto [cellId, cell] : CellMap_) {
             if (!IsObjectAlive(cell)) {
                 continue;
@@ -1270,12 +1278,10 @@ private:
         CellBundleMap_.Clear();
         CellMap_.Clear();
         AreaMap_.Clear();
-        NameToCellBundleMap_.clear();
+        ClearPerTypeIndexes();
         CellTagToCell_.clear();
         AddressToCell_.clear();
         TransactionToCellMap_.clear();
-        CellBundlesPerTypeMap_.clear();
-        CellsPerTypeMap_.clear();
         BundleNodeTracker_->Clear();
     }
 
